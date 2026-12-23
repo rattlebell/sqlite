@@ -1,18 +1,19 @@
 //! A file system that refuses the call of every number in turn: after the rollback the database is what it was, or the
-//! answer is `PagerError::RollbackLost` where nothing can undo the changes.
+//! answer is `PagerError::RollbackLost` where nothing can undo the changes. `wal.rt` does the same to the calls that
+//! WAL mode adds.
 
 use rattlebell__sqlite_pager::{
     JournalMode, Pager, PagerError, PagerSettings, Synchronous, TransactionState, WriteIntent,
 };
-use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, Vfs, VfsError, VfsErrorKind, VfsOperation};
+use rattlebell__sqlite_vfs::{OpenMode, VfsError, VfsErrorKind, VfsOperation};
 
 use crate::files::read_file;
 use crate::pages::page;
 use crate::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
 
 use super::support::{
-    crash_of_program, marks, numbered_database, open_with, settings, stored_marks, try_fill, DATABASE,
-    DISK_JOURNAL_MODES, JOURNAL, JOURNAL_MODES, SYNCHRONOUS_LEVELS,
+    commit, commit_modes, crash_of_program, has_hot_journal, marks, numbered_database, numbered_database_in,
+    open_with, settings, stored_marks, try_fill, CommitMode, DATABASE, DISK_JOURNAL_MODES, SYNCHRONOUS_LEVELS,
 };
 
 /// What the database holds before `change` and after it.
@@ -21,15 +22,18 @@ const AFTER: [u8; 6] = [1, 20, 3, 40, 5, 60];
 
 pub fn run() {
     let mut calls = 0;
-    for mode in JOURNAL_MODES {
+    // Whether a commit that no rollback could undo was found gone and found whole, over a journal and over the log.
+    let mut lost = [[false; 2]; 2];
+    for mode in commit_modes() {
         for synchronous in SYNCHRONOUS_LEVELS {
             for cache_limit in [2, 500] {
-                let settings = settings(mode, synchronous, cache_limit);
-                calls += refuse_every_call(|call, refusal| refuse(settings, call, refusal));
+                let settings = mode.settings(synchronous, cache_limit);
+                calls += refuse_every_call(|refusal| refuse(mode, settings, refusal, &mut lost));
             }
         }
     }
     assert!(calls > 1000);
+    assert_eq!(lost, [[true; 2]; 2]);
     check_error_state();
     check_refused_recovery();
 }
@@ -53,17 +57,21 @@ fn change(pager: &mut Pager) -> Result<(), PagerError> {
 }
 
 /// Runs `change` with `refusal` and checks what is left. Answers whether a call was refused.
-fn refuse(settings: PagerSettings, call: usize, refusal: Refusal) -> bool {
-    let files = numbered_database(512, 8);
+fn refuse(mode: CommitMode, settings: PagerSettings, refusal: Refusal, lost: &mut [[bool; 2]; 2]) -> bool {
+    let files = numbered_database_in(mode, 512, 8);
     let vfs = WatchedVfs::new(files.clone());
     let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, settings);
     vfs.refuse(refusal);
     let changed = change(&mut pager);
-    let is_refused = vfs.calls() >= call;
-    let context = (settings, call, changed);
+    let context = (mode, settings, refusal, changed);
     if changed.is_ok() {
-        vfs.refuse(Refusal::Nothing);
+        let is_refused = vfs.lift_refusal();
         pager.end_read().unwrap();
+        // With the log open no other program comes in.
+        assert_eq!(stored_marks(&crash_of_program(&files)), AFTER.to_vec(), "{:?}", context);
+        if mode == CommitMode::Log {
+            drop(pager);
+        }
         assert_eq!(stored_marks(&files), AFTER.to_vec(), "{:?}", context);
         return is_refused;
     }
@@ -75,26 +83,39 @@ fn refuse(settings: PagerSettings, call: usize, refusal: Refusal) -> bool {
     }
     let undone = pager.rollback();
     assert_eq!((pager.transaction(), pager.savepoint_count()), (TransactionState::None, 0), "{:?}", context);
-    vfs.refuse(Refusal::Nothing);
-    if undone == Err(PagerError::RollbackLost) {
-        assert!(!has_hot_journal(&files), "{:?}", context);
-        assert!(settings.journal_mode != JournalMode::Memory || refusal != Refusal::Once(call), "{:?}", context);
+    vfs.lift_refusal();
+    let is_lost = undone == Err(PagerError::RollbackLost);
+    let is_single_fault = !matches!(refusal, Refusal::From(_));
+    if is_lost && !mode.survives_crash() {
+        assert!(settings.journal_mode != JournalMode::Memory || !is_single_fault, "{:?}", context);
         return true;
     }
+    // Where the commit failed at its very end it may count, but as a whole. A single fault leaves the pager the look at
+    // the journal that tells so, and the cut of the log that undoes it.
+    let left = stored_marks(&crash_of_program(&files));
+    if is_lost {
+        assert!(left == AFTER || (left == BEFORE && !is_single_fault), "{:?}", (context, left));
+        assert!(mode != CommitMode::Log || !is_single_fault, "{:?}", context);
+        lost[usize::from(mode == CommitMode::Log)][usize::from(left == AFTER)] = true;
+    } else {
+        assert_eq!(left, BEFORE.to_vec(), "{:?}", context);
+        assert!(mode != CommitMode::Log || undone.is_ok(), "{:?}", (context, undone));
+    }
     // Another program and this pager see the same, whoever comes first.
-    assert_eq!(stored_marks(&crash_of_program(&files)), BEFORE.to_vec(), "{:?}", context);
     pager.begin_read().unwrap();
-    assert_eq!(marks(&mut pager), BEFORE.to_vec(), "{:?}", context);
+    assert_eq!(marks(&mut pager), left, "{:?}", context);
     pager.end_read().unwrap();
-    assert_eq!(stored_marks(&files), BEFORE.to_vec(), "{:?}", context);
+    if mode != CommitMode::Log {
+        assert_eq!(stored_marks(&files), left, "{:?}", context);
+    }
     // And it works on.
-    change(&mut pager).unwrap();
-    assert_eq!(marks(&mut pager), AFTER.to_vec(), "{:?}", context);
+    commit(&mut pager, &[(5, 55)]).unwrap();
+    let expected: Vec<u8> = left.iter().map(|mark| if *mark == 5 { 55 } else { *mark }).collect();
+    assert_eq!(marks(&mut pager), expected, "{:?}", context);
+    assert_eq!(stored_marks(&crash_of_program(&files)), expected, "{:?}", context);
+    drop(pager);
+    assert_eq!(stored_marks(&files), expected, "{:?}", context);
     true
-}
-
-fn has_hot_journal(files: &MemoryVfs) -> bool {
-    files.exists(JOURNAL).unwrap() && read_file(files, JOURNAL).first().is_some_and(|byte| *byte != 0)
 }
 
 /// A fault of a transaction that reads leaves it open, with the cache.
@@ -126,21 +147,20 @@ fn check_refused_recovery() {
         let before = read_file(&numbered_database(512, 8), DATABASE);
         assert!(has_hot_journal(&crashed) && read_file(&crashed, DATABASE) != before);
 
-        let calls = refuse_every_call(|call, refusal| {
+        let calls = refuse_every_call(|refusal| {
             let files = crash_of_program(&crashed);
             let vfs = WatchedVfs::new(files.clone());
             let options = settings(mode, Synchronous::Extra, 2);
             let mut reader = open_with(vfs.clone(), OpenMode::ReadWrite, options);
             vfs.refuse(refusal);
             let answer = reader.begin_read();
-            let is_refused = vfs.calls() >= call;
-            vfs.refuse(Refusal::Nothing);
-            assert_eq!(answer.is_err(), is_refused, "{:?}", (mode, call));
+            let is_refused = vfs.lift_refusal();
+            assert_eq!(answer.is_err(), is_refused, "{:?}", (mode, refusal));
             if is_refused {
                 assert_eq!(reader.transaction(), TransactionState::None);
-                assert_eq!(stored_marks(&crash_of_program(&files)), BEFORE.to_vec(), "{:?}", (mode, call));
+                assert_eq!(stored_marks(&crash_of_program(&files)), BEFORE.to_vec(), "{:?}", (mode, refusal));
                 reader.begin_read().unwrap();
-                assert_eq!(marks(&mut reader), BEFORE.to_vec(), "{:?}", (mode, call));
+                assert_eq!(marks(&mut reader), BEFORE.to_vec(), "{:?}", (mode, refusal));
             }
             is_refused
         });

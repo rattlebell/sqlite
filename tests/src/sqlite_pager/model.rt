@@ -1,16 +1,18 @@
 //! Long runs of random calls against a plain list of pages: savepoints nested, released, and rolled back in every
-//! order, over pages that were written early, added, and cut off, in every journal mode and with caches of every size.
+//! order, over pages that were written early, added, and cut off, in every journal mode and over the log with
+//! checkpoints in between, and with caches of every size.
 
 use rattlebell__sqlite_format::PageNumber;
-use rattlebell__sqlite_pager::{JournalMode, Pager, PagerError, Synchronous, WriteIntent};
+use rattlebell__sqlite_pager::{CheckpointMode, JournalMode, Pager, PagerError, Synchronous, WriteIntent};
 use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode};
 
+use crate::logs::CHECKPOINT_MODES;
 use crate::pages::page;
 use crate::random::below;
 
 use super::support::{
-    crash_of_program, marks, numbered_database, open_with, settings, stored_marks, try_fill, DISK_JOURNAL_MODES,
-    JOURNAL_MODES,
+    commit_modes, crash_of_program, has_file, marks, marks_of_file, numbered_database_in, open_with, stored_marks,
+    try_fill, CommitMode, WAL,
 };
 
 const STEPS: usize = 500;
@@ -23,7 +25,7 @@ struct Model {
 }
 
 pub fn run() {
-    for (seed, mode) in JOURNAL_MODES.into_iter().enumerate() {
+    for (seed, mode) in commit_modes().enumerate() {
         for cache_limit in [0, 2, 5, 500] {
             for synchronous in [Synchronous::Off, Synchronous::Normal, Synchronous::Full] {
                 run_random_calls(seed as u64 * 1000 + cache_limit as u64, mode, synchronous, cache_limit);
@@ -32,9 +34,9 @@ pub fn run() {
     }
 }
 
-fn run_random_calls(seed: u64, mode: JournalMode, synchronous: Synchronous, cache_limit: usize) {
-    let vfs = numbered_database(512, 6);
-    let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, settings(mode, synchronous, cache_limit));
+fn run_random_calls(seed: u64, mode: CommitMode, synchronous: Synchronous, cache_limit: usize) {
+    let vfs = numbered_database_in(mode, 512, 6);
+    let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, mode.settings(synchronous, cache_limit));
     let random = MemoryVfs::new(seed, 0);
     let start = stored_marks(&vfs);
     let mut model = Model { committed: start.clone(), now: start, savepoints: Vec::new() };
@@ -42,22 +44,42 @@ fn run_random_calls(seed: u64, mode: JournalMode, synchronous: Synchronous, cach
     for step in 0..STEPS {
         let call = below(&random, 20);
         apply(&mut pager, &mut model, call, &random, mode);
+        if call == 18 && mode == CommitMode::Log {
+            checkpoint_between(&mut pager, &model, &vfs, CHECKPOINT_MODES[below(&random, 4)]);
+        }
         let context = (seed, mode, synchronous, cache_limit, step, call);
         assert_eq!(pager.page_count() as usize, model.now.len(), "{:?}", context);
         assert_eq!(pager.savepoint_count(), model.savepoints.len(), "{:?}", context);
         if step % 7 == 0 {
             assert_eq!(marks(&mut pager), model.now, "{:?}", context);
         }
-        if step % 11 == 0 && DISK_JOURNAL_MODES.contains(&mode) {
+        if step % 11 == 0 && mode.survives_crash() {
             assert_eq!(stored_marks(&crash_of_program(&vfs)), model.committed, "{:?}", context);
         }
     }
     pager.commit().unwrap();
     pager.end_read().unwrap();
+    if mode == CommitMode::Log {
+        drop(pager);
+        assert!(!has_file(&vfs, WAL));
+    }
     assert_eq!(stored_marks(&vfs), model.now);
 }
 
-fn apply(pager: &mut Pager, model: &mut Model, call: usize, random: &MemoryVfs, mode: JournalMode) {
+/// Right after a commit, which began the next transaction: every second time that one goes on with the frames there
+/// are, else a checkpoint comes in between, after which the file alone has every commit.
+fn checkpoint_between(pager: &mut Pager, model: &Model, vfs: &MemoryVfs, mode: CheckpointMode) {
+    if model.committed.len() % 2 == 0 {
+        return;
+    }
+    pager.end_read().unwrap();
+    let outcome = pager.checkpoint(mode).unwrap().unwrap();
+    assert!(!outcome.is_busy && outcome.backfilled == outcome.frame_count, "{:?}", (mode, outcome));
+    assert_eq!(marks_of_file(vfs), model.committed, "{:?}", mode);
+    pager.begin_write(WriteIntent::Reserved).unwrap();
+}
+
+fn apply(pager: &mut Pager, model: &mut Model, call: usize, random: &MemoryVfs, mode: CommitMode) {
     match call {
         0..=6 => {
             let index = below(random, model.now.len());
@@ -98,7 +120,7 @@ fn apply(pager: &mut Pager, model: &mut Model, call: usize, random: &MemoryVfs, 
             pager.begin_write(WriteIntent::Exclusive).unwrap();
         }
         // Without a journal a rollback may lose the database.
-        19 if mode != JournalMode::Off => {
+        19 if mode != CommitMode::Journal(JournalMode::Off) => {
             pager.rollback().unwrap();
             model.now = model.committed.clone();
             model.savepoints.clear();

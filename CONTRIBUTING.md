@@ -34,9 +34,10 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 4. **Tests live in `tests/src/<name>.rt`**, outside the package folder, since a pack takes every allowed file below
    it. The module names no dialect: a submodule of `tests/src/main.rt` is in the Rust dialect with it, unless it
    names another, as `lawful.rt` does. Its `pub fn run()` checks known answers from the file format of SQLite, and
-   calls `holds_laws` of `tests/src/lawful.rt` with each public type that derives every lawful trait, so the build
-   refuses a type that is only loose. A type that derives fewer of them under rule 2, or has only one value, takes the
-   helper of each trait it derives instead; `holds_equality_laws` is that of `Eq` and `Hash` in one.
+   calls `holds_laws` of `tests/src/lawful.rt` with each public type the package defines that derives every lawful
+   trait, so the build refuses a type that is only loose. A type that derives fewer of them under rule 2, or has only
+   one value, takes the helper of each trait it derives instead; `holds_equality_laws` is that of `Eq` and `Hash` in
+   one.
 5. **No `proof` key in a manifest.** The key declares what a package proves, and no function states a contract yet.
 
    One package has a proof file all the same: `packages/sqlite_vfs/proofs/Lib.antt` holds one line, which names the
@@ -82,12 +83,14 @@ CI holds every package and the test program to `bell check`, the verified build 
 in the README says how to run it.
 
 With the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.3.0, the verified build
-leaves a crate undecided, and so fails, at a constant in four forms that `bell build` takes: a `const` whose value calls
+leaves a crate undecided, and so fails, at a constant in six forms that `bell build` takes: a `const` whose value calls
 a `const fn`, a `const` table whose rows name another `const`, a `const` of tuples that computes, such as
-`(1, 24 + 40)`, and a `const` table of tuples with slices that a function walks through `iter()`. It accepts an
-associated constant that names another constant, and a `concat!` in a `const`. The log of the build shows the fault as
-"the codegen interfaces don't describe" a generated name, "so one is out of date, or a constant needs it and the crate's
-rule lacks `const_eval = True`". So write such a value out and hold it by a test, or compute it in a function.
+`(1, 24 + 40)`, a `const` table of tuples with slices that a function walks through `iter()`, an array whose length
+asks a `const` for its `len()`, such as `[0; MAGIC.len()]`, and a reference to a `const` whose rows hold an enum of
+another package. It accepts an associated constant that names another constant, and a `concat!` in a `const`. The log
+of the build shows the fault as "the codegen interfaces don't describe" a generated name, "so one is out of date, or
+a constant needs it and the crate's rule lacks `const_eval = True`". So write such a value out and hold it by a test,
+or compute it in a function.
 
 ## The title of a pull request
 

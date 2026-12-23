@@ -1,6 +1,6 @@
-import { expectAnswer, expectPagerPages, loadFilePages } from '../bench.mjs';
+import { expectAnswer, expectPagerPages, expectPagesInTransaction, loadFilePages } from '../bench.mjs';
 import { applyLayout, autoVacuumModes, MOST_RESERVED, pageSizes } from '../layouts.mjs';
-import { createNotes, expectNotes, NEW_TEXT, OLD_TEXT, replaceText } from '../notes.mjs';
+import { createNotes, expectNotes, NEW_TEXT, OLD_TEXT, replaceText, startSqliteWithNotes } from '../notes.mjs';
 
 const reservedByteCounts = [0, MOST_RESERVED];
 const journalModes = ['delete', 'truncate', 'persist', 'memory', 'off'];
@@ -34,13 +34,11 @@ const checkLayout = async (bench, layout) =>
 
 const checkCommit = async (bench, journalMode) =>
 {
-  const sqlite = bench.startSqlite();
-  await expectAnswer(sqlite, `PRAGMA page_size = ${PAGE_SIZE};`, '');
-  await createNotes(sqlite);
+  const sqlite = await startSqliteWithNotes(bench, PAGE_SIZE);
 
   const pager = await bench.startPager({ journalMode: journalMode, cacheLimit: 3 });
   await expectAnswer(pager, 'begin reserved', 'ok');
-  await replaceText({ bench: bench, pager: pager, pageSize: PAGE_SIZE, oldText: OLD_TEXT, newText: NEW_TEXT });
+  await replaceText({ pager: pager, oldText: OLD_TEXT, newText: NEW_TEXT });
   await expectAnswer(pager, 'commit', 'ok');
   await expectAnswer(pager, 'end', 'ok');
 
@@ -55,24 +53,20 @@ const expectNotesAfter = async (pager, sqlite, text) =>
 
 const checkSavepoints = async (bench) =>
 {
-  const sqlite = bench.startSqlite();
-  await expectAnswer(sqlite, `PRAGMA page_size = ${PAGE_SIZE};`, '');
-  await createNotes(sqlite);
-  const change = { bench: bench, pageSize: PAGE_SIZE, oldText: OLD_TEXT };
+  const sqlite = await startSqliteWithNotes(bench, PAGE_SIZE);
 
-  // The file has the old pages until the commit, so each change finds the places of the old text there.
   const pager = await bench.startPager();
   await expectAnswer(pager, 'begin reserved', 'ok');
-  await replaceText({ ...change, pager: pager, newText: NEW_TEXT });
+  await replaceText({ pager: pager, oldText: OLD_TEXT, newText: NEW_TEXT });
   await expectAnswer(pager, 'savepoint', 'ok 0');
-  await replaceText({ ...change, pager: pager, newText: 'cccc' });
+  await replaceText({ pager: pager, oldText: NEW_TEXT, newText: 'cccc' });
   await expectAnswer(pager, 'rollback_to 0', 'ok');
   await expectAnswer(pager, 'release 0', 'ok');
   await expectAnswer(pager, 'commit', 'ok');
   await expectNotesAfter(pager, sqlite, NEW_TEXT);
 
   await expectAnswer(pager, 'begin reserved', 'ok');
-  await replaceText({ ...change, pager: pager, oldText: NEW_TEXT, newText: 'dddd' });
+  await replaceText({ pager: pager, oldText: NEW_TEXT, newText: 'dddd' });
   await expectAnswer(pager, 'rollback', 'ok');
   await expectNotesAfter(pager, sqlite, NEW_TEXT);
 };
@@ -80,9 +74,7 @@ const checkSavepoints = async (bench) =>
 // A page the pager adds belongs to no tree and no list, which is what sqlite3 finds, and is gone once it is cut off.
 const checkLength = async (bench) =>
 {
-  const sqlite = bench.startSqlite();
-  await expectAnswer(sqlite, `PRAGMA page_size = ${PAGE_SIZE};`, '');
-  await createNotes(sqlite);
+  const sqlite = await startSqliteWithNotes(bench, PAGE_SIZE);
   const pageCount = (await loadFilePages(bench, PAGE_SIZE)).length;
 
   const pager = await bench.startPager();
@@ -123,8 +115,7 @@ const checkNewDatabase = async (bench, autoVacuum) =>
   );
   await createNotes(sqlite);
   await expectNotes(sqlite, OLD_TEXT);
-  await expectAnswer(pager, 'begin read', 'ok');
-  await expectPagerPages(pager, await loadFilePages(bench, PAGE_SIZE));
+  await expectPagesInTransaction(pager, await loadFilePages(bench, PAGE_SIZE));
 };
 
 const layouts = pageSizes.flatMap((pageSize) =>

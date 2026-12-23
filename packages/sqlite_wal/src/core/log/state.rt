@@ -50,6 +50,9 @@ pub struct LogState {
     /// The header of the log, or of the last one where the file has none.
     header: Option<LogHeader>,
     preparation: Preparation,
+    /// Whether both files durably have what was written before the log was opened and at `WalSync::Never`. Nobody knows
+    /// at which level the last program wrote, so a log that was just opened is not settled.
+    is_settled: bool,
     /// The committed frames, and behind them those of the transaction that writes.
     index: LogIndex,
     /// Behind the last frame that commits.
@@ -74,6 +77,7 @@ impl LogState {
     ) -> LogState {
         LogState {
             preparation: if header.is_some() { Preparation::Cut } else { Preparation::Header },
+            is_settled: false,
             header,
             index,
             committed,
@@ -103,6 +107,26 @@ impl LogState {
     /// Notes that the file has what `preparation` named.
     pub fn note_preparation(&mut self) {
         self.preparation = Preparation::Done;
+    }
+
+    /// Begins a step at `sync`, and answers whether both files have to be made durable before it, which
+    /// `note_settling` then notes. A level that keeps the order rests on what was written before, and nobody has waited
+    /// for that where it was written before the open or at `WalSync::Never`.
+    ///
+    /// A step at `WalSync::Never` waits for nothing, and leaves something to settle also where it fails halfway.
+    pub fn begin_step(&mut self, sync: WalSync) -> bool {
+        self.unsettle_at(sync);
+        sync.keeps_order() && !self.is_settled
+    }
+
+    /// Notes that both files durably have what was written so far.
+    pub fn note_settling(&mut self) {
+        self.is_settled = true;
+    }
+
+    /// Takes back `note_settling` where a write at `sync` is about to come that nobody waits for.
+    fn unsettle_at(&mut self, sync: WalSync) {
+        self.is_settled &= sync.keeps_order();
     }
 
     /// Behind the last frame that commits.
@@ -140,6 +164,19 @@ impl LogState {
     /// The frame that holds `page` for `transaction`, or `None` where the database file has it.
     pub fn find_frame(&self, transaction: &WalTransaction, page: PageNumber) -> Option<u32> {
         self.index.newest_frame(page, transaction.end())
+    }
+
+    /// The last page of the database as `transaction` sees it, beside a database file of `database_size` bytes, or
+    /// `None` where the size of that file counts. A log that says more than the file and its committed frames can
+    /// account for is refused, since a reader takes the number as the bound of its work and its memory.
+    pub fn last_page(
+        &self,
+        transaction: &WalTransaction,
+        database_size: u64,
+    ) -> Result<Option<PageNumber>, WalFault> {
+        let (Some(header), Some(last_page)) = (&self.header, transaction.last_page) else { return Ok(None) };
+        believable_size(last_page, header.geometry, database_size, self.committed.frame)?;
+        Ok(Some(last_page))
     }
 
     /// Lets `transaction` write pages of `geometry`. It refuses one that does not see the last commit, whose changes
@@ -182,11 +219,13 @@ impl LogState {
 
     /// Lets `transaction` write pages before its commit, and gives the level it writes at. It refuses one that does
     /// not write, and one whose last page or whose commit failed.
-    pub fn begin_append(&self, transaction: &WalTransaction) -> Result<WalSync, WriteRefusal> {
-        match &transaction.writer {
-            Some(writer) if writer.stage == WriterStage::Ready => Ok(writer.sync),
-            _ => Err(WriteRefusal::NotWriting),
-        }
+    ///
+    /// A checkpoint at a higher level may have settled the files since the begin of `transaction`, so at
+    /// `WalSync::Never` its pages leave something to settle again, as its commit and its rollback do.
+    pub fn begin_append(&mut self, transaction: &WalTransaction) -> Result<WalSync, WriteRefusal> {
+        let sync = ready_level(transaction)?;
+        self.unsettle_at(sync);
+        Ok(sync)
     }
 
     /// Begins the commit of `transaction` with `page_count` pages more, where `begin_append` lets it write, and gives
@@ -199,11 +238,12 @@ impl LogState {
         transaction: &mut WalTransaction,
         page_count: usize,
     ) -> Result<Option<WalSync>, WriteRefusal> {
-        let sync = self.begin_append(transaction)?;
+        let sync = ready_level(transaction)?;
         if page_count == 0 && transaction.end() == self.committed.frame {
             self.take_writer(transaction);
             return Ok(None);
         }
+        self.unsettle_at(sync);
         if let Some(writer) = &mut transaction.writer {
             writer.stage = WriterStage::Committing;
         }
@@ -298,6 +338,18 @@ impl LogState {
         }
     }
 
+    /// Whether the log has to be made durable before the commit of `transaction` counts. At `WalSync::Commits` it has
+    /// to always, at `WalSync::Never` it never has to.
+    ///
+    /// At `WalSync::Checkpoints` it has to where the files are not settled: since the begin a checkpoint at
+    /// `WalSync::Never` may have copied commits that the log does not have durably. The log did not start anew
+    /// meanwhile, so with its sync it has every page of theirs, and the database file can wait.
+    pub fn is_commit_synced(&self, transaction: &WalTransaction) -> bool {
+        transaction.writer.as_ref().is_some_and(|writer| {
+            writer.sync.covers_commits() || (writer.sync.keeps_order() && !self.is_settled)
+        })
+    }
+
     /// Notes that the frames of `transaction` are committed with a database that ends with `last_page`. The transaction
     /// reads on and sees them.
     pub fn note_commit(&mut self, transaction: &mut WalTransaction, last_page: PageNumber) {
@@ -328,7 +380,11 @@ impl LogState {
             self.preparation = Preparation::Cut;
         }
         // Without the header of this log no frame of it is in the file either.
-        Ok((self.preparation == Preparation::Cut).then_some(writer.sync))
+        if self.preparation != Preparation::Cut {
+            return Ok(None);
+        }
+        self.unsettle_at(writer.sync);
+        Ok(Some(writer.sync))
     }
 
     /// Ends the writing of `transaction` and forgets the frames it wrote.
@@ -385,5 +441,13 @@ impl LogState {
         self.committed.frame = 0;
         self.backfilled = 0;
         self.preparation = Preparation::Header;
+    }
+}
+
+/// The level `transaction` writes at, where it may write pages before its commit.
+fn ready_level(transaction: &WalTransaction) -> Result<WalSync, WriteRefusal> {
+    match &transaction.writer {
+        Some(writer) if writer.stage == WriterStage::Ready => Ok(writer.sync),
+        _ => Err(WriteRefusal::NotWriting),
     }
 }

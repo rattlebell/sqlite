@@ -16,7 +16,7 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 | ------------------ | ----------------------------------------------------------------------------------------- | ---------------------- | ------- |
 | `sqlite_vfs`       | the file system trait, over the files of Linux and in memory: files, locks, clock, random | none                   | ready   |
 | `sqlite_format`    | the file format: header, varints, records, key order with collations, pages, cells        | none                   | ready   |
-| `sqlite_pager`     | page cache, transactions, savepoints, rollback journal, recovery, locks                   | vfs, format            | ready   |
+| `sqlite_pager`     | page cache, transactions, savepoints, rollback journal, recovery, locks, WAL mode         | vfs, format, wal       | ready   |
 | `sqlite_btree`     | tables and indexes as trees: cursors, balancing, freelist, auto-vacuum, integrity check   | pager, format          | ready   |
 | `sqlite_syntax`    | tokenizer and parser of the SQL dialect, the syntax tree                                  | none                   | planned |
 | `sqlite_schema`    | the schema in memory, name resolution, DDL, views, triggers and foreign keys as declared  | syntax, btree          | planned |
@@ -29,7 +29,8 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 | `sqlite_rtree`     | the R-tree                                                                                | planner                | planned |
 | `sqlite`           | the public package: connection, statement, rows                                           | all of the above       | planned |
 
-A database in WAL mode is refused with an error that says so until `sqlite_pager` builds on `sqlite_wal`.
+A database in WAL mode belongs to one `Pager` at a time, as in SQLite under `PRAGMA locking_mode = EXCLUSIVE`: a program
+with the C library is refused as busy meanwhile.
 
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of

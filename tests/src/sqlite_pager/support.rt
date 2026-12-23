@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, PageNumber, TextEncoding};
+use rattlebell__sqlite_format::{AutoVacuum, FormatVersion, NewDatabase, PageNumber, TextEncoding};
 use rattlebell__sqlite_pager::core::journal_format::JOURNAL_MAGIC;
-use rattlebell__sqlite_pager::{JournalMode, Pager, PagerError, PagerOptions, PagerSettings, Synchronous, WriteIntent};
+use rattlebell__sqlite_pager::{
+    JournalMode, Pager, PagerError, PagerOptions, PagerSettings, Synchronous, WriteIntent,
+};
 use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, Vfs};
 
 use crate::files::{plant_file, read_file};
@@ -16,6 +18,45 @@ pub const WAL: &str = "/database-wal";
 
 pub const JOURNAL_MODES: [JournalMode; 5] =
     [JournalMode::Delete, JournalMode::Truncate, JournalMode::Persist, JournalMode::Memory, JournalMode::Off];
+
+pub const FORMAT_VERSIONS: [FormatVersion; 2] = [FormatVersion::RollbackJournal, FormatVersion::WriteAheadLog];
+
+/// The way the commits of a database go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitMode {
+    /// Over the rollback journal.
+    Journal(JournalMode),
+    /// Over the write-ahead log.
+    Log,
+}
+
+pub fn commit_modes() -> impl Iterator<Item = CommitMode> {
+    JOURNAL_MODES.into_iter().map(CommitMode::Journal).chain([CommitMode::Log])
+}
+
+/// From how many frames on the tests over every `CommitMode` have a commit end with a checkpoint: so few that many do,
+/// and more than a small transaction writes.
+const FEW_FRAMES: u32 = 7;
+
+impl CommitMode {
+    pub fn settings(self, synchronous: Synchronous, cache_limit: usize) -> PagerSettings {
+        match self {
+            CommitMode::Journal(mode) => settings(mode, synchronous, cache_limit),
+            CommitMode::Log => PagerSettings {
+                auto_checkpoint_frames: FEW_FRAMES,
+                ..settings(JournalMode::Delete, synchronous, cache_limit)
+            },
+        }
+    }
+
+    /// Whether a crash of the program leaves a file that undoes or holds the transaction it came in.
+    pub fn survives_crash(self) -> bool {
+        match self {
+            CommitMode::Journal(mode) => DISK_JOURNAL_MODES.contains(&mode),
+            CommitMode::Log => true,
+        }
+    }
+}
 
 /// The modes whose journal is a file beside the database.
 pub const DISK_JOURNAL_MODES: [JournalMode; 3] = [JournalMode::Delete, JournalMode::Truncate, JournalMode::Persist];
@@ -59,6 +100,15 @@ pub fn numbered_database(page_size: u32, page_count: u32) -> MemoryVfs {
     vfs
 }
 
+/// `numbered_database` whose commits go by `mode`. No pager is open on it, so a log is not there yet.
+pub fn numbered_database_in(mode: CommitMode, page_size: u32, page_count: u32) -> MemoryVfs {
+    let vfs = numbered_database(page_size, page_count);
+    if mode == CommitMode::Log {
+        open(&vfs).convert_to(FormatVersion::WriteAheadLog).unwrap();
+    }
+    vfs
+}
+
 /// Sets every byte of a page to `byte`, but for the header of the database.
 pub fn fill(pager: &mut Pager, number: u32, byte: u8) {
     try_fill(pager, number, byte).unwrap();
@@ -68,6 +118,15 @@ pub fn try_fill(pager: &mut Pager, number: u32, byte: u8) -> Result<(), PagerErr
     let start = if number == 1 { 100 } else { 0 };
     pager.write(page(number))?[start..].fill(byte);
     Ok(())
+}
+
+/// Commits `pages`, each as its number and the byte it repeats, and leaves the transaction that reads open.
+pub fn commit(pager: &mut Pager, pages: &[(u32, u8)]) -> Result<(), PagerError> {
+    pager.begin_write(WriteIntent::Reserved)?;
+    for (number, byte) in pages {
+        try_fill(pager, *number, *byte)?;
+    }
+    pager.commit()
 }
 
 /// A transaction that changed the pages 2 and 3 with a cache of one page, so that the file has the first before the
@@ -95,17 +154,26 @@ pub fn marks(pager: &mut Pager) -> Vec<u8> {
     (1..=count).map(|number| pager.read(PageNumber::new(number).unwrap()).unwrap().last().copied().unwrap()).collect()
 }
 
-/// What a new pager reads by `marks`, after the recovery it may need.
+/// What a new pager reads by `marks`, after the recovery it may need. In WAL mode no other pager may hold the log open,
+/// and the end of this one deletes it.
 pub fn stored_marks(vfs: &MemoryVfs) -> Vec<u8> {
     let mut pager = open(vfs);
     pager.begin_read().unwrap();
     marks(&mut pager)
 }
 
-/// The database and its journal as they are now in a file system of their own, as a crash of the program leaves them.
+/// What the file of the database holds without its log.
+pub fn marks_of_file(vfs: &MemoryVfs) -> Vec<u8> {
+    let alone = MemoryVfs::new(1, 0);
+    plant_file(&alone, DATABASE, &read_file(vfs, DATABASE));
+    stored_marks(&alone)
+}
+
+/// The database, its journal, and its log as they are now in a file system of their own, as a crash of the program
+/// leaves them.
 pub fn crash_of_program(vfs: &MemoryVfs) -> MemoryVfs {
     let copy = MemoryVfs::new(2, 0);
-    for path in [DATABASE, JOURNAL] {
+    for path in [DATABASE, JOURNAL, WAL] {
         if vfs.exists(path).unwrap() {
             plant_file(&copy, path, &read_file(vfs, path));
         }
@@ -190,4 +258,9 @@ pub fn sum_of(name: &[u8]) -> u32 {
 
 pub fn has_file(vfs: &MemoryVfs, path: &str) -> bool {
     vfs.exists(path).unwrap()
+}
+
+/// Whether a journal lies beside the database whose first byte says that it counts (`hasHotJournal` of `pager.c`).
+pub fn has_hot_journal(vfs: &MemoryVfs) -> bool {
+    has_file(vfs, JOURNAL) && read_file(vfs, JOURNAL).first().is_some_and(|byte| *byte != 0)
 }

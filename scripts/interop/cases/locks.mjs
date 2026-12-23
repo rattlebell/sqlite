@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 
-import { expectAnswer, expectPagerPages, loadFilePages } from '../bench.mjs';
-import { createNotes, expectNotes, NEW_TEXT, OLD_TEXT, replaceText } from '../notes.mjs';
+import { expectAnswer, expectPagerPages, expectPagesInTransaction, loadFilePages } from '../bench.mjs';
+import { createWalNotes } from '../logs.mjs';
+import {
+  createNotes,
+  expectNotes,
+  NEW_TEXT,
+  OLD_TEXT,
+  replaceText,
+  replaceTextBySql,
+  startSqliteWithNotes,
+} from '../notes.mjs';
 
 const PAGE_SIZE = 1024;
 const BUSY = 'busy';
@@ -71,6 +81,8 @@ const createPagerParty = async (bench) =>
 
       return outcome;
     },
+
+    finish: () => pager.finish(),
   };
 };
 
@@ -111,6 +123,7 @@ const createSqliteParty = (bench) =>
     leave: () => ask('ROLLBACK;'),
     read: read,
     write: change,
+    finish: () => sqlite.finish(),
   };
 };
 
@@ -183,23 +196,55 @@ const checkLock = async (bench, lock, isHeldByPager) =>
   await expectOutcome(other.read(), '4', `what ${other.name} reads after that`);
 };
 
+const expectKeptOut = async (holder, other, when) =>
+{
+  await expectOutcome(other.read(), BUSY, `a read of ${other.name} ${when} of ${holder.name}`);
+  await expectOutcome(other.write(9), BUSY, `a write of ${other.name} ${when} of ${holder.name}`);
+};
+
+// In WAL mode the pager needs the database for itself, and sqlite3 a shared lock, each from its first transaction until
+// its end.
+const checkWalLock = async (bench, isHeldByPager) =>
+{
+  await createWalNotes(bench, PAGE_SIZE);
+  const pager = await createPagerParty(bench);
+  const sqlite = createSqliteParty(bench);
+  const [holder, other] = isHeldByPager ? [pager, sqlite] : [sqlite, pager];
+
+  await expectOutcome(holder.read(), '0', `a read of ${holder.name}`);
+  await expectKeptOut(holder, other, 'behind a read');
+  await expectOutcome(holder.hold('shared'), DONE, `a transaction of ${holder.name} that reads`);
+  await expectKeptOut(holder, other, 'beside a read');
+  await expectOutcome(holder.leave(), DONE, `the end of the read of ${holder.name}`);
+  await expectOutcome(holder.hold('reserved'), DONE, `a transaction of ${holder.name} that writes`);
+  await expectOutcome(holder.change(1), DONE, `the change of ${holder.name}`);
+  await expectKeptOut(holder, other, 'beside a write');
+  await expectOutcome(holder.commit(), DONE, `the commit of ${holder.name}`);
+  await expectKeptOut(holder, other, 'behind a commit');
+
+  // sqlite3 leaves the log where another program still holds a lock, so this also shows that a refused pager has none.
+  await holder.finish();
+  assert.ok(!existsSync(bench.walPath), `the log is gone behind ${holder.name}`);
+  await expectOutcome(other.read(), '1', `what ${other.name} reads after the end`);
+  await expectOutcome(other.write(2), DONE, `a write of ${other.name} after the end`);
+  await other.finish();
+  assert.ok(!existsSync(bench.walPath), `the log is gone behind ${other.name}`);
+  await expectNotes(bench.startSqlite(), OLD_TEXT);
+};
+
 // Both programs keep pages in memory between their transactions, and have to see that these are old.
 const checkSeenCommits = async (bench) =>
 {
-  const sqlite = bench.startSqlite();
-  await expectAnswer(sqlite, `PRAGMA page_size = ${PAGE_SIZE};`, '');
-  await createNotes(sqlite);
+  const sqlite = await startSqliteWithNotes(bench, PAGE_SIZE);
   const pager = await bench.startPager();
-  await expectAnswer(pager, 'begin read', 'ok');
-  await expectPagerPages(pager, await loadFilePages(bench, PAGE_SIZE));
-  await expectAnswer(pager, 'end', 'ok');
+  await expectPagesInTransaction(pager, await loadFilePages(bench, PAGE_SIZE));
 
-  await expectAnswer(sqlite, `UPDATE note SET body = '${NEW_TEXT}' || substr(body, 5);`, '');
+  await replaceTextBySql(sqlite, NEW_TEXT);
   await expectAnswer(pager, 'begin reserved', 'ok');
   await expectPagerPages(pager, await loadFilePages(bench, PAGE_SIZE));
 
   await expectNotes(sqlite, NEW_TEXT);
-  await replaceText({ bench: bench, pager: pager, pageSize: PAGE_SIZE, oldText: NEW_TEXT, newText: OLD_TEXT });
+  await replaceText({ pager: pager, oldText: NEW_TEXT, newText: OLD_TEXT });
   await expectAnswer(pager, 'commit', 'ok');
   await expectAnswer(pager, 'end', 'ok');
   await expectNotes(sqlite, OLD_TEXT);
@@ -210,5 +255,7 @@ export const lockCases = [
     { name: `locks: the pager holds ${lock} beside sqlite3`, run: (bench) => checkLock(bench, lock, true) },
     { name: `locks: sqlite3 holds ${lock} beside the pager`, run: (bench) => checkLock(bench, lock, false) },
   ]),
+  { name: 'locks: the pager keeps sqlite3 out in WAL mode', run: (bench) => checkWalLock(bench, true) },
+  { name: 'locks: sqlite3 keeps the pager out in WAL mode', run: (bench) => checkWalLock(bench, false) },
   { name: 'locks: each program sees the pages the other committed', run: checkSeenCommits },
 ];

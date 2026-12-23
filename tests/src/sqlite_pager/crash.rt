@@ -4,8 +4,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use rattlebell__sqlite_format::FormatVersion;
 use rattlebell__sqlite_pager::{
-    JournalMode, PageImage, Pager, PagerError, PagerOptions, PagerSettings, Synchronous, WriteIntent,
+    CheckpointMode, JournalMode, PageImage, Pager, PagerError, PagerOptions, PagerSettings, Synchronous, WriteIntent,
 };
 use rattlebell__sqlite_vfs::{OpenMode, SyncMode, Vfs};
 
@@ -14,29 +15,76 @@ use crate::crash_vfs::{Crash, CrashVfs};
 use crate::files::{plant_file, read_file};
 use crate::pages::page;
 
-use super::support::{new_database, open_with, settings, DATABASE, DISK_JOURNAL_MODES, SYNCHRONOUS_LEVELS};
+use super::support::{
+    new_database, open_with, settings, CommitMode, DATABASE, DISK_JOURNAL_MODES, SYNCHRONOUS_LEVELS,
+};
 
 /// Pages the cache holds, so few that every transaction writes into the file long before its commit.
 const SMALL_CACHE: usize = 3;
 
-/// The transactions of the chain, which a commit that answers `Ok` acknowledges.
-const CHAIN: [fn(&mut Pager, u32) -> Result<(), PagerError>; 3] = [create, grow, cut];
+/// A step of a chain on pages of the given size, which its `Ok` acknowledges.
+type Step = fn(&mut Pager, u32) -> Result<(), PagerError>;
+
+/// The transactions of the chain over the rollback journal.
+const JOURNAL_CHAIN: [Step; 3] = [create, grow, cut];
+
+/// The chain over the log, whose first two steps and whose last one go over the rollback journal.
+const LOG_CHAIN: [Step; 5] = [create, convert_to_log, grow, cut, convert_back];
+
+/// How many steps of `LOG_CHAIN` come before the first commit in the log.
+const STEPS_BEFORE_LOG: usize = 2;
 
 /// How the pager of a sweep works.
 #[derive(Debug, Clone, Copy)]
 struct Setup {
+    /// What the grown and the cut database are committed over. The journal of a change of the mode is always that of
+    /// `settings`.
+    mode: CommitMode,
     settings: PagerSettings,
     page_size: u32,
+}
+
+impl Setup {
+    fn over_journal(mode: JournalMode, synchronous: Synchronous, cache_limit: usize) -> Setup {
+        let settings = settings(mode, synchronous, cache_limit);
+        Setup { mode: CommitMode::Journal(mode), settings, page_size: 1024 }
+    }
+
+    /// Over the log, with a checkpoint from `auto_checkpoint_frames` frames on, beside a journal of `mode`.
+    fn over_log(mode: JournalMode, synchronous: Synchronous, auto_checkpoint_frames: u32) -> Setup {
+        let settings = settings(mode, synchronous, SMALL_CACHE);
+        let settings = PagerSettings { auto_checkpoint_frames, ..settings };
+        Setup { mode: CommitMode::Log, settings, page_size: 1024 }
+    }
+
+    fn chain(&self) -> &'static [Step] {
+        match self.mode {
+            CommitMode::Journal(_) => &JOURNAL_CHAIN,
+            CommitMode::Log => &LOG_CHAIN,
+        }
+    }
 }
 
 pub fn run() {
     check_device();
     for mode in DISK_JOURNAL_MODES {
         for synchronous in SYNCHRONOUS_LEVELS {
-            check_file_mode(Setup { settings: settings(mode, synchronous, SMALL_CACHE), page_size: 1024 });
+            check_file_mode(Setup::over_journal(mode, synchronous, SMALL_CACHE));
         }
-        check_file_mode(Setup { settings: settings(mode, Synchronous::Full, SMALL_CACHE), page_size: 4096 });
+        check_file_mode(Setup { page_size: 4096, ..Setup::over_journal(mode, Synchronous::Full, SMALL_CACHE) });
         check_power_loss_after_stop(mode);
+    }
+    // A checkpoint ends every commit in the log, the second one alone, and none.
+    for (auto_checkpoint_frames, is_in_file) in [(1, [true, true]), (12, [false, true]), (0, [false, false])] {
+        // Both leave a file of the journal beside the log.
+        for mode in [JournalMode::Persist, JournalMode::Truncate] {
+            for synchronous in SYNCHRONOUS_LEVELS {
+                check_log(Setup::over_log(mode, synchronous, auto_checkpoint_frames), is_in_file);
+            }
+        }
+    }
+    for mode in DISK_JOURNAL_MODES {
+        check_raised_level(mode);
     }
     for mode in [JournalMode::Memory, JournalMode::Off] {
         for synchronous in SYNCHRONOUS_LEVELS {
@@ -117,6 +165,30 @@ fn cut(pager: &mut Pager, _page_size: u32) -> Result<(), PagerError> {
     pager.commit()
 }
 
+/// Changes five pages of a database of at least six, and leaves its size.
+fn refill(pager: &mut Pager, _page_size: u32) -> Result<(), PagerError> {
+    pager.begin_write(WriteIntent::Reserved)?;
+    for number in 2..=6 {
+        fill_unseen(pager, number, 0xa0 + number as u8)?;
+    }
+    pager.commit()
+}
+
+fn convert_to_log(pager: &mut Pager, _page_size: u32) -> Result<(), PagerError> {
+    pager.end_read()?;
+    pager.convert_to(FormatVersion::WriteAheadLog)
+}
+
+fn convert_back(pager: &mut Pager, _page_size: u32) -> Result<(), PagerError> {
+    pager.end_read()?;
+    pager.convert_to(FormatVersion::RollbackJournal)
+}
+
+/// Every page as the open transaction sees it.
+fn pages_of(pager: &mut Pager) -> Result<Vec<PageImage>, PagerError> {
+    (1..=pager.page_count()).map(|number| pager.read(page(number))).collect()
+}
+
 impl CrashChain for Setup {
     /// Every page of a database.
     type State = Vec<PageImage>;
@@ -124,7 +196,7 @@ impl CrashChain for Setup {
     type Error = PagerError;
 
     fn step_count(&self) -> usize {
-        CHAIN.len()
+        self.chain().len()
     }
 
     fn open(&self, vfs: &CrashVfs) -> Result<Pager, PagerError> {
@@ -133,36 +205,44 @@ impl CrashChain for Setup {
     }
 
     fn run_step(&self, index: usize, mut pager: Pager, _vfs: &CrashVfs) -> Result<Pager, PagerError> {
-        CHAIN[index](&mut pager, self.page_size)?;
+        self.chain()[index](&mut pager, self.page_size)?;
         Ok(pager)
     }
 
     fn read_state(&self, vfs: &CrashVfs) -> Result<Vec<PageImage>, PagerError> {
         let mut pager = self.open(vfs)?;
         pager.begin_read()?;
-        (1..=pager.page_count()).map(|number| pager.read(page(number))).collect()
+        pages_of(&mut pager)
     }
 
     fn is_device_fault(error: &PagerError) -> bool {
         matches!(error, PagerError::Vfs(_))
     }
 
-    /// It does where the end of the journal is synced (https://sqlite.org/pragma.html#pragma_synchronous).
+    /// It does where the end of the journal is synced, or the log at each commit
+    /// (https://sqlite.org/pragma.html#pragma_synchronous).
     fn is_durable_at_once(&self) -> bool {
         let synchronous = self.settings.synchronous;
-        match self.settings.journal_mode {
-            JournalMode::Delete => synchronous == Synchronous::Extra,
-            JournalMode::Truncate => synchronous >= Synchronous::Full,
-            JournalMode::Persist => synchronous >= Synchronous::Normal,
-            JournalMode::Memory | JournalMode::Off => false,
+        match self.mode {
+            CommitMode::Journal(JournalMode::Delete) => synchronous == Synchronous::Extra,
+            CommitMode::Journal(JournalMode::Truncate) => synchronous >= Synchronous::Full,
+            CommitMode::Journal(JournalMode::Persist) => synchronous >= Synchronous::Normal,
+            CommitMode::Journal(JournalMode::Memory | JournalMode::Off) => false,
+            CommitMode::Log => synchronous >= Synchronous::Full,
         }
     }
 }
 
-/// The states of the chain, which have to be told apart by their size alone.
+/// The states of the chain, which have to be told apart by their size, or by the version bytes where the mode changes.
 fn distinct_states_of(setup: Setup) -> Vec<Vec<PageImage>> {
     let states = states_of(&setup);
-    assert_eq!(states.iter().map(|state| state.len()).collect::<Vec<usize>>(), vec![0, 9, 12, 6]);
+    let told: Vec<(usize, u8)> =
+        states.iter().map(|state| (state.len(), state.first().map_or(0, |first_page| first_page[18]))).collect();
+    let expected = match setup.mode {
+        CommitMode::Journal(_) => vec![(0, 0), (9, 1), (12, 1), (6, 1)],
+        CommitMode::Log => vec![(0, 0), (9, 1), (9, 2), (12, 2), (6, 2), (6, 1)],
+    };
+    assert_eq!(told, expected, "{:?}", setup);
     states
 }
 
@@ -199,12 +279,102 @@ fn check_file_mode(setup: Setup) {
     assert!(stops_in_recovery > 400, "{:?}", (setup, stops_in_recovery));
 }
 
+/// How far a chain has come when the step of an index answers `Ok`.
+struct Progress {
+    /// The steps of the device until then.
+    device_steps: usize,
+    /// Whether the file of the database has every page of the state.
+    is_in_file: bool,
+    /// The steps of the device after which no power loss takes back a state that is in the file, or `None` where the
+    /// chain ends before.
+    kept_from: Option<usize>,
+}
+
+fn progress_of(setup: Setup, states: &[Vec<PageImage>]) -> Vec<Progress> {
+    let vfs = CrashVfs::new(1);
+    let mut pager = setup.open(&vfs).unwrap();
+    let mut progress = Vec::new();
+    for (i, state) in states[1..].iter().enumerate() {
+        pager = setup.run_step(i, pager, &vfs).unwrap();
+        let device_steps = vfs.steps();
+        let is_in_file = read_file(&vfs, DATABASE) == state.iter().flat_map(|page| page.to_vec()).collect::<Vec<u8>>();
+        // Where a transaction that reads is open this does nothing. Behind the change to WAL mode it opens the log, as
+        // the step after it does else.
+        pager.begin_read().unwrap();
+        progress.push(Progress { device_steps, is_in_file, kept_from: Some(device_steps) });
+        // `Normal` does not sync the cut that ends a journal under `Truncate`. Of the first journal the second one
+        // does, of the second one the log when it opens, and of the last one nobody.
+        if setup.settings.journal_mode == JournalMode::Truncate {
+            match i {
+                1 => {
+                    progress[0].kept_from = Some(device_steps);
+                    progress[1].kept_from = Some(vfs.steps());
+                }
+                4 => progress[4].kept_from = None,
+                _ => {}
+            }
+        }
+    }
+    progress
+}
+
+/// The chain over the log. It takes back what a crash of the program or a power loss may take back by `synchronous`, as
+/// `check_file_mode` holds it for a journal, and differs from that in two places:
+///
+/// - Under `Normal` no commit in the log is synced before a checkpoint, so all of them behind the last one may go.
+/// - Under `Normal` a `PowerLoss` breaks no commit in the log, since each frame has a checksum over all its bytes and
+///   those before it. It still breaks a change of the mode, whose journal has one sync for its record and the count.
+///
+/// `is_logged_in_file` says of the two commits in the log whether a checkpoint ends them.
+fn check_log(setup: Setup, is_logged_in_file: [bool; 2]) {
+    let states = distinct_states_of(setup);
+    let progress = progress_of(setup, &states);
+    let [first, second] = is_logged_in_file;
+    let is_in_file: Vec<bool> = progress.iter().map(|progress| progress.is_in_file).collect();
+    assert_eq!(is_in_file, vec![true, true, first, second, true], "{:?}", setup);
+
+    let program = sweep(&setup, &states, Crash::Program, 1);
+    assert!(program.steps > 70, "{:?}", (setup, program.steps));
+    assert_eq!((program.broken, program.forgotten), (vec![], vec![]), "{:?}", setup);
+
+    let synchronous = setup.settings.synchronous;
+    let unordered = sweep(&setup, &states, Crash::PowerLoss, 100);
+    match synchronous {
+        Synchronous::Off => assert!(!unordered.broken.is_empty(), "{:?}", setup),
+        Synchronous::Normal => {
+            assert!(!unordered.broken.is_empty(), "{:?}", setup);
+            let steps_of_log = progress[STEPS_BEFORE_LOG - 1].device_steps + 1..=progress[3].device_steps;
+            let is_change_of_mode = |(stop, _): &(usize, u64)| !steps_of_log.contains(stop);
+            assert!(unordered.broken.iter().all(is_change_of_mode), "{:?}", (setup, &unordered.broken));
+        }
+        Synchronous::Full | Synchronous::Extra => {
+            assert_eq!((&unordered.broken, &unordered.forgotten), (&vec![], &vec![]), "{:?}", setup);
+        }
+    }
+    if synchronous == Synchronous::Normal {
+        let ordered = sweep(&setup, &states, Crash::OrderedPowerLoss, 100);
+        assert_eq!(ordered.broken, vec![], "{:?}", setup);
+        let context = (setup, &ordered.forgotten);
+        // Both commits in the log can go at once, unless the first one is in the file.
+        assert_eq!(ordered.forgotten.iter().any(|forgotten| forgotten.count > 1), !first, "{:?}", context);
+        for forgotten in ordered.forgotten.iter().chain(&unordered.forgotten) {
+            let is_kept =
+                |step: &Progress| step.is_in_file && step.kept_from.is_some_and(|steps| steps < forgotten.stop);
+            let kept = progress.iter().rposition(is_kept).map_or(0, |index| index + 1);
+            assert!(forgotten.acknowledged - forgotten.count >= kept, "{:?}", (setup, kept, forgotten));
+        }
+    }
+    // A recovery from the log writes little: one that is whole is only read.
+    let stops_in_recovery = sweep_recoveries(&setup, &states, worst_crash(synchronous));
+    assert!(stops_in_recovery > 30, "{:?}", (setup, stops_in_recovery));
+}
+
 /// The program stops, but the system goes on with writes that nobody synced, and the power goes while the next program
 /// recovers. From its sync of the journal on (`pagerSyncHotJournal` of `pager.c`) the database comes back whole.
 fn check_power_loss_after_stop(mode: JournalMode) {
-    let writer = Setup { settings: settings(mode, Synchronous::Off, SMALL_CACHE), page_size: 1024 };
-    let reader = Setup { settings: settings(mode, Synchronous::Full, SMALL_CACHE), page_size: 1024 };
-    let before = CHAIN.len() - 1;
+    let writer = Setup::over_journal(mode, Synchronous::Off, SMALL_CACHE);
+    let reader = Setup::over_journal(mode, Synchronous::Full, SMALL_CACHE);
+    let before = JOURNAL_CHAIN.len() - 1;
     let state = &distinct_states_of(writer)[before];
     let start = CrashVfs::new(1);
     writer.run(&start, 0, before);
@@ -214,7 +384,7 @@ fn check_power_loss_after_stop(mode: JournalMode) {
         for stop in 2.. {
             let vfs = start.after_crash(Crash::Program, 0);
             vfs.stop_at(step);
-            writer.run(&vfs, before, CHAIN.len());
+            writer.run(&vfs, before, JOURNAL_CHAIN.len());
             if !vfs.has_stopped() {
                 assert!(stops_in_recovery > 40, "{:?}", (mode, stops_in_recovery));
                 return;
@@ -236,10 +406,178 @@ fn check_power_loss_after_stop(mode: JournalMode) {
     }
 }
 
+/// The last call before the power goes.
+#[derive(Debug, Clone, Copy)]
+enum LastCall {
+    Commit,
+    Checkpoint(CheckpointMode),
+    Drop,
+}
+
+/// The calls that copy the log.
+const COPYING_CALLS: [LastCall; 3] = [
+    LastCall::Checkpoint(CheckpointMode::Passive),
+    LastCall::Checkpoint(CheckpointMode::Truncate),
+    LastCall::Drop,
+];
+
+const LAST_CALLS: [LastCall; 4] = [
+    LastCall::Commit,
+    LastCall::Checkpoint(CheckpointMode::Passive),
+    LastCall::Checkpoint(CheckpointMode::Truncate),
+    LastCall::Drop,
+];
+
+/// A commit with the checkpoint behind it, each at a level of its own.
+#[derive(Clone, Copy)]
+struct CopiedCommit {
+    commit: Step,
+    synchronous: Synchronous,
+    checkpoint: (Synchronous, CheckpointMode),
+}
+
+/// The commit `commit` at `synchronous`, with a checkpoint at the level and of the mode of `checkpoint` behind it.
+fn copied(commit: Step, synchronous: Synchronous, checkpoint: (Synchronous, CheckpointMode)) -> CopiedCommit {
+    CopiedCommit { commit, synchronous, checkpoint }
+}
+
+/// How the level of a database in WAL mode rises to `Full`.
+#[derive(Clone)]
+struct Raise {
+    /// The level at which the database is made and the log opens.
+    first_level: Synchronous,
+    before: Vec<CopiedCommit>,
+    /// Whether the program then crashes and the next one opens at `Full` what the system still holds.
+    has_crash: bool,
+    /// The commits at `Full`.
+    behind: &'static [Step],
+    page_count: usize,
+}
+
+/// The level rises from `Off`, which leaves everything to the system. From the first commit, checkpoint, or drop at the
+/// new level on, no power loss may take back a commit: neither one in the log, nor one that a checkpoint under `Off`
+/// copied into the file, nor by a journal or an older log that comes back.
+fn check_raised_level(mode: JournalMode) {
+    let uncopied = Raise {
+        first_level: Synchronous::Off,
+        before: Vec::new(),
+        has_crash: false,
+        behind: &[grow],
+        page_count: 12,
+    };
+    for last_call in LAST_CALLS {
+        check_raise(mode, &uncopied, last_call);
+    }
+    // Under `Full` the log opens over a file that is durable, until a checkpoint under `Off` writes into it.
+    // Behind the raise the database of twelve pages is cut to six, and that of six stays as large.
+    let cases: [(Synchronous, Vec<CopiedCommit>, usize, &'static [Step]); 5] = [
+        (
+            Synchronous::Off,
+            vec![copied(grow, Synchronous::Off, (Synchronous::Off, CheckpointMode::Passive))],
+            12,
+            &[cut],
+        ),
+        (
+            Synchronous::Full,
+            vec![copied(grow, Synchronous::Off, (Synchronous::Off, CheckpointMode::Passive))],
+            12,
+            &[cut],
+        ),
+        // The log has the commit durably, but is cut before the file has it so.
+        (
+            Synchronous::Full,
+            vec![copied(grow, Synchronous::Full, (Synchronous::Off, CheckpointMode::Truncate))],
+            12,
+            &[cut],
+        ),
+        // The log has the first commit durably, and the second one starts it anew over the frames of that.
+        (
+            Synchronous::Full,
+            vec![
+                copied(grow, Synchronous::Full, (Synchronous::Full, CheckpointMode::Passive)),
+                copied(cut, Synchronous::Off, (Synchronous::Off, CheckpointMode::Passive)),
+            ],
+            6,
+            &[refill],
+        ),
+        // As the case before it, but the log ends empty.
+        (
+            Synchronous::Full,
+            vec![
+                copied(grow, Synchronous::Full, (Synchronous::Full, CheckpointMode::Passive)),
+                copied(cut, Synchronous::Off, (Synchronous::Off, CheckpointMode::Truncate)),
+            ],
+            6,
+            &[refill],
+        ),
+    ];
+    for (first_level, before, page_count, behind) in cases {
+        for has_crash in [false, true] {
+            let raise = Raise { first_level, before: before.clone(), has_crash, behind: &[], page_count };
+            for last_call in COPYING_CALLS {
+                check_raise(mode, &raise, last_call);
+            }
+            let raise = Raise { behind, page_count: 6, ..raise };
+            for last_call in LAST_CALLS {
+                check_raise(mode, &raise, last_call);
+            }
+        }
+    }
+}
+
+fn check_raise(mode: JournalMode, raise: &Raise, last_call: LastCall) {
+    let writer = Setup::over_log(mode, raise.first_level, 0);
+    let reader = Setup::over_log(mode, Synchronous::Full, 0);
+    let vfs = CrashVfs::new(1);
+    let mut pager = writer.open(&vfs).unwrap();
+    create(&mut pager, writer.page_size).unwrap();
+    convert_to_log(&mut pager, writer.page_size).unwrap();
+    // The log opens.
+    pager.begin_read().unwrap();
+    for copied in &raise.before {
+        pager.change_settings(|settings| settings.synchronous = copied.synchronous);
+        (copied.commit)(&mut pager, writer.page_size).unwrap();
+        pager.end_read().unwrap();
+        let (synchronous, checkpoint_mode) = copied.checkpoint;
+        pager.change_settings(|settings| settings.synchronous = synchronous);
+        pager.checkpoint(checkpoint_mode).unwrap();
+    }
+    if raise.has_crash {
+        // The drop then does nothing, and what nobody synced is still not durable.
+        vfs.stop_at(0);
+        drop(pager);
+        vfs.stop_at(usize::MAX);
+        pager = reader.open(&vfs).unwrap();
+    }
+    pager.change_settings(|settings| settings.synchronous = Synchronous::Full);
+    for commit in raise.behind {
+        commit(&mut pager, writer.page_size).unwrap();
+    }
+    pager.begin_read().unwrap();
+    let committed = pages_of(&mut pager).unwrap();
+    assert_eq!(committed.len(), raise.page_count);
+    pager.end_read().unwrap();
+    match last_call {
+        LastCall::Commit => {}
+        LastCall::Checkpoint(checkpoint_mode) => {
+            pager.checkpoint(checkpoint_mode).unwrap();
+        }
+        LastCall::Drop => drop(pager),
+    }
+    let copied: Vec<_> = raise.before.iter().map(|copied| (copied.synchronous, copied.checkpoint)).collect();
+    let context = (mode, raise.first_level, copied, raise.has_crash, raise.behind.len(), last_call);
+    for crash in [Crash::OrderedPowerLoss, Crash::PowerLoss] {
+        for seed in 0..200 {
+            let left = reader.read(&vfs.after_crash(crash, seed));
+            assert!(left.as_ref() == Some(&committed), "{:?}", (&context, crash, seed));
+        }
+    }
+}
+
 /// Without a journal in a file nothing undoes a commit that a crash stopped: the answer is any but a panic. Before the
 /// commit writes the file has not changed, and a commit that answered `Ok` stays.
 fn check_mode_without_file(mode: JournalMode, synchronous: Synchronous) {
-    let setup = Setup { settings: settings(mode, synchronous, 500), page_size: 1024 };
+    let setup = Setup::over_journal(mode, synchronous, 500);
     let states = distinct_states_of(setup);
     let start = CrashVfs::new(1);
     setup.run(&start, 0, 1);
@@ -255,7 +593,7 @@ fn check_mode_without_file(mode: JournalMode, synchronous: Synchronous) {
     assert_eq!(vfs.steps(), 0);
     drop(pager);
 
-    for count in 2..=CHAIN.len() {
+    for count in 2..=JOURNAL_CHAIN.len() {
         let vfs = start.after_crash(Crash::Program, 0);
         assert_eq!(setup.run(&vfs, 1, count), count - 1);
         assert!(setup.read(&vfs.after_crash(Crash::Program, 0)).as_ref() == Some(&states[count]));

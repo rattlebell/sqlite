@@ -8,9 +8,10 @@ use rattlebell__sqlite_wal::{CheckpointMode, WalError, WalSync};
 
 use crate::crash_sweep::{states_of, sweep, sweep_recoveries, CrashChain, Forgotten};
 use crate::crash_vfs::{Crash, CrashVfs};
+use crate::logs::PAGE_SIZE;
 use crate::pages::page;
 
-use super::support::{marks, LoggedDatabase, PAGE_SIZE, SYNC_LEVELS};
+use super::support::{marks, LoggedDatabase, SYNC_LEVELS};
 
 /// Pages, each given as its number and the byte it repeats.
 type Pages = &'static [(u32, u8)];
@@ -78,6 +79,7 @@ pub fn run() {
     }
     check_deleted_log_stays_away();
     check_lost_commits_stay_lost();
+    check_changes_of_level();
 }
 
 impl Step {
@@ -318,5 +320,184 @@ fn check_deleted_log_stays_away() {
             let left = marks(&chain.read_state(&vfs.after_crash(Crash::PowerLoss, seed)).unwrap());
             assert_eq!(left, vec![3, 2], "{:?}", (sync, seed));
         }
+    }
+}
+
+/// A step at a level of its own.
+#[derive(Debug, Clone, Copy)]
+enum LeveledStep {
+    Commit(WalSync),
+    Checkpoint(CheckpointMode, WalSync),
+    /// The program crashes and the next one opens the files, of which the system still holds what nobody synced.
+    Reopen,
+    /// A commit whose last page is refused, and its rollback.
+    FailedCommit(WalSync),
+    /// A commit, and a checkpoint that a reader keeps from it.
+    CheckpointBesideReader(WalSync),
+    /// A commit at the level `writer`, with a checkpoint at another one before its pages.
+    CommitAroundCheckpoint { writer: WalSync, checkpoint: WalSync },
+}
+
+/// What a power loss may leave of a database whose steps have levels of their own.
+struct Promise {
+    /// The marks after each commit, from the empty database on.
+    states: Vec<Vec<u8>>,
+    /// The oldest of `states` that a power loss may bring back.
+    oldest: usize,
+    /// Whether nothing was written at `WalSync::Never` since the last step that settles. Else anything may be left.
+    holds: bool,
+}
+
+impl Promise {
+    fn newest(&self) -> usize {
+        self.states.len() - 1
+    }
+
+    /// Notes the begin of a step at `level`. Above `WalSync::Never` it settles what is not.
+    fn note_begin(&mut self, level: WalSync) {
+        if level == WalSync::Never {
+            self.holds = false;
+        } else if !self.holds {
+            self.holds = true;
+            self.oldest = self.newest();
+        }
+    }
+
+    /// The pages of the next commit: every page of the first one, then two of the three.
+    fn next_pages(&self) -> Vec<(u32, u8)> {
+        let byte = self.states.len() as u8;
+        match self.newest() {
+            0 => vec![(1, byte), (2, byte), (3, byte)],
+            newest => vec![(1, byte), (2 + newest as u32 % 2, byte)],
+        }
+    }
+
+    /// Notes that `pages` were committed at `level`.
+    fn note_commit(&mut self, pages: &[(u32, u8)], level: WalSync) {
+        self.note_begin(level);
+        let mut state = self.states[self.newest()].clone();
+        state.resize(3, 0);
+        for (number, byte) in pages {
+            state[*number as usize - 1] = *byte;
+        }
+        self.states.push(state);
+        if level == WalSync::Commits {
+            self.oldest = self.newest();
+        }
+    }
+
+    /// Whether `pages` are a state that a power loss may leave.
+    fn keeps(&self, pages: &[Vec<u8>]) -> bool {
+        self.states[self.oldest..].iter().any(|state| {
+            let images: Vec<Vec<u8>> = state.iter().map(|byte| vec![*byte; PAGE_SIZE]).collect();
+            images == pages
+        })
+    }
+}
+
+/// Runs `step` on `database`, notes in `promise` what it promises, and gives the database on.
+fn run_leveled_step(
+    step: LeveledStep,
+    mut database: LoggedDatabase,
+    files: &SharedVfs,
+    promise: &mut Promise,
+) -> Result<LoggedDatabase, WalError> {
+    let pages = promise.next_pages();
+    match step {
+        LeveledStep::Commit(level) => {
+            database.commit(&pages, 3, level)?;
+            promise.note_commit(&pages, level);
+        }
+        LeveledStep::Checkpoint(mode, level) => {
+            checkpoint_all(&mut database, mode, level)?;
+            promise.note_begin(level);
+            if promise.holds {
+                promise.oldest = promise.newest();
+            }
+        }
+        LeveledStep::Reopen => return LoggedDatabase::open(files),
+        LeveledStep::FailedCommit(level) => {
+            let mut transaction = database.begin_write(level)?;
+            let images = [(page(1), &[0xe1; PAGE_SIZE][..]), (page(2), &[0xe2; 1][..])];
+            assert!(database.wal.commit(&mut transaction, &images, page(2)).is_err());
+            database.wal.roll_back(&mut transaction)?;
+            database.wal.end(transaction)?;
+            promise.note_begin(level);
+        }
+        LeveledStep::CheckpointBesideReader(level) => {
+            let reader = database.wal.begin_read();
+            database.commit(&pages, 3, level)?;
+            database.wal.checkpoint(&mut database.file, CheckpointMode::Passive, level)?;
+            database.wal.end(reader)?;
+            promise.note_commit(&pages, level);
+        }
+        LeveledStep::CommitAroundCheckpoint { writer, checkpoint } => {
+            let mut transaction = database.begin_write(writer)?;
+            promise.note_begin(writer);
+            database.wal.checkpoint(&mut database.file, CheckpointMode::Passive, checkpoint)?;
+            promise.note_begin(checkpoint);
+            database.commit_in(&mut transaction, &pages, 3)?;
+            database.wal.end(transaction)?;
+            promise.note_commit(&pages, writer);
+        }
+    }
+    Ok(database)
+}
+
+/// Runs `steps` behind a commit that the log and the database file have durably, and holds the promise of the last one.
+fn check_leveled_steps(steps: &[LeveledStep], seeds: u64) {
+    let chain = LogChain { sync: WalSync::Commits };
+    let vfs = CrashVfs::new(1);
+    let files: SharedVfs = Arc::new(vfs.clone());
+    let mut database = chain.open(&vfs).unwrap();
+    let mut promise = Promise { states: vec![vec![]], oldest: 0, holds: true };
+    let start =
+        [LeveledStep::Commit(WalSync::Commits), LeveledStep::Checkpoint(CheckpointMode::Passive, WalSync::Commits)];
+    for step in start.iter().chain(steps) {
+        database = run_leveled_step(*step, database, &files, &mut promise).unwrap();
+    }
+    assert_eq!(Some(&marks(&database.pages().unwrap())), promise.states.last(), "{:?}", steps);
+    if !promise.holds {
+        return;
+    }
+    for crash in [Crash::OrderedPowerLoss, Crash::PowerLoss] {
+        for seed in 0..seeds {
+            let left = chain.read_state(&vfs.after_crash(crash, seed)).unwrap();
+            assert!(promise.keeps(&left), "{:?}", (steps, crash, seed));
+        }
+    }
+}
+
+/// Calls `check` with every sequence of `length` of the `steps`.
+fn for_each_sequence(steps: &[LeveledStep], length: u32, mut check: impl FnMut(&[LeveledStep])) {
+    for number in 0..steps.len().pow(length) {
+        let sequence: Vec<LeveledStep> =
+            (0..length).map(|place| steps[number / steps.len().pow(place) % steps.len()]).collect();
+        check(&sequence);
+    }
+}
+
+/// The level changes from one step to the next. From the first step above `WalSync::Never` on, no power loss takes back
+/// or damages a commit before it, whatever level wrote that, and the later ones go as their own level says.
+fn check_changes_of_level() {
+    let mut steps = vec![LeveledStep::Reopen];
+    for level in SYNC_LEVELS {
+        steps.push(LeveledStep::Commit(level));
+        for mode in [CheckpointMode::Passive, CheckpointMode::Truncate] {
+            steps.push(LeveledStep::Checkpoint(mode, level));
+        }
+    }
+    for length in 1..=4 {
+        for_each_sequence(&steps, length, |sequence| check_leveled_steps(sequence, 10));
+    }
+    for level in SYNC_LEVELS {
+        steps.push(LeveledStep::FailedCommit(level));
+        steps.push(LeveledStep::CheckpointBesideReader(level));
+        for checkpoint in SYNC_LEVELS {
+            steps.push(LeveledStep::CommitAroundCheckpoint { writer: level, checkpoint });
+        }
+    }
+    for length in 1..=3 {
+        for_each_sequence(&steps, length, |sequence| check_leveled_steps(sequence, 10));
     }
 }
