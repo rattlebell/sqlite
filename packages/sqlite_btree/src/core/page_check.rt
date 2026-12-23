@@ -1,0 +1,142 @@
+#![dialect(Rust)]
+
+use std::ops::Range;
+
+use rattlebell__sqlite_format::{
+    get_u32, put_u32, CellFields, FormatError, PageGeometry, PageHeader, PageNumber, PageRole,
+};
+
+use crate::core::integrity_fault::{FaultPlace, IntegrityFault};
+use crate::core::page_edit;
+
+/// The bytes of the number of the right child, which ends the header of an interior page.
+const CHILD_LENGTH: usize = 4;
+
+/// The fewest bytes the header of a record takes: its own length and one serial type.
+const MIN_RECORD_HEADER: u8 = 2;
+
+/// A page of a tree as the integrity check reads it: with the numbers of other pages as they stand, 0 too, and each
+/// cell on its own, so that one damaged cell hides no other.
+pub struct PageCheck<'a> {
+    image: &'a [u8],
+    number: PageNumber,
+    /// The right child in it is not that of the page where that is 0.
+    header: PageHeader,
+    geometry: &'a PageGeometry,
+}
+
+/// A cell and the bytes of its page it takes.
+pub struct CheckedCell {
+    /// The bytes.
+    pub range: Range<usize>,
+    /// What stands in it.
+    pub fields: CellFields,
+}
+
+impl<'a> PageCheck<'a> {
+    /// The page `number`, whose bytes are `image`. A fault here leaves nothing on the page to check.
+    pub fn new(
+        image: &'a [u8],
+        number: PageNumber,
+        root: PageNumber,
+        geometry: &'a PageGeometry,
+    ) -> Result<PageCheck<'a>, IntegrityFault> {
+        let place = FaultPlace::Page { root, page: number };
+        let header = match read_header(image, number, geometry) {
+            Ok(header) => header,
+            // `btreeComputeFreeSpace` finds these two, after `btreeInitPage` found no other.
+            Err(FormatError::ContentStart { .. } | FormatError::FragmentedBytes { .. }) => {
+                return Err(IntegrityFault::FreeBytes { place });
+            }
+            Err(_) => return Err(IntegrityFault::NoTreePage { place }),
+        };
+        if page_edit::free_bytes(image, &header, geometry).is_err() {
+            return Err(IntegrityFault::FreeBytes { place });
+        }
+        Ok(PageCheck { image, number, header, geometry })
+    }
+
+    /// The number of cells.
+    pub fn cell_count(&self) -> usize {
+        self.header.cell_count
+    }
+
+    /// The number of the right child, on an interior page.
+    pub fn right_child(&self) -> Option<u32> {
+        self.header.right_child()?;
+        get_u32(self.image, right_child_offset(&self.header))
+    }
+
+    /// The cell `index`, which is below the number of cells. The faults name `place`.
+    pub fn cell(&self, index: usize, place: FaultPlace) -> Result<CheckedCell, IntegrityFault> {
+        let offset = match self.header.cell_offset(self.image, index) {
+            Ok(offset) => offset,
+            Err(FormatError::CellOffset { offset }) => {
+                let most = self.geometry.usable_size() - 4;
+                return Err(IntegrityFault::CellOffset { place, offset, least: self.header.content_start, most });
+            }
+            Err(_) => return Err(IntegrityFault::CellPastEnd { place }),
+        };
+        let Ok(fields) = CellFields::parse(self.image, offset, self.header.kind(), self.geometry) else {
+            return Err(IntegrityFault::CellPastEnd { place });
+        };
+        if fields.payload_length > 0 && self.image[fields.local_start] < MIN_RECORD_HEADER {
+            return Err(IntegrityFault::RecordHeader { place });
+        }
+        Ok(CheckedCell { range: offset..offset + fields.length, fields })
+    }
+
+    /// How many pages the overflow chain of a cell with `fields` needs.
+    pub fn chain_length(&self, fields: &CellFields) -> u64 {
+        self.geometry.overflow_page_count(self.header.kind(), fields.payload_length)
+    }
+
+    /// Whether `cells`, the bytes of every cell, and the free blocks take each byte of the cell content once, but for
+    /// as many as the page states as fragments.
+    pub fn content_faults(&self, cells: Vec<Range<usize>>) -> Vec<IntegrityFault> {
+        let mut taken = cells;
+        // `new` has read every free block.
+        for block in self.header.free_blocks(self.image).flatten() {
+            taken.push(block.offset..block.offset + block.size);
+        }
+        taken.sort_by_key(|range| (range.start, range.end));
+        let mut faults = Vec::new();
+        let mut fragments = 0;
+        let mut end = self.header.content_start;
+        for (index, range) in taken.iter().enumerate() {
+            if range.start < end {
+                faults.push(IntegrityFault::SharedBytes { page: self.number, offset: range.start });
+                // As SQLite, which counts the fragments all the same where the last range is the one that overlaps.
+                if index + 1 < taken.len() {
+                    return faults;
+                }
+                break;
+            }
+            fragments += range.start - end;
+            end = range.end;
+        }
+        fragments += self.geometry.usable_size() - end;
+        let stated = self.header.fragmented_bytes;
+        if fragments != usize::from(stated) {
+            faults.push(IntegrityFault::Fragments { page: self.number, found: fragments, stated });
+        }
+        faults
+    }
+}
+
+/// The header of a page, read also where the number of the right child is 0, which `PageHeader::parse` refuses.
+fn read_header(image: &[u8], number: PageNumber, geometry: &PageGeometry) -> Result<PageHeader, FormatError> {
+    let parsed = PageHeader::parse(image, number, geometry);
+    if parsed != Err(FormatError::MissingPage) {
+        return parsed;
+    }
+    let interior = PageRole::TableInterior { right_child: PageNumber::FIRST };
+    let mut with_child = image.to_vec();
+    let offset = right_child_offset(&PageHeader::empty(interior, number, geometry));
+    put_u32(&mut with_child, offset, PageNumber::FIRST.get());
+    PageHeader::parse(&with_child, number, geometry)
+}
+
+fn right_child_offset(interior: &PageHeader) -> usize {
+    interior.pointers_start() - CHILD_LENGTH
+}
