@@ -1,0 +1,154 @@
+//! Statements that nest as deep as they can, and damaged ones: each is an answer, never a panic or a stack that
+//! overflows.
+
+use std::cmp::Ordering;
+
+use rattlebell__sqlite_syntax::{parse, ParseErrorKind, ParseSettings, Statement};
+use rattlebell__sqlite_vfs::MemoryVfs;
+
+use crate::lawful::{hashes_alike, is_same};
+use crate::pages::for_each_damage;
+use crate::random::below;
+use crate::sqlite_syntax::same_tree::is_same_tree;
+
+/// The most levels of expressions in a tree.
+const MAXIMUM_TREE_DEPTH: usize = 4000;
+
+/// What stands around an expression: before it and behind it. Behind it the parser needs no more of its stack.
+const OPERATORS: [&str; 6] = ["+1", " COLLATE c", " NOT LIKE 1", " BETWEEN 1 AND 2", " IN t", " ISNULL"];
+
+/// What nests until the stack of the parser is full, with a count that just fits.
+const NESTINGS: [(&str, &str, &str, usize); 9] = [
+    ("SELECT ", "(", ",1)", 2400),
+    ("SELECT ", "f(", ")", 800),
+    ("SELECT ", "CASE WHEN 1 THEN ", " END", 490),
+    ("SELECT ", "(SELECT ", ")", 490),
+    ("SELECT ", "EXISTS (SELECT 1 FROM t JOIN t ON ", ")", 220),
+    ("SELECT ", "f() OVER (ORDER BY ", ")", 270),
+    ("SELECT ", "(WITH a AS (SELECT ", ") SELECT 1)", 240),
+    ("SELECT 1 FROM ", "(SELECT * FROM ", ")", 410),
+    ("SELECT 1 FROM ", "(", ",t) AS q", 1200),
+];
+
+/// Statements that hold most kinds of tokens and brackets.
+const STATEMENTS: [&str; 8] = [
+    "WITH a(b) AS NOT MATERIALIZED (VALUES (1),(-2.5e3)) SELECT DISTINCT a.*,\"c d\" e FROM a LEFT JOIN [f g] USING (b);",
+    "SELECT sum(x) FILTER (WHERE y) OVER (PARTITION BY z ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES), ?1, :n",
+    "SELECT CASE x'00ff' WHEN 'it''s' THEN a->>'$.b' ELSE NOT b END IN (SELECT 1 UNION ALL SELECT 2 ORDER BY 1 LIMIT 3)",
+    "INSERT OR IGNORE INTO t AS u(a,b) VALUES (1,2) ON CONFLICT (a) DO UPDATE SET (a,b)=(1,2) WHERE 1 RETURNING *",
+    "CREATE TABLE t(a INTEGER(3) PRIMARY KEY DESC, b AS (a+1) STORED, CHECK (a <> b), UNIQUE (a, b)) STRICT",
+    "CREATE TRIGGER r INSTEAD OF UPDATE OF a ON t WHEN new.a BEGIN DELETE FROM t WHERE a GLOB '*'; SELECT 1; END",
+    "CREATE VIRTUAL TABLE v USING m(a b, (c, d), 'e');",
+    "ALTER TABLE t ADD COLUMN c TEXT DEFAULT (1) COLLATE nocase REFERENCES u(x) ON DELETE SET NULL DEFERRABLE",
+];
+
+/// Bytes that open something, end the text, or belong to no token.
+const HOSTILE_BYTES: [u8; 14] = *b"\0'\"`[](;/*-\x0b\xff8";
+
+pub fn run() {
+    check_deepest_trees();
+    check_endless_nestings();
+    check_damaged_statements();
+    check_exchanged_tokens();
+}
+
+fn parse_whole(text: &str) -> Statement {
+    match parse(text.as_bytes(), &ParseSettings::default()) {
+        Ok(parsed) => parsed.statement.unwrap(),
+        Err(error) => panic!("{}: {}", error, &text[..text.len().min(200)]),
+    }
+}
+
+/// An expression of so many levels. A row value lets SQLite count the height from the start again.
+fn build_expression(operator: &str, levels: usize) -> String {
+    let mut text = "a".to_string();
+    for level in 1..levels {
+        if level % 490 == 0 {
+            text = format!("({},1)", text);
+        } else {
+            text.push_str(operator);
+        }
+    }
+    text
+}
+
+/// Each works on the stack of the main thread, of 8 MB.
+fn check_deepest_trees() {
+    for operator in OPERATORS {
+        check_deep_tree(&format!("SELECT {}", build_expression(operator, MAXIMUM_TREE_DEPTH)));
+        let refused = format!("SELECT {}", build_expression(operator, MAXIMUM_TREE_DEPTH + 1));
+        let error = parse(refused.as_bytes(), &ParseSettings::default()).unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::TreeTooDeep { maximum: MAXIMUM_TREE_DEPTH as u32 }, "{}", operator);
+        assert_eq!(
+            error.to_string(),
+            "statement nests too deep: the tree holds at most 4000 levels of expressions",
+        );
+    }
+    for (beginning, before, behind, count) in NESTINGS {
+        check_deep_tree(&format!("{}{}t{}", beginning, before.repeat(count), behind.repeat(count)));
+    }
+}
+
+/// Prints, parses again, compares, clones, hashes, formats, and drops the tree.
+fn check_deep_tree(text: &str) {
+    let statement = parse_whole(text);
+    let printed = statement.to_sql().to_string();
+    let statement_again = parse_whole(&printed);
+    assert!(is_same_tree(&statement, &statement_again), "{}", &text[..200]);
+    let copy = statement.clone();
+    assert!(is_same(&copy, &statement), "{}", &text[..200]);
+    assert!(hashes_alike(&copy, &statement), "{}", &text[..200]);
+    assert!(copy.cmp(&statement) == Ordering::Equal, "{}", &text[..200]);
+}
+
+/// A text that never ends to nest is refused, however long it is.
+fn check_endless_nestings() {
+    let settings = ParseSettings::default();
+    for (beginning, before, _, _) in NESTINGS {
+        let text = format!("{}{}", beginning, before.repeat(100_000));
+        let error = parse(text.as_bytes(), &settings).unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::ParserTooDeep, "{}", before);
+    }
+    for operator in OPERATORS {
+        let text = format!("SELECT a{}", operator.repeat(100_000));
+        let error = parse(text.as_bytes(), &settings).unwrap_err();
+        assert_eq!(error.kind, ParseErrorKind::ExpressionTooDeep { maximum: 1000 }, "{}", operator);
+    }
+}
+
+/// What is taken all the same prints to the same tree.
+fn check_answer(text: &[u8]) {
+    let settings = ParseSettings::default();
+    let Ok(parsed) = parse(text, &settings) else { return };
+    assert!(parsed.tail <= text.len());
+    let Some(statement) = parsed.statement else { return };
+    let printed = statement.to_sql();
+    match parse(printed.as_bytes(), &settings) {
+        Ok(parsed) => assert!(is_same_tree(&statement, &parsed.statement.unwrap()), "{:?}\n{:?}", text, printed),
+        Err(error) => panic!("{}: {:?}\n{:?}", error, text, printed),
+    }
+}
+
+fn check_damaged_statements() {
+    for statement in STATEMENTS {
+        parse_whole(statement);
+        for end in 0..statement.len() {
+            check_answer(&statement.as_bytes()[..end]);
+        }
+        for_each_damage(statement.as_bytes(), &HOSTILE_BYTES, check_answer);
+    }
+}
+
+/// Words of all statements side by side.
+fn check_exchanged_tokens() {
+    let source = MemoryVfs::new(0x786, 0);
+    let words: Vec<&str> = STATEMENTS.iter().flat_map(|statement| statement.split_inclusive([' ', '(', ','])).collect();
+    for _ in 0..20_000 {
+        let mut chosen = STATEMENTS[below(&source, STATEMENTS.len())].split_inclusive([' ', '(', ',']).collect::<Vec<_>>();
+        for _ in 0..1 + below(&source, 3) {
+            let place = below(&source, chosen.len());
+            chosen[place] = words[below(&source, words.len())];
+        }
+        check_answer(chosen.concat().as_bytes());
+    }
+}
