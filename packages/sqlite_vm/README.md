@@ -167,6 +167,11 @@ comparison.
   the place of every cursor, so the statements that read would end.
 - `COMMIT` that finds another program in its way is `VmError::Btree` with `PagerError::Busy` and leaves the transaction
   open. The next step tries again.
+- A commit that fails on the file system may stand all the same, as in SQLite: the answer is that fault, and the next
+  statement finds all changes of the transaction or none.
+- A database in WAL mode runs every program as another one does, and belongs to this one connection, as the README of
+  [`rattlebell__sqlite_pager`](../sqlite_pager/README.md) says. No instruction changes the mode or copies the log, and
+  `sqlite_btree` passes neither on. So a caller changes the mode before it gives the pager to the trees.
 
 ## Assumptions and limits
 
@@ -185,7 +190,7 @@ comparison.
 - `LIKE` and `GLOB` are functions and stand with them, in a later package.
 - Not there either: virtual tables, auxiliary data of functions, the hooks and the shared cache of a connection, sorter
   threads, `NULLS LAST` as a flag of a key, a conversion of whole texts between encodings, count estimates, `VACUUM`,
-  `ATTACH` by SQL, and databases in WAL mode.
+  `ATTACH` by SQL, `OP_JournalMode`, and `OP_Checkpoint`.
 
 ## License
 
