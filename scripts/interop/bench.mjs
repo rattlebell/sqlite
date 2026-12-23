@@ -91,6 +91,8 @@ export const openBench = async (programs) =>
       return trees;
     },
 
+    startValues: () => startTestProgram('values'),
+
     close: async () =>
     {
       await Promise.all(started.map((program) => program.kill()));
@@ -133,6 +135,15 @@ export const expectText = (actual, expected, subject) =>
 export const expectAnswer = async (program, command, expected) =>
 {
   expectText(await program.ask(command), expected, `the answer of ${program.name} to "${command}"`);
+};
+
+// The value of an answer that is ok, which may be empty. A command may carry thousands of values.
+export const askForValue = async (program, command) =>
+{
+  const answer = await program.ask(command);
+  assert.match(answer, /^ok(?: |$)/u, `the answer of ${program.name} to "${shortenAroundDifference(command, '')}"`);
+
+  return answer.slice('ok '.length);
 };
 
 // Has the trees leave the database they have open, if any, and open the one of the bench anew, as openSqlite does.

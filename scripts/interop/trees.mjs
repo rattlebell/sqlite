@@ -1,4 +1,4 @@
-import { toWordSql } from './values.mjs';
+import { toOrderSql, toWordsSql } from './values.mjs';
 
 // A tree is { name, table, type, kind, columns, sql }: what sqlite_schema says of it, kind for the kind of its pages,
 // table or index, and the columns of its records. One of keys has order besides, for the commands of the test program,
@@ -16,19 +16,18 @@ const createTable = (name, columns) =>
   };
 };
 
-// A term is { column, collation, direction }.
-const createIndex = (name, table, terms) =>
+const createIndex = (name, table, columns, order) =>
 {
-  const sqlTerms = terms.map((term) => `${term.column} COLLATE ${term.collation} ${term.direction}`).join(', ');
+  const sqlTerms = toOrderSql(order, columns);
 
   return {
     name: name,
     table: table,
     type: 'index',
     kind: 'index',
-    columns: [...terms.map((term) => term.column), 'rowid'],
+    columns: [...columns, 'rowid'],
     sql: `CREATE INDEX ${name} ON ${table}(${sqlTerms})`,
-    order: [...terms.map((term) => `${term.collation}:${term.direction}`), 'binary:asc'].join(','),
+    order: `${order},binary:asc`,
     sqlOrder: `${sqlTerms}, rowid`,
   };
 };
@@ -36,12 +35,9 @@ const createIndex = (name, table, terms) =>
 export const itemTable = createTable('item', ['a', 'b', 'c']);
 
 export const itemIndexes = [
-  createIndex('item_pair', 'item', [
-    { column: 'a', collation: 'binary', direction: 'asc' },
-    { column: 'b', collation: 'binary', direction: 'desc' },
-  ]),
-  createIndex('item_nocase', 'item', [{ column: 'c', collation: 'nocase', direction: 'asc' }]),
-  createIndex('item_rtrim', 'item', [{ column: 'c', collation: 'rtrim', direction: 'asc' }]),
+  createIndex('item_pair', 'item', ['a', 'b'], 'binary:asc,binary:desc'),
+  createIndex('item_nocase', 'item', ['c'], 'nocase:asc'),
+  createIndex('item_rtrim', 'item', ['c'], 'rtrim:asc'),
 ];
 
 export const keyedTable = {
@@ -67,7 +63,7 @@ export const createExtraTable = (number) =>
 // One line for each entry of the tree in its order, as the command rows of the test program describes it.
 export const toEntriesSql = (tree) =>
 {
-  const values = tree.columns.map(toWordSql).join(" || ',' || ");
+  const values = toWordsSql(tree.columns);
 
   if (tree.kind === 'table')
   {

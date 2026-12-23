@@ -6,10 +6,15 @@ import { journalCases } from './cases/journals.mjs';
 import { lockCases } from './cases/locks.mjs';
 import { pageCases } from './cases/pages.mjs';
 import { rowCases } from './cases/rows.mjs';
+import { sortingCases } from './cases/sorting.mjs';
+import { valueCases } from './cases/values.mjs';
 import { walCases } from './cases/wal.mjs';
 
 const [sqlite3, testProgram] = process.argv.slice(2);
-const cases = [...pageCases, ...journalCases, ...lockCases, ...walCases, ...rowCases, ...damageCases];
+const cases = [
+  ...[...pageCases, ...journalCases, ...lockCases, ...walCases, ...rowCases, ...damageCases],
+  ...[...valueCases, ...sortingCases],
+];
 
 // A case is { name, run }, where run takes a bench and throws where an answer is not what it has to be.
 for (const testCase of cases)

@@ -1,0 +1,638 @@
+//! The sorter in memory, with a few runs, and with more runs than it merges at once.
+
+use std::cmp::Ordering;
+use std::sync::{Arc, Mutex};
+
+use rattlebell__sqlite_format::{
+    Collation, KeyColumn, KeyOrder, KeyProbe, RecordError, RecordReader, SortDirection, TextEncoding, Value, ValueRef,
+};
+use rattlebell__sqlite_vfs::{
+    ByteRange, LockKind, MemoryVfs, OpenFile, OpenMode, SyncMode, Vfs, VfsError, VfsErrorKind, VfsFile, VfsOperation,
+};
+use rattlebell__sqlite_vm::core::sorted_runs::{end_of, start_of_pass, Run, MAX_MERGE_COUNT};
+use rattlebell__sqlite_vm::{Sorter, SorterError, SorterSettings};
+
+use crate::lawful;
+use crate::pages::record;
+use crate::random::below;
+
+/// What the sorter counts for a record beside its bytes.
+const RECORD_OVERHEAD: usize = 48;
+
+/// A limit that keeps every record of these tests in memory.
+const NO_SPILL: usize = 100_000_000;
+
+pub fn run() {
+    checks_types();
+    sorts_known_orders();
+    refuses_damaged_records();
+    goes_through_its_states();
+    places_a_pass();
+    places_every_pass_beside_its_runs();
+    sorts_random_records_over_runs();
+    sorts_long_records();
+    repeats_a_fault_until_clear();
+    refuses_short_reads();
+    survives_altered_bytes();
+    gives_its_file_back();
+}
+
+/// What a `FaultyVfs` does wrong.
+#[derive(Clone, Copy)]
+enum Fault {
+    Nothing,
+    /// The open, read, or write of this number, counted from 1, fails.
+    Refuse(usize),
+    /// The read of this number, counted from 1, gives one byte less than it should.
+    Shorten(usize),
+    /// Every read gives the byte at `offset` with the bits of `mask` turned.
+    Alter { offset: u64, mask: u8 },
+}
+
+struct Watch {
+    fault: Fault,
+    calls: usize,
+    reads: usize,
+    writes: usize,
+    opened: usize,
+    open_now: usize,
+    /// The largest size the file had.
+    file_size: u64,
+}
+
+/// A file system that has temporary files alone and does the wrong it is told to.
+#[derive(Clone)]
+struct FaultyVfs {
+    files: MemoryVfs,
+    watch: Arc<Mutex<Watch>>,
+}
+
+struct FaultyFile {
+    file: OpenFile,
+    watch: Arc<Mutex<Watch>>,
+}
+
+fn refusal(operation: VfsOperation) -> VfsError {
+    VfsError { operation, kind: VfsErrorKind::NoSpace, errno: None }
+}
+
+impl Watch {
+    fn enter(&mut self, operation: VfsOperation) -> Result<(), VfsError> {
+        self.calls += 1;
+        match self.fault {
+            Fault::Refuse(call) if call == self.calls => Err(refusal(operation)),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl FaultyVfs {
+    fn new(fault: Fault) -> FaultyVfs {
+        let watch = Watch { fault, calls: 0, reads: 0, writes: 0, opened: 0, open_now: 0, file_size: 0 };
+        FaultyVfs { files: MemoryVfs::new(1, 0), watch: Arc::new(Mutex::new(watch)) }
+    }
+
+    fn sorter(&self, order: KeyOrder, memory_limit: usize) -> Sorter {
+        Sorter::new(Arc::new(self.clone()), order, SorterSettings { memory_limit })
+    }
+
+    fn open_now(&self) -> usize {
+        self.watch.lock().unwrap().open_now
+    }
+}
+
+impl Vfs for FaultyVfs {
+    fn full_path(&self, _path: &str) -> Result<String, VfsError> {
+        panic!("a sorter names no file")
+    }
+
+    fn open(&self, _path: &str, _mode: OpenMode) -> Result<OpenFile, VfsError> {
+        panic!("a sorter names no file")
+    }
+
+    fn open_companion(&self, _path: &str, _owner_path: &str) -> Result<OpenFile, VfsError> {
+        panic!("a sorter names no file")
+    }
+
+    fn open_temporary(&self) -> Result<OpenFile, VfsError> {
+        let mut watch = self.watch.lock().unwrap();
+        watch.enter(VfsOperation::Open)?;
+        watch.opened += 1;
+        watch.open_now += 1;
+        Ok(Box::new(FaultyFile { file: self.files.open_temporary()?, watch: self.watch.clone() }))
+    }
+
+    fn delete(&self, _path: &str) -> Result<(), VfsError> {
+        panic!("a sorter names no file")
+    }
+
+    fn exists(&self, _path: &str) -> Result<bool, VfsError> {
+        panic!("a sorter names no file")
+    }
+
+    fn sync_directory(&self, _path: &str) -> Result<(), VfsError> {
+        panic!("a sorter names no file")
+    }
+
+    fn fill_random(&self, _buffer: &mut [u8]) -> Result<(), VfsError> {
+        panic!("a sorter needs no random bytes")
+    }
+
+    fn now_milliseconds(&self) -> i64 {
+        panic!("a sorter needs no clock")
+    }
+
+    fn sleep(&self, _milliseconds: u64) {
+        panic!("a sorter does not wait")
+    }
+}
+
+impl VfsFile for FaultyFile {
+    fn read_at(&mut self, buffer: &mut [u8], offset: u64) -> Result<usize, VfsError> {
+        let mut watch = self.watch.lock().unwrap();
+        watch.enter(VfsOperation::Read)?;
+        watch.reads += 1;
+        let count = self.file.read_at(buffer, offset)?;
+        match watch.fault {
+            Fault::Shorten(read) if read == watch.reads => return Ok(count - 1),
+            Fault::Alter { offset: altered, mask } if (offset..offset + count as u64).contains(&altered) => {
+                buffer[(altered - offset) as usize] ^= mask;
+            }
+            _ => {}
+        }
+        Ok(count)
+    }
+
+    fn write_at(&mut self, bytes: &[u8], offset: u64) -> Result<(), VfsError> {
+        let mut watch = self.watch.lock().unwrap();
+        watch.enter(VfsOperation::Write)?;
+        watch.writes += 1;
+        watch.file_size = watch.file_size.max(offset + bytes.len() as u64);
+        self.file.write_at(bytes, offset)
+    }
+
+    fn truncate(&mut self, size: u64) -> Result<(), VfsError> {
+        self.file.truncate(size)
+    }
+
+    fn size(&mut self) -> Result<u64, VfsError> {
+        self.file.size()
+    }
+
+    fn sync(&mut self, _mode: SyncMode) -> Result<(), VfsError> {
+        panic!("a temporary file needs no sync")
+    }
+
+    fn has_moved(&mut self) -> Result<bool, VfsError> {
+        panic!("a temporary file has no path")
+    }
+
+    fn try_lock(&mut self, _range: ByteRange, _kind: LockKind) -> Result<bool, VfsError> {
+        panic!("a temporary file needs no lock")
+    }
+
+    fn unlock(&mut self, _range: ByteRange) -> Result<(), VfsError> {
+        panic!("a temporary file needs no lock")
+    }
+
+    fn is_locked_elsewhere(&mut self, _range: ByteRange) -> Result<bool, VfsError> {
+        panic!("a temporary file needs no lock")
+    }
+}
+
+impl Drop for FaultyFile {
+    fn drop(&mut self) {
+        self.watch.lock().unwrap().open_now -= 1;
+    }
+}
+
+fn ascending(collation: Collation) -> KeyColumn {
+    KeyColumn { collation, direction: SortDirection::Ascending }
+}
+
+fn descending(collation: Collation) -> KeyColumn {
+    KeyColumn { collation, direction: SortDirection::Descending }
+}
+
+/// By a value of any type downwards, then by a text without case. The records of `random_records` have more ties in it
+/// than keys, and a number behind the key that tells them apart.
+fn two_column_order() -> KeyOrder {
+    KeyOrder::new(vec![descending(Collation::Binary), ascending(Collation::NoCase)], TextEncoding::Utf8)
+}
+
+/// `count` records of one length for `two_column_order`, whose last value counts them.
+fn random_records(count: usize, seed: u64) -> Vec<Vec<u8>> {
+    let source = MemoryVfs::new(seed, 0);
+    (0..count)
+        .map(|number| {
+            let small = below(&source, 4);
+            let (key, content_length) = match below(&source, 5) {
+                0 => (ValueRef::Null, 0),
+                1 => (ValueRef::Integer(100 + small as i64), 1),
+                2 => (ValueRef::Real(100.0 + small as f64 / 2.0), 8),
+                3 => (ValueRef::Text([b"aa", b"ab", b"B ", b"b "][small]), 2),
+                _ => (ValueRef::Blob([b"aa", b"ab", b"B ", b"b "][small]), 2),
+            };
+            let name = ValueRef::Text([b"x", b"X", b"y", b"Z"][below(&source, 4)]);
+            let padding = [0; 8];
+            let number = ValueRef::Integer(1000 + number as i64);
+            record(&[key, name, ValueRef::Blob(&padding[content_length..]), number])
+        })
+        .collect()
+}
+
+fn values_of(record: &[u8]) -> Vec<ValueRef<'_>> {
+    RecordReader::new(record).map(|value| value.unwrap()).collect()
+}
+
+fn compare(order: &KeyOrder, left: &[u8], right: &[u8]) -> Ordering {
+    let probe = KeyProbe { values: &values_of(right), on_prefix: Ordering::Equal };
+    order.compare_record(left, &probe).unwrap()
+}
+
+fn sorted(records: &[Vec<u8>], order: &KeyOrder) -> Vec<Vec<u8>> {
+    let mut sorted = records.to_vec();
+    sorted.sort_by(|left, right| compare(order, left, right));
+    sorted
+}
+
+fn insert_all(sorter: &mut Sorter, records: &[Vec<u8>]) -> Result<(), SorterError> {
+    records.iter().try_for_each(|record| sorter.insert(record.clone()))
+}
+
+/// What the sorter gives from `sort` to the end.
+fn drain(sorter: &mut Sorter) -> Result<Vec<Vec<u8>>, SorterError> {
+    let mut records = Vec::new();
+    let mut has_record = sorter.sort()?;
+    while has_record {
+        records.push(sorter.record().unwrap().to_vec());
+        has_record = sorter.next()?;
+    }
+    assert_eq!(sorter.record(), None);
+    assert_eq!(sorter.next(), Ok(false));
+    Ok(records)
+}
+
+fn insert_and_drain(sorter: &mut Sorter, records: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, SorterError> {
+    insert_all(sorter, records)?;
+    drain(sorter)
+}
+
+fn checks_types() {
+    let settings = |memory_limit| SorterSettings { memory_limit };
+    assert!(lawful::holds_laws(&settings(1), &settings(1), &settings(2)));
+    assert_eq!(SorterSettings::default(), settings(2_048_000));
+
+    let run = |end| Run { start: 1, end };
+    assert!(lawful::holds_laws(&run(2), &run(2), &run(3)));
+
+    let damaged_record = SorterError::Record(RecordError::MissingValue);
+    let refused = SorterError::from(refusal(VfsOperation::Write));
+    assert!(lawful::holds_laws(&damaged_record, &damaged_record.clone(), &refused));
+    assert!(lawful::is_less(&refused, &SorterError::DamagedRun));
+    let texts = [
+        (damaged_record, "the record to sort is damaged: the record has fewer values than its key"),
+        (refused, "cannot write a file: no space left"),
+        (SorterError::DamagedRun, "the temporary file of the sorter is damaged"),
+    ];
+    for (error, text) in texts {
+        assert_eq!(error.to_string(), text);
+    }
+}
+
+/// Sorts `rows`, in memory and with a run for each, and checks at which places of `rows` the sorted ones stood.
+fn check_order(columns: Vec<KeyColumn>, encoding: TextEncoding, rows: &[&[ValueRef<'_>]], places: &[usize]) {
+    let records: Vec<Vec<u8>> = rows.iter().map(|row| record(row)).collect();
+    let expected: Vec<Vec<u8>> = places.iter().map(|place| records[*place].clone()).collect();
+    for memory_limit in [NO_SPILL, 0] {
+        let mut sorter = FaultyVfs::new(Fault::Nothing).sorter(KeyOrder::new(columns.clone(), encoding), memory_limit);
+        assert_eq!(insert_and_drain(&mut sorter, &records), Ok(expected.clone()), "{:?} {:?}", columns, rows);
+    }
+}
+
+fn sorts_known_orders() {
+    use Value::{Blob, Integer, Null, Real, Text};
+
+    // 2^53 + 1, which no real holds, and the real below it.
+    let types: [&[ValueRef<'_>]; 10] = [
+        &[Blob(b"\0")],
+        &[Text(b"a")],
+        &[Integer(9_007_199_254_740_993)],
+        &[Real(9_007_199_254_740_992.0)],
+        &[Real(1.5)],
+        &[Null],
+        &[Integer(-3)],
+        &[Text(b"")],
+        &[Integer(2)],
+        &[Blob(b"")],
+    ];
+    let utf8 = TextEncoding::Utf8;
+    check_order(vec![ascending(Collation::Binary)], utf8, &types, &[5, 6, 4, 8, 3, 2, 7, 1, 9, 0]);
+    check_order(vec![descending(Collation::Binary)], utf8, &types, &[0, 9, 1, 7, 2, 3, 8, 4, 6, 5]);
+
+    let letters: [&[ValueRef<'_>]; 4] = [&[Text(b"b")], &[Text(b"A")], &[Text(b"a")], &[Text(b"B")]];
+    check_order(vec![ascending(Collation::Binary)], utf8, &letters, &[1, 3, 2, 0]);
+    check_order(vec![ascending(Collation::NoCase)], utf8, &letters, &[1, 2, 0, 3]);
+    check_order(vec![descending(Collation::NoCase)], utf8, &letters, &[0, 3, 1, 2]);
+
+    let blanks: [&[ValueRef<'_>]; 4] = [&[Text(b"a  ")], &[Text(b"a")], &[Text(b"a b")], &[Text(b" a")]];
+    check_order(vec![ascending(Collation::RTrim)], utf8, &blanks, &[3, 0, 1, 2]);
+    check_order(vec![ascending(Collation::Binary)], utf8, &blanks, &[3, 1, 0, 2]);
+
+    // U+0100, whose first byte in UTF-16LE is 0, "B", and "a".
+    let wide: [&[ValueRef<'_>]; 3] = [&[Text(b"a\0")], &[Text(b"B\0")], &[Text(b"\0\x01")]];
+    check_order(vec![ascending(Collation::Binary)], TextEncoding::Utf16Le, &wide, &[2, 1, 0]);
+    check_order(vec![ascending(Collation::NoCase)], TextEncoding::Utf16Le, &wide, &[0, 1, 2]);
+
+    let pairs: [&[ValueRef<'_>]; 5] = [
+        &[Integer(2), Text(b"a")],
+        &[Integer(1), Text(b"a")],
+        &[Integer(2), Text(b"b")],
+        &[Integer(1), Text(b"b")],
+        &[Real(1.0), Text(b"a")],
+    ];
+    let both = vec![ascending(Collation::Binary), descending(Collation::Binary)];
+    check_order(both, utf8, &pairs, &[3, 1, 4, 2, 0]);
+    check_order(vec![ascending(Collation::Binary)], utf8, &pairs, &[1, 3, 4, 0, 2]);
+    check_order(Vec::new(), utf8, &pairs, &[0, 1, 2, 3, 4]);
+}
+
+fn refuses_damaged_records() {
+    let good = random_records(3, 1);
+    let damaged: [(&[u8], RecordError); 9] = [
+        (&[], RecordError::HeaderLength),
+        (&[0], RecordError::HeaderLength),
+        (&[4, 8, 8], RecordError::HeaderLength),
+        (&[0xff; 9], RecordError::HeaderLength),
+        (&[3, 8, 0x81], RecordError::CutType),
+        (&[3, 8, 10], RecordError::ReservedType),
+        // The key is whole, and the value behind it is cut.
+        (&[4, 8, 8, 2, 0], RecordError::ContentLength),
+        (&[3, 8, 8, 0], RecordError::LeftOver),
+        (&[2, 8], RecordError::MissingValue),
+    ];
+    let expected = sorted(&good, &two_column_order());
+    for memory_limit in [NO_SPILL, 0] {
+        let mut sorter = FaultyVfs::new(Fault::Nothing).sorter(two_column_order(), memory_limit);
+        insert_all(&mut sorter, &good).unwrap();
+        for (bytes, error) in damaged {
+            assert_eq!(sorter.insert(bytes.to_vec()), Err(SorterError::Record(error)), "{:?}", bytes);
+        }
+        assert_eq!(sorter.sort(), Ok(true));
+        assert_eq!(sorter.insert(Vec::new()), Err(SorterError::Record(RecordError::HeaderLength)));
+        assert_eq!(sorter.record(), Some(expected[0].as_slice()));
+        assert_eq!(sorter.next(), Ok(true));
+        assert_eq!(sorter.record(), Some(expected[1].as_slice()));
+    }
+}
+
+fn goes_through_its_states() {
+    let records = random_records(100, 2);
+    let others = random_records(50, 3);
+    let order = two_column_order();
+    for memory_limit in [NO_SPILL, 1000, 0] {
+        let mut sorter = FaultyVfs::new(Fault::Nothing).sorter(two_column_order(), memory_limit);
+        assert_eq!(sorter.record(), None);
+        assert_eq!(sorter.next(), Ok(false));
+        assert_eq!(drain(&mut sorter), Ok(Vec::new()));
+
+        assert_eq!(insert_and_drain(&mut sorter, &records[..1]), Ok(records[..1].to_vec()));
+
+        // After `sort` an `insert` begins anew, and before it there is no record to stand on.
+        insert_all(&mut sorter, &records).unwrap();
+        assert_eq!(sorter.record(), None);
+        assert_eq!(sorter.next(), Ok(false));
+        assert_eq!(drain(&mut sorter), Ok(sorted(&records, &order)));
+
+        // A second `sort` goes back to the first record, from the end and from between.
+        assert_eq!(sorter.sort(), Ok(true));
+        assert_eq!(sorter.next(), Ok(true));
+        assert_eq!(drain(&mut sorter), Ok(sorted(&records, &order)));
+
+        assert_eq!(sorter.sort(), Ok(true));
+        assert_eq!(insert_and_drain(&mut sorter, &others), Ok(sorted(&others, &order)));
+
+        insert_all(&mut sorter, &records).unwrap();
+        sorter.clear();
+        assert_eq!(sorter.sort(), Ok(false));
+        assert_eq!(sorter.record(), None);
+        assert_eq!(insert_and_drain(&mut sorter, &others), Ok(sorted(&others, &order)));
+    }
+}
+
+/// Runs of `lengths`, one behind the other from `start` on.
+fn runs_from(start: u64, lengths: impl IntoIterator<Item = u64>) -> Vec<Run> {
+    let mut end = start;
+    let run_of = |length| {
+        let run = Run { start: end, end: end + length };
+        end = run.end;
+        run
+    };
+    lengths.into_iter().map(run_of).collect()
+}
+
+fn places_a_pass() {
+    assert_eq!(end_of(&[]), 0);
+    assert_eq!(end_of(&runs_from(5, [2, 3])), 10);
+
+    let runs = |start, count| runs_from(start, vec![10; count]);
+    let cases = [
+        (0, 0, None),
+        (0, 1, None),
+        (0, 16, None),
+        (1000, 16, None),
+        (0, 17, Some(170)),
+        // The space before the runs is too short by one byte, and just long enough.
+        (169, 17, Some(339)),
+        (170, 17, Some(0)),
+        (171, 17, Some(0)),
+    ];
+    for (start, count, wanted) in cases {
+        assert_eq!(start_of_pass(&runs(start, count)), wanted, "{} runs from {}", count, start);
+    }
+}
+
+/// Goes through the passes over so many runs as the sorter does: none writes where a run lies that is still to be
+/// read, and the space of merged runs is used again.
+fn places_every_pass_beside_its_runs() {
+    let source = MemoryVfs::new(7, 0);
+    for (run_count, wanted_passes) in [(16, 0), (17, 1), (256, 1), (257, 2), (4096, 2), (4097, 3), (65537, 4)] {
+        let mut runs = runs_from(0, (0..run_count).map(|_| 20 + below(&source, 100) as u64));
+        let size = end_of(&runs);
+        let mut pass_count = 0;
+        while let Some(start) = start_of_pass(&runs) {
+            // A damaged file can make a merged run shorter than the runs it was made of, and never longer.
+            let merged_length = |merged: &[Run]| {
+                let read = merged.iter().map(|run| run.end - run.start).sum::<u64>();
+                read - below(&source, 3) as u64
+            };
+            let merged_runs = runs_from(start, runs.chunks(MAX_MERGE_COUNT).map(merged_length));
+            let end = end_of(&merged_runs);
+            assert!(runs.iter().all(|run| end <= run.start || run.end <= start), "{} runs", run_count);
+            assert!(end <= 2 * size, "{} runs", run_count);
+            runs = merged_runs;
+            pass_count += 1;
+        }
+        assert_eq!(pass_count, wanted_passes, "{} runs", run_count);
+    }
+}
+
+fn sorts_random_records_over_runs() {
+    const COUNT: usize = 3000;
+    let records = random_records(COUNT, 4);
+    let expected = sorted(&records, &two_column_order());
+    let record_length = records[0].len();
+    // Below the length of a record the limit still leaves one to a run.
+    for (records_of_run, run_count) in [(COUNT, 0), (1500, 2), (188, 16), (177, 17), (10, 300), (0, COUNT)] {
+        let vfs = FaultyVfs::new(Fault::Nothing);
+        let mut sorter = vfs.sorter(two_column_order(), records_of_run * (record_length + RECORD_OVERHEAD));
+        insert_all(&mut sorter, &records).unwrap();
+        // The last run goes to the file with `sort`. The buffer holds the longest of them but for that of 1500 records.
+        if records_of_run != 1500 {
+            assert_eq!(vfs.watch.lock().unwrap().writes, run_count.saturating_sub(1));
+        }
+        assert_eq!(drain(&mut sorter), Ok(expected.clone()), "{} runs", run_count);
+
+        // Each record is there once, with a byte for its length, and twice where a pass had to write it again.
+        let copies = match run_count {
+            0 => 0,
+            1..=16 => 1,
+            _ => 2,
+        };
+        assert_eq!(vfs.watch.lock().unwrap().file_size, (copies * COUNT * (record_length + 1)) as u64);
+        assert_eq!(vfs.watch.lock().unwrap().opened, run_count.min(1));
+    }
+}
+
+/// Records from none to many times the least buffer, 4096 bytes, and the limit.
+fn sorts_long_records() {
+    let source = MemoryVfs::new(5, 0);
+    let order = || KeyOrder::new(vec![ascending(Collation::Binary)], TextEncoding::Utf8);
+    let records: Vec<Vec<u8>> = (0..120)
+        .map(|number| {
+            let length = [10, 4000, 4090 + below(&source, 12), 60_000][below(&source, 4)];
+            let mut text = vec![b'a'; length];
+            // Keys that differ only behind the first buffer.
+            text[length - 1] = b'a' + below(&source, 3) as u8;
+            record(&[ValueRef::Text(&text), ValueRef::Integer(number)])
+        })
+        .collect();
+    let expected = sorted(&records, &order());
+    for memory_limit in [NO_SPILL, 200_000, 20_000, 0] {
+        let mut sorter = FaultyVfs::new(Fault::Nothing).sorter(order(), memory_limit);
+        assert!(insert_and_drain(&mut sorter, &records) == Ok(expected.clone()), "limit {}", memory_limit);
+    }
+}
+
+/// 20 runs of three records, which take one pass before the last merge.
+fn records_with_limit() -> (Vec<Vec<u8>>, usize) {
+    let records = random_records(60, 6);
+    let memory_limit = 3 * (records[0].len() + RECORD_OVERHEAD);
+    (records, memory_limit)
+}
+
+/// Checks that a failed sorter repeats `error`, holds no file, and works again after `clear`.
+fn check_failed(vfs: &FaultyVfs, sorter: &mut Sorter, records: &[Vec<u8>], error: SorterError) {
+    assert_eq!(sorter.record(), None);
+    assert_eq!(sorter.next(), Err(error));
+    assert_eq!(sorter.sort(), Err(error));
+    assert_eq!(sorter.insert(records[0].clone()), Err(error));
+    assert_eq!(sorter.insert(Vec::new()), Err(error));
+    assert_eq!(vfs.open_now(), 0);
+    vfs.watch.lock().unwrap().fault = Fault::Nothing;
+    sorter.clear();
+    assert_eq!(insert_and_drain(sorter, records), Ok(sorted(records, &two_column_order())));
+}
+
+fn repeats_a_fault_until_clear() {
+    let (records, memory_limit) = records_with_limit();
+    let mut failed_operations = Vec::new();
+    for call in 1.. {
+        let vfs = FaultyVfs::new(Fault::Refuse(call));
+        let mut sorter = vfs.sorter(two_column_order(), memory_limit);
+        match insert_and_drain(&mut sorter, &records) {
+            Ok(_) => break,
+            Err(SorterError::Vfs(error)) => {
+                assert_eq!(error, refusal(error.operation));
+                failed_operations.push(error.operation);
+                check_failed(&vfs, &mut sorter, &records, SorterError::Vfs(error));
+            }
+            Err(error) => panic!("the fault of the file came back as {:?}", error),
+        }
+    }
+    // Each run is written and read by one call, and so are the two runs the pass makes of them.
+    let count_of = |wanted| failed_operations.iter().filter(|operation| **operation == wanted).count();
+    assert_eq!(count_of(VfsOperation::Open), 1);
+    assert_eq!(count_of(VfsOperation::Write), 20 + 2);
+    assert_eq!(count_of(VfsOperation::Read), 20 + 2);
+}
+
+fn refuses_short_reads() {
+    let (records, memory_limit) = records_with_limit();
+    for read in 1..=22 {
+        let vfs = FaultyVfs::new(Fault::Shorten(read));
+        let mut sorter = vfs.sorter(two_column_order(), memory_limit);
+        assert_eq!(insert_and_drain(&mut sorter, &records), Err(SorterError::DamagedRun), "read {}", read);
+        check_failed(&vfs, &mut sorter, &records, SorterError::DamagedRun);
+    }
+}
+
+/// The keys of `records`, without the values behind them, in an order of their own.
+fn keys_of(records: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut keys: Vec<Vec<u8>> = records.iter().map(|bytes| record(&values_of(bytes)[..2])).collect();
+    keys.sort();
+    keys
+}
+
+/// Turns bits of each byte of the file. Where that breaks no record, it changes a value, and as long as this is none
+/// of a key, the order has to be right.
+fn survives_altered_bytes() {
+    let (records, memory_limit) = records_with_limit();
+    let order = two_column_order();
+    let keys = keys_of(&records);
+    let file_size = 2 * records.iter().map(|record| record.len() as u64 + 1).sum::<u64>();
+    let (mut refused_count, mut same_key_count) = (0, 0);
+    for offset in 0..file_size {
+        for mask in [0x01, 0x80, 0xff] {
+            let vfs = FaultyVfs::new(Fault::Alter { offset, mask });
+            let mut sorter = vfs.sorter(two_column_order(), memory_limit);
+            match insert_and_drain(&mut sorter, &records) {
+                Ok(found) => {
+                    if keys_of(&found) == keys {
+                        same_key_count += 1;
+                        assert!(found.windows(2).all(|pair| compare(&order, &pair[0], &pair[1]).is_le()));
+                    }
+                }
+                Err(error) => {
+                    assert_eq!(error, SorterError::DamagedRun);
+                    refused_count += 1;
+                }
+            }
+        }
+    }
+    assert!(refused_count > 0 && same_key_count > 0);
+}
+
+fn gives_its_file_back() {
+    let (records, memory_limit) = records_with_limit();
+    let vfs = FaultyVfs::new(Fault::Nothing);
+    let mut sorter = vfs.sorter(two_column_order(), memory_limit);
+    insert_all(&mut sorter, &records[..3]).unwrap();
+    assert_eq!(vfs.watch.lock().unwrap().opened, 0);
+    insert_all(&mut sorter, &records[3..]).unwrap();
+    assert_eq!(vfs.open_now(), 1);
+    sorter.clear();
+    assert_eq!(vfs.open_now(), 0);
+
+    insert_and_drain(&mut sorter, &records).unwrap();
+    assert_eq!(vfs.open_now(), 1);
+    // An `insert` that begins anew gives the file back too.
+    insert_all(&mut sorter, &records[..1]).unwrap();
+    assert_eq!(vfs.open_now(), 0);
+
+    insert_and_drain(&mut sorter, &records).unwrap();
+    assert_eq!(vfs.open_now(), 1);
+    drop(sorter);
+    assert_eq!(vfs.open_now(), 0);
+    assert_eq!(vfs.watch.lock().unwrap().opened, 3);
+}
