@@ -11,13 +11,7 @@
 # which is held to its version alone; the source is needed all the same.
 set -eu
 
-root=$(cd "$(dirname "$0")/.." && pwd)
-
-fail() {
-  echo "check-against-sqlite.sh: $1" >&2
-  exit 1
-}
-
+. "$(dirname "$0")/script-base.sh"
 . "$root/scripts/sqlite-archive.sh"
 
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] ||
@@ -32,7 +26,7 @@ if [ -n "${SQLITE3:-}" ]; then
   # Each case runs in a folder of its own, where a relative path would lead elsewhere.
   sqlite3=$(realpath "$SQLITE3")
 else
-  unpack_sqlite_archive tools "$work" sqlite3
+  unpack_sqlite_archive "$sqlite_tools_archive" "$sqlite_tools_hash" "$work" sqlite3
   sqlite3="$work/sqlite3"
 fi
 

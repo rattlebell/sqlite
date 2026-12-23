@@ -6,7 +6,7 @@
 # https://rattlebell.com/docs/checking explains under "Exit status".
 set -eu
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+. "$(dirname "$0")/script-base.sh"
 
 # The digest the tag 0.1.2 of ghcr.io/rattlebell/checker names, as docker pull ghcr.io/rattlebell/checker:0.1.2 prints
 # it. No page names the digest the registry pins, so this copy can lag the image of the platform: renew it with each

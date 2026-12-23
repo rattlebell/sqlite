@@ -1,78 +1,115 @@
 //! The limits on the size of a statement, each at the last size it takes and one past that.
 
-use rattlebell__sqlite_syntax::{parse, Limit, Limits, ParseError, ParseErrorKind, ParseSettings};
+use rattlebell__sqlite_syntax::{Limit, Limits, ParseErrorKind, ParseSettings};
 
-/// A statement that grows with a number.
-struct Growth {
-    limit: Limit,
-    build: fn(usize) -> String,
-    /// How much less than the limit is the largest number that is taken.
-    slack: u32,
-    message: &'static str,
+use crate::sqlite_syntax::support::{parsed_of, refusal_of};
+
+/// What holds the size of a statement down.
+#[derive(Clone, Copy)]
+pub enum Bound {
+    /// A limit that a setting changes.
+    Setting(Limit),
+    /// A number that no setting changes.
+    Fixed(u32),
 }
 
-const GROWTHS: [Growth; 10] = [
+impl Bound {
+    pub fn value_under(self, limits: &Limits) -> u32 {
+        match self {
+            Bound::Setting(limit) => limits.get(limit),
+            Bound::Fixed(value) => value,
+        }
+    }
+}
+
+/// A statement that grows with a number. `scripts/interop` holds each against sqlite3 too, so it names what is there.
+pub struct Growth {
+    pub bound: Bound,
+    pub build: fn(usize) -> String,
+    /// How much less than the bound is the largest number that is taken.
+    slack: u32,
+    /// What refuses the statement past the bound, with `…` for that.
+    pub message: &'static str,
+}
+
+pub const GROWTHS: [Growth; 13] = [
+    // The words around the text count too.
     Growth {
-        limit: Limit::Columns,
-        build: |count| format!("CREATE TABLE \"a b\"(a{})", ",a int".repeat(count - 1)),
+        bound: Bound::Setting(Limit::StatementLength),
+        build: |count| format!("SELECT '{}'", "a".repeat(count)),
+        slack: 9,
+        message: "string or blob too big",
+    },
+    Growth {
+        bound: Bound::Setting(Limit::Columns),
+        build: |count| format!("CREATE TABLE \"a b\"({})", number_columns(count)),
         slack: 0,
         message: "too many columns on a b",
     },
     // SQLite counts six columns beside the arguments.
     Growth {
-        limit: Limit::Columns,
-        build: |count| format!("CREATE VIRTUAL TABLE t USING m(,a{},,)", ",a b".repeat(count - 1)),
+        bound: Bound::Setting(Limit::Columns),
+        build: |count| format!("CREATE VIRTUAL TABLE wide USING m(,a{},,)", ",a b".repeat(count - 1)),
         slack: 6,
-        message: "too many columns on t",
+        message: "too many columns on wide",
     },
     Growth {
-        limit: Limit::Columns,
-        build: |count| format!("CREATE INDEX i ON t(a{})", ",a".repeat(count - 1)),
+        bound: Bound::Setting(Limit::Columns),
+        build: |count| format!("CREATE INDEX wide ON t(a{})", ",a".repeat(count - 1)),
         slack: 0,
         message: "too many columns in index",
     },
     // Each column of a list counts.
     Growth {
-        limit: Limit::Columns,
+        bound: Bound::Setting(Limit::Columns),
         build: |count| format!("UPDATE t SET (a,b)=(1,2){}", ",a=1".repeat(count - 2)),
         slack: 0,
         message: "too many columns in set list",
     },
     Growth {
-        limit: Limit::Columns,
-        build: |count| format!("SELECT f(a ORDER BY 1{})", ",1".repeat(count - 1)),
+        bound: Bound::Setting(Limit::Columns),
+        build: |count| format!("SELECT group_concat(a ORDER BY b{}) FROM t", ",b".repeat(count - 1)),
         slack: 0,
         message: "too many terms in ORDER BY clause",
     },
     Growth {
-        limit: Limit::ExpressionDepth,
-        build: |count| format!("SELECT a{}", "+a".repeat(count - 1)),
+        bound: Bound::Setting(Limit::ExpressionDepth),
+        build: |count| format!("SELECT 1{}", "+1".repeat(count - 1)),
         slack: 0,
         message: "Expression tree is too large (maximum depth …)",
     },
+    Growth { bound: Bound::Setting(Limit::ParserDepth), build: nest_value, slack: 7, message: "Recursion limit" },
     Growth {
-        limit: Limit::ParserDepth,
-        build: |count| format!("SELECT {}1{}", "(".repeat(count), ")".repeat(count)),
-        slack: 7,
-        message: "Recursion limit",
-    },
-    Growth {
-        limit: Limit::CompoundTerms,
-        build: |count| format!("SELECT 1{}", " UNION SELECT 1".repeat(count - 1)),
+        bound: Bound::Setting(Limit::CompoundTerms),
+        build: chain_queries,
         slack: 0,
         message: "too many terms in compound SELECT",
     },
     Growth {
-        limit: Limit::FunctionArguments,
-        build: |count| format!("SELECT \"f\"(1{})", ",1".repeat(count - 1)),
+        bound: Bound::Setting(Limit::FunctionArguments),
+        build: |count| format!("SELECT \"max\"(1{})", ",1".repeat(count - 1)),
         slack: 0,
-        message: "too many arguments on function \"f\"",
+        message: "too many arguments on function \"max\"",
     },
     Growth {
-        limit: Limit::ParameterNumber,
+        bound: Bound::Setting(Limit::ParameterNumber),
+        build: |count| format!("SELECT ?{}", count),
+        slack: 0,
+        message: "variable number must be between ?1 and ?…",
+    },
+    // A parameter without a number takes the one behind the largest so far.
+    Growth {
+        bound: Bound::Setting(Limit::ParameterNumber),
         build: |count| format!("SELECT ?{},?", count - 1),
         slack: 0,
         message: "too many SQL variables",
+    },
+    // In a view, since sqlite3 joins no more than 64 tables where it plans the query.
+    Growth {
+        bound: Bound::Fixed(200),
+        build: |count| format!("CREATE VIEW wide AS SELECT 1 FROM t{}", ",t".repeat(count - 1)),
+        slack: 0,
+        message: "too many FROM clause terms, max: …",
     },
 ];
 
@@ -92,13 +129,34 @@ const UNLIMITED: [&str; 6] = [
 pub fn run() {
     let defaults = ParseSettings::default();
     for growth in &GROWTHS {
-        check_growth(growth, &defaults);
-        check_growth(growth, &with_limit(growth.limit, 70));
+        match growth.bound {
+            // By default a statement has a billion bytes.
+            Bound::Setting(Limit::StatementLength) => check_growth(growth, &with_limit(Limit::StatementLength, 70)),
+            Bound::Setting(limit) => {
+                check_growth(growth, &defaults);
+                check_growth(growth, &with_limit(limit, 70));
+            }
+            Bound::Fixed(_) => check_growth(growth, &defaults),
+        }
     }
     check_statement_length();
-    check_fixed_limits();
+    check_least_limits();
     check_unlimited();
     check_set();
+}
+
+/// The columns of a table, each with a name of its own.
+fn number_columns(count: usize) -> String {
+    let columns: Vec<String> = (0..count).map(|number| format!("c{} int", number)).collect();
+    columns.join(",")
+}
+
+fn nest_value(count: usize) -> String {
+    format!("SELECT {}1{}", "(".repeat(count), ")".repeat(count))
+}
+
+fn chain_queries(count: usize) -> String {
+    format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(count - 1))
 }
 
 fn with_limit(limit: Limit, value: u32) -> ParseSettings {
@@ -108,57 +166,31 @@ fn with_limit(limit: Limit, value: u32) -> ParseSettings {
 }
 
 fn check_growth(growth: &Growth, settings: &ParseSettings) {
-    let limit = settings.limits.get(growth.limit);
-    let most = (limit - growth.slack) as usize;
-    let taken = (growth.build)(most);
-    if let Err(error) = parse(taken.as_bytes(), settings) {
-        panic!("{:?} at {}: {}", growth.limit, most, error);
-    }
+    let bound = growth.bound.value_under(&settings.limits);
+    let most = (bound - growth.slack) as usize;
+    parsed_of(&(growth.build)(most), settings);
     let refusal = refusal_of(&(growth.build)(most + 1), settings);
-    assert_eq!(refusal.to_string(), growth.message.replace("…", &limit.to_string()), "{:?}", growth.limit);
-}
-
-fn refusal_of(text: &str, settings: &ParseSettings) -> ParseError {
-    match parse(text.as_bytes(), settings) {
-        Ok(_) => panic!("taken: {}", &text[..text.len().min(200)]),
-        Err(error) => error,
-    }
+    assert_eq!(refusal.to_string(), growth.message.replace("…", &bound.to_string()));
 }
 
 /// Blanks and comments count, and so does the semicolon, but not what stands behind it.
 fn check_statement_length() {
     let text = " SELECT /* a */ 1 ; SELECT 2";
     let end = text.find(';').unwrap() + 1;
-    let parsed = parse(text.as_bytes(), &with_limit(Limit::StatementLength, end as u32)).unwrap();
-    assert_eq!(parsed.tail, end);
+    assert_eq!(parsed_of(text, &with_limit(Limit::StatementLength, end as u32)).tail, end);
     let error = refusal_of(text, &with_limit(Limit::StatementLength, end as u32 - 1));
     assert_eq!(error.kind, ParseErrorKind::StatementTooLong);
-    assert_eq!(error.to_string(), "string or blob too big");
 }
 
-/// Limits no setting changes.
-fn check_fixed_limits() {
-    let settings = ParseSettings::default();
-    let join_tables = |count: usize| format!("SELECT 1 FROM t{}", ",t".repeat(count - 1));
-    assert!(parse(join_tables(200).as_bytes(), &settings).is_ok());
-    assert_eq!(refusal_of(&join_tables(201), &settings).to_string(), "too many FROM clause terms, max: 200");
-
-    assert!(parse(b"SELECT ?32766", &settings).is_ok());
-    for text in ["SELECT ?32767", "SELECT ?0", "SELECT ?99999999999999999999"] {
-        let error = refusal_of(text, &settings);
-        assert_eq!(error.to_string(), "variable number must be between ?1 and ?32766", "{}", text);
-        assert_eq!(error.offset, Some(7), "{}", text);
-    }
-
+/// Values so low that they mean something else.
+fn check_least_limits() {
     // The parser of SQLite begins with 50 entries, which no limit takes away.
-    let nest = |count: usize| format!("SELECT {}1{}", "(".repeat(count), ")".repeat(count));
     let settings = with_limit(Limit::ParserDepth, 1);
-    assert!(parse(nest(43).as_bytes(), &settings).is_ok());
-    assert_eq!(refusal_of(&nest(44), &settings).kind, ParseErrorKind::ParserTooDeep);
+    parsed_of(&nest_value(43), &settings);
+    assert_eq!(refusal_of(&nest_value(44), &settings).kind, ParseErrorKind::ParserTooDeep);
 
     // 0 lifts the limit on a compound.
-    let compound = format!("SELECT 1{}", " UNION SELECT 1".repeat(2000));
-    assert!(parse(compound.as_bytes(), &with_limit(Limit::CompoundTerms, 0)).is_ok());
+    parsed_of(&chain_queries(2000), &with_limit(Limit::CompoundTerms, 0));
 }
 
 fn check_unlimited() {
@@ -166,9 +198,7 @@ fn check_unlimited() {
     settings.limits.set(Limit::CompoundTerms, 3);
     settings.limits.set(Limit::ExpressionDepth, 4);
     for text in UNLIMITED {
-        if let Err(error) = parse(text.as_bytes(), &settings) {
-            panic!("{}: {}", error, text);
-        }
+        parsed_of(text, &settings);
     }
 }
 

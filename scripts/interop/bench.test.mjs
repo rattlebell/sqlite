@@ -42,6 +42,19 @@ describe('openBench', () =>
     assert.notEqual(folders[0], folders[1]);
     assert.deepEqual(folders.map((folder) => existsSync(folder)), [false, false]);
   });
+
+  it('drops the steps before a restart and keeps the first ones it names', async (context) =>
+  {
+    const bench = await openBench({});
+    context.after(() => bench.close());
+    const { steps } = bench;
+    bench.restartSteps('seed 0', 'statement 1');
+    bench.restartSteps('seed 0', 'statement 2');
+
+    assert.deepEqual(steps, ['seed 0', 'statement 2']);
+    bench.restartSteps();
+    assert.deepEqual(steps, []);
+  });
 });
 
 describe('loadFilePages', () =>

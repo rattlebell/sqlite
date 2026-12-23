@@ -6,11 +6,9 @@ import {
   buildCreateQuestion,
   buildStatementQuestion,
   formatErrorPlace,
-  formatShellFile,
   joinLinesBehindSemicolon,
   normalizeLineEnds,
-  parseShellAnswers,
-} from './statement-shell.mjs';
+} from './questions.mjs';
 
 const parseStatementAnswer = (answer) =>
 {
@@ -74,6 +72,20 @@ describe('buildStatementQuestion', () =>
     });
   });
 
+  it('reads a message without the result code, which stands before the place', () =>
+  {
+    const place = '\n  SELECT 1\n  ^--- error here';
+    const parseMessage = (shown) =>
+    {
+      return parseStatementAnswer(`Parse error near line 1 of <heredoc>: ${shown}\n`).message;
+    };
+
+    assert.equal(parseMessage('string or blob too big (18)'), 'string or blob too big');
+    assert.equal(parseMessage(`string or blob too big (18)${place}`), 'string or blob too big');
+    const depthMessage = 'Expression tree is too large (maximum depth 40)';
+    assert.equal(parseMessage(depthMessage), depthMessage);
+  });
+
   it('finds a statement taken that has rows or fails while it runs', () =>
   {
     const errorBeforeRows = 'Parse error near line 1 of <heredoc>: a\n0|Init|0|4|0||0|\n';
@@ -111,37 +123,7 @@ describe('buildCompletenessQuestion', () =>
 
   it('asks nothing where a line could be a command of the shell', () =>
   {
-    const question = buildCompletenessQuestion('SELECT 1;\n.quit');
-
-    assert.deepEqual(question.script, []);
-    assert.equal(question.parseAnswer(''), null);
-  });
-});
-
-describe('parseShellAnswers', () =>
-{
-  const questions = [buildStatementQuestion('SELECT 1'), buildCompletenessQuestion('SELECT 1')];
-
-  it('gives each question its part of the answer', () =>
-  {
-    const lines = ['0|Init|0|4|0||0|', '%%end-of-answer%%', '<heredoc>:1: unterminated .if', '%%end-of-answer%%'];
-
-    assert.deepEqual(parseShellAnswers(questions, lines.join('\n')), [{ isTaken: true }, false]);
-  });
-
-  it('refuses an answer that lacks a part', () =>
-  {
-    assert.throws(() => parseShellAnswers(questions, '%%end-of-answer%%'), /answered 1 of 2 questions/u);
-  });
-});
-
-describe('formatShellFile', () =>
-{
-  it('writes each byte of a statement as it is', () =>
-  {
-    const file = formatShellFile([buildStatementQuestion('a\u00e9\u00ff')]);
-
-    assert.ok(file.includes(Buffer.from([0x0a, 0x61, 0xe9, 0xff, 0x0a])));
+    assert.equal(buildCompletenessQuestion('SELECT 1;\n.quit'), null);
   });
 });
 

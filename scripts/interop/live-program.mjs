@@ -3,9 +3,9 @@ import { createInterface } from 'node:readline';
 
 const ANSWER_TIMEOUT_MS = 10_000;
 
-// Starts a program that takes commands from a pipe and answers each before it reads the next. Besides what a spawn
-// takes, params holds formatCommand, which gives the text the program reads as one command, readAnswer, which takes a
-// function for the next line and returns the answer, and note, which is told each step.
+// Starts a program that answers each command on its input before it reads the next. Besides what a spawn takes, params
+// holds formatCommand, which gives the text of a command with one character for each byte, as latin1 reads them,
+// readAnswer, which takes a function for the next line and returns the answer, and note, which is told each step.
 export const startLiveProgram = (params) =>
 {
   const timeoutMs = params.timeoutMs ?? ANSWER_TIMEOUT_MS;
@@ -58,7 +58,7 @@ export const startLiveProgram = (params) =>
     ask: async (command) =>
     {
       params.note(`${params.name}> ${command}`);
-      child.stdin.write(`${params.formatCommand(command)}\n`);
+      child.stdin.write(`${params.formatCommand(command)}\n`, 'latin1');
       const answer = await waitFor(params.readAnswer(readLine), 'answer');
       params.note(`  ${answer}`);
 
