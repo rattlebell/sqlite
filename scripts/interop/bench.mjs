@@ -44,6 +44,18 @@ export const openBench = async (programs) =>
     return program;
   };
 
+  // commandSet is the first word of each command the program takes, as tests/src/interop.rt names it.
+  const startTestProgram = (commandSet) =>
+  {
+    return startProgram({
+      name: commandSet,
+      file: programs.testProgram,
+      arguments: ['interop'],
+      formatCommand: (command) => `${commandSet} ${command}`,
+      readAnswer: (readLine) => readLine(),
+    });
+  };
+
   return {
     steps: steps,
     databasePath: databasePath,
@@ -63,17 +75,20 @@ export const openBench = async (programs) =>
     // cacheLimit is the number of pages the pager keeps in memory; past it, changed pages go into the file.
     startPager: async (settings = {}) =>
     {
-      const pager = startProgram({
-        name: 'pager',
-        file: programs.testProgram,
-        arguments: ['interop'],
-        formatCommand: (command) => `pager ${command}`,
-        readAnswer: (readLine) => readLine(),
-      });
+      const pager = startTestProgram('pager');
       const { journalMode = 'delete', cacheLimit = 500 } = settings;
       await expectAnswer(pager, `open ${DATABASE_NAME} ${journalMode} ${cacheLimit}`, 'ok');
 
       return pager;
+    },
+
+    // An empty database takes layout, and one with pages keeps its own.
+    startTrees: async (layout) =>
+    {
+      const trees = startTestProgram('trees');
+      await openTrees(trees, layout);
+
+      return trees;
     },
 
     close: async () =>
@@ -118,6 +133,18 @@ export const expectText = (actual, expected, subject) =>
 export const expectAnswer = async (program, command, expected) =>
 {
   expectText(await program.ask(command), expected, `the answer of ${program.name} to "${command}"`);
+};
+
+// Has the trees leave the database they have open, if any, and open the one of the bench anew, as openSqlite does.
+export const openTrees = async (trees, layout) =>
+{
+  const { pageSize, reserved, encoding, autoVacuum } = layout;
+  await expectAnswer(trees, `open ${DATABASE_NAME} ${pageSize} ${reserved} ${encoding} ${autoVacuum}`, 'ok');
+};
+
+export const openSqlite = async (sqlite) =>
+{
+  await expectAnswer(sqlite, `.open ${DATABASE_NAME}`, '');
 };
 
 // The pages of the database file, each in hex.

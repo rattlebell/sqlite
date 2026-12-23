@@ -1,0 +1,312 @@
+#![dialect(Rust)]
+
+use rattlebell__sqlite_format::{
+    number_or_zero, FormatError, FreelistTrunk, PageGeometry, PageNumber, PageSet, PointerMapEntry, TreeFields,
+};
+use rattlebell__sqlite_pager::{Pager, PagerError};
+
+use crate::core::integrity_fault::{FaultKind, FaultPlace, IntegrityFault};
+use crate::core::page_check::{CheckedCell, PageCheck};
+use crate::core::tree_fault::{TreeFault, MAX_DEPTH};
+use crate::error::BtreeError;
+use crate::links::read_link;
+use crate::pointer_map::{has_pointer_map, read_entry};
+use crate::tree_page::geometry_of;
+
+/// The faults of a database whose trees stand at `roots`, up to `limit` of them, in the order in which
+/// `sqlite3BtreeIntegrityCheck` of `btree.c` reports them. An `Err` is a failure of the pager.
+pub(crate) fn check_integrity(
+    pager: &mut Pager,
+    roots: &[PageNumber],
+    limit: usize,
+) -> Result<Vec<IntegrityFault>, BtreeError> {
+    let geometry = geometry_of(pager)?;
+    let Some(header) = pager.header()? else {
+        return Err(BtreeError::Pager(PagerError::NoTransaction));
+    };
+    let fields = header.fields;
+    let page_count = pager.page_count();
+    let has_pointer_map = has_pointer_map(pager)?;
+    let mut check = IntegrityCheck {
+        pager,
+        geometry,
+        page_count,
+        has_pointer_map,
+        used: PageSet::new(),
+        faults: Vec::new(),
+        limit,
+    };
+    if geometry.lock_byte_page().get() <= page_count {
+        check.used.insert(geometry.lock_byte_page());
+    }
+    check.check_freelist(&fields.tree)?;
+    let largest_root = roots.iter().copied().max();
+    match fields.tree.largest_root {
+        Some(stated) if largest_root != Some(stated) => {
+            check.report(FaultPlace::Database, FaultKind::LargestRoot { given: largest_root, stated });
+        }
+        None if fields.caller.is_incremental_vacuum => {
+            check.report(FaultPlace::Database, FaultKind::IncrementalVacuum);
+        }
+        Some(_) | None => {}
+    }
+    for root in roots {
+        check.check_tree(*root)?;
+    }
+    check.check_use();
+    Ok(check.faults)
+}
+
+/// One run of the check. Each page is read at most once as a page of a tree, a chain, or the freelist, since `used`
+/// lets nobody claim it again, so the work is bounded by the size of the database.
+struct IntegrityCheck<'a> {
+    pager: &'a mut Pager,
+    geometry: PageGeometry,
+    page_count: u32,
+    has_pointer_map: bool,
+    /// The pages something uses.
+    used: PageSet,
+    faults: Vec<IntegrityFault>,
+    limit: usize,
+}
+
+impl<'a> IntegrityCheck<'a> {
+    fn report(&mut self, place: FaultPlace, kind: FaultKind) {
+        if !self.is_full() {
+            self.faults.push(IntegrityFault { place, kind });
+        }
+    }
+
+    /// Whether every fault asked for is found, which ends each walk.
+    fn is_full(&self) -> bool {
+        self.faults.len() >= self.limit
+    }
+
+    /// Notes that `place` uses the page `number`, and answers the page where nothing else does.
+    fn claim(&mut self, number: u32, place: FaultPlace) -> Option<PageNumber> {
+        let Some(page) = PageNumber::new(number).filter(|page| page.get() <= self.page_count) else {
+            self.report(place, FaultKind::NoSuchPage { number });
+            return None;
+        };
+        if !self.used.insert(page) {
+            self.report(place, FaultKind::UsedTwice { page });
+            return None;
+        }
+        Some(page)
+    }
+
+    /// Compares what the pointer map, if there is one, says of the page `number` with its use, as `checkPtrmap`.
+    fn check_entry(&mut self, number: u32, expected: PointerMapEntry, place: FaultPlace) -> Result<(), BtreeError> {
+        if !self.has_pointer_map {
+            return Ok(());
+        }
+        let Some(page) = PageNumber::new(number) else {
+            self.report(place, FaultKind::NoMapEntry { number });
+            return Ok(());
+        };
+        let (found_kind, found_parent) = match read_entry(self.pager, page) {
+            Ok(entry) if entry == expected => return Ok(()),
+            Ok(entry) => (entry.kind_number(), number_or_zero(entry.parent())),
+            Err(BtreeError::Corrupt {
+                fault: TreeFault::Format(FormatError::PointerMapParent { kind, parent }), ..
+            }) => (kind, parent),
+            Err(BtreeError::Corrupt { .. }) => {
+                self.report(place, FaultKind::NoMapEntry { number });
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        self.report(place, FaultKind::WrongMapEntry { page, expected, found_kind, found_parent });
+        Ok(())
+    }
+
+    fn check_freelist(&mut self, fields: &TreeFields) -> Result<(), BtreeError> {
+        let place = FaultPlace::Freelist;
+        let mut found = 0;
+        let mut next = fields.first_trunk;
+        while let Some(number) = next.filter(|_| !self.is_full()) {
+            let Some(trunk) = self.claim(number.get(), place) else {
+                break;
+            };
+            let link = read_link(self.pager, trunk)?;
+            self.check_entry(trunk.get(), PointerMapEntry::FreePage, place)?;
+            found += 1;
+            match FreelistTrunk::parse(&link.image, &self.geometry) {
+                Ok(head) => {
+                    for index in 0..head.leaf_count {
+                        // A leaf that is no page is the number 0.
+                        let leaf = number_or_zero(head.leaf(&link.image, index).ok());
+                        self.check_entry(leaf, PointerMapEntry::FreePage, place)?;
+                        self.claim(leaf, place);
+                    }
+                    found += head.leaf_count as u64;
+                }
+                Err(_) => self.report(place, FaultKind::TrunkLeafCount { page: trunk }),
+            }
+            next = link.next;
+        }
+        // Any other fault explains a wrong count.
+        if self.faults.is_empty() && found != u64::from(fields.free_page_count) {
+            self.report(place, FaultKind::FreelistLength { found, stated: fields.free_page_count });
+        }
+        Ok(())
+    }
+
+    /// Checks the overflow chain that begins at the page `first` and needs `needed` pages for its payload.
+    fn check_chain(&mut self, first: u32, needed: u64, place: FaultPlace) -> Result<(), BtreeError> {
+        let faults_before = self.faults.len();
+        let mut found = 0;
+        let mut next = first;
+        while next != 0 && !self.is_full() {
+            let Some(page) = self.claim(next, place) else {
+                break;
+            };
+            found += 1;
+            next = number_or_zero(read_link(self.pager, page)?.next);
+            if found != needed {
+                self.check_entry(next, PointerMapEntry::LaterOverflow { previous: page }, place)?;
+            }
+        }
+        // Any other fault of the chain explains a wrong length.
+        if self.faults.len() == faults_before && found != needed {
+            self.report(place, FaultKind::ChainLength { found, needed });
+        }
+        Ok(())
+    }
+
+    fn check_tree(&mut self, root: PageNumber) -> Result<(), BtreeError> {
+        // The first page has no entry in the pointer map.
+        if root != PageNumber::FIRST {
+            self.check_entry(root.get(), PointerMapEntry::Root, FaultPlace::Database)?;
+        }
+        let visit = PageVisit { root, number: root.get(), named_by: FaultPlace::Database, depth: 1 };
+        let mut largest_rowid = i64::MAX;
+        self.check_page(visit, &mut largest_rowid)?;
+        Ok(())
+    }
+
+    /// Checks a page and all below it and answers how many levels lie below it, as `checkTreePage`. The walk goes from
+    /// the last key to the first: `largest_rowid` is the most a rowid may still be, and falls with each one.
+    fn check_page(&mut self, visit: PageVisit, largest_rowid: &mut i64) -> Result<usize, BtreeError> {
+        let PageVisit { root, number, named_by, depth } = visit;
+        // A child of the number 0 is none to SQLite, and no fault.
+        if number == 0 || self.is_full() {
+            return Ok(0);
+        }
+        let Some(number) = self.claim(number, named_by) else {
+            return Ok(0);
+        };
+        if depth > MAX_DEPTH {
+            self.report(FaultPlace::Page { root, page: number }, FaultKind::TooDeep);
+            return Ok(0);
+        }
+        let image = self.pager.read(number)?;
+        let geometry = self.geometry;
+        let page = match PageCheck::new(&image, number, &geometry) {
+            Ok(page) => page,
+            Err(kind) => {
+                self.report(FaultPlace::Page { root, page: number }, kind);
+                return Ok(0);
+            }
+        };
+
+        let names_right_child = self.has_pointer_map && page.right_child().is_some();
+        let place_of = |cell: usize| {
+            if names_right_child {
+                FaultPlace::RightChild { root, page: number }
+            } else {
+                FaultPlace::Cell { root, page: number, cell }
+            }
+        };
+        let as_child = PointerMapEntry::TreePage { parent: number };
+        let mut child_levels = None;
+        // Only the last rowid of a page may be the largest, which then is that of the cell above.
+        let mut may_be_largest = true;
+        if let Some(child) = page.right_child() {
+            let cell_above = match named_by {
+                FaultPlace::Cell { cell, .. } => cell,
+                FaultPlace::Database
+                | FaultPlace::Freelist
+                | FaultPlace::Page { .. }
+                | FaultPlace::RightChild { .. } => 0,
+            };
+            let named_by = place_of(cell_above);
+            self.check_entry(child, as_child, named_by)?;
+            let below = PageVisit { root, number: child, named_by, depth: depth + 1 };
+            child_levels = Some(self.check_page(below, largest_rowid)?);
+            may_be_largest = false;
+        }
+
+        let mut cell_ranges = Vec::new();
+        for index in (0..page.cell_count()).rev() {
+            if self.is_full() {
+                break;
+            }
+            let place = place_of(index);
+            let CheckedCell { range, cell } = match page.cell(index) {
+                Ok(checked) => checked,
+                Err(kind) => {
+                    self.report(place, kind);
+                    continue;
+                }
+            };
+            if let Some(rowid) = cell.rowid {
+                if rowid > *largest_rowid || (rowid == *largest_rowid && !may_be_largest) {
+                    self.report(place, FaultKind::RowidOrder { rowid });
+                }
+                *largest_rowid = rowid;
+                may_be_largest = false;
+            }
+            if let Some(payload) = &cell.payload {
+                if let Some(first) = payload.first_overflow {
+                    self.check_entry(first, PointerMapEntry::FirstOverflow { cell_page: number }, place)?;
+                    self.check_chain(first, page.chain_length(payload), place)?;
+                }
+            }
+            if let Some(child) = cell.left_child {
+                self.check_entry(child, as_child, place)?;
+                let below = PageVisit { root, number: child, named_by: place, depth: depth + 1 };
+                let levels = Some(self.check_page(below, largest_rowid)?);
+                may_be_largest = false;
+                if levels != child_levels {
+                    self.report(place, FaultKind::ChildDepth);
+                    child_levels = levels;
+                }
+            }
+            cell_ranges.push(range);
+        }
+        // The bytes of a damaged cell are not known, so without all cells nothing can be said of the rest.
+        if cell_ranges.len() == page.cell_count() {
+            for kind in page.content_faults(cell_ranges) {
+                self.report(FaultPlace::Database, kind);
+            }
+        }
+        Ok(child_levels.map_or(0, |levels| levels + 1))
+    }
+
+    /// Checks that every page is used, but for those of the pointer map.
+    fn check_use(&mut self) {
+        for page in (1..=self.page_count).filter_map(PageNumber::new) {
+            if self.is_full() {
+                break;
+            }
+            let is_map_page = self.has_pointer_map && self.geometry.is_map_page(page);
+            match (self.used.contains(page), is_map_page) {
+                (false, false) => self.report(FaultPlace::Database, FaultKind::NeverUsed { page }),
+                (true, true) => self.report(FaultPlace::Database, FaultKind::MapPageUsed { page }),
+                (true, false) | (false, true) => {}
+            }
+        }
+    }
+}
+
+/// A step down to a page of a tree.
+struct PageVisit {
+    root: PageNumber,
+    /// The number of the page, which may be that of none.
+    number: u32,
+    /// What names the page.
+    named_by: FaultPlace,
+    /// How many pages lie from the root to this one, both counted.
+    depth: usize,
+}

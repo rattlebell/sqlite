@@ -1,0 +1,207 @@
+//! The commands over a `Btree` on a file of Linux, each one call of it on a cursor of its own.
+//!
+//! A value is `null`, `i:<decimal>`, `r:<the 8 bytes in hex>`, `t:<the bytes as stored in hex>`, or `b:<hex>`. The
+//! order of a key names each column, as in `binary:asc,nocase:desc`.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use rattlebell__sqlite_btree::{Btree, BtreeError, CursorId, SeekPosition, TreeKind};
+use rattlebell__sqlite_format::{
+    encode_record, Collation, KeyColumn, KeyOrder, KeyProbe, NewDatabase, PageNumber, RecordReader, SortDirection,
+    TextEncoding, Value, ValueRef,
+};
+use rattlebell__sqlite_pager::{Pager, PagerOptions, PagerSettings, WriteIntent};
+use rattlebell__sqlite_vfs::{LinuxVfs, OpenMode};
+
+use super::words::{auto_vacuum_named, number, to_hex};
+use crate::pages::{bytes_of, geometry, page};
+
+#[derive(Default)]
+pub struct TreesCommands {
+    /// There from the command `open` on.
+    btree: Option<Btree>,
+}
+
+impl TreesCommands {
+    pub fn answer(&mut self, command: &str) -> Result<String, BtreeError> {
+        let words: Vec<&str> = command.split(' ').collect();
+        if let ["open", path, page_size, reserved, encoding, auto_vacuum] = words[..] {
+            // What only an empty database takes.
+            let new_database = NewDatabase {
+                geometry: geometry(number(page_size), number(reserved) as u8),
+                encoding: encoding_named(encoding),
+                auto_vacuum: auto_vacuum_named(auto_vacuum),
+            };
+            let options = PagerOptions { access: OpenMode::ReadWriteCreate, settings: PagerSettings::default() };
+            let pager = Pager::open(Arc::new(LinuxVfs), path, options).map_err(BtreeError::Pager)?;
+            self.btree = Some(Btree::open(pager, new_database));
+            return Ok(String::new());
+        }
+        let btree = self.btree.as_mut().expect("the first command is open");
+        match words[..] {
+            ["begin", "read"] => btree.begin_read()?,
+            ["begin", "reserved"] => btree.begin_write(WriteIntent::Reserved)?,
+            ["commit"] => btree.commit()?,
+            ["rollback"] => btree.rollback()?,
+            ["end"] => btree.end_read()?,
+            ["create", kind] => return Ok(btree.create_tree(kind_named(kind))?.get().to_string()),
+            ["drop", root] => {
+                let moved = btree.drop_tree(root_at(root))?;
+                return Ok(moved.map_or(String::new(), |moved| format!("{} {}", moved.from.get(), moved.to.get())));
+            }
+            ["clear", root] => return Ok(btree.clear_tree(root_at(root))?.to_string()),
+            ["vacuum", pages] => return Ok(btree.incremental_vacuum(number(pages))?.to_string()),
+            ["set", "schema_cookie", value] => {
+                btree.update_caller_fields(|fields| fields.schema_cookie = number(value))?;
+            }
+            ["check", limit, roots] => {
+                let roots: Vec<PageNumber> = roots.split(',').map(root_at).collect();
+                let faults = btree.check_integrity(&roots, number(limit) as usize)?;
+                return Ok(faults.iter().map(|fault| fault.to_string()).collect::<Vec<_>>().join("|"));
+            }
+            ["rows", "table", root] => {
+                let cursor = btree.open_row_cursor(root_at(root));
+                return describe_entries(btree, cursor.into(), |btree| Ok(format!("{}=", btree.rowid(cursor)?)));
+            }
+            ["rows", "index", root] => {
+                let cursor = btree.open_key_cursor(root_at(root), KeyOrder::new(Vec::new(), TextEncoding::Utf8));
+                return describe_entries(btree, cursor.into(), |_| Ok(String::new()));
+            }
+            ["insert_row", root, rowid, values] => {
+                let record = record_of(btree, values)?;
+                let cursor = btree.open_row_cursor(root_at(root));
+                btree.insert_row(cursor, rowid.parse().unwrap(), &record)?;
+                btree.close_cursor(cursor)?;
+            }
+            ["insert_key", root, order, values] => {
+                let record = record_of(btree, values)?;
+                let order = order_named(btree, order)?;
+                let cursor = btree.open_key_cursor(root_at(root), order);
+                btree.insert_key(cursor, &record)?;
+                btree.close_cursor(cursor)?;
+            }
+            ["delete_row", root, rowid] => {
+                let cursor = btree.open_row_cursor(root_at(root));
+                let position = btree.seek_rowid(cursor, rowid.parse().unwrap())?;
+                return delete_found(btree, cursor.into(), position);
+            }
+            ["delete_key", root, order, values] => {
+                let order = order_named(btree, order)?;
+                let cursor = btree.open_key_cursor(root_at(root), order);
+                let values = values_of(values);
+                let values: Vec<ValueRef<'_>> = values.iter().map(Value::as_value_ref).collect();
+                let position = btree.seek_key(cursor, &KeyProbe { values: &values, on_prefix: Ordering::Equal })?;
+                return delete_found(btree, cursor.into(), position);
+            }
+            _ => panic!("no such command: {}", command),
+        }
+        Ok(String::new())
+    }
+}
+
+/// Deletes the entry a seek found. For a seek that found none it answers where the cursor stands instead.
+fn delete_found(btree: &mut Btree, cursor: CursorId, position: SeekPosition) -> Result<String, BtreeError> {
+    if position == SeekPosition::Found {
+        btree.delete(cursor)?;
+    }
+    btree.close_cursor(cursor)?;
+    Ok(if position == SeekPosition::Found { String::new() } else { format!("{:?}", position) })
+}
+
+/// The entries of a tree in its order, parted by semicolons: what `describe_key` says of each, and its values.
+fn describe_entries(
+    btree: &mut Btree,
+    cursor: CursorId,
+    describe_key: impl Fn(&mut Btree) -> Result<String, BtreeError>,
+) -> Result<String, BtreeError> {
+    let mut entries = Vec::new();
+    let mut is_on_entry = btree.first(cursor)?;
+    while is_on_entry {
+        let key = describe_key(btree)?;
+        let record = btree.payload(cursor)?;
+        let values: Vec<String> = RecordReader::new(&record).map(|value| describe_value(value.unwrap())).collect();
+        entries.push(key + &values.join(","));
+        is_on_entry = btree.next(cursor)?;
+    }
+    btree.close_cursor(cursor)?;
+    Ok(entries.join(";"))
+}
+
+fn describe_value(value: ValueRef<'_>) -> String {
+    match value {
+        ValueRef::Null => "null".to_string(),
+        ValueRef::Integer(number) => format!("i:{}", number),
+        ValueRef::Real(number) => format!("r:{}", to_hex(&number.to_bits().to_be_bytes())),
+        ValueRef::Text(bytes) => format!("t:{}", to_hex(bytes)),
+        ValueRef::Blob(bytes) => format!("b:{}", to_hex(bytes)),
+    }
+}
+
+fn values_of(words: &str) -> Vec<Value> {
+    words.split(',').map(value_of).collect()
+}
+
+fn value_of(word: &str) -> Value {
+    match word.split_once(':') {
+        Some(("i", number)) => Value::Integer(number.parse().unwrap()),
+        Some(("r", hex)) => Value::Real(f64::from_bits(u64::from_str_radix(hex, 16).unwrap())),
+        Some(("t", hex)) => Value::Text(bytes_of(hex)),
+        Some(("b", hex)) => Value::Blob(bytes_of(hex)),
+        _ => {
+            assert_eq!(word, "null");
+            Value::Null
+        }
+    }
+}
+
+/// The record of `values`, as the schema format of the open database has it.
+fn record_of(btree: &mut Btree, values: &str) -> Result<Vec<u8>, BtreeError> {
+    let schema_format = btree.header()?.expect("a transaction is open").fields.caller.schema_format;
+    let values = values_of(values);
+    let values: Vec<ValueRef<'_>> = values.iter().map(Value::as_value_ref).collect();
+    Ok(encode_record(&values, schema_format))
+}
+
+fn order_named(btree: &mut Btree, name: &str) -> Result<KeyOrder, BtreeError> {
+    let encoding = btree.header()?.expect("a transaction is open").encoding;
+    Ok(KeyOrder::new(name.split(',').map(column_named).collect(), encoding))
+}
+
+fn column_named(name: &str) -> KeyColumn {
+    let (collation, direction) = name.split_once(':').unwrap();
+    KeyColumn {
+        collation: match collation {
+            "binary" => Collation::Binary,
+            "nocase" => Collation::NoCase,
+            "rtrim" => Collation::RTrim,
+            _ => panic!("no such collation: {}", collation),
+        },
+        direction: match direction {
+            "asc" => SortDirection::Ascending,
+            "desc" => SortDirection::Descending,
+            _ => panic!("no such direction: {}", direction),
+        },
+    }
+}
+
+fn kind_named(name: &str) -> TreeKind {
+    match name {
+        "table" => TreeKind::Table,
+        "index" => TreeKind::Index,
+        _ => panic!("no such kind: {}", name),
+    }
+}
+
+fn encoding_named(name: &str) -> TextEncoding {
+    match name {
+        "UTF-8" => TextEncoding::Utf8,
+        "UTF-16le" => TextEncoding::Utf16Le,
+        "UTF-16be" => TextEncoding::Utf16Be,
+        _ => panic!("no such encoding: {}", name),
+    }
+}
+
+fn root_at(word: &str) -> PageNumber {
+    page(number(word))
+}

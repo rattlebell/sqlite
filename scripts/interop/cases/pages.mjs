@@ -1,11 +1,8 @@
 import { expectAnswer, expectPagerPages, loadFilePages } from '../bench.mjs';
+import { applyLayout, autoVacuumModes, MOST_RESERVED, pageSizes } from '../layouts.mjs';
 import { createNotes, expectNotes, NEW_TEXT, OLD_TEXT, replaceText } from '../notes.mjs';
 
-const pageSizes = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
-// 32 are the most a page of 512 bytes can spare.
-const reservedByteCounts = [0, 32];
-// Each at the index PRAGMA auto_vacuum has for it.
-const autoVacuumModes = ['none', 'full', 'incremental'];
+const reservedByteCounts = [0, MOST_RESERVED];
 const journalModes = ['delete', 'truncate', 'persist', 'memory', 'off'];
 
 const PAGE_SIZE = 1024;
@@ -16,8 +13,7 @@ const checkLayout = async (bench, layout) =>
   const headerStart = `page_size=${pageSize} reserved=${reserved} auto_vacuum=${autoVacuumModes.indexOf(autoVacuum)}`;
 
   const sqlite = bench.startSqlite();
-  await expectAnswer(sqlite, `.filectrl reserve_bytes ${reserved}`, `${reserved}`);
-  await expectAnswer(sqlite, `PRAGMA page_size = ${pageSize}; PRAGMA auto_vacuum = ${autoVacuum};`, '');
+  await applyLayout(sqlite, layout);
   await createNotes(sqlite);
 
   const pager = await bench.startPager();
@@ -133,7 +129,12 @@ const checkNewDatabase = async (bench, autoVacuum) =>
 
 const layouts = pageSizes.flatMap((pageSize) =>
   reservedByteCounts.flatMap((reserved) =>
-    autoVacuumModes.map((autoVacuum) => ({ pageSize: pageSize, reserved: reserved, autoVacuum: autoVacuum })),
+    autoVacuumModes.map((autoVacuum) => ({
+      pageSize: pageSize,
+      reserved: reserved,
+      encoding: 'UTF-8',
+      autoVacuum: autoVacuum,
+    })),
   ),
 );
 

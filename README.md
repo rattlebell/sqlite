@@ -17,7 +17,7 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 | `sqlite_vfs`       | the file system trait, over the files of Linux and in memory: files, locks, clock, random | none                   | ready   |
 | `sqlite_format`    | the file format: header, varints, records, key order with collations, pages, cells        | none                   | ready   |
 | `sqlite_pager`     | page cache, transactions, savepoints, rollback journal, recovery, locks                   | vfs, format            | ready   |
-| `sqlite_btree`     | tables and indexes as trees: cursors, balancing, freelist, auto-vacuum, integrity check   | pager, format          | planned |
+| `sqlite_btree`     | tables and indexes as trees: cursors, balancing, freelist, auto-vacuum, integrity check   | pager, format          | ready   |
 | `sqlite_syntax`    | tokenizer and parser of the SQL dialect, the syntax tree                                  | none                   | planned |
 | `sqlite_schema`    | the schema in memory, name resolution, DDL, views, triggers and foreign keys as declared  | syntax, btree          | planned |
 | `sqlite_vm`        | the program of a statement and its execution, sorting                                     | btree                  | planned |
@@ -86,8 +86,8 @@ pnpm run check
 `pnpm run check` is `scripts/check.sh`, whose header says what it holds. bell runs no `#[test]` functions, so the tests
 are a program: the first failed assertion ends it.
 
-A second check holds the packages against the real `sqlite3`: each program reads what the other wrote, recovers from its
-crash, and respects its locks.
+A second check holds the packages against the real `sqlite3`: each program reads what the other wrote, page by page and
+row by row, recovers from its crash, respects its locks, and finds the same faults in a damaged file.
 
 ```sh
 scripts/check-against-sqlite.sh
