@@ -8,9 +8,10 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 ## The rules of a package
 
 1. **A plain Rattle root, the code in dialect modules.** `src/lib.rt` is plain Rattle and holds only the crate doc,
-   `mod` lines, and `pub use` lines. Every other module starts with `#![dialect(Rust)]`. A plain root keeps the crate
-   confined, so it can do no IO; the dialect keeps overflow, index, and cast checked at run time, which leaves no proof
-   goal. Every function is therefore partial, and the package README says so in one line.
+   `mod` lines, and `pub use` lines; rule 7 names the one module that may be public. Every other module starts with
+   `#![dialect(Rust)]`. A plain root keeps the crate confined, so it can do no IO; the dialect keeps overflow, index,
+   and cast checked at run time, which leaves no proof goal. Every function is therefore partial, and the package README
+   says so in one line.
 
    A database reads and writes files, so one file differs from `fundamentals`: `packages/sqlite_vfs/src/linux.rt`, the
    implementation of the file system trait over Linux, marks its functions `#[unconfined]`. Everything above the trait
@@ -50,6 +51,10 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    `crate::core::`. It writes no `super`, also not in `pub(super)`, which becomes `pub(crate)`, so that there is one
    form to search for. `scripts/check.sh` holds these edges. `fundamentals` has no such rule, since none of its packages
    does IO.
+
+   The test program is a crate of its own, so a package whose decisions it tests writes `#[doc(hidden)]` and
+   `pub mod core;` in its root. That module is no part of the API: the README of the package does not list it, and a
+   version may change it at will.
 
 Every public item has a doc comment. A package that depends on a sibling takes it by path and by version, such as
 `{ "path": "../sqlite_format", "version": "^0.1.0" }`, since a publish needs the version.
