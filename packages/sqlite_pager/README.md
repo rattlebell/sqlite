@@ -73,8 +73,13 @@ Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
   SQLite may write can be read.
 - A transaction over several attached databases, with its super-journal, cannot be written. The journal of one that a
   program with the C library left is recovered as SQLite does it, but its super-journal is not deleted. A super-journal
-  whose name is not UTF-8 is `PagerError::UnknownSuperJournal`, and the journal stays.
-- `JournalMode::Off` has no way back once the file changed, and `JournalMode::Memory` none after a crash.
+  whose name is not UTF-8 is `PagerError::UnknownSuperJournal`, and the journal stays. One the user may not read counts
+  as there, also where it is empty.
+- A database whose path leads to another file or to none by now is `PagerError::DatabaseMoved`: at the first change with
+  a journal on disk, and in every journal mode and also for a read before a journal or a log at the path is played back
+  or deleted, since that may be of another database.
+- `JournalMode::Off` has no way back once the file changed, and `JournalMode::Memory` none after a crash. With both, the
+  first change deletes a journal that another program left beside the database.
 - A sync that fails after the journal has ended makes `commit` an error although the file has every change, and the
   rollback after it is `PagerError::RollbackLost`.
 - The cache holds `cache_limit` pages, but grows past it while the pages are changed and another program reads, because
