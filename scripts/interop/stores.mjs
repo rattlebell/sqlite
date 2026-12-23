@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { expectAnswer } from './bench.mjs';
+import { askForValue, expectAnswer } from './bench.mjs';
 import { itemIndexes, itemTable, keyedTable } from './trees.mjs';
 import { decodeText, encodeText, toSqlLiteral } from './values.mjs';
 
@@ -31,15 +31,6 @@ export const createSqliteStore = (sqlite) =>
       assert.equal(answer.trim(), '', 'the answer of sqlite3 to a batch');
     },
   };
-};
-
-// The value of an answer that is ok, which may be empty.
-const askForValue = async (trees, command) =>
-{
-  const answer = await trees.ask(command);
-  assert.match(answer, /^ok(?: |$)/u, `the answer of ${trees.name} to "${command}"`);
-
-  return answer.slice('ok '.length);
 };
 
 // The rows of the first tree by the name of the tree each stands for. The trees need a transaction.

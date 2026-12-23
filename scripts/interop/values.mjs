@@ -64,6 +64,12 @@ export const toWordSql = (column) =>
   ].join(' ');
 };
 
+// The SQL that gives the words of a row, as the test program writes a record.
+export const toWordsSql = (columns) =>
+{
+  return columns.map(toWordSql).join(" || ',' || ");
+};
+
 // Both sides of each width a record has for an integer: 1, 2, 3, 4, 6, and 8 bytes, and none for 0 and 1.
 const integerWords = [
   ...[7n, 15n, 23n, 31n, 47n].flatMap((bits) => [-(2n ** bits) - 1n, -(2n ** bits), 2n ** bits - 1n, 2n ** bits]),

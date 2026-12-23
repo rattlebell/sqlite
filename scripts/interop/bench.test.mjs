@@ -4,7 +4,31 @@ import { writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { expectText, loadFilePages, openBench, shortenAroundDifference } from './bench.mjs';
+import { askForValue, expectText, loadFilePages, openBench, shortenAroundDifference } from './bench.mjs';
+
+describe('askForValue', () =>
+{
+  const createProgram = (answer) => ({ name: 'values', ask: async () => answer });
+
+  it('gives the value behind ok, which may be empty', async () =>
+  {
+    assert.equal(await askForValue(createProgram('ok i:1,null'), 'sort'), 'i:1,null');
+    assert.equal(await askForValue(createProgram('ok'), 'sort'), '');
+  });
+
+  it('refuses each other answer and shows the start of a long command', async () =>
+  {
+    const command = `cast ${'i:1,'.repeat(1000)}`;
+
+    for (const answer of ['error', 'okay', ''])
+    {
+      await assert.rejects(askForValue(createProgram(answer), command), (error) =>
+      {
+        return error.message.startsWith('the answer of values to "cast i:1,') && error.message.length < 300;
+      });
+    }
+  });
+});
 
 describe('openBench', () =>
 {
