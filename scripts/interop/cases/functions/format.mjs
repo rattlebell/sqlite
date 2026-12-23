@@ -1,14 +1,12 @@
 import { expectNoDifferences } from '../../differences.mjs';
 import {
-  buildCall, findAnswerDifferences, findLimitedDifferences, isSameLength, openFunctions,
+  buildCall, createFunctionCases, createLimitCases, DEFAULT_LENGTH_LIMIT, findLimitedDifferences, isSameLength,
 } from '../../functions.mjs';
-import { encodings } from '../../layouts.mjs';
-import { createRandom } from '../../random.mjs';
-import { buildEdgeValues, encodeReal, encodeText, pickOperand, toWordSql } from '../../values.mjs';
+import { buildEdgeValues, damagedHexes, encodeReal, encodeText, pickOperand, toWordSql } from '../../values.mjs';
 
 const DIRECTIVE_ROUNDS = 3;
 const RANDOM_CALLS = 30_000;
-const LIMITED_CALLS = 20_000;
+const CALLS_PER_LIMIT = 1_500;
 const CALLS_IN_A_STATEMENT = 20;
 
 const integerLetters = [...'diuroxXp'];
@@ -42,23 +40,13 @@ const texts = [
   ...['a text of more than seventy bytes, which has a buffer of its own: 0123456789 0123456789'],
 ];
 
-// UTF-8 whose characters are cut, too long, or without a start.
-const damagedHex = [
-  ...['80', '8080', '6180', 'c3', 'c361', 'e282', 'e28261', 'f09f99', 'f09f998280', 'c3a9a9a9a9a9', 'ff80'],
-];
-
 const buildTextWords = (encoding) =>
 {
   return [
     ...['null', 'b:', 'b:0061', 'b:27c327', 'i:-12', 'r:3ff8000000000000'],
     ...texts.map((text) => encodeText(text, encoding)),
-    ...damagedHex.flatMap((hex) => [`t:${hex}`, `b:${hex}`]),
+    ...damagedHexes['UTF-8'].flatMap((hex) => [`t:${hex}`, `b:${hex}`]),
   ];
-};
-
-const buildFormatCall = (name, format, encoding, words) =>
-{
-  return buildCall({ name: name, words: [encodeText(format, encoding), ...words] });
 };
 
 // Every flag set, width, precision, and letter, each with a few of the words, in formats of several directives.
@@ -80,9 +68,9 @@ const buildDirectiveQuestions = (random, encoding) =>
       {
         return widths.flatMap((width) => precisions.map((precision) => `%${flagSet}${width}${precision}${letter}`));
       });
-      const pickWord = () => random.pickFrom([words, words, words, edges, [pickOperand(random, encoding)]]);
+      const pickWords = () => random.pickFrom([words, words, words, edges, [pickOperand(random, encoding)]]);
 
-      return directives.map((directive) => ({ directive: directive, word: random.pickFrom(pickWord()) }));
+      return directives.map((directive) => ({ directive: directive, word: random.pickFrom(pickWords()) }));
     });
   });
 
@@ -91,7 +79,7 @@ const buildDirectiveQuestions = (random, encoding) =>
     const part = calls.slice(i * CALLS_IN_A_STATEMENT, (i + 1) * CALLS_IN_A_STATEMENT);
     const format = part.map(({ directive }) => `${directive}|`).join('');
 
-    return buildFormatCall('format', format, encoding, part.map(({ word }) => word));
+    return buildCall({ name: 'format', words: [encodeText(format, encoding), ...part.map(({ word }) => word)] });
   });
 };
 
@@ -151,19 +139,29 @@ const RANDOM_LENGTH_LIMIT = 20_000;
 // limit.
 const FIRST_LONG_LENGTH = 5_000;
 
-const buildRandomQuestions = (random, encoding, count) =>
+const edgeCalls = [
+  { name: 'format', words: [] },
+  { name: 'format', words: ['null'] },
+  { name: 'format', words: ['null', 'i:1'] },
+  { name: 'printf', words: ['i:12'] },
+  { name: 'printf', words: ['b:256425640064', 'i:1'] },
+];
+
+const buildRandomQuestions = (random, encoding) =>
 {
   const pickWord = buildWordPick(random, encoding);
-  const isShort = `octet_length(v) < ${FIRST_LONG_LENGTH}`;
-  const answerSql = `CASE WHEN ${isShort} THEN ${toWordSql('v')} ELSE octet_length(v) END`;
-
-  return Array.from({ length: count }, () =>
+  const isShortSql = `octet_length(v) < ${FIRST_LONG_LENGTH}`;
+  const answerSql = `CASE WHEN ${isShortSql} THEN ${toWordSql('v')} ELSE octet_length(v) END`;
+  const picked = Array.from({ length: RANDOM_CALLS }, () =>
   {
     const words = Array.from({ length: random.pickBelow(8) }, pickWord);
-    const call = buildFormatCall(random.pickFrom(['format', 'printf']), pickFormat(random), encoding, words);
+    const name = random.pickFrom(['format', 'printf']);
+    const formatWord = encodeText(pickFormat(random), encoding);
 
-    return { ...call, sql: `WITH r(v) AS MATERIALIZED (SELECT ${call.expression}) SELECT ${answerSql} FROM r;` };
+    return buildCall({ name: name, words: [formatWord, ...words], answerSql: answerSql });
   });
+
+  return [...edgeCalls.map(buildCall), ...picked];
 };
 
 const buildQuoteQuestions = (random, encoding) =>
@@ -178,28 +176,10 @@ const buildQuoteQuestions = (random, encoding) =>
   return words.flatMap((word) => ['quote', 'unistr_quote'].map((name) => buildCall({ name: name, words: [word] })));
 };
 
-const edgeCalls = [
-  { name: 'format', words: [] },
-  { name: 'format', words: ['null'] },
-  { name: 'format', words: ['null', 'i:1'] },
-  { name: 'printf', words: ['i:12'] },
-  { name: 'printf', words: ['b:256425640064', 'i:1'] },
-];
-
-// Near its limit sqlite3 answers with the length alone: a row, or the hexadecimal digits of the text, are longer than
-// the text and would fail for their own length.
-const buildLimitedCall = (call) =>
-{
-  return { ...call, sql: `SELECT octet_length(${call.expression});` };
-};
-
 const isSameWordOrLength = (expected, actual) =>
 {
   return /^ok \d+$/u.test(expected) ? isSameLength(expected, actual) : expected === actual;
 };
-
-// A statement has to fit into the limit too, so none is below 60.
-const limits = [60, 61, 70, 100, 127, 128, 129, 300, 1199, 1200, 1201, 2500, 5003];
 
 const pickLimitedFormat = (random, limit) =>
 {
@@ -227,13 +207,10 @@ const pickLimitedFormat = (random, limit) =>
 
 const buildLimitedCalls = (random, encoding, limit) =>
 {
-  const count = Math.floor(LIMITED_CALLS / limits.length);
-
-  return Array.from({ length: count }, () =>
+  return Array.from({ length: CALLS_PER_LIMIT }, () =>
   {
     // In UTF-16 a text of half the limit has all of it, and a quote or a control character makes the answer longer.
-    const unitLength = encoding === 'UTF-8' ? 1 : 2;
-    const mostCharacters = Math.floor(limit / unitLength);
+    const mostCharacters = Math.floor(limit / (encoding === 'UTF-8' ? 1 : 2));
     const length = Math.max(0, mostCharacters - random.pickBelow(random.pickFrom([10, mostCharacters])));
     const base = random.pickFrom(['a', "a'", 'a\\', 'a\n', 'aaaaaaaaa\u0001', '"abc']).repeat(length).slice(0, length);
     const word = random.pickFrom([
@@ -243,33 +220,15 @@ const buildLimitedCalls = (random, encoding, limit) =>
       ...[random.pickFrom(integerWords), random.pickFrom(realWords)],
     ]);
     const name = random.pickFrom(['quote', 'unistr_quote', 'format', 'format', 'format', 'format']);
-    const format = pickLimitedFormat(random, limit);
-    const formatFits = format.length * unitLength <= limit;
 
-    return name === 'format' && formatFits
-      ? { name: name, words: [encodeText(format, encoding), word, word] }
-      : { name: name === 'format' ? 'quote' : name, words: [word] };
+    return name === 'format'
+      ? { name: name, words: [encodeText(pickLimitedFormat(random, limit), encoding), word, word] }
+      : { name: name, words: [word] };
   });
-};
-
-const findDifferencesAroundLimits = async (bench, encoding, seed) =>
-{
-  bench.steps.push(`seed ${seed}`);
-  const random = createRandom(seed);
-  const differences = [];
-
-  for (const limit of limits)
-  {
-    const calls = buildLimitedCalls(random, encoding, limit);
-    differences.push(...(await findLimitedDifferences(bench, { encoding: encoding, lengthLimit: limit }, calls)));
-  }
-
-  return differences;
 };
 
 const findHugeDifferences = async (bench) =>
 {
-  const programs = await openFunctions(bench, { encoding: 'UTF-8' });
   const amounts = ['2147483647', '1000000001', '2147483648000'];
   const directives = [...integerLetters, ...realLetters, ...textLetters, '%'].flatMap((letter) => [
     ...amounts.slice(0, 2).map((amount) => `%${amount}${letter}`),
@@ -282,58 +241,27 @@ const findHugeDifferences = async (bench) =>
   const wrapped = [...integerLetters, 's'].map((letter) => `%${amounts[2]}.${amounts[2]}${letter}`);
   // The digits of a real are at most 100000000, and %g drops the zeros among them.
   const cut = ['%.1000000g', '%.2147483647g', '%!.2147483647g'];
-  const questions = [...directives, ...precise, ...wrapped, ...cut].map((format) =>
-  {
-    return buildLimitedCall(buildFormatCall('format', format, 'UTF-8', ['i:7']));
-  });
+  const calls = [...directives, ...precise, ...wrapped, ...cut].map((format) => ({
+    name: 'format',
+    words: [encodeText(format, 'UTF-8'), 'i:7'],
+  }));
 
-  return findAnswerDifferences(programs, questions, isSameLength);
-};
-
-const findDifferencesOf = async (bench, params) =>
-{
-  const { encoding, seed, buildQuestions, lengthLimit, isSame } = params;
-  bench.steps.push(`seed ${seed}`);
-  const programs = await openFunctions(bench, { encoding: encoding, lengthLimit: lengthLimit });
-
-  return findAnswerDifferences(programs, buildQuestions(createRandom(seed), encoding), isSame);
+  return findLimitedDifferences(bench, { encoding: 'UTF-8', lengthLimit: DEFAULT_LENGTH_LIMIT }, calls);
 };
 
 export const formatCases = [
-  ...encodings.flatMap((encoding, i) => [
+  ...createFunctionCases(81400, [
+    { name: 'format with flags, widths, and precisions', buildQuestions: buildDirectiveQuestions },
     {
-      name: `functions: format with flags, widths, and precisions, ${encoding}`,
-      run: async (bench) =>
-      {
-        const params = { encoding: encoding, seed: 81400 + i, buildQuestions: buildDirectiveQuestions };
-        expectNoDifferences(await findDifferencesOf(bench, params));
-      },
+      name: 'format with random formats',
+      buildQuestions: buildRandomQuestions,
+      lengthLimit: RANDOM_LENGTH_LIMIT,
+      isSame: isSameWordOrLength,
     },
-    {
-      name: `functions: format with random formats, ${encoding}`,
-      run: async (bench) =>
-      {
-        const buildQuestions = (random) =>
-        {
-          return [...edgeCalls.map(buildCall), ...buildRandomQuestions(random, encoding, RANDOM_CALLS)];
-        };
-        const params = { encoding: encoding, seed: 81410 + i, buildQuestions: buildQuestions };
-        const limited = { ...params, lengthLimit: RANDOM_LENGTH_LIMIT, isSame: isSameWordOrLength };
-        expectNoDifferences(await findDifferencesOf(bench, limited));
-      },
-    },
-    {
-      name: `functions: quote and unistr_quote, ${encoding}`,
-      run: async (bench) =>
-      {
-        const params = { encoding: encoding, seed: 81420 + i, buildQuestions: buildQuoteQuestions };
-        expectNoDifferences(await findDifferencesOf(bench, params));
-      },
-    },
-    {
-      name: `functions: format around a small limit on the length, ${encoding}`,
-      run: async (bench) => expectNoDifferences(await findDifferencesAroundLimits(bench, encoding, 81430 + i)),
-    },
+    { name: 'quote and unistr_quote', buildQuestions: buildQuoteQuestions },
+  ]),
+  ...createLimitCases(81430, [
+    { name: 'format around a small limit on the length', buildCalls: buildLimitedCalls },
   ]),
   {
     name: 'functions: format with widths and precisions past every limit',

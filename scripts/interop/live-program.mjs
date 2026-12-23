@@ -5,13 +5,15 @@ const ANSWER_TIMEOUT_MS = 10_000;
 
 // Starts a program that answers each command on its input before it reads the next. Besides what a spawn takes, params
 // holds formatCommand, which gives the text of a command with one character for each byte, as latin1 reads them,
-// readAnswer, which takes a function for the next line and returns the answer, and note, which is told each step.
+// readAnswer, which takes a function for the next line and returns the answer, and note, which is told each step. Its
+// environment, which can be left out, holds the variables the program gets beside those of this process.
 export const startLiveProgram = (params) =>
 {
   const timeoutMs = params.timeoutMs ?? ANSWER_TIMEOUT_MS;
   // One pipe for both streams of the program, so that an error stands before the end of its answer.
   const child = spawn('sh', ['-c', 'exec "$0" "$@" 2>&1', params.file, ...params.arguments], {
     cwd: params.folder,
+    env: { ...process.env, ...params.environment },
     stdio: ['pipe', 'pipe', 'inherit'],
   });
   const closed = new Promise((resolve) => child.once('close', resolve));

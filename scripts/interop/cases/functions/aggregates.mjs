@@ -1,7 +1,4 @@
-import { expectNoDifferences } from '../../differences.mjs';
-import { buildAggregateCall, buildWindowCall, findAnswerDifferences, openFunctions } from '../../functions.mjs';
-import { encodings } from '../../layouts.mjs';
-import { createRandom } from '../../random.mjs';
+import { buildAggregateCall, createFunctionCases, pickWindowQuestion } from '../../functions.mjs';
 import { buildEdgeValues, collations, encodeReal, encodeText, pickOperand } from '../../values.mjs';
 
 const GROUPS_PER_POOL = 300;
@@ -40,47 +37,28 @@ const buildPools = (encoding) =>
   };
 };
 
-const pickLength = (random) =>
+const pickGroupQuestion = (random, call, pickRow) =>
 {
-  return random.pickFrom([0, 1, 2, 3, 5, 8, 13]);
-};
+  const rowCount = random.pickFrom([0, 1, 2, 3, 5, 8, 13]);
 
-const pickFrame = (random) =>
-{
-  return {
-    preceding: random.pickFrom([0, 0, 1, 2, 3, 5, 'unbounded']),
-    following: random.pickFrom([0, 0, 0, 1, 2, 4]),
-    excludesCurrent: random.pickBelow(5) === 0,
-  };
-};
-
-// One question over a group, or over a window where there is a row to give an answer for.
-const buildQuestion = ({ random, call, isOverWindow, pickRow }) =>
-{
-  const rows = Array.from({ length: pickLength(random) + (isOverWindow ? 1 : 0) }, pickRow);
-
-  return isOverWindow
-    ? buildWindowCall({ ...call, rows: rows.map((words, i) => ({ key: i, words: words })), frame: pickFrame(random) })
-    : buildAggregateCall({ ...call, rows: rows });
+  return buildAggregateCall({ ...call, rows: Array.from({ length: rowCount }, pickRow) });
 };
 
 // Questions over groups and over windows of the values of each pool. pickCall gives the function with the number of
 // its arguments, and buildRow makes the words of the arguments from a picked value.
 const buildQuestions = ({ random, encoding, pickCall, buildRow }) =>
 {
-  return Object.values(buildPools(encoding)).flatMap((pickPool) =>
-    Array.from({ length: GROUPS_PER_POOL + WINDOWS_PER_POOL }, (_, i) =>
-    {
-      const [call, pool] = [pickCall(), pickPool(random)];
+  const pickQuestions = (count, pickQuestion, pickPool) => Array.from({ length: count }, () =>
+  {
+    const [call, pool] = [pickCall(), pickPool(random)];
 
-      return buildQuestion({
-        random: random,
-        call: call,
-        isOverWindow: i >= GROUPS_PER_POOL,
-        pickRow: () => buildRow(random.pickFrom(pool), call),
-      });
-    }),
-  );
+    return pickQuestion(random, call, () => buildRow(random.pickFrom(pool), call));
+  });
+
+  return Object.values(buildPools(encoding)).flatMap((pickPool) => [
+    ...pickQuestions(GROUPS_PER_POOL, pickGroupQuestion, pickPool),
+    ...pickQuestions(WINDOWS_PER_POOL, pickWindowQuestion, pickPool),
+  ]);
 };
 
 const buildSumQuestions = (random, encoding) =>
@@ -200,24 +178,10 @@ const isSamePercentile = (expected, actual) =>
   return withoutSignOfZero(expected) === withoutSignOfZero(actual);
 };
 
-const topics = [
-  { name: 'sum, total, and avg', buildAll: buildSumQuestions },
-  { name: 'count', buildAll: buildCountQuestions },
-  { name: 'min and max', buildAll: buildExtremeQuestions },
-  { name: 'group_concat and string_agg', buildAll: buildConcatenationQuestions },
-  { name: 'median and the percentiles', buildAll: buildPercentileQuestions, isSame: isSamePercentile },
-];
-
-// The place of a topic is part of its seed.
-export const aggregateCases = encodings.flatMap((encoding, i) =>
-  topics.map(({ name, buildAll, isSame }, j) => ({
-    name: `functions: ${name}, ${encoding}`,
-    run: async (bench) =>
-    {
-      const seed = 100 + 10 * i + j;
-      bench.steps.push(`seed ${seed}`);
-      const programs = await openFunctions(bench, { encoding: encoding });
-      expectNoDifferences(await findAnswerDifferences(programs, buildAll(createRandom(seed), encoding), isSame));
-    },
-  })),
-);
+export const aggregateCases = createFunctionCases(100, [
+  { name: 'sum, total, and avg', buildQuestions: buildSumQuestions },
+  { name: 'count', buildQuestions: buildCountQuestions },
+  { name: 'min and max', buildQuestions: buildExtremeQuestions },
+  { name: 'group_concat and string_agg', buildQuestions: buildConcatenationQuestions },
+  { name: 'median and the percentiles', buildQuestions: buildPercentileQuestions, isSame: isSamePercentile },
+]);

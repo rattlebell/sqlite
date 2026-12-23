@@ -102,7 +102,7 @@ const openSession = async (bench) =>
   return {
     restartSteps: bench.restartSteps,
     sqlite: sqlite,
-    syntax: bench.startSyntax(),
+    syntax: bench.startTestProgram('syntax'),
     refusalTables: await loadRefusalTables(),
   };
 };
@@ -353,7 +353,7 @@ const checkGrowth = async (bench, growth) =>
 
 const checkLimits = async (bench) =>
 {
-  for (const growth of await askForGrowths(bench.startSyntax()))
+  for (const growth of await askForGrowths(bench.startTestProgram('syntax')))
   {
     await checkGrowth(bench, growth);
   }
@@ -362,7 +362,7 @@ const checkLimits = async (bench) =>
 const checkRefusalTable = async (bench) =>
 {
   const { ofParser } = await loadRefusalTables();
-  const syntax = bench.startSyntax();
+  const syntax = bench.startTestProgram('syntax');
   const entries = [...(await askForCorpus(syntax)), ...(await askForGrowths(syntax))];
   const messages = entries.map((entry) => entry.message).filter((message) => message !== null);
   const unlistedMessages = messages.filter((message) => findRefusal(ofParser, message) === null);

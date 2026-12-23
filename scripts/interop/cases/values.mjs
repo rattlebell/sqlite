@@ -4,7 +4,9 @@ import { askForValue, expectAnswer, expectText } from '../bench.mjs';
 import { expectNoDifferences } from '../differences.mjs';
 import { applyLayout, encodings } from '../layouts.mjs';
 import { createRandom } from '../random.mjs';
-import { buildEdgeValues, collations, pickOperand, pickRelative, toSqlLiteral, toWordSql } from '../values.mjs';
+import {
+  buildEdgeValues, collations, pickOperand, pickRelative, takeBytesAs, toSqlLiteral, toWordSql,
+} from '../values.mjs';
 
 const affinities = ['text', 'numeric', 'integer', 'real'];
 
@@ -51,7 +53,7 @@ const openOperands = async (bench, encoding, seed) =>
   bench.steps.push(`seed ${seed}`);
   const pairs = buildPairs(createRandom(seed), encoding);
   const layout = { pageSize: 4096, reserved: 0, encoding: encoding, autoVacuum: 'none' };
-  const [sqlite, values] = [bench.startSqlite(), bench.startValues()];
+  const [sqlite, values] = [bench.startSqlite(), bench.startTestProgram('values')];
   await applyLayout(sqlite, layout);
   const rows = pairs.map(({ a, b }, i) => `(${i + 1}, ${toSqlLiteral(a)}, ${toSqlLiteral(b)})`);
   const fill = `INSERT INTO operands(id, a, b) VALUES ${rows.join(', ')};`;
@@ -142,7 +144,7 @@ const buildConversionChecks = (encoding) =>
       expression: 'CAST(a AS BLOB)',
       command: `text ${encoding}`,
       columns: ['a'],
-      toWord: (word) => word.replace('t:', 'b:'),
+      toWord: (word) => (word === 'null' ? word : takeBytesAs('b', word)),
     },
     // ceil reads a text by sqlite3_value_numeric_type, which is what whole_number_of follows.
     {

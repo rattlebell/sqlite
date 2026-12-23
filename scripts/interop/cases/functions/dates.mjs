@@ -1,15 +1,12 @@
-import { expectNoDifferences } from '../../differences.mjs';
-import { buildCall, findAnswerDifferences, findLimitedDifferences, openFunctions } from '../../functions.mjs';
-import { encodings } from '../../layouts.mjs';
-import { createRandom } from '../../random.mjs';
-import { buildEdgeValues, encodeReal, encodeText, pickOperand } from '../../values.mjs';
+import { buildCall, createFunctionCases, createLimitCases } from '../../functions.mjs';
+import { buildEdgeValues, encodeReal, encodeText, pickOperand, takeBytesAs } from '../../values.mjs';
 
 const RANDOM_TIMES = 12_000;
 const RANDOM_ROWS = 20_000;
 const RANDOM_FORMATS = 8_000;
 const RANDOM_PAIRS = 10_000;
 const ZONE_CALLS = 14_000;
-const LIMITED_CALLS = 3_000;
+const CALLS_PER_LIMIT = 214;
 
 const functionNames = ['julianday', 'unixepoch', 'date', 'time', 'datetime'];
 const conversions = [...'defFgGHIjJklmMpPRsSTuUVwWY%'];
@@ -251,7 +248,7 @@ const buildTimeQuestions = (random, encoding) =>
   const fixedWords = [
     ...boundWords,
     ...timeTexts.map((text) => encodeText(text, encoding)),
-    ...timeTexts.map((text) => encodeText(text, encoding).replace('t:', 'b:')),
+    ...timeTexts.map((text) => takeBytesAs('b', encodeText(text, encoding))),
     ...buildEdgeValues(encoding),
   ];
   const fixed = fixedWords.flatMap((word) =>
@@ -324,8 +321,21 @@ const buildRowQuestions = (random, encoding) =>
   });
 };
 
+// A round number of seconds just below 4.6427e+14, from which on SQLite takes no amount of them (aXformType in date.c).
+const MOST_SHIFTED_SECONDS = 464_269_000_000_000n;
+
+// The shifts that add up to milliseconds, but for the part of a second.
+export const buildSecondShifts = (milliseconds) =>
+{
+  const seconds = milliseconds / 1000n;
+  const most = seconds < 0n ? -MOST_SHIFTED_SECONDS : MOST_SHIFTED_SECONDS;
+  const wholeShifts = Array.from({ length: Number(seconds / most) }, () => most);
+
+  return [...wholeShifts, seconds % most].map((shift) => `${shift} seconds`);
+};
+
 // So many shifts that the sum of the milliseconds passes the end of 64 bits, once and more often.
-const buildLongRowQuestions = (random, encoding) =>
+const buildLongRowQuestions = (_, encoding) =>
 {
   const shifts = ['464269992787967 seconds', '-464269992787967 seconds', '7737900007423 minutes'];
   const counts = [1, 18, 19, 20, 21, 39, 40, 41, 100, 900];
@@ -336,16 +346,7 @@ const buildLongRowQuestions = (random, encoding) =>
     // What is missing to the next multiple of 2^64 milliseconds, so that the sum comes back to a valid day.
     const step = BigInt(shift.split(' ')[0]) * (shift.endsWith('minutes') ? 60_000n : 1000n);
     const rest = BigInt.asIntN(64, -(step * BigInt(count)));
-    const back = [];
-    const most = 464_269_000_000_000_000n;
-
-    for (let left = rest; left !== 0n;)
-    {
-      const part = left > most ? most : left < -most ? -most : left;
-      back.push(encodeText(`${part / 1000n} seconds`, encoding));
-      left = part / 1000n === 0n ? 0n : left - (part / 1000n) * 1000n;
-    }
-
+    const back = buildSecondShifts(rest).map((text) => encodeText(text, encoding));
     const time = encodeText('2024-01-31', encoding);
 
     return [
@@ -474,23 +475,12 @@ const buildZoneQuestions = (random, encoding) =>
   return [...rows, ...picked];
 };
 
-const findDifferencesOf = async (bench, params) =>
-{
-  const { encoding, seed, buildQuestions, timeZone } = params;
-  bench.steps.push(`seed ${seed}`);
-  const programs = await openFunctions(bench, { encoding: encoding, timeZone: timeZone });
-
-  return findAnswerDifferences(programs, buildQuestions(createRandom(seed), encoding));
-};
-
-// A statement has to fit into the limit too, so none is below 60.
-const limits = [60, 70, 71, 72, 73, 80, 127, 128, 129, 200, 1199, 1200, 1201, 2500];
-
 // Formats whose text ends near the limit.
 const buildLimitedCalls = (random, encoding, limit) =>
 {
   const mostCharacters = Math.floor(limit / (encoding === 'UTF-8' ? 1 : 2));
-  const calls = Array.from({ length: Math.floor(LIMITED_CALLS / limits.length) }, () =>
+
+  return Array.from({ length: CALLS_PER_LIMIT }, () =>
   {
     const pieces = Array.from({ length: 1 + random.pickBelow(8) }, () => `%${random.pickFrom(conversions)}`);
     const directives = pieces.join(random.pickFrom(['', '', '-']));
@@ -500,46 +490,19 @@ const buildLimitedCalls = (random, encoding, limit) =>
 
     return { name: 'strftime', words: [encodeText(format, encoding), `i:${random.pickBelow(5373485)}`] };
   });
-
-  return calls.filter(({ words }) => (words[0].length - 't:'.length) / 2 <= limit);
 };
 
-const findDifferencesAroundLimits = async (bench, encoding, seed) =>
-{
-  bench.steps.push(`seed ${seed}`);
-  const random = createRandom(seed);
-  const differences = [];
-
-  for (const limit of limits)
-  {
-    const calls = buildLimitedCalls(random, encoding, limit);
-    differences.push(...(await findLimitedDifferences(bench, { encoding: encoding, lengthLimit: limit }, calls)));
-  }
-
-  return differences;
-};
-
-const groups = [
-  { name: 'time values', buildQuestions: buildTimeQuestions },
-  { name: 'each modifier', buildQuestions: buildModifierQuestions },
-  { name: 'random rows of modifiers', buildQuestions: buildRowQuestions },
-  { name: 'shifts past the end of 64 bits', buildQuestions: buildLongRowQuestions },
-  { name: 'strftime', buildQuestions: buildFormatQuestions },
-  { name: 'timediff', buildQuestions: buildDifferenceQuestions },
-  { name: 'the time zone', buildQuestions: buildZoneQuestions, timeZone: 'central_europe' },
+export const dateCases = [
+  ...createFunctionCases(81500, [
+    { name: 'dates, time values', buildQuestions: buildTimeQuestions },
+    { name: 'dates, each modifier', buildQuestions: buildModifierQuestions },
+    { name: 'dates, random rows of modifiers', buildQuestions: buildRowQuestions },
+    { name: 'dates, shifts past the end of 64 bits', buildQuestions: buildLongRowQuestions },
+    { name: 'dates, strftime', buildQuestions: buildFormatQuestions },
+    { name: 'dates, timediff', buildQuestions: buildDifferenceQuestions },
+    { name: 'dates, the time zone', buildQuestions: buildZoneQuestions, timeZone: 'central_europe' },
+  ]),
+  ...createLimitCases(81590, [
+    { name: 'dates, strftime around a small limit on the length', buildCalls: buildLimitedCalls },
+  ]),
 ];
-
-export const dateCases = encodings.flatMap((encoding, i) => [
-  ...groups.map(({ name, buildQuestions, timeZone }, j) => ({
-    name: `functions: dates, ${name}, ${encoding}`,
-    run: async (bench) =>
-    {
-      const params = { encoding: encoding, seed: 81500 + 10 * i + j, buildQuestions: buildQuestions };
-      expectNoDifferences(await findDifferencesOf(bench, { ...params, timeZone: timeZone }));
-    },
-  })),
-  {
-    name: `functions: dates, strftime around a small limit on the length, ${encoding}`,
-    run: async (bench) => expectNoDifferences(await findDifferencesAroundLimits(bench, encoding, 81590 + i)),
-  },
-]);

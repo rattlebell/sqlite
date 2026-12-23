@@ -1,46 +1,63 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
+import { parseMarkdownTable } from '../../../rules/markdown-table.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
 import { buildCall, findAnswerDifferences, openFunctions } from '../../functions.mjs';
 import { encodings } from '../../layouts.mjs';
 import { createRandom } from '../../random.mjs';
 import { buildEdgeValues, encodeReal, pickOperand } from '../../values.mjs';
 
+const readmePath = join(import.meta.dirname, '..', '..', '..', '..', 'packages/sqlite_functions/README.md');
+
 const RANDOM_CALLS = 4000;
 
-// The bound of a function is how far sqlite3, which takes the library of C, may be from sqlite_functions, which gives
-// the nearest real, in steps of the last digit: the largest distance that 100000 random calls and the edges had. Each
-// of the spans has the ranges its random arguments come from.
+// Each of the spans of a function has the ranges its random arguments come from.
 const functions = [
-  { name: 'pi', bound: 0, spans: [[]] },
-  { name: 'ceil', bound: 0, spans: [[[-1e3, 1e3]]] },
-  { name: 'ceiling', bound: 0, spans: [[[-1e3, 1e3]]] },
-  { name: 'floor', bound: 0, spans: [[[-1e3, 1e3]]] },
-  { name: 'trunc', bound: 0, spans: [[[-1e3, 1e3]]] },
-  { name: 'sqrt', bound: 0, spans: [[[0, 1e3]]] },
-  { name: 'radians', bound: 0, spans: [[[-720, 720]]] },
-  { name: 'degrees', bound: 0, spans: [[[-7, 7]]] },
-  { name: 'ln', bound: 1, spans: [[[0, 2]], [[0, 1e3]]] },
-  { name: 'log', bound: 2, spans: [[[0, 2]], [[0, 1e3]]] },
-  { name: 'log10', bound: 2, spans: [[[0, 2]], [[0, 1e3]]] },
-  { name: 'log2', bound: 1, spans: [[[0, 2]], [[0, 1e3]]] },
-  { name: 'exp', bound: 1, spans: [[[-1, 1]], [[-746, 711]]] },
-  { name: 'acos', bound: 1, spans: [[[-1, 1]]] },
-  { name: 'asin', bound: 1, spans: [[[-1, 1]]] },
-  { name: 'atan', bound: 1, spans: [[[-1, 1]], [[-50, 50]]] },
-  { name: 'cos', bound: 1, spans: [[[-7, 7]], [[-1e6, 1e6]]] },
-  { name: 'sin', bound: 1, spans: [[[-7, 7]], [[-1e6, 1e6]]] },
-  { name: 'tan', bound: 1, spans: [[[-7, 7]], [[-1e6, 1e6]]] },
-  { name: 'cosh', bound: 1, spans: [[[-2, 2]], [[-712, 712]]] },
-  { name: 'sinh', bound: 2, spans: [[[-2, 2]], [[-712, 712]]] },
-  { name: 'tanh', bound: 2, spans: [[[-2, 2]], [[-23, 23]]] },
-  { name: 'acosh', bound: 2, spans: [[[1, 3]], [[1, 1e6]]] },
-  { name: 'asinh', bound: 1, spans: [[[-3, 3]], [[-1e6, 1e6]]] },
-  { name: 'atanh', bound: 2, spans: [[[-1, 1]]] },
-  { name: 'mod', bound: 0, spans: [[[-1e3, 1e3], [-10, 10]], [[-1e300, 1e300], [-1, 1]]] },
-  { name: 'atan2', bound: 1, spans: [[[-10, 10], [-10, 10]], [[-1e6, 1e6], [-1, 1]]] },
-  { name: 'pow', bound: 1, spans: [[[0, 10], [-10, 10]], [[0.9, 1.1], [-7000, 7000]], [[0, 1e6], [-50, 50]]] },
-  { name: 'power', bound: 1, spans: [[[0, 10], [-10, 10]], [[0.9, 1.1], [-7000, 7000]], [[0, 1e6], [-50, 50]]] },
-  { name: 'log', bound: 2, spans: [[[0, 10], [0, 1e3]], [[0.9, 1.1], [0, 1e3]]] },
+  { name: 'pi', spans: [[]] },
+  { name: 'ceil', spans: [[[-1e3, 1e3]]] },
+  { name: 'ceiling', spans: [[[-1e3, 1e3]]] },
+  { name: 'floor', spans: [[[-1e3, 1e3]]] },
+  { name: 'trunc', spans: [[[-1e3, 1e3]]] },
+  { name: 'sqrt', spans: [[[0, 1e3]]] },
+  { name: 'radians', spans: [[[-720, 720]]] },
+  { name: 'degrees', spans: [[[-7, 7]]] },
+  { name: 'ln', spans: [[[0, 2]], [[0, 1e3]]] },
+  { name: 'log', spans: [[[0, 2]], [[0, 1e3]]] },
+  { name: 'log10', spans: [[[0, 2]], [[0, 1e3]]] },
+  { name: 'log2', spans: [[[0, 2]], [[0, 1e3]]] },
+  { name: 'exp', spans: [[[-1, 1]], [[-746, 711]]] },
+  { name: 'acos', spans: [[[-1, 1]]] },
+  { name: 'asin', spans: [[[-1, 1]]] },
+  { name: 'atan', spans: [[[-1, 1]], [[-50, 50]]] },
+  { name: 'cos', spans: [[[-7, 7]], [[-1e6, 1e6]]] },
+  { name: 'sin', spans: [[[-7, 7]], [[-1e6, 1e6]]] },
+  { name: 'tan', spans: [[[-7, 7]], [[-1e6, 1e6]]] },
+  { name: 'cosh', spans: [[[-2, 2]], [[-712, 712]]] },
+  { name: 'sinh', spans: [[[-2, 2]], [[-712, 712]]] },
+  { name: 'tanh', spans: [[[-2, 2]], [[-23, 23]]] },
+  { name: 'acosh', spans: [[[1, 3]], [[1, 1e6]]] },
+  { name: 'asinh', spans: [[[-3, 3]], [[-1e6, 1e6]]] },
+  { name: 'atanh', spans: [[[-1, 1]]] },
+  { name: 'mod', spans: [[[-1e3, 1e3], [-10, 10]], [[-1e300, 1e300], [-1, 1]]] },
+  { name: 'atan2', spans: [[[-10, 10], [-10, 10]], [[-1e6, 1e6], [-1, 1]]] },
+  { name: 'pow', spans: [[[0, 10], [-10, 10]], [[0.9, 1.1], [-7000, 7000]], [[0, 1e6], [-50, 50]]] },
+  { name: 'power', spans: [[[0, 10], [-10, 10]], [[0.9, 1.1], [-7000, 7000]], [[0, 1e6], [-50, 50]]] },
+  { name: 'log', spans: [[[0, 10], [0, 1e3]], [[0.9, 1.1], [0, 1e3]]] },
 ];
+
+// The table of the section "The mathematical functions" in the README of the package, as a map from the name of a
+// function to its bound: how far sqlite3, which takes the library of C, may be from sqlite_functions, in steps from one
+// real to the next.
+export const parseDistanceTable = (readme) =>
+{
+  return new Map(
+    parseMarkdownTable(readme, ['Steps', 'Functions']).flatMap((row) =>
+      Array.from(row.Functions.matchAll(/`([^`]+)`/gu), ([, name]) => [name, Number(row.Steps)]),
+    ),
+  );
+};
 
 const pickFraction = (random) =>
 {
@@ -126,13 +143,15 @@ const measureDistance = (expected, actual) =>
 // The seed of a function is its place in the table.
 const createCase = (definition, seed) =>
 {
-  const { name, bound, spans } = definition;
+  const { name, spans } = definition;
 
   return {
     name: `functions: ${name}/${spans[0].length}`,
     run: async (bench) =>
     {
       bench.steps.push(`seed ${seed}`);
+      const bound = parseDistanceTable(await readFile(readmePath, 'utf8')).get(name);
+      assert.notEqual(bound, undefined, `the README of sqlite_functions states no distance for ${name}`);
       const random = createRandom(seed);
       const differences = [];
       let largestDistance = 0;

@@ -1,6 +1,8 @@
 import { expectAnswer, shortenAroundDifference } from './bench.mjs';
+import { expectNoDifferences } from './differences.mjs';
 import { applyLayout } from './layouts.mjs';
-import { toSqlLiteral, toWordSql } from './values.mjs';
+import { createTopicCases } from './topics.mjs';
+import { countBytes, toSqlLiteral, toWordSql } from './values.mjs';
 
 // A question is one call of a function, as { expression, sql, command }: the call for a reader, the statement for
 // sqlite3, and the command for the test program. Both answer `ok <words>` or `error <text>`.
@@ -17,8 +19,8 @@ const timeZones = {
 export const openFunctions = async (bench, settings) =>
 {
   const { encoding, timeZone = 'utc', lengthLimit = DEFAULT_LENGTH_LIMIT } = settings;
-  const sqlite = bench.startSqlite(undefined, timeZones[timeZone]);
-  const functions = bench.startFunctions();
+  const sqlite = bench.startSqlite({ timeZone: timeZones[timeZone] });
+  const functions = bench.startTestProgram('functions');
   await applyLayout(sqlite, { pageSize: 4096, reserved: 0, encoding: encoding, autoVacuum: 'none' });
   await expectAnswer(sqlite, 'PRAGMA encoding;', encoding);
   await expectAnswer(sqlite, `.limit length ${lengthLimit}`, '');
@@ -58,21 +60,21 @@ const toInputSql = (argumentCount, rows) =>
   return `input(${names.join(', ')}) AS MATERIALIZED (${body})`;
 };
 
-// The call of a scalar function with the words of its arguments.
-export const buildCall = ({ name, words, collation = 'binary' }) =>
+const toRowWord = (words) =>
+{
+  return words.length === 0 ? '-' : words.join(',');
+};
+
+// The call of a scalar function with the words of its arguments. answerSql is what sqlite3 answers of the result v.
+export const buildCall = ({ name, words, collation = 'binary', answerSql = toWordSql('v') }) =>
 {
   const expression = `${name}(${toArgumentsSql(words.map(toSqlLiteral), collation)})`;
 
   return {
     expression: expression,
-    sql: `WITH r(v) AS MATERIALIZED (SELECT ${expression}) SELECT ${toWordSql('v')} FROM r;`,
-    command: ['call', collation, `${name}/${words.length}`, ...(words.length === 0 ? [] : [words.join(',')])].join(' '),
+    sql: `WITH r(v) AS MATERIALIZED (SELECT ${expression}) SELECT ${answerSql} FROM r;`,
+    command: `call ${collation} ${name}/${words.length} ${toRowWord(words)}`,
   };
-};
-
-const toRowWord = (words) =>
-{
-  return words.length === 0 ? '-' : words.join(',');
 };
 
 // The call of an aggregate over rows, each the words of its arguments.
@@ -93,7 +95,7 @@ export const buildAggregateCall = ({ name, argumentCount, rows, collation = 'bin
 // can be 'unbounded'; a function with a frame of its own does not heed it.
 export const buildWindowCall = ({ name, argumentCount, rows, frame, collation = 'binary' }) =>
 {
-  const { preceding, following, excludesCurrent = false } = frame;
+  const { preceding, following, excludesCurrent } = frame;
   const exclude = excludesCurrent ? ' EXCLUDE CURRENT ROW' : '';
   const frameSql = `ROWS BETWEEN ${preceding} PRECEDING AND ${following} FOLLOWING${exclude}`;
   const call = `${name}(${toArgumentsSql(toColumns(argumentCount), collation)}) OVER (ORDER BY sort_key ${frameSql})`;
@@ -112,6 +114,34 @@ export const buildWindowCall = ({ name, argumentCount, rows, frame, collation = 
       ...rowWords,
     ].join(' '),
   };
+};
+
+// The keys of one to 16 rows, which rise, some of them in groups of peers.
+const pickKeys = (random) =>
+{
+  const steps = Array.from({ length: 1 + random.pickBelow(16) }, () => random.pickFrom([0, 0, 1, 2]));
+
+  return steps.map((_, i) => steps.slice(0, i + 1).reduce((sum, step) => sum + step, 0));
+};
+
+const pickFrame = (random) =>
+{
+  return {
+    preceding: random.pickFrom([0, 0, 1, 2, 3, 5, 'unbounded']),
+    following: random.pickFrom([0, 0, 0, 1, 2, 4]),
+    excludesCurrent: random.pickBelow(4) === 0,
+  };
+};
+
+// The call { name, argumentCount, collation } over a window with random keys and a random frame. buildRow gives the
+// words of the arguments of one row.
+export const pickWindowQuestion = (random, call, buildRow) =>
+{
+  return buildWindowCall({
+    ...call,
+    rows: pickKeys(random).map((key) => ({ key: key, words: buildRow() })),
+    frame: pickFrame(random),
+  });
 };
 
 const isSameAnswer = (expected, actual) =>
@@ -158,10 +188,13 @@ export const isSameLength = (expected, actual) =>
 };
 
 // Asks both programs the calls { name, words } under a limit on the length, which at least one of their answers may
-// pass. sqlite3 takes the arguments from a table, which it fills before it gets the limit, since the limit binds a
-// statement too. So the limit has to leave room for the statement, which is as short as it can be.
-export const findLimitedDifferences = async (bench, { encoding, lengthLimit }, calls) =>
+// pass, but for the calls with an argument that is longer than the limit itself. sqlite3 takes the arguments from a
+// table, which it fills before it gets the limit, since the limit binds a statement too. So the limit has to leave room
+// for the statement, which is as short as it can be: none below 60 does.
+export const findLimitedDifferences = async (bench, { encoding, lengthLimit }, allCalls) =>
 {
+  // The word of a number is always shorter than the limit.
+  const calls = allCalls.filter(({ words }) => words.every((word) => countBytes(word) <= lengthLimit));
   const programs = await openFunctions(bench, { encoding: encoding, lengthLimit: lengthLimit });
   const { sqlite } = programs;
   const columns = toColumns(Math.max(...calls.map(({ words }) => words.length)));
@@ -180,4 +213,51 @@ export const findLimitedDifferences = async (bench, { encoding, lengthLimit }, c
   const differences = await findAnswerDifferences(programs, questions, isSameLength);
 
   return differences.map((difference) => `under the limit ${lengthLimit}: ${difference}`);
+};
+
+// A case for each topic { name, buildQuestions, timeZone, lengthLimit, isSame } in each encoding. buildQuestions gets
+// random numbers and the encoding, timeZone and lengthLimit are settings of openFunctions, and isSame is that of
+// findAnswerDifferences; the last three can be left out.
+export const createFunctionCases = (firstSeed, topics) =>
+{
+  return createTopicCases({
+    subject: 'functions',
+    firstSeed: firstSeed,
+    topics: topics,
+    check: async (bench, topic, { encoding, random }) =>
+    {
+      const { buildQuestions, timeZone, lengthLimit, isSame } = topic;
+      const settings = { encoding: encoding, timeZone: timeZone, lengthLimit: lengthLimit };
+      const programs = await openFunctions(bench, settings);
+      expectNoDifferences(await findAnswerDifferences(programs, buildQuestions(random, encoding), isSame));
+    },
+  });
+};
+
+// From the least that findLimitedDifferences takes on, close together around sizes of buffers, such as the 70 bytes of
+// SQLITE_PRINT_BUF_SIZE.
+const defaultLimits = [60, 61, 70, 71, 72, 73, 80, 100, 127, 128, 129, 200, 300, 1199, 1200, 1201, 2500, 5003];
+
+// A case for each topic { name, limits, buildCalls } in each encoding, which goes through the limits, or through the
+// default ones. buildCalls gets random numbers, the encoding, and the limit, and gives calls as findLimitedDifferences
+// takes them.
+export const createLimitCases = (firstSeed, topics) =>
+{
+  return createTopicCases({
+    subject: 'functions',
+    firstSeed: firstSeed,
+    topics: topics,
+    check: async (bench, { limits = defaultLimits, buildCalls }, { encoding, random }) =>
+    {
+      const differences = [];
+
+      for (const limit of limits)
+      {
+        const calls = buildCalls(random, encoding, limit);
+        differences.push(...(await findLimitedDifferences(bench, { encoding: encoding, lengthLimit: limit }, calls)));
+      }
+
+      expectNoDifferences(differences);
+    },
+  });
 };

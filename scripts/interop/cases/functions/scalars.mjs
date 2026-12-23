@@ -1,8 +1,7 @@
-import { expectNoDifferences } from '../../differences.mjs';
-import { buildCall, findAnswerDifferences, findLimitedDifferences, openFunctions } from '../../functions.mjs';
-import { encodings } from '../../layouts.mjs';
-import { createRandom } from '../../random.mjs';
-import { buildEdgeValues, collations, encodeText, pickOperand, pickRelative } from '../../values.mjs';
+import { buildCall, createFunctionCases, createLimitCases } from '../../functions.mjs';
+import {
+  buildEdgeValues, collations, damagedHexes, encodeText, pickOperand, pickRelative, takeBytesAs, toHex,
+} from '../../values.mjs';
 
 // Pieces of a text, among them such that a search, a cut, or a trim meets again.
 const plainPieces = [
@@ -10,21 +9,9 @@ const plainPieces = [
   ...['中', '\u{fffd}', '\u{ffff}', '\u{10000}', '\u{1f642}', '\u{10ffff}'],
 ];
 
-// Bytes that are no whole character: a tail alone, a lead alone, a form that is too long, and halves of a pair.
-const damagedPieces = {
-  'UTF-8': ['80', 'bf80', 'c3', 'e4b8', 'ff', 'c080', 'c1bf', 'eda080', 'edb080', 'f7bfbfbf', 'f8888080', 'fd808080'],
-  'UTF-16le': ['00d8', '00dc', 'ffdb', '42de3dd8'],
-  'UTF-16be': ['d800', 'dc00', 'dbff', 'de42d83d'],
-};
-
-const toHex = (word) =>
-{
-  return word.slice(word.indexOf(':') + 1);
-};
-
 const joinPieces = (random, encoding, pieces, mostPieces) =>
 {
-  const damaged = damagedPieces[encoding];
+  const damaged = damagedHexes[encoding];
   const hexes = Array.from({ length: random.pickBelow(mostPieces + 1) }, () =>
   {
     return random.pickBelow(8) === 0 ? random.pickFrom(damaged) : toHex(encodeText(random.pickFrom(pieces), encoding));
@@ -57,7 +44,7 @@ const isComparable = (encoding, { name, words }) =>
 
 const functionsOfOne = [
   ...['length', 'octet_length', 'trim', 'ltrim', 'rtrim', 'upper', 'lower', 'concat', 'char', 'unicode', 'unistr'],
-  ...['hex', 'unhex','abs', 'sign', 'round', 'typeof', 'subtype'],
+  ...['hex', 'unhex', 'abs', 'sign', 'round', 'typeof', 'subtype'],
 ];
 
 const functionsOfTwo = [
@@ -76,18 +63,18 @@ const buildEdgeCalls = (random, encoding) =>
 {
   const edges = buildEdgeValues(encoding);
   const ones = functionsOfOne.flatMap((name) => edges.map((word) => ({ name: name, words: [word] })));
-  const several = [...functionsOfTwo, ...functionsOfThree].flatMap((name, i) =>
-    edges.flatMap((word) =>
-    {
-      const others = Array.from({ length: i < functionsOfTwo.length ? 1 : 2 }, () =>
-      {
-        return random.pickBelow(2) === 0 ? random.pickFrom(edges) : pickRelative(random, word, encoding);
-      });
-      const place = random.pickBelow(others.length + 1);
 
-      return [{ name: name, words: others.toSpliced(place, 0, word), collation: pickCollation(random, name) }];
-    }),
-  );
+  // Each edge at some place among otherCount other arguments.
+  const buildCallsWithOthers = (names, otherCount) => names.flatMap((name) => edges.map((word) =>
+  {
+    const others = Array.from({ length: otherCount }, () =>
+    {
+      return random.pickBelow(2) === 0 ? random.pickFrom(edges) : pickRelative(random, word, encoding);
+    });
+    const place = random.pickBelow(otherCount + 1);
+
+    return { name: name, words: others.toSpliced(place, 0, word), collation: pickCollation(random, name) };
+  }));
 
   // The edges of an integer that zeroblob would make a blob of megabytes of.
   const lengths = ['null', 'i:-1', 'i:0', 'i:3', 'r:4014cccccccccccd', `i:${10n ** 9n + 1n}`, `i:${2n ** 63n - 1n}`];
@@ -96,7 +83,12 @@ const buildEdgeCalls = (random, encoding) =>
     words: [word],
   }));
 
-  return [...ones, ...several, ...blobs];
+  return [
+    ...ones,
+    ...buildCallsWithOthers(functionsOfTwo, 1),
+    ...buildCallsWithOthers(functionsOfThree, 2),
+    ...blobs,
+  ];
 };
 
 const pickTextCall = (random, encoding) =>
@@ -104,7 +96,7 @@ const pickTextCall = (random, encoding) =>
   const pick = (mostPieces) => pickPieces(random, encoding, mostPieces);
   const pickBlobOrText = (mostPieces) =>
   {
-    return random.pickBelow(4) === 0 ? `b:${toHex(pick(mostPieces))}` : pick(mostPieces);
+    return random.pickBelow(4) === 0 ? takeBytesAs('b', pick(mostPieces)) : pick(mostPieces);
   };
   const calls = [
     () => [random.pickFrom(['length', 'unicode', 'upper', 'lower', 'hex', 'unistr', 'trim']), pickBlobOrText(8)],
@@ -180,11 +172,27 @@ const pickPatternCall = (random, encoding) =>
   const text = `t:${joinPieces(random, encoding, subjectPieces, 8)}`;
   const escapes = [
     ...['\\', '\\', '\\', '%', '_', 'a', 'A', 'é', '', 'ab', '\0', '\\\0a'].map((text) => encodeText(text, encoding)),
-    ...['null', 'i:5', 'b:5c', `t:${damagedPieces[encoding][0]}`],
+    ...['null', 'i:5', 'b:5c', `t:${damagedHexes[encoding][0]}`],
   ];
   const others = !isGlob && random.pickBelow(2) === 0 ? [random.pickFrom(escapes)] : [];
 
   return { name: isGlob ? 'glob' : 'like', words: [pattern, text, ...others] };
+};
+
+// Around the 50000 bytes of SQLITE_MAX_LIKE_PATTERN_LENGTH, which count in UTF-8 for a text and as they are for a blob.
+const buildLongPatternCalls = (_, encoding) =>
+{
+  const patterns = [
+    ...[50_000, 50_001].map((length) => encodeText('a'.repeat(length), encoding)),
+    ...[25_000, 25_001].map((length) => encodeText('é'.repeat(length), encoding)),
+    ...[50_000, 50_001].map((length) => `b:${'61'.repeat(length)}`),
+  ];
+
+  return ['like', 'glob'].flatMap((name) => [
+    ...patterns.map((pattern) => ({ name: name, words: [pattern, pattern] })),
+    // A pattern that is too long fails before the NULL counts.
+    ...patterns.slice(0, 2).map((pattern) => ({ name: name, words: [pattern, 'null'] })),
+  ]);
 };
 
 const pickCalls = (count, pick) =>
@@ -210,38 +218,22 @@ const buildConnectionCalls = (_, encoding) =>
   ];
 };
 
-// Each topic with the calls it asks, for which it gets random numbers of its own.
-const topics = {
-  'edge values': buildEdgeCalls,
-  texts: pickCalls(12000, pickTextCall),
-  'codes of characters and bytes': pickCalls(6000, pickCodedCall),
-  numbers: pickCalls(10000, pickNumberCall),
-  patterns: pickCalls(20000, pickPatternCall),
-  'the connection': buildConnectionCalls,
-};
-
-const createCase = (topic, buildCalls, encoding, seed) =>
+const createTopic = (name, buildCalls) =>
 {
   return {
-    name: `functions: core functions, ${topic}, ${encoding}`,
-    run: async (bench) =>
+    name: `core functions, ${name}`,
+    buildQuestions: (random, encoding) =>
     {
-      bench.steps.push(`seed ${seed}`);
-      const programs = await openFunctions(bench, { encoding: encoding });
-      const calls = buildCalls(createRandom(seed), encoding).filter((call) => isComparable(encoding, call));
-      expectNoDifferences(await findAnswerDifferences(programs, calls.map(buildCall)));
+      return buildCalls(random, encoding).filter((call) => isComparable(encoding, call)).map(buildCall);
     },
   };
 };
 
-const LOW_LIMIT = 1000;
-
-const buildLimitCalls = (encoding) =>
+const buildLimitedCalls = (_, encoding) =>
 {
   // The lengths in characters at which a result, with or without a NUL behind it, passes the limit in some encoding.
   const lengths = [83, 84, 124, 125, 166, 167, 249, 250, 332, 333, 334, 499, 500, 501, 998, 999, 1000];
   const repeat = (character, length) => encodeText(character.repeat(length), encoding);
-  const isWithinLimit = (word) => toHex(word).length / 2 <= LOW_LIMIT;
   const calls = lengths.flatMap((length) => [
     ...['a', 'é', '中'].flatMap((character) => [
       ...['upper', 'lower', 'hex', 'trim', 'unistr', 'concat'].map((name) => [name, repeat(character, length)]),
@@ -262,24 +254,20 @@ const buildLimitCalls = (encoding) =>
     ['i:1001', 'i:-5', `i:${2n ** 63n - 1n}`, `i:${9n * 10n ** 18n}`].map((word) => [name, word]),
   );
 
-  return [...calls, ...beyond]
-    .map(([name, ...words]) => ({ name: name, words: words }))
-    .filter(({ words }) => words.every((word) => !/^[tb]:/u.test(word) || isWithinLimit(word)));
+  return [...calls, ...beyond].map(([name, ...words]) => ({ name: name, words: words }));
 };
 
-const createLimitCase = (encoding) =>
-{
-  return {
-    name: `functions: core functions, the limit on the length, ${encoding}`,
-    run: async (bench) =>
-    {
-      const settings = { encoding: encoding, lengthLimit: LOW_LIMIT };
-      expectNoDifferences(await findLimitedDifferences(bench, settings, buildLimitCalls(encoding)));
-    },
-  };
-};
-
-export const scalarCases = encodings.flatMap((encoding, i) => [
-  ...Object.entries(topics).map(([topic, buildCalls], j) => createCase(topic, buildCalls, encoding, 100 + 10 * i + j)),
-  createLimitCase(encoding),
-]);
+export const scalarCases = [
+  ...createFunctionCases(100, [
+    createTopic('edge values', buildEdgeCalls),
+    createTopic('texts', pickCalls(12000, pickTextCall)),
+    createTopic('codes of characters and bytes', pickCalls(6000, pickCodedCall)),
+    createTopic('numbers', pickCalls(10000, pickNumberCall)),
+    createTopic('patterns', pickCalls(20000, pickPatternCall)),
+    createTopic('the connection', buildConnectionCalls),
+    createTopic('the limit on a pattern', buildLongPatternCalls),
+  ]),
+  ...createLimitCases(130, [
+    { name: 'core functions, the limit on the length', limits: [1000], buildCalls: buildLimitedCalls },
+  ]),
+];

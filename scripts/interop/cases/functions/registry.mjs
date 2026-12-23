@@ -8,6 +8,17 @@ const isLeftOut = (description) =>
   return /^(?:json|->|(?:load_extension|sqlite_log|sqlite_offset|unknown)\/)/u.test(description);
 };
 
+const DETERMINISTIC_FLAG = 0x800;
+
+// This package calls a function that gathers rows, of the kind w, deterministic where its answer depends on its rows
+// alone. SQLite marks none of them so, since no expression of a schema can call one. So the flag is not compared there.
+const dropGatheringStability = (description) =>
+{
+  const [name, kind, flags] = description.split(':');
+
+  return kind === 'w' ? `${name}:${kind}:${Number(flags) & ~DETERMINISTIC_FLAG}` : description;
+};
+
 const loadSqliteFunctions = async (sqlite) =>
 {
   const sql = "SELECT name || '/' || narg || ':' || type || ':' || flags FROM pragma_function_list WHERE builtin;";
@@ -19,7 +30,7 @@ const findRegistryDifferences = async (bench) =>
 {
   const { sqlite, functions } = await openFunctions(bench, { encoding: 'UTF-8' });
   const expected = await loadSqliteFunctions(sqlite);
-  const actual = (await askForValue(functions, 'registry')).split(',');
+  const actual = (await askForValue(functions, 'registry')).split(',').map(dropGatheringStability);
   const missing = expected.filter((description) => !actual.includes(description));
   const unexpected = actual.filter((description) => !expected.includes(description));
 

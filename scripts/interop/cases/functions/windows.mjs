@@ -1,40 +1,15 @@
-import { expectNoDifferences } from '../../differences.mjs';
-import { buildWindowCall, findAnswerDifferences, openFunctions } from '../../functions.mjs';
-import { encodings } from '../../layouts.mjs';
-import { createRandom } from '../../random.mjs';
+import { createFunctionCases, pickWindowQuestion } from '../../functions.mjs';
 import { buildEdgeValues, encodeReal, encodeText } from '../../values.mjs';
 
 const QUESTIONS_PER_FUNCTION = 400;
 
 const rankingNames = ['row_number', 'rank', 'dense_rank', 'percent_rank', 'cume_dist'];
 
-// Rows whose keys rise, some of them in groups of peers.
-const pickKeys = (random) =>
-{
-  const steps = Array.from({ length: 1 + random.pickBelow(16) }, () => random.pickFrom([0, 0, 1, 2]));
-
-  return steps.map((_, i) => steps.slice(0, i + 1).reduce((sum, step) => sum + step, 0));
-};
-
-const pickFrame = (random) =>
-{
-  return {
-    preceding: random.pickFrom([0, 1, 2, 3, 'unbounded']),
-    following: random.pickFrom([0, 0, 1, 2, 4]),
-    excludesCurrent: random.pickBelow(3) === 0,
-  };
-};
-
 const buildQuestions = ({ random, name, argumentCount, buildRow }) =>
 {
-  return Array.from({ length: QUESTIONS_PER_FUNCTION }, () =>
-    buildWindowCall({
-      name: name,
-      argumentCount: argumentCount,
-      rows: pickKeys(random).map((key) => ({ key: key, words: buildRow() })),
-      frame: pickFrame(random),
-    }),
-  );
+  const call = { name: name, argumentCount: argumentCount };
+
+  return Array.from({ length: QUESTIONS_PER_FUNCTION }, () => pickWindowQuestion(random, call, buildRow));
 };
 
 const buildRankingQuestions = (random) =>
@@ -81,22 +56,8 @@ const buildPositionQuestions = (random, encoding) =>
   ];
 };
 
-const topics = [
-  { name: 'row numbers and ranks', buildAll: buildRankingQuestions },
-  { name: 'ntile', buildAll: buildTileQuestions },
-  { name: 'values of a row of the frame', buildAll: buildPositionQuestions },
-];
-
-// The place of a topic is part of its seed.
-export const windowCases = encodings.flatMap((encoding, i) =>
-  topics.map(({ name, buildAll }, j) => ({
-    name: `functions: ${name}, ${encoding}`,
-    run: async (bench) =>
-    {
-      const seed = 200 + 10 * i + j;
-      bench.steps.push(`seed ${seed}`);
-      const programs = await openFunctions(bench, { encoding: encoding });
-      expectNoDifferences(await findAnswerDifferences(programs, buildAll(createRandom(seed), encoding)));
-    },
-  })),
-);
+export const windowCases = createFunctionCases(200, [
+  { name: 'row numbers and ranks', buildQuestions: buildRankingQuestions },
+  { name: 'ntile', buildQuestions: buildTileQuestions },
+  { name: 'values of a row of the frame', buildQuestions: buildPositionQuestions },
+]);
