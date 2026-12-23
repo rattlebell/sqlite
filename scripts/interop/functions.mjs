@@ -9,6 +9,8 @@ import { countBytes, toSqlLiteral, toWordSql } from './values.mjs';
 
 export const DEFAULT_LENGTH_LIMIT = 1_000_000_000;
 
+const SHOWN_CALL_LENGTH = 4000;
+
 // The zones of tests/src/interop/functions.rt, as TZ names them.
 const timeZones = {
   utc: 'UTC0',
@@ -151,6 +153,15 @@ const isSameAnswer = (expected, actual) =>
   return expected === actual;
 };
 
+// The call as a reader can ask it again. One that is too long for that is found by its place among the questions,
+// which are the same for the same seed.
+const showCall = (expression, place) =>
+{
+  return expression.length <= SHOWN_CALL_LENGTH
+    ? expression
+    : `${expression.slice(0, SHOWN_CALL_LENGTH)} (cut from ${expression.length} characters, question ${place})`;
+};
+
 // Asks both programs each question. isSame tells whether the answer of the test program, its second parameter, is as
 // good as that of sqlite3.
 export const findAnswerDifferences = async (programs, questions, isSame = isSameAnswer) =>
@@ -158,7 +169,7 @@ export const findAnswerDifferences = async (programs, questions, isSame = isSame
   const { sqlite, functions, encoding } = programs;
   const differences = [];
 
-  for (const { expression, sql, command } of questions)
+  for (const [i, { expression, sql, command }] of questions.entries())
   {
     const [expected, actual] = await Promise.all([askSqlite(sqlite, sql), functions.ask(command)]);
 
@@ -168,7 +179,7 @@ export const findAnswerDifferences = async (programs, questions, isSame = isSame
         `sqlite3 ${shortenAroundDifference(expected, actual)}`,
         `sqlite_functions ${shortenAroundDifference(actual, expected)}`,
       ];
-      differences.push(`${shortenAroundDifference(expression, '')} in ${encoding}: ${answers.join(', ')}`);
+      differences.push(`${showCall(expression, i + 1)} in ${encoding}: ${answers.join(', ')}`);
     }
   }
 

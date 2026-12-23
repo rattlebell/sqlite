@@ -194,7 +194,7 @@ describe('isSameLength', () =>
 
 describe('findAnswerDifferences', () =>
 {
-  const askBoth = (sqliteAnswer, functionsAnswer) =>
+  const askBoth = (sqliteAnswer, functionsAnswer, calls = [{ name: 'abs', words: ['i:-1'] }]) =>
   {
     const programs = {
       sqlite: createProgram(() => sqliteAnswer),
@@ -202,7 +202,7 @@ describe('findAnswerDifferences', () =>
       encoding: 'UTF-8',
     };
 
-    return findAnswerDifferences(programs, [buildCall({ name: 'abs', words: ['i:-1'] })]);
+    return findAnswerDifferences(programs, calls.map(buildCall));
   };
 
   it('reads the answer and the error of sqlite3 as the test program writes them', async () =>
@@ -217,6 +217,23 @@ describe('findAnswerDifferences', () =>
     assert.deepEqual(await askBoth('i:1', 'ok i:2'), [
       'abs(-1) in UTF-8: sqlite3 ok i:1, sqlite_functions ok i:2',
     ]);
+  });
+
+  it('writes the call whole, so that a reader can ask it again', async () =>
+  {
+    const zeros = '00'.repeat(100);
+    const differences = await askBoth('i:1', 'ok i:2', [{ name: 'instr', words: [`b:${zeros}`, 'i:7'] }]);
+
+    assert.deepEqual(differences, [`instr(x'${zeros}', 7) in UTF-8: sqlite3 ok i:1, sqlite_functions ok i:2`]);
+  });
+
+  it('cuts a very long call, and names its place among the questions', async () =>
+  {
+    const calls = ['00', '00'.repeat(5000)].map((digits) => ({ name: 'hex', words: [`b:${digits}`] }));
+    const [, difference] = await askBoth('i:1', 'ok i:2', calls);
+
+    assert.ok(difference.length < 5000);
+    assert.ok(difference.includes('00 (cut from 10008 characters, question 2) in UTF-8: sqlite3 ok i:1,'));
   });
 });
 
