@@ -116,7 +116,7 @@ second reason too, which needs a schema or a whole definition, so `parse` takes 
 | `string or blob too big`                                                                       |                                                                    |
 | `Expression tree is too large (maximum depth …)`                                               | an expression that grows past the limit once its names are known   |
 | `Recursion limit`                                                                              |                                                                    |
-| `too many terms in compound SELECT`                                                            | rows of VALUES that are not constant, which SQLite counts too      |
+| `too many terms in compound SELECT`                                                            | rows of VALUES that are not constant or hold a CAST or a COLLATE   |
 | `too many columns on …`                                                                        | CREATE TABLE … AS SELECT with too many columns                     |
 | `too many columns in set list`                                                                 |                                                                    |
 | `too many columns in index`                                                                    |                                                                    |
@@ -147,6 +147,7 @@ out is what only an extension, an authorizer, or a damaged file brings up.
 | `no such collation sequence: …`                                                                  | the collations there are                                                 |
 | `no such module: …`                                                                              | the modules there are                                                    |
 | `no such function: …`                                                                            | the functions there are                                                  |
+| `unknown function: …()`                                                                          | the function a DEFAULT calls, once an INSERT leaves the column out       |
 | `'…' is not a function`                                                                          | a table with arguments is no table-valued function                       |
 | `too many arguments on …() - max …`                                                              | the columns of a table-valued function                                   |
 | `wrong number of arguments to function …()`                                                      | the function                                                             |
@@ -200,6 +201,7 @@ out is what only an extension, an authorizer, or a damaged file brings up.
 | `too many CTEs`                                                                                  | a limit on the common tables in use                                      |
 | `too many references to "…": max 65535`                                                          | how often a table is read                                                |
 | `view … is circularly defined`                                                                   | the views that read each other                                           |
+| `access to view "…" prohibited`                                                                  | a setting of the connection                                              |
 | `expected … columns for '…' but got …`                                                           | the columns a view declares                                              |
 | `table … has no column named …`                                                                  | the columns of the table                                                 |
 | `table … has … columns but … values were supplied`                                               | the columns of the table                                                 |
@@ -229,6 +231,8 @@ out is what only an extension, an authorizer, or a damaged file brings up.
 | `cannot use DEFAULT on a generated column`                                                       | a column with DEFAULT behind AS                                          |
 | `generated columns cannot be part of the PRIMARY KEY`                                            | the columns of the key                                                   |
 | `must have at least one non-generated column`                                                    | the columns of the table                                                 |
+| `generated column loop on "…"`                                                                   | the generated columns that read each other                               |
+| `generated columns nested too deep`                                                              | how many generated columns read one another in a row                     |
 | `missing datatype for …`                                                                         | a column of a STRICT table                                               |
 | `unknown datatype for …`                                                                         | a column of a STRICT table                                               |
 | `unknown column "…" in foreign key definition`                                                   | the columns of the table                                                 |
@@ -242,6 +246,7 @@ out is what only an extension, an authorizer, or a damaged file brings up.
 | `cannot create trigger on system table`                                                          | a table SQLite keeps for itself                                          |
 | `cannot create triggers on …`                                                                    | the kind of the table                                                    |
 | `trigger "…" contains too many steps`                                                            | a limit on the steps                                                     |
+| `triggers nested too deep`                                                                       | a limit on the triggers that set each other off                          |
 | `trigger "…" may not write to shadow table "…"`                                                  | a table that belongs to a module                                         |
 | `qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers` | a step that names a database, in a trigger outside of `temp`             |
 | `use DROP … to delete …`                                                                         | the kind of the table                                                    |
@@ -260,6 +265,7 @@ out is what only an extension, an authorizer, or a damaged file brings up.
 | `unsupported encoding: …`                                                                        | the value of PRAGMA encoding                                             |
 | `temporary storage cannot be changed …`                                                          | PRAGMA temp_store inside a transaction                                   |
 | `Safety level may not be changed inside a transaction`                                           | PRAGMA synchronous inside a transaction                                  |
+| `not a writable directory`                                                                       | the folder PRAGMA temp_store_directory names                             |
 
 ## Assumptions and limits
 
@@ -271,6 +277,10 @@ out is what only an extension, an authorizer, or a damaged file brings up.
 - `to_sql` prints a tree that `parse` made, or one with names exchanged by `Name::quoted`. What it prints parses to the
   same tree but for the spans. For a tree built another way that is not promised, such as one with a row value of one
   expression.
+- The parser can need a few entries more of its stack for what `to_sql` prints than for the text the tree came from,
+  such as for `count()` in place of `count(*)`, or `IS NULL` in place of `ISNULL`, and one more for each CASE that ends
+  with a bare `window` and stands before an alias. So `parse` can refuse the print of a statement that comes that near
+  to `Limit::ParserDepth`, with `Recursion limit`.
 - The tree holds what is written, and drops only what means nothing to SQLite: parentheses, comments, RECURSIVE, ALL
   before the arguments of a function, MATCH and ON INSERT of a foreign key, a constraint name no constraint follows, and
   the star in `count(*)`, which SQLite calls without arguments.
