@@ -69,8 +69,9 @@ Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `Functi
 - **`Origin::BuiltIn` is for the database**, so also for a package that brings more functions, such as the JSON ones.
 - **`PRAGMA case_sensitive_like`** takes out each `like` of the application that accepts 2 or 3 arguments, those with
   `AtLeast` too, then registers what `like_functions` gives as built-in. In SQLite such a function is gone for 2 and 3
-  arguments alone; here it is gone for every number. A new limit on the length of a pattern registers `like_functions`
-  and `glob_function` as built-in.
+  arguments alone; here it is gone for every number. From then on the `like` of SQLite is no longer deterministic,
+  whatever the pragma sets, so an index refuses it: give each definition `Stability::Volatile` by `with_properties`.
+- **A new limit on the length of a pattern** registers `like_functions` and `glob_function` as built-in.
 - **The form for the schema.** `ScalarForms::in_schema(place)` is the function a CHECK constraint, a generated column,
   or an index calls, and `in_statement` the one everything else calls. They differ for the date functions, which refuse
   the clock and the local time in a schema with the error of SQLite. No function can tell by itself where it is called.
@@ -99,6 +100,8 @@ below and these cases:
   This package reads none itself. `now` is one time for a whole statement.
 - **`sqlite_version()` and `sqlite_source_id()`** answer the version and the check-in this repository ports, and
   `sqlite_compileoption_used` and `sqlite_compileoption_get` the options the settings name.
+- **`concat` and `concat_ws` with a blob in UTF-16** give the whole blob as a text. SQLite copies as many bytes of its
+  UTF-8 as the blob had before, so it cuts the text or reads past its end.
 - **`median` and the percentiles** sort -0.0 before 0.0. SQLite leaves the order of the two to its quicksort, so the
   sign of a zero can differ.
 - **`format` near the length limit.** SQLite holds the size of its allocation against the limit, not the length of the
@@ -107,19 +110,64 @@ below and these cases:
 - **`group_concat` near the length limit** takes one byte less than the limit. SQLite rounds the size of its allocation,
   so at some limits it takes one byte more.
 
+What SQLite does and its documents say little of, which holds here too:
+
+- **A text is read up to its first NUL** by `length`, `substr`, `unicode`, `unhex`, `like`, `glob`, `quote`, the date
+  functions, and `format`, for its format and for each argument. `instr`, `replace`, `trim`, `upper`, `lower`,
+  `concat`, `unistr`, `octet_length`, and `hex` take it whole, though `trim` not its set.
+- **A damaged UTF-8** is no error. `length` and `substr` count a byte that is not ASCII with every tail byte behind it
+  as one character.
+- **`upper`, `lower`, and `like`** know the letters A to Z alone.
+- **`min` and `max` of several arguments** are, of equal values, the last one and the first one. They and `nullif` keep
+  the subtype of what they give.
+- **`format`** ends its text at a directive that is unknown or cut, without an error, and keeps a lone `%` at the end.
+  `%s`, `%q`, `%Q`, and `%w` count bytes, so a precision can cut a character; with the flag `!` they count characters.
+  `%c` of NULL or of an empty text is a NUL. `%n` writes nothing and takes no argument. At most 100,000,000 digits stand
+  behind a point.
+- **`quote`** writes an infinity as `9.0e+999`, which reads back as one. `unistr_quote` differs from it only for a text
+  with a control character.
+
+## The mathematical functions
+
+SQLite takes them from the library of C, whose last digits differ from one version to the next. Here each gives the real
+nearest to the exact value, so that an index over an expression holds what a later version computes too. `sin`, `cos`,
+`tan`, `pow`, and `power` promise a little less: an exact value within a part in 2^1000 of the middle between two reals
+may be rounded as if it lay there. No argument is known to come so near.
+
+So a result can differ from that of SQLite in the last digit. These are the largest distances to `sqlite3` 3.55.0 with
+the library of glibc 2.39 on x86-64, in steps from one real to the next, over 100,000 random calls of each function and
+the arguments at its edges. Another library or processor can be further away.
+
+| Steps | Functions                                                                                                  |
+| ----- | ---------------------------------------------------------------------------------------------------------- |
+| 0     | `ceil`, `ceiling`, `floor`, `trunc`, `mod`, `sqrt`, `pi`, `radians`, `degrees`                             |
+| 1     | `ln`, `log2`, `exp`, `pow`, `power`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `cosh`, `asinh` |
+| 2     | `log`, `log10`, `sinh`, `tanh`, `acosh`, `atanh`                                                           |
+
+`log(B,X)` is the quotient of two rounded logarithms, as in SQLite, so `log(10,1000)` is 2.9999999999999996. The time of
+a call has no proved bound, since a value next to the middle between two reals takes more digits; the slowest argument
+known takes about a millisecond.
+
 ## Limits
 
 Hostile input is an error, never a panic:
 
-- `FunctionContext::length_limit` binds every value a function makes, and the text `group_concat` holds.
+- `FunctionContext::length_limit` binds every value a function makes, and the text `group_concat` holds. As in SQLite,
+  `upper`, `lower`, and `replace` count one byte more than the text has, `hex` one more than its digits, and `trim` 12
+  bytes for each character of its set. `zeroblob` allocates its bytes at once, so set the limit to what the process may
+  spend on one value.
 - `FunctionSettings::accumulator_limit` binds what an accumulator keeps for each row, with `out of memory`: the numbers
   of `median` and the percentiles, the candidates of `min` and `max` over a frame that moves, and the lengths of the
   separators of `group_concat`. The default is the largest allocation of SQLite.
 - `LikeSettings::pattern_limit` binds a pattern of `LIKE` and `GLOB`, by default to 50000 bytes, since the time of a
-  match grows with the pattern times the text.
+  match grows with the pattern times the text. A text counts in UTF-8, a blob with the bytes it has.
+- `instr`, `replace`, and `trim` and `unhex` with a set take a time close to the sum of the lengths, where SQLite can take
+  their product.
 
 ## Left out
 
+- The known answers of the inline functions and of `lead` and `lag`, since the package that writes their instructions is
+  the first one that can run them.
 - `load_extension`, since an extension is a library of C.
 - `soundex` and `sqlite_offset`, which SQLite has only if it is built with an option, and `sqlite_log`, since there is
   no log.
