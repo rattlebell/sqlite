@@ -106,9 +106,9 @@ and `Hash`. `Btree` holds an open file, so it has no comparison.
 - A payload has at most 2147483647 bytes, as a value of SQLite.
 - The files are not equal byte for byte to those of SQLite: a vacuum moves pages to other places, and an entry that is
   replaced by one of the same size is written anew.
-- A read of a damaged database can give entries that are wrong but well formed. A walk ends all the same: no tree is
-  read deeper than 20 pages, a chain at most as long as the database, and a step of a cursor goes down one path. The
-  steps of a cursor over a tree whose pages are named twice are not counted.
+- A read of a damaged database can give entries that are wrong but well formed, also twice. A walk ends all the same: no
+  tree is read deeper than 20 pages, a chain at most as long as the database, and a cursor that enters more pages in one
+  direction than the database has answers an error.
 - The page and the pointer map of a free page are checked before it is used, where there is a map. Without one, a
   freelist that names a page in use goes unnoticed, as in SQLite.
 
