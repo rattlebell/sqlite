@@ -1,22 +1,24 @@
 //! What the builder takes and refuses, and the printed form of a program.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{
-    Collation, KeyColumn, KeyOrder, PageNumber, SortDirection, TextEncoding, TreeKind, Value,
-};
-use rattlebell__sqlite_vfs::VfsError;
+use rattlebell__sqlite_format::{Collation, KeyColumn, TextEncoding, TreeKind, Value};
+use rattlebell__sqlite_vfs::{MemoryVfs, SharedVfs, Vfs, VfsError, VfsErrorKind, VfsOperation};
 use rattlebell__sqlite_vm::{
-    Access, Accumulator, AccumulatorFunction, AccumulatorId, Affinity, AggregateFunction, BinaryOperator, BuildError,
+    Accumulator, AccumulatorFunction, AccumulatorId, Affinity, AggregateFunction, BinaryOperator, BuildError,
     BuildFault, Comparison, Condition, ConflictClause, ConstraintKind, CoroutineId, Counters, Cursor, DatabaseId,
-    DatabaseUse, Direction, ExplainLine, Failure, FunctionCall, FunctionError, FunctionErrorKind, HeaderField,
-    IndexCursor, IndexSource, Instruction, KeySource, Label, OtherStatements, Program, ProgramBuilder, Register,
-    RegisterRange, Root, RoutineBuilder, RoutineId, RowSetId, RowUse, ScalarCall, ScalarFunction, SeekBound,
-    SorterCursor, StrictColumn, StrictType, SubroutineId, SubtypedValue, TableCursor, TableSource, TransactionAction,
-    TreeCursor, UnaryOperator, ValueOrder, ValueType, ViolationTiming, WindowAccumulator, WindowFunction,
+    DatabaseUse, Direction, ExplainLine, Failure, FunctionCall, FunctionContext, FunctionError, FunctionErrorKind,
+    HeaderField, IndexCursor, IndexSource, Instruction, KeyOrderId, KeySource, Label, OtherStatements, Program,
+    ProgramBuilder, Register, RegisterComparison, RegisterRange, Root, RoutineBuilder, RoutineId, RowSetId, RowUse,
+    ScalarCall, ScalarFunction, SeekBound, SorterCursor, StrictColumn, StrictType, SubroutineId, SubtypedValue,
+    TableCursor, TableSource, TransactionAction, TreeCursor, UnaryOperator, ValueOrderId, ValueType, ViolationTiming,
+    WindowAccumulator, WindowFunction, WriteIntent,
 };
 
 use crate::lawful;
+use crate::pages::page;
+use crate::sqlite_vm::{ascending, descending};
 
 pub fn run() {
     check_every_instruction();
@@ -28,8 +30,12 @@ pub fn run() {
     check_limits();
     check_first_fault();
     check_routines_that_invoke_each_other();
+    check_main_is_not_invoked();
     check_registers_of_main();
     check_literals();
+    check_names_with_line_breaks();
+    check_context_of_functions();
+    check_errors_of_functions();
     check_texts_of_errors();
     check_laws_of_handles();
     check_laws();
@@ -68,13 +74,9 @@ impl WindowFunction for Named {
     }
 }
 
-fn page(number: u32) -> PageNumber {
-    PageNumber::new(number).unwrap()
-}
-
 /// A key of `count` columns.
 fn plain_key(count: usize) -> Vec<KeyColumn> {
-    vec![KeyColumn { collation: Collation::Binary, direction: SortDirection::Ascending }; count]
+    vec![ascending(Collation::Binary); count]
 }
 
 fn stored_table(database: DatabaseId) -> TableSource {
@@ -85,32 +87,43 @@ fn stored_index(key: Vec<KeyColumn>) -> IndexSource {
     IndexSource::Stored { database: DatabaseId::MAIN, root: Root::Page(page(3)), key }
 }
 
-/// A builder that names the main routine and one with two arguments, uses the main database with `access`, and has two
+/// The `write` of a program that writes the main database.
+const WRITING: Option<WriteIntent> = Some(WriteIntent::Reserved);
+
+/// A builder that names the main routine and one with two arguments, uses the main database with `write`, and has two
 /// parameters.
-fn named_program(access: Access) -> (ProgramBuilder, RoutineId, RoutineId) {
+fn named_program(write: Option<WriteIntent>) -> (ProgramBuilder, RoutineId, RoutineId) {
     let mut program = ProgramBuilder::new(TextEncoding::Utf8);
     let main = program.routine("main", 0);
     let trigger = program.routine("after_insert", 2);
-    program.use_database(DatabaseUse { database: DatabaseId::MAIN, access, schema_cookie: Some(7) });
+    program.use_database(DatabaseUse { database: DatabaseId::MAIN, write, schema_cookie: Some(7) });
     program.set_parameter_count(2);
     (program, main, trigger)
 }
 
-/// Builds a program of `named_program` with what `write` writes as its main routine.
-fn build_main(access: Access, write: impl FnOnce(&mut RoutineBuilder)) -> Result<Program, BuildError> {
-    let (mut program, main, trigger) = named_program(access);
+/// Builds the program `named_program(write)` with what `write_main` writes as its main routine.
+fn build_main(
+    write: Option<WriteIntent>,
+    write_main: impl FnOnce(&mut RoutineBuilder),
+) -> Result<Program, BuildError> {
+    let (mut program, main, trigger) = named_program(write);
     let mut routine = program.write_routine(main);
-    write(&mut routine);
+    write_main(&mut routine);
     program.define(routine);
-    let mut routine = program.write_routine(trigger);
+    define_halt(&mut program, trigger);
+    program.build()
+}
+
+/// Writes a routine that ends at once.
+fn define_halt(program: &mut ProgramBuilder, id: RoutineId) {
+    let mut routine = program.write_routine(id);
     routine.push(Instruction::Halt);
     program.define(routine);
-    program.build()
 }
 
 /// A builder of the main routine of another program, whose handles have the places of those of the one under test.
 fn other_main() -> RoutineBuilder {
-    let (program, main, _) = named_program(Access::Read);
+    let (program, main, _) = named_program(None);
     program.write_routine(main)
 }
 
@@ -130,20 +143,15 @@ struct Parts {
     subroutine: SubroutineId,
     /// The routine with two arguments.
     trigger: RoutineId,
-    key_order: Arc<KeyOrder>,
-    value_order: Arc<ValueOrder>,
+    key_order: KeyOrderId,
+    value_order: ValueOrderId,
 }
 
 impl Parts {
     /// Those of `routine`, but for those of the kind `foreign`, by its prefix in EXPLAIN, which `other` gives.
     fn new(routine: &mut RoutineBuilder, other: &mut RoutineBuilder, foreign: &str) -> Parts {
-        let (_, _, trigger) = named_program(Access::Read);
-        let mixed_key = vec![
-            KeyColumn { collation: Collation::Binary, direction: SortDirection::Ascending },
-            KeyColumn { collation: Collation::NoCase, direction: SortDirection::Descending },
-        ];
-        let key_order = routine.key_order(mixed_key);
-        let value_order = routine.value_order(Collation::NoCase);
+        let (_, _, trigger) = named_program(None);
+        let mixed_key = vec![ascending(Collation::Binary), descending(Collation::NoCase)];
         let sum = AccumulatorFunction::Window(Arc::new(Named("sum")));
         let longest = AccumulatorFunction::Aggregate(Arc::new(Named("longest")));
 
@@ -163,8 +171,8 @@ impl Parts {
             coroutine: builders[from("co")].coroutine(),
             subroutine: builders[from("sub")].subroutine(),
             trigger,
-            key_order,
-            value_order,
+            key_order: builders[from("ko")].key_order(mixed_key),
+            value_order: builders[from("vo")].value_order(Collation::NoCase),
         }
     }
 
@@ -177,17 +185,9 @@ impl Parts {
     }
 }
 
-/// What `KeyOrder` and `ValueOrder` print of the orders of `Parts`.
-const KEY_ORDER: &str = "KeyOrder { columns: [KeyColumn { collation: Binary, direction: Ascending }, \
-    KeyColumn { collation: NoCase, direction: Descending }], encoding: Utf8 }";
-const VALUE_ORDER: &str = "ValueOrder { order: KeyOrder { columns: [KeyColumn { collation: NoCase, \
-    direction: Ascending }], encoding: Utf8 }, encoding: Utf8 }";
-
-/// `line` with the orders and the cursors of `Parts` in place of their names.
+/// `line` with the cursors of `Parts` in place of their names.
 fn filled(line: &str) -> String {
-    line.replace("{key}", KEY_ORDER)
-        .replace("{value}", VALUE_ORDER)
-        .replace("{table}", "t0(db0,page2)")
+    line.replace("{table}", "t0(db0,page2)")
         .replace("{index}", "i1(db0,page3,Binary:Ascending,Binary:Ascending)")
         .replace("{sorter}", "s2(Binary:Ascending)")
 }
@@ -203,6 +203,13 @@ fn instructions(parts: &Parts) -> Vec<(Instruction, &'static str)> {
     let database = DatabaseId::MAIN;
     let jump_if = |condition| JumpIf { condition, to: there };
     let fail = |clause, failure| Fail { clause, failure };
+    let compared = |comparison, affinity| RegisterComparison {
+        comparison,
+        affinity,
+        left: register(0),
+        right: register(1),
+        order: parts.value_order,
+    };
     vec![
         (Jump { to: here }, "Jump to=@0"),
         (
@@ -221,14 +228,10 @@ fn instructions(parts: &Parts) -> Vec<(Instruction, &'static str)> {
         ),
         (
             jump_if(Condition::Compares {
-                comparison: Comparison::LessOrEqual,
-                affinity: Affinity::Numeric,
-                left: register(0),
-                right: register(1),
-                order: parts.value_order.clone(),
+                compared: compared(Comparison::LessOrEqual, Affinity::Numeric),
                 if_null: true,
             }),
-            "JumpIf condition=Compares comparison=LessOrEqual affinity=Numeric left=r0 right=r1 order={value} \
+            "JumpIf condition=Compares comparison=LessOrEqual affinity=Numeric left=r0 right=r1 order=vo0(NoCase) \
                 if_null=true to=@1",
         ),
         (jump_if(Condition::OnNullRow { cursor: index.into() }), "JumpIf condition=OnNullRow cursor={index} to=@1"),
@@ -238,13 +241,14 @@ fn instructions(parts: &Parts) -> Vec<(Instruction, &'static str)> {
         ),
         (
             CompareKey {
-                left: KeySource::Registers { values: range(0, 2), order: parts.key_order.clone() },
+                left: KeySource::Registers { values: range(0, 2), order: parts.key_order },
                 right: range(2, 2),
                 if_less: Some(here),
                 if_equal: Some(there),
                 if_greater: Some(here),
             },
-            "CompareKey left=Registers values=r0..=r1 order={key} right=r2..=r3 if_less=@0 if_equal=@1 if_greater=@0",
+            "CompareKey left=Registers values=r0..=r1 order=ko0(Binary:Ascending,NoCase:Descending) right=r2..=r3 \
+                if_less=@0 if_equal=@1 if_greater=@0",
         ),
         (
             CompareKey {
@@ -317,15 +321,8 @@ fn instructions(parts: &Parts) -> Vec<(Instruction, &'static str)> {
             "Binary operator=Concatenate left=r0 right=r1 into=r2",
         ),
         (
-            Compare {
-                comparison: Comparison::Is,
-                affinity: Affinity::Text,
-                left: register(0),
-                right: register(1),
-                order: parts.value_order.clone(),
-                into: register(2),
-            },
-            "Compare comparison=Is affinity=Text left=r0 right=r1 order={value} into=r2",
+            Compare { compared: compared(Comparison::Is, Affinity::Text), into: register(2) },
+            "Compare comparison=Is affinity=Text left=r0 right=r1 order=vo0(NoCase) into=r2",
         ),
         (
             ApplyAffinity { registers: range(0, 2), affinities: vec![Affinity::Text, Affinity::FlexibleNumeric] },
@@ -354,12 +351,16 @@ fn instructions(parts: &Parts) -> Vec<(Instruction, &'static str)> {
         (ReadSubtype { from: register(0), into: register(1) }, "ReadSubtype from=r0 into=r1"),
         (WriteSubtype { subtype: register(0), register: register(1) }, "WriteSubtype subtype=r0 register=r1"),
         (
-            MakeRecord { values: range(0, 2), affinities: vec![Affinity::Real, Affinity::Integer], into: register(5) },
+            MakeRecord {
+                values: range(0, 2),
+                affinities: Some(vec![Affinity::Real, Affinity::Integer]),
+                into: register(5),
+            },
             "MakeRecord values=r0..=r1 affinities=[Real,Integer] into=r5",
         ),
         (
-            MakeRecord { values: range(0, 2), affinities: Vec::new(), into: register(5) },
-            "MakeRecord values=r0..=r1 affinities=[] into=r5",
+            MakeRecord { values: range(0, 2), affinities: None, into: register(5) },
+            "MakeRecord values=r0..=r1 into=r5",
         ),
         (
             Column { cursor: sorter.into(), column: 2, missing: Value::Null, into: register(5) },
@@ -500,7 +501,7 @@ fn instructions(parts: &Parts) -> Vec<(Instruction, &'static str)> {
 
 fn check_every_instruction() {
     let mut lines = Vec::new();
-    let program = build_main(Access::Write, |routine| {
+    let program = build_main(WRITING, |routine| {
         let parts = Parts::new(routine, &mut other_main(), "none");
         routine.place(parts.here);
         for (address, (instruction, line)) in instructions(&parts).into_iter().enumerate() {
@@ -530,13 +531,8 @@ fn check_every_instruction() {
 
 /// The cursors that `Parts` has none of: with a root in a register, on what is the routine's own, and by a mixed key.
 fn check_cursors() {
-    let mixed_key = || {
-        vec![
-            KeyColumn { collation: Collation::NoCase, direction: SortDirection::Descending },
-            KeyColumn { collation: Collation::RTrim, direction: SortDirection::Ascending },
-        ]
-    };
-    let program = build_main(Access::Read, |routine| {
+    let mixed_key = || vec![descending(Collation::NoCase), ascending(Collation::RTrim)];
+    let program = build_main(None, |routine| {
         let (database, root) = (DatabaseId::MAIN, Root::In(routine.register()));
         // The first of each is not used, so that the number of a cursor differs from that of what it stands on.
         let (_, table) = (routine.ephemeral_table(), routine.ephemeral_table());
@@ -577,28 +573,42 @@ fn first_field<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     })
 }
 
-/// Puts each instruction alone into a sound routine, but for its handles of one kind. Those are once of another
-/// routine of the program, and once of the same routine of another program.
+/// How many `instructions` there are.
+fn instruction_count() -> usize {
+    instructions(&Parts::new(&mut other_main(), &mut other_main(), "none")).len()
+}
+
+/// Builds a program whose main routine holds the instruction `index` of `instructions` alone, sound but for its handles
+/// of the kind `foreign`, which `other` gives. The answer is the line of the instruction and what is wrong.
+fn build_alone(
+    write: Option<WriteIntent>,
+    index: usize,
+    other: &mut RoutineBuilder,
+    foreign: &str,
+) -> (String, Option<BuildError>) {
+    let mut line = String::new();
+    let built = build_main(write, |routine| {
+        let parts = Parts::new(routine, other, foreign);
+        let (instruction, text) = instructions(&parts).swap_remove(index);
+        if foreign != "@" {
+            routine.place(parts.here);
+            routine.place(parts.there);
+        }
+        routine.push(instruction);
+        routine.push(Instruction::Halt);
+        line = filled(text);
+    });
+    (line, built.err())
+}
+
+/// The handles of one kind are once of another routine of the program, and once of the same routine of another program.
 fn check_every_operand() {
-    let (program, _, trigger) = named_program(Access::Write);
-    let count = instructions(&Parts::new(&mut other_main(), &mut other_main(), "none")).len();
-    for kind in ["none", "r", "@", "t", "i", "s", "set", "a", "f", "co", "sub"] {
-        for index in 0..count {
+    let (program, _, trigger) = named_program(WRITING);
+    for kind in ["none", "r", "@", "t", "i", "s", "set", "a", "f", "vo", "ko", "co", "sub"] {
+        for index in 0..instruction_count() {
             for mut other in [program.write_routine(trigger), other_main()] {
-                let mut line = "";
-                let error = build_main(Access::Write, |routine| {
-                    let parts = Parts::new(routine, &mut other, kind);
-                    let (instruction, text) = instructions(&parts).swap_remove(index);
-                    if kind != "@" {
-                        routine.place(parts.here);
-                        routine.place(parts.there);
-                    }
-                    routine.push(instruction);
-                    routine.push(Instruction::Halt);
-                    line = text;
-                })
-                .err();
-                match first_field(&filled(line), kind) {
+                let (line, error) = build_alone(WRITING, index, &mut other, kind);
+                match first_field(&line, kind) {
                     None => assert_eq!(error, None, "{kind} {line}"),
                     Some(field) => {
                         let error = error.unwrap();
@@ -620,19 +630,8 @@ fn check_databases_of_instructions() {
         "InsertRow", "InsertKey", "Delete", "DeleteKey", "Clear", "CreateTree", "DropTree", "WriteHeader",
         "IncrementalVacuum",
     ];
-    let count = instructions(&Parts::new(&mut other_main(), &mut other_main(), "none")).len();
-    for index in 0..count {
-        let mut line = "";
-        let error = build_main(Access::Read, |routine| {
-            let parts = Parts::new(routine, &mut other_main(), "none");
-            routine.place(parts.here);
-            routine.place(parts.there);
-            let (instruction, text) = instructions(&parts).swap_remove(index);
-            routine.push(instruction);
-            routine.push(Instruction::Halt);
-            line = text;
-        })
-        .err();
+    for index in 0..instruction_count() {
+        let (line, error) = build_alone(None, index, &mut other_main(), "none");
         let is_writing = writing.contains(&line.split(' ').next().unwrap());
         let fault = is_writing.then_some((Some(0), BuildFault::NotWritten(DatabaseId::MAIN)));
         assert_eq!(error.map(|error| (error.instruction, error.fault)), fault, "{line}");
@@ -761,11 +760,15 @@ fn check_faults_of_a_routine() {
         }, Some(0), Lengths),
         ("an affinity too many for a record", |routine| {
             let (values, into) = (routine.registers(1), routine.register());
-            routine.push(Instruction::MakeRecord { values, affinities: vec![Affinity::Text; 2], into });
+            routine.push(Instruction::MakeRecord { values, affinities: Some(vec![Affinity::Text; 2]), into });
+        }, Some(0), Lengths),
+        ("a list of no affinities for a record", |routine| {
+            let (values, into) = (routine.registers(2), routine.register());
+            routine.push(Instruction::MakeRecord { values, affinities: Some(Vec::new()), into });
         }, Some(0), Lengths),
         ("an affinity for a record without values", |routine| {
             let (values, into) = (routine.registers(0), routine.register());
-            routine.push(Instruction::MakeRecord { values, affinities: vec![Affinity::Text], into });
+            routine.push(Instruction::MakeRecord { values, affinities: Some(vec![Affinity::Text]), into });
         }, Some(0), Lengths),
         ("a strict column too few", |routine| {
             let values = routine.registers(1);
@@ -849,13 +852,13 @@ fn check_faults_of_a_routine() {
             routine.push(Instruction::ReadAccumulator { accumulator, into });
         }, Some(0), NoInverse),
         ("an argument too few", |routine| {
-            let (_, _, trigger) = named_program(Access::Read);
+            let (_, _, trigger) = named_program(None);
             let (arguments, if_ignored) = (routine.registers(1), routine.label());
             routine.place(if_ignored);
             routine.push(Instruction::Invoke { routine: trigger, arguments, if_ignored, is_recursive: true });
         }, Some(0), ArgumentCount),
         ("a routine of a program with more of them", |routine| {
-            let (mut program, _, _) = named_program(Access::Read);
+            let (mut program, _, _) = named_program(None);
             let third = program.routine("third", 0);
             let (arguments, if_ignored) = (routine.registers(0), routine.label());
             routine.place(if_ignored);
@@ -900,10 +903,10 @@ fn check_faults_of_a_routine() {
             count_entries(routine, cursor.into());
         }, Some(0), ForeignHandle { operand: "source" }),
     ];
-    let main = named_program(Access::Read).1;
+    let main = named_program(None).1;
     for (name, write, instruction, fault) in cases {
         let ends_itself = matches!(fault, NoEnd | NoPlace | PlacedTwice) || instruction.is_none();
-        let error = build_main(Access::Write, |routine| {
+        let error = build_main(WRITING, |routine| {
             write(routine);
             if !ends_itself {
                 routine.push(Instruction::Halt);
@@ -914,13 +917,6 @@ fn check_faults_of_a_routine() {
     }
 }
 
-/// Writes a routine that ends at once.
-fn define_halt(program: &mut ProgramBuilder, id: RoutineId) {
-    let mut routine = program.write_routine(id);
-    routine.push(Instruction::Halt);
-    program.define(routine);
-}
-
 fn check_faults_of_a_program() {
     let fault_of = |program: ProgramBuilder, routine: Option<RoutineId>, instruction: Option<usize>, fault| {
         assert_eq!(program.build().err(), Some(BuildError { routine, instruction, fault }));
@@ -928,11 +924,11 @@ fn check_faults_of_a_program() {
 
     fault_of(ProgramBuilder::new(TextEncoding::Utf8), None, None, BuildFault::NoMain);
 
-    let (mut program, main, trigger) = named_program(Access::Read);
+    let (mut program, main, trigger) = named_program(None);
     define_halt(&mut program, main);
     fault_of(program, Some(trigger), None, BuildFault::NotDefined);
 
-    let (mut program, main, trigger) = named_program(Access::Read);
+    let (mut program, main, trigger) = named_program(None);
     define_halt(&mut program, main);
     define_halt(&mut program, trigger);
     define_halt(&mut program, trigger);
@@ -943,14 +939,14 @@ fn check_faults_of_a_program() {
     define_halt(&mut program, main);
     fault_of(program, Some(main), None, BuildFault::MainWithArguments);
 
-    let (mut program, main, trigger) = named_program(Access::Read);
+    let (mut program, main, trigger) = named_program(None);
     define_halt(&mut program, main);
     define_halt(&mut program, trigger);
     let database = DatabaseId::MAIN;
-    program.use_database(DatabaseUse { database, access: Access::Write, schema_cookie: None });
+    program.use_database(DatabaseUse { database, write: WRITING, schema_cookie: None });
     fault_of(program, None, None, BuildFault::DatabaseTwice(database));
 
-    let (mut program, main, trigger) = named_program(Access::Read);
+    let (mut program, main, trigger) = named_program(None);
     define_halt(&mut program, main);
     let mut routine = program.write_routine(trigger);
     routine.push(Instruction::PublishChanges);
@@ -965,7 +961,7 @@ fn check_faults_of_a_program() {
     for (name, argument_count, encoding) in others {
         let mut other = ProgramBuilder::new(encoding);
         let first = other.routine(name, argument_count);
-        let (mut program, main, _) = named_program(Access::Read);
+        let (mut program, main, _) = named_program(None);
         let mut routine = other.write_routine(first);
         routine.push(Instruction::Halt);
         program.define(routine);
@@ -973,10 +969,10 @@ fn check_faults_of_a_program() {
     }
 
     // A routine that only another program names, both written by that and by this one.
-    let (mut other, _, _) = named_program(Access::Read);
+    let (mut other, _, _) = named_program(None);
     let third = other.routine("third", 2);
     for is_written_here in [false, true] {
-        let (mut program, main, trigger) = named_program(Access::Read);
+        let (mut program, main, trigger) = named_program(None);
         define_halt(&mut program, main);
         define_halt(&mut program, trigger);
         let mut routine = if is_written_here { program.write_routine(third) } else { other.write_routine(third) };
@@ -989,7 +985,7 @@ fn check_faults_of_a_program() {
 
 fn check_limits() {
     let write_registers = |count: usize| {
-        build_main(Access::Read, |routine| {
+        build_main(None, |routine| {
             routine.register();
             let registers = routine.registers(count);
             assert_eq!(registers.len(), count);
@@ -1007,7 +1003,7 @@ fn check_limits() {
     }
 
     let write_columns = |count: usize| {
-        build_main(Access::Read, |routine| {
+        build_main(None, |routine| {
             let sorter = routine.sorter(plain_key(1), count);
             routine.push(Instruction::ClearSorter { sorter });
             routine.push(Instruction::Halt);
@@ -1029,7 +1025,7 @@ fn check_limits() {
     }
 
     // A routine takes as many arguments as its program says, also where nobody can give them.
-    let (mut program, main, trigger) = named_program(Access::Read);
+    let (mut program, main, trigger) = named_program(None);
     let greedy = program.routine("greedy", usize::MAX);
     define_halt(&mut program, main);
     define_halt(&mut program, trigger);
@@ -1055,10 +1051,10 @@ fn check_first_fault() {
         (7, None, BuildFault::NotDefined),
     ];
     for (mended, instruction, fault) in faults {
-        let (mut program, main, _) = named_program(Access::Read);
+        let (mut program, main, _) = named_program(None);
         if mended < 1 {
             let database = DatabaseId::MAIN;
-            program.use_database(DatabaseUse { database, access: Access::Read, schema_cookie: None });
+            program.use_database(DatabaseUse { database, write: None, schema_cookie: None });
         }
         let mut routine = program.write_routine(main);
         let (registers, label) = (routine.registers(3), routine.label());
@@ -1113,10 +1109,27 @@ fn check_routines_that_invoke_each_other() {
     assert_eq!(program.parameter_count(), 0);
 }
 
+/// Neither another routine nor the main one itself invokes that.
+fn check_main_is_not_invoked() {
+    for is_main in [true, false] {
+        let (mut program, main, trigger) = named_program(None);
+        let (invoker, other) = if is_main { (main, trigger) } else { (trigger, main) };
+        define_halt(&mut program, other);
+        let mut routine = program.write_routine(invoker);
+        let (arguments, if_ignored) = (routine.registers(0), routine.label());
+        routine.push(Instruction::Invoke { routine: main, arguments, if_ignored, is_recursive: true });
+        routine.place(if_ignored);
+        routine.push(Instruction::Halt);
+        program.define(routine);
+        let error = BuildError { routine: Some(invoker), instruction: Some(0), fault: BuildFault::MainInvoked };
+        assert_eq!(program.build().err(), Some(error));
+    }
+}
+
 /// `highest` and the register of `RaiseTo` are of the main routine within every other one.
 fn check_registers_of_main() {
     let build = |is_of_main: bool| {
-        let (mut program, main, trigger) = named_program(Access::Write);
+        let (mut program, main, trigger) = named_program(WRITING);
         let mut main_routine = program.write_routine(main);
         let main_register = main_routine.registers(3).get(2).unwrap();
         main_routine.push(Instruction::Halt);
@@ -1142,12 +1155,16 @@ fn check_registers_of_main() {
     assert_eq!(built.err(), Some(BuildError { routine: Some(trigger), instruction: Some(0), fault }));
 }
 
+/// The escape of the character with the code `digits` in the literals of `unistr_quote`.
+fn escaped(digits: &str) -> String {
+    format!("{}u{digits}", '\\')
+}
+
 /// The literals `quote` and `unistr_quote` of SQLite give, and where a long one is cut.
 fn check_literals() {
     let text = |text: &str| Value::Text(text.as_bytes().to_vec());
     let utf16_be = |units: &[u16]| Value::Text(units.iter().flat_map(|unit| unit.to_be_bytes()).collect());
     let utf16_le = |units: &[u16]| Value::Text(units.iter().flat_map(|unit| unit.to_le_bytes()).collect());
-    let escaped = |digits: &str| format!("{}u{digits}", '\\');
     let one_byte_more = |mut value: Value| {
         if let Value::Text(bytes) = &mut value {
             bytes.push(0x61);
@@ -1195,8 +1212,61 @@ fn check_literals() {
     }
 }
 
+/// A routine and a function whose names would break the line of EXPLAIN.
+fn check_names_with_line_breaks() {
+    let mut program = ProgramBuilder::new(TextEncoding::Utf8);
+    let main = program.routine("main", 0);
+    let trigger = program.routine("after\ninsert", 0);
+    define_halt(&mut program, trigger);
+    let mut routine = program.write_routine(main);
+    let (arguments, into, if_ignored) = (routine.registers(0), routine.register(), routine.label());
+    let call = routine.scalar_call(Arc::new(Named("null\r\nif")), Collation::Binary);
+    routine.push(Instruction::Invoke { routine: trigger, arguments, if_ignored, is_recursive: false });
+    routine.push(Instruction::CallScalar { call, arguments, into });
+    routine.place(if_ignored);
+    routine.push(Instruction::Halt);
+    program.define(routine);
+
+    let lines = program.build().unwrap().explain();
+    let (carriage_return, line_feed) = (escaped("000d"), escaped("000a"));
+    let expected = [
+        format!("main @0 Invoke routine=p1(after{line_feed}insert) arguments=[] if_ignored=@2 is_recursive=false"),
+        format!("main @1 CallScalar call=f0(null{carriage_return}{line_feed}if,Binary) arguments=[] into=r0"),
+        "main @2 Halt".to_string(),
+        format!("after{line_feed}insert @0 Halt"),
+    ];
+    assert_eq!(lines.iter().map(ExplainLine::to_string).collect::<Vec<String>>(), expected);
+    assert_eq!(lines[3].routine, "after\ninsert");
+}
+
+/// The time of a step stands still, and the next step has a time of its own.
+fn check_context_of_functions() {
+    let vfs: SharedVfs = Arc::new(MemoryVfs::new(1, 1_000));
+    let step_time = Cell::new(None);
+    let context = FunctionContext::new(&vfs, &step_time, Counters::default(), TextEncoding::Utf8, 9);
+    assert_eq!((context.now_milliseconds(), step_time.get()), (1_000, Some(1_000)));
+    step_time.set(Some(5));
+    assert_eq!(context.now_milliseconds(), 5);
+
+    let same_vfs = MemoryVfs::new(1, 1_000);
+    let (mut found, mut expected) = ([0; 16], [0; 16]);
+    context.fill_random(&mut found).unwrap();
+    same_vfs.fill_random(&mut expected).unwrap();
+    assert_eq!(found, expected);
+}
+
+/// What an error prints holds nothing of its text, which can name the arguments.
+fn check_errors_of_functions() {
+    let error = FunctionError::failed("malformed JSON: secret");
+    assert_eq!(error.text, "malformed JSON: secret");
+    assert_eq!(error.to_string(), "the function has no value for its arguments");
+    assert_eq!(format!("{error:?}"), "FunctionError { kind: Failed, .. }");
+    assert_eq!(FunctionError::too_long().text, "string or blob too big");
+    assert_eq!(FunctionError::too_long().to_string(), "the value of the function is longer than the limit");
+}
+
 fn check_texts_of_errors() {
-    let (_, main, trigger) = named_program(Access::Read);
+    let (_, main, trigger) = named_program(None);
     let database = DatabaseId::attached(1);
     let texts = [
         (BuildFault::NoMain, "the program has no routine"),
@@ -1204,6 +1274,7 @@ fn check_texts_of_errors() {
         (BuildFault::DefinedTwice, "the routine was defined twice"),
         (BuildFault::ForeignRoutine, "the routine was written with the builder of another program"),
         (BuildFault::MainWithArguments, "the main routine takes arguments"),
+        (BuildFault::MainInvoked, "a routine invokes the main one"),
         (BuildFault::DatabaseTwice(database), "the program names database 3 twice"),
         (BuildFault::TooManyParameters, "the statement has more than 32766 parameters"),
         (BuildFault::TooManyRegisters, "the routine has more than 16777216 registers"),
@@ -1256,17 +1327,35 @@ fn check_laws_of_handles() {
     assert!(lawful::holds_laws(&none.row_set, &again.row_set, &second.row_set));
     assert!(lawful::holds_laws(&none.sum, &again.sum, &again.longest));
     assert!(lawful::holds_laws(&none.nullif, &again.nullif, &second.nullif));
-    assert!(lawful::holds_laws(&none.coroutine, &again.coroutine, &second.coroutine));
+    assert!(lawful::holds_laws(&none.value_order, &again.value_order, &second.value_order));
+    assert!(lawful::holds_laws(&none.key_order, &again.key_order, &second.key_order));
+    assert!(lawful::holds_laws(&none.coroutine,&again.coroutine, &second.coroutine));
     assert!(lawful::holds_laws(&none.subroutine, &again.subroutine, &second.subroutine));
 
-    let (_, main, trigger) = named_program(Access::Read);
-    assert!(lawful::holds_laws(&main, &named_program(Access::Read).1, &trigger));
+    let (_, main, trigger) = named_program(None);
+    assert!(lawful::holds_laws(&main, &named_program(None).1, &trigger));
 
     let (table, index): (TreeCursor, TreeCursor) = (none.table.into(), none.index.into());
     assert!(lawful::holds_laws(&table, &again.table.into(), &index));
     let (table, sorter): (Cursor, Cursor) = (table.into(), none.sorter.into());
     assert!(lawful::holds_laws(&table, &again.table.into(), &sorter));
-    assert!(lawful::holds_laws(&index.into(), &Cursor::Index(again.index), &sorter));
+    assert!(lawful::holds_laws(&index.into(), &Cursor::Tree(again.index.into()), &sorter));
+
+    let compared = |parts: &Parts| RegisterComparison {
+        comparison: Comparison::Is,
+        affinity: Affinity::Text,
+        left: parts.register(0),
+        right: parts.register(1),
+        order: parts.value_order,
+    };
+    assert!(lawful::holds_laws(&compared(&none), &compared(&again), &compared(&second)));
+    let compares = |parts: &Parts| Condition::Compares { compared: compared(parts), if_null: true };
+    assert!(lawful::holds_laws(&compares(&none), &compares(&again), &compares(&second)));
+    let from_registers = |parts: &Parts| KeySource::Registers { values: parts.range(0, 2), order: parts.key_order };
+    assert!(lawful::holds_laws(&from_registers(&none), &from_registers(&again), &KeySource::Entry(none.index)));
+    let compare = |parts: &Parts| Instruction::Compare { compared: compared(parts), into: parts.register(2) };
+    assert_eq!(compare(&none), compare(&again));
+    assert_ne!(compare(&none), compare(&second));
 
     let (first, first_again) = (lesser.ephemeral_table(), lesser_again.ephemeral_table());
     assert!(lawful::holds_laws(&first, &first_again, &lesser.ephemeral_table()));
@@ -1278,15 +1367,17 @@ fn check_laws_of_handles() {
 }
 
 fn check_laws() {
-    let (_, main, _) = named_program(Access::Read);
-    let database_use = |access| DatabaseUse { database: DatabaseId::MAIN, access, schema_cookie: None };
+    let (_, main, _) = named_program(None);
+    let database_use = |write| DatabaseUse { database: DatabaseId::MAIN, write, schema_cookie: None };
     assert!(lawful::holds_laws(
-        &database_use(Access::Read),
-        &database_use(Access::Read),
-        &database_use(Access::WriteAlone),
+        &database_use(None),
+        &database_use(None),
+        &database_use(Some(WriteIntent::Exclusive)),
     ));
-    assert!(lawful::holds_laws(&Access::Read, &Access::Read, &Access::Write));
     assert_eq!((DatabaseId::MAIN.number(), DatabaseId::TEMPORARY.number()), (0, 1));
+    for (position, number) in [(0, 2), (u32::MAX - 2, u32::MAX), (u32::MAX - 1, u32::MAX), (u32::MAX, u32::MAX)] {
+        assert_eq!(DatabaseId::attached(position).number(), number);
+    }
     assert!(lawful::holds_laws(&DatabaseId::MAIN, &DatabaseId::MAIN, &DatabaseId::attached(0)));
 
     let foreign = |operand| BuildFault::ForeignHandle { operand };
