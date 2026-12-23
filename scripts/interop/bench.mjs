@@ -92,7 +92,7 @@ export const shortenAroundDifference = (text, other) =>
     return text;
   }
 
-  const difference = Array.from(text).findIndex((character, i) => character !== other[i]);
+  const difference = text.split('').findIndex((codeUnit, i) => codeUnit !== other[i]);
   const start = Math.max(0, difference - SHOWN_BEFORE_DIFFERENCE);
   const shown = text.slice(start, start + SHOWN_LENGTH);
 
@@ -102,7 +102,17 @@ export const shortenAroundDifference = (text, other) =>
 // Compares two texts that may be a page in hex, of which a failure shows the part that differs.
 export const expectText = (actual, expected, subject) =>
 {
-  assert.equal(shortenAroundDifference(actual, expected), shortenAroundDifference(expected, actual), subject);
+  if (actual === expected)
+  {
+    return;
+  }
+
+  throw new assert.AssertionError({
+    message: subject,
+    actual: shortenAroundDifference(actual, expected),
+    expected: shortenAroundDifference(expected, actual),
+    operator: 'strictEqual',
+  });
 };
 
 export const expectAnswer = async (program, command, expected) =>
