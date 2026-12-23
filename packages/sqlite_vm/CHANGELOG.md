@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 
 ### Features
 
-- add the package rattlebell__sqlite_vm (#6)
+- add the package rattlebell__sqlite_vm (#8)
