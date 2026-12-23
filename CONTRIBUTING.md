@@ -32,9 +32,9 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    No error holds a path or the content of a database, since both can be personal. `scripts/check.sh` holds the first
    two, and refuses the key `unsafeDependencies`, under which bell takes a dependency too.
 
-   The errors of `sqlite_syntax` differ: they hold text of the statement exactly where the message of SQLite does, since
-   that message is what a program over SQLite shows and compares. Whoever takes such an error treats it as it treats the
-   statement, which can hold personal data.
+   The errors of `sqlite_syntax` and `sqlite_schema` differ: they hold text of the statement and of the schema exactly
+   where the message of SQLite does, since that message is what a program over SQLite shows and compares. Whoever takes
+   such an error treats it as it treats the statement, which can hold personal data.
 4. **Tests live in `tests/src/<name>.rt`**, outside the package folder, since a pack takes every allowed file below
    it. The module names no dialect: a submodule of `tests/src/main.rt` is in the Rust dialect with it, unless it
    names another, as `lawful.rt` does. Its `pub fn run()` checks known answers from the file format or the grammar of
@@ -57,6 +57,9 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    `crate::core::`. It writes no `super`, also not in `pub(super)`, which becomes `pub(crate)`, so that there is one
    form to search for. `scripts/check.sh` holds these edges. `fundamentals` has no such rule, since none of its packages
    does IO.
+
+   In `sqlite_schema` nearly all is decided over values, so it has no core: `src/reading.rt` alone does IO, and no other
+   file of the package names `rattlebell__sqlite_btree`. `scripts/check.sh` holds that too.
 
    The test program is a crate of its own, so a package whose decisions it tests writes `#[doc(hidden)]` and
    `pub mod core;` in its root. That module is no part of the API: the README of the package does not list it, and a

@@ -5,6 +5,7 @@ import { parseMarkdownTable } from './markdown-table.mjs';
 
 const UNCONFINED_FILE_PATH = 'packages/sqlite_vfs/src/linux.rt';
 const PROOF_FILE_PATH = 'packages/sqlite_vfs/proofs/Lib.antt';
+const SCHEMA_READING_FILE_PATH = 'packages/sqlite_schema/src/reading.rt';
 const CRATE_NAME_PREFIX = 'rattlebell__';
 const TABLE_NAME_PREFIX = 'sqlite_';
 
@@ -127,6 +128,12 @@ const sourceSearches = [
     // A path into core, core in a list, and another name for the crate, below which core would not be found.
     pattern: /\brattlebell__\w+\s*(?:as\b|::\s*(?:core\b|\{(?:[^;]*?[\s,{])?(?:core\b|self\s+as\b)))/gu,
     formatFault: () => 'a package reaches the core of another one, which is no part of its API',
+  },
+  {
+    rule: 'rule 7',
+    isSearchedIn: (path) => path.startsWith('packages/sqlite_schema/src/') && path !== SCHEMA_READING_FILE_PATH,
+    pattern: /\brattlebell__sqlite_btree\b/gu,
+    formatFault: () => `a file of sqlite_schema beside ${SCHEMA_READING_FILE_PATH} names rattlebell__sqlite_btree`,
   },
 ];
 

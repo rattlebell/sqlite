@@ -1,0 +1,256 @@
+#![dialect(Rust)]
+
+//! The one descent through a syntax tree, in the order of `walker.c`, which decides whose fault is found first.
+
+use rattlebell__sqlite_syntax::{
+    CommonTable, Expression, ExpressionKind, FrameBound, FromClause, InSet, InsertQuery, JoinConstraint, OrderingTerm, Over,
+    Query, Raise, ResultColumn, ResultColumnKind, Select, SelectCore, Source, SourceKind, TriggerStep, TriggerStepKind,
+    UpsertAction, Window,
+};
+
+/// What a walk comes by. Each is met before what it holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Node<'a> {
+    Expression(&'a Expression),
+    Select(&'a Select),
+    Source(&'a Source),
+}
+
+/// How a walk goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Into the node.
+    Into,
+    /// Past it.
+    Past,
+}
+
+/// What a walk calls at each node. An `Err` ends it, also one that means that something was found.
+pub(crate) trait Visitor<'a> {
+    type Stop;
+
+    fn visit(&mut self, node: Node<'a>) -> Result<Step, Self::Stop>;
+}
+
+/// A whole query with its common tables: its result columns, WHERE, GROUP BY, HAVING, the windows, FROM, then the query
+/// before it in the compound. ORDER BY and LIMIT belong to the last one.
+pub(crate) fn walk_select<'a, V: Visitor<'a>>(select: &'a Select, visitor: &mut V) -> Result<(), V::Stop> {
+    if visitor.visit(Node::Select(select))? == Step::Past {
+        return Ok(());
+    }
+    let mut cores: Vec<&'a SelectCore> = vec![&select.first];
+    cores.extend(select.compounds.iter().map(|compound| &compound.core));
+    let last = cores.len() - 1;
+    for (position, core) in cores.into_iter().enumerate().rev() {
+        let query = match core {
+            SelectCore::Values(rows) => {
+                for value in rows.iter().flatten() {
+                    walk_expression(value, visitor)?;
+                }
+                None
+            }
+            SelectCore::Query(query) => {
+                walk_query_expressions(query, visitor)?;
+                Some(query)
+            }
+        };
+        if position == last {
+            walk_ordering(&select.order_by, visitor)?;
+            if let Some(limit) = &select.limit {
+                walk_expression(&limit.count, visitor)?;
+                if let Some(offset) = &limit.offset {
+                    walk_expression(&offset.count, visitor)?;
+                }
+            }
+        }
+        if let Some(query) = query {
+            for window in &query.windows {
+                walk_window(&window.window, visitor)?;
+            }
+            if let Some(from) = &query.from {
+                walk_from(from, visitor)?;
+            }
+        }
+    }
+    walk_common_tables(&select.with, visitor)
+}
+
+pub(crate) fn walk_common_tables<'a, V: Visitor<'a>>(
+    tables: &'a [CommonTable],
+    visitor: &mut V,
+) -> Result<(), V::Stop> {
+    tables.iter().try_for_each(|table| walk_select(&table.select, visitor))
+}
+
+fn walk_query_expressions<'a, V: Visitor<'a>>(query: &'a Query, visitor: &mut V) -> Result<(), V::Stop> {
+    walk_results(&query.columns, visitor)?;
+    walk_optional(query.filter.as_ref(), visitor)?;
+    walk_all(&query.group_by, visitor)?;
+    walk_optional(query.having.as_ref(), visitor)
+}
+
+/// The columns of a result, or of RETURNING.
+pub(crate) fn walk_results<'a, V: Visitor<'a>>(columns: &'a [ResultColumn], visitor: &mut V) -> Result<(), V::Stop> {
+    for column in columns {
+        match &column.kind {
+            ResultColumnKind::Expression { expression, .. } => walk_expression(expression, visitor)?,
+            ResultColumnKind::All | ResultColumnKind::AllOf(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The sources of a FROM clause, each with its arguments and the condition that joins it.
+pub(crate) fn walk_from<'a, V: Visitor<'a>>(from: &'a FromClause, visitor: &mut V) -> Result<(), V::Stop> {
+    walk_source(&from.first, visitor)?;
+    for join in &from.joins {
+        walk_source(&join.source, visitor)?;
+        match &join.constraint {
+            Some(JoinConstraint::On(condition)) => walk_expression(condition, visitor)?,
+            Some(JoinConstraint::Using(_)) | None => {}
+        }
+    }
+    Ok(())
+}
+
+fn walk_source<'a, V: Visitor<'a>>(source: &'a Source, visitor: &mut V) -> Result<(), V::Stop> {
+    if visitor.visit(Node::Source(source))? == Step::Past {
+        return Ok(());
+    }
+    match &source.kind {
+        SourceKind::Table { .. } => Ok(()),
+        SourceKind::Function { arguments, .. } => walk_all(arguments, visitor),
+        SourceKind::Select(select) => walk_select(select, visitor),
+        SourceKind::Joined(from) => walk_from(from, visitor),
+    }
+}
+
+/// An expression: itself, then its operands from the left, then its window.
+pub(crate) fn walk_expression<'a, V: Visitor<'a>>(
+    expression: &'a Expression,
+    visitor: &mut V,
+) -> Result<(), V::Stop> {
+    if visitor.visit(Node::Expression(expression))? == Step::Past {
+        return Ok(());
+    }
+    match &expression.kind {
+        ExpressionKind::Literal(_)
+        | ExpressionKind::Column(_)
+        | ExpressionKind::Parameter(_)
+        | ExpressionKind::Raise(Raise::Ignore) => Ok(()),
+        ExpressionKind::Unary { operand, .. }
+        | ExpressionKind::NullTest { operand, .. }
+        | ExpressionKind::Cast { operand, .. }
+        | ExpressionKind::Collate { operand, .. } => walk_expression(operand, visitor),
+        ExpressionKind::Binary { left, right, .. } => {
+            walk_expression(left, visitor)?;
+            walk_expression(right, visitor)
+        }
+        ExpressionKind::Like(like) => {
+            // The pattern is the first argument of the function.
+            walk_expression(&like.pattern, visitor)?;
+            walk_expression(&like.operand, visitor)?;
+            walk_optional(like.escape.as_ref(), visitor)
+        }
+        ExpressionKind::Between { operand, low, high, .. } => {
+            walk_expression(operand, visitor)?;
+            walk_expression(low, visitor)?;
+            walk_expression(high, visitor)
+        }
+        ExpressionKind::In { operand, set, .. } => {
+            walk_expression(operand, visitor)?;
+            match set {
+                InSet::List(values) => walk_all(values, visitor),
+                InSet::Select(select) => walk_select(select, visitor),
+                InSet::Table { arguments, .. } => walk_all(arguments, visitor),
+            }
+        }
+        ExpressionKind::Exists(select) | ExpressionKind::Subquery(select) => walk_select(select, visitor),
+        ExpressionKind::Function(call) => {
+            walk_all(&call.arguments, visitor)?;
+            walk_ordering(&call.order_by, visitor)?;
+            if let Some(Over::Window(window)) = &call.over {
+                walk_window(window, visitor)?;
+            }
+            walk_optional(call.filter.as_ref(), visitor)
+        }
+        ExpressionKind::Row(values) => walk_all(values, visitor),
+        ExpressionKind::Case { operand, branches, otherwise } => {
+            walk_optional(operand.as_deref(), visitor)?;
+            for branch in branches {
+                walk_expression(&branch.when, visitor)?;
+                walk_expression(&branch.then, visitor)?;
+            }
+            walk_optional(otherwise.as_deref(), visitor)
+        }
+        ExpressionKind::Raise(Raise::Error { message, .. }) => walk_expression(message, visitor),
+    }
+}
+
+/// A statement of a trigger.
+pub(crate) fn walk_trigger_step<'a, V: Visitor<'a>>(step: &'a TriggerStep, visitor: &mut V) -> Result<(), V::Stop> {
+    match &step.kind {
+        TriggerStepKind::Select(select) => walk_select(select, visitor),
+        TriggerStepKind::Insert { query, .. } => walk_insert_query(query, visitor),
+        TriggerStepKind::Delete(change) => walk_optional(change.filter.as_ref(), visitor),
+        TriggerStepKind::Update(change) => {
+            for assignment in &change.assignments {
+                walk_expression(&assignment.value, visitor)?;
+            }
+            if let Some(from) = &change.from {
+                walk_from(from, visitor)?;
+            }
+            walk_optional(change.filter.as_ref(), visitor)
+        }
+    }
+}
+
+/// The query of an INSERT with its ON CONFLICT clauses.
+pub(crate) fn walk_insert_query<'a, V: Visitor<'a>>(query: &'a InsertQuery, visitor: &mut V) -> Result<(), V::Stop> {
+    walk_select(&query.select, visitor)?;
+    for upsert in &query.upserts {
+        if let Some(target) = &upsert.target {
+            for column in &target.columns {
+                walk_expression(&column.expression, visitor)?;
+            }
+            walk_optional(target.filter.as_ref(), visitor)?;
+        }
+        if let UpsertAction::Update { assignments, filter } = &upsert.action {
+            for assignment in assignments {
+                walk_expression(&assignment.value, visitor)?;
+            }
+            walk_optional(filter.as_ref(), visitor)?;
+        }
+    }
+    Ok(())
+}
+
+fn walk_window<'a, V: Visitor<'a>>(window: &'a Window, visitor: &mut V) -> Result<(), V::Stop> {
+    walk_ordering(&window.order_by, visitor)?;
+    walk_all(&window.partition_by, visitor)?;
+    let Some(frame) = &window.frame else {
+        return Ok(());
+    };
+    for bound in [&frame.start, &frame.end] {
+        match bound {
+            FrameBound::Preceding(distance) | FrameBound::Following(distance) => walk_expression(distance, visitor)?,
+            FrameBound::Unbounded | FrameBound::CurrentRow => {}
+        }
+    }
+    Ok(())
+}
+
+fn walk_ordering<'a, V: Visitor<'a>>(terms: &'a [OrderingTerm], visitor: &mut V) -> Result<(), V::Stop> {
+    terms.iter().try_for_each(|term| walk_expression(&term.expression, visitor))
+}
+
+fn walk_all<'a, V: Visitor<'a>>(expressions: &'a [Expression], visitor: &mut V) -> Result<(), V::Stop> {
+    expressions.iter().try_for_each(|expression| walk_expression(expression, visitor))
+}
+
+fn walk_optional<'a, V: Visitor<'a>>(expression: Option<&'a Expression>, visitor: &mut V) -> Result<(), V::Stop> {
+    match expression {
+        Some(expression) => walk_expression(expression, visitor),
+        None => Ok(()),
+    }
+}
