@@ -1,5 +1,5 @@
 //! What the tests of the machine share: a connection over files in memory, the way from a routine to its rows, and the
-//! instructions that go together in many routines.
+//! instructions that go together in many routines. The commands of `interop/programs.rt` build their programs with it.
 
 use std::sync::Arc;
 
@@ -7,9 +7,10 @@ use rattlebell__sqlite_btree::Btree;
 use rattlebell__sqlite_format::{AutoVacuum, KeyColumn, PageNumber, TextEncoding, TreeKind, Value};
 use rattlebell__sqlite_vfs::MemoryVfs;
 use rattlebell__sqlite_vm::{
-    Cursor, DatabaseId, DatabaseUse, Direction, IndexCursor, IndexSource, Instruction, Label, Machine,
-    MachineSettings, Program, ProgramBuilder, Register, RegisterRange, Root, RoutineBuilder, RoutineId, StatementId,
-    Step, TableCursor, TableSource, TransactionAction, TreeCursor, VmError, WriteIntent,
+    ConflictClause, ConstraintKind, Cursor, DatabaseId, DatabaseUse, Direction, Failure, IndexCursor, IndexSource,
+    Instruction, Label, Machine, MachineSettings, Program, ProgramBuilder, Register, RegisterRange, Root,
+    RoutineBuilder, RoutineId, StatementId, Step, TableCursor, TableSource, TransactionAction, TreeCursor, VmError,
+    WriteIntent,
 };
 
 use crate::databases::{new_database, open_btree};
@@ -17,7 +18,9 @@ use crate::pages::{geometry, page};
 
 pub const DATABASE: &str = "/database";
 
-pub const READING: DatabaseUse = DatabaseUse { database: DatabaseId::MAIN, write: None, schema_cookie: None };
+pub const MAIN: DatabaseId = DatabaseId::MAIN;
+pub const NULL: Value = Value::Null;
+pub const READING:DatabaseUse = DatabaseUse { database: DatabaseId::MAIN, write: None, schema_cookie: None };
 pub const WRITING: DatabaseUse = DatabaseUse { write: Some(WriteIntent::Reserved), ..READING };
 
 pub type Rows = Vec<Vec<Value>>;
@@ -47,12 +50,22 @@ pub fn open_trees(vfs: &MemoryVfs, path: &str, auto_vacuum: AutoVacuum) -> Btree
     open_btree(&Arc::new(vfs.clone()), path, new_database(geometry(512, 0), auto_vacuum))
 }
 
-/// The program over `databases` of the one routine that `write` writes.
+/// The program over `databases` of the one routine that `write` writes up to its last `Halt`.
 pub fn build_program(databases: &[DatabaseUse], write: impl FnOnce(&mut RoutineBuilder)) -> Arc<Program> {
     define_main(ProgramBuilder::new(TextEncoding::Utf8), databases, write)
 }
 
-/// The program that `program` begins, over `databases`, of the one routine that `write` writes.
+/// As `define_main`, for a statement whose changes `changes()` answers.
+pub fn define_counting_main(
+    mut program: ProgramBuilder,
+    databases: &[DatabaseUse],
+    write: impl FnOnce(&mut RoutineBuilder),
+) -> Arc<Program> {
+    program.count_changes();
+    define_main(program, databases, write)
+}
+
+/// The program that `program` begins, over `databases`, of the one routine that `write` writes up to its last `Halt`.
 pub fn define_main(
     program: ProgramBuilder,
     databases: &[DatabaseUse],
@@ -75,30 +88,34 @@ fn define_routines(
     let routines = define(&mut program);
     let mut routine = program.write_routine(main);
     write(&mut routine, &routines);
+    routine.push(Instruction::Halt);
     program.define(routine);
     Arc::new(program.build().unwrap())
 }
 
 /// The program over the main database, which counts its changes, of the routines that `define` adds and of a main one
-/// that `write` writes up to its `Halt`.
+/// that `write` writes up to its last `Halt`.
 pub fn build_calling_program(
     define: impl FnOnce(&mut ProgramBuilder) -> Vec<RoutineId>,
     write: impl FnOnce(&mut RoutineBuilder, &[RoutineId]),
 ) -> Arc<Program> {
     let mut program = ProgramBuilder::new(TextEncoding::Utf8);
     program.count_changes();
-    define_routines(program, &[WRITING], define, |routine, routines| {
-        write(routine, routines);
-        routine.push(Instruction::Halt);
-    })
+    define_routines(program, &[WRITING], define, write)
 }
 
 /// The program over `databases` of `action` alone.
 pub fn build_transaction(databases: &[DatabaseUse], action: TransactionAction) -> Arc<Program> {
-    build_program(databases, |routine| {
-        routine.push(Instruction::Transaction { action });
-        routine.push(Instruction::Halt);
-    })
+    define_transaction(ProgramBuilder::new(TextEncoding::Utf8), databases, action)
+}
+
+/// The program that `program` begins, over `databases`, of `action` alone.
+pub fn define_transaction(
+    program: ProgramBuilder,
+    databases: &[DatabaseUse],
+    action: TransactionAction,
+) -> Arc<Program> {
+    define_main(program, databases, |routine| routine.push(Instruction::Transaction { action }))
 }
 
 /// A `SELECT` of every rowid of the table at `root` in the database of `access`.
@@ -106,7 +123,6 @@ pub fn select_rowids(access: DatabaseUse, root: PageNumber) -> Arc<Program> {
     build_program(&[access], |routine| {
         let cursor = table_in(routine, access.database, root, 1);
         push_walk(routine, cursor, Direction::Forwards, |routine| push_emit_entry(routine, cursor.into(), &[]));
-        routine.push(Instruction::Halt);
     })
 }
 
@@ -135,13 +151,9 @@ pub fn row_of(machine: &Machine, statement: StatementId) -> Option<Vec<Value>> {
     Some((0..row.column_count()).map(|column| row.get(column).unwrap().to_value()).collect())
 }
 
-/// The rows of a program over the main database, which `write` writes up to its `Halt`.
+/// The rows of a program over the main database, which `write` writes up to its last `Halt`.
 pub fn try_run(machine: &mut Machine, write: impl FnOnce(&mut RoutineBuilder)) -> Result<Rows, VmError> {
-    let program = build_program(&[WRITING], |routine| {
-        write(routine);
-        routine.push(Instruction::Halt);
-    });
-    run_program(machine, program)
+    run_program(machine, build_program(&[WRITING], write))
 }
 
 pub fn run_writing(machine: &mut Machine, write: impl FnOnce(&mut RoutineBuilder)) -> Rows {
@@ -176,7 +188,7 @@ pub fn integers_of_rows(rows: Rows) -> Vec<i64> {
 
 /// Makes an empty tree in the main database and answers its root.
 pub fn create_tree(machine: &mut Machine, kind: TreeKind) -> PageNumber {
-    create_tree_in(machine, DatabaseId::MAIN, kind)
+    create_tree_in(machine, MAIN, kind)
 }
 
 pub fn create_tree_in(machine: &mut Machine, database: DatabaseId, kind: TreeKind) -> PageNumber {
@@ -184,7 +196,6 @@ pub fn create_tree_in(machine: &mut Machine, database: DatabaseId, kind: TreeKin
         let into = routine.register();
         routine.push(Instruction::CreateTree { database, kind, into });
         push_emit(routine, into);
-        routine.push(Instruction::Halt);
     });
     page(integers_of_rows(run_program(machine, program).unwrap())[0] as u32)
 }
@@ -196,7 +207,7 @@ pub fn stored_rowids(machine: &mut Machine, access: DatabaseUse, root: PageNumbe
 
 /// A cursor on a table of the main database.
 pub fn table_at(routine: &mut RoutineBuilder, root: PageNumber, column_count: usize) -> TableCursor {
-    table_in(routine, DatabaseId::MAIN, root, column_count)
+    table_in(routine, MAIN, root, column_count)
 }
 
 pub fn table_in(
@@ -214,8 +225,13 @@ pub fn index_at(
     key: Vec<KeyColumn>,
     column_count: usize,
 ) -> IndexCursor {
-    let source = IndexSource::Stored { database: DatabaseId::MAIN, root: Root::Page(root), key };
+    let source = IndexSource::Stored { database: MAIN,root: Root::Page(root), key };
     routine.index_cursor(source, column_count)
+}
+
+/// The register `index` of `registers`, which has that many.
+pub fn register_at(registers: RegisterRange, index: usize) -> Register {
+    registers.get(index).unwrap()
 }
 
 pub fn load(routine: &mut RoutineBuilder, value: Value, into: impl Into<RegisterRange>) {
@@ -225,7 +241,7 @@ pub fn load(routine: &mut RoutineBuilder, value: Value, into: impl Into<Register
 pub fn load_all(routine: &mut RoutineBuilder, values: &[Value]) -> RegisterRange {
     let registers = routine.registers(values.len());
     for (index, value) in values.iter().enumerate() {
-        load(routine, value.clone(), registers.get(index).unwrap());
+        load(routine, value.clone(), register_at(registers, index));
     }
     registers
 }
@@ -279,6 +295,11 @@ pub fn push_insert_key(routine: &mut RoutineBuilder, cursor: IndexCursor, values
     routine.push(Instruction::InsertKey { cursor, record, is_counted: false });
 }
 
+/// Fails for a constraint, without a detail in the message.
+pub fn push_fail(routine: &mut RoutineBuilder, clause: ConflictClause, kind: ConstraintKind) {
+    routine.push(Instruction::Fail { clause, failure: Failure::Constraint { kind, detail: None } });
+}
+
 /// Reads the columns `columns` of the entry a cursor stands on, and before them the rowid of one on a table, and gives
 /// them out.
 pub fn push_emit_entry(routine: &mut RoutineBuilder, cursor: TreeCursor, columns: &[usize]) {
@@ -288,10 +309,10 @@ pub fn push_emit_entry(routine: &mut RoutineBuilder, cursor: TreeCursor, columns
     };
     let values = routine.registers(rowid_count + columns.len());
     if let TreeCursor::Table(cursor) = cursor {
-        routine.push(Instruction::Rowid { cursor, into: values.get(0).unwrap() });
+        routine.push(Instruction::Rowid { cursor, into: register_at(values, 0) });
     }
     for (index, column) in columns.iter().enumerate() {
-        let into = values.get(rowid_count + index).unwrap();
+        let into = register_at(values, rowid_count + index);
         routine.push(Instruction::Column { cursor: cursor.into(), column: *column, missing: Value::Null, into });
     }
     routine.push(Instruction::EmitRow { values });
