@@ -109,11 +109,15 @@ Pages:
   with an offset of 0, one that stands alone. `CellContent` has one variant for each kind of page:
   `TableInterior { left_child, rowid }`, `TableLeaf { rowid, payload }`, `IndexInterior { left_child, payload }`, and
   `IndexLeaf { payload }`. `left_child()`, `rowid()`, and `payload()` of the cell are `None` for a part its kind lacks.
-- `CellPayload { length, local_start, local_length, first_overflow }`: `local_range()` is the part in the cell.
+  `Cell::put_left_child(page, offset, left_child)` changes the page below a cell.
+- `CellPayload { length, local_start, local_length, first_overflow }`: `local_range()` is the part in the cell, and
+  `put_first_overflow(page, first_overflow)` changes the first page of the overflow chain.
 - `NewCell`: a new cell from `row(rowid, payload, geometry)` or `key(left_child, payload, geometry)`. It is `Whole` with
   its bytes, or `Spilling(SpillingCell)`: `spilled()` is the part for the overflow chain, and `into_bytes(first_overflow)`
   gives the cell once the chain has a first page. `NewCell::divider(left_child, rowid)` gives the bytes of a cell of an
-  interior page of a table.
+  interior page of a table. `NewCell::key_with_child(cell, left_child, geometry)` and
+  `NewCell::key_without_child(cell, geometry)` turn the cell of an index leaf into one of an interior page and back.
+- `CELL_POINTER_LENGTH`, 2, and `MIN_BLOCK_LENGTH`, 4, the fewest bytes a cell or a free block takes.
 - `OverflowPage { next, content }`: `parse(page, geometry)`, `write_to(page)`, and `put_next(page, next)`, which leaves
   the content.
 - `FreelistTrunk { next, leaf_count }`: `parse(page, geometry)`, `write_to(page)`, `leaf(page, index)`,
@@ -121,7 +125,7 @@ Pages:
   `capacity(geometry)` is the most leaves a reader takes, `fill_limit(geometry)` the number a writer stops at.
 - `PointerMapEntry`: `Root`, `FreePage`, `FirstOverflow { cell_page }`, `LaterOverflow { previous }`, or
   `TreePage { parent }`. `read(map_page, page, geometry)` gives the entry of a page, and
-  `write_to(map_page, page, geometry)` writes it.
+  `write_to(map_page, page, geometry)` writes it. `kind_number()` and `parent()` are the two numbers the file holds.
 
 Errors: `FormatError` for a page or a header, `RecordError` for a record, both with `Display`.
 
