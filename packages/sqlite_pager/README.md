@@ -60,8 +60,8 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
   - WAL mode: `convert_to(FormatVersion)` puts the database into it with `WriteAheadLog`, or back with
     `RollbackJournal`. `checkpoint(CheckpointMode) -> Result<Option<CheckpointOutcome>, PagerError>` copies the log into
     the database, with `None` for one that is not in WAL mode. Both need that no transaction is open.
-  - `settings`, and `change_settings(change)`, whose journal mode and `synchronous` hold from the next write
-    transaction on.
+  - `settings`, and `change_settings(change)`, whose journal mode, `synchronous`, and `auto_checkpoint_frames` hold from
+    the next write transaction on.
 - `PagerOptions { access, settings }` and `PagerSettings { journal_mode, synchronous, cache_limit,
   busy_timeout_milliseconds, auto_checkpoint_frames }`, whose `Default` is what SQLite starts with.
 - `JournalMode`: `Delete`, `Truncate`, `Persist`, `Memory`, `Off`. `Synchronous`: `Off`, `Normal`, `Full`, `Extra`.
@@ -84,9 +84,12 @@ Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
   a shared one would not keep another program from a checkpoint under it.
 - A log with content opens WAL mode whatever the header of the database says, as in SQLite. One beside an empty database
   is deleted before the first page is written.
-- Before the log opens, the end of a journal whose file is still there is made durable, unless `Synchronous` is `Off`.
-  Nothing touches that file in WAL mode, and a journal that a power loss brought back would be played over the newer
-  pages of a checkpoint.
+- `rattlebell__sqlite_btree` does not pass `convert_to` and `checkpoint` on yet: the package that runs the pragmas adds
+  both to it. Until then a caller changes the mode before it gives the pager to the trees. The automatic checkpoint and
+  the one at the drop work through the trees as they are.
+- When the log opens, the end of a journal whose file is still there is made durable, or, where `Synchronous` is `Off`
+  then, before the first write or checkpoint at a higher level. Nothing else touches that file in WAL mode, and a
+  journal that a power loss brought back would be played over the newer pages of a checkpoint.
 - A log that gives the database many more pages than the file and the log hold is `PagerError::Log` with
   `WalFault::PageCount` at the begin. No begin that fails leaves the log open, so nothing copies it into the database.
 - An empty database has no header to hold its mode, so `convert_to` answers `PagerError::Empty`: create it first.
