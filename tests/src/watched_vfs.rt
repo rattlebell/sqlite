@@ -1,4 +1,4 @@
-//! A file system that counts, notes, and refuses calls, and the loop that refuses every call of a run in turn.
+//! A file system that counts, notes, refuses, and spoils calls, and the loop that refuses every call of a run in turn.
 
 use std::sync::{Arc, Mutex};
 
@@ -18,12 +18,26 @@ pub enum Refusal {
     From(usize),
 }
 
+/// What goes wrong in the reads of a `WatchedVfs` without an error.
+#[derive(Clone, Copy)]
+pub enum ReadDamage {
+    /// The read of this number, counted from 1, gives one byte less than it should.
+    Short(usize),
+    /// Every read gives the byte at `offset` with the bits of `mask` turned.
+    Altered { offset: u64, mask: u8 },
+}
+
 /// It must not use the file system it interrupts.
 pub type Interlude = Box<dyn FnOnce() + Send>;
 
 struct Watch {
     calls: usize,
     refusal: Refusal,
+    reads: usize,
+    read_damage: Option<ReadDamage>,
+    open_files: usize,
+    /// The largest size a write gave a file.
+    largest_size: u64,
     /// The file that is there but that the user may not open.
     denied_path: Option<String>,
     /// What another program does right before the call of each number.
@@ -32,7 +46,7 @@ struct Watch {
     log: Vec<String>,
 }
 
-/// A `MemoryVfs` that counts its calls, notes those that write, and refuses the ones it is told to.
+/// A `MemoryVfs` that counts its calls, notes those that write, and refuses or spoils the ones it is told to.
 #[derive(Clone)]
 pub struct WatchedVfs {
     pub files: MemoryVfs,
@@ -75,6 +89,10 @@ impl WatchedVfs {
         let watch = Watch {
             calls: 0,
             refusal: Refusal::Nothing,
+            reads: 0,
+            read_damage: None,
+            open_files: 0,
+            largest_size: 0,
             denied_path: None,
             interludes: Vec::new(),
             log: Vec::new(),
@@ -100,6 +118,13 @@ impl WatchedVfs {
         is_reached
     }
 
+    /// Counts the reads from 0 again and spoils them as `damage` says.
+    pub fn damage_reads(&self, damage: Option<ReadDamage>) {
+        let mut watch = self.watch.lock().unwrap();
+        watch.reads = 0;
+        watch.read_damage = damage;
+    }
+
     /// Refuses to open the file at `path` from now on, as one that only another user may read.
     pub fn deny_open(&self, path: &str) {
         self.watch.lock().unwrap().denied_path = Some(path.to_string());
@@ -116,12 +141,23 @@ impl WatchedVfs {
         self.watch.lock().unwrap().calls
     }
 
+    /// How many files are open now.
+    pub fn open_files(&self) -> usize {
+        self.watch.lock().unwrap().open_files
+    }
+
+    /// The largest size a write gave a file so far.
+    pub fn largest_size(&self) -> u64 {
+        self.watch.lock().unwrap().largest_size
+    }
+
     /// The log since the last call of this.
     pub fn take_log(&self) -> Vec<String> {
         std::mem::take(&mut self.watch.lock().unwrap().log)
     }
 
     fn wrap(&self, file: OpenFile, path: &str) -> OpenFile {
+        self.watch.lock().unwrap().open_files += 1;
         Box::new(WatchedFile { file, name: path.to_string(), watch: self.watch.clone() })
     }
 }
@@ -185,7 +221,19 @@ impl Vfs for WatchedVfs {
 impl VfsFile for WatchedFile {
     fn read_at(&mut self, buffer: &mut [u8], offset: u64) -> Result<usize, VfsError> {
         enter(&self.watch, VfsOperation::Read)?;
-        self.file.read_at(buffer, offset)
+        let count = self.file.read_at(buffer, offset)?;
+        let mut watch = self.watch.lock().unwrap();
+        watch.reads += 1;
+        match watch.read_damage {
+            Some(ReadDamage::Short(read)) if read == watch.reads => return Ok(count - 1),
+            Some(ReadDamage::Altered { offset: altered, mask })
+                if (offset..offset + count as u64).contains(&altered) =>
+            {
+                buffer[(altered - offset) as usize] ^= mask;
+            }
+            _ => {}
+        }
+        Ok(count)
     }
 
     fn write_at(&mut self, bytes: &[u8], offset: u64) -> Result<(), VfsError> {
@@ -195,6 +243,8 @@ impl VfsFile for WatchedFile {
             note(&self.watch, "write", &self.name);
             let written = if is_torn { &bytes[..bytes.len() / 2] } else { bytes };
             self.file.write_at(written, offset)?;
+            let mut watch = self.watch.lock().unwrap();
+            watch.largest_size = watch.largest_size.max(offset + written.len() as u64);
         }
         entered
     }
@@ -234,6 +284,12 @@ impl VfsFile for WatchedFile {
     fn is_locked_elsewhere(&mut self, range: ByteRange) -> Result<bool, VfsError> {
         enter(&self.watch, VfsOperation::Lock)?;
         self.file.is_locked_elsewhere(range)
+    }
+}
+
+impl Drop for WatchedFile {
+    fn drop(&mut self) {
+        self.watch.lock().unwrap().open_files -= 1;
     }
 }
 
