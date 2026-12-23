@@ -24,7 +24,8 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    since a handwritten lawful impl owes a proof. No loose collection (the dialect's `HashMap`, `BTreeMap`, sets, heap)
    is part of a public type. A type derives fewer of them only where the compiler takes no lawful derive, such as for a
    type that holds an `f64` or a trait object, or where the derived impl would be wrong for the type; the package README
-   names which and why.
+   names which and why. A type below `src/core/` that the root does not export is no part of the API (rule 7), so it
+   derives what its callers use.
 3. **No `unsafe`, no dependency outside `std` and sibling packages, and bad input is an `Err`** of an error type of
    the package, never a panic: an enum, or a struct where every fault has the same fields, with a kind once it has
    more than one fault. What comes out of a file is hostile input: its work, its nesting, and its memory are bounded.

@@ -1,13 +1,11 @@
 #![dialect(Rust)]
 
-use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
-
 use crate::core::database::DatabaseId;
 use crate::core::failure::{ConflictClause, FailureKind};
 
 /// The violations of foreign keys that wait for the end of the transaction. Each can fall below 0 for a while, when a
 /// change mends a violation before another one counts it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DeferredViolations {
     /// Those of keys that are always deferred. `nDeferredCons` of `sqlite3`.
     pub deferred: i64,
@@ -22,15 +20,24 @@ impl DeferredViolations {
     }
 }
 
+/// What a statement does to the databases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementAccess {
+    /// It reads alone, so it has nothing to undo.
+    Reads,
+    /// It writes, and cannot be undone without the whole transaction.
+    Writes,
+    /// It writes, and a savepoint of the trees holds what was there before it.
+    WritesUnderSavepoint,
+}
+
 /// What the end of a statement depends on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ending {
-    /// What failed and what that undoes, or `None` for a statement that came to its end or was reset before.
-    pub failure: Option<(FailureKind, ConflictClause)>,
-    /// Whether the statement writes a database.
-    pub is_writing: bool,
-    /// Whether a savepoint of the trees holds what was there before the statement.
-    pub has_savepoint: bool,
+    /// What failed, or `None` for a statement that came to its end or was reset before.
+    pub failure: Option<FailureKind>,
+    /// What the statement does to the databases.
+    pub access: StatementAccess,
     /// Whether no transaction was begun by hand.
     pub is_autocommit: bool,
     /// Whether another statement that writes is still running.
@@ -44,18 +51,25 @@ pub struct Ending {
 }
 
 /// What becomes of the transaction when a statement ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransactionFate {
     /// It goes on.
-    GoesOn,
+    GoesOn {
+        /// Whether the changes of the statement are undone.
+        is_statement_undone: bool,
+    },
     /// It is committed, which ends it.
-    Commits,
+    Commits {
+        /// Whether the changes of the statement are undone before.
+        is_statement_undone: bool,
+    },
     /// It is rolled back as a whole, also one begun by hand.
     RollsBack,
 }
 
-/// Why the end of a statement that did not fail is a failure all the same.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Why a statement or a commit is refused at its end. A statement that did not fail before fails by it, and in one that
+/// failed with `ConflictClause::Fail` it takes the place of that failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     /// A foreign key is violated.
     ViolatedKey,
@@ -64,12 +78,9 @@ pub enum Refusal {
 }
 
 /// How a statement ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
-    /// Whether the changes of the statement are undone, before anything becomes of the transaction. A transaction that
-    /// is rolled back undoes them too.
-    pub is_statement_undone: bool,
-    /// What becomes of the transaction.
+    /// What becomes of the transaction, and of the changes of the statement in it.
     pub transaction: TransactionFate,
     /// The failure this decision found.
     pub refusal: Option<Refusal>,
@@ -79,37 +90,34 @@ pub struct Outcome {
 /// with a savepoint is the last one that writes under autocommit, SQLite rolls back the transaction, which holds
 /// nothing else. Here the statement is undone and the rest committed, because a rollback takes the place of every
 /// cursor, and other statements that read would end. And a transaction that met damage is never committed, also not
-/// after a `Fail`.
+/// after a statement that failed with `ConflictClause::Fail`.
 pub fn end_statement(ending: Ending) -> Outcome {
-    let undoing = undoing_of(&ending);
+    let undoing = undoing_of(ending.failure, ending.access);
     if undoing == Undoing::Transaction {
-        return Outcome { is_statement_undone: false, transaction: TransactionFate::RollsBack, refusal: None };
+        return Outcome { transaction: TransactionFate::RollsBack, refusal: None };
     }
 
-    let leaves_violated_key = undoing == Undoing::Nothing && ending.immediate_violations != 0;
-    if !ending.is_autocommit || ending.is_writer_beside {
-        let is_failed = undoing == Undoing::Statement || leaves_violated_key;
-        return Outcome {
-            is_statement_undone: is_failed && ending.has_savepoint,
-            transaction: TransactionFate::GoesOn,
-            refusal: leaves_violated_key.then_some(Refusal::ViolatedKey),
-        };
-    }
-
-    let has_met_damage = matches!(ending.failure, Some((FailureKind::Damage, _)));
-    let is_damaged = ending.is_damaged || has_met_damage;
+    let stays_open = !ending.is_autocommit || ending.is_writer_beside;
     let refusal = if undoing == Undoing::Statement {
         None
-    } else if leaves_violated_key || !ending.deferred_violations.is_none() {
+    } else if ending.immediate_violations != 0 {
         Some(Refusal::ViolatedKey)
+    } else if stays_open {
+        None
     } else {
-        (is_damaged && !has_met_damage).then_some(Refusal::Damage)
+        refusal_of_commit(ending.deferred_violations, ending.is_damaged)
     };
     let is_failed = undoing == Undoing::Statement || refusal.is_some();
-    let is_statement_undone = is_failed && ending.has_savepoint && !is_damaged;
-    let commits = !is_damaged && (!is_failed || is_statement_undone);
-    let transaction = if commits { TransactionFate::Commits } else { TransactionFate::RollsBack };
-    Outcome { is_statement_undone, transaction, refusal }
+    let is_statement_undone = is_failed && ending.access == StatementAccess::WritesUnderSavepoint;
+    let is_damaged = ending.is_damaged || ending.failure == Some(FailureKind::Damage);
+    let transaction = if stays_open {
+        TransactionFate::GoesOn { is_statement_undone }
+    } else if is_damaged || is_failed && !is_statement_undone {
+        TransactionFate::RollsBack
+    } else {
+        TransactionFate::Commits { is_statement_undone }
+    };
+    Outcome { transaction, refusal }
 }
 
 /// What a failure asks to undo.
@@ -121,25 +129,30 @@ enum Undoing {
     Transaction,
 }
 
-fn undoing_of(ending: &Ending) -> Undoing {
-    let Some((kind, clause)) = ending.failure else { return Undoing::Nothing };
-    let smallest = if ending.has_savepoint { Undoing::Statement } else { Undoing::Transaction };
-    match kind {
-        FailureKind::FileSystem => Undoing::Transaction,
-        // Also of a reader: the cache makes room for its pages by a write of what others changed.
-        FailureKind::NoRoom => smallest,
-        FailureKind::Interrupted if ending.is_writing => Undoing::Transaction,
-        FailureKind::TooLong if ending.is_writing => smallest,
-        FailureKind::Ordinary | FailureKind::Damage | FailureKind::Interrupted | FailureKind::TooLong => match clause {
-            ConflictClause::Abort => Undoing::Statement,
-            ConflictClause::Fail => Undoing::Nothing,
-            ConflictClause::Rollback => Undoing::Transaction,
-        },
+fn undoing_of(failure: Option<FailureKind>, access: StatementAccess) -> Undoing {
+    let Some(kind) = failure else { return Undoing::Nothing };
+    match (kind, access) {
+        (FailureKind::Ordinary(ConflictClause::Fail), _) => Undoing::Nothing,
+        (FailureKind::Ordinary(ConflictClause::Abort) | FailureKind::Damage, _) => Undoing::Statement,
+        (FailureKind::Ordinary(ConflictClause::Rollback) | FailureKind::FileSystem, _) => Undoing::Transaction,
+        (FailureKind::Interrupted | FailureKind::TooLong, StatementAccess::Reads) => Undoing::Statement,
+        (FailureKind::NoRoom | FailureKind::TooLong, StatementAccess::WritesUnderSavepoint) => Undoing::Statement,
+        // `NoRoom` also of a reader: the cache makes room for its pages by a write of what others changed.
+        (FailureKind::Interrupted | FailureKind::NoRoom | FailureKind::TooLong, _) => Undoing::Transaction,
+    }
+}
+
+/// What keeps a commit back. The keys come before the damage, as in SQLite.
+fn refusal_of_commit(violations: DeferredViolations, is_damaged: bool) -> Option<Refusal> {
+    if !violations.is_none() {
+        Some(Refusal::ViolatedKey)
+    } else {
+        is_damaged.then_some(Refusal::Damage)
     }
 }
 
 /// What a `COMMIT`, or the release of the savepoint that began a transaction, depends on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitRequest {
     /// Whether no transaction was begun by hand.
     pub is_autocommit: bool,
@@ -152,7 +165,7 @@ pub struct CommitRequest {
 }
 
 /// What a `COMMIT` does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitDecision {
     /// It commits.
     Commit,
@@ -160,10 +173,9 @@ pub enum CommitDecision {
     NoTransaction,
     /// It fails until the statements that write have ended, and the transaction stays open.
     WritersRunning,
-    /// It fails until the violations are mended, and the transaction stays open.
-    ViolatedKey,
-    /// It fails and rolls the transaction back.
-    RollBack,
+    /// It fails. The transaction stays open after a `Refusal::ViolatedKey`, so that the violations can be mended, and
+    /// is rolled back after `Refusal::Damage`.
+    Refused(Refusal),
 }
 
 /// What a `COMMIT` does, as `OP_AutoCommit` in `vdbe.c` and `sqlite3VdbeHalt` in `vdbeaux.c`.
@@ -172,34 +184,16 @@ pub fn decide_commit(request: CommitRequest) -> CommitDecision {
         CommitDecision::NoTransaction
     } else if request.is_writer_running {
         CommitDecision::WritersRunning
-    } else if !request.violations.is_none() {
-        CommitDecision::ViolatedKey
-    } else if request.is_damaged {
-        CommitDecision::RollBack
     } else {
-        CommitDecision::Commit
+        refusal_of_commit(request.violations, request.is_damaged)
+            .map_or(CommitDecision::Commit, CommitDecision::Refused)
     }
 }
 
-/// How the trees answered a commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CommitAnswer {
-    /// The changes are durable.
-    Done,
-    /// Another program holds a lock that is in the way.
-    Busy,
-    /// Anything else failed.
-    Failed,
-}
-
-/// Whether the transaction is rolled back after `answer`. It stays open after a `Busy` of a commit by hand, which can
-/// be tried again; under autocommit nobody could.
-pub fn is_rolled_back_after(answer: CommitAnswer, is_autocommit: bool) -> bool {
-    match answer {
-        CommitAnswer::Done => false,
-        CommitAnswer::Busy => is_autocommit,
-        CommitAnswer::Failed => true,
-    }
+/// Whether the transaction stays open after the trees failed to commit it. It does where another program holds a lock
+/// that is in the way, since a commit by hand can be tried again; under autocommit nobody could.
+pub fn stays_open_after_failed_commit(is_busy: bool, is_autocommit: bool) -> bool {
+    is_busy && !is_autocommit
 }
 
 /// Whether a transaction that writes `written` may write `database` too. It writes one database whose changes have to
