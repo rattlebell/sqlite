@@ -2,22 +2,29 @@ import assert from 'node:assert/strict';
 
 import { askForValue, expectAnswer } from '../bench.mjs';
 import { createRandom } from '../random.mjs';
-import { askSqlite, expectFewOtherFaults, expectNoFaults, formatAnswer, parseRefusal } from '../syntax/judging.mjs';
+import { askForSchemaCorpus, openSchemaSession, setSchema } from '../schema/sessions.mjs';
+import {
+  askSqlite,
+  compareAnswers,
+  expectNoFaults,
+  expectSameVerdicts,
+  formatAnswer,
+  parseRefusal,
+} from '../syntax/judging.mjs';
 import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
 import {
   buildRowsQuestion,
+  buildRunQuestion,
   buildStatementQuestion,
   decodeHex,
   decodeStatement,
   formatHeredoc,
-  hexToStatement,
   joinLinesBehindSemicolon,
   normalizeLineEnds,
   normalizeShownText,
   statementToHex,
 } from '../syntax/questions.mjs';
 
-const DATABASE_NAME = 'test.db';
 const MUTATED_COUNT = 20_000;
 const SHOWN_LENGTH = 1000;
 // Of the statements both refuse, the share for which SQLite may name another fault than the package does.
@@ -26,47 +33,6 @@ const MOST_OTHER_FAULTS = 0.02;
 const FEWEST_NAMED = 0.5;
 const NAME_SEPARATOR = String.fromCodePoint(0x1f);
 const EXPLAIN_PATTERN = /^explain(?:\s+query\s+plan)?\b\s*/iu;
-
-// The messages of the part of SQLite that plans and codes a query, which the package leaves to the planner.
-const plannerPatterns = [/^no query solution$/u, /^too many RIGHT JOINs/u, /^at most \d+ tables in a join$/u];
-
-const openSession = async (bench) =>
-{
-  const sqlite = bench.startSqlite();
-  await expectAnswer(sqlite, '.mode list\n.explain off', '');
-
-  return { restartSteps: bench.restartSteps, sqlite: sqlite, schema: bench.startSchema() };
-};
-
-// The statements of tests/src/sqlite_schema/corpus, those over one schema together: { creations, statements }.
-const askForCorpus = async (session) =>
-{
-  const rows = (await askForValue(session.schema, 'corpus')).split(';').map((row) => row.split(':'));
-  const statementsBySchema = Map.groupBy(rows, ([, creations]) => creations);
-
-  return Array.from(statementsBySchema, ([creations, entries]) => ({
-    creations: creations.split(',').filter((creation) => creation !== '').map(hexToStatement),
-    statements: entries.map(([statement]) => hexToStatement(statement)),
-  }));
-};
-
-const setSchema = async (session, creations) =>
-{
-  const settings = [
-    `.open --new ${DATABASE_NAME}`,
-    '.dbconfig dqs_ddl on',
-    '.dbconfig dqs_dml on',
-    'PRAGMA synchronous = OFF;',
-  ];
-  await session.sqlite.ask(settings.join('\n'));
-
-  for (const creation of creations)
-  {
-    await expectAnswer(session.sqlite, formatHeredoc([creation]), '');
-  }
-
-  await expectAnswer(session.schema, `read ${DATABASE_NAME}`, 'ok read');
-};
 
 const askPackage = async (session, statement) =>
 {
@@ -116,64 +82,47 @@ const findAccessDifferences = (sqliteAnswer, packageAnswer) =>
   ];
 };
 
-// The verdict is 'taken', 'refused', 'refused for another fault', 'left to the planner', or 'fault' with the reasons.
-const compareAnswers = (sqliteAnswer, packageAnswer) =>
+// Has both programs judge a statement behind EXPLAIN, where sqlite3 does not run it. What stands behind the statement
+// would run, so it is cut off where the package says where that ends.
+const askBehindExplain = async (session, statement) =>
 {
-  if (sqliteAnswer.isTaken && packageAnswer.isTaken)
-  {
-    const reasons = findAccessDifferences(sqliteAnswer, packageAnswer);
-
-    return { verdict: reasons.length === 0 ? 'taken' : 'fault', reasons: reasons };
-  }
-
-  if (packageAnswer.isTaken)
-  {
-    return plannerPatterns.some((pattern) => pattern.test(sqliteAnswer.message))
-      ? { verdict: 'left to the planner', reasons: [] }
-      : { verdict: 'fault', reasons: ['only sqlite3 refuses it'] };
-  }
-
-  if (sqliteAnswer.isTaken)
-  {
-    return { verdict: 'fault', reasons: ['only the package refuses it'] };
-  }
-
-  if (sqliteAnswer.message !== packageAnswer.message)
-  {
-    return { verdict: 'refused for another fault', reasons: ['the messages differ'] };
-  }
-
-  return sqliteAnswer.place === packageAnswer.place
-    ? { verdict: 'refused', reasons: [] }
-    : { verdict: 'fault', reasons: ['the places of the error differ'] };
-};
-
-// The answers of both programs to a text. What stands behind its first statement would run, so it is cut off where the
-// package says where that ends.
-const askBoth = async (session, statement) =>
-{
-  const packageAnswer = await askPackage(session, statement);
-  const text = packageAnswer.isTaken ? statement.slice(0, packageAnswer.tail) : statement;
+  const explained = EXPLAIN_PATTERN.test(statement) ? statement : `EXPLAIN ${statement}`;
+  const packageAnswer = await askPackage(session, explained);
+  const text = packageAnswer.isTaken ? explained.slice(0, packageAnswer.tail) : explained;
   const sqliteAnswer = await askSqlite(session, buildAccessQuestion(text));
 
   return { text: text, sqliteAnswer: sqliteAnswer, packageAnswer: packageAnswer };
 };
 
-// sqlite3 does not run a statement behind EXPLAIN, but takes a function there that it does not know, so what the package
-// refuses for its function is asked for once more without EXPLAIN.
-const askBothBehindExplain = async (session, statement) =>
+// The same with a statement that runs in sqlite3 and is taken back.
+const askInEarnest = async (session, statement) =>
 {
-  const answers = await askBoth(session, EXPLAIN_PATTERN.test(statement) ? statement : `EXPLAIN ${statement}`);
-  const { text, sqliteAnswer, packageAnswer } = answers;
-  const isUnknownFunction = !packageAnswer.isTaken && packageAnswer.message.startsWith('no such function: ');
+  const { command, parseAnswer } = buildRunQuestion(statement);
+  const question = {
+    command: ['SAVEPOINT before;', command, 'ROLLBACK TO before;', 'RELEASE before;'].join('\n'),
+    parseAnswer: parseAnswer,
+  };
 
-  return isUnknownFunction && sqliteAnswer.isTaken ? askBoth(session, text.replace(EXPLAIN_PATTERN, '')) : answers;
+  return {
+    text: statement,
+    sqliteAnswer: await askSqlite(session, question),
+    packageAnswer: await askPackage(session, statement),
+  };
+};
+
+// Behind EXPLAIN sqlite3 takes a function it does not know, and a table it would refuse once it is made.
+const askBoth = async (session, statement) =>
+{
+  const answers = await askBehindExplain(session, statement);
+  const isRefusedByPackageAlone = answers.sqliteAnswer.isTaken && !answers.packageAnswer.isTaken;
+
+  return isRefusedByPackageAlone ? askInEarnest(session, answers.text.replace(EXPLAIN_PATTERN, '')) : answers;
 };
 
 const judgeStatement = async (session, statement) =>
 {
-  const { text, sqliteAnswer, packageAnswer } = await askBothBehindExplain(session, statement);
-  const { verdict, reasons } = compareAnswers(sqliteAnswer, packageAnswer);
+  const { text, sqliteAnswer, packageAnswer } = await askBoth(session, statement);
+  const { verdict, reasons } = compareAnswers(sqliteAnswer, packageAnswer, findAccessDifferences);
   const shown = [
     decodeStatement(text),
     ...reasons,
@@ -182,18 +131,6 @@ const judgeStatement = async (session, statement) =>
   ];
 
   return { verdict: verdict, text: shown.map((line) => line.slice(0, SHOWN_LENGTH)).join('\n') };
-};
-
-const pickTexts = (judgements, verdict) =>
-{
-  return judgements.filter((judgement) => judgement.verdict === verdict).map((judgement) => judgement.text);
-};
-
-const checkJudgements = (judgements) =>
-{
-  expectNoFaults(pickTexts(judgements, 'fault'));
-  const others = pickTexts(judgements, 'refused for another fault');
-  expectFewOtherFaults(others, others.length + pickTexts(judgements, 'refused').length, MOST_OTHER_FAULTS);
 };
 
 const judgeStatements = async (session, creations, statements) =>
@@ -212,23 +149,23 @@ const judgeStatements = async (session, creations, statements) =>
 
 const checkCorpus = async (bench) =>
 {
-  const session = await openSession(bench);
+  const session = await openSchemaSession(bench);
   const judgements = [];
 
-  for (const { creations, statements } of await askForCorpus(session))
+  for (const { creations, statements } of await askForSchemaCorpus(session))
   {
     await setSchema(session, creations);
     judgements.push(...(await judgeStatements(session, creations, statements)));
   }
 
-  checkJudgements(judgements);
+  expectSameVerdicts(judgements, MOST_OTHER_FAULTS);
 };
 
 const checkMutatedStatements = async (bench, seed) =>
 {
-  const session = await openSession(bench);
+  const session = await openSchemaSession(bench);
   const random = createRandom(seed);
-  const corpus = await askForCorpus(session);
+  const corpus = await askForSchemaCorpus(session);
   const { tokens } = createMutationSource(corpus.flatMap(({ statements }) => statements));
   const statementCount = corpus.reduce((count, { statements }) => count + statements.length, 0);
   const judgements = [];
@@ -243,7 +180,7 @@ const checkMutatedStatements = async (bench, seed) =>
     judgements.push(...(await judgeStatements(session, creations, mutated)));
   }
 
-  checkJudgements(judgements);
+  expectSameVerdicts(judgements, MOST_OTHER_FAULTS);
 };
 
 // A row of defaults in each table, as far as its constraints let one in.
@@ -260,12 +197,12 @@ const fillTables = async (session) =>
 // The names of the columns of each query of the corpus that gives a row.
 const checkResultNames = async (bench) =>
 {
-  const session = await openSession(bench);
+  const session = await openSchemaSession(bench);
   const faults = [];
   let queryCount = 0;
   let namedCount = 0;
 
-  for (const { creations, statements } of await askForCorpus(session))
+  for (const { creations, statements } of await askForSchemaCorpus(session))
   {
     await setSchema(session, creations);
     await fillTables(session);

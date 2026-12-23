@@ -1,0 +1,38 @@
+import { askForValue, expectAnswer } from '../bench.mjs';
+import { formatHeredoc, hexToStatement, statementToHex } from '../syntax/questions.mjs';
+
+// What the cases share that hold statements over a schema against sqlite3.
+
+export const openSchemaSession = async (bench) =>
+{
+  const sqlite = bench.startSqlite();
+  await expectAnswer(sqlite, '.mode list\n.explain off', '');
+
+  return { restartSteps: bench.restartSteps, sqlite: sqlite, schema: bench.startSchema() };
+};
+
+// The statements of tests/src/sqlite_schema/corpus, those over one schema together: { creations, statements }.
+export const askForSchemaCorpus = async (session) =>
+{
+  const rows = (await askForValue(session.schema, 'corpus')).split(';').map((row) => row.split(':'));
+  const statementsBySchema = Map.groupBy(rows, ([, creations]) => creations);
+
+  return Array.from(statementsBySchema, ([creations, entries]) => ({
+    creations: creations.split(',').filter((creation) => creation !== '').map(hexToStatement),
+    statements: entries.map(([statement]) => hexToStatement(statement)),
+  }));
+};
+
+// Has both programs begin anew with what the CREATE statements make.
+export const setSchema = async (session, creations) =>
+{
+  await expectAnswer(session.sqlite, '.open :memory:', '');
+  await session.sqlite.ask(['.dbconfig dqs_ddl on', '.dbconfig dqs_dml on'].join('\n'));
+
+  for (const creation of creations)
+  {
+    await expectAnswer(session.sqlite, formatHeredoc([creation]), '');
+  }
+
+  await expectAnswer(session.schema, `define ${creations.map(statementToHex).join(',')}`, 'ok defined');
+};

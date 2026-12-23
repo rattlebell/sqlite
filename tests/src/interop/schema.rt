@@ -7,8 +7,7 @@ use rattlebell__sqlite_btree::Btree;
 use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, TextEncoding, Value};
 use rattlebell__sqlite_pager::{Pager, PagerOptions, PagerSettings};
 use rattlebell__sqlite_schema::{
-    prepare, read_schema_pragma, BoundStatement, Catalog, DatabaseSchema, DeclaredTable, Environment, ModuleRequest,
-    ModuleTable, Modules, ReadError, SchemaRisk, SchemaSettings,
+    prepare, read_schema_pragma, BoundStatement, Catalog, DatabaseSchema, ReadError, SchemaError,
 };
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vfs::{LinuxVfs, OpenMode};
@@ -22,16 +21,13 @@ use crate::sqlite_schema::definitions::rows;
 use crate::sqlite_schema::pragmas::{pragma_named, SCHEMA};
 use crate::sqlite_schema::support::{empty_schema, text, TestAuthorizer, TestConnection};
 
-/// What `fts5` puts behind the name of a table for each of those it keeps its rows in.
-const SHADOW_SUFFIXES: [&str; 5] = ["data", "idx", "content", "docsize", "config"];
-
 pub struct SchemaCommands {
     connection: TestConnection,
 }
 
 impl SchemaCommands {
     pub fn new() -> SchemaCommands {
-        SchemaCommands { connection: TestConnection::with_schema(&[]) }
+        SchemaCommands { connection: shell_connection(&[]) }
     }
 
     pub fn answer(&mut self, command: &str) -> String {
@@ -39,6 +35,14 @@ impl SchemaCommands {
         match words[..] {
             ["creations"] => describe_creations(),
             ["corpus"] => describe_corpus(),
+            ["define", creations] => {
+                let words = creations.split(',').filter(|creation| !creation.is_empty());
+                let creations: Vec<String> = words.map(statement_of).collect();
+                self.connection = shell_connection(&creations.iter().map(String::as_str).collect::<Vec<&str>>());
+                "defined".to_string()
+            }
+            ["change", statement] => self.change(&bytes_of(statement)),
+            ["state", database] => self.describe_state(database),
             ["read", path] => match self.read(path) {
                 Ok(()) => "read".to_string(),
                 Err(error) => refusal(&error.to_string()),
@@ -54,14 +58,11 @@ impl SchemaCommands {
     /// `refused <offset> <message>`, whose offset is `-` for none; or `empty` for a text without a statement.
     fn describe_statement(&mut self, text: &[u8]) -> String {
         self.connection.authorizer = Some(TestAuthorizer::new(&[]));
-        let answer = prepare(text, &self.connection.catalog, &self.environment());
+        let answer = prepare(text, &self.connection.catalog, &self.connection.environment());
         let accesses = self.connection.authorizer.take().map_or(Vec::new(), |authorizer| authorizer.take_heard());
         let prepared = match answer {
             Ok(prepared) => prepared,
-            Err(error) => {
-                let offset = error.offset.map_or("-".to_string(), |offset| offset.to_string());
-                return format!("refused {} {}", offset, to_hex(error.to_string().as_bytes()));
-            }
+            Err(error) => return refusal_at(&error),
         };
         let Some(statement) = prepared.statement else {
             return "empty".to_string();
@@ -85,16 +86,51 @@ impl SchemaCommands {
         let new_database =
             NewDatabase { geometry: geometry(4096, 0), encoding: TextEncoding::Utf8, auto_vacuum: AutoVacuum::Off };
         let mut btree = Btree::open(pager, new_database);
-        let schema = DatabaseSchema::read(&mut btree, text("main"), &self.environment())?;
+        let schema = DatabaseSchema::read(&mut btree, text("main"), &self.connection.environment())?;
         self.connection.catalog = Catalog::new(Arc::new(schema), Arc::new(empty_schema("temp")));
         Ok(())
     }
 
-    /// The modules and the settings are those of the shell, where a connection begins in defensive mode.
-    fn environment(&self) -> Environment<'_> {
+    /// `changed <tail>` for a statement that is done as far as it changes the schema, `broken <message>` where the schema
+    /// cannot be read behind it, or `refused <offset> <message>`.
+    fn change(&mut self, text: &[u8]) -> String {
         let environment = self.connection.environment();
-        let settings = SchemaSettings { is_defensive: true, ..environment.settings };
-        Environment { modules: &ShellModules, settings, ..environment }
+        let prepared = match prepare(text, &self.connection.catalog, &environment) {
+            Ok(prepared) => prepared,
+            Err(error) => return refusal_at(&error),
+        };
+        if let Some(BoundStatement::Schema(plan)) = prepared.statement.map(|statement| statement.kind) {
+            if let Err(error) = self.connection.apply(&plan) {
+                return format!("broken {}", to_hex(error.to_string().as_bytes()));
+            }
+        }
+        format!("changed {}", prepared.tail)
+    }
+
+    /// `state <cookie> <rows>` with the rows of the schema table of a database, a semicolon between them and a comma
+    /// between their values, and with 1 for the root of a tree.
+    fn describe_state(&self, database: &str) -> String {
+        let schema = self.connection.catalog.databases().find(|(_, schema)| schema.name().to_string() == database);
+        let Some((_, schema)) = schema else {
+            panic!("no database: {}", database);
+        };
+        let rows = schema.rows().iter().map(|row| {
+            let of_text = |text: &Option<Text>| match text {
+                Some(text) => describe_value(Value::Text(text.as_bytes())),
+                None => "null".to_string(),
+            };
+            let root = row.root.map_or("null".to_string(), |root| format!("i:{}", i32::from(root > 0)));
+            let words = [
+                format!("i:{}", row.rowid),
+                of_text(&row.kind),
+                of_text(&row.name),
+                of_text(&row.table_name),
+                root,
+                of_text(&row.sql),
+            ];
+            words.join(",")
+        });
+        format!("state {} {}", schema.header().cookie, rows.collect::<Vec<String>>().join(";"))
     }
 
     /// `rows` with the rows of the main database, a semicolon between them and a comma between their values, or
@@ -105,7 +141,8 @@ impl SchemaCommands {
             _ => None,
         };
         let (pragma, main) = (pragma_named(name), Some(DatabaseId::MAIN));
-        match read_schema_pragma(pragma, main, argument.as_ref(), &self.connection.catalog, &self.environment()) {
+        let (catalog, environment) = (&self.connection.catalog, self.connection.environment());
+        match read_schema_pragma(pragma, main, argument.as_ref(), catalog, &environment) {
             Ok(answer) => {
                 let words = answer.rows.into_iter().map(|row| {
                     row.into_iter().map(describe_value).collect::<Vec<String>>().join(",")
@@ -117,8 +154,28 @@ impl SchemaCommands {
     }
 }
 
+/// The shell begins a connection in defensive mode.
+fn shell_connection(creations: &[&str]) -> TestConnection {
+    let mut connection = TestConnection::with_schema(creations);
+    connection.settings.is_defensive = true;
+    connection
+}
+
+fn statement_of(hex: &str) -> String {
+    match String::from_utf8(bytes_of(hex)) {
+        Ok(statement) => statement,
+        Err(error) => panic!("{}", error),
+    }
+}
+
 fn refusal(message: &str) -> String {
     format!("refused {}", to_hex(message.as_bytes()))
+}
+
+/// `refused <offset> <message>`, whose offset is `-` for none.
+fn refusal_at(error: &SchemaError) -> String {
+    let offset = error.offset.map_or("-".to_string(), |offset| offset.to_string());
+    format!("refused {} {}", offset, to_hex(error.to_string().as_bytes()))
 }
 
 /// `<statement>:<CREATE statements of its schema>` for each entry of the corpus, with a comma between the CREATE statements
@@ -145,32 +202,4 @@ fn describe_creations() -> String {
     }
     let is_creation = |creation: &&&str| creation.get(..6).is_some_and(|word| word.eq_ignore_ascii_case("CREATE"));
     creations.iter().filter(is_creation).map(|creation| to_hex(creation.as_bytes())).collect::<Vec<String>>().join(";")
-}
-
-/// `fts5` with nothing but the names of columns between its parentheses.
-struct ShellModules;
-
-impl Modules for ShellModules {
-    fn declare(&self, request: &ModuleRequest<'_>) -> Result<Option<ModuleTable>, Text> {
-        if !request.module.eq_ignore_case(&text("fts5")) {
-            return Ok(None);
-        }
-        let mut columns: Vec<String> = request.arguments.iter().map(|argument| argument.to_string()).collect();
-        columns.push(format!("\"{}\" BLOB HIDDEN", request.table));
-        columns.push("rank HIDDEN".to_string());
-        let declaration = text(&format!("CREATE TABLE x({})", columns.join(", ")));
-        let connection = TestConnection::with_schema(&[]);
-        match DeclaredTable::parse(&declaration, &connection.environment()) {
-            Ok(declared) => Ok(Some(ModuleTable { declared, is_read_only: false, risk: SchemaRisk::Innocuous })),
-            Err(error) => Err(text(&error.to_string())),
-        }
-    }
-
-    fn find_eponymous(&self, _name: &Text) -> Option<ModuleTable> {
-        None
-    }
-
-    fn is_shadow_name(&self, module: &Text, suffix: &Text) -> bool {
-        module.eq_ignore_case(&text("fts5")) && SHADOW_SUFFIXES.iter().any(|known| suffix.eq_ignore_case(&text(known)))
-    }
 }

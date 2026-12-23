@@ -8,8 +8,8 @@ use rattlebell__sqlite_format::{Collation, SchemaFormat, TextEncoding};
 use rattlebell__sqlite_schema::{
     prepare, Access, Action, Authorization, Authorizer, BoundStatement, Catalog, Collations, DatabaseChange,
     DatabaseSchema, DeclaredTable, Environment, FunctionDefinition, FunctionKind, FunctionMatch, FunctionRole, Functions,
-    InlineFunction, ModuleCall, ModuleRequest, ModuleTable, Modules, PreparedStatement, SchemaError, SchemaHeader,
-    SchemaRisk, SchemaRow, SchemaSettings, Stability,
+    InlineFunction, ModuleCall, ModuleRequest, ModuleTable, Modules, PreparedStatement, Relation, SchemaError,
+    SchemaHeader, SchemaPlan, SchemaRisk, SchemaRow, SchemaSettings, Stability,
 };
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{AccumulatorFunction, DatabaseId};
@@ -128,11 +128,12 @@ const INLINE_FUNCTIONS: [InlineFunction; 8] = [
     InlineFunction::Offset,
 ];
 
-/// The tables that `fts5` keeps for a table with one column: what stands behind its name, and the definition.
+/// The tables that `fts5` keeps for a table: what stands behind its name, and the definition. Behind the key of the
+/// content follows one column for each of the table.
 const SHADOW_TABLES: [(&str, &str); 5] = [
     ("data", "(id INTEGER PRIMARY KEY, block BLOB)"),
     ("idx", "(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID"),
-    ("content", "(id INTEGER PRIMARY KEY, c0)"),
+    ("content", "(id INTEGER PRIMARY KEY"),
     ("docsize", "(id INTEGER PRIMARY KEY, sz BLOB)"),
     ("config", "(k PRIMARY KEY, v) WITHOUT ROWID"),
 ];
@@ -251,18 +252,31 @@ impl TestConnection {
         connection
     }
 
-    /// Runs a CREATE statement as far as it changes the schema: gives each new tree a page behind all others, adds the
-    /// rows, and reads the schema again.
+    /// Runs a statement that changes the schema.
     pub fn run(&mut self, statement: &str) -> Result<(), SchemaError> {
         let prepared = prepare(statement.as_bytes(), &self.catalog, &self.environment())?;
         let Some(BoundStatement::Schema(plan)) = prepared.statement.map(|statement| statement.kind) else {
             panic!("no change of the schema: {}", statement);
         };
+        self.apply(&plan)
+    }
+
+    /// Does what a plan says of the rows of the schema tables, and reads the schemas again. Each new tree gets a page
+    /// behind all others. A module destroys its table before the cookie is written, and does its other work behind it.
+    pub fn apply(&mut self, plan: &SchemaPlan) -> Result<(), SchemaError> {
         for change in &plan.databases {
+            let call = change.module_call.as_ref();
+            let (first, last) = match call {
+                Some(ModuleCall::Destroy { .. }) => (call, None),
+                _ => (None, call),
+            };
+            if let Some(call) = first {
+                self.change_shadow_tables(change.database, call)?;
+            }
             let schema = self.changed(change)?;
             self.catalog.replace(change.database, Arc::new(schema));
-            if let Some(ModuleCall::Create { table }) = &change.module_call {
-                self.add_shadow_tables(change.database, table)?;
+            if let Some(call) = last {
+                self.change_shadow_tables(change.database, call)?;
             }
         }
         Ok(())
@@ -272,9 +286,17 @@ impl TestConnection {
         let Some(schema) = self.catalog.schema(change.database) else {
             panic!("no database: {:?}", change.database);
         };
-        assert!(change.changed_rows.is_empty() && change.removed_rows.is_empty(), "no CREATE: {:?}", change);
         let mut rows = schema.rows().to_vec();
         let last_page = rows.iter().filter_map(|row| row.root).max().unwrap_or(0).max(1);
+        rows.retain(|row| !change.removed_rows.contains(&row.rowid));
+        for changed in &change.changed_rows {
+            let Some(row) = rows.iter_mut().find(|row| row.rowid == changed.rowid) else {
+                panic!("no such row: {:?}", changed);
+            };
+            row.name = changed.name.clone();
+            row.table_name = changed.table_name.clone();
+            row.sql = changed.sql.clone();
+        }
         for row in &change.added_rows {
             let tree = row.root.map(|root| {
                 let place = change.new_trees.iter().position(|tree| tree.id == root);
@@ -299,17 +321,38 @@ impl TestConnection {
         DatabaseSchema::from_rows(schema.name().clone(), rows, header, &self.environment())
     }
 
-    /// Makes the tables that `fts5` keeps its index in.
-    fn add_shadow_tables(&mut self, database: DatabaseId, name: &Text) -> Result<(), SchemaError> {
+    /// What `fts5` does with the tables it keeps its index in.
+    fn change_shadow_tables(&mut self, database: DatabaseId, call: &ModuleCall) -> Result<(), SchemaError> {
+        // The module may do so where nobody else may.
         let settings = self.settings;
-        // The module may make them where nobody else may.
         self.settings.is_defensive = false;
         let schema = self.catalog.schema(database).map(|schema| schema.name().to_string()).unwrap_or_default();
-        let made = SHADOW_TABLES.iter().try_for_each(|(suffix, definition)| {
-            self.run(&format!("CREATE TABLE \"{}\".'{}_{}'{}", schema, name, suffix, definition))
+        let shadow = |table: &Text, suffix: &str| {
+            format!("\"{}\".'{}_{}'", schema.replace('"', "\"\""), table.to_string().replace('\'', "''"), suffix)
+        };
+        let done = SHADOW_TABLES.iter().try_for_each(|(suffix, definition)| match call {
+            ModuleCall::Create { table } => {
+                let columns = if *suffix == "content" { self.content_columns(database, table) } else { String::new() };
+                self.run(&format!("CREATE TABLE {}{}{}", shadow(table, suffix), definition, columns))
+            }
+            ModuleCall::Destroy { table } => self.run(&format!("DROP TABLE IF EXISTS {}", shadow(table, suffix))),
+            ModuleCall::Rename { table, new_name } => {
+                let new_name = new_name.to_string().replace('\'', "''");
+                self.run(&format!("ALTER TABLE {} RENAME TO '{}_{}'", shadow(table, suffix), new_name, suffix))
+            }
         });
         self.settings = settings;
-        made
+        done
+    }
+
+    /// The end of the definition of the content of a virtual table: one column for each argument that made it.
+    fn content_columns(&self, database: DatabaseId, name: &Text) -> String {
+        let schema = self.catalog.schema(database);
+        let count = match schema.and_then(|schema| schema.find_relation(name)) {
+            Some(Relation::Virtual(table)) => table.arguments.len(),
+            other => panic!("no virtual table: {:?}", other),
+        };
+        (0..count).map(|place| format!(", c{}", place)).collect::<String>() + ")"
     }
 
     pub fn environment(&self) -> Environment<'_> {
@@ -375,12 +418,16 @@ struct TestModules {
 impl TestModules {
     fn new(functions: &TestFunctions) -> TestModules {
         let declaration = "CREATE TABLE x(key, value, type, atom, id, parent, fullkey, path, json HIDDEN, root HIDDEN)";
-        let table = declared_table(declaration, functions, true);
-        TestModules { json_each: Some(table) }
+        TestModules { json_each: declared_table(declaration, functions, true).ok() }
     }
 }
 
-fn declared_table(declaration: &str, functions: &TestFunctions, is_read_only: bool) -> ModuleTable {
+/// The table a module declares, or what stands against its declaration.
+fn declared_table(
+    declaration: &str,
+    functions: &TestFunctions,
+    is_read_only: bool,
+) -> Result<ModuleTable, SchemaError> {
     let environment = Environment {
         functions,
         collations: &TestCollations,
@@ -388,10 +435,8 @@ fn declared_table(declaration: &str, functions: &TestFunctions, is_read_only: bo
         authorizer: None,
         settings: SchemaSettings::default(),
     };
-    match DeclaredTable::parse(&text(declaration), &environment) {
-        Ok(declared) => ModuleTable { declared, is_read_only, risk: SchemaRisk::Innocuous },
-        Err(error) => panic!("{}: {}", error, declaration),
-    }
+    let declared = DeclaredTable::parse(&text(declaration), &environment)?;
+    Ok(ModuleTable { declared, is_read_only, risk: SchemaRisk::Innocuous })
 }
 
 impl Modules for TestModules {
@@ -403,8 +448,17 @@ impl Modules for TestModules {
             return Err(text(&format!("vtable constructor failed: {}", request.table)));
         }
         let columns: Vec<String> = request.arguments.iter().map(|argument| argument.to_string()).collect();
-        let declaration = format!("CREATE TABLE x({}, \"{}\" HIDDEN, rank HIDDEN)", columns.join(", "), request.table);
-        Ok(Some(declared_table(&declaration, &TestFunctions::new(), false)))
+        for (_, option) in columns.iter().filter_map(|column| column.split_once(' ')) {
+            if !option.eq_ignore_ascii_case("unindexed") {
+                return Err(text(&format!("unrecognized column option: {}", option)));
+            }
+        }
+        let table = request.table.to_string().replace('\'', "''");
+        let declaration = format!("CREATE TABLE x({}, '{}' BLOB HIDDEN, rank HIDDEN)", columns.join(", "), table);
+        match declared_table(&declaration, &TestFunctions::new(), false) {
+            Ok(table) => Ok(Some(table)),
+            Err(error) => Err(text(&error.to_string())),
+        }
     }
 
     fn find_eponymous(&self, name: &Text) -> Option<ModuleTable> {

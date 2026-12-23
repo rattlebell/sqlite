@@ -4,7 +4,7 @@ import { askForValue, expectAnswer } from '../bench.mjs';
 import { encodings } from '../layouts.mjs';
 import { createRandom } from '../random.mjs';
 import { buildRowDamage, formatStoredRow, parseStoredRow, storedRowsQuery } from '../schema/stored-rows.mjs';
-import { askSqlite, expectFewOtherFaults, expectNoFaults } from '../syntax/judging.mjs';
+import { askSqlite, expectFewOtherFaults, expectNoFaults, pickTexts } from '../syntax/judging.mjs';
 import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
 import {
   buildRowsQuestion,
@@ -184,6 +184,9 @@ const findDifference = (subject, answers, encoding) =>
     formatRows(answer, encoding),
   );
 
+  // The module of the test program does not look at the tables behind its own.
+  if (sqliteText.includes('vtable constructor failed: ')) return [];
+
   // TODO(C): only until views are bound.
   if (packageText === 'not written yet' || /\|(?:view|virtual)\|/u.test(sqliteText)) return [];
 
@@ -264,11 +267,6 @@ const judgeSchema = async (session, encoding) =>
 const pickLayout = (random) =>
 {
   return { encoding: random.pickFrom(encodings), isLegacyFormat: random.pickBelow(4) === 0 };
-};
-
-const pickTexts = (judgements, verdict) =>
-{
-  return judgements.filter((judgement) => judgement.verdict === verdict).map((judgement) => judgement.text);
 };
 
 // The judgements of the schemas that writeNext has written to the file, each with the text of what is in it.

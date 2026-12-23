@@ -1,5 +1,5 @@
 import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
-import { decodeStatement } from '../syntax/questions.mjs';
+import { decodeStatement, encodeStatement } from '../syntax/questions.mjs';
 import { decodeText, encodeText, toSqlLiteral, toWordsSql } from '../values.mjs';
 
 // The rows of a schema table and what damages them. A value is a word, as values.mjs has it, whose text is in the
@@ -43,7 +43,7 @@ const pickOwnMutation = (random, row, params) =>
     return row.sql;
   }
 
-  const statement = Buffer.from(decodeText(row.sql, encoding)).toString('latin1');
+  const statement = encodeStatement(decodeText(row.sql, encoding));
   const { tokenLists } = createMutationSource([statement]);
   const mutated = buildMutatedStatement(random, { tokenLists: tokenLists, tokens: source.tokens });
 

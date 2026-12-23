@@ -11,6 +11,11 @@ export const decodeStatement = (statement) =>
   return Buffer.from(statement, 'latin1').toString();
 };
 
+export const encodeStatement = (text) =>
+{
+  return Buffer.from(text).toString('latin1');
+};
+
 export const decodeHex = (hex) =>
 {
   return Buffer.from(hex, 'hex').toString();
@@ -77,6 +82,21 @@ const parseStatementAnswer = (answer) =>
 export const buildStatementQuestion = (statement) =>
 {
   return { command: formatHeredoc([statement]), parseAnswer: parseStatementAnswer };
+};
+
+// The same for a statement that is carried out, which can fail while it runs too.
+export const buildRunQuestion = (statement) =>
+{
+  return {
+    command: formatHeredoc([statement]),
+    parseAnswer: (answer) =>
+    {
+      const pattern = /^(?:Parse e|Runtime e|E)rror near line \d+ of <heredoc>: (?<error>[^]*)\n$/mu;
+      const shown = pattern.exec(answer)?.groups.error;
+
+      return shown === undefined ? { isTaken: true } : parseShownError(shown);
+    },
+  };
 };
 
 // The rows of a query on one line, each of which stands on a line too, or why it has none.
