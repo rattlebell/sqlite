@@ -86,10 +86,13 @@ Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `Functi
 - **The bare columns** of a query with `min` or `max` are those of the last row whose step answered `RowUse::Kept`.
 - **A frame that moves.** An aggregate gives rows back by `invert`. Where `moving` holds another function, as for `min`
   and `max`, that one follows a frame that gives rows back, and `function` stays for a group, for a frame that only
-  grows, and for one with EXCLUDE, whose rows are gathered anew for each row.
+  grows, and for one with EXCLUDE, whose rows are gathered anew for each row. So a definition with `moving` needs a
+  `function` that is an `AccumulatorFunction::Window` of the same name; `FunctionDefinition::new` refuses any other.
 - **A sum over a frame** has the last bits of SQLite only if the rows leave and enter in its order: with a frame of
   ROWS each row leaves right after the last value that counts it, before the next one enters.
-- **Subtypes.** `subtype` alone reads one. Aggregates and window functions drop them, as in SQLite.
+- **Subtypes.** `subtype` alone reads one. `min` and `max` of a group keep that of the value they give, and every other
+  aggregate and window function drops it, as in SQLite. In a window no argument has one: SQLite keeps the rows of a
+  partition in a table, which holds none.
 
 ## The values
 
@@ -102,8 +105,10 @@ below and these cases:
   `sqlite_compileoption_used` and `sqlite_compileoption_get` the options the settings name.
 - **`concat` and `concat_ws` with a blob in UTF-16** give the whole blob as a text. SQLite copies as many bytes of its
   UTF-8 as the blob had before, so it cuts the text or reads past its end.
-- **`median` and the percentiles** sort -0.0 before 0.0. SQLite leaves the order of the two to its quicksort, so the
-  sign of a zero can differ.
+- **`median` and the percentiles** leave rows that never fall in the order they come in, as SQLite does. The two zeros
+  are equal, so over 0.0, -0.0 `percentile_disc(x, 0)` is 0.0. Other rows they sort, with -0.0 before 0.0. SQLite
+  leaves the order of the two to its quicksort, and over a frame that moves to its binary search, so there the sign of a
+  zero can differ.
 - **`format` near the length limit.** SQLite holds the size of its allocation against the limit, not the length of the
   text, so a call can fail although its text would be a few bytes shorter. This package follows a connection with the
   lookaside memory it has by default. Another build of SQLite can answer otherwise within a few bytes of the limit.

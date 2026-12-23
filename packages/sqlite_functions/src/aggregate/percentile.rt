@@ -2,14 +2,10 @@
 
 use std::cell::RefCell;
 
-use rattlebell__sqlite_format::ValueRef;
-use rattlebell__sqlite_vm::{
-    whole_number_of, Accumulator, FunctionCall, FunctionContext, FunctionError, RowUse, SubtypedValue, ValueType,
-    WindowAccumulator,
-};
+use rattlebell__sqlite_vm::{FunctionCall, FunctionContext, FunctionError, RowUse, SubtypedValue, ValueType};
 
 use super::{aggregate, out_of_memory};
-use crate::call::{argument, real_argument, real_or_null};
+use crate::call::{argument, real_argument, real_operand, real_or_null, Gathering};
 use crate::definition::{FunctionDefinition, FunctionProperties, Trust};
 
 /// `median`, `percentile`, `percentile_cont`, and `percentile_disc`. SQLite does not mark them as innocuous.
@@ -21,7 +17,7 @@ pub(crate) fn definitions(memory_limit: usize) -> Vec<FunctionDefinition> {
         (2, PercentileKind { name: "percentile_disc", whole: 1.0, is_discrete: true }),
     ];
     let define = |(argument_count, kind): (u16, PercentileKind)| {
-        aggregate(kind.name, argument_count, move || Box::new(Percentile::new(kind, memory_limit)))
+        aggregate(kind.name, argument_count, move || Percentile::new(kind, memory_limit))
             .with_properties(FunctionProperties { trust: Trust::Unmarked, ..FunctionProperties::BUILT_IN })
     };
     kinds.into_iter().map(define).collect()
@@ -44,14 +40,13 @@ impl PercentileKind {
         if call.arguments.len() == 1 {
             return Ok(0.5);
         }
-        let fraction = real_argument(call, 1) / self.whole;
-        match whole_number_of(argument(call, 1), call.context.encoding) {
-            ValueRef::Integer(_) | ValueRef::Real(_) if (0.0..=1.0).contains(&fraction) => Ok(fraction),
-            _ => Err(FunctionError::failed(format!(
+        let fraction = real_operand(call, 1).map(|part| part / self.whole);
+        fraction.filter(|fraction| (0.0..=1.0).contains(fraction)).ok_or_else(|| {
+            FunctionError::failed(format!(
                 "the fraction argument to {}() is not between 0.0 and {:.1}",
                 self.name, self.whole
-            ))),
-        }
+            ))
+        })
     }
 }
 
@@ -76,69 +71,71 @@ impl Percentile {
     /// The value at the fraction, between two of them where it falls there, as `percentCompute` in `func.c`.
     fn value_at_fraction(&self) -> Option<f64> {
         let mut numbers = self.numbers.borrow_mut();
-        let last = numbers.numbers.len().checked_sub(1)?;
+        let last = numbers.values.len().checked_sub(1)?;
         numbers.sort();
-        let numbers = &numbers.numbers;
+        let values = &numbers.values;
         let position = self.fraction? * last as f64;
         let below = (position as usize).min(last);
         if self.kind.is_discrete || position == below as f64 || below == last {
-            return Some(numbers[below]);
+            return Some(values[below]);
         }
         let part = position - below as f64;
-        Some((1.0 - part) * numbers[below] + part * numbers[below + 1])
+        Some((1.0 - part) * values[below] + part * values[below + 1])
     }
 }
 
-/// The numbers of the rows. They come in as they are until a value is asked for or a row goes, and stay in their order
-/// from then on, so that a frame which moves does not sort them each time.
+/// The numbers of the rows. They come in as they are until a value is asked for or a row goes, and are kept sorted from
+/// then on, so that a frame which moves does not sort them each time.
 #[derive(Default)]
 struct Numbers {
-    numbers: Vec<f64>,
+    values: Vec<f64>,
     order: NumbersOrder,
 }
 
+/// How `Numbers::values` stand, as `bSorted` and `bKeepSorted` in `func.c` tell it.
 #[derive(Clone, Copy, PartialEq, Default)]
 enum NumbersOrder {
-    /// Each came in behind a smaller or an equal one.
+    /// As they came in, each behind a smaller or an equal one, so there is nothing to sort. This shows in the two
+    /// zeros, which are equal: the one that came in first stays first here, while a sort puts -0.0 before 0.0.
     #[default]
-    AsTheyCame,
-    /// They stand as they came in.
-    Mixed,
-    /// They are sorted, and a new one goes to its place.
-    Kept,
+    AscendingSoFar,
+    /// As they came in, one of them behind a larger one.
+    Unsorted,
+    /// Sorted, and a new one goes to its place.
+    Sorted,
 }
 
 impl Numbers {
     fn insert(&mut self, number: f64) {
-        let is_behind_all = self.numbers.last().is_none_or(|last| number >= *last);
-        if self.order == NumbersOrder::Mixed || is_behind_all {
-            self.numbers.push(number);
-        } else if self.order == NumbersOrder::Kept {
-            let place = self.numbers.partition_point(|other| *other < number);
-            self.numbers.insert(place, number);
+        let is_behind_all = self.values.last().is_none_or(|last| number >= *last);
+        if self.order == NumbersOrder::Unsorted || is_behind_all {
+            self.values.push(number);
+        } else if self.order == NumbersOrder::Sorted {
+            let place = self.values.partition_point(|other| *other < number);
+            self.values.insert(place, number);
         } else {
-            self.numbers.push(number);
-            self.order = NumbersOrder::Mixed;
+            self.values.push(number);
+            self.order = NumbersOrder::Unsorted;
         }
     }
 
     fn remove(&mut self, number: f64) {
         self.sort();
-        let place = self.numbers.partition_point(|other| *other < number);
-        if self.numbers.get(place) == Some(&number) {
-            self.numbers.remove(place);
+        let place = self.values.partition_point(|other| *other < number);
+        if self.values.get(place) == Some(&number) {
+            self.values.remove(place);
         }
     }
 
     fn sort(&mut self) {
-        if self.order == NumbersOrder::Mixed {
-            self.numbers.sort_unstable_by(f64::total_cmp);
+        if self.order == NumbersOrder::Unsorted {
+            self.values.sort_unstable_by(f64::total_cmp);
         }
-        self.order = NumbersOrder::Kept;
+        self.order = NumbersOrder::Sorted;
     }
 }
 
-impl Accumulator for Percentile {
+impl Gathering for Percentile {
     /// As `percentStep` in `func.c`.
     fn step(&mut self, call: &FunctionCall<'_>) -> Result<RowUse, FunctionError> {
         let fraction = self.kind.fraction_of(call)?;
@@ -155,20 +152,14 @@ impl Accumulator for Percentile {
             return Err(self.failed("Inf input to ", ""));
         }
         let numbers = self.numbers.get_mut();
-        let has_room = (numbers.numbers.len() + 1) * size_of::<f64>() <= self.memory_limit;
-        if !has_room || numbers.numbers.try_reserve(1).is_err() {
+        let has_room = (numbers.values.len() + 1) * size_of::<f64>() <= self.memory_limit;
+        if !has_room || numbers.values.try_reserve(1).is_err() {
             return Err(out_of_memory());
         }
         numbers.insert(number);
         Ok(RowUse::Kept)
     }
 
-    fn finish(self: Box<Self>, context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError> {
-        self.value(context)
-    }
-}
-
-impl WindowAccumulator for Percentile {
     fn invert(&mut self, call: &FunctionCall<'_>) -> Result<(), FunctionError> {
         if matches!(ValueType::of(argument(call, 0)), ValueType::Integer | ValueType::Real) {
             self.numbers.get_mut().remove(real_argument(call, 0));
