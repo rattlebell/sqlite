@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__sqlite_syntax` in each release, the newe
 
 ### Features
 
-- add the package rattlebell__sqlite_syntax (#8)
+- add the package rattlebell__sqlite_syntax (#12)
