@@ -1,12 +1,16 @@
 #![dialect(Rust)]
 
-use std::cmp::Ordering;
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::mem;
 use std::ops::Range;
 
-use rattlebell__sqlite_format::{KeyOrder, KeyProbe, RecordError, RecordReader, ValueRef, Varint};
+use rattlebell__sqlite_format::{KeyOrder, RecordError, Varint};
 use rattlebell__sqlite_vfs::{OpenFile, SharedVfs, VfsError};
+
+use crate::core::sorted_runs::{
+    check_record, compare_with_key, end_of, read_key, sorted_places, start_of_pass, Run, MAX_MERGE_COUNT,
+};
 
 /// How a sorter works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -51,9 +55,6 @@ impl From<VfsError> for SorterError {
     }
 }
 
-/// The most runs that merge at once, `SORTER_MAX_MERGE_COUNT` in `vdbesort.c`.
-const MAX_MERGE_COUNT: usize = 16;
-
 /// The memory limit is shared between the readers of a merge and its writer.
 const BUFFER_COUNT: usize = MAX_MERGE_COUNT + 1;
 
@@ -78,7 +79,7 @@ pub struct Sorter {
     records: Vec<Vec<u8>>,
     /// What `records` counts against the memory limit.
     memory_used: usize,
-    /// The temporary file, from the first spill on.
+    /// The temporary file, from the first spill on until the merge takes it.
     spill: Option<Spill>,
     state: State,
 }
@@ -89,7 +90,7 @@ enum State {
     /// It gives the records from memory: their places in `records` in order, and which of these it stands on.
     InMemory { places: Vec<usize>, position: usize },
     /// It gives the records from the runs of the spill.
-    Merging(Merge),
+    Merging { spill: Spill, merge: Merge },
     Failed(SorterError),
 }
 
@@ -137,14 +138,14 @@ impl Sorter {
 
     /// Goes to the next record and answers whether there is one. Before `sort` there is none.
     pub fn next(&mut self) -> Result<bool, SorterError> {
-        self.refuse_after_failure()?;
-        let advanced = match (&mut self.state, &mut self.spill) {
-            (State::InMemory { places, position }, _) => {
+        let advanced = match &mut self.state {
+            State::Filling => return Ok(false),
+            State::InMemory { places, position } => {
                 *position = places.len().min(*position + 1);
                 Ok(())
             }
-            (State::Merging(merge), Some(spill)) => merge.advance(&mut spill.file, &self.order),
-            _ => Ok(()),
+            State::Merging { spill, merge } => merge.advance(&mut spill.file, &self.order),
+            State::Failed(error) => return Err(*error),
         };
         self.keep_failure(advanced)?;
         Ok(self.record().is_some())
@@ -154,7 +155,7 @@ impl Sorter {
     pub fn record(&self) -> Option<&[u8]> {
         match &self.state {
             State::InMemory { places, position } => places.get(*position).map(|place| self.records[*place].as_slice()),
-            State::Merging(merge) => merge.record(),
+            State::Merging { merge, .. } => merge.record(),
             State::Filling | State::Failed(_) => None,
         }
     }
@@ -170,7 +171,7 @@ impl Sorter {
     fn refuse_after_failure(&self) -> Result<(), SorterError> {
         match self.state {
             State::Failed(error) => Err(error),
-            State::Filling | State::InMemory { .. } | State::Merging(_) => Ok(()),
+            State::Filling | State::InMemory { .. } | State::Merging { .. } => Ok(()),
         }
     }
 
@@ -189,20 +190,22 @@ impl Sorter {
             *position = 0;
             return Ok(());
         }
-        if self.spill.is_none() {
-            self.state = State::InMemory { places: sorted_places(&self.records, &self.order), position: 0 };
-            return Ok(());
+        if let State::Merging { spill, .. } = mem::replace(&mut self.state, State::Filling) {
+            self.spill = Some(spill);
         }
-        if !self.records.is_empty() {
+        if self.spill.is_some() && !self.records.is_empty() {
             self.spill_records()?;
         }
+        let Some(mut spill) = self.spill.take() else {
+            self.state = State::InMemory { places: sorted_places(&self.records, &self.order), position: 0 };
+            return Ok(());
+        };
         // The buffers of the merge take the place of the records.
         self.records = Vec::new();
         let buffer_size = self.buffer_size();
-        if let Some(spill) = &mut self.spill {
-            spill.reduce_runs(&self.order, buffer_size)?;
-            self.state = State::Merging(Merge::open(&mut spill.file, &spill.runs, &self.order, buffer_size)?);
-        }
+        spill.reduce_runs(&self.order, buffer_size)?;
+        let merge = Merge::open(&mut spill.file, &spill.runs, &self.order, buffer_size)?;
+        self.state = State::Merging { spill, merge };
         Ok(())
     }
 
@@ -213,7 +216,7 @@ impl Sorter {
             Some(spill) => spill,
             None => self.spill.insert(Spill { file: self.vfs.open_temporary()?, runs: Vec::new() }),
         };
-        let mut writer = RunWriter::new(spill.end(), buffer_size);
+        let mut writer = RunWriter::new(end_of(&spill.runs), buffer_size);
         for place in sorted_places(&self.records, &self.order) {
             writer.append(&mut spill.file, &self.records[place])?;
         }
@@ -229,48 +232,6 @@ impl Sorter {
     }
 }
 
-/// Reads all of `record`, so that a damaged one is found here and no comparison meets one. Records from a caller and
-/// from the temporary file go through it alike.
-fn check_record(order: &KeyOrder, record: &[u8]) -> Result<(), RecordError> {
-    let mut value_count = 0;
-    for value in RecordReader::new(record) {
-        value?;
-        value_count += 1;
-    }
-    if value_count < order.column_count() { Err(RecordError::MissingValue) } else { Ok(()) }
-}
-
-/// Puts the values of the key of `record`, which `check_record` took, in place of those in `key`.
-fn read_key<'a>(order: &KeyOrder, record: &'a [u8], key: &mut Vec<ValueRef<'a>>) {
-    key.clear();
-    key.extend(RecordReader::new(record).take(order.column_count()).flatten());
-}
-
-/// How `record`, which `check_record` took, orders against a key of `read_key`.
-fn compare_with_key(order: &KeyOrder, record: &[u8], key: &[ValueRef<'_>]) -> Ordering {
-    let probe = KeyProbe { values: key, on_prefix: Ordering::Equal };
-    order.compare_record(record, &probe).expect("check_record read every value of the record")
-}
-
-/// The places of `records` in the order of their keys, equal ones in the order they stand in.
-fn sorted_places(records: &[Vec<u8>], order: &KeyOrder) -> Vec<usize> {
-    let mut places: Vec<usize> = (0..records.len()).collect();
-    // One buffer for all comparisons, since an allocation for each would cost more than the comparison.
-    let mut key = Vec::with_capacity(order.column_count());
-    places.sort_by(|left, right| {
-        read_key(order, &records[*right], &mut key);
-        compare_with_key(order, &records[*left], &key)
-    });
-    places
-}
-
-/// Where a run lies in the temporary file. It is the records in order, each as a varint of its length and its bytes.
-#[derive(Clone, Copy)]
-struct Run {
-    start: u64,
-    end: u64,
-}
-
 /// The temporary file with its runs, which lie one behind the other from the oldest to the newest.
 struct Spill {
     file: OpenFile,
@@ -278,18 +239,9 @@ struct Spill {
 }
 
 impl Spill {
-    /// The end of the last run.
-    fn end(&self) -> u64 {
-        self.runs.last().map_or(0, |run| run.end)
-    }
-
     /// Merges neighbours, in as many passes as it takes, until one merge can read all runs.
     fn reduce_runs(&mut self, order: &KeyOrder, buffer_size: usize) -> Result<(), SorterError> {
-        while self.runs.len() > MAX_MERGE_COUNT {
-            let start = self.runs.first().map_or(0, |run| run.start);
-            // A pass writes no more bytes than it reads, so where the space of the passes before holds them all, it
-            // takes that, and the file stays below about twice the size of its records.
-            let mut end = if start >= self.end() - start { 0 } else { self.end() };
+        while let Some(mut end) = start_of_pass(&self.runs) {
             let mut merged_runs = Vec::with_capacity(self.runs.len().div_ceil(MAX_MERGE_COUNT));
             for runs in self.runs.chunks(MAX_MERGE_COUNT) {
                 let mut merge = Merge::open(&mut self.file, runs, order, buffer_size)?;
