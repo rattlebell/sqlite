@@ -1,16 +1,151 @@
 #![dialect(Rust)]
 
-use rattlebell__sqlite_syntax::{CreateTrigger, Text};
+use rattlebell__sqlite_syntax::{CreateTrigger, ObjectKind, Text};
+use rattlebell__sqlite_vm::DatabaseId;
 
+use crate::bind::{Permission, SchemaRowAccess};
 use crate::binder::Binder;
-use crate::error::{SchemaError, SchemaErrorKind};
-use crate::plan::SchemaPlan;
+use crate::change::create_table::{new_definition, statement_text, written_name};
+use crate::define::{changed_table, check_trigger_target, define_trigger};
+use crate::definition::names::known_text;
+use crate::definition::table::RelationKind;
+use crate::environment::Action;
+use crate::error::change::ChangeFault;
+use crate::error::definition::DefinitionFault;
+use crate::error::name::{NameFault, ObjectWord};
+use crate::error::SchemaError;
+use crate::plan::{AddedRow, SchemaPlan};
+use crate::protection::{check_new_name, is_kept_shadow};
 
-/// `CREATE TRIGGER`. `schema_text` is what the schema table holds of it.
+/// The table or the view of a new trigger.
+struct Target<'a> {
+    /// The database it stands in.
+    database: DatabaseId,
+    name: &'a Text,
+    kind: RelationKind,
+}
+
+/// `CREATE TRIGGER`. `schema_text` is what the schema table holds of it. SQLite looks at what the steps name once something
+/// sets the trigger off. `sqlite3BeginTrigger` and `sqlite3FinishTrigger` in `trigger.c`.
 pub(crate) fn plan_create_trigger<'a>(
-    _binder: &mut Binder<'a>,
-    _create: &'a CreateTrigger,
-    _schema_text: &'a Text,
+    binder: &mut Binder<'a>,
+    create: &'a CreateTrigger,
+    schema_text: &'a Text,
 ) -> Result<SchemaPlan, SchemaError> {
-    Err(SchemaErrorKind::Unfinished.into())
+    let catalog = binder.catalog;
+    let environment = binder.environment;
+    let database = find_home(binder, create)?;
+    let target = find_target(binder, create, database)?;
+
+    let statement = statement_text(binder);
+    let context = new_definition(binder, database, &statement);
+    let is_kept = is_kept_shadow(catalog, &environment, target.database, target.name);
+    // What stands against the table goes before what stands against the name, but for these two faults of the table alone.
+    let checked = check_trigger_target(create, target.kind, is_kept, &context);
+    if let Err(fault @ (DefinitionFault::TriggerOnVirtualTable | DefinitionFault::TriggerOnShadowTable)) = checked {
+        return Err(fault.into());
+    }
+    let name = create.name.name.text();
+    check_new_name(catalog, &environment, database, name)?;
+    let schema = catalog.schema(database);
+    if schema.is_some_and(|schema| schema.find_trigger(name).is_some()) {
+        if create.if_not_exists {
+            binder.mark_read(database);
+            return Ok(SchemaPlan::default());
+        }
+        let fault = DefinitionFault::AlreadyExists {
+            object: ObjectKind::Trigger,
+            name: written_name(binder, &create.name),
+        };
+        return Err(binder.error_at(fault, create.name.name.span()));
+    }
+    checked?;
+
+    // The trigger is asked for in the database of its table, but where TEMP stands before it.
+    let asked = if create.is_temporary { DatabaseId::TEMPORARY } else { target.database };
+    let access =
+        Action::CreateTrigger { trigger: name, table: target.name, is_temporary: asked == DatabaseId::TEMPORARY };
+    if binder.authorize(access, Some(asked))? == Permission::Ignored
+        || binder.authorize_schema_rows(target.database, &[SchemaRowAccess::Insert])? == Permission::Ignored
+    {
+        return Ok(SchemaPlan::default());
+    }
+    let trigger = define_trigger(create, &context)?;
+    check_changed_tables(binder, create, database)?;
+    if binder.authorize_schema_rows(database, &[SchemaRowAccess::Insert])? == Permission::Ignored {
+        return Ok(SchemaPlan::default());
+    }
+    binder.mark_write(database);
+    let mut plan = SchemaPlan::default();
+    plan.change_of(catalog, database).added_rows.push(AddedRow {
+        kind: known_text("trigger"),
+        name: trigger.name,
+        table_name: trigger.table.name,
+        root: None,
+        sql: Some(schema_text.clone()),
+    });
+    Ok(plan)
+}
+
+/// The database of the trigger: the temporary one behind TEMP and for a table of it, or else the one before its name.
+fn find_home(binder: &mut Binder<'_>, create: &CreateTrigger) -> Result<DatabaseId, SchemaError> {
+    if create.is_temporary {
+        return Ok(DatabaseId::TEMPORARY);
+    }
+    if let Some(schema) = &create.name.schema {
+        return Ok(binder.named_database(schema)?.0);
+    }
+    let schema = create.table.schema.as_ref().map(|schema| schema.text());
+    let first = binder.catalog.find_relation(schema, create.table.name.text()).map(|(database, _)| database);
+    Ok(first.filter(|database| *database == DatabaseId::TEMPORARY).unwrap_or(DatabaseId::MAIN))
+}
+
+/// What the trigger is of. Only one of the temporary database can be of a table in another one.
+fn find_target<'a>(
+    binder: &Binder<'a>,
+    create: &'a CreateTrigger,
+    database: DatabaseId,
+) -> Result<Target<'a>, SchemaError> {
+    let catalog = binder.catalog;
+    let named = create.table.schema.as_ref().map(|schema| schema.text());
+    let own_schema =
+        catalog.schema(database).map(|schema| schema.name()).filter(|_| database != DatabaseId::TEMPORARY);
+    if let Some(foreign) = named.filter(|named| own_schema.is_some_and(|own| !own.eq_ignore_case(named))) {
+        let fault = NameFault::ForeignDatabase {
+            object: ObjectWord::Trigger,
+            name: written_name(binder, &create.name),
+            database: foreign.clone(),
+        };
+        return Err(binder.error_at(fault, create.name.name.span()));
+    }
+    let schema = own_schema.or(named);
+    let name = create.table.name.text();
+    if let Some((database, relation)) = catalog.find_relation(schema, name) {
+        return Ok(Target { database, name: relation.name(), kind: relation.kind() });
+    }
+    if binder.environment.modules.find_eponymous(name).is_some() {
+        return Ok(Target { database: DatabaseId::MAIN, name, kind: RelationKind::Virtual });
+    }
+    Err(NameFault::NoSuchTable { database: schema.cloned(), table: name.clone() }.into())
+}
+
+/// Refuses a step that changes a table which a module keeps for itself. The steps of a temporary trigger reach every
+/// database, whichever they name.
+fn check_changed_tables(
+    binder: &Binder<'_>,
+    create: &CreateTrigger,
+    database: DatabaseId,
+) -> Result<(), ChangeFault> {
+    let is_reached = |other: DatabaseId| database == DatabaseId::TEMPORARY || other == database;
+    for step in &create.steps {
+        let Some(table) = changed_table(step).map(|table| table.name.text()) else {
+            continue;
+        };
+        let mut reached = binder.catalog.databases().map(|(other, _)| other).filter(|other| is_reached(*other));
+        if reached.any(|other| is_kept_shadow(binder.catalog, &binder.environment, other, table)) {
+            let trigger = create.name.name.text().clone();
+            return Err(ChangeFault::TriggerWritesShadowTable { trigger, table: table.clone() });
+        }
+    }
+    Ok(())
 }
