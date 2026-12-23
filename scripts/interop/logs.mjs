@@ -1,7 +1,27 @@
 import assert from 'node:assert/strict';
+import { stat } from 'node:fs/promises';
 
 import { expectAnswer, loadFilePages, loadPagerPages } from './bench.mjs';
-import { createNotes, OLD_TEXT, replaceTextOnPages } from './notes.mjs';
+import { createNotes, OLD_TEXT, replaceTextBySql, replaceTextOnPages } from './notes.mjs';
+
+export const LOG_HEADER_LENGTH = 32;
+export const FRAME_HEADER_LENGTH = 24;
+
+export const COPY_NAME = 'copy.db';
+
+// files are the paths of the database the log is of.
+export const loadLogSize = async (files) =>
+{
+  return (await stat(files.walPath)).size;
+};
+
+// A sqlite3 on a copy of the database and its log, so that the files of the bench stay as they are.
+export const startSqliteOnCopy = async (bench) =>
+{
+  const copy = await bench.copyDatabase(COPY_NAME);
+
+  return { copy: copy, sqlite: bench.startSqlite(COPY_NAME) };
+};
 
 // The notes in WAL mode, each page in the file, and no log beside it.
 export const createWalNotes = async (bench, pageSize) =>
@@ -23,6 +43,15 @@ export const expectWholeFile = async (files, sqlite, pageSize) =>
   await expectAnswer(sqlite, 'PRAGMA page_count;', `${statedPageCount}`);
 
   return pages;
+};
+
+// A transaction of its own, which writes page 1 alone.
+export const commitHeaderField = async (pager, field, value) =>
+{
+  await expectAnswer(pager, 'begin reserved', 'ok');
+  await expectAnswer(pager, `set ${field} ${value}`, 'ok');
+  await expectAnswer(pager, 'commit', 'ok');
+  await expectAnswer(pager, 'end', 'ok');
 };
 
 // A writer changes the notes of a database in WAL mode, through the pager or through sqlite3, and checkpoints only when
@@ -60,13 +89,7 @@ export const createPagerWriter = async (bench, cacheLimit) =>
       text = textBefore;
     },
 
-    // A transaction of its own, which writes page 1 alone.
-    setVersionAlone: async (version) =>
-    {
-      await writer.begin();
-      await expectAnswer(pager, `set user_version ${version}`, 'ok');
-      await writer.commit();
-    },
+    setVersionAlone: (version) => commitHeaderField(pager, 'user_version', version),
 
     checkpoint: async () =>
     {
@@ -81,7 +104,7 @@ export const createSqliteWriter = async (bench, cacheLimit) =>
 {
   const sqlite = bench.startSqlite();
   await expectAnswer(sqlite, `PRAGMA cache_size = ${cacheLimit}; PRAGMA wal_autocheckpoint = 0;`, '0');
-  const replace = (newText) => expectAnswer(sqlite, `UPDATE note SET body = '${newText}' || substr(body, 5);`, '');
+  const replace = (newText) => replaceTextBySql(sqlite, newText);
 
   return {
     program: sqlite,

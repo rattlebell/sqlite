@@ -1,9 +1,21 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 
-import { expectAnswer, expectPagerPages, expectText, loadFile } from '../bench.mjs';
-import { commitText, createPagerWriter, createSqliteWriter, createWalNotes, expectWholeFile } from '../logs.mjs';
+import { expectAnswer, expectPagesInTransaction, expectText, loadFile, NO_FILE } from '../bench.mjs';
+import {
+  commitHeaderField,
+  commitText,
+  COPY_NAME,
+  createPagerWriter,
+  createSqliteWriter,
+  createWalNotes,
+  expectWholeFile,
+  FRAME_HEADER_LENGTH,
+  loadLogSize,
+  LOG_HEADER_LENGTH,
+  startSqliteOnCopy,
+} from '../logs.mjs';
 import { expectNotes, OLD_TEXT } from '../notes.mjs';
 
 const LARGE_CACHE = 500;
@@ -11,15 +23,7 @@ const LARGE_CACHE = 500;
 // Small enough that a transaction writes pages into the log before its commit.
 const SMALL_CACHE = 3;
 
-const LOG_HEADER_LENGTH = 32;
-const FRAME_HEADER_LENGTH = 24;
-
 const pageSizes = [512, 4096, 65536];
-
-const loadLogSize = async (bench) =>
-{
-  return (await stat(bench.walPath)).size;
-};
 
 // A log a writer leaves behind when it is killed: leave does the work up to there, and text and version, the
 // user_version, are what the last commit in it left.
@@ -147,22 +151,14 @@ const expectContent = async (sqlite, { text, version, applicationId }) =>
 };
 
 // What sqlite3 makes of a copy of the database and its log.
-const loadPagesBySqlite = async (bench, copyName, pageSize, content) =>
+const loadPagesBySqlite = async (bench, pageSize, content) =>
 {
-  const copy = await bench.copyDatabase(copyName);
-  const sqlite = bench.startSqlite(copyName);
+  const { copy, sqlite } = await startSqliteOnCopy(bench);
   await expectContent(sqlite, content);
   const pages = await expectWholeFile(copy, sqlite, pageSize);
   await sqlite.kill();
 
   return pages;
-};
-
-const expectPagesInTransaction = async (pager, pages) =>
-{
-  await expectAnswer(pager, 'begin read', 'ok');
-  await expectPagerPages(pager, pages);
-  await expectAnswer(pager, 'end', 'ok');
 };
 
 const APPLICATION_ID = 5;
@@ -172,9 +168,7 @@ const checkPagerGoesOn = async (bench, pageSize, content, expectedPages) =>
 {
   const pager = await bench.startPager();
   await expectPagesInTransaction(pager, expectedPages);
-  await expectAnswer(pager, 'begin reserved', 'ok');
-  await expectAnswer(pager, `set application_id ${APPLICATION_ID}`, 'ok');
-  await expectAnswer(pager, 'commit', 'ok');
+  await commitHeaderField(pager, 'application_id', APPLICATION_ID);
   await pager.kill();
 
   const sqlite = bench.startSqlite();
@@ -204,10 +198,10 @@ const checkPagerReads = async (bench, log, pageSize) =>
   await writer.program.kill();
 
   const content = { text: log.text, version: log.version, applicationId: 0 };
-  const pages = await loadPagesBySqlite(bench, 'copy.db', pageSize, content);
+  const pages = await loadPagesBySqlite(bench, pageSize, content);
   // sqlite3 has to read the log again over this index, which knows nothing of what the pager adds.
   const staleIndex = await loadFile(bench.shmPath);
-  assert.notEqual(staleIndex, 'no such file');
+  assert.notEqual(staleIndex, NO_FILE);
   const reader = await bench.startPager();
   await expectPagesInTransaction(reader, pages);
   await reader.kill();
@@ -262,8 +256,8 @@ const checkTornLog = async (bench, createWriter, tornLog) =>
 
   // sqlite3 comes first on the copy, and the pager on the database itself.
   const content = { text: tornLog.text, version: 0, applicationId: 0 };
-  const pages = await loadPagesBySqlite(bench, 'copy.db', TORN_PAGE_SIZE, content);
-  await expectPagesInTransaction(await bench.startPager({ databaseName: 'copy.db' }), pages);
+  const pages = await loadPagesBySqlite(bench, TORN_PAGE_SIZE, content);
+  await expectPagesInTransaction(await bench.startPager({ databaseName: COPY_NAME }), pages);
   await checkPagerGoesOn(bench, TORN_PAGE_SIZE, content, pages);
 };
 
