@@ -1,0 +1,433 @@
+//! A file system that stops at a chosen step and then shows what a crash at that moment leaves on the device.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use rattlebell__sqlite_vfs::{
+    ByteRange, LockKind, MemoryVfs, OpenFile, OpenMode, SyncMode, Vfs, VfsError, VfsErrorKind, VfsFile, VfsOperation,
+};
+
+use crate::files::plant_file;
+
+/// What a device writes whole or not at all.
+const SECTOR: usize = 512;
+
+/// What ends the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Crash {
+    /// The program stops. The system still holds every write and brings all of them to the device in their order.
+    Program,
+    /// The power goes, and the device got the writes of each file in their order: all up to some moment, and of the
+    /// next one any of its sectors. The entries of the folders also hold up to some moment.
+    OrderedPowerLoss,
+    /// The power goes, and the device got the sectors in any order: each sector, each size, and each entry of a folder
+    /// is as it was at a moment of its own since its last sync.
+    PowerLoss,
+}
+
+/// A change of a file.
+#[derive(Clone)]
+enum Change {
+    Write { offset: usize, bytes: Vec<u8> },
+    Resize { size: usize },
+}
+
+/// A file on the device and what the system still has to write to it.
+#[derive(Default)]
+struct StoredFile {
+    synced: Vec<u8>,
+    unsynced: Vec<Change>,
+}
+
+#[derive(Default)]
+struct Device {
+    steps: usize,
+    stop: Option<usize>,
+    /// Every file there ever was. A folder names them by their index, so one that is deleted can come back.
+    files: Vec<StoredFile>,
+    synced_entries: BTreeMap<String, usize>,
+    unsynced_entries: Vec<(String, Option<usize>)>,
+}
+
+/// A `MemoryVfs` that knows what of it is durable. It counts the steps that change something: a write, a change of a
+/// size, a creation, a deletion, a sync of a file, and a sync of a folder. At the step `stop_at` names the power goes:
+/// that call does nothing, and it and every later one is an `Err`. `after_crash` is the file system that comes up then.
+///
+/// Its device keeps what a sync that answered `Ok` covers: `VfsFile::sync` the content and the size of the file, but
+/// not its entry in the folder, and `Vfs::sync_directory` the entries of that folder. So `Synchronous::Full` and
+/// `Extra` have to keep a database whole against every `Crash`, `Normal` against one that keeps the order in each
+/// file, and `Off` against `Crash::Program` alone. A sector that is lost behind the old end of a file reads as zeros or
+/// as garbage.
+///
+/// It does not model a device that lies about a sync, damages a sector it did not write, or tears a sector, nor a
+/// program that is killed in the middle of one write.
+#[derive(Clone)]
+pub struct CrashVfs {
+    files: MemoryVfs,
+    device: Arc<Mutex<Device>>,
+}
+
+struct CrashFile {
+    file: OpenFile,
+    index: usize,
+    device: Arc<Mutex<Device>>,
+}
+
+/// A number below `limit` out of the random bytes of `source`, so that a seed repeats it.
+fn below(source: &MemoryVfs, limit: usize) -> usize {
+    let mut bytes = [0; 8];
+    source.fill_random(&mut bytes).unwrap();
+    (u64::from_le_bytes(bytes) % limit as u64) as usize
+}
+
+/// How many of `count` changes of one place arrived: all of them for `luck` in 4 places, else fewer.
+fn draw_arrived(source: &MemoryVfs, luck: usize, count: usize) -> usize {
+    if below(source, 4) < luck { count } else { below(source, count) }
+}
+
+/// How lucky a whole file or folder is, from losing every change to losing none.
+fn draw_luck(source: &MemoryVfs) -> usize {
+    below(source, 5)
+}
+
+impl Change {
+    fn apply(&self, content: &mut Vec<u8>) {
+        match self {
+            Change::Write { offset, bytes } => {
+                let end = offset + bytes.len();
+                if end > content.len() {
+                    content.resize(end, 0);
+                }
+                content[*offset..end].copy_from_slice(bytes);
+            }
+            Change::Resize { size } => content.resize(*size, 0),
+        }
+    }
+
+    /// The sectors that differ after it in a file of `size` bytes. A file that shrinks changes its size alone.
+    fn sectors(&self, size: usize) -> std::ops::Range<usize> {
+        let (start, end) = match self {
+            Change::Write { offset, bytes } => ((*offset).min(size), offset + bytes.len()),
+            Change::Resize { size: new_size } => (size, *new_size),
+        };
+        start / SECTOR..end.div_ceil(SECTOR)
+    }
+}
+
+/// `content` after a power loss in which the sectors of `changes` arrive in any order.
+fn scatter(content: &[u8], changes: &[Change], source: &MemoryVfs) -> Vec<u8> {
+    if changes.is_empty() {
+        return content.to_vec();
+    }
+    let mut newest = content.to_vec();
+    let mut sizes = vec![content.len()];
+    let mut versions: BTreeMap<usize, Vec<Vec<u8>>> = BTreeMap::new();
+    for change in changes {
+        let sectors = change.sectors(newest.len());
+        change.apply(&mut newest);
+        sizes.push(newest.len());
+        for sector in sectors {
+            let start = sector * SECTOR;
+            let bytes = newest[start..newest.len().min(start + SECTOR)].to_vec();
+            versions.entry(sector).or_default().push(bytes);
+        }
+    }
+
+    let luck = draw_luck(source);
+    let mut arrived = content.to_vec();
+    let longest = sizes.iter().copied().max().unwrap_or(0);
+    arrived.resize(longest, 0);
+    if below(source, 2) == 0 {
+        source.fill_random(&mut arrived[content.len()..]).unwrap();
+    }
+    for (sector, versions) in versions {
+        let count = draw_arrived(source, luck, versions.len());
+        if count > 0 {
+            let bytes = &versions[count - 1];
+            arrived[sector * SECTOR..sector * SECTOR + bytes.len()].copy_from_slice(bytes);
+        }
+    }
+    arrived.truncate(sizes[draw_arrived(source, luck, changes.len())]);
+    arrived
+}
+
+impl StoredFile {
+    fn sync(&mut self) {
+        for change in std::mem::take(&mut self.unsynced) {
+            change.apply(&mut self.synced);
+        }
+    }
+
+    fn after_crash(&self, crash: Crash, source: &MemoryVfs) -> Vec<u8> {
+        let in_order = match crash {
+            Crash::Program => self.unsynced.len(),
+            Crash::OrderedPowerLoss => below(source, self.unsynced.len() + 1),
+            Crash::PowerLoss => return scatter(&self.synced, &self.unsynced, source),
+        };
+        let mut content = self.synced.clone();
+        let (arrived, rest) = self.unsynced.split_at(in_order);
+        for change in arrived {
+            change.apply(&mut content);
+        }
+        scatter(&content, &rest[..rest.len().min(1)], source)
+    }
+}
+
+/// The folder that holds `path`.
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+fn put_entry(entries: &mut BTreeMap<String, usize>, path: &str, index: Option<usize>) {
+    match index {
+        Some(index) => {
+            entries.insert(path.to_string(), index);
+        }
+        None => {
+            entries.remove(path);
+        }
+    }
+}
+
+impl Device {
+    /// Refuses the call once the power is gone, and counts it where it is a step.
+    fn enter(&mut self, operation: VfsOperation, is_step: bool) -> Result<(), VfsError> {
+        if is_step && !self.has_stopped() {
+            self.steps += 1;
+        }
+        if self.has_stopped() {
+            return Err(VfsError { operation, kind: VfsErrorKind::Other, errno: None });
+        }
+        Ok(())
+    }
+
+    fn has_stopped(&self) -> bool {
+        self.stop.is_some_and(|stop| self.steps >= stop)
+    }
+
+    /// The file `path` names for a program that runs.
+    fn find(&self, path: &str) -> Option<usize> {
+        match self.unsynced_entries.iter().rev().find(|(name, _)| name == path) {
+            Some((_, index)) => *index,
+            None => self.synced_entries.get(path).copied(),
+        }
+    }
+
+    /// A new file, which no folder names yet.
+    fn add_file(&mut self, synced: Vec<u8>) -> usize {
+        self.files.push(StoredFile { synced, unsynced: Vec::new() });
+        self.files.len() - 1
+    }
+
+    fn sync_folder(&mut self, folder: &str) {
+        for (path, index) in std::mem::take(&mut self.unsynced_entries) {
+            if folder_of(&path) == folder {
+                put_entry(&mut self.synced_entries, &path, index);
+            } else {
+                self.unsynced_entries.push((path, index));
+            }
+        }
+    }
+
+    fn entries_after_crash(&self, crash: Crash, source: &MemoryVfs) -> BTreeMap<String, usize> {
+        let mut entries = self.synced_entries.clone();
+        let in_order = match crash {
+            Crash::Program => self.unsynced_entries.len(),
+            Crash::OrderedPowerLoss => below(source, self.unsynced_entries.len() + 1),
+            Crash::PowerLoss => 0,
+        };
+        for (path, index) in &self.unsynced_entries[..in_order] {
+            put_entry(&mut entries, path, *index);
+        }
+        if crash != Crash::PowerLoss {
+            return entries;
+        }
+        let mut versions: BTreeMap<&str, Vec<Option<usize>>> = BTreeMap::new();
+        for (path, index) in &self.unsynced_entries {
+            versions.entry(path.as_str()).or_default().push(*index);
+        }
+        let luck = draw_luck(source);
+        for (path, versions) in versions {
+            let count = draw_arrived(source, luck, versions.len());
+            if count > 0 {
+                put_entry(&mut entries, path, versions[count - 1]);
+            }
+        }
+        entries
+    }
+}
+
+impl CrashVfs {
+    /// An empty file system whose random bytes come from `seed`.
+    pub fn new(seed: u64) -> CrashVfs {
+        CrashVfs { files: MemoryVfs::new(seed, 0), device: Arc::default() }
+    }
+
+    /// Counts the steps from 0 again and stops at the step `step`, counted from 1.
+    pub fn stop_at(&self, step: usize) {
+        let mut device = self.device.lock().unwrap();
+        device.steps = 0;
+        device.stop = Some(step);
+    }
+
+    /// The steps since the last `stop_at`, with the one it stopped at.
+    pub fn steps(&self) -> usize {
+        self.device.lock().unwrap().steps
+    }
+
+    pub fn has_stopped(&self) -> bool {
+        self.device.lock().unwrap().has_stopped()
+    }
+
+    /// What a crash now leaves, as a file system of its own in which all of it is durable. `seed` chooses what of the
+    /// unsynced arrived. With `Crash::Program` it is a copy of everything.
+    pub fn after_crash(&self, crash: Crash, seed: u64) -> CrashVfs {
+        let device = self.device.lock().unwrap();
+        let files = MemoryVfs::new(seed, 0);
+        let mut left = Device::default();
+        for (path, index) in device.entries_after_crash(crash, &files) {
+            let content = device.files[index].after_crash(crash, &files);
+            plant_file(&files, &path, &content);
+            let index = left.add_file(content);
+            left.synced_entries.insert(path, index);
+        }
+        CrashVfs { files, device: Arc::new(Mutex::new(left)) }
+    }
+
+    /// Opens the file at `path` through `open`, which creates a missing one where `creates` says so.
+    fn track(
+        &self,
+        path: &str,
+        creates: bool,
+        open: impl FnOnce(&MemoryVfs) -> Result<OpenFile, VfsError>,
+    ) -> Result<OpenFile, VfsError> {
+        let path = self.files.full_path(path)?;
+        let mut device = self.device.lock().unwrap();
+        let known = device.find(&path);
+        device.enter(VfsOperation::Open, creates && known.is_none())?;
+        let file = open(&self.files)?;
+        let index = known.unwrap_or_else(|| {
+            let index = device.add_file(Vec::new());
+            device.unsynced_entries.push((path, Some(index)));
+            index
+        });
+        Ok(Box::new(CrashFile { file, index, device: self.device.clone() }))
+    }
+}
+
+impl Vfs for CrashVfs {
+    fn full_path(&self, path: &str) -> Result<String, VfsError> {
+        self.files.full_path(path)
+    }
+
+    fn open(&self, path: &str, mode: OpenMode) -> Result<OpenFile, VfsError> {
+        self.track(path, mode == OpenMode::ReadWriteCreate, |files| files.open(path, mode))
+    }
+
+    fn open_companion(&self, path: &str, owner_path: &str) -> Result<OpenFile, VfsError> {
+        self.track(path, true, |files| files.open_companion(path, owner_path))
+    }
+
+    fn open_temporary(&self) -> Result<OpenFile, VfsError> {
+        let mut device = self.device.lock().unwrap();
+        device.enter(VfsOperation::Open, true)?;
+        let index = device.add_file(Vec::new());
+        Ok(Box::new(CrashFile { file: self.files.open_temporary()?, index, device: self.device.clone() }))
+    }
+
+    fn delete(&self, path: &str) -> Result<(), VfsError> {
+        let mut device = self.device.lock().unwrap();
+        device.enter(VfsOperation::Delete, true)?;
+        self.files.delete(path)?;
+        device.unsynced_entries.push((self.files.full_path(path)?, None));
+        Ok(())
+    }
+
+    fn exists(&self, path: &str) -> Result<bool, VfsError> {
+        self.device.lock().unwrap().enter(VfsOperation::Exists, false)?;
+        self.files.exists(path)
+    }
+
+    fn sync_directory(&self, path: &str) -> Result<(), VfsError> {
+        let mut device = self.device.lock().unwrap();
+        device.enter(VfsOperation::SyncDirectory, true)?;
+        device.sync_folder(folder_of(&self.files.full_path(path)?));
+        Ok(())
+    }
+
+    fn fill_random(&self, buffer: &mut [u8]) -> Result<(), VfsError> {
+        self.device.lock().unwrap().enter(VfsOperation::Random, false)?;
+        self.files.fill_random(buffer)
+    }
+
+    fn now_milliseconds(&self) -> i64 {
+        self.files.now_milliseconds()
+    }
+
+    fn sleep(&self, milliseconds: u64) {
+        self.files.sleep(milliseconds);
+    }
+}
+
+impl CrashFile {
+    fn enter(&self, operation: VfsOperation) -> Result<(), VfsError> {
+        self.device.lock().unwrap().enter(operation, false)
+    }
+}
+
+impl VfsFile for CrashFile {
+    fn read_at(&mut self, buffer: &mut [u8], offset: u64) -> Result<usize, VfsError> {
+        self.enter(VfsOperation::Read)?;
+        self.file.read_at(buffer, offset)
+    }
+
+    fn write_at(&mut self, bytes: &[u8], offset: u64) -> Result<(), VfsError> {
+        let mut device = self.device.lock().unwrap();
+        device.enter(VfsOperation::Write, true)?;
+        self.file.write_at(bytes, offset)?;
+        let change = Change::Write { offset: usize::try_from(offset).unwrap(), bytes: bytes.to_vec() };
+        device.files[self.index].unsynced.push(change);
+        Ok(())
+    }
+
+    fn truncate(&mut self, size: u64) -> Result<(), VfsError> {
+        let mut device = self.device.lock().unwrap();
+        device.enter(VfsOperation::Truncate, true)?;
+        self.file.truncate(size)?;
+        let change = Change::Resize { size: usize::try_from(size).unwrap() };
+        device.files[self.index].unsynced.push(change);
+        Ok(())
+    }
+
+    fn size(&mut self) -> Result<u64, VfsError> {
+        self.enter(VfsOperation::Size)?;
+        self.file.size()
+    }
+
+    fn sync(&mut self, _mode: SyncMode) -> Result<(), VfsError> {
+        let mut device = self.device.lock().unwrap();
+        device.enter(VfsOperation::Sync, true)?;
+        device.files[self.index].sync();
+        Ok(())
+    }
+
+    fn has_moved(&mut self) -> Result<bool, VfsError> {
+        self.enter(VfsOperation::HasMoved)?;
+        self.file.has_moved()
+    }
+
+    fn try_lock(&mut self, range: ByteRange, kind: LockKind) -> Result<bool, VfsError> {
+        self.enter(VfsOperation::Lock)?;
+        self.file.try_lock(range, kind)
+    }
+
+    fn unlock(&mut self, range: ByteRange) -> Result<(), VfsError> {
+        self.enter(VfsOperation::Lock)?;
+        self.file.unlock(range)
+    }
+
+    fn is_locked_elsewhere(&mut self, range: ByteRange) -> Result<bool, VfsError> {
+        self.enter(VfsOperation::Lock)?;
+        self.file.is_locked_elsewhere(range)
+    }
+}
