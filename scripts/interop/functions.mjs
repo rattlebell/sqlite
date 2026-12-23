@@ -142,3 +142,42 @@ export const findAnswerDifferences = async (programs, questions, isSame = isSame
 
   return differences;
 };
+
+// Whether the answer of the test program is as long as sqlite3 says, which answers with the length alone where the
+// digits of a word would be over the limit themselves.
+export const isSameLength = (expected, actual) =>
+{
+  const word = actual.match(/^ok (?:null|[tb]:([0-9a-f]*))$/u);
+
+  if (word === null)
+  {
+    return expected === actual;
+  }
+
+  return expected === (word[1] === undefined ? 'ok ' : `ok ${word[1].length / 2}`);
+};
+
+// Asks both programs the calls { name, words } under a limit on the length, which at least one of their answers may
+// pass. sqlite3 takes the arguments from a table, which it fills before it gets the limit, since the limit binds a
+// statement too. So the limit has to leave room for the statement, which is as short as it can be.
+export const findLimitedDifferences = async (bench, { encoding, lengthLimit }, calls) =>
+{
+  const programs = await openFunctions(bench, { encoding: encoding, lengthLimit: lengthLimit });
+  const { sqlite } = programs;
+  const columns = toColumns(Math.max(...calls.map(({ words }) => words.length)));
+  const rows = calls.map(({ words }, i) =>
+  {
+    return `(${[i + 1, ...columns.map((_, j) => toSqlLiteral(words[j] ?? 'null'))].join(', ')})`;
+  });
+  await expectAnswer(sqlite, `.limit length ${DEFAULT_LENGTH_LIMIT}`, '');
+  await expectAnswer(sqlite, `CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, ${columns.join(', ')});`, '');
+  await expectAnswer(sqlite, `INSERT INTO t VALUES ${rows.join(', ')};`, '');
+  await expectAnswer(sqlite, `.limit length ${lengthLimit}`, '');
+  const questions = calls.map((call, i) => ({
+    ...buildCall(call),
+    sql: `SELECT octet_length(${call.name}(${toColumns(call.words.length)}))FROM t WHERE id=${i + 1};`,
+  }));
+  const differences = await findAnswerDifferences(programs, questions, isSameLength);
+
+  return differences.map((difference) => `under the limit ${lengthLimit}: ${difference}`);
+};

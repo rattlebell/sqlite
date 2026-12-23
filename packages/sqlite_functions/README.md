@@ -127,6 +127,25 @@ What SQLite does and its documents say little of, which holds here too:
 - **`quote`** writes an infinity as `9.0e+999`, which reads back as one. `unistr_quote` differs from it only for a text
   with a control character.
 
+## The dates
+
+The date functions give the text of SQLite, and its reals to the last bit.
+
+- **The local time** is that of the `TimeZone` in the settings, by default `Utc`. It is asked for times from 1970 to
+  January 2038 alone. As in SQLite, another year has the local time of one from 1997 to 2003 with the same place among
+  the leap years. A zone that answers `None` fails the function with `local time unavailable`.
+- **`utc` guesses** at most four times, as SQLite does. A local time that no clock shows, in the hour daylight saving
+  skips, gets the last guess.
+- **A valid time** lies from -4713-11-24 12:00:00 to 9999-12-31 23:59:59.999, and everything else is NULL. SQLite looks
+  at this only at the end and where a modifier needs the date, so a sum can go past 64 bits in between, and then goes on
+  at the other end.
+- **A time value out of range** counts as 2000-01-01 where `localtime` comes next, since SQLite forgets the failure
+  there: `datetime(-5, 'localtime')` is a time in the year 2000, or late in 1999, not NULL.
+- **In the schema** the forms refuse `now`, a call without a time value, `subsec` in place of a time value, `localtime`,
+  and `utc`, but only a call that gets that far: a wrong time value or modifier before it gives NULL, as in SQLite.
+- **`current_date`, `current_time`, and `current_timestamp`** are `PerStatement` and have one form, which a CHECK
+  constraint may call.
+
 ## The mathematical functions
 
 SQLite takes them from the library of C, whose last digits differ from one version to the next. Here each gives the real
@@ -161,8 +180,8 @@ Hostile input is an error, never a panic:
   separators of `group_concat`. The default is the largest allocation of SQLite.
 - `LikeSettings::pattern_limit` binds a pattern of `LIKE` and `GLOB`, by default to 50000 bytes, since the time of a
   match grows with the pattern times the text. A text counts in UTF-8, a blob with the bytes it has.
-- `instr`, `replace`, and `trim` and `unhex` with a set take a time close to the sum of the lengths, where SQLite can take
-  their product.
+- `instr`, `replace`, and `trim` and `unhex` with a set take a time close to the sum of the lengths, where SQLite can
+  take their product.
 
 ## Left out
 

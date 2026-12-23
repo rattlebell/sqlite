@@ -129,7 +129,7 @@ const createCase = (definition, seed) =>
   const { name, bound, spans } = definition;
 
   return {
-    name: `functions: ${name} of ${spans[0].length} numbers`,
+    name: `functions: ${name}/${spans[0].length}`,
     run: async (bench) =>
     {
       bench.steps.push(`seed ${seed}`);

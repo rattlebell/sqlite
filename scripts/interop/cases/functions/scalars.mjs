@@ -1,9 +1,8 @@
-import { expectAnswer } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
-import { buildCall, DEFAULT_LENGTH_LIMIT, findAnswerDifferences, openFunctions } from '../../functions.mjs';
+import { buildCall, findAnswerDifferences, findLimitedDifferences, openFunctions } from '../../functions.mjs';
 import { encodings } from '../../layouts.mjs';
 import { createRandom } from '../../random.mjs';
-import { buildEdgeValues, collations, encodeText, pickOperand, pickRelative, toSqlLiteral } from '../../values.mjs';
+import { buildEdgeValues, collations, encodeText, pickOperand, pickRelative } from '../../values.mjs';
 
 // Pieces of a text, among them such that a search, a cut, or a trim meets again.
 const plainPieces = [
@@ -235,42 +234,7 @@ const createCase = (topic, buildCalls, encoding, seed) =>
   };
 };
 
-// What the limit on the length refuses. The words of sqlite3 would be over the limit too, so the lengths are compared.
 const LOW_LIMIT = 1000;
-
-// The calls take their arguments from a table that is filled before the limit is there, since it binds a statement too.
-const fillArguments = async (sqlite, calls) =>
-{
-  const rows = calls.map(({ words }, i) =>
-  {
-    return `(${[i + 1, ...Array.from({ length: 3 }, (_, j) => toSqlLiteral(words[j] ?? 'null'))].join(', ')})`;
-  });
-  await expectAnswer(sqlite, `.limit length ${DEFAULT_LENGTH_LIMIT}`, '');
-  await expectAnswer(sqlite, 'CREATE TABLE arguments(id INTEGER PRIMARY KEY, a1, a2, a3);', '');
-  await expectAnswer(sqlite, `INSERT INTO arguments VALUES ${rows.join(', ')};`, '');
-  await expectAnswer(sqlite, `.limit length ${LOW_LIMIT}`, '');
-};
-
-const buildLengthQuestion = (call, i) =>
-{
-  const { expression, command } = buildCall(call);
-  const callSql = `${call.name}(${call.words.map((_, j) => `a${j + 1}`).join(', ')})`;
-  const sql = `SELECT typeof(${callSql}) || ' ' || octet_length(${callSql}) FROM arguments WHERE id = ${i + 1};`;
-
-  return { expression: expression, sql: sql, command: command };
-};
-
-const isSameLength = (expected, actual) =>
-{
-  if (!actual.startsWith('ok '))
-  {
-    return expected === actual;
-  }
-
-  const type = actual.startsWith('ok t:') ? 'text' : 'blob';
-
-  return expected === `ok ${type} ${toHex(actual).length / 2}`;
-};
 
 const buildLimitCalls = (encoding) =>
 {
@@ -309,11 +273,8 @@ const createLimitCase = (encoding) =>
     name: `functions: core functions, the limit on the length, ${encoding}`,
     run: async (bench) =>
     {
-      const programs = await openFunctions(bench, { encoding: encoding, lengthLimit: LOW_LIMIT });
-      const calls = buildLimitCalls(encoding);
-      await fillArguments(programs.sqlite, calls);
-      const questions = calls.map(buildLengthQuestion);
-      expectNoDifferences(await findAnswerDifferences(programs, questions, isSameLength));
+      const settings = { encoding: encoding, lengthLimit: LOW_LIMIT };
+      expectNoDifferences(await findLimitedDifferences(bench, settings, buildLimitCalls(encoding)));
     },
   };
 };

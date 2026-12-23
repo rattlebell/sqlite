@@ -1,9 +1,8 @@
-import { expectAnswer } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
-import { buildCall, DEFAULT_LENGTH_LIMIT, findAnswerDifferences, openFunctions } from '../../functions.mjs';
+import { buildCall, findAnswerDifferences, findLimitedDifferences, openFunctions } from '../../functions.mjs';
 import { encodings } from '../../layouts.mjs';
 import { createRandom } from '../../random.mjs';
-import { buildEdgeValues, encodeReal, encodeText, pickOperand, toSqlLiteral } from '../../values.mjs';
+import { buildEdgeValues, encodeReal, encodeText, pickOperand } from '../../values.mjs';
 
 const RANDOM_TIMES = 12_000;
 const RANDOM_ROWS = 20_000;
@@ -484,53 +483,37 @@ const findDifferencesOf = async (bench, params) =>
   return findAnswerDifferences(programs, buildQuestions(createRandom(seed), encoding));
 };
 
-// A statement has to fit into the limit too, so none is below 70.
-const limits = [70, 71, 72, 73, 80, 127, 128, 129, 200, 1199, 1200, 1201, 2500];
+// A statement has to fit into the limit too, so none is below 60.
+const limits = [60, 70, 71, 72, 73, 80, 127, 128, 129, 200, 1199, 1200, 1201, 2500];
 
-const isSameLength = (expected, actual) =>
+// Formats whose text ends near the limit.
+const buildLimitedCalls = (random, encoding, limit) =>
 {
-  const word = actual.match(/^ok t:([0-9a-f]*)$/u);
+  const mostCharacters = Math.floor(limit / (encoding === 'UTF-8' ? 1 : 2));
+  const calls = Array.from({ length: Math.floor(LIMITED_CALLS / limits.length) }, () =>
+  {
+    const pieces = Array.from({ length: 1 + random.pickBelow(8) }, () => `%${random.pickFrom(conversions)}`);
+    const directives = pieces.join(random.pickFrom(['', '', '-']));
+    const filled = Math.max(0, mostCharacters - random.pickBelow(random.pickFrom([12, 60])) - directives.length);
+    const literal = 'x'.repeat(filled);
+    const format = random.pickFrom([literal + directives, directives + literal, `${directives}%Y${literal}%q`]);
 
-  return expected === (word === null ? actual : `ok ${word[1].length / 2}`);
+    return { name: 'strftime', words: [encodeText(format, encoding), `i:${random.pickBelow(5373485)}`] };
+  });
+
+  return calls.filter(({ words }) => (words[0].length - 't:'.length) / 2 <= limit);
 };
 
-// Formats whose text ends near the limit. sqlite3 answers with the length alone, since the hexadecimal digits of the
-// text would be over the limit, and takes the format from a table, which it fills before it gets the limit.
-const findLimitedDifferences = async (bench, encoding, seed) =>
+const findDifferencesAroundLimits = async (bench, encoding, seed) =>
 {
   bench.steps.push(`seed ${seed}`);
   const random = createRandom(seed);
-  const programs = await openFunctions(bench, { encoding: encoding });
-  const { sqlite, functions } = programs;
-  const unitLength = encoding === 'UTF-8' ? 1 : 2;
   const differences = [];
 
   for (const limit of limits)
   {
-    const mostCharacters = Math.floor(limit / unitLength);
-    const calls = Array.from({ length: Math.floor(LIMITED_CALLS / limits.length) }, () =>
-    {
-      const pieces = Array.from({ length: 1 + random.pickBelow(8) }, () => `%${random.pickFrom(conversions)}`);
-      const directives = pieces.join(random.pickFrom(['', '', '-']));
-      const filled = Math.max(0, mostCharacters - random.pickBelow(random.pickFrom([12, 60])) - directives.length);
-      const literal = 'x'.repeat(filled);
-      const format = random.pickFrom([literal + directives, directives + literal, `${directives}%Y${literal}%q`]);
-
-      return { format: encodeText(format, encoding), time: `i:${random.pickBelow(5373485)}` };
-    }).filter(({ format }) => (format.length - 'f:'.length) / 2 <= limit);
-    const rows = calls.map(({ format, time }, i) => `(${i + 1}, ${toSqlLiteral(format)}, ${toSqlLiteral(time)})`);
-    await expectAnswer(sqlite, `.limit length ${DEFAULT_LENGTH_LIMIT}`, '');
-    await expectAnswer(sqlite, 'CREATE TEMP TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, f, a);', '');
-    await expectAnswer(sqlite, 'DELETE FROM t;', '');
-    await expectAnswer(sqlite, `INSERT INTO t VALUES ${rows.join(', ')};`, '');
-    await expectAnswer(sqlite, `.limit length ${limit}`, '');
-    await expectAnswer(functions, `open ${encoding} utc ${limit}`, 'ok');
-    const questions = calls.map(({ format, time }, i) => ({
-      ...buildCall({ name: 'strftime', words: [format, time] }),
-      sql: `SELECT ifnull(octet_length(strftime(f,a)),'null')FROM t WHERE id=${i + 1};`,
-    }));
-    const found = await findAnswerDifferences(programs, questions, isSameLength);
-    differences.push(...found.map((difference) => `under the limit ${limit}: ${difference}`));
+    const calls = buildLimitedCalls(random, encoding, limit);
+    differences.push(...(await findLimitedDifferences(bench, { encoding: encoding, lengthLimit: limit }, calls)));
   }
 
   return differences;
@@ -548,7 +531,7 @@ const groups = [
 
 export const dateCases = encodings.flatMap((encoding, i) => [
   ...groups.map(({ name, buildQuestions, timeZone }, j) => ({
-    name: `dates: ${name} in ${encoding}`,
+    name: `functions: dates, ${name}, ${encoding}`,
     run: async (bench) =>
     {
       const params = { encoding: encoding, seed: 81500 + 10 * i + j, buildQuestions: buildQuestions };
@@ -556,7 +539,7 @@ export const dateCases = encodings.flatMap((encoding, i) => [
     },
   })),
   {
-    name: `dates: lengths around a small limit in ${encoding}`,
-    run: async (bench) => expectNoDifferences(await findLimitedDifferences(bench, encoding, 81590 + i)),
+    name: `functions: dates, strftime around a small limit on the length, ${encoding}`,
+    run: async (bench) => expectNoDifferences(await findDifferencesAroundLimits(bench, encoding, 81590 + i)),
   },
 ]);
