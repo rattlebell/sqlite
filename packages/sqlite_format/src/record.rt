@@ -1,0 +1,203 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::mem;
+
+use crate::header::SchemaFormat;
+use crate::value::ValueRef;
+use crate::varint::Varint;
+
+/// The first schema format whose records hold the integers 0 and 1 as a type without content.
+const FIRST_FORMAT_WITH_CONSTANTS: u32 = 4;
+
+const NULL_TYPE: u64 = 0;
+const REAL_TYPE: u64 = 7;
+const ZERO_TYPE: u64 = 8;
+const ONE_TYPE: u64 = 9;
+
+/// The type of an empty blob. Above it, an even type is a blob and an odd one a text, each two for one more byte.
+const FIRST_BLOB_TYPE: u64 = 12;
+const FIRST_TEXT_TYPE: u64 = 13;
+
+/// How bytes break the format of a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RecordError {
+    /// The length of the header is cut, too small to count itself, or larger than the record.
+    HeaderLength,
+    /// The header ends inside a type.
+    CutType,
+    /// A type is 10 or 11, which the format reserves.
+    ReservedType,
+    /// The content of a value runs past the end of the record.
+    ContentLength,
+    /// Bytes follow the content of the last value.
+    LeftOver,
+    /// The record ends before a value its place in a key needs.
+    MissingValue,
+}
+
+impl fmt::Display for RecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            RecordError::HeaderLength => "the length of the header does not fit the record",
+            RecordError::CutType => "the header of the record ends inside a type",
+            RecordError::ReservedType => "a type of the record is reserved",
+            RecordError::ContentLength => "a value runs past the end of the record",
+            RecordError::LeftOver => "bytes follow the last value of the record",
+            RecordError::MissingValue => "the record has fewer values than its key",
+        })
+    }
+}
+
+impl std::error::Error for RecordError {}
+
+/// The record of `values`, byte for byte as `OP_MakeRecord` in `vdbe.c` writes it for a database of `schema_format`.
+/// A NaN is written as NULL.
+pub fn encode_record(values: &[ValueRef<'_>], schema_format: SchemaFormat) -> Vec<u8> {
+    let values: Vec<ValueRef<'_>> = values.iter().map(|value| value.nan_as_null()).collect();
+    let types: Vec<u64> = values.iter().map(|value| serial_type(value, schema_format)).collect();
+    let types_length: usize = types.iter().map(|serial_type| Varint::length_of(*serial_type)).sum();
+    let mut record = Vec::new();
+    Varint::append(header_length(types_length) as u64, &mut record);
+    for serial_type in &types {
+        Varint::append(*serial_type, &mut record);
+    }
+    for (value, serial_type) in values.iter().zip(&types) {
+        append_content(value, *serial_type, &mut record);
+    }
+    record
+}
+
+/// The length of a header whose types take `types_length` bytes. It counts its own varint, which may grow by that.
+fn header_length(types_length: usize) -> usize {
+    let length = types_length + Varint::length_of(types_length as u64);
+    types_length + Varint::length_of(length as u64)
+}
+
+fn serial_type(value: &ValueRef<'_>, schema_format: SchemaFormat) -> u64 {
+    match value {
+        ValueRef::Null => NULL_TYPE,
+        ValueRef::Integer(integer) => integer_type(*integer, schema_format),
+        ValueRef::Real(_) => REAL_TYPE,
+        ValueRef::Text(text) => FIRST_TEXT_TYPE + 2 * text.len() as u64,
+        ValueRef::Blob(blob) => FIRST_BLOB_TYPE + 2 * blob.len() as u64,
+    }
+}
+
+fn integer_type(integer: i64, schema_format: SchemaFormat) -> u64 {
+    if schema_format.get() >= FIRST_FORMAT_WITH_CONSTANTS {
+        if integer == 0 {
+            return ZERO_TYPE;
+        }
+        if integer == 1 {
+            return ONE_TYPE;
+        }
+    }
+    // The bits beside the sign, which are those of the complement for a negative integer.
+    let magnitude = if integer < 0 { !integer } else { integer };
+    match magnitude {
+        0..=0x7f => 1,
+        0x80..=0x7fff => 2,
+        0x8000..=0x7f_ffff => 3,
+        0x80_0000..=0x7fff_ffff => 4,
+        0x8000_0000..=0x7fff_ffff_ffff => 5,
+        _ => 6,
+    }
+}
+
+/// How many bytes of content a value of `serial_type` has, as `sqlite3VdbeSerialTypeLen` in `vdbeaux.c`.
+fn content_length(serial_type: u64) -> u64 {
+    match serial_type {
+        NULL_TYPE | ZERO_TYPE | ONE_TYPE | 10 | 11 => 0,
+        1..=4 => serial_type,
+        5 => 6,
+        6 | REAL_TYPE => 8,
+        _ => (serial_type - FIRST_BLOB_TYPE) / 2,
+    }
+}
+
+fn append_content(value: &ValueRef<'_>, serial_type: u64, record: &mut Vec<u8>) {
+    match value {
+        ValueRef::Null => {}
+        ValueRef::Integer(integer) => {
+            record.extend_from_slice(&integer.to_be_bytes()[8 - content_length(serial_type) as usize..]);
+        }
+        ValueRef::Real(real) => record.extend_from_slice(&real.to_bits().to_be_bytes()),
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => record.extend_from_slice(bytes),
+    }
+}
+
+/// Reads the values of a record one by one, each when it is asked for. It ends after the last value or after the first
+/// error, so a fault behind the values a caller takes stays unseen.
+#[derive(Debug, Clone)]
+pub struct RecordReader<'a> {
+    /// The types and the content that are left, or the fault of the header.
+    rest: Result<(&'a [u8], &'a [u8]), RecordError>,
+}
+
+impl<'a> RecordReader<'a> {
+    /// A reader at the first value of `record`. A fault of the header is the first item.
+    pub fn new(record: &'a [u8]) -> RecordReader<'a> {
+        RecordReader { rest: split_header(record) }
+    }
+
+    fn read(&mut self) -> Result<Option<ValueRef<'a>>, RecordError> {
+        // With nothing left the reader has ended, which each error below leaves so.
+        let (types, content) = mem::replace(&mut self.rest, Ok((&[], &[])))?;
+        if types.is_empty() {
+            if !content.is_empty() {
+                return Err(RecordError::LeftOver);
+            }
+            return Ok(None);
+        }
+        let serial_type = Varint::read(types).ok_or(RecordError::CutType)?;
+        let (value, content) = read_content(serial_type.value, content)?;
+        self.rest = Ok((&types[serial_type.length..], content));
+        Ok(Some(value))
+    }
+}
+
+impl<'a> Iterator for RecordReader<'a> {
+    type Item = Result<ValueRef<'a>, RecordError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.read().transpose()
+    }
+}
+
+/// The types and the content of `record`.
+fn split_header(record: &[u8]) -> Result<(&[u8], &[u8]), RecordError> {
+    let length = Varint::read(record).ok_or(RecordError::HeaderLength)?;
+    if length.value < length.length as u64 || length.value > record.len() as u64 {
+        return Err(RecordError::HeaderLength);
+    }
+    let (header, content) = record.split_at(length.value as usize);
+    Ok((&header[length.length..], content))
+}
+
+/// The value of `serial_type` at the start of `content`, and the content behind it.
+fn read_content(serial_type: u64, content: &[u8]) -> Result<(ValueRef<'_>, &[u8]), RecordError> {
+    let length = content_length(serial_type);
+    if length > content.len() as u64 {
+        return Err(RecordError::ContentLength);
+    }
+    let (bytes, rest) = content.split_at(length as usize);
+    let value = match serial_type {
+        NULL_TYPE => ValueRef::Null,
+        1..=6 => ValueRef::Integer(read_integer(bytes)),
+        REAL_TYPE => ValueRef::Real(f64::from_bits(read_integer(bytes).cast_unsigned())).nan_as_null(),
+        ZERO_TYPE => ValueRef::Integer(0),
+        ONE_TYPE => ValueRef::Integer(1),
+        10 | 11 => return Err(RecordError::ReservedType),
+        _ => if serial_type % 2 == 0 { ValueRef::Blob(bytes) } else { ValueRef::Text(bytes) },
+    };
+    Ok((value, rest))
+}
+
+/// The big-endian two's complement of one to eight bytes.
+fn read_integer(bytes: &[u8]) -> i64 {
+    let is_negative = bytes.first().is_some_and(|byte| byte & 0x80 != 0);
+    let sign: i64 = if is_negative { -1 } else { 0 };
+    bytes.iter().fold(sign, |integer, byte| integer << 8 | i64::from(*byte))
+}

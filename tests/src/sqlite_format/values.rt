@@ -1,0 +1,583 @@
+//! Records, collations, and the order of keys.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{
+    encode_record, CollatingFunction, Collation, KeyColumn, KeyOrder, KeyProbe, RecordError, RecordReader,
+    SchemaFormat, SortDirection, TextEncoding, Value, ValueRef,
+};
+
+use crate::lawful;
+use crate::pages::{bytes_of, for_each_damage};
+
+/// What a sweep sets each byte of a sound record to.
+const HOSTILE_BYTES: [u8; 12] = [0x00, 0x01, 0x07, 0x0a, 0x0b, 0x0c, 0x0d, 0x7f, 0x80, 0x81, 0xd8, 0xff];
+
+/// Orders texts by how many bytes of UTF-8 they have.
+struct ByLength;
+
+impl CollatingFunction for ByLength {
+    fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
+        left.len().cmp(&right.len())
+    }
+}
+
+/// Texts in one encoding and the rank `sqlite3` gave each under a collation, equal ones the same rank.
+struct Ranking {
+    encoding: TextEncoding,
+    values: Vec<Value>,
+    binary: Vec<u8>,
+    no_case: Vec<u8>,
+    r_trim: Vec<u8>,
+}
+
+pub fn run() {
+    check_values();
+    check_records_of_sqlite();
+    check_long_values();
+    check_long_headers();
+    check_older_schema_formats();
+    check_not_a_number();
+    check_records_sqlite_never_writes();
+    check_refused_records();
+    check_order_of_sqlite();
+    check_odd_utf16();
+    check_custom_collation();
+    check_keys_of_several_columns();
+    check_faults_in_a_comparison();
+    check_damaged_records();
+    check_laws();
+}
+
+fn check_values() {
+    let values = [
+        ValueRef::Null,
+        ValueRef::Integer(1),
+        ValueRef::Real(1.0),
+        ValueRef::Text(b"a"),
+        ValueRef::Blob(b"a"),
+    ];
+    for (i, value) in values.iter().enumerate() {
+        assert_eq!(value.to_value().as_value_ref(), *value);
+        for (j, other) in values.iter().enumerate() {
+            assert_eq!(value == other, i == j);
+            assert_eq!(value.to_value() == other.to_value(), i == j);
+        }
+    }
+    assert!(ValueRef::Real(f64::NAN) != ValueRef::Real(f64::NAN));
+}
+
+/// Values and the records `sqlite3` 3.55.0 wrote of them: `PRAGMA page_size=512; CREATE TABLE t(c0, ...);
+/// INSERT INTO t VALUES(...); SELECT hex(data) FROM sqlite_dbpage WHERE pgno=2;`, cut to the payload of the cell.
+fn records_of_sqlite() -> Vec<(Vec<ValueRef<'static>>, Vec<u8>)> {
+    let integers = [
+        (0, "0208"),
+        (1, "0209"),
+        (-1, "0201ff"),
+        (2, "020102"),
+        (127, "02017f"),
+        (128, "02020080"),
+        (-128, "020180"),
+        (-129, "0202ff7f"),
+        (32767, "02027fff"),
+        (32768, "0203008000"),
+        (-32768, "02028000"),
+        (-32769, "0203ff7fff"),
+        (8388607, "02037fffff"),
+        (8388608, "020400800000"),
+        (-8388608, "0203800000"),
+        (-8388609, "0204ff7fffff"),
+        (2147483647, "02047fffffff"),
+        (2147483648, "0205000080000000"),
+        (-2147483648, "020480000000"),
+        (-2147483649, "0205ffff7fffffff"),
+        (140737488355327, "02057fffffffffff"),
+        (140737488355328, "02060000800000000000"),
+        (-140737488355328, "0205800000000000"),
+        (-140737488355329, "0206ffff7fffffffffff"),
+        (i64::MAX, "02067fffffffffffffff"),
+        (i64::MIN, "02068000000000000000"),
+    ];
+    // The last two are `1e308*10` and `-1e308*10`.
+    let reals = [
+        (0.0, "02070000000000000000"),
+        (1.0, "02073ff0000000000000"),
+        (-1.5, "0207bff8000000000000"),
+        (0.1, "02073fb999999999999a"),
+        (5e-324, "02070000000000000001"),
+        (f64::INFINITY, "02077ff0000000000000"),
+        (f64::NEG_INFINITY, "0207fff0000000000000"),
+    ];
+    let others = [
+        (ValueRef::Null, "0200"),
+        (ValueRef::Text(b""), "020d"),
+        (ValueRef::Blob(b""), "020c"),
+        (ValueRef::Text(b"a"), "020f61"),
+        (ValueRef::Text(b"a\0b"), "0213610062"),
+        (ValueRef::Blob(b"\x00\xff"), "021000ff"),
+    ];
+    let mut records = Vec::new();
+    for (integer, record) in integers {
+        records.push((vec![ValueRef::Integer(integer)], bytes_of(record)));
+    }
+    for (real, record) in reals {
+        records.push((vec![ValueRef::Real(real)], bytes_of(record)));
+    }
+    for (value, record) in others {
+        records.push((vec![value], bytes_of(record)));
+    }
+    let row = vec![
+        ValueRef::Integer(1),
+        ValueRef::Real(-2.5),
+        ValueRef::Null,
+        ValueRef::Text(b"text"),
+        ValueRef::Blob(b"\x01\x02"),
+        ValueRef::Integer(300),
+    ];
+    records.push((row, bytes_of("07090700151002c004000000000000746578740102012c")));
+    records
+}
+
+fn check_records_of_sqlite() {
+    for (values, record) in records_of_sqlite() {
+        assert_eq!(encode_record(&values, format(4)), record);
+        assert_eq!(read_record(&record), Ok(values));
+    }
+    // The two zeros are equal, so their bits are compared.
+    let negative_zero = bytes_of("02078000000000000000");
+    assert_eq!(encode_record(&[ValueRef::Real(-0.0)], format(4)), negative_zero);
+    match read_record(&negative_zero).as_deref() {
+        Ok([ValueRef::Real(real)]) => assert!(real.is_sign_negative()),
+        other => panic!("{:?}", other),
+    }
+}
+
+/// The headers `sqlite3` wrote before `CAST(x'61...' AS TEXT)` and `x'61...'` of so many bytes, on pages of 16384.
+fn check_long_values() {
+    let headers = [
+        (57, "027f", "027e"),
+        (58, "038101", "038100"),
+        (8185, "03ff7f", "03ff7e"),
+        (8186, "04818001", "04818000"),
+    ];
+    for (length, text_header, blob_header) in headers {
+        let content = vec![b'a'; length];
+        for (value, header) in [(ValueRef::Text(&content), text_header), (ValueRef::Blob(&content), blob_header)] {
+            let record = encode_record(&[value], format(4));
+            assert_eq!(record, [bytes_of(header), content.clone()].concat());
+            assert_eq!(read_record(&record), Ok(vec![value]));
+        }
+    }
+}
+
+/// `INSERT INTO t VALUES(NULL, ...)` with so many columns: the length of the header counts itself, so that 127 types
+/// need a length of two bytes.
+fn check_long_headers() {
+    let headers = [
+        (125, "7e"),
+        (126, "7f"),
+        (127, "8101"),
+        (128, "8102"),
+        // The next boundary, worked out by hand: 16382 types and two bytes would be 16384, which takes three.
+        (16381, "ff7f"),
+        (16382, "818001"),
+    ];
+    for (count, length) in headers {
+        let record = encode_record(&vec![ValueRef::Null; count], format(4));
+        assert_eq!(record, [bytes_of(length), vec![0; count]].concat());
+        assert_eq!(read_record(&record), Ok(vec![ValueRef::Null; count]));
+    }
+}
+
+/// `INSERT INTO t VALUES(0,1,-1,2,NULL)` after `.dbconfig legacy_file_format on`, which makes schema format 1.
+fn check_older_schema_formats() {
+    let values = [
+        ValueRef::Integer(0),
+        ValueRef::Integer(1),
+        ValueRef::Integer(-1),
+        ValueRef::Integer(2),
+        ValueRef::Null,
+    ];
+    let record = bytes_of("0601010101000001ff02");
+    for number in 0..4 {
+        assert_eq!(encode_record(&values, format(number)), record);
+    }
+    assert_eq!(read_record(&record), Ok(values.to_vec()));
+}
+
+fn check_not_a_number() {
+    // `sqlite3` wrote 0200 of `1e308*10-1e308*10`.
+    for real in [f64::NAN, -f64::NAN] {
+        assert_eq!(encode_record(&[ValueRef::Real(real)], format(4)), [0x02, 0x00]);
+    }
+    for record in ["02077ff8000000000000", "02077ff0000000000001", "0207ffffffffffffffff"] {
+        assert_eq!(read_record(&bytes_of(record)), Ok(vec![ValueRef::Null]));
+    }
+    // A probe with a NaN is one with NULL.
+    let order = order_of(Collation::Binary, SortDirection::Ascending, TextEncoding::Utf8);
+    let expected = [
+        (ValueRef::Null, Ordering::Equal),
+        (ValueRef::Integer(i64::MIN), Ordering::Greater),
+        (ValueRef::Real(f64::NEG_INFINITY), Ordering::Greater),
+        (ValueRef::Text(b""), Ordering::Greater),
+    ];
+    for (value, answer) in expected {
+        assert_eq!(compare(&order, &[value], &[ValueRef::Real(f64::NAN)], Ordering::Equal), Ok(answer));
+    }
+}
+
+fn check_records_sqlite_never_writes() {
+    // No value at all, and varints longer than their numbers need.
+    assert_eq!(read_record(&[0x01]), Ok(vec![]));
+    assert_eq!(encode_record(&[], format(4)), [0x01]);
+    assert_eq!(read_record(&bytes_of("800580800105")), Ok(vec![ValueRef::Integer(5)]));
+}
+
+fn check_refused_records() {
+    let refused = [
+        ("", RecordError::HeaderLength),
+        ("00", RecordError::HeaderLength),
+        ("80", RecordError::HeaderLength),
+        ("8001", RecordError::HeaderLength),
+        ("0300", RecordError::HeaderLength),
+        ("ffffffffffffffffff", RecordError::HeaderLength),
+        ("0281", RecordError::CutType),
+        ("028101", RecordError::CutType),
+        ("020a", RecordError::ReservedType),
+        ("020b", RecordError::ReservedType),
+        ("0201", RecordError::ContentLength),
+        ("020200", RecordError::ContentLength),
+        ("02030000", RecordError::ContentLength),
+        ("0204000000", RecordError::ContentLength),
+        ("02050000000000", RecordError::ContentLength),
+        ("020600000000000000", RecordError::ContentLength),
+        ("020700000000000000", RecordError::ContentLength),
+        ("020e", RecordError::ContentLength),
+        ("021161", RecordError::ContentLength),
+        ("0affffffffffffffffff", RecordError::ContentLength),
+        ("0100", RecordError::LeftOver),
+        ("020000", RecordError::LeftOver),
+        ("020f6161", RecordError::LeftOver),
+    ];
+    for (record, fault) in refused {
+        assert_eq!(read_record(&bytes_of(record)), Err(fault));
+        assert!(!format!("{}", fault).is_empty());
+    }
+    // The values before the fault are read, and nothing is read after it.
+    let record = bytes_of("04090a08");
+    let mut reader = RecordReader::new(&record);
+    assert_eq!(reader.next(), Some(Ok(ValueRef::Integer(1))));
+    assert_eq!(reader.next(), Some(Err(RecordError::ReservedType)));
+    assert_eq!(reader.next(), None);
+    assert_eq!(reader.next(), None);
+}
+
+/// The values whose order `sqlite3` gave, their texts in UTF-8.
+fn samples() -> Vec<ValueRef<'static>> {
+    let numbers = [
+        ValueRef::Null,
+        ValueRef::Real(f64::NEG_INFINITY),
+        ValueRef::Integer(i64::MIN),
+        ValueRef::Real(-9223372036854775808.0),
+        ValueRef::Integer(-9223372036854775807),
+        ValueRef::Real(-1.5),
+        ValueRef::Integer(-1),
+        ValueRef::Real(-0.0),
+        ValueRef::Integer(0),
+        ValueRef::Real(0.5),
+        ValueRef::Integer(1),
+        ValueRef::Real(1.0),
+        ValueRef::Integer(9007199254740991),
+        ValueRef::Integer(9007199254740992),
+        ValueRef::Real(9007199254740992.0),
+        ValueRef::Integer(9007199254740993),
+        ValueRef::Real(9007199254740994.0),
+        ValueRef::Real(9223372036854774784.0),
+        ValueRef::Integer(i64::MAX),
+        ValueRef::Real(9223372036854775808.0),
+        ValueRef::Real(f64::INFINITY),
+    ];
+    // The last four are U+00C4, U+00E4, U+FF61, and U+10000: UTF-16 orders the last two the other way round.
+    let texts: [&[u8]; 28] = [
+        b"", b" ", b"  ", b"\t", b"\0", b"\0A", b"\0a", b"\0b", b"A", b"a", b"a ", b"a  ", b"a\t", b"a \0", b"a\0",
+        b"a\0A", b"a\0a", b"a\0bb", b"aB", b"Ab", b"b", b"Z", b"[", b"z", b"\xc3\x84", b"\xc3\xa4", b"\xef\xbd\xa1",
+        b"\xf0\x90\x80\x80",
+    ];
+    let blobs: [&[u8]; 9] = [b"", b"\0", b"\0\0", b" ", b"a", b"a\0", b"a ", b"b", b"\xff"];
+    let mut values = numbers.to_vec();
+    values.extend(texts.iter().map(|text| ValueRef::Text(*text)));
+    values.extend(blobs.iter().map(|blob| ValueRef::Blob(*blob)));
+    values
+}
+
+/// What `sqlite3` 3.55.0 answered to `SELECT dense_rank() OVER (ORDER BY v COLLATE ...) - 1 FROM t` after
+/// `PRAGMA encoding=...` for each collation. `ORDER BY v COLLATE ... DESC` gave the reverse, and an index on `v` with
+/// that collation and direction the same order.
+fn rankings() -> Vec<Ranking> {
+    let binary_utf8 = [
+        0, 1, 2, 2, 3, 4, 5, 6, 6, 7, 8, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 23, 24, 22, 18, 19, 20, 21, 25, 29,
+        35, 37, 34, 36, 30, 31, 32, 33, 38, 26, 39, 27, 28, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
+    ];
+    let binary_utf16_le = [
+        0, 1, 2, 2, 3, 4, 5, 6, 6, 7, 8, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 24, 25, 23, 18, 19, 20, 21, 26, 30,
+        36, 38, 35, 37, 31, 32, 33, 34, 39, 27, 41, 28, 29, 42, 43, 44, 40, 22, 45, 46, 47, 48, 49, 50, 51, 52, 53,
+    ];
+    let binary_utf16_be = [
+        0, 1, 2, 2, 3, 4, 5, 6, 6, 7, 8, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 23, 24, 22, 18, 19, 20, 21, 25, 29,
+        35, 37, 34, 36, 30, 31, 32, 33, 38, 26, 39, 27, 28, 40, 41, 42, 44, 43, 45, 46, 47, 48, 49, 50, 51, 52, 53,
+    ];
+    // These two came out the same in all three encodings.
+    let no_case = [
+        0, 1, 2, 2, 3, 4, 5, 6, 6, 7, 8, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 21, 22, 20, 18, 19, 19, 19, 24, 24,
+        29, 31, 28, 30, 25, 26, 26, 27, 32, 32, 33, 34, 23, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    ];
+    let r_trim = [
+        0, 1, 2, 2, 3, 4, 5, 6, 6, 7, 8, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17, 17, 22, 18, 19, 20, 21, 23, 27,
+        27, 27, 32, 33, 28, 29, 30, 31, 34, 24, 35, 25, 26, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    ];
+    let mut rankings = Vec::new();
+    for (encoding, binary) in [
+        (TextEncoding::Utf8, binary_utf8),
+        (TextEncoding::Utf16Le, binary_utf16_le),
+        (TextEncoding::Utf16Be, binary_utf16_be),
+    ] {
+        rankings.push(Ranking {
+            encoding,
+            values: samples().iter().map(|value| in_encoding(value, encoding)).collect(),
+            binary: binary.to_vec(),
+            no_case: no_case.to_vec(),
+            r_trim: r_trim.to_vec(),
+        });
+    }
+    rankings.extend(rankings_of_damaged_texts());
+    rankings
+}
+
+/// The same for texts made by `CAST(x'...' AS TEXT)` that are no sound UTF-8 or UTF-16.
+fn rankings_of_damaged_texts() -> Vec<Ranking> {
+    let utf8 = ["", "80", "ff", "c3", "c384", "e4", "41ff", "61ff", "61ff20", "6100ff"];
+    // Lone surrogates of both halves, halves in the wrong order, and a half before a letter.
+    let utf16_le = [
+        "", "00d8", "00dc", "00d800dc", "00dc00d8", "00d84100", "00d86100", "ffdfffdf", "4100", "6100", "61002000",
+        "610000d8", "610000d82000", "00e0", "ffff",
+    ];
+    let utf16_be = [
+        "", "d800", "dc00", "d800dc00", "dc00d800", "d8000041", "d8000061", "dfffdfff", "0041", "0061", "00610020",
+        "0061d800", "0061d8000020", "e000", "ffff",
+    ];
+    let no_case = vec![0, 5, 6, 9, 9, 10, 11, 12, 1, 1, 2, 3, 4, 7, 8];
+    let r_trim = vec![0, 5, 6, 9, 9, 10, 11, 12, 1, 2, 2, 3, 4, 7, 8];
+    vec![
+        Ranking {
+            encoding: TextEncoding::Utf8,
+            values: utf8.iter().map(|text| Value::Text(bytes_of(text))).collect(),
+            binary: vec![0, 5, 9, 6, 7, 8, 1, 3, 4, 2],
+            no_case: vec![0, 4, 8, 5, 6, 7, 2, 2, 3, 1],
+            r_trim: vec![0, 4, 8, 5, 6, 7, 1, 3, 3, 2],
+        },
+        Ranking {
+            encoding: TextEncoding::Utf16Le,
+            values: utf16_le.iter().map(|text| Value::Text(bytes_of(text))).collect(),
+            binary: vec![0, 1, 5, 2, 6, 3, 4, 13, 8, 9, 12, 10, 11, 7, 14],
+            no_case: no_case.clone(),
+            r_trim: r_trim.clone(),
+        },
+        Ranking {
+            encoding: TextEncoding::Utf16Be,
+            values: utf16_be.iter().map(|text| Value::Text(bytes_of(text))).collect(),
+            binary: vec![0, 6, 10, 9, 11, 7, 8, 12, 1, 2, 3, 4, 5, 13, 14],
+            no_case,
+            r_trim,
+        },
+    ]
+}
+
+fn check_order_of_sqlite() {
+    for ranking in rankings() {
+        check_ranks(&ranking, Collation::Binary, &ranking.binary);
+        check_ranks(&ranking, Collation::NoCase, &ranking.no_case);
+        check_ranks(&ranking, Collation::RTrim, &ranking.r_trim);
+    }
+}
+
+/// Compares each value as a record with each value as a probe, so every pair stands in both orders.
+fn check_ranks(ranking: &Ranking, collation: Collation, ranks: &[u8]) {
+    assert_eq!(ranking.values.len(), ranks.len());
+    let ascending = order_of(collation.clone(), SortDirection::Ascending, ranking.encoding);
+    let descending = order_of(collation.clone(), SortDirection::Descending, ranking.encoding);
+    for (found, found_rank) in ranking.values.iter().zip(ranks) {
+        let record = encode_record(&[found.as_value_ref()], format(4));
+        for (wanted, wanted_rank) in ranking.values.iter().zip(ranks) {
+            let values = [wanted.as_value_ref()];
+            let probe = KeyProbe { values: &values, on_prefix: Ordering::Equal };
+            let expected = found_rank.cmp(wanted_rank);
+            let answers = (ascending.compare_record(&record, &probe), descending.compare_record(&record, &probe));
+            assert_eq!(answers, (Ok(expected), Ok(expected.reverse())), "{:?} {:?} {:?}", collation, found, wanted);
+        }
+    }
+}
+
+/// `CAST` drops the last byte of an odd length, so `sqlite3` stores no such text. A damaged file may hold one: by
+/// `sqlite3VdbeMemTranslate` the conversion drops the byte, while `Binary` compares it.
+fn check_odd_utf16() {
+    let (even, odd) = (ValueRef::Text(b"a\0"), ValueRef::Text(b"a\0b"));
+    for (collation, expected) in [
+        (Collation::Binary, Ordering::Less),
+        (Collation::NoCase, Ordering::Equal),
+        (Collation::RTrim, Ordering::Equal),
+    ] {
+        let order = order_of(collation, SortDirection::Ascending, TextEncoding::Utf16Le);
+        assert_eq!(compare(&order, &[even], &[odd], Ordering::Equal), Ok(expected));
+        assert_eq!(compare(&order, &[odd], &[even], Ordering::Equal), Ok(expected.reverse()));
+    }
+}
+
+fn check_custom_collation() {
+    let texts = [ValueRef::Text(b"zz"), ValueRef::Text(b"\xc3\xa4"), ValueRef::Text(b"abc")];
+    // The function gets UTF-8 whatever the database holds, where the second text is as long as the first.
+    for encoding in [TextEncoding::Utf8, TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+        let [first, second, third] = texts.map(|text| in_encoding(&text, encoding));
+        for (direction, less) in
+            [(SortDirection::Ascending, Ordering::Less), (SortDirection::Descending, Ordering::Greater)]
+        {
+            let order = order_of(Collation::Custom(Arc::new(ByLength)), direction, encoding);
+            let answer = |found: &Value, wanted: &Value| {
+                compare(&order, &[found.as_value_ref()], &[wanted.as_value_ref()], Ordering::Equal)
+            };
+            assert_eq!(answer(&first, &second), Ok(Ordering::Equal));
+            assert_eq!(answer(&second, &third), Ok(less));
+            assert_eq!(answer(&third, &first), Ok(less.reverse()));
+        }
+    }
+    assert_eq!(format!("{:?}", Collation::Custom(Arc::new(ByLength))), "Custom");
+}
+
+fn check_keys_of_several_columns() {
+    let order = KeyOrder::new(
+        vec![
+            KeyColumn { collation: Collation::Binary, direction: SortDirection::Ascending },
+            KeyColumn { collation: Collation::NoCase, direction: SortDirection::Descending },
+        ],
+        TextEncoding::Utf8,
+    );
+    let record = [ValueRef::Integer(1), ValueRef::Text(b"b"), ValueRef::Integer(3)];
+    let decided = [
+        (vec![ValueRef::Integer(2)], Ordering::Less),
+        (vec![ValueRef::Integer(0), ValueRef::Text(b"b")], Ordering::Greater),
+        (vec![ValueRef::Integer(1), ValueRef::Text(b"C")], Ordering::Greater),
+        (vec![ValueRef::Integer(1), ValueRef::Text(b"A")], Ordering::Less),
+        (vec![ValueRef::Integer(1), ValueRef::Null], Ordering::Less),
+    ];
+    // The third column is no part of the key, so what a probe has there does not count.
+    let equal = [
+        vec![],
+        vec![ValueRef::Integer(1)],
+        vec![ValueRef::Real(1.0), ValueRef::Text(b"B")],
+        vec![ValueRef::Integer(1), ValueRef::Text(b"b"), ValueRef::Integer(9)],
+    ];
+    for on_prefix in [Ordering::Less, Ordering::Equal, Ordering::Greater] {
+        for (values, answer) in &decided {
+            assert_eq!(compare(&order, &record, values, on_prefix), Ok(*answer));
+        }
+        for values in &equal {
+            assert_eq!(compare(&order, &record, values, on_prefix), Ok(on_prefix));
+        }
+        // A record that ends before the probe does, and one whose first column decides.
+        assert_eq!(compare(&order, &record[..1], &record[..2], on_prefix), Err(RecordError::MissingValue));
+        assert_eq!(compare(&order, &record[..1], &decided[1].0, on_prefix), Ok(Ordering::Greater));
+    }
+}
+
+fn check_faults_in_a_comparison() {
+    let column = KeyColumn { collation: Collation::Binary, direction: SortDirection::Descending };
+    let order = KeyOrder::new(vec![column.clone(), column], TextEncoding::Utf8);
+    assert_eq!(order.column_count(), 2);
+    let answer =|record: &str, values: &[ValueRef<'_>]| {
+        order.compare_record(&bytes_of(record), &KeyProbe { values, on_prefix: Ordering::Less })
+    };
+    let (one, two) = (ValueRef::Integer(1), ValueRef::Integer(2));
+    assert_eq!(answer("", &[one]), Err(RecordError::HeaderLength));
+    assert_eq!(answer("03090a", &[one, two]), Err(RecordError::ReservedType));
+    assert_eq!(answer("030911", &[one, two]), Err(RecordError::ContentLength));
+    assert_eq!(answer("020900", &[one, two]), Err(RecordError::LeftOver));
+    // A fault behind the column that decides, or behind the probe, stays unseen.
+    assert_eq!(answer("03090a", &[two, two]), Ok(Ordering::Greater));
+    assert_eq!(answer("03090a", &[one]), Ok(Ordering::Less));
+}
+
+/// Sets each byte of sound records to hostile values: every read ends with an answer.
+fn check_damaged_records() {
+    let encodings = [TextEncoding::Utf8, TextEncoding::Utf16Le, TextEncoding::Utf16Be];
+    let mut orders = Vec::new();
+    for encoding in encodings {
+        for collation in [Collation::Binary, Collation::NoCase, Collation::RTrim] {
+            let column = KeyColumn { collation, direction: SortDirection::Ascending };
+            orders.push(KeyOrder::new(vec![column; 6], encoding));
+        }
+    }
+    let mut refused = 0;
+    let mut read = 0;
+    for (values, sound) in records_of_sqlite() {
+        let probe = KeyProbe { values: &values, on_prefix: Ordering::Equal };
+        for_each_damage(&sound, &HOSTILE_BYTES, |record| match read_record(record) {
+            Ok(found) => {
+                read += 1;
+                assert!(found.len() < record.len());
+                let is_short = found.len() < values.len();
+                for order in &orders {
+                    match order.compare_record(record, &probe) {
+                        Ok(_) => {}
+                        Err(error) => assert!(is_short && error == RecordError::MissingValue),
+                    }
+                }
+            }
+            Err(_) => {
+                refused += 1;
+                for order in &orders {
+                    let _ = order.compare_record(record, &probe);
+                }
+            }
+        });
+    }
+    assert!(refused > 0 && read > 0);
+}
+
+fn check_laws() {
+    assert!(lawful::holds_laws(&RecordError::HeaderLength, &RecordError::HeaderLength, &RecordError::LeftOver));
+    assert!(lawful::holds_laws(&SortDirection::Ascending, &SortDirection::Ascending, &SortDirection::Descending));
+}
+
+fn read_record(record: &[u8]) -> Result<Vec<ValueRef<'_>>, RecordError> {
+    RecordReader::new(record).collect()
+}
+
+fn compare(
+    order: &KeyOrder,
+    found: &[ValueRef<'_>],
+    wanted: &[ValueRef<'_>],
+    on_prefix: Ordering,
+) -> Result<Ordering, RecordError> {
+    order.compare_record(&encode_record(found, format(4)), &KeyProbe { values: wanted, on_prefix })
+}
+
+fn order_of(collation: Collation, direction: SortDirection, encoding: TextEncoding) -> KeyOrder {
+    KeyOrder::new(vec![KeyColumn { collation, direction }], encoding)
+}
+
+/// `value` with its text, which is UTF-8, in `encoding`.
+fn in_encoding(value: &ValueRef<'_>, encoding: TextEncoding) -> Value {
+    let ValueRef::Text(bytes) = value else {
+        return value.to_value();
+    };
+    let units = std::str::from_utf8(bytes).unwrap().encode_utf16();
+    match encoding {
+        TextEncoding::Utf8 => value.to_value(),
+        TextEncoding::Utf16Le => Value::Text(units.flat_map(|unit| unit.to_le_bytes()).collect()),
+        TextEncoding::Utf16Be => Value::Text(units.flat_map(|unit| unit.to_be_bytes()).collect()),
+    }
+}
+
+fn format(number: u32) -> SchemaFormat {
+    SchemaFormat::new(number).unwrap()
+}

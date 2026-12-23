@@ -1,0 +1,334 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::bytes::{get_u16, get_u32, put_u16, put_u32};
+use crate::error::FormatError;
+use crate::geometry::{
+    number_or_zero, PageGeometry, PageNumber, PageSize, MAX_KEY_FRACTION, MIN_PAYLOAD_FRACTION,
+};
+
+/// The bytes of the database header at the start of the first page, before the page header of its tree.
+pub const DATABASE_HEADER_LENGTH: usize = 100;
+
+const MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// SQLite 3.55.0, the version this port follows, in the form of `SQLITE_VERSION_NUMBER`.
+const LIBRARY_VERSION: u32 = 3_055_000;
+
+/// The header of a database: the first 100 bytes of its first page.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DatabaseHeader {
+    /// The size of the pages.
+    pub geometry: PageGeometry,
+    /// The version a program has to know to write the file. One that does not may still read it.
+    pub write_version: WriteVersion,
+    /// The version a program has to know to read the file.
+    pub read_version: FormatVersion,
+    /// Counts the transactions that changed the file, so that another program sees that its cache is old.
+    pub change_counter: u32,
+    /// The pages of the database, as the last program that knew this field left it. See `stated_page_count`.
+    pub page_count: u32,
+    /// The change counter at the time `page_count` was written.
+    pub version_valid_for: u32,
+    /// The version of the library that wrote `page_count`.
+    pub library_version: u32,
+    /// The encoding of every text in the database.
+    pub encoding: TextEncoding,
+    /// What the layers above the pager keep here.
+    pub fields: HeaderFields,
+}
+
+/// The fields of the header that no layer but those above the pager reads or changes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HeaderFields {
+    /// The fields of the trees.
+    pub tree: TreeFields,
+    /// The fields of the caller of the trees.
+    pub caller: CallerFields,
+}
+
+/// The fields of the header that the trees write, as pages come, go, and move.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TreeFields {
+    /// The first trunk page of the freelist.
+    pub first_trunk: Option<PageNumber>,
+    /// The pages of the freelist, trunks and leaves.
+    pub free_page_count: u32,
+    /// The largest root page of a tree in a database with auto-vacuum, `None` in one without.
+    pub largest_root: Option<PageNumber>,
+}
+
+/// The fields of the header that the caller of the trees writes. The trees read `is_incremental_vacuum` alone.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CallerFields {
+    /// Changes with every change of the schema, so that a prepared statement sees that it is old.
+    pub schema_cookie: u32,
+    /// What the records and the schema of the database may use.
+    pub schema_format: SchemaFormat,
+    /// The size of the page cache its user suggests, in pages. SQLite takes the absolute value of a negative one, and 0
+    /// for no suggestion.
+    pub default_cache_size: i32,
+    /// A number of the user, `PRAGMA user_version`.
+    pub user_version: i32,
+    /// The program the file belongs to, `PRAGMA application_id`.
+    pub application_id: i32,
+    /// Whether a database with auto-vacuum gives pages back only when asked to. A damaged file can say so without a
+    /// largest root.
+    pub is_incremental_vacuum: bool,
+}
+
+/// A version of the file format, which says how a program keeps its transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FormatVersion {
+    /// Version 1: by a rollback journal.
+    RollbackJournal,
+    /// Version 2: by a write-ahead log.
+    WriteAheadLog,
+}
+
+/// The version of the file format a program has to know to write a database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WriteVersion {
+    /// A version that SQLite 3.55.0 knows.
+    Known(FormatVersion),
+    /// The number of a later version.
+    Unknown(u8),
+}
+
+/// The encoding of every text of a database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TextEncoding {
+    /// UTF-8.
+    Utf8,
+    /// UTF-16 with the low byte first.
+    Utf16Le,
+    /// UTF-16 with the high byte first.
+    Utf16Be,
+}
+
+/// The format of the schema, from 0 in a database without one to 4, the newest, which knows descending indexes and
+/// the integers 0 and 1 without content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SchemaFormat(u32);
+
+/// When a database gives its free pages back to the file system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AutoVacuum {
+    /// Never: free pages wait in the freelist.
+    Off,
+    /// At each commit.
+    Full,
+    /// When its user asks for it.
+    Incremental,
+}
+
+/// What a new database is made of, fixed once it holds a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NewDatabase {
+    /// The size of its pages.
+    pub geometry: PageGeometry,
+    /// The encoding of its texts.
+    pub encoding: TextEncoding,
+    /// When it gives free pages back.
+    pub auto_vacuum: AutoVacuum,
+}
+
+impl DatabaseHeader {
+    /// The header of a database that holds its first page alone and that no transaction has committed yet.
+    pub fn new(database: &NewDatabase) -> DatabaseHeader {
+        let largest_root = match database.auto_vacuum {
+            AutoVacuum::Off => None,
+            AutoVacuum::Full | AutoVacuum::Incremental => Some(PageNumber::FIRST),
+        };
+        DatabaseHeader {
+            geometry: database.geometry,
+            write_version: WriteVersion::Known(FormatVersion::RollbackJournal),
+            read_version: FormatVersion::RollbackJournal,
+            change_counter: 0,
+            page_count: 1,
+            version_valid_for: 0,
+            library_version: LIBRARY_VERSION,
+            encoding: database.encoding,
+            fields: HeaderFields {
+                tree: TreeFields { first_trunk: None, free_page_count: 0, largest_root },
+                caller: CallerFields {
+                    schema_cookie: 0,
+                    schema_format: SchemaFormat(4),
+                    default_cache_size: 0,
+                    user_version: 0,
+                    application_id: 0,
+                    is_incremental_vacuum: database.auto_vacuum == AutoVacuum::Incremental,
+                },
+            },
+        }
+    }
+
+    /// The header at the start of `page`. As in SQLite, a text encoding of 0, which a database without a schema has,
+    /// reads as UTF-8, and a version of 0 as the first one.
+    pub fn parse(page: &[u8]) -> Result<DatabaseHeader, FormatError> {
+        let Some(header) = page.get(..DATABASE_HEADER_LENGTH) else {
+            return Err(FormatError::HeaderLength { length: page.len() });
+        };
+        if header[..16] != MAGIC[..] {
+            return Err(FormatError::Magic);
+        }
+        let Some(read_version) = FormatVersion::from_number(header[19]) else {
+            return Err(FormatError::ReadVersion { version: header[19] });
+        };
+        if header[21..24] != payload_fractions()[..] {
+            return Err(FormatError::PayloadFractions);
+        }
+        let number = |offset: usize| get_u32(header, offset).unwrap_or(0);
+        Ok(DatabaseHeader {
+            geometry: PageGeometry::new(parse_page_size(header)?, header[20])?,
+            write_version: match FormatVersion::from_number(header[18]) {
+                Some(version) => WriteVersion::Known(version),
+                None => WriteVersion::Unknown(header[18]),
+            },
+            read_version,
+            change_counter: number(24),
+            page_count: number(28),
+            version_valid_for: number(92),
+            library_version: number(96),
+            encoding: TextEncoding::from_number(number(56))?,
+            fields: HeaderFields {
+                tree: TreeFields {
+                    first_trunk: PageNumber::new(number(32)),
+                    free_page_count: number(36),
+                    largest_root: PageNumber::new(number(52)),
+                },
+                caller: CallerFields {
+                    schema_cookie: number(40),
+                    schema_format: SchemaFormat::new(number(44))?,
+                    default_cache_size: number(48).cast_signed(),
+                    user_version: number(60).cast_signed(),
+                    application_id: number(68).cast_signed(),
+                    is_incremental_vacuum: number(64) != 0,
+                },
+            },
+        })
+    }
+
+    /// Writes the header to the start of `page`, which has at least 100 bytes. The bytes 72 to 91, which the format
+    /// reserves, stay as they are.
+    pub fn write_to(&self, page: &mut [u8]) {
+        page[..16].copy_from_slice(MAGIC);
+        // 65536 does not fit into two bytes and stands there as 1.
+        let page_size = u16::try_from(self.geometry.page_size()).unwrap_or(1);
+        put_u16(page, 16, page_size);
+        page[18] = match self.write_version {
+            WriteVersion::Known(version) => version.number(),
+            WriteVersion::Unknown(number) => number,
+        };
+        page[19] = self.read_version.number();
+        page[20] = self.geometry.reserved();
+        page[21..24].copy_from_slice(&payload_fractions());
+        put_u32(page, 24, self.change_counter);
+        put_u32(page, 28, self.page_count);
+        let tree = &self.fields.tree;
+        put_u32(page, 32, number_or_zero(tree.first_trunk));
+        put_u32(page, 36, tree.free_page_count);
+        put_u32(page, 52, number_or_zero(tree.largest_root));
+        let caller = &self.fields.caller;
+        put_u32(page, 40, caller.schema_cookie);
+        put_u32(page, 44, caller.schema_format.get());
+        put_u32(page, 48, caller.default_cache_size.cast_unsigned());
+        put_u32(page, 56, self.encoding.number());
+        put_u32(page, 60, caller.user_version.cast_unsigned());
+        put_u32(page, 64, u32::from(caller.is_incremental_vacuum));
+        put_u32(page, 68, caller.application_id.cast_unsigned());
+        put_u32(page, 92, self.version_valid_for);
+        put_u32(page, 96, self.library_version);
+    }
+
+    /// The page count of the header, or `None` where a program that does not know the field wrote the file last, so
+    /// that the size of the file counts.
+    pub fn stated_page_count(&self) -> Option<u32> {
+        if self.page_count == 0 || self.change_counter != self.version_valid_for {
+            return None;
+        }
+        Some(self.page_count)
+    }
+
+    /// Marks a commit that leaves `page_count` pages: counts the change and states who wrote it.
+    pub fn record_commit(&mut self, page_count: u32) {
+        self.change_counter = self.change_counter.wrapping_add(1);
+        self.version_valid_for = self.change_counter;
+        self.library_version = LIBRARY_VERSION;
+        self.page_count = page_count;
+    }
+}
+
+impl HeaderFields {
+    /// When the database gives its free pages back.
+    pub fn auto_vacuum(&self) -> AutoVacuum {
+        if self.tree.largest_root.is_none() {
+            return AutoVacuum::Off;
+        }
+        if self.caller.is_incremental_vacuum { AutoVacuum::Incremental } else { AutoVacuum::Full }
+    }
+}
+
+impl FormatVersion {
+    fn from_number(number: u8) -> Option<FormatVersion> {
+        match number {
+            0 | 1 => Some(FormatVersion::RollbackJournal),
+            2 => Some(FormatVersion::WriteAheadLog),
+            _ => None,
+        }
+    }
+
+    fn number(self) -> u8 {
+        match self {
+            FormatVersion::RollbackJournal => 1,
+            FormatVersion::WriteAheadLog => 2,
+        }
+    }
+}
+
+impl TextEncoding {
+    fn from_number(number: u32) -> Result<TextEncoding, FormatError> {
+        match number {
+            0 | 1 => Ok(TextEncoding::Utf8),
+            2 => Ok(TextEncoding::Utf16Le),
+            3 => Ok(TextEncoding::Utf16Be),
+            _ => Err(FormatError::TextEncoding { number }),
+        }
+    }
+
+    fn number(self) -> u32 {
+        match self {
+            TextEncoding::Utf8 => 1,
+            TextEncoding::Utf16Le => 2,
+            TextEncoding::Utf16Be => 3,
+        }
+    }
+}
+
+impl SchemaFormat {
+    /// The format `number`. One above 4 is `FormatError::SchemaFormat`.
+    pub fn new(number: u32) -> Result<SchemaFormat, FormatError> {
+        if number > 4 {
+            return Err(FormatError::SchemaFormat { number });
+        }
+        Ok(SchemaFormat(number))
+    }
+
+    /// The number of the format, 0 to 4.
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// The bytes 21 to 23: how much of a page a key fills at most and at least, and a row at least.
+fn payload_fractions() -> [u8; 3] {
+    [MAX_KEY_FRACTION, MIN_PAYLOAD_FRACTION, MIN_PAYLOAD_FRACTION]
+}
+
+fn parse_page_size(header: &[u8]) -> Result<PageSize, FormatError> {
+    match get_u16(header, 16).unwrap_or(0) {
+        1 => PageSize::new(65536),
+        bytes => PageSize::new(u32::from(bytes)),
+    }
+}
