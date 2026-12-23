@@ -38,14 +38,14 @@ const checkRecoveryBySqlite = async (bench, journalMode) =>
 
   // A commit first, so that the modes that keep the journal begin the next one over an old one.
   await expectAnswer(pager, 'begin reserved', 'ok');
-  await replaceText({ bench: bench, pager: pager, pageSize: PAGE_SIZE, oldText: OLD_TEXT, newText: NEW_TEXT });
+  await replaceText({ pager: pager, oldText: OLD_TEXT, newText: NEW_TEXT });
   await expectAnswer(pager, 'commit', 'ok');
   await expectAnswer(pager, 'end', 'ok');
   const pagesBefore = await loadFilePages(bench, PAGE_SIZE);
 
   await expectAnswer(pager, 'begin reserved', 'ok');
   await expectAnswer(pager, 'append', `ok ${pagesBefore.length + 1}`);
-  await replaceText({ bench: bench, pager: pager, pageSize: PAGE_SIZE, oldText: NEW_TEXT, newText: 'cccc' });
+  await replaceText({ pager: pager, oldText: NEW_TEXT, newText: 'cccc' });
   await pager.kill();
   await expectHalfWritten(bench, pagesBefore);
 

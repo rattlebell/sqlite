@@ -8,6 +8,9 @@ import { startLiveProgram } from './live-program.mjs';
 
 export const NO_FILE = 'no such file';
 
+// The pages the pager keeps in memory unless a case names a limit: enough to hold every change until its commit.
+export const LARGE_CACHE = 500;
+
 const DATABASE_NAME = 'test.db';
 const SQLITE_ANSWER_END = '-- end of the answer';
 const SHOWN_LENGTH = 160;
@@ -103,7 +106,7 @@ export const openBench = async (programs) =>
     startPager: async (settings = {}) =>
     {
       const pager = startTestProgram('pager');
-      const { databaseName = DATABASE_NAME, journalMode = 'delete', cacheLimit = 500 } = settings;
+      const { databaseName = DATABASE_NAME, journalMode = 'delete', cacheLimit = LARGE_CACHE } = settings;
       await expectAnswer(pager, `open ${databaseName} ${journalMode} ${cacheLimit}`, 'ok');
 
       return pager;
@@ -196,15 +199,19 @@ export const loadFilePages = async (bench, pageSize) =>
   );
 };
 
-export const expectFilePages = async (bench, pageSize, expectedPages) =>
+const expectPages = (pages, expectedPages, source) =>
 {
-  const pages = await loadFilePages(bench, pageSize);
-  assert.equal(pages.length, expectedPages.length, 'the number of pages in the file');
+  assert.equal(pages.length, expectedPages.length, `the number of pages in ${source}`);
 
   for (const [i, expectedPage] of expectedPages.entries())
   {
-    expectText(pages[i], expectedPage, `page ${i + 1} of the file`);
+    expectText(pages[i], expectedPage, `page ${i + 1} of ${source}`);
   }
+};
+
+export const expectFilePages = async (bench, pageSize, expectedPages) =>
+{
+  expectPages(await loadFilePages(bench, pageSize), expectedPages, 'the file');
 };
 
 // The pages as a pager in a transaction reads them, each in hex.
@@ -226,12 +233,7 @@ export const loadPagerPages = async (pager) =>
 // Needs a pager in a transaction.
 export const expectPagerPages = async (pager, expectedPages) =>
 {
-  await expectAnswer(pager, 'page_count', `ok ${expectedPages.length}`);
-
-  for (const [i, expectedPage] of expectedPages.entries())
-  {
-    await expectAnswer(pager, `read ${i + 1}`, `ok ${expectedPage}`);
-  }
+  expectPages(await loadPagerPages(pager), expectedPages, 'the pager');
 };
 
 export const expectPagesInTransaction = async (pager, expectedPages) =>

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { stat } from 'node:fs/promises';
 
-import { expectAnswer, loadFilePages, loadPagerPages } from './bench.mjs';
-import { createNotes, OLD_TEXT, replaceTextBySql, replaceTextOnPages } from './notes.mjs';
+import { expectAnswer, LARGE_CACHE, loadFilePages } from './bench.mjs';
+import { createNotes, OLD_TEXT, replaceText, replaceTextBySql } from './notes.mjs';
 
 export const LOG_HEADER_LENGTH = 32;
 export const FRAME_HEADER_LENGTH = 24;
@@ -57,7 +57,7 @@ export const commitHeaderField = async (pager, field, value) =>
 // A writer changes the notes of a database in WAL mode, through the pager or through sqlite3, and checkpoints only when
 // told. replace puts newText at the start of every note in place of the text there.
 
-export const createPagerWriter = async (bench, cacheLimit) =>
+export const createPagerWriter = async (bench, cacheLimit = LARGE_CACHE) =>
 {
   const pager = await bench.startPager({ cacheLimit: cacheLimit });
   await expectAnswer(pager, 'change auto_checkpoint_frames 0', 'ok');
@@ -75,8 +75,7 @@ export const createPagerWriter = async (bench, cacheLimit) =>
 
     replace: async (newText) =>
     {
-      const pages = await loadPagerPages(pager);
-      await replaceTextOnPages({ pager: pager, pages: pages, oldText: text, newText: newText });
+      await replaceText({ pager: pager, oldText: text, newText: newText });
       text = newText;
     },
 
@@ -100,7 +99,7 @@ export const createPagerWriter = async (bench, cacheLimit) =>
   return writer;
 };
 
-export const createSqliteWriter = async (bench, cacheLimit) =>
+export const createSqliteWriter = async (bench, cacheLimit = LARGE_CACHE) =>
 {
   const sqlite = bench.startSqlite();
   await expectAnswer(sqlite, `PRAGMA cache_size = ${cacheLimit}; PRAGMA wal_autocheckpoint = 0;`, '0');

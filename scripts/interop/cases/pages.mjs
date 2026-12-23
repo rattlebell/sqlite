@@ -38,7 +38,7 @@ const checkCommit = async (bench, journalMode) =>
 
   const pager = await bench.startPager({ journalMode: journalMode, cacheLimit: 3 });
   await expectAnswer(pager, 'begin reserved', 'ok');
-  await replaceText({ bench: bench, pager: pager, pageSize: PAGE_SIZE, oldText: OLD_TEXT, newText: NEW_TEXT });
+  await replaceText({ pager: pager, oldText: OLD_TEXT, newText: NEW_TEXT });
   await expectAnswer(pager, 'commit', 'ok');
   await expectAnswer(pager, 'end', 'ok');
 
@@ -54,21 +54,19 @@ const expectNotesAfter = async (pager, sqlite, text) =>
 const checkSavepoints = async (bench) =>
 {
   const sqlite = await startSqliteWithNotes(bench, PAGE_SIZE);
-  const change = { bench: bench, pageSize: PAGE_SIZE, oldText: OLD_TEXT };
 
-  // The file has the old pages until the commit, so each change finds the places of the old text there.
   const pager = await bench.startPager();
   await expectAnswer(pager, 'begin reserved', 'ok');
-  await replaceText({ ...change, pager: pager, newText: NEW_TEXT });
+  await replaceText({ pager: pager, oldText: OLD_TEXT, newText: NEW_TEXT });
   await expectAnswer(pager, 'savepoint', 'ok 0');
-  await replaceText({ ...change, pager: pager, newText: 'cccc' });
+  await replaceText({ pager: pager, oldText: NEW_TEXT, newText: 'cccc' });
   await expectAnswer(pager, 'rollback_to 0', 'ok');
   await expectAnswer(pager, 'release 0', 'ok');
   await expectAnswer(pager, 'commit', 'ok');
   await expectNotesAfter(pager, sqlite, NEW_TEXT);
 
   await expectAnswer(pager, 'begin reserved', 'ok');
-  await replaceText({ ...change, pager: pager, oldText: NEW_TEXT, newText: 'dddd' });
+  await replaceText({ pager: pager, oldText: NEW_TEXT, newText: 'dddd' });
   await expectAnswer(pager, 'rollback', 'ok');
   await expectNotesAfter(pager, sqlite, NEW_TEXT);
 };

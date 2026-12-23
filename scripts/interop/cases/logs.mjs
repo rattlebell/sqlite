@@ -18,8 +18,6 @@ import {
 } from '../logs.mjs';
 import { expectNotes, OLD_TEXT } from '../notes.mjs';
 
-const LARGE_CACHE = 500;
-
 // Small enough that a transaction writes pages into the log before its commit.
 const SMALL_CACHE = 3;
 
@@ -30,7 +28,6 @@ const pageSizes = [512, 4096, 65536];
 const leftLogs = [
   {
     name: 'several commits',
-    cacheLimit: LARGE_CACHE,
     text: 'dddd',
     version: 0,
     leave: async ({ writer }) =>
@@ -42,7 +39,6 @@ const leftLogs = [
   },
   {
     name: 'a whole checkpoint',
-    cacheLimit: LARGE_CACHE,
     text: 'cccc',
     version: 0,
     leave: async ({ writer }) =>
@@ -54,7 +50,6 @@ const leftLogs = [
   },
   {
     name: 'a checkpoint that was killed halfway',
-    cacheLimit: LARGE_CACHE,
     text: 'cccc',
     version: 0,
     leave: async ({ writer, bench, pageSize }) =>
@@ -78,7 +73,6 @@ const leftLogs = [
   },
   {
     name: 'a new start over old frames',
-    cacheLimit: LARGE_CACHE,
     text: 'bbbb',
     version: 7,
     leave: async ({ writer, bench }) =>
@@ -127,7 +121,6 @@ const leftLogs = [
 // Only sqlite3 lets others read while it writes, and so cannot always copy the whole log.
 const heldUpLog = {
   name: 'a checkpoint that a reader held up',
-  cacheLimit: LARGE_CACHE,
   text: 'cccc',
   version: 0,
   leave: async ({ writer, bench }) =>
@@ -247,7 +240,7 @@ const tornLogs = [
 const checkTornLog = async (bench, createWriter, tornLog) =>
 {
   await createWalNotes(bench, TORN_PAGE_SIZE);
-  const writer = await createWriter(bench, LARGE_CACHE);
+  const writer = await createWriter(bench);
   await commitText(writer, 'bbbb');
   const lastCommitStart = await loadLogSize(bench);
   await commitText(writer, 'cccc');
@@ -267,7 +260,7 @@ const checkTornLog = async (bench, createWriter, tornLog) =>
 const checkLostCommits = async (bench) =>
 {
   await createWalNotes(bench, TORN_PAGE_SIZE);
-  const writer = await createPagerWriter(bench, LARGE_CACHE);
+  const writer = await createPagerWriter(bench);
   await writer.setVersionAlone(1);
   await writer.setVersionAlone(2);
   await writer.setVersionAlone(3);
@@ -276,7 +269,7 @@ const checkLostCommits = async (bench) =>
   assert.equal(log.length, LOG_HEADER_LENGTH + 3 * FRAME_LENGTH, 'the bytes of a log of three frames');
   await writeFile(bench.walPath, flipByte(log, LOG_HEADER_LENGTH + FRAME_LENGTH + FRAME_HEADER_LENGTH));
 
-  const pager = await createPagerWriter(bench, LARGE_CACHE);
+  const pager = await createPagerWriter(bench);
   await pager.setVersionAlone(2);
   await pager.program.kill();
   const goodLength = LOG_HEADER_LENGTH + 2 * FRAME_LENGTH;
