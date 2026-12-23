@@ -1,0 +1,116 @@
+#![dialect(Rust)]
+
+//! What concerns a database as a whole: transactions, its trees, its header, and its pages.
+
+use rattlebell__sqlite_format::{PageNumber, SchemaFormat, Value};
+
+use crate::core::conversion::encoded;
+use crate::core::database::DatabaseId;
+use crate::error::{StatementFailure, VmError};
+use crate::machine::run::Run;
+use crate::program::declaration::Root;
+use crate::program::handle::Register;
+use crate::program::instruction::{HeaderField, OtherStatements, TransactionAction};
+
+impl Run<'_> {
+    /// `OP_AutoCommit`, `OP_Savepoint`. What can end the transaction or undo changes closes the cursors on stored
+    /// trees, which open again with their next use.
+    pub(super) fn transact(&mut self, action: &TransactionAction) -> Result<(), StatementFailure> {
+        match action {
+            TransactionAction::Begin | TransactionAction::Savepoint(_) => {}
+            TransactionAction::Commit
+            | TransactionAction::Rollback
+            | TransactionAction::Release(_)
+            | TransactionAction::RollbackTo(_) => self.execution.close_stored_cursors(self.session),
+        }
+        // A rollback can bring an older schema format back.
+        self.record_format = None;
+        let settled = self.session.transact(self.context.statement, action);
+        self.aborted.extend(settled.aborted);
+        settled.failure.map_or(Ok(()), Err)
+    }
+
+    /// `OP_Destroy`.
+    pub(super) fn drop_tree(&mut self, database: DatabaseId, root: Root, into: Register) -> Result<(), VmError> {
+        self.session.require_no_other(self.context.statement, OtherStatements::Any)?;
+        let root = self.root_page(root)?;
+        // No tree can move to another root under an open cursor.
+        self.execution.close_stored_cursors(self.session);
+        let moved = self.session.database_to_change(database)?.trees_to_change().drop_tree(root)?;
+        self.set_integer(into, moved.map_or(0, |moved| moved.from.get().into()));
+        Ok(())
+    }
+
+    /// `OP_ReadCookie`. The fields of a database without a page are 0.
+    pub(super) fn read_header(
+        &mut self,
+        database: DatabaseId,
+        field: HeaderField,
+        into: Register,
+    ) -> Result<(), VmError> {
+        let header = self.session.database(database)?.trees().header()?;
+        let value = header.map_or(0, |header| {
+            let fields = header.fields.caller;
+            match field {
+                // SQLite reads each field into an `int`.
+                HeaderField::SchemaCookie => fields.schema_cookie as i32,
+                HeaderField::SchemaFormat => fields.schema_format.get() as i32,
+                HeaderField::DefaultCacheSize => fields.default_cache_size,
+                HeaderField::UserVersion => fields.user_version,
+                HeaderField::ApplicationId => fields.application_id,
+                HeaderField::IncrementalVacuum => fields.is_incremental_vacuum.into(),
+            }
+        });
+        self.set_integer(into, value.into());
+        Ok(())
+    }
+
+    /// `OP_SetCookie`.
+    pub(super) fn write_header(
+        &mut self,
+        database: DatabaseId,
+        field: HeaderField,
+        value: Register,
+    ) -> Result<(), VmError> {
+        let value = self.integer(value) as i32;
+        self.record_format = None;
+        let trees = self.session.database_to_change(database)?.trees();
+        let written = match field {
+            HeaderField::SchemaCookie => {
+                trees.update_caller_fields(|fields| fields.schema_cookie = value as u32)
+            }
+            HeaderField::SchemaFormat => {
+                let format = SchemaFormat::new(value as u32).map_err(|_| VmError::UnknownSchemaFormat)?;
+                trees.update_caller_fields(|fields| fields.schema_format = format)
+            }
+            HeaderField::DefaultCacheSize => {
+                trees.update_caller_fields(|fields| fields.default_cache_size = value)
+            }
+            HeaderField::UserVersion => trees.update_caller_fields(|fields| fields.user_version = value),
+            HeaderField::ApplicationId => trees.update_caller_fields(|fields| fields.application_id = value),
+            HeaderField::IncrementalVacuum => {
+                trees.update_caller_fields(|fields| fields.is_incremental_vacuum = value != 0)
+            }
+        };
+        Ok(written?)
+    }
+
+    /// `OP_IntegrityCk`.
+    pub(super) fn check_integrity(
+        &mut self,
+        database: DatabaseId,
+        roots: &[PageNumber],
+        budget: Register,
+        into: Register,
+    ) -> Result<(), VmError> {
+        let most = self.integer(budget).max(0);
+        let limit = usize::try_from(most).unwrap_or(usize::MAX);
+        let faults = self.session.database(database)?.trees().check_integrity(roots, limit)?;
+        self.set_integer(budget, most.saturating_sub(faults.len() as i64));
+        let lines: Vec<String> = faults.iter().map(ToString::to_string).collect();
+        if lines.is_empty() {
+            return self.put(into, Value::Null);
+        }
+        self.put(into, Value::Text(encoded(lines.join("\n"), self.context.program.encoding)))
+    }
+}
