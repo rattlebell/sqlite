@@ -53,13 +53,31 @@ const expectTreesEntries = async (trees, encoding, entriesByTree) =>
   await expectAnswer(trees, 'end', 'ok');
 };
 
+// The batches of a case, with the model they leave. applyNext applies the next batch to a store and counts the
+// round itself.
+const startBatches = (bench, layout, seed) =>
+{
+  bench.steps.push(`seed ${seed}`);
+  const random = createRandom(seed);
+  const model = createModel();
+  let round = 0;
+
+  const applyNext = async (store) =>
+  {
+    const batch = buildBatch(random, model, layout, round);
+    // sqlite3 counts the cookie up by one for each change of the schema, so a thousand more is always new.
+    await store.applyBatch(batch, 1000 * (round + 1));
+    round += 1;
+  };
+
+  return { model: model, applyNext: applyNext };
+};
+
 // Applies one batch by each writer in turn, 'sqlite3' or 'trees', and compares after each round of checkedRounds.
 const checkBatches = async (bench, params) =>
 {
   const { layout, seed, writers, checkedRounds } = params;
-  bench.steps.push(`seed ${seed}`);
-  const random = createRandom(seed);
-  const model = createModel();
+  const { model, applyNext } = startBatches(bench, layout, seed);
   const sqlite = bench.startSqlite();
   const trees = await bench.startTrees(layout);
   const stores = { sqlite3: createSqliteStore(sqlite), trees: createTreesStore(trees, layout.encoding) };
@@ -71,8 +89,7 @@ const checkBatches = async (bench, params) =>
 
   for (const [round, writer] of writers.entries())
   {
-    // sqlite3 counts the cookie up by one for each change of the schema, so a thousand more is always new.
-    await stores[writer].applyBatch(buildBatch(random, model, layout, round), 1000 * (round + 1));
+    await applyNext(stores[writer]);
 
     if (checkedRounds.includes(round))
     {
@@ -87,49 +104,31 @@ const KILL_ROUND_COUNT = 5;
 // checkpoint of SQLite's own rule, from 1000 frames on, came before.
 const checkBatchesBetweenKills = async (bench, layout, seed) =>
 {
-  bench.steps.push(`seed ${seed}`);
-  const random = createRandom(seed);
-  const model = createModel();
-  const schemaCookies = Array.from({ length: 2 * KILL_ROUND_COUNT }, (_, round) => 1000 * (round + 1));
+  const { model, applyNext } = startBatches(bench, layout, seed);
+  let sqlite = bench.startSqlite();
+  await applyLayout(sqlite, layout);
+  await expectAnswer(sqlite, 'PRAGMA journal_mode = wal;', 'wal');
 
-  for (const [round, schemaCookie] of schemaCookies.entries())
+  for (let i = 0; i < KILL_ROUND_COUNT; i += 1)
   {
-    const buildNextBatch = () => buildBatch(random, model, layout, round);
+    await applyNext(createSqliteStore(sqlite));
+    const entriesByTree = await loadSqliteEntries(sqlite, model);
+    await sqlite.kill();
 
-    if (round % 2 === 0)
-    {
-      const sqlite = bench.startSqlite();
-
-      if (round === 0)
-      {
-        await applyLayout(sqlite, layout);
-        await expectAnswer(sqlite, 'PRAGMA journal_mode = wal;', 'wal');
-      }
-      else
-      {
-        await loadSqliteEntries(sqlite, model);
-      }
-
-      await createSqliteStore(sqlite).applyBatch(buildNextBatch(), schemaCookie);
-      const entriesByTree = await loadSqliteEntries(sqlite, model);
-      await sqlite.kill();
-
-      const trees = await bench.startTrees(layout);
-      await expectTreesEntries(trees, layout.encoding, entriesByTree);
-      await trees.kill();
-    }
-    else
-    {
-      const trees = await bench.startTrees(layout);
-      await createTreesStore(trees, layout.encoding).applyBatch(buildNextBatch(), schemaCookie);
-      await trees.kill();
-    }
-
+    const treesToCheck = await bench.startTrees(layout);
+    await expectTreesEntries(treesToCheck, layout.encoding, entriesByTree);
+    await treesToCheck.kill();
     assert.ok(existsSync(bench.walPath), 'a kill leaves the log');
+
+    const treesToWrite = await bench.startTrees(layout);
+    await applyNext(createTreesStore(treesToWrite, layout.encoding));
+    await treesToWrite.kill();
+    assert.ok(existsSync(bench.walPath), 'a kill leaves the log');
+
+    sqlite = bench.startSqlite();
+    await loadSqliteEntries(sqlite, model);
   }
 
-  const sqlite = bench.startSqlite();
-  await loadSqliteEntries(sqlite, model);
   await expectWholeFile(bench, sqlite, layout.pageSize);
 };
 

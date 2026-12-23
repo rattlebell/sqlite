@@ -244,7 +244,7 @@ const checkSeenCommits = async (bench) =>
   await expectPagerPages(pager, await loadFilePages(bench, PAGE_SIZE));
 
   await expectNotes(sqlite, NEW_TEXT);
-  await replaceText({ bench: bench, pager: pager, pageSize: PAGE_SIZE, oldText: NEW_TEXT, newText: OLD_TEXT });
+  await replaceText({ pager: pager, oldText: NEW_TEXT, newText: OLD_TEXT });
   await expectAnswer(pager, 'commit', 'ok');
   await expectAnswer(pager, 'end', 'ok');
   await expectNotes(sqlite, OLD_TEXT);

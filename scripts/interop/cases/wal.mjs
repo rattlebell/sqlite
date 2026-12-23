@@ -27,7 +27,6 @@ import {
 import { expectNotes, NEW_TEXT, replaceTextBySql, startSqliteWithNotes } from '../notes.mjs';
 
 const PAGE_SIZE = 1024;
-const CACHE_LIMIT = 500;
 
 const synchronousNames = ['off', 'normal', 'full', 'extra'];
 const checkpointModes = ['passive', 'full', 'restart', 'truncate'];
@@ -49,7 +48,7 @@ const expectModeAndNotes = async (bench, mode, text) =>
 const checkConversionToWal = async (bench) =>
 {
   const sqlite = await startSqliteWithNotes(bench, PAGE_SIZE);
-  const writer = await createPagerWriter(bench, CACHE_LIMIT);
+  const writer = await createPagerWriter(bench);
   await expectAnswer(writer.program, 'checkpoint passive', 'ok none');
   await expectAnswer(writer.program, 'convert_to wal', 'ok');
   await expectNoLog(bench, 'before the first transaction in WAL mode');
@@ -67,7 +66,7 @@ const checkConversionToWal = async (bench) =>
 const writeTwoCommits = async (bench, createWriter) =>
 {
   await createWalNotes(bench, PAGE_SIZE);
-  const writer = await createWriter(bench, CACHE_LIMIT);
+  const writer = await createWriter(bench);
   await commitText(writer, NEW_TEXT);
   await commitText(writer, 'cccc');
 
@@ -130,7 +129,7 @@ const checkConversionsBySqlite = async (bench) =>
 const checkCleanEnd = async (bench, synchronous) =>
 {
   await createWalNotes(bench, PAGE_SIZE);
-  const writer = await createPagerWriter(bench, CACHE_LIMIT);
+  const writer = await createPagerWriter(bench);
   await expectAnswer(writer.program, `change synchronous ${synchronous}`, 'ok');
   await commitText(writer, NEW_TEXT);
   await writer.setVersionAlone(7);
@@ -193,7 +192,7 @@ const checkCheckpoint = async (bench, mode, openLog) =>
 const checkShrinkingCheckpoint = async (bench) =>
 {
   await createWalNotes(bench, PAGE_SIZE);
-  const writer = await createSqliteWriter(bench, CACHE_LIMIT);
+  const writer = await createSqliteWriter(bench);
   await expectAnswer(writer.program, 'DELETE FROM note WHERE id > 20; VACUUM;', '');
   await writer.program.kill();
   const sizeBefore = (await stat(bench.databasePath)).size;
@@ -208,7 +207,7 @@ const checkAutoCheckpoint = async (bench) =>
 {
   await createWalNotes(bench, PAGE_SIZE);
   const pagesBefore = await loadFilePages(bench, PAGE_SIZE);
-  const writer = await createPagerWriter(bench, CACHE_LIMIT);
+  const writer = await createPagerWriter(bench);
   await commitText(writer, NEW_TEXT);
   await expectFilePages(bench, PAGE_SIZE, pagesBefore);
 
