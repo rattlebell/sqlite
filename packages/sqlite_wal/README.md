@@ -6,7 +6,7 @@ pages of each transaction, so that the database file itself changes only at a ch
 database as it was when the transaction began. A single process uses the log at a time. Every fault is an `Err`, never a
 panic, and no error holds a path or content.
 
-Most callers want `rattlebell__sqlite_pager`, which drives this package for a database in WAL mode.
+`rattlebell__sqlite_pager` does not build on this package yet, and refuses a database in WAL mode until it does.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
