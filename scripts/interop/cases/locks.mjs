@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 
-import { expectAnswer, expectPagerPages, loadFilePages } from '../bench.mjs';
+import { expectAnswer, expectPagerPages, expectPagesInTransaction, loadFilePages } from '../bench.mjs';
 import { createWalNotes } from '../logs.mjs';
-import { createNotes, expectNotes, NEW_TEXT, OLD_TEXT, replaceText } from '../notes.mjs';
+import {
+  createNotes,
+  expectNotes,
+  NEW_TEXT,
+  OLD_TEXT,
+  replaceText,
+  replaceTextBySql,
+  startSqliteWithNotes,
+} from '../notes.mjs';
 
 const PAGE_SIZE = 1024;
 const BUSY = 'busy';
@@ -227,15 +235,11 @@ const checkWalLock = async (bench, isHeldByPager) =>
 // Both programs keep pages in memory between their transactions, and have to see that these are old.
 const checkSeenCommits = async (bench) =>
 {
-  const sqlite = bench.startSqlite();
-  await expectAnswer(sqlite, `PRAGMA page_size = ${PAGE_SIZE};`, '');
-  await createNotes(sqlite);
+  const sqlite = await startSqliteWithNotes(bench, PAGE_SIZE);
   const pager = await bench.startPager();
-  await expectAnswer(pager, 'begin read', 'ok');
-  await expectPagerPages(pager, await loadFilePages(bench, PAGE_SIZE));
-  await expectAnswer(pager, 'end', 'ok');
+  await expectPagesInTransaction(pager, await loadFilePages(bench, PAGE_SIZE));
 
-  await expectAnswer(sqlite, `UPDATE note SET body = '${NEW_TEXT}' || substr(body, 5);`, '');
+  await replaceTextBySql(sqlite, NEW_TEXT);
   await expectAnswer(pager, 'begin reserved', 'ok');
   await expectPagerPages(pager, await loadFilePages(bench, PAGE_SIZE));
 
