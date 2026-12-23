@@ -28,6 +28,9 @@ const readSqliteAnswer = async (readLine) =>
   return lines.join('\n');
 };
 
+// Whether sqlite3 answered that another connection holds the lock it needs.
+export const isSqliteBusy = (answer) => /\berror near line \d+: database is locked(?: \(5\))?$/iu.test(answer);
+
 const toDatabasePaths = (databasePath) =>
 {
   return {
