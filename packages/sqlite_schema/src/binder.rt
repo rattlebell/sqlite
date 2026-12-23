@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::ops::Deref;
 use std::sync::Arc;
 
 use rattlebell__sqlite_syntax::{JoinKind, Span, Text};
@@ -19,7 +20,7 @@ use crate::catalog::Catalog;
 use crate::definition::names::NameKey;
 use crate::definition::table::{ColumnIndex, Relation};
 use crate::environment::{Environment, ModuleTable};
-use crate::error::name::{NameFault, ObjectWord};
+use crate::error::name::{DefinitionPlace, NameFault, ObjectWord};
 use crate::error::{SchemaError, SchemaErrorKind};
 
 /// How many expressions and sources a statement may have in all, with those of a view or a common table as often as it
@@ -43,6 +44,14 @@ pub(crate) struct Binder<'a> {
     pub(crate) tables: BTreeMap<(DatabaseId, NameKey), Arc<BoundTable>>,
     collations: BTreeMap<NameKey, Arc<BoundCollation>>,
     uses: Vec<DatabaseUse>,
+    /// The columns of the tables of the catalog as the names in an expression see them.
+    pub(crate) visible_columns: BTreeMap<(DatabaseId, NameKey), Arc<VisibleColumns>>,
+    /// The first fault that SQLite finds only once it writes the program, and so after every one in a name.
+    late_fault: Option<Box<SchemaError>>,
+    /// Whether SQLite looks at the operands behind the one that brought the last error, whose faults then replace it.
+    pub(crate) looks_past_fault: bool,
+    /// How many expressions are around the one that is bound right now, those of the queries and views around it too.
+    pub(crate) depth: u32,
     source_count: u32,
     query_count: u32,
     size: u32,
@@ -90,6 +99,17 @@ pub(crate) struct Scope {
     pub(crate) query: Option<QueryId>,
     /// Whether something in it names a row of a scope around it.
     pub(crate) is_correlated: bool,
+    /// Whether a name without a table before it reaches `rows`: so it is in a definition and in RETURNING, while NEW, OLD,
+    /// and `excluded` have to be named.
+    pub(crate) takes_bare_rows: bool,
+    /// Whether what is bound is computed before the rows are grouped, as WHERE is. SQLite takes an aggregate there where
+    /// the query has another one, and refuses it only once it writes the program: `NameFault::MisusedAggregate`.
+    pub(crate) is_before_groups: bool,
+    /// Whether it is that of a definition outside of the temporary database, new or not. Such a one may call only what a
+    /// text of the schema may, since others will read the file. `NC_FromDDL` in `resolve.c`.
+    pub(crate) is_for_file: bool,
+    /// What `Binder::size` was when something last named a row of its sources, which tells whose rows an aggregate is over.
+    pub(crate) last_reference: u32,
 }
 
 /// What an expression is part of, which decides what it may hold.
@@ -105,6 +125,8 @@ pub(crate) enum Place {
     IndexTerm,
     /// The WHERE of an index.
     IndexFilter,
+    /// A DEFAULT, which SQLite never resolves: it looks a function up only once it needs the value.
+    DefaultValue,
 }
 
 /// A source whose columns are in reach.
@@ -116,7 +138,7 @@ pub(crate) struct VisibleSource {
     pub(crate) name: Option<Text>,
     /// The table or the view it is. `main.t.x` names a column through it.
     pub(crate) table: Option<TableIdentity>,
-    pub(crate) columns: Arc<Vec<VisibleColumn>>,
+    pub(crate) columns: Arc<VisibleColumns>,
     /// Whether `rowid` and its other names can mean its rowid.
     pub(crate) has_rowid: bool,
     /// The column that is another name of its rowid.
@@ -145,6 +167,32 @@ pub(crate) struct VisibleColumn {
     pub(crate) is_hidden: bool,
     /// The source it comes from, where that is one of joined sources in parentheses.
     pub(crate) origin: Option<Text>,
+    /// The database of that source, where it is a table or a view.
+    pub(crate) origin_database: Option<DatabaseId>,
+    /// What it is among the columns of joined sources in parentheses.
+    pub(crate) role: ColumnRole,
+}
+
+/// What a column is among those of joined sources in parentheses. Everywhere else it is `Ordinary`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ColumnRole {
+    Ordinary,
+    /// The first of the columns that USING or NATURAL makes one, so that the others behind it do not count.
+    /// `bUsingTerm` in SQLite.
+    Shared,
+    /// The rowid of one of the sources, which no star gives. `ENAME_ROWID` in SQLite.
+    Rowid,
+}
+
+/// The columns of a source in their order, each found by its name without a walk over all of them.
+#[derive(Debug, Clone)]
+pub(crate) struct VisibleColumns {
+    columns: Vec<VisibleColumn>,
+    /// The place of each column but the rowids, ordered by its key.
+    places: Vec<(NameKey, usize)>,
+    /// The places of the rowids of joined sources in parentheses.
+    rowids: Vec<usize>,
+    is_joined: bool,
 }
 
 /// A result of a query with its alias.
@@ -185,6 +233,92 @@ impl<'a> SourceText<'a> {
             takes_quoted_strings: environment.settings.takes_quoted_strings_in_statements,
         }
     }
+
+    /// The text of a CREATE statement, for the expressions of what it defines. `areDoubleQuotedStringsEnabled` in
+    /// `resolve.c`.
+    pub(crate) fn of_new_definition(bytes: &'a [u8], environment: &Environment<'_>) -> SourceText<'a> {
+        let settings = &environment.settings;
+        let takes_as_statement = settings.is_schema_writable() && settings.takes_quoted_strings_in_statements;
+        SourceText {
+            bytes,
+            owner: None,
+            cause: None,
+            takes_quoted_strings: settings.takes_quoted_strings_in_definitions || takes_as_statement,
+        }
+    }
+
+    /// The text of the schema that defines a table or an index. Its names in double quotes are strings whatever the
+    /// settings say, since it was taken once, perhaps under others: `areDoubleQuotedStringsEnabled` in `resolve.c` lets
+    /// them pass while a schema is read.
+    pub(crate) fn of_stored_definition(bytes: &'a [u8], owner: TextOwner<'a>) -> SourceText<'a> {
+        SourceText { bytes, owner: Some(owner), cause: None, takes_quoted_strings: true }
+    }
+}
+
+impl Place {
+    /// The kind of definition it is, where that prohibits something.
+    pub(crate) fn definition(self) -> Option<DefinitionPlace> {
+        match self {
+            Place::Statement | Place::DefaultValue => None,
+            Place::Check => Some(DefinitionPlace::Check),
+            Place::GeneratedColumn => Some(DefinitionPlace::GeneratedColumn),
+            Place::IndexTerm => Some(DefinitionPlace::IndexTerm),
+            Place::IndexFilter => Some(DefinitionPlace::IndexFilter),
+        }
+    }
+}
+
+impl VisibleColumns {
+    pub(crate) fn new(columns: Vec<VisibleColumn>) -> VisibleColumns {
+        let mut places = Vec::with_capacity(columns.len());
+        let mut rowids = Vec::new();
+        for (place, column) in columns.iter().enumerate() {
+            if column.role == ColumnRole::Rowid {
+                rowids.push(place);
+            } else {
+                places.push((NameKey::new(&column.name), place));
+            }
+        }
+        places.sort();
+        let is_joined = columns.iter().any(|column| column.origin.is_some());
+        VisibleColumns { columns, places, rowids, is_joined }
+    }
+
+    /// The first column of a name.
+    pub(crate) fn find(&self, name: &NameKey) -> Option<usize> {
+        self.find_all(name).next()
+    }
+
+    /// Every column of a name, in their order.
+    pub(crate) fn find_all(&self, name: &NameKey) -> impl Iterator<Item = usize> {
+        let start = self.places.partition_point(|(other, _)| other < name);
+        let end = self.places.partition_point(|(other, _)| other <= name);
+        self.places[start..end].iter().map(|(_, place)| *place)
+    }
+
+    /// The rowids of joined sources in parentheses.
+    pub(crate) fn rowids(&self) -> &[usize] {
+        &self.rowids
+    }
+
+    /// Whether they are those of joined sources in parentheses, each with its origin.
+    pub(crate) fn is_joined(&self) -> bool {
+        self.is_joined
+    }
+}
+
+impl Deref for VisibleColumns {
+    type Target = Vec<VisibleColumn>;
+
+    fn deref(&self) -> &Vec<VisibleColumn> {
+        &self.columns
+    }
+}
+
+impl From<Vec<VisibleColumn>> for VisibleColumns {
+    fn from(columns: Vec<VisibleColumn>) -> VisibleColumns {
+        VisibleColumns::new(columns)
+    }
 }
 
 impl Scope {
@@ -201,6 +335,10 @@ impl Scope {
             has_window: false,
             query: None,
             is_correlated: false,
+            takes_bare_rows: place != Place::Statement,
+            is_before_groups: false,
+            is_for_file: false,
+            last_reference: 0,
         }
     }
 }
@@ -219,6 +357,10 @@ impl<'a> Binder<'a> {
             tables: BTreeMap::new(),
             collations: BTreeMap::new(),
             uses: Vec::new(),
+            visible_columns: BTreeMap::new(),
+            late_fault: None,
+            looks_past_fault: false,
+            depth: 0,
             source_count: 0,
             query_count: 0,
             size: 0,
@@ -240,7 +382,8 @@ impl<'a> Binder<'a> {
         bound
     }
 
-    /// Binds within one more scope and gives it back with all that came by.
+    /// Binds within one more scope and gives it back with all that came by. The outermost one ends with the late faults of
+    /// all that was bound in it.
     pub(crate) fn within_scope<T>(
         &mut self,
         scope: Scope,
@@ -251,7 +394,62 @@ impl<'a> Binder<'a> {
         let bound = bind(self);
         debug_assert_eq!(self.scopes.len(), depth);
         let scope = self.scopes.pop().unwrap_or_else(|| Scope::new(Place::Statement));
-        Ok((bound?, scope))
+        let bound = bound?;
+        self.raise_late_fault()?;
+        Ok((bound, scope))
+    }
+
+    /// Binds with one scope alone in reach, none of those around it, and gives the late fault of what is bound beside it.
+    pub(crate) fn within_scope_alone<T>(
+        &mut self,
+        scope: Scope,
+        bind: impl FnOnce(&mut Binder<'a>) -> Result<T, SchemaError>,
+    ) -> (Result<T, SchemaError>, Option<SchemaError>) {
+        let outer_scopes = std::mem::replace(&mut self.scopes, vec![scope]);
+        let outer_fault = self.late_fault.take();
+        let bound = bind(self);
+        self.scopes = outer_scopes;
+        let late_fault = std::mem::replace(&mut self.late_fault, outer_fault);
+        (bound, late_fault.map(|fault| *fault))
+    }
+
+    /// Whether the text is read for the names that ALTER TABLE changes. SQLite then computes nothing ahead and takes
+    /// most calls as they are, `IN_RENAME_OBJECT`.
+    pub(crate) fn is_renaming(&self) -> bool {
+        self.names.is_some()
+    }
+
+    /// Notes a fault that SQLite finds only once it writes the program. Any other fault goes before it, and of several of
+    /// this kind the first one counts. For a text that ALTER TABLE reads SQLite writes no program.
+    pub(crate) fn note_late_fault(&mut self, fault: SchemaError) {
+        if !self.is_renaming() && self.late_fault.is_none() {
+            self.late_fault = Some(Box::new(fault));
+        }
+    }
+
+    pub(crate) fn has_late_fault(&self) -> bool {
+        self.late_fault.is_some()
+    }
+
+    /// Takes the late fault out, for whoever binds what SQLite may never write a program for.
+    pub(crate) fn take_late_fault(&mut self) -> Option<Box<SchemaError>> {
+        self.late_fault.take()
+    }
+
+    /// Puts back what `take_late_fault` gave, or what is left of it, in place of what was noted since.
+    pub(crate) fn restore_late_fault(&mut self, fault: Option<Box<SchemaError>>) {
+        self.late_fault = fault;
+    }
+
+    /// Ends with the late fault, if nothing more is bound around.
+    pub(crate) fn raise_late_fault(&mut self) -> Result<(), SchemaError> {
+        if !self.scopes.is_empty() {
+            return Ok(());
+        }
+        match self.late_fault.take() {
+            Some(fault) => Err(*fault),
+            None => Ok(()),
+        }
     }
 
     /// Notes that something names a row of the scope at this place, so that every scope inside of it depends on it.
@@ -283,6 +481,11 @@ impl<'a> Binder<'a> {
             return Err(SchemaErrorKind::TooLarge.into());
         }
         Ok(())
+    }
+
+    /// How much was bound so far. It grows with every expression, so it tells whether something came before or after.
+    pub(crate) fn size(&self) -> u32 {
+        self.size
     }
 
     pub(crate) fn next_source(&mut self) -> SourceId {
