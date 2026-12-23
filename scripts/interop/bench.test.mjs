@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { describe, it } from 'node:test';
 
@@ -17,6 +17,25 @@ describe('openBench', () =>
 
     assert.notEqual(folders[0], folders[1]);
     assert.deepEqual(folders.map((folder) => existsSync(folder)), [false, false]);
+  });
+});
+
+describe('copyDatabase', () =>
+{
+  it('copies the log where there is one, and no index of it', async (context) =>
+  {
+    const bench = await openBench({});
+    context.after(() => bench.close());
+    await writeFile(bench.databasePath, 'pages');
+    const copyWithoutLog = await bench.copyDatabase('first.db');
+    await writeFile(bench.walPath, 'frames');
+    await writeFile(bench.shmPath, 'index');
+    const copyWithLog = await bench.copyDatabase('second.db');
+
+    assert.equal(await readFile(copyWithoutLog.databasePath, 'utf8'), 'pages');
+    assert.equal(existsSync(copyWithoutLog.walPath), false);
+    assert.equal(await readFile(copyWithLog.walPath, 'utf8'), 'frames');
+    assert.equal(existsSync(copyWithLog.shmPath), false);
   });
 });
 
