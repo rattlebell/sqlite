@@ -105,8 +105,11 @@ hold a collation, a function, or an open file, so they have no comparison.
 ## What a program can rest on
 
 - A program is built for one text encoding, that of every database it names.
-- A handle belongs to the routine whose builder gave it out. The highest rowid of `AUTOINCREMENT` alone is a register of
-  the main routine that a trigger reaches too: `ChooseRowid` and `RaiseTo` take it.
+- A handle belongs to the `RoutineBuilder` that gave it out, and `build` refuses it in what another one of the program
+  wrote, also for the same routine. The highest rowid of `AUTOINCREMENT` alone is a register of the main routine that a
+  trigger reaches too: `ChooseRowid` and `RaiseTo` take it.
+- `build` does not always see a handle of another program. It holds numbers alone, so where its builder has the same
+  number there and its place exists here, it names what stands at that place. So use a handle in its own program only.
 - The machine picks the record format: `MakeRecord` names none.
 - Conflict clauses: `Abort`, `Fail`, and `Rollback` belong to a `Fail`. `IGNORE` and `REPLACE` are jumps and deletes the
   program writes out itself, as in SQLite.
