@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__sqlite_wal` in each release, the newest 
 
 ### Features
 
-- add the package rattlebell__sqlite_wal
+- add the package rattlebell__sqlite_wal (#7)
