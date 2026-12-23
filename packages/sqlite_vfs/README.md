@@ -50,8 +50,8 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
 - `VfsFile`, an open file: `read_at`, `write_at`, `truncate`, `size`, `sync(SyncMode)`, `sector_size`, `has_moved`,
   `try_lock(ByteRange, LockKind)`, `unlock(ByteRange)`, `is_locked_elsewhere(ByteRange)`. A lock belongs to its handle,
   so two handles of one process lock each other out, and dropping a handle gives up its locks and no others.
-- `ByteRange::new(start: u64, length: u64) -> Option<ByteRange>`: at least one byte, none past the largest offset of
-  Linux, 2^63 - 1; anything else is `None`. `start`, `length`, and `end`, the offset after the last byte, read it.
+- `ByteRange::new(start: u64, length: u64) -> Result<ByteRange, InvalidByteRange>`: at least one byte, none past the
+  largest offset of Linux, 2^63 - 1. `start`, `length`, and `end`, the offset after the last byte, read it.
 - `OpenFile` is `Box<dyn VfsFile + Send>`, `SharedVfs` is `Arc<dyn Vfs + Send + Sync>`.
 - `LinuxVfs`: a unit struct over the files of Linux, with `Clone`, `Copy`, and `Debug`.
 - `MemoryVfs`: files that its clones share, with `Clone` and a `Debug` that shows no content. It holds shared state, so
@@ -59,7 +59,8 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
   - `MemoryVfs::new(seed: u64, now_milliseconds: i64) -> MemoryVfs`: the random bytes repeat for the same seed, and the
     clock stands until `sleep` moves it on, without a wait.
 - `VfsError { operation, kind, errno }`, `VfsOperation`, `VfsErrorKind`, `OpenMode`, `SyncMode`, `LockKind`,
-  `ByteRange`, and `LinuxVfs` have the lawful `Eq`, `Ord`, and `Hash`; `VfsError` has `Display`.
+  `ByteRange`, `InvalidByteRange`, a unit struct, and `LinuxVfs` have the lawful `Eq`, `Ord`, and `Hash`; the two errors
+  have `Display`.
 
 ## Assumptions and limits
 
