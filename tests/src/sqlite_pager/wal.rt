@@ -9,7 +9,7 @@ use rattlebell__sqlite_pager::{
 use rattlebell__sqlite_vfs::{LockKind, MemoryVfs, OpenMode, Vfs};
 
 use crate::files::{plant_file, read_file};
-use crate::logs::{log_of, CHECKPOINT_MODES, LOG_HEADER_LENGTH};
+use crate::logs::{intact_frames, log_of, CHECKPOINT_MODES, FRAME_LENGTH, LOG_HEADER_LENGTH, PAGE_SIZE};
 use crate::pages::{for_each_damage, page, HOSTILE_BYTES};
 use crate::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
 
@@ -17,7 +17,7 @@ use super::locks::{free_bytes, hold};
 use super::support::{
     commit, crash_of_program, has_file, has_hot_journal, marks, marks_of_file, new_database, numbered_database,
     numbered_database_in, open, open_with, settings, stored_marks, try_fill, write_early, CommitMode, DATABASE,
-    FRAME_LENGTH, JOURNAL, JOURNAL_MODES, PAGE_SIZE, WAL,
+    JOURNAL, JOURNAL_MODES, WAL,
 };
 
 const VERSIONS: [FormatVersion; 2] = [FormatVersion::RollbackJournal, FormatVersion::WriteAheadLog];
@@ -82,6 +82,14 @@ fn versions(vfs: &MemoryVfs) -> [u8; 2] {
     [bytes[18], bytes[19]]
 }
 
+/// What `versions` gives for a database in the mode of `version` in full.
+fn versions_of(version: FormatVersion) -> [u8; 2] {
+    match version {
+        FormatVersion::RollbackJournal => [1, 1],
+        FormatVersion::WriteAheadLog => [2, 2],
+    }
+}
+
 fn change_counter(pager: &mut Pager) -> u32 {
     pager.header().unwrap().unwrap().change_counter
 }
@@ -138,26 +146,25 @@ fn check_default_checkpoint() {
 /// A commit counts whatever becomes of the checkpoint behind it, and the next commit tries again.
 fn check_refused_checkpoint_of_a_commit() {
     let mut passed_over = 0;
-    refuse_every_call(|call, refusal| {
+    refuse_every_call(|refusal| {
         let vfs = WatchedVfs::new(logged_database(4));
         let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, settings_with(2));
         commit(&mut pager, &[(2, 20)]).unwrap();
         vfs.refuse(refusal);
         let answer = commit(&mut pager, &[(3, 30)]);
-        let is_refused = vfs.calls() >= call;
-        vfs.refuse(Refusal::Nothing);
+        let is_refused = vfs.lift_refusal();
         if answer.is_err() {
             return true;
         }
         assert_eq!(pager.transaction(), TransactionState::Read);
-        assert_eq!(marks(&mut pager), vec![1, 20, 30, 4], "{}", call);
-        assert_eq!(stored_marks(&crash_of_program(&vfs.files)), vec![1, 20, 30, 4], "{}", call);
+        assert_eq!(marks(&mut pager), vec![1, 20, 30, 4], "{:?}", refusal);
+        assert_eq!(stored_marks(&crash_of_program(&vfs.files)), vec![1, 20, 30, 4], "{:?}", refusal);
         if is_refused {
             passed_over += 1;
             vfs.take_log();
             commit(&mut pager, &[(4, 40)]).unwrap();
-            assert!(has_checkpoint(&vfs), "{}", call);
-            assert_eq!(marks_of_file(&vfs.files), vec![1, 20, 30, 40], "{}", call);
+            assert!(has_checkpoint(&vfs), "{:?}", refusal);
+            assert_eq!(marks_of_file(&vfs.files), vec![1, 20, 30, 40], "{:?}", refusal);
         }
         is_refused
     });
@@ -573,10 +580,10 @@ fn check_log_beside_other_header() {
     assert_eq!((marks_of_file(&vfs), has_file(&vfs, WAL)), (marks_after(3), false));
 
     // Where the log lacks page 1 the database is in neither mode in full, and each change of the mode mends that.
-    for (version, bytes) in VERSIONS.into_iter().zip([[1, 1], [2, 2]]) {
+    for version in VERSIONS {
         let vfs = with_first_commit_alone(crashed_database_of_other_mode());
         open(&vfs).convert_to(version).unwrap();
-        assert_eq!((versions(&vfs), has_file(&vfs, WAL)), (bytes, false));
+        assert_eq!((versions(&vfs), has_file(&vfs, WAL)), (versions_of(version), false));
         assert_eq!(marks_of_file(&vfs), marks_after(1));
     }
 }
@@ -694,17 +701,16 @@ fn check_logs_of_no_use() {
 fn check_refused_judgements() {
     let of_no_use = logs_of_no_use().into_iter().map(|(vfs, _)| vfs);
     for (i, start) in of_no_use.chain([log_beside_no_database()]).enumerate() {
-        let calls = refuse_every_call(|call, refusal| {
+        let calls = refuse_every_call(|refusal| {
             let files = crash_of_program(&start);
             let vfs = WatchedVfs::new(files.clone());
             let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, PagerSettings::default());
             vfs.refuse(refusal);
-            assert!(pager.begin_read().is_err(), "{:?}", (i, call));
-            let is_refused = vfs.calls() >= call;
-            vfs.refuse(Refusal::Nothing);
+            assert!(pager.begin_read().is_err(), "{:?}", (i, refusal));
+            let is_refused = vfs.lift_refusal();
             drop(pager);
             for path in [DATABASE, WAL] {
-                assert!(read_file(&files, path) == read_file(&start, path), "{:?}", (i, call, path));
+                assert!(read_file(&files, path) == read_file(&start, path), "{:?}", (i, refusal, path));
             }
             is_refused
         });
@@ -783,12 +789,13 @@ fn check_moved_database() {
     assert_eq!(stored_marks(&vfs), marks_after(3));
 }
 
-/// Holds that `log` beside the file `database` gives the commits of `crashed_database` whose frames are all among the
-/// first `frame_count`, and that the next commit goes on from there, also for the program after it.
-fn check_log(database: &[u8], log: &[u8], frame_count: usize) {
+/// Holds that `log`, a damaged `sound`, beside the file `database` gives the commits of `crashed_database` whose frames
+/// are all intact, and that the next commit goes on from there, also for the program after it.
+fn check_log(database: &[u8], sound: &[u8], log: &[u8]) {
     let vfs = MemoryVfs::new(1, 0);
     plant_file(&vfs, DATABASE, database);
     plant_file(&vfs, WAL, log);
+    let frame_count = intact_frames(sound, log);
     let (_, mut expected) = commits().into_iter().rev().find(|(frames, _)| *frames <= frame_count).unwrap();
     let mut pager = open(&vfs);
     pager.begin_read().unwrap();
@@ -809,20 +816,14 @@ fn check_log(database: &[u8], log: &[u8], frame_count: usize) {
 fn check_damaged_logs() {
     let crashed = crashed_database();
     let (database, sound) = (read_file(&crashed, DATABASE), read_file(&crashed, WAL));
-    for_each_damage(&sound, &HOSTILE_BYTES, |log| {
-        let frame_count = match log.iter().zip(&sound).position(|(byte, sound)| byte != sound) {
-            Some(offset) => offset.saturating_sub(LOG_HEADER_LENGTH) / FRAME_LENGTH,
-            None => 5,
-        };
-        check_log(&database, log, frame_count);
-    });
+    for_each_damage(&sound, &HOSTILE_BYTES, |log| check_log(&database, &sound, log));
 }
 
 fn check_cut_logs() {
     let crashed = crashed_database();
     let (database, sound) = (read_file(&crashed, DATABASE), read_file(&crashed, WAL));
     for length in 0..=sound.len() {
-        check_log(&database, &sound[..length], length.saturating_sub(LOG_HEADER_LENGTH) / FRAME_LENGTH);
+        check_log(&database, &sound, &sound[..length]);
     }
 }
 
@@ -832,13 +833,16 @@ enum Work {
     BeginRead,
     BeginWrite,
     Checkpoint(CheckpointMode),
-    /// From WAL mode.
-    ConvertBack,
-    /// From a log beside a file whose header has the other mode already, so that no commit in the log has to change it.
-    ConvertBackOfOtherMode,
-    /// To WAL mode.
-    ConvertToLog,
+    ConvertTo(FormatVersion),
     Drop,
+}
+
+/// The files a run starts on, and what it does there.
+struct Row {
+    /// What the message of a failed check calls the files.
+    name: &'static str,
+    files: MemoryVfs,
+    work: Work,
 }
 
 /// Every call refused once, and from there on, over the calls that WAL mode adds: no commit is lost, and the pager goes
@@ -849,38 +853,40 @@ fn check_every_refused_call() {
         Work::BeginWrite,
         Work::Checkpoint(CheckpointMode::Passive),
         Work::Checkpoint(CheckpointMode::Truncate),
-        Work::ConvertBack,
-        Work::ConvertBackOfOtherMode,
-        Work::ConvertToLog,
+        Work::ConvertTo(FormatVersion::RollbackJournal),
         Work::Drop,
     ];
+    let on_crashed = works.map(|work| Row { name: "crashed", files: crashed_database(), work });
+    let conversions = [
+        // From a log beside a file whose header has the other mode already, so that no commit in the log has to change
+        // it.
+        Row {
+            name: "crashed in the other mode",
+            files: with_first_commit_alone(crashed_database_of_other_mode()),
+            work: Work::ConvertTo(FormatVersion::RollbackJournal),
+        },
+        Row {
+            name: "without a log",
+            files: numbered_database(PAGE_SIZE as u32, 3),
+            work: Work::ConvertTo(FormatVersion::WriteAheadLog),
+        },
+    ];
     let mut calls = 0;
-    for work in works {
+    for row in on_crashed.iter().chain(&conversions) {
         for has_transaction_before in [false, true] {
             for synchronous in [Synchronous::Off, Synchronous::Full] {
                 let options = PagerSettings { synchronous, ..settings_with(0) };
-                calls +=
-                    refuse_every_call(|call, refusal| refuse(work, has_transaction_before, options, call, refusal));
+                calls += refuse_every_call(|refusal| refuse(row, has_transaction_before, options, refusal));
             }
         }
     }
     assert!(calls > 300, "{}", calls);
 }
 
-/// Runs `work` with `refusal` beside a log that a crash left, or that the pager itself has open where
-/// `has_transaction_before` says so. Answers whether a call was refused.
-fn refuse(
-    work: Work,
-    has_transaction_before: bool,
-    options: PagerSettings,
-    call: usize,
-    refusal: Refusal,
-) -> bool {
-    let files = match work {
-        Work::ConvertToLog => numbered_database(PAGE_SIZE as u32, 3),
-        Work::ConvertBackOfOtherMode => with_first_commit_alone(crashed_database_of_other_mode()),
-        _ => crashed_database(),
-    };
+/// Runs the work of `row` with `refusal` on a copy of its files, behind a commit of the same pager where
+/// `has_transaction_before` says so, which leaves the log open in WAL mode. Answers whether a call was refused.
+fn refuse(row: &Row, has_transaction_before: bool, options: PagerSettings, refusal: Refusal) -> bool {
+    let files = crash_of_program(&row.files);
     let mut expected = stored_marks(&crash_of_program(&files));
     let vfs = WatchedVfs::new(files.clone());
     let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, options);
@@ -891,14 +897,13 @@ fn refuse(
         assert_eq!(marks(&mut pager), expected);
         pager.end_read().unwrap();
     }
-    let context = format!("{:?}", (work, has_transaction_before, options.synchronous, call));
+    let context = format!("{:?}", (row.name, row.work, has_transaction_before, options.synchronous, refusal));
     vfs.refuse(refusal);
-    let answer = match work {
+    let answer = match row.work {
         Work::BeginRead => pager.begin_read(),
         Work::BeginWrite => pager.begin_write(WriteIntent::Exclusive),
         Work::Checkpoint(mode) => pager.checkpoint(mode).map(|_| ()),
-        Work::ConvertBack | Work::ConvertBackOfOtherMode => pager.convert_to(FormatVersion::RollbackJournal),
-        Work::ConvertToLog => pager.convert_to(FormatVersion::WriteAheadLog),
+        Work::ConvertTo(version) => pager.convert_to(version),
         // It answers nothing, so what it leaves has to be sound.
         Work::Drop => {
             drop(pager);
@@ -907,19 +912,14 @@ fn refuse(
             Ok(())
         }
     };
-    let is_refused = vfs.calls() >= call;
-    vfs.refuse(Refusal::Nothing);
+    let is_refused = vfs.lift_refusal();
     assert!(matches!(answer, Ok(()) | Err(PagerError::Vfs(_))), "{}: {:?}", context, answer);
     assert!(is_refused || answer.is_ok(), "{}: {:?}", context, answer);
     if answer.is_err() {
         assert_eq!(pager.transaction(), TransactionState::None, "{}", context);
     }
-    match work {
-        Work::ConvertBack | Work::ConvertBackOfOtherMode if answer.is_ok() => {
-            assert_eq!(versions(&files), [1, 1], "{}", context);
-        }
-        Work::ConvertToLog if answer.is_ok() => assert_eq!(versions(&files), [2, 2], "{}", context),
-        _ => {}
+    if let (Work::ConvertTo(version), Ok(())) = (row.work, answer) {
+        assert_eq!(versions(&files), versions_of(version), "{}", context);
     }
     // One of the two modes, once a hot journal is played back.
     let left = crash_of_program(&files);
