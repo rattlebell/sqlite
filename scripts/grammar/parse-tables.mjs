@@ -1,4 +1,4 @@
-// Reads the C that Lemon and mkkeywordhash write.
+// Parses the C that Lemon and mkkeywordhash write.
 
 const findOnly = (source, pattern, description) =>
 {
@@ -12,12 +12,12 @@ const findOnly = (source, pattern, description) =>
   return matches[0][1];
 };
 
-export const readDefinedNumber = (source, name) =>
+export const parseDefinedNumber = (source, name) =>
 {
   return Number(findOnly(source, new RegExp(`^#define ${name} +\\(?(-?\\d+)\\)?$`, 'gmu'), name));
 };
 
-export const readArray = (source, name) =>
+export const parseArray = (source, name) =>
 {
   const body = findOnly(source, new RegExp(`^static const [\\w ]+\\b${name}\\[\\w*\\] = \\{([^}]*)\\};`, 'gmu'), name);
 
@@ -28,17 +28,17 @@ export const readArray = (source, name) =>
     .filter((element) => element !== '');
 };
 
-export const readTokenNumbers = (header) =>
+export const parseTokenNumbers = (header) =>
 {
   return new Map([...header.matchAll(/^#define TK_(\w+) +(\d+)$/gmu)].map((match) => [match[1], Number(match[2])]));
 };
 
 // The name of each rule by its number, such as "expr ::= expr OR expr".
-export const readRuleNames = (parser) =>
+export const parseRuleNames = (parser) =>
 {
   const names = [...parser.matchAll(/^ \/\* +\d+ \*\/ "(\w+ ::=.*)",$/gmu)].map((match) => match[1]);
 
-  if (names.length !== readDefinedNumber(parser, 'YYNRULE'))
+  if (names.length !== parseDefinedNumber(parser, 'YYNRULE'))
   {
     throw new Error(`${names.length} rules have a name`);
   }
@@ -46,23 +46,24 @@ export const readRuleNames = (parser) =>
   return names;
 };
 
-// The number of each rule the parser never reduces by. The value of one that is optimized out takes the place of what the
-// rule would give.
-export const readUnusedRuleNumbers = (parser) =>
+// How each rule reduces, by its number: 'reduces', 'optimized out', where the value of its one symbol takes the place
+// of what it would give, or 'never reduces'.
+export const parseReductions = (parser) =>
 {
   const marks = parser.matchAll(/^ +\/\* \((\d+)\) .* \((OPTIMIZED OUT|NEVER REDUCES)\) \*\//gmu);
+  const markedReductions = new Map([...marks].map((mark) => [Number(mark[1]), mark[2].toLowerCase()]));
 
-  return new Map([...marks].map((mark) => [Number(mark[1]), mark[2] === 'OPTIMIZED OUT']));
+  return parseRuleNames(parser).map((_, number) => markedReductions.get(number) ?? 'reduces');
 };
 
-export const readKeywords = (keywordHash) =>
+export const parseKeywords = (keywordHash) =>
 {
-  const text = readArray(keywordHash, 'zKWText')
+  const text = parseArray(keywordHash, 'zKWText')
     .map((letter) => letter.slice(1, -1))
     .join('');
-  const lengths = readArray(keywordHash, 'aKWLen').map(Number);
-  const offsets = readArray(keywordHash, 'aKWOffset').map(Number);
-  const kinds = readArray(keywordHash, 'aKWCode').map((code) => code.replace(/^TK_/u, ''));
+  const lengths = parseArray(keywordHash, 'aKWLen').map(Number);
+  const offsets = parseArray(keywordHash, 'aKWOffset').map(Number);
+  const kinds = parseArray(keywordHash, 'aKWCode').map((code) => code.replace(/^TK_/u, ''));
 
   // Entry 0 of each array stands for no keyword.
   return lengths
@@ -72,7 +73,7 @@ export const readKeywords = (keywordHash) =>
 };
 
 // The precedence of each token that has one, from the report of Lemon.
-export const readPrecedences = (report) =>
+export const parsePrecedences = (report) =>
 {
   return [...report.matchAll(/^ +\d+: (\w+) \(precedence=(\d+)\)$/gmu)]
     .map((match) => ({ kind: match[1], precedence: Number(match[2]) }));

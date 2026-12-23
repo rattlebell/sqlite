@@ -1,10 +1,9 @@
-// Reads the rules of parse.y after its #if lines are resolved: Lemon numbers them in the C it writes, but their labels and
-// their actions stand here alone.
+// Parses the rules of parse.y after its #if lines are resolved: Lemon numbers them in the C it writes, but their labels
+// and their actions stand here alone.
 
-const isSpace = (character) =>
-{
-  return /\s/u.test(character);
-};
+import { findNestedBlockEnd } from '../text/nested-block.mjs';
+
+const blockMarks = { pattern: /[{}]/gu, opening: '{' };
 
 // A brace in a comment or in a string closes no block.
 const blankCommentsAndStrings = (source) =>
@@ -14,40 +13,16 @@ const blankCommentsAndStrings = (source) =>
   return source.replaceAll(pattern, (match) => (match.startsWith('/') ? ' ' : '""'));
 };
 
-const skipSpace = (source, start) =>
+const findBlockEnd = (source, start) =>
 {
-  let end = start;
+  const end = findNestedBlockEnd(source, start, blockMarks);
 
-  while (end < source.length && isSpace(source[end]))
+  if (end === null)
   {
-    end += 1;
+    throw new Error('a block of the grammar has no end');
   }
 
   return end;
-};
-
-const findBlockEnd = (source, start) =>
-{
-  let depth = 0;
-
-  for (let i = start; i < source.length; i += 1)
-  {
-    if (source[i] === '{')
-    {
-      depth += 1;
-    }
-    else if (source[i] === '}')
-    {
-      depth -= 1;
-
-      if (depth === 0)
-      {
-        return i + 1;
-      }
-    }
-  }
-
-  throw new Error('a block of the grammar has no end');
 };
 
 const matchAt = (source, pattern, start) =>
@@ -56,6 +31,11 @@ const matchAt = (source, pattern, start) =>
   sticky.lastIndex = start;
 
   return sticky.exec(source);
+};
+
+const skipSpace = (source, start) =>
+{
+  return start + matchAt(source, String.raw`\s*`, start)[0].length;
 };
 
 // The directives whose list of symbols a point ends. Each other one ends with a block or with its line.
@@ -77,9 +57,10 @@ const parseSymbol = (text) =>
   return { name: match[1], label: match[2] ?? null };
 };
 
-// Each rule in the order of the file, the classes of tokens written out as Lemon does: the nonterminal it gives with its
-// label, its symbols with theirs, and its action without blanks, empty where it has none.
-export const readRules = (grammar) =>
+// Each rule in the order of the file, the classes of tokens written out as Lemon does: the nonterminal it gives with
+// its label, its symbols with theirs, and its action without blanks, empty where it has none. A symbol in capitals is
+// a token.
+export const parseRules = (grammar) =>
 {
   const source = blankCommentsAndStrings(grammar);
   const tokenClasses = new Map();
@@ -127,6 +108,11 @@ export const readRules = (grammar) =>
 
   return rules.map((rule) => ({
     ...rule,
-    symbols: rule.symbols.map((symbol) => ({ ...symbol, name: tokenClasses.get(symbol.name) ?? symbol.name })),
+    symbols: rule.symbols.map((symbol) =>
+    {
+      const name = tokenClasses.get(symbol.name) ?? symbol.name;
+
+      return { ...symbol, name: name, isToken: /^[A-Z]/u.test(name) };
+    }),
   }));
 };

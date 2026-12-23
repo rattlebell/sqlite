@@ -4,20 +4,20 @@ use crate::error::ParseErrorKind;
 use crate::grammar::TokenKind;
 use crate::parser::context::Context;
 use crate::parser::drafts::SelectDraft;
-use crate::parser::reduce::object_name;
+use crate::parser::reduce::build_object_name;
 use crate::parser::rules::{
-    DistinctRule, FromRule, IndexedByRule, JoinopRule, LimitOptRule, MultiselectOpRule, MvaluesRule, NullsRule,
-    OnUsingRule, OneselectRule, ReturningRule, ScanptRule, SelcollistRule, SelectRule, SelectnowithRule,
-    SeltablistRule, SortlistRule, SortorderRule, StlPrefixRule, ValuesRule, WqasRule, WqitemRule, WqlistRule,
+    DistinctRule, FromRule, IndexedByRule, JoinopRule, LimitOptRule, MultiselectOpRule, NullsRule, OnUsingRule,
+    OneselectRule, ScanptRule, SelcollistRule, SelectRule, SelectnowithRule, SeltablistRule, SortlistRule,
+    SortorderRule, StlPrefixRule, WithnmRule, WqasRule, WqitemRule,
 };
 use crate::settings::Limit;
 use crate::text::{Span, Text};
 use crate::tokens::trim_blanks;
-use crate::tree::expression::Expression;
+use crate::tree::name::Name;
 use crate::tree::select::{
     CommonTable, Compound, CompoundOperator, Direction, FromClause, IndexHint, Join, JoinConstraint, JoinKind,
-    JoinOperator, Materialization, NullsPosition, OrderingTerm, Query, ResultColumn, ResultColumnKind, RowLimit,
-    RowOffset, Select, SelectCore, Source, SourceKind,
+    JoinOperator, Materialization, NullsPosition, OrderingTerm, Quantifier, Query, ResultColumn, ResultColumnKind,
+    RowLimit, RowOffset, Select, SelectCore, Source, SourceKind,
 };
 
 /// `SQLITE_MAX_SRCLIST`, the most sources of a FROM clause.
@@ -32,20 +32,18 @@ pub(crate) fn select(rule: SelectRule, span: Span, context: &mut Context<'_>) ->
     }
 }
 
-/// Checks a whole query as `parserDoubleLinkSelect` does, which leaves out the limit where the last query is VALUES.
+/// Checks a whole query as `parserDoubleLinkSelect` does.
 fn finish_select(with: Vec<CommonTable>, draft: SelectDraft, context: &mut Context<'_>) -> Box<Select> {
-    let SelectDraft { mut select, misplaced_clause } = draft;
+    let SelectDraft { mut select, first_query_count, is_count_checked, misplaced_clause } = draft;
     // SQLite counts from the last query on and stops at a misplaced clause.
-    let mut count = select.compounds.len() + 1;
+    let mut count = first_query_count + select.compounds.len();
     if let Some((kind, queries_before)) = misplaced_clause {
         context.refuse(kind, None);
-        count -= queries_before;
+        count = select.compounds.len() + 1 - queries_before;
     }
-    if let Some(Compound { core: SelectCore::Query(_), .. }) = select.compounds.last() {
-        let maximum = context.limit(Limit::CompoundTerms) as usize;
-        if maximum > 0 && count > maximum {
-            context.refuse(ParseErrorKind::TooManyCompoundTerms, None);
-        }
+    let maximum = context.limit(Limit::CompoundTerms) as usize;
+    if is_count_checked && maximum > 0 && count > maximum {
+        context.refuse(ParseErrorKind::TooManyCompoundTerms, None);
     }
     select.with = with;
     select
@@ -63,11 +61,12 @@ pub(crate) fn selectnowith(rule: SelectnowithRule, span: Span, context: &mut Con
                 let kind = ParseErrorKind::LimitBeforeCompound { operator };
                 draft.misplaced_clause = Some((kind, queries_before));
             }
-            let Select { first: core, order_by, limit, .. } = *right;
+            let Select { first: core, order_by, limit, .. } = *right.select;
             if matches!(&core, SelectCore::Values(rows) if rows.len() > 1) {
                 // SQLite makes it `SELECT * FROM (VALUES …)`, and a FROM clause does not count.
                 context.take_height_of(0);
             }
+            draft.is_count_checked = matches!(core, SelectCore::Query(_)) || right.first_query_count > 1;
             draft.select.compounds.push(Compound { operator, core });
             draft.select.order_by = order_by;
             draft.select.limit = limit;
@@ -76,10 +75,10 @@ pub(crate) fn selectnowith(rule: SelectnowithRule, span: Span, context: &mut Con
     }
 }
 
-pub(crate) fn oneselect(rule: OneselectRule, span: Span, context: &mut Context<'_>) -> Box<Select> {
+pub(crate) fn oneselect(rule: OneselectRule, span: Span, context: &mut Context<'_>) -> SelectDraft {
     let (query, order_by, limit) = match rule {
         OneselectRule::SelectDistinctSelcollistFromWhereOptGroupbyOptHavingOptOrderbyOptLimitOpt(
-            is_distinct,
+            quantifier,
             columns,
             from,
             filter,
@@ -88,11 +87,11 @@ pub(crate) fn oneselect(rule: OneselectRule, span: Span, context: &mut Context<'
             order_by,
             limit,
         ) => {
-            let query = Query { is_distinct, columns, from, filter, group_by, having, windows: Vec::new() };
+            let query = Query { quantifier, columns, from, filter, group_by, having, windows: Vec::new() };
             (query, order_by, limit)
         }
         OneselectRule::SelectDistinctSelcollistFromWhereOptGroupbyOptHavingOptWindowClauseOrderbyOptLimitOpt(
-            is_distinct,
+            quantifier,
             columns,
             from,
             filter,
@@ -101,32 +100,23 @@ pub(crate) fn oneselect(rule: OneselectRule, span: Span, context: &mut Context<'
             windows,
             order_by,
             limit,
-        ) => (Query { is_distinct, columns, from, filter, group_by, having, windows }, order_by, limit),
+        ) => (Query { quantifier, columns, from, filter, group_by, having, windows }, order_by, limit),
         OneselectRule::Mvalues(rows) | OneselectRule::Values(rows) => {
-            return new_select(SelectCore::Values(rows), Vec::new(), None);
+            let query_count = if context.makes_queries_of_rows() { rows.len() } else { 1 };
+            return begin_select(SelectCore::Values(rows), query_count, Vec::new(), None);
         }
     };
-    new_select(SelectCore::Query(Box::new(query)), order_by, limit)
+    begin_select(SelectCore::Query(Box::new(query)), 1, order_by, limit)
 }
 
-fn new_select(first: SelectCore, order_by: Vec<OrderingTerm>, limit: Option<RowLimit>) -> Box<Select> {
-    Box::new(Select { with: Vec::new(), first, compounds: Vec::new(), order_by, limit })
-}
-
-pub(crate) fn values(rule: ValuesRule, span: Span, context: &mut Context<'_>) -> Vec<Vec<Expression>> {
-    match rule {
-        ValuesRule::ValuesLpNexprlistRp(row) => vec![row],
-    }
-}
-
-pub(crate) fn mvalues(rule: MvaluesRule, span: Span, context: &mut Context<'_>) -> Vec<Vec<Expression>> {
-    match rule {
-        MvaluesRule::ValuesCommaLpNexprlistRp(mut rows, row)
-        | MvaluesRule::MvaluesCommaLpNexprlistRp(mut rows, row) => {
-            rows.push(row);
-            rows
-        }
-    }
+fn begin_select(
+    first: SelectCore,
+    first_query_count: usize,
+    order_by: Vec<OrderingTerm>,
+    limit: Option<RowLimit>,
+) -> SelectDraft {
+    let select = Box::new(Select { with: Vec::new(), first, compounds: Vec::new(), order_by, limit });
+    SelectDraft { select, first_query_count, is_count_checked: false, misplaced_clause: None }
 }
 
 pub(crate) fn multiselect_op(rule: MultiselectOpRule, span: Span, context: &mut Context<'_>) -> CompoundOperator {
@@ -138,11 +128,10 @@ pub(crate) fn multiselect_op(rule: MultiselectOpRule, span: Span, context: &mut 
     }
 }
 
-/// Whether the rows are distinct.
-pub(crate) fn distinct(rule: DistinctRule, span: Span, context: &mut Context<'_>) -> bool {
+pub(crate) fn distinct(rule: DistinctRule, span: Span, context: &mut Context<'_>) -> Option<Quantifier> {
     match rule {
-        DistinctRule::Distinct => true,
-        DistinctRule::All => false,
+        DistinctRule::Distinct => Some(Quantifier::Distinct),
+        DistinctRule::All => Some(Quantifier::All),
     }
 }
 
@@ -176,12 +165,6 @@ pub(crate) fn selcollist(rule: SelcollistRule, span: Span, context: &mut Context
     columns
 }
 
-pub(crate) fn returning(rule: ReturningRule, span: Span, context: &mut Context<'_>) -> Vec<ResultColumn> {
-    match rule {
-        ReturningRule::ReturningSelcollist(columns) => columns,
-    }
-}
-
 pub(crate) fn from(rule: FromRule, span: Span, context: &mut Context<'_>) -> Option<FromClause> {
     context.reset_height();
     match rule {
@@ -194,15 +177,15 @@ pub(crate) fn seltablist(rule: SeltablistRule, span: Span, context: &mut Context
     // Among the symbols the clause before the source comes first, and its hint and its constraint stand behind its alias.
     let (prefix, kind, alias, constraint, alias_place) = match rule {
         SeltablistRule::StlPrefixNmDbnmAsOnUsing(prefix, first, second, alias, constraint) => {
-            let kind = SourceKind::Table { name: Box::new(object_name(first, second)), index: None };
+            let kind = SourceKind::Table { name: Box::new(build_object_name(first, second)), index: None };
             (prefix, kind, alias, constraint, 3)
         }
         SeltablistRule::StlPrefixNmDbnmAsIndexedByOnUsing(prefix, first, second, alias, index, constraint) => {
-            let kind = SourceKind::Table { name: Box::new(object_name(first, second)), index: Some(index) };
+            let kind = SourceKind::Table { name: Box::new(build_object_name(first, second)), index: Some(index) };
             (prefix, kind, alias, constraint, 3)
         }
         SeltablistRule::StlPrefixNmDbnmLpExprlistRpAsOnUsing(prefix, first, second, arguments, alias, constraint) => {
-            let kind = SourceKind::Function { name: Box::new(object_name(first, second)), arguments };
+            let kind = SourceKind::Function { name: Box::new(build_object_name(first, second)), arguments };
             (prefix, kind, alias, constraint, 6)
         }
         SeltablistRule::StlPrefixLpSelectRpAsOnUsing(prefix, select, alias, constraint) => {
@@ -350,13 +333,11 @@ pub(crate) fn wqitem(rule: WqitemRule, span: Span, context: &mut Context<'_>) ->
     }
 }
 
-pub(crate) fn wqlist(rule: WqlistRule, span: Span, context: &mut Context<'_>) -> Vec<CommonTable> {
+/// The name of a common table, which SQLite reads before its query.
+pub(crate) fn withnm(rule: WithnmRule, span: Span, context: &mut Context<'_>) -> Name {
+    context.begin_common_table();
     match rule {
-        WqlistRule::Wqitem(table) => vec![table],
-        WqlistRule::WqlistCommaWqitem(mut tables, table) => {
-            tables.push(table);
-            tables
-        }
+        WithnmRule::Nm(name) => name,
     }
 }
 

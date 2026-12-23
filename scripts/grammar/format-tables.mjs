@@ -1,5 +1,5 @@
 import { formatEnum, formatFileHead, formatList, toPascalCase } from './rattle-text.mjs';
-import { readArray, readDefinedNumber } from './read-parser.mjs';
+import { parseArray, parseDefinedNumber } from './parse-tables.mjs';
 
 // The kinds the tokenizer gives that no rule of the grammar holds.
 const kindsOutsideTheRules = ['SPACE', 'COMMENT', 'ILLEGAL'];
@@ -33,20 +33,15 @@ const constants = [
   { cName: 'YY_MAX_SHIFT', name: 'MAX_SHIFT', doc: 'The last action that shifts and goes to the state of its number.' },
   { cName: 'YY_MIN_SHIFTREDUCE', name: 'MIN_SHIFT_REDUCE', doc: 'The first action that shifts and then reduces.' },
   { cName: 'YY_MAX_SHIFTREDUCE', name: 'MAX_SHIFT_REDUCE', doc: 'The last action that shifts and then reduces.' },
-  { cName: 'YY_ERROR_ACTION', name: 'ERROR_ACTION', doc: 'The action of a token that fits nowhere.' },
   { cName: 'YY_ACCEPT_ACTION', name: 'ACCEPT_ACTION', doc: 'The action at the end of the input.' },
   { cName: 'YY_MIN_REDUCE', name: 'MIN_REDUCE', doc: 'The action that reduces by rule 0; those of the others follow.' },
 ];
 
-const isToken = (symbolName) =>
-{
-  return /^[A-Z]/u.test(symbolName);
-};
-
 const formatTokenKinds = (rules, keywords, tokenNumbers) =>
 {
+  const tokens = rules.flatMap((rule) => rule.symbols.filter((symbol) => symbol.isToken));
   const names = new Set([
-    ...rules.flatMap((rule) => rule.symbols.map((symbol) => symbol.name).filter(isToken)).flatMap((name) => name.split('|')),
+    ...tokens.flatMap((token) => token.name.split('|')),
     ...keywords.map((keyword) => keyword.kind),
     ...kindsOutsideTheRules,
   ]);
@@ -88,7 +83,7 @@ ${arms.join('\n')}
 // The text of grammar.rt.
 export const formatTables = ({ version, parser, tokenNumbers, keywords, precedences, rules }) =>
 {
-  const lengths = readArray(parser, 'yyRuleInfoNRhs').map((length) => String(-Number(length)));
+  const lengths = parseArray(parser, 'yyRuleInfoNRhs').map((length) => String(-Number(length)));
   const sections = [
     formatFileHead({
       version: version,
@@ -104,9 +99,9 @@ export const formatTables = ({ version, parser, tokenNumbers, keywords, preceden
       elements: keywords.map((keyword) => `("${keyword.word}", TokenKind::${toPascalCase(keyword.kind)})`),
     }),
     ...constants.map((constant) => (
-      `/// ${constant.doc}\npub const ${constant.name}: u16 = ${readDefinedNumber(parser, constant.cName)};`
+      `/// ${constant.doc}\npub const ${constant.name}: u16 = ${parseDefinedNumber(parser, constant.cName)};`
     )),
-    ...tables.map((table) => formatList({ ...table, elements: readArray(parser, table.cName) })),
+    ...tables.map((table) => formatList({ ...table, elements: parseArray(parser, table.cName) })),
     formatList({ doc: 'How many symbols each rule takes.', name: 'RULE_LENGTHS', type: 'u8', elements: lengths }),
   ];
 

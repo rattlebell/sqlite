@@ -68,6 +68,7 @@ Inside this repository every package reaches the build by path, so neither hold 
 | `scripts/interop`                 | the cases of `scripts/check-against-sqlite.sh` and what runs them, with its tests         |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `scripts/rules`                   | the rules of CONTRIBUTING.md that `scripts/check.sh` holds, with their tests              |
+| `scripts/text`                    | the search for a nested block that `rules` and `grammar` share, with its tests            |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI               |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                     |
 

@@ -100,7 +100,8 @@ whose rows hold an enum of another package. It accepts an associated constant th
 in a `const`, and the walk `for growth in &GROWTHS` of `tests/src/interop/syntax.rt`, although those rows hold such an
 enum. The log of the build shows the fault as "the codegen interfaces don't describe" a generated name, "so one is out
 of date, or a constant needs it and the crate's rule lacks `const_eval = True`". So write such a value out and hold it
-by a test, or compute it in a function.
+by a test, or compute it in a function. It leaves a crate undecided too at a text of more than 65,536 bytes in one
+`const`: split such a text into two.
 
 ## The title of a pull request
 
