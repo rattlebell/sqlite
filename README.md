@@ -86,8 +86,8 @@ pnpm run check
 `pnpm run check` is `scripts/check.sh`, whose header says what it holds. bell runs no `#[test]` functions, so the tests
 are a program: the first failed assertion ends it.
 
-A second check holds the packages against the real `sqlite3`: each program reads what the other wrote, recovers from its
-crash, and respects its locks.
+A second check holds the packages against the real `sqlite3`: each program reads what the other wrote, page by page and
+row by row, recovers from its crash, respects its locks, and finds the same faults in a damaged file.
 
 ```sh
 scripts/check-against-sqlite.sh
