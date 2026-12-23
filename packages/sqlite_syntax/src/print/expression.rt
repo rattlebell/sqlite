@@ -1,0 +1,320 @@
+#![dialect(Rust)]
+
+use crate::grammar::TokenKind;
+use crate::print::SqlWriter;
+use crate::tree::expression::{
+    BinaryOperator, CaseBranch, ColumnReference, Expression, ExpressionKind, FunctionCall, InSet, Like, LikeOperator,
+    Literal, Over, Parameter, Raise, RaiseAction, UnaryOperator,
+};
+
+impl SqlWriter {
+    pub(super) fn write_expression(&mut self, expression: &Expression) {
+        match &expression.kind {
+            ExpressionKind::Literal(literal) => self.write_literal(literal),
+            ExpressionKind::Column(column) => self.write_column(column),
+            ExpressionKind::Parameter(parameter) => self.write_parameter(parameter),
+            ExpressionKind::Unary { operator, operand } => self.write_unary(*operator, operand),
+            ExpressionKind::Binary { operator, left, right } => self.write_binary(*operator, left, right),
+            ExpressionKind::NullTest { operand, is_negated } => {
+                self.write_operand(operand, comparison_strength());
+                self.write_words(if *is_negated { "IS NOT NULL" } else { "IS NULL" });
+            }
+            ExpressionKind::Like(like) => self.write_like(like),
+            ExpressionKind::Between { operand, low, high, is_negated } => {
+                self.write_operand(operand, comparison_strength());
+                self.write_words(if *is_negated { "NOT BETWEEN" } else { "BETWEEN" });
+                // The first AND outside of parentheses ends the lower end.
+                self.write_operand(low, strength_of(TokenKind::And) + 1);
+                self.write_words("AND");
+                self.write_operand(high, comparison_strength() + 1);
+            }
+            ExpressionKind::In { operand, set, is_negated } => {
+                self.write_operand(operand, comparison_strength());
+                self.write_words(if *is_negated { "NOT IN" } else { "IN" });
+                self.write_set(set);
+            }
+            ExpressionKind::Exists(select) => {
+                self.write_words("EXISTS");
+                self.write_subquery(select);
+            }
+            ExpressionKind::Subquery(select) => self.write_subquery(select),
+            ExpressionKind::Function(call) => self.write_function(call),
+            ExpressionKind::Row(values) => self.write_row(values),
+            ExpressionKind::Case { operand, branches, otherwise } => {
+                self.write_case(operand.as_deref(), branches, otherwise.as_deref());
+            }
+            ExpressionKind::Cast { operand, type_name } => {
+                self.write_words("CAST");
+                self.open_behind_name();
+                self.write_expression(operand);
+                self.write_words("AS");
+                if let Some(type_name) = type_name {
+                    self.write_token(type_name.text().as_bytes());
+                }
+                self.close();
+            }
+            ExpressionKind::Collate { operand, collation } => {
+                self.write_operand(operand, strength_of(TokenKind::Collate));
+                self.write_words("COLLATE");
+                self.write_name(collation);
+            }
+            ExpressionKind::Raise(raise) => self.write_raise(raise),
+        }
+    }
+
+    /// Expressions in parentheses, also none: a row value, a row of VALUES, or a list behind IN.
+    pub(super) fn write_row(&mut self, values: &[Expression]) {
+        self.open();
+        self.write_list(values, SqlWriter::write_expression);
+        self.close();
+    }
+
+    /// A value behind DEFAULT, which stands in parentheses unless it is a literal, which may have a sign.
+    pub(super) fn write_default_expression(&mut self, value: &Expression) {
+        let unsigned_kind = match &value.kind {
+            ExpressionKind::Unary { operator: UnaryOperator::Plus | UnaryOperator::Minus, operand } => &operand.kind,
+            kind => kind,
+        };
+        if matches!(unsigned_kind, ExpressionKind::Literal(_)) {
+            self.write_expression(value);
+        } else {
+            self.open();
+            self.write_expression(value);
+            self.close();
+        }
+    }
+
+    /// An operand, in parentheses where it binds less tightly than `least_strength`.
+    fn write_operand(&mut self, operand: &Expression, least_strength: u8) {
+        if find_strength(operand) < least_strength {
+            self.open();
+            self.write_expression(operand);
+            self.close();
+        } else {
+            self.write_expression(operand);
+        }
+    }
+
+    fn write_literal(&mut self, literal: &Literal) {
+        match literal {
+            Literal::Null => self.write_words("NULL"),
+            Literal::Number(number) => self.write_words(number.digits()),
+            Literal::String(text) => self.write_quoted(b'\'', text),
+            Literal::Blob(bytes) => {
+                self.write_words("x'");
+                for byte in bytes {
+                    self.bytes.push(b"0123456789abcdef"[usize::from(byte >> 4)]);
+                    self.bytes.push(b"0123456789abcdef"[usize::from(byte & 15)]);
+                }
+                self.bytes.push(b'\'');
+            }
+            Literal::CurrentDate => self.write_words("CURRENT_DATE"),
+            Literal::CurrentTime => self.write_words("CURRENT_TIME"),
+            Literal::CurrentTimestamp => self.write_words("CURRENT_TIMESTAMP"),
+        }
+    }
+
+    fn write_column(&mut self, column: &ColumnReference) {
+        if let Some(table) = &column.table {
+            self.write_object_name(table);
+            self.write_dot();
+        }
+        self.write_name(&column.name);
+    }
+
+    fn write_parameter(&mut self, parameter: &Parameter) {
+        match &parameter.name {
+            Some(name) => self.write_token(name.text().as_bytes()),
+            None => self.write_words("?"),
+        }
+    }
+
+    fn write_unary(&mut self, operator: UnaryOperator, operand: &Expression) {
+        let (spelling, kind) = spell_unary(operator);
+        self.write_words(spelling);
+        // A sign joins its operand, but two minus signs side by side begin a comment.
+        let is_negative = matches!(operand.kind, ExpressionKind::Unary { operator: UnaryOperator::Minus, .. });
+        self.is_joined = match operator {
+            UnaryOperator::Not => false,
+            UnaryOperator::Minus => !is_negative,
+            UnaryOperator::BitNot | UnaryOperator::Plus => true,
+        };
+        self.write_operand(operand, strength_of(kind));
+    }
+
+    fn write_binary(&mut self, operator: BinaryOperator, left: &Expression, right: &Expression) {
+        let (spelling, kind) = spell_binary(operator);
+        self.write_operand(left, strength_of(kind));
+        self.write_words(spelling);
+        self.write_operand(right, strength_of(kind) + 1);
+    }
+
+    fn write_like(&mut self, like: &Like) {
+        self.write_operand(&like.operand, comparison_strength());
+        if like.is_negated {
+            self.write_words("NOT");
+        }
+        self.write_words(match like.operator {
+            LikeOperator::Like => "LIKE",
+            LikeOperator::Glob => "GLOB",
+            LikeOperator::Regexp => "REGEXP",
+            LikeOperator::Match => "MATCH",
+        });
+        self.write_operand(&like.pattern, comparison_strength() + 1);
+        if let Some(escape) = &like.escape {
+            self.write_words("ESCAPE");
+            self.write_operand(escape, comparison_strength() + 1);
+        }
+    }
+
+    fn write_set(&mut self, set: &InSet) {
+        match set {
+            InSet::List(values) => self.write_row(values),
+            InSet::Select(select) => self.write_subquery(select),
+            InSet::Table { name, arguments } => {
+                self.write_object_name(name);
+                if !arguments.is_empty() {
+                    self.is_joined = true;
+                    self.write_row(arguments);
+                }
+            }
+        }
+    }
+
+    fn write_function(&mut self, call: &FunctionCall) {
+        self.write_name(&call.name);
+        self.open_behind_name();
+        if call.is_distinct {
+            self.write_words("DISTINCT");
+        }
+        self.write_list(&call.arguments, SqlWriter::write_expression);
+        self.write_order_by(&call.order_by);
+        self.close();
+        if let Some(filter) = &call.filter {
+            self.write_words("FILTER");
+            self.open();
+            self.write_words("WHERE");
+            self.write_expression(filter);
+            self.close();
+        }
+        match &call.over {
+            Some(Over::Name(name)) => {
+                self.write_words("OVER");
+                self.write_name(name);
+            }
+            Some(Over::Window(window)) => {
+                self.write_words("OVER");
+                self.write_window(window);
+            }
+            None => {}
+        }
+    }
+
+    fn write_case(&mut self, operand: Option<&Expression>, branches: &[CaseBranch], otherwise: Option<&Expression>) {
+        self.write_words("CASE");
+        if let Some(operand) = operand {
+            self.write_expression(operand);
+        }
+        for branch in branches {
+            self.write_words("WHEN");
+            self.write_expression(&branch.when);
+            self.write_words("THEN");
+            self.write_expression(&branch.then);
+        }
+        if let Some(otherwise) = otherwise {
+            self.write_words("ELSE");
+            self.write_expression(otherwise);
+        }
+        self.write_words("END");
+    }
+
+    fn write_raise(&mut self, raise: &Raise) {
+        self.write_words("RAISE");
+        self.open_behind_name();
+        match raise {
+            Raise::Ignore => self.write_words("IGNORE"),
+            Raise::Error { action, message } => {
+                self.write_words(match action {
+                    RaiseAction::Rollback => "ROLLBACK",
+                    RaiseAction::Abort => "ABORT",
+                    RaiseAction::Fail => "FAIL",
+                });
+                self.bytes.push(b',');
+                self.write_expression(message);
+            }
+        }
+        self.close();
+    }
+}
+
+/// How tightly an expression binds, the precedence of the token its rule goes by. What needs no parentheses anywhere binds
+/// more tightly than every token.
+fn find_strength(expression: &Expression) -> u8 {
+    match &expression.kind {
+        ExpressionKind::Unary { operator, .. } => strength_of(spell_unary(*operator).1),
+        ExpressionKind::Binary { operator, .. } => strength_of(spell_binary(*operator).1),
+        ExpressionKind::NullTest { .. }
+        | ExpressionKind::Like(_)
+        | ExpressionKind::Between { .. }
+        | ExpressionKind::In { .. } => comparison_strength(),
+        ExpressionKind::Collate { .. } => strength_of(TokenKind::Collate),
+        ExpressionKind::Literal(_)
+        | ExpressionKind::Column(_)
+        | ExpressionKind::Parameter(_)
+        | ExpressionKind::Exists(_)
+        | ExpressionKind::Subquery(_)
+        | ExpressionKind::Function(_)
+        | ExpressionKind::Row(_)
+        | ExpressionKind::Case { .. }
+        | ExpressionKind::Cast { .. }
+        | ExpressionKind::Raise(_) => u8::MAX,
+    }
+}
+
+/// The precedence of `=`, IS, IN, LIKE, and BETWEEN, which is one.
+fn comparison_strength() -> u8 {
+    strength_of(TokenKind::Is)
+}
+
+fn strength_of(kind: TokenKind) -> u8 {
+    kind.precedence().unwrap_or(u8::MAX)
+}
+
+/// How an operator before its operand is written, and the token that gives its rule the precedence.
+fn spell_unary(operator: UnaryOperator) -> (&'static str, TokenKind) {
+    match operator {
+        UnaryOperator::Not => ("NOT", TokenKind::Not),
+        UnaryOperator::BitNot => ("~", TokenKind::Bitnot),
+        UnaryOperator::Plus => ("+", TokenKind::Bitnot),
+        UnaryOperator::Minus => ("-", TokenKind::Bitnot),
+    }
+}
+
+/// How an operator between its operands is written, and the token that gives its rule the precedence. All of them group
+/// from the left.
+fn spell_binary(operator: BinaryOperator) -> (&'static str, TokenKind) {
+    match operator {
+        BinaryOperator::Or => ("OR", TokenKind::Or),
+        BinaryOperator::And => ("AND", TokenKind::And),
+        BinaryOperator::Is => ("IS", TokenKind::Is),
+        BinaryOperator::IsNot => ("IS NOT", TokenKind::Is),
+        BinaryOperator::Equal => ("=", TokenKind::Eq),
+        BinaryOperator::NotEqual => ("<>", TokenKind::Ne),
+        BinaryOperator::Less => ("<", TokenKind::Lt),
+        BinaryOperator::LessOrEqual => ("<=", TokenKind::Le),
+        BinaryOperator::Greater => (">", TokenKind::Gt),
+        BinaryOperator::GreaterOrEqual => (">=", TokenKind::Ge),
+        BinaryOperator::BitAnd => ("&", TokenKind::Bitand),
+        BinaryOperator::BitOr => ("|", TokenKind::Bitor),
+        BinaryOperator::ShiftLeft => ("<<", TokenKind::Lshift),
+        BinaryOperator::ShiftRight => (">>", TokenKind::Rshift),
+        BinaryOperator::Add => ("+", TokenKind::Plus),
+        BinaryOperator::Subtract => ("-", TokenKind::Minus),
+        BinaryOperator::Multiply => ("*", TokenKind::Star),
+        BinaryOperator::Divide => ("/", TokenKind::Slash),
+        BinaryOperator::Remainder => ("%", TokenKind::Rem),
+        BinaryOperator::Concat => ("||", TokenKind::Concat),
+        BinaryOperator::Extract => ("->", TokenKind::Ptr),
+        BinaryOperator::ExtractValue => ("->>", TokenKind::Ptr),
+    }
+}
