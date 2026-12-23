@@ -3,7 +3,7 @@ import { expectNoDifferences } from '../../differences.mjs';
 import { buildCall, DEFAULT_LENGTH_LIMIT, findAnswerDifferences, openFunctions } from '../../functions.mjs';
 import { encodings } from '../../layouts.mjs';
 import { createRandom } from '../../random.mjs';
-import { buildEdgeValues, encodeText, pickOperand, toSqlLiteral, toWordSql } from '../../values.mjs';
+import { buildEdgeValues, encodeReal, encodeText, pickOperand, toSqlLiteral, toWordSql } from '../../values.mjs';
 
 const DIRECTIVE_ROUNDS = 3;
 const RANDOM_CALLS = 30_000;
@@ -25,13 +25,7 @@ const realWords = [
   ...[0, -0, 1, -1, 0.5, -0.5, 1.5, 2.5, 0.05, -0.04, 9.995, 999999.5, 0.0001, 0.00001234, 49.47, 1 / 3, Math.PI],
   ...[123456, 1234567.891, -12345678.9, 1e15, 1e16, 123456789012345680, 1e23, 1e100, 5e-324, 2.2250738585072014e-308],
   ...[Number.MAX_VALUE, Infinity, -Infinity],
-].map((number) =>
-{
-  const bytes = Buffer.alloc(8);
-  bytes.writeDoubleBE(number);
-
-  return `r:${bytes.toString('hex')}`;
-});
+].map(encodeReal);
 
 const integerWords = [
   ...[0n, 1n, 2n, 3n, 4n, 11n, 12n, 13n, 21n, 101n, 112n, 999n, 1000n, 123456n, 1234567n],
@@ -237,7 +231,7 @@ const pickLimitedFormat = (random, limit) =>
   return random.pickFrom(pickDirectives)();
 };
 
-const buildLimitedCalls =(random, encoding, limit) =>
+const buildLimitedCalls = (random, encoding, limit) =>
 {
   const count = Math.floor(LIMITED_CALLS / limits.length);
 
@@ -334,7 +328,7 @@ const findDifferencesOf = async (bench, params) =>
 export const formatCases = [
   ...encodings.flatMap((encoding, i) => [
     {
-      name: `format: each conversion with flags, widths, and precisions in ${encoding}`,
+      name: `functions: format with flags, widths, and precisions, ${encoding}`,
       run: async (bench) =>
       {
         const params = { encoding: encoding, seed: 81400 + i, buildQuestions: buildDirectiveQuestions };
@@ -342,7 +336,7 @@ export const formatCases = [
       },
     },
     {
-      name: `format: random formats in ${encoding}`,
+      name: `functions: format with random formats, ${encoding}`,
       run: async (bench) =>
       {
         const buildQuestions = (random) =>
@@ -355,7 +349,7 @@ export const formatCases = [
       },
     },
     {
-      name: `format: quote and unistr_quote in ${encoding}`,
+      name: `functions: quote and unistr_quote, ${encoding}`,
       run: async (bench) =>
       {
         const params = { encoding: encoding, seed: 81420 + i, buildQuestions: buildQuoteQuestions };
@@ -363,12 +357,12 @@ export const formatCases = [
       },
     },
     {
-      name: `format: lengths around a small limit in ${encoding}`,
+      name: `functions: format around a small limit on the length, ${encoding}`,
       run: async (bench) => expectNoDifferences(await findLimitedDifferences(bench, encoding, 81430 + i)),
     },
   ]),
   {
-    name: 'format: widths and precisions past every limit',
+    name: 'functions: format with widths and precisions past every limit',
     run: async (bench) => expectNoDifferences(await findHugeDifferences(bench)),
   },
 ];
