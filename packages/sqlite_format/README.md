@@ -52,7 +52,7 @@ assert_eq!(RecordReader::new(&row).next(), Some(Ok(ValueRef::Integer(7))));
 Places and numbers:
 
 - `PageSize::new(bytes)`: a power of two from 512 to 65536. `PageNumber::new(number)`: `None` for 0;
-  `PageNumber::FIRST` is page 1.
+  `PageNumber::FIRST` is page 1. `number_or_zero(page)` is the number the file holds for an `Option<PageNumber>`.
 - `PageGeometry::new(page_size, reserved)`: what follows from the size of a page alone. `page_size`, `usable_size`,
   `reserved`, `local_payload(kind, payload_length)`, `overflow_capacity`, `overflow_page_count(kind, payload_length)`,
   `lock_byte_page`, `offset_of(page)`, and for a database with auto-vacuum `map_page_for(page)`, the page of the pointer
@@ -96,13 +96,15 @@ Records and their order:
 
 Pages:
 
-- `PageRole`: `TableInterior { right_child }`, `TableLeaf`, `IndexInterior { right_child }`, `IndexLeaf`; the kind of a
-  page with the page an interior one names beside its cells.
-- `PageHeader`: the header of a page of a tree. `parse(page, number, geometry)`, `empty(role, number, geometry)`, and
-  `write_to(page)`. Fields `role`, `first_free_block`, `cell_count`, `content_start`, and `fragmented_bytes`; `kind()`
-  and `right_child()` answer from the role.
+- `PageRole<Child = PageNumber>`: `TableInterior { right_child }`, `TableLeaf`, `IndexInterior { right_child }`,
+  `IndexLeaf`; the kind of a page with the page an interior one names beside its cells.
+- `PageHeader<Child = PageNumber>`: the header of a page of a tree. `parse(page, number, geometry)`,
+  `empty(role, number, geometry)`, and `write_to(page)`. Fields `role`, `first_free_block`, `cell_count`,
+  `content_start`, and `fragmented_bytes`; `kind()` and `right_child()` answer from the role.
+  - `parse_unlinked(page, number, geometry)`: the same as a `PageHeader<u32>`, with the number of the right child as it
+    stands in the file. A 0 there, which `parse` refuses, is no `Err` here, for a check that goes on behind it.
   - `pointers_start()` and `pointers_end()`: where the cell pointers lie. `cell_offset(page, index)` and
-    `put_cell_offset(page, index, offset)` read and write one.
+    `put_cell_offset(page, index, offset)` read and write one, and `cell_offsets()` is the range one may have.
   - `free_blocks(page)`: the iterator `FreeBlocks` over each `FreeBlock { offset, size }` in ascending order, up to the
     first damaged one, which is an `Err`. `FreeBlock::write_to(page, next)` writes one.
 - `Cell { content: CellContent, length }`: `parse(page, offset, kind, geometry)` reads a cell in the image of its page or,
