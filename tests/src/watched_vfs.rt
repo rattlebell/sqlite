@@ -1,0 +1,253 @@
+//! A file system that counts, notes, and refuses calls, and the loop that refuses every call of a run in turn.
+
+use std::sync::{Arc, Mutex};
+
+use rattlebell__sqlite_vfs::{
+    ByteRange, LockKind, MemoryVfs, OpenFile, OpenMode, SyncMode, Vfs, VfsError, VfsErrorKind, VfsFile, VfsOperation,
+};
+
+/// Which calls a `WatchedVfs` refuses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Nothing,
+    /// The call of this number alone, counted from 1.
+    Once(usize),
+    /// As `Once`, but a write leaves the first half of its bytes in the file, as one on a full device can.
+    Torn(usize),
+    /// The call of this number and every later one.
+    From(usize),
+}
+
+/// It must not use the file system it interrupts.
+pub type Interlude = Box<dyn FnOnce() + Send>;
+
+struct Watch {
+    calls: usize,
+    refusal: Refusal,
+    /// The file that is there but that the user may not open.
+    denied_path: Option<String>,
+    /// What another program does right before the call of each number.
+    interludes: Vec<(usize, Interlude)>,
+    /// What changed a file or made it durable, as `<call> <last part of the path>`.
+    log: Vec<String>,
+}
+
+/// A `MemoryVfs` that counts its calls, notes those that write, and refuses the ones it is told to.
+#[derive(Clone)]
+pub struct WatchedVfs {
+    pub files: MemoryVfs,
+    watch: Arc<Mutex<Watch>>,
+}
+
+struct WatchedFile {
+    file: OpenFile,
+    name: String,
+    watch: Arc<Mutex<Watch>>,
+}
+
+/// Counts a call, lets another program act before it, and refuses it, each where the test says so.
+fn enter(watch: &Arc<Mutex<Watch>>, operation: VfsOperation) -> Result<(), VfsError> {
+    let mut watch = watch.lock().unwrap();
+    watch.calls += 1;
+    let calls = watch.calls;
+    if let Some(index) = watch.interludes.iter().position(|(call, _)| *call == calls) {
+        let (_, act) = watch.interludes.remove(index);
+        act();
+    }
+    let is_refused = match watch.refusal {
+        Refusal::Nothing => false,
+        Refusal::Once(call) | Refusal::Torn(call) => watch.calls == call,
+        Refusal::From(call) => watch.calls >= call,
+    };
+    if is_refused {
+        return Err(VfsError { operation, kind: VfsErrorKind::Other, errno: None });
+    }
+    Ok(())
+}
+
+fn note(watch: &Arc<Mutex<Watch>>, call: &str, path: &str) {
+    let name = path.rsplit('/').next().unwrap_or("");
+    watch.lock().unwrap().log.push(format!("{} {}", call, name));
+}
+
+impl WatchedVfs {
+    pub fn new(files: MemoryVfs) -> WatchedVfs {
+        let watch = Watch {
+            calls: 0,
+            refusal: Refusal::Nothing,
+            denied_path: None,
+            interludes: Vec::new(),
+            log: Vec::new(),
+        };
+        WatchedVfs { files, watch: Arc::new(Mutex::new(watch)) }
+    }
+
+    /// Counts from 0 again and refuses what `refusal` says.
+    pub fn refuse(&self, refusal: Refusal) {
+        let mut watch = self.watch.lock().unwrap();
+        watch.calls = 0;
+        watch.refusal = refusal;
+    }
+
+    /// Refuses to open the file at `path` from now on, as one that only another user may read.
+    pub fn deny_open(&self, path: &str) {
+        self.watch.lock().unwrap().denied_path = Some(path.to_string());
+    }
+
+    /// Counts from 0 again and runs each of `interludes` right before the call of its number.
+    pub fn interrupt(&self, interludes: Vec<(usize, Interlude)>) {
+        let mut watch = self.watch.lock().unwrap();
+        watch.calls = 0;
+        watch.interludes = interludes;
+    }
+
+    pub fn calls(&self) -> usize {
+        self.watch.lock().unwrap().calls
+    }
+
+    /// The log since the last call of this.
+    pub fn take_log(&self) -> Vec<String> {
+        std::mem::take(&mut self.watch.lock().unwrap().log)
+    }
+
+    fn wrap(&self, file: OpenFile, path: &str) -> OpenFile {
+        Box::new(WatchedFile { file, name: path.to_string(), watch: self.watch.clone() })
+    }
+}
+
+impl Vfs for WatchedVfs {
+    fn full_path(&self, path: &str) -> Result<String, VfsError> {
+        self.files.full_path(path)
+    }
+
+    fn open(&self, path: &str, mode: OpenMode) -> Result<OpenFile, VfsError> {
+        enter(&self.watch, VfsOperation::Open)?;
+        if self.watch.lock().unwrap().denied_path.as_deref() == Some(path) {
+            return Err(VfsError { operation: VfsOperation::Open, kind: VfsErrorKind::PermissionDenied, errno: None });
+        }
+        Ok(self.wrap(self.files.open(path, mode)?, path))
+    }
+
+    fn open_companion(&self, path: &str, owner_path: &str) -> Result<OpenFile, VfsError> {
+        enter(&self.watch, VfsOperation::Open)?;
+        note(&self.watch, "create", path);
+        Ok(self.wrap(self.files.open_companion(path, owner_path)?, path))
+    }
+
+    fn open_temporary(&self) -> Result<OpenFile, VfsError> {
+        enter(&self.watch, VfsOperation::Open)?;
+        note(&self.watch, "create", "temporary");
+        Ok(self.wrap(self.files.open_temporary()?, "temporary"))
+    }
+
+    fn delete(&self, path: &str) -> Result<(), VfsError> {
+        enter(&self.watch, VfsOperation::Delete)?;
+        note(&self.watch, "delete", path);
+        self.files.delete(path)
+    }
+
+    fn exists(&self, path: &str) -> Result<bool, VfsError> {
+        enter(&self.watch, VfsOperation::Exists)?;
+        self.files.exists(path)
+    }
+
+    fn sync_directory(&self, path: &str) -> Result<(), VfsError> {
+        enter(&self.watch, VfsOperation::SyncDirectory)?;
+        note(&self.watch, "sync folder of", path);
+        self.files.sync_directory(path)
+    }
+
+    fn fill_random(&self, buffer: &mut [u8]) -> Result<(), VfsError> {
+        enter(&self.watch, VfsOperation::Random)?;
+        self.files.fill_random(buffer)
+    }
+
+    fn now_milliseconds(&self) -> i64 {
+        self.files.now_milliseconds()
+    }
+
+    fn sleep(&self, milliseconds: u64) {
+        self.files.sleep(milliseconds);
+    }
+}
+
+impl VfsFile for WatchedFile {
+    fn read_at(&mut self, buffer: &mut [u8], offset: u64) -> Result<usize, VfsError> {
+        enter(&self.watch, VfsOperation::Read)?;
+        self.file.read_at(buffer, offset)
+    }
+
+    fn write_at(&mut self, bytes: &[u8], offset: u64) -> Result<(), VfsError> {
+        let entered = enter(&self.watch, VfsOperation::Write);
+        let is_torn = entered.is_err() && matches!(self.watch.lock().unwrap().refusal, Refusal::Torn(_));
+        if entered.is_ok() || is_torn {
+            note(&self.watch, "write", &self.name);
+            let written = if is_torn { &bytes[..bytes.len() / 2] } else { bytes };
+            self.file.write_at(written, offset)?;
+        }
+        entered
+    }
+
+    fn truncate(&mut self, size: u64) -> Result<(), VfsError> {
+        enter(&self.watch, VfsOperation::Truncate)?;
+        note(&self.watch, "truncate", &self.name);
+        self.file.truncate(size)
+    }
+
+    fn size(&mut self) -> Result<u64, VfsError> {
+        enter(&self.watch, VfsOperation::Size)?;
+        self.file.size()
+    }
+
+    fn sync(&mut self, mode: SyncMode) -> Result<(), VfsError> {
+        enter(&self.watch, VfsOperation::Sync)?;
+        note(&self.watch, "sync", &self.name);
+        self.file.sync(mode)
+    }
+
+    fn has_moved(&mut self) -> Result<bool, VfsError> {
+        enter(&self.watch, VfsOperation::HasMoved)?;
+        self.file.has_moved()
+    }
+
+    fn try_lock(&mut self, range: ByteRange, kind: LockKind) -> Result<bool, VfsError> {
+        enter(&self.watch, VfsOperation::Lock)?;
+        self.file.try_lock(range, kind)
+    }
+
+    fn unlock(&mut self, range: ByteRange) -> Result<(), VfsError> {
+        enter(&self.watch, VfsOperation::Lock)?;
+        self.file.unlock(range)
+    }
+
+    fn is_locked_elsewhere(&mut self, range: ByteRange) -> Result<bool, VfsError> {
+        enter(&self.watch, VfsOperation::Lock)?;
+        self.file.is_locked_elsewhere(range)
+    }
+}
+
+/// Hands `run` the number of a call and a refusal that begins there, for one call after the other: first that call
+/// alone, then it and every later one. `run` does its work on a `WatchedVfs` with that refusal, checks what is left,
+/// and answers whether a call was refused. It ends at the first call that no run reaches, and gives its number.
+pub fn refuse_every_call(run: impl FnMut(usize, Refusal) -> bool) -> usize {
+    refuse_each(&[Refusal::Once, Refusal::From], run)
+}
+
+/// As `refuse_every_call`, with a refusal that leaves half of a write in the file.
+pub fn tear_every_write(run: impl FnMut(usize, Refusal) -> bool) -> usize {
+    refuse_each(&[Refusal::Torn], run)
+}
+
+fn refuse_each(refusals: &[fn(usize) -> Refusal], mut run: impl FnMut(usize, Refusal) -> bool) -> usize {
+    let mut call = 0;
+    loop {
+        call += 1;
+        let mut is_through = true;
+        for refusal in refusals {
+            is_through &= !run(call, refusal(call));
+        }
+        if is_through {
+            return call;
+        }
+    }
+}

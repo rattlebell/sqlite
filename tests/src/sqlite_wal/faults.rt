@@ -1,0 +1,393 @@
+//! A file system that refuses the call of every number in turn: after the rollback the log is what it was, and goes on.
+//! Then the order of the calls, on which the crashes of `crash.rt` rest.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_vfs::{MemoryVfs, SharedVfs, Vfs};
+use rattlebell__sqlite_wal::{CheckpointMode, WalError, WalSync, WalTransaction};
+
+use crate::watched_vfs::{refuse_every_call, tear_every_write, Refusal, WatchedVfs};
+
+use super::support::{marks, LoggedDatabase, CHECKPOINT_MODES, LOG, SYNC_LEVELS};
+
+/// What the database holds before `change`, after it, and after `go_on` that follows either of them.
+const BEFORE: [u8; 4] = [1, 12, 3, 14];
+const AFTER: [u8; 5] = [1, 22, 33, 24, 25];
+const GONE_ON: [u8; 2] = [41, 42];
+
+pub fn run() {
+    let mut calls = 0;
+    for sync in SYNC_LEVELS {
+        for starts_anew in [false, true] {
+            calls += refuse_every_call(|call, refusal| refuse_change(sync, starts_anew, call, refusal));
+            tear_every_write(|call, refusal| refuse_change(sync, starts_anew, call, refusal));
+            check_refused_rollback(sync, starts_anew);
+        }
+        for has_reader in [false, true] {
+            for mode in CHECKPOINT_MODES {
+                calls += refuse_every_call(|call, refusal| refuse_checkpoint(sync, mode, has_reader, call, refusal));
+                tear_every_write(|call, refusal| refuse_checkpoint(sync, mode, has_reader, call, refusal));
+            }
+        }
+        calls += refuse_every_call(|call, refusal| refuse_close(sync, call, refusal));
+        check_order_of_commits(sync);
+        check_order_of_checkpoints(sync);
+    }
+    assert!(calls > 200, "{}", calls);
+    check_end_of_failed_commit();
+    check_torn_pages();
+    check_repeated_preparation();
+}
+
+/// A database that holds `BEFORE` by two commits. Where `starts_anew` says so its file has them too, so that the next
+/// transaction starts the log anew.
+fn new_database(vfs: &WatchedVfs, starts_anew: bool) -> LoggedDatabase {
+    let files: SharedVfs = Arc::new(vfs.clone());
+    let mut database = LoggedDatabase::open(&files).unwrap();
+    database.commit(&[(1, 1), (2, 2), (3, 3), (4, 4)], 4, WalSync::Commits).unwrap();
+    database.commit(&[(2, 12), (4, 14)], 4, WalSync::Commits).unwrap();
+    if starts_anew {
+        database.wal.checkpoint(&mut database.file, CheckpointMode::Full, WalSync::Commits).unwrap();
+    }
+    database
+}
+
+/// Opens what a crash of the program leaves now, on which no call is refused.
+fn open_crashed(vfs: &WatchedVfs) -> LoggedDatabase {
+    let files: SharedVfs = Arc::new(vfs.files.clone());
+    LoggedDatabase::open(&files).unwrap()
+}
+
+fn crashed_marks(vfs: &WatchedVfs) -> Vec<u8> {
+    marks(&open_crashed(vfs).pages().unwrap())
+}
+
+/// Writes pages before the commit, two of them again with it, and one page more than there was.
+fn change(database: &mut LoggedDatabase, transaction: &mut WalTransaction) -> Result<(), WalError> {
+    database.append(transaction, &[(2, 0xe2), (3, 33), (4, 0xe4)])?;
+    database.commit_in(transaction, &[(2, 22), (4, 24), (5, 25)], 5)
+}
+
+/// The same `Wal` commits, and the next program reads that.
+fn go_on(vfs: &WatchedVfs, database: &mut LoggedDatabase, sync: WalSync) {
+    database.commit(&[(1, 41), (2, 42)], 2, sync).unwrap();
+    assert_eq!(marks(&database.pages().unwrap()), GONE_ON.to_vec());
+    assert_eq!(crashed_marks(vfs), GONE_ON.to_vec());
+}
+
+/// Holds that an `Err` comes from the file system, and answers whether there is one.
+fn has_failed<T: std::fmt::Debug>(answer: &Result<T, WalError>) -> bool {
+    assert!(matches!(answer, Ok(_) | Err(WalError::Vfs(_))), "{:?}", answer);
+    answer.is_err()
+}
+
+/// Runs `change` with `refusal` and checks what is left. Answers whether a call was refused.
+fn refuse_change(sync: WalSync, starts_anew: bool, call: usize, refusal: Refusal) -> bool {
+    let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let mut database = new_database(&vfs, starts_anew);
+    let context = (sync, starts_anew, call);
+    vfs.refuse(refusal);
+    let begun = database.begin_write(sync);
+    if has_failed(&begun) {
+        vfs.refuse(Refusal::Nothing);
+        assert_eq!(crashed_marks(&vfs), BEFORE.to_vec(), "{:?}", context);
+        go_on(&vfs, &mut database, sync);
+        return true;
+    }
+    let mut transaction = begun.unwrap();
+    let changed = change(&mut database, &mut transaction);
+    let is_refused = vfs.calls() >= call;
+    if !has_failed(&changed) {
+        vfs.refuse(Refusal::Nothing);
+        assert_eq!(database.marks_seen(&transaction), AFTER.to_vec(), "{:?}", context);
+        assert_eq!(crashed_marks(&vfs), AFTER.to_vec(), "{:?}", context);
+        database.wal.end(transaction).unwrap();
+        go_on(&vfs, &mut database, sync);
+        return is_refused;
+    }
+    let undone = database.wal.roll_back(&mut transaction);
+    vfs.refuse(Refusal::Nothing);
+    if refusal != Refusal::From(call) {
+        assert_eq!(undone, Ok(()), "{:?}", context);
+    }
+    check_undone(&vfs, database, transaction, undone, sync);
+    true
+}
+
+/// Checks what a rollback of `change` that answered `undone` left.
+fn check_undone(
+    vfs: &WatchedVfs,
+    mut database: LoggedDatabase,
+    transaction: WalTransaction,
+    undone: Result<(), WalError>,
+    sync: WalSync,
+) {
+    if has_failed(&undone) {
+        drop(database);
+        let left = crashed_marks(vfs);
+        assert!(left == BEFORE.to_vec() || left == AFTER.to_vec(), "{:?}", (sync, left));
+        go_on(vfs, &mut open_crashed(vfs), sync);
+        return;
+    }
+    assert_eq!(crashed_marks(vfs), BEFORE.to_vec(), "{:?}", sync);
+    assert_eq!(database.marks_seen(&transaction), BEFORE.to_vec(), "{:?}", sync);
+    database.wal.end(transaction).unwrap();
+    assert_eq!(marks(&database.pages().unwrap()), BEFORE.to_vec(), "{:?}", sync);
+    go_on(vfs, &mut database, sync);
+}
+
+/// Fails the commit at its last call, whose frames are all in the file by then, and refuses the calls of the rollback.
+fn check_refused_rollback(sync: WalSync, starts_anew: bool) {
+    let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let mut database = new_database(&vfs, starts_anew);
+    let mut transaction = database.begin_write(sync).unwrap();
+    vfs.refuse(Refusal::Nothing);
+    change(&mut database, &mut transaction).unwrap();
+    let last_call = vfs.calls();
+
+    let calls = refuse_every_call(|call, refusal| {
+        let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+        let mut database = new_database(&vfs, starts_anew);
+        let mut transaction = database.begin_write(sync).unwrap();
+        vfs.refuse(Refusal::Once(last_call));
+        assert!(has_failed(&change(&mut database, &mut transaction)));
+        vfs.refuse(refusal);
+        let undone = database.wal.roll_back(&mut transaction);
+        let is_refused = vfs.calls() >= call;
+        assert_eq!(has_failed(&undone), is_refused);
+        vfs.refuse(Refusal::Nothing);
+        check_undone(&vfs, database, transaction, undone, sync);
+        is_refused
+    });
+    assert_eq!(calls, if sync == WalSync::Never { 2 } else { 3 }, "{:?}", sync);
+}
+
+/// Runs a checkpoint with `refusal`, beside a reader of the commit before the last where `has_reader` says so: no
+/// commit is lost, and the next checkpoint does the work. Answers whether a call was refused.
+fn refuse_checkpoint(sync: WalSync, mode: CheckpointMode, has_reader: bool, call: usize, refusal: Refusal) -> bool {
+    let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let mut database = new_database(&vfs, false);
+    let context = (sync, mode, has_reader, call);
+    let reader = if has_reader { Some(database.wal.begin_read()) } else { None };
+    let mut writer = database.begin_write(sync).unwrap();
+    change(&mut database, &mut writer).unwrap();
+    database.wal.end(writer).unwrap();
+
+    vfs.refuse(refusal);
+    let answer = database.wal.checkpoint(&mut database.file, mode, sync);
+    let is_refused = vfs.calls() >= call;
+    vfs.refuse(Refusal::Nothing);
+    assert_eq!(has_failed(&answer), is_refused, "{:?}", context);
+    assert_eq!(crashed_marks(&vfs), AFTER.to_vec(), "{:?}", context);
+    assert_eq!(marks(&database.pages().unwrap()), AFTER.to_vec(), "{:?}", context);
+    if let Some(reader) = reader {
+        assert_eq!(database.marks_seen(&reader), BEFORE.to_vec(), "{:?}", context);
+        database.wal.end(reader).unwrap();
+    }
+    let outcome = database.wal.checkpoint(&mut database.file, mode, sync).unwrap();
+    assert!(!outcome.is_busy && outcome.backfilled == outcome.frame_count, "{:?}", (context, outcome));
+    assert_eq!(crashed_marks(&vfs), AFTER.to_vec(), "{:?}", context);
+    go_on(&vfs, &mut database, sync);
+    is_refused
+}
+
+/// Closes with `refusal`: no commit is lost, and the next program can close. Answers whether a call was refused.
+fn refuse_close(sync: WalSync, call: usize, refusal: Refusal) -> bool {
+    let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let LoggedDatabase { wal, mut file } = new_database(&vfs, false);
+    vfs.refuse(refusal);
+    let answer = wal.close(&mut file, sync);
+    let is_refused = vfs.calls() >= call;
+    vfs.refuse(Refusal::Nothing);
+    assert_eq!(has_failed(&answer), is_refused, "{:?}", (sync, call));
+    if !is_refused {
+        assert_eq!(vfs.files.exists(LOG), Ok(false));
+    }
+    let mut database = open_crashed(&vfs);
+    assert_eq!(marks(&database.pages().unwrap()), BEFORE.to_vec(), "{:?}", (sync, call));
+    go_on(&vfs, &mut database, sync);
+    let LoggedDatabase { wal, mut file } = database;
+    wal.close(&mut file, sync).unwrap();
+    assert_eq!((vfs.files.exists(LOG), crashed_marks(&vfs)), (Ok(false), GONE_ON.to_vec()));
+    is_refused
+}
+
+/// Whichever call of a commit fails, only the rollback goes on.
+fn check_end_of_failed_commit() {
+    refuse_every_call(|call, refusal| {
+        let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+        let mut database = new_database(&vfs, false);
+        let mut transaction = database.begin_write(WalSync::Commits).unwrap();
+        let pages = [(2, 22), (3, 33)];
+        vfs.refuse(refusal);
+        let answer = database.commit_in(&mut transaction, &pages, 4);
+        vfs.refuse(Refusal::Nothing);
+        if !has_failed(&answer) {
+            return false;
+        }
+        let appended = database.append(&mut transaction, &pages);
+        assert_eq!(appended, Err(WalError::NotWriting), "append after the call {} of a commit failed", call);
+        let committed = database.commit_in(&mut transaction, &pages, 4);
+        assert_eq!(committed, Err(WalError::NotWriting), "commit after the call {} of a commit failed", call);
+        assert_eq!(database.wal.roll_back(&mut transaction), Ok(()));
+        true
+    });
+}
+
+/// The write of a page before the commit breaks off in its middle. Neither a page over an older one nor a new one may
+/// reach a commit that way, whose checksum would make the torn page valid.
+fn check_torn_pages() {
+    for sync in SYNC_LEVELS {
+        for starts_anew in [false, true] {
+            for number in [1, 3] {
+                let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+                let mut database = new_database(&vfs, starts_anew);
+                let mut transaction = database.begin_write(sync).unwrap();
+                database.append(&mut transaction, &[(1, 0xe1)]).unwrap();
+                let pages = [(number, 0xf1)];
+                vfs.refuse(Refusal::Torn(1));
+                let torn = database.append(&mut transaction, &pages);
+                assert!(has_failed(&torn) && vfs.calls() == 1);
+                vfs.refuse(Refusal::Nothing);
+
+                let context = (sync, starts_anew, number);
+                let not_writing = Err(WalError::NotWriting);
+                assert_eq!(database.append(&mut transaction, &pages), not_writing, "{:?}", context);
+                assert_eq!(database.append(&mut transaction, &[]), not_writing, "{:?}", context);
+                assert_eq!(database.commit_in(&mut transaction, &[], 4), not_writing, "{:?}", context);
+                let committed = database.commit_in(&mut transaction, &pages, 4);
+                assert_eq!(committed, not_writing, "{:?}", context);
+                let undone = database.wal.roll_back(&mut transaction);
+                assert_eq!(undone, Ok(()), "{:?}", context);
+                check_undone(&vfs, database, transaction, undone, sync);
+            }
+        }
+    }
+}
+
+/// A file that could not be made ready for the first frame holds none that is torn, so the transaction writes on.
+fn check_repeated_preparation() {
+    // The header of the log that starts anew, and its sync.
+    for call in [1, 2] {
+        let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+        let mut database = new_database(&vfs, true);
+        let mut transaction = database.begin_write(WalSync::Commits).unwrap();
+        vfs.refuse(Refusal::Torn(call));
+        let refused = database.append(&mut transaction, &[(1, 0xe1)]);
+        assert!(has_failed(&refused) && vfs.calls() == call);
+        vfs.refuse(Refusal::Nothing);
+        change(&mut database, &mut transaction).unwrap();
+        database.wal.end(transaction).unwrap();
+        assert_eq!(marks(&database.pages().unwrap()), AFTER.to_vec(), "{}", call);
+        assert_eq!(crashed_marks(&vfs), AFTER.to_vec(), "{}", call);
+    }
+}
+
+/// Compares the calls since the last look with `calls`, each given with the lowest level that makes it.
+fn check_calls(vfs: &WatchedVfs, sync: WalSync, calls: &[(&str, WalSync)]) {
+    let expected: Vec<String> =
+        calls.iter().filter(|(_, lowest)| sync >= *lowest).map(|(call, _)| call.to_string()).collect();
+    assert_eq!(vfs.take_log(), expected, "{:?}", sync);
+}
+
+/// `walFrames` of `wal.c`: the header of a new log is durable before a frame follows, and a commit once it answers. The
+/// port also syncs the folder of a log it opened, which the C library leaves to the file system layer (`unixSync`).
+fn check_order_of_commits(sync: WalSync) {
+    let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let files: SharedVfs = Arc::new(vfs.clone());
+    let mut database = LoggedDatabase::open(&files).unwrap();
+    check_calls(&vfs, sync, &[("create test.db-wal", WalSync::Never)]);
+
+    database.commit(&[(1, 1), (2, 2)], 2, sync).unwrap();
+    let new_log = [
+        ("write test.db-wal", WalSync::Never),
+        ("sync test.db-wal", WalSync::Checkpoints),
+        ("sync folder of test.db-wal", WalSync::Checkpoints),
+        ("write test.db-wal", WalSync::Never),
+        ("write test.db-wal", WalSync::Never),
+        ("sync test.db-wal", WalSync::Commits),
+    ];
+    check_calls(&vfs, sync, &new_log);
+
+    database.commit(&[(2, 3)], 2, sync).unwrap();
+    check_calls(&vfs, sync, &[("write test.db-wal", WalSync::Never), ("sync test.db-wal", WalSync::Commits)]);
+
+    // Two frames, the first page again, the last frame, and the headers of all three (`walRewriteChecksums`).
+    let mut transaction = database.begin_write(sync).unwrap();
+    database.append(&mut transaction, &[(1, 4), (2, 5)]).unwrap();
+    check_calls(&vfs, sync, &[("write test.db-wal", WalSync::Never); 2]);
+    database.commit_in(&mut transaction, &[(1, 6), (3, 7)], 3).unwrap();
+    database.wal.end(transaction).unwrap();
+    let mut written_again = vec![("write test.db-wal", WalSync::Never); 5];
+    written_again.push(("sync test.db-wal", WalSync::Commits));
+    check_calls(&vfs, sync, &written_again);
+
+    // Behind an open, what another program may have left is durably gone before a frame follows, and only then.
+    let mut database = LoggedDatabase::open(&files).unwrap();
+    vfs.take_log();
+    database.commit(&[(2, 8)], 3, sync).unwrap();
+    let cut = [
+        ("truncate test.db-wal", WalSync::Never),
+        ("sync test.db-wal", WalSync::Checkpoints),
+        ("sync folder of test.db-wal", WalSync::Checkpoints),
+        ("write test.db-wal", WalSync::Never),
+        ("sync test.db-wal", WalSync::Commits),
+    ];
+    check_calls(&vfs, sync, &cut);
+    database.commit(&[(2, 9)], 3, sync).unwrap();
+    check_calls(&vfs, sync, &[("write test.db-wal", WalSync::Never), ("sync test.db-wal", WalSync::Commits)]);
+}
+
+/// `walCheckpoint` of `wal.c`: the log is durable before the database file changes, and that before the log goes.
+/// `sqlite3WalClose` deletes the log without a sync of the folder, which the port adds.
+fn check_order_of_checkpoints(sync: WalSync) {
+    let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let mut database = new_database(&vfs, true);
+    let reader = database.wal.begin_read();
+    database.commit(&[(1, 5), (3, 6)], 4, sync).unwrap();
+    let later_reader = database.wal.begin_read();
+    database.commit(&[(2, 7)], 4, sync).unwrap();
+    database.wal.end(reader).unwrap();
+    vfs.take_log();
+
+    // A part of the log: the database file is not durable yet, and need not be, since the log stays.
+    let outcome = database.wal.checkpoint(&mut database.file, CheckpointMode::Full, sync).unwrap();
+    assert_eq!((outcome.is_busy, outcome.frame_count, outcome.backfilled), (true, 3, 2));
+    let part = [
+        ("sync test.db-wal", WalSync::Checkpoints),
+        ("write test.db", WalSync::Never),
+        ("write test.db", WalSync::Never),
+    ];
+    check_calls(&vfs, sync, &part);
+
+    database.wal.end(later_reader).unwrap();
+    let rest = [
+        ("sync test.db-wal", WalSync::Checkpoints),
+        ("write test.db", WalSync::Never),
+        ("truncate test.db", WalSync::Never),
+        ("sync test.db", WalSync::Checkpoints),
+    ];
+    database.wal.checkpoint(&mut database.file, CheckpointMode::Restart, sync).unwrap();
+    check_calls(&vfs, sync, &rest);
+    database.wal.checkpoint(&mut database.file, CheckpointMode::Full, sync).unwrap();
+    check_calls(&vfs, sync, &[]);
+
+    // The header of the next log makes the truncation durable.
+    database.wal.checkpoint(&mut database.file, CheckpointMode::Truncate, sync).unwrap();
+    check_calls(&vfs, sync, &[("truncate test.db-wal", WalSync::Never)]);
+    database.commit(&[(2, 8)], 4, sync).unwrap();
+    let new_log = [
+        ("write test.db-wal", WalSync::Never),
+        ("sync test.db-wal", WalSync::Checkpoints),
+        ("write test.db-wal", WalSync::Never),
+        ("sync test.db-wal", WalSync::Commits),
+    ];
+    check_calls(&vfs, sync, &new_log);
+
+    let LoggedDatabase { wal, mut file } = database;
+    wal.close(&mut file, sync).unwrap();
+    let mut close = rest.to_vec();
+    close.push(("delete test.db-wal", WalSync::Never));
+    close.push(("sync folder of test.db-wal", WalSync::Checkpoints));
+    check_calls(&vfs, sync, &close);
+}

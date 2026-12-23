@@ -1,0 +1,202 @@
+//! The bytes of the header, the frames, and the checksum, against a log that `sqlite3` wrote.
+
+use rattlebell__sqlite_vfs::SharedVfs;
+use rattlebell__sqlite_wal::core::checksum::{ByteOrder, Checksum};
+use rattlebell__sqlite_wal::core::log::format::{stated_checksum, FrameHeader, LogHeader};
+use rattlebell__sqlite_wal::core::log::recovery::LogRecovery;
+use rattlebell__sqlite_wal::{CheckpointMode, CheckpointOutcome, WalFault, WalSync};
+
+use crate::files::{content, read_file};
+use crate::pages::{bytes_of, geometry, page, put_pieces, Piece};
+
+use super::support::{plant, LoggedDatabase, FRAME_LENGTH, HEADER_LENGTH, LOG};
+
+/// `sqlite3` 3.55.0 made a database of one page in WAL mode, `CREATE TABLE notes(text)`, and one row, `hello`.
+const HEADER: &str = "377f0682002de2180000020000000000e0f11514aa8ec90fe8e0f4f3b0845b42";
+
+/// Its frames without their checksums: page 1 and page 2 of the first commit, and page 2 of the second. An offset counts
+/// from the start of the frame, whose page begins at 24.
+const FRAMES: [Piece; 11] = [
+    (1, 0, "0000000100000000e0f11514aa8ec90f"),
+    (1, 24, "53514c69746520666f726d617420330002000202004020200000000200000002"),
+    (1, 64, "0000000100000004"),
+    (1, 80, "00000001"),
+    (1, 116, "00000002002e9d980d0000000101d00001d0"),
+    (1, 488, "2e0106171717013d7461626c656e6f7465736e6f74657302"),
+    (1, 512, "435245415445205441424c45206e6f746573287465787429"),
+    (2, 0, "0000000200000002e0f11514aa8ec90f"),
+    (2, 24, "0d0000000002"),
+    (3, 0, "0000000200000002e0f11514aa8ec90f"),
+    (3, 24, "0d0000000101f70001f7"),
+];
+const ROW: Piece = (3, 527, "0701021768656c6c6f");
+
+const CHECKSUMS: [&str; 3] = ["249d1e99ffb7873d", "048ec8565659e875", "8161a3d6b8791ee3"];
+
+/// The same log with big-endian checksums, which a program without this package computed from the format. `sqlite3`
+/// 3.55.0 reads the row out of the log that has them.
+const BIG_ENDIAN_HEADER: &str = "377f0683002de2180000020000000000e0f11514aa8ec90ff6f5dfeb485d82b3";
+const BIG_ENDIAN_CHECKSUMS: [&str; 3] = ["12a21cfec8c3ac2d", "79bc51e53d6a64d9", "f4268f76a5914d7b"];
+
+/// Of the second frame once more, as a fourth one behind them.
+const FOURTH_BIG_ENDIAN_CHECKSUM: &str = "e0b3efb7aa87bbdf";
+
+pub fn run() {
+    check_checksum();
+    check_layout();
+    check_log(ByteOrder::Little, HEADER, &CHECKSUMS);
+    check_log(ByteOrder::Big, BIG_ENDIAN_HEADER, &BIG_ENDIAN_CHECKSUMS);
+    check_opened_log(HEADER, &CHECKSUMS);
+    check_opened_log(BIG_ENDIAN_HEADER, &BIG_ENDIAN_CHECKSUMS);
+    check_appended_order();
+    check_header_faults();
+}
+
+/// The frames of the log, each with its checksum.
+fn frames_with(checksums: &[&'static str; 3]) -> Vec<u8> {
+    let mut frames = vec![0; 3 * FRAME_LENGTH];
+    put_pieces(&mut frames, FRAME_LENGTH, &FRAMES);
+    put_pieces(&mut frames, FRAME_LENGTH, &[ROW]);
+    for (i, checksum) in checksums.iter().enumerate() {
+        put_pieces(&mut frames, FRAME_LENGTH, &[(i + 1, 16, *checksum)]);
+    }
+    frames
+}
+
+/// The header of the database as the log has it, before the first commit gave it a second page.
+fn first_database() -> Vec<u8> {
+    let mut database = vec![0; 512];
+    let pieces = [
+        (1, 0, "53514c69746520666f726d617420330002000202004020200000000100000001"),
+        (1, 92, "00000001002e9d980d0000000002"),
+    ];
+    put_pieces(&mut database, 512, &pieces);
+    database
+}
+
+/// Computed by hand: `first += word + second`, then `second += next word + first`.
+fn check_checksum() {
+    let add = |hex: &str, order: ByteOrder| Checksum::empty().add(&bytes_of(hex), order).words();
+    assert_eq!(Checksum::empty().words(), [0, 0]);
+    assert_eq!(add("", ByteOrder::Little), [0, 0]);
+    assert_eq!(add("0100000002000000", ByteOrder::Little), [1, 3]);
+    assert_eq!(add("01000000020000000100000002000000", ByteOrder::Little), [5, 10]);
+    assert_eq!(add("0100000002000000", ByteOrder::Big), [0x0100_0000, 0x0300_0000]);
+    assert_eq!(add("01000000020000000100000002000000", ByteOrder::Big), [0x0500_0000, 0x0a00_0000]);
+    // Both sums go on from 0 behind the largest number.
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        assert_eq!(add("ffffffffffffffff", order), [0xffff_ffff, 0xffff_fffe]);
+        assert_eq!(add("ffffffffffffffffffffffffffffffff", order), [0xffff_fffc, 0xffff_fff9]);
+    }
+    // It goes on from where it stands.
+    let start = Checksum::from_words(1, 3);
+    assert_eq!(start.add(&bytes_of("0100000002000000"), ByteOrder::Little), Checksum::from_words(5, 10));
+    assert_eq!(stated_checksum(&[7; 23]), None);
+    assert_eq!(stated_checksum(&bytes_of(&format!("{}0000000100000002", "ff".repeat(16)))).unwrap().words(), [1, 2]);
+}
+
+fn check_layout() {
+    for (page_size, frame_length) in [(512, 536), (4096, 4120), (65536, 65560)] {
+        let header = LogHeader::next(None, geometry(page_size, 0), [0; 8]);
+        assert_eq!(header.frame_length() as u64, frame_length);
+        assert_eq!([header.frame_offset(1), header.frame_offset(2)], [32, 32 + frame_length]);
+        assert_eq!(header.frame_offset(u32::MAX), 32 + 0xffff_fffe * frame_length);
+        let (bytes, _) = header.encode();
+        assert_eq!(bytes[8..12], page_size.to_be_bytes());
+        assert_eq!(LogHeader::parse(&bytes), Ok(Some(header)));
+    }
+}
+
+/// Every part of the log by itself, read and written.
+fn check_log(byte_order: ByteOrder, header_hex: &str, checksums: &[&'static str; 3]) {
+    let header_bytes = bytes_of(header_hex);
+    let header = LogHeader::parse(&header_bytes).unwrap().unwrap();
+    let expected =
+        LogHeader { byte_order, geometry: geometry(512, 0), sequence: 0, salts: [0xe0f1_1514, 0xaa8e_c90f] };
+    assert_eq!(header, expected);
+    let (encoded, mut checksum) = header.encode();
+    assert_eq!(encoded.to_vec(), header_bytes);
+    assert_eq!(checksum, stated_checksum(&header_bytes[8..]).unwrap());
+
+    let frames = frames_with(checksums);
+    let mut recovery = LogRecovery::start(header.clone());
+    let contents = [(1, None), (2, Some(page(2))), (2, Some(page(2)))];
+    for (i, (number, last_page)) in contents.into_iter().enumerate() {
+        let bytes = &frames[i * FRAME_LENGTH..(i + 1) * FRAME_LENGTH];
+        let frame = FrameHeader { page: page(number), last_page };
+        let after = stated_checksum(bytes).unwrap();
+        assert_eq!(header.parse_frame(bytes, checksum), Some((frame, after)), "{}", i);
+        let (start, encoded_after) = header.encode_frame_header(frame, &bytes[24..], checksum);
+        assert_eq!((start.to_vec(), encoded_after), (bytes[..24].to_vec(), after), "{}", i);
+        // It is valid only behind the frame it was written after.
+        assert_eq!(header.parse_frame(bytes, Checksum::empty()), None);
+        assert_eq!(header.parse_frame(&bytes[..FRAME_LENGTH - 1], checksum), None);
+
+        assert_eq!(recovery.next_offset(), Some((HEADER_LENGTH + i * FRAME_LENGTH) as u64));
+        assert!(recovery.take_frame(bytes));
+        checksum = after;
+    }
+    let mut state = recovery.finish();
+    assert_eq!((state.committed().frame, state.committed().checksum), (3, checksum));
+    assert_eq!(state.pages_behind(0), &[page(1), page(2), page(2)]);
+    assert_eq!(state.begin_read().last_page(), Some(page(2)));
+}
+
+/// The database the log belongs to, with the log beside it.
+fn plant_log(header: &str, checksums: &[&'static str; 3]) -> SharedVfs {
+    plant(&first_database(), &[bytes_of(header), frames_with(checksums)].concat())
+}
+
+fn check_opened_log(header: &str, checksums: &[&'static str; 3]) {
+    let vfs = plant_log(header, checksums);
+    let frames = frames_with(checksums);
+    let images = vec![frames[24..FRAME_LENGTH].to_vec(), frames[2 * FRAME_LENGTH + 24..].to_vec()];
+    let mut database = LoggedDatabase::open(&vfs).unwrap();
+    assert_eq!((database.wal.frame_count(), database.wal.page_size()), (3, Some(512)));
+    assert_eq!(database.pages(), Ok(images.clone()));
+    let outcome = database.wal.checkpoint(&mut database.file, CheckpointMode::Passive, WalSync::Commits);
+    assert_eq!(outcome, Ok(CheckpointOutcome { is_busy: false, frame_count: 3, backfilled: 3 }));
+    assert_eq!(content(&mut database.file), images.concat());
+}
+
+/// A log goes on in the order of its header, whatever this program would take for a new one, and a log that starts anew
+/// is little-endian.
+fn check_appended_order() {
+    let vfs = plant_log(BIG_ENDIAN_HEADER, &BIG_ENDIAN_CHECKSUMS);
+    let before = read_file(&*vfs, LOG);
+    let frames = frames_with(&BIG_ENDIAN_CHECKSUMS);
+    let image = &frames[FRAME_LENGTH + 24..2 * FRAME_LENGTH];
+    let mut database = LoggedDatabase::open(&vfs).unwrap();
+    let mut writer = database.begin_write(WalSync::Commits).unwrap();
+    database.wal.commit(&mut writer, &[(page(2), image)], page(2)).unwrap();
+    database.wal.end(writer).unwrap();
+    let mut fourth = frames[FRAME_LENGTH..2 * FRAME_LENGTH].to_vec();
+    put_pieces(&mut fourth, FRAME_LENGTH, &[(1, 16, FOURTH_BIG_ENDIAN_CHECKSUM)]);
+    assert!(read_file(&*vfs, LOG) == [before, fourth].concat());
+
+    database.wal.checkpoint(&mut database.file, CheckpointMode::Restart, WalSync::Commits).unwrap();
+    database.commit(&[(2, 7)], 2, WalSync::Commits).unwrap();
+    let header = LogHeader::parse(&read_file(&*vfs, LOG)).unwrap().unwrap();
+    assert_eq!((header.byte_order, header.sequence, header.salts[0]), (ByteOrder::Little, 1, 0xe0f1_1515));
+}
+
+/// The version counts only in a header that is whole, and nothing else makes an error of it.
+fn check_header_faults() {
+    let sound = bytes_of(HEADER);
+    // The last byte of the version is the highest one of a little-endian word, the second of the first pair. One more
+    // in it makes the highest bytes of the two sums greater by 0 and 1, then by 1 and 2, and at the end by 3 and 5.
+    let mut of_next_version = sound.clone();
+    of_next_version[7] += 1;
+    assert_eq!(LogHeader::parse(&of_next_version), Ok(None));
+    put_pieces(&mut of_next_version, 32, &[(1, 24, "ebe0f4f3b5845b42")]);
+    let stated = stated_checksum(&of_next_version[8..]).unwrap();
+    assert_eq!(Checksum::empty().add(&of_next_version[..24], ByteOrder::Little), stated);
+    assert_eq!(LogHeader::parse(&of_next_version), Err(WalFault::UnknownVersion));
+    for length in 0..sound.len() {
+        assert_eq!(LogHeader::parse(&sound[..length]), Ok(None), "{}", length);
+    }
+    for magic in ["377f0680", "377f0681", "377f0683", "377f0684", "82067f37", "00000000"] {
+        let bytes = [bytes_of(magic), sound[4..].to_vec()].concat();
+        assert_eq!(LogHeader::parse(&bytes), Ok(None), "{}", magic);
+    }
+}

@@ -1,0 +1,322 @@
+//! A crash after every single step of the log and of its checkpoints: each committed transaction is there after the
+//! recovery, and no other.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_vfs::{SharedVfs, SyncMode};
+use rattlebell__sqlite_wal::{CheckpointMode, WalError, WalSync};
+
+use crate::crash_sweep::{states_of, sweep, sweep_recoveries, CrashChain, Forgotten};
+use crate::crash_vfs::{Crash, CrashVfs};
+use crate::pages::page;
+
+use super::support::{marks, LoggedDatabase, PAGE_SIZE, SYNC_LEVELS};
+
+/// Pages, each given as its number and the byte it repeats.
+type Pages = &'static [(u32, u8)];
+
+/// A step of the chain.
+#[derive(Clone, Copy)]
+enum Step {
+    /// Commits `pages` after `appended` in one transaction, which reads what it wrote.
+    Commit { appended: Pages, pages: Pages, last_page: u32 },
+    /// A checkpoint that nothing keeps from copying everything.
+    Checkpoint(CheckpointMode),
+    RollBack,
+    /// A reader keeps a checkpoint from the last commit, and goes on with what it saw.
+    CheckpointBesideReader,
+    /// The database file has every page, but a reader still needs the frames, so the commit has to leave them.
+    CommitBesideReader,
+    CloseAndOpen,
+}
+
+/// The steps of the chain. A byte from 0xe0 on is one that no commit leaves in the database.
+const CHAIN: [Step; 18] = [
+    Step::Commit { appended: &[], pages: &[(1, 0x01), (2, 0x02), (3, 0x03), (4, 0x04)], last_page: 4 },
+    // Two of the pages are in the log already, and the last one is new to it.
+    Step::Commit {
+        appended: &[(2, 0xe2), (3, 0xe3), (5, 0x15)],
+        pages: &[(2, 0x12), (3, 0x13), (1, 0x11)],
+        last_page: 5,
+    },
+    // The frame that commits is one the transaction wrote before.
+    Step::Commit { appended: &[(4, 0x24), (2, 0xe2)], pages: &[(2, 0x22)], last_page: 5 },
+    // The commit brings no page of its own.
+    Step::Commit { appended: &[(3, 0x33), (1, 0x31)], pages: &[], last_page: 5 },
+    Step::RollBack,
+    Step::Checkpoint(CheckpointMode::Passive),
+    // The database shrinks, then grows.
+    Step::Commit { appended: &[], pages: &[(1, 0x41), (2, 0x42)], last_page: 3 },
+    Step::Commit { appended: &[], pages: &[(4, 0x54), (5, 0x55), (6, 0x56), (1, 0x51)], last_page: 6 },
+    Step::Checkpoint(CheckpointMode::Full),
+    // The log starts anew. The third frame lies behind the first commit of the log before, so a header that is not
+    // durable shows: the old one would find that commit alone.
+    Step::Commit { appended: &[], pages: &[(2, 0x62), (4, 0x64), (6, 0x66)], last_page: 6 },
+    Step::Checkpoint(CheckpointMode::Restart),
+    Step::Commit { appended: &[], pages: &[(3, 0x73), (5, 0x75)], last_page: 6 },
+    Step::CheckpointBesideReader,
+    Step::Checkpoint(CheckpointMode::Truncate),
+    Step::Commit { appended: &[], pages: &[(2, 0x92), (3, 0x93)], last_page: 6 },
+    Step::CommitBesideReader,
+    Step::CloseAndOpen,
+    Step::Commit { appended: &[], pages: &[(1, 0xb1), (6, 0xb6)], last_page: 6 },
+];
+
+/// The seeds of the crashes at each step of the device.
+const SEEDS: u64 = 200;
+
+/// The chain as one program after the other runs it.
+#[derive(Debug, Clone, Copy)]
+struct LogChain {
+    sync: WalSync,
+}
+
+pub fn run() {
+    for sync in SYNC_LEVELS {
+        check_chain(LogChain { sync });
+        check_failed_commit(LogChain { sync });
+    }
+    check_deleted_log_stays_away();
+    check_lost_commits_stay_lost();
+}
+
+impl Step {
+    /// Whether it ends with every commit so far durable under `WalSync::Checkpoints` too.
+    fn is_durable(self) -> bool {
+        match self {
+            Step::Checkpoint(_) | Step::CheckpointBesideReader | Step::CloseAndOpen => true,
+            // The checkpoint of the step beside a reader comes before its commit.
+            Step::Commit { .. } | Step::RollBack | Step::CommitBesideReader => false,
+        }
+    }
+}
+
+fn checkpoint_all(database: &mut LoggedDatabase, mode: CheckpointMode, sync: WalSync) -> Result<(), WalError> {
+    let outcome = database.wal.checkpoint(&mut database.file, mode, sync)?;
+    assert!(!outcome.is_busy && outcome.backfilled == outcome.frame_count, "{:?}", (mode, outcome));
+    Ok(())
+}
+
+impl CrashChain for LogChain {
+    /// Every page of the database.
+    type State = Vec<Vec<u8>>;
+    type Database = LoggedDatabase;
+    type Error = WalError;
+
+    fn step_count(&self) -> usize {
+        CHAIN.len()
+    }
+
+    fn open(&self, vfs: &CrashVfs) -> Result<LoggedDatabase, WalError> {
+        let files: SharedVfs = Arc::new(vfs.clone());
+        LoggedDatabase::open(&files)
+    }
+
+    fn run_step(
+        &self,
+        index: usize,
+        mut database: LoggedDatabase,
+        vfs: &CrashVfs,
+    ) -> Result<LoggedDatabase, WalError> {
+        let sync = self.sync;
+        match CHAIN[index] {
+            Step::Commit { appended: [], pages, last_page } => database.commit(pages, last_page, sync)?,
+            Step::Commit { appended, pages, last_page } => {
+                let mut transaction = database.begin_write(sync)?;
+                database.append(&mut transaction, appended)?;
+                for (number, byte) in appended {
+                    assert!(database.wal.read_page(&transaction, page(*number))? == Some(vec![*byte; PAGE_SIZE]));
+                }
+                database.commit_in(&mut transaction, pages, last_page)?;
+                database.wal.end(transaction)?;
+            }
+            Step::Checkpoint(mode) => checkpoint_all(&mut database, mode, sync)?,
+            Step::RollBack => {
+                let mut transaction = database.begin_write(sync)?;
+                database.append(&mut transaction, &[(1, 0xe1), (4, 0xe4), (6, 0xe6)])?;
+                database.wal.roll_back(&mut transaction)?;
+                database.wal.end(transaction)?;
+            }
+            Step::CheckpointBesideReader => {
+                let reader = database.wal.begin_read();
+                let seen = database.pages_of(&reader)?;
+                database.commit(&[(1, 0x81), (6, 0x86)], 6, sync)?;
+                let outcome = database.wal.checkpoint(&mut database.file, CheckpointMode::Full, sync)?;
+                assert!(outcome.is_busy && outcome.backfilled < outcome.frame_count, "{:?}", outcome);
+                assert!(database.pages_of(&reader)? == seen);
+                database.wal.end(reader)?;
+            }
+            Step::CommitBesideReader => {
+                let reader = database.wal.begin_read();
+                let seen = database.pages_of(&reader)?;
+                checkpoint_all(&mut database, CheckpointMode::Full, sync)?;
+                database.commit(&[(2, 0xa2), (4, 0xa4)], 6, sync)?;
+                assert!(database.pages_of(&reader)? == seen);
+                database.wal.end(reader)?;
+            }
+            Step::CloseAndOpen => {
+                let LoggedDatabase { wal, mut file } = database;
+                wal.close(&mut file, sync)?;
+                return self.open(vfs);
+            }
+        }
+        Ok(database)
+    }
+
+    fn read_state(&self, vfs: &CrashVfs) -> Result<Vec<Vec<u8>>, WalError> {
+        self.open(vfs)?.pages()
+    }
+
+    fn is_device_fault(error: &WalError) -> bool {
+        matches!(error, WalError::Vfs(_))
+    }
+
+    fn is_durable_at_once(&self) -> bool {
+        self.sync == WalSync::Commits
+    }
+}
+
+/// The states of the chain, which are the same at every level.
+fn known_states_of(chain: LogChain) -> Vec<Vec<Vec<u8>>> {
+    let states = states_of(&chain);
+    let known: [&[u8]; 19] = [
+        &[],
+        &[0x01, 0x02, 0x03, 0x04],
+        &[0x11, 0x12, 0x13, 0x04, 0x15],
+        &[0x11, 0x22, 0x13, 0x24, 0x15],
+        &[0x31, 0x22, 0x33, 0x24, 0x15],
+        &[0x31, 0x22, 0x33, 0x24, 0x15],
+        &[0x31, 0x22, 0x33, 0x24, 0x15],
+        &[0x41, 0x42, 0x33],
+        &[0x51, 0x42, 0x33, 0x54, 0x55, 0x56],
+        &[0x51, 0x42, 0x33, 0x54, 0x55, 0x56],
+        &[0x51, 0x62, 0x33, 0x64, 0x55, 0x66],
+        &[0x51, 0x62, 0x33, 0x64, 0x55, 0x66],
+        &[0x51, 0x62, 0x73, 0x64, 0x75, 0x66],
+        &[0x81, 0x62, 0x73, 0x64, 0x75, 0x86],
+        &[0x81, 0x62, 0x73, 0x64, 0x75, 0x86],
+        &[0x81, 0x92, 0x93, 0x64, 0x75, 0x86],
+        &[0x81, 0xa2, 0x93, 0xa4, 0x75, 0x86],
+        &[0x81, 0xa2, 0x93, 0xa4, 0x75, 0x86],
+        &[0xb1, 0xa2, 0x93, 0xa4, 0x75, 0xb6],
+    ];
+    assert_eq!(states.len(), known.len());
+    for (state, known) in states.iter().zip(known) {
+        assert_eq!(marks(state), known.to_vec(), "{:?}", chain);
+    }
+    states
+}
+
+/// The worst crash that `sync` promises to survive.
+fn worst_crash(sync: WalSync) -> Crash {
+    match sync {
+        WalSync::Never => Crash::Program,
+        WalSync::Checkpoints | WalSync::Commits => Crash::PowerLoss,
+    }
+}
+
+/// Whether what is left has every commit up to the last step that made them durable.
+fn keeps_checkpoint(forgotten: &Forgotten) -> bool {
+    let durable = (0..forgotten.acknowledged).rev().find(|step| CHAIN[*step].is_durable()).map_or(0, |step| step + 1);
+    forgotten.acknowledged - forgotten.count >= durable
+}
+
+fn check_chain(chain: LogChain) {
+    let states = known_states_of(chain);
+    let program = sweep(&chain, &states, Crash::Program, 1);
+    assert!(program.steps > 80, "{:?}", (chain, program.steps));
+    assert_eq!((program.broken, program.forgotten), (vec![], vec![]), "{:?}", chain);
+
+    let findings = sweep(&chain, &states, Crash::PowerLoss, SEEDS);
+    let context = (chain, &findings.forgotten);
+    match chain.sync {
+        // The device of the test does break what rests on a sync nobody asked for.
+        WalSync::Never => assert!(!findings.broken.is_empty()),
+        WalSync::Checkpoints => {
+            assert_eq!(findings.broken, vec![], "{:?}", chain);
+            assert!(findings.forgotten.iter().any(|forgotten| forgotten.count > 1), "{:?}", context);
+            assert!(findings.forgotten.iter().all(keeps_checkpoint), "{:?}", context);
+        }
+        WalSync::Commits => assert_eq!((findings.broken, findings.forgotten), (vec![], vec![]), "{:?}", chain),
+    }
+    let stops_in_recovery = sweep_recoveries(&chain, &states, worst_crash(chain.sync));
+    assert!(stops_in_recovery > 0, "{:?}", chain);
+}
+
+/// A commit fails at each of its steps and is rolled back: no crash brings it back, and the log goes on.
+fn check_failed_commit(chain: LogChain) {
+    let sync = chain.sync;
+    let crash = worst_crash(sync);
+    for stop in 1.. {
+        let vfs = CrashVfs::new(1);
+        let mut database = chain.open(&vfs).unwrap();
+        database.commit(&[(1, 1), (2, 2)], 2, WalSync::Commits).unwrap();
+        let mut transaction = database.begin_write(sync).unwrap();
+        vfs.stop_at(stop);
+        let answer = database.commit_in(&mut transaction, &[(2, 0xe2), (3, 0xe3)], 3);
+        if !vfs.has_stopped() {
+            assert_eq!(answer, Ok(()));
+            assert!(stop > 2);
+            return;
+        }
+        assert!(matches!(answer, Err(WalError::Vfs(_))), "{:?}", (sync, stop, answer));
+        // The device works again, so that the rollback does.
+        vfs.stop_at(usize::MAX);
+        assert_eq!(database.wal.roll_back(&mut transaction), Ok(()));
+        for seed in 0..SEEDS {
+            let left = marks(&chain.read_state(&vfs.after_crash(crash, seed)).unwrap());
+            assert_eq!(left, vec![1, 2], "{:?}", (sync, stop, seed));
+        }
+        database.wal.end(transaction).unwrap();
+        database.commit(&[(1, 5)], 2, sync).unwrap();
+        for seed in 0..SEEDS {
+            let left = marks(&chain.read_state(&vfs.after_crash(crash, seed)).unwrap());
+            let may_be_forgotten = sync == WalSync::Checkpoints && left == vec![1, 2];
+            assert!(left == vec![5, 2] || may_be_forgotten, "{:?}", (sync, stop, seed, left));
+        }
+    }
+}
+
+/// A power loss takes back commits of which later frames are still in the file. Made again, the first of them does not
+/// bring back the ones behind it, whose frames its own bytes would make valid again.
+fn check_lost_commits_stay_lost() {
+    let chain = LogChain { sync: WalSync::Checkpoints };
+    let mut lost = 0;
+    for seed in 0..SEEDS {
+        let vfs = CrashVfs::new(1);
+        let mut database = chain.open(&vfs).unwrap();
+        database.commit(&[(1, 1), (2, 2)], 2, WalSync::Commits).unwrap();
+        database.commit(&[(1, 3)], 2, WalSync::Checkpoints).unwrap();
+        database.commit(&[(2, 4)], 2, WalSync::Checkpoints).unwrap();
+
+        let left = vfs.after_crash(Crash::PowerLoss, seed);
+        let mut database = chain.open(&left).unwrap();
+        if marks(&database.pages().unwrap()) != vec![1, 2] {
+            continue;
+        }
+        lost += 1;
+        database.commit(&[(1, 3)], 2, WalSync::Checkpoints).unwrap();
+        assert_eq!(marks(&database.pages().unwrap()), vec![3, 2]);
+        let reopened = chain.read_state(&left.after_crash(Crash::Program, 0)).unwrap();
+        assert_eq!(marks(&reopened), vec![3, 2], "{:?}", seed);
+    }
+    assert!(lost > 0);
+}
+
+/// A log that a close deleted does not come back over what is written without one, as in another journal mode.
+fn check_deleted_log_stays_away() {
+    for sync in [WalSync::Checkpoints, WalSync::Commits] {
+        let chain = LogChain { sync };
+        let vfs = CrashVfs::new(1);
+        let mut database = chain.open(&vfs).unwrap();
+        database.commit(&[(1, 1), (2, 2)], 2, sync).unwrap();
+        let LoggedDatabase { wal, mut file } = database;
+        wal.close(&mut file, sync).unwrap();
+        file.write_at(&[3; PAGE_SIZE], 0).unwrap();
+        file.sync(SyncMode::Full).unwrap();
+        for seed in 0..SEEDS {
+            let left = marks(&chain.read_state(&vfs.after_crash(Crash::PowerLoss, seed)).unwrap());
+            assert_eq!(left, vec![3, 2], "{:?}", (sync, seed));
+        }
+    }
+}
