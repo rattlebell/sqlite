@@ -2,9 +2,130 @@
 
 The built-in functions of [SQLite 3](https://sqlite.org/lang_corefunc.html), for Rattle: scalar, mathematical,
 aggregate, and window functions and the dates, over the function traits of `sqlite_vm`, with a registry that an
-application adds its own to.
+application adds its own to. It parses no SQL and runs no statement: the planner asks the registry which function a call
+means and builds the program that calls it.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+
+## Example
+
+The functions of a connection, with one of the application among them:
+
+```rust
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_functions::{
+    ArgumentCount, DefinitionError, FunctionDefinition, FunctionProperties, FunctionRegistry, FunctionSettings,
+    LookupError, Origin, Stability,
+};
+use rattlebell__sqlite_vm::integer_of;
+
+fn registry_with_double() -> Result<FunctionRegistry, DefinitionError> {
+    let double = FunctionDefinition::scalar("double", ArgumentCount::Exactly(1), |call| {
+        let number = integer_of(call.arguments[0].value.as_value_ref(), call.context.encoding);
+        Ok(Value::Integer(number.wrapping_mul(2)).into())
+    })?;
+    // The same value forever for the same argument, so an index can hold it.
+    let properties = FunctionProperties { stability: Stability::Constant, ..FunctionProperties::default() };
+    let mut registry = FunctionRegistry::new(FunctionSettings::default());
+    registry.register(Origin::Application, double.with_properties(properties));
+    Ok(registry)
+}
+
+let registry = registry_with_double().unwrap();
+assert_eq!(registry.find("DOUBLE", 1).unwrap().name(), "double");
+assert_eq!(registry.find("double", 2).err(), Some(LookupError::WrongArgumentCount));
+assert!(registry.find("upper", 1).is_ok());
+```
+
+## API
+
+- `FunctionRegistry::new(FunctionSettings)` holds every built-in function. `find(name, argument_count)` is the function
+  a call means, else a `LookupError`. `register(Origin, FunctionDefinition)` adds one and gives back the one it takes
+  the place of, `remove` takes one of the application out, and `functions` lists all of them.
+- `FunctionSettings`: the `TimeZone` for `localtime` and `utc`, the `LikeSettings`, the most memory an accumulator may
+  hold, and the options `sqlite_compileoption_get` lists.
+- `FunctionDefinition`: a name, an `ArgumentCount`, an `Implementation`, and `FunctionProperties`. `scalar` makes one
+  from a closure, `new` one from any `Implementation`, over the traits of `sqlite_vm`.
+- `FunctionProperties`: the `Stability` (whether it is deterministic), the `Trust` (innocuous, or for direct use only),
+  and whether it uses a collation and reads or gives a subtype. The default is what `sqlite3_create_function` gives a
+  function without a flag.
+- `Implementation` says what a program does for a call:
+  - `Scalar`: it calls one of the `ScalarForms`. `like` has the `LikeShape` of `LIKE` and `GLOB`.
+  - `Inline`: it calls nothing, since the planner writes instructions for the `InlineFunction`.
+  - `Aggregate`: it steps an accumulator over a group or over the frame of a window.
+  - `Window`: it steps an accumulator over a frame, which can be a `FixedFrame` whatever the statement says.
+  - `FrameRow` and `OffsetRow`: it reads the value of another row by a cursor, for `first_value`, `nth_value`, `lead`,
+    and `lag`.
+- `like_functions` and `glob_function` make these functions again for other `LikeSettings`.
+- `TimeZone` is the trait of the local time, and `Utc` the zone without an offset.
+
+Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `FunctionDefinition`, `Implementation`,
+`ScalarForms`, `FunctionSettings`, and `FunctionRegistry` hold functions or a time zone, so they have no comparison.
+
+## What the planner and the schema can rest on
+
+- **Which function answers.** One of the application stands before one of the database, whatever their numbers of
+  arguments are. Within one origin the exact number stands before `AtLeast`. The case of A to Z does not matter.
+- **`Origin::BuiltIn` is for the database**, so also for a package that brings more functions, such as the JSON ones.
+- **`PRAGMA case_sensitive_like`** takes out each `like` of the application that accepts 2 or 3 arguments, those with
+  `AtLeast` too, then registers what `like_functions` gives as built-in. In SQLite such a function is gone for 2 and 3
+  arguments alone; here it is gone for every number. A new limit on the length of a pattern registers `like_functions`
+  and `glob_function` as built-in.
+- **The form for the schema.** `ScalarForms::in_schema(place)` is the function a CHECK constraint, a generated column,
+  or an index calls, and `in_statement` the one everything else calls. They differ for the date functions, which refuse
+  the clock and the local time in a schema with the error of SQLite. No function can tell by itself where it is called.
+- **What may stand in the schema.** `Stability::Constant` may stand everywhere. `PerStatement` and `Volatile` may not
+  stand in an index or a generated column, and in a CHECK constraint they may.
+- **Inline functions** have no body, as in SQLite: `coalesce`, `ifnull`, `iif`, `if`, `likely`, `unlikely`, and
+  `likelihood`. `ifnull` is `Coalesce` with two arguments. The planner checks that the second argument of `likelihood`
+  is a constant from 0.0 to 1.0.
+- **FILTER, DISTINCT, and ORDER BY** of an aggregate decide which rows step it, and in which order, so they belong to
+  the planner. `ignores_order` says that the order does not matter to the function. `shortcut` says that the number of
+  entries of a tree, or one end of an index, is the answer.
+- **The bare columns** of a query with `min` or `max` are those of the last row whose step answered `RowUse::Kept`.
+- **A frame that moves.** An aggregate gives rows back by `invert`. Where `moving` holds another function, as for `min`
+  and `max`, that one follows a frame that gives rows back, and `function` stays for a group, for a frame that only
+  grows, and for one with EXCLUDE, whose rows are gathered anew for each row.
+- **A sum over a frame** has the last bits of SQLite only if the rows leave and enter in its order: with a frame of
+  ROWS each row leaves right after the last value that counts it, before the next one enters.
+- **Subtypes.** `subtype` alone reads one. Aggregates and window functions drop them, as in SQLite.
+
+## The values
+
+The functions give the value and the type `sqlite3` gives, or fail with its error, but for the mathematical functions
+below and these cases:
+
+- **The clock, the random bytes, and the counters** come with each call through the `FunctionContext` of `sqlite_vm`.
+  This package reads none itself. `now` is one time for a whole statement.
+- **`sqlite_version()` and `sqlite_source_id()`** answer the version and the check-in this repository ports, and
+  `sqlite_compileoption_used` and `sqlite_compileoption_get` the options the settings name.
+- **`median` and the percentiles** sort -0.0 before 0.0. SQLite leaves the order of the two to its quicksort, so the
+  sign of a zero can differ.
+- **`format` near the length limit.** SQLite holds the size of its allocation against the limit, not the length of the
+  text, so a call can fail although its text would be a few bytes shorter. This package follows a connection with the
+  lookaside memory it has by default. Another build of SQLite can answer otherwise within a few bytes of the limit.
+- **`group_concat` near the length limit** takes one byte less than the limit. SQLite rounds the size of its allocation,
+  so at some limits it takes one byte more.
+
+## Limits
+
+Hostile input is an error, never a panic:
+
+- `FunctionContext::length_limit` binds every value a function makes, and the text `group_concat` holds.
+- `FunctionSettings::accumulator_limit` binds what an accumulator keeps for each row, with `out of memory`: the numbers
+  of `median` and the percentiles, the candidates of `min` and `max` over a frame that moves, and the lengths of the
+  separators of `group_concat`. The default is the largest allocation of SQLite.
+- `LikeSettings::pattern_limit` binds a pattern of `LIKE` and `GLOB`, by default to 50000 bytes, since the time of a
+  match grows with the pattern times the text.
+
+## Left out
+
+- `load_extension`, since an extension is a library of C.
+- `soundex` and `sqlite_offset`, which SQLite has only if it is built with an option, and `sqlite_log`, since there is
+  no log.
+- The functions of SQLite for its own tests, and `match`, which only a virtual table gives a meaning.
+- WITHIN GROUP, an option of the build that the parser of `sqlite_syntax` leaves out too.
+- The JSON functions, which come as `sqlite_json` over the same registry.
 
 ## License
 
