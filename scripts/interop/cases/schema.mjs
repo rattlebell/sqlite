@@ -44,7 +44,7 @@ const openSession = async (bench) =>
 {
   const sqlite = bench.startSqlite();
   await expectAnswer(sqlite, '.mode list', '');
-  const schema = bench.startSchema();
+  const schema = bench.startTestProgram('schema');
   const creations = (await askForValue(schema, 'creations')).split(';').map(hexToStatement);
 
   return {
