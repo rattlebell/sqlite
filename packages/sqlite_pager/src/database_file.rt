@@ -6,7 +6,7 @@ use rattlebell__sqlite_wal::{CheckpointMode, CheckpointOutcome, WalSync};
 
 use crate::attached_log::AttachedLog;
 use crate::core::busy_delay::BusyDelay;
-use crate::core::database_state::{judge_database, DatabaseFacts, DatabaseVerdict, LogFacts};
+use crate::core::database_state::{judge_database, should_open_log, DatabaseFacts, DatabaseVerdict, LogFacts};
 use crate::core::hot_journal::{judge_journal, JournalFacts, JournalVerdict, SuperJournal};
 use crate::core::journal_format::JournalLayout;
 use crate::core::page_cache::PageImage;
@@ -108,8 +108,15 @@ impl DatabaseFile {
         self.log.as_mut().ok_or(PagerError::NoTransaction)
     }
 
+    /// Whether the log has to be opened before anybody judges the file, asked under the shared lock where none is open.
+    pub(crate) fn should_open_log(&mut self) -> Result<bool, VfsError> {
+        let file_size = self.file.size()?;
+        let has_log = has_content(&self.vfs, &self.wal_path)?;
+        Ok(should_open_log(file_size, &self.read_start()?, has_log))
+    }
+
     /// Opens the log, or creates one, under the exclusive lock.
-    pub(crate) fn open_log(&mut self) -> Result<(), PagerError> {
+    pub(crate) fn open_log(&mut self, plan: SyncPlan) -> Result<(), PagerError> {
         if self.is_read_only() {
             return Err(PagerError::WalNeedsWrite);
         }
@@ -117,6 +124,7 @@ impl DatabaseFile {
             return Err(PagerError::Busy);
         }
         self.require_unmoved()?;
+        self.sync_ended_journal(plan)?;
         self.log = Some(AttachedLog::open(self.vfs.clone(), &self.wal_path, &self.path)?);
         Ok(())
     }
@@ -183,19 +191,14 @@ impl DatabaseFile {
         let (log, logged_page) = match &mut self.log {
             Some(log) => {
                 log.begin_read();
-                (log.facts(), log.read_page(PageNumber::FIRST)?)
+                let facts = log.facts(file_size)?;
+                (facts, log.with_transaction(|wal, transaction| wal.read_page(transaction, PageNumber::FIRST))?)
             }
-            None if has_content(&self.vfs, &self.wal_path)? => (LogFacts::Unopened, None),
             None => (LogFacts::Missing, None),
         };
         let first_bytes = match logged_page {
             Some(page) => page,
-            None => {
-                let mut start = vec![0; DATABASE_HEADER_LENGTH];
-                let length = self.file.read_at(&mut start, 0)?;
-                start.truncate(length);
-                start
-            }
+            None => self.read_start()?,
         };
         Ok(judge_database(DatabaseFacts { file_size, first_bytes: &first_bytes, log }))
     }
@@ -241,7 +244,7 @@ impl DatabaseFile {
     /// The bytes of `page`, from the log where that has it; behind the end of the file are zeros.
     pub(crate) fn read_page(&mut self, page: PageNumber, geometry: PageGeometry) -> Result<PageImage, PagerError> {
         if let Some(log) = &mut self.log {
-            if let Some(bytes) = log.read_page(page)? {
+            if let Some(bytes) = log.with_transaction(|wal, transaction| wal.read_page(transaction, page))? {
                 return Ok(PageImage::new(bytes));
             }
         }
@@ -269,6 +272,28 @@ impl DatabaseFile {
             self.file.sync(SyncMode::Full)?;
         }
         Ok(())
+    }
+
+    /// As much of the header as the file has.
+    fn read_start(&mut self) -> Result<Vec<u8>, VfsError> {
+        let mut start = vec![0; DATABASE_HEADER_LENGTH];
+        let length = self.file.read_at(&mut start, 0)?;
+        start.truncate(length);
+        Ok(start)
+    }
+
+    /// Makes the end of the journal durable where its file is still there. Whoever ended it may not have waited for
+    /// that, and no transaction over the log touches the file again: after a power loss the journal would come back,
+    /// and the next begin would play it over the newer pages of a checkpoint. A deletion needs nothing here, since the
+    /// first sync of the log covers the folder of both.
+    fn sync_ended_journal(&mut self, plan: SyncPlan) -> Result<(), VfsError> {
+        if !plan.should_sync_database() {
+            return Ok(());
+        }
+        match open_existing(&self.vfs, &self.journal_path)? {
+            Some(mut journal) => journal.sync(SyncMode::Full),
+            None => Ok(()),
+        }
     }
 
     fn judge_journal(&mut self) -> Result<JournalVerdict, PagerError> {

@@ -84,6 +84,11 @@ Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
   a shared one would not keep another program from a checkpoint under it.
 - A log with content opens WAL mode whatever the header of the database says, as in SQLite. One beside an empty database
   is deleted before the first page is written.
+- Before the log opens, the end of a journal whose file is still there is made durable, unless `Synchronous` is `Off`.
+  Nothing touches that file in WAL mode, and a journal that a power loss brought back would be played over the newer
+  pages of a checkpoint.
+- A log that gives the database many more pages than the file and the log hold is `PagerError::Log` with
+  `WalFault::PageCount` at the begin. No begin that fails leaves the log open, so nothing copies it into the database.
 - An empty database has no header to hold its mode, so `convert_to` answers `PagerError::Empty`: create it first.
 - In WAL mode a commit writes page 1, and counts in it, only where the transaction changed page 1 or the page count.
 - The automatic checkpoint is the last step of a commit, and the drop of the pager copies the log too. A fault of either
@@ -100,7 +105,9 @@ Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
   a journal on disk, and in every journal mode and also for a read before a journal or a log at the path is played back
   or deleted, since that may be of another database.
 - `JournalMode::Off` has no way back once the file changed, and `JournalMode::Memory` none after a crash. With both, the
-  first change deletes a journal that another program left beside the database.
+  first change deletes a journal that another program left beside the database. Neither syncs the end of an earlier
+  journal that its own transaction did not sync, as `Delete` and `Truncate` at `Synchronous::Normal`: as in SQLite, a
+  power loss may then bring that journal back over the newer changes.
 - A fault at the end of the journal, or in the sync behind it, makes `commit` an error although the file has every
   change. The rollback after it undoes them only where the journal still counts, and is `PagerError::RollbackLost` where
   it does not or nothing can tell. In WAL mode that error says the same of a commit that failed and cannot be cut out of
