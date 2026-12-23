@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
-# argument: the tests of the scripts in scripts/release and scripts/rules pass; every package is wired into
-# the test program, carries the root LICENSE, keeps what scripts/check-package-rules.mjs holds, which is
-# rules 1, 3, 5, 6 and 7 of CONTRIBUTING.md as far as a search of the code and the manifests can and the
-# column "Builds on" of the README, and passes the local rules of a publish; then the test program builds
-# and runs. Exit 0 is a pass. scripts/check-verified-build.sh is the other check.
+# argument: the tests of the scripts in scripts/interop, scripts/release and scripts/rules pass; every package
+# is wired into the test program, carries the root LICENSE, keeps what scripts/check-package-rules.mjs holds,
+# which is rules 1, 3, 5, 6 and 7 of CONTRIBUTING.md as far as a search of the code and the manifests can and
+# the column "Builds on" of the README, and passes the local rules of a publish; then the test program builds
+# and runs. Exit 0 is a pass. scripts/check-against-sqlite.sh and scripts/check-verified-build.sh are the
+# other checks.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-bell="$root/node_modules/.bin/bell"
 
 # The distroless image bell builds in. A copy of COMPILER_CONTAINER_IMAGE in
 # apps/cli/src/toolchain/container.ts of rattlebell/rattlebell at the bell version package.json pins;
@@ -30,10 +30,10 @@ fail() {
 }
 
 step="test the scripts"
-node --test "$root"/scripts/release/*.test.mjs "$root"/scripts/rules/*.test.mjs
+node --test "$root"/scripts/interop/*.test.mjs "$root"/scripts/release/*.test.mjs "$root"/scripts/rules/*.test.mjs
 
 step="find bell"
-[ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
+. "$root/scripts/test-program.sh"
 
 step="wire every package into the test program"
 for dir in "$root"/packages/*/; do
@@ -68,20 +68,14 @@ for dir in "$root"/packages/*/; do
   (cd "$dir" && "$bell" publish --dry-run)
 done
 
-cd "$root/tests"
-step="bell toolchain install"
-"$bell" toolchain install
-step="bell install"
-"$bell" install
-step="bell build"
-"$bell" build
+step="build the test program"
+build_test_program
 
 step="run the test program"
-build="$root/tests/.rattlebell/build"
 if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
-  "$build/sqlite_tests"
+  "$test_program"
 else
   docker run --rm --platform linux/amd64 --network none \
-    --volume "$build:/build:ro" "$runner_image" /build/sqlite_tests
+    --volume "$(dirname "$test_program"):/build:ro" "$runner_image" /build/sqlite_tests
 fi
 echo "check.sh: every package passed"
