@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_format::{Collation, SchemaFormat, TextEncoding};
 use rattlebell__sqlite_schema::{
-    prepare, Access, Action, Authorization, Authorizer, BoundStatement, Catalog, Collations, DatabaseSchema, Environment,
-    FunctionDefinition, FunctionKind, FunctionMatch, FunctionRole, Functions, InlineFunction, ModuleRequest, ModuleTable,
-    Modules, PreparedStatement, SchemaError, SchemaHeader, SchemaRisk, SchemaRow, SchemaSettings, Stability,
+    prepare, Access, Action, Authorization, Authorizer, BoundStatement, Catalog, Collations, DatabaseChange,
+    DatabaseSchema, DeclaredTable, Environment, FunctionDefinition, FunctionKind, FunctionMatch, FunctionRole, Functions,
+    InlineFunction, ModuleCall, ModuleRequest, ModuleTable, Modules, PreparedStatement, SchemaError, SchemaHeader,
+    SchemaRisk, SchemaRow, SchemaSettings, Stability,
 };
-use rattlebell__sqlite_syntax::{parse, ParseSettings, StatementKind, Text};
-use rattlebell__sqlite_vm::AccumulatorFunction;
+use rattlebell__sqlite_syntax::Text;
+use rattlebell__sqlite_vm::{AccumulatorFunction, DatabaseId};
 
 use crate::sqlite_vm::program::Named;
 
@@ -127,13 +128,26 @@ const INLINE_FUNCTIONS: [InlineFunction; 8] = [
     InlineFunction::Offset,
 ];
 
-/// A connection whose main database holds a schema.
+/// The tables that `fts5` keeps for a table with one column: what stands behind its name, and the definition.
+const SHADOW_TABLES: [(&str, &str); 5] = [
+    ("data", "(id INTEGER PRIMARY KEY, block BLOB)"),
+    ("idx", "(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID"),
+    ("content", "(id INTEGER PRIMARY KEY, c0)"),
+    ("docsize", "(id INTEGER PRIMARY KEY, sz BLOB)"),
+    ("config", "(k PRIMARY KEY, v) WITHOUT ROWID"),
+];
+
+/// What stands before the name of a database that a schema attaches.
+const ATTACH: &str = "ATTACH ':memory:' AS ";
+
+/// A connection whose databases hold a schema.
 pub struct TestConnection {
     pub catalog: Catalog,
     pub settings: SchemaSettings,
     /// Who is asked for each access, if anybody is.
     pub authorizer: Option<TestAuthorizer>,
     functions: TestFunctions,
+    modules: TestModules,
 }
 
 /// An authorizer that allows every access but some, and writes each one down as the shell does under `.auth on`, such as
@@ -214,31 +228,95 @@ fn words_of<'a>(action: &Action<'a>) -> (String, Option<&'a Text>, Option<&'a Te
 }
 
 impl TestConnection {
-    /// With what the CREATE statements make in the main database, under the default settings.
+    /// With what the CREATE statements make, under the default settings. `ATTACH ':memory:' AS name` adds an empty
+    /// database.
     pub fn with_schema(statements: &[&str]) -> TestConnection {
-        let settings = SchemaSettings::default();
-        let empty = Catalog::new(Arc::new(empty_schema("main")), Arc::new(empty_schema("temp")));
         let functions = TestFunctions::new();
-        let mut connection = TestConnection { catalog: empty, settings, authorizer: None, functions };
-        let main = match connection.schema_of("main", statements) {
-            Ok(schema) => schema,
-            Err(error) => panic!("{}: {:?}", error, statements),
+        let modules = TestModules::new(&functions);
+        let mut connection = TestConnection {
+            catalog: Catalog::new(Arc::new(empty_schema("main")), Arc::new(empty_schema("temp"))),
+            settings: SchemaSettings::default(),
+            authorizer: None,
+            functions,
+            modules,
         };
-        connection.catalog = Catalog::new(Arc::new(main), Arc::new(empty_schema("temp")));
+        for statement in statements {
+            if let Some(name) = statement.strip_prefix(ATTACH) {
+                let count = connection.catalog.databases().count() - 2;
+                connection.catalog.attach(DatabaseId::attached(count as u32), Arc::new(empty_schema(name)));
+            } else if let Err(error) = connection.run(statement) {
+                panic!("{}: {}", error, statement);
+            }
+        }
         connection
     }
 
-    /// The schema that the CREATE statements make, or why it is refused.
-    pub fn schema_of(&self, name: &str, statements: &[&str]) -> Result<DatabaseSchema, SchemaError> {
-        let rows = statements.iter().zip(1..).map(|(statement, rowid)| row_of(statement, rowid)).collect();
-        DatabaseSchema::from_rows(text(name), rows, header(), &self.environment())
+    /// Runs a CREATE statement as far as it changes the schema: gives each new tree a page behind all others, adds the
+    /// rows, and reads the schema again.
+    pub fn run(&mut self, statement: &str) -> Result<(), SchemaError> {
+        let prepared = prepare(statement.as_bytes(), &self.catalog, &self.environment())?;
+        let Some(BoundStatement::Schema(plan)) = prepared.statement.map(|statement| statement.kind) else {
+            panic!("no change of the schema: {}", statement);
+        };
+        for change in &plan.databases {
+            let schema = self.changed(change)?;
+            self.catalog.replace(change.database, Arc::new(schema));
+            if let Some(ModuleCall::Create { table }) = &change.module_call {
+                self.add_shadow_tables(change.database, table)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn changed(&self, change: &DatabaseChange) -> Result<DatabaseSchema, SchemaError> {
+        let Some(schema) = self.catalog.schema(change.database) else {
+            panic!("no database: {:?}", change.database);
+        };
+        assert!(change.changed_rows.is_empty() && change.removed_rows.is_empty(), "no CREATE: {:?}", change);
+        let mut rows = schema.rows().to_vec();
+        let last_page = rows.iter().filter_map(|row| row.root).max().unwrap_or(0).max(1);
+        for row in &change.added_rows {
+            let tree = row.root.map(|root| {
+                let place = change.new_trees.iter().position(|tree| tree.id == root);
+                place.unwrap_or_else(|| panic!("no such tree: {:?}", row))
+            });
+            rows.push(SchemaRow {
+                rowid: rows.last().map_or(1, |last| last.rowid + 1),
+                kind: Some(row.kind.clone()),
+                name: Some(row.name.clone()),
+                table_name: Some(row.table_name.clone()),
+                root: Some(tree.map_or(0, |place| last_page + 1 + place as i64)),
+                sql: row.sql.clone(),
+            });
+        }
+        let old = schema.header();
+        let header = SchemaHeader {
+            cookie: change.cookie,
+            format: change.format.unwrap_or(old.format),
+            encoding: change.encoding.unwrap_or(old.encoding),
+            page_count: old.page_count.max(header().page_count),
+        };
+        DatabaseSchema::from_rows(schema.name().clone(), rows, header, &self.environment())
+    }
+
+    /// Makes the tables that `fts5` keeps its index in.
+    fn add_shadow_tables(&mut self, database: DatabaseId, name: &Text) -> Result<(), SchemaError> {
+        let settings = self.settings;
+        // The module may make them where nobody else may.
+        self.settings.is_defensive = false;
+        let schema = self.catalog.schema(database).map(|schema| schema.name().to_string()).unwrap_or_default();
+        let made = SHADOW_TABLES.iter().try_for_each(|(suffix, definition)| {
+            self.run(&format!("CREATE TABLE \"{}\".'{}_{}'{}", schema, name, suffix, definition))
+        });
+        self.settings = settings;
+        made
     }
 
     pub fn environment(&self) -> Environment<'_> {
         Environment {
             functions: &self.functions,
             collations: &TestCollations,
-            modules: &NoModules,
+            modules: &self.modules,
             authorizer: self.authorizer.as_ref().map(|authorizer| authorizer as &dyn Authorizer),
             settings: self.settings,
         }
@@ -279,32 +357,6 @@ fn empty_schema(name: &str) -> DatabaseSchema {
     DatabaseSchema::empty(text(name), header())
 }
 
-/// The row that a CREATE statement leaves, whose tree begins at a page of its own.
-fn row_of(statement: &str, rowid: i64) -> SchemaRow {
-    let parsed = match parse(statement.as_bytes(), &ParseSettings::default()) {
-        Ok(parsed) => parsed,
-        Err(error) => panic!("{}: {}", error, statement),
-    };
-    let (kind, has_tree, name, table) = match parsed.statement.map(|statement| statement.kind) {
-        Some(StatementKind::CreateTable(create)) => ("table", true, create.name.name.clone(), create.name.name),
-        Some(StatementKind::CreateVirtualTable(create)) => {
-            ("table", false, create.name.name.clone(), create.name.name)
-        }
-        Some(StatementKind::CreateIndex(create)) => ("index", true, create.name.name, create.table),
-        Some(StatementKind::CreateView(create)) => ("view", false, create.name.name.clone(), create.name.name),
-        Some(StatementKind::CreateTrigger(create)) => ("trigger", false, create.name.name, create.table.name),
-        _ => panic!("no CREATE statement: {}", statement),
-    };
-    SchemaRow {
-        rowid,
-        kind: Some(text(kind)),
-        name: Some(name.text().clone()),
-        table_name: Some(table.text().clone()),
-        root: Some(if has_tree { rowid + 1 } else { 0 }),
-        sql: parsed.schema_text,
-    }
-}
-
 struct TestCollations;
 
 impl Collations for TestCollations {
@@ -314,19 +366,54 @@ impl Collations for TestCollations {
     }
 }
 
-struct NoModules;
+/// Two modules of sqlite3: `fts5`, whose arguments are its columns, and `json_each`, which is there without a CREATE and
+/// takes none.
+struct TestModules {
+    json_each: Option<ModuleTable>,
+}
 
-impl Modules for NoModules {
-    fn declare(&self, _request: &ModuleRequest<'_>) -> Result<Option<ModuleTable>, Text> {
-        Ok(None)
+impl TestModules {
+    fn new(functions: &TestFunctions) -> TestModules {
+        let declaration = "CREATE TABLE x(key, value, type, atom, id, parent, fullkey, path, json HIDDEN, root HIDDEN)";
+        let table = declared_table(declaration, functions, true);
+        TestModules { json_each: Some(table) }
+    }
+}
+
+fn declared_table(declaration: &str, functions: &TestFunctions, is_read_only: bool) -> ModuleTable {
+    let environment = Environment {
+        functions,
+        collations: &TestCollations,
+        modules: &TestModules { json_each: None },
+        authorizer: None,
+        settings: SchemaSettings::default(),
+    };
+    match DeclaredTable::parse(&text(declaration), &environment) {
+        Ok(declared) => ModuleTable { declared, is_read_only, risk: SchemaRisk::Innocuous },
+        Err(error) => panic!("{}: {}", error, declaration),
+    }
+}
+
+impl Modules for TestModules {
+    fn declare(&self, request: &ModuleRequest<'_>) -> Result<Option<ModuleTable>, Text> {
+        if !request.module.eq_ignore_case(&text("fts5")) {
+            return Ok(None);
+        }
+        if request.arguments.is_empty() {
+            return Err(text(&format!("vtable constructor failed: {}", request.table)));
+        }
+        let columns: Vec<String> = request.arguments.iter().map(|argument| argument.to_string()).collect();
+        let declaration = format!("CREATE TABLE x({}, \"{}\" HIDDEN, rank HIDDEN)", columns.join(", "), request.table);
+        Ok(Some(declared_table(&declaration, &TestFunctions::new(), false)))
     }
 
-    fn find_eponymous(&self, _name: &Text) -> Option<ModuleTable> {
-        None
+    fn find_eponymous(&self, name: &Text) -> Option<ModuleTable> {
+        self.json_each.clone().filter(|_| name.eq_ignore_case(&text("json_each")))
     }
 
-    fn is_shadow_name(&self, _module: &Text, _suffix: &Text) -> bool {
-        false
+    fn is_shadow_name(&self, module: &Text, suffix: &Text) -> bool {
+        let is_suffix = SHADOW_TABLES.iter().any(|(known, _)| suffix.eq_ignore_case(&text(known)));
+        module.eq_ignore_case(&text("fts5")) && is_suffix
     }
 }
 

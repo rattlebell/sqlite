@@ -9,12 +9,13 @@ use rattlebell__sqlite_syntax::{
 };
 use rattlebell__sqlite_vm::Affinity;
 
+use crate::bind::{Permission, SchemaRowAccess};
 use crate::binder::Place;
 use crate::define::column::{default_expression, is_constant, DeclaredType, StandardType};
 use crate::define::constraint_index::{ConstraintIndexes, ConstraintTerm};
 use crate::define::generated::check_generated_columns;
 use crate::define::index::{declared_collation, missing_column, TermName};
-use crate::define::{DefinitionContext, OwnColumns};
+use crate::define::{Asker, DefinitionContext, OwnColumns};
 use crate::definition::names::{known_text, NameKey};
 use crate::definition::table::{
     Check, Column, ColumnIndex, ColumnValue, ForeignKey, ForeignKeyColumn, RowKey, RowidAlias, Table,
@@ -31,11 +32,21 @@ pub(crate) fn define_table(
     root: Option<PageNumber>,
     context: &DefinitionContext<'_>,
 ) -> Result<Table, SchemaError> {
+    define_new_table(create, root, context).map(|(table, _)| table)
+}
+
+/// The same for a CREATE statement, with what the authorizer leaves of the indexes of the table. The text is what is
+/// stored, so where it has a read or a call in there ignored, that changes nothing.
+pub(crate) fn define_new_table(
+    create: &CreateTable,
+    root: Option<PageNumber>,
+    context: &DefinitionContext<'_>,
+) -> Result<(Table, Permission), SchemaError> {
     let name = create.name.name.text();
     let TableBody::Definition { options, .. } = &create.body else {
         return Err(SchemaErrorKind::Malformed { name: Some(name.clone()), detail: None }.into());
     };
-    let table = TableDraft::read(create, TablePurpose::Stored, context)?.finish(options, root)?;
+    let (table, permission) = TableDraft::read(create, TablePurpose::Stored, context)?.finish(options, root)?;
     let mut own_columns = OwnColumns::new(&table);
     let has_given_column = table.columns.iter().any(|column| !column.is_generated());
     if !has_given_column {
@@ -48,11 +59,12 @@ pub(crate) fn define_table(
     });
     let expressions: Vec<_> = checks.chain(generated).collect();
     // SQLite has no word for a table there, and shows none: an expression of a table reaches no other one.
-    own_columns.check(&table, &expressions, ObjectWord::Index, name, context)?;
+    let bound = own_columns.check(&table, &expressions, ObjectWord::Index, name, context)?;
     if !context.is_stored() {
-        check_generated_columns(&table, &own_columns, &context.environment.settings.limits)?;
+        let generated = bound.get(table.checks.len()..).unwrap_or_default();
+        check_generated_columns(&table, generated, &context.environment.settings.limits)?;
     }
-    Ok(table)
+    Ok((table, permission))
 }
 
 /// What a CREATE TABLE is read for.
@@ -69,6 +81,10 @@ pub(super) enum TablePurpose {
 pub(super) struct TableDraft<'a> {
     context: &'a DefinitionContext<'a>,
     purpose: TablePurpose,
+    /// What asks for the index of each constraint and for the columns in it, where somebody has to be asked.
+    asker: Option<Asker<'a>>,
+    /// What the authorizer leaves of the indexes.
+    permission: Permission,
     name: Text,
     columns: Vec<Column>,
     standard_types: Vec<Option<StandardType>>,
@@ -98,6 +114,8 @@ impl<'a> TableDraft<'a> {
         let mut draft = TableDraft {
             context,
             purpose,
+            asker: context.asker_about(&name),
+            permission: Permission::Granted,
             columns: Vec::new(),
             standard_types: Vec::new(),
             places: BTreeMap::new(),
@@ -150,13 +168,15 @@ impl<'a> TableDraft<'a> {
                     if self.take_as_rowid(rowid, *conflict, *is_autoincrement, Direction::Ascending)? {
                         continue;
                     }
+                    self.ask_for_index()?;
                     let term = self.own_term(column, *direction)?;
-                    own_index = Some(self.indexes.add(true, *conflict, vec![term])?);
+                    own_index = Some(self.add_index(true, *conflict, vec![term])?);
                 }
                 ColumnConstraintKind::Unique { conflict } => {
                     if self.purpose == TablePurpose::Stored {
+                        self.ask_for_index()?;
                         let term = self.own_term(column, Direction::Ascending)?;
-                        own_index = Some(self.indexes.add(false, *conflict, vec![term])?);
+                        own_index = Some(self.add_index(false, *conflict, vec![term])?);
                     }
                 }
                 ColumnConstraintKind::NotNull { conflict } => {
@@ -216,13 +236,15 @@ impl<'a> TableDraft<'a> {
                 if self.take_as_rowid(rowid, *conflict, *is_autoincrement, direction)? {
                     return Ok(());
                 }
+                self.ask_for_index()?;
                 let terms = self.constraint_terms(columns, true)?;
-                self.indexes.add(true, *conflict, terms)?;
+                self.add_index(true, *conflict, terms)?;
             }
             TableConstraintKind::Unique { columns, conflict } => {
                 if self.purpose == TablePurpose::Stored {
+                    self.ask_for_index()?;
                     let terms = self.constraint_terms(columns, false)?;
-                    self.indexes.add(false, *conflict, terms)?;
+                    self.add_index(false, *conflict, terms)?;
                 }
             }
             TableConstraintKind::Check { condition, .. } => self.add_check(name, condition),
@@ -256,7 +278,41 @@ impl<'a> TableDraft<'a> {
 
     /// A column as a term under its own collation.
     fn own_term(&mut self, column: ColumnIndex, direction: Direction) -> Result<ConstraintTerm, SchemaError> {
+        self.ask_for_term(column)?;
         self.indexes.term(column, &self.columns[column.position()].collation, self.context.direction(direction))
+    }
+
+    /// Asks for the index of the next constraint, also for one that then turns out to have an index already.
+    fn ask_for_index(&mut self) -> Result<(), SchemaError> {
+        if let Some(asker) = &self.asker {
+            let name = self.indexes.next_name()?;
+            self.permission = self.permission.and(asker.binder.authorize_new_index(&asker.table, &name)?);
+        }
+        Ok(())
+    }
+
+    /// Asks for a column in a constraint, which SQLite resolves as any other name.
+    fn ask_for_term(&self, column: ColumnIndex) -> Result<(), SchemaError> {
+        if let Some(asker) = &self.asker {
+            asker.binder.authorize_read(&asker.table, &self.columns[column.position()].name)?;
+        }
+        Ok(())
+    }
+
+    /// Adds the index of a constraint, and asks for its row where it is a new one.
+    fn add_index(
+        &mut self,
+        is_primary_key: bool,
+        conflict: Option<ConflictAction>,
+        terms: Vec<ConstraintTerm>,
+    ) -> Result<usize, SchemaError> {
+        let count = self.indexes.count();
+        let place = self.indexes.add(is_primary_key, conflict, terms)?;
+        if let Some(asker) = self.asker.as_ref().filter(|_| self.indexes.count() > count) {
+            let row = asker.binder.authorize_schema_rows(asker.table.database, &[SchemaRowAccess::Insert])?;
+            self.permission = self.permission.and(row);
+        }
+        Ok(place)
     }
 
     fn begin_primary_key(&mut self) -> Result<(), DefinitionFault> {
@@ -320,6 +376,7 @@ impl<'a> TableDraft<'a> {
             };
             terms.push(match declared_collation(term) {
                 Some(collation) => {
+                    self.ask_for_term(column)?;
                     self.context.check_collation(collation)?;
                     self.indexes.term(column, collation, self.context.direction(indexed.direction))?
                 }
@@ -345,7 +402,7 @@ impl<'a> TableDraft<'a> {
             own_columns.check(&table, &[(term, Place::IndexTerm)], ObjectWord::Index, &self.name, self.context);
         match checked {
             Err(error) => error,
-            Ok(()) => DefinitionFault::ExpressionInConstraint.into(),
+            Ok(_) => DefinitionFault::ExpressionInConstraint.into(),
         }
     }
 
@@ -371,19 +428,20 @@ impl<'a> TableDraft<'a> {
     }
 
     /// `sqlite3AddDefaultValue` in `build.c`. A second DEFAULT takes the place of the first.
-    fn add_default(&mut self, column: ColumnIndex, value: &DefaultValue, text: Span) -> Result<(), DefinitionFault> {
+    fn add_default(&mut self, column: ColumnIndex, value: &DefaultValue, text: Span) -> Result<(), SchemaError> {
         let expression = default_expression(value);
         let is_constant = is_constant(&expression, self.context);
         let column = &mut self.columns[column.position()];
         if !is_constant {
-            return Err(DefinitionFault::DefaultNotConstant { column: column.name.clone() });
+            return Err(DefinitionFault::DefaultNotConstant { column: column.name.clone() }.into());
         }
-        match &mut column.value {
-            ColumnValue::Generated { .. } => Err(DefinitionFault::DefaultOnGeneratedColumn),
-            ColumnValue::Given { default } => {
-                *default = Some(self.context.defined(&expression, text));
-                Ok(())
-            }
+        let ColumnValue::Given { default } = &mut column.value else {
+            return Err(DefinitionFault::DefaultOnGeneratedColumn.into());
+        };
+        *default = Some(self.context.defined(&expression, text));
+        match &self.asker {
+            Some(asker) => asker.binder.authorize_default(&expression),
+            None => Ok(()),
         }
     }
 
@@ -392,7 +450,7 @@ impl<'a> TableDraft<'a> {
         mut self,
         options: &TableOptions,
         root: Option<PageNumber>,
-    ) -> Result<Table, SchemaError> {
+    ) -> Result<(Table, Permission), SchemaError> {
         if options.is_strict {
             self.make_strict()?;
         }
@@ -404,6 +462,8 @@ impl<'a> TableDraft<'a> {
                 self.columns[column.position()].not_null.get_or_insert(ConflictAction::Abort);
             }
             if let Some((alias, direction)) = self.alias {
+                // The table is the tree of this one, so SQLite makes no row for it, and asks for none.
+                self.ask_for_index()?;
                 let term = self.own_term(alias.column, direction)?;
                 self.indexes.add(true, alias.conflict, vec![term])?;
             }
@@ -411,7 +471,7 @@ impl<'a> TableDraft<'a> {
         } else {
             (self.indexes.over_rowid(), RowKey::Rowid { alias: self.alias.map(|(alias, _)| alias) })
         };
-        Ok(Table {
+        let table = Table {
             name: self.name,
             root,
             columns: self.columns,
@@ -419,7 +479,8 @@ impl<'a> TableDraft<'a> {
             indexes,
             checks: self.checks,
             foreign_keys: self.foreign_keys,
-        })
+        };
+        Ok((table, self.permission))
     }
 
     /// Gives each column its type of a STRICT table, and takes NULL out of the key where that is not the rowid.
