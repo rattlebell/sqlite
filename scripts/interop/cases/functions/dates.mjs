@@ -225,7 +225,7 @@ const pickModifier = (random) =>
   return random.pickBelow(30) === 0 ? random.pickFrom(modifiers) : random.pickFrom(pickModifiers)();
 };
 
-const pickModifiers = (random, isNumber) =>
+const pickModifierRow = (random, isNumber) =>
 {
   const first = isNumber ? random.pickFrom([[], ['auto'], ['auto'], ['unixepoch'], ['julianday']]) : [];
 
@@ -317,7 +317,7 @@ const buildRowQuestions = (random, encoding) =>
     const timeWord = pickTimeWord(random, encoding);
     const isNumber = /^[ir]:/u.test(timeWord);
 
-    return buildTimeCall(random, encoding, { timeWord: timeWord, rowModifiers: pickModifiers(random, isNumber) });
+    return buildTimeCall(random, encoding, { timeWord: timeWord, rowModifiers: pickModifierRow(random, isNumber) });
   });
 };
 
@@ -462,7 +462,7 @@ const buildZoneQuestions = (random, encoding) =>
   }));
   const picked = Array.from({ length: ZONE_CALLS }, () =>
   {
-    const row = random.pickBelow(3) === 0 ? pickModifiers(random, false) : [];
+    const row = random.pickBelow(3) === 0 ? pickModifierRow(random, false) : [];
     const place = random.pickBelow(row.length + 1);
     const rowModifiers = [...row.slice(0, place), ...random.pickFrom(zoneRows), ...row.slice(place)];
     const isNearChange = random.pickBelow(2) === 0;
