@@ -53,8 +53,8 @@ Every public item has a doc comment. A package that depends on a sibling takes i
 ## The SQLite the port follows
 
 The port follows one version of SQLite, which the README names. Its source is in the public domain, and the behaviour of
-its code decides a question the documents leave open: read the file and the function, and name both where a reader of the
-port would otherwise wonder. The TH3 tests of SQLite are proprietary; nothing here comes from them.
+its code decides a question the documents leave open: read the file and the function, and name both where a reader of
+the port would otherwise wonder. The TH3 tests of SQLite are proprietary; nothing here comes from them.
 
 To move to a newer version, read its release notes and the changes of the files the packages name, then change the
 version everywhere it stands: `git grep` for the old one finds each place.
@@ -96,7 +96,10 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 
 - `packages/<name>/`, where `rattlebell__<name>` is a package name bell takes, which `scripts/check.sh` checks, with
   `rattlebell.json` (name `rattlebell__<name>`, version `0.1.0`, license `Apache-2.0`, the repository, keywords),
-  `LICENSE` with the bytes of the root `LICENSE`, `README.md`, and `src/lib.rt`.
+  `LICENSE` with the bytes of the root `LICENSE`, `README.md`, `src/lib.rt`, and `CHANGELOG.md` with the section
+  `0.1.0`. Its one line, `- add the package rattlebell__<name> (#<number>)`, names the pull request that adds the
+  package, so it is written by hand once the number is known: `scripts/write-changelog.mjs` reads merged pull requests
+  alone.
 - In `tests/rattlebell.json`, the dependency `"rattlebell__<name>": { "path": "../packages/<name>" }`, then
   `bell install` in `tests/` to renew the lock.
 - In `tests/src/main.rt`, the line `mod <name>;` and, in `main`, the call `<name>::run();` on a line of its own, and

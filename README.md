@@ -53,16 +53,16 @@ Inside this repository every package reaches the build by path, so neither hold 
 
 ## Layout
 
-| Path                              | What it holds                                                                              |
-| --------------------------------- | ------------------------------------------------------------------------------------------ |
-| `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `src/`, `CHANGELOG.md` from its first release |
-| `tests`                           | `sqlite_tests`, the one private test program of every package                              |
-| `tests/src/<name>.rt`             | the checks of one package against known answers                                            |
-| `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                           |
-| `scripts/check-verified-build.sh` | the verified build of every package and the test program, the same on a machine and in CI  |
-| `scripts/release`                 | the changelog and the title check of a pull request, with their tests                      |
-| `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI                |
-| `.tool-versions`                  | pins Node.js and pnpm                                                                      |
+| Path                              | What it holds                                                                             |
+| --------------------------------- | ----------------------------------------------------------------------------------------- |
+| `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`                       |
+| `tests`                           | `sqlite_tests`, the one private test program of every package                             |
+| `tests/src/<name>.rt`             | the checks of one package against known answers                                           |
+| `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
+| `scripts/check-verified-build.sh` | the verified build of every package and the test program, the same on a machine and in CI |
+| `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
+| `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI               |
+| `.tool-versions`                  | pins Node.js and pnpm                                                                     |
 
 `tests/rattlebell.json` pins the Rattle toolchain of the whole repository, and `tests/rattlebell.lock` its integrity.
 `bell toolchain install <commit>` in `tests/` renews the pin.

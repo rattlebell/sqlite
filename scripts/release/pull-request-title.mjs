@@ -17,8 +17,9 @@ const pullRequestTitleTypes = [
 // renders. They count inside backticks too.
 const summaryMarkupMarks = ['<', '>', '[', ']', '@', '://', 'www.'];
 
-// Exactly one scope: the changelog of a package takes a title by its scope, so a list such as hex,sha2 has no form
-// here. A scope admits what a package folder admits, and the hyphen of a part such as node-24.
+// Exactly one scope: the changelog of a package takes a title by its scope, so a list such as
+// sqlite_vfs,sqlite_format has no form here. A scope admits what a package folder admits, and the hyphen of a part
+// such as node-24.
 const titlePattern = /^(?<type>[a-z]+)(?:\((?<scope>[a-z0-9_-]+)\))?(?<breaking>!)?: (?<summary>\S.*)$/u;
 
 export const parsePullRequestTitle = (title) =>
@@ -74,7 +75,7 @@ export const formatPullRequestTitleFailure = (failure) =>
   switch (failure)
   {
     case 'not-conventional':
-      return 'The title is no Conventional Commit of the form <type>(<scope>): <summary> with one scope in lower case, such as fix(hex): refuse an odd count of digits.';
+      return 'The title is no Conventional Commit of the form <type>(<scope>): <summary> with one scope in lower case, such as fix(sqlite_format): refuse a header of a short file.';
     case 'type-unknown':
       return `The type of the title is none of ${pullRequestTitleTypes.join(', ')}.`;
     case 'scope-missing':

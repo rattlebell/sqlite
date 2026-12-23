@@ -148,7 +148,7 @@ describe('formatPullRequestTitleFailure', () =>
     {
       failure: 'not-conventional',
       line:
-        'The title is no Conventional Commit of the form <type>(<scope>): <summary> with one scope in lower case, such as fix(hex): refuse an odd count of digits.',
+        'The title is no Conventional Commit of the form <type>(<scope>): <summary> with one scope in lower case, such as fix(sqlite_format): refuse a header of a short file.',
     },
     {
       failure: 'type-unknown',
