@@ -24,6 +24,7 @@ import { programCases } from './cases/programs.mjs';
 import { rowCases } from './cases/rows.mjs';
 import { schemaCases } from './cases/schema.mjs';
 import { sortingCases } from './cases/sorting.mjs';
+import { statementCases } from './cases/statements.mjs';
 import { syntaxCases } from './cases/syntax.mjs';
 import { valueCases } from './cases/values.mjs';
 import { walCases } from './cases/wal.mjs';
@@ -56,6 +57,7 @@ const cases = [
   ...jsonStatementCases,
   ...jsonTableCases,
   ...schemaCases,
+  ...statementCases,
 ];
 
 // A case is { name, run }, where run takes a bench and throws where an answer is not what it has to be.

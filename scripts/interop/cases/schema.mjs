@@ -4,6 +4,7 @@ import { askForValue, expectAnswer } from '../bench.mjs';
 import { encodings } from '../layouts.mjs';
 import { createRandom } from '../random.mjs';
 import { buildRowDamage, formatStoredRow, parseStoredRow, storedRowsQuery } from '../schema/stored-rows.mjs';
+import { askSqlite, expectFewOtherFaults, expectNoFaults } from '../syntax/judging.mjs';
 import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
 import {
   buildRowsQuestion,
@@ -18,7 +19,6 @@ import { decodeText, encodeText, toSqlLiteral, toWordsSql } from '../values.mjs'
 const DATABASE_NAME = 'test.db';
 const SCHEMA_COUNT = 1000;
 const STATEMENTS_PER_SCHEMA = 14;
-const SHOWN_FAULTS = 6;
 // The fewest objects a schema has on average, so that the comparison is one of schemas and not of refusals.
 const FEWEST_OBJECTS = 4;
 // Of the damaged schemas, the smallest share that is read, and that is refused.
@@ -38,11 +38,6 @@ const pragmaColumns = {
   index_list: ['seq', 'name', '"unique"', 'origin', 'partial'],
   index_xinfo: ['seqno', 'cid', 'name', '"desc"', 'coll', 'key'],
   foreign_key_list: ['id', 'seq', '"table"', '"from"', '"to"', 'on_update', 'on_delete', '"match"'],
-};
-
-const askSqlite = async (session, question) =>
-{
-  return question.parseAnswer(`${await session.sqlite.ask(question.command)}\n`);
 };
 
 const openSession = async (bench) =>
@@ -171,7 +166,7 @@ const askForPragma = async (session, pragma, argument, encoding) =>
   };
 };
 
-const formatAnswer = (answer, encoding) =>
+const formatRows = (answer, encoding) =>
 {
   if (!answer.isTaken)
   {
@@ -186,7 +181,7 @@ const formatAnswer = (answer, encoding) =>
 const findDifference = (subject, answers, encoding) =>
 {
   const [sqliteText, packageText] = [answers.sqliteAnswer, answers.packageAnswer].map((answer) =>
-    formatAnswer(answer, encoding),
+    formatRows(answer, encoding),
   );
 
   // TODO(C): only until views are bound.
@@ -271,6 +266,11 @@ const pickLayout = (random) =>
   return { encoding: random.pickFrom(encodings), isLegacyFormat: random.pickBelow(4) === 0 };
 };
 
+const pickTexts = (judgements, verdict) =>
+{
+  return judgements.filter((judgement) => judgement.verdict === verdict).map((judgement) => judgement.text);
+};
+
 // The judgements of the schemas that writeNext has written to the file, each with the text of what is in it.
 // writeNext takes the session, the source of random numbers, and the layout, and gives what it wrote as lines.
 const judgeSchemas = async (bench, seed, writeNext) =>
@@ -290,8 +290,7 @@ const judgeSchemas = async (bench, seed, writeNext) =>
   }
 
   session.restartSteps(`seed ${seed}`);
-  const faults = judgements.filter((judgement) => judgement.verdict === 'fault').map((judgement) => judgement.text);
-  assert.equal(faults.length, 0, `${faults.length} faults:\n\n${faults.slice(0, SHOWN_FAULTS).join('\n\n')}`);
+  expectNoFaults(pickTexts(judgements, 'fault'));
 
   return judgements;
 };
@@ -319,8 +318,7 @@ const writeDamagedSchema = async (session, random, layout) =>
 const checkSoundSchemas = async (bench, seed) =>
 {
   const judgements = await judgeSchemas(bench, seed, writeSoundSchema);
-  const refusals = judgements.filter((judgement) => judgement.verdict !== 'read').map((judgement) => judgement.text);
-  assert.deepEqual(refusals, [], 'schemas that sqlite3 wrote and does not read');
+  assert.equal(pickTexts(judgements, 'read').length, SCHEMA_COUNT, 'the schemas that sqlite3 wrote and reads');
   const objectCount = judgements.reduce((count, judgement) => count + judgement.writtenCount, 0);
   assert.ok(objectCount >= FEWEST_OBJECTS * SCHEMA_COUNT, `only ${objectCount} objects in ${SCHEMA_COUNT} schemas`);
 };
@@ -328,16 +326,9 @@ const checkSoundSchemas = async (bench, seed) =>
 const checkDamagedSchemas = async (bench, seed) =>
 {
   const judgements = await judgeSchemas(bench, seed, writeDamagedSchema);
-  const readCount = judgements.filter((judgement) => judgement.verdict === 'read').length;
-  const others = judgements.filter((judgement) => judgement.verdict === 'refused for another fault');
+  const readCount = pickTexts(judgements, 'read').length;
   const refusedCount = judgements.length - readCount;
-  assert.ok(
-    others.length <= MOST_OTHER_FAULTS * refusedCount,
-    [
-      `sqlite3 names another fault for ${others.length} of ${refusedCount} refused schemas`,
-      ...others.slice(0, SHOWN_FAULTS).map((judgement) => judgement.text),
-    ].join('\n\n'),
-  );
+  expectFewOtherFaults(pickTexts(judgements, 'refused for another fault'), refusedCount, MOST_OTHER_FAULTS);
   assert.ok(
     Math.min(readCount, refusedCount) >= FEWEST_OF_A_KIND * judgements.length,
     `${readCount} schemas are read and ${refusedCount} refused, so one of both is hardly compared`,
