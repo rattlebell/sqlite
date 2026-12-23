@@ -91,6 +91,8 @@ export const openBench = async (programs) =>
       return trees;
     },
 
+    startValues: () => startTestProgram('values'),
+
     close: async () =>
     {
       await Promise.all(started.map((program) => program.kill()));
