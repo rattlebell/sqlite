@@ -102,12 +102,12 @@ export const openBench = async (programs) =>
       return copy;
     },
 
-    // -init keeps the settings of the user of the machine out.
-    startSqlite: (databaseName = DATABASE_NAME) =>
+    // -init keeps the settings of the user of the machine out, and timeZone, as TZ names it, the zone of the machine.
+    startSqlite: (databaseName = DATABASE_NAME, timeZone = 'UTC0') =>
       startProgram({
         name: 'sqlite3',
-        file: programs.sqlite3,
-        arguments: ['-batch', '-init', '/dev/null', databaseName],
+        file: 'env',
+        arguments: [`TZ=${timeZone}`, programs.sqlite3, '-batch', '-init', '/dev/null', databaseName],
         formatCommand: (sql) => `${sql}\n.print ${SQLITE_ANSWER_END}`,
         readAnswer: readSqliteAnswer,
       }),
@@ -121,6 +121,8 @@ export const openBench = async (programs) =>
 
       return pager;
     },
+
+    startFunctions: () => startTestProgram('functions'),
 
     // Works on texts alone, without the database.
     startSyntax: () => startTestProgram('syntax'),

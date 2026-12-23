@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+//! Which function a name with a number of arguments means.
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
+
+use crate::date::zone::{TimeZone, Utc};
+use crate::definition::{ArgumentCount, FunctionDefinition};
+use crate::scalar::like::LikeSettings;
+use crate::{aggregate, date, format, math, scalar, window};
+
+/// Who brings a function. Where both have one for a call, that of the application answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Origin {
+    /// The database: this package, and a package that adds to it.
+    BuiltIn,
+    /// The application.
+    Application,
+}
+
+/// Why a call names no function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LookupError {
+    /// No function has the name: `no such function`.
+    Unknown,
+    /// Every function of the name takes another number of arguments: `wrong number of arguments to function`.
+    WrongArgumentCount,
+}
+
+impl fmt::Display for LookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            LookupError::Unknown => "no function has the name",
+            LookupError::WrongArgumentCount => "the function of the name takes another number of arguments",
+        })
+    }
+}
+
+impl std::error::Error for LookupError {}
+
+/// What the built-in functions need from the connection. It holds a time zone, so it has no comparison.
+#[derive(Clone)]
+pub struct FunctionSettings {
+    /// The local time of `localtime` and `utc`. The default is `Utc`.
+    pub time_zone: Arc<dyn TimeZone + Send + Sync>,
+    /// How `LIKE` and `GLOB` match.
+    pub like: LikeSettings,
+    /// The most bytes an accumulator may hold that keeps its rows, such as that of `median`. One that needs more fails
+    /// with `out of memory`. The default is 2147483391, the largest allocation of SQLite.
+    pub accumulator_limit: usize,
+    /// What `sqlite_compileoption_get` lists, in its order, each without `SQLITE_`. The default is the options that
+    /// bring functions of this package.
+    pub compile_options: Vec<String>,
+}
+
+impl Default for FunctionSettings {
+    fn default() -> FunctionSettings {
+        FunctionSettings {
+            time_zone: Arc::new(Utc),
+            like: LikeSettings::default(),
+            accumulator_limit: 2_147_483_391,
+            compile_options: vec!["ENABLE_MATH_FUNCTIONS".to_string(), "ENABLE_PERCENTILE".to_string()],
+        }
+    }
+}
+
+/// The functions of a connection. It holds functions, so it has no comparison.
+#[derive(Clone)]
+pub struct FunctionRegistry {
+    built_in: Layer,
+    application: Layer,
+}
+
+impl FunctionRegistry {
+    /// The built-in functions.
+    pub fn new(settings: FunctionSettings) -> FunctionRegistry {
+        let definitions = [
+            scalar::definitions(settings.like, settings.compile_options),
+            math::definitions(),
+            format::definitions(),
+            date::definitions(settings.time_zone),
+            aggregate::definitions(settings.accumulator_limit),
+            window::definitions(),
+        ];
+        let mut registry = FunctionRegistry { built_in: Layer::default(), application: Layer::default() };
+        for definition in definitions.into_iter().flatten() {
+            registry.register(Origin::BuiltIn, definition);
+        }
+        registry
+    }
+
+    /// Adds a function, in the place of the one with the same name, numbers of arguments, and origin, which it gives
+    /// back.
+    pub fn register(&mut self, origin: Origin, definition: FunctionDefinition) -> Option<FunctionDefinition> {
+        match origin {
+            Origin::BuiltIn => self.built_in.put(definition),
+            Origin::Application => self.application.put(definition),
+        }
+    }
+
+    /// Takes a function of the application out, so that a built-in one behind it answers again. A built-in one stays.
+    pub fn remove(&mut self, name: &str, arguments: ArgumentCount) -> Option<FunctionDefinition> {
+        self.application.take(name, arguments)
+    }
+
+    /// The function a call of `name` with `argument_count` arguments means, as `sqlite3FindFunction` in `callback.c`
+    /// finds it. The case of A to Z does not matter.
+    pub fn find(&self, name: &str, argument_count: usize) -> Result<&FunctionDefinition, LookupError> {
+        let layers = [&self.application, &self.built_in];
+        if let Some(definition) = layers.iter().find_map(|layer| layer.find(name, argument_count)) {
+            return Ok(definition);
+        }
+        let is_known = layers.iter().any(|layer| !layer.named(name).is_empty());
+        Err(if is_known { LookupError::WrongArgumentCount } else { LookupError::Unknown })
+    }
+
+    /// Every function, those of the application first, each by name.
+    pub fn functions(&self) -> impl Iterator<Item = (Origin, &FunctionDefinition)> {
+        let of_application = self.application.definitions.iter().map(|definition| (Origin::Application, definition));
+        of_application.chain(self.built_in.definitions.iter().map(|definition| (Origin::BuiltIn, definition)))
+    }
+}
+
+/// The functions of one origin, by name without its case and then by their numbers of arguments.
+#[derive(Clone, Default)]
+struct Layer {
+    definitions: Vec<FunctionDefinition>,
+}
+
+impl Layer {
+    fn put(&mut self, definition: FunctionDefinition) -> Option<FunctionDefinition> {
+        match self.place_of(definition.name(), definition.arguments()) {
+            Ok(index) => Some(std::mem::replace(&mut self.definitions[index], definition)),
+            Err(index) => {
+                self.definitions.insert(index, definition);
+                None
+            }
+        }
+    }
+
+    fn take(&mut self, name: &str, arguments: ArgumentCount) -> Option<FunctionDefinition> {
+        let index = self.place_of(name, arguments).ok()?;
+        Some(self.definitions.remove(index))
+    }
+
+    /// The index of a function, or the one it would have.
+    fn place_of(&self, name: &str, arguments: ArgumentCount) -> Result<usize, usize> {
+        self.definitions.binary_search_by(|definition| {
+            compare_names(definition.name(), name).then_with(|| definition.arguments().cmp(&arguments))
+        })
+    }
+
+    fn named(&self, name: &str) -> &[FunctionDefinition] {
+        let start = self.definitions.partition_point(|definition| compare_names(definition.name(), name).is_lt());
+        let end = self.definitions.partition_point(|definition| compare_names(definition.name(), name).is_le());
+        &self.definitions[start..end]
+    }
+
+    /// The function with the exact number, which orders first, else the one that wants the most arguments.
+    fn find(&self, name: &str, argument_count: usize) -> Option<&FunctionDefinition> {
+        let mut fitting = self.named(name).iter().filter(|definition| definition.arguments().accepts(argument_count));
+        let first = fitting.next()?;
+        match first.arguments() {
+            ArgumentCount::Exactly(_) => Some(first),
+            ArgumentCount::AtLeast(_) => Some(fitting.last().unwrap_or(first)),
+        }
+    }
+}
+
+fn compare_names(left: &str, right: &str) -> Ordering {
+    let lowercase = |name: &str| name.bytes().map(|byte| byte.to_ascii_lowercase()).collect::<Vec<u8>>();
+    lowercase(left).cmp(&lowercase(right))
+}

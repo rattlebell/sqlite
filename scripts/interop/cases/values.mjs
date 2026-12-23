@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 
 import { askForValue, expectAnswer, expectText } from '../bench.mjs';
+import { expectNoDifferences } from '../differences.mjs';
 import { applyLayout, encodings } from '../layouts.mjs';
 import { createRandom } from '../random.mjs';
 import { buildEdgeValues, collations, pickOperand, pickRelative, toSqlLiteral, toWordSql } from '../values.mjs';
-
-const SHOWN_DIFFERENCES = 20;
 
 const affinities = ['text', 'numeric', 'integer', 'real'];
 
@@ -92,12 +91,6 @@ const describeDifferences = (params) =>
 
     return [`${expression} with ${operandsSql.join(', ')} in ${operands.encoding}: ${answers}`];
   });
-};
-
-const expectNoDifferences = (differences) =>
-{
-  const shown = differences.slice(0, SHOWN_DIFFERENCES).join('\n');
-  assert.equal(differences.length, 0, `${differences.length} answers differ, of which the first are:\n${shown}`);
 };
 
 // A check is { expression, command, columns }: the SQL, the command of the test program, and the columns whose values
