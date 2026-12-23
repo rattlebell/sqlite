@@ -1,0 +1,476 @@
+#![dialect(Rust)]
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::ops::Range;
+
+use rattlebell__sqlite_format::{KeyOrder, KeyProbe, RecordError, RecordReader, ValueRef, Varint};
+use rattlebell__sqlite_vfs::{OpenFile, SharedVfs, VfsError};
+
+/// How a sorter works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SorterSettings {
+    /// The bytes of records it keeps in memory. More go to a temporary file.
+    pub memory_limit: usize,
+}
+
+impl Default for SorterSettings {
+    /// About what SQLite keeps with its default cache.
+    fn default() -> SorterSettings {
+        SorterSettings { memory_limit: 2_048_000 }
+    }
+}
+
+/// Why a sorter failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SorterError {
+    /// What was to be inserted is no record, or has fewer values than the key has columns.
+    Record(RecordError),
+    /// The temporary file failed.
+    Vfs(VfsError),
+    /// The temporary file did not give back what was written.
+    DamagedRun,
+}
+
+impl fmt::Display for SorterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SorterError::Record(error) => write!(f, "the record to sort is damaged: {}", error),
+            SorterError::Vfs(error) => write!(f, "{}", error),
+            SorterError::DamagedRun => f.write_str("the temporary file of the sorter is damaged"),
+        }
+    }
+}
+
+impl std::error::Error for SorterError {}
+
+impl From<VfsError> for SorterError {
+    fn from(error: VfsError) -> SorterError {
+        SorterError::Vfs(error)
+    }
+}
+
+/// The most runs that merge at once, `SORTER_MAX_MERGE_COUNT` in `vdbesort.c`.
+const MAX_MERGE_COUNT: usize = 16;
+
+/// The memory limit is shared between the readers of a merge and its writer.
+const BUFFER_COUNT: usize = MAX_MERGE_COUNT + 1;
+
+/// The least bytes of a buffer, however low the limit is, so that a merge does not read record by record.
+const LEAST_BUFFER_SIZE: usize = 4096;
+
+/// What a record in memory takes beside its bytes: its `Vec`, its place in the order, and about 16 bytes of the
+/// allocator. It bounds the count of empty records.
+const RECORD_OVERHEAD: usize = 48;
+
+/// Puts records in the order of their keys, as `vdbesort.c`. Records with equal keys keep the order they came in. What
+/// the memory does not hold goes in sorted runs to a temporary file, which are merged at the end. It holds an open
+/// file, so it has no comparison.
+///
+/// Once the temporary file fails or is damaged, the sorter has given up its records and the file, and `insert`,
+/// `sort`, and `next` repeat that first error until `clear`.
+pub struct Sorter {
+    vfs: SharedVfs,
+    order: KeyOrder,
+    settings: SorterSettings,
+    /// What came in since the last spill, in that order. Each was checked by `check_record`.
+    records: Vec<Vec<u8>>,
+    /// What `records` counts against the memory limit.
+    memory_used: usize,
+    /// The temporary file, from the first spill on.
+    spill: Option<Spill>,
+    state: State,
+}
+
+enum State {
+    /// It takes records in.
+    Filling,
+    /// It gives the records from memory: their places in `records` in order, and which of these it stands on.
+    InMemory { places: Vec<usize>, position: usize },
+    /// It gives the records from the runs of the spill.
+    Merging(Merge),
+    Failed(SorterError),
+}
+
+impl Sorter {
+    /// An empty sorter by `order`, whose temporary file `vfs` gives once it needs one.
+    pub fn new(vfs: SharedVfs, order: KeyOrder, settings: SorterSettings) -> Sorter {
+        Sorter {
+            vfs,
+            order,
+            settings,
+            records: Vec::new(),
+            memory_used: 0,
+            spill: None,
+            state: State::Filling,
+        }
+    }
+
+    /// Takes a record in. One that is damaged, or has fewer values than the key has columns, is
+    /// `SorterError::Record`, which leaves the sorter as it was. After `sort` it begins anew, as after `clear`.
+    pub fn insert(&mut self, record: Vec<u8>) -> Result<(), SorterError> {
+        self.refuse_after_failure()?;
+        check_record(&self.order, &record).map_err(SorterError::Record)?;
+        if !matches!(self.state, State::Filling) {
+            self.clear();
+        }
+        let cost = record.len().saturating_add(RECORD_OVERHEAD);
+        // As `sqlite3VdbeSorterWrite`: a record longer than the limit stands in memory alone.
+        if !self.records.is_empty() && self.memory_used.saturating_add(cost) > self.settings.memory_limit {
+            let spilled = self.spill_records();
+            self.keep_failure(spilled)?;
+        }
+        self.memory_used = self.memory_used.saturating_add(cost);
+        self.records.push(record);
+        Ok(())
+    }
+
+    /// Sorts what was inserted, goes to the first record, and answers whether there is one. Called again before the
+    /// next `insert`, it goes back to the first record.
+    pub fn sort(&mut self) -> Result<bool, SorterError> {
+        self.refuse_after_failure()?;
+        let started = self.start();
+        self.keep_failure(started)?;
+        Ok(self.record().is_some())
+    }
+
+    /// Goes to the next record and answers whether there is one. Before `sort` there is none.
+    pub fn next(&mut self) -> Result<bool, SorterError> {
+        self.refuse_after_failure()?;
+        let advanced = match (&mut self.state, &mut self.spill) {
+            (State::InMemory { places, position }, _) => {
+                *position = places.len().min(*position + 1);
+                Ok(())
+            }
+            (State::Merging(merge), Some(spill)) => merge.advance(&mut spill.file, &self.order),
+            _ => Ok(()),
+        };
+        self.keep_failure(advanced)?;
+        Ok(self.record().is_some())
+    }
+
+    /// The record it stands on, or `None` before `sort`, behind the last one, and after a failure.
+    pub fn record(&self) -> Option<&[u8]> {
+        match &self.state {
+            State::InMemory { places, position } => places.get(*position).map(|place| self.records[*place].as_slice()),
+            State::Merging(merge) => merge.record(),
+            State::Filling | State::Failed(_) => None,
+        }
+    }
+
+    /// Forgets every record and a failure, and gives the temporary file back.
+    pub fn clear(&mut self) {
+        self.records.clear();
+        self.memory_used = 0;
+        self.spill = None;
+        self.state = State::Filling;
+    }
+
+    fn refuse_after_failure(&self) -> Result<(), SorterError> {
+        match self.state {
+            State::Failed(error) => Err(error),
+            State::Filling | State::InMemory { .. } | State::Merging(_) => Ok(()),
+        }
+    }
+
+    /// Passes `result` on. An error in it ends the sorter until `clear`, since the records are no longer all there.
+    fn keep_failure(&mut self, result: Result<(), SorterError>) -> Result<(), SorterError> {
+        if let Err(error) = result {
+            self.clear();
+            self.state = State::Failed(error);
+        }
+        result
+    }
+
+    /// Goes to the first record in memory or, once a spill was needed, of the runs.
+    fn start(&mut self) -> Result<(), SorterError> {
+        if let State::InMemory { position, .. } = &mut self.state {
+            *position = 0;
+            return Ok(());
+        }
+        if self.spill.is_none() {
+            self.state = State::InMemory { places: sorted_places(&self.records, &self.order), position: 0 };
+            return Ok(());
+        }
+        if !self.records.is_empty() {
+            self.spill_records()?;
+        }
+        // The buffers of the merge take the place of the records.
+        self.records = Vec::new();
+        let buffer_size = self.buffer_size();
+        if let Some(spill) = &mut self.spill {
+            spill.reduce_runs(&self.order, buffer_size)?;
+            self.state = State::Merging(Merge::open(&mut spill.file, &spill.runs, &self.order, buffer_size)?);
+        }
+        Ok(())
+    }
+
+    /// Writes the records in memory as one sorted run behind the others, as `vdbeSorterListToPMA`.
+    fn spill_records(&mut self) -> Result<(), SorterError> {
+        let buffer_size = self.buffer_size();
+        let spill = match &mut self.spill {
+            Some(spill) => spill,
+            None => self.spill.insert(Spill { file: self.vfs.open_temporary()?, runs: Vec::new() }),
+        };
+        let mut writer = RunWriter::new(spill.end(), buffer_size);
+        for place in sorted_places(&self.records, &self.order) {
+            writer.append(&mut spill.file, &self.records[place])?;
+        }
+        let run = writer.finish(&mut spill.file)?;
+        spill.runs.push(run);
+        self.records.clear();
+        self.memory_used = 0;
+        Ok(())
+    }
+
+    fn buffer_size(&self) -> usize {
+        (self.settings.memory_limit / BUFFER_COUNT).max(LEAST_BUFFER_SIZE)
+    }
+}
+
+/// Reads all of `record`, so that a damaged one is found here and no comparison meets one. Records from a caller and
+/// from the temporary file go through it alike.
+fn check_record(order: &KeyOrder, record: &[u8]) -> Result<(), RecordError> {
+    let mut value_count = 0;
+    for value in RecordReader::new(record) {
+        value?;
+        value_count += 1;
+    }
+    if value_count < order.column_count() { Err(RecordError::MissingValue) } else { Ok(()) }
+}
+
+/// Puts the values of the key of `record`, which `check_record` took, in place of those in `key`.
+fn read_key<'a>(order: &KeyOrder, record: &'a [u8], key: &mut Vec<ValueRef<'a>>) {
+    key.clear();
+    key.extend(RecordReader::new(record).take(order.column_count()).flatten());
+}
+
+/// How `record`, which `check_record` took, orders against a key of `read_key`.
+fn compare_with_key(order: &KeyOrder, record: &[u8], key: &[ValueRef<'_>]) -> Ordering {
+    let probe = KeyProbe { values: key, on_prefix: Ordering::Equal };
+    order.compare_record(record, &probe).expect("check_record read every value of the record")
+}
+
+/// The places of `records` in the order of their keys, equal ones in the order they stand in.
+fn sorted_places(records: &[Vec<u8>], order: &KeyOrder) -> Vec<usize> {
+    let mut places: Vec<usize> = (0..records.len()).collect();
+    // One buffer for all comparisons, since an allocation for each would cost more than the comparison.
+    let mut key = Vec::with_capacity(order.column_count());
+    places.sort_by(|left, right| {
+        read_key(order, &records[*right], &mut key);
+        compare_with_key(order, &records[*left], &key)
+    });
+    places
+}
+
+/// Where a run lies in the temporary file. It is the records in order, each as a varint of its length and its bytes.
+#[derive(Clone, Copy)]
+struct Run {
+    start: u64,
+    end: u64,
+}
+
+/// The temporary file with its runs, which lie one behind the other from the oldest to the newest.
+struct Spill {
+    file: OpenFile,
+    runs: Vec<Run>,
+}
+
+impl Spill {
+    /// The end of the last run.
+    fn end(&self) -> u64 {
+        self.runs.last().map_or(0, |run| run.end)
+    }
+
+    /// Merges neighbours, in as many passes as it takes, until one merge can read all runs.
+    fn reduce_runs(&mut self, order: &KeyOrder, buffer_size: usize) -> Result<(), SorterError> {
+        while self.runs.len() > MAX_MERGE_COUNT {
+            let start = self.runs.first().map_or(0, |run| run.start);
+            // A pass writes no more bytes than it reads, so where the space of the passes before holds them all, it
+            // takes that, and the file stays below about twice the size of its records.
+            let mut end = if start >= self.end() - start { 0 } else { self.end() };
+            let mut merged_runs = Vec::with_capacity(self.runs.len().div_ceil(MAX_MERGE_COUNT));
+            for runs in self.runs.chunks(MAX_MERGE_COUNT) {
+                let mut merge = Merge::open(&mut self.file, runs, order, buffer_size)?;
+                let mut writer = RunWriter::new(end, buffer_size);
+                while let Some(record) = merge.record() {
+                    writer.append(&mut self.file, record)?;
+                    merge.advance(&mut self.file, order)?;
+                }
+                let run = writer.finish(&mut self.file)?;
+                end = run.end;
+                merged_runs.push(run);
+            }
+            self.runs = merged_runs;
+        }
+        Ok(())
+    }
+}
+
+/// Writes one run through a buffer.
+struct RunWriter {
+    start: u64,
+    /// Where the buffer goes in the file.
+    position: u64,
+    buffer: Vec<u8>,
+    buffer_size: usize,
+}
+
+impl RunWriter {
+    fn new(start: u64, buffer_size: usize) -> RunWriter {
+        RunWriter { start, position: start, buffer: Vec::new(), buffer_size }
+    }
+
+    fn append(&mut self, file: &mut OpenFile, record: &[u8]) -> Result<(), VfsError> {
+        Varint::append(record.len() as u64, &mut self.buffer);
+        if self.buffer.len().saturating_add(record.len()) <= self.buffer_size {
+            self.buffer.extend_from_slice(record);
+            return Ok(());
+        }
+        self.flush(file)?;
+        if record.len() < self.buffer_size {
+            self.buffer.extend_from_slice(record);
+            return Ok(());
+        }
+        // A long record goes to the file from where it is, so that no second copy of it takes memory.
+        file.write_at(record, self.position)?;
+        self.position += record.len() as u64;
+        Ok(())
+    }
+
+    fn flush(&mut self, file: &mut OpenFile) -> Result<(), VfsError> {
+        file.write_at(&self.buffer, self.position)?;
+        self.position += self.buffer.len() as u64;
+        self.buffer.clear();
+        Ok(())
+    }
+
+    fn finish(mut self, file: &mut OpenFile) -> Result<Run, VfsError> {
+        self.flush(file)?;
+        Ok(Run { start: self.start, end: self.position })
+    }
+}
+
+/// Reads the records of one run through a buffer. Nothing it reads is trusted.
+struct RunReader {
+    /// Where the bytes behind the buffer lie in the file.
+    position: u64,
+    end: u64,
+    buffer: Vec<u8>,
+    buffer_size: usize,
+    /// Where the record it stands on lies in the buffer. What is before it is used up.
+    record: Range<usize>,
+}
+
+impl RunReader {
+    /// A reader before the first record of `run`.
+    fn new(run: Run, buffer_size: usize) -> RunReader {
+        RunReader { position: run.start, end: run.end, buffer: Vec::new(), buffer_size, record: 0..0 }
+    }
+
+    fn record(&self) -> &[u8] {
+        &self.buffer[self.record.clone()]
+    }
+
+    /// Goes to the next record and answers whether there is one.
+    fn advance(&mut self, file: &mut OpenFile, order: &KeyOrder) -> Result<bool, SorterError> {
+        self.record = self.record.end..self.record.end;
+        self.fill(file, Varint::length_of(u64::MAX))?;
+        let unread = &self.buffer[self.record.end..];
+        if unread.is_empty() {
+            return Ok(false);
+        }
+        let length = Varint::read(unread).ok_or(SorterError::DamagedRun)?;
+        // The run bounds the length before anything is allocated by it.
+        let bytes_behind = (unread.len() - length.length) as u64 + (self.end - self.position);
+        if length.value > bytes_behind {
+            return Err(SorterError::DamagedRun);
+        }
+        let record_length = length.value as usize;
+        self.fill(file, length.length + record_length)?;
+        let start = self.record.end + length.length;
+        self.record = start..start + record_length;
+        check_record(order, self.record()).map_err(|_| SorterError::DamagedRun)?;
+        Ok(true)
+    }
+
+    /// Reads on until `count` bytes behind the used ones are in the buffer, or all that the run has left.
+    fn fill(&mut self, file: &mut OpenFile, count: usize) -> Result<(), SorterError> {
+        let unread_length = self.buffer.len() - self.record.end;
+        if unread_length >= count || self.position == self.end {
+            return Ok(());
+        }
+        self.buffer.copy_within(self.record.end.., 0);
+        self.buffer.truncate(unread_length);
+        self.record = 0..0;
+        let wanted = count.max(self.buffer_size) - unread_length;
+        let read_length = (self.end - self.position).min(wanted as u64) as usize;
+        // A buffer that grew for a long record gives that memory back.
+        self.buffer.shrink_to(self.buffer_size);
+        self.buffer.reserve_exact(read_length);
+        self.buffer.resize(unread_length + read_length, 0);
+        if file.read_at(&mut self.buffer[unread_length..], self.position)? != read_length {
+            return Err(SorterError::DamagedRun);
+        }
+        self.position += read_length as u64;
+        Ok(())
+    }
+}
+
+/// Merges up to `MAX_MERGE_COUNT` runs, as `MergeEngine` in `vdbesort.c`.
+struct Merge {
+    /// One for each run, the oldest first.
+    readers: Vec<RunReader>,
+    /// The places of the readers that have a record, in the order of these records. A tie goes to the older run, so
+    /// that the merge is stable.
+    queue: Vec<usize>,
+}
+
+impl Merge {
+    /// A merge at the first record of `runs`.
+    fn open(
+        file: &mut OpenFile,
+        runs: &[Run],
+        order: &KeyOrder,
+        buffer_size: usize,
+    ) -> Result<Merge, SorterError> {
+        let mut merge = Merge { readers: Vec::with_capacity(runs.len()), queue: Vec::with_capacity(runs.len()) };
+        for (place, run) in runs.iter().enumerate() {
+            let mut reader = RunReader::new(*run, buffer_size);
+            let has_record = reader.advance(file, order)?;
+            merge.readers.push(reader);
+            if has_record {
+                merge.enqueue(place, order);
+            }
+        }
+        Ok(merge)
+    }
+
+    fn record(&self) -> Option<&[u8]> {
+        self.queue.first().map(|place| self.readers[*place].record())
+    }
+
+    /// Goes to the next record, or behind the last one.
+    fn advance(&mut self, file: &mut OpenFile, order: &KeyOrder) -> Result<(), SorterError> {
+        if self.queue.is_empty() {
+            return Ok(());
+        }
+        let place = self.queue.remove(0);
+        if self.readers[place].advance(file, order)? {
+            self.enqueue(place, order);
+        }
+        Ok(())
+    }
+
+    /// Puts the reader at `place` where its record belongs in the queue. A search by halves takes as few comparisons as
+    /// the tree of `vdbesort.c`.
+    fn enqueue(&mut self, place: usize, order: &KeyOrder) {
+        let mut key = Vec::with_capacity(order.column_count());
+        read_key(order, self.readers[place].record(), &mut key);
+        let index = self.queue.partition_point(|other| {
+            compare_with_key(order, self.readers[*other].record(), &key).then(other.cmp(&place)).is_lt()
+        });
+        self.queue.insert(index, place);
+    }
+}
