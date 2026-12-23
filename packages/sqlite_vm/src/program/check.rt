@@ -1,0 +1,427 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::core::database::DatabaseId;
+use crate::program::declaration::{
+    AccumulatorDeclaration, AccumulatorFunction, CursorDeclaration, CursorSource, DatabaseUse, IndexSource,
+    KeyOrderDeclaration, Root, TableSource,
+};
+use crate::program::handle::{
+    AccumulatorId, Cursor, KeyOrderId, Place, Register, RegisterRange, RoutineId, TreeCursor,
+};
+use crate::program::instruction::Instruction;
+use crate::program::operands::{describe, Key, Operand};
+use crate::program::Routine;
+
+/// SQLite numbers registers by an `int` and stops at its memory. This is far above what a statement within its other
+/// limits needs: the most terms of a compound `SELECT`, 500, with the most columns, 2000, take a million.
+const MAX_REGISTER_COUNT: usize = 16_777_216;
+
+/// What `nAllField` of `KeyInfo` in `sqliteInt.h` holds. A table has at most half as many columns, and an index of one
+/// without rowid at most twice those.
+const MAX_COLUMN_COUNT: usize = 65_535;
+
+/// `SQLITE_MAX_VARIABLE_NUMBER` in `sqliteLimit.h`.
+const MAX_PARAMETER_COUNT: usize = 32_766;
+
+/// What is wrong with a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BuildFault {
+    /// It has no routine.
+    NoMain,
+    /// A routine was named and never written.
+    NotDefined,
+    /// A routine was written twice.
+    DefinedTwice,
+    /// Another program named the routine, or gave out the builder it was written with.
+    ForeignRoutine,
+    /// The main routine takes arguments, which nobody gives it.
+    MainWithArguments,
+    /// A routine invokes the main one, which the statement alone runs.
+    MainInvoked,
+    /// A database is named twice.
+    DatabaseTwice(DatabaseId),
+    /// The statement has more than 32766 parameters.
+    TooManyParameters,
+    /// The routine has more than 16777216 registers.
+    TooManyRegisters,
+    /// The records of a cursor have more than 65535 columns.
+    TooManyColumns,
+    /// Another builder gave out an operand: one of another routine or program, or another one of the same routine.
+    ForeignHandle {
+        /// The field of the instruction that names it. It is `label` for one that was placed, and `source` or `root`
+        /// for what a cursor stands on.
+        operand: &'static str,
+    },
+    /// A label stands in front of no instruction: it is placed nowhere or behind the last one.
+    NoPlace,
+    /// A label is placed twice.
+    PlacedTwice,
+    /// The cursor reads fewer columns.
+    NoColumn,
+    /// The program has fewer parameters.
+    NoParameter,
+    /// Two operands that go together have different lengths.
+    Lengths,
+    /// A key has more values than its order has columns, or its order more columns than the records have.
+    KeyLength,
+    /// The program does not name the database.
+    UnknownDatabase(DatabaseId),
+    /// The program only reads the database.
+    NotWritten(DatabaseId),
+    /// The function of the accumulator takes no row out again.
+    NoInverse,
+    /// The routine takes another number of arguments.
+    ArgumentCount,
+    /// A routine other than the main one gives a row.
+    RowOfRoutine,
+    /// The routine runs past its last instruction.
+    NoEnd,
+}
+
+/// Why a program cannot be built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BuildError {
+    /// The routine that shows it, or `None` for the program as a whole.
+    pub routine: Option<RoutineId>,
+    /// The address of the instruction that shows it, or `None` for the routine as a whole.
+    pub instruction: Option<usize>,
+    /// What is wrong.
+    pub fault: BuildFault,
+}
+
+impl fmt::Display for BuildFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BuildFault::NoMain => f.write_str("the program has no routine"),
+            BuildFault::NotDefined => f.write_str("the routine was named and never defined"),
+            BuildFault::DefinedTwice => f.write_str("the routine was defined twice"),
+            BuildFault::ForeignRoutine => f.write_str("the routine or its builder is of another program"),
+            BuildFault::MainWithArguments => f.write_str("the main routine takes arguments"),
+            BuildFault::MainInvoked => f.write_str("a routine invokes the main one"),
+            BuildFault::DatabaseTwice(database) => {
+                write!(f, "the program names database {} twice", database.number())
+            }
+            BuildFault::TooManyParameters => {
+                write!(f, "the statement has more than {} parameters", MAX_PARAMETER_COUNT)
+            }
+            BuildFault::TooManyRegisters => write!(f, "the routine has more than {} registers", MAX_REGISTER_COUNT),
+            BuildFault::TooManyColumns => write!(f, "a cursor has more than {} columns", MAX_COLUMN_COUNT),
+            BuildFault::ForeignHandle { operand } => {
+                write!(f, "the operand `{}` was given out by another builder", operand)
+            }
+            BuildFault::NoPlace => f.write_str("a label stands in front of no instruction"),
+            BuildFault::PlacedTwice => f.write_str("a label is placed twice"),
+            BuildFault::NoColumn => f.write_str("the column is past the columns of the cursor"),
+            BuildFault::NoParameter => f.write_str("the parameter is past the parameters of the statement"),
+            BuildFault::Lengths => f.write_str("two operands that go together have different lengths"),
+            BuildFault::KeyLength => {
+                f.write_str("a key has more values than its order has columns, or the order more than the records")
+            }
+            BuildFault::UnknownDatabase(database) => {
+                write!(f, "the program does not name database {}", database.number())
+            }
+            BuildFault::NotWritten(database) => {
+                write!(f, "the program names database {} only for reading", database.number())
+            }
+            BuildFault::NoInverse => f.write_str("the function of the accumulator is none for windows"),
+            BuildFault::ArgumentCount => f.write_str("the routine takes another number of arguments"),
+            BuildFault::RowOfRoutine => f.write_str("only the main routine gives rows"),
+            BuildFault::NoEnd => f.write_str("the routine runs past its last instruction"),
+        }
+    }
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(RoutineId(routine)) = self.routine {
+            write!(f, "routine {}", routine)?;
+            if let Some(address) = self.instruction {
+                write!(f, ", instruction {}", address)?;
+            }
+            f.write_str(": ")?;
+        }
+        write!(f, "{}", self.fault)
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// A label that a `RoutineBuilder` could not place.
+#[derive(Clone, Copy)]
+pub(crate) struct Misplacement {
+    /// The address of the instruction it was to stand in front of.
+    pub(crate) address: usize,
+    pub(crate) fault: BuildFault,
+}
+
+/// What the check of a routine has to know of the program around it.
+pub(crate) struct ProgramFacts<'a> {
+    pub(crate) databases: &'a [DatabaseUse],
+    pub(crate) parameter_count: usize,
+    /// How many arguments each routine takes.
+    pub(crate) argument_counts: &'a [usize],
+    /// All registers of the main routine, or `None` if it was not written.
+    pub(crate) main_registers: Option<RegisterRange>,
+}
+
+impl ProgramFacts<'_> {
+    /// The faults of the program as a whole.
+    pub(crate) fn check(&self) -> Result<(), BuildFault> {
+        require(!self.argument_counts.is_empty(), BuildFault::NoMain)?;
+        let mut named = Vec::new();
+        for DatabaseUse { database, .. } in self.databases {
+            require(!named.contains(database), BuildFault::DatabaseTwice(*database))?;
+            named.push(*database);
+        }
+        require(self.parameter_count <= MAX_PARAMETER_COUNT, BuildFault::TooManyParameters)
+    }
+
+    /// What it does with `database`.
+    fn use_of(&self, database: DatabaseId) -> Result<&DatabaseUse, BuildFault> {
+        self.databases.iter().find(|named| named.database == database).ok_or(BuildFault::UnknownDatabase(database))
+    }
+
+    fn check_changed(&self, database: DatabaseId) -> Result<(), BuildFault> {
+        require(self.use_of(database)?.is_writing(), BuildFault::NotWritten(database))
+    }
+}
+
+/// Checks `routine`, whose number is `id`, so that the machine can index by each of its handles. The fault is that of
+/// the lowest address, before what no instruction names.
+pub(crate) fn check_routine(
+    program: &ProgramFacts<'_>,
+    id: RoutineId,
+    routine: &Routine,
+    misplacement: Option<Misplacement>,
+) -> Result<(), BuildError> {
+    let error = |instruction: Option<usize>, fault: BuildFault| BuildError { routine: Some(id), instruction, fault };
+    let check = RoutineCheck { program, id, routine };
+    let end = routine.instructions.len();
+
+    require(id != RoutineId::MAIN || routine.argument_count == 0, BuildFault::MainWithArguments)
+        .and_then(|()| require(routine.register_count <= MAX_REGISTER_COUNT, BuildFault::TooManyRegisters))
+        .map_err(|fault| error(None, fault))?;
+
+    for (address, instruction) in routine.instructions.iter().enumerate() {
+        if let Some(misplacement) = misplacement.filter(|misplacement| misplacement.address == address) {
+            return Err(error(Some(address), misplacement.fault));
+        }
+        check.check_instruction(instruction).map_err(|fault| error(Some(address), fault))?;
+    }
+    if !routine.instructions.last().is_some_and(can_be_last) {
+        return Err(error(end.checked_sub(1), BuildFault::NoEnd));
+    }
+
+    misplacement
+        .map_or(Ok(()), |misplacement| Err(misplacement.fault))
+        .and_then(|()| require(routine.labels.iter().all(|address| *address < end), BuildFault::NoPlace))
+        .and_then(|()| routine.cursors.iter().try_for_each(|cursor| check.check_declaration(cursor)))
+        .map_err(|fault| error(None, fault))
+}
+
+/// Whether a routine can end with `instruction`, as with one that always jumps or ends something. A `Return` cannot be
+/// last, since it goes on without a `Gosub`, nor a `Yield`, which goes on with the next `Resume`.
+fn can_be_last(instruction: &Instruction) -> bool {
+    matches!(
+        instruction,
+        Instruction::Jump { .. }
+            | Instruction::EndCoroutine { .. }
+            | Instruction::Ignore
+            | Instruction::Fail { .. }
+            | Instruction::Halt
+    )
+}
+
+fn require(holds: bool, fault: BuildFault) -> Result<(), BuildFault> {
+    if holds {
+        Ok(())
+    } else {
+        Err(fault)
+    }
+}
+
+struct RoutineCheck<'a> {
+    program: &'a ProgramFacts<'a>,
+    id: RoutineId,
+    routine: &'a Routine,
+}
+
+impl RoutineCheck<'_> {
+    fn check_instruction(&self, instruction: &Instruction) -> Result<(), BuildFault> {
+        for (field, operand) in describe(instruction).operands {
+            self.check_operand(field, &operand)?;
+        }
+        let gives_row = matches!(instruction, Instruction::EmitRow { .. });
+        require(!gives_row || self.id == RoutineId::MAIN,BuildFault::RowOfRoutine)
+    }
+
+    fn check_operand(&self, field: &'static str, operand: &Operand<'_>) -> Result<(), BuildFault> {
+        let require_own = |is_own: bool| require(is_own, BuildFault::ForeignHandle { operand: field });
+        let routine = self.routine;
+        match operand {
+            Operand::Register(register) => require_own(self.has_registers((*register).into())),
+            Operand::MainRegister(Register(place)) => {
+                require_own(self.program.main_registers.is_some_and(|RegisterRange { start, length }| {
+                    place.writer == start.writer && place.index < length
+                }))
+            }
+            Operand::Registers(registers) => require_own(self.has_registers(*registers)),
+            Operand::EqualRegisters { registers, length } => {
+                require_own(self.has_registers(*registers))?;
+                require(registers.len() == *length, BuildFault::Lengths)
+            }
+            Operand::Arguments { registers, routine } => {
+                require_own(self.has_registers(*registers))?;
+                let count = self.program.argument_counts.get(routine.0);
+                require(count == Some(&registers.len()), BuildFault::ArgumentCount)
+            }
+            Operand::KeyValues { registers, key } => {
+                require_own(self.has_registers(*registers))?;
+                let column_count = match key {
+                    Key::Order(order) => self.key_order_of(*order, field)?.key.len(),
+                    Key::Of(cursor) => self.key_length(self.declaration_of(*cursor, field)?),
+                };
+                require(registers.len() <= column_count, BuildFault::KeyLength)
+            }
+            Operand::Label(label) => {
+                require_own(self.owns(label.0, routine.labels.len()))?;
+                require(routine.labels[label.0.index] < routine.instructions.len(), BuildFault::NoPlace)
+            }
+            Operand::Routine(invoked) => {
+                require_own(invoked.0 < self.program.argument_counts.len())?;
+                require(*invoked != RoutineId::MAIN, BuildFault::MainInvoked)
+            }
+            Operand::Coroutine(coroutine) => require_own(self.owns(coroutine.0, routine.coroutines)),
+            Operand::Subroutine(subroutine) => require_own(self.owns(subroutine.0, routine.subroutines)),
+            Operand::Cursor(cursor) => self.check_declaration(self.declaration_of(*cursor, field)?),
+            Operand::ChangedCursor(cursor) => {
+                let declaration = self.declaration_of((*cursor).into(), field)?;
+                self.check_declaration(declaration)?;
+                match &declaration.source {
+                    CursorSource::Table(TableSource::Stored { database, .. })
+                    | CursorSource::Index(IndexSource::Stored { database, .. }) => {
+                        self.program.check_changed(*database)
+                    }
+                    CursorSource::Table(TableSource::Ephemeral(_))
+                    | CursorSource::Index(IndexSource::Ephemeral(_))
+                    | CursorSource::Sorter { .. } => Ok(()),
+                }
+            }
+            Operand::Column { column, cursor } => {
+                require(*column < self.declaration_of(*cursor, field)?.column_count, BuildFault::NoColumn)
+            }
+            Operand::RowSet(row_set) => require_own(self.owns(row_set.0, routine.row_sets)),
+            Operand::Accumulator(accumulator) => self.accumulator_of(*accumulator, field).map(|_| ()),
+            Operand::WindowAccumulator(accumulator) => {
+                let declaration = self.accumulator_of(*accumulator, field)?;
+                require(matches!(declaration.function, AccumulatorFunction::Window(_)), BuildFault::NoInverse)
+            }
+            Operand::ScalarCall(call) => require_own(self.owns(call.0, routine.scalar_calls.len())),
+            Operand::Database(database) => self.program.use_of(*database).map(|_| ()),
+            Operand::ChangedDatabase(database) => self.program.check_changed(*database),
+            Operand::Root(root) => self.check_root(*root, field),
+            Operand::Parameter(parameter) => {
+                require(*parameter < self.program.parameter_count, BuildFault::NoParameter)
+            }
+            Operand::Affinities { affinities, length } => require(affinities.len() == *length, BuildFault::Lengths),
+            Operand::StrictColumns { columns, length } => require(columns.len() == *length, BuildFault::Lengths),
+            Operand::KeyOrder { order, length } => {
+                require(self.key_order_of(*order, field)?.key.len() == *length, BuildFault::Lengths)
+            }
+            Operand::ValueOrder(order) => require_own(self.owns(order.0, routine.value_orders.len())),
+            Operand::Types(_)
+            | Operand::Pages(_)
+            | Operand::Constant(_)
+            | Operand::Text(_)
+            | Operand::Variant(_)
+            | Operand::Plain(_) => Ok(()),
+        }
+    }
+
+    /// Whether `place` is one of the `count` things of a kind this routine has.
+    fn owns(&self, place: Place, count: usize) -> bool {
+        place.writer == self.routine.writer && place.index < count
+    }
+
+    /// Also an empty range has to begin within the registers or at their end, so that it can be sliced.
+    fn has_registers(&self, registers: RegisterRange) -> bool {
+        let RegisterRange { start, length } = registers;
+        let count = self.routine.register_count;
+        start.writer == self.routine.writer && start.index <= count && length <= count - start.index
+    }
+
+    /// What `cursor` was declared as. A handle of another program can have the place of a cursor of another kind.
+    fn declaration_of(&self, cursor: Cursor, field: &'static str) -> Result<&CursorDeclaration, BuildFault> {
+        let foreign = BuildFault::ForeignHandle { operand: field };
+        let place = cursor.place();
+        require(self.owns(place, self.routine.cursors.len()), foreign)?;
+        let declaration = &self.routine.cursors[place.index];
+        let is_same_kind = match cursor {
+            Cursor::Tree(TreeCursor::Table(_)) => matches!(declaration.source, CursorSource::Table(_)),
+            Cursor::Tree(TreeCursor::Index(_)) => matches!(declaration.source, CursorSource::Index(_)),
+            Cursor::Sorter(_) => matches!(declaration.source, CursorSource::Sorter { .. }),
+        };
+        require(is_same_kind, foreign)?;
+        Ok(declaration)
+    }
+
+    fn accumulator_of(
+        &self,
+        accumulator: AccumulatorId,
+        field: &'static str,
+    ) -> Result<&AccumulatorDeclaration, BuildFault> {
+        let accumulators = &self.routine.accumulators;
+        require(self.owns(accumulator.0, accumulators.len()), BuildFault::ForeignHandle { operand: field })?;
+        Ok(&accumulators[accumulator.0.index])
+    }
+
+    fn key_order_of(&self, order: KeyOrderId, field: &'static str) -> Result<&KeyOrderDeclaration, BuildFault> {
+        let key_orders = &self.routine.key_orders;
+        require(self.owns(order.0, key_orders.len()), BuildFault::ForeignHandle { operand: field })?;
+        Ok(&key_orders[order.0.index])
+    }
+
+    fn check_root(&self, root: Root, field: &'static str) -> Result<(), BuildFault> {
+        match root {
+            Root::Page(_) => Ok(()),
+            Root::In(register) => {
+                require(self.has_registers(register.into()), BuildFault::ForeignHandle { operand: field })
+            }
+        }
+    }
+
+    /// Checks what a cursor stands on.
+    fn check_declaration(&self, declaration: &CursorDeclaration) -> Result<(), BuildFault> {
+        require(declaration.column_count <= MAX_COLUMN_COUNT, BuildFault::TooManyColumns)?;
+        let foreign = BuildFault::ForeignHandle { operand: "source" };
+        match &declaration.source {
+            CursorSource::Table(TableSource::Stored { database, root })
+            | CursorSource::Index(IndexSource::Stored { database, root, .. }) => {
+                self.program.use_of(*database)?;
+                self.check_root(*root, "root")?;
+            }
+            CursorSource::Table(TableSource::Ephemeral(table)) => {
+                require(self.owns(table.0, self.routine.ephemeral_tables), foreign)?;
+            }
+            CursorSource::Index(IndexSource::Ephemeral(index)) => {
+                require(self.owns(index.0, self.routine.ephemeral_indexes.len()), foreign)?;
+            }
+            CursorSource::Sorter { .. } => {}
+        }
+        require(self.key_length(declaration) <= declaration.column_count, BuildFault::KeyLength)
+    }
+
+    /// How many columns the key of a cursor has, 0 for a table.
+    fn key_length(&self, declaration: &CursorDeclaration) -> usize {
+        match &declaration.source {
+            CursorSource::Table(_) => 0,
+            CursorSource::Index(IndexSource::Stored { key, .. }) | CursorSource::Sorter { key } => key.len(),
+            CursorSource::Index(IndexSource::Ephemeral(index)) => {
+                self.routine.ephemeral_indexes.get(index.0.index).map_or(0, Vec::len)
+            }
+        }
+    }
+}
