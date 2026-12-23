@@ -8,7 +8,7 @@ export const openSchemaSession = async (bench) =>
   const sqlite = bench.startSqlite();
   await expectAnswer(sqlite, '.mode list\n.explain off', '');
 
-  return { restartSteps: bench.restartSteps, sqlite: sqlite, schema: bench.startSchema() };
+  return { restartSteps: bench.restartSteps, sqlite: sqlite, schema: bench.startTestProgram('schema') };
 };
 
 // The statements of tests/src/sqlite_schema/corpus, those over one schema together: { creations, statements }.

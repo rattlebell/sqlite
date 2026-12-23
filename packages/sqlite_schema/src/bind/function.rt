@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_functions::{FunctionDefinition, Implementation, InlineFunction, LookupError, Stability};
 use rattlebell__sqlite_syntax::{
     tokens, BinaryOperator, Expression, ExpressionKind, FunctionCall, Like, LikeOperator, Literal, Name, NumberForm,
     OrderingTerm, Over, ParseErrorKind, Span, Text, TokenKind,
@@ -13,16 +14,15 @@ use rattlebell__sqlite_syntax::{
 use rattlebell__sqlite_vm::{AccumulatorFunction, DatabaseId};
 
 use crate::bind::access::Permission;
-use crate::bind::column::coalesce;
 use crate::bind::expression::{clock_function, first_explicit_collation, without_affinity, Bound};
 use crate::bind::literal::number_value;
 use crate::binder::{Binder, Place};
 use crate::bound::expression::{
-    BoundAggregate, BoundCall, BoundCollation, BoundExpression, BoundExpressionKind, BoundWindow, BoundWindowCall,
-    SortOrder, SortTerm,
+    BoundAggregate, BoundCall, BoundCollation, BoundExpression, BoundExpressionKind, BoundFunction, BoundWindow,
+    BoundWindowCall, SortOrder, SortTerm,
 };
 use crate::definition::names::known_text;
-use crate::environment::{FunctionDefinition, FunctionKind, FunctionMatch, InlineFunction, Stability};
+use crate::environment::Functions;
 use crate::error::name::{FunctionClass, NameFault, ProhibitedPart};
 use crate::error::{SchemaError, SchemaErrorKind};
 use crate::protection::is_safe_in_schema;
@@ -47,7 +47,7 @@ enum CallName<'a> {
 
 /// What a call reaches.
 enum Callee {
-    Function(Arc<FunctionDefinition>),
+    Function(BoundFunction),
     /// Nothing, which is no fault yet.
     Missing,
     /// A function the authorizer makes NULL.
@@ -71,7 +71,7 @@ struct AggregateOperands {
 
 impl<'a> WrittenCall<'a> {
     /// The call an expression is, if it is one.
-    fn of_expression(expression: &'a Expression) -> Option<WrittenCall<'a>> {
+    pub(crate) fn of_expression(expression: &'a Expression) -> Option<WrittenCall<'a>> {
         match &expression.kind {
             ExpressionKind::Function(call) => Some(WrittenCall::of_function(call)),
             ExpressionKind::Like(like) => Some(WrittenCall::of_like(like)),
@@ -130,16 +130,17 @@ impl<'a> WrittenCall<'a> {
         WrittenCall { name, arguments, is_distinct: false, order_by: &[], filter: None, over: None }
     }
 
-    pub(crate) fn arguments(&self) -> &[&'a Expression] {
-        &self.arguments
-    }
-
-    /// The name the function is looked for by.
-    pub(crate) fn function_name(&self) -> Text {
-        match &self.name {
-            CallName::Written(name) => name.text().clone(),
-            CallName::Operator { function, .. } => known_text(function),
-        }
+    /// The function it calls, among those of a connection.
+    pub(crate) fn find_function<'f>(
+        &self,
+        functions: &'f dyn Functions,
+    ) -> Result<&'f FunctionDefinition, LookupError> {
+        let name = match &self.name {
+            // No function has a name that is no UTF-8.
+            CallName::Written(name) => str::from_utf8(name.text().as_bytes()).map_err(|_| LookupError::Unknown)?,
+            CallName::Operator { function, .. } => function,
+        };
+        functions.find(name, self.arguments.len())
     }
 
     /// The name as the messages show it, with its place. An operator keeps the case it is written in.
@@ -195,12 +196,8 @@ impl<'a> Binder<'a> {
     /// The call of a function.
     pub(crate) fn bind_call(&mut self, call: &WrittenCall<'a>) -> Bound {
         let bound = match self.find_callee(call) {
-            Ok(Callee::Function(function))
-                if matches!(function.kind, FunctionKind::Aggregate(_) | FunctionKind::WindowOnly(_)) =>
-            {
-                self.bind_aggregate(call, function)
-            }
-            Ok(Callee::Function(function)) => self.bind_call_of_row(call, function),
+            Ok(Callee::Function(function)) if takes_one_row(&function) => self.bind_call_of_row(call, function),
+            Ok(Callee::Function(function)) => self.bind_aggregate(call, function),
             Ok(Callee::Missing) => self.bind_missing_call(call),
             Ok(Callee::Ignored) => Ok(without_affinity(BoundExpressionKind::Literal(Value::Null), None)),
             Err(CallFault { error, looks_into_arguments: true }) => {
@@ -225,7 +222,7 @@ impl<'a> Binder<'a> {
     }
 
     /// The call of a function that takes the arguments of one row.
-    fn bind_call_of_row(&mut self, call: &WrittenCall<'a>, function: Arc<FunctionDefinition>) -> Bound {
+    fn bind_call_of_row(&mut self, call: &WrittenCall<'a>, function: BoundFunction) -> Bound {
         let arguments = self.bind_values(&call.arguments)?;
         Ok(self.build_call(call, function, arguments))
     }
@@ -233,7 +230,7 @@ impl<'a> Binder<'a> {
     fn build_call(
         &mut self,
         call: &WrittenCall<'a>,
-        function: Arc<FunctionDefinition>,
+        function: BoundFunction,
         arguments: Vec<BoundExpression>,
     ) -> Box<BoundExpression> {
         let own_collation = first_explicit_collation(arguments.iter().zip(call.arguments.iter().copied()));
@@ -245,8 +242,8 @@ impl<'a> Binder<'a> {
     /// The call of a function that is not there, whose arguments still have to mean something.
     fn bind_missing_call(&mut self, call: &WrittenCall<'a>) -> Bound {
         if self.is_renaming() {
-            // The names in its window count too, for whichever function it is.
-            self.bind_aggregate_operands(call, &coalesce())?;
+            // The names in its window count too.
+            self.bind_aggregate_operands(call, None)?;
         } else {
             self.bind_values(&call.arguments)?;
         }
@@ -261,14 +258,11 @@ impl<'a> Binder<'a> {
         if place == Place::DefaultValue {
             return Ok(self.find_callee_of_default(call));
         }
-        let found = self.environment.functions.find(&call.function_name(), call.arguments.len());
-        let has_other_arguments = matches!(found, FunctionMatch::OtherArguments);
-        let mut function = match found {
-            FunctionMatch::Found(function) => Some(function),
-            FunctionMatch::Missing | FunctionMatch::OtherArguments => None,
-        };
+        let found = call.find_function(self.environment.functions);
+        let has_other_arguments = found.err() == Some(LookupError::WrongArgumentCount);
+        let function = found.ok();
         let mut fault = None;
-        if let Some(found) = &function {
+        if let Some(found) = function {
             if has_bad_likelihood(found, call) {
                 fault = Some(self.call_fault(call, |function| NameFault::Likelihood { function }));
             }
@@ -281,14 +275,12 @@ impl<'a> Binder<'a> {
                     return Err(CallFault { looks_into_arguments: false, ..refusal });
                 }
             }
-            let is_steady = found.stability == Stability::Deterministic || place == Place::Check;
+            let is_steady = found.properties().stability == Stability::Constant || place == Place::Check;
             if let Some(place) = place.definition().filter(|_| !is_steady) {
                 let prohibited = NameFault::Prohibited { what: ProhibitedPart::ChangingFunction, place };
                 fault = Some(CallFault { error: Box::new(prohibited.into()), looks_into_arguments: true });
             }
-            if found.is_internal {
-                function = None;
-            } else if self.is_unsafe(found) && !self.is_renaming() {
+            if self.is_unsafe(found) && !self.is_renaming() {
                 fault = Some(self.call_fault(call, |function| NameFault::UnsafeFunction { function }));
             }
         }
@@ -296,11 +288,11 @@ impl<'a> Binder<'a> {
             let is_missing = function.is_none() && !has_other_arguments;
             // While SQLite reads a schema, it lets a function pass that is not there, since it may come later.
             let is_deferred = is_missing && self.is_from_schema() && place != Place::Statement;
-            fault = self.find_misuse(call, function.as_deref(), is_missing && !is_deferred, has_other_arguments).or(fault);
+            fault = self.find_misuse(call, function, is_missing && !is_deferred, has_other_arguments).or(fault);
         }
         match (fault, function) {
             (Some(fault), _) => Err(fault),
-            (None, Some(function)) => Ok(Callee::Function(function)),
+            (None, Some(function)) => Ok(Callee::Function(BoundFunction::of(function))),
             (None, None) => Ok(Callee::Missing),
         }
     }
@@ -308,18 +300,15 @@ impl<'a> Binder<'a> {
     /// The function of a call in a DEFAULT, where SQLite looks for a plain one and finds nothing wrong before it needs the
     /// value. `sqlite3ExprCodeTarget` in `expr.c` at `TK_FUNCTION`.
     fn find_callee_of_default(&mut self, call: &WrittenCall<'a>) -> Callee {
-        let found = self.environment.functions.find(&call.function_name(), call.arguments.len());
-        let FunctionMatch::Found(function) = found else {
+        let found = call.find_function(self.environment.functions).ok();
+        let Some(function) = found.filter(|function| takes_one_row(function)) else {
             return Callee::Missing;
         };
-        if function.is_internal || !matches!(function.kind, FunctionKind::Scalar(_) | FunctionKind::Inline(_)) {
-            return Callee::Missing;
-        }
-        if self.is_unsafe(&function) {
+        if self.is_unsafe(function) {
             let CallFault { error, .. } = self.call_fault(call, |function| NameFault::UnsafeFunction { function });
             self.note_late_fault(*error);
         }
-        Callee::Function(function)
+        Callee::Function(BoundFunction::of(function))
     }
 
     /// What is wrong with the clauses of a call for its function, and with the place it stands in.
@@ -330,11 +319,11 @@ impl<'a> Binder<'a> {
         is_missing: bool,
         has_other_arguments: bool,
     ) -> Option<CallFault> {
-        let kind = function.map(|function| &function.kind);
-        let is_over_rows = matches!(kind, Some(FunctionKind::Aggregate(_) | FunctionKind::WindowOnly(_)));
-        let needs_window = matches!(kind, Some(FunctionKind::WindowOnly(_)));
-        let takes_window =
-            needs_window || matches!(kind, Some(FunctionKind::Aggregate(AccumulatorFunction::Window(_))));
+        let is_over_rows = function.is_some_and(|function| !takes_one_row(function));
+        let needs_window = function.is_some_and(needs_window);
+        let implementation = function.map(FunctionDefinition::implementation);
+        let takes_window = needs_window
+            || matches!(implementation, Some(Implementation::Aggregate { function: AccumulatorFunction::Window(_), .. }));
         let has_window = call.over.is_some();
         let (allows_aggregates, allows_windows) =
             self.scopes.last().map_or((false, false), |scope| (scope.allows_aggregates, scope.allows_windows));
@@ -382,15 +371,11 @@ impl<'a> Binder<'a> {
 
     /// Whether the text may not make the call, since whoever wrote the file could have it run by anybody.
     fn is_unsafe(&self, function: &FunctionDefinition) -> bool {
-        self.is_of_file() && !is_safe_in_schema(&self.environment, function.risk)
+        self.is_of_file() && !is_safe_in_schema(&self.environment, function.properties().trust)
     }
 
     /// The call of a function over the rows of a group or of a window.
-    fn bind_aggregate(
-        &mut self,
-        call: &WrittenCall<'a>,
-        function: Arc<FunctionDefinition>,
-    ) -> Bound {
+    fn bind_aggregate(&mut self, call: &WrittenCall<'a>, function: BoundFunction) -> Bound {
         // What the arguments name from here on tells whose rows they are.
         let start = self.size();
         let innermost = self.scopes.len().saturating_sub(1);
@@ -401,7 +386,7 @@ impl<'a> Binder<'a> {
             // The argument of a window function may be an aggregate, but not the other way round.
             scope.allows_aggregates = scope.allows_aggregates && call.over.is_some();
         }
-        let operands = self.bind_aggregate_operands(call, &function);
+        let operands = self.bind_aggregate_operands(call, Some(&function));
         if let (Some(scope), Some((allows_aggregates, allows_windows))) = (self.scopes.last_mut(), allowed) {
             scope.allows_aggregates = allows_aggregates;
             scope.allows_windows = allows_windows;
@@ -443,7 +428,7 @@ impl<'a> Binder<'a> {
     fn bind_aggregate_operands(
         &mut self,
         call: &WrittenCall<'a>,
-        function: &FunctionDefinition,
+        function: Option<&FunctionDefinition>,
     ) -> Result<AggregateOperands, Box<SchemaError>> {
         let ordered: Vec<&'a Expression> = call.order_by.iter().map(|term| &term.expression).collect();
         let arguments = match self.bind_values(&call.arguments) {
@@ -500,7 +485,7 @@ impl<'a> Binder<'a> {
         function: &FunctionDefinition,
         arguments: &[BoundExpression],
     ) -> Option<Arc<BoundCollation>> {
-        if !function.takes_collation {
+        if !function.properties().uses_collation {
             return None;
         }
         let first = arguments.iter().find_map(|argument| argument.collation.as_ref());
@@ -512,16 +497,29 @@ impl<'a> Binder<'a> {
     fn window_of(
         &mut self,
         _over: &'a Over,
-        _function: &FunctionDefinition,
+        _function: Option<&FunctionDefinition>,
     ) -> Result<Arc<BoundWindow>, SchemaError> {
         Err(SchemaErrorKind::Unfinished.into())
     }
 }
 
+/// Whether a function takes the arguments of one row, and not the rows of a group or of a window.
+pub(crate) fn takes_one_row(function: &FunctionDefinition) -> bool {
+    matches!(function.implementation(), Implementation::Scalar { .. } | Implementation::Inline { .. })
+}
+
+/// Whether a function is called with OVER alone, such as `row_number`.
+pub(crate) fn needs_window(function: &FunctionDefinition) -> bool {
+    matches!(
+        function.implementation(),
+        Implementation::Window { .. } | Implementation::FrameRow { .. } | Implementation::OffsetRow(_)
+    )
+}
+
 /// Whether the second argument of `likelihood` is anything but a number with a point that is 1.0 at most.
 /// `exprProbability` in `resolve.c`.
 fn has_bad_likelihood(function: &FunctionDefinition, call: &WrittenCall<'_>) -> bool {
-    if !matches!(function.kind, FunctionKind::Inline(InlineFunction::Likelihood)) {
+    if !matches!(function.implementation(), Implementation::Inline { function: InlineFunction::Likelihood, .. }) {
         return false;
     }
     let Some(ExpressionKind::Literal(Literal::Number(number))) = call.arguments.get(1).map(|second| &second.kind)
