@@ -15,7 +15,7 @@ export const decodeText = (word, encoding) =>
   return (encoding === 'UTF-16be' ? bytes.swap16() : bytes).toString(encoding === 'UTF-8' ? 'utf8' : 'utf16le');
 };
 
-const encodeReal = (number) =>
+export const encodeReal = (number) =>
 {
   const bytes = Buffer.alloc(8);
   bytes.writeDoubleBE(number);
