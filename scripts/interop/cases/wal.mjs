@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { expectAnswer, loadFile } from '../bench.mjs';
+import { expectAnswer, expectText, loadFile } from '../bench.mjs';
 import { createNotes, expectNotes, OLD_TEXT } from '../notes.mjs';
 
 const REFUSAL = 'error the database is in WAL mode, which is not supported';
@@ -25,8 +25,8 @@ const checkRefusal = async (bench, isLogLeft) =>
   await expectAnswer(pager, 'begin read', REFUSAL);
   await expectAnswer(pager, 'begin reserved', REFUSAL);
   await expectAnswer(pager, 'begin exclusive', REFUSAL);
-  assert.equal(await loadFile(bench.databasePath), fileBefore, 'the database after the refusal');
-  assert.equal(await loadFile(bench.walPath), logBefore, 'the log after the refusal');
+  expectText(await loadFile(bench.databasePath), fileBefore, 'the database after the refusal');
+  expectText(await loadFile(bench.walPath), logBefore, 'the log after the refusal');
 
   await expectNotes(isLogLeft ? sqlite : bench.startSqlite(), OLD_TEXT);
 };

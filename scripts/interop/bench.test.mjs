@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { describe, it } from 'node:test';
+
+import { expectText, loadFilePages, openBench, shortenAroundDifference } from './bench.mjs';
+
+describe('openBench', () =>
+{
+  it('gives each case a folder of its own and deletes it with what stands in it', async () =>
+  {
+    const benches = [await openBench({}), await openBench({})];
+    const folders = benches.map((bench) => dirname(bench.databasePath));
+    await writeFile(benches[0].databasePath, '');
+    await Promise.all(benches.map((bench) => bench.close()));
+
+    assert.notEqual(folders[0], folders[1]);
+    assert.deepEqual(folders.map((folder) => existsSync(folder)), [false, false]);
+  });
+});
+
+describe('loadFilePages', () =>
+{
+  it('gives each page in hex and refuses a file that ends inside a page', async (context) =>
+  {
+    const bench = await openBench({});
+    context.after(() => bench.close());
+    await writeFile(bench.databasePath, Buffer.from([1, 2, 3, 255]));
+
+    assert.deepEqual(await loadFilePages(bench, 2), ['0102', '03ff']);
+    await assert.rejects(loadFilePages(bench, 3));
+  });
+});
+
+describe('expectText', () =>
+{
+  it('refuses two long texts that differ in one place or in their length alone', () =>
+  {
+    const text = '0'.repeat(1000);
+    expectText(text, text, 'the page');
+
+    for (const other of [`${'0'.repeat(999)}1`, '0'.repeat(1001), '0'.repeat(100)])
+    {
+      assert.throws(() => expectText(text, other, 'the page'), { message: /^the page/u });
+      assert.throws(() => expectText(other, text, 'the page'), { message: /^the page/u });
+    }
+  });
+});
+
+describe('shortenAroundDifference', () =>
+{
+  it('keeps a short text whole', () =>
+  {
+    assert.equal(shortenAroundDifference('ok 00', 'ok 01'), 'ok 00');
+  });
+
+  it('shows the first difference of a long text', () =>
+  {
+    const text = `${'0'.repeat(500)}1${'0'.repeat(500)}`;
+    const shown = shortenAroundDifference(text, '0'.repeat(1001));
+
+    assert.equal(shown, `${'0'.repeat(40)}1${'0'.repeat(119)} (from character 460 of 1001)`);
+  });
+
+  it('shows the start of a long text without a difference', () =>
+  {
+    const text = '0'.repeat(200);
+
+    assert.equal(shortenAroundDifference(text, text), `${'0'.repeat(160)} (from character 0 of 200)`);
+  });
+});
