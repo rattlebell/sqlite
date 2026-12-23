@@ -1,16 +1,118 @@
 #![dialect(Rust)]
 
-use rattlebell__sqlite_syntax::{CreateIndex, Text};
+use std::sync::Arc;
 
-use crate::binder::Binder;
-use crate::error::{SchemaError, SchemaErrorKind};
-use crate::plan::SchemaPlan;
+use rattlebell__sqlite_syntax::{CreateIndex, ObjectKind, Text};
+use rattlebell__sqlite_vm::DatabaseId;
 
-/// `CREATE INDEX`. `schema_text` is what the schema table holds of it.
+use crate::bind::{Permission, SchemaRowAccess};
+use crate::binder::{Binder, TableIdentity};
+use crate::change::create_table::{new_definition, statement_text};
+use crate::define::{check_indexable, define_index};
+use crate::definition::names::known_text;
+use crate::definition::table::Relation;
+use crate::environment::Action;
+use crate::error::change::ChangeFault;
+use crate::error::definition::DefinitionFault;
+use crate::error::name::NameFault;
+use crate::error::SchemaError;
+use crate::plan::{AddedRow, DataWork, SchemaPlan};
+use crate::protection::{check_new_name, is_indexable};
+
+/// `CREATE INDEX`. `schema_text` is what the schema table holds of it. `sqlite3CreateIndex` in `build.c`.
+///
+/// Where the authorizer answers `Ignore` to any part of it, the whole is left undone. SQLite goes on without that part, and
+/// could leave an index that is empty.
 pub(crate) fn plan_create_index<'a>(
-    _binder: &mut Binder<'a>,
-    _create: &'a CreateIndex,
-    _schema_text: &'a Text,
+    binder: &mut Binder<'a>,
+    create: &'a CreateIndex,
+    schema_text: &'a Text,
 ) -> Result<SchemaPlan, SchemaError> {
-    Err(SchemaErrorKind::Unfinished.into())
+    let catalog = binder.catalog;
+    let database = find_home(binder, create)?;
+    let relation = find_target(binder, create, database)?;
+    let table_name = relation.map_or(create.table.text(), |relation| relation.name());
+    if !is_indexable(catalog, &binder.environment, database, table_name) {
+        return Err(ChangeFault::NotIndexable { table: table_name.clone() }.into());
+    }
+    if let Some(relation) = relation {
+        check_indexable(relation.kind())?;
+    }
+    let Some(Relation::Table(table)) = relation else {
+        return Err(DefinitionFault::IndexOnVirtualTable.into());
+    };
+
+    let name = create.name.name.text();
+    check_new_name(catalog, &binder.environment, database, name)?;
+    let schema = catalog.schema(database).map(|schema| schema.name());
+    if catalog.find_relation(schema, name).is_some() {
+        return Err(ChangeFault::NameOfTable { name: name.clone() }.into());
+    }
+    if catalog.find_index(schema, name).is_some() {
+        if create.if_not_exists {
+            binder.mark_read(database);
+            return Ok(SchemaPlan::default());
+        }
+        return Err(DefinitionFault::AlreadyExists { object: ObjectKind::Index, name: name.clone() }.into());
+    }
+
+    let identity = TableIdentity { database, name: table.name.clone() };
+    if binder.authorize_new_index(&identity, name)? == Permission::Ignored {
+        return Ok(SchemaPlan::default());
+    }
+    let statement = statement_text(binder);
+    let index = Arc::new(define_index(create, table, None, &new_definition(binder, database, &statement))?);
+    // SQLite fills the index as REINDEX does.
+    if binder.authorize_schema_rows(database, &[SchemaRowAccess::Insert])? == Permission::Ignored
+        || binder.authorize(Action::Reindex { index: name }, Some(database))? == Permission::Ignored
+    {
+        return Ok(SchemaPlan::default());
+    }
+    let bound = binder.bound_new_index(database, table, &index)?;
+    let table = binder.bound_table(database, table)?;
+    binder.mark_write(database);
+
+    let mut plan = SchemaPlan::default();
+    let change = plan.change_of(catalog, database);
+    let tree = change.add_tree(false);
+    change.added_rows.push(AddedRow {
+        kind: known_text("index"),
+        name: index.name.clone(),
+        table_name: index.table.clone(),
+        root: Some(tree),
+        sql: Some(schema_text.clone()),
+    });
+    change.work.push(DataWork::FillIndex { table, index: Box::new(bound), tree });
+    Ok(plan)
+}
+
+/// The database of the index: the one before its name, or that of its table where this is the temporary one.
+fn find_home(binder: &mut Binder<'_>, create: &CreateIndex) -> Result<DatabaseId, SchemaError> {
+    if let Some(schema) = &create.name.schema {
+        return Ok(binder.named_database(schema)?.0);
+    }
+    let first = binder.catalog.find_relation(None, create.table.text()).map(|(database, _)| database);
+    Ok(first.filter(|database| *database == DatabaseId::TEMPORARY).unwrap_or(DatabaseId::MAIN))
+}
+
+/// What the index is over, or `None` for a table that a module has without any CREATE. An index stands in the database of
+/// its table, so there alone it is looked for, while for one of the temporary database SQLite looks through all of them.
+fn find_target<'a>(
+    binder: &Binder<'a>,
+    create: &CreateIndex,
+    database: DatabaseId,
+) -> Result<Option<&'a Relation>, SchemaError> {
+    let catalog = binder.catalog;
+    let is_temporary = database == DatabaseId::TEMPORARY;
+    let schema = catalog.schema(database).map(|schema| schema.name()).filter(|_| !is_temporary);
+    let name = create.table.text();
+    let found = catalog.find_relation(schema, name);
+    if found.is_none() && binder.environment.modules.find_eponymous(name).is_none() {
+        return Err(NameFault::NoSuchTable { database: schema.cloned(), table: name.clone() }.into());
+    }
+    if is_temporary && found.is_none_or(|(home, _)| home != DatabaseId::TEMPORARY) {
+        let table = found.map_or(name, |(_, relation)| relation.name()).clone();
+        return Err(ChangeFault::TemporaryIndex { table }.into());
+    }
+    Ok(found.map(|(_, relation)| relation))
 }
