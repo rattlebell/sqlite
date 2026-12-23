@@ -1,0 +1,153 @@
+#![dialect(Rust)]
+
+use rattlebell__sqlite_format::{PageGeometry, PageNumber};
+use rattlebell__sqlite_vfs::VfsError;
+
+use crate::core::busy_delay::BusyDelay;
+use crate::core::database_state::DatabaseSize;
+use crate::core::page_cache::PageImage;
+use crate::core::sync_plan::SyncPlan;
+use crate::database_file::DatabaseFile;
+use crate::error::PagerError;
+use crate::journal::Journal;
+use crate::write_transaction::{AtomicCommit, WriteProgress};
+
+/// The way of the rollback journal: the pages go into the database file, once the journal holds what they were. The end
+/// of the journal is what commits.
+pub(crate) struct JournalCommit {
+    plan: SyncPlan,
+    /// The database at the begin, or `None` where it was empty.
+    original: Option<DatabaseSize>,
+    /// There from the first change on, until a commit or a rollback has ended it.
+    journal: Option<Journal>,
+}
+
+impl JournalCommit {
+    /// Starts on a database of the size `original`, whose file has at least the reserved lock.
+    pub(crate) fn new(plan: SyncPlan, original: Option<DatabaseSize>) -> JournalCommit {
+        JournalCommit { plan, original, journal: None }
+    }
+
+    /// Undoes changes the file may have.
+    fn restore_file(&mut self, file: &mut DatabaseFile) -> Result<(), PagerError> {
+        let Some(journal) = &mut self.journal else { return Err(PagerError::RollbackLost) };
+        if let Err(error) = file.play_back(journal, self.plan) {
+            // A journal on disk stays there and is hot, so the next begin plays it back. One in memory goes.
+            return Err(if journal.is_on_disk() { error.into() } else { PagerError::RollbackLost });
+        }
+        self.end_journal()?;
+        Ok(())
+    }
+
+    fn end_journal(&mut self) -> Result<(), VfsError> {
+        let Some(journal) = &mut self.journal else { return Ok(()) };
+        journal.erase()?;
+        let answer = journal.sync_erased();
+        // It has ended, also where that sync failed, and cannot undo the changes any more.
+        self.journal = None;
+        answer
+    }
+
+    fn has_journal_on_disk(&self) -> bool {
+        self.journal.as_ref().is_some_and(Journal::is_on_disk)
+    }
+}
+
+impl AtomicCommit for JournalCommit {
+    fn begin_changes(&mut self, file: &mut DatabaseFile, geometry: PageGeometry) -> Result<(), PagerError> {
+        if self.original.is_none() {
+            file.delete_log(self.plan)?;
+        }
+        let original_page_count = self.original.map_or(0, DatabaseSize::page_count);
+        self.journal = file.start_journal(self.plan, original_page_count, geometry)?;
+        Ok(())
+    }
+
+    /// It does for a page of the original file without a record in the journal, so that the file still has it unchanged.
+    fn is_image_needed(&self, page: PageNumber) -> bool {
+        self.original.is_some_and(|original| page <= original.last_page)
+            && self.journal.as_ref().is_some_and(|journal| !journal.has_page(page))
+    }
+
+    fn keep_image(&mut self, page: PageNumber, image: &PageImage) -> Result<(), VfsError> {
+        match &mut self.journal {
+            Some(journal) => journal.add(page, image),
+            None => Ok(()),
+        }
+    }
+
+    /// It cannot while another program reads the file.
+    fn try_write_early(&mut self, file: &mut DatabaseFile) -> Result<bool, VfsError> {
+        file.try_exclude()
+    }
+
+    fn write_back(
+        &mut self,
+        file: &mut DatabaseFile,
+        geometry: PageGeometry,
+        pages: &[(PageNumber, PageImage)],
+    ) -> Result<(), PagerError> {
+        if let Some(journal) = &mut self.journal {
+            journal.seal()?;
+        }
+        for (page, image) in pages {
+            file.write_page(*page, geometry, image)?;
+        }
+        Ok(())
+    }
+
+    /// Journals the pages of the original file that the commit cuts off, so that a crash after the cut brings them back,
+    /// and waits for the exclusive lock.
+    fn prepare_commit(
+        &mut self,
+        file: &mut DatabaseFile,
+        page_count: u32,
+        delay: &mut BusyDelay,
+    ) -> Result<(), PagerError> {
+        if let Some(original) = self.original {
+            for number in page_count + 1..=original.page_count() {
+                let Some(page) = PageNumber::new(number) else { continue };
+                if page != original.geometry.lock_byte_page() && self.is_image_needed(page) {
+                    let image = file.read_page(page, original.geometry)?;
+                    self.keep_image(page, &image)?;
+                }
+            }
+        }
+        file.wait_for_exclusive(delay)
+    }
+
+    /// Other programs tell by the counter that their caches are old.
+    fn counts_every_commit(&self) -> bool {
+        true
+    }
+
+    fn commit(
+        &mut self,
+        file: &mut DatabaseFile,
+        size: Option<DatabaseSize>,
+        pages: &[(PageNumber, PageImage)],
+    ) -> Result<(), PagerError> {
+        if let Some(size) = size {
+            self.write_back(file, size.geometry, pages)?;
+        }
+        file.finish(size.map_or(0, DatabaseSize::file_size), self.plan)?;
+        self.end_journal()?;
+        Ok(())
+    }
+
+    fn roll_back(
+        &mut self,
+        file: &mut DatabaseFile,
+        progress: WriteProgress,
+        has_failed: bool,
+    ) -> Result<(), PagerError> {
+        match progress {
+            WriteProgress::Locked => Ok(()),
+            WriteProgress::CacheModified if has_failed => Ok(()),
+            WriteProgress::CacheModified => Ok(self.end_journal()?),
+            // The file system failed, so the playback is better left to the next begin.
+            WriteProgress::FileModified if has_failed && self.has_journal_on_disk() => Ok(()),
+            WriteProgress::FileModified => self.restore_file(file),
+        }
+    }
+}
