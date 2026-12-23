@@ -147,7 +147,8 @@ caller, so it, `KeyColumn`, and `KeyOrder` have none. The iterators `RecordReade
   never depends on bytes of a file.
 - A few faults that SQLite reads past are an `Err` here, since SQLite never writes them: cell content that begins inside
   the cell pointers, a fault in a value whose storage class alone would decide a comparison, a record whose header
-  states a length of 0, and an entry of the pointer map that names a parent for a root or a free page.
+  states a length of 0, an entry of the pointer map that names a parent for a root or a free page, and a text encoding
+  above 3, of which SQLite takes the lowest two bits.
 - A varint longer than it has to be is read, as SQLite reads it. `Varint::length` is the length it took.
 - A text of a damaged UTF-16 database converts as SQLite converts it, so `NOCASE` and `RTRIM` keep its order.
 - The write-ahead log is not here; `DatabaseHeader::read_version` says whether a database uses one.
