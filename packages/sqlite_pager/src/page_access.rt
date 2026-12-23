@@ -1,0 +1,262 @@
+#![dialect(Rust)]
+
+use rattlebell__sqlite_format::{DatabaseHeader, HeaderFields, NewDatabase, PageGeometry, PageNumber};
+use rattlebell__sqlite_vfs::VfsError;
+
+use crate::core::journal_format::JournalLayout;
+use crate::core::page_cache::PageImage;
+use crate::error::PagerError;
+use crate::journal::Journal;
+use crate::pager::{Pager, PagerState};
+use crate::recovery::has_content;
+use crate::transaction::{WriteTransaction, MAX_PAGE_COUNT};
+
+impl WriteTransaction {
+    /// Whether a journal needs `page` as it is now before it changes.
+    fn needs_image(&self, page: PageNumber) -> bool {
+        self.is_unjournaled(page) || self.savepoints.needs_record(page)
+    }
+
+    /// Whether `page` of the original file has no record in the journal, so that the file still has it unchanged.
+    fn is_unjournaled(&self, page: PageNumber) -> bool {
+        page.get() <= self.original_page_count && self.journal.as_ref().is_some_and(|journal| !journal.holds(page))
+    }
+
+    /// Keeps `image`, the bytes of `page` before a change, where a rollback needs them.
+    fn keep_image(&mut self, page: PageNumber, image: &PageImage) -> Result<(), VfsError> {
+        if self.is_unjournaled(page) {
+            if let Some(journal) = &mut self.journal {
+                journal.add(page, image)?;
+            }
+        }
+        if self.savepoints.needs_record(page) {
+            self.sub_journal.write(self.savepoints.next_record(), page, image)?;
+            self.savepoints.note_record(page);
+        }
+        Ok(())
+    }
+}
+
+impl Pager {
+    /// Makes the first page of an empty database: its header, and zeros behind it, where the caller puts the page of
+    /// a tree. A database with pages is `PagerError::NotEmpty`.
+    pub fn create_database(&mut self, database: &NewDatabase) -> Result<(), PagerError> {
+        self.require_write()?;
+        if self.page_count > 0 {
+            return Err(PagerError::NotEmpty);
+        }
+        let answer = self.put_first_page(database);
+        self.note_failure(answer)
+    }
+
+    /// The bytes of `page`, with the changes of this transaction.
+    pub fn read(&mut self, page: PageNumber) -> Result<PageImage, PagerError> {
+        self.require_page(page)?;
+        let answer = self.load(page);
+        self.note_failure(answer)
+    }
+
+    /// The bytes of `page` to change, as `read` gives them. A rollback brings back what they were.
+    pub fn write(&mut self, page: PageNumber) -> Result<&mut [u8], PagerError> {
+        self.require_write()?;
+        let geometry = self.require_page(page)?;
+        let answer = self.prepare_write(page, geometry);
+        self.note_failure(answer)?;
+        self.cache.change(page).ok_or(PagerError::NoSuchPage { page })
+    }
+
+    /// Adds a page of zeros at the end and gives its number, which passes over the page of the lock bytes. An empty
+    /// database gets its first page from `create_database`, so it is `PagerError::NoSuchPage` here.
+    pub fn append_page(&mut self) -> Result<PageNumber, PagerError> {
+        self.require_write()?;
+        let Some(geometry) = self.geometry else {
+            return Err(PagerError::NoSuchPage { page: PageNumber::FIRST });
+        };
+        let mut number = self.page_count.saturating_add(1);
+        if number == geometry.lock_byte_page().get() {
+            number += 1;
+        }
+        let Some(page) = PageNumber::new(number).filter(|page| page.get() <= MAX_PAGE_COUNT) else {
+            return Err(PagerError::Full);
+        };
+        let answer = self.put_new_page(page, geometry);
+        self.note_failure(answer)?;
+        Ok(page)
+    }
+
+    /// Makes `last_page` the last page and drops those behind it. The file shrinks at the commit.
+    pub fn truncate_image(&mut self, last_page: PageNumber) -> Result<(), PagerError> {
+        self.require_write()?;
+        let geometry = self.require_page(last_page)?;
+        if last_page.get() < self.page_count {
+            let answer = self.cut_behind(last_page, geometry);
+            self.note_failure(answer)?;
+        }
+        Ok(())
+    }
+
+    /// The header of the database, or `None` while it is empty. Its change counter and its page count are those of the
+    /// last commit; `page_count` counts the changes of this transaction too.
+    pub fn header(&mut self) -> Result<Option<DatabaseHeader>, PagerError> {
+        self.require_read()?;
+        if self.page_count == 0 {
+            return Ok(None);
+        }
+        let page = self.read(PageNumber::FIRST)?;
+        DatabaseHeader::parse(&page).map(Some).map_err(PagerError::NotADatabase)
+    }
+
+    /// Changes the fields of the header that belong to the layers above.
+    pub fn update_header(&mut self, change: impl FnOnce(&mut HeaderFields)) -> Result<(), PagerError> {
+        self.require_write()?;
+        self.change_header(|header| change(&mut header.fields))
+    }
+
+    pub(crate) fn change_header(&mut self, change: impl FnOnce(&mut DatabaseHeader)) -> Result<(), PagerError> {
+        let Some(mut header) = self.header()? else {
+            return Err(PagerError::NoSuchPage { page: PageNumber::FIRST });
+        };
+        change(&mut header);
+        header.write_to(self.write(PageNumber::FIRST)?);
+        Ok(())
+    }
+
+    /// Makes room for one more page in the cache: drops clean pages, and where the rest are dirty, writes them all at
+    /// once. The cache grows while another program holds a lock.
+    pub(crate) fn make_room(&mut self) -> Result<(), PagerError> {
+        let room = self.settings.cache_limit.saturating_sub(1);
+        self.cache.shrink_to(room);
+        if self.cache.len() <= room || self.writer.is_none() || !self.lock.try_exclude(&mut self.file)? {
+            return Ok(());
+        }
+        self.write_dirty_pages()?;
+        self.cache.shrink_to(room);
+        Ok(())
+    }
+
+    /// Writes every changed page into the file, once the journal holds for a crash what they were. It needs the
+    /// exclusive lock.
+    pub(crate) fn write_dirty_pages(&mut self) -> Result<(), PagerError> {
+        if let Some(journal) = &mut self.require_write()?.journal {
+            journal.seal()?;
+        }
+        self.state = PagerState::WriterFileModified;
+        if let Some(geometry) = self.geometry {
+            for (page, image) in self.cache.dirty_pages() {
+                self.file.write_at(&image, geometry.offset_of(page))?;
+            }
+        }
+        self.cache.mark_all_clean();
+        Ok(())
+    }
+
+    /// Journals the pages of the original file that the commit cuts off, so that a crash after the cut brings them
+    /// back.
+    pub(crate) fn journal_cut_pages(&mut self) -> Result<(), PagerError> {
+        let Some(geometry) = self.geometry else { return Ok(()) };
+        for number in self.page_count + 1..=self.require_write()?.original_page_count {
+            let Some(page) = PageNumber::new(number) else { continue };
+            if page != geometry.lock_byte_page() && self.require_write()?.is_unjournaled(page) {
+                let image = self.read_from_file(page, geometry)?;
+                self.require_write()?.keep_image(page, &image)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a page the database does not have, and gives the size of those it has.
+    fn require_page(&self, page: PageNumber) -> Result<PageGeometry, PagerError> {
+        self.require_read()?;
+        match self.geometry {
+            Some(geometry) if page != geometry.lock_byte_page() && page.get() <= self.page_count => Ok(geometry),
+            _ => Err(PagerError::NoSuchPage { page }),
+        }
+    }
+
+    fn load(&mut self, page: PageNumber) -> Result<PageImage, PagerError> {
+        if let Some(image) = self.cache.get(page) {
+            return Ok(image);
+        }
+        let geometry = self.require_page(page)?;
+        self.make_room()?;
+        let image = self.read_from_file(page, geometry)?;
+        self.cache.insert_clean(page, image.clone());
+        Ok(image)
+    }
+
+    /// What the file has for `page`; behind its end are zeros.
+    fn read_from_file(&mut self, page: PageNumber, geometry: PageGeometry) -> Result<PageImage, VfsError> {
+        let mut bytes = vec![0; geometry.page_size()];
+        self.file.read_at(&mut bytes, geometry.offset_of(page))?;
+        Ok(PageImage::new(bytes))
+    }
+
+    fn prepare_write(&mut self, page: PageNumber, geometry: PageGeometry) -> Result<(), PagerError> {
+        self.begin_changes(geometry)?;
+        let image = self.load(page)?;
+        self.require_write()?.keep_image(page, &image)?;
+        Ok(())
+    }
+
+    fn put_new_page(&mut self, page: PageNumber, geometry: PageGeometry) -> Result<(), PagerError> {
+        self.begin_changes(geometry)?;
+        // A page of this number may have been cut off before. It was clean or has its record, so the file has it.
+        if self.require_write()?.needs_image(page) {
+            let image = self.read_from_file(page, geometry)?;
+            self.require_write()?.keep_image(page, &image)?;
+        }
+        self.make_room()?;
+        self.cache.insert_dirty(page, PageImage::new(vec![0; geometry.page_size()]));
+        self.page_count = page.get();
+        Ok(())
+    }
+
+    fn put_first_page(&mut self, database: &NewDatabase) -> Result<(), PagerError> {
+        // SQLite would take a log beside a database with pages for its newest pages.
+        if has_content(&self.vfs, &self.wal_path)? {
+            self.vfs.delete(&self.wal_path)?;
+            if self.require_write()?.plan.syncs_database() {
+                self.vfs.sync_directory(&self.wal_path)?;
+            }
+        }
+        self.begin_changes(database.geometry)?;
+        let mut page = vec![0; database.geometry.page_size()];
+        DatabaseHeader::new(database).write_to(&mut page);
+        self.cache.insert_dirty(PageNumber::FIRST, PageImage::new(page));
+        self.geometry = Some(database.geometry);
+        self.page_count = 1;
+        Ok(())
+    }
+
+    fn cut_behind(&mut self, last_page: PageNumber, geometry: PageGeometry) -> Result<(), PagerError> {
+        self.begin_changes(geometry)?;
+        // The file has the clean pages as they are, but not the changes of the dirty ones.
+        for (page, image) in self.cache.dirty_pages() {
+            if page > last_page {
+                self.require_write()?.keep_image(page, &image)?;
+            }
+        }
+        self.cache.drop_behind(last_page.get());
+        self.page_count = last_page.get();
+        Ok(())
+    }
+
+    /// Starts the journal before the first change of the transaction.
+    fn begin_changes(&mut self, geometry: PageGeometry) -> Result<(), PagerError> {
+        if self.state != PagerState::WriterLocked {
+            return Ok(());
+        }
+        let plan = self.require_write()?.plan;
+        if plan.is_journal_on_disk() && self.file.has_moved()? {
+            return Err(PagerError::DatabaseMoved);
+        }
+        if plan.has_journal() {
+            let layout = JournalLayout::new(self.file.sector_size(), geometry);
+            let page_count = self.page_count;
+            let journal = Journal::create(&self.vfs, &self.journal_path, &self.path, plan, page_count, layout)?;
+            self.require_write()?.journal = Some(journal);
+        }
+        self.state = PagerState::WriterCacheModified;
+        Ok(())
+    }
+}
