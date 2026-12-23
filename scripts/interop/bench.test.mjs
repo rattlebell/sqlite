@@ -46,6 +46,16 @@ describe('expectText', () =>
       assert.throws(() => expectText(other, text, 'the page'), { message: /^the page/u });
     }
   });
+
+  it('shows the difference behind a character of two code units', () =>
+  {
+    const start = `${String.fromCodePoint(0x1f600)}${'0'.repeat(300)}`;
+
+    assert.throws(() => expectText(`${start}1`, `${start}2`, 'the row'), {
+      actual: `${'0'.repeat(40)}1 (from character 262 of 303)`,
+      expected: `${'0'.repeat(40)}2 (from character 262 of 303)`,
+    });
+  });
 });
 
 describe('shortenAroundDifference', () =>
