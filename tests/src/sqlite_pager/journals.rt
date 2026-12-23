@@ -2,15 +2,16 @@
 
 use rattlebell__sqlite_format::FormatError;
 use rattlebell__sqlite_pager::core::journal_format::JOURNAL_MAGIC;
-use rattlebell__sqlite_pager::{JournalMode, Pager, PagerError, PagerSettings, Synchronous, WriteIntent};
+use rattlebell__sqlite_pager::{JournalMode, PagerError, PagerSettings, Synchronous, WriteIntent};
 use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, Vfs};
 
 use crate::files::{plant_file, read_file};
 use crate::pages::page;
 
 use super::support::{
-    crash_of_program, fill, has_file, marks, new_database, numbered_database, open, open_with, settings, stored_marks,
-    WatchedVfs, DATABASE, JOURNAL, JOURNAL_MODES, WAL,
+    check_ended_journal, crash_of_program, fill, has_file, marks, new_database, numbered_database, open, open_with,
+    settings, stored_marks, super_journal_trailer, write_early, WatchedVfs, DATABASE, DISK_JOURNAL_MODES, JOURNAL,
+    JOURNAL_MODES, WAL,
 };
 
 const SUPER_JOURNAL: &str = "/other.db-mj00AB12934";
@@ -20,8 +21,10 @@ pub fn run() {
     check_journal_bytes();
     check_stale_header();
     check_stale_super_journal_name();
+    check_journal_of_another_writer();
     check_planted_journals();
     check_super_journals();
+    check_super_journal_of_another_user();
     check_leftovers();
     check_read_only();
     check_log_beside();
@@ -29,9 +32,8 @@ pub fn run() {
 
 /// The steps of a commit that changes the page 2, by `pager.c`.
 fn expected_steps(mode: JournalMode, synchronous: Synchronous) -> Vec<&'static str> {
-    let is_on_disk = matches!(mode, JournalMode::Delete | JournalMode::Truncate | JournalMode::Persist);
     let mut steps = Vec::new();
-    if is_on_disk {
+    if DISK_JOURNAL_MODES.contains(&mode) {
         steps.push("create database-journal");
         // The header, the page 2, and the page 1 for its change counter.
         steps.extend(["write database-journal"; 3]);
@@ -84,13 +86,9 @@ fn check_order_of_writes() {
             fill(&mut pager, 2, 20);
             pager.commit().unwrap();
             assert_eq!(vfs.take_log(), expected_steps(mode, synchronous), "{:?}", (mode, synchronous));
-            match mode {
-                JournalMode::Delete | JournalMode::Memory | JournalMode::Off => assert!(!has_file(&files, JOURNAL)),
-                JournalMode::Truncate => assert!(read_file(&files, JOURNAL).is_empty()),
-                JournalMode::Persist => {
-                    let journal = read_file(&files, JOURNAL);
-                    assert_eq!((journal.len(), &journal[..28]), (512 + 2 * 520, &[0; 28][..]));
-                }
+            check_ended_journal(&files, mode);
+            if mode == JournalMode::Persist {
+                assert_eq!(read_file(&files, JOURNAL).len(), 512 + 2 * 520);
             }
             pager.end_read().unwrap();
             assert_eq!(stored_marks(&files), vec![1, 20, 3]);
@@ -129,15 +127,6 @@ fn stored_page(vfs: &MemoryVfs, number: usize, page_size: usize) -> Vec<u8> {
 
 fn seed_at(journal: &[u8], offset: usize) -> u32 {
     u32::from_be_bytes([journal[offset + 12], journal[offset + 13], journal[offset + 14], journal[offset + 15]])
-}
-
-/// Changes the pages 2 and 3 with a cache of one page, so that the file has the first before the commit.
-fn write_early(vfs: &MemoryVfs, mode: JournalMode, synchronous: Synchronous) -> Pager {
-    let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, settings(mode, synchronous, 1));
-    pager.begin_write(WriteIntent::Reserved).unwrap();
-    fill(&mut pager, 2, 20);
-    fill(&mut pager, 3, 30);
-    pager
 }
 
 fn check_journal_bytes() {
@@ -182,26 +171,40 @@ fn check_stale_header() {
     assert_eq!(stored_marks(&crash_of_program(&vfs)), vec![1, 2, 3]);
 }
 
-fn trailer_of(name: &[u8]) -> Vec<u8> {
-    let mut bytes = (0x4000_0000_u32 / 512 + 1).to_be_bytes().to_vec();
-    bytes.extend_from_slice(name);
-    bytes.extend_from_slice(&(name.len() as u32).to_be_bytes());
-    bytes.extend_from_slice(&name.iter().map(|byte| u32::from(*byte)).sum::<u32>().to_be_bytes());
-    bytes.extend_from_slice(&JOURNAL_MAGIC);
-    bytes
-}
-
 /// A program crashed after it named its super-journal and before its journal counted. The name must not end the journal
 /// of the next transaction, which would then pass for a finished one.
 fn check_stale_super_journal_name() {
-    for mode in [JournalMode::Delete, JournalMode::Truncate, JournalMode::Persist] {
+    for mode in DISK_JOURNAL_MODES {
         let vfs = numbered_database(512, 3);
         let mut old = vec![0; 8192];
-        old.extend(trailer_of(SUPER_JOURNAL.as_bytes()));
+        old.extend(super_journal_trailer(SUPER_JOURNAL.as_bytes()));
         plant_file(&vfs, JOURNAL, &old);
         let _pager = write_early(&vfs, mode, Synchronous::Full);
         assert_ne!(read_file(&vfs, DATABASE), read_file(&numbered_database(512, 3), DATABASE));
         assert_eq!(stored_marks(&crash_of_program(&vfs)), vec![1, 2, 3], "{:?}", mode);
+    }
+}
+
+/// Another writer crashed before it changed the file, while this pager read: its journal counts, and nobody plays it
+/// back before the end of the transaction of this one, whose changes it must not undo later.
+fn check_journal_of_another_writer() {
+    let journal = journal_of(512, 0xffff_ffff, 9, 3, 512, &[(2, vec![2; 512])]);
+    for mode in JOURNAL_MODES {
+        let files = numbered_database(512, 3);
+        let vfs = WatchedVfs::new(files.clone());
+        let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, settings(mode, Synchronous::Full, 500));
+        pager.begin_read().unwrap();
+        plant_file(&files, JOURNAL, &journal);
+        pager.begin_write(WriteIntent::Reserved).unwrap();
+        fill(&mut pager, 2, 20);
+        fill(&mut pager, 3, 30);
+        let steps = vfs.take_log();
+        pager.commit().unwrap();
+        pager.end_read().unwrap();
+        assert_eq!(stored_marks(&files), vec![1, 20, 30], "{:?}", mode);
+        if !DISK_JOURNAL_MODES.contains(&mode) {
+            assert_eq!(steps, ["delete database-journal", "sync folder of database-journal"]);
+        }
     }
 }
 
@@ -226,12 +229,19 @@ fn check_planted_journals() {
         let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, settings(mode, Synchronous::Extra, 500));
         pager.begin_read().unwrap();
         assert_eq!(marks(&mut pager), vec![1, 2, 3, 4]);
-        match mode {
-            JournalMode::Delete | JournalMode::Memory | JournalMode::Off => assert!(!has_file(&vfs, JOURNAL)),
-            JournalMode::Truncate => assert!(read_file(&vfs, JOURNAL).is_empty()),
-            JournalMode::Persist => assert_eq!(read_file(&vfs, JOURNAL)[..29], [&[0; 28][..], &[0]].concat()),
-        }
+        check_ended_journal(&vfs, mode);
     }
+    // A playback that leaves the header as it was still changes pages under the cache.
+    let vfs = damaged_database(&[]);
+    let mut pager = open(&vfs);
+    pager.begin_read().unwrap();
+    assert_eq!(marks(&mut pager), vec![1, 0xaa, 3, 0xbb]);
+    pager.end_read().unwrap();
+    plant_file(&vfs, JOURNAL, &whole);
+    pager.begin_read().unwrap();
+    assert_eq!(marks(&mut pager), vec![1, 2, 3, 4]);
+    pager.end_read().unwrap();
+
     let restored = |journal: &[u8]| stored_marks(&damaged_database(journal));
     // Cut in the second record, and in the first.
     assert_eq!(restored(&whole[..whole.len() - 1]), vec![1, 2, 3, 0xbb]);
@@ -259,10 +269,16 @@ fn check_planted_journals() {
     assert_eq!(stored_marks(&vfs), vec![1, 2, 3, 4]);
 }
 
-fn check_super_journals() {
+/// A journal of `damaged_database` with the page 2, of a transaction whose super-journal has `name`.
+fn journal_with_super_journal(name: &[u8]) -> Vec<u8> {
     let mut journal = journal_of(512, 1, 9, 4, 512, &[(2, vec![2; 512])]);
     journal.resize(1536, 0);
-    journal.extend(trailer_of(SUPER_JOURNAL.as_bytes()));
+    journal.extend(super_journal_trailer(name));
+    journal
+}
+
+fn check_super_journals() {
+    let journal = journal_with_super_journal(SUPER_JOURNAL.as_bytes());
     // The transaction did not finish.
     let vfs = damaged_database(&journal);
     plant_file(&vfs, SUPER_JOURNAL, b"/database-journal\0/other.db-journal\0");
@@ -285,11 +301,22 @@ fn check_super_journals() {
     assert_eq!((marks(&mut pager), read_file(&vfs, JOURNAL).len()), (vec![1, 2, 3, 0xbb], 0));
 
     // Nobody can tell what became of a file whose name is not UTF-8, so the journal stays.
-    let mut journal = journal[..1536].to_vec();
-    journal.extend(trailer_of(b"/\xff.db-mj00AB12934"));
+    let journal = journal_with_super_journal(b"/\xff.db-mj00AB12934");
     let vfs = damaged_database(&journal);
     assert_eq!(open(&vfs).begin_read(), Err(PagerError::UnknownSuperJournal));
     assert_eq!(read_file(&vfs, JOURNAL), journal);
+}
+
+/// The user of a shared database may not read the super-journal, but sees that it is there.
+fn check_super_journal_of_another_user() {
+    let files = damaged_database(&journal_with_super_journal(SUPER_JOURNAL.as_bytes()));
+    plant_file(&files, SUPER_JOURNAL, b"/database-journal\0");
+    let vfs = WatchedVfs::new(files.clone());
+    vfs.deny_open(SUPER_JOURNAL);
+    let mut pager = open_with(vfs, OpenMode::ReadWrite, PagerSettings::default());
+    assert_eq!(pager.begin_read(), Ok(()));
+    assert_eq!(marks(&mut pager), vec![1, 2, 3, 0xbb]);
+    assert!(has_file(&files, SUPER_JOURNAL) && !has_file(&files, JOURNAL));
 }
 
 fn check_leftovers() {
@@ -331,7 +358,7 @@ fn check_read_only() {
     plant_file(&vfs, DATABASE, &bytes);
     let mut pager = open(&vfs);
     assert_eq!(pager.begin_write(WriteIntent::Reserved), Err(PagerError::ReadOnly));
-    assert_eq!(marks(&mut open_read(&vfs)), vec![1, 2]);
+    assert_eq!(stored_marks(&vfs), vec![1, 2]);
     bytes[19] = 3;
     plant_file(&vfs, DATABASE, &bytes);
     assert_eq!(pager.begin_read(), Err(PagerError::NotADatabase(FormatError::ReadVersion { version: 3 })));
@@ -340,18 +367,12 @@ fn check_read_only() {
     assert_eq!(pager.begin_read(), Err(PagerError::WalMode));
 }
 
-fn open_read(vfs: &MemoryVfs) -> Pager {
-    let mut pager = open(vfs);
-    pager.begin_read().unwrap();
-    pager
-}
-
 fn check_log_beside() {
     let vfs = numbered_database(512, 2);
     plant_file(&vfs, WAL, b"frames");
     assert_eq!(open(&vfs).begin_read(), Err(PagerError::WalMode));
     plant_file(&vfs, WAL, b"");
-    assert_eq!(marks(&mut open_read(&vfs)), vec![1, 2]);
+    assert_eq!(stored_marks(&vfs), vec![1, 2]);
 
     let vfs = MemoryVfs::new(1, 0);
     let mut pager = open(&vfs);
