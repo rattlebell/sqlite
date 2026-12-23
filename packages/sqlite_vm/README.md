@@ -54,11 +54,12 @@ Values. A value is the `Value` or `ValueRef` of `sqlite_format`; every call take
 - `Affinity` with `apply_affinity`, what a column does to a value, and `cast`, what `CAST` does. `StrictType::take`
   is the check of a column of a `STRICT` table. `ValueType::of` is `typeof`.
 - `integer_of`, `real_of`, `number_of`, `text_of`, and `truth_of` read a value as another type without a change of it,
-  and `whole_number_of` reads a text as a number where it is one as a whole.
+  and `whole_number_of` reads a text as a number where it is one as a whole. `Number::into_value` makes a value of what
+  `number_of` answers.
 - `UnaryOperator::apply` and `BinaryOperator::apply`: the operators of SQL but for the comparisons, with integers that
   overflow to reals and with the three-valued logic. `ValueTooLong` is the one way they fail.
-- `Comparison` and `ValueOrder::new(affinity, collation, encoding)`: `holds` is a comparison of SQL, `None` for NULL,
-  and `compare` the order `ORDER BY` has.
+- `Comparison` and `ValueOrder::new(collation, encoding)`: `holds` is a comparison of SQL under an affinity, `None` for
+  NULL, and `compare` the order `ORDER BY` has.
 - `parse_real` and `parse_integer` read the start of a text as SQLite does and say how much of it they took;
   `real_text` is the text of a real, and `RealDigits` its digits, for `printf` and `round`.
 
