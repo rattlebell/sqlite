@@ -7,6 +7,7 @@ use rattlebell__sqlite_vfs::{MemoryVfs, SharedVfs, Vfs};
 use rattlebell__sqlite_wal::{CheckpointMode, WalError, WalSync, WalTransaction};
 
 use crate::logs::CHECKPOINT_MODES;
+use crate::pages::page;
 use crate::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
 
 use super::support::{marks, LoggedDatabase, LOG, SYNC_LEVELS};
@@ -31,11 +32,18 @@ pub fn run() {
         calls += refuse_every_call(|refusal| refuse_close(sync, refusal));
         check_order_of_commits(sync);
         check_order_of_checkpoints(sync);
+        for level_before in SYNC_LEVELS {
+            check_order_of_settling(level_before, sync);
+        }
+    }
+    for sync in [WalSync::Checkpoints, WalSync::Commits] {
+        calls += refuse_every_call(|refusal| refuse_settling(sync, refusal));
     }
     assert!(calls > 200, "{}", calls);
     check_end_of_failed_commit();
     check_torn_pages();
     check_repeated_preparation();
+    check_settling_beside_writer();
 }
 
 /// A database that holds `BEFORE` by two commits. Where `starts_anew` says so its file has them too, so that the next
@@ -287,7 +295,8 @@ fn check_calls(vfs: &WatchedVfs, sync: WalSync, calls: &[(&str, WalSync)]) {
 }
 
 /// `walFrames` of `wal.c`: the header of a new log is durable before a frame follows, and a commit once it answers. The
-/// port also syncs the folder of a log it opened, which the C library leaves to the file system layer (`unixSync`).
+/// port also syncs both files behind an open, since the last program may have written at a lower level, and the folder,
+/// which the C library leaves to the file system layer (`unixSync`).
 fn check_order_of_commits(sync: WalSync) {
     let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
     let files: SharedVfs = Arc::new(vfs.clone());
@@ -296,9 +305,11 @@ fn check_order_of_commits(sync: WalSync) {
 
     database.commit(&[(1, 1), (2, 2)], 2, sync).unwrap();
     let new_log = [
-        ("write test.db-wal", WalSync::Never),
         ("sync test.db-wal", WalSync::Checkpoints),
         ("sync folder of test.db-wal", WalSync::Checkpoints),
+        ("sync test.db", WalSync::Checkpoints),
+        ("write test.db-wal", WalSync::Never),
+        ("sync test.db-wal", WalSync::Checkpoints),
         ("write test.db-wal", WalSync::Never),
         ("write test.db-wal", WalSync::Never),
         ("sync test.db-wal", WalSync::Commits),
@@ -323,9 +334,11 @@ fn check_order_of_commits(sync: WalSync) {
     vfs.take_log();
     database.commit(&[(2, 8)], 3, sync).unwrap();
     let cut = [
-        ("truncate test.db-wal", WalSync::Never),
         ("sync test.db-wal", WalSync::Checkpoints),
         ("sync folder of test.db-wal", WalSync::Checkpoints),
+        ("sync test.db", WalSync::Checkpoints),
+        ("truncate test.db-wal", WalSync::Never),
+        ("sync test.db-wal", WalSync::Checkpoints),
         ("write test.db-wal", WalSync::Never),
         ("sync test.db-wal", WalSync::Commits),
     ];
@@ -386,4 +399,70 @@ fn check_order_of_checkpoints(sync: WalSync) {
     close.push(("delete test.db-wal", WalSync::Never));
     close.push(("sync folder of test.db-wal", WalSync::Checkpoints));
     check_calls(&vfs, sync, &close);
+}
+
+/// The calls that make durable what a step at `WalSync::Never` left: the log first, since an older one that comes back
+/// would go over the newer pages of the database file.
+fn settling_calls() -> [(&'static str, WalSync); 2] {
+    [("sync test.db-wal", WalSync::Checkpoints), ("sync test.db", WalSync::Checkpoints)]
+}
+
+/// A database whose last commit is durable and was copied at `level`, so that the next checkpoint has nothing to copy.
+fn copied_database(vfs: &WatchedVfs, level: WalSync) -> LoggedDatabase {
+    let mut database = new_database(vfs, true);
+    database.commit(&[(1, 5), (3, 6)], 4, WalSync::Commits).unwrap();
+    database.wal.checkpoint(&mut database.file, CheckpointMode::Passive, level).unwrap();
+    vfs.take_log();
+    database
+}
+
+/// A checkpoint at `sync` syncs both files behind a step at `WalSync::Never`, and once.
+fn check_order_of_settling(level_before: WalSync, sync: WalSync) {
+    let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let mut database = copied_database(&vfs, level_before);
+    let settling = if level_before == WalSync::Never { settling_calls().to_vec() } else { vec![] };
+    for calls in [settling, vec![]] {
+        database.wal.checkpoint(&mut database.file, CheckpointMode::Passive, sync).unwrap();
+        check_calls(&vfs, sync, &calls);
+    }
+}
+
+/// Beside a transaction that writes at `WalSync::Never`, a checkpoint above it syncs both files again after each step
+/// of that: its pages, its commit, which fails here, and its rollback, which cuts the log.
+fn check_settling_beside_writer() {
+    type Work = fn(&mut LoggedDatabase, &mut WalTransaction);
+    let steps: [Work; 4] = [
+        // The begin itself.
+        |_, _| {},
+        |database, writer| database.append(writer, &[(1, 0xe1)]).unwrap(),
+        |database, writer| assert!(database.wal.commit(writer, &[(page(2), &[0xe2; 1])], page(4)).is_err()),
+        |database, writer| database.wal.roll_back(writer).unwrap(),
+    ];
+    let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let mut database = copied_database(&vfs, WalSync::Commits);
+    let mut writer = database.begin_write(WalSync::Never).unwrap();
+    for step in steps {
+        step(&mut database, &mut writer);
+        vfs.take_log();
+        for calls in [settling_calls().to_vec(), vec![]] {
+            database.wal.checkpoint(&mut database.file, CheckpointMode::Passive, WalSync::Commits).unwrap();
+            check_calls(&vfs, WalSync::Commits, &calls);
+        }
+    }
+}
+
+/// Refuses a call of a checkpoint that settles what `WalSync::Never` left: the next one makes up for both syncs, unless
+/// both went through. Answers whether a call was refused.
+fn refuse_settling(sync: WalSync, refusal: Refusal) -> bool {
+    let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let mut database = copied_database(&vfs, WalSync::Never);
+    vfs.refuse(refusal);
+    let answer = database.wal.checkpoint(&mut database.file, CheckpointMode::Passive, sync);
+    let is_refused = vfs.lift_refusal();
+    assert_eq!(has_failed(&answer), is_refused, "{:?}", (sync, refusal));
+    let settling = settling_calls();
+    let is_settled = vfs.take_log().len() == settling.len();
+    database.wal.checkpoint(&mut database.file, CheckpointMode::Passive, sync).unwrap();
+    check_calls(&vfs, sync, if is_settled { &[] } else { &settling });
+    is_refused
 }

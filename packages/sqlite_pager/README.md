@@ -87,10 +87,12 @@ Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
 - `rattlebell__sqlite_btree` does not pass `convert_to` and `checkpoint` on yet: the package that runs the pragmas adds
   both to it. Until then a caller changes the mode before it gives the pager to the trees. The automatic checkpoint and
   the one at the drop work through the trees as they are.
-- When the log opens, the database file and the end of its journal are made durable, or, where `Synchronous` is `Off`
-  then or at a later write or checkpoint, before the next write or checkpoint at a higher level. The log has only the
-  pages of its own commits, so it cannot bring back what a power loss takes from the file, and a journal that came back
-  would be played over the newer pages of a checkpoint.
+- When the log opens, the end of a journal whose file is still there is made durable, or, where `Synchronous` is `Off`
+  then, before the first write or checkpoint at a higher level. Nothing else touches that file in WAL mode, and a
+  journal that a power loss brought back would be played over the newer pages of a checkpoint.
+- `Synchronous` may change from one transaction in WAL mode to the next. Before the first write or checkpoint above
+  `Off`, after the open of the log and again after each step at `Off`, `rattlebell__sqlite_wal` makes the log and the
+  database file durable.
 - A log that gives the database many more pages than the file and the log hold is `PagerError::Log` with
   `WalFault::PageCount` at the begin. No begin that fails leaves the log open, so nothing copies it into the database.
 - An empty database has no header to hold its mode, so `convert_to` answers `PagerError::Empty`: create it first.

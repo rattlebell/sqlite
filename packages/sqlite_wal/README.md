@@ -28,7 +28,7 @@ let geometry = PageGeometry::new(PageSize::new(512).unwrap(), 0).unwrap();
 let page = PageNumber::new(1).unwrap();
 let mut writer = wal.begin_read();
 let reader = wal.begin_read();
-wal.begin_write(&mut writer, geometry, WalSync::Commits).unwrap();
+wal.begin_write(&mut writer, &mut database, geometry, WalSync::Commits).unwrap();
 wal.commit(&mut writer, &[(page, &[7; 512])], page).unwrap();
 
 // Each transaction sees the last commit before its begin, and its own.
@@ -55,9 +55,9 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on files o
     `read_page(&transaction, page) -> Result<Option<Vec<u8>>, WalError>` gives `None` where the database file has the
     page. `last_page(&transaction, database_size) -> Result<Option<PageNumber>, WalError>` gives the last page of the
     database, or `None` where the size of its file counts, which has `database_size` bytes.
-  - Writing: `begin_write(&mut transaction, geometry, sync)`, then `append` for pages before the commit, which the
-    transaction may write again, and `commit(&mut transaction, pages, last_page)` or `roll_back(&mut transaction)`. The
-    transaction reads on after both.
+  - Writing: `begin_write(&mut transaction, database, geometry, sync)`, then `append` for pages before the commit, which
+    the transaction may write again, and `commit(&mut transaction, pages, last_page)` or `roll_back(&mut transaction)`.
+    The transaction reads on after both.
   - Checkpoints: `checkpoint(database, mode, sync)` gives a `CheckpointOutcome { is_busy, frame_count, backfilled }`.
   - `frame_count` and `page_size` tell of the committed frames.
 - `WalSync`: `Never`, `Checkpoints`, `Commits`, which are `PRAGMA synchronous` `OFF`, `NORMAL`, and `FULL` with `EXTRA`.
@@ -81,8 +81,10 @@ once.
 - **What a crash leaves.** A commit counts once its last frame is in the file whole. A torn frame, a wrong checksum, and
   a frame of an older log end the log there, as in SQLite. A crash of the program loses no commit. A power loss loses
   none with `WalSync::Commits`; with `Checkpoints` it may take back the newest ones, each as a whole; with `Never` it
-  may damage the database. Who raises the level after a checkpoint with `Never` makes the database file durable first,
-  because the log may start anew over frames whose pages the file does not have durably.
+  may damage the database.
+- **The level may change from one call to the next.** The first `begin_write`, `checkpoint`, or `close` above `Never`,
+  also behind an `open`, makes the log and then the database file durable. So from its `Ok` on, no power loss takes back
+  or damages what was written before it, whatever level wrote that, until something is written with `Never` again.
 - **A write that failed ends the writing.** The log may then hold a part of a page, which a commit would make valid. So
   once an `append` failed to write a page, `append` and `commit` answer `NotWriting` until `roll_back` or `end`, as
   after a `commit` that failed.
