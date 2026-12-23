@@ -112,6 +112,9 @@ Pages:
   `Cell::put_left_child(page, offset, left_child)` changes the page below a cell.
 - `CellPayload { length, local_start, local_length, first_overflow }`: `local_range()` is the part in the cell, and
   `put_first_overflow(page, first_overflow)` changes the first page of the overflow chain.
+- `CellFields { left_child, rowid, payload_length, local_start, local_length, first_overflow, length }`: what
+  `Cell::parse` reads with the same arguments, with the numbers of pages as they stand in the file. A 0 among them,
+  which `Cell::parse` refuses, is no `Err` here, for a check that goes on behind it.
 - `NewCell`: a new cell from `row(rowid, payload, geometry)` or `key(left_child, payload, geometry)`. It is `Whole` with
   its bytes, or `Spilling(SpillingCell)`: `spilled()` is the part for the overflow chain, and `into_bytes(first_overflow)`
   gives the cell once the chain has a first page. `NewCell::divider(left_child, rowid)` gives the bytes of a cell of an
