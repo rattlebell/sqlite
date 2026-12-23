@@ -81,6 +81,9 @@ once.
   a frame of an older log end the log there, as in SQLite. A crash of the program loses no commit. A power loss loses
   none with `WalSync::Commits`; with `Checkpoints` it may take back the newest ones, each as a whole; with `Never` it
   may damage the database.
+- **A write that failed ends the writing.** The log may then hold a part of a page, which a commit would make valid. So
+  once an `append` failed to write a page, `append` and `commit` answer `NotWriting` until `roll_back` or `end`, as
+  after a `commit` that failed.
 - **A commit that failed can be undone.** `roll_back` cuts its frames out of the file, where SQLite leaves them, because
   a crash would else bring back a transaction the caller was told is undone. Where that fails too, drop the `Wal`: the
   next `open` tells whether the commit counts.
