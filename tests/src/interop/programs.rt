@@ -1,39 +1,31 @@
-//! The commands over a `Machine` on a file of Linux, each a program built by hand and run as one statement. Those of
-//! `trees.rt` stand here with the same words, so that a script writes rows through either. The rest are statements of
-//! SQL over a table `(id INTEGER PRIMARY KEY, a UNIQUE, b NOT NULL)`, written as `sqlite3` plans them.
+//! The commands over a `Machine` on a file of Linux, each a program built by hand and run as one statement: those of
+//! `tree_operations.rt`, and statements of SQL over a table `(id INTEGER PRIMARY KEY, a UNIQUE, b NOT NULL)`, written
+//! as `sqlite3` plans them.
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{Collation, PageNumber, RecordReader, TextEncoding, Value};
-use rattlebell__sqlite_pager::PagerSettings;
+use rattlebell__sqlite_btree::TreeKind;
+use rattlebell__sqlite_format::{Collation, KeyColumn, PageNumber, RecordReader, TextEncoding, Value};
 use rattlebell__sqlite_vfs::LinuxVfs;
 use rattlebell__sqlite_vm::{
-    Affinity, Comparison, Condition, ConflictClause, ConstraintKind, DatabaseId, DatabaseUse, Direction, Failure,
-    HeaderField, IndexCursor, Instruction, Label, Machine, MachineSettings, Program, ProgramBuilder, Register,
-    RegisterComparison, RegisterRange, Root, RoutineBuilder, SeekBound, StatementId, TableCursor, TransactionAction,
-    TreeCursor, VmError,
+    Affinity, Comparison, Condition, ConflictClause, ConstraintKind, DatabaseUse, Direction, HeaderField, IndexCursor,
+    Instruction, Label, Machine, MachineSettings, Program, ProgramBuilder, Register, RegisterComparison, RegisterRange,
+    Root, RoutineBuilder, SeekBound, StatementId, TableCursor, TransactionAction, TreeCursor, VmError,
 };
 
-use super::words::{
-    describe_value, encoding_named, key_named, new_database_named, number, root_at, values_of, variant_named,
-};
-use crate::databases::open_btree_with;
-use crate::sqlite_btree::TREE_KINDS;
+use super::tree_operations::{answer_tree_command, TreeOperations};
+use super::trees;
+use super::words::{encoding_named, key_named, page_at, values_of, variant_named};
+use crate::pages::page;
 use crate::sqlite_vm::support::{
-    define_main, index_at, integer, load, load_all, load_one, push_emit, push_emit_entry, push_insert_key,
-    push_insert_row, push_walk, remaining_rows, table_at, text, Rows, READING, WRITING,
+    define_counting_main, define_main, define_transaction, index_at, integer, integers_of_rows, load, load_all,
+    load_one, push_emit, push_emit_entry, push_fail, push_insert_key, push_insert_row, push_walk, register_at,
+    remaining_rows, table_at, text, Rows, MAIN, READING, WRITING,
 };
 
-const MAIN: DatabaseId = DatabaseId::MAIN;
 const CLAUSES: [ConflictClause; 3] = [ConflictClause::Abort, ConflictClause::Fail, ConflictClause::Rollback];
 
-#[derive(Default)]
-pub struct ProgramsCommands {
-    /// There from the command `open` on.
-    connection: Option<Connection>,
-}
-
-struct Connection {
+pub struct Connection {
     machine: Machine,
     encoding: TextEncoding,
     /// The last statement if it failed, for the command `retry`.
@@ -57,39 +49,25 @@ enum OnConflict {
     Replace,
 }
 
-impl ProgramsCommands {
-    pub fn answer(&mut self, command: &str) -> Result<String, VmError> {
-        let words: Vec<&str> = command.split(' ').collect();
-        if let ["open", path, page_size, reserved, encoding, auto_vacuum] = words[..] {
-            let new_database = new_database_named(page_size, reserved, encoding, auto_vacuum);
-            let main = open_btree_with(Arc::new(LinuxVfs), path, new_database, PagerSettings::default());
-            self.connection = Some(Connection {
-                machine: Machine::new(Arc::new(LinuxVfs), main, MachineSettings::default()),
-                encoding: encoding_named(encoding),
-                failed: None,
-            });
-            return Ok(String::new());
-        }
-        self.connection.as_mut().expect("the first command is open").answer(&words)
-    }
-}
-
 impl Connection {
-    fn answer(&mut self, words: &[&str]) -> Result<String, VmError> {
-        let rows = match *words {
-            ["begin", "read"] => self.transact(&[READING], TransactionAction::Begin)?,
-            ["begin", "reserved"] => self.transact(&[WRITING], TransactionAction::Begin)?,
-            ["commit"] => self.transact(&[], TransactionAction::Commit)?,
-            ["rollback"] => self.transact(&[], TransactionAction::Rollback)?,
-            // After a commit or a rollback nothing reads any more, unlike with the trees.
-            ["end"] if !self.machine.is_in_transaction() => Vec::new(),
-            ["end"] => self.transact(&[], TransactionAction::Commit)?,
+    /// The operands are those of the trees, on which the machine stands.
+    pub fn open(operands: &[&str]) -> Result<Connection, VmError> {
+        let main = trees::open(operands).map_err(VmError::Btree)?;
+        Ok(Connection {
+            machine: Machine::new(Arc::new(LinuxVfs), main, MachineSettings::default()),
+            encoding: encoding_named(operands[3]),
+            failed: None,
+        })
+    }
+
+    pub fn answer(&mut self, words: &[&str]) -> Result<String, VmError> {
+        match *words {
             ["savepoint", name] => self.transact(&[], TransactionAction::Savepoint(name.to_string()))?,
             ["release", name] => self.transact(&[], TransactionAction::Release(name.to_string()))?,
             ["rollback_to", name] => self.transact(&[], TransactionAction::RollbackTo(name.to_string()))?,
             ["retry"] => {
                 let failed = self.failed.take().expect("the last statement failed");
-                self.run_statement(failed)?
+                expect_no_row(self.run_statement(failed)?);
             }
             ["counters"] => {
                 let counters = self.machine.counters();
@@ -98,116 +76,48 @@ impl Connection {
                     counters.changes, counters.total_changes, counters.last_insert_rowid
                 ));
             }
-            ["create", kind] => {
-                let root = self.write_number(|routine| {
-                    let into = routine.register();
-                    let kind = variant_named(&TREE_KINDS, kind);
-                    routine.push(Instruction::CreateTree { database: MAIN, kind, into });
-                    into
-                })?;
-                return Ok(root.to_string());
-            }
-            ["drop", root] => {
-                let from = self.write_number(|routine| {
-                    let into = routine.register();
-                    let root = Root::Page(root_at(root));
-                    routine.push(Instruction::DropTree { database: MAIN, root, into });
-                    into
-                })?;
-                return Ok(if from == 0 { String::new() } else { format!("{} {}", from, root) });
-            }
-            ["clear", root] => {
-                let count = self.write_number(|routine| {
-                    let cursor = table_at(routine, root_at(root), 0).into();
-                    let count = load_one(routine, integer(0));
-                    routine.push(Instruction::Clear { cursor, count: Some(count), is_counted: false });
-                    count
-                })?;
-                return Ok(count.to_string());
-            }
-            ["vacuum", pages] => {
-                return Ok(self.write_number(|routine| push_vacuum(routine, number(pages)))?.to_string());
-            }
-            ["set", "schema_cookie", value] => self.write(|routine| {
-                let value = load_one(routine, integer(number(value).into()));
-                routine.push(Instruction::WriteHeader { database: MAIN, field: HeaderField::SchemaCookie, value });
-            })?,
-            ["check", limit, roots] => return self.check_integrity(number(limit), roots),
-            ["rows", "table", root] => return self.describe_table(root_at(root)),
-            ["rows", "index", root] => return self.describe_index(root_at(root)),
-            ["insert_row", root, rowid, values] => self.write(|routine| {
-                let values = values_of(values);
-                let cursor = table_at(routine, root_at(root), values.len());
-                push_insert_row(routine, cursor, rowid.parse().unwrap(), &values);
-            })?,
-            ["insert_key", root, order, values] => self.write(|routine| {
-                let values = values_of(values);
-                let cursor = index_at(routine, root_at(root), key_named(order), values.len());
-                push_insert_key(routine, cursor, &values);
-            })?,
-            ["delete_row", root, rowid] => self.write(|routine| {
-                let cursor = table_at(routine, root_at(root), 0);
-                let rowid = load_one(routine, integer(rowid.parse().unwrap()));
-                routine.push(Instruction::RequireRow { cursor, rowid });
-                routine.push(Instruction::Delete { cursor: cursor.into(), is_counted: false });
-            })?,
-            ["delete_key", root, order, values] => self.write(|routine| {
-                let (key, values) = (key_named(order), values_of(values));
-                let cursor = index_at(routine, root_at(root), key.clone(), key.len());
-                let key = load_all(routine, &values);
-                routine.push(Instruction::DeleteKey { cursor, key });
-            })?,
             ["insert", on_conflict, target, rows] => {
                 let (on_conflict, target) = (on_conflict_named(on_conflict), target_named(target));
                 let rows: Vec<Vec<Value>> = rows.split(';').map(values_of).collect();
-                self.write(|routine| push_insert(routine, &target, on_conflict, &rows))?
+                self.write(|routine| push_insert(routine, &target, on_conflict, &rows))?;
             }
             ["move_rows", target, amount] => {
                 let (target, amount) = (target_named(target), amount.parse().unwrap());
-                self.write(|routine| push_move_rows(routine, &target, amount))?
+                self.write(|routine| push_move_rows(routine, &target, amount))?;
             }
             ["delete_above", target, bound] => {
                 let (target, bound) = (target_named(target), bound.parse().unwrap());
-                self.write(|routine| push_delete_above(routine, &target, bound))?
+                self.write(|routine| push_delete_above(routine, &target, bound))?;
             }
-            _ => panic!("no such command: {}", words.join(" ")),
-        };
-        assert!(rows.is_empty(), "a statement that answers nothing gave a row");
+            _ => return answer_tree_command(self, words),
+        }
         Ok(String::new())
+    }
+
+    /// Runs the statement that `write` writes, which gives out no row.
+    fn write(&mut self, write: impl FnOnce(&mut RoutineBuilder)) -> Result<(), VmError> {
+        self.write_rows(write).map(expect_no_row)
     }
 
     /// Runs the statement that `write` writes, which gives out the number in the register that comes back.
     fn write_number(&mut self, write: impl FnOnce(&mut RoutineBuilder) -> Register) -> Result<i64, VmError> {
-        let rows = self.write(|routine| {
+        let rows = self.write_rows(|routine| {
             let number = write(routine);
             push_emit(routine, number);
         })?;
-        let Value::Integer(number) = rows[0][0] else { panic!("{:?} is no number", rows) };
-        Ok(number)
+        Ok(integers_of_rows(rows)[0])
     }
 
-    /// Runs the statement that `write` writes up to its `Halt`, one whose changes `changes()` answers.
-    fn write(&mut self, write: impl FnOnce(&mut RoutineBuilder)) -> Result<Rows, VmError> {
-        let mut program = ProgramBuilder::new(self.encoding);
-        program.count_changes();
-        self.run(define_main(program, &[WRITING], |routine| {
-            write(routine);
-            routine.push(Instruction::Halt);
-        }))
+    fn write_rows(&mut self, write: impl FnOnce(&mut RoutineBuilder)) -> Result<Rows, VmError> {
+        self.run(define_counting_main(ProgramBuilder::new(self.encoding), &[WRITING], write))
     }
 
     fn read(&mut self, write: impl FnOnce(&mut RoutineBuilder)) -> Result<Rows, VmError> {
-        self.run(define_main(ProgramBuilder::new(self.encoding), &[READING], |routine| {
-            write(routine);
-            routine.push(Instruction::Halt);
-        }))
+        self.run(define_main(ProgramBuilder::new(self.encoding), &[READING], write))
     }
 
-    fn transact(&mut self, databases: &[DatabaseUse], action: TransactionAction) -> Result<Rows, VmError> {
-        self.run(define_main(ProgramBuilder::new(self.encoding), databases, |routine| {
-            routine.push(Instruction::Transaction { action });
-            routine.push(Instruction::Halt);
-        }))
+    fn transact(&mut self, databases: &[DatabaseUse], action: TransactionAction) -> Result<(), VmError> {
+        self.run(define_transaction(ProgramBuilder::new(self.encoding), databases, action)).map(expect_no_row)
     }
 
     fn run(&mut self, program: Arc<Program>) -> Result<Rows, VmError> {
@@ -226,38 +136,6 @@ impl Connection {
         }
         self.machine.finalize(statement)?;
         rows
-    }
-
-    /// The faults of the trees at `roots`, parted by bars.
-    fn check_integrity(&mut self, limit: u32, roots: &str) -> Result<String, VmError> {
-        let rows = self.read(|routine| {
-            let budget = load_one(routine, integer(limit.into()));
-            let into = routine.register();
-            let roots = roots.split(',').map(root_at).collect();
-            routine.push(Instruction::CheckIntegrity { database: MAIN, roots, budget, into });
-            push_emit(routine, into);
-        })?;
-        Ok(match &rows[0][0] {
-            Value::Null => String::new(),
-            // In the encoding of the database, of which an answer shows enough to be read.
-            Value::Text(lines) => String::from_utf8_lossy(lines).replace('\n', "|"),
-            _ => panic!("the faults are a text"),
-        })
-    }
-
-    fn describe_table(&mut self, root: PageNumber) -> Result<String, VmError> {
-        let rows = self.read_tree(|routine, column_count| table_at(routine, root, column_count).into())?;
-        let describe = |row: &Vec<Value>| {
-            let Value::Integer(rowid) = row[0] else { panic!("a rowid is an integer") };
-            format!("{}={}", rowid, describe_values(&row[1..]))
-        };
-        Ok(rows.iter().map(describe).collect::<Vec<_>>().join(";"))
-    }
-
-    fn describe_index(&mut self, root: PageNumber) -> Result<String, VmError> {
-        // A walk compares nothing, so the order stays out.
-        let rows = self.read_tree(|routine, column_count| index_at(routine, root, Vec::new(), column_count).into())?;
-        Ok(rows.iter().map(|row| describe_values(row)).collect::<Vec<_>>().join(";"))
     }
 
     /// The entries of a tree, column by column. How many it has says the record of its first entry, since a program
@@ -281,8 +159,133 @@ impl Connection {
     }
 }
 
-fn describe_values(values: &[Value]) -> String {
-    values.iter().map(|value| describe_value(value.as_value_ref())).collect::<Vec<_>>().join(",")
+impl TreeOperations for Connection {
+    type Error = VmError;
+
+    fn begin_reading(&mut self) -> Result<(), VmError> {
+        self.transact(&[READING], TransactionAction::Begin)
+    }
+
+    fn begin_writing(&mut self) -> Result<(), VmError> {
+        self.transact(&[WRITING], TransactionAction::Begin)
+    }
+
+    fn commit_changes(&mut self) -> Result<(), VmError> {
+        self.transact(&[], TransactionAction::Commit)
+    }
+
+    fn roll_back_changes(&mut self) -> Result<(), VmError> {
+        self.transact(&[], TransactionAction::Rollback)
+    }
+
+    fn end_transaction(&mut self) -> Result<(), VmError> {
+        // After a commit or a rollback nothing reads any more, unlike with a `Btree`.
+        if self.machine.is_in_transaction() { self.commit_changes() } else { Ok(()) }
+    }
+
+    fn create_empty_tree(&mut self, kind: TreeKind) -> Result<PageNumber, VmError> {
+        let root = self.write_number(|routine| {
+            let into = routine.register();
+            routine.push(Instruction::CreateTree { database: MAIN, kind, into });
+            into
+        })?;
+        Ok(page(root as u32))
+    }
+
+    fn drop_whole_tree(&mut self, root: PageNumber) -> Result<Option<PageNumber>, VmError> {
+        let moved_from = self.write_number(|routine| {
+            let into = routine.register();
+            routine.push(Instruction::DropTree { database: MAIN, root: Root::Page(root), into });
+            into
+        })?;
+        Ok((moved_from != 0).then(|| page(moved_from as u32)))
+    }
+
+    fn clear_entries(&mut self, root: PageNumber) -> Result<u64, VmError> {
+        let count = self.write_number(|routine| {
+            let cursor = table_at(routine, root, 0).into();
+            let count = load_one(routine, integer(0));
+            routine.push(Instruction::Clear { cursor, count: Some(count), is_counted: false });
+            count
+        })?;
+        Ok(count as u64)
+    }
+
+    fn give_back_pages(&mut self, limit: u32) -> Result<u32, VmError> {
+        Ok(self.write_number(|routine| push_vacuum(routine, limit))? as u32)
+    }
+
+    fn set_schema_cookie(&mut self, cookie: u32) -> Result<(), VmError> {
+        self.write(|routine| {
+            let value = load_one(routine, integer(cookie.into()));
+            routine.push(Instruction::WriteHeader { database: MAIN, field: HeaderField::SchemaCookie, value });
+        })
+    }
+
+    fn find_faults(&mut self, roots: Vec<PageNumber>, limit: u32) -> Result<Vec<String>, VmError> {
+        let rows = self.read(|routine| {
+            let budget = load_one(routine, integer(limit.into()));
+            let into = routine.register();
+            routine.push(Instruction::CheckIntegrity { database: MAIN, roots, budget, into });
+            push_emit(routine, into);
+        })?;
+        Ok(match &rows[0][0] {
+            Value::Null => Vec::new(),
+            // In the encoding of the database, of which an answer shows enough to be read.
+            Value::Text(lines) => String::from_utf8_lossy(lines).split('\n').map(str::to_string).collect(),
+            _ => panic!("the faults are a text"),
+        })
+    }
+
+    fn read_rows(&mut self, root: PageNumber) -> Result<Vec<(i64, Vec<Value>)>, VmError> {
+        let rows = self.read_tree(|routine, column_count| table_at(routine, root, column_count).into())?;
+        let part_rowid = |mut row: Vec<Value>| {
+            let Value::Integer(rowid) = row.remove(0) else { panic!("a rowid is an integer") };
+            (rowid, row)
+        };
+        Ok(rows.into_iter().map(part_rowid).collect())
+    }
+
+    fn read_keys(&mut self, root: PageNumber) -> Result<Vec<Vec<Value>>, VmError> {
+        // A walk compares nothing, so the order stays out.
+        self.read_tree(|routine, column_count| index_at(routine, root, Vec::new(), column_count).into())
+    }
+
+    fn put_row(&mut self, root: PageNumber, rowid: i64, values: &[Value]) -> Result<(), VmError> {
+        self.write(|routine| {
+            let cursor = table_at(routine, root, values.len());
+            push_insert_row(routine, cursor, rowid, values);
+        })
+    }
+
+    fn put_key(&mut self, root: PageNumber, key: Vec<KeyColumn>, values: &[Value]) -> Result<(), VmError> {
+        self.write(|routine| {
+            let cursor = index_at(routine, root, key, values.len());
+            push_insert_key(routine, cursor, values);
+        })
+    }
+
+    fn delete_row(&mut self, root: PageNumber, rowid: i64) -> Result<(), VmError> {
+        self.write(|routine| {
+            let cursor = table_at(routine, root, 0);
+            let rowid = load_one(routine, integer(rowid));
+            routine.push(Instruction::RequireRow { cursor, rowid });
+            routine.push(Instruction::Delete { cursor: cursor.into(), is_counted: false });
+        })
+    }
+
+    fn delete_key(&mut self, root: PageNumber, key: Vec<KeyColumn>, values: &[Value]) -> Result<(), VmError> {
+        self.write(|routine| {
+            let column_count = key.len();
+            let cursor = index_at(routine, root, key, column_count);
+            let key = load_all(routine, values);
+            routine.push(Instruction::DeleteKey { cursor, key });
+        })
+    }
+}
+
+fn expect_no_row(rows: Rows) {
+    assert!(rows.is_empty(), "a statement that answers nothing gave a row");
 }
 
 fn on_conflict_named(word: &str) -> OnConflict {
@@ -298,9 +301,9 @@ fn target_named(words: &str) -> Target<'_> {
     let words: Vec<&str> = words.split(',').collect();
     Target {
         name: words[0],
-        table: root_at(words[1]),
-        index: root_at(words[2]),
-        sequence: words.get(3).map(|root| root_at(root)),
+        table: page_at(words[1]),
+        index: page_at(words[2]),
+        sequence: words.get(3).map(|root| page_at(root)),
     }
 }
 
@@ -309,10 +312,6 @@ fn open_target(routine: &mut RoutineBuilder, target: &Target<'_>) -> (TableCurso
     let table = table_at(routine, target.table, 3);
     let index = index_at(routine, target.index, key_named("binary:asc,binary:asc"), 2);
     (table, index)
-}
-
-fn at(registers: RegisterRange, index: usize) -> Register {
-    registers.get(index).unwrap()
 }
 
 /// Gives back up to `pages` pages, whose number the register gets. `PRAGMA incremental_vacuum`.
@@ -329,11 +328,6 @@ fn push_vacuum(routine: &mut RoutineBuilder, pages: u32) -> Register {
     routine.push(Instruction::Jump { to: each });
     routine.place(end);
     freed
-}
-
-fn push_fail(routine: &mut RoutineBuilder, clause: ConflictClause, kind: ConstraintKind, column: String) {
-    let failure = Failure::Constraint { kind, detail: Some(column) };
-    routine.push(Instruction::Fail { clause, failure });
 }
 
 /// Jumps where the comparison of two registers holds and none of them is NULL.
@@ -366,8 +360,8 @@ fn push_store(
 ) {
     let key = routine.registers(2);
     let record = routine.register();
-    routine.push(Instruction::Copy { from: at(row, 1).into(), into: at(key, 0).into() });
-    routine.push(Instruction::Copy { from: rowid.into(), into: at(key, 1).into() });
+    routine.push(Instruction::Copy { from: register_at(row, 1).into(), into: register_at(key, 0).into() });
+    routine.push(Instruction::Copy { from: rowid.into(), into: register_at(key, 1).into() });
     routine.push(Instruction::MakeRecord { values: key, affinities: None, into: record });
     routine.push(Instruction::InsertKey { cursor: index, record, is_counted: false });
     routine.push(Instruction::MakeRecord { values: row, affinities: None, into: record });
@@ -387,7 +381,7 @@ fn push_insert(routine: &mut RoutineBuilder, target: &Target<'_>, on_conflict: O
     routine.place(first);
     for row in rows {
         for (column, value) in row.iter().enumerate() {
-            load(routine, value.clone(), at(given, column));
+            load(routine, value.clone(), register_at(given, column));
         }
         routine.push(Instruction::Yield { coroutine });
     }
@@ -396,7 +390,7 @@ fn push_insert(routine: &mut RoutineBuilder, target: &Target<'_>, on_conflict: O
     let rowid = routine.register();
     // The first column is the rowid, for which the record holds NULL.
     let row = routine.registers(3);
-    let (a, b) = (at(row, 1), at(row, 2));
+    let (a, b) = (register_at(row, 1), register_at(row, 2));
     routine.place(next);
     routine.push(Instruction::Resume { coroutine, if_ended: end });
     routine.push(Instruction::Copy { from: given, into: row.part(1, 2).unwrap() });
@@ -412,16 +406,14 @@ fn push_insert(routine: &mut RoutineBuilder, target: &Target<'_>, on_conflict: O
             routine.push(Instruction::JumpIf { condition: Condition::NoNull { registers: b.into() }, to: filled });
             // No row to replace stands behind a NULL, so REPLACE is ABORT there.
             let clause = if let OnConflict::Fail(clause) = on_conflict { clause } else { ConflictClause::Abort };
-            push_fail(routine, clause, ConstraintKind::NotNull, format!("{}.b", target.name));
+            push_fail(routine, clause, ConstraintKind::NotNull);
             routine.place(filled);
         }
     }
 
     push_seek_conflict(routine, index, a, free);
     match on_conflict {
-        OnConflict::Fail(clause) => {
-            push_fail(routine, clause, ConstraintKind::Unique, format!("{}.a", target.name));
-        }
+        OnConflict::Fail(clause) => push_fail(routine, clause, ConstraintKind::Unique),
         OnConflict::Ignore => routine.push(Instruction::Jump { to: next }),
         OnConflict::Replace => {
             let other = routine.register();
@@ -458,12 +450,12 @@ fn push_read_sequence(routine: &mut RoutineBuilder, table_name: &str, root: Page
     let cursor = table_at(routine, root, 2);
     let values = routine.registers(2);
     let (previous, rowid, name) = (routine.register(), routine.register(), routine.register());
-    let sequence = Sequence { cursor, values, highest: at(values, 1), previous, rowid };
+    let sequence = Sequence { cursor, values, highest: register_at(values,1), previous, rowid };
     let (found, ready) = (routine.label(), routine.label());
-    load(routine, text(table_name), at(values, 0));
+    load(routine, text(table_name), register_at(values,0));
     push_walk(routine, cursor, Direction::Forwards, |routine| {
         routine.push(Instruction::Column { cursor: cursor.into(), column: 0, missing: Value::Null, into: name });
-        push_jump_if(routine, name, Comparison::Equal, at(values, 0), found);
+        push_jump_if(routine, name, Comparison::Equal, register_at(values,0), found);
     });
     load(routine, integer(0), sequence.highest);
     routine.push(Instruction::Jump { to: ready });
@@ -498,7 +490,6 @@ fn push_move_rows(routine: &mut RoutineBuilder, target: &Target<'_>, amount: i64
     let row_set = routine.row_set();
     let (old, new, other) = (routine.register(), routine.register(), routine.register());
     let row = routine.registers(3);
-    let old_key = routine.registers(2);
     push_walk(routine, table, Direction::Forwards, |routine| {
         routine.push(Instruction::Rowid { cursor: table, into: old });
         routine.push(Instruction::AddToRowSet { row_set, rowid: old });
@@ -510,34 +501,36 @@ fn push_move_rows(routine: &mut RoutineBuilder, target: &Target<'_>, amount: i64
     routine.push(Instruction::NextOfRowSet { row_set, into: old, if_empty: end });
     routine.push(seek(old, each));
     for column in [1, 2] {
-        let into = at(row, column);
+        let into = register_at(row, column);
         routine.push(Instruction::Column { cursor: table.into(), column, missing: Value::Null, into });
     }
     routine.push(Instruction::Copy { from: old.into(), into: new.into() });
     routine.push(Instruction::AddTo { register: new, amount });
     routine.push(seek(new, is_new));
-    push_fail(routine, ConflictClause::Abort, ConstraintKind::PrimaryKey, format!("{}.id", target.name));
+    push_fail(routine, ConflictClause::Abort, ConstraintKind::PrimaryKey);
 
     routine.place(is_new);
-    push_seek_conflict(routine, index, at(row, 1), free);
+    push_seek_conflict(routine, index, register_at(row, 1), free);
     routine.push(Instruction::Column { cursor: index.into(), column: 1, missing: Value::Null, into: other });
     push_jump_if(routine, other, Comparison::Equal, old, free);
-    push_fail(routine, ConflictClause::Abort, ConstraintKind::Unique, format!("{}.a", target.name));
+    push_fail(routine, ConflictClause::Abort, ConstraintKind::Unique);
 
     routine.place(free);
     routine.push(seek(old, each));
-    push_delete_key(routine, (table, index), old_key);
-    routine.push(Instruction::Delete { cursor: table.into(), is_counted: false });
+    push_delete_row(routine, (table, index), false);
     push_store(routine, (table, index), (new, row), false);
     routine.push(Instruction::Jump { to: each });
     routine.place(end);
 }
 
-/// Takes the entry of the row the table stands on out of the index.
-fn push_delete_key(routine: &mut RoutineBuilder, (table, index): (TableCursor, IndexCursor), key: RegisterRange) {
-    routine.push(Instruction::Column { cursor: table.into(), column: 1, missing: Value::Null, into: at(key, 0) });
-    routine.push(Instruction::Rowid { cursor: table, into: at(key, 1) });
+/// Deletes the row the table stands on, with its entry in the index.
+fn push_delete_row(routine: &mut RoutineBuilder, (table, index): (TableCursor, IndexCursor), is_counted: bool) {
+    let key = routine.registers(2);
+    let (a, rowid) = (register_at(key, 0), register_at(key, 1));
+    routine.push(Instruction::Column { cursor: table.into(), column: 1, missing: Value::Null, into: a });
+    routine.push(Instruction::Rowid { cursor: table, into: rowid });
     routine.push(Instruction::DeleteKey { cursor: index, key });
+    routine.push(Instruction::Delete { cursor: table.into(), is_counted });
 }
 
 /// `DELETE FROM <table> WHERE b > <bound>`, which takes each row out while the scan stands on it.
@@ -545,13 +538,11 @@ fn push_delete_above(routine: &mut RoutineBuilder, target: &Target<'_>, bound: i
     let (table, index) = open_target(routine, target);
     let bound = load_one(routine, integer(bound));
     let b = routine.register();
-    let key = routine.registers(2);
     push_walk(routine, table, Direction::Forwards, |routine| {
         let kept = routine.label();
         routine.push(Instruction::Column { cursor: table.into(), column: 2, missing: Value::Null, into: b });
         push_jump_if(routine, b, Comparison::LessOrEqual, bound, kept);
-        push_delete_key(routine, (table, index), key);
-        routine.push(Instruction::Delete { cursor: table.into(), is_counted: true });
+        push_delete_row(routine, (table, index), true);
         routine.place(kept);
     });
 }
