@@ -9,13 +9,15 @@ use crate::core::comparison::ValueOrder;
 use crate::core::conversion::Affinity;
 use crate::core::database::{Access, DatabaseId};
 use crate::function::{AggregateFunction, ScalarFunction, WindowFunction};
-use crate::program::check::BuildError;
+use crate::program::check::{check_routine, BuildError, BuildFault, Misplacement, ProgramFacts, MAIN};
 use crate::program::handle::{
-    AccumulatorId, CoroutineId, EphemeralIndex, EphemeralTable, IndexCursor, Label, Register, RegisterRange, RoutineId,
-    RowSetId, ScalarCall, SorterCursor, SubroutineId, TableCursor,
+    AccumulatorId, CoroutineId, EphemeralIndex, EphemeralTable, IndexCursor, Label, Place, Register, RegisterRange,
+    RoutineId, RowSetId, ScalarCall, SorterCursor, SubroutineId, TableCursor,
 };
 use crate::program::instruction::Instruction;
-use crate::program::Program;
+use crate::program::{
+    AccumulatorDeclaration, CursorDeclaration, CursorSource, Program, Routine, ScalarDeclaration,
+};
 
 /// What a program does with a database. The machine begins that before the first instruction. `OP_Transaction`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -89,140 +91,278 @@ pub enum AccumulatorFunction {
 /// Builds a program: names its routines, takes each once it is written, and checks them all together.
 pub struct ProgramBuilder {
     encoding: TextEncoding,
+    databases: Vec<DatabaseUse>,
+    parameter_count: usize,
+    counts_changes: bool,
+    routines: Vec<NamedRoutine>,
+    /// The first routine it was given that it never named.
+    unnamed: Option<RoutineId>,
+}
+
+/// A routine of a program that is being built.
+struct NamedRoutine {
+    name: String,
+    argument_count: usize,
+    written: Option<RoutineBuilder>,
+    is_written_twice: bool,
 }
 
 impl ProgramBuilder {
     /// A builder for databases whose texts are in `encoding`.
     pub fn new(encoding: TextEncoding) -> ProgramBuilder {
-        ProgramBuilder { encoding }
+        ProgramBuilder {
+            encoding,
+            databases: Vec::new(),
+            parameter_count: 0,
+            counts_changes: false,
+            routines: Vec::new(),
+            unnamed: None,
+        }
     }
 
     /// Names a routine that takes `argument_count` arguments. It can be invoked before it is written, also by itself.
     /// `name` is for EXPLAIN alone. The first routine is the main one, which a statement runs.
     pub fn routine(&mut self, name: impl Into<String>, argument_count: usize) -> RoutineId {
-        todo!()
+        let id = RoutineId(self.routines.len());
+        self.routines.push(NamedRoutine {
+            name: name.into(),
+            argument_count,
+            written: None,
+            is_written_twice: false,
+        });
+        id
     }
 
     /// A builder for the routine `routine`, which `define` takes back.
     pub fn write_routine(&self, routine: RoutineId) -> RoutineBuilder {
-        todo!()
+        // A routine of another program is written all the same, and `build` refuses it.
+        let (name, argument_count) = match self.routines.get(routine.0) {
+            Some(named) => (named.name.clone(), named.argument_count),
+            None => (String::new(), 0),
+        };
+        RoutineBuilder {
+            id: routine,
+            encoding: self.encoding,
+            labels: Vec::new(),
+            misplacement: None,
+            body: Routine {
+                name,
+                argument_count,
+                register_count: argument_count,
+                cursors: Vec::new(),
+                ephemeral_tables: 0,
+                ephemeral_indexes: Vec::new(),
+                row_sets: 0,
+                accumulators: Vec::new(),
+                scalar_calls: Vec::new(),
+                coroutines: 0,
+                subroutines: 0,
+                labels: Vec::new(),
+                instructions: Vec::new(),
+            },
+        }
     }
 
     /// Takes the routine `written`.
     pub fn define(&mut self, written: RoutineBuilder) {
-        todo!()
+        match self.routines.get_mut(written.id.0) {
+            None => self.unnamed = self.unnamed.or(Some(written.id)),
+            Some(named) if named.written.is_some() => named.is_written_twice = true,
+            Some(named) => named.written = Some(written),
+        }
     }
 
     /// Names a database the program uses.
     pub fn use_database(&mut self, database: DatabaseUse) {
-        todo!()
+        self.databases.push(database);
     }
 
-    /// Says how many parameters the statement has. Without a call it has none.
+    /// Says how many parameters the statement has, at most 32766. Without a call it has none.
     pub fn set_parameter_count(&mut self, count: usize) {
-        todo!()
+        self.parameter_count = count;
     }
 
     /// Says that the statement is an `INSERT`, `UPDATE`, or `DELETE`, whose changes `changes()` answers afterwards.
     /// `sqlite3VdbeCountChanges`.
     pub fn count_changes(&mut self) {
-        todo!()
+        self.counts_changes = true;
     }
 
-    /// Checks the program. An operand that is wrong in any way is an `Err`, so none can fail while the program runs.
+    /// Checks the program. An operand that is wrong in any way is an `Err`, so none can fail while the program runs. Of
+    /// several faults it is the first: those of the program as a whole, then routine by routine those of the routine as
+    /// a whole, those of its instructions in their order, and what it has that no instruction names.
     pub fn build(self) -> Result<Program, BuildError> {
-        todo!()
+        let argument_counts: Vec<usize> = self.routines.iter().map(|named| named.argument_count).collect();
+        let main = self.routines.first().and_then(|named| named.written.as_ref());
+        let facts = ProgramFacts {
+            databases: &self.databases,
+            parameter_count: self.parameter_count,
+            argument_counts: &argument_counts,
+            main_register_count: main.map_or(0, |written| written.body.register_count),
+        };
+        facts.check().map_err(|fault| BuildError { routine: None, instruction: None, fault })?;
+
+        let mut routines = Vec::new();
+        for (index, named) in self.routines.into_iter().enumerate() {
+            let id = RoutineId(index);
+            let written = named
+                .take_written(self.encoding)
+                .map_err(|fault| BuildError { routine: Some(id), instruction: None, fault })?;
+            let misplacement = written.misplacement;
+            let routine = written.into_routine();
+            check_routine(&facts, id, &routine, misplacement)?;
+            routines.push(routine);
+        }
+        if let Some(routine) = self.unnamed {
+            let fault = BuildFault::ForeignRoutine;
+            return Err(BuildError { routine: Some(routine), instruction: None, fault });
+        }
+
+        Ok(Program {
+            encoding: self.encoding,
+            databases: self.databases,
+            parameter_count: self.parameter_count,
+            counts_changes: self.counts_changes,
+            routines,
+            main: MAIN,
+        })
+    }
+}
+
+impl NamedRoutine {
+    /// What was written for it, which is of another program if it does not fit what this one named.
+    fn take_written(self, encoding: TextEncoding) -> Result<RoutineBuilder, BuildFault> {
+        let written = self.written.ok_or(BuildFault::NotDefined)?;
+        if self.is_written_twice {
+            return Err(BuildFault::DefinedTwice);
+        }
+        let is_own = written.encoding == encoding
+            && written.body.name == self.name
+            && written.body.argument_count == self.argument_count;
+        if is_own {
+            Ok(written)
+        } else {
+            Err(BuildFault::ForeignRoutine)
+        }
     }
 }
 
 /// Writes a routine: gives out its registers, cursors, and labels, and takes its instructions in their order. A handle
 /// it gives out is good in this routine alone.
 pub struct RoutineBuilder {
-    routine: RoutineId,
+    id: RoutineId,
     encoding: TextEncoding,
+    /// The address each label was placed at.
+    labels: Vec<Option<usize>>,
+    /// The first label that could not be placed.
+    misplacement: Option<Misplacement>,
+    /// The routine so far, but for its labels.
+    body: Routine,
 }
 
 impl RoutineBuilder {
     /// The registers the arguments come in.
     pub fn arguments(&self) -> RegisterRange {
-        todo!()
+        RegisterRange { start: self.handle(0), length: self.body.argument_count }
     }
 
     /// A new register.
     pub fn register(&mut self) -> Register {
-        todo!()
+        Register(self.registers(1).start)
     }
 
-    /// New registers that follow each other.
+    /// New registers that follow each other. With its arguments a routine has at most 16777216.
     pub fn registers(&mut self, count: usize) -> RegisterRange {
-        todo!()
+        // Past the limit, which `build` refuses, the range still ends within a `usize`, so that `get` cannot overflow.
+        let start = self.body.register_count.min(usize::MAX - count);
+        self.body.register_count = self.body.register_count.saturating_add(count);
+        RegisterRange { start: self.handle(start), length: count }
     }
 
     /// A new label, which `place` puts somewhere.
     pub fn label(&mut self) -> Label {
-        todo!()
+        self.labels.push(None);
+        Label(self.handle(self.labels.len() - 1))
     }
 
     /// Puts `label` in front of the next instruction.
     pub fn place(&mut self, label: Label) {
-        todo!()
+        let address = self.body.instructions.len();
+        let is_own = label.0.routine == self.id.0;
+        let fault = match self.labels.get_mut(label.0.index).filter(|_| is_own) {
+            Some(place) if place.is_none() => {
+                *place = Some(address);
+                return;
+            }
+            Some(_) => BuildFault::PlacedTwice,
+            None => BuildFault::ForeignHandle { operand: "label" },
+        };
+        self.misplacement = self.misplacement.or(Some(Misplacement { address, fault }));
     }
 
     /// Adds an instruction.
     pub fn push(&mut self, instruction: Instruction) {
-        todo!()
+        self.body.instructions.push(instruction);
     }
 
-    /// A new cursor on a table whose records have `column_count` columns. It opens with its first use and stands on no
-    /// row until it moves.
+    /// A new cursor on a table whose records have `column_count` columns, at most 65535. It opens with its first use
+    /// and stands on no row until it moves.
     pub fn table_cursor(&mut self, source: TableSource, column_count: usize) -> TableCursor {
-        todo!()
+        TableCursor(self.declare_cursor(CursorSource::Table(source), column_count))
     }
 
-    /// A new cursor on an index whose records have `column_count` columns, with the rowid at their end. It opens with
-    /// its first use and stands on no entry until it moves.
+    /// A new cursor on an index whose records have `column_count` columns, at most 65535, with the rowid at their end.
+    /// It opens with its first use and stands on no entry until it moves.
     pub fn index_cursor(&mut self, source: IndexSource, column_count: usize) -> IndexCursor {
-        todo!()
+        IndexCursor(self.declare_cursor(CursorSource::Index(source), column_count))
     }
 
     /// A new table of the routine, empty with each call of it.
     pub fn ephemeral_table(&mut self) -> EphemeralTable {
-        todo!()
+        self.body.ephemeral_tables += 1;
+        EphemeralTable(self.handle(self.body.ephemeral_tables - 1))
     }
 
     /// A new index of the routine by `key`, empty with each call of it.
     pub fn ephemeral_index(&mut self, key: Vec<KeyColumn>) -> EphemeralIndex {
-        todo!()
+        self.body.ephemeral_indexes.push(key);
+        EphemeralIndex(self.handle(self.body.ephemeral_indexes.len() - 1))
     }
 
-    /// A new sorter of records with `column_count` columns by `key`, which are their first ones. `OP_SorterOpen`.
+    /// A new sorter of records with `column_count` columns, at most 65535, by `key`, which are their first ones.
+    /// `OP_SorterOpen`.
     pub fn sorter(&mut self, key: Vec<KeyColumn>, column_count: usize) -> SorterCursor {
-        todo!()
+        SorterCursor(self.declare_cursor(CursorSource::Sorter { key }, column_count))
     }
 
     /// A new set of rowids, empty with each call of the routine.
     pub fn row_set(&mut self) -> RowSetId {
-        todo!()
+        self.body.row_sets += 1;
+        RowSetId(self.handle(self.body.row_sets - 1))
     }
 
     /// A new accumulator of `function`, whose arguments compare by `collation`.
     pub fn accumulator(&mut self, function: AccumulatorFunction, collation: Collation) -> AccumulatorId {
-        todo!()
+        self.body.accumulators.push(AccumulatorDeclaration { function, collation });
+        AccumulatorId(self.handle(self.body.accumulators.len() - 1))
     }
 
     /// `function` for calls whose arguments compare by `collation`.
     pub fn scalar_call(&mut self, function: Arc<dyn ScalarFunction + Send + Sync>, collation: Collation) -> ScalarCall {
-        todo!()
+        self.body.scalar_calls.push(ScalarDeclaration { function, collation });
+        ScalarCall(self.handle(self.body.scalar_calls.len() - 1))
     }
 
     /// A new coroutine, not started.
     pub fn coroutine(&mut self) -> CoroutineId {
-        todo!()
+        self.body.coroutines += 1;
+        CoroutineId(self.handle(self.body.coroutines - 1))
     }
 
     /// A new subroutine.
     pub fn subroutine(&mut self) -> SubroutineId {
-        todo!()
+        self.body.subroutines += 1;
+        SubroutineId(self.handle(self.body.subroutines - 1))
     }
 
     /// The order of keys by `key` for `KeySource::Registers`.
@@ -233,5 +373,22 @@ impl RoutineBuilder {
     /// The order of values for a comparison.
     pub fn value_order(&self, affinity: Affinity, collation: Collation) -> Arc<ValueOrder> {
         Arc::new(ValueOrder::new(affinity, collation, self.encoding))
+    }
+
+    fn handle(&self, index: usize) -> Place {
+        Place { routine: self.id.0, index }
+    }
+
+    fn declare_cursor(&mut self, source: CursorSource, column_count: usize) -> Place {
+        self.body.cursors.push(CursorDeclaration { source, column_count });
+        self.handle(self.body.cursors.len() - 1)
+    }
+
+    /// The routine with the address of each label. One without a place gets the end, where the check finds no
+    /// instruction either.
+    fn into_routine(self) -> Routine {
+        let end = self.body.instructions.len();
+        let labels = self.labels.into_iter().map(|address| address.unwrap_or(end)).collect();
+        Routine { labels, ..self.body }
     }
 }
