@@ -14,7 +14,7 @@ Reads the rows on a leaf of a table:
 ```rust
 use rattlebell__sqlite_format::{
     encode_record, Cell, FormatError, NewCell, PageGeometry, PageHeader, PageNumber, PageRole, PageSize, RecordReader,
-    SchemaFormat, ValueRef,
+    SchemaFormat, TreeKind, ValueRef,
 };
 
 fn rowids(page: &[u8], number: PageNumber, geometry: &PageGeometry) -> Result<Vec<i64>, FormatError> {
@@ -22,7 +22,7 @@ fn rowids(page: &[u8], number: PageNumber, geometry: &PageGeometry) -> Result<Ve
     let mut rowids = Vec::new();
     for index in 0..header.cell_count {
         let offset = header.cell_offset(page, index)?;
-        rowids.extend(Cell::parse(page, offset, header.kind(), geometry)?.rowid());
+        rowids.extend(Cell::parse(page, offset, header.kind(), geometry)?.rowid);
     }
     Ok(rowids)
 }
@@ -36,7 +36,8 @@ let NewCell::Whole(cell) = NewCell::row(42, &row, &geometry) else {
 };
 
 let mut page = vec![0; 512];
-let mut header = PageHeader::empty(PageRole::TableLeaf, number, &geometry);
+let leaf = PageRole { tree: TreeKind::Table, right_child: None };
+let mut header = PageHeader::empty(leaf, number, &geometry);
 header.content_start -= cell.len();
 header.cell_count = 1;
 page[header.content_start..].copy_from_slice(&cell);
@@ -57,8 +58,9 @@ Places and numbers:
   `reserved`, `local_payload(kind, payload_length)`, `overflow_capacity`, `overflow_page_count(kind, payload_length)`,
   `lock_byte_page`, `offset_of(page)`, and for a database with auto-vacuum `map_page_for(page)`, the page of the pointer
   map with the entry of a page, and `is_map_page(page)`.
+- `TreeKind`: `Table` or `Index`, what a tree holds.
 - `PageKind`: `TableInterior`, `TableLeaf`, `IndexInterior`, `IndexLeaf`, with `from_flags`, `flags`, `is_leaf`, and
-  `is_table`.
+  `tree`, the `TreeKind` of its tree.
 - `PageSet`: a set of page numbers, small also for a few pages of a large file. `new`, `insert`, `contains`, `len`.
 - `Varint { value, length }`: `read(bytes)`, `length_of(value)`, and `append(value, bytes)`. `get_u16`, `get_u32`,
   `put_u16`, and `put_u32` are the big-endian numbers of the format.
@@ -76,9 +78,9 @@ The database header:
 
 Records and their order:
 
-- `Value<Bytes = Vec<u8>>`: `Null`, `Integer(i64)`, `Real(f64)`, `Text(Bytes)`, `Blob(Bytes)`; a text is the raw bytes in
-  the encoding of the database, which may be damaged. `ValueRef<'a>` is `Value<&'a [u8]>`. `ValueRef::to_value()` copies
-  the bytes, and `Value::as_value_ref()` lends them.
+- `Value<Bytes = Vec<u8>>`: `Null`, `Integer(i64)`, `Real(f64)`, `Text(Bytes)`, `Blob(Bytes)`; a text is the raw bytes
+  in the encoding of the database, which may be damaged. `ValueRef<'a>` is `Value<&'a [u8]>`. `ValueRef::to_value()`
+  copies the bytes, and `Value::as_value_ref()` lends them.
 - `encode_record(values, schema_format) -> Vec<u8>`: the record as SQLite writes it. The integers 0 and 1 take no
   content from schema format 4 on, and a NaN is written as NULL.
 - `RecordReader::new(record)`: an iterator of `Result<ValueRef<'_>, RecordError>` that reads each value when it is asked
@@ -96,31 +98,28 @@ Records and their order:
 
 Pages:
 
-- `PageRole<Child = PageNumber>`: `TableInterior { right_child }`, `TableLeaf`, `IndexInterior { right_child }`,
-  `IndexLeaf`; the kind of a page with the page an interior one names beside its cells.
-- `PageHeader<Child = PageNumber>`: the header of a page of a tree. `parse(page, number, geometry)`,
-  `empty(role, number, geometry)`, and `write_to(page)`. Fields `role`, `first_free_block`, `cell_count`,
-  `content_start`, and `fragmented_bytes`; `kind()` and `right_child()` answer from the role.
-  - `parse_unlinked(page, number, geometry)`: the same as a `PageHeader<u32>`, with the number of the right child as it
-    stands in the file. A 0 there, which `parse` refuses, is no `Err` here, for a check that goes on behind it.
+- `PageRole`, `PageHeader`, `Cell`, and `CellPayload` name other pages by a `PageNumber`, and a 0 in the file where a
+  page has to be is an `Err`. `parse_unlinked` of `PageHeader` and of `Cell` reads the same with each number as it
+  stands in the file, a `PageHeader<u32>` or a `Cell<u32>`, and takes a 0 too, for a check that goes on behind it.
+- `PageRole { tree: TreeKind, right_child }`: what a page holds, with the page an interior one names beside its cells. A
+  page without a right child is a leaf. `kind()` is its `PageKind`.
+- `PageHeader`: the header of a page of a tree. `parse(page, number, geometry)`, `empty(role, number, geometry)`, and
+  `write_to(page)`. Fields `role`, `first_free_block`, `cell_count`, `content_start`, and `fragmented_bytes`; `kind()`
+  answers from the role.
   - `pointers_start()` and `pointers_end()`: where the cell pointers lie. `cell_offset(page, index)` and
     `put_cell_offset(page, index, offset)` read and write one, and `cell_offsets()` is the range one may have.
   - `free_blocks(page)`: the iterator `FreeBlocks` over each `FreeBlock { offset, size }` in ascending order, up to the
     first damaged one, which is an `Err`. `FreeBlock::write_to(page, next)` writes one.
-- `Cell { content: CellContent, length }`: `parse(page, offset, kind, geometry)` reads a cell in the image of its page or,
-  with an offset of 0, one that stands alone. `CellContent` has one variant for each kind of page:
-  `TableInterior { left_child, rowid }`, `TableLeaf { rowid, payload }`, `IndexInterior { left_child, payload }`, and
-  `IndexLeaf { payload }`. `left_child()`, `rowid()`, and `payload()` of the cell are `None` for a part its kind lacks.
+- `Cell { left_child, rowid, payload, length }`: `parse(page, offset, kind, geometry)` reads a cell in the image of its
+  page or, with an offset of 0, one that stands alone. Only an interior page has a `left_child`, only a table a `rowid`,
+  and every page but an interior one of a table a `payload`; a part the kind lacks is `None`.
   `Cell::put_left_child(page, offset, left_child)` changes the page below a cell.
 - `CellPayload { length, local_start, local_length, first_overflow }`: `local_range()` is the part in the cell, and
   `put_first_overflow(page, first_overflow)` changes the first page of the overflow chain.
-- `CellFields { left_child, rowid, payload_length, local_start, local_length, first_overflow, length }`: what
-  `Cell::parse` reads with the same arguments, with the numbers of pages as they stand in the file. A 0 among them,
-  which `Cell::parse` refuses, is no `Err` here, for a check that goes on behind it.
 - `NewCell`: a new cell from `row(rowid, payload, geometry)` or `key(left_child, payload, geometry)`. It is `Whole` with
-  its bytes, or `Spilling(SpillingCell)`: `spilled()` is the part for the overflow chain, and `into_bytes(first_overflow)`
-  gives the cell once the chain has a first page. `NewCell::divider(left_child, rowid)` gives the bytes of a cell of an
-  interior page of a table. `NewCell::key_with_child(cell, left_child, geometry)` and
+  its bytes, or `Spilling(SpillingCell)`: `spilled()` is the part for the overflow chain, and
+  `into_bytes(first_overflow)` gives the cell once the chain has a first page. `NewCell::divider(left_child, rowid)`
+  gives the bytes of a cell of an interior page of a table. `NewCell::key_with_child(cell, left_child, geometry)` and
   `NewCell::key_without_child(cell, geometry)` turn the cell of an index leaf into one of an interior page and back.
 - `CELL_POINTER_LENGTH`, 2, and `MIN_BLOCK_LENGTH`, 4, the fewest bytes a cell or a free block takes.
 - `OverflowPage { next, content }`: `parse(page, geometry)`, `write_to(page)`, and `put_next(page, next)`, which leaves
