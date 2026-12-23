@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use rattlebell__sqlite_btree::BtreeError;
-use rattlebell__sqlite_format::{AutoVacuum, PageNumber, TextEncoding, TreeKind};
+use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, PageNumber, TextEncoding, TreeKind};
 use rattlebell__sqlite_pager::PagerError;
 use rattlebell__sqlite_vfs::MemoryVfs;
 use rattlebell__sqlite_vm::{
@@ -19,7 +19,9 @@ use super::support::{
     integers_of_rows, load_one, open_machine, open_trees, push_emit_value, push_insert_counted_row, push_record,
     remaining_rows, run_program, select_rowids, stored_rowids, table_in, DATABASE, READING, WRITING,
 };
+use crate::databases::{new_database, open_btree};
 use crate::files::{plant_file, read_file};
+use crate::pages::geometry;
 
 pub fn run() {
     check_autocommit();
@@ -370,6 +372,16 @@ fn check_failure_beside_a_reader() {
     execute(&mut machine, insert(table, &[4])).unwrap();
     assert_eq!(rest(&mut machine, reader), Ok(vec![2, 3, 4]));
     assert_eq!(durable_rowids(&vfs, table), [1, 2, 3, 4]);
+
+    // An undone statement says why it failed, also where the commit behind it finds another connection in its way.
+    start(&mut machine, select(table));
+    let mut other = connect(&vfs);
+    let reader = start(&mut other, select(table));
+    let failing = machine.prepare(insert_and_fail(table, &[5], ConflictClause::Abort));
+    assert_eq!(machine.step(failing), Err(NOT_UNIQUE));
+    assert_eq!(machine.message(failing), Some("UNIQUE constraint failed"));
+    assert_eq!(rest(&mut other, reader), Ok(vec![2, 3, 4]));
+    assert_eq!(rowids(&mut machine, table), [1, 2, 3, 4]);
 }
 
 fn check_rollback_beside_a_reader() {
@@ -661,6 +673,19 @@ fn check_postponed_violations() {
     execute(&mut machine, insert_violating(table, &[4], ViolationTiming::Deferred, 1)).unwrap();
     assert!(has_no_violations(&mut machine, ViolationTiming::Immediate));
     assert!(!has_no_violations(&mut machine, ViolationTiming::Deferred));
+    roll_back(&mut machine);
+
+    // `PRAGMA defer_foreign_keys = OFF` forgets the violations of both timings.
+    for (rowid, timing) in [(5, ViolationTiming::Immediate), (6, ViolationTiming::Deferred)] {
+        begin(&mut machine);
+        machine.set_defer_foreign_keys(true);
+        execute(&mut machine, insert_violating(table, &[rowid], timing, 1)).unwrap();
+        assert!(!has_no_violations(&mut machine, timing));
+        machine.set_defer_foreign_keys(false);
+        assert!(has_no_violations(&mut machine, timing), "{:?}", timing);
+        assert_eq!(commit(&mut machine), Ok(()), "{:?}", timing);
+    }
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 5, 6]);
 }
 
 fn check_temporary_database() {
@@ -699,6 +724,18 @@ fn check_temporary_database() {
     let mut second = connect(&vfs);
     assert_eq!(create_table(&mut second, TEMPORARY).root, temporary.root);
     assert_eq!(rowids(&mut second, temporary), []);
+
+    // Who only reads it while it is empty does not settle its encoding.
+    let (vfs, mut machine) = open_machine();
+    let encoding = TextEncoding::Utf16Le;
+    let wide = NewDatabase { encoding, ..new_database(geometry(512, 0), AutoVacuum::Off) };
+    let wide = machine.attach(open_btree(&vfs, "/wide", wide)).unwrap();
+    let reading = [TEMPORARY, wide].map(|database| DatabaseUse { database, ..READING });
+    let reader = define_main(ProgramBuilder::new(encoding), &reading, |routine| routine.push(Instruction::Halt));
+    execute(&mut machine, reader).unwrap();
+    let temporary = create_table(&mut machine, TEMPORARY);
+    execute(&mut machine, insert(temporary, &[1])).unwrap();
+    assert_eq!(rowids(&mut machine, temporary), [1]);
 }
 
 fn check_two_durable_databases() {
@@ -831,6 +868,17 @@ fn check_schema_cookie() {
     let expect = |access, cookie| expecting(access, Some(cookie), TextEncoding::Utf8);
     execute(&mut machine, insert(table, &[1, 2, 3])).unwrap();
     execute(&mut machine, write_header(HeaderField::SchemaCookie, 5)).unwrap();
+
+    // One to be built anew leaves the counters, also where it counts its own changes.
+    let mut outdated = ProgramBuilder::new(TextEncoding::Utf8);
+    outdated.count_changes();
+    let access = DatabaseUse { schema_cookie: Some(4), ..WRITING };
+    let outdated = define_main(outdated, &[access], |routine| routine.push(Instruction::Halt));
+    let before = machine.counters();
+    assert_eq!(before.changes, 3);
+    assert_eq!(execute(&mut machine, outdated), Err(VmError::SchemaChanged));
+    assert_eq!(machine.counters(), before);
+
     for access in [READING, WRITING, WRITING_ALONE] {
         // Neither leaves a lock behind.
         assert_eq!(execute(&mut machine, expect(access, 4)), Err(VmError::SchemaChanged));

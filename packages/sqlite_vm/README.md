@@ -157,6 +157,8 @@ comparison.
 - One transaction writes one durable database, and the temporary one beside it. A second durable one is
   `VmError::SeveralDatabasesWritten` before the first lock, because a commit of two needs a super-journal, which
   `sqlite_pager` does not write.
+- A commit writes the durable database before the temporary one. Where the temporary one fails after that, the answer is
+  `VmError::TemporaryLost`: the durable changes stay, and those of the temporary database are gone.
 - A rollback of the whole transaction ends every other running statement that used what it undid. The next step of such
   a statement is `VmError::AbortedByRollback`, once.
 - A transaction that met damage takes no change and no commit any more, only its rollback.
