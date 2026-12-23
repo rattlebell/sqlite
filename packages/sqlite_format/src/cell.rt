@@ -3,24 +3,50 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::ops::Range;
 
-use crate::bytes::put_u32;
 use crate::error::FormatError;
-use crate::geometry::{PageGeometry, PageNumber};
+use crate::geometry::{PageGeometry, PageNumber, PAGE_NUMBER_LENGTH};
+use crate::page::kind::PageKind;
 use crate::page::MIN_BLOCK_LENGTH;
-use crate::page_kind::PageKind;
 use crate::varint::Varint;
 
-/// What a cell states. Which of the parts are there follows from the kind of its page.
+/// A cell of a page of a tree.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cell {
-    /// The page below with the keys up to that of the cell, on an interior page. Its number is the first of the cell.
-    pub left_child: Option<PageNumber>,
-    /// The rowid, on a page of a table.
-    pub rowid: Option<i64>,
-    /// The row or the key, on every page but an interior one of a table.
-    pub payload: Option<CellPayload>,
-    /// How many bytes the cell takes on the page, at least 4.
+    /// What it states.
+    pub content: CellContent,
+    /// How many bytes it takes on the page, at least 4.
     pub length: usize,
+}
+
+/// What a cell states, by the kind of its page.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CellContent {
+    /// A rowid that divides the pages below.
+    TableInterior {
+        /// The page below with the rows up to `rowid`.
+        left_child: PageNumber,
+        /// The rowid, which need not be that of a row.
+        rowid: i64,
+    },
+    /// A row.
+    TableLeaf {
+        /// The rowid.
+        rowid: i64,
+        /// The record of the row.
+        payload: CellPayload,
+    },
+    /// A key that divides the pages below.
+    IndexInterior {
+        /// The page below with the keys before this one.
+        left_child: PageNumber,
+        /// The record of the key.
+        payload: CellPayload,
+    },
+    /// A key with no page below.
+    IndexLeaf {
+        /// The record of the key.
+        payload: CellPayload,
+    },
 }
 
 /// Where the payload of a cell lies.
@@ -47,74 +73,149 @@ impl Cell {
     /// The cell of a page of `kind` that begins at `offset` in `page`, which is the image of the page or, with an
     /// offset of 0, the bytes of the cell alone. A cell that runs past either or past the usable bytes is an `Err`.
     pub fn parse(page: &[u8], offset: usize, kind: PageKind, geometry: &PageGeometry) -> Result<Cell, FormatError> {
-        let past_end = FormatError::CellLength { offset };
-        let end = page.len().min(geometry.usable_size());
-        let Some(bytes) = page.get(offset..end) else {
-            return Err(past_end);
-        };
-        if bytes.len() < MIN_BLOCK_LENGTH {
-            return Err(past_end);
-        }
-        let left_child = if kind.is_leaf() { None } else { Some(PageNumber::read(bytes, 0)?) };
-        let mut length = if kind.is_leaf() { 0 } else { 4 };
-
-        let mut payload_length = None;
-        if kind != PageKind::TableInterior {
-            let stated = Varint::read(&bytes[length..]).ok_or(past_end)?;
-            length += stated.length;
-            payload_length = Some(stated.value);
-        }
-        let mut rowid = None;
-        if kind.is_table() {
-            let stated = Varint::read(&bytes[length..]).ok_or(past_end)?;
-            length += stated.length;
-            rowid = Some(stated.value.cast_signed());
-        }
-        let mut payload = None;
-        if let Some(payload_length) = payload_length {
-            let local_start = length;
-            let local_length = geometry.local_payload(kind, payload_length);
-            length += local_length;
-            let mut first_overflow = None;
-            if payload_length > local_length as u64 {
-                if bytes.len() < length + 4 {
-                    return Err(past_end);
-                }
-                first_overflow = Some(PageNumber::read(bytes, length)?);
-                length += 4;
+        let mut parts = CellParts::new(page, offset, geometry)?;
+        let content = match kind {
+            PageKind::TableInterior => {
+                CellContent::TableInterior { left_child: parts.read_page_number()?, rowid: parts.read_rowid()? }
             }
-            payload = Some(CellPayload {
-                length: payload_length,
-                local_start: offset + local_start,
-                local_length,
-                first_overflow,
-            });
+            PageKind::TableLeaf => {
+                let payload_length = parts.read_varint()?;
+                CellContent::TableLeaf {
+                    rowid: parts.read_rowid()?,
+                    payload: parts.read_payload(payload_length, kind, geometry)?,
+                }
+            }
+            PageKind::IndexInterior => {
+                let left_child = parts.read_page_number()?;
+                let payload_length = parts.read_varint()?;
+                CellContent::IndexInterior { left_child, payload: parts.read_payload(payload_length, kind, geometry)? }
+            }
+            PageKind::IndexLeaf => {
+                let payload_length = parts.read_varint()?;
+                CellContent::IndexLeaf { payload: parts.read_payload(payload_length, kind, geometry)? }
+            }
+        };
+        Ok(Cell { content, length: (parts.next - offset).max(MIN_BLOCK_LENGTH) })
+    }
+
+    /// The page below with the keys up to that of the cell, on an interior page.
+    pub fn left_child(&self) -> Option<PageNumber> {
+        match &self.content {
+            CellContent::TableInterior { left_child, .. } | CellContent::IndexInterior { left_child, .. } => {
+                Some(*left_child)
+            }
+            CellContent::TableLeaf { .. } | CellContent::IndexLeaf { .. } => None,
         }
-        if length > bytes.len() {
-            return Err(past_end);
+    }
+
+    /// The rowid, on a page of a table.
+    pub fn rowid(&self) -> Option<i64> {
+        match &self.content {
+            CellContent::TableInterior { rowid, .. } | CellContent::TableLeaf { rowid, .. } => Some(*rowid),
+            CellContent::IndexInterior { .. } | CellContent::IndexLeaf { .. } => None,
         }
-        Ok(Cell { left_child, rowid, payload, length: length.max(MIN_BLOCK_LENGTH) })
+    }
+
+    /// The row or the key, on every page but an interior one of a table.
+    pub fn payload(&self) -> Option<&CellPayload> {
+        match &self.content {
+            CellContent::TableLeaf { payload, .. }
+            | CellContent::IndexInterior { payload, .. }
+            | CellContent::IndexLeaf { payload } => Some(payload),
+            CellContent::TableInterior { .. } => None,
+        }
     }
 }
 
-/// The bytes of a new cell, and the part of its payload that does not fit into it.
+/// Reads the parts of one cell in their order. A part that runs past the end is `FormatError::CellLength`.
+struct CellParts<'a> {
+    /// The bytes the cell may take, from the start of the page on.
+    bytes: &'a [u8],
+    /// Where the cell begins.
+    start: usize,
+    /// Where the next part begins.
+    next: usize,
+}
+
+impl<'a> CellParts<'a> {
+    fn new(page: &'a [u8], start: usize, geometry: &PageGeometry) -> Result<CellParts<'a>, FormatError> {
+        let bytes = &page[..page.len().min(geometry.usable_size())];
+        let parts = CellParts { bytes, start, next: start };
+        if start > bytes.len() || bytes.len() - start < MIN_BLOCK_LENGTH {
+            return Err(parts.past_end());
+        }
+        Ok(parts)
+    }
+
+    fn read_page_number(&mut self) -> Result<PageNumber, FormatError> {
+        if self.bytes.len() < self.next + PAGE_NUMBER_LENGTH {
+            return Err(self.past_end());
+        }
+        let page = PageNumber::read(self.bytes, self.next)?;
+        self.next += PAGE_NUMBER_LENGTH;
+        Ok(page)
+    }
+
+    fn read_varint(&mut self) -> Result<u64, FormatError> {
+        let Some(varint) = Varint::read(&self.bytes[self.next..]) else {
+            return Err(self.past_end());
+        };
+        self.next += varint.length;
+        Ok(varint.value)
+    }
+
+    fn read_rowid(&mut self) -> Result<i64, FormatError> {
+        Ok(self.read_varint()?.cast_signed())
+    }
+
+    fn read_payload(
+        &mut self,
+        length: u64,
+        kind: PageKind,
+        geometry: &PageGeometry,
+    ) -> Result<CellPayload, FormatError> {
+        let local_start = self.next;
+        let local_length = geometry.local_payload(kind, length);
+        self.next += local_length;
+        if self.next > self.bytes.len() {
+            return Err(self.past_end());
+        }
+        let first_overflow = if length > local_length as u64 { Some(self.read_page_number()?) } else { None };
+        Ok(CellPayload { length, local_start, local_length, first_overflow })
+    }
+
+    fn past_end(&self) -> FormatError {
+        FormatError::CellLength { offset: self.start }
+    }
+}
+
+/// A new cell, which is whole or still lacks the number of the first page of its overflow chain.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CellBuilder<'a> {
+pub enum NewCell<'a> {
+    /// The bytes of a cell that holds its whole payload, at least 4.
+    Whole(Vec<u8>),
+    /// A cell whose payload goes on in an overflow chain.
+    Spilling(SpillingCell<'a>),
+}
+
+/// A new cell without the number of the first page of its overflow chain.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SpillingCell<'a> {
     bytes: Vec<u8>,
     spilled: &'a [u8],
 }
 
-impl<'a> CellBuilder<'a> {
+impl<'a> NewCell<'a> {
     /// The cell of a row, for a leaf of a table.
-    pub fn row(rowid: i64, payload: &'a [u8], geometry: &PageGeometry) -> CellBuilder<'a> {
+    pub fn row(rowid: i64, payload: &'a [u8], geometry: &PageGeometry) -> NewCell<'a> {
         let mut bytes = Vec::new();
         Varint::append(payload.len() as u64, &mut bytes);
         Varint::append(rowid.cast_unsigned(), &mut bytes);
-        CellBuilder::with_payload(bytes, PageKind::TableLeaf, payload, geometry)
+        NewCell::with_payload(bytes, PageKind::TableLeaf, payload, geometry)
     }
 
     /// The cell of a key of an index, for an interior page where it has a left child, else for a leaf.
-    pub fn key(left_child: Option<PageNumber>, payload: &'a [u8], geometry: &PageGeometry) -> CellBuilder<'a> {
+    pub fn key(left_child: Option<PageNumber>, payload: &'a [u8], geometry: &PageGeometry) -> NewCell<'a> {
         let mut bytes = Vec::new();
         let mut kind = PageKind::IndexLeaf;
         if let Some(left_child) = left_child {
@@ -122,48 +223,39 @@ impl<'a> CellBuilder<'a> {
             kind = PageKind::IndexInterior;
         }
         Varint::append(payload.len() as u64, &mut bytes);
-        CellBuilder::with_payload(bytes, kind, payload, geometry)
+        NewCell::with_payload(bytes, kind, payload, geometry)
     }
 
-    /// The cell of an interior page of a table: the rows up to `rowid` lie below `left_child`.
-    pub fn divider(left_child: PageNumber, rowid: i64) -> CellBuilder<'a> {
+    /// The bytes of a cell of an interior page of a table: the rows up to `rowid` lie below `left_child`.
+    pub fn divider(left_child: PageNumber, rowid: i64) -> Vec<u8> {
         let mut bytes = left_child.get().to_be_bytes().to_vec();
         Varint::append(rowid.cast_unsigned(), &mut bytes);
-        CellBuilder { bytes, spilled: &[] }
+        bytes
     }
 
-    /// The part of the payload the overflow chain has to hold, empty where the cell holds all of it.
-    pub fn spilled(&self) -> &'a [u8] {
-        self.spilled
-    }
-
-    /// Puts the first page of the overflow chain into the cell, which has to be done before the cell is used. It
-    /// panics where nothing is spilled.
-    pub fn set_first_overflow(&mut self, page: PageNumber) {
-        assert!(!self.spilled.is_empty(), "the cell holds its whole payload");
-        let place = self.bytes.len() - 4;
-        put_u32(&mut self.bytes, place, page.get());
-    }
-
-    /// The bytes of the cell, at least 4.
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
-    }
-
-    fn with_payload(
-        mut bytes: Vec<u8>,
-        kind: PageKind,
-        payload: &'a [u8],
-        geometry: &PageGeometry,
-    ) -> CellBuilder<'a> {
+    fn with_payload(mut bytes: Vec<u8>, kind: PageKind, payload: &'a [u8], geometry: &PageGeometry) -> NewCell<'a> {
         let (local, spilled) = payload.split_at(geometry.local_payload(kind, payload.len() as u64));
         bytes.extend_from_slice(local);
         if !spilled.is_empty() {
-            bytes.extend_from_slice(&[0; 4]);
+            return NewCell::Spilling(SpillingCell { bytes, spilled });
         }
         if bytes.len() < MIN_BLOCK_LENGTH {
             bytes.resize(MIN_BLOCK_LENGTH, 0);
         }
-        CellBuilder { bytes, spilled }
+        NewCell::Whole(bytes)
+    }
+}
+
+impl<'a> SpillingCell<'a> {
+    /// The part of the payload the overflow chain has to hold, at least one byte.
+    pub fn spilled(&self) -> &'a [u8] {
+        self.spilled
+    }
+
+    /// The bytes of the cell, whose overflow chain begins at the page `first_overflow`.
+    pub fn into_bytes(self, first_overflow: PageNumber) -> Vec<u8> {
+        let mut bytes = self.bytes;
+        bytes.extend_from_slice(&first_overflow.get().to_be_bytes());
+        bytes
     }
 }
