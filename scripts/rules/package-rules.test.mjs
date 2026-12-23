@@ -62,6 +62,8 @@ const modulePath = 'packages/sqlite_pager/src/pager.rt';
 const corePath = 'packages/sqlite_pager/src/core/journal.rt';
 const coreModulePath = 'packages/sqlite_pager/src/core.rt';
 const coreFolderModulePath = 'packages/sqlite_pager/src/core/mod.rt';
+const schemaPath = 'packages/sqlite_schema/src/stored.rt';
+const schemaReadingPath = 'packages/sqlite_schema/src/reading.rt';
 
 describe('blankCommentsAndLiterals', () =>
 {
@@ -122,6 +124,7 @@ describe('findRuleBreaches of a source file', () =>
     { name: 'that core in a list', path: modulePath, text: 'use rattlebell__a::{B,\n core::c};', rule: 'rule 7', line: 1 },
     { name: 'another name for a sibling', path: modulePath, text: 'use rattlebell__a as b;', rule: 'rule 7', line: 1 },
     { name: 'that name in a list', path: modulePath, text: 'use rattlebell__a::{self as b};', rule: 'rule 7', line: 1 },
+    { name: 'the trees in the schema', path: schemaPath, text: 'use rattlebell__sqlite_btree::A;', rule: 'rule 7', line: 1 },
   ];
 
   for (const testCase of refusedCases)
@@ -155,6 +158,7 @@ describe('findRuleBreaches of a source file', () =>
     { name: 'super and crate outside core', path: modulePath, text: 'use super::a;\nuse crate::b;' },
     { name: 'the core of std beside a sibling', path: modulePath, text: 'use rattlebell__a::{B, Score};\nuse core::cmp;' },
     { name: 'the core of a package in the tests', path: 'tests/src/a.rt', text: 'use rattlebell__a::core::b;' },
+    { name: 'the trees where the schema is read', path: schemaReadingPath, text: 'use rattlebell__sqlite_btree::A;' },
     { name: 'the one unconfined file', path: 'packages/sqlite_vfs/src/linux.rt', text: '#[unconfined]\nfn a() {}' },
     { name: 'the one proof file', path: 'packages/sqlite_vfs/proofs/Lib.antt', text: '' },
   ];
