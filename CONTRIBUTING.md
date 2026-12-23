@@ -83,13 +83,14 @@ CI holds every package and the test program to `bell check`, the verified build 
 in the README says how to run it.
 
 With the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.3.0, the verified build
-leaves a crate undecided, and so fails, at a constant in five forms that `bell build` takes: a `const` whose value calls
+leaves a crate undecided, and so fails, at a constant in six forms that `bell build` takes: a `const` whose value calls
 a `const fn`, a `const` table whose rows name another `const`, a `const` of tuples that computes, such as
-`(1, 24 + 40)`, a `const` table of tuples with slices that a function walks through `iter()`, and an array whose length
-asks a `const` for its `len()`, such as `[0; MAGIC.len()]`. It accepts an associated constant that names another
-constant, and a `concat!` in a `const`. The log of the build shows the fault as "the codegen interfaces don't describe"
-a generated name, "so one is out of date, or a constant needs it and the crate's rule lacks `const_eval = True`". So
-write such a value out and hold it by a test, or compute it in a function.
+`(1, 24 + 40)`, a `const` table of tuples with slices that a function walks through `iter()`, an array whose length
+asks a `const` for its `len()`, such as `[0; MAGIC.len()]`, and a reference to a `const` whose rows hold an enum of
+another package. It accepts an associated constant that names another constant, and a `concat!` in a `const`. The log
+of the build shows the fault as "the codegen interfaces don't describe" a generated name, "so one is out of date, or
+a constant needs it and the crate's rule lacks `const_eval = True`". So write such a value out and hold it by a test,
+or compute it in a function.
 
 ## The title of a pull request
 
