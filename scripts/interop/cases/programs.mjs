@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { expectAnswer, shortenAroundDifference } from '../bench.mjs';
+import { expectAnswer, isSqliteBusy, shortenAroundDifference } from '../bench.mjs';
 import { encodeText, toSqlLiteral } from '../values.mjs';
 
 // The same statements run on two databases with equal schemas: as programs built by hand on the one of the bench, and
@@ -24,12 +24,11 @@ const schemaSql = [
 
 // A statement is { sql, toCommand, expected }, where toCommand takes the function that gives the words of a table by
 // its name, and expected is OK or the extended result code both have to give.
-const createStatement = (sql, toCommand, expected = OK) =>
-{
-  return { sql: sql, toCommand: toCommand, expected: expected };
-};
+const createStatement = (sql, toCommand) => ({ sql: sql, toCommand: toCommand, expected: OK });
 
-const insert = (table, clause, rows, expected) =>
+const expecting = (statement, outcome) => ({ ...statement, expected: outcome });
+
+const insert = (table, clause, rows) =>
 {
   const tuples = rows.map((row) => `(${row.map(toSqlLiteral).join(', ')})`);
   const words = rows.map((row) => row.join(',')).join(';');
@@ -37,16 +36,14 @@ const insert = (table, clause, rows, expected) =>
   return createStatement(
     `INSERT OR ${clause} INTO ${table}(a, b) VALUES ${tuples.join(', ')};`,
     (toTarget) => `insert ${clause.toLowerCase()} ${toTarget(table)} ${words}`,
-    expected,
   );
 };
 
-const moveRows = (table, amount, expected) =>
+const moveRows = (table, amount) =>
 {
   return createStatement(
     `UPDATE ${table} SET id = id + ${amount};`,
     (toTarget) => `move_rows ${toTarget(table)} ${amount}`,
-    expected,
   );
 };
 
@@ -61,9 +58,8 @@ const deleteAbove = (table, bound) =>
 const begin = createStatement('BEGIN IMMEDIATE;', () => 'begin reserved');
 const commit = createStatement('COMMIT;', () => 'commit');
 const savepoint = (name) => createStatement(`SAVEPOINT ${name};`, () => `savepoint ${name}`);
-const release = (name, expected) => createStatement(`RELEASE ${name};`, () => `release ${name}`, expected);
+const release = (name) => createStatement(`RELEASE ${name};`, () => `release ${name}`);
 const rollBackTo = (name) => createStatement(`ROLLBACK TO ${name};`, () => `rollback_to ${name}`);
-const failing = (statement, expected) => ({ ...statement, expected: expected });
 
 // The statement before, which failed, once more: sqlite3 gets its text again, and the machine steps it again.
 const retry = (statement) => createStatement(statement.sql, () => 'retry');
@@ -80,9 +76,13 @@ const parseSqliteOutcome = (answer) =>
   }
 
   const code = /^\((\d+)\) statement aborts /mu.exec(answer)?.[1];
-  const isBusy = /^(?:Runtime )?error near line \d+: database is locked(?: \(5\))?$/iu.test(answer);
 
-  return code === undefined ? (isBusy ? BUSY : answer) : Number(code);
+  if (code !== undefined)
+  {
+    return Number(code);
+  }
+
+  return isSqliteBusy(answer) ? BUSY : answer;
 };
 
 const parseProgramsOutcome = (answer) =>
@@ -196,12 +196,12 @@ const createConflictCase = (table, clause, isInTransaction) =>
     [seven, 'null'],
   ];
   const statements = [
-    insert(table, clause, conflicting, uniqueCode),
-    insert(table, clause, incomplete, notNullCode),
+    expecting(insert(table, clause, conflicting), uniqueCode),
+    expecting(insert(table, clause, incomplete), notNullCode),
     insert(table, 'ABORT', [['i:1', 'i:10']]),
   ];
   // ROLLBACK ends the transaction with the first failure, so nothing is left to commit.
-  const ending = clause === 'ROLLBACK' ? failing(commit, PLAIN_ERROR) : commit;
+  const ending = clause === 'ROLLBACK' ? expecting(commit, PLAIN_ERROR) : commit;
   const transaction = [begin, insert(table, 'ABORT', [['i:2', 'i:11']]), ...statements, ending];
 
   return {
@@ -220,7 +220,7 @@ const statementCases = [
     statements: [
       insert('entry', 'ABORT', manyRows),
       moveRows('entry', -1),
-      moveRows('entry', 1, CONSTRAINT_PRIMARY_KEY),
+      expecting(moveRows('entry', 1), CONSTRAINT_PRIMARY_KEY),
       moveRows('entry', 5000),
       insert('entry', 'ABORT', [[one, 'i:1']]),
     ],
@@ -268,7 +268,7 @@ const statementCases = [
       rollBackTo('same'),
       insert('numbered', 'ABORT', [[seven, 'i:7']]),
       rollBackTo('outer'),
-      release('same', PLAIN_ERROR),
+      expecting(release('same'), PLAIN_ERROR),
       insert('entry', 'ABORT', [[three, 'i:8']]),
       release('outer'),
       commit,
@@ -284,7 +284,7 @@ const statementCases = [
       rollBackTo('inner'),
       deleteAbove('entry', 3),
       release('whole'),
-      failing(commit, PLAIN_ERROR),
+      expecting(commit, PLAIN_ERROR),
     ],
   },
 ];
@@ -298,8 +298,8 @@ const checkBusy = async (bench) =>
 
   // BEGIN IMMEDIATE takes the lock of every database that is attached.
   await expectAnswer(observer, 'BEGIN IMMEDIATE;', '');
-  await expectSameOutcome(opened, failing(written, BUSY));
-  await expectSameOutcome(opened, failing(retry(written), BUSY));
+  await expectSameOutcome(opened, expecting(written, BUSY));
+  await expectSameOutcome(opened, expecting(retry(written), BUSY));
   await expectAnswer(observer, 'COMMIT;', '');
   await expectSameOutcome(opened, retry(written));
 
@@ -307,7 +307,7 @@ const checkBusy = async (bench) =>
   await expectSameOutcome(opened, begin);
   await expectSameOutcome(opened, deleteAbove('entry', 2));
   await expectAnswer(observer, 'BEGIN; SELECT count(*) FROM main.entry; SELECT count(*) FROM reference.entry;', '4\n4');
-  await expectSameOutcome(opened, failing(commit, BUSY));
+  await expectSameOutcome(opened, expecting(commit, BUSY));
   await expectAnswer(observer, 'COMMIT;', '');
   await expectSameOutcome(opened, retry(commit));
 

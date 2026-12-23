@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 
-import { expectAnswer, expectPagerPages, expectPagesInTransaction, loadFilePages } from '../bench.mjs';
+import { expectAnswer, expectPagerPages, expectPagesInTransaction, isSqliteBusy, loadFilePages } from '../bench.mjs';
 import { createWalNotes } from '../logs.mjs';
 import {
   createNotes,
@@ -93,7 +93,7 @@ const createSqliteParty = (bench) =>
   {
     const answer = await sqlite.ask(sql);
 
-    if (/\berror near line \d+: database is locked(?: \(5\))?$/iu.test(answer))
+    if (isSqliteBusy(answer))
     {
       return BUSY;
     }
