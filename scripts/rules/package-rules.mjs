@@ -2,9 +2,14 @@
 
 const UNCONFINED_FILE_PATH = 'packages/sqlite_vfs/src/linux.rt';
 const PROOF_FILE_PATH = 'packages/sqlite_vfs/proofs/Lib.antt';
-const CORE_DEPENDENCY = 'rattlebell__sqlite_format';
 const CRATE_NAME_PREFIX = 'rattlebell__';
 const TABLE_NAME_PREFIX = 'sqlite_';
+
+// bell leaves copies of the sources of a package and of its siblings in a folder .rattlebell of the package.
+export const isWrittenByBell = (path) =>
+{
+  return path.split('/').includes('.rattlebell');
+};
 
 // The first token of Rattle at a place, as compiler/syntax/src/scan.rt of the language reads it. A word is read whole,
 // so the r of a longer name starts no raw string. A quote that closes nothing, as in a lifetime, is a token alone.
@@ -90,12 +95,44 @@ const formatPlace = (path, code, index) =>
   return `${path}:${code.slice(0, index).split('\n').length}`;
 };
 
-const findPatternBreaches = (params) =>
+const isCoreFile = (path) =>
 {
-  return Array.from(params.code.matchAll(params.pattern), (match) =>
-    formatBreach(params.rule, formatPlace(params.path, params.code, match.index), params.fault),
-  );
+  return /^packages\/[^/]+\/src\/core(?:\.rt$|\/)/u.test(path);
 };
+
+// What no code of the files isSearchedIn takes may hold; formatFault takes the text the pattern found.
+const sourceSearches = [
+  {
+    rule: 'rule 1',
+    isSearchedIn: (path) => path !== UNCONFINED_FILE_PATH,
+    pattern: /\bunconfined\b/gu,
+    formatFault: () => `code outside ${UNCONFINED_FILE_PATH} names unconfined`,
+  },
+  {
+    rule: 'rule 3',
+    isSearchedIn: () => true,
+    pattern: /\bunsafe\b/gu,
+    formatFault: () => 'the code is unsafe',
+  },
+  {
+    rule: 'rule 7',
+    isSearchedIn: isCoreFile,
+    pattern: /\bsuper\b/gu,
+    formatFault: () => 'a core file writes super: write the path from crate::core::, and pub(crate) for pub(super)',
+  },
+  {
+    rule: 'rule 7',
+    isSearchedIn: isCoreFile,
+    pattern: /\bcrate\b(?!\s*::\s*core\s*::)(?!(?<=\bpub\s*\(\s*crate)\s*\))/gu,
+    formatFault: () => 'a core file names crate other than in a path that starts with crate::core::',
+  },
+  {
+    rule: 'rule 7',
+    isSearchedIn: isCoreFile,
+    pattern: /\brattlebell__(?!sqlite_format\b)\w+/gu,
+    formatFault: (crateName) => `a core file names the package ${crateName}, not rattlebell__sqlite_format alone`,
+  },
+];
 
 // At most one breach, at the first place that is neither a mod line nor a pub use line.
 const findRootBreaches = (path, code) =>
@@ -116,68 +153,20 @@ const findRootBreaches = (path, code) =>
   ];
 };
 
-const isCoreFile = (path) =>
-{
-  return /^packages\/[^/]+\/src\/core(?:\.rt$|\/)/u.test(path);
-};
-
-const findCoreBreaches = (path, code) =>
-{
-  const superBreaches = findPatternBreaches({
-    rule: 'rule 7',
-    path: path,
-    code: code,
-    pattern: /\bsuper\b/gu,
-    fault: 'a core file writes super: write the path from crate::core::, and pub(crate) for pub(super)',
-  });
-
-  const crateBreaches = Array.from(
-    code.matchAll(/\bpub\s*\(\s*crate\s*\)|\bcrate\s*::\s*core\s*::|(?<refused>\bcrate\b)/gu),
-  )
-    .filter((match) => match.groups.refused !== undefined)
-    .map((match) =>
-      formatBreach(
-        'rule 7',
-        formatPlace(path, code, match.index),
-        'a core file names crate other than in a path that starts with crate::core::',
-      ),
-    );
-
-  const packageBreaches = Array.from(code.matchAll(/\brattlebell__\w+/gu))
-    .filter((match) => match[0] !== CORE_DEPENDENCY)
-    .map((match) =>
-      formatBreach(
-        'rule 7',
-        formatPlace(path, code, match.index),
-        `a core file names the package ${match[0]}, not ${CORE_DEPENDENCY} alone`,
-      ),
-    );
-
-  return [...superBreaches, ...crateBreaches, ...packageBreaches];
-};
-
 const findSourceBreaches = (file) =>
 {
   const code = blankCommentsAndLiterals(file.text);
-  const unconfinedBreaches = findPatternBreaches({
-    rule: 'rule 1',
-    path: file.path,
-    code: code,
-    pattern: /\bunconfined\b/gu,
-    fault: `code outside ${UNCONFINED_FILE_PATH} names unconfined`,
-  });
+  const searchBreaches = sourceSearches
+    .filter((search) => search.isSearchedIn(file.path))
+    .flatMap((search) =>
+      Array.from(code.matchAll(search.pattern), (match) =>
+        formatBreach(search.rule, formatPlace(file.path, code, match.index), search.formatFault(match[0])),
+      ),
+    );
 
   return [
-    ...(file.path === UNCONFINED_FILE_PATH ? [] : unconfinedBreaches),
     ...(/^packages\/[^/]+\/src\/lib\.rt$/u.test(file.path) ? findRootBreaches(file.path, code) : []),
-    ...findPatternBreaches({
-      rule: 'rule 3',
-      path: file.path,
-      code: code,
-      pattern: /\bunsafe\b/gu,
-      fault: 'the code is unsafe',
-    }),
-    ...(isCoreFile(file.path) ? findCoreBreaches(file.path, code) : []),
+    ...searchBreaches,
   ];
 };
 
@@ -203,6 +192,7 @@ const findFileBreaches = (file) =>
 
 const refusedManifestKeys = [
   { rule: 'rule 1', key: 'root' },
+  { rule: 'rule 3', key: 'unsafeDependencies' },
   { rule: 'rule 5', key: 'proof' },
   { rule: 'rule 6', key: 'minimumReleaseAgeExclude' },
 ];

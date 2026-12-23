@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { blankCommentsAndLiterals, findRuleBreaches, parsePackageTable } from './package-rules.mjs';
+import {
+  blankCommentsAndLiterals,
+  findRuleBreaches,
+  isWrittenByBell,
+  parsePackageTable,
+} from './package-rules.mjs';
 
 const buildReadme = (rows) =>
 {
@@ -173,6 +178,16 @@ describe('findRuleBreaches of a source file', () =>
   }
 });
 
+describe('isWrittenByBell', () =>
+{
+  it('takes the copies of the sources, not the sources', () =>
+  {
+    assert.equal(isWrittenByBell('packages/sqlite_vfs/.rattlebell/check/workspace/src/linux.rt'), true);
+    assert.equal(isWrittenByBell('packages/sqlite_vfs/src/linux.rt'), false);
+    assert.equal(isWrittenByBell('packages/sqlite_vfs/rattlebell.json'), false);
+  });
+});
+
 describe('findRuleBreaches of a package root', () =>
 {
   it('accepts doc comments, mod lines, and pub use lines, one of them over lines', () =>
@@ -216,6 +231,7 @@ describe('findRuleBreaches of a manifest', () =>
 {
   const refusedCases = [
     { name: 'root', manifestKeys: { root: 'src/main.rt' }, rule: 'rule 1' },
+    { name: 'unsafeDependencies', manifestKeys: { unsafeDependencies: { rattlebell__hex: {} } }, rule: 'rule 3' },
     { name: 'proof', manifestKeys: { proof: {} }, rule: 'rule 5' },
     { name: 'minimumReleaseAgeExclude', manifestKeys: { minimumReleaseAgeExclude: [] }, rule: 'rule 6' },
   ];

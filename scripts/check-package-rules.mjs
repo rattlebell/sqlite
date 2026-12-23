@@ -1,46 +1,12 @@
 import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 
 import { parseOptionalJson } from './release/checkout.mjs';
-import { findRuleBreaches } from './rules/package-rules.mjs';
+import { findRuleBreaches, isWrittenByBell } from './rules/package-rules.mjs';
 
 const rootFolder = join(import.meta.dirname, '..');
 
-// Empty for a folder that does not exist.
-const loadFolderEntries = async (folderPath) =>
-{
-  try
-  {
-    return await readdir(join(rootFolder, folderPath), { withFileTypes: true });
-  }
-  catch (e)
-  {
-    if (e.code === 'ENOENT')
-    {
-      return [];
-    }
-
-    throw e;
-  }
-};
-
-// bell leaves copies of the sources in .rattlebell.
-const loadFiles = async (folderPath) =>
-{
-  const entries = (await loadFolderEntries(folderPath)).filter((entry) => entry.name !== '.rattlebell');
-  const files = await Promise.all(
-    entries.map(async (entry) =>
-    {
-      const path = `${folderPath}/${entry.name}`;
-
-      return entry.isDirectory()
-        ? await loadFiles(path)
-        : [{ path: path, text: await readFile(join(rootFolder, path), 'utf8') }];
-    }),
-  );
-
-  return files.flat();
-};
+const packagesFolder = join(rootFolder, 'packages');
 
 const findManifest = (files, packageName) =>
 {
@@ -52,8 +18,15 @@ const findManifest = (files, packageName) =>
 
 const checkPackageRules = async () =>
 {
-  const files = await loadFiles('packages');
-  const packageFolders = (await loadFolderEntries('packages')).filter((entry) => entry.isDirectory());
+  const entries = await readdir(packagesFolder, { recursive: true, withFileTypes: true });
+  const paths = entries
+    .filter((entry) => !entry.isDirectory())
+    .map((entry) => relative(rootFolder, join(entry.parentPath, entry.name)))
+    .filter((path) => !isWrittenByBell(path));
+  const files = await Promise.all(
+    paths.map(async (path) => ({ path: path, text: await readFile(join(rootFolder, path), 'utf8') })),
+  );
+  const packageFolders = entries.filter((entry) => entry.isDirectory() && entry.parentPath === packagesFolder);
   const breaches = findRuleBreaches({
     files: files,
     manifests: packageFolders.map((folder) => ({
