@@ -1,5 +1,8 @@
 // The rules of CONTRIBUTING.md that no compiler holds, and the column "Builds on" of the README.
 
+import { findNestedBlockEnd } from '../text/nested-block.mjs';
+import { parseMarkdownTable } from './markdown-table.mjs';
+
 const UNCONFINED_FILE_PATH = 'packages/sqlite_vfs/src/linux.rt';
 const PROOF_FILE_PATH = 'packages/sqlite_vfs/proofs/Lib.antt';
 const CRATE_NAME_PREFIX = 'rattlebell__';
@@ -28,23 +31,8 @@ const blankText = (text) =>
   return text.replaceAll(/[^\n]/gu, ' ');
 };
 
-// Block comments nest. null for one that never closes.
-const findBlockCommentEnd = (source, start) =>
-{
-  let depth = 0;
-
-  for (const mark of source.slice(start).matchAll(/\/\*|\*\//gu))
-  {
-    depth += mark[0] === '/*' ? 1 : -1;
-
-    if (depth === 0)
-    {
-      return start + mark.index + mark[0].length;
-    }
-  }
-
-  return null;
-};
+// Block comments nest.
+const blockCommentMarks = { pattern: /\/\*|\*\//gu, opening: '/*' };
 
 // A literal keeps its first and its last character, so it does not vanish from between two words.
 export const blankCommentsAndLiterals = (source) =>
@@ -57,7 +45,8 @@ export const blankCommentsAndLiterals = (source) =>
     tokenPattern.lastIndex = index;
     const token = tokenPattern.exec(source);
     const text = token[0];
-    const blockEnd = token.groups.blockStart === undefined ? null : findBlockCommentEnd(source, index);
+    const blockEnd =
+      token.groups.blockStart === undefined ? null : findNestedBlockEnd(source, index, blockCommentMarks);
 
     if (blockEnd !== null)
     {
@@ -220,44 +209,16 @@ const findManifestBreaches = (path, manifest) =>
   return [...keyBreaches, ...dependencyBreaches];
 };
 
-const parseTableCells = (line) =>
-{
-  return line
-    .split('|')
-    .slice(1, -1)
-    .map((cell) => cell.trim());
-};
-
 // The rows of the table whose header names the columns "Package" and "Builds on", each with the crate names of its
 // cell. Empty for a text without that table.
 export const parsePackageTable = (readme) =>
 {
-  const lines = readme.split('\n');
-  const headerIndex = lines.findIndex((line) =>
+  return parseMarkdownTable(readme, ['Package', 'Builds on']).map((row) =>
   {
-    const cells = parseTableCells(line);
-
-    return cells.includes('Package') && cells.includes('Builds on');
-  });
-
-  if (headerIndex === -1)
-  {
-    return [];
-  }
-
-  const header = parseTableCells(lines[headerIndex]);
-  const linesBelowHeader = lines.slice(headerIndex + 1);
-  const endIndex = linesBelowHeader.findIndex((line) => !line.startsWith('|'));
-  // The first line below the header is the rule that parts it from the rows.
-  const rowLines = linesBelowHeader.slice(1, endIndex === -1 ? undefined : endIndex);
-
-  return rowLines.map((line) =>
-  {
-    const cells = parseTableCells(line);
-    const buildsOn = cells[header.indexOf('Builds on')];
+    const buildsOn = row['Builds on'];
 
     return {
-      packageName: cells[header.indexOf('Package')].replaceAll('`', ''),
+      packageName: row.Package.replaceAll('`', ''),
       dependencies:
         buildsOn === 'none'
           ? []

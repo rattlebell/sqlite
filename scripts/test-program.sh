@@ -1,5 +1,5 @@
-# The build of the test program, for the checks that run it. A script sources this once it has set root and has defined
-# fail, which takes a message and ends the script. It sets bell and test_program.
+# The build of the test program, for the checks that run it. A script sources this behind script-base.sh. It sets bell
+# and test_program and defines build_test_program.
 
 bell="$root/node_modules/.bin/bell"
 test_program="$root/tests/.rattlebell/build/sqlite_tests"

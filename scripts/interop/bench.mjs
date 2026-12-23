@@ -73,6 +73,13 @@ export const openBench = async (programs) =>
 
   return {
     steps: steps,
+
+    // For work the steps before did not lead to, such as that on another file.
+    restartSteps: (...firstSteps) =>
+    {
+      steps.splice(0, steps.length, ...firstSteps);
+    },
+
     ...paths,
 
     // Copies the database, and its log where there is one, and gives the paths of the copy. A copy has no index of the
@@ -111,6 +118,9 @@ export const openBench = async (programs) =>
 
       return pager;
     },
+
+    // Works on texts alone, without the database.
+    startSyntax: () => startTestProgram('syntax'),
 
     // An empty database takes layout, and one with pages keeps its own.
     startTrees: async (layout) =>

@@ -31,13 +31,17 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    more than one fault. What comes out of a file is hostile input: its work, its nesting, and its memory are bounded.
    No error holds a path or the content of a database, since both can be personal. `scripts/check.sh` holds the first
    two, and refuses the key `unsafeDependencies`, under which bell takes a dependency too.
+
+   The errors of `sqlite_syntax` differ: they hold text of the statement exactly where the message of SQLite does, since
+   that message is what a program over SQLite shows and compares. Whoever takes such an error treats it as it treats the
+   statement, which can hold personal data.
 4. **Tests live in `tests/src/<name>.rt`**, outside the package folder, since a pack takes every allowed file below
    it. The module names no dialect: a submodule of `tests/src/main.rt` is in the Rust dialect with it, unless it
-   names another, as `lawful.rt` does. Its `pub fn run()` checks known answers from the file format of SQLite, and
-   calls `holds_laws` of `tests/src/lawful.rt` with each public type the package defines that derives every lawful
-   trait, so the build refuses a type that is only loose. A type that derives fewer of them under rule 2, or has only
-   one value, takes the helper of each trait it derives instead; `holds_equality_laws` is that of `Eq` and `Hash` in
-   one.
+   names another, as `lawful.rt` does. Its `pub fn run()` checks known answers from the file format or the grammar of
+   SQLite, and calls `holds_laws` of `tests/src/lawful.rt` with each public type the package defines that derives every
+   lawful trait and that no other checked type of the package holds, so the build refuses a type that is only loose: a
+   lawful derive takes no field that is. A type that derives fewer of them under rule 2, or has only one value, takes
+   the helper of each trait it derives instead; `holds_equality_laws` is that of `Eq` and `Hash` in one.
 5. **No `proof` key in a manifest.** The key declares what a package proves, and no function states a contract yet.
 
    One package has a proof file all the same: `packages/sqlite_vfs/proofs/Lib.antt` holds one line, which names the
@@ -73,9 +77,14 @@ verified build. A test in `tests/src/` works alone, so what only the other progr
 cases is a file in `scripts/interop/cases/`, which `scripts/interop/main.mjs` lists. The cases reach a package through
 the commands of `tests/src/interop.rt`, where each package has a set of its own and no command decides anything.
 
+The grammar of `sqlite_syntax` is not written by hand: `scripts/write-grammar.sh` makes `src/grammar.rt` and
+`src/parser/rules.rt` of that package from the source of SQLite, and `scripts/check-against-sqlite.sh` refuses a file that
+is not what it writes.
+
 To move to a newer version, read its release notes and the changes of the files the packages name, then change the
-version everywhere it stands, with the address and the hash of the archive in `scripts/check-against-sqlite.sh`:
-`git grep` for the old one finds each place.
+version everywhere it stands, with the address and the hashes of the archives in `scripts/sqlite-archive.sh`:
+`git grep` for the old one finds each place. Then run `scripts/write-grammar.sh`; the build names each new rule of the
+grammar that has no code yet.
 
 ## The verified build
 
@@ -85,12 +94,14 @@ in the README says how to run it.
 With the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.3.0, the verified build
 leaves a crate undecided, and so fails, at a constant in six forms that `bell build` takes: a `const` whose value calls
 a `const fn`, a `const` table whose rows name another `const`, a `const` of tuples that computes, such as
-`(1, 24 + 40)`, a `const` table of tuples with slices that a function walks through `iter()`, an array whose length
-asks a `const` for its `len()`, such as `[0; MAGIC.len()]`, and a reference to a `const` whose rows hold an enum of
-another package. It accepts an associated constant that names another constant, and a `concat!` in a `const`. The log
-of the build shows the fault as "the codegen interfaces don't describe" a generated name, "so one is out of date, or
-a constant needs it and the crate's rule lacks `const_eval = True`". So write such a value out and hold it by a test,
-or compute it in a function.
+`(1, 24 + 40)`, a `const` table that a function walks through `iter()` and whose rows hold slices or a type of another
+crate, an array whose length asks a `const` for its `len()`, such as `[0; MAGIC.len()]`, and a reference to a `const`
+whose rows hold an enum of another package. It accepts an associated constant that names another constant, a `concat!`
+in a `const`, and the walk `for growth in &GROWTHS` of `tests/src/interop/syntax.rt`, although those rows hold such an
+enum. The log of the build shows the fault as "the codegen interfaces don't describe" a generated name, "so one is out
+of date, or a constant needs it and the crate's rule lacks `const_eval = True`". So write such a value out and hold it
+by a test, or compute it in a function. It leaves a crate undecided too at a text of more than 65,536 bytes in one
+`const`: split such a text into two.
 
 ## The title of a pull request
 

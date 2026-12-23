@@ -1,0 +1,224 @@
+#![dialect(Rust)]
+//! Where an expression stands in parentheses: only where the text around it would tear it apart, or a name in it would
+//! be taken for a keyword. Each pair costs the parser an entry of its stack.
+
+use crate::grammar::TokenKind;
+use crate::print::is_bare_keyword;
+use crate::tree::expression::{BinaryOperator, Expression, ExpressionKind, InSet, Over, UnaryOperator};
+use crate::tree::name::Name;
+
+/// What stands around an expression as far as the grammar could take a part of the expression for it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Place {
+    /// The operator the expression, or what it begins, is the right operand of.
+    pub(super) before: Option<TokenKind>,
+    /// Whether that operator is IS, which becomes another one with a NOT behind it.
+    pub(super) is_behind_is: bool,
+    /// The token behind the expression where it is an operator, an ESCAPE that a LIKE in the expression would take, or
+    /// an AS.
+    pub(super) following: Option<TokenKind>,
+    /// Whether the bound of a frame begins with the expression.
+    pub(super) begins_bound: bool,
+}
+
+/// How an expression meets its neighbours.
+struct Edges<'a> {
+    /// The token whose precedence the rule of the expression has.
+    operator: TokenKind,
+    /// The operand it begins with.
+    first: Option<&'a Expression>,
+    /// The operand it ends with.
+    last: Option<&'a Expression>,
+}
+
+/// Whether an expression needs parentheses where it stands.
+///
+/// - The operator before it takes the first operand of one that binds no tighter. A NOT or a sign has none.
+/// - Its last operand takes in a tighter operator that follows, so one that ends with a word or a parenthesis of its
+///   own, such as IN, needs none there. An ESCAPE goes to the last LIKE before it, and parentheses around the first NOT
+///   before that one hold it off.
+/// - `window END AS` begins a WINDOW clause, so they stand around a CASE that ends so. They do not stand around its
+///   last value, which may begin with the name `with`: behind a parenthesis that begins a query.
+/// - A bare CURRENT or UNBOUNDED at the start of the bound of a frame is no name.
+pub(super) fn needs_parentheses(expression: &Expression, place: Place) -> bool {
+    let Some(edges) = edges_of(expression) else {
+        return (place.begins_bound && begins_with_bound_word(expression))
+            || (place.following == Some(TokenKind::As) && ends_with_window_and_end(expression));
+    };
+    let strength = edges.operator.precedence();
+    let is_unary = matches!(expression.kind, ExpressionKind::Unary { .. });
+    let loses_first_operand = if is_unary {
+        place.is_behind_is && edges.operator == TokenKind::Not
+    } else {
+        strength <= place.before.and_then(TokenKind::precedence)
+    };
+    let takes_following = match place.following {
+        Some(TokenKind::Escape) => is_unary,
+        following => following.and_then(TokenKind::precedence) > strength,
+    };
+    loses_first_operand || (takes_following && edges.last.is_some())
+}
+
+/// The edges of an expression, or `None` for one that is whole without its neighbours.
+fn edges_of(expression: &Expression) -> Option<Edges<'_>> {
+    // `=`, IS, IN, LIKE, and BETWEEN have one precedence.
+    let (operator, first, last): (TokenKind, Option<&Expression>, Option<&Expression>) = match &expression.kind {
+        ExpressionKind::Unary { operator, operand } => (spell_unary(*operator).1, None, Some(operand)),
+        ExpressionKind::Binary { operator, left, right } => (spell_binary(*operator).1, Some(left), Some(right)),
+        ExpressionKind::NullTest { operand, .. } | ExpressionKind::In { operand, .. } => {
+            (TokenKind::Is, Some(operand), None)
+        }
+        ExpressionKind::Between { operand, high, .. } => (TokenKind::Is, Some(operand), Some(high)),
+        ExpressionKind::Like(like) => {
+            (TokenKind::Is, Some(&like.operand), Some(like.escape.as_ref().unwrap_or(&like.pattern)))
+        }
+        ExpressionKind::Collate { operand, .. } => (TokenKind::Collate, Some(operand), None),
+        ExpressionKind::Literal(_)
+        | ExpressionKind::Column(_)
+        | ExpressionKind::Parameter(_)
+        | ExpressionKind::Exists(_)
+        | ExpressionKind::Subquery(_)
+        | ExpressionKind::Function(_)
+        | ExpressionKind::Row(_)
+        | ExpressionKind::Case { .. }
+        | ExpressionKind::Cast { .. }
+        | ExpressionKind::Raise(_) => return None,
+    };
+    Some(Edges { operator, first, last })
+}
+
+/// The operand an expression at `place` begins with, and its place.
+pub(super) fn first_operand(expression: &Expression, place: Place) -> Option<(&Expression, Place)> {
+    let edges = edges_of(expression)?;
+    Some((edges.first?, Place { following: Some(edges.operator), ..place }))
+}
+
+/// The operand an expression at `place` ends with, and its place.
+pub(super) fn last_operand(expression: &Expression, place: Place) -> Option<(&Expression, Place)> {
+    let edges = edges_of(expression)?;
+    let is_behind_is = matches!(expression.kind, ExpressionKind::Binary { operator: BinaryOperator::Is, .. });
+    let before = Some(edges.operator);
+    Some((edges.last?, Place { before, is_behind_is, following: place.following, begins_bound: false }))
+}
+
+/// The place of the pattern of a LIKE that has an ESCAPE.
+pub(super) fn place_before_escape(pattern: &Expression) -> Place {
+    let takes_escape =
+        last_parts(pattern).any(|part| matches!(&part.kind, ExpressionKind::Like(like) if like.escape.is_none()));
+    Place {
+        before: Some(TokenKind::LikeKw),
+        following: takes_escape.then_some(TokenKind::Escape),
+        ..Place::default()
+    }
+}
+
+/// Whether an expression is a name or a call that begins with a bare CURRENT or UNBOUNDED.
+fn begins_with_bound_word(expression: &Expression) -> bool {
+    let name = match &expression.kind {
+        ExpressionKind::Column(column) => {
+            let table = column.table.as_ref();
+            Some(table.map_or(&column.name, |table| table.schema.as_ref().unwrap_or(&table.name)))
+        }
+        ExpressionKind::Function(call) => Some(&call.name),
+        ExpressionKind::Literal(_)
+        | ExpressionKind::Parameter(_)
+        | ExpressionKind::Unary { .. }
+        | ExpressionKind::Binary { .. }
+        | ExpressionKind::NullTest { .. }
+        | ExpressionKind::Like(_)
+        | ExpressionKind::Between { .. }
+        | ExpressionKind::In { .. }
+        | ExpressionKind::Collate { .. }
+        | ExpressionKind::Exists(_)
+        | ExpressionKind::Subquery(_)
+        | ExpressionKind::Row(_)
+        | ExpressionKind::Case { .. }
+        | ExpressionKind::Cast { .. }
+        | ExpressionKind::Raise(_) => None,
+    };
+    name.is_some_and(|name| is_bare_keyword(name, "CURRENT") || is_bare_keyword(name, "UNBOUNDED"))
+}
+
+/// Whether an expression is a CASE whose last word before END is a bare `window`.
+fn ends_with_window_and_end(expression: &Expression) -> bool {
+    let ExpressionKind::Case { branches, otherwise, .. } = &expression.kind else {
+        return false;
+    };
+    let value = otherwise.as_deref().or(branches.last().map(|branch| &branch.then));
+    let last_name = value.and_then(|value| last_parts(value).last()).and_then(last_name_of);
+    last_name.is_some_and(|name| is_bare_keyword(name, "WINDOW"))
+}
+
+/// The name an expression ends with that ends with no operand.
+fn last_name_of(expression: &Expression) -> Option<&Name> {
+    match &expression.kind {
+        ExpressionKind::Column(column) => Some(&column.name),
+        ExpressionKind::Collate { collation, .. } => Some(collation),
+        ExpressionKind::In { set: InSet::Table { name, arguments }, .. } if arguments.is_empty() => Some(&name.name),
+        ExpressionKind::Function(call) => match &call.over {
+            Some(Over::Name(name)) => Some(name),
+            Some(Over::Window(_)) | None => None,
+        },
+        ExpressionKind::Literal(_)
+        | ExpressionKind::Parameter(_)
+        | ExpressionKind::Unary { .. }
+        | ExpressionKind::Binary { .. }
+        | ExpressionKind::NullTest { .. }
+        | ExpressionKind::Like(_)
+        | ExpressionKind::Between { .. }
+        | ExpressionKind::In { .. }
+        | ExpressionKind::Exists(_)
+        | ExpressionKind::Subquery(_)
+        | ExpressionKind::Row(_)
+        | ExpressionKind::Case { .. }
+        | ExpressionKind::Cast { .. }
+        | ExpressionKind::Raise(_) => None,
+    }
+}
+
+/// An expression, the operand it ends with, the one that ends with, and so on, up to one in parentheses.
+fn last_parts(expression: &Expression) -> impl Iterator<Item = &Expression> {
+    std::iter::successors(Some(expression), |part| {
+        let (operand, place) = last_operand(part, Place::default())?;
+        (!needs_parentheses(operand, place)).then_some(operand)
+    })
+}
+
+/// How an operator before its operand is written, and the token that gives its rule the precedence.
+pub(super) fn spell_unary(operator: UnaryOperator) -> (&'static str, TokenKind) {
+    match operator {
+        UnaryOperator::Not => ("NOT", TokenKind::Not),
+        UnaryOperator::BitNot => ("~", TokenKind::Bitnot),
+        UnaryOperator::Plus => ("+", TokenKind::Bitnot),
+        UnaryOperator::Minus => ("-", TokenKind::Bitnot),
+    }
+}
+
+/// How an operator between its operands is written, and the token that gives its rule the precedence. All of them group
+/// from the left.
+pub(super) fn spell_binary(operator: BinaryOperator) -> (&'static str, TokenKind) {
+    match operator {
+        BinaryOperator::Or => ("OR", TokenKind::Or),
+        BinaryOperator::And => ("AND", TokenKind::And),
+        BinaryOperator::Is => ("IS", TokenKind::Is),
+        BinaryOperator::IsNot => ("IS NOT", TokenKind::Is),
+        BinaryOperator::Equal => ("=", TokenKind::Eq),
+        BinaryOperator::NotEqual => ("<>", TokenKind::Ne),
+        BinaryOperator::Less => ("<", TokenKind::Lt),
+        BinaryOperator::LessOrEqual => ("<=", TokenKind::Le),
+        BinaryOperator::Greater => (">", TokenKind::Gt),
+        BinaryOperator::GreaterOrEqual => (">=", TokenKind::Ge),
+        BinaryOperator::BitAnd => ("&", TokenKind::Bitand),
+        BinaryOperator::BitOr => ("|", TokenKind::Bitor),
+        BinaryOperator::ShiftLeft => ("<<", TokenKind::Lshift),
+        BinaryOperator::ShiftRight => (">>", TokenKind::Rshift),
+        BinaryOperator::Add => ("+", TokenKind::Plus),
+        BinaryOperator::Subtract => ("-", TokenKind::Minus),
+        BinaryOperator::Multiply => ("*", TokenKind::Star),
+        BinaryOperator::Divide => ("/", TokenKind::Slash),
+        BinaryOperator::Remainder => ("%", TokenKind::Rem),
+        BinaryOperator::Concat => ("||", TokenKind::Concat),
+        BinaryOperator::Extract => ("->", TokenKind::Ptr),
+        BinaryOperator::ExtractValue => ("->>", TokenKind::Ptr),
+    }
+}

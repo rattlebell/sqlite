@@ -5,14 +5,10 @@
 # stderr.
 set -eu
 
-fail() {
-  echo "check-tag.sh: $1" >&2
-  exit 1
-}
+. "$(dirname "$0")/script-base.sh"
 
 [ "$#" -eq 1 ] || fail "usage: scripts/check-tag.sh <name>-v<version>"
 tag=$1
-root=$(cd "$(dirname "$0")/.." && pwd)
 
 case "$tag" in
   *-v*) ;;

@@ -1,0 +1,430 @@
+#![dialect(Rust)]
+
+use crate::error::ParseErrorKind;
+use crate::grammar::TokenKind;
+use crate::literals::{read_blob, read_number, read_string};
+use crate::parser::context::Context;
+use crate::parser::drafts::FilterOver;
+use crate::parser::reduce::build_object_name;
+use crate::parser::rules::{CaseExprlistRule, ExprRule, FilterOverRule, LikeopRule, RaisetypeRule, TermRule};
+use crate::settings::Limit;
+use crate::text::Span;
+use crate::tokens::Token;
+use crate::tree::expression::{
+    BinaryOperator, CaseBranch, ColumnReference, Expression, ExpressionKind, FunctionCall, InSet, Like, LikeOperator,
+    Literal, Parameter, Raise, RaiseAction, UnaryOperator,
+};
+use crate::tree::name::{Name, ObjectName};
+use crate::tree::select::{OrderingTerm, Quantifier};
+
+/// The place of the arguments among the symbols of a call.
+const ARGUMENTS_PLACE: usize = 3;
+
+/// The place of the list among the symbols of `x IN (…)`.
+const ELEMENTS_PLACE: usize = 3;
+
+pub(crate) fn expr(rule: ExprRule, span: Span, context: &mut Context<'_>) -> Expression {
+    let kind = match rule {
+        ExprRule::IdOrIndexedOrJoinKw(token) => {
+            context.add_flat_expression();
+            build_column(None, context.name_at(token))
+        }
+        ExprRule::NmDotNm(table, name) => {
+            context.add_expression(2);
+            build_column(Some(build_object_name(table, None)), name)
+        }
+        ExprRule::NmDotNmDotNm(schema, table, name) => {
+            context.add_expression(3);
+            build_column(Some(build_object_name(schema, Some(table))), name)
+        }
+        ExprRule::Variable(token) => build_parameter(token, context),
+        ExprRule::ExprCollateIdOrString(operand, token) => {
+            context.add_expression(1);
+            ExpressionKind::Collate { operand: Box::new(operand), collation: context.name_at(token) }
+        }
+        ExprRule::CastLpExprAsTypetokenRp(operand, type_name) => {
+            context.add_unchecked_expression(1);
+            ExpressionKind::Cast { operand: Box::new(operand), type_name }
+        }
+        ExprRule::IdOrIndexedOrJoinKwLpDistinctExprlistRp(name, quantifier, arguments) => {
+            build_call(name, quantifier, arguments, Vec::new(), None, context)
+        }
+        ExprRule::IdOrIndexedOrJoinKwLpDistinctExprlistOrderBySortlistRp(name, quantifier, arguments, order_by) => {
+            build_call(name, quantifier, arguments, order_by, None, context)
+        }
+        ExprRule::IdOrIndexedOrJoinKwLpStarRp(name) => build_call(name, None, Vec::new(), Vec::new(), None, context),
+        ExprRule::IdOrIndexedOrJoinKwLpDistinctExprlistRpFilterOver(name, quantifier, arguments, filter_over) => {
+            build_call(name, quantifier, arguments, Vec::new(), Some(filter_over), context)
+        }
+        ExprRule::IdOrIndexedOrJoinKwLpDistinctExprlistOrderBySortlistRpFilterOver(
+            name,
+            quantifier,
+            arguments,
+            order_by,
+            filter_over,
+        ) => build_call(name, quantifier, arguments, order_by, Some(filter_over), context),
+        ExprRule::IdOrIndexedOrJoinKwLpStarRpFilterOver(name, filter_over) => {
+            build_call(name, None, Vec::new(), Vec::new(), Some(filter_over), context)
+        }
+        ExprRule::LpNexprlistCommaExprRp(mut values, value) => {
+            context.add_flat_expression();
+            values.push(value);
+            ExpressionKind::Row(values)
+        }
+        // As `sqlite3ExprAnd` does.
+        ExprRule::ExprAndExpr(left, right) if is_refused_register(&left) => return right,
+        ExprRule::ExprAndExpr(left, right) if is_refused_register(&right) => return left,
+        ExprRule::ExprAndExpr(left, right) => build_binary(BinaryOperator::And, left, right, context),
+        ExprRule::ExprOrExpr(left, operator, right)
+        | ExprRule::ExprLtOrGtOrGeOrLeExpr(left, operator, right)
+        | ExprRule::ExprEqOrNeExpr(left, operator, right)
+        | ExprRule::ExprBitandOrBitorOrLshiftOrRshiftExpr(left, operator, right)
+        | ExprRule::ExprPlusOrMinusExpr(left, operator, right)
+        | ExprRule::ExprStarOrSlashOrRemExpr(left, operator, right)
+        | ExprRule::ExprConcatExpr(left, operator, right) => {
+            build_binary(find_binary_operator(operator.kind), left, right, context)
+        }
+        ExprRule::ExprLikeopExpr(operand, word, pattern) => build_like(operand, word, pattern, None, context),
+        ExprRule::ExprLikeopExprEscapeExpr(operand, word, pattern, escape) => {
+            build_like(operand, word, pattern, Some(escape), context)
+        }
+        ExprRule::ExprIsnullOrNotnull(operand, token) => {
+            build_null_test(operand, token.kind == TokenKind::Notnull, context)
+        }
+        ExprRule::ExprNotNull(operand) => build_null_test(operand, true, context),
+        ExprRule::ExprIsExpr(left, right) | ExprRule::ExprIsNotDistinctFromExpr(left, right) => {
+            build_is_test(left, right, false, context)
+        }
+        ExprRule::ExprIsNotExpr(left, right) | ExprRule::ExprIsDistinctFromExpr(left, right) => {
+            build_is_test(left, right, true, context)
+        }
+        ExprRule::NotExpr(_, operand) => build_unary(UnaryOperator::Not, operand, context),
+        ExprRule::BitnotExpr(_, operand) => build_unary(UnaryOperator::BitNot, operand, context),
+        ExprRule::PlusOrMinusExpr(token, operand) => build_signed(token, operand, context),
+        ExprRule::ExprPtrExpr(left, token, right) => {
+            // SQLite makes a call of a function named `->` or `->>`.
+            check_arguments(2, token, context);
+            build_binary(find_pointer_operator(token, context), left, right, context)
+        }
+        ExprRule::ExprBetweenOpExprAndExpr(operand, is_negated, low, high) => {
+            add_negatable_expression(is_negated, context);
+            ExpressionKind::Between { operand: Box::new(operand), low: Box::new(low), high: Box::new(high), is_negated }
+        }
+        ExprRule::ExprInOpLpExprlistRp(operand, is_negated, elements) => {
+            let set = build_element_set(&operand, elements, context);
+            if matches!((&set, &operand.kind), (InSet::Select(_), _) | (_, ExpressionKind::Row(_))) {
+                // SQLite takes the subquery out of the list, and makes the row values the rows of a VALUES.
+                context.take_height_inside(0, ELEMENTS_PLACE);
+            }
+            add_negatable_expression(is_negated, context);
+            ExpressionKind::In { operand: Box::new(operand), set, is_negated }
+        }
+        ExprRule::LpSelectRp(select) => {
+            context.add_expression(1);
+            ExpressionKind::Subquery(select)
+        }
+        ExprRule::ExprInOpLpSelectRp(operand, is_negated, select) => {
+            add_negatable_expression(is_negated, context);
+            ExpressionKind::In { operand: Box::new(operand), set: InSet::Select(select), is_negated }
+        }
+        ExprRule::ExprInOpNmDbnmParenExprlist(operand, is_negated, first, second, arguments) => {
+            // The arguments belong to a FROM clause.
+            context.take_height_of(0);
+            add_negatable_expression(is_negated, context);
+            let set = InSet::Table { name: Box::new(build_object_name(first, second)), arguments };
+            ExpressionKind::In { operand: Box::new(operand), set, is_negated }
+        }
+        ExprRule::ExistsLpSelectRp(select) => {
+            context.add_expression(1);
+            ExpressionKind::Exists(select)
+        }
+        ExprRule::CaseCaseOperandCaseExprlistCaseElseEnd(operand, branches, otherwise) => {
+            context.add_expression(1);
+            ExpressionKind::Case { operand: operand.map(Box::new), branches, otherwise: otherwise.map(Box::new) }
+        }
+        ExprRule::RaiseLpIgnoreRp => {
+            context.add_expression(1);
+            ExpressionKind::Raise(Raise::Ignore)
+        }
+        ExprRule::RaiseLpRaisetypeCommaExprRp(action, message) => {
+            context.add_expression(1);
+            ExpressionKind::Raise(Raise::Error { action, message: Box::new(message) })
+        }
+    };
+    Expression { kind, span }
+}
+
+pub(crate) fn term(rule: TermRule, span: Span, context: &mut Context<'_>) -> Expression {
+    let literal = match rule {
+        TermRule::NullOrFloatOrBlob(token) => {
+            context.add_flat_expression();
+            match token.kind {
+                TokenKind::Null => Literal::Null,
+                TokenKind::Blob => Literal::Blob(read_blob(context.source(), token)),
+                _ => build_number_literal(token, context),
+            }
+        }
+        TermRule::String(token) => {
+            context.add_flat_expression();
+            Literal::String(read_string(context.source(), token))
+        }
+        TermRule::Integer(token) | TermRule::Qnumber(token) => {
+            context.add_flat_expression();
+            build_number_literal(token, context)
+        }
+        TermRule::CtimeKw(token) => {
+            // SQLite makes a call of a function of that name, whose height it holds to the limit.
+            context.add_expression(1);
+            let word = token.span.of(context.source());
+            if word.eq_ignore_ascii_case(b"CURRENT_DATE") {
+                Literal::CurrentDate
+            } else if word.eq_ignore_ascii_case(b"CURRENT_TIME") {
+                Literal::CurrentTime
+            } else {
+                Literal::CurrentTimestamp
+            }
+        }
+    };
+    Expression { kind: ExpressionKind::Literal(literal), span }
+}
+
+/// The word of the operator with whether NOT stands before it.
+pub(crate) fn likeop(rule: LikeopRule, span: Span, context: &mut Context<'_>) -> (Token, bool) {
+    match rule {
+        LikeopRule::NotLikeKwOrMatch(word) => (word, true),
+        LikeopRule::LikeKwOrMatch(word) => (word, false),
+    }
+}
+
+pub(crate) fn case_exprlist(rule: CaseExprlistRule, span: Span, context: &mut Context<'_>) -> Vec<CaseBranch> {
+    match rule {
+        CaseExprlistRule::CaseExprlistWhenExprThenExpr(mut branches, when, then) => {
+            branches.push(CaseBranch { when, then });
+            branches
+        }
+        CaseExprlistRule::WhenExprThenExpr(when, then) => vec![CaseBranch { when, then }],
+    }
+}
+
+pub(crate) fn filter_over(rule: FilterOverRule, span: Span, context: &mut Context<'_>) -> FilterOver {
+    context.reset_height();
+    match rule {
+        FilterOverRule::FilterClauseOverClause(filter, over) => FilterOver { filter: Some(filter), over: Some(over) },
+        FilterOverRule::OverClause(over) => FilterOver { filter: None, over: Some(over) },
+        FilterOverRule::FilterClause(filter) => FilterOver { filter: Some(filter), over: None },
+    }
+}
+
+pub(crate) fn raisetype(rule: RaisetypeRule, span: Span, context: &mut Context<'_>) -> RaiseAction {
+    match rule {
+        RaisetypeRule::Rollback => RaiseAction::Rollback,
+        RaisetypeRule::Abort => RaiseAction::Abort,
+        RaisetypeRule::Fail => RaiseAction::Fail,
+    }
+}
+
+fn build_column(table: Option<ObjectName>, name: Name) -> ExpressionKind {
+    ExpressionKind::Column(Box::new(ColumnReference { table, name }))
+}
+
+fn build_parameter(token: Token, context: &mut Context<'_>) -> ExpressionKind {
+    if is_register(token.span.of(context.source())) {
+        context.refuse_token(token);
+        return ExpressionKind::Parameter(Parameter { number: 0, name: Some(context.verbatim_at(token.span)) });
+    }
+    context.add_flat_expression();
+    ExpressionKind::Parameter(context.number_parameter(token))
+}
+
+/// Whether the text of a parameter is one such as `#1`, which names a register in the statements SQLite writes for
+/// itself, and is an error anywhere else.
+fn is_register(text: &[u8]) -> bool {
+    matches!(text, [b'#', digit, ..] if digit.is_ascii_digit())
+}
+
+/// Whether an expression is a refused register, for which SQLite has no expression at all.
+pub(crate) fn is_refused_register(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::Parameter(Parameter { name: Some(name), .. }) => is_register(name.text().as_bytes()),
+        _ => false,
+    }
+}
+
+fn build_number_literal(token: Token, context: &mut Context<'_>) -> Literal {
+    match read_number(context.source(), token) {
+        Ok(number) => Literal::Number(number),
+        Err(token) => {
+            context.refuse(ParseErrorKind::UnrecognizedToken { token }, None);
+            Literal::Null
+        }
+    }
+}
+
+/// The call of a function, refused as `sqlite3ExprFunction`, `sqlite3WindowAttach`, and `sqlite3ExprAddFunctionOrderBy`
+/// do one after the other.
+fn build_call(
+    token: Token,
+    quantifier: Option<Quantifier>,
+    arguments: Vec<Expression>,
+    order_by: Vec<OrderingTerm>,
+    filter_over: Option<FilterOver>,
+    context: &mut Context<'_>,
+) -> ExpressionKind {
+    let name = context.name_at(token);
+    let (filter, over) = filter_over.map_or((None, None), |filter_over| (filter_over.filter, filter_over.over));
+    check_arguments(arguments.len(), token, context);
+    if arguments.is_empty() {
+        context.reset_height();
+    } else {
+        context.take_height_of(ARGUMENTS_PLACE);
+    }
+    context.add_expression(1);
+    // SQLite reads an ALL here and does nothing with it.
+    let is_distinct = quantifier == Some(Quantifier::Distinct);
+    if is_distinct && over.is_some() {
+        context.refuse(ParseErrorKind::DistinctWindowFunction, None);
+    }
+    // SQLite ignores an ORDER BY without arguments before it, whatever is wrong with it.
+    if !order_by.is_empty() && !arguments.is_empty() {
+        if over.is_some() {
+            let function = name.text().clone();
+            context.refuse(ParseErrorKind::OrderedWindowFunction { function }, Some(token.span.start));
+        } else if order_by.len() > context.limit(Limit::Columns) as usize {
+            context.refuse(ParseErrorKind::TooManyOrderingTerms, None);
+        }
+    }
+    ExpressionKind::Function(Box::new(FunctionCall { name, is_distinct, arguments, order_by, filter, over }))
+}
+
+fn check_arguments(count: usize, name: Token, context: &mut Context<'_>) {
+    if count > context.limit(Limit::FunctionArguments) as usize {
+        let function = context.text_at(name.span);
+        context.refuse(ParseErrorKind::TooManyArguments { function }, Some(name.span.start));
+    }
+}
+
+fn build_unary(operator: UnaryOperator, operand: Expression, context: &mut Context<'_>) -> ExpressionKind {
+    context.add_expression(1);
+    ExpressionKind::Unary { operator, operand: Box::new(operand) }
+}
+
+/// A plus right behind the sign gives way to it.
+fn build_signed(sign: Token, operand: Expression, context: &mut Context<'_>) -> ExpressionKind {
+    let operator = if sign.kind == TokenKind::Minus { UnaryOperator::Minus } else { UnaryOperator::Plus };
+    match operand.kind {
+        ExpressionKind::Unary { operator: UnaryOperator::Plus, operand } => ExpressionKind::Unary { operator, operand },
+        kind => build_unary(operator, Expression { kind, span: operand.span }, context),
+    }
+}
+
+fn build_binary(
+    operator: BinaryOperator,
+    left: Expression,
+    right: Expression,
+    context: &mut Context<'_>,
+) -> ExpressionKind {
+    context.add_expression(1);
+    ExpressionKind::Binary { operator, left: Box::new(left), right: Box::new(right) }
+}
+
+fn find_binary_operator(kind: TokenKind) -> BinaryOperator {
+    match kind {
+        TokenKind::Or => BinaryOperator::Or,
+        TokenKind::Lt => BinaryOperator::Less,
+        TokenKind::Le => BinaryOperator::LessOrEqual,
+        TokenKind::Gt => BinaryOperator::Greater,
+        TokenKind::Ge => BinaryOperator::GreaterOrEqual,
+        TokenKind::Eq => BinaryOperator::Equal,
+        TokenKind::Ne => BinaryOperator::NotEqual,
+        TokenKind::Bitand => BinaryOperator::BitAnd,
+        TokenKind::Bitor => BinaryOperator::BitOr,
+        TokenKind::Lshift => BinaryOperator::ShiftLeft,
+        TokenKind::Rshift => BinaryOperator::ShiftRight,
+        TokenKind::Plus => BinaryOperator::Add,
+        TokenKind::Minus => BinaryOperator::Subtract,
+        TokenKind::Star => BinaryOperator::Multiply,
+        TokenKind::Slash => BinaryOperator::Divide,
+        TokenKind::Rem => BinaryOperator::Remainder,
+        TokenKind::Concat => BinaryOperator::Concat,
+        kind => unreachable!("the grammar has no operator {:?}", kind),
+    }
+}
+
+fn find_pointer_operator(token: Token, context: &Context<'_>) -> BinaryOperator {
+    match token.span.of(context.source()) {
+        b"->>" => BinaryOperator::ExtractValue,
+        _ => BinaryOperator::Extract,
+    }
+}
+
+fn build_like(
+    operand: Expression,
+    (word, is_negated): (Token, bool),
+    pattern: Expression,
+    escape: Option<Expression>,
+    context: &mut Context<'_>,
+) -> ExpressionKind {
+    // SQLite makes a call of a function named like the operator.
+    check_arguments(2 + usize::from(escape.is_some()), word, context);
+    add_negatable_expression(is_negated, context);
+    let operator = find_like_operator(word, context);
+    ExpressionKind::Like(Box::new(Like { operator, operand, pattern, escape, is_negated }))
+}
+
+fn find_like_operator(word: Token, context: &Context<'_>) -> LikeOperator {
+    let written = word.span.of(context.source());
+    if word.kind == TokenKind::Match {
+        LikeOperator::Match
+    } else if written.eq_ignore_ascii_case(b"GLOB") {
+        LikeOperator::Glob
+    } else if written.eq_ignore_ascii_case(b"REGEXP") {
+        LikeOperator::Regexp
+    } else {
+        LikeOperator::Like
+    }
+}
+
+fn build_null_test(operand: Expression, is_negated: bool, context: &mut Context<'_>) -> ExpressionKind {
+    context.add_expression(1);
+    ExpressionKind::NullTest { operand: Box::new(operand), is_negated }
+}
+
+/// `x IS NULL` counts as a test for NULL.
+fn build_is_test(left: Expression, right: Expression, is_negated: bool, context: &mut Context<'_>) -> ExpressionKind {
+    if right.kind == ExpressionKind::Literal(Literal::Null) {
+        return build_null_test(left, is_negated, context);
+    }
+    let operator = if is_negated { BinaryOperator::IsNot } else { BinaryOperator::Is };
+    build_binary(operator, left, right, context)
+}
+
+/// SQLite puts a node of its own for the NOT over the one of the operator.
+fn add_negatable_expression(is_negated: bool, context: &mut Context<'_>) {
+    context.add_expression(1 + u32::from(is_negated));
+}
+
+/// The set of `x IN (…)`. Each element has to be as long as a row value before IN, as `sqlite3ExprListToValues` checks.
+fn build_element_set(operand: &Expression, mut elements: Vec<Expression>, context: &mut Context<'_>) -> InSet {
+    if elements.len() == 1 {
+        match elements.remove(0) {
+            Expression { kind: ExpressionKind::Subquery(select), .. } => return InSet::Select(select),
+            element => elements.push(element),
+        }
+    }
+    if let ExpressionKind::Row(values) = &operand.kind {
+        let expected = values.len();
+        let mut lengths = elements.iter().map(count_values);
+        if let Some(terms) = lengths.find(|length| *length != expected) {
+            context.refuse(ParseErrorKind::InElementSizeMismatch { terms, expected }, None);
+        }
+    }
+    InSet::List(elements)
+}
+
+/// How many values an expression that is no subquery stands for.
+pub(crate) fn count_values(expression: &Expression) -> usize {
+    match &expression.kind {
+        ExpressionKind::Row(values) => values.len(),
+        _ => 1,
+    }
+}

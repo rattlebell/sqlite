@@ -1,0 +1,300 @@
+#![dialect(Rust)]
+
+use crate::print::grouping::Place;
+use crate::print::{is_bare_keyword, SqlWriter};
+use crate::tree::expression::Expression;
+use crate::tree::select::{
+    CommonTable, Direction, Frame, FrameBound, FrameExclusion, FrameUnit, FromClause, IndexHint, Join,
+    JoinConstraint, JoinKind, JoinOperator, Materialization, NamedWindow, OrderingTerm, Quantifier, Query,
+    ResultColumn, ResultColumnKind, RowLimit, Select, SelectCore, Source, SourceKind, Window,
+};
+
+impl SqlWriter {
+    pub(super) fn write_select(&mut self, select: &Select) {
+        self.write_with(&select.with);
+        self.write_core(&select.first);
+        for compound in &select.compounds {
+            self.write_words(compound.operator.spelling());
+            self.write_core(&compound.core);
+        }
+        self.write_order_by(&select.order_by);
+        if let Some(limit) = &select.limit {
+            self.write_limit(limit);
+        }
+    }
+
+    /// A query in parentheses.
+    pub(super) fn write_subquery(&mut self, select: &Select) {
+        self.open();
+        self.write_select(select);
+        self.close();
+    }
+
+    /// WITH and its tables, or nothing for none.
+    pub(super) fn write_with(&mut self, tables: &[CommonTable]) {
+        let Some(first) = tables.first() else {
+            return;
+        };
+        self.write_words("WITH");
+        // Behind WITH the word is no name.
+        if is_bare_keyword(&first.name, "RECURSIVE") {
+            self.write_words("RECURSIVE");
+        }
+        self.write_list(tables, |sql, table| {
+            sql.write_name(&table.name);
+            sql.write_column_names(&table.columns);
+            sql.write_words(match table.materialization {
+                Materialization::Any => "AS",
+                Materialization::Materialized => "AS MATERIALIZED",
+                Materialization::NotMaterialized => "AS NOT MATERIALIZED",
+            });
+            sql.write_subquery(&table.select);
+        });
+    }
+
+    fn write_core(&mut self, core: &SelectCore) {
+        match core {
+            SelectCore::Query(query) => self.write_query(query),
+            SelectCore::Values(rows) => {
+                self.write_words("VALUES");
+                self.write_list(rows, |sql, row| sql.write_row(row));
+            }
+        }
+    }
+
+    fn write_query(&mut self, query: &Query) {
+        self.write_words(match query.quantifier {
+            None => "SELECT",
+            Some(Quantifier::All) => "SELECT ALL",
+            Some(Quantifier::Distinct) => "SELECT DISTINCT",
+        });
+        self.write_list(&query.columns, SqlWriter::write_result_column);
+        self.write_from(&query.from);
+        self.write_filter("WHERE", &query.filter);
+        if !query.group_by.is_empty() {
+            self.write_words("GROUP BY");
+            self.write_list(&query.group_by, SqlWriter::write_expression);
+        }
+        self.write_filter("HAVING", &query.having);
+        if !query.windows.is_empty() {
+            self.write_words("WINDOW");
+            self.write_list(&query.windows, |sql, NamedWindow { name, window }| {
+                sql.write_name(name);
+                sql.write_words("AS");
+                sql.write_window(window);
+            });
+        }
+    }
+
+    /// RETURNING and its columns, or nothing for none.
+    pub(super) fn write_returning(&mut self, columns: &[ResultColumn]) {
+        if !columns.is_empty() {
+            self.write_words("RETURNING");
+            self.write_list(columns, SqlWriter::write_result_column);
+        }
+    }
+
+    fn write_result_column(&mut self, column: &ResultColumn) {
+        match &column.kind {
+            ResultColumnKind::All => self.write_words("*"),
+            ResultColumnKind::AllOf(table) => {
+                self.write_name(table);
+                self.write_dot();
+                self.write_words("*");
+            }
+            ResultColumnKind::Expression { expression, alias: Some(alias) } => {
+                self.write_expression_and_as(expression);
+                self.write_name(alias);
+            }
+            ResultColumnKind::Expression { expression, alias: None } => self.write_expression(expression),
+        }
+    }
+
+    /// The word of a clause and its condition, or nothing without one.
+    pub(super) fn write_filter(&mut self, clause: &str, condition: &Option<Expression>) {
+        if let Some(condition) = condition {
+            self.write_words(clause);
+            self.write_expression(condition);
+        }
+    }
+
+    pub(super) fn write_from(&mut self, from: &Option<FromClause>) {
+        if let Some(from) = from {
+            self.write_words("FROM");
+            self.write_sources(from);
+        }
+    }
+
+    fn write_sources(&mut self, from: &FromClause) {
+        self.write_source(&from.first);
+        for join in &from.joins {
+            self.write_join(join);
+        }
+    }
+
+    fn write_join(&mut self, join: &Join) {
+        let JoinOperator { kind, is_natural } = join.operator;
+        if kind == JoinKind::Inner && !is_natural && join.constraint.is_none() {
+            self.bytes.push(b',');
+        } else {
+            if is_natural {
+                self.write_words("NATURAL");
+            }
+            self.write_words(match kind {
+                JoinKind::Inner => "JOIN",
+                JoinKind::Cross => "CROSS JOIN",
+                JoinKind::Left => "LEFT JOIN",
+                JoinKind::Right => "RIGHT JOIN",
+                JoinKind::Full => "FULL JOIN",
+            });
+        }
+        self.write_source(&join.source);
+        match &join.constraint {
+            Some(JoinConstraint::On(condition)) => {
+                self.write_words("ON");
+                self.write_expression(condition);
+            }
+            Some(JoinConstraint::Using(columns)) => {
+                self.write_words("USING");
+                self.write_names(columns);
+            }
+            None => {}
+        }
+    }
+
+    fn write_source(&mut self, source: &Source) {
+        match &source.kind {
+            SourceKind::Table { name, index } => {
+                self.write_object_name(name);
+                self.write_optional_name("AS", source.alias.as_ref());
+                self.write_index_hint(index.as_ref());
+                return;
+            }
+            SourceKind::Function { name, arguments } => {
+                self.write_object_name(name);
+                self.is_joined = true;
+                self.write_row(arguments);
+            }
+            SourceKind::Select(select) => self.write_subquery(select),
+            SourceKind::Joined(from) => {
+                self.open();
+                self.write_sources(from);
+                self.close();
+            }
+        }
+        self.write_optional_name("AS", source.alias.as_ref());
+    }
+
+    pub(super) fn write_index_hint(&mut self, hint: Option<&IndexHint>) {
+        match hint {
+            Some(IndexHint::IndexedBy(name)) => {
+                self.write_words("INDEXED BY");
+                self.write_name(name);
+            }
+            Some(IndexHint::NotIndexed) => self.write_words("NOT INDEXED"),
+            None => {}
+        }
+    }
+
+    /// ORDER BY and its terms, or nothing for none.
+    pub(super) fn write_order_by(&mut self, terms: &[OrderingTerm]) {
+        if !terms.is_empty() {
+            self.write_words("ORDER BY");
+            self.write_list(terms, |sql, term| {
+                sql.write_expression(&term.expression);
+                sql.write_direction(term.direction);
+                if let Some(position) = term.nulls {
+                    sql.write_words("NULLS");
+                    sql.write_words(position.spelling());
+                }
+            });
+        }
+    }
+
+    pub(super) fn write_direction(&mut self, direction: Direction) {
+        match direction {
+            Direction::Ascending => {}
+            Direction::Descending => self.write_words("DESC"),
+        }
+    }
+
+    fn write_limit(&mut self, limit: &RowLimit) {
+        self.write_words("LIMIT");
+        match &limit.offset {
+            Some(offset) if offset.is_first => {
+                self.write_expression(&offset.count);
+                self.bytes.push(b',');
+                self.write_expression(&limit.count);
+            }
+            Some(offset) => {
+                self.write_expression(&limit.count);
+                self.write_words("OFFSET");
+                self.write_expression(&offset.count);
+            }
+            None => self.write_expression(&limit.count),
+        }
+    }
+
+    /// What defines a window, with its parentheses.
+    pub(super) fn write_window(&mut self, window: &Window) {
+        self.open();
+        if let Some(base) = &window.base {
+            self.write_name(base);
+        }
+        if !window.partition_by.is_empty() {
+            self.write_words("PARTITION BY");
+            self.write_list(&window.partition_by, SqlWriter::write_expression);
+        }
+        self.write_order_by(&window.order_by);
+        if let Some(frame) = &window.frame {
+            self.write_frame(frame);
+        }
+        self.close();
+    }
+
+    fn write_frame(&mut self, frame: &Frame) {
+        self.write_words(match frame.unit {
+            FrameUnit::Range => "RANGE",
+            FrameUnit::Rows => "ROWS",
+            FrameUnit::Groups => "GROUPS",
+        });
+        // The parser needs less of its stack for the short form.
+        if frame.end == FrameBound::CurrentRow {
+            self.write_bound(&frame.start, "PRECEDING");
+        } else {
+            self.write_words("BETWEEN");
+            self.write_bound(&frame.start, "PRECEDING");
+            self.write_words("AND");
+            self.write_bound(&frame.end, "FOLLOWING");
+        }
+        match frame.exclusion {
+            FrameExclusion::NoOthers => {}
+            FrameExclusion::CurrentRow => self.write_words("EXCLUDE CURRENT ROW"),
+            FrameExclusion::Group => self.write_words("EXCLUDE GROUP"),
+            FrameExclusion::Ties => self.write_words("EXCLUDE TIES"),
+        }
+    }
+
+    /// An end of a frame. `unbounded_side` is where it lies when nothing bounds it.
+    fn write_bound(&mut self, bound: &FrameBound, unbounded_side: &str) {
+        match bound {
+            FrameBound::Unbounded => {
+                self.write_words("UNBOUNDED");
+                self.write_words(unbounded_side);
+            }
+            FrameBound::Preceding(distance) => {
+                self.write_distance(distance);
+                self.write_words("PRECEDING");
+            }
+            FrameBound::CurrentRow => self.write_words("CURRENT ROW"),
+            FrameBound::Following(distance) => {
+                self.write_distance(distance);
+                self.write_words("FOLLOWING");
+            }
+        }
+    }
+
+    fn write_distance(&mut self, distance: &Expression) {
+        self.write_operand(distance, Place { begins_bound: true, ..Place::default() });
+    }
+}
