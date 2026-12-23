@@ -53,7 +53,8 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on files o
   log.
   - Reading: `begin_read` gives a `WalTransaction`, which sees the last commit until `end(transaction)`.
     `read_page(&transaction, page) -> Result<Option<Vec<u8>>, WalError>` gives `None` where the database file has the
-    page. `WalTransaction::last_page` is the last page of the database, or `None` where the size of its file counts.
+    page. `last_page(&transaction, database_size) -> Result<Option<PageNumber>, WalError>` gives the last page of the
+    database, or `None` where the size of its file counts, which has `database_size` bytes.
   - Writing: `begin_write(&mut transaction, geometry, sync)`, then `append` for pages before the commit, which the
     transaction may write again, and `commit(&mut transaction, pages, last_page)` or `roll_back(&mut transaction)`. The
     transaction reads on after both.
@@ -98,7 +99,7 @@ once.
   of SQLite.
 - The index takes a few dozen bytes of memory for each frame, so the size of the file bounds it.
 - A log that gives the database many more pages than the file and the log hold is `WalFault::PageCount` at the
-  checkpoint, as in SQLite.
+  checkpoint, as in SQLite, and also at `last_page`, before a caller takes the number as a bound for its memory.
 - A write of a frame is assumed to leave its neighbours whole on a power loss, as `sector_size` of `sqlite_vfs` says.
 
 ## License
