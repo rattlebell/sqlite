@@ -1,0 +1,410 @@
+#![dialect(Rust)]
+
+use std::env;
+use std::fs::{self, File, Metadata, OpenOptions, Permissions};
+use std::io;
+use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::linux;
+use std::os::unix::fs::{fchown, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::error::{VfsError, VfsErrorKind, VfsOperation};
+use crate::path_walk::{unresolved, PathWalk};
+use crate::traits::{ByteRange, LockKind, OpenFile, OpenMode, SyncMode, Vfs, VfsFile, SECTOR_SIZE};
+
+const ENOENT: i32 = 2;
+const EINTR: i32 = 4;
+const EBADF: i32 = 9;
+const EAGAIN: i32 = 11;
+const EACCES: i32 = 13;
+const EEXIST: i32 = 17;
+
+const F_GETFD: u32 = 1;
+const F_OFD_GETLK: u32 = 36;
+const F_OFD_SETLK: u32 = 37;
+const F_RDLCK: u16 = 0;
+const F_WRLCK: u16 = 1;
+const F_UNLCK: u16 = 2;
+const O_NOFOLLOW: i32 = 0o400000;
+
+/// The descriptors of the standard streams are below it (`SQLITE_MINIMUM_FILE_DESCRIPTOR`).
+const MINIMUM_DESCRIPTOR: u32 = 3;
+const DATABASE_MODE: u32 = 0o644;
+const TEMPORARY_MODE: u32 = 0o600;
+const PERMISSION_BITS: u32 = 0o777;
+const TEMPORARY_NAME_ATTEMPTS: u32 = 10;
+
+/// The files, the clock, and the random bytes of Linux.
+#[derive(Clone, Copy, Debug)]
+pub struct LinuxVfs;
+
+struct LinuxFile {
+    file: File,
+    is_writable: bool,
+    /// Where the file was opened; a temporary file has no path.
+    path: Option<String>,
+}
+
+fn fault_of_errno(operation: VfsOperation, errno: i32) -> VfsError {
+    let kind = match errno {
+        2 | 20 => VfsErrorKind::NotFound,
+        1 | 13 => VfsErrorKind::PermissionDenied,
+        28 | 122 => VfsErrorKind::NoSpace,
+        30 => VfsErrorKind::ReadOnly,
+        _ => VfsErrorKind::Other,
+    };
+    VfsError { operation, kind, errno: Some(errno) }
+}
+
+fn fault(operation: VfsOperation, error: io::Error) -> VfsError {
+    match error.raw_os_error() {
+        Some(errno) => fault_of_errno(operation, errno),
+        None => VfsError { operation, kind: VfsErrorKind::Other, errno: None },
+    }
+}
+
+fn is_errno(error: &io::Error, errno: i32) -> bool {
+    error.raw_os_error() == Some(errno)
+}
+
+/// The errno of a refused system call, whose answer is its negative.
+fn errno_of(answer: isize) -> i32 {
+    i32::try_from(answer.unsigned_abs()).unwrap_or(i32::MAX)
+}
+
+fn milliseconds_of(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Fills closed descriptors of the standard streams for good, so that no message to standard error lands in a
+/// database.
+#[unconfined]
+fn occupy_standard_descriptors() -> io::Result<()> {
+    for descriptor in 0..MINIMUM_DESCRIPTOR {
+        if errno_of(linux::fcntl_getfd(descriptor, F_GETFD)) == EBADF {
+            let _ = File::open("/dev/null")?.into_raw_fd();
+        }
+    }
+    Ok(())
+}
+
+/// Opens `path` as `robust_open` of `os_unix.c` does; a symbolic link at its end is refused.
+#[unconfined]
+fn open_file(options: &mut OpenOptions, path: &str) -> io::Result<File> {
+    occupy_standard_descriptors()?;
+    options.custom_flags(O_NOFOLLOW);
+    loop {
+        match options.open(path) {
+            Err(error) if is_errno(&error, EINTR) => {}
+            answer => return answer,
+        }
+    }
+}
+
+/// Creates `path` with exactly the permission bits of `owner`, and for the superuser with its owner and group. A
+/// refused change is let pass, as SQLite does, since some file systems take none.
+#[unconfined]
+fn create_like(path: &str, owner: &Metadata) -> io::Result<File> {
+    let mode = owner.mode() & PERMISSION_BITS;
+    let file = open_file(OpenOptions::new().read(true).write(true).create_new(true).mode(mode), path)?;
+    let _ = file.set_permissions(Permissions::from_mode(mode));
+    if linux::geteuid() == 0 {
+        let _ = fchown(&file, Some(owner.uid()), Some(owner.gid()));
+    }
+    Ok(file)
+}
+
+/// The folders for temporary files in the order of `unixTempFileDir` of `os_unix.c`.
+#[unconfined]
+fn temporary_folders() -> Vec<String> {
+    let mut folders = Vec::new();
+    for name in ["SQLITE_TMPDIR", "TMPDIR"] {
+        match env::var(name) {
+            Ok(folder) if !folder.is_empty() => folders.push(folder),
+            _ => {}
+        }
+    }
+    for folder in ["/var/tmp", "/usr/tmp", "/tmp", "."] {
+        folders.push(folder.to_string());
+    }
+    folders
+}
+
+#[unconfined]
+fn create_temporary_in(folder: &str) -> Result<File, VfsError> {
+    let mut attempt = 1;
+    loop {
+        let mut random = [0u8; 8];
+        LinuxVfs.fill_random(&mut random)?;
+        let path = format!("{}/etilqs_{:016x}", folder, u64::from_le_bytes(random));
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true).mode(TEMPORARY_MODE);
+        match open_file(&mut options, &path) {
+            Ok(file) => {
+                fs::remove_file(&path).map_err(|error| fault(VfsOperation::Open, error))?;
+                return Ok(file);
+            }
+            Err(error) if is_errno(&error, EEXIST) && attempt < TEMPORARY_NAME_ATTEMPTS => attempt += 1,
+            Err(error) => return Err(fault(VfsOperation::Open, error)),
+        }
+    }
+}
+
+impl Vfs for LinuxVfs {
+    #[unconfined]
+    fn full_path(&self, path: &str) -> Result<String, VfsError> {
+        let failed = |error| fault(VfsOperation::FullPath, error);
+        let folder = if path.starts_with('/') {
+            String::new()
+        } else {
+            let folder = env::current_dir().map_err(failed)?;
+            folder.to_str().ok_or(unresolved())?.to_string()
+        };
+        let mut walk = PathWalk::new(&folder, path);
+        while let Some(resolved) = walk.step() {
+            match fs::symlink_metadata(resolved) {
+                Ok(metadata) if metadata.is_symlink() => {
+                    let target = fs::read_link(resolved).map_err(failed)?;
+                    walk.follow(target.to_str().ok_or(unresolved())?)?;
+                }
+                Ok(_) => {}
+                Err(error) if is_errno(&error, ENOENT) => {}
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        walk.finish()
+    }
+
+    #[unconfined]
+    fn open(&self, path: &str, mode: OpenMode) -> Result<OpenFile, VfsError> {
+        let is_writable = mode != OpenMode::ReadOnly;
+        let mut options = OpenOptions::new();
+        options.read(true).write(is_writable).create(mode == OpenMode::ReadWriteCreate).mode(DATABASE_MODE);
+        let file = open_file(&mut options, path).map_err(|error| fault(VfsOperation::Open, error))?;
+        Ok(Box::new(LinuxFile { file, is_writable, path: Some(path.to_string()) }))
+    }
+
+    #[unconfined]
+    fn open_companion(&self, path: &str, owner_path: &str) -> Result<OpenFile, VfsError> {
+        let failed = |error| fault(VfsOperation::Open, error);
+        let owner = fs::metadata(owner_path).map_err(failed)?;
+        loop {
+            match create_like(path, &owner) {
+                Ok(file) => return Ok(Box::new(LinuxFile { file, is_writable: true, path: Some(path.to_string()) })),
+                Err(error) if is_errno(&error, EEXIST) => {}
+                Err(error) => return Err(failed(error)),
+            }
+            match self.open(path, OpenMode::ReadWrite) {
+                // Another process deleted the file between the two calls.
+                Err(error) if error.errno == Some(ENOENT) => {}
+                answer => return answer,
+            }
+        }
+    }
+
+    #[unconfined]
+    fn open_temporary(&self) -> Result<OpenFile, VfsError> {
+        let mut answer = Err(fault_of_errno(VfsOperation::Open, ENOENT));
+        for folder in temporary_folders() {
+            answer = create_temporary_in(&folder);
+            if answer.is_ok() {
+                break;
+            }
+        }
+        Ok(Box::new(LinuxFile { file: answer?, is_writable: true, path: None }))
+    }
+
+    #[unconfined]
+    fn delete(&self, path: &str) -> Result<(), VfsError> {
+        fs::remove_file(path).map_err(|error| fault(VfsOperation::Delete, error))
+    }
+
+    #[unconfined]
+    fn exists(&self, path: &str) -> Result<bool, VfsError> {
+        match fs::metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) => {
+                let error = fault(VfsOperation::Exists, error);
+                if error.kind == VfsErrorKind::NotFound { Ok(false) } else { Err(error) }
+            }
+        }
+    }
+
+    #[unconfined]
+    fn sync_directory(&self, path: &str) -> Result<(), VfsError> {
+        let folder = match path.rfind('/') {
+            Some(0) => "/",
+            Some(length) => &path[..length],
+            None => ".",
+        };
+        occupy_standard_descriptors()
+            .and_then(|_| File::open(folder))
+            .and_then(|folder| folder.sync_all())
+            .map_err(|error| fault(VfsOperation::SyncDirectory, error))
+    }
+
+    #[unconfined]
+    fn fill_random(&self, buffer: &mut [u8]) -> Result<(), VfsError> {
+        let mut block = [0u8; 32];
+        for chunk in buffer.chunks_mut(32) {
+            // Linux gives up to 256 bytes whole and without an interruption.
+            let answer = linux::getrandom(&mut block, 0);
+            if answer != 32 {
+                return Err(fault_of_errno(VfsOperation::Random, errno_of(answer)));
+            }
+            chunk.copy_from_slice(&block[..chunk.len()]);
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn now_milliseconds(&self) -> i64 {
+        match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(since) => milliseconds_of(since),
+            Err(error) => 0 - milliseconds_of(error.duration()),
+        }
+    }
+
+    #[unconfined]
+    fn sleep(&self, milliseconds: u64) {
+        let _ = thread::try_sleep(Duration::from_millis(milliseconds));
+    }
+}
+
+/// The `struct flock` of x86-64; the process number at 24 stays 0, which open file description locks demand.
+fn flock_of(kind: u16, range: ByteRange) -> [u8; 32] {
+    let mut flock = [0u8; 32];
+    flock[0..2].copy_from_slice(&kind.to_le_bytes());
+    flock[8..16].copy_from_slice(&range.start.to_le_bytes());
+    flock[16..24].copy_from_slice(&range.length.to_le_bytes());
+    flock
+}
+
+impl LinuxFile {
+    fn descriptor(&self) -> u32 {
+        self.file.as_raw_fd() as u32
+    }
+
+    /// The error of a handle that is open for reading alone.
+    fn refuse_read_only(&self, operation: VfsOperation) -> Result<(), VfsError> {
+        if self.is_writable {
+            return Ok(());
+        }
+        Err(VfsError { operation, kind: VfsErrorKind::ReadOnly, errno: None })
+    }
+
+    #[unconfined]
+    fn set_lock(&self, kind: u16, range: ByteRange) -> Result<bool, VfsError> {
+        range.end()?;
+        let flock = flock_of(kind, range);
+        loop {
+            let answer = linux::fcntl_ofd_setlk(self.descriptor(), F_OFD_SETLK, Some(&flock));
+            if answer == 0 {
+                return Ok(true);
+            }
+            match errno_of(answer) {
+                EAGAIN | EACCES => return Ok(false),
+                EINTR => {}
+                errno => return Err(fault_of_errno(VfsOperation::Lock, errno)),
+            }
+        }
+    }
+}
+
+impl VfsFile for LinuxFile {
+    #[unconfined]
+    fn read_at(&mut self, buffer: &mut [u8], offset: u64) -> Result<usize, VfsError> {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match FileExt::read_at(&self.file, &mut buffer[filled..], offset.saturating_add(filled as u64)) {
+                Ok(0) => break,
+                Ok(count) => filled += count,
+                Err(error) if is_errno(&error, EINTR) => {}
+                Err(error) => return Err(fault(VfsOperation::Read, error)),
+            }
+        }
+        Ok(filled)
+    }
+
+    #[unconfined]
+    fn write_at(&mut self, bytes: &[u8], offset: u64) -> Result<(), VfsError> {
+        self.refuse_read_only(VfsOperation::Write)?;
+        FileExt::write_all_at(&self.file, bytes, offset).map_err(|error| fault(VfsOperation::Write, error))
+    }
+
+    #[unconfined]
+    fn truncate(&mut self, size: u64) -> Result<(), VfsError> {
+        self.refuse_read_only(VfsOperation::Truncate)?;
+        loop {
+            match self.file.set_len(size) {
+                Err(error) if is_errno(&error, EINTR) => {}
+                answer => return answer.map_err(|error| fault(VfsOperation::Truncate, error)),
+            }
+        }
+    }
+
+    #[unconfined]
+    fn size(&mut self) -> Result<u64, VfsError> {
+        match self.file.metadata() {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) => Err(fault(VfsOperation::Size, error)),
+        }
+    }
+
+    #[unconfined]
+    fn sync(&mut self, mode: SyncMode) -> Result<(), VfsError> {
+        let answer = match mode {
+            SyncMode::Data => self.file.sync_data(),
+            SyncMode::Full => self.file.sync_all(),
+        };
+        answer.map_err(|error| fault(VfsOperation::Sync, error))
+    }
+
+    fn sector_size(&self) -> u32 {
+        SECTOR_SIZE
+    }
+
+    #[unconfined]
+    fn has_moved(&mut self) -> Result<bool, VfsError> {
+        let path = match &self.path {
+            Some(path) => path,
+            None => return Ok(false),
+        };
+        let opened = self.file.metadata().map_err(|error| fault(VfsOperation::HasMoved, error))?;
+        match fs::metadata(path) {
+            Ok(named) => Ok(named.dev() != opened.dev() || named.ino() != opened.ino()),
+            Err(error) => {
+                let error = fault(VfsOperation::HasMoved, error);
+                if error.kind == VfsErrorKind::NotFound { Ok(true) } else { Err(error) }
+            }
+        }
+    }
+
+    #[unconfined]
+    fn try_lock(&mut self, range: ByteRange, kind: LockKind) -> Result<bool, VfsError> {
+        match kind {
+            LockKind::Shared => self.set_lock(F_RDLCK, range),
+            LockKind::Exclusive => {
+                self.refuse_read_only(VfsOperation::Lock)?;
+                self.set_lock(F_WRLCK, range)
+            }
+        }
+    }
+
+    #[unconfined]
+    fn unlock(&mut self, range: ByteRange) -> Result<(), VfsError> {
+        self.set_lock(F_UNLCK, range).map(|_| ())
+    }
+
+    #[unconfined]
+    fn is_locked_elsewhere(&mut self, range: ByteRange) -> Result<bool, VfsError> {
+        range.end()?;
+        let mut flock = flock_of(F_WRLCK, range);
+        let answer = linux::fcntl_ofd_getlk(self.descriptor(), F_OFD_GETLK, Some(&mut flock));
+        if answer != 0 {
+            return Err(fault_of_errno(VfsOperation::Lock, errno_of(answer)));
+        }
+        Ok(u16::from_le_bytes([flock[0], flock[1]]) != F_UNLCK)
+    }
+}

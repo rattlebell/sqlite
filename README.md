@@ -13,7 +13,7 @@ names and on no other. "Ready" means that it is complete at version 0.1.0 and wa
 
 | Package            | What it holds                                                                             | Builds on              | State   |
 | ------------------ | ----------------------------------------------------------------------------------------- | ---------------------- | ------- |
-| `sqlite_vfs`       | the file system trait, over the files of Linux and in memory: files, locks, clock, random | none                   | planned |
+| `sqlite_vfs`       | the file system trait, over the files of Linux and in memory: files, locks, clock, random | none                   | ready   |
 | `sqlite_format`    | the file format: header, varints, records, key order with collations, pages, cells        | none                   | planned |
 | `sqlite_pager`     | page cache, transactions, savepoints, rollback journal, recovery, locks                   | vfs, format            | planned |
 | `sqlite_btree`     | tables and indexes as trees: cursors, balancing, freelist, auto-vacuum, integrity check   | pager, format          | planned |

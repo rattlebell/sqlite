@@ -1,0 +1,276 @@
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::error::{VfsError, VfsErrorKind, VfsOperation};
+use crate::lock_table::LockTable;
+use crate::path_walk::PathWalk;
+use crate::traits::{ByteRange, LockKind, OpenFile, OpenMode, SyncMode, Vfs, VfsFile, SECTOR_SIZE};
+
+/// The largest file, 2 GiB; it takes memory for every byte, also of a gap.
+const MAX_FILE_SIZE: u64 = 0x8000_0000;
+
+#[derive(Default)]
+struct StoredFile {
+    bytes: Vec<u8>,
+    locks: LockTable,
+}
+
+type SharedFile = Arc<Mutex<StoredFile>>;
+
+struct Storage {
+    files: BTreeMap<String, SharedFile>,
+    last_handle: u64,
+    random_state: u64,
+    now_milliseconds: i64,
+}
+
+/// A file system in memory that its clones share, with a clock and random bytes that repeat, for tests and for
+/// databases that no file holds. It has no permissions and no links, and every folder exists.
+#[derive(Clone)]
+pub struct MemoryVfs {
+    storage: Arc<Mutex<Storage>>,
+}
+
+struct MemoryFile {
+    storage: Arc<Mutex<Storage>>,
+    file: SharedFile,
+    handle: u64,
+    is_writable: bool,
+    /// Where the file was opened; a temporary file has no path.
+    path: Option<String>,
+}
+
+/// No holder of a lock panics and lives on, so a poisoned one does not occur.
+fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn fault(operation: VfsOperation, kind: VfsErrorKind) -> VfsError {
+    VfsError { operation, kind, errno: None }
+}
+
+fn absolute(path: &str) -> Result<String, VfsError> {
+    let mut walk = PathWalk::new("/", path);
+    while walk.step().is_some() {}
+    walk.finish()
+}
+
+/// The path of a file for `operation`, whose error it takes over.
+fn path_for(operation: VfsOperation, path: &str) -> Result<String, VfsError> {
+    absolute(path).map_err(|error| VfsError { operation, ..error })
+}
+
+/// The next number of the generator splitmix64.
+fn next_random(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut mixed = *state;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^ (mixed >> 31)
+}
+
+/// Makes `bytes` `size` long, with zeros at its end.
+fn resize(bytes: &mut Vec<u8>, size: u64, operation: VfsOperation) -> Result<(), VfsError> {
+    if size > MAX_FILE_SIZE {
+        return Err(fault(operation, VfsErrorKind::NoSpace));
+    }
+    bytes.try_resize(size as usize, 0).map_err(|_| fault(operation, VfsErrorKind::NoSpace))
+}
+
+impl MemoryVfs {
+    /// An empty file system whose random bytes come from `seed` and whose clock stands at `now_milliseconds`.
+    pub fn new(seed: u64, now_milliseconds: i64) -> MemoryVfs {
+        let storage = Storage { files: BTreeMap::new(), last_handle: 0, random_state: seed, now_milliseconds };
+        MemoryVfs { storage: Arc::new(Mutex::new(storage)) }
+    }
+
+    /// The content of the file at `path`, or `None` when there is none.
+    pub fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        let path = absolute(path).ok()?;
+        let file = hold(&self.storage).files.get(&path)?.clone();
+        let bytes = hold(&file).bytes.clone();
+        Some(bytes)
+    }
+
+    /// Puts `bytes` in place of the content of the file at `path`, which is created when missing. A path that names
+    /// no file, such as `/`, is passed over.
+    pub fn write_file(&self, path: &str, bytes: Vec<u8>) {
+        if let Ok(path) = absolute(path) {
+            let file = hold(&self.storage).files.entry(path).or_default().clone();
+            hold(&file).bytes = bytes;
+        }
+    }
+
+    fn handle_of(&self, storage: &mut Storage, file: SharedFile, is_writable: bool, path: Option<String>) -> OpenFile {
+        storage.last_handle += 1;
+        Box::new(MemoryFile { storage: self.storage.clone(), file, handle: storage.last_handle, is_writable, path })
+    }
+}
+
+impl fmt::Debug for MemoryVfs {
+    /// Shows no path and no content, since both can be personal.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryVfs").finish_non_exhaustive()
+    }
+}
+
+impl Vfs for MemoryVfs {
+    fn full_path(&self, path: &str) -> Result<String, VfsError> {
+        absolute(path)
+    }
+
+    fn open(&self, path: &str, mode: OpenMode) -> Result<OpenFile, VfsError> {
+        let path = path_for(VfsOperation::Open, path)?;
+        let mut storage = hold(&self.storage);
+        let found = storage.files.get(&path).cloned();
+        let file = match (found, mode) {
+            (Some(file), _) => file,
+            (None, OpenMode::ReadWriteCreate) => storage.files.entry(path.clone()).or_default().clone(),
+            (None, OpenMode::ReadOnly | OpenMode::ReadWrite) => {
+                return Err(fault(VfsOperation::Open, VfsErrorKind::NotFound));
+            }
+        };
+        Ok(self.handle_of(&mut storage, file, mode != OpenMode::ReadOnly, Some(path)))
+    }
+
+    fn open_companion(&self, path: &str, owner_path: &str) -> Result<OpenFile, VfsError> {
+        if !self.exists(owner_path)? {
+            return Err(fault(VfsOperation::Open, VfsErrorKind::NotFound));
+        }
+        self.open(path, OpenMode::ReadWriteCreate)
+    }
+
+    fn open_temporary(&self) -> Result<OpenFile, VfsError> {
+        let mut storage = hold(&self.storage);
+        Ok(self.handle_of(&mut storage, SharedFile::default(), true, None))
+    }
+
+    fn delete(&self, path: &str) -> Result<(), VfsError> {
+        let path = path_for(VfsOperation::Delete, path)?;
+        match hold(&self.storage).files.remove(&path) {
+            Some(_) => Ok(()),
+            None => Err(fault(VfsOperation::Delete, VfsErrorKind::NotFound)),
+        }
+    }
+
+    fn exists(&self, path: &str) -> Result<bool, VfsError> {
+        let path = path_for(VfsOperation::Exists, path)?;
+        Ok(hold(&self.storage).files.contains_key(&path))
+    }
+
+    fn sync_directory(&self, _path: &str) -> Result<(), VfsError> {
+        Ok(())
+    }
+
+    fn fill_random(&self, buffer: &mut [u8]) -> Result<(), VfsError> {
+        let mut storage = hold(&self.storage);
+        for chunk in buffer.chunks_mut(8) {
+            let bytes = next_random(&mut storage.random_state).to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        Ok(())
+    }
+
+    fn now_milliseconds(&self) -> i64 {
+        hold(&self.storage).now_milliseconds
+    }
+
+    /// Moves the clock on and returns at once.
+    fn sleep(&self, milliseconds: u64) {
+        let mut storage = hold(&self.storage);
+        storage.now_milliseconds = storage.now_milliseconds.saturating_add_unsigned(milliseconds);
+    }
+}
+
+impl MemoryFile {
+    /// The error of a handle that is open for reading alone.
+    fn refuse_read_only(&self, operation: VfsOperation) -> Result<(), VfsError> {
+        if self.is_writable {
+            return Ok(());
+        }
+        Err(fault(operation, VfsErrorKind::ReadOnly))
+    }
+}
+
+impl VfsFile for MemoryFile {
+    fn read_at(&mut self, buffer: &mut [u8], offset: u64) -> Result<usize, VfsError> {
+        let file = hold(&self.file);
+        let start = offset.min(file.bytes.len() as u64) as usize;
+        let count = buffer.len().min(file.bytes.len() - start);
+        buffer[..count].copy_from_slice(&file.bytes[start..start + count]);
+        Ok(count)
+    }
+
+    fn write_at(&mut self, bytes: &[u8], offset: u64) -> Result<(), VfsError> {
+        self.refuse_read_only(VfsOperation::Write)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut file = hold(&self.file);
+        let end = offset.saturating_add(bytes.len() as u64);
+        if end > file.bytes.len() as u64 {
+            resize(&mut file.bytes, end, VfsOperation::Write)?;
+        }
+        file.bytes[offset as usize..end as usize].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn truncate(&mut self, size: u64) -> Result<(), VfsError> {
+        self.refuse_read_only(VfsOperation::Truncate)?;
+        resize(&mut hold(&self.file).bytes, size, VfsOperation::Truncate)
+    }
+
+    fn size(&mut self) -> Result<u64, VfsError> {
+        Ok(hold(&self.file).bytes.len() as u64)
+    }
+
+    fn sync(&mut self, _mode: SyncMode) -> Result<(), VfsError> {
+        Ok(())
+    }
+
+    fn sector_size(&self) -> u32 {
+        SECTOR_SIZE
+    }
+
+    fn has_moved(&mut self) -> Result<bool, VfsError> {
+        let path = match &self.path {
+            Some(path) => path,
+            None => return Ok(false),
+        };
+        match hold(&self.storage).files.get(path) {
+            Some(named) => Ok(!Arc::ptr_eq(named, &self.file)),
+            None => Ok(true),
+        }
+    }
+
+    fn try_lock(&mut self, range: ByteRange, kind: LockKind) -> Result<bool, VfsError> {
+        if kind == LockKind::Exclusive {
+            self.refuse_read_only(VfsOperation::Lock)?;
+        }
+        let end = range.end()?;
+        Ok(hold(&self.file).locks.try_lock(self.handle, range.start, end, kind))
+    }
+
+    fn unlock(&mut self, range: ByteRange) -> Result<(), VfsError> {
+        let end = range.end()?;
+        hold(&self.file).locks.unlock(self.handle, range.start, end);
+        Ok(())
+    }
+
+    fn is_locked_elsewhere(&mut self, range: ByteRange) -> Result<bool, VfsError> {
+        let end = range.end()?;
+        Ok(hold(&self.file).locks.is_blocked(self.handle, range.start, end, LockKind::Exclusive))
+    }
+}
+
+impl Drop for MemoryFile {
+    fn drop(&mut self) {
+        hold(&self.file).locks.release(self.handle);
+    }
+}
