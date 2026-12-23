@@ -18,11 +18,12 @@ use rattlebell__sqlite_vm::{
 use super::ascending;
 use super::functions::counters;
 use super::support::{
-    blob, build_calling_program, build_program, create_tree, integer, integers, load_one, open_machine,
-    open_machine_with, push_emit, push_emit_entry, push_emit_value, push_insert_row, push_record, push_walk,
-    remaining_rows, row_of, run_program, run_writing, table_at, text, Rows, DATABASE, WRITING,
+    blob, build_calling_program, build_program, build_transaction, connect, create_tree, define_main, integer,
+    integers, load_one, open_machine, open_machine_with, push_emit, push_emit_entry, push_emit_value,
+    push_insert_row, push_record, push_walk, remaining_rows, row_of, run_program, run_writing, select_rowids,
+    stored_rowids, table_at, text, Rows, DATABASE, WRITING,
 };
-use crate::databases::{new_database, open_btree, open_btree_with};
+use crate::databases::{new_database, open_btree_with};
 use crate::lawful;
 use crate::pages::geometry;
 use crate::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
@@ -50,16 +51,14 @@ pub fn run() {
 fn emit_parameters() -> Arc<Program> {
     let mut program = ProgramBuilder::new(TextEncoding::Utf8);
     program.set_parameter_count(2);
-    let main = program.routine("main", 0);
-    let mut routine = program.write_routine(main);
-    let into = routine.register();
-    for parameter in [0, 1] {
-        routine.push(Instruction::LoadParameter { parameter, into });
-        push_emit(&mut routine, into);
-    }
-    routine.push(Instruction::Halt);
-    program.define(routine);
-    Arc::new(program.build().unwrap())
+    define_main(program, &[], |routine| {
+        let into = routine.register();
+        for parameter in [0, 1] {
+            routine.push(Instruction::LoadParameter { parameter, into });
+            push_emit(routine, into);
+        }
+        routine.push(Instruction::Halt);
+    })
 }
 
 fn step_through_a_life() {
@@ -255,14 +254,6 @@ fn insert_down_from(table: PageNumber, start: i64, is_recursive: bool) -> Arc<Pr
     )
 }
 
-fn stored_rowids(machine: &mut Machine, table: PageNumber) -> Vec<i64> {
-    let rows = run_writing(machine, |routine| {
-        let cursor = table_at(routine, table, 1);
-        push_walk(routine, cursor, Direction::Forwards, |routine| push_emit_entry(routine, cursor.into(), &[]));
-    });
-    rows.iter().map(|row| if let Value::Integer(rowid) = row[0] { rowid } else { panic!("{:?}", row) }).collect()
-}
-
 fn nest_calls() {
     // The rows that are there then, with calls nested up to 5 deep.
     for (start, is_recursive, expected) in [
@@ -279,7 +270,7 @@ fn nest_calls() {
         assert_eq!(ended, expected.clone().map(|_| Step::Done), "{} {}", start, is_recursive);
         let message = expected.is_err().then_some("triggers nested too deep");
         assert_eq!(machine.message(statement), message);
-        assert_eq!(stored_rowids(&mut machine, table), expected.unwrap_or_default());
+        assert_eq!(stored_rowids(&mut machine, WRITING, table), expected.unwrap_or_default());
     }
 
     // The limit SQLite starts with.
@@ -287,7 +278,7 @@ fn nest_calls() {
     let table = create_tree(&mut machine, TreeKind::Table);
     assert_eq!(run_program(&mut machine, insert_down_from(table, 1000, true)), Err(VmError::CallsTooDeep));
     assert_eq!(run_program(&mut machine, insert_down_from(table, 999, true)), Ok(Rows::new()));
-    assert_eq!(stored_rowids(&mut machine, table), (0..1000).collect::<Vec<_>>());
+    assert_eq!(stored_rowids(&mut machine, WRITING, table), (0..1000).collect::<Vec<_>>());
 }
 
 /// A trigger of three inserts, each of which writes down what `changes()`, `total_changes()`, and `last_insert_rowid()`
@@ -429,7 +420,7 @@ fn nest_subroutines() {
     assert_eq!(rows, integers([1, 2, 3, 2]));
 }
 
-/// The error and the message each instruction fails with.
+/// The error and the message each instruction fails with; `transactions.rt` has those of the transactions.
 fn tell_each_failure() {
     type Write = Box<dyn Fn(&mut RoutineBuilder)>;
     let constraint = |kind, detail: Option<&str>| -> Write {
@@ -439,16 +430,12 @@ fn tell_each_failure() {
             routine.push(Instruction::Fail { clause: ConflictClause::Abort, failure });
         })
     };
-    let transaction = |action: TransactionAction| -> Write {
-        Box::new(move |routine| routine.push(Instruction::Transaction { action: action.clone() }))
-    };
     let raise = |message: Value| -> Write {
         Box::new(move |routine| {
             let message = load_one(routine, message.clone());
             routine.push(Instruction::Fail { clause: ConflictClause::Abort, failure: Failure::Raise { message } });
         })
     };
-    let x = || "x".to_string();
     let cases: Vec<(Write, VmError, &str)> = vec![
         (
             constraint(ConstraintKind::Unique, Some("t.a")),
@@ -472,14 +459,6 @@ fn tell_each_failure() {
         ),
         (raise(text("no way")), VmError::Constraint(ConstraintKind::Trigger), "no way"),
         (raise(integer(7)), VmError::Constraint(ConstraintKind::Trigger), "7"),
-        (transaction(TransactionAction::Commit), VmError::NoTransaction, "cannot commit - no transaction is active"),
-        (
-            transaction(TransactionAction::Rollback),
-            VmError::NoTransaction,
-            "cannot rollback - no transaction is active",
-        ),
-        (transaction(TransactionAction::Release(x())), VmError::NoSavepoint, "no such savepoint: x"),
-        (transaction(TransactionAction::RollbackTo(x())), VmError::NoSavepoint, "no such savepoint: x"),
         (
             Box::new(|routine| {
                 let register = load_one(routine, text("x"));
@@ -625,13 +604,6 @@ fn refused_operation(error: VmError) -> VfsOperation {
     }
 }
 
-/// What another program finds in the file.
-fn durable_rowids(watched: &WatchedVfs, table: PageNumber) -> Vec<i64> {
-    let vfs = Arc::new(watched.files.clone());
-    let main = open_btree(&vfs, DATABASE, new_database(geometry(512, 0), AutoVacuum::Off));
-    stored_rowids(&mut Machine::new(vfs, main, MachineSettings::default()), table)
-}
-
 /// Refuses each call of the file system in turn, that one alone or with all behind it. The statement has done all or
 /// nothing, and the connection goes on.
 fn survive_refusals() {
@@ -646,8 +618,9 @@ fn survive_refusals() {
         watched.refuse(Refusal::Nothing);
         assert!(!machine.is_in_transaction());
 
-        let found = stored_rowids(&mut machine, table);
-        assert_eq!(durable_rowids(&watched, table), found, "call {}", call);
+        let found = stored_rowids(&mut machine, WRITING, table);
+        // What another program finds in the file.
+        assert_eq!(stored_rowids(&mut connect(&watched.files), WRITING, table), found, "call {}", call);
         match answer {
             Ok(()) => assert_eq!(found, new, "call {}", call),
             Err((error, is_at_end)) => {
@@ -659,7 +632,7 @@ fn survive_refusals() {
             }
         }
         insert_long_rows(&mut machine, table, 7..=7).unwrap();
-        assert_eq!(durable_rowids(&watched, table).last(), Some(&7));
+        assert_eq!(stored_rowids(&mut connect(&watched.files), WRITING, table).last(), Some(&7));
         was_refused
     });
     for expected in [(VfsOperation::Write, false), (VfsOperation::Write, true), (VfsOperation::Sync, true)] {
@@ -671,22 +644,14 @@ fn survive_refusals() {
 /// a statement beside it, as `sqlite3VdbeHalt` has it.
 fn survive_refusals_in_a_transaction() {
     let act = |machine: &mut Machine, action| {
-        let program = build_program(&[], |routine| {
-            routine.push(Instruction::Transaction { action });
-            routine.push(Instruction::Halt);
-        });
-        assert_eq!(run_program(machine, program), Ok(Rows::new()));
+        assert_eq!(run_program(machine, build_transaction(&[], action)), Ok(Rows::new()));
     };
     let mut failed = BTreeSet::new();
     refuse_every_call(|call, refusal| {
         let (watched, mut machine, table) = open_watched();
         act(&mut machine, TransactionAction::Begin);
         insert_long_rows(&mut machine, table, 2..=2).unwrap();
-        let reader = machine.prepare(build_program(&[WRITING], |routine| {
-            let cursor = table_at(routine, table, 1);
-            push_walk(routine, cursor, Direction::Forwards, |routine| push_emit_entry(routine, cursor.into(), &[]));
-            routine.push(Instruction::Halt);
-        }));
+        let reader = machine.prepare(select_rowids(WRITING, table));
         assert_eq!(machine.step(reader), Ok(Step::Row));
         watched.refuse(refusal);
         let answer = insert_long_rows(&mut machine, table, 3..=6);
@@ -706,8 +671,8 @@ fn survive_refusals_in_a_transaction() {
                 vec![1]
             }
         };
-        assert_eq!(stored_rowids(&mut machine, table), expected, "call {}", call);
-        assert_eq!(durable_rowids(&watched, table), expected);
+        assert_eq!(stored_rowids(&mut machine, WRITING, table), expected, "call {}", call);
+        assert_eq!(stored_rowids(&mut connect(&watched.files), WRITING, table), expected);
         was_refused
     });
     assert_eq!(failed, BTreeSet::from([VfsOperation::Read, VfsOperation::Write]));
