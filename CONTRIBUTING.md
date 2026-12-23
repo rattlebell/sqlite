@@ -8,9 +8,10 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 ## The rules of a package
 
 1. **A plain Rattle root, the code in dialect modules.** `src/lib.rt` is plain Rattle and holds only the crate doc,
-   `mod` lines, and `pub use` lines. Every other module starts with `#![dialect(Rust)]`. A plain root keeps the crate
-   confined, so it can do no IO; the dialect keeps overflow, index, and cast checked at run time, which leaves no proof
-   goal. Every function is therefore partial, and the package README says so in one line.
+   `mod` lines, and `pub use` lines; rule 7 names the one module that may be public. Every other module starts with
+   `#![dialect(Rust)]`. A plain root keeps the crate confined, so it can do no IO; the dialect keeps overflow, index,
+   and cast checked at run time, which leaves no proof goal. Every function is therefore partial, and the package README
+   says so in one line.
 
    A database reads and writes files, so one file differs from `fundamentals`: `packages/sqlite_vfs/src/linux.rt`, the
    implementation of the file system trait over Linux, marks its functions `#[unconfined]`. Everything above the trait
@@ -51,6 +52,11 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    form to search for. `scripts/check.sh` holds these edges. `fundamentals` has no such rule, since none of its packages
    does IO.
 
+   The test program is a crate of its own, so a package whose decisions it tests writes `#[doc(hidden)]` and
+   `pub mod core;` in its root. That module is no part of the API: the README of the package does not list it, and a
+   version may change it at will. So no other package names it, nor gives a sibling another name, below which a search
+   would miss it; `scripts/check.sh` holds that too.
+
 Every public item has a doc comment. A package that depends on a sibling takes it by path and by version, such as
 `{ "path": "../sqlite_format", "version": "^0.1.0" }`, since a publish needs the version.
 
@@ -60,8 +66,14 @@ The port follows one version of SQLite, which the README names. Its source is in
 its code decides a question the documents leave open: read the file and the function, and name both where a reader of
 the port would otherwise wonder. The TH3 tests of SQLite are proprietary; nothing here comes from them.
 
+`scripts/check-against-sqlite.sh` holds the packages against the `sqlite3` of that version, and CI runs it beside the
+verified build. A test in `tests/src/` works alone, so what only the other program can show is a case there: a group of
+cases is a file in `scripts/interop/cases/`, which `scripts/interop/main.mjs` lists. The cases reach a package through
+the commands of `tests/src/interop.rt`, where each package has a set of its own and no command decides anything.
+
 To move to a newer version, read its release notes and the changes of the files the packages name, then change the
-version everywhere it stands: `git grep` for the old one finds each place.
+version everywhere it stands, with the address and the hash of the archive in `scripts/check-against-sqlite.sh`:
+`git grep` for the old one finds each place.
 
 ## The verified build
 

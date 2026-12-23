@@ -132,12 +132,20 @@ const sourceSearches = [
     pattern: /\brattlebell__(?!sqlite_format\b)\w+/gu,
     formatFault: (crateName) => `a core file names the package ${crateName}, not rattlebell__sqlite_format alone`,
   },
+  {
+    rule: 'rule 7',
+    isSearchedIn: (path) => path.startsWith('packages/'),
+    // A path into core, core in a list, and another name for the crate, below which core would not be found.
+    pattern: /\brattlebell__\w+\s*(?:as\b|::\s*(?:core\b|\{(?:[^;]*?[\s,{])?(?:core\b|self\s+as\b)))/gu,
+    formatFault: () => 'a package reaches the core of another one, which is no part of its API',
+  },
 ];
 
-// At most one breach, at the first place that is neither a mod line nor a pub use line.
+// At most one breach, at the first place that is no mod line, no pub use line, and not the hidden public core.
 const findRootBreaches = (path, code) =>
 {
-  const allowedLines = /^(?:\s*(?:mod\s+\w+\s*;|pub\s+use\s[\w\s:{},*]+;))*\s*/u.exec(code)[0];
+  const allowedLines =
+    /^(?:\s*(?:mod\s+\w+\s*;|#\[doc\(hidden\)\]\s*pub\s+mod\s+core\s*;|pub\s+use\s[\w\s:{},*]+;))*\s*/u.exec(code)[0];
 
   if (allowedLines.length === code.length)
   {

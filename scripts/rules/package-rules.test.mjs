@@ -118,6 +118,10 @@ describe('findRuleBreaches of a source file', () =>
     { name: 'super in core.rt', path: coreModulePath, text: 'use super::pager;', rule: 'rule 7', line: 1 },
     { name: 'super in core/mod.rt', path: coreFolderModulePath, text: 'use super::pager;', rule: 'rule 7', line: 1 },
     { name: 'another package', path: corePath, text: 'use rattlebell__sqlite_vfs::Vfs;', rule: 'rule 7', line: 1 },
+    { name: 'the core of a sibling', path: modulePath, text: '\nuse rattlebell__a::core::b;', rule: 'rule 7', line: 2 },
+    { name: 'that core in a list', path: modulePath, text: 'use rattlebell__a::{B,\n core::c};', rule: 'rule 7', line: 1 },
+    { name: 'another name for a sibling', path: modulePath, text: 'use rattlebell__a as b;', rule: 'rule 7', line: 1 },
+    { name: 'that name in a list', path: modulePath, text: 'use rattlebell__a::{self as b};', rule: 'rule 7', line: 1 },
   ];
 
   for (const testCase of refusedCases)
@@ -149,6 +153,8 @@ describe('findRuleBreaches of a source file', () =>
     { name: 'pub(crate)', path: corePath, text: 'pub(crate) fn a() {}' },
     { name: 'sqlite_format in core', path: corePath, text: 'use rattlebell__sqlite_format::Header;' },
     { name: 'super and crate outside core', path: modulePath, text: 'use super::a;\nuse crate::b;' },
+    { name: 'the core of std beside a sibling', path: modulePath, text: 'use rattlebell__a::{B, Score};\nuse core::cmp;' },
+    { name: 'the core of a package in the tests', path: 'tests/src/a.rt', text: 'use rattlebell__a::core::b;' },
     { name: 'the one unconfined file', path: 'packages/sqlite_vfs/src/linux.rt', text: '#[unconfined]\nfn a() {}' },
     { name: 'the one proof file', path: 'packages/sqlite_vfs/proofs/Lib.antt', text: '' },
   ];
@@ -197,7 +203,14 @@ describe('findRuleBreaches of a package root', () =>
     assert.deepEqual(findRootBreaches(root), []);
   });
 
+  it('accepts a public core that the documents hide', () =>
+  {
+    assert.deepEqual(findRootBreaches('//! Files.\n\n#[doc(hidden)]\npub mod core;\nmod error;\n'), []);
+  });
+
   const refusedCases = [
+    { name: 'a public core that the documents show', text: 'mod error;\npub mod core;', line: 2 },
+    { name: 'another public module', text: 'mod error;\n#[doc(hidden)]\npub mod traits;', line: 2 },
     { name: 'a dialect', text: '//! Files.\n#![dialect(Rust)]\nmod error;', line: 2 },
     { name: 'a function', text: 'mod error;\n\npub fn a() {}', line: 3 },
     { name: 'a private use', text: 'mod error;\nuse error::A;', line: 2 },
