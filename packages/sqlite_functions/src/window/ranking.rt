@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+use std::cell::Cell;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_vm::{
+    Accumulator, FunctionCall, FunctionContext, FunctionError, RowUse, SubtypedValue, WindowAccumulator,
+};
+
+use crate::call::{integer_argument, real_value, window_function};
+use crate::definition::{ArgumentCount, FixedFrame, FunctionDefinition, Implementation};
+
+/// `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, and `ntile`, each with the frame it rests on.
+pub(crate) fn definitions() -> Vec<FunctionDefinition> {
+    let ranks = |kind| move || -> Box<dyn WindowAccumulator + Send> { Box::new(Ranks::new(kind)) };
+    let shares = |kind| move || -> Box<dyn WindowAccumulator + Send> {
+        Box::new(Shares { kind, rows: 0, rows_before: 0 })
+    };
+    vec![
+        window("row_number", 0, FixedFrame::RowsToCurrent, || Box::new(RowNumber { rows: 0 })),
+        window("rank", 0, FixedFrame::RangeToCurrent, ranks(RankKind::Row)),
+        window("dense_rank", 0, FixedFrame::RangeToCurrent, ranks(RankKind::Group)),
+        window("percent_rank", 0, FixedFrame::GroupsFromCurrent, shares(ShareKind::OfOthers)),
+        window("cume_dist", 0, FixedFrame::GroupsAfterCurrent, shares(ShareKind::OfAll)),
+        window("ntile", 1, FixedFrame::RowsFromCurrent, || Box::new(Tiles { count: 0, rows: 0, rows_before: 0 })),
+    ]
+}
+
+fn window(
+    name: &str,
+    argument_count: u16,
+    frame: FixedFrame,
+    begin: impl Fn() -> Box<dyn WindowAccumulator + Send> + Send + Sync + 'static,
+) -> FunctionDefinition {
+    let implementation = Implementation::Window { function: window_function(name, begin), frame: Some(frame) };
+    FunctionDefinition::built_in(ArgumentCount::Exactly(argument_count), implementation)
+}
+
+/// The number of rows up to the current one.
+struct RowNumber {
+    rows: i64,
+}
+
+impl Accumulator for RowNumber {
+    fn step(&mut self, _call: &FunctionCall<'_>) -> Result<RowUse, FunctionError> {
+        self.rows += 1;
+        Ok(RowUse::Kept)
+    }
+
+    fn finish(self: Box<Self>, context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError> {
+        self.value(context)
+    }
+}
+
+impl WindowAccumulator for RowNumber {
+    /// Its frame begins with the partition, so no row leaves it.
+    fn invert(&mut self, _call: &FunctionCall<'_>) -> Result<(), FunctionError> {
+        Ok(())
+    }
+
+    fn value(&self, _context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError> {
+        Ok(Value::Integer(self.rows).into())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RankKind {
+    /// The number of the first row of the group of peers.
+    Row,
+    /// The number of the group.
+    Group,
+}
+
+/// The place of the current group of peers. Its rows come in together, and then the value is read for each of them, so
+/// a row that comes in behind a value opens the next group.
+struct Ranks {
+    kind: RankKind,
+    rows: i64,
+    groups: i64,
+    first_row_of_group: i64,
+    was_read: Cell<bool>,
+}
+
+impl Ranks {
+    fn new(kind: RankKind) -> Ranks {
+        Ranks { kind, rows: 0, groups: 0, first_row_of_group: 0, was_read: Cell::new(true) }
+    }
+}
+
+impl Accumulator for Ranks {
+    fn step(&mut self, _call: &FunctionCall<'_>) -> Result<RowUse, FunctionError> {
+        self.rows += 1;
+        if self.was_read.replace(false) {
+            self.groups += 1;
+            self.first_row_of_group = self.rows;
+        }
+        Ok(RowUse::Kept)
+    }
+
+    fn finish(self: Box<Self>, context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError> {
+        self.value(context)
+    }
+}
+
+impl WindowAccumulator for Ranks {
+    /// Its frame begins with the partition, so no row leaves it.
+    fn invert(&mut self, _call: &FunctionCall<'_>) -> Result<(), FunctionError> {
+        Ok(())
+    }
+
+    fn value(&self, _context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError> {
+        self.was_read.set(true);
+        let rank = match self.kind {
+            RankKind::Row => self.first_row_of_group,
+            RankKind::Group => self.groups,
+        };
+        Ok(Value::Integer(rank).into())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ShareKind {
+    /// Of the rows but the current one, those before its group.
+    OfOthers,
+    /// Of all rows, those up to the end of its group.
+    OfAll,
+}
+
+/// The share of the partition that has left the frame.
+struct Shares {
+    kind: ShareKind,
+    /// The rows of the partition.
+    rows: i64,
+    rows_before: i64,
+}
+
+impl Accumulator for Shares {
+    fn step(&mut self, _call: &FunctionCall<'_>) -> Result<RowUse, FunctionError> {
+        self.rows += 1;
+        Ok(RowUse::Kept)
+    }
+
+    fn finish(self: Box<Self>, context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError> {
+        self.value(context)
+    }
+}
+
+impl WindowAccumulator for Shares {
+    fn invert(&mut self, _call: &FunctionCall<'_>) -> Result<(), FunctionError> {
+        self.rows_before += 1;
+        Ok(())
+    }
+
+    fn value(&self, _context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError> {
+        let rows = match self.kind {
+            // A lone row has no others, and the share is 0.
+            ShareKind::OfOthers => (self.rows - 1).max(1),
+            ShareKind::OfAll => self.rows,
+        };
+        Ok(real_value(self.rows_before as f64 / rows as f64))
+    }
+}
+
+/// The parts `ntile` cuts a partition into, as even as they can be and the larger ones first.
+struct Tiles {
+    /// How many there are, by the argument of the first row.
+    count: i64,
+    /// The rows of the partition.
+    rows: i64,
+    rows_before: i64,
+}
+
+impl Accumulator for Tiles {
+    fn step(&mut self, call: &FunctionCall<'_>) -> Result<RowUse, FunctionError> {
+        if self.rows == 0 {
+            self.count = integer_argument(call, 0);
+            if self.count <= 0 {
+                return Err(FunctionError::failed("argument of ntile must be a positive integer"));
+            }
+        }
+        self.rows += 1;
+        Ok(RowUse::Kept)
+    }
+
+    fn finish(self: Box<Self>, context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError> {
+        self.value(context)
+    }
+}
+
+impl WindowAccumulator for Tiles {
+    fn invert(&mut self, _call: &FunctionCall<'_>) -> Result<(), FunctionError> {
+        self.rows_before += 1;
+        Ok(())
+    }
+
+    /// As `ntileValueFunc` in `window.c`.
+    fn value(&self, _context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError> {
+        if self.count == 0 {
+            return Ok(Value::Null.into());
+        }
+        let small_size = self.rows / self.count;
+        let large_tiles = self.rows % self.count;
+        let rows_in_large = large_tiles * (small_size + 1);
+        let tile = if self.rows_before < rows_in_large {
+            self.rows_before / (small_size + 1)
+        } else {
+            // Without a small tile, which has no row then, each row is before this point.
+            large_tiles + (self.rows_before - rows_in_large) / small_size.max(1)
+        };
+        Ok(Value::Integer(tile + 1).into())
+    }
+}

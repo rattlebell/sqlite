@@ -37,7 +37,9 @@ const askSqlite = async (sqlite, sql) =>
 
 const toArgumentsSql = (values, collation) =>
 {
-  return values.map((value, i) => (i === 0 && collation !== 'binary' ? `${value} COLLATE ${collation}` : value)).join(', ');
+  const [first, ...others] = values;
+
+  return (collation === 'binary' ? values : [`${first} COLLATE ${collation}`, ...others]).join(', ');
 };
 
 const toColumns = (argumentCount) =>
@@ -50,7 +52,8 @@ const toInputSql = (argumentCount, rows) =>
 {
   const names = ['id', 'sort_key', ...toColumns(argumentCount)];
   const lines = rows.map(({ key, words }, i) => `(${[i + 1, key, ...words.map(toSqlLiteral)].join(', ')})`);
-  const body = rows.length === 0 ? `SELECT ${names.map(() => 'NULL').join(', ')} WHERE 0` : `VALUES ${lines.join(', ')}`;
+  const noRow = `SELECT ${names.map(() => 'NULL').join(', ')} WHERE 0`;
+  const body = rows.length === 0 ? noRow : `VALUES ${lines.join(', ')}`;
 
   return `input(${names.join(', ')}) AS MATERIALIZED (${body})`;
 };
@@ -85,9 +88,9 @@ export const buildAggregateCall = ({ name, argumentCount, rows, collation = 'bin
   };
 };
 
-// The call of a function over a window that is sorted by key, for each row { key, words }. The rows, at least one, stand
-// in the order of their keys. The frame is { preceding, following, excludesCurrent }, in rows; a function with a frame
-// of its own does not heed it.
+// The call of a function over a window that is sorted by key, for each row { key, words }. The rows, at least one,
+// stand in the order of their keys. The frame is { preceding, following, excludesCurrent }, in rows, where preceding
+// can be 'unbounded'; a function with a frame of its own does not heed it.
 export const buildWindowCall = ({ name, argumentCount, rows, frame, collation = 'binary' }) =>
 {
   const { preceding, following, excludesCurrent = false } = frame;

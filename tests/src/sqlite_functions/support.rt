@@ -20,6 +20,11 @@ pub const LENGTH_LIMIT: usize = 1_000_000_000;
 /// 2025-02-28 12:34:56.789 UTC, the time an `Evaluator` starts with.
 pub const NOW_MILLISECONDS: i64 = 1_740_746_096_789;
 
+/// A text of UTF-8.
+pub fn text(content: &str) -> Value {
+    Value::Text(content.as_bytes().to_vec())
+}
+
 /// A row of a window: the value its ORDER BY sorts by, and the arguments.
 pub struct WindowRow {
     pub key: i64,
@@ -29,7 +34,8 @@ pub struct WindowRow {
 /// `ROWS BETWEEN preceding PRECEDING AND following FOLLOWING`, with EXCLUDE CURRENT ROW if `excludes_current`.
 #[derive(Clone, Copy)]
 pub struct RowsFrame {
-    pub preceding: usize,
+    /// `None` is UNBOUNDED, so that the frame only grows.
+    pub preceding: Option<usize>,
     pub following: usize,
     pub excludes_current: bool,
 }
@@ -91,7 +97,7 @@ impl Evaluator {
     /// The value of an aggregate over a group, whose rows have `argument_count` arguments each.
     pub fn aggregate(&self, name: &str, argument_count: usize, rows: &[Vec<Value>]) -> Result<Value, FunctionError> {
         match self.definition(name, argument_count).implementation() {
-            Implementation::Aggregate { function, .. } => self.gather(begin(function), rows.iter()),
+            Implementation::Aggregate { function, .. } => self.gather(begin(function), rows.iter().cloned()),
             _ => panic!("{} is no aggregate", name),
         }
     }
@@ -110,14 +116,21 @@ impl Evaluator {
                 self.slide(&**function, rows, |current| fixed_bounds(*fixed, rows, current))
             }
             Implementation::Aggregate { function, .. } if frame.excludes_current => {
-                self.gather_each(|| begin(function), frame, rows)
+                self.gather_each(|| begin(function), frame, rows, own_arguments)
             }
-            Implementation::Aggregate { moving: Some(function), .. }
-            | Implementation::Aggregate { function: AccumulatorFunction::Window(function), .. }
+            Implementation::Window { function, frame: None } if frame.excludes_current => {
+                self.gather_each(|| function.begin(), frame, rows, own_arguments)
+            }
+            Implementation::Aggregate { moving: Some(function), .. } if frame.preceding.is_some() => {
+                self.slide(&**function, rows, |current| frame.bounds(rows.len(), current))
+            }
+            Implementation::Aggregate { function: AccumulatorFunction::Window(function), .. }
             | Implementation::Window { function, frame: None } => {
                 self.slide(&**function, rows, |current| frame.bounds(rows.len(), current))
             }
-            Implementation::FrameRow { scan, .. } => self.gather_each(|| scan.begin(), frame, rows),
+            Implementation::FrameRow { scan, .. } => {
+                self.gather_each(|| scan.begin(), frame, rows, arguments_with_wanted_row)
+            }
             _ => panic!("{} has no accumulator that follows a window", name),
         }
     }
@@ -126,32 +139,35 @@ impl Evaluator {
         FunctionCall { arguments, collation: &self.collation, context: self.context() }
     }
 
-    fn gather<'a>(
+    fn gather(
         &self,
         mut accumulator: Box<dyn Accumulator + Send>,
-        rows: impl Iterator<Item = &'a Vec<Value>>,
+        rows: impl Iterator<Item = Vec<Value>>,
     ) -> Result<Value, FunctionError> {
         for row in rows {
-            accumulator.step(&self.call_of(&subtyped(row)))?;
+            accumulator.step(&self.call_of(&subtyped(&row)))?;
         }
         Ok(accumulator.finish(&self.context())?.value)
     }
 
-    /// The frame of each row, gathered anew.
+    /// The frame of each row, gathered anew. `arguments_of` gives those of a step from the gathered row and the current
+    /// one.
     fn gather_each(
         &self,
         begin: impl Fn() -> Box<dyn Accumulator + Send>,
         frame: RowsFrame,
         rows: &[WindowRow],
+        arguments_of: fn(&WindowRow, &WindowRow) -> Vec<Value>,
     ) -> Result<Vec<Value>, FunctionError> {
         let value_of = |current: usize| {
             let places = frame.bounds(rows.len(), current).filter(|place| !frame.excludes_current || *place != current);
-            self.gather(begin(), places.map(|place| &rows[place].arguments))
+            self.gather(begin(), places.map(|place| arguments_of(&rows[place], &rows[current])))
         };
         (0..rows.len()).map(value_of).collect()
     }
 
-    /// One accumulator that follows the frame, taking in the rows that enter before it gives back those that leave.
+    /// One accumulator that follows the frame. As `windowCodeStep` in `window.c` does for a frame of ROWS, it gives
+    /// back the rows that leave before it takes in those that enter, which decides the last bits of a sum.
     fn slide(
         &self,
         function: &(dyn WindowFunction + Send + Sync),
@@ -163,13 +179,13 @@ impl Evaluator {
         let mut values = Vec::new();
         for current in 0..rows.len() {
             let wanted = bounds(current);
-            while held.end < wanted.end {
-                accumulator.step(&self.call_of(&subtyped(&rows[held.end].arguments)))?;
-                held.end += 1;
-            }
             while held.start < wanted.start {
                 accumulator.invert(&self.call_of(&subtyped(&rows[held.start].arguments)))?;
                 held.start += 1;
+            }
+            while held.end < wanted.end {
+                accumulator.step(&self.call_of(&subtyped(&rows[held.end].arguments)))?;
+                held.end += 1;
             }
             values.push(accumulator.value(&self.context())?.value);
         }
@@ -180,7 +196,8 @@ impl Evaluator {
 impl RowsFrame {
     /// The rows of the frame of the row `current` of `count`.
     fn bounds(self, count: usize, current: usize) -> Range<usize> {
-        current.saturating_sub(self.preceding)..(current + self.following + 1).min(count)
+        let start = self.preceding.map_or(0, |preceding| current.saturating_sub(preceding));
+        start..(current + self.following + 1).min(count)
     }
 }
 
@@ -189,6 +206,15 @@ fn begin(function: &AccumulatorFunction) -> Box<dyn Accumulator + Send> {
         AccumulatorFunction::Aggregate(function) => function.begin(),
         AccumulatorFunction::Window(function) => function.begin(),
     }
+}
+
+fn own_arguments(gathered: &WindowRow, _current: &WindowRow) -> Vec<Value> {
+    gathered.arguments.clone()
+}
+
+/// As `Implementation::FrameRow` asks for them: `nth_value` takes the number of the wanted row from the current one.
+fn arguments_with_wanted_row(gathered: &WindowRow, current: &WindowRow) -> Vec<Value> {
+    gathered.arguments.iter().take(1).chain(current.arguments.iter().skip(1)).cloned().collect()
 }
 
 fn subtyped(values: &[Value]) -> Vec<SubtypedValue> {
