@@ -98,7 +98,8 @@ a `const fn`, a `const` table whose rows name another `const`, a `const` of tupl
 another crate. It accepts an associated constant that names another constant, a `concat!` in a `const`, and
 `for row in &TABLE`. The log of the build shows the fault as "the codegen interfaces don't describe" a generated name,
 "so one is out of date, or a constant needs it and the crate's rule lacks `const_eval = True`". So write a value of the
-first three forms out and hold it by a test, or compute it in a function.
+first three forms out and hold it by a test, or compute it in a function. It leaves a crate undecided too at a text of
+more than 65,536 bytes in one `const`: split such a text into two.
 
 ## The title of a pull request
 

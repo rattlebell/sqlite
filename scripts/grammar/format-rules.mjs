@@ -1,4 +1,4 @@
-import { formatCall, formatEnum, formatFileHead, toPascalCase } from './rattle-text.mjs';
+import { capitalizeWord, formatCall, formatEnum, formatFileHead, toPascalCase } from './rattle-text.mjs';
 import { effectSymbols, functionNames, symbolsWithoutAction, valueTypes } from './types.mjs';
 
 const treeModules = ['change', 'definition', 'expression', 'name', 'select', 'statement'];
@@ -18,14 +18,15 @@ const getType = (symbolName) =>
   return Object.hasOwn(valueTypes, symbolName) ? valueTypes[symbolName] : null;
 };
 
+const listUnique = (values) =>
+{
+  return [...new Set(values)];
+};
+
 // The variant that holds the values of a type on the stack.
 const formatValueName = (type) =>
 {
-  return type
-    .split(/\W+/u)
-    .filter((word) => word !== '')
-    .map((word) => `${word[0].toUpperCase()}${word.slice(1)}`)
-    .join('');
+  return type.split(/\W+/u).filter((word) => word !== '').map(capitalizeWord).join('');
 };
 
 const formatVariantName = (rule) =>
@@ -51,70 +52,104 @@ const convertValue = (value, type, targetType) =>
   }
 };
 
-const formatTake = (symbolName, place) =>
+// The other types a value stands on the stack as, by its own type: the value of a rule that is optimized out stays what
+// it was made from.
+const groupSourceTypes = (rules) =>
 {
-  return `take_${symbolName}(right, ${place})`;
+  const pairs = rules
+    .filter((rule) => rule.reduction === 'optimized out')
+    .map((rule) => ({ type: getType(rule.name), sourceType: getType(rule.symbols[0].name) }))
+    .filter((pair) => pair.type !== null && pair.type !== pair.sourceType);
+  const groups = Map.groupBy(pairs, (pair) => pair.type);
+
+  return new Map([...groups].map(([type, group]) => [type, listUnique(group.map((pair) => pair.sourceType))]));
+};
+
+const formatTakeName = (type) =>
+{
+  return `take_${formatValueName(type).replaceAll(/(?<=[a-z])(?=[A-Z])/gu, '_').toLowerCase()}`;
+};
+
+const formatTake = (type, place, sourceTypes) =>
+{
+  return sourceTypes.has(type)
+    ? `${formatTakeName(type)}(right, ${place})`
+    : `take!(right, ${place}, ${formatValueName(type)})`;
+};
+
+// A symbol with the type of its value and the text that takes it. Both are null where no rule needs the value, as that
+// of a token without a label.
+const addValue = (symbol, place, sourceTypes) =>
+{
+  const tokenType = symbol.label === null ? null : 'Token';
+  const type = symbol.isToken ? tokenType : getType(symbol.name);
+
+  return { ...symbol, type: type, take: type === null ? null : formatTake(type, place, sourceTypes) };
 };
 
 // An empty token has a length and an address of 0, and SQLite has a constant for a clause that is left out.
 const isDefaultAction = (action) =>
 {
-  return /^(?:\w+(?:\.\w+)?=(?:0|OE_Default|SQLITE_SO_UNDEFINED);)+$/u.test(action);
+  return /^(?:\w+(?:\.\w+)?=(?:0|OE_Default|SQLITE_SO_UNDEFINED);)*$/u.test(action);
 };
 
-const hasEmptyValue = (type) =>
+// What append_items takes for a list with an item behind it, which may be left out, or null for other types.
+const listAppendedValues = (list, item, type) =>
 {
-  return type === 'bool' || type.startsWith('Option<') || type.startsWith('Vec<');
-};
+  const itemType = /^Vec<(.*)>$/u.exec(type)?.[1];
 
-// The value of a rule that only passes one on, or gives an empty one, or null for a rule that needs a function.
-const formatPassedValue = (rule, type) =>
-{
-  const typedPlaces = [...rule.symbols.keys()].filter((place) => getType(rule.symbols[place].name) !== null);
-
-  if (rule.symbols.length === 0 && hasEmptyValue(type) && (rule.action === '' || isDefaultAction(rule.action)))
-  {
-    return 'Default::default()';
-  }
-
-  if (type === 'bool' && typedPlaces.length === 0 && /^\w+=[01];$/u.test(rule.action))
-  {
-    return String(rule.action.endsWith('=1;'));
-  }
-
-  const passedLabel = new RegExp(`^${rule.label}=(\\w+);$`, 'u').exec(rule.action)?.[1];
-  const passedPlace = rule.action === ''
-    ? (typedPlaces.length === 1 ? typedPlaces[0] : undefined)
-    : typedPlaces.find((place) => rule.symbols[place].label !== null && rule.symbols[place].label === passedLabel);
-
-  if (passedPlace === undefined)
+  if (itemType === undefined || list.type !== type)
   {
     return null;
   }
 
-  const passedName = rule.symbols[passedPlace].name;
+  switch (item.type)
+  {
+    case itemType:
+      return [list.take, `[${item.take}]`];
+    case `Option<${itemType}>`:
+      return [list.take, item.take];
+    default:
+      return null;
+  }
+};
 
-  return convertValue(formatTake(passedName, passedPlace), getType(passedName), type);
+// The value of a rule that only passes one on, appends one to a list, or gives an empty one, as a text or a name with
+// what stands in its parentheses, or null for a rule that needs a function.
+const formatPassedValue = (rule, type) =>
+{
+  const values = rule.symbols.filter((symbol) => symbol.type !== null && !symbol.isToken);
+
+  if (rule.symbols.length === 0 && isDefaultAction(rule.action))
+  {
+    return { name: 'Default::default()', elements: [] };
+  }
+
+  if (type === 'bool' && values.length === 0 && /^\w+=[01];$/u.test(rule.action))
+  {
+    return { name: String(rule.action.endsWith('=1;')), elements: [] };
+  }
+
+  if (rule.action === '' && values.length === 2)
+  {
+    const elements = listAppendedValues(values[0], values[1], type);
+
+    return elements === null ? null : { name: 'append_items', elements: elements };
+  }
+
+  const passedLabel = new RegExp(`^${rule.label}=(\\w+);$`, 'u').exec(rule.action)?.[1];
+  const passed = rule.action === ''
+    ? (values.length === 1 ? values[0] : undefined)
+    : values.find((symbol) => symbol.label !== null && symbol.label === passedLabel);
+  const value = passed === undefined ? null : convertValue(passed.take, passed.type, type);
+
+  return value === null ? null : { name: value, elements: [] };
 };
 
 // What the variant of a rule carries: the value of each nonterminal that has one, and each token with a label.
 const listCarried = (rule) =>
 {
-  return [...rule.symbols.entries()]
-    .map(([place, symbol]) =>
-    {
-      const type = getType(symbol.name);
-
-      if (type !== null)
-      {
-        return { type: type, take: formatTake(symbol.name, place) };
-      }
-
-      return /^[A-Z]/u.test(symbol.name) && symbol.label !== null
-        ? { type: 'Token', take: `take_token(right, ${place})` }
-        : null;
-    })
-    .filter((carried) => carried !== null);
+  return rule.symbols.filter((symbol) => symbol.type !== null);
 };
 
 const formatEnumName = (symbolName) =>
@@ -126,13 +161,18 @@ const formatArm = (rule) =>
 {
   if (rule.passedValue !== null)
   {
-    return `        ${rule.number} => Value::${formatValueName(rule.type)}(${rule.passedValue}),`;
+    return formatCall({
+      indent: '        ',
+      name: `${rule.number} => Value::${formatValueName(rule.type)}(${rule.passedValue.name}`,
+      elements: rule.passedValue.elements,
+      end: '),',
+    });
   }
 
   const statement = formatCall({
     indent: '            ',
     name: `let rule = ${formatEnumName(rule.name)}::${formatVariantName(rule)}`,
-    elements: listCarried(rule).map((carried) => carried.take),
+    elements: listCarried(rule).map((symbol) => symbol.take),
     end: ';',
   });
   const call = `reduce::${functionNames[rule.name] ?? rule.name}(rule, span, context)`;
@@ -153,34 +193,29 @@ const formatRuleEnum = (symbolName, rules) =>
     name: formatEnumName(symbolName),
     variants: rules.map((rule) => ({
       name: formatVariantName(rule),
-      types: listCarried(rule).map((carried) => carried.type),
+      types: listCarried(rule).map((symbol) => symbol.type),
       doc: rule.symbols.length === 0 ? 'Nothing.' : `\`${rule.symbols.map((symbol) => symbol.name).join(' ')}\``,
     })),
   });
 };
 
-// The value of a rule that is optimized out stands on the stack as what it was made from.
-const formatTakeFunction = (symbolName, optimizedRules) =>
+const formatTakeFunction = (type, sourceTypes) =>
 {
-  const type = getType(symbolName);
-  const arms = [[type, 'value'], ...optimizedRules
-    .filter((rule) => rule.name === symbolName)
-    .map((rule) => getType(rule.symbols[0].name))
-    .filter((sourceType) => sourceType !== type)
-    .map((sourceType) => [sourceType, convertValue('value', sourceType, type) ?? 'value.into()'])];
-  const lines = arms.map(([armType, body]) => `        Value::${formatValueName(armType)}(value) => ${body},`);
+  const valueName = formatValueName(type);
+  const arms = sourceTypes.map((sourceType) =>
+  {
+    const value = convertValue('value', sourceType, type) ?? 'value.into()';
 
-  return `fn take_${symbolName}(right: &mut [Entry], place: usize) -> ${type} {
+    return `        Value::${formatValueName(sourceType)}(value) => ${value},`;
+  });
+
+  return `fn ${formatTakeName(type)}(right: &mut [Entry], place: usize) -> ${type} {
     match std::mem::replace(&mut right[place].value, Value::Nothing) {
-${lines.join('\n')}
-        _ => unreachable!("${symbolName} stands at place {} of the rule", place),
+        Value::${valueName}(value) => value,
+${arms.join('\n')}
+        _ => unreachable!("a value of ${valueName} stands at place {} of the rule", place),
     }
 }`;
-};
-
-const listUnique = (values) =>
-{
-  return [...new Set(values)];
 };
 
 const checkSymbols = (rules) =>
@@ -194,7 +229,9 @@ const checkSymbols = (rules) =>
     throw new Error(`the grammar has no nonterminal ${missing}, which types.mjs names`);
   }
 
-  const unnamed = rules.find((rule) => rule.isUsed && rule.action !== '' && !known.includes(rule.name));
+  const unnamed = rules
+    .filter((rule) => rule.reduction === 'reduces' && rule.action !== '')
+    .find((rule) => !known.includes(rule.name));
 
   if (unnamed !== undefined)
   {
@@ -202,29 +239,45 @@ const checkSymbols = (rules) =>
   }
 };
 
+const valueMacro = `/// Takes the value of the symbol at a place of the rule, which is of this variant.
+macro_rules! take {
+    ($right:ident, $place:literal, $variant:ident) => {
+        match std::mem::replace(&mut $right[$place].value, Value::Nothing) {
+            Value::$variant(value) => value,
+            _ => unreachable!("a value of {} stands at place {} of the rule", stringify!($variant), $place),
+        }
+    };
+}`;
+
+const appendFunction = `fn append_items<T>(mut list: Vec<T>, items: impl IntoIterator<Item = T>) -> Vec<T> {
+    list.extend(items);
+    list
+}`;
+
 // The text of parser/rules.rt.
 export const formatRules = ({ version, rules }) =>
 {
   checkSymbols(rules);
 
+  const sourceTypes = groupSourceTypes(rules);
   const typedRules = rules.map((rule) =>
   {
     const type = getType(rule.name);
     const action = symbolsWithoutAction.includes(rule.name) ? '' : rule.action;
+    const symbols = rule.symbols.map((symbol, place) => addValue(symbol, place, sourceTypes));
 
     return {
       ...rule,
       type: type,
-      passedValue: type === null ? null : formatPassedValue({ ...rule, action: action }, type),
-      hasArm: rule.isUsed && (type !== null || (effectSymbols.includes(rule.name) && action !== '')),
+      symbols: symbols,
+      passedValue: type === null ? null : formatPassedValue({ ...rule, action: action, symbols: symbols }, type),
+      hasArm: rule.reduction === 'reduces' && (type !== null || (effectSymbols.includes(rule.name) && action !== '')),
     };
   });
   const arms = typedRules.filter((rule) => rule.hasArm);
   const calledRules = arms.filter((rule) => rule.passedValue === null);
-  const takenSymbols = listUnique(arms.flatMap((rule) => rule.symbols.map((symbol) => symbol.name)))
-    .filter((name) => getType(name) !== null)
-    .sort();
-  const types = listUnique(Object.keys(valueTypes).map(getType)).sort();
+  const takenTypes = listUnique(arms.flatMap((rule) => listCarried(rule).map((symbol) => symbol.type))).sort();
+  const types = listUnique(Object.values(valueTypes)).sort();
 
   const sections = [
     formatFileHead({ version: version, content: 'The rules of the grammar with the values their symbols have', imports }),
@@ -234,12 +287,13 @@ export const formatRules = ({ version, rules }) =>
       variants: [
         { name: 'Nothing', doc: 'The symbol has none, or a rule took it.' },
         { name: 'Token', types: ['Token'], doc: 'A token.' },
-        ...types.map((type) => ({ name: formatValueName(type), types: [type], doc: `\`${type}\`` })),
+        ...types.map((type) => ({ name: formatValueName(type), types: [type] })),
       ],
     }),
     ...listUnique(calledRules.map((rule) => rule.name))
       .sort()
       .map((name) => formatRuleEnum(name, calledRules.filter((rule) => rule.name === name))),
+    valueMacro,
     `/// What the rule of a number gives for the symbols of its right side, which stand in \`right\`. \`span\` is their place.
 pub(crate) fn reduce_rule(rule: usize, right: &mut [Entry], span: Span, context: &mut Context<'_>) -> Value {
     match rule {
@@ -247,13 +301,10 @@ ${arms.map(formatArm).join('\n')}
         _ => Value::Nothing,
     }
 }`,
-    `fn take_token(right: &mut [Entry], place: usize) -> Token {
-    match right[place].value {
-        Value::Token(token) => token,
-        _ => unreachable!("a token stands at place {} of the rule", place),
-    }
-}`,
-    ...takenSymbols.map((name) => formatTakeFunction(name, typedRules.filter((rule) => rule.isOptimizedOut))),
+    ...takenTypes
+      .filter((type) => sourceTypes.has(type))
+      .map((type) => formatTakeFunction(type, sourceTypes.get(type))),
+    appendFunction,
   ];
 
   return `${sections.join('\n\n')}\n`;

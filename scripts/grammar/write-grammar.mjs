@@ -6,8 +6,14 @@ import { join } from 'node:path';
 
 import { formatRules } from './format-rules.mjs';
 import { formatTables } from './format-tables.mjs';
-import { readKeywords, readPrecedences, readRuleNames, readTokenNumbers, readUnusedRuleNumbers } from './read-parser.mjs';
-import { readRules } from './read-rules.mjs';
+import { parseRules } from './parse-rules.mjs';
+import {
+  parseKeywords,
+  parsePrecedences,
+  parseReductions,
+  parseRuleNames,
+  parseTokenNumbers,
+} from './parse-tables.mjs';
 
 const formatRuleName = (rule) =>
 {
@@ -18,9 +24,9 @@ const formatRuleName = (rule) =>
 const numberRules = (rules, parser) =>
 {
   const rulesByName = new Map(rules.map((rule) => [formatRuleName(rule), rule]));
-  const unusedRuleNumbers = readUnusedRuleNumbers(parser);
+  const reductions = parseReductions(parser);
 
-  return readRuleNames(parser).map((name, number) =>
+  return parseRuleNames(parser).map((name, number) =>
   {
     const rule = rulesByName.get(name);
 
@@ -29,12 +35,7 @@ const numberRules = (rules, parser) =>
       throw new Error(`the grammar has no rule "${name}"`);
     }
 
-    return {
-      ...rule,
-      number: number,
-      isUsed: !unusedRuleNumbers.has(number),
-      isOptimizedOut: unusedRuleNumbers.get(number) === true,
-    };
+    return { ...rule, number: number, reduction: reductions[number] };
   });
 };
 
@@ -42,13 +43,13 @@ const [version, sourceFolder, targetFolder] = process.argv.slice(2);
 const [grammar, header, parser, report, keywordHash] = await Promise.all(
   ['grammar.y', 'parse.h', 'parse.c', 'parse.out', 'keywordhash.h'].map((name) => readFile(join(sourceFolder, name), 'utf8')),
 );
-const rules = numberRules(readRules(grammar), parser);
+const rules = numberRules(parseRules(grammar), parser);
 await writeFile(join(targetFolder, 'grammar.rt'), formatTables({
   version: version,
   parser: parser,
-  tokenNumbers: readTokenNumbers(header),
-  keywords: readKeywords(keywordHash),
-  precedences: readPrecedences(report),
+  tokenNumbers: parseTokenNumbers(header),
+  keywords: parseKeywords(keywordHash),
+  precedences: parsePrecedences(report),
   rules: rules,
 }));
 await writeFile(join(targetFolder, 'rules.rt'), formatRules({ version: version, rules: rules }));
