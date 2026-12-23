@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -23,12 +23,22 @@ const readSqliteAnswer = async (readLine) =>
   return lines.join('\n');
 };
 
+const toDatabasePaths = (databasePath) =>
+{
+  return {
+    databasePath: databasePath,
+    journalPath: `${databasePath}-journal`,
+    walPath: `${databasePath}-wal`,
+    shmPath: `${databasePath}-shm`,
+  };
+};
+
 // What one case works with: a folder of its own with one database, the programs it starts on that, and the steps it
 // took. programs holds the paths sqlite3 and testProgram.
 export const openBench = async (programs) =>
 {
   const folder = await mkdtemp(join(tmpdir(), 'sqlite-interop-'));
-  const databasePath = join(folder, DATABASE_NAME);
+  const paths = toDatabasePaths(join(folder, DATABASE_NAME));
   const steps = [];
   const started = [];
 
@@ -58,16 +68,31 @@ export const openBench = async (programs) =>
 
   return {
     steps: steps,
-    databasePath: databasePath,
-    journalPath: `${databasePath}-journal`,
-    walPath: `${databasePath}-wal`,
+    ...paths,
+
+    // Copies the database, and its log where there is one, and gives the paths of the copy. A copy has no index of the
+    // log, so that sqlite3 reads the log itself.
+    copyDatabase: async (name) =>
+    {
+      const copy = toDatabasePaths(join(folder, name));
+      await copyFile(paths.databasePath, copy.databasePath);
+
+      if (existsSync(paths.walPath))
+      {
+        await copyFile(paths.walPath, copy.walPath);
+      }
+
+      steps.push(`the database is copied to ${name}`);
+
+      return copy;
+    },
 
     // -init keeps the settings of the user of the machine out.
-    startSqlite: () =>
+    startSqlite: (databaseName = DATABASE_NAME) =>
       startProgram({
         name: 'sqlite3',
         file: programs.sqlite3,
-        arguments: ['-batch', '-init', '/dev/null', DATABASE_NAME],
+        arguments: ['-batch', '-init', '/dev/null', databaseName],
         formatCommand: (sql) => `${sql}\n.print ${SQLITE_ANSWER_END}`,
         readAnswer: readSqliteAnswer,
       }),
@@ -76,8 +101,8 @@ export const openBench = async (programs) =>
     startPager: async (settings = {}) =>
     {
       const pager = startTestProgram('pager');
-      const { journalMode = 'delete', cacheLimit = 500 } = settings;
-      await expectAnswer(pager, `open ${DATABASE_NAME} ${journalMode} ${cacheLimit}`, 'ok');
+      const { databaseName = DATABASE_NAME, journalMode = 'delete', cacheLimit = 500 } = settings;
+      await expectAnswer(pager, `open ${databaseName} ${journalMode} ${cacheLimit}`, 'ok');
 
       return pager;
     },
@@ -178,6 +203,22 @@ export const expectFilePages = async (bench, pageSize, expectedPages) =>
   {
     expectText(pages[i], expectedPage, `page ${i + 1} of the file`);
   }
+};
+
+// The pages as a pager in a transaction reads them, each in hex.
+export const loadPagerPages = async (pager) =>
+{
+  const pageCount = Number((await pager.ask('page_count')).slice('ok '.length));
+  const pages = [];
+
+  while (pages.length < pageCount)
+  {
+    const answer = await pager.ask(`read ${pages.length + 1}`);
+    assert.match(answer, /^ok /u, `the answer of the pager to a read of page ${pages.length + 1}`);
+    pages.push(answer.slice('ok '.length));
+  }
+
+  return pages;
 };
 
 // Needs a pager in a transaction.
