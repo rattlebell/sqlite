@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::get_u32;
+use rattlebell__sqlite_format::{DatabaseHeader, FormatError, FormatVersion, WriteVersion};
 use rattlebell__sqlite_pager::core::busy_delay::BusyDelay;
+use rattlebell__sqlite_pager::core::database_state::{
+    is_writable, judge_database, DatabaseFacts, DatabaseSize, DatabaseVerdict,
+};
 use rattlebell__sqlite_pager::core::hot_journal::{judge_journal, JournalFacts, JournalVerdict, SuperJournal};
 use rattlebell__sqlite_pager::core::journal_format::{
     checksum, encode_record_count, JournalHeader, JournalLayout, JournalRead, JournalWalk, RecordCount,
@@ -16,10 +19,12 @@ use rattlebell__sqlite_pager::{JournalMode, Synchronous};
 
 use crate::pages::{for_each_damage, geometry, page};
 
-use super::support::JOURNAL_MODES;
+use super::support::{new_database, sum_of, trailer_behind_name, DISK_JOURNAL_MODES, JOURNAL_MODES};
 
 pub fn run() {
     check_busy_delay();
+    check_database_verdicts();
+    check_database_size();
     check_verdicts();
     check_sync_plans();
     check_cache();
@@ -33,12 +38,80 @@ pub fn run() {
 fn check_busy_delay() {
     let mut delay = BusyDelay::new(500);
     let mut waited = Vec::new();
-    while let Some(milliseconds) = delay.next_delay() {
+    while let Some(milliseconds) = delay.next_delay_milliseconds() {
         waited.push(milliseconds);
     }
     assert_eq!(waited, vec![1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100, 100, 72]);
     assert_eq!(waited.iter().sum::<u64>(), 500);
-    assert_eq!(BusyDelay::new(0).next_delay(), None);
+    assert_eq!(BusyDelay::new(0).next_delay_milliseconds(), None);
+}
+
+/// The header of a database with pages of 512 bytes that a commit left with `page_count` pages.
+fn database_header(page_count: u32) -> DatabaseHeader {
+    let mut header = DatabaseHeader::new(&new_database(512));
+    header.record_commit(page_count);
+    header
+}
+
+fn first_bytes_of(header: &DatabaseHeader) -> Vec<u8> {
+    let mut bytes = vec![0; 100];
+    header.write_to(&mut bytes);
+    bytes
+}
+
+fn size_of(last_page: u32) -> DatabaseSize {
+    DatabaseSize { geometry: geometry(512, 0), last_page: page(last_page) }
+}
+
+fn check_database_verdicts() {
+    let judge = |file_size: u64, header: &DatabaseHeader| {
+        judge_database(DatabaseFacts { file_size, first_bytes: &first_bytes_of(header), has_log: false })
+    };
+    let sound = |header: &DatabaseHeader, last_page: u32| DatabaseVerdict::Sound {
+        header: header.clone(),
+        size: size_of(last_page),
+    };
+    let header = database_header(3);
+    assert_eq!(judge(3 * 512, &header), sound(&header, 3));
+    // A last page that is cut off counts, and pages behind the stated ones do not.
+    assert_eq!(judge(2 * 512 + 1, &header), sound(&header, 3));
+    assert_eq!(judge(2 * 512, &header), DatabaseVerdict::TooShort);
+    assert_eq!(judge(9 * 512, &header), sound(&header, 3));
+
+    // The size of the file counts where the header states no count of its last writer.
+    let of_old_program = DatabaseHeader { change_counter: 9, ..header.clone() };
+    assert_eq!(judge(2 * 512, &of_old_program), sound(&of_old_program, 2));
+    assert_eq!(judge(8 * 512 + 1, &of_old_program), sound(&of_old_program, 9));
+    let without_count = DatabaseHeader { page_count: 0, ..header.clone() };
+    assert_eq!(judge(4 * 512, &without_count), sound(&without_count, 4));
+    // No database has more pages than the format allows, whatever the size of the file.
+    assert_eq!(judge(u64::MAX, &of_old_program), sound(&of_old_program, 0xffff_fffe));
+    let hostile = database_header(u32::MAX);
+    assert_eq!(judge(u64::MAX, &hostile), DatabaseVerdict::TooShort);
+
+    let first_bytes = first_bytes_of(&header);
+    let facts = DatabaseFacts { file_size: 1536, first_bytes: &first_bytes, has_log: true };
+    assert_eq!(judge_database(facts), DatabaseVerdict::WalMode);
+    assert_eq!(judge_database(DatabaseFacts { file_size: 0, first_bytes: &[], has_log: true }), DatabaseVerdict::Empty);
+    let in_wal_mode = DatabaseHeader { read_version: FormatVersion::WriteAheadLog, ..header.clone() };
+    assert_eq!(judge(3 * 512, &in_wal_mode), DatabaseVerdict::WalMode);
+    let short = DatabaseFacts { file_size: 50, first_bytes: &first_bytes[..50], has_log: false };
+    assert_eq!(judge_database(short), DatabaseVerdict::NotADatabase(FormatError::HeaderLength { length: 50 }));
+
+    assert!(is_writable(&header));
+    for write_version in [WriteVersion::Known(FormatVersion::WriteAheadLog), WriteVersion::Unknown(3)] {
+        assert!(!is_writable(&DatabaseHeader { write_version, ..header.clone() }));
+    }
+}
+
+fn check_database_size() {
+    assert_eq!((size_of(3).page_count(), size_of(3).file_size()), (3, 1536));
+    assert_eq!(size_of(3).next_page(), Some(page(4)));
+    let lock_page = geometry(512, 0).lock_byte_page().get();
+    assert_eq!(size_of(lock_page - 1).next_page(), Some(page(lock_page + 1)));
+    assert_eq!(size_of(0xffff_fffd).next_page(), Some(page(0xffff_fffe)));
+    assert_eq!(size_of(0xffff_fffe).next_page(), None);
+    assert_eq!(size_of(0xffff_ffff).next_page(), None);
 }
 
 fn check_verdicts() {
@@ -55,14 +128,14 @@ fn check_verdicts() {
         (JournalFacts { super_journal: SuperJournal::Unreadable, ..hot }, JournalVerdict::Undecided),
         (JournalFacts { is_database_empty: true, ..hot }, JournalVerdict::Leftover),
         (JournalFacts { is_database_empty: true, first_byte: Some(0), ..hot }, JournalVerdict::Leftover),
-        (JournalFacts { first_byte: Some(0), ..hot }, JournalVerdict::NoJournal),
-        (JournalFacts { first_byte: None, ..hot }, JournalVerdict::NoJournal),
-        (JournalFacts { first_byte: None, is_database_empty: true, ..hot }, JournalVerdict::NoJournal),
-        (JournalFacts { is_reserved_elsewhere: true, ..hot }, JournalVerdict::InUse),
-        (JournalFacts { is_reserved_elsewhere: true, is_database_empty: true, ..hot }, JournalVerdict::InUse),
+        (JournalFacts { first_byte: Some(0), ..hot }, JournalVerdict::Cold),
+        (JournalFacts { first_byte: None, ..hot }, JournalVerdict::Cold),
+        (JournalFacts { first_byte: None, is_database_empty: true, ..hot }, JournalVerdict::Cold),
+        (JournalFacts { is_reserved_elsewhere: true, ..hot }, JournalVerdict::Cold),
+        (JournalFacts { is_reserved_elsewhere: true, is_database_empty: true, ..hot }, JournalVerdict::Cold),
         (
             JournalFacts { is_reserved_elsewhere: true, super_journal: SuperJournal::Gone, ..hot },
-            JournalVerdict::InUse,
+            JournalVerdict::Cold,
         ),
     ];
     for (facts, verdict) in cases {
@@ -75,7 +148,7 @@ fn check_sync_plans() {
 
     let full = vec![EraseStaleHeader, SyncJournal, WriteRecordCount, SyncJournal, SyncFolder];
     let normal = vec![EraseStaleHeader, WriteRecordCount, SyncJournal, SyncFolder];
-    for mode in [JournalMode::Delete, JournalMode::Truncate, JournalMode::Persist] {
+    for mode in DISK_JOURNAL_MODES {
         assert_eq!(SyncPlan::new(mode, Synchronous::Off).seal_steps(false), Vec::new());
         assert_eq!(SyncPlan::new(mode, Synchronous::Normal).seal_steps(false), normal);
         assert_eq!(SyncPlan::new(mode, Synchronous::Full).seal_steps(false), full);
@@ -86,18 +159,18 @@ fn check_sync_plans() {
         assert_eq!(SyncPlan::new(mode, Synchronous::Extra).seal_steps(false), Vec::new());
     }
     for mode in JOURNAL_MODES {
-        assert!(!SyncPlan::new(mode, Synchronous::Off).syncs_database());
-        assert!(!SyncPlan::new(mode, Synchronous::Off).syncs_ending());
-        assert!(SyncPlan::new(mode, Synchronous::Normal).syncs_database());
-        assert!(SyncPlan::new(mode, Synchronous::Extra).syncs_ending());
+        assert!(!SyncPlan::new(mode, Synchronous::Off).should_sync_database());
+        assert!(!SyncPlan::new(mode, Synchronous::Off).should_sync_ending());
+        assert!(SyncPlan::new(mode, Synchronous::Normal).should_sync_database());
+        assert!(SyncPlan::new(mode, Synchronous::Extra).should_sync_ending());
     }
-    let syncs_ending = |mode, synchronous| SyncPlan::new(mode, synchronous).syncs_ending();
-    assert!(!syncs_ending(JournalMode::Delete, Synchronous::Full));
-    assert!(!syncs_ending(JournalMode::Truncate, Synchronous::Normal));
-    assert!(syncs_ending(JournalMode::Truncate, Synchronous::Full));
-    assert!(syncs_ending(JournalMode::Persist, Synchronous::Normal));
+    let should_sync_ending = |mode, synchronous| SyncPlan::new(mode, synchronous).should_sync_ending();
+    assert!(!should_sync_ending(JournalMode::Delete, Synchronous::Full));
+    assert!(!should_sync_ending(JournalMode::Truncate, Synchronous::Normal));
+    assert!(should_sync_ending(JournalMode::Truncate, Synchronous::Full));
+    assert!(should_sync_ending(JournalMode::Persist, Synchronous::Normal));
 
-    let ending = |mode, names| SyncPlan::new(mode, Synchronous::Full).ending(names);
+    let ending = |mode, has_super_journal| SyncPlan::new(mode, Synchronous::Full).ending(has_super_journal);
     assert_eq!(ending(JournalMode::Delete, true), JournalEnding::Delete);
     assert_eq!(ending(JournalMode::Off, false), JournalEnding::Delete);
     assert_eq!(ending(JournalMode::Truncate, false), JournalEnding::Truncate);
@@ -134,18 +207,36 @@ fn check_cache() {
     cache.shrink_to(0);
     assert_eq!(cache.len(), 0);
     assert!(cache.change(page(3)).is_none());
+
+    // The pages stay for the version of the file they belong to alone.
+    let has_page = |cache: &mut PageCache| cache.get(page(1)).is_some();
+    cache.insert_clean(page(1), image(1));
+    cache.keep_for(database_header(1));
+    assert!(!has_page(&mut cache));
+    cache.insert_clean(page(1), image(1));
+    cache.keep_for(database_header(1));
+    assert!(has_page(&mut cache));
+    cache.set_version(database_header(2));
+    cache.keep_for(database_header(2));
+    assert!(has_page(&mut cache));
+    cache.keep_for(database_header(1));
+    assert!(!has_page(&mut cache));
+    cache.clear();
+    cache.insert_clean(page(1), image(1));
+    cache.keep_for(database_header(1));
+    assert!(!has_page(&mut cache));
 }
 
 fn check_savepoint_records() {
     let mut savepoints = Savepoints::default();
-    assert!(!savepoints.needs_record(page(1)));
+    assert!(!savepoints.is_record_needed(page(1)));
     assert_eq!(savepoints.open(4), 0);
-    assert!(savepoints.needs_record(page(4)) && !savepoints.needs_record(page(5)));
+    assert!(savepoints.is_record_needed(page(4)) && !savepoints.is_record_needed(page(5)));
     savepoints.note_record(page(4));
-    assert!(!savepoints.needs_record(page(4)));
+    assert!(!savepoints.is_record_needed(page(4)));
     assert_eq!(savepoints.open(6), 1);
     // The savepoint 1 needs the page 4 again, and the page 5 that the savepoint 0 does not have.
-    assert!(savepoints.needs_record(page(4)) && savepoints.needs_record(page(5)));
+    assert!(savepoints.is_record_needed(page(4)) && savepoints.is_record_needed(page(5)));
     savepoints.note_record(page(5));
     savepoints.note_record(page(4));
     assert_eq!(savepoints.next_record(), 3);
@@ -211,34 +302,26 @@ fn check_header() {
     assert_eq!((layout.next_header_offset(512), layout.next_header_offset(513)), (512, 1024));
 }
 
-fn trailer_of(name: &[u8], checksum: u32) -> Vec<u8> {
-    let mut trailer = (name.len() as u32).to_be_bytes().to_vec();
-    trailer.extend_from_slice(&checksum.to_be_bytes());
-    trailer.extend_from_slice(&JOURNAL_MAGIC);
-    trailer
-}
-
 fn check_super_journal_names() {
     let read = |name: &[u8], checksum: u32| {
-        let trailer = SuperJournalTrailer::parse(&trailer_of(name, checksum), 4000)?;
+        let trailer = SuperJournalTrailer::parse(&trailer_behind_name(name.len(), checksum), 4000)?;
         trailer.read_name(name).map(|name| name.to_vec())
     };
-    let sum = |name: &[u8]| name.iter().map(|byte| u32::from(*byte)).sum::<u32>();
     let name = b"/a/main.db-mj00AB12934";
-    assert_eq!(read(name, sum(name)), Some(name.to_vec()));
-    assert_eq!(read(name, sum(name) + 1), None);
+    assert_eq!(read(name, sum_of(name)), Some(name.to_vec()));
+    assert_eq!(read(name, sum_of(name) + 1), None);
     // The sum with a byte above 127 differs between machines, and both count.
     let name = "/\u{e4}-mj00AB12934".as_bytes();
-    assert_eq!(read(name, sum(name)), Some(name.to_vec()));
-    assert_eq!(read(name, sum(name) - 512), Some(name.to_vec()));
+    assert_eq!(read(name, sum_of(name)), Some(name.to_vec()));
+    assert_eq!(read(name, sum_of(name) - 512), Some(name.to_vec()));
     for hostile in ["/a/main.db", "-mj00AB1234", "/a-mj00AB12834", "/a-mj00AX12934", "/a-mk00AB12934", ""] {
-        assert_eq!(read(hostile.as_bytes(), sum(hostile.as_bytes())), None);
+        assert_eq!(read(hostile.as_bytes(), sum_of(hostile.as_bytes())), None);
     }
-    let trailer = trailer_of(b"/a-mj00AB12934", 0);
+    let trailer = trailer_behind_name(b"/a-mj00AB12934".len(), 0);
     assert!(SuperJournalTrailer::parse(&trailer, 30).is_some());
     assert_eq!(SuperJournalTrailer::parse(&trailer, 29), None);
     assert_eq!(SuperJournalTrailer::parse(&trailer[1..], 4000), None);
-    assert_eq!(SuperJournalTrailer::parse(&trailer_of(&[b'a'; 513], 0), 4000), None);
+    assert_eq!(SuperJournalTrailer::parse(&trailer_behind_name(513, 0), 4000), None);
 }
 
 /// Every page a playback of `journal` brings back, with its first byte.
@@ -326,7 +409,6 @@ fn check_hostile_walks() {
             let most = 3072 + damaged.len() as u64 + 65536;
             assert!(size <= most * 4 && pages.len() <= damaged.len() / 520);
         }
-        assert!(get_u32(header, 24).is_some());
     });
     for length in 0..journal.len() {
         walk_through(&journal[..length], 3072);
