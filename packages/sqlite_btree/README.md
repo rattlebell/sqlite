@@ -119,7 +119,8 @@ of `sqlite_format`.
   tree is read deeper than 20 pages, a chain at most as long as the database, and a cursor that enters more pages in one
   direction than the database has answers an error.
 - The page and the pointer map of a free page are checked before it is used, where there is a map. Without one, a
-  freelist that names a page in use goes unnoticed only where the change does not use that page itself.
+  change refuses a page it uses itself only where it would take that page as free or write the freelist into it. Every
+  other page in use that a freelist names goes unnoticed, as in SQLite.
 - An overflow chain that comes back to itself, or names a page on the way from the root to its cell, is an error before
   a page of it becomes free. One that names a page of another entry or tree goes unnoticed, as in SQLite.
 - `check_integrity` finds what SQLite finds in the pages, and no more: not the order of the keys of an index, not a page
