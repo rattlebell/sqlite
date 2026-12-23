@@ -1,0 +1,556 @@
+#![dialect(Rust)]
+
+//! The one table of the instructions: the name of each and what each of its operands is. The check and EXPLAIN read it.
+
+use std::fmt;
+
+use rattlebell__sqlite_format::{KeyOrder, PageNumber, Value};
+
+use crate::core::comparison::ValueOrder;
+use crate::core::conversion::{Affinity, ValueType};
+use crate::core::database::DatabaseId;
+use crate::program::builder::Root;
+use crate::program::handle::{
+    AccumulatorId, CoroutineId, Cursor, IndexCursor, Label, Register, RegisterRange, RoutineId, RowSetId, ScalarCall,
+    SubroutineId, TreeCursor,
+};
+use crate::program::instruction::{Condition, Failure, Instruction, KeySource, StrictColumn, TransactionAction};
+
+/// What an operand is, with what the check has to know of it. An operand that depends on another one, such as a column
+/// on its cursor, stands behind that.
+pub(crate) enum Operand<'a> {
+    /// A register of the routine.
+    Register(Register),
+    /// A register of the main routine, also in the instruction of another one.
+    MainRegister(Register),
+    /// Registers of the routine.
+    Registers(RegisterRange),
+    /// Registers of the routine, as many as another operand has.
+    EqualRegisters { registers: RegisterRange, length: usize },
+    /// The registers of the arguments of a routine.
+    Arguments { registers: RegisterRange, routine: RoutineId },
+    /// The registers of the values of a key, or of its first ones.
+    KeyValues { registers: RegisterRange, key: Key },
+    Label(Label),
+    Routine(RoutineId),
+    Coroutine(CoroutineId),
+    Subroutine(SubroutineId),
+    Cursor(Cursor),
+    /// A cursor whose tree the instruction changes.
+    ChangedCursor(TreeCursor),
+    /// A column of the records of a cursor.
+    Column { column: usize, cursor: Cursor },
+    RowSet(RowSetId),
+    Accumulator(AccumulatorId),
+    /// An accumulator whose function takes rows out again.
+    WindowAccumulator(AccumulatorId),
+    ScalarCall(ScalarCall),
+    Database(DatabaseId),
+    /// A database the instruction changes.
+    ChangedDatabase(DatabaseId),
+    Root(Root),
+    Parameter(usize),
+    /// An affinity for each of `length` values.
+    Affinities { affinities: &'a [Affinity], length: usize },
+    /// A column of a `STRICT` table for each of `length` values.
+    StrictColumns { columns: &'a [StrictColumn], length: usize },
+    /// An order with a column for each of `length` values.
+    KeyOrder { order: &'a KeyOrder, length: usize },
+    ValueOrder(&'a ValueOrder),
+    Types(&'a [ValueType]),
+    Pages(&'a [PageNumber]),
+    Constant(&'a Value),
+    Text(&'a str),
+    /// Which one an operand with parts is. The parts follow it.
+    Variant(&'static str),
+    /// A number, a truth, or the name of a choice, none of which can be wrong.
+    Plain(&'a dyn fmt::Debug),
+}
+
+/// The key that values are compared with.
+#[derive(Clone, Copy)]
+pub(crate) enum Key {
+    /// One of so many columns.
+    Columns(usize),
+    /// That of an index or of a sorter.
+    Of(Cursor),
+}
+
+/// An instruction as the check and EXPLAIN see it.
+pub(crate) struct Description<'a> {
+    pub(crate) name: &'static str,
+    /// The operands with the names of their fields, but for those that were left out.
+    pub(crate) operands: Vec<(&'static str, Operand<'a>)>,
+}
+
+/// The row of the table for `instruction`. No pattern leaves a field out, so a new one fails the build here.
+pub(crate) fn describe(instruction: &Instruction) -> Description<'_> {
+    let (name, operands) = match instruction {
+        Instruction::Jump { to } => ("Jump", vec![("to", Operand::Label(*to))]),
+        Instruction::JumpIf { condition, to } => {
+            let mut operands = condition_operands(condition);
+            operands.push(("to", Operand::Label(*to)));
+            ("JumpIf", operands)
+        }
+        Instruction::CompareKey { left, right, if_less, if_equal, if_greater } => {
+            let (mut operands, key) = key_source_operands(left);
+            operands.push(("right", Operand::KeyValues { registers: *right, key }));
+            operands.extend(if_less.map(|label| ("if_less", Operand::Label(label))));
+            operands.extend(if_equal.map(|label| ("if_equal", Operand::Label(label))));
+            operands.extend(if_greater.map(|label| ("if_greater", Operand::Label(label))));
+            ("CompareKey", operands)
+        }
+        Instruction::Once { to } => ("Once", vec![("to", Operand::Label(*to))]),
+        Instruction::JumpIfPositive { register, subtract, to } => (
+            "JumpIfPositive",
+            vec![
+                ("register", Operand::Register(*register)),
+                ("subtract", Operand::Plain(subtract)),
+                ("to", Operand::Label(*to)),
+            ],
+        ),
+        Instruction::JumpIfNotZero { register, to } => {
+            ("JumpIfNotZero", vec![("register", Operand::Register(*register)), ("to", Operand::Label(*to))])
+        }
+        Instruction::DecrementJumpIfZero { register, to } => {
+            ("DecrementJumpIfZero", vec![("register", Operand::Register(*register)), ("to", Operand::Label(*to))])
+        }
+        Instruction::Gosub { subroutine, to } => {
+            ("Gosub", vec![("subroutine", Operand::Subroutine(*subroutine)), ("to", Operand::Label(*to))])
+        }
+        Instruction::Return { subroutine } => ("Return", vec![("subroutine", Operand::Subroutine(*subroutine))]),
+        Instruction::StartCoroutine { coroutine, at } => {
+            ("StartCoroutine", vec![("coroutine", Operand::Coroutine(*coroutine)), ("at", Operand::Label(*at))])
+        }
+        Instruction::Resume { coroutine, if_ended } => {
+            ("Resume", vec![("coroutine", Operand::Coroutine(*coroutine)), ("if_ended", Operand::Label(*if_ended))])
+        }
+        Instruction::Yield { coroutine } => ("Yield", vec![("coroutine", Operand::Coroutine(*coroutine))]),
+        Instruction::EndCoroutine { coroutine } => {
+            ("EndCoroutine", vec![("coroutine", Operand::Coroutine(*coroutine))])
+        }
+        Instruction::Invoke { routine, arguments, if_ignored, is_recursive } => (
+            "Invoke",
+            vec![
+                ("routine", Operand::Routine(*routine)),
+                ("arguments", Operand::Arguments { registers: *arguments, routine: *routine }),
+                ("if_ignored", Operand::Label(*if_ignored)),
+                ("is_recursive", Operand::Plain(is_recursive)),
+            ],
+        ),
+        Instruction::Ignore => ("Ignore", vec![]),
+        Instruction::Fail { clause, failure } => {
+            let mut operands = vec![("clause", Operand::Plain(clause))];
+            operands.append(&mut failure_operands(failure));
+            ("Fail", operands)
+        }
+        Instruction::Halt => ("Halt", vec![]),
+        Instruction::EmitRow { values } => ("EmitRow", vec![("values", Operand::Registers(*values))]),
+
+        Instruction::Load { value, into } => {
+            ("Load", vec![("value", Operand::Constant(value)), ("into", Operand::Registers(*into))])
+        }
+        Instruction::LoadParameter { parameter, into } => {
+            ("LoadParameter", vec![("parameter", Operand::Parameter(*parameter)), ("into", Operand::Register(*into))])
+        }
+        Instruction::Copy { from, into } => (
+            "Copy",
+            vec![
+                ("from", Operand::Registers(*from)),
+                ("into", Operand::EqualRegisters { registers: *into, length: from.len() }),
+            ],
+        ),
+        Instruction::Unary { operator, operand, into } => (
+            "Unary",
+            vec![
+                ("operator", Operand::Plain(operator)),
+                ("operand", Operand::Register(*operand)),
+                ("into", Operand::Register(*into)),
+            ],
+        ),
+        Instruction::Binary { operator, left, right, into } => (
+            "Binary",
+            vec![
+                ("operator", Operand::Plain(operator)),
+                ("left", Operand::Register(*left)),
+                ("right", Operand::Register(*right)),
+                ("into", Operand::Register(*into)),
+            ],
+        ),
+        Instruction::Compare { comparison, affinity, left, right, order, into } => (
+            "Compare",
+            vec![
+                ("comparison", Operand::Plain(comparison)),
+                ("affinity", Operand::Plain(affinity)),
+                ("left", Operand::Register(*left)),
+                ("right", Operand::Register(*right)),
+                ("order", Operand::ValueOrder(order)),
+                ("into", Operand::Register(*into)),
+            ],
+        ),
+        Instruction::ApplyAffinity { registers, affinities } => (
+            "ApplyAffinity",
+            vec![
+                ("registers", Operand::Registers(*registers)),
+                ("affinities", Operand::Affinities { affinities, length: registers.len() }),
+            ],
+        ),
+        Instruction::IntegerToReal { register } => {
+            ("IntegerToReal", vec![("register", Operand::Register(*register))])
+        }
+        Instruction::Cast { register, affinity } => {
+            ("Cast", vec![("register", Operand::Register(*register)), ("affinity", Operand::Plain(affinity))])
+        }
+        Instruction::RequireInteger { register, otherwise } => {
+            let mut operands = vec![("register", Operand::Register(*register))];
+            operands.extend(otherwise.map(|label| ("otherwise", Operand::Label(label))));
+            ("RequireInteger", operands)
+        }
+        Instruction::CheckTypes { values, columns } => (
+            "CheckTypes",
+            vec![
+                ("values", Operand::Registers(*values)),
+                ("columns", Operand::StrictColumns { columns, length: values.len() }),
+            ],
+        ),
+        Instruction::AddTo { register, amount } => {
+            ("AddTo", vec![("register", Operand::Register(*register)), ("amount", Operand::Plain(amount))])
+        }
+        Instruction::RaiseTo { register, at_least } => (
+            "RaiseTo",
+            vec![("register", Operand::MainRegister(*register)), ("at_least", Operand::Register(*at_least))],
+        ),
+        Instruction::CombineLimit { limit, offset, into } => (
+            "CombineLimit",
+            vec![
+                ("limit", Operand::Register(*limit)),
+                ("offset", Operand::Register(*offset)),
+                ("into", Operand::Register(*into)),
+            ],
+        ),
+        Instruction::ReadSubtype { from, into } => {
+            ("ReadSubtype", vec![("from", Operand::Register(*from)), ("into", Operand::Register(*into))])
+        }
+        Instruction::WriteSubtype { subtype, register } => (
+            "WriteSubtype",
+            vec![("subtype", Operand::Register(*subtype)), ("register", Operand::Register(*register))],
+        ),
+
+        Instruction::MakeRecord { values, affinities, into } => (
+            "MakeRecord",
+            vec![
+                ("values", Operand::Registers(*values)),
+                (
+                    "affinities",
+                    Operand::Affinities { affinities, length: if affinities.is_empty() { 0 } else { values.len() } },
+                ),
+                ("into", Operand::Register(*into)),
+            ],
+        ),
+        Instruction::Column { cursor, column, missing, into } => (
+            "Column",
+            vec![
+                ("cursor", Operand::Cursor(*cursor)),
+                ("column", Operand::Column { column: *column, cursor: *cursor }),
+                ("missing", Operand::Constant(missing)),
+                ("into", Operand::Register(*into)),
+            ],
+        ),
+        Instruction::Rowid { cursor, into } => {
+            ("Rowid", vec![("cursor", Operand::Cursor((*cursor).into())), ("into", Operand::Register(*into))])
+        }
+        Instruction::RowData { cursor, into } => {
+            ("RowData", vec![("cursor", Operand::Cursor(*cursor)), ("into", Operand::Register(*into))])
+        }
+        Instruction::Rewind { cursor, direction, if_empty } => (
+            "Rewind",
+            vec![
+                ("cursor", Operand::Cursor((*cursor).into())),
+                ("direction", Operand::Plain(direction)),
+                ("if_empty", Operand::Label(*if_empty)),
+            ],
+        ),
+        Instruction::Step { cursor, direction, to } => (
+            "Step",
+            vec![
+                ("cursor", Operand::Cursor((*cursor).into())),
+                ("direction", Operand::Plain(direction)),
+                ("to", Operand::Label(*to)),
+            ],
+        ),
+        Instruction::SeekRow { cursor, bound, rowid, if_none } => (
+            "SeekRow",
+            vec![
+                ("cursor", Operand::Cursor((*cursor).into())),
+                ("bound", Operand::Plain(bound)),
+                ("rowid", Operand::Register(*rowid)),
+                ("if_none", Operand::Label(*if_none)),
+            ],
+        ),
+        Instruction::SeekKey { cursor, bound, key, if_none } => (
+            "SeekKey",
+            vec![
+                ("cursor", Operand::Cursor((*cursor).into())),
+                ("bound", Operand::Plain(bound)),
+                ("key", key_of_index(*key, *cursor)),
+                ("if_none", Operand::Label(*if_none)),
+            ],
+        ),
+        Instruction::RequireRow { cursor, rowid } => {
+            ("RequireRow", vec![("cursor", Operand::Cursor((*cursor).into())), ("rowid", Operand::Register(*rowid))])
+        }
+        Instruction::SetNullRow { cursor } => ("SetNullRow", vec![("cursor", Operand::Cursor((*cursor).into()))]),
+        Instruction::Count { cursor, into } => {
+            ("Count", vec![("cursor", Operand::Cursor((*cursor).into())), ("into", Operand::Register(*into))])
+        }
+
+        Instruction::ChooseRowid { cursor, highest, into } => {
+            let mut operands = vec![("cursor", Operand::Cursor((*cursor).into()))];
+            operands.extend(highest.map(|register| ("highest", Operand::MainRegister(register))));
+            operands.push(("into", Operand::Register(*into)));
+            ("ChooseRowid", operands)
+        }
+        Instruction::InsertRow { cursor, rowid, record, is_counted, is_last_rowid } => (
+            "InsertRow",
+            vec![
+                ("cursor", Operand::ChangedCursor((*cursor).into())),
+                ("rowid", Operand::Register(*rowid)),
+                ("record", Operand::Register(*record)),
+                ("is_counted", Operand::Plain(is_counted)),
+                ("is_last_rowid", Operand::Plain(is_last_rowid)),
+            ],
+        ),
+        Instruction::InsertKey { cursor, record, is_counted } => (
+            "InsertKey",
+            vec![
+                ("cursor", Operand::ChangedCursor((*cursor).into())),
+                ("record", Operand::Register(*record)),
+                ("is_counted", Operand::Plain(is_counted)),
+            ],
+        ),
+        Instruction::Delete { cursor, is_counted } => {
+            ("Delete", vec![("cursor", Operand::ChangedCursor(*cursor)), ("is_counted", Operand::Plain(is_counted))])
+        }
+        Instruction::DeleteKey { cursor, key } => (
+            "DeleteKey",
+            vec![("cursor", Operand::ChangedCursor((*cursor).into())), ("key", key_of_index(*key, *cursor))],
+        ),
+        Instruction::Clear { cursor, count, is_counted } => {
+            let mut operands = vec![("cursor", Operand::ChangedCursor(*cursor))];
+            operands.extend(count.map(|register| ("count", Operand::Register(register))));
+            operands.push(("is_counted", Operand::Plain(is_counted)));
+            ("Clear", operands)
+        }
+        Instruction::CreateTree { database, kind, into } => (
+            "CreateTree",
+            vec![
+                ("database", Operand::ChangedDatabase(*database)),
+                ("kind", Operand::Plain(kind)),
+                ("into", Operand::Register(*into)),
+            ],
+        ),
+        Instruction::DropTree { database, root, into } => (
+            "DropTree",
+            vec![
+                ("database", Operand::ChangedDatabase(*database)),
+                ("root", Operand::Root(*root)),
+                ("into", Operand::Register(*into)),
+            ],
+        ),
+
+        Instruction::SorterInsert { sorter, record } => (
+            "SorterInsert",
+            vec![("sorter", Operand::Cursor((*sorter).into())), ("record", Operand::Register(*record))],
+        ),
+        Instruction::Sort { sorter, if_empty } => {
+            ("Sort", vec![("sorter", Operand::Cursor((*sorter).into())), ("if_empty", Operand::Label(*if_empty))])
+        }
+        Instruction::NextSorted { sorter, to } => {
+            ("NextSorted", vec![("sorter", Operand::Cursor((*sorter).into())), ("to", Operand::Label(*to))])
+        }
+        Instruction::ClearSorter { sorter } => ("ClearSorter", vec![("sorter", Operand::Cursor((*sorter).into()))]),
+        Instruction::AddToRowSet { row_set, rowid } => {
+            ("AddToRowSet", vec![("row_set", Operand::RowSet(*row_set)), ("rowid", Operand::Register(*rowid))])
+        }
+        Instruction::NextOfRowSet { row_set, into, if_empty } => (
+            "NextOfRowSet",
+            vec![
+                ("row_set", Operand::RowSet(*row_set)),
+                ("into", Operand::Register(*into)),
+                ("if_empty", Operand::Label(*if_empty)),
+            ],
+        ),
+        Instruction::JumpIfInRowSet { row_set, rowid, to } => (
+            "JumpIfInRowSet",
+            vec![
+                ("row_set", Operand::RowSet(*row_set)),
+                ("rowid", Operand::Register(*rowid)),
+                ("to", Operand::Label(*to)),
+            ],
+        ),
+        Instruction::ClearRowSet { row_set } => ("ClearRowSet", vec![("row_set", Operand::RowSet(*row_set))]),
+
+        Instruction::CallScalar { call, arguments, into } => (
+            "CallScalar",
+            vec![
+                ("call", Operand::ScalarCall(*call)),
+                ("arguments", Operand::Registers(*arguments)),
+                ("into", Operand::Register(*into)),
+            ],
+        ),
+        Instruction::StepAccumulator { accumulator, arguments, is_kept } => {
+            let mut operands = vec![
+                ("accumulator", Operand::Accumulator(*accumulator)),
+                ("arguments", Operand::Registers(*arguments)),
+            ];
+            operands.extend(is_kept.map(|register| ("is_kept", Operand::Register(register))));
+            ("StepAccumulator", operands)
+        }
+        Instruction::InvertAccumulator { accumulator, arguments } => (
+            "InvertAccumulator",
+            vec![
+                ("accumulator", Operand::WindowAccumulator(*accumulator)),
+                ("arguments", Operand::Registers(*arguments)),
+            ],
+        ),
+        Instruction::ReadAccumulator { accumulator, into } => (
+            "ReadAccumulator",
+            vec![("accumulator", Operand::WindowAccumulator(*accumulator)), ("into", Operand::Register(*into))],
+        ),
+        Instruction::FinishAccumulator { accumulator, into } => (
+            "FinishAccumulator",
+            vec![("accumulator", Operand::Accumulator(*accumulator)), ("into", Operand::Register(*into))],
+        ),
+
+        Instruction::Transaction { action } => ("Transaction", action_operands(action)),
+        Instruction::CountViolation { timing, amount } => {
+            ("CountViolation", vec![("timing", Operand::Plain(timing)), ("amount", Operand::Plain(amount))])
+        }
+        Instruction::CheckViolations => ("CheckViolations", vec![]),
+        Instruction::PublishChanges => ("PublishChanges", vec![]),
+        Instruction::RequireNoOther { statements } => {
+            ("RequireNoOther", vec![("statements", Operand::Plain(statements))])
+        }
+        Instruction::ReadHeader { database, field, into } => (
+            "ReadHeader",
+            vec![
+                ("database", Operand::Database(*database)),
+                ("field", Operand::Plain(field)),
+                ("into", Operand::Register(*into)),
+            ],
+        ),
+        Instruction::WriteHeader { database, field, value } => (
+            "WriteHeader",
+            vec![
+                ("database", Operand::ChangedDatabase(*database)),
+                ("field", Operand::Plain(field)),
+                ("value", Operand::Register(*value)),
+            ],
+        ),
+        Instruction::PageCount { database, into } => {
+            ("PageCount", vec![("database", Operand::Database(*database)), ("into", Operand::Register(*into))])
+        }
+        Instruction::CheckIntegrity { database, roots, budget, into } => (
+            "CheckIntegrity",
+            vec![
+                ("database", Operand::Database(*database)),
+                ("roots", Operand::Pages(roots)),
+                ("budget", Operand::Register(*budget)),
+                ("into", Operand::Register(*into)),
+            ],
+        ),
+        Instruction::IncrementalVacuum { database, if_done } => (
+            "IncrementalVacuum",
+            vec![("database", Operand::ChangedDatabase(*database)), ("if_done", Operand::Label(*if_done))],
+        ),
+    };
+    Description { name, operands }
+}
+
+fn key_of_index(registers: RegisterRange, cursor: IndexCursor) -> Operand<'static> {
+    Operand::KeyValues { registers, key: Key::Of(cursor.into()) }
+}
+
+fn condition_operands(condition: &Condition) -> Vec<(&'static str, Operand<'_>)> {
+    let (name, mut parts) = match condition {
+        Condition::IsTrue { register, if_null } => {
+            ("IsTrue", vec![("register", Operand::Register(*register)), ("if_null", Operand::Plain(if_null))])
+        }
+        Condition::IsFalse { register, if_null } => {
+            ("IsFalse", vec![("register", Operand::Register(*register)), ("if_null", Operand::Plain(if_null))])
+        }
+        Condition::AnyNull { registers } => ("AnyNull", vec![("registers", Operand::Registers(*registers))]),
+        Condition::NoNull { registers } => ("NoNull", vec![("registers", Operand::Registers(*registers))]),
+        Condition::HasType { register, types } => {
+            ("HasType", vec![("register", Operand::Register(*register)), ("types", Operand::Types(types))])
+        }
+        Condition::Compares { comparison, affinity, left, right, order, if_null } => (
+            "Compares",
+            vec![
+                ("comparison", Operand::Plain(comparison)),
+                ("affinity", Operand::Plain(affinity)),
+                ("left", Operand::Register(*left)),
+                ("right", Operand::Register(*right)),
+                ("order", Operand::ValueOrder(order)),
+                ("if_null", Operand::Plain(if_null)),
+            ],
+        ),
+        Condition::OnNullRow { cursor } => ("OnNullRow", vec![("cursor", Operand::Cursor((*cursor).into()))]),
+        Condition::NoViolations { timing } => ("NoViolations", vec![("timing", Operand::Plain(timing))]),
+    };
+    let mut operands = vec![("condition", Operand::Variant(name))];
+    operands.append(&mut parts);
+    operands
+}
+
+/// The operands of `source` and the key it gives.
+fn key_source_operands(source: &KeySource) -> (Vec<(&'static str, Operand<'_>)>, Key) {
+    match source {
+        KeySource::Registers { values, order } => (
+            vec![
+                ("left", Operand::Variant("Registers")),
+                ("values", Operand::Registers(*values)),
+                ("order", Operand::KeyOrder { order, length: values.len() }),
+            ],
+            Key::Columns(order.column_count()),
+        ),
+        KeySource::Entry(cursor) => (
+            vec![("left", Operand::Variant("Entry")), ("cursor", Operand::Cursor((*cursor).into()))],
+            Key::Of((*cursor).into()),
+        ),
+        KeySource::Sorted(sorter) => (
+            vec![("left", Operand::Variant("Sorted")), ("sorter", Operand::Cursor((*sorter).into()))],
+            Key::Of((*sorter).into()),
+        ),
+    }
+}
+
+fn failure_operands(failure: &Failure) -> Vec<(&'static str, Operand<'_>)> {
+    match failure {
+        Failure::Constraint { kind, detail } => {
+            let mut operands = vec![("failure", Operand::Variant("Constraint")), ("kind", Operand::Plain(kind))];
+            operands.extend(detail.as_deref().map(|detail| ("detail", Operand::Text(detail))));
+            operands
+        }
+        Failure::Raise { message } => {
+            vec![("failure", Operand::Variant("Raise")), ("message", Operand::Register(*message))]
+        }
+        Failure::Other { message } => {
+            vec![("failure", Operand::Variant("Other")), ("message", Operand::Text(message))]
+        }
+    }
+}
+
+fn action_operands(action: &TransactionAction) -> Vec<(&'static str, Operand<'_>)> {
+    let (variant, name) = match action {
+        TransactionAction::Begin => ("Begin", None),
+        TransactionAction::Commit => ("Commit", None),
+        TransactionAction::Rollback => ("Rollback", None),
+        TransactionAction::Savepoint(name) => ("Savepoint", Some(name)),
+        TransactionAction::Release(name) => ("Release", Some(name)),
+        TransactionAction::RollbackTo(name) => ("RollbackTo", Some(name)),
+    };
+    let mut operands = vec![("action", Operand::Variant(variant))];
+    operands.extend(name.map(|name| ("name", Operand::Text(name))));
+    operands
+}
