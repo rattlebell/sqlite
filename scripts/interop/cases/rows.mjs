@@ -1,23 +1,24 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+
 import { buildBatch, createModel, formatModelRows } from '../batches.mjs';
 import { expectAnswer, expectText } from '../bench.mjs';
 import { applyLayout, autoVacuumModes, encodings, MOST_RESERVED, pageSizes } from '../layouts.mjs';
+import { expectWholeFile } from '../logs.mjs';
 import { createRandom } from '../random.mjs';
 import { createSqliteStore, createTreesStore, loadSchema } from '../stores.mjs';
 import { keyedTable, lastingTrees, schemaTree, toEntriesSql } from '../trees.mjs';
 
-// Both programs give the same entries for each tree, in the same order, the rows are those of the model, and both find
-// the database sound.
-const expectSameTrees = async (params) =>
+// The entries sqlite3 gives for each tree. The rows are those of the model, and sqlite3 finds the database sound.
+const loadSqliteEntries = async (sqlite, model) =>
 {
-  const { sqlite, trees, model, layout } = params;
-  await expectAnswer(trees, 'begin read', 'ok');
-  const schema = await loadSchema(trees, layout.encoding);
+  await expectAnswer(sqlite, 'PRAGMA integrity_check;', 'ok');
+  const entriesByTree = new Map();
 
   for (const tree of [schemaTree, ...lastingTrees, ...model.extraTables])
   {
-    const root = tree === schemaTree ? 1 : schema.get(tree.name).root;
     const entries = (await sqlite.ask(toEntriesSql(tree))).replaceAll('\n', ';');
-    await expectAnswer(trees, `rows ${tree.kind} ${root}`, `ok ${entries}`.trimEnd());
+    entriesByTree.set(tree, entries);
 
     if (model.rows.has(tree.name))
     {
@@ -32,10 +33,24 @@ const expectSameTrees = async (params) =>
     }
   }
 
+  return entriesByTree;
+};
+
+// The trees give the entries that sqlite3 gave, in the same order, and find the database sound.
+const expectTreesEntries = async (trees, encoding, entriesByTree) =>
+{
+  await expectAnswer(trees, 'begin read', 'ok');
+  const schema = await loadSchema(trees, encoding);
+
+  for (const [tree, entries] of entriesByTree)
+  {
+    const root = tree === schemaTree ? 1 : schema.get(tree.name).root;
+    await expectAnswer(trees, `rows ${tree.kind} ${root}`, `ok ${entries}`.trimEnd());
+  }
+
   const roots = [1, ...Array.from(schema.values(), (entry) => entry.root)];
   await expectAnswer(trees, `check 100 ${roots.join(',')}`, 'ok');
   await expectAnswer(trees, 'end', 'ok');
-  await expectAnswer(sqlite, 'PRAGMA integrity_check;', 'ok');
 };
 
 // Applies one batch by each writer in turn, 'sqlite3' or 'trees', and compares after each round of checkedRounds.
@@ -61,9 +76,61 @@ const checkBatches = async (bench, params) =>
 
     if (checkedRounds.includes(round))
     {
-      await expectSameTrees({ sqlite: sqlite, trees: trees, model: model, layout: layout });
+      await expectTreesEntries(trees, layout.encoding, await loadSqliteEntries(sqlite, model));
     }
   }
+};
+
+const KILL_ROUND_COUNT = 5;
+
+// In WAL mode each program goes on with what a kill of the other left. The commit of a kill stays in the log, unless a
+// checkpoint of SQLite's own rule, from 1000 frames on, came before.
+const checkBatchesBetweenKills = async (bench, layout, seed) =>
+{
+  bench.steps.push(`seed ${seed}`);
+  const random = createRandom(seed);
+  const model = createModel();
+  const schemaCookies = Array.from({ length: 2 * KILL_ROUND_COUNT }, (_, round) => 1000 * (round + 1));
+
+  for (const [round, schemaCookie] of schemaCookies.entries())
+  {
+    const batch = () => buildBatch(random, model, layout, round);
+
+    if (round % 2 === 0)
+    {
+      const sqlite = bench.startSqlite();
+
+      if (round === 0)
+      {
+        await applyLayout(sqlite, layout);
+        await expectAnswer(sqlite, 'PRAGMA journal_mode = wal;', 'wal');
+      }
+      else
+      {
+        await loadSqliteEntries(sqlite, model);
+      }
+
+      await createSqliteStore(sqlite).applyBatch(batch(), schemaCookie);
+      const entriesByTree = await loadSqliteEntries(sqlite, model);
+      await sqlite.kill();
+
+      const trees = await bench.startTrees(layout);
+      await expectTreesEntries(trees, layout.encoding, entriesByTree);
+      await trees.kill();
+    }
+    else
+    {
+      const trees = await bench.startTrees(layout);
+      await createTreesStore(trees, layout.encoding).applyBatch(batch(), schemaCookie);
+      await trees.kill();
+    }
+
+    assert.ok(existsSync(bench.walPath), 'a kill leaves the log');
+  }
+
+  const sqlite = bench.startSqlite();
+  await loadSqliteEntries(sqlite, model);
+  await expectWholeFile(bench, sqlite, layout.pageSize);
 };
 
 // Every layout, where half have reserved bytes.
@@ -108,8 +175,20 @@ const createTurnsCase = (autoVacuum, seed) =>
   return { name: `rows: written in turns, ${formatLayout(layout)}`, run: (bench) => checkBatches(bench, params) };
 };
 
+const createKillsCase = (pageSize, seed) =>
+{
+  const autoVacuum = autoVacuumModes[seed % autoVacuumModes.length];
+  const layout = { pageSize: pageSize, reserved: 0, encoding: 'UTF-8', autoVacuum: autoVacuum };
+
+  return {
+    name: `rows: written in turns between kills in WAL mode, ${formatLayout(layout)}`,
+    run: (bench) => checkBatchesBetweenKills(bench, layout, seed),
+  };
+};
+
 export const rowCases = [
   ...layouts.map((layout, seed) => createSingleWriterCase(layout, seed, 'sqlite3')),
   ...layouts.map((layout, seed) => createSingleWriterCase(layout, seed, 'trees')),
   ...autoVacuumModes.map(createTurnsCase),
+  ...[65536, 4096, 512].map(createKillsCase),
 ];
