@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use rattlebell__sqlite_btree::{BtreeError, TreeFault};
+use rattlebell__sqlite_btree::{BtreeError, RowCursorId, TreeFault};
 use rattlebell__sqlite_format::{
     encode_record, KeyOrder, PageNumber, RecordError, SchemaFormat, TreeKind, Value, ValueRef,
 };
@@ -14,44 +14,89 @@ use crate::core::comparison::newest_format;
 use crate::core::conversion::{stored_form, Affinity};
 use crate::core::rowid::SeekBound;
 use crate::error::VmError;
-use crate::machine::cursor::{column_of, compare_record_or_nulls, CursorHome, OpenCursor, VersionedTrees};
+use crate::machine::cursor::{
+    column_of, compare_record_or_nulls, AnyCursor, CursorHome, KeyPosition, OpenCursor, VersionedTrees,
+};
 use crate::machine::frame::{trees_at, CursorState, Registers};
-use crate::machine::run::values::{byte_count, with_values};
+use crate::machine::run::values::with_values;
 use crate::machine::run::Run;
 use crate::machine::scratch::EphemeralTrees;
-use crate::machine::statement::Execution;
 use crate::program::declaration::{CursorSource, IndexSource, Root, TableSource};
-use crate::program::handle::{Cursor, IndexCursor, Place, Register, RegisterRange, TableCursor, TreeCursor};
+use crate::program::handle::{Cursor, IndexCursor, Register,RegisterRange, TableCursor, TreeCursor};
 use crate::program::instruction::KeySource;
 use crate::program::Routine;
 
-/// An open cursor with the database it stands in and the registers beside it.
-pub(super) struct OpenedTree<'r> {
-    pub(super) cursor: &'r mut OpenCursor,
+/// An open cursor, as its handle names it, with the database it stands in and the registers beside it.
+pub(super) struct OpenedTree<'r, Opened> {
+    pub(super) cursor: &'r mut Opened,
     pub(super) trees: &'r mut VersionedTrees,
     pub(super) registers: &'r mut Registers,
 }
 
+/// A handle of a cursor on a tree, whose type tells which kind of cursor it names.
+pub(super) trait TreeHandle: Copy + Into<TreeCursor> {
+    /// The open cursor: one on a table or on an index, or `AnyCursor` where the handle leaves the kind open.
+    type Opened;
+
+    /// The cursor in `state`, if it is open and of this kind.
+    fn opened(state: &mut CursorState) -> Option<&mut Self::Opened>;
+}
+
+impl TreeHandle for TreeCursor {
+    type Opened = AnyCursor;
+
+    fn opened(state: &mut CursorState) -> Option<&mut AnyCursor> {
+        state.any()
+    }
+}
+
+impl TreeHandle for TableCursor {
+    type Opened = OpenCursor<RowCursorId>;
+
+    fn opened(state: &mut CursorState) -> Option<&mut OpenCursor<RowCursorId>> {
+        match state {
+            CursorState::Table(cursor) => Some(cursor),
+            CursorState::Closed { .. } | CursorState::Index(_) | CursorState::Sorter(_) => None,
+        }
+    }
+}
+
+impl TreeHandle for IndexCursor {
+    type Opened = OpenCursor<KeyPosition>;
+
+    fn opened(state: &mut CursorState) -> Option<&mut OpenCursor<KeyPosition>> {
+        match state {
+            CursorState::Index(cursor) => Some(cursor),
+            CursorState::Closed { .. } | CursorState::Table(_) | CursorState::Sorter(_) => None,
+        }
+    }
+}
+
 impl Run<'_> {
     /// A cursor that moves or counts, which opens it. `OP_OpenRead`, `OP_OpenWrite`, `OP_OpenEphemeral`.
-    pub(super) fn open_tree(&mut self, cursor: impl Into<TreeCursor>) -> Result<OpenedTree<'_>, VmError> {
-        let place = cursor.into().place();
-        if let CursorState::Closed { is_on_null_row } = self.execution.frame.cursors[place.index] {
-            let mut opened = self.open_cursor(place)?;
+    pub(super) fn open_tree<Handle: TreeHandle>(
+        &mut self,
+        cursor: Handle,
+    ) -> Result<OpenedTree<'_, Handle::Opened>, VmError> {
+        let index = cursor.into().place().index;
+        if let CursorState::Closed { is_on_null_row } = self.execution.frame.cursors[index] {
+            let mut opened = self.open_cursor(index)?;
             if is_on_null_row {
                 opened.set_null_row();
             }
-            self.execution.frame.cursors[place.index] = CursorState::Tree(opened);
+            self.execution.frame.cursors[index] = opened;
         }
-        Ok(self.opened_tree(place)?.expect("the cursor was opened above"))
+        Ok(self.opened_tree(cursor)?.expect("the cursor was opened above"))
     }
 
     /// As `open_tree`, for a change. After damage it is `VmError::DamagedTransaction`.
-    pub(super) fn open_tree_to_change(&mut self, cursor: impl Into<TreeCursor>) -> Result<OpenedTree<'_>, VmError> {
-        let cursor = cursor.into();
+    pub(super) fn open_tree_to_change<Handle: TreeHandle>(
+        &mut self,
+        cursor: Handle,
+    ) -> Result<OpenedTree<'_, Handle::Opened>, VmError> {
         if let CursorSource::Table(TableSource::Stored { database, .. })
         | CursorSource::Index(IndexSource::Stored { database, .. }) =
-            &self.routine().cursors[cursor.place().index].source
+            &self.routine().cursors[cursor.into().place().index].source
         {
             self.session.database_to_change(*database)?;
         }
@@ -60,42 +105,48 @@ impl Run<'_> {
 
     /// A cursor that only reads where it stands, or `None` for one that never moved: it stands on no entry, and the
     /// register that names its root may hold none yet.
-    fn opened_tree(&mut self, place: Place) -> Result<Option<OpenedTree<'_>>, VmError> {
+    fn opened_tree<Handle: TreeHandle>(
+        &mut self,
+        cursor: Handle,
+    ) -> Result<Option<OpenedTree<'_, Handle::Opened>>, VmError> {
         let execution = &mut *self.execution;
-        let CursorState::Tree(cursor) = &mut execution.frame.cursors[place.index] else {
-            return Ok(None);
+        let state = &mut execution.frame.cursors[cursor.into().place().index];
+        let Some(home) = state.any().map(|cursor| cursor.home) else { return Ok(None) };
+        let Some(cursor) = Handle::opened(state) else {
+            unreachable!("a handle names a cursor of its kind");
         };
-        let trees = trees_at(cursor.home, self.session, &mut execution.ephemeral)?;
+        let trees = trees_at(home, self.session, &mut execution.ephemeral)?;
         Ok(Some(OpenedTree { cursor, trees, registers: &mut execution.frame.registers }))
     }
 
-    fn open_cursor(&mut self, place: Place) -> Result<OpenCursor, VmError> {
+    /// Opens the cursor `index` of the routine, which is one on a tree.
+    fn open_cursor(&mut self, index: usize) -> Result<CursorState, VmError> {
         let routine = self.routine();
-        match &routine.cursors[place.index].source {
-            CursorSource::Table(TableSource::Stored { database, root }) => {
-                let root = self.root_page(*root)?;
-                let trees = self.session.database(*database)?;
-                Ok(OpenCursor::on_table(CursorHome::Stored(*database), trees, root))
-            }
-            CursorSource::Index(source @ IndexSource::Stored { database, root, .. }) => {
-                let root = self.root_page(*root)?;
-                let order = self.key_order(routine, source);
-                let trees = self.session.database(*database)?;
-                Ok(OpenCursor::on_index(CursorHome::Stored(*database), trees, root, order))
+        let source = &routine.cursors[index].source;
+        let (home, root) = match source {
+            CursorSource::Table(TableSource::Stored { database, root })
+            | CursorSource::Index(IndexSource::Stored { database, root, .. }) => {
+                (CursorHome::Stored(*database), self.root_page(*root)?)
             }
             CursorSource::Table(TableSource::Ephemeral(table)) => {
-                let Execution { frame, ephemeral, .. } = &mut *self.execution;
-                let root = ephemeral_root(&mut frame.ephemeral_tables[table.0.index], ephemeral, TreeKind::Table)?;
-                Ok(OpenCursor::on_table(CursorHome::Ephemeral, ephemeral.versioned_trees()?, root))
+                let root = &mut self.execution.frame.ephemeral_tables[table.0.index];
+                (CursorHome::Ephemeral, ephemeral_root(root, &mut self.execution.ephemeral, TreeKind::Table)?)
             }
-            CursorSource::Index(source @ IndexSource::Ephemeral(index)) => {
-                let order = self.key_order(routine, source);
-                let Execution { frame, ephemeral, .. } = &mut *self.execution;
-                let root = ephemeral_root(&mut frame.ephemeral_indexes[index.0.index], ephemeral, TreeKind::Index)?;
-                Ok(OpenCursor::on_index(CursorHome::Ephemeral, ephemeral.versioned_trees()?, root, order))
+            CursorSource::Index(IndexSource::Ephemeral(index)) => {
+                let root = &mut self.execution.frame.ephemeral_indexes[index.0.index];
+                (CursorHome::Ephemeral, ephemeral_root(root, &mut self.execution.ephemeral, TreeKind::Index)?)
             }
             CursorSource::Sorter { .. } => unreachable!("a handle of a tree names no sorter"),
-        }
+        };
+        let order = match source {
+            CursorSource::Index(source) => Some(self.key_order(routine, source)),
+            CursorSource::Table(_) | CursorSource::Sorter { .. } => None,
+        };
+        let trees = trees_at(home, self.session, &mut self.execution.ephemeral)?;
+        Ok(match order {
+            Some(order) => CursorState::Index(OpenCursor::on_index(home, trees, root, order)),
+            None => CursorState::Table(OpenCursor::on_table(home, trees, root)),
+        })
     }
 
     /// The page of a root. A register that holds none is damage, as in `OP_OpenRead` of `vdbe.c`.
@@ -153,7 +204,7 @@ impl Run<'_> {
                 Some(record) => column_of(record, column, missing)?,
                 None => Value::Null,
             },
-            Cursor::Tree(cursor) => match self.opened_tree(cursor.place())? {
+            Cursor::Tree(cursor) => match self.opened_tree(cursor)? {
                 Some(tree) => tree.cursor.column(tree.trees, column, missing)?,
                 None => Value::Null,
             },
@@ -163,7 +214,7 @@ impl Run<'_> {
 
     /// `OP_Rowid`.
     pub(super) fn read_rowid(&mut self, cursor: TableCursor, into: Register) -> Result<(), VmError> {
-        let rowid = match self.opened_tree(cursor.0)? {
+        let rowid = match self.opened_tree(cursor)? {
             Some(tree) => tree.cursor.rowid(tree.trees)?,
             None => None,
         };
@@ -176,7 +227,7 @@ impl Run<'_> {
         let length_limit = self.context.settings.length_limit;
         let record = match cursor {
             Cursor::Sorter(sorter) => self.open_sorter(sorter).sorter.record().map(<[u8]>::to_vec),
-            Cursor::Tree(cursor) => match self.opened_tree(cursor.place())? {
+            Cursor::Tree(cursor) => match self.opened_tree(cursor)? {
                 Some(tree) => tree.cursor.record(tree.trees, length_limit)?,
                 None => None,
             },
@@ -194,12 +245,12 @@ impl Run<'_> {
                 let left = with_values(registers.range(*values), |left| encode_record(left, newest_format()));
                 with_values(registers.range(right), |right| compare_record_or_nulls(order, Some(&left), right))
             }
-            KeySource::Entry(IndexCursor(place)) => {
+            KeySource::Entry(cursor) => {
                 let routine = self.routine();
-                if let Some(OpenedTree { cursor, trees, registers }) = self.opened_tree(*place)? {
+                if let Some(OpenedTree { cursor, trees, registers }) = self.opened_tree(*cursor)? {
                     return with_values(registers.range(right), |right| cursor.compare(trees, right));
                 }
-                let CursorSource::Index(source) = &routine.cursors[place.index].source else {
+                let CursorSource::Index(source) = &routine.cursors[cursor.0.index].source else {
                     unreachable!("a handle of an index names one");
                 };
                 let order = self.key_order(routine, source);
@@ -208,10 +259,8 @@ impl Run<'_> {
             }
             KeySource::Sorted(sorter) => {
                 let opened = self.open_sorter(*sorter);
-                let record = opened.sorter.record();
-                with_values(opened.registers.range(right), |right| {
-                    compare_record_or_nulls(opened.order, record, right)
-                })
+                let (order, record) = (opened.sorter.order(), opened.sorter.record());
+                with_values(opened.registers.range(right), |right| compare_record_or_nulls(order, record, right))
             }
         }
     }
@@ -226,13 +275,8 @@ impl Run<'_> {
         let format = self.record_format()?;
         let (encoding, length_limit) = (self.context.program.encoding, self.context.settings.length_limit);
         let values = self.registers().range(values);
-        // Before a record of many long values takes the memory for all of them.
-        let byte_counts = values.iter().map(|value| byte_count(value.value.as_value_ref()));
-        if byte_counts.fold(0, usize::saturating_add) > length_limit {
-            return Err(VmError::TooLong);
-        }
         let record = match affinities {
-            None => with_values(values, |values| encode_record(values, format)),
+            None => with_values(values, |values| record_of(values, format, length_limit))?,
             Some(affinities) => {
                 let stored: Vec<_> = values
                     .iter()
@@ -240,12 +284,9 @@ impl Run<'_> {
                     .map(|(value, affinity)| stored_form(value.value.as_value_ref(), *affinity, encoding))
                     .collect();
                 let lent: Vec<ValueRef<'_>> = stored.iter().map(lent).collect();
-                encode_record(&lent, format)
+                record_of(&lent, format, length_limit)?
             }
         };
-        if record.len() > length_limit {
-            return Err(VmError::TooLong);
-        }
         self.registers().set(into, Value::Blob(record));
         Ok(())
     }
@@ -276,6 +317,25 @@ fn ephemeral_root(
     match *root {
         Some(root) => Ok(root),
         None => Ok(*root.insert(ephemeral.take(kind)?)),
+    }
+}
+
+/// The record of `values` as they are stored, `VmError::TooLong` above the limit.
+fn record_of(values: &[ValueRef<'_>], format: SchemaFormat, length_limit: usize) -> Result<Vec<u8>, VmError> {
+    // Before a record of many long values takes the memory for all of them.
+    let byte_counts = values.iter().map(|value| byte_count(*value));
+    if byte_counts.fold(0, usize::saturating_add) > length_limit {
+        return Err(VmError::TooLong);
+    }
+    let record = encode_record(values, format);
+    if record.len() > length_limit { Err(VmError::TooLong) } else { Ok(record) }
+}
+
+/// How many bytes the text or the blob of `value` takes.
+fn byte_count(value: ValueRef<'_>) -> usize {
+    match value {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.len(),
+        ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) => 0,
     }
 }
 

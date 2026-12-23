@@ -8,6 +8,7 @@ mod scratch;
 mod session;
 mod statement;
 
+use std::collections::BTreeMap;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::mem;
 use std::num::NonZeroU32;
@@ -21,7 +22,7 @@ use crate::core::database::DatabaseId;
 use crate::error::{StatementFailure, VmError};
 use crate::function::{Counters, SubtypedValue};
 use crate::machine::frame::admit;
-use crate::machine::run::{run, RunContext};
+use crate::machine::run::{run_to_next_row, RunContext};
 use crate::machine::session::Session;
 use crate::machine::statement::{Execution, Statement, StatementState};
 use crate::program::Program;
@@ -104,8 +105,7 @@ pub struct Machine {
     vfs: SharedVfs,
     session: Session,
     settings: MachineSettings,
-    /// In ascending order of their ids.
-    statements: Vec<Statement>,
+    statements: BTreeMap<StatementId, Statement>,
     last_statement: u64,
     progress: Option<ProgressHook>,
 }
@@ -115,7 +115,7 @@ impl Machine {
     /// temporary database, of ephemeral trees, and of sorters.
     pub fn new(vfs: SharedVfs, main: Btree, settings: MachineSettings) -> Machine {
         let session = Session::new(vfs.clone(), main);
-        Machine { vfs, session, settings, statements: Vec::new(), last_statement: 0, progress: None }
+        Machine { vfs, session, settings, statements: BTreeMap::new(), last_statement: 0, progress: None }
     }
 
     /// Adds a database and gives its id, which no other gets after it. `ATTACH`.
@@ -134,7 +134,7 @@ impl Machine {
         self.last_statement += 1;
         let id = StatementId(self.last_statement);
         let bindings = vec![Value::Null; program.parameter_count];
-        self.statements.push(Statement { id, program, bindings, state: StatementState::Ready, message: None });
+        self.statements.insert(id, Statement { program, bindings, state: StatementState::Ready, message: None });
         id
     }
 
@@ -162,17 +162,15 @@ impl Machine {
     /// runs. An error undoes what the conflict clause says, and more after a fault of the file system or an interrupt:
     /// `is_in_transaction` answers whether a transaction outlived it.
     pub fn step(&mut self, statement: StatementId) -> Result<Step, VmError> {
-        let position = self.position_of(statement)?;
-        let stepping = &mut self.statements[position];
+        let stepping = self.statements.get_mut(&statement).ok_or(VmError::NoStatement)?;
         stepping.message = None;
         let mut execution = match mem::replace(&mut stepping.state, StatementState::Finished) {
             StatementState::Running(execution) => execution,
             StatementState::Aborted => return Err(stepping.fail(VmError::AbortedByRollback.into())),
             StatementState::Ready | StatementState::Finished => {
-                let begun = self.session.begin(statement, &stepping.program);
-                if let Some(failure) = begun.failure {
+                if let Err(failure) = self.session.begin(statement, &stepping.program) {
                     let error = stepping.fail(failure);
-                    self.abort(&begun.aborted);
+                    self.end_aborted();
                     return Err(error);
                 }
                 Execution::new(&stepping.program, self.vfs.clone())
@@ -188,36 +186,33 @@ impl Machine {
             vfs: &self.vfs,
             settings: &self.settings,
         };
-        let mut aborted = Vec::new();
-        let answer = run(&context, &mut execution, &mut self.session, self.progress.as_mut(), &mut aborted);
-        self.abort(&aborted);
+        let answer = run_to_next_row(&context, &mut execution, &mut self.session, self.progress.as_mut());
+        self.end_aborted();
         let failure = match answer {
             Ok(Step::Row) => {
-                self.statements[position].state = StatementState::Running(execution);
+                self.statement_mut(statement)?.state = StatementState::Running(execution);
                 return Ok(Step::Row);
             }
             Ok(Step::Done) => None,
             Err(failure) => Some(failure),
         };
-        self.end(position, execution, failure)?;
+        self.end(statement, execution, failure)?;
         Ok(Step::Done)
     }
 
     /// The row of the last step, or `None` if it gave none.
     pub fn row(&self, statement: StatementId) -> Option<Row<'_>> {
-        let position = self.position_of(statement).ok()?;
-        let StatementState::Running(execution) = &self.statements[position].state else { return None };
+        let StatementState::Running(execution) = &self.statements.get(&statement)?.state else { return None };
         execution.row.map(|row| Row { values: execution.frame.registers.range(row) })
     }
 
     /// Ends a run early, with its changes so far kept as at its end, so it can fail as a commit does. The statement
     /// takes values again, and those it has stay.
     pub fn reset(&mut self, statement: StatementId) -> Result<(), VmError> {
-        let position = self.position_of(statement)?;
-        let resetting = &mut self.statements[position];
+        let resetting = self.statement_mut(statement)?;
         resetting.message = None;
         match mem::replace(&mut resetting.state, StatementState::Ready) {
-            StatementState::Running(execution) => self.end(position, execution, None),
+            StatementState::Running(execution) => self.end(statement, execution, None),
             StatementState::Ready | StatementState::Finished | StatementState::Aborted => Ok(()),
         }
     }
@@ -225,15 +220,14 @@ impl Machine {
     /// Resets the statement and forgets it, also where the reset fails.
     pub fn finalize(&mut self, statement: StatementId) -> Result<(), VmError> {
         let answer = self.reset(statement);
-        self.statements.retain(|other| other.id != statement);
+        self.statements.remove(&statement);
         answer
     }
 
     /// The text of the last failure of the statement for the person who wrote it, which may name what the schema or the
     /// values hold. It stays until the next step or `reset`.
     pub fn message(&self, statement: StatementId) -> Option<&str> {
-        let position = self.position_of(statement).ok()?;
-        self.statements[position].message.as_deref()
+        self.statements.get(&statement)?.message.as_deref()
     }
 
     /// Asks `is_interrupted` each time that many instructions ran, also over several steps. Where it says yes, the
@@ -251,8 +245,8 @@ impl Machine {
         self.progress = None;
     }
 
-    /// Has immediate foreign keys wait for the end of the transaction, which also ends this. `PRAGMA
-    /// defer_foreign_keys`.
+    /// Has immediate foreign keys wait for the end of the transaction, which also ends this. `false` ends it before and
+    /// forgets every violation that waits, those of deferred keys too. `PRAGMA defer_foreign_keys`.
     pub fn set_defer_foreign_keys(&mut self, is_deferring: bool) {
         self.session.set_deferring(is_deferring);
     }
@@ -267,14 +261,13 @@ impl Machine {
         !self.session.is_autocommit()
     }
 
-    fn position_of(&self, statement: StatementId) -> Result<usize, VmError> {
-        self.statements.binary_search_by_key(&statement, |other| other.id).map_err(|_| VmError::NoStatement)
+    fn statement_mut(&mut self, statement: StatementId) -> Result<&mut Statement, VmError> {
+        self.statements.get_mut(&statement).ok_or(VmError::NoStatement)
     }
 
     /// The values of the parameters of a statement that is reset.
     fn bindings_to_change(&mut self, statement: StatementId) -> Result<&mut Vec<Value>, VmError> {
-        let position = self.position_of(statement)?;
-        let statement = &mut self.statements[position];
+        let statement = self.statement_mut(statement)?;
         match statement.state {
             StatementState::Ready => Ok(&mut statement.bindings),
             StatementState::Running(_) | StatementState::Finished | StatementState::Aborted => Err(VmError::NotReset),
@@ -284,25 +277,26 @@ impl Machine {
     /// Ends the run of a statement, with the failure that stopped it if there is one. Its commit can fail too.
     fn end(
         &mut self,
-        position: usize,
+        statement: StatementId,
         execution: Execution,
         failure: Option<StatementFailure>,
     ) -> Result<(), VmError> {
         let changes = execution.leave(&mut self.session);
-        let ending = &self.statements[position];
-        let settled = self.session.end(ending.id, failure, ending.program.counts_changes.then_some(changes));
-        self.abort(&settled.aborted);
-        match settled.failure {
-            Some(failure) => Err(self.statements[position].fail(failure)),
+        let ending = self.statements.get_mut(&statement).ok_or(VmError::NoStatement)?;
+        let changes = ending.program.counts_changes.then_some(changes);
+        let answer = match self.session.end(statement, failure, changes) {
+            Some(failure) => Err(ending.fail(failure)),
             None => Ok(()),
-        }
+        };
+        self.end_aborted();
+        answer
     }
 
-    /// Ends the runs of statements that lost their place by a rollback of another one. The session has forgotten them.
-    fn abort(&mut self, statements: &[StatementId]) {
-        for statement in statements {
-            let Ok(position) = self.position_of(*statement) else { continue };
-            let state = mem::replace(&mut self.statements[position].state, StatementState::Aborted);
+    /// Ends the runs of the statements that lost their place by a rollback of another one.
+    fn end_aborted(&mut self) {
+        for statement in self.session.take_aborted() {
+            let Some(aborted) = self.statements.get_mut(&statement) else { continue };
+            let state = mem::replace(&mut aborted.state, StatementState::Aborted);
             if let StatementState::Running(mut execution) = state {
                 execution.close_stored_cursors(&mut self.session);
             }

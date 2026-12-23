@@ -1,7 +1,10 @@
 #![dialect(Rust)]
 
+use std::collections::BTreeMap;
+use std::mem;
+
 use rattlebell__sqlite_btree::{Btree, BtreeError};
-use rattlebell__sqlite_format::TextEncoding;
+use rattlebell__sqlite_format::{DatabaseHeader, TextEncoding};
 use rattlebell__sqlite_pager::{JournalMode, PagerError, TransactionState};
 use rattlebell__sqlite_vfs::SharedVfs;
 
@@ -9,8 +12,9 @@ use crate::core::database::DatabaseId;
 use crate::core::failure::{ConflictClause, ConstraintKind, FailureKind};
 use crate::core::savepoint_names::SavepointNames;
 use crate::core::transaction::{
-    decide_commit, end_statement, may_write, stays_open_after_failed_commit, CommitDecision, CommitRequest,
-    DeferredViolations, Ending, Refusal, StatementAccess, TransactionFate,
+    access_of, decide_commit, end_failed_begin, end_statement, may_write, shown_changes,
+    stays_open_after_failed_commit, CommitDecision, CommitRequest, DeferredViolations, Ending, FailedBegin,
+    FailedBeginFate, Refusal, StatementAccess, TransactionFate,
 };
 use crate::error::{StatementFailure, VmError};
 use crate::function::Counters;
@@ -31,7 +35,6 @@ enum Health {
 
 /// What the session knows of a statement between `begin` and `end`.
 struct RunningStatement {
-    statement: StatementId,
     databases: Vec<DatabaseUse>,
     /// Its savepoint stands above those of SQL, in every database that writes.
     access: StatementAccess,
@@ -57,13 +60,6 @@ impl RunningStatement {
     }
 }
 
-/// What became of a transaction: the failure, if there is one, and the other statements that lost their place in a
-/// database by a rollback. The session has forgotten those already; their next step has to say so.
-pub(crate) struct Settled {
-    pub(crate) failure: Option<StatementFailure>,
-    pub(crate) aborted: Vec<StatementId>,
-}
-
 /// The databases of a connection and what outlives a statement: the transaction with its savepoints, the violations of
 /// foreign keys, and the counters. `core::transaction` decides, and this does it.
 ///
@@ -72,15 +68,22 @@ pub(crate) struct Settled {
 /// late where the database began to write after them, and at most one more, that of the statement that steps.
 pub(crate) struct Session {
     vfs: SharedVfs,
-    /// By the numbers of their ids. The temporary one is `None` before its first use, an attached one after `detach`.
-    databases: Vec<Option<VersionedTrees>>,
+    /// The temporary one is there from its first use on, an attached one until `detach`.
+    databases: BTreeMap<DatabaseId, VersionedTrees>,
+    /// The database attached last, also after its `detach`, or the temporary one before the first.
+    last_database: DatabaseId,
+    /// What the temporary database was opened with, which its trees do not tell while they are empty.
+    temporary_encoding: Option<TextEncoding>,
     is_autocommit: bool,
     health: Health,
     savepoints: SavepointNames,
     violations: DeferredViolations,
     /// `PRAGMA defer_foreign_keys`, which ends with the transaction.
     is_deferring: bool,
-    running: Vec<RunningStatement>,
+    running: BTreeMap<StatementId, RunningStatement>,
+    /// The statements that lost their place in a database by a rollback of another one, until `take_aborted`. They are
+    /// no longer in `running`.
+    aborted: Vec<StatementId>,
     pub(crate) counters: Counters,
 }
 
@@ -88,22 +91,25 @@ impl Session {
     pub(crate) fn new(vfs: SharedVfs, main: Btree) -> Session {
         Session {
             vfs,
-            databases: vec![Some(VersionedTrees::new(main)), None],
+            databases: BTreeMap::from([(DatabaseId::MAIN, VersionedTrees::new(main))]),
+            last_database: DatabaseId::TEMPORARY,
+            temporary_encoding: None,
             is_autocommit: true,
             health: Health::Sound,
             savepoints: SavepointNames::default(),
             violations: DeferredViolations::default(),
             is_deferring: false,
-            running: Vec::new(),
+            running: BTreeMap::new(),
+            aborted: Vec::new(),
             counters: Counters::default(),
         }
     }
 
     pub(crate) fn attach(&mut self, trees: Btree) -> Result<DatabaseId, VmError> {
-        let slot = self.databases.len();
-        u32::try_from(slot).map_err(|_| VmError::UnknownDatabase)?;
-        self.databases.push(Some(VersionedTrees::new(trees)));
-        Ok(database_at(slot))
+        let database = self.last_database.next().ok_or(VmError::UnknownDatabase)?;
+        self.last_database = database;
+        self.databases.insert(database, VersionedTrees::new(trees));
+        Ok(database)
     }
 
     pub(crate) fn detach(&mut self, database: DatabaseId) -> Result<Btree, VmError> {
@@ -111,64 +117,83 @@ impl Session {
         if !is_attached || !self.is_autocommit || !self.running.is_empty() {
             return Err(VmError::DatabaseInUse);
         }
-        let slot = self.databases.get_mut(slot_of(database));
-        slot.and_then(Option::take).map(VersionedTrees::into_trees).ok_or(VmError::UnknownDatabase)
+        self.databases.remove(&database).map(VersionedTrees::into_trees).ok_or(VmError::UnknownDatabase)
     }
 
     pub(crate) fn is_autocommit(&self) -> bool {
         self.is_autocommit
     }
 
+    /// Its end also forgets the violations that wait, those of deferred keys too, as `PragTyp_FLAG` in `pragma.c`.
     pub(crate) fn set_deferring(&mut self, is_deferring: bool) {
         self.is_deferring = is_deferring;
+        if !is_deferring {
+            self.violations = DeferredViolations::default();
+        }
+    }
+
+    /// The statements that lost their place since the last call. Their next step has to say so.
+    pub(crate) fn take_aborted(&mut self) -> Vec<StatementId> {
+        mem::take(&mut self.aborted)
     }
 
     /// Begins every database `program` names, holds its schema cookie and its encoding against the program, and opens
     /// the savepoint of the statement where a rollback of the whole transaction would undo more than it. A failure
-    /// leaves nothing open that was not before, but for the locks of a transaction begun by hand, and one of the file
-    /// system rolls back the transaction, as in the middle of a statement. `OP_Transaction`.
-    pub(crate) fn begin(&mut self, statement: StatementId, program: &Program) -> Settled {
+    /// leaves nothing open that was not before, but for the locks of a transaction begun by hand. `OP_Transaction`.
+    pub(crate) fn begin(&mut self, statement: StatementId, program: &Program) -> Result<(), StatementFailure> {
         let mut databases = program.databases.clone();
-        databases.sort_by_key(|used| used.database.number());
-        let access = if !program.is_writing() {
-            StatementAccess::Reads
-        } else if self.is_autocommit && self.running.is_empty() {
-            StatementAccess::Writes
-        } else {
-            StatementAccess::WritesUnderSavepoint
-        };
+        databases.sort_by_key(|used| used.database);
+        let access = access_of(program.is_writing(), self.is_autocommit, !self.running.is_empty());
 
         let mut raised = Vec::new();
         let begun = self.begin_databases(&databases, program.encoding, &mut raised).and_then(|()| match access {
             StatementAccess::Reads | StatementAccess::Writes => Ok(()),
             StatementAccess::WritesUnderSavepoint => self.open_savepoints(),
         });
-        let mut aborted = Vec::new();
         if let Err(error) = begun {
             let failure = StatementFailure::from(error);
-            if failure.kind() == FailureKind::FileSystem || self.is_rollback_due() {
+            self.end_failed_begin(statement, failure.kind(), access, &raised);
+            // A statement that has to be built anew leaves the count, for which `OP_Transaction` clears `changeCntOn`
+            // on `SQLITE_SCHEMA`.
+            if program.counts_changes && error != VmError::SchemaChanged {
+                self.publish_changes(0);
+            }
+            return Err(failure);
+        }
+        let running =
+            RunningStatement { databases, access, immediate_violations: 0, violations_before: self.violations };
+        self.running.insert(statement, running);
+        Ok(())
+    }
+
+    /// Does what the failure of a statement that could not begin asks for. `raised` began to write for it.
+    fn end_failed_begin(
+        &mut self,
+        own: StatementId,
+        failure: FailureKind,
+        access: StatementAccess,
+        raised: &[RaisedDatabase],
+    ) {
+        let fate = end_failed_begin(FailedBegin {
+            failure,
+            access,
+            is_autocommit: self.is_autocommit,
+            is_writer_beside: self.is_writer_running(),
+            is_rollback_due: self.is_rollback_due(),
+        });
+        match fate {
+            FailedBeginFate::RollsBack => {
                 // The failure that led here counts, not one of the rollback, which the next begin finishes.
-                let _ = self.roll_back(statement, &mut aborted);
-                self.end_unused();
-            } else {
-                self.lower(&raised);
-                if !self.is_autocommit && failure.kind() == FailureKind::Damage {
+                let _ = self.roll_back(own);
+            }
+            FailedBeginFate::GoesOn { is_damaged } => {
+                self.lower(raised);
+                if is_damaged {
                     self.health = Health::Damaged;
                 }
             }
-            if program.counts_changes {
-                self.publish_changes(0);
-            }
-            return Settled { failure: Some(failure), aborted };
         }
-        self.running.push(RunningStatement {
-            statement,
-            databases,
-            access,
-            immediate_violations: 0,
-            violations_before: self.violations,
-        });
-        Settled { failure: None, aborted }
+        self.end_unused();
     }
 
     /// Whether a database that writes takes nothing but a rollback, since its files failed.
@@ -179,8 +204,7 @@ impl Session {
 
     /// A database that a running statement names.
     pub(crate) fn database(&mut self, database: DatabaseId) -> Result<&mut VersionedTrees, VmError> {
-        let slot = self.databases.get_mut(slot_of(database));
-        slot.and_then(Option::as_mut).ok_or(VmError::UnknownDatabase)
+        self.databases.get_mut(&database).ok_or(VmError::UnknownDatabase)
     }
 
     /// A database that a running statement writes, for a change. After damage it is `VmError::DamagedTransaction`.
@@ -192,25 +216,26 @@ impl Session {
     /// Gives up the savepoint of the statement before it hands out a row, so that those of two statements never cross.
     /// `OP_ResultRow`.
     pub(crate) fn release_savepoint(&mut self, statement: StatementId) -> Result<(), VmError> {
-        let Some(index) = self.position_of(statement) else { return Ok(()) };
-        if self.running[index].access == StatementAccess::WritesUnderSavepoint {
+        let access = self.running.get(&statement).map(|running| running.access);
+        if access == Some(StatementAccess::WritesUnderSavepoint) {
             self.release_savepoints(self.savepoints.count())?;
-            self.running[index].lose_savepoint();
+            if let Some(running) = self.running.get_mut(&statement) {
+                running.lose_savepoint();
+            }
         }
         Ok(())
     }
 
     /// Ends a statement whose cursors are closed: with `failure`, or without one after its last instruction and after a
-    /// reset. `changes` is what it counted, `None` where its program counts none for `changes()`.
+    /// reset. `changes` is what it counted, `None` where its program counts none for `changes()`. The answer is the
+    /// failure it ends with.
     pub(crate) fn end(
         &mut self,
         statement: StatementId,
         failure: Option<StatementFailure>,
         changes: Option<i64>,
-    ) -> Settled {
-        let mut aborted = Vec::new();
-        let Some(index) = self.position_of(statement) else { return Settled { failure, aborted } };
-        let ended = self.running.remove(index);
+    ) -> Option<StatementFailure> {
+        let Some(ended) = self.running.remove(&statement) else { return failure };
         let outcome = end_statement(Ending {
             failure: failure.as_ref().map(StatementFailure::kind),
             access: ended.access,
@@ -239,51 +264,54 @@ impl Session {
                     self.health = Health::Damaged;
                 }
             }
-            TransactionFate::Commits { .. } => {
-                if let Err(error) = self.commit_or_roll_back(statement, &mut aborted) {
-                    failure = Some(error.into());
+            TransactionFate::Commits { is_statement_undone } => {
+                if let Err(commit_failure) = self.commit_or_roll_back(statement) {
+                    // A statement that was undone failed for its own reason, which another try would meet again.
+                    if !is_statement_undone {
+                        failure = Some(commit_failure);
+                    }
                 }
             }
             // The failure that led here counts, not one of the rollback, which the next begin finishes.
             TransactionFate::RollsBack => {
-                let _ = self.roll_back(statement, &mut aborted);
+                let _ = self.roll_back(statement);
             }
         }
         self.end_unused();
 
         if let Some(changes) = changes {
-            // A failure that undoes nothing, for want of a savepoint, makes the count 0 too, as in SQLite.
-            let has_failed = failure.as_ref().is_some_and(|failure| failure.clause != ConflictClause::Fail);
-            let is_kept = !has_failed && fate != TransactionFate::RollsBack;
-            self.publish_changes(if is_kept { changes } else { 0 });
+            let clause = failure.as_ref().map(|failure| failure.clause);
+            self.publish_changes(shown_changes(changes, clause, fate));
         }
-        Settled { failure, aborted }
+        failure
     }
 
     /// Does what `action` says for `statement`, which runs. Where that undoes changes, its cursors are closed before.
     /// `OP_AutoCommit`, `OP_Savepoint`.
-    pub(crate) fn transact(&mut self, statement: StatementId, action: &TransactionAction) -> Settled {
-        let mut aborted = Vec::new();
-        let answer = match action {
+    pub(crate) fn transact(
+        &mut self,
+        statement: StatementId,
+        action: &TransactionAction,
+    ) -> Result<(), StatementFailure> {
+        match action {
             TransactionAction::Begin => self.begin_by_hand(),
             TransactionAction::Commit => {
-                self.commit_by_hand(statement, "cannot commit transaction - SQL statements in progress", &mut aborted)
+                self.commit_by_hand(statement, "cannot commit transaction - SQL statements in progress")
             }
-            TransactionAction::Rollback => self.roll_back_by_hand(statement, &mut aborted),
+            TransactionAction::Rollback => self.roll_back_by_hand(statement),
             TransactionAction::Savepoint(name) => self.open_named(name),
-            TransactionAction::Release(name) => self.release_named(statement, name, &mut aborted),
-            TransactionAction::RollbackTo(name) => self.roll_back_to_named(statement, name, &mut aborted),
-        };
-        Settled { failure: answer.err(), aborted }
+            TransactionAction::Release(name) => self.release_named(statement, name),
+            TransactionAction::RollbackTo(name) => self.roll_back_to_named(statement, name),
+        }
     }
 
     /// `VmError::Locked` while another statement of the kind runs.
     pub(crate) fn require_no_other(&self, statement: StatementId, others: OtherStatements) -> Result<(), VmError> {
-        let is_in_the_way = self.running.iter().any(|other| {
-            other.statement != statement
+        let is_in_the_way = self.running.iter().any(|(other, running)| {
+            *other != statement
                 && match others {
                     OtherStatements::Any => true,
-                    OtherStatements::Writing => other.is_writing(),
+                    OtherStatements::Writing => running.is_writing(),
                 }
         });
         if is_in_the_way { Err(VmError::Locked) } else { Ok(()) }
@@ -296,20 +324,19 @@ impl Session {
             ViolationTiming::Deferred => &mut self.violations.deferred,
             ViolationTiming::Immediate if self.is_deferring => &mut self.violations.postponed,
             ViolationTiming::Immediate => {
-                let Some(index) = self.position_of(statement) else { return };
-                &mut self.running[index].immediate_violations
+                let Some(running) = self.running.get_mut(&statement) else { return };
+                &mut running.immediate_violations
             }
         };
         *counter = counter.saturating_add(amount);
     }
 
-    /// Whether no key of `timing` is violated. `OP_FkIfZero`.
+    /// Whether no key of `timing` is violated.
     pub(crate) fn has_no_violations(&self, statement: StatementId, timing: ViolationTiming) -> bool {
-        let own = match timing {
+        self.violations.is_none_beside(match timing {
             ViolationTiming::Immediate => self.immediate_violations(statement),
             ViolationTiming::Deferred => self.violations.deferred,
-        };
-        own == 0 && self.violations.postponed == 0
+        })
     }
 
     /// Fails if the statement left an immediate key violated. `OP_FkCheck`.
@@ -326,12 +353,8 @@ impl Session {
         self.counters.total_changes = self.counters.total_changes.wrapping_add(changes);
     }
 
-    fn position_of(&self, statement: StatementId) -> Option<usize> {
-        self.running.iter().position(|running| running.statement == statement)
-    }
-
     fn immediate_violations(&self, statement: StatementId) -> i64 {
-        self.position_of(statement).map_or(0, |index| self.running[index].immediate_violations)
+        self.running.get(&statement).map_or(0, |running| running.immediate_violations)
     }
 
     fn is_damaged(&self) -> bool {
@@ -344,10 +367,9 @@ impl Session {
 
     /// The databases that write.
     fn writing(&mut self) -> impl Iterator<Item = (DatabaseId, &mut VersionedTrees)> + '_ {
-        self.databases.iter_mut().enumerate().filter_map(|(slot, trees)| {
-            let trees = trees.as_mut()?;
+        self.databases.iter_mut().filter_map(|(database, trees)| {
             let is_writing = trees.trees().pager().transaction() == TransactionState::Write;
-            is_writing.then_some((database_at(slot), trees))
+            is_writing.then_some((*database, trees))
         })
     }
 
@@ -374,17 +396,15 @@ impl Session {
         Ok(())
     }
 
-    /// Begins a database and holds it against the program. An empty one has the schema cookie 0 and no encoding.
+    /// Begins a database and holds it against the program. An empty one has no encoding.
     fn begin_database(
         &mut self,
         used: &DatabaseUse,
         encoding: TextEncoding,
         raised: &mut Vec<RaisedDatabase>,
     ) -> Result<(), VmError> {
-        let slot = slot_of(used.database);
-        if used.database == DatabaseId::TEMPORARY && self.databases[slot].is_none() {
-            let trees = open_scratch(&self.vfs, encoding, JournalMode::Memory)?;
-            self.databases[slot] = Some(VersionedTrees::new(trees));
+        if used.database == DatabaseId::TEMPORARY {
+            self.open_temporary(encoding)?;
         }
         let savepoint_count = self.savepoints.count();
         let trees = self.database(used.database)?.trees();
@@ -402,8 +422,7 @@ impl Session {
         }
 
         let header = trees.header()?;
-        let schema_cookie = header.as_ref().map_or(0, |header| header.fields.caller.schema_cookie);
-        if used.schema_cookie.is_some_and(|expected| expected != schema_cookie) {
+        if used.schema_cookie.is_some_and(|expected| expected != schema_cookie_of(header.as_ref())) {
             return Err(VmError::SchemaChanged);
         }
         if header.is_some_and(|header| header.encoding != encoding) {
@@ -412,7 +431,29 @@ impl Session {
         Ok(())
     }
 
-    /// Has the databases that a failed `begin` made write only read again, and ends them where nobody reads.
+    /// Opens the temporary database for a program of `encoding` with its first use. While it is empty and nobody uses
+    /// it, one of another encoding opens it anew, so that who only read it does not settle the encoding.
+    fn open_temporary(&mut self, encoding: TextEncoding) -> Result<(), VmError> {
+        if let Some(trees) = self.databases.get_mut(&DatabaseId::TEMPORARY) {
+            let trees = trees.trees();
+            let is_used = trees.pager().transaction() == TransactionState::Write
+                || self.running.values().any(|running| running.uses(DatabaseId::TEMPORARY));
+            if self.temporary_encoding == Some(encoding) || is_used {
+                return Ok(());
+            }
+            // Without a transaction the pager does not tell its pages.
+            trees.begin_read()?;
+            if trees.pager().page_count() > 0 {
+                return Ok(());
+            }
+        }
+        let trees = open_scratch(&self.vfs, encoding, JournalMode::Memory)?;
+        self.databases.insert(DatabaseId::TEMPORARY, VersionedTrees::new(trees));
+        self.temporary_encoding = Some(encoding);
+        Ok(())
+    }
+
+    /// Has the databases that a failed `begin` made write only read again.
     fn lower(&mut self, raised: &[RaisedDatabase]) {
         for RaisedDatabase { database, was_empty } in raised {
             let Ok(trees) = self.database(*database) else { continue };
@@ -423,7 +464,6 @@ impl Session {
                 let _ = trees.trees_to_change().rollback();
             }
         }
-        self.end_unused();
     }
 
     /// Ends the transactions of the databases that no running statement names, unless one begun by hand holds them.
@@ -431,11 +471,10 @@ impl Session {
         if !self.is_autocommit {
             return;
         }
-        for (slot, trees) in self.databases.iter_mut().enumerate() {
-            let Some(trees) = trees else { continue };
+        for (database, trees) in &mut self.databases {
             // One that still writes holds the changes of a statement that ended while another one writes elsewhere.
             let is_reading = trees.trees().pager().transaction() == TransactionState::Read;
-            if is_reading && !self.running.iter().any(|running| running.uses(database_at(slot))) {
+            if is_reading && !self.running.values().any(|running| running.uses(*database)) {
                 // Nothing is left to undo, and a lock that stays goes with the next begin or with the file.
                 let _ = trees.trees().end_read();
             }
@@ -480,28 +519,38 @@ impl Session {
         self.release_savepoints(place)
     }
 
-    /// Commits every database that writes, which ends the transaction. The durable one comes first: while another
-    /// program is in its way, the temporary one has to stay open too. `vdbeCommit`.
-    fn commit(&mut self) -> Result<(), VmError> {
-        for is_temporary in [false, true] {
-            for (database, trees) in self.writing() {
-                if (database == DatabaseId::TEMPORARY) == is_temporary {
-                    trees.trees().commit()?;
+    /// Commits every database that writes, which ends the transaction. The durable one comes first, because it can
+    /// fail where the transaction has to stay open as a whole: while another program is in its way. So the temporary
+    /// one can fail behind a commit that nothing takes back, which is `VmError::TemporaryLost`. A commit in two phases
+    /// in `sqlite_pager`, as `vdbeCommit` in `vdbeaux.c` makes, would lift this.
+    fn commit(&mut self) -> Result<(), StatementFailure> {
+        let mut has_committed = false;
+        for (_, trees) in self.writing().filter(|(database, _)| *database != DatabaseId::TEMPORARY) {
+            trees.trees().commit()?;
+            has_committed = true;
+        }
+        // What is left to write is the temporary one.
+        for (_, trees) in self.writing() {
+            if let Err(error) = trees.trees().commit() {
+                if has_committed {
+                    // The changes of the durable one stay, as after this clause.
+                    return Err(StatementFailure { clause: ConflictClause::Fail, ..VmError::TemporaryLost.into() });
                 }
+                return Err(error.into());
             }
         }
         self.forget_transaction();
         Ok(())
     }
 
-    fn commit_or_roll_back(&mut self, own: StatementId, aborted: &mut Vec<StatementId>) -> Result<(), VmError> {
+    fn commit_or_roll_back(&mut self, own: StatementId) -> Result<(), StatementFailure> {
         let is_autocommit = self.is_autocommit;
         let committed = self.commit();
-        if let Err(error) = &committed {
-            let is_busy = matches!(error, VmError::Btree(BtreeError::Pager(PagerError::Busy)));
+        if let Err(failure) = &committed {
+            let is_busy = matches!(failure.error, VmError::Btree(BtreeError::Pager(PagerError::Busy)));
             if !stays_open_after_failed_commit(is_busy, is_autocommit) {
                 // The failure of the commit counts, not one of the rollback, which the next begin finishes.
-                let _ = self.roll_back(own, aborted);
+                let _ = self.roll_back(own);
             }
         }
         committed
@@ -509,15 +558,15 @@ impl Session {
 
     /// Rolls back every database that writes, which ends the transaction and each statement but `own` that uses one of
     /// them. The first error counts, and the others are rolled back all the same. `sqlite3RollbackAll` in `main.c`.
-    fn roll_back(&mut self, own: StatementId, aborted: &mut Vec<StatementId>) -> Result<(), VmError> {
+    fn roll_back(&mut self, own: StatementId) -> Result<(), VmError> {
         let mut answer = Ok(());
         let mut undone = Vec::new();
         for (database, trees) in self.writing() {
             answer = answer.and(trees.trees_to_change().rollback());
             undone.push(database);
         }
-        self.abort_others(own, aborted, |other| undone.iter().any(|database| other.uses(*database)));
-        self.running.iter_mut().for_each(RunningStatement::lose_savepoint);
+        self.abort_others(own, |other| undone.iter().any(|database| other.uses(*database)));
+        self.running.values_mut().for_each(RunningStatement::lose_savepoint);
         self.forget_transaction();
         Ok(answer?)
     }
@@ -531,17 +580,13 @@ impl Session {
         self.is_deferring = false;
     }
 
-    /// Forgets each statement but `own` that `is_ended` names.
-    fn abort_others(
-        &mut self,
-        own: StatementId,
-        aborted: &mut Vec<StatementId>,
-        is_ended: impl Fn(&RunningStatement) -> bool,
-    ) {
-        self.running.retain(|running| {
-            let is_kept = running.statement == own || !is_ended(running);
+    /// Ends each statement but `own` that `is_ended` names.
+    fn abort_others(&mut self, own: StatementId, is_ended: impl Fn(&RunningStatement) -> bool) {
+        let aborted = &mut self.aborted;
+        self.running.retain(|statement, running| {
+            let is_kept = *statement == own || !is_ended(running);
             if !is_kept {
-                aborted.push(running.statement);
+                aborted.push(*statement);
             }
             is_kept
         });
@@ -557,12 +602,7 @@ impl Session {
 
     /// `COMMIT`, and the release of the savepoint that began the transaction. `while_writing` is the text where a
     /// statement that writes is in the way.
-    fn commit_by_hand(
-        &mut self,
-        own: StatementId,
-        while_writing: &str,
-        aborted: &mut Vec<StatementId>,
-    ) -> Result<(), StatementFailure> {
+    fn commit_by_hand(&mut self, own: StatementId, while_writing: &str) -> Result<(), StatementFailure> {
         let decision = decide_commit(CommitRequest {
             is_autocommit: self.is_autocommit,
             is_writer_running: self.is_writer_running(),
@@ -570,29 +610,25 @@ impl Session {
             is_damaged: self.is_damaged(),
         });
         match decision {
-            CommitDecision::Commit => Ok(self.commit_or_roll_back(own, aborted)?),
+            CommitDecision::Commit => self.commit_or_roll_back(own),
             CommitDecision::NoTransaction => {
                 Err(failure_with(VmError::NoTransaction, "cannot commit - no transaction is active"))
             }
             CommitDecision::WritersRunning => Err(failure_with(VmError::WritersRunning, while_writing)),
             CommitDecision::Refused(refusal) => {
                 if refusal == Refusal::Damage {
-                    let _ = self.roll_back(own, aborted);
+                    let _ = self.roll_back(own);
                 }
                 Err(failure_of_refusal(refusal))
             }
         }
     }
 
-    fn roll_back_by_hand(
-        &mut self,
-        own: StatementId,
-        aborted: &mut Vec<StatementId>,
-    ) -> Result<(), StatementFailure> {
+    fn roll_back_by_hand(&mut self, own: StatementId) -> Result<(), StatementFailure> {
         if self.is_autocommit {
             return Err(failure_with(VmError::NoTransaction, "cannot rollback - no transaction is active"));
         }
-        Ok(self.roll_back(own, aborted)?)
+        Ok(self.roll_back(own)?)
     }
 
     fn open_named(&mut self, name: &str) -> Result<(), StatementFailure> {
@@ -606,49 +642,39 @@ impl Session {
         Ok(())
     }
 
-    fn release_named(
-        &mut self,
-        own: StatementId,
-        name: &str,
-        aborted: &mut Vec<StatementId>,
-    ) -> Result<(), StatementFailure> {
+    fn release_named(&mut self, own: StatementId, name: &str) -> Result<(), StatementFailure> {
         let while_writing = "cannot release savepoint - SQL statements in progress";
         let place = self.find_savepoint(name)?;
         if self.savepoints.is_transaction(place) {
-            return self.commit_by_hand(own, while_writing, aborted);
+            return self.commit_by_hand(own, while_writing);
         }
         if self.is_writer_running() {
             return Err(failure_with(VmError::WritersRunning, while_writing));
         }
         if let Err(error) = self.release_savepoints(place) {
             // The places no longer agree, so nothing but the whole transaction can be undone.
-            let _ = self.roll_back(own, aborted);
+            let _ = self.roll_back(own);
             return Err(error.into());
         }
         self.savepoints.release(place);
         Ok(())
     }
 
-    fn roll_back_to_named(
-        &mut self,
-        own: StatementId,
-        name: &str,
-        aborted: &mut Vec<StatementId>,
-    ) -> Result<(), StatementFailure> {
+    fn roll_back_to_named(&mut self, own: StatementId, name: &str) -> Result<(), StatementFailure> {
         let place = self.find_savepoint(name)?;
         let with_other_schema = match self.roll_back_to_place(place) {
             Ok(databases) => databases,
             Err(error) => {
                 // The places no longer agree, so nothing but the whole transaction can be undone.
-                let _ = self.roll_back(own, aborted);
+                let _ = self.roll_back(own);
                 return Err(error.into());
             }
         };
-        self.abort_others(own, aborted, |other| {
+        self.abort_others(own, |other| {
             other.is_writing() || with_other_schema.iter().any(|database| other.uses(*database))
         });
         // The savepoint of a statement stood above this one.
-        self.running.iter_mut().for_each(RunningStatement::lose_savepoint);
+        self.running.values_mut().for_each(RunningStatement::lose_savepoint);
         if let Some(violations) = self.savepoints.return_to(place) {
             self.violations = violations;
         }
@@ -660,9 +686,9 @@ impl Session {
     fn roll_back_to_place(&mut self, place: usize) -> Result<Vec<DatabaseId>, VmError> {
         let mut with_other_schema = Vec::new();
         for (database, trees) in self.writing() {
-            let cookie_before = schema_cookie_of(trees.trees())?;
+            let cookie_before = schema_cookie_of(trees.trees().header()?.as_ref());
             trees.trees_to_change().rollback_to_savepoint(place)?;
-            if schema_cookie_of(trees.trees())? != cookie_before {
+            if schema_cookie_of(trees.trees().header()?.as_ref()) != cookie_before {
                 with_other_schema.push(database);
             }
         }
@@ -675,7 +701,7 @@ impl Session {
     }
 
     fn is_writer_running(&self) -> bool {
-        self.running.iter().any(RunningStatement::is_writing)
+        self.running.values().any(RunningStatement::is_writing)
     }
 }
 
@@ -685,23 +711,9 @@ struct RaisedDatabase {
     was_empty: bool,
 }
 
-/// The place of a database in the list of the session.
-fn slot_of(database: DatabaseId) -> usize {
-    database.number() as usize
-}
-
-/// The database at a place of the list, which `attach` keeps within a `u32`.
-fn database_at(slot: usize) -> DatabaseId {
-    match slot {
-        0 => DatabaseId::MAIN,
-        1 => DatabaseId::TEMPORARY,
-        _ => DatabaseId::attached((slot - 2) as u32),
-    }
-}
-
-/// The schema cookie, which is 0 in an empty database.
-fn schema_cookie_of(trees: &mut Btree) -> Result<u32, BtreeError> {
-    Ok(trees.header()?.map_or(0, |header| header.fields.caller.schema_cookie))
+/// The schema cookie of a database with this header, which is 0 in an empty one.
+fn schema_cookie_of(header: Option<&DatabaseHeader>) -> u32 {
+    header.map_or(0, |header| header.fields.caller.schema_cookie)
 }
 
 fn failure_with(error: VmError, message: &str) -> StatementFailure {
