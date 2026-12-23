@@ -6,6 +6,7 @@ import { journalCases } from './cases/journals.mjs';
 import { lockCases } from './cases/locks.mjs';
 import { logCases } from './cases/logs.mjs';
 import { pageCases } from './cases/pages.mjs';
+import { programCases } from './cases/programs.mjs';
 import { rowCases } from './cases/rows.mjs';
 import { sortingCases } from './cases/sorting.mjs';
 import { syntaxCases } from './cases/syntax.mjs';
@@ -24,6 +25,7 @@ const cases = [
   ...valueCases,
   ...sortingCases,
   ...syntaxCases,
+  ...programCases,
 ];
 
 // A case is { name, run }, where run takes a bench and throws where an answer is not what it has to be.
