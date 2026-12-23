@@ -14,14 +14,14 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 ```rust
 use rattlebell__sqlite_format::{Collation, PageNumber, TextEncoding, Value};
 use rattlebell__sqlite_vm::{
-    Access, Affinity, BuildError, Comparison, Condition, DatabaseId, DatabaseUse, Direction, Instruction, Program,
-    ProgramBuilder, Root, TableSource,
+    Affinity, BuildError, Comparison, Condition, DatabaseId, DatabaseUse, Direction, Instruction, Program,
+    ProgramBuilder, RegisterComparison, Root, TableSource,
 };
 
 fn rows_above_two(root: PageNumber, schema_cookie: u32) -> Result<Program, BuildError> {
     let database = DatabaseId::MAIN;
     let mut program = ProgramBuilder::new(TextEncoding::Utf8);
-    program.use_database(DatabaseUse { database, access: Access::Read, schema_cookie: Some(schema_cookie) });
+    program.use_database(DatabaseUse { database, write: None, schema_cookie: Some(schema_cookie) });
 
     let main = program.routine("main", 0);
     let mut routine = program.write_routine(main);
@@ -33,15 +33,15 @@ fn rows_above_two(root: PageNumber, schema_cookie: u32) -> Result<Program, Build
     routine.push(Instruction::Rewind { cursor: cursor.into(), direction: Direction::Forwards, if_empty: end });
     routine.place(each_row);
     routine.push(Instruction::Column { cursor: cursor.into(), column: 0, missing: Value::Null, into: a });
-    let is_not_above = Condition::Compares {
+    let not_above = RegisterComparison {
         comparison: Comparison::LessOrEqual,
         affinity: Affinity::Numeric,
         left: a,
         right: two,
         order: routine.value_order(Collation::Binary),
-        if_null: true,
     };
-    routine.push(Instruction::JumpIf { condition: is_not_above, to: next_row });
+    let condition = Condition::Compares { compared: not_above, if_null: true };
+    routine.push(Instruction::JumpIf { condition, to: next_row });
     routine.push(Instruction::EmitRow { values: a.into() });
     routine.place(next_row);
     routine.push(Instruction::Step { cursor: cursor.into(), direction: Direction::Forwards, to: each_row });
@@ -75,9 +75,12 @@ Values. A value is the `Value` or `ValueRef` of `sqlite_format`; every call take
 
 Programs:
 
-- `ProgramBuilder` names the routines of a program, the first one being the one a statement runs, and the databases it
-  uses. `write_routine` gives a `RoutineBuilder`, which gives out registers, cursors, labels, and the rest a routine
-  has, and takes each `Instruction`. `define` takes the routine back.
+- `ProgramBuilder` names the routines of a program, the first one being the one a statement runs and no routine
+  invokes, and the databases it uses, each with the `WriteIntent` of `sqlite_pager` if it writes it. `write_routine`
+  gives a `RoutineBuilder`, which gives out registers, cursors, labels, and the rest a routine has, and takes each
+  `Instruction`. `define` takes the routine back.
+- `value_order` and `key_order` of a `RoutineBuilder` declare how a comparison and a key in registers compare. Each
+  order is in the encoding of the program.
 - `build` checks the whole program: `BuildError` names the routine, the instruction, and the `BuildFault`. No operand
   of a `Program` is out of place, whatever the database holds.
 - Every label a routine gave out has to be placed, also one no jump takes, and an instruction has to follow it. The last
@@ -88,15 +91,16 @@ Programs:
 Functions, which the caller hands to the builder: `ScalarFunction`, `AggregateFunction` with its `Accumulator`, and
 `WindowFunction` with its `WindowAccumulator`, which can take a row out again. Each call gets a `FunctionCall`: the
 arguments, the collation, and a `FunctionContext` with the clock, random bytes, the counters, and the limit on the
-length of a value. `FunctionError` carries the text for the person who wrote the statement.
+length of a value; an accumulator gives its value for the context alone. `FunctionError::text` is the text for the
+person who wrote the statement. It can name what the arguments hold, so `Display` and `Debug` print the kind alone.
 
 Sorting: `Sorter::new(vfs, order: KeyOrder, SorterSettings)`, then `insert` for each record, `sort`, and `next` with
 `record`. It is stable. Past `SorterSettings::memory_limit` it writes sorted runs to one temporary file.
 
-Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `Number`, `RealText`, and `SubtypedValue` hold
-an `f64`, so they have the loose `PartialEq` alone. `ValueOrder`, `IndexSource`, `Instruction`, `Condition`,
-`KeySource`, `AccumulatorFunction`, `Program`, `ProgramBuilder`, `RoutineBuilder`, `FunctionContext`, `FunctionCall`,
-and `Sorter` hold a value, a collation, a function, or an open file, so they have no comparison.
+Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `Number`, `RealText`, `SubtypedValue`, and
+`Instruction` hold an `f64`, so they have the loose `PartialEq` alone. `ValueOrder`, `IndexSource`,
+`AccumulatorFunction`, `Program`, `ProgramBuilder`, `RoutineBuilder`, `FunctionContext`, `FunctionCall`, and `Sorter`
+hold a collation, a function, or an open file, so they have no comparison.
 
 ## What a program can rest on
 
