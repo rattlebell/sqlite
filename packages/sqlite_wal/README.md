@@ -84,6 +84,9 @@ once.
 - **A commit that failed can be undone.** `roll_back` cuts its frames out of the file, where SQLite leaves them, because
   a crash would else bring back a transaction the caller was told is undone. Where that fails too, drop the `Wal`: the
   next `open` tells whether the commit counts.
+- **What a crash took back stays gone.** Before the first frame after an `open`, the file is cut behind the last commit.
+  SQLite leaves what is there, and a transaction that writes the same bytes as the first lost frame then makes the lost
+  ones behind it valid again.
 - **`close` makes the deletion of the log durable**, unless `sync` is `Never`. SQLite does not. An old log that comes
   back after a power loss would be played over newer pages.
 - No savepoints: the caller keeps the older images and appends them again. A page a transaction wrote twice is in the
