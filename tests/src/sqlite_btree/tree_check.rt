@@ -1,13 +1,18 @@
-//! A check of a whole database file, which takes from the package only the count of the free bytes of a page: every
-//! page is used exactly once, by a tree, an overflow chain, the freelist, or the pointer map, and the map says so.
+//! A check of a whole database file: `check_integrity` finds nothing, and the entries come out of the pages without a
+//! cursor. It adds what SQLite does not check: the page count of the header, pages without cells, and pages of a table
+//! below an index or the reverse.
 
-use rattlebell__sqlite_btree::core::page_edit;
+use std::sync::Arc;
+
+use rattlebell__sqlite_btree::{BtreeError, IntegrityFault};
 use rattlebell__sqlite_format::{
-    Cell, DatabaseHeader, FreelistTrunk, OverflowPage, PageGeometry, PageHeader, PageKind, PageNumber,
-    PointerMapEntry,
+    AutoVacuum, Cell, DatabaseHeader, OverflowPage, PageGeometry, PageHeader, PageKind, PageNumber,
 };
+use rattlebell__sqlite_vfs::MemoryVfs;
 
-use crate::pages::page;
+use super::{new_database, open_btree, PATH};
+use crate::files::plant_file;
+use crate::pages::{geometry, page};
 
 /// An entry of a tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,136 +24,84 @@ pub struct Entry {
 }
 
 /// Checks `file`, which holds the trees at `roots` and the one at page 1 and no others, and answers the entries of each
-/// of `roots`.
+/// of `roots`. A payload that is not empty begins with a byte above 1, as every record does.
 pub fn check_file(file: &[u8], roots: &[PageNumber]) -> Vec<Vec<Entry>> {
-    let header = DatabaseHeader::parse(file).unwrap();
-    let page_count = file.len() / header.geometry.page_size();
-    assert_eq!(file.len() % header.geometry.page_size(), 0);
-    assert_eq!(header.stated_page_count(), Some(page_count as u32));
-    let mut check = FileCheck { file, geometry: header.geometry, uses: vec![None; page_count + 1] };
+    let geometry = DatabaseHeader::parse(file).unwrap().geometry;
+    assert_eq!(file.len() % geometry.page_size(), 0);
+    let page_count = (file.len() / geometry.page_size()) as u32;
+    assert_eq!(DatabaseHeader::parse(file).unwrap().stated_page_count(), Some(page_count));
+
+    let mut all_roots = roots.to_vec();
     if !roots.contains(&page(1)) {
-        check.read_tree(page(1));
+        all_roots.push(page(1));
     }
-    let trees = roots.iter().map(|root| check.read_tree(*root)).collect();
-    check.read_freelist(&header);
-
-    let largest_root = header.fields.tree.largest_root;
-    if largest_root.is_some() {
-        assert_eq!(largest_root, roots.iter().copied().chain([page(1)]).max());
-    }
-    for number in 1..=page_count {
-        let number = page(number as u32);
-        let used_as = check.uses[number.get() as usize];
-        if largest_root.is_some() && header.geometry.is_map_page(number) {
-            assert_eq!(used_as, None, "map page {} is used", number.get());
-            continue;
-        }
-        assert!(used_as.is_some(), "page {} is lost", number.get());
-        if largest_root.is_some() && number != page(1) {
-            let map_page = check.bytes(header.geometry.map_page_for(number).unwrap());
-            let entry = PointerMapEntry::read(map_page, number, &header.geometry);
-            assert_eq!(entry.ok(), used_as, "page {}", number.get());
-        }
-    }
-    trees
+    assert_eq!(faults_of(file, &all_roots, 20), Ok(Vec::new()));
+    roots.iter().map(|root| read_tree(file, *root, &geometry)).collect()
 }
 
-struct FileCheck<'a> {
+/// What `check_integrity` finds in `file`, or an `Err` where its header is damaged.
+pub fn faults_of(file: &[u8], roots: &[PageNumber], limit: usize) -> Result<Vec<IntegrityFault>, BtreeError> {
+    let vfs = Arc::new(MemoryVfs::new(1, 0));
+    plant_file(&*vfs, PATH, file);
+    let mut btree = open_btree(&vfs, new_database(geometry(4096, 0), AutoVacuum::Off));
+    btree.begin_read()?;
+    btree.check_integrity(roots, limit)
+}
+
+fn read_tree(file: &[u8], root: PageNumber, geometry: &PageGeometry) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    let mut reader = TreeReader { file, geometry, entries: &mut entries };
+    let kind = reader.header(root).kind();
+    reader.read_page(root, kind);
+    entries
+}
+
+struct TreeReader<'a> {
     file: &'a [u8],
-    geometry: PageGeometry,
-    /// What each page is used for, by its number.
-    uses: Vec<Option<PointerMapEntry>>,
+    geometry: &'a PageGeometry,
+    entries: &'a mut Vec<Entry>,
 }
 
-impl<'a> FileCheck<'a> {
+impl<'a> TreeReader<'a> {
     fn bytes(&self, number: PageNumber) -> &'a [u8] {
         let start = self.geometry.offset_of(number) as usize;
         &self.file[start..start + self.geometry.page_size()]
     }
 
-    fn claim(&mut self, number: PageNumber, used_as: PointerMapEntry) {
-        let place = &mut self.uses[number.get() as usize];
-        assert_eq!(*place, None, "page {} is used twice", number.get());
-        *place = Some(used_as);
+    fn header(&self, number: PageNumber) -> PageHeader {
+        PageHeader::parse(self.bytes(number), number, self.geometry).unwrap()
     }
 
-    fn read_tree(&mut self, root: PageNumber) -> Vec<Entry> {
-        self.claim(root, PointerMapEntry::Root);
-        let mut entries = Vec::new();
-        self.read_page(root, true, &mut entries);
-        entries
-    }
-
-    /// Appends the entries at and below `number` and answers how many pages lie above each other there.
-    fn read_page(&mut self, number: PageNumber, is_root: bool, entries: &mut Vec<Entry>) -> usize {
+    /// Appends the entries at and below the page `number`.
+    fn read_page(&mut self, number: PageNumber, root_kind: PageKind) {
         let bytes = self.bytes(number);
-        let header = PageHeader::parse(bytes, number, &self.geometry).unwrap();
-        assert!(is_root || header.cell_count > 0, "page {} is empty", number.get());
-        let mut used = page_edit::free_bytes(bytes, &header, &self.geometry).unwrap();
-        let mut depth = None;
+        let header = self.header(number);
+        assert_eq!(header.kind().is_table(), root_kind.is_table());
         for index in 0..header.cell_count {
             let offset = header.cell_offset(bytes, index).unwrap();
-            let cell = Cell::parse(bytes, offset, header.kind(), &self.geometry).unwrap();
-            used += cell.length + 2;
+            let cell = Cell::parse(bytes, offset, header.kind(), self.geometry).unwrap();
             if let Some(child) = cell.left_child() {
-                self.read_child(number, child, header.kind(), &mut depth, entries);
-            }
-            let rowid = cell.rowid();
-            if let (Some(rowid), Some(last)) = (rowid, entries.last()) {
-                let last = last.rowid.unwrap();
-                assert!(last < rowid || (last == rowid && header.kind() == PageKind::TableInterior));
+                self.read_child(child, root_kind);
             }
             if let Some(payload) = cell.payload() {
                 let mut whole = bytes[payload.local_range()].to_vec();
                 let mut next = payload.first_overflow;
-                let mut used_as = PointerMapEntry::FirstOverflow { cell_page: number };
                 while let Some(overflow_page) = next {
-                    self.claim(overflow_page, used_as);
-                    let part = OverflowPage::parse(self.bytes(overflow_page), &self.geometry).unwrap();
+                    let part = OverflowPage::parse(self.bytes(overflow_page), self.geometry).unwrap();
                     whole.extend_from_slice(part.content);
                     next = part.next;
-                    used_as = PointerMapEntry::LaterOverflow { previous: overflow_page };
                 }
-                assert!(whole.len() as u64 - payload.length < self.geometry.overflow_capacity() as u64);
                 whole.truncate(payload.length as usize);
-                entries.push(Entry { rowid, payload: whole });
+                self.entries.push(Entry { rowid: cell.rowid(), payload: whole });
             }
         }
         if let Some(child) = header.right_child() {
-            self.read_child(number, child, header.kind(), &mut depth, entries);
+            self.read_child(child, root_kind);
         }
-        assert_eq!(header.pointers_start() + used, self.geometry.usable_size(), "page {}", number.get());
-        depth.unwrap_or(0) + 1
     }
 
-    fn read_child(
-        &mut self,
-        parent: PageNumber,
-        child: PageNumber,
-        kind: PageKind,
-        depth: &mut Option<usize>,
-        entries: &mut Vec<Entry>,
-    ) {
-        self.claim(child, PointerMapEntry::TreePage { parent });
-        let child_kind = PageHeader::parse(self.bytes(child), child, &self.geometry).unwrap().kind();
-        assert_eq!(child_kind.is_table(), kind.is_table());
-        let child_depth = self.read_page(child, false, entries);
-        assert_eq!(*depth.get_or_insert(child_depth), child_depth, "the leaves below page {}", parent.get());
-    }
-
-    fn read_freelist(&mut self, header: &DatabaseHeader) {
-        let mut count = 0;
-        let mut next = header.fields.tree.first_trunk;
-        while let Some(number) = next {
-            self.claim(number, PointerMapEntry::FreePage);
-            let bytes = self.bytes(number);
-            let trunk = FreelistTrunk::parse(bytes, &self.geometry).unwrap();
-            for index in 0..trunk.leaf_count {
-                self.claim(trunk.leaf(bytes, index).unwrap(), PointerMapEntry::FreePage);
-            }
-            count += 1 + trunk.leaf_count as u32;
-            next = trunk.next;
-        }
-        assert_eq!(count, header.fields.tree.free_page_count);
+    fn read_child(&mut self, child: PageNumber, root_kind: PageKind) {
+        assert!(self.header(child).cell_count > 0, "page {} is empty", child.get());
+        self.read_page(child, root_kind);
     }
 }

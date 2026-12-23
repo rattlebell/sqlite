@@ -71,6 +71,10 @@ Trees:
 - `drop_tree(root) -> Option<MovedRoot>`: with auto-vacuum the root of another tree may move into the gap, from
   `MovedRoot::from` to `MovedRoot::to`, and the caller has to rename it in its schema.
 - `incremental_vacuum(pages) -> u32`: gives back up to `pages` free pages and answers how many, 0 without auto-vacuum.
+- `check_integrity(roots, limit) -> Vec<IntegrityFault>` reads the whole database and answers what is wrong with it, at
+  most `limit` faults, none for a sound one. `roots` names every tree, the first page among them, in the order to check
+  them in. The `Display` of an `IntegrityFault` is the line `PRAGMA integrity_check` of SQLite 3.55.0 prints for it, and
+  its `FaultPlace` names the page or the cell. Damage is no `Err`, except where the header of the file is no longer one.
 
 Cursors:
 
@@ -94,8 +98,8 @@ Errors: `BtreeError`, with `Display`. `Corrupt { page, fault: TreeFault }` names
 change that failed halfway each further change, a savepoint, and a commit are `RollbackDue`, until a `rollback` or a
 `rollback_to_savepoint` to one opened before the failure.
 
-`BtreeError`, `TreeFault`, `TreeKind`, `MovedRoot`, `SeekPosition`, and the ids of cursors have the lawful `Eq`, `Ord`,
-and `Hash`. `Btree` holds an open file, so it has no comparison.
+`BtreeError`, `TreeFault`, `IntegrityFault`, `FaultPlace`, `TreeKind`, `MovedRoot`, `SeekPosition`, and the ids of
+cursors have the lawful `Eq`, `Ord`, and `Hash`. `Btree` holds an open file, so it has no comparison.
 
 ## Assumptions and limits
 
@@ -111,6 +115,15 @@ and `Hash`. `Btree` holds an open file, so it has no comparison.
   steps of a cursor over a tree whose pages are named twice are not counted.
 - The page and the pointer map of a free page are checked before it is used, where there is a map. Without one, a
   freelist that names a page in use goes unnoticed, as in SQLite.
+- `check_integrity` finds what SQLite finds in the pages, and no more: not the order of the keys of an index, not a page
+  of an index below a table or the reverse, and not whether an index has an entry for each row. The rest of
+  `PRAGMA integrity_check` needs the schema.
+- A payload that is not empty and begins with 0 or 1 is no record, which `check_integrity` reports although
+  `insert_row` takes it.
+- The line for a rowid out of order names that rowid, as in SQLite, so `IntegrityFault::RowidOrder` holds one.
+- The faults differ from those of SQLite in two kinds of damage. Of a payload length above 32 bits SQLite reads the low
+  32 bits alone. Where the content of the cells begins inside the list of their offsets, `check_integrity` says "free
+  space corruption", while SQLite may go on and name what it meets there.
 
 ## License
 
