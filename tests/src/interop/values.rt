@@ -1,10 +1,227 @@
-//! The commands over the values of `sqlite_vm` and over its sorter.
+//! The commands over the values of `sqlite_vm` and over its sorter. Each names one public operation and the encoding of
+//! the texts, and applies the operation to each value, or to each pair of values at the same place, of the lists it
+//! gets.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{encode_record, RecordReader, SchemaFormat, TextEncoding, Value, ValueRef};
+use rattlebell__sqlite_vfs::LinuxVfs;
+use rattlebell__sqlite_vm::core::conversion::stored_form;
+use rattlebell__sqlite_vm::core::rowid::{seek_for, RowidSeek};
+use rattlebell__sqlite_vm::{
+    apply_affinity, cast, text_of, whole_number_of, Affinity, BinaryOperator, Comparison, SeekBound, Sorter,
+    SorterSettings, StrictType, UnaryOperator, ValueOrder,
+};
+
+use super::words::{collation_named, describe_value, encoding_named, key_order_named, number, values_of};
 
 #[derive(Default)]
-pub struct ValuesCommands {}
+pub struct ValuesCommands {
+    /// There from the command `open_sorter` on.
+    sorter: Option<Sorter>,
+}
 
 impl ValuesCommands {
     pub fn answer(&mut self, command: &str) -> Result<String, String> {
-        panic!("no such command: {}", command)
+        let words: Vec<&str> = command.split(' ').collect();
+        Ok(match words[..] {
+            ["cast", encoding, affinity, values] => {
+                let (affinity, encoding) = (affinity_named(affinity), encoding_named(encoding));
+                converted(values, |value| cast(value, affinity, encoding))
+            }
+            ["affinity", encoding, affinity, values] => {
+                let (affinity, encoding) = (affinity_named(affinity), encoding_named(encoding));
+                converted(values, |value| apply_affinity(value, affinity, encoding))
+            }
+            ["stored", encoding, affinity, values] => {
+                let (affinity, encoding) = (affinity_named(affinity), encoding_named(encoding));
+                on_each(values, |value| describe_value(stored_form(value, affinity, encoding)))
+            }
+            ["strict", encoding, strict_type, values] => {
+                let (strict_type, encoding) = (strict_type_named(strict_type), encoding_named(encoding));
+                let take = |mut value: Value| {
+                    let is_taken = strict_type.take(&mut value, encoding);
+                    if is_taken { describe_value(value) } else { "refused".to_string() }
+                };
+                joined(values_of(values).into_iter().map(take))
+            }
+            ["text", encoding, values] => {
+                let encoding = encoding_named(encoding);
+                on_each(values, |value| {
+                    let text = text_of(value, encoding);
+                    describe_value(text.as_deref().map_or(ValueRef::Null, ValueRef::Text))
+                })
+            }
+            ["whole_number", encoding, values] => {
+                let encoding = encoding_named(encoding);
+                on_each(values, |value| describe_value(whole_number_of(value, encoding)))
+            }
+            ["unary", encoding, operator, values] => {
+                let (operator, encoding) = (unary_named(operator), encoding_named(encoding));
+                on_each(values, |value| describe_value(operator.apply(value, encoding)))
+            }
+            ["binary", encoding, operator, lefts, rights] => {
+                let (operator, encoding) = (binary_named(operator), encoding_named(encoding));
+                on_each_pair(lefts, rights, |left, right| {
+                    describe_value(operator.apply(left, right, encoding, usize::MAX).unwrap())
+                })
+            }
+            ["compare", encoding, affinity, collation, comparison, lefts, rights] => {
+                let comparison = comparison_named(comparison);
+                let order =
+                    ValueOrder::new(affinity_named(affinity), collation_named(collation), encoding_named(encoding));
+                on_each_pair(lefts, rights, |left, right| {
+                    let holds = order.holds(comparison, left, right);
+                    describe_value(holds.map_or(ValueRef::Null, |holds| ValueRef::Integer(i64::from(holds))))
+                })
+            }
+            ["seek", encoding, bound, values] => {
+                let (bound, encoding) = (bound_named(bound), encoding_named(encoding));
+                on_each(values, |value| describe_seek(seek_for(bound, value, encoding)))
+            }
+            ["open_sorter", encoding, order, memory_limit] => {
+                let settings = SorterSettings { memory_limit: number(memory_limit) as usize };
+                let order = key_order_named(order, encoding_named(encoding));
+                self.sorter = Some(Sorter::new(Arc::new(LinuxVfs), order, settings));
+                String::new()
+            }
+            ["insert", records] => {
+                let sorter = self.open_sorter();
+                for values in records.split(';') {
+                    sorter.insert(record_of(values)).map_err(|error| error.to_string())?;
+                }
+                String::new()
+            }
+            ["sort"] => sorted_records(self.open_sorter())?,
+            _ => panic!("no such command: {}", command),
+        })
+    }
+
+    fn open_sorter(&mut self) -> &mut Sorter {
+        self.sorter.as_mut().expect("the first command of a sorter is open_sorter")
+    }
+}
+
+fn joined(words: impl Iterator<Item = String>) -> String {
+    words.collect::<Vec<_>>().join(",")
+}
+
+fn converted(values: &str, convert: impl Fn(&mut Value)) -> String {
+    joined(values_of(values).into_iter().map(|mut value| {
+        convert(&mut value);
+        describe_value(value)
+    }))
+}
+
+fn on_each(values: &str, describe: impl Fn(ValueRef<'_>) -> String) -> String {
+    joined(values_of(values).iter().map(|value| describe(value.as_value_ref())))
+}
+
+fn on_each_pair(lefts: &str, rights: &str, describe: impl Fn(ValueRef<'_>, ValueRef<'_>) -> String) -> String {
+    let (lefts, rights) = (values_of(lefts), values_of(rights));
+    assert_eq!(lefts.len(), rights.len());
+    joined(lefts.iter().zip(&rights).map(|(left, right)| describe(left.as_value_ref(), right.as_value_ref())))
+}
+
+fn describe_seek(seek: RowidSeek) -> String {
+    match seek {
+        RowidSeek::Row { bound, rowid } => format!("{:?}:{}", bound, rowid),
+        RowidSeek::Last => "last".to_string(),
+        RowidSeek::Nowhere => "nowhere".to_string(),
+    }
+}
+
+fn record_of(values: &str) -> Vec<u8> {
+    let values = values_of(values);
+    let values: Vec<ValueRef<'_>> = values.iter().map(Value::as_value_ref).collect();
+    encode_record(&values, SchemaFormat::new(4).unwrap())
+}
+
+/// The values of every record in the order of the sorter, records parted by semicolons.
+fn sorted_records(sorter: &mut Sorter) -> Result<String, String> {
+    let mut records = Vec::new();
+    let mut is_on_record = sorter.sort().map_err(|error| error.to_string())?;
+    while is_on_record {
+        let record = sorter.record().expect("the sorter stands on a record");
+        records.push(joined(RecordReader::new(record).map(|value| describe_value(value.unwrap()))));
+        is_on_record = sorter.next().map_err(|error| error.to_string())?;
+    }
+    Ok(records.join(";"))
+}
+
+fn affinity_named(name: &str) -> Affinity {
+    match name {
+        "blob" => Affinity::Blob,
+        "text" => Affinity::Text,
+        "numeric" => Affinity::Numeric,
+        "integer" => Affinity::Integer,
+        "real" => Affinity::Real,
+        _ => panic!("no such affinity: {}", name),
+    }
+}
+
+fn strict_type_named(name: &str) -> StrictType {
+    match name {
+        "any" => StrictType::Any,
+        "blob" => StrictType::Blob,
+        "integer" => StrictType::Integer,
+        "real" => StrictType::Real,
+        "text" => StrictType::Text,
+        _ => panic!("no such type of a strict table: {}", name),
+    }
+}
+
+fn unary_named(name: &str) -> UnaryOperator {
+    match name {
+        "bit_not" => UnaryOperator::BitNot,
+        "not" => UnaryOperator::Not,
+        "is_true" => UnaryOperator::IsTrue,
+        "is_not_true" => UnaryOperator::IsNotTrue,
+        "is_false" => UnaryOperator::IsFalse,
+        "is_not_false" => UnaryOperator::IsNotFalse,
+        _ => panic!("no such operator on one value: {}", name),
+    }
+}
+
+fn binary_named(name: &str) -> BinaryOperator {
+    match name {
+        "add" => BinaryOperator::Add,
+        "subtract" => BinaryOperator::Subtract,
+        "multiply" => BinaryOperator::Multiply,
+        "divide" => BinaryOperator::Divide,
+        "remainder" => BinaryOperator::Remainder,
+        "bit_and" => BinaryOperator::BitAnd,
+        "bit_or" => BinaryOperator::BitOr,
+        "shift_left" => BinaryOperator::ShiftLeft,
+        "shift_right" => BinaryOperator::ShiftRight,
+        "concatenate" => BinaryOperator::Concatenate,
+        "and" => BinaryOperator::And,
+        "or" => BinaryOperator::Or,
+        _ => panic!("no such operator on two values: {}", name),
+    }
+}
+
+fn comparison_named(name: &str) -> Comparison {
+    match name {
+        "equal" => Comparison::Equal,
+        "not_equal" => Comparison::NotEqual,
+        "less" => Comparison::Less,
+        "less_or_equal" => Comparison::LessOrEqual,
+        "greater" => Comparison::Greater,
+        "greater_or_equal" => Comparison::GreaterOrEqual,
+        "is" => Comparison::Is,
+        "is_not" => Comparison::IsNot,
+        _ => panic!("no such comparison: {}", name),
+    }
+}
+
+fn bound_named(name: &str) -> SeekBound {
+    match name {
+        "Before" => SeekBound::Before,
+        "AtOrBefore" => SeekBound::AtOrBefore,
+        "Equal" => SeekBound::Equal,
+        "AtOrAfter" => SeekBound::AtOrAfter,
+        "After" => SeekBound::After,
+        _ => panic!("no such bound: {}", name),
     }
 }
