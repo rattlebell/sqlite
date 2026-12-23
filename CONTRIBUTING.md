@@ -66,8 +66,14 @@ The port follows one version of SQLite, which the README names. Its source is in
 its code decides a question the documents leave open: read the file and the function, and name both where a reader of
 the port would otherwise wonder. The TH3 tests of SQLite are proprietary; nothing here comes from them.
 
+`scripts/check-against-sqlite.sh` holds the packages against the `sqlite3` of that version, and CI runs it beside the
+verified build. A test in `tests/src/` works alone, so what only the other program can show is a case there: a group of
+cases is a file in `scripts/interop/cases/`, which `scripts/interop/main.mjs` lists. The cases reach a package through
+the commands of `tests/src/interop.rt`, where each package has a set of its own and no command decides anything.
+
 To move to a newer version, read its release notes and the changes of the files the packages name, then change the
-version everywhere it stands: `git grep` for the old one finds each place.
+version everywhere it stands, with the address and the hash of the archive in `scripts/check-against-sqlite.sh`:
+`git grep` for the old one finds each place.
 
 ## The verified build
 
