@@ -51,6 +51,12 @@ describe('formatErrorPlace', () =>
 
 describe('buildStatementQuestion', () =>
 {
+  it('sends the statement itself and names no file, whose path the shell would split at a blank', () =>
+  {
+    const { command } = buildStatementQuestion('SELECT 1');
+    assert.equal(command, '.read <<%%end-of-heredoc%%\nSELECT 1\n%%end-of-heredoc%%');
+  });
+
   it('reads a message over lines and the place below it', () =>
   {
     const place = "\n  SELECT 'a b\n         ^--- error here";
