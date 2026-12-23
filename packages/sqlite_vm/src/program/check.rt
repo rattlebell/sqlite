@@ -4,14 +4,16 @@ use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::core::database::DatabaseId;
-use crate::program::builder::{AccumulatorFunction, DatabaseUse, IndexSource, Root, TableSource};
-use crate::program::handle::{AccumulatorId, Cursor, Place, Register, RegisterRange, RoutineId};
+use crate::program::declaration::{
+    AccumulatorDeclaration, AccumulatorFunction, CursorDeclaration, CursorSource, DatabaseUse, IndexSource,
+    KeyOrderDeclaration, Root, TableSource,
+};
+use crate::program::handle::{
+    AccumulatorId, Cursor, KeyOrderId, Place, Register, RegisterRange, RoutineId, TreeCursor,
+};
 use crate::program::instruction::Instruction;
 use crate::program::operands::{describe, Key, Operand};
-use crate::program::{AccumulatorDeclaration, CursorDeclaration, CursorSource, Routine};
-
-/// The main routine is the first one.
-pub(crate) const MAIN: RoutineId = RoutineId(0);
+use crate::program::Routine;
 
 /// SQLite numbers registers by an `int` and stops at its memory. This is far above what a statement within its other
 /// limits needs: the most terms of a compound `SELECT`, 500, with the most columns, 2000, take a million.
@@ -37,6 +39,8 @@ pub enum BuildFault {
     ForeignRoutine,
     /// The main routine takes arguments, which nobody gives it.
     MainWithArguments,
+    /// A routine invokes the main one, which the statement alone runs.
+    MainInvoked,
     /// A database is named twice.
     DatabaseTwice(DatabaseId),
     /// The statement has more than 32766 parameters.
@@ -96,6 +100,7 @@ impl fmt::Display for BuildFault {
             BuildFault::DefinedTwice => f.write_str("the routine was defined twice"),
             BuildFault::ForeignRoutine => f.write_str("the routine was written with the builder of another program"),
             BuildFault::MainWithArguments => f.write_str("the main routine takes arguments"),
+            BuildFault::MainInvoked => f.write_str("a routine invokes the main one"),
             BuildFault::DatabaseTwice(database) => {
                 write!(f, "the program names database {} twice", database.number())
             }
@@ -195,7 +200,7 @@ pub(crate) fn check_routine(
     let check = RoutineCheck { program, id, routine };
     let end = routine.instructions.len();
 
-    require(id != MAIN || routine.argument_count == 0, BuildFault::MainWithArguments)
+    require(id != RoutineId::MAIN || routine.argument_count == 0, BuildFault::MainWithArguments)
         .and_then(|()| require(routine.register_count <= MAX_REGISTER_COUNT, BuildFault::TooManyRegisters))
         .map_err(|fault| error(None, fault))?;
 
@@ -205,7 +210,7 @@ pub(crate) fn check_routine(
         }
         check.check_instruction(instruction).map_err(|fault| error(Some(address), fault))?;
     }
-    if !routine.instructions.last().is_some_and(never_goes_on) {
+    if !routine.instructions.last().is_some_and(can_be_last) {
         return Err(error(end.checked_sub(1), BuildFault::NoEnd));
     }
 
@@ -216,9 +221,9 @@ pub(crate) fn check_routine(
         .map_err(|fault| error(None, fault))
 }
 
-/// Whether the instruction behind `instruction` never runs after it. A `Return` goes on without a `Gosub`, and a
-/// `Yield` with the next `Resume`.
-fn never_goes_on(instruction: &Instruction) -> bool {
+/// Whether a routine can end with `instruction`, as with one that always jumps or ends something. A `Return` cannot be
+/// last, since it goes on without a `Gosub`, nor a `Yield`, which goes on with the next `Resume`.
+fn can_be_last(instruction: &Instruction) -> bool {
     matches!(
         instruction,
         Instruction::Jump { .. }
@@ -249,7 +254,7 @@ impl RoutineCheck<'_> {
             self.check_operand(field, &operand)?;
         }
         let gives_row = matches!(instruction, Instruction::EmitRow { .. });
-        require(!gives_row || self.id == MAIN, BuildFault::RowOfRoutine)
+        require(!gives_row || self.id == RoutineId::MAIN,BuildFault::RowOfRoutine)
     }
 
     fn check_operand(&self, field: &'static str, operand: &Operand<'_>) -> Result<(), BuildFault> {
@@ -258,7 +263,7 @@ impl RoutineCheck<'_> {
         match operand {
             Operand::Register(register) => require_own(self.has_registers((*register).into())),
             Operand::MainRegister(Register(place)) => {
-                require_own(place.routine == MAIN.0 && place.index < self.program.main_register_count)
+                require_own(place.routine == RoutineId::MAIN &&place.index < self.program.main_register_count)
             }
             Operand::Registers(registers) => require_own(self.has_registers(*registers)),
             Operand::EqualRegisters { registers, length } => {
@@ -273,7 +278,7 @@ impl RoutineCheck<'_> {
             Operand::KeyValues { registers, key } => {
                 require_own(self.has_registers(*registers))?;
                 let column_count = match key {
-                    Key::Columns(count) => *count,
+                    Key::Order(order) => self.key_order_of(*order, field)?.key.len(),
                     Key::Of(cursor) => self.key_length(self.declaration_of(*cursor, field)?),
                 };
                 require(registers.len() <= column_count, BuildFault::KeyLength)
@@ -282,7 +287,10 @@ impl RoutineCheck<'_> {
                 require_own(self.owns(label.0, routine.labels.len()))?;
                 require(routine.labels[label.0.index] < routine.instructions.len(), BuildFault::NoPlace)
             }
-            Operand::Routine(RoutineId(index)) => require_own(*index < self.program.argument_counts.len()),
+            Operand::Routine(invoked) => {
+                require_own(invoked.0 < self.program.argument_counts.len())?;
+                require(*invoked != RoutineId::MAIN, BuildFault::MainInvoked)
+            }
             Operand::Coroutine(coroutine) => require_own(self.owns(coroutine.0, routine.coroutines)),
             Operand::Subroutine(subroutine) => require_own(self.owns(subroutine.0, routine.subroutines)),
             Operand::Cursor(cursor) => self.check_declaration(self.declaration_of(*cursor, field)?),
@@ -317,9 +325,11 @@ impl RoutineCheck<'_> {
             }
             Operand::Affinities { affinities, length } => require(affinities.len() == *length, BuildFault::Lengths),
             Operand::StrictColumns { columns, length } => require(columns.len() == *length, BuildFault::Lengths),
-            Operand::KeyOrder { order, length } => require(order.column_count() == *length, BuildFault::Lengths),
-            Operand::ValueOrder(_)
-            | Operand::Types(_)
+            Operand::KeyOrder { order, length } => {
+                require(self.key_order_of(*order, field)?.key.len() == *length, BuildFault::Lengths)
+            }
+            Operand::ValueOrder(order) => require_own(self.owns(order.0, routine.value_orders.len())),
+            Operand::Types(_)
             | Operand::Pages(_)
             | Operand::Constant(_)
             | Operand::Text(_)
@@ -330,14 +340,14 @@ impl RoutineCheck<'_> {
 
     /// Whether `place` is one of the `count` things of a kind this routine has.
     fn owns(&self, place: Place, count: usize) -> bool {
-        place.routine == self.id.0 && place.index < count
+        place.routine == self.id && place.index < count
     }
 
     /// Also an empty range has to begin within the registers or at their end, so that it can be sliced.
     fn has_registers(&self, registers: RegisterRange) -> bool {
         let RegisterRange { start, length } = registers;
         let count = self.routine.register_count;
-        start.routine == self.id.0 && start.index <= count && length <= count - start.index
+        start.routine == self.id && start.index <= count && length <= count - start.index
     }
 
     /// What `cursor` was declared as. A handle of another builder can have the place of a cursor of another kind.
@@ -347,8 +357,8 @@ impl RoutineCheck<'_> {
         require(self.owns(place, self.routine.cursors.len()), foreign)?;
         let declaration = &self.routine.cursors[place.index];
         let is_same_kind = match cursor {
-            Cursor::Table(_) => matches!(declaration.source, CursorSource::Table(_)),
-            Cursor::Index(_) => matches!(declaration.source, CursorSource::Index(_)),
+            Cursor::Tree(TreeCursor::Table(_)) => matches!(declaration.source, CursorSource::Table(_)),
+            Cursor::Tree(TreeCursor::Index(_)) => matches!(declaration.source, CursorSource::Index(_)),
             Cursor::Sorter(_) => matches!(declaration.source, CursorSource::Sorter { .. }),
         };
         require(is_same_kind, foreign)?;
@@ -363,6 +373,12 @@ impl RoutineCheck<'_> {
         let accumulators = &self.routine.accumulators;
         require(self.owns(accumulator.0, accumulators.len()), BuildFault::ForeignHandle { operand: field })?;
         Ok(&accumulators[accumulator.0.index])
+    }
+
+    fn key_order_of(&self, order: KeyOrderId, field: &'static str) -> Result<&KeyOrderDeclaration, BuildFault> {
+        let key_orders = &self.routine.key_orders;
+        require(self.owns(order.0, key_orders.len()), BuildFault::ForeignHandle { operand: field })?;
+        Ok(&key_orders[order.0.index])
     }
 
     fn check_root(&self, root: Root, field: &'static str) -> Result<(), BuildFault> {
