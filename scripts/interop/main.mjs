@@ -4,6 +4,7 @@ import { openBench, shortenAroundDifference } from './bench.mjs';
 import { damageCases } from './cases/damage.mjs';
 import { journalCases } from './cases/journals.mjs';
 import { lockCases } from './cases/locks.mjs';
+import { logCases } from './cases/logs.mjs';
 import { pageCases } from './cases/pages.mjs';
 import { rowCases } from './cases/rows.mjs';
 import { sortingCases } from './cases/sorting.mjs';
@@ -12,8 +13,15 @@ import { walCases } from './cases/wal.mjs';
 
 const [sqlite3, testProgram] = process.argv.slice(2);
 const cases = [
-  ...[...pageCases, ...journalCases, ...lockCases, ...walCases, ...rowCases, ...damageCases],
-  ...[...valueCases, ...sortingCases],
+  ...pageCases,
+  ...journalCases,
+  ...lockCases,
+  ...walCases,
+  ...logCases,
+  ...rowCases,
+  ...damageCases,
+  ...valueCases,
+  ...sortingCases,
 ];
 
 // A case is { name, run }, where run takes a bench and throws where an answer is not what it has to be.

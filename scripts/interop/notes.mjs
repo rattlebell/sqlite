@@ -24,12 +24,17 @@ export const expectNotes = async (sqlite, text) =>
   await expectAnswer(sqlite, `SELECT count(*), sum(body LIKE '${text}%') FROM note;`, '180|180');
 };
 
-// Has the pager, in a transaction that writes, put newText in place of oldText on every page.
+// Has the pager, in a transaction that writes, put newText in place of oldText on every page of the file.
 export const replaceText = async (params) =>
 {
   const pages = await loadFilePages(params.bench, params.pageSize);
+  await replaceTextOnPages({ ...params, pages: pages });
+};
 
-  for (const [i, page] of pages.entries())
+// The same on pages, which are what the pager reads, so also those that the file does not have yet.
+export const replaceTextOnPages = async (params) =>
+{
+  for (const [i, page] of params.pages.entries())
   {
     const bytes = Buffer.from(page, 'hex');
 
