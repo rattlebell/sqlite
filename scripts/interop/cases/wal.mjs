@@ -50,7 +50,7 @@ const checkConversionToWal = async (bench) =>
   const sqlite = await startSqliteWithNotes(bench, PAGE_SIZE);
   const writer = await createPagerWriter(bench);
   await expectAnswer(writer.program, 'checkpoint passive', 'ok none');
-  await expectAnswer(writer.program, 'convert_to wal', 'ok');
+  await expectAnswer(writer.program, 'convert_to writeAheadLog', 'ok');
   await expectNoLog(bench, 'before the first transaction in WAL mode');
   expectText(await loadFile(bench.journalPath), NO_FILE, 'the journal of the conversion');
   await commitText(writer, NEW_TEXT);
@@ -90,7 +90,7 @@ const logSources = [
 const checkConversionToRollback = async (bench, openLog) =>
 {
   const pager = await openLog(bench);
-  await expectAnswer(pager, 'convert_to rollback', 'ok');
+  await expectAnswer(pager, 'convert_to rollbackJournal', 'ok');
   await expectNoLog(bench, 'behind the conversion');
   await expectAnswer(pager, 'checkpoint passive', 'ok none');
 
