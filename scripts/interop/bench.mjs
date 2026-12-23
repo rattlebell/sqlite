@@ -112,6 +112,9 @@ export const openBench = async (programs) =>
       return pager;
     },
 
+    // Works on texts alone, without the database.
+    startSyntax: () => startTestProgram('syntax'),
+
     // An empty database takes layout, and one with pages keeps its own.
     startTrees: async (layout) =>
     {
