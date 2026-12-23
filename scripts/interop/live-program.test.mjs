@@ -36,6 +36,23 @@ describe('startLiveProgram', () =>
     assert.deepEqual(steps, ['echo> one', '  say one end', 'echo> two', '  say two end', 'echo finishes']);
   });
 
+  it('writes each character of a command as one byte', async () =>
+  {
+    const echo = startLiveProgram({
+      name: 'od',
+      file: 'od',
+      arguments: ['-An', '-tx1', '-N3'],
+      folder: tmpdir(),
+      formatCommand: (command) => command,
+      readAnswer: (readLine) => readLine(),
+      note: () =>
+      {},
+    });
+
+    assert.equal(await echo.ask('\u00e9\u00ff'), ' e9 ff 0a');
+    await echo.finish();
+  });
+
   it('fails when no whole answer comes in time', async () =>
   {
     const echo = startEcho('console.log("half of an answer")', [], 300);

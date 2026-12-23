@@ -58,6 +58,13 @@ export const openBench = async (programs) =>
 
   return {
     steps: steps,
+
+    // For work the steps before did not lead to, such as that on another file.
+    restartSteps: (...firstSteps) =>
+    {
+      steps.splice(0, steps.length, ...firstSteps);
+    },
+
     databasePath: databasePath,
     journalPath: `${databasePath}-journal`,
     walPath: `${databasePath}-wal`,

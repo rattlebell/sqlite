@@ -91,8 +91,7 @@ const checkDamages = async (bench, layout, seed) =>
   {
     const { step, file } = damageDatabase(random, database);
     const limit = random.pickFrom([100, 100, 100, 1, 3]);
-    // The steps before belong to another file.
-    bench.steps.splice(0, bench.steps.length, `seed ${seed}, damage ${i}: ${step}`);
+    bench.restartSteps(`seed ${seed}, damage ${i}: ${step}`);
     await writeFile(bench.databasePath, file);
     await openSqlite(sqlite);
     await openTrees(trees, layout);
