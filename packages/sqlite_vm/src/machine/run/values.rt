@@ -1,0 +1,177 @@
+#![dialect(Rust)]
+
+//! Registers and the values in them.
+
+use rattlebell__sqlite_format::{TextEncoding, Value, ValueRef};
+
+use crate::core::conversion::{apply_affinity, integer_of, text_of, truth_of, Affinity, ValueType};
+use crate::core::failure::{ConflictClause, ConstraintKind};
+use crate::error::{StatementFailure, VmError};
+use crate::function::SubtypedValue;
+use crate::machine::frame::admit;
+use crate::machine::run::Run;
+use crate::program::handle::{Label, Register, RegisterRange};
+use crate::program::instruction::{Condition, RegisterComparison, StrictColumn};
+
+impl Run<'_> {
+    /// The value of a register read as an integer.
+    pub(super) fn integer(&self, register: Register) -> i64 {
+        integer_of(self.execution.frame.registers.value(register), self.context.program.encoding)
+    }
+
+    pub(super) fn set_integer(&mut self, register: Register, integer: i64) {
+        self.registers().set(register, Value::Integer(integer));
+    }
+
+    /// Puts a value that comes from a record, a function, or the program into a register, as `admit` lets it in.
+    pub(super) fn put(&mut self, into: Register, value: Value) -> Result<(), VmError> {
+        let value = admit(value, self.context.settings.length_limit)?;
+        self.registers().set(into, value);
+        Ok(())
+    }
+
+    pub(super) fn load(&mut self, constant: &Value, into: RegisterRange) -> Result<(), VmError> {
+        let value = admit(constant.clone(), self.context.settings.length_limit)?;
+        self.registers().range_mut(into).fill(value.into());
+        Ok(())
+    }
+
+    /// Whether a comparison of two registers holds, `None` for NULL.
+    pub(super) fn holds(&self, compared: &RegisterComparison) -> Option<bool> {
+        let RegisterComparison { comparison, affinity, left, right, order } = *compared;
+        let registers = &self.execution.frame.registers;
+        let order = &self.routine().value_orders[order.0.index].order;
+        order.holds(comparison, affinity, registers.value(left), registers.value(right))
+    }
+
+    pub(super) fn is_met(&self, condition: &Condition) -> bool {
+        let registers = &self.execution.frame.registers;
+        let encoding = self.context.program.encoding;
+        match condition {
+            Condition::IsTrue { register, if_null } => {
+                truth_of(registers.value(*register), encoding).unwrap_or(*if_null)
+            }
+            Condition::IsFalse { register, if_null } => {
+                truth_of(registers.value(*register), encoding).map_or(*if_null, |is_true| !is_true)
+            }
+            Condition::AnyNull { registers: range } => registers.range(*range).iter().any(is_null),
+            Condition::NoNull { registers: range } => !registers.range(*range).iter().any(is_null),
+            Condition::HasType { register, types } => types.contains(&ValueType::of(registers.value(*register))),
+            Condition::Compares { compared, if_null } => self.holds(compared).unwrap_or(*if_null),
+            Condition::OnNullRow { cursor } => self.execution.frame.cursors[cursor.place().index].is_on_null_row(),
+            Condition::NoViolations { timing } => {
+                self.session.has_no_violations(self.context.statement, *timing)
+            }
+        }
+    }
+
+    pub(super) fn apply_affinities(&mut self, registers: RegisterRange, affinities: &[Affinity]) {
+        let encoding = self.context.program.encoding;
+        for (register, affinity) in self.registers().range_mut(registers).iter_mut().zip(affinities) {
+            apply_affinity(&mut register.value, *affinity, encoding);
+        }
+    }
+
+    /// `OP_MustBeInt`.
+    pub(super) fn require_integer(&mut self, register: Register, otherwise: Option<Label>) -> Result<(), VmError> {
+        let encoding = self.context.program.encoding;
+        let value = &mut self.registers().get_mut(register).value;
+        match value {
+            // Unlike the affinity it takes -0.0 for an integer.
+            Value::Real(real) if *real == 0.0 => *value = Value::Integer(0),
+            _ => apply_affinity(value, Affinity::Numeric, encoding),
+        }
+        if !matches!(value, Value::Integer(_)) {
+            self.jump(otherwise.ok_or(VmError::NoInteger)?);
+        }
+        Ok(())
+    }
+
+    /// `OP_TypeCheck`.
+    pub(super) fn check_types(
+        &mut self,
+        values: RegisterRange,
+        columns: &[StrictColumn],
+    ) -> Result<(), StatementFailure> {
+        let encoding = self.context.program.encoding;
+        for (register, column) in self.registers().range_mut(values).iter_mut().zip(columns) {
+            if !column.column_type.take(&mut register.value, encoding) {
+                let found = type_name(ValueType::of(register.value.as_value_ref()));
+                return Err(StatementFailure {
+                    error: VmError::Constraint(ConstraintKind::DataType),
+                    clause: ConflictClause::Abort,
+                    message: format!("cannot store {} value in {}", found, column.description),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `OP_MemMax`.
+    pub(super) fn raise_to(&mut self, register: Register, at_least: Register) {
+        let at_least = self.integer(at_least);
+        let encoding = self.context.program.encoding;
+        let main = self.execution.main_registers();
+        let current = integer_of(main.value(register), encoding);
+        main.set(register, Value::Integer(current.max(at_least)));
+    }
+}
+
+/// How many bytes the text or the blob of `value` takes.
+pub(super) fn byte_count(value: ValueRef<'_>) -> usize {
+    match value {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.len(),
+        ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) => 0,
+    }
+}
+
+/// How many values `with_values` lends without an allocation. Few keys and tables have more columns.
+const INLINE_VALUE_COUNT: usize = 8;
+
+/// Lends the values of registers to `job` as the trees and the records take them.
+pub(super) fn with_values<T>(registers: &[SubtypedValue], job: impl FnOnce(&[ValueRef<'_>]) -> T) -> T {
+    let values = registers.iter().map(|register| register.value.as_value_ref());
+    if registers.len() > INLINE_VALUE_COUNT {
+        return job(&values.collect::<Vec<_>>());
+    }
+    let mut inline = [ValueRef::Null; INLINE_VALUE_COUNT];
+    for (slot, value) in inline.iter_mut().zip(values) {
+        *slot = value;
+    }
+    job(&inline[..registers.len()])
+}
+
+/// The rows that `LIMIT` and `OFFSET` need together, -1 for all. `OP_OffsetLimit`.
+pub(super) fn combined_limit(limit: i64, offset: i64) -> i64 {
+    if limit <= 0 {
+        return -1;
+    }
+    limit.checked_add(offset.max(0)).unwrap_or(-1)
+}
+
+/// The text of a value for a message, in which damaged characters are replaced. That of NULL is empty.
+pub(super) fn readable_text(value: ValueRef<'_>, encoding: TextEncoding) -> String {
+    let text = text_of(value, encoding).unwrap_or_default();
+    let unit_of = match encoding {
+        TextEncoding::Utf8 => return String::from_utf8_lossy(&text).into_owned(),
+        TextEncoding::Utf16Le => u16::from_le_bytes,
+        TextEncoding::Utf16Be => u16::from_be_bytes,
+    };
+    let units: Vec<u16> = text.chunks_exact(2).map(|unit| unit_of([unit[0], unit[1]])).collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn is_null(register: &SubtypedValue) -> bool {
+    matches!(register.value, Value::Null)
+}
+
+/// The name of a type in the message of `OP_TypeCheck`. `vdbeMemTypeName` in `vdbe.c`.
+fn type_name(value_type: ValueType) -> &'static str {
+    match value_type {
+        ValueType::Null => "NULL",
+        ValueType::Integer => "INT",
+        ValueType::Real => "REAL",
+        ValueType::Text => "TEXT",
+        ValueType::Blob => "BLOB",
+    }
+}
