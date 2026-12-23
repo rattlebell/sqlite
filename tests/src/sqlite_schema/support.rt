@@ -1,13 +1,14 @@
 //! A connection for the tests: the functions of sqlite3 by their names alone, its collations, and schemas made of CREATE
 //! statements.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::{Collation, SchemaFormat, TextEncoding};
 use rattlebell__sqlite_schema::{
-    prepare, BoundStatement, Catalog, Collations, DatabaseSchema, Environment, FunctionDefinition, FunctionKind,
-    FunctionMatch, FunctionRole, Functions, InlineFunction, ModuleRequest, ModuleTable, Modules, PreparedStatement,
-    SchemaError, SchemaHeader, SchemaRisk, SchemaRow, SchemaSettings, Stability,
+    prepare, Access, Action, Authorization, Authorizer, BoundStatement, Catalog, Collations, DatabaseSchema, Environment,
+    FunctionDefinition, FunctionKind, FunctionMatch, FunctionRole, Functions, InlineFunction, ModuleRequest, ModuleTable,
+    Modules, PreparedStatement, SchemaError, SchemaHeader, SchemaRisk, SchemaRow, SchemaSettings, Stability,
 };
 use rattlebell__sqlite_syntax::{parse, ParseSettings, StatementKind, Text};
 use rattlebell__sqlite_vm::AccumulatorFunction;
@@ -130,7 +131,86 @@ const INLINE_FUNCTIONS: [InlineFunction; 8] = [
 pub struct TestConnection {
     pub catalog: Catalog,
     pub settings: SchemaSettings,
+    /// Who is asked for each access, if anybody is.
+    pub authorizer: Option<TestAuthorizer>,
     functions: TestFunctions,
+}
+
+/// An authorizer that allows every access but some, and writes each one down as the shell does under `.auth on`, such as
+/// `READ 't' 'b' 'main' NULL`.
+pub struct TestAuthorizer {
+    /// The accesses that get another answer, in that form.
+    answers: Vec<(&'static str, Authorization)>,
+    heard: RefCell<Vec<String>>,
+}
+
+impl TestAuthorizer {
+    pub fn new(answers: &[(&'static str, Authorization)]) -> TestAuthorizer {
+        TestAuthorizer { answers: answers.to_vec(), heard: RefCell::new(Vec::new()) }
+    }
+
+    /// The accesses since the last call.
+    pub fn take_heard(&self) -> Vec<String> {
+        self.heard.take()
+    }
+}
+
+impl Authorizer for TestAuthorizer {
+    fn authorize(&self, access: &Access<'_>) -> Authorization {
+        let (action, first, second) = words_of(&access.action);
+        let mut line = action;
+        for word in [first, second, access.database, access.cause] {
+            match word {
+                Some(word) => line.push_str(&format!(" '{}'", word)),
+                None => line.push_str(" NULL"),
+            }
+        }
+        let answer = self.answers.iter().find(|(known, _)| line == *known).map(|(_, answer)| *answer);
+        self.heard.borrow_mut().push(line);
+        answer.unwrap_or(Authorization::Allow)
+    }
+}
+
+/// The name of an action with its two arguments, as `sqlite3_set_authorizer` gives them.
+fn words_of<'a>(action: &Action<'a>) -> (String, Option<&'a Text>, Option<&'a Text>) {
+    let of_schema = |verb: &str, object: &str, is_temporary: bool| {
+        format!("{}_{}{}", verb, if is_temporary { "TEMP_" } else { "" }, object)
+    };
+    match *action {
+        Action::CreateIndex { index, table, is_temporary } => {
+            (of_schema("CREATE", "INDEX", is_temporary), Some(index), Some(table))
+        }
+        Action::CreateTable { table, is_temporary } => (of_schema("CREATE", "TABLE", is_temporary), Some(table), None),
+        Action::CreateTrigger { trigger, table, is_temporary } => {
+            (of_schema("CREATE", "TRIGGER", is_temporary), Some(trigger), Some(table))
+        }
+        Action::CreateView { view, is_temporary } => (of_schema("CREATE", "VIEW", is_temporary), Some(view), None),
+        Action::CreateVirtualTable { table, module } => ("CREATE_VTABLE".to_string(), Some(table), Some(module)),
+        Action::DropIndex { index, table, is_temporary } => {
+            (of_schema("DROP", "INDEX", is_temporary), Some(index), Some(table))
+        }
+        Action::DropTable { table, is_temporary } => (of_schema("DROP", "TABLE", is_temporary), Some(table), None),
+        Action::DropTrigger { trigger, table, is_temporary } => {
+            (of_schema("DROP", "TRIGGER", is_temporary), Some(trigger), Some(table))
+        }
+        Action::DropView { view, is_temporary } => (of_schema("DROP", "VIEW", is_temporary), Some(view), None),
+        Action::DropVirtualTable { table, module } => ("DROP_VTABLE".to_string(), Some(table), Some(module)),
+        Action::AlterTable { database, table } => ("ALTER_TABLE".to_string(), Some(database), Some(table)),
+        Action::Insert { table } => ("INSERT".to_string(), Some(table), None),
+        Action::Update { table, column } => ("UPDATE".to_string(), Some(table), Some(column)),
+        Action::Delete { table } => ("DELETE".to_string(), Some(table), None),
+        Action::Select => ("SELECT".to_string(), None, None),
+        Action::Read { table, column } => ("READ".to_string(), Some(table), Some(column)),
+        Action::CallFunction { function } => ("FUNCTION".to_string(), None, Some(function)),
+        Action::Recurse => ("RECURSIVE".to_string(), None, None),
+        Action::Pragma { name, value } => ("PRAGMA".to_string(), Some(name), value),
+        Action::Transaction { operation } => ("TRANSACTION".to_string(), Some(operation), None),
+        Action::Savepoint { operation, name } => ("SAVEPOINT".to_string(), Some(operation), Some(name)),
+        Action::Attach { file } => ("ATTACH".to_string(), file, None),
+        Action::Detach { database } => ("DETACH".to_string(), database, None),
+        Action::Reindex { index } => ("REINDEX".to_string(), Some(index), None),
+        Action::Analyze { table } => ("ANALYZE".to_string(), Some(table), None),
+    }
 }
 
 impl TestConnection {
@@ -138,7 +218,8 @@ impl TestConnection {
     pub fn with_schema(statements: &[&str]) -> TestConnection {
         let settings = SchemaSettings::default();
         let empty = Catalog::new(Arc::new(empty_schema("main")), Arc::new(empty_schema("temp")));
-        let mut connection = TestConnection { catalog: empty, settings, functions: TestFunctions::new() };
+        let functions = TestFunctions::new();
+        let mut connection = TestConnection { catalog: empty, settings, authorizer: None, functions };
         let main = match connection.schema_of("main", statements) {
             Ok(schema) => schema,
             Err(error) => panic!("{}: {:?}", error, statements),
@@ -158,7 +239,7 @@ impl TestConnection {
             functions: &self.functions,
             collations: &TestCollations,
             modules: &NoModules,
-            authorizer: None,
+            authorizer: self.authorizer.as_ref().map(|authorizer| authorizer as &dyn Authorizer),
             settings: self.settings,
         }
     }

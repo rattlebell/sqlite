@@ -7,12 +7,12 @@ use rattlebell__sqlite_format::{Collation, Value};
 use rattlebell__sqlite_syntax::{Direction, FrameExclusion, FrameUnit, NullsPosition, RaiseAction, Text};
 use rattlebell__sqlite_vm::{Affinity, BinaryOperator, Comparison, UnaryOperator};
 
-use crate::bound::query::BoundSelect;
+use crate::bound::query::{BoundCore, BoundSelect, BoundSourceKind, OrderedValue};
 use crate::bound::{QueryId, SourceId};
 use crate::definition::table::ColumnIndex;
 use crate::environment::FunctionDefinition;
 use crate::error::name::NameFault;
-use crate::error::SchemaError;
+use crate::error::{SchemaError, SchemaErrorKind};
 
 /// An expression in which every name is bound.
 #[derive(Debug, Clone)]
@@ -65,7 +65,7 @@ pub enum BoundExpressionKind {
     },
     /// `x BETWEEN low AND high`, which computes x once.
     Between(Box<BoundBetween>),
-    /// `x IN (…)`
+    /// `x IN (…)`. With one constant in the parentheses it is a `Comparison`, as SQLite has it.
     In(Box<BoundIn>),
     /// `EXISTS (SELECT …)`
     Exists(Box<BoundSubquery>),
@@ -77,12 +77,15 @@ pub enum BoundExpressionKind {
     Aggregate(Box<BoundAggregate>),
     /// The call of a function with OVER.
     Window(Box<BoundWindowCall>),
-    /// The call of a function the connection does not have, in a text of the schema. It is an error only once the
-    /// planner needs its value: `unknown function: name()`.
+    /// The call of a function the connection does not have, in the definition of a table or an index. It is an error only
+    /// once the planner needs its value: `NameFault::UnknownFunction`.
     MissingFunction {
         /// The name.
         name: Text,
     },
+    /// An expression of a definition that SQLite takes and refuses with this fault once a statement needs its value, such
+    /// as a CHECK that is a row value. A read of the table never needs it, so the planner raises the fault.
+    Refused(Box<SchemaErrorKind>),
     /// `CASE … END`
     Case(Box<BoundCase>),
     /// `CAST(x AS type)`
@@ -99,6 +102,182 @@ pub enum BoundExpressionKind {
     Row(Vec<BoundExpression>),
     /// `RAISE(…)`
     Raise(BoundRaise),
+}
+
+/// Where an expression stands inside of another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Position {
+    /// How many expressions and queries are around it.
+    pub(crate) depth: u32,
+    /// Whether one of them is a query.
+    pub(crate) is_in_query: bool,
+}
+
+/// What is left to look at inside of an expression.
+enum Part<'t> {
+    Expression(&'t BoundExpression),
+    Select(&'t BoundSelect),
+}
+
+/// The parts that are left to look at.
+struct OpenParts<'t> {
+    parts: Vec<(Part<'t>, Position)>,
+    /// Where the parts stand that are added next.
+    position: Position,
+}
+
+impl BoundExpression {
+    /// An expression that brings nothing to a comparison.
+    pub(crate) fn plain(kind: BoundExpressionKind) -> BoundExpression {
+        BoundExpression { kind, affinity: None, collation: None }
+    }
+
+    /// Calls `meet` for this expression and for each one inside of it, those of its queries too, in no order that means
+    /// anything. It needs no stack, however deep they nest.
+    pub(crate) fn try_for_each<Stop>(
+        &self,
+        mut meet: impl FnMut(&BoundExpression, Position) -> Result<(), Stop>,
+    ) -> Result<(), Stop> {
+        let position = Position { depth: 0, is_in_query: false };
+        let mut open = OpenParts { parts: vec![(Part::Expression(self), position)], position };
+        while let Some((part, position)) = open.parts.pop() {
+            open.position = Position { depth: position.depth + 1, ..position };
+            match part {
+                Part::Expression(expression) => {
+                    meet(expression, position)?;
+                    open.add_operands(expression);
+                }
+                Part::Select(select) => {
+                    open.position.is_in_query = true;
+                    open.add_select(select);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'t> OpenParts<'t> {
+    fn add(&mut self, expression: &'t BoundExpression) {
+        self.parts.push((Part::Expression(expression), self.position));
+    }
+
+    fn add_all(&mut self, expressions: impl IntoIterator<Item = &'t BoundExpression>) {
+        for expression in expressions {
+            self.add(expression);
+        }
+    }
+
+    fn add_operands(&mut self, expression: &'t BoundExpression) {
+        match &expression.kind {
+            BoundExpressionKind::Literal(_)
+            | BoundExpressionKind::Parameter(_)
+            | BoundExpressionKind::Column(_)
+            | BoundExpressionKind::MissingFunction { .. }
+            | BoundExpressionKind::Refused(_)
+            | BoundExpressionKind::Raise(BoundRaise::Ignore) => {}
+            BoundExpressionKind::Unary { operand, .. }
+            | BoundExpressionKind::Negate(operand)
+            | BoundExpressionKind::Plus(operand)
+            | BoundExpressionKind::NullTest { operand, .. }
+            | BoundExpressionKind::Cast { operand, .. }
+            | BoundExpressionKind::Collate(operand)
+            | BoundExpressionKind::Raise(BoundRaise::Error { message: operand, .. }) => self.add(operand),
+            BoundExpressionKind::Binary { left, right, .. } => {
+                self.add(left);
+                self.add(right);
+            }
+            BoundExpressionKind::Comparison(comparison) => {
+                self.add(&comparison.left);
+                self.add(&comparison.right);
+            }
+            BoundExpressionKind::Between(between) => {
+                self.add_all([&between.operand, &between.low, &between.high]);
+            }
+            BoundExpressionKind::In(membership) => {
+                self.add(&membership.operand);
+                match &membership.set {
+                    BoundInSet::List(values) => self.add_all(values),
+                    BoundInSet::Query(subquery) => self.add_query(&subquery.query),
+                }
+            }
+            BoundExpressionKind::Exists(subquery) | BoundExpressionKind::Subquery(subquery) => {
+                self.add_query(&subquery.query);
+            }
+            BoundExpressionKind::Call(call) => self.add_all(&call.arguments),
+            BoundExpressionKind::Aggregate(call) => {
+                self.add_all(&call.arguments);
+                self.add_terms(&call.order_by);
+                self.add_all(&call.filter);
+            }
+            BoundExpressionKind::Window(call) => {
+                self.add_all(&call.arguments);
+                self.add_all(&call.filter);
+                self.add_terms(&call.window.partition_by);
+                self.add_terms(&call.window.order_by);
+                for bound in [&call.window.frame.start, &call.window.frame.end] {
+                    match bound {
+                        BoundFrameBound::Preceding(distance) | BoundFrameBound::Following(distance) => {
+                            self.add(distance);
+                        }
+                        BoundFrameBound::Unbounded | BoundFrameBound::CurrentRow => {}
+                    }
+                }
+            }
+            BoundExpressionKind::Case(case) => {
+                self.add_all(&case.operand);
+                for branch in &case.branches {
+                    self.add(&branch.when);
+                    self.add(&branch.then);
+                }
+                self.add_all(&case.otherwise);
+            }
+            BoundExpressionKind::Row(values) => self.add_all(values),
+        }
+    }
+
+    fn add_query(&mut self, select: &'t BoundSelect) {
+        self.parts.push((Part::Select(select), self.position));
+    }
+
+    fn add_select(&mut self, select: &'t BoundSelect) {
+        self.add_core(&select.first);
+        for compound in &select.compounds {
+            self.add_core(&compound.core);
+        }
+        for term in &select.order_by {
+            if let OrderedValue::Expression(expression) = &term.value {
+                self.add(expression);
+            }
+        }
+        if let Some(limit) = &select.limit {
+            self.add(&limit.count);
+            self.add_all(&limit.offset);
+        }
+    }
+
+    fn add_core(&mut self, core: &'t BoundCore) {
+        let query = match core {
+            BoundCore::Values(rows) => return rows.iter().for_each(|row| self.add_all(row)),
+            BoundCore::Query(query) => query,
+        };
+        for source in &query.sources {
+            self.add_all(&source.conditions);
+            match &source.kind {
+                BoundSourceKind::Virtual { arguments, .. } => self.add_all(arguments),
+                BoundSourceKind::Query { query, .. } => self.add_query(query),
+                BoundSourceKind::Table { .. } | BoundSourceKind::Recursive(_) => {}
+            }
+        }
+        self.add_all(&query.results);
+        self.add_all(&query.filter);
+        self.add_terms(&query.group_by);
+        self.add_all(&query.having);
+    }
+
+    fn add_terms(&mut self, terms: &'t [SortTerm]) {
+        self.add_all(terms.iter().map(|term| &term.expression));
+    }
 }
 
 /// The collation an expression brings to a comparison.
@@ -215,9 +394,9 @@ pub struct BoundIn {
 /// Where `IN` looks.
 #[derive(Debug, Clone)]
 pub enum BoundInSet {
-    /// A list, which may be empty.
+    /// A list of values.
     List(Vec<BoundExpression>),
-    /// A query. `x IN table` is one over all columns of the table.
+    /// A query. `x IN table` is one over all columns of the table, and `(a, b) IN ((1, 2), (3, 4))` is VALUES.
     Query(BoundSubquery),
 }
 
