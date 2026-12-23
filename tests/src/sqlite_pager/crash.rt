@@ -165,6 +165,15 @@ fn cut(pager: &mut Pager, _page_size: u32) -> Result<(), PagerError> {
     pager.commit()
 }
 
+/// Changes five pages of a database of at least six, and leaves its size.
+fn refill(pager: &mut Pager, _page_size: u32) -> Result<(), PagerError> {
+    pager.begin_write(WriteIntent::Reserved)?;
+    for number in 2..=6 {
+        fill_unseen(pager, number, 0xa0 + number as u8)?;
+    }
+    pager.commit()
+}
+
 fn convert_to_log(pager: &mut Pager, _page_size: u32) -> Result<(), PagerError> {
     pager.end_read()?;
     pager.convert_to(FormatVersion::WriteAheadLog)
@@ -401,72 +410,166 @@ fn check_power_loss_after_stop(mode: JournalMode) {
 #[derive(Debug, Clone, Copy)]
 enum LastCall {
     Commit,
-    Checkpoint,
+    Checkpoint(CheckpointMode),
     Drop,
+}
+
+/// The calls that copy the log.
+const COPYING_CALLS: [LastCall; 3] = [
+    LastCall::Checkpoint(CheckpointMode::Passive),
+    LastCall::Checkpoint(CheckpointMode::Truncate),
+    LastCall::Drop,
+];
+
+const LAST_CALLS: [LastCall; 4] = [
+    LastCall::Commit,
+    LastCall::Checkpoint(CheckpointMode::Passive),
+    LastCall::Checkpoint(CheckpointMode::Truncate),
+    LastCall::Drop,
+];
+
+/// A commit with the checkpoint behind it, each at a level of its own.
+#[derive(Clone, Copy)]
+struct CopiedCommit {
+    commit: Step,
+    synchronous: Synchronous,
+    checkpoint: (Synchronous, CheckpointMode),
+}
+
+/// The commit `commit` at `synchronous`, with a checkpoint at the level and of the mode of `checkpoint` behind it.
+fn copied(commit: Step, synchronous: Synchronous, checkpoint: (Synchronous, CheckpointMode)) -> CopiedCommit {
+    CopiedCommit { commit, synchronous, checkpoint }
+}
+
+/// How the level of a database in WAL mode rises to `Full`.
+#[derive(Clone)]
+struct Raise {
+    /// The level at which the database is made and the log opens.
+    first_level: Synchronous,
+    before: Vec<CopiedCommit>,
+    /// Whether the program then crashes and the next one opens at `Full` what the system still holds.
+    has_crash: bool,
+    /// The commits at `Full`.
+    behind: &'static [Step],
+    page_count: usize,
 }
 
 /// The level rises from `Off`, which leaves everything to the system. From the first commit, checkpoint, or drop at the
 /// new level on, no power loss may take back a commit: neither one in the log, nor one that a checkpoint under `Off`
-/// copied into the file, nor by a journal that comes back.
+/// copied into the file, nor by a journal or an older log that comes back.
 fn check_raised_level(mode: JournalMode) {
-    for last_call in [LastCall::Commit, LastCall::Checkpoint, LastCall::Drop] {
-        check_raise(mode, Synchronous::Off, &[], &[grow], last_call, 12);
+    let uncopied = Raise {
+        first_level: Synchronous::Off,
+        before: Vec::new(),
+        has_crash: false,
+        behind: &[grow],
+        page_count: 12,
+    };
+    for last_call in LAST_CALLS {
+        check_raise(mode, &uncopied, last_call);
     }
     // Under `Full` the log opens over a file that is durable, until a checkpoint under `Off` writes into it.
-    for first_level in [Synchronous::Off, Synchronous::Full] {
-        for last_call in [LastCall::Commit, LastCall::Checkpoint, LastCall::Drop] {
-            check_raise(mode, first_level, &[grow], &[cut], last_call, 6);
-        }
-        for last_call in [LastCall::Checkpoint, LastCall::Drop] {
-            check_raise(mode, first_level, &[grow], &[], last_call, 12);
+    // Behind the raise the database of twelve pages is cut to six, and that of six stays as large.
+    let cases: [(Synchronous, Vec<CopiedCommit>, usize, &'static [Step]); 5] = [
+        (
+            Synchronous::Off,
+            vec![copied(grow, Synchronous::Off, (Synchronous::Off, CheckpointMode::Passive))],
+            12,
+            &[cut],
+        ),
+        (
+            Synchronous::Full,
+            vec![copied(grow, Synchronous::Off, (Synchronous::Off, CheckpointMode::Passive))],
+            12,
+            &[cut],
+        ),
+        // The log has the commit durably, but is cut before the file has it so.
+        (
+            Synchronous::Full,
+            vec![copied(grow, Synchronous::Full, (Synchronous::Off, CheckpointMode::Truncate))],
+            12,
+            &[cut],
+        ),
+        // The log has the first commit durably, and the second one starts it anew over the frames of that.
+        (
+            Synchronous::Full,
+            vec![
+                copied(grow, Synchronous::Full, (Synchronous::Full, CheckpointMode::Passive)),
+                copied(cut, Synchronous::Off, (Synchronous::Off, CheckpointMode::Passive)),
+            ],
+            6,
+            &[refill],
+        ),
+        // As the case before it, but the log ends empty.
+        (
+            Synchronous::Full,
+            vec![
+                copied(grow, Synchronous::Full, (Synchronous::Full, CheckpointMode::Passive)),
+                copied(cut, Synchronous::Off, (Synchronous::Off, CheckpointMode::Truncate)),
+            ],
+            6,
+            &[refill],
+        ),
+    ];
+    for (first_level, before, page_count, behind) in cases {
+        for has_crash in [false, true] {
+            let raise = Raise { first_level, before: before.clone(), has_crash, behind: &[], page_count };
+            for last_call in COPYING_CALLS {
+                check_raise(mode, &raise, last_call);
+            }
+            let raise = Raise { behind, page_count: 6, ..raise };
+            for last_call in LAST_CALLS {
+                check_raise(mode, &raise, last_call);
+            }
         }
     }
 }
 
-/// Holds the above for a log that opens under `first_level`, `commits_before` under `Off`, each with a checkpoint, and
-/// `commits_behind` at the new level, which leave `page_count` pages.
-fn check_raise(
-    mode: JournalMode,
-    first_level: Synchronous,
-    commits_before: &[Step],
-    commits_behind: &[Step],
-    last_call: LastCall,
-    page_count: usize,
-) {
-    let writer = Setup::over_log(mode, first_level, 0);
+fn check_raise(mode: JournalMode, raise: &Raise, last_call: LastCall) {
+    let writer = Setup::over_log(mode, raise.first_level, 0);
     let reader = Setup::over_log(mode, Synchronous::Full, 0);
     let vfs = CrashVfs::new(1);
     let mut pager = writer.open(&vfs).unwrap();
     create(&mut pager, writer.page_size).unwrap();
     convert_to_log(&mut pager, writer.page_size).unwrap();
+    // The log opens.
     pager.begin_read().unwrap();
-    pager.change_settings(|settings| settings.synchronous = Synchronous::Off);
-    for commit in commits_before {
-        commit(&mut pager, writer.page_size).unwrap();
+    for copied in &raise.before {
+        pager.change_settings(|settings| settings.synchronous = copied.synchronous);
+        (copied.commit)(&mut pager, writer.page_size).unwrap();
         pager.end_read().unwrap();
-        pager.checkpoint(CheckpointMode::Passive).unwrap();
+        let (synchronous, mode) = copied.checkpoint;
+        pager.change_settings(|settings| settings.synchronous = synchronous);
+        pager.checkpoint(mode).unwrap();
     }
-    pager.begin_read().unwrap();
+    if raise.has_crash {
+        // The drop then does nothing, and what nobody synced is still not durable.
+        vfs.stop_at(0);
+        drop(pager);
+        vfs.stop_at(usize::MAX);
+        pager = reader.open(&vfs).unwrap();
+    }
     pager.change_settings(|settings| settings.synchronous = Synchronous::Full);
-    for commit in commits_behind {
+    for commit in raise.behind {
         commit(&mut pager, writer.page_size).unwrap();
     }
+    pager.begin_read().unwrap();
     let committed = pages_of(&mut pager).unwrap();
-    assert_eq!(committed.len(), page_count);
+    assert_eq!(committed.len(), raise.page_count);
     pager.end_read().unwrap();
     match last_call {
         LastCall::Commit => {}
-        LastCall::Checkpoint => {
-            pager.checkpoint(CheckpointMode::Truncate).unwrap();
+        LastCall::Checkpoint(mode) => {
+            pager.checkpoint(mode).unwrap();
         }
         LastCall::Drop => drop(pager),
     }
+    let copied: Vec<_> = raise.before.iter().map(|copied| (copied.synchronous, copied.checkpoint)).collect();
+    let context = (mode, raise.first_level, copied, raise.has_crash, raise.behind.len(), last_call);
     for crash in [Crash::OrderedPowerLoss, Crash::PowerLoss] {
         for seed in 0..200 {
             let left = reader.read(&vfs.after_crash(crash, seed));
-            let commits = (commits_before.len(), commits_behind.len());
-            let context = (mode, first_level, commits, last_call, crash, seed);
-            assert!(left.as_ref() == Some(&committed), "{:?}", context);
+            assert!(left.as_ref() == Some(&committed), "{:?}", (&context, crash, seed));
         }
     }
 }
