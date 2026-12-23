@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { startLiveProgram } from './live-program.mjs';
+
+const DATABASE_NAME = 'test.db';
+const SQLITE_ANSWER_END = '-- end of the answer';
+
+const readSqliteAnswer = async (readLine) =>
+{
+  const lines = [];
+
+  for (let line = await readLine(); line !== SQLITE_ANSWER_END; line = await readLine())
+  {
+    lines.push(line);
+  }
+
+  return lines.join('\n');
+};
+
+// What one case works with: a folder of its own with one database, the programs it starts on that, and the steps it
+// took. programs holds the paths sqlite3 and testProgram.
+export const openBench = async (programs) =>
+{
+  const folder = await mkdtemp(join(tmpdir(), 'sqlite-interop-'));
+  const databasePath = join(folder, DATABASE_NAME);
+  const steps = [];
+  const started = [];
+
+  const startProgram = (params) =>
+  {
+    const program = startLiveProgram({
+      ...params,
+      folder: folder,
+      note: (step) => steps.push(step),
+    });
+    started.push(program);
+
+    return program;
+  };
+
+  return {
+    steps: steps,
+    databasePath: databasePath,
+    journalPath: `${databasePath}-journal`,
+    walPath: `${databasePath}-wal`,
+
+    // -init keeps the settings of the user of the machine out.
+    startSqlite: () =>
+      startProgram({
+        name: 'sqlite3',
+        file: programs.sqlite3,
+        arguments: ['-batch', '-init', '/dev/null', DATABASE_NAME],
+        formatCommand: (sql) => `${sql}\n.print ${SQLITE_ANSWER_END}`,
+        readAnswer: readSqliteAnswer,
+      }),
+
+    // cacheLimit is the number of pages the pager keeps in memory; past it, changed pages go into the file.
+    startPager: async (settings = {}) =>
+    {
+      const pager = startProgram({
+        name: 'pager',
+        file: programs.testProgram,
+        arguments: ['interop'],
+        formatCommand: (command) => `pager ${command}`,
+        readAnswer: (readLine) => readLine(),
+      });
+      const { journalMode = 'delete', cacheLimit = 500 } = settings;
+      await expectAnswer(pager, `open ${DATABASE_NAME} ${journalMode} ${cacheLimit}`, 'ok');
+
+      return pager;
+    },
+
+    close: async () =>
+    {
+      await Promise.all(started.map((program) => program.kill()));
+      await rm(folder, { recursive: true, force: true });
+    },
+  };
+};
+
+export const expectAnswer = async (program, command, expected) =>
+{
+  assert.equal(await program.ask(command), expected, `the answer of ${program.name} to "${command}"`);
+};
+
+// The pages of the database file, each in hex.
+export const loadFilePages = async (bench, pageSize) =>
+{
+  const file = await readFile(bench.databasePath);
+  assert.equal(file.length % pageSize, 0, 'the bytes of the file behind its last whole page');
+
+  return Array.from({ length: file.length / pageSize }, (_, i) =>
+    file.subarray(i * pageSize, (i + 1) * pageSize).toString('hex'),
+  );
+};
+
+export const expectFilePages = async (bench, pageSize, expectedPages) =>
+{
+  const pages = await loadFilePages(bench, pageSize);
+  assert.equal(pages.length, expectedPages.length, 'the number of pages in the file');
+
+  for (const [i, expectedPage] of expectedPages.entries())
+  {
+    assert.equal(pages[i], expectedPage, `page ${i + 1} of the file`);
+  }
+};
+
+// Needs a pager in a transaction.
+export const expectPagerPages = async (pager, expectedPages) =>
+{
+  await expectAnswer(pager, 'page_count', `ok ${expectedPages.length}`);
+
+  for (const [i, expectedPage] of expectedPages.entries())
+  {
+    await expectAnswer(pager, `read ${i + 1}`, `ok ${expectedPage}`);
+  }
+};
+
+export const loadFile = async (path) =>
+{
+  return existsSync(path) ? (await readFile(path)).toString('hex') : 'no such file';
+};
