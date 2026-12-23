@@ -1,0 +1,117 @@
+#![dialect(Rust)]
+
+use std::convert::Infallible;
+
+use rattlebell__sqlite_syntax::{Expression, ExpressionKind, GeneratedStorage, Limit, Limits};
+
+use crate::define::OwnColumns;
+use crate::definition::table::{ColumnIndex, ColumnValue, Table};
+use crate::error::definition::DefinitionFault;
+use crate::walk::{walk_expression, Node, Step, Visitor};
+
+/// Refuses virtual columns that need their own value, and those that need one another too often. SQLite finds both as it
+/// compiles `SELECT * FROM` the new table, so it takes a loop through a stored column, and any loop in a schema it reads:
+/// whoever computes a generated column has to look out for them. `sqlite3EndTable` in `build.c`,
+/// `sqlite3ExprCodeGetColumnOfTable` in `expr.c`.
+pub(super) fn check_generated_columns(
+    table: &Table,
+    own_columns: &OwnColumns,
+    limits: &Limits,
+) -> Result<(), DefinitionFault> {
+    let needs: Vec<Vec<usize>> = table
+        .columns
+        .iter()
+        .map(|column| match &column.value {
+            ColumnValue::Generated { expression, storage: GeneratedStorage::Virtual } => {
+                virtual_columns_in(&expression.expression, table, own_columns)
+            }
+            ColumnValue::Generated { .. } | ColumnValue::Given { .. } => Vec::new(),
+        })
+        .collect();
+    let depths = depths_of(&needs);
+    if let Some(last) = depths.iter().rposition(|depth| depth.is_none()) {
+        let column = table.columns[repeated_column(last, &needs, &depths)].name.clone();
+        return Err(DefinitionFault::GeneratedColumnLoop { column });
+    }
+    let deepest = depths.into_iter().flatten().max().unwrap_or(0);
+    if deepest > limits.get(Limit::ExpressionDepth) as usize {
+        return Err(DefinitionFault::GeneratedColumnsTooDeep);
+    }
+    Ok(())
+}
+
+/// How many columns stand above one another in what each column needs, itself among them, or `None` for one that leads
+/// into a loop. The work grows with the names in the expressions, however often they meet.
+fn depths_of(needs: &[Vec<usize>]) -> Vec<Option<usize>> {
+    let mut open_needs: Vec<usize> = needs.iter().map(|needed| needed.len()).collect();
+    let mut needed_by: Vec<Vec<usize>> = vec![Vec::new(); needs.len()];
+    for (column, needed) in needs.iter().enumerate() {
+        for &other in needed {
+            needed_by[other].push(column);
+        }
+    }
+    let mut depths = vec![None; needs.len()];
+    let mut ready: Vec<usize> = (0..needs.len()).filter(|&column| open_needs[column] == 0).collect();
+    while let Some(column) = ready.pop() {
+        let below = needs[column].iter().filter_map(|&other| depths[other]).max().unwrap_or(0);
+        depths[column] = Some(below + 1);
+        for &user in &needed_by[column] {
+            open_needs[user] -= 1;
+            if open_needs[user] == 0 {
+                ready.push(user);
+            }
+        }
+    }
+    depths
+}
+
+/// The column that SQLite names for a loop: it follows each name from the last column on and overwrites its message with
+/// every loop it comes by, so it is the one that the last name of each expression leads back to.
+fn repeated_column(start: usize, needs: &[Vec<usize>], depths: &[Option<usize>]) -> usize {
+    let mut is_open = vec![false; needs.len()];
+    let mut column = start;
+    while !is_open[column] {
+        is_open[column] = true;
+        let last = needs[column].iter().rev().find(|&&other| depths[other].is_none());
+        // A column that leads into a loop needs one that does.
+        let Some(&next) = last else {
+            break;
+        };
+        column = next;
+    }
+    column
+}
+
+/// The virtual columns that an expression names, in the order it does.
+fn virtual_columns_in(expression: &Expression, table: &Table, own_columns: &OwnColumns) -> Vec<usize> {
+    let mut search = VirtualColumns { table, own_columns, found: Vec::new() };
+    let walked = walk_expression(expression, &mut search);
+    debug_assert!(walked.is_ok());
+    search.found
+}
+
+struct VirtualColumns<'t> {
+    table: &'t Table,
+    own_columns: &'t OwnColumns,
+    found: Vec<usize>,
+}
+
+impl VirtualColumns<'_> {
+    fn is_virtual(&self, column: ColumnIndex) -> bool {
+        !self.table.columns[column.position()].is_stored()
+    }
+}
+
+impl<'a> Visitor<'a> for VirtualColumns<'_> {
+    type Stop = Infallible;
+
+    fn visit(&mut self, node: Node<'a>) -> Result<Step, Infallible> {
+        if let Node::Expression(Expression { kind: ExpressionKind::Column(reference), .. }) = node {
+            let column = self.own_columns.find(reference.name.text());
+            if let Some(column) = column.filter(|column| self.is_virtual(*column)) {
+                self.found.push(column.position());
+            }
+        }
+        Ok(Step::Into)
+    }
+}
