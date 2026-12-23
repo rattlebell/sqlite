@@ -5,17 +5,29 @@ import {
   expectAnswer,
   expectFilePages,
   expectPagerPages,
+  expectPagesInTransaction,
   expectText,
   loadFile,
   loadFilePages,
   loadPagerPages,
+  NO_FILE,
 } from '../bench.mjs';
-import { commitText, createPagerWriter, createSqliteWriter, createWalNotes, expectWholeFile } from '../logs.mjs';
-import { createNotes, expectNotes, NEW_TEXT } from '../notes.mjs';
+import {
+  commitHeaderField,
+  commitText,
+  createPagerWriter,
+  createSqliteWriter,
+  createWalNotes,
+  expectWholeFile,
+  FRAME_HEADER_LENGTH,
+  loadLogSize,
+  LOG_HEADER_LENGTH,
+  startSqliteOnCopy,
+} from '../logs.mjs';
+import { expectNotes, NEW_TEXT, replaceTextBySql, startSqliteWithNotes } from '../notes.mjs';
 
 const PAGE_SIZE = 1024;
 const CACHE_LIMIT = 500;
-const NO_FILE = 'no such file';
 
 const synchronousNames = ['off', 'normal', 'full', 'extra'];
 const checkpointModes = ['passive', 'full', 'restart', 'truncate'];
@@ -36,9 +48,7 @@ const expectModeAndNotes = async (bench, mode, text) =>
 
 const checkConversionToWal = async (bench) =>
 {
-  const sqlite = bench.startSqlite();
-  await expectAnswer(sqlite, `PRAGMA page_size = ${PAGE_SIZE};`, '');
-  await createNotes(sqlite);
+  const sqlite = await startSqliteWithNotes(bench, PAGE_SIZE);
   const writer = await createPagerWriter(bench, CACHE_LIMIT);
   await expectAnswer(writer.program, 'checkpoint passive', 'ok none');
   await expectAnswer(writer.program, 'convert_to wal', 'ok');
@@ -95,30 +105,22 @@ const checkConversionToRollback = async (bench, openLog) =>
 // The pager keeps its cache over both changes, and sees what sqlite3 wrote in each mode.
 const checkConversionsBySqlite = async (bench) =>
 {
-  const sqlite = bench.startSqlite();
-  await expectAnswer(sqlite, `PRAGMA page_size = ${PAGE_SIZE};`, '');
-  await createNotes(sqlite);
+  const sqlite = await startSqliteWithNotes(bench, PAGE_SIZE);
   const pager = await bench.startPager();
-  await expectAnswer(pager, 'begin read', 'ok');
-  await expectPagerPages(pager, await loadFilePages(bench, PAGE_SIZE));
-  await expectAnswer(pager, 'end', 'ok');
+  await expectPagesInTransaction(pager, await loadFilePages(bench, PAGE_SIZE));
 
   await expectAnswer(sqlite, 'PRAGMA journal_mode = wal;', 'wal');
-  await expectAnswer(sqlite, `UPDATE note SET body = '${NEW_TEXT}' || substr(body, 5);`, '');
+  await replaceTextBySql(sqlite, NEW_TEXT);
   await expectAnswer(sqlite, 'PRAGMA journal_mode = delete;', 'delete');
-  await expectAnswer(pager, 'begin read', 'ok');
-  await expectPagerPages(pager, await loadFilePages(bench, PAGE_SIZE));
+  await expectPagesInTransaction(pager, await loadFilePages(bench, PAGE_SIZE));
   await expectNotes(sqlite, NEW_TEXT);
-  await expectAnswer(pager, 'end', 'ok');
   await expectAnswer(pager, 'checkpoint passive', 'ok none');
 
   await expectAnswer(sqlite, 'PRAGMA journal_mode = wal;', 'wal');
-  await expectAnswer(sqlite, `UPDATE note SET body = 'cccc' || substr(body, 5);`, '');
+  await replaceTextBySql(sqlite, 'cccc');
   await sqlite.finish();
   await expectNoLog(bench, 'behind sqlite3');
-  await expectAnswer(pager, 'begin read', 'ok');
-  await expectPagerPages(pager, await loadFilePages(bench, PAGE_SIZE));
-  await expectAnswer(pager, 'end', 'ok');
+  await expectPagesInTransaction(pager, await loadFilePages(bench, PAGE_SIZE));
   await expectAnswer(pager, 'checkpoint passive', 'ok 0|0|0');
   await pager.finish();
   await expectModeAndNotes(bench, 'wal', 'cccc');
@@ -135,8 +137,7 @@ const checkCleanEnd = async (bench, synchronous) =>
   await writer.program.finish();
   await expectNoLog(bench, 'behind the pager');
 
-  const copy = await bench.copyDatabase('copy.db');
-  const sqlite = bench.startSqlite('copy.db');
+  const { copy, sqlite } = await startSqliteOnCopy(bench);
   await expectNotes(sqlite, NEW_TEXT);
   await expectAnswer(sqlite, 'PRAGMA user_version; PRAGMA journal_mode;', '7\nwal');
   await expectWholeFile(copy, sqlite, PAGE_SIZE);
@@ -148,9 +149,7 @@ const checkStaleIndex = async (bench) =>
   const pager = await openLogOfKilledSqlite(bench);
   const staleIndex = await loadFile(bench.shmPath);
   assert.notEqual(staleIndex, NO_FILE);
-  await expectAnswer(pager, 'begin reserved', 'ok');
-  await expectAnswer(pager, 'set user_version 7', 'ok');
-  await expectAnswer(pager, 'commit', 'ok');
+  await commitHeaderField(pager, 'user_version', 7);
   await pager.finish();
   await expectNoLog(bench, 'behind the pager');
   expectText(await loadFile(bench.shmPath), staleIndex, 'the index behind the pager');
@@ -168,7 +167,7 @@ const expectSameCheckpoint = async (params) =>
   const answer = await sqlite.ask(`PRAGMA wal_checkpoint(${mode});`);
   await expectAnswer(pager, `checkpoint ${mode}`, `ok ${answer}`);
   await expectFilePages(bench, PAGE_SIZE, await loadFilePages(copy, PAGE_SIZE));
-  assert.equal((await stat(bench.walPath)).size, (await stat(copy.walPath)).size, 'the bytes of the log');
+  assert.equal(await loadLogSize(bench), await loadLogSize(copy), 'the bytes of the log');
 };
 
 // Both begin with the same files, and give the same answers and leave the same pages: at first, at once again, and
@@ -176,17 +175,13 @@ const expectSameCheckpoint = async (params) =>
 const checkCheckpoint = async (bench, mode, openLog) =>
 {
   const pager = await openLog(bench);
-  const copy = await bench.copyDatabase('copy.db');
-  const sqlite = bench.startSqlite('copy.db');
+  const { copy, sqlite } = await startSqliteOnCopy(bench);
   const params = { bench: bench, copy: copy, pager: pager, sqlite: sqlite, mode: mode };
   await expectSameCheckpoint(params);
   await expectSameCheckpoint(params);
 
   await expectAnswer(sqlite, 'PRAGMA user_version = 7;', '');
-  await expectAnswer(pager, 'begin reserved', 'ok');
-  await expectAnswer(pager, 'set user_version 7', 'ok');
-  await expectAnswer(pager, 'commit', 'ok');
-  await expectAnswer(pager, 'end', 'ok');
+  await commitHeaderField(pager, 'user_version', 7);
   await expectSameCheckpoint(params);
 
   await pager.kill();
@@ -203,8 +198,7 @@ const checkShrinkingCheckpoint = async (bench) =>
   await writer.program.kill();
   const sizeBefore = (await stat(bench.databasePath)).size;
 
-  const copy = await bench.copyDatabase('copy.db');
-  const sqlite = bench.startSqlite('copy.db');
+  const { copy, sqlite } = await startSqliteOnCopy(bench);
   const pager = await bench.startPager();
   await expectSameCheckpoint({ bench: bench, copy: copy, pager: pager, sqlite: sqlite, mode: 'passive' });
   assert.ok((await stat(bench.databasePath)).size < sizeBefore, 'the file is smaller');
@@ -218,7 +212,7 @@ const checkAutoCheckpoint = async (bench) =>
   await commitText(writer, NEW_TEXT);
   await expectFilePages(bench, PAGE_SIZE, pagesBefore);
 
-  const frameCount = ((await stat(bench.walPath)).size - 32) / (24 + PAGE_SIZE);
+  const frameCount = ((await loadLogSize(bench)) - LOG_HEADER_LENGTH) / (FRAME_HEADER_LENGTH + PAGE_SIZE);
   await expectAnswer(writer.program, `change auto_checkpoint_frames ${frameCount + 2}`, 'ok');
   await writer.setVersionAlone(6);
   await expectFilePages(bench, PAGE_SIZE, pagesBefore);

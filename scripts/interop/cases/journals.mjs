@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict';
 import { stat } from 'node:fs/promises';
 
-import { expectAnswer, expectFilePages, expectPagerPages, loadFilePages } from '../bench.mjs';
-import { createNotes, expectNotes, NEW_TEXT, OLD_TEXT, replaceText } from '../notes.mjs';
+import { expectAnswer, expectFilePages, expectPagesInTransaction, loadFilePages } from '../bench.mjs';
+import {
+  expectNotes,
+  NEW_TEXT,
+  OLD_TEXT,
+  replaceText,
+  replaceTextBySql,
+  startSqliteWithNotes,
+} from '../notes.mjs';
 
 const PAGE_SIZE = 1024;
 
@@ -13,9 +20,7 @@ const journalModes = ['delete', 'truncate', 'persist'];
 
 const createDatabase = async (bench) =>
 {
-  const sqlite = bench.startSqlite();
-  await expectAnswer(sqlite, `PRAGMA page_size = ${PAGE_SIZE};`, '');
-  await createNotes(sqlite);
+  const sqlite = await startSqliteWithNotes(bench, PAGE_SIZE);
   await sqlite.finish();
 };
 
@@ -60,15 +65,14 @@ const checkRecoveryByPager = async (bench, journalMode) =>
   await expectAnswer(sqlite, 'VACUUM; PRAGMA freelist_count;', '0');
   const pagesBefore = await loadFilePages(bench, PAGE_SIZE);
 
-  await expectAnswer(sqlite, `BEGIN; UPDATE note SET body = '${NEW_TEXT}' || substr(body, 5);`, '');
+  await expectAnswer(sqlite, 'BEGIN;', '');
+  await replaceTextBySql(sqlite, NEW_TEXT);
   await expectAnswer(sqlite, 'INSERT INTO note(body) SELECT body FROM note;', '');
   await sqlite.kill();
   await expectHalfWritten(bench, pagesBefore);
 
   const pager = await bench.startPager({ journalMode: journalMode });
-  await expectAnswer(pager, 'begin read', 'ok');
-  await expectPagerPages(pager, pagesBefore);
-  await expectAnswer(pager, 'end', 'ok');
+  await expectPagesInTransaction(pager, pagesBefore);
   await expectFilePages(bench, PAGE_SIZE, pagesBefore);
 
   await expectNotes(bench.startSqlite(), OLD_TEXT);

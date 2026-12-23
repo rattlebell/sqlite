@@ -94,7 +94,7 @@ const checkBatchesBetweenKills = async (bench, layout, seed) =>
 
   for (const [round, schemaCookie] of schemaCookies.entries())
   {
-    const batch = () => buildBatch(random, model, layout, round);
+    const buildNextBatch = () => buildBatch(random, model, layout, round);
 
     if (round % 2 === 0)
     {
@@ -110,7 +110,7 @@ const checkBatchesBetweenKills = async (bench, layout, seed) =>
         await loadSqliteEntries(sqlite, model);
       }
 
-      await createSqliteStore(sqlite).applyBatch(batch(), schemaCookie);
+      await createSqliteStore(sqlite).applyBatch(buildNextBatch(), schemaCookie);
       const entriesByTree = await loadSqliteEntries(sqlite, model);
       await sqlite.kill();
 
@@ -121,7 +121,7 @@ const checkBatchesBetweenKills = async (bench, layout, seed) =>
     else
     {
       const trees = await bench.startTrees(layout);
-      await createTreesStore(trees, layout.encoding).applyBatch(batch(), schemaCookie);
+      await createTreesStore(trees, layout.encoding).applyBatch(buildNextBatch(), schemaCookie);
       await trees.kill();
     }
 

@@ -6,6 +6,8 @@ import { join } from 'node:path';
 
 import { startLiveProgram } from './live-program.mjs';
 
+export const NO_FILE = 'no such file';
+
 const DATABASE_NAME = 'test.db';
 const SQLITE_ANSWER_END = '-- end of the answer';
 const SHOWN_LENGTH = 160;
@@ -232,7 +234,15 @@ export const expectPagerPages = async (pager, expectedPages) =>
   }
 };
 
+export const expectPagesInTransaction = async (pager, expectedPages) =>
+{
+  await expectAnswer(pager, 'begin read', 'ok');
+  await expectPagerPages(pager, expectedPages);
+  await expectAnswer(pager, 'end', 'ok');
+};
+
+// The bytes of the file in hex, or NO_FILE.
 export const loadFile = async (path) =>
 {
-  return existsSync(path) ? (await readFile(path)).toString('hex') : 'no such file';
+  return existsSync(path) ? (await readFile(path)).toString('hex') : NO_FILE;
 };
