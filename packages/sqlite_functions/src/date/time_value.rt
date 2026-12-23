@@ -1,0 +1,401 @@
+#![dialect(Rust)]
+
+//! The parse of a time value, and what stands of it between two modifiers.
+
+use rattlebell__sqlite_format::TextEncoding;
+use rattlebell__sqlite_vm::{parse_real, FunctionContext, FunctionError, NumberExtent};
+
+use crate::core::calendar::{
+    date_of, days_of_month, is_valid_julian_day, time_of, CivilDate, TimeOfDay, DAY_MILLISECONDS, LAST_JULIAN_DAY,
+    UNIX_EPOCH,
+};
+use crate::date::zone::TimeZone;
+use crate::definition::SchemaPlace;
+
+/// A number below this one is a Julian day in days, which is the end of the year 9999.
+const END_OF_JULIAN_DAYS: f64 = 5_373_484.5;
+
+/// What a date function is given beside its arguments.
+pub(crate) struct Surroundings<'a> {
+    /// The name of the function in SQL.
+    pub name: &'static str,
+    /// The place of the schema the call stands in, `None` being a statement.
+    pub place: Option<SchemaPlace>,
+    /// The rules of the local time.
+    pub time_zone: &'a dyn TimeZone,
+    /// The clock, the encoding, and the limit.
+    pub context: &'a FunctionContext<'a>,
+}
+
+impl Surroundings<'_> {
+    /// Fails in a schema, where a value may depend neither on the clock nor on the time zone, as `sqlite3NotPureFunc`
+    /// in `vdbeaux.c`.
+    pub(crate) fn require_statement(&self) -> Result<(), FunctionError> {
+        let place = match self.place {
+            None => return Ok(()),
+            Some(SchemaPlace::Check) => "a CHECK constraint",
+            Some(SchemaPlace::GeneratedColumn) => "a generated column",
+            Some(SchemaPlace::Index) => "an index",
+        };
+        Err(FunctionError::failed(format!("non-deterministic use of {}() in {}", self.name, place)))
+    }
+}
+
+/// The clock that a time is known to be of.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum KnownClock {
+    /// UTC.
+    Utc,
+    /// That of the time zone.
+    Local,
+}
+
+/// A date and time, as `DateTime` in `date.c`. The Julian day and the date with the time of day are two forms of it, of
+/// which each can be missing until something asks for it. They can differ in what they hold: the date may be the 31st
+/// of a month with 30 days, and a modifier that works on the date goes on from there. So each modifier says which form
+/// it reads and which one it drops, in the order of the C code.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DateTime {
+    /// The milliseconds of `core::calendar`, which can be out of range.
+    julian_day: Option<i64>,
+    date: Option<CivilDate>,
+    time: Option<TimeOfDay>,
+    /// How far `date` and `time` are ahead of UTC.
+    offset_minutes: i32,
+    /// A number whose meaning, days or seconds, no modifier has settled yet.
+    pub number: Option<f64>,
+    /// By how many days the day of the last date was past the end of its month.
+    pub days_past_month: i32,
+    /// Whether the result shows milliseconds.
+    pub shows_milliseconds: bool,
+    /// The clock it is of, if that is known.
+    pub clock: Option<KnownClock>,
+    /// Whether it went out of range. The rest then is as in a new one.
+    pub is_failed: bool,
+}
+
+impl DateTime {
+    /// The time a Julian day means.
+    pub(crate) fn of_julian_day(julian_day: i64) -> DateTime {
+        DateTime { julian_day: Some(julian_day), ..DateTime::default() }
+    }
+
+    /// The time of the clock, as `setDateTimeToCurrent`, or `None` where that is before the first Julian day.
+    pub(crate) fn now(surroundings: &Surroundings<'_>) -> Result<Option<DateTime>, FunctionError> {
+        surroundings.require_statement()?;
+        let julian_day = surroundings.context.now_milliseconds().saturating_add(UNIX_EPOCH);
+        let now = DateTime { clock: Some(KnownClock::Utc), ..DateTime::of_julian_day(julian_day) };
+        Ok((julian_day > 0).then_some(now))
+    }
+
+    /// The time a number means, as `setRawDateNumber`: a Julian day in days if it is one, and else a number that needs
+    /// a modifier.
+    pub(crate) fn of_number(number: f64) -> DateTime {
+        let is_julian_day = number >= 0.0 && number < END_OF_JULIAN_DAYS;
+        DateTime {
+            julian_day: is_julian_day.then(|| (number * DAY_MILLISECONDS as f64 + 0.5) as i64),
+            number: Some(number),
+            ..DateTime::default()
+        }
+    }
+
+    /// The time a text without a NUL means, as `parseDateOrTime`, or `None` where it means none.
+    pub(crate) fn parse(text: &[u8], surroundings: &Surroundings<'_>) -> Result<Option<DateTime>, FunctionError> {
+        if let Some(time) = parse_date(text).or_else(|| parse_time(text)) {
+            return Ok(Some(time));
+        }
+        if text.eq_ignore_ascii_case(b"now") {
+            return DateTime::now(surroundings);
+        }
+        if let Some(number) = whole_number(text) {
+            return Ok(Some(DateTime::of_number(number)));
+        }
+        if text.eq_ignore_ascii_case(b"subsec") || text.eq_ignore_ascii_case(b"subsecond") {
+            let now = DateTime::now(surroundings)?;
+            return Ok(now.map(|now| DateTime { shows_milliseconds: true, ..now }));
+        }
+        Ok(None)
+    }
+
+    /// Whether it has a day or a time, which a number out of range has not.
+    pub(crate) fn has_form(&self) -> bool {
+        self.julian_day.is_some() || self.date.is_some() || self.time.is_some()
+    }
+
+    /// The Julian day, as `computeJD`. It is 0 after a failure, and any number at all for a time that lies out of range
+    /// without one.
+    pub(crate) fn julian_day(&mut self) -> i64 {
+        if let Some(julian_day) = self.julian_day {
+            return julian_day;
+        }
+        let date = match (self.date, &mut self.time) {
+            (Some(date), _) => date,
+            (None, Some(time)) if time.hour == 24 => {
+                time.hour = 0;
+                CivilDate { year: 2000, month: 1, day: 2 }
+            }
+            (None, _) => FIRST_OF_2000,
+        };
+        if !(-4713..=9999).contains(&date.year) || self.number.is_some() {
+            self.fail();
+            return 0;
+        }
+        let mut julian_day = date.midnight();
+        if let Some(time) = self.time {
+            julian_day = julian_day.wrapping_add(time.milliseconds());
+            if self.offset_minutes != 0 {
+                julian_day = julian_day.wrapping_sub(i64::from(self.offset_minutes) * 60_000);
+                self.clear_civil_form();
+                self.clock = Some(KnownClock::Utc);
+            }
+        }
+        self.julian_day = Some(julian_day);
+        julian_day
+    }
+
+    /// The date, as `computeYMD`, which is 2000-01-01 for a time of day alone.
+    pub(crate) fn date(&mut self) -> CivilDate {
+        let date = match (self.date, self.julian_day) {
+            (Some(date), _) => return date,
+            (None, Some(julian_day)) if is_valid_julian_day(julian_day) => date_of(julian_day),
+            (None, Some(_)) => {
+                self.fail();
+                FIRST_OF_2000
+            }
+            (None, None) => FIRST_OF_2000,
+        };
+        self.date = Some(date);
+        date
+    }
+
+    /// The time of day, as `computeHMS`.
+    pub(crate) fn time(&mut self) -> TimeOfDay {
+        if let Some(time) = self.time {
+            return time;
+        }
+        let time = time_of(self.julian_day());
+        self.time = Some(time);
+        self.number = None;
+        time
+    }
+
+    /// Makes it the time that `julian_day` means, and drops the date and the time of day.
+    pub(crate) fn set_julian_day(&mut self, julian_day: i64) {
+        self.julian_day = Some(julian_day);
+        self.clear_civil_form();
+    }
+
+    /// Makes it the time that `milliseconds` lie behind the Julian day. SQLite does not look at the range between two
+    /// modifiers, and many of them get past the end of an `i64`, where its sum goes on at the other end.
+    pub(crate) fn add_milliseconds(&mut self, milliseconds: i64) {
+        let julian_day = self.julian_day();
+        self.set_julian_day(julian_day.wrapping_add(milliseconds));
+    }
+
+    /// Puts a date in the place of its own one, with the time of day as it is, and drops the Julian day. It keeps how
+    /// far the day is past the end of the month, as `computeFloor`.
+    pub(crate) fn set_date(&mut self, date: CivilDate) {
+        self.date = Some(date);
+        self.julian_day = None;
+        self.days_past_month = days_past_month(date);
+    }
+
+    /// Puts a date and a time of day in the place of all it holds, without a distance from UTC.
+    pub(crate) fn set_date_and_time(&mut self, date: CivilDate, time: TimeOfDay) {
+        self.julian_day = None;
+        self.date = Some(date);
+        self.time = Some(time);
+        self.offset_minutes = 0;
+        self.number = None;
+    }
+
+    /// Leaves nothing of it but the failure, as `datetimeError`.
+    pub(crate) fn fail(&mut self) {
+        *self = DateTime { is_failed: true, ..DateTime::default() };
+    }
+
+    /// Settles whether the number is a Julian day or seconds since 1970, as `autoAdjustDate`.
+    pub(crate) fn settle_number(&mut self) {
+        // The first and the last whole second of the valid Julian days.
+        let first = (-UNIX_EPOCH / 1000) as f64;
+        let last = ((LAST_JULIAN_DAY - UNIX_EPOCH) / 1000) as f64;
+        match (self.number, self.julian_day) {
+            (Some(seconds), None) if seconds >= first && seconds <= last => {
+                self.set_unix_seconds(seconds);
+            }
+            (Some(_), None) => {}
+            _ => self.number = None,
+        }
+    }
+
+    /// Makes it the time that lies `seconds` behind the start of 1970, if that is a valid one, as `unixepoch` in
+    /// `parseModifier`.
+    pub(crate) fn set_unix_seconds(&mut self, seconds: f64) -> bool {
+        let milliseconds = seconds * 1000.0 + UNIX_EPOCH as f64;
+        let is_valid = milliseconds >= 0.0 && milliseconds < (LAST_JULIAN_DAY + 1) as f64;
+        if is_valid {
+            self.set_julian_day((milliseconds + 0.5) as i64);
+            self.number = None;
+        }
+        is_valid
+    }
+
+    fn clear_civil_form(&mut self) {
+        self.date = None;
+        self.time = None;
+        self.offset_minutes = 0;
+    }
+
+    /// Whether it is a valid time, whose date and time of day then are those of the Julian day, as the end of `isDate`.
+    pub(crate) fn normalize(&mut self) -> bool {
+        let julian_day = self.julian_day();
+        if self.date.is_some_and(|date| date.day > 28) {
+            self.date = None;
+        }
+        !self.is_failed && is_valid_julian_day(julian_day)
+    }
+}
+
+const FIRST_OF_2000: CivilDate = CivilDate { year: 2000, month: 1, day: 1 };
+
+fn days_past_month(date: CivilDate) -> i32 {
+    (date.day - days_of_month(date.year, date.month)).max(0)
+}
+
+/// The number that the whole of `text` is, as `sqlite3AtoF` reads it.
+pub(crate) fn whole_number(text: &[u8]) -> Option<f64> {
+    let number = parse_real(text, TextEncoding::Utf8);
+    (number.extent == NumberExtent::Whole).then_some(number.value)
+}
+
+/// The number whose `count` digits stand at `start`, up to `most`, as one conversion of `getDigits`.
+pub(crate) fn digits_at(text: &[u8], start: usize, count: usize, most: i32) -> Option<i32> {
+    let digits = text.get(start..start + count)?;
+    let mut number = 0;
+    for digit in digits {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        number = number * 10 + i32::from(digit - b'0');
+    }
+    (number <= most).then_some(number)
+}
+
+/// Whether `byte` is white space to `sqlite3Isspace`.
+pub(crate) fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | 0x09..=0x0d)
+}
+
+/// `text` from its first character on that is no white space.
+pub(crate) fn without_leading_spaces(text: &[u8]) -> &[u8] {
+    &text[text.iter().take_while(|byte| is_space(**byte)).count()..]
+}
+
+/// The time of day a text begins with, as `HH:MM`, `HH:MM:SS`, or `HH:MM:SS.FFF`, and what stands behind it, as
+/// `parseHhMmSs`.
+pub(crate) fn parse_time_of_day(text: &[u8]) -> Option<(TimeOfDay, &[u8])> {
+    let hour = digits_at(text, 0, 2, 24)?;
+    if text.get(2) != Some(&b':') {
+        return None;
+    }
+    let minute = digits_at(text, 3, 2, 59)?;
+    let mut rest = &text[5..];
+    let mut second = 0.0;
+    if rest.first() == Some(&b':') {
+        let whole = digits_at(rest, 1, 2, 59)?;
+        let (fraction, behind) = parse_fraction(&rest[3..]);
+        second = f64::from(whole) + fraction;
+        rest = behind;
+    }
+    let is_past_day = hour == 24 && (minute != 0 || second != 0.0);
+    (!is_past_day).then_some((TimeOfDay { hour, minute, second }, rest))
+}
+
+/// The fraction of a second a text begins with, or 0.0, and what stands behind it. It is at most 0.999, so that no
+/// rounding gives a whole second more.
+fn parse_fraction(text: &[u8]) -> (f64, &[u8]) {
+    let Some(behind_point) = text.strip_prefix(b".") else {
+        return (0.0, text);
+    };
+    let count = behind_point.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if count == 0 {
+        return (0.0, text);
+    }
+    let (digits, rest) = behind_point.split_at(count);
+    let mut fraction = 0.0;
+    let mut scale = 1.0;
+    for digit in digits {
+        // The C code adds the character and then takes that of 0 away, which can round in another way than the digit.
+        fraction = fraction * 10.0 + f64::from(*digit) - 48.0;
+        scale *= 10.0;
+    }
+    fraction /= scale;
+    (if fraction > 0.999 { 0.999 } else { fraction }, rest)
+}
+
+/// How far a time is ahead of UTC, in minutes, where `text` holds nothing but that: nothing, `Z`, or `±HH:MM`. Beside
+/// it stands the clock the text names. `parseTimezone`.
+fn parse_offset(text: &[u8]) -> Option<(i32, Option<KnownClock>)> {
+    let text = without_leading_spaces(text);
+    let Some((sign, behind_sign)) = text.split_first() else {
+        return Some((0, None));
+    };
+    let (offset, rest) = match sign {
+        b'Z' | b'z' => (0, behind_sign),
+        b'+' | b'-' => {
+            let hours = digits_at(behind_sign, 0, 2, 14)?;
+            if behind_sign.get(2) != Some(&b':') {
+                return None;
+            }
+            let minutes = hours * 60 + digits_at(behind_sign, 3, 2, 59)?;
+            (if *sign == b'-' { -minutes } else { minutes }, &behind_sign[5..])
+        }
+        _ => return None,
+    };
+    let clock = if offset == 0 { Some(KnownClock::Utc) } else { None };
+    without_leading_spaces(rest).is_empty().then_some((offset, clock))
+}
+
+/// A time of day with or without its distance from UTC, and with nothing behind it.
+fn parse_time(text: &[u8]) -> Option<DateTime> {
+    let (time, rest) = parse_time_of_day(text)?;
+    let (offset_minutes, clock) = parse_offset(rest)?;
+    Some(DateTime { time: Some(time), offset_minutes, clock, ..DateTime::default() })
+}
+
+/// A date with or without a time of day, as `parseYyyyMmDd`.
+fn parse_date(text: &[u8]) -> Option<DateTime> {
+    let (is_negative, text) = match text.strip_prefix(b"-") {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let year = digits_at(text, 0, 4, 9999)?;
+    let month = digits_at(text, 5, 2, 12)?;
+    let day = digits_at(text, 8, 2, 31)?;
+    if text[4] != b'-' || text[7] != b'-' || month == 0 || day == 0 {
+        return None;
+    }
+    let mut date = CivilDate { year: if is_negative { -year } else { year }, month, day };
+    let rest = &text[10..];
+    let blanks = rest.iter().take_while(|byte| is_space(**byte) || **byte == b'T').count();
+    let rest = &rest[blanks..];
+    let mut parsed = if rest.is_empty() { DateTime::default() } else { parse_time(rest)? };
+    if let Some(time) = &mut parsed.time {
+        if time.hour == 24 {
+            time.hour = 0;
+            date = next_day(date);
+        }
+    }
+    parsed.set_date(date);
+    if parsed.offset_minutes != 0 {
+        parsed.julian_day();
+    }
+    Some(parsed)
+}
+
+/// The date behind `date`, whose day may be past the end of the month.
+fn next_day(date: CivilDate) -> CivilDate {
+    let day = date.day + 1;
+    let most = days_of_month(date.year, date.month);
+    if day > most { CivilDate { day: day - most, ..date }.add_months(1) } else { CivilDate { day, ..date } }
+}

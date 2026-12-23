@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 
 import { askForValue, expectAnswer, expectText } from '../bench.mjs';
+import { expectNoDifferences } from '../differences.mjs';
 import { applyLayout, encodings } from '../layouts.mjs';
 import { createRandom } from '../random.mjs';
-import { buildEdgeValues, collations, pickOperand, pickRelative, toSqlLiteral, toWordSql } from '../values.mjs';
-
-const SHOWN_DIFFERENCES = 20;
+import {
+  buildEdgeValues, collations, pickOperand, pickRelative, takeBytesAs, toSqlLiteral, toWordSql,
+} from '../values.mjs';
 
 const affinities = ['text', 'numeric', 'integer', 'real'];
 
@@ -52,7 +53,7 @@ const openOperands = async (bench, encoding, seed) =>
   bench.steps.push(`seed ${seed}`);
   const pairs = buildPairs(createRandom(seed), encoding);
   const layout = { pageSize: 4096, reserved: 0, encoding: encoding, autoVacuum: 'none' };
-  const [sqlite, values] = [bench.startSqlite(), bench.startValues()];
+  const [sqlite, values] = [bench.startSqlite(), bench.startTestProgram('values')];
   await applyLayout(sqlite, layout);
   const rows = pairs.map(({ a, b }, i) => `(${i + 1}, ${toSqlLiteral(a)}, ${toSqlLiteral(b)})`);
   const fill = `INSERT INTO operands(id, a, b) VALUES ${rows.join(', ')};`;
@@ -92,12 +93,6 @@ const describeDifferences = (params) =>
 
     return [`${expression} with ${operandsSql.join(', ')} in ${operands.encoding}: ${answers}`];
   });
-};
-
-const expectNoDifferences = (differences) =>
-{
-  const shown = differences.slice(0, SHOWN_DIFFERENCES).join('\n');
-  assert.equal(differences.length, 0, `${differences.length} answers differ, of which the first are:\n${shown}`);
 };
 
 // A check is { expression, command, columns }: the SQL, the command of the test program, and the columns whose values
@@ -149,7 +144,7 @@ const buildConversionChecks = (encoding) =>
       expression: 'CAST(a AS BLOB)',
       command: `text ${encoding}`,
       columns: ['a'],
-      toWord: (word) => word.replace('t:', 'b:'),
+      toWord: (word) => (word === 'null' ? word : takeBytesAs('b', word)),
     },
     // ceil reads a text by sqlite3_value_numeric_type, which is what whole_number_of follows.
     {

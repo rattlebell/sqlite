@@ -1,0 +1,337 @@
+#![dialect(Rust)]
+
+//! The functions that measure, cut, and build a text.
+
+use std::borrow::Cow;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_vm::{text_of, FunctionCall, FunctionError, SubtypedValue};
+
+use crate::call::{
+    argument, blob_value, c_text_argument, has_null, integer_argument, is_null, require_length, text_argument,
+    text_value,
+};
+use crate::core::utf::{
+    append_character, characters, count_tail_bytes, is_tail_byte, read_character, tail_length, until_nul,
+};
+use crate::definition::ArgumentCount::{AtLeast, Exactly};
+use crate::definition::FunctionDefinition;
+use crate::scalar::search::Needle;
+use crate::scalar::trim_set::TrimSet;
+
+/// What `trimFunc` in `func.c` sets aside for each character to trim: a pointer and a length.
+const TRIMMED_CHARACTER_BYTES: usize = 12;
+
+/// `length`, `octet_length`, `substr`, `instr`, `replace`, `trim`, `upper`, `concat`, `char`, `unicode`, `unistr`, and
+/// their siblings.
+pub(crate) fn definitions() -> Vec<FunctionDefinition> {
+    vec![
+        FunctionDefinition::built_in_scalar("length", Exactly(1), length),
+        FunctionDefinition::built_in_scalar("octet_length", Exactly(1), octet_length),
+        FunctionDefinition::built_in_scalar("substr", Exactly(2), substr),
+        FunctionDefinition::built_in_scalar("substr", Exactly(3), substr),
+        FunctionDefinition::built_in_scalar("substring", Exactly(2), substr),
+        FunctionDefinition::built_in_scalar("substring", Exactly(3), substr),
+        FunctionDefinition::built_in_scalar("instr", Exactly(2), instr),
+        FunctionDefinition::built_in_scalar("replace", Exactly(3), replace),
+        FunctionDefinition::built_in_scalar("trim", Exactly(1), |call| trim(call, Ends::Both)),
+        FunctionDefinition::built_in_scalar("trim", Exactly(2), |call| trim(call, Ends::Both)),
+        FunctionDefinition::built_in_scalar("ltrim", Exactly(1), |call| trim(call, Ends::Left)),
+        FunctionDefinition::built_in_scalar("ltrim", Exactly(2), |call| trim(call, Ends::Left)),
+        FunctionDefinition::built_in_scalar("rtrim", Exactly(1), |call| trim(call, Ends::Right)),
+        FunctionDefinition::built_in_scalar("rtrim", Exactly(2), |call| trim(call, Ends::Right)),
+        FunctionDefinition::built_in_scalar("upper", Exactly(1), |call| {
+            map_bytes(call, |byte| byte.to_ascii_uppercase())
+        }),
+        FunctionDefinition::built_in_scalar("lower", Exactly(1), |call| {
+            map_bytes(call, |byte| byte.to_ascii_lowercase())
+        }),
+        FunctionDefinition::built_in_scalar("concat", AtLeast(1), |call| join(call, 0, b"")),
+        FunctionDefinition::built_in_scalar("concat_ws", AtLeast(2), concat_ws),
+        FunctionDefinition::built_in_scalar("char", AtLeast(0), char_of_codes),
+        FunctionDefinition::built_in_scalar("unicode", Exactly(1), unicode),
+        FunctionDefinition::built_in_scalar("unistr", Exactly(1), unistr),
+    ]
+}
+
+/// The bytes of the character `text` begins with, of which there is one, as `lengthFunc` and `substrFunc` in `func.c`
+/// step over it: any byte that is not ASCII takes every byte of a tail behind it. `read_character` differs for a byte
+/// of a tail that stands alone, which it takes for a whole character.
+fn character_length(text: &[u8]) -> usize {
+    if text[0] < 0x80 {
+        return 1;
+    }
+    1 + tail_length(&text[1..])
+}
+
+/// Where the character with the index `count` begins, or the end of `text` where it has fewer.
+fn offset_of_character(text: &[u8], count: u64) -> usize {
+    let (mut offset, mut left) = (0, count);
+    while left > 0 && offset < text.len() {
+        match text.get(offset..offset + 8) {
+            Some(word) if left >= 8 && word.is_ascii() => {
+                offset += 8;
+                left -= 8;
+            }
+            _ => {
+                offset += character_length(&text[offset..]);
+                left -= 1;
+            }
+        }
+    }
+    offset
+}
+
+fn length(call: &FunctionCall<'_>) -> Result<SubtypedValue, FunctionError> {
+    let length = match argument(call, 0) {
+        Value::Blob(bytes) => bytes.len(),
+        Value::Text(_) => {
+            let text = c_text_argument(call, 0).unwrap_or_default();
+            let (mut offset, mut count) = (0, 0);
+            while offset < text.len() {
+                offset += character_length(&text[offset..]);
+                count += 1;
+            }
+            count
+        }
+        _ => match text_argument(call, 0) {
+            Some(number) => number.len(),
+            None => return Ok(Value::Null.into()),
+        },
+    };
+    Ok(Value::Integer(length as i64).into())
+}
+
+fn octet_length(call: &FunctionCall<'_>) -> Result<SubtypedValue, FunctionError> {
+    let bytes = text_of(argument(call, 0), call.context.encoding);
+    Ok(bytes.map_or(Value::Null, |bytes| Value::Integer(bytes.len() as i64)).into())
+}
+
+/// As `substrFunc` in `func.c`.
+fn substr(call: &FunctionCall<'_>) -> Result<SubtypedValue, FunctionError> {
+    if has_null(call) {
+        return Ok(Value::Null.into());
+    }
+    let start = integer_argument(call, 1);
+    let count = (call.arguments.len() == 3).then(|| integer_argument(call, 2));
+    if let Value::Blob(bytes) = argument(call, 0) {
+        let (skipped, taken) = span(start, count, bytes.len());
+        let first = skipped.min(bytes.len() as u64) as usize;
+        let last = skipped.saturating_add(taken).min(bytes.len() as u64) as usize;
+        return blob_value(bytes[first..last].to_vec(), &call.context);
+    }
+    let text = c_text_argument(call, 0).unwrap_or_default();
+    // Only a start from the end asks for the number of characters.
+    let length = if start < 0 { characters(&text).count() } else { 0 };
+    let (skipped, taken) = span(start, count, length);
+    let behind = &text[offset_of_character(&text, skipped)..];
+    text_value(Cow::Borrowed(&behind[..offset_of_character(behind, taken)]), &call.context)
+}
+
+/// How many characters `substr` skips and how many it takes at most, for a start that counts from 1, or from the end of
+/// all `length` where it is negative, and for a count that takes what stands before the start where it is negative.
+fn span(start: i64, count: Option<i64>, length: usize) -> (u64, u64) {
+    let mut taken = count.unwrap_or(i64::MAX);
+    let mut skipped = start;
+    if start < 0 {
+        skipped += length as i64;
+        if skipped < 0 {
+            // The part of the count that lies before the text is used up there.
+            if taken < 0 {
+                taken = 0;
+            } else if count.is_some() {
+                taken += skipped;
+            }
+            skipped = 0;
+        }
+    } else if start > 0 {
+        skipped -= 1;
+    } else if taken > 0 {
+        // The place 0 stands before the first character, and counts.
+        taken -= 1;
+    }
+    if taken < 0 {
+        taken = if taken < -skipped { skipped } else { -taken };
+        skipped -= taken;
+    }
+    (skipped as u64, taken as u64)
+}
+
+/// As `instrFunc` in `func.c`.
+fn instr(call: &FunctionCall<'_>) -> Result<SubtypedValue, FunctionError> {
+    let place = match (argument(call, 0), argument(call, 1)) {
+        // SQLite looks at the length of a blob before it reads it as a text, so half a unit of UTF-16 is not empty.
+        (_, Value::Blob(needle)) if needle.is_empty() && !is_null(call, 0) => 1,
+        (Value::Blob(haystack), Value::Blob(needle)) => {
+            Needle::new(needle).find_in(haystack).map_or(0, |offset| offset as i64 + 1)
+        }
+        _ => match (text_argument(call, 0), text_argument(call, 1)) {
+            (Some(haystack), Some(needle)) if needle.is_empty() => match argument(call, 1) {
+                // The search for no byte stops where SQLite finds the NUL behind the needle.
+                Value::Blob(_) => count_steps(until_nul(&haystack)) + 1,
+                _ => 1,
+            },
+            (Some(haystack), Some(needle)) => place_in_text(&haystack, &needle),
+            _ => return Ok(Value::Null.into()),
+        },
+    };
+    Ok(Value::Integer(place).into())
+}
+
+/// The step, counted from 1, at which `needle`, which is not empty, stands in the text `haystack`, or 0. No step but
+/// the first one begins with a byte of a tail.
+fn place_in_text(haystack: &[u8], needle: &[u8]) -> i64 {
+    if is_tail_byte(needle[0]) {
+        return i64::from(haystack.starts_with(needle));
+    }
+    Needle::new(needle).find_in(haystack).map_or(0, |offset| count_steps(&haystack[..offset]) + 1)
+}
+
+/// The steps `instrFunc` in `func.c` takes over `text`: each is a byte, whatever it is, with every byte of a tail
+/// behind it.
+fn count_steps(text: &[u8]) -> i64 {
+    let first = usize::from(text.first().is_some_and(|byte| is_tail_byte(*byte)));
+    (first + text.len() - count_tail_bytes(text)) as i64
+}
+
+/// As `replaceFunc` in `func.c`.
+fn replace(call: &FunctionCall<'_>) -> Result<SubtypedValue, FunctionError> {
+    let (Some(text), Some(pattern)) = (text_argument(call, 0), text_argument(call, 1)) else {
+        return Ok(Value::Null.into());
+    };
+    if until_nul(&pattern).is_empty() {
+        return text_value(text, &call.context);
+    }
+    let Some(replacement) = text_argument(call, 2) else { return Ok(Value::Null.into()) };
+    // SQLite counts the NUL behind the text too.
+    require_length(text.len() + 1, &call.context)?;
+    let needle = Needle::new(&pattern);
+    let growth = replacement.len().saturating_sub(pattern.len());
+    let mut length = text.len();
+    let mut replaced = Vec::with_capacity(text.len());
+    let mut rest = &text[..];
+    while let Some(offset) = needle.find_in(rest) {
+        length += growth;
+        require_length(length, &call.context)?;
+        replaced.extend_from_slice(&rest[..offset]);
+        replaced.extend_from_slice(&replacement);
+        rest = &rest[offset + pattern.len()..];
+    }
+    replaced.extend_from_slice(rest);
+    text_value(Cow::Owned(replaced), &call.context)
+}
+
+/// Which ends of a text `trim` and its siblings cut.
+#[derive(Clone, Copy, core::cmp::PartialEq)]
+enum Ends {
+    Left,
+    Right,
+    Both,
+}
+
+/// As `trimFunc` in `func.c`.
+fn trim(call: &FunctionCall<'_>, ends: Ends) -> Result<SubtypedValue, FunctionError> {
+    let Some(text) = text_argument(call, 0) else { return Ok(Value::Null.into()) };
+    let set = if call.arguments.len() == 1 { Some(Cow::Borrowed(&b" "[..])) } else { c_text_argument(call, 1) };
+    let Some(set) = set else { return Ok(Value::Null.into()) };
+    if call.arguments.len() == 2 {
+        require_length(characters(&set).count() * TRIMMED_CHARACTER_BYTES, &call.context)?;
+    }
+    let set = TrimSet::new(&set);
+    let mut kept = &text[..];
+    if ends != Ends::Right {
+        kept = set.cut_start(kept);
+    }
+    if ends != Ends::Left {
+        kept = set.cut_end(kept);
+    }
+    text_value(Cow::Borrowed(kept), &call.context)
+}
+
+/// `upper` and `lower`, which change the letters A to Z alone.
+fn map_bytes(call: &FunctionCall<'_>, map: impl Fn(u8) -> u8) -> Result<SubtypedValue, FunctionError> {
+    let Some(text) = text_argument(call, 0) else { return Ok(Value::Null.into()) };
+    // SQLite counts the NUL behind the text too.
+    require_length(text.len() + 1, &call.context)?;
+    text_value(Cow::Owned(text.iter().map(|byte| map(*byte)).collect()), &call.context)
+}
+
+fn concat_ws(call: &FunctionCall<'_>) -> Result<SubtypedValue, FunctionError> {
+    match text_argument(call, 0) {
+        Some(separator) => join(call, 1, &separator),
+        None => Ok(Value::Null.into()),
+    }
+}
+
+/// The arguments from `first` on that are not NULL, with `separator` between them, as `concatFuncCore` in `func.c`.
+fn join(call: &FunctionCall<'_>, first: usize, separator: &[u8]) -> Result<SubtypedValue, FunctionError> {
+    let texts: Vec<Cow<'_, [u8]>> =
+        (first..call.arguments.len()).filter_map(|index| text_argument(call, index)).collect();
+    let length = texts.iter().map(|text| text.len()).sum::<usize>() + texts.len().saturating_sub(1) * separator.len();
+    require_length(length, &call.context)?;
+    let mut joined = Vec::with_capacity(length);
+    for (index, text) in texts.iter().enumerate() {
+        if index > 0 {
+            joined.extend_from_slice(separator);
+        }
+        joined.extend_from_slice(text);
+    }
+    text_value(Cow::Owned(joined), &call.context)
+}
+
+/// `char`: the characters with the codes the arguments give, where U+FFFD stands for a number that is none.
+fn char_of_codes(call: &FunctionCall<'_>) -> Result<SubtypedValue, FunctionError> {
+    let mut text = Vec::with_capacity(call.arguments.len() * 4);
+    for index in 0..call.arguments.len() {
+        let code = integer_argument(call, index);
+        append_character(if (0..=0x10_ffff).contains(&code) { code as u32 } else { 0xfffd }, &mut text);
+    }
+    text_value(Cow::Owned(text), &call.context)
+}
+
+/// The code of the first character as an `int`, as `unicodeFunc` in `func.c` gives it. So one from 2^31 on, which only
+/// a damaged text has, is negative.
+fn unicode(call: &FunctionCall<'_>) -> Result<SubtypedValue, FunctionError> {
+    let first = c_text_argument(call, 0).and_then(|text| read_character(&text));
+    Ok(first.map_or(Value::Null, |(code, _)| Value::Integer(i64::from(code.cast_signed()))).into())
+}
+
+fn unistr(call: &FunctionCall<'_>) -> Result<SubtypedValue, FunctionError> {
+    match text_argument(call, 0) {
+        Some(text) => match unescaped(&text) {
+            Some(plain) => text_value(Cow::Owned(plain), &call.context),
+            None => Err(FunctionError::failed("invalid Unicode escape")),
+        },
+        None => Ok(Value::Null.into()),
+    }
+}
+
+/// `text` with the character for each `\XXXX`, `\+XXXXXX`, `\uXXXX`, `\UXXXXXXXX`, and `\\`, or `None` where a
+/// backslash begins something else, as `unistrFunc` in `func.c`. Behind a NUL nothing is an escape.
+fn unescaped(text: &[u8]) -> Option<Vec<u8>> {
+    let mut plain = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(place) = rest.iter().position(|byte| matches!(byte, b'\\' | 0)) {
+        if rest[place] == 0 {
+            break;
+        }
+        plain.extend_from_slice(&rest[..place]);
+        let escape = &rest[place + 1..];
+        let (code, length) = match escape.first()? {
+            b'\\' => (u32::from(b'\\'), 1),
+            b'+' => (hex_number(escape.get(1..7)?)?, 7),
+            b'u' => (hex_number(escape.get(1..5)?)?, 5),
+            b'U' => (hex_number(escape.get(1..9)?)?, 9),
+            _ => (hex_number(escape.get(..4)?)?, 4),
+        };
+        append_character(code, &mut plain);
+        rest = &escape[length..];
+    }
+    plain.extend_from_slice(rest);
+    Some(plain)
+}
+
+/// The number that `digits`, at most 8, are in base 16, if each is a digit.
+fn hex_number(digits: &[u8]) -> Option<u32> {
+    digits.iter().try_fold(0, |number, digit| Some(number << 4 | char::from(*digit).to_digit(16)?))
+}

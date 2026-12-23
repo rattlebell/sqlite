@@ -22,7 +22,7 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 | `sqlite_schema`    | the schema in memory, name resolution, DDL, views, triggers and foreign keys as declared  | syntax, btree          | planned |
 | `sqlite_vm`        | the program of a statement and its execution, sorting                                     | btree, pager, vfs, format | ready   |
 | `sqlite_planner`   | statements to programs: indexes, statistics, joins, triggers, foreign keys, windows       | schema, vm             | planned |
-| `sqlite_functions` | scalar and aggregate functions, dates                                                     | vm                     | planned |
+| `sqlite_functions` | scalar, aggregate, and window functions, dates, the registry that finds a function        | vm, format             | ready   |
 | `sqlite_json`      | the JSON functions                                                                        | functions              | planned |
 | `sqlite_wal`       | the write-ahead log, for a single process: frames, transactions, recovery, checkpoints    | vfs, format            | ready   |
 | `sqlite_fts5`      | full text search                                                                          | planner                | planned |

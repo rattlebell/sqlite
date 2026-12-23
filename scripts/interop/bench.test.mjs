@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { askForValue, expectText, loadFilePages, openBench, shortenAroundDifference } from './bench.mjs';
@@ -54,6 +55,24 @@ describe('openBench', () =>
     assert.deepEqual(steps, ['seed 0', 'statement 2']);
     bench.restartSteps();
     assert.deepEqual(steps, []);
+  });
+});
+
+describe('startSqlite', () =>
+{
+  it('gives the zone to a program whose path holds an equals sign', async (context) =>
+  {
+    const folder = await mkdtemp(join(tmpdir(), 'sqlite=3-'));
+    context.after(() => rm(folder, { recursive: true }));
+    const standInPath = join(folder, 'sqlite3');
+    // Each command comes with a second line, which asks for the end of the answer.
+    const answerLine = 'while read -r command && read -r _; do echo "$TZ"; echo "-- end of the answer"; done';
+    await writeFile(standInPath, `#!/bin/sh\n${answerLine}\n`, { mode: 0o755 });
+    const bench = await openBench({ sqlite3: standInPath });
+    context.after(() => bench.close());
+
+    assert.equal(await bench.startSqlite({ timeZone: 'CET-1' }).ask('SELECT 1;'), 'CET-1');
+    assert.equal(await bench.startSqlite().ask('SELECT 1;'), 'UTC0');
   });
 });
 

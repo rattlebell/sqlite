@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+
+//! `format` with its other name `printf`, and the functions that quote a value for SQL.
+
+pub(crate) mod directive;
+pub(crate) mod limited_text;
+pub(crate) mod number;
+mod real_layout;
+mod text;
+
+use std::borrow::Cow;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_vm::{FunctionCall, FunctionError, SubtypedValue, ValueType};
+
+use crate::call::{argument, c_text_argument, integer_argument, real_argument, text_value};
+use crate::definition::{ArgumentCount, FunctionDefinition};
+use crate::format::directive::{parse_directive, Conversion, Field, Flags, IntegerForm, QuoteStyle, RealForm};
+use crate::format::limited_text::LimitedText;
+use crate::format::number::{append_integer, append_real, hex_digits};
+use crate::format::text::{append_character, append_json, append_quoted, append_text};
+
+/// `format`, `printf`, `quote`, and `unistr_quote`.
+pub(crate) fn definitions() -> Vec<FunctionDefinition> {
+    vec![
+        FunctionDefinition::built_in_scalar("format", ArgumentCount::AtLeast(0), format_arguments),
+        FunctionDefinition::built_in_scalar("printf", ArgumentCount::AtLeast(0), format_arguments),
+        FunctionDefinition::built_in_scalar("quote", ArgumentCount::Exactly(1), |call| quote(call, false)),
+        FunctionDefinition::built_in_scalar("unistr_quote", ArgumentCount::Exactly(1), |call| quote(call, true)),
+    ]
+}
+
+/// The arguments that the directives of a format take one after the other. Behind the last one each is 0 or NULL.
+struct Arguments<'a, 'b> {
+    call: &'b FunctionCall<'a>,
+    next: usize,
+}
+
+impl<'a, 'b> Arguments<'a, 'b> {
+    fn take_index(&mut self) -> Option<usize> {
+        let index = self.next;
+        if index >= self.call.arguments.len() {
+            return None;
+        }
+        self.next += 1;
+        Some(index)
+    }
+
+    fn take_integer(&mut self) -> i64 {
+        self.take_index().map_or(0, |index| integer_argument(self.call, index))
+    }
+
+    fn take_real(&mut self) -> f64 {
+        self.take_index().map_or(0.0, |index| real_argument(self.call, index))
+    }
+
+    fn take_text(&mut self) -> Option<Cow<'a, [u8]>> {
+        self.take_index().and_then(|index| c_text_argument(self.call, index))
+    }
+}
+
+/// The value of `format`, as `printfFunc` in `func.c`.
+fn format_arguments(call: &FunctionCall<'_>) -> Result<SubtypedValue, FunctionError> {
+    if call.arguments.is_empty() {
+        return Ok(Value::Null.into());
+    }
+    let Some(format) = c_text_argument(call, 0) else {
+        return Ok(Value::Null.into());
+    };
+    let mut text = LimitedText::new(call.context.length_limit);
+    append_format(&format, Arguments { call, next: 1 }, &mut text)?;
+    text_value(Cow::Owned(text.into_bytes()), &call.context)
+}
+
+/// Appends `format` with its directives filled in, as `sqlite3_str_vappendf` in `printf.c`.
+fn append_format(
+    format: &[u8],
+    mut arguments: Arguments<'_, '_>,
+    text: &mut LimitedText,
+) -> Result<(), FunctionError> {
+    let mut rest = format;
+    while !rest.is_empty() {
+        let literal_length = rest.iter().position(|byte| *byte == b'%').unwrap_or(rest.len());
+        if literal_length > 0 {
+            text.append(&rest[..literal_length])?;
+        }
+        let Some((_, behind_sign)) = rest[literal_length..].split_first() else {
+            break;
+        };
+        if behind_sign.is_empty() {
+            return text.append(b"%");
+        }
+        let Some((conversion, field, behind)) = parse_directive(behind_sign, || arguments.take_integer()) else {
+            break;
+        };
+        match conversion {
+            Conversion::Integer(form) => append_integer(arguments.take_integer(), form, field, text)?,
+            Conversion::Real(form) => append_real(arguments.take_real(), form, field, text)?,
+            Conversion::Text => append_text(arguments.take_text().as_deref(), field, text)?,
+            Conversion::Character => append_character(arguments.take_text().as_deref(), field, text)?,
+            Conversion::Quoted(style) => append_quoted(arguments.take_text().as_deref(), style, field, text)?,
+            Conversion::Json { is_enclosed } => {
+                append_json(arguments.take_text().as_deref(), is_enclosed, field, text)?;
+            }
+            Conversion::Percent => text.append_field(b"%", field.width, field.flags.is_left)?,
+            Conversion::Nothing => text.append(b"")?,
+        }
+        rest = behind;
+    }
+    Ok(())
+}
+
+/// The argument as a literal of SQL, as `sqlite3QuoteValue` in `func.c`. With `escapes_controls` a text with a control
+/// character is a call of `unistr`.
+fn quote(call: &FunctionCall<'_>, escapes_controls: bool) -> Result<SubtypedValue, FunctionError> {
+    let mut text = LimitedText::new(call.context.length_limit);
+    match ValueType::of(argument(call, 0)) {
+        ValueType::Null => text.append(b"NULL")?,
+        ValueType::Integer => {
+            let form = IntegerForm::Decimal { is_signed: true };
+            append_integer(integer_argument(call, 0), form, Field::default(), &mut text)?;
+        }
+        ValueType::Real => {
+            // `%!0.17g`: the text of the real, and for an infinity the number 9.0e+999, which reads back as one.
+            let flags = Flags { is_precise: true, has_zeros: true, ..Flags::default() };
+            let field = Field { flags, precision: Some(17), ..Field::default() };
+            append_real(real_argument(call, 0), RealForm::General(b'e'), field, &mut text)?;
+        }
+        ValueType::Text => {
+            let flags = Flags { is_alternate: escapes_controls, ..Flags::default() };
+            let field = Field { flags, ..Field::default() };
+            let style = QuoteStyle { quote: b'\'', is_enclosed: true };
+            append_quoted(c_text_argument(call, 0).as_deref(), style, field, &mut text)?;
+        }
+        ValueType::Blob => {
+            if let Value::Blob(bytes) = argument(call, 0) {
+                append_blob(bytes, &mut text)?;
+            }
+        }
+    }
+    text_value(Cow::Owned(text.into_bytes()), &call.context)
+}
+
+/// Appends `bytes` as a literal of a blob.
+fn append_blob(bytes: &[u8], text: &mut LimitedText) -> Result<(), FunctionError> {
+    text.require_space(2 * bytes.len() + 4)?;
+    text.append(b"X'")?;
+    for byte in bytes {
+        text.append(&hex_digits(*byte, true))?;
+    }
+    text.append(b"'")
+}

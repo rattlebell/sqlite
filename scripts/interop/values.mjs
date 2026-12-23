@@ -15,7 +15,7 @@ export const decodeText = (word, encoding) =>
   return (encoding === 'UTF-16be' ? bytes.swap16() : bytes).toString(encoding === 'UTF-8' ? 'utf8' : 'utf16le');
 };
 
-const encodeReal = (number) =>
+export const encodeReal = (number) =>
 {
   const bytes = Buffer.alloc(8);
   bytes.writeDoubleBE(number);
@@ -26,6 +26,24 @@ const encodeReal = (number) =>
 const decodeReal = (word) =>
 {
   return Buffer.from(word.slice('r:'.length), 'hex').readDoubleBE();
+};
+
+// The hexadecimal digits of a text or a blob.
+export const toHex = (word) =>
+{
+  return word.slice(word.indexOf(':') + 1);
+};
+
+// The length of a text or a blob in bytes, as stored.
+export const countBytes = (word) =>
+{
+  return toHex(word).length / 2;
+};
+
+// The text or the blob, as type says with t or b, that has the bytes of another one.
+export const takeBytesAs = (type, word) =>
+{
+  return `${type}:${toHex(word)}`;
 };
 
 export const collations = ['binary', 'nocase', 'rtrim'];
@@ -131,11 +149,6 @@ export const pickValue = (random, layout) =>
   return random.pickFrom(pickWords)();
 };
 
-const takeBytesAs = (type, word) =>
-{
-  return `${type}:${word.slice(word.indexOf(':') + 1)}`;
-};
-
 // Where a number changes its type or its text: the ends of i64, 2^51, up to which a real counts as the integer of its
 // text, 2^53, up to which each integer is a real, and the counts at which a shift has moved every bit out.
 const edgeIntegerWords = [
@@ -177,8 +190,26 @@ const wideTexts = [0x130, 0x3130, 0xff11, 0x1f642]
   .map((codePoint) => String.fromCodePoint(codePoint))
   .flatMap((character) => [character, `5${character}`, `${character}5`, `5.5 ${character}`]);
 
-// Bytes that are no whole text in one of the encodings, where a surrogate stands alone or a character is cut.
-const damagedTextWords = ['ffff', 'eda0', 'c331', '00d8', 'd800', '3dd83100', 'd83d0031'].map((hex) => `t:${hex}`);
+// Bytes that are no whole text in an encoding: a tail alone, a lead alone or before another character, a form that is
+// too long or has too many tails, bytes no character has, and halves of a pair of surrogates.
+export const damagedHexes = {
+  'UTF-8': [
+    ...['80', '8080', 'bf80', '6180', 'c3', 'c331', 'c361', 'c3a9a9a9a9a9', 'c080', 'c1bf', 'e282', 'e28261', 'e4b8'],
+    ...['eda0', 'eda080', 'edb080', 'f09f99', 'f09f998280', 'f7bfbfbf', 'f8888080', 'fd808080', 'ff', 'ff80', 'ffff'],
+  ],
+  'UTF-16le': ['00d8', '00dc', 'ffdb', '42de3dd8', '3dd83100'],
+  'UTF-16be': ['d800', 'dc00', 'dbff', 'de42d83d', 'd83d0031'],
+};
+
+// Those of every encoding, since what is whole in one is damaged in another. A cast to a text in UTF-16 drops half a
+// code unit at the end, so there the word of an odd number of bytes would be no value of SQL.
+const buildDamagedTextWords = (encoding) =>
+{
+  return Object.values(damagedHexes)
+    .flat()
+    .map((hex) => `t:${hex}`)
+    .filter((word) => encoding === 'UTF-8' || countBytes(word) % 2 === 0);
+};
 
 const edgeBlobWords = ['', '31', '3100', '0031', '310035', '312e35', 'fffe3100', 'feff0031', 'c3', '00'].map(
   (hex) => `b:${hex}`,
@@ -190,7 +221,8 @@ export const buildEdgeValues = (encoding) =>
   const textWords = [...texts, ...edgeNumericTexts, ...wideTexts].map((text) => encodeText(text, encoding));
 
   return [
-    ...['null', ...edgeIntegerWords, ...edgeRealWords, ...textWords, ...damagedTextWords, ...edgeBlobWords],
+    ...['null', ...edgeIntegerWords, ...edgeRealWords, ...textWords, ...buildDamagedTextWords(encoding)],
+    ...edgeBlobWords,
     ...textWords.map((word) => takeBytesAs('b', word)),
   ];
 };

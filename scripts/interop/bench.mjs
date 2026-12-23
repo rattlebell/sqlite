@@ -102,15 +102,18 @@ export const openBench = async (programs) =>
       return copy;
     },
 
-    // -init keeps the settings of the user of the machine out.
-    startSqlite: (databaseName = DATABASE_NAME) =>
+    // -init keeps the settings of the user of the machine out, and timeZone, as TZ names it, the zone of the machine.
+    startSqlite: ({ databaseName = DATABASE_NAME, timeZone = 'UTC0' } = {}) =>
       startProgram({
         name: 'sqlite3',
         file: programs.sqlite3,
         arguments: ['-batch', '-init', '/dev/null', databaseName],
+        environment: { TZ: timeZone },
         formatCommand: (sql) => `${sql}\n.print ${SQLITE_ANSWER_END}`,
         readAnswer: readSqliteAnswer,
       }),
+
+    startTestProgram: startTestProgram,
 
     // cacheLimit is the number of pages the pager keeps in memory; past it, changed pages go into the file.
     startPager: async (settings = {}) =>
@@ -122,9 +125,6 @@ export const openBench = async (programs) =>
       return pager;
     },
 
-    // Works on texts alone, without the database.
-    startSyntax: () => startTestProgram('syntax'),
-
     // commandSet is trees or programs, which share the commands that work on trees. An empty database takes layout, and
     // one with pages keeps its own.
     startTrees: async (commandSet, layout) =>
@@ -134,8 +134,6 @@ export const openBench = async (programs) =>
 
       return trees;
     },
-
-    startValues: () => startTestProgram('values'),
 
     close: async () =>
     {

@@ -73,7 +73,7 @@ const createSortingCase = (encoding, limit, seed) =>
     run: async (bench) =>
     {
       const rows = await openRows(bench, encoding, seed);
-      const values = bench.startValues();
+      const values = bench.startTestProgram('values');
 
       for (const order of orders)
       {
@@ -88,7 +88,7 @@ const spillingCase = {
   run: async (bench) =>
   {
     const rows = await openRows(bench, 'UTF-8', 100);
-    const values = bench.startValues();
+    const values = bench.startTestProgram('values');
     await expectAnswer(rows.sqlite, 'PRAGMA cache_size = 10;', '');
 
     for (const order of orders)

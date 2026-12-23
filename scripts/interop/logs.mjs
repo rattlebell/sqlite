@@ -20,7 +20,7 @@ export const startSqliteOnCopy = async (bench) =>
 {
   const copy = await bench.copyDatabase(COPY_NAME);
 
-  return { copy: copy, sqlite: bench.startSqlite(COPY_NAME) };
+  return { copy: copy, sqlite: bench.startSqlite({ databaseName: COPY_NAME }) };
 };
 
 // The notes in WAL mode, each page in the file, and no log beside it.
