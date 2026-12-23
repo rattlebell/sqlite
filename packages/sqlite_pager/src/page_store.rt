@@ -1,11 +1,10 @@
 #![dialect(Rust)]
 
 use rattlebell__sqlite_format::{DatabaseHeader, PageGeometry, PageNumber};
-use rattlebell__sqlite_vfs::VfsError;
+use rattlebell__sqlite_wal::WalFault;
 
 use crate::core::database_state::{DatabaseSize, DatabaseVerdict};
 use crate::core::page_cache::{PageCache, PageImage};
-use crate::core::sync_plan::SyncPlan;
 use crate::database_file::DatabaseFile;
 use crate::error::PagerError;
 use crate::options::PagerSettings;
@@ -26,33 +25,35 @@ impl PageStore {
         PageStore { file, settings, cache: PageCache::default(), size: None }
     }
 
-    /// Looks at the file at the begin of a transaction, under the shared lock, after the recovery it may need.
+    /// Looks at the file at the begin of a transaction, under the shared lock, after the recovery it may need. In WAL
+    /// mode the first begin opens the log.
     pub(crate) fn begin(&mut self) -> Result<(), PagerError> {
-        let recovered = self.file.recover(SyncPlan::new(self.settings.journal_mode, self.settings.synchronous));
-        if recovered != Ok(false) {
-            self.cache.clear();
-        }
-        recovered?;
-        self.size = match self.file.judge()? {
-            DatabaseVerdict::Empty => {
+        if !self.file.has_log() {
+            let recovered = self.file.recover(self.settings.sync_plan());
+            if recovered != Ok(false) {
                 self.cache.clear();
-                None
             }
-            DatabaseVerdict::Sound { header, size } => {
-                self.cache.keep_for(header);
-                Some(size)
-            }
-            DatabaseVerdict::WalMode => return Err(PagerError::WalMode),
-            DatabaseVerdict::NotADatabase(error) => return Err(PagerError::NotADatabase(error)),
-            DatabaseVerdict::TooShort => return Err(PagerError::FileTooShort),
-        };
-        Ok(())
+            recovered?;
+        }
+        let mut verdict = self.file.judge()?;
+        if verdict == DatabaseVerdict::LogUnopened {
+            // The log may have newer pages than the header that vouches for the cache tells.
+            self.cache.clear();
+            self.file.open_log()?;
+            verdict = self.file.judge()?;
+        }
+        let answer = self.take_verdict(verdict);
+        if answer.is_err() {
+            // No checkpoint may write into a file that is no database.
+            self.file.drop_log();
+        }
+        answer
     }
 
-    /// Ends the transaction and gives up every lock. The cache stays for the next one.
-    pub(crate) fn end(&mut self) -> Result<(), VfsError> {
+    /// Ends the transaction, and gives up every lock but the one an open log needs. The cache stays for the next one.
+    pub(crate) fn end(&mut self) -> Result<(), PagerError> {
         self.size = None;
-        self.file.release()
+        self.file.end()
     }
 
     pub(crate) fn size(&self) -> Option<DatabaseSize> {
@@ -123,14 +124,9 @@ impl PageStore {
         self.cache.dirty_pages()
     }
 
-    /// Writes every changed page into the file. It needs the exclusive lock, and a sealed journal of what they were.
-    pub(crate) fn write_dirty_pages(&mut self) -> Result<(), PagerError> {
-        for (page, image) in self.cache.dirty_pages() {
-            let geometry = self.require_page(page)?;
-            self.file.write_page(page, geometry, &image)?;
-        }
+    /// Notes that the file has every changed page, so that they may leave the cache.
+    pub(crate) fn note_write_back(&mut self) {
         self.cache.mark_all_clean();
-        Ok(())
     }
 
     /// Goes back to the pages of the file, which has none of the changes.
@@ -143,11 +139,34 @@ impl PageStore {
         self.cache.clear();
     }
 
-    /// Keeps the cache for the next transaction once a commit left the file with `header`, or `None` for an empty one.
+    /// Keeps the cache for the next transaction once a commit wrote every changed page. `header` is the one it left, or
+    /// `None` where it did not change it.
     pub(crate) fn note_commit(&mut self, header: Option<DatabaseHeader>) {
-        match header {
-            Some(header) => self.cache.set_version(header),
-            None => self.cache.clear(),
+        self.cache.mark_all_clean();
+        if self.size.is_none() {
+            self.cache.clear();
         }
+        if let Some(header) = header {
+            self.cache.set_version(header);
+        }
+    }
+
+    fn take_verdict(&mut self, verdict: DatabaseVerdict) -> Result<(), PagerError> {
+        self.size = match verdict {
+            DatabaseVerdict::Empty => {
+                self.cache.clear();
+                None
+            }
+            DatabaseVerdict::Sound { header, size } => {
+                self.cache.keep_for(header);
+                Some(size)
+            }
+            // `begin` judges again with the log open, so this never comes here.
+            DatabaseVerdict::LogUnopened => return Err(PagerError::Busy),
+            DatabaseVerdict::NotADatabase(error) => return Err(PagerError::NotADatabase(error)),
+            DatabaseVerdict::TooShort => return Err(PagerError::FileTooShort),
+            DatabaseVerdict::OtherPageSize => return Err(PagerError::Log(WalFault::PageSize)),
+        };
+        Ok(())
     }
 }
