@@ -1,5 +1,6 @@
 //! A file system that refuses the call of every number in turn: after the rollback the database is what it was, or the
-//! answer is `PagerError::RollbackLost` where nothing can undo the changes.
+//! answer is `PagerError::RollbackLost` where nothing can undo the changes. `wal.rt` does the same to the calls that
+//! WAL mode adds.
 
 use rattlebell__sqlite_pager::{
     JournalMode, Pager, PagerError, PagerSettings, Synchronous, TransactionState, WriteIntent,
@@ -11,8 +12,8 @@ use crate::pages::page;
 use crate::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
 
 use super::support::{
-    crash_of_program, marks, numbered_database, open_with, settings, stored_marks, try_fill, DATABASE,
-    DISK_JOURNAL_MODES, JOURNAL, JOURNAL_MODES, SYNCHRONOUS_LEVELS,
+    crash_of_program, marks, numbered_database, numbered_database_in, open_with, settings, stored_marks, try_fill,
+    CommitMode, COMMIT_MODES, DATABASE, DISK_JOURNAL_MODES, JOURNAL, SYNCHRONOUS_LEVELS,
 };
 
 /// What the database holds before `change` and after it.
@@ -21,15 +22,18 @@ const AFTER: [u8; 6] = [1, 20, 3, 40, 5, 60];
 
 pub fn run() {
     let mut calls = 0;
-    for mode in JOURNAL_MODES {
+    // Whether a log that could not be rolled back was found with the commit that failed, and without it.
+    let mut lost = [false; 2];
+    for mode in COMMIT_MODES {
         for synchronous in SYNCHRONOUS_LEVELS {
             for cache_limit in [2, 500] {
-                let settings = settings(mode, synchronous, cache_limit);
-                calls += refuse_every_call(|call, refusal| refuse(settings, call, refusal));
+                let settings = mode.settings(synchronous, cache_limit);
+                calls += refuse_every_call(|call, refusal| refuse(mode, settings, call, refusal, &mut lost));
             }
         }
     }
     assert!(calls > 1000);
+    assert_eq!(lost, [true; 2]);
     check_error_state();
     check_refused_recovery();
 }
@@ -53,17 +57,22 @@ fn change(pager: &mut Pager) -> Result<(), PagerError> {
 }
 
 /// Runs `change` with `refusal` and checks what is left. Answers whether a call was refused.
-fn refuse(settings: PagerSettings, call: usize, refusal: Refusal) -> bool {
-    let files = numbered_database(512, 8);
+fn refuse(mode: CommitMode, settings: PagerSettings, call: usize, refusal: Refusal, lost: &mut [bool; 2]) -> bool {
+    let files = numbered_database_in(mode, 512, 8);
     let vfs = WatchedVfs::new(files.clone());
     let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, settings);
     vfs.refuse(refusal);
     let changed = change(&mut pager);
     let is_refused = vfs.calls() >= call;
-    let context = (settings, call, changed);
+    let context = (mode, settings, call, changed);
     if changed.is_ok() {
         vfs.refuse(Refusal::Nothing);
         pager.end_read().unwrap();
+        // With the log open no other program comes in.
+        assert_eq!(stored_marks(&crash_of_program(&files)), AFTER.to_vec(), "{:?}", context);
+        if mode == CommitMode::Log {
+            drop(pager);
+        }
         assert_eq!(stored_marks(&files), AFTER.to_vec(), "{:?}", context);
         return is_refused;
     }
@@ -76,6 +85,10 @@ fn refuse(settings: PagerSettings, call: usize, refusal: Refusal) -> bool {
     let undone = pager.rollback();
     assert_eq!((pager.transaction(), pager.savepoint_count()), (TransactionState::None, 0), "{:?}", context);
     vfs.refuse(Refusal::Nothing);
+    if mode == CommitMode::Log {
+        go_on_with_log(pager, &files, undone, refusal, lost);
+        return true;
+    }
     if undone == Err(PagerError::RollbackLost) {
         assert!(!has_hot_journal(&files), "{:?}", context);
         assert!(settings.journal_mode != JournalMode::Memory || refusal != Refusal::Once(call), "{:?}", context);
@@ -91,6 +104,38 @@ fn refuse(settings: PagerSettings, call: usize, refusal: Refusal) -> bool {
     change(&mut pager).unwrap();
     assert_eq!(marks(&mut pager), AFTER.to_vec(), "{:?}", context);
     true
+}
+
+/// What is left of a transaction over the log that failed, where `undone` is the answer of its rollback. One refused
+/// call leaves the rollback those it needs. Where they are refused too the commit may count, but as a whole, and every
+/// program finds the same.
+fn go_on_with_log(
+    mut pager: Pager,
+    files: &MemoryVfs,
+    undone: Result<(), PagerError>,
+    refusal: Refusal,
+    lost: &mut [bool; 2],
+) {
+    let left = stored_marks(&crash_of_program(files));
+    if undone == Err(PagerError::RollbackLost) {
+        assert!(matches!(refusal, Refusal::From(_)));
+        assert!(left == BEFORE || left == AFTER, "{:?}", left);
+        lost[usize::from(left == AFTER)] = true;
+    } else {
+        assert_eq!((undone, &left), (Ok(()), &BEFORE.to_vec()));
+    }
+    pager.begin_read().unwrap();
+    assert_eq!(marks(&mut pager), left);
+    pager.end_read().unwrap();
+    pager.begin_write(WriteIntent::Reserved).unwrap();
+    try_fill(&mut pager, 5, 55).unwrap();
+    pager.commit().unwrap();
+    let mut expected = left;
+    expected[4] = 55;
+    assert_eq!(marks(&mut pager), expected);
+    assert_eq!(stored_marks(&crash_of_program(files)), expected);
+    drop(pager);
+    assert_eq!(stored_marks(files), expected);
 }
 
 fn has_hot_journal(files: &MemoryVfs) -> bool {
