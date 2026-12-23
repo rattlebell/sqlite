@@ -2,11 +2,13 @@
 
 use std::cmp::Ordering;
 
-use rattlebell__sqlite_btree::{Btree, KeyCursorId, RowCursorId};
-use rattlebell__sqlite_format::{KeyOrder, PageNumber, TextEncoding, Value, ValueRef};
+use rattlebell__sqlite_btree::{Btree, BtreeError, CursorId, KeyCursorId, RowCursorId, SeekPosition};
+use rattlebell__sqlite_format::{
+    encode_record, KeyOrder, KeyProbe, PageNumber, RecordReader, SchemaFormat, TextEncoding, Value, ValueRef,
+};
 
 use crate::core::database::DatabaseId;
-use crate::core::rowid::SeekBound;
+use crate::core::rowid::{seek_for, RowidSeek, SeekBound};
 use crate::error::VmError;
 use crate::program::instruction::Direction;
 
@@ -56,13 +58,23 @@ pub(crate) enum TreePosition {
     },
 }
 
+impl TreePosition {
+    pub(crate) fn id(&self) -> CursorId {
+        match self {
+            TreePosition::Table(cursor) => (*cursor).into(),
+            TreePosition::Index { cursor, .. } => (*cursor).into(),
+        }
+    }
+}
+
 /// What a cursor stands on.
 pub(crate) enum CurrentRow {
-    /// No entry: it did not move yet, went past an end, found nothing, or the entry is gone.
+    /// No entry: it did not move yet, went past an end, or found nothing.
     None,
     /// The row of NULLs that `SetNullRow` puts it on.
     Null,
-    /// An entry, with its record once it was read.
+    /// An entry, with its record once it was read, or the gap of an entry that this cursor or another one took out
+    /// since, which the next use finds.
     Entry(Option<ReadRecord>),
 }
 
@@ -72,10 +84,34 @@ pub(crate) struct ReadRecord {
     pub(crate) bytes: Vec<u8>,
 }
 
+impl CurrentRow {
+    /// The record of the entry `cursor` stands on, read anew only after a change of the trees, or `None` without one.
+    fn record(&mut self, trees: &mut VersionedTrees, cursor: CursorId) -> Result<Option<&[u8]>, VmError> {
+        let CurrentRow::Entry(record) = self else {
+            return Ok(None);
+        };
+        let version = trees.version;
+        if !record.as_ref().is_some_and(|record| record.version == version) {
+            let bytes = unless_gone(trees.trees().payload(cursor))?;
+            *record = bytes.map(|bytes| ReadRecord { version, bytes });
+        }
+        Ok(record.as_ref().map(|record| record.bytes.as_slice()))
+    }
+}
+
+/// `None` in place of the error that the trees give where the entry of a cursor is gone.
+pub(crate) fn unless_gone<T>(result: Result<T, BtreeError>) -> Result<Option<T>, VmError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(BtreeError::NoEntry) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// A cursor of a statement on a tree. Each call takes the database its `home` names.
 ///
-/// Where a cursor stands on no entry, also since another cursor deleted it, each read is NULL, as in SQLite, and a step
-/// from there finds none, but for the gap its own `delete` left, from which it goes on.
+/// Where a cursor stands on no entry each read is NULL and a step finds none. In the gap of an entry that is gone each
+/// read is NULL too, and a step goes on to the entry beside the gap, as `btreeNext` in `btree.c`.
 pub(crate) struct OpenCursor {
     pub(crate) home: CursorHome,
     pub(crate) root: PageNumber,
@@ -93,7 +129,8 @@ impl OpenCursor {
         root: PageNumber,
         column_count: usize,
     ) -> OpenCursor {
-        todo!()
+        let position = TreePosition::Table(trees.trees().open_row_cursor(root));
+        OpenCursor { home, root, position, column_count, row: CurrentRow::None }
     }
 
     /// A cursor on the index at `root`, which stands on no entry.
@@ -104,21 +141,38 @@ impl OpenCursor {
         order: KeyOrder,
         column_count: usize,
     ) -> OpenCursor {
-        todo!()
+        let cursor = trees.trees().open_key_cursor(root, order.clone());
+        let position = TreePosition::Index { cursor, order };
+        OpenCursor { home, root, position, column_count, row: CurrentRow::None }
     }
 
     pub(crate) fn close(self, trees: &mut VersionedTrees) -> Result<(), VmError> {
-        todo!()
+        match trees.trees().close_cursor(self.position.id()) {
+            // The end of a transaction closes every cursor of the trees.
+            Ok(()) | Err(BtreeError::NoCursor) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Goes to the entry a walk in `direction` begins with and answers whether there is one.
     pub(crate) fn rewind(&mut self, trees: &mut VersionedTrees, direction: Direction) -> Result<bool, VmError> {
-        todo!()
+        let cursor = self.position.id();
+        let moved = match direction {
+            Direction::Forwards => trees.trees().first(cursor),
+            Direction::Backwards => trees.trees().last(cursor),
+        };
+        self.stand(moved)
     }
 
     /// Goes to the next entry in `direction` and answers whether there is one.
     pub(crate) fn step(&mut self, trees: &mut VersionedTrees, direction: Direction) -> Result<bool, VmError> {
-        todo!()
+        match self.row {
+            CurrentRow::None | CurrentRow::Null => Ok(false),
+            CurrentRow::Entry(_) => {
+                let moved = self.step_beside(trees, direction);
+                self.stand(moved)
+            }
+        }
     }
 
     /// Goes to the row `bound` names beside `value` and answers whether there is one. The cursor is one on a table.
@@ -129,7 +183,17 @@ impl OpenCursor {
         value: ValueRef<'_>,
         encoding: TextEncoding,
     ) -> Result<bool, VmError> {
-        todo!()
+        match seek_for(bound, value, encoding) {
+            RowidSeek::Row { bound, rowid } => {
+                let position = trees.trees().seek_rowid(self.row_cursor()?, rowid);
+                self.go_beside(trees, bound, position)
+            }
+            RowidSeek::Last => self.rewind(trees, Direction::Backwards),
+            RowidSeek::Nowhere => {
+                self.row = CurrentRow::None;
+                Ok(false)
+            }
+        }
     }
 
     /// Goes to the entry `bound` names beside `key` and answers whether there is one. The cursor is one on an index. A
@@ -140,7 +204,15 @@ impl OpenCursor {
         bound: SeekBound,
         key: &[ValueRef<'_>],
     ) -> Result<bool, VmError> {
-        todo!()
+        // The seek ends beside all entries that begin with the key, on the side the bound looks from, so that no walk
+        // goes over them. `default_rc` of `OP_SeekGE` and its siblings in `vdbe.c`.
+        let on_prefix = match bound {
+            SeekBound::Before | SeekBound::AtOrAfter => Ordering::Greater,
+            SeekBound::Equal => Ordering::Equal,
+            SeekBound::AtOrBefore | SeekBound::After => Ordering::Less,
+        };
+        let position = trees.trees().seek_key(self.key_cursor()?, &KeyProbe { values: key, on_prefix });
+        self.go_beside(trees, bound, position)
     }
 
     /// Stands on the row of NULLs until it moves.
@@ -159,12 +231,25 @@ impl OpenCursor {
         column: usize,
         missing: &Value,
     ) -> Result<Value, VmError> {
-        todo!()
+        let Some(record) = self.row.record(trees, self.position.id())? else {
+            return Ok(Value::Null);
+        };
+        for (index, value) in RecordReader::new(record).enumerate() {
+            // A fault before the column is one of the record, not its end.
+            let value = value?;
+            if index == column {
+                return Ok(value.to_value());
+            }
+        }
+        Ok(missing.clone())
     }
 
     /// The rowid of the row, `None` for NULL. The cursor is one on a table.
     pub(crate) fn rowid(&mut self, trees: &mut VersionedTrees) -> Result<Option<i64>, VmError> {
-        todo!()
+        match self.row {
+            CurrentRow::None | CurrentRow::Null => Ok(None),
+            CurrentRow::Entry(_) => unless_gone(trees.trees().rowid(self.row_cursor()?)),
+        }
     }
 
     /// The whole record of the entry, `None` for NULL. One longer than `length_limit` is `VmError::TooLong` before it
@@ -174,7 +259,17 @@ impl OpenCursor {
         trees: &mut VersionedTrees,
         length_limit: usize,
     ) -> Result<Option<Vec<u8>>, VmError> {
-        todo!()
+        if !matches!(self.row, CurrentRow::Entry(_)) {
+            return Ok(None);
+        }
+        let cursor = self.position.id();
+        let Some(length) = unless_gone(trees.trees().payload_length(cursor))? else {
+            return Ok(None);
+        };
+        if length > length_limit as u64 {
+            return Err(VmError::TooLong);
+        }
+        Ok(self.row.record(trees, cursor)?.map(<[u8]>::to_vec))
     }
 
     /// How the key of the entry orders against `key`, where fewer values compare with the first columns alone. The
@@ -184,6 +279,65 @@ impl OpenCursor {
         trees: &mut VersionedTrees,
         key: &[ValueRef<'_>],
     ) -> Result<Ordering, VmError> {
-        todo!()
+        let TreePosition::Index { cursor, order } = &self.position else {
+            return Err(BtreeError::NoCursor.into());
+        };
+        let probe = KeyProbe { values: key, on_prefix: Ordering::Equal };
+        if let Some(record) = self.row.record(trees, (*cursor).into())? {
+            return Ok(order.compare_record(record, &probe)?);
+        }
+        let format = SchemaFormat::new(4).expect("4 is the newest schema format");
+        let nulls = encode_record(&vec![ValueRef::Null; key.len()], format);
+        Ok(order.compare_record(&nulls, &probe)?)
+    }
+
+    /// The cursor of the trees, which is one on a table.
+    pub(crate) fn row_cursor(&self) -> Result<RowCursorId, VmError> {
+        match &self.position {
+            TreePosition::Table(cursor) => Ok(*cursor),
+            TreePosition::Index { .. } => Err(BtreeError::NoCursor.into()),
+        }
+    }
+
+    /// The cursor of the trees, which is one on an index.
+    pub(crate) fn key_cursor(&self) -> Result<KeyCursorId, VmError> {
+        match &self.position {
+            TreePosition::Table(_) => Err(BtreeError::NoCursor.into()),
+            TreePosition::Index { cursor, .. } => Ok(*cursor),
+        }
+    }
+
+    /// Notes where a move of the cursor of the trees ended, and answers whether that is an entry.
+    pub(crate) fn stand(&mut self, moved: Result<bool, BtreeError>) -> Result<bool, VmError> {
+        self.row = if moved == Ok(true) { CurrentRow::Entry(None) } else { CurrentRow::None };
+        Ok(moved?)
+    }
+
+    /// Goes to the entry `bound` names from where a seek ended, which may be on either side of what it looked for.
+    fn go_beside(
+        &mut self,
+        trees: &mut VersionedTrees,
+        bound: SeekBound,
+        position: Result<SeekPosition, BtreeError>,
+    ) -> Result<bool, VmError> {
+        let moved = position.and_then(|position| match (bound, position) {
+            (_, SeekPosition::EmptyTree) => Ok(false),
+            (SeekBound::Equal, position) => Ok(position == SeekPosition::Found),
+            (SeekBound::Before, SeekPosition::Found | SeekPosition::AtLarger)
+            | (SeekBound::AtOrBefore, SeekPosition::AtLarger) => self.step_beside(trees, Direction::Backwards),
+            (SeekBound::After, SeekPosition::Found | SeekPosition::AtSmaller)
+            | (SeekBound::AtOrAfter, SeekPosition::AtSmaller) => self.step_beside(trees, Direction::Forwards),
+            (SeekBound::Before | SeekBound::AtOrBefore, SeekPosition::Found | SeekPosition::AtSmaller)
+            | (SeekBound::After | SeekBound::AtOrAfter, SeekPosition::Found | SeekPosition::AtLarger) => Ok(true),
+        });
+        self.stand(moved)
+    }
+
+    fn step_beside(&self, trees: &mut VersionedTrees, direction: Direction) -> Result<bool, BtreeError> {
+        let cursor = self.position.id();
+        match direction {
+            Direction::Forwards => trees.trees().next(cursor),
+            Direction::Backwards => trees.trees().previous(cursor),
+        }
     }
 }
