@@ -8,6 +8,8 @@ import { startLiveProgram } from './live-program.mjs';
 
 const DATABASE_NAME = 'test.db';
 const SQLITE_ANSWER_END = '-- end of the answer';
+const SHOWN_LENGTH = 160;
+const SHOWN_BEFORE_DIFFERENCE = 40;
 
 const readSqliteAnswer = async (readLine) =>
 {
@@ -82,9 +84,30 @@ export const openBench = async (programs) =>
   };
 };
 
+// A long text is cut to the part around the first place where it differs from other.
+export const shortenAroundDifference = (text, other) =>
+{
+  if (text.length <= SHOWN_LENGTH)
+  {
+    return text;
+  }
+
+  const difference = Array.from(text).findIndex((character, i) => character !== other[i]);
+  const start = Math.max(0, difference - SHOWN_BEFORE_DIFFERENCE);
+  const shown = text.slice(start, start + SHOWN_LENGTH);
+
+  return `${shown} (from character ${start} of ${text.length})`;
+};
+
+// Compares two texts that may be a page in hex, of which a failure shows the part that differs.
+export const expectText = (actual, expected, subject) =>
+{
+  assert.equal(shortenAroundDifference(actual, expected), shortenAroundDifference(expected, actual), subject);
+};
+
 export const expectAnswer = async (program, command, expected) =>
 {
-  assert.equal(await program.ask(command), expected, `the answer of ${program.name} to "${command}"`);
+  expectText(await program.ask(command), expected, `the answer of ${program.name} to "${command}"`);
 };
 
 // The pages of the database file, each in hex.
@@ -105,7 +128,7 @@ export const expectFilePages = async (bench, pageSize, expectedPages) =>
 
   for (const [i, expectedPage] of expectedPages.entries())
   {
-    assert.equal(pages[i], expectedPage, `page ${i + 1} of the file`);
+    expectText(pages[i], expectedPage, `page ${i + 1} of the file`);
   }
 };
 
