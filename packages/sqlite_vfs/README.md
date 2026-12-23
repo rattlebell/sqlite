@@ -12,10 +12,10 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 ```rust
 use rattlebell__sqlite_vfs::{ByteRange, LockKind, MemoryVfs, OpenMode, SyncMode, Vfs, VfsError};
 
-fn store(vfs: &dyn Vfs, path: &str, bytes: &[u8]) -> Result<bool, VfsError> {
+fn store(vfs: &dyn Vfs, path: &str, lock: ByteRange, bytes: &[u8]) -> Result<bool, VfsError> {
     let path = vfs.full_path(path)?;
     let mut file = vfs.open(&path, OpenMode::ReadWriteCreate)?;
-    if !file.try_lock(ByteRange { start: 0, length: 1 }, LockKind::Exclusive)? {
+    if !file.try_lock(lock, LockKind::Exclusive)? {
         return Ok(false);
     }
     file.write_at(bytes, 0)?;
@@ -25,8 +25,13 @@ fn store(vfs: &dyn Vfs, path: &str, bytes: &[u8]) -> Result<bool, VfsError> {
 }
 
 let vfs = MemoryVfs::new(1, 0);
-assert_eq!(store(&vfs, "notes", b"hello"), Ok(true));
-assert_eq!(vfs.read_file("/notes"), Some(b"hello".to_vec()));
+let first_byte = ByteRange::new(0, 1).unwrap();
+assert_eq!(store(&vfs, "notes", first_byte, b"hello"), Ok(true));
+
+let mut stored = [0; 5];
+let mut file = vfs.open("/notes", OpenMode::ReadOnly).unwrap();
+assert_eq!(file.read_at(&mut stored, 0), Ok(5));
+assert_eq!(stored, *b"hello");
 ```
 
 With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
@@ -45,16 +50,16 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
 - `VfsFile`, an open file: `read_at`, `write_at`, `truncate`, `size`, `sync(SyncMode)`, `sector_size`, `has_moved`,
   `try_lock(ByteRange, LockKind)`, `unlock(ByteRange)`, `is_locked_elsewhere(ByteRange)`. A lock belongs to its handle,
   so two handles of one process lock each other out, and dropping a handle gives up its locks and no others.
+- `ByteRange::new(start: u64, length: u64) -> Option<ByteRange>`: at least one byte, none past the largest offset of
+  Linux, 2^63 - 1; anything else is `None`. `start`, `length`, and `end`, the offset after the last byte, read it.
 - `OpenFile` is `Box<dyn VfsFile + Send>`, `SharedVfs` is `Arc<dyn Vfs + Send + Sync>`.
-- `LinuxVfs`: a unit struct with `Clone`, `Copy`, and `Debug`. It has one value, so it has no comparison.
+- `LinuxVfs`: a unit struct over the files of Linux, with `Clone`, `Copy`, and `Debug`.
 - `MemoryVfs`: files that its clones share, with `Clone` and a `Debug` that shows no content. It holds shared state, so
   it has no comparison.
   - `MemoryVfs::new(seed: u64, now_milliseconds: i64) -> MemoryVfs`: the random bytes repeat for the same seed, and the
     clock stands until `sleep` moves it on, without a wait.
-  - `read_file(&self, path) -> Option<Vec<u8>>` and `write_file(&self, path, bytes: Vec<u8>)`: look at a file or plant
-    one.
-- `VfsError { operation, kind, errno }`, `VfsOperation`, `VfsErrorKind`, `OpenMode`, `SyncMode`, `LockKind`, and
-  `ByteRange` have the lawful `Eq`, `Ord`, and `Hash`; `VfsError` has `Display`.
+- `VfsError { operation, kind, errno }`, `VfsOperation`, `VfsErrorKind`, `OpenMode`, `SyncMode`, `LockKind`,
+  `ByteRange`, and `LinuxVfs` have the lawful `Eq`, `Ord`, and `Hash`; `VfsError` has `Display`.
 
 ## Assumptions and limits
 
@@ -71,7 +76,9 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
 - A network file system may keep locks on one machine alone, lose them with its connection, or show a write late.
   Nothing here notices that, so a database that more than one process opens belongs on a local disk.
 - An empty file exists for `exists`, while `unixAccess` of SQLite takes it as missing; a caller that needs that asks for
-  the size.
+  the size. A name too long for the file system gives `Ok(false)`, since no file can have it.
+- `sync_directory` of `LinuxVfs` passes over a folder the user may not open for reading with `Ok(())`, as SQLite does:
+  a commit there goes on without a sync of the folder. A sync that fails is an error.
 - A new file has the mode 0644 before the umask. A file of `open_companion` has the permission bits of its owner file
   whatever the umask, and for the superuser its owner and group; a file system that refuses such a change keeps its own.
 - A temporary file goes to the first folder that takes it of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp`,
