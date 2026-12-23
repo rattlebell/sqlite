@@ -22,9 +22,6 @@ pub struct Wal {
     vfs: SharedVfs,
     file: LogFile,
     state: LogState,
-    /// Whether nothing is left to `settle`: both files durably have what was written before the `open` and at
-    /// `WalSync::Never`. Nobody knows at which level the last program wrote, so an `open` leaves it `false`.
-    is_settled: bool,
 }
 
 impl Wal {
@@ -33,7 +30,7 @@ impl Wal {
     pub fn open(vfs: SharedVfs, path: &str, database_path: &str) -> Result<Wal, WalError> {
         let mut file = LogFile::open(vfs.clone(), path, database_path)?;
         let state = recover(&mut file)?;
-        Ok(Wal { vfs, file, state, is_settled: false })
+        Ok(Wal { vfs, file, state })
     }
 
     /// The committed frames of the log.
@@ -106,7 +103,6 @@ impl Wal {
         pages: &[(PageNumber, &[u8])],
     ) -> Result<(), WalError> {
         let sync = self.state.begin_append(transaction)?;
-        self.note_level(sync);
         for (page, image) in pages {
             self.prepare(sync)?;
             self.write_page(transaction, *page, image, None)?;
@@ -127,17 +123,13 @@ impl Wal {
         last_page: PageNumber,
     ) -> Result<(), WalError> {
         let Some(sync) = self.state.begin_commit(transaction, pages.len())? else { return Ok(()) };
-        self.note_level(sync);
         for (i, (page, image)) in pages.iter().enumerate() {
             let last_page = (i + 1 == pages.len()).then_some(last_page);
             self.prepare(sync)?;
             self.write_page(transaction, *page, image, last_page)?;
         }
         self.seal(transaction, last_page)?;
-        // Since the begin a checkpoint at `WalSync::Never` may have copied commits that the log does not have durably.
-        // The log did not start anew meanwhile, so with its sync it has every page of theirs.
-        let is_checkpoint_unsettled = sync.keeps_order() && !self.is_settled;
-        if sync.covers_commits() || is_checkpoint_unsettled {
+        if self.state.is_commit_synced(transaction) {
             self.file.sync()?;
         }
         self.state.note_commit(transaction, last_page);
@@ -148,10 +140,7 @@ impl Wal {
     /// failed: drop the `Wal` then, and the next `open` finds out.
     pub fn roll_back(&mut self, transaction: &mut WalTransaction) -> Result<(), WalError> {
         match self.state.roll_back(transaction)? {
-            Some(sync) => {
-                self.note_level(sync);
-                self.prepare(sync)
-            }
+            Some(sync) => self.prepare(sync),
             None => Ok(()),
         }
     }
@@ -186,28 +175,18 @@ impl Wal {
         Ok(self.file.delete(sync)?)
     }
 
-    /// Makes durable what was written before the `open` and at `WalSync::Never`, before the first step at a level that
-    /// keeps the order. At `WalSync::Never` it only notes that what the step behind it writes, also where that fails
-    /// halfway, is left to settle.
+    /// Begins a step at `sync`, and makes both files durable before it where `LogState::begin_step` asks for that.
     ///
     /// The log comes first. Until it is durable, a power loss may bring back an older log, and the recovery lays the
     /// pages of that over the file of the `database`: where the file has newer ones durably by then, that is a mix of
     /// both. A durable log has its own pages for the recovery, and the sync of the file covers those of older logs.
     fn settle(&mut self, database: &mut OpenFile, sync: WalSync) -> Result<(), WalError> {
-        self.note_level(sync);
-        if self.is_settled || !sync.keeps_order() {
-            return Ok(());
+        if self.state.begin_step(sync) {
+            self.file.sync()?;
+            database.sync(SyncMode::Full)?;
+            self.state.note_settling();
         }
-        self.file.sync()?;
-        database.sync(SyncMode::Full)?;
-        self.is_settled = true;
         Ok(())
-    }
-
-    /// Notes that a step at `sync` is about to write, which at `WalSync::Never` leaves something to settle. A
-    /// transaction that writes at that level does so beside checkpoints that settle at a higher one.
-    fn note_level(&mut self, sync: WalSync) {
-        self.is_settled &= sync.keeps_order();
     }
 
     /// Writes `image` as `page` where it belongs, in a file that `prepare` made ready. The last page of a commit comes
