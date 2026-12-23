@@ -500,7 +500,8 @@ export const dateCases = [
     { name: 'dates, shifts past the end of 64 bits', buildQuestions: buildLongRowQuestions },
     { name: 'dates, strftime', buildQuestions: buildFormatQuestions },
     { name: 'dates, timediff', buildQuestions: buildDifferenceQuestions },
-    { name: 'dates, the time zone', buildQuestions: buildZoneQuestions, timeZone: 'central_europe' },
+    { name: 'dates, a time zone with daylight saving', buildQuestions: buildZoneQuestions, timeZone: 'central_europe' },
+    { name: 'dates, a time zone west of UTC', buildQuestions: buildZoneQuestions, timeZone: 'newfoundland' },
   ]),
   ...createLimitCases(81590, [
     { name: 'dates, strftime around a small limit on the length', buildCalls: buildLimitedCalls },

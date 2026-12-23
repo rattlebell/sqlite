@@ -13,6 +13,8 @@ export const DEFAULT_LENGTH_LIMIT = 1_000_000_000;
 const timeZones = {
   utc: 'UTC0',
   central_europe: 'CET-1CEST,M3.5.0,M10.5.0/3',
+  // West of UTC, by no whole hour, and without daylight saving.
+  newfoundland: '<-0330>3:30',
 };
 
 // Starts both programs as connections with the same settings.
