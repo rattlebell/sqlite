@@ -2,13 +2,254 @@
 
 //! What the name of a column means. `lookupName` in `resolve.c`.
 
-use rattlebell__sqlite_syntax::{ColumnReference, Span};
+use std::sync::Arc;
 
-use crate::binder::Binder;
-use crate::bound::expression::{BoundColumn, BoundExpression, BoundExpressionKind, RowField};
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_syntax::{ColumnReference, JoinKind, Name, ParseErrorKind, Quoting, Span, Text};
+use rattlebell__sqlite_vm::{Affinity, DatabaseId};
+
+use crate::bind::access::Permission;
+use crate::bind::comparison::value_count;
+use crate::bind::expression::MAXIMUM_DEPTH;
+use crate::binder::{Binder, ColumnRole, NameTarget, Place, Scope, TableIdentity, VisibleSource};
+use crate::bound::expression::{
+    BoundCall, BoundColumn, BoundExpression, BoundExpressionKind, ExpressionCollation, RowField, RowReference,
+};
+use crate::bound::SourceId;
+use crate::definition::names::{known_text, NameKey};
+use crate::definition::schema::{
+    SCHEMA_TABLE, SCHEMA_TABLE_ALIAS, TEMPORARY_SCHEMA_TABLE, TEMPORARY_SCHEMA_TABLE_ALIAS,
+};
 use crate::definition::table::ColumnIndex;
-use crate::error::name::NameFault;
+use crate::environment::{
+    FunctionDefinition, FunctionKind, FunctionRole, InlineFunction, SchemaRisk, Stability,
+};
+use crate::error::name::{FunctionClass, NameFault, ProhibitedPart};
 use crate::error::SchemaError;
+
+/// The names every row with a rowid has it under, unless a column has the name. `sqlite3IsRowid` in `expr.c`.
+const ROWID_NAMES: [&str; 3] = ["rowid", "_rowid_", "oid"];
+/// What the authorizer hears of a rowid that is no column.
+const AUTHORIZED_ROWID: &str = "ROWID";
+
+/// What a name stands for.
+pub(crate) enum NameMeaning {
+    /// A column, an expression with that alias, or a string.
+    Expression(BoundExpression),
+    /// `true` or `false`, which `x IS true` tells from the number 1.
+    Truth(bool),
+}
+
+/// The column that is looked for.
+struct WantedColumn<'n> {
+    key: NameKey,
+    table: Option<&'n Text>,
+    /// The database before the table, or `Some(None)` where nothing is attached under that name.
+    database: Option<Option<DatabaseId>>,
+    is_rowid_name: bool,
+}
+
+/// A column that has the name.
+#[derive(Clone, Copy)]
+struct Match<'s> {
+    source: &'s VisibleSource,
+    /// The place of the source among those of its scope.
+    place: usize,
+    /// The place of the column, or `None` for the rowid of the row.
+    column: Option<usize>,
+}
+
+/// What the sources of a scope have for a name.
+struct SourceMatches<'s> {
+    /// How many columns match, with those that a FULL JOIN makes one.
+    count: usize,
+    /// How many rowids the name could mean.
+    rowid_count: usize,
+    /// The match that counts, or else the last source with a rowid.
+    last: Option<Match<'s>>,
+    /// The columns before the last one that a FULL JOIN makes one with it.
+    joined: Vec<Match<'s>>,
+}
+
+/// A column that a name means, taken out of its scope.
+struct FoundColumn {
+    column: BoundColumn,
+    affinity: Option<Affinity>,
+    collation: Option<ExpressionCollation>,
+    /// The table or the view it is of, or `None` for a column of a query.
+    table: Option<TableIdentity>,
+    /// Its place among the columns, for ALTER TABLE. `None` for a rowid by a name of its own.
+    index: Option<ColumnIndex>,
+    /// The name the authorizer hears of.
+    read_name: Text,
+}
+
+/// What the expression behind an alias holds.
+#[derive(Default)]
+struct AliasContents {
+    size: usize,
+    depth: u32,
+    /// An aggregate over the rows of the query that has the alias.
+    aggregate: Option<Text>,
+    has_window: bool,
+    /// The sources whose rows it names, in order.
+    sources: Vec<SourceId>,
+}
+
+impl<'n> WantedColumn<'n> {
+    fn new(reference: &'n ColumnReference, binder: &Binder<'_>) -> WantedColumn<'n> {
+        let name = reference.name.text();
+        let schema = binder.written_database(reference).map(|schema| schema.text());
+        WantedColumn {
+            key: NameKey::new(name),
+            table: reference.table.as_ref().map(|table| table.name.text()),
+            database: schema.map(|schema| binder.catalog.find_database(schema)),
+            is_rowid_name: ROWID_NAMES.iter().any(|known| name.eq_ignore_case(&known_text(known))),
+        }
+    }
+
+    /// Whether the table before the name, if one is written, is this source.
+    fn names(&self, source: &VisibleSource) -> bool {
+        let Some(table) = self.table else {
+            return true;
+        };
+        if let Some(database) = self.database {
+            // Neither a subquery nor a database that is not there matches.
+            let own = source.table.as_ref().map(|table| table.database);
+            if database.is_none() || own != database {
+                return false;
+            }
+        }
+        source.name.as_ref().is_some_and(|name| name.eq_ignore_case(table))
+            || self.names_schema_table(table, source)
+    }
+
+    /// Whether the name before the dot is another one of the schema table that the source is. The names of the main one
+    /// name that of the temporary database only behind `temp.`. `isValidSchemaTableName` in `resolve.c`.
+    fn names_schema_table(&self, table: &Text, source: &VisibleSource) -> bool {
+        let Some(identity) = &source.table else {
+            return false;
+        };
+        let has_alias = !source.name.as_ref().is_some_and(|name| name.eq_ignore_case(&identity.name));
+        let is = |name: &Text, known: &str| name.eq_ignore_case(&known_text(known));
+        if has_alias {
+            false
+        } else if is(&identity.name, SCHEMA_TABLE) {
+            is(table, SCHEMA_TABLE_ALIAS)
+        } else if is(&identity.name, TEMPORARY_SCHEMA_TABLE) {
+            let is_main_name = is(table, SCHEMA_TABLE_ALIAS) || is(table, SCHEMA_TABLE);
+            is(table, TEMPORARY_SCHEMA_TABLE_ALIAS) || (self.database.is_some() && is_main_name)
+        } else {
+            false
+        }
+    }
+}
+
+impl<'s> SourceMatches<'s> {
+    /// Looks through the sources of a scope, and through the row of a definition.
+    fn find(scope: &'s Scope, wanted: &WantedColumn<'_>) -> SourceMatches<'s> {
+        let mut matches = SourceMatches { count: 0, rowid_count: 0, last: None, joined: Vec::new() };
+        let own_rows = scope.rows.iter().filter(|source| source.row == RowReference::OwnRow);
+        for (place, source) in scope.sources.iter().chain(own_rows).enumerate() {
+            if source.columns.is_joined() {
+                let is_hit = matches.add_joined(source, place, wanted);
+                if is_hit || wanted.table.is_none() {
+                    continue;
+                }
+            }
+            if !wanted.names(source) {
+                continue;
+            }
+            if let Some(column) = source.columns.find(&wanted.key) {
+                matches.add(Match { source, place, column: Some(column) }, wanted);
+            }
+            if matches.count == 0 && source.has_rowid {
+                matches.rowid_count += 1;
+                matches.last = Some(Match { source, place, column: None });
+            }
+        }
+        matches
+    }
+
+    /// Looks through the columns of joined sources in parentheses, which still go by the names of these sources. Gives
+    /// whether one matches that is no rowid.
+    fn add_joined(&mut self, source: &'s VisibleSource, place: usize, wanted: &WantedColumn<'_>) -> bool {
+        let has_origin = |column: &usize| {
+            let column = &source.columns[*column];
+            let is_table = match (wanted.table, &column.origin) {
+                (Some(table), Some(origin)) => origin.eq_ignore_case(table),
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
+            is_table && wanted.database.is_none_or(|database| database.is_some() && column.origin_database == database)
+        };
+        let mut is_hit = false;
+        for column in source.columns.find_all(&wanted.key).filter(has_origin) {
+            if self.add(Match { source, place, column: Some(column) }, wanted) {
+                is_hit = true;
+                self.rowid_count += 1;
+                if source.columns[column].role == ColumnRole::Shared {
+                    break;
+                }
+            }
+        }
+        if wanted.is_rowid_name {
+            for column in source.columns.rowids().iter().copied().filter(has_origin) {
+                if self.count == 0 {
+                    self.rowid_count += 1;
+                    self.last = Some(Match { source, place, column: Some(column) });
+                }
+            }
+        }
+        is_hit
+    }
+
+    /// Takes a column that matches, and gives whether it counts. Where USING makes it one with a column before it, the
+    /// left one counts for an inner and a LEFT JOIN, the right one for a RIGHT JOIN, and both for a FULL JOIN.
+    fn add(&mut self, found: Match<'s>, wanted: &WantedColumn<'_>) -> bool {
+        if let Some(last) = self.last.filter(|_| self.count > 0) {
+            let is_shared = last.place != found.place
+                && found.source.using.iter().any(|name| NameKey::new(name) == wanted.key);
+            match found.source.join {
+                // Two columns of one name: the count above one says so.
+                _ if !is_shared => self.joined.clear(),
+                JoinKind::Inner | JoinKind::Cross | JoinKind::Left => return false,
+                JoinKind::Right => {
+                    self.count = 0;
+                    self.joined.clear();
+                }
+                JoinKind::Full => self.joined.push(last),
+            }
+        }
+        self.count += 1;
+        self.last = Some(found);
+        true
+    }
+}
+
+impl FoundColumn {
+    fn new(found: Match<'_>) -> FoundColumn {
+        let source = found.source;
+        let index = found.column.map(ColumnIndex::new);
+        let field = match index {
+            Some(index) if source.rowid_alias != Some(index) => RowField::Column(index),
+            Some(_) | None => RowField::Rowid,
+        };
+        let column = found.column.map(|column| &source.columns[column]);
+        let named = column.or(source.rowid_alias.map(|alias| &source.columns[alias.position()]));
+        FoundColumn {
+            column: BoundColumn { row: source.row, field },
+            affinity: column.map_or(Some(Affinity::Integer), |column| column.affinity),
+            // The rowid compares by none, also under the name of a column.
+            collation: column.filter(|_| field != RowField::Rowid).and_then(|column| column.collation.clone()).map(
+                |collation| ExpressionCollation { is_explicit: false, ..collation },
+            ),
+            table: source.table.clone(),
+            index,
+            read_name: named.map_or_else(|| known_text(AUTHORIZED_ROWID), |column| column.name.clone()),
+        }
+    }
+}
 
 impl<'a> Binder<'a> {
     /// The column of a name, looked for from the innermost query outwards.
@@ -17,30 +258,274 @@ impl<'a> Binder<'a> {
         reference: &'a ColumnReference,
         span: Span,
     ) -> Result<BoundExpression, SchemaError> {
-        let name = reference.name.text();
+        Ok(match self.look_up(reference, span)? {
+            NameMeaning::Expression(expression) => expression,
+            NameMeaning::Truth(is_true) => {
+                BoundExpression::plain(BoundExpressionKind::Literal(Value::Integer(i64::from(is_true))))
+            }
+        })
+    }
+
+    /// What a name means: in each query, from the innermost one outwards, a column of its sources, then one of NEW, OLD,
+    /// or `excluded`, then a rowid, then the alias of a result.
+    pub(crate) fn look_up(&mut self, reference: &'a ColumnReference, span: Span) -> Result<NameMeaning, SchemaError> {
+        let place = self.scopes.last().map_or(Place::Statement, |scope| scope.place);
+        let wanted = WantedColumn::new(reference, self);
         for depth in (0..self.scopes.len()).rev() {
-            let scope = &self.scopes[depth];
-            for source in scope.sources.iter().chain(&scope.rows) {
-                let is_meant = match &reference.table {
-                    Some(table) => source.name.as_ref().is_some_and(|name| name.eq_ignore_case(table.name.text())),
-                    None => true,
-                };
-                let position = source.columns.iter().position(|column| column.name.eq_ignore_case(name));
-                let Some(position) = position.filter(|_| is_meant) else {
-                    continue;
-                };
-                let column = &source.columns[position];
-                let index = ColumnIndex::new(position);
-                let field = if source.rowid_alias == Some(index) { RowField::Rowid } else { RowField::Column(index) };
-                let bound = BoundExpression {
-                    kind: BoundExpressionKind::Column(BoundColumn { row: source.row, field }),
-                    affinity: column.affinity,
-                    collation: column.collation.clone(),
-                };
-                self.mark_correlation(depth);
-                return Ok(bound);
+            let Some(bound) = self.look_up_in(depth, &wanted, reference, span)? else {
+                continue;
+            };
+            self.mark_correlation(depth);
+            let is_prohibited = reference.table.is_some() && matches!(place, Place::IndexTerm | Place::GeneratedColumn);
+            if let Some(place) = place.definition().filter(|_| is_prohibited) {
+                let fault = NameFault::Prohibited { what: ProhibitedPart::QualifiedName, place };
+                return Err(self.error_at(fault, span));
+            }
+            return Ok(NameMeaning::Expression(bound));
+        }
+        if reference.table.is_none() {
+            let name = reference.name.text();
+            if reference.name.quoting() == Quoting::Double && self.text.takes_quoted_strings {
+                let text = Value::Text(name.as_bytes().to_vec());
+                return Ok(NameMeaning::Expression(BoundExpression::plain(BoundExpressionKind::Literal(text))));
+            }
+            if let Some(is_true) = truth_of_name(reference) {
+                return Ok(NameMeaning::Truth(is_true));
             }
         }
-        Err(self.error_at(NameFault::NoSuchColumn { column: name.clone(), is_quoted: false }, span))
+        let is_quoted = reference.table.is_none() && reference.name.quoting() == Quoting::Double;
+        Err(self.error_at(NameFault::NoSuchColumn { column: self.written_name(reference), is_quoted }, span))
+    }
+
+    /// What one scope has for a name, or `None` where it has nothing.
+    fn look_up_in(
+        &mut self,
+        depth: usize,
+        wanted: &WantedColumn<'_>,
+        reference: &'a ColumnReference,
+        span: Span,
+    ) -> Result<Option<BoundExpression>, SchemaError> {
+        let scope = &self.scopes[depth];
+        let matches = SourceMatches::find(scope, wanted);
+        if matches.count > 1 {
+            if matches.joined.len() != matches.count - 1 {
+                return Err(self.error_at(NameFault::AmbiguousColumn { column: self.written_name(reference) }, span));
+            }
+            let found = matches.joined.iter().chain(&matches.last).map(|found| FoundColumn::new(*found)).collect();
+            self.scopes[depth].last_reference = self.size();
+            return self.join_columns(found).map(Some);
+        }
+        if let Some(found) = matches.last.filter(|_| matches.count == 1) {
+            let found = FoundColumn::new(found);
+            self.scopes[depth].last_reference = self.size();
+            return self.take_column(found, reference).map(Some);
+        }
+        if let Some(found) = find_in_rows(scope, wanted) {
+            return self.take_column(found, reference).map(Some);
+        }
+        let takes_rowid = !matches!(scope.place, Place::IndexTerm | Place::GeneratedColumn);
+        if let Some(found) = matches.last.filter(|_| wanted.is_rowid_name && takes_rowid) {
+            if matches.rowid_count > 1 {
+                return Err(self.error_at(NameFault::AmbiguousColumn { column: self.written_name(reference) }, span));
+            }
+            let found = FoundColumn { affinity: Some(Affinity::Integer), index: None, ..FoundColumn::new(found) };
+            self.scopes[depth].last_reference = self.size();
+            return self.take_column(found, reference).map(Some);
+        }
+        if reference.table.is_some() {
+            return Ok(None);
+        }
+        let name = reference.name.text();
+        let has_alias = |alias: &Option<Text>| alias.as_ref().is_some_and(|alias| alias.eq_ignore_case(name));
+        match scope.results.iter().position(|result| has_alias(&result.alias)) {
+            Some(result) => self.copy_result(depth, result).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The column, unless the authorizer makes it NULL.
+    fn take_column(
+        &mut self,
+        found: FoundColumn,
+        reference: &'a ColumnReference,
+    ) -> Result<BoundExpression, SchemaError> {
+        if let Some(table) = &found.table {
+            if let Some(column) = found.index {
+                self.note_name(reference.name.span(), || NameTarget::Column { table: table.clone(), column });
+            }
+            // An alias stays as it is when the table is renamed, and so do NEW, OLD, and `excluded`.
+            let is_of_source = matches!(found.column.row, RowReference::Source(_) | RowReference::OwnRow);
+            if let Some(written) = reference.table.as_ref().filter(|_| is_of_source) {
+                if written.name.text().eq_ignore_case(&table.name) {
+                    self.note_name(written.name.span(), || NameTarget::Table(table.clone()));
+                }
+            }
+        }
+        self.read_column(found)
+    }
+
+    fn read_column(&mut self, found: FoundColumn) -> Result<BoundExpression, SchemaError> {
+        // Nobody asks for the row that an upsert could not insert, since no table holds it.
+        if let Some(table) = found.table.as_ref().filter(|_| found.column.row != RowReference::Excluded) {
+            if self.authorize_read(table, &found.read_name)? == Permission::Ignored {
+                return Ok(BoundExpression::plain(BoundExpressionKind::Literal(Value::Null)));
+            }
+        }
+        Ok(BoundExpression {
+            kind: BoundExpressionKind::Column(found.column),
+            affinity: found.affinity,
+            collation: found.collation,
+        })
+    }
+
+    /// The columns that the USING of FULL JOINs makes one, as the first of them that is not NULL. It compares as the
+    /// leftmost one does, but as any number where that is REAL, since the value may come from another one.
+    fn join_columns(&mut self, found: Vec<FoundColumn>) -> Result<BoundExpression, SchemaError> {
+        self.charge(found.len())?;
+        let mut arguments = Vec::with_capacity(found.len());
+        for column in found {
+            arguments.push(self.read_column(column)?);
+        }
+        let affinity = arguments[0].affinity.map(|affinity| match affinity {
+            Affinity::Real => Affinity::Numeric,
+            other => other,
+        });
+        let collation = arguments[0].collation.clone();
+        let call = BoundCall { function: Arc::new(coalesce()), arguments, collation: None };
+        Ok(BoundExpression { kind: BoundExpressionKind::Call(Box::new(call)), affinity, collation })
+    }
+
+    /// The expression behind an alias, copied to where the alias stands. `resolveAlias` in `resolve.c`.
+    fn copy_result(&mut self, depth: usize, result: usize) -> Result<BoundExpression, SchemaError> {
+        let contents = self.contents_of(depth, result)?;
+        self.charge(contents.size)?;
+        let is_innermost = depth + 1 == self.scopes.len();
+        let scope = &self.scopes[depth];
+        let result = &scope.results[result];
+        let alias = result.alias.clone().unwrap_or_default();
+        if !scope.allows_aggregates && contents.aggregate.is_some() {
+            return Err(NameFault::MisusedAlias { class: FunctionClass::Aggregate, alias }.into());
+        }
+        if contents.has_window && !(scope.allows_windows && is_innermost) {
+            return Err(NameFault::MisusedAlias { class: FunctionClass::Window, alias }.into());
+        }
+        let expression = result.expression.clone();
+        if value_count(&expression) != 1 {
+            return Err(NameFault::RowValueMisused.into());
+        }
+        if let Some(function) = contents.aggregate.filter(|_| scope.is_before_groups) {
+            self.note_late_fault(NameFault::MisusedAggregate { function }.into());
+        }
+        let size = self.size();
+        for scope in self.scopes.iter_mut().take(depth + 1) {
+            let is_named = scope.sources.iter().any(|source| match source.row {
+                RowReference::Source(source) => contents.sources.binary_search(&source).is_ok(),
+                _ => false,
+            });
+            if is_named {
+                scope.last_reference = size;
+            }
+        }
+        Ok(expression)
+    }
+
+    /// Looks through the expression behind an alias. The work is no more than that of the copy.
+    fn contents_of(&self, depth: usize, result: usize) -> Result<AliasContents, SchemaError> {
+        let scope = &self.scopes[depth];
+        let query = scope.query;
+        let mut contents = AliasContents::default();
+        scope.results[result].expression.try_for_each(|expression, position| {
+            contents.size += 1;
+            contents.depth = contents.depth.max(position.depth);
+            match &expression.kind {
+                BoundExpressionKind::Aggregate(call) if query == Some(call.owner) => {
+                    contents.aggregate = Some(known_text(call.function.name()));
+                }
+                BoundExpressionKind::Window(_) if !position.is_in_query => contents.has_window = true,
+                BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), .. }) => {
+                    contents.sources.push(*source);
+                }
+                _ => {}
+            }
+            // An alias may stand in the expression behind another one, so copies could nest without an end.
+            if self.depth + contents.depth > MAXIMUM_DEPTH {
+                return Err(SchemaError::from(ParseErrorKind::TreeTooDeep { maximum: MAXIMUM_DEPTH }));
+            }
+            Ok(())
+        })?;
+        contents.sources.sort();
+        contents.sources.dedup();
+        Ok(contents)
+    }
+
+    /// The database written before the table of a name. In a CHECK and in the WHERE of an index SQLite does not look at
+    /// it.
+    fn written_database<'n>(&self, reference: &'n ColumnReference) -> Option<&'n Name> {
+        let is_ignored =
+            self.scopes.last().is_some_and(|scope| matches!(scope.place, Place::Check | Place::IndexFilter));
+        reference.table.as_ref().and_then(|table| table.schema.as_ref()).filter(|_| !is_ignored)
+    }
+
+    /// A name with its table and its database, as the messages show it.
+    fn written_name(&self, reference: &ColumnReference) -> Text {
+        let schema = self.written_database(reference);
+        let table = reference.table.as_ref().map(|table| &table.name);
+        let names = [schema, table, Some(&reference.name)];
+        let names: Vec<&[u8]> = names.into_iter().flatten().map(|name| name.text().as_bytes()).collect();
+        Text::new(names.join(&b"."[..])).unwrap_or_default()
+    }
+}
+
+/// A column of NEW, OLD, `excluded`, or the rows of RETURNING. No database can stand before these.
+fn find_in_rows(scope: &Scope, wanted: &WantedColumn<'_>) -> Option<FoundColumn> {
+    if wanted.database.is_some() {
+        return None;
+    }
+    let rows = scope.rows.iter().enumerate().filter(|(_, source)| source.row != RowReference::OwnRow);
+    for (place, source) in rows {
+        let is_named = match wanted.table {
+            Some(_) => wanted.names(source),
+            None => scope.takes_bare_rows && source.row != RowReference::Excluded,
+        };
+        let column = source.columns.find(&wanted.key);
+        if !is_named || (column.is_none() && !(wanted.is_rowid_name && source.has_rowid)) {
+            continue;
+        }
+        let mut found = FoundColumn::new(Match { source, place, column });
+        let is_in_trigger = !scope.takes_bare_rows && source.row != RowReference::Excluded;
+        if is_in_trigger && found.column.field != RowField::Rowid {
+            // A column of NEW or OLD is a value without a preferred type: `TK_TRIGGER` in `sqlite3ExprAffinity`.
+            found.affinity = None;
+        }
+        return Some(found);
+    }
+    None
+}
+
+/// The function `coalesce` of SQLite itself, whatever the connection has under that name.
+pub(crate) fn coalesce() -> FunctionDefinition {
+    FunctionDefinition {
+        kind: FunctionKind::Inline(InlineFunction::Coalesce),
+        risk: SchemaRisk::Innocuous,
+        stability: Stability::Deterministic,
+        is_internal: false,
+        takes_collation: false,
+        reads_subtypes: false,
+        gives_subtypes: false,
+        role: FunctionRole::Ordinary,
+    }
+}
+
+/// `true` or `false` where the name is one of these without quotes. `sqlite3ExprIdToTrueFalse` in `expr.c`.
+pub(crate) fn truth_of_name(reference: &ColumnReference) -> Option<bool> {
+    let name = &reference.name;
+    if reference.table.is_some() || name.quoting() != Quoting::Bare {
+        return None;
+    }
+    let is = |known: &str| name.text().eq_ignore_case(&known_text(known));
+    if is("true") {
+        Some(true)
+    } else {
+        is("false").then_some(false)
     }
 }

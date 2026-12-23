@@ -1,27 +1,1212 @@
 #![dialect(Rust)]
 
-//! What an expression means. `resolveExprStep` in `resolve.c`.
+//! What an expression means. `resolveExprStep` in `resolve.c`, with what `parse.y` computes before it.
+//!
+//! SQLite goes through an expression from the outside in and from the left to the right, and ends at the first fault. But
+//! it goes on behind the call of a function and behind a test for NULL, and then a later message takes the place of the
+//! earlier one. A few faults it finds only once it writes the program: `Binder::note_late_fault`.
+//!
+//! An expression may nest 4000 levels deep, and the stack of a program has 8 MB. So what calls itself for the operands
+//! keeps little on the stack: it hands boxes on, and leaves the work on the bound operands to functions of their own.
 
 use rattlebell__sqlite_format::Value;
-use rattlebell__sqlite_syntax::{Expression, ExpressionKind, Literal};
+use rattlebell__sqlite_syntax::{
+    BinaryOperator as WrittenOperator, CaseBranch, ColumnReference, Expression, ExpressionKind, FunctionCall, InSet,
+    Like, Literal, ObjectName, Parameter, ParseErrorKind, Raise, ResultColumnKind, Select, SelectCore, Span, Text,
+    UnaryOperator as WrittenUnary,
+};
+use rattlebell__sqlite_vm::{Affinity, BinaryOperator, Comparison, UnaryOperator};
 
-use crate::binder::Binder;
-use crate::bound::expression::{BoundExpression, BoundExpressionKind};
+use crate::bind::column::{truth_of_name, NameMeaning};
+use crate::bind::comparison::{last_result, row_fault, value_count};
+use crate::bind::function::WrittenCall;
+use crate::bind::literal::number_value;
+use crate::binder::{Binder, Place, Scope};
+use crate::bound::expression::{
+    BoundBetween, BoundBranch, BoundCase, BoundComparison, BoundExpression, BoundExpressionKind, BoundIn, BoundInSet,
+    BoundRaise, BoundSubquery, ExpressionCollation,
+};
+use crate::bound::query::{BoundCore, BoundQuery, BoundResultColumn, BoundSelect};
+use crate::define::affinity_of;
+use crate::definition::names::known_text;
+use crate::environment::{FunctionKind, FunctionMatch, Functions, Stability};
+use crate::error::name::{NameFault, ObjectWord, ProhibitedPart};
 use crate::error::{SchemaError, SchemaErrorKind};
+use crate::walk::{walk_expression, Node, Step, Visitor};
+
+/// How deep expressions may nest, with those of the views and the queries around them. A statement alone never nests
+/// deeper, since the tree of the parser does not, but views and aliases put one text into another.
+pub(crate) const MAXIMUM_DEPTH: u32 = 4000;
+
+/// What comes of an operand, small enough for the stack of a deep tree.
+pub(crate) type Bound = Result<Box<BoundExpression>, Box<SchemaError>>;
+
+/// What SQLite makes of the operands of AND while it parses: an AND with a side that is always false is 0, and nobody
+/// looks at the names in it, unless a function is called there. `sqlite3ExprAnd` in `expr.c`.
+struct Conjunct {
+    is_false: bool,
+    /// The same of its sides, where it is an AND itself.
+    sides: Option<Box<(Conjunct, Conjunct)>>,
+}
+
+/// Which side of an AND or an OR SQLite writes a program for, where one of them decides the value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+}
+
+/// Looks for the call of a function, but behind no COLLATE and in no query, as `EP_HasFunc` of SQLite goes up a tree.
+struct CallSearch {
+    visited: usize,
+}
+
+/// Looks for what makes an expression no constant. `sqlite3ExprIsConstant` in `expr.c`.
+struct VariableSearch<'e> {
+    functions: &'e dyn Functions,
+    visited: usize,
+}
+
+/// That a search found something.
+struct Found;
 
 impl<'a> Binder<'a> {
-    /// Binds the names in an expression over the scopes that are in reach.
+    /// Binds the names in an expression over the scopes that are in reach. It gives one value.
     pub(crate) fn bind_expression(&mut self, expression: &'a Expression) -> Result<BoundExpression, SchemaError> {
-        self.charge(1)?;
-        let kind = match &expression.kind {
-            ExpressionKind::Literal(Literal::Null) => BoundExpressionKind::Literal(Value::Null),
-            ExpressionKind::Literal(Literal::String(text)) => {
-                BoundExpressionKind::Literal(Value::Text(text.as_bytes().to_vec()))
+        let bound = self.bind_value(expression).map_err(|fault| *fault)?;
+        self.raise_late_fault()?;
+        Ok(*bound)
+    }
+
+    /// Binds an expression that may be a row value or a subquery with several columns, such as that behind
+    /// `SET (a, b) =`.
+    pub(crate) fn bind_row(&mut self, expression: &'a Expression) -> Result<BoundExpression, SchemaError> {
+        let bound = self.bind(expression).map_err(|fault| *fault)?;
+        self.raise_late_fault()?;
+        Ok(*bound)
+    }
+
+    /// Binds an operand that has to be one value.
+    pub(crate) fn bind_value(&mut self, expression: &'a Expression) -> Bound {
+        let had_fault = self.has_late_fault();
+        let bound = self.bind(expression)?;
+        self.expect_value(&bound, had_fault);
+        Ok(bound)
+    }
+
+    /// Notes the fault of an operand that has to be one value and is not. SQLite counts the values before it writes the
+    /// program for them, so that this fault goes before those inside of the operand. `had_fault` is whether there was one
+    /// before the operand, which stays the first.
+    fn expect_value(&mut self, bound: &BoundExpression, had_fault: bool) {
+        if value_count(bound) != 1 {
+            self.note_size_fault(row_fault(bound), had_fault);
+        }
+    }
+
+    fn note_size_fault(&mut self, fault: NameFault, had_fault: bool) {
+        if !had_fault {
+            self.restore_late_fault(None);
+        }
+        self.note_late_fault(fault.into());
+    }
+
+    /// Binds operands that have to be one value each.
+    pub(crate) fn bind_values(
+        &mut self,
+        operands: &[&'a Expression],
+    ) -> Result<Vec<BoundExpression>, Box<SchemaError>> {
+        self.bind_all(operands, true)
+    }
+
+    fn bind_all(
+        &mut self,
+        operands: &[&'a Expression],
+        expects_values: bool,
+    ) -> Result<Vec<BoundExpression>, Box<SchemaError>> {
+        let mut all = Vec::with_capacity(operands.len());
+        for (place, operand) in operands.iter().enumerate() {
+            let had_fault = self.has_late_fault();
+            let bound = match self.bind(operand) {
+                Ok(bound) => bound,
+                Err(fault) => return Err(self.last_fault(fault, &operands[place + 1..])),
+            };
+            if expects_values {
+                self.expect_value(&bound, had_fault);
             }
-            ExpressionKind::Parameter(parameter) => BoundExpressionKind::Parameter(parameter.number),
-            ExpressionKind::Column(reference) => return self.bind_column(reference, expression.span),
-            _ => return Err(self.error_at(SchemaErrorKind::Unfinished, expression.span)),
+            all.push(*bound);
+        }
+        Ok(all)
+    }
+
+    fn bind(&mut self, expression: &'a Expression) -> Bound {
+        self.enter()?;
+        let bound = self.bind_kind(expression);
+        self.depth -= 1;
+        bound
+    }
+
+    /// Begins an expression. The one who calls it counts `depth` down behind it, also where the expression is refused,
+    /// since a definition may be.
+    fn enter(&mut self) -> Result<(), Box<SchemaError>> {
+        self.charge(1)?;
+        if self.depth >= MAXIMUM_DEPTH {
+            let kind = ParseErrorKind::TreeTooDeep { maximum: MAXIMUM_DEPTH };
+            return Err(Box::new(kind.into()));
+        }
+        self.looks_past_fault = false;
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn bind_kind(&mut self, expression: &'a Expression) -> Bound {
+        match &expression.kind {
+            ExpressionKind::Literal(literal) => self.bind_literal(literal, expression.span),
+            ExpressionKind::Column(reference) => self.bind_name(reference, expression.span),
+            ExpressionKind::Parameter(parameter) => self.bind_parameter(parameter, expression.span),
+            ExpressionKind::Unary { operator, operand } => self.bind_unary(*operator, operand),
+            ExpressionKind::Binary { operator, left, right } => self.bind_binary(expression, *operator, left, right),
+            ExpressionKind::NullTest { operand, is_negated } => self.bind_null_test(operand, *is_negated),
+            ExpressionKind::Like(like) => self.bind_like(like),
+            ExpressionKind::Between { operand, low, high, is_negated } => {
+                self.bind_between([&**operand, &**low, &**high], *is_negated)
+            }
+            ExpressionKind::In { operand, set, is_negated } => self.bind_in(operand, set, *is_negated),
+            ExpressionKind::Exists(select) => self.bind_exists(select),
+            ExpressionKind::Subquery(select) => self.bind_scalar_query(select),
+            ExpressionKind::Function(call) => self.bind_function(call),
+            ExpressionKind::Row(values) => self.bind_row_value(values),
+            ExpressionKind::Case { operand, branches, otherwise } => {
+                self.bind_case(operand.as_deref(), branches, otherwise.as_deref())
+            }
+            ExpressionKind::Cast { operand, type_name } => {
+                let name = type_name.as_ref().map_or(&b""[..], |name| name.text().as_bytes());
+                self.bind_cast(operand, affinity_of(name))
+            }
+            ExpressionKind::Collate { operand, collation } => self.bind_collate(operand, collation.text()),
+            ExpressionKind::Raise(raise) => self.bind_raise(raise),
+        }
+    }
+
+    fn bind_name(&mut self, reference: &'a ColumnReference, span: Span) -> Bound {
+        Ok(Box::new(self.bind_column(reference, span)?))
+    }
+
+    fn bind_literal(&mut self, literal: &'a Literal, span: Span) -> Bound {
+        let value = match literal {
+            Literal::Null => Value::Null,
+            Literal::Number(number) => match number_value(number, false) {
+                Ok(value) => value,
+                Err(fault) => self.note_fault_in_number(fault, span),
+            },
+            Literal::String(text) => Value::Text(text.as_bytes().to_vec()),
+            Literal::Blob(bytes) => Value::Blob(bytes.clone()),
+            Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp => {
+                return self.bind_call(&WrittenCall::of_keyword(clock_function(literal), span));
+            }
         };
-        Ok(BoundExpression { kind, affinity: None, collation: None })
+        Ok(without_affinity(BoundExpressionKind::Literal(value), None))
+    }
+
+    /// SQLite converts a number once it writes the program. The value stands in for the one that is refused.
+    fn note_fault_in_number(&mut self, fault: NameFault, span: Span) -> Value {
+        self.note_late_fault(self.error_at(fault, span));
+        Value::Null
+    }
+
+    /// A parameter, which in a text of the schema is NULL. `sqlite3ExprAssignVarNumber` in `expr.c` and
+    /// `notValidImpl` in `resolve.c`.
+    fn bind_parameter(&mut self, parameter: &'a Parameter, span: Span) -> Bound {
+        if let Some(fault) = self.find_prohibited(ProhibitedPart::Parameter) {
+            return Err(Box::new(self.error_at(fault, span)));
+        }
+        let is_null = self.is_from_schema() || self.place() == Place::DefaultValue;
+        let kind = if is_null {
+            BoundExpressionKind::Literal(Value::Null)
+        } else {
+            BoundExpressionKind::Parameter(parameter.number)
+        };
+        Ok(without_affinity(kind, None))
+    }
+
+    fn place(&self) -> Place {
+        self.scopes.last().map_or(Place::Statement, |scope| scope.place)
+    }
+
+    /// The fault of a part that no expression of a definition may hold.
+    fn find_prohibited(&self, what: ProhibitedPart) -> Option<NameFault> {
+        self.place().definition().map(|place| NameFault::Prohibited { what, place })
+    }
+
+    fn bind_unary(&mut self, operator: WrittenUnary, operand: &'a Expression) -> Bound {
+        if let (WrittenUnary::Minus, ExpressionKind::Literal(Literal::Number(_))) = (operator, &operand.kind) {
+            return self.bind_negative_number(operand);
+        }
+        let bound = self.bind_value(operand)?;
+        Ok(build_unary(operator, bound, operand))
+    }
+
+    /// A number with the minus before it, which make one constant.
+    fn bind_negative_number(&mut self, written: &'a Expression) -> Bound {
+        self.charge(1)?;
+        let value = match &written.kind {
+            ExpressionKind::Literal(Literal::Number(number)) => match number_value(number, true) {
+                Ok(value) => value,
+                Err(fault) => self.note_fault_in_number(fault, written.span),
+            },
+            _ => Value::Null,
+        };
+        Ok(without_affinity(BoundExpressionKind::Literal(value), None))
+    }
+
+    fn bind_like(&mut self, like: &'a Like) -> Bound {
+        let bound = self.bind_call(&WrittenCall::of_like(like))?;
+        Ok(if like.is_negated { negate(bound) } else { bound })
+    }
+
+    fn bind_function(&mut self, call: &'a FunctionCall) -> Bound {
+        self.bind_call(&WrittenCall::of_function(call))
+    }
+
+    fn bind_extract(&mut self, function: &'static str, left: &'a Expression, right: &'a Expression) -> Bound {
+        self.bind_call(&WrittenCall::of_extract(function, left, right))
+    }
+
+    fn bind_binary(
+        &mut self,
+        expression: &'a Expression,
+        operator: WrittenOperator,
+        left: &'a Expression,
+        right: &'a Expression,
+    ) -> Bound {
+        let arithmetic = match operator {
+            WrittenOperator::And => {
+                let conjunct = self.conjunct_of(expression)?;
+                return self.bind_conjunction(expression, conjunct);
+            }
+            WrittenOperator::Or => {
+                return self.bind_logical(BinaryOperator::Or, (left, Conjunct::OTHER), (right, Conjunct::OTHER));
+            }
+            WrittenOperator::Is => return self.bind_is(expression, left, right, false),
+            WrittenOperator::IsNot => return self.bind_is(expression, left, right, true),
+            WrittenOperator::Equal => return self.bind_comparison(expression, Comparison::Equal, left, right),
+            WrittenOperator::NotEqual => return self.bind_comparison(expression, Comparison::NotEqual, left, right),
+            WrittenOperator::Less => return self.bind_comparison(expression, Comparison::Less, left, right),
+            WrittenOperator::LessOrEqual => {
+                return self.bind_comparison(expression, Comparison::LessOrEqual, left, right);
+            }
+            WrittenOperator::Greater => return self.bind_comparison(expression, Comparison::Greater, left, right),
+            WrittenOperator::GreaterOrEqual => {
+                return self.bind_comparison(expression, Comparison::GreaterOrEqual, left, right);
+            }
+            WrittenOperator::Extract => return self.bind_extract("->", left, right),
+            WrittenOperator::ExtractValue => return self.bind_extract("->>", left, right),
+            WrittenOperator::BitAnd => BinaryOperator::BitAnd,
+            WrittenOperator::BitOr => BinaryOperator::BitOr,
+            WrittenOperator::ShiftLeft => BinaryOperator::ShiftLeft,
+            WrittenOperator::ShiftRight => BinaryOperator::ShiftRight,
+            WrittenOperator::Add => BinaryOperator::Add,
+            WrittenOperator::Subtract => BinaryOperator::Subtract,
+            WrittenOperator::Multiply => BinaryOperator::Multiply,
+            WrittenOperator::Divide => BinaryOperator::Divide,
+            WrittenOperator::Remainder => BinaryOperator::Remainder,
+            WrittenOperator::Concat => BinaryOperator::Concatenate,
+        };
+        self.bind_arithmetic(arithmetic, left, right)
+    }
+
+    fn bind_arithmetic(&mut self, operator: BinaryOperator, left: &'a Expression, right: &'a Expression) -> Bound {
+        let bound_left = match self.bind_value(left) {
+            Ok(bound) => bound,
+            Err(fault) => return Err(self.last_fault(fault, &[right])),
+        };
+        let bound_right = self.bind_value(right)?;
+        Ok(build_binary(operator, (bound_left, left), (bound_right, right)))
+    }
+
+    /// Which parts of nested ANDs are always false, all found at once, so that the work grows with their number.
+    fn conjunct_of(&mut self, expression: &'a Expression) -> Result<Conjunct, Box<SchemaError>> {
+        let ExpressionKind::Binary { operator: WrittenOperator::And, left, right } = &expression.kind else {
+            return Ok(Conjunct { is_false: self.is_written_false(expression)?, sides: None });
+        };
+        let sides = Box::new((self.conjunct_of(left)?, self.conjunct_of(right)?));
+        // What is always false holds no call, so only the other side is looked through.
+        let is_false = match (sides.0.is_false, sides.1.is_false) {
+            _ if self.is_renaming() => false,
+            (true, true) => true,
+            (true, false) => !self.holds_call(right)?,
+            (false, true) => !self.holds_call(left)?,
+            (false, false) => false,
+        };
+        Ok(Conjunct { is_false, sides: Some(sides) })
+    }
+
+    /// Binds an operand of AND or OR.
+    fn bind_conjunct(&mut self, expression: &'a Expression, conjunct: Conjunct) -> Bound {
+        if conjunct.sides.is_none() {
+            return self.bind(expression);
+        }
+        self.enter()?;
+        let bound = self.bind_conjunction(expression, conjunct);
+        self.depth -= 1;
+        bound
+    }
+
+    /// Binds an AND of which it is known what is always false.
+    fn bind_conjunction(&mut self, expression: &'a Expression, conjunct: Conjunct) -> Bound {
+        match (&expression.kind, conjunct.sides) {
+            (ExpressionKind::Binary { left, right, .. }, Some(sides)) if !conjunct.is_false => {
+                let (left_conjunct, right_conjunct) = *sides;
+                self.bind_logical(BinaryOperator::And, (left, left_conjunct), (right, right_conjunct))
+            }
+            _ => Ok(truth(false)),
+        }
+    }
+
+    /// AND and OR. Where one side decides the value alone, SQLite writes no program for the other one, and so finds no
+    /// late fault in it. `sqlite3ExprSimplifiedAndOr` in `expr.c`.
+    fn bind_logical(
+        &mut self,
+        operator: BinaryOperator,
+        (left, left_conjunct): (&'a Expression, Conjunct),
+        (right, right_conjunct): (&'a Expression, Conjunct),
+    ) -> Bound {
+        let earlier_fault = self.take_late_fault();
+        let bound_left = match self.bind_conjunct(left, left_conjunct) {
+            Ok(bound) => bound,
+            Err(fault) => return Err(self.last_fault(fault, &[right])),
+        };
+        self.expect_value(&bound_left, false);
+        let left_fault = self.take_late_fault();
+        let bound_right = self.bind_conjunct(right, right_conjunct)?;
+        self.expect_value(&bound_right, false);
+        self.keep_late_faults(operator, (&bound_left, &bound_right), [earlier_fault, left_fault])?;
+        Ok(build_binary(operator, (bound_left, left), (bound_right, right)))
+    }
+
+    /// Notes the first late fault again behind an AND or an OR: of what came before it, and of the sides that count.
+    /// `faults` are that of what came before it and that of the left side. The one of the right side is noted already.
+    fn keep_late_faults(
+        &mut self,
+        operator: BinaryOperator,
+        (left, right): (&BoundExpression, &BoundExpression),
+        faults: [Option<Box<SchemaError>>; 2],
+    ) -> Result<(), Box<SchemaError>> {
+        let [earlier_fault, mut left_fault] = faults;
+        let mut right_fault = self.take_late_fault();
+        if left_fault.is_some() || right_fault.is_some() {
+            let mut visited = 0;
+            match decisive_side(operator, left, right, &mut visited).0 {
+                Some(Side::Left) => right_fault = None,
+                Some(Side::Right) => left_fault = None,
+                None => {}
+            }
+            self.charge(visited)?;
+        }
+        self.restore_late_fault(earlier_fault.or(left_fault).or(right_fault));
+        Ok(())
+    }
+
+    /// Whether SQLite takes an expression for 0 while it parses.
+    fn is_written_false(&mut self, expression: &'a Expression) -> Result<bool, Box<SchemaError>> {
+        match &expression.kind {
+            ExpressionKind::Literal(Literal::Number(number)) => {
+                Ok(matches!(number_value(number, false), Ok(Value::Integer(0))))
+            }
+            ExpressionKind::NullTest { operand, is_negated: false } => Ok(is_written_value(operand)),
+            ExpressionKind::In { operand, set: InSet::List(values), is_negated: false } if values.is_empty() => {
+                Ok(!self.holds_call(operand)?)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn holds_call(&mut self, expression: &'a Expression) -> Result<bool, Box<SchemaError>> {
+        let mut search = CallSearch { visited: 0 };
+        let holds = walk_expression(expression, &mut search).is_err();
+        self.charge(search.visited)?;
+        Ok(holds)
+    }
+
+    /// Whether SQLite knows while it parses that an expression is a constant without a COLLATE in it.
+    fn is_plain_constant(&mut self, expression: &'a Expression) -> Result<bool, Box<SchemaError>> {
+        let mut search = VariableSearch { functions: self.environment.functions, visited: 0 };
+        let is_constant = walk_expression(expression, &mut search).is_ok();
+        self.charge(search.visited)?;
+        Ok(is_constant)
+    }
+
+    /// `x IS NULL`. Of a number, a text, or a blob SQLite knows it while it parses.
+    fn bind_null_test(&mut self, written: &'a Expression, is_negated: bool) -> Bound {
+        if is_written_value(written) {
+            return Ok(truth(is_negated));
+        }
+        let operand = match self.bind_value(written) {
+            Ok(operand) => operand,
+            Err(fault) => {
+                self.looks_past_fault = true;
+                return Err(fault);
+            }
+        };
+        let collation = first_explicit_collation([(&*operand, written)]);
+        Ok(without_affinity(BoundExpressionKind::NullTest { operand, is_negated }, collation))
+    }
+
+    /// `x IS y`. SQLite looks at a bare name behind IS first, since `true` and `false` ask for the truth of x there.
+    fn bind_is(
+        &mut self,
+        expression: &'a Expression,
+        left: &'a Expression,
+        right: &'a Expression,
+        is_negated: bool,
+    ) -> Bound {
+        let operator = if is_negated { Comparison::IsNot } else { Comparison::Is };
+        let Some((reference, span)) = bare_name(right) else {
+            return self.bind_comparison(expression, operator, left, right);
+        };
+        if let Some(is_true) = self.truth_behind_is(reference, span)? {
+            let operator = match (is_negated, is_true) {
+                (false, true) => UnaryOperator::IsTrue,
+                (false, false) => UnaryOperator::IsFalse,
+                (true, true) => UnaryOperator::IsNotTrue,
+                (true, false) => UnaryOperator::IsNotFalse,
+            };
+            let operand = self.bind_value(left)?;
+            let collation = first_explicit_collation([(&*operand, left)]);
+            return Ok(without_affinity(BoundExpressionKind::Unary { operator, operand }, collation));
+        }
+        let bound_right = self.bind(right)?;
+        if written_count(left).is_some_and(|count| count != 1) {
+            return Err(self.refuse_row(expression));
+        }
+        let bound_left = self.bind(left)?;
+        self.build_comparison(expression, operator, (bound_left, left), (bound_right, right))
+    }
+
+    /// `true` or `false`, where a name behind IS stands for one of these and for no column.
+    fn truth_behind_is(
+        &mut self,
+        reference: &'a ColumnReference,
+        span: Span,
+    ) -> Result<Option<bool>, Box<SchemaError>> {
+        if truth_of_name(reference).is_none() {
+            return Ok(None);
+        }
+        Ok(match self.look_up(reference, span)? {
+            NameMeaning::Truth(is_true) => Some(is_true),
+            NameMeaning::Expression(_) => None,
+        })
+    }
+
+    fn bind_comparison(
+        &mut self,
+        expression: &'a Expression,
+        operator: Comparison,
+        left: &'a Expression,
+        right: &'a Expression,
+    ) -> Bound {
+        // SQLite compares the sizes before it looks at a name.
+        if differ(written_count(left), written_count(right)) {
+            return Err(self.refuse_row(expression));
+        }
+        let bound_left = match self.bind(left) {
+            Ok(bound) => bound,
+            Err(fault) => return Err(self.last_fault(fault, &[right])),
+        };
+        let bound_right = self.bind(right)?;
+        self.build_comparison(expression, operator, (bound_left, left), (bound_right, right))
+    }
+
+    fn build_comparison(
+        &mut self,
+        expression: &'a Expression,
+        operator: Comparison,
+        (left, written_left): (Box<BoundExpression>, &'a Expression),
+        (right, written_right): (Box<BoundExpression>, &'a Expression),
+    ) -> Bound {
+        if value_count(&left) != value_count(&right) {
+            return Err(self.refuse_row(expression));
+        }
+        let rules = self.comparison_rules(&left, &right);
+        let collation = first_explicit_collation([(&*left, written_left), (&*right, written_right)]);
+        let comparison = BoundComparison { operator, left: *left, right: *right, rules };
+        Ok(without_affinity(BoundExpressionKind::Comparison(Box::new(comparison)), collation))
+    }
+
+    /// `row value misused` where SQLite finds it together with the names.
+    fn refuse_row(&mut self, expression: &'a Expression) -> Box<SchemaError> {
+        self.looks_past_fault = false;
+        self.fault_in(NameFault::RowValueMisused, expression)
+    }
+
+    /// An error about an expression, at the place SQLite gives for it.
+    fn fault_in(&self, fault: NameFault, expression: &'a Expression) -> Box<SchemaError> {
+        let offset = first_offset(expression, self.text.bytes).filter(|_| !self.is_from_schema());
+        Box::new(SchemaError { kind: fault.into(), offset })
+    }
+
+    fn bind_between(&mut self, written: [&'a Expression; 3], is_negated: bool) -> Bound {
+        let [operand, low, high] = written;
+        let count = written_count(operand);
+        if differ(count, written_count(low)) || differ(count, written_count(high)) {
+            return Err(self.refuse_row(operand));
+        }
+        let bound = self.bind_all(&written, false)?;
+        self.build_between(bound, written, is_negated)
+    }
+
+    fn build_between(
+        &mut self,
+        bound: Vec<BoundExpression>,
+        written: [&'a Expression; 3],
+        is_negated: bool,
+    ) -> Bound {
+        let collation = first_explicit_collation(bound.iter().zip(written));
+        let mut parts = bound.into_iter();
+        let (Some(operand), Some(low), Some(high)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(self.refuse_row(written[0]));
+        };
+        let count = value_count(&operand);
+        if value_count(&low) != count || value_count(&high) != count {
+            return Err(self.refuse_row(written[0]));
+        }
+        let low_rules = self.comparison_rules(&operand, &low);
+        let high_rules = self.comparison_rules(&operand, &high);
+        let between = BoundBetween { operand, low, low_rules, high, high_rules, is_negated };
+        Ok(without_affinity(BoundExpressionKind::Between(Box::new(between)), collation))
+    }
+
+    fn bind_in(&mut self, operand: &'a Expression, set: &'a InSet, is_negated: bool) -> Bound {
+        let values = match set {
+            InSet::List(values) if values.is_empty() => return self.bind_in_nothing(operand, is_negated),
+            InSet::List(values) if !matches!(operand.kind, ExpressionKind::Row(_)) => values,
+            InSet::List(_) | InSet::Select(_) | InSet::Table { .. } => {
+                return self.bind_in_query(operand, set, is_negated);
+            }
+        };
+        match &values[..] {
+            [value] if self.is_plain_constant(value)? => self.bind_in_constant(operand, value, is_negated),
+            _ => self.bind_in_list(operand, values, is_negated),
+        }
+    }
+
+    /// `x IN (SELECT …)`, and what SQLite makes such a query of. It looks at the query first.
+    fn bind_in_query(&mut self, written: &'a Expression, set: &'a InSet, is_negated: bool) -> Bound {
+        let had_fault = self.has_late_fault();
+        let subquery = self.bind_set(written, set)?;
+        let operand = self.bind(written)?;
+        let (actual, expected) = (subquery.query.columns.len(), value_count(&operand));
+        if actual != expected {
+            self.note_size_fault(NameFault::SubselectColumns { actual, expected }, had_fault);
+        }
+        Ok(self.build_in_query((operand, written), subquery, is_negated))
+    }
+
+    /// The query of a set that is no list of single values.
+    fn bind_set(&mut self, operand: &'a Expression, set: &'a InSet) -> Result<Box<BoundSubquery>, Box<SchemaError>> {
+        if let Some(fault) = self.find_prohibited(ProhibitedPart::Subquery) {
+            return Err(self.fault_in(fault, operand));
+        }
+        let bound = match set {
+            InSet::List(rows) => self.bind_rows(rows),
+            InSet::Table { name, arguments } => self.bind_table(name, arguments),
+            InSet::Select(select) => self.bind_subquery(select),
+        };
+        self.looks_past_fault = false;
+        Ok(Box::new(bound?))
+    }
+
+    fn build_in_query(
+        &mut self,
+        (operand, written): (Box<BoundExpression>, &'a Expression),
+        subquery: Box<BoundSubquery>,
+        is_negated: bool,
+    ) -> Box<BoundExpression> {
+        let rules = self.subquery_membership_rules(&operand, &subquery.query);
+        let collation = first_explicit_collation([(&*operand, written)]);
+        let bound = BoundIn { operand: *operand, set: BoundInSet::Query(*subquery), is_negated, rules };
+        without_affinity(BoundExpressionKind::In(Box::new(bound)), collation)
+    }
+
+    /// `x IN ()` is 0 without a look at x. Only where x calls a function, which could be an aggregate, it is `0 AND x`.
+    fn bind_in_nothing(&mut self, operand: &'a Expression, is_negated: bool) -> Bound {
+        if !self.holds_call(operand)? {
+            return Ok(truth(is_negated));
+        }
+        let earlier_fault = self.take_late_fault();
+        let bound = self.bind(operand)?;
+        // The constant decides, so nobody needs the value of x.
+        self.restore_late_fault(earlier_fault);
+        let operator = if is_negated { BinaryOperator::Or } else { BinaryOperator::And };
+        let collation = first_explicit_collation([(&*bound, operand)]);
+        let kind = BoundExpressionKind::Binary { operator, left: truth(is_negated), right: bound };
+        Ok(without_affinity(kind, collation))
+    }
+
+    /// `x IN (c)` with a constant, which SQLite makes `x = +c`.
+    fn bind_in_constant(&mut self, operand: &'a Expression, value: &'a Expression, is_negated: bool) -> Bound {
+        // The plus hides the size of a row value behind it until the program is written.
+        if differ(written_count(operand), Some(1)) {
+            return Err(self.refuse_row(operand));
+        }
+        let left = self.bind(operand)?;
+        let right = self.bind_constant(value)?;
+        let bound = self.build_comparison(operand, Comparison::Equal, (left, operand), (right, value))?;
+        Ok(if is_negated { negate(bound) } else { bound })
+    }
+
+    /// A constant that no column takes part in: `true` is one here, even where a column has that name.
+    fn bind_constant(&mut self, written: &'a Expression) -> Bound {
+        let mut scope = Scope::new(self.place());
+        scope.is_for_file = self.scopes.last().is_some_and(|scope| scope.is_for_file);
+        let (bound, late_fault) = self.within_scope_alone(scope, |binder| binder.bind_expression(written));
+        if let Some(fault) = late_fault {
+            self.note_late_fault(fault);
+        }
+        Ok(without_affinity(BoundExpressionKind::Plus(Box::new(bound?)), None))
+    }
+
+    fn bind_in_list(&mut self, operand: &'a Expression, values: &'a [Expression], is_negated: bool) -> Bound {
+        let written: Vec<&'a Expression> = std::iter::once(operand).chain(values).collect();
+        let bound = self.bind_values(&written)?;
+        self.build_in_list(bound, &written, is_negated)
+    }
+
+    /// `bound` has the operand before the values of the list.
+    fn build_in_list(
+        &mut self,
+        mut bound: Vec<BoundExpression>,
+        written: &[&'a Expression],
+        is_negated: bool,
+    ) -> Bound {
+        let collation = first_explicit_collation(bound.iter().zip(written.iter().copied()));
+        let values = bound.split_off(1);
+        let Some(operand) = bound.pop() else {
+            return Err(self.refuse_row(written[0]));
+        };
+        let rules = self.membership_rules(&operand);
+        let bound = BoundIn { operand, set: BoundInSet::List(values), is_negated, rules };
+        Ok(without_affinity(BoundExpressionKind::In(Box::new(bound)), collation))
+    }
+
+    fn bind_exists(&mut self, select: &'a Select) -> Bound {
+        let subquery = self.bind_inner_query(select)?;
+        Ok(without_affinity(BoundExpressionKind::Exists(subquery), None))
+    }
+
+    fn bind_scalar_query(&mut self, select: &'a Select) -> Bound {
+        let subquery = self.bind_inner_query(select)?;
+        let affinity = last_result(&subquery.query, 0).and_then(|result| result.affinity);
+        let kind = BoundExpressionKind::Subquery(subquery);
+        Ok(Box::new(BoundExpression { kind, affinity, collation: None }))
+    }
+
+    /// The query behind EXISTS, or in parentheses.
+    fn bind_inner_query(&mut self, select: &'a Select) -> Result<Box<BoundSubquery>, Box<SchemaError>> {
+        if let Some(fault) = self.find_prohibited(ProhibitedPart::Subquery) {
+            return Err(Box::new(fault.into()));
+        }
+        let bound = self.bind_subquery(select);
+        self.looks_past_fault = false;
+        Ok(Box::new(bound?))
+    }
+
+    /// `IN table` as a query over all columns of the table.
+    fn bind_table(
+        &mut self,
+        name: &'a ObjectName,
+        arguments: &'a [Expression],
+    ) -> Result<BoundSubquery, SchemaError> {
+        let scope = Scope::new(Place::Statement);
+        let (query, scope) = self.within_scope(scope, |binder| binder.query_of_table(name, arguments))?;
+        Ok(BoundSubquery { query, is_correlated: scope.is_correlated })
+    }
+
+    fn query_of_table(
+        &mut self,
+        _name: &'a ObjectName,
+        _arguments: &'a [Expression],
+    ) -> Result<BoundSelect, SchemaError> {
+        Err(SchemaErrorKind::Unfinished.into())
+    }
+
+    /// The rows of `(a, b) IN ((1, 2), (3, 4))` as VALUES, the last one looked at first. A single row is a query of its
+    /// own, whose aggregates go over one row. `sqlite3ExprListToValues` in `expr.c`.
+    fn bind_rows(&mut self, rows: &'a [Expression]) -> Result<BoundSubquery, SchemaError> {
+        let id = self.next_query();
+        let mut scope = Scope::new(Place::Statement);
+        scope.query = (rows.len() == 1).then_some(id);
+        scope.allows_aggregates = true;
+        scope.allows_windows = true;
+        let (mut bound, scope) = self.within_scope(scope, |binder| {
+            let mut bound = Vec::with_capacity(rows.len());
+            for row in rows.iter().rev() {
+                let values: Vec<&'a Expression> = match &row.kind {
+                    ExpressionKind::Row(values) => values.iter().collect(),
+                    _ => vec![row],
+                };
+                bound.push(binder.bind_values(&values).map_err(|fault| *fault)?);
+            }
+            Ok(bound)
+        })?;
+        bound.reverse();
+        let last = bound.last().map_or(&[][..], |row| &row[..]);
+        let columns = last.iter().zip(1..).map(|(value, number)| BoundResultColumn {
+            name: known_text(&format!("column{}", number)),
+            declared_type: None,
+            affinity: value.affinity,
+            collation: value.collation.clone(),
+        });
+        let columns = columns.collect();
+        let first = match bound.pop() {
+            Some(results) if bound.is_empty() => BoundCore::Query(Box::new(BoundQuery {
+                id,
+                is_distinct: false,
+                sources: Vec::new(),
+                results,
+                filter: None,
+                group_by: Vec::new(),
+                having: None,
+                is_aggregate: scope.has_aggregate,
+            })),
+            last => {
+                bound.extend(last);
+                BoundCore::Values(bound)
+            }
+        };
+        let query = BoundSelect {
+            columns,
+            first,
+            compounds: Vec::new(),
+            compound_collations: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            recursion: None,
+        };
+        Ok(BoundSubquery { query, is_correlated: scope.is_correlated })
+    }
+
+    fn bind_row_value(&mut self, values: &'a [Expression]) -> Bound {
+        let written: Vec<&'a Expression> = values.iter().collect();
+        let values = self.bind_values(&written)?;
+        let affinity = values.first().and_then(|value| value.affinity);
+        let collation = values.first().and_then(|value| value.collation.clone());
+        Ok(Box::new(BoundExpression { kind: BoundExpressionKind::Row(values), affinity, collation }))
+    }
+
+    fn bind_case(
+        &mut self,
+        operand: Option<&'a Expression>,
+        branches: &'a [CaseBranch],
+        otherwise: Option<&'a Expression>,
+    ) -> Bound {
+        let branch_parts = branches.iter().flat_map(|branch| [&branch.when, &branch.then]);
+        let written: Vec<&'a Expression> = operand.into_iter().chain(branch_parts).chain(otherwise).collect();
+        let bound = self.bind_all(&written, false)?;
+        Ok(self.build_case(bound, &written, operand.is_some(), branches.len()))
+    }
+
+    /// `bound` has the operand, the two expressions of each branch, and the one behind ELSE, in this order.
+    fn build_case(
+        &mut self,
+        bound: Vec<BoundExpression>,
+        written: &[&'a Expression],
+        has_operand: bool,
+        branch_count: usize,
+    ) -> Box<BoundExpression> {
+        let collation = first_explicit_collation(bound.iter().zip(written.iter().copied()));
+        let mut parts = bound.into_iter();
+        let operand = if has_operand { parts.next() } else { None };
+        let mut branches = Vec::with_capacity(branch_count);
+        for _ in 0..branch_count {
+            let (Some(when), Some(then)) = (parts.next(), parts.next()) else {
+                break;
+            };
+            let rules = match &operand {
+                None => {
+                    self.expect_value(&when, true);
+                    Vec::new()
+                }
+                Some(operand) => {
+                    if value_count(operand) == 1 {
+                        self.expect_value(&when, true);
+                    } else if value_count(operand) != value_count(&when) {
+                        self.note_late_fault(NameFault::RowValueMisused.into());
+                    }
+                    self.comparison_rules(operand, &when)
+                }
+            };
+            self.expect_value(&then, true);
+            branches.push(BoundBranch { when, rules, then });
+        }
+        let otherwise = parts.next();
+        if let Some(otherwise) = &otherwise {
+            self.expect_value(otherwise, true);
+        }
+        let case = BoundCase { operand, branches, otherwise };
+        without_affinity(BoundExpressionKind::Case(Box::new(case)), collation)
+    }
+
+    fn bind_cast(&mut self, written: &'a Expression, affinity: Affinity) -> Bound {
+        let operand = self.bind_value(written)?;
+        let collation = passed_collation(&operand, written);
+        let kind = BoundExpressionKind::Cast { operand, affinity };
+        Ok(Box::new(BoundExpression { kind, affinity: Some(affinity), collation }))
+    }
+
+    fn bind_collate(&mut self, operand: &'a Expression, collation: &Text) -> Bound {
+        let operand = self.bind_value(operand)?;
+        let affinity = operand.affinity;
+        let collation = Some(ExpressionCollation { collation: self.collation(collation), is_explicit: true });
+        Ok(Box::new(BoundExpression { kind: BoundExpressionKind::Collate(operand), affinity, collation }))
+    }
+
+    fn bind_raise(&mut self, raise: &'a Raise) -> Bound {
+        let bound = match raise {
+            Raise::Ignore => BoundRaise::Ignore,
+            Raise::Error { action, message } => {
+                BoundRaise::Error { action: *action, message: self.bind_value(message)? }
+            }
+        };
+        if self.text.owner.is_none_or(|owner| owner.word != ObjectWord::Trigger) {
+            self.note_late_fault(NameFault::RaiseOutsideTrigger.into());
+        }
+        Ok(without_affinity(BoundExpressionKind::Raise(bound), None))
+    }
+
+    /// The fault that SQLite shows where an operand was refused and others stand behind it. Where it goes on to those,
+    /// that is the last one it comes by before something ends its walk.
+    pub(crate) fn last_fault(&mut self, fault: Box<SchemaError>, behind: &[&'a Expression]) -> Box<SchemaError> {
+        if !self.looks_past_fault || fault.kind == SchemaErrorKind::TooLarge {
+            return fault;
+        }
+        self.last_fault_of(behind).unwrap_or(fault)
+    }
+
+    /// The last fault in operands that are looked at behind another one. `looks_past_fault` says whether the walk goes on
+    /// behind them.
+    pub(crate) fn last_fault_of(&mut self, operands: &[&'a Expression]) -> Option<Box<SchemaError>> {
+        let mut last = None;
+        self.looks_past_fault = true;
+        for operand in operands {
+            last = self.next_fault_of(operand).or(last);
+            if !self.looks_past_fault {
+                break;
+            }
+        }
+        last
+    }
+
+    fn next_fault_of(&mut self, expression: &'a Expression) -> Option<Box<SchemaError>> {
+        match &expression.kind {
+            ExpressionKind::Function(call) => self.fault_of_call(&WrittenCall::of_function(call)),
+            // NOT is an expression of its own for SQLite, which ends the walk.
+            ExpressionKind::Like(like) if !like.is_negated => self.fault_of_call(&WrittenCall::of_like(like)),
+            ExpressionKind::Binary { operator: WrittenOperator::Extract, left, right } => {
+                self.fault_of_call(&WrittenCall::of_extract("->", left, right))
+            }
+            ExpressionKind::Binary { operator: WrittenOperator::ExtractValue, left, right } => {
+                self.fault_of_call(&WrittenCall::of_extract("->>", left, right))
+            }
+            ExpressionKind::NullTest { operand, .. } if !is_written_value(operand) => {
+                let fault = self.next_fault_of(operand);
+                self.looks_past_fault = true;
+                fault
+            }
+            ExpressionKind::Column(reference) => {
+                let fault = self.bind_name(reference, expression.span).err();
+                self.looks_past_fault = fault.is_none();
+                fault
+            }
+            _ => {
+                let fault = self.own_fault_of(expression);
+                self.looks_past_fault = false;
+                fault
+            }
+        }
+    }
+
+    /// The fault of an expression itself, behind which SQLite does not go on into its operands. The names in a query are
+    /// still looked at.
+    fn own_fault_of(&mut self, expression: &'a Expression) -> Option<Box<SchemaError>> {
+        let is_misused = match &expression.kind {
+            ExpressionKind::Exists(select) | ExpressionKind::Subquery(select) => {
+                return self.bind_inner_query(select).err();
+            }
+            ExpressionKind::In { operand, set: set @ InSet::Select(_), is_negated: false } => {
+                return self.bind_set(operand, set).err();
+            }
+            ExpressionKind::Parameter(parameter) => return self.bind_parameter(parameter, expression.span).err(),
+            ExpressionKind::Between { operand, low, high, is_negated: false } => {
+                let count = written_count(operand);
+                differ(count, written_count(low)) || differ(count, written_count(high))
+            }
+            ExpressionKind::Binary { operator, left, right } => {
+                is_comparison(*operator) && differ(written_count(left), written_count(right))
+            }
+            _ => false,
+        };
+        is_misused.then(|| self.refuse_row(expression))
+    }
+}
+
+impl Conjunct {
+    /// What is no AND, and is looked at once it is bound.
+    const OTHER: Conjunct = Conjunct { is_false: false, sides: None };
+}
+
+impl<'a> Visitor<'a> for CallSearch {
+    type Stop = Found;
+
+    fn visit(&mut self, node: Node<'a>) -> Result<Step, Found> {
+        self.visited += 1;
+        let Node::Expression(expression) = node else {
+            return Ok(Step::Past);
+        };
+        match &expression.kind {
+            ExpressionKind::Function(_)
+            | ExpressionKind::Like(_)
+            | ExpressionKind::Binary { operator: WrittenOperator::Extract | WrittenOperator::ExtractValue, .. }
+            | ExpressionKind::Literal(
+                Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp,
+            ) => Err(Found),
+            ExpressionKind::Collate { .. } => Ok(Step::Past),
+            _ => Ok(Step::Into),
+        }
+    }
+}
+
+impl<'a> Visitor<'a> for VariableSearch<'_> {
+    type Stop = Found;
+
+    fn visit(&mut self, node: Node<'a>) -> Result<Step, Found> {
+        self.visited += 1;
+        let Node::Expression(expression) = node else {
+            return Err(Found);
+        };
+        let is_constant = match &expression.kind {
+            ExpressionKind::Column(reference) => truth_of_name(reference).is_some(),
+            ExpressionKind::Function(call) => {
+                let is_plain = call.over.is_none() && call.filter.is_none();
+                is_plain && self.is_steady(call.name.text(), call.arguments.len())
+            }
+            ExpressionKind::Like(like) => {
+                let call = WrittenCall::of_like(like);
+                self.is_steady(&call.function_name(), call.arguments().len())
+            }
+            ExpressionKind::Binary { operator: WrittenOperator::Extract, .. } => self.is_steady(&known_text("->"), 2),
+            ExpressionKind::Binary { operator: WrittenOperator::ExtractValue, .. } => {
+                self.is_steady(&known_text("->>"), 2)
+            }
+            ExpressionKind::Literal(
+                literal @ (Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp),
+            ) => self.is_steady(&known_text(clock_function(literal)), 0),
+            ExpressionKind::Raise(_)
+            | ExpressionKind::Exists(_)
+            | ExpressionKind::Subquery(_)
+            | ExpressionKind::Collate { .. }
+            | ExpressionKind::In { set: InSet::Select(_) | InSet::Table { .. }, .. } => false,
+            _ => true,
+        };
+        if is_constant { Ok(Step::Into) } else { Err(Found) }
+    }
+}
+
+impl VariableSearch<'_> {
+    /// Whether a function gives the same value throughout a statement.
+    fn is_steady(&self, name: &Text, argument_count: usize) -> bool {
+        let FunctionMatch::Found(function) = self.functions.find(name, argument_count) else {
+            return false;
+        };
+        let is_of_one_row = matches!(function.kind, FunctionKind::Scalar(_) | FunctionKind::Inline(_));
+        is_of_one_row && function.stability != Stability::Volatile
+    }
+}
+
+/// The function that CURRENT_DATE and its kin call.
+fn clock_function(literal: &Literal) -> &'static str {
+    match literal {
+        Literal::CurrentDate => "current_date",
+        Literal::CurrentTime => "current_time",
+        _ => "current_timestamp",
+    }
+}
+
+/// What most operators and calls give: a value without a preferred type, which passes on the collation of a COLLATE.
+pub(crate) fn without_affinity(
+    kind: BoundExpressionKind,
+    collation: Option<ExpressionCollation>,
+) -> Box<BoundExpression> {
+    Box::new(BoundExpression { kind, affinity: None, collation })
+}
+
+/// 1 or 0.
+fn truth(is_true: bool) -> Box<BoundExpression> {
+    without_affinity(BoundExpressionKind::Literal(Value::Integer(i64::from(is_true))), None)
+}
+
+/// NOT before what SQLite puts it before, such as LIKE.
+fn negate(operand: Box<BoundExpression>) -> Box<BoundExpression> {
+    let collation = operand.collation.clone();
+    without_affinity(BoundExpressionKind::Unary { operator: UnaryOperator::Not, operand }, collation)
+}
+
+fn build_unary(operator: WrittenUnary, operand: Box<BoundExpression>, written: &Expression) -> Box<BoundExpression> {
+    let passed = passed_collation(&operand, written);
+    let kind = match operator {
+        WrittenUnary::Not => BoundExpressionKind::Unary { operator: UnaryOperator::Not, operand },
+        WrittenUnary::BitNot => BoundExpressionKind::Unary { operator: UnaryOperator::BitNot, operand },
+        WrittenUnary::Minus => BoundExpressionKind::Negate(operand),
+        WrittenUnary::Plus => return without_affinity(BoundExpressionKind::Plus(operand), passed),
+    };
+    without_affinity(kind, passed.filter(|collation| collation.is_explicit))
+}
+
+fn build_binary(
+    operator: BinaryOperator,
+    (left, written_left): (Box<BoundExpression>, &Expression),
+    (right, written_right): (Box<BoundExpression>, &Expression),
+) -> Box<BoundExpression> {
+    let collation = first_explicit_collation([(&*left, written_left), (&*right, written_right)]);
+    without_affinity(BoundExpressionKind::Binary { operator, left, right }, collation)
+}
+
+/// The collation that goes through a CAST or a plus. SQLite marks the operators over a COLLATE while it parses, so one
+/// that comes in with an alias counts as that of a column for them.
+fn passed_collation(bound: &BoundExpression, written: &Expression) -> Option<ExpressionCollation> {
+    let is_name = matches!(written.kind, ExpressionKind::Column(_));
+    let collation = bound.collation.clone()?;
+    Some(ExpressionCollation { is_explicit: collation.is_explicit && !is_name, ..collation })
+}
+
+/// The collation that an operator or a call takes from its operands: that of the first one with a COLLATE in it.
+/// `sqlite3ExprCollSeq` in `expr.c` at `EP_Collate`.
+pub(crate) fn first_explicit_collation<'t>(
+    operands: impl IntoIterator<Item = (&'t BoundExpression, &'t Expression)>,
+) -> Option<ExpressionCollation> {
+    let mut passed = operands.into_iter().filter_map(|(bound, written)| passed_collation(bound, written));
+    passed.find(|collation| collation.is_explicit)
+}
+
+/// The side that alone counts, as `sqlite3ExprSimplifiedAndOr` in `expr.c` picks it, and whether that is always true or
+/// always false.
+fn decisive_side(
+    operator: BinaryOperator,
+    left: &BoundExpression,
+    right: &BoundExpression,
+    visited: &mut usize,
+) -> (Option<Side>, Option<bool>) {
+    let is_and = operator == BinaryOperator::And;
+    let left = constant_truth(left, visited);
+    let right = constant_truth(right, visited);
+    let is_right = if left == Some(true) || right == Some(false) {
+        is_and
+    } else if right == Some(true) || left == Some(false) {
+        !is_and
+    } else {
+        return (None, None);
+    };
+    if is_right { (Some(Side::Right), right) } else { (Some(Side::Left), left) }
+}
+
+/// Whether an expression is always true or always false, as SQLite knows it of a small integer without a sign and of what
+/// AND and OR make of one.
+fn constant_truth(expression: &BoundExpression, visited: &mut usize) -> Option<bool> {
+    *visited += 1;
+    match &expression.kind {
+        BoundExpressionKind::Literal(Value::Integer(value)) => {
+            (0..=i64::from(i32::MAX)).contains(value).then_some(*value != 0)
+        }
+        BoundExpressionKind::Binary { operator: operator @ (BinaryOperator::And | BinaryOperator::Or), left, right } => {
+            decisive_side(*operator, left, right, visited).1
+        }
+        _ => None,
+    }
+}
+
+/// Whether an expression is a number, a text, or a blob, with any signs before it, and so never NULL.
+/// `binaryToUnaryIfNull` in `parse.y`.
+fn is_written_value(expression: &Expression) -> bool {
+    let mut inner = expression;
+    while let ExpressionKind::Unary { operator: WrittenUnary::Plus | WrittenUnary::Minus, operand } = &inner.kind {
+        inner = operand;
+    }
+    matches!(inner.kind, ExpressionKind::Literal(Literal::Number(_) | Literal::String(_) | Literal::Blob(_)))
+}
+
+/// The name that an expression is, behind any COLLATE, where no table stands before it.
+fn bare_name(expression: &Expression) -> Option<(&ColumnReference, Span)> {
+    let mut inner = expression;
+    while let ExpressionKind::Collate { operand, .. } = &inner.kind {
+        inner = operand;
+    }
+    match &inner.kind {
+        ExpressionKind::Column(reference) if reference.table.is_none() => Some((reference, inner.span)),
+        _ => None,
+    }
+}
+
+/// How many values an expression gives, as its text tells it. `None` for a star, which only the schema counts.
+fn written_count(expression: &Expression) -> Option<usize> {
+    let select = match &expression.kind {
+        ExpressionKind::Row(values) => return Some(values.len()),
+        ExpressionKind::Subquery(select) => select,
+        _ => return Some(1),
+    };
+    match select.compounds.last().map_or(&select.first, |compound| &compound.core) {
+        SelectCore::Values(rows) => rows.first().map(Vec::len),
+        SelectCore::Query(query) => {
+            let is_expression = |kind: &ResultColumnKind| matches!(kind, ResultColumnKind::Expression { .. });
+            query.columns.iter().all(|column| is_expression(&column.kind)).then_some(query.columns.len())
+        }
+    }
+}
+
+/// Whether two sizes are known and not the same.
+fn differ(left: Option<usize>, right: Option<usize>) -> bool {
+    left.zip(right).is_some_and(|(left, right)| left != right)
+}
+
+fn is_comparison(operator: WrittenOperator) -> bool {
+    matches!(
+        operator,
+        WrittenOperator::Is
+            | WrittenOperator::IsNot
+            | WrittenOperator::Equal
+            | WrittenOperator::NotEqual
+            | WrittenOperator::Less
+            | WrittenOperator::LessOrEqual
+            | WrittenOperator::Greater
+            | WrittenOperator::GreaterOrEqual
+    )
+}
+
+/// The place SQLite gives for an error about an expression: that of the first of its left operands that has one.
+/// `sqlite3RecordErrorOffsetOfExpr` in `printf.c`.
+fn first_offset(expression: &Expression, text: &[u8]) -> Option<usize> {
+    let mut inner = expression;
+    loop {
+        inner = match &inner.kind {
+            ExpressionKind::Literal(_) | ExpressionKind::Column(_) | ExpressionKind::Parameter(_) => {
+                return Some(inner.span.start);
+            }
+            ExpressionKind::Function(call) => return WrittenCall::of_function(call).written_name(text).1,
+            ExpressionKind::Like(like) => return WrittenCall::of_like(like).written_name(text).1,
+            ExpressionKind::Binary { operator: WrittenOperator::Extract | WrittenOperator::ExtractValue, left, right } => {
+                return WrittenCall::of_extract("->", left, right).written_name(text).1;
+            }
+            ExpressionKind::Unary { operand, .. }
+            | ExpressionKind::NullTest { operand, .. }
+            | ExpressionKind::Between { operand, .. }
+            | ExpressionKind::In { operand, .. }
+            | ExpressionKind::Cast { operand, .. }
+            | ExpressionKind::Collate { operand, .. }
+            | ExpressionKind::Case { operand: Some(operand), .. } => operand,
+            ExpressionKind::Binary { left, .. } => left,
+            ExpressionKind::Case { operand: None, .. }
+            | ExpressionKind::Exists(_)
+            | ExpressionKind::Subquery(_)
+            | ExpressionKind::Row(_)
+            | ExpressionKind::Raise(_) => return None,
+        };
     }
 }

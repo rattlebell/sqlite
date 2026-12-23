@@ -4,18 +4,28 @@
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_syntax::{Expression, JoinKind};
+use rattlebell__sqlite_syntax::{Expression, JoinKind, ParseErrorKind};
 use rattlebell__sqlite_vm::DatabaseId;
 
-use crate::binder::{Binder, Place, Scope, TableIdentity, VisibleColumn, VisibleSource};
-use crate::bound::expression::{BoundExpression, ExpressionCollation, RowReference};
-use crate::bound::table::{BoundTable, BoundTableColumn};
+use crate::binder::{
+    Binder, ColumnRole, Place, Scope, SourceText, TableIdentity, TextOwner, VisibleColumn, VisibleColumns,
+    VisibleSource,
+};
+use crate::bound::expression::{BoundExpression, BoundExpressionKind, ExpressionCollation, RowReference};
+use crate::bound::table::{BoundIndex, BoundTable, BoundTableColumn};
+use crate::definition::index::{Index, IndexValue};
 use crate::definition::names::NameKey;
-use crate::definition::table::Table;
-use crate::error::SchemaError;
+use crate::definition::table::{ColumnValue, Table};
+use crate::definition::DefinedExpression;
+use crate::error::name::ObjectWord;
+use crate::error::{SchemaError, SchemaErrorKind};
 
 impl<'a> Binder<'a> {
     /// A table with the expressions of its definition. Every use of it in one statement shares them.
+    ///
+    /// SQLite took the definition when it read the schema, so nothing in it refuses the statement here: what a
+    /// connection lacks or forbids by now is `BoundExpressionKind::Refused` or `MissingFunction`, and an error only where
+    /// the value is needed.
     pub(crate) fn bound_table(
         &mut self,
         database: DatabaseId,
@@ -25,19 +35,83 @@ impl<'a> Binder<'a> {
         if let Some(bound) = self.tables.get(&key) {
             return Ok(bound.clone());
         }
-        let columns = table.columns.iter().map(|column| BoundTableColumn {
-            collation: self.collation(&column.collation),
-            value: None,
-        });
-        let columns = columns.collect();
-        let bound = BoundTable { database, table: table.clone(), columns, checks: Vec::new(), indexes: Vec::new() };
-        let bound = Arc::new(bound);
+        let owner = TextOwner { word: ObjectWord::Table, name: &table.name, database };
+        // The definitions keep no text of their own that the places in their trees refer to, and need none, since an
+        // error in a text of the schema has no place.
+        let text = SourceText::of_stored_definition(&[], owner);
+        // Nobody is asked while a schema is read.
+        let asked = std::mem::replace(&mut self.asks_authorizer, false);
+        let bound = self.within_text(text, |binder| binder.bind_definition(database, table));
+        self.asks_authorizer = asked;
+        let bound = Arc::new(bound?);
         self.tables.insert(key, bound.clone());
         Ok(bound)
     }
 
+    fn bind_definition(&mut self, database: DatabaseId, table: &'a Arc<Table>) -> Result<BoundTable, SchemaError> {
+        let row = self.visible_table(database, table, RowReference::OwnRow);
+        let mut columns = Vec::with_capacity(table.columns.len());
+        for column in &table.columns {
+            let value = match &column.value {
+                ColumnValue::Given { default: None } => None,
+                ColumnValue::Given { default: Some(default) } => {
+                    Some(self.bind_defined(default, &row, Place::DefaultValue)?)
+                }
+                ColumnValue::Generated { expression, .. } => {
+                    Some(self.bind_defined(expression, &row, Place::GeneratedColumn)?)
+                }
+            };
+            columns.push(BoundTableColumn { collation: self.collation(&column.collation), value });
+        }
+        let mut checks = Vec::with_capacity(table.checks.len());
+        for check in &table.checks {
+            checks.push(self.bind_defined(&check.condition, &row, Place::Check)?);
+        }
+        let mut indexes = Vec::with_capacity(table.indexes.len());
+        for index in &table.indexes {
+            indexes.push(self.bind_index(index, &row)?);
+        }
+        Ok(BoundTable { database, table: table.clone(), columns, checks, indexes })
+    }
+
+    fn bind_index(&mut self, index: &'a Arc<Index>, row: &VisibleSource) -> Result<BoundIndex, SchemaError> {
+        let mut collations = Vec::with_capacity(index.key.len());
+        let mut expressions = Vec::with_capacity(index.key.len());
+        for term in &index.key {
+            collations.push(self.collation(&term.collation));
+            expressions.push(match &term.value {
+                IndexValue::Expression(expression) => Some(self.bind_defined(expression, row, Place::IndexTerm)?),
+                IndexValue::Column(_) | IndexValue::Rowid => None,
+            });
+        }
+        let filter = match &index.filter {
+            Some(filter) => Some(self.bind_defined(filter, row, Place::IndexFilter)?),
+            None => None,
+        };
+        Ok(BoundIndex { index: index.clone(), collations, expressions, filter })
+    }
+
+    /// An expression of a definition that the schema holds. Only what bounds a statement as a whole is an error.
+    fn bind_defined(
+        &mut self,
+        defined: &'a DefinedExpression,
+        row: &VisibleSource,
+        place: Place,
+    ) -> Result<BoundExpression, SchemaError> {
+        self.bind_own_expression(&defined.expression, row.clone(), place).or_else(|error| match error.kind {
+            SchemaErrorKind::TooLarge
+            | SchemaErrorKind::Unfinished
+            | SchemaErrorKind::Statement(ParseErrorKind::TreeTooDeep { .. }) => Err(error),
+            fault => Ok(BoundExpression::plain(BoundExpressionKind::Refused(Box::new(fault)))),
+        })
+    }
+
     /// An expression of a definition over the row it speaks of. `place` decides what it may hold.
     /// `sqlite3ResolveSelfReference` in `resolve.c`.
+    ///
+    /// The text it stands in is that of `SourceText::of_new_definition` for a CREATE statement, and that of
+    /// `SourceText::of_stored_definition` for the schema. A fault that SQLite finds only once a statement needs the value
+    /// is no error here but `BoundExpressionKind::Refused`.
     pub(crate) fn bind_own_expression(
         &mut self,
         expression: &'a Expression,
@@ -45,13 +119,41 @@ impl<'a> Binder<'a> {
         place: Place,
     ) -> Result<BoundExpression, SchemaError> {
         let mut scope = Scope::new(place);
-        scope.rows.push(row);
-        let (bound, _) = self.within_scope(scope, |binder| binder.bind_expression(expression))?;
-        Ok(bound)
+        scope.is_for_file = row.table.as_ref().is_none_or(|table| table.database != DatabaseId::TEMPORARY);
+        if place != Place::DefaultValue {
+            scope.rows.push(row);
+        }
+        let (bound, late_fault) = self.within_scope_alone(scope, |binder| binder.bind_expression(expression));
+        let bound = bound?;
+        Ok(match late_fault {
+            Some(fault) => BoundExpression::plain(BoundExpressionKind::Refused(Box::new(fault.kind))),
+            None => bound,
+        })
     }
 
     /// A table as the names in an expression see it. `row` is how a bound column names its row.
     pub(crate) fn visible_table(&mut self, database: DatabaseId, table: &Table, row: RowReference) -> VisibleSource {
+        VisibleSource {
+            row,
+            name: Some(table.name.clone()),
+            table: Some(TableIdentity { database, name: table.name.clone() }),
+            columns: self.visible_columns_of(database, table),
+            has_rowid: table.has_rowid(),
+            rowid_alias: table.rowid_alias(),
+            join: JoinKind::Inner,
+            using: Vec::new(),
+        }
+    }
+
+    /// The columns of a table, shared by all uses of one of the catalog. A table that is only being made may have the
+    /// name of one of these, so that one is told by its place in memory.
+    fn visible_columns_of(&mut self, database: DatabaseId, table: &Table) -> Arc<VisibleColumns> {
+        let stored = self.catalog.schema(database).and_then(|schema| schema.find_table(&table.name));
+        let is_stored = stored.is_some_and(|stored| std::ptr::eq(&**stored, table));
+        let key = (database, NameKey::new(&table.name));
+        if let Some(columns) = self.visible_columns.get(&key).filter(|_| is_stored) {
+            return columns.clone();
+        }
         let columns = table.columns.iter().map(|column| VisibleColumn {
             name: column.name.clone(),
             affinity: Some(column.affinity),
@@ -62,17 +164,13 @@ impl<'a> Binder<'a> {
             declared_type: column.declared_type.clone(),
             is_hidden: column.is_hidden,
             origin: None,
+            origin_database: None,
+            role: ColumnRole::Ordinary,
         });
-        let columns = Arc::new(columns.collect());
-        VisibleSource {
-            row,
-            name: Some(table.name.clone()),
-            table: Some(TableIdentity { database, name: table.name.clone() }),
-            columns,
-            has_rowid: table.has_rowid(),
-            rowid_alias: table.rowid_alias(),
-            join: JoinKind::Inner,
-            using: Vec::new(),
+        let columns = Arc::new(VisibleColumns::new(columns.collect()));
+        if is_stored {
+            self.visible_columns.insert(key, columns.clone());
         }
+        columns
     }
 }
