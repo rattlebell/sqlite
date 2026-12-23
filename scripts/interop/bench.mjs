@@ -119,6 +119,8 @@ export const openBench = async (programs) =>
       return pager;
     },
 
+    startSchema: () => startTestProgram('schema'),
+
     // Works on texts alone, without the database.
     startSyntax: () => startTestProgram('syntax'),
 
