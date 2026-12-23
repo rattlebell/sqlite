@@ -161,18 +161,28 @@ const formatLayout = (layout) =>
   return `${pageSize} bytes, ${reserved} reserved, ${encoding}, auto-vacuum ${autoVacuum}`;
 };
 
-const writerOrder = ['sqlite3', 'trees', 'programs'];
+const writerNames = ['sqlite3', 'trees', 'programs'];
 
-// Each writer writes one round, and which one begins changes with firstWriter.
-const createLayoutCase = (layout, seed, order, firstWriter) =>
+// Each writer writes one round, and the first one makes the file. The two cases of a layout begin with different
+// writers and go round in opposite ways. The first writer moves on with the encoding as well as with the auto-vacuum
+// mode, so that each one makes files of every mode.
+const createLayoutCases = (layout, seed) =>
 {
-  const writers = order.map((_, i) => order[(firstWriter + i) % order.length]);
-  const params = { layout: layout, seed: seed, writers: writers, checkedRounds: [2] };
+  const first = seed + Math.floor(seed / autoVacuumModes.length);
 
-  return {
-    name: `rows: written by ${writers.join(', ')}, ${formatLayout(layout)}`,
-    run: (bench) => checkBatches(bench, params),
-  };
+  return [
+    [0, 1, 2],
+    [1, 0, 2],
+  ].map((places) =>
+  {
+    const writers = places.map((place) => writerNames[(first + place) % writerNames.length]);
+    const params = { layout: layout, seed: seed, writers: writers, checkedRounds: [2] };
+
+    return {
+      name: `rows: written by ${writers.join(', ')}, ${formatLayout(layout)}`,
+      run: (bench) => checkBatches(bench, params),
+    };
+  });
 };
 
 // Each writer follows each other one once in six rounds.
@@ -205,9 +215,7 @@ const createKillsCase = (pageSize, seed) =>
 };
 
 export const rowCases = [
-  // The two cases of a layout begin with different writers, since the first one makes the file.
-  ...layouts.map((layout, seed) => createLayoutCase(layout, seed, writerOrder, seed)),
-  ...layouts.map((layout, seed) => createLayoutCase(layout, seed, writerOrder.toReversed(), seed)),
+  ...layouts.flatMap(createLayoutCases),
   ...autoVacuumModes.map(createTurnsCase),
   ...[65536, 4096, 512].map(createKillsCase),
 ];
