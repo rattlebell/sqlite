@@ -278,12 +278,13 @@ out is what only an extension, an authorizer, or a damaged file brings up.
   same tree but for the spans. For a tree built another way that is not promised, such as one with a row value of one
   expression.
 - The parser can need a few entries more of its stack for what `to_sql` prints than for the text the tree came from,
-  such as for `count()` in place of `count(*)`, or `IS NULL` in place of `ISNULL`, and one more for each CASE that ends
-  with a bare `window` and stands before an alias. So `parse` can refuse the print of a statement that comes that near
-  to `Limit::ParserDepth`, with `Recursion limit`.
+  such as for `IS NULL` in place of `ISNULL`, and one more for each CASE that ends with a bare `window` and stands
+  before an AS. So `parse` can refuse the print of a statement that comes that near to `Limit::ParserDepth`, with
+  `Recursion limit`.
 - The tree holds what is written, and drops only what means nothing to SQLite: parentheses, comments, RECURSIVE, ALL
   before the arguments of a function, MATCH and ON INSERT of a foreign key, a constraint name no constraint follows, and
-  the star in `count(*)`, which SQLite calls without arguments.
+  the star in `count(*)`, which SQLite calls without arguments. `to_sql` writes that star into every pair of empty
+  parentheses of a call, so `f()` prints as `f(*)`.
 - SQLite computes a few forms while it parses: `0 AND x`, `x IN ()`, `x IN (1)`, `1 IS NULL`, and constant rows of
   VALUES. The tree keeps them, and the height of an expression counts them as written. So a statement within a few
   levels of the limit on the depth can be refused here and taken by SQLite, or the other way round. SQLite never looks
