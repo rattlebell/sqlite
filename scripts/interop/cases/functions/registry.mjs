@@ -20,10 +20,12 @@ const findRegistryDifferences = async (bench) =>
   const { sqlite, functions } = await openFunctions(bench, { encoding: 'UTF-8' });
   const expected = await loadSqliteFunctions(sqlite);
   const actual = (await askForValue(functions, 'registry')).split(',');
+  const missing = expected.filter((description) => !actual.includes(description));
+  const unexpected = actual.filter((description) => !expected.includes(description));
 
   return [
-    ...expected.filter((description) => !actual.includes(description)).map((description) => `missing ${description}`),
-    ...actual.filter((description) => !expected.includes(description)).map((description) => `not in sqlite3 ${description}`),
+    ...missing.map((description) => `missing ${description}`),
+    ...unexpected.map((description) => `not in sqlite3 ${description}`),
   ];
 };
 

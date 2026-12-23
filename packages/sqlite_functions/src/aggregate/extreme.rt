@@ -1,0 +1,185 @@
+#![dialect(Rust)]
+
+use std::collections::VecDeque;
+
+use rattlebell__sqlite_format::{Value, ValueRef};
+use rattlebell__sqlite_vm::{
+    Accumulator, AccumulatorFunction, FunctionCall, FunctionContext, FunctionError, RowUse, SubtypedValue, ValueOrder,
+    ValueType, WindowAccumulator,
+};
+
+use super::out_of_memory;
+use crate::call::{argument, window_function};
+use crate::definition::{
+    AggregateShortcut, ArgumentCount, FunctionDefinition, FunctionProperties, Implementation,
+};
+
+/// `min` and `max` of one argument.
+pub(crate) fn definitions(memory_limit: usize) -> Vec<FunctionDefinition> {
+    let extremes = [
+        ("min", Extreme::Smallest, AggregateShortcut::Smallest),
+        ("max", Extreme::Largest, AggregateShortcut::Largest),
+    ];
+    let define = |(name, extreme, shortcut)| {
+        let implementation = Implementation::Aggregate {
+            function: AccumulatorFunction::Window(window_function(name, move || {
+                Box::new(Best { extreme, order: None, best: None })
+            })),
+            moving: Some(window_function(name, move || Box::new(Candidates::new(extreme, memory_limit)))),
+            ignores_order: true,
+            shortcut: Some(shortcut),
+        };
+        FunctionDefinition::built_in(ArgumentCount::Exactly(1), implementation)
+            .with_properties(FunctionProperties { uses_collation: true, ..FunctionProperties::BUILT_IN })
+    };
+    extremes.into_iter().map(define).collect()
+}
+
+/// Which end of the order of values is wanted.
+#[derive(Clone, Copy)]
+enum Extreme {
+    Smallest,
+    Largest,
+}
+
+impl Extreme {
+    /// Whether `value` lies further to this end than `other`.
+    fn prefers(self, value: ValueRef<'_>, other: ValueRef<'_>, order: &ValueOrder) -> bool {
+        let ordering = order.compare(value, other);
+        match self {
+            Extreme::Smallest => ordering.is_lt(),
+            Extreme::Largest => ordering.is_gt(),
+        }
+    }
+}
+
+/// The argument unless it is NULL.
+fn value_of<'a>(call: &FunctionCall<'a>) -> Option<ValueRef<'a>> {
+    let value = argument(call, 0);
+    (ValueType::of(value) != ValueType::Null).then_some(value)
+}
+
+/// The order of the values of an accumulator, which all its calls share, so the first one makes it.
+fn order_of<'a>(order: &'a mut Option<ValueOrder>, call: &FunctionCall<'_>) -> &'a ValueOrder {
+    order.get_or_insert_with(|| ValueOrder::new(call.collation.clone(), call.context.encoding))
+}
+
+/// The best value of rows that only come in. Of equal ones it is the first, as `minmaxStep` in `func.c` has it.
+struct Best {
+    extreme: Extreme,
+    order: Option<ValueOrder>,
+    best: Option<Value>,
+}
+
+impl Accumulator for Best {
+    fn step(&mut self, call: &FunctionCall<'_>) -> Result<RowUse, FunctionError> {
+        let is_better = match (value_of(call), &self.best) {
+            (Some(value), Some(best)) => {
+                self.extreme.prefers(value, best.as_value_ref(), order_of(&mut self.order, call))
+            }
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            // Until a value comes, the other columns are those of the last row.
+            (None, None) => return Ok(RowUse::Kept),
+        };
+        if !is_better {
+            return Ok(RowUse::PassedOver);
+        }
+        self.best = Some(call.arguments[0].value.clone());
+        Ok(RowUse::Kept)
+    }
+
+    fn finish(self: Box<Self>, _context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError> {
+        Ok(self.best.unwrap_or(Value::Null).into())
+    }
+}
+
+impl WindowAccumulator for Best {
+    /// `Candidates` is there for the frames that give rows back.
+    fn invert(&mut self, _call: &FunctionCall<'_>) -> Result<(), FunctionError> {
+        Err(FunctionError::failed("min() and max() of a frame that grows give no row back"))
+    }
+
+    fn value(&self, _context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError> {
+        Ok(self.best.clone().unwrap_or(Value::Null).into())
+    }
+}
+
+/// The values of the rows in the frame that can still become the best one: each is better than all that came in behind
+/// it. So the first one is the best, and of equal ones the last, as in the index `windowAggStep` in `window.c` fills.
+struct Candidates {
+    extreme: Extreme,
+    order: Option<ValueOrder>,
+    candidates: VecDeque<Candidate>,
+    /// The bytes the candidates take.
+    held: usize,
+    memory_limit: usize,
+    rows_in: u64,
+    rows_out: u64,
+}
+
+struct Candidate {
+    value: Value,
+    /// How many rows came in before its own.
+    row: u64,
+}
+
+impl Candidate {
+    fn size(&self) -> usize {
+        let content = match &self.value {
+            Value::Text(bytes) | Value::Blob(bytes) => bytes.len(),
+            Value::Null | Value::Integer(_) | Value::Real(_) => 0,
+        };
+        size_of::<Candidate>() + content
+    }
+}
+
+impl Candidates {
+    fn new(extreme: Extreme, memory_limit: usize) -> Candidates {
+        Candidates { extreme, order: None, candidates: VecDeque::new(), held: 0, memory_limit, rows_in: 0, rows_out: 0 }
+    }
+}
+
+impl Accumulator for Candidates {
+    fn step(&mut self, call: &FunctionCall<'_>) -> Result<RowUse, FunctionError> {
+        let row = self.rows_in;
+        self.rows_in += 1;
+        let Some(value) = value_of(call) else { return Ok(RowUse::Kept) };
+        let order = order_of(&mut self.order, call);
+        while let Some(last) = self.candidates.back() {
+            if self.extreme.prefers(last.value.as_value_ref(), value, order) {
+                break;
+            }
+            self.held -= last.size();
+            self.candidates.pop_back();
+        }
+        let candidate = Candidate { value: call.arguments[0].value.clone(), row };
+        self.held += candidate.size();
+        if self.held > self.memory_limit {
+            return Err(out_of_memory());
+        }
+        self.candidates.push_back(candidate);
+        Ok(RowUse::Kept)
+    }
+
+    fn finish(self: Box<Self>, context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError> {
+        self.value(context)
+    }
+}
+
+impl WindowAccumulator for Candidates {
+    fn invert(&mut self, _call: &FunctionCall<'_>) -> Result<(), FunctionError> {
+        if let Some(first) = self.candidates.front() {
+            if first.row == self.rows_out {
+                self.held -= first.size();
+                self.candidates.pop_front();
+            }
+        }
+        self.rows_out += 1;
+        Ok(())
+    }
+
+    fn value(&self, _context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError> {
+        Ok(self.candidates.front().map_or(Value::Null, |first| first.value.clone()).into())
+    }
+}
