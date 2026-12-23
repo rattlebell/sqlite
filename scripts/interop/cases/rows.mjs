@@ -5,8 +5,8 @@ import { createRandom } from '../random.mjs';
 import { createSqliteStore, createTreesStore, loadSchema } from '../stores.mjs';
 import { keyedTable, lastingTrees, schemaTree, toEntriesSql } from '../trees.mjs';
 
-// Both programs give the same entries for each tree, in the same order, the rows are those of the model, and both find
-// the database sound.
+// sqlite3 and trees, which is either set of commands, give the same entries for each tree, in the same order, the rows
+// are those of the model, and both find the database sound.
 const expectSameTrees = async (params) =>
 {
   const { sqlite, trees, model, layout } = params;
@@ -38,7 +38,8 @@ const expectSameTrees = async (params) =>
   await expectAnswer(sqlite, 'PRAGMA integrity_check;', 'ok');
 };
 
-// Applies one batch by each writer in turn, 'sqlite3' or 'trees', and compares after each round of checkedRounds.
+// Applies one batch by each writer in turn, 'sqlite3', 'trees', or 'programs', and compares after each round of
+// checkedRounds.
 const checkBatches = async (bench, params) =>
 {
   const { layout, seed, writers, checkedRounds } = params;
@@ -46,8 +47,13 @@ const checkBatches = async (bench, params) =>
   const random = createRandom(seed);
   const model = createModel();
   const sqlite = bench.startSqlite();
-  const trees = await bench.startTrees(layout);
-  const stores = { sqlite3: createSqliteStore(sqlite), trees: createTreesStore(trees, layout.encoding) };
+  const readers = [await bench.startTrees('trees', layout), await bench.startTrees('programs', layout)];
+  const [trees, programs] = readers;
+  const stores = {
+    sqlite3: createSqliteStore(sqlite),
+    trees: createTreesStore(trees, layout.encoding),
+    programs: createTreesStore(programs, layout.encoding),
+  };
 
   if (writers[0] === 'sqlite3')
   {
@@ -59,9 +65,9 @@ const checkBatches = async (bench, params) =>
     // sqlite3 counts the cookie up by one for each change of the schema, so a thousand more is always new.
     await stores[writer].applyBatch(buildBatch(random, model, layout, round), 1000 * (round + 1));
 
-    if (checkedRounds.includes(round))
+    for (const reader of checkedRounds.includes(round) ? readers : [])
     {
-      await expectSameTrees({ sqlite: sqlite, trees: trees, model: model, layout: layout });
+      await expectSameTrees({ sqlite: sqlite, trees: reader, model: model, layout: layout });
     }
   }
 };
@@ -82,17 +88,23 @@ const formatLayout = (layout) =>
   return `${pageSize} bytes, ${reserved} reserved, ${encoding}, auto-vacuum ${autoVacuum}`;
 };
 
-const createSingleWriterCase = (layout, seed, writer) =>
+const writerOrder = ['sqlite3', 'trees', 'programs'];
+
+// Each writer writes one round, and which one begins changes with firstWriter.
+const createLayoutCase = (layout, seed, order, firstWriter) =>
 {
-  const params = { layout: layout, seed: seed, writers: [writer, writer, writer], checkedRounds: [2] };
+  const writers = order.map((_, i) => order[(firstWriter + i) % order.length]);
+  const params = { layout: layout, seed: seed, writers: writers, checkedRounds: [2] };
 
   return {
-    name: `rows: written by ${writer}, ${formatLayout(layout)}`,
+    name: `rows: written by ${writers.join(', ')}, ${formatLayout(layout)}`,
     run: (bench) => checkBatches(bench, params),
   };
 };
 
-const TURN_COUNT = 12;
+// Each writer follows each other one once in six rounds.
+const turnOrder = ['sqlite3', 'trees', 'programs', 'sqlite3', 'programs', 'trees'];
+const TURN_COUNT = 2 * turnOrder.length;
 
 const createTurnsCase = (autoVacuum, seed) =>
 {
@@ -101,7 +113,7 @@ const createTurnsCase = (autoVacuum, seed) =>
   const params = {
     layout: layout,
     seed: seed,
-    writers: rounds.map((round) => (round % 2 === 0 ? 'sqlite3' : 'trees')),
+    writers: rounds.map((round) => turnOrder[round % turnOrder.length]),
     checkedRounds: rounds,
   };
 
@@ -109,7 +121,8 @@ const createTurnsCase = (autoVacuum, seed) =>
 };
 
 export const rowCases = [
-  ...layouts.map((layout, seed) => createSingleWriterCase(layout, seed, 'sqlite3')),
-  ...layouts.map((layout, seed) => createSingleWriterCase(layout, seed, 'trees')),
+  // The two cases of a layout begin with different writers, since the first one makes the file.
+  ...layouts.map((layout, seed) => createLayoutCase(layout, seed, writerOrder, seed)),
+  ...layouts.map((layout, seed) => createLayoutCase(layout, seed, writerOrder.toReversed(), seed)),
   ...autoVacuumModes.map(createTurnsCase),
 ];
