@@ -1,54 +1,56 @@
 #![dialect(Rust)]
 
 use std::mem;
-use std::ops::Range;
+use std::ops::RangeInclusive;
 
-use rattlebell__sqlite_format::{
-    Cell, NewCell, PageGeometry, PageHeader, PageKind, PageNumber, PageRole, PointerMapEntry,
-};
+use rattlebell__sqlite_format::{PageKind, PageNumber, PageRole, PointerMapEntry, TreeKind};
 use rattlebell__sqlite_pager::Pager;
 
 use crate::allocation::{allocate_page, free_page, PageChoice};
-use crate::core::distribution::{distribute, Siblings};
+use crate::core::page_cells::PageCells;
+use crate::core::sibling_cells::{dividers_around, Sibling, SiblingCells, Spread};
 use crate::core::tree_fault::TreeFault;
 use crate::error::{on_page, BtreeError};
-use crate::page_cells::{put_cell, CellBytes, PageCells};
-use crate::pointer_map::record;
+use crate::page_cells::put_cell;
+use crate::pointer_map::write_entry_if_mapped;
 use crate::seek::{PathStep, TreePath};
-use crate::tree_page::{geometry_of, TreeKind, TreePage};
+use crate::tree_page::{geometry_of, TreePage};
 
 /// A page on the way from the root to a change.
-pub(crate) struct Level {
-    pub(crate) page: PageNumber,
+struct Level {
+    page: PageNumber,
     /// The child the way goes down to, or on the last page the cell that changed.
-    pub(crate) index: usize,
+    index: usize,
     /// The cells of the page where they do not fit on it any more. What the page itself holds then says nothing.
-    pub(crate) overfull: Option<PageCells>,
+    overfull: Option<PageCells>,
 }
 
 /// The pages of `path` with nothing overfull.
-pub(crate) fn levels_of(path: &TreePath) -> Vec<Level> {
+fn levels_of(path: &TreePath) -> Vec<Level> {
     let level = |step: &PathStep| Level { page: step.page, index: step.index, overfull: None };
     path.above.iter().chain([&path.here]).map(level).collect()
 }
 
-/// Brings a tree back into its form after a change of a page of `levels`, which begin at the root: each page holds
-/// what fits on it, and none but the root is more than two thirds empty. It goes up from the last page, past the page
-/// at `least_depth` only as far as pages change. As `balance` of `btree.c`.
+/// Brings a tree back into its form after a change of the last page of `path` and of the one at `depth`, which can be
+/// the same: each page holds what fits on it, and none but the root is more than two thirds empty. `overfull` are the
+/// cells of the page at `depth` where they do not fit on it any more. It goes up from the last page, past the one at
+/// `depth` only as far as pages change. As `balance` of `btree.c`.
 ///
 /// It answers whether cells moved, after which no path into the tree holds.
 pub(crate) fn balance(
     pager: &mut Pager,
-    tree: TreeKind,
-    mut levels: Vec<Level>,
-    least_depth: usize,
+    path: &TreePath,
+    depth: usize,
+    overfull: Option<PageCells>,
 ) -> Result<bool, BtreeError> {
+    let tree = path.tree;
+    let mut levels = levels_of(path);
+    levels[depth].overfull = overfull;
     let mut has_moved = false;
-    let mut least_depth = least_depth;
+    let mut least_depth = depth;
     while let Some(mut level) = levels.pop() {
-        let depth = levels.len();
         if level.overfull.is_none() && !is_underfull(pager, tree, &level)? {
-            if depth <= least_depth {
+            if levels.len() <= least_depth {
                 return Ok(has_moved);
             }
             continue;
@@ -87,7 +89,7 @@ fn is_underfull(pager: &mut Pager, tree: TreeKind, level: &Level) -> Result<bool
 fn deepen(pager: &mut Pager, tree: TreeKind, root: &mut Level) -> Result<Level, BtreeError> {
     let child = allocate_page(pager, PageChoice::Near(root.page))?;
     let overfull = root.overfull.take();
-    PageCells { role: tree.interior(child), cells: Vec::new() }.write(pager, root.page)?;
+    PageCells { role: PageRole { tree, right_child: Some(child) }, cells: Vec::new() }.write(pager, root.page)?;
     let index = mem::replace(&mut root.index, 0);
     Ok(Level { page: child, index, overfull })
 }
@@ -97,7 +99,8 @@ fn can_append(pager: &mut Pager, tree: TreeKind, parent: &Level, level: &Level) 
     let Some(overfull) = &level.overfull else {
         return Ok(false);
     };
-    if overfull.role != PageRole::TableLeaf || level.index + 1 != overfull.cells.len() || level.index == 0 {
+    let is_last_cell = level.index + 1 == overfull.cells.len() && level.index > 0;
+    if overfull.role.kind() != PageKind::TableLeaf || !is_last_cell {
         return Ok(false);
     }
     // The first page has less room than others, so what is below it is spread to see whether it all fits there.
@@ -121,8 +124,7 @@ fn append_page(
     let (Some(new), Some(last_kept)) = (cells.pop(), cells.last()) else {
         return Err(BtreeError::corrupt(level.page, TreeFault::NoCells));
     };
-    let geometry = geometry_of(pager)?;
-    let divider = row_divider(level.page, last_kept, &geometry)?;
+    let divider = on_page(level.page, last_kept.row_divider(level.page, &geometry_of(pager)?))?;
     let new_page = allocate_page(pager, PageChoice::Near(level.page))?;
     if new_page == level.page || new_page == parent.page {
         return Err(BtreeError::corrupt(new_page, TreeFault::UsedTwice));
@@ -132,30 +134,11 @@ fn append_page(
     PageCells { role, cells: vec![new] }.write(pager, new_page)?;
 
     let TreePage { mut header, .. } = TreePage::read(pager, parent.page, tree)?;
-    header.role = tree.interior(new_page);
+    header.role.right_child = Some(new_page);
     header.write_to(pager.write(parent.page)?);
-    record(pager, new_page, PointerMapEntry::TreePage { parent: parent.page })?;
+    write_entry_if_mapped(pager, new_page, PointerMapEntry::TreePage { parent: parent.page })?;
     parent.overfull = put_cell(pager, parent.page, tree, header.cell_count, divider)?;
     Ok(())
-}
-
-/// The cell that stands in the parent behind the leaf `page` of a table, whose last row is `last`.
-fn row_divider(
-    page: PageNumber,
-    last: &CellBytes,
-    geometry: &PageGeometry,
-) -> Result<CellBytes, BtreeError> {
-    let cell = on_page(page, Cell::parse(last.as_slice(), 0, PageKind::TableLeaf, geometry))?;
-    match cell.rowid() {
-        Some(rowid) => Ok(NewCell::divider(page, rowid).into()),
-        None => Err(BtreeError::corrupt(page, TreeFault::WrongKind)),
-    }
-}
-
-/// A page below the parent, with what it holds.
-struct Sibling {
-    page: PageNumber,
-    content: PageCells,
 }
 
 /// Spreads the cells of the page `level` and of up to two pages beside it anew over as many pages as they need, as
@@ -168,46 +151,20 @@ fn spread_siblings(
     is_root: bool,
 ) -> Result<(), BtreeError> {
     let geometry = geometry_of(pager)?;
-    let mut parent_cells = match parent.overfull.take() {
+    let old_parent = match parent.overfull.take() {
         Some(overfull) => overfull,
         None => PageCells::read(pager, parent.page, tree)?,
     };
-    let divider_count = parent_cells.cells.len();
-    if parent.index > divider_count {
+    if parent.index > old_parent.cells.len() {
         return Err(BtreeError::corrupt(parent.page, TreeFault::UsedTwice));
     }
-    let first = if parent.index == divider_count {
-        divider_count.saturating_sub(2)
-    } else {
-        parent.index.saturating_sub(1)
-    };
-    let last = (first + 2).min(divider_count);
-    let siblings = read_siblings(pager, tree, parent.page, &parent_cells, first..last + 1, level)?;
-
-    // All cells in the order of their keys, with those of the parent between the pages where the tree has each once.
-    let role = siblings[0].content.role;
-    let has_dividers = role != PageRole::TableLeaf;
-    let mut cells: Vec<CellBytes> = Vec::new();
-    let mut ends = Vec::new();
-    for (index, sibling) in siblings.iter().enumerate() {
-        cells.extend_from_slice(&sibling.content.cells);
-        ends.push(cells.len());
-        if has_dividers && first + index < last {
-            let divider = &parent_cells.cells[first + index];
-            cells.push(match sibling.content.role.right_child() {
-                Some(right_child) => divider.with_child(right_child),
-                None => on_page(parent.page, divider.without_child(&geometry))?,
-            });
-        }
-    }
-    let last_child = siblings[siblings.len() - 1].content.role.right_child();
-    let lengths: Vec<usize> = cells.iter().map(CellBytes::len).collect();
-    let room = geometry.usable_size() - PageHeader::empty(role, siblings[0].page, &geometry).pointers_start();
-    let ranges =
-        on_page(parent.page, distribute(&Siblings { lengths: &lengths, ends: &ends, room, has_dividers }))?;
-
+    let dividers = dividers_around(parent.index, old_parent.cells.len());
+    let children = dividers.start..=dividers.end;
+    let siblings = read_siblings(pager, tree, parent.page, &old_parent, children, level)?;
     let mut pages: Vec<PageNumber> = siblings.iter().map(|sibling| sibling.page).collect();
-    drop(siblings);
+    let cells = on_page(parent.page, SiblingCells::join(siblings, &old_parent, dividers, &geometry))?;
+    let ranges = on_page(parent.page, cells.distribute())?;
+
     while pages.len() < ranges.len() {
         let page = allocate_page(pager, PageChoice::Near(pages[pages.len() - 1]))?;
         if page == parent.page || pages.contains(&page) {
@@ -218,45 +175,10 @@ fn spread_siblings(
     // In ascending order, so that a scan reads the file forwards, and the pages at the end become free.
     pages.sort();
     let surplus = pages.split_off(ranges.len());
+    let spread = on_page(parent.page, cells.spread(&ranges, &pages, old_parent))?;
+    let Spread { contents, parent: new_parent } = spread;
 
-    let mut contents = Vec::new();
-    let mut dividers = Vec::new();
-    for (page, range) in pages.iter().zip(&ranges) {
-        let is_last = contents.len() + 1 == ranges.len();
-        let mut content = PageCells { role, cells: cells[range.clone()].to_vec() };
-        if !role.kind().is_leaf() {
-            let right_child = if is_last {
-                last_child
-            } else {
-                on_page(parent.page, cells[range.end].child(role.kind(), &geometry))?
-            };
-            let Some(right_child) = right_child else {
-                return Err(BtreeError::corrupt(parent.page, TreeFault::WrongKind));
-            };
-            content.role = tree.interior(right_child);
-        }
-        if !is_last {
-            dividers.push(match (role, content.cells.last()) {
-                (PageRole::TableLeaf, Some(last)) => row_divider(*page, last, &geometry)?,
-                (PageRole::TableLeaf, None) => return Err(BtreeError::corrupt(*page, TreeFault::NoCells)),
-                (PageRole::IndexLeaf, _) => on_page(*page, cells[range.end].above_child(*page, &geometry))?,
-                (PageRole::TableInterior { .. } | PageRole::IndexInterior { .. }, _) => {
-                    cells[range.end].with_child(*page)
-                }
-            });
-        }
-        contents.push(content);
-    }
-
-    // The last of the new pages stands where the last of the old ones did.
-    let last_page = pages[pages.len() - 1];
-    match parent_cells.cells.get_mut(last) {
-        Some(cell) => *cell = cell.with_child(last_page),
-        None => parent_cells.role = tree.interior(last_page),
-    }
-    parent_cells.cells.splice(first..last, dividers);
-
-    if is_root && parent_cells.cells.is_empty() && contents[0].fits(parent.page, &geometry) {
+    if is_root && new_parent.cells.is_empty() && contents[0].fits(parent.page, &geometry) {
         // One page is left below the root, so its cells move up and the tree has one level less.
         contents[0].write(pager, parent.page)?;
         free_page(pager, pages[0])?;
@@ -264,10 +186,10 @@ fn spread_siblings(
         for (page, content) in pages.iter().zip(&contents) {
             content.write(pager, *page)?;
         }
-        if parent_cells.fits(parent.page, &geometry) {
-            parent_cells.write(pager, parent.page)?;
+        if new_parent.fits(parent.page, &geometry) {
+            new_parent.write(pager, parent.page)?;
         } else {
-            parent.overfull = Some(parent_cells);
+            parent.overfull = Some(new_parent);
         }
     }
     for page in surplus {
@@ -282,7 +204,7 @@ fn read_siblings(
     tree: TreeKind,
     parent: PageNumber,
     parent_cells: &PageCells,
-    indices: Range<usize>,
+    indices: RangeInclusive<usize>,
     level: Level,
 ) -> Result<Vec<Sibling>, BtreeError> {
     let geometry = geometry_of(pager)?;

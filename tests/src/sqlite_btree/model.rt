@@ -4,14 +4,14 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use rattlebell__sqlite_btree::{Btree, BtreeError, CursorId, KeyCursorId, RowCursorId, SeekPosition, TreeKind};
-use rattlebell__sqlite_format::{
-    encode_record, AutoVacuum, KeyProbe, PageGeometry, PageNumber, RecordReader, SchemaFormat, ValueRef,
-};
+use rattlebell__sqlite_btree::{Btree, BtreeError, CursorId, SeekPosition, TreeKind};
+use rattlebell__sqlite_format::{AutoVacuum, KeyProbe, PageGeometry, PageNumber, RecordReader, ValueRef};
+use rattlebell__sqlite_vfs::MemoryVfs;
 
 use super::tree_check::Entry;
-use super::{commit_and_check, key_order, new_database, new_writer, Random};
+use super::{commit_and_check, key_order, new_database, new_writer, payload, record};
 use crate::pages::{geometry, page};
+use crate::random::below;
 
 /// The entries of a tree by their keys: the bytes of a rowid that order as it does, or the blob of a key.
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -34,21 +34,6 @@ pub fn run() {
     check_fullness();
 }
 
-#[derive(Clone, Copy)]
-enum Cursor {
-    Row(RowCursorId),
-    Key(KeyCursorId),
-}
-
-impl From<Cursor> for CursorId {
-    fn from(cursor: Cursor) -> CursorId {
-        match cursor {
-            Cursor::Row(id) => id.into(),
-            Cursor::Key(id) => id.into(),
-        }
-    }
-}
-
 fn rowid_of(key: &[u8]) -> i64 {
     (u64::from_be_bytes(key.try_into().unwrap()) ^ 1 << 63) as i64
 }
@@ -60,7 +45,7 @@ fn key_of_rowid(rowid: i64) -> Vec<u8> {
 
 /// The record of an index: the key, and a value behind it that does not order.
 fn record_of(key: &[u8], value: &[u8]) -> Vec<u8> {
-    encode_record(&[ValueRef::Blob(key), ValueRef::Blob(value)], SchemaFormat::new(4).unwrap())
+    record(&[ValueRef::Blob(key), ValueRef::Blob(value)])
 }
 
 fn blobs_of(record: &[u8]) -> (Vec<u8>, Vec<u8>) {
@@ -73,56 +58,55 @@ fn blobs_of(record: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (blobs[0].clone(), blobs[1].clone())
 }
 
-impl Cursor {
-    fn open(btree: &mut Btree, tree: TreeKind, root: PageNumber) -> Cursor {
-        match tree {
-            TreeKind::Table => Cursor::Row(btree.open_row_cursor(root)),
-            TreeKind::Index => Cursor::Key(btree.open_key_cursor(root, key_order())),
+fn open_cursor(btree: &mut Btree, tree: TreeKind, root: PageNumber) -> CursorId {
+    match tree {
+        TreeKind::Table => btree.open_row_cursor(root).into(),
+        TreeKind::Index => btree.open_key_cursor(root, key_order()).into(),
+    }
+}
+
+fn insert_entry(btree: &mut Btree, cursor: CursorId, key: &[u8], value: &[u8]) {
+    match cursor {
+        CursorId::Row(id) => btree.insert_row(id, rowid_of(key), value).unwrap(),
+        CursorId::Key(id) => btree.insert_key(id, &record_of(key, value)).unwrap(),
+    }
+}
+
+fn seek_entry(btree: &mut Btree, cursor: CursorId, key: &[u8]) -> SeekPosition {
+    match cursor {
+        CursorId::Row(id) => btree.seek_rowid(id, rowid_of(key)).unwrap(),
+        CursorId::Key(id) => {
+            let probe = KeyProbe { values: &[ValueRef::Blob(key)], on_prefix: Ordering::Equal };
+            btree.seek_key(id, &probe).unwrap()
         }
     }
+}
 
-    fn insert(self, btree: &mut Btree, key: &[u8], value: &[u8]) {
-        match self {
-            Cursor::Row(id) => btree.insert_row(id, rowid_of(key), value).unwrap(),
-            Cursor::Key(id) => btree.insert_key(id, &record_of(key, value)).unwrap(),
-        }
-    }
-
-    fn seek(self, btree: &mut Btree, key: &[u8]) -> SeekPosition {
-        match self {
-            Cursor::Row(id) => btree.seek_rowid(id, rowid_of(key)).unwrap(),
-            Cursor::Key(id) => {
-                let probe = KeyProbe { values: &[ValueRef::Blob(key)], on_prefix: Ordering::Equal };
-                btree.seek_key(id, &probe).unwrap()
-            }
-        }
-    }
-
-    /// The key and the value of the entry the cursor stands on, or `None` in a gap.
-    fn entry(self, btree: &mut Btree) -> Option<(Vec<u8>, Vec<u8>)> {
-        let payload = match btree.payload(self) {
-            Ok(payload) => payload,
-            Err(BtreeError::NoEntry) => return None,
-            Err(error) => panic!("{}", error),
-        };
-        assert_eq!(btree.payload_length(self), Ok(payload.len() as u64));
-        match self {
-            Cursor::Row(id) => Some((key_of_rowid(btree.rowid(id).unwrap()), payload)),
-            Cursor::Key(_) => Some(blobs_of(&payload)),
-        }
+/// The key and the value of the entry `cursor` stands on, or `None` in a gap.
+fn read_entry(btree: &mut Btree, cursor: CursorId) -> Option<(Vec<u8>, Vec<u8>)> {
+    let payload = match btree.payload(cursor) {
+        Ok(payload) => payload,
+        Err(BtreeError::NoEntry) => return None,
+        Err(error) => panic!("{}", error),
+    };
+    assert_eq!(btree.payload_length(cursor), Ok(payload.len() as u64));
+    match cursor {
+        CursorId::Row(id) => Some((key_of_rowid(btree.rowid(id).unwrap()), payload)),
+        CursorId::Key(_) => Some(blobs_of(&payload)),
     }
 }
 
 struct Run {
     btree: Btree,
     tree: TreeKind,
-    cursor: Cursor,
+    cursor: CursorId,
     /// A cursor under which the other one changes the tree.
-    watcher: Cursor,
+    watcher: CursorId,
     /// The key the watcher stands at, whether or not its entry is still there.
     watched: Option<Vec<u8>>,
     model: Model,
-    random: Random,
+    /// The source of the random numbers.
+    random: MemoryVfs,
     geometry: PageGeometry,
 }
 
@@ -131,21 +115,21 @@ fn check_against_model(tree: TreeKind, geometry: PageGeometry, auto_vacuum: Auto
     // The table of the first page has less room at its root.
     let is_first = tree == TreeKind::Table && geometry.page_size() == 512;
     let root = if is_first { page(1) } else { btree.create_tree(tree).unwrap() };
-    let cursor = Cursor::open(&mut btree, tree, root);
-    let watcher = Cursor::open(&mut btree, tree, root);
-    let random = Random(steps as u64 + geometry.page_size() as u64);
+    let cursor = open_cursor(&mut btree, tree, root);
+    let watcher = open_cursor(&mut btree, tree, root);
+    let random = MemoryVfs::new(steps as u64 + geometry.page_size() as u64, 0);
     let mut run = Run { btree, tree, cursor, watcher, watched: None, model: Model::new(), random, geometry };
     let mut savepoint: Option<Model> = None;
     for step in 0..steps {
         // The tree grows, shrinks to nothing, and grows again.
         let growth = if step * 3 / steps == 1 { 1 } else { 7 };
-        if run.random.below(10) < growth { run.insert() } else { run.delete() }
-        match run.random.below(8) {
+        if below(&run.random, 10) < growth { run.insert() } else { run.delete() }
+        match below(&run.random, 8) {
             0 | 1 => run.seek_and_step(),
             2 | 3 => run.move_watcher(),
             _ => {}
         }
-        match (run.random.below(40), &savepoint) {
+        match (below(&run.random, 40), &savepoint) {
             (0, None) => {
                 assert_eq!(run.btree.open_savepoint(), Ok(0));
                 savepoint = Some(run.model.clone());
@@ -178,7 +162,7 @@ fn check_against_model(tree: TreeKind, geometry: PageGeometry, auto_vacuum: Auto
 
 impl Run {
     fn new_key(&mut self) -> Vec<u8> {
-        let number = self.random.below(600);
+        let number = below(&self.random, 600);
         match self.tree {
             // Some keys stand far from the others and take more bytes.
             TreeKind::Table if number < 10 => key_of_rowid(i64::MIN + number as i64),
@@ -187,7 +171,7 @@ impl Run {
             TreeKind::Index => {
                 // The same number gives the same key, some of which are longer than a page.
                 let mut key = (number as u16 * 109).to_be_bytes().to_vec();
-                let length = Random(number).payload(self.geometry.page_size()).len();
+                let length = payload(&MemoryVfs::new(number as u64, 0), self.geometry.page_size()).len();
                 key.resize(2 + length, 7);
                 key
             }
@@ -202,29 +186,29 @@ impl Run {
 
     fn insert(&mut self) {
         let key = self.new_key();
-        let value = self.random.payload(self.geometry.page_size());
-        self.cursor.insert(&mut self.btree, &key, &value);
-        assert_eq!(self.cursor.entry(&mut self.btree), Some((key.clone(), value.clone())));
+        let value = payload(&self.random, self.geometry.page_size());
+        insert_entry(&mut self.btree, self.cursor, &key, &value);
+        assert_eq!(read_entry(&mut self.btree, self.cursor), Some((key.clone(), value.clone())));
         self.model.insert(key, value);
     }
 
     fn delete(&mut self) {
         let key = self.known_key();
-        let position = self.cursor.seek(&mut self.btree, &key);
+        let position = seek_entry(&mut self.btree, self.cursor, &key);
         assert_eq!(position == SeekPosition::Found, self.model.contains_key(&key));
         if position != SeekPosition::Found {
             return;
         }
         self.btree.delete(self.cursor).unwrap();
         self.model.remove(&key);
-        assert_eq!(self.cursor.entry(&mut self.btree), None);
+        assert_eq!(read_entry(&mut self.btree, self.cursor), None);
         assert_eq!(self.btree.delete(self.cursor), Err(BtreeError::NoEntry));
-        let is_forward = self.random.below(2) == 0;
+        let is_forward = below(&self.random, 2) == 0;
         self.step_and_compare(self.cursor, &key, is_forward);
     }
 
     /// Steps `cursor`, which stands at `key`, and answers the key of the entry it then stands on.
-    fn step_and_compare(&mut self, cursor: Cursor, key: &[u8], is_forward: bool) -> Option<Vec<u8>> {
+    fn step_and_compare(&mut self, cursor: CursorId, key: &[u8], is_forward: bool) -> Option<Vec<u8>> {
         let behind = (Bound::Excluded(key.to_vec()), Bound::Unbounded);
         let before = (Bound::Unbounded, Bound::Excluded(key.to_vec()));
         let expected =
@@ -232,7 +216,7 @@ impl Run {
         let expected = expected.map(|(key, value)| (key.clone(), value.clone()));
         let is_moved = if is_forward { self.btree.next(cursor) } else { self.btree.previous(cursor) };
         assert_eq!(is_moved, Ok(expected.is_some()));
-        assert_eq!(cursor.entry(&mut self.btree), expected);
+        assert_eq!(read_entry(&mut self.btree, cursor), expected);
         if expected.is_none() {
             assert_eq!(self.btree.next(cursor), Err(BtreeError::NoEntry));
         }
@@ -241,8 +225,8 @@ impl Run {
 
     fn seek_and_step(&mut self) {
         let key = self.new_key();
-        let position = self.cursor.seek(&mut self.btree, &key);
-        let entry = self.cursor.entry(&mut self.btree);
+        let position = seek_entry(&mut self.btree, self.cursor, &key);
+        let entry = read_entry(&mut self.btree, self.cursor);
         let mut at = match (position, entry) {
             (SeekPosition::EmptyTree, None) => {
                 assert!(self.model.is_empty());
@@ -264,8 +248,8 @@ impl Run {
             }
             (position, entry) => panic!("{:?} with an entry: {}", position, entry.is_some()),
         };
-        for _ in 0..self.random.below(12) {
-            let is_forward = self.random.below(3) > 0;
+        for _ in 0..below(&self.random, 12) {
+            let is_forward = below(&self.random, 3) > 0;
             match self.step_and_compare(self.cursor, &at, is_forward) {
                 Some(key) => at = key,
                 None => return,
@@ -277,7 +261,7 @@ impl Run {
     fn check_watcher(&mut self) {
         if let Some(key) = &self.watched {
             let expected = self.model.get(key).map(|value| (key.clone(), value.clone()));
-            assert_eq!(self.watcher.entry(&mut self.btree), expected);
+            assert_eq!(read_entry(&mut self.btree, self.watcher), expected);
         }
     }
 
@@ -285,11 +269,11 @@ impl Run {
         self.check_watcher();
         self.watched = match self.watched.take() {
             Some(key) => {
-                let is_forward = self.random.below(2) == 0;
+                let is_forward = below(&self.random, 2) == 0;
                 self.step_and_compare(self.watcher, &key, is_forward)
             }
             None => {
-                let is_first = self.random.below(2) == 0;
+                let is_first = below(&self.random, 2) == 0;
                 let answer = if is_first { self.btree.first(self.watcher) } else { self.btree.last(self.watcher) };
                 let expected = if is_first { self.model.keys().next() } else { self.model.keys().next_back() };
                 assert_eq!(answer, Ok(expected.is_some()));
@@ -324,7 +308,7 @@ fn check_fullness() {
             taken += 40 + 1 + if rowid < 128 { 1 } else { 2 } + 2;
         }
         assert_eq!(commit_and_check(&vfs, &mut btree, &[root])[0].len(), 5000);
-        let percent = taken * 100 / (btree.page_count() as usize * geometry.usable_size());
+        let percent = taken * 100 / (btree.pager().page_count() as usize * geometry.usable_size());
         assert!(percent >= least_percent, "the pages are {} % full", percent);
     }
 }

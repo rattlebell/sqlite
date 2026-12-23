@@ -3,21 +3,21 @@
 use std::cmp::Ordering;
 
 use rattlebell__sqlite_format::{
-    AutoVacuum, CallerFields, DatabaseHeader, KeyOrder, KeyProbe, NewDatabase, PageNumber, RecordError,
+    AutoVacuum, CallerFields, DatabaseHeader, KeyOrder, KeyProbe, NewDatabase, PageNumber, RecordError, TreeKind,
 };
 use rattlebell__sqlite_pager::{Pager, PagerError, PagerSettings, TransactionState, WriteIntent};
 
 use crate::core::integrity_fault::IntegrityFault;
+use crate::core::vacuum_plan::PageMove;
 use crate::cursor::{
-    record_values, Cursor, CursorId, CursorPosition, EntryKey, KeyCursorId, RowCursorId, SeekPosition,
+    record_values, Cursor, CursorId, CursorPosition, CursorTree, EntryKey, KeyCursorId, RowCursorId, SeekPosition,
 };
 use crate::delete::delete_entry;
 use crate::error::BtreeError;
 use crate::insert::{insert_entry, NewEntry};
 use crate::integrity;
-use crate::seek::{find_row, Landing};
-use crate::tree_page::TreeKind;
-use crate::trees::{self, MovedRoot};
+use crate::seek::{find_key, find_row, Landing, WalkDirection};
+use crate::trees;
 use crate::vacuum::{vacuum, vacuum_size};
 
 /// The longest payload, that of a value of SQLite.
@@ -64,9 +64,9 @@ impl Btree {
         self.new_database = new_database;
     }
 
-    /// The settings of the pager.
-    pub fn settings(&self) -> PagerSettings {
-        self.pager.settings()
+    /// The pager, to ask for its transaction, its pages, and its settings. Only the trees change it.
+    pub fn pager(&self) -> &Pager {
+        &self.pager
     }
 
     /// Changes the settings of the pager, as `Pager::change_settings`.
@@ -80,15 +80,17 @@ impl Btree {
     }
 
     /// Begins a transaction that writes, as `Pager::begin_write`. An empty database gets its first page, the root of
-    /// an empty table.
+    /// an empty table. An error leaves the transaction as it was.
     pub fn begin_write(&mut self, intent: WriteIntent) -> Result<(), BtreeError> {
+        let had_none_open = self.pager.transaction() == TransactionState::None;
         self.pager.begin_write(intent)?;
         if self.pager.page_count() > 0 {
             return Ok(());
         }
         let created = self.create_database();
         if created.is_err() {
-            self.pager.rollback()?;
+            // A rollback goes back to a transaction that reads, which the caller has only where one was open before.
+            if had_none_open { self.pager.end_read()? } else { self.pager.rollback()? }
         }
         created
     }
@@ -120,19 +122,9 @@ impl Btree {
         Ok(self.pager.end_read()?)
     }
 
-    /// Which transaction is open.
-    pub fn transaction(&self) -> TransactionState {
-        self.pager.transaction()
-    }
-
     /// The header of the database, or `None` while it is empty.
     pub fn header(&mut self) -> Result<Option<DatabaseHeader>, BtreeError> {
         Ok(self.pager.header()?)
-    }
-
-    /// The number of the last page, 0 while the database is empty.
-    pub fn page_count(&self) -> u32 {
-        self.pager.page_count()
     }
 
     /// Changes the fields of the header that belong to the layers above the trees.
@@ -173,20 +165,15 @@ impl Btree {
         Ok(())
     }
 
-    /// The number of open savepoints.
-    pub fn savepoint_count(&self) -> usize {
-        self.pager.savepoint_count()
-    }
-
     /// Opens a cursor without a position on the table at `root`. That there is a table is checked with each use.
     pub fn open_row_cursor(&mut self, root: PageNumber) -> RowCursorId {
-        RowCursorId(self.open_cursor(root, None))
+        RowCursorId(self.open_cursor(root, CursorTree::Table))
     }
 
     /// Opens a cursor without a position on the index at `root`, whose keys stand in `order`. That there is an index
     /// is checked with each use, that it stands in this order is not.
     pub fn open_key_cursor(&mut self, root: PageNumber, order: KeyOrder) -> KeyCursorId {
-        KeyCursorId(self.open_cursor(root, Some(order)))
+        KeyCursorId(self.open_cursor(root, CursorTree::Index(order)))
     }
 
     /// Closes a cursor.
@@ -199,26 +186,26 @@ impl Btree {
     /// Goes to the first entry and answers whether there is one.
     pub fn first(&mut self, cursor: impl Into<CursorId>) -> Result<bool, BtreeError> {
         let (cursor, pager) = self.cursor(cursor)?;
-        cursor.go_to_first(pager)
+        cursor.go_to_start(pager, WalkDirection::Forwards)
     }
 
     /// Goes to the last entry and answers whether there is one.
     pub fn last(&mut self, cursor: impl Into<CursorId>) -> Result<bool, BtreeError> {
         let (cursor, pager) = self.cursor(cursor)?;
-        cursor.go_to_last(pager)
+        cursor.go_to_start(pager, WalkDirection::Backwards)
     }
 
     /// Goes to the next entry and answers whether there is one. Behind the last entry the cursor has no position, from
     /// where a step is `BtreeError::NoEntry`.
     pub fn next(&mut self, cursor: impl Into<CursorId>) -> Result<bool, BtreeError> {
         let (cursor, pager) = self.cursor(cursor)?;
-        cursor.go_to_next(pager)
+        cursor.step(pager, WalkDirection::Forwards)
     }
 
     /// Goes to the entry before, with the answers of `next`.
     pub fn previous(&mut self, cursor: impl Into<CursorId>) -> Result<bool, BtreeError> {
         let (cursor, pager) = self.cursor(cursor)?;
-        cursor.go_to_previous(pager)
+        cursor.step(pager, WalkDirection::Backwards)
     }
 
     /// Goes to the row `rowid`, or to one beside its place.
@@ -277,11 +264,12 @@ impl Btree {
         self.require_change()?;
         let values = record_values(record).map_err(BtreeError::Key)?;
         let cursor = &self.cursors[index];
-        if cursor.order.as_ref().is_some_and(|order| values.len() < order.column_count()) {
+        let order = cursor.key_order()?;
+        if values.len() < order.column_count() {
             return Err(BtreeError::Key(RecordError::MissingValue));
         }
         let probe = KeyProbe { values: &values, on_prefix: Ordering::Equal };
-        let landing = cursor.find_key(&mut self.pager, &probe)?;
+        let landing = find_key(&mut self.pager, cursor.root, order, &probe)?;
         self.insert(index, landing, NewEntry::Key(record))
     }
 
@@ -310,8 +298,9 @@ impl Btree {
     }
 
     /// Drops the tree at `root`, which is not the first page. In a database with auto-vacuum the root of another tree
-    /// may move, which is the answer. An open cursor on any tree is `BtreeError::CursorsOpen`.
-    pub fn drop_tree(&mut self, root: PageNumber) -> Result<Option<MovedRoot>, BtreeError> {
+    /// may move into its place, since the roots stand together there. The answer is that move, which whatever names the
+    /// tree, such as the schema, has to follow. An open cursor on any tree is `BtreeError::CursorsOpen`.
+    pub fn drop_tree(&mut self, root: PageNumber) -> Result<Option<PageMove>, BtreeError> {
         self.require_change()?;
         if !self.cursors.is_empty() {
             return Err(BtreeError::CursorsOpen);
@@ -385,16 +374,20 @@ impl Btree {
         Ok(())
     }
 
-    fn open_cursor(&mut self, root: PageNumber, order: Option<KeyOrder>) -> u64 {
+    fn open_cursor(&mut self, root: PageNumber, tree: CursorTree) -> u64 {
         self.last_cursor += 1;
         let position = CursorPosition::Unpositioned;
-        self.cursors.push(Cursor { number: self.last_cursor, root, order, position });
+        self.cursors.push(Cursor { number: self.last_cursor, root, tree, position });
         self.last_cursor
     }
 
+    /// The place of the cursor `id`. An id of another `Btree` can have the number of a cursor of the other kind, and
+    /// then names none here.
     fn cursor_index(&self, id: CursorId) -> Result<usize, BtreeError> {
-        let found = self.cursors.binary_search_by(|cursor| cursor.number.cmp(&id.number()));
-        found.map_err(|_| BtreeError::NoCursor)
+        match self.cursors.binary_search_by(|cursor| cursor.number.cmp(&id.number())) {
+            Ok(index) if self.cursors[index].tree.kind() == id.tree() => Ok(index),
+            Ok(_) | Err(_) => Err(BtreeError::NoCursor),
+        }
     }
 
     /// The cursor `id` with the pager it reads.

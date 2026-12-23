@@ -1,17 +1,16 @@
 #![dialect(Rust)]
 
 use rattlebell__sqlite_format::{
-    FormatError, FreelistTrunk, PageGeometry, PageNumber, PageSet, PointerMapEntry, TreeFields,
+    number_or_zero, FormatError, FreelistTrunk, PageGeometry, PageNumber, PageSet, PointerMapEntry, TreeFields,
 };
 use rattlebell__sqlite_pager::{Pager, PagerError};
 
-use crate::core::integrity_fault::{FaultPlace, IntegrityFault};
-use crate::core::page_check::PageCheck;
-use crate::core::tree_fault::TreeFault;
+use crate::core::integrity_fault::{FaultKind, FaultPlace, IntegrityFault};
+use crate::core::page_check::{CheckedCell, PageCheck};
+use crate::core::tree_fault::{TreeFault, MAX_DEPTH};
 use crate::error::BtreeError;
 use crate::links::read_link;
-use crate::pointer_map::read_entry;
-use crate::seek::MAX_DEPTH;
+use crate::pointer_map::{has_pointer_map, read_entry};
 use crate::tree_page::geometry_of;
 
 /// The faults of a database whose trees stand at `roots`, up to `limit` of them, in the order in which
@@ -27,11 +26,12 @@ pub(crate) fn check_integrity(
     };
     let fields = header.fields;
     let page_count = pager.page_count();
+    let has_pointer_map = has_pointer_map(pager)?;
     let mut check = IntegrityCheck {
         pager,
         geometry,
         page_count,
-        has_pointer_map: fields.tree.largest_root.is_some(),
+        has_pointer_map,
         used: PageSet::new(),
         faults: Vec::new(),
         limit,
@@ -43,9 +43,11 @@ pub(crate) fn check_integrity(
     let largest_root = roots.iter().copied().max();
     match fields.tree.largest_root {
         Some(stated) if largest_root != Some(stated) => {
-            check.report(IntegrityFault::LargestRoot { given: largest_root, stated });
+            check.report(FaultPlace::Database, FaultKind::LargestRoot { given: largest_root, stated });
         }
-        None if fields.caller.is_incremental_vacuum => check.report(IntegrityFault::IncrementalVacuum),
+        None if fields.caller.is_incremental_vacuum => {
+            check.report(FaultPlace::Database, FaultKind::IncrementalVacuum);
+        }
         Some(_) | None => {}
     }
     for root in roots {
@@ -69,9 +71,9 @@ struct IntegrityCheck<'a> {
 }
 
 impl<'a> IntegrityCheck<'a> {
-    fn report(&mut self, fault: IntegrityFault) {
+    fn report(&mut self, place: FaultPlace, kind: FaultKind) {
         if !self.is_full() {
-            self.faults.push(fault);
+            self.faults.push(IntegrityFault { place, kind });
         }
     }
 
@@ -83,11 +85,11 @@ impl<'a> IntegrityCheck<'a> {
     /// Notes that `place` uses the page `number`, and answers the page where nothing else does.
     fn claim(&mut self, number: u32, place: FaultPlace) -> Option<PageNumber> {
         let Some(page) = PageNumber::new(number).filter(|page| page.get() <= self.page_count) else {
-            self.report(IntegrityFault::NoSuchPage { place, number });
+            self.report(place, FaultKind::NoSuchPage { number });
             return None;
         };
         if !self.used.insert(page) {
-            self.report(IntegrityFault::UsedTwice { place, page });
+            self.report(place, FaultKind::UsedTwice { page });
             return None;
         }
         Some(page)
@@ -99,22 +101,22 @@ impl<'a> IntegrityCheck<'a> {
             return Ok(());
         }
         let Some(page) = PageNumber::new(number) else {
-            self.report(IntegrityFault::NoMapEntry { place, number });
+            self.report(place, FaultKind::NoMapEntry { number });
             return Ok(());
         };
         let (found_kind, found_parent) = match read_entry(self.pager, page) {
             Ok(entry) if entry == expected => return Ok(()),
-            Ok(entry) => (entry.kind_number(), entry.parent().map_or(0, PageNumber::get)),
+            Ok(entry) => (entry.kind_number(), number_or_zero(entry.parent())),
             Err(BtreeError::Corrupt {
                 fault: TreeFault::Format(FormatError::PointerMapParent { kind, parent }), ..
             }) => (kind, parent),
             Err(BtreeError::Corrupt { .. }) => {
-                self.report(IntegrityFault::NoMapEntry { place, number });
+                self.report(place, FaultKind::NoMapEntry { number });
                 return Ok(());
             }
             Err(error) => return Err(error),
         };
-        self.report(IntegrityFault::WrongMapEntry { place, page, expected, found_kind, found_parent });
+        self.report(place, FaultKind::WrongMapEntry { page, expected, found_kind, found_parent });
         Ok(())
     }
 
@@ -133,19 +135,19 @@ impl<'a> IntegrityCheck<'a> {
                 Ok(head) => {
                     for index in 0..head.leaf_count {
                         // A leaf that is no page is the number 0.
-                        let leaf = head.leaf(&link.image, index).map_or(0, PageNumber::get);
+                        let leaf = number_or_zero(head.leaf(&link.image, index).ok());
                         self.check_entry(leaf, PointerMapEntry::FreePage, place)?;
                         self.claim(leaf, place);
                     }
                     found += head.leaf_count as u64;
                 }
-                Err(_) => self.report(IntegrityFault::TrunkLeafCount { page: trunk }),
+                Err(_) => self.report(place, FaultKind::TrunkLeafCount { page: trunk }),
             }
             next = link.next;
         }
         // Any other fault explains a wrong count.
         if self.faults.is_empty() && found != u64::from(fields.free_page_count) {
-            self.report(IntegrityFault::FreelistLength { found, stated: fields.free_page_count });
+            self.report(place, FaultKind::FreelistLength { found, stated: fields.free_page_count });
         }
         Ok(())
     }
@@ -160,14 +162,14 @@ impl<'a> IntegrityCheck<'a> {
                 break;
             };
             found += 1;
-            next = read_link(self.pager, page)?.next.map_or(0, PageNumber::get);
+            next = number_or_zero(read_link(self.pager, page)?.next);
             if found != needed {
                 self.check_entry(next, PointerMapEntry::LaterOverflow { previous: page }, place)?;
             }
         }
         // Any other fault of the chain explains a wrong length.
         if self.faults.len() == faults_before && found != needed {
-            self.report(IntegrityFault::ChainLength { place, found, needed });
+            self.report(place, FaultKind::ChainLength { found, needed });
         }
         Ok(())
     }
@@ -195,16 +197,15 @@ impl<'a> IntegrityCheck<'a> {
             return Ok(0);
         };
         if depth > MAX_DEPTH {
-            let place = FaultPlace::Page { root, page: number };
-            self.report(IntegrityFault::TooDeep { place, limit: MAX_DEPTH });
+            self.report(FaultPlace::Page { root, page: number }, FaultKind::TooDeep);
             return Ok(0);
         }
         let image = self.pager.read(number)?;
         let geometry = self.geometry;
-        let page = match PageCheck::new(&image, number, root, &geometry) {
+        let page = match PageCheck::new(&image, number, &geometry) {
             Ok(page) => page,
-            Err(fault) => {
-                self.report(fault);
+            Err(kind) => {
+                self.report(FaultPlace::Page { root, page: number }, kind);
                 return Ok(0);
             }
         };
@@ -242,40 +243,42 @@ impl<'a> IntegrityCheck<'a> {
                 break;
             }
             let place = place_of(index);
-            let cell = match page.cell(index, place) {
-                Ok(cell) => cell,
-                Err(fault) => {
-                    self.report(fault);
+            let CheckedCell { range, cell } = match page.cell(index) {
+                Ok(checked) => checked,
+                Err(kind) => {
+                    self.report(place, kind);
                     continue;
                 }
             };
-            if let Some(rowid) = cell.fields.rowid {
+            if let Some(rowid) = cell.rowid {
                 if rowid > *largest_rowid || (rowid == *largest_rowid && !may_be_largest) {
-                    self.report(IntegrityFault::RowidOrder { place, rowid });
+                    self.report(place, FaultKind::RowidOrder { rowid });
                 }
                 *largest_rowid = rowid;
                 may_be_largest = false;
             }
-            if let Some(first) = cell.fields.first_overflow {
-                self.check_entry(first, PointerMapEntry::FirstOverflow { cell_page: number }, place)?;
-                self.check_chain(first, page.chain_length(&cell.fields), place)?;
+            if let Some(payload) = &cell.payload {
+                if let Some(first) = payload.first_overflow {
+                    self.check_entry(first, PointerMapEntry::FirstOverflow { cell_page: number }, place)?;
+                    self.check_chain(first, page.chain_length(payload), place)?;
+                }
             }
-            if let Some(child) = cell.fields.left_child {
+            if let Some(child) = cell.left_child {
                 self.check_entry(child, as_child, place)?;
                 let below = PageVisit { root, number: child, named_by: place, depth: depth + 1 };
                 let levels = Some(self.check_page(below, largest_rowid)?);
                 may_be_largest = false;
                 if levels != child_levels {
-                    self.report(IntegrityFault::ChildDepth { place });
+                    self.report(place, FaultKind::ChildDepth);
                     child_levels = levels;
                 }
             }
-            cell_ranges.push(cell.range);
+            cell_ranges.push(range);
         }
         // The bytes of a damaged cell are not known, so without all cells nothing can be said of the rest.
         if cell_ranges.len() == page.cell_count() {
-            for fault in page.content_faults(cell_ranges) {
-                self.report(fault);
+            for kind in page.content_faults(cell_ranges) {
+                self.report(FaultPlace::Database, kind);
             }
         }
         Ok(child_levels.map_or(0, |levels| levels + 1))
@@ -289,8 +292,8 @@ impl<'a> IntegrityCheck<'a> {
             }
             let is_map_page = self.has_pointer_map && self.geometry.is_map_page(page);
             match (self.used.contains(page), is_map_page) {
-                (false, false) => self.report(IntegrityFault::NeverUsed { page }),
-                (true, true) => self.report(IntegrityFault::MapPageUsed { page }),
+                (false, false) => self.report(FaultPlace::Database, FaultKind::NeverUsed { page }),
+                (true, true) => self.report(FaultPlace::Database, FaultKind::MapPageUsed { page }),
                 (true, false) | (false, true) => {}
             }
         }

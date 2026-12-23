@@ -2,16 +2,13 @@
 
 use std::cmp::Ordering;
 
-use rattlebell__sqlite_format::{KeyOrder, KeyProbe, PageNumber};
+use rattlebell__sqlite_format::{KeyOrder, KeyProbe, PageNumber, TreeKind};
 use rattlebell__sqlite_pager::{Pager, PagerError, TransactionState};
 
-use crate::core::tree_fault::TreeFault;
+use crate::core::tree_fault::{TreeFault, MAX_DEPTH};
 use crate::error::{on_page, BtreeError};
 use crate::overflow::read_whole;
-use crate::tree_page::{TreeKind, TreePage};
-
-/// The most pages from a root to a leaf, `BTCURSOR_MAX_DEPTH` of SQLite. A tree of a sound database is never as deep.
-pub(crate) const MAX_DEPTH: usize = 20;
+use crate::tree_page::TreePage;
 
 /// A page on the way from a root to an entry.
 #[derive(Debug, Clone, Copy)]
@@ -22,10 +19,38 @@ pub(crate) struct PathStep {
     pub(crate) index: usize,
 }
 
+/// The way a walk goes through the entries of a tree. A page with `count` cells has as many children and one more: the
+/// child `slot` stands before the cell of that index, the last one behind every cell. A gap of a leaf is counted alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WalkDirection {
+pub(crate) enum WalkDirection {
     Forwards,
     Backwards,
+}
+
+impl WalkDirection {
+    /// The slot a walk enters a page of `count` cells by.
+    fn start_slot(self, count: usize) -> usize {
+        match self {
+            WalkDirection::Forwards => 0,
+            WalkDirection::Backwards => count,
+        }
+    }
+
+    /// The slot next to the cell `index` on the way.
+    fn slot_beside(self, index: usize) -> usize {
+        match self {
+            WalkDirection::Forwards => index + 1,
+            WalkDirection::Backwards => index,
+        }
+    }
+
+    /// The cell next to `slot` on the way, or `None` at the end of a page of `count` cells.
+    fn cell_beside(self, slot: usize, count: usize) -> Option<usize> {
+        match self {
+            WalkDirection::Forwards => Some(slot).filter(|index| *index < count),
+            WalkDirection::Backwards => slot.checked_sub(1),
+        }
+    }
 }
 
 /// The way from the root of a tree to one of its entries, or to a gap between them on a leaf. It holds only as long as
@@ -67,13 +92,13 @@ pub(crate) fn find_key(
 ) -> Result<Option<Landing>, BtreeError> {
     find(pager, root, TreeKind::Index, |pager, page, index| {
         let cell = page.cell(index)?;
-        let Some(payload) = cell.payload() else {
+        let Some(payload) = cell.payload else {
             return Err(BtreeError::corrupt(page.number, TreeFault::WrongKind));
         };
         if payload.first_overflow.is_none() {
             return on_page(page.number, order.compare_record(&page.image[payload.local_range()], probe));
         }
-        let record = read_whole(pager, page, payload)?;
+        let record = read_whole(pager, page, &payload)?;
         on_page(page.number, order.compare_record(&record, probe))
     })
 }
@@ -139,97 +164,52 @@ impl TreePath {
         Ok(Some((TreePath { tree, above: Vec::new(), here, direction, entered_count: 0 }, page)))
     }
 
-    /// The path to the first entry, or `None` for a tree without entries.
-    pub(crate) fn to_first(
+    /// The path to the entry a walk in `direction` begins with, or `None` for a tree without entries.
+    pub(crate) fn to_start(
         pager: &mut Pager,
         root: PageNumber,
         tree: TreeKind,
+        direction: WalkDirection,
     ) -> Result<Option<TreePath>, BtreeError> {
         let Some((mut path, page)) = TreePath::at_root(pager, root, tree)? else {
             return Ok(None);
         };
-        let leaf = path.go_down_to_first(pager, page)?;
-        Ok(if leaf.cell_count() == 0 { None } else { Some(path) })
+        let has_entry = path.go_down(pager, page, direction)?;
+        Ok(if has_entry { Some(path) } else { None })
     }
 
-    /// The path to the last entry, or `None` for a tree without entries.
-    pub(crate) fn to_last(
-        pager: &mut Pager,
-        root: PageNumber,
-        tree: TreeKind,
-    ) -> Result<Option<TreePath>, BtreeError> {
-        let Some((mut path, page)) = TreePath::at_root(pager, root, tree)? else {
-            return Ok(None);
-        };
-        let leaf = path.go_down_to_last(pager, page)?;
-        Ok(if leaf.cell_count() == 0 { None } else { Some(path) })
+    /// The pages from the root to the last.
+    pub(crate) fn pages(&self) -> Vec<PageNumber> {
+        self.above.iter().chain([&self.here]).map(|step| step.page).collect()
     }
 
-    /// Moves to the entry behind the one it stands at and answers whether there is one. Without one, and after an
-    /// error, it stays.
-    pub(crate) fn move_to_next(&mut self, pager: &mut Pager) -> Result<bool, BtreeError> {
-        self.turn(WalkDirection::Forwards);
-        let page = TreePage::read(pager, self.here.page, self.tree)?;
-        if page.is_leaf() {
-            return self.move_to_index_or_next_page(pager, &page, self.here.index + 1);
-        }
-        let mut path = self.clone();
-        path.here.index += 1;
-        let child = path.descend(pager, page.child(path.here.index)?)?;
-        path.go_down_to_first(pager, child)?;
-        *self = path;
-        Ok(true)
+    /// Moves from the entry it stands at to the next one in `direction` and answers whether there is one. Without one,
+    /// and after an error, it stays.
+    pub(crate) fn step(&mut self, pager: &mut Pager, direction: WalkDirection) -> Result<bool, BtreeError> {
+        self.step_from(pager, direction.slot_beside(self.here.index), direction)
     }
 
-    /// Moves from a gap to the entry behind it and answers whether there is one, else as `move_to_next`.
-    pub(crate) fn move_from_gap_to_next(&mut self, pager: &mut Pager) -> Result<bool, BtreeError> {
-        self.turn(WalkDirection::Forwards);
-        let page = TreePage::read(pager, self.here.page, self.tree)?;
-        self.move_to_index_or_next_page(pager, &page, self.here.index)
+    /// Moves from the gap it stands at to the next entry in `direction`, else as `step`.
+    pub(crate) fn step_from_gap(&mut self, pager: &mut Pager, direction: WalkDirection) -> Result<bool, BtreeError> {
+        self.step_from(pager, self.here.index, direction)
     }
 
-    /// Moves to the entry before the one, or before the gap, it stands at and answers whether there is one. Without
-    /// one, and after an error, it stays.
-    pub(crate) fn move_to_previous(&mut self, pager: &mut Pager) -> Result<bool, BtreeError> {
-        self.turn(WalkDirection::Backwards);
-        let page = TreePage::read(pager, self.here.page, self.tree)?;
-        if page.is_leaf() && self.here.index > 0 {
-            self.here.index -= 1;
-            return Ok(true);
-        }
-        let mut path = self.clone();
-        if !page.is_leaf() {
-            let child = path.descend(pager, page.child(path.here.index)?)?;
-            path.go_down_to_last(pager, child)?;
-            *self = path;
-            return Ok(true);
-        }
-        while let Some(step) = path.above.pop() {
-            path.here = step;
-            if step.index == 0 {
-                continue;
-            }
-            // Before a child of an index stands the key of the cell before it, before one of a table that child.
-            path.here.index -= 1;
-            if self.tree == TreeKind::Table {
-                let parent = TreePage::read(pager, step.page, self.tree)?;
-                let child = path.descend(pager, parent.child(path.here.index)?)?;
-                path.go_down_to_last(pager, child)?;
-            }
-            *self = path;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    /// Moves to the cell `index` of the leaf `page`, where the path stands, or to the first entry behind the page.
-    fn move_to_index_or_next_page(
+    /// Moves to the next entry in `direction` from `slot` of the page it stands at.
+    fn step_from(
         &mut self,
         pager: &mut Pager,
-        page: &TreePage,
-        index: usize,
+        slot: usize,
+        direction: WalkDirection,
     ) -> Result<bool, BtreeError> {
-        if index < page.cell_count() {
+        self.turn(direction);
+        let page = TreePage::read(pager, self.here.page, self.tree)?;
+        if !page.is_leaf() {
+            let mut path = self.clone();
+            path.enter(pager, &page, slot, direction)?;
+            *self = path;
+            return Ok(true);
+        }
+        if let Some(index) = direction.cell_beside(slot, page.cell_count()) {
             self.here.index = index;
             return Ok(true);
         }
@@ -237,14 +217,14 @@ impl TreePath {
         while let Some(step) = path.above.pop() {
             path.here = step;
             let parent = TreePage::read(pager, step.page, self.tree)?;
-            if step.index >= parent.cell_count() {
+            let Some(index) = direction.cell_beside(step.index, parent.cell_count()) else {
                 continue;
-            }
-            // Behind a child of an index stands the key of its cell, behind one of a table the next child.
-            if self.tree == TreeKind::Table {
-                path.here.index += 1;
-                let child = path.descend(pager, parent.child(path.here.index)?)?;
-                path.go_down_to_first(pager, child)?;
+            };
+            // The cell beside the child is the next key of an index. In a table it only divides the rows, and the next
+            // one stands in the child on its other side.
+            match self.tree {
+                TreeKind::Table => path.enter(pager, &parent, direction.slot_beside(index), direction)?,
+                TreeKind::Index => path.here.index = index,
             }
             *self = path;
             return Ok(true);
@@ -252,21 +232,38 @@ impl TreePath {
         Ok(false)
     }
 
-    fn go_down_to_first(&mut self, pager: &mut Pager, mut page: TreePage) -> Result<TreePage, BtreeError> {
-        self.here.index = 0;
-        while !page.is_leaf() {
-            page = self.descend(pager, page.child(0)?)?;
-        }
-        Ok(page)
+    /// Goes down from `page`, where the path stands, through its child `slot` to the first entry in `direction`.
+    fn enter(
+        &mut self,
+        pager: &mut Pager,
+        page: &TreePage,
+        slot: usize,
+        direction: WalkDirection,
+    ) -> Result<(), BtreeError> {
+        self.here.index = slot;
+        let child = self.descend(pager, page.child(slot)?)?;
+        self.go_down(pager, child, direction)?;
+        Ok(())
     }
 
-    fn go_down_to_last(&mut self, pager: &mut Pager, mut page: TreePage) -> Result<TreePage, BtreeError> {
+    /// Goes down from `page`, where the path stands, to the first entry in `direction` and answers whether there is
+    /// one, which only an empty tree lacks.
+    fn go_down(
+        &mut self,
+        pager: &mut Pager,
+        mut page: TreePage,
+        direction: WalkDirection,
+    ) -> Result<bool, BtreeError> {
         while !page.is_leaf() {
-            self.here.index = page.cell_count();
+            self.here.index = direction.start_slot(page.cell_count());
             page = self.descend(pager, page.child(self.here.index)?)?;
         }
-        self.here.index = page.cell_count().saturating_sub(1);
-        Ok(page)
+        let count = page.cell_count();
+        let Some(index) = direction.cell_beside(direction.start_slot(count), count) else {
+            return Ok(false);
+        };
+        self.here.index = index;
+        Ok(true)
     }
 
     fn turn(&mut self, direction: WalkDirection) {

@@ -2,16 +2,17 @@
 
 use std::cmp::Ordering;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
-use std::mem;
 
-use rattlebell__sqlite_format::{CellPayload, KeyOrder, KeyProbe, PageNumber, RecordError, RecordReader, ValueRef};
+use rattlebell__sqlite_format::{
+    CellPayload, KeyOrder, KeyProbe, PageNumber, RecordError, RecordReader, TreeKind, ValueRef,
+};
 use rattlebell__sqlite_pager::Pager;
 
 use crate::core::tree_fault::TreeFault;
 use crate::error::{on_page, BtreeError};
 use crate::overflow::{read_part, read_whole};
-use crate::seek::{find_key, find_row, Landing, TreePath};
-use crate::tree_page::{TreeKind, TreePage};
+use crate::seek::{find_key, find_row, Landing, TreePath, WalkDirection};
+use crate::tree_page::TreePage;
 
 /// A cursor on the rows of a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -35,6 +36,14 @@ impl CursorId {
         match self {
             CursorId::Row(id) => id.0,
             CursorId::Key(id) => id.0,
+        }
+    }
+
+    /// The kind of tree its cursor reads.
+    pub(crate) fn tree(self) -> TreeKind {
+        match self {
+            CursorId::Row(_) => TreeKind::Table,
+            CursorId::Key(_) => TreeKind::Index,
         }
     }
 }
@@ -77,17 +86,23 @@ pub(crate) enum EntryKey {
 pub(crate) enum CursorPosition {
     Unpositioned,
     OnEntry(TreePath),
-    /// Where the entry `key` stood, which is gone.
-    Between { path: TreePath, key: EntryKey },
+    /// On the entry with this key or, where the change took it out, in the gap it left.
     Saved(EntryKey),
+}
+
+/// What a cursor reads.
+pub(crate) enum CursorTree {
+    /// The rows of a table.
+    Table,
+    /// The keys of an index, which stand in this order.
+    Index(KeyOrder),
 }
 
 /// An open cursor.
 pub(crate) struct Cursor {
     pub(crate) number: u64,
     pub(crate) root: PageNumber,
-    /// The order of the keys of an index, `None` for a cursor on a table.
-    pub(crate) order: Option<KeyOrder>,
+    pub(crate) tree: CursorTree,
     pub(crate) position: CursorPosition,
 }
 
@@ -96,43 +111,43 @@ pub(crate) fn record_values(record: &[u8]) -> Result<Vec<ValueRef<'_>>, RecordEr
     RecordReader::new(record).collect()
 }
 
+impl CursorTree {
+    pub(crate) fn kind(&self) -> TreeKind {
+        match self {
+            CursorTree::Table => TreeKind::Table,
+            CursorTree::Index(_) => TreeKind::Index,
+        }
+    }
+}
+
 impl Cursor {
-    pub(crate) fn tree(&self) -> TreeKind {
-        if self.order.is_some() { TreeKind::Index } else { TreeKind::Table }
+    /// The order of the keys, on an index.
+    pub(crate) fn key_order(&self) -> Result<&KeyOrder, BtreeError> {
+        match &self.tree {
+            CursorTree::Table => Err(BtreeError::NoCursor),
+            CursorTree::Index(order) => Ok(order),
+        }
     }
 
-    /// Goes to the first entry and answers whether there is one.
-    pub(crate) fn go_to_first(&mut self, pager: &mut Pager) -> Result<bool, BtreeError> {
-        let path = TreePath::to_first(pager, self.root, self.tree())?;
+    /// Goes to the entry a walk in `direction` begins with and answers whether there is one.
+    pub(crate) fn go_to_start(&mut self, pager: &mut Pager, direction: WalkDirection) -> Result<bool, BtreeError> {
+        let path = TreePath::to_start(pager, self.root, self.tree.kind(), direction)?;
         Ok(self.stand_on(path))
     }
 
-    /// Goes to the last entry and answers whether there is one.
-    pub(crate) fn go_to_last(&mut self, pager: &mut Pager) -> Result<bool, BtreeError> {
-        let path = TreePath::to_last(pager, self.root, self.tree())?;
-        Ok(self.stand_on(path))
-    }
-
-    /// Goes to the next entry and answers whether there is one; behind the last the cursor has no position.
-    pub(crate) fn go_to_next(&mut self, pager: &mut Pager) -> Result<bool, BtreeError> {
-        self.restore(pager)?;
-        let is_moved = match &mut self.position {
-            CursorPosition::OnEntry(path) => path.move_to_next(pager)?,
-            CursorPosition::Between { path, .. } => path.move_from_gap_to_next(pager)?,
-            CursorPosition::Unpositioned | CursorPosition::Saved(_) => return Err(BtreeError::NoEntry),
+    /// Goes to the next entry in `direction` and answers whether there is one; past the end the cursor has no position.
+    pub(crate) fn step(&mut self, pager: &mut Pager, direction: WalkDirection) -> Result<bool, BtreeError> {
+        if let Some(mut gap) = self.restore(pager)? {
+            let is_moved = gap.step_from_gap(pager, direction)?;
+            return Ok(self.stand_on(if is_moved { Some(gap) } else { None }));
+        }
+        let CursorPosition::OnEntry(path) = &mut self.position else {
+            return Err(BtreeError::NoEntry);
         };
-        self.finish_step(is_moved);
-        Ok(is_moved)
-    }
-
-    /// Goes to the entry before and answers whether there is one; before the first the cursor has no position.
-    pub(crate) fn go_to_previous(&mut self, pager: &mut Pager) -> Result<bool, BtreeError> {
-        self.restore(pager)?;
-        let is_moved = match &mut self.position {
-            CursorPosition::OnEntry(path) | CursorPosition::Between { path, .. } => path.move_to_previous(pager)?,
-            CursorPosition::Unpositioned | CursorPosition::Saved(_) => return Err(BtreeError::NoEntry),
-        };
-        self.finish_step(is_moved);
+        let is_moved = path.step(pager, direction)?;
+        if !is_moved {
+            self.position = CursorPosition::Unpositioned;
+        }
         Ok(is_moved)
     }
 
@@ -144,19 +159,8 @@ impl Cursor {
 
     /// Goes to a key that orders as `probe` or to one beside its place.
     pub(crate) fn seek_key(&mut self, pager: &mut Pager, probe: &KeyProbe<'_>) -> Result<SeekPosition, BtreeError> {
-        let landing = self.find_key(pager, probe)?;
+        let landing = find_key(pager, self.root, self.key_order()?, probe)?;
         self.stand_near(pager, landing)
-    }
-
-    pub(crate) fn find_key(
-        &self,
-        pager: &mut Pager,
-        probe: &KeyProbe<'_>,
-    ) -> Result<Option<Landing>, BtreeError> {
-        match &self.order {
-            Some(order) => find_key(pager, self.root, order, probe),
-            None => Err(BtreeError::corrupt(self.root, TreeFault::WrongKind)),
-        }
     }
 
     /// The path to the entry the cursor stands on.
@@ -164,22 +168,20 @@ impl Cursor {
         self.restore(pager)?;
         match &self.position {
             CursorPosition::OnEntry(path) => Ok(path),
-            CursorPosition::Unpositioned | CursorPosition::Between { .. } | CursorPosition::Saved(_) => {
-                Err(BtreeError::NoEntry)
-            }
+            CursorPosition::Unpositioned | CursorPosition::Saved(_) => Err(BtreeError::NoEntry),
         }
     }
 
     pub(crate) fn rowid(&mut self, pager: &mut Pager) -> Result<i64, BtreeError> {
         let here = self.entry(pager)?.here;
-        TreePage::read(pager, here.page, self.tree())?.rowid(here.index)
+        TreePage::read(pager, here.page, self.tree.kind())?.rowid(here.index)
     }
 
     /// The page of the entry the cursor stands on, and where its payload lies.
     pub(crate) fn entry_payload(&mut self, pager: &mut Pager) -> Result<(TreePage, CellPayload), BtreeError> {
         let here = self.entry(pager)?.here;
-        let page = TreePage::read(pager, here.page, self.tree())?;
-        match page.cell(here.index)?.payload().cloned() {
+        let page = TreePage::read(pager, here.page, self.tree.kind())?;
+        match page.cell(here.index)?.payload {
             Some(payload) => Ok((page, payload)),
             None => Err(BtreeError::corrupt(here.page, TreeFault::WrongKind)),
         }
@@ -200,45 +202,42 @@ impl Cursor {
         read_part(pager, &page, &payload, offset, buffer)
     }
 
-    /// Puts the key of the position in place of its path, before the tree changes. After an error it stands as before.
+    /// Puts the key of the entry in place of its path, before the tree changes. After an error it stands as before.
     pub(crate) fn save(&mut self, pager: &mut Pager) -> Result<(), BtreeError> {
-        if matches!(self.position, CursorPosition::OnEntry(_)) {
-            let key = match self.tree() {
-                TreeKind::Table => EntryKey::Row(self.rowid(pager)?),
-                TreeKind::Index => EntryKey::Key(self.payload(pager)?),
-            };
-            self.position = CursorPosition::Saved(key);
+        if !matches!(self.position, CursorPosition::OnEntry(_)) {
             return Ok(());
         }
-        self.position = match mem::replace(&mut self.position, CursorPosition::Unpositioned) {
-            CursorPosition::Between { key, .. } => CursorPosition::Saved(key),
-            position @ (CursorPosition::Unpositioned | CursorPosition::OnEntry(_) | CursorPosition::Saved(_)) => {
-                position
-            }
+        let key = match self.tree.kind() {
+            TreeKind::Table => EntryKey::Row(self.rowid(pager)?),
+            TreeKind::Index => EntryKey::Key(self.payload(pager)?),
         };
+        self.position = CursorPosition::Saved(key);
         Ok(())
     }
 
-    /// Finds the place of a saved key again, as `btreeRestoreCursorPosition` of `btree.c`.
-    fn restore(&mut self, pager: &mut Pager) -> Result<(), BtreeError> {
-        let landing = match &self.position {
-            CursorPosition::Saved(EntryKey::Row(rowid)) => find_row(pager, self.root, *rowid)?,
-            CursorPosition::Saved(EntryKey::Key(record)) => {
+    /// Finds the entry of a saved key again and stands on it, as `btreeRestoreCursorPosition` of `btree.c`. Where the
+    /// entry is gone the key stays, and the answer is the path to its gap.
+    fn restore(&mut self, pager: &mut Pager) -> Result<Option<TreePath>, BtreeError> {
+        let CursorPosition::Saved(key) = &self.position else {
+            return Ok(None);
+        };
+        let landing = match key {
+            EntryKey::Row(rowid) => find_row(pager, self.root, *rowid)?,
+            EntryKey::Key(record) => {
                 // The record comes from a page of the tree, so it can be damaged.
                 let values = on_page(self.root, record_values(record))?;
-                self.find_key(pager, &KeyProbe { values: &values, on_prefix: Ordering::Equal })?
-            }
-            CursorPosition::Unpositioned | CursorPosition::OnEntry(_) | CursorPosition::Between { .. } => {
-                return Ok(());
+                let probe = KeyProbe { values: &values, on_prefix: Ordering::Equal };
+                find_key(pager, self.root, self.key_order()?, &probe)?
             }
         };
-        let saved = mem::replace(&mut self.position, CursorPosition::Unpositioned);
-        self.position = match (landing, saved) {
-            (Some(Landing::Entry(path)), _) => CursorPosition::OnEntry(path),
-            (Some(Landing::Gap(path)), CursorPosition::Saved(key)) => CursorPosition::Between { path, key },
-            (Some(Landing::Gap(_)) | None, saved) => saved,
-        };
-        Ok(())
+        match landing {
+            Some(Landing::Entry(path)) => {
+                self.position = CursorPosition::OnEntry(path);
+                Ok(None)
+            }
+            Some(Landing::Gap(path)) => Ok(Some(path)),
+            None => Ok(None),
+        }
     }
 
     fn stand_on(&mut self, path: Option<TreePath>) -> bool {
@@ -273,16 +272,5 @@ impl Cursor {
         path.here.index -= 1;
         self.position = CursorPosition::OnEntry(path);
         Ok(SeekPosition::AtSmaller)
-    }
-
-    fn finish_step(&mut self, is_moved: bool) {
-        let position = mem::replace(&mut self.position, CursorPosition::Unpositioned);
-        if !is_moved {
-            return;
-        }
-        self.position = match position {
-            CursorPosition::Between { path, .. } => CursorPosition::OnEntry(path),
-            CursorPosition::Unpositioned | CursorPosition::OnEntry(_) | CursorPosition::Saved(_) => position,
-        };
     }
 }

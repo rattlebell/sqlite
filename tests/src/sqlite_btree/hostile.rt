@@ -1,18 +1,18 @@
 //! Damaged files: every operation answers, with an error or with what the damage left, and none panics or runs on.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 use rattlebell__sqlite_btree::{Btree, BtreeError, KeyCursorId, RowCursorId, SeekPosition, TreeFault, TreeKind};
 use rattlebell__sqlite_format::{
-    encode_record, AutoVacuum, DatabaseHeader, KeyProbe, PageNumber, SchemaFormat, ValueRef,
+    put_u32, AutoVacuum, Cell, DatabaseHeader, KeyProbe, PageHeader, PageNumber, ValueRef,
 };
 use rattlebell__sqlite_pager::WriteIntent;
 use rattlebell__sqlite_vfs::MemoryVfs;
 
-use super::{key_order, new_database, new_writer, open_btree, tree_check, Random, PATH};
-use crate::files::{plant_file, read_file};
-use crate::pages::{geometry, page};
+use super::{fill, key_order, new_database, new_writer, open_file, record, row, tree_check, PATH};
+use crate::files::read_file;
+use crate::pages::{for_each_exchange, geometry, page};
+use crate::random::below;
 
 const PAGE_SIZE: usize = 512;
 
@@ -21,11 +21,15 @@ pub fn run() {
         let sound = SmallDatabase::new(auto_vacuum);
         assert_eq!(sound.use_file(&sound.file), Ok(()));
         check_damaged_bytes(&sound);
-        check_exchanged_pages(&sound);
+        for_each_exchange(&sound.file, PAGE_SIZE, |file| {
+            let _ = sound.use_file(file);
+        });
         check_random_damage(&sound);
     }
     check_faults();
     check_repeated_pages();
+    check_repeated_chain_pages();
+    check_freed_root();
 }
 
 /// A database with a table and an index, both with interior pages and overflow chains, and a freelist.
@@ -35,8 +39,16 @@ struct SmallDatabase {
     index: PageNumber,
 }
 
-fn record(key: i64, length: usize) -> Vec<u8> {
-    encode_record(&[ValueRef::Integer(key), ValueRef::Blob(&vec![1; length])], SchemaFormat::new(4).unwrap())
+/// A key of the index, with `length` bytes behind its number.
+fn key_record(key: i64, length: usize) -> Vec<u8> {
+    record(&[ValueRef::Integer(key), ValueRef::Blob(&vec![1; length])])
+}
+
+/// The trees of `file` in a write transaction, or an `Err` where its header is damaged.
+fn open_writer(file: &[u8]) -> Result<Btree, BtreeError> {
+    let (_, mut btree) = open_file(file);
+    btree.begin_write(WriteIntent::Reserved)?;
+    Ok(btree)
 }
 
 impl SmallDatabase {
@@ -50,7 +62,7 @@ impl SmallDatabase {
         let keys = btree.open_key_cursor(index, key_order());
         for i in 0..24 {
             btree.insert_row(rows, i * 10, &vec![7; if i == 7 { 1500 } else { 60 }]).unwrap();
-            btree.insert_key(keys, &record(i * 10, if i == 9 { 1100 } else { 60 })).unwrap();
+            btree.insert_key(keys, &key_record(i * 10, if i == 9 { 1100 } else { 60 })).unwrap();
         }
         btree.insert_row(rows, 1000, &[7; 2200]).unwrap();
         btree.delete(rows).unwrap();
@@ -64,18 +76,9 @@ impl SmallDatabase {
         SmallDatabase { file, table, index }
     }
 
-    /// The trees of `file` in a write transaction, or an `Err` where its header is damaged.
-    fn open(&self, file: &[u8]) -> Result<Btree, BtreeError> {
-        let vfs = Arc::new(MemoryVfs::new(1, 0));
-        plant_file(&*vfs, PATH, file);
-        let mut btree = open_btree(&vfs, new_database(geometry(1024, 0), AutoVacuum::Off));
-        btree.begin_write(WriteIntent::Reserved)?;
-        Ok(btree)
-    }
-
     /// Runs every operation on `file`, each from the same state, and answers the last failure.
     fn use_file(&self, file: &[u8]) -> Result<(), BtreeError> {
-        let mut btree = self.open(file)?;
+        let mut btree = open_writer(file)?;
         let mut answer = Ok(());
         for change in ENTRY_CHANGES {
             btree.open_savepoint()?;
@@ -110,8 +113,8 @@ const ENTRY_CHANGES: [EntryChange; 8] = [
     read_all,
     |btree, rows, _| btree.insert_row(rows, 75, &[3; 2000]),
     |btree, rows, _| btree.insert_row(rows, 70, &[3; 10]),
-    |btree, _, keys| btree.insert_key(keys, &record(95, 2000)),
-    |btree, _, keys| btree.insert_key(keys, &record(90, 10)),
+    |btree, _, keys| btree.insert_key(keys, &key_record(95, 2000)),
+    |btree, _, keys| btree.insert_key(keys, &key_record(90, 10)),
     insert_entries,
     delete_rows,
     delete_keys,
@@ -145,7 +148,7 @@ fn read_all(btree: &mut Btree, rows: RowCursorId, keys: KeyCursorId) -> Result<(
 fn insert_entries(btree: &mut Btree, rows: RowCursorId, keys: KeyCursorId) -> Result<(), BtreeError> {
     for i in 0..12 {
         btree.insert_row(rows, i * 20 + 5, &[2; 90])?;
-        btree.insert_key(keys, &record(i * 20 + 5, 90))?;
+        btree.insert_key(keys, &key_record(i * 20 + 5, 90))?;
     }
     Ok(())
 }
@@ -194,28 +197,16 @@ fn check_damaged_bytes(sound: &SmallDatabase) {
     assert!(failures > 1000, "the damage of {} files showed", failures);
 }
 
-/// Each page in the place of each other one, sound by itself and wrong where it stands.
-fn check_exchanged_pages(sound: &SmallDatabase) {
-    let count = sound.file.len() / PAGE_SIZE;
-    for from in 1..count {
-        for to in 1..count {
-            let mut file = sound.file.clone();
-            file.copy_within(from * PAGE_SIZE..(from + 1) * PAGE_SIZE, to * PAGE_SIZE);
-            let _ = sound.use_file(&file);
-        }
-    }
-}
-
 /// Several bytes of a page at once.
 fn check_random_damage(sound: &SmallDatabase) {
-    let mut random = Random(17);
+    let random = MemoryVfs::new(17, 0);
     for _ in 0..1500 {
         let mut file = sound.file.clone();
-        let start = random.below((file.len() / PAGE_SIZE) as u64) as usize * PAGE_SIZE;
-        for _ in 0..1 + random.below(6) {
+        let start = below(&random, file.len() / PAGE_SIZE) * PAGE_SIZE;
+        for _ in 0..1 + below(&random, 6) {
             // Mostly the header of the page and its pointers.
-            let limit = if random.below(3) == 0 { PAGE_SIZE as u64 } else { 40 };
-            file[start + random.below(limit) as usize] = random.below(256) as u8;
+            let limit = if below(&random, 3) == 0 { PAGE_SIZE } else { 40 };
+            file[start + below(&random, limit)] = below(&random, 256) as u8;
         }
         let _ = sound.use_file(&file);
     }
@@ -250,9 +241,7 @@ fn check_repeated_pages() {
     }
     root.copy_within(first..first + 4, 8);
 
-    let damaged_vfs = Arc::new(MemoryVfs::new(1, 0));
-    plant_file(&*damaged_vfs, PATH, &file);
-    let mut btree = open_btree(&damaged_vfs, new_database(geometry(PAGE_SIZE as u32, 0), AutoVacuum::Off));
+    let (_, mut btree) = open_file(&file);
     btree.begin_read().unwrap();
     let rows = btree.open_row_cursor(table);
     let mut forwards = btree.first(rows);
@@ -266,6 +255,78 @@ fn check_repeated_pages() {
     for answer in [forwards, backwards] {
         assert!(matches!(answer, Err(BtreeError::Corrupt { fault: TreeFault::UsedTwice, .. })), "{:?}", answer);
     }
+}
+
+/// Makes `first_overflow` the first overflow page of the first cell of the page `number` in `file`.
+fn put_first_overflow(file: &mut [u8], number: PageNumber, first_overflow: PageNumber) {
+    let geometry = geometry(PAGE_SIZE as u32, 0);
+    let start = geometry.offset_of(number) as usize;
+    let bytes = &mut file[start..start + PAGE_SIZE];
+    let header = PageHeader::parse(bytes, number, &geometry).unwrap();
+    let cell = Cell::parse(bytes, header.cell_offset(bytes, 0).unwrap(), header.kind(), &geometry).unwrap();
+    cell.payload.unwrap().put_first_overflow(bytes, first_overflow);
+}
+
+/// An overflow chain that names a page twice, or the leaf of its own cell, is refused before a page of it is free: a
+/// page that is free twice would go to two trees.
+fn check_repeated_chain_pages() {
+    let file_with_row = |length: usize| {
+        let (vfs, mut btree) = new_writer(new_database(geometry(PAGE_SIZE as u32, 0), AutoVacuum::Off));
+        assert_eq!(btree.create_tree(TreeKind::Table), Ok(page(2)));
+        fill(&mut btree, page(2), 1..2, length);
+        // A page is free already, so that the first of the chain would not become the trunk, whose second use shows.
+        let other = btree.create_tree(TreeKind::Table).unwrap();
+        btree.drop_tree(other).unwrap();
+        btree.commit().unwrap();
+        read_file(&*vfs, PATH)
+    };
+    // The chain of the pages 3 to 5, of which the second names the first again.
+    let mut looped = file_with_row(1500);
+    assert_eq!(looped.len(), 6 * PAGE_SIZE);
+    put_u32(&mut looped, 3 * PAGE_SIZE, 3);
+    // The chain of one page is the leaf.
+    let mut own_leaf = file_with_row(600);
+    assert_eq!(own_leaf.len(), 4 * PAGE_SIZE);
+    put_first_overflow(&mut own_leaf, page(2), page(2));
+
+    let faults = [(looped, page(3), TreeFault::ChainLoops), (own_leaf, page(2), TreeFault::UsedTwice)];
+    for (file, page_at_fault, fault) in faults {
+        let refused = Err(BtreeError::Corrupt { page: page_at_fault, fault });
+        let mut btree = open_writer(&file).unwrap();
+        let header = btree.header();
+        let changes: [fn(&mut Btree, RowCursorId) -> Result<(), BtreeError>; 2] =
+            [|btree, rows| btree.delete(rows), |btree, rows| btree.insert_row(rows, 1, b"short")];
+        for change in changes {
+            let rows = btree.open_row_cursor(page(2));
+            assert_eq!(btree.seek_rowid(rows, 1), Ok(SeekPosition::Found));
+            assert_eq!(change(&mut btree, rows), refused);
+            btree.rollback().unwrap();
+            btree.begin_write(WriteIntent::Reserved).unwrap();
+            assert_eq!((btree.header(), btree.count_entries(page(2))), (header.clone(), Ok(1)));
+        }
+    }
+}
+
+/// A tree that names the last root as a page of its own frees it when it is dropped, so that root cannot move.
+fn check_freed_root() {
+    let (vfs, mut btree) = new_writer(new_database(geometry(PAGE_SIZE as u32, 0), AutoVacuum::Incremental));
+    let roots = [btree.create_tree(TreeKind::Table).unwrap(), btree.create_tree(TreeKind::Table).unwrap()];
+    assert_eq!(roots, [page(3), page(4)]);
+    fill(&mut btree, page(3), 1..2, 600);
+    fill(&mut btree, page(4), 1..2, 10);
+    // A page is free already, as in the test above.
+    fill(&mut btree, page(4), 2..3, 600);
+    fill(&mut btree, page(4), 2..3, 10);
+    btree.commit().unwrap();
+    let mut file = read_file(&*vfs, PATH);
+    put_first_overflow(&mut file, page(3), page(4));
+
+    let mut btree = open_writer(&file).unwrap();
+    let used_twice = BtreeError::Corrupt { page: page(4), fault: TreeFault::UsedTwice };
+    assert_eq!(btree.drop_tree(page(3)), Err(used_twice));
+    btree.rollback().unwrap();
+    let rows = btree.open_row_cursor(page(4));
+    assert_eq!((btree.first(rows), btree.payload(rows)), (Ok(true), Ok(row(1, 10))));
 }
 
 /// What some damage is called, and that a failure halfway asks for a rollback.
@@ -282,7 +343,7 @@ fn check_faults() {
         let mut file = sound.file.clone();
         let right_child = (table.get() as usize - 1) * PAGE_SIZE + 8;
         file[right_child..right_child + 4].copy_from_slice(&child.get().to_be_bytes());
-        let mut btree = sound.open(&file).unwrap();
+        let mut btree = open_writer(&file).unwrap();
         let rows = btree.open_row_cursor(table);
         assert_eq!(btree.last(rows), Err(BtreeError::Corrupt { page: child, fault }));
         assert_eq!((btree.first(rows), btree.rowid(rows)), (Ok(true), Ok(0)));
@@ -291,7 +352,7 @@ fn check_faults() {
     // The header counts one free page more than the freelist has, which a vacuum finds.
     let mut file = sound.file.clone();
     file[39] += 1;
-    let mut btree = sound.open(&file).unwrap();
+    let mut btree = open_writer(&file).unwrap();
     let count_fault = Err(BtreeError::Corrupt { page: page(1), fault: TreeFault::FreePageCount });
     assert_eq!(btree.commit(), count_fault);
     assert_eq!(btree.commit(), Err(BtreeError::RollbackDue));
