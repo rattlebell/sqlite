@@ -8,12 +8,13 @@ use rattlebell__sqlite_pager::Pager;
 
 use crate::allocation::{allocate_page, free_page, PageChoice};
 use crate::core::page_cells::PageCells;
+use crate::core::pages_in_use::PagesInUse;
 use crate::core::sibling_cells::{dividers_around, Sibling, SiblingCells, Spread};
 use crate::core::tree_fault::TreeFault;
 use crate::error::{on_page, BtreeError};
 use crate::page_cells::put_cell;
 use crate::pointer_map::write_entry_if_mapped;
-use crate::seek::{PathStep, TreePath};
+use crate::seek::{PathPagesInUse, PathStep, TreePath};
 use crate::tree_page::{geometry_of, TreePage};
 
 /// A page on the way from the root to a change.
@@ -34,7 +35,8 @@ fn levels_of(path: &TreePath) -> Vec<Level> {
 /// Brings a tree back into its form after a change of the last page of `path` and of the one at `depth`, which can be
 /// the same: each page holds what fits on it, and none but the root is more than two thirds empty. `overfull` are the
 /// cells of the page at `depth` where they do not fit on it any more. It goes up from the last page, past the one at
-/// `depth` only as far as pages change. As `balance` of `btree.c`.
+/// `depth` only as far as pages change. As `balance` of `btree.c`. `used` holds the pages of `path` and those the
+/// change took before.
 ///
 /// It answers whether cells moved, after which no path into the tree holds.
 pub(crate) fn balance(
@@ -42,6 +44,7 @@ pub(crate) fn balance(
     path: &TreePath,
     depth: usize,
     overfull: Option<PageCells>,
+    used: &mut PathPagesInUse<'_>,
 ) -> Result<bool, BtreeError> {
     let tree = path.tree;
     let mut levels = levels_of(path);
@@ -60,16 +63,16 @@ pub(crate) fn balance(
                 return Ok(has_moved);
             }
             // The root is overfull, so its cells go to a new page below it, which the next round spreads.
-            let child = deepen(pager, tree, &mut level)?;
+            let child = deepen(pager, used.pages(), tree, &mut level)?;
             levels.push(level);
             levels.push(child);
             continue;
         };
         if can_append(pager, tree, &parent, &level)? {
-            append_page(pager, tree, &mut parent, level)?;
+            append_page(pager, used.pages(), tree, &mut parent, level)?;
         } else {
             let is_root = levels.is_empty();
-            spread_siblings(pager, tree, &mut parent, level, is_root)?;
+            spread_siblings(pager, used.pages(), tree, &mut parent, level, is_root)?;
         }
         has_moved = true;
         // The parent changed too.
@@ -86,8 +89,13 @@ fn is_underfull(pager: &mut Pager, tree: TreeKind, level: &Level) -> Result<bool
 
 /// Moves the cells of the overfull root to a new page and makes that the only page below the root, as
 /// `balance_deeper` of `btree.c`. The new page is answered with the cells, still to be spread.
-fn deepen(pager: &mut Pager, tree: TreeKind, root: &mut Level) -> Result<Level, BtreeError> {
-    let child = allocate_page(pager, PageChoice::Near(root.page))?;
+fn deepen(
+    pager: &mut Pager,
+    used: &mut PagesInUse,
+    tree: TreeKind,
+    root: &mut Level,
+) -> Result<Level, BtreeError> {
+    let child = allocate_page(pager, used, PageChoice::Near(root.page))?;
     let overfull = root.overfull.take();
     PageCells { role: PageRole { tree, right_child: Some(child) }, cells: Vec::new() }.write(pager, root.page)?;
     let index = mem::replace(&mut root.index, 0);
@@ -114,6 +122,7 @@ fn can_append(pager: &mut Pager, tree: TreeKind, parent: &Level, level: &Level) 
 /// `btree.c`.
 fn append_page(
     pager: &mut Pager,
+    used: &mut PagesInUse,
     tree: TreeKind,
     parent: &mut Level,
     level: Level,
@@ -125,10 +134,7 @@ fn append_page(
         return Err(BtreeError::corrupt(level.page, TreeFault::NoCells));
     };
     let divider = on_page(level.page, last_kept.row_divider(level.page, &geometry_of(pager)?))?;
-    let new_page = allocate_page(pager, PageChoice::Near(level.page))?;
-    if new_page == level.page || new_page == parent.page {
-        return Err(BtreeError::corrupt(new_page, TreeFault::UsedTwice));
-    }
+    let new_page = allocate_page(pager, used, PageChoice::Near(level.page))?;
     // After `deepen` the page is a new one, which holds none of its cells yet.
     PageCells { role, cells }.write(pager, level.page)?;
     PageCells { role, cells: vec![new] }.write(pager, new_page)?;
@@ -145,6 +151,7 @@ fn append_page(
 /// `balance_nonroot` of `btree.c`. The parent may be overfull afterwards.
 fn spread_siblings(
     pager: &mut Pager,
+    used: &mut PagesInUse,
     tree: TreeKind,
     parent: &mut Level,
     level: Level,
@@ -160,17 +167,13 @@ fn spread_siblings(
     }
     let dividers = dividers_around(parent.index, old_parent.cells.len());
     let children = dividers.start..=dividers.end;
-    let siblings = read_siblings(pager, tree, parent.page, &old_parent, children, level)?;
+    let siblings = read_siblings(pager, used, tree, parent, &old_parent, children, level)?;
     let mut pages: Vec<PageNumber> = siblings.iter().map(|sibling| sibling.page).collect();
     let cells = on_page(parent.page, SiblingCells::join(siblings, &old_parent, dividers, &geometry))?;
     let ranges = on_page(parent.page, cells.distribute())?;
 
     while pages.len() < ranges.len() {
-        let page = allocate_page(pager, PageChoice::Near(pages[pages.len() - 1]))?;
-        if page == parent.page || pages.contains(&page) {
-            return Err(BtreeError::corrupt(page, TreeFault::UsedTwice));
-        }
-        pages.push(page);
+        pages.push(allocate_page(pager, used, PageChoice::Near(pages[pages.len() - 1]))?);
     }
     // In ascending order, so that a scan reads the file forwards, and the pages at the end become free.
     pages.sort();
@@ -181,7 +184,7 @@ fn spread_siblings(
     if is_root && new_parent.cells.is_empty() && contents[0].fits(parent.page, &geometry) {
         // One page is left below the root, so its cells move up and the tree has one level less.
         contents[0].write(pager, parent.page)?;
-        free_page(pager, pages[0])?;
+        free_page(pager, used, pages[0])?;
     } else {
         for (page, content) in pages.iter().zip(&contents) {
             content.write(pager, *page)?;
@@ -193,16 +196,18 @@ fn spread_siblings(
         }
     }
     for page in surplus {
-        free_page(pager, page)?;
+        free_page(pager, used, page)?;
     }
     Ok(())
 }
 
-/// Reads the children `indices` of the parent, of which `level` is one. They have to be different pages of one kind.
+/// Reads the children `indices` of the parent, of which `level` is the one the way goes down to. They have to be pages
+/// of one kind, and all but `level` new to `used`, which they join.
 fn read_siblings(
     pager: &mut Pager,
+    used: &mut PagesInUse,
     tree: TreeKind,
-    parent: PageNumber,
+    parent: &Level,
     parent_cells: &PageCells,
     indices: RangeInclusive<usize>,
     level: Level,
@@ -211,28 +216,25 @@ fn read_siblings(
     let mut overfull = level.overfull;
     let mut siblings: Vec<Sibling> = Vec::new();
     for index in indices {
-        let Some(page) = on_page(parent, parent_cells.child(index, &geometry))? else {
-            return Err(BtreeError::corrupt(parent, TreeFault::NoSuchPage));
+        let Some(page) = on_page(parent.page, parent_cells.child(index, &geometry))? else {
+            return Err(BtreeError::corrupt(parent.page, TreeFault::NoSuchPage));
         };
-        let is_used = page == parent || page == PageNumber::FIRST;
-        if is_used || siblings.iter().any(|sibling| sibling.page == page) {
-            return Err(BtreeError::corrupt(page, TreeFault::UsedTwice));
+        let is_level = index == parent.index;
+        if !is_level {
+            on_page(page, used.claim(page))?;
+        } else if page != level.page {
+            // The parent no longer names the page that changed, whose cells would be lost.
+            return Err(BtreeError::corrupt(parent.page, TreeFault::UsedTwice));
         }
-        let content = match overfull.take() {
-            Some(content) if page == level.page => content,
-            other => {
-                overfull = other;
-                PageCells::read(pager, page, tree)?
-            }
+        let kept = if is_level { overfull.take() } else { None };
+        let content = match kept {
+            Some(content) => content,
+            None => PageCells::read(pager, page, tree)?,
         };
         if siblings.first().is_some_and(|sibling| sibling.content.role.kind() != content.role.kind()) {
             return Err(BtreeError::corrupt(page, TreeFault::WrongKind));
         }
         siblings.push(Sibling { page, content });
-    }
-    // Cells that found no page would be lost: the parent no longer names the page they belong to.
-    if overfull.is_some() {
-        return Err(BtreeError::corrupt(parent, TreeFault::UsedTwice));
     }
     Ok(siblings)
 }

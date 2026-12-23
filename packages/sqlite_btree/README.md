@@ -52,7 +52,7 @@ assert_eq!(store(&mut btree), Ok(vec![1, 3]));
 ## API
 
 `Btree::open(pager, new_database)`: the trees of the database a `Pager` holds. An empty database becomes as
-`new_database` says with its first write; `set_new_database` changes that until then.
+`new_database` says with its first write.
 
 Transactions:
 
@@ -119,7 +119,7 @@ of `sqlite_format`.
   tree is read deeper than 20 pages, a chain at most as long as the database, and a cursor that enters more pages in one
   direction than the database has answers an error.
 - The page and the pointer map of a free page are checked before it is used, where there is a map. Without one, a
-  freelist that names a page in use goes unnoticed, as in SQLite.
+  freelist that names a page in use goes unnoticed only where the change does not use that page itself.
 - An overflow chain that comes back to itself, or names a page on the way from the root to its cell, is an error before
   a page of it becomes free. One that names a page of another entry or tree goes unnoticed, as in SQLite.
 - `check_integrity` finds what SQLite finds in the pages, and no more: not the order of the keys of an index, not a page
