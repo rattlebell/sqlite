@@ -1,0 +1,300 @@
+#![dialect(Rust)]
+
+//! Cursors on trees, and the records they read and compare.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+
+use rattlebell__sqlite_btree::{BtreeError, TreeFault};
+use rattlebell__sqlite_format::{
+    encode_record, KeyOrder, PageNumber, RecordError, SchemaFormat, TreeKind, Value, ValueRef,
+};
+
+use crate::core::comparison::newest_format;
+use crate::core::conversion::{stored_form, Affinity};
+use crate::core::rowid::SeekBound;
+use crate::error::VmError;
+use crate::machine::cursor::{column_of, compare_record_or_nulls, CursorHome, OpenCursor, VersionedTrees};
+use crate::machine::frame::{trees_at, CursorState, Registers};
+use crate::machine::run::values::{byte_count, with_values};
+use crate::machine::run::Run;
+use crate::machine::scratch::EphemeralTrees;
+use crate::machine::statement::Execution;
+use crate::program::declaration::{CursorSource, IndexSource, Root, TableSource};
+use crate::program::handle::{Cursor, IndexCursor, Place, Register, RegisterRange, TableCursor, TreeCursor};
+use crate::program::instruction::KeySource;
+use crate::program::Routine;
+
+/// An open cursor with the database it stands in and the registers beside it.
+pub(super) struct OpenedTree<'r> {
+    pub(super) cursor: &'r mut OpenCursor,
+    pub(super) trees: &'r mut VersionedTrees,
+    pub(super) registers: &'r mut Registers,
+}
+
+impl Run<'_> {
+    /// A cursor that moves or counts, which opens it. `OP_OpenRead`, `OP_OpenWrite`, `OP_OpenEphemeral`.
+    pub(super) fn open_tree(&mut self, cursor: impl Into<TreeCursor>) -> Result<OpenedTree<'_>, VmError> {
+        let place = cursor.into().place();
+        if let CursorState::Closed { is_on_null_row } = self.execution.frame.cursors[place.index] {
+            let mut opened = self.open_cursor(place)?;
+            if is_on_null_row {
+                opened.set_null_row();
+            }
+            self.execution.frame.cursors[place.index] = CursorState::Tree(opened);
+        }
+        Ok(self.opened_tree(place)?.expect("the cursor was opened above"))
+    }
+
+    /// As `open_tree`, for a change. After damage it is `VmError::DamagedTransaction`.
+    pub(super) fn open_tree_to_change(&mut self, cursor: impl Into<TreeCursor>) -> Result<OpenedTree<'_>, VmError> {
+        let cursor = cursor.into();
+        if let CursorSource::Table(TableSource::Stored { database, .. })
+        | CursorSource::Index(IndexSource::Stored { database, .. }) =
+            &self.routine().cursors[cursor.place().index].source
+        {
+            self.session.database_to_change(*database)?;
+        }
+        self.open_tree(cursor)
+    }
+
+    /// A cursor that only reads where it stands, or `None` for one that never moved: it stands on no entry, and the
+    /// register that names its root may hold none yet.
+    fn opened_tree(&mut self, place: Place) -> Result<Option<OpenedTree<'_>>, VmError> {
+        let execution = &mut *self.execution;
+        let CursorState::Tree(cursor) = &mut execution.frame.cursors[place.index] else {
+            return Ok(None);
+        };
+        let trees = trees_at(cursor.home, self.session, &mut execution.ephemeral)?;
+        Ok(Some(OpenedTree { cursor, trees, registers: &mut execution.frame.registers }))
+    }
+
+    fn open_cursor(&mut self, place: Place) -> Result<OpenCursor, VmError> {
+        let routine = self.routine();
+        match &routine.cursors[place.index].source {
+            CursorSource::Table(TableSource::Stored { database, root }) => {
+                let root = self.root_page(*root)?;
+                let trees = self.session.database(*database)?;
+                Ok(OpenCursor::on_table(CursorHome::Stored(*database), trees, root))
+            }
+            CursorSource::Index(source @ IndexSource::Stored { database, root, .. }) => {
+                let root = self.root_page(*root)?;
+                let order = self.key_order(routine, source);
+                let trees = self.session.database(*database)?;
+                Ok(OpenCursor::on_index(CursorHome::Stored(*database), trees, root, order))
+            }
+            CursorSource::Table(TableSource::Ephemeral(table)) => {
+                let Execution { frame, ephemeral, .. } = &mut *self.execution;
+                let root = ephemeral_root(&mut frame.ephemeral_tables[table.0.index], ephemeral, TreeKind::Table)?;
+                Ok(OpenCursor::on_table(CursorHome::Ephemeral, ephemeral.versioned_trees()?, root))
+            }
+            CursorSource::Index(source @ IndexSource::Ephemeral(index)) => {
+                let order = self.key_order(routine, source);
+                let Execution { frame, ephemeral, .. } = &mut *self.execution;
+                let root = ephemeral_root(&mut frame.ephemeral_indexes[index.0.index], ephemeral, TreeKind::Index)?;
+                Ok(OpenCursor::on_index(CursorHome::Ephemeral, ephemeral.versioned_trees()?, root, order))
+            }
+            CursorSource::Sorter { .. } => unreachable!("a handle of a tree names no sorter"),
+        }
+    }
+
+    /// The page of a root. A register that holds none is damage, as in `OP_OpenRead` of `vdbe.c`.
+    pub(super) fn root_page(&self, root: Root) -> Result<PageNumber, VmError> {
+        match root {
+            Root::Page(page) => Ok(page),
+            Root::In(register) => u32::try_from(self.integer(register))
+                .ok()
+                .and_then(PageNumber::new)
+                .ok_or(VmError::Btree(BtreeError::Corrupt { page: PageNumber::FIRST, fault: TreeFault::NoSuchPage })),
+        }
+    }
+
+    fn key_order(&self, routine: &Routine, source: &IndexSource) -> KeyOrder {
+        let key = match source {
+            IndexSource::Stored { key, .. } => key,
+            IndexSource::Ephemeral(index) => &routine.ephemeral_indexes[index.0.index],
+        };
+        KeyOrder::new(key.clone(), self.context.program.encoding)
+    }
+
+    /// Goes to the row `bound` names beside the value of `rowid` and answers whether there is one.
+    pub(super) fn seek_row(
+        &mut self,
+        cursor: TableCursor,
+        bound: SeekBound,
+        rowid: Register,
+    ) -> Result<bool, VmError> {
+        let encoding = self.context.program.encoding;
+        let tree = self.open_tree(cursor)?;
+        tree.cursor.seek_row(tree.trees, bound, tree.registers.value(rowid), encoding)
+    }
+
+    /// Goes to the entry `bound` names beside a key and answers whether there is one.
+    pub(super) fn seek_key(
+        &mut self,
+        cursor: IndexCursor,
+        bound: SeekBound,
+        key: RegisterRange,
+    ) -> Result<bool, VmError> {
+        let OpenedTree { cursor, trees, registers } = self.open_tree(cursor)?;
+        with_values(registers.range(key), |key| cursor.seek_key(trees, bound, key))
+    }
+
+    /// `OP_Column`.
+    pub(super) fn read_column(
+        &mut self,
+        cursor: Cursor,
+        column: usize,
+        missing: &Value,
+        into: Register,
+    ) -> Result<(), VmError> {
+        let value = match cursor {
+            Cursor::Sorter(sorter) => match self.open_sorter(sorter).sorter.record() {
+                Some(record) => column_of(record, column, missing)?,
+                None => Value::Null,
+            },
+            Cursor::Tree(cursor) => match self.opened_tree(cursor.place())? {
+                Some(tree) => tree.cursor.column(tree.trees, column, missing)?,
+                None => Value::Null,
+            },
+        };
+        self.put(into, value)
+    }
+
+    /// `OP_Rowid`.
+    pub(super) fn read_rowid(&mut self, cursor: TableCursor, into: Register) -> Result<(), VmError> {
+        let rowid = match self.opened_tree(cursor.0)? {
+            Some(tree) => tree.cursor.rowid(tree.trees)?,
+            None => None,
+        };
+        self.registers().set(into, rowid.map_or(Value::Null, Value::Integer));
+        Ok(())
+    }
+
+    /// `OP_RowData`, `OP_SorterData`.
+    pub(super) fn read_record(&mut self, cursor: Cursor, into: Register) -> Result<(), VmError> {
+        let length_limit = self.context.settings.length_limit;
+        let record = match cursor {
+            Cursor::Sorter(sorter) => self.open_sorter(sorter).sorter.record().map(<[u8]>::to_vec),
+            Cursor::Tree(cursor) => match self.opened_tree(cursor.place())? {
+                Some(tree) => tree.cursor.record(tree.trees, length_limit)?,
+                None => None,
+            },
+        };
+        self.registers().set(into, record.map_or(Value::Null, Value::Blob));
+        Ok(())
+    }
+
+    /// `OP_Compare`, `OP_IdxLT` and its siblings, `OP_SorterCompare`.
+    pub(super) fn compare_key(&mut self, left: &KeySource, right: RegisterRange) -> Result<Ordering, VmError> {
+        match left {
+            KeySource::Registers { values, order } => {
+                let order = &self.routine().key_orders[order.0.index].order;
+                let registers = &self.execution.frame.registers;
+                let left = with_values(registers.range(*values), |left| encode_record(left, newest_format()));
+                with_values(registers.range(right), |right| compare_record_or_nulls(order, Some(&left), right))
+            }
+            KeySource::Entry(IndexCursor(place)) => {
+                let routine = self.routine();
+                if let Some(OpenedTree { cursor, trees, registers }) = self.opened_tree(*place)? {
+                    return with_values(registers.range(right), |right| cursor.compare(trees, right));
+                }
+                let CursorSource::Index(source) = &routine.cursors[place.index].source else {
+                    unreachable!("a handle of an index names one");
+                };
+                let order = self.key_order(routine, source);
+                let right = self.execution.frame.registers.range(right);
+                with_values(right, |right| compare_record_or_nulls(&order, None, right))
+            }
+            KeySource::Sorted(sorter) => {
+                let opened = self.open_sorter(*sorter);
+                let record = opened.sorter.record();
+                with_values(opened.registers.range(right), |right| {
+                    compare_record_or_nulls(opened.order, record, right)
+                })
+            }
+        }
+    }
+
+    /// `OP_MakeRecord`.
+    pub(super) fn make_record(
+        &mut self,
+        values: RegisterRange,
+        affinities: Option<&[Affinity]>,
+        into: Register,
+    ) -> Result<(), VmError> {
+        let format = self.record_format()?;
+        let (encoding, length_limit) = (self.context.program.encoding, self.context.settings.length_limit);
+        let values = self.registers().range(values);
+        // Before a record of many long values takes the memory for all of them.
+        let byte_counts = values.iter().map(|value| byte_count(value.value.as_value_ref()));
+        if byte_counts.fold(0, usize::saturating_add) > length_limit {
+            return Err(VmError::TooLong);
+        }
+        let record = match affinities {
+            None => with_values(values, |values| encode_record(values, format)),
+            Some(affinities) => {
+                let stored: Vec<_> = values
+                    .iter()
+                    .zip(affinities)
+                    .map(|(value, affinity)| stored_form(value.value.as_value_ref(), *affinity, encoding))
+                    .collect();
+                let lent: Vec<ValueRef<'_>> = stored.iter().map(lent).collect();
+                encode_record(&lent, format)
+            }
+        };
+        if record.len() > length_limit {
+            return Err(VmError::TooLong);
+        }
+        self.registers().set(into, Value::Blob(record));
+        Ok(())
+    }
+
+    /// The oldest format among the databases the program writes, which each of them can read. `minWriteFileFormat` of
+    /// `Vdbe`.
+    fn record_format(&mut self) -> Result<SchemaFormat, VmError> {
+        if let Some(format) = self.record_format {
+            return Ok(format);
+        }
+        let mut format = newest_format();
+        for used in self.context.program.databases.iter().filter(|used| used.is_writing()) {
+            if let Some(header) = self.session.database(used.database)?.trees().header()? {
+                format = format.min(header.fields.caller.schema_format);
+            }
+        }
+        self.record_format = Some(format);
+        Ok(format)
+    }
+}
+
+/// The root of an ephemeral tree, which its first cursor makes.
+fn ephemeral_root(
+    root: &mut Option<PageNumber>,
+    ephemeral: &mut EphemeralTrees,
+    kind: TreeKind,
+) -> Result<PageNumber, VmError> {
+    match *root {
+        Some(root) => Ok(root),
+        None => Ok(*root.insert(ephemeral.take(kind)?)),
+    }
+}
+
+fn lent<'v>(value: &'v Value<Cow<'_, [u8]>>) -> ValueRef<'v> {
+    match value {
+        Value::Null => ValueRef::Null,
+        Value::Integer(integer) => ValueRef::Integer(*integer),
+        Value::Real(real) => ValueRef::Real(*real),
+        Value::Text(text) => ValueRef::Text(text),
+        Value::Blob(blob) => ValueRef::Blob(blob),
+    }
+}
+
+/// The bytes of a record in a register. A value that is neither a text nor a blob is none.
+pub(super) fn record_in(registers: &Registers, register: Register) -> Result<&[u8], VmError> {
+    match &registers.get(register).value {
+        Value::Text(bytes) | Value::Blob(bytes) => Ok(bytes),
+        Value::Null | Value::Integer(_) | Value::Real(_) => {
+            Err(VmError::DamagedRecord(RecordError::HeaderLength))
+        }
+    }
+}
