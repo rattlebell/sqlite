@@ -60,7 +60,9 @@ Inside this repository every package reaches the build by path, so neither hold 
 | `tests`                           | `sqlite_tests`, the one private test program of every package                             |
 | `tests/src/<name>.rt`             | the checks of one package against known answers                                           |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
+| `scripts/check-against-sqlite.sh` | the check against the `sqlite3` of SQLite, the same on a machine and in CI                |
 | `scripts/check-verified-build.sh` | the verified build of every package and the test program, the same on a machine and in CI |
+| `scripts/interop`                 | the cases of `scripts/check-against-sqlite.sh` and what runs them, with its tests         |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `scripts/rules`                   | the rules of CONTRIBUTING.md that `scripts/check.sh` holds, with their tests              |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI               |
@@ -84,7 +86,17 @@ pnpm run check
 `pnpm run check` is `scripts/check.sh`, whose header says what it holds. bell runs no `#[test]` functions, so the tests
 are a program: the first failed assertion ends it.
 
-The verified build is a second check:
+A second check holds the packages against the real `sqlite3`: each program reads what the other wrote, recovers from its
+crash, and respects its locks.
+
+```sh
+scripts/check-against-sqlite.sh
+```
+
+It runs on x86-64 Linux alone, and fetches `sqlite3` from sqlite.org on its first run; the header of the script says how
+to name one that is there already. On another machine, the run of CI on your pull request gives the verdict.
+
+The verified build is a third check:
 
 ```sh
 scripts/check-verified-build.sh
