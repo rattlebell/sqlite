@@ -1,0 +1,96 @@
+#![dialect(Rust)]
+
+use rattlebell__sqlite_format::{Cell, CellPayload, NewCell, PageNumber};
+use rattlebell__sqlite_pager::Pager;
+
+use crate::allocation::free_page;
+use crate::balance::{balance, levels_of};
+use crate::error::BtreeError;
+use crate::overflow::{chain_pages, write_chain};
+use crate::page_cells::{put_cell, take_cell, CellBytes};
+use crate::seek::{Landing, TreePath};
+use crate::tree_page::{geometry_of, TreePage};
+
+/// An entry to put into a tree.
+#[derive(Clone, Copy)]
+pub(crate) enum NewEntry<'a> {
+    /// A row of a table.
+    Row {
+        /// Its rowid.
+        rowid: i64,
+        /// Its payload.
+        payload: &'a [u8],
+    },
+    /// The record of a key of an index.
+    Key(&'a [u8]),
+}
+
+/// Puts `entry` where the search for it ended, in place of the entry with its key if there is one, as
+/// `sqlite3BtreeInsert` of `btree.c`. It answers the path to the entry, or `None` where the tree was balanced.
+pub(crate) fn insert_entry(
+    pager: &mut Pager,
+    landing: Landing,
+    entry: NewEntry<'_>,
+) -> Result<Option<TreePath>, BtreeError> {
+    let (path, replaced) = match landing {
+        Landing::Entry(path) => {
+            let page = TreePage::read(pager, path.here.page, path.tree)?;
+            let cell = page.cell(path.here.index)?;
+            free_overflow(pager, &page, cell.payload())?;
+            take_cell(pager, path.here.page, path.tree, path.here.index)?;
+            (path, Some(cell))
+        }
+        Landing::Gap(path) => (path, None),
+    };
+    // Only a key can stand on an interior page, and the new one keeps the page below the old.
+    let left_child = replaced.as_ref().and_then(Cell::left_child);
+    let cell = build_cell(pager, path.here.page, left_child, entry)?;
+    let overfull = put_cell(pager, path.here.page, path.tree, path.here.index, cell)?;
+    if overfull.is_none() && replaced.is_none() {
+        return Ok(Some(path));
+    }
+    let mut levels = levels_of(&path);
+    let depth = path.above.len();
+    levels[depth].overfull = overfull;
+    // A shorter entry in place of a longer one may leave its page too empty.
+    let has_moved = balance(pager, path.tree, levels, depth)?;
+    Ok(if has_moved { None } else { Some(path) })
+}
+
+/// Frees the overflow chain of `payload`, if it has one, as `clearCellOverflow` of `btree.c`. A chain that breaks the
+/// format is an `Err` before any of it is free.
+pub(crate) fn free_overflow(
+    pager: &mut Pager,
+    page: &TreePage,
+    payload: Option<&CellPayload>,
+) -> Result<(), BtreeError> {
+    let Some(payload) = payload else {
+        return Ok(());
+    };
+    for overflow_page in chain_pages(pager, page, payload)? {
+        free_page(pager, overflow_page)?;
+    }
+    Ok(())
+}
+
+/// The cell of `entry` for the page `number`, with what does not fit into it written to an overflow chain, as
+/// `fillInCell` of `btree.c`.
+fn build_cell(
+    pager: &mut Pager,
+    number: PageNumber,
+    left_child: Option<PageNumber>,
+    entry: NewEntry<'_>,
+) -> Result<CellBytes, BtreeError> {
+    let geometry = geometry_of(pager)?;
+    let cell = match entry {
+        NewEntry::Row { rowid, payload } => NewCell::row(rowid, payload, &geometry),
+        NewEntry::Key(record) => NewCell::key(left_child, record, &geometry),
+    };
+    match cell {
+        NewCell::Whole(bytes) => Ok(bytes.into()),
+        NewCell::Spilling(cell) => {
+            let first = write_chain(pager, number, cell.spilled())?;
+            Ok(cell.into_bytes(first).into())
+        }
+    }
+}
