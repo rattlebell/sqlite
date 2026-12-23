@@ -54,7 +54,8 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 
    The test program is a crate of its own, so a package whose decisions it tests writes `#[doc(hidden)]` and
    `pub mod core;` in its root. That module is no part of the API: the README of the package does not list it, and a
-   version may change it at will.
+   version may change it at will. So no other package names it, nor gives a sibling another name, below which a search
+   would miss it; `scripts/check.sh` holds that too.
 
 Every public item has a doc comment. A package that depends on a sibling takes it by path and by version, such as
 `{ "path": "../sqlite_format", "version": "^0.1.0" }`, since a publish needs the version.
