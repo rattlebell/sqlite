@@ -9,8 +9,8 @@ use crate::core::database::DatabaseId;
 use crate::core::failure::{ConflictClause, ConstraintKind, FailureKind};
 use crate::core::savepoint_names::SavepointNames;
 use crate::core::transaction::{
-    decide_commit, end_statement, is_rolled_back_after, may_write, CommitAnswer, CommitDecision, CommitRequest,
-    DeferredViolations, Ending, Refusal, TransactionFate,
+    decide_commit, end_statement, may_write, stays_open_after_failed_commit, CommitDecision, CommitRequest,
+    DeferredViolations, Ending, Refusal, StatementAccess, TransactionFate,
 };
 use crate::error::{StatementFailure, VmError};
 use crate::function::Counters;
@@ -33,8 +33,8 @@ enum Health {
 struct RunningStatement {
     statement: StatementId,
     databases: Vec<DatabaseUse>,
-    /// Whether every database it writes has a savepoint, above those of SQL, from before its first change.
-    has_savepoint: bool,
+    /// Its savepoint stands above those of SQL, in every database that writes.
+    access: StatementAccess,
     immediate_violations: i64,
     /// Those of the transaction when it began, which come back when it is undone.
     violations_before: DeferredViolations,
@@ -42,7 +42,14 @@ struct RunningStatement {
 
 impl RunningStatement {
     fn is_writing(&self) -> bool {
-        self.databases.iter().any(DatabaseUse::is_writing)
+        self.access != StatementAccess::Reads
+    }
+
+    /// Takes note that its savepoint is gone, if it had one.
+    fn lose_savepoint(&mut self) {
+        if self.access == StatementAccess::WritesUnderSavepoint {
+            self.access = StatementAccess::Writes;
+        }
     }
 
     fn uses(&self, database: DatabaseId) -> bool {
@@ -123,33 +130,41 @@ impl Session {
     pub(crate) fn begin(&mut self, statement: StatementId, program: &Program) -> Settled {
         let mut databases = program.databases.clone();
         databases.sort_by_key(|used| used.database.number());
-        let has_savepoint = program.is_writing() && !(self.is_autocommit && self.running.is_empty());
+        let access = if !program.is_writing() {
+            StatementAccess::Reads
+        } else if self.is_autocommit && self.running.is_empty() {
+            StatementAccess::Writes
+        } else {
+            StatementAccess::WritesUnderSavepoint
+        };
 
         let mut raised = Vec::new();
-        let begun = self
-            .begin_databases(&databases, program.encoding, &mut raised)
-            .and_then(|()| if has_savepoint { self.open_savepoints() } else { Ok(()) });
+        let begun = self.begin_databases(&databases, program.encoding, &mut raised).and_then(|()| match access {
+            StatementAccess::Reads | StatementAccess::Writes => Ok(()),
+            StatementAccess::WritesUnderSavepoint => self.open_savepoints(),
+        });
         let mut aborted = Vec::new();
         if let Err(error) = begun {
-            if error.kind() == FailureKind::FileSystem || self.is_rollback_due() {
+            let failure = StatementFailure::from(error);
+            if failure.kind() == FailureKind::FileSystem || self.is_rollback_due() {
                 // The failure that led here counts, not one of the rollback, which the next begin finishes.
                 let _ = self.roll_back(statement, &mut aborted);
                 self.end_unused();
             } else {
                 self.lower(&raised);
-                if !self.is_autocommit && error.kind() == FailureKind::Damage {
+                if !self.is_autocommit && failure.kind() == FailureKind::Damage {
                     self.health = Health::Damaged;
                 }
             }
             if program.counts_changes {
                 self.publish_changes(0);
             }
-            return Settled { failure: Some(error.into()), aborted };
+            return Settled { failure: Some(failure), aborted };
         }
         self.running.push(RunningStatement {
             statement,
             databases,
-            has_savepoint,
+            access,
             immediate_violations: 0,
             violations_before: self.violations,
         });
@@ -178,9 +193,9 @@ impl Session {
     /// `OP_ResultRow`.
     pub(crate) fn release_savepoint(&mut self, statement: StatementId) -> Result<(), VmError> {
         let Some(index) = self.position_of(statement) else { return Ok(()) };
-        if self.running[index].has_savepoint {
+        if self.running[index].access == StatementAccess::WritesUnderSavepoint {
             self.release_savepoints(self.savepoints.count())?;
-            self.running[index].has_savepoint = false;
+            self.running[index].lose_savepoint();
         }
         Ok(())
     }
@@ -197,9 +212,8 @@ impl Session {
         let Some(index) = self.position_of(statement) else { return Settled { failure, aborted } };
         let ended = self.running.remove(index);
         let outcome = end_statement(Ending {
-            failure: failure.as_ref().map(|failure| (failure.error.kind(), failure.clause)),
-            is_writing: ended.is_writing(),
-            has_savepoint: ended.has_savepoint,
+            failure: failure.as_ref().map(StatementFailure::kind),
+            access: ended.access,
             is_autocommit: self.is_autocommit,
             is_writer_beside: self.is_writer_running(),
             immediate_violations: ended.immediate_violations,
@@ -209,8 +223,9 @@ impl Session {
         let mut failure = outcome.refusal.map(failure_of_refusal).or(failure);
         let mut fate = outcome.transaction;
 
-        if ended.has_savepoint && fate != TransactionFate::RollsBack {
-            if let Err(error) = self.close_statement(&ended, outcome.is_statement_undone) {
+        if let TransactionFate::GoesOn { is_statement_undone } | TransactionFate::Commits { is_statement_undone } = fate
+        {
+            if let Err(error) = self.close_statement(&ended, is_statement_undone) {
                 if failure.as_ref().map_or(true, |failure| matches!(failure.error, VmError::Constraint(_))) {
                     failure = Some(error.into());
                 }
@@ -219,12 +234,12 @@ impl Session {
         }
 
         match fate {
-            TransactionFate::GoesOn => {
-                if failure.as_ref().is_some_and(|failure| failure.error.kind() == FailureKind::Damage) {
+            TransactionFate::GoesOn { .. } => {
+                if failure.as_ref().is_some_and(|failure| failure.kind() == FailureKind::Damage) {
                     self.health = Health::Damaged;
                 }
             }
-            TransactionFate::Commits => {
+            TransactionFate::Commits { .. } => {
                 if let Err(error) = self.commit_or_roll_back(statement, &mut aborted) {
                     failure = Some(error.into());
                 }
@@ -237,8 +252,9 @@ impl Session {
         self.end_unused();
 
         if let Some(changes) = changes {
+            // A failure that undoes nothing, for want of a savepoint, makes the count 0 too, as in SQLite.
             let has_failed = failure.as_ref().is_some_and(|failure| failure.clause != ConflictClause::Fail);
-            let is_kept = !has_failed && !outcome.is_statement_undone && fate != TransactionFate::RollsBack;
+            let is_kept = !has_failed && fate != TransactionFate::RollsBack;
             self.publish_changes(if is_kept { changes } else { 0 });
         }
         Settled { failure, aborted }
@@ -448,8 +464,12 @@ impl Session {
         Ok(())
     }
 
-    /// Closes the savepoint of a statement, whose changes go before if it `is_undone`. `sqlite3VdbeCloseStatement`.
+    /// Closes the savepoint of a statement, if it has one. The changes of the statement go before if it `is_undone`.
+    /// `sqlite3VdbeCloseStatement`.
     fn close_statement(&mut self, ended: &RunningStatement, is_undone: bool) -> Result<(), VmError> {
+        if ended.access != StatementAccess::WritesUnderSavepoint {
+            return Ok(());
+        }
         let place = self.savepoints.count();
         if is_undone {
             for (_, trees) in self.writing() {
@@ -477,14 +497,12 @@ impl Session {
     fn commit_or_roll_back(&mut self, own: StatementId, aborted: &mut Vec<StatementId>) -> Result<(), VmError> {
         let is_autocommit = self.is_autocommit;
         let committed = self.commit();
-        let answer = match &committed {
-            Ok(()) => CommitAnswer::Done,
-            Err(VmError::Btree(BtreeError::Pager(PagerError::Busy))) => CommitAnswer::Busy,
-            Err(_) => CommitAnswer::Failed,
-        };
-        if is_rolled_back_after(answer, is_autocommit) {
-            // The failure of the commit counts, not one of the rollback, which the next begin finishes.
-            let _ = self.roll_back(own, aborted);
+        if let Err(error) = &committed {
+            let is_busy = matches!(error, VmError::Btree(BtreeError::Pager(PagerError::Busy)));
+            if !stays_open_after_failed_commit(is_busy, is_autocommit) {
+                // The failure of the commit counts, not one of the rollback, which the next begin finishes.
+                let _ = self.roll_back(own, aborted);
+            }
         }
         committed
     }
@@ -499,9 +517,7 @@ impl Session {
             undone.push(database);
         }
         self.abort_others(own, aborted, |other| undone.iter().any(|database| other.uses(*database)));
-        for running in &mut self.running {
-            running.has_savepoint = false;
-        }
+        self.running.iter_mut().for_each(RunningStatement::lose_savepoint);
         self.forget_transaction();
         Ok(answer?)
     }
@@ -559,10 +575,11 @@ impl Session {
                 Err(failure_with(VmError::NoTransaction, "cannot commit - no transaction is active"))
             }
             CommitDecision::WritersRunning => Err(failure_with(VmError::WritersRunning, while_writing)),
-            CommitDecision::ViolatedKey => Err(failure_of_refusal(Refusal::ViolatedKey)),
-            CommitDecision::RollBack => {
-                let _ = self.roll_back(own, aborted);
-                Err(failure_of_refusal(Refusal::Damage))
+            CommitDecision::Refused(refusal) => {
+                if refusal == Refusal::Damage {
+                    let _ = self.roll_back(own, aborted);
+                }
+                Err(failure_of_refusal(refusal))
             }
         }
     }
@@ -631,9 +648,7 @@ impl Session {
             other.is_writing() || with_other_schema.iter().any(|database| other.uses(*database))
         });
         // The savepoint of a statement stood above this one.
-        for running in &mut self.running {
-            running.has_savepoint = false;
-        }
+        self.running.iter_mut().for_each(RunningStatement::lose_savepoint);
         if let Some(violations) = self.savepoints.return_to(place) {
             self.violations = violations;
         }
