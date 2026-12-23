@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
 
 ### Features
 
-- add the package rattlebell__sqlite_functions (#0)
+- add the package rattlebell__sqlite_functions (#15)
