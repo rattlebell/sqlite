@@ -2,14 +2,17 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use rattlebell__sqlite_format::PageGeometry;
-use rattlebell__sqlite_vfs::{OpenFile, OpenMode, SharedVfs};
+use rattlebell__sqlite_format::{DatabaseHeader, HeaderFields, NewDatabase, PageGeometry, PageNumber};
+use rattlebell__sqlite_vfs::SharedVfs;
 
-use crate::core::page_cache::PageCache;
+use crate::core::busy_delay::BusyDelay;
+use crate::core::database_state::is_writable;
+use crate::core::page_cache::PageImage;
+use crate::database_file::DatabaseFile;
 use crate::error::PagerError;
-use crate::file_lock::FileLock;
 use crate::options::{PagerOptions, PagerSettings};
-use crate::transaction::WriteTransaction;
+use crate::page_store::PageStore;
+use crate::write_transaction::WriteTransaction;
 
 /// Which lock a write transaction takes at its begin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -31,28 +34,12 @@ pub enum TransactionState {
     Write,
 }
 
-/// What a pager does, as the states of `pager.c` have it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PagerState {
-    /// No transaction, and no lock.
-    Open,
-    Reader,
-    /// Writes, and has changed nothing yet.
-    WriterLocked,
-    /// Writes, and has changed pages in memory alone.
-    WriterCacheModified,
-    /// Writes, and may have changed the file.
-    WriterFileModified,
-    /// The file system failed in a transaction that writes, so only a rollback goes on.
-    Error {
-        cause: PagerError,
-        is_file_modified: bool,
-    },
+/// The transaction that is open, with what it needs.
+enum Transaction {
+    None,
+    Read,
+    Write(WriteTransaction),
 }
-
-/// The bytes of the database header that tell one version of the file from the next, from its page size to its
-/// freelist. SQLite compares those from 24 on (`dbFileVers`).
-pub(crate) const VERSION_BYTES: std::ops::Range<usize> = 16..40;
 
 /// A database file as numbered pages, read and changed in transactions. It holds an open file, so it has no comparison.
 /// Dropping it rolls back a transaction that is open.
@@ -60,120 +47,261 @@ pub(crate) const VERSION_BYTES: std::ops::Range<usize> = 16..40;
 /// The first 100 bytes of page 1, the database header, belong to the pager: a caller changes them through
 /// `create_database` and `update_header` alone.
 pub struct Pager {
-    pub(crate) vfs: SharedVfs,
-    pub(crate) path: String,
-    pub(crate) journal_path: String,
-    pub(crate) wal_path: String,
-    pub(crate) file: OpenFile,
-    pub(crate) access: OpenMode,
-    pub(crate) settings: PagerSettings,
-    pub(crate) lock: FileLock,
-    pub(crate) state: PagerState,
-    pub(crate) geometry: Option<PageGeometry>,
-    pub(crate) page_count: u32,
-    /// Outlives a transaction, as long as the file has the version `cached_version`.
-    pub(crate) cache: PageCache,
-    pub(crate) cached_version: Option<Vec<u8>>,
-    /// There while a transaction writes.
-    pub(crate) writer: Option<WriteTransaction>,
+    pages: PageStore,
+    transaction: Transaction,
 }
 
 impl Pager {
     /// Opens the database at `path` without a look at its content, which the first `begin_read` checks. A missing file
     /// is created only with `OpenMode::ReadWriteCreate` and is an empty database.
     pub fn open(vfs: SharedVfs, path: &str, options: PagerOptions) -> Result<Pager, PagerError> {
-        let path = vfs.full_path(path)?;
-        let file = vfs.open(&path, options.access)?;
-        Ok(Pager {
-            vfs,
-            journal_path: format!("{}-journal", path),
-            wal_path: format!("{}-wal", path),
-            path,
-            file,
-            access: options.access,
-            settings: options.settings,
-            lock: FileLock::new(),
-            state: PagerState::Open,
-            geometry: None,
-            page_count: 0,
-            cache: PageCache::default(),
-            cached_version: None,
-            writer: None,
-        })
+        let file = DatabaseFile::open(vfs, path, options.access)?;
+        Ok(Pager { pages: PageStore::new(file, options.settings), transaction: Transaction::None })
     }
 
     /// The settings in force.
     pub fn settings(&self) -> PagerSettings {
-        self.settings
+        self.pages.settings
     }
 
     /// Changes the settings. An open write transaction keeps its journal mode and its `synchronous`, and the new ones
     /// hold from the next.
     pub fn change_settings(&mut self, change: impl FnOnce(&mut PagerSettings)) {
-        change(&mut self.settings);
+        change(&mut self.pages.settings);
     }
 
     /// Which transaction is open.
     pub fn transaction(&self) -> TransactionState {
-        match self.state {
-            PagerState::Open => TransactionState::None,
-            PagerState::Reader => TransactionState::Read,
-            PagerState::WriterLocked
-            | PagerState::WriterCacheModified
-            | PagerState::WriterFileModified
-            | PagerState::Error { .. } => TransactionState::Write,
+        match self.transaction {
+            Transaction::None => TransactionState::None,
+            Transaction::Read => TransactionState::Read,
+            Transaction::Write(_) => TransactionState::Write,
         }
     }
 
     /// The size of the pages, or `None` while the database is empty or no transaction is open.
     pub fn geometry(&self) -> Option<PageGeometry> {
-        self.geometry
+        self.pages.size().map(|size| size.geometry)
     }
 
     /// The number of the last page, or 0 while the database is empty or no transaction is open.
     pub fn page_count(&self) -> u32 {
-        self.page_count
+        self.pages.page_count()
     }
 
-    /// Refuses a call without a transaction, or in one that only a rollback leads out of.
-    pub(crate) fn require_read(&self) -> Result<(), PagerError> {
-        match self.state {
-            PagerState::Open => Err(PagerError::NoTransaction),
-            PagerState::Error { cause, .. } => Err(cause),
-            PagerState::Reader
-            | PagerState::WriterLocked
-            | PagerState::WriterCacheModified
-            | PagerState::WriterFileModified => Ok(()),
+    /// Begins a transaction that reads, after the recovery from a journal a crash left. It checks the header of the
+    /// database. With a transaction open it changes nothing; after an error none is open.
+    pub fn begin_read(&mut self) -> Result<(), PagerError> {
+        match &self.transaction {
+            Transaction::None => self.begin(None),
+            Transaction::Read => Ok(()),
+            Transaction::Write(writer) => writer.require_sound(),
         }
     }
 
-    /// The transaction that writes, for a call that changes something.
-    pub(crate) fn require_write(&mut self) -> Result<&mut WriteTransaction, PagerError> {
-        self.require_read()?;
-        self.writer.as_mut().ok_or(PagerError::NoTransaction)
+    /// Begins a transaction that writes, and one that reads where none is open. With one that writes open, it changes
+    /// at most the lock. An error leaves the transaction as it was; while one that reads is open, a lock of another
+    /// writer is `PagerError::Busy` at once, since that writer may wait for this reader.
+    pub fn begin_write(&mut self, intent: WriteIntent) -> Result<(), PagerError> {
+        if self.pages.file.is_read_only() {
+            return Err(PagerError::ReadOnly);
+        }
+        let mut delay = self.new_delay();
+        match self.transaction {
+            Transaction::None => self.begin(Some(intent)),
+            Transaction::Read => {
+                let answer = self.try_begin_write(intent, &mut delay);
+                if answer.is_err() {
+                    self.pages.file.fall_to_shared()?;
+                }
+                answer
+            }
+            Transaction::Write(_) => self.write_with(|_, pages| match intent {
+                WriteIntent::Reserved => Ok(()),
+                WriteIntent::Exclusive => pages.file.wait_for_exclusive(&mut delay),
+            }),
+        }
     }
 
-    /// Lets only a rollback go on once the file system failed in a transaction that writes. What a call left half done
-    /// then does no harm. A failure noted by an inner call stays as that call noted it.
-    pub(crate) fn note_failure<T>(&mut self, answer: Result<T, PagerError>) -> Result<T, PagerError> {
-        if let (Err(cause @ PagerError::Vfs(_)), Some(_)) = (&answer, &self.writer) {
-            let is_file_modified = match self.state {
-                PagerState::Error { is_file_modified, .. } => is_file_modified,
-                PagerState::WriterFileModified => true,
-                PagerState::Open
-                | PagerState::Reader
-                | PagerState::WriterLocked
-                | PagerState::WriterCacheModified => false,
-            };
-            self.state = PagerState::Error { cause: *cause, is_file_modified };
+    /// Makes the changes of the write transaction durable and counts them in the header, and goes on with the
+    /// transaction that reads. Its savepoints close. After an error the transaction is still open; a `PagerError::Busy`
+    /// leaves it whole for another try, and after any other only a rollback goes on.
+    pub fn commit(&mut self) -> Result<(), PagerError> {
+        let mut delay = self.new_delay();
+        self.write_with(|writer, pages| writer.commit(pages, &mut delay))?;
+        self.finish_write();
+        Ok(())
+    }
+
+    /// Undoes the write transaction and closes its savepoints. The transaction that reads goes on, but for a rollback
+    /// after an error, which leaves none open. Without a write transaction it changes nothing.
+    ///
+    /// Where the rollback itself fails, none is open either. After any error but `PagerError::RollbackLost` the next
+    /// begin finishes it from the journal.
+    pub fn rollback(&mut self) -> Result<(), PagerError> {
+        let Transaction::Write(writer) = &mut self.transaction else { return Ok(()) };
+        let was_sound = writer.require_sound().is_ok();
+        let answer = writer.roll_back(&mut self.pages);
+        if was_sound && answer.is_ok() {
+            self.finish_write();
+            return Ok(());
         }
+        self.pages.drop_cache();
+        let left = self.leave();
+        answer.and(left)
+    }
+
+    /// Ends the transaction that reads and gives up every lock. A write transaction is rolled back first.
+    pub fn end_read(&mut self) -> Result<(), PagerError> {
+        let answer = self.rollback();
+        match self.transaction {
+            Transaction::None => answer,
+            Transaction::Read | Transaction::Write(_) => answer.and(self.leave()),
+        }
+    }
+
+    /// Opens a savepoint in the write transaction and gives its index, which counts from 0.
+    pub fn open_savepoint(&mut self) -> Result<usize, PagerError> {
+        self.write_with(|writer, pages| Ok(writer.open_savepoint(pages)))
+    }
+
+    /// Closes the savepoint `index` and those opened after it, and keeps the changes.
+    pub fn release_savepoint(&mut self, index: usize) -> Result<(), PagerError> {
+        self.write_with(|writer, _| writer.release_savepoint(index))
+    }
+
+    /// Undoes the changes since the savepoint `index` was opened and closes those opened after it. It stays open.
+    pub fn rollback_to_savepoint(&mut self, index: usize) -> Result<(), PagerError> {
+        self.write_with(|writer, pages| writer.roll_back_to_savepoint(pages, index))
+    }
+
+    /// The number of open savepoints.
+    pub fn savepoint_count(&self) -> usize {
+        match &self.transaction {
+            Transaction::None | Transaction::Read => 0,
+            Transaction::Write(writer) => writer.savepoint_count(),
+        }
+    }
+
+    /// Makes the first page of an empty database: its header, and zeros behind it, where the caller puts the page of
+    /// a tree. A database with pages is `PagerError::NotEmpty`.
+    pub fn create_database(&mut self, database: &NewDatabase) -> Result<(), PagerError> {
+        self.write_with(|writer, pages| writer.create_database(pages, database))
+    }
+
+    /// The bytes of `page`, with the changes of this transaction.
+    pub fn read(&mut self, page: PageNumber) -> Result<PageImage, PagerError> {
+        match self.transaction {
+            Transaction::None => Err(PagerError::NoTransaction),
+            Transaction::Read => self.pages.read(page),
+            Transaction::Write(_) => self.write_with(|writer, pages| writer.read(pages, page)),
+        }
+    }
+
+    /// The bytes of `page` to change, as `read` gives them. A rollback brings back what they were.
+    pub fn write(&mut self, page: PageNumber) -> Result<&mut [u8], PagerError> {
+        self.write_with(|writer, pages| writer.prepare_change(pages, page))?;
+        self.pages.change(page)
+    }
+
+    /// Adds a page of zeros at the end and gives its number, which passes over the page of the lock bytes. An empty
+    /// database gets its first page from `create_database`, so it is `PagerError::NoSuchPage` here.
+    pub fn append_page(&mut self) -> Result<PageNumber, PagerError> {
+        self.write_with(|writer, pages| writer.append_page(pages))
+    }
+
+    /// Makes `last_page` the last page and drops those behind it. The file shrinks at the commit.
+    pub fn truncate_image(&mut self, last_page: PageNumber) -> Result<(), PagerError> {
+        self.write_with(|writer, pages| writer.cut_behind(pages, last_page))
+    }
+
+    /// The header of the database, or `None` while it is empty. Its change counter and its page count are those of the
+    /// last commit; `page_count` counts the changes of this transaction too.
+    pub fn header(&mut self) -> Result<Option<DatabaseHeader>, PagerError> {
+        match self.read(PageNumber::FIRST) {
+            Ok(page) => DatabaseHeader::parse(&page).map(Some).map_err(PagerError::NotADatabase),
+            // Every database but an empty one has this page.
+            Err(PagerError::NoSuchPage { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Changes the fields of the header that belong to the layers above.
+    pub fn update_header(&mut self, change: impl FnOnce(&mut HeaderFields)) -> Result<(), PagerError> {
+        self.write_with(|writer, pages| writer.change_header(pages, |header| change(&mut header.fields)).map(|_| ()))
+    }
+
+    /// Runs `work` in the transaction that writes, unless only a rollback goes on in it.
+    fn write_with<T>(
+        &mut self,
+        work: impl FnOnce(&mut WriteTransaction, &mut PageStore) -> Result<T, PagerError>,
+    ) -> Result<T, PagerError> {
+        let Transaction::Write(writer) = &mut self.transaction else { return Err(PagerError::NoTransaction) };
+        writer.require_sound()?;
+        let answer = work(writer, &mut self.pages);
+        writer.note_failure(&answer);
         answer
     }
 
-    /// Drops the cache, since the file may have changed under it.
-    pub(crate) fn forget_cache(&mut self) {
-        self.cache.clear();
-        self.cached_version = None;
+    /// Begins from no transaction and no lock, and waits for the locks of others as `sqlite3BtreeBeginTrans` of
+    /// `btree.c` does: it gives up every lock before it sleeps, so that no two programs wait for each other.
+    fn begin(&mut self, intent: Option<WriteIntent>) -> Result<(), PagerError> {
+        let mut delay = self.new_delay();
+        loop {
+            let Err(error) = self.try_begin(intent, &mut delay) else { return Ok(()) };
+            // The first error counts; what stays locked is given up with the next try or with the file.
+            let _ = self.leave();
+            if error != PagerError::Busy {
+                return Err(error);
+            }
+            let Some(milliseconds) = delay.next_delay_milliseconds() else { return Err(PagerError::Busy) };
+            self.pages.file.sleep(milliseconds);
+        }
+    }
+
+    fn try_begin(&mut self, intent: Option<WriteIntent>, delay: &mut BusyDelay) -> Result<(), PagerError> {
+        if !self.pages.file.try_share()? {
+            return Err(PagerError::Busy);
+        }
+        self.pages.begin()?;
+        self.transaction = Transaction::Read;
+        match intent {
+            Some(intent) => self.try_begin_write(intent, delay),
+            None => Ok(()),
+        }
+    }
+
+    fn try_begin_write(&mut self, intent: WriteIntent, delay: &mut BusyDelay) -> Result<(), PagerError> {
+        if self.header()?.is_some_and(|header| !is_writable(&header)) {
+            return Err(PagerError::ReadOnly);
+        }
+        if !self.pages.file.try_reserve()? {
+            return Err(PagerError::Busy);
+        }
+        match intent {
+            WriteIntent::Reserved => {}
+            WriteIntent::Exclusive => self.pages.file.wait_for_exclusive(delay)?,
+        }
+        self.transaction = Transaction::Write(WriteTransaction::begin(&self.pages)?);
+        Ok(())
+    }
+
+    /// Goes on with the transaction that reads. A lock that cannot be made weaker stays until its end, which reports
+    /// that, because the changes are committed or undone by now.
+    fn finish_write(&mut self) {
+        self.transaction = Transaction::Read;
+        let _ = self.pages.file.fall_to_shared();
+    }
+
+    /// Leaves the transaction, whatever it was, and gives up every lock.
+    fn leave(&mut self) -> Result<(), PagerError> {
+        self.transaction = Transaction::None;
+        self.pages.end()?;
+        Ok(())
+    }
+
+    fn new_delay(&self) -> BusyDelay {
+        BusyDelay::new(self.pages.settings.busy_timeout_milliseconds)
     }
 }
 

@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, PageNumber, TextEncoding};
+use rattlebell__sqlite_pager::core::journal_format::JOURNAL_MAGIC;
 use rattlebell__sqlite_pager::{JournalMode, Pager, PagerError, PagerOptions, PagerSettings, Synchronous, WriteIntent};
 use rattlebell__sqlite_vfs::{
     ByteRange, LockKind, MemoryVfs, OpenFile, OpenMode, SyncMode, Vfs, VfsError, VfsErrorKind, VfsFile, VfsOperation,
@@ -17,6 +18,9 @@ pub const WAL: &str = "/database-wal";
 
 pub const JOURNAL_MODES: [JournalMode; 5] =
     [JournalMode::Delete, JournalMode::Truncate, JournalMode::Persist, JournalMode::Memory, JournalMode::Off];
+
+/// The modes whose journal is a file beside the database.
+pub const DISK_JOURNAL_MODES: [JournalMode; 3] = [JournalMode::Delete, JournalMode::Truncate, JournalMode::Persist];
 
 /// Which calls a `WatchedVfs` refuses.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,6 +38,8 @@ pub type Interlude = Box<dyn FnOnce() + Send>;
 struct Watch {
     calls: usize,
     refusal: Refusal,
+    /// The file that is there but that the user may not open.
+    denied_path: Option<String>,
     /// What another program does right before the call of each number.
     interludes: Vec<(usize, Interlude)>,
     /// What changed a file or made it durable, as `<call> <last part of the path>`.
@@ -80,7 +86,13 @@ fn note(watch: &Arc<Mutex<Watch>>, call: &str, path: &str) {
 
 impl WatchedVfs {
     pub fn new(files: MemoryVfs) -> WatchedVfs {
-        let watch = Watch { calls: 0, refusal: Refusal::Nothing, interludes: Vec::new(), log: Vec::new() };
+        let watch = Watch {
+            calls: 0,
+            refusal: Refusal::Nothing,
+            denied_path: None,
+            interludes: Vec::new(),
+            log: Vec::new(),
+        };
         WatchedVfs { files, watch: Arc::new(Mutex::new(watch)) }
     }
 
@@ -89,6 +101,11 @@ impl WatchedVfs {
         let mut watch = self.watch.lock().unwrap();
         watch.calls = 0;
         watch.refusal = refusal;
+    }
+
+    /// Refuses to open the file at `path` from now on, as one that only another user may read.
+    pub fn deny_open(&self, path: &str) {
+        self.watch.lock().unwrap().denied_path = Some(path.to_string());
     }
 
     /// Counts from 0 again and runs each of `interludes` right before the call of its number.
@@ -119,6 +136,9 @@ impl Vfs for WatchedVfs {
 
     fn open(&self, path: &str, mode: OpenMode) -> Result<OpenFile, VfsError> {
         enter(&self.watch, VfsOperation::Open)?;
+        if self.watch.lock().unwrap().denied_path.as_deref() == Some(path) {
+            return Err(VfsError { operation: VfsOperation::Open, kind: VfsErrorKind::PermissionDenied, errno: None });
+        }
         Ok(self.wrap(self.files.open(path, mode)?, path))
     }
 
@@ -259,6 +279,25 @@ pub fn try_fill(pager: &mut Pager, number: u32, byte: u8) -> Result<(), PagerErr
     Ok(())
 }
 
+/// A transaction that changed the pages 2 and 3 with a cache of one page, so that the file has the first before the
+/// commit.
+pub fn write_early(vfs: &MemoryVfs, mode: JournalMode, synchronous: Synchronous) -> Pager {
+    let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, settings(mode, synchronous, 1));
+    pager.begin_write(WriteIntent::Reserved).unwrap();
+    fill(&mut pager, 2, 20);
+    fill(&mut pager, 3, 30);
+    pager
+}
+
+/// Checks what the end of a transaction leaves of its journal in `mode`.
+pub fn check_ended_journal(vfs: &MemoryVfs, mode: JournalMode) {
+    match mode {
+        JournalMode::Delete | JournalMode::Memory | JournalMode::Off => assert!(!has_file(vfs, JOURNAL)),
+        JournalMode::Truncate => assert!(read_file(vfs, JOURNAL).is_empty()),
+        JournalMode::Persist => assert_eq!(read_file(vfs, JOURNAL)[..29], [0; 29]),
+    }
+}
+
 /// The last byte of every page, which tells the content of a page that `fill` wrote.
 pub fn marks(pager: &mut Pager) -> Vec<u8> {
     let count = pager.page_count();
@@ -281,6 +320,28 @@ pub fn crash_of_program(vfs: &MemoryVfs) -> MemoryVfs {
         }
     }
     copy
+}
+
+/// The end of a journal of 512 byte pages that names the super-journal `name`, as `writeSuperJournal` of `pager.c`
+/// writes it.
+pub fn super_journal_trailer(name: &[u8]) -> Vec<u8> {
+    let mut bytes = (0x4000_0000_u32 / 512 + 1).to_be_bytes().to_vec();
+    bytes.extend_from_slice(name);
+    bytes.extend_from_slice(&trailer_behind_name(name.len(), sum_of(name)));
+    bytes
+}
+
+/// The bytes behind the name of a super-journal at the end of a journal.
+pub fn trailer_behind_name(name_length: usize, checksum: u32) -> Vec<u8> {
+    let mut bytes = (name_length as u32).to_be_bytes().to_vec();
+    bytes.extend_from_slice(&checksum.to_be_bytes());
+    bytes.extend_from_slice(&JOURNAL_MAGIC);
+    bytes
+}
+
+/// The checksum of the name of a super-journal.
+pub fn sum_of(name: &[u8]) -> u32 {
+    name.iter().map(|byte| u32::from(*byte)).sum()
 }
 
 pub fn has_file(vfs: &MemoryVfs, path: &str) -> bool {
