@@ -1,0 +1,152 @@
+//! A crash after every single step of a chain of changes, and of the recovery from it: what the next program reads is
+//! the state before the change or after it, never one between.
+
+use std::fmt::Debug;
+
+use crate::crash_vfs::{Crash, CrashVfs};
+
+/// Changes that a program makes one after the other, each of which a crash may leave done or not done, but not half
+/// done. The step `i` brings the state `i` to the state `i + 1`, which may be equal where a step changes nothing a
+/// reader sees. The `Debug` of the chain names it in the message of a failed check.
+pub trait CrashChain: Debug {
+    /// All that a reader sees.
+    type State: PartialEq;
+
+    /// How many steps the chain has.
+    fn step_count(&self) -> usize;
+
+    /// Runs the steps `from` to `to` as a program that starts, and gives how many were acknowledged before `vfs`
+    /// stopped. It panics at an error that does not come from the stop.
+    fn run(&self, vfs: &CrashVfs, from: usize, to: usize) -> usize;
+
+    /// What the next program reads, after the recovery it may need, or `None` where it cannot. Where `vfs` has stopped
+    /// it panics at an error that does not come from the stop.
+    fn read(&self, vfs: &CrashVfs) -> Option<Self::State>;
+
+    /// Whether an acknowledged step outlives a power loss at once.
+    fn is_durable_at_once(&self) -> bool;
+}
+
+/// Acknowledged steps that a crash took back, as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Forgotten {
+    /// The step of the device the crash came at.
+    pub stop: usize,
+    pub seed: u64,
+    /// How many of the newest acknowledged steps of the chain are gone.
+    pub count: usize,
+}
+
+/// What the crashes of a sweep left that is neither the state before nor the state after.
+#[derive(Debug, Default)]
+pub struct Findings {
+    /// The steps of the device in a run that nothing stops.
+    pub steps: usize,
+    /// No state that the chain had until the crash, each as step of the device and seed.
+    pub broken: Vec<(usize, u64)>,
+    pub forgotten: Vec<Forgotten>,
+}
+
+/// The states of the chain, from the empty file system on.
+pub fn states_of<C: CrashChain>(chain: &C) -> Vec<C::State> {
+    (0..=chain.step_count())
+        .map(|count| {
+            let vfs = CrashVfs::new(1);
+            assert_eq!(chain.run(&vfs, 0, count), count, "{:?}", chain);
+            let Some(state) = chain.read(&vfs) else {
+                panic!("{:?}", (chain, count));
+            };
+            state
+        })
+        .collect()
+}
+
+/// The index of the state `left` is, after `acknowledged` steps and a crash in the next one. Of equal states it is the
+/// oldest that forgets no step, so that the step the crash came in counts as not done, else the newest.
+fn find_state<S: PartialEq>(states: &[S], acknowledged: usize, left: &S) -> Option<usize> {
+    let last = (acknowledged + 1).min(states.len() - 1);
+    (acknowledged..=last).chain((0..acknowledged).rev()).find(|index| states[*index] == *left)
+}
+
+/// Stops the chain at every step of the device, and behind the last one, and looks at what `seeds` crashes leave there.
+pub fn sweep<C: CrashChain>(chain: &C, states: &[C::State], crash: Crash, seeds: u64) -> Findings {
+    let mut findings = Findings::default();
+    let mut stop = 0;
+    loop {
+        stop += 1;
+        let vfs = CrashVfs::new(1);
+        vfs.stop_at(stop);
+        let acknowledged = chain.run(&vfs, 0, chain.step_count());
+        for seed in 0..seeds {
+            let left = chain.read(&vfs.after_crash(crash, stop as u64 * 100 + seed));
+            match left.and_then(|left| find_state(states, acknowledged, &left)) {
+                Some(index) if index >= acknowledged => {}
+                Some(index) => findings.forgotten.push(Forgotten { stop, seed, count: acknowledged - index }),
+                None => findings.broken.push((stop, seed)),
+            }
+        }
+        if !vfs.has_stopped() {
+            findings.steps = vfs.steps();
+            return findings;
+        }
+    }
+}
+
+/// Crashes at every step of the device, and from there stops the recovery and the step of the chain after it at every
+/// step too: the next recovery gives what the one without a stop gives, or the state after that step. Answers how many
+/// stops came before a recovery was done.
+pub fn sweep_recoveries<C: CrashChain>(chain: &C, states: &[C::State], crash: Crash) -> usize {
+    let mut stops_in_recovery = 0;
+    let mut stop = 0;
+    loop {
+        stop += 1;
+        let vfs = CrashVfs::new(1);
+        vfs.stop_at(stop);
+        let acknowledged = chain.run(&vfs, 0, chain.step_count());
+        if !vfs.has_stopped() {
+            return stops_in_recovery;
+        }
+        let crashed = vfs.after_crash(crash, stop as u64);
+        let recovered = chain.read(&crashed.after_crash(Crash::Program, 0));
+        let Some(before) = recovered.and_then(|state| find_state(states, acknowledged, &state)) else {
+            panic!("{:?}", (chain, crash, stop));
+        };
+        stops_in_recovery += stop_recovery(chain, crash, &crashed, states, before, stop);
+    }
+}
+
+/// Stops the recovery of `crashed`, which gives the state `before`, and the step of the chain after it. Answers how
+/// many stops came before the recovery was done.
+fn stop_recovery<C: CrashChain>(
+    chain: &C,
+    crash: Crash,
+    crashed: &CrashVfs,
+    states: &[C::State],
+    before: usize,
+    first_stop: usize,
+) -> usize {
+    let after = chain.step_count().min(before + 1);
+    let is_durable = crash == Crash::Program || chain.is_durable_at_once();
+    let mut stops_in_recovery = 0;
+    let mut stop = 0;
+    loop {
+        stop += 1;
+        let vfs = crashed.after_crash(Crash::Program, 0);
+        vfs.stop_at(stop);
+        match chain.read(&vfs) {
+            Some(state) => assert!(state == states[before], "{:?}", (chain, first_stop, stop)),
+            None => {
+                assert!(vfs.has_stopped(), "{:?}", (chain, first_stop, stop));
+                stops_in_recovery += 1;
+            }
+        }
+        let acknowledged = if vfs.has_stopped() { 0 } else { chain.run(&vfs, before, after) };
+        let left = chain.read(&vfs.after_crash(crash, (first_stop * 1000 + stop) as u64));
+        let first = if is_durable { before + acknowledged } else { before };
+        let is_whole = left.is_some_and(|left| states[first..=after].contains(&left));
+        assert!(is_whole, "{:?}", (chain, crash, first_stop, stop));
+        if !vfs.has_stopped() {
+            return stops_in_recovery;
+        }
+    }
+}

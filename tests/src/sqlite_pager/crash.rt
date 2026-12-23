@@ -9,6 +9,7 @@ use rattlebell__sqlite_pager::{
 };
 use rattlebell__sqlite_vfs::{OpenMode, SyncMode, Vfs};
 
+use crate::crash_sweep::{states_of, sweep, sweep_recoveries, CrashChain};
 use crate::crash_vfs::{Crash, CrashVfs};
 use crate::files::{plant_file, read_file};
 use crate::pages::page;
@@ -18,10 +19,7 @@ use super::support::{new_database, open_with, settings, DATABASE, DISK_JOURNAL_M
 /// Pages the cache holds, so few that every transaction writes into the file long before its commit.
 const SMALL_CACHE: usize = 3;
 
-/// Every page of a database.
-type State = Vec<PageImage>;
-
-/// The transactions of the chain; the transaction `i` brings the state `i` to the state `i + 1`.
+/// The transactions of the chain, which a commit that answers `Ok` acknowledges.
 const CHAIN: [fn(&mut Pager, u32) -> Result<(), PagerError>; 3] = [create, grow, cut];
 
 /// How the pager of a sweep works.
@@ -29,16 +27,6 @@ const CHAIN: [fn(&mut Pager, u32) -> Result<(), PagerError>; 3] = [create, grow,
 struct Setup {
     settings: PagerSettings,
     page_size: u32,
-}
-
-/// What the crashes of a sweep left that is neither the state before nor the state after, each as step and seed.
-#[derive(Default)]
-struct Findings {
-    steps: usize,
-    /// No state of the chain that the crash may leave.
-    broken: Vec<(usize, u64)>,
-    /// A transaction whose commit had answered `Ok` is gone, as a whole.
-    forgotten: Vec<(usize, u64)>,
 }
 
 pub fn run() {
@@ -134,55 +122,66 @@ fn open_database(vfs: &CrashVfs, setup: Setup) -> Result<Pager, PagerError> {
     Pager::open(Arc::new(vfs.clone()), DATABASE, options)
 }
 
-/// Runs the transactions `from` to `to` of the chain and gives how many a commit answered `Ok` for before the stop.
-fn run_chain(vfs: &CrashVfs, setup: Setup, from: usize, to: usize) -> usize {
-    let mut pager = match open_database(vfs, setup) {
-        Ok(pager) => pager,
-        Err(error) => return stopped(vfs, error, 0),
-    };
-    for i in from..to {
-        if let Err(error) = CHAIN[i](&mut pager, setup.page_size) {
-            return stopped(vfs, error, i - from);
-        }
-    }
-    to - from
-}
-
 /// Holds that `error` comes from the stop alone, and gives `count` on.
 fn stopped(vfs: &CrashVfs, error: PagerError, count: usize) -> usize {
     assert!(vfs.has_stopped() && matches!(error, PagerError::Vfs(_)), "{}", error);
     count
 }
 
-/// Opens the database as the next program does, with the recovery it may need, and reads all of it.
-fn read_state(vfs: &CrashVfs, setup: Setup) -> Result<State, PagerError> {
+fn read_pages(vfs: &CrashVfs, setup: Setup) -> Result<Vec<PageImage>, PagerError> {
     let mut pager = open_database(vfs, setup)?;
     pager.begin_read()?;
     (1..=pager.page_count()).map(|number| pager.read(page(number))).collect()
 }
 
-/// The states of the chain, from the empty database on.
-fn states_of(setup: Setup) -> Vec<State> {
-    let states: Vec<State> = (0..=CHAIN.len())
-        .map(|count| {
-            let vfs = CrashVfs::new(1);
-            assert_eq!(run_chain(&vfs, setup, 0, count), count);
-            read_state(&vfs, setup).unwrap()
-        })
-        .collect();
-    assert_eq!(states.iter().map(|state| state.len()).collect::<Vec<usize>>(), vec![0, 9, 12, 6]);
-    states
+impl CrashChain for Setup {
+    /// Every page of a database.
+    type State = Vec<PageImage>;
+
+    fn step_count(&self) -> usize {
+        CHAIN.len()
+    }
+
+    fn run(&self, vfs: &CrashVfs, from: usize, to: usize) -> usize {
+        let mut pager = match open_database(vfs, *self) {
+            Ok(pager) => pager,
+            Err(error) => return stopped(vfs, error, 0),
+        };
+        for i in from..to {
+            if let Err(error) = CHAIN[i](&mut pager, self.page_size) {
+                return stopped(vfs, error, i - from);
+            }
+        }
+        to - from
+    }
+
+    fn read(&self, vfs: &CrashVfs) -> Option<Vec<PageImage>> {
+        match read_pages(vfs, *self) {
+            Ok(pages) => Some(pages),
+            Err(error) => {
+                assert!(!vfs.has_stopped() || matches!(error, PagerError::Vfs(_)), "{}", error);
+                None
+            }
+        }
+    }
+
+    /// It does where the end of the journal is synced (https://sqlite.org/pragma.html#pragma_synchronous).
+    fn is_durable_at_once(&self) -> bool {
+        let synchronous = self.settings.synchronous;
+        match self.settings.journal_mode {
+            JournalMode::Delete => synchronous == Synchronous::Extra,
+            JournalMode::Truncate => synchronous >= Synchronous::Full,
+            JournalMode::Persist => synchronous >= Synchronous::Normal,
+            JournalMode::Memory | JournalMode::Off => false,
+        }
+    }
 }
 
-/// Whether a commit that answered `Ok` outlives a power loss at once, because the end of the journal is synced
-/// (https://sqlite.org/pragma.html#pragma_synchronous).
-fn is_durable_at_once(settings: PagerSettings) -> bool {
-    match settings.journal_mode {
-        JournalMode::Delete => settings.synchronous == Synchronous::Extra,
-        JournalMode::Truncate => settings.synchronous >= Synchronous::Full,
-        JournalMode::Persist => settings.synchronous >= Synchronous::Normal,
-        JournalMode::Memory | JournalMode::Off => false,
-    }
+/// The states of the chain, which have to be told apart by their size alone.
+fn distinct_states_of(setup: Setup) -> Vec<Vec<PageImage>> {
+    let states = states_of(&setup);
+    assert_eq!(states.iter().map(|state| state.len()).collect::<Vec<usize>>(), vec![0, 9, 12, 6]);
+    states
 }
 
 /// The worst crash that `synchronous` promises to survive.
@@ -196,110 +195,26 @@ fn worst_crash(synchronous: Synchronous) -> Crash {
 }
 
 fn check_file_mode(setup: Setup) {
-    let states = states_of(setup);
-    let program = sweep(setup, &states, Crash::Program, 1);
+    let states = distinct_states_of(setup);
+    let program = sweep(&setup, &states, Crash::Program, 1);
     assert!(program.steps > 70, "{:?}", (setup, program.steps));
     assert_eq!((program.broken, program.forgotten), (vec![], vec![]), "{:?}", setup);
 
     let crash = worst_crash(setup.settings.synchronous);
     if crash != Crash::PowerLoss {
         // The device of the test does break what rests on a sync nobody asked for.
-        assert!(!sweep(setup, &states, Crash::PowerLoss, 20).broken.is_empty(), "{:?}", setup);
+        assert!(!sweep(&setup, &states, Crash::PowerLoss, 20).broken.is_empty(), "{:?}", setup);
     }
     if crash != Crash::Program {
-        let findings = sweep(setup, &states, crash, 20);
+        let findings = sweep(&setup, &states, crash, 20);
         assert_eq!(findings.broken, vec![], "{:?}", setup);
-        // Where the end of the journal is not synced, the last transaction may go, but as a whole.
+        // Where the end of the journal is not synced, the last transaction may go, but as a whole and it alone.
         let context = (setup, &findings.forgotten);
-        assert_eq!(findings.forgotten.is_empty(), is_durable_at_once(setup.settings), "{:?}", context);
+        assert_eq!(findings.forgotten.is_empty(), setup.is_durable_at_once(), "{:?}", context);
+        assert!(findings.forgotten.iter().all(|forgotten| forgotten.count == 1), "{:?}", context);
     }
-    check_recoveries(setup, &states, crash);
-}
-
-/// Stops the chain at every step, and behind the last one, and looks at what `seeds` crashes leave there.
-fn sweep(setup: Setup, states: &[State], crash: Crash, seeds: u64) -> Findings {
-    let mut findings = Findings::default();
-    let mut step = 0;
-    loop {
-        step += 1;
-        let vfs = CrashVfs::new(1);
-        vfs.stop_at(step);
-        let committed = run_chain(&vfs, setup, 0, CHAIN.len());
-        for seed in 0..seeds {
-            let left = read_state(&vfs.after_crash(crash, step as u64 * 100 + seed), setup);
-            let last = if vfs.has_stopped() { committed + 1 } else { committed };
-            if left.as_ref().is_ok_and(|left| states[committed..=last].contains(left)) {
-                continue;
-            }
-            if committed > 0 && left.as_ref() == Ok(&states[committed - 1]) {
-                findings.forgotten.push((step, seed));
-            } else {
-                findings.broken.push((step, seed));
-            }
-        }
-        if !vfs.has_stopped() {
-            findings.steps = vfs.steps();
-            return findings;
-        }
-    }
-}
-
-/// Crashes at every step of the chain, and from there stops the recovery and the transaction after it at every step
-/// too: the next recovery gives what the one without a stop gives, or the state after that transaction.
-fn check_recoveries(setup: Setup, states: &[State], crash: Crash) {
-    let mut stops_in_recovery = 0;
-    let mut step = 0;
-    loop {
-        step += 1;
-        let vfs = CrashVfs::new(1);
-        vfs.stop_at(step);
-        run_chain(&vfs, setup, 0, CHAIN.len());
-        if !vfs.has_stopped() {
-            break;
-        }
-        let crashed = vfs.after_crash(crash, step as u64);
-        let recovered = read_state(&crashed.after_crash(Crash::Program, 0), setup);
-        let Some(before) = states.iter().position(|state| recovered.as_ref() == Ok(state)) else {
-            panic!("{:?}", (setup, crash, step));
-        };
-        stops_in_recovery += stop_recovery(setup, crash, &crashed, states, before, step);
-    }
+    let stops_in_recovery = sweep_recoveries(&setup, &states, crash);
     assert!(stops_in_recovery > 400, "{:?}", (setup, stops_in_recovery));
-}
-
-/// Answers how many stops came before the recovery was done.
-fn stop_recovery(
-    setup: Setup,
-    crash: Crash,
-    crashed: &CrashVfs,
-    states: &[State],
-    before: usize,
-    step: usize,
-) -> usize {
-    let after = CHAIN.len().min(before + 1);
-    let mut stops_in_recovery = 0;
-    let mut stop = 0;
-    loop {
-        stop += 1;
-        let vfs = crashed.after_crash(Crash::Program, 0);
-        vfs.stop_at(stop);
-        match read_state(&vfs, setup) {
-            Ok(state) => assert!(state == states[before], "{:?}", (setup, step, stop)),
-            Err(error) => {
-                stopped(&vfs, error, 0);
-                stops_in_recovery += 1;
-            }
-        }
-        let committed = if vfs.has_stopped() { 0 } else { run_chain(&vfs, setup, before, after) };
-        let left = read_state(&vfs.after_crash(crash, (step * 1000 + stop) as u64), setup);
-        let is_durable = crash == Crash::Program || is_durable_at_once(setup.settings);
-        let first = if is_durable { before + committed } else { before };
-        let is_whole = left.is_ok_and(|left| states[first..=after].contains(&left));
-        assert!(is_whole, "{:?}", (setup, crash, step, stop));
-        if !vfs.has_stopped() {
-            return stops_in_recovery;
-        }
-    }
 }
 
 /// The program stops, but the system goes on with writes that nobody synced, and the power goes while the next program
@@ -308,16 +223,16 @@ fn check_power_loss_after_stop(mode: JournalMode) {
     let writer = Setup { settings: settings(mode, Synchronous::Off, SMALL_CACHE), page_size: 1024 };
     let reader = Setup { settings: settings(mode, Synchronous::Full, SMALL_CACHE), page_size: 1024 };
     let before = CHAIN.len() - 1;
-    let state = &states_of(writer)[before];
+    let state = &distinct_states_of(writer)[before];
     let start = CrashVfs::new(1);
-    run_chain(&start, writer, 0, before);
+    writer.run(&start, 0, before);
     let mut stops_in_recovery = 0;
     for step in 1.. {
         // The first step of a recovery is the sync of the journal, so the power goes at the second or later.
         for stop in 2.. {
             let vfs = start.after_crash(Crash::Program, 0);
             vfs.stop_at(step);
-            run_chain(&vfs, writer, before, CHAIN.len());
+            writer.run(&vfs, before, CHAIN.len());
             if !vfs.has_stopped() {
                 assert!(stops_in_recovery > 40, "{:?}", (mode, stops_in_recovery));
                 return;
@@ -326,12 +241,12 @@ fn check_power_loss_after_stop(mode: JournalMode) {
             vfs.stop_at(usize::MAX);
             vfs.sync_directory(DATABASE).unwrap();
             vfs.stop_at(stop);
-            let answer = read_state(&vfs, reader);
+            let answer = reader.read(&vfs);
             for seed in 0..10 {
-                let left = read_state(&vfs.after_crash(Crash::PowerLoss, seed), reader);
-                assert!(left.as_ref() == Ok(state), "{:?}", (mode, step, stop, seed));
+                let left = reader.read(&vfs.after_crash(Crash::PowerLoss, seed));
+                assert!(left.as_ref() == Some(state), "{:?}", (mode, step, stop, seed));
             }
-            if answer.is_ok() {
+            if answer.is_some() {
                 break;
             }
             stops_in_recovery += 1;
@@ -343,9 +258,9 @@ fn check_power_loss_after_stop(mode: JournalMode) {
 /// commit writes the file has not changed, and a commit that answered `Ok` stays.
 fn check_mode_without_file(mode: JournalMode, synchronous: Synchronous) {
     let setup = Setup { settings: settings(mode, synchronous, 500), page_size: 1024 };
-    let states = states_of(setup);
+    let states = distinct_states_of(setup);
     let start = CrashVfs::new(1);
-    run_chain(&start, setup, 0, 1);
+    setup.run(&start, 0, 1);
     let start = start.after_crash(Crash::Program, 0);
 
     let vfs = start.after_crash(Crash::Program, 0);
@@ -360,20 +275,20 @@ fn check_mode_without_file(mode: JournalMode, synchronous: Synchronous) {
 
     for count in 2..=CHAIN.len() {
         let vfs = start.after_crash(Crash::Program, 0);
-        assert_eq!(run_chain(&vfs, setup, 1, count), count - 1);
-        assert!(read_state(&vfs.after_crash(Crash::Program, 0), setup).as_ref() == Ok(&states[count]));
+        assert_eq!(setup.run(&vfs, 1, count), count - 1);
+        assert!(setup.read(&vfs.after_crash(Crash::Program, 0)).as_ref() == Some(&states[count]));
         if synchronous != Synchronous::Off {
             for seed in 0..10 {
-                let left = read_state(&vfs.after_crash(Crash::PowerLoss, seed), setup);
-                assert!(left.as_ref() == Ok(&states[count]), "{:?}", (setup, count, seed));
+                let left = setup.read(&vfs.after_crash(Crash::PowerLoss, seed));
+                assert!(left.as_ref() == Some(&states[count]), "{:?}", (setup, count, seed));
             }
         }
         for step in 1..=vfs.steps() {
             let vfs = start.after_crash(Crash::Program, 0);
             vfs.stop_at(step);
-            assert!(run_chain(&vfs, setup, 1, count) < count);
+            assert!(setup.run(&vfs, 1, count) < count);
             for crash in [Crash::Program, Crash::PowerLoss] {
-                let _ = read_state(&vfs.after_crash(crash, step as u64), setup);
+                let _ = setup.read(&vfs.after_crash(crash, step as u64));
             }
         }
     }
