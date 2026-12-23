@@ -224,7 +224,7 @@ const topics = {
 const createCase = (topic, buildCalls, encoding, seed) =>
 {
   return {
-    name: `scalar functions: ${topic}, ${encoding}`,
+    name: `functions: core functions, ${topic}, ${encoding}`,
     run: async (bench) =>
     {
       bench.steps.push(`seed ${seed}`);
@@ -306,7 +306,7 @@ const buildLimitCalls = (encoding) =>
 const createLimitCase = (encoding) =>
 {
   return {
-    name: `scalar functions: the limit on the length, ${encoding}`,
+    name: `functions: core functions, the limit on the length, ${encoding}`,
     run: async (bench) =>
     {
       const programs = await openFunctions(bench, { encoding: encoding, lengthLimit: LOW_LIMIT });
