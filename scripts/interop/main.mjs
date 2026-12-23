@@ -2,6 +2,13 @@ import { test } from 'node:test';
 
 import { openBench, shortenAroundDifference } from './bench.mjs';
 import { damageCases } from './cases/damage.mjs';
+import { aggregateCases } from './cases/functions/aggregates.mjs';
+import { dateCases } from './cases/functions/dates.mjs';
+import { formatCases } from './cases/functions/format.mjs';
+import { mathCases } from './cases/functions/math.mjs';
+import { registryCases } from './cases/functions/registry.mjs';
+import { scalarCases } from './cases/functions/scalars.mjs';
+import { windowCases } from './cases/functions/windows.mjs';
 import { journalCases } from './cases/journals.mjs';
 import { lockCases } from './cases/locks.mjs';
 import { logCases } from './cases/logs.mjs';
@@ -24,6 +31,13 @@ const cases = [
   ...valueCases,
   ...sortingCases,
   ...syntaxCases,
+  ...registryCases,
+  ...scalarCases,
+  ...mathCases,
+  ...formatCases,
+  ...dateCases,
+  ...aggregateCases,
+  ...windowCases,
 ];
 
 // A case is { name, run }, where run takes a bench and throws where an answer is not what it has to be.

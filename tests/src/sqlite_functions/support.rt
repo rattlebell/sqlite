@@ -1,0 +1,211 @@
+//! Calls the functions of a registry as a program would, for the tests and for the commands of the interop.
+
+use std::cell::Cell;
+use std::ops::Range;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{Collation, TextEncoding, Value};
+use rattlebell__sqlite_functions::{
+    FixedFrame, FunctionDefinition, FunctionRegistry, FunctionSettings, Implementation,
+};
+use rattlebell__sqlite_vfs::{MemoryVfs, SharedVfs};
+use rattlebell__sqlite_vm::{
+    Accumulator, AccumulatorFunction, Counters, FunctionCall, FunctionContext, FunctionError, SubtypedValue,
+    WindowFunction,
+};
+
+/// The limit on the length of a value that SQLite has by default.
+pub const LENGTH_LIMIT: usize = 1_000_000_000;
+
+/// 2025-02-28 12:34:56.789 UTC, the time an `Evaluator` starts with.
+pub const NOW_MILLISECONDS: i64 = 1_740_746_096_789;
+
+/// A row of a window: the value its ORDER BY sorts by, and the arguments.
+pub struct WindowRow {
+    pub key: i64,
+    pub arguments: Vec<Value>,
+}
+
+/// `ROWS BETWEEN preceding PRECEDING AND following FOLLOWING`, with EXCLUDE CURRENT ROW if `excludes_current`.
+#[derive(Clone, Copy)]
+pub struct RowsFrame {
+    pub preceding: usize,
+    pub following: usize,
+    pub excludes_current: bool,
+}
+
+/// A connection as far as a function sees it.
+pub struct Evaluator {
+    pub registry: FunctionRegistry,
+    pub collation: Collation,
+    pub counters: Counters,
+    pub encoding: TextEncoding,
+    pub length_limit: usize,
+    vfs: SharedVfs,
+    step_time: Cell<Option<i64>>,
+}
+
+impl Evaluator {
+    /// Over the built-in functions with `settings`, for texts of UTF-8.
+    pub fn new(settings: FunctionSettings) -> Evaluator {
+        Evaluator {
+            registry: FunctionRegistry::new(settings),
+            collation: Collation::Binary,
+            counters: Counters::default(),
+            encoding: TextEncoding::Utf8,
+            length_limit: LENGTH_LIMIT,
+            vfs: Arc::new(MemoryVfs::new(1, NOW_MILLISECONDS)),
+            step_time: Cell::new(None),
+        }
+    }
+
+    /// Over the built-in functions with the default settings, for texts of `encoding`.
+    pub fn in_encoding(encoding: TextEncoding) -> Evaluator {
+        Evaluator { encoding, ..Evaluator::new(FunctionSettings::default()) }
+    }
+
+    pub fn context(&self) -> FunctionContext<'_> {
+        FunctionContext::new(&self.vfs, &self.step_time, self.counters, self.encoding, self.length_limit)
+    }
+
+    /// The function a call of `name` means.
+    pub fn definition(&self, name: &str, argument_count: usize) -> &FunctionDefinition {
+        let found = self.registry.find(name, argument_count);
+        found.unwrap_or_else(|error| panic!("{} with {} arguments: {}", name, argument_count, error))
+    }
+
+    /// The value of a scalar function in a statement.
+    pub fn call(&self, name: &str, arguments: &[Value]) -> Result<Value, FunctionError> {
+        let arguments: Vec<SubtypedValue> = arguments.iter().cloned().map(SubtypedValue::from).collect();
+        self.call_with_subtypes(name, &arguments).map(|answer| answer.value)
+    }
+
+    /// As `call`, with the subtypes of the arguments and of the value.
+    pub fn call_with_subtypes(&self, name: &str, arguments: &[SubtypedValue]) -> Result<SubtypedValue, FunctionError> {
+        match self.definition(name, arguments.len()).implementation() {
+            Implementation::Scalar { forms, .. } => forms.in_statement().call(&self.call_of(arguments)),
+            _ => panic!("{} is no scalar function with a body", name),
+        }
+    }
+
+    /// The value of an aggregate over a group, whose rows have `argument_count` arguments each.
+    pub fn aggregate(&self, name: &str, argument_count: usize, rows: &[Vec<Value>]) -> Result<Value, FunctionError> {
+        match self.definition(name, argument_count).implementation() {
+            Implementation::Aggregate { function, .. } => self.gather(begin(function), rows.iter()),
+            _ => panic!("{} is no aggregate", name),
+        }
+    }
+
+    /// The value of a function over a window for each of `rows`, which stand in the order of their keys. A function
+    /// with a frame of its own takes that in place of `frame`.
+    pub fn window(
+        &self,
+        name: &str,
+        argument_count: usize,
+        frame: RowsFrame,
+        rows: &[WindowRow],
+    ) -> Result<Vec<Value>, FunctionError> {
+        match self.definition(name, argument_count).implementation() {
+            Implementation::Window { function, frame: Some(fixed) } => {
+                self.slide(&**function, rows, |current| fixed_bounds(*fixed, rows, current))
+            }
+            Implementation::Aggregate { function, .. } if frame.excludes_current => {
+                self.gather_each(|| begin(function), frame, rows)
+            }
+            Implementation::Aggregate { moving: Some(function), .. }
+            | Implementation::Aggregate { function: AccumulatorFunction::Window(function), .. }
+            | Implementation::Window { function, frame: None } => {
+                self.slide(&**function, rows, |current| frame.bounds(rows.len(), current))
+            }
+            Implementation::FrameRow { scan, .. } => self.gather_each(|| scan.begin(), frame, rows),
+            _ => panic!("{} has no accumulator that follows a window", name),
+        }
+    }
+
+    fn call_of<'a>(&'a self, arguments: &'a [SubtypedValue]) -> FunctionCall<'a> {
+        FunctionCall { arguments, collation: &self.collation, context: self.context() }
+    }
+
+    fn gather<'a>(
+        &self,
+        mut accumulator: Box<dyn Accumulator + Send>,
+        rows: impl Iterator<Item = &'a Vec<Value>>,
+    ) -> Result<Value, FunctionError> {
+        for row in rows {
+            accumulator.step(&self.call_of(&subtyped(row)))?;
+        }
+        Ok(accumulator.finish(&self.context())?.value)
+    }
+
+    /// The frame of each row, gathered anew.
+    fn gather_each(
+        &self,
+        begin: impl Fn() -> Box<dyn Accumulator + Send>,
+        frame: RowsFrame,
+        rows: &[WindowRow],
+    ) -> Result<Vec<Value>, FunctionError> {
+        let value_of = |current: usize| {
+            let places = frame.bounds(rows.len(), current).filter(|place| !frame.excludes_current || *place != current);
+            self.gather(begin(), places.map(|place| &rows[place].arguments))
+        };
+        (0..rows.len()).map(value_of).collect()
+    }
+
+    /// One accumulator that follows the frame, taking in the rows that enter before it gives back those that leave.
+    fn slide(
+        &self,
+        function: &(dyn WindowFunction + Send + Sync),
+        rows: &[WindowRow],
+        bounds: impl Fn(usize) -> Range<usize>,
+    ) -> Result<Vec<Value>, FunctionError> {
+        let mut accumulator = function.begin();
+        let mut held = 0..0;
+        let mut values = Vec::new();
+        for current in 0..rows.len() {
+            let wanted = bounds(current);
+            while held.end < wanted.end {
+                accumulator.step(&self.call_of(&subtyped(&rows[held.end].arguments)))?;
+                held.end += 1;
+            }
+            while held.start < wanted.start {
+                accumulator.invert(&self.call_of(&subtyped(&rows[held.start].arguments)))?;
+                held.start += 1;
+            }
+            values.push(accumulator.value(&self.context())?.value);
+        }
+        Ok(values)
+    }
+}
+
+impl RowsFrame {
+    /// The rows of the frame of the row `current` of `count`.
+    fn bounds(self, count: usize, current: usize) -> Range<usize> {
+        current.saturating_sub(self.preceding)..(current + self.following + 1).min(count)
+    }
+}
+
+fn begin(function: &AccumulatorFunction) -> Box<dyn Accumulator + Send> {
+    match function {
+        AccumulatorFunction::Aggregate(function) => function.begin(),
+        AccumulatorFunction::Window(function) => function.begin(),
+    }
+}
+
+fn subtyped(values: &[Value]) -> Vec<SubtypedValue> {
+    values.iter().cloned().map(SubtypedValue::from).collect()
+}
+
+fn fixed_bounds(frame: FixedFrame, rows: &[WindowRow], current: usize) -> Range<usize> {
+    let key = rows[current].key;
+    let count = rows.len();
+    let group_start = rows.iter().position(|row| row.key == key).unwrap();
+    let group_end = rows.iter().rposition(|row| row.key == key).unwrap() + 1;
+    match frame {
+        FixedFrame::RowsToCurrent => 0..current + 1,
+        FixedFrame::RangeToCurrent => 0..group_end,
+        FixedFrame::RowsFromCurrent => current..count,
+        FixedFrame::GroupsFromCurrent => group_start..count,
+        FixedFrame::GroupsAfterCurrent => group_end..count,
+        FixedFrame::WholePartition => 0..count,
+    }
+}
