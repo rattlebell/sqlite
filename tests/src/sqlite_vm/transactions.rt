@@ -5,19 +5,21 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use rattlebell__sqlite_btree::BtreeError;
-use rattlebell__sqlite_format::{AutoVacuum, PageNumber, TextEncoding, TreeKind, Value};
+use rattlebell__sqlite_format::{AutoVacuum, PageNumber, TextEncoding, TreeKind};
 use rattlebell__sqlite_pager::PagerError;
 use rattlebell__sqlite_vfs::MemoryVfs;
 use rattlebell__sqlite_vm::{
-    Condition, ConflictClause, ConstraintKind, Counters, DatabaseId, DatabaseUse, Direction, Failure, HeaderField,
-    Instruction, Machine, MachineSettings, Program, ProgramBuilder, Root, RoutineBuilder, StatementId, Step,
-    TableSource, TransactionAction, ViolationTiming, VmError, WriteIntent,
+    Condition, ConflictClause, ConstraintKind, Counters, DatabaseId, DatabaseUse, Failure, HeaderField, Instruction,
+    Machine, MachineSettings, Program, ProgramBuilder, RoutineBuilder, StatementId, Step, TransactionAction,
+    ViolationTiming, VmError, WriteIntent,
 };
 
-use super::support::{build_program, open_machine, remaining_rows, run_program, DATABASE};
-use crate::databases::{new_database, open_btree};
+use super::support::{
+    blob, build_program, build_transaction, connect, connect_with, create_tree_in, define_main, integer,
+    integers_of_rows, load_one, open_machine, open_trees, push_emit_value, push_insert_counted_row, push_record,
+    remaining_rows, run_program, select_rowids, stored_rowids, table_in, DATABASE, READING, WRITING,
+};
 use crate::files::{plant_file, read_file};
-use crate::pages::geometry;
 
 pub fn run() {
     check_autocommit();
@@ -52,6 +54,7 @@ const TEMPORARY: DatabaseId = DatabaseId::TEMPORARY;
 const BUSY: VmError = VmError::Btree(BtreeError::Pager(PagerError::Busy));
 const VIOLATED: VmError = VmError::Constraint(ConstraintKind::ForeignKey);
 const NOT_UNIQUE: VmError = VmError::Constraint(ConstraintKind::Unique);
+const WRITING_ALONE: DatabaseUse = DatabaseUse { write: Some(WriteIntent::Exclusive), ..READING };
 
 /// A table of a database, whose rows hold their rowid.
 #[derive(Clone, Copy)]
@@ -60,37 +63,12 @@ struct Table {
     root: PageNumber,
 }
 
-const READING: Option<WriteIntent> = None;
-const WRITING: Option<WriteIntent> = Some(WriteIntent::Reserved);
-const WRITING_ALONE: Option<WriteIntent> = Some(WriteIntent::Exclusive);
-
-fn using(database: DatabaseId, write: Option<WriteIntent>) -> DatabaseUse {
-    DatabaseUse { database, write, schema_cookie: None }
-}
-
-/// A second connection to the file of `open_machine`.
-fn connect(vfs: &Arc<MemoryVfs>) -> Machine {
-    connect_with(vfs, MachineSettings::default())
-}
-
-fn connect_with(vfs: &Arc<MemoryVfs>, settings: MachineSettings) -> Machine {
-    Machine::new(vfs.clone(), open_btree(vfs, DATABASE, new_database(geometry(512, 0), AutoVacuum::Off)), settings)
-}
-
-fn attach(vfs: &Arc<MemoryVfs>, machine: &mut Machine, path: &str) -> DatabaseId {
-    machine.attach(open_btree(vfs, path, new_database(geometry(512, 0), AutoVacuum::Off))).unwrap()
+fn attach(vfs: &MemoryVfs, machine: &mut Machine, path: &str) -> DatabaseId {
+    machine.attach(open_trees(vfs, path, AutoVacuum::Off)).unwrap()
 }
 
 fn create_table(machine: &mut Machine, database: DatabaseId) -> Table {
-    let program = build_program(&[using(database, WRITING)], |routine| {
-        let into = routine.register();
-        routine.push(Instruction::CreateTree { database, kind: TreeKind::Table, into });
-        routine.push(Instruction::EmitRow { values: into.into() });
-        routine.push(Instruction::Halt);
-    });
-    let rows = run_program(machine, program).unwrap();
-    let Value::Integer(root) = rows[0][0] else { panic!("a root is an integer") };
-    Table { database, root: PageNumber::new(root as u32).unwrap() }
+    Table { database, root: create_tree_in(machine, database, TreeKind::Table) }
 }
 
 /// A connection with an empty table in its main database.
@@ -102,15 +80,11 @@ fn open_with_table() -> (Arc<MemoryVfs>, Machine, Table) {
 
 /// Writes the instructions that insert `rowids`, each followed by its row where the statement `emits` them.
 fn write_inserts(routine: &mut RoutineBuilder, table: Table, rowids: &[i64], emits: bool) {
-    let source = TableSource::Stored { database: table.database, root: Root::Page(table.root) };
-    let cursor = routine.table_cursor(source, 1);
-    let (rowid, record) = (routine.register(), routine.register());
-    for value in rowids {
-        routine.push(Instruction::Load { value: Value::Integer(*value), into: rowid.into() });
-        routine.push(Instruction::MakeRecord { values: rowid.into(), affinities: None, into: record });
-        routine.push(Instruction::InsertRow { cursor, rowid, record, is_counted: true, is_last_rowid: true });
+    let cursor = table_in(routine, table.database, table.root, 1);
+    for rowid in rowids {
+        push_insert_counted_row(routine, cursor, *rowid, &[integer(*rowid)]);
         if emits {
-            routine.push(Instruction::EmitRow { values: rowid.into() });
+            push_emit_value(routine, integer(*rowid));
         }
     }
 }
@@ -123,15 +97,12 @@ fn inserting(
     finish: impl FnOnce(&mut RoutineBuilder),
 ) -> Arc<Program> {
     let mut program = ProgramBuilder::new(TextEncoding::Utf8);
-    program.use_database(using(table.database, WRITING));
     program.count_changes();
-    let main = program.routine("main", 0);
-    let mut routine = program.write_routine(main);
-    write_inserts(&mut routine, table, rowids, emits);
-    finish(&mut routine);
-    routine.push(Instruction::Halt);
-    program.define(routine);
-    Arc::new(program.build().unwrap())
+    define_main(program, &[DatabaseUse { database: table.database, ..WRITING }], |routine| {
+        write_inserts(routine, table, rowids, emits);
+        finish(routine);
+        routine.push(Instruction::Halt);
+    })
 }
 
 fn insert(table: Table, rowids: &[i64]) -> Arc<Program> {
@@ -159,36 +130,15 @@ fn insert_violating(table: Table, rowids: &[i64], timing: ViolationTiming, amoun
 
 /// A `SELECT` of every rowid of `table`.
 fn select(table: Table) -> Arc<Program> {
-    build_program(&[using(table.database, READING)], |routine| {
-        let source = TableSource::Stored { database: table.database, root: Root::Page(table.root) };
-        let cursor = routine.table_cursor(source, 1);
-        let into = routine.register();
-        let (next, end) = (routine.label(), routine.label());
-        routine.push(Instruction::Rewind { cursor: cursor.into(), direction: Direction::Forwards, if_empty: end });
-        routine.place(next);
-        routine.push(Instruction::Rowid { cursor, into });
-        routine.push(Instruction::EmitRow { values: into.into() });
-        routine.push(Instruction::Step { cursor: cursor.into(), direction: Direction::Forwards, to: next });
-        routine.place(end);
-        routine.push(Instruction::Halt);
-    })
-}
-
-/// The one column of `rows`, whose values are integers.
-fn integers(rows: Vec<Vec<Value>>) -> Vec<i64> {
-    let integer = |row: Vec<Value>| match row[..] {
-        [Value::Integer(value)] => value,
-        _ => panic!("a row of one integer"),
-    };
-    rows.into_iter().map(integer).collect()
+    select_rowids(DatabaseUse { database: table.database, ..READING }, table.root)
 }
 
 fn rowids(machine: &mut Machine, table: Table) -> Vec<i64> {
-    integers(run_program(machine, select(table)).unwrap())
+    stored_rowids(machine, DatabaseUse { database: table.database, ..READING }, table.root)
 }
 
 /// The rowids a connection that begins now finds.
-fn durable_rowids(vfs: &Arc<MemoryVfs>, table: Table) -> Vec<i64> {
+fn durable_rowids(vfs: &MemoryVfs, table: Table) -> Vec<i64> {
     rowids(&mut connect(vfs), table)
 }
 
@@ -197,14 +147,7 @@ fn execute(machine: &mut Machine, program: Arc<Program>) -> Result<(), VmError> 
 }
 
 fn transact(machine: &mut Machine, action: TransactionAction) -> Result<(), VmError> {
-    execute(machine, transacting(action))
-}
-
-fn transacting(action: TransactionAction) -> Arc<Program> {
-    build_program(&[], |routine| {
-        routine.push(Instruction::Transaction { action });
-        routine.push(Instruction::Halt);
-    })
+    execute(machine, build_transaction(&[], action))
 }
 
 fn begin(machine: &mut Machine) {
@@ -240,7 +183,7 @@ fn start(machine: &mut Machine, program: Arc<Program>) -> StatementId {
 
 /// The integers a statement still gives.
 fn rest(machine: &mut Machine, statement: StatementId) -> Result<Vec<i64>, VmError> {
-    remaining_rows(machine, statement).map(integers)
+    remaining_rows(machine, statement).map(integers_of_rows)
 }
 
 fn check_autocommit() {
@@ -282,11 +225,7 @@ fn check_transaction_by_hand() {
     execute(&mut connect(&vfs), insert(table, &[4])).unwrap();
 
     // `BEGIN IMMEDIATE` takes the lock at once.
-    let begin_immediate = build_program(&[using(MAIN, WRITING)], |routine| {
-        routine.push(Instruction::Transaction { action: TransactionAction::Begin });
-        routine.push(Instruction::Halt);
-    });
-    execute(&mut machine, begin_immediate).unwrap();
+    execute(&mut machine, build_transaction(&[WRITING], TransactionAction::Begin)).unwrap();
     assert_eq!(execute(&mut connect(&vfs), insert(table, &[5])), Err(BUSY));
     commit(&mut machine).unwrap();
     execute(&mut connect(&vfs), insert(table, &[5])).unwrap();
@@ -294,7 +233,7 @@ fn check_transaction_by_hand() {
 
 /// The error and the message of a failed statement.
 fn failure_of(machine: &mut Machine, action: TransactionAction) -> (VmError, String) {
-    let statement = machine.prepare(transacting(action));
+    let statement = machine.prepare(build_transaction(&[], action));
     let error = machine.step(statement).unwrap_err();
     let message = machine.message(statement).unwrap().to_string();
     let _ = machine.finalize(statement);
@@ -366,12 +305,10 @@ fn check_failures_that_undo_more() {
     // A record that is too long undoes the statement, or all once a row went out and its savepoint with it.
     let (vfs, _, table) = open_with_table();
     let settings = MachineSettings { length_limit: 100, ..MachineSettings::default() };
-    let mut machine = connect_with(&vfs, settings);
+    let mut machine = connect_with(&vfs, AutoVacuum::Off, settings);
     let too_long = |emits| {
         inserting(table, &[5], emits, |routine| {
-            let (value, record) = (routine.registers(2), routine.register());
-            routine.push(Instruction::Load { value: Value::Blob(vec![0; 60]), into: value });
-            routine.push(Instruction::MakeRecord { values: value, affinities: None, into: record });
+            push_record(routine, &[blob(&[0; 60]), blob(&[0; 60])]);
         })
     };
     begin(&mut machine);
@@ -590,10 +527,9 @@ fn check_savepoints_before_the_first_write() {
 
 /// A program that writes a field of the header of the main database.
 fn write_header(field: HeaderField, value: i64) -> Arc<Program> {
-    build_program(&[using(MAIN, WRITING)], |routine| {
-        let register = routine.register();
-        routine.push(Instruction::Load { value: Value::Integer(value), into: register.into() });
-        routine.push(Instruction::WriteHeader { database: MAIN, field, value: register });
+    build_program(&[WRITING], |routine| {
+        let value = load_one(routine, integer(value));
+        routine.push(Instruction::WriteHeader { database: MAIN, field, value });
         routine.push(Instruction::Halt);
     })
 }
@@ -743,7 +679,7 @@ fn check_temporary_database() {
 
     // One statement can write both, and its undo reaches both.
     let write_both = |clause: Option<ConflictClause>| {
-        build_program(&[using(TEMPORARY, WRITING), using(MAIN, WRITING)], |routine| {
+        build_program(&[DatabaseUse { database: TEMPORARY, ..WRITING }, WRITING], |routine| {
             write_inserts(routine, table, &[5], false);
             write_inserts(routine, temporary, &[6], false);
             if let Some(clause) = clause {
@@ -780,7 +716,7 @@ fn check_two_durable_databases() {
     assert_eq!((rowids(&mut machine, table), rowids(&mut machine, other)), (vec![2], vec![1]));
     execute(&mut machine, insert(other, &[3])).unwrap();
 
-    let write_both = build_program(&[using(MAIN, WRITING), using(other.database, WRITING)], |routine| {
+    let write_both = build_program(&[WRITING, DatabaseUse { database: other.database, ..WRITING }], |routine| {
         routine.push(Instruction::Halt);
     });
     assert_eq!(execute(&mut machine, write_both), Err(VmError::SeveralDatabasesWritten));
@@ -858,7 +794,7 @@ fn check_busy_at_commit() {
 
     begin(&mut machine);
     execute(&mut machine, insert(table, &[4])).unwrap();
-    let committing = machine.prepare(transacting(TransactionAction::Commit));
+    let committing = machine.prepare(build_transaction(&[], TransactionAction::Commit));
     assert_eq!(machine.step(committing), Err(BUSY));
     assert!(machine.is_in_transaction());
     assert_eq!(rowids(&mut machine, table), [1, 2, 4]);
@@ -869,14 +805,9 @@ fn check_busy_at_commit() {
 }
 
 /// A program for databases with the schema cookie `cookie` and texts in `encoding`, which does nothing.
-fn expecting(write: Option<WriteIntent>, cookie: Option<u32>, encoding: TextEncoding) -> Arc<Program> {
-    let mut program = ProgramBuilder::new(encoding);
-    program.use_database(DatabaseUse { database: MAIN, write, schema_cookie: cookie });
-    let main = program.routine("main", 0);
-    let mut routine = program.write_routine(main);
-    routine.push(Instruction::Halt);
-    program.define(routine);
-    Arc::new(program.build().unwrap())
+fn expecting(access: DatabaseUse, cookie: Option<u32>, encoding: TextEncoding) -> Arc<Program> {
+    let access = DatabaseUse { schema_cookie: cookie, ..access };
+    define_main(ProgramBuilder::new(encoding), &[access], |routine| routine.push(Instruction::Halt))
 }
 
 fn check_empty_database() {
@@ -897,14 +828,14 @@ fn check_empty_database() {
 
 fn check_schema_cookie() {
     let (vfs, mut machine, table) = open_with_table();
-    let expect = |write, cookie| expecting(write, Some(cookie), TextEncoding::Utf8);
+    let expect = |access, cookie| expecting(access, Some(cookie), TextEncoding::Utf8);
     execute(&mut machine, insert(table, &[1, 2, 3])).unwrap();
     execute(&mut machine, write_header(HeaderField::SchemaCookie, 5)).unwrap();
-    for write in [READING, WRITING, WRITING_ALONE] {
+    for access in [READING, WRITING, WRITING_ALONE] {
         // Neither leaves a lock behind.
-        assert_eq!(execute(&mut machine, expect(write, 4)), Err(VmError::SchemaChanged));
+        assert_eq!(execute(&mut machine, expect(access, 4)), Err(VmError::SchemaChanged));
         execute(&mut connect(&vfs), expect(WRITING_ALONE, 5)).unwrap();
-        execute(&mut machine, expect(write, 5)).unwrap();
+        execute(&mut machine, expect(access, 5)).unwrap();
         execute(&mut connect(&vfs), expect(WRITING_ALONE, 5)).unwrap();
     }
 
