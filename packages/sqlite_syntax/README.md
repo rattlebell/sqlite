@@ -129,12 +129,135 @@ One message is not of SQLite: `statement nests too deep: the tree holds at most 
 height it holds to its limit. The bound keeps the tree from overflowing the stack of whoever walks it, and no setting
 changes it.
 
-Taken here and refused by SQLite in other words, so due in `sqlite_schema`: two primary keys or none where one is due,
-AUTOINCREMENT on what is no `INTEGER PRIMARY KEY`, two columns or two common tables of one name, a column with both
-DEFAULT and AS, a DEFAULT that is not constant, the types of a STRICT table, a table of generated columns alone, an
-expression in PRIMARY KEY or UNIQUE, a parameter in a view or a trigger, a qualified name for a TEMP table or inside a
-trigger, too many steps of a trigger, reserved names, unknown windows, rows of VALUES of different lengths, and a row
-value where one value is due.
+SQLite gives the messages below too while it prepares a statement, and `parse` takes each such statement. So they are due
+in `sqlite_schema` and the packages above it. The check fails at a message of SQLite that stands in neither table. Left
+out is what only an extension, an authorizer, or a damaged file brings up.
+
+| Message of SQLite alone                                                                          | What decides it                                                          |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
+| `unknown database …`                                                                             | the databases that are attached                                          |
+| `no such table: …`                                                                               | the schema, and the common tables in reach                               |
+| `no such view: …`                                                                                | the schema                                                               |
+| `no such index: …`                                                                               | the schema                                                               |
+| `no such trigger: …`                                                                             | the schema                                                               |
+| `no such column: …`                                                                              | the columns in reach                                                     |
+| `ambiguous column name: …`                                                                       | the columns in reach                                                     |
+| `no such collation sequence: …`                                                                  | the collations there are                                                 |
+| `no such module: …`                                                                              | the modules there are                                                    |
+| `no such function: …`                                                                            | the functions there are                                                  |
+| `'…' is not a function`                                                                          | a table with arguments is no table-valued function                       |
+| `too many arguments on …() - max …`                                                              | the columns of a table-valued function                                   |
+| `wrong number of arguments to function …()`                                                      | the function                                                             |
+| `unsafe use of …`                                                                                | a function or a module that the schema may not use                       |
+| `second argument to …() must be a constant between 0.0 and 1.0`                                  | the function                                                             |
+| `FILTER may not be used with non-aggregate …()`                                                  | whether the function is an aggregate                                     |
+| `FILTER clause may only be used with aggregate window functions`                                 | the function                                                             |
+| `…() may not be used as a window function`                                                       | the function                                                             |
+| `DISTINCT aggregates must have exactly one argument`                                             | the function                                                             |
+| `misuse of aggregate: …()`                                                                       | where the function stands                                                |
+| `misuse of … function …()`                                                                       | where the function stands                                                |
+| `misuse of aliased aggregate …`                                                                  | where the alias stands                                                   |
+| `misuse of aliased window function …`                                                            | where the alias stands                                                   |
+| `no such window: …`                                                                              | the windows of the query                                                 |
+| `cannot override … of window: …`                                                                 | the window that another one continues                                    |
+| `RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression`                         | the window with what it continues                                        |
+| `RAISE() may only be used within a trigger-program`                                              | where the expression stands                                              |
+| `… prohibited in …`                                                                              | what the expression of an index, a CHECK, or a generated column may hold |
+| `expressions prohibited in PRIMARY KEY and UNIQUE constraints`                                   | whether each term is a column                                            |
+| `parameters are not allowed in views`                                                            | a parameter in a view                                                    |
+| `… cannot use variables`                                                                         | a parameter in a trigger                                                 |
+| `row value misused`                                                                              | a row value where one value is due, or of another length                 |
+| `sub-select returns … columns - expected …`                                                      | the columns of the subquery                                              |
+| `hex literal too big: …`                                                                         | the value of the number                                                  |
+| `… references tables to its right`                                                               | the order of the tables in FROM                                          |
+| `no tables specified`                                                                            | a star without FROM                                                      |
+| `a NATURAL join may not have an ON or USING clause`                                              | the clauses of the join                                                  |
+| `cannot join using column … - column not present in both tables`                                 | the columns of both tables                                               |
+| `ambiguous reference to … in USING()`                                                            | the columns of the tables before                                         |
+| `at most … tables in a join`                                                                     | the tables with those of the subqueries merged into the query            |
+| `too many RIGHT JOINs`                                                                           | the plan of the query                                                    |
+| `no query solution`                                                                              | whether the index of INDEXED BY serves the query                         |
+| `VIEWs and/or subqueries nested too deep`                                                        | the views with what they read                                            |
+| `all VALUES must have the same number of terms`                                                  | the rows of VALUES                                                       |
+| `SELECTs to the left and right of … do not have the same number of result columns`               | the columns of each query                                                |
+| `… ORDER BY term does not match any column in the result set`                                    | the columns of a compound                                                |
+| `… BY term out of range - should be between 1 and …`                                             | the columns of the query                                                 |
+| `too many terms in GROUP BY clause`                                                              | the limit on columns                                                     |
+| `too many columns in result set`                                                                 | the limit on columns, with the columns of each star                      |
+| `more than … aggregate terms`                                                                    | the limit on columns                                                     |
+| `aggregate functions are not allowed in the GROUP BY clause`                                     | the functions                                                            |
+| `HAVING clause on a non-aggregate query`                                                         | the functions                                                            |
+| `duplicate WITH table name: …`                                                                   | the common tables of one WITH                                            |
+| `table … has … values for … columns`                                                             | the columns of a common table                                            |
+| `circular reference: …`                                                                          | the common tables that read each other                                   |
+| `multiple references to recursive table: …`                                                      | the queries of a recursive table                                         |
+| `multiple recursive references: …`                                                               | the queries of a recursive table                                         |
+| `recursive reference in a subquery: …`                                                           | the queries of a recursive table                                         |
+| `recursive aggregate queries not supported`                                                      | the queries of a recursive table                                         |
+| `cannot use window functions in recursive queries`                                               | the queries of a recursive table                                         |
+| `too many CTEs`                                                                                  | a limit on the common tables in use                                      |
+| `too many references to "…": max 65535`                                                          | how often a table is read                                                |
+| `view … is circularly defined`                                                                   | the views that read each other                                           |
+| `expected … columns for '…' but got …`                                                           | the columns a view declares                                              |
+| `table … has no column named …`                                                                  | the columns of the table                                                 |
+| `table … has … columns but … values were supplied`                                               | the columns of the table                                                 |
+| `… values for … columns`                                                                         | the columns the INSERT names                                             |
+| `cannot INSERT into generated column "…"`                                                        | the columns of the table                                                 |
+| `cannot UPDATE generated column "…"`                                                             | the columns of the table                                                 |
+| `…ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint`                        | the indexes of the table                                                 |
+| `cannot UPSERT a view`                                                                           | the kind of the table                                                    |
+| `UPSERT not implemented for virtual table "…"`                                                   | the kind of the table                                                    |
+| `cannot modify … because it is a view`                                                           | the view has no INSTEAD OF trigger                                       |
+| `table … may not be modified`                                                                    | a table SQLite keeps for itself, or one of a module that only reads      |
+| `target object/alias may not appear in FROM clause: …`                                           | the tables of an UPDATE                                                  |
+| `RETURNING may not use "TABLE.*" wildcards`                                                      | a star behind a table in RETURNING                                       |
+| `… RETURNING is not available on virtual tables`                                                 | the kind of the table                                                    |
+| `foreign key mismatch - "…" referencing "…"`                                                     | the indexes of the parent table                                          |
+| `… already exists`                                                                               | the schema                                                               |
+| `there is already … named …`                                                                     | the schema                                                               |
+| `there is already another table or index with this name: …`                                      | the schema                                                               |
+| `object name reserved for internal use: …`                                                       | a name that begins with `sqlite_`                                        |
+| `temporary table name must be unqualified`                                                       | a TEMP table with the name of a database                                 |
+| `duplicate column name: …`                                                                       | the columns of the table                                                 |
+| `table "…" has more than one primary key`                                                        | the constraints of the table                                             |
+| `PRIMARY KEY missing on table …`                                                                 | a table WITHOUT ROWID                                                    |
+| `AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY`                                        | the type of the column                                                   |
+| `AUTOINCREMENT not allowed on WITHOUT ROWID tables`                                              | the options of the table                                                 |
+| `default value of column […] is not constant`                                                    | what a DEFAULT holds                                                     |
+| `cannot use DEFAULT on a generated column`                                                       | a column with DEFAULT behind AS                                          |
+| `generated columns cannot be part of the PRIMARY KEY`                                            | the columns of the key                                                   |
+| `must have at least one non-generated column`                                                    | the columns of the table                                                 |
+| `missing datatype for …`                                                                         | a column of a STRICT table                                               |
+| `unknown datatype for …`                                                                         | a column of a STRICT table                                               |
+| `unknown column "…" in foreign key definition`                                                   | the columns of the table                                                 |
+| `conflicting ON CONFLICT clauses specified`                                                      | two constraints over the same columns                                    |
+| `views may not be indexed`                                                                       | the kind of the table                                                    |
+| `virtual tables may not be indexed`                                                              | the kind of the table                                                    |
+| `table … may not be indexed`                                                                     | a table SQLite keeps for itself                                          |
+| `cannot create a TEMP index on non-TEMP table "…"`                                               | the database of the table                                                |
+| `… cannot reference objects in database …`                                                       | a view or a trigger with a table of another database                     |
+| `cannot create … trigger on …`                                                                   | the kind of the table                                                    |
+| `cannot create trigger on system table`                                                          | a table SQLite keeps for itself                                          |
+| `cannot create triggers on …`                                                                    | the kind of the table                                                    |
+| `trigger "…" contains too many steps`                                                            | a limit on the steps                                                     |
+| `trigger "…" may not write to shadow table "…"`                                                  | a table that belongs to a module                                         |
+| `qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers` | a step that names a database, in a trigger outside of `temp`             |
+| `use DROP … to delete …`                                                                         | the kind of the table                                                    |
+| `table … may not be dropped`                                                                     | a table SQLite keeps for itself                                          |
+| `index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped`                       | the index of a constraint                                                |
+| `unable to identify the object to be reindexed`                                                  | the schema, and the collations there are                                 |
+| `… may not be altered`                                                                           | the kind of the table                                                    |
+| `cannot rename columns of …`                                                                     | the kind of the table                                                    |
+| `cannot drop column from …`                                                                      | the kind of the table                                                    |
+| `cannot edit constraints of …`                                                                   | the kind of the table                                                    |
+| `cannot … rowid alias: …`                                                                        | a column with a name of the rowid                                        |
+| `cannot drop … column: "…"`                                                                      | the constraints of the column                                            |
+| `cannot drop column "…": no other columns exist`                                                 | the columns of the table                                                 |
+| `Cannot add a … column`                                                                          | the constraints of the new column                                        |
+| `Cannot add a column to a view`                                                                  | the kind of the table                                                    |
+| `unsupported encoding: …`                                                                        | the value of PRAGMA encoding                                             |
+| `temporary storage cannot be changed …`                                                          | PRAGMA temp_store inside a transaction                                   |
+| `Safety level may not be changed inside a transaction`                                           | PRAGMA synchronous inside a transaction                                  |
 
 ## Assumptions and limits
 

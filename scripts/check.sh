@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
-# argument: the tests of the scripts in scripts/interop, scripts/release and scripts/rules pass; every package
-# is wired into the test program, carries the root LICENSE, keeps what scripts/check-package-rules.mjs holds,
+# argument: the tests of the scripts, in every folder below scripts, pass; every package is wired into the
+# test program, carries the root LICENSE, keeps what scripts/check-package-rules.mjs holds,
 # which is rules 1, 3, 5, 6 and 7 of CONTRIBUTING.md as far as a search of the code and the manifests can and
 # the column "Builds on" of the README, and passes the local rules of a publish; then the test program builds
 # and runs. Exit 0 is a pass. scripts/check-against-sqlite.sh and scripts/check-verified-build.sh are the
 # other checks.
 set -eu
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+. "$(dirname "$0")/script-base.sh"
 
 # The distroless image bell builds in. A copy of COMPILER_CONTAINER_IMAGE in
 # apps/cli/src/toolchain/container.ts of rattlebell/rattlebell at the bell version package.json pins;
@@ -24,13 +24,9 @@ finish() {
 }
 trap finish EXIT
 
-fail() {
-  echo "check.sh: $1" >&2
-  exit 1
-}
-
 step="test the scripts"
-node --test "$root"/scripts/interop/*.test.mjs "$root"/scripts/release/*.test.mjs "$root"/scripts/rules/*.test.mjs
+# Quoted, so that node finds the files in every folder, however deep, which sh would not.
+node --test "$root/scripts/**/*.test.mjs"
 
 step="find bell"
 . "$root/scripts/test-program.sh"

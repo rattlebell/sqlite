@@ -9,13 +9,8 @@
 # UPDATE and DELETE, and no WITHIN GROUP.
 set -eu
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+. "$(dirname "$0")/script-base.sh"
 sources="$root/packages/sqlite_syntax/src"
-
-fail() {
-  echo "write-grammar.sh: $1" >&2
-  exit 1
-}
 
 [ $# -eq 0 ] || [ "$*" = --check ] || fail "usage: scripts/write-grammar.sh [--check]"
 
@@ -24,8 +19,8 @@ fail() {
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-unpack_sqlite_archive source "$work" "$sqlite_source_folder/src/parse.y" "$sqlite_source_folder/tool/lemon.c" \
-  "$sqlite_source_folder/tool/lempar.c" "$sqlite_source_folder/tool/mkkeywordhash.c"
+unpack_sqlite_archive "$sqlite_source_archive" "$sqlite_source_hash" "$work" "$sqlite_source_folder/src/parse.y" \
+  "$sqlite_source_folder/tool/lemon.c" "$sqlite_source_folder/tool/lempar.c" "$sqlite_source_folder/tool/mkkeywordhash.c"
 tools="$work/$sqlite_source_folder/tool"
 grammar="$work/$sqlite_source_folder/src/parse.y"
 

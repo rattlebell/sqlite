@@ -1,19 +1,22 @@
-// How sqlite3 is asked about statements, as shell.c of SQLite reads them: a file for the command .read, in which each
-// statement stands in a heredoc of its own, since the shell takes what is left at the end of that as it is, also an
-// incomplete one. A statement is a string of bytes, as statements.mjs has it.
-
-import { decodeStatement } from './statements.mjs';
+// How sqlite3 is asked about a statement, as shell.c of SQLite reads it: in a heredoc of its own, since the shell takes
+// what is left at the end of that as it is, also an incomplete one.
 
 const HEREDOC_END = '%%end-of-heredoc%%';
 const SCHEMA_START = '%%schema%%';
-const ANSWER_END = '%%end-of-answer%%';
+
+// Everywhere here a statement is a string with one character for each of its bytes, as latin1 reads them, since a
+// change of one byte can leave what is no UTF-8. This gives the text it stands for.
+export const decodeStatement = (statement) =>
+{
+  return Buffer.from(statement, 'latin1').toString();
+};
 
 const formatHeredoc = (lines) =>
 {
-  return [`.read <<${HEREDOC_END}`, ...lines, HEREDOC_END];
+  return [`.read <<${HEREDOC_END}`, ...lines, HEREDOC_END].join('\n');
 };
 
-// The shell drops a carriage return at the end of a line, which the last one has in the file too.
+// The shell drops a carriage return at the end of a line, which the last one of a heredoc has too.
 export const normalizeLineEnds = (statement) =>
 {
   return statement.replaceAll(/\r+(?=\n|$)/gu, '');
@@ -33,6 +36,8 @@ export const normalizeShownText = (text) =>
 };
 
 const placePattern = /\n {2}[^\n]*\n +(?:\^--- error here|error here ---\^)$/u;
+// The result code, which save_err_msg in shell.c puts behind the message where it is above 1.
+const codePattern = / \((?:[2-9]|[1-9]\d+)\)$/u;
 
 // The shell writes an error in one piece, but behind or before the rows of the same statement. The first row of EXPLAIN
 // is there once the statement was taken.
@@ -47,30 +52,31 @@ const parseStatementAnswer = (answer) =>
 
   const error = normalizeShownText(shown);
   const place = placePattern.exec(error)?.[0] ?? '';
+  const message = error.slice(0, error.length - place.length).replace(codePattern, '');
 
-  return { isTaken: false, message: error.slice(0, error.length - place.length), place: place };
+  return { isTaken: false, message: message, place: place };
 };
 
-// A question is { script, parseAnswer }: the lines sqlite3 reads, and what makes a value of what it prints. This one
-// has the value { isTaken: true } or { isTaken: false, message, place }, where place is what formatErrorPlace gives.
+// A question is { command, parseAnswer }: what sqlite3 reads, and what makes a value of what it prints. This one has
+// the value { isTaken: true } or { isTaken: false, message, place }, where place is what formatErrorPlace gives.
 export const buildStatementQuestion = (statement) =>
 {
-  return { script: formatHeredoc([statement]), parseAnswer: parseStatementAnswer };
+  return { command: formatHeredoc([statement]), parseAnswer: parseStatementAnswer };
 };
 
 // Runs a CREATE statement and takes it back. The value has schemaTexts too, the column sql of the schema tables in hex.
 export const buildCreateQuestion = (statement) =>
 {
   return {
-    script: [
+    command: [
       'BEGIN;',
-      ...formatHeredoc([statement]),
+      formatHeredoc([statement]),
       `.print ${SCHEMA_START}`,
       'SELECT lower(hex(sql)) FROM sqlite_schema UNION ALL SELECT lower(hex(sql)) FROM sqlite_temp_schema;',
       'ROLLBACK;',
       // Reads the schema again, since an error found while that is read has no place.
       'SELECT 1 FROM sqlite_schema WHERE 0;',
-    ],
+    ].join('\n'),
     parseAnswer: (answer) =>
     {
       const [statementAnswer, schemaAnswer] = answer.split(`${SCHEMA_START}\n`);
@@ -81,35 +87,18 @@ export const buildCreateQuestion = (statement) =>
 };
 
 // Whether the shell, which reads on until a statement is complete, takes the .endif behind it for a part of it. Nothing
-// runs inside an .if that is false. The value is null where a line of the statement could be a command of the shell.
+// runs inside an .if that is false. No question where a line of the statement could be a command of the shell.
 export const buildCompletenessQuestion = (statement) =>
 {
-  const hasCommandLine = /^[.#]/mu.test(statement);
-
-  return {
-    script: hasCommandLine ? [] : formatHeredoc(['.if 0', statement, '.endif']),
-    parseAnswer: (answer) => (hasCommandLine ? null : !answer.includes('unterminated .if')),
-  };
-};
-
-// The bytes of the file for .read.
-export const formatShellFile = (questions) =>
-{
-  const lines = questions.flatMap((question) => [...question.script, `.print ${ANSWER_END}`]);
-
-  return Buffer.from(`${lines.join('\n')}\n`, 'latin1');
-};
-
-export const parseShellAnswers = (questions, shown) =>
-{
-  const answers = `${shown}\n`.split(`${ANSWER_END}\n`).slice(0, -1);
-
-  if (answers.length !== questions.length)
+  if (/^[.#]/mu.test(statement))
   {
-    throw new Error(`sqlite3 answered ${answers.length} of ${questions.length} questions: ${shown.slice(-500)}`);
+    return null;
   }
 
-  return questions.map((question, i) => question.parseAnswer(answers[i]));
+  return {
+    command: formatHeredoc(['.if 0', statement, '.endif']),
+    parseAnswer: (answer) => !answer.includes('unterminated .if'),
+  };
 };
 
 const isInsideCharacter = (bytes, place) =>
