@@ -18,7 +18,7 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 | `sqlite_format`    | the file format: header, varints, records, key order with collations, pages, cells        | none                   | ready   |
 | `sqlite_pager`     | page cache, transactions, savepoints, rollback journal, recovery, locks, WAL mode         | vfs, format, wal       | ready   |
 | `sqlite_btree`     | tables and indexes as trees: cursors, balancing, freelist, auto-vacuum, integrity check   | pager, format          | ready   |
-| `sqlite_syntax`    | tokenizer and parser of the SQL dialect, the syntax tree                                  | none                   | planned |
+| `sqlite_syntax`    | tokenizer and parser of the SQL dialect, the syntax tree and its way back to SQL          | none                   | ready   |
 | `sqlite_schema`    | the schema in memory, name resolution, DDL, views, triggers and foreign keys as declared  | syntax, btree          | planned |
 | `sqlite_vm`        | the program of a statement and its execution, sorting                                     | pager, vfs, format     | planned |
 | `sqlite_planner`   | statements to programs: indexes, statistics, joins, triggers, foreign keys, windows       | schema, vm             | planned |
@@ -63,6 +63,8 @@ Inside this repository every package reaches the build by path, so neither hold 
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
 | `scripts/check-against-sqlite.sh` | the check against the `sqlite3` of SQLite, the same on a machine and in CI                |
 | `scripts/check-verified-build.sh` | the verified build of every package and the test program, the same on a machine and in CI |
+| `scripts/write-grammar.sh`        | writes the grammar of `sqlite_syntax` from the source of SQLite                           |
+| `scripts/grammar`                 | what `scripts/write-grammar.sh` makes of the tables of Lemon                              |
 | `scripts/interop`                 | the cases of `scripts/check-against-sqlite.sh` and what runs them, with its tests         |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `scripts/rules`                   | the rules of CONTRIBUTING.md that `scripts/check.sh` holds, with their tests              |
@@ -88,7 +90,8 @@ pnpm run check
 are a program: the first failed assertion ends it.
 
 A second check holds the packages against the real `sqlite3`: each program reads what the other wrote, page by page and
-row by row, recovers from its crash, respects its locks, and finds the same faults in a damaged file.
+row by row, recovers from its crash, respects its locks, finds the same faults in a damaged file, and takes and refuses
+the same statements with the same messages.
 
 ```sh
 scripts/check-against-sqlite.sh
