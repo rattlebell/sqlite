@@ -1,28 +1,141 @@
 #![dialect(Rust)]
 
+use crate::error::ParseErrorKind;
 use crate::parser::context::Context;
 use crate::parser::drafts::{ChangeTail, UpsertTail};
+use crate::parser::reduce::count_values;
 use crate::parser::rules::{InsertCmdRule, ResolvetypeRule, SetlistRule, UpsertRule, WhereOptRetRule};
+use crate::settings::Limit;
 use crate::text::Span;
-use crate::tree::change::{Assignment, ConflictAction};
+use crate::tree::change::{Assignment, ConflictAction, IndexedColumn, Upsert, UpsertAction, UpsertTarget};
+use crate::tree::expression::{Expression, ExpressionKind};
+use crate::tree::name::Name;
+use crate::tree::select::OrderingTerm;
 
 /// What REPLACE stands for.
 pub(crate) fn insert_cmd(rule: InsertCmdRule, span: Span, context: &mut Context<'_>) -> Option<ConflictAction> {
-    todo!()
+    match rule {
+        InsertCmdRule::Replace => Some(ConflictAction::Replace),
+    }
 }
 
 pub(crate) fn resolvetype(rule: ResolvetypeRule, span: Span, context: &mut Context<'_>) -> ConflictAction {
-    todo!()
+    match rule {
+        ResolvetypeRule::Ignore => ConflictAction::Ignore,
+        ResolvetypeRule::Replace => ConflictAction::Replace,
+    }
 }
 
 pub(crate) fn setlist(rule: SetlistRule, span: Span, context: &mut Context<'_>) -> Vec<Assignment> {
-    todo!()
+    let (mut assignments, assignment) = match rule {
+        SetlistRule::SetlistCommaNmEqExpr(assignments, name, value) => {
+            (assignments, Assignment { columns: vec![name], value })
+        }
+        SetlistRule::SetlistCommaLpIdlistRpEqExpr(assignments, columns, value) => {
+            (assignments, assign_to_list(columns, value, context))
+        }
+        SetlistRule::NmEqExpr(name, value) => (Vec::new(), Assignment { columns: vec![name], value }),
+        SetlistRule::LpIdlistRpEqExpr(columns, value) => (Vec::new(), assign_to_list(columns, value, context)),
+    };
+    assignments.push(assignment);
+    assignments
+}
+
+/// `(columns) = value`
+fn assign_to_list(columns: Vec<Name>, value: Expression, context: &mut Context<'_>) -> Assignment {
+    let assignment = Assignment { columns, value };
+    if !has_equal_sides(&assignment) {
+        let columns = assignment.columns.len();
+        let values = count_values(&assignment.value);
+        context.refuse(ParseErrorKind::AssignmentSizeMismatch { columns, values }, None);
+    }
+    assignment
+}
+
+/// Whether there are as many values as columns. `sqlite3ExprListAppendVector` leaves a subquery to the code generator,
+/// since its `*` has to be resolved first.
+fn has_equal_sides(assignment: &Assignment) -> bool {
+    matches!(assignment.value.kind, ExpressionKind::Subquery(_))
+        || assignment.columns.len() == count_values(&assignment.value)
+}
+
+/// Holds the assignments of an UPDATE to the limit, where each column of a list counts. Those of an upsert have none.
+pub(crate) fn check_assignments(assignments: &[Assignment], context: &mut Context<'_>) {
+    // SQLite has dropped a list whose sides do not fit, but it takes a row value for a single column.
+    let count: usize = assignments
+        .iter()
+        .filter(|assignment| assignment.columns.len() == 1 || has_equal_sides(assignment))
+        .map(|assignment| assignment.columns.len())
+        .sum();
+    if count > context.limit(Limit::Columns) as usize {
+        context.refuse(ParseErrorKind::TooManyAssignments, None);
+    }
 }
 
 pub(crate) fn upsert(rule: UpsertRule, span: Span, context: &mut Context<'_>) -> UpsertTail {
-    todo!()
+    match rule {
+        UpsertRule::Empty => UpsertTail::default(),
+        UpsertRule::ReturningSelcollist(returning) => UpsertTail { upserts: Vec::new(), returning },
+        UpsertRule::OnConflictLpSortlistRpWhereOptDoUpdateSetSetlistWhereOptUpsert(
+            terms,
+            target_filter,
+            assignments,
+            filter,
+            tail,
+        ) => {
+            let target = upsert_target(terms, target_filter, context);
+            let action = UpsertAction::Update { assignments, filter };
+            put_before(Upsert { target: Some(target), action }, tail)
+        }
+        UpsertRule::OnConflictLpSortlistRpWhereOptDoNothingUpsert(terms, target_filter, tail) => {
+            let target = upsert_target(terms, target_filter, context);
+            put_before(Upsert { target: Some(target), action: UpsertAction::Nothing }, tail)
+        }
+        UpsertRule::OnConflictDoNothingReturning(returning) => {
+            UpsertTail { upserts: vec![Upsert { target: None, action: UpsertAction::Nothing }], returning }
+        }
+        UpsertRule::OnConflictDoUpdateSetSetlistWhereOptReturning(assignments, filter, returning) => {
+            let action = UpsertAction::Update { assignments, filter };
+            UpsertTail { upserts: vec![Upsert { target: None, action }], returning }
+        }
+    }
 }
 
 pub(crate) fn where_opt_ret(rule: WhereOptRetRule, span: Span, context: &mut Context<'_>) -> ChangeTail {
-    todo!()
+    match rule {
+        WhereOptRetRule::Empty => ChangeTail::default(),
+        WhereOptRetRule::WhereExpr(filter) => ChangeTail { filter: Some(filter), returning: Vec::new() },
+        WhereOptRetRule::ReturningSelcollist(returning) => ChangeTail { filter: None, returning },
+        WhereOptRetRule::WhereExprReturningSelcollist(filter, returning) => {
+            ChangeTail { filter: Some(filter), returning }
+        }
+    }
+}
+
+/// The columns of an index, a key, or the target of an upsert, which take no NULLS FIRST or NULLS LAST, as
+/// `sqlite3HasExplicitNulls` checks. An earlier refusal stays, since SQLite looks once the statement is whole.
+pub(crate) fn indexed_columns(terms: Vec<OrderingTerm>, context: &mut Context<'_>) -> Vec<IndexedColumn> {
+    if let Some(position) = terms.iter().find_map(|term| term.nulls) {
+        match context.take_error() {
+            Some(error) => context.refuse(error.kind, error.offset),
+            None => context.refuse(ParseErrorKind::UnsupportedNulls { position }, None),
+        }
+    }
+    terms.into_iter().map(|term| IndexedColumn { expression: term.expression, direction: term.direction }).collect()
+}
+
+/// SQLite looks for NULLS in the first clause alone, so what the clauses behind it were refused for does not count.
+fn upsert_target(terms: Vec<OrderingTerm>, filter: Option<Expression>, context: &mut Context<'_>) -> UpsertTarget {
+    if let Some(error) = context.take_error() {
+        if !matches!(error.kind, ParseErrorKind::UnsupportedNulls { .. }) {
+            context.refuse(error.kind, error.offset);
+        }
+    }
+    UpsertTarget { columns: indexed_columns(terms, context), filter }
+}
+
+/// The stack of the parser bounds how many clauses there are, since they come from the last to the first.
+fn put_before(upsert: Upsert, mut tail: UpsertTail) -> UpsertTail {
+    tail.upserts.insert(0, upsert);
+    tail
 }
