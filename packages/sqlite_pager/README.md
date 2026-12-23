@@ -2,9 +2,10 @@
 
 The pager under the port of [SQLite](https://sqlite.org) to Rattle: a database file as numbered pages, read through a
 cache and changed in transactions with savepoints. It writes the rollback journal of SQLite, recovers from the one a
-crash left, and takes the locks of SQLite, so a program with the C library can use the file at the same time. What a
-page holds is up to the layers above, but for the database header. Every fault is an `Err`, never a panic, and no error
-holds a path or content.
+crash left, and takes the locks of SQLite, so a program with the C library can use the file at the same time. A database
+in WAL mode goes through the write-ahead log of [`rattlebell__sqlite_wal`](../sqlite_wal/README.md), and belongs to the
+pager alone meanwhile. What a page holds is up to the layers above, but for the database header. Every fault is an
+`Err`, never a panic, and no error holds a path or content.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -46,7 +47,8 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
 ## API
 
 - `Pager`, one open database. `Pager::open(vfs: SharedVfs, path, options: PagerOptions)` looks at no content yet. It
-  holds an open file, so it has no comparison and no `Debug`. Dropping it rolls back what is open.
+  holds an open file, so it has no comparison and no `Debug`. Dropping it rolls back what is open, and in WAL mode
+  copies the log into the database and deletes it.
   - Transactions: `begin_read`, `begin_write(WriteIntent)`, `commit`, `rollback`, `end_read`, and `transaction`, which
     gives the `TransactionState`. A commit or a rollback goes on with the transaction that reads, until `end_read`.
   - Savepoints: `open_savepoint` gives the index, `release_savepoint(index)`, `rollback_to_savepoint(index)`, and
@@ -55,22 +57,41 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
     `truncate_image(last_page)`, `page_count`, and `geometry`.
   - The database header: `create_database(&NewDatabase)`, `header`, and `update_header(change)` for the fields that
     belong to the layers above. The pager keeps the change counter and the page count.
+  - WAL mode: `convert_to(FormatVersion)` puts the database into it with `WriteAheadLog`, or back with
+    `RollbackJournal`. `checkpoint(CheckpointMode) -> Result<Option<CheckpointOutcome>, PagerError>` copies the log into
+    the database, with `None` for one that is not in WAL mode. Both need that no transaction is open.
   - `settings`, and `change_settings(change)`, whose journal mode and `synchronous` hold from the next write
     transaction on.
 - `PagerOptions { access, settings }` and `PagerSettings { journal_mode, synchronous, cache_limit,
-  busy_timeout_milliseconds }`, whose `Default` is what SQLite starts with.
+  busy_timeout_milliseconds, auto_checkpoint_frames }`, whose `Default` is what SQLite starts with.
 - `JournalMode`: `Delete`, `Truncate`, `Persist`, `Memory`, `Off`. `Synchronous`: `Off`, `Normal`, `Full`, `Extra`.
 - `WriteIntent`: `Reserved` lets others read until the commit, `Exclusive` keeps them out.
-- `PagerError`, with `Display`. After `Busy` a call can be tried again. After `Vfs` in a transaction that writes, only a
-  rollback goes on.
+- `CheckpointMode`, `CheckpointOutcome`, and `WalFault` are those of `rattlebell__sqlite_wal`.
+- `PagerError`, with `Display`. After `Busy` a call can be tried again. After `Vfs` or `Log` in a transaction that
+  writes, only a rollback goes on.
 - `PageImage` is `Arc<Vec<u8>>`, so a page that was read stays as it was when the page changes.
 
 Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
 
 ## Assumptions and limits
 
-- A database in WAL mode is `PagerError::WalMode`, also one with a log beside it that has content. One that only a newer
-  SQLite may write can be read.
+- **A database in WAL mode belongs to one pager.** The index of its log is in memory, as in SQLite under
+  `PRAGMA locking_mode = EXCLUSIVE`. So the pager holds the exclusive lock from its first transaction on, also between
+  transactions, until it is dropped or the database leaves WAL mode. Every other pager and every program with the C
+  library is refused as busy meanwhile, and never reads a state that this log alone knows. What several connections in
+  one process need is in the README of `rattlebell__sqlite_wal`.
+- **A pager that only reads refuses WAL mode** with `PagerError::WalNeedsWrite`. It cannot take the exclusive lock, and
+  a shared one would not keep another program from a checkpoint under it.
+- A log with content opens WAL mode whatever the header of the database says, as in SQLite. One beside an empty database
+  is deleted before the first page is written.
+- An empty database has no header to hold its mode, so `convert_to` answers `PagerError::Empty`: create it first.
+- In WAL mode a commit writes page 1, and counts in it, only where the transaction changed page 1 or the page count.
+- The automatic checkpoint is the last step of a commit, and the drop of the pager copies the log too. A fault of either
+  is passed over: the log stays with every commit, and the next checkpoint or the next pager goes on from there.
+- With `Synchronous::Normal` a power loss may take back the newest commits in WAL mode, each as a whole, back to the
+  last checkpoint. A change of the mode goes over the rollback journal with one sync for its records and their count, so
+  there it relies on a device that writes in order, as every transaction over a journal does at that level.
+- A database that only a newer SQLite may write can be read.
 - A transaction over several attached databases, with its super-journal, cannot be written. The journal of one that a
   program with the C library left is recovered as SQLite does it, but its super-journal is not deleted. A super-journal
   whose name is not UTF-8 is `PagerError::UnknownSuperJournal`, and the journal stays. One the user may not read counts
@@ -80,8 +101,10 @@ Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
   or deleted, since that may be of another database.
 - `JournalMode::Off` has no way back once the file changed, and `JournalMode::Memory` none after a crash. With both, the
   first change deletes a journal that another program left beside the database.
-- A sync that fails after the journal has ended makes `commit` an error although the file has every change, and the
-  rollback after it is `PagerError::RollbackLost`.
+- A fault at the end of the journal, or in the sync behind it, makes `commit` an error although the file has every
+  change. The rollback after it undoes them only where the journal still counts, and is `PagerError::RollbackLost` where
+  it does not or nothing can tell. In WAL mode that error says the same of a commit that failed and cannot be cut out of
+  the log. The next begin finds all of its changes or none.
 - The cache holds `cache_limit` pages, but grows past it while the pages are changed and another program reads, because
   no page goes into the file before that program is done. It is counted in pages, not in bytes.
 - The first 64 KiB of the pages that savepoints need stay in memory, and more go to a temporary file. With
