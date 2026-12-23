@@ -197,7 +197,14 @@ describe('findRuleBreaches of a package root', () =>
     assert.deepEqual(findRootBreaches(root), []);
   });
 
+  it('accepts a public core that the documents hide', () =>
+  {
+    assert.deepEqual(findRootBreaches('//! Files.\n\n#[doc(hidden)]\npub mod core;\nmod error;\n'), []);
+  });
+
   const refusedCases = [
+    { name: 'a public core that the documents show', text: 'mod error;\npub mod core;', line: 2 },
+    { name: 'another public module', text: 'mod error;\n#[doc(hidden)]\npub mod traits;', line: 2 },
     { name: 'a dialect', text: '//! Files.\n#![dialect(Rust)]\nmod error;', line: 2 },
     { name: 'a function', text: 'mod error;\n\npub fn a() {}', line: 3 },
     { name: 'a private use', text: 'mod error;\nuse error::A;', line: 2 },
