@@ -8,8 +8,9 @@ The port follows **SQLite 3.55.0**, released on 2026-12-07 with the source id `c
 ## The parts of the port
 
 The port is large, so it grows package by package. Each folder of `packages/` is one package, published under the scope
-`rattlebell` as `@rattlebell/<folder>`; its crate name is `rattlebell__<folder>`. A package builds on those the table
-names and on no other. "Ready" means that it is complete at version 0.1.0 and waits for its release.
+`rattlebell` as `@rattlebell/<folder>`; its crate name is `rattlebell__<folder>`. The column "Builds on" names the
+direct dependencies of a package, without the prefix `sqlite_`, and `scripts/check.sh` compares it with the manifests.
+"Ready" means that a package is complete at version 0.1.0 and waits for its release.
 
 | Package            | What it holds                                                                             | Builds on              | State   |
 | ------------------ | ----------------------------------------------------------------------------------------- | ---------------------- | ------- |
@@ -23,7 +24,7 @@ names and on no other. "Ready" means that it is complete at version 0.1.0 and wa
 | `sqlite_planner`   | statements to programs: indexes, statistics, joins, triggers, foreign keys, windows       | schema, vm             | planned |
 | `sqlite_functions` | scalar and aggregate functions, dates                                                     | vm                     | planned |
 | `sqlite_json`      | the JSON functions                                                                        | functions              | planned |
-| `sqlite_wal`       | the write-ahead log, for a single process                                                 | vfs, format            | planned |
+| `sqlite_wal`       | the write-ahead log, for a single process; the pager will build on it                     | vfs, format            | planned |
 | `sqlite_fts5`      | full text search                                                                          | planner                | planned |
 | `sqlite_rtree`     | the R-tree                                                                                | planner                | planned |
 | `sqlite`           | the public package: connection, statement, rows                                           | all of the above       | planned |
@@ -61,6 +62,7 @@ Inside this repository every package reaches the build by path, so neither hold 
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
 | `scripts/check-verified-build.sh` | the verified build of every package and the test program, the same on a machine and in CI |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
+| `scripts/rules`                   | the rules of CONTRIBUTING.md that `scripts/check.sh` holds, with their tests              |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI               |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                     |
 
@@ -106,8 +108,9 @@ the machine. On another machine, the run of CI on your pull request gives the ve
    the package folder. No token is stored: bell publishes through the trusted publisher of the package.
 
 A package publishes after the siblings it depends on, since a publish refuses a dependency with no published version in
-its range: in the order of the table above. Push one release tag at a time and wait for its run to end: of the runs that
-wait behind a running publish, GitHub keeps only the newest and cancels the others.
+its range: after each one its row in the table above builds on, whatever the order of the rows. Push one release tag at
+a time and wait for its run to end: of the runs that wait behind a running publish, GitHub keeps only the newest and
+cancels the others.
 
 ## What the owner sets up
 

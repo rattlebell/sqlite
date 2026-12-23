@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
-# argument: the tests of the release scripts in scripts/release pass; every package is wired into the
-# test program, carries the root LICENSE, keeps the rules of CONTRIBUTING.md that no compiler holds, and
-# passes the local rules of a publish; then the test program builds and runs. Exit 0 is a pass.
-# scripts/check-verified-build.sh is the other check.
+# argument: the tests of the scripts in scripts/release and scripts/rules pass; every package is wired into
+# the test program, carries the root LICENSE, keeps what scripts/check-package-rules.mjs holds, which is
+# rules 1, 3, 5, 6 and 7 of CONTRIBUTING.md as far as a search of the code and the manifests can and the
+# column "Builds on" of the README, and passes the local rules of a publish; then the test program builds
+# and runs. Exit 0 is a pass. scripts/check-verified-build.sh is the other check.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -28,8 +29,8 @@ fail() {
   exit 1
 }
 
-step="test the release scripts"
-node --test "$root"/scripts/release/*.test.mjs
+step="test the scripts"
+node --test "$root"/scripts/release/*.test.mjs "$root"/scripts/rules/*.test.mjs
 
 step="find bell"
 [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
@@ -57,21 +58,8 @@ for dir in "$root"/packages/*/; do
     fail "packages/$(basename "$dir")/LICENSE is missing or differs from the root LICENSE"
 done
 
-step="keep the code of the packages to the rules of CONTRIBUTING.md"
-cd "$root"
-# Rule 1: the one file that reaches Linux. The pattern takes the name anywhere in an attribute.
-unconfined=$(grep -rnE --include='*.rt' '#!?\[[^]]*unconfined' packages | grep -v '^packages/sqlite_vfs/src/linux\.rt:' || true)
-[ -z "$unconfined" ] || fail "code outside packages/sqlite_vfs/src/linux.rt is marked unconfined:
-$unconfined"
-# Rule 5: the one package whose calls into std have a requires.
-proofs=$(find packages -name '*.antt' ! -path packages/sqlite_vfs/proofs/Lib.antt)
-[ -z "$proofs" ] || fail "a proof file beside packages/sqlite_vfs/proofs/Lib.antt:
-$proofs"
-# Rule 7: each path of a core file by its first two segments, so a list in braces after crate:: fails too.
-core_edges=$(grep -rnoE --include='*.rt' 'rattlebell__[a-z0-9_]+|crate::[a-z0-9_{*]+|super::super' packages/*/src/core/ 2>/dev/null |
-  grep -vE ':(rattlebell__sqlite_format|crate::core)$' || true)
-[ -z "$core_edges" ] || fail "a core file reaches past sqlite_format and crate::core:
-$core_edges"
+step="keep the packages to the rules of CONTRIBUTING.md and the table of the README"
+node "$root/scripts/check-package-rules.mjs"
 
 # Packs each package in memory and checks it by the rules of a publish, with no login, no request, and no file.
 step="check each package as a publish would"
