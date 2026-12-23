@@ -1,12 +1,13 @@
 const MAX_LINE_LENGTH = 120;
 
+export const capitalizeWord = (word) =>
+{
+  return `${word[0].toUpperCase()}${word.slice(1)}`;
+};
+
 export const toPascalCase = (name) =>
 {
-  return name
-    .toLowerCase()
-    .split('_')
-    .map((word) => `${word[0].toUpperCase()}${word.slice(1)}`)
-    .join('');
+  return name.toLowerCase().split('_').map(capitalizeWord).join('');
 };
 
 // Fills each line of a list as far as it goes.

@@ -24,7 +24,7 @@ export const valueTypes = {
   dbnm: 'Option<Name>',
   defer_subclause: 'bool',
   defer_subclause_opt: 'bool',
-  distinct: 'bool',
+  distinct: 'Option<Quantifier>',
   eidlist: 'Vec<Name>',
   eidlist_opt: 'Vec<Name>',
   expr: 'Expression',
@@ -64,7 +64,7 @@ export const valueTypes = {
   nulls: 'Option<NullsPosition>',
   on_using: 'Option<JoinConstraint>',
   onconf: 'Option<ConflictAction>',
-  oneselect: 'Box<Select>',
+  oneselect: 'SelectDraft',
   orconf: 'Option<ConflictAction>',
   orderby_opt: 'Vec<OrderingTerm>',
   over_clause: 'Over',
@@ -124,9 +124,23 @@ export const valueTypes = {
 // The nonterminals without a value whose rules change the context all the same.
 export const effectSymbols = ['cmdx', 'explain', 'tconscomma', 'tridxby'];
 
-// The nonterminals whose actions concern the tables of SQLite or the text between two tokens alone, which the parser takes
-// from the spans of its symbols.
-export const symbolsWithoutAction = ['createkw', 'lp', 'scantok', 'typename', 'with', 'withnm'];
+// The nonterminals whose actions decide nothing for the tree: they concern the tables of SQLite, the text between two
+// tokens, which the parser takes from the spans of its symbols, or a list alone, which the types of its rules tell.
+export const symbolsWithoutAction = [
+  'createkw',
+  'idlist',
+  'lp',
+  'mvalues',
+  'nexprlist',
+  'returning',
+  'scantok',
+  'trigger_cmd_list',
+  'typename',
+  'values',
+  'windowdefn_list',
+  'with',
+  'wqlist',
+];
 
 // A word of the language names no function.
 export const functionNames = { as: 'alias' };

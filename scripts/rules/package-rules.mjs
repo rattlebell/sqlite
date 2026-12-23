@@ -1,5 +1,6 @@
 // The rules of CONTRIBUTING.md that no compiler holds, and the column "Builds on" of the README.
 
+import { findNestedBlockEnd } from '../text/nested-block.mjs';
 import { parseMarkdownTable } from './markdown-table.mjs';
 
 const UNCONFINED_FILE_PATH = 'packages/sqlite_vfs/src/linux.rt';
@@ -30,23 +31,8 @@ const blankText = (text) =>
   return text.replaceAll(/[^\n]/gu, ' ');
 };
 
-// Block comments nest. null for one that never closes.
-const findBlockCommentEnd = (source, start) =>
-{
-  let depth = 0;
-
-  for (const mark of source.slice(start).matchAll(/\/\*|\*\//gu))
-  {
-    depth += mark[0] === '/*' ? 1 : -1;
-
-    if (depth === 0)
-    {
-      return start + mark.index + mark[0].length;
-    }
-  }
-
-  return null;
-};
+// Block comments nest.
+const blockCommentMarks = { pattern: /\/\*|\*\//gu, opening: '/*' };
 
 // A literal keeps its first and its last character, so it does not vanish from between two words.
 export const blankCommentsAndLiterals = (source) =>
@@ -59,7 +45,8 @@ export const blankCommentsAndLiterals = (source) =>
     tokenPattern.lastIndex = index;
     const token = tokenPattern.exec(source);
     const text = token[0];
-    const blockEnd = token.groups.blockStart === undefined ? null : findBlockCommentEnd(source, index);
+    const blockEnd =
+      token.groups.blockStart === undefined ? null : findNestedBlockEnd(source, index, blockCommentMarks);
 
     if (blockEnd !== null)
     {

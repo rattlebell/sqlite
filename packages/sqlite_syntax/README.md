@@ -62,6 +62,8 @@ The tree:
   `Statement::to_sql() -> Text` prints it.
 - `Select`, `Insert`, `Update`, `Delete`, `CreateTable`, `CreateIndex`, `CreateView`, `CreateTrigger`,
   `CreateVirtualTable`, `DropObject`, and `AlterTable` hold a statement each, with the types of their parts beside them.
+  What a step of a trigger shares with a statement is a part of both: `InsertTarget`, `InsertQuery`, `UpdateChange`, and
+  `DeleteChange`.
 - `Expression { kind: ExpressionKind, span }`. Parentheses are not in the tree: the operands say how it is grouped.
 - `Name` holds a name without its quotes, how it was quoted, and where it stands. SQLite takes a name in double quotes
   that matches no column for a string, and only the schema can tell. `Name::quoted(text)` makes a new one, such as for a
@@ -146,9 +148,9 @@ value where one value is due.
 - `to_sql` prints a tree that `parse` made, or one with names exchanged by `Name::quoted`. What it prints parses to the
   same tree but for the spans. For a tree built another way that is not promised, such as one with a row value of one
   expression.
-- The tree holds what is written, and drops only what means nothing to SQLite: parentheses, comments, RECURSIVE, MATCH
-  and ON INSERT of a foreign key, a constraint name no constraint follows, and the star in `count(*)`, which SQLite
-  calls without arguments.
+- The tree holds what is written, and drops only what means nothing to SQLite: parentheses, comments, RECURSIVE, ALL
+  before the arguments of a function, MATCH and ON INSERT of a foreign key, a constraint name no constraint follows, and
+  the star in `count(*)`, which SQLite calls without arguments.
 - SQLite computes a few forms while it parses: `0 AND x`, `x IN ()`, `x IN (1)`, `1 IS NULL`, and constant rows of
   VALUES. The tree keeps them, and the height of an expression counts them as written. So a statement within a few
   levels of the limit on the depth can be refused here and taken by SQLite, or the other way round. SQLite never looks
