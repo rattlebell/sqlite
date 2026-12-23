@@ -1,0 +1,168 @@
+#![dialect(Rust)]
+
+//! The schemas of a connection, and the order a bare name is looked for in them.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
+
+use rattlebell__sqlite_syntax::Text;
+use rattlebell__sqlite_vm::DatabaseId;
+
+use crate::definition::index::Index;
+use crate::definition::names::known_text;
+use crate::definition::schema::{
+    DatabaseSchema, SCHEMA_TABLE, SCHEMA_TABLE_ALIAS, TEMPORARY_SCHEMA_TABLE, TEMPORARY_SCHEMA_TABLE_ALIAS,
+};
+use crate::definition::table::Relation;
+use crate::definition::trigger::Trigger;
+
+/// The schemas of the databases of a connection. They are shared, so a copy costs little and stays as it was while the
+/// connection goes on to another schema.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Catalog {
+    main: Arc<DatabaseSchema>,
+    temporary: Arc<DatabaseSchema>,
+    /// In the order they were attached.
+    attached: Vec<(DatabaseId, Arc<DatabaseSchema>)>,
+}
+
+impl Catalog {
+    /// The schemas of a connection with nothing attached.
+    pub fn new(main: Arc<DatabaseSchema>, temporary: Arc<DatabaseSchema>) -> Catalog {
+        Catalog { main, temporary, attached: Vec::new() }
+    }
+
+    /// Adds a database behind those that are attached. One that had this number goes.
+    pub fn attach(&mut self, database: DatabaseId, schema: Arc<DatabaseSchema>) {
+        self.detach(database);
+        self.attached.push((database, schema));
+    }
+
+    /// Takes an attached database out. The main and the temporary one stay.
+    pub fn detach(&mut self, database: DatabaseId) {
+        self.attached.retain(|(attached, _)| *attached != database);
+    }
+
+    /// Puts another schema in the place of one that is no longer current. Nothing happens for a database that is not
+    /// there.
+    pub fn replace(&mut self, database: DatabaseId, schema: Arc<DatabaseSchema>) {
+        if database == DatabaseId::MAIN {
+            self.main = schema;
+        } else if database == DatabaseId::TEMPORARY {
+            self.temporary = schema;
+        } else if let Some(attached) = self.attached.iter_mut().find(|(attached, _)| *attached == database) {
+            attached.1 = schema;
+        }
+    }
+
+    /// The schema of a database.
+    pub fn schema(&self, database: DatabaseId) -> Option<&Arc<DatabaseSchema>> {
+        self.databases().find(|(other, _)| *other == database).map(|(_, schema)| schema)
+    }
+
+    /// Every database in the order a bare name is looked for: the temporary one, the main one, and the attached ones.
+    pub fn databases(&self) -> impl Iterator<Item = (DatabaseId, &Arc<DatabaseSchema>)> {
+        let attached = self.attached.iter().map(|(database, schema)| (*database, schema));
+        [(DatabaseId::TEMPORARY, &self.temporary), (DatabaseId::MAIN, &self.main)].into_iter().chain(attached)
+    }
+
+    /// The database of a name. `main` is always the main one, also where that has another name.
+    pub fn find_database(&self, name: &Text) -> Option<DatabaseId> {
+        let named = self.databases().find(|(_, schema)| schema.name().eq_ignore_case(name));
+        match named {
+            Some((database, _)) => Some(database),
+            None => name.eq_ignore_case(&known_text("main")).then_some(DatabaseId::MAIN),
+        }
+    }
+
+    /// The table or the view of a name, in the database that is written before it or in the first that has one.
+    /// `sqlite_schema` and `sqlite_temp_schema` name the schema tables where nothing else has these names. No match for
+    /// a database that is not there. `sqlite3FindTable` in `build.c`.
+    pub fn find_relation(&self, database: Option<&Text>, name: &Text) -> Option<(DatabaseId, &Relation)> {
+        let Some(database) = database else {
+            let found = self.databases().find_map(|(database, schema)| Some((database, schema.find_relation(name)?)));
+            return found.or_else(|| {
+                if name.eq_ignore_case(&known_text(SCHEMA_TABLE_ALIAS)) {
+                    Some((DatabaseId::MAIN, self.main.schema_table()))
+                } else if name.eq_ignore_case(&known_text(TEMPORARY_SCHEMA_TABLE_ALIAS)) {
+                    Some((DatabaseId::TEMPORARY, self.temporary.schema_table()))
+                } else {
+                    None
+                }
+            });
+        };
+        let database = self.find_database(database)?;
+        let schema = self.schema(database)?;
+        if let Some(relation) = schema.find_relation(name) {
+            return Some((database, relation));
+        }
+        let aliases: &[&str] = if database == DatabaseId::TEMPORARY {
+            &[TEMPORARY_SCHEMA_TABLE_ALIAS, SCHEMA_TABLE_ALIAS, SCHEMA_TABLE]
+        } else {
+            &[SCHEMA_TABLE_ALIAS]
+        };
+        let is_schema_table = aliases.iter().any(|alias| name.eq_ignore_case(&known_text(alias)));
+        is_schema_table.then(|| (database, schema.schema_table()))
+    }
+
+    /// The index of a name, looked for as `find_relation` does.
+    pub fn find_index(&self, database: Option<&Text>, name: &Text) -> Option<(DatabaseId, &Arc<Index>)> {
+        self.find_in(database, |schema| schema.find_index(name))
+    }
+
+    /// The trigger of a name, looked for as `find_relation` does.
+    pub fn find_trigger(&self, database: Option<&Text>, name: &Text) -> Option<(DatabaseId, &Arc<Trigger>)> {
+        self.find_in(database, |schema| schema.find_trigger(name))
+    }
+
+    /// The triggers of a table or a view, each with the database it stands in, in the order SQLite sets them off: those
+    /// of the temporary database before those of its own, and of each the newest first. `sqlite3TriggerList` in
+    /// `trigger.c`.
+    pub fn triggers_of(&self, database: DatabaseId, table: &Text) -> Vec<(DatabaseId, &Arc<Trigger>)> {
+        let mut found = Vec::new();
+        if database != DatabaseId::TEMPORARY {
+            for trigger in self.temporary.triggers().iter().rev() {
+                let target = &trigger.table;
+                if !target.name.eq_ignore_case(table) {
+                    continue;
+                }
+                let relation = self.find_relation(target.database.as_ref(), &target.name);
+                if relation.is_some_and(|(owner, _)| owner == database) {
+                    found.push((DatabaseId::TEMPORARY, trigger));
+                }
+            }
+        }
+        let Some(schema) = self.schema(database) else {
+            return found;
+        };
+        for trigger in schema.triggers().iter().rev() {
+            if trigger.table.name.eq_ignore_case(table) && self.is_own(database, trigger) {
+                found.push((database, trigger));
+            }
+        }
+        found
+    }
+
+    /// Whether a trigger is one of a table of its own database.
+    fn is_own(&self, database: DatabaseId, trigger: &Trigger) -> bool {
+        let target = trigger.table.database.as_ref();
+        if database != DatabaseId::TEMPORARY {
+            return true;
+        }
+        self.find_relation(target, &trigger.table.name).is_some_and(|(owner, _)| owner == database)
+    }
+
+    fn find_in<'c, T>(
+        &'c self,
+        database: Option<&Text>,
+        find: impl Fn(&'c DatabaseSchema) -> Option<&'c T>,
+    ) -> Option<(DatabaseId, &'c T)> {
+        match database {
+            None => self.databases().find_map(|(database, schema)| Some((database, find(schema)?))),
+            Some(name) => {
+                let database = self.find_database(name)?;
+                Some((database, find(self.schema(database)?)?))
+            }
+        }
+    }
+}
