@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 import { askForValue, expectAnswer } from '../bench.mjs';
 import { createRandom } from '../random.mjs';
+import { askSqlite, expectFewOtherFaults, expectNoFaults, formatAnswer, parseRefusal } from '../syntax/judging.mjs';
 import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
 import {
   buildCompletenessQuestion,
@@ -11,11 +12,9 @@ import {
   buildStatementQuestion,
   decodeHex,
   decodeStatement,
-  formatErrorPlace,
   hexToStatement,
   joinLinesBehindSemicolon,
   normalizeLineEnds,
-  normalizeShownText,
   statementToHex,
 } from '../syntax/questions.mjs';
 import { findLimitedPrograms, findRefusal, judgeAnswers, parseRefusalTables } from '../syntax/refusals.mjs';
@@ -28,7 +27,6 @@ const LOW_LIMIT = 70;
 const COUNTS_BELOW_LIMIT = 25;
 // The most a statement grows to. The default length of a statement is a billion bytes.
 const MOST_COUNT = 100_000;
-const SHOWN_FAULTS = 10;
 const SHOWN_LENGTH = 400;
 // Of the statements both refuse, the share for which SQLite may name another fault than parse does. It looks names up
 // while it still parses, and so finds a wrong name before a wrong word behind it.
@@ -95,11 +93,6 @@ const openSession = async (bench) =>
   };
 };
 
-const askSqlite = async (session, question) =>
-{
-  return question.parseAnswer(`${await session.sqlite.ask(question.command)}\n`);
-};
-
 // limit is { name, value }, or null for the default of every limit.
 const askParser = async (session, statement, limit) =>
 {
@@ -111,9 +104,8 @@ const askParser = async (session, statement, limit) =>
   if (state === 'refused')
   {
     const [offset, message] = words;
-    const place = formatErrorPlace(statement, offset === '-' ? null : Number(offset));
 
-    return { isTaken: false, message: normalizeShownText(decodeHex(message)), place: place };
+    return parseRefusal(statement, offset, message);
   }
 
   assert.equal(state, 'taken', `no statement in ${decodeStatement(statement)}`);
@@ -147,11 +139,6 @@ const parseStatement = async (session, statement, limit) =>
 const buildQuestion = (parsed, text) =>
 {
   return parsed.hasSchemaText ? buildCreateQuestion(text) : buildStatementQuestion(text);
-};
-
-const formatAnswer = (answer) =>
-{
-  return answer.isTaken ? 'takes it' : `${answer.message}${answer.place}`;
 };
 
 const describeFault = (parsed, sqliteAnswer, reason) =>
@@ -236,12 +223,6 @@ const judgeStatement = async (session, statement, limit = null) =>
   };
 };
 
-const expectNoFaults = (judgements) =>
-{
-  const faults = judgements.flatMap((judgement) => judgement.faults);
-  assert.equal(faults.length, 0, `${faults.length} faults:\n\n${faults.slice(0, SHOWN_FAULTS).join('\n\n')}`);
-};
-
 // seedStep is the step that says where the statements come from.
 const checkStatements = async (session, statements, seedStep) =>
 {
@@ -255,14 +236,12 @@ const checkStatements = async (session, statements, seedStep) =>
 
   // Each fault names its statement, so the commands of the last one say nothing more.
   session.restartSteps(seedStep);
-  expectNoFaults(judgements);
-  const countVerdict = (verdict) => judgements.filter((judgement) => judgement.verdict === verdict).length;
-  const otherFaultCount = countVerdict('refused for another fault');
-  const refusedCount = otherFaultCount + countVerdict('refused');
-  assert.ok(
-    otherFaultCount <= MOST_OTHER_FAULTS * refusedCount,
-    `sqlite3 names another fault than parse for ${otherFaultCount} of ${refusedCount} refused statements`,
+  expectNoFaults(judgements.flatMap((judgement) => judgement.faults));
+  const pickVerdict = (verdict) => judgements.filter((judgement) => judgement.verdict === verdict);
+  const others = pickVerdict('refused for another fault').map((judgement) =>
+    [judgement.parserAnswer, judgement.sqliteAnswer].map(formatAnswer).join('\nsqlite3: '),
   );
+  expectFewOtherFaults(others, others.length + pickVerdict('refused').length, MOST_OTHER_FAULTS);
 
   return judgements;
 };
@@ -302,7 +281,7 @@ const checkLimit = async (session, growth, value, limit) =>
   {
     const statement = hexToStatement(await askForValue(session.syntax, `growth ${growth.index} ${count}`));
     const judgement = await judgeStatement(session, statement, limit);
-    expectNoFaults([judgement]);
+    expectNoFaults(judgement.faults);
     const { parserAnswer, sqliteAnswer } = judgement;
     const programs = findLimitedPrograms(session.refusalTables, growth.message, parserAnswer, sqliteAnswer);
     assert.ok(['both', 'neither'].includes(programs), `${programs} keeps to ${subject} for the count ${count}`);
