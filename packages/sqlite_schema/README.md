@@ -1,13 +1,255 @@
 # @rattlebell/sqlite_schema
 
 The schema of a [SQLite 3](https://sqlite.org/schematab.html) database in memory for Rattle: what its CREATE texts
-define, what each name of a statement means against it, and what a statement that changes it has to do. A statement or a
-schema that SQLite refuses is an `Err` with the message of SQLite, never a panic.
+define, what each name of a statement means against it, and what a statement that changes it has to do. It reads the
+schema table and writes nothing: a change is a value that says which rows, trees, and records have to change, for the
+package that builds programs. A statement or a schema that SQLite refuses is an `Err` with the message of SQLite, never
+a panic.
 
 **An error can hold names and text of the statement and of the schema**, exactly where the message of SQLite does, such
 as in `no such column: x`. Treat it as you treat the statement and the schema, which can hold personal data.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+
+## Example
+
+```rust
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{Collation, SchemaFormat, TextEncoding};
+use rattlebell__sqlite_functions::{FunctionRegistry, FunctionSettings};
+use rattlebell__sqlite_schema::{
+    prepare, BoundStatement, Catalog, Collations, DatabaseSchema, Environment, ModuleRequest, ModuleTable, Modules,
+    SchemaHeader, SchemaRow, SchemaSettings,
+};
+use rattlebell__sqlite_syntax::Text;
+
+struct BuiltInCollations;
+
+impl Collations for BuiltInCollations {
+    fn find(&self, name: &Text) -> Option<Collation> {
+        match name.to_string().to_ascii_uppercase().as_str() {
+            "BINARY" => Some(Collation::Binary),
+            "NOCASE" => Some(Collation::NoCase),
+            "RTRIM" => Some(Collation::RTrim),
+            _ => None,
+        }
+    }
+}
+
+struct NoModules;
+
+impl Modules for NoModules {
+    fn declare(&self, _request: &ModuleRequest<'_>) -> Result<Option<ModuleTable>, Text> {
+        Ok(None)
+    }
+
+    fn find_eponymous(&self, _name: &Text) -> Option<ModuleTable> {
+        None
+    }
+
+    fn is_shadow_name(&self, _module: &Text, _suffix: &Text) -> bool {
+        false
+    }
+}
+
+let functions = FunctionRegistry::new(FunctionSettings::default());
+let environment = Environment {
+    functions: &functions,
+    collations: &BuiltInCollations,
+    modules: &NoModules,
+    authorizer: None,
+    settings: SchemaSettings::default(),
+};
+
+// What the schema table holds after `CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE)`.
+let row = |rowid, kind, name, root, sql| SchemaRow {
+    rowid,
+    kind: Text::new(kind),
+    name: Text::new(name),
+    table_name: Text::new("t"),
+    root: Some(root),
+    sql,
+};
+let rows = vec![
+    row(1, "table", "t", 2, Text::new("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE)")),
+    row(2, "index", "sqlite_autoindex_t_1", 3, None),
+];
+let format = SchemaFormat::new(4).unwrap();
+let header = SchemaHeader { cookie: 1, format, encoding: TextEncoding::Utf8, page_count: 3 };
+let main = DatabaseSchema::from_rows(Text::new("main").unwrap(), rows, header, &environment).unwrap();
+let temporary = DatabaseSchema::empty(Text::new("temp").unwrap(), header);
+let catalog = Catalog::new(Arc::new(main), Arc::new(temporary));
+
+let query = prepare(b"SELECT * FROM t WHERE b = 'x'", &catalog, &environment).unwrap().statement.unwrap();
+let BoundStatement::Select(select) = query.kind else { panic!("no query") };
+let names: Vec<String> = select.columns.iter().map(|column| column.name.to_string()).collect();
+assert_eq!(names, ["a", "b"]);
+
+let error = prepare(b"SELECT c FROM t", &catalog, &environment).unwrap_err();
+assert_eq!(error.to_string(), "no such column: c");
+assert_eq!(error.offset, Some(7));
+
+let change = prepare(b"CREATE INDEX i ON t(b)", &catalog, &environment).unwrap().statement.unwrap();
+let BoundStatement::Schema(plan) = change.kind else { panic!("no change of the schema") };
+assert_eq!(plan.databases[0].added_rows[0].sql, Text::new("CREATE INDEX i ON t(b)"));
+assert_eq!(plan.databases[0].cookie, 2);
+```
+
+## API
+
+The schema:
+
+- `DatabaseSchema::from_rows(name, rows, header, &environment)` makes the schema of one database from the rows of its
+  schema table, and `read(&mut btree, name, &environment)` fetches them from the trees first. `empty` is that of a
+  database nothing was put into yet. It holds each `Table`, `View`, `VirtualTable`, `Index`, and `Trigger`.
+- `Catalog` holds the schemas of a connection: `new(main, temporary)`, `attach`, `detach`, and `replace`.
+  `find_relation`, `find_index`, and `find_trigger` look a name up as SQLite does: in the temporary database first, then
+  in the main one, then in those that are attached.
+- `Table` says what its CREATE means: each `Column` with its affinity, collation, and `ColumnValue`, the `RowKey`, the
+  indexes, the CHECK constraints, and the foreign keys. An expression of it stands there as a tree of `sqlite_syntax`;
+  `BoundTable` holds the bound one.
+- `read_schema_pragma(pragma, database, argument, &catalog, &environment)` gives the rows of `table_info`,
+  `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, and `foreign_key_list`.
+
+Statements:
+
+- `prepare(text, &catalog, &environment)` takes the first statement of a text and gives a `Prepared` with the `tail`, as
+  `sqlite3_prepare_v2` does. It changes nothing.
+- `PreparedStatement` holds a `BoundStatement`, the parameters, the databases it uses with the cookie of each, and what
+  its parts share: the common tables and the programs of triggers and foreign keys.
+- `BoundSelect`, `BoundInsert`, `BoundUpdate`, and `BoundDelete` are trees in which every name is bound. `SchemaPlan`
+  says what CREATE, DROP, and ALTER TABLE have to do, database by database.
+- `SchemaError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte
+  `sqlite3_error_offset` gives.
+
+What the caller hands in, an `Environment`:
+
+- `Functions` finds the function of a call. The `FunctionRegistry` of `sqlite_functions` is one.
+- `Collations` finds a collation, the three of SQLite among them.
+- `Modules` declares virtual tables. `DeclaredTable::parse` reads the CREATE TABLE a module declares its columns with.
+- `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
+- `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
+
+Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. What a bound statement or a `SchemaPlan`
+consists of can hold a function, a collation, or an `f64`, so these types have no comparison; `NewTreeId`, `NewTree`,
+`AddedRow`, `ChangedRow`, `ModuleCall`, the ids, and `RowReference` and `RowField` have one. `Environment` holds
+traits, and `PragmaRows` values, so it has the loose `PartialEq` alone.
+
+## What the packages above can rest on
+
+- **When a schema is old.** A schema belongs to one cookie. A program names the cookie of each database in
+  `PreparedStatement::databases`; where the machine finds another one, the caller reads the schema again, puts it into
+  the catalog with `replace`, and prepares the statement anew. `DatabaseSchema::is_current` compares.
+- **No name is left to look up.** A column is a `SourceId` with a place in the table, a star is written out, a view and
+  a common table are queries, and an operator that is a function, such as LIKE or `->`, is a call. `CommonTableId` and
+  `RowProgramId` are places in the lists of the statement.
+- **One source can stand twice.** Where the alias of a result stands for its expression, the subqueries in it are there
+  twice with the same `SourceId`s, so whoever plans both opens cursors for each.
+- **Conversions and collations are settled.** Each comparison has its `ComparisonRule`, which says what both sides are
+  converted by and what they compare by. A collation the connection lacks is an error only once it compares:
+  `BoundCollation::require` gives it.
+- **What a definition gets wrong counts late.** SQLite takes a table whose CHECK calls a function that is not there, and
+  refuses the INSERT. So such an expression is `BoundExpressionKind::MissingFunction` or `Refused`, and the planner
+  raises the fault once it writes instructions for it. A table with either can still be read.
+- **Generated columns can loop.** SQLite looks for a loop only when it makes a table, so a stored schema can hold one.
+  Whoever computes generated columns has to notice, and gives `DefinitionFault::GeneratedColumnLoop`.
+- **Programs of rows can repeat.** A trigger that sets itself off is one entry of `PreparedStatement::row_programs`. The
+  depth is counted when it runs, against `SchemaSettings::trigger_depth`.
+- **Statistics.** This package reads none. ANALYZE writes them, so they have to be read again behind it.
+
+What a connection has to bring:
+
+- **`match`.** The registry of `sqlite_functions` does not have it. SQLite puts a function in its place that fails when
+  it runs, so the connection registers one, or `a MATCH b` is `no such function: match`.
+- **`SchemaSettings::defers_foreign_keys`** follows `PRAGMA defer_foreign_keys`, and each COMMIT and ROLLBACK turns it
+  off.
+- **The encoding of an attached database** has to be that of the main one; `sqlite_vm` refuses the others.
+
+## Changes of the schema
+
+A `DatabaseChange` lists what has to happen in one database, in the order of its fields:
+
+1. the DELETE that DROP TABLE begins with under foreign keys;
+2. the changes of `sqlite_sequence` and `sqlite_stat1` to `sqlite_stat4`;
+3. the format and the encoding of a new database, and the trees to make;
+4. the rows of the schema table that come, change, and go;
+5. the checks that every present row has to pass, each with its message;
+6. the work on the data: an index to fill, a table to fill from a query, a column to take out of each record;
+7. the trees to drop, the largest root first;
+8. what a module of a virtual table has to be told;
+9. the next cookie.
+
+The plan is the only home of these facts, and one executor above carries them out, simple ones too: with a second one
+here, the order of the writes and the roots that move under auto-vacuum would have two homes. Once a plan is carried
+out, the schema is read again from its rows, as after a change of another connection. Where SQLite writes in another
+order, the comment of the field says so.
+
+IF EXISTS and IF NOT EXISTS with nothing to do give a plan without a database. REINDEX and ANALYZE are statements of
+their own, since they change no definition.
+
+## Protection
+
+- **Names.** A name that begins with `sqlite_` cannot be made, unless `PRAGMA writable_schema` is on.
+- **Defensive mode** takes back what `writable_schema` gives, and refuses a write to a shadow table and the CREATE of a
+  name that is one.
+- **Trust.** Without `PRAGMA trusted_schema`, a view, a trigger, or another text of the schema can call only functions
+  and name only virtual tables that are `Trust::Innocuous`; `Trust::DirectOnly` never stands there.
+- **The authorizer** is asked while a statement is prepared, in the order of SQLite, with the same codes and arguments.
+  `Authorization::Ignore` for a part of a CREATE, a DROP, or an ALTER TABLE leaves the whole statement undone. SQLite
+  can stop half way there, such as with a table whose index has no row.
+- **The schema of a file is hostile.** It comes through the same parser and the same bounds as a statement.
+
+## Messages that are due elsewhere
+
+SQLite gives these while it prepares a statement, and `prepare` takes each such statement, because only the plan of the
+query decides:
+
+| Message of SQLite                                                                                  | What decides it                                                |
+| -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `no query solution`                                                                                | whether the index of INDEXED BY serves the query               |
+| `too many RIGHT JOINs`                                                                             | the plan of the query                                          |
+| `at most … tables in a join`                                                                       | the tables with those of the subqueries merged into the query  |
+| `too many FROM clause terms, max: …`                                                               | the same                                                       |
+| `more than … aggregate terms`                                                                      | the aggregates and the columns the planner gathers for a group |
+
+The values of a PRAGMA are not judged here either: `BoundStatement::Pragma` hands them to the connection.
+
+## Limits
+
+Hostile input is an error, never a panic. Beside the limits of SQLite, which `SchemaSettings::limits` holds as far as
+the parser has them:
+
+- **The size of a bound statement.** A statement has at most 1,000,000 bound expressions and sources, with those of the
+  views, common tables, and triggers it uses, else `TooLarge`. SQLite has no such bound: a dozen views that each read
+  the one before it twice are small texts and a tree without end.
+- **The depth of a bound statement.** Expressions and queries nest at most 4000 levels, with those of the views, else
+  `TreeTooDeep`, so that no walk over the tree overflows a stack of 8 MB.
+- **The size of a schema.** The rows of a schema table cannot be longer than its file. The copies of keys and names that
+  its indexes make take at most 100 MB, and it has at most 10,000,000 objects.
+- Every map over names is an ordered one, so no choice of names makes a lookup slow.
+
+## What differs from SQLite
+
+- **Of two faults in one statement** the other one can be reported. A syntax error always goes first, since the whole
+  statement is parsed before a name is looked up. A fault in what SQLite computes away, such as behind `0 AND`, can
+  count here and not there, or the other way round.
+- **`EXISTS (SELECT (1, 2))`** is refused, and SQLite takes it.
+- **The depth of nested queries.** SQLite adds the heights of the expressions around a query to those in it, so it can
+  refuse a few deeply nested ones that are taken here.
+- **Damaged roots.** A table or an index with the root 0, or an index with the root 1, is `invalid rootpage`. SQLite
+  takes it, and fails later or reads the wrong tree.
+- **Names in broken UTF-16** hold U+FFFD for a surrogate without its other half.
+- **A result column whose name is there three times already** gets the next number that is free. SQLite takes a random
+  one.
+- **A temporary trigger on a bare table name** follows that name whenever a schema is read. SQLite keeps the table it
+  had until it reads the temporary schema again.
+- **Five or more temporary triggers on tables of other databases** run in the order they were made. SQLite takes the
+  order of its hash table.
+- **`PRAGMA table_list`** has its rows in the order of the catalog, where SQLite has that of its hash table.
+- **AUTOINCREMENT over a view named `sqlite_sequence`, and DROP TABLE beside a view named `sqlite_stat1`**, which only
+  `writable_schema` can make, take the view for no table of statistics; SQLite tries to write it and fails.
+- **`match`, `regexp`, and the functions SQLite has for its own tests** are the affair of the registry.
 
 ## License
 
