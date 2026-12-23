@@ -134,10 +134,11 @@ const sourceSearches = [
   },
 ];
 
-// At most one breach, at the first place that is neither a mod line nor a pub use line.
+// At most one breach, at the first place that is no mod line, no pub use line, and not the hidden public core.
 const findRootBreaches = (path, code) =>
 {
-  const allowedLines = /^(?:\s*(?:mod\s+\w+\s*;|pub\s+use\s[\w\s:{},*]+;))*\s*/u.exec(code)[0];
+  const allowedLines =
+    /^(?:\s*(?:mod\s+\w+\s*;|#\[doc\(hidden\)\]\s*pub\s+mod\s+core\s*;|pub\s+use\s[\w\s:{},*]+;))*\s*/u.exec(code)[0];
 
   if (allowedLines.length === code.length)
   {
