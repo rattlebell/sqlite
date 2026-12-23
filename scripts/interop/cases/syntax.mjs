@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { expectAnswer } from '../bench.mjs';
+import { askForValue, expectAnswer } from '../bench.mjs';
 import { createRandom } from '../random.mjs';
 import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
 import {
@@ -59,15 +59,6 @@ const hexToStatement = (hex) =>
 const statementToHex = (statement) =>
 {
   return Buffer.from(statement, 'latin1').toString('hex');
-};
-
-// The value of a command that cannot fail.
-const askForValue = async (syntax, command) =>
-{
-  const [status, value] = (await syntax.ask(command)).split(' ');
-  assert.equal(status, 'ok', `the answer to "${command}"`);
-
-  return value;
 };
 
 // Each statement of tests/src/sqlite_syntax/corpus.rt with the message it is refused with, or null.
