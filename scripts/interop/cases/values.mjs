@@ -323,7 +323,7 @@ const findStoredDifferences = async (bench, operands) =>
 {
   const { sqlite, values, layout, encoding, wordsOfColumns } = operands;
   const root = await sqlite.ask("SELECT rootpage FROM sqlite_schema WHERE name = 'operands';");
-  const trees = await bench.startTrees(layout);
+  const trees = await bench.startTrees('trees', layout);
   await expectAnswer(trees, 'begin read', 'ok');
   const rows = (await askForValue(trees, `rows table ${root}`)).split(';');
   await expectAnswer(trees, 'end', 'ok');

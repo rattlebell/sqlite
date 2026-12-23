@@ -28,6 +28,9 @@ const readSqliteAnswer = async (readLine) =>
   return lines.join('\n');
 };
 
+// Whether sqlite3 answered that another connection holds the lock it needs.
+export const isSqliteBusy = (answer) => /\berror near line \d+: database is locked(?: \(5\))?$/iu.test(answer);
+
 const toDatabasePaths = (databasePath) =>
 {
   return {
@@ -122,10 +125,11 @@ export const openBench = async (programs) =>
     // Works on texts alone, without the database.
     startSyntax: () => startTestProgram('syntax'),
 
-    // An empty database takes layout, and one with pages keeps its own.
-    startTrees: async (layout) =>
+    // commandSet is trees or programs, which share the commands that work on trees. An empty database takes layout, and
+    // one with pages keeps its own.
+    startTrees: async (commandSet, layout) =>
     {
-      const trees = startTestProgram('trees');
+      const trees = startTestProgram(commandSet);
       await openTrees(trees, layout);
 
       return trees;

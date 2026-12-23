@@ -36,7 +36,8 @@ const loadSqliteEntries = async (sqlite, model) =>
   return entriesByTree;
 };
 
-// The trees give the entries that sqlite3 gave, in the same order, and find the database sound.
+// trees, which is either set of commands, gives the entries that sqlite3 gave, in the same order, and finds the
+// database sound.
 const expectTreesEntries = async (trees, encoding, entriesByTree) =>
 {
   await expectAnswer(trees, 'begin read', 'ok');
@@ -73,14 +74,20 @@ const startBatches = (bench, layout, seed) =>
   return { model: model, applyNext: applyNext };
 };
 
-// Applies one batch by each writer in turn, 'sqlite3' or 'trees', and compares after each round of checkedRounds.
+// Applies one batch by each writer in turn, 'sqlite3', 'trees', or 'programs', and compares after each round of
+// checkedRounds.
 const checkBatches = async (bench, params) =>
 {
   const { layout, seed, writers, checkedRounds } = params;
   const { model, applyNext } = startBatches(bench, layout, seed);
   const sqlite = bench.startSqlite();
-  const trees = await bench.startTrees(layout);
-  const stores = { sqlite3: createSqliteStore(sqlite), trees: createTreesStore(trees, layout.encoding) };
+  const readers = [await bench.startTrees('trees', layout), await bench.startTrees('programs', layout)];
+  const [trees, programs] = readers;
+  const stores = {
+    sqlite3: createSqliteStore(sqlite),
+    trees: createTreesStore(trees, layout.encoding),
+    programs: createTreesStore(programs, layout.encoding),
+  };
 
   if (writers[0] === 'sqlite3')
   {
@@ -93,7 +100,12 @@ const checkBatches = async (bench, params) =>
 
     if (checkedRounds.includes(round))
     {
-      await expectTreesEntries(trees, layout.encoding, await loadSqliteEntries(sqlite, model));
+      const entriesByTree = await loadSqliteEntries(sqlite, model);
+
+      for (const reader of readers)
+      {
+        await expectTreesEntries(reader, layout.encoding, entriesByTree);
+      }
     }
   }
 };
@@ -115,12 +127,13 @@ const checkBatchesBetweenKills = async (bench, layout, seed) =>
     const entriesByTree = await loadSqliteEntries(sqlite, model);
     await sqlite.kill();
 
-    const treesToCheck = await bench.startTrees(layout);
+    const [checkingSet, writingSet] = i % 2 === 0 ? ['trees', 'programs'] : ['programs', 'trees'];
+    const treesToCheck = await bench.startTrees(checkingSet, layout);
     await expectTreesEntries(treesToCheck, layout.encoding, entriesByTree);
     await treesToCheck.kill();
     assert.ok(existsSync(bench.walPath), 'a kill leaves the log');
 
-    const treesToWrite = await bench.startTrees(layout);
+    const treesToWrite = await bench.startTrees(writingSet, layout);
     await applyNext(createTreesStore(treesToWrite, layout.encoding));
     await treesToWrite.kill();
     assert.ok(existsSync(bench.walPath), 'a kill leaves the log');
@@ -148,17 +161,33 @@ const formatLayout = (layout) =>
   return `${pageSize} bytes, ${reserved} reserved, ${encoding}, auto-vacuum ${autoVacuum}`;
 };
 
-const createSingleWriterCase = (layout, seed, writer) =>
-{
-  const params = { layout: layout, seed: seed, writers: [writer, writer, writer], checkedRounds: [2] };
+const writerNames = ['sqlite3', 'trees', 'programs'];
 
-  return {
-    name: `rows: written by ${writer}, ${formatLayout(layout)}`,
-    run: (bench) => checkBatches(bench, params),
-  };
+// Each writer writes one round, and the first one makes the file. The two cases of a layout begin with different
+// writers and go round in opposite ways. The first writer moves on with the encoding as well as with the auto-vacuum
+// mode, so that each one makes files of every mode.
+const createLayoutCases = (layout, seed) =>
+{
+  const first = seed + Math.floor(seed / autoVacuumModes.length);
+
+  return [
+    [0, 1, 2],
+    [1, 0, 2],
+  ].map((places) =>
+  {
+    const writers = places.map((place) => writerNames[(first + place) % writerNames.length]);
+    const params = { layout: layout, seed: seed, writers: writers, checkedRounds: [2] };
+
+    return {
+      name: `rows: written by ${writers.join(', ')}, ${formatLayout(layout)}`,
+      run: (bench) => checkBatches(bench, params),
+    };
+  });
 };
 
-const TURN_COUNT = 12;
+// Each writer follows each other one once in six rounds.
+const turnOrder = ['sqlite3', 'trees', 'programs', 'sqlite3', 'programs', 'trees'];
+const TURN_COUNT = 2 * turnOrder.length;
 
 const createTurnsCase = (autoVacuum, seed) =>
 {
@@ -167,7 +196,7 @@ const createTurnsCase = (autoVacuum, seed) =>
   const params = {
     layout: layout,
     seed: seed,
-    writers: rounds.map((round) => (round % 2 === 0 ? 'sqlite3' : 'trees')),
+    writers: rounds.map((round) => turnOrder[round % turnOrder.length]),
     checkedRounds: rounds,
   };
 
@@ -186,8 +215,7 @@ const createKillsCase = (pageSize, seed) =>
 };
 
 export const rowCases = [
-  ...layouts.map((layout, seed) => createSingleWriterCase(layout, seed, 'sqlite3')),
-  ...layouts.map((layout, seed) => createSingleWriterCase(layout, seed, 'trees')),
+  ...layouts.flatMap(createLayoutCases),
   ...autoVacuumModes.map(createTurnsCase),
   ...[65536, 4096, 512].map(createKillsCase),
 ];
