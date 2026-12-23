@@ -53,7 +53,7 @@ export const valueTypes = {
   insert_cmd: 'Option<ConflictAction>',
   joinop: 'JoinOperator',
   key_opt: 'Option<Expression>',
-  likeop: '(LikeOperator, bool)',
+  likeop: '(Token, bool)',
   limit_opt: 'Option<RowLimit>',
   minus_num: 'Number',
   multiselect_op: 'CompoundOperator',
