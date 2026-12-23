@@ -24,12 +24,12 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 | `sqlite_planner`   | statements to programs: indexes, statistics, joins, triggers, foreign keys, windows       | schema, vm             | planned |
 | `sqlite_functions` | scalar and aggregate functions, dates                                                     | vm                     | planned |
 | `sqlite_json`      | the JSON functions                                                                        | functions              | planned |
-| `sqlite_wal`       | the write-ahead log, for a single process; the pager will build on it                     | vfs, format            | planned |
+| `sqlite_wal`       | the write-ahead log, for a single process: frames, transactions, recovery, checkpoints    | vfs, format            | ready   |
 | `sqlite_fts5`      | full text search                                                                          | planner                | planned |
 | `sqlite_rtree`     | the R-tree                                                                                | planner                | planned |
 | `sqlite`           | the public package: connection, statement, rows                                           | all of the above       | planned |
 
-A database in WAL mode is refused with an error that says so until `sqlite_wal` is there.
+A database in WAL mode is refused with an error that says so until `sqlite_pager` builds on `sqlite_wal`.
 
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of

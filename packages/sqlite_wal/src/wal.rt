@@ -1,0 +1,270 @@
+#![dialect(Rust)]
+
+use rattlebell__sqlite_format::{PageGeometry, PageNumber};
+use rattlebell__sqlite_vfs::{OpenFile, SharedVfs};
+
+use crate::checkpoint::back_fill;
+use crate::core::checkpoint_plan::{CheckpointMode, CheckpointOutcome};
+use crate::core::log_format::{stated_checksum, FrameHeader, LogHeader, FRAME_HEADER_LENGTH, LOG_HEADER_LENGTH};
+use crate::core::log_recovery::LogRecovery;
+use crate::core::log_state::{LogState, PagePlace};
+use crate::core::wal_fault::WalFault;
+use crate::core::wal_sync::WalSync;
+use crate::core::wal_transaction::{LogWriter, WalTransaction};
+use crate::error::WalError;
+use crate::log_file::LogFile;
+
+/// The write-ahead log of a database: the pages of the committed transactions that the database file does not have yet.
+///
+/// It knows the frames of the file in memory alone, so whoever has it holds the exclusive lock on the database file
+/// from before `open` until after `close`. Dropping it leaves the file as a crash would, and loses no commit.
+pub struct Wal {
+    vfs: SharedVfs,
+    file: LogFile,
+    state: LogState,
+}
+
+impl Wal {
+    /// Opens the log at `path` of the database at `database_path`, or creates an empty one. What a crash left in it
+    /// counts up to the last commit before the first frame that is torn, damaged, or of an older log.
+    pub fn open(vfs: SharedVfs, path: &str, database_path: &str) -> Result<Wal, WalError> {
+        let mut file = LogFile::open(vfs.clone(), path, database_path)?;
+        let state = recover(&mut file)?;
+        Ok(Wal { vfs, file, state })
+    }
+
+    /// The committed frames of the log.
+    pub fn frame_count(&self) -> u32 {
+        self.state.committed().frame
+    }
+
+    /// The size of the pages in the committed frames, or `None` without one.
+    pub fn page_size(&self) -> Option<usize> {
+        self.state.header().filter(|_| self.frame_count() > 0).map(|header| header.geometry.page_size())
+    }
+
+    /// Begins a transaction that sees the last commit, whatever others commit until it ends.
+    pub fn begin_read(&mut self) -> WalTransaction {
+        self.state.begin_read()
+    }
+
+    /// Ends `transaction`, and rolls it back before where it still writes. After an error it has ended too, and
+    /// `roll_back` says what is left.
+    pub fn end(&mut self, mut transaction: WalTransaction) -> Result<(), WalError> {
+        let answer = if transaction.writer.is_some() { self.roll_back(&mut transaction) } else { Ok(()) };
+        self.state.end(transaction);
+        answer
+    }
+
+    /// The bytes of `page` as `transaction` sees it, or `None` where the database file has them.
+    pub fn read_page(&mut self, transaction: &WalTransaction, page: PageNumber) -> Result<Option<Vec<u8>>, WalError> {
+        let frame = self.state.find_frame(transaction, page);
+        let Some((header, frame)) = self.state.header().zip(frame) else { return Ok(None) };
+        let mut image = vec![0; header.geometry.page_size()];
+        self.file.read_written(&mut image, image_offset(header, frame))?;
+        Ok(Some(image))
+    }
+
+    /// Lets `transaction` write pages of `geometry`, until it commits or rolls back. One transaction writes at a time.
+    pub fn begin_write(
+        &mut self,
+        transaction: &mut WalTransaction,
+        geometry: PageGeometry,
+        sync: WalSync,
+    ) -> Result<(), WalError> {
+        if !self.state.is_newest(transaction) {
+            return Err(WalError::Stale);
+        }
+        if self.state.has_writer() {
+            return Err(WalError::Busy);
+        }
+        let mut random = [0; 8];
+        self.vfs.fill_random(&mut random)?;
+        Ok(self.state.begin_write(transaction, geometry, sync, random)?)
+    }
+
+    /// Writes `pages` before the commit, so that the caller need not keep them. The transaction reads them back, and
+    /// may write each of them again.
+    pub fn append(
+        &mut self,
+        transaction: &mut WalTransaction,
+        pages: &[(PageNumber, &[u8])],
+    ) -> Result<(), WalError> {
+        require_writer(transaction)?;
+        for (page, image) in pages {
+            self.write_page(transaction, *page, image, None)?;
+        }
+        Ok(())
+    }
+
+    /// Writes `pages` and commits what the transaction wrote, with a database that ends with `last_page`. The
+    /// transaction reads on and sees its own commit.
+    ///
+    /// Without `pages` the last frame of the transaction is written once more, as the one that commits. Without any
+    /// frame there is nothing to commit, so a change of `last_page` has to come with a page, as page 1 that states it.
+    /// Every page the database gains has to be among those written. After an error only `roll_back` or `end` goes on.
+    pub fn commit(
+        &mut self,
+        transaction: &mut WalTransaction,
+        pages: &[(PageNumber, &[u8])],
+        last_page: PageNumber,
+    ) -> Result<(), WalError> {
+        self.append(transaction, &pages[..pages.len().saturating_sub(1)])?;
+        let writer = require_writer(transaction)?;
+        if pages.is_empty() && writer.place.frame == self.frame_count() {
+            self.state.forget_writer(transaction);
+            return Ok(());
+        }
+        writer.may_be_committed = true;
+        let place = match pages.last() {
+            Some((page, image)) => Some(self.write_page(transaction, *page, image, Some(last_page))?),
+            None => None,
+        };
+        let Some(writer) = transaction.writer.as_mut() else { return Err(WalError::NotWriting) };
+        if !matches!(place, Some(PagePlace::Append(_))) {
+            writer.unseal(writer.place.frame);
+        }
+        self.seal(writer, last_page)?;
+        if writer.sync.covers_commits() {
+            self.file.sync()?;
+        }
+        self.state.note_commit(transaction, last_page);
+        Ok(())
+    }
+
+    /// Undoes what `transaction` wrote; it reads on as before. After an error the log may still hold a commit that
+    /// failed: drop the `Wal` then, and the next `open` finds out.
+    pub fn roll_back(&mut self, transaction: &mut WalTransaction) -> Result<(), WalError> {
+        let Some(writer) = &transaction.writer else { return Err(WalError::NotWriting) };
+        let (may_be_committed, sync) = (writer.may_be_committed, writer.sync);
+        self.state.forget_writer(transaction);
+        let Some(header) = self.state.header().filter(|_| may_be_committed) else { return Ok(()) };
+        // The caller is told that the transaction is undone, so no crash may bring it back.
+        self.file.truncate(header.frame_offset(self.state.committed().frame + 1))?;
+        if sync.keeps_order() {
+            self.file.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Copies the committed pages into the file of the `database`, as far as the open transactions let it. Where
+    /// `CheckpointOutcome::is_busy` says that they kept it from what `mode` asks for, it did what it could.
+    pub fn checkpoint(
+        &mut self,
+        database: &mut OpenFile,
+        mode: CheckpointMode,
+        sync: WalSync,
+    ) -> Result<CheckpointOutcome, WalError> {
+        back_fill(&mut self.file, &mut self.state, database, sync)?;
+        let outcome = self.state.checkpoint_outcome(mode);
+        if mode == CheckpointMode::Truncate && !outcome.is_busy {
+            self.file.truncate(0)?;
+            self.state.note_truncation();
+            return Ok(self.state.checkpoint_outcome(mode));
+        }
+        Ok(outcome)
+    }
+
+    /// Copies every committed page into the file of the `database` and deletes the log. With a transaction that has not
+    /// ended it is `WalError::Busy`. After an error no commit is lost, and the log may still be there.
+    pub fn close(mut self, database: &mut OpenFile, sync: WalSync) -> Result<(), WalError> {
+        if self.checkpoint(database, CheckpointMode::Full, sync)?.is_busy {
+            return Err(WalError::Busy);
+        }
+        Ok(self.file.delete(sync)?)
+    }
+
+    /// Writes `image` as `page` where it belongs, and says where that was. A new frame commits with `last_page`, unless
+    /// frames before it wait to be sealed: until then a crash could find their old images under a valid checksum.
+    fn write_page(
+        &mut self,
+        transaction: &mut WalTransaction,
+        page: PageNumber,
+        image: &[u8],
+        last_page: Option<PageNumber>,
+    ) -> Result<PagePlace, WalError> {
+        let place = self.state.place_page(transaction, page)?;
+        let Some(writer) = transaction.writer.as_mut() else { return Err(WalError::NotWriting) };
+        self.write_header(writer.sync)?;
+        let Some(header) = self.state.header() else { return Err(WalError::NotWriting) };
+        if image.len() != header.geometry.page_size() {
+            return Err(WalError::Fault(WalFault::PageSize));
+        }
+        match place {
+            PagePlace::Overwrite(frame) => {
+                writer.unseal(frame);
+                self.file.write_at(image, image_offset(header, frame))?;
+            }
+            PagePlace::Append(frame) => {
+                let last_page = last_page.filter(|_| writer.first_unsealed.is_none());
+                let (start, checksum) =
+                    header.encode_frame_header(FrameHeader { page, last_page }, image, writer.place.checksum);
+                self.file.write_at(&[&start[..], image].concat(), header.frame_offset(frame))?;
+                self.state.note_frame(writer, page, checksum);
+            }
+        }
+        Ok(place)
+    }
+
+    /// Begins the file with its header where it has none yet. It has to be durable before a frame follows, else a power
+    /// loss could leave the header of the log before over frames of this one.
+    fn write_header(&mut self, sync: WalSync) -> Result<(), WalError> {
+        let Some(header) = self.state.header().filter(|_| !self.state.is_header_written()) else { return Ok(()) };
+        let (bytes, _) = header.encode();
+        self.file.write_at(&bytes, 0)?;
+        if sync.keeps_order() {
+            self.file.sync()?;
+        }
+        self.state.note_header();
+        Ok(())
+    }
+
+    /// Writes the headers again that do not fit their pages any more, the last one as the one that commits with
+    /// `last_page` (`walRewriteChecksums` of `wal.c`).
+    fn seal(&mut self, writer: &mut LogWriter, last_page: PageNumber) -> Result<(), WalError> {
+        let Some((header, first)) = self.state.header().zip(writer.first_unsealed) else { return Ok(()) };
+        let committed = self.state.committed();
+        let mut checksum = committed.checksum;
+        if first > committed.frame + 1 {
+            let mut before = [0; FRAME_HEADER_LENGTH];
+            self.file.read_written(&mut before, header.frame_offset(first - 1))?;
+            checksum = stated_checksum(&before).unwrap_or(checksum);
+        }
+        let mut image = vec![0; header.geometry.page_size()];
+        for (frame, page) in (first..=writer.place.frame).zip(self.state.pages_behind(first - 1)) {
+            self.file.read_written(&mut image, image_offset(header, frame))?;
+            let last_page = (frame == writer.place.frame).then_some(last_page);
+            let (start, next) = header.encode_frame_header(FrameHeader { page: *page, last_page }, &image, checksum);
+            self.file.write_at(&start, header.frame_offset(frame))?;
+            checksum = next;
+        }
+        writer.place.checksum = checksum;
+        writer.first_unsealed = None;
+        Ok(())
+    }
+}
+
+/// The writer of a transaction that can go on with writing.
+fn require_writer(transaction: &mut WalTransaction) -> Result<&mut LogWriter, WalError> {
+    transaction.writer.as_mut().filter(|writer| !writer.may_be_committed).ok_or(WalError::NotWriting)
+}
+
+fn image_offset(header: &LogHeader, frame: u32) -> u64 {
+    header.frame_offset(frame) + FRAME_HEADER_LENGTH as u64
+}
+
+/// Reads the frames of a log, which is empty where SQLite takes it for empty.
+fn recover(file: &mut LogFile) -> Result<LogState, WalError> {
+    let mut start = [0; LOG_HEADER_LENGTH];
+    let length = file.read_at(&mut start, 0)?;
+    let Some(header) = LogHeader::parse(&start[..length])? else { return Ok(LogState::empty()) };
+    let mut recovery = LogRecovery::start(header);
+    let mut frame = vec![0; recovery.frame_length()];
+    while let Some(offset) = recovery.next_offset() {
+        let length = file.read_at(&mut frame, offset)?;
+        if !recovery.take_frame(&frame[..length]) {
+            break;
+        }
+    }
+    Ok(recovery.finish())
+}

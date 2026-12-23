@@ -1,0 +1,239 @@
+#![dialect(Rust)]
+
+use rattlebell__sqlite_format::{PageGeometry, PageNumber};
+
+use crate::core::checkpoint_plan::{believable_size, CheckpointMode, CheckpointOutcome, CheckpointPlan};
+use crate::core::checksum::Checksum;
+use crate::core::log_format::LogHeader;
+use crate::core::log_index::LogIndex;
+use crate::core::read_marks::ReadMarks;
+use crate::core::wal_fault::WalFault;
+use crate::core::wal_sync::WalSync;
+use crate::core::wal_transaction::{LogPlace, LogWriter, WalTransaction};
+
+/// Where a page of a transaction goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PagePlace {
+    /// Over the page of this frame, which the transaction wrote before.
+    Overwrite(u32),
+    /// Into this new frame behind the last one.
+    Append(u32),
+}
+
+/// What every transaction of a log shares. It decides, and the caller reads and writes the file: a method named `note_`
+/// is called once the file is as it says.
+pub struct LogState {
+    /// The header of the log, or of the last one where the file has none.
+    header: Option<LogHeader>,
+    is_header_written: bool,
+    /// The committed frames, and behind them those of the transaction that writes.
+    index: LogIndex,
+    /// Behind the last frame that commits.
+    committed: LogPlace,
+    /// How many commits there were since the log was opened.
+    commit_count: u64,
+    /// The last page of the database by the last commit, or `None` where the log has had none.
+    last_page: Option<PageNumber>,
+    /// The frames the database file has, from the first on.
+    backfilled: u32,
+    marks: ReadMarks,
+    has_writer: bool,
+}
+
+impl LogState {
+    /// A log whose file has `header` and the frames of `index`, all of them committed.
+    pub fn new(
+        header: Option<LogHeader>,
+        index: LogIndex,
+        committed: LogPlace,
+        last_page: Option<PageNumber>,
+    ) -> LogState {
+        LogState {
+            is_header_written: header.is_some(),
+            header,
+            index,
+            committed,
+            commit_count: 0,
+            last_page,
+            backfilled: 0,
+            marks: ReadMarks::default(),
+            has_writer: false,
+        }
+    }
+
+    /// A log without a header.
+    pub fn empty() -> LogState {
+        LogState::new(None, LogIndex::default(), LogPlace { frame: 0, checksum: Checksum::empty() }, None)
+    }
+
+    /// The header of the log, or `None` where no log has begun yet.
+    pub fn header(&self) -> Option<&LogHeader> {
+        self.header.as_ref()
+    }
+
+    /// Whether the file begins with `header`.
+    pub fn is_header_written(&self) -> bool {
+        self.is_header_written
+    }
+
+    /// Notes that the file begins with `header` now.
+    pub fn note_header(&mut self) {
+        self.is_header_written = true;
+    }
+
+    /// Behind the last frame that commits.
+    pub fn committed(&self) -> LogPlace {
+        self.committed
+    }
+
+    /// Whether a transaction writes.
+    pub fn has_writer(&self) -> bool {
+        self.has_writer
+    }
+
+    /// Whether the database file has every committed page, so that nothing needs the log.
+    pub fn is_backfilled(&self) -> bool {
+        self.backfilled == self.committed.frame
+    }
+
+    /// The pages of the frames behind the first `frame_count`.
+    pub fn pages_behind(&self, frame_count: u32) -> &[PageNumber] {
+        self.index.pages_behind(frame_count)
+    }
+
+    /// Begins a transaction that sees the last commit, whatever comes after it.
+    pub fn begin_read(&mut self) -> WalTransaction {
+        let mark = if self.is_backfilled() { 0 } else { self.committed.frame };
+        self.marks.add(mark);
+        WalTransaction { commit: self.commit_count, mark, last_page: self.last_page, writer: None }
+    }
+
+    /// Ends a transaction that does not write any more.
+    pub fn end(&mut self, transaction: WalTransaction) {
+        self.marks.remove(transaction.mark);
+    }
+
+    /// Whether no commit came after the one `transaction` sees.
+    pub fn is_newest(&self, transaction: &WalTransaction) -> bool {
+        transaction.commit == self.commit_count
+    }
+
+    /// The frame that holds `page` for `transaction`, or `None` where the database file has it.
+    pub fn find_frame(&self, transaction: &WalTransaction, page: PageNumber) -> Option<u32> {
+        self.index.newest_frame(page, transaction.end())
+    }
+
+    /// Lets `transaction`, which sees the last commit, write while no other does. Where nothing needs the frames any
+    /// more, the log starts anew over them with a header from `random` (`walRestartLog` of `wal.c`).
+    pub fn begin_write(
+        &mut self,
+        transaction: &mut WalTransaction,
+        geometry: PageGeometry,
+        sync: WalSync,
+        random: [u8; 8],
+    ) -> Result<(), WalFault> {
+        // Its own mark is no reason to keep the frames: the database file has what they hold.
+        self.marks.remove(transaction.mark);
+        if self.is_backfilled() && !self.marks.has_log_reader() {
+            transaction.mark = 0;
+            self.start_anew(LogHeader::next(self.header.as_ref(), geometry, random));
+        }
+        self.marks.add(transaction.mark);
+        if self.header.as_ref().is_some_and(|header| header.geometry.page_size() != geometry.page_size()) {
+            return Err(WalFault::PageSize);
+        }
+        self.has_writer = true;
+        transaction.writer =
+            Some(LogWriter { place: self.committed, first_unsealed: None, may_be_committed: false, sync });
+        Ok(())
+    }
+
+    /// Where `page` goes. A page the transaction wrote before is overwritten, so that a transaction that writes the
+    /// same pages again and again does not grow the log.
+    pub fn place_page(&self, transaction: &WalTransaction, page: PageNumber) -> Result<PagePlace, WalFault> {
+        match self.find_frame(transaction, page) {
+            Some(frame) if frame > self.committed.frame => Ok(PagePlace::Overwrite(frame)),
+            _ => transaction.end().checked_add(1).map(PagePlace::Append).ok_or(WalFault::TooManyFrames),
+        }
+    }
+
+    /// Notes that the next frame of `writer` holds `page`, with `checksum` behind it.
+    pub fn note_frame(&mut self, writer: &mut LogWriter, page: PageNumber, checksum: Checksum) {
+        self.index.push(page);
+        writer.place = LogPlace { frame: self.index.frame_count(), checksum };
+    }
+
+    /// Notes that the frames of `transaction` are committed with a database that ends with `last_page`. The transaction
+    /// reads on and sees them.
+    pub fn note_commit(&mut self, transaction: &mut WalTransaction, last_page: PageNumber) {
+        let Some(writer) = transaction.writer.take() else { return };
+        self.has_writer = false;
+        self.committed = writer.place;
+        self.commit_count += 1;
+        self.last_page = Some(last_page);
+        self.marks.remove(transaction.mark);
+        self.marks.add(self.committed.frame);
+        transaction.mark = self.committed.frame;
+        transaction.commit = self.commit_count;
+        transaction.last_page = self.last_page;
+    }
+
+    /// Forgets the frames `transaction` wrote. It reads on and sees what it saw at its begin.
+    pub fn forget_writer(&mut self, transaction: &mut WalTransaction) {
+        if transaction.writer.take().is_some() {
+            self.index.truncate(self.committed.frame);
+            self.has_writer = false;
+        }
+    }
+
+    /// What a checkpoint copies into a database file of `database_size` bytes, or `None` where that has all it may have
+    /// by now.
+    pub fn plan_checkpoint(&self, database_size: u64) -> Result<Option<CheckpointPlan>, WalFault> {
+        let (Some(header), Some(last_page)) = (&self.header, self.last_page) else { return Ok(None) };
+        let backfilled = self.marks.lowest().unwrap_or(self.committed.frame);
+        if backfilled <= self.backfilled {
+            return Ok(None);
+        }
+        let size = believable_size(last_page, header.geometry, database_size, self.committed.frame)?;
+        let mut copies = self.index.newest_frames(self.backfilled, backfilled);
+        // A transaction may write pages that it cuts off before its commit.
+        copies.retain(|(page, _)| *page <= last_page);
+        let database_size = (backfilled == self.committed.frame).then_some(size);
+        Ok(Some(CheckpointPlan { copies, backfilled, database_size }))
+    }
+
+    /// Notes that the database file has the first `frame_count` frames.
+    pub fn note_backfill(&mut self, frame_count: u32) {
+        self.backfilled = frame_count;
+    }
+
+    /// What a checkpoint in `mode` reached.
+    pub fn checkpoint_outcome(&self, mode: CheckpointMode) -> CheckpointOutcome {
+        let is_partial = self.has_writer || !self.is_backfilled();
+        let is_busy = match mode {
+            CheckpointMode::Passive => false,
+            CheckpointMode::Full => is_partial,
+            CheckpointMode::Restart | CheckpointMode::Truncate => is_partial || self.marks.has_log_reader(),
+        };
+        CheckpointOutcome { is_busy, frame_count: self.committed.frame, backfilled: self.backfilled }
+    }
+
+    /// Notes that the file was cut to no bytes, once nothing needed its frames.
+    pub fn note_truncation(&mut self) {
+        self.forget_frames();
+        self.is_header_written = false;
+    }
+
+    fn start_anew(&mut self, header: LogHeader) {
+        self.forget_frames();
+        (_, self.committed.checksum) = header.encode();
+        self.header = Some(header);
+        self.is_header_written = false;
+    }
+
+    fn forget_frames(&mut self) {
+        self.index.truncate(0);
+        self.committed.frame = 0;
+        self.backfilled = 0;
+    }
+}

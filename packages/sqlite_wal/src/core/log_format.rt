@@ -1,0 +1,162 @@
+#![dialect(Rust)]
+
+use rattlebell__sqlite_format::{get_u32, number_or_zero, put_u32, PageGeometry, PageNumber, PageSize};
+
+use crate::core::checksum::{ByteOrder, Checksum, CHECKSUM_LENGTH};
+use crate::core::wal_fault::WalFault;
+
+/// The bytes of the header a log begins with.
+pub const LOG_HEADER_LENGTH: usize = 32;
+
+/// The bytes before the page in each frame.
+pub const FRAME_HEADER_LENGTH: usize = 24;
+
+/// The first number of a log whose checksums read little-endian words. The one of the other order is greater by one.
+const LITTLE_ENDIAN_MAGIC: u32 = 0x377f_0682;
+const BIG_ENDIAN_MAGIC: u32 = 0x377f_0683;
+
+/// The version of the format, the only one there is (`WAL_MAX_VERSION` of `wal.c`).
+const LOG_VERSION: u32 = 3_007_000;
+
+/// The bytes at the start of the header of a frame that its checksum covers, beside the page.
+const CHECKED_FRAME_HEADER_LENGTH: usize = 8;
+
+/// The header of a log. What it says holds for every frame behind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogHeader {
+    /// How the checksums read their words.
+    pub byte_order: ByteOrder,
+    /// The pages of the frames. The header says their size alone, so one that was read has no reserved bytes here.
+    pub geometry: PageGeometry,
+    /// How often the log has started anew.
+    pub sequence: u32,
+    /// Two numbers each frame repeats, so that one an older log left behind is told apart.
+    pub salts: [u32; 2],
+}
+
+/// What a frame says of its page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    /// The page whose bytes follow.
+    pub page: PageNumber,
+    /// In the last frame of a transaction, the last page of the database once it is committed.
+    pub last_page: Option<PageNumber>,
+}
+
+impl LogHeader {
+    /// The header at the start of a log. A log SQLite takes for an empty one gives `None`: one that is too short, whose
+    /// first number or page size is not of a log, or whose checksum is wrong.
+    pub fn parse(bytes: &[u8]) -> Result<Option<LogHeader>, WalFault> {
+        let Some(words) = parse_words(bytes) else { return Ok(None) };
+        let [magic, version, page_size, sequence, first_salt, second_salt, first_sum, second_sum] = words;
+        let byte_order = match magic {
+            LITTLE_ENDIAN_MAGIC => ByteOrder::Little,
+            BIG_ENDIAN_MAGIC => ByteOrder::Big,
+            _ => return Ok(None),
+        };
+        let geometry = PageSize::new(page_size).and_then(|page_size| PageGeometry::new(page_size, 0));
+        let Ok(geometry) = geometry else { return Ok(None) };
+        let header = LogHeader { byte_order, geometry, sequence, salts: [first_salt, second_salt] };
+        let checked = &bytes[..LOG_HEADER_LENGTH - CHECKSUM_LENGTH];
+        if Checksum::empty().add(checked, byte_order) != Checksum::from_words(first_sum, second_sum) {
+            return Ok(None);
+        }
+        // Asked last, as in `walIndexRecover` of `wal.c`: only a header that is whole can be of another version.
+        if version != LOG_VERSION {
+            return Err(WalFault::UnknownVersion);
+        }
+        Ok(Some(header))
+    }
+
+    /// The header of a log that starts anew behind `previous`, or without one. One salt counts up and the other is
+    /// random, so that no frame of an older log passes for one of this (`walRestartHdr` of `wal.c`).
+    pub fn next(previous: Option<&LogHeader>, geometry: PageGeometry, random: [u8; 8]) -> LogHeader {
+        let random = [
+            u32::from_be_bytes([random[0], random[1], random[2], random[3]]),
+            u32::from_be_bytes([random[4], random[5], random[6], random[7]]),
+        ];
+        let (sequence, first_salt) = match previous {
+            Some(previous) => (previous.sequence.wrapping_add(1), previous.salts[0].wrapping_add(1)),
+            None => (0, random[0]),
+        };
+        LogHeader { byte_order: ByteOrder::Little, geometry, sequence, salts: [first_salt, random[1]] }
+    }
+
+    /// The bytes of the header with the checksum behind them, on which the one of the first frame goes on.
+    pub fn encode(&self) -> ([u8; LOG_HEADER_LENGTH], Checksum) {
+        let magic = match self.byte_order {
+            ByteOrder::Little => LITTLE_ENDIAN_MAGIC,
+            ByteOrder::Big => BIG_ENDIAN_MAGIC,
+        };
+        let mut bytes = [0; LOG_HEADER_LENGTH];
+        let page_size = self.geometry.page_size() as u32;
+        put_words(&mut bytes, 0, &[magic, LOG_VERSION, page_size, self.sequence, self.salts[0], self.salts[1]]);
+        let checksum = Checksum::empty().add(&bytes[..LOG_HEADER_LENGTH - CHECKSUM_LENGTH], self.byte_order);
+        put_words(&mut bytes, LOG_HEADER_LENGTH - CHECKSUM_LENGTH, &checksum.words());
+        (bytes, checksum)
+    }
+
+    /// The bytes of a frame: its header and its page.
+    pub fn frame_length(&self) -> usize {
+        FRAME_HEADER_LENGTH + self.geometry.page_size()
+    }
+
+    /// Where the frame `frame` begins, counted from 1.
+    pub fn frame_offset(&self, frame: u32) -> u64 {
+        LOG_HEADER_LENGTH as u64 + u64::from(frame - 1) * self.frame_length() as u64
+    }
+
+    /// The header of the frame that holds `image` behind the checksum `before`, and the checksum behind the frame.
+    pub fn encode_frame_header(
+        &self,
+        frame: FrameHeader,
+        image: &[u8],
+        before: Checksum,
+    ) -> ([u8; FRAME_HEADER_LENGTH], Checksum) {
+        let mut bytes = [0; FRAME_HEADER_LENGTH];
+        let last_page = number_or_zero(frame.last_page);
+        put_words(&mut bytes, 0, &[frame.page.get(), last_page, self.salts[0], self.salts[1]]);
+        let checksum = self.frame_checksum(&bytes, image, before);
+        put_words(&mut bytes, FRAME_HEADER_LENGTH - CHECKSUM_LENGTH, &checksum.words());
+        (bytes, checksum)
+    }
+
+    /// What `bytes`, a whole frame behind the checksum `before`, says, and the checksum behind it. `None` ends the log:
+    /// the frame is of an older log, torn, or not there (`walDecodeFrame` of `wal.c`).
+    pub fn parse_frame(&self, bytes: &[u8], before: Checksum) -> Option<(FrameHeader, Checksum)> {
+        let image = bytes.get(FRAME_HEADER_LENGTH..self.frame_length())?;
+        if [get_u32(bytes, 8)?, get_u32(bytes, 12)?] != self.salts {
+            return None;
+        }
+        let page = PageNumber::new(get_u32(bytes, 0)?)?;
+        let checksum = self.frame_checksum(bytes, image, before);
+        if checksum != stated_checksum(bytes)? {
+            return None;
+        }
+        Some((FrameHeader { page, last_page: PageNumber::new(get_u32(bytes, 4)?) }, checksum))
+    }
+
+    fn frame_checksum(&self, header: &[u8], image: &[u8], before: Checksum) -> Checksum {
+        before.add(&header[..CHECKED_FRAME_HEADER_LENGTH], self.byte_order).add(image, self.byte_order)
+    }
+}
+
+/// The checksum the header of a frame states, or `None` where `bytes` ends before it.
+pub fn stated_checksum(bytes: &[u8]) -> Option<Checksum> {
+    Some(Checksum::from_words(get_u32(bytes, 16)?, get_u32(bytes, 20)?))
+}
+
+/// The eight numbers of the header of a log.
+fn parse_words(bytes: &[u8]) -> Option<[u32; 8]> {
+    let mut words = [0; 8];
+    for (index, word) in words.iter_mut().enumerate() {
+        *word = get_u32(bytes, index * 4)?;
+    }
+    Some(words)
+}
+
+fn put_words(bytes: &mut [u8], offset: usize, words: &[u32]) {
+    for (index, word) in words.iter().enumerate() {
+        put_u32(bytes, offset + index * 4, *word);
+    }
+}
