@@ -1,14 +1,12 @@
 //! The sorter in memory, with a few runs, and with more runs than it merges at once.
 
 use std::cmp::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rattlebell__sqlite_format::{
     Collation, KeyColumn, KeyOrder, KeyProbe, RecordError, RecordReader, TextEncoding, Value, ValueRef,
 };
-use rattlebell__sqlite_vfs::{
-    ByteRange, LockKind, MemoryVfs, OpenFile, OpenMode, SyncMode, Vfs, VfsError, VfsErrorKind, VfsFile, VfsOperation,
-};
+use rattlebell__sqlite_vfs::{MemoryVfs, Vfs, VfsError, VfsErrorKind, VfsOperation};
 use rattlebell__sqlite_vm::core::sorted_runs::{end_of, start_of_pass, Run, MAX_MERGE_COUNT};
 use rattlebell__sqlite_vm::{Sorter, SorterError, SorterSettings};
 
@@ -16,6 +14,7 @@ use crate::lawful;
 use crate::pages::record;
 use crate::random::below;
 use crate::sqlite_vm::{ascending, descending};
+use crate::watched_vfs::{refuse_every_call, ReadDamage, Refusal, WatchedVfs};
 
 /// What the sorter counts for a record beside its bytes.
 const RECORD_OVERHEAD: usize = 48;
@@ -38,173 +37,8 @@ pub fn run() {
     gives_its_file_back();
 }
 
-/// What a `FaultyVfs` does wrong.
-#[derive(Clone, Copy)]
-enum Fault {
-    Nothing,
-    /// The open, read, or write of this number, counted from 1, fails.
-    Refuse(usize),
-    /// The read of this number, counted from 1, gives one byte less than it should.
-    Shorten(usize),
-    /// Every read gives the byte at `offset` with the bits of `mask` turned.
-    Alter { offset: u64, mask: u8 },
-}
-
-struct Watch {
-    fault: Fault,
-    calls: usize,
-    reads: usize,
-    writes: usize,
-    opened: usize,
-    open_now: usize,
-    /// The largest size the file had.
-    file_size: u64,
-}
-
-/// A file system that has temporary files alone and does the wrong it is told to.
-#[derive(Clone)]
-struct FaultyVfs {
-    files: MemoryVfs,
-    watch: Arc<Mutex<Watch>>,
-}
-
-struct FaultyFile {
-    file: OpenFile,
-    watch: Arc<Mutex<Watch>>,
-}
-
-fn refusal(operation: VfsOperation) -> VfsError {
-    VfsError { operation, kind: VfsErrorKind::NoSpace, errno: None }
-}
-
-impl Watch {
-    fn enter(&mut self, operation: VfsOperation) -> Result<(), VfsError> {
-        self.calls += 1;
-        match self.fault {
-            Fault::Refuse(call) if call == self.calls => Err(refusal(operation)),
-            _ => Ok(()),
-        }
-    }
-}
-
-impl FaultyVfs {
-    fn new(fault: Fault) -> FaultyVfs {
-        let watch = Watch { fault, calls: 0, reads: 0, writes: 0, opened: 0, open_now: 0, file_size: 0 };
-        FaultyVfs { files: MemoryVfs::new(1, 0), watch: Arc::new(Mutex::new(watch)) }
-    }
-
-    fn sorter(&self, order: KeyOrder, memory_limit: usize) -> Sorter {
-        Sorter::new(Arc::new(self.clone()), order, SorterSettings { memory_limit })
-    }
-
-    fn open_now(&self) -> usize {
-        self.watch.lock().unwrap().open_now
-    }
-}
-
-impl Vfs for FaultyVfs {
-    fn full_path(&self, _path: &str) -> Result<String, VfsError> {
-        panic!("a sorter names no file")
-    }
-
-    fn open(&self, _path: &str, _mode: OpenMode) -> Result<OpenFile, VfsError> {
-        panic!("a sorter names no file")
-    }
-
-    fn open_companion(&self, _path: &str, _owner_path: &str) -> Result<OpenFile, VfsError> {
-        panic!("a sorter names no file")
-    }
-
-    fn open_temporary(&self) -> Result<OpenFile, VfsError> {
-        let mut watch = self.watch.lock().unwrap();
-        watch.enter(VfsOperation::Open)?;
-        watch.opened += 1;
-        watch.open_now += 1;
-        Ok(Box::new(FaultyFile { file: self.files.open_temporary()?, watch: self.watch.clone() }))
-    }
-
-    fn delete(&self, _path: &str) -> Result<(), VfsError> {
-        panic!("a sorter names no file")
-    }
-
-    fn exists(&self, _path: &str) -> Result<bool, VfsError> {
-        panic!("a sorter names no file")
-    }
-
-    fn sync_directory(&self, _path: &str) -> Result<(), VfsError> {
-        panic!("a sorter names no file")
-    }
-
-    fn fill_random(&self, _buffer: &mut [u8]) -> Result<(), VfsError> {
-        panic!("a sorter needs no random bytes")
-    }
-
-    fn now_milliseconds(&self) -> i64 {
-        panic!("a sorter needs no clock")
-    }
-
-    fn sleep(&self, _milliseconds: u64) {
-        panic!("a sorter does not wait")
-    }
-}
-
-impl VfsFile for FaultyFile {
-    fn read_at(&mut self, buffer: &mut [u8], offset: u64) -> Result<usize, VfsError> {
-        let mut watch = self.watch.lock().unwrap();
-        watch.enter(VfsOperation::Read)?;
-        watch.reads += 1;
-        let count = self.file.read_at(buffer, offset)?;
-        match watch.fault {
-            Fault::Shorten(read) if read == watch.reads => return Ok(count - 1),
-            Fault::Alter { offset: altered, mask } if (offset..offset + count as u64).contains(&altered) => {
-                buffer[(altered - offset) as usize] ^= mask;
-            }
-            _ => {}
-        }
-        Ok(count)
-    }
-
-    fn write_at(&mut self, bytes: &[u8], offset: u64) -> Result<(), VfsError> {
-        let mut watch = self.watch.lock().unwrap();
-        watch.enter(VfsOperation::Write)?;
-        watch.writes += 1;
-        watch.file_size = watch.file_size.max(offset + bytes.len() as u64);
-        self.file.write_at(bytes, offset)
-    }
-
-    fn truncate(&mut self, size: u64) -> Result<(), VfsError> {
-        self.file.truncate(size)
-    }
-
-    fn size(&mut self) -> Result<u64, VfsError> {
-        self.file.size()
-    }
-
-    fn sync(&mut self, _mode: SyncMode) -> Result<(), VfsError> {
-        panic!("a temporary file needs no sync")
-    }
-
-    fn has_moved(&mut self) -> Result<bool, VfsError> {
-        panic!("a temporary file has no path")
-    }
-
-    fn try_lock(&mut self, _range: ByteRange, _kind: LockKind) -> Result<bool, VfsError> {
-        panic!("a temporary file needs no lock")
-    }
-
-    fn unlock(&mut self, _range: ByteRange) -> Result<(), VfsError> {
-        panic!("a temporary file needs no lock")
-    }
-
-    fn is_locked_elsewhere(&mut self, _range: ByteRange) -> Result<bool, VfsError> {
-        panic!("a temporary file needs no lock")
-    }
-}
-
-impl Drop for FaultyFile {
-    fn drop(&mut self) {
-        self.watch.lock().unwrap().open_now -= 1;
-    }
+fn new_sorter(vfs: impl Vfs + Send + Sync + 'static, order: KeyOrder, memory_limit: usize) -> Sorter {
+    Sorter::new(Arc::new(vfs), order, SorterSettings { memory_limit })
 }
 
 /// By a value of any type downwards, then by a text without case. The records of `random_records` have more ties in it
@@ -277,7 +111,8 @@ fn checks_types() {
     assert_eq!(SorterSettings::default(), settings(2_048_000));
 
     let damaged_record = SorterError::Record(RecordError::MissingValue);
-    let refused = SorterError::from(refusal(VfsOperation::Write));
+    let no_space = VfsError { operation: VfsOperation::Write, kind: VfsErrorKind::NoSpace, errno: None };
+    let refused = SorterError::from(no_space);
     assert!(lawful::holds_laws(&damaged_record, &damaged_record.clone(), &refused));
     assert!(lawful::is_less(&refused, &SorterError::DamagedRun));
     let texts = [
@@ -295,7 +130,7 @@ fn check_order(columns: Vec<KeyColumn>, encoding: TextEncoding, rows: &[&[ValueR
     let records: Vec<Vec<u8>> = rows.iter().map(|row| record(row)).collect();
     let expected: Vec<Vec<u8>> = places.iter().map(|place| records[*place].clone()).collect();
     for memory_limit in [NO_SPILL, 0] {
-        let mut sorter = FaultyVfs::new(Fault::Nothing).sorter(KeyOrder::new(columns.clone(), encoding), memory_limit);
+        let mut sorter = new_sorter(MemoryVfs::new(1, 0), KeyOrder::new(columns.clone(), encoding), memory_limit);
         assert_eq!(insert_and_drain(&mut sorter, &records), Ok(expected.clone()), "{:?} {:?}", columns, rows);
     }
 }
@@ -363,7 +198,7 @@ fn refuses_damaged_records() {
     ];
     let expected = sorted(&good, &two_column_order());
     for memory_limit in [NO_SPILL, 0] {
-        let mut sorter = FaultyVfs::new(Fault::Nothing).sorter(two_column_order(), memory_limit);
+        let mut sorter = new_sorter(MemoryVfs::new(1, 0), two_column_order(), memory_limit);
         insert_all(&mut sorter, &good).unwrap();
         for (bytes, error) in damaged {
             assert_eq!(sorter.insert(bytes.to_vec()), Err(SorterError::Record(error)), "{:?}", bytes);
@@ -381,7 +216,7 @@ fn goes_through_its_states() {
     let others = random_records(50, 3);
     let order = two_column_order();
     for memory_limit in [NO_SPILL, 1000, 0] {
-        let mut sorter = FaultyVfs::new(Fault::Nothing).sorter(two_column_order(), memory_limit);
+        let mut sorter = new_sorter(MemoryVfs::new(1, 0), two_column_order(), memory_limit);
         assert_eq!(sorter.record(), None);
         assert_eq!(sorter.next(), Ok(false));
         assert_eq!(drain(&mut sorter), Ok(Vec::new()));
@@ -474,14 +309,19 @@ fn sorts_random_records_over_runs() {
     let record_length = records[0].len();
     // Below the length of a record the limit still leaves one to a run.
     for (records_of_run, run_count) in [(COUNT, 0), (1500, 2), (188, 16), (177, 17), (10, 300), (0, COUNT)] {
-        let vfs = FaultyVfs::new(Fault::Nothing);
-        let mut sorter = vfs.sorter(two_column_order(), records_of_run * (record_length + RECORD_OVERHEAD));
+        let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+        let memory_limit = records_of_run * (record_length + RECORD_OVERHEAD);
+        let mut sorter = new_sorter(vfs.clone(), two_column_order(), memory_limit);
         insert_all(&mut sorter, &records).unwrap();
+        let log = vfs.take_log();
+        let count_of = |wanted: &str| log.iter().filter(|call| call.as_str() == wanted).count();
+        assert_eq!(count_of("create temporary"), run_count.min(1));
         // The last run goes to the file with `sort`. The buffer holds the longest of them but for that of 1500 records.
         if records_of_run != 1500 {
-            assert_eq!(vfs.watch.lock().unwrap().writes, run_count.saturating_sub(1));
+            assert_eq!(count_of("write temporary"), run_count.saturating_sub(1));
         }
         assert_eq!(drain(&mut sorter), Ok(expected.clone()), "{} runs", run_count);
+        assert!(!vfs.take_log().contains(&"create temporary".to_string()));
 
         // Each record is there once, with a byte for its length, and twice where a pass had to write it again.
         let copies = match run_count {
@@ -489,8 +329,7 @@ fn sorts_random_records_over_runs() {
             1..=16 => 1,
             _ => 2,
         };
-        assert_eq!(vfs.watch.lock().unwrap().file_size, (copies * COUNT * (record_length + 1)) as u64);
-        assert_eq!(vfs.watch.lock().unwrap().opened, run_count.min(1));
+        assert_eq!(vfs.largest_size(), (copies * COUNT * (record_length + 1)) as u64);
     }
 }
 
@@ -509,7 +348,7 @@ fn sorts_long_records() {
         .collect();
     let expected = sorted(&records, &order());
     for memory_limit in [NO_SPILL, 200_000, 20_000, 0] {
-        let mut sorter = FaultyVfs::new(Fault::Nothing).sorter(order(), memory_limit);
+        let mut sorter = new_sorter(MemoryVfs::new(1, 0), order(), memory_limit);
         assert!(insert_and_drain(&mut sorter, &records) == Ok(expected.clone()), "limit {}", memory_limit);
     }
 }
@@ -522,14 +361,15 @@ fn records_with_limit() -> (Vec<Vec<u8>>, usize) {
 }
 
 /// Checks that a failed sorter repeats `error`, holds no file, and works again after `clear`.
-fn check_failed(vfs: &FaultyVfs, sorter: &mut Sorter, records: &[Vec<u8>], error: SorterError) {
+fn check_failed(vfs: &WatchedVfs, sorter: &mut Sorter, records: &[Vec<u8>], error: SorterError) {
     assert_eq!(sorter.record(), None);
     assert_eq!(sorter.next(), Err(error));
     assert_eq!(sorter.sort(), Err(error));
     assert_eq!(sorter.insert(records[0].clone()), Err(error));
     assert_eq!(sorter.insert(Vec::new()), Err(error));
-    assert_eq!(vfs.open_now(), 0);
-    vfs.watch.lock().unwrap().fault = Fault::Nothing;
+    assert_eq!(vfs.open_files(), 0);
+    vfs.refuse(Refusal::Nothing);
+    vfs.damage_reads(None);
     sorter.clear();
     assert_eq!(insert_and_drain(sorter, records), Ok(sorted(records, &two_column_order())));
 }
@@ -537,31 +377,36 @@ fn check_failed(vfs: &FaultyVfs, sorter: &mut Sorter, records: &[Vec<u8>], error
 fn repeats_a_fault_until_clear() {
     let (records, memory_limit) = records_with_limit();
     let mut failed_operations = Vec::new();
-    for call in 1.. {
-        let vfs = FaultyVfs::new(Fault::Refuse(call));
-        let mut sorter = vfs.sorter(two_column_order(), memory_limit);
+    refuse_every_call(|refusal| {
+        let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+        vfs.refuse(refusal);
+        let mut sorter = new_sorter(vfs.clone(), two_column_order(), memory_limit);
         match insert_and_drain(&mut sorter, &records) {
-            Ok(_) => break,
+            Ok(_) => false,
             Err(SorterError::Vfs(error)) => {
-                assert_eq!(error, refusal(error.operation));
+                assert_eq!(error.kind, VfsErrorKind::Other);
                 failed_operations.push(error.operation);
                 check_failed(&vfs, &mut sorter, &records, SorterError::Vfs(error));
+                true
             }
             Err(error) => panic!("the fault of the file came back as {:?}", error),
         }
-    }
-    // Each run is written and read by one call, and so are the two runs the pass makes of them.
+    });
+    // Each run is written and read by one call, and so are the two runs the pass makes of them. Each of these calls is
+    // refused three times, and there is no other one.
     let count_of = |wanted| failed_operations.iter().filter(|operation| **operation == wanted).count();
-    assert_eq!(count_of(VfsOperation::Open), 1);
-    assert_eq!(count_of(VfsOperation::Write), 20 + 2);
-    assert_eq!(count_of(VfsOperation::Read), 20 + 2);
+    assert_eq!(count_of(VfsOperation::Open), 3);
+    assert_eq!(count_of(VfsOperation::Write), 3 * (20 + 2));
+    assert_eq!(count_of(VfsOperation::Read), 3 * (20 + 2));
+    assert_eq!(failed_operations.len(), 3 * (1 + 22 + 22));
 }
 
 fn refuses_short_reads() {
     let (records, memory_limit) = records_with_limit();
     for read in 1..=22 {
-        let vfs = FaultyVfs::new(Fault::Shorten(read));
-        let mut sorter = vfs.sorter(two_column_order(), memory_limit);
+        let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+        vfs.damage_reads(Some(ReadDamage::Short(read)));
+        let mut sorter = new_sorter(vfs.clone(), two_column_order(), memory_limit);
         assert_eq!(insert_and_drain(&mut sorter, &records), Err(SorterError::DamagedRun), "read {}", read);
         check_failed(&vfs, &mut sorter, &records, SorterError::DamagedRun);
     }
@@ -584,8 +429,9 @@ fn survives_altered_bytes() {
     let (mut refused_count, mut same_key_count) = (0, 0);
     for offset in 0..file_size {
         for mask in [0x01, 0x80, 0xff] {
-            let vfs = FaultyVfs::new(Fault::Alter { offset, mask });
-            let mut sorter = vfs.sorter(two_column_order(), memory_limit);
+            let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+            vfs.damage_reads(Some(ReadDamage::Altered { offset, mask }));
+            let mut sorter = new_sorter(vfs, two_column_order(), memory_limit);
             match insert_and_drain(&mut sorter, &records) {
                 Ok(found) => {
                     if keys_of(&found) == keys {
@@ -605,24 +451,23 @@ fn survives_altered_bytes() {
 
 fn gives_its_file_back() {
     let (records, memory_limit) = records_with_limit();
-    let vfs = FaultyVfs::new(Fault::Nothing);
-    let mut sorter = vfs.sorter(two_column_order(), memory_limit);
+    let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let mut sorter = new_sorter(vfs.clone(), two_column_order(), memory_limit);
     insert_all(&mut sorter, &records[..3]).unwrap();
-    assert_eq!(vfs.watch.lock().unwrap().opened, 0);
+    assert_eq!(vfs.calls(), 0);
     insert_all(&mut sorter, &records[3..]).unwrap();
-    assert_eq!(vfs.open_now(), 1);
+    assert_eq!(vfs.open_files(), 1);
     sorter.clear();
-    assert_eq!(vfs.open_now(), 0);
+    assert_eq!(vfs.open_files(), 0);
 
     insert_and_drain(&mut sorter, &records).unwrap();
-    assert_eq!(vfs.open_now(), 1);
+    assert_eq!(vfs.open_files(), 1);
     // An `insert` that begins anew gives the file back too.
     insert_all(&mut sorter, &records[..1]).unwrap();
-    assert_eq!(vfs.open_now(), 0);
+    assert_eq!(vfs.open_files(), 0);
 
     insert_and_drain(&mut sorter, &records).unwrap();
-    assert_eq!(vfs.open_now(), 1);
+    assert_eq!(vfs.open_files(), 1);
     drop(sorter);
-    assert_eq!(vfs.open_now(), 0);
-    assert_eq!(vfs.watch.lock().unwrap().opened, 3);
+    assert_eq!(vfs.open_files(), 0);
 }

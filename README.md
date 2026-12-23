@@ -20,7 +20,7 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 | `sqlite_btree`     | tables and indexes as trees: cursors, balancing, freelist, auto-vacuum, integrity check   | pager, format          | ready   |
 | `sqlite_syntax`    | tokenizer and parser of the SQL dialect, the syntax tree and its way back to SQL          | none                   | ready   |
 | `sqlite_schema`    | the schema in memory, name resolution, DDL, views, triggers and foreign keys as declared  | syntax, btree          | planned |
-| `sqlite_vm`        | the program of a statement and its execution, sorting                                     | pager, vfs, format     | planned |
+| `sqlite_vm`        | the program of a statement and its execution, sorting                                     | btree, pager, vfs, format | planned |
 | `sqlite_planner`   | statements to programs: indexes, statistics, joins, triggers, foreign keys, windows       | schema, vm             | planned |
 | `sqlite_functions` | scalar and aggregate functions, dates                                                     | vm                     | planned |
 | `sqlite_json`      | the JSON functions                                                                        | functions              | planned |
@@ -107,9 +107,10 @@ The verified build is a third check:
 scripts/check-verified-build.sh
 ```
 
-The header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2, and fetches the toolchain
-and its proof kit, about 450 MB, on each run; [Checking](https://rattlebell.com/docs/checking) says what the build costs
-the machine. On another machine, the run of CI on your pull request gives the verdict.
+The header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2 and about 15 GB of free disk,
+and fetches the toolchain and its proof kit, about 450 MB, on each run;
+[Checking](https://rattlebell.com/docs/checking) says what the build costs the machine. On another machine, the run of
+CI on your pull request gives the verdict.
 
 ## Releasing a package
 

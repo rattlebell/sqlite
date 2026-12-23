@@ -1,0 +1,209 @@
+#![dialect(Rust)]
+
+use std::collections::BTreeSet;
+
+use rattlebell__sqlite_btree::RowCursorId;
+use rattlebell__sqlite_format::{PageNumber, TreeKind, Value, ValueRef};
+
+use crate::core::conversion::nan_as_null;
+use crate::error::VmError;
+use crate::function::{Accumulator, SubtypedValue, WindowAccumulator};
+use crate::machine::cursor::{AnyCursor, CursorHome, KeyPosition, OpenCursor, VersionedTrees};
+use crate::machine::scratch::EphemeralTrees;
+use crate::machine::session::Session;
+use crate::program::handle::{Register, RegisterRange, RoutineId};
+use crate::program::Routine;
+use crate::sorter::Sorter;
+
+/// The registers of a call. The builder has checked that each handle of the routine names some of them.
+pub(crate) struct Registers(Vec<SubtypedValue>);
+
+impl Registers {
+    pub(crate) fn get(&self, register: Register) -> &SubtypedValue {
+        &self.0[register.0.index]
+    }
+
+    pub(crate) fn get_mut(&mut self, register: Register) -> &mut SubtypedValue {
+        &mut self.0[register.0.index]
+    }
+
+    pub(crate) fn value(&self, register: Register) -> ValueRef<'_> {
+        self.get(register).value.as_value_ref()
+    }
+
+    /// Puts a value without a subtype into a register.
+    pub(crate) fn set(&mut self, register: Register, value: Value) {
+        *self.get_mut(register) = value.into();
+    }
+
+    pub(crate) fn range(&self, registers: RegisterRange) -> &[SubtypedValue] {
+        &self.0[registers.start.index..][..registers.length]
+    }
+
+    pub(crate) fn range_mut(&mut self, registers: RegisterRange) -> &mut [SubtypedValue] {
+        &mut self.0[registers.start.index..][..registers.length]
+    }
+
+    /// Copies registers to as many others, which may be some of them.
+    pub(crate) fn copy(&mut self, from: RegisterRange, into: RegisterRange) {
+        let (from_start, into_start) = (from.start.index, into.start.index);
+        for step in 0..from.length {
+            // From the end that is not overwritten before it is read.
+            let offset = if into_start <= from_start { step } else { from.length - 1 - step };
+            self.0[into_start + offset] = self.0[from_start + offset].clone();
+        }
+    }
+}
+
+/// `value` as a register or a parameter holds it: a NaN is NULL, and a text or a blob above the limit is
+/// `VmError::TooLong`.
+pub(crate) fn admit(value: Value, length_limit: usize) -> Result<Value, VmError> {
+    match nan_as_null(value) {
+        Value::Text(bytes) | Value::Blob(bytes) if bytes.len() > length_limit => Err(VmError::TooLong),
+        value => Ok(value),
+    }
+}
+
+/// A cursor of a routine, which opens with its first use.
+pub(crate) enum CursorState {
+    Closed {
+        /// Whether `SetNullRow` put it on the row of NULLs, where it stays until it moves.
+        is_on_null_row: bool,
+    },
+    Table(OpenCursor<RowCursorId>),
+    Index(OpenCursor<KeyPosition>),
+    Sorter(Sorter),
+}
+
+impl CursorState {
+    /// The open cursor on a tree of either kind.
+    pub(crate) fn any(&mut self) -> Option<&mut AnyCursor> {
+        match self {
+            CursorState::Table(OpenCursor { any, .. }) | CursorState::Index(OpenCursor { any, .. }) => Some(any),
+            CursorState::Closed { .. } | CursorState::Sorter(_) => None,
+        }
+    }
+
+    /// Stands on the row of NULLs until it moves. A sorter has no such row.
+    pub(crate) fn set_null_row(&mut self) {
+        if let CursorState::Closed { is_on_null_row } = self {
+            *is_on_null_row = true;
+        } else if let Some(cursor) = self.any() {
+            cursor.set_null_row();
+        }
+    }
+
+    pub(crate) fn is_on_null_row(&self) -> bool {
+        match self {
+            CursorState::Closed { is_on_null_row } => *is_on_null_row,
+            CursorState::Table(OpenCursor { any, .. }) | CursorState::Index(OpenCursor { any, .. }) => {
+                any.is_on_null_row()
+            }
+            CursorState::Sorter(_) => false,
+        }
+    }
+}
+
+/// The database a cursor stands in.
+pub(crate) fn trees_at<'a>(
+    home: CursorHome,
+    session: &'a mut Session,
+    ephemeral: &'a mut EphemeralTrees,
+) -> Result<&'a mut VersionedTrees, VmError> {
+    match home {
+        CursorHome::Stored(database) => session.database(database),
+        CursorHome::Ephemeral => ephemeral.versioned_trees(),
+    }
+}
+
+/// What an accumulator has gathered.
+pub(crate) enum AccumulatorState {
+    Aggregate(Box<dyn Accumulator + Send>),
+    Window(Box<dyn WindowAccumulator + Send>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CoroutineState {
+    /// It goes on at this address with the next `Resume`.
+    Suspended { at: usize },
+    /// It runs.
+    Resumed {
+        /// Where its `Yield` goes.
+        back_to: usize,
+        /// Where its end goes.
+        if_ended: usize,
+    },
+    /// It ran to its end or was never started.
+    Ended,
+}
+
+/// One call of a routine: its registers and everything else it declared, each new with the call. The lists stand in the
+/// order of the declarations, so a handle of the program counts in them.
+pub(crate) struct Frame {
+    pub(crate) routine: RoutineId,
+    /// The next instruction.
+    pub(crate) address: usize,
+    pub(crate) registers: Registers,
+    pub(crate) cursors: Vec<CursorState>,
+    /// The roots of the ephemeral trees, each made with its first use.
+    pub(crate) ephemeral_tables: Vec<Option<PageNumber>>,
+    pub(crate) ephemeral_indexes: Vec<Option<PageNumber>>,
+    pub(crate) row_sets: Vec<BTreeSet<i64>>,
+    /// Each begins with its first use, and anew after `FinishAccumulator`.
+    pub(crate) accumulators: Vec<Option<AccumulatorState>>,
+    pub(crate) coroutines: Vec<CoroutineState>,
+    /// Where the `Return` of each subroutine goes, `None` without a `Gosub`.
+    pub(crate) subroutines: Vec<Option<usize>>,
+    /// The addresses behind the `Once` instructions that ran.
+    pub(crate) ran_once: BTreeSet<usize>,
+}
+
+impl Frame {
+    /// A call of `routine`, whose number is `id`, before its first instruction.
+    pub(crate) fn new(id: RoutineId, routine: &Routine, arguments: &[SubtypedValue]) -> Frame {
+        let mut registers = arguments.to_vec();
+        registers.resize(routine.register_count, Value::Null.into());
+        Frame {
+            routine: id,
+            address: 0,
+            registers: Registers(registers),
+            cursors: routine.cursors.iter().map(|_| CursorState::Closed { is_on_null_row: false }).collect(),
+            ephemeral_tables: vec![None; routine.ephemeral_tables],
+            ephemeral_indexes: vec![None; routine.ephemeral_indexes.len()],
+            row_sets: vec![BTreeSet::new(); routine.row_sets],
+            accumulators: routine.accumulators.iter().map(|_| None).collect(),
+            coroutines: vec![CoroutineState::Ended; routine.coroutines],
+            subroutines: vec![None; routine.subroutines],
+            ran_once: BTreeSet::new(),
+        }
+    }
+
+    /// Closes the cursors on stored trees. Each opens again with its next use and then stands on no entry.
+    pub(crate) fn close_stored_cursors(&mut self, session: &mut Session) {
+        for state in &mut self.cursors {
+            let Some(cursor) = state.any() else { continue };
+            let CursorHome::Stored(database) = cursor.home else { continue };
+            // Without the database the cursor is gone with it.
+            if let Ok(trees) = session.database(database) {
+                cursor.close(trees);
+            }
+            *state = CursorState::Closed { is_on_null_row: cursor.is_on_null_row() };
+        }
+    }
+
+    /// Ends the call: closes its cursors and gives its ephemeral trees back for those of other calls.
+    pub(crate) fn end(mut self, session: &mut Session, ephemeral: &mut EphemeralTrees) -> Result<(), VmError> {
+        for state in &mut self.cursors {
+            if let Some(cursor) = state.any() {
+                cursor.close(trees_at(cursor.home, session, ephemeral)?);
+            }
+        }
+        for root in self.ephemeral_tables.into_iter().flatten() {
+            ephemeral.give_back(TreeKind::Table, root)?;
+        }
+        for root in self.ephemeral_indexes.into_iter().flatten() {
+            ephemeral.give_back(TreeKind::Index, root)?;
+        }
+        Ok(())
+    }
+}

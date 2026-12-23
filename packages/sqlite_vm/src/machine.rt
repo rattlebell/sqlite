@@ -1,0 +1,305 @@
+#![dialect(Rust)]
+
+mod change;
+mod cursor;
+mod frame;
+mod run;
+mod scratch;
+mod session;
+mod statement;
+
+use std::collections::BTreeMap;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::mem;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use rattlebell__sqlite_btree::Btree;
+use rattlebell__sqlite_format::{Value, ValueRef};
+use rattlebell__sqlite_vfs::SharedVfs;
+
+use crate::core::database::DatabaseId;
+use crate::error::{StatementFailure, VmError};
+use crate::function::{Counters, SubtypedValue};
+use crate::machine::frame::admit;
+use crate::machine::run::{run_to_next_row, RunContext};
+use crate::machine::session::Session;
+use crate::machine::statement::{Execution, Statement, StatementState};
+use crate::program::Program;
+use crate::sorter::SorterSettings;
+
+pub use crate::machine::statement::StatementId;
+
+/// The bounds a machine keeps to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MachineSettings {
+    /// How each sorter works.
+    pub sorter: SorterSettings,
+    /// The most bytes of a text, a blob, or a record. `SQLITE_LIMIT_LENGTH`.
+    pub length_limit: usize,
+    /// How deep calls of routines nest. `SQLITE_LIMIT_TRIGGER_DEPTH`.
+    pub depth_limit: usize,
+}
+
+impl Default for MachineSettings {
+    /// What SQLite starts with: 1000000000 bytes, and 1000 calls.
+    fn default() -> MachineSettings {
+        MachineSettings { sorter: SorterSettings::default(), length_limit: 1_000_000_000, depth_limit: 1000 }
+    }
+}
+
+/// What a step came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Step {
+    /// A row, which `Machine::row` gives until the next call for the statement.
+    Row,
+    /// The end. The next step begins the statement anew.
+    Done,
+}
+
+/// A row a statement gave out. It holds an `f64` in its values, so it has no comparison.
+#[derive(Debug, Clone, Copy)]
+pub struct Row<'a> {
+    values: &'a [SubtypedValue],
+}
+
+impl<'a> Row<'a> {
+    /// The number of its columns.
+    pub fn column_count(self) -> usize {
+        self.values.len()
+    }
+
+    /// The value of a column, which counts from 0.
+    pub fn get(self, column: usize) -> Option<ValueRef<'a>> {
+        self.values.get(column).map(|value| value.value.as_value_ref())
+    }
+}
+
+/// What is asked now and then whether a statement goes on.
+pub(crate) struct ProgressHook {
+    /// After how many instructions it is asked.
+    pub(crate) instructions: NonZeroU32,
+    /// How many ran since it was asked last, over all steps.
+    pub(crate) count: u32,
+    pub(crate) is_interrupted: Box<dyn FnMut() -> bool + Send>,
+}
+
+impl ProgressHook {
+    /// Counts the instruction that comes next, and asks before it whether that is due.
+    pub(crate) fn count_instruction(&mut self) -> Result<(), VmError> {
+        if self.count >= self.instructions.get() {
+            self.count = 0;
+            if (self.is_interrupted)() {
+                return Err(VmError::Interrupted);
+            }
+        }
+        self.count += 1;
+        Ok(())
+    }
+}
+
+/// A connection: databases, the statements prepared for them, and the transaction they share. It runs one statement at
+/// a time, step by step, as `sqlite3_step` does, and other statements can step between two rows of one. It holds open
+/// files, so it has no comparison. Dropping it rolls back what is open.
+pub struct Machine {
+    vfs: SharedVfs,
+    session: Session,
+    settings: MachineSettings,
+    statements: BTreeMap<StatementId, Statement>,
+    last_statement: u64,
+    progress: Option<ProgressHook>,
+}
+
+impl Machine {
+    /// A connection to the database `main`. `vfs` gives the clock, the random bytes, and the unnamed files of the
+    /// temporary database, of ephemeral trees, and of sorters.
+    pub fn new(vfs: SharedVfs, main: Btree, settings: MachineSettings) -> Machine {
+        let session = Session::new(vfs.clone(), main);
+        Machine { vfs, session, settings, statements: BTreeMap::new(), last_statement: 0, progress: None }
+    }
+
+    /// Adds a database and gives its id, which no other gets after it. `ATTACH`.
+    pub fn attach(&mut self, database: Btree) -> Result<DatabaseId, VmError> {
+        self.session.attach(database)
+    }
+
+    /// Gives an attached database back. While a transaction is open or a statement runs it is `VmError::DatabaseInUse`,
+    /// for the main and the temporary one always. `DETACH`.
+    pub fn detach(&mut self, database: DatabaseId) -> Result<Btree, VmError> {
+        self.session.detach(database)
+    }
+
+    /// Takes in a program as a statement, whose parameters are NULL.
+    pub fn prepare(&mut self, program: Arc<Program>) -> StatementId {
+        self.last_statement += 1;
+        let id = StatementId(self.last_statement);
+        let bindings = vec![Value::Null; program.parameter_count];
+        self.statements.insert(id, Statement { program, bindings, state: StatementState::Ready, message: None });
+        id
+    }
+
+    /// Gives a parameter, which counts from 0, its value for the next runs. A text is in the encoding of the program.
+    /// Between its first step and `reset` a statement is `VmError::NotReset`. A value above the length limit is
+    /// `VmError::TooLong` and leaves the parameter NULL.
+    pub fn bind(&mut self, statement: StatementId, parameter: usize, value: Value) -> Result<(), VmError> {
+        let length_limit = self.settings.length_limit;
+        let bound = self.bindings_to_change(statement)?.get_mut(parameter).ok_or(VmError::NoParameter)?;
+        *bound = Value::Null;
+        *bound = admit(value, length_limit)?;
+        Ok(())
+    }
+
+    /// Makes every parameter NULL again. As for `bind`, a statement that is not reset is `VmError::NotReset`, unlike in
+    /// `sqlite3_clear_bindings`, so that no value changes under a run.
+    pub fn clear_bindings(&mut self, statement: StatementId) -> Result<(), VmError> {
+        self.bindings_to_change(statement)?.fill(Value::Null);
+        Ok(())
+    }
+
+    /// Runs the statement up to its next row or its end. After its end or an error the next step begins it anew.
+    ///
+    /// Without a transaction begun by hand its changes are durable once it ends and no other statement that writes
+    /// runs. An error undoes what the conflict clause says, and more after a fault of the file system or an interrupt:
+    /// `is_in_transaction` answers whether a transaction outlived it.
+    pub fn step(&mut self, statement: StatementId) -> Result<Step, VmError> {
+        let stepping = self.statements.get_mut(&statement).ok_or(VmError::NoStatement)?;
+        stepping.message = None;
+        let mut execution = match mem::replace(&mut stepping.state, StatementState::Finished) {
+            StatementState::Running(execution) => execution,
+            StatementState::Aborted => return Err(stepping.fail(VmError::AbortedByRollback.into())),
+            StatementState::Ready | StatementState::Finished => {
+                if let Err(failure) = self.session.begin(statement, &stepping.program) {
+                    let error = stepping.fail(failure);
+                    self.end_aborted();
+                    return Err(error);
+                }
+                Execution::new(&stepping.program, self.vfs.clone())
+            }
+        };
+
+        execution.row = None;
+        execution.step_time.set(None);
+        let context = RunContext {
+            statement,
+            program: &stepping.program,
+            bindings: &stepping.bindings,
+            vfs: &self.vfs,
+            settings: &self.settings,
+        };
+        let answer = run_to_next_row(&context, &mut execution, &mut self.session, self.progress.as_mut());
+        self.end_aborted();
+        let failure = match answer {
+            Ok(Step::Row) => {
+                self.statement_mut(statement)?.state = StatementState::Running(execution);
+                return Ok(Step::Row);
+            }
+            Ok(Step::Done) => None,
+            Err(failure) => Some(failure),
+        };
+        self.end(statement, execution, failure)?;
+        Ok(Step::Done)
+    }
+
+    /// The row of the last step, or `None` if it gave none.
+    pub fn row(&self, statement: StatementId) -> Option<Row<'_>> {
+        let StatementState::Running(execution) = &self.statements.get(&statement)?.state else { return None };
+        execution.row.map(|row| Row { values: execution.frame.registers.range(row) })
+    }
+
+    /// Ends a run early, with its changes so far kept as at its end, so it can fail as a commit does. The statement
+    /// takes values again, and those it has stay.
+    pub fn reset(&mut self, statement: StatementId) -> Result<(), VmError> {
+        let resetting = self.statement_mut(statement)?;
+        resetting.message = None;
+        match mem::replace(&mut resetting.state, StatementState::Ready) {
+            StatementState::Running(execution) => self.end(statement, execution, None),
+            StatementState::Ready | StatementState::Finished | StatementState::Aborted => Ok(()),
+        }
+    }
+
+    /// Resets the statement and forgets it, also where the reset fails.
+    pub fn finalize(&mut self, statement: StatementId) -> Result<(), VmError> {
+        let answer = self.reset(statement);
+        self.statements.remove(&statement);
+        answer
+    }
+
+    /// The text of the last failure of the statement for the person who wrote it, which may name what the schema or the
+    /// values hold. It stays until the next step or `reset`.
+    pub fn message(&self, statement: StatementId) -> Option<&str> {
+        self.statements.get(&statement)?.message.as_deref()
+    }
+
+    /// Asks `is_interrupted` each time that many instructions ran, also over several steps. Where it says yes, the
+    /// statement ends with `VmError::Interrupted`. `sqlite3_progress_handler`, which also serves for an interrupt.
+    pub fn set_progress_hook(
+        &mut self,
+        instructions: NonZeroU32,
+        is_interrupted: impl FnMut() -> bool + Send + 'static,
+    ) {
+        self.progress = Some(ProgressHook { instructions, count: 0, is_interrupted: Box::new(is_interrupted) });
+    }
+
+    /// Asks nobody any more.
+    pub fn clear_progress_hook(&mut self) {
+        self.progress = None;
+    }
+
+    /// Has immediate foreign keys wait for the end of the transaction, which also ends this. `false` ends it before and
+    /// forgets every violation that waits, those of deferred keys too. `PRAGMA defer_foreign_keys`.
+    pub fn set_defer_foreign_keys(&mut self, is_deferring: bool) {
+        self.session.set_deferring(is_deferring);
+    }
+
+    /// What `changes()`, `total_changes()`, and `last_insert_rowid()` answer.
+    pub fn counters(&self) -> Counters {
+        self.session.counters
+    }
+
+    /// Whether a transaction begun by hand is open. `sqlite3_get_autocommit`.
+    pub fn is_in_transaction(&self) -> bool {
+        !self.session.is_autocommit()
+    }
+
+    fn statement_mut(&mut self, statement: StatementId) -> Result<&mut Statement, VmError> {
+        self.statements.get_mut(&statement).ok_or(VmError::NoStatement)
+    }
+
+    /// The values of the parameters of a statement that is reset.
+    fn bindings_to_change(&mut self, statement: StatementId) -> Result<&mut Vec<Value>, VmError> {
+        let statement = self.statement_mut(statement)?;
+        match statement.state {
+            StatementState::Ready => Ok(&mut statement.bindings),
+            StatementState::Running(_) | StatementState::Finished | StatementState::Aborted => Err(VmError::NotReset),
+        }
+    }
+
+    /// Ends the run of a statement, with the failure that stopped it if there is one. Its commit can fail too.
+    fn end(
+        &mut self,
+        statement: StatementId,
+        execution: Execution,
+        failure: Option<StatementFailure>,
+    ) -> Result<(), VmError> {
+        let changes = execution.leave(&mut self.session);
+        let ending = self.statements.get_mut(&statement).ok_or(VmError::NoStatement)?;
+        let changes = ending.program.counts_changes.then_some(changes);
+        let answer = match self.session.end(statement, failure, changes) {
+            Some(failure) => Err(ending.fail(failure)),
+            None => Ok(()),
+        };
+        self.end_aborted();
+        answer
+    }
+
+    /// Ends the runs of the statements that lost their place by a rollback of another one.
+    fn end_aborted(&mut self) {
+        for statement in self.session.take_aborted() {
+            let Some(aborted) = self.statements.get_mut(&statement) else { continue };
+            let state = mem::replace(&mut aborted.state, StatementState::Aborted);
+            if let StatementState::Running(mut execution) = state {
+                execution.close_stored_cursors(&mut self.session);
+            }
+        }
+    }
+}

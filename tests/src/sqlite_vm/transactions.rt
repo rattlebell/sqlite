@@ -1,0 +1,972 @@
+//! Transactions, savepoints, and the end of a statement, through a connection alone. What has to be durable is read by
+//! a second connection to the same file.
+
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use rattlebell__sqlite_btree::BtreeError;
+use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, PageNumber, TextEncoding, TreeKind};
+use rattlebell__sqlite_pager::PagerError;
+use rattlebell__sqlite_vfs::MemoryVfs;
+use rattlebell__sqlite_vm::{
+    Condition, ConflictClause, ConstraintKind, Counters, DatabaseId, DatabaseUse, Failure, HeaderField, Instruction,
+    Machine, MachineSettings, Program, ProgramBuilder, RoutineBuilder, StatementId, Step, TransactionAction,
+    ViolationTiming, VmError, WriteIntent,
+};
+
+use super::support::{
+    blob, build_program, build_transaction, connect, connect_with, create_tree_in, define_main, integer,
+    integers_of_rows, load_one, open_machine, open_trees, push_emit_value, push_insert_counted_row, push_record,
+    remaining_rows, run_program, select_rowids, stored_rowids, table_in, DATABASE, READING, WRITING,
+};
+use crate::databases::{new_database, open_btree};
+use crate::files::{plant_file, read_file};
+use crate::pages::geometry;
+
+pub fn run() {
+    check_autocommit();
+    check_transaction_by_hand();
+    check_calls_out_of_place();
+    check_conflict_clauses();
+    check_failures_that_undo_more();
+    check_writers_in_turns();
+    check_failure_beside_a_reader();
+    check_rollback_beside_a_reader();
+    check_writer_in_the_way();
+    check_nested_savepoints();
+    check_savepoint_that_begins_the_transaction();
+    check_savepoints_before_the_first_write();
+    check_rollback_to_beside_others();
+    check_deferred_violations();
+    check_immediate_violations();
+    check_postponed_violations();
+    check_temporary_database();
+    check_two_durable_databases();
+    check_attach_and_detach();
+    check_busy_at_begin();
+    check_busy_at_commit();
+    check_empty_database();
+    check_schema_cookie();
+    check_damage();
+    check_counters();
+}
+
+const MAIN: DatabaseId = DatabaseId::MAIN;
+const TEMPORARY: DatabaseId = DatabaseId::TEMPORARY;
+const BUSY: VmError = VmError::Btree(BtreeError::Pager(PagerError::Busy));
+const VIOLATED: VmError = VmError::Constraint(ConstraintKind::ForeignKey);
+const NOT_UNIQUE: VmError = VmError::Constraint(ConstraintKind::Unique);
+const WRITING_ALONE: DatabaseUse = DatabaseUse { write: Some(WriteIntent::Exclusive), ..READING };
+
+/// A table of a database, whose rows hold their rowid.
+#[derive(Clone, Copy)]
+struct Table {
+    database: DatabaseId,
+    root: PageNumber,
+}
+
+fn attach(vfs: &MemoryVfs, machine: &mut Machine, path: &str) -> DatabaseId {
+    machine.attach(open_trees(vfs, path, AutoVacuum::Off)).unwrap()
+}
+
+fn create_table(machine: &mut Machine, database: DatabaseId) -> Table {
+    Table { database, root: create_tree_in(machine, database, TreeKind::Table) }
+}
+
+/// A connection with an empty table in its main database.
+fn open_with_table() -> (Arc<MemoryVfs>, Machine, Table) {
+    let (vfs, mut machine) = open_machine();
+    let table = create_table(&mut machine, MAIN);
+    (vfs, machine, table)
+}
+
+/// Writes the instructions that insert `rowids`, each followed by its row where the statement `emits` them.
+fn write_inserts(routine: &mut RoutineBuilder, table: Table, rowids: &[i64], emits: bool) {
+    let cursor = table_in(routine, table.database, table.root, 1);
+    for rowid in rowids {
+        push_insert_counted_row(routine, cursor, *rowid, &[integer(*rowid)]);
+        if emits {
+            push_emit_value(routine, integer(*rowid));
+        }
+    }
+}
+
+/// An `INSERT` of `rowids` that goes on with what `finish` writes, and ends.
+fn inserting(
+    table: Table,
+    rowids: &[i64],
+    emits: bool,
+    finish: impl FnOnce(&mut RoutineBuilder),
+) -> Arc<Program> {
+    let mut program = ProgramBuilder::new(TextEncoding::Utf8);
+    program.count_changes();
+    define_main(program, &[DatabaseUse { database: table.database, ..WRITING }], |routine| {
+        write_inserts(routine, table, rowids, emits);
+        finish(routine);
+        routine.push(Instruction::Halt);
+    })
+}
+
+fn insert(table: Table, rowids: &[i64]) -> Arc<Program> {
+    inserting(table, rowids, false, |_| {})
+}
+
+fn insert_in_steps(table: Table, rowids: &[i64]) -> Arc<Program> {
+    inserting(table, rowids, true, |_| {})
+}
+
+/// An `INSERT` that breaks a constraint after its rows went in.
+fn insert_and_fail(table: Table, rowids: &[i64], clause: ConflictClause) -> Arc<Program> {
+    inserting(table, rowids, false, |routine| fail(routine, clause))
+}
+
+fn fail(routine: &mut RoutineBuilder, clause: ConflictClause) {
+    let failure = Failure::Constraint { kind: ConstraintKind::Unique, detail: None };
+    routine.push(Instruction::Fail { clause, failure });
+}
+
+/// An `INSERT` that counts violations of foreign keys.
+fn insert_violating(table: Table, rowids: &[i64], timing: ViolationTiming, amount: i64) -> Arc<Program> {
+    inserting(table, rowids, false, |routine| routine.push(Instruction::CountViolation { timing, amount }))
+}
+
+/// A `SELECT` of every rowid of `table`.
+fn select(table: Table) -> Arc<Program> {
+    select_rowids(DatabaseUse { database: table.database, ..READING }, table.root)
+}
+
+fn rowids(machine: &mut Machine, table: Table) -> Vec<i64> {
+    stored_rowids(machine, DatabaseUse { database: table.database, ..READING }, table.root)
+}
+
+/// The rowids a connection that begins now finds.
+fn durable_rowids(vfs: &MemoryVfs, table: Table) -> Vec<i64> {
+    rowids(&mut connect(vfs), table)
+}
+
+fn execute(machine: &mut Machine, program: Arc<Program>) -> Result<(), VmError> {
+    run_program(machine, program).map(|_| ())
+}
+
+fn transact(machine: &mut Machine, action: TransactionAction) -> Result<(), VmError> {
+    execute(machine, build_transaction(&[], action))
+}
+
+fn begin(machine: &mut Machine) {
+    transact(machine, TransactionAction::Begin).unwrap();
+}
+
+fn commit(machine: &mut Machine) -> Result<(), VmError> {
+    transact(machine, TransactionAction::Commit)
+}
+
+fn roll_back(machine: &mut Machine) {
+    transact(machine, TransactionAction::Rollback).unwrap();
+}
+
+fn savepoint(machine: &mut Machine, name: &str) {
+    transact(machine, TransactionAction::Savepoint(name.to_string())).unwrap();
+}
+
+fn release(machine: &mut Machine, name: &str) -> Result<(), VmError> {
+    transact(machine, TransactionAction::Release(name.to_string()))
+}
+
+fn roll_back_to(machine: &mut Machine, name: &str) {
+    transact(machine, TransactionAction::RollbackTo(name.to_string())).unwrap();
+}
+
+/// A statement of `program` that gave its first row.
+fn start(machine: &mut Machine, program: Arc<Program>) -> StatementId {
+    let statement = machine.prepare(program);
+    assert_eq!(machine.step(statement), Ok(Step::Row));
+    statement
+}
+
+/// The integers a statement still gives.
+fn rest(machine: &mut Machine, statement: StatementId) -> Result<Vec<i64>, VmError> {
+    remaining_rows(machine, statement).map(integers_of_rows)
+}
+
+fn check_autocommit() {
+    let (vfs, mut machine, table) = open_with_table();
+    let statement = start(&mut machine, insert_in_steps(table, &[1, 2]));
+    assert!(!machine.is_in_transaction());
+    assert_eq!(durable_rowids(&vfs, table), []);
+    assert_eq!(rest(&mut machine, statement), Ok(vec![2]));
+    assert_eq!(durable_rowids(&vfs, table), [1, 2]);
+
+    // A reset in the middle keeps what is done, as SQLite commits it.
+    assert_eq!(machine.step(statement), Ok(Step::Row));
+    execute(&mut machine, insert(table, &[3])).unwrap();
+    assert_eq!(machine.reset(statement), Ok(()));
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 3]);
+
+    // No lock is left.
+    execute(&mut connect(&vfs), insert(table, &[4])).unwrap();
+    assert_eq!(rowids(&mut machine, table), [1, 2, 3, 4]);
+}
+
+fn check_transaction_by_hand() {
+    let (vfs, mut machine, table) = open_with_table();
+    begin(&mut machine);
+    assert!(machine.is_in_transaction());
+    execute(&mut machine, insert(table, &[1])).unwrap();
+    execute(&mut machine, insert(table, &[2])).unwrap();
+    assert_eq!(rowids(&mut machine, table), [1, 2]);
+    assert_eq!(durable_rowids(&vfs, table), []);
+    commit(&mut machine).unwrap();
+    assert!(!machine.is_in_transaction());
+    assert_eq!(durable_rowids(&vfs, table), [1, 2]);
+
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[3])).unwrap();
+    roll_back(&mut machine);
+    assert!(!machine.is_in_transaction());
+    assert_eq!(rowids(&mut machine, table), [1, 2]);
+    execute(&mut connect(&vfs), insert(table, &[4])).unwrap();
+
+    // `BEGIN IMMEDIATE` takes the lock at once.
+    execute(&mut machine, build_transaction(&[WRITING], TransactionAction::Begin)).unwrap();
+    assert_eq!(execute(&mut connect(&vfs), insert(table, &[5])), Err(BUSY));
+    commit(&mut machine).unwrap();
+    execute(&mut connect(&vfs), insert(table, &[5])).unwrap();
+}
+
+/// The error and the message of a failed statement.
+fn failure_of(machine: &mut Machine, action: TransactionAction) -> (VmError, String) {
+    let statement = machine.prepare(build_transaction(&[], action));
+    let error = machine.step(statement).unwrap_err();
+    let message = machine.message(statement).unwrap().to_string();
+    let _ = machine.finalize(statement);
+    (error, message)
+}
+
+fn check_calls_out_of_place() {
+    let (_, mut machine, _) = open_with_table();
+    let without = [
+        (TransactionAction::Commit, VmError::NoTransaction, "cannot commit - no transaction is active"),
+        (TransactionAction::Rollback, VmError::NoTransaction, "cannot rollback - no transaction is active"),
+        (TransactionAction::Release("a".to_string()), VmError::NoSavepoint, "no such savepoint: a"),
+        (TransactionAction::RollbackTo("a".to_string()), VmError::NoSavepoint, "no such savepoint: a"),
+    ];
+    for (action, error, message) in without {
+        assert_eq!(failure_of(&mut machine, action), (error, message.to_string()));
+        assert!(!machine.is_in_transaction());
+    }
+    begin(&mut machine);
+    let message = "cannot start a transaction within a transaction".to_string();
+    assert_eq!(failure_of(&mut machine, TransactionAction::Begin), (VmError::InTransaction, message));
+    assert!(machine.is_in_transaction());
+}
+
+fn check_conflict_clauses() {
+    // The rows after two went in and a third broke a constraint, within a transaction by hand and without one, and
+    // whether that transaction is still open.
+    let table_of_clauses: [(ConflictClause, &[i64], &[i64], bool, i64); 3] = [
+        (ConflictClause::Abort, &[1], &[1, 2], true, 0),
+        (ConflictClause::Fail, &[1, 5, 6], &[1, 2, 5, 6], true, 2),
+        (ConflictClause::Rollback, &[1], &[1], false, 0),
+    ];
+    for (clause, alone, within, stays_open, changes) in table_of_clauses {
+        let (vfs, mut machine, table) = open_with_table();
+        execute(&mut machine, insert(table, &[1])).unwrap();
+        assert_eq!(execute(&mut machine, insert_and_fail(table, &[5, 6], clause)), Err(NOT_UNIQUE));
+        assert_eq!(machine.counters().changes, changes);
+        assert_eq!(durable_rowids(&vfs, table), alone);
+
+        let (vfs, mut machine, table) = open_with_table();
+        execute(&mut machine, insert(table, &[1])).unwrap();
+        begin(&mut machine);
+        execute(&mut machine, insert(table, &[2])).unwrap();
+        assert_eq!(execute(&mut machine, insert_and_fail(table, &[5, 6], clause)), Err(NOT_UNIQUE));
+        assert_eq!(machine.counters().changes, changes);
+        assert_eq!(machine.is_in_transaction(), stays_open);
+        assert_eq!(rowids(&mut machine, table), within);
+        assert_eq!(durable_rowids(&vfs, table), [1]);
+        if stays_open {
+            commit(&mut machine).unwrap();
+        }
+        assert_eq!(durable_rowids(&vfs, table), within);
+    }
+}
+
+fn check_failures_that_undo_more() {
+    // An interrupt of a statement that writes takes the transaction with it, one of a reader nothing.
+    let (_, mut machine, table) = open_with_table();
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[1])).unwrap();
+    machine.set_progress_hook(NonZeroU32::new(1).unwrap(), || true);
+    assert_eq!(execute(&mut machine, select(table)), Err(VmError::Interrupted));
+    assert!(machine.is_in_transaction());
+    assert_eq!(execute(&mut machine, insert(table, &[2])), Err(VmError::Interrupted));
+    assert!(!machine.is_in_transaction());
+    machine.clear_progress_hook();
+    assert_eq!(rowids(&mut machine, table), []);
+
+    // A record that is too long undoes the statement, or all once a row went out and its savepoint with it.
+    let (vfs, _, table) = open_with_table();
+    let settings = MachineSettings { length_limit: 100, ..MachineSettings::default() };
+    let mut machine = connect_with(&vfs, AutoVacuum::Off, settings);
+    let too_long = |emits| {
+        inserting(table, &[5], emits, |routine| {
+            push_record(routine, &[blob(&[0; 60]), blob(&[0; 60])]);
+        })
+    };
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[1])).unwrap();
+    assert_eq!(execute(&mut machine, too_long(false)), Err(VmError::TooLong));
+    assert!(machine.is_in_transaction());
+    assert_eq!(rowids(&mut machine, table), [1]);
+    assert_eq!(execute(&mut machine, too_long(true)), Err(VmError::TooLong));
+    assert!(!machine.is_in_transaction());
+    assert_eq!(rowids(&mut machine, table), []);
+}
+
+fn check_writers_in_turns() {
+    // The last one to end commits for all.
+    let (vfs, mut machine, table) = open_with_table();
+    let first = start(&mut machine, insert_in_steps(table, &[1, 2]));
+    let second = start(&mut machine, insert_in_steps(table, &[11, 12]));
+    assert_eq!(rest(&mut machine, first), Ok(vec![2]));
+    assert_eq!(durable_rowids(&vfs, table), []);
+    assert_eq!(rest(&mut machine, second), Ok(vec![12]));
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 11, 12]);
+
+    // One that fails beside another takes its own changes alone.
+    let first = start(&mut machine, insert_in_steps(table, &[3, 4]));
+    let failing = insert_and_fail(table, &[13, 14], ConflictClause::Abort);
+    assert_eq!(execute(&mut machine, failing), Err(NOT_UNIQUE));
+    assert_eq!(rest(&mut machine, first), Ok(vec![4]));
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 3, 4, 11, 12]);
+
+    // One that rolls back ends the other, which says so once and begins anew.
+    let first = start(&mut machine, insert_in_steps(table, &[5, 6]));
+    let failing = insert_and_fail(table, &[15], ConflictClause::Rollback);
+    assert_eq!(execute(&mut machine, failing), Err(NOT_UNIQUE));
+    assert_eq!(machine.step(first), Err(VmError::AbortedByRollback));
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 3, 4, 11, 12]);
+    assert_eq!(rest(&mut machine, first), Ok(vec![5, 6]));
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 3, 4, 5, 6, 11, 12]);
+
+    // What a writer left in a database that no running statement names waits for the last one too.
+    let temporary = create_table(&mut machine, TEMPORARY);
+    let first = start(&mut machine, insert_in_steps(temporary, &[1, 2]));
+    execute(&mut machine, insert(table, &[20])).unwrap();
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 3, 4, 5, 6, 11, 12]);
+    assert_eq!(rest(&mut machine, first), Ok(vec![2]));
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 3, 4, 5, 6, 11, 12, 20]);
+}
+
+fn check_failure_beside_a_reader() {
+    let (vfs, mut machine, table) = open_with_table();
+    execute(&mut machine, insert(table, &[1, 2, 3])).unwrap();
+    let reader = start(&mut machine, select(table));
+    let failing = insert_and_fail(table, &[4], ConflictClause::Abort);
+    assert_eq!(execute(&mut machine, failing), Err(NOT_UNIQUE));
+    // SQLite would let the reader go on too, whose cursor outlives a rollback there.
+    assert_eq!(rest(&mut machine, reader), Ok(vec![2, 3]));
+
+    // A commit leaves it where it is.
+    let reader = start(&mut machine, select(table));
+    execute(&mut machine, insert(table, &[4])).unwrap();
+    assert_eq!(rest(&mut machine, reader), Ok(vec![2, 3, 4]));
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 3, 4]);
+
+    // An undone statement says why it failed, also where the commit behind it finds another connection in its way.
+    start(&mut machine, select(table));
+    let mut other = connect(&vfs);
+    let reader = start(&mut other, select(table));
+    let failing = machine.prepare(insert_and_fail(table, &[5], ConflictClause::Abort));
+    assert_eq!(machine.step(failing), Err(NOT_UNIQUE));
+    assert_eq!(machine.message(failing), Some("UNIQUE constraint failed"));
+    assert_eq!(rest(&mut other, reader), Ok(vec![2, 3, 4]));
+    assert_eq!(rowids(&mut machine, table), [1, 2, 3, 4]);
+}
+
+fn check_rollback_beside_a_reader() {
+    let (_, mut machine, table) = open_with_table();
+    execute(&mut machine, insert(table, &[1, 2, 3])).unwrap();
+
+    // Without a change there is nothing to undo, and the reader goes on.
+    begin(&mut machine);
+    let reader = start(&mut machine, select(table));
+    roll_back(&mut machine);
+    assert_eq!(rest(&mut machine, reader), Ok(vec![2, 3]));
+
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[4])).unwrap();
+    let reader = start(&mut machine, select(table));
+    let temporary = create_table(&mut machine, TEMPORARY);
+    roll_back(&mut machine);
+    assert_eq!(machine.step(reader), Err(VmError::AbortedByRollback));
+    assert_eq!(rest(&mut machine, reader), Ok(vec![1, 2, 3]));
+    // The temporary database went back with it, so its table is gone.
+    assert_eq!(create_table(&mut machine, TEMPORARY).root, temporary.root);
+
+    // A commit by hand leaves a reader where it is.
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[4])).unwrap();
+    let reader = start(&mut machine, select(table));
+    commit(&mut machine).unwrap();
+    assert_eq!(rest(&mut machine, reader), Ok(vec![2, 3, 4]));
+}
+
+fn check_writer_in_the_way() {
+    let (vfs, mut machine, table) = open_with_table();
+    begin(&mut machine);
+    savepoint(&mut machine, "a");
+    let writer = start(&mut machine, insert_in_steps(table, &[1, 2]));
+    let refused = [
+        (TransactionAction::Commit, "cannot commit transaction - SQL statements in progress"),
+        (TransactionAction::Savepoint("b".to_string()), "cannot open savepoint - SQL statements in progress"),
+        (TransactionAction::Release("a".to_string()), "cannot release savepoint - SQL statements in progress"),
+    ];
+    for (action, message) in refused {
+        assert_eq!(failure_of(&mut machine, action), (VmError::WritersRunning, message.to_string()));
+    }
+    assert_eq!(rest(&mut machine, writer), Ok(vec![2]));
+    commit(&mut machine).unwrap();
+    assert_eq!(durable_rowids(&vfs, table), [1, 2]);
+
+    // A rollback takes no notice of it.
+    begin(&mut machine);
+    let writer = start(&mut machine, insert_in_steps(table, &[3, 4]));
+    roll_back(&mut machine);
+    assert_eq!(machine.step(writer), Err(VmError::AbortedByRollback));
+    assert_eq!(rowids(&mut machine, table), [1, 2]);
+}
+
+fn check_nested_savepoints() {
+    let (vfs, mut machine, table) = open_with_table();
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[1])).unwrap();
+    savepoint(&mut machine, "a");
+    execute(&mut machine, insert(table, &[2])).unwrap();
+    savepoint(&mut machine, "b");
+    execute(&mut machine, insert(table, &[3])).unwrap();
+    savepoint(&mut machine, "A");
+    execute(&mut machine, insert(table, &[4])).unwrap();
+
+    // The youngest of the name counts, stays open after a rollback to it, and goes with a release.
+    roll_back_to(&mut machine, "a");
+    assert_eq!(rowids(&mut machine, table), [1, 2, 3]);
+    execute(&mut machine, insert(table, &[5])).unwrap();
+    roll_back_to(&mut machine, "a");
+    assert_eq!(rowids(&mut machine, table), [1, 2, 3]);
+    execute(&mut machine, insert(table, &[6])).unwrap();
+    release(&mut machine, "a").unwrap();
+    assert_eq!(rowids(&mut machine, table), [1, 2, 3, 6]);
+
+    // A failed statement leaves the savepoints as they were.
+    let failing = insert_and_fail(table, &[7], ConflictClause::Abort);
+    assert_eq!(execute(&mut machine, failing), Err(NOT_UNIQUE));
+    assert_eq!(rowids(&mut machine, table), [1, 2, 3, 6]);
+
+    // Now the name is that of the oldest, and the one between goes with it.
+    roll_back_to(&mut machine, "a");
+    assert_eq!(rowids(&mut machine, table), [1]);
+    assert_eq!(release(&mut machine, "b"), Err(VmError::NoSavepoint));
+    release(&mut machine, "a").unwrap();
+    assert_eq!(release(&mut machine, "a"), Err(VmError::NoSavepoint));
+    assert!(machine.is_in_transaction());
+    commit(&mut machine).unwrap();
+    assert_eq!(durable_rowids(&vfs, table), [1]);
+
+    // A commit closes what is open.
+    begin(&mut machine);
+    savepoint(&mut machine, "a");
+    execute(&mut machine, insert(table, &[2])).unwrap();
+    commit(&mut machine).unwrap();
+    assert_eq!(release(&mut machine, "a"), Err(VmError::NoSavepoint));
+    assert_eq!(durable_rowids(&vfs, table), [1, 2]);
+}
+
+fn check_savepoint_that_begins_the_transaction() {
+    let (vfs, mut machine, table) = open_with_table();
+    savepoint(&mut machine, "a");
+    assert!(machine.is_in_transaction());
+    execute(&mut machine, insert(table, &[1])).unwrap();
+    savepoint(&mut machine, "a");
+    execute(&mut machine, insert(table, &[2])).unwrap();
+    release(&mut machine, "a").unwrap();
+    assert!(machine.is_in_transaction());
+    assert_eq!(durable_rowids(&vfs, table), []);
+
+    // A rollback to it undoes everything and leaves the transaction open.
+    roll_back_to(&mut machine, "a");
+    assert!(machine.is_in_transaction());
+    assert_eq!(rowids(&mut machine, table), []);
+    execute(&mut machine, insert(table, &[3])).unwrap();
+    release(&mut machine, "a").unwrap();
+    assert!(!machine.is_in_transaction());
+    assert_eq!(durable_rowids(&vfs, table), [3]);
+
+    // Its release fails as a commit does.
+    savepoint(&mut machine, "a");
+    execute(&mut machine, insert_violating(table, &[4], ViolationTiming::Deferred, 1)).unwrap();
+    assert_eq!(release(&mut machine, "a"), Err(VIOLATED));
+    assert!(machine.is_in_transaction());
+    roll_back_to(&mut machine, "a");
+    release(&mut machine, "a").unwrap();
+    assert_eq!(durable_rowids(&vfs, table), [3]);
+}
+
+fn check_savepoints_before_the_first_write() {
+    let (vfs, mut machine, table) = open_with_table();
+    let temporary = create_table(&mut machine, TEMPORARY);
+    begin(&mut machine);
+    savepoint(&mut machine, "a");
+    savepoint(&mut machine, "b");
+    execute(&mut machine, insert(table, &[1])).unwrap();
+    roll_back_to(&mut machine, "b");
+    assert_eq!(rowids(&mut machine, table), []);
+    execute(&mut machine, insert(table, &[2])).unwrap();
+    release(&mut machine, "b").unwrap();
+    // The other database begins to write under one savepoint less.
+    execute(&mut machine, insert(temporary, &[3])).unwrap();
+    savepoint(&mut machine, "c");
+    execute(&mut machine, insert(table, &[4])).unwrap();
+    execute(&mut machine, insert(temporary, &[5])).unwrap();
+    roll_back_to(&mut machine, "c");
+    assert_eq!((rowids(&mut machine, table), rowids(&mut machine, temporary)), (vec![2], vec![3]));
+    roll_back_to(&mut machine, "a");
+    assert_eq!((rowids(&mut machine, table), rowids(&mut machine, temporary)), (vec![], vec![]));
+    execute(&mut machine, insert(table, &[6])).unwrap();
+    commit(&mut machine).unwrap();
+    assert_eq!(durable_rowids(&vfs, table), [6]);
+}
+
+/// A program that writes a field of the header of the main database.
+fn write_header(field: HeaderField, value: i64) -> Arc<Program> {
+    build_program(&[WRITING], |routine| {
+        let value = load_one(routine, integer(value));
+        routine.push(Instruction::WriteHeader { database: MAIN, field, value });
+        routine.push(Instruction::Halt);
+    })
+}
+
+fn check_rollback_to_beside_others() {
+    let (_, mut machine, table) = open_with_table();
+    execute(&mut machine, insert(table, &[1, 2, 3])).unwrap();
+    begin(&mut machine);
+    savepoint(&mut machine, "a");
+    let reader = start(&mut machine, select(table));
+    let writer = start(&mut machine, insert_in_steps(table, &[4, 5]));
+    roll_back_to(&mut machine, "a");
+    assert_eq!(machine.step(writer), Err(VmError::AbortedByRollback));
+    assert_eq!(rest(&mut machine, reader), Ok(vec![2, 3]));
+
+    // With another schema the reader cannot go on either.
+    let reader = start(&mut machine, select(table));
+    execute(&mut machine, write_header(HeaderField::SchemaCookie, 7)).unwrap();
+    roll_back_to(&mut machine, "a");
+    assert_eq!(machine.step(reader), Err(VmError::AbortedByRollback));
+    assert_eq!(rest(&mut machine, reader), Ok(vec![1, 2, 3]));
+    commit(&mut machine).unwrap();
+}
+
+fn check_deferred_violations() {
+    let (vfs, mut machine, table) = open_with_table();
+    let violating = |rowid, amount| insert_violating(table, &[rowid], ViolationTiming::Deferred, amount);
+    assert_eq!(execute(&mut machine, violating(1, 1)), Err(VIOLATED));
+    assert_eq!(durable_rowids(&vfs, table), []);
+
+    begin(&mut machine);
+    execute(&mut machine, violating(1, 1)).unwrap();
+    assert_eq!(commit(&mut machine), Err(VIOLATED));
+    assert!(machine.is_in_transaction());
+    // An undo brings back the count from before.
+    savepoint(&mut machine, "a");
+    execute(&mut machine, violating(2, 1)).unwrap();
+    roll_back_to(&mut machine, "a");
+    let failing = inserting(table, &[3], false, |routine| {
+        routine.push(Instruction::CountViolation { timing: ViolationTiming::Deferred, amount: 5 });
+        fail(routine, ConflictClause::Abort);
+    });
+    assert_eq!(execute(&mut machine, failing), Err(NOT_UNIQUE));
+    execute(&mut machine, violating(4, -1)).unwrap();
+    commit(&mut machine).unwrap();
+    assert_eq!(durable_rowids(&vfs, table), [1, 4]);
+
+    // A rollback forgets them.
+    begin(&mut machine);
+    execute(&mut machine, violating(5, 1)).unwrap();
+    roll_back(&mut machine);
+    execute(&mut machine, insert(table, &[6])).unwrap();
+    assert_eq!(durable_rowids(&vfs, table), [1, 4, 6]);
+
+    // Under autocommit they wait for the last writer, whose end then rolls back both.
+    let first = start(&mut machine, insert_in_steps(table, &[7, 8]));
+    execute(&mut machine, violating(9, 1)).unwrap();
+    assert_eq!(rest(&mut machine, first), Err(VIOLATED));
+    assert_eq!(durable_rowids(&vfs, table), [1, 4, 6]);
+}
+
+fn check_immediate_violations() {
+    let (vfs, mut machine, table) = open_with_table();
+    let violating = |rowid| insert_violating(table, &[rowid], ViolationTiming::Immediate, 1);
+    assert_eq!(execute(&mut machine, violating(1)), Err(VIOLATED));
+    assert_eq!(durable_rowids(&vfs, table), []);
+
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[1])).unwrap();
+    assert_eq!(execute(&mut machine, violating(2)), Err(VIOLATED));
+    assert!(machine.is_in_transaction());
+    // Also after a `Fail`, which then undoes the statement.
+    let failing = inserting(table, &[3], false, |routine| {
+        routine.push(Instruction::CountViolation { timing: ViolationTiming::Immediate, amount: 1 });
+        fail(routine, ConflictClause::Fail);
+    });
+    assert_eq!(execute(&mut machine, failing), Err(VIOLATED));
+    // One that the statement mends itself is none.
+    let mended = inserting(table, &[4], false, |routine| {
+        let timing = ViolationTiming::Immediate;
+        routine.push(Instruction::CountViolation { timing, amount: 1 });
+        routine.push(Instruction::CountViolation { timing, amount: -1 });
+        routine.push(Instruction::CheckViolations);
+    });
+    execute(&mut machine, mended).unwrap();
+    let checked = inserting(table, &[5], false, |routine| {
+        routine.push(Instruction::CountViolation { timing: ViolationTiming::Immediate, amount: 1 });
+        routine.push(Instruction::CheckViolations);
+    });
+    assert_eq!(execute(&mut machine, checked), Err(VIOLATED));
+    commit(&mut machine).unwrap();
+    assert_eq!(durable_rowids(&vfs, table), [1, 4]);
+}
+
+/// Whether no key of `timing` is violated, as `NoViolations` sees it.
+fn has_no_violations(machine: &mut Machine, timing: ViolationTiming) -> bool {
+    let program = build_program(&[], |routine| {
+        let none = routine.label();
+        routine.push(Instruction::JumpIf { condition: Condition::NoViolations { timing }, to: none });
+        let into = routine.register();
+        routine.push(Instruction::EmitRow { values: into.into() });
+        routine.place(none);
+        routine.push(Instruction::Halt);
+    });
+    run_program(machine, program).unwrap().is_empty()
+}
+
+fn check_postponed_violations() {
+    let (vfs, mut machine, table) = open_with_table();
+    let violating = |rowid, amount| insert_violating(table, &[rowid], ViolationTiming::Immediate, amount);
+    begin(&mut machine);
+    machine.set_defer_foreign_keys(true);
+    execute(&mut machine, violating(1, 1)).unwrap();
+    assert!(!has_no_violations(&mut machine, ViolationTiming::Immediate));
+    assert!(!has_no_violations(&mut machine, ViolationTiming::Deferred));
+    assert_eq!(commit(&mut machine), Err(VIOLATED));
+    execute(&mut machine, violating(2, -1)).unwrap();
+    assert!(has_no_violations(&mut machine, ViolationTiming::Immediate));
+    commit(&mut machine).unwrap();
+    assert_eq!(durable_rowids(&vfs, table), [1, 2]);
+
+    // The end of the transaction ended it.
+    begin(&mut machine);
+    assert_eq!(execute(&mut machine, violating(3, 1)), Err(VIOLATED));
+    machine.set_defer_foreign_keys(true);
+    roll_back(&mut machine);
+    begin(&mut machine);
+    assert_eq!(execute(&mut machine, violating(3, 1)), Err(VIOLATED));
+    execute(&mut machine, insert_violating(table, &[4], ViolationTiming::Deferred, 1)).unwrap();
+    assert!(has_no_violations(&mut machine, ViolationTiming::Immediate));
+    assert!(!has_no_violations(&mut machine, ViolationTiming::Deferred));
+    roll_back(&mut machine);
+
+    // `PRAGMA defer_foreign_keys = OFF` forgets the violations of both timings.
+    for (rowid, timing) in [(5, ViolationTiming::Immediate), (6, ViolationTiming::Deferred)] {
+        begin(&mut machine);
+        machine.set_defer_foreign_keys(true);
+        execute(&mut machine, insert_violating(table, &[rowid], timing, 1)).unwrap();
+        assert!(!has_no_violations(&mut machine, timing));
+        machine.set_defer_foreign_keys(false);
+        assert!(has_no_violations(&mut machine, timing), "{:?}", timing);
+        assert_eq!(commit(&mut machine), Ok(()), "{:?}", timing);
+    }
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 5, 6]);
+}
+
+fn check_temporary_database() {
+    let (vfs, mut machine, table) = open_with_table();
+    let temporary = create_table(&mut machine, TEMPORARY);
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[1])).unwrap();
+    execute(&mut machine, insert(temporary, &[2])).unwrap();
+    commit(&mut machine).unwrap();
+    begin(&mut machine);
+    execute(&mut machine, insert(temporary, &[3])).unwrap();
+    execute(&mut machine, insert(table, &[4])).unwrap();
+    roll_back(&mut machine);
+    assert_eq!((rowids(&mut machine, table), rowids(&mut machine, temporary)), (vec![1], vec![2]));
+    assert_eq!(durable_rowids(&vfs, table), [1]);
+
+    // One statement can write both, and its undo reaches both.
+    let write_both = |clause: Option<ConflictClause>| {
+        build_program(&[DatabaseUse { database: TEMPORARY, ..WRITING }, WRITING], |routine| {
+            write_inserts(routine, table, &[5], false);
+            write_inserts(routine, temporary, &[6], false);
+            if let Some(clause) = clause {
+                fail(routine, clause);
+            }
+            routine.push(Instruction::Halt);
+        })
+    };
+    begin(&mut machine);
+    assert_eq!(execute(&mut machine, write_both(Some(ConflictClause::Abort))), Err(NOT_UNIQUE));
+    assert_eq!((rowids(&mut machine, table), rowids(&mut machine, temporary)), (vec![1], vec![2]));
+    commit(&mut machine).unwrap();
+    execute(&mut machine, write_both(None)).unwrap();
+    assert_eq!((rowids(&mut machine, table), rowids(&mut machine, temporary)), (vec![1, 5], vec![2, 6]));
+
+    // It goes with the connection.
+    let mut second = connect(&vfs);
+    assert_eq!(create_table(&mut second, TEMPORARY).root, temporary.root);
+    assert_eq!(rowids(&mut second, temporary), []);
+
+    // Who only reads it while it is empty does not settle its encoding.
+    let (vfs, mut machine) = open_machine();
+    let encoding = TextEncoding::Utf16Le;
+    let wide = NewDatabase { encoding, ..new_database(geometry(512, 0), AutoVacuum::Off) };
+    let wide = machine.attach(open_btree(vfs, "/wide", wide)).unwrap();
+    let reading = [TEMPORARY, wide].map(|database| DatabaseUse { database, ..READING });
+    let reader = define_main(ProgramBuilder::new(encoding), &reading, |routine| routine.push(Instruction::Halt));
+    execute(&mut machine, reader).unwrap();
+    let temporary = create_table(&mut machine, TEMPORARY);
+    execute(&mut machine, insert(temporary, &[1])).unwrap();
+    assert_eq!(rowids(&mut machine, temporary), [1]);
+}
+
+fn check_two_durable_databases() {
+    let (vfs, mut machine, table) = open_with_table();
+    let other = attach(&vfs, &mut machine, "/other");
+    let other = create_table(&mut machine, other);
+    execute(&mut machine, insert(other, &[1])).unwrap();
+
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[2])).unwrap();
+    assert_eq!(rowids(&mut machine, other), [1]);
+    assert_eq!(execute(&mut machine, insert(other, &[3])), Err(VmError::SeveralDatabasesWritten));
+    assert!(machine.is_in_transaction());
+    commit(&mut machine).unwrap();
+    assert_eq!((rowids(&mut machine, table), rowids(&mut machine, other)), (vec![2], vec![1]));
+    execute(&mut machine, insert(other, &[3])).unwrap();
+
+    let write_both = build_program(&[WRITING, DatabaseUse { database: other.database, ..WRITING }], |routine| {
+        routine.push(Instruction::Halt);
+    });
+    assert_eq!(execute(&mut machine, write_both), Err(VmError::SeveralDatabasesWritten));
+    execute(&mut connect(&vfs), insert(table, &[4])).unwrap();
+}
+
+fn check_attach_and_detach() {
+    let (vfs, mut machine, table) = open_with_table();
+    execute(&mut machine, insert(table, &[1, 2])).unwrap();
+    let first = attach(&vfs, &mut machine, "/first");
+    assert_eq!(first, DatabaseId::attached(0));
+    let other = create_table(&mut machine, first);
+
+    for database in [MAIN, TEMPORARY] {
+        assert_eq!(machine.detach(database).err(), Some(VmError::DatabaseInUse));
+    }
+    begin(&mut machine);
+    assert_eq!(machine.detach(first).err(), Some(VmError::DatabaseInUse));
+    commit(&mut machine).unwrap();
+    let reader = start(&mut machine, select(table));
+    assert_eq!(machine.detach(first).err(), Some(VmError::DatabaseInUse));
+    assert_eq!(rest(&mut machine, reader), Ok(vec![2]));
+
+    let trees = machine.detach(first).unwrap();
+    assert_eq!(machine.detach(first).err(), Some(VmError::UnknownDatabase));
+    assert_eq!(execute(&mut machine, select(other)), Err(VmError::UnknownDatabase));
+    // Its id is not given again.
+    let second = machine.attach(trees).unwrap();
+    assert_eq!(second, DatabaseId::attached(1));
+    assert_eq!(rowids(&mut machine, Table { database: second, ..other }), []);
+    assert_eq!(execute(&mut machine, select(other)), Err(VmError::UnknownDatabase));
+}
+
+fn check_busy_at_begin() {
+    let (vfs, mut machine, table) = open_with_table();
+    let mut other = connect(&vfs);
+    begin(&mut other);
+    execute(&mut other, insert(table, &[1])).unwrap();
+
+    let waiting = machine.prepare(insert(table, &[2]));
+    assert_eq!(machine.step(waiting), Err(BUSY));
+    assert_eq!(machine.step(waiting), Err(BUSY));
+    // Within a transaction it stays open.
+    begin(&mut machine);
+    assert_eq!(rowids(&mut machine, table), []);
+    assert_eq!(machine.step(waiting), Err(BUSY));
+    assert!(machine.is_in_transaction());
+    roll_back(&mut machine);
+
+    commit(&mut other).unwrap();
+    assert_eq!(machine.step(waiting), Ok(Step::Done));
+    assert_eq!(durable_rowids(&vfs, table), [1, 2]);
+
+    // A writer that cannot begin leaves a reader beside it where it is.
+    begin(&mut other);
+    execute(&mut other, insert(table, &[3])).unwrap();
+    let reader = start(&mut machine, select(table));
+    assert_eq!(machine.counters(), Counters { changes: 1, total_changes: 1, last_insert_rowid: 2 });
+    assert_eq!(machine.step(waiting), Err(BUSY));
+    assert_eq!(machine.counters(), Counters { changes: 0, total_changes: 1, last_insert_rowid: 2 });
+    assert_eq!(rest(&mut machine, reader), Ok(vec![2]));
+    commit(&mut other).unwrap();
+}
+
+fn check_busy_at_commit() {
+    let (vfs, mut machine, table) = open_with_table();
+    execute(&mut machine, insert(table, &[1, 2])).unwrap();
+    let mut other = connect(&vfs);
+    let reader = start(&mut other, select(table));
+
+    // Under autocommit nobody could try the commit again, so the statement is undone.
+    assert_eq!(execute(&mut machine, insert(table, &[3])), Err(BUSY));
+    assert_eq!(machine.counters().changes, 0);
+    assert_eq!(rowids(&mut machine, table), [1, 2]);
+
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[4])).unwrap();
+    let committing = machine.prepare(build_transaction(&[], TransactionAction::Commit));
+    assert_eq!(machine.step(committing), Err(BUSY));
+    assert!(machine.is_in_transaction());
+    assert_eq!(rowids(&mut machine, table), [1, 2, 4]);
+    assert_eq!(rest(&mut other, reader), Ok(vec![2]));
+    assert_eq!(machine.step(committing), Ok(Step::Done));
+    assert!(!machine.is_in_transaction());
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 4]);
+}
+
+/// A program for databases with the schema cookie `cookie` and texts in `encoding`, which does nothing.
+fn expecting(access: DatabaseUse, cookie: Option<u32>, encoding: TextEncoding) -> Arc<Program> {
+    let access = DatabaseUse { schema_cookie: cookie, ..access };
+    define_main(ProgramBuilder::new(encoding), &[access], |routine| routine.push(Instruction::Halt))
+}
+
+fn check_empty_database() {
+    let (vfs, mut machine) = open_machine();
+    let (utf8, utf16) = (TextEncoding::Utf8, TextEncoding::Utf16Le);
+    execute(&mut machine, expecting(READING, Some(0), utf16)).unwrap();
+    let changed = expecting(READING, Some(1), utf8);
+    assert_eq!(execute(&mut machine, changed), Err(VmError::SchemaChanged));
+    // A writer makes the header before it looks, and takes it back where it does not fit.
+    let differing = expecting(WRITING, Some(0), utf16);
+    assert_eq!(execute(&mut machine, differing), Err(VmError::EncodingDiffers));
+    assert_eq!(read_file(&*vfs, DATABASE), []);
+    execute(&mut machine, expecting(WRITING, Some(0), utf8)).unwrap();
+    assert_eq!(read_file(&*vfs, DATABASE).len(), 512);
+    let differing = expecting(READING, None, utf16);
+    assert_eq!(execute(&mut machine, differing), Err(VmError::EncodingDiffers));
+}
+
+fn check_schema_cookie() {
+    let (vfs, mut machine, table) = open_with_table();
+    let expect = |access, cookie| expecting(access, Some(cookie), TextEncoding::Utf8);
+    execute(&mut machine, insert(table, &[1, 2, 3])).unwrap();
+    execute(&mut machine, write_header(HeaderField::SchemaCookie, 5)).unwrap();
+
+    // One to be built anew leaves the counters, also where it counts its own changes.
+    let mut outdated = ProgramBuilder::new(TextEncoding::Utf8);
+    outdated.count_changes();
+    let access = DatabaseUse { schema_cookie: Some(4), ..WRITING };
+    let outdated = define_main(outdated, &[access], |routine| routine.push(Instruction::Halt));
+    let before = machine.counters();
+    assert_eq!(before.changes, 3);
+    assert_eq!(execute(&mut machine, outdated), Err(VmError::SchemaChanged));
+    assert_eq!(machine.counters(), before);
+
+    for access in [READING, WRITING, WRITING_ALONE] {
+        // Neither leaves a lock behind.
+        assert_eq!(execute(&mut machine, expect(access, 4)), Err(VmError::SchemaChanged));
+        execute(&mut connect(&vfs), expect(WRITING_ALONE, 5)).unwrap();
+        execute(&mut machine, expect(access, 5)).unwrap();
+        execute(&mut connect(&vfs), expect(WRITING_ALONE, 5)).unwrap();
+    }
+
+    // One that cannot begin leaves a reader beside it where it is, and no lock that keeps another writer out.
+    let reader = start(&mut machine, select(table));
+    assert_eq!(execute(&mut machine, expect(WRITING, 4)), Err(VmError::SchemaChanged));
+    let mut other = connect(&vfs);
+    begin(&mut other);
+    execute(&mut other, insert(table, &[4])).unwrap();
+    roll_back(&mut other);
+    assert_eq!(rest(&mut machine, reader), Ok(vec![2, 3]));
+
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[4])).unwrap();
+    assert_eq!(execute(&mut machine, expect(WRITING, 4)), Err(VmError::SchemaChanged));
+    commit(&mut machine).unwrap();
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 3, 4]);
+}
+
+fn check_damage() {
+    let (vfs, mut machine, table) = open_with_table();
+    let damaged = create_table(&mut machine, MAIN);
+    execute(&mut machine, insert(table, &[1])).unwrap();
+    drop(machine);
+    let mut file = read_file(&*vfs, DATABASE);
+    // No page of a tree begins with this byte.
+    file[(damaged.root.get() as usize - 1) * 512] = 0x77;
+    plant_file(&*vfs, DATABASE, &file);
+
+    let mut machine = connect(&vfs);
+    let is_damage = |answer: Result<(), VmError>| answer.unwrap_err().code().number() == 11;
+    // Without a transaction by hand nothing stays of it.
+    assert!(is_damage(execute(&mut machine, select(damaged))));
+    execute(&mut machine, insert(table, &[2])).unwrap();
+
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[3])).unwrap();
+    assert!(is_damage(execute(&mut machine, select(damaged))));
+    assert!(machine.is_in_transaction());
+    assert_eq!(rowids(&mut machine, table), [1, 2, 3]);
+    assert_eq!(execute(&mut machine, insert(table, &[4])), Err(VmError::DamagedTransaction));
+    assert!(machine.is_in_transaction());
+    assert_eq!(commit(&mut machine), Err(VmError::DamagedTransaction));
+    assert!(!machine.is_in_transaction());
+    execute(&mut machine, insert(table, &[4])).unwrap();
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 4]);
+
+    // A rollback to a savepoint does not end it, a whole one does.
+    savepoint(&mut machine, "a");
+    assert!(is_damage(execute(&mut machine, insert(damaged, &[1]))));
+    roll_back_to(&mut machine, "a");
+    assert_eq!(execute(&mut machine, insert(table, &[5])), Err(VmError::DamagedTransaction));
+    roll_back(&mut machine);
+    execute(&mut machine, insert(table, &[5])).unwrap();
+
+    // Under autocommit the last writer rolls back what the damage was met in.
+    let writer = start(&mut machine, insert_in_steps(table, &[6]));
+    assert!(is_damage(execute(&mut machine, select(damaged))));
+    assert_eq!(rest(&mut machine, writer), Err(VmError::DamagedTransaction));
+    execute(&mut machine, insert(table, &[7])).unwrap();
+    assert_eq!(durable_rowids(&vfs, table), [1, 2, 4, 5, 7]);
+}
+
+fn check_counters() {
+    let (_, mut machine, table) = open_with_table();
+    let counters = |changes, total_changes, last_insert_rowid| Counters { changes, total_changes, last_insert_rowid };
+    assert_eq!(machine.counters(), counters(0, 0, 0));
+    execute(&mut machine, insert(table, &[1, 2, 3])).unwrap();
+    assert_eq!(machine.counters(), counters(3, 3, 3));
+    // One that counts none leaves them.
+    assert_eq!(rowids(&mut machine, table), [1, 2, 3]);
+    assert_eq!(machine.counters(), counters(3, 3, 3));
+
+    // An undo leaves the rowid, as SQLite does.
+    let failing = insert_and_fail(table, &[4, 5], ConflictClause::Abort);
+    assert_eq!(execute(&mut machine, failing), Err(NOT_UNIQUE));
+    assert_eq!(machine.counters(), counters(0, 3, 5));
+    let failing = insert_and_fail(table, &[6, 7], ConflictClause::Fail);
+    assert_eq!(execute(&mut machine, failing), Err(NOT_UNIQUE));
+    assert_eq!(machine.counters(), counters(2, 5, 7));
+
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[8])).unwrap();
+    roll_back(&mut machine);
+    assert_eq!(machine.counters(), counters(1, 6, 8));
+}

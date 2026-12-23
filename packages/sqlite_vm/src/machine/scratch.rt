@@ -1,0 +1,137 @@
+#![dialect(Rust)]
+
+//! Databases over files that no path names: the one of the temporary tables, and the trees a statement needs for
+//! itself.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_btree::{Btree, BtreeError, TreeKind};
+use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, PageGeometry, PageNumber, PageSize, TextEncoding};
+use rattlebell__sqlite_pager::{JournalMode, Pager, PagerOptions, PagerSettings, Synchronous, WriteIntent};
+use rattlebell__sqlite_vfs::{OpenFile, OpenMode, SharedVfs, Vfs, VfsError, VfsErrorKind, VfsOperation};
+
+use crate::error::VmError;
+use crate::machine::cursor::VersionedTrees;
+
+/// The path a pager gets for a file that has none.
+const SCRATCH_PATH: &str = "/scratch";
+
+/// The size of the pages, `SQLITE_DEFAULT_PAGE_SIZE`.
+const PAGE_SIZE: u32 = 4096;
+
+/// An empty database over a temporary file of `vfs`, which goes with the `Btree`. With `JournalMode::Memory` it can
+/// roll back, with `JournalMode::Off` it cannot.
+pub(crate) fn open_scratch(
+    vfs: &SharedVfs,
+    encoding: TextEncoding,
+    journal_mode: JournalMode,
+) -> Result<Btree, VmError> {
+    // Nothing of it outlives a crash, so nothing has to be durable.
+    let settings = PagerSettings { journal_mode, synchronous: Synchronous::Off, ..PagerSettings::default() };
+    let options = PagerOptions { access: OpenMode::ReadWriteCreate, settings };
+    let scratch_vfs = Arc::new(ScratchVfs { vfs: vfs.clone() });
+    let pager = Pager::open(scratch_vfs, SCRATCH_PATH, options).map_err(BtreeError::Pager)?;
+    let page_size = PageSize::new(PAGE_SIZE).expect("4096 is a power of two in the range");
+    let geometry = PageGeometry::new(page_size, 0).expect("a page without reserved bytes is large enough");
+    Ok(Btree::open(pager, NewDatabase { geometry, encoding, auto_vacuum: AutoVacuum::Off }))
+}
+
+/// The file system of one scratch database: at `SCRATCH_PATH` a new unnamed file, and nothing anywhere else. A pager
+/// opens its file once, and with a journal in memory or none it only asks whether others exist.
+struct ScratchVfs {
+    vfs: SharedVfs,
+}
+
+fn no_file(operation: VfsOperation) -> VfsError {
+    VfsError { operation, kind: VfsErrorKind::NotFound, errno: None }
+}
+
+impl Vfs for ScratchVfs {
+    fn full_path(&self, path: &str) -> Result<String, VfsError> {
+        if path == SCRATCH_PATH { Ok(path.to_string()) } else { Err(no_file(VfsOperation::FullPath)) }
+    }
+
+    fn open(&self, path: &str, _mode: OpenMode) -> Result<OpenFile, VfsError> {
+        if path == SCRATCH_PATH { self.vfs.open_temporary() } else { Err(no_file(VfsOperation::Open)) }
+    }
+
+    fn open_companion(&self, _path: &str, _owner_path: &str) -> Result<OpenFile, VfsError> {
+        Err(no_file(VfsOperation::Open))
+    }
+
+    fn open_temporary(&self) -> Result<OpenFile, VfsError> {
+        self.vfs.open_temporary()
+    }
+
+    fn delete(&self, _path: &str) -> Result<(), VfsError> {
+        Err(no_file(VfsOperation::Delete))
+    }
+
+    fn exists(&self, _path: &str) -> Result<bool, VfsError> {
+        Ok(false)
+    }
+
+    fn sync_directory(&self, _path: &str) -> Result<(), VfsError> {
+        Err(no_file(VfsOperation::SyncDirectory))
+    }
+
+    fn fill_random(&self, buffer: &mut [u8]) -> Result<(), VfsError> {
+        self.vfs.fill_random(buffer)
+    }
+
+    fn now_milliseconds(&self) -> i64 {
+        self.vfs.now_milliseconds()
+    }
+
+    fn sleep(&self, milliseconds: u64) {
+        self.vfs.sleep(milliseconds);
+    }
+}
+
+/// The ephemeral trees of a statement, all in one database without a way back. Its file is opened with the first tree.
+/// It holds an open file, so it has no comparison.
+pub(crate) struct EphemeralTrees {
+    vfs: SharedVfs,
+    encoding: TextEncoding,
+    trees: Option<VersionedTrees>,
+    /// Empty trees that routines gave back, for the next ones that need such a tree.
+    unused: Vec<(TreeKind, PageNumber)>,
+}
+
+impl EphemeralTrees {
+    pub(crate) fn new(vfs: SharedVfs, encoding: TextEncoding) -> EphemeralTrees {
+        EphemeralTrees { vfs, encoding, trees: None, unused: Vec::new() }
+    }
+
+    /// The database, in a transaction that writes.
+    pub(crate) fn trees(&mut self) -> Result<&mut Btree, VmError> {
+        Ok(self.versioned_trees()?.trees_to_change())
+    }
+
+    /// The database as an `OpenCursor` takes it, in a transaction that writes.
+    pub(crate) fn versioned_trees(&mut self) -> Result<&mut VersionedTrees, VmError> {
+        match &mut self.trees {
+            Some(trees) => Ok(trees),
+            None => {
+                let mut trees = open_scratch(&self.vfs, self.encoding, JournalMode::Off)?;
+                trees.begin_write(WriteIntent::Reserved)?;
+                Ok(self.trees.insert(VersionedTrees::new(trees)))
+            }
+        }
+    }
+
+    /// The root of an empty tree of `kind`.
+    pub(crate) fn take(&mut self, kind: TreeKind) -> Result<PageNumber, VmError> {
+        match self.unused.iter().position(|(unused, _)| *unused == kind) {
+            Some(index) => Ok(self.unused.swap_remove(index).1),
+            None => Ok(self.trees()?.create_tree(kind)?),
+        }
+    }
+
+    /// Empties the tree at `root` for the next `take`, once every cursor on it is closed.
+    pub(crate) fn give_back(&mut self, kind: TreeKind, root: PageNumber) -> Result<(), VmError> {
+        self.trees()?.clear_tree(root)?;
+        self.unused.push((kind, root));
+        Ok(())
+    }
+}
