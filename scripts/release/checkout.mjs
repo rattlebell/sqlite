@@ -29,7 +29,7 @@ const loadOptionalText = async (path) =>
 };
 
 // null for a text that is no JSON.
-const parseOptionalJson = (text) =>
+export const parseOptionalJson = (text) =>
 {
   try
   {

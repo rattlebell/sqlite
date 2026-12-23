@@ -14,8 +14,9 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 
    A database reads and writes files, so one file differs from `fundamentals`: `packages/sqlite_vfs/src/linux.rt`, the
    implementation of the file system trait over Linux, marks its functions `#[unconfined]`. Everything above the trait
-   stays confined and takes its files, its clock, and its random bytes from there. No other file has the mark, which
-   `scripts/check.sh` holds.
+   stays confined and takes its files, its clock, and its random bytes from there. `scripts/check.sh` refuses the word
+   `unconfined` in the code of any other file, anything else in `src/lib.rt`, and a `root` key in a manifest, which
+   would name another root.
 2. **Lawful traits on every public type.** In the dialect, the names `PartialEq`, `Eq`, `PartialOrd`, `Ord`, and
    `Hash` stand for the loose traits, which meet no lawful bound. `std::lang::rust::native` holds the lawful traits of
    the same names: import them from there, so that a derive gives the lawful ones, and write no impl of them by hand,
@@ -26,7 +27,8 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 3. **No `unsafe`, no dependency outside `std` and sibling packages, and bad input is an `Err`** of an error type of
    the package, never a panic: an enum, or a struct where every fault has the same fields, with a kind once it has
    more than one fault. What comes out of a file is hostile input: its work, its nesting, and its memory are bounded.
-   No error holds a path or the content of a database, since both can be personal.
+   No error holds a path or the content of a database, since both can be personal. `scripts/check.sh` holds the first
+   two.
 4. **Tests live in `tests/src/<name>.rt`**, outside the package folder, since a pack takes every allowed file below
    it. The module names no dialect: a submodule of `tests/src/main.rt` is in the Rust dialect with it, unless it
    names another, as `lawful.rt` does. Its `pub fn run()` checks known answers from the file format of SQLite, and
@@ -38,14 +40,16 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    One package has a proof file all the same: `packages/sqlite_vfs/proofs/Lib.antt` holds one line, which names the
    default tactic. The calls of `std::os::linux` for a lock and for random bytes state a `requires` on the length of a
    buffer, and without a tactic the verified build leaves that goal open and refuses the package. `scripts/check.sh`
-   refuses a proof file anywhere else.
+   refuses the key, and a proof file anywhere else.
 6. **No `minimumReleaseAgeExclude` in any manifest.** bell reads it only in the root project of an install, so in a
-   package it does nothing. The README shows the line a project of a user adds.
+   package it does nothing, and `scripts/check.sh` refuses it there. The README shows the line a project of a user adds.
 7. **Decisions stand apart from IO.** In a package that works on files or on pages, `src/core/` holds what is decided,
    as functions over values, and the files beside it load, call them, and write. So a rule that loses data when it is
-   wrong, such as whether a journal is hot, is tested with values alone. A file below `src/core/` names no package but
-   `rattlebell__sqlite_format` and no module of its crate outside `crate::core`, which `scripts/check.sh` holds.
-   `fundamentals` has no such rule, since none of its packages does IO.
+   wrong, such as whether a journal is hot, is tested with values alone. A file below `src/core/`, or `src/core.rt`,
+   names no package but `rattlebell__sqlite_format`, and reaches a module of its crate only by a path that starts with
+   `crate::core::`. It writes no `super`, also not in `pub(super)`, which becomes `pub(crate)`, so that there is one
+   form to search for. `scripts/check.sh` holds these edges. `fundamentals` has no such rule, since none of its packages
+   does IO.
 
 Every public item has a doc comment. A package that depends on a sibling takes it by path and by version, such as
 `{ "path": "../sqlite_format", "version": "^0.1.0" }`, since a publish needs the version.
@@ -104,4 +108,5 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
   `bell install` in `tests/` to renew the lock.
 - In `tests/src/main.rt`, the line `mod <name>;` and, in `main`, the call `<name>::run();` on a line of its own, and
   the module `tests/src/<name>.rt`.
-- In the README, the state of the package in the table of "The parts of the port".
+- In the README, the row of the package in the table of "The parts of the port", with its state and with the packages
+  its manifest depends on, which `scripts/check.sh` compares.
