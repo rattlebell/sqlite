@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { expectAnswer, expectText } from '../bench.mjs';
+import { askForValue, expectAnswer, expectText } from '../bench.mjs';
 import { applyLayout, encodings } from '../layouts.mjs';
 import { createRandom } from '../random.mjs';
 import { buildEdgeValues, collations, pickOperand, pickRelative, toSqlLiteral, toWordSql } from '../values.mjs';
@@ -110,12 +110,11 @@ const findDifferences = async (operands, checks) =>
   for (const { expression, command, columns, wordSql = toWordSql(expression), toWord = (word) => word } of checks)
   {
     const words = columns.map((column) => operands.wordsOfColumns.get(column).join(','));
-    const [expected, answer] = await Promise.all([
+    const [expected, value] = await Promise.all([
       loadWords(operands.sqlite, wordSql),
-      operands.values.ask(`${command} ${words.join(' ')}`),
+      askForValue(operands.values, `${command} ${words.join(' ')}`),
     ]);
-    assert.match(answer, /^ok /u, `the answer to ${command}`);
-    const actual = answer.slice('ok '.length).split(',').map(toWord);
+    const actual = value.split(',').map(toWord);
     assert.equal(actual.length, expected.length, `the number of answers to ${command}`);
     differences.push(
       ...describeDifferences({
@@ -162,12 +161,12 @@ const buildConversionChecks = (encoding) =>
 };
 
 const unaryOperators = {
-  bit_not: '~a',
+  bitNot: '~a',
   not: 'NOT a',
-  is_true: 'a IS TRUE',
-  is_not_true: 'a IS NOT TRUE',
-  is_false: 'a IS FALSE',
-  is_not_false: 'a IS NOT FALSE',
+  isTrue: 'a IS TRUE',
+  isNotTrue: 'a IS NOT TRUE',
+  isFalse: 'a IS FALSE',
+  isNotFalse: 'a IS NOT FALSE',
 };
 
 const buildUnaryChecks = (encoding) =>
@@ -188,10 +187,10 @@ const binaryOperators = {
   multiply: '*',
   divide: '/',
   remainder: '%',
-  bit_and: '&',
-  bit_or: '|',
-  shift_left: '<<',
-  shift_right: '>>',
+  bitAnd: '&',
+  bitOr: '|',
+  shiftLeft: '<<',
+  shiftRight: '>>',
   concatenate: '||',
   and: 'AND',
   or: 'OR',
@@ -208,13 +207,13 @@ const buildBinaryChecks = (encoding) =>
 
 const comparisons = {
   equal: '=',
-  not_equal: '<>',
+  notEqual: '<>',
   less: '<',
-  less_or_equal: '<=',
+  lessOrEqual: '<=',
   greater: '>',
-  greater_or_equal: '>=',
+  greaterOrEqual: '>=',
   is: 'IS',
-  is_not: 'IS NOT',
+  isNot: 'IS NOT',
 };
 
 // The plus takes the affinity of its column from b, so that the one of the other side holds.
@@ -326,14 +325,15 @@ const findStoredDifferences = async (bench, operands) =>
   const root = await sqlite.ask("SELECT rootpage FROM sqlite_schema WHERE name = 'operands';");
   const trees = await bench.startTrees(layout);
   await expectAnswer(trees, 'begin read', 'ok');
-  const rows = (await trees.ask(`rows table ${root}`)).slice('ok '.length).split(';');
+  const rows = (await askForValue(trees, `rows table ${root}`)).split(';');
   await expectAnswer(trees, 'end', 'ok');
   const records = rows.map((row) => row.slice(row.indexOf('=') + 1).split(','));
   const differences = [];
 
   for (const [i, affinity] of affinities.entries())
   {
-    const answer = await values.ask(`stored ${encoding} ${affinity} ${wordsOfColumns.get('a').join(',')}`);
+    const command = `stored ${encoding} ${affinity} ${wordsOfColumns.get('a').join(',')}`;
+    const actual = (await askForValue(values, command)).split(',');
     differences.push(
       ...describeDifferences({
         operands: operands,
@@ -341,7 +341,7 @@ const findStoredDifferences = async (bench, operands) =>
         columns: ['a'],
         // The columns id, a, b, and zero stand before.
         expected: records.map((record) => record[4 + i]),
-        actual: answer.slice('ok '.length).split(','),
+        actual: actual,
       }),
     );
   }
@@ -349,53 +349,47 @@ const findStoredDifferences = async (bench, operands) =>
   return differences;
 };
 
-const createChecksCase = (topic, buildChecks, encoding, seed) =>
+const fillLandmarks = async ({ sqlite }) =>
+{
+  const rows = landmarkRowids.map((rowid) => `(${rowid})`).join(', ');
+  const fill = `CREATE TABLE landmarks(n INTEGER PRIMARY KEY); INSERT INTO landmarks VALUES ${rows};`;
+  await expectAnswer(sqlite, fill, '');
+};
+
+// How each topic finds its differences. The place of a topic is part of its seed.
+const topics = {
+  conversions: (_, operands) => findDifferences(operands, buildConversionChecks(operands.encoding)),
+  'operators on one value': (_, operands) => findDifferences(operands, buildUnaryChecks(operands.encoding)),
+  'operators on two values': (_, operands) => findDifferences(operands, buildBinaryChecks(operands.encoding)),
+  comparisons: (_, operands) => findDifferences(operands, buildComparisonChecks(operands.encoding)),
+  'strict types and records': async (bench, operands) =>
+  {
+    await fillStrictTables(operands);
+    const strictDifferences = await findDifferences(operands, buildStrictChecks(operands.encoding));
+
+    return [...strictDifferences, ...(await findStoredDifferences(bench, operands))];
+  },
+  'seeks for a rowid': async (_, operands) =>
+  {
+    await fillLandmarks(operands);
+
+    return findDifferences(operands, buildSeekChecks(operands.encoding));
+  },
+};
+
+const createCase = (topic, findAll, encoding, seed) =>
 {
   return {
     name: `values: ${topic}, ${encoding}`,
     run: async (bench) =>
     {
       const operands = await openOperands(bench, encoding, seed);
-      expectNoDifferences(await findDifferences(operands, buildChecks(encoding)));
-    },
-  };
-};
-
-const createStoredCase = (encoding, seed) =>
-{
-  return {
-    name: `values: strict types and records, ${encoding}`,
-    run: async (bench) =>
-    {
-      const operands = await openOperands(bench, encoding, seed);
-      await fillStrictTables(operands);
-      const differences = await findDifferences(operands, buildStrictChecks(encoding));
-      expectNoDifferences([...differences, ...(await findStoredDifferences(bench, operands))]);
-    },
-  };
-};
-
-const createSeekCase = (encoding, seed) =>
-{
-  return {
-    name: `values: seeks for a rowid, ${encoding}`,
-    run: async (bench) =>
-    {
-      const operands = await openOperands(bench, encoding, seed);
-      const rows = landmarkRowids.map((rowid) => `(${rowid})`).join(', ');
-      const fill = `CREATE TABLE landmarks(n INTEGER PRIMARY KEY); INSERT INTO landmarks VALUES ${rows};`;
-      await expectAnswer(operands.sqlite, fill, '');
-      expectNoDifferences(await findDifferences(operands, buildSeekChecks(encoding)));
+      expectNoDifferences(await findAll(bench, operands));
     },
   };
 };
 
 // Each case has operands of its own.
-export const valueCases = encodings.flatMap((encoding, i) => [
-  createChecksCase('conversions', buildConversionChecks, encoding, 10 * i),
-  createChecksCase('operators on one value', buildUnaryChecks, encoding, 10 * i + 1),
-  createChecksCase('operators on two values', buildBinaryChecks, encoding, 10 * i + 2),
-  createChecksCase('comparisons', buildComparisonChecks, encoding, 10 * i + 3),
-  createStoredCase(encoding, 10 * i + 4),
-  createSeekCase(encoding, 10 * i + 5),
-]);
+export const valueCases = encodings.flatMap((encoding, i) =>
+  Object.entries(topics).map(([topic, findAll], j) => createCase(topic, findAll, encoding, 10 * i + j)),
+);

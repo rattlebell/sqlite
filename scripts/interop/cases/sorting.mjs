@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 
-import { expectAnswer, expectText } from '../bench.mjs';
+import { askForValue, expectAnswer, expectText } from '../bench.mjs';
 import { applyLayout, encodings } from '../layouts.mjs';
 import { createRandom } from '../random.mjs';
-import { pickValue, toOrderSql, toSqlLiteral, toWordSql } from '../values.mjs';
+import { pickValue, toOrderSql, toSqlLiteral, toWordsSql } from '../values.mjs';
 
 const ROW_COUNT = 3000;
 
@@ -49,12 +49,12 @@ const openRows = async (bench, encoding, seed) =>
 
 const expectSameOrder = async (rows, values, order, memoryLimit) =>
 {
-  const words = [...keyColumns, 'id'].map(toWordSql).join(" || ',' || ");
+  const words = toWordsSql([...keyColumns, 'id']);
   const orderSql = `${toOrderSql(order, keyColumns)}, id`;
   const expected = (await rows.sqlite.ask(`SELECT ${words} FROM rows ORDER BY ${orderSql};`)).split('\n');
   await expectAnswer(values, `open_sorter ${rows.encoding} ${order} ${memoryLimit}`, 'ok');
   await expectAnswer(values, `insert ${rows.records.join(';')}`, 'ok');
-  const actual = (await values.ask('sort')).slice('ok '.length).split(';');
+  const actual = (await askForValue(values, 'sort')).split(';');
   const place = expected.findIndex((record, i) => record !== actual[i]);
 
   if (place !== -1)
