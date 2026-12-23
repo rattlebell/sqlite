@@ -1,0 +1,169 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::ops::Range;
+
+use crate::bytes::put_u32;
+use crate::error::FormatError;
+use crate::geometry::{PageGeometry, PageNumber};
+use crate::page::MIN_BLOCK_LENGTH;
+use crate::page_kind::PageKind;
+use crate::varint::Varint;
+
+/// What a cell states. Which of the parts are there follows from the kind of its page.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Cell {
+    /// The page below with the keys up to that of the cell, on an interior page. Its number is the first of the cell.
+    pub left_child: Option<PageNumber>,
+    /// The rowid, on a page of a table.
+    pub rowid: Option<i64>,
+    /// The row or the key, on every page but an interior one of a table.
+    pub payload: Option<CellPayload>,
+    /// How many bytes the cell takes on the page, at least 4.
+    pub length: usize,
+}
+
+/// Where the payload of a cell lies.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CellPayload {
+    /// The bytes of the whole payload as the cell states them, which no one has compared with the overflow chain.
+    pub length: u64,
+    /// Where the part in the cell begins, counted as the offset of the cell was.
+    pub local_start: usize,
+    /// How many bytes stand in the cell.
+    pub local_length: usize,
+    /// The first page of the overflow chain with the rest, if there is one. Its number stands behind the local part.
+    pub first_overflow: Option<PageNumber>,
+}
+
+impl CellPayload {
+    /// The bytes of the payload that stand in the cell, as a range of what the cell was parsed from.
+    pub fn local_range(&self) -> Range<usize> {
+        self.local_start..self.local_start + self.local_length
+    }
+}
+
+impl Cell {
+    /// The cell of a page of `kind` that begins at `offset` in `page`, which is the image of the page or, with an
+    /// offset of 0, the bytes of the cell alone. A cell that runs past either or past the usable bytes is an `Err`.
+    pub fn parse(page: &[u8], offset: usize, kind: PageKind, geometry: &PageGeometry) -> Result<Cell, FormatError> {
+        let past_end = FormatError::CellLength { offset };
+        let end = page.len().min(geometry.usable_size());
+        let Some(bytes) = page.get(offset..end) else {
+            return Err(past_end);
+        };
+        if bytes.len() < MIN_BLOCK_LENGTH {
+            return Err(past_end);
+        }
+        let left_child = if kind.is_leaf() { None } else { Some(PageNumber::read(bytes, 0)?) };
+        let mut length = if kind.is_leaf() { 0 } else { 4 };
+
+        let mut payload_length = None;
+        if kind != PageKind::TableInterior {
+            let stated = Varint::read(&bytes[length..]).ok_or(past_end)?;
+            length += stated.length;
+            payload_length = Some(stated.value);
+        }
+        let mut rowid = None;
+        if kind.is_table() {
+            let stated = Varint::read(&bytes[length..]).ok_or(past_end)?;
+            length += stated.length;
+            rowid = Some(stated.value.cast_signed());
+        }
+        let mut payload = None;
+        if let Some(payload_length) = payload_length {
+            let local_start = length;
+            let local_length = geometry.local_payload(kind, payload_length);
+            length += local_length;
+            let mut first_overflow = None;
+            if payload_length > local_length as u64 {
+                if bytes.len() < length + 4 {
+                    return Err(past_end);
+                }
+                first_overflow = Some(PageNumber::read(bytes, length)?);
+                length += 4;
+            }
+            payload = Some(CellPayload {
+                length: payload_length,
+                local_start: offset + local_start,
+                local_length,
+                first_overflow,
+            });
+        }
+        if length > bytes.len() {
+            return Err(past_end);
+        }
+        Ok(Cell { left_child, rowid, payload, length: length.max(MIN_BLOCK_LENGTH) })
+    }
+}
+
+/// The bytes of a new cell, and the part of its payload that does not fit into it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CellBuilder<'a> {
+    bytes: Vec<u8>,
+    spilled: &'a [u8],
+}
+
+impl<'a> CellBuilder<'a> {
+    /// The cell of a row, for a leaf of a table.
+    pub fn row(rowid: i64, payload: &'a [u8], geometry: &PageGeometry) -> CellBuilder<'a> {
+        let mut bytes = Vec::new();
+        Varint::append(payload.len() as u64, &mut bytes);
+        Varint::append(rowid.cast_unsigned(), &mut bytes);
+        CellBuilder::with_payload(bytes, PageKind::TableLeaf, payload, geometry)
+    }
+
+    /// The cell of a key of an index, for an interior page where it has a left child, else for a leaf.
+    pub fn key(left_child: Option<PageNumber>, payload: &'a [u8], geometry: &PageGeometry) -> CellBuilder<'a> {
+        let mut bytes = Vec::new();
+        let mut kind = PageKind::IndexLeaf;
+        if let Some(left_child) = left_child {
+            bytes.extend_from_slice(&left_child.get().to_be_bytes());
+            kind = PageKind::IndexInterior;
+        }
+        Varint::append(payload.len() as u64, &mut bytes);
+        CellBuilder::with_payload(bytes, kind, payload, geometry)
+    }
+
+    /// The cell of an interior page of a table: the rows up to `rowid` lie below `left_child`.
+    pub fn divider(left_child: PageNumber, rowid: i64) -> CellBuilder<'a> {
+        let mut bytes = left_child.get().to_be_bytes().to_vec();
+        Varint::append(rowid.cast_unsigned(), &mut bytes);
+        CellBuilder { bytes, spilled: &[] }
+    }
+
+    /// The part of the payload the overflow chain has to hold, empty where the cell holds all of it.
+    pub fn spilled(&self) -> &'a [u8] {
+        self.spilled
+    }
+
+    /// Puts the first page of the overflow chain into the cell, which has to be done before the cell is used. It
+    /// panics where nothing is spilled.
+    pub fn set_first_overflow(&mut self, page: PageNumber) {
+        assert!(!self.spilled.is_empty(), "the cell holds its whole payload");
+        let place = self.bytes.len() - 4;
+        put_u32(&mut self.bytes, place, page.get());
+    }
+
+    /// The bytes of the cell, at least 4.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    fn with_payload(
+        mut bytes: Vec<u8>,
+        kind: PageKind,
+        payload: &'a [u8],
+        geometry: &PageGeometry,
+    ) -> CellBuilder<'a> {
+        let (local, spilled) = payload.split_at(geometry.local_payload(kind, payload.len() as u64));
+        bytes.extend_from_slice(local);
+        if !spilled.is_empty() {
+            bytes.extend_from_slice(&[0; 4]);
+        }
+        if bytes.len() < MIN_BLOCK_LENGTH {
+            bytes.resize(MIN_BLOCK_LENGTH, 0);
+        }
+        CellBuilder { bytes, spilled }
+    }
+}
