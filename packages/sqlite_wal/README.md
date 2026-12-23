@@ -81,7 +81,8 @@ once.
 - **What a crash leaves.** A commit counts once its last frame is in the file whole. A torn frame, a wrong checksum, and
   a frame of an older log end the log there, as in SQLite. A crash of the program loses no commit. A power loss loses
   none with `WalSync::Commits`; with `Checkpoints` it may take back the newest ones, each as a whole; with `Never` it
-  may damage the database.
+  may damage the database. Who raises the level after a checkpoint with `Never` makes the database file durable first,
+  because the log may start anew over frames whose pages the file does not have durably.
 - **A write that failed ends the writing.** The log may then hold a part of a page, which a commit would make valid. So
   once an `append` failed to write a page, `append` and `commit` answer `NotWriting` until `roll_back` or `end`, as
   after a `commit` that failed.

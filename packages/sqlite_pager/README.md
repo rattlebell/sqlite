@@ -87,9 +87,10 @@ Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
 - `rattlebell__sqlite_btree` does not pass `convert_to` and `checkpoint` on yet: the package that runs the pragmas adds
   both to it. Until then a caller changes the mode before it gives the pager to the trees. The automatic checkpoint and
   the one at the drop work through the trees as they are.
-- When the log opens, the end of a journal whose file is still there is made durable, or, where `Synchronous` is `Off`
-  then, before the first write or checkpoint at a higher level. Nothing else touches that file in WAL mode, and a
-  journal that a power loss brought back would be played over the newer pages of a checkpoint.
+- When the log opens, the database file and the end of its journal are made durable, or, where `Synchronous` is `Off`
+  then or at a later write or checkpoint, before the next write or checkpoint at a higher level. The log has only the
+  pages of its own commits, so it cannot bring back what a power loss takes from the file, and a journal that came back
+  would be played over the newer pages of a checkpoint.
 - A log that gives the database many more pages than the file and the log hold is `PagerError::Log` with
   `WalFault::PageCount` at the begin. No begin that fails leaves the log open, so nothing copies it into the database.
 - An empty database has no header to hold its mode, so `convert_to` answers `PagerError::Empty`: create it first.
@@ -108,9 +109,9 @@ Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
   a journal on disk, and in every journal mode and also for a read before a journal or a log at the path is played back
   or deleted, since that may be of another database.
 - `JournalMode::Off` has no way back once the file changed, and `JournalMode::Memory` none after a crash. With both, the
-  first change deletes a journal that another program left beside the database. Neither syncs the end of an earlier
-  journal that its own transaction did not sync, as `Delete` and `Truncate` at `Synchronous::Normal`: as in SQLite, a
-  power loss may then bring that journal back over the newer changes.
+  first change deletes a journal that another program left beside the database. Neither syncs an end that was not synced
+  where it happened: that of an earlier journal under `Delete` and `Truncate` at `Synchronous::Normal`, or that of a log
+  at `Synchronous::Off`. As in SQLite, a power loss may then bring either back over the newer changes.
 - A fault at the end of the journal, or in the sync behind it, makes `commit` an error although the file has every
   change. The rollback after it undoes them only where the journal still counts, and is `PagerError::RollbackLost` where
   it does not or nothing can tell. In WAL mode that error says the same of a commit that failed and cannot be cut out of
