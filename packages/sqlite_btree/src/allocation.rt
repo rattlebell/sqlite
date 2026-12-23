@@ -1,0 +1,231 @@
+#![dialect(Rust)]
+
+use rattlebell__sqlite_format::{FreelistTrunk, PageNumber, PageSet, PointerMapEntry, TreeFields};
+use rattlebell__sqlite_pager::{Pager, PagerError};
+
+use crate::core::tree_fault::TreeFault;
+use crate::core::vacuum_plan::takes_content;
+use crate::error::{on_page, BtreeError};
+use crate::links::{Link, LinkWalk};
+use crate::pointer_map::{has_pointer_map, read_entry, record};
+use crate::tree_page::geometry_of;
+
+/// Which free page an allocation takes.
+#[derive(Clone, Copy)]
+pub(crate) enum PageChoice {
+    /// The one nearest to a page among the leaves of the first trunk, so that what is read together stands together. A
+    /// new page at the end where none is free.
+    Near(PageNumber),
+    /// This one, which the pointer map calls free.
+    Exactly(PageNumber),
+}
+
+/// The fields of the header by which the trees find free pages and roots.
+pub(crate) fn tree_fields(pager: &mut Pager) -> Result<TreeFields, BtreeError> {
+    match pager.header()? {
+        Some(header) => Ok(header.fields.tree),
+        None => Err(BtreeError::Pager(PagerError::NoTransaction)),
+    }
+}
+
+/// Takes a page out of the freelist or adds one to the database, as `allocateBtreePage` of `btree.c`. Its bytes are
+/// those it had before, and the caller notes its use in the pointer map.
+pub(crate) fn allocate_page(pager: &mut Pager, choice: PageChoice) -> Result<PageNumber, BtreeError> {
+    let fields = tree_fields(pager)?;
+    if fields.free_page_count >= pager.page_count() {
+        return Err(BtreeError::corrupt(PageNumber::FIRST, TreeFault::FreePageCount));
+    }
+    if fields.free_page_count == 0 {
+        return append_page(pager);
+    }
+    let page = take_free_page(pager, fields.first_trunk, choice)?;
+    pager.update_header(|header| header.tree.free_page_count -= 1)?;
+    Ok(page)
+}
+
+/// Puts `page` into the freelist, as `freePage2` of `btree.c`.
+pub(crate) fn free_page(pager: &mut Pager, page: PageNumber) -> Result<(), BtreeError> {
+    let fields = tree_fields(pager)?;
+    if page == PageNumber::FIRST {
+        return Err(BtreeError::corrupt(page, TreeFault::UsedTwice));
+    }
+    if fields.free_page_count >= pager.page_count() {
+        return Err(BtreeError::corrupt(PageNumber::FIRST, TreeFault::FreePageCount));
+    }
+    record(pager, page, PointerMapEntry::FreePage)?;
+    pager.update_header(|header| header.tree.free_page_count += 1)?;
+
+    // The number of the first trunk counts only where pages are free.
+    let first_trunk = if fields.free_page_count == 0 { None } else { fields.first_trunk };
+    let geometry = geometry_of(pager)?;
+    if let Some(trunk_page) = first_trunk {
+        if trunk_page == page || trunk_page == PageNumber::FIRST {
+            return Err(BtreeError::corrupt(trunk_page, TreeFault::UsedTwice));
+        }
+        let mut trunk = on_page(trunk_page, FreelistTrunk::parse(&pager.read(trunk_page)?, &geometry))?;
+        if trunk.leaf_count < FreelistTrunk::fill_limit(&geometry) {
+            trunk.add_leaf(pager.write(trunk_page)?, page, &geometry);
+            return Ok(());
+        }
+    }
+    FreelistTrunk { next: first_trunk, leaf_count: 0 }.write_to(pager.write(page)?);
+    pager.update_header(|header| header.tree.first_trunk = Some(page))?;
+    Ok(())
+}
+
+/// Every page of the freelist of a database with auto-vacuum. All are different, and the pointer map and the header
+/// agree with them.
+pub(crate) fn free_pages(pager: &mut Pager) -> Result<Vec<PageNumber>, BtreeError> {
+    let fields = tree_fields(pager)?;
+    let geometry = geometry_of(pager)?;
+    let mut pages = Vec::new();
+    let mut found = PageSet::new();
+    let mut walk = LinkWalk::new(fields.first_trunk);
+    while let Some(link) = walk.step(pager)? {
+        let trunk = on_page(link.number, FreelistTrunk::parse(&link.image, &geometry))?;
+        let before = pages.len();
+        pages.push(link.number);
+        for index in 0..trunk.leaf_count {
+            pages.push(on_page(link.number, trunk.leaf(&link.image, index))?);
+        }
+        for page in &pages[before..] {
+            check_free(pager, *page)?;
+            if !found.insert(*page) {
+                return Err(BtreeError::corrupt(*page, TreeFault::UsedTwice));
+            }
+        }
+    }
+    if pages.len() != fields.free_page_count as usize {
+        return Err(BtreeError::corrupt(PageNumber::FIRST, TreeFault::FreePageCount));
+    }
+    Ok(pages)
+}
+
+/// Makes `pages`, which are free, the whole freelist.
+pub(crate) fn write_freelist(pager: &mut Pager, pages: &[PageNumber]) -> Result<(), BtreeError> {
+    let geometry = geometry_of(pager)?;
+    let mut next = None;
+    // From the last trunk to the first, so that each knows the one behind it.
+    for group in pages.chunks(FreelistTrunk::fill_limit(&geometry) + 1).rev() {
+        let bytes = pager.write(group[0])?;
+        let mut trunk = FreelistTrunk { next, leaf_count: 0 };
+        trunk.write_to(bytes);
+        for leaf in &group[1..] {
+            trunk.add_leaf(bytes, *leaf, &geometry);
+        }
+        next = Some(group[0]);
+    }
+    pager.update_header(|header| {
+        header.tree.first_trunk = next;
+        header.tree.free_page_count = pages.len() as u32;
+    })?;
+    Ok(())
+}
+
+/// Adds a page at the end, and a map page before it where one has to stand.
+fn append_page(pager: &mut Pager) -> Result<PageNumber, BtreeError> {
+    let page = pager.append_page()?;
+    if has_pointer_map(pager)? && geometry_of(pager)?.is_map_page(page) {
+        return Ok(pager.append_page()?);
+    }
+    Ok(page)
+}
+
+fn take_free_page(
+    pager: &mut Pager,
+    first_trunk: Option<PageNumber>,
+    choice: PageChoice,
+) -> Result<PageNumber, BtreeError> {
+    let geometry = geometry_of(pager)?;
+    let mut walk = LinkWalk::new(first_trunk);
+    let mut trunk_before = None;
+    while let Some(link) = walk.step(pager)? {
+        let mut trunk = on_page(link.number, FreelistTrunk::parse(&link.image, &geometry))?;
+        if let Some(index) = choose_leaf(&trunk, &link, choice)? {
+            let page = on_page(link.number, trunk.leaf(&link.image, index))?;
+            if page == link.number {
+                return Err(BtreeError::corrupt(page, TreeFault::UsedTwice));
+            }
+            check_free(pager, page)?;
+            on_page(link.number, trunk.take_leaf(pager.write(link.number)?, index))?;
+            return Ok(page);
+        }
+        let takes_trunk = match choice {
+            PageChoice::Near(_) => true,
+            PageChoice::Exactly(page) => page == link.number,
+        };
+        if takes_trunk {
+            check_free(pager, link.number)?;
+            take_trunk(pager, trunk_before, &link, trunk)?;
+            return Ok(link.number);
+        }
+        trunk_before = Some(link.number);
+    }
+    Err(BtreeError::corrupt(trunk_before.unwrap_or(PageNumber::FIRST), TreeFault::ChainEnds))
+}
+
+/// The index of the leaf of `trunk` to take, or `None` where it has none for `choice`.
+fn choose_leaf(trunk: &FreelistTrunk, link: &Link, choice: PageChoice) -> Result<Option<usize>, BtreeError> {
+    let mut nearest = None;
+    for index in 0..trunk.leaf_count {
+        let leaf = on_page(link.number, trunk.leaf(&link.image, index))?;
+        match choice {
+            PageChoice::Exactly(page) => {
+                if leaf == page {
+                    return Ok(Some(index));
+                }
+            }
+            PageChoice::Near(page) => {
+                let distance = leaf.get().abs_diff(page.get());
+                if nearest.is_none_or(|(least, _)| distance < least) {
+                    nearest = Some((distance, index));
+                }
+            }
+        }
+    }
+    Ok(nearest.map(|(_, index)| index))
+}
+
+/// Takes the page of `trunk` out of the trunk list. Its first leaf, if it has one, becomes the trunk of the others.
+fn take_trunk(
+    pager: &mut Pager,
+    trunk_before: Option<PageNumber>,
+    link: &Link,
+    mut trunk: FreelistTrunk,
+) -> Result<(), BtreeError> {
+    let geometry = geometry_of(pager)?;
+    let mut next = link.next;
+    if trunk.leaf_count > 0 {
+        let usable = geometry.usable_size();
+        let mut bytes = link.image[..usable].to_vec();
+        let new_trunk = on_page(link.number, trunk.take_leaf(&mut bytes, 0))?;
+        check_free(pager, new_trunk)?;
+        pager.write(new_trunk)?[..usable].copy_from_slice(&bytes);
+        next = Some(new_trunk);
+    }
+    let Some(before) = trunk_before else {
+        pager.update_header(|header| header.tree.first_trunk = next)?;
+        return Ok(());
+    };
+    let head = on_page(before, FreelistTrunk::parse(&pager.read(before)?, &geometry))?;
+    FreelistTrunk { next, ..head }.write_to(pager.write(before)?);
+    Ok(())
+}
+
+/// Checks that `page`, which the freelist names, may be free. Without a pointer map only the first page is known to be
+/// in use.
+fn check_free(pager: &mut Pager, page: PageNumber) -> Result<(), BtreeError> {
+    if page == PageNumber::FIRST {
+        return Err(BtreeError::corrupt(page, TreeFault::UsedTwice));
+    }
+    if page.get() > pager.page_count() {
+        return Err(BtreeError::corrupt(page, TreeFault::NoSuchPage));
+    }
+    if !has_pointer_map(pager)? {
+        return Ok(());
+    }
+    if !takes_content(page, &geometry_of(pager)?) || read_entry(pager, page)? != PointerMapEntry::FreePage {
+        return Err(BtreeError::corrupt(page, TreeFault::PointerMap));
+    }
+    Ok(())
+}
