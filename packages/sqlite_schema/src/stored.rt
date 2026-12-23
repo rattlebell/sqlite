@@ -3,22 +3,43 @@
 //! From the rows of a schema table to the schema of a database. `sqlite3InitOne` and `sqlite3InitCallback` in
 //! `prepare.c`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::PageNumber;
-use rattlebell__sqlite_syntax::{parse, ParseSettings, StatementKind, Text, TextSource};
+use rattlebell__sqlite_syntax::{
+    parse, CreateIndex, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, ObjectKind, ObjectName, ParseSettings,
+    StatementKind, TableBody, Text, TextSource,
+};
 
-use crate::define::{define_table, define_trigger, define_view, define_virtual_table, DefinitionContext};
-use crate::definition::names::{NameKey, NamedList};
-use crate::definition::schema::{DatabaseSchema, SchemaHeader, SchemaRow};
-use crate::definition::table::Relation;
+use crate::define::{
+    check_indexable, check_trigger_target, define_index_over, define_table, define_trigger, define_view,
+    define_virtual_table, DefinitionContext, IndexCopies, OwnColumns,
+};
+use crate::definition::index::{Index, IndexOrigin};
+use crate::definition::names::{known_text, NameKey, NamedList};
+use crate::definition::schema::{
+    DatabaseSchema, SchemaHeader, SchemaRow, SCHEMA_TABLE, SCHEMA_TABLE_ALIAS, TEMPORARY_SCHEMA_TABLE,
+    TEMPORARY_SCHEMA_TABLE_ALIAS,
+};
+use crate::definition::table::{Relation, RelationKind, Table};
+use crate::definition::trigger::Trigger;
 use crate::environment::Environment;
+use crate::error::definition::DefinitionFault;
+use crate::error::name::NameFault;
 use crate::error::{from_parser, SchemaError, SchemaErrorKind};
+use crate::protection::is_shadow_of;
+
+/// How many tables, indexes, and triggers a schema may have, `SQLITE_MAX_SCHEMA`.
+const OBJECT_LIMIT: usize = 10_000_000;
 
 impl DatabaseSchema {
     /// The schema of the database `name` from the rows of its schema table, in the order of their rowids, and from its
     /// header. A row that is damaged is an `Err` with the words of SQLite, unless the settings let a schema be read past
-    /// it.
+    /// it: then it defines nothing, and `damaged_rows` has its rowid.
+    ///
+    /// SQLite takes a table or an index whose root is 0, and an index whose root is page 1, which cannot be its tree.
+    /// Here both are damage.
     pub fn from_rows(
         name: Text,
         rows: Vec<SchemaRow>,
@@ -26,41 +47,502 @@ impl DatabaseSchema {
         environment: &Environment<'_>,
     ) -> Result<DatabaseSchema, SchemaError> {
         let mut schema = DatabaseSchema::empty(name, header);
-        let mut relations = vec![(NameKey::new(schema.schema_table.name()), schema.schema_table.clone())];
-        let mut triggers = Vec::new();
-        let settings = ParseSettings { limits: environment.settings.limits, source: TextSource::StoredSchema };
+        let mut damaged_rows = Vec::new();
+        let mut reader = SchemaReader::new(&schema, environment);
         for row in &rows {
-            let Some(sql) = &row.sql else {
-                continue;
-            };
-            let parsed = parse(sql.as_bytes(), &settings).map_err(from_parser)?;
-            let context = DefinitionContext {
-                environment: *environment,
-                sql,
-                source: TextSource::StoredSchema,
-                format: header.format,
-            };
-            let root = row.root.and_then(|root| PageNumber::new(u32::try_from(root).ok()?));
-            let relation = match parsed.statement.map(|statement| statement.kind) {
-                Some(StatementKind::CreateTable(create)) => {
-                    Relation::Table(Arc::new(define_table(&create, root, &context)?))
+            match reader.read(row) {
+                Ok(()) => {}
+                Err(RowFault::Unbounded(error)) => return Err(error),
+                Err(RowFault::Damaged(_)) if environment.settings.allows_schema_writes => damaged_rows.push(row.rowid),
+                Err(RowFault::Damaged(detail)) => {
+                    let detail = detail.map(Box::new);
+                    return Err(SchemaErrorKind::Malformed { name: row.name.clone(), detail }.into());
                 }
-                Some(StatementKind::CreateView(create)) => Relation::View(Arc::new(define_view(&create, &context)?)),
-                Some(StatementKind::CreateVirtualTable(create)) => {
-                    Relation::Virtual(Arc::new(define_virtual_table(&create)))
-                }
-                Some(StatementKind::CreateTrigger(create)) => {
-                    let trigger = define_trigger(&create, &context)?;
-                    triggers.push((NameKey::new(&trigger.name), Arc::new(trigger)));
-                    continue;
-                }
-                _ => return Err(SchemaErrorKind::Unfinished.into()),
-            };
-            relations.push((NameKey::new(relation.name()), relation));
+            }
+            if reader.object_count() > OBJECT_LIMIT {
+                return Err(DefinitionFault::TooManyObjects.into());
+            }
+        }
+        let ReadSchema { relations, indexes, triggers } = reader.finish();
+        if let Some((_, schema_table)) = relations.first() {
+            // It may have an index by now.
+            schema.schema_table = schema_table.clone();
         }
         schema.relations = NamedList::from_named(relations);
+        schema.indexes = NamedList::from_named(indexes);
         schema.triggers = NamedList::from_named(triggers);
         schema.rows = rows;
+        schema.damaged_rows = damaged_rows;
         Ok(schema)
+    }
+}
+
+/// Why a row defines nothing.
+enum RowFault {
+    /// It is damaged, with what SQLite says about that, if anything.
+    Damaged(Option<SchemaErrorKind>),
+    /// The schema would take more memory than there is.
+    Unbounded(SchemaError),
+}
+
+/// A row that does not agree with its own text, about which SQLite says no more.
+const MISMATCH: RowFault = RowFault::Damaged(None);
+
+impl From<SchemaError> for RowFault {
+    fn from(error: SchemaError) -> RowFault {
+        match error.kind {
+            SchemaErrorKind::TooLarge => RowFault::Unbounded(error),
+            fault => RowFault::Damaged(Some(fault)),
+        }
+    }
+}
+
+impl From<DefinitionFault> for RowFault {
+    fn from(fault: DefinitionFault) -> RowFault {
+        RowFault::Damaged(Some(fault.into()))
+    }
+}
+
+/// A schema with the rows read so far. Each name is found without a look at the others, so the work grows with the length
+/// of the rows, times the logarithm of their number.
+struct SchemaReader<'a> {
+    name: &'a Text,
+    header: SchemaHeader,
+    environment: &'a Environment<'a>,
+    is_temporary: bool,
+    /// The schema table first, then in the order of their rows.
+    relations: Vec<StoredRelation>,
+    relation_places: BTreeMap<NameKey, usize>,
+    tables: Vec<StoredTable>,
+    /// Those of constraints beside those of CREATE INDEX.
+    indexes: Vec<StoredIndex>,
+    index_places: BTreeMap<NameKey, usize>,
+    triggers: Vec<Arc<Trigger>>,
+    trigger_names: BTreeSet<NameKey>,
+    /// The roots of the indexes, each with the place of its table, since no two indexes of a table may share one.
+    roots: BTreeSet<(usize, PageNumber)>,
+    index_copies: IndexCopies,
+}
+
+enum StoredRelation {
+    /// A table by its place in `SchemaReader::tables`.
+    Table(usize),
+    /// A view or a virtual table.
+    Other(Relation),
+}
+
+struct StoredTable {
+    /// The table with the indexes of its constraints, which do not have the roots of their rows yet.
+    table: Table,
+    /// Made with the first index over it.
+    own_columns: Option<OwnColumns>,
+    /// The places of the indexes of its constraints, in the order of `Table::indexes`.
+    constraint_indexes: Vec<usize>,
+    /// The places of its other indexes, in the order of their rows.
+    statement_indexes: Vec<usize>,
+}
+
+struct StoredIndex {
+    index: Arc<Index>,
+    /// The place of its table.
+    table: usize,
+    root: Option<PageNumber>,
+}
+
+/// All that the rows define, under its names.
+struct ReadSchema {
+    relations: Vec<(NameKey, Relation)>,
+    indexes: Vec<(NameKey, Arc<Index>)>,
+    triggers: Vec<(NameKey, Arc<Trigger>)>,
+}
+
+impl<'a> SchemaReader<'a> {
+    /// The reader of a schema that has nothing but its schema table yet.
+    fn new(empty: &'a DatabaseSchema, environment: &'a Environment<'a>) -> SchemaReader<'a> {
+        let is_temporary = empty.name.eq_ignore_case(&known_text("temp"));
+        // Every name that `sqlite3FindTable` finds the schema table under.
+        let names: &[&str] = if is_temporary {
+            &[TEMPORARY_SCHEMA_TABLE, TEMPORARY_SCHEMA_TABLE_ALIAS, SCHEMA_TABLE_ALIAS, SCHEMA_TABLE]
+        } else {
+            &[SCHEMA_TABLE, SCHEMA_TABLE_ALIAS]
+        };
+        let (schema_table, tables) = match &empty.schema_table {
+            Relation::Table(table) => (StoredRelation::Table(0), vec![StoredTable::new((**table).clone(), Vec::new())]),
+            other => (StoredRelation::Other(other.clone()), Vec::new()),
+        };
+        SchemaReader {
+            name: &empty.name,
+            header: empty.header,
+            environment,
+            is_temporary,
+            relations: vec![schema_table],
+            relation_places: names.iter().map(|name| (NameKey::new(&known_text(name)), 0)).collect(),
+            tables,
+            indexes: Vec::new(),
+            index_places: BTreeMap::new(),
+            triggers: Vec::new(),
+            trigger_names: BTreeSet::new(),
+            roots: BTreeSet::new(),
+            index_copies: IndexCopies::default(),
+        }
+    }
+
+    fn object_count(&self) -> usize {
+        self.relations.len() + self.indexes.len() + self.triggers.len()
+    }
+
+    /// Takes in what a row defines, or nothing of it. `sqlite3InitCallback` in `prepare.c`.
+    fn read(&mut self, row: &SchemaRow) -> Result<(), RowFault> {
+        let root = row.root.ok_or(MISMATCH)?;
+        let Some(sql) = row.sql.as_ref().filter(|sql| !sql.as_bytes().is_empty()) else {
+            let name = row.name.as_ref().ok_or(MISMATCH)?;
+            return self.read_constraint_index(name, root);
+        };
+        if !matches!(sql.as_bytes(), [b'c' | b'C', b'r' | b'R', ..]) {
+            return Err(MISMATCH);
+        }
+        let root = self.page_of(root)?;
+        let settings = ParseSettings { limits: self.environment.settings.limits, source: TextSource::StoredSchema };
+        let parsed = parse(sql.as_bytes(), &settings).map_err(from_parser)?;
+        if parsed.tail < sql.as_bytes().len() {
+            return Err(MISMATCH);
+        }
+        let context = DefinitionContext {
+            environment: *self.environment,
+            database: self.name,
+            sql,
+            source: TextSource::StoredSchema,
+            format: self.header.format,
+        };
+        match parsed.statement.map(|statement| statement.kind) {
+            Some(StatementKind::CreateTable(create)) => self.read_table(row, root, &create, &context),
+            Some(StatementKind::CreateVirtualTable(create)) => self.read_virtual_table(row, root, &create, &context),
+            Some(StatementKind::CreateView(create)) => self.read_view(row, root, &create, &context),
+            Some(StatementKind::CreateIndex(create)) => self.read_index(row, root, &create, &context),
+            Some(StatementKind::CreateTrigger(create)) => self.read_trigger(row, &create, &context),
+            _ => Err(MISMATCH),
+        }
+    }
+
+    /// The page of a root, or `None` for 0.
+    fn page_of(&self, root: i64) -> Result<Option<PageNumber>, DefinitionFault> {
+        match u32::try_from(root) {
+            Ok(number) if number <= self.header.page_count => Ok(PageNumber::new(number)),
+            _ => Err(DefinitionFault::InvalidRoot),
+        }
+    }
+
+    fn read_table(
+        &mut self,
+        row: &SchemaRow,
+        root: Option<PageNumber>,
+        create: &CreateTable,
+        context: &DefinitionContext<'_>,
+    ) -> Result<(), RowFault> {
+        if !self.is_new_relation(row, root, "table", &create.name, create.if_not_exists, context)? {
+            return Ok(());
+        }
+        // SQLite stores AS SELECT with the columns of the result.
+        if matches!(create.body, TableBody::Select(_)) {
+            return Err(MISMATCH);
+        }
+        if root.is_none() {
+            return Err(DefinitionFault::InvalidRoot.into());
+        }
+        let table = define_table(create, root, context)?;
+        for index in &table.indexes {
+            if self.index_places.contains_key(&NameKey::new(&index.name)) {
+                // SQLite falls over its own hash table here and says that it is out of memory.
+                return Err(DefinitionFault::AlreadyExists { object: ObjectKind::Index, name: index.name.clone() }.into());
+            }
+        }
+        for index in &table.indexes {
+            self.index_copies.add_index(&table, index)?;
+        }
+
+        let place = self.tables.len();
+        let mut made: Vec<(usize, Arc<Index>)> = table.indexes.iter().cloned().enumerate().collect();
+        // Only the number at the end of their names differs, so this is the order they were made in.
+        made.sort_by_key(|(_, index)| (index.name.as_bytes().len(), index.name.clone()));
+        let mut constraint_indexes = vec![0; made.len()];
+        for (position, index) in made {
+            constraint_indexes[position] = self.add_index(index, place);
+        }
+        self.add_relation(NameKey::new(&table.name), StoredRelation::Table(place));
+        self.tables.push(StoredTable::new(table, constraint_indexes));
+        Ok(())
+    }
+
+    fn read_virtual_table(
+        &mut self,
+        row: &SchemaRow,
+        root: Option<PageNumber>,
+        create: &CreateVirtualTable,
+        context: &DefinitionContext<'_>,
+    ) -> Result<(), RowFault> {
+        if !self.is_new_relation(row, root, "table", &create.name, create.if_not_exists, context)? {
+            return Ok(());
+        }
+        if root.is_some() {
+            return Err(MISMATCH);
+        }
+        let table = Relation::Virtual(Arc::new(define_virtual_table(create)));
+        self.add_relation(NameKey::new(table.name()), StoredRelation::Other(table));
+        Ok(())
+    }
+
+    fn read_view(
+        &mut self,
+        row: &SchemaRow,
+        root: Option<PageNumber>,
+        create: &CreateView,
+        context: &DefinitionContext<'_>,
+    ) -> Result<(), RowFault> {
+        if !self.is_new_relation(row, root, "view", &create.name, create.if_not_exists, context)? {
+            return Ok(());
+        }
+        let view = Relation::View(Arc::new(define_view(create, context)?));
+        if root.is_some() {
+            return Err(MISMATCH);
+        }
+        self.add_relation(NameKey::new(view.name()), StoredRelation::Other(view));
+        Ok(())
+    }
+
+    fn read_index(
+        &mut self,
+        row: &SchemaRow,
+        root: Option<PageNumber>,
+        create: &CreateIndex,
+        context: &DefinitionContext<'_>,
+    ) -> Result<(), RowFault> {
+        let name = unqualified(&create.name)?;
+        let target = create.table.text();
+        let relation = self.find_relation(target).ok_or_else(|| self.missing_table(target))?;
+        check_indexable(relation.kind())?;
+        let place = match relation {
+            StoredRelation::Table(place) => *place,
+            StoredRelation::Other(_) => return Err(MISMATCH),
+        };
+        self.check_names(row, "index", name, &self.tables[place].table.name)?;
+        if self.index_places.contains_key(&NameKey::new(name)) {
+            if create.if_not_exists {
+                return Err(MISMATCH);
+            }
+            return Err(DefinitionFault::AlreadyExists { object: ObjectKind::Index, name: name.clone() }.into());
+        }
+        let StoredTable { table, own_columns, .. } = &mut self.tables[place];
+        let own_columns = own_columns.get_or_insert_with(|| OwnColumns::new(table));
+        let index = define_index_over(create, table, own_columns, root, context)?;
+        self.index_copies.add_index(table, &index)?;
+        self.check_index_root(place, root, None)?;
+        let index = self.add_index(Arc::new(index), place);
+        self.tables[place].statement_indexes.push(index);
+        Ok(())
+    }
+
+    /// Gives the index of a constraint the root of its row, which has no text.
+    fn read_constraint_index(&mut self, name: &Text, root: i64) -> Result<(), RowFault> {
+        let place = self.index_places.get(&NameKey::new(name)).copied().ok_or(DefinitionFault::OrphanIndex)?;
+        let root = self.page_of(root)?;
+        let StoredIndex { index, table, root: old_root } = &self.indexes[place];
+        let (table, old_root) = (*table, *old_root);
+        // The key of a table WITHOUT ROWID is the tree of the table, whatever another row says.
+        let is_table = index.origin == IndexOrigin::PrimaryKey && !self.tables[table].table.has_rowid();
+        if is_table && root != old_root {
+            return Err(DefinitionFault::InvalidRoot.into());
+        }
+        self.check_index_root(table, root, old_root)?;
+        if let Some(old_root) = old_root {
+            self.roots.remove(&(table, old_root));
+        }
+        self.roots.extend(root.map(|root| (table, root)));
+        self.indexes[place].root = root;
+        Ok(())
+    }
+
+    fn read_trigger(
+        &mut self,
+        row: &SchemaRow,
+        create: &CreateTrigger,
+        context: &DefinitionContext<'_>,
+    ) -> Result<(), RowFault> {
+        let name = unqualified(&create.name)?;
+        let target = create.table.name.text();
+        let database = create.table.schema.as_ref().map(|schema| schema.text()).filter(|_| self.is_temporary);
+        let is_own = database.is_none_or(|database| database.eq_ignore_case(self.name));
+        let kind = self.find_relation(target).filter(|_| is_own).map(|relation| relation.kind());
+        if kind.is_none() && !self.is_temporary {
+            return Err(self.missing_table(target));
+        }
+        self.check_names(row, "trigger", name, target)?;
+        if self.trigger_names.contains(&NameKey::new(name)) {
+            if create.if_not_exists {
+                return Err(MISMATCH);
+            }
+            let name = context.text_at(create.name.name.span());
+            return Err(DefinitionFault::AlreadyExists { object: ObjectKind::Trigger, name }.into());
+        }
+        // A temporary trigger may be one of a table in another database, which only a statement can look for. SQLite
+        // forgets it where there is none, or where that table can have no such trigger, since another program may have
+        // dropped the table. What is here it forgets likewise.
+        if let Some(kind) = kind {
+            match check_trigger_target(create, kind, self.is_kept_shadow(target), context) {
+                Ok(()) => {}
+                Err(fault) if self.is_temporary && fault != DefinitionFault::TriggerOnSystemTable => return Ok(()),
+                Err(fault) => return Err(fault.into()),
+            }
+        }
+        let trigger = define_trigger(create, context)?;
+        self.trigger_names.insert(NameKey::new(name));
+        self.triggers.push(Arc::new(trigger));
+        Ok(())
+    }
+
+    fn find_relation(&self, name: &Text) -> Option<&StoredRelation> {
+        self.relation_places.get(&NameKey::new(name)).map(|&place| &self.relations[place])
+    }
+
+    /// Answers whether a row defines a table or a view of a new name, and no only where IF NOT EXISTS lets it pass.
+    /// `sqlite3StartTable` in `build.c`.
+    fn is_new_relation(
+        &self,
+        row: &SchemaRow,
+        root: Option<PageNumber>,
+        kind: &str,
+        name: &ObjectName,
+        may_exist: bool,
+        context: &DefinitionContext<'_>,
+    ) -> Result<bool, RowFault> {
+        // Whatever stands at the first page is the schema table, under its name.
+        let schema_table = known_text(if self.is_temporary { TEMPORARY_SCHEMA_TABLE } else { SCHEMA_TABLE });
+        let own_name = if root == Some(PageNumber::FIRST) { &schema_table } else { unqualified(name)? };
+        self.check_names(row, kind, own_name, own_name)?;
+        if let Some(relation) = self.find_relation(own_name) {
+            if may_exist {
+                return Ok(false);
+            }
+            let name = context.text_at(name.name.span());
+            return Err(DefinitionFault::AlreadyExists { object: relation.kind().object(), name }.into());
+        }
+        if self.index_places.contains_key(&NameKey::new(own_name)) {
+            return Err(DefinitionFault::NameOfIndex { name: own_name.clone() }.into());
+        }
+        Ok(true)
+    }
+
+    /// Refuses a row whose first columns say something else than its text. `sqlite3CheckObjectName` in `build.c`.
+    fn check_names(&self, row: &SchemaRow, kind: &str, name: &Text, table: &Text) -> Result<(), RowFault> {
+        let is_equal = |stored: &Option<Text>, name: &Text| {
+            stored.as_ref().is_some_and(|stored| stored.eq_ignore_case(name))
+        };
+        let is_sound = is_equal(&row.kind, &known_text(kind))
+            && is_equal(&row.name, name)
+            && is_equal(&row.table_name, table);
+        if is_sound || self.environment.settings.is_schema_writable() { Ok(()) } else { Err(MISMATCH) }
+    }
+
+    /// Refuses a root that no index can have, or that another index of the table has. `old_root` is what the index had so
+    /// far. `sqlite3IndexHasDuplicateRootPage` in `prepare.c`.
+    fn check_index_root(
+        &self,
+        table: usize,
+        root: Option<PageNumber>,
+        old_root: Option<PageNumber>,
+    ) -> Result<(), DefinitionFault> {
+        let is_free = |root| Some(root) == old_root || !self.roots.contains(&(table, root));
+        match root {
+            Some(root) if root != PageNumber::FIRST && is_free(root) => Ok(()),
+            _ => Err(DefinitionFault::InvalidRoot),
+        }
+    }
+
+    /// Whether a table is one of a module that defensive mode keeps. SQLite looks for the virtual table before the last
+    /// underscore. `sqlite3ShadowTableName` in `build.c`.
+    fn is_kept_shadow(&self, name: &Text) -> bool {
+        let bytes = name.as_bytes();
+        let Some(end) = bytes.iter().rposition(|byte| *byte == b'_') else {
+            return false;
+        };
+        let owner = Text::new(&bytes[..end]).filter(|_| self.environment.settings.is_defensive);
+        match owner.and_then(|owner| self.find_relation(&owner)) {
+            Some(StoredRelation::Other(Relation::Virtual(table))) => is_shadow_of(self.environment, table, name),
+            _ => false,
+        }
+    }
+
+    fn missing_table(&self, table: &Text) -> RowFault {
+        let fault = NameFault::NoSuchTable { database: Some(self.name.clone()), table: table.clone() };
+        SchemaError::from(fault).into()
+    }
+
+    fn add_relation(&mut self, name: NameKey, relation: StoredRelation) {
+        self.relation_places.insert(name, self.relations.len());
+        self.relations.push(relation);
+    }
+
+    fn add_index(&mut self, index: Arc<Index>, table: usize) -> usize {
+        let place = self.indexes.len();
+        self.index_places.insert(NameKey::new(&index.name), place);
+        self.roots.extend(index.root.map(|root| (table, root)));
+        self.indexes.push(StoredIndex { root: index.root, index, table });
+        place
+    }
+
+    /// Puts the indexes with their roots into their tables.
+    fn finish(self) -> ReadSchema {
+        let indexes: Vec<Arc<Index>> = self.indexes.into_iter().map(StoredIndex::finish).collect();
+        let mut tables: Vec<Relation> = Vec::with_capacity(self.tables.len());
+        for StoredTable { mut table, constraint_indexes, statement_indexes, .. } in self.tables {
+            // The newest first. None of CREATE INDEX replaces rows, so all of them go before those of the constraints.
+            let places = statement_indexes.iter().rev().chain(&constraint_indexes);
+            table.indexes = places.map(|&place| indexes[place].clone()).collect();
+            tables.push(Relation::Table(Arc::new(table)));
+        }
+        let relations = self.relations.into_iter().map(|relation| match relation {
+            StoredRelation::Table(place) => tables[place].clone(),
+            StoredRelation::Other(relation) => relation,
+        });
+        ReadSchema {
+            relations: relations.map(|relation| (NameKey::new(relation.name()), relation)).collect(),
+            indexes: indexes.iter().map(|index| (NameKey::new(&index.name), index.clone())).collect(),
+            triggers: self.triggers.into_iter().map(|trigger| (NameKey::new(&trigger.name), trigger)).collect(),
+        }
+    }
+}
+
+impl StoredRelation {
+    fn kind(&self) -> RelationKind {
+        match self {
+            StoredRelation::Table(_) => RelationKind::Table,
+            StoredRelation::Other(relation) => relation.kind(),
+        }
+    }
+}
+
+impl StoredTable {
+    fn new(table: Table, constraint_indexes: Vec<usize>) -> StoredTable {
+        StoredTable { table, own_columns: None, constraint_indexes, statement_indexes: Vec::new() }
+    }
+}
+
+impl StoredIndex {
+    /// The index with its root. That of a key that is the table stays the one the table names, since its root was right
+    /// from the start.
+    fn finish(self) -> Arc<Index> {
+        if self.index.root == self.root {
+            return self.index;
+        }
+        let mut index = (*self.index).clone();
+        index.root = self.root;
+        Arc::new(index)
+    }
+}
+
+/// The name of an object in a stored text, which names no database.
+fn unqualified(name: &ObjectName) -> Result<&Text, DefinitionFault> {
+    match name.schema {
+        Some(_) => Err(DefinitionFault::QualifiedStoredName),
+        None => Ok(name.name.text()),
     }
 }
