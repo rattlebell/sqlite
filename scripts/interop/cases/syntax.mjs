@@ -9,11 +9,14 @@ import {
   buildCompletenessQuestion,
   buildCreateQuestion,
   buildStatementQuestion,
+  decodeHex,
   decodeStatement,
   formatErrorPlace,
+  hexToStatement,
   joinLinesBehindSemicolon,
   normalizeLineEnds,
   normalizeShownText,
+  statementToHex,
 } from '../syntax/questions.mjs';
 import { findLimitedPrograms, findRefusal, judgeAnswers, parseRefusalTables } from '../syntax/refusals.mjs';
 
@@ -44,21 +47,6 @@ const schemaStatements = [
 const loadRefusalTables = async () =>
 {
   return parseRefusalTables(await readFile(readmePath, 'utf8'));
-};
-
-const decodeHex = (hex) =>
-{
-  return Buffer.from(hex, 'hex').toString();
-};
-
-const hexToStatement = (hex) =>
-{
-  return Buffer.from(hex, 'hex').toString('latin1');
-};
-
-const statementToHex = (statement) =>
-{
-  return Buffer.from(statement, 'latin1').toString('hex');
 };
 
 // Each statement of tests/src/sqlite_syntax/corpus.rt with the message it is refused with, or null.
