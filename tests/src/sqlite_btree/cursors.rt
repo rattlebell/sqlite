@@ -3,37 +3,29 @@
 use std::cmp::Ordering;
 
 use rattlebell__sqlite_btree::{Btree, BtreeError, RowCursorId, SeekPosition, TreeKind};
-use rattlebell__sqlite_format::{
-    encode_record, AutoVacuum, KeyProbe, PageNumber, RecordError, SchemaFormat, ValueRef,
-};
+use rattlebell__sqlite_format::{AutoVacuum, KeyProbe, PageNumber, RecordError, ValueRef};
 use rattlebell__sqlite_pager::{PagerError, TransactionState, WriteIntent};
+use rattlebell__sqlite_vfs::Vfs;
 
-use super::{commit_and_check, key_order, new_btree, new_database, new_writer};
+use super::{commit_and_check, fill, key_order, new_btree, new_database, new_writer, record, row, PATH};
 use crate::pages::{geometry, page};
 
 pub fn run() {
     check_empty_database();
+    check_failed_first_page();
     check_changes_of_a_tree();
     check_moving_pages();
     check_savepoints();
     check_ends_of_transactions();
     check_payload_parts();
     check_keys();
-}
-
-/// The payload of the row `rowid` of the trees below, of `length` bytes. It begins as a record can.
-fn row(rowid: i64, length: usize) -> Vec<u8> {
-    vec![(rowid % 254) as u8 + 2; length]
+    check_foreign_ids();
 }
 
 /// A new table with the rows 2, 4, and so on to `2 * count`.
 fn fill_table(btree: &mut Btree, count: i64, length: usize) -> PageNumber {
     let root = btree.create_tree(TreeKind::Table).unwrap();
-    let cursor = btree.open_row_cursor(root);
-    for i in 1..=count {
-        btree.insert_row(cursor, 2 * i, &row(2 * i, length)).unwrap();
-    }
-    btree.close_cursor(cursor).unwrap();
+    fill(btree, root, (1..=count).map(|i| 2 * i), length);
     root
 }
 
@@ -54,7 +46,7 @@ fn check_empty_database() {
     assert_eq!(btree.insert_row(rows, 1, b""), Err(no_transaction.clone()));
 
     btree.begin_read().unwrap();
-    assert_eq!((btree.page_count(), btree.header()), (0, Ok(None)));
+    assert_eq!((btree.pager().page_count(), btree.header()), (0, Ok(None)));
     assert_eq!((btree.first(rows), btree.last(keys)), (Ok(false), Ok(false)));
     assert_eq!(btree.seek_rowid(rows, 1), Ok(SeekPosition::EmptyTree));
     let probe = KeyProbe { values: &[ValueRef::Null], on_prefix: Ordering::Equal };
@@ -66,11 +58,25 @@ fn check_empty_database() {
     }
 
     btree.begin_write(WriteIntent::Reserved).unwrap();
-    assert_eq!((btree.page_count(), btree.first(rows)), (1, Ok(false)));
+    assert_eq!((btree.pager().page_count(), btree.first(rows)), (1, Ok(false)));
     btree.insert_row(rows, 1, b"first").unwrap();
     assert_eq!(btree.payload(rows), Ok(b"first".to_vec()));
     btree.rollback().unwrap();
-    assert_eq!((btree.page_count(), btree.transaction()), (0, TransactionState::Read));
+    assert_eq!((btree.pager().page_count(), btree.pager().transaction()), (0, TransactionState::Read));
+}
+
+/// Where the first page of an empty database cannot be made, the transaction stays as it was before the write.
+fn check_failed_first_page() {
+    let moved = BtreeError::Pager(PagerError::DatabaseMoved);
+    for before in [TransactionState::None, TransactionState::Read] {
+        let (vfs, mut btree) = new_btree(new_database(geometry(512, 0), AutoVacuum::Off));
+        if before == TransactionState::Read {
+            btree.begin_read().unwrap();
+        }
+        vfs.delete(PATH).unwrap();
+        assert_eq!(btree.begin_write(WriteIntent::Reserved), Err(moved.clone()));
+        assert_eq!(btree.pager().transaction(), before);
+    }
 }
 
 fn check_changes_of_a_tree() {
@@ -161,7 +167,7 @@ fn check_savepoints() {
     assert_eq!(btree.open_savepoint(), Ok(0));
     let writer = btree.open_row_cursor(root);
     btree.insert_row(writer, 11, b"in the first").unwrap();
-    assert_eq!((btree.open_savepoint(), btree.savepoint_count()), (Ok(1), 2));
+    assert_eq!((btree.open_savepoint(), btree.pager().savepoint_count()), (Ok(1), 2));
     btree.clear_tree(root).unwrap();
     btree.insert_row(writer, 13, b"in the second").unwrap();
     let second_tree = btree.create_tree(TreeKind::Table).unwrap();
@@ -174,9 +180,9 @@ fn check_savepoints() {
     assert_eq!((btree.previous(on_ten), btree.rowid(on_ten)), (Ok(true), Ok(12)));
     assert_eq!((btree.previous(writer), btree.previous(writer)), (Ok(true), Ok(true)));
     assert_eq!(btree.payload(writer), Ok(b"in the first".to_vec()));
-    assert_eq!((btree.savepoint_count(), btree.page_count() < second_tree.get()), (2, false));
+    assert_eq!((btree.pager().savepoint_count(), btree.pager().page_count() < second_tree.get()), (2, false));
     btree.rollback_to_savepoint(0).unwrap();
-    assert_eq!((btree.savepoint_count(), btree.rowid(writer)), (1, Err(BtreeError::NoEntry)));
+    assert_eq!((btree.pager().savepoint_count(), btree.rowid(writer)), (1, Err(BtreeError::NoEntry)));
     btree.release_savepoint(0).unwrap();
     assert_eq!(btree.release_savepoint(0), Err(BtreeError::Pager(PagerError::NoSavepoint)));
     assert_eq!(commit_and_check(&vfs, &mut btree, &[root])[0].len(), 30);
@@ -227,7 +233,6 @@ fn check_keys() {
     assert!(matches!(btree.insert_key(cursor, &[9]), Err(BtreeError::Key(_))));
     assert_eq!(btree.insert_key(cursor, &[1]), Err(BtreeError::Key(RecordError::MissingValue)));
 
-    let record = |values: &[ValueRef<'_>]| encode_record(values, SchemaFormat::new(4).unwrap());
     for i in 0..200 {
         btree.insert_key(cursor, &record(&[ValueRef::Integer(i / 4), ValueRef::Integer(i)])).unwrap();
     }
@@ -245,4 +250,21 @@ fn check_keys() {
     let rows = btree.open_row_cursor(root);
     assert!(matches!(btree.first(rows), Err(BtreeError::Corrupt { page, .. }) if page == root));
     assert_eq!(commit_and_check(&vfs, &mut btree, &[root])[0].len(), 50);
+}
+
+/// An id of other trees whose number a cursor of the other kind has here names no cursor.
+fn check_foreign_ids() {
+    let database = new_database(geometry(512, 0), AutoVacuum::Off);
+    let (_, mut with_rows) = new_writer(database);
+    let (_, mut with_keys) = new_writer(database);
+    let rows = with_rows.open_row_cursor(page(1));
+    let keys = with_keys.open_key_cursor(page(1), key_order());
+    let probe = KeyProbe { values: &[ValueRef::Null], on_prefix: Ordering::Equal };
+    assert_eq!(with_rows.first(keys), Err(BtreeError::NoCursor));
+    assert_eq!(with_rows.seek_key(keys, &probe), Err(BtreeError::NoCursor));
+    assert_eq!(with_rows.insert_key(keys, &record(&[ValueRef::Null])), Err(BtreeError::NoCursor));
+    assert_eq!(with_rows.close_cursor(keys), Err(BtreeError::NoCursor));
+    assert_eq!(with_keys.seek_rowid(rows, 1), Err(BtreeError::NoCursor));
+    assert_eq!(with_keys.insert_row(rows, 1, b""), Err(BtreeError::NoCursor));
+    assert_eq!((with_rows.first(rows), with_keys.close_cursor(keys)), (Ok(false), Ok(())));
 }

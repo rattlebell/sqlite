@@ -1,30 +1,18 @@
 #![dialect(Rust)]
 
-use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
-
-use rattlebell__sqlite_format::{PageNumber, PageSet, PointerMapEntry};
+use rattlebell__sqlite_format::{PageNumber, PageRole, PageSet, PointerMapEntry, TreeKind};
 use rattlebell__sqlite_pager::Pager;
 
-use crate::allocation::{allocate_page, free_page, tree_fields, PageChoice};
-use crate::core::tree_fault::TreeFault;
-use crate::core::vacuum_plan::takes_content;
+use crate::allocation::{allocate_page, free_page, PageChoice};
+use crate::core::content_pages::{last_content_page, next_content_page};
+use crate::core::page_cells::PageCells;
+use crate::core::tree_fault::{TreeFault, MAX_DEPTH};
+use crate::core::vacuum_plan::PageMove;
 use crate::error::BtreeError;
 use crate::overflow::chain_pages;
-use crate::page_cells::PageCells;
-use crate::pointer_map::{read_entry, record};
-use crate::seek::MAX_DEPTH;
-use crate::tree_page::{geometry_of, TreeKind, TreePage};
+use crate::pointer_map::{read_entry, write_entry_if_mapped};
+use crate::tree_page::{geometry_of, tree_fields, TreePage};
 use crate::vacuum::move_page;
-
-/// A tree whose root another page took over, because a database with auto-vacuum keeps its roots together. What names
-/// the tree, such as the schema, has to follow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MovedRoot {
-    /// Where the root was.
-    pub from: PageNumber,
-    /// Where it is.
-    pub to: PageNumber,
-}
 
 /// Makes an empty tree and answers its root, as `btreeCreateTable` of `btree.c`. With auto-vacuum the root stands
 /// right behind the other roots, and what stood there moves.
@@ -37,9 +25,7 @@ pub(crate) fn create_tree(pager: &mut Pager, tree: TreeKind) -> Result<PageNumbe
     if largest_root.get() > pager.page_count() {
         return Err(BtreeError::corrupt(PageNumber::FIRST, TreeFault::NoRoot));
     }
-    let geometry = geometry_of(pager)?;
-    let mut places = (largest_root.get() + 1..=u32::MAX).filter_map(PageNumber::new);
-    let Some(root) = places.find(|page| takes_content(*page, &geometry)) else {
+    let Some(root) = next_content_page(largest_root, &geometry_of(pager)?) else {
         return Err(BtreeError::corrupt(PageNumber::FIRST, TreeFault::NoRoot));
     };
     let entry = if root.get() <= pager.page_count() { Some(read_entry(pager, root)?) } else { None };
@@ -58,7 +44,7 @@ pub(crate) fn create_tree(pager: &mut Pager, tree: TreeKind) -> Result<PageNumbe
             move_page(pager, root, page, entry)?;
         }
     }
-    record(pager, root, PointerMapEntry::Root)?;
+    write_entry_if_mapped(pager, root, PointerMapEntry::Root)?;
     pager.update_header(|header| header.tree.largest_root = Some(root))?;
     write_empty_root(pager, root, tree)?;
     Ok(root)
@@ -71,13 +57,12 @@ pub(crate) fn clear_tree(pager: &mut Pager, root: PageNumber) -> Result<u64, Btr
     let mut tree = TreeKind::Table;
     while let Some(page) = walk.step(pager)? {
         entries += entry_count(&page);
-        tree = page.tree();
+        tree = page.header.role.tree;
         for index in 0..page.cell_count() {
-            let cell = page.cell(index)?;
-            let Some(payload) = cell.payload() else {
+            let Some(payload) = page.cell(index)?.payload else {
                 continue;
             };
-            for overflow_page in chain_pages(pager, &page, payload)? {
+            for overflow_page in chain_pages(pager, &page, &payload)? {
                 walk.claim(overflow_page)?;
                 free_page(pager, overflow_page)?;
             }
@@ -102,7 +87,7 @@ pub(crate) fn count_entries(pager: &mut Pager, root: PageNumber) -> Result<u64, 
 
 /// Drops the tree at `root`, as `btreeDropTable` of `btree.c`. With auto-vacuum the tree with the last of the roots
 /// moves into the gap, which is the answer.
-pub(crate) fn drop_tree(pager: &mut Pager, root: PageNumber) -> Result<Option<MovedRoot>, BtreeError> {
+pub(crate) fn drop_tree(pager: &mut Pager, root: PageNumber) -> Result<Option<PageMove>, BtreeError> {
     if root == PageNumber::FIRST {
         return Err(BtreeError::corrupt(root, TreeFault::NoRoot));
     }
@@ -119,29 +104,29 @@ pub(crate) fn drop_tree(pager: &mut Pager, root: PageNumber) -> Result<Option<Mo
         free_page(pager, root)?;
         return Ok(None);
     };
-    let mut moved = None;
+    let mut root_move = None;
     if largest_root != root {
+        // A damaged tree can name the root of another as a page of its own, which then is free by now.
+        if read_entry(pager, largest_root)? != PointerMapEntry::Root {
+            return Err(BtreeError::corrupt(largest_root, TreeFault::UsedTwice));
+        }
         move_page(pager, largest_root, root, PointerMapEntry::Root)?;
-        moved = Some(MovedRoot { from: largest_root, to: root });
+        root_move = Some(PageMove { from: largest_root, to: root });
     }
     free_page(pager, largest_root)?;
-    let geometry = geometry_of(pager)?;
-    let new_largest = (1..largest_root.get()).rev().filter_map(PageNumber::new).find(|page| {
-        takes_content(*page, &geometry)
-    });
-    // The first page takes content, so the search always ends at a page.
-    pager.update_header(|header| header.tree.largest_root = Some(new_largest.unwrap_or(PageNumber::FIRST)))?;
-    Ok(moved)
+    let new_largest = last_content_page(largest_root, 1, &geometry_of(pager)?);
+    pager.update_header(|header| header.tree.largest_root = Some(new_largest))?;
+    Ok(root_move)
 }
 
 /// Makes the page `root` the empty leaf that is a tree without entries.
 pub(crate) fn write_empty_root(pager: &mut Pager, root: PageNumber, tree: TreeKind) -> Result<(), BtreeError> {
-    PageCells { role: tree.leaf(), cells: Vec::new() }.write(pager, root)
+    PageCells { role: PageRole { tree, right_child: None }, cells: Vec::new() }.write(pager, root)
 }
 
 /// How many entries `page` itself holds: the cells inside a table only divide its rows.
 fn entry_count(page: &TreePage) -> u64 {
-    if !page.is_leaf() && page.tree() == TreeKind::Table { 0 } else { page.cell_count() as u64 }
+    if !page.is_leaf() && page.header.role.tree == TreeKind::Table { 0 } else { page.cell_count() as u64 }
 }
 
 /// A walk over every page of a tree, each before those below it. A page met twice is an `Err`, so it ends.
@@ -171,7 +156,7 @@ impl PageWalk {
             Some(tree) => TreePage::read(pager, number, tree)?,
             None => TreePage::read_any(pager, number)?,
         };
-        self.tree = Some(page.tree());
+        self.tree = Some(page.header.role.tree);
         if !page.is_leaf() {
             for index in (0..=page.cell_count()).rev() {
                 self.waiting.push((page.child(index)?, depth + 1));
