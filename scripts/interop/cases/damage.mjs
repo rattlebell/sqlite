@@ -84,7 +84,7 @@ const checkDamages = async (bench, layout, seed) =>
   const database = await writeDatabase(bench, sqlite, layout, random);
   await expectAnswer(sqlite, '.explain off', '');
   const soundRoots = await findCheckedRoots(sqlite);
-  const trees = await bench.startTrees(layout);
+  const trees = await bench.startTrees('trees', layout);
   let leftOutCount = 0;
 
   for (let i = 1; i <= DAMAGE_COUNT; i += 1)
