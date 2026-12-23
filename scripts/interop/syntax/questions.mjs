@@ -11,7 +11,22 @@ export const decodeStatement = (statement) =>
   return Buffer.from(statement, 'latin1').toString();
 };
 
-const formatHeredoc = (lines) =>
+export const decodeHex = (hex) =>
+{
+  return Buffer.from(hex, 'hex').toString();
+};
+
+export const hexToStatement = (hex) =>
+{
+  return Buffer.from(hex, 'hex').toString('latin1');
+};
+
+export const statementToHex = (statement) =>
+{
+  return Buffer.from(statement, 'latin1').toString('hex');
+};
+
+export const formatHeredoc = (lines) =>
 {
   return [`.read <<${HEREDOC_END}`, ...lines, HEREDOC_END].join('\n');
 };
@@ -39,17 +54,8 @@ const placePattern = /\n {2}[^\n]*\n +(?:\^--- error here|error here ---\^)$/u;
 // The result code, which save_err_msg in shell.c puts behind the message where it is above 1.
 const codePattern = / \((?:[2-9]|[1-9]\d+)\)$/u;
 
-// The shell writes an error in one piece, but behind or before the rows of the same statement. The first row of EXPLAIN
-// is there once the statement was taken.
-const parseStatementAnswer = (answer) =>
+const parseShownError = (shown) =>
 {
-  const shown = /^Parse error near line \d+ of <heredoc>: (?<error>[^]*)\n$/mu.exec(answer)?.groups.error;
-
-  if (shown === undefined || /^0\|Init\|/mu.test(answer))
-  {
-    return { isTaken: true };
-  }
-
   const error = normalizeShownText(shown);
   const place = placePattern.exec(error)?.[0] ?? '';
   const message = error.slice(0, error.length - place.length).replace(codePattern, '');
@@ -57,11 +63,36 @@ const parseStatementAnswer = (answer) =>
   return { isTaken: false, message: message, place: place };
 };
 
+// The shell writes an error in one piece, but behind or before the rows of the same statement. The first row of EXPLAIN
+// is there once the statement was taken.
+const parseStatementAnswer = (answer) =>
+{
+  const shown = /^Parse error near line \d+ of <heredoc>: (?<error>[^]*)\n$/mu.exec(answer)?.groups.error;
+
+  return shown === undefined || /^0\|Init\|/mu.test(answer) ? { isTaken: true } : parseShownError(shown);
+};
+
 // A question is { command, parseAnswer }: what sqlite3 reads, and what makes a value of what it prints. This one has
 // the value { isTaken: true } or { isTaken: false, message, place }, where place is what formatErrorPlace gives.
 export const buildStatementQuestion = (statement) =>
 {
   return { command: formatHeredoc([statement]), parseAnswer: parseStatementAnswer };
+};
+
+// The rows of a query on one line, each of which stands on a line too, or why it has none.
+export const buildRowsQuestion = (query) =>
+{
+  return {
+    command: `${query};`,
+    parseAnswer: (answer) =>
+    {
+      const shown = /^(?:Parse e|Runtime e|E)rror near line \d+: (?<error>[^]*)\n$/mu.exec(answer)?.groups.error;
+
+      return shown === undefined
+        ? { isTaken: true, rows: answer.split('\n').filter((row) => row !== '') }
+        : parseShownError(shown);
+    },
+  };
 };
 
 // Runs a CREATE statement and takes it back. The value has schemaTexts too, the column sql of the schema tables in hex.

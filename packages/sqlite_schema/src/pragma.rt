@@ -3,14 +3,23 @@
 //! The pragmas that only read the schema, as rows. `sqlite3Pragma` in `pragma.c`.
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
-use rattlebell__sqlite_syntax::Text;
+use rattlebell__sqlite_syntax::{Direction, GeneratedStorage, ReferenceAction, Text};
 use rattlebell__sqlite_vm::DatabaseId;
 
+use crate::binder::{Binder, SourceText, VisibleColumn};
 use crate::catalog::Catalog;
+use crate::definition::index::{Index, IndexOrigin, IndexTerm, IndexValue};
+use crate::definition::names::known_text;
+use crate::definition::schema::{
+    SCHEMA_TABLE, SCHEMA_TABLE_ALIAS, TEMPORARY_SCHEMA_TABLE, TEMPORARY_SCHEMA_TABLE_ALIAS,
+};
+use crate::definition::table::{Column, ColumnValue, Relation, RowKey, Table};
 use crate::environment::Environment;
-use crate::error::{SchemaError, SchemaErrorKind};
+use crate::error::SchemaError;
+use crate::protection::names_shadow;
 
 /// A pragma that only reads the schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -36,18 +45,406 @@ pub enum SchemaPragma {
 pub struct PragmaRows {
     /// The names of the columns.
     pub columns: &'static [&'static str],
-    /// The rows. A text is UTF-8.
+    /// The rows. A text is UTF-8, unless the schema itself holds a damaged one.
     pub rows: Vec<Vec<Value>>,
 }
 
 /// What a pragma answers: `argument` is the table or the index it asks about, which `table_list` can go without, and
-/// `database` the one written before the pragma. There is no row for what does not exist.
+/// `database` the one written before the pragma. There is no row for what does not exist. An error comes from a view that
+/// cannot be bound and from a virtual table whose module is missing or refuses it, of which `table_list` says that they
+/// have no columns.
+///
+/// The rows of `table_list` stand in the order of `Catalog::databases` and of each schema table. SQLite has them in the
+/// order of its hash tables, and counts no columns of a view that one of the same name in a database before it hides.
 pub fn read_schema_pragma(
-    _pragma: SchemaPragma,
-    _database: Option<DatabaseId>,
-    _argument: Option<&Text>,
-    _catalog: &Catalog,
-    _environment: &Environment<'_>,
+    pragma: SchemaPragma,
+    database: Option<DatabaseId>,
+    argument: Option<&Text>,
+    catalog: &Catalog,
+    environment: &Environment<'_>,
 ) -> Result<PragmaRows, SchemaError> {
-    Err(SchemaErrorKind::Unfinished.into())
+    let reader = Reader { database, catalog, environment };
+    let rows = match (pragma, argument) {
+        (SchemaPragma::TableList, _) => reader.table_list(argument),
+        (_, None) => Vec::new(),
+        (SchemaPragma::TableInfo, Some(name)) => reader.table_info(name)?,
+        (SchemaPragma::TableExtendedInfo, Some(name)) => reader.table_extended_info(name)?,
+        (SchemaPragma::IndexList, Some(name)) => reader.index_list(name),
+        (SchemaPragma::IndexInfo, Some(name)) => reader.index_info(name),
+        (SchemaPragma::IndexExtendedInfo, Some(name)) => reader.index_extended_info(name),
+        (SchemaPragma::ForeignKeyList, Some(name)) => reader.foreign_key_list(name),
+    };
+    Ok(PragmaRows { columns: column_names(pragma), rows })
+}
+
+/// `pragCName` in `pragma.h`.
+fn column_names(pragma: SchemaPragma) -> &'static [&'static str] {
+    match pragma {
+        SchemaPragma::TableInfo => &["cid", "name", "type", "notnull", "dflt_value", "pk"],
+        SchemaPragma::TableExtendedInfo => &["cid", "name", "type", "notnull", "dflt_value", "pk", "hidden"],
+        SchemaPragma::TableList => &["schema", "name", "type", "ncol", "wr", "strict"],
+        SchemaPragma::IndexList => &["seq", "name", "unique", "origin", "partial"],
+        SchemaPragma::IndexInfo => &["seqno", "cid", "name"],
+        SchemaPragma::IndexExtendedInfo => &["seqno", "cid", "name", "desc", "coll", "key"],
+        SchemaPragma::ForeignKeyList => &["id", "seq", "table", "from", "to", "on_update", "on_delete", "match"],
+    }
+}
+
+/// A column as `table_xinfo` tells of it.
+struct ColumnReport {
+    name: Text,
+    declared_type: Option<Text>,
+    is_not_null: bool,
+    default: Option<Text>,
+    /// Its place in the primary key from 1 on, or 0.
+    key_place: i64,
+    visibility: Visibility,
+}
+
+/// Whether `table_info` leaves a column out, and why. The numbers are those of the column `hidden` of `table_xinfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Visibility {
+    Shown = 0,
+    Hidden = 1,
+    Virtual = 2,
+    Stored = 3,
+}
+
+impl ColumnReport {
+    fn of_view(column: &VisibleColumn) -> ColumnReport {
+        ColumnReport {
+            name: column.name.clone(),
+            declared_type: column.declared_type.clone(),
+            is_not_null: false,
+            default: None,
+            key_place: 0,
+            visibility: Visibility::Shown,
+        }
+    }
+
+    fn of_table(column: &Column, key_place: i64) -> ColumnReport {
+        let (default, visibility) = match &column.value {
+            ColumnValue::Generated { storage: GeneratedStorage::Virtual, .. } => (None, Visibility::Virtual),
+            ColumnValue::Generated { storage: GeneratedStorage::Stored, .. } => (None, Visibility::Stored),
+            ColumnValue::Given { default } => (
+                default.as_ref().map(|default| default.text.clone()),
+                if column.is_hidden { Visibility::Hidden } else { Visibility::Shown },
+            ),
+        };
+        ColumnReport {
+            name: column.name.clone(),
+            declared_type: column.declared_type.clone(),
+            is_not_null: column.not_null.is_some(),
+            default,
+            key_place,
+            visibility,
+        }
+    }
+
+    fn row(&self, place: i64) -> Vec<Value> {
+        vec![
+            Value::Integer(place),
+            text_value(&self.name),
+            self.declared_type.as_ref().map_or(Value::Text(Vec::new()), text_value),
+            flag(self.is_not_null),
+            optional_text(self.default.as_ref()),
+            Value::Integer(self.key_place),
+        ]
+    }
+}
+
+/// A relation as `table_list` tells of it.
+struct RelationReport {
+    kind: &'static str,
+    column_count: usize,
+    has_rowid: bool,
+    is_strict: bool,
+}
+
+/// What the pragma of one call reads from.
+struct Reader<'a> {
+    database: Option<DatabaseId>,
+    catalog: &'a Catalog,
+    environment: &'a Environment<'a>,
+}
+
+impl<'a> Reader<'a> {
+    fn table_info(&self, name: &Text) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let columns = self.columns_of(name)?;
+        let shown = columns.iter().filter(|column| column.visibility == Visibility::Shown);
+        Ok(shown.zip(0..).map(|(column, place)| column.row(place)).collect())
+    }
+
+    fn table_extended_info(&self, name: &Text) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let columns = self.columns_of(name)?;
+        let rows = columns.iter().zip(0..).map(|(column, place)| {
+            let mut row = column.row(place);
+            row.push(Value::Integer(column.visibility as i64));
+            row
+        });
+        Ok(rows.collect())
+    }
+
+    /// None for a name that nothing has.
+    fn columns_of(&self, name: &Text) -> Result<Vec<ColumnReport>, SchemaError> {
+        if let Some((database, relation)) = self.find_relation(name) {
+            return match relation {
+                Relation::Table(table) => Ok(columns_of_table(table)),
+                Relation::View(view) => {
+                    let columns = self.binder().view_columns(database, view)?;
+                    Ok(columns.iter().map(ColumnReport::of_view).collect())
+                }
+                Relation::Virtual(table) => {
+                    let module_table = self.binder().declare_virtual_table(database, table)?;
+                    Ok(columns_of_table(module_table.declared.table()))
+                }
+            };
+        }
+        let eponymous = self.environment.modules.find_eponymous(name);
+        Ok(eponymous.map_or(Vec::new(), |module_table| columns_of_table(module_table.declared.table())))
+    }
+
+    fn table_list(&self, name: Option<&Text>) -> Vec<Vec<Value>> {
+        let mut rows = Vec::new();
+        for (database, schema) in self.catalog.databases() {
+            if self.database.is_some_and(|asked| asked != database) {
+                continue;
+            }
+            // The schema table answers to the name it is kept under alone, though the row has the other one.
+            let asked = schema.relations().iter().filter(|relation| {
+                name.is_none_or(|name| name.eq_ignore_case(relation.name()))
+            });
+            for relation in asked {
+                let report = self.describe_relation(database, relation);
+                rows.push(vec![
+                    text_value(schema.name()),
+                    preferred_name(relation.name()),
+                    known_value(report.kind),
+                    Value::Integer(i64::try_from(report.column_count).unwrap_or(i64::MAX)),
+                    flag(!report.has_rowid),
+                    flag(report.is_strict),
+                ]);
+            }
+        }
+        rows
+    }
+
+    fn describe_relation(&self, database: DatabaseId, relation: &'a Relation) -> RelationReport {
+        match relation {
+            Relation::Table(table) => {
+                let is_shadow = names_shadow(self.catalog, self.environment, database, &table.name);
+                RelationReport {
+                    kind: if is_shadow { "shadow" } else { "table" },
+                    column_count: table.columns.len(),
+                    has_rowid: table.has_rowid(),
+                    is_strict: table.is_strict(),
+                }
+            }
+            Relation::View(view) => {
+                let columns = self.binder().view_columns(database, view);
+                let column_count = columns.map_or(0, |columns| columns.len());
+                RelationReport { kind: "view", column_count, has_rowid: true, is_strict: false }
+            }
+            Relation::Virtual(table) => {
+                let declared = self.binder().declare_virtual_table(database, table);
+                let (column_count, has_rowid) = declared.map_or((0, true), |module_table| {
+                    let table = module_table.declared.table();
+                    (table.columns.len(), table.has_rowid())
+                });
+                RelationReport { kind: "virtual", column_count, has_rowid, is_strict: false }
+            }
+        }
+    }
+
+    fn index_list(&self, name: &Text) -> Vec<Vec<Value>> {
+        let Some((database, relation)) = self.find_relation(name) else {
+            return Vec::new();
+        };
+        let table = match relation {
+            Relation::Table(table) => table.clone(),
+            Relation::View(_) => return Vec::new(),
+            Relation::Virtual(table) => match self.binder().declare_virtual_table(database, table) {
+                Ok(module_table) => module_table.declared.table().clone(),
+                Err(_) => return Vec::new(),
+            },
+        };
+        let rows = table.indexes.iter().zip(0..).map(|(index, place)| {
+            vec![
+                Value::Integer(place),
+                text_value(&index.name),
+                flag(index.uniqueness.is_some()),
+                known_value(match index.origin {
+                    IndexOrigin::Statement => "c",
+                    IndexOrigin::Unique => "u",
+                    IndexOrigin::PrimaryKey => "pk",
+                }),
+                flag(index.filter.is_some()),
+            ]
+        });
+        rows.collect()
+    }
+
+    fn index_info(&self, name: &Text) -> Vec<Vec<Value>> {
+        let Some((table, index)) = self.find_index(name) else {
+            return Vec::new();
+        };
+        index.key.iter().zip(0..).map(|(term, place)| describe_term(&table, term, place)).collect()
+    }
+
+    fn index_extended_info(&self, name: &Text) -> Vec<Vec<Value>> {
+        let Some((table, index)) = self.find_index(name) else {
+            return Vec::new();
+        };
+        let key = index.key.iter().map(|term| (term, true));
+        let payload = index.payload.iter().map(|term| (term, false));
+        let rows = key.chain(payload).zip(0..).map(|((term, is_key), place)| {
+            let mut row = describe_term(&table, term, place);
+            row.push(flag(term.direction == Direction::Descending));
+            row.push(text_value(&term.collation));
+            row.push(flag(is_key));
+            row
+        });
+        rows.collect()
+    }
+
+    /// An index with its table, or the key of a table WITHOUT ROWID of this name.
+    fn find_index(&self, name: &Text) -> Option<(Arc<Table>, Arc<Index>)> {
+        let database = self.database_name()?;
+        if let Some((owner, index)) = self.catalog.find_index(database, name) {
+            let table = self.catalog.schema(owner)?.find_table(&index.table)?;
+            return Some((table.clone(), index.clone()));
+        }
+        let table = match self.find_relation(name) {
+            Some((_, Relation::Table(table))) => table.clone(),
+            Some((_, Relation::View(_))) => return None,
+            Some((database, Relation::Virtual(table))) => {
+                self.binder().declare_virtual_table(database, table).ok()?.declared.table().clone()
+            }
+            None => self.environment.modules.find_eponymous(name)?.declared.table().clone(),
+        };
+        let index = match &table.key {
+            RowKey::PrimaryKey(index) => index.clone(),
+            RowKey::Rowid { .. } => return None,
+        };
+        Some((table, index))
+    }
+
+    fn foreign_key_list(&self, name: &Text) -> Vec<Vec<Value>> {
+        let Some((_, Relation::Table(table))) = self.find_relation(name) else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        for (key, id) in table.foreign_keys.iter().rev().zip(0..) {
+            for (column, place) in key.columns.iter().zip(0..) {
+                rows.push(vec![
+                    Value::Integer(id),
+                    Value::Integer(place),
+                    text_value(&key.parent),
+                    optional_text(table.columns.get(column.child.position()).map(|child| &child.name)),
+                    optional_text(column.parent.as_ref()),
+                    known_value(action_name(key.on_update)),
+                    known_value(action_name(key.on_delete)),
+                    known_value("NONE"),
+                ]);
+            }
+        }
+        rows
+    }
+
+    fn find_relation(&self, name: &Text) -> Option<(DatabaseId, &'a Relation)> {
+        self.catalog.find_relation(self.database_name()?, name)
+    }
+
+    /// What to look a name up with: `Some(None)` where every database is asked, and `None` where the one that is asked is
+    /// not there.
+    fn database_name(&self) -> Option<Option<&'a Text>> {
+        match self.database {
+            None => Some(None),
+            Some(database) => self.catalog.schema(database).map(|schema| Some(schema.name())),
+        }
+    }
+
+    fn binder(&self) -> Binder<'a> {
+        Binder::new(SourceText::of_statement(&[], self.environment), self.catalog, *self.environment)
+    }
+}
+
+fn columns_of_table(table: &Table) -> Vec<ColumnReport> {
+    let key_places = key_places_of(table);
+    table.columns.iter().zip(key_places).map(|(column, place)| ColumnReport::of_table(column, place)).collect()
+}
+
+/// For each column of a table its place in the primary key from 1 on, or 0. Of a column that stands there twice, the
+/// first place counts.
+fn key_places_of(table: &Table) -> Vec<i64> {
+    let mut places = vec![0; table.columns.len()];
+    if let Some(alias) = table.rowid_alias() {
+        if let Some(place) = places.get_mut(alias.position()) {
+            *place = 1;
+        }
+    }
+    let index = match &table.key {
+        RowKey::PrimaryKey(index) => Some(index),
+        RowKey::Rowid { .. } => table.indexes.iter().find(|index| index.origin == IndexOrigin::PrimaryKey),
+    };
+    let terms = index.map_or(&[][..], |index| &index.key[..]);
+    for (term, place) in terms.iter().zip(1..) {
+        if let IndexValue::Column(column) = &term.value {
+            if let Some(known @ 0) = places.get_mut(column.position()) {
+                *known = place;
+            }
+        }
+    }
+    places
+}
+
+/// The columns that both pragmas of an index have.
+fn describe_term(table: &Table, term: &IndexTerm, place: i64) -> Vec<Value> {
+    let (column_number, name) = match &term.value {
+        IndexValue::Column(column) => {
+            let name = table.columns.get(column.position()).map(|column| &column.name);
+            (i64::try_from(column.position()).unwrap_or(i64::MAX), name)
+        }
+        IndexValue::Rowid => (-1, None),
+        IndexValue::Expression(_) => (-2, None),
+    };
+    vec![Value::Integer(place), Value::Integer(column_number), optional_text(name)]
+}
+
+/// The name `sqlite3PreferredTableName` in `build.c` shows a table under.
+fn preferred_name(name: &Text) -> Value {
+    if name.eq_ignore_case(&known_text(SCHEMA_TABLE)) {
+        known_value(SCHEMA_TABLE_ALIAS)
+    } else if name.eq_ignore_case(&known_text(TEMPORARY_SCHEMA_TABLE)) {
+        known_value(TEMPORARY_SCHEMA_TABLE_ALIAS)
+    } else {
+        text_value(name)
+    }
+}
+
+/// `actionName` in `pragma.c`.
+fn action_name(action: ReferenceAction) -> &'static str {
+    match action {
+        ReferenceAction::NoAction => "NO ACTION",
+        ReferenceAction::Restrict => "RESTRICT",
+        ReferenceAction::SetNull => "SET NULL",
+        ReferenceAction::SetDefault => "SET DEFAULT",
+        ReferenceAction::Cascade => "CASCADE",
+    }
+}
+
+fn text_value(text: &Text) -> Value {
+    Value::Text(text.as_bytes().to_vec())
+}
+
+fn optional_text(text: Option<&Text>) -> Value {
+    text.map_or(Value::Null, text_value)
+}
+
+fn known_value(text: &str) -> Value {
+    Value::Text(text.as_bytes().to_vec())
+}
+
+fn flag(is_set: bool) -> Value {
+    Value::Integer(i64::from(is_set))
 }
