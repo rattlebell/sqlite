@@ -17,3 +17,12 @@ export const createTopicCases = ({ subject, firstSeed, topics, check }) =>
     })),
   );
 };
+
+// A case for each seed, which its name holds. check gets the bench and { seed, random }.
+export const createSeedCases = (name, seeds, check) =>
+{
+  return seeds.map((seed) => ({
+    name: `${name}, seed ${seed}`,
+    run: (bench) => check(bench, { seed: seed, random: createRandom(seed) }),
+  }));
+};

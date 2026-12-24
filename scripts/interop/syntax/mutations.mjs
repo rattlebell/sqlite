@@ -13,12 +13,23 @@ const tokenPattern = new RegExp(
   'gu',
 );
 
+const cutTokens = (statement) =>
+{
+  return statement.match(tokenPattern);
+};
+
 // What the mutations take from: the tokens of each statement, and every token there is, once.
 export const createMutationSource = (statements) =>
 {
-  const tokenLists = statements.map((statement) => statement.match(tokenPattern));
+  const tokenLists = statements.map(cutTokens);
 
   return { tokenLists: tokenLists, tokens: [...new Set(tokenLists.flat())] };
+};
+
+// The source of the mutations of these statements alone, which take their tokens from all of source.
+export const narrowMutationSource = (source, statements) =>
+{
+  return { tokenLists: statements.map(cutTokens), tokens: source.tokens };
 };
 
 const dropToken = (random, tokens) =>

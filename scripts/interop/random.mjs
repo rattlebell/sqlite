@@ -17,3 +17,11 @@ export const createRandom = (seed) =>
     pickFrom: (choices) => choices[pickBelow(choices.length)],
   };
 };
+
+// What build makes one after the other of the numbers of one seed.
+export const buildSeries = (seed, count, build) =>
+{
+  const random = createRandom(seed);
+
+  return Array.from({ length: count }, () => build(random));
+};

@@ -1,11 +1,12 @@
-import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
+import { buildMutatedStatement, narrowMutationSource } from '../syntax/mutations.mjs';
 import { decodeStatement, encodeStatement } from '../syntax/questions.mjs';
+import { schemaTree } from '../trees.mjs';
 import { decodeText, encodeText, toSqlLiteral, toWordsSql } from '../values.mjs';
 
 // The rows of a schema table and what damages them. A value is a word, as values.mjs has it, whose text is in the
 // encoding of the database.
 
-const columns = ['type', 'name', 'tbl_name', 'rootpage', 'sql'];
+const { columns } = schemaTree;
 
 export const storedRowsQuery = `SELECT ${toWordsSql(['rowid', ...columns])} FROM sqlite_schema ORDER BY rowid`;
 
@@ -14,15 +15,6 @@ export const parseStoredRow = (line) =>
   const [rowid, ...words] = line.split(',');
 
   return { rowid: rowid.slice('i:'.length), ...Object.fromEntries(columns.map((column, i) => [column, words[i]])) };
-};
-
-export const formatStoredRow = (row, encoding) =>
-{
-  const values = columns.map((column) =>
-    row[column].startsWith('t:') ? decodeText(row[column], encoding) : row[column].replace(/^[ib]:/u, ''),
-  );
-
-  return `${row.rowid}|${values.join('|')}`;
 };
 
 const kindTexts = ['table', 'index', 'view', 'trigger', 'TABLE', 'tables', ''];
@@ -44,8 +36,7 @@ const pickOwnMutation = (random, row, params) =>
   }
 
   const statement = encodeStatement(decodeText(row.sql, encoding));
-  const { tokenLists } = createMutationSource([statement]);
-  const mutated = buildMutatedStatement(random, { tokenLists: tokenLists, tokens: source.tokens });
+  const mutated = buildMutatedStatement(random, narrowMutationSource(source, [statement]));
 
   return encodeText(decodeStatement(mutated), encoding);
 };

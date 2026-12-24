@@ -3,18 +3,18 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use rattlebell__sqlite_btree::Btree;
-use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, TextEncoding, Value};
-use rattlebell__sqlite_pager::{Pager, PagerOptions, PagerSettings};
+use rattlebell__sqlite_format::{AutoVacuum, Value, ValueRef};
 use rattlebell__sqlite_schema::{
-    prepare, read_schema_pragma, BoundStatement, Catalog, DatabaseSchema, ModuleCall, ReadError, SchemaError, SchemaPlan,
+    prepare, read_schema_pragma, BoundStatement, Catalog, DatabaseSchema, ModuleCall, ReadError, SchemaError,
+    SchemaErrorKind, SchemaPlan, SchemaRow,
 };
 use rattlebell__sqlite_syntax::Text;
-use rattlebell__sqlite_vfs::{LinuxVfs, OpenMode};
+use rattlebell__sqlite_vfs::LinuxVfs;
 use rattlebell__sqlite_vm::DatabaseId;
 
-use super::words::{describe_value, to_hex, values_of};
+use super::words::{describe_refusal, describe_values, to_hex, values_of};
 use crate::corpus::{blocks_of, split_mark, REFUSAL};
+use crate::databases::{new_database, open_btree};
 use crate::pages::{bytes_of, geometry};
 use crate::sqlite_schema::corpus::entries;
 use crate::sqlite_schema::definitions::rows;
@@ -45,7 +45,7 @@ impl SchemaCommands {
             ["state", database] => self.describe_state(database),
             ["read", path] => match self.read(path) {
                 Ok(()) => "read".to_string(),
-                Err(error) => refusal(&error.to_string()),
+                Err(error) => describe_refusal(None, &error),
             },
             ["pragma", name, argument] => self.describe_pragma(name, argument),
             ["prepare", statement] => self.describe_statement(&bytes_of(statement)),
@@ -62,7 +62,7 @@ impl SchemaCommands {
         let accesses = self.connection.authorizer.take().map_or(Vec::new(), |authorizer| authorizer.take_heard());
         let prepared = match answer {
             Ok(prepared) => prepared,
-            Err(error) => return refusal_at(&error),
+            Err(error) => return describe_refusal(error.offset, &error),
         };
         let Some(statement) = prepared.statement else {
             return "empty".to_string();
@@ -80,12 +80,7 @@ impl SchemaCommands {
 
     /// Takes the schema of the database at `path` for the main one.
     fn read(&mut self, path: &str) -> Result<(), ReadError> {
-        let options = PagerOptions { access: OpenMode::ReadWriteCreate, settings: PagerSettings::default() };
-        let pager = Pager::open(Arc::new(LinuxVfs), path, options).unwrap();
-        // What only an empty database takes.
-        let new_database =
-            NewDatabase { geometry: geometry(4096, 0), encoding: TextEncoding::Utf8, auto_vacuum: AutoVacuum::Off };
-        let mut btree = Btree::open(pager, new_database);
+        let mut btree = open_btree(Arc::new(LinuxVfs), path, new_database(geometry(4096, 0), AutoVacuum::Off));
         let schema = DatabaseSchema::read(&mut btree, text("main"), &self.connection.environment())?;
         self.connection.catalog = Catalog::new(Arc::new(schema), Arc::new(empty_schema("temp")));
         Ok(())
@@ -98,19 +93,39 @@ impl SchemaCommands {
         let environment = self.connection.environment();
         let prepared = match prepare(text, &self.connection.catalog, &environment) {
             Ok(prepared) => prepared,
-            Err(error) => return refusal_at(&error),
+            Err(error) => return describe_refusal(error.offset, &error),
         };
         if let Some(BoundStatement::Schema(plan)) = prepared.statement.map(|statement| statement.kind) {
             let catalog = self.connection.catalog.clone();
             if let Err(error) = self.connection.apply(&plan) {
-                let Some(message) = refusal_of_module(&plan, &error.to_string()) else {
+                let Some(message) = self.refusal_of_module(&plan, &catalog, &error) else {
                     return format!("broken {}", to_hex(error.to_string().as_bytes()));
                 };
                 self.connection.catalog = catalog;
-                return format!("refused - {}", to_hex(message.as_bytes()));
+                return describe_refusal(None, &message);
             }
         }
         format!("changed {}", prepared.tail)
+    }
+
+    /// What `fts5` says where one of the tables it keeps its index in could not be made or renamed, or `None` where a
+    /// schema could not be read. `catalog` is the one from before the statement. `sqlite3Fts5CreateTable` in
+    /// `fts5_storage.c` words the refusal of a new table, and that of a rename is the result code alone.
+    fn refusal_of_module(&self, plan: &SchemaPlan, catalog: &Catalog, error: &SchemaError) -> Option<String> {
+        if matches!(error.kind, SchemaErrorKind::Malformed { .. }) {
+            return None;
+        }
+        plan.databases.iter().find_map(|change| match change.module_call.as_ref()? {
+            ModuleCall::Create { table } => {
+                let row_count = |catalog: &Catalog| Some(catalog.schema(change.database)?.rows().len());
+                let made_count = row_count(&self.connection.catalog)? - row_count(catalog)?;
+                let table = table.to_string().replace('\'', "''");
+                let ending = ending_behind(made_count)?;
+                Some(format!("fts5: error creating shadow table {}{}: {}", table, ending, error))
+            }
+            ModuleCall::Rename { .. } => Some("SQL logic error".to_string()),
+            ModuleCall::Destroy { .. } => None,
+        })
     }
 
     /// `state <cookie> <rows>` with the rows of the schema table of a database, a semicolon between them and a comma
@@ -120,27 +135,12 @@ impl SchemaCommands {
         let Some((_, schema)) = schema else {
             panic!("no database: {}", database);
         };
-        let rows = schema.rows().iter().map(|row| {
-            let of_text = |text: &Option<Text>| match text {
-                Some(text) => describe_value(Value::Text(text.as_bytes())),
-                None => "null".to_string(),
-            };
-            let root = row.root.map_or("null".to_string(), |root| format!("i:{}", i32::from(root > 0)));
-            let words = [
-                format!("i:{}", row.rowid),
-                of_text(&row.kind),
-                of_text(&row.name),
-                of_text(&row.table_name),
-                root,
-                of_text(&row.sql),
-            ];
-            words.join(",")
-        });
-        format!("state {} {}", schema.header().cookie, rows.collect::<Vec<String>>().join(";"))
+        let rows: Vec<String> = schema.rows().iter().map(|row| describe_values(state_of(row).into_iter())).collect();
+        format!("state {} {}", schema.header().cookie, rows.join(";"))
     }
 
     /// `rows` with the rows of the main database, a semicolon between them and a comma between their values, or
-    /// `refused <message>`. The argument is a value too, `null` for none.
+    /// `refused - <message>`. The argument is a value too, `null` for none.
     fn describe_pragma(&self, name: &str, argument: &str) -> String {
         let argument = match values_of(argument).pop() {
             Some(Value::Text(bytes)) => Text::new(bytes),
@@ -150,12 +150,10 @@ impl SchemaCommands {
         let (catalog, environment) = (&self.connection.catalog, self.connection.environment());
         match read_schema_pragma(pragma, main, argument.as_ref(), catalog, &environment) {
             Ok(answer) => {
-                let words = answer.rows.into_iter().map(|row| {
-                    row.into_iter().map(describe_value).collect::<Vec<String>>().join(",")
-                });
-                format!("rows {}", words.collect::<Vec<String>>().join(";"))
+                let rows: Vec<String> = answer.rows.into_iter().map(|row| describe_values(row.into_iter())).collect();
+                format!("rows {}", rows.join(";"))
             }
-            Err(error) => refusal(&error.to_string()),
+            Err(error) => describe_refusal(None, &error),
         }
     }
 }
@@ -174,29 +172,20 @@ fn statement_of(hex: &str) -> String {
     }
 }
 
-fn refusal(message: &str) -> String {
-    format!("refused {}", to_hex(message.as_bytes()))
+/// What the name of the table has that a CREATE VIRTUAL TABLE makes behind `made_count` others, its own among them, such
+/// as `_data` behind one. The connection knows the tables of `fts5` and their order, so it is asked by a table `x`.
+fn ending_behind(made_count: usize) -> Option<String> {
+    let connection = TestConnection::with_schema(&["CREATE VIRTUAL TABLE x USING fts5(a)"]);
+    let name = connection.catalog.schema(DatabaseId::MAIN)?.rows().get(made_count)?.name.as_ref()?.to_string();
+    name.strip_prefix('x').map(str::to_string)
 }
 
-/// What `fts5` says where a statement about one of its tables fails with a message, such as `table 'f_data' already
-/// exists`.
-fn refusal_of_module(plan: &SchemaPlan, message: &str) -> Option<String> {
-    let calls = plan.databases.iter().filter_map(|change| change.module_call.as_ref());
-    let of_call = |call: &ModuleCall| match call {
-        ModuleCall::Create { .. } => {
-            let table = message.split('\'').nth(1)?;
-            Some(format!("fts5: error creating shadow table {}: {}", table, message))
-        }
-        ModuleCall::Rename { .. } => Some("SQL logic error".to_string()),
-        ModuleCall::Destroy { .. } => None,
-    };
-    calls.filter_map(of_call).next()
-}
-
-/// `refused <offset> <message>`, whose offset is `-` for none.
-fn refusal_at(error: &SchemaError) -> String {
-    let offset = error.offset.map_or("-".to_string(), |offset| offset.to_string());
-    format!("refused {} {}", offset, to_hex(error.to_string().as_bytes()))
+/// The values of a row of the schema table, with 1 for the root of a tree.
+fn state_of(row: &SchemaRow) -> [ValueRef<'_>; 6] {
+    let root = row.root.map_or(Value::Null, |root| Value::Integer(i64::from(root > 0)));
+    let [kind, name, table_name, sql] = [&row.kind, &row.name, &row.table_name, &row.sql]
+        .map(|text| text.as_ref().map_or(Value::Null, |text| Value::Text(text.as_bytes())));
+    [Value::Integer(row.rowid), kind, name, table_name, root, sql]
 }
 
 /// `<statement>:<CREATE statements of its schema>` for each entry of the corpus, with a comma between the CREATE statements
