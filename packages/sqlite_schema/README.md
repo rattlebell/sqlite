@@ -273,9 +273,11 @@ limit. Beside them:
   as in `SELECT s.x AS z FROM (SELECT …) AS s, t WHERE z`.
 - **A column that RETURNING may not read** is NULL where the authorizer answers `Ignore`, as in any other query. SQLite
   asks as well, and gives the value all the same.
-- **The depth of nested queries.** SQLite measures only in part how high the expressions are in a FILTER, in a window,
-  and in the ORDER BY of the arguments of an aggregate. That is not matched, so where a few hundred views or aliases nest
-  there, some are taken that SQLite refuses, and some are `TreeTooDeep` that it takes.
+- **The depth of nested queries.** SQLite measures only in part how high the expressions are in a row value, in a FILTER,
+  in a window, and in the ORDER BY of the arguments of an aggregate. Where a few hundred views or aliases nest there with
+  more around them, some are `TreeTooDeep` that it takes. Its measure itself is matched for row values alone, so in the
+  other places some are taken that it refuses. What SQLite computes while it parses, such as `x NOT IN ()`, counts as
+  written, as in `sqlite_syntax`, so it can take such expressions where the limit on their depth refuses them here.
 - **`INSERT INTO a SELECT * FROM b HAVING …`** is refused, and so are arguments behind the table, as in `FROM b(1)`.
   SQLite takes both where it copies the rows of a whole table at once, and then ignores what it did not read.
 - **A subquery in the target of ON CONFLICT** has the authorizer asked for a SELECT. SQLite only compares the target.
