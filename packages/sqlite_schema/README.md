@@ -195,8 +195,8 @@ their own, since they change no definition.
   name that is one.
 - **Trust.** Without `PRAGMA trusted_schema`, a view, a trigger, or another text of the schema can call only functions
   and name only virtual tables that are `Trust::Innocuous`; `Trust::DirectOnly` never stands there.
-- **The authorizer** is asked while a statement is prepared, in the order of SQLite, with the same codes and arguments.
-  `Authorization::Ignore` for a part of a CREATE, a DROP, or an ALTER TABLE leaves the whole statement undone. SQLite
+- **The authorizer** is asked while a statement is prepared, for the same accesses with the same codes and arguments; the
+  end of this README names where it hears more, less, or another order. `Authorization::Ignore` for a part of a CREATE, a DROP, or an ALTER TABLE leaves the whole statement undone. SQLite
   can stop half way there, such as with a table whose index has no row.
 - **The schema of a file is hostile.** It comes through the same parser and the same bounds as a statement.
 
