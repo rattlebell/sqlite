@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 
 import { askForValue } from '../bench.mjs';
+import { expectNoDifferences } from '../differences.mjs';
 import { buildRunQuestion, decodeHex, decodeStatement, formatErrorPlace, normalizeShownText } from './questions.mjs';
 
 // What the cases share that hold statements against sqlite3. A session is an object with the live program sqlite, and an
@@ -95,16 +96,11 @@ export const pickTexts = (judgements, verdict) =>
   return judgements.filter((judgement) => judgement.verdict === verdict).map((judgement) => judgement.text);
 };
 
-export const expectNoFaults = (faults) =>
-{
-  assert.equal(faults.length, 0, `${faults.length} faults:\n\n${faults.slice(0, SHOWN_FAULTS).join('\n\n')}`);
-};
-
 // No judgement has a fault, and of what both programs refuse, sqlite3 names another fault for the share mostShare at
 // most.
 export const expectSameVerdicts = (judgements, mostShare) =>
 {
-  expectNoFaults(pickTexts(judgements, 'fault'));
+  expectNoDifferences(pickTexts(judgements, 'fault'));
   const others = pickTexts(judgements, 'refused for another fault');
   const refusedCount = others.length + pickTexts(judgements, 'refused').length;
   assert.ok(

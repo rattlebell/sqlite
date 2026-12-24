@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { askForValue } from '../bench.mjs';
 import { buildObjectsQuery, buildSchemaChange, parseObject } from '../schema/changes.mjs';
 import { judgePreparation } from '../schema/refusals.mjs';
+import { findRowDifferences } from '../schema/row-differences.mjs';
 import { askForSchemaCorpus, openSchemaSession, setSchema } from '../schema/sessions.mjs';
 import { askPackage, askSqlite, expectSameVerdicts, formatAnswers, loadRows, pickTexts } from '../syntax/judging.mjs';
 import { buildMutatedStatement, createMutationSource, narrowMutationSource } from '../syntax/mutations.mjs';
@@ -15,7 +16,7 @@ import {
   statementToHex,
 } from '../syntax/questions.mjs';
 import { createSeedCases } from '../topics.mjs';
-import { formatRow, toWordsSql } from '../values.mjs';
+import { toWordsSql } from '../values.mjs';
 
 const SEQUENCE_COUNT = 1000;
 const STATEMENTS_PER_SEQUENCE = 12;
@@ -81,14 +82,9 @@ const loadObjects = async (session, databases) =>
   return (await loadRows(session, buildObjectsQuery(databases))).map(parseObject);
 };
 
-const formatState = (cookie, rows) =>
-{
-  return [`cookie ${cookie}`, ...rows.map((row) => formatRow(row, 'UTF-8'))].join('\n');
-};
-
-// The rows of the schema table of a database and its cookie, from both programs. A schema of the package begins with the
-// cookie 1.
-const loadStates = async (session, database) =>
+// What both programs hold of the schema of a database: its cookie, as a row of its own, and the rows of its schema table.
+// A schema of the package begins with the cookie 1.
+const loadStateRows = async (session, database) =>
 {
   const query = `SELECT ${toWordsSql(stateColumns)} FROM ${database}.sqlite_schema ORDER BY rowid`;
   const [cookie] = await loadRows(session, `PRAGMA ${database}.schema_version`);
@@ -97,8 +93,8 @@ const loadStates = async (session, database) =>
   const [, packageCookie, packageRows] = answer.split(' ');
 
   return {
-    sqliteState: formatState(Number(cookie) + 1, rows),
-    packageState: formatState(packageCookie, packageRows.split(';').filter((row) => row !== '')),
+    sqliteRows: [`i:${Number(cookie) + 1}`, ...rows],
+    packageRows: [`i:${packageCookie}`, ...packageRows.split(';').filter((row) => row !== '')],
   };
 };
 
@@ -108,12 +104,8 @@ const findStateDifferences = async (session, databases) =>
 
   for (const database of databases)
   {
-    const { sqliteState, packageState } = await loadStates(session, database);
-
-    if (sqliteState !== packageState)
-    {
-      differences.push(`the schemas of ${database} differ`, `sqlite3: ${sqliteState}`, `package: ${packageState}`);
-    }
+    const stateRows = await loadStateRows(session, database);
+    differences.push(...findRowDifferences(`the schemas of ${database} differ`, stateRows, 'UTF-8'));
   }
 
   return differences;

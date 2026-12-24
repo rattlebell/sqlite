@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import {
-  askPackage, compareAnswers, expectNoFaults, expectSameVerdicts, formatAnswers, loadRows, pickTexts,
-} from './judging.mjs';
+import { askPackage, compareAnswers, expectSameVerdicts, formatAnswers, loadRows, pickTexts } from './judging.mjs';
 
 const taken = { isTaken: true };
 
@@ -153,20 +151,6 @@ describe('formatAnswers', () =>
   });
 });
 
-describe('expectNoFaults', () =>
-{
-  it('fails with the first texts and the number of all', () =>
-  {
-    expectNoFaults([]);
-    const faults = Array.from({ length: 30 }, (_, i) => `fault ${i}.`);
-
-    assert.throws(() => expectNoFaults(faults), ({ message }) =>
-    {
-      return message.startsWith('30 faults:\n\nfault 0.') && message.includes('fault 9.') && !message.includes('fault 10.');
-    });
-  });
-});
-
 describe('expectSameVerdicts', () =>
 {
   const buildJudgements = (counts) =>
@@ -191,7 +175,7 @@ describe('expectSameVerdicts', () =>
   {
     const judgements = buildJudgements({ taken: 1000, fault: 1 });
 
-    assert.throws(() => expectSameVerdicts(judgements, 1), /1 faults:\n\nfault 0/u);
+    assert.throws(() => expectSameVerdicts(judgements, 1), /1 answers differ, .*\n\nfault 0/u);
     assert.deepEqual(pickTexts(judgements, 'fault'), ['fault 0']);
   });
 });

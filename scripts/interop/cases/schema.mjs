@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 
 import { askForValue } from '../bench.mjs';
 import { encodings } from '../layouts.mjs';
+import { findRowDifferences } from '../schema/row-differences.mjs';
 import { openSchemaSession } from '../schema/sessions.mjs';
 import { buildRowDamage, parseStoredRow, storedRowsQuery } from '../schema/stored-rows.mjs';
 import {
@@ -131,20 +132,22 @@ const askForPragma = async (session, pragma, argument, encoding) =>
   };
 };
 
-const formatRows = (answer, encoding) =>
+const isModuleFault = (answer) =>
 {
-  return answer.isTaken ? answer.rows.map((row) => formatRow(row, encoding)).join('\n') : answer.message;
+  return !answer.isTaken && moduleFaultPattern.test(answer.message);
 };
 
-const findDifference = (subject, answers, encoding) =>
+const findAnswerDifferences = (subject, { sqliteAnswer, packageAnswer }, encoding) =>
 {
-  const [sqliteText, packageText] = [answers.sqliteAnswer, answers.packageAnswer].map((answer) =>
-    formatRows(answer, encoding),
-  );
+  if (sqliteAnswer.isTaken && packageAnswer.isTaken)
+  {
+    return findRowDifferences(subject, { sqliteRows: sqliteAnswer.rows, packageRows: packageAnswer.rows }, encoding);
+  }
 
-  if (moduleFaultPattern.test(sqliteText)) return [];
-
-  return sqliteText === packageText ? [] : [`${subject}\nsqlite3: ${sqliteText}\npackage: ${packageText}`];
+  // Of a taken one there is no message.
+  return isModuleFault(sqliteAnswer) || sqliteAnswer.message === packageAnswer.message
+    ? []
+    : [[subject, ...formatAnswers(sqliteAnswer, packageAnswer)].join('\n')];
 };
 
 const sortRows = (answer) =>
@@ -166,7 +169,7 @@ const findPragmaDifferences = async (session, encoding) =>
   const comparePragma = async (pragma, argument) =>
   {
     const answers = await askForPragma(session, pragma, argument, encoding);
-    differences.push(...findDifference(`${pragma} ${decodeText(argument, encoding)}`, answers, encoding));
+    differences.push(...findAnswerDifferences(`${pragma} ${decodeText(argument, encoding)}`, answers, encoding));
 
     return answers.sqliteAnswer;
   };
@@ -189,7 +192,7 @@ const findPragmaDifferences = async (session, encoding) =>
   const { sqliteAnswer, packageAnswer } = await askForPragma(session, 'table_list', 'null', encoding);
   const sorted = { sqliteAnswer: sortRows(sqliteAnswer), packageAnswer: sortRows(packageAnswer) };
 
-  return [...differences, ...findDifference('table_list', sorted, encoding)];
+  return [...differences, ...findAnswerDifferences('table_list', sorted, encoding)];
 };
 
 // The verdict of compareAnswers with lines that show it. A schema that both programs read has to have the same pragmas.
@@ -197,7 +200,7 @@ const judgeSchema = async (session, encoding) =>
 {
   const { sqliteAnswer, packageAnswer } = await readSchema(session);
 
-  if (!sqliteAnswer.isTaken && moduleFaultPattern.test(sqliteAnswer.message))
+  if (isModuleFault(sqliteAnswer))
   {
     return { verdict: 'refused', lines: [] };
   }
