@@ -34,21 +34,36 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
 
 ## What a caller can rest on
 
-- **JSON goes in as a text or as a blob.** A text is JSON or JSON5 of any form SQLite reads. A blob is JSONB, or the
-  text of JSON as a blob, as SQLite takes it.
+- **JSON goes in as a text or as a blob.** A text is JSON or JSON5 of any form SQLite reads, and ends at its first NUL.
+  A number is read as its text. A blob is JSONB where one element fills it, and else the text of JSON as a blob, in the
+  encoding of the database. A blob whose first byte is `[`, `{`, or a digit could be either. With a payload of at most 7
+  bytes it is JSONB only if it is well-formed as a whole, and with a longer one it always is JSONB if its size fits.
 - **JSON goes out as SQLite writes it**: the members in their order, a double key as often as it stands there, and each
-  number with the digits it was written with. JSON5 becomes plain JSON.
-- **JSONB is that of SQLite byte by byte**, so each of the two reads what the other wrote.
+  number of JSON with the digits it was written with. JSON5 becomes plain JSON: a number in base 16 one in base 10, an
+  infinity `9e999`, and `NaN` the `null` that SQLite makes of it.
+- **JSONB is that of SQLite byte by byte**, so each of the two reads what the other wrote. It keeps the digits and
+  the escapes of the text: only a value of SQL has the character for an escape, and only a comparison of keys looks
+  behind one.
 - **A damaged blob** is an error where the walk meets the damage, `malformed JSON`, and not before, as in SQLite, which
-  checks a blob only as far as it walks. No blob makes a function panic or read past its end. `json_valid` with the
-  flag 8 checks the whole of one.
+  checks a blob only as far as it walks. So `json_type` or `json_extract` can answer for one that `json` refuses. No
+  blob makes a function panic or read past its end. `json_valid` with the flag 8 checks the whole of one, and with the
+  flag 4 only what tells it from a text.
+- **A wrong path** is an error only where the walk comes to the fault: behind a step that finds nothing it stays unseen.
+  The error quotes the path, so it can hold content of the database.
+- **The subtype** `JSON_SUBTYPE` is on what `json` and `->` give, and on what `json_extract` gives if it is an array or
+  an object. JSONB needs none, and `json_pretty` gives a plain text.
 - **The parsed text** stays in the memory of the statement, the four used last, so the next row with the same text does
-  not parse it again.
+  not parse it again. `json_valid` and `json_error_position` parse theirs each time.
 
 ## Limits
 
-- Arrays and objects nest at most 1000 deep, which is `JSON_MAX_DEPTH`. Deeper ones are malformed.
-- `FunctionContext::length_limit` binds each value a function gives and what an aggregate gathers.
+- Arrays and objects nest at most 1000 deep, which is `JSON_MAX_DEPTH`. A text with deeper ones is malformed, and JSONB
+  with them, which SQLite can be given but does not make, is the error `JSON nested too deep` where it becomes a text.
+  `json_pretty` stops one level before. A path of 1000 steps that all lead somewhere is `JSON path too deep`.
+- `FunctionContext::length_limit` binds each value a function gives and what an aggregate gathers. As in SQLite a text
+  can fail some bytes before the limit, up to 100 where the package writes a number of its own.
+- That limit is also the only bound on what `json_pretty` makes of a damaged blob: SQLite writes some bytes of one again
+  and again, so a hundred of them can become megabytes. Set a lower limit for blobs of an unknown origin.
 
 ## License
 

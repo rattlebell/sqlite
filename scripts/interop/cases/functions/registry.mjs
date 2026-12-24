@@ -2,10 +2,17 @@ import { askForValue } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
 import { openFunctions } from '../../functions.mjs';
 
-// Those of JSON are for a package of their own, and the README of sqlite_functions says why it leaves the others out.
+// The README of sqlite_functions says why it leaves these out.
+const leftOutNames = ['load_extension', 'sqlite_log', 'sqlite_offset', 'unknown'];
+
+// Those that sqlite_json does not have yet, each with its form for JSONB beside it.
+const missingJsonNames = [
+  ...['array', 'array_insert', 'group_array', 'group_object', 'insert', 'object', 'patch', 'remove', 'replace', 'set'],
+].flatMap((name) => [`json_${name}`, `jsonb_${name}`]).concat('json_quote');
+
 const isLeftOut = (description) =>
 {
-  return /^(?:json|->|(?:load_extension|sqlite_log|sqlite_offset|unknown)\/)/u.test(description);
+  return [...leftOutNames, ...missingJsonNames].includes(description.slice(0, description.indexOf('/')));
 };
 
 const DETERMINISTIC_FLAG = 0x800;
