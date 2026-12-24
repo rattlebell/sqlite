@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+//! The routines of triggers and of the actions of foreign keys. `codeRowTrigger` in `trigger.c`.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{BoundTable, ColumnIndex, RowProgramId};
+use rattlebell__sqlite_vm::{Comparison, Instruction, ProgramBuilder, RoutineId};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::row_program::{EffectsPlan, ProgramRoutine, RowProgramPlan, RowPrograms, StepPlan};
+use crate::write::change::sequence::Sequence;
+use crate::write::expression::Jump;
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::RowImages;
+use crate::write::select::RowDestination;
+use crate::write::statement::StatementWriter;
+
+/// What a change in any routine of a statement has to know of its programs.
+#[derive(Default)]
+pub(crate) struct ProgramCalls {
+    /// How each program is called, by its `RowProgramId`.
+    calls: Vec<ProgramCall>,
+    /// The columns of the old row that each program reads.
+    old_columns: Vec<BTreeSet<ColumnIndex>>,
+    /// The highest rowids of the tables with AUTOINCREMENT, which stand in the main routine for all of them.
+    pub(crate) sequences: Vec<(Arc<BoundTable>, Sequence)>,
+}
+
+/// How a program is called.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProgramCall {
+    pub(crate) routine: RoutineId,
+    pub(crate) argument_count: usize,
+    /// Which of the programs of its routine it is, where that has several.
+    pub(crate) place: Option<i64>,
+    pub(crate) is_recursive: bool,
+}
+
+impl ProgramCalls {
+    /// Names a routine for each trigger and each action.
+    pub(crate) fn declare(program: &mut ProgramBuilder, plan: &RowPrograms) -> Result<ProgramCalls, PlanError> {
+        let mut calls = vec![None; plan.programs.len()];
+        for ProgramRoutine { name, programs } in &plan.routines {
+            let of_routine = || programs.iter().filter_map(|id| plan.programs.get(id.position()));
+            let column_count = of_routine().map(|program| program.column_count).max().unwrap_or(0);
+            let has_several = programs.len() > 1;
+            let argument_count = RowImages::size(column_count).saturating_add(usize::from(has_several));
+            let routine = program.routine(name.clone(), argument_count);
+            for (place, (id, program)) in (0..).zip(programs.iter().zip(of_routine())) {
+                let place = has_several.then_some(place);
+                let call = ProgramCall { routine, argument_count, place, is_recursive: program.is_recursive };
+                *calls.get_mut(id.position()).ok_or(PlanErrorKind::Inconsistent)? = Some(call);
+            }
+        }
+        let calls = calls.into_iter().collect::<Option<Vec<_>>>().ok_or(PlanErrorKind::Inconsistent)?;
+        let old_columns = plan.programs.iter().map(|program| program.old_columns.clone()).collect();
+        Ok(ProgramCalls { calls, old_columns, sequences: Vec::new() })
+    }
+
+    pub(crate) fn call(&self, program: RowProgramId) -> Result<ProgramCall, PlanError> {
+        self.calls.get(program.position()).copied().ok_or_else(|| PlanErrorKind::Inconsistent.into())
+    }
+
+    /// The columns of the old row that anything reads which a change sets off.
+    pub(crate) fn old_columns(&self, effects: &EffectsPlan) -> BTreeSet<ColumnIndex> {
+        let read = effects.programs().filter_map(|program| self.old_columns.get(program.position()));
+        read.chain([&effects.key_columns]).flatten().copied().collect()
+    }
+}
+
+impl StatementWriter {
+    /// Writes the programs, once the main routine is there. EXPLAIN QUERY PLAN says nothing of them.
+    pub(crate) fn write_row_programs(&mut self, plan: &RowPrograms) -> Result<(), PlanError> {
+        for routine in &plan.routines {
+            self.write_routine(routine, &plan.programs)?;
+        }
+        Ok(())
+    }
+
+    fn write_routine(&mut self, routine: &ProgramRoutine, plans: &[RowProgramPlan]) -> Result<(), PlanError> {
+        let first = *routine.programs.first().ok_or(PlanErrorKind::Inconsistent)?;
+        let mut writer = RoutineWriter::begin_row_program(self, self.program_calls.call(first)?.routine);
+        for id in &routine.programs {
+            let plan = plans.get(id.position()).ok_or(PlanErrorKind::Inconsistent)?;
+            let next_program = writer.code.label();
+            if let Some(place) = writer.statement.program_calls.call(*id)?.place {
+                let arguments = writer.code.arguments();
+                let called = arguments.len().checked_sub(1).and_then(|last| arguments.get(last));
+                let own = writer.code.register();
+                writer.code.push(Instruction::Load { value: Value::Integer(place), into: own.into() });
+                let called = called.ok_or(PlanErrorKind::Inconsistent)?;
+                writer.jump_by_registers(Comparison::NotEqual, called, own, false, next_program);
+            }
+            writer.write_row_program(plan)?;
+            writer.code.place(next_program);
+        }
+        writer.code.push(Instruction::Halt);
+        writer.finish()
+    }
+}
+
+impl RoutineWriter<'_> {
+    fn write_row_program(&mut self, program: &RowProgramPlan) -> Result<(), PlanError> {
+        let images = RowImages::within(self.code.arguments(), program.column_count)?;
+        self.scope.replace_images(images);
+        let done = self.code.label();
+        if let Some(condition) = &program.condition {
+            self.jump(condition, Jump::unless_true(done))?;
+        }
+        for step in &program.steps {
+            match step {
+                StepPlan::Change(change) => {
+                    self.write_rows_of_change(change)?;
+                    self.code.push(Instruction::PublishChanges);
+                }
+                StepPlan::Query(query) => self.emit_rows(query, RowDestination::Nowhere)?,
+            }
+        }
+        self.code.place(done);
+        self.code.push(Instruction::Halt);
+        Ok(())
+    }
+}
