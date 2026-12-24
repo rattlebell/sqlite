@@ -7,16 +7,15 @@ use std::collections::BTreeSet;
 use rattlebell__sqlite_syntax::{ObjectKind, Text};
 use rattlebell__sqlite_vm::DatabaseId;
 
-use crate::alter::accesses::{authorize_test, RENAME_TABLE, RENAME_TABLE_IN_TEMPORARY};
+use crate::alter::accesses::{authorize_beside, authorize_test, RENAME_TABLE, RENAME_TABLE_IN_TEMPORARY};
 use crate::alter::edit::replace_names;
 use crate::alter::names::{Reach, TextNames};
-use crate::alter::rewrite::{is_free_name, is_of_table, Rewrite};
+use crate::alter::rewrite::{is_free_name, is_of_table, is_view_or_trigger, Rewrite};
 use crate::alter::schema_text::SchemaText;
 use crate::alter::Subject;
-use crate::bind::Permission;
 use crate::binder::{Binder, NameTarget, TableIdentity};
 use crate::bound::change::BoundStep;
-use crate::change::rename_in_sequences;
+use crate::change::{rename_in_sequences, Halt};
 use crate::definition::index::CONSTRAINT_INDEX;
 use crate::definition::names::{begins_with, joined_text};
 use crate::definition::schema::SchemaRow;
@@ -31,8 +30,7 @@ pub(super) fn rename_table<'a>(
     binder: &mut Binder<'a>,
     subject: &Subject<'a>,
     new_name: &Text,
-    plan: &mut SchemaPlan,
-) -> Result<Permission, SchemaError> {
+) -> Result<SchemaPlan, Halt> {
     let TableIdentity { database, name } = &subject.identity;
     let database = *database;
     refuse_taken_name(binder, subject, new_name)?;
@@ -41,9 +39,7 @@ pub(super) fn rename_table<'a>(
     if let Some(Relation::View(_)) = subject.relation {
         return Err(AlterFault::UnalterableView { view: name.clone() }.into());
     }
-    if binder.authorize_alteration(&subject.identity, None)? == Permission::Ignored {
-        return Ok(Permission::Ignored);
-    }
+    binder.authorize_alteration(&subject.identity, None)?.required()?;
     let virtual_table = match subject.relation {
         Some(Relation::Virtual(table)) => {
             binder.declare_virtual_table(database, table)?;
@@ -53,30 +49,26 @@ pub(super) fn rename_table<'a>(
     };
     let mut permission = binder.authorize_schema_rows(database, &RENAME_TABLE)?;
     let (sequence, sequence_permission) = rename_in_sequences(binder, database, name, new_name)?;
-    permission = permission.and(sequence_permission);
-    if database != DatabaseId::TEMPORARY {
-        let accesses = &RENAME_TABLE_IN_TEMPORARY;
-        permission = permission.and(binder.authorize_schema_rows(DatabaseId::TEMPORARY, accesses)?);
-    }
-    permission = permission.and(authorize_test(binder, database)?);
+    permission = permission
+        .and(sequence_permission)
+        .and(authorize_beside(binder, database, &RENAME_TABLE_IN_TEMPORARY)?)
+        .and(authorize_test(binder, database)?);
 
     let mut rewrite = Rewrite::new(binder, database);
-    rename_in(&mut rewrite, database, &subject.identity, new_name, Reach::by(&binder.environment))?;
-    if database != DatabaseId::TEMPORARY {
-        rename_in(&mut rewrite, DatabaseId::TEMPORARY, &subject.identity, new_name, Reach::by(&binder.environment))?;
-    }
+    rename_texts(&mut rewrite, &subject.identity, new_name, Reach::by(&binder.environment))?;
     rewrite.reload(AlterStage::Rename)?;
     match virtual_table {
         Some(table) => renamed_by_module(&rewrite, binder, subject, table, new_name)?.test(Some(AlterStage::Rename), true)?,
         None => rewrite.test(Some(AlterStage::Rename), true)?,
     }
-    rewrite.finish(binder, plan);
+    let mut plan = rewrite.finish(binder);
     let change = plan.change_of(binder.catalog, database);
     change.steps.extend(sequence.map(|update| BoundStep::Update(Box::new(update))));
     if virtual_table.is_some() {
         change.module_call = Some(ModuleCall::Rename { table: name.clone(), new_name: new_name.clone() });
     }
-    Ok(permission)
+    permission.required()?;
+    Ok(plan)
 }
 
 /// The schema as it is once the module has renamed the tables it keeps for a virtual table too. SQLite tests that one, and
@@ -97,11 +89,8 @@ fn renamed_by_module<'a>(
     for shadow in names.filter(|shadow| is_shadow_of(&binder.environment, table, shadow)) {
         let suffix = &shadow.as_bytes()[name.as_bytes().len()..];
         let new_shadow = joined_text(&[new_name.as_bytes(), suffix]);
-        let shadow = TableIdentity { database: *database, name: shadow.clone() };
-        rename_in(&mut renamed, *database, &shadow, &new_shadow, Reach::WithoutQueries)?;
-        if *database != DatabaseId::TEMPORARY {
-            rename_in(&mut renamed, DatabaseId::TEMPORARY, &shadow, &new_shadow, Reach::WithoutQueries)?;
-        }
+        let shadow_table = TableIdentity { database: *database, name: shadow.clone() };
+        rename_texts(&mut renamed, &shadow_table, &new_shadow, Reach::WithoutQueries)?;
     }
     renamed.reload(AlterStage::Rename)?;
     Ok(renamed)
@@ -124,6 +113,16 @@ fn refuse_taken_name(binder: &Binder<'_>, subject: &Subject<'_>, new_name: &Text
     Ok(())
 }
 
+/// Gives a table its new name in every row that the change reaches.
+fn rename_texts(
+    rewrite: &mut Rewrite<'_>,
+    table: &TableIdentity,
+    new_name: &Text,
+    reach: Reach,
+) -> Result<(), SchemaError> {
+    rewrite.databases().into_iter().try_for_each(|database| rename_in(rewrite, database, table, new_name, reach))
+}
+
 /// Gives a table its new name in the rows of one database: in all of them where it is the one of the table, and else in
 /// the views and triggers of the temporary one.
 fn rename_in(
@@ -139,7 +138,7 @@ fn rename_in(
         if is_home {
             is_free_name(row) && (!row.is_kind(ObjectKind::Index) || is_of_table(row, name))
         } else {
-            row.is_kind(ObjectKind::View) || row.is_kind(ObjectKind::Trigger)
+            is_view_or_trigger(row)
         }
     };
     // Those of the table, by the rowids of their rows.
@@ -148,11 +147,11 @@ fn rename_in(
         if names.trigger_table.is_some_and(|trigger_table| trigger_table.database == table.database) {
             own_triggers.insert(text.row.rowid);
         }
-        let spans = names.uses.into_iter().filter(|name| match &name.target {
+        let uses = names.uses.into_iter().filter(|used| match &used.target {
             NameTarget::Table(target) => target.is_same(table),
             _ => false,
         });
-        Ok(replace_names(text.sql, spans.map(|name| name.span).collect(), new_name, true))
+        Ok(replace_names(text.sql, uses.map(|used| used.span).collect(), new_name, true))
     })?;
     let is_temporary = database == DatabaseId::TEMPORARY;
     rewrite.change_rows(database, |row| {
