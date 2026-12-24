@@ -3,14 +3,16 @@
 //! How a change finds rows in one table: an UPDATE and a DELETE those of their target, and a foreign key those that
 //! point to a row.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    BoundExpression, BoundSource, BoundSourceKind, BoundTable, ColumnIndex, IndexChoice, SourceId, SourceName,
+    BoundColumn, BoundExpression, BoundExpressionKind, BoundIndex, BoundSource, BoundSourceKind, BoundTable,
+    ColumnIndex, IndexChoice, RowField, RowReference, SourceId, SourceName,
 };
 use rattlebell__sqlite_syntax::JoinKind;
 
-use crate::access::{plan_loops, LoopQuestion};
+use crate::access::{plan_loops, LoopPurpose, LoopQuestion};
 use crate::choose::Chooser;
 use crate::error::PlanError;
 use crate::plan::change::{ChangedRows, RowPass};
@@ -23,15 +25,17 @@ pub(crate) struct LoopedTable<'q> {
     pub(crate) name: SourceName,
     pub(crate) table: &'q Arc<BoundTable>,
     pub(crate) index: IndexChoice,
-    /// `BoundSource::named_columns`. Empty for the target of a change, where no way to the rows depends on them.
-    pub(crate) named_columns: Vec<ColumnIndex>,
     /// What has to hold for a row.
     pub(crate) filter: Option<&'q BoundExpression>,
 }
 
 impl Chooser<'_> {
-    /// The loops over the rows of one table.
-    pub(crate) fn table_loops(&mut self, source: &LoopedTable<'_>) -> Result<LoopPlan<SelectPlan>, PlanError> {
+    /// The loops over the rows of one table. What a change does with a row beside the filter is no work of theirs.
+    pub(crate) fn table_loops(
+        &mut self,
+        source: &LoopedTable<'_>,
+        purpose: LoopPurpose<'_>,
+    ) -> Result<LoopPlan<SelectPlan>, PlanError> {
         let kind = BoundSourceKind::Table { table: Arc::clone(source.table), index: source.index.clone() };
         let sources = [BoundSource {
             id: source.id,
@@ -39,25 +43,48 @@ impl Chooser<'_> {
             kind,
             join: JoinKind::Inner,
             conditions: Vec::new(),
-            named_columns: source.named_columns.clone(),
+            named_columns: source.filter.map_or_else(Vec::new, |filter| columns_in(filter, source.id)),
         }];
-        let question = LoopQuestion { sources: &sources, filter: source.filter };
-        plan_loops(&question)?.try_map(|expression| self.expression(expression))
+        let question = LoopQuestion {
+            sources: &sources,
+            filter: source.filter,
+            purpose,
+            estimates: self.estimates,
+            reverses_unordered_rows: self.planner_settings.reverses_unordered_rows,
+        };
+        let mut loops = plan_loops(&question, &mut self.numbering)?;
+        loops.settle_coverage(std::iter::empty());
+        loops.try_map(|expression| self.expression(expression))
     }
 
     /// The rows a statement changes. `allows_many` says whether each of them may change where the loops find it, as far
-    /// as the change itself tells. `sqlite3WhereOkOnePass` in `where.c`, with what `sqlite3Update` and
-    /// `sqlite3DeleteFrom` ask for.
+    /// as the change itself tells, and `is_changed` whether that gives an index another entry. `sqlite3WhereOkOnePass`
+    /// in `where.c`, with what `sqlite3Update` and `sqlite3DeleteFrom` ask for.
     pub(crate) fn changed_rows(
         &mut self,
         source: &LoopedTable<'_>,
         allows_many: bool,
+        is_changed: impl Fn(&BoundIndex) -> bool,
     ) -> Result<ChangedRows, PlanError> {
-        let loops = self.table_loops(source)?;
-        let is_in_place = loops.gives_one_row() || (allows_many && !source.filter.is_some_and(holds_query));
-        let pass = if is_in_place { RowPass::InPlace } else { RowPass::Gathered };
+        let allows_many = allows_many && !source.filter.is_some_and(holds_query);
+        let loops = self.table_loops(source, LoopPurpose::Change { allows_many })?;
+        let is_in_place = loops.gives_one_row() || allows_many && !loops.goes_over_index(is_changed);
+        // SQLite finds out that the loops go over such an index once they are open for a change in its place.
+        let pass = if is_in_place { RowPass::InPlace } else { RowPass::Gathered { opens_to_write: allows_many } };
         Ok(ChangedRows { source: source.id, loops, pass })
     }
+}
+
+/// The columns of a source that a condition names, those that its queries name among them, for
+/// `BoundSource::named_columns`.
+fn columns_in(condition: &BoundExpression, source: SourceId) -> Vec<ColumnIndex> {
+    let named = condition.descent().expressions().filter_map(|(part, _)| match &part.kind {
+        BoundExpressionKind::Column(BoundColumn { row, field: RowField::Column(column) }) => {
+            (*row == RowReference::Source(source)).then_some(*column)
+        }
+        _ => None,
+    });
+    named.collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 fn holds_query(expression: &BoundExpression) -> bool {

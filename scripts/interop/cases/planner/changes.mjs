@@ -1,7 +1,6 @@
 import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
 
-// INSERT, UPDATE, and DELETE over one table, on both sides, with the rows of the table behind each change. NOT INDEXED
-// stands where sqlite3 would go over an index, since the choice of one is not planned yet.
+// INSERT, UPDATE, and DELETE over one table, on both sides, with the rows of the table behind each change.
 
 // A table with what fills it, the columns of an INSERT, sound rows, and rows that break one or two constraints each,
 // by the name of what they break. base holds the same rows, so that each statement finds the table as the one before.
@@ -192,10 +191,9 @@ const updates = {
   ],
 };
 
-// A bare name of the rowid could be looked up by its range.
 const filters = {
-  rowid: '+a > 1',
-  'without rowid': '+b = 1',
+  rowid: 'a > 1',
+  'without rowid': 'b = 1',
   'a key alone': "b <> 'y'",
   strict: 'b > 1',
   generated: 'e < 3',
@@ -207,9 +205,9 @@ const buildUpdates = (shape, name) =>
 
   return clauses.flatMap((clause) => updates[name].flatMap((assignment) => [
     ...restore(shape),
-    `UPDATE${clause} t NOT INDEXED SET ${assignment}`,
+    `UPDATE${clause} t SET ${assignment}`,
     ...restore(shape),
-    `UPDATE${clause} t NOT INDEXED SET ${assignment} WHERE ${filter}`,
+    `UPDATE${clause} t SET ${assignment} WHERE ${filter}`,
   ]));
 };
 
@@ -326,9 +324,9 @@ const topics = [
       "UPDATE keyed SET a = json('[') WHERE abs(b)",
       "UPDATE OR ABORT keyed SET b = json('[') WHERE abs(b)",
       "UPDATE OR REPLACE keyed SET b = json('[') WHERE abs(b)",
-      "UPDATE indexed NOT INDEXED SET b = json('[') WHERE abs(b)",
-      "UPDATE indexed NOT INDEXED SET c = json('[') WHERE abs(b)",
-      "UPDATE OR FAIL indexed NOT INDEXED SET b = json('[') WHERE abs(b)",
+      "UPDATE indexed SET b = json('[') WHERE abs(b)",
+      "UPDATE indexed SET c = json('[') WHERE abs(b)",
+      "UPDATE OR FAIL indexed SET b = json('[') WHERE abs(b)",
       "UPDATE filled SET b = json('[') WHERE abs(b)",
     ],
   },
@@ -368,8 +366,7 @@ const topics = [
     {
       const condition = filter.replaceAll('FAULT', 'abs(-9223372036854775807 - b)');
 
-      return ["UPDATE t NOT INDEXED SET d = d || 'x'", 'DELETE FROM t NOT INDEXED']
-        .map((change) => `${change} WHERE ${condition}`);
+      return ["UPDATE t SET d = d || 'x'", 'DELETE FROM t'].map((change) => `${change} WHERE ${condition}`);
     }),
   },
   {
@@ -383,9 +380,9 @@ const topics = [
     ],
     tables: ['t', 'other', 'keyed'],
     statements: [
-      'INSERT INTO t(b) SELECT b + 10 FROM t NOT INDEXED',
-      'INSERT INTO t SELECT a + 100, b + 100, c FROM t WHERE +a < 3',
-      'INSERT INTO t(c) SELECT c FROM t NOT INDEXED ORDER BY b DESC LIMIT 2',
+      'INSERT INTO t(b) SELECT b + 10 FROM t',
+      'INSERT INTO t SELECT a + 100, b + 100, c FROM t WHERE a < 3',
+      'INSERT INTO t(c) SELECT c FROM t ORDER BY b DESC LIMIT 2',
       'INSERT INTO t(b, c) SELECT q, r FROM other WHERE r > ?',
       'INSERT INTO t(b, c) SELECT q, r FROM other',
       'INSERT INTO t(a, b) SELECT p, q + 50 FROM other',
@@ -400,9 +397,9 @@ const topics = [
       'INSERT INTO other SELECT * FROM t',
       'INSERT INTO other(r, p) SELECT rowid, r FROM other LIMIT 3 OFFSET 1',
       'INSERT INTO other SELECT p, q, r FROM other ORDER BY q LIMIT 2',
-      'INSERT INTO keyed SELECT a, b FROM t NOT INDEXED',
+      'INSERT INTO keyed SELECT a, b FROM t',
       'INSERT INTO keyed SELECT -x, y FROM keyed',
-      'INSERT OR REPLACE INTO keyed SELECT 0 - x, y FROM keyed WHERE +x > 0',
+      'INSERT OR REPLACE INTO keyed SELECT 0 - x, y FROM keyed WHERE x > 0',
       "INSERT INTO keyed VALUES (1000, 'a'), (1001, abs(-1)), (1002, ?)",
       'INSERT INTO other(p) VALUES (random() * 0), (2)',
     ],
@@ -524,12 +521,12 @@ const topics = [
       'DELETE FROM t',
       'INSERT INTO t(a, b, c) SELECT * FROM base',
       'DELETE FROM t WHERE abs(-9223372036854775806 - c) > 0',
-      'DELETE FROM t NOT INDEXED WHERE b = 2',
+      'DELETE FROM t WHERE b = 2',
       'DELETE FROM t WHERE random() IS NOT NULL',
-      'DELETE FROM keyed NOT INDEXED WHERE z = 2',
-      'DELETE FROM keyed NOT INDEXED WHERE z IS NULL AND x = ?',
-      "DELETE FROM keyed NOT INDEXED WHERE z IS NULL AND x = 'C'",
-      'DELETE FROM keyed NOT INDEXED WHERE 1',
+      'DELETE FROM keyed WHERE z = 2',
+      'DELETE FROM keyed WHERE z IS NULL AND x = ?',
+      "DELETE FROM keyed WHERE z IS NULL AND x = 'C'",
+      'DELETE FROM keyed WHERE 1',
       'INSERT INTO keyed SELECT * FROM base2',
       'DELETE FROM keyed',
       'DELETE FROM missing',
@@ -577,7 +574,7 @@ const topics = [
       `INSERT INTO ${table}(b) VALUES (1)`,
       `INSERT INTO ${table}(b) VALUES (1), (2), (3)`,
       `INSERT INTO ${table}(b) SELECT x FROM source`,
-      `INSERT INTO ${table}(b) SELECT b FROM ${table} NOT INDEXED`,
+      `INSERT INTO ${table}(b) SELECT b FROM ${table}`,
     ]),
   },
   {
@@ -597,11 +594,11 @@ const topics = [
     columns: 'rowid, *',
     statements: [
       'DELETE FROM misplaced WHERE rowid = 300',
-      'DELETE FROM misplaced WHERE +rowid IN (3, 301, 1)',
-      'UPDATE misplaced SET c = 5 WHERE +rowid > 590',
+      'DELETE FROM misplaced WHERE rowid IN (3, 301, 1)',
+      'UPDATE misplaced SET c = 5 WHERE rowid > 590',
       'DELETE FROM misplaced WHERE rowid % 2',
       "UPDATE twice SET a = '-9223372036854775808.0'",
-      'INSERT OR REPLACE INTO twice(a, b) SELECT a, b FROM twice NOT INDEXED',
+      'INSERT OR REPLACE INTO twice(a, b) SELECT a, b FROM twice',
       'DELETE FROM told WHERE a = 3',
       'DELETE FROM told WHERE a < 0',
       'UPDATE told SET a = 7',
@@ -647,9 +644,9 @@ const topics = [
       'SAVEPOINT whole',
       'INSERT INTO t VALUES (4, 4)',
       'SAVEPOINT inner',
-      'DELETE FROM t NOT INDEXED WHERE b > 1',
+      'DELETE FROM t WHERE b > 1',
       'ROLLBACK TO inner',
-      'DELETE FROM t NOT INDEXED WHERE b > 3',
+      'DELETE FROM t WHERE b > 3',
       'RELEASE whole',
       'COMMIT',
       'SAVEPOINT whole',
@@ -674,12 +671,12 @@ const topics = [
       'UPDATE t SET a = a - 1',
       'UPDATE t SET a = a + 5000',
       'UPDATE t SET b = b + 1',
-      "UPDATE t SET c = c || ' and a longer text behind it' WHERE +b < 4",
-      'DELETE FROM t WHERE +b > 6',
-      'UPDATE keyed NOT INDEXED SET a = a + 1',
-      'UPDATE keyed NOT INDEXED SET c = a',
-      'UPDATE keyed NOT INDEXED SET b = b + 1 WHERE a % 3 = 0',
-      'DELETE FROM keyed NOT INDEXED WHERE a % 2',
+      "UPDATE t SET c = c || ' and a longer text behind it' WHERE b < 4",
+      'DELETE FROM t WHERE b > 6',
+      'UPDATE keyed SET a = a + 1',
+      'UPDATE keyed SET c = a',
+      'UPDATE keyed SET b = b + 1 WHERE a % 3 = 0',
+      'DELETE FROM keyed WHERE a % 2',
       'INSERT INTO t(b, c) SELECT b, c || a FROM t',
       'INSERT OR REPLACE INTO t SELECT a + 1, b, c FROM t',
       'DELETE FROM t',

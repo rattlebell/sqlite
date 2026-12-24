@@ -55,7 +55,6 @@ const findKeyDifference = async (session) =>
 const compareChanges = async (session, { random, schema, statementCount }) =>
 {
   const reads = [...schema.tables.map((table) => table.reads), 'SELECT * FROM log', 'SELECT * FROM sqlite_sequence'];
-  const isPlanLeftOut = schema.showsChanges || schema.pointsByRowid;
   const settings = ['PRAGMA foreign_keys = 1', 'PRAGMA recursive_triggers = 1'].filter(() => random.pickBelow(3) > 0);
   let takenCount = 0;
 
@@ -67,7 +66,7 @@ const compareChanges = async (session, { random, schema, statementCount }) =>
   for (let i = 0; i < statementCount; i += 1)
   {
     const statement = buildProgramStatement(random, schema);
-    const { isTaken, difference } = await compareStatement(session, statement, { isPlanLeftOut: isPlanLeftOut });
+    const { isTaken, difference } = await compareStatement(session, statement, { isPlanLeftOut: schema.showsChanges });
 
     if (difference !== null && isKeyTakenAgain(difference, schema))
     {

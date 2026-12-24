@@ -1,0 +1,187 @@
+#![dialect(Rust)]
+
+//! Whether the entries of an index hold all that a statement reads of a table, so that nobody goes to its rows.
+
+use rattlebell__sqlite_schema::{
+    BoundExpression, BoundExpressionKind, BoundTable, Column, ColumnIndex, IndexOrigin, RowReference, TreePart,
+};
+
+use crate::access::candidates::partial::fixed_columns;
+use crate::access::candidates::tree::SearchedTree;
+use crate::access::terms::Terms;
+use crate::access::{LoopPurpose, StoredSource};
+use crate::expression::definition::{columns_of, filter_parts, is_defined_as};
+
+/// How far the entries of an index stand in for the rows of its table.
+#[derive(Debug, Clone, Copy, core::cmp::PartialEq, core::cmp::Eq)]
+pub(crate) enum Coverage {
+    /// Something is read of the rows.
+    Rows,
+    /// The condition reads nothing of them, but where no query asks for a row of a table WITHOUT ROWID the loop still
+    /// goes to it.
+    Condition,
+    /// Everything stands in the entries. `WHERE_IDX_ONLY`.
+    Entries,
+    /// So it does if each expression of the index is read where the statement has it. `WHERE_EXPRIDX`.
+    Expressions,
+}
+
+/// Some of the columns of a table. All from the 64th on count as one, as SQLite has it. `colUsed` in `sqliteInt.h`.
+#[derive(Debug, Clone, Copy, core::cmp::PartialEq, core::cmp::Eq)]
+struct ColumnSet(u64);
+
+/// The bit that stands for every column from the 64th on.
+const LAST_BIT: u64 = 1 << 63;
+
+impl ColumnSet {
+    fn of(columns: impl IntoIterator<Item = ColumnIndex>) -> ColumnSet {
+        ColumnSet(columns.into_iter().fold(0, |set, column| set | 1 << column.position().min(63)))
+    }
+
+    fn without(self, other: ColumnSet) -> ColumnSet {
+        ColumnSet(self.0 & !other.0)
+    }
+}
+
+/// The columns that a statement reads of a source. Of a table where it reads a generated column it reads all.
+/// `sqlite3ExprColUsed` in `resolve.c`.
+fn read_columns(source: &StoredSource<'_>) -> ColumnSet {
+    let table = &source.table.table;
+    let is_generated = |column: &ColumnIndex| table.columns.get(column.position()).is_some_and(Column::is_generated);
+    if source.named_columns.iter().any(is_generated) {
+        ColumnSet::of((0..table.columns.len()).map(ColumnIndex::new))
+    } else {
+        ColumnSet::of(source.named_columns.iter().copied())
+    }
+}
+
+/// How far an index covers a source. `whereLoopAddBtree` in `where.c`.
+pub(crate) fn coverage_of(
+    tree: &SearchedTree<'_>,
+    source: &StoredSource<'_>,
+    terms: &Terms<'_>,
+    purpose: &LoopPurpose<'_>,
+) -> Coverage {
+    let table = source.table;
+    if holds_all_columns(tree, table) {
+        return Coverage::Entries;
+    }
+    let mut missing = missing_columns(tree, source);
+    if let Some(filter) = tree.filter {
+        // Those that the filter fixes are known without the row.
+        let fixed = fixed_columns(table, filter).into_iter().map(|fixed| fixed.column);
+        missing = missing.without(ColumnSet::of(fixed.filter(|column| column.position() < 63)));
+    }
+    let is_query = matches!(purpose, LoopPurpose::Query { .. });
+    if missing == ColumnSet(0) {
+        return if is_query || table.table.has_rowid() { Coverage::Entries } else { Coverage::Condition };
+    } else if !is_query {
+        return Coverage::Rows;
+    }
+    let holds_virtual = holds_virtual_column(tree, table);
+    let is_worth_a_look =
+        missing.0 == LAST_BIT || tree.holds_expressions() && !holds_virtual || tree.filter.is_some();
+    // The bits say all there is about an index without expressions whose columns each have a bit of their own.
+    let holds_late_column = tree
+        .columns
+        .iter()
+        .any(|column| column.column.is_some_and(|column| column.position() >= 63));
+    let can_differ = tree.holds_expressions() || holds_virtual || tree.filter.is_some() || holds_late_column;
+    if !is_worth_a_look || !can_differ {
+        return Coverage::Rows;
+    }
+    coverage_by_expressions(tree, source, terms, purpose)
+}
+
+/// Whether nothing that the statement names is missing in the entries, for the shortcut to a single row.
+/// `whereShortCut` in `where.c`.
+pub(crate) fn covers_named_columns(tree: &SearchedTree<'_>, source: &StoredSource<'_>) -> bool {
+    holds_all_columns(tree, source.table) || missing_columns(tree, source) == ColumnSet(0)
+}
+
+/// The columns that the statement reads and the entries lack. A virtual column is computed from others, so it counts as
+/// missing also where the index has it. `colNotIdxed` in `sqliteInt.h`.
+fn missing_columns(tree: &SearchedTree<'_>, source: &StoredSource<'_>) -> ColumnSet {
+    let table = &source.table.table;
+    // SQLite makes the index of a UNIQUE constraint before it learns of WITHOUT ROWID, and does not count the columns
+    // of the PRIMARY KEY that come into it then.
+    let is_made_early = tree.origin == Some(IndexOrigin::Unique) && !table.has_rowid();
+    let known_count = if is_made_early { tree.key_count } else { tree.columns.len() };
+    let held = tree.columns.iter().take(known_count).filter_map(|column| column.column);
+    let held = held.filter(|column| {
+        column.position() < 63 && table.columns.get(column.position()).is_some_and(Column::is_stored)
+    });
+    read_columns(source).without(ColumnSet::of(held))
+}
+
+/// Whether the entries hold every column, also by the count that SQLite makes for an index of CREATE INDEX.
+/// `isCovering` in `sqliteInt.h`.
+fn holds_all_columns(tree: &SearchedTree<'_>, table: &BoundTable) -> bool {
+    let alias = table.table.rowid_alias();
+    let holds = |column| tree.columns.iter().any(|held| held.column == Some(column));
+    let mut others = (0..table.table.columns.len()).map(ColumnIndex::new).filter(|column| alias != Some(*column));
+    match tree.origin {
+        None => false,
+        Some(IndexOrigin::PrimaryKey) => !table.table.has_rowid(),
+        Some(IndexOrigin::Unique) => false,
+        Some(IndexOrigin::Statement) => tree.columns.len() >= table.table.columns.len() && others.all(holds),
+    }
+}
+
+fn holds_virtual_column(tree: &SearchedTree<'_>, table: &BoundTable) -> bool {
+    let columns = tree.columns.iter().filter_map(|column| column.column);
+    let mut columns = columns.filter_map(|column| table.table.columns.get(column.position()));
+    columns.any(|column| !column.is_stored())
+}
+
+/// Looks at each expression of the query. `whereIsCoveringIndex` with its callback in `where.c`.
+fn coverage_by_expressions(
+    tree: &SearchedTree<'_>,
+    source: &StoredSource<'_>,
+    terms: &Terms<'_>,
+    purpose: &LoopPurpose<'_>,
+) -> Coverage {
+    let LoopPurpose::Query { results, order_by, limit, .. } = purpose else { return Coverage::Rows };
+    let mut open: Vec<TreePart<'_>> = results.iter().map(TreePart::Expression).collect();
+    open.extend(order_by.iter().map(|term| TreePart::Expression(term.value)));
+    let limit = limit.iter().flat_map(|limit| std::iter::once(&limit.count).chain(&limit.offset));
+    open.extend(limit.map(TreePart::Expression));
+    // What the filter of a partial index says needs no look at the row.
+    let filter_parts = tree.filter.map(filter_parts).unwrap_or_default();
+    let is_of_filter =
+        |term: &BoundExpression| filter_parts.iter().any(|part| is_defined_as(term, part, source.id));
+    let of_statement = terms.all.iter().filter(|term| term.parent.is_none());
+    let of_statement = of_statement.map(|term| term.whole.as_ref().unwrap_or(&term.expression));
+    open.extend(of_statement.filter(|term| !is_of_filter(term)).map(TreePart::Expression));
+    let mut coverage = Coverage::Entries;
+    while let Some(part) = open.pop() {
+        let expression = match part {
+            TreePart::Expression(expression) => expression,
+            TreePart::Query(query) => {
+                open.extend(query.parts());
+                continue;
+            }
+        };
+        if let BoundExpressionKind::Column(column) = &expression.kind {
+            if column.row == RowReference::Source(source.id) && !tree.holds(column.field) {
+                return Coverage::Rows;
+            }
+        } else if tree
+            .columns
+            .iter()
+            .filter_map(|column| column.definition)
+            .any(|definition| is_defined_as(expression, definition, source.id))
+        {
+            coverage = Coverage::Expressions;
+        } else {
+            open.extend(expression.parts());
+        }
+    }
+    coverage
+}
+
+/// Whether the entries hold each column that an expression reads. `sqlite3ExprCoveredByIndex` in `expr.c`.
+pub(crate) fn is_covered(expression: &BoundExpression, tree: &SearchedTree<'_>, source: &StoredSource<'_>) -> bool {
+    let mut columns = columns_of(expression).filter(|column| column.row == RowReference::Source(source.id));
+    columns.all(|column| tree.holds(column.field))
+}

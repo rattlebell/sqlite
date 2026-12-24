@@ -1,8 +1,7 @@
 import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
 
 // What the change of a row sets off, on both sides: triggers, and foreign keys with their actions. The rows of each
-// table are compared behind each change. A bare name of an indexed column could be looked up by its index, which is not
-// planned yet, so such a name has a + before it.
+// table are compared behind each change.
 
 const FAILING = 'abs(-9223372036854775808)';
 
@@ -59,9 +58,9 @@ const triggerTopics = [
       'INSERT INTO t(a, b) VALUES (1.5, 9)',
       'INSERT INTO t DEFAULT VALUES',
       'UPDATE t SET b = b + 1',
-      'UPDATE t SET a = a + 10 WHERE +a > 1',
+      'UPDATE t SET a = a + 10 WHERE a > 1',
       "UPDATE t SET c = c || 'x', b = a",
-      'DELETE FROM t WHERE +a = 1',
+      'DELETE FROM t WHERE a = 1',
       'DELETE FROM t WHERE a = 11',
       'DELETE FROM t',
       "INSERT INTO keyless VALUES ('1', 1), (2.0, x'42'), ('x', NULL)",
@@ -73,9 +72,9 @@ const triggerTopics = [
       'DELETE FROM keyless',
       "INSERT INTO keyed VALUES (1, 'x', 1), (2, 'X', '2'), ('1', 'y', 3)",
       "INSERT INTO keyed VALUES (1, 'X', 1)",
-      "UPDATE keyed SET a = a + 1, c = c * 2 WHERE +a > 1",
+      "UPDATE keyed SET a = a + 1, c = c * 2 WHERE a > 1",
       "UPDATE keyed SET c = a",
-      "DELETE FROM keyed WHERE +b = 'x'",
+      "DELETE FROM keyed WHERE b = 'x'",
       'DELETE FROM keyed',
     ],
   },
@@ -132,12 +131,12 @@ const triggerTopics = [
     ],
     tables: ['t', 'keyed'],
     statements: ['t', 'keyed'].flatMap((table) => [
-      `UPDATE ${table} SET b = b + 10 WHERE +a < 6`,
-      `DELETE FROM ${table} WHERE +a > 3`,
+      `UPDATE ${table} SET b = b + 10 WHERE a < 6`,
+      `DELETE FROM ${table} WHERE a > 3`,
       `INSERT INTO ${table}(a, b, c) VALUES (20, 1, 1000)`,
       `INSERT OR IGNORE INTO ${table}(a, b, c) VALUES (20, 1, 1000)`,
       `INSERT OR REPLACE INTO ${table}(a, b, c) VALUES (20, 1, 1000)`,
-      `DELETE FROM ${table} WHERE +a > 0`,
+      `DELETE FROM ${table} WHERE a > 0`,
     ]),
   },
   {
@@ -263,13 +262,13 @@ const triggerTopics = [
           ...(begin === '' ? [] : [begin, "INSERT INTO log(what) VALUES ('open')"]),
           `INSERT INTO t VALUES (10, 10, 1), (${11 + i}, 11, '${time} ${action}'), (20, 20, 3)`,
           ...(begin === '' ? [] : ['COMMIT']),
-          'DELETE FROM t WHERE +a > 1 AND a % 2 = 0',
+          'DELETE FROM t WHERE a > 1 AND a % 2 = 0',
           'DELETE FROM log',
         ]))),
       'INSERT INTO t VALUES (31, 31, 1), (32, 32, 1), (33, 33, 1)',
-      'UPDATE t SET b = 32 WHERE +a > 30',
-      'UPDATE t SET b = b + 18 WHERE +a > 30',
-      "UPDATE t SET c = 'after' WHERE +a > 30",
+      'UPDATE t SET b = 32 WHERE a > 30',
+      'UPDATE t SET b = b + 18 WHERE a > 30',
+      "UPDATE t SET c = 'after' WHERE a > 30",
       'DELETE FROM t',
       'INSERT INTO outer VALUES (70), (72)',
     ],
@@ -313,7 +312,7 @@ const triggerTopics = [
   {
     // EXPLAIN QUERY PLAN sets changes() back to 0 in sqlite3.
     name: 'the counters within triggers',
-    otherPlan: 'the counter that EXPLAIN sets back',
+    isPlanLeftOut: true,
     setup: [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b)', LOG,
       'CREATE TABLE u(a INTEGER PRIMARY KEY, b)',
@@ -321,7 +320,7 @@ const triggerTopics = [
       ...['BEFORE', 'AFTER'].flatMap((time) => ['INSERT', 'UPDATE', 'DELETE'].map((event) =>
         `CREATE TRIGGER ${time}_${event} ${time} ${event} ON t BEGIN
           INSERT INTO log(what, a, b, c) VALUES ('${time} ${event}', changes(), total_changes(), last_insert_rowid());
-          UPDATE u SET b = b + 1 WHERE +a > 50;
+          UPDATE u SET b = b + 1 WHERE a > 50;
           INSERT INTO log(what, a, b, c) VALUES ('changed', changes(), total_changes(), last_insert_rowid());
           SELECT changes();
           DELETE FROM u WHERE a = 1000;
@@ -335,7 +334,7 @@ const triggerTopics = [
       'INSERT INTO t VALUES (9, changes())',
       'INSERT INTO t(b) SELECT last_insert_rowid() FROM u',
       'UPDATE t SET b = changes()',
-      'DELETE FROM t WHERE +a > 6',
+      'DELETE FROM t WHERE a > 6',
       'INSERT OR IGNORE INTO t VALUES (6, 6)',
       'INSERT OR REPLACE INTO t VALUES (6, 6)',
       'SELECT changes(), total_changes(), last_insert_rowid()',
@@ -390,8 +389,8 @@ const writingSteps = [
   ['AFTER', (table) => `UPDATE ${table} SET c = 9`],
   ['AFTER', (table) => `UPDATE OR IGNORE ${table} SET c = 9`],
   ['AFTER', (table) => `INSERT INTO ${table} VALUES (9, 9, 9)`],
-  ['AFTER', (table) => `DELETE FROM ${table} WHERE +a = 3`],
-  ['AFTER', (table) => `DELETE FROM ${table} WHERE +a = 30`],
+  ['AFTER', (table) => `DELETE FROM ${table} WHERE a = 3`],
+  ['AFTER', (table) => `DELETE FROM ${table} WHERE a = 30`],
   ['AFTER', () => 'SELECT RAISE(IGNORE)'],
 ];
 
@@ -419,7 +418,7 @@ const conflictTopics = [
       'DELETE FROM v',
       'INSERT INTO v VALUES (1, 1), (2, 2)',
       ...[1, 2, 3, 4, 5].flatMap((which) => [
-        'DELETE FROM t WHERE +a > 3',
+        'DELETE FROM t WHERE a > 3',
         `INSERT${clause} INTO t VALUES (10, 0), (11, ${which}), (12, 0)`,
       ]),
       `UPDATE${clause} t SET b = b + 10 WHERE a = 1`,
@@ -479,7 +478,7 @@ const conflictTopics = [
       ...['t', 'keyed'].flatMap((table) => writingSteps.flatMap((_, i) => ['a', 'b'].flatMap((column) => [
         'BEGIN',
         `INSERT INTO ${table} VALUES (1, 1, -1), (2, 2, ${i}), (3, 3, -1)`,
-        `UPDATE OR REPLACE ${table} SET ${column} = 2 WHERE +a = 1`,
+        `UPDATE OR REPLACE ${table} SET ${column} = 2 WHERE a = 1`,
         'ROLLBACK',
       ]))),
     ]),
@@ -526,7 +525,7 @@ const keyTopics = [
       'UPDATE p SET b = 7 WHERE a = 2',
       'UPDATE p SET c = 7',
       'UPDATE p SET a = a, b = b',
-      'UPDATE p SET a = 3 - a WHERE +a < 3',
+      'UPDATE p SET a = 3 - a WHERE a < 3',
       ...clauses.flatMap((clause) => [
         `INSERT${clause} INTO by_rowid VALUES (2, 8), (9, 8), (2, 8)`,
         `INSERT${clause} INTO by_rowid VALUES (9, 8)`,
@@ -573,15 +572,15 @@ const keyTopics = [
       'INSERT INTO keyed VALUES (1, 1, 1, 1)',
       'INSERT INTO keyed VALUES (1, 2, 1, 2), (1, 3, 1, NULL), (1, 4, 1, 1)',
       'INSERT INTO keyed VALUES (1, 5, 5, 1)',
-      'UPDATE keyed SET a = 2, c = 2 WHERE b = 1 AND a + 0 = 1',
+      'UPDATE keyed SET a = 2, c = 2 WHERE b = 1 AND a = 1',
       'UPDATE keyed SET a = 2, c = 2',
-      'DELETE FROM keyed WHERE +b = 2',
-      'DELETE FROM keyed WHERE +b = 1',
+      'DELETE FROM keyed WHERE b = 2',
+      'DELETE FROM keyed WHERE b = 1',
       'DELETE FROM keyed',
       'INSERT INTO cascading VALUES (1, 1), (2, 1), (3, 2), (4, 3), (5, NULL)',
-      'UPDATE cascading SET a = a + 10 WHERE +a = 1',
-      'UPDATE cascading SET a = a + 10, b = 11 WHERE +a = 2',
-      'DELETE FROM cascading WHERE +a = 11',
+      'UPDATE cascading SET a = a + 10 WHERE a = 1',
+      'UPDATE cascading SET a = a + 10, b = 11 WHERE a = 2',
+      'DELETE FROM cascading WHERE a = 11',
       'DELETE FROM cascading',
     ],
   },
@@ -607,10 +606,10 @@ const keyTopics = [
         `INSERT INTO c${i}${column} VALUES (1, 1), (2, 2), (3, 2), (4, NULL)`,
         'UPDATE p SET a = a, b = b',
         `UPDATE p SET ${column} = 20 WHERE a = 2`,
-        `UPDATE p SET ${column} = NULL WHERE b + 0 = 3`,
+        `UPDATE p SET ${column} = NULL WHERE b = 3`,
         'DELETE FROM p WHERE a = 3',
-        'DELETE FROM p WHERE b + 0 = 2',
-        'DELETE FROM p WHERE b + 0 = 20',
+        'DELETE FROM p WHERE b = 2',
+        'DELETE FROM p WHERE b = 20',
         'INSERT OR REPLACE INTO p VALUES (1, 1)',
         'INSERT OR REPLACE INTO p VALUES (1, 5)',
         'DELETE FROM p WHERE a = 1',
@@ -664,7 +663,7 @@ const keyTopics = [
       'RELEASE outer',
       'BEGIN',
       'INSERT INTO late_too VALUES (1, 1), (2, 1), (3, 3)',
-      'DELETE FROM p WHERE b + 0 = 1',
+      'DELETE FROM p WHERE b = 1',
       'UPDATE p SET b = 3 WHERE a = 2',
       'COMMIT',
       'ROLLBACK',
@@ -751,13 +750,12 @@ const keyTopics = [
       'INSERT INTO l VALUES (2, 1, 5)',
       'UPDATE k SET a = a + 1, c = 0',
       'UPDATE k SET b = a, a = b WHERE c = 0',
-      'DELETE FROM k WHERE +a = 2',
+      'DELETE FROM k WHERE a = 2',
       'DELETE FROM k',
     ],
   },
   {
     name: 'a rowid that follows a text',
-    otherPlan: 'the search of a rowid by IN',
     setup: [
       'CREATE TABLE d(x INTEGER PRIMARY KEY, y, FOREIGN KEY (x) REFERENCES e(a) ON UPDATE CASCADE ON DELETE CASCADE)',
       'CREATE TABLE e(a TEXT PRIMARY KEY, b)',
@@ -777,7 +775,6 @@ const keyTopics = [
   {
     // For the type of the child a parent of '03' would be 3. Nothing checks these rows while the setup fills them.
     name: 'a rowid that points to a text',
-    otherPlan: 'the search of a rowid by IN',
     setup: ['TEXT', 'TEXT COLLATE NOCASE', ''].flatMap((type, i) => [
       `CREATE TABLE p${i}(a ${type} UNIQUE, b)`,
       `INSERT INTO p${i} VALUES ('03', 1), ('4', 2), (5, 3), (6.0, 4), (7, 5)`,
