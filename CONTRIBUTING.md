@@ -113,6 +113,10 @@ A program that reaches `downcast` on a `Box<dyn Any>` gets no verdict either, be
 method unproved. The log names it as `alloc::object::unproved`. `downcast_ref` and `downcast_mut` are proved, so borrow
 the value through one of them.
 
+Nor does it prove that another crate reads a public field of a struct that recurs, such as a node of a tree, and has a
+private field beside it. The log names "a field of another crate's struct that has private ones". So the fields of such
+a struct are all public, or all private behind methods.
+
 ## The title of a pull request
 
 The changelog of each package is written from the titles of the pull requests merged to `main` whose scope names the
