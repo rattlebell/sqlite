@@ -5,8 +5,9 @@ use std::sync::Arc;
 use rattlebell__sqlite_syntax::{CreateTable, ObjectKind, ObjectName, TableBody, Text, TextSource};
 use rattlebell__sqlite_vm::{Affinity, DatabaseId};
 
-use crate::bind::{column_definitions, Permission, SchemaRowAccess};
+use crate::bind::{column_definitions, SchemaRowAccess};
 use crate::binder::Binder;
+use crate::change::halt::Halt;
 use crate::change::system_tables::{create_system_table, FILLED_ROW, SEQUENCES};
 use crate::change::table_text::{define_written_table, write_table};
 use crate::define::{define_new_table, DefinitionContext};
@@ -29,30 +30,23 @@ pub(crate) fn plan_create_table<'a>(
     binder: &mut Binder<'a>,
     create: &'a CreateTable,
     schema_text: &'a Text,
-) -> Result<SchemaPlan, SchemaError> {
+) -> Result<SchemaPlan, Halt> {
     let start = NewRelation {
         kind: RelationKind::Table,
         name: &create.name,
         is_temporary: create.is_temporary,
         if_not_exists: create.if_not_exists,
     };
-    let Some(database) = start_relation(binder, start)? else {
-        return Ok(SchemaPlan::default());
-    };
+    let database = start_relation(binder, start)?;
     let TableBody::Select(select) = &create.body else {
         let statement = statement_text(binder);
         let (table, permission) = define_new_table(create, None, &new_definition(binder, database, &statement))?;
-        if permission == Permission::Ignored {
-            return Ok(SchemaPlan::default());
-        }
-        let row = end_relation(binder, database, RelationKind::Table, &table.name, schema_text)?;
-        let Some((mut plan, row)) = row else {
-            return Ok(SchemaPlan::default());
-        };
+        permission.required()?;
+        let (mut plan, row) = end_relation(binder, database, RelationKind::Table, &table.name, schema_text)?;
         let change = plan.change_of(binder.catalog, database);
         add_table(change, &table, row);
-        if table.is_autoincrement() && !add_sequences(binder, change, &table)? {
-            return Ok(SchemaPlan::default());
+        if table.is_autoincrement() {
+            add_sequences(binder, change, &table)?;
         }
         return Ok(plan);
     };
@@ -60,10 +54,7 @@ pub(crate) fn plan_create_table<'a>(
     let results = binder.prepare_results(select)?;
     let name = create.name.name.text();
     let text = write_table(name, &column_definitions(&results, Some(Affinity::Blob)));
-    let row = end_relation(binder, database, RelationKind::Table, name, &text)?;
-    let Some((mut plan, row)) = row else {
-        return Ok(SchemaPlan::default());
-    };
+    let (mut plan, row) = end_relation(binder, database, RelationKind::Table, name, &text)?;
     let table = Arc::new(define_written_table(binder, database, &text)?);
     let change = plan.change_of(binder.catalog, database);
     let tree = add_table(change, &table, row);
@@ -99,6 +90,22 @@ pub(crate) fn new_definition<'t>(
     }
 }
 
+/// The database that a new index or a new trigger over a table goes to: the one before its own name, or else the temporary
+/// one where the name of the table means one of that, and the main one for every other table. `table_schema` is what stands
+/// before the name of the table. `sqlite3CreateIndex` in `build.c` and `sqlite3BeginTrigger` in `trigger.c`.
+pub(super) fn home_of(
+    binder: &mut Binder<'_>,
+    name: &ObjectName,
+    table_schema: Option<&Text>,
+    table: &Text,
+) -> Result<DatabaseId, SchemaError> {
+    if let Some(schema) = &name.schema {
+        return Ok(binder.named_database(schema)?.0);
+    }
+    let first = binder.catalog.find_relation(table_schema, table).map(|(database, _)| database);
+    Ok(first.filter(|database| *database == DatabaseId::TEMPORARY).unwrap_or(DatabaseId::MAIN))
+}
+
 /// A table, a view, or a virtual table that a statement makes.
 #[derive(Clone, Copy)]
 pub(super) struct NewRelation<'a> {
@@ -109,12 +116,9 @@ pub(super) struct NewRelation<'a> {
     pub(super) if_not_exists: bool,
 }
 
-/// The database a new table or view goes to, once its name is free and the authorizer lets it come, or `None` where
-/// nothing is to be done. `sqlite3StartTable` in `build.c`.
-pub(super) fn start_relation(
-    binder: &mut Binder<'_>,
-    new: NewRelation<'_>,
-) -> Result<Option<DatabaseId>, SchemaError> {
+/// The database a new table or view goes to, once its name is free and the authorizer lets it come. `sqlite3StartTable` in
+/// `build.c`.
+pub(super) fn start_relation(binder: &mut Binder<'_>, new: NewRelation<'_>) -> Result<DatabaseId, Halt> {
     let catalog = binder.catalog;
     let written = &new.name.name;
     let name = written.text();
@@ -137,49 +141,43 @@ pub(super) fn start_relation(
     } else {
         binder.authorize(Action::Insert { table: &known_text(SCHEMA_TABLE) }, Some(database))?
     };
-    if insert == Permission::Ignored {
-        return Ok(None);
-    }
+    insert.required()?;
     // A virtual table is asked for once its module is known.
     if new.kind != RelationKind::Virtual {
         let access = Action::Create { object: new.kind.object(), name, table: None, is_temporary };
-        if binder.authorize(access, Some(database))? == Permission::Ignored {
-            return Ok(None);
-        }
+        binder.authorize(access, Some(database))?.required()?;
     }
 
     let schema = catalog.schema(database).map(|schema| schema.name());
     if let Some((_, relation)) = catalog.find_relation(schema, name) {
         if new.if_not_exists {
             binder.mark_read(database);
-            return Ok(None);
+            return Err(Halt::NothingToDo);
         }
         let object = relation.kind().object();
         let fault = DefinitionFault::AlreadyExists { object, name: written_name(binder.text.bytes, written) };
-        return Err(binder.error_at(fault, written.span()));
+        return Err(binder.error_at(fault, written.span()).into());
     }
     if catalog.find_index(schema, name).is_some() {
         return Err(DefinitionFault::NameOfIndex { name: name.clone() }.into());
     }
     binder.mark_write(database);
-    Ok(Some(database))
+    Ok(database)
 }
 
-/// The plan of a new table or view with its row, which has no root yet and is not in the plan, or `None` where the
-/// authorizer has it left out. `sqlite3EndTable` in `build.c`.
+/// The plan of a new table or view with its row, which has no root yet and is not in the plan. `sqlite3EndTable` in
+/// `build.c`.
 pub(super) fn end_relation(
     binder: &Binder<'_>,
     database: DatabaseId,
     kind: RelationKind,
     name: &Text,
     schema_text: &Text,
-) -> Result<Option<(SchemaPlan, AddedRow)>, SchemaError> {
-    if binder.authorize_schema_rows(database, &FILLED_ROW)? == Permission::Ignored {
-        return Ok(None);
-    }
+) -> Result<(SchemaPlan, AddedRow), Halt> {
+    binder.authorize_schema_rows(database, &FILLED_ROW)?.required()?;
     let mut plan = SchemaPlan::default();
     plan.change_of(binder.catalog, database).begin_schema(binder.catalog, &binder.environment.settings);
-    Ok(Some((plan, AddedRow::of(kind.object(), name, None, Some(schema_text)))))
+    Ok((plan, AddedRow::of(kind.object(), name, None, Some(schema_text))))
 }
 
 /// Adds a table with its indexes, each with its tree, and gives the tree of the table. That of a table WITHOUT ROWID is
@@ -198,19 +196,15 @@ fn add_table(change: &mut DatabaseChange, table: &Table, row: AddedRow) -> NewTr
     tree
 }
 
-/// Adds `sqlite_sequence` for the first table with AUTOINCREMENT, and answers whether the statement goes on. Only a
-/// schema that somebody wrote to can have something else of that name.
-fn add_sequences(
-    binder: &Binder<'_>,
-    change: &mut DatabaseChange,
-    table: &Table,
-) -> Result<bool, SchemaError> {
+/// Adds `sqlite_sequence` for the first table with AUTOINCREMENT. Only a schema that somebody wrote to can have something
+/// else of that name.
+fn add_sequences(binder: &Binder<'_>, change: &mut DatabaseChange, table: &Table) -> Result<(), Halt> {
     let name = known_text(SEQUENCES.name);
     let schema = binder.catalog.schema(change.database);
     let known = schema.and_then(|schema| schema.find_relation(&name)).map(|relation| relation.name());
     // SQLite keeps the one it finds with this very name, whatever it is.
     if known == Some(&name) {
-        return Ok(true);
+        return Ok(());
     }
     if known.is_some() || table.name.eq_ignore_case(&name) {
         return Err(DefinitionFault::AlreadyExists { object: RelationKind::Table.object(), name }.into());
@@ -218,5 +212,6 @@ fn add_sequences(
     if schema.is_some_and(|schema| schema.find_index(&name).is_some()) {
         return Err(DefinitionFault::NameOfIndex { name }.into());
     }
-    Ok(create_system_table(binder, change, SEQUENCES)?.is_some())
+    create_system_table(binder, change, SEQUENCES)?;
+    Ok(())
 }
