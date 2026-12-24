@@ -7,8 +7,8 @@ import { encodeBlob, encodeText, pickOperand, toHex, toSqlLiteral, toWordsSql } 
 import { pickDamagedWord } from './damage.mjs';
 import { pickDamagedText, pickJsonWord, pickPathWord } from './reading.mjs';
 
-// Each row of a table-valued function in its order, as the words of its columns, with the subtypes of those that an array
-// or an object can be in.
+// Each row of a table-valued function in its order, as the words of its columns, with the subtypes of those that an
+// array or an object can be in.
 
 const tableNames = ['json_each', 'json_tree', 'jsonb_each', 'jsonb_tree'];
 
