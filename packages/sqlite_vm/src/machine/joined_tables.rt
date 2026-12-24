@@ -3,9 +3,8 @@
 use std::mem;
 use std::sync::Arc;
 
-use crate::core::transaction::{hears_of_closing, hears_of_opening};
-use crate::virtual_table::handle::VirtualTable;
-use crate::virtual_table::Table;
+use crate::core::transaction::{hears_of_closing, hears_of_opening, SavepointOwner};
+use crate::virtual_table::handle::{Connection, VirtualTable};
 
 /// The virtual tables that take part in the transaction, with the savepoints each knows of, and the connections that go
 /// with it. It decides who hears of a point of the transaction, and calls a table itself only where that takes no
@@ -18,19 +17,17 @@ pub(crate) struct JoinedTables {
     joined: Vec<JoinedTable>,
     /// The connections made in the transaction, which go with the point they were made after.
     connections: Vec<NewConnection>,
-    /// For each open savepoint, the outermost first, how deep the statement is nested whose it is, or `None` for one of
-    /// SQL.
-    savepoints: Vec<Option<usize>>,
+    /// Whose each open savepoint is, the outermost first.
+    savepoints: Vec<SavepointOwner>,
     /// The calls of tables that run, each within the one before.
     calls: Vec<RunningCall>,
     is_syncing: bool,
 }
 
-/// A table of the transaction, by its handle and as it was connected when it joined.
-#[derive(Clone)]
-pub(crate) struct JoinedTable {
-    pub(crate) handle: Arc<VirtualTable>,
-    pub(crate) table: Arc<dyn Table + Send + Sync>,
+/// A table of the transaction.
+struct JoinedTable {
+    /// As it was connected when it joined.
+    connection: Connection,
     /// How many savepoints it knows of, as `hears_of_closing` takes it.
     known_savepoints: usize,
     /// Whether it was written since it heard last that a savepoint opens, so that it may hold something back.
@@ -57,52 +54,48 @@ impl JoinedTables {
     }
 
     pub(crate) fn has_joined(&self, handle: &Arc<VirtualTable>) -> bool {
-        self.joined.iter().any(|joined| Arc::ptr_eq(&joined.handle, handle))
+        self.joined.iter().any(|joined| joined.is_of(handle))
     }
 
     /// Takes in a table that has begun its part, and answers the savepoint it has to hear of: the youngest one that
     /// outlives every call of it that runs. `sqlite3VtabBegin`.
-    pub(crate) fn join(
-        &mut self,
-        handle: Arc<VirtualTable>,
-        table: Arc<dyn Table + Send + Sync>,
-    ) -> Option<usize> {
-        let caller = self.caller_of(&handle);
+    pub(crate) fn join(&mut self, connection: Connection) -> Option<usize> {
+        let caller = self.caller_of(&connection.handle);
         let youngest = self.savepoints.iter().rposition(|owner| hears_of_opening(caller, *owner));
         let known_savepoints = youngest.map_or(0, |savepoint| savepoint + 1);
         // One that hears of none may hold something back since it was created.
         let is_unsettled = youngest.is_none();
-        self.joined.push(JoinedTable { handle, table, known_savepoints, is_unsettled, is_synced: false });
+        self.joined.push(JoinedTable { connection, known_savepoints, is_unsettled, is_synced: false });
         youngest
     }
 
     /// Takes note that a table of the transaction was written.
     pub(crate) fn note_written(&mut self, handle: &Arc<VirtualTable>) {
-        if let Some(joined) = self.joined.iter_mut().find(|joined| Arc::ptr_eq(&joined.handle, handle)) {
+        if let Some(joined) = self.joined.iter_mut().find(|joined| joined.is_of(handle)) {
             joined.is_unsettled = true;
         }
     }
 
-    /// The next table that was written since it heard last that a savepoint opens, and that hears of one of a statement
-    /// nested in `owner` others. It counts as told. Only `handle` is looked for, or every table for `None`.
+    /// The next table that was written since it heard last that a savepoint opens, and that hears of one of `owner`. It
+    /// counts as told. Only `handle` is looked for, or every table for `None`.
     pub(crate) fn next_to_settle(
         &mut self,
         handle: Option<&Arc<VirtualTable>>,
-        owner: usize,
-    ) -> Option<JoinedTable> {
+        owner: SavepointOwner,
+    ) -> Option<Connection> {
         let place = self.joined.iter().position(|joined| {
             joined.is_unsettled
-                && handle.map_or(true, |handle| Arc::ptr_eq(&joined.handle, handle))
-                && hears_of_opening(self.caller_of(&joined.handle), Some(owner))
+                && handle.map_or(true, |handle| joined.is_of(handle))
+                && hears_of_opening(self.caller_of(&joined.connection.handle), owner)
         })?;
         self.joined[place].is_unsettled = false;
-        Some(self.joined[place].clone())
+        Some(self.joined[place].connection.clone())
     }
 
     /// Lets a table go that was dropped. It hears nothing any more, also where the drop is undone.
     /// `sqlite3VtabCallDestroy`.
     pub(crate) fn dismiss(&mut self, handle: &Arc<VirtualTable>) {
-        self.joined.retain(|joined| !Arc::ptr_eq(&joined.handle, handle));
+        self.joined.retain(|joined| !joined.is_of(handle));
         self.connections.retain(|connection| !Arc::ptr_eq(&connection.handle, handle));
     }
 
@@ -132,7 +125,7 @@ impl JoinedTables {
     }
 
     /// Numbers a savepoint that is about to be opened.
-    pub(crate) fn number_savepoint(&mut self, owner: Option<usize>) -> usize {
+    pub(crate) fn number_savepoint(&mut self, owner: SavepointOwner) -> usize {
         self.savepoints.push(owner);
         self.savepoints.len() - 1
     }
@@ -143,32 +136,28 @@ impl JoinedTables {
     }
 
     /// The next table that has to hear that a savepoint of `owner` opens, leaving out those `told` of it.
-    pub(crate) fn next_to_open(
-        &self,
-        owner: Option<usize>,
-        told: &[Arc<VirtualTable>],
-    ) -> Option<JoinedTable> {
+    pub(crate) fn next_to_open(&self, owner: SavepointOwner, told: &[Arc<VirtualTable>]) -> Option<Connection> {
         let is_next = |joined: &&JoinedTable| {
-            let is_told = told.iter().any(|told| Arc::ptr_eq(told, &joined.handle));
-            !is_told && hears_of_opening(self.caller_of(&joined.handle), owner)
+            let is_told = told.iter().any(|handle| joined.is_of(handle));
+            !is_told && hears_of_opening(self.caller_of(&joined.connection.handle), owner)
         };
-        self.joined.iter().find(is_next).cloned()
+        self.joined.iter().find(is_next).map(|joined| joined.connection.clone())
     }
 
     /// Takes note that a table has heard that `savepoint` opens.
     pub(crate) fn note_opened(&mut self, handle: &Arc<VirtualTable>, savepoint: usize) {
-        if let Some(joined) = self.joined.iter_mut().find(|joined| Arc::ptr_eq(&joined.handle, handle)) {
+        if let Some(joined) = self.joined.iter_mut().find(|joined| joined.is_of(handle)) {
             joined.known_savepoints = savepoint + 1;
             joined.is_unsettled = false;
         }
     }
 
     /// The next table that has to hear that `savepoint` is released, and counts it as told.
-    pub(crate) fn next_to_release(&mut self, savepoint: usize) -> Option<JoinedTable> {
+    pub(crate) fn next_to_release(&mut self, savepoint: usize) -> Option<Connection> {
         let is_next = |joined: &&mut JoinedTable| hears_of_closing(joined.known_savepoints, savepoint);
         let joined = self.joined.iter_mut().find(is_next)?;
         joined.known_savepoints = savepoint;
-        Some(joined.clone())
+        Some(joined.connection.clone())
     }
 
     /// Gives up the numbers of `savepoint` and the younger ones, once each table has heard of their release. What was
@@ -188,23 +177,22 @@ impl JoinedTables {
             if hears_of_closing(joined.known_savepoints, savepoint) {
                 joined.known_savepoints = savepoint + 1;
                 joined.is_unsettled = false;
-                if let Some(writer) = joined.table.writer() {
+                if let Some(writer) = joined.connection.table.writer() {
                     writer.roll_back_to(savepoint);
                 }
             }
         }
 
-        let (undone, kept) = mem::take(&mut self.connections)
+        let (undone_connections, kept_connections) = mem::take(&mut self.connections)
             .into_iter()
             .partition::<Vec<_>, _>(|connection| connection.savepoint_count > savepoint);
-        self.connections = kept;
-        for NewConnection { handle, .. } in undone {
+        self.connections = kept_connections;
+        for NewConnection { handle, .. } in undone_connections {
             handle.end();
-            let is_undone = |joined: &JoinedTable| Arc::ptr_eq(&joined.handle, &handle);
-            let (undone, kept) =
-                mem::take(&mut self.joined).into_iter().partition::<Vec<_>, _>(|joined| is_undone(joined));
-            self.joined = kept;
-            undone.iter().for_each(JoinedTable::roll_back);
+            let (undone_tables, kept_tables) =
+                mem::take(&mut self.joined).into_iter().partition::<Vec<_>, _>(|joined| joined.is_of(&handle));
+            self.joined = kept_tables;
+            undone_tables.iter().for_each(JoinedTable::roll_back);
         }
     }
 
@@ -215,10 +203,10 @@ impl JoinedTables {
     }
 
     /// The next table that has to write out what it holds, and counts it as told.
-    pub(crate) fn next_to_sync(&mut self) -> Option<JoinedTable> {
+    pub(crate) fn next_to_sync(&mut self) -> Option<Connection> {
         let joined = self.joined.iter_mut().find(|joined| !joined.is_synced)?;
         joined.is_synced = true;
-        Some(joined.clone())
+        Some(joined.connection.clone())
     }
 
     pub(crate) fn end_sync(&mut self) {
@@ -234,7 +222,7 @@ impl JoinedTables {
     pub(crate) fn commit(&mut self) {
         self.forget_transaction();
         for joined in mem::take(&mut self.joined) {
-            if let Some(writer) = joined.table.writer() {
+            if let Some(writer) = joined.connection.table.writer() {
                 writer.commit();
             }
         }
@@ -258,8 +246,12 @@ impl JoinedTables {
 }
 
 impl JoinedTable {
+    fn is_of(&self, handle: &Arc<VirtualTable>) -> bool {
+        Arc::ptr_eq(&self.connection.handle, handle)
+    }
+
     fn roll_back(&self) {
-        if let Some(writer) = self.table.writer() {
+        if let Some(writer) = self.connection.table.writer() {
             writer.rollback();
         }
     }

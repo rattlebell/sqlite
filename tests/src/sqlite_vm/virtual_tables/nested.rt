@@ -13,14 +13,16 @@ use rattlebell__sqlite_vm::{
 };
 
 use super::bench::{
-    connecting, insert, insert_and_fail, insert_plain, inserting_plain, over_table, scanning, Bench, Variants,
+    connecting, dropping, insert, insert_and_fail, insert_plain, inserting, inserting_plain, over_table, scanning,
+    Bench, Variants,
 };
 use super::notes::{run_nested, EVERY_NOTE};
 use super::shelf::Shelf;
+use crate::pages::page;
 use crate::sqlite_vm::support::{
-    build_program, build_transaction, connect, connect_with, create_tree_in, define_main, integer, load_one,
-    push_emit_value, push_fail, push_insert_row, push_scan, remaining_rows, scan_table, select_rowids, stored_rowids,
-    table_at, table_in, text, MAIN, NULL, READING, WRITING,
+    build_calling_program, build_program, build_transaction, connect, connect_with, create_tree_in, define_main,
+    integer, load_one, push_emit_value, push_fail, push_insert_row, push_scan, remaining_rows, scan_table,
+    select_rowids, stored_rowids, table_at, table_in, text, MAIN, NULL, READING, WRITING,
 };
 
 const BROKEN: VmError = VmError::Constraint(ConstraintKind::Check);
@@ -29,6 +31,8 @@ const TEMPORARY: DatabaseId = DatabaseId::TEMPORARY;
 pub fn run(variants: &mut Variants) {
     check_a_failure_the_module_goes_on_after(variants);
     check_a_failure_behind_a_row(variants);
+    check_violations_beside_a_late_savepoint(variants);
+    check_a_drop_within(variants);
     check_a_failure_at_an_early_end(variants);
     check_a_lost_transaction(variants);
     check_an_interrupt(variants);
@@ -42,6 +46,7 @@ pub fn run(variants: &mut Variants) {
     check_a_reader_that_writes_another_database(variants);
     check_who_hears_of_a_nested_savepoint(variants);
     check_counters(variants);
+    check_counters_behind_a_routine(variants);
 }
 
 fn inserting_and_failing(root: PageNumber, rowids: &[i64], clause: ConflictClause) -> Arc<Program> {
@@ -89,31 +94,120 @@ fn check_a_failure_the_module_goes_on_after(variants: &mut Variants) {
     }
 }
 
-/// With its first row a nested program gives up its savepoint, so it cannot be undone alone any more.
+/// With its first row a nested program gives up its savepoint, so it cannot be undone alone any more. The statement
+/// around it is undone, also where the clause of the failure keeps the changes of the nested one.
 fn check_a_failure_behind_a_row(variants: &mut Variants) {
+    for clause in [ConflictClause::Abort, ConflictClause::Fail] {
+        for is_by_hand in [false, true] {
+            let mut bench = Bench::new(variants);
+            let (table, plain) = (bench.create("a"), bench.create_plain());
+            if is_by_hand {
+                bench.begin();
+            }
+            bench.execute(insert(&table, &[1]));
+            bench.execute(insert_plain(plain, &[1]));
+            let failing = inserting_plain(plain, &[2], |routine| {
+                push_emit_value(routine, NULL);
+                push_fail(routine, clause, ConstraintKind::Check);
+            });
+            let other = select_rowids(READING, plain);
+            bench.journal.plan("a insert 2", move |host| {
+                let reader = host.prepare(Arc::clone(&other), Vec::new())?;
+                assert_eq!(run_nested(host, failing, Vec::new()).unwrap_err().error, BROKEN);
+                // Nothing runs any more, and what the module says of it does not count.
+                assert_eq!(host.step(reader).unwrap_err().error, BROKEN);
+                assert_eq!(host.prepare(other, Vec::new()).unwrap_err().error, BROKEN);
+                assert_eq!(host.finalize(reader), Ok(()));
+                Ok(())
+            });
+            assert_eq!(bench.failure_of(insert(&table, &[2])), (BROKEN, "CHECK constraint failed".to_string()));
+            assert_eq!(bench.machine.counters().changes, 0);
+            if is_by_hand {
+                bench.commit();
+            }
+            assert_eq!(bench.durable_notes("a"), Some(vec![1]), "{clause:?} {is_by_hand}");
+            assert_eq!(bench.plain_rowids(plain), [1], "{clause:?} {is_by_hand}");
+        }
+    }
+}
+
+/// A statement that gets its savepoint late gives back the violations of that moment as it is undone, not those of its
+/// begin. What another statement violated or repaired between its rows stays.
+fn check_violations_beside_a_late_savepoint(variants: &mut Variants) {
+    const VIOLATED: VmError = VmError::Constraint(ConstraintKind::ForeignKey);
+    // How many violations another statement counts before the reader begins and between its rows.
+    for (before, between, committed) in [(0, 1, Err(VIOLATED)), (1, -1, Ok(()))] {
+        let mut bench = Bench::new(variants);
+        let (table, plain) = (bench.create("a"), bench.create_plain());
+        let count = |amount| {
+            build_program(&[WRITING], |routine| {
+                routine.push(Instruction::CountViolation { timing: ViolationTiming::Deferred, amount });
+            })
+        };
+        let scan_behind_a_row = build_program(&[READING], |routine| {
+            push_emit_value(routine, NULL);
+            let table = routine.virtual_table(Arc::clone(&table));
+            let (cursor, nothing) = (routine.virtual_cursor(table), routine.registers(0));
+            push_scan(routine, cursor, EVERY_NOTE, nothing, |_| {});
+            push_fail(routine, ConflictClause::Abort, ConstraintKind::Check);
+        });
+        let nested = insert_plain(plain, &[1]);
+        bench.journal.plan("a open", move |host| run_nested(host, nested, Vec::new()).map(|_| ()));
+
+        bench.begin();
+        bench.execute(count(before));
+        let reader = bench.start(scan_behind_a_row);
+        bench.execute(count(between));
+        assert_eq!(bench.machine.step(reader), Err(BROKEN));
+        assert_eq!(bench.plain_rowids(plain), []);
+        assert_eq!(bench.transact(TransactionAction::Commit), committed, "{before} {between}");
+    }
+}
+
+fn dropping_tree(root: PageNumber) -> Arc<Program> {
+    build_program(&[WRITING], |routine| {
+        let into = routine.register();
+        routine.push(Instruction::DropTree { database: MAIN, root: Root::Page(root), into });
+    })
+}
+
+/// A drop moves the last tree of the file to the root it frees, which the statements around it would miss. While these
+/// destroy a virtual table, they go on with no tree.
+fn check_a_drop_within(variants: &mut Variants) {
     let mut bench = Bench::new(variants);
-    let (table, plain) = (bench.create("a"), bench.create_plain());
-    bench.begin();
-    bench.execute(insert(&table, &[1]));
-    bench.execute(insert_plain(plain, &[1]));
-    let failing = inserting_plain(plain, &[2], |routine| {
-        push_emit_value(routine, NULL);
-        push_fail(routine, ConflictClause::Abort, ConstraintKind::Check);
-    });
-    let other = select_rowids(READING, plain);
-    bench.journal.plan("a insert 2", move |host| {
-        let reader = host.prepare(Arc::clone(&other), Vec::new())?;
-        assert_eq!(run_nested(host, failing, Vec::new()).unwrap_err().error, BROKEN);
-        // Nothing runs any more, and what the module says of it does not count.
-        assert_eq!(host.step(reader).unwrap_err().error, BROKEN);
-        assert_eq!(host.prepare(other, Vec::new()).unwrap_err().error, BROKEN);
-        assert_eq!(host.finalize(reader), Ok(()));
+    bench.machine = connect_with(&bench.vfs, AutoVacuum::Full, MachineSettings::default());
+    let table = bench.create("a");
+    let (dropped, last) = (bench.create_plain(), bench.create_plain());
+    assert!(dropped < last);
+    bench.execute(insert_plain(last, &[1]));
+
+    let drop_nested = dropping_tree(dropped);
+    bench.journal.plan("a insert 1", move |host| {
+        assert_eq!(run_nested(host, drop_nested, Vec::new()).unwrap_err().error, VmError::Locked);
         Ok(())
     });
-    assert_eq!(bench.failure_of(insert(&table, &[2])), (BROKEN, "CHECK constraint failed".to_string()));
-    bench.commit();
-    assert_eq!(bench.durable_notes("a"), Some(vec![1]));
-    assert_eq!(bench.plain_rowids(plain), [1]);
+    bench.execute(inserting(&table, &[1], |routine, _| {
+        let cursor = table_at(routine, last, 1);
+        push_insert_row(routine, cursor, 2, &[NULL]);
+    }));
+    assert_eq!(bench.notes_in(&table), [1]);
+    assert_eq!(bench.plain_rowids(last), [1, 2]);
+    assert_eq!(bench.plain_rowids(dropped), []);
+
+    // A program of the table runs beside the destroy, so it is in the way too.
+    let reader = select_rowids(READING, last);
+    let drop_beside = dropping_tree(dropped);
+    bench.journal.plan("a destroy", move |host| {
+        let reader = host.prepare(reader, Vec::new())?;
+        assert_eq!(host.step(reader), Ok(Step::Row));
+        assert_eq!(run_nested(host, drop_beside, Vec::new()).unwrap_err().error, VmError::Locked);
+        host.finalize(reader)
+    });
+    bench.execute(dropping(&table));
+    assert_eq!(bench.durable_notes("a"), None);
+    // The two trees of the table left their pages to the last two.
+    assert_eq!(bench.plain_rowids(page(3)), [1, 2]);
+    assert_eq!(bench.plain_rowids(page(4)), []);
 }
 
 /// A nested program that ends early keeps its changes, and fails if they break a foreign key, whoever ends it.
@@ -273,11 +367,7 @@ fn check_whose_a_statement_is(variants: &mut Variants) {
     assert!(machine.row(nested).is_none() && machine.message(nested).is_none());
     assert_eq!(remaining_rows(machine, scan).unwrap().len(), 1);
     // With the scan its statement ended, so nothing reads the table any more.
-    let drop_plain = build_program(&[WRITING], |routine| {
-        let (root, into) = (Root::Page(plain), routine.register());
-        routine.push(Instruction::DropTree { database: MAIN, root, into });
-    });
-    bench.execute(drop_plain);
+    bench.execute(dropping_tree(plain));
 }
 
 fn check_parameters(variants: &mut Variants) {
@@ -540,4 +630,43 @@ fn check_counters(variants: &mut Variants) {
     }));
     assert_eq!(bench.machine.counters().last_insert_rowid, 12);
     assert_eq!(bench.notes_in(&table), []);
+}
+
+/// What a program counts that a scan of a routine left open belongs to the routine, so its caller sees its own counts.
+fn check_counters_behind_a_routine(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let plain = bench.create_plain();
+    let nested = inserting_plain(plain, &[10], |routine| push_emit_value(routine, NULL));
+    let shelf = Shelf::new(1, vec![vec![NULL.into()]]).on_filter(move |_, host| {
+        let statement = host.prepare(Arc::clone(&nested), Vec::new())?;
+        assert_eq!(host.step(statement), Ok(Step::Row));
+        Ok(())
+    });
+    let shelf = shelf.eponymous();
+    bench.execute(connecting(&shelf));
+    bench.execute(insert_plain(plain, &[1, 2, 3]));
+    let before = bench.machine.counters();
+    assert_eq!((before.changes, before.last_insert_rowid), (3, 3));
+
+    let program = build_calling_program(
+        |program| {
+            let scanning = program.routine("scanning", 0);
+            let mut routine = program.write_routine(scanning);
+            let table = routine.virtual_table(shelf);
+            let (cursor, nothing) = (routine.virtual_cursor(table), routine.registers(0));
+            push_scan(&mut routine, cursor, 0, nothing, |_| {});
+            routine.push(Instruction::Halt);
+            program.define(routine);
+            vec![scanning]
+        },
+        |routine, routines| {
+            let (arguments, if_ignored) = (routine.registers(0), routine.label());
+            routine.push(Instruction::Invoke { routine: routines[0], arguments, if_ignored, is_recursive: false });
+            routine.place(if_ignored);
+            push_emit_value(routine, NULL);
+        },
+    );
+    bench.start(program);
+    let counters = Counters { total_changes: before.total_changes + 1, ..before };
+    assert_eq!(bench.machine.counters(), counters);
 }

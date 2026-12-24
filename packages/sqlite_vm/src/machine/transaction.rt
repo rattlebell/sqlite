@@ -11,10 +11,10 @@ use std::sync::Arc;
 use rattlebell__sqlite_btree::BtreeError;
 use rattlebell__sqlite_pager::PagerError;
 
-use crate::core::failure::{ConflictClause, ConstraintKind};
+use crate::core::failure::ConstraintKind;
 use crate::core::transaction::{
-    shown_changes, stays_open_after_failed_commit, CommitDecision, FailedBeginFate, Refusal, StatementAccess,
-    TransactionFate,
+    shown_changes, stays_open_after_failed_commit, CommitDecision, FailedBeginFate, Refusal, SavepointOwner,
+    StatementAccess, TransactionFate,
 };
 use crate::error::{CallError, StatementFailure, VmError};
 use crate::machine::nested::CallingStatement;
@@ -25,7 +25,7 @@ use crate::program::instruction::TransactionAction;
 use crate::program::Program;
 use crate::step::StatementId;
 use crate::virtual_table::handle::{Connection, VirtualTable};
-use crate::virtual_table::{HostStatement, Table, TableWriter};
+use crate::virtual_table::{HostStatement, TableWriter};
 
 /// The failure a statement ended with, after what it asks for is done.
 pub(super) struct EndingFailure {
@@ -101,8 +101,8 @@ impl Machine {
         caller: CallingStatement<'_>,
         owner: StatementId,
     ) -> Result<(), StatementFailure> {
-        let depth = self.session.depth_of(owner);
-        self.open_savepoint(caller, Some(depth), |machine| machine.session.open_savepoint(owner))
+        let savepoint_owner = SavepointOwner::Statement { depth: self.statements.depth_of(owner) };
+        self.open_savepoint(caller, savepoint_owner, |machine| machine.session.open_savepoint(owner))
     }
 
     /// Tells the tables of a savepoint and then has `in_trees` open it. After a failure it is as if it never opened.
@@ -110,16 +110,14 @@ impl Machine {
     fn open_savepoint(
         &mut self,
         caller: CallingStatement<'_>,
-        owner: Option<usize>,
+        owner: SavepointOwner,
         in_trees: impl FnOnce(&mut Machine) -> Result<(), VmError>,
     ) -> Result<(), StatementFailure> {
         let savepoint = self.tables.number_savepoint(owner);
         let mut told = Vec::new();
         let mut answer = Ok(());
         while let Some(joined) = self.tables.next_to_open(owner, &told) {
-            answer = self.tell_table(caller, &joined.handle, &joined.table, |writer, host| {
-                writer.savepoint(savepoint, host)
-            });
+            answer = self.tell_table(caller, &joined, |writer, host| writer.savepoint(savepoint, host));
             if answer.is_err() {
                 break;
             }
@@ -143,9 +141,7 @@ impl Machine {
     ) -> Result<(), StatementFailure> {
         let mut answer = Ok(());
         while let Some(joined) = self.tables.next_to_release(savepoint) {
-            let released = self.tell_table(caller, &joined.handle, &joined.table, |writer, host| {
-                writer.release(savepoint, host)
-            });
+            let released = self.tell_table(caller, &joined, |writer, host| writer.release(savepoint, host));
             answer = answer.and(released);
         }
         self.tables.release_savepoints(savepoint);
@@ -164,25 +160,23 @@ impl Machine {
         if !self.session.is_only_reading(caller.statement) {
             return Ok(());
         }
-        let depth = self.session.depth_of(caller.statement);
-        let Some(mut joined) = self.tables.next_to_settle(handle, depth) else { return Ok(()) };
+        let owner = SavepointOwner::Statement { depth: self.statements.depth_of(caller.statement) };
+        let Some(mut joined) = self.tables.next_to_settle(handle, owner) else { return Ok(()) };
 
         // What is written now makes none of these a statement that writes.
         let mut statements = self.statements.hosts_of(caller.statement);
         statements.push(caller.statement);
         let were_transacting: Vec<bool> =
             statements.iter().map(|statement| self.session.set_transacting(*statement, true)).collect();
-        let savepoint = self.tables.number_savepoint(Some(depth));
+        let savepoint = self.tables.number_savepoint(owner);
         let answer = loop {
-            let told = self.tell_table(caller, &joined.handle, &joined.table, |writer, host| {
-                writer.savepoint(savepoint, host)
-            });
+            let told = self.tell_table(caller, &joined, |writer, host| writer.savepoint(savepoint, host));
             if told.is_err() {
                 self.tables.note_written(&joined.handle);
                 break told;
             }
             self.tables.note_opened(&joined.handle, savepoint);
-            match self.tables.next_to_settle(handle, depth) {
+            match self.tables.next_to_settle(handle, owner) {
                 Some(next) => joined = next,
                 None => break Ok(()),
             }
@@ -203,8 +197,7 @@ impl Machine {
     ) -> Result<(), StatementFailure> {
         for (used, connection) in program.tables.iter().zip(connections) {
             if used.access == TableAccess::Writes {
-                let connection = connection.as_ref().ok_or(VmError::SchemaChanged)?;
-                self.join_table(caller, &used.table, &connection.table)?;
+                self.join_table(caller, connection.as_ref().ok_or(VmError::SchemaChanged)?)?;
             }
         }
         Ok(())
@@ -216,22 +209,19 @@ impl Machine {
     pub(super) fn join_table(
         &mut self,
         caller: CallingStatement<'_>,
-        handle: &Arc<VirtualTable>,
-        table: &Arc<dyn Table + Send + Sync>,
+        connection: &Connection,
     ) -> Result<(), StatementFailure> {
         self.require_no_sync()?;
-        if self.tables.has_joined(handle) {
+        if self.tables.has_joined(&connection.handle) {
             return Ok(());
         }
-        self.tell_table(caller, handle, table, |writer, host| writer.begin(host))?;
-        if self.tables.has_joined(handle) {
+        self.tell_table(caller, connection, |writer, host| writer.begin(host))?;
+        if self.tables.has_joined(&connection.handle) {
             // A program that its `begin` ran wrote it too.
             return Ok(());
         }
-        match self.tables.join(Arc::clone(handle), Arc::clone(table)) {
-            Some(youngest) => {
-                self.tell_table(caller, handle, table, |writer, host| writer.savepoint(youngest, host))
-            }
+        match self.tables.join(connection.clone()) {
+            Some(youngest) => self.tell_table(caller, connection, |writer, host| writer.savepoint(youngest, host)),
             None => Ok(()),
         }
     }
@@ -246,10 +236,10 @@ impl Machine {
     pub(super) fn call_writer<Answer>(
         &mut self,
         caller: CallingStatement<'_>,
-        handle: &Arc<VirtualTable>,
-        table: &Arc<dyn Table + Send + Sync>,
+        connection: &Connection,
         job: impl FnOnce(&(dyn TableWriter + Send + Sync), &mut dyn HostStatement) -> Result<Answer, CallError>,
     ) -> Result<Result<Answer, CallError>, StatementFailure> {
+        let Connection { handle, table, .. } = connection;
         match table.writer() {
             Some(writer) => self.call_table(caller, Some(handle), |host| job(writer, host)),
             None => Ok(Err(CallError::failed(format!("table {} may not be modified", handle.name())))),
@@ -260,11 +250,10 @@ impl Machine {
     fn tell_table(
         &mut self,
         caller: CallingStatement<'_>,
-        handle: &Arc<VirtualTable>,
-        table: &Arc<dyn Table + Send + Sync>,
+        connection: &Connection,
         point: impl FnOnce(&(dyn TableWriter + Send + Sync), &mut dyn HostStatement) -> Result<(), CallError>,
     ) -> Result<(), StatementFailure> {
-        Ok(self.call_writer(caller, handle, table, point)??)
+        Ok(self.call_writer(caller, connection, point)??)
     }
 
     /// Gives up the savepoint of a statement before it hands out a row, so that those of two statements never cross.
@@ -323,7 +312,7 @@ impl Machine {
         if let TransactionFate::GoesOn { is_statement_undone } | TransactionFate::Commits { is_statement_undone } = fate
         {
             if let Err(close_failure) = self.close_statement_savepoint(caller, is_statement_undone) {
-                if failure.as_ref().map_or(true, |failure| matches!(failure.error, VmError::Constraint(_))) {
+                if failure.as_ref().map_or(true, |failure| matches!(failure.cause.error, VmError::Constraint(_))) {
                     failure = Some(close_failure);
                 }
                 fate = TransactionFate::RollsBack;
@@ -375,7 +364,7 @@ impl Machine {
         caller: CallingStatement<'_>,
         action: &TransactionAction,
     ) -> Result<(), StatementFailure> {
-        if self.session.depth_of(caller.statement) > 0 {
+        if self.statements.depth_of(caller.statement) > 0 {
             return Err(VmError::NestedTransaction.into());
         }
         self.session.set_transacting(caller.statement, true);
@@ -431,7 +420,7 @@ impl Machine {
             let message = "cannot open savepoint - SQL statements in progress";
             return Err(failure_with(VmError::WritersRunning, message));
         }
-        self.open_savepoint(caller, None, |machine| machine.session.open_named(name))
+        self.open_savepoint(caller, SavepointOwner::Sql, |machine| machine.session.open_named(name))
     }
 
     fn release_named_savepoint(
@@ -479,7 +468,7 @@ impl Machine {
         let is_autocommit = self.session.is_autocommit();
         let committed = self.commit(caller);
         if let Err(failure) = &committed {
-            let is_busy = matches!(failure.error, VmError::Btree(BtreeError::Pager(PagerError::Busy)));
+            let is_busy = matches!(failure.cause.error, VmError::Btree(BtreeError::Pager(PagerError::Busy)));
             if !stays_open_after_failed_commit(is_busy, is_autocommit) {
                 // The failure of the commit counts, not one of the rollback, which the next begin finishes.
                 let _ = self.roll_back(caller.statement);
@@ -494,7 +483,7 @@ impl Machine {
         self.tables.begin_sync();
         let mut synced = Ok(());
         while let Some(joined) = self.tables.next_to_sync() {
-            synced = self.tell_table(caller, &joined.handle, &joined.table, |writer, host| writer.sync(host));
+            synced = self.tell_table(caller, &joined, |writer, host| writer.sync(host));
             if synced.is_err() {
                 break;
             }
@@ -528,7 +517,7 @@ fn changes_something(program: &Program) -> bool {
 }
 
 fn failure_with(error: VmError, message: &str) -> StatementFailure {
-    StatementFailure { error, clause: ConflictClause::Abort, message: message.to_string() }
+    CallError { error, text: message.to_string() }.into()
 }
 
 fn failure_of_refusal(refusal: Refusal) -> StatementFailure {

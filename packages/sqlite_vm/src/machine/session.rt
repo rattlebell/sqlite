@@ -12,8 +12,9 @@ use crate::core::database::DatabaseId;
 use crate::core::failure::{ConflictClause, ConstraintKind, FailureKind};
 use crate::core::savepoint_names::SavepointNames;
 use crate::core::transaction::{
-    access_of, access_with_nested_writer, decide_commit, end_failed_begin, end_statement, may_write, CommitDecision,
-    CommitRequest, DeferredViolations, Ending, FailedBegin, FailedBeginFate, Outcome, StatementAccess,
+    access_of, access_with_nested_writer, begins_to_write_with_nested, decide_commit, end_failed_begin, end_statement,
+    may_write, CommitDecision, CommitRequest, DeferredViolations, Ending, FailedBegin, FailedBeginFate, Outcome,
+    StatementAccess,
 };
 use crate::error::{StatementFailure, VmError};
 use crate::function::Counters;
@@ -36,8 +37,6 @@ enum Health {
 struct RunningStatement {
     /// The outermost statement it is nested in, or itself.
     root: StatementId,
-    /// How many statements it is nested in.
-    depth: usize,
     /// Those of its program and of the statements nested in it.
     databases: Vec<DatabaseUse>,
     /// Its savepoint stands above those of SQL and of the statements around it, in every database that writes.
@@ -45,10 +44,13 @@ struct RunningStatement {
     /// Whether what nested statements write belongs to the transaction alone: while an instruction of it opens,
     /// releases, or commits, and while a virtual table writes out what it held back.
     is_transacting: bool,
+    /// Whether it is running a `VirtualDestroy`, whose table drops trees by statements nested in it. `nVDestroy` of
+    /// `sqlite3` counts these.
+    is_destroying: bool,
     /// Whether the transaction was rolled back under it, for its own failure or that of one nested in it.
     has_lost_transaction: bool,
     immediate_violations: i64,
-    /// Those of the transaction when it began, which come back when it is undone.
+    /// Those of the transaction as its savepoint opened, which come back when it is undone.
     violations_before: DeferredViolations,
 }
 
@@ -180,13 +182,13 @@ impl Session {
         }
         let mut running = RunningStatement {
             root: hosts.first().copied().unwrap_or(statement),
-            depth: hosts.len(),
             databases,
             access,
             is_transacting: false,
+            is_destroying: false,
             has_lost_transaction: false,
             immediate_violations: 0,
-            violations_before: self.violations,
+            violations_before: DeferredViolations::default(),
         };
         running.lose_savepoint();
         self.running.insert(statement, running);
@@ -216,7 +218,7 @@ impl Session {
         for statement in hosts {
             let Some(host) = self.running.get(statement) else { continue };
             let is_beside = |other: &RunningStatement| other.root != host.root;
-            let is_other_running = host.depth > 0 || self.running.values().any(is_beside);
+            let is_other_running = host.root != *statement || self.running.values().any(is_beside);
             let is_autocommit = self.is_autocommit;
             let access =
                 access_with_nested_writer(host.access, host.is_transacting, is_autocommit, is_other_running);
@@ -250,14 +252,18 @@ impl Session {
         }
     }
 
-    /// Whether a running statement would begin to write with one that is nested in it.
-    pub(crate) fn is_only_reading(&self, statement: StatementId) -> bool {
-        self.running.get(&statement).is_some_and(|running| !running.is_writing() && !running.is_transacting)
+    /// Takes note of whether a statement is running a `VirtualDestroy`, for `require_free_roots`.
+    pub(crate) fn set_destroying(&mut self, statement: StatementId, is_destroying: bool) {
+        if let Some(running) = self.running.get_mut(&statement) {
+            running.is_destroying = is_destroying;
+        }
     }
 
-    /// How many statements a running one is nested in.
-    pub(crate) fn depth_of(&self, statement: StatementId) -> usize {
-        self.running.get(&statement).map_or(0, |running| running.depth)
+    /// Whether a running statement would begin to write with one that is nested in it.
+    pub(crate) fn is_only_reading(&self, statement: StatementId) -> bool {
+        self.running
+            .get(&statement)
+            .is_some_and(|running| begins_to_write_with_nested(running.access, running.is_transacting))
     }
 
     /// Whether the transaction was rolled back since a statement that runs began.
@@ -291,8 +297,10 @@ impl Session {
     /// error.
     pub(crate) fn open_savepoint(&mut self, statement: StatementId) -> Result<(), VmError> {
         self.open_savepoints()?;
+        let violations = self.violations;
         if let Some(running) = self.running.get_mut(&statement) {
             running.access = StatementAccess::WritesUnderSavepoint;
+            running.violations_before = violations;
         }
         Ok(())
     }
@@ -332,7 +340,7 @@ impl Session {
             immediate_violations: running.immediate_violations,
             deferred_violations: self.violations,
             is_damaged: self.is_damaged(),
-            is_nested: running.depth > 0,
+            is_nested: running.root != statement,
         }))
     }
 
@@ -359,6 +367,15 @@ impl Session {
                 }
         });
         if is_in_the_way { Err(VmError::Locked) } else { Ok(()) }
+    }
+
+    /// `VmError::Locked` while a drop of a tree could move the root of one that another statement uses: while any runs
+    /// but those in a `VirtualDestroy`, also one that `statement` is nested in. `OP_Destroy`.
+    pub(crate) fn require_free_roots(&self, statement: StatementId) -> Result<(), VmError> {
+        let is_in_the_way = |(other, running): (&StatementId, &RunningStatement)| {
+            *other != statement && !running.is_destroying
+        };
+        if self.running.iter().any(is_in_the_way) { Err(VmError::Locked) } else { Ok(()) }
     }
 
     /// Counts violations of foreign keys, those of immediate ones with the deferred ones while `is_deferring`.

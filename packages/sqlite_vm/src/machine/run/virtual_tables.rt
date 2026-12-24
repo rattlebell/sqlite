@@ -12,16 +12,17 @@ use crate::core::conversion::{decoded, encoded, text_of};
 use crate::core::failure::ConflictResolution;
 use crate::error::{CallError, StatementFailure, VmError};
 use crate::machine::cursor::{CursorHome, KeyPosition, OpenCursor};
-use crate::machine::frame::{CursorState, OpenScan, ScanRow};
+use crate::machine::frame::{CursorState, OpenScan, Registers, ScanRow};
+use crate::machine::nested::CallingStatement;
 use crate::machine::run::Run;
 use crate::machine::scratch::EphemeralTrees;
-use crate::program::declaration::CursorSource;
+use crate::machine::statement::Execution;
+use crate::machine::Machine;
+use crate::program::declaration::{CursorSource, IndexSource};
 use crate::program::handle::{Label, Register, RegisterRange, VirtualCursor, VirtualTableId};
 use crate::program::instruction::{Direction, ListArgument, VirtualChange};
 use crate::virtual_table::handle::{Connection, Construction, VirtualTable};
-use crate::virtual_table::{
-    ColumnUse, FilterCall, HostStatement, IntegrityCheck, ListSource, TableChange, TableScan,
-};
+use crate::virtual_table::{ColumnUse, FilterCall, HostStatement, ListSource, TableChange, TableScan};
 
 /// The plan of a `VirtualFilter`, with the registers of its arguments.
 pub(super) struct ScanPlan<'a> {
@@ -31,7 +32,25 @@ pub(super) struct ScanPlan<'a> {
     pub(super) lists: &'a [ListArgument],
 }
 
+/// What a run lends for calls of virtual tables and of their functions.
+pub(super) struct LentRun<'r> {
+    pub(super) machine: &'r mut Machine,
+    pub(super) caller: CallingStatement<'r>,
+    /// Those of the routine that runs.
+    pub(super) registers: &'r Registers,
+    pub(super) ephemeral: &'r mut EphemeralTrees,
+}
+
 impl<'a> Run<'a> {
+    /// Lends the run for what calls virtual tables, which has no other way to them. A program of a table can change the
+    /// schema format of a database, so the run asks for it again.
+    pub(super) fn lend(&mut self) -> LentRun<'_> {
+        self.record_format = None;
+        let Execution { frame, ephemeral, memory, .. } = &mut *self.execution;
+        let caller = self.context.caller(memory);
+        LentRun { machine: &mut *self.machine, caller, registers: &frame.registers, ephemeral }
+    }
+
     /// The place of a virtual table among those of the program.
     fn place_of(&self, table: VirtualTableId) -> usize {
         self.routine().virtual_tables[table.0.index]
@@ -62,9 +81,8 @@ impl<'a> Run<'a> {
         let handle = self.handle_at(place);
         let identity = self.machine.identity.clone();
         let mut connected = None;
-        self.record_format = None;
-        let caller = self.context.caller(&self.execution.memory);
-        let answer = self.machine.call_table(caller, Some(handle), |host| {
+        let LentRun { machine, caller, .. } = self.lend();
+        let answer = machine.call_table(caller, Some(handle), |host| {
             connected = Some(handle.construct(construction, &identity, host)?);
             Ok(())
         });
@@ -103,8 +121,8 @@ impl<'a> Run<'a> {
         self.execution.close_stored_cursors(&mut self.machine.session);
         let connection = self.construct(place, Construction::Create)?;
         if connection.table.writer().is_some() {
-            let caller = self.context.caller(&self.execution.memory);
-            self.machine.join_table(caller, self.handle_at(place), &connection.table)?;
+            let LentRun { machine, caller, .. } = self.lend();
+            machine.join_table(caller, &connection)?;
         }
         Ok(())
     }
@@ -120,13 +138,14 @@ impl<'a> Run<'a> {
         self.close_scans_over(place)?;
 
         let mut is_destroyed = false;
-        self.record_format = None;
-        let caller = self.context.caller(&self.execution.memory);
-        let answer = self.machine.call_table(caller, Some(handle), |host| {
+        let LentRun { machine, caller, .. } = self.lend();
+        machine.session.set_destroying(caller.statement, true);
+        let answer = machine.call_table(caller, Some(handle), |host| {
             connection.table.destroy(host)?;
             is_destroyed = true;
             Ok(())
         });
+        machine.session.set_destroying(caller.statement, false);
         if is_destroyed {
             // Also where the statement fails all the same: the table is not to be called any more.
             self.machine.tables.dismiss(handle);
@@ -172,20 +191,15 @@ impl<'a> Run<'a> {
         let connection = self.connection_at(place)?;
         self.execution.close_stored_cursors(&mut self.machine.session);
 
-        let mut is_renamed = connection.table.renamer().is_none();
-        let mut answer = Ok(Ok(()));
-        if let Some(renamer) = connection.table.renamer() {
-            let encoding = self.context.program.encoding;
-            let name = text_of(self.execution.frame.registers.value(name), encoding).unwrap_or_default();
-            let name = decoded(&name, encoding);
-            self.record_format = None;
-            let caller = self.context.caller(&self.execution.memory);
-            answer = self.machine.call_table(caller, Some(handle), |host| {
-                renamer.rename(&name, host)?;
-                is_renamed = true;
-                Ok(())
-            });
-        }
+        let encoding = self.context.program.encoding;
+        let mut is_renamed = false;
+        let LentRun { machine, caller, registers, .. } = self.lend();
+        let name = decoded(&text_of(registers.value(name), encoding).unwrap_or_default(), encoding);
+        let answer = machine.call_table(caller, Some(handle), |host| {
+            connection.table.rename(&name, host)?;
+            is_renamed = true;
+            Ok(())
+        });
         if is_renamed {
             handle.end();
         }
@@ -200,14 +214,9 @@ impl<'a> Run<'a> {
         into: Register,
     ) -> Result<(), StatementFailure> {
         let place = self.place_of(table);
-        let handle = self.handle_at(place);
-        let connection = self.connection_at(place)?;
-        let check = IntegrityCheck { database: handle.database(), table: handle.name(), is_quick };
-        self.record_format = None;
-        let caller = self.context.caller(&self.execution.memory);
-        let faults = self.machine.call_table(caller, Some(handle), |host| {
-            connection.table.check_integrity(&check, host)
-        })??;
+        let Connection { handle, table, .. } = self.connection_at(place)?;
+        let LentRun { machine, caller, .. } = self.lend();
+        let faults = machine.call_table(caller, Some(&handle), |host| table.check_integrity(is_quick, host))??;
         let encoding = self.context.program.encoding;
         Ok(self.put(into, faults.map_or(Value::Null, |faults| Value::Text(encoded(faults, encoding))))?)
     }
@@ -221,10 +230,8 @@ impl<'a> Run<'a> {
         resolution: ConflictResolution,
         is_last_rowid: bool,
     ) -> Result<(), StatementFailure> {
-        let place = self.place_of(table);
-        let handle = self.handle_at(place);
-        let connection = self.connection_at(place)?;
-        let registers = &self.execution.frame.registers;
+        let connection = self.connection_at(self.place_of(table))?;
+        let LentRun { machine, caller, registers, .. } = self.lend();
         let change = match change {
             VirtualChange::Insert { rowid, columns } => {
                 TableChange::Insert { rowid: &registers.get(*rowid).value, columns: registers.range(*columns) }
@@ -238,32 +245,28 @@ impl<'a> Run<'a> {
             VirtualChange::Delete { key } => TableChange::Delete { key: &registers.get(*key).value },
         };
 
-        self.record_format = None;
-        let caller = self.context.caller(&self.execution.memory);
         // It joined before the first instruction, but an instruction since then can have ended that transaction.
-        self.machine.join_table(caller, handle, &connection.table)?;
-        let answer = self.machine.call_writer(caller, handle, &connection.table, |writer, host| {
-            writer.update(&change, resolution, host)
-        });
+        machine.join_table(caller, &connection)?;
+        let answer = machine.call_writer(caller, &connection, |writer, host| writer.update(&change, resolution, host));
         // Also after a failure, which need not undo what the table holds.
-        self.machine.tables.note_written(handle);
+        machine.tables.note_written(&connection.handle);
         match answer? {
             Ok(rowid) => {
                 if let Some(rowid) = rowid.filter(|_| is_last_rowid) {
-                    self.machine.session.counters.last_insert_rowid = rowid;
+                    machine.session.counters.last_insert_rowid = rowid;
                 }
                 self.count_changes(true, 1);
                 Ok(())
             }
-            Err(CallError { error: error @ VmError::Constraint(_), text })
+            Err(cause @ CallError { error: VmError::Constraint(_), .. })
                 if connection.declaration.has_constraint_support() =>
             {
                 match resolution.clause_of_broken_constraint() {
-                    Some(clause) => Err(StatementFailure { error, clause, message: text }),
+                    Some(clause) => Err(StatementFailure { cause, clause }),
                     None => Ok(()),
                 }
             }
-            Err(failure) => Err(failure.into()),
+            Err(cause) => Err(cause.into()),
         }
     }
 
@@ -279,23 +282,22 @@ impl<'a> Run<'a> {
         let mut opened = self.take_scan(cursor)?;
         opened.row = ScanRow::None;
 
-        let mut arguments = self.execution.frame.registers.range(plan.arguments).to_vec();
-        for list in plan.lists {
-            arguments[list.argument] = Value::Null.into();
-        }
-        let encoding = self.context.program.encoding;
-        let keys = &self.routine().ephemeral_indexes;
+        let routine = self.routine();
         let lists = plan.lists.iter().map(|ListArgument { argument, values }| ListTree {
             argument: *argument,
             root: self.execution.frame.ephemeral_indexes[values.0.index],
-            order: KeyOrder::new(keys[values.0.index].clone(), encoding),
+            order: self.key_order(routine, &IndexSource::Ephemeral(*values)),
         });
-        let mut lists = ListWalk { lists: lists.collect(), ephemeral: &mut self.execution.ephemeral, cursor: None };
+        let lists = lists.collect::<Vec<_>>();
 
-        self.record_format = None;
-        let caller = self.context.caller(&self.execution.memory);
+        let LentRun { machine, caller, registers, ephemeral } = self.lend();
+        let mut arguments = registers.range(plan.arguments).to_vec();
+        for list in plan.lists {
+            arguments[list.argument] = Value::Null.into();
+        }
+        let mut lists = ListWalk { lists, ephemeral, cursor: None };
         let OpenScan { scan, nested, .. } = &mut opened;
-        let answer = self.machine.call_scan(caller, handle, nested, |host| {
+        let answer = machine.call_scan(caller, handle, nested, |host| {
             let ScanPlan { number, text, .. } = plan;
             scan.filter(&mut FilterCall { number, text, arguments: &arguments, lists: &mut lists }, host)
         });
@@ -312,17 +314,13 @@ impl<'a> Run<'a> {
         if let CursorState::Virtual(scan) = mem::replace(state, CursorState::Closed { is_on_null_row: false }) {
             return Ok(scan);
         }
-        let place = self.place_under(cursor);
-        let connection = self.connection_at(place)?;
+        let Connection { handle, table, .. } = self.connection_at(self.place_under(cursor))?;
         let mut nested = Vec::new();
-        let caller = self.context.caller(&self.execution.memory);
-        let opened = self.machine.call_scan(caller, self.handle_at(place), &mut nested, |host| {
-            connection.table.open(host)
-        });
-        match opened {
+        let LentRun { machine, caller, .. } = self.lend();
+        match machine.call_scan(caller, &handle, &mut nested, |host| table.open(host)) {
             Ok(scan) => Ok(OpenScan { scan, row: ScanRow::None, nested }),
             Err(failure) => {
-                self.machine.finalize_nested(nested);
+                machine.finalize_nested(nested);
                 Err(failure)
             }
         }
@@ -348,9 +346,8 @@ impl<'a> Run<'a> {
             unreachable!("the state was that of a scan above");
         };
 
-        self.record_format = None;
-        let caller = self.context.caller(&self.execution.memory);
-        let answer = self.machine.call_scan(caller, handle, nested, |host| job(scan.as_mut(), host));
+        let LentRun { machine, caller, .. } = self.lend();
+        let answer = machine.call_scan(caller, handle, nested, |host| job(scan.as_mut(), host));
         self.execution.frame.cursors[cursor.0.index] = taken;
         answer.map(Some)
     }
@@ -380,7 +377,7 @@ impl<'a> Run<'a> {
 
     /// `OP_Rowid` on a virtual table.
     pub(super) fn read_scan_rowid(&mut self, cursor: VirtualCursor, into: Register) -> Result<(), StatementFailure> {
-        let rowid = self.call_scan_on_row(cursor, |scan, _| scan.rowid())?;
+        let rowid = self.call_scan_on_row(cursor, |scan, host| scan.rowid(host))?;
         self.registers().set(into, rowid.map_or(Value::Null, Value::Integer));
         Ok(())
     }

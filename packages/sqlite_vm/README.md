@@ -131,15 +131,17 @@ Virtual tables, with the traits of the [C interface](https://sqlite.org/vtab.htm
   hidden ones among them. `creation` says whether `CREATE VIRTUAL TABLE` can make one, and so whether the module has an
   eponymous table: `Never` and `Connects` have one, `Creates` with its `TableCreator` has none. A table-valued function
   is an eponymous table whose arguments are the hidden columns.
-- `Table` answers the plan for a question, opens a `TableScan` for each cursor, and gives its `TableWriter`, its
-  `TableRenamer`, and its own form of a function, as `match` of FTS5 is one, where it has them.
+- `Table` answers the plan for a question, opens a `TableScan` for each cursor, and gives its `TableWriter` and its own
+  form of a function, a `TableFunction`, as `match` of FTS5 is one, where it has them. `rename`, `destroy`, and
+  `check_integrity` do nothing unless a table that keeps something in the database says what.
 - `TableWriter::update` is one change of a row under a `ConflictResolution`. The other methods are the points of the
   transaction and its savepoints, for a table that keeps rows in memory.
 - `VirtualTable::new(module, database, name, arguments)` is the handle of one table, and `VirtualTable::eponymous` that
   of an eponymous one. The planner asks it for the `declaration`, for `find_function`, and for `best_index`, which holds
   the answer of the module against the `IndexQuestion` and gives a `CheckedPlan`. The machine never asks for a plan.
 - `RoutineBuilder::virtual_table` takes the handle into a program, `virtual_cursor` gives a cursor over it, and
-  `table_call` declares a call of its function. The instructions are those that begin with `Virtual`.
+  `table_call` declares a call of its function, with the name that EXPLAIN shows. The instructions are those that begin
+  with `Virtual`.
 
 Sorting: `Sorter::new(vfs, order: KeyOrder, SorterSettings)`, then `insert` for each record, `sort`, and `next` with
 `record`. It is stable. Past `SorterSettings::memory_limit` it writes sorted runs to one temporary file.
@@ -149,8 +151,8 @@ Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `Number
 have the loose `PartialEq` alone. `ValueOrder`, `IndexSource`, `AccumulatorFunction`, `Program`, `ProgramBuilder`,
 `RoutineBuilder`, `StatementMemory`, `FunctionContext`, `FunctionCall`, `Sorter`, `Machine`, and `Row` hold a collation,
 a function, an open file, or values lent by the machine, so they have no comparison. Nor have `Creation`,
-`ConstructorCall`, `ConnectedTable`, `VirtualTable`, `IntegrityCheck`, `TableChange`, `FilterCall`, `ValueList`, and
-`TableOverload`, which hold a part of a module or what the machine lends to one.
+`ConnectedTable`, `VirtualTable`, `TableChange`, `FilterCall`, `ValueList`, and `TableOverload`, which hold a part of a
+module or what the machine lends to one.
 
 ## What a program can rest on
 
@@ -206,7 +208,7 @@ is no other way to the trees, and no second machine on them.
   can hold a cursor over a rollback.
 - **A nested program that fails** undoes its own changes alone, and the module may go on. The statement ends all the
   same, whatever the module answers, after a failure that ends the transaction, after an interrupt, and where the
-  nested program had given out a row before it failed.
+  nested program had given out a row before it failed. It is undone then, also after a nested `ConflictClause::Fail`.
 - **A statement that only reads** becomes one that writes as soon as a nested program writes, so its failure undoes what
   that wrote. While it stands on a row, it is then in the way of a `COMMIT` and of a new savepoint of SQL, which are
   `VmError::WritersRunning`. SQLite lets that commit through.
@@ -219,6 +221,10 @@ is no other way to the trees, and no second machine on them.
   until this statement fails, or the transaction or a savepoint around it is undone: the cookie goes back then, and its
   next value would name another schema. So forget the schemas read since.
 - **No transaction.** `Instruction::Transaction` in a nested program is `VmError::NestedTransaction`.
+- **No drop of a tree but in `destroy`.** A drop can move another tree to the root it frees, and a statement around it
+  would go on with the old one. So `Instruction::DropTree` in a nested program is `VmError::Locked` unless every
+  statement around it is running a `VirtualDestroy`. Any other statement that runs is in its way too, also one the
+  module left on a row.
 - **Hold no lock across a call of the port.** A table is shared, and a program it runs can come back to it.
 - **Savepoints.** A table that is written in the transaction hears of each, but for those of the programs that a call of
   it runs, which are over before the call. In the middle of a call it can hear of one: that of a statement around the
