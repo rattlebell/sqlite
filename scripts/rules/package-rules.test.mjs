@@ -177,7 +177,7 @@ describe('findRuleBreaches of a source file', () =>
     { name: 'sqlite_format in core', path: corePath, text: 'use rattlebell__sqlite_format::Header;' },
     { name: 'super and crate outside core', path: modulePath, text: 'use super::a;\nuse crate::b;' },
     { name: 'the core of std beside a sibling', path: modulePath, text: 'use rattlebell__a::{B, Score};\nuse core::cmp;' },
-    { name: 'the core of a package in the tests', path: 'tests/src/a.rt', text: 'use rattlebell__a::core::b;' },
+    { name: 'the core of a package in the tests', path: 'tests/a/src/lib.rt', text: 'use rattlebell__a::core::b;' },
     { name: 'the trees where the schema is read', path: schemaReadingPath, text: 'use rattlebell__sqlite_btree::A;' },
     { name: 'the root of the planner', path: plannerRootPath, text: 'mod write;\npub use write::A;' },
     {

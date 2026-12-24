@@ -53,7 +53,7 @@ const buildRandomQuestions = (random, encoding) =>
   });
 };
 
-// The statements of a_statement_can_keep_a_text_twice in tests/src/sqlite_json/changing.rt that sqlite3 answers alike.
+// The statements of a_statement_can_keep_a_text_twice in tests/sqlite_json/src/changing.rt that sqlite3 answers alike.
 const buildKnownQuestions = (_, encoding) =>
 {
   const encode = (text) => encodeText(text, encoding);

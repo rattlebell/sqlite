@@ -38,13 +38,16 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    was given, stands in a field of its own, as in `CallError` of `sqlite_vm`, and `Display` and `Debug` leave it out. The
    README of its package says so, and whoever takes such an error treats it as it treats the source of that text, which
    can hold personal data.
-4. **Tests live in `tests/src/<name>.rt`**, outside the package folder, since a pack takes every allowed file below
-   it. The module names no dialect: a submodule of `tests/src/main.rt` is in the Rust dialect with it, unless it
-   names another, as `lawful.rt` does. Its `pub fn run()` checks known answers from the file format or the grammar of
-   SQLite, and calls `holds_laws` of `tests/src/lawful.rt` with each public type the package defines that derives every
-   lawful trait and that no other checked type of the package holds, so the build refuses a type that is only loose: a
-   lawful derive takes no field that is. A type that derives fewer of them under rule 2, or has only one value, takes
-   the helper of each trait it derives instead; `holds_equality_laws` is that of `Eq` and `Hash` in one.
+4. **Tests live in the crate `tests/<name>/`**, outside the package folder, since a pack takes every allowed file below
+   it, and in a crate for each package, since the verified build proves a crate as a whole and one crate with the tests
+   of all needs more memory than a runner of CI has. Its `src/lib.rt` alone names the Rust dialect: a submodule is in
+   the dialect with it, unless it names another, as `lawful.rt` in `tests/support/` does. That crate,
+   `sqlite_test_support`, holds what the tests of several packages share. A `pub fn run()` checks known answers from the
+   file format or the grammar of SQLite, and calls `holds_laws` of `lawful.rt` with each public type the package defines
+   that derives every lawful trait and that no other checked type of the package holds, so the build refuses a type that
+   is only loose: a lawful derive takes no field that is. A type that derives fewer of them under rule 2, or has only
+   one value, takes the helper of each trait it derives instead; `holds_equality_laws` is that of `Eq` and `Hash` in
+   one.
 5. **No `proof` key in a manifest.** The key declares what a package proves, and no function states a contract yet.
 
    One package has a proof file all the same: `packages/sqlite_vfs/proofs/Lib.antt` holds one line, which names the
@@ -69,7 +72,7 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    from `crate::` alone. Only `write` names what a program of `sqlite_vm` is made of: the other modules name nothing of
    that package but the values that `plannerVmNames` lists there.
 
-   The test program is a crate of its own, so a package whose decisions it tests writes `#[doc(hidden)]` and
+   The tests of a package are a crate of their own, so a package whose decisions they test writes `#[doc(hidden)]` and
    `pub mod core;` in its root. That module is no part of the API: the README of the package does not list it, and a
    version may change it at will. So no other package names it, nor gives a sibling another name, below which a search
    would miss it; `scripts/check.sh` holds that too.
@@ -84,8 +87,8 @@ its code decides a question the documents leave open: read the file and the func
 the port would otherwise wonder. The TH3 tests of SQLite are proprietary; nothing here comes from them.
 
 `scripts/check-against-sqlite.sh` holds the packages against the `sqlite3` of that version, and CI runs it beside the
-verified build. A test in `tests/src/` works alone, so what only the other program can show is a case there: a group of
-cases is a file in `scripts/interop/cases/`, which exports them under a name that ends in `Cases`, and which
+verified build. A test in `tests/<name>/` works alone, so what only the other program can show is a case there: a group
+of cases is a file in `scripts/interop/cases/`, which exports them under a name that ends in `Cases`, and which
 `scripts/interop/main.mjs` finds there. The cases reach a package through the commands of `tests/src/interop.rt`, where
 each package has a set of its own and no command decides anything.
 
@@ -152,9 +155,11 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
   `0.1.0`. Its one line, `- add the package rattlebell__<name> (#<number>)`, names the pull request that adds the
   package, so it is written by hand once the number is known: `scripts/write-changelog.mjs` reads merged pull requests
   alone.
-- In `tests/rattlebell.json`, the dependency `"rattlebell__<name>": { "path": "../packages/<name>" }`, then
-  `bell install` in `tests/` to renew the lock.
-- In `tests/src/main.rt`, the line `mod <name>;` and, in `main`, the call `<name>::run();` on a line of its own, and
-  the module `tests/src/<name>.rt`.
+- `tests/<name>/`, the crate of its tests, with `src/lib.rt` and with `rattlebell.json` as its siblings write it: name
+  `<name>_tests`, `"private": true`, the root `src/lib.rt`, and the dependency
+  `"rattlebell__<name>": { "path": "../../packages/<name>" }`.
+- In `tests/rattlebell.json`, the dependency `"<name>_tests": { "path": "./<name>" }`, then `bell install` in `tests/`
+  to renew the lock.
+- In `tests/src/main.rt`, in `main`, the call `<name>_tests::run();` on a line of its own.
 - In the README, the row of the package in the table of "The parts of the port", with its state and with the packages
   its manifest depends on, which `scripts/check.sh` compares.

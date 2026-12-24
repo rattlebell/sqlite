@@ -1,0 +1,707 @@
+//! The bytes of a page: headers, cells, free blocks, overflow pages, the freelist, and the pointer map.
+
+use rattlebell__sqlite_format::{
+    get_u32, number_or_zero, put_u16, put_u32, Cell, CellPayload, FormatError, FreeBlock, FreelistTrunk, NewCell,
+    OverflowPage, PageGeometry, PageHeader, PageKind, PageNumber, PageRole, PointerMapEntry, TreeKind,
+};
+
+use sqlite_test_support::lawful;
+use sqlite_test_support::pages::{bytes_of, for_each_damage, geometry, page};
+
+/// The bytes of a page that are not 0, as pieces of hex, each with the offset it stands at. `sqlite3` 3.55.0 wrote
+/// every page below.
+type Pieces = &'static [(usize, &'static str)];
+
+// Pages of a database made by `PRAGMA page_size=512; PRAGMA auto_vacuum=full; CREATE TABLE t(a);
+// CREATE TABLE u(k PRIMARY KEY) WITHOUT ROWID; INSERT INTO t SELECT zeroblob(150) FROM generate_series(1, 4);
+// INSERT INTO t VALUES(-1),(zeroblob(1200)); INSERT INTO u SELECT zeroblob(600 + value) FROM generate_series(1, 8);`.
+
+const FIRST_PAGE: Pieces = &[
+    (0, "53514c69746520666f726d617420330002000101004020200000000600000013"),
+    (43, "0200000004000000000000000400000001"),
+    (95, "06002e9d980d0000000201a40001df01a4"),
+    (420, "390206170f0f01637461626c65757504435245415445205441424c452075286b205052494d415259204b455929205749"),
+    (468, "54484f555420524f5749441f0106170f0f012f7461626c65747403435245415445205441424c452074286129"),
+];
+/// Page 2.
+const POINTER_MAP: Pieces = &[
+    (0, "010000000001000000000500000003050000000303000000060400000007030000000e030000000e030000000e0300000004"),
+    (50, "030000000f05000000040500000004030000000f030000000f030000000f0400000012"),
+];
+/// Page 3, the root of `t`.
+const TABLE_INTERIOR: Pieces = &[
+    (0, "050000000101fb000000000601fb"),
+    (44, "811903038238"),
+    (200, "811902038238"),
+    (356, "811901038238"),
+    (510, "0503"),
+];
+/// Page 4, the root of `u`.
+const INDEX_INTERIOR: Pieces = &[
+    (0, "02000000010193000000000f01930062"),
+    (98, "845f038944"),
+    (202, "0c845e038942"),
+    (306, "0b845d038940"),
+    (406, "0e845f038944"),
+    (511, "0c"),
+];
+/// Page 6.
+const TABLE_LEAF: Pieces = &[
+    (0, "0d00000003009d000164015f009d"),
+    (157, "89330603926c"),
+    (350, "0703050201ff811904038238"),
+];
+/// Page 7.
+const OVERFLOW: Pieces = &[(3, "08")];
+/// Page 14.
+const INDEX_LEAF: Pieces = &[
+    (0, "0a0000000300cb00019a013300cb0062"),
+    (98, "845f038944"),
+    (202, "0c845e038942"),
+    (306, "0b845d038940"),
+    (409, "0a845c03893e"),
+    (511, "09"),
+];
+
+// Pages of a database made by `PRAGMA page_size=512; CREATE TABLE t(a); CREATE TABLE u(a);
+// INSERT INTO u VALUES(1),(zeroblob(20)),(2),(zeroblob(30)),(3),(4); DELETE FROM u WHERE rowid IN (2,4,5);
+// INSERT INTO t VALUES(zeroblob(2500)); DELETE FROM t;`.
+
+/// Page 3, a leaf with two free blocks.
+const FREE_BLOCKS: Pieces = &[
+    (0, "0d01b8000301b30001fc01df01b301b301b301b3"),
+    (435, "030602010401e400270301e40022"),
+    (479, "030302010200000018"),
+    (508, "02010209"),
+];
+/// Page 4.
+const TRUNK: Pieces = &[(7, "03000000050000000600000007")];
+
+/// Page 2 of a database made by `PRAGMA page_size=512; PRAGMA auto_vacuum=incremental; CREATE TABLE t(a);
+/// INSERT INTO t VALUES(zeroblob(1200)); DELETE FROM t;`.
+const POINTER_MAP_OF_FREE_PAGES: Pieces = &[(0, "0100000000020000000002")];
+
+// Pages 2, 4, and 5 of a database made by `.filectrl reserve_bytes 32`, then `PRAGMA page_size=512;
+// CREATE TABLE t(a); INSERT INTO t VALUES(zeroblob(442)),(zeroblob(443));`.
+
+const TIGHT_INTERIOR: Pieces = &[(0, "050000000101db000000000501db"), (32, "833d010387"), (478, "0401")];
+const TIGHT_FULL_LEAF: Pieces = &[(0, "0d000000010020000020"), (32, "833d010387")];
+const TIGHT_SPILLED_LEAF: Pieces = &[(0, "0d0000000101b60001b6"), (438, "833e02038702"), (479, "03")];
+
+// Pages 1 and 2 of a database made by `PRAGMA page_size=65536; CREATE TABLE t(a);`.
+
+const LARGE_FIRST_PAGE: Pieces = &[
+    (0, "53514c69746520666f726d617420330000010101004020200000000100000002"),
+    (43, "0100000004"),
+    (59, "01"),
+    (95, "01002e9d980d00000001ffdf00ffdf"),
+    (65503, "1f0106170f0f012f7461626c65747402435245415445205441424c452074286129"),
+];
+const LARGE_EMPTY_LEAF: Pieces = &[(0, "0d")];
+
+const TABLE_LEAF_ROLE: PageRole = PageRole { tree: TreeKind::Table, right_child: None };
+const INDEX_LEAF_ROLE: PageRole = PageRole { tree: TreeKind::Index, right_child: None };
+
+/// What a sweep sets each byte of a sound page to.
+const HOSTILE_BYTES: [u8; 6] = [0x00, 0x01, 0x05, 0x7f, 0x80, 0xff];
+
+pub fn run() {
+    check_headers();
+    check_cells();
+    check_rebuilt_pages();
+    check_free_blocks();
+    check_damaged_headers();
+    check_damaged_cells();
+    check_built_cells();
+    check_changed_cells();
+    check_overflow_pages();
+    check_freelist();
+    check_pointer_map_entries();
+    check_pointer_map_places();
+    check_hostile_bytes();
+    check_laws();
+}
+
+fn check_headers() {
+    let small = geometry(512, 0);
+    let first = PageHeader::parse(&image(512, FIRST_PAGE), page(1), &small).unwrap();
+    assert_eq!((first.role, first.kind()), (TABLE_LEAF_ROLE, PageKind::TableLeaf));
+    assert_eq!((first.cell_count, first.content_start), (2, 420));
+    assert_eq!((first.pointers_start(), first.pointers_end()), (108, 112));
+    assert_eq!((first.first_free_block, first.fragmented_bytes), (None, 0));
+
+    let interior = PageHeader::parse(&image(512, TABLE_INTERIOR), page(3), &small).unwrap();
+    assert_eq!(interior.role, PageRole { tree: TreeKind::Table, right_child: Some(page(6)) });
+    assert_eq!((interior.kind(), interior.cell_count), (PageKind::TableInterior, 1));
+    assert_eq!((interior.content_start, interior.pointers_start()), (507, 12));
+
+    let interior = PageHeader::parse(&image(512, INDEX_INTERIOR), page(4), &small).unwrap();
+    assert_eq!(interior.role, PageRole { tree: TreeKind::Index, right_child: Some(page(15)) });
+    assert_eq!(interior.kind(), PageKind::IndexInterior);
+    let leaf = PageHeader::parse(&image(512, INDEX_LEAF), page(14), &small).unwrap();
+    assert_eq!((leaf.role, leaf.kind()), (INDEX_LEAF_ROLE, PageKind::IndexLeaf));
+    assert_eq!((leaf.cell_count, leaf.pointers_end()), (3, 14));
+
+    // The start of the content is 65536 here, which the file holds as 0.
+    let large = geometry(65536, 0);
+    let empty = PageHeader::empty(TABLE_LEAF_ROLE, page(2), &large);
+    assert_eq!(empty.content_start, 65536);
+    assert_eq!(PageHeader::parse(&image(65536, LARGE_EMPTY_LEAF), page(2), &large), Ok(empty.clone()));
+    let mut written = vec![0u8; 65536];
+    empty.write_to(&mut written);
+    assert_eq!(written, image(65536, LARGE_EMPTY_LEAF));
+}
+
+fn check_cells() {
+    let divider = Cell { left_child: Some(page(5)), rowid: Some(3), payload: None, length: 5 };
+    assert_eq!(cells_of(TABLE_INTERIOR, 3, &geometry(512, 0)), [divider]);
+    let key = key_cell(Some(page(14)), payload(607, 409, 99, 12), 109);
+    assert_eq!(cells_of(INDEX_INTERIOR, 4, &geometry(512, 0)), [key]);
+
+    assert_eq!(cells_of(TABLE_LEAF, 6, &geometry(512, 0)), [
+        row_cell(4, payload(153, 359, 153, 0), 156),
+        row_cell(5, payload(3, 353, 3, 0), 5),
+        row_cell(6, payload(1203, 160, 187, 7), 194),
+    ]);
+    assert_eq!(cells_of(INDEX_LEAF, 14, &geometry(512, 0)), [
+        key_cell(None, payload(604, 412, 96, 9), 102),
+        key_cell(None, payload(605, 309, 97, 10), 103),
+        key_cell(None, payload(606, 205, 98, 11), 104),
+    ]);
+
+    // The longest row that fits with 480 usable bytes, and one byte more.
+    let full = row_cell(1, payload(445, 35, 445, 0), 448);
+    assert_eq!(cells_of(TIGHT_FULL_LEAF, 4, &geometry(512, 32)), [full]);
+    let spilled = row_cell(2, payload(446, 441, 35, 3), 42);
+    assert_eq!(cells_of(TIGHT_SPILLED_LEAF, 5, &geometry(512, 32)), [spilled]);
+}
+
+/// Pages of trees with the number and the geometry of each.
+fn tree_pages() -> [(Pieces, u32, PageGeometry); 10] {
+    let small = geometry(512, 0);
+    let tight = geometry(512, 32);
+    [
+        (FIRST_PAGE, 1, small),
+        (TABLE_INTERIOR, 3, small),
+        (INDEX_INTERIOR, 4, small),
+        (TABLE_LEAF, 6, small),
+        (INDEX_LEAF, 14, small),
+        (FREE_BLOCKS, 3, small),
+        (TIGHT_INTERIOR, 2, tight),
+        (TIGHT_FULL_LEAF, 4, tight),
+        (TIGHT_SPILLED_LEAF, 5, tight),
+        (LARGE_FIRST_PAGE, 1, geometry(65536, 0)),
+    ]
+}
+
+/// Takes each page apart and writes it anew, which gives the bytes `sqlite3` wrote.
+fn check_rebuilt_pages() {
+    for (pieces, number, geometry) in tree_pages() {
+        let original = image(geometry.page_size(), pieces);
+        let header = PageHeader::parse(&original, page(number), &geometry).unwrap();
+        // Of the head, the pointers, and the content nothing stays but what the free blocks hold behind their heads.
+        let mut written = original.clone();
+        let header_offset = if number == 1 { 100 } else { 0 };
+        written[header_offset..header.pointers_end()].fill(0xee);
+
+        header.write_to(&mut written);
+        for i in 0..header.cell_count {
+            let offset = header.cell_offset(&original, i).unwrap();
+            let cell = Cell::parse(&original, offset, header.kind(), &geometry).unwrap();
+            written[offset..offset + cell.length].fill(0xee);
+            header.put_cell_offset(&mut written, i, offset);
+            let bytes = rebuild(&original, &cell, &geometry);
+            assert_eq!(bytes.len(), cell.length);
+            written[offset..offset + cell.length].copy_from_slice(&bytes);
+
+            // A cell reads alike where it stands alone.
+            let alone = Cell::parse(&bytes, 0, header.kind(), &geometry).unwrap();
+            assert_eq!((alone.left_child, alone.rowid), (cell.left_child, cell.rowid));
+            assert_eq!(alone.length, cell.length);
+            assert_eq!(alone.payload.is_some(), cell.payload.is_some());
+            if let (Some(alone), Some(payload)) = (alone.payload, cell.payload) {
+                assert_eq!(bytes[alone.local_range()], original[payload.local_range()]);
+                assert_eq!(alone.first_overflow, payload.first_overflow);
+            }
+        }
+        let blocks: Vec<FreeBlock> = header.free_blocks(&original).map(Result::unwrap).collect();
+        for i in 0..blocks.len() {
+            written[blocks[i].offset..blocks[i].offset + 4].fill(0xee);
+            blocks[i].write_to(&mut written, blocks.get(i + 1).map(|next| next.offset));
+        }
+        assert_eq!(written, original);
+    }
+}
+
+fn check_free_blocks() {
+    let small = geometry(512, 0);
+    let sound = image(512, FREE_BLOCKS);
+    let header = PageHeader::parse(&sound, page(3), &small).unwrap();
+    let first = FreeBlock { offset: 440, size: 39 };
+    let second = FreeBlock { offset: 484, size: 24 };
+    assert_eq!(header.free_blocks(&sound).collect::<Vec<_>>(), [Ok(first), Ok(second)]);
+    let full = PageHeader::parse(&image(512, TABLE_LEAF), page(6), &small).unwrap();
+    assert_eq!(full.free_blocks(&sound).count(), 0);
+
+    // The place and the value that damage the list, and what it reads as.
+    let fault = |offset: usize| Err(FormatError::FreeBlock { offset });
+    let faults = [
+        (1, 434, vec![fault(434)]),
+        (1, 509, vec![fault(509)]),
+        (440, 440, vec![Ok(first), fault(440)]),
+        (440, 482, vec![Ok(first), fault(482)]),
+        (440, 509, vec![Ok(first), fault(509)]),
+        (442, 3, vec![fault(440)]),
+        (442, 73, vec![fault(440)]),
+        (442, 41, vec![Ok(FreeBlock { offset: 440, size: 41 }), fault(484)]),
+        (484, 440, vec![Ok(first), Ok(second), fault(440)]),
+        (486, 29, vec![Ok(first), fault(484)]),
+    ];
+    for (place, value, expected) in faults {
+        let mut damaged = sound.clone();
+        put_u16(&mut damaged, place, value);
+        let header = PageHeader::parse(&damaged, page(3), &small).unwrap();
+        assert_eq!(header.free_blocks(&damaged).collect::<Vec<_>>(), expected);
+    }
+}
+
+fn check_damaged_headers() {
+    let small = geometry(512, 0);
+    let sound = image(512, FREE_BLOCKS);
+    let parse_with = |place: usize, value: u16| {
+        let mut damaged = sound.clone();
+        put_u16(&mut damaged, place, value);
+        PageHeader::parse(&damaged, page(3), &small)
+    };
+    assert_eq!(parse_with(0, 0x0c00), Err(FormatError::PageFlags { flags: 0x0c }));
+    assert_eq!(parse_with(3, 85), Err(FormatError::CellCount { count: 85 }));
+    // 84 cells are the most a page of 512 bytes may state, and their pointers end at 176.
+    assert_eq!(parse_with(3, 84).unwrap().pointers_end(), 176);
+    assert_eq!(parse_with(5, 13), Err(FormatError::ContentStart { offset: 13 }));
+    assert_eq!(parse_with(5, 14).unwrap().content_start, 14);
+    assert_eq!(parse_with(5, 513), Err(FormatError::ContentStart { offset: 513 }));
+    assert_eq!(parse_with(5, 0), Err(FormatError::ContentStart { offset: 65536 }));
+    assert_eq!(parse_with(7, 78 << 8), Err(FormatError::FragmentedBytes { count: 78 }));
+    assert_eq!(parse_with(7, 77 << 8).unwrap().fragmented_bytes, 77);
+    assert_eq!(PageHeader::parse(&sound[..511], page(3), &small), Err(FormatError::PageLength { length: 511 }));
+    // The content may not reach into the reserved bytes.
+    let tight = geometry(512, 32);
+    let mut damaged = image(512, TIGHT_INTERIOR);
+    put_u16(&mut damaged, 5, 481);
+    assert_eq!(PageHeader::parse(&damaged, page(2), &tight), Err(FormatError::ContentStart { offset: 481 }));
+
+    let mut damaged = image(512, TABLE_INTERIOR);
+    put_u32(&mut damaged, 8, 0);
+    assert_eq!(PageHeader::parse(&damaged, page(3), &small), Err(FormatError::MissingPage));
+    let unlinked = PageHeader::parse_unlinked(&damaged, page(3), &small).unwrap();
+    assert_eq!(unlinked.role, PageRole { tree: TreeKind::Table, right_child: Some(0) });
+    assert_eq!((unlinked.cell_count, unlinked.cell_offset(&damaged, 0)), (1, Ok(507)));
+
+    let header = PageHeader::parse(&sound, page(3), &small).unwrap();
+    assert_eq!(header.cell_offsets(), 435..=508);
+    assert_eq!(header.cell_offset(&sound, 3), Err(FormatError::CellIndex { index: 3 }));
+    assert_eq!(header.cell_offset(&sound[..8], 0), Err(FormatError::PageLength { length: 8 }));
+    for (offset, is_sound) in [(434, false), (435, true), (508, true), (509, false), (u16::MAX, false)] {
+        let mut damaged = sound.clone();
+        put_u16(&mut damaged, 8, offset);
+        let offset = usize::from(offset);
+        let expected = if is_sound { Ok(offset) } else { Err(FormatError::CellOffset { offset }) };
+        assert_eq!(header.cell_offset(&damaged, 0), expected);
+    }
+}
+
+fn check_damaged_cells() {
+    let small = geometry(512, 0);
+    let past_end = Err(FormatError::CellLength { offset: 0 });
+    // Bytes that end within each part of a cell: the child, the lengths, the rowid, the payload, the overflow page.
+    let cells: [(PageKind, &[u8]); 7] = [
+        (PageKind::TableInterior, &[0, 0, 0, 5]),
+        (PageKind::TableInterior, &[0, 0, 0, 5, 0x81]),
+        (PageKind::IndexInterior, &[0, 0, 0, 5, 0x81]),
+        (PageKind::TableLeaf, &[0x81, 0x81, 0x81, 0x81]),
+        (PageKind::TableLeaf, &[3, 0x81, 0x81, 0x81]),
+        (PageKind::TableLeaf, &[3, 1, 0, 0]),
+        (PageKind::IndexLeaf, &[4, 0, 0, 0]),
+    ];
+    for (kind, bytes) in cells {
+        assert_eq!(Cell::parse(bytes, 0, kind, &small), past_end);
+    }
+    assert_eq!(Cell::parse(&[2, 1, 9], 0, PageKind::TableLeaf, &small), past_end);
+    for kind in [PageKind::TableInterior, PageKind::IndexInterior] {
+        assert_eq!(Cell::parse(&[0, 0, 0, 0, 1, 1], 0, kind, &small), Err(FormatError::MissingPage));
+    }
+    let unlinked = |kind| Cell::parse_unlinked(&[0, 0, 0, 0, 1, 1], 0, kind, &small);
+    let divider = Cell { left_child: Some(0), rowid: Some(1), payload: None, length: 5 };
+    assert_eq!(unlinked(PageKind::TableInterior), Ok(divider));
+    let local = CellPayload { length: 1, local_start: 5, local_length: 1, first_overflow: None };
+    let key = Cell { left_child: Some(0), rowid: None, payload: Some(local), length: 6 };
+    assert_eq!(unlinked(PageKind::IndexInterior), Ok(key));
+
+    let mut bytes = finished(NewCell::row(1, &[7; 1000], &small), Some(page(9)));
+    assert!(Cell::parse(&bytes, 0, PageKind::TableLeaf, &small).is_ok());
+    assert_eq!(Cell::parse(&bytes[..bytes.len() - 1], 0, PageKind::TableLeaf, &small), past_end);
+    let overflow_place = bytes.len() - 4;
+    put_u32(&mut bytes, overflow_place, 0);
+    assert_eq!(Cell::parse(&bytes, 0, PageKind::TableLeaf, &small), Err(FormatError::MissingPage));
+    let unlinked = Cell::parse_unlinked(&bytes, 0, PageKind::TableLeaf, &small).unwrap();
+    assert_eq!((unlinked.left_child, unlinked.rowid, unlinked.length), (None, Some(1), bytes.len()));
+    let local = unlinked.payload.unwrap();
+    assert_eq!((local.length, local.local_range().end, local.first_overflow), (1000, overflow_place, Some(0)));
+
+    // A cell that would reach into the reserved bytes, and offsets no page has.
+    let page = image(512, TIGHT_FULL_LEAF);
+    let tight = geometry(512, 32);
+    assert!(Cell::parse(&page, 32, PageKind::TableLeaf, &tight).is_ok());
+    let mut damaged = page.clone();
+    damaged.copy_within(32..37, 33);
+    for (offset, bytes) in [(33, &damaged), (477, &page), (481, &page), (513, &page), (usize::MAX, &page)] {
+        assert_eq!(Cell::parse(bytes, offset, PageKind::TableLeaf, &tight), Err(FormatError::CellLength { offset }));
+    }
+    // The longest payload a cell can state is a number like another.
+    let mut longest = vec![0xff; 9];
+    longest.push(1);
+    longest.extend_from_slice(&[1; 500]);
+    let cell = Cell::parse(&longest, 0, PageKind::TableLeaf, &small).unwrap();
+    assert_eq!(cell.payload.map(|payload| payload.length), Some(u64::MAX));
+}
+
+fn check_built_cells() {
+    let small = geometry(512, 0);
+    // A cell takes at least 4 bytes, whatever it holds.
+    assert_eq!(NewCell::key(None, &[], &small), NewCell::Whole(vec![0, 0, 0, 0]));
+    assert_eq!(NewCell::row(1, &[9], &small), NewCell::Whole(vec![1, 1, 9, 0]));
+    let cell = Cell::parse(&[1, 1, 9, 0], 0, PageKind::TableLeaf, &small).unwrap();
+    assert_eq!(cell, row_cell(1, payload(1, 2, 1, 0), 4));
+
+    for rowid in [i64::MIN, -1, 0, i64::MAX] {
+        let bytes = NewCell::divider(page(u32::MAX), rowid);
+        let expected =
+            Cell { left_child: Some(page(u32::MAX)), rowid: Some(rowid), payload: None, length: bytes.len() };
+        assert_eq!(Cell::parse(&bytes, 0, PageKind::TableInterior, &small), Ok(expected));
+        let bytes = finished(NewCell::row(rowid, &[1, 2], &small), None);
+        assert_eq!(Cell::parse(&bytes, 0, PageKind::TableLeaf, &small).unwrap().rowid, Some(rowid));
+    }
+
+    let content: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+    let NewCell::Spilling(spilling) = NewCell::key(Some(page(7)), &content, &small) else {
+        panic!("a key of 1000 bytes fits on no page of 512");
+    };
+    let local_length = small.local_payload(PageKind::IndexInterior, 1000);
+    assert_eq!(spilling.spilled(), &content[local_length..]);
+    let bytes = spilling.into_bytes(page(8));
+    let cell = Cell::parse(&bytes, 0, PageKind::IndexInterior, &small).unwrap();
+    assert_eq!((cell.left_child, cell.length), (Some(page(7)), bytes.len()));
+    let payload = cell.payload.unwrap();
+    assert_eq!((payload.length, payload.first_overflow), (1000, Some(page(8))));
+    assert_eq!(bytes[payload.local_range()], content[..local_length]);
+    assert!(matches!(NewCell::row(1, &content[..477], &small), NewCell::Whole(_)));
+    assert!(matches!(NewCell::row(1, &content[..478], &small), NewCell::Spilling(_)));
+}
+
+/// Cells that are taken from one page to another, or whose neighbours move.
+fn check_changed_cells() {
+    let small = geometry(512, 0);
+    let content = [5u8; 1000];
+    for (payload, first_overflow) in [(&content[..0], None), (&content[..2], None), (&content[..], Some(page(8)))] {
+        let leaf = finished(NewCell::key(None, payload, &small), first_overflow);
+        let mut interior = finished(NewCell::key(Some(page(7)), payload, &small), first_overflow);
+        assert_eq!(NewCell::key_with_child(&leaf, page(7), &small), Ok(interior.clone()));
+        assert_eq!(NewCell::key_without_child(&interior, &small), Ok(leaf));
+
+        Cell::put_left_child(&mut interior, 0, page(9));
+        let moved = Cell::parse(&interior, 0, PageKind::IndexInterior, &small).unwrap();
+        assert_eq!(moved.left_child, Some(page(9)));
+        let length = interior.len();
+        moved.payload.unwrap().put_first_overflow(&mut interior, page(10));
+        let moved = Cell::parse(&interior, 0, PageKind::IndexInterior, &small).unwrap();
+        assert_eq!((moved.left_child, moved.length), (Some(page(9)), length));
+        assert_eq!(moved.payload.unwrap().first_overflow, first_overflow.map(|_| page(10)));
+    }
+
+    // Without its child the key would run past the end of the bytes, or it names no child.
+    let past_end = Err(FormatError::CellLength { offset: 0 });
+    assert_eq!(NewCell::key_without_child(&[0, 0, 0, 7, 3, 1, 1], &small), past_end);
+    assert_eq!(NewCell::key_with_child(&[3, 1, 1], page(7), &small), past_end);
+    assert_eq!(NewCell::key_without_child(&[0, 0, 0, 0, 1, 1], &small), Err(FormatError::MissingPage));
+}
+
+fn check_overflow_pages() {
+    let small = geometry(512, 0);
+    let bytes = image(512, OVERFLOW);
+    let overflow = OverflowPage::parse(&bytes, &small).unwrap();
+    assert_eq!((overflow.next, overflow.content), (Some(page(8)), &[0u8; 508][..]));
+    let mut written = vec![0xee; 512];
+    overflow.write_to(&mut written);
+    assert_eq!(written, bytes);
+
+    // The last page of a chain may hold less, and the bytes behind it stay.
+    OverflowPage { next: None, content: &[1, 2, 3] }.write_to(&mut written[..]);
+    assert_eq!(written[..8], [0, 0, 0, 0, 1, 2, 3, 0]);
+    OverflowPage::put_next(&mut written, Some(page(0x0102_0304)));
+    assert_eq!(written[..8], [1, 2, 3, 4, 1, 2, 3, 0]);
+    let tight = geometry(512, 32);
+    assert_eq!(OverflowPage::parse(&written, &tight).unwrap().content.len(), tight.overflow_capacity());
+    assert_eq!(OverflowPage::parse(&written[..479], &tight), Err(FormatError::PageLength { length: 479 }));
+}
+
+fn check_freelist() {
+    let small = geometry(512, 0);
+    let bytes = image(512, TRUNK);
+    let trunk = FreelistTrunk::parse(&bytes, &small).unwrap();
+    assert_eq!(trunk, FreelistTrunk { next: None, leaf_count: 3 });
+    for i in 0..3 {
+        assert_eq!(trunk.leaf(&bytes, i), Ok(page(i as u32 + 5)));
+    }
+    assert_eq!(trunk.leaf(&bytes, 3), Err(FormatError::TrunkLeafIndex { index: 3 }));
+
+    // The same trunk built leaf by leaf.
+    let mut built = FreelistTrunk { next: None, leaf_count: 0 };
+    let mut written = vec![0u8; 512];
+    built.write_to(&mut written);
+    for number in [5, 6, 7] {
+        assert!(built.add_leaf(&mut written, page(number), &small));
+    }
+    assert_eq!(written, bytes);
+
+    assert_eq!(built.take_leaf(&mut written, 0), Ok(page(5)));
+    assert_eq!(FreelistTrunk::parse(&written, &small), Ok(built.clone()));
+    assert_eq!((built.leaf(&written, 0), built.leaf(&written, 1)), (Ok(page(7)), Ok(page(6))));
+    assert_eq!(built.take_leaf(&mut written, 1), Ok(page(6)));
+    assert_eq!(built.take_leaf(&mut written, 1), Err(FormatError::TrunkLeafIndex { index: 1 }));
+    assert_eq!(built.take_leaf(&mut written, 0), Ok(page(7)));
+    assert_eq!(built.take_leaf(&mut written, 0), Err(FormatError::TrunkLeafIndex { index: 0 }));
+
+    // A writer stops at 120 leaves, a reader takes 126, which reach to the end of the page.
+    assert_eq!((FreelistTrunk::fill_limit(&small), FreelistTrunk::capacity(&small)), (120, 126));
+    let mut number = 100;
+    while built.add_leaf(&mut written, page(number), &small) {
+        number += 1;
+    }
+    assert_eq!((number, built.leaf_count), (220, 120));
+    let full = FreelistTrunk { next: Some(page(9)), leaf_count: 126 };
+    full.write_to(&mut written);
+    assert_eq!(FreelistTrunk::parse(&written, &small), Ok(full.clone()));
+    assert_eq!(full.leaf(&written, 119), Ok(page(219)));
+    assert_eq!(full.leaf(&written, 125), Err(FormatError::MissingPage));
+    put_u32(&mut written, 4, 127);
+    assert_eq!(FreelistTrunk::parse(&written, &small), Err(FormatError::TrunkLeafCount { count: 127 }));
+    assert_eq!(FreelistTrunk::parse(&written[..511], &small), Err(FormatError::PageLength { length: 511 }));
+}
+
+fn check_pointer_map_entries() {
+    let small = geometry(512, 0);
+    let of_trees = [
+        PointerMapEntry::Root,
+        PointerMapEntry::Root,
+        PointerMapEntry::TreePage { parent: page(3) },
+        PointerMapEntry::TreePage { parent: page(3) },
+        PointerMapEntry::FirstOverflow { cell_page: page(6) },
+        PointerMapEntry::LaterOverflow { previous: page(7) },
+        PointerMapEntry::FirstOverflow { cell_page: page(14) },
+        PointerMapEntry::FirstOverflow { cell_page: page(14) },
+        PointerMapEntry::FirstOverflow { cell_page: page(14) },
+        PointerMapEntry::FirstOverflow { cell_page: page(4) },
+        PointerMapEntry::FirstOverflow { cell_page: page(15) },
+        PointerMapEntry::TreePage { parent: page(4) },
+        PointerMapEntry::TreePage { parent: page(4) },
+        PointerMapEntry::FirstOverflow { cell_page: page(15) },
+        PointerMapEntry::FirstOverflow { cell_page: page(15) },
+        PointerMapEntry::FirstOverflow { cell_page: page(15) },
+        PointerMapEntry::LaterOverflow { previous: page(18) },
+    ];
+    let of_free_pages = [PointerMapEntry::Root, PointerMapEntry::FreePage, PointerMapEntry::FreePage];
+    for (pieces, entries) in [(POINTER_MAP, &of_trees[..]), (POINTER_MAP_OF_FREE_PAGES, &of_free_pages[..])] {
+        let bytes = image(512, pieces);
+        let mut written = vec![0u8; 512];
+        for (i, entry) in entries.iter().enumerate() {
+            let mapped = page(i as u32 + 3);
+            assert_eq!(PointerMapEntry::read(&bytes, mapped, &small), Ok(*entry));
+            assert_eq!(entry.write_to(&mut written, mapped, &small), Ok(()));
+            let parent = Some(number_or_zero(entry.parent()));
+            assert_eq!((entry.kind_number(), parent), (bytes[5 * i], get_u32(&bytes, 5 * i + 1)));
+        }
+        assert_eq!(written, bytes);
+        // The page behind the last of the file has no entry yet.
+        let behind = page(entries.len() as u32 + 3);
+        assert_eq!(PointerMapEntry::read(&bytes, behind, &small), Err(FormatError::PointerMapKind { kind: 0 }));
+    }
+
+    for (entry, fault) in [
+        ([6, 0, 0, 0, 1], FormatError::PointerMapKind { kind: 6 }),
+        ([1, 0, 0, 0, 1], FormatError::PointerMapParent { kind: 1, parent: 1 }),
+        ([2, 0, 0, 1, 2], FormatError::PointerMapParent { kind: 2, parent: 258 }),
+        ([3, 0, 0, 0, 0], FormatError::PointerMapParent { kind: 3, parent: 0 }),
+        ([4, 0, 0, 0, 0], FormatError::PointerMapParent { kind: 4, parent: 0 }),
+        ([5, 0, 0, 0, 0], FormatError::PointerMapParent { kind: 5, parent: 0 }),
+    ] {
+        let mut damaged = image(512, POINTER_MAP);
+        damaged[..5].copy_from_slice(&entry);
+        assert_eq!(PointerMapEntry::read(&damaged, page(3), &small), Err(fault));
+    }
+    let bytes = image(512, POINTER_MAP);
+    let too_short = Err(FormatError::PageLength { length: 511 });
+    assert_eq!(PointerMapEntry::read(&bytes[..511], page(3), &small), too_short);
+}
+
+fn check_pointer_map_places() {
+    // A page of 512 bytes maps 102 pages.
+    let small = geometry(512, 0);
+    assert_eq!(small.map_page_for(page(1)), None);
+    for (mapped, map_page) in [(2, 2), (3, 2), (104, 2), (105, 105), (106, 105), (207, 105), (208, 208)] {
+        assert_eq!(small.map_page_for(page(mapped)), Some(page(map_page)));
+        assert_eq!(small.is_map_page(page(mapped)), mapped == map_page);
+    }
+    // With 32 reserved bytes it maps 96.
+    assert_eq!(geometry(512, 32).map_page_for(page(99)), Some(page(99)));
+
+    // With 1024 bytes the page of the lock bytes is one a map page would take, so that one moves behind it.
+    let middle = geometry(1024, 0);
+    let lock_page = middle.lock_byte_page();
+    assert_eq!(lock_page, page(1_048_577));
+    assert!(!middle.is_map_page(lock_page));
+    assert!(middle.is_map_page(page(1_048_578)));
+    assert_eq!(middle.map_page_for(page(1_048_576)), Some(page(1_048_372)));
+    assert_eq!(middle.map_page_for(page(1_048_781)), Some(page(1_048_578)));
+    assert_eq!(middle.map_page_for(page(1_048_782)), Some(page(1_048_782)));
+
+    let mut bytes = vec![0u8; 1024];
+    for unmapped in [page(1), page(2), lock_page, page(1_048_578)] {
+        let fault = FormatError::PointerMapPage { number: unmapped.get() };
+        assert_eq!(PointerMapEntry::read(&bytes, unmapped, &middle), Err(fault));
+        assert_eq!(PointerMapEntry::Root.write_to(&mut bytes, unmapped, &middle), Err(fault));
+    }
+    assert_eq!(PointerMapEntry::Root.write_to(&mut bytes, page(1_048_579), &middle), Ok(()));
+    assert_eq!(bytes[..5], [1, 0, 0, 0, 0]);
+    // The last entry of a map page, and the last page a file can have.
+    for mapped in [page(206), page(u32::MAX)] {
+        let entry = PointerMapEntry::TreePage { parent: page(u32::MAX) };
+        assert_eq!(entry.write_to(&mut bytes, mapped, &middle), Ok(()));
+        assert_eq!(PointerMapEntry::read(&bytes, mapped, &middle), Ok(entry));
+    }
+}
+
+/// Sets each byte of a sound page to each hostile value and reads all that the page then states. An answer of any
+/// kind passes, as long as what it names lies within the usable bytes.
+fn check_hostile_bytes() {
+    let small = geometry(512, 0);
+    // A sweep over a page of 65536 bytes would take too long.
+    for (pieces, number, geometry) in tree_pages().into_iter().filter(|(_, _, geometry)| geometry.page_size() == 512) {
+        for_each_damage(&image(512, pieces), &HOSTILE_BYTES, |bytes| read_tree_page(bytes, page(number), &geometry));
+    }
+    for_each_damage(&image(512, TRUNK), &HOSTILE_BYTES, |bytes| {
+        if let Ok(trunk) = FreelistTrunk::parse(bytes, &small) {
+            assert!((0..trunk.leaf_count).filter(|i| trunk.leaf(bytes, *i).is_ok()).count() <= 126);
+        }
+    });
+    for_each_damage(&image(512, POINTER_MAP), &HOSTILE_BYTES, |bytes| {
+        let is_read = |number: &u32| PointerMapEntry::read(bytes, page(*number), &small).is_ok();
+        assert!((3..=104).filter(is_read).count() >= 16);
+    });
+    for_each_damage(&image(512, OVERFLOW), &HOSTILE_BYTES, |bytes| {
+        assert!(OverflowPage::parse(bytes, &small).is_ok());
+    });
+}
+
+fn read_tree_page(bytes: &[u8], number: PageNumber, geometry: &PageGeometry) {
+    let Ok(header) = PageHeader::parse(bytes, number, geometry) else {
+        return;
+    };
+    for block in header.free_blocks(bytes).flatten() {
+        assert!(block.offset >= header.content_start && block.offset + block.size <= geometry.usable_size());
+    }
+    for i in 0..header.cell_count {
+        let Ok(offset) = header.cell_offset(bytes, i) else {
+            continue;
+        };
+        if let Ok(cell) = Cell::parse(bytes, offset, header.kind(), geometry) {
+            assert!(cell.length >= 4 && offset + cell.length <= geometry.usable_size());
+            assert!(cell.payload.is_none_or(|payload| payload.local_range().end <= offset + cell.length));
+        }
+    }
+}
+
+fn check_laws() {
+    let small = geometry(512, 0);
+    let leaf = PageHeader::empty(TABLE_LEAF_ROLE, page(2), &small);
+    let index = PageHeader::empty(INDEX_LEAF_ROLE, page(2), &small);
+    assert!(lawful::holds_laws(&leaf, &leaf.clone(), &index));
+    assert!(lawful::holds_laws(&leaf.role, &leaf.role.clone(), &index.role));
+    let block = FreeBlock { offset: 100, size: 4 };
+    assert!(lawful::holds_laws(&block, &block.clone(), &FreeBlock { offset: 100, size: 5 }));
+    let cell = row_cell(1, payload(1, 2, 1, 0), 4);
+    let later = row_cell(2, payload(1, 2, 1, 0), 4);
+    assert!(lawful::holds_laws(&cell, &cell.clone(), &later));
+    let local = payload(1, 2, 1, 0);
+    assert!(lawful::holds_laws(&local, &local.clone(), &payload(600, 2, 92, 3)));
+    let row = NewCell::row(1, &[1], &small);
+    assert!(lawful::holds_laws(&row, &row.clone(), &NewCell::row(2, &[1], &small)));
+    if let (NewCell::Spilling(first), NewCell::Spilling(second)) =
+        (NewCell::row(1, &[7; 1000], &small), NewCell::row(2, &[7; 1000], &small))
+    {
+        assert!(lawful::holds_laws(&first, &first.clone(), &second));
+    }
+    let last = OverflowPage { next: None, content: &[1] };
+    assert!(lawful::holds_laws(&last, &last.clone(), &OverflowPage { next: Some(page(1)), content: &[1] }));
+    let trunk = FreelistTrunk { next: None, leaf_count: 1 };
+    assert!(lawful::holds_laws(&trunk, &trunk.clone(), &FreelistTrunk { next: None, leaf_count: 2 }));
+    assert!(lawful::holds_laws(&PointerMapEntry::Root, &PointerMapEntry::Root, &PointerMapEntry::FreePage));
+}
+
+fn cells_of(pieces: Pieces, number: u32, geometry: &PageGeometry) -> Vec<Cell> {
+    let bytes = image(geometry.page_size(), pieces);
+    let header = PageHeader::parse(&bytes, page(number), geometry).unwrap();
+    (0..header.cell_count)
+        .map(|i| Cell::parse(&bytes, header.cell_offset(&bytes, i).unwrap(), header.kind(), geometry).unwrap())
+        .collect()
+}
+
+/// The bytes of `cell`, which was parsed from `page`, as `NewCell` makes them.
+fn rebuild(page: &[u8], cell: &Cell, geometry: &PageGeometry) -> Vec<u8> {
+    let content_of = |payload: &CellPayload| {
+        let mut content = page[payload.local_range()].to_vec();
+        content.resize(payload.length as usize, 0);
+        content
+    };
+    match (cell.left_child, cell.rowid, &cell.payload) {
+        (Some(left_child), Some(rowid), None) => NewCell::divider(left_child, rowid),
+        (None, Some(rowid), Some(payload)) => {
+            finished(NewCell::row(rowid, &content_of(payload), geometry), payload.first_overflow)
+        }
+        (left_child, None, Some(payload)) => {
+            finished(NewCell::key(left_child, &content_of(payload), geometry), payload.first_overflow)
+        }
+        (_, _, _) => panic!("no kind of page has a cell with the parts of {:?}", cell),
+    }
+}
+
+/// The bytes of `cell`, which spills where there is a page for the start of its chain.
+fn finished(cell: NewCell<'_>, first_overflow: Option<PageNumber>) -> Vec<u8> {
+    match (cell, first_overflow) {
+        (NewCell::Whole(bytes), None) => bytes,
+        (NewCell::Spilling(spilling), Some(page)) => spilling.into_bytes(page),
+        (cell, first_overflow) => panic!("{:?} does not go with the chain at {:?}", cell, first_overflow),
+    }
+}
+
+fn row_cell(rowid: i64, payload: CellPayload, length: usize) -> Cell {
+    Cell { left_child: None, rowid: Some(rowid), payload: Some(payload), length }
+}
+
+fn key_cell(left_child: Option<PageNumber>, payload: CellPayload, length: usize) -> Cell {
+    Cell { left_child, rowid: None, payload: Some(payload), length }
+}
+
+/// A payload whose chain begins at the page `first_overflow`, where 0 says that it has none.
+fn payload(length: u64, local_start: usize, local_length: usize, first_overflow: u32) -> CellPayload {
+    CellPayload { length, local_start, local_length, first_overflow: PageNumber::new(first_overflow) }
+}
+
+/// The image of a page of `size` bytes with `pieces` in it.
+fn image(size: usize, pieces: Pieces) -> Vec<u8> {
+    let mut bytes = vec![0u8; size];
+    for (offset, hex) in pieces {
+        let piece = bytes_of(hex);
+        bytes[*offset..offset + piece.len()].copy_from_slice(&piece);
+    }
+    bytes
+}

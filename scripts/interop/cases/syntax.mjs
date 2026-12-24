@@ -50,7 +50,7 @@ const loadRefusalTables = async () =>
   return parseRefusalTables(await readFile(readmePath, 'utf8'));
 };
 
-// Each statement of tests/src/sqlite_syntax/corpus.rt with the message it is refused with, or null.
+// Each statement of tests/sqlite_syntax/src/corpus.rt with the message it is refused with, or null.
 const askForCorpus = async (syntax) =>
 {
   const value = await askForValue(syntax, 'corpus');
@@ -63,7 +63,7 @@ const askForCorpus = async (syntax) =>
   });
 };
 
-// The rows of tests/src/sqlite_syntax/limits.rt: statements that grow past a limit. limitName is the name of the limit
+// The rows of tests/sqlite_syntax/src/limits.rt: statements that grow past a limit. limitName is the name of the limit
 // in the shell, or null for one no setting changes, and defaultValue what it is for parse without a setting.
 const askForGrowths = async (syntax) =>
 {

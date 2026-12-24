@@ -1,0 +1,755 @@
+//! What the log decides, as values: which frame a transaction reads, where its pages go, when the log starts anew, and
+//! what a checkpoint copies.
+
+use rattlebell__sqlite_wal::core::checkpoint_plan::{believable_size, CheckpointPlan};
+use rattlebell__sqlite_wal::core::checksum::{ByteOrder, Checksum};
+use rattlebell__sqlite_wal::core::log::format::{FrameHeader, LogHeader};
+use rattlebell__sqlite_wal::core::log::index::LogIndex;
+use rattlebell__sqlite_wal::core::log::recovery::LogRecovery;
+use rattlebell__sqlite_wal::core::log::state::{LogState, PagePlace, Preparation, SealPlan};
+use rattlebell__sqlite_wal::core::read_marks::ReadMarks;
+use rattlebell__sqlite_wal::core::transaction::{LogPlace, WriteRefusal};
+use rattlebell__sqlite_wal::{CheckpointMode, CheckpointOutcome, WalFault, WalSync, WalTransaction};
+
+use sqlite_test_support::logs::CHECKPOINT_MODES;
+use sqlite_test_support::pages::{geometry, page};
+
+/// What the file system gives for the salts of a new log.
+const RANDOM: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+pub fn run() {
+    check_sync_levels();
+    check_believable_size();
+    check_index();
+    check_marks();
+    check_next_header();
+    check_offsets();
+    check_recovery();
+    check_last_page();
+    check_start_anew();
+    check_refused_begins();
+    check_places();
+    check_failed_write();
+    check_commit_marks();
+    check_seal_plans();
+    check_seal_of_new_log();
+    check_empty_commits();
+    check_rollbacks();
+    check_settling();
+    check_settling_beside_writer();
+    check_synced_commits();
+    check_plan();
+    check_mark_of_none();
+    check_outcomes();
+    check_most_frames();
+}
+
+fn header() -> LogHeader {
+    LogHeader { byte_order: ByteOrder::Big, geometry: geometry(512, 0), sequence: 7, salts: [9, 10] }
+}
+
+/// A log with a frame for each of `pages`, all committed with a database that ends with `last_page`.
+fn log_of(pages: &[u32], last_page: u32) -> LogState {
+    let mut index = LogIndex::default();
+    for number in pages {
+        index.push(page(*number));
+    }
+    let committed = LogPlace { frame: index.frame_count(), checksum: Checksum::from_words(1, 2) };
+    LogState::new(Some(header()), index, committed, Some(page(last_page)))
+}
+
+fn begin_write(log: &mut LogState, transaction: &mut WalTransaction, page_size: u32) -> Result<(), WriteRefusal> {
+    log.begin_write(transaction, geometry(page_size, 0), WalSync::Commits, RANDOM)
+}
+
+/// A transaction that sees the last commit of `log` and writes.
+fn new_writer(log: &mut LogState) -> WalTransaction {
+    let mut writer = log.begin_read();
+    begin_write(log, &mut writer, 512).unwrap();
+    writer
+}
+
+/// Asks where a page of the right size goes, with `last_page` for the last one of a commit.
+fn place(
+    log: &LogState,
+    writer: &mut WalTransaction,
+    number: u32,
+    last_page: Option<u32>,
+) -> Result<PagePlace, WriteRefusal> {
+    log.place_page(writer, page(number), 512, last_page.map(page))
+}
+
+/// The checksum the tests give the frame `frame`, which `append` notes.
+fn checksum_of(frame: u32) -> Checksum {
+    Checksum::from_words(frame, 0xc5)
+}
+
+/// Places a page, and notes that it is whole in its frame.
+fn write(log: &mut LogState, writer: &mut WalTransaction, number: u32, last_page: Option<u32>) -> PagePlace {
+    let place = place(log, writer, number, last_page).unwrap();
+    match place {
+        PagePlace::Overwrite { .. } => log.note_overwrite(writer),
+        PagePlace::Append { frame, last_page, .. } => {
+            log.note_frame(writer, FrameHeader { page: page(number), last_page }, checksum_of(frame));
+        }
+    }
+    place
+}
+
+fn check_sync_levels() {
+    let answers = |sync: WalSync| (sync.keeps_order(), sync.covers_commits());
+    assert_eq!(answers(WalSync::Never), (false, false));
+    assert_eq!(answers(WalSync::Checkpoints), (true, false));
+    assert_eq!(answers(WalSync::Commits), (true, true));
+}
+
+/// `walCheckpoint` of `wal.c` refuses a size above that of the file, its own frames, and 65536 bytes.
+fn check_believable_size() {
+    let size = |last_page: u32, database_size: u64, frame_count: u32| {
+        believable_size(page(last_page), geometry(512, 0), database_size, frame_count)
+    };
+    // The 65536 bytes are 128 pages.
+    assert_eq!(size(128, 0, 0), Ok(65536));
+    assert_eq!(size(129, 0, 0), Err(WalFault::PageCount));
+    assert_eq!(size(134, 3 * 512, 3), Ok(134 * 512));
+    assert_eq!(size(135, 3 * 512, 3), Err(WalFault::PageCount));
+    // One byte of the file decides.
+    assert_eq!(size(129, 512, 0), Ok(129 * 512));
+    assert_eq!(size(129, 511, 0), Err(WalFault::PageCount));
+    // A database that shrinks is always believable, and the largest numbers of the format do not overflow.
+    assert_eq!(size(1, u64::MAX, 0), Ok(512));
+    let largest = geometry(65536, 0);
+    let bytes = u64::from(u32::MAX) * 65536;
+    assert_eq!(believable_size(page(u32::MAX), largest, bytes - 65536, 0), Ok(bytes));
+    assert_eq!(believable_size(page(u32::MAX), largest, bytes - 65537, 0), Err(WalFault::PageCount));
+    assert_eq!(believable_size(page(u32::MAX), largest, 0, u32::MAX), Ok(bytes));
+}
+
+fn check_index() {
+    let mut index = LogIndex::default();
+    assert_eq!((index.frame_count(), index.newest_frame(page(1), u32::MAX)), (0, None));
+    for number in [2, 1, 2, 3, 1] {
+        index.push(page(number));
+    }
+    assert_eq!(index.frame_count(), 5);
+    let newest_of_2: Vec<Option<u32>> = (0..6).map(|end| index.newest_frame(page(2), end)).collect();
+    assert_eq!(newest_of_2, vec![None, Some(1), Some(1), Some(3), Some(3), Some(3)]);
+    let newest_of_1: Vec<Option<u32>> = (0..6).map(|end| index.newest_frame(page(1), end)).collect();
+    assert_eq!(newest_of_1, vec![None, None, Some(2), Some(2), Some(2), Some(5)]);
+    assert_eq!(index.newest_frame(page(4), 5), None);
+
+    assert_eq!(index.newest_frames(0, 5), vec![(page(1), 5), (page(2), 3), (page(3), 4)]);
+    assert_eq!(index.newest_frames(0, 2), vec![(page(1), 2), (page(2), 1)]);
+    assert_eq!(index.newest_frames(2, 4), vec![(page(2), 3), (page(3), 4)]);
+    assert_eq!(index.newest_frames(5, 5), Vec::new());
+
+    assert_eq!(index.pages_behind(3), &[page(3), page(1)]);
+    assert!(index.pages_behind(5).is_empty() && index.pages_behind(9).is_empty());
+
+    index.truncate(9);
+    assert_eq!(index.frame_count(), 5);
+    index.truncate(2);
+    assert_eq!((index.frame_count(), index.newest_frame(page(2), 5)), (2, Some(1)));
+    assert_eq!(index.newest_frame(page(3), 5), None);
+    index.push(page(3));
+    assert_eq!(index.newest_frame(page(3), 5), Some(3));
+}
+
+fn check_marks() {
+    let mut marks = ReadMarks::default();
+    assert_eq!((marks.lowest(), marks.has_log_reader()), (None, false));
+    marks.add(0);
+    assert_eq!((marks.lowest(), marks.has_log_reader()), (Some(0), false));
+    marks.add(5);
+    marks.add(5);
+    marks.add(3);
+    assert_eq!((marks.lowest(), marks.has_log_reader()), (Some(0), true));
+    marks.remove(0);
+    marks.remove(4);
+    assert_eq!(marks.lowest(), Some(3));
+    marks.remove(3);
+    marks.remove(5);
+    assert_eq!((marks.lowest(), marks.has_log_reader()), (Some(5), true));
+    marks.remove(5);
+    assert_eq!((marks.lowest(), marks.has_log_reader()), (None, false));
+}
+
+/// `walRestartHdr` of `wal.c` counts the first salt up and draws the second; the first log draws both.
+fn check_next_header() {
+    let first = LogHeader::next(None, geometry(1024, 0), RANDOM);
+    let expected = LogHeader {
+        byte_order: ByteOrder::Little,
+        geometry: geometry(1024, 0),
+        sequence: 0,
+        salts: [0x0102_0304, 0x0506_0708],
+    };
+    assert_eq!(first, expected);
+    let next = LogHeader::next(Some(&header()), geometry(1024, 0), RANDOM);
+    assert_eq!(next, LogHeader { sequence: 8, salts: [10, 0x0506_0708], ..expected.clone() });
+    let last = LogHeader { sequence: u32::MAX, salts: [u32::MAX, 0], ..header() };
+    let next = LogHeader::next(Some(&last), geometry(1024, 0), RANDOM);
+    assert_eq!(next, LogHeader { sequence: 0, salts: [0, 0x0506_0708], ..expected });
+}
+
+/// `walFrameOffset` of `wal.c`, and the two places `walRewriteChecksums` reads a checksum from.
+fn check_offsets() {
+    let header = header();
+    assert_eq!([0, 1, 3].map(|count| header.log_length(count)), [32, 32 + 536, 32 + 3 * 536]);
+    assert_eq!(header.log_length(u32::MAX), 32 + 0xffff_ffff * 536);
+    assert_eq!([1, 2, 4].map(|frame| header.image_offset(frame)), [56, 56 + 536, 56 + 3 * 536]);
+    assert_eq!([0, 1, 2, 4].map(|frame| header.checksum_offset(frame)), [24, 48, 48 + 536, 48 + 3 * 536]);
+    assert_eq!(Checksum::from_bytes([1, 2, 3, 4, 5, 6, 7, 8]), Checksum::from_words(0x0102_0304, 0x0506_0708));
+}
+
+/// Frames behind the last commit do not count, and the checksum goes on from that commit.
+fn check_recovery() {
+    let header = header();
+    let (_, mut checksum) = header.encode();
+    let mut recovery = LogRecovery::start(header.clone());
+    assert_eq!(header.frame_length(), 536);
+    let mut of_commit = checksum;
+    for (i, (number, last_page)) in [(4, 0), (1, 5), (2, 0), (3, 4), (4, 0), (9, 0)].into_iter().enumerate() {
+        assert_eq!(recovery.next_offset(), Some(32 + 536 * i as u64));
+        let frame = FrameHeader { page: page(number), last_page: (last_page > 0).then(|| page(last_page)) };
+        let (start, after) = header.encode_frame_header(frame, &[number as u8; 512], checksum);
+        let mut bytes = [&start[..], &[number as u8; 512]].concat();
+        assert!(!recovery.take_frame(&bytes[..535]));
+        bytes[100] ^= 1;
+        assert!(!recovery.take_frame(&bytes));
+        bytes[100] ^= 1;
+        assert!(recovery.take_frame(&bytes));
+        checksum = after;
+        if last_page > 0 {
+            of_commit = after;
+        }
+    }
+    let mut state = recovery.finish();
+    assert_eq!(state.committed(), LogPlace { frame: 4, checksum: of_commit });
+    assert_eq!(state.pages_behind(0), &[page(4), page(1), page(2), page(3)]);
+    let transaction = state.begin_read();
+    assert_eq!(state.last_page(&transaction, 0), Ok(Some(page(4))));
+    assert_eq!(state.find_frame(&transaction, page(4)), Some(1));
+    assert_eq!(state.find_frame(&transaction, page(9)), None);
+
+    // Without a commit there is nothing, not even a size.
+    let mut state = LogRecovery::start(header.clone()).finish();
+    assert_eq!(state.committed(), LogPlace { frame: 0, checksum: header.encode().1 });
+    assert_eq!(state.header(), Some(&header));
+    let transaction = state.begin_read();
+    assert_eq!(state.last_page(&transaction, 0), Ok(None));
+}
+
+/// A transaction is told the last page of the commit it sees, up to the border of `believable_size`: 128 pages more
+/// than the file and the committed frames have.
+fn check_last_page() {
+    let last_page = |last_page: u32, database_size: u64| {
+        let mut log = log_of(&[1, 2, 1], last_page);
+        let reader = log.begin_read();
+        log.last_page(&reader, database_size)
+    };
+    assert_eq!(last_page(132, 512), Ok(Some(page(132))));
+    assert_eq!(last_page(133, 512), Err(WalFault::PageCount));
+    assert_eq!(last_page(133, 2 * 512), Ok(Some(page(133))));
+    assert_eq!(last_page(0xffff_fffe, 512), Err(WalFault::PageCount));
+    assert_eq!(last_page(u32::MAX, 0), Err(WalFault::PageCount));
+    // A database that shrinks is always believable.
+    assert_eq!(last_page(1, u64::MAX), Ok(Some(page(1))));
+
+    // The frames of a transaction that writes account for nothing before they are committed, and its commit does not
+    // move the end of the database for one that began before.
+    let mut log = log_of(&[1, 2], 2);
+    let reader = log.begin_read();
+    let mut writer = new_writer(&mut log);
+    write(&mut log, &mut writer, 3, Some(131));
+    for transaction in [&reader, &writer] {
+        assert_eq!(log.last_page(transaction, 0), Ok(Some(page(2))));
+    }
+    log.note_commit(&mut writer, page(131));
+    assert_eq!(log.last_page(&reader, 0), Ok(Some(page(2))));
+    assert_eq!(log.last_page(&writer, 0), Ok(Some(page(131))));
+
+    // Without a commit the size of the file counts.
+    let mut empty = LogState::empty();
+    let reader = empty.begin_read();
+    assert_eq!(empty.last_page(&reader, 512), Ok(None));
+}
+
+/// `walRestartLog` of `wal.c`: the database file has every frame, and no transaction reads one.
+fn check_start_anew() {
+    let mut empty = LogState::empty();
+    let mut writer = empty.begin_read();
+    empty.begin_write(&mut writer, geometry(512, 0), WalSync::Commits, RANDOM).unwrap();
+    assert_eq!(empty.header(), Some(&LogHeader::next(None, geometry(512, 0), RANDOM)));
+    assert_eq!(empty.preparation(), Preparation::Header);
+    empty.note_preparation();
+    assert_eq!(empty.preparation(), Preparation::Done);
+
+    let next = LogHeader::next(Some(&header()), geometry(512, 0), RANDOM);
+    // The mark of the writer itself, taken before the checkpoint, keeps no frame. Another one does, and so does one
+    // frame the database file lacks.
+    for (backfilled, has_reader, is_anew) in [(3, false, true), (3, true, false), (2, false, false)] {
+        let mut log = log_of(&[2, 1, 2], 2);
+        let mut writer = log.begin_read();
+        let reader = has_reader.then(|| log.begin_read());
+        log.note_backfill(backfilled);
+        // One that reads the database file alone keeps none either.
+        let reader_of_file = (backfilled == 3).then(|| log.begin_read());
+        log.begin_write(&mut writer, geometry(512, 0), WalSync::Commits, RANDOM).unwrap();
+        assert_eq!(log.header().cloned(), Some(if is_anew { next.clone() } else { header() }));
+        assert_eq!(log.preparation(), if is_anew { Preparation::Header } else { Preparation::Cut });
+        if is_anew {
+            assert_eq!(log.committed(), LogPlace { frame: 0, checksum: next.encode().1 });
+        }
+        // A page the log had before is no reason to write over its frame.
+        let before = log.committed().checksum;
+        let frame = if is_anew { 1 } else { 4 };
+        assert_eq!(place(&log, &mut writer, 2, None), Ok(PagePlace::Append { frame, before, last_page: None }));
+        assert_eq!(reader.and_then(|reader| log.find_frame(&reader, page(2))), has_reader.then_some(3));
+        assert_eq!(reader_of_file.and_then(|reader| log.find_frame(&reader, page(2))), None);
+    }
+}
+
+fn check_plan() {
+    // Page 9 was cut off before the commit.
+    let mut log = log_of(&[3, 1, 3, 2, 9], 3);
+    let whole = CheckpointPlan {
+        copies: vec![(page(1), 2), (page(2), 4), (page(3), 3)],
+        backfilled: 5,
+        database_size: Some(3 * 512),
+    };
+    assert_eq!(log.plan_checkpoint(0), Ok(Some(whole)));
+    // A transaction that sees the last commit keeps nothing back. What the file has is not copied again.
+    let reader = log.begin_read();
+    log.note_backfill(2);
+    let rest =
+        CheckpointPlan { copies: vec![(page(2), 4), (page(3), 3)], backfilled: 5, database_size: Some(3 * 512) };
+    assert_eq!(log.plan_checkpoint(9 * 512), Ok(Some(rest)));
+    log.note_backfill(5);
+    assert!(log.is_backfilled());
+    assert_eq!(log.plan_checkpoint(3 * 512), Ok(None));
+    log.end(reader);
+
+    // The page of the end itself is copied, and the size is refused at the border of `believable_size`.
+    let copies = |last_page: u32| log_of(&[133], last_page).plan_checkpoint(3 * 512).map(|plan| plan.unwrap().copies);
+    assert_eq!(copies(132), Ok(Vec::new()));
+    assert_eq!(copies(133), Err(WalFault::PageCount));
+    assert_eq!(log_of(&[133], 133).plan_checkpoint(4 * 512).unwrap().unwrap().copies, vec![(page(133), 1)]);
+    assert_eq!(LogState::empty().plan_checkpoint(0), Ok(None));
+}
+
+/// A transaction with the mark 0 reads the database file alone, so not one page of it may change.
+fn check_mark_of_none() {
+    let mut log = log_of(&[1, 2], 2);
+    log.note_backfill(2);
+    let reader = log.begin_read();
+    assert_eq!(log.find_frame(&reader, page(1)), None);
+    // As if the two frames were new ones behind its begin.
+    log.note_backfill(0);
+    assert_eq!(log.plan_checkpoint(1024), Ok(None));
+    log.end(reader);
+    assert_eq!(log.plan_checkpoint(1024).unwrap().unwrap().backfilled, 2);
+}
+
+fn check_outcomes() {
+    let are_busy = |log: &LogState| CHECKPOINT_MODES.map(|mode| log.checkpoint_outcome(mode).is_busy);
+    let mut log = log_of(&[1, 2], 2);
+    log.note_backfill(1);
+    let outcome = CheckpointOutcome { is_busy: true, frame_count: 2, backfilled: 1 };
+    assert_eq!(log.checkpoint_outcome(CheckpointMode::Full), outcome);
+    assert_eq!(are_busy(&log), [false, true, true, true]);
+    let reader = log.begin_read();
+    log.note_backfill(2);
+    assert_eq!(are_busy(&log), [false, false, true, true]);
+    log.end(reader);
+    assert_eq!(are_busy(&log), [false; 4]);
+    log.note_truncation();
+    let outcome = CheckpointOutcome { is_busy: false, frame_count: 0, backfilled: 0 };
+    assert_eq!(log.checkpoint_outcome(CheckpointMode::Truncate), outcome);
+    assert!(log.preparation() == Preparation::Header && log.pages_behind(0).is_empty());
+    let reader = log.begin_read();
+    assert_eq!(log.last_page(&reader, 2 * 512), Ok(Some(page(2))));
+}
+
+fn check_most_frames() {
+    let last = PagePlace::Append { frame: u32::MAX, before: Checksum::empty(), last_page: None };
+    let refused = WriteRefusal::Fault(WalFault::TooManyFrames);
+    for (frame, expected) in [(u32::MAX - 1, Ok(last)), (u32::MAX, Err(refused))] {
+        let committed = LogPlace { frame, checksum: Checksum::empty() };
+        let mut log = LogState::new(Some(header()), LogIndex::default(), committed, Some(page(1)));
+        let mut writer = new_writer(&mut log);
+        assert_eq!(place(&log, &mut writer, 1, None), expected);
+        // Nothing was written where there is no frame, so that is no failure of a write.
+        assert_eq!(log.begin_append(&writer).is_ok(), expected.is_err());
+    }
+}
+
+/// One that is refused reads on as before, and its mark stays.
+fn check_refused_begins() {
+    let mut log = log_of(&[1, 2], 2);
+    let (mut late, same_late) = (log.begin_read(), log.begin_read());
+    let mut writer = new_writer(&mut log);
+    assert_eq!(begin_write(&mut log, &mut late, 512), Err(WriteRefusal::Busy));
+    assert_eq!(begin_write(&mut log, &mut writer, 512), Err(WriteRefusal::Busy));
+    write(&mut log, &mut writer, 1, Some(2));
+    log.note_commit(&mut writer, page(2));
+
+    assert_eq!(begin_write(&mut log, &mut late, 512), Err(WriteRefusal::Stale));
+    // The writer sees its own commit. To wait for it helps nobody who does not.
+    begin_write(&mut log, &mut writer, 512).unwrap();
+    assert_eq!(begin_write(&mut log, &mut late, 512), Err(WriteRefusal::Stale));
+    assert_eq!(late, same_late);
+    log.roll_back(&mut writer).unwrap();
+    log.end(writer);
+    assert_eq!(log.plan_checkpoint(1024).unwrap().unwrap().backfilled, 2);
+    log.end(late);
+    log.end(same_late);
+
+    // Of another size than the frames that stay. Nobody writes then.
+    let (mut other, same_other) = (log.begin_read(), log.begin_read());
+    assert_eq!(begin_write(&mut log, &mut other, 1024), Err(WriteRefusal::Fault(WalFault::PageSize)));
+    assert_eq!(other, same_other);
+    assert_eq!(log.begin_append(&other), Err(WriteRefusal::NotWriting));
+    // Also where the database file has them all, but another transaction reads them.
+    log.note_backfill(3);
+    assert_eq!(begin_write(&mut log, &mut other, 1024), Err(WriteRefusal::Fault(WalFault::PageSize)));
+    log.end(other);
+    assert!(log.checkpoint_outcome(CheckpointMode::Restart).is_busy);
+    log.end(same_other);
+    assert!(!log.has_transaction());
+    let mut writer = log.begin_read();
+    assert_eq!(begin_write(&mut log, &mut writer, 1024), Ok(()));
+}
+
+/// `walFrames` of `wal.c`: a new page goes behind the last frame, and one the transaction wrote over its frame.
+fn check_places() {
+    let mut log = log_of(&[1, 2], 2);
+    let mut reader = log.begin_read();
+    assert_eq!(place(&log, &mut reader, 1, None), Err(WriteRefusal::NotWriting));
+    let mut writer = new_writer(&mut log);
+    let committed = log.committed().checksum;
+    let first = PagePlace::Append { frame: 3, before: committed, last_page: None };
+    assert_eq!(write(&mut log, &mut writer, 1, None), first);
+    let second = PagePlace::Append { frame: 4, before: checksum_of(3), last_page: None };
+    assert_eq!(write(&mut log, &mut writer, 3, None), second);
+    assert_eq!(write(&mut log, &mut writer, 1, None), PagePlace::Overwrite { frame: 3 });
+    assert_eq!(write(&mut log, &mut writer, 3, None), PagePlace::Overwrite { frame: 4 });
+    // Page 2 is in a committed frame, which stays.
+    let third = PagePlace::Append { frame: 5, before: checksum_of(4), last_page: None };
+    assert_eq!(write(&mut log, &mut writer, 2, None), third);
+    assert_eq!([1, 2, 3].map(|number| log.find_frame(&writer, page(number))), [Some(3), Some(5), Some(4)]);
+    assert_eq!([1, 2, 3].map(|number| log.find_frame(&reader, page(number))), [Some(1), Some(2), None]);
+}
+
+/// Until a page is noted, only a rollback goes on, whether its frame is new or not.
+fn check_failed_write() {
+    for number in [1, 3] {
+        let mut log = log_of(&[1, 2], 2);
+        let mut writer = new_writer(&mut log);
+        write(&mut log, &mut writer, 1, None);
+        // A page of a wrong size goes nowhere, so the transaction goes on.
+        for length in [0, 511, 513] {
+            let refused = log.place_page(&mut writer, page(number), length, None);
+            assert_eq!(refused, Err(WriteRefusal::Fault(WalFault::PageSize)));
+            assert_eq!(log.begin_append(&writer), Ok(WalSync::Commits));
+        }
+        place(&log, &mut writer, number, None).unwrap();
+        assert_eq!(log.begin_append(&writer), Err(WriteRefusal::NotWriting));
+        assert_eq!(place(&log, &mut writer, 4, None), Err(WriteRefusal::NotWriting));
+        for page_count in [0, 1] {
+            assert_eq!(log.begin_commit(&mut writer, page_count), Err(WriteRefusal::NotWriting));
+        }
+        assert_eq!(log.roll_back(&mut writer), Ok(None));
+    }
+}
+
+/// The new frame of the last page commits, but not before a frame whose header does not fit its page.
+fn check_commit_marks() {
+    let mark_behind = |act: fn(&mut LogState, &mut WalTransaction)| {
+        let mut log = log_of(&[1, 2], 2);
+        let mut writer = new_writer(&mut log);
+        write(&mut log, &mut writer, 1, None);
+        act(&mut log, &mut writer);
+        assert_eq!(log.begin_commit(&mut writer, 2), Ok(Some(WalSync::Commits)));
+        assert_eq!(log.begin_append(&writer), Err(WriteRefusal::NotWriting));
+        assert_eq!(log.begin_commit(&mut writer, 1), Err(WriteRefusal::NotWriting));
+        write(&mut log, &mut writer, 3, None);
+        match write(&mut log, &mut writer, 4, Some(4)) {
+            PagePlace::Append { frame: 5, last_page, .. } => last_page,
+            place => panic!("{:?}", place),
+        }
+    };
+    assert_eq!(mark_behind(|_, _| {}), Some(page(4)));
+    assert_eq!(mark_behind(|log, writer| _ = write(log, writer, 1, None)), None);
+    // A page that was refused changed no frame.
+    let refuse = |log: &mut LogState, writer: &mut WalTransaction| {
+        assert!(log.place_page(writer, page(1), 511, None).is_err());
+    };
+    assert_eq!(mark_behind(refuse), Some(page(4)));
+
+    // It does not fit from the moment the page is on its way.
+    let mut log = log_of(&[1, 2], 2);
+    let mut writer = new_writer(&mut log);
+    write(&mut log, &mut writer, 1, None);
+    log.begin_commit(&mut writer, 2).unwrap();
+    place(&log, &mut writer, 1, None).unwrap();
+    let last = PagePlace::Append { frame: 4, before: checksum_of(3), last_page: None };
+    assert_eq!(place(&log, &mut writer, 3, Some(3)), Ok(last));
+}
+
+/// Writes the pages `appended` and then `committed` with a database of 9 pages into `log`.
+fn write_commit(log: &mut LogState, appended: &[u32], committed: &[u32]) -> WalTransaction {
+    let mut writer = new_writer(log);
+    for number in appended {
+        write(log, &mut writer, *number, None);
+    }
+    assert!(log.begin_commit(&mut writer, committed.len()).unwrap().is_some());
+    for (i, number) in committed.iter().enumerate() {
+        write(log, &mut writer, *number, (i + 1 == committed.len()).then_some(9));
+    }
+    writer
+}
+
+/// The plan with a frame for each of `pages` behind the frame `before`, of which the last commits.
+fn seal_plan(before: u32, pages: &[u32]) -> SealPlan {
+    let last = before + pages.len() as u32;
+    let frames = (before + 1..=last)
+        .zip(pages)
+        .map(|(frame, number)| {
+            let last_page = (frame == last).then(|| page(9));
+            (frame, FrameHeader { page: page(*number), last_page })
+        })
+        .collect();
+    SealPlan { before, frames }
+}
+
+/// `walRewriteChecksums` of `wal.c`, which here also writes the mark that commits into a frame that is there already.
+fn check_seal_plans() {
+    let cases: [(&[u32], &[u32], Option<SealPlan>); 11] = [
+        // The last page is new and carries the mark.
+        (&[], &[1], None),
+        (&[1, 3], &[4, 5], None),
+        // It is new, but a header before it does not fit.
+        (&[1, 3, 1], &[4], Some(seal_plan(2, &[1, 3, 4]))),
+        (&[1, 3], &[3, 4], Some(seal_plan(3, &[3, 4]))),
+        // It goes over the last frame, or over another one.
+        (&[1, 3], &[3], Some(seal_plan(3, &[3]))),
+        (&[1, 3], &[1], Some(seal_plan(2, &[1, 3]))),
+        (&[], &[1, 3, 1], Some(seal_plan(2, &[1, 3]))),
+        // There is none.
+        (&[1, 3], &[], Some(seal_plan(3, &[3]))),
+        (&[1, 3, 4, 3], &[], Some(seal_plan(3, &[3, 4]))),
+        // The first of the headers counts, whichever page came first.
+        (&[1, 3, 4, 3, 1], &[], Some(seal_plan(2, &[1, 3, 4]))),
+        (&[1, 3, 4, 1, 3], &[], Some(seal_plan(2, &[1, 3, 4]))),
+    ];
+    for (appended, committed, expected) in cases {
+        let mut log = log_of(&[1, 2], 2);
+        let mut writer = write_commit(&mut log, appended, committed);
+        let context = (appended, committed);
+        assert_eq!(log.plan_seal(&writer, page(9)), expected, "{:?}", context);
+
+        // The next transaction goes on from the checksum behind the seal.
+        let frame = log.pages_behind(0).len() as u32;
+        let mut checksum = checksum_of(frame);
+        if expected.is_some() {
+            checksum = Checksum::from_words(7, 7);
+            log.note_seal(&mut writer, checksum);
+            assert_eq!(log.plan_seal(&writer, page(9)), None, "{:?}", context);
+        }
+        log.note_commit(&mut writer, page(9));
+        assert_eq!(log.committed(), LogPlace { frame, checksum }, "{:?}", context);
+        assert_eq!(log.plan_seal(&writer, page(9)), None);
+        begin_write(&mut log, &mut writer, 512).unwrap();
+        assert_eq!(log.plan_seal(&writer, page(9)), None);
+        let next = PagePlace::Append { frame: frame + 1, before: checksum, last_page: None };
+        assert_eq!(place(&log, &mut writer, 1, None), Ok(next), "{:?}", context);
+    }
+}
+
+/// The first frame of a log has the header of the log before it.
+fn check_seal_of_new_log() {
+    let mut log = LogState::empty();
+    let writer = write_commit(&mut log, &[1, 3], &[1]);
+    assert_eq!(log.plan_seal(&writer, page(9)), Some(seal_plan(0, &[1, 3])));
+    let mut log = LogState::empty();
+    let writer = write_commit(&mut log, &[1], &[]);
+    assert_eq!(log.plan_seal(&writer, page(9)), Some(seal_plan(0, &[1])));
+}
+
+/// Without a page and a frame nothing is committed, so another transaction of the same begin can write.
+fn check_empty_commits() {
+    let mut log = log_of(&[1, 2], 2);
+    log.note_preparation();
+    let mut other = log.begin_read();
+    let mut writer = new_writer(&mut log);
+    assert_eq!(log.begin_commit(&mut writer, 0), Ok(None));
+    assert_eq!(log.begin_append(&writer), Err(WriteRefusal::NotWriting));
+    assert_eq!(log.begin_commit(&mut writer, 0), Err(WriteRefusal::NotWriting));
+    assert_eq!(log.roll_back(&mut writer), Err(WriteRefusal::NotWriting));
+    assert_eq!((log.committed().frame, log.preparation()), (2, Preparation::Done));
+    begin_write(&mut log, &mut other, 512).unwrap();
+
+    // A frame is enough, and so is a page.
+    write(&mut log, &mut other, 1, None);
+    assert_eq!(log.begin_commit(&mut other, 0), Ok(Some(WalSync::Commits)));
+    log.roll_back(&mut other).unwrap();
+    begin_write(&mut log, &mut other, 512).unwrap();
+    assert_eq!(log.begin_commit(&mut other, 1), Ok(Some(WalSync::Commits)));
+}
+
+/// How far a transaction came before its rollback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Undone {
+    Appended,
+    FailedWrite,
+    BegunCommit,
+}
+
+/// Only a commit that began can have left a frame that commits, and only in a log whose header is in the file.
+fn check_rollbacks() {
+    let cases = [
+        (Preparation::Done, Undone::Appended, None, Preparation::Done),
+        (Preparation::Done, Undone::FailedWrite, None, Preparation::Done),
+        (Preparation::Done, Undone::BegunCommit, Some(WalSync::Checkpoints), Preparation::Cut),
+        // The file could not be prepared for the first page.
+        (Preparation::Cut, Undone::BegunCommit, Some(WalSync::Checkpoints), Preparation::Cut),
+        (Preparation::Header, Undone::BegunCommit, None, Preparation::Header),
+    ];
+    for (prepared, undone, cut_at, preparation) in cases {
+        let context = (prepared, undone);
+        let mut log = if prepared == Preparation::Header { LogState::empty() } else { log_of(&[1, 2], 2) };
+        if prepared == Preparation::Done {
+            log.note_preparation();
+        }
+        let mut writer = log.begin_read();
+        log.begin_write(&mut writer, geometry(512, 0), WalSync::Checkpoints, RANDOM).unwrap();
+        let committed = log.committed();
+        let seen = [1, 3].map(|number| log.find_frame(&writer, page(number)));
+        if prepared == Preparation::Done {
+            write(&mut log, &mut writer, 1, None);
+            write(&mut log, &mut writer, 3, None);
+        }
+        match undone {
+            Undone::Appended => {}
+            Undone::FailedWrite => _ = place(&log, &mut writer, 1, None).unwrap(),
+            Undone::BegunCommit => _ = log.begin_commit(&mut writer, 1).unwrap(),
+        }
+        assert_eq!(log.roll_back(&mut writer), Ok(cut_at), "{:?}", context);
+        assert_eq!((log.preparation(), log.committed()), (preparation, committed), "{:?}", context);
+        assert_eq!([1, 3].map(|number| log.find_frame(&writer, page(number))), seen, "{:?}", context);
+        assert!(log.pages_behind(committed.frame).is_empty(), "{:?}", context);
+        assert_eq!(log.roll_back(&mut writer), Err(WriteRefusal::NotWriting));
+
+        // It saw the last commit all the time, so it can write again, as if nothing was.
+        begin_write(&mut log, &mut writer, 512).unwrap();
+        let LogPlace { frame, checksum: before } = log.committed();
+        let first = PagePlace::Append { frame: frame + 1, before, last_page: Some(page(1)) };
+        assert_eq!(place(&log, &mut writer, 1, Some(1)), Ok(first), "{:?}", context);
+    }
+}
+
+/// A log of two committed frames whose file is prepared, and both files settled.
+fn settled_log() -> LogState {
+    let mut log = log_of(&[1, 2], 2);
+    log.note_preparation();
+    log.note_settling();
+    log
+}
+
+/// A transaction that sees the last commit of `log` and writes at `sync`.
+fn writer_at(log: &mut LogState, sync: WalSync) -> WalTransaction {
+    let mut writer = log.begin_read();
+    log.begin_write(&mut writer, geometry(512, 0), sync, RANDOM).unwrap();
+    writer
+}
+
+/// Behind an open, whether the log is empty or recovered, and behind each step at `WalSync::Never`, the first step
+/// above that level settles.
+fn check_settling() {
+    let opened: [fn() -> LogState; 3] =
+        [LogState::empty, || LogRecovery::start(header()).finish(), || log_of(&[1, 2], 2)];
+    for (i, open) in opened.into_iter().enumerate() {
+        for level in [WalSync::Checkpoints, WalSync::Commits] {
+            let mut log = open();
+            assert!(!log.begin_step(WalSync::Never), "{:?}", (i, level));
+            // Until the caller notes it, as after a sync that failed, it is asked again.
+            for _ in 0..2 {
+                assert!(log.begin_step(level), "{:?}", (i, level));
+            }
+            log.note_settling();
+            for later in [WalSync::Checkpoints, WalSync::Commits, level] {
+                assert!(!log.begin_step(later), "{:?}", (i, level, later));
+            }
+            assert!(!log.begin_step(WalSync::Never), "{:?}", (i, level));
+            assert!(log.begin_step(level), "{:?}", (i, level));
+        }
+    }
+}
+
+/// Beside a transaction that writes, a checkpoint at a higher level settles the files. Each step of the transaction
+/// that writes to a file takes that back at `WalSync::Never`, and at no other level.
+fn check_settling_beside_writer() {
+    type Work = fn(&mut LogState, &mut WalTransaction);
+    let steps: [(Work, bool); 6] = [
+        (|log, writer| _ = log.begin_append(writer).unwrap(), true),
+        (|log, writer| _ = log.begin_commit(writer, 1).unwrap(), true),
+        // Without a page and a frame nothing is written.
+        (|log, writer| assert_eq!(log.begin_commit(writer, 0), Ok(None)), false),
+        // Before a commit began, a rollback writes nothing either.
+        (|log, writer| assert_eq!(log.roll_back(writer), Ok(None)), false),
+        // The rollback of a commit cuts the file.
+        (
+            |log, writer| {
+                log.begin_commit(writer, 1).unwrap();
+                log.note_settling();
+                assert!(log.roll_back(writer).unwrap().is_some());
+            },
+            true,
+        ),
+        // One that is refused writes nothing.
+        (
+            |log, writer| {
+                log.begin_commit(writer, 1).unwrap();
+                log.note_settling();
+                assert_eq!(log.begin_append(writer), Err(WriteRefusal::NotWriting));
+                assert_eq!(log.begin_commit(writer, 1), Err(WriteRefusal::NotWriting));
+            },
+            false,
+        ),
+    ];
+    for sync in [WalSync::Never, WalSync::Checkpoints, WalSync::Commits] {
+        for (i, (step, has_written)) in steps.into_iter().enumerate() {
+            let mut log = settled_log();
+            let mut writer = writer_at(&mut log, sync);
+            step(&mut log, &mut writer);
+            let is_unsettled = has_written && sync == WalSync::Never;
+            assert_eq!(log.begin_step(WalSync::Checkpoints), is_unsettled, "{:?}", (i, sync));
+        }
+    }
+}
+
+/// A commit at `WalSync::Checkpoints` waits for the log only behind a checkpoint at `WalSync::Never`.
+fn check_synced_commits() {
+    let cases = [
+        (WalSync::Never, false, false),
+        (WalSync::Never, true, false),
+        (WalSync::Checkpoints, false, false),
+        (WalSync::Checkpoints, true, true),
+        (WalSync::Commits, false, true),
+        (WalSync::Commits, true, true),
+    ];
+    for (sync, has_checkpoint, is_synced) in cases {
+        let mut log = settled_log();
+        let mut writer = writer_at(&mut log, sync);
+        if has_checkpoint {
+            assert!(!log.begin_step(WalSync::Never));
+        }
+        log.begin_commit(&mut writer, 1).unwrap();
+        write(&mut log, &mut writer, 1, Some(2));
+        assert_eq!(log.is_commit_synced(&writer), is_synced, "{:?}", (sync, has_checkpoint));
+        log.note_commit(&mut writer, page(2));
+        // The sync of the log leaves the database file to settle.
+        let is_unsettled = has_checkpoint || sync == WalSync::Never;
+        assert_eq!(log.begin_step(WalSync::Commits), is_unsettled, "{:?}", (sync, has_checkpoint));
+    }
+}
