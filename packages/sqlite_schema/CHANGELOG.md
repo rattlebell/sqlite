@@ -27,6 +27,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `ModuleTable` has the field `handle`, the `VirtualTable` of `sqlite_vm`, and `DeclaredTable::handle` gives it back.
     `ModuleCall` is the `DeclaredTable` with its `ModuleWork`: `Create`, `Destroy`, or `Rename`. `ModuleTable`,
     `DeclaredTable`, and `ModuleCall` have no comparison any more.
+  - A COLLATE behind the first value of a row counts in what compares the outcome of the row, as in SQLite: `y = ((1, 2)
+    IS (1, 2 COLLATE rtrim))` compares by `BINARY`, whatever the collation of `y` is.
   - `QueryFault::IndexOfRecursion` is `QueryFault::NoQuerySolution`.
   - `ComputedColumns` finds the faults of generated columns and the order they are computed in, and
     `BoundTable::fits_rows_of` whether the rows of one table can go into another one as they are.
