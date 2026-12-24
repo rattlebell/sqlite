@@ -1,9 +1,9 @@
 //! `INSERT INTO a SELECT * FROM b`: where SQLite copies the rows of a table as they are.
 
-use rattlebell__sqlite_schema::{Authorization, BoundInsert, BoundStatement, InsertedValue, RowTransfer, ValuePosition};
+use rattlebell__sqlite_schema::{Authorization, InsertedValue, RowTransfer, ValuePosition};
 use rattlebell__sqlite_vm::DatabaseId;
 
-use crate::sqlite_schema::support::{writable, TestAuthorizer, TestConnection};
+use crate::sqlite_schema::support::{table_line, writable, TestAuthorizer, TestConnection};
 
 const SCHEMA: [&str; 23] = [
     "CREATE TABLE plain(x, z)",
@@ -33,6 +33,9 @@ const SCHEMA: [&str; 23] = [
 
 pub fn run() {
     check_statements();
+    check_unread_parts();
+    check_declared_collations();
+    check_generated_names();
     check_hidden_sources();
     check_foreign_keys();
     check_shared_trees();
@@ -40,13 +43,6 @@ pub fn run() {
     check_shapes();
     check_indexes();
     check_refused_definitions();
-}
-
-fn insert_of(connection: &TestConnection, statement: &str) -> BoundInsert {
-    match connection.bound(statement) {
-        BoundStatement::Insert(insert) => *insert,
-        other => panic!("no INSERT: {}: {:?}", statement, other),
-    }
 }
 
 /// How the rows of `source` go into `target`. `None` stands too for an INSERT that is refused, as one is that has to
@@ -58,7 +54,7 @@ fn transfer_between(connection: &TestConnection, target: &str, source: &str) -> 
             assert!(error.to_string().ends_with("values were supplied"), "{}: {}", statement, error);
             None
         }
-        None => insert_of(connection, &statement).transfer,
+        None => connection.insert(&statement).transfer,
     }
 }
 
@@ -107,11 +103,102 @@ fn check_statements() {
         ("INSERT INTO v SELECT * FROM other", None),
         ("INSERT INTO f SELECT * FROM other", None),
     ] {
-        let transfer = insert_of(&connection, statement).transfer;
+        let transfer = connection.insert(statement).transfer;
         assert_eq!(transfer.map(|transfer| transfer.needs_empty_target), expected, "{}", statement);
     }
     let transfer = transfer_between(&connection, "plain", "other");
     assert_eq!(transfer.map(|transfer| transfer.source.table.name.to_string()).as_deref(), Some("other"));
+}
+
+/// SQLite looks for the copy before it looks any name up. Where the copy always happens, it reads nothing else of the
+/// statement, whatever that names.
+pub fn check_unread_parts() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE plain(x, z)",
+        "CREATE TABLE other(x, z)",
+        "CREATE TABLE replacing(x NOT NULL ON CONFLICT REPLACE DEFAULT (absent()), z)",
+        "CREATE TABLE filled(x NOT NULL, z)",
+    ]);
+    for statement in [
+        "INSERT INTO replacing SELECT * FROM filled",
+        "INSERT INTO plain SELECT * FROM other WINDOW w AS () ON CONFLICT (nope) DO NOTHING",
+        "INSERT INTO plain SELECT * FROM other WINDOW w AS () ON CONFLICT (x) DO UPDATE SET nope = 1",
+        "INSERT INTO plain SELECT * FROM other WINDOW w AS (ORDER BY nope)",
+        "INSERT INTO plain SELECT * FROM other HAVING 1",
+        "INSERT INTO plain SELECT * FROM other HAVING nope",
+        "INSERT INTO plain SELECT * FROM other HAVING nope ON CONFLICT (nope) DO NOTHING",
+    ] {
+        connection.check_refusal(statement, None);
+        let insert = connection.insert(statement);
+        assert_eq!(insert.transfer.map(|transfer| transfer.needs_empty_target), Some(false), "{}", statement);
+        assert!(insert.upserts.is_empty(), "{}", statement);
+    }
+
+    // Where SQLite may have to look at each row, it reads all of it.
+    let having = Some("HAVING clause on a non-aggregate query");
+    for (statement, message) in [
+        ("INSERT INTO replacing(x, z) SELECT * FROM filled", Some("unknown function: absent()")),
+        (
+            "INSERT OR FAIL INTO plain SELECT * FROM other WINDOW w AS () ON CONFLICT (nope) DO NOTHING",
+            Some("no such column: nope"),
+        ),
+        (
+            "INSERT INTO plain(x, z) SELECT * FROM other WINDOW w AS () ON CONFLICT (nope) DO NOTHING",
+            Some("no such column: nope"),
+        ),
+        ("INSERT OR FAIL INTO plain SELECT * FROM other HAVING 1", having),
+        ("INSERT OR FAIL INTO plain SELECT * FROM other HAVING nope", having),
+        ("INSERT INTO plain(x, z) SELECT * FROM other HAVING 1", having),
+        ("INSERT INTO plain(x, z) SELECT * FROM other HAVING nope", having),
+    ] {
+        connection.check_refusal(statement, message);
+    }
+}
+
+/// A column with `COLLATE binary` is another one than a column without a COLLATE, though both compare alike.
+/// `sqlite3ColumnColl` in `build.c`.
+pub fn check_declared_collations() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE declared(x COLLATE binary, g AS (x + 1))",
+        "CREATE TABLE upper(x COLLATE BINARY, g AS (x + 1))",
+        "CREATE TABLE bare(x, g AS (x + 1))",
+        "CREATE TABLE declared_indexed(x COLLATE binary)",
+        "CREATE INDEX d ON declared_indexed(x)",
+        "CREATE TABLE upper_indexed(x COLLATE BINARY)",
+        "CREATE INDEX u ON upper_indexed(x)",
+        "CREATE TABLE bare_indexed(x)",
+        "CREATE INDEX b ON bare_indexed(x)",
+    ]);
+    for (target, source, refusal) in [
+        ("declared", "bare", Some("table declared has 1 columns but 2 values were supplied")),
+        ("bare", "declared", Some("table bare has 1 columns but 2 values were supplied")),
+        ("declared", "upper", None),
+        ("upper", "declared", None),
+    ] {
+        connection.check_refusal(&format!("INSERT INTO {} SELECT * FROM {}", target, source), refusal);
+    }
+    let fits = |target, source| transfer_between(&connection, target, source).is_some();
+    assert!(!fits("declared_indexed", "bare_indexed") && !fits("bare_indexed", "declared_indexed"));
+    assert!(fits("declared_indexed", "upper_indexed") && fits("upper_indexed", "declared_indexed"));
+}
+
+/// SQLite keeps `AS (x)` as `AS (+x)`. `sqlite3AddGenerated` in `build.c`.
+pub fn check_generated_names() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE named(x, g AS (x))",
+        "CREATE TABLE plus(x, g AS (+x))",
+        "CREATE TABLE minus(x, g AS (-x))",
+    ]);
+    for (target, source, is_transferred) in [
+        ("named", "plus", true),
+        ("plus", "named", true),
+        ("named", "minus", false),
+        ("minus", "named", false),
+        ("minus", "plus", false),
+    ] {
+        let transfer = transfer_between(&connection, target, source);
+        assert_eq!(transfer.is_some(), is_transferred, "{} and {}", target, source);
+    }
 }
 
 /// What the authorizer hides goes in as NULL, so that each row is another one than that of the source.
@@ -141,7 +228,7 @@ fn check_foreign_keys() {
 
 /// Only a damaged schema gives one tree to two tables. Those of two databases are never the same.
 fn check_shared_trees() {
-    let table = |name: &str, page: u32| format!("table|{}|{}|{}|CREATE TABLE {}(x, y)", name, name, page, name);
+    let table = |name: &str, page: usize| table_line(name, page, "(x, y)");
     let index = |name: &str, table: &str, page: u32| {
         format!("index|{}|{}|{}|CREATE INDEX {} ON {}(x)", name, table, page, name, table)
     };
@@ -171,9 +258,9 @@ fn check_generated_columns() {
     ]);
     use InsertedValue::{Generated, Given};
     let [first, second, third] = [0, 1, 2].map(ValuePosition::new);
-    let copied = insert_of(&connection, "INSERT INTO a SELECT * FROM b");
+    let copied = connection.insert("INSERT INTO a SELECT * FROM b");
     assert_eq!(copied.values, [Given(first), Generated, Given(third)]);
-    let inserted = insert_of(&connection, "INSERT INTO a SELECT * FROM plain");
+    let inserted = connection.insert("INSERT INTO a SELECT * FROM plain");
     assert_eq!(inserted.values, [Given(first), Generated, Given(second)]);
     let refusal = Some("table a has 2 columns but 3 values were supplied");
     connection.check_refusal("INSERT OR REPLACE INTO a SELECT * FROM b", refusal);
@@ -258,15 +345,10 @@ fn check_indexes() {
 /// Two tables whose definitions hold what the connection lacks or refuses. SQLite compares the trees all the same.
 fn check_refused_definitions() {
     let own_fits = |target: &str, source: &str| {
-        let row = |(name, page): (&str, usize), columns: &str| {
-            format!("table|{}|{}|{}|CREATE TABLE {}({})", name, name, page, name, columns)
-        };
-        // As after `PRAGMA trusted_schema = OFF`, which comes behind the read of the schema.
+        let row = |name: &str, page: usize, columns: &str| table_line(name, page, &format!("({})", columns));
         let mut connection = TestConnection::with_schema(&[]);
-        connection.settings.trusts_schema = true;
-        let rows = [row(("target", 2), target), row(("source", 3), source)];
-        connection.take_rows(writable(DatabaseId::MAIN, "main"), &rows);
-        connection.settings.trusts_schema = false;
+        let rows = [row("target", 2, target), row("source", 3, source)];
+        connection.take_trusted_rows(writable(DatabaseId::MAIN, "main"), &rows);
         transfer_between(&connection, "target", "source").is_some()
     };
     for (target, source, expected) in [
@@ -290,13 +372,11 @@ fn check_refused_definitions() {
 
     // What a file must not call, a table of the temporary database may.
     let mut connection = TestConnection::with_schema(&[]);
-    connection.settings.trusts_schema = true;
     let row = |name: &str, page: usize, checked: &str| {
-        format!("table|{}|{}|{}|CREATE TABLE {}(x, y, CHECK (fts5({})))", name, name, page, name, checked)
+        table_line(name, page, &format!("(x, y, CHECK (fts5({})))", checked))
     };
-    connection.take_rows(writable(DatabaseId::MAIN, "main"), &[row("filed", 2, "x"), row("other", 3, "y")]);
-    connection.take_rows(writable(DatabaseId::TEMPORARY, "temp"), &[row("passing", 2, "x")]);
-    connection.settings.trusts_schema = false;
+    connection.take_trusted_rows(writable(DatabaseId::MAIN, "main"), &[row("filed", 2, "x"), row("other", 3, "y")]);
+    connection.take_trusted_rows(writable(DatabaseId::TEMPORARY, "temp"), &[row("passing", 2, "x")]);
     let fits = |target, source| transfer_between(&connection, target, source).is_some();
     assert!(fits("filed", "passing") && fits("passing", "filed"));
     assert!(!fits("other", "passing") && !fits("passing", "other"));
