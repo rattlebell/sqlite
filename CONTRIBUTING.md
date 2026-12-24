@@ -32,10 +32,10 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    No error holds a path or the content of a database, since both can be personal. `scripts/check.sh` holds the first
    two, and refuses the key `unsafeDependencies`, under which bell takes a dependency too.
 
-   The errors of `sqlite_syntax`, `sqlite_schema`, and `sqlite_json` differ: they hold text of the statement and of the
-   schema, or the path that a function of JSON was given, exactly where the message of SQLite does, since that message
-   is what a program over SQLite shows and compares. Whoever takes such an error treats it as it treats the statement or
-   the argument, which can hold personal data.
+   An error whose `Display` is the message of SQLite differs: it holds text of the statement, of the schema, or of an
+   argument, such as the path that a function of JSON was given, exactly where that message does, since the message is
+   what a program over SQLite shows and compares. The README of its package says so, and whoever takes such an error
+   treats it as it treats the source of that text, which can hold personal data.
 4. **Tests live in `tests/src/<name>.rt`**, outside the package folder, since a pack takes every allowed file below
    it. The module names no dialect: a submodule of `tests/src/main.rt` is in the Rust dialect with it, unless it
    names another, as `lawful.rt` does. Its `pub fn run()` checks known answers from the file format or the grammar of
