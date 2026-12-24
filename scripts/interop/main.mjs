@@ -15,6 +15,7 @@ import { jsonBuildingCases } from './cases/json/building.mjs';
 import { jsonChangingCases } from './cases/json/changing.mjs';
 import { jsonDamageCases } from './cases/json/damage.mjs';
 import { jsonReadingCases } from './cases/json/reading.mjs';
+import { jsonStatementCases } from './cases/json/statements.mjs';
 import { jsonTableCases } from './cases/json/tables.mjs';
 import { lockCases } from './cases/locks.mjs';
 import { logCases } from './cases/logs.mjs';
@@ -51,6 +52,7 @@ const cases = [
   ...jsonChangingCases,
   ...jsonBuildingCases,
   ...jsonAggregateCases,
+  ...jsonStatementCases,
   ...jsonTableCases,
 ];
 
