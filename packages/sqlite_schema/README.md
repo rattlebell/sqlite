@@ -120,7 +120,9 @@ What a planner does with a bound statement:
   `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
 - `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
   an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
-- `BoundTable::fits_rows_of` says whether `INSERT INTO … SELECT *` can copy the rows of a table as they are.
+- `BoundInsert::is_whole_source` marks `INSERT INTO … SELECT * FROM …`, and `BoundTable::fits_rows_of` says whether that
+  can copy the rows of a table as they are. `BoundTable::matching_indexes` names the index of the source for each of the
+  target.
 - `SourceName` is how EXPLAIN QUERY PLAN calls a source or a target.
 - `BoundSource::named_columns` is what SQLite asks whether an index covers a source: `colUsed`. It can hold more than
   the expressions read, since a test for NULL that is answered leaves no column behind. A generated column in it means

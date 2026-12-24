@@ -37,6 +37,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     left that reads them. `BoundUpdate` has it for its target beside a FROM.
   - The query of a `BoundView` holds the WHERE of the statement and so gives only the rows that this keeps. The `filter`
     of the `BoundUpdate` or the `BoundDelete` is asked once more over them.
+  - `BoundInsert` has the field `is_whole_source`, which marks a query that gives one table as it is, and
+    `BoundTable::matching_indexes` names the index of that table for each one of the target.
 
 ### Fixes
 
