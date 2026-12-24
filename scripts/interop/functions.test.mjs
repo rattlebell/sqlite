@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
-  buildAggregateCall, buildCall, buildWindowCall, createLimitCases, findAnswerDifferences, findLimitedDifferences,
-  isSameLength, pickWindowQuestion,
+  buildAggregateCall, buildCall, buildSubtypeCall, buildWindowCall, createLimitCases, findAnswerDifferences,
+  findLimitedDifferences, isSameLength, pickWindowQuestion,
 } from './functions.mjs';
 import { createRandom } from './random.mjs';
 import { toWordSql } from './values.mjs';
@@ -73,6 +73,26 @@ describe('buildCall', () =>
     const { sql } = buildCall({ name: 'hex', words: ['i:1'], answerSql: 'octet_length(v)' });
 
     assert.equal(sql, 'WITH r(v) AS MATERIALIZED (SELECT hex(1)) SELECT octet_length(v) FROM r;');
+  });
+
+  it('puts quotes around the name of an operator for sqlite3 alone', () =>
+  {
+    const { expression, command } = buildCall({ name: '->>', words: ['j:5b5d', 'i:0'] });
+
+    assert.equal(expression, "\"->>\"(json(CAST(x'5b5d' AS TEXT)), 0)");
+    assert.equal(command, 'call binary ->>/2 j:5b5d,i:0');
+  });
+});
+
+describe('buildSubtypeCall', () =>
+{
+  it('asks both programs for the subtype of the same call', () =>
+  {
+    assert.deepEqual(buildSubtypeCall({ name: 'json', words: ['t:31'] }), {
+      expression: "subtype(json(CAST(x'31' AS TEXT)))",
+      sql: "SELECT 'i:' || subtype(json(CAST(x'31' AS TEXT)));",
+      command: 'subtype binary json/1 t:31',
+    });
   });
 });
 
