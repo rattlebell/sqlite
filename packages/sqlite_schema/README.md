@@ -93,26 +93,52 @@ Statements:
 
 - `prepare(text, &catalog, &environment)` takes the first statement of a text and gives a `Prepared` with the `tail`, as
   `sqlite3_prepare_v2` does. It changes nothing.
-- `PreparedStatement` holds a `BoundStatement`, the parameters, the databases it uses with the cookie of each, and what
-  its parts share: the common tables and the programs of triggers and foreign keys.
+- `PreparedStatement` holds a `BoundStatement`, the parameters, the databases it uses with the cookie of each, what its
+  parts share: the common tables and the programs of triggers and foreign keys, and for its planner the `Numbering` and
+  the `SchemaSettings` it was bound under.
 - `BoundSelect`, `BoundInsert`, `BoundUpdate`, and `BoundDelete` are trees in which every name is bound. `SchemaPlan`
   says what CREATE, DROP, and ALTER TABLE have to do, database by database.
 - `SchemaError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte
   `sqlite3_error_offset` gives.
 
+What a planner does with a bound statement:
+
+- `BoundExpression<Q>` and all that stands in one take the form of a query as `Q`, which is a `BoundSelect` in what
+  `prepare` gives. `try_map_parts` puts others in place of the operands and the query of one expression by a `PartMap`,
+  and so turns a tree into one over the queries of a planner.
+- `parts` gives what stands right below a `BoundExpression` or a `BoundSelect`, each as a `TreePart`: an expression or a
+  query. `operands`, `subquery`, and `levels` say more of an expression.
+- `descent` of either is an iterator over the whole tree, the `Descent`, with the `ExpressionPosition` of each part, and
+  `Descent::expressions` leaves the queries out. `expressions_outside_queries` enters none and takes any form of them.
+- `try_rewrite` of either changes the whole tree where it stands, by one closure over each `TreePartMut`. `parts_mut`
+  gives the parts of one step. A copy of a tree shares what no change reaches.
+- `Element` and `IfMatched` are kinds of expressions that a planner makes and `prepare` never gives.
+- `Numbering` gives new sources and queries their numbers, and `renew` copies a query so that it can stand beside the
+  first one. `read_common_tables` says which common tables the copy reads once more.
+- `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
+  decides an AND or an OR, and `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
+- `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
+  an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
+- `BoundTable::fits_rows_of` says whether `INSERT INTO … SELECT *` can copy the rows of a table as they are.
+- `SourceName` is how EXPLAIN QUERY PLAN calls a source or a target.
+
 What the caller hands in, an `Environment`:
 
 - `Functions` finds the function of a call. The `FunctionRegistry` of `sqlite_functions` is one.
 - `Collations` finds a collation, the three of SQLite among them. `BuiltInCollations` finds these three alone.
-- `Modules` gives the virtual tables, each as a `ModuleTable`: the `TableDeclaration` of `sqlite_vm` and whether the
-  table takes writes, both as its connected `VirtualTable` has them, and `row_key`, the column of a table with a rowid
-  that the module declares INTEGER PRIMARY KEY, as `sqlite_dbpage` does with `pgno`. `table_info` and `table_xinfo` show
-  that one as the key, and it is no name of the rowid. `ModuleRequest` names a table by the texts of the schema, which
-  need not be UTF-8, and the connection finds the table by them. `NoModules` is for a connection without any. A bound
-  statement holds the `DeclaredTable` made of it, with the declaration in it: `has_constraint_support` is no matter of
-  this package, and the planner reads it there. A declaration with more columns than `SchemaSettings::limits` allows or
-  with a NUL in a text is `vtable constructor failed`, and so is a `row_key` that is no column or stands beside the key
-  of a table WITHOUT ROWID, and a table WITHOUT ROWID that takes writes with a key of several columns.
+- `Modules` gives the virtual tables, each as a `ModuleTable`: the handle that programs name it by, a `VirtualTable` of
+  `sqlite_vm`, its `TableDeclaration` and whether it takes writes, both as the connected handle has them, and `row_key`,
+  the column of a table with a rowid that the module declares INTEGER PRIMARY KEY, as `sqlite_dbpage` does with `pgno`.
+  `table_info` and `table_xinfo` show that one as the key, and it is no name of the rowid. `ModuleRequest` names a table
+  by the texts of the schema, which need not be UTF-8, and the connection finds the table by them. `NoModules` is for a
+  connection without any. A bound statement holds the `DeclaredTable` made of it, with the handle and the declaration in
+  it: `has_constraint_support` is no matter of this package, and the planner reads it there. A `ModuleCall` of a
+  `SchemaPlan` has the `DeclaredTable` too, and its `ModuleWork` says what becomes of the handle. For CREATE VIRTUAL
+  TABLE it is a new one, which `Instruction::VirtualCreate` connects and the connection keeps. DROP TABLE and a rename
+  ask for the table as every statement over it does, so without its module they are `no such module`, as in SQLite. A
+  declaration with more columns than `SchemaSettings::limits` allows
+  or with a NUL in a text is `vtable constructor failed`, and so is a `row_key` that is no column or stands beside the
+  key of a table WITHOUT ROWID, and a table WITHOUT ROWID that takes writes with a key of several columns.
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
 - `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
 
@@ -120,8 +146,10 @@ Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. What a 
 consists of can hold a function, a collation, or an `f64`, so these types have no comparison; the ids, `ColumnIndex`,
 `IndexPosition`, `ForeignKeyPosition`, `ValuePosition`, `BoundColumn`, `RowReference`, `RowField`, `QueryOrigin`,
 `RowForm`, `IndexChoice`, `Recursion`, `InsertedValue`, `UniqueKey`, `RowProgramOrigin`, `AnalyzedIndexes`, `NewTreeId`,
-`NewTree`, `AddedRow`, `ChangedRow`, and `ModuleCall` have one. `Environment` holds traits. `PragmaRows` holds values, so
-it has the loose `PartialEq` alone.
+`NewTree`, `AddedRow`, `ChangedRow`, `SourceName`, and `Numbering` have one. `ValueType` holds a collation as well.
+`ModuleTable`, `DeclaredTable`, and `ModuleCall` hold the handle of a virtual table, and so a module. `TreePart`,
+`TreePartMut`, and `Descent` hold parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it has the
+loose `PartialEq` alone.
 
 ## What the packages above can rest on
 
@@ -131,17 +159,18 @@ it has the loose `PartialEq` alone.
 - **No name is left to look up.** A column is a `SourceId` with a place in the table, a star is written out, a view and
   a common table are queries, and an operator that is a function, such as LIKE or `->`, is a call. `CommonTableId` and
   `RowProgramId` are places in the lists of the statement.
-- **One source can stand twice.** Where the alias of a result stands for its expression, the subqueries in it are there
-  twice with the same `SourceId`s, so whoever plans both opens cursors for each.
+- **No source stands twice.** Each source and each query of a statement has a number of its own, also where a view is
+  read twice, the alias of a result stands for its expression, or several calls name one window. Whoever copies a part
+  of a statement keeps it so with `Numbering::renew`.
 - **Conversions and collations are settled.** Each comparison has its `ComparisonRule`, which says what both sides are
   converted by and what they compare by. A collation the connection lacks is an error only once it compares:
   `BoundCollation::require` gives it.
 - **What a definition gets wrong counts late.** SQLite takes a table whose CHECK calls a function that is not there, and
   refuses the INSERT. So such an expression is `BoundExpressionKind::MissingFunction` or `Refused`, and the planner
-  raises the fault once it writes instructions for it. A table with either can still be read. Only the DEFAULTs that an
-  INSERT or an UPDATE takes are judged here.
+  raises the fault once it writes instructions for it. A table with either can still be read. The first keeps its name
+  and its arguments, the second its fault alone. Only the DEFAULTs that an INSERT or an UPDATE takes are judged here.
 - **Generated columns can loop.** SQLite looks for a loop only when it makes a table, so a stored schema can hold one.
-  Whoever computes generated columns has to notice, and gives `DefinitionFault::GeneratedColumnLoop`.
+  Whoever computes generated columns asks `ComputedColumns` first, which gives `DefinitionFault::GeneratedColumnLoop`.
 - **A change says what each row sets off.** `RowEffects` names the triggers and the foreign keys in the order of SQLite,
   apart for a new or changed row, for the row an upsert updates, and in `replaced` for a row that a constraint of
   REPLACE removes. A foreign key without a parent to look in is there with `None`, and one that the change cannot break
@@ -225,14 +254,16 @@ database, and `common_table_sources` 50,000 sources before a statement reads one
 limit. Beside them:
 
 - **The size of a bound statement.** A statement has at most 1,000,000 bound expressions and sources, with those of the
-  views, common tables, and triggers it uses, else `TooLarge`. SQLite has no such bound: a dozen views that each read
-  the one before it twice are small texts and a tree without end.
-- **The depth of a bound statement.** Expressions and queries nest at most 14,000 levels, with those of the views, else
-  `TreeTooDeep`, so that nothing which goes down the tree overflows a stack of 8 MB. An expression counts for one to
-  three levels, a query in an expression for 5, one over a window for 5 more, and a query behind FROM, a view, or a
-  common table for 9, each as the room it takes on the stack. All that SQLite takes stays below, but for views that nest
-  where it measures only in part, as said in "What differs from SQLite". Views and queries past its own limits can get
-  this error in place of the one of SQLite.
+  views, common tables, and triggers it uses, else `TooLarge`. What an alias or the name of a window stands for counts
+  at each place. SQLite has no such bound: a dozen views that each read the one before it twice are small texts and a
+  tree without end.
+- **The depth of a bound statement.** Expressions and queries nest at most 14,000 levels, `MAXIMUM_DEPTH`, with those of
+  the views, else `TreeTooDeep`, so that nothing which goes down the tree overflows a stack of 8 MB. An expression
+  counts for one to three levels, a query in an expression for 5, one over a window for 5 more, and a query behind FROM,
+  a view, or a common table for 9, each as the room it takes on the stack. A caller of `try_map_parts` that goes down
+  with calls of its own has to keep to that room; the walks and `try_rewrite` need no stack. All that SQLite takes stays
+  below, but for views that nest where it measures only in part, as said in "What differs from SQLite". Views and
+  queries past its own limits can get this error in place of the one of SQLite.
 - **The size of a schema.** The rows of a schema table cannot be longer than its file. The copies of keys and names that
   its indexes make take at most 100 MB, else `IndexesTooLarge`.
 - Every map over names is an ordered one, so no choice of names makes a lookup slow.

@@ -1,0 +1,191 @@
+#![dialect(Rust)]
+
+//! Whether the rows of one table are rows of another one as they are. `xferOptimization` in `insert.c`.
+
+use rattlebell__sqlite_syntax::{Expression, ExpressionKind, Text};
+use rattlebell__sqlite_vm::StrictType;
+
+use crate::bound::expression::{BoundExpression, BoundExpressionKind, RowField};
+use crate::bound::likeness::Likeness;
+use crate::bound::table::{BoundIndex, BoundTable};
+use crate::definition::index::IndexValue;
+use crate::definition::names::is_rowid_name;
+use crate::definition::table::{Column, ColumnValue, Table};
+use crate::definition::DefinedExpression;
+use crate::walk::{look_for_query, search, Look, Node};
+
+impl BoundTable {
+    /// Whether each row of `source`, with its entries in the indexes, can go into this table as it is, so that nobody
+    /// has to look into it: both have the same columns, generated columns, and CHECK constraints, and `source` has
+    /// every index of this one. What the statement and the foreign keys have to do with it is left to the caller.
+    pub fn fits_rows_of(&self, source: &BoundTable) -> bool {
+        has_fitting_columns(&self.table, &source.table) && has_fitting_expressions(self, source)
+    }
+}
+
+fn has_fitting_columns(target: &Table, source: &Table) -> bool {
+    target.has_rowid() == source.has_rowid()
+        && target.columns.len() == source.columns.len()
+        && target.rowid_alias() == source.rowid_alias()
+        && (source.is_strict() || !target.is_strict())
+        && target.columns.iter().zip(&source.columns).enumerate().all(|(place, (target, source))| {
+            is_fitting_column(target, source, place == 0)
+        })
+}
+
+fn is_fitting_column(target: &Column, source: &Column, is_first: bool) -> bool {
+    let has_fitting_type =
+        matches!(target.strict_type, None | Some(StrictType::Any)) || target.strict_type == source.strict_type;
+    let has_fitting_value = match (&target.value, &source.value) {
+        // A row that was written before the column was added has the DEFAULT of its table. The first column never is
+        // added.
+        (ColumnValue::Given { default: target }, ColumnValue::Given { default: source }) => {
+            let has_same_text = match (target, source) {
+                (Some(target), Some(source)) => target.text == source.text,
+                (target, source) => target.is_none() && source.is_none(),
+            };
+            is_first || has_same_text
+        }
+        (ColumnValue::Generated { storage: target, .. }, ColumnValue::Generated { storage: source, .. }) => {
+            target == source
+        }
+        _ => false,
+    };
+    has_fitting_type
+        && has_fitting_value
+        && target.affinity == source.affinity
+        && target.collation.eq_ignore_case(&source.collation)
+        && (target.not_null.is_none() || source.not_null.is_some())
+}
+
+/// An expression of the definition of a table, as it is written and as it is bound.
+struct OwnExpression<'t> {
+    table: &'t Table,
+    defined: &'t DefinedExpression,
+    bound: &'t BoundExpression,
+}
+
+impl OwnExpression<'_> {
+    /// Whether it gives what that of another table gives for the same row.
+    ///
+    /// Of one that SQLite refuses nothing is bound, but SQLite compares the two trees all the same. So here they are the
+    /// same where one text stands over columns of the same names. A table of the temporary database can hold bound what
+    /// is refused in a file.
+    fn is_same(&self, other: &OwnExpression<'_>) -> bool {
+        match (&self.bound.kind, &other.bound.kind) {
+            (BoundExpressionKind::Refused(_), _) | (_, BoundExpressionKind::Refused(_)) => {
+                let mut columns = self.table.columns.iter().zip(&other.table.columns);
+                self.defined.text == other.defined.text
+                    && columns.all(|(left, right)| left.name.eq_ignore_case(&right.name))
+                    && !search(&self.defined.expression, look_for_unlike).is_found
+            }
+            _ => self.bound.likeness(other.bound) == Likeness::Same,
+        }
+    }
+
+    /// Whether it reads the rowid, which one that SQLite refuses does by a name that no column has.
+    fn names_rowid(&self) -> bool {
+        if matches!(self.bound.kind, BoundExpressionKind::Refused(_)) {
+            let is_column = |name: &Text| self.table.columns.iter().any(|column| column.name.eq_ignore_case(name));
+            let look_for_rowid = |node| match node {
+                Node::Expression(Expression { kind: ExpressionKind::Column(reference), .. })
+                    if is_rowid_name(reference.name.text()) && !is_column(reference.name.text()) =>
+                {
+                    Look::Found
+                }
+                _ => Look::Into,
+            };
+            return search(&self.defined.expression, look_for_rowid).is_found;
+        }
+        let is_rowid = |part: &BoundExpression| {
+            matches!(&part.kind, BoundExpressionKind::Column(column) if column.field == RowField::Rowid)
+        };
+        self.bound.descent().expressions().any(|(part, _)| is_rowid(part))
+    }
+}
+
+/// Looks for what `sqlite3ExprCompare` takes for the same as nothing, not even itself: a RAISE or a query.
+fn look_for_unlike<'t>(node: Node<'t>) -> Look<'t> {
+    match node {
+        Node::Expression(Expression { kind: ExpressionKind::Raise(_), .. }) => Look::Found,
+        node => look_for_query(node),
+    }
+}
+
+/// Whether the generated columns, the indexes, and the CHECK constraints of two tables are the same.
+fn has_fitting_expressions(target: &BoundTable, source: &BoundTable) -> bool {
+    generated_columns(target).zip(generated_columns(source)).all(|(left, right)| are_same(left, right))
+        && target.indexes.iter().all(|index| {
+            source.indexes.iter().any(|other| is_fitting_index((&target.table, index), (&source.table, other)))
+        })
+        && has_fitting_checks(target, source)
+}
+
+/// The expression of each column, or `None` for one that is not generated.
+fn generated_columns(table: &BoundTable) -> impl Iterator<Item = Option<OwnExpression<'_>>> {
+    table.table.columns.iter().zip(&table.columns).map(|(column, bound)| match &column.value {
+        ColumnValue::Generated { expression, .. } => {
+            Some(OwnExpression { table: &table.table, defined: expression, bound: bound.value.as_ref()? })
+        }
+        ColumnValue::Given { .. } => None,
+    })
+}
+
+/// `xferCompatibleCheck`. A new rowid can break a constraint that looks at it.
+fn has_fitting_checks(target: &BoundTable, source: &BoundTable) -> bool {
+    let is_same = target.checks.len() == source.checks.len()
+        && checks_of(target).zip(checks_of(source)).all(|(left, right)| left.is_same(&right));
+    target.checks.is_empty()
+        || (is_same && (target.table.rowid_alias().is_some() || !checks_of(target).any(|check| check.names_rowid())))
+}
+
+fn checks_of(table: &BoundTable) -> impl Iterator<Item = OwnExpression<'_>> {
+    let checks = table.table.checks.iter().zip(&table.checks);
+    checks.map(|(check, bound)| OwnExpression { table: &table.table, defined: &check.condition, bound })
+}
+
+/// `xferCompatibleIndex`. Each index stands behind its table.
+fn is_fitting_index(
+    (target_table, target): (&Table, &BoundIndex),
+    (source_table, source): (&Table, &BoundIndex),
+) -> bool {
+    let (left, right) = (&target.index, &source.index);
+    let terms = left.key.iter().chain(&left.payload).zip(right.key.iter().chain(&right.payload));
+    let mut terms = terms.map(|(left, right)| {
+        let is_same_value = match (&left.value, &right.value) {
+            // What the expressions are, the bound ones say.
+            (IndexValue::Expression(_), IndexValue::Expression(_)) => true,
+            (left, right) => left == right,
+        };
+        is_same_value && left.direction == right.direction && left.collation.eq_ignore_case(&right.collation)
+    });
+    left.key.len() == right.key.len()
+        && left.payload.len() == right.payload.len()
+        && left.uniqueness == right.uniqueness
+        && terms.all(|is_same| is_same)
+        && expressions_of(target_table, target)
+            .zip(expressions_of(source_table, source))
+            .all(|(left, right)| are_same(left, right))
+}
+
+/// The expression of each term of the key of an index, or `None` for a column, and behind them that of its filter.
+fn expressions_of<'t>(
+    table: &'t Table,
+    index: &'t BoundIndex,
+) -> impl Iterator<Item = Option<OwnExpression<'t>>> {
+    let terms = index.index.key.iter().map(|term| match &term.value {
+        IndexValue::Expression(defined) => Some(defined),
+        IndexValue::Column(_) | IndexValue::Rowid => None,
+    });
+    let defined = terms.chain(std::iter::once(index.index.filter.as_ref()));
+    defined.zip(index.expressions.iter().chain(std::iter::once(&index.filter))).map(move |(defined, bound)| {
+        Some(OwnExpression { table, defined: defined?, bound: bound.as_ref()? })
+    })
+}
+
+fn are_same(left: Option<OwnExpression<'_>>, right: Option<OwnExpression<'_>>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.is_same(&right),
+        (left, right) => left.is_none() && right.is_none(),
+    }
+}

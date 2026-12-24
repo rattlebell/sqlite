@@ -2,12 +2,13 @@
 
 //! What the name of a column means. `lookupName` in `resolve.c`.
 
+use std::sync::Arc;
+
 use rattlebell__sqlite_format::Value;
-use rattlebell__sqlite_syntax::{ColumnReference, JoinKind, Name, ParseErrorKind, Quoting, Span, Text};
+use rattlebell__sqlite_syntax::{ColumnReference, JoinKind, Name, Quoting, Span, Text};
 use rattlebell__sqlite_vm::{Affinity, DatabaseId};
 
 use crate::bind::access::Permission;
-use crate::bind::comparison::value_count;
 use crate::bind::function::takes_one_row;
 use crate::bind::star::{StarColumn, StarSearch};
 use crate::binder::{Binder, ColumnRole, NameTarget, Place, Scope, TableIdentity, VisibleColumn, VisibleSource};
@@ -15,14 +16,13 @@ use crate::bound::expression::{
     BoundCall, BoundColumn, BoundExpression, BoundExpressionKind, BoundFunction, ExpressionCollation, RowField,
     RowReference,
 };
-use crate::bound::SourceId;
+use crate::bound::{QueryId, SourceId};
 use crate::catalog::Catalog;
 use crate::definition::names::{
     is_named, is_rowid_name, joined_name, known_text, nul_free_text, truth_of_name, NameKey,
 };
 use crate::definition::schema::{database_of_schema_table, schema_table_names};
 use crate::definition::table::ColumnIndex;
-use crate::depth::MAXIMUM_DEPTH;
 use crate::error::name::{DefinitionPlace, FunctionClass, NameFault, ProhibitedPart};
 use crate::error::SchemaError;
 
@@ -102,13 +102,33 @@ struct FoundColumn {
 /// What the expression behind an alias holds.
 #[derive(Default)]
 struct AliasContents {
-    size: usize,
-    depth: u32,
     /// An aggregate over the rows of the query that has the alias.
     aggregate: Option<Text>,
     has_window: bool,
     /// The sources whose rows it names, in order.
     sources: Vec<SourceId>,
+}
+
+impl AliasContents {
+    /// Those of the expression of a result of `query`.
+    fn of(expression: &BoundExpression, query: Option<QueryId>) -> AliasContents {
+        let mut contents = AliasContents::default();
+        for (part, position) in expression.descent().expressions() {
+            match &part.kind {
+                BoundExpressionKind::Aggregate(call) if query == Some(call.owner) => {
+                    contents.aggregate = Some(known_text(call.function.name()));
+                }
+                BoundExpressionKind::Window(_) if !position.is_in_query => contents.has_window = true,
+                BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), .. }) => {
+                    contents.sources.push(*source);
+                }
+                _ => {}
+            }
+        }
+        contents.sources.sort();
+        contents.sources.dedup();
+        contents
+    }
 }
 
 impl<'n> WantedColumn<'n> {
@@ -547,15 +567,16 @@ impl<'a> Binder<'a> {
         };
         let function = BoundFunction::of(function);
         let call = BoundCall { function, arguments: columns, is_distinct: false, collation: None };
-        Ok(BoundExpression { kind: BoundExpressionKind::Call(Box::new(call)), affinity, collation, token: None })
+        Ok(BoundExpression { kind: BoundExpressionKind::Call(Arc::new(call)), affinity, collation, token: None })
     }
 
     /// The expression behind an alias, copied to where the alias stands. `resolveAlias` in `resolve.c`.
     fn copy_result(&mut self, depth: usize, result: usize) -> Result<BoundExpression, SchemaError> {
-        let contents = self.contents_of(depth, result)?;
-        self.charge(contents.size)?;
+        let expression = self.scopes[depth].results[result].expression.clone();
+        self.charge_copy(&expression)?;
         let is_innermost = depth + 1 == self.scopes.len();
         let scope = &self.scopes[depth];
+        let contents = AliasContents::of(&expression, scope.query);
         let result = &scope.results[result];
         let alias = result.alias.clone().unwrap_or_default();
         if !scope.allows_aggregates && contents.aggregate.is_some() {
@@ -564,8 +585,7 @@ impl<'a> Binder<'a> {
         if contents.has_window && !(scope.allows_windows && is_innermost) {
             return Err(NameFault::MisusedAlias { class: FunctionClass::Window, alias }.into());
         }
-        let expression = result.expression.clone();
-        if value_count(&expression) != 1 {
+        if expression.value_count() != 1 {
             return Err(NameFault::RowValueMisused.into());
         }
         if let Some(function) = contents.aggregate.filter(|_| scope.is_before_groups) {
@@ -582,36 +602,7 @@ impl<'a> Binder<'a> {
                 scope.last_reference = size;
             }
         }
-        Ok(expression)
-    }
-
-    /// Looks through the expression behind an alias. The work is no more than that of the copy.
-    fn contents_of(&self, depth: usize, result: usize) -> Result<AliasContents, SchemaError> {
-        let scope = &self.scopes[depth];
-        let query = scope.query;
-        let mut contents = AliasContents::default();
-        scope.results[result].expression.try_for_each(|expression, position| {
-            contents.size += 1;
-            contents.depth = contents.depth.max(position.depth);
-            match &expression.kind {
-                BoundExpressionKind::Aggregate(call) if query == Some(call.owner) => {
-                    contents.aggregate = Some(known_text(call.function.name()));
-                }
-                BoundExpressionKind::Window(_) if !position.is_in_query => contents.has_window = true,
-                BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), .. }) => {
-                    contents.sources.push(*source);
-                }
-                _ => {}
-            }
-            // An alias may stand in the expression behind another one, so copies could nest without an end.
-            if self.depth + contents.depth > MAXIMUM_DEPTH {
-                return Err(SchemaError::from(ParseErrorKind::TreeTooDeep { maximum: MAXIMUM_DEPTH }));
-            }
-            Ok(())
-        })?;
-        contents.sources.sort();
-        contents.sources.dedup();
-        Ok(contents)
+        self.copy_expression(&expression)
     }
 
     /// The database written before the table of a name. In a CHECK and in the WHERE of an index SQLite does not look at
