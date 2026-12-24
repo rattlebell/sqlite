@@ -3,8 +3,9 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { askForValue, expectAnswer } from '../bench.mjs';
+import { expectNoDifferences } from '../differences.mjs';
 import {
-  askPackage, askSqlite, expectNoFaults, expectSameVerdicts, formatAnswer, formatAnswers, pickTexts,
+  askPackage, askSqlite, expectSameVerdicts, formatAnswer, formatAnswers, pickTexts,
 } from '../syntax/judging.mjs';
 import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
 import {
@@ -264,7 +265,7 @@ const checkLimit = async (session, growth, value, limit) =>
   {
     const statement = hexToStatement(await askForValue(session.syntax, `growth ${growth.index} ${count}`));
     const judgement = await judgeStatement(session, statement, limit);
-    expectNoFaults(pickTexts([judgement], 'fault'));
+    expectNoDifferences(pickTexts([judgement], 'fault'));
     const { sqliteAnswer, parserAnswer } = judgement;
     const programs = findLimitedPrograms(session.refusalTables, growth.message, sqliteAnswer, parserAnswer);
     assert.ok(['both', 'neither'].includes(programs), `${programs} keeps to ${subject} for the count ${count}`);
