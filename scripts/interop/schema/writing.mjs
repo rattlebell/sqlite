@@ -10,7 +10,7 @@ export const newNames = [
   'n1', 'n2', 'a', 'b', 'T', '"q n"', '"q""n"', '[b k]', '`t k`', "'s t'", 'é', '"order"', 'order', '"n1"', '[a]', 'sqlite_n',
 ];
 
-export const constraintNames = ['c1', 'C1', '"c 2"', '[c3]', "'c4'"];
+export const constraintNames = ['c1', 'C1', '"c 2"', '[c3]', "'c4'", `"c'5"`];
 
 export const columnTypes = [
   [], ['INT'], ['INTEGER'], ['TEXT'], ['"odd type"', '(', '1', ',', '2', ')'], ['REAL'], ['ANY'],

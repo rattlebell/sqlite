@@ -198,10 +198,14 @@ const askInEarnest = async (session, statement) =>
     command: ['SAVEPOINT before;', command, 'ROLLBACK TO before;', 'RELEASE before;'].join('\n'),
     parseAnswer: parseAnswer,
   };
+  const sqliteAnswer = await askSqlite(session, question);
+  // The rollback parts a virtual table from its module, which reads its own tables once it is connected again. This
+  // pragma connects every one, so that the authorizer hears of no such read with the next statement.
+  await session.sqlite.ask('PRAGMA table_list;');
 
   return {
     text: statement,
-    sqliteAnswer: await askSqlite(session, question),
+    sqliteAnswer: sqliteAnswer,
     packageAnswer: await prepareStatement(session, statement),
   };
 };
