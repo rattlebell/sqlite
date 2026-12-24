@@ -1,7 +1,7 @@
 import { buildCall, createFunctionCases, createLimitCases, toCall } from '../../functions.mjs';
 import { pickAbbreviation, pickJsonScalar, pickJsonText, pickPath } from '../../json.mjs';
+import { buildJsonTopic, over } from '../../random-calls.mjs';
 import { damagedHexes, encodeReal, encodeText, pickOperand, takeBytesAs, toHex } from '../../values.mjs';
-import { buildJsonTopic, over } from './random-calls.mjs';
 
 const wholeFunctions = ['json', 'jsonb', 'json_valid', 'json_error_position', 'json_pretty', 'json_type'];
 

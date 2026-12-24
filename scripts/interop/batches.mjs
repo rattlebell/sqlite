@@ -131,6 +131,15 @@ export const buildBatch = (random, model, layout, round) =>
   ];
 };
 
+// The batches of the first roundCount rounds, with the model they leave.
+export const buildBatches = (random, layout, roundCount) =>
+{
+  const model = createModel();
+  const batches = Array.from({ length: roundCount }, (_, round) => buildBatch(random, model, layout, round));
+
+  return { model: model, batches: batches };
+};
+
 // The rows of a table as the command rows of the test program describes them.
 export const formatModelRows = (model, table) =>
 {

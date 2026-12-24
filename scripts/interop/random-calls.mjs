@@ -1,4 +1,4 @@
-import { buildCall } from '../../functions.mjs';
+import { buildCall } from './functions.mjs';
 
 // The topics of random calls over JSON. pickCall gets random numbers and the encoding, and gives a call as buildCall
 // takes it.

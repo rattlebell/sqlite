@@ -1,7 +1,7 @@
 import { buildCall, createFunctionCases } from '../../functions.mjs';
 import { buildJsonb, damageJsonb, firstBytes, pickJsonbWord } from '../../json.mjs';
+import { buildJsonTopic, over } from '../../random-calls.mjs';
 import { encodeBlob, encodeText } from '../../values.mjs';
-import { buildJsonTopic, over } from './random-calls.mjs';
 import { pickReadingCall } from './reading.mjs';
 
 export const pickDamagedWord = (random) =>

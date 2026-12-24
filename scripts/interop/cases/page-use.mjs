@@ -1,21 +1,31 @@
-import { buildBatch, createModel } from '../batches.mjs';
+import { buildBatches } from '../batches.mjs';
 import { expectText } from '../bench.mjs';
-import { applyLayout, autoVacuumModes } from '../layouts.mjs';
+import { applyLayout, buildLayouts, formatLayout } from '../layouts.mjs';
 import { createSqliteStore, createTreesStore } from '../stores.mjs';
 import { createSeedCases } from '../topics.mjs';
 import { createExtraTable, createIndex, keyedTable } from '../trees.mjs';
 import { encodeText } from '../values.mjs';
 
 // The same batches go into two databases, through the trees into the one of the bench and through sqlite3 into a
-// reference beside it. After each batch both have as many pages, as many free ones, and the same roots.
+// reference beside it. After each batch both have as many pages, as many free ones, and the same roots. Where no vacuum
+// moves pages, which it may do in another way, each page also has the same place in its tree or its overflow chain.
 
 const REFERENCE_NAME = 'reference.db';
 const PAGE_USE_SQL =
   'PRAGMA page_count; PRAGMA freelist_count; PRAGMA integrity_check; ' +
   'SELECT name, rootpage FROM sqlite_schema ORDER BY rowid;';
+const PAGE_PLACES_SQL = 'SELECT name, path, pageno FROM dbstat ORDER BY name, path;';
+
+const hasMovingVacuum = (layout, batches) =>
+{
+  const vacuums = batches.some((batch) => batch.some(({ type }) => type === 'vacuum'));
+
+  return layout.autoVacuum === 'full' || (layout.autoVacuum === 'incremental' && vacuums);
+};
 
 const checkBatches = async (bench, layout, batches) =>
 {
+  const sql = hasMovingVacuum(layout, batches) ? PAGE_USE_SQL : `${PAGE_USE_SQL} ${PAGE_PLACES_SQL}`;
   const reference = bench.startSqlite({ databaseName: REFERENCE_NAME });
   await applyLayout(reference, layout);
   const trees = await bench.startTrees('trees', layout);
@@ -26,11 +36,11 @@ const checkBatches = async (bench, layout, batches) =>
   {
     for (const store of stores)
     {
-      await store.applyBatch(batch, 1000 * (i + 1));
+      await store.applyBatch(batch, i);
     }
 
-    const expected = await reference.ask(PAGE_USE_SQL);
-    expectText(await observer.ask(PAGE_USE_SQL), expected, `the pages after batch ${i + 1}`);
+    const expected = await reference.ask(sql);
+    expectText(await observer.ask(sql), expected, `the pages after batch ${i + 1}`);
   }
 };
 
@@ -88,8 +98,8 @@ const filledRows = Array.from({ length: FILLED_ROW_COUNT }, (_, i) => ({
 const filledIndex = createIndex('filled', extraTable.name, ['a'], 'binary:asc');
 
 const fillIndex = {
-  type: 'createFilledIndex',
-  index: filledIndex,
+  type: 'createTree',
+  tree: filledIndex,
   keys: filledRows.map(({ rowid, text }) => `${text},i:${rowid}`),
 };
 
@@ -101,41 +111,38 @@ const filling = [
   [fillIndex],
 ];
 
+const takeRow = (rowid) => ({ type: 'takeRow', table: extraTable, rowid: rowid, previousValues: null });
+
+const CHAIN_COUNT = 60;
+
+// The rows go out of their order, so that the free pages are mixed, on several trunks where a page has 512 bytes. The
+// chains that come then are longer than those that went, so each goes through several gaps.
+const chainChanges = [
+  [
+    { type: 'createTree', tree: extraTable },
+    ...Array.from({ length: CHAIN_COUNT }, (_, i) => putRow(i, createText(1000 * (1 + (i % 7))))),
+  ],
+  Array.from({ length: CHAIN_COUNT }, (_, i) => (i * 37) % CHAIN_COUNT)
+    .filter((rowid) => rowid % 3 !== 0)
+    .map(takeRow),
+  ...[600, 9000, 40_000].map((length, i) => [putRow(100 + i, createText(length))]),
+];
+
 const namedCases = [
   { name: 'entries that are replaced', batches: replacements },
   { name: 'indexes that are dropped from a schema of several pages', batches: schemaChanges },
   { name: 'an index that is filled in its order', batches: filling },
+  { name: 'overflow chains in free pages', batches: chainChanges },
 ];
 
 const ROUND_COUNT = 5;
 
-const buildBatches = (random, layout) =>
-{
-  const model = createModel();
-
-  return Array.from({ length: ROUND_COUNT }, (_, round) => buildBatch(random, model, layout, round));
-};
-
-const layouts = [512, 4096].flatMap((pageSize) =>
-  autoVacuumModes.map((autoVacuum) => ({
-    pageSize: pageSize,
-    reserved: 0,
-    encoding: 'UTF-8',
-    autoVacuum: autoVacuum,
+export const pageUseCases = buildLayouts({ pageSizes: [512, 4096] }).flatMap((layout) => [
+  ...namedCases.map(({ name, batches }) => ({
+    name: `page use: ${name}, ${formatLayout(layout)}`,
+    run: (bench) => checkBatches(bench, layout, batches),
   })),
-);
-
-export const pageUseCases = layouts.flatMap((layout) =>
-{
-  const layoutName = `${layout.pageSize} bytes, auto-vacuum ${layout.autoVacuum}`;
-
-  return [
-    ...namedCases.map(({ name, batches }) => ({
-      name: `page use: ${name}, ${layoutName}`,
-      run: (bench) => checkBatches(bench, layout, batches),
-    })),
-    ...createSeedCases(`page use: random changes, ${layoutName}`, [1, 2, 3], (bench, { random }) =>
-      checkBatches(bench, layout, buildBatches(random, layout)),
-    ),
-  ];
-});
+  ...createSeedCases(`page use: random changes, ${formatLayout(layout)}`, [1, 2, 3], (bench, { random }) =>
+    checkBatches(bench, layout, buildBatches(random, layout, ROUND_COUNT).batches),
+  ),
+]);

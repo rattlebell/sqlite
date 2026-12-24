@@ -85,8 +85,9 @@ the port would otherwise wonder. The TH3 tests of SQLite are proprietary; nothin
 
 `scripts/check-against-sqlite.sh` holds the packages against the `sqlite3` of that version, and CI runs it beside the
 verified build. A test in `tests/src/` works alone, so what only the other program can show is a case there: a group of
-cases is a file in `scripts/interop/cases/`, which `scripts/interop/main.mjs` lists. The cases reach a package through
-the commands of `tests/src/interop.rt`, where each package has a set of its own and no command decides anything.
+cases is a file in `scripts/interop/cases/`, which exports them under a name that ends in `Cases`, and which
+`scripts/interop/main.mjs` finds there. The cases reach a package through the commands of `tests/src/interop.rt`, where
+each package has a set of its own and no command decides anything.
 
 The grammar of `sqlite_syntax` is not written by hand: `scripts/write-grammar.sh` makes `src/grammar.rt` and
 `src/parser/rules.rt` of that package from the source of SQLite, and `scripts/check-against-sqlite.sh` refuses a file that

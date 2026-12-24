@@ -1,8 +1,8 @@
 import { buildCall, createFunctionCases, createLimitCases, toCall } from '../../functions.mjs';
 import { pickJsonbWord } from '../../json.mjs';
+import { buildJsonTopic } from '../../random-calls.mjs';
 import { buildEdgeValues, encodeText, pickOperand, takeBytesAs } from '../../values.mjs';
 import { pickDamagedWord } from './damage.mjs';
-import { buildJsonTopic } from './random-calls.mjs';
 import { pickJsonWord } from './reading.mjs';
 
 const plainTexts = ['a', 'b', '', 'é', 'a"b', '\\', "it's", '\n\t\u{1}', '\0', 'x\0y', '@', ',', '}', '[1]', '{"a":1}'];

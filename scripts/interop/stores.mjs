@@ -9,7 +9,6 @@ import { decodeText, encodeText, toSqlLiteral } from './values.mjs';
 
 const operationsToSql = {
   createTree: ({ tree }) => `${tree.sql};`,
-  createFilledIndex: ({ index }) => `${index.sql};`,
   dropTree: ({ tree }) => `DROP ${tree.type.toUpperCase()} ${tree.name};`,
   clearTable: ({ table }) => `DELETE FROM ${table.name};`,
   putRow: ({ table, rowid, values }) =>
@@ -62,27 +61,6 @@ export const createTreesStore = (trees, encoding) =>
     await expectAnswer(trees, `insert_row 1 ${entry.rowid} ${values}`, 'ok');
   };
 
-  const createTree = async (schema, tree) =>
-  {
-    const [type, name, table, sql] = [tree.type, tree.name, tree.table, tree.sql].map((text) =>
-      encodeText(text, encoding),
-    );
-    const rowid = Math.max(0, ...Array.from(schema.values(), (entry) => entry.rowid)) + 1;
-    const root = await askForValue(trees, `create ${tree.kind}`);
-    const entry = { rowid: rowid, type: type, name: name, table: table, root: root, sql: sql };
-    schema.set(tree.name, entry);
-
-    // The row of a table is there from the start of its statement on, and gets its values at the end.
-    if (tree.type === 'table')
-    {
-      await expectAnswer(trees, `insert_row 1 ${rowid} null,null,null,null,null`, 'ok');
-    }
-
-    await saveSchemaEntry(entry);
-
-    return root;
-  };
-
   // Only the table item has indexes, of which the last one made comes first. command is insert_key or delete_key.
   const changeIndexes = async (schema, command, operation, values) =>
   {
@@ -96,13 +74,29 @@ export const createTreesStore = (trees, encoding) =>
   };
 
   const operationsToCalls = {
-    createTree: (schema, { tree }) => createTree(schema, tree),
-
-    // keys holds the words of each key in the order of the index.
-    createFilledIndex: async (schema, { index, keys }) =>
+    // keys holds the words of each key in the order of the index, for one over rows that are there already.
+    createTree: async (schema, { tree, keys = [] }) =>
     {
-      const root = await createTree(schema, index);
-      await expectAnswer(trees, `fill_index ${root} ${index.order} ${keys.join(';')}`, 'ok');
+      const [type, name, table, sql] = [tree.type, tree.name, tree.table, tree.sql].map((text) =>
+        encodeText(text, encoding),
+      );
+      const rowid = Math.max(0, ...Array.from(schema.values(), (entry) => entry.rowid)) + 1;
+      const root = await askForValue(trees, `create ${tree.kind}`);
+      const entry = { rowid: rowid, type: type, name: name, table: table, root: root, sql: sql };
+      schema.set(tree.name, entry);
+
+      // The row of a table is there from the start of its statement on, and gets its values at the end.
+      if (tree.type === 'table')
+      {
+        await expectAnswer(trees, `insert_row 1 ${rowid} null,null,null,null,null`, 'ok');
+      }
+
+      await saveSchemaEntry(entry);
+
+      if (keys.length > 0)
+      {
+        await expectAnswer(trees, `fill_index ${root} ${tree.order} ${keys.join(';')}`, 'ok');
+      }
     },
 
     dropTree: async (schema, { tree }) =>
@@ -152,10 +146,14 @@ export const createTreesStore = (trees, encoding) =>
   };
 
   return {
-    // sqlite3 reads the schema again where schemaCookie is not the one it knows. The batch is applied, rolled back, and
-    // applied once more, so a rollback that leaves something behind shows too.
-    applyBatch: async (operations, schemaCookie) =>
+    // round counts the batches of the database from 0, whichever store applies them. The batch is applied, rolled back,
+    // and applied once more, so a rollback that leaves something behind shows too.
+    applyBatch: async (operations, round) =>
     {
+      // sqlite3 reads the schema again where the cookie is not the one it knows. It counts the cookie up by one for
+      // each change of the schema, so a thousand more is always new.
+      const schemaCookie = 1000 * (round + 1);
+
       for (const ending of ['rollback', 'commit'])
       {
         await expectAnswer(trees, 'begin reserved', 'ok');

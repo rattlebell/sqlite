@@ -1,36 +1,29 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { buildBatch, createModel, formatModelRows } from './batches.mjs';
+import { buildBatches, createModel, formatModelRows } from './batches.mjs';
 import { createRandom } from './random.mjs';
 import { itemTable } from './trees.mjs';
 import { decodeText, encodeText, toSqlLiteral } from './values.mjs';
 
 const layout = { pageSize: 512, reserved: 0, encoding: 'UTF-8', autoVacuum: 'none' };
 
-const buildBatches = (seed) =>
-{
-  const random = createRandom(seed);
-  const model = createModel();
-  const batches = [0, 1, 2].map((round) => buildBatch(random, model, layout, round));
+const buildSeedBatches = (seed) => buildBatches(createRandom(seed), layout, 3);
 
-  return { model: model, operations: batches.flat() };
-};
-
-describe('buildBatch', () =>
+describe('buildBatches', () =>
 {
   it('repeats with its seed', () =>
   {
-    assert.deepEqual(buildBatches(1), buildBatches(1));
-    assert.notDeepEqual(buildBatches(1), buildBatches(2));
+    assert.deepEqual(buildSeedBatches(1), buildSeedBatches(1));
+    assert.notDeepEqual(buildSeedBatches(1), buildSeedBatches(2));
   });
 
   it('names the values each change replaces, and leaves a model of what stays', () =>
   {
-    const { model, operations } = buildBatches(3);
+    const { model, batches } = buildSeedBatches(3);
     const rows = new Map();
 
-    for (const { type, table, rowid, values, previousValues } of operations)
+    for (const { type, table, rowid, values, previousValues } of batches.flat())
     {
       if (table !== itemTable)
       {

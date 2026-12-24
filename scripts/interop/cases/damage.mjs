@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 
-import { buildBatch, createModel } from '../batches.mjs';
+import { buildBatches } from '../batches.mjs';
 import { expectAnswer, expectText, openSqlite, openTrees } from '../bench.mjs';
 import { damageDatabase, isDifferenceStated } from '../damage.mjs';
-import { applyLayout } from '../layouts.mjs';
+import { applyLayout, formatLayout } from '../layouts.mjs';
 import { createRandom } from '../random.mjs';
 import { createSqliteStore } from '../stores.mjs';
 import { decodeText } from '../values.mjs';
@@ -25,11 +25,10 @@ const writeDatabase = async (bench, sqlite, layout, random) =>
 {
   await applyLayout(sqlite, layout);
   const store = createSqliteStore(sqlite);
-  const model = createModel();
 
-  for (const round of [0, 1, 2])
+  for (const batch of buildBatches(random, layout, 3).batches)
   {
-    await store.applyBatch(buildBatch(random, model, layout, round));
+    await store.applyBatch(batch);
   }
 
   const schemaPages = await sqlite.ask("SELECT pageno FROM dbstat WHERE name = 'sqlite_schema';");
@@ -118,8 +117,6 @@ const checkDamages = async (bench, layout, seed) =>
 };
 
 export const damageCases = layouts.map((layout, seed) => ({
-  name:
-    `damage: ${DAMAGE_COUNT} files of ${layout.pageSize} byte pages, auto-vacuum ${layout.autoVacuum}, ` +
-    `${layout.leftOutCount} of them left out`,
+  name: `damage: ${DAMAGE_COUNT} files, ${formatLayout(layout)}, ${layout.leftOutCount} of them left out`,
   run: (bench) => checkDamages(bench, layout, seed),
 }));
