@@ -14,6 +14,10 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
     `Implementation::Inline` holds the `InlineFunction` alone, and `DefinitionError::NamesDiffer` is gone.
   - `Trust` is the type of `sqlite_vm`, which this package exports under the name it had.
 
+### Features
+
+- let another package define built-in functions (#17)
+
 ## 0.1.0
 
 ### Features
