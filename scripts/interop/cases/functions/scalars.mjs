@@ -1,4 +1,4 @@
-import { buildCall, createFunctionCases, createLimitCases } from '../../functions.mjs';
+import { buildCall, createFunctionCases, createLimitCases, toCall } from '../../functions.mjs';
 import {
   buildEdgeValues, collations, damagedHexes, encodeText, pickOperand, pickRelative, takeBytesAs, toHex,
 } from '../../values.mjs';
@@ -107,9 +107,8 @@ const pickTextCall = (random, encoding) =>
     () => [random.pickFrom(['trim', 'ltrim', 'rtrim']), pickBlobOrText(8), pickBlobOrText(4)],
     () => [random.pickFrom(['concat', 'concat_ws']), pick(3), pick(3), random.pickFrom(['null', pick(3)]), pick(2)],
   ];
-  const [name, ...words] = random.pickFrom(calls)();
 
-  return { name: name, words: words };
+  return toCall(random.pickFrom(calls)());
 };
 
 const hexPieces = ['0', '9', 'a', 'F', 'fe', '00', ' ', '-', 'é', 'g', '\0'];
@@ -130,9 +129,8 @@ const pickCodedCall = (random, encoding) =>
     () => ['unistr', pickFrom(escapePieces, 3)],
     () => ['char', ...Array.from({ length: random.pickBelow(5) }, () => `i:${random.pickBelow(0x120000) - 100}`)],
   ];
-  const [name, ...words] = random.pickFrom(calls)();
 
-  return { name: name, words: words };
+  return toCall(random.pickFrom(calls)());
 };
 
 const pickNumberCall = (random, encoding) =>
@@ -147,9 +145,9 @@ const pickNumberCall = (random, encoding) =>
     () => [random.pickFrom(['min', 'max', 'nullif']), operand, relative],
     () => [random.pickFrom(['min', 'max']), operand, pickOperand(random, encoding), relative],
   ];
-  const [name, ...words] = random.pickFrom(calls)();
+  const call = toCall(random.pickFrom(calls)());
 
-  return { name: name, words: words, collation: pickCollation(random, name) };
+  return { ...call, collation: pickCollation(random, call.name) };
 };
 
 // The Kelvin sign, U+212A, is a k to Unicode, but not to SQLite.
@@ -254,7 +252,7 @@ const buildLimitedCalls = (_, encoding) =>
     ['i:1001', 'i:-5', `i:${2n ** 63n - 1n}`, `i:${9n * 10n ** 18n}`].map((word) => [name, word]),
   );
 
-  return [...calls, ...beyond].map(([name, ...words]) => ({ name: name, words: words }));
+  return [...calls, ...beyond].map(toCall);
 };
 
 export const scalarCases = [

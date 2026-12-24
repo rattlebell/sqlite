@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { buildJsonb, damageJsonb, pickAbbreviation, pickJsonScalar, pickJsonText, pickPath } from './json.mjs';
+import {
+  buildJsonb, damageJsonb, elementTypes, labelA, nestJsonb, pickAbbreviation, pickJsonScalar, pickJsonText, pickPath,
+  wrapJsonb,
+} from './json.mjs';
 import { createRandom } from './random.mjs';
 
 const pickMany = (pick) =>
@@ -81,6 +84,43 @@ describe('the paths', () =>
     const texts = [...pickMany(pickPath), ...pickMany(pickAbbreviation)];
 
     assert.deepEqual(texts.filter((text) => /[\n\r\u{2028}\u{2029}]/u.test(text)), []);
+  });
+});
+
+describe('wrapJsonb', () =>
+{
+  const toHeader = (size, headerLength) =>
+  {
+    const element = wrapJsonb(elementTypes.array, Buffer.alloc(size), headerLength);
+
+    return element.subarray(0, element.length - size).toString('hex');
+  };
+
+  it('writes the shortest header that has the size', () =>
+  {
+    const headers = [0, 11, 12, 255, 256, 65535, 65536].map((size) => toHeader(size));
+
+    assert.deepEqual(headers, ['0b', 'bb', 'cb0c', 'cbff', 'db0100', 'dbffff', 'eb00010000']);
+  });
+
+  it('writes a header of the length it is given, and none that is too short for the size', () =>
+  {
+    const headers = [1, 2, 3, 5, 9].map((length) => toHeader(5, length));
+
+    assert.deepEqual(headers, ['5b', 'cb05', 'db0005', 'eb00000005', 'fb0000000000000005']);
+    assert.throws(() => toHeader(12, 1), /no header of 1 bytes has the size 12/u);
+  });
+});
+
+describe('nestJsonb', () =>
+{
+  it('puts the number 1 into containers behind the prefix of each', () =>
+  {
+    const nest = (...options) => nestJsonb(...options).toString('hex');
+
+    assert.equal(nest(0, elementTypes.array, Buffer.alloc(0)), '1331');
+    assert.equal(nest(2, elementTypes.array, Buffer.alloc(0)), '3b2b1331');
+    assert.equal(nest(2, elementTypes.object, labelA, 3), 'dc00091761dc000417611331');
   });
 });
 

@@ -1,6 +1,7 @@
-import { buildCall, buildSubtypeCall, createFunctionCases, createLimitCases } from '../../functions.mjs';
+import { buildCall, createFunctionCases, createLimitCases, toCall } from '../../functions.mjs';
 import { pickAbbreviation, pickJsonScalar, pickJsonText, pickPath } from '../../json.mjs';
 import { damagedHexes, encodeReal, encodeText, pickOperand, takeBytesAs, toHex } from '../../values.mjs';
+import { buildJsonTopic, over } from './random-calls.mjs';
 
 const wholeFunctions = ['json', 'jsonb', 'json_valid', 'json_error_position', 'json_pretty', 'json_type'];
 
@@ -19,9 +20,8 @@ const pickWholeCall = (random, encoding, word) =>
     () => ['json_valid', word, random.pickFrom(flagWords)],
     () => ['json_pretty', word, random.pickFrom(['null', 'i:7', ...indents.map((text) => encodeText(text, encoding))])],
   ];
-  const [name, ...words] = random.pickFrom([calls[0], ...calls])();
 
-  return { name: name, words: words };
+  return toCall(random.pickFrom([calls[0], ...calls])());
 };
 
 export const pickPathWord = (random, encoding) =>
@@ -53,9 +53,8 @@ const pickPathCall = (random, encoding, word) =>
     () => [extract, word, ...pickPaths(random.pickBelow(5))],
     () => [random.pickFrom(['->', '->>']), word, pickOperandOfArrow(random, encoding)],
   ];
-  const [name, ...words] = random.pickFrom(calls)();
 
-  return { name: name, words: words };
+  return toCall(random.pickFrom(calls)());
 };
 
 // A blob is read as a text where it is no JSONB.
@@ -71,10 +70,10 @@ export const pickJsonWord = (random, encoding) =>
   return encodeJson(random, encoding, pickJsonText(random));
 };
 
-// The text with bytes in it that are no characters.
-export const encodeDamaged = (random, encoding, text) =>
+// A text of JSON with bytes in it that are no characters.
+export const pickDamagedText = (random, encoding) =>
 {
-  const parts = [...text].map((character) => toHex(encodeText(character, encoding)));
+  const parts = [...pickJsonText(random)].map((character) => toHex(encodeText(character, encoding)));
   const place = random.pickBelow(parts.length + 1);
 
   return `t:${parts.toSpliced(place, 0, random.pickFrom(damagedHexes[encoding])).join('')}`;
@@ -91,26 +90,10 @@ const pickSqlValue = (random, encoding) =>
   return takeBytesAs('j', encodeText(random.pickFrom(['[1,[2]]', '{"a":[5]}', '"a"', '7', 'null']), encoding));
 };
 
-// The value or the subtype that sqlite3 gives for count calls, each picked for a word of JSON that pickWord gives.
-export const buildJsonQuestions = (count, pickWord, pickCall) => (random, encoding) =>
-{
-  return Array.from({ length: count }, () =>
-  {
-    const call = pickCall(random, encoding, pickWord(random, encoding));
-
-    return random.pickBelow(8) === 0 ? buildSubtypeCall(call) : buildCall(call);
-  });
-};
-
 // A call of any function that reads JSON.
 export const pickReadingCall = (random, encoding, word) =>
 {
   return random.pickBelow(3) === 0 ? pickWholeCall(random, encoding, word) : pickPathCall(random, encoding, word);
-};
-
-const buildTopic = (name, count, pickWord, pickCall) =>
-{
-  return { name: `JSON, ${name}`, buildQuestions: buildJsonQuestions(count, pickWord, pickCall) };
 };
 
 // JSON with a number of containers around the 1000 of JSON_MAX_DEPTH, of each kind, as { open, close, inner, step,
@@ -167,34 +150,28 @@ const pickLimitedCalls = (random, encoding, limit) =>
     const quoted = `"${content.replaceAll('"', '\\"').replaceAll('\n', '\\n')}"`;
     const word = encodeText(isSeries ? `[${content}]` : quoted, encoding);
     const paths = ['$', '$[0]', '$[1]'].map((path) => encodeText(path, encoding));
+
     // Each gives a text or a blob, since the lengths alone are compared.
-    const [name, ...words] = random.pickFrom([
+    return toCall(random.pickFrom([
       ...['json', 'jsonb', 'json_pretty'].map((whole) => [whole, word]),
       ...['json_extract', 'jsonb_extract', '->', '->>'].map((extract) => [extract, word, paths[0]]),
       ...['json_extract', 'jsonb_extract'].map((extract) => [extract, word, ...paths]),
-    ]);
-
-    return { name: name, words: words };
+    ]));
   });
+};
+
+const pickScalarWord = (random, encoding) =>
+{
+  return encodeJson(random, encoding, pickJsonScalar(random));
 };
 
 export const jsonReadingCases = [
   ...createFunctionCases(82000, [
-    buildTopic('texts', 12000, pickJsonWord, pickWholeCall),
-    buildTopic(
-      'numbers and strings',
-      12000,
-      (random, encoding) => encodeJson(random, encoding, pickJsonScalar(random)),
-      pickReadingCall,
-    ),
-    buildTopic('paths', 16000, pickJsonWord, pickPathCall),
-    buildTopic(
-      'texts with damaged characters',
-      8000,
-      (random, encoding) => encodeDamaged(random, encoding, pickJsonText(random)),
-      pickReadingCall,
-    ),
-    buildTopic('values of SQL', 6000, pickSqlValue, pickReadingCall),
+    buildJsonTopic('texts', 12000, over(pickJsonWord, pickWholeCall)),
+    buildJsonTopic('numbers and strings', 12000, over(pickScalarWord, pickReadingCall)),
+    buildJsonTopic('paths', 16000, over(pickJsonWord, pickPathCall)),
+    buildJsonTopic('texts with damaged characters', 8000, over(pickDamagedText, pickReadingCall)),
+    buildJsonTopic('values of SQL', 6000, over(pickSqlValue, pickReadingCall)),
     { name: 'JSON, deep nesting', buildQuestions: buildDeepQuestions },
   ]),
   ...createLimitCases(82040, [{ name: 'JSON around the limit on the length', buildCalls: pickLimitedCalls }]),
