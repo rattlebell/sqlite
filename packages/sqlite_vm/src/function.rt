@@ -1,11 +1,14 @@
 #![dialect(Rust)]
 
-use std::cell::Cell;
-use std::fmt;
+use std::any::{Any, TypeId};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__sqlite_format::{Collation, TextEncoding, Value};
-use rattlebell__sqlite_vfs::{SharedVfs, VfsError};
+use rattlebell__sqlite_vfs::SharedVfs;
+
+use crate::error::CallError;
 
 /// A value with the mark a function can leave on it for another, as `sqlite3_result_subtype` does. It lasts from a
 /// register to the next and never gets into a record. It holds an `f64`, so it has the loose `PartialEq` alone.
@@ -34,13 +37,41 @@ pub struct Counters {
     pub last_insert_rowid: i64,
 }
 
+/// From where a function may be called, or a virtual table be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Trust {
+    /// From everywhere, since it does no harm whatever its arguments are. `SQLITE_INNOCUOUS`, `SQLITE_VTAB_INNOCUOUS`.
+    Innocuous,
+    /// From the schema only while the connection trusts it, as `PRAGMA trusted_schema` says.
+    Unmarked,
+    /// From a statement of the application alone, never from a view, a trigger, or another part of the schema.
+    /// `SQLITE_DIRECTONLY`, `SQLITE_VTAB_DIRECTONLY`.
+    DirectOnly,
+}
+
+/// What functions keep from one call to the next within a run of a statement: the time of the step, and for each type a
+/// function asks for one value of it. It holds what a function made, so it has no comparison.
+#[derive(Default)]
+pub struct StatementMemory {
+    /// The time of the step, once a function asked for it.
+    step_time: Cell<Option<i64>>,
+    /// One value of each type.
+    kept: RefCell<BTreeMap<TypeId, Box<dyn Any + Send>>>,
+}
+
+impl StatementMemory {
+    /// Forgets the time, which the next step reads anew. What the functions keep stays until the statement ends.
+    pub fn begin_step(&self) {
+        self.step_time.set(None);
+    }
+}
+
 /// What a function can ask for beside its arguments. It holds a file system, so it has no comparison.
 #[derive(Clone, Copy)]
 pub struct FunctionContext<'a> {
     /// The clock and the random bytes.
     vfs: &'a SharedVfs,
-    /// The time of the step, once a function asked for it.
-    step_time: &'a Cell<Option<i64>>,
+    memory: &'a StatementMemory,
     /// The counters of the connection.
     pub counters: Counters,
     /// The encoding of every text.
@@ -50,29 +81,44 @@ pub struct FunctionContext<'a> {
 }
 
 impl<'a> FunctionContext<'a> {
-    /// The context for the functions of one step, for the machine and for a test of a function. `step_time` holds the
-    /// time of the step from the first call that asks for it on, so the step begins with `None` in it.
+    /// The context for the functions of a statement, for the machine and for a test of a function. `memory` lives as long
+    /// as a run of the statement, and `begin_step` tells it of each step.
     pub fn new(
         vfs: &'a SharedVfs,
-        step_time: &'a Cell<Option<i64>>,
+        memory: &'a StatementMemory,
         counters: Counters,
         encoding: TextEncoding,
         length_limit: usize,
     ) -> FunctionContext<'a> {
-        FunctionContext { vfs, step_time, counters, encoding, length_limit }
+        FunctionContext { vfs, memory, counters, encoding, length_limit }
     }
 
     /// The time in milliseconds since 1970-01-01 00:00 UTC, which stands still for the whole step, as
     /// `sqlite3StmtCurrentTime` in `vdbeapi.c`.
     pub fn now_milliseconds(&self) -> i64 {
-        let time = self.step_time.get().unwrap_or_else(|| self.vfs.now_milliseconds());
-        self.step_time.set(Some(time));
+        let time = self.memory.step_time.get().unwrap_or_else(|| self.vfs.now_milliseconds());
+        self.memory.step_time.set(Some(time));
         time
     }
 
     /// Fills `buffer` with random bytes.
-    pub fn fill_random(&self, buffer: &mut [u8]) -> Result<(), FunctionError> {
+    pub fn fill_random(&self, buffer: &mut [u8]) -> Result<(), CallError> {
         Ok(self.vfs.fill_random(buffer)?)
+    }
+
+    /// Lends `job` the `T` that the functions of the statement share, which begins as its default with each run. A
+    /// function keeps there what is dear to make again for the next row, such as a parsed text, and compares itself
+    /// whether it still fits. Within `job` another use of the same type begins with a default, which is lost.
+    /// `sqlite3_get_auxdata` and `sqlite3_set_auxdata` with a negative argument.
+    pub fn with_memory<T: Any + Default + Send, Answer>(&self, job: impl FnOnce(&mut T) -> Answer) -> Answer {
+        let kept = self.memory.kept.borrow_mut().remove(&TypeId::of::<T>());
+        let mut state = match kept.map(|state| state.downcast::<T>()) {
+            Some(Ok(state)) => state,
+            Some(Err(_)) | None => Box::new(T::default()),
+        };
+        let answer = job(&mut state);
+        self.memory.kept.borrow_mut().insert(TypeId::of::<T>(), state);
+        answer
     }
 }
 
@@ -87,71 +133,13 @@ pub struct FunctionCall<'a> {
     pub context: FunctionContext<'a>,
 }
 
-/// What went wrong in a function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum FunctionErrorKind {
-    /// It does not take the arguments, or has no answer for them.
-    Failed,
-    /// Its value is longer than the limit.
-    TooLong,
-    /// The file system failed it.
-    Vfs(VfsError),
-}
-
-/// Why a function has no value. Its `Display` and its `Debug` give the kind alone, so that a log of it holds nothing of
-/// the arguments.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FunctionError {
-    /// What went wrong.
-    pub kind: FunctionErrorKind,
-    /// The text SQLite prints for it, for the person who wrote the statement. It may name what the arguments hold, so
-    /// it goes into the message of the statement alone, which reads this field on purpose.
-    pub text: String,
-}
-
-impl FunctionError {
-    /// A function that does not take its arguments, with the text SQLite prints.
-    pub fn failed(text: impl Into<String>) -> FunctionError {
-        FunctionError { kind: FunctionErrorKind::Failed, text: text.into() }
-    }
-
-    /// A value that is longer than the limit.
-    pub fn too_long() -> FunctionError {
-        FunctionError { kind: FunctionErrorKind::TooLong, text: "string or blob too big".to_string() }
-    }
-}
-
-impl fmt::Display for FunctionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.kind {
-            FunctionErrorKind::Failed => f.write_str("the function has no value for its arguments"),
-            FunctionErrorKind::TooLong => f.write_str("the value of the function is longer than the limit"),
-            FunctionErrorKind::Vfs(error) => write!(f, "the file system failed the function: {}", error),
-        }
-    }
-}
-
-impl fmt::Debug for FunctionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FunctionError").field("kind", &self.kind).finish_non_exhaustive()
-    }
-}
-
-impl std::error::Error for FunctionError {}
-
-impl From<VfsError> for FunctionError {
-    fn from(error: VfsError) -> FunctionError {
-        FunctionError { kind: FunctionErrorKind::Vfs(error), text: error.to_string() }
-    }
-}
-
 /// A function of one row, such as `abs`.
 pub trait ScalarFunction {
     /// Its name in SQL, which EXPLAIN shows.
     fn name(&self) -> &str;
 
     /// Its value for the arguments of `call`.
-    fn call(&self, call: &FunctionCall<'_>) -> Result<SubtypedValue, FunctionError>;
+    fn call(&self, call: &FunctionCall<'_>) -> Result<SubtypedValue, CallError>;
 }
 
 /// A function of a group of rows, such as `group_concat`.
@@ -186,17 +174,17 @@ pub enum RowUse {
 /// What an aggregate has gathered.
 pub trait Accumulator {
     /// Takes a row in.
-    fn step(&mut self, call: &FunctionCall<'_>) -> Result<RowUse, FunctionError>;
+    fn step(&mut self, call: &FunctionCall<'_>) -> Result<RowUse, CallError>;
 
     /// The value of the rows taken in.
-    fn finish(self: Box<Self>, context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError>;
+    fn finish(self: Box<Self>, context: &FunctionContext<'_>) -> Result<SubtypedValue, CallError>;
 }
 
 /// What an aggregate has gathered over the frame of a window.
 pub trait WindowAccumulator: Accumulator {
     /// Takes out the row that was taken in first and is still in.
-    fn invert(&mut self, call: &FunctionCall<'_>) -> Result<(), FunctionError>;
+    fn invert(&mut self, call: &FunctionCall<'_>) -> Result<(), CallError>;
 
     /// The value of the rows that are in, after which it goes on.
-    fn value(&self, context: &FunctionContext<'_>) -> Result<SubtypedValue, FunctionError>;
+    fn value(&self, context: &FunctionContext<'_>) -> Result<SubtypedValue, CallError>;
 }

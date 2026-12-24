@@ -7,15 +7,19 @@ use rattlebell__sqlite_format::{Collation, KeyColumn, TextEncoding};
 use crate::function::ScalarFunction;
 use crate::program::check::{check_routine, BuildError, BuildFault, Misplacement, ProgramFacts};
 use crate::program::declaration::{
-    AccumulatorDeclaration, AccumulatorFunction, CursorDeclaration, CursorSource, DatabaseUse, IndexSource,
-    KeyOrderDeclaration, ScalarDeclaration, TableSource, ValueOrderDeclaration,
+    AccumulatorDeclaration, AccumulatorFunction, CalledFunction, CursorDeclaration, CursorSource, DatabaseUse,
+    IndexSource, KeyOrderDeclaration, ScalarDeclaration, TableAccess, TableSource, TableUse, ValueOrderDeclaration,
 };
 use crate::program::handle::{
     AccumulatorId, CoroutineId, EphemeralIndex, EphemeralTable, IndexCursor, KeyOrderId, Label, Place, Register,
-    RegisterRange, RoutineId, RowSetId, ScalarCall, SorterCursor, SubroutineId, TableCursor, ValueOrderId, WriterId,
+    RegisterRange, RoutineId, RowSetId, ScalarCall, SorterCursor, SubroutineId, TableCursor, ValueOrderId,
+    VirtualCursor, VirtualTableId, WriterId,
 };
 use crate::program::instruction::Instruction;
+use crate::program::operands::{describe, Operand};
 use crate::program::{Program, Routine};
+use crate::virtual_table::handle::VirtualTable;
+use crate::virtual_table::TableFunction;
 
 /// Builds a program: names its routines, takes each once it is written, and checks them all together.
 pub struct ProgramBuilder {
@@ -84,11 +88,13 @@ impl ProgramBuilder {
             encoding: self.encoding,
             labels: Vec::new(),
             misplacement: None,
+            tables: Vec::new(),
             body: Routine {
                 writer,
                 name,
                 argument_count,
                 register_count: argument_count,
+                virtual_tables: Vec::new(),
                 cursors: Vec::new(),
                 ephemeral_tables: 0,
                 ephemeral_indexes: Vec::new(),
@@ -136,11 +142,13 @@ impl ProgramBuilder {
     pub fn build(self) -> Result<Program, BuildError> {
         let argument_counts: Vec<usize> = self.routines.iter().map(|named| named.argument_count).collect();
         let main = self.routines.get(RoutineId::MAIN.0).and_then(|named| named.written.as_ref());
+        let tables = tables_of(self.routines.iter().filter_map(|named| named.written.as_ref()));
         let facts = ProgramFacts {
             databases: &self.databases,
             parameter_count: self.parameter_count,
             argument_counts: &argument_counts,
             main_registers: main.map(RoutineBuilder::all_registers),
+            tables: &tables,
         };
         facts.check().map_err(|fault| BuildError { routine: None, instruction: None, fault })?;
 
@@ -151,7 +159,7 @@ impl ProgramBuilder {
                 .take_written(&self.identity)
                 .map_err(|fault| BuildError { routine: Some(id), instruction: None, fault })?;
             let misplacement = written.misplacement;
-            let routine = written.into_routine();
+            let routine = written.into_routine(&tables);
             check_routine(&facts, id, &routine, misplacement)?;
             routines.push(routine);
         }
@@ -163,6 +171,7 @@ impl ProgramBuilder {
         Ok(Program {
             encoding: self.encoding,
             databases: self.databases,
+            tables,
             parameter_count: self.parameter_count,
             counts_changes: self.counts_changes,
             routines,
@@ -185,6 +194,28 @@ impl NamedRoutine {
     }
 }
 
+/// Each virtual table the routines name, once, with the most that they do with it.
+fn tables_of<'a>(routines: impl Iterator<Item = &'a RoutineBuilder>) -> Vec<TableUse> {
+    let mut tables: Vec<TableUse> = Vec::new();
+    for routine in routines {
+        for (index, table) in routine.tables.iter().enumerate() {
+            let access = routine.access_to(index);
+            match place_of(table, &tables) {
+                Some(place) => tables[place].access = tables[place].access.max(access),
+                None => {
+                    let declaration = table.declaration();
+                    tables.push(TableUse { table: Arc::clone(table), declaration, access });
+                }
+            }
+        }
+    }
+    tables
+}
+
+fn place_of(table: &Arc<VirtualTable>, tables: &[TableUse]) -> Option<usize> {
+    tables.iter().position(|named| Arc::ptr_eq(&named.table, table))
+}
+
 /// Writes a routine: gives out its registers, cursors, and labels, and takes its instructions in their order. A handle
 /// it gives out is good in what this builder writes alone.
 pub struct RoutineBuilder {
@@ -196,7 +227,9 @@ pub struct RoutineBuilder {
     labels: Vec<Option<usize>>,
     /// The first label that could not be placed.
     misplacement: Option<Misplacement>,
-    /// The routine so far, but for its labels.
+    /// The virtual tables it names, in the order of their `VirtualTableId`.
+    tables: Vec<Arc<VirtualTable>>,
+    /// The routine so far, but for its labels and the places of its virtual tables.
     body: Routine,
 }
 
@@ -275,6 +308,17 @@ impl RoutineBuilder {
         SorterCursor(self.declare_cursor(CursorSource::Sorter { key }, column_count))
     }
 
+    /// Names a virtual table for the instructions of the routine.
+    pub fn virtual_table(&mut self, table: Arc<VirtualTable>) -> VirtualTableId {
+        self.tables.push(table);
+        VirtualTableId(self.handle(self.tables.len() - 1))
+    }
+
+    /// A new cursor on a virtual table. It opens with its first use and stands on no row until a `VirtualFilter`.
+    pub fn virtual_cursor(&mut self, table: VirtualTableId) -> VirtualCursor {
+        VirtualCursor(self.declare_cursor(CursorSource::Virtual(table), 0))
+    }
+
     /// A new set of rowids, empty with each call of the routine.
     pub fn row_set(&mut self) -> RowSetId {
         self.body.row_sets += 1;
@@ -289,8 +333,13 @@ impl RoutineBuilder {
 
     /// `function` for calls whose arguments compare by `collation`.
     pub fn scalar_call(&mut self, function: Arc<dyn ScalarFunction + Send + Sync>, collation: Collation) -> ScalarCall {
-        self.body.scalar_calls.push(ScalarDeclaration { function, collation });
-        ScalarCall(self.handle(self.body.scalar_calls.len() - 1))
+        self.declare_call(CalledFunction::Scalar(function), collation)
+    }
+
+    /// `function` of a virtual table, as `VirtualTable::find_function` answers it, for calls whose arguments compare by
+    /// `collation`.
+    pub fn table_call(&mut self, function: Arc<dyn TableFunction + Send + Sync>, collation: Collation) -> ScalarCall {
+        self.declare_call(CalledFunction::OfTable(function), collation)
     }
 
     /// The order of values by `collation`, in the encoding of the program, for a comparison.
@@ -330,11 +379,33 @@ impl RoutineBuilder {
         self.handle(self.body.cursors.len() - 1)
     }
 
-    /// The routine with the address of each label. One without a place gets the end, where the check finds no
-    /// instruction either.
-    fn into_routine(self) -> Routine {
+    fn declare_call(&mut self, function: CalledFunction, collation: Collation) -> ScalarCall {
+        self.body.scalar_calls.push(ScalarDeclaration { function, collation });
+        ScalarCall(self.handle(self.body.scalar_calls.len() - 1))
+    }
+
+    /// The most the routine does with the virtual table `index` of its own.
+    fn access_to(&self, index: usize) -> TableAccess {
+        let is_scanned = self.body.cursors.iter().any(|cursor| match &cursor.source {
+            CursorSource::Virtual(table) => table.0.index == index,
+            CursorSource::Table(_) | CursorSource::Index(_) | CursorSource::Sorter { .. } => false,
+        });
+        let least = if is_scanned { TableAccess::Uses } else { TableAccess::Connects };
+        let operands = self.body.instructions.iter().flat_map(|instruction| describe(instruction).operands);
+        operands
+            .filter_map(|(_, operand)| match operand {
+                Operand::VirtualTable { table, access } if table.0.index == index => Some(access),
+                _ => None,
+            })
+            .fold(least, TableAccess::max)
+    }
+
+    /// The routine with the address of each label and the place of each virtual table among `tables`, which has every
+    /// one. A label without a place gets the end, where the check finds no instruction either.
+    fn into_routine(self, tables: &[TableUse]) -> Routine {
         let end = self.body.instructions.len();
         let labels = self.labels.into_iter().map(|address| address.unwrap_or(end)).collect();
-        Routine { labels, ..self.body }
+        let virtual_tables = self.tables.iter().filter_map(|table| place_of(table, tables)).collect();
+        Routine { labels, virtual_tables, ..self.body }
     }
 }

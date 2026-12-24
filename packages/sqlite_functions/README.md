@@ -58,6 +58,11 @@ assert!(registry.find("upper", 1).is_ok());
     and `lag`.
 - `like_functions` and `glob_function` make these functions again for other `LikeSettings`.
 - `TimeZone` is the trait of the local time, and `Utc` the zone without an offset.
+- For a package that adds built-in functions, such as those of JSON: `FunctionDefinition::built_in`, `built_in_scalar`,
+  and `built_in_aggregate` define one with `FunctionProperties::BUILT_IN`, the aggregate over a `Gathering`, which
+  serves a group and the frame of a window alike. `utf8_text_of` reads a value as a text in UTF-8, `text_value` and
+  `blob_value` make the value of a function under the limit, which `require_length` asks before the bytes are there,
+  and `characters`, `read_character`, and `append_character` read and write UTF-8 as SQLite does, damaged or not.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `FunctionDefinition`, `Implementation`,
 `ScalarForms`, `FunctionSettings`, and `FunctionRegistry` hold functions or a time zone, so they have no comparison.

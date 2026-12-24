@@ -2,6 +2,17 @@
 
 What changed for a user of `rattlebell__sqlite_vm` in each release, the newest first.
 
+## 0.2.0
+
+### Breaking changes
+
+- run virtual tables (#16)
+  - `FunctionError` and `FunctionErrorKind` are gone: a function and a virtual table fail with a `CallError`, which holds
+    a `VmError` and the text.
+  - `FunctionContext::new` takes the `StatementMemory` in place of the time of the step.
+  - `Instruction::SetNullRow` and `Condition::OnNullRow` take a `JoinCursor`, which every cursor of a tree turns into.
+  - `VmError`, `Instruction`, and `BuildFault` are `#[non_exhaustive]`.
+
 ## 0.1.0
 
 ### Features
