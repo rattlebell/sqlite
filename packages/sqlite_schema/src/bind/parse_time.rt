@@ -13,13 +13,13 @@ use crate::bind::literal::number_value;
 use crate::environment::Functions;
 use crate::error::SchemaErrorKind;
 use crate::settings::SIZE_LIMIT;
-use crate::walk::{walk_expression, Node, Step, Visitor};
+use crate::walk::{search, walk_expression, Look, Node, Step, Visitor};
 
 /// The operands of AND: one with a side that is always false is 0, and nobody looks at the names in it, unless a function
 /// is called there.
 pub(super) struct Conjunct {
     pub(super) is_false: bool,
-    /// The same of its sides, where it is an AND itself.
+    /// What is known of its sides, where it is an AND itself.
     pub(super) sides: Option<Box<(Conjunct, Conjunct)>>,
 }
 
@@ -43,27 +43,17 @@ pub(crate) struct ConstantParts {
     pub(crate) has_is: bool,
 }
 
-/// Looks for what makes an expression no constant. `exprNodeIsConstant` in `expr.c`.
-struct ConstantSearch<'s, 't> {
+/// A search that goes past the parts of an expression that are settled.
+struct UnsettledSearch<'s, 't, F> {
     parser: &'s mut ParseTime<'t>,
-    functions: &'s dyn Functions,
-    parts: ConstantParts,
+    look: F,
 }
 
-/// Why a search for a constant ended.
-enum NoConstant {
-    /// Something else is in it.
-    Other,
+/// Why such a search ended.
+enum SearchEnd {
+    Found,
     Fault(SchemaErrorKind),
 }
-
-/// Looks for the call of a function, but behind no COLLATE and in no query, as `EP_HasFunc` of SQLite goes up a tree.
-struct CallSearch {
-    visited: usize,
-}
-
-/// That a search found something.
-struct Found;
 
 impl Conjunct {
     /// What is no AND, and is looked at once it is bound.
@@ -149,11 +139,35 @@ impl<'t> ParseTime<'t> {
         }
     }
 
+    /// Whether an expression calls a function, but behind no COLLATE and in no query, as `EP_HasFunc` of SQLite goes up a
+    /// tree.
     pub(super) fn holds_call(&mut self, expression: &Expression) -> Result<bool, SchemaErrorKind> {
-        let mut search = CallSearch { visited: 0 };
-        let holds = walk_expression(expression, &mut search).is_err();
+        let search = search(expression, |node| {
+            let Node::Expression(expression) = node else {
+                return Look::Past;
+            };
+            match &expression.kind {
+                _ if WrittenCall::of_expression(expression).is_some() => Look::Found,
+                ExpressionKind::Collate { .. } => Look::Past,
+                ExpressionKind::In { operand, set, .. } if is_query_set(operand, set) => Look::Only(vec![&**operand]),
+                _ => Look::Into,
+            }
+        });
         self.count(search.visited)?;
-        Ok(holds)
+        Ok(search.is_found)
+    }
+
+    /// Whether an expression holds what `look` finds, in the parts of it that are not settled.
+    pub(crate) fn holds<'a>(
+        &mut self,
+        expression: &'a Expression,
+        look: impl FnMut(Node<'a>) -> Look<'a>,
+    ) -> Result<bool, SchemaErrorKind> {
+        match walk_expression(expression, &mut UnsettledSearch { parser: self, look }) {
+            Ok(()) => Ok(false),
+            Err(SearchEnd::Found) => Ok(true),
+            Err(SearchEnd::Fault(fault)) => Err(fault),
+        }
     }
 
     /// What an expression holds that is a constant by then, or `None` for any other one. `sqlite3ExprIsConstant` in
@@ -163,12 +177,16 @@ impl<'t> ParseTime<'t> {
         expression: &Expression,
         functions: &dyn Functions,
     ) -> Result<Option<ConstantParts>, SchemaErrorKind> {
-        let mut search = ConstantSearch { parser: self, functions, parts: ConstantParts::default() };
-        match walk_expression(expression, &mut search) {
-            Ok(()) => Ok(Some(search.parts)),
-            Err(NoConstant::Other) => Ok(None),
-            Err(NoConstant::Fault(fault)) => Err(fault),
-        }
+        let mut parts = ConstantParts::default();
+        let changes = self.holds(expression, |node| look_for_change(node, |call| is_steady(call, functions), &mut parts))?;
+        Ok((!changes).then_some(parts))
+    }
+
+    /// Whether an expression is a constant where no call of a function is one, as `sqlite3ExprIsConstant` has it for
+    /// whoever hands it no connection.
+    pub(super) fn is_constant_without_calls(&mut self, expression: &Expression) -> Result<bool, SchemaErrorKind> {
+        let mut parts = ConstantParts::default();
+        Ok(!self.holds(expression, |node| look_for_change(node, |_| false, &mut parts))?)
     }
 
     /// Whether SQLite makes `x IN (value)` the comparison `x = +value`. `parse.y`.
@@ -185,9 +203,9 @@ impl<'t> ParseTime<'t> {
     }
 }
 
-impl ConstantSearch<'_, '_> {
+impl<'a, F: FnMut(Node<'a>) -> Look<'a>> UnsettledSearch<'_, '_, F> {
     /// Goes through nested ANDs with what was found of them all at once.
-    fn walk_conjunct(&mut self, expression: &Expression, conjunct: &Conjunct) -> Result<(), NoConstant> {
+    fn walk_conjunct(&mut self, expression: &'a Expression, conjunct: &Conjunct) -> Result<(), SearchEnd> {
         if conjunct.is_false {
             return Ok(());
         }
@@ -199,84 +217,74 @@ impl ConstantSearch<'_, '_> {
             _ => walk_expression(expression, self),
         }
     }
-
-    /// Whether the function of a call gives the same value throughout a statement. `exprNodeIsConstantFunction`.
-    fn is_steady(&self, call: &WrittenCall<'_>) -> bool {
-        let found = call.find_function(self.functions);
-        found.is_ok_and(|function| {
-            takes_one_row(function) && function.properties().stability != Stability::Volatile
-        })
-    }
 }
 
-impl<'a> Visitor<'a> for ConstantSearch<'_, '_> {
-    type Stop = NoConstant;
+impl<'a, F: FnMut(Node<'a>) -> Look<'a>> Visitor<'a> for UnsettledSearch<'_, '_, F> {
+    type Stop = SearchEnd;
 
-    fn visit(&mut self, node: Node<'a>) -> Result<Step, NoConstant> {
+    fn visit(&mut self, node: Node<'a>) -> Result<Step, SearchEnd> {
         self.parser.searched += 1;
         if self.parser.searched > SIZE_LIMIT as usize {
-            return Err(NoConstant::Fault(SchemaErrorKind::TooLarge));
+            return Err(SearchEnd::Fault(SchemaErrorKind::TooLarge));
         }
-        let Node::Expression(expression) = node else {
-            return Err(NoConstant::Other);
-        };
-        if let ExpressionKind::Binary { operator: BinaryOperator::And, .. } = &expression.kind {
-            let conjunct = self.parser.conjunct_of(expression).map_err(NoConstant::Fault)?;
-            self.walk_conjunct(expression, &conjunct)?;
-            return Ok(Step::Past);
-        }
-        if self.parser.is_settled(expression).map_err(NoConstant::Fault)? {
-            return Ok(Step::Past);
-        }
-        if let Some(call) = WrittenCall::of_expression(expression) {
-            if call.is_filtered() || !self.is_steady(&call) {
-                return Err(NoConstant::Other);
+        if let Node::Expression(expression) = node {
+            if let ExpressionKind::Binary { operator: BinaryOperator::And, .. } = &expression.kind {
+                let conjunct = self.parser.conjunct_of(expression).map_err(SearchEnd::Fault)?;
+                self.walk_conjunct(expression, &conjunct)?;
+                return Ok(Step::Past);
             }
-            // SQLite goes past the ORDER BY of the call.
-            call.arguments().iter().try_for_each(|argument| walk_expression(argument, self))?;
-            return Ok(Step::Past);
+            if self.parser.is_settled(expression).map_err(SearchEnd::Fault)? {
+                return Ok(Step::Past);
+            }
         }
-        let is_constant = match &expression.kind {
-            ExpressionKind::Column(reference) => truth_of_name(reference).is_some(),
-            ExpressionKind::Raise(_) | ExpressionKind::Exists(_) | ExpressionKind::Subquery(_) => false,
-            ExpressionKind::In { operand, set, .. } => !is_query_set(operand, set),
-            ExpressionKind::Collate { .. } => {
-                self.parts.has_collation = true;
-                true
+        match (self.look)(node) {
+            Look::Found => Err(SearchEnd::Found),
+            Look::Into => Ok(Step::Into),
+            Look::Past => Ok(Step::Past),
+            Look::Only(parts) => {
+                parts.into_iter().try_for_each(|part| walk_expression(part, self))?;
+                Ok(Step::Past)
             }
-            ExpressionKind::Binary { operator: BinaryOperator::Is | BinaryOperator::IsNot, .. } => {
-                self.parts.has_is = true;
-                true
-            }
-            _ => true,
-        };
-        if is_constant { Ok(Step::Into) } else { Err(NoConstant::Other) }
+        }
     }
 }
 
-impl<'a> Visitor<'a> for CallSearch {
-    type Stop = Found;
-
-    fn visit(&mut self, node: Node<'a>) -> Result<Step, Found> {
-        self.visited += 1;
-        let Node::Expression(expression) = node else {
-            return Ok(Step::Past);
-        };
-        match &expression.kind {
-            ExpressionKind::Function(_)
-            | ExpressionKind::Like(_)
-            | ExpressionKind::Binary { operator: BinaryOperator::Extract | BinaryOperator::ExtractValue, .. }
-            | ExpressionKind::Literal(Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp) => {
-                Err(Found)
-            }
-            ExpressionKind::Collate { .. } => Ok(Step::Past),
-            ExpressionKind::In { operand, set, .. } if is_query_set(operand, set) => {
-                walk_expression(operand, self)?;
-                Ok(Step::Past)
-            }
-            _ => Ok(Step::Into),
-        }
+/// Looks for what makes an expression no constant, and notes in `parts` what it goes by. `is_steady` says whether a call
+/// of a function is a constant where its arguments are. `exprNodeIsConstant` in `expr.c`.
+fn look_for_change<'a>(
+    node: Node<'a>,
+    is_steady: impl FnOnce(&WrittenCall<'a>) -> bool,
+    parts: &mut ConstantParts,
+) -> Look<'a> {
+    let Node::Expression(expression) = node else {
+        return Look::Found;
+    };
+    if let Some(call) = WrittenCall::of_expression(expression) {
+        let is_constant = !call.is_filtered() && is_steady(&call);
+        // SQLite goes past the ORDER BY of the call.
+        return if is_constant { Look::Only(call.into_arguments()) } else { Look::Found };
     }
+    let is_constant = match &expression.kind {
+        ExpressionKind::Column(reference) => truth_of_name(reference).is_some(),
+        ExpressionKind::Raise(_) | ExpressionKind::Exists(_) | ExpressionKind::Subquery(_) => false,
+        ExpressionKind::In { operand, set, .. } => !is_query_set(operand, set),
+        ExpressionKind::Collate { .. } => {
+            parts.has_collation = true;
+            true
+        }
+        ExpressionKind::Binary { operator: BinaryOperator::Is | BinaryOperator::IsNot, .. } => {
+            parts.has_is = true;
+            true
+        }
+        _ => true,
+    };
+    if is_constant { Look::Into } else { Look::Found }
+}
+
+/// Whether the function of a call gives the same value throughout a statement. `exprNodeIsConstantFunction`.
+fn is_steady(call: &WrittenCall<'_>, functions: &dyn Functions) -> bool {
+    let found = call.find_function(functions);
+    found.is_ok_and(|function| takes_one_row(function) && function.properties().stability != Stability::Volatile)
 }
 
 /// Whether what stands behind `operand IN` is a query for SQLite, as a list of rows is too.

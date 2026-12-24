@@ -3,34 +3,52 @@
 //! What the binding of a statement goes along with: the catalog, the names in reach, and what the parts of the statement
 //! share. The files below `bind` add to `Binder` what each kind of clause means.
 
-use std::collections::BTreeMap;
-use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
-use std::ops::Deref;
+mod known;
+mod name_use;
+mod query_stack;
+mod reach;
+mod row_work;
+mod scope;
+mod text;
+mod visible;
+mod windows;
+
 use std::sync::Arc;
 
-use rattlebell__sqlite_syntax::{JoinKind, ObjectKind, Span, Text};
-use rattlebell__sqlite_vm::{Affinity, DatabaseId, DatabaseUse, WriteIntent};
+use rattlebell__sqlite_syntax::{ObjectName, Span, Text};
+use rattlebell__sqlite_vm::{DatabaseId, DatabaseUse, WriteIntent};
 
-use crate::bind::{QueryStack, RowWork};
 use crate::bound::change::BoundRowProgram;
-use crate::bound::expression::{BoundCollation, BoundExpression, ExpressionCollation, RowReference};
+use crate::bound::expression::BoundCollation;
 use crate::bound::query::BoundCommonTable;
-use crate::bound::table::BoundTable;
 use crate::bound::{QueryId, SourceId};
 use crate::catalog::Catalog;
-use crate::definition::names::{joined_name, nul_free_text, NameKey, NamedList};
+use crate::definition::names::NameKey;
 use crate::definition::schema::DatabaseAccess;
-use crate::definition::table::{ColumnIndex, Relation};
+use crate::definition::table::Relation;
 use crate::definition::virtual_table::DeclaredTable;
 use crate::definition::DefinedExpression;
 use crate::environment::Environment;
-use crate::error::name::{DefinitionPlace, NameFault};
+use crate::error::name::NameFault;
 use crate::error::{SchemaError, SchemaErrorKind};
 use crate::settings::SIZE_LIMIT;
+
+pub(crate) use known::{KnownCatalog, ViewDescription};
+pub(crate) use name_use::{NameTarget, NameUse};
+pub(crate) use query_stack::{QueryHeights, QueryStack};
+pub(crate) use reach::{FoundTable, Reach};
+pub(crate) use row_work::{KeyAction, OpenProgram, ProgramKey, RowTask, RowWork};
+pub(crate) use scope::{NamedResult, Place, Scope};
+pub(crate) use text::{SourceText, TextOwner};
+pub(crate) use visible::{
+    ColumnOrigin, ColumnRole, TableIdentity, TableKey, VisibleColumn, VisibleColumns, VisibleSource,
+};
+pub(crate) use windows::{NamedWindows, WindowParts};
 
 pub(crate) struct Binder<'a> {
     pub(crate) catalog: &'a Catalog,
     pub(crate) environment: Environment<'a>,
+    pub(crate) known: KnownCatalog,
     /// The text that is bound right now: the statement, or one of the schema that it reads.
     pub(crate) text: SourceText<'a>,
     /// The expression of a definition that is bound right now. The definitions of the schema keep the texts of their
@@ -44,16 +62,11 @@ pub(crate) struct Binder<'a> {
     pub(crate) names: Option<Vec<NameUse>>,
     /// Off while SQLite asks nobody, such as for the columns of a view.
     pub(crate) asks_authorizer: bool,
-    /// By the name of the table in its database.
-    pub(crate) tables: BTreeMap<(DatabaseId, NameKey), Arc<BoundTable>>,
-    collations: BTreeMap<NameKey, Arc<BoundCollation>>,
     uses: Vec<DatabaseUse>,
     /// Whether the statement reads every database, since it reads a virtual table that says so of itself.
     reads_every_database: bool,
     /// Whether it does so outside of the programs that its rows set off, and then writes every database once it writes one.
     writes_every_database: bool,
-    /// The columns of the tables of the catalog as the names in an expression see them.
-    pub(crate) visible_columns: BTreeMap<(DatabaseId, NameKey), Arc<VisibleColumns>>,
     /// The first fault that SQLite finds only once it writes the program, and so after every one in a name.
     late_fault: Option<LateFault>,
     /// The fault that SQLite finds in the types of what the sources of the queries give. It goes through them once it knows
@@ -79,234 +92,20 @@ pub(crate) struct LateFault {
     aggregate_depth: Option<usize>,
 }
 
-/// A text of SQL with where it comes from.
-#[derive(Clone, Copy)]
-pub(crate) struct SourceText<'a> {
-    /// Its bytes, which the spans of its tree refer to.
-    pub(crate) bytes: &'a [u8],
-    /// The view, the trigger, or the index it defines, or `None` for the statement itself.
-    pub(crate) owner: Option<TextOwner<'a>>,
-    /// The trigger or the view that the authorizer hears of for what the text does.
-    pub(crate) cause: Option<&'a Text>,
-    /// Whether a name in double quotes that nothing has is a string.
-    pub(crate) takes_quoted_strings: bool,
-    /// From where on each row of VALUES is a query of its own, whatever stands in it: behind the first common table of a
-    /// statement, and everywhere in a text that the schema holds or that ALTER TABLE reads. `sqlite3MultiValues` in
-    /// `insert.c`.
-    pub(crate) plain_rows_from: usize,
-}
-
-/// The object a text of the schema defines. Outside of the temporary database, it can name only what is in its own.
-#[derive(Clone, Copy)]
-pub(crate) struct TextOwner<'a> {
-    pub(crate) object: ObjectKind,
-    pub(crate) name: &'a Text,
-    pub(crate) database: DatabaseId,
-}
-
-/// The names in reach of the expressions of one query, or of one definition. The `NameContext` of SQLite.
-pub(crate) struct Scope {
-    /// The sources of the query, in their order.
-    pub(crate) sources: Vec<VisibleSource>,
-    /// NEW and OLD of a trigger, `excluded` of an upsert, and the row of a definition. They are looked at after the
-    /// sources.
-    pub(crate) rows: Vec<VisibleSource>,
-    /// The results of the query with their aliases, where these are in reach.
-    pub(crate) results: Vec<NamedResult>,
-    /// What the expression is part of.
-    pub(crate) place: Place,
-    pub(crate) allows_aggregates: bool,
-    pub(crate) allows_windows: bool,
-    /// Whether an aggregate of this query came by.
-    pub(crate) has_aggregate: bool,
-    /// Whether a window function of this query came by.
-    pub(crate) has_window: bool,
-    /// The first COLLATE that names no collation, among those in an aggregate of this query or in what a window function
-    /// is called with. It is a fault only beside a window: `Binder::raise_fault_below_windows`.
-    pub(crate) fault_below_windows: Option<Box<SchemaError>>,
-    /// The query, which the aggregates over its rows name as their owner.
-    pub(crate) query: Option<QueryId>,
-    /// Whether something in it names a row of a scope around it.
-    pub(crate) is_correlated: bool,
-    /// Whether a name without a table before it reaches `rows`: so it is in a definition and in RETURNING, while NEW, OLD,
-    /// and `excluded` have to be named.
-    pub(crate) takes_bare_rows: bool,
-    /// Whether what is bound is computed before the rows are grouped, as WHERE is. SQLite takes an aggregate there where
-    /// the query has another one, and refuses it only once it writes the program: `NameFault::MisusedAggregate`.
-    pub(crate) is_before_groups: bool,
-    /// Whether it is that of a definition outside of the temporary database, new or not. Such a one may call only what a
-    /// text of the schema may, since others will read the file. `NC_FromDDL` in `resolve.c`.
-    pub(crate) is_for_file: bool,
-    /// What `Binder::size` was when something last named a row of its sources, which tells whose rows an aggregate is over.
-    pub(crate) last_reference: u32,
-    /// Where the last aggregate or window function of this query stands that came by.
-    pub(crate) last_call: Option<usize>,
-}
-
-/// What an expression is part of, which decides what it may hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum Place {
-    /// A statement, also one of a view or a trigger.
-    Statement,
-    /// A DEFAULT, which SQLite never resolves: it looks a function up only once it needs the value.
-    DefaultValue,
-    /// A row behind the first one of a routine, which SQLite writes the program for as soon as it is parsed. It is known
-    /// to call only functions that are there with that many arguments, and nobody looks at how it calls them.
-    ComputedRow,
-    /// A part of a definition that prohibits something.
-    Definition(DefinitionPlace),
-}
-
-/// A source whose columns are in reach.
-#[derive(Debug, Clone)]
-pub(crate) struct VisibleSource {
-    /// How a bound column names its row.
-    pub(crate) row: RowReference,
-    /// Its alias, or its name without one.
-    pub(crate) name: Option<Text>,
-    /// Whether that is an alias, which can be the name of the table too.
-    pub(crate) has_alias: bool,
-    /// The table or the view it is. `main.t.x` names a column through it.
-    pub(crate) table: Option<TableIdentity>,
-    /// Whether it is joined sources in parentheses, whose columns go by their `ColumnOrigin` first.
-    pub(crate) is_joined: bool,
-    pub(crate) columns: Arc<VisibleColumns>,
-    /// Whether `rowid` and its other names can mean its rowid.
-    pub(crate) has_rowid: bool,
-    /// The column that is another name of its rowid.
-    pub(crate) rowid_alias: Option<ColumnIndex>,
-    /// How it is joined to the sources before it.
-    pub(crate) join: JoinKind,
-    /// The columns behind USING, and those that NATURAL finds.
-    pub(crate) using: Vec<Text>,
-}
-
-/// A table or a view by its place in the catalog.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct TableIdentity {
-    pub(crate) database: DatabaseId,
-    pub(crate) name: Text,
-}
-
-impl TableIdentity {
-    /// Whether both name one table, which a text may write in another case.
-    pub(crate) fn is_same(&self, other: &TableIdentity) -> bool {
-        self.database == other.database && self.name.eq_ignore_case(&other.name)
-    }
-}
-
-/// A column of a source.
-#[derive(Debug, Clone)]
-pub(crate) struct VisibleColumn {
-    /// Its name among all of the source. Of joined sources in parentheses it can be another one than in its own source,
-    /// such as `b:1`, since they may bring a name twice.
-    pub(crate) name: Text,
-    pub(crate) affinity: Option<Affinity>,
-    pub(crate) collation: Option<ExpressionCollation>,
-    pub(crate) declared_type: Option<Text>,
-    /// Whether a star leaves it out.
-    pub(crate) is_hidden: bool,
-    /// Whether a star without a table leaves it out of joined sources in parentheses, since USING or NATURAL makes it one
-    /// with another. `COLFLAG_NOEXPAND` in SQLite.
-    pub(crate) is_left_out: bool,
-    /// How it is found by the names of the source it comes from, where that is one of joined sources in parentheses.
-    /// Where SQLite reads a text for ALTER TABLE, only the columns that USING shares have one.
-    pub(crate) origin: Option<ColumnOrigin>,
-    /// What it is among the columns of joined sources in parentheses.
-    pub(crate) role: ColumnRole,
-}
-
-/// The names that a column of joined sources in parentheses has from its own source.
-///
-/// SQLite keeps them as one text, `database.table.column`, and takes that apart at its first two dots wherever it looks
-/// for one. So where a name has a dot itself, the parts are others than the names: the column x of a table `a.b` is the
-/// column `b.x` of a table `a`. `sqlite3MatchEName` in `resolve.c`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct ColumnOrigin {
-    /// The database, `*` for a query, which is in none.
-    pub(crate) database: Text,
-    /// The alias of the source, or its name.
-    pub(crate) table: Text,
-    pub(crate) column: Text,
-}
-
-impl ColumnOrigin {
-    pub(crate) fn new(database: &Text, table: &Text, column: &Text) -> ColumnOrigin {
-        let joined = joined_name(&joined_name(database, table), column);
-        let mut parts = joined.as_bytes().splitn(3, |byte| *byte == b'.').map(nul_free_text);
-        let mut next = || parts.next().unwrap_or_default();
-        ColumnOrigin { database: next(), table: next(), column: next() }
-    }
-
-    /// That of a column which USING or NATURAL makes one, and which belongs to neither source.
-    pub(crate) fn of_shared(column: &Text) -> ColumnOrigin {
-        ColumnOrigin::new(&Text::default(), &Text::default(), column)
-    }
-}
-
-/// What a column is among those of joined sources in parentheses. Everywhere else it is `Ordinary`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum ColumnRole {
-    Ordinary,
-    /// The first of the columns that USING or NATURAL makes one, so that the others behind it do not count.
-    /// `bUsingTerm` in SQLite.
-    Shared,
-    /// The rowid of one of the sources, which no star gives. `ENAME_ROWID` in SQLite.
-    Rowid,
-}
-
-/// The columns of a source in their order, each found by its name without a walk over all of them.
-#[derive(Debug, Clone)]
-pub(crate) struct VisibleColumns {
-    columns: Vec<VisibleColumn>,
-    /// The place of each column by its name.
-    places: NamedList<usize>,
-    /// The place of each column of joined sources in parentheses by the name it has from its own source, but the rowids.
-    origins: NamedList<usize>,
-    /// The places of the rowids of joined sources in parentheses.
-    rowids: Vec<usize>,
-}
-
-/// A result of a query with its alias.
-#[derive(Debug, Clone)]
-pub(crate) struct NamedResult {
-    pub(crate) alias: Option<Text>,
-    pub(crate) expression: BoundExpression,
-    /// Where the last aggregate or window function in it stands, which is the place of the fault where a copy of the
-    /// result may hold none.
-    pub(crate) last_call: Option<usize>,
-}
-
-/// What a name in a text means, by where it stands.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct NameUse {
-    pub(crate) span: Span,
-    pub(crate) target: NameTarget,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum NameTarget {
-    Table(TableIdentity),
-    Column { table: TableIdentity, column: ColumnIndex },
-    /// A string, though it stands in double quotes.
-    QuotedText,
-    /// The columns of this name on both sides of a join, by USING or by NATURAL. For the latter, which writes no name, it
-    /// stands where the source on the right does.
-    JoinedColumn {
-        name: Text,
-        is_natural: bool,
-        /// The first table on the left that has the column, where it is one.
-        left: Option<TableIdentity>,
-        right: Option<TableIdentity>,
-    },
-}
-
 /// What a name in a FROM clause, or of the target of a change, stands for.
 pub(crate) enum Located<'a> {
     /// Something of the schema.
     Stored { database: DatabaseId, relation: &'a Relation },
     /// A table that stands under this name with no CREATE.
     Eponymous(DeclaredTable),
+}
+
+/// What was around a text before `Binder::within_text` went on in another one.
+struct OuterText<'a> {
+    text: SourceText<'a>,
+    names: Option<Vec<NameUse>>,
+    reach: Reach<'a>,
+    inner_heights: QueryHeights,
 }
 
 impl<'a> Located<'a> {
@@ -320,126 +119,12 @@ impl<'a> Located<'a> {
     }
 }
 
-impl<'a> SourceText<'a> {
-    /// The text of a statement without a common table.
-    pub(crate) fn of_statement(bytes: &'a [u8], environment: &Environment<'_>) -> SourceText<'a> {
-        SourceText {
-            bytes,
-            owner: None,
-            cause: None,
-            takes_quoted_strings: environment.settings.takes_quoted_strings_in_statements,
-            plain_rows_from: usize::MAX,
-        }
-    }
-
-    /// The text of a CREATE statement, for the expressions of what it defines. `areDoubleQuotedStringsEnabled` in
-    /// `resolve.c`.
-    pub(crate) fn of_new_definition(bytes: &'a [u8], environment: &Environment<'_>) -> SourceText<'a> {
-        let settings = &environment.settings;
-        let takes_as_statement = settings.is_schema_writable() && settings.takes_quoted_strings_in_statements;
-        SourceText {
-            bytes,
-            owner: None,
-            cause: None,
-            takes_quoted_strings: settings.takes_quoted_strings_in_definitions || takes_as_statement,
-            plain_rows_from: 0,
-        }
-    }
-
-    /// The text of the schema that defines a table or an index. Its names in double quotes are strings whatever the
-    /// settings say, since it was taken once, perhaps under others: `areDoubleQuotedStringsEnabled` in `resolve.c` lets
-    /// them pass while a schema is read.
-    pub(crate) fn of_stored_definition(bytes: &'a [u8], owner: TextOwner<'a>) -> SourceText<'a> {
-        SourceText { bytes, owner: Some(owner), cause: None, takes_quoted_strings: true, plain_rows_from: 0 }
-    }
-}
-
-impl Place {
-    /// The kind of definition it is, where that prohibits something.
-    pub(crate) fn definition(self) -> Option<DefinitionPlace> {
-        match self {
-            Place::Statement | Place::DefaultValue | Place::ComputedRow => None,
-            Place::Definition(place) => Some(place),
-        }
-    }
-}
-
-impl VisibleColumns {
-    pub(crate) fn new(columns: Vec<VisibleColumn>) -> VisibleColumns {
-        let mut places = Vec::with_capacity(columns.len());
-        let mut origins = Vec::new();
-        let mut rowids = Vec::new();
-        for (place, column) in columns.iter().enumerate() {
-            places.push((NameKey::new(&column.name), place));
-            match &column.origin {
-                Some(_) if column.role == ColumnRole::Rowid => rowids.push(place),
-                Some(origin) => origins.push((NameKey::new(&origin.column), place)),
-                None => {}
-            }
-        }
-        let (places, origins) = (NamedList::from_named(places), NamedList::from_named(origins));
-        VisibleColumns { columns, places, origins, rowids }
-    }
-
-    /// The first column of a name.
-    pub(crate) fn find(&self, name: &NameKey) -> Option<usize> {
-        self.places.find_all(name).next().copied()
-    }
-
-    /// Every column of joined sources in parentheses that has the name from its own source, in their order.
-    pub(crate) fn find_origins(&self, name: &NameKey) -> impl Iterator<Item = usize> {
-        self.origins.find_all(name).copied()
-    }
-
-    /// The rowids of joined sources in parentheses.
-    pub(crate) fn rowids(&self) -> &[usize] {
-        &self.rowids
-    }
-}
-
-impl Deref for VisibleColumns {
-    type Target = Vec<VisibleColumn>;
-
-    fn deref(&self) -> &Vec<VisibleColumn> {
-        &self.columns
-    }
-}
-
-impl From<Vec<VisibleColumn>> for VisibleColumns {
-    fn from(columns: Vec<VisibleColumn>) -> VisibleColumns {
-        VisibleColumns::new(columns)
-    }
-}
-
-impl Scope {
-    /// A scope with nothing in reach.
-    pub(crate) fn new(place: Place) -> Scope {
-        Scope {
-            sources: Vec::new(),
-            rows: Vec::new(),
-            results: Vec::new(),
-            place,
-            allows_aggregates: false,
-            allows_windows: false,
-            has_aggregate: false,
-            has_window: false,
-            fault_below_windows: None,
-            query: None,
-            is_correlated: false,
-            takes_bare_rows: place != Place::Statement,
-            is_before_groups: false,
-            is_for_file: false,
-            last_reference: 0,
-            last_call: None,
-        }
-    }
-}
-
 impl<'a> Binder<'a> {
     pub(crate) fn new(text: SourceText<'a>, catalog: &'a Catalog, environment: Environment<'a>) -> Binder<'a> {
         Binder {
             catalog,
             environment,
+            known: KnownCatalog::default(),
             text,
             defined: None,
             scopes: Vec::new(),
@@ -447,12 +132,9 @@ impl<'a> Binder<'a> {
             row_programs: Vec::new(),
             names: None,
             asks_authorizer: true,
-            tables: BTreeMap::new(),
-            collations: BTreeMap::new(),
             uses: Vec::new(),
             reads_every_database: false,
             writes_every_database: false,
-            visible_columns: BTreeMap::new(),
             late_fault: None,
             type_fault: None,
             looks_past_fault: false,
@@ -465,35 +147,44 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// Goes on with the next text that ALTER TABLE reads for its names. What the binder found of the tables stays, and all
+    /// Goes on with the next text that ALTER TABLE reads for its names. What the binder found of the catalog stays, and all
     /// else begins anew. The measure of a statement counts there for what the views in the texts add to them, since the
     /// texts themselves are as large as the schema is.
     pub(crate) fn begin_text(&mut self, text: SourceText<'a>) {
         let own_size = u32::try_from(text.bytes.len()).unwrap_or(u32::MAX);
         *self = Binder {
-            queries: self.queries.take_known(),
+            known: std::mem::take(&mut self.known),
             names: Some(Vec::new()),
             asks_authorizer: false,
-            tables: std::mem::take(&mut self.tables),
-            collations: std::mem::take(&mut self.collations),
-            visible_columns: std::mem::take(&mut self.visible_columns),
             size: self.size.saturating_sub(own_size),
             ..Binder::new(text, self.catalog, self.environment)
         };
     }
 
-    /// Binds within another text, such as that of a view. What ALTER TABLE wants to know of the names stays with the text
-    /// around it.
-    pub(crate) fn within_text<T>(
-        &mut self,
-        text: SourceText<'a>,
-        bind: impl FnOnce(&mut Binder<'a>) -> Result<T, SchemaError>,
-    ) -> Result<T, SchemaError> {
-        let outer_text = std::mem::replace(&mut self.text, text);
-        let outer_names = self.names.take();
+    /// Binds within another text, such as that of a view, which sees no common table of the text around it. What ALTER
+    /// TABLE wants to know of the names stays with that one too.
+    pub(crate) fn within_text<T>(&mut self, text: SourceText<'a>, bind: impl FnOnce(&mut Binder<'a>) -> T) -> T {
+        // Views may nest deep, so what is around each of them stays off the stack.
+        let outer = Box::new(OuterText {
+            text: std::mem::replace(&mut self.text, text),
+            names: self.names.take(),
+            reach: std::mem::take(&mut self.queries.reach),
+            inner_heights: std::mem::take(&mut self.queries.inner_heights),
+        });
         let bound = bind(self);
-        self.text = outer_text;
-        self.names = outer_names;
+        let outer = *outer;
+        self.text = outer.text;
+        self.names = outer.names;
+        self.queries.reach = outer.reach;
+        self.queries.inner_heights = outer.inner_heights;
+        bound
+    }
+
+    /// Binds what SQLite looks at without a question to the authorizer.
+    pub(crate) fn without_asking<T>(&mut self, bind: impl FnOnce(&mut Binder<'a>) -> T) -> T {
+        let asked = std::mem::replace(&mut self.asks_authorizer, false);
+        let bound = bind(self);
+        self.asks_authorizer = asked;
         bound
     }
 
@@ -518,14 +209,19 @@ impl<'a> Binder<'a> {
     pub(crate) fn within_scope_alone<T>(
         &mut self,
         scope: Scope,
-        bind: impl FnOnce(&mut Binder<'a>) -> Result<T, SchemaError>,
-    ) -> (Result<T, SchemaError>, Option<SchemaError>) {
+        bind: impl FnOnce(&mut Binder<'a>) -> T,
+    ) -> (T, Option<SchemaError>) {
         let outer_scopes = std::mem::replace(&mut self.scopes, vec![scope]);
         let outer_fault = self.late_fault.take();
         let bound = bind(self);
         self.scopes = outer_scopes;
         let late_fault = std::mem::replace(&mut self.late_fault, outer_fault);
         (bound, late_fault.map(|fault| *fault.error))
+    }
+
+    /// What the expression that is bound right now is part of.
+    pub(crate) fn place(&self) -> Place {
+        self.scopes.last().map_or(Place::Statement, |scope| scope.place)
     }
 
     /// Whether the text is read for the names that ALTER TABLE changes. SQLite then computes nothing ahead and takes
@@ -643,7 +339,7 @@ impl<'a> Binder<'a> {
     /// The collation of a name. One that is not there is an error only once something compares by it.
     pub(crate) fn collation(&mut self, name: &Text) -> Arc<BoundCollation> {
         let collations = self.environment.collations;
-        let bound = self.collations.entry(NameKey::new(name)).or_insert_with(|| {
+        let bound = self.known.collations.entry(NameKey::new(name)).or_insert_with(|| {
             Arc::new(BoundCollation { name: name.clone(), collation: collations.find(name) })
         });
         bound.clone()
@@ -714,16 +410,10 @@ impl<'a> Binder<'a> {
 
     /// What the name of a table or a view stands for. `sqlite3LocateTable` in `build.c`, with the rule of `attach.c` that
     /// a text of the schema stays in its own database.
-    pub(crate) fn locate_relation(
-        &mut self,
-        database: Option<&Text>,
-        name: &Text,
-    ) -> Result<Located<'a>, SchemaError> {
-        let home = match self.text.owner {
-            Some(owner) if owner.database != DatabaseId::TEMPORARY => Some(owner),
-            Some(_) | None => None,
-        };
+    pub(crate) fn locate_relation(&mut self, name: &ObjectName) -> Result<Located<'a>, SchemaError> {
+        let database = name.schema.as_ref().map(|schema| schema.text());
         let catalog = self.catalog;
+        let home = self.text.file_owner();
         if let (Some(owner), Some(database)) = (home, database) {
             if catalog.find_database(database) != Some(owner.database) {
                 let fault = NameFault::ForeignDatabase {
@@ -735,7 +425,7 @@ impl<'a> Binder<'a> {
             }
         }
         let home_name = home.and_then(|owner| catalog.schema(owner.database)).map(|schema| schema.name());
-        let located = self.find_located(home_name.or(database), name)?;
+        let located = self.find_located(home_name.or(database), name.name.text())?;
         if let Located::Stored { database, .. } = located {
             self.mark_read(database);
         }

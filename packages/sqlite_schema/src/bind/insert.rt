@@ -14,10 +14,9 @@ use crate::bind::result_name::numbered_column;
 use crate::bind::target::{ChangeEvent, Target};
 use crate::binder::{Binder, Place, Scope};
 use crate::bound::change::{BoundInsert, InsertedRows, InsertedValue, RowEffects};
-use crate::bound::expression::{BoundExpressionKind, RowReference};
+use crate::bound::expression::{RowField, RowReference};
 use crate::bound::query::{BoundCore, BoundResultColumn, BoundSelect, RowForm};
-use crate::definition::names::{is_rowid_name, NameKey};
-use crate::definition::table::{replaces, ColumnIndex, ColumnValue, Table, ValuePosition};
+use crate::definition::table::{replaces, ColumnIndex, Table, ValuePosition};
 use crate::environment::Action;
 use crate::error::name::NameFault;
 use crate::error::row_change::RowChangeFault;
@@ -106,7 +105,7 @@ impl<'a> Binder<'a> {
             rows,
             values: inserted_values(&target, &columns),
             // The column that is another name of the rowid has the value already.
-            rowid: columns.rowid.filter(|_| alias_of(&target).is_none()),
+            rowid: columns.rowid.filter(|_| target.rowid_alias().is_none()),
             conflict,
             upserts,
             effects: self.end_effects(&target, effects)?,
@@ -148,15 +147,8 @@ impl<'a> Binder<'a> {
             affinity: value.affinity,
             collation: value.collation.clone(),
         });
-        Ok(BoundSelect {
-            columns: columns.collect(),
-            first: BoundCore::Values { form: RowForm::Queries, rows: vec![values] },
-            compounds: Vec::new(),
-            compound_collations: Vec::new(),
-            order_by: Vec::new(),
-            limit: None,
-            recursion: None,
-        })
+        let columns = columns.collect();
+        Ok(BoundSelect::of_core(columns, BoundCore::Values { form: RowForm::Queries, rows: vec![values] }))
     }
 
     /// The columns of an INSERT that names none: all but the hidden and the generated ones, in their order. `transfer` is
@@ -175,7 +167,7 @@ impl<'a> Binder<'a> {
         }
         let table = target.table();
         let is_written: Vec<bool> = (0..columns.len())
-            .map(|place| !columns[place].is_hidden && !table.is_some_and(|table| table.columns[place].is_generated()))
+            .map(|place| !columns[place].is_hidden && !target.is_generated(ColumnIndex::new(place)))
             .collect();
         let written_count = is_written.iter().filter(|is_written| **is_written).count();
         let is_transfer = match (table, transfer) {
@@ -194,7 +186,7 @@ impl<'a> Binder<'a> {
             given.push(is_written.then_some(ValuePosition::new(next)));
             next += usize::from(is_written || is_transfer);
         }
-        let rowid = alias_of(target).and_then(|alias| given[alias.position()]);
+        let rowid = target.rowid_alias().and_then(|alias| given[alias.position()]);
         Ok(InsertedColumns { given, rowid })
     }
 
@@ -204,37 +196,25 @@ impl<'a> Binder<'a> {
             return;
         };
         for (place, given) in columns.given.iter().enumerate().rev() {
-            if given.is_some() || table.rowid_alias() == Some(ColumnIndex::new(place)) {
+            let column = ColumnIndex::new(place);
+            if given.is_some() || table.rowid_alias() == Some(column) {
                 continue;
             }
-            if let Err(fault) = self.require_default(target, table, place) {
+            if let Err(fault) = self.require_default(target, table, column) {
                 self.note_late_fault(fault);
             }
         }
     }
 
-    /// Refuses a DEFAULT that SQLite took with the table and that gives no value here.
+    /// Refuses a DEFAULT that gives no value here.
     fn require_default(
         &mut self,
         target: &Target<'a>,
         table: &'a Arc<Table>,
-        place: usize,
+        column: ColumnIndex,
     ) -> Result<(), SchemaError> {
-        let ColumnValue::Given { default: Some(default) } = &table.columns[place].value else {
-            return Ok(());
-        };
-        self.authorize_stored_default(&default.expression)?;
-        let bound = self.bound_table(target.database, table)?;
-        let Some(value) = &bound.columns[place].value else {
-            return Ok(());
-        };
-        value.try_for_each(|expression, _| match &expression.kind {
-            BoundExpressionKind::MissingFunction { name } => {
-                Err(NameFault::UnknownFunction { function: name.clone() }.into())
-            }
-            BoundExpressionKind::Refused(fault) => Err((**fault).clone()),
-            _ => Ok(()),
-        })
+        let missing = |function| NameFault::UnknownFunction { function };
+        self.usable_default(target.database, table, column, missing).map(|_| ())
     }
 
     /// Looks at each DEFAULT that takes the place of a NULL where a NOT NULL constraint of `REPLACE` meets one.
@@ -251,7 +231,7 @@ impl<'a> Binder<'a> {
             let index = ColumnIndex::new(place);
             let is_replaced = column.not_null.is_some() && replaces(conflict, column.not_null);
             if is_replaced && is_written(index) && table.rowid_alias() != Some(index) {
-                self.require_default(target, table, place)?;
+                self.require_default(target, table, index)?;
             }
         }
         Ok(())
@@ -269,47 +249,37 @@ fn single_row(query: &InsertQuery) -> Option<&[Expression]> {
     }
 }
 
-/// The column that is another name of the rowid of a target.
-fn alias_of(target: &Target<'_>) -> Option<ColumnIndex> {
-    target.table().and_then(|table| table.rowid_alias())
-}
-
 /// The columns that an INSERT names. Of two values for one column the first one counts, but of those for the rowid the
 /// last one.
 fn listed_columns(target: &Target<'_>, names: &[Name]) -> Result<InsertedColumns, SchemaError> {
-    let alias = alias_of(target);
     let mut columns = InsertedColumns { given: vec![None; target.visible.columns.len()], rowid: None };
     for (value, name) in names.iter().enumerate() {
         let value = ValuePosition::new(value);
-        let name = name.text();
-        let Some(place) = target.visible.columns.find(&NameKey::new(name)) else {
-            if !target.has_rowid() || !is_rowid_name(name) {
-                return Err(RowChangeFault::MissingColumn { table: target.label(), column: name.clone() }.into());
-            }
-            columns.rowid = Some(value);
-            continue;
+        let Some(place) = target.find_written(name.text()) else {
+            let (table, column) = (target.label(), name.text().clone());
+            return Err(RowChangeFault::MissingColumn { table, column }.into());
         };
-        if target.table().is_some_and(|table| table.columns[place].is_generated()) {
-            let column = target.visible.columns[place].name.clone();
+        if let Some(generated) = place.column.filter(|column| target.is_generated(*column)) {
+            let column = target.visible.columns[generated.position()].name.clone();
             return Err(RowChangeFault::InsertedGeneratedColumn { column }.into());
         }
-        columns.given[place].get_or_insert(value);
-        if alias == Some(ColumnIndex::new(place)) {
-            columns.rowid = Some(value);
+        match place.field {
+            RowField::Rowid => columns.rowid = Some(value),
+            RowField::Column(column) => {
+                columns.given[column.position()].get_or_insert(value);
+            }
         }
     }
-    if let Some(alias) = alias {
+    if let Some(alias) = target.rowid_alias() {
         columns.given[alias.position()] = columns.rowid;
     }
     Ok(columns)
 }
 
 fn inserted_values(target: &Target<'_>, columns: &InsertedColumns) -> Vec<InsertedValue> {
-    let is_generated =
-        |place: usize| target.table().is_some_and(|table| table.columns[place].is_generated());
     let values = columns.given.iter().enumerate().map(|(place, given)| match given {
         Some(value) => InsertedValue::Given(*value),
-        None if is_generated(place) => InsertedValue::Generated,
+        None if target.is_generated(ColumnIndex::new(place)) => InsertedValue::Generated,
         None => InsertedValue::Default,
     });
     values.collect()

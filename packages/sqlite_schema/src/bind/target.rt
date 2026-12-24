@@ -9,17 +9,15 @@ use rattlebell__sqlite_syntax::{
 };
 use rattlebell__sqlite_vm::DatabaseId;
 
-use crate::bind::common_table::Reach;
-use crate::bind::from::{ExpandedSource, ExpandedSourceKind, NamedVirtualTable, WrittenTable};
+use crate::bind::from::{ExpandedSource, NamedRelation, StoredKind, StoredSource, WrittenTable};
 use crate::bind::query::{ExpandedSelect, InnerExpansion, Nested};
-use crate::binder::{Binder, Located, NameTarget, Place, Scope, TableIdentity, VisibleSource};
+use crate::binder::{Binder, Located, NameTarget, Place, Reach, Scope, TableIdentity, VisibleSource};
 use crate::bound::change::{BoundView, ChangeTarget};
-use crate::bound::expression::{BoundExpression, RowReference};
+use crate::bound::expression::{BoundExpression, RowField};
 use crate::bound::query::{BoundSelect, IndexChoice};
-use crate::bound::table::BoundVirtualTable;
 use crate::bound::SourceId;
-use crate::definition::names::joined_name;
-use crate::definition::table::{Relation, Table};
+use crate::definition::names::{is_rowid_name, joined_name, NameKey};
+use crate::definition::table::{ColumnIndex, Relation, Table};
 use crate::definition::trigger::Trigger;
 use crate::definition::view::View;
 use crate::error::query::QueryFault;
@@ -50,7 +48,7 @@ pub(crate) struct Target<'a> {
     pub(crate) id: SourceId,
     pub(crate) database: DatabaseId,
     pub(crate) name: &'a Text,
-    kind: TargetKind<'a>,
+    kind: StoredKind<'a>,
     /// What the names in the statement see of it.
     pub(crate) visible: VisibleSource,
     /// What the statement writes for it, or `None` for one that nobody wrote.
@@ -61,10 +59,13 @@ pub(crate) struct Target<'a> {
     view_fault: Option<QueryFault>,
 }
 
-enum TargetKind<'a> {
-    Table { table: &'a Arc<Table>, index: IndexChoice },
-    View(&'a Arc<View>),
-    Virtual(Arc<BoundVirtualTable>),
+/// What of a row a name behind SET, or among the columns of an INSERT, gives a value.
+#[derive(Clone, Copy)]
+pub(crate) struct WrittenPlace {
+    /// The column of that name, or `None` for the rowid by one of its own names.
+    pub(crate) column: Option<ColumnIndex>,
+    /// What holds the value.
+    pub(crate) field: RowField,
 }
 
 impl ChangeEvent<'_> {
@@ -83,23 +84,37 @@ impl ChangeEvent<'_> {
 }
 
 impl<'a> Target<'a> {
+    /// What nothing is written for, and what sets nothing off.
+    fn new(database: DatabaseId, name: &'a Text, source: StoredSource<'a>) -> Target<'a> {
+        Target {
+            id: source.id,
+            database,
+            name,
+            kind: source.kind,
+            visible: source.visible,
+            written: None,
+            triggers: Vec::new(),
+            view_fault: None,
+        }
+    }
+
     /// The table, unless it is a view or a virtual table.
     pub(crate) fn table(&self) -> Option<&'a Arc<Table>> {
         match &self.kind {
-            TargetKind::Table { table, .. } => Some(*table),
-            TargetKind::View(_) | TargetKind::Virtual(_) => None,
+            StoredKind::Table { table, .. } => Some(*table),
+            StoredKind::View { .. } | StoredKind::Virtual(_) => None,
         }
     }
 
     pub(crate) fn view(&self) -> Option<&'a Arc<View>> {
         match &self.kind {
-            TargetKind::View(view) => Some(*view),
-            TargetKind::Table { .. } | TargetKind::Virtual(_) => None,
+            StoredKind::View { view, .. } => Some(*view),
+            StoredKind::Table { .. } | StoredKind::Virtual(_) => None,
         }
     }
 
     pub(crate) fn is_virtual(&self) -> bool {
-        matches!(self.kind, TargetKind::Virtual(_))
+        matches!(self.kind, StoredKind::Virtual(_))
     }
 
     /// Whether the statement can give a rowid a value by one of its names. A view takes one too, though it has none to
@@ -108,11 +123,34 @@ impl<'a> Target<'a> {
         self.visible.has_rowid || self.view().is_some()
     }
 
+    /// The column that is another name of its rowid.
+    pub(crate) fn rowid_alias(&self) -> Option<ColumnIndex> {
+        self.table().and_then(|table| table.rowid_alias())
+    }
+
+    pub(crate) fn is_generated(&self, column: ColumnIndex) -> bool {
+        self.table().is_some_and(|table| table.columns[column.position()].is_generated())
+    }
+
+    /// What a name that the statement writes to means, if it means anything.
+    pub(crate) fn find_written(&self, name: &Text) -> Option<WrittenPlace> {
+        match self.visible.columns.find(&NameKey::new(name)).map(ColumnIndex::new) {
+            Some(column) => {
+                let field = self.table().map_or(RowField::Column(column), |table| RowField::of(table, column));
+                Some(WrittenPlace { column: Some(column), field })
+            }
+            None if self.has_rowid() && is_rowid_name(name) => {
+                Some(WrittenPlace { column: None, field: RowField::Rowid })
+            }
+            None => None,
+        }
+    }
+
     /// The index the statement asks for.
     pub(crate) fn index(&self) -> IndexChoice {
         match &self.kind {
-            TargetKind::Table { index, .. } => index.clone(),
-            TargetKind::View(_) | TargetKind::Virtual(_) => IndexChoice::Any,
+            StoredKind::Table { index, .. } => index.clone(),
+            StoredKind::View { .. } | StoredKind::Virtual(_) => IndexChoice::Any,
         }
     }
 
@@ -134,29 +172,15 @@ impl<'a> Target<'a> {
         triggers.copied().collect()
     }
 
-    /// Its columns as another row has them, under a name that no alias changes.
-    pub(crate) fn row(&self, row: RowReference, name: Text) -> VisibleSource {
-        VisibleSource { row, name: Some(name), has_alias: false, ..self.visible.clone() }
-    }
-
     /// A scope over its rows.
     pub(crate) fn scope(&self) -> Scope {
-        let mut scope = Scope::new(Place::Statement);
-        scope.sources.push(self.visible.clone());
-        scope
+        Scope::over(self.visible.clone())
     }
 
     /// It as a source of a query.
     pub(crate) fn as_source(&self) -> Box<ExpandedSource<'a>> {
-        let database = self.database;
-        let kind = match &self.kind {
-            TargetKind::Table { table, index } => {
-                ExpandedSourceKind::Table { database, table: *table, index: index.clone() }
-            }
-            TargetKind::View(view) => ExpandedSourceKind::View { database, view: *view },
-            TargetKind::Virtual(table) => ExpandedSourceKind::Virtual(table.clone()),
-        };
-        let mut source = ExpandedSource::new(self.id, kind, self.visible.clone());
+        let visible = self.visible.clone();
+        let mut source = ExpandedSource::of_stored(StoredSource { id: self.id, kind: self.kind.clone(), visible });
         if let Some(written) = &self.written {
             written.label(&mut source);
         }
@@ -216,7 +240,7 @@ impl<'a> Binder<'a> {
     ) -> Result<NamedTarget<'a>, SchemaError> {
         let written = WrittenTable { name: &table.name, arguments: None, index, alias: table.alias.as_ref() };
         let name = table.name.name.text();
-        let located = self.locate_relation(table.name.schema.as_ref().map(|schema| schema.text()), name)?;
+        let located = self.locate_relation(&table.name)?;
         let (database, name) = located.place(name);
         match &located {
             Located::Stored { relation: Relation::Table(table), .. } => drop(written.find_index(table)?),
@@ -237,30 +261,25 @@ impl<'a> Binder<'a> {
     ) -> Result<Target<'a>, SchemaError> {
         let NamedTarget { database, name, written, located } = named;
         let triggers = self.triggers_of(database, name);
-        let mut target = match &located {
-            Located::Stored { relation: Relation::Table(table), .. } => {
-                let index = written.find_index(table)?;
-                self.target_table(database, table, index)?
+        let mut view_fault = None;
+        let mut source = match self.name_relation(&located, name)? {
+            NamedRelation::Table { database, table } => {
+                self.table_source(database, table, written.find_index(table)?)?
             }
-            Located::Stored { relation: Relation::View(view), .. } => self.target_view(database, view)?,
-            Located::Stored { relation: Relation::Virtual(table), .. } => {
-                let declared = self.declare_virtual_table(database, table)?;
-                self.target_virtual(NamedVirtualTable { database, name, module: &table.module, declared })?
+            NamedRelation::View { database, view } => {
+                self.view_source(database, view, &mut view_fault).map_err(|fault| *fault)?
             }
-            Located::Eponymous(declared) => {
-                self.target_virtual(NamedVirtualTable { database, name, module: name, declared: declared.clone() })?
-            }
+            NamedRelation::Virtual(named) => self.virtual_source(*named)?,
         };
-        target.triggers = triggers;
-        target.written = Some(written);
         if let Some(alias) = written.alias {
-            target.visible.name = Some(alias.text().clone());
-            target.visible.has_alias = true;
+            source.visible.set_alias(alias.text());
         }
+        let target =
+            Target { written: Some(written), triggers, view_fault, ..Target::new(database, name, source) };
         self.check_writable(&target, &located, event, is_returning)?;
         self.note_source_name(&target.as_source());
         self.mark_write(database);
-        if let (TargetKind::Virtual(table), ChangeEvent::Update(_) | ChangeEvent::Delete) = (&target.kind, event) {
+        if let (StoredKind::Virtual(table), ChangeEvent::Update(_) | ChangeEvent::Delete) = (&target.kind, event) {
             // The rows that change are found by a query over the table, while an INSERT reads nothing of it.
             self.mark_virtual_read(&table.declared);
         }
@@ -274,65 +293,13 @@ impl<'a> Binder<'a> {
         table: &'a Arc<Table>,
         has_triggers: bool,
     ) -> Result<Target<'a>, SchemaError> {
-        let mut target = self.target_table(database, table, IndexChoice::Any)?;
+        let source = self.table_source(database, table, IndexChoice::Any)?;
+        let mut target = Target::new(database, &table.name, source);
         if has_triggers {
             target.triggers = self.triggers_of(database, &table.name);
         }
         self.mark_write(database);
         Ok(target)
-    }
-
-    fn target_table(
-        &mut self,
-        database: DatabaseId,
-        table: &'a Arc<Table>,
-        index: IndexChoice,
-    ) -> Result<Target<'a>, SchemaError> {
-        let id = self.next_source();
-        let visible = self.visible_table(database, table, RowReference::Source(id));
-        self.charge(1 + visible.columns.len())?;
-        Ok(Target {
-            id,
-            database,
-            name: &table.name,
-            kind: TargetKind::Table { table, index },
-            visible,
-            written: None,
-            triggers: Vec::new(),
-            view_fault: None,
-        })
-    }
-
-    fn target_view(&mut self, database: DatabaseId, view: &'a Arc<View>) -> Result<Target<'a>, SchemaError> {
-        let description = self.describe_view(database, view).map_err(|fault| *fault)?;
-        let mut view_fault = None;
-        let source = self.view_source(database, view, description, &mut view_fault).map_err(|fault| *fault)?;
-        Ok(Target {
-            id: source.id,
-            database,
-            name: &view.name,
-            kind: TargetKind::View(view),
-            visible: source.visible,
-            written: None,
-            triggers: Vec::new(),
-            view_fault,
-        })
-    }
-
-    fn target_virtual(&mut self, named: NamedVirtualTable<'a>) -> Result<Target<'a>, SchemaError> {
-        let id = self.next_source();
-        let (database, name) = (named.database, named.name);
-        let (table, visible) = self.bound_virtual_table(named, id)?;
-        Ok(Target {
-            id,
-            database,
-            name,
-            kind: TargetKind::Virtual(table),
-            visible,
-            written: None,
-            triggers: Vec::new(),
-            view_fault: None,
-        })
     }
 
     fn check_writable(
@@ -343,7 +310,7 @@ impl<'a> Binder<'a> {
         is_returning: bool,
     ) -> Result<(), SchemaError> {
         let refuse = || Err(RowChangeFault::ReadOnlyTable { table: target.name.clone() }.into());
-        if let TargetKind::Virtual(table) = &target.kind {
+        if let StoredKind::Virtual(table) = &target.kind {
             if !table.declared.is_writable() {
                 return refuse();
             }
@@ -419,17 +386,15 @@ impl<'a> Binder<'a> {
             },
             |binder| {
                 target.check_view()?;
-                let description = binder.describe_view(target.database, view)?;
-                let sources = vec![*binder.view_source(target.database, view, description, &mut None)?];
+                let source = binder.view_source(target.database, view, &mut None)?;
+                let sources = vec![*ExpandedSource::of_stored(source)];
                 let columns = binder.expand_whole_star(&sources)?;
                 let visible = sources[0].visible.clone();
                 let expanded = ExpandedSelect::of_columns(Reach::default(), sources, columns);
                 let results = *binder.bind_nested(&expanded)?.results;
                 let query = results.select;
                 if target.visible.has_alias {
-                    let mut scope = Scope::new(Place::Statement);
-                    scope.sources.push(visible);
-                    binder.bind_filter(scope, filter)?;
+                    binder.bind_filter(Scope::over(visible), filter)?;
                 }
                 Ok(query)
             },
@@ -443,13 +408,11 @@ impl<'a> Binder<'a> {
         query: Option<BoundSelect>,
     ) -> Result<ChangeTarget, SchemaError> {
         Ok(match &target.kind {
-            TargetKind::Table { table, .. } => ChangeTarget::Table(self.bound_table(target.database, *table)?),
-            TargetKind::Virtual(table) => ChangeTarget::Virtual(table.clone()),
-            TargetKind::View(view) => ChangeTarget::View(Box::new(BoundView {
-                database: target.database,
-                name: view.name.clone(),
-                query,
-            })),
+            StoredKind::Table { database, table, .. } => ChangeTarget::Table(self.bound_table(*database, table)?),
+            StoredKind::Virtual(table) => ChangeTarget::Virtual(table.clone()),
+            StoredKind::View { database, view } => {
+                ChangeTarget::View(Box::new(BoundView { database: *database, name: view.name.clone(), query }))
+            }
         })
     }
 }

@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+
+//! Whether two bound expressions are the same, so that the value of one is that of the other. `sqlite3ExprCompare` in
+//! `expr.c`.
+
+use rattlebell__sqlite_functions::FunctionDefinition;
+use rattlebell__sqlite_syntax::{Direction, NullsPosition};
+use rattlebell__sqlite_vm::UnaryOperator;
+
+use crate::bound::expression::{
+    BoundExpression, BoundExpressionKind, BoundFrame, BoundFrameBound, BoundInSet, RowReference, SortOrder, SortTerm,
+};
+
+/// How an expression stands to another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Likeness {
+    Same,
+    /// One is the other with COLLATE.
+    ButCollation,
+    Different,
+}
+
+/// Compares two expressions, of which the second one can be of a definition. One that holds a query is like none.
+pub(crate) fn likeness(left: &BoundExpression, right: &BoundExpression) -> Likeness {
+    let is_collated = |expression: &BoundExpression| matches!(expression.kind, BoundExpressionKind::Collate(_));
+    if is_collated(left) == is_collated(right) {
+        return if are_same(left, right) { Likeness::Same } else { Likeness::Different };
+    }
+    let (left, right) = (without_bound_collation(left), without_bound_collation(right));
+    // SQLite looks at a small number before it looks for COLLATE.
+    if !left.is_small_integer() && are_same(left, right) { Likeness::ButCollation } else { Likeness::Different }
+}
+
+fn without_bound_collation(mut expression: &BoundExpression) -> &BoundExpression {
+    while let BoundExpressionKind::Collate(operand) = &expression.kind {
+        expression = operand;
+    }
+    expression
+}
+
+/// It needs no stack, however deep the expressions nest.
+fn are_same(left: &BoundExpression, right: &BoundExpression) -> bool {
+    let mut open = vec![(left, right)];
+    while let Some((left, right)) = open.pop() {
+        let ((left, left_count), (right, right_count)) = (without_not(left), without_not(right));
+        if left_count != right_count || left.token != right.token || !has_same_head(left, right) {
+            return false;
+        }
+        open.extend(left.operands().into_iter().zip(right.operands()));
+    }
+    true
+}
+
+/// An expression without the NOT around it, and how many there are. For SQLite `x NOT IN (…)` is `NOT x IN (…)`, and
+/// with BETWEEN it is the same, so that the NOT of these counts too.
+fn without_not(mut expression: &BoundExpression) -> (&BoundExpression, usize) {
+    let mut count = 0;
+    while let BoundExpressionKind::Unary { operator: UnaryOperator::Not, operand } = &expression.kind {
+        count += 1;
+        expression = operand;
+    }
+    let is_negated = match &expression.kind {
+        BoundExpressionKind::In(set) => set.is_negated,
+        BoundExpressionKind::Between(between) => between.is_negated,
+        _ => false,
+    };
+    (expression, count + usize::from(is_negated))
+}
+
+/// Whether two expressions are the same but for their operands, of which they have as many in each place. The NOT of IN
+/// and of BETWEEN is left to `without_not`.
+fn has_same_head(left: &BoundExpression, right: &BoundExpression) -> bool {
+    use BoundExpressionKind as Kind;
+    match (&left.kind, &right.kind) {
+        (Kind::Literal(left), Kind::Literal(right)) => left == right,
+        (Kind::Parameter(left), Kind::Parameter(right)) => left == right,
+        // The definition of an index, which is the second one, speaks of the row of whatever it is compared with.
+        (Kind::Column(left), Kind::Column(right)) => {
+            (left.row == right.row || right.row == RowReference::OwnRow) && left.field == right.field
+        }
+        (Kind::Unary { operator: left, .. }, Kind::Unary { operator: right, .. }) => left == right,
+        (Kind::Negate(_), Kind::Negate(_)) | (Kind::Plus(_), Kind::Plus(_)) | (Kind::Between(_), Kind::Between(_)) => {
+            true
+        }
+        (Kind::Binary { operator: left, .. }, Kind::Binary { operator: right, .. }) => left == right,
+        (Kind::Comparison(left), Kind::Comparison(right)) => left.operator == right.operator,
+        (Kind::NullTest { is_negated: left, .. }, Kind::NullTest { is_negated: right, .. }) => left == right,
+        (Kind::In(left), Kind::In(right)) => match (&left.set, &right.set) {
+            (BoundInSet::List(left), BoundInSet::List(right)) => left.len() == right.len(),
+            _ => false,
+        },
+        (Kind::Call(left), Kind::Call(right)) => {
+            is_same_function(&left.function, &right.function) && left.arguments.len() == right.arguments.len()
+        }
+        (Kind::Aggregate(left), Kind::Aggregate(right)) => {
+            is_same_function(&left.function, &right.function)
+                && left.is_distinct == right.is_distinct
+                && left.owner == right.owner
+                && left.arguments.len() == right.arguments.len()
+                && left.filter.is_some() == right.filter.is_some()
+                && sort_alike(&left.order_by, &right.order_by)
+        }
+        (Kind::Window(left), Kind::Window(right)) => {
+            is_same_function(&left.function, &right.function)
+                && left.arguments.len() == right.arguments.len()
+                && left.filter.is_some() == right.filter.is_some()
+                && has_same_bounds(&left.window.frame, &right.window.frame)
+                && sort_alike(&left.window.partition_by, &right.window.partition_by)
+                && sort_alike(&left.window.order_by, &right.window.order_by)
+        }
+        (Kind::MissingFunction { name: left }, Kind::MissingFunction { name: right }) => left.eq_ignore_case(right),
+        (Kind::Case(left), Kind::Case(right)) => {
+            left.branches.len() == right.branches.len()
+                && left.operand.is_some() == right.operand.is_some()
+                && left.otherwise.is_some() == right.otherwise.is_some()
+        }
+        (Kind::Cast { affinity: left, .. }, Kind::Cast { affinity: right, .. }) => left == right,
+        (Kind::Collate(_), Kind::Collate(_)) => {
+            let names = [left, right].map(|side| side.collation.as_ref().map(|collation| &collation.collation.name));
+            match names {
+                [Some(left), Some(right)] => left.eq_ignore_case(right),
+                [left, right] => left == right,
+            }
+        }
+        (Kind::Row(left), Kind::Row(right)) => left.len() == right.len(),
+        // No RAISE is the same as another one, and neither is a query.
+        _ => false,
+    }
+}
+
+fn is_same_function(left: &FunctionDefinition, right: &FunctionDefinition) -> bool {
+    left.name().eq_ignore_ascii_case(right.name())
+}
+
+/// Whether as many terms order in the same directions, whatever their values are.
+fn sort_alike(left: &[SortTerm], right: &[SortTerm]) -> bool {
+    let is_alike = |(left, right): (&SortTerm, &SortTerm)| {
+        left.order.direction == right.order.direction && position_of_nulls(&left.order) == position_of_nulls(&right.order)
+    };
+    left.len() == right.len() && left.iter().zip(right).all(is_alike)
+}
+
+/// Where the nulls stand in an order, whether it says so or not.
+fn position_of_nulls(order: &SortOrder) -> NullsPosition {
+    order.nulls.unwrap_or(match order.direction {
+        Direction::Ascending => NullsPosition::First,
+        Direction::Descending => NullsPosition::Last,
+    })
+}
+
+/// Whether two frames are the same but for the distances in them.
+fn has_same_bounds(left: &BoundFrame, right: &BoundFrame) -> bool {
+    let is_alike = |left: &BoundFrameBound, right: &BoundFrameBound| {
+        matches!(
+            (left, right),
+            (BoundFrameBound::Unbounded, BoundFrameBound::Unbounded)
+                | (BoundFrameBound::CurrentRow, BoundFrameBound::CurrentRow)
+                | (BoundFrameBound::Preceding(_), BoundFrameBound::Preceding(_))
+                | (BoundFrameBound::Following(_), BoundFrameBound::Following(_))
+        )
+    };
+    left.unit == right.unit
+        && left.exclusion == right.exclusion
+        && is_alike(&left.start, &right.start)
+        && is_alike(&left.end, &right.end)
+}

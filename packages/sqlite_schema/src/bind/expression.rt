@@ -25,13 +25,14 @@ use crate::bind::parse_time::{is_query_set, Conjunct, ParseTime};
 use crate::bind::query::NestedQuery;
 use crate::binder::{Binder, LateFault, Place, Scope};
 use crate::bound::expression::{
-    is_small, BoundBetween, BoundBranch, BoundCase, BoundComparison, BoundExpression, BoundExpressionKind, BoundIn,
-    BoundInSet, BoundRaise, BoundSubquery, ExpressionCollation,
+    is_small, BoundBetween, BoundBranch, BoundCase, BoundExpression, BoundExpressionKind, BoundIn, BoundInSet, BoundRaise,
+    BoundSubquery, ExpressionCollation,
 };
 use crate::definition::affinity::affinity_of;
 use crate::definition::names::{known_text, without_quotes};
 use crate::error::name::{NameFault, ProhibitedPart};
 use crate::error::{SchemaError, SchemaErrorKind};
+use crate::walk::{bare_name, without_collations};
 
 /// How deep expressions may nest, with those of the views and the queries around them. A statement alone never nests
 /// deeper, since the tree of the parser does not, but views and aliases put one text into another.
@@ -57,10 +58,10 @@ impl<'a> Binder<'a> {
 
     /// Binds an expression that may be a row value or a subquery with several columns, such as that behind
     /// `SET (a, b) =`.
-    pub(crate) fn bind_row(&mut self, expression: &'a Expression) -> Result<BoundExpression, SchemaError> {
-        let bound = self.bind(expression).map_err(|fault| *fault)?;
+    pub(crate) fn bind_row(&mut self, expression: &'a Expression) -> Bound {
+        let bound = self.bind(expression)?;
         self.raise_late_fault()?;
-        Ok(*bound)
+        Ok(bound)
     }
 
     /// Binds an operand that has to be one value.
@@ -69,6 +70,11 @@ impl<'a> Binder<'a> {
         let bound = self.bind(expression)?;
         self.expect_value(&bound, had_fault);
         Ok(bound)
+    }
+
+    /// Binds an operand that has to be one value and that others stand behind, whose faults can take the place of its own.
+    pub(crate) fn bind_value_before(&mut self, expression: &'a Expression, behind: &[&'a Expression]) -> Bound {
+        self.bind_value(expression).map_err(|fault| self.last_fault(fault, behind))
     }
 
     /// Notes the fault of an operand that has to be one value and is not. SQLite counts the values before it writes the
@@ -207,10 +213,6 @@ impl<'a> Binder<'a> {
         Ok(Box::new(BoundExpression { token: Some(token), ..BoundExpression::plain(kind) }))
     }
 
-    fn place(&self) -> Place {
-        self.scopes.last().map_or(Place::Statement, |scope| scope.place)
-    }
-
     /// The fault of a part that no expression of a definition may hold.
     fn find_prohibited(&self, what: ProhibitedPart) -> Option<NameFault> {
         self.place().definition().map(|place| NameFault::Prohibited { what, place })
@@ -290,16 +292,13 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_arithmetic(&mut self, operator: BinaryOperator, left: &'a Expression, right: &'a Expression) -> Bound {
-        let bound_left = match self.bind_value(left) {
-            Ok(bound) => bound,
-            Err(fault) => return Err(self.last_fault(fault, &[right])),
-        };
+        let bound_left = self.bind_value_before(left, &[right])?;
         let bound_right = self.bind_value(right)?;
         Ok(build_binary(operator, (bound_left, left), (bound_right, right)))
     }
 
     /// Asks what SQLite makes of a part of the text while it parses.
-    fn at_parse_time<T>(
+    pub(crate) fn at_parse_time<T>(
         &mut self,
         ask: impl FnOnce(&mut ParseTime<'a>) -> Result<T, SchemaErrorKind>,
     ) -> Result<T, Box<SchemaError>> {
@@ -447,10 +446,8 @@ impl<'a> Binder<'a> {
         if value_count(&left) != value_count(&right) {
             return Err(self.refuse_row(expression));
         }
-        let rules = self.comparison_rules(&left, &right);
         let collation = first_explicit_collation([(&*left, written_left), (&*right, written_right)]);
-        let comparison = BoundComparison { operator, left: *left, right: *right, rules };
-        Ok(without_affinity(BoundExpressionKind::Comparison(Box::new(comparison)), collation))
+        Ok(Box::new(BoundExpression { collation, ..self.compare(operator, *left, *right) }))
     }
 
     /// `row value misused` where SQLite finds it together with the names.
@@ -473,15 +470,13 @@ impl<'a> Binder<'a> {
         let text = self.text.bytes;
         let mut inner = expression;
         loop {
+            if let Some(call) = WrittenCall::of_expression(inner) {
+                return call.written_name(text).1;
+            }
             inner = match &inner.kind {
                 ExpressionKind::Literal(_) | ExpressionKind::Column(_) | ExpressionKind::Parameter(_) => {
                     return Some(inner.span.start);
                 }
-                ExpressionKind::Function(call) => return WrittenCall::of_function(call).written_name(text).1,
-                ExpressionKind::Like(like) => return WrittenCall::of_like(like).written_name(text).1,
-                ExpressionKind::Binary {
-                    operator: WrittenOperator::Extract | WrittenOperator::ExtractValue, left, right,
-                } => return WrittenCall::of_extract("->", left, right).written_name(text).1,
                 // The constant that SQLite makes of these while it parses has no place.
                 ExpressionKind::Binary { operator: WrittenOperator::And, .. } | ExpressionKind::NullTest { .. }
                     if self.at_parse_time(|parser| parser.is_settled(inner)).unwrap_or(true) =>
@@ -498,7 +493,9 @@ impl<'a> Binder<'a> {
                 | ExpressionKind::Case { operand: Some(operand), .. } => operand,
                 ExpressionKind::Binary { left, .. } => left,
                 ExpressionKind::Raise(Raise::Error { message, .. }) => message,
-                ExpressionKind::Case { operand: None, .. }
+                ExpressionKind::Function(_)
+                | ExpressionKind::Like(_)
+                | ExpressionKind::Case { operand: None, .. }
                 | ExpressionKind::Exists(_)
                 | ExpressionKind::Subquery(_)
                 | ExpressionKind::Row(_)
@@ -680,7 +677,7 @@ impl<'a> Binder<'a> {
 
     /// The rows of `(a, b) IN ((1, 2), (3, 4))`.
     fn bind_rows(&mut self, rows: &'a [Expression]) -> Result<Box<BoundSubquery>, Box<SchemaError>> {
-        let expanded = self.rows_as_query(rows.iter().map(values_of_row).collect());
+        let expanded = self.rows_as_query(rows.iter().map(values_of_row).collect())?;
         self.bind_nested(&expanded).map(NestedQuery::into_subquery)
     }
 
@@ -803,16 +800,12 @@ impl<'a> Binder<'a> {
     }
 
     fn next_fault_of(&mut self, expression: &'a Expression) -> Option<Box<SchemaError>> {
+        // NOT is an expression of its own for SQLite, which ends the walk.
+        let is_negated = matches!(&expression.kind, ExpressionKind::Like(like) if like.is_negated);
+        if let Some(call) = WrittenCall::of_expression(expression).filter(|_| !is_negated) {
+            return self.fault_of_call(&call);
+        }
         match &expression.kind {
-            ExpressionKind::Function(call) => self.fault_of_call(&WrittenCall::of_function(call)),
-            // NOT is an expression of its own for SQLite, which ends the walk.
-            ExpressionKind::Like(like) if !like.is_negated => self.fault_of_call(&WrittenCall::of_like(like)),
-            ExpressionKind::Binary { operator: WrittenOperator::Extract, left, right } => {
-                self.fault_of_call(&WrittenCall::of_extract("->", left, right))
-            }
-            ExpressionKind::Binary { operator: WrittenOperator::ExtractValue, left, right } => {
-                self.fault_of_call(&WrittenCall::of_extract("->>", left, right))
-            }
             ExpressionKind::NullTest { operand, .. } => match self.at_parse_time(|parser| parser.is_value(operand)) {
                 Ok(is_value) => {
                     let fault = if is_value { None } else { self.next_fault_of(operand) };
@@ -821,9 +814,6 @@ impl<'a> Binder<'a> {
                 }
                 Err(fault) => Some(fault),
             },
-            ExpressionKind::Literal(
-                literal @ (Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp),
-            ) => self.fault_of_call(&WrittenCall::of_keyword(clock_function(literal), expression.span)),
             ExpressionKind::Binary { operator: WrittenOperator::Is | WrittenOperator::IsNot, left, right } => {
                 let fault = self.fault_of_is(expression, left, right);
                 self.looks_past_fault = false;
@@ -1018,11 +1008,7 @@ fn constant_truth(expression: &BoundExpression, visited: &mut usize) -> Option<b
 
 /// Whether an expression is a name, behind any COLLATE, where no table stands before it.
 fn is_bare_name(expression: &Expression) -> bool {
-    let mut inner = expression;
-    while let ExpressionKind::Collate { operand, .. } = &inner.kind {
-        inner = operand;
-    }
-    matches!(&inner.kind, ExpressionKind::Column(reference) if reference.table.is_none())
+    bare_name(without_collations(expression)).is_some()
 }
 
 /// A bound expression without the COLLATE that is written around it. One that came in with an alias stays.

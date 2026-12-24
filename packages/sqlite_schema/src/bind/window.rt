@@ -1,108 +1,25 @@
 #![dialect(Rust)]
 
-//! The windows behind OVER and WINDOW. `sqlite3WindowUpdate` and `sqlite3WindowChain` in `window.c`.
+//! The windows behind OVER and WINDOW. `sqlite3WindowUpdate` in `window.c`.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_functions::{FixedFrame, FunctionDefinition, Implementation};
 use rattlebell__sqlite_syntax::{
-    BinaryOperator, Expression, ExpressionKind, Frame, FrameBound, FrameExclusion, FrameUnit, Literal, Name,
-    NamedWindow, OrderingTerm, Over, Text, Window,
+    Direction, Expression, FrameBound, FrameExclusion, FrameUnit, NamedWindow, Over,
 };
 
-use crate::bind::column::truth_of_name;
-use crate::bind::parse_time::is_query_set;
 use crate::bind::function::needs_window;
 use crate::bind::query::InnerExpansion;
-use crate::binder::Binder;
+use crate::binder::{Binder, WindowParts};
 use crate::bound::expression::{
-    BoundExpression, BoundExpressionKind, BoundFrame, BoundFrameBound, BoundWindow, SortOrder, SortTerm,
+    BoundExpression, BoundExpressionKind, BoundFrame, BoundFrameBound, BoundWindow,
 };
-use crate::definition::names::{written_name, NameKey};
-use crate::error::query::{QueryFault, WindowPart};
+use crate::definition::names::written_name;
+use crate::error::query::QueryFault;
 use crate::error::SchemaError;
-use crate::walk::{walk_expression, walk_window, Node, Step, Visitor};
-
-/// The windows behind WINDOW of a query, each with what it takes from the one it builds on. SQLite keeps their names with
-/// the quotes around them, so that `"w"` is another window than `w`.
-#[derive(Default)]
-pub(crate) struct NamedWindows<'a> {
-    windows: Vec<WindowParts<'a>>,
-    /// Of several with one name the last one.
-    places: BTreeMap<NameKey, usize>,
-    /// Those that calls named already, by their place and by the frame that the function sets.
-    bound: BTreeMap<(usize, Option<FixedFrame>), Arc<BoundWindow>>,
-}
-
-/// What a window consists of.
-#[derive(Clone, Copy)]
-struct WindowParts<'a> {
-    partition_by: &'a [Expression],
-    order_by: &'a [OrderingTerm],
-    frame: Option<&'a Frame>,
-}
-
-/// Looks for what makes the distance of a frame no constant.
-struct ChangeSearch {
-    visited: usize,
-}
-
-/// That a search found something.
-struct Found;
-
-impl<'a> WindowParts<'a> {
-    fn of(window: &'a Window) -> WindowParts<'a> {
-        WindowParts {
-            partition_by: &window.partition_by,
-            order_by: &window.order_by,
-            frame: window.frame.as_ref(),
-        }
-    }
-
-    /// A window built on the one of a name, which gives it the partition and, where it has one, the order.
-    /// `sqlite3WindowChain`.
-    fn on_base(self, name: Text, windows: &NamedWindows<'a>) -> Result<WindowParts<'a>, QueryFault> {
-        let base = windows.windows[windows.find(&name)?];
-        let overridden = if !self.partition_by.is_empty() {
-            Some(WindowPart::Partition)
-        } else if !base.order_by.is_empty() && !self.order_by.is_empty() {
-            Some(WindowPart::Order)
-        } else {
-            base.frame.map(|_| WindowPart::Frame)
-        };
-        if let Some(part) = overridden {
-            return Err(QueryFault::OverriddenWindow { part, window: name });
-        }
-        let order_by = if base.order_by.is_empty() { self.order_by } else { base.order_by };
-        Ok(WindowParts { partition_by: base.partition_by, order_by, frame: self.frame })
-    }
-}
-
-impl<'a> NamedWindows<'a> {
-    /// Reads the windows from the first one on, which are written in `source`. Each can build on one before it. SQLite
-    /// never looks at what the first one builds on.
-    pub(crate) fn read(written: &'a [NamedWindow], source: &[u8]) -> Result<NamedWindows<'a>, QueryFault> {
-        let mut windows = NamedWindows::default();
-        for (place, window) in written.iter().enumerate() {
-            let parts = WindowParts::of(&window.window);
-            let parts = match &window.window.base {
-                Some(base) if place > 0 => parts.on_base(written_name(source, base), &windows)?,
-                _ => parts,
-            };
-            windows.windows.push(parts);
-            windows.places.insert(NameKey::new(&written_name(source, &window.name)), place);
-        }
-        Ok(windows)
-    }
-
-    /// The place of the window of a name. `windowFind`.
-    fn find(&self, name: &Text) -> Result<usize, QueryFault> {
-        let place = self.places.get(&NameKey::new(name)).copied();
-        place.ok_or_else(|| QueryFault::NoSuchWindow { window: name.clone() })
-    }
-}
+use crate::walk::walk_window;
 
 /// The frame of a function that SQLite computes with one of its own, whatever is written. `sqlite3WindowUpdate`.
 fn fixed_frame(function: &FunctionDefinition) -> Option<FixedFrame> {
@@ -142,7 +59,7 @@ impl<'a> Binder<'a> {
         let (parts, place, mut fault) = match over {
             Over::Name(name) => {
                 let place = self.queries.windows.find(&written_name(self.text.bytes, name))?;
-                (self.queries.windows.windows[place], Some(place), None)
+                (self.queries.windows.parts(place), Some(place), None)
             }
             Over::Window(window) => {
                 let parts = WindowParts::of(window);
@@ -174,12 +91,12 @@ impl<'a> Binder<'a> {
             let behind = self.last_fault_of(&orders).or(behind);
             return Err(behind.map_or_else(|| fault.into(), |fault| *fault));
         }
-        if let Some(known) = place.and_then(|place| self.queries.windows.bound.get(&(place, fixed))) {
+        if let Some(known) = place.and_then(|place| self.queries.windows.bound(place, fixed)) {
             return Ok(known.clone());
         }
         let window = Arc::new(self.bind_window_parts(&parts, &partitions, &orders, fixed)?);
         if let Some(place) = place {
-            self.queries.windows.bound.insert((place, fixed), window.clone());
+            self.queries.windows.keep_bound(place, fixed, window.clone());
         }
         Ok(window)
     }
@@ -196,18 +113,11 @@ impl<'a> Binder<'a> {
             Err(fault) => return Err(*self.last_fault_of(orders).unwrap_or(fault)),
         };
         let orders = self.bind_values(orders).map_err(|fault| *fault)?;
-        let partition_by = partitions.into_iter().map(|expression| {
-            let collation = expression.collation.as_ref().map(|collation| collation.collation.clone());
-            let collation = self.used_collation(collation);
-            let order = SortOrder { collation, direction: Default::default(), nulls: None };
-            SortTerm { expression, order }
-        });
-        let partition_by = partition_by.collect();
-        let order_by = parts.order_by.iter().zip(orders).map(|(term, expression)| {
-            let order = self.sort_order(term, expression.collation.clone());
-            SortTerm { expression, order }
-        });
-        let order_by = order_by.collect();
+        let partition_by =
+            partitions.into_iter().map(|expression| self.sort_term(expression, Direction::Ascending, None)).collect();
+        let orders = parts.order_by.iter().zip(orders);
+        let order_by =
+            orders.map(|(term, expression)| self.sort_term(expression, term.direction, term.nulls)).collect();
         let frame = match (fixed, parts.frame) {
             (Some(fixed), _) => bound_frame(fixed),
             (None, Some(frame)) => BoundFrame {
@@ -233,10 +143,8 @@ impl<'a> Binder<'a> {
     /// SQLite makes a distance that is no constant NULL, which is refused once the statement runs.
     /// `sqlite3WindowOffsetExpr`.
     fn bind_distance(&mut self, distance: &'a Expression) -> Result<Box<BoundExpression>, SchemaError> {
-        let mut search = ChangeSearch { visited: 0 };
-        let is_constant = walk_expression(distance, &mut search).is_ok();
-        self.charge(search.visited)?;
-        if !is_constant {
+        let is_constant = self.at_parse_time(|parser| parser.is_constant_without_calls(distance));
+        if !is_constant.map_err(|fault| *fault)? {
             return Ok(Box::new(BoundExpression::plain(BoundExpressionKind::Literal(Value::Null))));
         }
         self.bind_value(distance).map_err(|fault| *fault)
@@ -245,8 +153,7 @@ impl<'a> Binder<'a> {
     /// Looks for the tables in the windows behind WINDOW that no call names. SQLite looks up no other name in them.
     pub(crate) fn expand_unused_windows(&mut self, written: &'a [NamedWindow]) -> Result<(), SchemaError> {
         for (place, window) in written.iter().enumerate().rev() {
-            let mut of_place = self.queries.windows.bound.range((place, None)..);
-            if of_place.next().is_none_or(|((bound, _), _)| *bound != place) {
+            if !self.queries.windows.is_bound(place) {
                 walk_window(&window.window, None, &mut InnerExpansion(self)).map_err(|fault| *fault)?;
             }
         }
@@ -255,36 +162,13 @@ impl<'a> Binder<'a> {
 
     /// Looks at the names in the windows behind WINDOW, which ALTER TABLE changes also where no call names the window.
     pub(crate) fn bind_unused_windows(&mut self) -> Result<(), SchemaError> {
-        for place in 0..self.queries.windows.windows.len() {
-            let parts = self.queries.windows.windows[place];
+        for place in 0..self.queries.windows.len() {
+            let parts = self.queries.windows.parts(place);
             let orders = parts.order_by.iter().map(|term| &term.expression);
             for expression in orders.chain(parts.partition_by) {
                 self.bind_expression(expression)?;
             }
         }
         Ok(())
-    }
-}
-
-impl<'a> Visitor<'a> for ChangeSearch {
-    type Stop = Found;
-
-    fn visit(&mut self, node: Node<'a>) -> Result<Step, Found> {
-        self.visited += 1;
-        let Node::Expression(expression) = node else {
-            return Err(Found);
-        };
-        let is_constant = match &expression.kind {
-            ExpressionKind::Column(reference) => truth_of_name(reference).is_some(),
-            ExpressionKind::Function(_)
-            | ExpressionKind::Like(_)
-            | ExpressionKind::Exists(_)
-            | ExpressionKind::Subquery(_)
-            | ExpressionKind::Binary { operator: BinaryOperator::Extract | BinaryOperator::ExtractValue, .. }
-            | ExpressionKind::Literal(Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp) => false,
-            ExpressionKind::In { operand, set, .. } => !is_query_set(operand, set),
-            _ => true,
-        };
-        if is_constant { Ok(Step::Into) } else { Err(Found) }
     }
 }

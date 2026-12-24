@@ -7,19 +7,19 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_syntax::{ConflictAction, RaiseAction, ReferenceAction, Text};
-use rattlebell__sqlite_vm::{Affinity, Comparison, DatabaseId, UnaryOperator};
+use rattlebell__sqlite_vm::{Comparison, DatabaseId, UnaryOperator};
 
 use crate::bind::access::Permission;
+use crate::bind::column::column_of;
+use crate::bind::comparison::ValueType;
 use crate::bind::target::Target;
-use crate::bind::trigger::{new_row, old_row, ProgramKey};
 use crate::bind::update::{ChangedColumns, UpdateParts};
-use crate::binder::{Binder, TableIdentity, VisibleSource};
+use crate::binder::{Binder, KeyAction, ProgramKey, TableIdentity, TableKey, VisibleSource};
 use crate::bound::change::{
     BoundAssignment, BoundDelete, BoundForeignKey, BoundStep, KeyPair, ParentKey, RowProgramOrigin, UniqueKey,
 };
 use crate::bound::expression::{
-    BoundComparison, BoundExpression, BoundExpressionKind, BoundRaise, ComparisonRule, ExpressionCollation, RowField,
-    RowReference,
+    BoundComparison, BoundExpression, BoundExpressionKind, BoundRaise, ComparisonRule, RowField, RowReference,
 };
 use crate::bound::query::{
     BoundCore, BoundQuery, BoundResultColumn, BoundSelect, BoundSource, BoundSourceKind, IndexChoice,
@@ -27,7 +27,7 @@ use crate::bound::query::{
 use crate::definition::index::IndexOrigin;
 use crate::definition::names::{known_text, NameKey};
 use crate::definition::schema::TableReference;
-use crate::definition::table::{ColumnIndex, ColumnValue, ForeignKey, ForeignKeyPosition, Relation, Table};
+use crate::definition::table::{ColumnIndex, ForeignKey, ForeignKeyPosition, Relation, Table};
 use crate::environment::Action;
 use crate::error::name::NameFault;
 use crate::error::row_change::RowChangeFault;
@@ -57,30 +57,11 @@ pub(crate) struct AffectedKeys {
     pub(crate) to_table: Vec<BoundForeignKey>,
 }
 
-/// What a foreign key does to its table.
-pub(crate) struct KeyAction {
-    database: DatabaseId,
-    /// The key, whose parent is there.
-    key: BoundForeignKey,
-    parent: ParentKey,
-    action: ReferenceAction,
-    is_update: bool,
-    /// The row of the parent as it was, and as it is.
-    old: VisibleSource,
-    new: VisibleSource,
-}
-
 /// What a foreign key finds in its parent.
 struct FoundKey {
     key: UniqueKey,
     /// Each column of the child with that of the parent, in the order of the key.
     columns: Vec<(ColumnIndex, ColumnIndex)>,
-}
-
-impl KeyAction {
-    pub(crate) fn is_update(&self) -> bool {
-        self.is_update
-    }
 }
 
 impl TableReference {
@@ -319,22 +300,14 @@ impl<'a> Binder<'a> {
         parent: &'a Arc<Table>,
         found: &FoundKey,
     ) -> Result<ParentKey, SchemaError> {
+        let row = self.visible_table(database, parent, RowReference::OwnRow);
         let pairs = found.columns.iter().map(|(child, column)| {
-            let parent_field = field_of(parent, *column);
-            KeyPair { child: *child, parent: parent_field, rule: self.rule_of(parent, *column) }
+            // It compares by its own type and collation alone, whatever the column has that points to it.
+            let rule = self.lone_rule(&ValueType::of(&column_of(&row, column.position())));
+            KeyPair { child: *child, parent: RowField::of(parent, *column), rule }
         });
         let columns = pairs.collect();
         Ok(ParentKey { table: self.bound_table(database, parent)?, key: found.key.clone(), columns })
-    }
-
-    /// How a column of a parent compares with the one that points to it: by its own type and collation alone.
-    fn rule_of(&mut self, parent: &Table, column: ColumnIndex) -> ComparisonRule {
-        let definition = &parent.columns[column.position()];
-        let is_rowid = parent.rowid_alias() == Some(column);
-        let affinity = if is_rowid { Affinity::Integer } else { definition.affinity };
-        let collation = (!is_rowid)
-            .then(|| ExpressionCollation { collation: self.collation(&definition.collation), is_explicit: false });
-        self.lone_rule(Some(affinity), collation)
     }
 
     /// Whether a key does something when a row of its parent changes.
@@ -369,8 +342,8 @@ impl<'a> Binder<'a> {
             let (database, position) = (target.database, key.position);
             let action = if is_update { definition.on_update } else { definition.on_delete };
             let origin = RowProgramOrigin::ForeignKey { database, table: table.name.clone(), position, action };
-            let program = ProgramKey::Action { database, child: NameKey::new(&table.name), position, is_update };
-            let (old, new) = (old_row(target), new_row(target));
+            let program = ProgramKey::Action { child: TableKey::new(database, &table.name), position, is_update };
+            let (old, new) = (target.visible.old_row(), target.visible.new_row());
             let action = KeyAction { database, key: key.clone(), parent, action, is_update, old, new };
             key.action = Some(self.request_action(program, origin, action)?);
         }
@@ -458,8 +431,7 @@ impl<'a> Binder<'a> {
             let read = Action::Read { table: &child.name, column: &Text::default() };
             self.authorize(read, Some(action.database))?;
         }
-        let message = BoundExpressionKind::Literal(Value::Text(FOREIGN_KEY_FAULT.as_bytes().to_vec()));
-        let message = Box::new(BoundExpression::plain(message));
+        let message = Box::new(BoundExpression::text(FOREIGN_KEY_FAULT.as_bytes()));
         let raise = BoundExpressionKind::Raise(BoundRaise::Error { action: RaiseAction::Abort, message });
         let table = self.bound_table(action.database, child)?;
         let source = BoundSource {
@@ -481,15 +453,8 @@ impl<'a> Binder<'a> {
         };
         let column =
             BoundResultColumn { name: known_text("RAISE"), declared_type: None, affinity: None, collation: None };
-        Ok(Some(BoundStep::Select(Box::new(BoundSelect {
-            columns: vec![column],
-            first: BoundCore::Query(Box::new(query)),
-            compounds: Vec::new(),
-            compound_collations: Vec::new(),
-            order_by: Vec::new(),
-            limit: None,
-            recursion: None,
-        }))))
+        let select = BoundSelect::of_core(vec![column], BoundCore::Query(Box::new(query)));
+        Ok(Some(BoundStep::Select(Box::new(select))))
     }
 
     /// `UPDATE child SET a = …, … WHERE …`
@@ -534,43 +499,11 @@ impl<'a> Binder<'a> {
         table: &'a Arc<Table>,
         column: ColumnIndex,
     ) -> Result<BoundExpression, SchemaError> {
-        let ColumnValue::Given { default: Some(default) } = &table.columns[column.position()].value else {
-            return Ok(BoundExpression::plain(BoundExpressionKind::Literal(Value::Null)));
-        };
-        self.authorize_stored_default(&default.expression)?;
-        let bound = self.bound_table(database, table)?;
-        let Some(value) = &bound.columns[column.position()].value else {
-            return Ok(BoundExpression::plain(BoundExpressionKind::Literal(Value::Null)));
-        };
-        let mut size = 0;
-        value.try_for_each(|expression, _| {
-            size += 1;
-            match &expression.kind {
-                BoundExpressionKind::MissingFunction { name } => {
-                    Err(SchemaError::from(NameFault::NoSuchFunction { function: name.clone() }))
-                }
-                BoundExpressionKind::Refused(fault) => Err((**fault).clone()),
-                _ => Ok(()),
-            }
-        })?;
-        self.charge(size)?;
-        Ok(value.clone())
+        let missing = |function| NameFault::NoSuchFunction { function };
+        let bound = self.usable_default(database, table, column, missing)?;
+        let value = bound.and_then(|bound| bound.columns[column.position()].value.clone());
+        Ok(value.unwrap_or_else(|| BoundExpression::plain(BoundExpressionKind::Literal(Value::Null))))
     }
-}
-
-impl KeyAction {
-    /// The place of a column of the parent, which its rowid has too where it is one.
-    fn parent_column(&self, pair: &KeyPair) -> usize {
-        match pair.parent {
-            RowField::Column(column) => column.position(),
-            RowField::Rowid => self.parent.table.table.rowid_alias().map_or(0, |column| column.position()),
-        }
-    }
-}
-
-/// How a bound column names one of a table.
-pub(crate) fn field_of(table: &Table, column: ColumnIndex) -> RowField {
-    if table.rowid_alias() == Some(column) { RowField::Rowid } else { RowField::Column(column) }
 }
 
 /// A comparison of single values, or of rows where there are several.
