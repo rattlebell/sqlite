@@ -24,25 +24,48 @@ const GREATEST_EXPANSION: usize = 6;
 enum TextFailure {
     /// The JSONB is damaged.
     Malformed,
+    /// A blob that is no JSONB was to be written.
+    HoldsBlob,
     /// The text is longer than the limit.
     TooLong,
     /// The containers nest deeper than `MAX_DEPTH`.
     TooDeep,
 }
 
+impl TextFailure {
+    fn error(self) -> CallError {
+        match self {
+            TextFailure::Malformed => malformed(),
+            TextFailure::HoldsBlob => holds_blob(),
+            TextFailure::TooLong => CallError::too_long(),
+            TextFailure::TooDeep => CallError::failed("JSON nested too deep"),
+        }
+    }
+}
+
+/// The error of a blob that is no JSONB where JSON has to hold it.
+pub(crate) fn holds_blob() -> CallError {
+    CallError::failed("JSON cannot hold BLOB values")
+}
+
 /// A text of JSON that grows, as `JsonString` in `json.c`. After a failure it takes nothing more, and `finish` tells
 /// of it, so that what writes looks at `has_failed` only where it would go on for long.
 pub(crate) struct TextWriter {
+    /// The text, behind what `remove_first_element` took out of it.
     bytes: Vec<u8>,
+    /// Where the text begins in `bytes`.
+    start: usize,
     limit: usize,
     failure: Option<TextFailure>,
+    /// Whether SQLite would have had to leave its short buffer.
+    has_outgrown_buffer: bool,
 }
 
 impl TextWriter {
     /// An empty text that may get `limit` bytes. As in SQLite it can fail a few bytes before, where the room that is
     /// asked for a string or a number turns out greater than what they take.
     pub(crate) fn new(limit: usize) -> TextWriter {
-        TextWriter { bytes: Vec::new(), limit, failure: None }
+        TextWriter { bytes: Vec::new(), start: 0, limit, failure: None, has_outgrown_buffer: false }
     }
 
     /// An empty text of which JSONB is made that may get `limit` bytes. SQLite holds only the JSONB against the limit,
@@ -52,18 +75,30 @@ impl TextWriter {
     }
 
     /// The text, or why there is none.
-    pub(crate) fn finish(self) -> Result<Vec<u8>, CallError> {
-        match self.failure {
-            None => Ok(self.bytes),
-            Some(TextFailure::Malformed) => Err(malformed()),
-            Some(TextFailure::TooLong) => Err(CallError::too_long()),
-            Some(TextFailure::TooDeep) => Err(CallError::failed("JSON nested too deep")),
-        }
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>, CallError> {
+        self.drop_removed();
+        self.failure.map_or(Ok(self.bytes), |failure| Err(failure.error()))
     }
 
-    /// Whether the text failed for another reason than damaged JSONB.
-    pub(crate) fn is_too_long_or_deep(&self) -> bool {
-        self.failure > Some(TextFailure::Malformed)
+    /// As `finish`, for a text that goes on.
+    pub(crate) fn text(&self) -> Result<&[u8], CallError> {
+        self.failure.map_or(Ok(&self.bytes[self.start..]), |failure| Err(failure.error()))
+    }
+
+    /// Why the text failed, unless that is damaged JSONB: of all else SQLite tells the statement at once, and of that
+    /// only where the text is asked for.
+    pub(crate) fn immediate_error(&self) -> Option<CallError> {
+        self.failure.filter(|failure| *failure > TextFailure::Malformed).map(TextFailure::error)
+    }
+
+    /// Whether SQLite would hold the text in memory of its own by now, which only such a text shares with the cache of
+    /// the statement. It is one of 100 bytes, or a shorter one for which more room was asked. `bStatic` in `json.c`.
+    pub(crate) fn has_outgrown_buffer(&self) -> bool {
+        self.has_outgrown_buffer || self.length() >= SHORT_BUFFER_SIZE
+    }
+
+    fn length(&self) -> usize {
+        self.bytes.len() - self.start
     }
 
     fn has_failed(&self) -> bool {
@@ -74,19 +109,69 @@ impl TextWriter {
         self.failure = self.failure.max(Some(failure));
     }
 
+    /// Fails for a blob that is no JSONB, unless the text failed before.
+    pub(crate) fn fail_for_blob(&mut self) {
+        self.failure = self.failure.or(Some(TextFailure::HoldsBlob));
+    }
+
     /// Whether there is room for `added` more bytes, which are not held against the limit while the text has
     /// `short_length` bytes at most with them. Without room the text fails. `jsonStringGrow` in `json.c`.
     fn has_room(&mut self, added: usize, short_length: usize) -> bool {
         if self.has_failed() {
             return false;
         }
-        let length = self.bytes.len().saturating_add(added);
+        let length = self.length().saturating_add(added);
+        self.has_outgrown_buffer |= length > short_length;
         // The byte above the limit is that of the NUL behind the text. A text that takes it fails as a value.
         let has_room = length <= short_length || length <= self.limit.saturating_add(1);
         if !has_room {
             self.fail(TextFailure::TooLong);
         }
         has_room
+    }
+
+    /// Whether the text could take a closing bracket. SQLite asks for the room of the NUL behind it too.
+    pub(crate) fn can_close(&self) -> bool {
+        let closed_length = self.length() + 2;
+        closed_length < SHORT_BUFFER_SIZE || closed_length <= self.limit.saturating_add(1)
+    }
+
+    /// Whether an array or an object begins the text and holds something by now.
+    pub(crate) fn holds_elements(&self) -> bool {
+        self.length() > 1
+    }
+
+    /// Takes the first element with the comma behind it out of the array or the object that the text is, which is not
+    /// closed yet, as `jsonGroupInverse` in `json.c`: the bracket moves to the first comma that stands in no string and
+    /// no other bracket, or to the end. The bytes before it go once they are the greater part, so that a frame that
+    /// moves on does not copy the text for each row.
+    pub(crate) fn remove_first_element(&mut self) {
+        let Some(bracket) = self.bytes.get(self.start).copied() else { return };
+        let mut is_in_string = false;
+        let mut depth = 0i64;
+        let mut place = self.start + 1;
+        while let Some(byte) = self.bytes.get(place).copied() {
+            match byte {
+                b',' if !is_in_string && depth == 0 => break,
+                b'"' => is_in_string = !is_in_string,
+                b'\\' => place += 1,
+                b'{' | b'[' if !is_in_string => depth += 1,
+                b'}' | b']' if !is_in_string => depth -= 1,
+                _ => {}
+            }
+            place += 1;
+        }
+        self.start = place.min(self.bytes.len() - 1);
+        self.bytes[self.start] = bracket;
+        if self.start > self.length() {
+            self.drop_removed();
+        }
+    }
+
+    /// Moves the text to the start of `bytes`.
+    fn drop_removed(&mut self) {
+        self.bytes.drain(..self.start);
+        self.start = 0;
     }
 
     /// Appends `bytes`, as `jsonAppendRaw` in `json.c`.
