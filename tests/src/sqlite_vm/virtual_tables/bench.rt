@@ -4,23 +4,24 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{PageNumber, TextEncoding, TreeKind, Value};
+use rattlebell__sqlite_format::{TextEncoding, Value};
 use rattlebell__sqlite_vfs::MemoryVfs;
 use rattlebell__sqlite_vm::{
     ConflictClause, ConflictResolution, ConstraintKind, Instruction, Machine, Program, ProgramBuilder,
-    RoutineBuilder, StatementId, Step, TransactionAction, VirtualChange, VirtualTable, VirtualTableId, VmError,
+    RoutineBuilder, StatementId, VirtualChange, VirtualCursor, VirtualTable, VirtualTableId, VmError,
 };
 
 use super::notes::{rowid_in, Journal, Notes, EVERY_NOTE};
 use crate::sqlite_vm::program::variants_in;
+use crate::sqlite_vm::shelf::Shelf;
 use crate::sqlite_vm::support::{
-    build_program, build_transaction, connect, create_tree, define_counting_main, integer, load_one, open_machine,
-    push_emit_scanned, push_fail, push_insert_counted_row, push_scan, run_program, scan_table, stored_rowids,
-    table_at, text, Rows, NULL, READING, WRITING,
+    connect, connecting, define_counting_main, failure_of, integer, load_one, open_machine, over_table, push_fail,
+    push_scan, run_program, scan_table, start, text, Rows, READING, WRITING,
 };
 
-/// The instructions that ran, as `variants_in` names them, with the kind of a `VirtualUpdate` and the name of a
-/// function behind its own.
+pub const ABORT: ConflictResolution = ConflictResolution::Fail(ConflictClause::Abort);
+
+/// The instructions that ran, as `variants_in` names them.
 pub type Variants = BTreeSet<String>;
 
 /// A connection, and the calls its tables of notes got.
@@ -64,6 +65,14 @@ impl Bench<'_> {
         table
     }
 
+    /// Connects the eponymous table of `shelf`.
+    #[track_caller]
+    pub fn connect_shelf(&mut self, shelf: Shelf) -> Arc<VirtualTable> {
+        let table = shelf.eponymous();
+        self.execute(connecting(&table));
+        table
+    }
+
     pub fn run(&mut self, program: Arc<Program>) -> Result<Rows, VmError> {
         self.note_variants(&program);
         run_program(&mut self.machine, program)
@@ -71,18 +80,6 @@ impl Bench<'_> {
 
     pub fn note_variants(&mut self, program: &Program) {
         self.variants.append(&mut variants_in(program));
-        for line in program.explain() {
-            let kind = line.operands.split(' ').find(|operand| match line.instruction {
-                "VirtualUpdate" => operand.starts_with("change="),
-                "CallScalar" => operand.starts_with("call="),
-                _ => false,
-            });
-            if let Some(kind) = kind {
-                // The name of a function stands between brackets behind its number.
-                let name = kind.split(|sign: char| "=(,)".contains(sign)).nth(if kind.contains('(') { 2 } else { 1 });
-                self.variants.insert(format!("{} {}", line.instruction, name.unwrap()));
-            }
-        }
     }
 
     #[track_caller]
@@ -93,47 +90,13 @@ impl Bench<'_> {
     /// The error and the message of a statement that fails before its first row.
     pub fn failure_of(&mut self, program: Arc<Program>) -> (VmError, String) {
         self.note_variants(&program);
-        let statement = self.machine.prepare(program);
-        let error = self.machine.step(statement).unwrap_err();
-        let message = self.machine.message(statement).unwrap().to_string();
-        self.machine.finalize(statement).unwrap();
-        (error, message)
+        failure_of(&mut self.machine, program)
     }
 
     /// A statement of `program` that gave its first row.
     pub fn start(&mut self, program: Arc<Program>) -> StatementId {
         self.note_variants(&program);
-        let statement = self.machine.prepare(program);
-        assert_eq!(self.machine.step(statement), Ok(Step::Row));
-        statement
-    }
-
-    pub fn transact(&mut self, action: TransactionAction) -> Result<(), VmError> {
-        run_program(&mut self.machine, build_transaction(&[], action)).map(|_| ())
-    }
-
-    pub fn begin(&mut self) {
-        self.transact(TransactionAction::Begin).unwrap();
-    }
-
-    pub fn commit(&mut self) {
-        self.transact(TransactionAction::Commit).unwrap();
-    }
-
-    pub fn roll_back(&mut self) {
-        self.transact(TransactionAction::Rollback).unwrap();
-    }
-
-    pub fn savepoint(&mut self, name: &str) {
-        self.transact(TransactionAction::Savepoint(name.to_string())).unwrap();
-    }
-
-    pub fn release(&mut self, name: &str) {
-        self.transact(TransactionAction::Release(name.to_string())).unwrap();
-    }
-
-    pub fn roll_back_to(&mut self, name: &str) {
-        self.transact(TransactionAction::RollbackTo(name.to_string())).unwrap();
+        start(&mut self.machine, program)
     }
 
     /// The calls of the tables since the last look.
@@ -160,16 +123,6 @@ impl Bench<'_> {
         other.run(connecting(&table)).ok()?;
         Some(other.notes_in(&table))
     }
-
-    /// An empty table that is no virtual one.
-    pub fn create_plain(&mut self) -> PageNumber {
-        create_tree(&mut self.machine, TreeKind::Table)
-    }
-
-    /// The rowids of a table that is no virtual one.
-    pub fn plain_rowids(&mut self, root: PageNumber) -> Vec<i64> {
-        stored_rowids(&mut self.machine, READING, root)
-    }
 }
 
 fn notes_handle(module: Notes, name: &str, texts: &[&str]) -> Arc<VirtualTable> {
@@ -177,34 +130,16 @@ fn notes_handle(module: Notes, name: &str, texts: &[&str]) -> Arc<VirtualTable> 
     Arc::new(VirtualTable::new(Arc::new(module), "main", name, arguments))
 }
 
-/// The program over the main database of `write`, which gets `table` as the routine names it.
-pub fn over_table(
-    table: &Arc<VirtualTable>,
-    write: impl FnOnce(&mut RoutineBuilder, VirtualTableId),
-) -> Arc<Program> {
-    build_program(&[WRITING], |routine| {
-        let table = routine.virtual_table(Arc::clone(table));
-        write(routine, table);
-    })
-}
-
 pub fn creating(table: &Arc<VirtualTable>) -> Arc<Program> {
-    over_table(table, |routine, table| routine.push(Instruction::VirtualCreate { table }))
-}
-
-pub fn connecting(table: &Arc<VirtualTable>) -> Arc<Program> {
-    build_program(&[READING], |routine| {
-        let table = routine.virtual_table(Arc::clone(table));
-        routine.push(Instruction::VirtualConnect { table });
-    })
+    over_table(&[WRITING], table, |routine, table| routine.push(Instruction::VirtualCreate { table }))
 }
 
 pub fn dropping(table: &Arc<VirtualTable>) -> Arc<Program> {
-    over_table(table, |routine, table| routine.push(Instruction::VirtualDestroy { table }))
+    over_table(&[WRITING], table, |routine, table| routine.push(Instruction::VirtualDestroy { table }))
 }
 
 pub fn renaming(table: &Arc<VirtualTable>, name: &str) -> Arc<Program> {
-    over_table(table, |routine, table| {
+    over_table(&[WRITING], table, |routine, table| {
         let name = load_one(routine, text(name));
         routine.push(Instruction::VirtualRename { table, name });
     })
@@ -215,10 +150,20 @@ pub fn scanning(table: &Arc<VirtualTable>) -> Arc<Program> {
     scan_table(&[READING], table, EVERY_NOTE, &[])
 }
 
-/// Gives out the rowid of every note.
-pub fn push_scan_of_notes(routine: &mut RoutineBuilder, table: VirtualTableId) {
+/// The rows of a scan that finds these rowids and texts.
+pub fn rows_of_notes(notes: &[(i64, &str)]) -> Rows {
+    notes.iter().map(|(rowid, value)| vec![integer(*rowid), text(*value)]).collect()
+}
+
+/// Does `body` at each row that the plan `number` gives without an argument, by a cursor of its own.
+pub fn push_scan_of_table(
+    routine: &mut RoutineBuilder,
+    table: VirtualTableId,
+    number: i32,
+    body: impl FnOnce(&mut RoutineBuilder, VirtualCursor),
+) {
     let (cursor, nothing) = (routine.virtual_cursor(table), routine.registers(0));
-    push_scan(routine, cursor, EVERY_NOTE, nothing, |routine| push_emit_scanned(routine, cursor, 0));
+    push_scan(routine, cursor, number, nothing, |routine| body(routine, cursor));
 }
 
 /// An `INSERT` of the notes `rowids` that goes on with what `finish` writes, and ends.
@@ -230,7 +175,7 @@ pub fn inserting(
     define_counting_main(ProgramBuilder::new(TextEncoding::Utf8), &[WRITING], |routine| {
         let table = routine.virtual_table(Arc::clone(table));
         for rowid in rowids {
-            push_insert_note(routine, table, *rowid, ConflictResolution::Fail(ConflictClause::Abort));
+            push_insert_note(routine, table, *rowid, ABORT);
         }
         finish(routine, table);
     })
@@ -262,17 +207,19 @@ pub fn push_insert_note(
     routine.push(Instruction::VirtualUpdate { table, change, resolution, is_last_rowid: true });
 }
 
-/// A program that inserts rows into a table that is no virtual one, and goes on with what `finish` writes.
-pub fn inserting_plain(root: PageNumber, rowids: &[i64], finish: impl FnOnce(&mut RoutineBuilder)) -> Arc<Program> {
+/// A program of one change, whose registers `write` fills.
+pub fn changing(
+    table: &Arc<VirtualTable>,
+    is_last_rowid: bool,
+    write: impl FnOnce(&mut RoutineBuilder) -> VirtualChange,
+) -> Arc<Program> {
     define_counting_main(ProgramBuilder::new(TextEncoding::Utf8), &[WRITING], |routine| {
-        let cursor = table_at(routine, root, 1);
-        for rowid in rowids {
-            push_insert_counted_row(routine, cursor, *rowid, &[NULL]);
-        }
-        finish(routine);
+        let table = routine.virtual_table(Arc::clone(table));
+        let change = write(routine);
+        routine.push(Instruction::VirtualUpdate { table, change, resolution: ABORT, is_last_rowid });
     })
 }
 
-pub fn insert_plain(root: PageNumber, rowids: &[i64]) -> Arc<Program> {
-    inserting_plain(root, rowids, |_| {})
+pub fn deleting(table: &Arc<VirtualTable>, key: i64) -> Arc<Program> {
+    changing(table, true, |routine| VirtualChange::Delete { key: load_one(routine, integer(key)) })
 }

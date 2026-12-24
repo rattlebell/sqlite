@@ -3,43 +3,31 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use rattlebell__sqlite_format::{TextEncoding, Value};
+use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_vm::{
-    ConflictClause, ConflictResolution, ConstraintKind, Instruction, Program, ProgramBuilder, RoutineBuilder,
-    SubtypedValue, TableChange, TransactionAction, VirtualChange, VirtualTable, VmError,
+    CallError, ConflictClause, ConflictResolution, ConstraintKind, Instruction, Program, SubtypedValue, TableChange,
+    TransactionAction, VirtualChange, VirtualTable, VmError,
 };
 
 use super::bench::{
-    connecting, creating, insert, inserting, over_table, push_insert_note, scanning, text_of_note, Bench, Variants,
+    changing, creating, deleting, insert, inserting, push_insert_note, rows_of_notes, scanning, text_of_note, Bench,
+    Variants, ABORT,
 };
-use super::shelf::Shelf;
+use crate::sqlite_vm::shelf::Shelf;
 use crate::sqlite_vm::support::{
-    define_counting_main, integer, load_all, load_one, push_emit_value, register_at, text, Rows, NULL, WRITING,
+    begin, commit, integer, load_all, load_one, over_table, push_emit_value, register_at, text, NULL, WRITING,
 };
 
 const TAKEN: VmError = VmError::Constraint(ConstraintKind::VirtualTable);
-const ABORT: ConflictResolution = ConflictResolution::Fail(ConflictClause::Abort);
 
 pub fn run(variants: &mut Variants) {
     change_rows(variants);
     hand_on_each_change(variants);
     break_constraints(variants);
+    break_a_constraint_that_was_to_be_replaced(variants);
     break_constraints_without_support(variants);
     write_a_table_that_takes_it_back(variants);
     write_behind_a_rollback(variants);
-}
-
-/// A program of one change, whose registers `write` fills.
-fn changing(
-    table: &Arc<VirtualTable>,
-    is_last_rowid: bool,
-    write: impl FnOnce(&mut RoutineBuilder) -> VirtualChange,
-) -> Arc<Program> {
-    define_counting_main(ProgramBuilder::new(TextEncoding::Utf8), &[WRITING], |routine| {
-        let table = routine.virtual_table(Arc::clone(table));
-        let change = write(routine);
-        routine.push(Instruction::VirtualUpdate { table, change, resolution: ABORT, is_last_rowid });
-    })
 }
 
 fn inserting_text(table: &Arc<VirtualTable>, rowid: Value, value: &str, is_last_rowid: bool) -> Arc<Program> {
@@ -59,39 +47,32 @@ fn updating(table: &Arc<VirtualTable>, key: i64, new_key: i64, value: Option<&st
     })
 }
 
-fn deleting(table: &Arc<VirtualTable>, key: i64) -> Arc<Program> {
-    changing(table, true, |routine| VirtualChange::Delete { key: load_one(routine, integer(key)) })
-}
-
 fn change_rows(variants: &mut Variants) {
     let mut bench = Bench::new(variants);
     let table = bench.create("a");
-    let rows = |rows: &[(i64, &str)]| -> Rows {
-        rows.iter().map(|(rowid, value)| vec![integer(*rowid), text(*value)]).collect()
-    };
     // Each with what `changes()` and `last_insert_rowid()` answer after it, and the notes that are there then.
-    let changes = [
-        (inserting_text(&table, integer(5), "five", true), 5, rows(&[(5, "five")])),
-        (inserting_text(&table, NULL, "six", true), 6, rows(&[(5, "five"), (6, "six")])),
-        (inserting_text(&table, integer(1), "one", false), 6, rows(&[(1, "one"), (5, "five"), (6, "six")])),
-        (updating(&table, 5, 5, Some("cinq")), 6, rows(&[(1, "one"), (5, "cinq"), (6, "six")])),
-        (updating(&table, 5, 9, None), 6, rows(&[(1, "one"), (6, "six"), (9, "cinq")])),
-        (updating(&table, 1, 2, Some("two")), 6, rows(&[(2, "two"), (6, "six"), (9, "cinq")])),
-        (deleting(&table, 6), 6, rows(&[(2, "two"), (9, "cinq")])),
+    let changes: [(Arc<Program>, i64, &[(i64, &str)]); 7] = [
+        (inserting_text(&table, integer(5), "five", true), 5, &[(5, "five")]),
+        (inserting_text(&table, NULL, "six", true), 6, &[(5, "five"), (6, "six")]),
+        (inserting_text(&table, integer(1), "one", false), 6, &[(1, "one"), (5, "five"), (6, "six")]),
+        (updating(&table, 5, 5, Some("cinq")), 6, &[(1, "one"), (5, "cinq"), (6, "six")]),
+        (updating(&table, 5, 9, None), 6, &[(1, "one"), (6, "six"), (9, "cinq")]),
+        (updating(&table, 1, 2, Some("two")), 6, &[(2, "two"), (6, "six"), (9, "cinq")]),
+        (deleting(&table, 6), 6, &[(2, "two"), (9, "cinq")]),
     ];
-    bench.begin();
-    for (program, last_insert_rowid, rows) in changes {
+    begin(&mut bench.machine);
+    for (program, last_insert_rowid, notes) in changes {
         bench.execute(program);
         let counters = bench.machine.counters();
         assert_eq!((counters.changes, counters.last_insert_rowid), (1, last_insert_rowid));
-        assert_eq!(bench.run(scanning(&table)), Ok(rows));
+        assert_eq!(bench.run(scanning(&table)), Ok(rows_of_notes(notes)));
     }
     let updates: Vec<String> = bench.calls().into_iter().filter(|call| call.contains("update")).collect();
     assert_eq!(
         updates,
         ["a update 5 to 5, unassigned []", "a update 5 to 9, unassigned [0]", "a update 1 to 2, unassigned []"]
     );
-    bench.commit();
+    commit(&mut bench.machine).unwrap();
     assert_eq!(bench.durable_notes("a"), Some(vec![2, 9]));
 }
 
@@ -111,9 +92,8 @@ fn hand_on_each_change(variants: &mut Variants) {
         };
         noted.lock().unwrap().push((keys, columns));
     });
-    let shelf = shelf.eponymous();
-    bench.execute(connecting(&shelf));
-    bench.execute(over_table(&shelf, |routine, table| {
+    let shelf = bench.connect_shelf(shelf);
+    bench.execute(over_table(&[WRITING], &shelf, |routine, table| {
         let columns = load_all(routine, &[text("x"), NULL]);
         let subtype = load_one(routine, integer(74));
         routine.push(Instruction::WriteSubtype { subtype, register: register_at(columns, 0) });
@@ -160,7 +140,7 @@ fn break_constraints(variants: &mut Variants) {
         let mut bench = Bench::new(variants);
         let table = bench.constrained_handle("a");
         bench.execute(creating(&table));
-        bench.begin();
+        begin(&mut bench.machine);
         bench.execute(inserting_text(&table, integer(1), "first", true));
         if answer.is_ok() {
             bench.execute(insert_three(&table, resolution));
@@ -178,6 +158,21 @@ fn break_constraints(variants: &mut Variants) {
     }
 }
 
+/// `Replace` is the business of the table, so one that answers a broken constraint all the same fails the statement.
+fn break_a_constraint_that_was_to_be_replaced(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.constrained_handle("a");
+    bench.execute(creating(&table));
+    begin(&mut bench.machine);
+    bench.execute(inserting_text(&table, integer(1), "first", true));
+    bench.journal.plan("a insert 1", |_| Err(CallError { error: TAKEN, text: "note 1 stays".to_string() }));
+    let failure = bench.failure_of(insert_three(&table, ConflictResolution::Replace));
+    assert_eq!(failure, (TAKEN, "note 1 stays".to_string()));
+    assert_eq!(bench.machine.counters().changes, 0);
+    assert!(bench.machine.is_in_transaction());
+    assert_eq!(bench.run(scanning(&table)), Ok(rows_of_notes(&[(1, "first")])));
+}
+
 /// Of a table without constraint support nobody knows what it changed before it failed, so the statement is undone.
 fn break_constraints_without_support(variants: &mut Variants) {
     for resolution in [
@@ -188,7 +183,7 @@ fn break_constraints_without_support(variants: &mut Variants) {
     ] {
         let mut bench = Bench::new(variants);
         let table = bench.create("a");
-        bench.begin();
+        begin(&mut bench.machine);
         bench.execute(insert(&table, &[1]));
         assert_eq!(bench.run(insert_three(&table, resolution)), Err(TAKEN));
         assert!(bench.machine.is_in_transaction());
@@ -203,8 +198,7 @@ fn write_a_table_that_takes_it_back(variants: &mut Variants) {
     let mut bench = Bench::new(variants);
     let shelf = Shelf::new(1, Vec::new()).on_update(|_| {});
     let is_writable = Arc::clone(&shelf.is_writable);
-    let table = shelf.eponymous();
-    bench.execute(connecting(&table));
+    let table = bench.connect_shelf(shelf);
     assert!(table.is_writable());
     let program = insert(&table, &[1]);
     bench.execute(Arc::clone(&program));
@@ -214,17 +208,16 @@ fn write_a_table_that_takes_it_back(variants: &mut Variants) {
 
     // In the middle of a transaction, which cannot be committed then.
     is_writable.store(true, Ordering::Relaxed);
-    bench.begin();
+    begin(&mut bench.machine);
     bench.execute(program);
     is_writable.store(false, Ordering::Relaxed);
-    assert_eq!(bench.transact(TransactionAction::Commit), Err(VmError::Failed));
+    assert_eq!(commit(&mut bench.machine), Err(VmError::Failed));
     assert!(!bench.machine.is_in_transaction());
 
     // Before the commit of the statement that writes it.
     let shelf = Shelf::new(1, Vec::new()).on_update(|_| {});
     let is_writable = Arc::clone(&shelf.is_writable);
-    let table = shelf.eponymous();
-    bench.execute(connecting(&table));
+    let table = bench.connect_shelf(shelf);
     let statement = bench.start(inserting(&table, &[1], |routine, _| push_emit_value(routine, NULL)));
     is_writable.store(false, Ordering::Relaxed);
     assert_eq!(bench.machine.step(statement), Err(VmError::Failed));
@@ -235,7 +228,7 @@ fn write_a_table_that_takes_it_back(variants: &mut Variants) {
 fn write_behind_a_rollback(variants: &mut Variants) {
     let mut bench = Bench::new(variants);
     let table = bench.create("a");
-    bench.begin();
+    begin(&mut bench.machine);
     let program = inserting(&table, &[1], |routine, table| {
         routine.push(Instruction::Transaction { action: TransactionAction::Rollback });
         push_insert_note(routine, table, 2, ABORT);
