@@ -61,10 +61,11 @@ BEGIN, COMMIT, and the statements of a savepoint are programs.
 
 ## How it is built
 
-1. `plan` turns the bound statement into a plan. Every choice that changes the order of rows, the cost, or a line of
-   EXPLAIN QUERY PLAN falls here, so a test reads it without running anything.
-2. `compile` writes the program of the plan and chooses nothing. The lines of `describe` are noted where the
-   instructions they speak of are written, so they cannot drift from the program.
+1. `plan` turns the bound statement into a plan. Every choice that could change the order of rows or a line of EXPLAIN
+   QUERY PLAN falls here, so a test reads it without running anything.
+2. `compile` writes the program of the plan. It decides alone how one expression is computed, such as whether a
+   constant is computed once or a list of IN is searched through an index, which shows in neither. The lines of
+   `describe` are noted where the instructions they speak of are written, so they cannot drift from the program.
 
 An expression of a plan is the `BoundExpression` of `sqlite_schema`, with the plan of a query in the place of each bound
 one. So a query that nobody planned cannot get into a program.
@@ -72,19 +73,29 @@ one. So a query that nobody planned cannot get into a program.
 ## Limits
 
 Hostile input is an error, never a panic. The bounds of `sqlite_schema` hold for the statement. Beside them, expressions
-nest at most 5,000 levels here, by the measure of `BoundExpression::levels`, else `TreeTooDeep`. SQLite takes 1,000
-operations inside of each other, which are 3,000 levels at most. Generated columns that name each other are written
-anew wherever they are named, with 1,000,000 expressions a statement at most, else `TooLarge`; SQLite has no such bound.
+nest at most 5,000 levels here, by the measure of `BoundExpression::levels`, else `TreeTooDeep`, so that `compile` and
+`describe`, which go down the tree, overflow no stack of 8 MB. The deepest statement needs most of it. A thread that
+`std` starts has 2 MB unless told otherwise, and an overflow of the stack ends the process, so call both on a thread
+with 8 MB. SQLite takes 1,000 operations inside of each other, which are 3,000 levels at most. Generated columns that
+name each other are written anew wherever they are named, with 1,000,000 expressions a statement at most, else
+`TooLarge`; SQLite has no such bound.
 
 ## What differs from SQLite
 
-- **This version** scans a table for a range of its rowid, where SQLite searches, and sorts where the rowid or an
-  equality in WHERE gives the order already. Where WHERE compares a column or a row by equality, SQLite asks for its
-  other terms in another order, so another error can come first.
+- **This version** uses no index, neither for a search nor as a covering one, nor the key of a table WITHOUT ROWID. It
+  scans a table for a range of its rowid and for IN and OR over it, such as `rowid IN (3, 1)`. SQLite searches by all of
+  these. So rows without ORDER BY can come in another order, and with LIMIT other rows come: `SELECT b FROM ix LIMIT 1`
+  over `ix(a, b UNIQUE, c)` reads the index in SQLite and the table here. It also sorts where the rowid or an equality
+  in WHERE gives the order already.
+- **The terms of WHERE.** Where WHERE compares a column by equality with a constant, SQLite puts the constant in the
+  place of the column in its other terms, and it asks for the terms of a row equality behind all others. So another
+  error can come first, a function can be called more or less often, and one side can fail where the other gives an
+  answer, as with `rowid = 1 AND json_extract(+oid, 'bad')`.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
   is the same.
-- **The opcodes** are those of `sqlite_vm`, and so is their number and their order. What runs, how often a function is
-  called, and which error comes first are the same.
+- **The opcodes** are those of `sqlite_vm`, and so is their number and their order. Within one expression, how often a
+  function is called and which error comes first follow SQLite. Over the rows of a query both also depend on the first
+  two points here.
 - **`OP_SeekScan` and `OP_DeferredSeek`** have no counterpart. They save time in some searches and show neither in a
   plan nor in an answer.
 
