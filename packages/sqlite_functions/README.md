@@ -66,8 +66,6 @@ assert!(registry.find("upper", 1).is_ok());
   make the value of a function under the limit, and `out_of_memory` is the failure of one that would keep more than
   `LARGEST_ALLOCATION`. `append_character` writes a character in UTF-8 and `decode_character` reads one of at most 4
   bytes, a surrogate too, and `count_tail_bytes` tells how many more bytes than characters a text has.
-- For the planner, whose statements are UTF-8 whatever the database is: `from_utf8` gives a text in the encoding of a
-  program, as SQLite converts a constant.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `FunctionDefinition`, `Implementation`,
 `ScalarForms`, `FunctionSettings`, and `FunctionRegistry` hold functions or a time zone, so they have no comparison.
