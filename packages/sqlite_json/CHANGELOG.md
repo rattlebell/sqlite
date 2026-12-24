@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__sqlite_json` in each release, the newest
 
 ### Features
 
-- add the package rattlebell__sqlite_json (#17)
+- add the package rattlebell__sqlite_json (#18)

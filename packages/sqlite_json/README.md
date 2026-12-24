@@ -58,7 +58,9 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
   and `9.0e+999` in an array or an object that is built. `jsonb_array`, `jsonb_object`, and the aggregates for JSONB
   parse the text that their twins give, so JSON5 in JSONB does not outlast them.
 - **An aggregate over a window** takes the row that leaves the frame out of the text, so a frame that moves is not
-  gathered anew for each row. `json_group_object` leaves out a row whose label is NULL.
+  gathered anew for each row. `json_group_object` leaves out a row whose label is NULL. The aggregates read the subtypes
+  of their arguments, which no table for the rows of a window keeps. So a planner computes the arguments where the row
+  enters the frame and where it leaves, as SQLite does for each function with `reads_subtype`.
 - **The rows of a table** come in the order of the JSON, their rowids counted from 0. `id` and `parent` are places in
   the JSONB, which rise but leave gaps. `root` is `$` where the call gives none. Without the JSON, with NULL for it or
   for the root, and with a root that leads nowhere, a table is empty. `value` has the subtype of JSON where it is an
