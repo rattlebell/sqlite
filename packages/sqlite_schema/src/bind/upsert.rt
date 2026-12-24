@@ -1,1 +1,253 @@
 #![dialect(Rust)]
+
+//! `ON CONFLICT … DO …`: which conflicts of an INSERT each clause is for, and what it does. `upsert.c`.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use rattlebell__sqlite_syntax::{ConflictAction, Upsert, UpsertAction, UpsertTarget};
+
+use crate::bind::foreign_key::KeyChange;
+use crate::bind::ordering::{likeness, Likeness};
+use crate::bind::target::{ChangeEvent, Target};
+use crate::bind::update::{split_assignments, written_names, ChangedColumns};
+use crate::binder::Binder;
+use crate::bound::change::{BoundUpsert, BoundUpsertUpdate, UniqueKey};
+use crate::bound::expression::{BoundExpression, BoundExpressionKind, RowField, RowReference};
+use crate::bound::table::BoundIndex;
+use crate::definition::index::{IndexTerm, IndexValue};
+use crate::definition::names::known_text;
+use crate::definition::table::{RowKey, Table};
+use crate::error::row_change::RowChangeFault;
+use crate::error::SchemaError;
+
+/// The ON CONFLICT clauses of an INSERT.
+#[derive(Default)]
+pub(crate) struct ReadUpserts<'a> {
+    /// Those that a conflict can reach, in their order.
+    pub(crate) applied: Vec<AppliedUpsert<'a>>,
+    /// Whether a constraint without a clause can meet a conflict by `REPLACE`.
+    pub(crate) replaces: bool,
+}
+
+/// An ON CONFLICT clause that a conflict can reach.
+pub(crate) struct AppliedUpsert<'a> {
+    target: Option<UniqueKey>,
+    action: &'a UpsertAction,
+    /// Whether it is for the rowid too, whose conflicts SQLite looks at first.
+    has_rowid: bool,
+}
+
+impl<'a> Binder<'a> {
+    /// Which conflicts each clause is for. `gives_rowid` is whether the new rows come with a rowid, without which there is
+    /// no conflict over it.
+    pub(crate) fn read_upserts(
+        &mut self,
+        target: &Target<'a>,
+        clauses: &'a [Upsert],
+        gives_rowid: bool,
+        conflict: Option<ConflictAction>,
+    ) -> Result<ReadUpserts<'a>, SchemaError> {
+        let Some(table) = target.table() else {
+            return match clauses {
+                [] => Ok(ReadUpserts::default()),
+                _ if target.is_virtual() => {
+                    Err(RowChangeFault::UpsertOfVirtualTable { table: target.name.clone() }.into())
+                }
+                _ => Err(RowChangeFault::UpsertOfView.into()),
+            };
+        };
+        let mut open_indexes: BTreeSet<usize> =
+            (0..table.indexes.len()).filter(|index| table.indexes[*index].uniqueness.is_some()).collect();
+        let mut has_open_rowid = gives_rowid && table.has_rowid();
+        let mut applied = Vec::with_capacity(clauses.len());
+        for (place, clause) in clauses.iter().enumerate() {
+            let action = &clause.action;
+            let Some(written) = &clause.target else {
+                if has_open_rowid || !open_indexes.is_empty() {
+                    applied.push(AppliedUpsert { target: None, action, has_rowid: has_open_rowid });
+                }
+                has_open_rowid = false;
+                open_indexes.clear();
+                continue;
+            };
+            match self.find_upsert_key(target, table, written)? {
+                Some(UpsertKey::Rowid) => {
+                    if std::mem::take(&mut has_open_rowid) {
+                        applied.push(AppliedUpsert { target: Some(UniqueKey::Rowid), action, has_rowid: true });
+                    }
+                }
+                Some(UpsertKey::Index(index)) => {
+                    if open_indexes.remove(&index) {
+                        let target = Some(UniqueKey::Index(table.indexes[index].clone()));
+                        applied.push(AppliedUpsert { target, action, has_rowid: false });
+                    }
+                }
+                None => {
+                    let clause = (clauses.len() > 1).then_some(place + 1);
+                    return Err(RowChangeFault::UnmatchedUpsert { clause }.into());
+                }
+            }
+        }
+        let replaces = |own: Option<ConflictAction>| conflict.or(own) == Some(ConflictAction::Replace);
+        let replaces_rowid = match &table.key {
+            RowKey::Rowid { alias } => replaces(alias.as_ref().and_then(|alias| alias.conflict)),
+            RowKey::PrimaryKey(_) => false,
+        };
+        let mut open = open_indexes.iter().filter_map(|index| table.indexes[*index].uniqueness.as_ref());
+        let replaces = (has_open_rowid && replaces_rowid) || open.any(|unique| replaces(unique.conflict));
+        Ok(ReadUpserts { applied, replaces })
+    }
+
+    /// What the target of a clause names. `sqlite3UpsertAnalyzeTarget`.
+    fn find_upsert_key(
+        &mut self,
+        target: &Target<'a>,
+        table: &'a Arc<Table>,
+        written: &'a UpsertTarget,
+    ) -> Result<Option<UpsertKey>, SchemaError> {
+        // SQLite only compares the target, and so never comes to what is wrong with its values.
+        let late_fault = self.take_late_fault();
+        let terms = self.over_rows(target.scope(), |binder| {
+            let terms = written.columns.iter().map(|column| binder.bind_clause(&column.expression));
+            terms.collect::<Result<Vec<_>, _>>()
+        });
+        let filter = terms.and_then(|terms| {
+            self.bind_filter(target.scope(), written.filter.as_ref()).map(|filter| (terms, filter))
+        });
+        self.restore_late_fault(late_fault);
+        let (terms, filter) = filter?;
+        if let [term] = &terms[..] {
+            if table.has_rowid() && is_field(term, RowField::Rowid) {
+                return Ok(Some(UpsertKey::Rowid));
+            }
+        }
+        let bound = self.bound_table(target.database, table)?;
+        self.charge(bound.indexes.len())?;
+        for (place, index) in bound.indexes.iter().enumerate() {
+            let key = &index.index.key;
+            if index.index.uniqueness.is_none() || key.len() != terms.len() || !has_same_filter(index, &filter) {
+                continue;
+            }
+            self.charge(key.len().saturating_mul(terms.len()))?;
+            let mut is_named = vec![false; terms.len()];
+            let mut has_all_terms = true;
+            for (term, expression) in key.iter().zip(&index.expressions) {
+                let mut is_found = false;
+                for (written, is_named) in terms.iter().zip(&mut is_named) {
+                    if is_term(written, term, expression.as_ref()) {
+                        is_found = true;
+                        *is_named = true;
+                    }
+                }
+                has_all_terms &= is_found;
+            }
+            if has_all_terms && is_named.iter().all(|is_named| *is_named) {
+                return Ok(Some(UpsertKey::Index(place)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether a clause can change more than its row: it sets off a trigger, or a foreign key looks at the change.
+    pub(crate) fn upsert_sets_off(
+        &mut self,
+        target: &Target<'a>,
+        clause: &AppliedUpsert<'a>,
+    ) -> Result<bool, SchemaError> {
+        let UpsertAction::Update { assignments, .. } = clause.action else {
+            return Ok(false);
+        };
+        let names = written_names(assignments);
+        let mut changed = ChangedColumns::named(target, &names);
+        self.add_generated(target, &mut changed)?;
+        let has_triggers = !target.triggers_for(ChangeEvent::Update(&names)).is_empty();
+        Ok(has_triggers || self.needs_keys_for_update(target, &changed))
+    }
+
+    /// What the clauses do, that for the rowid first.
+    pub(crate) fn bind_upserts(
+        &mut self,
+        target: &Target<'a>,
+        clauses: Vec<AppliedUpsert<'a>>,
+    ) -> Result<Vec<BoundUpsert>, SchemaError> {
+        let mut upserts: Vec<(usize, BoundUpsert)> = Vec::with_capacity(clauses.len());
+        let (first, others): (Vec<_>, Vec<_>) =
+            clauses.into_iter().enumerate().partition(|(_, clause)| clause.has_rowid);
+        for (place, clause) in first.into_iter().chain(others) {
+            let update = self.bind_upsert_update(target, clause.action)?;
+            upserts.push((place, BoundUpsert { target: clause.target, update }));
+        }
+        upserts.sort_by_key(|(place, _)| *place);
+        Ok(upserts.into_iter().map(|(_, upsert)| upsert).collect())
+    }
+
+    /// `DO UPDATE SET …`, or `None` for `DO NOTHING`. `sqlite3UpsertDoUpdate`.
+    fn bind_upsert_update(
+        &mut self,
+        target: &Target<'a>,
+        action: &'a UpsertAction,
+    ) -> Result<Option<BoundUpsertUpdate>, SchemaError> {
+        let UpsertAction::Update { assignments, filter } = action else {
+            return Ok(None);
+        };
+        let scope = || {
+            let mut scope = target.scope();
+            scope.rows.push(target.row(RowReference::Excluded, known_text("excluded")));
+            scope
+        };
+        let names = written_names(assignments);
+        let mut changed = ChangedColumns::none(target);
+        let assignments = self.bind_assignments(target, &split_assignments(assignments), scope, &mut changed)?;
+        let filter = self.bind_filter(scope(), filter.as_ref())?;
+        self.add_generated(target, &mut changed)?;
+        let change = KeyChange::Update(&changed);
+        let triggers = target.triggers_for(ChangeEvent::Update(&names));
+        // What stands behind OR of the INSERT does not count for the update.
+        let mut effects = self.begin_effects(target, triggers, change, Some(ConflictAction::Abort))?;
+        self.request_actions(target, &mut effects.keys.to_table, change)?;
+        Ok(Some(BoundUpsertUpdate { assignments, filter, effects: self.end_effects(target, effects)? }))
+    }
+}
+
+/// What the target of a clause names: the rowid, or an index by its place.
+enum UpsertKey {
+    Rowid,
+    Index(usize),
+}
+
+/// Whether an index holds the rows that the WHERE of a target speaks of. One that holds every row takes any.
+fn has_same_filter(index: &BoundIndex, filter: &Option<BoundExpression>) -> bool {
+    match (&index.filter, filter) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(own), Some(filter)) => likeness(filter, own) == Likeness::Same,
+    }
+}
+
+fn is_field(expression: &BoundExpression, field: RowField) -> bool {
+    matches!(&expression.kind, BoundExpressionKind::Column(column) if column.field == field)
+}
+
+/// Whether a term of a target is that of an index. Without COLLATE the collation does not matter. `expression` is that of
+/// the index where it is no column.
+fn is_term(written: &BoundExpression, term: &IndexTerm, expression: Option<&BoundExpression>) -> bool {
+    if let Some(own) = expression.filter(|own| matches!(own.kind, BoundExpressionKind::Collate(_))) {
+        return likeness(written, own) != Likeness::Different;
+    }
+    let operand = match &written.kind {
+        BoundExpressionKind::Collate(operand) => {
+            let collation = written.collation.as_ref().map(|collation| &collation.collation.name);
+            if !collation.is_some_and(|name| name.eq_ignore_case(&term.collation)) {
+                return false;
+            }
+            &**operand
+        }
+        _ => written,
+    };
+    match (&term.value, expression) {
+        (IndexValue::Column(column), _) => is_field(operand, RowField::Column(*column)),
+        (_, Some(own)) => likeness(operand, own) == Likeness::Same,
+        (_, None) => false,
+    }
+}

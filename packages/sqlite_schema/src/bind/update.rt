@@ -2,15 +2,522 @@
 
 //! What an UPDATE means. `sqlite3Update` in `update.c`.
 
-use rattlebell__sqlite_syntax::Update;
+use std::convert::Infallible;
 
-use crate::binder::Binder;
-use crate::bound::change::BoundUpdate;
-use crate::error::{SchemaError, SchemaErrorKind};
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_syntax::{
+    Assignment, ConflictAction, Expression, ExpressionKind, FromClause, IndexHint, Name, ParseErrorKind, ResultColumn,
+    Text, Update, UpdateChange,
+};
+
+use crate::bind::access::Permission;
+use crate::bind::column::{is_rowid_name, AUTHORIZED_ROWID};
+use crate::bind::comparison::value_count;
+use crate::bind::foreign_key::KeyChange;
+use crate::bind::from::{ExpandedSource, ExpandedSourceKind};
+use crate::bind::query::{check_written_change, ExpandedCoreKind, ExpandedQuery, ExpandedSelect, InnerExpansion, Nested};
+use crate::bind::target::{ChangeEvent, Target};
+use crate::binder::{Binder, Scope};
+use crate::bound::change::{BoundAssignment, BoundUpdate, RowEffects};
+use crate::bound::expression::{BoundExpression, BoundExpressionKind, RowField, RowReference};
+use crate::bound::query::{BoundSelect, BoundSource, QueryOrigin};
+use crate::bound::QueryId;
+use crate::definition::names::{known_text, NameKey};
+use crate::definition::table::{ColumnIndex, RowKey};
+use crate::environment::Action;
+use crate::error::name::NameFault;
+use crate::error::row_change::RowChangeFault;
+use crate::error::SchemaError;
+use crate::walk::{walk_assignments, walk_optional, ChangeStatement};
+
+/// The columns that an UPDATE changes, with those that are computed from them.
+pub(crate) struct ChangedColumns {
+    columns: Vec<bool>,
+    rowid: bool,
+    /// Whether a column of the PRIMARY KEY of a table WITHOUT ROWID is among them.
+    key: bool,
+}
+
+/// `columns = value`, where several columns stand before a subquery alone.
+pub(crate) struct WrittenAssignment<'a> {
+    pub(crate) columns: &'a [Name],
+    value: &'a Expression,
+}
+
+/// The rows of an UPDATE with a FROM clause.
+pub(crate) struct JoinedRows {
+    sources: Vec<BoundSource>,
+    query: QueryId,
+    is_aggregate: bool,
+}
+
+/// An UPDATE whose names are all bound.
+pub(crate) struct UpdateParts<'p, 'a> {
+    pub(crate) target: &'p Target<'a>,
+    /// The columns, by the names that the statement gives them.
+    pub(crate) names: &'p [&'p Text],
+    pub(crate) assignments: Vec<BoundAssignment>,
+    pub(crate) changed: ChangedColumns,
+    /// The query of a view.
+    pub(crate) view: Option<BoundSelect>,
+    pub(crate) from: Option<JoinedRows>,
+    pub(crate) filter: Option<BoundExpression>,
+    pub(crate) conflict: Option<ConflictAction>,
+    pub(crate) returning: &'a [ResultColumn],
+}
+
+impl ChangedColumns {
+    pub(crate) fn none(target: &Target<'_>) -> ChangedColumns {
+        ChangedColumns { columns: vec![false; target.visible.columns.len()], rowid: false, key: false }
+    }
+
+    /// Those that assignments name, whatever the authorizer says to them.
+    pub(crate) fn named(target: &Target<'_>, names: &[&Text]) -> ChangedColumns {
+        let mut changed = ChangedColumns::none(target);
+        let alias = target.table().and_then(|table| table.rowid_alias());
+        for name in names {
+            let column = target.visible.columns.find(&NameKey::new(name)).map(ColumnIndex::new);
+            let is_rowid = if column.is_some() { column == alias } else { is_rowid_name(name) };
+            changed.rowid |= is_rowid;
+            if let Some(column) = column.or(alias.filter(|_| is_rowid)) {
+                changed.add(column);
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn has(&self, column: ColumnIndex) -> bool {
+        self.columns.get(column.position()).copied().unwrap_or_default()
+    }
+
+    /// Whether the row takes another place in its tree.
+    pub(crate) fn moves_row(&self) -> bool {
+        self.rowid || self.key
+    }
+
+    fn add(&mut self, column: ColumnIndex) {
+        if let Some(is_changed) = self.columns.get_mut(column.position()) {
+            *is_changed = true;
+        }
+    }
+
+    /// Whether an expression of the table names one of them. `sqlite3ExprReferencesUpdatedColumn` in `insert.c`.
+    fn touch(&self, expression: &BoundExpression) -> bool {
+        let is_touched = expression.try_for_each(|expression, _| match &expression.kind {
+            BoundExpressionKind::Column(column) => match column.field {
+                RowField::Rowid if self.rowid => Err(()),
+                RowField::Column(column) if self.has(column) => Err(()),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        });
+        is_touched.is_err()
+    }
+}
 
 impl<'a> Binder<'a> {
     /// An UPDATE of a statement, with all that it sets off.
-    pub(crate) fn prepare_update(&mut self, _update: &'a Update) -> Result<BoundUpdate, SchemaError> {
-        Err(SchemaErrorKind::Unfinished.into())
+    pub(crate) fn prepare_update(&mut self, update: &'a Update) -> Result<BoundUpdate, SchemaError> {
+        check_written_change(ChangeStatement::Update(update), self.text.bytes)?;
+        let bound = self.within_change(&update.with, |binder| {
+            binder.bind_update(&update.change, update.change.conflict, update.index.as_ref(), &update.returning)
+        });
+        self.bind_row_programs(bound)
+    }
+
+    /// The same for one that a trigger can hold too.
+    pub(crate) fn bind_update(
+        &mut self,
+        change: &'a UpdateChange,
+        conflict: Option<ConflictAction>,
+        index: Option<&'a IndexHint>,
+        returning: &'a [ResultColumn],
+    ) -> Result<BoundUpdate, SchemaError> {
+        let named = self.name_target(&change.table, index)?;
+        let names = written_names(&change.assignments);
+        let target = self.open_target(named, ChangeEvent::Update(&names), !returning.is_empty())?;
+        let written = split_assignments(&change.assignments);
+        let first = written.first().filter(|_| change.from.is_none()).map(|assignment| assignment.value);
+        self.check_returning(&target, returning, true, first)?;
+        let mut changed = ChangedColumns::none(&target);
+        let (assignments, view, filter, from) = match &change.from {
+            None => {
+                let assignments = self.bind_assignments(&target, &written, || target.scope(), &mut changed)?;
+                let (view, filter) = self.bind_target_rows(&target, change.filter.as_ref())?;
+                (assignments, view, filter, None)
+            }
+            Some(from) => {
+                let mut columns = Vec::with_capacity(written.len());
+                for assignment in &written {
+                    columns.push(self.assign_columns(&target, assignment, &mut changed)?);
+                }
+                let joined = self.bind_joined_rows(&target, from, change, &written);
+                let (values, filter, rows) = joined.map_err(|fault| *fault)?;
+                let assignments = columns.into_iter().zip(values);
+                let assignments = assignments.map(|(columns, value)| BoundAssignment { columns, value });
+                let assignments = assignments.filter(|assignment| assignment.columns.iter().any(Option::is_some));
+                (assignments.collect(), None, filter, Some(rows))
+            }
+        };
+        self.finish_update(UpdateParts {
+            target: &target,
+            names: &names,
+            assignments,
+            changed,
+            view,
+            from,
+            filter,
+            conflict,
+            returning,
+        })
+    }
+
+    /// The values of assignments with their columns, each looked at before the next one. `scope` is what the values can
+    /// name.
+    pub(crate) fn bind_assignments(
+        &mut self,
+        target: &Target<'a>,
+        written: &[WrittenAssignment<'a>],
+        scope: impl Fn() -> Scope,
+        changed: &mut ChangedColumns,
+    ) -> Result<Vec<BoundAssignment>, SchemaError> {
+        let mut assignments = Vec::with_capacity(written.len());
+        for assignment in written {
+            let late_fault = self.take_late_fault();
+            let value = self.over_rows(scope(), |binder| binder.bind_assigned(assignment))?;
+            let columns = self.assign_columns(target, assignment, changed)?;
+            // SQLite writes no program for a value that goes nowhere.
+            let is_used = columns.iter().any(Option::is_some);
+            if late_fault.is_some() || !is_used {
+                self.restore_late_fault(late_fault);
+            }
+            if is_used {
+                assignments.push(BoundAssignment { columns, value });
+            }
+        }
+        Ok(assignments)
+    }
+
+    /// The value of an assignment, which has to be a row of as many values as it has columns.
+    fn bind_assigned(&mut self, assignment: &WrittenAssignment<'a>) -> Nested<BoundExpression> {
+        if assignment.columns.len() == 1 {
+            return self.bind_clause(assignment.value).map(|value| *value);
+        }
+        let outer_height = self.add_height(self.clause_height(assignment.value))?;
+        let value = self.bind_row(assignment.value);
+        self.queries.height = outer_height;
+        let value = value?;
+        let (columns, values) = (assignment.columns.len(), value_count(&value));
+        if columns != values {
+            self.note_late_fault(ParseErrorKind::AssignmentSizeMismatch { columns, values }.into());
+        }
+        Ok(value)
+    }
+
+    fn assign_columns(
+        &mut self,
+        target: &Target<'a>,
+        assignment: &WrittenAssignment<'a>,
+        changed: &mut ChangedColumns,
+    ) -> Result<Vec<Option<RowField>>, SchemaError> {
+        assignment.columns.iter().map(|name| self.assign_column(target, name.text(), changed)).collect()
+    }
+
+    /// The column that an assignment changes, or `None` for one that the authorizer leaves as it is.
+    pub(crate) fn assign_column(
+        &mut self,
+        target: &Target<'a>,
+        name: &Text,
+        changed: &mut ChangedColumns,
+    ) -> Result<Option<RowField>, SchemaError> {
+        let table = target.table();
+        let has_rowid = table.is_none_or(|table| table.has_rowid());
+        let Some(position) = target.visible.columns.find(&NameKey::new(name)) else {
+            if !has_rowid || !is_rowid_name(name) {
+                return Err(NameFault::NoSuchColumn { column: name.clone(), is_quoted: false }.into());
+            }
+            let is_granted = self.authorize_update(target, &known_text(AUTHORIZED_ROWID))?;
+            changed.rowid |= is_granted;
+            if let Some(alias) = table.and_then(|table| table.rowid_alias()).filter(|_| is_granted) {
+                changed.add(alias);
+            }
+            return Ok(is_granted.then_some(RowField::Rowid));
+        };
+        let index = ColumnIndex::new(position);
+        let is_alias = table.is_some_and(|table| table.rowid_alias() == Some(index));
+        let column = &target.visible.columns[position].name;
+        if table.is_some_and(|table| table.columns[position].is_generated()) {
+            return Err(RowChangeFault::UpdatedGeneratedColumn { column: column.clone() }.into());
+        }
+        if !self.authorize_update(target, column)? {
+            return Ok(None);
+        }
+        changed.add(index);
+        changed.rowid |= is_alias;
+        changed.key |= table.is_some_and(|table| match &table.key {
+            RowKey::PrimaryKey(key) => key.key.iter().any(|term| term.value.column() == Some(index)),
+            RowKey::Rowid { .. } => false,
+        });
+        Ok(Some(if is_alias { RowField::Rowid } else { RowField::Column(index) }))
+    }
+
+    fn authorize_update(&self, target: &Target<'a>, column: &Text) -> Result<bool, SchemaError> {
+        let action = Action::Update { table: target.name, column };
+        Ok(self.authorize(action, Some(target.database))? == Permission::Granted)
+    }
+
+    /// Adds the generated columns that are computed from changed ones, however far apart.
+    pub(crate) fn add_generated(
+        &mut self,
+        target: &Target<'a>,
+        changed: &mut ChangedColumns,
+    ) -> Result<(), SchemaError> {
+        let Some(table) = target.table().filter(|table| table.columns.iter().any(|column| column.is_generated())) else {
+            return Ok(());
+        };
+        let bound = self.bound_table(target.database, table)?;
+        // For each column those that are computed from it, and behind them those computed from the rowid.
+        let rowid = table.columns.len();
+        let mut users: Vec<Vec<usize>> = vec![Vec::new(); rowid + 1];
+        let mut size = 0;
+        for (user, column) in bound.columns.iter().enumerate().filter(|(user, _)| table.columns[*user].is_generated()) {
+            let Some(expression) = &column.value else {
+                continue;
+            };
+            let walked = expression.try_for_each(|expression, _| {
+                size += 1;
+                if let BoundExpressionKind::Column(column) = &expression.kind {
+                    let used = match column.field {
+                        RowField::Rowid => rowid,
+                        RowField::Column(column) => column.position(),
+                    };
+                    users[used].push(user);
+                }
+                Ok::<(), Infallible>(())
+            });
+            let Ok(()) = walked;
+        }
+        self.charge(size)?;
+        let mut open: Vec<usize> = (0..rowid).filter(|column| changed.columns[*column]).collect();
+        open.extend(changed.rowid.then_some(rowid));
+        while let Some(used) = open.pop() {
+            for user in &users[used] {
+                if !std::mem::replace(&mut changed.columns[*user], true) {
+                    open.push(*user);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `SELECT key, values FROM target, from WHERE …`, as SQLite has the rows and the values of an UPDATE with a FROM
+    /// clause. `updateFromSelect`.
+    fn bind_joined_rows(
+        &mut self,
+        target: &Target<'a>,
+        from: &'a FromClause,
+        change: &'a UpdateChange,
+        written: &[WrittenAssignment<'a>],
+    ) -> Nested<(Vec<BoundExpression>, Option<BoundExpression>, JoinedRows)> {
+        if let Some(view) = target.view() {
+            self.text.cause = Some(&view.name);
+        }
+        let permission = self.authorize(Action::Select, None)?;
+        self.with_expansion(
+            |binder| {
+                binder.expand_joined_rows(target, from)?;
+                walk_assignments(&change.assignments, &mut InnerExpansion(binder))?;
+                walk_optional(change.filter.as_ref(), &mut InnerExpansion(binder))
+            },
+            |binder| {
+                let query = binder.expand_joined_rows(target, from)?;
+                let (values, filter, rows) = binder.bind_joined_query(target, &query, change, written)?;
+                // Without the query there is no row to change.
+                let nothing = || BoundExpression::plain(BoundExpressionKind::Literal(Value::Integer(0)));
+                let filter = if permission == Permission::Ignored { Some(nothing()) } else { filter };
+                Ok((values, filter, rows))
+            },
+        )
+    }
+
+    /// The target with what stands behind FROM, which is one source however many are written there.
+    fn expand_joined_rows(&mut self, target: &Target<'a>, from: &'a FromClause) -> Nested<ExpandedQuery<'a>> {
+        target.check_view()?;
+        let mut sources = vec![*target.as_source()];
+        if from.joins.is_empty() {
+            sources.extend(self.expand_from(from, None)?);
+        } else {
+            self.enter_nested_query()?;
+            let source = self.expand_joined(from, None);
+            self.leave_nested_query();
+            sources.push(*source?);
+        }
+        Ok(ExpandedQuery { written: None, sources, columns: Vec::new() })
+    }
+
+    fn bind_joined_query(
+        &mut self,
+        target: &Target<'a>,
+        query: &ExpandedQuery<'a>,
+        change: &'a UpdateChange,
+        written: &[WrittenAssignment<'a>],
+    ) -> Nested<(Vec<BoundExpression>, Option<BoundExpression>, JoinedRows)> {
+        let id = self.next_query();
+        let (mut sources, visible) = self.bind_sources(&query.sources)?;
+        let outer_windows = self.open_query(id, query, visible)?;
+        let bound = self.bind_joined_clauses(query, &mut sources, change, written);
+        self.queries.windows = outer_windows;
+        let scope = self.close_scope();
+        let (values, filter) = bound?;
+        self.authorize_unread(&query.sources, scope.has_aggregate || scope.has_window);
+        self.check_arguments(&query.sources, &sources);
+        if repeats_target(&query.sources[0], &query.sources[1..]) {
+            let table = target.visible.name.clone().unwrap_or_default();
+            return Err(Box::new(RowChangeFault::TargetInFrom { table }.into()));
+        }
+        // The target has a place of its own in the statement.
+        sources.remove(0);
+        Ok((values, filter, JoinedRows { sources, query: id, is_aggregate: scope.has_aggregate }))
+    }
+
+    fn bind_joined_clauses(
+        &mut self,
+        query: &ExpandedQuery<'a>,
+        sources: &mut [BoundSource],
+        change: &'a UpdateChange,
+        written: &[WrittenAssignment<'a>],
+    ) -> Nested<(Vec<BoundExpression>, Option<BoundExpression>)> {
+        let mut values = Vec::with_capacity(written.len());
+        for assignment in written {
+            values.push(self.bind_assigned(assignment)?);
+        }
+        self.change_scope(|scope| {
+            scope.allows_windows = false;
+            scope.allows_aggregates = scope.has_aggregate;
+            scope.is_before_groups = true;
+        });
+        let filter = match &change.filter {
+            Some(filter) => Some(*self.bind_clause(filter)?),
+            None => None,
+        };
+        self.change_scope(|scope| scope.is_before_groups = false);
+        self.bind_arguments(query, sources)?;
+        Ok((values, filter))
+    }
+
+    /// An UPDATE with what each changed row sets off.
+    pub(crate) fn finish_update(&mut self, parts: UpdateParts<'_, 'a>) -> Result<BoundUpdate, SchemaError> {
+        let UpdateParts { target, names, assignments, mut changed, view, from, filter, conflict, returning } = parts;
+        self.add_generated(target, &mut changed)?;
+        let change = KeyChange::Update(&changed);
+        let triggers = target.triggers_for(ChangeEvent::Update(names));
+        let mut effects = self.begin_effects(target, triggers, change, conflict)?;
+        self.require_replaced_nulls(target, conflict, |column| changed.has(column))?;
+        let replaced = if self.replaces_on_update(target, &changed, conflict)? {
+            self.replaced_effects(target)?
+        } else {
+            RowEffects::default()
+        };
+        self.request_actions(target, &mut effects.keys.to_table, change)?;
+        let returning = self.bind_returning(target, RowReference::New, returning)?;
+        let rows = match from {
+            Some(rows) => rows,
+            None => JoinedRows { sources: Vec::new(), query: self.next_query(), is_aggregate: false },
+        };
+        Ok(BoundUpdate {
+            target: self.bind_target(target, view)?,
+            source: target.id,
+            index: target.index(),
+            assignments,
+            from: rows.sources,
+            query: rows.query,
+            is_aggregate: rows.is_aggregate,
+            filter,
+            conflict,
+            effects: self.end_effects(target, effects)?,
+            replaced,
+            returning,
+        })
+    }
+
+    /// Whether a changed row can meet a constraint of `REPLACE`: of its rowid, or of an index that the change touches.
+    fn replaces_on_update(
+        &mut self,
+        target: &Target<'a>,
+        changed: &ChangedColumns,
+        conflict: Option<ConflictAction>,
+    ) -> Result<bool, SchemaError> {
+        let Some(table) = target.table() else {
+            return Ok(false);
+        };
+        let replaces = |own: Option<ConflictAction>| conflict.or(own) == Some(ConflictAction::Replace);
+        if let RowKey::Rowid { alias } = &table.key {
+            if changed.rowid && replaces(alias.as_ref().and_then(|alias| alias.conflict)) {
+                return Ok(true);
+            }
+        }
+        let touches_all = changed.moves_row() || self.rewrites_for_keys(target, changed);
+        let bound = self.bound_table(target.database, table)?;
+        let is_touched = bound.indexes.iter().any(|bound| {
+            let index = &bound.index;
+            if !index.uniqueness.as_ref().is_some_and(|unique| replaces(unique.conflict)) {
+                return false;
+            }
+            if matches!(&table.key, RowKey::PrimaryKey(key) if key.name == index.name) {
+                return changed.key;
+            }
+            touches_all
+                || bound.filter.as_ref().is_some_and(|filter| changed.touch(filter))
+                || bound.expressions.iter().flatten().any(|expression| changed.touch(expression))
+                || index.key.iter().any(|term| term.value.column().is_some_and(|column| changed.has(column)))
+        });
+        Ok(is_touched)
+    }
+}
+
+/// The names of the columns of assignments, in their order.
+pub(crate) fn written_names(assignments: &[Assignment]) -> Vec<&Text> {
+    assignments.iter().flat_map(|assignment| &assignment.columns).map(|name| name.text()).collect()
+}
+
+/// Assignments with each row value taken apart, as the parser of SQLite does.
+pub(crate) fn split_assignments(assignments: &[Assignment]) -> Vec<WrittenAssignment<'_>> {
+    let mut split = Vec::with_capacity(assignments.len());
+    for assignment in assignments {
+        let columns = &assignment.columns[..];
+        match &assignment.value.kind {
+            ExpressionKind::Row(values) if columns.len() > 1 => {
+                let pairs = columns.chunks(1).zip(values);
+                split.extend(pairs.map(|(columns, value)| WrittenAssignment { columns, value }));
+            }
+            _ => split.push(WrittenAssignment { columns, value: &assignment.value }),
+        }
+    }
+    split
+}
+
+/// Whether the target of an UPDATE stands behind FROM once more, both under one alias or both without one.
+/// `sameSrcAlias` in `select.c`.
+fn repeats_target(target: &ExpandedSource<'_>, sources: &[ExpandedSource<'_>]) -> bool {
+    sources.iter().any(|source| match &source.kind {
+        ExpandedSourceKind::Query { select, origin: QueryOrigin::Joined, .. } => repeats_in(target, select),
+        _ => {
+            let is_same = source.visible.table.is_some() && source.visible.table == target.visible.table;
+            is_same && source.visible.has_alias == target.visible.has_alias && same_name(source, target)
+        }
+    })
+}
+
+fn repeats_in(target: &ExpandedSource<'_>, select: &ExpandedSelect<'_>) -> bool {
+    select.cores.iter().any(|core| match &core.kind {
+        ExpandedCoreKind::Query(query) => repeats_target(target, &query.sources),
+        ExpandedCoreKind::Rows(_) => false,
+    })
+}
+
+fn same_name(left: &ExpandedSource<'_>, right: &ExpandedSource<'_>) -> bool {
+    match (&left.visible.name, &right.visible.name) {
+        (Some(left), Some(right)) => left.eq_ignore_case(right),
+        _ => false,
     }
 }

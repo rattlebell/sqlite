@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_syntax::{
-    Compound, Expression, ExpressionKind, InSet, Limit, OrderingTerm, ParseErrorKind, Quantifier, Query, RowLimit, Select,
-    SelectCore, Text,
+    CommonTable, Compound, Expression, ExpressionKind, InSet, Limit, OrderingTerm, ParseErrorKind, Quantifier, Query,
+    RowLimit, Select, SelectCore, Text,
 };
 use rattlebell__sqlite_vm::DatabaseId;
 
@@ -35,7 +35,8 @@ use crate::environment::{Action, ModuleTable};
 use crate::error::query::QueryFault;
 use crate::error::{SchemaError, SchemaErrorKind};
 use crate::walk::{
-    core_at, height_of, height_of_limit, walk_joined_expressions, walk_select, Node, Step, Visitor,
+    core_at, height_of, height_of_limit, walk_change, walk_joined_expressions, walk_select, ChangeStatement, Node, Step,
+    Visitor,
 };
 
 /// What the queries around the place that is bound right now bring beside the names in their `Scope`, and what the
@@ -79,6 +80,9 @@ pub(crate) struct QueryStack<'a> {
     /// What causes the accesses of the innermost query around whose rows are surely computed apart from those of the
     /// queries around it: a view, a common table, a trigger, or nothing.
     pub(crate) outer_cause: Option<&'a Text>,
+    /// Whether the query that comes next stands behind FROM and has no name. Nothing is the cause of its SELECT then, not
+    /// even the trigger or the view it is written in.
+    pub(crate) is_unnamed: bool,
     /// Whether only the columns of a view are looked for, so that nobody needs the queries of the views it reads.
     pub(crate) is_describing: bool,
     /// Whether the expansion goes into the queries in expressions too, as that of SQLite does.
@@ -252,6 +256,16 @@ impl<'a> Binder<'a> {
         bind: impl FnOnce(&mut Binder<'a>) -> Nested<T>,
     ) -> Nested<T> {
         check_written(select, self.text.bytes)?;
+        self.with_expansion(|binder| binder.expand_select(select).map(|_| ()), bind)
+    }
+
+    /// The same for what SQLite makes a query of. `expand` goes through it for its first fault, those of the queries in
+    /// its expressions too.
+    pub(crate) fn with_expansion<T>(
+        &mut self,
+        expand: impl FnOnce(&mut Binder<'a>) -> Nested<()>,
+        bind: impl FnOnce(&mut Binder<'a>) -> Nested<T>,
+    ) -> Nested<T> {
         let was_in_query = std::mem::replace(&mut self.queries.is_in_query, true);
         if !was_in_query {
             self.queries.outer_cause = self.text.cause;
@@ -265,7 +279,7 @@ impl<'a> Binder<'a> {
                 return fault;
             }
             self.queries.is_settled = true;
-            self.fault_of_expansion(select).unwrap_or(fault)
+            self.fault_of_expansion(expand).unwrap_or(fault)
         });
         self.queries.is_in_query = was_in_query;
         if !was_in_query {
@@ -275,10 +289,13 @@ impl<'a> Binder<'a> {
         bound
     }
 
-    fn fault_of_expansion(&mut self, select: &'a Select) -> Option<Box<SchemaError>> {
+    fn fault_of_expansion(
+        &mut self,
+        expand: impl FnOnce(&mut Binder<'a>) -> Nested<()>,
+    ) -> Option<Box<SchemaError>> {
         let asked = std::mem::replace(&mut self.asks_authorizer, false);
         let expanded_all = std::mem::replace(&mut self.queries.expands_all, true);
-        let fault = self.expand_select(select).err();
+        let fault = expand(self).err();
         self.queries.expands_all = expanded_all;
         self.asks_authorizer = asked;
         fault.filter(|fault| fault.kind != SchemaErrorKind::TooLarge)
@@ -401,7 +418,13 @@ impl<'a> Binder<'a> {
     }
 
     fn ask_for_whole_select(&mut self, expanded: &ExpandedSelect<'a>, is_statement: bool) -> Nested<Permission> {
-        let permission = match self.authorize(Action::Select, None) {
+        let cause = self.text.cause;
+        if std::mem::take(&mut self.queries.is_unnamed) {
+            self.text.cause = None;
+        }
+        let answer = self.authorize(Action::Select, None);
+        self.text.cause = cause;
+        let permission = match answer {
             Err(fault) if is_statement => return Err(Box::new(fault)),
             answer => self.unless_denied(answer),
         };
@@ -639,7 +662,7 @@ impl<'a> Binder<'a> {
     }
 
     /// Brings the sources of a query and its windows in reach, and gives the windows of the query around it.
-    fn open_query(
+    pub(crate) fn open_query(
         &mut self,
         id: QueryId,
         query: &ExpandedQuery<'a>,
@@ -657,7 +680,7 @@ impl<'a> Binder<'a> {
     }
 
     /// Takes the innermost scope out of reach.
-    fn close_scope(&mut self) -> Box<Scope> {
+    pub(crate) fn close_scope(&mut self) -> Box<Scope> {
         Box::new(self.scopes.pop().unwrap_or_else(|| Scope::new(Place::Statement)))
     }
 
@@ -781,7 +804,11 @@ impl<'a> Binder<'a> {
     }
 
     /// The arguments of the sources that are functions.
-    fn bind_arguments(&mut self, query: &ExpandedQuery<'a>, sources: &mut [BoundSource]) -> Nested<()> {
+    pub(crate) fn bind_arguments(
+        &mut self,
+        query: &ExpandedQuery<'a>,
+        sources: &mut [BoundSource],
+    ) -> Nested<()> {
         for (source, bound) in query.sources.iter().zip(sources) {
             for argument in source.arguments.unwrap_or_default() {
                 let argument = self.bind_clause(argument)?;
@@ -823,7 +850,7 @@ impl<'a> Binder<'a> {
     }
 
     /// Changes what the innermost scope allows.
-    fn change_scope(&mut self, change: impl FnOnce(&mut Scope)) {
+    pub(crate) fn change_scope(&mut self, change: impl FnOnce(&mut Scope)) {
         if let Some(scope) = self.scopes.last_mut() {
             change(scope);
         }
@@ -934,9 +961,7 @@ impl<'a> Visitor<'a> for WrittenFaults<'_> {
         let Node::Select(select) = node else {
             return Ok(Step::Into);
         };
-        if let Some(name) = duplicate_common_table(&select.with) {
-            self.note(name.span().start, QueryFault::DuplicateCommonTable { table: name.text().clone() });
-        }
+        self.look_at_common_tables(&select.with);
         for place in 0..=select.compounds.len() {
             let SelectCore::Query(query) = core_at(select, place) else {
                 continue;
@@ -952,6 +977,16 @@ impl<'a> Visitor<'a> for WrittenFaults<'_> {
 }
 
 impl WrittenFaults<'_> {
+    fn look_at_common_tables(&mut self, with: &[CommonTable]) {
+        if let Some(name) = duplicate_common_table(with) {
+            self.note(name.span().start, QueryFault::DuplicateCommonTable { table: name.text().clone() });
+        }
+    }
+
+    fn raise(self) -> Result<(), SchemaError> {
+        self.first.map_or(Ok(()), |(_, fault)| Err(fault.into()))
+    }
+
     fn note(&mut self, place: usize, fault: QueryFault) {
         if self.first.as_ref().is_none_or(|(first, _)| place < *first) {
             self.first = Some((place, fault));
@@ -964,7 +999,15 @@ impl WrittenFaults<'_> {
 fn check_written(select: &Select, source: &[u8]) -> Result<(), SchemaError> {
     let mut faults = WrittenFaults { source, first: None };
     walk_select(select, &mut faults)?;
-    faults.first.map_or(Ok(()), |(_, fault)| Err(fault.into()))
+    faults.raise()
+}
+
+/// The same for a statement that changes rows.
+pub(crate) fn check_written_change(statement: ChangeStatement<'_>, source: &[u8]) -> Result<(), SchemaError> {
+    let mut faults = WrittenFaults { source, first: None };
+    faults.look_at_common_tables(statement.common_tables());
+    walk_change(statement, &mut faults)?;
+    faults.raise()
 }
 
 /// `LIMIT 0`, for a query whose rows the authorizer keeps back.

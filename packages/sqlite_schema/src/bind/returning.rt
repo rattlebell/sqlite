@@ -1,1 +1,140 @@
 #![dialect(Rust)]
+
+//! RETURNING. For SQLite it is a trigger of its own, `codeReturningTrigger` in `trigger.c`.
+
+use rattlebell__sqlite_syntax::{Expression, ExpressionKind, ResultColumn, ResultColumnKind};
+
+use crate::bind::query::{InnerExpansion, Nested};
+use crate::bind::result_name::statement_names;
+use crate::bind::star::ExpandedColumn;
+use crate::bind::target::Target;
+use crate::binder::{Binder, Place, Scope, TableIdentity};
+use crate::bound::change::BoundReturning;
+use crate::bound::expression::{BoundExpression, RowReference};
+use crate::bound::query::BoundResultColumn;
+use crate::error::row_change::RowChangeFault;
+use crate::error::SchemaError;
+use crate::walk::walk_results;
+
+/// The columns of the clause with their names and types.
+struct ReturnedColumns<'a> {
+    written: Vec<ExpandedColumn<'a>>,
+    columns: Vec<BoundResultColumn>,
+}
+
+impl<'a> Binder<'a> {
+    /// Refuses RETURNING behind an UPDATE or a DELETE of a virtual table. `next` is the expression that SQLite comes to
+    /// next: where that is a name alone which means nothing, its fault takes the place of this one.
+    pub(crate) fn check_returning(
+        &mut self,
+        target: &Target<'a>,
+        returning: &[ResultColumn],
+        is_update: bool,
+        next: Option<&'a Expression>,
+    ) -> Result<(), SchemaError> {
+        if returning.is_empty() || !target.is_virtual() {
+            return Ok(());
+        }
+        let name = next.filter(|next| matches!(next.kind, ExpressionKind::Column(_)));
+        self.bind_filter(target.scope(), name)?;
+        Err(RowChangeFault::ReturningFromVirtualTable { is_update }.into())
+    }
+
+    /// The columns of RETURNING over a row that changed, which `row` names.
+    pub(crate) fn bind_returning(
+        &mut self,
+        target: &Target<'a>,
+        row: RowReference,
+        returning: &'a [ResultColumn],
+    ) -> Result<Option<BoundReturning>, SchemaError> {
+        if returning.is_empty() {
+            return Ok(None);
+        }
+        // `sqlite3ExpandReturning` shows this in place of any fault that came before.
+        if returning.iter().any(|column| matches!(column.kind, ResultColumnKind::AllOf(_))) {
+            return Err(RowChangeFault::ReturnedTableStar.into());
+        }
+        let described = self.describe_returning(target, returning)?;
+        let results = self.bind_returned(target, row, &described.written)?;
+        Ok(Some(BoundReturning { columns: described.columns, results }))
+    }
+
+    /// SQLite takes the names of the columns from `SELECT … FROM table`, in which every one of them has to mean something
+    /// too. It writes no program for that query. The authorizer hears of the same columns again for the row itself.
+    fn describe_returning(
+        &mut self,
+        target: &Target<'a>,
+        returning: &'a [ResultColumn],
+    ) -> Result<ReturnedColumns<'a>, SchemaError> {
+        let asked = std::mem::replace(&mut self.asks_authorizer, false);
+        let late_fault = self.take_late_fault();
+        let described = self.with_expansion(
+            |binder| {
+                binder.expand_stars(returning, std::slice::from_ref(&*target.as_source()))?;
+                walk_results(returning, &mut InnerExpansion(binder))
+            },
+            |binder| binder.describe_columns(target, returning),
+        );
+        self.restore_late_fault(late_fault);
+        self.asks_authorizer = asked;
+        described.map_err(|fault| *fault)
+    }
+
+    fn describe_columns(
+        &mut self,
+        target: &Target<'a>,
+        returning: &'a [ResultColumn],
+    ) -> Nested<ReturnedColumns<'a>> {
+        let written = self.expand_stars(returning, std::slice::from_ref(&*target.as_source()))?;
+        let mut scope = Scope::new(Place::Statement);
+        // An alias of the table is out of reach here.
+        scope.sources.push(target.row(target.visible.row, target.name.clone()));
+        scope.query = Some(self.next_query());
+        scope.allows_aggregates = true;
+        scope.allows_windows = true;
+        let (mut results, mut descriptions) = (Vec::new(), Vec::new());
+        self.over_rows(scope, |binder| {
+            for column in &written {
+                let expression = binder.bind_result(column)?;
+                binder.name_result(column, expression, &mut results, &mut descriptions);
+            }
+            Ok(())
+        })?;
+        let names = statement_names(&descriptions, &self.environment.settings);
+        let columns = names.into_iter().zip(descriptions).zip(results);
+        let columns = columns.map(|((name, description), result)| BoundResultColumn {
+            name,
+            declared_type: description.declared_type,
+            affinity: result.expression.affinity,
+            collation: result.expression.collation,
+        });
+        Ok(ReturnedColumns { columns: columns.collect(), written })
+    }
+
+    /// The values, where a name without a table before it means a column of the row too.
+    fn bind_returned(
+        &mut self,
+        target: &Target<'a>,
+        row: RowReference,
+        written: &[ExpandedColumn<'a>],
+    ) -> Result<Vec<BoundExpression>, SchemaError> {
+        let row = target.row(row, target.name.clone());
+        let mut scope = Scope::new(Place::Statement);
+        scope.takes_bare_rows = true;
+        scope.rows.push(row.clone());
+        let identity = TableIdentity { database: target.database, name: target.name.clone() };
+        self.row_work.returned_table = Some(identity);
+        let results = self.over_rows(scope, |binder| {
+            let mut results = Vec::with_capacity(written.len());
+            for column in written {
+                results.push(match column {
+                    ExpandedColumn::Written { expression, .. } => *binder.bind_clause(expression)?,
+                    ExpandedColumn::Star(star) => binder.bind_column_at(&row, star.column.unwrap_or_default())?,
+                });
+            }
+            Ok(results)
+        });
+        self.row_work.returned_table = None;
+        results
+    }
+}
