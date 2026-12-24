@@ -33,7 +33,8 @@ export const openPlannerSession = async (bench) =>
 };
 
 // Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each.
-export const startDatabase = async (session, { encoding = 'UTF-8', setup = [] } = {}) =>
+// settings are lines of the shell for the connection of sqlite3 that is compared.
+export const startDatabase = async (session, { encoding = 'UTF-8', setup = [], settings = [] } = {}) =>
 {
   const { bench, sqlite, planner } = session;
   const pragmas = [`PRAGMA encoding = '${encoding}';`, 'PRAGMA synchronous = OFF;'];
@@ -41,6 +42,13 @@ export const startDatabase = async (session, { encoding = 'UTF-8', setup = [] } 
   const written = ['BEGIN;', 'CREATE TABLE made(a);', 'DROP TABLE made;', ...setup.map((sql) => `${sql};`), 'COMMIT;'];
   const commands = [`.open --new ${SQLITE_DATABASE}`, ...pragmas, ...written, `.open ${SQLITE_DATABASE}`];
   await expectAnswer(sqlite, commands.join('\n'), '');
+
+  if (settings.length > 0)
+  {
+    // The shell shows some settings again.
+    await expectAnswer(sqlite, [`.output ${OUTPUT_FILE}`, ...settings, '.output'].join('\n'), '');
+  }
+
   await bench.copyDatabase(PACKAGE_DATABASE);
   await expectAnswer(planner, `open ${PACKAGE_DATABASE}`, 'ok');
 };
@@ -216,7 +224,8 @@ const findCounterDifference = async ({ sqlite, planner }) =>
 
 // Runs one statement on both sides: { isTaken, rows, difference }, where rows are those of sqlite3, each a text with a
 // word for each value, and difference is a text with the first thing that is not the same, or null. The plan is asked
-// for before the statement changes anything, unless isPlanLeftOut.
+// for before the statement changes anything, unless isPlanLeftOut, since EXPLAIN QUERY PLAN sets changes() back to 0 in
+// sqlite3.
 export const compareStatement = async (session, statement, { isPlanLeftOut = false } = {}) =>
 {
   const joined = joinLinesBehindSemicolon(statement);
@@ -251,16 +260,15 @@ export const findDamage = async ({ sqlite }) =>
     : [`the integrity check over the file of sqlite3: ${answer}\nand over that of the package: ${packageAnswer}`];
 };
 
-// The differences of statements that run one behind the other in an open session, as texts in their order. A statement
-// is a string, or { sql, otherPlan } where the package does not choose the plan of sqlite3 yet, with what it lacks.
-export const findDifferences = async (session, statements) =>
+// The differences of statements that run one behind the other in an open session, as texts in their order. options are
+// those of compareStatement.
+export const findDifferences = async (session, statements, options = {}) =>
 {
   const differences = [];
 
   for (const statement of statements)
   {
-    const { sql, otherPlan } = typeof statement === 'string' ? { sql: statement } : statement;
-    const { difference } = await compareStatement(session, sql, { isPlanLeftOut: otherPlan !== undefined });
+    const { difference } = await compareStatement(session, statement, options);
     differences.push(...(difference === null ? [] : [difference]));
   }
 
@@ -268,12 +276,12 @@ export const findDifferences = async (session, statements) =>
 };
 
 // Holds the package to sqlite3 for statements that run one behind the other over one database. options holds the
-// encoding of the database, and setup, the statements by which sqlite3 fills it.
+// encoding of the database, setup, the statements by which sqlite3 fills it, and what compareStatement takes.
 export const compareStatements = async (bench, statements, options = {}) =>
 {
   const session = await openPlannerSession(bench);
   await startDatabase(session, options);
-  const differences = await findDifferences(session, statements);
+  const differences = await findDifferences(session, statements, options);
 
   expectNoDifferences([...differences, ...(await findDamage(session))]);
 };

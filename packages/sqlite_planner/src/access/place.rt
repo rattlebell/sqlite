@@ -1,0 +1,196 @@
+#![dialect(Rust)]
+
+//! From the way that is taken to the loop over it: what its key is equal to, and which terms are left to check. The
+//! decisions of `sqlite3WhereCodeOneLoopStart` in `wherecode.c`.
+
+mod key;
+
+use rattlebell__sqlite_schema::{BoundExpression, BoundSelect, BoundTable, Numbering};
+
+use crate::access::candidates::coverage::{is_covered, Coverage};
+use crate::access::candidates::partial::fixed_columns;
+use crate::access::candidates::tree::{SearchedTree, TreeChoice};
+use crate::access::entry::{computed_entry, read_entry};
+use crate::access::place::key::{PlacedKey, PlacedValues};
+use crate::access::solver::Solution;
+use crate::access::terms::Terms;
+use crate::access::{LoopPurpose, StoredSource};
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::computed_row::{ComputedRow, ExpressionPlace};
+use crate::expression::definition::{filter_parts, is_defined_as};
+use crate::plan::loops::{AccessPath, EntryCoverage, IndexPath, KeyValue, LevelPlan, LoopOrder, LoopPlan};
+
+/// The way that is taken to the rows of a source.
+pub(crate) struct ChosenLoop<'q> {
+    pub(crate) source: &'q StoredSource<'q>,
+    pub(crate) tree: &'q SearchedTree<'q>,
+    pub(crate) solution: &'q Solution,
+    pub(crate) purpose: &'q LoopPurpose<'q>,
+}
+
+/// Which terms nobody has to check any more. `TERM_CODED` in `whereInt.h`.
+pub(crate) struct SettledTerms<'q> {
+    terms: &'q Terms<'q>,
+    is_settled: Vec<bool>,
+    /// How many of the terms that follow from each one are left.
+    children: Vec<usize>,
+}
+
+/// The loops for the way that is taken, over all that the statement asks for.
+pub(crate) fn place_loops(
+    chosen: &ChosenLoop<'_>,
+    terms: &Terms<'_>,
+    numbering: &mut Numbering,
+) -> Result<LoopPlan<BoundSelect>, PlanError> {
+    let mut settled = SettledTerms::of(terms);
+    let constant_checks = terms.all.iter().filter(|term| term.is_constant()).map(|term| term.expression.clone());
+    let constant_checks = constant_checks.collect();
+    let key = chosen.place_key(&mut settled)?;
+    let solution = chosen.solution;
+    let StoredSource { id, name, table, .. } = *chosen.source;
+    let (path, checks) = match (chosen.tree.choice, key) {
+        (TreeChoice::Rowids, PlacedKey { mut values, lower, upper }) => {
+            let path = match values.pop() {
+                Some(rowid) => AccessPath::Rowids(rowid),
+                None => AccessPath::RowidRange { lower, upper },
+            };
+            (path, settled.left(|_| true).cloned().collect())
+        }
+        (TreeChoice::Index(index), key) => {
+            let (path, checks) = chosen.place_index(index, key, settled, numbering)?;
+            (AccessPath::Index(Box::new(path)), checks)
+        }
+    };
+    let is_backward = solution.is_backward;
+    let level = LevelPlan { source: id, name: name.clone(), table: table.clone(), path, is_backward, checks };
+    let order = LoopOrder { term_count: solution.ordered_terms, begins_anew: solution.begins_anew };
+    Ok(LoopPlan { constant_checks, levels: vec![level], order })
+}
+
+impl ChosenLoop<'_> {
+    /// The way over an index, with what is left to check once the loop stands on a row.
+    fn place_index(
+        &self,
+        index: usize,
+        PlacedKey { values: equalities, lower, upper }: PlacedKey,
+        mut settled: SettledTerms<'_>,
+        numbering: &mut Numbering,
+    ) -> Result<(IndexPath<BoundSelect>, Vec<BoundExpression>), PlanError> {
+        let ChosenLoop { source, tree, solution, .. } = *self;
+        let table: &BoundTable = source.table;
+        let way = &solution.way;
+        if let Some(filter) = tree.filter {
+            settled.settle_filter(filter, self);
+        }
+        let changes_in_place = self.changes_in_place();
+        let is_change = matches!(self.purpose, LoopPurpose::Change { .. });
+        let coverage = match way.coverage {
+            Coverage::Entries if changes_in_place && table.table.has_rowid() => EntryCoverage::Rows,
+            Coverage::Entries => EntryCoverage::Entries,
+            Coverage::Expressions => EntryCoverage::Open,
+            Coverage::Rows | Coverage::Condition => EntryCoverage::Rows,
+        };
+        // An index that is changed at the same time gives its columns alone, as SQLite has it.
+        let bound = table.indexes.get(index).ok_or(PlanErrorKind::Inconsistent)?;
+        let entry = if changes_in_place { None } else { computed_entry(bound, numbering)? };
+        let fixed_columns = tree.filter.filter(|_| !changes_in_place).map(|filter| fixed_columns(table, filter));
+        let has_entry_checks = coverage != EntryCoverage::Entries;
+        let is_of_entry = |term: &BoundExpression| has_entry_checks && is_covered(term, tree, source);
+        let read = |term: &BoundExpression| self.read_check(term, entry.as_ref());
+        let entry_checks = settled.left(is_of_entry).map(read).collect::<Result<_, _>>()?;
+        let checks = settled.left(|term| !is_of_entry(term)).map(read).collect::<Result<_, _>>()?;
+        let is_one_entry = way.is_one_row
+            || is_one_entry(&equalities, tree) && !solution.has_nulls_apart;
+        let has_range = lower.is_some() || upper.is_some();
+        let path = IndexPath {
+            index,
+            has_nulls_apart: solution.has_nulls_apart && !has_range,
+            is_one_row: way.is_one_row,
+            is_one_entry,
+            coverage,
+            reads_row: is_change || coverage != EntryCoverage::Entries,
+            entry_checks,
+            fixed_columns: fixed_columns.unwrap_or_default(),
+            entry,
+            equalities,
+            lower,
+            upper,
+        };
+        Ok((path, checks))
+    }
+
+    /// Whether a statement changes each row where the loop finds it. `eOnePass` in `whereInt.h`.
+    fn changes_in_place(&self) -> bool {
+        match self.purpose {
+            LoopPurpose::Change { allows_many } => *allows_many || self.solution.way.is_one_row,
+            LoopPurpose::Query { .. } | LoopPurpose::Count => false,
+        }
+    }
+
+    fn read_check(
+        &self,
+        term: &BoundExpression,
+        entry: Option<&ComputedRow<BoundSelect>>,
+    ) -> Result<BoundExpression, PlanError> {
+        match entry {
+            Some(entry) => read_entry(term, ExpressionPlace::CONDITION, (self.source.id, entry)),
+            None => Ok(term.clone()),
+        }
+    }
+}
+
+/// Whether one entry at most has the values of a key. `whereLoopIsOneRow`.
+fn is_one_entry(equalities: &PlacedValues, tree: &SearchedTree<'_>) -> bool {
+    let holds_list = equalities.iter().any(|value| matches!(value, KeyValue::Each { .. }));
+    let can_be_null = equalities.iter().any(|value| matches!(value, KeyValue::Null | KeyValue::Is { .. }));
+    holds_list && tree.is_unique && equalities.len() == tree.key_count && !can_be_null
+}
+
+impl<'q> SettledTerms<'q> {
+    /// Those that are checked before the first loop are settled already.
+    fn of(terms: &'q Terms<'q>) -> SettledTerms<'q> {
+        SettledTerms {
+            terms,
+            is_settled: terms.all.iter().map(|term| term.is_constant()).collect(),
+            children: terms.all.iter().map(|term| term.child_count).collect(),
+        }
+    }
+
+    /// Settles a term that the way sees to, and with the last one that follows from a term that one too.
+    /// `disableTerm`.
+    pub(crate) fn settle(&mut self, place: usize) {
+        let mut next = Some(place);
+        while let Some(place) = next.take() {
+            match self.is_settled.get_mut(place) {
+                Some(is_settled) if !*is_settled => *is_settled = true,
+                _ => return,
+            }
+            let parent = self.terms.all.get(place).and_then(|term| term.parent);
+            next = parent.filter(|parent| {
+                self.children.get_mut(*parent).is_some_and(|children| {
+                    *children = children.saturating_sub(1);
+                    *children == 0
+                })
+            });
+        }
+    }
+
+    /// Settles what each row of a partial index fulfills. `whereApplyPartialIndexConstraints`.
+    fn settle_filter(&mut self, filter: &BoundExpression, chosen: &ChosenLoop<'_>) {
+        let parts = filter_parts(filter);
+        for (term, is_settled) in self.terms.all.iter().zip(&mut self.is_settled) {
+            *is_settled |= parts.iter().any(|part| is_defined_as(&term.expression, part, chosen.source.id));
+        }
+    }
+
+    /// The terms for which `is_wanted` holds that are left to check, in the order they are checked: those with a query
+    /// that reads a row around it come last.
+    fn left(&self, is_wanted: impl Fn(&BoundExpression) -> bool + Copy) -> impl Iterator<Item = &BoundExpression> {
+        [false, true].into_iter().flat_map(move |is_late| {
+            let terms = self.terms.all.iter().zip(&self.is_settled);
+            let left = terms.filter(|(term, is_settled)| term.is_checked && !**is_settled);
+            left.filter(move |(term, _)| term.has_correlated_query == is_late && is_wanted(&term.expression))
+                .map(|(term, _)| &term.expression)
+        })
+    }
+}

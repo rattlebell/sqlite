@@ -1,0 +1,164 @@
+#![dialect(Rust)]
+
+use rattlebell__sqlite_functions::{Implementation, InlineFunction};
+use rattlebell__sqlite_schema::{
+    BoundCall, BoundColumn, BoundExpression, BoundExpressionKind, BoundSelect, ColumnIndex, Likeness, RowField,
+    RowReference, SourceId,
+};
+use rattlebell__sqlite_vm::{BinaryOperator, UnaryOperator};
+
+use crate::error::PlanError;
+use crate::expression::definition::is_mark;
+use crate::expression::mapping::{map_parts, Mapped};
+
+/// A row that holds values of expressions, so that nobody computes them again: the entry of an index, the row of a
+/// group, or the row that a window gives.
+#[derive(Debug, Clone)]
+pub(crate) struct ComputedRow<Q> {
+    /// The number by which a column names the row.
+    pub(crate) source: SourceId,
+    /// For each column of the row the expression whose value it is, if it is one.
+    pub(crate) columns: Vec<Option<BoundExpression<Q>>>,
+}
+
+/// An expression where it stands in a statement.
+#[derive(Clone, Copy)]
+pub(crate) struct PlacedExpression<'e> {
+    pub(crate) expression: &'e BoundExpression,
+    pub(crate) place: ExpressionPlace,
+}
+
+/// What is asked of an expression at its place.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExpressionPlace {
+    /// Whether it decides where to go on, and nobody needs its value.
+    pub(crate) is_condition: bool,
+    /// Whether a function around it asks for the subtype of its value. `EP_SubtArg` in `sqliteInt.h`.
+    pub(crate) needs_subtype: bool,
+    /// Whether a COLLATE or a `likely` around the value is passed over, so that nobody looks for the value with it.
+    /// `sqlite3ExprCodeTemp` does so, and `sqlite3ExprCodeTarget` does not.
+    pub(crate) passes_marks: bool,
+}
+
+impl ExpressionPlace {
+    /// Where a value goes out, such as that of a result.
+    pub(crate) const VALUE: ExpressionPlace =
+        ExpressionPlace { is_condition: false, needs_subtype: false, passes_marks: false };
+    /// Where an operator takes a value, such as one side of a comparison.
+    pub(crate) const OPERAND: ExpressionPlace = ExpressionPlace { passes_marks: true, ..ExpressionPlace::VALUE };
+    /// Where a condition stands, such as a term of WHERE.
+    pub(crate) const CONDITION: ExpressionPlace = ExpressionPlace { is_condition: true, ..ExpressionPlace::OPERAND };
+}
+
+/// The same expression with a column of `rows` in place of each part whose value stands there, from the outermost one
+/// on, where `may_stand` allows it. It does not look into the queries of an expression yet, none of which has a plan.
+pub(crate) fn replace_computed(
+    expression: &BoundExpression,
+    place: ExpressionPlace,
+    rows: &[&ComputedRow<BoundSelect>],
+    may_stand: impl Fn(PlacedExpression<'_>) -> bool,
+) -> Result<BoundExpression, PlanError> {
+    let map = |expression: &BoundExpression, place: ExpressionPlace| {
+        if place.passes_marks && is_mark(expression) {
+            return Mapped::Kept(vec![place; expression.operands().len()]);
+        }
+        let found = rows.iter().find_map(|row| Some((row.source, row.column_of(expression)?)));
+        match found.filter(|_| may_stand(PlacedExpression { expression, place })) {
+            Some((source, column)) => {
+                let row = RowReference::Source(source);
+                let column = BoundColumn { row, field: RowField::Column(column) };
+                Mapped::Replaced(BoundExpression {
+                    kind: BoundExpressionKind::Column(column),
+                    affinity: expression.affinity,
+                    collation: expression.collation.clone(),
+                    token: None,
+                })
+            }
+            None => Mapped::Kept(places_of_operands(expression, place)),
+        }
+    };
+    map_parts((expression, place), map, |subquery| Ok(subquery.clone()))
+}
+
+impl ComputedRow<BoundSelect> {
+    fn column_of(&self, expression: &BoundExpression) -> Option<ColumnIndex> {
+        let is_same = |column: &Option<BoundExpression>| {
+            column.as_ref().is_some_and(|column| expression.likeness(column) == Likeness::Same)
+        };
+        self.columns.iter().position(is_same).map(ColumnIndex::new)
+    }
+}
+
+/// Where the operands of an expression stand, in their order.
+fn places_of_operands(expression: &BoundExpression, place: ExpressionPlace) -> Vec<ExpressionPlace> {
+    let mut places = vec![ExpressionPlace::VALUE; expression.operands().len()];
+    match &expression.kind {
+        BoundExpressionKind::Row(_) if place.passes_marks => places.fill(ExpressionPlace::OPERAND),
+        BoundExpressionKind::Binary { operator: BinaryOperator::And | BinaryOperator::Or, .. }
+        | BoundExpressionKind::Unary {
+            operator:
+                UnaryOperator::Not
+                | UnaryOperator::IsTrue
+                | UnaryOperator::IsNotTrue
+                | UnaryOperator::IsFalse
+                | UnaryOperator::IsNotFalse,
+            ..
+        } if place.is_condition => places.fill(ExpressionPlace::CONDITION),
+        // Of a value the left side is computed as it stands. `exprCodeTargetAndOr` in `expr.c`.
+        BoundExpressionKind::Binary { operator: BinaryOperator::And | BinaryOperator::Or, .. } => {
+            if let Some(right) = places.last_mut() {
+                *right = ExpressionPlace::OPERAND;
+            }
+        }
+        BoundExpressionKind::Binary { .. }
+        | BoundExpressionKind::Unary { .. }
+        | BoundExpressionKind::Negate(_)
+        | BoundExpressionKind::Comparison(_)
+        | BoundExpressionKind::NullTest { .. } => places.fill(ExpressionPlace::OPERAND),
+        BoundExpressionKind::Between(between) => {
+            places.fill(ExpressionPlace::OPERAND);
+            set_place_of_row(&between.operand, places.first_mut());
+        }
+        BoundExpressionKind::In(set) => {
+            places.fill(ExpressionPlace::OPERAND);
+            set_place_of_row(&set.operand, places.first_mut());
+        }
+        BoundExpressionKind::Call(call) => {
+            if call.function.properties().reads_subtype || place.needs_subtype {
+                places.fill(ExpressionPlace { needs_subtype: true, ..ExpressionPlace::VALUE });
+            }
+            if is_choice(call) {
+                if let Some(first) = places.first_mut() {
+                    *first = ExpressionPlace { needs_subtype: first.needs_subtype, ..ExpressionPlace::CONDITION };
+                }
+            }
+        }
+        BoundExpressionKind::Case(case) => {
+            let mut open = places.iter_mut();
+            let of_when = match case.operand {
+                None => ExpressionPlace::CONDITION,
+                Some(_) => {
+                    if let Some(operand) = open.next() {
+                        *operand = ExpressionPlace::OPERAND;
+                    }
+                    ExpressionPlace::OPERAND
+                }
+            };
+            open.step_by(2).take(case.branches.len()).for_each(|place| *place = of_when);
+        }
+        _ => {}
+    }
+    places
+}
+
+/// The values of a row that is compared more than once are computed as they stand. `exprCodeVector` in `expr.c`.
+fn set_place_of_row(operand: &BoundExpression, place: Option<&mut ExpressionPlace>) {
+    if let (BoundExpressionKind::Row(_), Some(place)) = (&operand.kind, place) {
+        *place = ExpressionPlace::VALUE;
+    }
+}
+
+/// Whether a call is `iif`, which is a CASE.
+fn is_choice(call: &BoundCall) -> bool {
+    matches!(call.function.implementation(), Implementation::Inline(InlineFunction::Iif))
+}

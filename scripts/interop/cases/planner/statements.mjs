@@ -4,7 +4,7 @@ import { expectNoDifferences } from '../../differences.mjs';
 import { encodings } from '../../layouts.mjs';
 import { compareStatement, findDamage, openPlannerSession, startDatabase } from '../../planner/sessions.mjs';
 import { buildChange, buildStatement } from '../../planner/statements.mjs';
-import { buildConstrainedTable, buildTable } from '../../planner/tables.mjs';
+import { buildConstrainedTable, buildIndexedTable, buildTable } from '../../planner/tables.mjs';
 import { decodeStatement } from '../../syntax/questions.mjs';
 import { createSeedCases } from '../../topics.mjs';
 
@@ -14,12 +14,24 @@ const STATEMENTS_PER_TABLE = 40;
 // Another seed than 0 tries statements that no run before had: PLANNER_SEED=7 scripts/check-against-sqlite.sh
 const firstSeed = Number(process.env.PLANNER_SEED ?? 0);
 
-const HIGHEST_ROWID_WORD = 'i:9223372036854775807';
+// Left out until the planner weighs an index that a statement builds for itself: SQLite takes none for a single table,
+// but the way over it changes which other ways stay in the list, and in which order. whereLoopAddBtree in where.c.
+const settings = ['PRAGMA automatic_index = OFF;'];
+
+const HIGHEST_ROWID = 9223372036854775807n;
+const MOST_ROWS_OF_INSERT = 5n;
+
+// Whether an INSERT can come to the highest rowid and go on behind it, where the next one is random. word is a value of
+// a row as compareStatement gives it.
+const isNearHighestRowid = (word) =>
+{
+  return /^i:\d+$/u.test(word) && HIGHEST_ROWID - BigInt(word.slice(2)) < MOST_ROWS_OF_INSERT;
+};
 
 // Every row of a table, with its rowid where it has one.
-const readTable = ({ source, keys }) =>
+const readTable = ({ name, keys }) =>
 {
-  return `SELECT ${keys.includes('rowid') ? 'rowid, ' : ''}* FROM ${source}`;
+  return `SELECT ${keys.includes('rowid') ? 'rowid, ' : ''}* FROM ${name}`;
 };
 
 // What a session does: the tables it is over, how it builds a statement, and whether that changes the table, whose rows
@@ -27,6 +39,7 @@ const readTable = ({ source, keys }) =>
 // is one of rows and not of refusals.
 const kinds = [
   { name: 'statements', buildTable: buildTable, build: buildStatement, isChange: false, fewestTaken: 0.5 },
+  { name: 'searches', buildTable: buildIndexedTable, build: buildStatement, isChange: false, fewestTaken: 0.5 },
   { name: 'changes', buildTable: buildConstrainedTable, build: buildChange, isChange: true, fewestTaken: 0.4 },
 ];
 
@@ -45,10 +58,10 @@ const compareOverTable = async (session, random, { kind, table, encoding }) =>
     differences.push(...(difference === null ? [] : [difference]));
     differences.push(...(read.difference === null ? [] : [`${decodeStatement(statement)}\n${read.difference}`]));
 
-    // Behind a difference the two tables are not the same any more, and behind the highest rowid the next is random.
+    // Behind a difference the two tables are not the same any more.
     const isApart = kind.isChange && differences.length > 0;
 
-    if (isApart || read.rows.some((row) => row.split(',').includes(HIGHEST_ROWID_WORD)))
+    if (isApart || read.rows.some((row) => row.split(',').some(isNearHighestRowid)))
     {
       break;
     }
@@ -67,7 +80,7 @@ const compareRandomStatements = async (bench, { kind, seed, random, encoding }) 
   {
     bench.restartSteps(`seed ${seed}`, `table ${i}`);
     const table = kind.buildTable(random, encoding);
-    await startDatabase(session, { encoding: encoding, setup: table.setup });
+    await startDatabase(session, { encoding: encoding, setup: table.setup, settings: settings });
     const compared = await compareOverTable(session, random, { kind: kind, table: table, encoding: encoding });
     takenCount += compared.takenCount;
     differences.push(...[...compared.differences, ...(await findDamage(session))].map((difference) =>

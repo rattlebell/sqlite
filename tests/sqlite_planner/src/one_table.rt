@@ -1,0 +1,167 @@
+//! The ways to the rows of one table: which one a statement takes, and which rows it gives in which order. The answers
+//! are those of sqlite3.
+
+use sqlite_test_support::pages::ENCODINGS;
+use sqlite_vm_tests::support::{integers, text};
+
+use super::support::PlannedConnection;
+
+const STATISTICS_TABLE: &str = "CREATE TABLE sqlite_stat1(tbl, idx, stat)";
+
+pub fn run() {
+    for encoding in ENCODINGS {
+        let mut connection = filled(PlannedConnection::in_memory(encoding));
+        check_rowids(&mut connection);
+        check_indexes(&mut connection);
+        check_orders(&mut connection);
+        check_named_indexes(&mut connection);
+        check_keys(&mut PlannedConnection::in_memory(encoding));
+        check_changes(&mut PlannedConnection::in_memory(encoding));
+        check_impossible_tests(&mut PlannedConnection::in_memory(encoding));
+        check_statistics(&mut PlannedConnection::in_memory(encoding));
+        check_reversed_rows(&mut PlannedConnection::in_memory(encoding));
+    }
+}
+
+fn filled(mut connection: PlannedConnection) -> PlannedConnection {
+    connection.create(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c, d)",
+        "CREATE INDEX tbc ON t(b, c)",
+        "CREATE INDEX td ON t(d DESC)",
+        "CREATE INDEX tx ON t(b + d)",
+        "CREATE UNIQUE INDEX tp ON t(c) WHERE d > 5",
+    ]);
+    connection.rows("INSERT INTO t VALUES (1, 3, 1, 9), (2, NULL, 2, 1), (3, 1, 3, 7), (4, 3, 4, 2), (5, 2, 5, 6)");
+    connection
+}
+
+/// Holds a query that gives one integer in each row to its rows and to its plan.
+fn check(connection: &mut PlannedConnection, query: &str, rows: &[i64], plan: &[&str]) {
+    assert_eq!(connection.rows(query), integers(rows.iter().copied()), "{}", query);
+    assert_eq!(connection.plan_of(query), plan, "{}", query);
+}
+
+fn check_rowids(connection: &mut PlannedConnection) {
+    let plan = ["SEARCH t USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)"];
+    check(connection, "SELECT a FROM t WHERE a > 1 AND a <= 4 ORDER BY a DESC", &[4, 3, 2], &plan);
+    let plan = ["SEARCH t USING INTEGER PRIMARY KEY (rowid=?)"];
+    check(connection, "SELECT a FROM t WHERE a IN (4, 1, 9, 1)", &[1, 4], &plan);
+}
+
+fn check_indexes(connection: &mut PlannedConnection) {
+    for (query, rows, plan) in [
+        ("SELECT a FROM t WHERE b = 3", &[1, 4][..], "SEARCH t USING COVERING INDEX tbc (b=?)"),
+        ("SELECT d FROM t WHERE b = 3 AND c > 1", &[2], "SEARCH t USING INDEX tbc (b=? AND c>?)"),
+        ("SELECT a FROM t WHERE b IS NULL", &[2], "SEARCH t USING COVERING INDEX tbc (b=?)"),
+        ("SELECT a FROM t WHERE (b, c) > (1, 3)", &[5, 1, 4], "SEARCH t USING COVERING INDEX tbc ((b,c)>(?,?))"),
+        ("SELECT a FROM t WHERE d <= 7 ORDER BY d", &[2, 4, 5, 3], "SEARCH t USING COVERING INDEX td (d<?)"),
+        ("SELECT a FROM t WHERE b + d = 12", &[1], "SEARCH t USING COVERING INDEX tx (<expr>=?)"),
+        ("SELECT c FROM t WHERE d > 5 AND c = 3", &[3], "SEARCH t USING COVERING INDEX tp (c=?)"),
+        // Without the condition of the partial index it lacks rows.
+        ("SELECT c FROM t WHERE c = 3", &[3], "SCAN t USING COVERING INDEX tbc"),
+    ] {
+        check(connection, query, rows, &[plan]);
+    }
+}
+
+fn check_orders(connection: &mut PlannedConnection) {
+    let plan = ["SEARCH t USING COVERING INDEX tbc (b=? AND c<?)"];
+    check(connection, "SELECT a FROM t WHERE b IN (3, 1) AND c < 5 ORDER BY b, c", &[3, 1, 4], &plan);
+    let plan = ["SCAN t USING COVERING INDEX tbc"];
+    check(connection, "SELECT a FROM t ORDER BY b DESC LIMIT 2", &[4, 1], &plan);
+    let plan = ["SCAN t USING INDEX tbc", "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"];
+    check(connection, "SELECT a FROM t ORDER BY b, d", &[2, 3, 5, 4, 1], &plan);
+}
+
+fn check_named_indexes(connection: &mut PlannedConnection) {
+    check(connection, "SELECT a FROM t INDEXED BY td WHERE b = 3", &[1, 4], &["SCAN t USING INDEX td"]);
+    check(connection, "SELECT a FROM t NOT INDEXED WHERE b = 3", &[1, 4], &["SCAN t"]);
+    assert_eq!(connection.failure("SELECT a FROM t INDEXED BY tp WHERE c = 3").1, "no query solution");
+}
+
+/// A table WITHOUT ROWID is searched by its own key.
+fn check_keys(connection: &mut PlannedConnection) {
+    connection.create(&[
+        "CREATE TABLE keyed(x, y, z, PRIMARY KEY (y DESC, x COLLATE NOCASE)) WITHOUT ROWID",
+        "CREATE INDEX kz ON keyed(z)",
+        "CREATE TABLE pairs(k PRIMARY KEY, v) WITHOUT ROWID",
+    ]);
+    // A row of values can go on behind the key.
+    connection.rows("INSERT INTO pairs VALUES (1, 1), (2, 2), (3, 3)");
+    let plan = ["SEARCH pairs USING PRIMARY KEY ((k,v)>(?,?))"];
+    check(connection, "SELECT k FROM pairs WHERE (k, v) >= (2, 3)", &[3], &plan);
+    connection.rows("INSERT INTO keyed VALUES ('a', 1, 10), ('B', 1, 20), ('A', 2, 30), ('c', 3, 10)");
+    let plan = ["SEARCH keyed USING PRIMARY KEY (y=? AND x=?)"];
+    check(connection, "SELECT z FROM keyed WHERE y = 1 AND x = 'b' COLLATE nocase", &[20], &plan);
+    let plan = ["SEARCH keyed USING PRIMARY KEY (y<?)"];
+    check(connection, "SELECT z FROM keyed WHERE y < 3 ORDER BY y", &[20, 10, 30], &plan);
+    let plan = ["SEARCH keyed USING COVERING INDEX kz (z=?)"];
+    check(connection, "SELECT y FROM keyed WHERE z = 10", &[3, 1], &plan);
+    connection.rows("UPDATE keyed SET y = y + 1 WHERE y > 1");
+    check(connection, "SELECT y FROM keyed WHERE z = 10", &[4, 1], &plan);
+}
+
+/// A change can move the entry that its loop stands on, and yet it meets each row once.
+fn check_changes(connection: &mut PlannedConnection) {
+    connection.create(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c NOT NULL)",
+        "CREATE INDEX tb ON t(b)",
+        "CREATE INDEX tc ON t(c, b)",
+    ]);
+    connection.rows("INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 1), (4, 3, 2)");
+    let by_rowid = "SEARCH t USING INTEGER PRIMARY KEY (rowid>?)";
+    for (change, plan, rows) in [
+        ("UPDATE t SET b = b + 1 WHERE b >= 1", "SEARCH t USING INDEX tb (b>?)", &[121, 222, 331, 442][..]),
+        ("UPDATE t SET a = a + 10 WHERE a > 1", by_rowid, &[121, 1222, 1331, 1442]),
+        ("DELETE FROM t WHERE c = 2 AND b > 2", "SEARCH t USING INDEX tc (c=? AND b>?)", &[121, 1222, 1331]),
+    ] {
+        assert_eq!(connection.plan_of(change), [plan], "{}", change);
+        connection.rows(change);
+        check(connection, "SELECT a * 100 + b * 10 + c FROM t", rows, &["SCAN t"]);
+    }
+}
+
+/// A test for NULL of what is never NULL is false before anything is computed, also in a side of an OR.
+fn check_impossible_tests(connection: &mut PlannedConnection) {
+    connection.create(&["CREATE TABLE t(b, c NOT NULL)"]);
+    connection.rows("INSERT INTO t VALUES (1, 1)");
+    let fails = "abs(-9223372036854775807 - b)";
+    for filter in [
+        format!("{} AND rowid IS NULL", fails),
+        format!("{} AND c IS NULL", fails),
+        format!("({} AND c IS NULL) OR b = 99", fails),
+    ] {
+        connection.rows(&format!("DELETE FROM t WHERE {}", filter));
+        check(connection, "SELECT b FROM t", &[1], &["SCAN t"]);
+    }
+    // Behind a side that no index could serve SQLite looks at no further one.
+    let filter = format!("abs(b) = 99 OR ({} AND c IS NULL)", fails);
+    assert_eq!(connection.failure(&format!("DELETE FROM t WHERE {}", filter)).1, "integer overflow");
+}
+
+fn check_statistics(connection: &mut PlannedConnection) {
+    connection.create(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)",
+        "CREATE INDEX tb ON t(b)",
+        "CREATE INDEX tc ON t(c)",
+    ]);
+    connection.rows("INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 1), (4, 2, 2)");
+    let query = "SELECT a FROM t WHERE b = 1 AND c = 1";
+    // Of two alike the one made last is taken.
+    check(connection, query, &[1], &["SEARCH t USING INDEX tc (c=?)"]);
+    let row = |index: &str, figures: &str| vec![text("t"), text(index), text(figures)];
+    connection.create_unchecked("sqlite_stat1", STATISTICS_TABLE, &[row("tb", "10000 2"), row("tc", "10000 5000")]);
+    check(connection, query, &[1], &["SEARCH t USING INDEX tb (b=?)"]);
+}
+
+/// `PRAGMA reverse_unordered_selects` turns every loop that no ORDER BY asks for.
+fn check_reversed_rows(connection: &mut PlannedConnection) {
+    connection.create(&["CREATE TABLE t(a INTEGER PRIMARY KEY, b)", "CREATE INDEX tb ON t(b)"]);
+    connection.rows("INSERT INTO t VALUES (1, 1), (2, 1), (3, 2), (4, 2)");
+    connection.planner_settings.reverses_unordered_rows = true;
+    check(connection, "SELECT a FROM t NOT INDEXED", &[4, 3, 2, 1], &["SCAN t"]);
+    check(connection, "SELECT a FROM t ORDER BY a", &[1, 2, 3, 4], &["SCAN t"]);
+    let plan = ["SEARCH t USING COVERING INDEX tb (b=?)"];
+    check(connection, "SELECT a FROM t WHERE b = 1", &[2, 1], &plan);
+    check(connection, "SELECT a FROM t WHERE b IN (1, 2)", &[4, 3, 2, 1], &plan);
+}
