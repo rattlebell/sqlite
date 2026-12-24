@@ -24,7 +24,7 @@ const pickWholeCall = (random, encoding, word) =>
   return { name: name, words: words };
 };
 
-const pickPathWord = (random, encoding) =>
+export const pickPathWord = (random, encoding) =>
 {
   return random.pickBelow(30) === 0 ? 'null' : encodeText(pickPath(random), encoding);
 };
@@ -64,6 +64,11 @@ const encodeJson = (random, encoding, text) =>
   const word = encodeText(text, encoding);
 
   return random.pickBelow(6) === 0 ? takeBytesAs('b', word) : word;
+};
+
+export const pickJsonWord = (random, encoding) =>
+{
+  return encodeJson(random, encoding, pickJsonText(random));
 };
 
 // The text with bytes in it that are no characters.
@@ -108,8 +113,9 @@ const buildTopic = (name, count, pickWord, pickCall) =>
   return { name: `JSON, ${name}`, buildQuestions: buildJsonQuestions(count, pickWord, pickCall) };
 };
 
-// The depths around the 1000 of JSON_MAX_DEPTH, in containers of each kind.
-const buildDeepQuestions = (_, encoding) =>
+// JSON with a number of containers around the 1000 of JSON_MAX_DEPTH, of each kind, as { open, close, inner, step,
+// count }: the container open comes count times around inner, and step leads into it.
+export const buildDeepForms = () =>
 {
   const depths = [998, 999, 1000, 1001, 1002];
   const forms = [
@@ -119,9 +125,16 @@ const buildDeepQuestions = (_, encoding) =>
     { open: '{a:[', close: ']}', inner: '1', step: '.a[0]' },
   ];
 
-  return forms.flatMap(({ open, close, inner, step }) => depths.flatMap((depth) =>
+  return forms.flatMap((form) =>
   {
-    const count = Math.floor(depth / (open.match(/[[{]/gu).length));
+    return depths.map((depth) => ({ ...form, count: Math.floor(depth / form.open.match(/[[{]/gu).length) }));
+  });
+};
+
+const buildDeepQuestions = (_, encoding) =>
+{
+  return buildDeepForms().flatMap(({ open, close, inner, step, count }) =>
+  {
     const word = encodeText(open.repeat(count) + inner + close.repeat(count), encoding);
     const path = encodeText(`$${step.repeat(count)}`, encoding);
     const shorter = encodeText(`$${step.repeat(count - 1)}`, encoding);
@@ -136,7 +149,7 @@ const buildDeepQuestions = (_, encoding) =>
       { name: 'json_pretty', words: [word, encodeText('', encoding)] },
       { name: 'json_error_position', words: [encodeText(open.repeat(count), encoding)] },
     ];
-  })).map(buildCall);
+  }).map(buildCall);
 };
 
 // What a text is filled with up to the limit: the content of a string, or elements with their comma.
@@ -167,24 +180,14 @@ const pickLimitedCalls = (random, encoding, limit) =>
 
 export const jsonReadingCases = [
   ...createFunctionCases(82000, [
-    buildTopic(
-      'texts',
-      12000,
-      (random, encoding) => encodeJson(random, encoding, pickJsonText(random)),
-      pickWholeCall,
-    ),
+    buildTopic('texts', 12000, pickJsonWord, pickWholeCall),
     buildTopic(
       'numbers and strings',
       12000,
       (random, encoding) => encodeJson(random, encoding, pickJsonScalar(random)),
       pickReadingCall,
     ),
-    buildTopic(
-      'paths',
-      16000,
-      (random, encoding) => encodeJson(random, encoding, pickJsonText(random)),
-      pickPathCall,
-    ),
+    buildTopic('paths', 16000, pickJsonWord, pickPathCall),
     buildTopic(
       'texts with damaged characters',
       8000,

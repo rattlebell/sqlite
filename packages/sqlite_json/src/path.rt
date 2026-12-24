@@ -5,7 +5,7 @@
 use rattlebell__sqlite_vm::CallError;
 
 use crate::element::{malformed, Element, ElementType, MAX_DEPTH};
-use crate::escape::{byte_at, Label};
+use crate::escape::Label;
 
 /// From here on an index gets no further digit, since no array has as many elements, as in `jsonLookupStep` in
 /// `json.c`.
@@ -19,66 +19,113 @@ pub(crate) enum PathFault {
     Malformed,
     /// The path has more steps than containers may nest.
     TooDeep,
+    /// The path has to lead to an element of an array and does not.
+    NoArrayElement,
+    /// The JSONB would be longer than SQLite can hold.
+    OutOfMemory,
 }
 
 impl PathFault {
     /// The error for `path`, as `jsonBadPathError` in `json.c` words it.
     pub(crate) fn error(self, path: &[u8]) -> CallError {
+        let quoted = || String::from_utf8_lossy(path).replace('\'', "''");
         match self {
-            PathFault::BadPath => {
-                CallError::failed(format!("bad JSON path: '{}'", String::from_utf8_lossy(path).replace('\'', "''")))
-            }
+            PathFault::BadPath => CallError::failed(format!("bad JSON path: '{}'", quoted())),
             PathFault::Malformed => malformed(),
             PathFault::TooDeep => CallError::failed("JSON path too deep"),
+            PathFault::NoArrayElement => CallError::failed(format!("not an array element: '{}'", quoted())),
+            PathFault::OutOfMemory => CallError::failed("out of memory"),
         }
     }
 }
 
-/// A step that found its element.
-struct Landing<'a> {
-    /// Where the element begins.
-    start: usize,
-    /// The path behind the step.
-    rest: &'a [u8],
+/// Where a step of a path leads, or all of its steps.
+pub(crate) enum Landing<'a> {
+    /// To an element.
+    Element {
+        /// Where it begins.
+        start: usize,
+        /// Where its label begins, if it is the value of a member.
+        label_start: Option<usize>,
+        /// The path behind the step.
+        rest: &'a [u8],
+    },
+    /// Behind the last element of a container, where the step finds nothing and an edit can put something in.
+    End {
+        /// The container, which is empty at its start where its payload reaches past the end of the JSONB.
+        container: Element,
+        /// The label the step looks for, if the container is an object.
+        key: Option<Label<'a>>,
+        /// The path behind the step.
+        rest: &'a [u8],
+    },
+    /// To nothing.
+    Nowhere,
 }
 
 /// Where the element begins that `path`, without its `$`, leads to from the one at `root`, or `None` where there is
-/// none, as `jsonLookupStep` in `json.c`. A step is read only once the walk comes to it, so a fault in the path behind
-/// a step that finds nothing stays unseen.
+/// none.
 pub(crate) fn find(jsonb: &[u8], root: usize, path: &[u8]) -> Result<Option<usize>, PathFault> {
-    let mut place = root;
-    let mut rest = path;
-    let mut depth = 0;
-    while !rest.is_empty() {
-        let Some(landing) = take_step(jsonb, place, rest)? else { return Ok(None) };
-        depth += 1;
-        if depth >= MAX_DEPTH {
-            return Err(PathFault::TooDeep);
-        }
-        (place, rest) = (landing.start, landing.rest);
-    }
-    Ok(Some(place))
+    Ok(match walk(jsonb, root, path, |_| {})? {
+        Landing::Element { start, .. } => Some(start),
+        Landing::End { .. } | Landing::Nowhere => None,
+    })
 }
 
-/// Takes the first step of `path`, which is not empty, from the element at `start`.
-fn take_step<'a>(jsonb: &[u8], start: usize, path: &'a [u8]) -> Result<Option<Landing<'a>>, PathFault> {
-    let element_type = ElementType::of(byte_at(jsonb, start));
-    // A container whose payload reaches past the end of the JSONB has no elements here, and is no fault.
-    let container = Element::read(jsonb, start);
+/// Follows `path`, without its `$`, from the element at `root` to where it leads or to the first step that finds
+/// nothing, as `jsonLookupStep` in `json.c`, and shows `pass` each container it finds an element in. A step is read
+/// only once the walk comes to it, so a fault in the path behind a step that finds nothing stays unseen.
+pub(crate) fn walk<'a>(
+    jsonb: &[u8],
+    root: usize,
+    path: &'a [u8],
+    mut pass: impl FnMut(Element),
+) -> Result<Landing<'a>, PathFault> {
+    let mut landing = Landing::Element { start: root, label_start: None, rest: path };
+    let mut depth = 0;
+    loop {
+        let (start, rest) = match landing {
+            Landing::Element { start, rest, .. } if !rest.is_empty() => (start, rest),
+            _ => return Ok(landing),
+        };
+        let container = Element::read_or_empty(jsonb, start);
+        landing = take_step(jsonb, container, rest)?;
+        if let Landing::Element { .. } = landing {
+            pass(container);
+            depth += 1;
+            if depth >= MAX_DEPTH {
+                return Err(PathFault::TooDeep);
+            }
+        }
+    }
+}
+
+/// Takes the first step of `path`, which is not empty, from `container`.
+pub(crate) fn take_step<'a>(jsonb: &[u8], container: Element, path: &'a [u8]) -> Result<Landing<'a>, PathFault> {
     match path[0] {
         b'.' => {
             let (key, rest) = split_key(&path[1..]).ok_or(PathFault::BadPath)?;
-            let (Some(ElementType::Object), Some(object)) = (element_type, container) else { return Ok(None) };
-            Ok(find_member(jsonb, object, key)?.map(|start| Landing { start, rest }))
+            if container.element_type != Some(ElementType::Object) {
+                return Ok(Landing::Nowhere);
+            }
+            Ok(match find_member(jsonb, container, key)? {
+                Some((label, value)) => {
+                    Landing::Element { start: value.start, label_start: Some(label.start), rest }
+                }
+                None => Landing::End { container, key: Some(key), rest },
+            })
         }
         b'[' => {
-            if element_type != Some(ElementType::Array) {
-                return Ok(None);
+            if container.element_type != Some(ElementType::Array) {
+                return Ok(Landing::Nowhere);
             }
-            let count = || container.map_or(0, |array| count_elements(jsonb, array));
-            let Some((index, rest)) = split_index(&path[1..], count)? else { return Ok(None) };
-            let Some(array) = container else { return Ok(None) };
-            Ok(find_element(jsonb, array, index)?.map(|start| Landing { start, rest }))
+            let count = || count_elements(jsonb, container);
+            let Some((index, rest)) = split_index(&path[1..], count)? else { return Ok(Landing::Nowhere) };
+            Ok(match find_element(jsonb, container, index)? {
+                ArrayPlace::Element(start) => Landing::Element { start, label_start: None, rest },
+                ArrayPlace::End => Landing::End { container, key: None, rest },
+                ArrayPlace::Beyond => Landing::Nowhere,
+            })
         }
         _ => Err(PathFault::BadPath),
     }
@@ -132,40 +179,49 @@ fn split_number(path: &[u8]) -> Option<(u64, &[u8])> {
     (length > 0).then_some((number, rest))
 }
 
-/// Where the value of the first member of `object` with the label `key` begins. A damaged member before it, or it
+/// The first member of `object` with the label `key`, as its label and its value. A damaged member before it, or it
 /// itself, is a fault, and one behind it is not seen.
-fn find_member(jsonb: &[u8], object: Element, key: Label<'_>) -> Result<Option<usize>, PathFault> {
+fn find_member(jsonb: &[u8], object: Element, key: Label<'_>) -> Result<Option<(Element, Element)>, PathFault> {
+    let members = &jsonb[..object.end];
     let mut place = object.payload_start;
     while place < object.end {
-        let label = Element::read(jsonb, place).ok_or(PathFault::Malformed)?;
-        let Some(label_type) = label.element_type.filter(|element_type| element_type.is_text()) else {
-            return Err(PathFault::Malformed);
-        };
-        if label.end >= object.end {
+        let (label, value) = Element::read_member(members, place).ok_or(PathFault::Malformed)?;
+        if value.element_type.is_none() {
             return Err(PathFault::Malformed);
         }
-        let value = Element::read(jsonb, label.end).filter(|value| value.element_type.is_some());
-        let value = value.ok_or(PathFault::Malformed)?;
-        if key.is_same(Label { text: label.payload(jsonb), has_escapes: label_type.has_escapes() }) {
-            return if value.end > object.end { Err(PathFault::Malformed) } else { Ok(Some(value.start)) };
+        if key.is_same(Label::of(label, jsonb)) {
+            return Ok(Some((label, value)));
         }
         place = value.end;
     }
-    if place > object.end { Err(PathFault::Malformed) } else { Ok(None) }
+    Ok(None)
 }
 
-/// Where the element of `array` with this index begins. Its own header is not looked at.
-fn find_element(jsonb: &[u8], array: Element, index: u64) -> Result<Option<usize>, PathFault> {
+/// Where an index leads in an array.
+enum ArrayPlace {
+    /// To the element that begins there.
+    Element(usize),
+    /// Behind the last element, since it is the number of the elements.
+    End,
+    /// Further than that.
+    Beyond,
+}
+
+/// Where `index` leads in `array`. The header of the element it finds is not looked at.
+fn find_element(jsonb: &[u8], array: Element, index: u64) -> Result<ArrayPlace, PathFault> {
     let mut place = array.payload_start;
     let mut left = index;
     while place < array.end {
         if left == 0 {
-            return Ok(Some(place));
+            return Ok(ArrayPlace::Element(place));
         }
         left -= 1;
         place = Element::read(jsonb, place).ok_or(PathFault::Malformed)?.end;
     }
-    if place > array.end { Err(PathFault::Malformed) } else { Ok(None) }
+    if place > array.end {
+        return Err(PathFault::Malformed);
+    }
+    Ok(if left == 0 { ArrayPlace::End } else { ArrayPlace::Beyond })
 }
 
 /// How many elements `array` has, up to and with the first one that is damaged, as `jsonbArrayCount` in `json.c`.

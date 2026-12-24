@@ -50,18 +50,34 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
   flag 4 only what tells it from a text.
 - **A wrong path** is an error only where the walk comes to the fault: behind a step that finds nothing it stays unseen.
   The error quotes the path, so it can hold content of the database.
-- **The subtype** `JSON_SUBTYPE` is on what `json` and `->` give, and on what `json_extract` gives if it is an array or
-  an object. JSONB needs none, and `json_pretty` gives a plain text.
+- **The edits of one call run in the order of its arguments**, each on what the one before left, and an error in one is
+  the error of the call. `json_set` and `json_insert` make the containers a path still needs, but pass over no place of
+  an array: `$.a[1]` puts nothing into `{}`. NULL for a path passes the pair over, and makes `json_remove` give NULL.
+- **A value of SQL becomes JSON** as in SQLite: a text a string, unless it has the subtype of JSON, a blob what it is as
+  JSONB, and any other blob the error `JSON cannot hold BLOB values`. An infinity is `9e999` where an edit puts it in,
+  and `9.0e+999` in an array or an object that is built. `jsonb_array`, `jsonb_object`, and the aggregates for JSONB
+  parse the text that their twins give, so JSON5 in JSONB does not outlast them.
+- **An aggregate over a window** takes the row that leaves the frame out of the text, so a frame that moves is not
+  gathered anew for each row. `json_group_object` leaves out a row whose label is NULL.
+- **The subtype** `JSON_SUBTYPE` is on each text that is JSON but the one of `json_pretty`, and on what `json_extract`
+  gives if it is an array or an object. JSONB needs none, but as in SQLite `jsonb_array`, `jsonb_object`,
+  `jsonb_group_object`, and a `jsonb_group_array` without rows have it too.
 - **The parsed text** stays in the memory of the statement, the four used last, so the next row with the same text does
-  not parse it again. `json_valid` and `json_error_position` parse theirs each time.
+  not parse it again. `json_valid` and `json_error_position` parse theirs each time. As in SQLite a text that an edit
+  wrote is there with the JSONB it was written from, but for some that are shorter than 100 bytes. So the bytes of
+  `jsonb(json_set(…))` can be others than a parse of that text gives, such as `0x10` for a 16; they are the same JSON.
 
 ## Limits
 
 - Arrays and objects nest at most 1000 deep, which is `JSON_MAX_DEPTH`. A text with deeper ones is malformed, and JSONB
   with them, which SQLite can be given but does not make, is the error `JSON nested too deep` where it becomes a text.
-  `json_pretty` stops one level before. A path of 1000 steps that all lead somewhere is `JSON path too deep`.
+  `json_pretty` stops one level before. A path of 1000 steps that all lead somewhere is `JSON path too deep`, and so is
+  one that would make more than 1000 containers.
+- SQLite writes a text of 1001 levels where the last edit of a call made containers, and cannot read it back. Here it is
+  the error `JSON nested too deep`.
 - `FunctionContext::length_limit` binds each value a function gives and what an aggregate gathers. As in SQLite a text
   can fail some bytes before the limit, up to 100 where the package writes a number of its own.
+- A `json_group_object` whose text fills the limit but for its last bracket is NULL and no error, as in SQLite.
 - That limit is also the only bound on what `json_pretty` makes of a damaged blob: SQLite writes some bytes of one again
   and again, so a hundred of them can become megabytes. Set a lower limit for blobs of an unknown origin.
 

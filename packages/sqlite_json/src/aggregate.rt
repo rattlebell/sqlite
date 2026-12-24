@@ -2,8 +2,178 @@
 
 //! The aggregates that make an array or an object of the rows of a group or of the frame of a window.
 
-use rattlebell__sqlite_functions::FunctionDefinition;
+use std::cell::Cell;
 
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_functions::ArgumentCount::Exactly;
+use rattlebell__sqlite_functions::{c_text_argument, FunctionDefinition, FunctionProperties, Gathering};
+use rattlebell__sqlite_vm::{CallError, FunctionCall, FunctionContext, RowUse, SubtypedValue};
+
+use crate::sql_value::{append_value, ContainerForm, JSON_SUBTYPE};
+use crate::text::TextWriter;
+
+/// `json_group_array` and `json_group_object`, each with its form for JSONB.
 pub(crate) fn definitions() -> Vec<FunctionDefinition> {
-    Vec::new()
+    let properties = FunctionProperties { reads_subtype: true, gives_subtype: true, ..FunctionProperties::BUILT_IN };
+    let define = |name, container: Container, form: ContainerForm| {
+        let begin = move || GatheredText {
+            container,
+            form,
+            text: None,
+            has_empty_members: false,
+            has_lost_error: Cell::new(false),
+        };
+        FunctionDefinition::built_in_aggregate(name, Exactly(container.argument_count()), begin)
+            .with_properties(properties)
+    };
+    vec![
+        define("json_group_array", Container::Array, ContainerForm::Text),
+        define("jsonb_group_array", Container::Array, ContainerForm::Jsonb),
+        define("json_group_object", Container::Object, ContainerForm::Text),
+        define("jsonb_group_object", Container::Object, ContainerForm::Jsonb),
+    ]
+}
+
+/// What the rows become.
+#[derive(Clone, Copy)]
+enum Container {
+    /// An array of the values.
+    Array,
+    /// An object of a label and a value of each row.
+    Object,
+}
+
+impl Container {
+    fn argument_count(self) -> u16 {
+        match self {
+            Container::Array => 1,
+            Container::Object => 2,
+        }
+    }
+
+    fn brackets(self) -> (u8, u8) {
+        match self {
+            Container::Array => (b'[', b']'),
+            Container::Object => (b'{', b'}'),
+        }
+    }
+}
+
+/// Stands for the member of a row whose label is NULL. The object does not get it, but while the frame of a window
+/// moves each row that leaves takes the first member along, so the row needs one. It stands in no text of JSON outside
+/// of a string.
+const EMPTY_MEMBER: u8 = b'@';
+
+/// The array or the object as a text without its closing bracket, as SQLite keeps it for JSONB too: a string in it
+/// loses the form it had as JSONB, and a number of JSON5 becomes one of JSON.
+struct GatheredText {
+    container: Container,
+    form: ContainerForm,
+    /// `None` before the first row.
+    text: Option<TextWriter>,
+    /// Whether an `EMPTY_MEMBER` came into the text.
+    has_empty_members: bool,
+    /// Whether an object had no room for its closing bracket. SQLite tells of that where nobody listens any more, the
+    /// call of the last step, so the value is NULL from then on and no error.
+    has_lost_error: Cell<bool>,
+}
+
+impl GatheredText {
+    /// The value for the rows up to now. `jsonArrayCompute` and `jsonObjectCompute` in `json.c`.
+    fn current_value(&self, context: &FunctionContext<'_>) -> Result<SubtypedValue, CallError> {
+        let Some(writer) = &self.text else {
+            // The value where no row came has the subtype in each form.
+            let (open, close) = self.container.brackets();
+            return Ok(SubtypedValue { subtype: JSON_SUBTYPE, ..self.form.value_of_text(vec![open, close], context)? });
+        };
+        let mut text = writer.text()?.to_vec();
+        if matches!((self.container, self.form), (Container::Object, ContainerForm::Text)) && !writer.can_close() {
+            self.has_lost_error.set(true);
+        }
+        if self.has_lost_error.get() {
+            return Ok(Value::Null.into());
+        }
+        text.push(self.container.brackets().1);
+        if self.has_empty_members {
+            text = without_empty_members(&text);
+        }
+        let value = self.form.value_of_text(text, context)?;
+        // Of the forms for JSONB the object alone has the subtype.
+        let subtype = if let Container::Object = self.container { JSON_SUBTYPE } else { value.subtype };
+        Ok(SubtypedValue { subtype, ..value })
+    }
+}
+
+impl Gathering for GatheredText {
+    /// As `jsonArrayStep` and `jsonObjectStep` in `json.c`. Damage in the JSONB of a value is an error only where the
+    /// value of the aggregate is asked for.
+    fn step(&mut self, call: &FunctionCall<'_>) -> Result<RowUse, CallError> {
+        if self.has_lost_error.get() {
+            return Ok(RowUse::Kept);
+        }
+        let context = &call.context;
+        let text = self.text.get_or_insert_with(|| {
+            let mut text = self.form.begin_text(context);
+            text.append_byte(self.container.brackets().0);
+            text
+        });
+        if text.holds_elements() {
+            text.append_byte(b',');
+        }
+        match self.container {
+            Container::Array => append_value(&call.arguments[0], context, text),
+            Container::Object => match c_text_argument(call, 0) {
+                Some(label) => {
+                    text.append_string(&label);
+                    text.append_byte(b':');
+                    append_value(&call.arguments[1], context, text);
+                }
+                None => {
+                    text.append_byte(EMPTY_MEMBER);
+                    self.has_empty_members = true;
+                }
+            },
+        }
+        text.immediate_error().map_or(Ok(RowUse::Kept), Err)
+    }
+
+    fn invert(&mut self, _call: &FunctionCall<'_>) -> Result<(), CallError> {
+        if let Some(text) = &mut self.text {
+            text.remove_first_element();
+        }
+        Ok(())
+    }
+
+    fn value(&self, context: &FunctionContext<'_>) -> Result<SubtypedValue, CallError> {
+        self.current_value(context)
+    }
+
+    fn finish(self, context: &FunctionContext<'_>) -> Result<SubtypedValue, CallError> {
+        self.current_value(context)
+    }
+}
+
+/// The object `text` without each `EMPTY_MEMBER` and the comma behind it, or before it at the end, as the loop in
+/// `jsonObjectCompute` in `json.c`.
+fn without_empty_members(text: &[u8]) -> Vec<u8> {
+    let mut kept = Vec::with_capacity(text.len());
+    let mut is_in_string = false;
+    let mut bytes = text.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte == EMPTY_MEMBER && !is_in_string {
+            if bytes.peek() == Some(&b',') {
+                bytes.next();
+            } else if kept.last() == Some(&b',') {
+                kept.pop();
+            }
+            continue;
+        }
+        kept.push(byte);
+        if byte == b'"' {
+            is_in_string = !is_in_string;
+        } else if byte == b'\\' {
+            kept.extend(bytes.next());
+        }
+    }
+    kept
 }
