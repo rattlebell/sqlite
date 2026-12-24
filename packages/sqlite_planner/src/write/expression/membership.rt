@@ -1,0 +1,190 @@
+#![dialect(Rust)]
+
+//! `x IN (…)`. `sqlite3ExprCodeIN` with `sqlite3CodeRhsOfIN` in `expr.c`.
+
+use rattlebell__sqlite_format::{KeyColumn, SortDirection, Value};
+use rattlebell__sqlite_schema::{BoundExpressionKind, BoundIn, BoundInSet, ComparisonRule};
+use rattlebell__sqlite_vm::{
+    Affinity, Comparison, Condition, Direction, IndexCursor, IndexSource, Instruction, Label, Register, SeekBound,
+};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::constant::Constant;
+use crate::plan::select::SelectPlan;
+use crate::plan::statement::PlannedExpression;
+use crate::write::expression::condition::Jump;
+use crate::write::expression::INNER_QUERY;
+use crate::write::routine::RoutineWriter;
+
+/// How many constants a list has at least for an index over them. Fewer are compared one by one.
+const LEAST_INDEXED_VALUES: usize = 3;
+
+/// Where to go for a value that is not known to be in the set. One that is goes on.
+#[derive(Debug, Clone, Copy)]
+struct Outcomes {
+    /// It is not in the set.
+    absent: Label,
+    /// NULL on a side leaves open whether it is.
+    unknown: Label,
+    /// Whether the two differ.
+    tells_unknown: bool,
+}
+
+impl RoutineWriter<'_> {
+    pub(crate) fn write_membership(
+        &mut self,
+        membership: &BoundIn<SelectPlan>,
+        into: Register,
+    ) -> Result<(), PlanError> {
+        let (absent, done) = (self.code.label(), self.code.label());
+        self.code.push(Instruction::Load { value: Value::Null, into: into.into() });
+        self.find_in_set(membership, Outcomes { absent, unknown: done, tells_unknown: true })?;
+        let is_negated = membership.is_negated;
+        self.code.push(Instruction::Load { value: Value::Integer(i64::from(!is_negated)), into: into.into() });
+        self.code.push(Instruction::Jump { to: done });
+        self.code.place(absent);
+        self.code.push(Instruction::Load { value: Value::Integer(i64::from(is_negated)), into: into.into() });
+        self.code.place(done);
+        Ok(())
+    }
+
+    pub(crate) fn jump_by_membership(&mut self, membership: &BoundIn<SelectPlan>, jump: Jump) -> Result<(), PlanError> {
+        let Jump { when, if_null, to } = jump.inverted_if(membership.is_negated);
+        let past = self.code.label();
+        let unknown = if if_null { to } else { past };
+        if when {
+            self.find_in_set(membership, Outcomes { absent: past, unknown, tells_unknown: if_null })?;
+            self.code.push(Instruction::Jump { to });
+        } else {
+            self.find_in_set(membership, Outcomes { absent: to, unknown, tells_unknown: !if_null })?;
+        }
+        self.code.place(past);
+        Ok(())
+    }
+
+    /// Goes on where the value is in the set.
+    fn find_in_set(&mut self, membership: &BoundIn<SelectPlan>, outcomes: Outcomes) -> Result<(), PlanError> {
+        let BoundInSet::List(values) = &membership.set else {
+            return Err(INNER_QUERY.into());
+        };
+        // A row over a list is VALUES, which is a query.
+        let [rule] = &membership.rules[..] else {
+            return Err(PlanErrorKind::Inconsistent.into());
+        };
+        let is_constant = values.iter().all(|value| Constant::of(value).is_some());
+        if is_constant && values.len() >= LEAST_INDEXED_VALUES {
+            return self.find_in_index(&membership.operand, values, rule, outcomes);
+        }
+        self.find_one_by_one(&membership.operand, values, rule, outcomes)
+    }
+
+    fn find_in_index(
+        &mut self,
+        operand: &PlannedExpression,
+        values: &[PlannedExpression],
+        rule: &ComparisonRule,
+        outcomes: Outcomes,
+    ) -> Result<(), PlanError> {
+        let index = self.index_of_values(values, rule)?;
+        let sought = self.sought_value(operand)?;
+        // A value of any other affinity is converted already, or stays as it is for SQLite too.
+        if operand.affinity == Some(Affinity::Real) {
+            let affinities = vec![Affinity::Numeric];
+            self.code.push(Instruction::ApplyAffinity { registers: sought.into(), affinities });
+        }
+        self.jump_if_null(sought, outcomes.unknown);
+        let missed = self.code.label();
+        let found = self.code.label();
+        self.code.push(Instruction::SeekKey {
+            cursor: index,
+            bound: SeekBound::Equal,
+            key: sought.into(),
+            if_none: missed,
+        });
+        self.code.push(Instruction::Jump { to: found });
+        self.code.place(missed);
+        if outcomes.tells_unknown {
+            // NULL comes first.
+            let least = self.code.register();
+            let cursor = index.into();
+            self.code.push(Instruction::Rewind { cursor, direction: Direction::Forwards, if_empty: outcomes.absent });
+            self.code.push(Instruction::Column { cursor: index.into(), column: 0, missing: Value::Null, into: least });
+            self.jump_if_null(least, outcomes.unknown);
+        }
+        self.code.push(Instruction::Jump { to: outcomes.absent });
+        self.code.place(found);
+        Ok(())
+    }
+
+    /// An index over constants, which is filled only once. In the definition of a table SQLite fills it for each row.
+    fn index_of_values(
+        &mut self,
+        values: &[PlannedExpression],
+        rule: &ComparisonRule,
+    ) -> Result<IndexCursor, PlanError> {
+        let collation = rule.collation.require()?.clone();
+        let tree = self.code.ephemeral_index(vec![KeyColumn { collation, direction: SortDirection::Ascending }]);
+        let index = self.code.index_cursor(IndexSource::Ephemeral(tree), 1);
+        let filled = self.code.label();
+        if self.scope.definition().is_none() {
+            self.code.push(Instruction::Once { to: filled });
+        } else {
+            self.code.push(Instruction::Clear { cursor: index.into(), count: None, is_counted: false });
+        }
+        let affinity = rule.affinity.unwrap_or(Affinity::Blob);
+        let (key, record) = (self.code.register(), self.code.register());
+        for value in values {
+            self.write_value(value, key)?;
+            self.code.push(Instruction::MakeRecord {
+                values: key.into(),
+                affinities: Some(vec![affinity]),
+                into: record,
+            });
+            self.code.push(Instruction::InsertKey { cursor: index, record, is_counted: false });
+        }
+        self.code.place(filled);
+        Ok(index)
+    }
+
+    fn find_one_by_one(
+        &mut self,
+        operand: &PlannedExpression,
+        values: &[PlannedExpression],
+        rule: &ComparisonRule,
+        outcomes: Outcomes,
+    ) -> Result<(), PlanError> {
+        let sought = self.sought_value(operand)?;
+        let found = self.code.label();
+        let mut nullable = vec![sought];
+        for value in values {
+            let register = self.value_of(value)?;
+            if !matches!(&value.kind, BoundExpressionKind::Literal(literal) if *literal != Value::Null) {
+                nullable.push(register);
+            }
+            let compared = self.comparison_by(rule, Comparison::Equal, sought, register)?;
+            let condition = Condition::Compares { compared, if_null: false };
+            self.code.push(Instruction::JumpIf { condition, to: found });
+        }
+        if outcomes.tells_unknown {
+            for register in nullable {
+                self.jump_if_null(register, outcomes.unknown);
+            }
+        }
+        self.code.push(Instruction::Jump { to: outcomes.absent });
+        self.code.place(found);
+        Ok(())
+    }
+
+    /// The value that is looked for, in a register of its own. SQLite computes it anew each time, also where it calls a
+    /// function with constants alone.
+    fn sought_value(&mut self, operand: &PlannedExpression) -> Result<Register, PlanError> {
+        let sought = self.code.register();
+        self.without_constants(|writer| writer.write_value(operand, sought))?;
+        Ok(sought)
+    }
+
+    fn jump_if_null(&mut self, register: Register, to: Label) {
+        let condition = Condition::AnyNull { registers: register.into() };
+        self.code.push(Instruction::JumpIf { condition, to });
+    }
+}
