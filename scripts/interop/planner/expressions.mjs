@@ -2,9 +2,8 @@ import { repeatByWeight } from '../random.mjs';
 import { buildEdgeValues, collations, decodeReal, decodeText, pickOperand, toSqlLiteral } from '../values.mjs';
 
 // Expressions made from a seed over a scope: { columns, keys, encoding, statement }, the names of the columns, those
-// that reach the key of the table, the encoding of the database, and { hasFault } of the statement so far. A key stands
-// behind a plus, which keeps it from being looked up: a statement that wants it looked up writes that itself. Each kind
-// of expression is a function in a list, which gets the random numbers, the scope, and write, which gives an operand.
+// that reach the key of the table, the encoding of the database, and { hasFault } of the statement so far. Each kind of
+// expression is a function in a list, which gets the random numbers, the scope, and write, which gives an operand.
 
 const comparisons = [
   ...['=', '==', '<', '<=', '>', '>=', '<>', '!='],
@@ -66,9 +65,7 @@ const writeColumn = (random, scope) =>
     return writeLiteral(random, scope);
   }
 
-  const name = random.pickFrom([...columns, ...columns, ...keys]);
-
-  return keys.includes(name) ? `+${name}` : name;
+  return random.pickFrom([...columns, ...columns, ...keys]);
 };
 
 const writeList = (random, write) =>

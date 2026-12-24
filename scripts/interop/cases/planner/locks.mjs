@@ -28,7 +28,7 @@ const compareBehindLocks = async (bench) =>
   await compareAll(['INSERT INTO t VALUES (4, 4)', 'SELECT * FROM t']);
 
   // A reader lets the others change pages in memory, but not commit them.
-  await compareAll(['BEGIN IMMEDIATE', 'DELETE FROM t NOT INDEXED WHERE b > 2']);
+  await compareAll(['BEGIN IMMEDIATE', 'DELETE FROM t WHERE b > 2']);
   await expectAnswer(holder, 'BEGIN; SELECT count(*) FROM main.t; SELECT count(*) FROM package.t;', '4\n4');
   await compareAll(['COMMIT', 'COMMIT', 'INSERT INTO t VALUES (5, 5)', 'SELECT * FROM t']);
   await expectAnswer(holder, 'COMMIT;', '');
