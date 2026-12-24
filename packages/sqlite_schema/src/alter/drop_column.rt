@@ -1,0 +1,99 @@
+#![dialect(Rust)]
+
+//! `ALTER TABLE … DROP COLUMN`. `sqlite3AlterDropColumn` in `alter.c`.
+
+use rattlebell__sqlite_syntax::{ColumnConstraintKind, Name, TableBody};
+
+use crate::alter::accesses::{authorize_quotes, authorize_test, DROP_COLUMN};
+use crate::alter::rewrite::{is_kind, is_of_table, Rewrite};
+use crate::alter::schema_text::{is_bound, SchemaText};
+use crate::alter::{column_text, find_column, refuse_rowid_name, Subject};
+use crate::bind::Permission;
+use crate::binder::Binder;
+use crate::definition::index::{IndexOrigin, IndexValue};
+use crate::definition::table::{ColumnIndex, Table};
+use crate::error::alter::{AlterFault, RowidEdit, TableEdit};
+use crate::error::{AlterStage, SchemaError, SchemaErrorKind};
+use crate::plan::{DataWork, SchemaPlan};
+
+pub(super) fn drop_column<'a>(
+    binder: &mut Binder<'a>,
+    subject: &Subject<'a>,
+    name: &Name,
+    plan: &mut SchemaPlan,
+) -> Result<Permission, SchemaError> {
+    let database = subject.identity.database;
+    subject.check_alterable(binder)?;
+    let table = subject.ordinary_table(TableEdit::DropColumn)?;
+    let column = find_column(binder, table, name)?;
+    refuse_rowid_name(table, name.text(), RowidEdit::Drop)?;
+    let is_primary_key = is_in_primary_key(table, column);
+    if is_primary_key || is_unique(binder, subject, column) {
+        return Err(AlterFault::KeyColumn { is_primary_key, column: name.text().clone() }.into());
+    }
+    if table.columns.len() <= 1 {
+        return Err(AlterFault::OnlyColumn { column: name.text().clone() }.into());
+    }
+    if binder.authorize_alteration(&subject.identity, Some(name.text()))? == Permission::Ignored {
+        return Ok(Permission::Ignored);
+    }
+    let permission = authorize_test(binder, database)?
+        .and(authorize_quotes(binder, database)?)
+        .and(binder.authorize_schema_rows(database, &DROP_COLUMN)?)
+        .and(authorize_test(binder, database)?);
+
+    let mut rewrite = Rewrite::new(binder, database);
+    rewrite.test(None, true)?;
+    rewrite.fix_quotes()?;
+    let environment = binder.environment;
+    rewrite.change_rows(database, |row| {
+        let is_meant = is_kind(row, "table") && is_of_table(row, &table.name);
+        let Some(sql) = row.sql.as_ref().filter(|_| is_meant) else {
+            return Ok(None);
+        };
+        let text = SchemaText::read(row, sql, &environment).map_err(without_words)?;
+        let mut changed = row.clone();
+        changed.sql = Some(column_text::drop_column(sql, text.table()?, column)?);
+        Ok(Some(changed))
+    })?;
+    rewrite.reload(AlterStage::DropColumn)?;
+    rewrite.test(Some(AlterStage::DropColumn), false)?;
+    rewrite.finish(binder, plan);
+    if table.columns[column.position()].is_stored() {
+        let table = binder.bound_table(database, table)?;
+        plan.change_of(binder.catalog, database).work.push(DataWork::RemoveColumn { table, column });
+    }
+    Ok(permission)
+}
+
+/// A fault of the text of the table, which SQLite gives with its code alone here.
+fn without_words(error: SchemaError) -> SchemaError {
+    let is_corrupt = error.kind == SchemaErrorKind::Alter(AlterFault::Corrupt);
+    if is_corrupt || is_bound(&error.kind) { error } else { AlterFault::Unreadable.into() }
+}
+
+fn is_in_primary_key(table: &Table, column: ColumnIndex) -> bool {
+    let mut keys = table.indexes.iter().filter(|index| index.origin == IndexOrigin::PrimaryKey);
+    table.rowid_alias() == Some(column)
+        || keys.any(|index| index.key.iter().any(|term| term.value == IndexValue::Column(column)))
+}
+
+/// Whether UNIQUE stands behind the column itself. For one in a UNIQUE of the table, SQLite finds the fault only as it
+/// reads the new text.
+fn is_unique(binder: &Binder<'_>, subject: &Subject<'_>, column: ColumnIndex) -> bool {
+    let rows = binder.catalog.schema(subject.identity.database).map_or(&[][..], |schema| schema.rows());
+    let row = rows.iter().find(|row| {
+        is_kind(row, "table") && row.name.as_ref().is_some_and(|name| name.eq_ignore_case(&subject.identity.name))
+    });
+    let Some((row, sql)) = row.and_then(|row| Some((row, row.sql.as_ref()?))) else {
+        return false;
+    };
+    let Ok(text) = SchemaText::read(row, sql, &binder.environment) else {
+        return false;
+    };
+    let Ok(TableBody::Definition { columns, .. }) = text.table().map(|create| &create.body) else {
+        return false;
+    };
+    let constraints = columns.get(column.position()).map_or(&[][..], |column| &column.constraints[..]);
+    constraints.iter().any(|constraint| matches!(constraint.kind, ColumnConstraintKind::Unique { .. }))
+}

@@ -1,17 +1,136 @@
 #![dialect(Rust)]
 
 //! What ALTER TABLE has to do, with the texts of the schema it rewrites. `alter.c`.
+//!
+//! SQLite changes the rows of the schema table through statements of its own, reads the schema anew, and tests it. Here
+//! `Rewrite` goes through the same steps over a copy of the rows, and the plan gets the rows that differ in the end. A fault
+//! of a text, which SQLite finds only while the statement runs, refuses the statement here as it is prepared.
 
-use rattlebell__sqlite_syntax::AlterTable;
+mod accesses;
+mod add_column;
+mod column_text;
+mod constraint;
+mod constraint_text;
+mod drop_column;
+mod edit;
+mod names;
+mod rename_column;
+mod rename_table;
+mod rewrite;
+mod row_check;
+mod scan;
+mod schema_text;
+mod trigger_queries;
 
-use crate::binder::Binder;
-use crate::error::{SchemaError, SchemaErrorKind};
+use std::sync::Arc;
+
+use rattlebell__sqlite_syntax::{AlterTable, Name, ObjectName, TableChange, Text};
+use rattlebell__sqlite_vm::DatabaseId;
+
+use crate::bind::Permission;
+use crate::binder::{Binder, Located, TableIdentity};
+use crate::definition::names::{known_text, ROWID_NAMES};
+use crate::definition::table::{ColumnIndex, Relation, Table};
+use crate::error::alter::{AlterFault, RowidEdit, TableEdit};
+use crate::error::SchemaError;
 use crate::plan::SchemaPlan;
+use crate::protection::is_alterable;
 
 /// `ALTER TABLE` in each of its forms.
+///
+/// Where the authorizer answers `Ignore` to any part of it, the whole is left undone. SQLite goes on without that part, and
+/// could leave texts that no longer fit to one another, which nothing can read again.
 pub(crate) fn plan_alter_table<'a>(
-    _binder: &mut Binder<'a>,
-    _alter: &'a AlterTable,
+    binder: &mut Binder<'a>,
+    alter: &'a AlterTable,
 ) -> Result<SchemaPlan, SchemaError> {
-    Err(SchemaErrorKind::Unfinished.into())
+    let subject = Subject::locate(binder, &alter.table)?;
+    let mut plan = SchemaPlan::default();
+    let permission = match &alter.change {
+        TableChange::Rename(new_name) => rename_table::rename_table(binder, &subject, new_name.text(), &mut plan)?,
+        TableChange::RenameColumn { column, new_name } => {
+            rename_column::rename_column(binder, &subject, column, new_name, &mut plan)?
+        }
+        TableChange::AddColumn(column) => add_column::add_column(binder, &subject, column, &mut plan)?,
+        TableChange::DropColumn(column) => drop_column::drop_column(binder, &subject, column, &mut plan)?,
+        TableChange::AddCheck { name, condition, .. } => {
+            constraint::add_check(binder, &subject, name.as_ref(), condition, &mut plan)?
+        }
+        TableChange::DropConstraint(name) => constraint::drop_constraint(binder, &subject, name.text(), &mut plan)?,
+        TableChange::SetNotNull { column, .. } => constraint::set_not_null(binder, &subject, column, &mut plan)?,
+        TableChange::DropNotNull(column) => constraint::drop_not_null(binder, &subject, column, &mut plan)?,
+    };
+    Ok(match permission {
+        Permission::Granted => plan,
+        Permission::Ignored => SchemaPlan::default(),
+    })
+}
+
+/// What an ALTER TABLE names.
+struct Subject<'a> {
+    /// By the name it has in the schema.
+    identity: TableIdentity,
+    /// `None` for a table of a module that no CREATE made.
+    relation: Option<&'a Relation>,
+    /// Where its name ends in the statement.
+    name_end: usize,
+}
+
+impl<'a> Subject<'a> {
+    /// `sqlite3LocateTableItem` in `build.c`.
+    fn locate(binder: &mut Binder<'a>, name: &ObjectName) -> Result<Subject<'a>, SchemaError> {
+        let schema = name.schema.as_ref().map(|schema| schema.text());
+        let name_end = name.name.span().end;
+        Ok(match binder.locate_relation(schema, name.name.text())? {
+            Located::Stored { database, relation } => Subject {
+                identity: TableIdentity { database, name: relation.name().clone() },
+                relation: Some(relation),
+                name_end,
+            },
+            Located::Eponymous(_) => Subject {
+                identity: TableIdentity { database: DatabaseId::MAIN, name: name.name.text().clone() },
+                relation: None,
+                name_end,
+            },
+        })
+    }
+
+    /// Refuses a table that SQLite or a module keeps for itself. `isAlterableTable` in `alter.c`.
+    fn check_alterable(&self, binder: &Binder<'_>) -> Result<(), AlterFault> {
+        let TableIdentity { database, name } = &self.identity;
+        if self.relation.is_some() && is_alterable(binder.catalog, &binder.environment, *database, name) {
+            Ok(())
+        } else {
+            Err(AlterFault::Unalterable { table: name.clone() })
+        }
+    }
+
+    /// The table, or a refusal of a view and a virtual table. `isRealTable` in `alter.c`.
+    fn ordinary_table(&self, change: TableEdit) -> Result<&'a Arc<Table>, AlterFault> {
+        match self.relation {
+            Some(Relation::Table(table)) => Ok(table),
+            other => {
+                let is_view = matches!(other, Some(Relation::View(_)));
+                Err(AlterFault::NoOrdinaryTable { change, is_view, name: self.identity.name.clone() })
+            }
+        }
+    }
+}
+
+/// The column that a statement names, for RENAME COLUMN and DROP COLUMN.
+fn find_column(binder: &Binder<'_>, table: &Table, name: &Name) -> Result<ColumnIndex, SchemaError> {
+    table.find_column(name.text()).ok_or_else(|| {
+        let span = name.span();
+        let written = binder.text.bytes.get(span.start..span.end).and_then(Text::new);
+        let written = written.unwrap_or_else(|| name.text().clone());
+        SchemaError::at(AlterFault::NoSuchColumn { written }, span.start)
+    })
+}
+
+/// Refuses a name of the rowid in a table that has one, also where a column has that name. `isRowidAlias` in `alter.c`.
+fn refuse_rowid_name(table: &Table, name: &Text, change: RowidEdit) -> Result<(), AlterFault> {
+    if table.has_rowid() && ROWID_NAMES.iter().any(|known| name.eq_ignore_case(&known_text(known))) {
+        return Err(AlterFault::RowidAlias { change, name: name.clone() });
+    }
+    Ok(())
 }

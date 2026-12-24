@@ -20,8 +20,9 @@ import { decodeText, toWordsSql } from '../values.mjs';
 
 const SEQUENCE_COUNT = 1000;
 const STATEMENTS_PER_SEQUENCE = 12;
-// Of the changes both programs refuse, the share for which SQLite may name another fault than the package does.
-const MOST_OTHER_FAULTS = 0.02;
+// Of the changes both programs refuse, the share for which SQLite may name another fault than the package does. Nearly
+// all are damaged statements whose syntax the package reads to the end before it looks at the schema.
+const MOST_OTHER_FAULTS = 0.025;
 // Of the changes, the smallest share that is carried out, so that the comparison is one of schemas and not of refusals.
 const FEWEST_TAKEN = 0.3;
 
