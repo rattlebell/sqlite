@@ -15,45 +15,49 @@ mod virtual_tables;
 use std::cmp::Ordering;
 
 use rattlebell__sqlite_format::{SchemaFormat, Value};
-use rattlebell__sqlite_vfs::SharedVfs;
 
 use crate::core::conversion::cast;
 use crate::core::operators::combined_limit;
 use crate::core::rowid::SeekBound;
 use crate::error::{StatementFailure, VmError};
+use crate::function::StatementMemory;
 use crate::machine::frame::Registers;
+use crate::machine::nested::CallingStatement;
 use crate::machine::run::cursors::record_in;
 use crate::machine::run::values::with_values;
-use crate::machine::session::Session;
+use crate::machine::run::virtual_tables::ScanPlan;
 use crate::machine::statement::Execution;
-use crate::machine::{MachineSettings, ProgressHook};
+use crate::machine::Machine;
 use crate::program::handle::Label;
 use crate::program::instruction::Instruction;
 use crate::program::{Program, Routine};
 use crate::step::{StatementId, Step};
-use crate::virtual_table::handle::MachineIdentity;
 
 /// What a run takes beside the state it changes.
 pub(crate) struct RunContext<'a> {
-    pub(crate) machine: &'a MachineIdentity,
     pub(crate) statement: StatementId,
     pub(crate) program: &'a Program,
     pub(crate) bindings: &'a [Value],
-    pub(crate) vfs: &'a SharedVfs,
-    pub(crate) settings: &'a MachineSettings,
+}
+
+impl RunContext<'_> {
+    /// The statement as a call of a virtual table takes it, with the memory of its run.
+    fn caller<'m>(&self, memory: &'m StatementMemory) -> CallingStatement<'m> {
+        CallingStatement { statement: self.statement, memory, encoding: self.program.encoding }
+    }
 }
 
 /// Runs the instructions of a statement up to its next row or its end, as `sqlite3VdbeExec` in `vdbe.c`. The caller
-/// ends the statement after `Step::Done` and after a failure.
+/// ends the statement after `Step::Done` and after a failure. A virtual table that it calls can run another statement
+/// of the machine within one instruction.
 pub(crate) fn run_to_next_row(
     context: &RunContext<'_>,
     execution: &mut Execution,
-    session: &mut Session,
-    mut progress: Option<&mut ProgressHook>,
+    machine: &mut Machine,
 ) -> Result<Step, StatementFailure> {
-    let mut run = Run { context, execution, session, record_format: None };
+    let mut run = Run { context, execution, machine, record_format: None };
     loop {
-        if let Some(hook) = &mut progress {
+        if let Some(hook) = &mut run.machine.progress {
             hook.count_instruction()?;
         }
         let instruction = run.take_instruction();
@@ -67,8 +71,8 @@ pub(crate) fn run_to_next_row(
 struct Run<'a> {
     context: &'a RunContext<'a>,
     execution: &'a mut Execution,
-    session: &'a mut Session,
-    /// The format of the records it makes, once it made one.
+    machine: &'a mut Machine,
+    /// The format of the records it makes, once it made one, until something may have changed that of a database.
     record_format: Option<SchemaFormat>,
 }
 
@@ -159,15 +163,16 @@ impl<'a> Run<'a> {
             Instruction::StartCoroutine { coroutine, at } => self.start_coroutine(*coroutine, *at),
             Instruction::Resume { coroutine, if_ended } => self.resume(*coroutine, *if_ended),
             Instruction::Yield { coroutine } => self.yield_back(*coroutine),
-            Instruction::EndCoroutine { coroutine } => return Ok(self.end_coroutine(*coroutine)?),
+            Instruction::EndCoroutine { coroutine } => return self.end_coroutine(*coroutine),
             Instruction::Invoke { routine, arguments, if_ignored, is_recursive } => {
                 self.invoke(*routine, *arguments, *if_ignored, *is_recursive)?;
             }
-            Instruction::Ignore => return Ok(self.ignore()?),
+            Instruction::Ignore => return self.ignore(),
             Instruction::Fail { clause, failure } => return Err(self.failure(*clause, failure)),
-            Instruction::Halt => return Ok(self.halt()?),
+            Instruction::Halt => return self.halt(),
             Instruction::EmitRow { values } => {
-                self.session.release_savepoint(statement)?;
+                self.machine.release_statement_savepoint(self.context.caller(&self.execution.memory))?;
+                self.execution.has_given_row = true;
                 self.execution.row = Some(*values);
                 return Ok(Some(Step::Row));
             }
@@ -183,7 +188,7 @@ impl<'a> Run<'a> {
                 self.registers().set(*into, value);
             }
             Instruction::Binary { operator, left, right, into } => {
-                let length_limit = self.context.settings.length_limit;
+                let length_limit = self.machine.settings.length_limit;
                 let registers = self.registers();
                 let (left, right) = (registers.value(*left), registers.value(*right));
                 let value = operator.apply(left, right, encoding, length_limit)?;
@@ -281,7 +286,7 @@ impl<'a> Run<'a> {
             }
             Instruction::Clear { cursor, count, is_counted } => self.clear(*cursor, *count, *is_counted)?,
             Instruction::CreateTree { database, kind, into } => {
-                let root = self.session.database_to_change(*database)?.trees_to_change().create_tree(*kind)?;
+                let root = self.machine.session.database_to_change(*database)?.trees_to_change().create_tree(*kind)?;
                 self.set_integer(*into, root.get().into());
             }
             Instruction::DropTree { database, root, into } => self.drop_tree(*database, *root, *into)?,
@@ -315,15 +320,22 @@ impl<'a> Run<'a> {
             Instruction::ClearRowSet { row_set } => self.row_set(*row_set).clear(),
 
             Instruction::VirtualConnect { table } => self.connect_table(*table)?,
-            Instruction::VirtualCreate { .. }
-            | Instruction::VirtualDestroy { .. }
-            | Instruction::VirtualFilter { .. }
-            | Instruction::VirtualNext { .. }
-            | Instruction::VirtualColumn { .. }
-            | Instruction::VirtualRowid { .. }
-            | Instruction::VirtualUpdate { .. }
-            | Instruction::VirtualRename { .. }
-            | Instruction::VirtualCheck { .. } => return Err(VmError::Failed.into()),
+            Instruction::VirtualCreate { table } => self.create_table(*table)?,
+            Instruction::VirtualDestroy { table } => self.destroy_table(*table)?,
+            Instruction::VirtualFilter { cursor, number, text, arguments, lists, if_none } => {
+                let plan = ScanPlan { number: *number, text: text.as_deref(), arguments: *arguments, lists };
+                self.filter_scan(*cursor, plan, *if_none)?;
+            }
+            Instruction::VirtualNext { cursor, to } => self.step_scan(*cursor, *to)?,
+            Instruction::VirtualColumn { cursor, column, column_use, into } => {
+                self.read_scan_column(*cursor, *column, *column_use, *into)?;
+            }
+            Instruction::VirtualRowid { cursor, into } => self.read_scan_rowid(*cursor, *into)?,
+            Instruction::VirtualUpdate { table, change, resolution, is_last_rowid } => {
+                self.change_table(*table, change, *resolution, *is_last_rowid)?;
+            }
+            Instruction::VirtualRename { table, name } => self.rename_table(*table, *name)?,
+            Instruction::VirtualCheck { table, is_quick, into } => self.check_table(*table, *is_quick, *into)?,
 
             Instruction::CallScalar { call, arguments, into } => self.call_scalar(*call, *arguments, *into)?,
             Instruction::StepAccumulator { accumulator, arguments, is_kept } => {
@@ -337,25 +349,28 @@ impl<'a> Run<'a> {
 
             Instruction::Transaction { action } => self.transact(action)?,
             Instruction::CountViolation { timing, amount } => {
-                self.session.count_violations(statement, *timing, *amount);
+                self.machine.session.count_violations(statement, *timing, *amount);
             }
-            Instruction::CheckViolations => self.session.check_violations(statement)?,
+            Instruction::CheckViolations => self.machine.session.check_violations(statement)?,
             Instruction::PublishChanges => {
-                self.session.publish_changes(self.execution.changes);
+                self.machine.session.publish_changes(self.execution.changes);
                 self.execution.changes = 0;
             }
-            Instruction::RequireNoOther { statements } => self.session.require_no_other(statement, *statements)?,
+            Instruction::RequireNoOther { statements } => {
+                self.machine.session.require_no_other(statement, *statements)?;
+            }
             Instruction::ReadHeader { database, field, into } => self.read_header(*database, *field, *into)?,
             Instruction::WriteHeader { database, field, value } => self.write_header(*database, *field, *value)?,
             Instruction::PageCount { database, into } => {
-                let count = self.session.database(*database)?.trees().pager().page_count();
+                let count = self.machine.session.database(*database)?.trees().pager().page_count();
                 self.set_integer(*into, count.into());
             }
             Instruction::CheckIntegrity { database, roots, budget, into } => {
                 self.check_integrity(*database, roots, *budget, *into)?;
             }
             Instruction::IncrementalVacuum { database, if_done } => {
-                let freed = self.session.database_to_change(*database)?.trees_to_change().incremental_vacuum(1)?;
+                let trees = self.machine.session.database_to_change(*database)?.trees_to_change();
+                let freed = trees.incremental_vacuum(1)?;
                 self.jump_if(freed == 0, *if_done);
             }
         }

@@ -1,0 +1,186 @@
+//! A module whose tables have their rows in memory and do in a call what a test has them do. It keeps nothing in the
+//! database, so a table of it needs no `CREATE`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_vm::{
+    CallError, ColumnDeclaration, ColumnUse, ConflictResolution, ConnectedTable, ConstructorCall, Creation,
+    FilterCall, HostStatement, IndexPlan, IndexQuestion, IntegrityCheck, Module, SubtypedValue, Table, TableChange,
+    TableDeclaration, TableScan, TableWriter, VirtualTable,
+};
+
+type OnPlan = dyn Fn(&IndexQuestion) -> Result<Option<IndexPlan>, CallError> + Send + Sync;
+type OnFilter = dyn Fn(&mut FilterCall<'_>, &mut dyn HostStatement) -> Result<(), CallError> + Send + Sync;
+type OnRow = dyn Fn(&str, usize) -> Result<(), CallError> + Send + Sync;
+type OnUpdate = dyn Fn(&TableChange<'_>) + Send + Sync;
+
+/// The module and its table in one. A copy stands for the same one.
+#[derive(Clone)]
+pub struct Shelf {
+    column_count: usize,
+    rows: Arc<Vec<Vec<SubtypedValue>>>,
+    on_plan: Arc<OnPlan>,
+    on_filter: Arc<OnFilter>,
+    on_row: Arc<OnRow>,
+    on_update: Arc<OnUpdate>,
+    /// Whether it has a part that writes it. A table of a sound module never changes its answer.
+    pub is_writable: Arc<AtomicBool>,
+    faults: Option<&'static str>,
+}
+
+impl Shelf {
+    /// A table of `rows`, the first of which has the rowid 1.
+    pub fn new(column_count: usize, rows: Vec<Vec<SubtypedValue>>) -> Shelf {
+        Shelf {
+            column_count,
+            rows: Arc::new(rows),
+            on_plan: Arc::new(|_| Ok(Some(IndexPlan::default()))),
+            on_filter: Arc::new(|_, _| Ok(())),
+            on_row: Arc::new(|_, _| Ok(())),
+            on_update: Arc::new(|_| {}),
+            is_writable: Arc::new(AtomicBool::new(false)),
+            faults: None,
+        }
+    }
+
+    /// The same one, whose best plan is what `job` says.
+    pub fn on_plan(
+        self,
+        job: impl Fn(&IndexQuestion) -> Result<Option<IndexPlan>, CallError> + Send + Sync + 'static,
+    ) -> Shelf {
+        Shelf { on_plan: Arc::new(job), ..self }
+    }
+
+    /// The same one, which does `job` as a scan begins.
+    pub fn on_filter(
+        self,
+        job: impl Fn(&mut FilterCall<'_>, &mut dyn HostStatement) -> Result<(), CallError> + Send + Sync + 'static,
+    ) -> Shelf {
+        Shelf { on_filter: Arc::new(job), ..self }
+    }
+
+    /// The same one, which does `job` in `next`, `column`, and `rowid`, by their name and the rowid the scan is at.
+    pub fn on_row(self, job: impl Fn(&str, usize) -> Result<(), CallError> + Send + Sync + 'static) -> Shelf {
+        Shelf { on_row: Arc::new(job), ..self }
+    }
+
+    /// The same one, which can be written and hands each change to `job` alone.
+    pub fn on_update(self, job: impl Fn(&TableChange<'_>) + Send + Sync + 'static) -> Shelf {
+        Shelf { on_update: Arc::new(job), is_writable: Arc::new(AtomicBool::new(true)), ..self }
+    }
+
+    /// The same one, whose check finds `faults`.
+    pub fn with_faults(self, faults: &'static str) -> Shelf {
+        Shelf { faults: Some(faults), ..self }
+    }
+
+    /// The table it has without a `CREATE`.
+    pub fn eponymous(self) -> Arc<VirtualTable> {
+        Arc::new(VirtualTable::eponymous(Arc::new(self)).unwrap())
+    }
+}
+
+impl Module for Shelf {
+    fn name(&self) -> &str {
+        "shelf"
+    }
+
+    fn connect(
+        &self,
+        _call: &ConstructorCall<'_>,
+        _host: &mut dyn HostStatement,
+    ) -> Result<ConnectedTable, CallError> {
+        let columns = (0..self.column_count).map(|column| ColumnDeclaration::new(format!("c{}", column))).collect();
+        Ok(ConnectedTable::new(Arc::new(self.clone()), TableDeclaration::new(columns)?)?)
+    }
+
+    fn creation(&self) -> Creation<'_> {
+        Creation::Connects
+    }
+}
+
+impl Table for Shelf {
+    fn best_index(&self, question: &IndexQuestion) -> Result<Option<IndexPlan>, CallError> {
+        (self.on_plan)(question)
+    }
+
+    fn open(&self, _host: &mut dyn HostStatement) -> Result<Box<dyn TableScan + Send>, CallError> {
+        Ok(Box::new(ShelfScan { shelf: self.clone(), place: 0 }))
+    }
+
+    fn writer(&self) -> Option<&(dyn TableWriter + Send + Sync)> {
+        if self.is_writable.load(Ordering::Relaxed) { Some(self) } else { None }
+    }
+
+    fn check_integrity(
+        &self,
+        _check: &IntegrityCheck<'_>,
+        _host: &mut dyn HostStatement,
+    ) -> Result<Option<String>, CallError> {
+        Ok(self.faults.map(str::to_string))
+    }
+}
+
+impl TableWriter for Shelf {
+    fn update(
+        &self,
+        change: &TableChange<'_>,
+        _resolution: ConflictResolution,
+        _host: &mut dyn HostStatement,
+    ) -> Result<Option<i64>, CallError> {
+        (self.on_update)(change);
+        Ok(None)
+    }
+}
+
+struct ShelfScan {
+    shelf: Shelf,
+    /// The place of the row it stands on, from 0 on.
+    place: usize,
+}
+
+impl ShelfScan {
+    fn has_row(&self) -> bool {
+        self.place < self.shelf.rows.len()
+    }
+
+    /// Does what the test asks for in a call at a row, which only a scan on one gets.
+    fn enter(&self, call: &str) -> Result<(), CallError> {
+        assert!(self.has_row(), "{} without a row", call);
+        (self.shelf.on_row)(call, self.place + 1)
+    }
+}
+
+impl TableScan for ShelfScan {
+    fn filter(&mut self, call: &mut FilterCall<'_>, host: &mut dyn HostStatement) -> Result<bool, CallError> {
+        (self.shelf.on_filter)(call, host)?;
+        self.place = 0;
+        Ok(self.has_row())
+    }
+
+    fn next(&mut self, _host: &mut dyn HostStatement) -> Result<bool, CallError> {
+        self.enter("next")?;
+        self.place += 1;
+        Ok(self.has_row())
+    }
+
+    fn column(
+        &mut self,
+        column: usize,
+        column_use: ColumnUse,
+        _host: &mut dyn HostStatement,
+    ) -> Result<SubtypedValue, CallError> {
+        self.enter("column")?;
+        Ok(match column_use {
+            ColumnUse::Read => self.shelf.rows[self.place][column].clone(),
+            ColumnUse::Unassigned => Value::Null.into(),
+        })
+    }
+
+    fn rowid(&mut self) -> Result<i64, CallError> {
+        self.enter("rowid")?;
+        Ok(self.place as i64 + 1)
+    }
+}

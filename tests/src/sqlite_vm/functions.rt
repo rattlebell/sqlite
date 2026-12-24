@@ -10,13 +10,14 @@ use rattlebell__sqlite_format::{Collation, Value, ValueRef};
 use rattlebell__sqlite_vfs::Vfs;
 use rattlebell__sqlite_vm::{
     integer_of, real_of, text_of, Accumulator, AccumulatorFunction, AggregateFunction, CallError, Condition,
-    FunctionCall, FunctionContext, Instruction, MachineSettings, RegisterRange, RowUse, RoutineBuilder, ScalarFunction,
-    SubtypedValue, ValueOrder, VmError, WindowAccumulator, WindowFunction,
+    FunctionCall, FunctionContext, HostStatement, Instruction, MachineSettings, Program, RegisterRange, RowUse,
+    RoutineBuilder, ScalarFunction, Step, SubtypedValue, TableFunction, ValueOrder, VmError, WindowAccumulator,
+    WindowFunction,
 };
 
 use super::support::{
     build_program, integer, integers, load_all, load_one, open_machine, open_machine_with, push_emit, remaining_rows,
-    row_of, run_program, text, Rows, NULL,
+    row_of, run_program, text, values_of, Rows, NULL,
 };
 
 pub fn run() {
@@ -26,6 +27,8 @@ pub fn run() {
     keep_subtypes();
     draw_random_values();
     stop_the_clock();
+    keep_a_memory();
+    keep_a_memory_within_a_statement();
     aggregate_rows();
     keep_the_row_of_min();
     move_a_window();
@@ -366,6 +369,122 @@ fn stop_the_clock() {
     // A new run asks anew too.
     machine.step(statement).unwrap();
     assert_eq!(row_of(&machine, statement), Some(vec![integer(40), integer(40)]));
+}
+
+/// What `counting` keeps in the memory of its statement.
+#[derive(Default)]
+struct Calls(i64);
+
+/// Counts a call and answers which one it is.
+fn count_call(context: &FunctionContext<'_>) -> i64 {
+    context.with_memory(|calls: &mut Calls| {
+        calls.0 += 1;
+        calls.0
+    })
+}
+
+/// Answers which call in the run of the statement it is.
+fn counting(name: &'static str) -> Arc<dyn ScalarFunction + Send + Sync> {
+    scalar(name, |call| Ok(Value::Integer(count_call(&call.context)).into()))
+}
+
+/// Gives out a row of the value of each function.
+fn push_calls_and_emit(routine: &mut RoutineBuilder, functions: &[Arc<dyn ScalarFunction + Send + Sync>]) {
+    let values = routine.registers(functions.len());
+    for (index, function) in functions.iter().enumerate() {
+        let call = routine.scalar_call(Arc::clone(function), Collation::Binary);
+        let (arguments, into) = (values.part(0, 0).unwrap(), values.get(index).unwrap());
+        routine.push(Instruction::CallScalar { call, arguments, into });
+    }
+    push_emit(routine, values);
+}
+
+/// The functions of a statement share a value for each type, from one row to the next and to the end of its run.
+/// `sqlite3_set_auxdata` with a negative argument.
+fn keep_a_memory() {
+    let (_, mut machine) = open_machine();
+    let program = build_program(&[], |routine| {
+        for _ in 0..2 {
+            push_calls_and_emit(routine, &[counting("first"), counting("second")]);
+        }
+    });
+    let rows: Rows = vec![vec![integer(1), integer(2)], vec![integer(3), integer(4)]];
+    let statement = machine.prepare(Arc::clone(&program));
+    let other = machine.prepare(program);
+    for row in &rows {
+        // Another statement has its own, also between two rows of this one.
+        assert_eq!(machine.step(statement), Ok(Step::Row));
+        assert_eq!(machine.step(other), Ok(Step::Row));
+        assert_eq!((row_of(&machine, statement).as_ref(), row_of(&machine, other).as_ref()), (Some(row), Some(row)));
+    }
+    // The next run begins anew, after the end of this one and after a reset in its middle.
+    assert_eq!(machine.step(statement), Ok(Step::Done));
+    assert_eq!(machine.step(statement), Ok(Step::Row));
+    machine.reset(statement).unwrap();
+    assert_eq!(remaining_rows(&mut machine, statement), Ok(rows));
+
+    // Each type has a value of its own.
+    let apart = scalar("apart", |call| {
+        let text = call.context.with_memory(|kept: &mut String| {
+            kept.push('x');
+            kept.clone()
+        });
+        Ok(Value::Text(text.into_bytes()).into())
+    });
+    let program = build_program(&[], |routine| {
+        push_calls_and_emit(routine, &[counting("first"), Arc::clone(&apart), counting("second"), apart]);
+    });
+    let row = vec![integer(1), text("x"), integer(2), text("xx")];
+    assert_eq!(run_program(&mut machine, program), Ok(vec![row]));
+
+    // One that is lent out already begins as its default, and what is put into that is lost.
+    let within = scalar("within", |call| {
+        let context = call.context;
+        let counts = context.with_memory(|calls: &mut Calls| {
+            calls.0 += 10;
+            (count_call(&context), count_call(&context), calls.0)
+        });
+        Ok(text(&format!("{:?}", counts)).into())
+    });
+    let program = build_program(&[], |routine| {
+        push_calls_and_emit(routine, &[counting("first"), within, counting("second")]);
+    });
+    let row = vec![integer(1), text("(1, 2, 11)"), integer(12)];
+    assert_eq!(run_program(&mut machine, program), Ok(vec![row]));
+}
+
+/// Counts its own call through the statement around it, and those of a program it runs there.
+struct CountWithin(Arc<Program>);
+
+impl TableFunction for CountWithin {
+    fn name(&self) -> &str {
+        "count_within"
+    }
+
+    fn call(&self, call: &FunctionCall<'_>, host: &mut dyn HostStatement) -> Answer {
+        let own = [count_call(&call.context), count_call(&host.context())];
+        let statement = host.prepare(Arc::clone(&self.0), Vec::new())?;
+        assert_eq!(host.step(statement)?, Step::Row);
+        let nested: Vec<Value> = values_of(host.row(statement).unwrap());
+        Ok(text(&format!("{:?} {:?} {}", own, nested, count_call(&host.context()))).into())
+    }
+}
+
+/// A statement that a virtual table runs within another one has a memory of its own.
+fn keep_a_memory_within_a_statement() {
+    let (_, mut machine) = open_machine();
+    let nested = build_program(&[], |routine| push_calls_and_emit(routine, &[counting("nested")]));
+    let program = build_program(&[], |routine| {
+        push_calls_and_emit(routine, &[counting("first")]);
+        let call = routine.table_call(Arc::new(CountWithin(nested)), Collation::Binary);
+        let into = routine.register();
+        let arguments = routine.registers(0);
+        routine.push(Instruction::CallScalar { call, arguments, into });
+        push_emit(routine, into);
+        push_calls_and_emit(routine, &[counting("last")]);
+    });
+    let rows = vec![vec![integer(1)], vec![text("[2, 3] [Integer(1)] 4")], vec![integer(5)]];
+    assert_eq!(run_program(&mut machine, program), Ok(rows));
 }
 
 /// `changes()`, `total_changes()`, and `last_insert_rowid()` in one text.

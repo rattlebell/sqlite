@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use std::collections::BTreeSet;
+use std::mem;
 
 use rattlebell__sqlite_btree::RowCursorId;
 use rattlebell__sqlite_format::{PageNumber, TreeKind, Value, ValueRef};
@@ -14,6 +15,8 @@ use crate::machine::session::Session;
 use crate::program::handle::{Register, RegisterRange, RoutineId};
 use crate::program::Routine;
 use crate::sorter::Sorter;
+use crate::step::StatementId;
+use crate::virtual_table::TableScan;
 
 /// The registers of a call. The builder has checked that each handle of the routine names some of them.
 pub(crate) struct Registers(Vec<SubtypedValue>);
@@ -73,6 +76,7 @@ pub(crate) enum CursorState {
     Table(OpenCursor<RowCursorId>),
     Index(OpenCursor<KeyPosition>),
     Sorter(Sorter),
+    Virtual(OpenScan),
 }
 
 impl CursorState {
@@ -80,16 +84,19 @@ impl CursorState {
     pub(crate) fn any(&mut self) -> Option<&mut AnyCursor> {
         match self {
             CursorState::Table(OpenCursor { any, .. }) | CursorState::Index(OpenCursor { any, .. }) => Some(any),
-            CursorState::Closed { .. } | CursorState::Sorter(_) => None,
+            CursorState::Closed { .. } | CursorState::Sorter(_) | CursorState::Virtual(_) => None,
         }
     }
 
     /// Stands on the row of NULLs until it moves. A sorter has no such row.
     pub(crate) fn set_null_row(&mut self) {
-        if let CursorState::Closed { is_on_null_row } = self {
-            *is_on_null_row = true;
-        } else if let Some(cursor) = self.any() {
-            cursor.set_null_row();
+        match self {
+            CursorState::Closed { is_on_null_row } => *is_on_null_row = true,
+            CursorState::Table(OpenCursor { any, .. }) | CursorState::Index(OpenCursor { any, .. }) => {
+                any.set_null_row();
+            }
+            CursorState::Sorter(_) => {}
+            CursorState::Virtual(scan) => scan.row = ScanRow::Null,
         }
     }
 
@@ -100,8 +107,44 @@ impl CursorState {
                 any.is_on_null_row()
             }
             CursorState::Sorter(_) => false,
+            CursorState::Virtual(scan) => scan.row == ScanRow::Null,
         }
     }
+
+    /// Drops the scan of a virtual table, which opens again with its next `VirtualFilter`, and answers the statements
+    /// it prepared, which end with it. Any other cursor stays as it is.
+    pub(crate) fn close_scan(&mut self) -> Vec<StatementId> {
+        let is_on_null_row = self.is_on_null_row();
+        match self {
+            CursorState::Virtual(scan) => {
+                let nested = mem::take(&mut scan.nested);
+                *self = CursorState::Closed { is_on_null_row };
+                nested
+            }
+            CursorState::Closed { .. } | CursorState::Table(_) | CursorState::Index(_) | CursorState::Sorter(_) => {
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// An open scan of a virtual table. It holds what a module made, so it has no comparison.
+pub(crate) struct OpenScan {
+    pub(crate) scan: Box<dyn TableScan + Send>,
+    pub(crate) row: ScanRow,
+    /// The statements that `Table::open` and the calls of the scan prepared.
+    pub(crate) nested: Vec<StatementId>,
+}
+
+/// What a scan stands on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanRow {
+    /// No row: it is past the last one, or a call of it failed.
+    None,
+    /// The row of NULLs that `SetNullRow` puts it on.
+    Null,
+    /// A row of the table.
+    Row,
 }
 
 /// The database a cursor stands in.
@@ -191,7 +234,13 @@ impl Frame {
         }
     }
 
-    /// Ends the call: closes its cursors and gives its ephemeral trees back for those of other calls.
+    /// Drops the scans of virtual tables and answers the statements they prepared, which end with them.
+    pub(crate) fn close_scans(&mut self) -> Vec<StatementId> {
+        self.cursors.iter_mut().flat_map(CursorState::close_scan).collect()
+    }
+
+    /// Ends the call, whose scans are closed: closes its other cursors and gives its ephemeral trees back for those of
+    /// other calls.
     pub(crate) fn end(mut self, session: &mut Session, ephemeral: &mut EphemeralTrees) -> Result<(), VmError> {
         for state in &mut self.cursors {
             if let Some(cursor) = state.any() {

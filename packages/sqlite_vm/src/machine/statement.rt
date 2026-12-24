@@ -1,5 +1,7 @@
 #![dialect(Rust)]
 
+use std::collections::BTreeMap;
+use std::mem;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
@@ -10,8 +12,11 @@ use crate::function::{Counters, StatementMemory};
 use crate::machine::frame::{Frame, Registers};
 use crate::machine::scratch::EphemeralTrees;
 use crate::machine::session::Session;
+use crate::program::declaration::TableAccess;
 use crate::program::handle::{RegisterRange, RoutineId};
 use crate::program::Program;
+use crate::step::{Row, StatementId};
+use crate::virtual_table::handle::{Connection, MachineIdentity};
 
 /// Where a statement stands.
 pub(crate) enum StatementState {
@@ -19,7 +24,7 @@ pub(crate) enum StatementState {
     Ready,
     /// It gave out a row, and its next step goes on.
     Running(Execution),
-    /// It came to its end or failed. Its next step begins it anew.
+    /// It came to its end or failed. Its next step begins it anew. So it stands too while a step of it runs.
     Finished,
     /// A rollback by another statement took what it was reading. Its next step says so, after which it is `Finished`.
     Aborted,
@@ -38,6 +43,11 @@ pub(crate) struct Execution {
     pub(crate) memory: StatementMemory,
     /// The registers of the main routine that hold the row it gave out last.
     pub(crate) row: Option<RegisterRange>,
+    /// Whether it gave out a row since it began, with which its savepoint went.
+    pub(crate) has_given_row: bool,
+    /// The connection of each virtual table, in the order of `Program::tables`. It holds them to its end, whatever
+    /// becomes of the handles. `None` stands for one the program itself connects, or that it dropped.
+    pub(crate) connections: Vec<Option<Connection>>,
 }
 
 /// A call that waits for one it made, with what comes back once that ends. `VdbeFrame`.
@@ -51,17 +61,29 @@ pub(crate) struct Caller {
 }
 
 impl Execution {
-    /// A run of `program` before its first instruction.
-    pub(crate) fn new(program: &Program, vfs: SharedVfs) -> Execution {
+    /// A run of `program` on `machine` before its first instruction. It fails where a virtual table is not as the
+    /// program needs it: `VmError::SchemaChanged` for one that is gone, or that is there before the program creates it.
+    pub(crate) fn new(program: &Program, vfs: SharedVfs, machine: &MachineIdentity) -> Result<Execution, VmError> {
+        let mut connections = Vec::with_capacity(program.tables.len());
+        for used in &program.tables {
+            connections.push(match used.access {
+                TableAccess::Connects => None,
+                TableAccess::Uses | TableAccess::Writes => Some(used.table.connection_for(machine)?),
+                TableAccess::Creates if used.table.is_unconnected() => None,
+                TableAccess::Creates => return Err(VmError::SchemaChanged),
+            });
+        }
         let main = &program.routines[RoutineId::MAIN.0];
-        Execution {
+        Ok(Execution {
             frame: Frame::new(RoutineId::MAIN, main, &[]),
             callers: Vec::new(),
             ephemeral: EphemeralTrees::new(vfs, program.encoding),
             changes: 0,
             memory: StatementMemory::default(),
             row: None,
-        }
+            has_given_row: false,
+            connections,
+        })
     }
 
     /// The registers of the main routine.
@@ -72,18 +94,22 @@ impl Execution {
         }
     }
 
-    /// Closes the cursors of every call on stored trees, which a rollback and the end of the statement need.
-    pub(crate) fn close_stored_cursors(&mut self, session: &mut Session) {
-        for caller in &mut self.callers {
-            caller.frame.close_stored_cursors(session);
-        }
-        self.frame.close_stored_cursors(session);
+    /// The frames of every call that runs.
+    pub(crate) fn frames(&mut self) -> impl Iterator<Item = &mut Frame> + '_ {
+        self.callers.iter_mut().map(|caller| &mut caller.frame).chain(std::iter::once(&mut self.frame))
     }
 
-    /// Leaves the calls that still run, as `closeAllCursors` in `vdbeaux.c` does before a statement ends, and answers
-    /// the changes counted for the statement. The counters are then those of the main routine.
-    pub(crate) fn leave(mut self, session: &mut Session) -> i64 {
-        self.close_stored_cursors(session);
+    /// Closes the cursors of every call on stored trees, which a rollback and the end of the statement need.
+    pub(crate) fn close_stored_cursors(&mut self, session: &mut Session) {
+        for frame in self.frames() {
+            frame.close_stored_cursors(session);
+        }
+    }
+
+    /// Leaves the calls that still run, whose cursors are closed, as `closeAllCursors` in `vdbeaux.c` does before a
+    /// statement ends, and answers the changes counted for the statement. The counters are then those of the main
+    /// routine.
+    pub(crate) fn leave_calls(&mut self, session: &mut Session) -> i64 {
         match self.callers.first() {
             Some(main) => {
                 main.restore_counters(session);
@@ -105,17 +131,95 @@ impl Caller {
 /// A program with the values of its parameters. It holds functions and open files, so it has no comparison.
 pub(crate) struct Statement {
     pub(crate) program: Arc<Program>,
-    /// One for each parameter, NULL at first.
+    /// One for each parameter, NULL at first. While a step runs it has them.
     pub(crate) bindings: Vec<Value>,
     pub(crate) state: StatementState,
     /// The text of its last failure.
     pub(crate) message: Option<String>,
+    /// The statement whose virtual table prepared it, or `None` for one of the application.
+    host: Option<StatementId>,
+    /// How many statements it is nested in.
+    pub(crate) depth: usize,
+    /// The first failure of a statement nested in it that ends it too, whatever the virtual table answers.
+    pub(crate) nested_failure: Option<StatementFailure>,
 }
 
 impl Statement {
-    /// Keeps the text of a failure and answers its error.
-    pub(crate) fn fail(&mut self, failure: StatementFailure) -> VmError {
-        self.message = Some(failure.message);
-        failure.error
+    /// The row of its last step, or `None` if it gave none.
+    pub(crate) fn row(&self) -> Option<Row<'_>> {
+        let StatementState::Running(execution) = &self.state else { return None };
+        execution.row.map(|row| Row { values: execution.frame.registers.range(row) })
+    }
+}
+
+/// The statements of a machine, those its virtual tables run within others among them.
+#[derive(Default)]
+pub(crate) struct StatementStore {
+    statements: BTreeMap<StatementId, Statement>,
+    last: u64,
+}
+
+impl StatementStore {
+    /// Takes in a program with the values of its parameters, for the application or nested in `host`.
+    pub(crate) fn add(
+        &mut self,
+        program: Arc<Program>,
+        bindings: Vec<Value>,
+        host: Option<StatementId>,
+    ) -> StatementId {
+        let depth = host.and_then(|host| self.statements.get(&host)).map_or(0, |host| host.depth + 1);
+        self.last += 1;
+        let id = StatementId(self.last);
+        let state = StatementState::Ready;
+        let statement = Statement { program, bindings, state, message: None, host, depth, nested_failure: None };
+        self.statements.insert(id, statement);
+        id
+    }
+
+    /// A statement, also a nested one.
+    pub(crate) fn get(&self, statement: StatementId) -> Option<&Statement> {
+        self.statements.get(&statement)
+    }
+
+    /// A statement to change, also a nested one.
+    pub(crate) fn get_mut(&mut self, statement: StatementId) -> Result<&mut Statement, VmError> {
+        self.statements.get_mut(&statement).ok_or(VmError::NoStatement)
+    }
+
+    /// A statement of the application. The id of a nested one names none to it.
+    pub(crate) fn of_application(&self, statement: StatementId) -> Option<&Statement> {
+        self.get(statement).filter(|found| found.host.is_none())
+    }
+
+    /// As `of_application`, to change it.
+    pub(crate) fn of_application_mut(&mut self, statement: StatementId) -> Result<&mut Statement, VmError> {
+        let found = self.get_mut(statement)?;
+        if found.host.is_none() { Ok(found) } else { Err(VmError::NoStatement) }
+    }
+
+    pub(crate) fn remove(&mut self, statement: StatementId) {
+        self.statements.remove(&statement);
+    }
+
+    /// The statements around one, the outermost first.
+    pub(crate) fn hosts_of(&self, statement: StatementId) -> Vec<StatementId> {
+        let mut hosts = Vec::new();
+        let mut next = self.get(statement).and_then(|statement| statement.host);
+        while let Some(host) = next {
+            hosts.push(host);
+            next = self.get(host).and_then(|host| host.host);
+        }
+        hosts.reverse();
+        hosts
+    }
+
+    /// Every statement with its id.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (StatementId, &Statement)> + '_ {
+        self.statements.iter().map(|(id, statement)| (*id, statement))
+    }
+
+    /// Takes the failure that a statement nested in this one left for it.
+    pub(crate) fn take_nested_failure(&mut self, statement: StatementId) -> Option<StatementFailure> {
+        mem::take(&mut self.statements.get_mut(&statement)?.nested_failure)
     }
 }
