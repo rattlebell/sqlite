@@ -11,7 +11,8 @@ import { findDamage, openPlannerSession, startDatabase } from './sessions.mjs';
 // - databaseCount and statementCount: how many databases, and how many statements over each.
 // - fewestTaken: the smallest share of the statements that sqlite3 takes, so that the comparison is one of rows and not
 //   of refusals.
-// - buildDatabase(random, encoding): a database, whose field setup holds the statements that fill it.
+// - buildDatabase(random, encoding): a database, whose field setup holds the statements that fill it, and autoVacuum
+//   its mode, if it has one.
 // - openSession(bench): the session, for a kind that needs more than openPlannerSession opens.
 // - compareOver(session, { random, database, encoding, statementCount }): runs the statements over one database and
 //   gives { takenCount, differences }. It leaves no transaction open in the package.
@@ -31,13 +32,14 @@ const compareSessions = async (bench, kind, { seed, random, encoding }) =>
   {
     bench.restartSteps(`seed ${seed}`, `${unit} ${i}`);
     const database = buildDatabase(random, encoding);
-    await startDatabase(session, { encoding: encoding, setup: database.setup });
+    const { autoVacuum, setup } = database;
+    await startDatabase(session, { encoding: encoding, autoVacuum: autoVacuum, setup: setup });
     const compared = await compareOver(session, {
       random: random, database: database, encoding: encoding, statementCount: statementCount,
     });
     takenCount += compared.takenCount;
     differences.push(...[...compared.differences, ...(await findDamage(session))].map((difference) =>
-      `seed ${seed}, ${unit} ${i} in ${encoding}: ${database.setup.join(';\n')}\n${difference}`));
+      `seed ${seed}, ${unit} ${i} in ${encoding}: ${setup.join(';\n')}\n${difference}`));
   }
 
   bench.restartSteps(`seed ${seed}`);

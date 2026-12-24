@@ -1,0 +1,101 @@
+#![dialect(Rust)]
+
+//! The filling of indexes, new ones and those of REINDEX.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{BoundIndex, BoundTable};
+use rattlebell__sqlite_vm::{Condition, ConflictClause, IndexSource, Instruction, KeySource, Root};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::upkeep::RefilledIndex;
+use crate::write::change::parts::parts_of_entries;
+use crate::write::change::row::entry_affinities;
+use crate::write::key::{columns_of_entries, stored_root};
+use crate::write::record::entry_terms;
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::TableRow;
+
+/// An index whose entries come from the rows of its table.
+pub(crate) struct FilledIndex<'w> {
+    pub(crate) table: &'w Arc<BoundTable>,
+    /// The definition gives every value of it. The table need not know it yet.
+    pub(crate) index: &'w BoundIndex,
+    pub(crate) root: Root,
+    /// Whether the tree has entries, which go first.
+    pub(crate) is_refilled: bool,
+}
+
+impl RoutineWriter<'_> {
+    /// Fills indexes anew, one after the other. `sqlite3Reindex` in `build.c`.
+    pub(crate) fn refill_indexes(&mut self, indexes: &[RefilledIndex]) -> Result<(), PlanError> {
+        let parts = parts_of_entries(indexes.iter().filter_map(RefilledIndex::bound_index));
+        self.statement.definitions.count_change_parts(parts)?;
+        indexes.iter().try_for_each(|refilled| self.refill_index(refilled))
+    }
+
+    /// Fills an index of a table anew. `reindexTable` in `build.c`.
+    fn refill_index(&mut self, refilled: &RefilledIndex) -> Result<(), PlanError> {
+        let RefilledIndex { table, index: place } = refilled;
+        let rows = self.cursor_on(table)?;
+        // Otherwise the statement is refused in the end.
+        if !self.statement.definitions.has_entry(&TableRow::at(table, rows)?, *place)? {
+            return Ok(());
+        }
+        let index = refilled.bound_index().ok_or(PlanErrorKind::Inconsistent)?;
+        let root = stored_root(index.index.root)?;
+        self.fill_index(&FilledIndex { table, index, root, is_refilled: true })
+    }
+
+    /// Makes the entry of each row, sorts them, and puts them in. Two rows with one key end the statement where the
+    /// index is unique. `sqlite3RefillIndex` in `build.c`.
+    pub(crate) fn fill_index(&mut self, filled: &FilledIndex<'_>) -> Result<(), PlanError> {
+        let FilledIndex { table, index, root, is_refilled } = *filled;
+        let key = columns_of_entries(table, index)?;
+        let term_count = entry_terms(&index.index).count();
+        let sorter = self.code.sorter(key.iter().map(|column| column.order.clone()).collect(), term_count);
+        let record = self.code.register();
+        let rows = self.cursor_on(table)?;
+        self.walk(rows, |writer, labels| {
+            let row = TableRow::at(table, rows)?;
+            let values = writer.write_sound_entry(&row, index, term_count, labels.next_row)?;
+            let affinities = Some(entry_affinities(table, index));
+            writer.code.push(Instruction::MakeRecord { values, affinities, into: record });
+            writer.code.push(Instruction::SorterInsert { sorter, record });
+            Ok(())
+        })?;
+
+        let database = table.database;
+        if is_refilled {
+            // Only now, since a table WITHOUT ROWID is one of its indexes itself.
+            self.code.push(Instruction::ClearTree { database, root, is_counted: false });
+        }
+        let cursor = self.code.filling_cursor(IndexSource::Stored { database, root, key }, term_count);
+        let (each_entry, end) = (self.code.label(), self.code.label());
+        self.code.push(Instruction::Sort { sorter, if_empty: end });
+        self.code.place(each_entry);
+        self.code.push(Instruction::RowData { cursor: sorter.into(), into: record });
+        self.code.push(Instruction::InsertKey { cursor, record, is_counted: false });
+        if index.index.uniqueness.is_none() {
+            self.code.push(Instruction::NextSorted { sorter, to: each_entry });
+        } else {
+            let key = self.read_columns(sorter.into(), 0..index.index.key.len())?;
+            let compared = self.code.label();
+            self.code.push(Instruction::NextSorted { sorter, to: compared });
+            self.code.push(Instruction::Jump { to: end });
+            self.code.place(compared);
+            // A key with a NULL equals no other one.
+            self.code.push(Instruction::JumpIf { condition: Condition::AnyNull { registers: key }, to: each_entry });
+            self.code.push(Instruction::CompareKey {
+                left: KeySource::Sorted(sorter),
+                right: key,
+                if_less: Some(each_entry),
+                if_equal: None,
+                if_greater: Some(each_entry),
+            });
+            self.fail_by_key(table, index, ConflictClause::Abort)?;
+        }
+        self.code.place(end);
+        Ok(())
+    }
+}
