@@ -12,7 +12,7 @@ use rattlebell__sqlite_vm::DatabaseId;
 use crate::bind::common_table::{FoundTable, OwnTable, Reach};
 use crate::bind::join::Equality;
 use crate::bind::query::{BoundResults, ExpandedSelect, InnerExpansion, Nested, NestedQuery};
-use crate::bind::result_name::{column_definitions, unique_names, view_names};
+use crate::bind::result_name::{column_definitions, lacking_collation, unique_names, view_names};
 use crate::bind::star::{joined_columns, JoinedNames};
 use crate::bind::Permission;
 use crate::binder::{
@@ -200,7 +200,7 @@ impl<'a> Binder<'a> {
     }
 
     /// `(SELECT …)`
-    fn query_source(
+    pub(crate) fn query_source(
         &mut self,
         select: ExpandedSelect<'a>,
         alias: Option<&'a Name>,
@@ -455,12 +455,20 @@ impl<'a> Binder<'a> {
     ) -> Nested<(Vec<BoundSource>, Vec<VisibleSource>)> {
         let mut bound = Vec::with_capacity(sources.len());
         let mut visible = Vec::with_capacity(sources.len());
+        let mut type_fault = None;
         for source in sources {
             let query = self.bind_query_of(source)?;
+            // SQLite looks up no type for a text that ALTER TABLE reads.
+            if !self.is_renaming() {
+                let lacking = query.as_ref().and_then(|query| lacking_collation(&query.results.select));
+                type_fault = lacking.or(type_fault);
+            }
             let (source, seen) = self.bind_source(source, query)?;
             bound.push(source);
             visible.push(seen);
         }
+        // Those within the sources come before.
+        self.type_fault = type_fault.map(Box::new).or(self.type_fault.take());
         Ok((bound, visible))
     }
 
@@ -569,6 +577,7 @@ impl<'a> Binder<'a> {
             owner: Some(TextOwner { object: ObjectKind::View, name: &view.name, database }),
             cause: Some(cause),
             takes_quoted_strings: self.environment.settings.takes_quoted_strings_in_statements,
+            plain_rows_from: 0,
         };
         Box::new(OuterText {
             text: std::mem::replace(&mut self.text, text),
@@ -661,7 +670,9 @@ impl<'a> Binder<'a> {
         let bound = self.bind_view_query(view);
         self.restore_late_fault(outer_fault);
         self.scopes = outer_scopes;
-        Ok(describe_results(view, &bound?.results))
+        let query = bound?;
+        self.end_type_faults()?;
+        Ok(describe_results(view, &query.results)?)
     }
 
     /// What the module of a virtual table of the schema makes of it.
@@ -755,14 +766,15 @@ impl<'a> Binder<'a> {
     }
 
     /// A virtual table takes as many arguments as it has hidden columns, and a common table none within its own query.
-    /// `sqlite3WhereTabFuncArgs` in `whereexpr.c`.
+    /// SQLite counts them before it writes the program for anything in the query. `sqlite3WhereTabFuncArgs` in
+    /// `whereexpr.c`.
     pub(crate) fn check_arguments(&mut self, sources: &[ExpandedSource<'a>], bound: &[BoundSource]) {
         for (source, bound) in sources.iter().zip(bound) {
             match (&bound.kind, source.written) {
-                (BoundSourceKind::Virtual { table, arguments }, _) => {
+                (BoundSourceKind::Virtual { table, .. }, _) => {
                     let columns = &table.declared.declared.table().columns;
                     let maximum = columns.iter().filter(|column| column.is_hidden).count();
-                    if arguments.len() > maximum {
+                    if source.arguments.is_some_and(|arguments| arguments.len() > maximum) {
                         let table = table.name.clone();
                         self.note_late_fault(QueryFault::TooManyArguments { table, maximum }.into());
                     }
@@ -832,7 +844,8 @@ impl<'a> WrittenTable<'a> {
 }
 
 /// The columns of a view whose query gives these.
-fn describe_results(view: &View, results: &BoundResults) -> ViewDescription {
+fn describe_results(view: &View, results: &BoundResults) -> Result<ViewDescription, SchemaError> {
+    let definitions = column_definitions(results, None)?;
     let names = if view.columns.is_empty() {
         view_names(&results.descriptions)
     } else {
@@ -842,20 +855,19 @@ fn describe_results(view: &View, results: &BoundResults) -> ViewDescription {
     let is_counted_right = names.len() == results.select.columns.len();
     let named = Arc::new(VisibleColumns::new(named_columns(names)));
     if !is_counted_right {
-        return ViewDescription { columns: named.clone(), read_columns: named };
+        return Ok(ViewDescription { columns: named.clone(), read_columns: named });
     }
-    let definitions = column_definitions(results, None);
-    ViewDescription {
+    Ok(ViewDescription {
         columns: typed_columns(&named, &definitions),
         read_columns: typed_columns(&named, &results.select.columns),
-    }
+    })
 }
 
 /// The query of a view whose columns alone are looked for.
 fn empty_query() -> BoundSelect {
     BoundSelect {
         columns: Vec::new(),
-        first: BoundCore::Values(Vec::new()),
+        first: BoundCore::nothing(),
         compounds: Vec::new(),
         compound_collations: Vec::new(),
         order_by: Vec::new(),

@@ -1,0 +1,169 @@
+#![dialect(Rust)]
+
+//! What SQLite refuses while it still parses, and so before it looks at any table: names that two common tables or a
+//! window have, and what is wrong with the rows of VALUES that it computes meanwhile. A CREATE VIEW and a CREATE TRIGGER
+//! find it too, though they look at nothing else in their queries.
+
+use rattlebell__sqlite_syntax::{CommonTable, Expression, Limit, ParseErrorKind, Select, SelectCore, TriggerStep};
+
+use crate::bind::common_table::duplicate_common_table;
+use crate::bind::values::{place_of, ValueRows};
+use crate::bind::window::NamedWindows;
+use crate::binder::Binder;
+use crate::bound::query::RowForm;
+use crate::error::query::QueryFault;
+use crate::error::{SchemaError, SchemaErrorKind};
+use crate::walk::{
+    core_at, walk_change, walk_expression, walk_select, walk_trigger_step, ChangeStatement, Node, Step, Visitor,
+};
+
+/// Looks for the fault that stands first in the text.
+struct WrittenFaults<'b, 'a> {
+    binder: &'b mut Binder<'a>,
+    /// Whether it computes the rows of routines for their faults, which is the work of binding them.
+    computes_rows: bool,
+    /// The first fault so far with its place.
+    first: Option<(usize, SchemaError)>,
+}
+
+impl<'a> Binder<'a> {
+    /// Refuses a query for the names in it, and for rows of a routine that have not the same length. What else is wrong
+    /// with such rows comes up where they are bound.
+    pub(crate) fn check_written(&mut self, select: &'a Select) -> Result<(), SchemaError> {
+        let mut faults = WrittenFaults { binder: self, computes_rows: false, first: None };
+        walk_select(select, &mut faults)?;
+        faults.raise()
+    }
+
+    /// The same for a statement that changes rows.
+    pub(crate) fn check_written_change(&mut self, statement: ChangeStatement<'a>) -> Result<(), SchemaError> {
+        let mut faults = WrittenFaults { binder: self, computes_rows: false, first: None };
+        faults.look_at_common_tables(statement.common_tables());
+        walk_change(statement, &mut faults)?;
+        faults.raise()
+    }
+
+    /// Refuses a query for all that SQLite finds in it while it parses.
+    pub(crate) fn check_parsed(&mut self, select: &'a Select) -> Result<(), SchemaError> {
+        let mut faults = WrittenFaults { binder: self, computes_rows: true, first: None };
+        walk_select(select, &mut faults)?;
+        faults.raise()
+    }
+
+    /// The same for the condition of a new trigger.
+    pub(crate) fn check_parsed_condition(&mut self, condition: &'a Expression) -> Result<(), SchemaError> {
+        let mut faults = WrittenFaults { binder: self, computes_rows: true, first: None };
+        walk_expression(condition, &mut faults)?;
+        faults.raise()
+    }
+
+    /// The same for the statements of a new trigger.
+    pub(crate) fn check_parsed_steps(&mut self, steps: &'a [TriggerStep]) -> Result<(), SchemaError> {
+        let mut faults = WrittenFaults { binder: self, computes_rows: true, first: None };
+        steps.iter().try_for_each(|step| walk_trigger_step(step, &mut faults))?;
+        faults.raise()
+    }
+
+    /// The fault that SQLite finds in the rows of a routine as it writes the program for them.
+    fn fault_of_routine(&mut self, routine: &ValueRows<'a>) -> Option<SchemaError> {
+        let outer_fault = self.take_late_fault();
+        self.ask_for_select();
+        let bound = self.bind_routine(routine);
+        let late_fault = self.take_late_fault();
+        self.restore_late_fault(outer_fault);
+        bound.err().map(|fault| *fault).or(late_fault.map(|fault| *fault.error))
+    }
+}
+
+impl<'a> WrittenFaults<'_, 'a> {
+    fn look_at_common_tables(&mut self, with: &[CommonTable]) {
+        if let Some(name) = duplicate_common_table(with) {
+            let fault = QueryFault::DuplicateCommonTable { table: name.text().clone() };
+            self.note(name.span().start, fault.into());
+        }
+    }
+
+    /// Gives how many queries SQLite makes of the rows.
+    fn look_at_rows(&mut self, rows: &'a [Vec<Expression>]) -> Result<usize, SchemaError> {
+        let rows: Vec<&'a [Expression]> = rows.iter().map(|row| &row[..]).collect();
+        let mut splitter = self.binder.row_splitter();
+        let split = splitter.split(&rows);
+        self.binder.charge(splitter.visited())?;
+        let mut query_count = 0;
+        for rows in &split? {
+            query_count += rows.query_count();
+            if rows.form == RowForm::Queries {
+                continue;
+            }
+            if let Some(row) = rows.find_unequal() {
+                self.note(place_of(row), QueryFault::UnequalValues.into());
+            } else if self.computes_rows {
+                match self.binder.fault_of_routine(rows) {
+                    Some(fault) if fault.kind == SchemaErrorKind::TooLarge => return Err(fault),
+                    Some(fault) => self.note(rows.rows.first().map_or(0, |row| place_of(row)), fault),
+                    None => {}
+                }
+            }
+        }
+        Ok(query_count)
+    }
+
+    /// The parser counts the rows of VALUES at the start of a compound for one query, which only the look at their values
+    /// tells. SQLite counts no compound that ends with a single query of VALUES. `parserDoubleLinkSelect` in `parse.y`.
+    fn look_at_length(&mut self, select: &'a Select, first_count: usize, last_count: Option<usize>) {
+        let maximum = self.binder.environment.settings.limits.get(Limit::CompoundTerms) as usize;
+        let SelectCore::Values(rows) = &select.first else {
+            return;
+        };
+        if maximum > 0 && last_count != Some(1) && first_count + select.compounds.len() > maximum {
+            let end = rows.last().map_or(0, |row| place_of(row));
+            self.note(end, ParseErrorKind::TooManyCompoundTerms.into());
+        }
+    }
+
+    fn raise(self) -> Result<(), SchemaError> {
+        self.first.map_or(Ok(()), |(_, fault)| Err(fault))
+    }
+
+    fn note(&mut self, place: usize, fault: SchemaError) {
+        if self.first.as_ref().is_none_or(|(first, _)| place < *first) {
+            self.first = Some((place, fault));
+        }
+    }
+}
+
+impl<'a> Visitor<'a> for WrittenFaults<'_, 'a> {
+    type Stop = SchemaError;
+
+    fn visit(&mut self, node: Node<'a>) -> Result<Step, SchemaError> {
+        let Node::Select(select) = node else {
+            return Ok(Step::Into);
+        };
+        self.look_at_common_tables(&select.with);
+        let mut first_count = 1;
+        let mut last_count = None;
+        for place in 0..=select.compounds.len() {
+            let query = match core_at(select, place) {
+                SelectCore::Values(rows) => {
+                    let query_count = self.look_at_rows(rows)?;
+                    last_count = Some(query_count);
+                    if place == 0 {
+                        first_count = query_count;
+                    }
+                    continue;
+                }
+                SelectCore::Query(query) => query,
+            };
+            last_count = None;
+            if let Some((window, _)) = query.windows.split_first() {
+                if let Err(fault) = NamedWindows::read(&query.windows, self.binder.text.bytes) {
+                    self.note(window.name.span().start, fault.into());
+                }
+            }
+        }
+        if !select.compounds.is_empty() {
+            self.look_at_length(select, first_count, last_count);
+        }
+        Ok(Step::Into)
+    }
+}

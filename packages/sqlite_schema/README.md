@@ -229,6 +229,8 @@ the parser has them:
   in `EXISTS (SELECT (1, 2))`, in the ORDER BY of a query behind EXISTS, in `WHERE ((1, 2), 3) = ((1, 2), 3)`, or for a
   column that an INSERT names twice. So is a comparison by a collation that is not there, even where the planner finds
   the rows by their INTEGER PRIMARY KEY.
+- **A view with a column whose collation is not there** is refused by every statement and pragma that asks for its
+  columns. SQLite remembers the columns, so it refuses only the first one and takes those behind it.
 - **Two queries that SQLite refuses once it rewrites their windows** are taken. In
   `SELECT 2, row_number() OVER () FROM t GROUP BY 1` it reads the constant 2 as the number of a result, which is not
   there. In `SELECT sum(count(*)) OVER () FROM t HAVING 1` it finds no aggregate for the HAVING.

@@ -10,31 +10,28 @@
 //! keeps little on the stack: it hands boxes on, and leaves the work on the bound operands to functions of their own.
 
 use rattlebell__sqlite_format::Value;
-use rattlebell__sqlite_functions::Stability;
 use rattlebell__sqlite_syntax::{
     BinaryOperator as WrittenOperator, CaseBranch, ColumnReference, Expression, ExpressionKind, FunctionCall, InSet,
-    Like, Literal, ObjectKind, ObjectName, Parameter, ParseErrorKind, Raise, ResultColumnKind, Select, SelectCore, Span,
-    Text, UnaryOperator as WrittenUnary,
+    Like, Literal, ObjectKind, Parameter, ParseErrorKind, Raise, ResultColumnKind, Select, SelectCore, Span, Text,
+    UnaryOperator as WrittenUnary,
 };
 use rattlebell__sqlite_vm::{Affinity, BinaryOperator, Comparison, UnaryOperator};
 
 use crate::bind::column::{truth_of_name, NameMeaning};
 use crate::bind::comparison::{last_result, row_fault, value_count};
-use crate::bind::function::{takes_one_row, WrittenCall};
+use crate::bind::function::WrittenCall;
+use crate::bind::height::values_of_row;
 use crate::bind::literal::number_value;
 use crate::bind::parse_time::{is_query_set, Conjunct, ParseTime};
+use crate::bind::query::NestedQuery;
 use crate::binder::{Binder, LateFault, Place, Scope};
 use crate::bound::expression::{
     BoundBetween, BoundBranch, BoundCase, BoundComparison, BoundExpression, BoundExpressionKind, BoundIn, BoundInSet,
     BoundRaise, BoundSubquery, ExpressionCollation,
 };
-use crate::bound::query::{BoundCore, BoundQuery, BoundResultColumn, BoundSelect};
 use crate::definition::affinity::affinity_of;
-use crate::definition::names::known_text;
-use crate::environment::Functions;
 use crate::error::name::{NameFault, ProhibitedPart};
 use crate::error::{SchemaError, SchemaErrorKind};
-use crate::walk::{walk_expression, Node, Step, Visitor};
 
 /// How deep expressions may nest, with those of the views and the queries around them. A statement alone never nests
 /// deeper, since the tree of the parser does not, but views and aliases put one text into another.
@@ -49,15 +46,6 @@ enum Side {
     Left,
     Right,
 }
-
-/// Looks for what makes an expression no constant. `sqlite3ExprIsConstant` in `expr.c`.
-struct VariableSearch<'e> {
-    functions: &'e dyn Functions,
-    visited: usize,
-}
-
-/// That a search found something.
-struct Found;
 
 impl<'a> Binder<'a> {
     /// Binds the names in an expression over the scopes that are in reach. It gives one value.
@@ -322,7 +310,7 @@ impl<'a> Binder<'a> {
     ) -> Result<T, Box<SchemaError>> {
         let mut parser = ParseTime::new(self.text.bytes, self.is_renaming());
         let answer = ask(&mut parser);
-        self.charge(parser.visited())?;
+        self.charge(parser.steps())?;
         answer.map_err(|kind| Box::new(kind.into()))
     }
 
@@ -390,14 +378,6 @@ impl<'a> Binder<'a> {
         }
         self.restore_late_fault(earlier_fault.or(left_fault).or(right_fault));
         Ok(())
-    }
-
-    /// Whether SQLite knows while it parses that an expression is a constant without a COLLATE in it.
-    fn is_plain_constant(&mut self, expression: &'a Expression) -> Result<bool, Box<SchemaError>> {
-        let mut search = VariableSearch { functions: self.environment.functions, visited: 0 };
-        let is_constant = walk_expression(expression, &mut search).is_ok();
-        self.charge(search.visited)?;
-        Ok(is_constant)
     }
 
     /// `x IS NULL`. Of a number, a text, or a blob SQLite knows it while it parses.
@@ -505,7 +485,9 @@ impl<'a> Binder<'a> {
 
     /// An error about an expression, at the place SQLite gives for it.
     fn fault_in(&mut self, fault: NameFault, expression: &'a Expression) -> Box<SchemaError> {
-        let offset = if self.is_from_schema() { None } else { self.first_offset(expression) };
+        // SQLite looks for it together with the names, which it never looks at in a computed row.
+        let is_computed = self.scopes.last().is_some_and(|scope| scope.place == Place::ComputedRow);
+        let offset = if self.is_from_schema() || is_computed { None } else { self.first_offset(expression) };
         Box::new(SchemaError { kind: fault.into(), offset })
     }
 
@@ -588,10 +570,13 @@ impl<'a> Binder<'a> {
                 return self.bind_in_query(operand, set, is_negated);
             }
         };
-        match &values[..] {
-            [value] if self.is_plain_constant(value)? => self.bind_in_constant(operand, value, is_negated),
-            _ => self.bind_in_list(operand, values, is_negated),
+        if let [value] = &values[..] {
+            let functions = self.environment.functions;
+            if self.at_parse_time(|parser| parser.is_compared(operand, value, functions))? {
+                return self.bind_in_constant(operand, value, is_negated);
+            }
         }
+        self.bind_in_list(operand, values, is_negated)
     }
 
     /// `x IN (SELECT …)`, and what SQLite makes such a query of. It looks at the query first.
@@ -612,7 +597,7 @@ impl<'a> Binder<'a> {
             return Err(self.fault_in(fault, operand));
         }
         let bound = match set {
-            InSet::List(rows) => self.bind_rows(rows).map(Box::new).map_err(Box::new),
+            InSet::List(rows) => self.bind_rows(rows),
             InSet::Table { name, arguments } => self.table_as_query(name, arguments),
             InSet::Select(select) => self.bind_subquery(select),
         };
@@ -717,60 +702,10 @@ impl<'a> Binder<'a> {
         bound
     }
 
-    /// The rows of `(a, b) IN ((1, 2), (3, 4))` as VALUES, the last one looked at first. A single row is a query of its
-    /// own, whose aggregates go over one row. `sqlite3ExprListToValues` in `expr.c`.
-    fn bind_rows(&mut self, rows: &'a [Expression]) -> Result<BoundSubquery, SchemaError> {
-        let id = self.next_query();
-        let mut scope = Scope::new(Place::Statement);
-        scope.query = (rows.len() == 1).then_some(id);
-        scope.allows_aggregates = true;
-        scope.allows_windows = true;
-        let (mut bound, scope) = self.within_scope(scope, |binder| {
-            let mut bound = Vec::with_capacity(rows.len());
-            for row in rows.iter().rev() {
-                let values: Vec<&'a Expression> = match &row.kind {
-                    ExpressionKind::Row(values) => values.iter().collect(),
-                    _ => vec![row],
-                };
-                bound.push(binder.bind_values(&values).map_err(|fault| *fault)?);
-            }
-            Ok(bound)
-        })?;
-        bound.reverse();
-        let last = bound.last().map_or(&[][..], |row| &row[..]);
-        let columns = last.iter().zip(1..).map(|(value, number)| BoundResultColumn {
-            name: known_text(&format!("column{}", number)),
-            declared_type: None,
-            affinity: value.affinity,
-            collation: value.collation.clone(),
-        });
-        let columns = columns.collect();
-        let first = match bound.pop() {
-            Some(results) if bound.is_empty() => BoundCore::Query(Box::new(BoundQuery {
-                id,
-                is_distinct: false,
-                sources: Vec::new(),
-                results,
-                filter: None,
-                group_by: Vec::new(),
-                having: None,
-                is_aggregate: scope.has_aggregate,
-            })),
-            last => {
-                bound.extend(last);
-                BoundCore::Values(bound)
-            }
-        };
-        let query = BoundSelect {
-            columns,
-            first,
-            compounds: Vec::new(),
-            compound_collations: Vec::new(),
-            order_by: Vec::new(),
-            limit: None,
-            recursion: None,
-        };
-        Ok(BoundSubquery { query, is_correlated: scope.is_correlated })
+    /// The rows of `(a, b) IN ((1, 2), (3, 4))`.
+    fn bind_rows(&mut self, rows: &'a [Expression]) -> Result<Box<BoundSubquery>, Box<SchemaError>> {
+        let expanded = self.rows_as_query(rows.iter().map(values_of_row).collect());
+        self.bind_nested(&expanded).map(NestedQuery::into_subquery)
     }
 
     fn bind_row_value(&mut self, values: &'a [Expression]) -> Bound {
@@ -937,38 +872,6 @@ impl<'a> Binder<'a> {
             _ => false,
         };
         is_misused.then(|| self.refuse_row(expression))
-    }
-}
-
-impl<'a> Visitor<'a> for VariableSearch<'_> {
-    type Stop = Found;
-
-    fn visit(&mut self, node: Node<'a>) -> Result<Step, Found> {
-        self.visited += 1;
-        let Node::Expression(expression) = node else {
-            return Err(Found);
-        };
-        let is_constant = match &expression.kind {
-            ExpressionKind::Column(reference) => truth_of_name(reference).is_some(),
-            ExpressionKind::Function(call) if call.over.is_some() || call.filter.is_some() => false,
-            ExpressionKind::Raise(_)
-            | ExpressionKind::Exists(_)
-            | ExpressionKind::Subquery(_)
-            | ExpressionKind::Collate { .. } => false,
-            ExpressionKind::In { operand, set, .. } => !is_query_set(operand, set),
-            _ => WrittenCall::of_expression(expression).is_none_or(|call| self.is_steady(&call)),
-        };
-        if is_constant { Ok(Step::Into) } else { Err(Found) }
-    }
-}
-
-impl VariableSearch<'_> {
-    /// Whether the function of a call gives the same value throughout a statement.
-    fn is_steady(&self, call: &WrittenCall<'_>) -> bool {
-        let found = call.find_function(self.functions);
-        found.is_ok_and(|function| {
-            takes_one_row(function) && function.properties().stability != Stability::Volatile
-        })
     }
 }
 
