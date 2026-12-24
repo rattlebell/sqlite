@@ -62,9 +62,10 @@ assert!(registry.find("upper", 1).is_ok());
 - `TimeZone` is the trait of the local time, and `Utc` the zone without an offset.
 - For a package that adds functions SQLite has built in, such as those of JSON: `FunctionProperties::BUILT_IN` are the
   properties of most of them. `argument` gives an argument of a call, `utf8_text_of` reads a value as a text in UTF-8,
-  and `c_text_argument` an argument so up to its first NUL. `text_value` and `blob_value` make the value of a function
-  under the limit. `append_character` writes a character in UTF-8 and `decode_character` reads one, as SQLite does, a
-  surrogate too.
+  and `c_text_argument` an argument so up to its first NUL, as `until_nul` cuts any text. `text_value` and `blob_value`
+  make the value of a function under the limit, and `out_of_memory` is the failure of one that would keep more than
+  `LARGEST_ALLOCATION`. `append_character` writes a character in UTF-8 and `decode_character` reads one, as SQLite does,
+  a surrogate too, and `count_tail_bytes` tells how many more bytes than characters a text has.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `FunctionDefinition`, `Implementation`,
 `ScalarForms`, `FunctionSettings`, and `FunctionRegistry` hold functions or a time zone, so they have no comparison.
