@@ -3,20 +3,26 @@
 //! The merge patch of RFC 7396 over JSONB.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__sqlite_vm::CallError;
 
-use crate::element::{append_header, malformed, stretched_to, Element, ElementType, MAX_DEPTH};
+use crate::element::{append_header, malformed, nested_too_deep, stretched_to, Element, ElementType, MAX_DEPTH};
 use crate::escape::Label;
 
 /// `null` as JSONB, for which a patch stands that has no target.
 const NULL: &[u8] = &[0];
 
-/// The element `target` as `patch` changes it, both of them whole and in containers `depth` deep. `jsonMergePatch` in
-/// `json.c`, which changes the target in place and looks for each label from the start of the object. Here the members
-/// of an object stand in a list with an index over their labels, so that two long objects take no quadratic time.
-pub(crate) fn merge_patch(target: &[u8], patch: &[u8], depth: usize) -> Result<Vec<u8>, CallError> {
+/// The element `target` as `patch` changes it, both of them whole. `jsonMergePatch` in `json.c`, which changes the
+/// target in place and looks for each label from the start of the object. Here the members of an object stand in a list
+/// with an index over their labels, so that two long objects take no quadratic time.
+pub(crate) fn merge_patch(target: &[u8], patch: &[u8]) -> Result<Vec<u8>, CallError> {
+    merge_nested(target, patch, 0)
+}
+
+/// As `merge_patch`, for two elements in containers `depth` deep.
+fn merge_nested(target: &[u8], patch: &[u8], depth: usize) -> Result<Vec<u8>, CallError> {
     let changes = Element::read(patch, 0).ok_or_else(malformed)?;
     if changes.element_type != Some(ElementType::Object) {
         return Ok(stretched_to(target.len(), patch).into_owned());
@@ -34,7 +40,7 @@ pub(crate) fn merge_patch(target: &[u8], patch: &[u8], depth: usize) -> Result<V
         let found = members.find(name)?;
         if value_type == Some(ElementType::Null) {
             if let Some(found) = found {
-                members.remove(found, name);
+                members.remove(found);
             }
             continue;
         }
@@ -43,10 +49,10 @@ pub(crate) fn merge_patch(target: &[u8], patch: &[u8], depth: usize) -> Result<V
             continue;
         }
         if depth >= MAX_DEPTH {
-            return Err(CallError::failed("JSON nested too deep"));
+            return Err(nested_too_deep());
         }
         let old_value = found.map_or(NULL, |found| &*members.list[found].value);
-        let merged = Cow::Owned(merge_patch(old_value, value, depth + 1)?);
+        let merged = Cow::Owned(merge_nested(old_value, value, depth + 1)?);
         match found {
             Some(found) => members.list[found].value = merged,
             None => members.push(&patch[label.start..label.end], name, merged),
@@ -73,8 +79,8 @@ struct Members<'a> {
     unread: usize,
     /// The members read and added, in their order.
     list: Vec<Member<'a>>,
-    /// Where the members stand in the list that have a label with these characters, in their order.
-    places: BTreeMap<Vec<u32>, VecDeque<usize>>,
+    /// Where the members of each key stand in the list, but for those taken out.
+    places: BTreeMap<LabelKey<'a>, BTreeSet<usize>>,
 }
 
 struct Member<'a> {
@@ -86,6 +92,40 @@ struct Member<'a> {
     is_removed: bool,
 }
 
+/// What a member is found by. Two labels without escapes are the same where all of their bytes are. If one has escapes,
+/// their characters count, and only up to the first NUL.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum LabelKey<'a> {
+    /// The bytes of a label without escapes.
+    Bytes(&'a [u8]),
+    /// The characters of a label without escapes.
+    PlainCharacters(Vec<u32>),
+    /// The characters of a label with escapes.
+    EscapedCharacters(Vec<u32>),
+}
+
+impl<'a> LabelKey<'a> {
+    /// The keys of a member with the label `name`.
+    fn all_of(name: Label<'a>) -> Vec<LabelKey<'a>> {
+        let characters = name.characters();
+        if name.has_escapes {
+            vec![LabelKey::EscapedCharacters(characters)]
+        } else {
+            vec![LabelKey::Bytes(name.text), LabelKey::PlainCharacters(characters)]
+        }
+    }
+
+    /// The two keys, one of which each member has whose label is the same as `name`, and no other member.
+    fn all_same_as(name: Label<'a>) -> [LabelKey<'a>; 2] {
+        let characters = name.characters();
+        if name.has_escapes {
+            [LabelKey::PlainCharacters(characters.clone()), LabelKey::EscapedCharacters(characters)]
+        } else {
+            [LabelKey::Bytes(name.text), LabelKey::EscapedCharacters(characters)]
+        }
+    }
+}
+
 impl<'a> Members<'a> {
     fn new(payload: &'a [u8]) -> Members<'a> {
         Members { payload, unread: 0, list: Vec::new(), places: BTreeMap::new() }
@@ -93,11 +133,11 @@ impl<'a> Members<'a> {
 
     /// The place in the list of the first member with the label `name`. A damaged member is a fault where the search
     /// comes to it, and one behind the member found is not seen.
-    fn find(&mut self, name: Label<'_>) -> Result<Option<usize>, CallError> {
-        if let Some(places) = self.places.get(&name.characters()) {
-            if let Some(place) = places.iter().find(|place| name.is_same(self.list[**place].name)) {
-                return Ok(Some(*place));
-            }
+    fn find(&mut self, name: Label<'a>) -> Result<Option<usize>, CallError> {
+        let keys = LabelKey::all_same_as(name);
+        let known = keys.iter().filter_map(|key| self.places.get(key)?.first().copied()).min();
+        if known.is_some() {
+            return Ok(known);
         }
         while self.unread < self.payload.len() {
             let (label, value) = Element::read_member(self.payload, self.unread).ok_or_else(malformed)?;
@@ -113,16 +153,19 @@ impl<'a> Members<'a> {
     }
 
     fn push(&mut self, label: &'a [u8], name: Label<'a>, value: Cow<'a, [u8]>) {
-        self.places.entry(name.characters()).or_default().push_back(self.list.len());
+        for key in LabelKey::all_of(name) {
+            self.places.entry(key).or_default().insert(self.list.len());
+        }
         self.list.push(Member { label, name, value, is_removed: false });
     }
 
-    /// Takes out the member at `place`, which `find` gave for `name`.
-    fn remove(&mut self, place: usize, name: Label<'_>) {
-        self.list[place].is_removed = true;
-        if let Some(places) = self.places.get_mut(&name.characters()) {
-            if let Some(index) = places.iter().position(|other| *other == place) {
-                places.remove(index);
+    /// Takes out the member at `place`.
+    fn remove(&mut self, place: usize) {
+        let member = &mut self.list[place];
+        member.is_removed = true;
+        for key in LabelKey::all_of(member.name) {
+            if let Some(places) = self.places.get_mut(&key) {
+                places.remove(&place);
             }
         }
     }

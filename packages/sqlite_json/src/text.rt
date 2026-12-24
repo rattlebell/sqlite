@@ -6,7 +6,7 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__sqlite_vm::{real_text, CallError, Number};
 
-use crate::element::{malformed, Element, ElementType, MAX_DEPTH};
+use crate::element::{malformed, nested_too_deep, parse_integer_payload, Element, ElementType, MAX_DEPTH};
 use crate::escape::{is_line_separator, is_plain};
 
 /// The size of the buffer in which SQLite begins a text, `zSpace` of `JsonString` in `json.c`. It holds nothing that
@@ -38,7 +38,7 @@ impl TextFailure {
             TextFailure::Malformed => malformed(),
             TextFailure::HoldsBlob => holds_blob(),
             TextFailure::TooLong => CallError::too_long(),
-            TextFailure::TooDeep => CallError::failed("JSON nested too deep"),
+            TextFailure::TooDeep => nested_too_deep(),
         }
     }
 }
@@ -249,9 +249,14 @@ impl TextWriter {
         }
     }
 
+    /// Appends the element of `jsonb` that begins at `start`.
+    pub(crate) fn append_element(&mut self, jsonb: &[u8], start: usize) {
+        self.append_nested(jsonb, start, 0);
+    }
+
     /// Appends the element of `jsonb` that begins at `start` and nests in containers `depth` deep, and gives the place
     /// behind it, as `jsonTranslateBlobToText` in `json.c`. A walk over a container compares that place with its end.
-    pub(crate) fn append_element(&mut self, jsonb: &[u8], start: usize, depth: usize) -> usize {
+    fn append_nested(&mut self, jsonb: &[u8], start: usize, depth: usize) -> usize {
         let Some(element) = Element::read(jsonb, start) else {
             self.fail(TextFailure::Malformed);
             return jsonb.len() + 1;
@@ -265,12 +270,12 @@ impl TextWriter {
             }
             Some(ElementType::Integer | ElementType::Real) if !payload.is_empty() => self.append(payload),
             Some(ElementType::Integer5) => match parse_integer_payload(payload) {
-                Some(Number::Integer(integer)) => {
+                Some((Number::Integer(integer), _)) => {
                     if self.has_room(NUMBER_ROOM, SHORT_BUFFER_SIZE - 1) {
                         self.bytes.extend_from_slice(integer.to_string().as_bytes());
                     }
                 }
-                Some(Number::Real(real)) => self.append_real(real),
+                Some((Number::Real(real), _)) => self.append_real(real),
                 None => self.fail(TextFailure::Malformed),
             },
             Some(ElementType::Real5) if !payload.is_empty() => self.append_real5(payload),
@@ -309,7 +314,7 @@ impl TextWriter {
         let mut place = container.payload_start;
         let mut is_behind_label = false;
         while place < container.end && !self.has_failed() {
-            place = self.append_element(jsonb, place, depth + 1);
+            place = self.append_nested(jsonb, place, depth + 1);
             self.append_byte(separators[usize::from(is_behind_label)]);
             is_behind_label = !is_behind_label;
         }
@@ -397,13 +402,17 @@ impl TextWriter {
         2
     }
 
-    /// Appends the element of `jsonb` that begins at `start` over several lines, each with `indent` as often as it
-    /// nests in the element, which itself nests `depth` deep, and gives the place behind it.
+    /// Appends all of `jsonb` over several lines, each with `indent` as often as what it holds nests in containers.
+    pub(crate) fn append_pretty(&mut self, jsonb: &[u8], indent: &[u8]) {
+        self.append_pretty_nested(jsonb, 0, indent, 0);
+    }
+
+    /// As `append_pretty`, the element that begins at `start` and nests `depth` deep, and gives the place behind it.
     /// `jsonTranslateBlobToPrettyText` in `json.c`.
-    pub(crate) fn append_pretty(&mut self, jsonb: &[u8], start: usize, indent: &[u8], depth: usize) -> usize {
+    fn append_pretty_nested(&mut self, jsonb: &[u8], start: usize, indent: &[u8], depth: usize) -> usize {
         let container = match Element::read(jsonb, start) {
             Some(element) if element.element_type.is_some_and(ElementType::is_container) => element,
-            _ => return self.append_element(jsonb, start, 0),
+            _ => return self.append_nested(jsonb, start, 0),
         };
         let is_object = container.element_type == Some(ElementType::Object);
         self.append_byte(if is_object { b'{' } else { b'[' });
@@ -433,14 +442,14 @@ impl TextWriter {
         while !self.has_failed() {
             self.append_indent(indent, depth);
             if is_object {
-                place = self.append_element(jsonb, place, 0);
+                place = self.append_nested(jsonb, place, 0);
                 if place > container.end {
                     self.fail(TextFailure::Malformed);
                     return;
                 }
                 self.append(b": ");
             }
-            place = self.append_pretty(jsonb, place, indent, depth);
+            place = self.append_pretty_nested(jsonb, place, indent, depth);
             if place >= container.end {
                 // SQLite takes a value that reaches past its object, but not an element past its array.
                 if !is_object && place > container.end {
@@ -457,41 +466,4 @@ impl TextWriter {
             self.append(indent);
         }
     }
-}
-
-/// The number that the payload of an integer writes in base 10, or in base 16 behind `0x`, or `None` where it writes
-/// none, as `jsonConvertInteger` in `json.c`. One that no `i64` holds is a real, close to the integer but not always
-/// the nearest one.
-pub(crate) fn parse_integer_payload(payload: &[u8]) -> Option<Number> {
-    let (is_negative, unsigned) = match payload {
-        [b'-', unsigned @ ..] => (true, unsigned),
-        [b'+', unsigned @ ..] => (false, unsigned),
-        _ => (false, payload),
-    };
-    let (digits, base) = match unsigned {
-        [b'0', b'x' | b'X', digits @ ..] if !digits.is_empty() => (digits, 16),
-        _ => (unsigned, 10),
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    let mut size = 0u64;
-    let mut overflow = 1.0;
-    for digit in digits {
-        let value = char::from(*digit).to_digit(base)?;
-        // From here on no further digit fits, and each only makes the number greater.
-        if size >> 60 != 0 {
-            overflow *= f64::from(base);
-        } else {
-            size = size * u64::from(base) + u64::from(value);
-        }
-    }
-    let integer = if is_negative { 0i64.checked_sub_unsigned(size) } else { i64::try_from(size).ok() };
-    Some(match integer {
-        Some(integer) if overflow == 1.0 => Number::Integer(integer),
-        _ => {
-            let real = overflow * size as f64;
-            Number::Real(if is_negative { -real } else { real })
-        }
-    })
 }

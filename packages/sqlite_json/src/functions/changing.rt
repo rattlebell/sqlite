@@ -2,16 +2,17 @@
 
 //! The functions that give JSON with a part of it changed.
 
+use std::sync::Arc;
+
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_functions::ArgumentCount::{AtLeast, Exactly};
-use rattlebell__sqlite_functions::{argument, blob_value, c_text_argument, FunctionDefinition, FunctionProperties};
+use rattlebell__sqlite_functions::{blob_value, c_text_argument, FunctionDefinition, FunctionProperties};
 use rattlebell__sqlite_vm::{CallError, FunctionCall, SubtypedValue};
 
-use super::unchanged_value;
-use crate::argument::jsonb_of;
-use crate::cache::keep_written;
+use super::{built_in, jsonb_argument};
+use crate::cache::keep_jsonb;
 use crate::edit::{edit_at, merge_patch, Edit};
-use crate::path::PathFault;
+use crate::path::steps_of;
 use crate::sql_value::{element_of_value, json_value, ContainerForm};
 
 /// `json_set`, `json_insert`, `json_replace`, `json_array_insert`, `json_remove`, and `json_patch`, each with its form
@@ -26,86 +27,52 @@ fn definitions_in(prefix: &str, form: ContainerForm) -> Vec<FunctionDefinition> 
     let gives_subtype = matches!(form, ContainerForm::Text);
     let without_values = FunctionProperties { gives_subtype, ..FunctionProperties::BUILT_IN };
     let with_values = FunctionProperties { reads_subtype: true, ..without_values };
-    let placement = |name: &str, placement: Placement| {
-        FunctionDefinition::built_in_scalar(&format!("{prefix}_{name}"), AtLeast(0), move |call| {
-            place_values(call, placement, form)
-        })
-        .with_properties(with_values)
+    let placing = |name: &'static str, edit_with: EditWith| {
+        let body = move |call: &FunctionCall<'_>| place_values(call, name, edit_with, form);
+        built_in(FunctionDefinition::scalar(&format!("{prefix}_{name}"), AtLeast(0), body), with_values)
     };
+    let remove = FunctionDefinition::scalar(&format!("{prefix}_remove"), AtLeast(0), move |call| remove(call, form));
+    let patch = FunctionDefinition::scalar(&format!("{prefix}_patch"), Exactly(2), move |call| patch(call, form));
     vec![
-        placement("array_insert", Placement::InsertIntoArray),
-        placement("insert", Placement::Insert),
-        placement("replace", Placement::Replace),
-        placement("set", Placement::Set),
-        FunctionDefinition::built_in_scalar(&format!("{prefix}_remove"), AtLeast(0), move |call| remove(call, form))
-            .with_properties(without_values),
-        FunctionDefinition::built_in_scalar(&format!("{prefix}_patch"), Exactly(2), move |call| patch(call, form))
-            .with_properties(without_values),
+        placing("array_insert", Edit::InsertIntoArray),
+        placing("insert", Edit::Insert),
+        placing("replace", Edit::Replace),
+        placing("set", Edit::Set),
+        built_in(remove, without_values),
+        built_in(patch, without_values),
     ]
 }
 
-/// Which of the functions that take pairs of a path and a value is called.
-#[derive(Clone, Copy)]
-enum Placement {
-    Insert,
-    Replace,
-    Set,
-    InsertIntoArray,
-}
+/// Makes the edit that places an element.
+type EditWith = fn(&[u8]) -> Edit<'_>;
 
-impl Placement {
-    /// The name in the error for a wrong number of arguments, which is that of the form for a text.
-    fn name(self) -> &'static str {
-        match self {
-            Placement::Insert => "json_insert",
-            Placement::Replace => "json_replace",
-            Placement::Set => "json_set",
-            Placement::InsertIntoArray => "json_array_insert",
-        }
-    }
-
-    fn edit(self, value: &[u8]) -> Edit<'_> {
-        match self {
-            Placement::Insert => Edit::Insert(value),
-            Placement::Replace => Edit::Replace(value),
-            Placement::Set => Edit::Set(value),
-            Placement::InsertIntoArray => Edit::InsertIntoArray(value),
-        }
-    }
-}
-
-/// Changes `jsonb` where `path`, which begins with `$`, leads to.
-fn edit_path(jsonb: &mut Vec<u8>, path: &[u8], edit: Edit<'_>) -> Result<(), CallError> {
-    let steps = path.strip_prefix(b"$").ok_or(PathFault::BadPath);
-    steps.and_then(|steps| edit_at(jsonb, steps, edit)).map_err(|fault| fault.error(path))
-}
-
-/// As `jsonInsertIntoBlob` in `json.c`: the edits run one after the other, each on what the one before left. A pair
-/// with NULL for its path is passed over, whatever its value is.
+/// The function `name`, which places each value where the path before it leads, as `jsonInsertIntoBlob` in `json.c`: the
+/// edits run one after the other, each on what the one before left. A pair with NULL for its path is passed over,
+/// whatever its value is.
 fn place_values(
     call: &FunctionCall<'_>,
-    placement: Placement,
+    name: &str,
+    edit_with: EditWith,
     form: ContainerForm,
 ) -> Result<SubtypedValue, CallError> {
     if call.arguments.is_empty() {
         return Ok(Value::Null.into());
     }
     if call.arguments.len() % 2 == 0 {
-        return Err(CallError::failed(format!("{}() needs an odd number of arguments", placement.name())));
+        // The form for JSONB gives the name of the other one too.
+        return Err(CallError::failed(format!("json_{name}() needs an odd number of arguments")));
     }
-    let Some(jsonb) = jsonb_of(argument(call, 0), &call.context)? else { return Ok(Value::Null.into()) };
+    let Some(jsonb) = jsonb_argument(call, 0)? else { return Ok(Value::Null.into()) };
     if call.arguments.len() == 1 {
-        return unchanged_value(&jsonb, form, call);
+        return form.value_of_jsonb(&jsonb, &call.context);
     }
     let mut jsonb = jsonb.to_vec();
     for index in (1..call.arguments.len()).step_by(2) {
         let Some(path) = c_text_argument(call, index) else { continue };
-        if path.first() != Some(&b'$') {
-            // A path that is none comes before a value that is none.
-            return Err(PathFault::BadPath.error(&path));
-        }
+        // A path that is none comes before a value that is none.
+        let steps = steps_of(&path)?;
         let value = element_of_value(&call.arguments[index + 1], &call.context)?;
-        edit_path(&mut jsonb, &path, placement.edit(&value))?;
+        edit_at(&mut jsonb, steps, edit_with(&value)).map_err(|fault| fault.error(&path))?;
     }
     changed_value(jsonb, form, call)
 }
@@ -115,39 +82,42 @@ fn remove(call: &FunctionCall<'_>, form: ContainerForm) -> Result<SubtypedValue,
     if call.arguments.is_empty() {
         return Ok(Value::Null.into());
     }
-    let Some(jsonb) = jsonb_of(argument(call, 0), &call.context)? else { return Ok(Value::Null.into()) };
+    let Some(jsonb) = jsonb_argument(call, 0)? else { return Ok(Value::Null.into()) };
     if call.arguments.len() == 1 {
-        return unchanged_value(&jsonb, form, call);
+        return form.value_of_jsonb(&jsonb, &call.context);
     }
     let mut jsonb = jsonb.to_vec();
     for index in 1..call.arguments.len() {
-        match c_text_argument(call, index) {
-            None => return Ok(Value::Null.into()),
-            Some(path) if *path == *b"$" => return Ok(Value::Null.into()),
-            Some(path) => edit_path(&mut jsonb, &path, Edit::Remove)?,
+        let Some(path) = c_text_argument(call, index) else { return Ok(Value::Null.into()) };
+        let steps = steps_of(&path)?;
+        if steps.is_empty() {
+            return Ok(Value::Null.into());
         }
+        edit_at(&mut jsonb, steps, Edit::Remove).map_err(|fault| fault.error(&path))?;
     }
     changed_value(jsonb, form, call)
 }
 
 /// As `jsonPatchFunc` in `json.c`. Where the first argument is NULL, the second one is not read.
 fn patch(call: &FunctionCall<'_>, form: ContainerForm) -> Result<SubtypedValue, CallError> {
-    let Some(target) = jsonb_of(argument(call, 0), &call.context)? else { return Ok(Value::Null.into()) };
-    let Some(patch) = jsonb_of(argument(call, 1), &call.context)? else { return Ok(Value::Null.into()) };
-    changed_value(merge_patch(&target, &patch, 0)?, form, call)
+    let Some(target) = jsonb_argument(call, 0)? else { return Ok(Value::Null.into()) };
+    let Some(patch) = jsonb_argument(call, 1)? else { return Ok(Value::Null.into()) };
+    changed_value(merge_patch(&target, &patch)?, form, call)
 }
 
-/// The edited `jsonb` as the value of a function, as `jsonReturnParse` in `json.c`.
+/// The edited `jsonb` as the value of a function, as `jsonReturnParse` in `json.c`. The statement keeps the text of an
+/// edit with this JSONB, as `jsonReturnString` does it, and a caller sees that: what a function around the call makes of
+/// the text has the numbers of JSON5 and the types of the texts that a parser would not find there.
 fn changed_value(jsonb: Vec<u8>, form: ContainerForm, call: &FunctionCall<'_>) -> Result<SubtypedValue, CallError> {
     let context = &call.context;
     match form {
         ContainerForm::Text => {
             let mut writer = form.begin_text(context);
-            writer.append_element(&jsonb, 0, 0);
+            writer.append_element(&jsonb, 0);
             let is_kept = writer.has_outgrown_buffer();
             let text = writer.finish()?;
             if is_kept {
-                keep_written(&text, jsonb, context);
+                keep_jsonb(text.clone(), Arc::new(jsonb), context);
             }
             json_value(text.into(), context)
         }
