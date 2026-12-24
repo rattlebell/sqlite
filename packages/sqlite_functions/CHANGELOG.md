@@ -2,6 +2,14 @@
 
 What changed for a user of `rattlebell__sqlite_functions` in each release, the newest first.
 
+## 0.3.0
+
+### Breaking changes
+
+- build on `rattlebell__sqlite_vm` 0.3.0 (#24)
+  - The `text` of the `CallError` a function fails with is an `Option<String>`, and `CallError::message` gives what to
+    show.
+
 ## 0.2.0
 
 ### Breaking changes
