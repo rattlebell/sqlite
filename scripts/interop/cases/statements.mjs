@@ -29,6 +29,65 @@ const MOST_UNSEEN_FAULTS = 0.0005;
 const FEWEST_NAMED = 0.5;
 const NAME_SEPARATOR = String.fromCodePoint(0x1f);
 
+// INSERT INTO a SELECT * FROM b, where SQLite may copy the rows without a look at the rest of the statement.
+const copiedTables = {
+  creations: [
+    'CREATE TABLE plain(x, z)',
+    'CREATE TABLE other(x, z)',
+    'CREATE TABLE replacing(x NOT NULL ON CONFLICT REPLACE DEFAULT (absent()), z)',
+    'CREATE TABLE filled(x NOT NULL, z)',
+    'CREATE TABLE declared(x COLLATE binary, g AS (x + 1))',
+    'CREATE TABLE "upper"(x COLLATE BINARY, g AS (x + 1))',
+    'CREATE TABLE bare(x, g AS (x + 1))',
+    'CREATE TABLE named(x, g AS (x))',
+    'CREATE TABLE plus(x, g AS (+x))',
+    'CREATE TABLE minus(x, g AS (-x))',
+  ],
+  statements: [
+    'INSERT INTO replacing SELECT * FROM filled',
+    'INSERT INTO replacing(x, z) SELECT * FROM filled',
+    'INSERT INTO plain SELECT * FROM other WINDOW w AS () ON CONFLICT (nope) DO NOTHING',
+    'INSERT INTO plain SELECT * FROM other WINDOW w AS (ORDER BY nope)',
+    'INSERT OR FAIL INTO plain SELECT * FROM other WINDOW w AS () ON CONFLICT (nope) DO NOTHING',
+    'INSERT INTO plain SELECT * FROM other HAVING 1',
+    'INSERT INTO plain SELECT * FROM other HAVING nope',
+    'INSERT OR FAIL INTO plain SELECT * FROM other HAVING nope',
+    'INSERT INTO plain(x, z) SELECT * FROM other HAVING 1',
+    'INSERT INTO declared SELECT * FROM bare',
+    'INSERT INTO bare SELECT * FROM declared',
+    'INSERT INTO declared SELECT * FROM "upper"',
+    'INSERT INTO named SELECT * FROM plus',
+    'INSERT INTO plus SELECT * FROM named',
+    'INSERT INTO named SELECT * FROM minus',
+  ],
+};
+
+const buildNames = (letter, count) =>
+{
+  return Array.from({ length: count }, (_, i) => `${letter}${i}`).join(', ');
+};
+
+// A foreign key around the most columns that the limit on the depth of an expression lets through, from another table
+// and from the table itself.
+const wideKeys = [996, 997, 998, 999].flatMap((count) =>
+{
+  const [parent, child] = ['a', 'b'].map((letter) => buildNames(letter, count));
+
+  return ['', 'ON DELETE CASCADE ON UPDATE CASCADE'].flatMap((actions) => [
+    [
+      `CREATE TABLE p(${parent}, PRIMARY KEY (${parent}))`,
+      `CREATE TABLE child(${child}, FOREIGN KEY (${child}) REFERENCES p ${actions})`,
+    ],
+    [
+      `CREATE TABLE p(${parent}, ${child}, UNIQUE (${parent}),
+         FOREIGN KEY (${child}) REFERENCES p(${parent}) ${actions})`,
+    ],
+  ]).map((creations) => ({
+    creations: ['PRAGMA foreign_keys = ON', ...creations],
+    statements: ['DELETE FROM p', 'UPDATE p SET a0 = 1'],
+  }));
+});
+
 const explainPattern = /^explain(?:\s+query\s+plan)?\b\s*/iu;
 const heardAccessPattern = /^authorizer: (?<access>.*?) -> OK\n/gmsu;
 
@@ -177,6 +236,24 @@ const checkMutatedStatements = async (bench, { random }) =>
   expectSoundJudgements(judgements);
 };
 
+// What each program says of a change that the corpus of the package does not hold: whether SQLite copies a table as it
+// is, and up to how many columns it takes a key.
+const checkRowChanges = async (bench) =>
+{
+  const session = await openSchemaSession(bench);
+  const judgements = [];
+
+  for (const { creations, statements } of [copiedTables, ...wideKeys])
+  {
+    await setSchema(session, creations);
+    judgements.push(...(await judgeStatements(session, creations, statements)));
+  }
+
+  expectSameVerdicts(judgements, 0);
+  assert.ok(pickTexts(judgements, 'taken').length > 0, 'the changes that are taken');
+  assert.ok(pickTexts(judgements, 'refused').length > 0, 'the changes that are refused');
+};
+
 // A row of defaults in each table, as far as its constraints let one in.
 const fillTables = async (session) =>
 {
@@ -237,5 +314,6 @@ const checkResultNames = async (bench) =>
 export const statementCases = [
   { name: 'statements: the corpus over its schemas', run: checkCorpus },
   { name: 'statements: the names of the result columns', run: checkResultNames },
+  { name: 'statements: copies of whole tables, and keys of many columns', run: checkRowChanges },
   ...createSeedCases(`statements: ${MUTATED_COUNT} mutated statements`, [0, 1], checkMutatedStatements),
 ];
