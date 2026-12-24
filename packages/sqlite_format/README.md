@@ -1,9 +1,9 @@
 # @rattlebell/sqlite_format
 
 The [file format of SQLite 3](https://sqlite.org/fileformat2.html) for Rattle: the database header, varints, records
-with their key order and collations, and the pages of trees, overflow chains, the freelist, and the pointer map, as
-functions over bytes and values. It does no IO. Bytes that break the format are an `Err`, never a panic, and no error
-holds content of a database.
+with their key order and collations, the encodings of texts, and the pages of trees, overflow chains, the freelist, and
+the pointer map, as functions over bytes and values. It does no IO. Bytes that break the format are an `Err`, never a
+panic, and no error holds content of a database.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -95,6 +95,25 @@ Records and their order:
 - `Collation`: `Binary`, `NoCase`, `RTrim`, and `Custom(Arc<dyn CollatingFunction + Send + Sync>)`. `Binary` compares
   the bytes in the encoding of the database, the others the text as UTF-8.
 - `CollatingFunction`: the trait of a collation of the caller, `compare(&self, left: &[u8], right: &[u8]) -> Ordering`.
+
+Texts, which may be damaged, so that no function refuses one:
+
+- `to_utf8(text, encoding) -> Cow<[u8]>`: a text of the database in UTF-8, as SQLite converts it. One of UTF-8 stays as
+  it is. Of UTF-16 a last odd byte is dropped, any surrogate takes the unit behind it for its other half, and one at the
+  end is written in three bytes.
+- `from_utf8(utf8: Cow<[u8]>, encoding) -> Vec<u8>`: a text of UTF-8 in the encoding of a database. In UTF-8 it stays as
+  it is, and in UTF-16 each character is what `read_character` gives, of a code past the last character the low bits.
+  `encoded_length(utf8, encoding)` tells beforehand how many bytes that takes.
+- `read_character(utf8)`: the first character and the number of its bytes, `None` for an empty text. A lead byte takes
+  every byte of a tail behind it, and a byte of a tail alone is a character. A lead byte alone is U+FFFD, and so is
+  ASCII or a surrogate in several bytes. `characters(utf8)` is the iterator over each, with its bytes.
+- `decode_character(utf8)`: the same of at most 4 bytes, and what they say also where `read_character` gives U+FFFD.
+- `append_character(code, utf8)`: writes a character in UTF-8, also a surrogate.
+- `is_tail_byte(byte)`: whether a byte goes on with a character. `tail_length(utf8)` counts those at the start, and
+  `count_tail_bytes(utf8)` all of them, which is how many more bytes than characters a whole text has.
+- `first_characters_and_tails(content, count)`: the first characters, where every byte of a tail belongs to what stands
+  before it, also at the start.
+- `until_nul(text)`: the text up to its first NUL, where a C string ends.
 
 Pages:
 
