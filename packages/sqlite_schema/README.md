@@ -116,9 +116,9 @@ What the caller hands in, an `Environment`:
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. What a bound statement or a `SchemaPlan`
 consists of can hold a function, a collation, or an `f64`, so these types have no comparison; the ids, `ColumnIndex`,
 `IndexPosition`, `ForeignKeyPosition`, `ValuePosition`, `BoundColumn`, `RowReference`, `RowField`, `QueryOrigin`,
-`IndexChoice`, `Recursion`, `InsertedValue`, `UniqueKey`, `RowProgramOrigin`, `AnalyzedIndexes`, `NewTreeId`, `NewTree`,
-`AddedRow`, `ChangedRow`, and `ModuleCall` have one. `Environment` holds traits. `PragmaRows` holds values, so it has the
-loose `PartialEq` alone.
+`RowForm`, `IndexChoice`, `Recursion`, `InsertedValue`, `UniqueKey`, `RowProgramOrigin`, `AnalyzedIndexes`, `NewTreeId`,
+`NewTree`, `AddedRow`, `ChangedRow`, and `ModuleCall` have one. `Environment` holds traits. `PragmaRows` holds values, so
+it has the loose `PartialEq` alone.
 
 ## What the packages above can rest on
 
