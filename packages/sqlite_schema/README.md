@@ -309,7 +309,8 @@ limit. Beside them:
   in a window, and in the ORDER BY of the arguments of an aggregate. Where a few hundred views or aliases nest there with
   more around them, some are `TreeTooDeep` that it takes. Its measure itself is matched for row values alone, so in the
   other places some are taken that it refuses. What SQLite computes while it parses, such as `x NOT IN ()`, counts as
-  written, as in `sqlite_syntax`, so it can take such expressions where the limit on their depth refuses them here.
+  written, as in `sqlite_syntax`, and so do several constant rows of VALUES in a query, which SQLite writes the program
+  for while it parses. So it can take such expressions where the limit on their depth refuses them here.
 - **`INSERT INTO a SELECT * FROM b HAVING …`** is refused, and so are arguments behind the table, as in `FROM b(1)`.
   SQLite takes both where it copies the rows of a whole table at once, and then ignores what it did not read.
 - **A subquery in the target of ON CONFLICT** has the authorizer asked for a SELECT. SQLite only compares the target.
