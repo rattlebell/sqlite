@@ -2,8 +2,9 @@
 
 //! The loop over the rows of one table.
 
+use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::BoundTable;
-use rattlebell__sqlite_vm::{Direction, Instruction, Label, Register, TableSource, TreeCursor};
+use rattlebell__sqlite_vm::{Direction, Instruction, JoinCursor, Label, Register, TableSource, TreeCursor};
 
 use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::loops::{AccessPath, LevelPlan};
@@ -20,13 +21,29 @@ pub(crate) struct OpenLevel {
     pub(crate) next_row: Label,
     /// Behind the last row for the values that the lists of IN have right now.
     pub(crate) next_value: Label,
-    /// Behind the loop.
+    /// Behind the last value of the lists. A LEFT JOIN without a match goes on from there with a row of NULLs.
     pub(crate) done: Label,
+    /// Where the next row of an outer loop is, if the key finds nothing before that one has moved. `LevelPlan::missed`.
+    pub(crate) outer_next_row: Option<Label>,
+    /// Behind the outermost loop that has no row either where the table of this one is empty. `addrHalt` in
+    /// `wherecode.c`.
+    pub(crate) no_rows: Label,
+    pub(crate) left_join: Option<OpenLeftJoin>,
     pub(crate) direction: Direction,
     /// What goes on to the next row, or `None` where there is one at most.
     pub(crate) step: Option<LoopStep>,
     /// The lists of IN that the loop goes over, from the outside in.
     pub(crate) lists: Vec<OpenList>,
+}
+
+/// What a LEFT JOIN needs to go on once with a row of NULLs where no row matches.
+pub(crate) struct OpenLeftJoin {
+    /// 1 once there was a row, else 0. `iLeftJoin` in `whereInt.h`.
+    has_row: Register,
+    /// In front of what is done with a row that matches, and with the one of NULLs.
+    with_row: Label,
+    /// The cursors on the row.
+    cursors: Vec<JoinCursor>,
 }
 
 /// The step from one row to the next.
@@ -49,29 +66,64 @@ pub(crate) struct SecondPass {
 }
 
 impl RoutineWriter<'_> {
-    /// Goes to the first row and checks what has to hold for it. `sqlite3WhereCodeOneLoopStart` in `wherecode.c`.
-    pub(crate) fn begin_level(&mut self, level: &LevelPlan<SelectPlan>) -> Result<OpenLevel, PlanError> {
+    /// Goes to the first row and checks what has to hold for it, inside of the loops of `outer`.
+    /// `sqlite3WhereCodeOneLoopStart` in `wherecode.c`.
+    pub(crate) fn begin_level(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        outer: &[OpenLevel],
+    ) -> Result<OpenLevel, PlanError> {
         self.note_level(level)?;
         let done = self.code.label();
+        // A LEFT JOIN has its row of NULLs, whatever the loops in it find.
+        let outer_done = outer.last().filter(|_| level.left_join.is_none()).map(|around| around.no_rows);
+        let left_join = level.left_join.is_some().then(|| self.begin_left_join());
         let mut open = OpenLevel {
             next_row: self.code.label(),
             next_value: self.code.label(),
             done,
+            outer_next_row: level.missed.and_then(|missed| outer.get(missed)).map(|around| around.next_row),
+            no_rows: outer_done.unwrap_or(done),
+            left_join,
             direction: if level.is_backward { Direction::Backwards } else { Direction::Forwards },
             step: None,
             lists: Vec::new(),
         };
-        match &level.path {
-            AccessPath::Rowids(rowid) => self.seek_rowid(level, rowid, &mut open)?,
-            AccessPath::RowidRange { lower, upper } => {
-                self.begin_rowid_range(level, [lower.as_ref(), upper.as_ref()], &mut open)?;
+        if level.left_join.is_some() {
+            self.within_outer_join(|writer| writer.find_row(level, &mut open))?;
+        } else {
+            self.find_row(level, &mut open)?;
+        }
+        if let (Some(plan), Some(join)) = (&level.left_join, &mut open.left_join) {
+            join.cursors = self.scope.source(level.source)?.cursors();
+            self.code.place(join.with_row);
+            self.code.push(Instruction::Load { value: Value::Integer(1), into: join.has_row.into() });
+            for check in &plan.checks {
+                self.jump(check, Jump::unless_true(open.next_row))?;
             }
-            AccessPath::Index(path) => self.begin_entries(level, path, &mut open)?,
+        }
+        Ok(open)
+    }
+
+    /// Goes to the first row and holds it to the checks of its loop.
+    fn find_row(&mut self, level: &LevelPlan<SelectPlan>, open: &mut OpenLevel) -> Result<(), PlanError> {
+        match &level.path {
+            AccessPath::Rowids(rowid) => self.seek_rowid(level, rowid, open)?,
+            AccessPath::RowidRange { lower, upper } => {
+                self.begin_rowid_range(level, [lower.as_ref(), upper.as_ref()], open)?;
+            }
+            AccessPath::Index(path) => self.begin_entries(level, path, open)?,
         }
         for check in &level.checks {
             self.jump(check, Jump::unless_true(open.next_row))?;
         }
-        Ok(open)
+        Ok(())
+    }
+
+    fn begin_left_join(&mut self) -> OpenLeftJoin {
+        let has_row = self.code.register();
+        self.code.push(Instruction::Load { value: Value::Integer(0), into: has_row.into() });
+        OpenLeftJoin { has_row, with_row: self.code.label(), cursors: Vec::new() }
     }
 
     /// Goes on with the next row, if there is one. `sqlite3WhereEnd` in `where.c`.
@@ -85,10 +137,26 @@ impl RoutineWriter<'_> {
             }
         }
         self.code.place(level.next_value);
+        let list_cursors: Vec<JoinCursor> = level.lists.iter().map(|list| list.values.into()).collect();
         for list in level.lists.into_iter().rev() {
             self.end_list(list);
         }
         self.code.place(level.done);
+        if let Some(join) = level.left_join {
+            self.end_left_join(join, list_cursors);
+        }
+    }
+
+    /// Goes on with a row of NULLs if there was no row. No cursor has a further row then: the lists are left in the
+    /// middle where a value behind them is NULL.
+    fn end_left_join(&mut self, OpenLeftJoin { has_row, with_row, cursors }: OpenLeftJoin, lists: Vec<JoinCursor>) {
+        let done = self.code.label();
+        self.code.push(Instruction::JumpIfPositive { register: has_row, subtract: 0, to: done });
+        for cursor in cursors.into_iter().chain(lists) {
+            self.code.push(Instruction::SetNullRow { cursor });
+        }
+        self.code.push(Instruction::Jump { to: with_row });
+        self.code.place(done);
     }
 
     /// A cursor on the tree of a table. `sqlite3OpenTable` in `insert.c`.
