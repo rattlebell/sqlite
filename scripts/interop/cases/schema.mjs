@@ -127,9 +127,11 @@ const toPackageWord = (word, encoding) =>
   return encoding === 'UTF-8' || !word.startsWith('t:') ? word : encodeText(decodeText(word, encoding), 'UTF-8');
 };
 
-// What both programs say of the schema: whether they read it, and why not.
+// What both programs say of the schema: whether they read it, and why not. The shell takes no name in double quotes for a
+// string unless it is told to.
 const readSchema = async (session) =>
 {
+  await session.sqlite.ask('.dbconfig dqs_dml on');
   const answer = await askForValue(session.schema, `read ${DATABASE_NAME}`);
   const [state, message] = answer.split(' ');
 

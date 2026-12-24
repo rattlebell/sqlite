@@ -10,6 +10,7 @@ import {
   expectSameVerdicts,
   formatAnswer,
   parseRefusal,
+  pickTexts,
 } from '../syntax/judging.mjs';
 import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
 import {
@@ -29,10 +30,16 @@ const MUTATED_COUNT = 20_000;
 const SHOWN_LENGTH = 1000;
 // Of the statements both refuse, the share for which SQLite may name another fault than the package does.
 const MOST_OTHER_FAULTS = 0.02;
+// Of all statements, the share that only the package refuses, for a fault in a value nobody needs.
+const MOST_UNSEEN_FAULTS = 0.0005;
 // Of the queries of the corpus, the smallest share that gives a row, without which the shell shows no names.
 const FEWEST_NAMED = 0.5;
 const NAME_SEPARATOR = String.fromCodePoint(0x1f);
 const EXPLAIN_PATTERN = /^explain(?:\s+query\s+plan)?\b\s*/iu;
+const HEARD_ACCESS_PATTERN = /^authorizer: (?<access>.*?) -> OK\n/gmsu;
+const UNSEEN_FAULT_PATTERN = /^(?:row value misused|hex literal too big: .*|misuse of aggregate: .*\(\))$/su;
+const UNREAD_SOURCE_PATTERN = /^READ '.*' '' \S+ \S+$/su;
+const DEFAULT_FUNCTION_PATTERN = /^FUNCTION NULL '(?<functionName>.*)' NULL \S+$/su;
 
 const askPackage = async (session, statement) =>
 {
@@ -63,23 +70,45 @@ const buildAccessQuestion = (statement) =>
 
   return {
     command: `.auth on\n${command}\n.auth off`,
+    // An error stands before or behind these lines.
     parseAnswer: (answer) => ({
-      ...parseAnswer(answer),
-      accesses: Array.from(answer.matchAll(/^authorizer: (?<access>.*) -> OK$/gmu), (match) =>
-        normalizeShownText(match.groups.access),
-      ),
+      ...parseAnswer(answer.replaceAll(HEARD_ACCESS_PATTERN, '')),
+      accesses: Array.from(answer.matchAll(HEARD_ACCESS_PATTERN), (match) => normalizeShownText(match.groups.access)),
     }),
   };
 };
 
-const findAccessDifferences = (sqliteAnswer, packageAnswer) =>
+// The README of sqlite_schema names these differences. Of a query that reads another one, the planner of sqlite3 drops
+// columns nobody needs, and then asks for a source that is read no more. And sqlite3 asks for the functions in the DEFAULT
+// of a column that is read, which the statement does not name.
+const isKnownAccessDifference = (schemaText, access, queryCount) =>
+{
+  const { functionName } = DEFAULT_FUNCTION_PATTERN.exec(access)?.groups ?? {};
+
+  return functionName === undefined
+    ? queryCount > 1 && UNREAD_SOURCE_PATTERN.test(access)
+    : new RegExp(String.raw`\bdefault\b[^,]*\b${RegExp.escape(functionName)}\s*\(`, 'iu').test(schemaText);
+};
+
+const findAccessDifferences = ({ schemaText, statement }, sqliteAnswer, packageAnswer) =>
 {
   const [heard, asked] = [sqliteAnswer, packageAnswer].map((answer) => new Set(answer.accesses));
+  // sqlite3 asks for no query it dropped, and the text holds none of a view.
+  const heardCount = sqliteAnswer.accesses.filter((access) => access.startsWith('SELECT ')).length;
+  const queryCount = Math.max(heardCount, statement.match(/\bselect\b/giu)?.length ?? 0);
+  const isUnknown = (access) => !isKnownAccessDifference(schemaText, access, queryCount);
 
   return [
-    ...Array.from(heard.difference(asked), (access) => `only sqlite3 asks for ${access}`),
-    ...Array.from(asked.difference(heard), (access) => `only the package asks for ${access}`),
+    ...Array.from(heard.difference(asked)).filter(isUnknown).map((access) => `only sqlite3 asks for ${access}`),
+    ...Array.from(asked.difference(heard)).filter(isUnknown).map((access) => `only the package asks for ${access}`),
   ];
+};
+
+// sqlite3 finds some faults once it writes the program for a value, which it does not for the results and the ORDER BY of
+// a query behind EXISTS, nor for a row in a row that a WHERE takes apart.
+const isUnseenFault = (sqliteAnswer, packageAnswer) =>
+{
+  return sqliteAnswer.isTaken && !packageAnswer.isTaken && UNSEEN_FAULT_PATTERN.test(packageAnswer.message);
 };
 
 // Has both programs judge a statement behind EXPLAIN, where sqlite3 does not run it. What stands behind the statement
@@ -119,12 +148,17 @@ const askBoth = async (session, statement) =>
   return isRefusedByPackageAlone ? askInEarnest(session, answers.text.replace(EXPLAIN_PATTERN, '')) : answers;
 };
 
-const judgeStatement = async (session, statement) =>
+const judgeStatement = async (session, schemaText, statement) =>
 {
   const { text, sqliteAnswer, packageAnswer } = await askBoth(session, statement);
-  const { verdict, reasons } = compareAnswers(sqliteAnswer, packageAnswer, findAccessDifferences);
+  const decoded = decodeStatement(text);
+  const texts = { schemaText: schemaText, statement: decoded };
+  const { verdict, reasons } = isUnseenFault(sqliteAnswer, packageAnswer)
+    ? { verdict: 'unseen fault', reasons: ['only the package refuses it'] }
+    : compareAnswers(sqliteAnswer, packageAnswer, (...answers) => findAccessDifferences(texts, ...answers));
   const shown = [
-    decodeStatement(text),
+    schemaText,
+    decoded,
     ...reasons,
     `sqlite3: ${formatAnswer(sqliteAnswer)}`,
     `package: ${formatAnswer(packageAnswer)}`,
@@ -136,15 +170,25 @@ const judgeStatement = async (session, statement) =>
 const judgeStatements = async (session, creations, statements) =>
 {
   const judgements = [];
+  const decodedCreations = creations.map(decodeStatement);
 
   for (const statement of statements)
   {
-    session.restartSteps(...creations.map(decodeStatement));
-    const { text, ...judgement } = await judgeStatement(session, normalizeLineEnds(statement));
-    judgements.push({ ...judgement, text: [...creations.map(decodeStatement), text].join('\n') });
+    session.restartSteps(...decodedCreations);
+    judgements.push(await judgeStatement(session, decodedCreations.join('\n'), normalizeLineEnds(statement)));
   }
 
   return judgements;
+};
+
+const expectSoundJudgements = (judgements) =>
+{
+  expectSameVerdicts(judgements, MOST_OTHER_FAULTS);
+  const unseenFaults = pickTexts(judgements, 'unseen fault');
+  assert.ok(
+    unseenFaults.length <= MOST_UNSEEN_FAULTS * judgements.length,
+    [`only the package refuses ${unseenFaults.length} values that nobody needs`, ...unseenFaults].join('\n\n'),
+  );
 };
 
 const checkCorpus = async (bench) =>
@@ -158,7 +202,7 @@ const checkCorpus = async (bench) =>
     judgements.push(...(await judgeStatements(session, creations, statements)));
   }
 
-  expectSameVerdicts(judgements, MOST_OTHER_FAULTS);
+  expectSoundJudgements(judgements);
 };
 
 const checkMutatedStatements = async (bench, seed) =>
@@ -180,7 +224,7 @@ const checkMutatedStatements = async (bench, seed) =>
     judgements.push(...(await judgeStatements(session, creations, mutated)));
   }
 
-  expectSameVerdicts(judgements, MOST_OTHER_FAULTS);
+  expectSoundJudgements(judgements);
 };
 
 // A row of defaults in each table, as far as its constraints let one in.

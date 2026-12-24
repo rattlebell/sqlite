@@ -234,9 +234,19 @@ the parser has them:
 - **Of two faults in one statement** the other one can be reported. A syntax error always goes first, since the whole
   statement is parsed before a name is looked up. A fault in what SQLite computes away, such as behind `0 AND`, can
   count here and not there, or the other way round.
-- **`EXISTS (SELECT (1, 2))`** is refused, and SQLite takes it.
-- **The depth of nested queries.** SQLite adds the heights of the expressions around a query to those in it, so it can
-  refuse a few deeply nested ones that are taken here.
+- **A fault in a value nobody needs**: a row value out of place, a hexadecimal number that is too big, or an aggregate
+  without groups is refused here even where SQLite writes no program for the value, such as in
+  `EXISTS (SELECT (1, 2))`, in the ORDER BY of a query behind EXISTS, or in `WHERE ((1, 2), 3) = ((1, 2), 3)`.
+- **A number constant in GROUP BY beside a window function**, such as in
+  `SELECT 2, row_number() OVER () FROM t GROUP BY 1`, groups by that constant. SQLite reads the constant itself as the
+  number of a result once it rewrites the windows, and refuses it when there is none.
+- **What the authorizer hears.** A query inside another one is asked for before its columns are read, and SQLite asks for
+  it behind the names. Only the planner knows which columns of an inner query nobody needs, so the `Read` without a
+  column that SQLite asks for a table read no more can be missing here, or there. SQLite also asks for the functions in
+  the DEFAULT of a column that a statement reads, which reading never calls; here they are asked for where a statement
+  computes the DEFAULT.
+- **The depth of nested queries.** The height that SQLite gives a query in the ORDER BY of a window or of the arguments
+  of an aggregate is not matched, so a few hundred views that nest there are taken up to another count.
 - **Damaged roots.** A table or an index with the root 0, or an index with the root 1, is `invalid rootpage`. SQLite
   takes it, and fails later or reads the wrong tree.
 - **Names in broken UTF-16** hold U+FFFD for a surrogate without its other half.
