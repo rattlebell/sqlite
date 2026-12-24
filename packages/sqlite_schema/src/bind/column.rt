@@ -19,12 +19,12 @@ use crate::bound::expression::{
     RowReference,
 };
 use crate::bound::SourceId;
-use crate::definition::names::{known_text, NameKey, ROWID_NAMES};
-use crate::definition::schema::{
-    SCHEMA_TABLE, SCHEMA_TABLE_ALIAS, TEMPORARY_SCHEMA_TABLE, TEMPORARY_SCHEMA_TABLE_ALIAS,
+use crate::definition::names::{
+    is_named, is_rowid_name, joined_name, known_text, nul_free_text, truth_of_bare, NameKey,
 };
+use crate::definition::schema::{database_of_schema_table, schema_table_names};
 use crate::definition::table::ColumnIndex;
-use crate::error::name::{FunctionClass, NameFault, ProhibitedPart};
+use crate::error::name::{DefinitionPlace, FunctionClass, NameFault, ProhibitedPart};
 use crate::error::SchemaError;
 
 /// What the authorizer hears of a rowid that is no column.
@@ -126,11 +126,6 @@ struct AliasContents {
     sources: Vec<SourceId>,
 }
 
-/// Whether a name can mean the rowid, where no column has it.
-pub(crate) fn is_rowid_name(name: &Text) -> bool {
-    ROWID_NAMES.iter().any(|known| name.eq_ignore_case(&known_text(known)))
-}
-
 impl<'n> WantedColumn<'n> {
     fn new(reference: &'n ColumnReference, binder: &Binder<'_>) -> WantedColumn<'n> {
         let name = reference.name.text();
@@ -167,19 +162,15 @@ impl<'n> WantedColumn<'n> {
     /// Whether the name before the dot is another one of the schema table that the source is. The names of the main one
     /// name that of the temporary database only behind `temp.`. `isValidSchemaTableName` in `resolve.c`.
     fn names_schema_table(&self, table: &Text, source: &VisibleSource) -> bool {
-        let Some(identity) = &source.table else {
+        let identity = source.table.as_ref().filter(|_| !source.has_alias);
+        let Some(database) = identity.and_then(|identity| database_of_schema_table(&identity.name)) else {
             return false;
         };
-        let is = |name: &Text, known: &str| name.eq_ignore_case(&known_text(known));
-        if source.has_alias {
-            false
-        } else if is(&identity.name, SCHEMA_TABLE) {
-            is(table, SCHEMA_TABLE_ALIAS)
-        } else if is(&identity.name, TEMPORARY_SCHEMA_TABLE) {
-            let is_main_name = is(table, SCHEMA_TABLE_ALIAS) || is(table, SCHEMA_TABLE);
-            is(table, TEMPORARY_SCHEMA_TABLE_ALIAS) || (self.database.is_written() && is_main_name)
-        } else {
-            false
+        match schema_table_names(database).iter().position(|known| is_named(table, known)) {
+            None => false,
+            // The two names of its own.
+            Some(0 | 1) => true,
+            Some(_) => self.database.is_written(),
         }
     }
 }
@@ -335,8 +326,7 @@ impl<'a> Binder<'a> {
                 continue;
             };
             self.mark_correlation(depth);
-            let is_prohibited = reference.table.is_some() && matches!(place, Place::IndexTerm | Place::GeneratedColumn);
-            if let Some(place) = place.definition().filter(|_| is_prohibited) {
+            if let Some(place) = place.definition().filter(|place| reference.table.is_some() && is_computed(*place)) {
                 let fault = NameFault::Prohibited { what: ProhibitedPart::QualifiedName, place };
                 return Err(self.error_at(fault, span));
             }
@@ -387,7 +377,7 @@ impl<'a> Binder<'a> {
         if let Some(found) = found.or_else(|| find_in_rows(trigger_rows, false, wanted)) {
             return self.take_column(found, reference).map(Some);
         }
-        let takes_rowid = !matches!(scope.place, Place::IndexTerm | Place::GeneratedColumn);
+        let takes_rowid = !scope.place.definition().is_some_and(is_computed);
         if let Some(found) = matches.last.filter(|_| wanted.is_rowid_name && takes_rowid) {
             if matches.rowid_count > 1 {
                 return Err(self.error_at(NameFault::AmbiguousColumn { column: self.written_name(reference) }, span));
@@ -470,18 +460,16 @@ impl<'a> Binder<'a> {
             let found = matches.joined.iter().chain(&matches.last).map(|found| FoundColumn::new(*found)).collect();
             return self.join_columns(found);
         }
-        let mut name = Vec::new();
+        let mut name = star.name.clone();
         if let Some(table) = wanted.table {
+            name = joined_name(table, &name);
             if wanted.database.is_written() {
                 let schema = database.and_then(|database| self.catalog.schema(database));
-                name.extend_from_slice(schema.map_or(&b"*"[..], |schema| schema.name().as_bytes()));
-                name.push(b'.');
+                let schema = schema.map_or_else(|| known_text("*"), |schema| schema.name().clone());
+                name = joined_name(&schema, &name);
             }
-            name.extend_from_slice(table.as_bytes());
-            name.push(b'.');
         }
-        name.extend_from_slice(star.name.as_bytes());
-        Err(at_star(NameFault::AmbiguousColumn { column: Text::new(name).unwrap_or_default() }))
+        Err(at_star(NameFault::AmbiguousColumn { column: name }))
     }
 
     /// Notes that a column of a source is read. A rowid does not count.
@@ -624,8 +612,8 @@ impl<'a> Binder<'a> {
     /// The database written before the table of a name. In a CHECK and in the WHERE of an index SQLite does not look at
     /// it.
     fn written_database<'n>(&self, reference: &'n ColumnReference) -> Option<&'n Name> {
-        let is_ignored =
-            self.scopes.last().is_some_and(|scope| matches!(scope.place, Place::Check | Place::IndexFilter));
+        let definition = self.scopes.last().and_then(|scope| scope.place.definition());
+        let is_ignored = definition.is_some_and(|place| !is_computed(place));
         reference.table.as_ref().and_then(|table| table.schema.as_ref()).filter(|_| !is_ignored)
     }
 
@@ -635,7 +623,16 @@ impl<'a> Binder<'a> {
         let table = reference.table.as_ref().map(|table| &table.name);
         let names = [schema, table, Some(&reference.name)];
         let names: Vec<&[u8]> = names.into_iter().flatten().map(|name| name.text().as_bytes()).collect();
-        Text::new(names.join(&b"."[..])).unwrap_or_default()
+        nul_free_text(names.join(&b"."[..]))
+    }
+}
+
+/// Whether a part of a definition computes a value that is stored or sorted by, where SQLite takes neither a table
+/// before a name nor the rowid. The others are conditions, in which it does not look at the database before a table.
+fn is_computed(place: DefinitionPlace) -> bool {
+    match place {
+        DefinitionPlace::GeneratedColumn | DefinitionPlace::IndexTerm => true,
+        DefinitionPlace::Check | DefinitionPlace::IndexFilter => false,
     }
 }
 
@@ -668,14 +665,5 @@ pub(crate) fn column_of(source: &VisibleSource, column: usize) -> BoundExpressio
 
 /// `true` or `false` where the name is one of these without quotes. `sqlite3ExprIdToTrueFalse` in `expr.c`.
 pub(crate) fn truth_of_name(reference: &ColumnReference) -> Option<bool> {
-    let name = &reference.name;
-    if reference.table.is_some() || name.quoting() != Quoting::Bare {
-        return None;
-    }
-    let is = |known: &str| name.text().eq_ignore_case(&known_text(known));
-    if is("true") {
-        Some(true)
-    } else {
-        is("false").then_some(false)
-    }
+    if reference.table.is_none() { truth_of_bare(&reference.name) } else { None }
 }

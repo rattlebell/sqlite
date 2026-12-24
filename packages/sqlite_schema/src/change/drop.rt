@@ -12,7 +12,6 @@ use crate::binder::Binder;
 use crate::bound::change::BoundStep;
 use crate::change::system_tables::{delete_named, delete_statistics, StatisticsOf, SEQUENCES};
 use crate::definition::index::IndexOrigin;
-use crate::definition::names::known_text;
 use crate::definition::schema::SchemaRow;
 use crate::definition::table::{Relation, Table};
 use crate::definition::trigger::Trigger;
@@ -21,7 +20,7 @@ use crate::error::drop::DropFault;
 use crate::error::name::NameFault;
 use crate::error::SchemaError;
 use crate::plan::{ImplicitDelete, ModuleCall, SchemaPlan};
-use crate::protection::is_droppable;
+use crate::protection::Protection;
 
 /// `DROP TABLE`, `DROP VIEW`, `DROP INDEX`, or `DROP TRIGGER`.
 ///
@@ -46,7 +45,7 @@ fn drop_relation<'a>(
     drop: &'a DropObject,
     plan: &mut SchemaPlan,
 ) -> Result<Permission, SchemaError> {
-    let (schema, name) = written_name(drop);
+    let (schema, name) = split_name(drop);
     let is_view = drop.kind == ObjectKind::View;
     let catalog = binder.catalog;
     let Some((database, relation)) = catalog.find_relation(schema, name) else {
@@ -58,14 +57,16 @@ fn drop_relation<'a>(
     }
     let name = relation.name();
     let access = match relation {
-        _ if is_view => Action::DropView { view: name, is_temporary },
-        Relation::Virtual(table) => Action::DropVirtualTable { table: name, module: &table.module },
-        Relation::Table(_) | Relation::View(_) => Action::DropTable { table: name, is_temporary },
+        Relation::Virtual(table) if !is_view => Action::DropVirtualTable { table: name, module: &table.module },
+        // SQLite asks for what the statement drops, whatever has the name.
+        Relation::Table(_) | Relation::View(_) | Relation::Virtual(_) => {
+            Action::Drop { object: drop.kind, name, table: None, is_temporary }
+        }
     };
     if ask_to_drop(binder, database, name, access)? == Permission::Ignored {
         return Ok(Permission::Ignored);
     }
-    if !is_droppable(catalog, &binder.environment, database, name) {
+    if !Protection::new(catalog, &binder.environment, database).is_droppable(name) {
         return Err(DropFault::Undroppable { table: name.clone() }.into());
     }
     match relation {
@@ -97,8 +98,7 @@ fn drop_relation<'a>(
         }
     }
     let removes = |row: &SchemaRow| {
-        let is_trigger = row.kind.as_ref().map(|kind| *kind == known_text("trigger"));
-        row.table_name.as_ref() == Some(name) && is_trigger == Some(false)
+        row.table_name.as_ref() == Some(name) && row.kind.is_some() && !row.is_kind(ObjectKind::Trigger)
     };
     if remove_rows(binder, database, "tbl_name", removes, plan)? == Permission::Ignored {
         return Ok(Permission::Ignored);
@@ -116,11 +116,11 @@ fn drop_relation<'a>(
 /// The name of a table or a view that no CREATE made. SQLite takes the name of a module for the table it stands for, and
 /// refuses it only once it asked the authorizer.
 fn refuse_missing_relation<'a>(binder: &mut Binder<'a>, drop: &'a DropObject) -> Result<Permission, SchemaError> {
-    let (schema, name) = written_name(drop);
+    let (schema, name) = split_name(drop);
     let is_view = drop.kind == ObjectKind::View;
     if binder.environment.modules.find_eponymous(name).is_some() {
         let access = if is_view {
-            Action::DropView { view: name, is_temporary: false }
+            Action::Drop { object: ObjectKind::View, name, table: None, is_temporary: false }
         } else {
             Action::DropVirtualTable { table: name, module: name }
         };
@@ -159,7 +159,7 @@ fn drop_index<'a>(
     drop: &'a DropObject,
     plan: &mut SchemaPlan,
 ) -> Result<Permission, SchemaError> {
-    let (schema, name) = written_name(drop);
+    let (schema, name) = split_name(drop);
     let catalog = binder.catalog;
     let Some((database, index)) = catalog.find_index(schema, name) else {
         let fault = DropFault::NoSuchIndex { database: schema.cloned(), index: name.clone() };
@@ -170,14 +170,14 @@ fn drop_index<'a>(
     }
     let name = &index.name;
     let is_temporary = database == DatabaseId::TEMPORARY;
-    let access = Action::DropIndex { index: name, table: &index.table, is_temporary };
+    let access = Action::Drop { object: ObjectKind::Index, name, table: Some(&index.table), is_temporary };
     if binder.authorize_schema_rows(database, &[SchemaRowAccess::Delete])? == Permission::Ignored
         || binder.authorize(access, Some(database))? == Permission::Ignored
     {
         return Ok(Permission::Ignored);
     }
     binder.mark_write(database);
-    let removes = |row: &SchemaRow| row.name.as_ref() == Some(name) && row.kind == Some(known_text("index"));
+    let removes = |row: &SchemaRow| row.name.as_ref() == Some(name) && row.is_kind(ObjectKind::Index);
     if remove_rows(binder, database, "name", removes, plan)? == Permission::Ignored {
         return Ok(Permission::Ignored);
     }
@@ -193,7 +193,7 @@ fn drop_named_trigger<'a>(
     drop: &'a DropObject,
     plan: &mut SchemaPlan,
 ) -> Result<Permission, SchemaError> {
-    let (schema, name) = written_name(drop);
+    let (schema, name) = split_name(drop);
     let catalog = binder.catalog;
     let Some((database, trigger)) = catalog.find_trigger(schema, name) else {
         let fault = DropFault::NoSuchTrigger { database: schema.cloned(), trigger: name.clone() };
@@ -214,7 +214,8 @@ fn drop_trigger(
     let catalog = binder.catalog;
     if let Some((_, relation)) = catalog.relation_of(database, trigger) {
         let is_temporary = database == DatabaseId::TEMPORARY;
-        let access = Action::DropTrigger { trigger: name, table: relation.name(), is_temporary };
+        let table = Some(relation.name());
+        let access = Action::Drop { object: ObjectKind::Trigger, name, table, is_temporary };
         if binder.authorize(access, Some(database))? == Permission::Ignored
             || binder.authorize_schema_rows(database, &[SchemaRowAccess::Delete])? == Permission::Ignored
         {
@@ -222,12 +223,12 @@ fn drop_trigger(
         }
     }
     binder.mark_write(database);
-    let removes = |row: &SchemaRow| row.name.as_ref() == Some(name) && row.kind == Some(known_text("trigger"));
+    let removes = |row: &SchemaRow| row.name.as_ref() == Some(name) && row.is_kind(ObjectKind::Trigger);
     remove_rows(binder, database, "name", removes, plan)
 }
 
-/// The name behind DROP, with that of its database.
-fn written_name(drop: &DropObject) -> (Option<&Text>, &Text) {
+/// The database before the name behind DROP, and that name.
+fn split_name(drop: &DropObject) -> (Option<&Text>, &Text) {
     (drop.name.schema.as_ref().map(|schema| schema.text()), drop.name.name.text())
 }
 
@@ -238,7 +239,7 @@ fn miss(binder: &mut Binder<'_>, drop: &DropObject, fault: SchemaError) -> Resul
         return Err(fault);
     }
     let catalog = binder.catalog;
-    let (schema, _) = written_name(drop);
+    let (schema, _) = split_name(drop);
     let only = schema.map(|schema| catalog.find_database(schema));
     for (database, _) in catalog.databases() {
         if only.is_none_or(|only| only == Some(database)) {
