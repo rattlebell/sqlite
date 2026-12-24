@@ -136,15 +136,15 @@ const loadTargets = async (observer) =>
   };
 };
 
-const openBoth = async (bench) =>
+const openBoth = async (bench, sql) =>
 {
   // The reference leaves the database of the bench, which it starts on, before anyone writes there.
   const reference = bench.startSqlite();
   await expectAnswer(reference, `.open ${REFERENCE_NAME}`, '');
-  await expectAnswer(reference, schemaSql, '');
+  await expectAnswer(reference, sql, '');
   await expectAnswer(reference, '.log stdout', '');
   const observer = bench.startSqlite();
-  await expectAnswer(observer, schemaSql, '');
+  await expectAnswer(observer, sql, '');
   await expectAnswer(observer, `ATTACH '${REFERENCE_NAME}' AS reference;`, '');
   const programs = await bench.startTrees('programs', LAYOUT);
 
@@ -153,7 +153,7 @@ const openBoth = async (bench) =>
 
 const checkStatements = async (bench, statements) =>
 {
-  const opened = await openBoth(bench);
+  const opened = await openBoth(bench, schemaSql);
 
   for (const statement of statements)
   {
@@ -293,7 +293,7 @@ const statementCases = [
 // Both statements that can meet the lock of another connection do so, and go on once it is gone.
 const checkBusy = async (bench) =>
 {
-  const opened = await openBoth(bench);
+  const opened = await openBoth(bench, schemaSql);
   const { observer } = opened;
   const written = insert('entry', 'ABORT', firstRows);
 
@@ -322,19 +322,16 @@ const misplacedSql = [
   'CREATE INDEX by_type ON misplaced(f);',
   "INSERT INTO misplaced SELECT iif(value % 3, value, '-9223372036854775809') FROM generate_series(1, 600);",
 ].join(' ');
-const ENTRY_COUNTS_SQL = 'PRAGMA integrity_check(10000); SELECT count(*) FROM misplaced;';
+// Without the schema the check of the observer would read the database of the reference too.
+const INTEGRITY_SQL = 'PRAGMA main.integrity_check(10000);';
+const ENTRY_COUNTS_SQL = `${INTEGRITY_SQL} SELECT count(*) FROM main.misplaced;`;
 
 const checkMisplacedEntries = async (bench) =>
 {
-  const reference = bench.startSqlite();
-  await expectAnswer(reference, `.open ${REFERENCE_NAME}`, '');
-  await expectAnswer(reference, misplacedSql, '');
-  const observer = bench.startSqlite();
-  await expectAnswer(observer, misplacedSql, '');
-  const faults = await observer.ask('PRAGMA integrity_check(10000);');
+  const { observer, reference, programs } = await openBoth(bench, misplacedSql);
+  const faults = await observer.ask(INTEGRITY_SQL);
   assert.equal(faults.split('\n').length, 200, 'the entries that stand under another key');
   const [tableRoot, indexRoot] = (await observer.ask('SELECT rootpage FROM sqlite_schema ORDER BY rowid;')).split('\n');
-  const programs = await bench.startTrees('programs', LAYOUT);
   const toDeletion = (rowid) =>
     `delete_computed_key ${indexRoot} binary:asc,binary:asc 0 ${encodeText('integer', LAYOUT.encoding)},i:${rowid}`;
 
