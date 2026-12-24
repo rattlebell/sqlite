@@ -35,8 +35,10 @@ const passedOver = [
       'DELETE FROM t WHERE (a OR 0x1) OR b = (SELECT x FROM u)',
       'DELETE FROM t WHERE true OR b = (SELECT x FROM u)',
       'UPDATE t SET b = 1 OR (SELECT x FROM u)',
+      'DELETE FROM t WHERE 1 OR (VALUES (1), (2))',
     ],
     near: [
+      'DELETE FROM t WHERE 0 OR (VALUES (1), (2))',
       'DELETE FROM t WHERE a = 5 OR b = (SELECT x FROM u)',
       'DELETE FROM t WHERE b = (SELECT x FROM u) OR 5 = a',
       'DELETE FROM t WHERE 0 OR b = (SELECT x FROM u)',

@@ -10,12 +10,14 @@ use rattlebell__sqlite_vm::{Affinity, DatabaseId};
 
 use crate::bind::access::Permission;
 use crate::bind::function::takes_one_row;
+use crate::bind::join::may_lack_row;
 use crate::bind::star::{StarColumn, StarSearch};
 use crate::binder::{Binder, ColumnRole, NameTarget, Place, Scope, TableIdentity, VisibleColumn, VisibleSource};
 use crate::bound::expression::{
     BoundCall, BoundColumn, BoundExpression, BoundExpressionKind, BoundFunction, ExpressionCollation, RowField,
     RowReference,
 };
+use crate::bound::query::BoundSource;
 use crate::bound::{QueryId, SourceId};
 use crate::catalog::Catalog;
 use crate::definition::names::{
@@ -82,6 +84,17 @@ struct SourceMatches<'s> {
     last: Option<Match<'s>>,
     /// The columns before the last one that a FULL JOIN makes one with it.
     joined: Vec<Match<'s>>,
+}
+
+/// What a name came by on its way out through the scopes, up to where something has it.
+#[derive(Default)]
+struct PassedSources {
+    /// The last source whose rowid the name could mean. SQLite goes on with it as if it had the column: `pMatch`.
+    last: Option<RowReference>,
+    /// The database of that one.
+    database: Option<DatabaseId>,
+    /// Whether an outer join may leave out the row of any of them.
+    has_optional_row: bool,
 }
 
 /// A column that a name means, taken out of its scope.
@@ -307,9 +320,10 @@ impl<'a> Binder<'a> {
     ) -> Result<BoundExpression, SchemaError> {
         let place = self.place();
         let wanted = WantedColumn::new(reference, self);
-        let mut rowid_database = None;
+        let mut passed = PassedSources::default();
+        self.queries.passes_optional_row = false;
         for depth in (0..self.scopes.len()).rev() {
-            let Some(bound) = self.look_up_in(depth, &wanted, &mut rowid_database, reference, span)? else {
+            let Some(bound) = self.look_up_in(depth, &wanted, &mut passed, reference, span)? else {
                 continue;
             };
             self.mark_correlation(depth);
@@ -329,17 +343,21 @@ impl<'a> Binder<'a> {
                 return Ok(BoundExpression::of_truth(is_true, name));
             }
         }
+        if let Some(row) = passed.last {
+            // SQLite notes the first column of that source then. It matters where such a fault does not end the
+            // statement, as in the ORDER BY of a compound, whose term may be a result of the next query.
+            self.note_read(&BoundColumn { row, field: RowField::Column(ColumnIndex::new(0)) });
+        }
         let is_quoted = reference.table.is_none() && reference.name.quoting() == Quoting::Double;
         Err(self.error_at(NameFault::NoSuchColumn { column: self.written_name(reference), is_quoted }, span))
     }
 
-    /// What one scope has for a name, or `None` where it has nothing. `rowid_database` is the database of the last source
-    /// so far whose rowid the name could mean.
+    /// What one scope has for a name, or `None` where it has nothing. `passed` is what the name came by so far.
     fn look_up_in(
         &mut self,
         depth: usize,
         wanted: &WantedColumn<'_>,
-        rowid_database: &mut Option<DatabaseId>,
+        passed: &mut PassedSources,
         reference: &'a ColumnReference,
         span: Span,
     ) -> Result<Option<BoundExpression>, SchemaError> {
@@ -347,6 +365,9 @@ impl<'a> Binder<'a> {
         let matches = SourceMatches::find(scope, wanted);
         if matches.count > 1 {
             if matches.joined.len() != matches.count - 1 {
+                if let Some(last) = matches.last.map(|found| FoundColumn::new(found).column) {
+                    self.note_read(&last);
+                }
                 return Err(self.error_at(NameFault::AmbiguousColumn { column: self.written_name(reference) }, span));
             }
             let found = matches.joined.iter().chain(&matches.last).map(|found| FoundColumn::new(*found)).collect();
@@ -358,6 +379,12 @@ impl<'a> Binder<'a> {
             self.scopes[depth].last_reference = self.size();
             return self.take_column(found, reference).map(Some);
         }
+        if let Some(last) = matches.last {
+            passed.last = Some(last.source.row);
+            passed.database = last.source.table.as_ref().map(|table| table.database);
+            passed.has_optional_row |= may_lack_row(&scope.sources, last.place);
+            self.queries.passes_optional_row = passed.has_optional_row;
+        }
         // SQLite looks for NEW and OLD of the trigger in each query on its way, and so finds them in the innermost one.
         let is_innermost = depth + 1 == self.scopes.len() && scope.place == Place::Statement;
         let trigger_rows = if is_innermost { &self.row_work.trigger_rows[..] } else { &[] };
@@ -366,9 +393,6 @@ impl<'a> Binder<'a> {
             return self.take_column(found, reference).map(Some);
         }
         let takes_rowid = !scope.place.definition().is_some_and(is_computed);
-        if let Some(last) = matches.last {
-            *rowid_database = last.source.table.as_ref().map(|table| table.database);
-        }
         if let Some(found) = matches.last.filter(|_| wanted.is_rowid_name && takes_rowid) {
             if matches.rowid_count > 1 || self.names_trigger_row(wanted) {
                 return Err(self.error_at(NameFault::AmbiguousColumn { column: self.written_name(reference) }, span));
@@ -384,8 +408,10 @@ impl<'a> Binder<'a> {
         let has_alias = |alias: &Option<Text>| alias.as_ref().is_some_and(|alias| alias.eq_ignore_case(name));
         match scope.results.iter().position(|result| has_alias(&result.alias)) {
             Some(result) => {
+                // The copy keeps what SQLite knew of the name in the result.
+                self.queries.passes_optional_row = scope.results[result].passes_optional_row;
                 let expression = self.copy_result(depth, result)?;
-                self.read_result(depth, expression, *rowid_database).map(Some)
+                self.read_result(depth, expression, passed.database).map(Some)
             }
             None => Ok(None),
         }
@@ -446,6 +472,7 @@ impl<'a> Binder<'a> {
     /// it ambiguous. The scope of the query is the innermost one.
     pub(crate) fn bind_star_column(&mut self, star: &StarColumn) -> Result<BoundExpression, SchemaError> {
         self.charge(1)?;
+        self.queries.passes_optional_row = false;
         let size = self.size();
         if let Some(scope) = self.scopes.last_mut() {
             scope.last_reference = size;
@@ -496,12 +523,23 @@ impl<'a> Binder<'a> {
         schema.map_or_else(|| known_text(NO_DATABASE), |schema| schema.name().clone())
     }
 
-    /// Notes that a column of a source is read. A rowid does not count.
+    /// Notes that something names a column of a source, for `BoundSource::named_columns` and `authorize_unread`. A
+    /// rowid does not count.
     pub(crate) fn note_read(&mut self, column: &BoundColumn) {
-        if let BoundColumn { row: RowReference::Source(source), field: RowField::Column(_) } = column {
-            if self.environment.authorizer.is_some() {
-                self.queries.read_sources.insert(*source);
-            }
+        if let BoundColumn { row: RowReference::Source(source), field: RowField::Column(column) } = column {
+            self.queries.named_columns.entry(*source).or_default().insert(*column);
+        }
+    }
+
+    /// The columns of a source that something named, once nothing can name it any more.
+    pub(crate) fn take_named_columns(&mut self, source: SourceId) -> Vec<ColumnIndex> {
+        self.queries.named_columns.remove(&source).unwrap_or_default().into_iter().collect()
+    }
+
+    /// Gives each source of a query the columns of it that something named, once nothing can name them any more.
+    pub(crate) fn keep_named_columns(&mut self, sources: &mut [BoundSource]) {
+        for source in sources {
+            source.named_columns = self.take_named_columns(source.id);
         }
     }
 
@@ -656,11 +694,7 @@ fn find_in_rows(rows: &[VisibleSource], takes_bare_rows: bool, wanted: &WantedCo
 
 /// What the authorizer hears a column of a source called. The rowid goes by the column that is another name of it.
 fn read_name(source: &VisibleSource, field: RowField) -> Text {
-    let index = match field {
-        RowField::Column(index) => Some(index),
-        RowField::Rowid => source.rowid_alias,
-    };
-    let column = index.map(|index| &source.columns[index.position()]);
+    let column = source.column_index(field).map(|index| &source.columns[index.position()]);
     column.map_or_else(|| known_text(AUTHORIZED_ROWID), |column| column.name.clone())
 }
 

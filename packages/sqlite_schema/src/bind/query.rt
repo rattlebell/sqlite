@@ -67,6 +67,8 @@ pub(crate) enum ExpandedCoreKind<'a> {
 pub(crate) struct ExpandedQuery<'a> {
     /// The query as it is written, or `None` for one that SQLite makes up.
     pub(crate) written: Option<&'a Query>,
+    /// The condition of WHERE: that of the text, or of the statement that SQLite makes up the query for.
+    pub(crate) filter: Option<&'a Expression>,
     pub(crate) sources: Vec<ExpandedSource<'a>>,
     /// The columns of the result, with each star written out.
     pub(crate) columns: Vec<ExpandedColumn<'a>>,
@@ -167,8 +169,7 @@ impl<'a> Binder<'a> {
     ) -> Result<BoundResults, SchemaError> {
         let results = self.with_first_ordered_fault(select, order_by, |binder| {
             // The empty scope keeps the late faults of all parts together until the last part is bound.
-            let scope = Scope::new(Place::Statement);
-            let (results, _) = binder.within_scope(scope, |binder| {
+            let (results, _) = binder.within_scope(Scope::around_query(), |binder| {
                 let expanded = binder.expand_ordered(select, order_by).map_err(|fault| *fault)?;
                 binder.bind_select(&expanded, true).map_err(|fault| *fault)
             })?;
@@ -194,7 +195,7 @@ impl<'a> Binder<'a> {
 
     /// Binds a query that another one holds, with a scope of its own.
     pub(crate) fn bind_nested(&mut self, expanded: &ExpandedSelect<'a>) -> Nested<NestedQuery> {
-        self.scopes.push(Scope::new(Place::Statement));
+        self.scopes.push(Scope::around_query());
         let bound = self.bind_select(expanded, false);
         let is_correlated = self.close_scope().is_correlated;
         let results = bound?;
@@ -363,7 +364,8 @@ impl<'a> Binder<'a> {
             None => Vec::new(),
         };
         let columns = self.expand_stars(&query.columns, &sources).map_err(|fault| (Box::new(fault), true))?;
-        Ok(vec![ExpandedCoreKind::Query(ExpandedQuery { written: Some(query), sources, columns })])
+        let filter = query.filter.as_ref();
+        Ok(vec![ExpandedCoreKind::Query(ExpandedQuery { written: Some(query), filter, sources, columns })])
     }
 
     /// Expands each query in the expressions that `walk` goes through, for its fault. The walk is over before the first one
@@ -458,7 +460,7 @@ impl<'a> Binder<'a> {
             [only] => std::mem::take(&mut only.own_order),
             parts => {
                 let order_by = self.bind_compound_order(expanded, parts)?;
-                self.authorize_unread_behind_order(expanded, parts);
+                self.end_names_behind_order(expanded, parts);
                 order_by
             }
         };
@@ -504,14 +506,16 @@ impl<'a> Binder<'a> {
         Ok(Box::new(BoundResults { select, descriptions }))
     }
 
-    /// Asks for the sources that nobody reads, where the ORDER BY of the compound could still read a column of them.
-    fn authorize_unread_behind_order(&mut self, expanded: &ExpandedSelect<'a>, parts: &[BoundPart]) {
+    /// Asks for the sources that nobody reads and keeps the named columns of all, where the ORDER BY of the compound
+    /// could still name a column of them.
+    fn end_names_behind_order(&mut self, expanded: &ExpandedSelect<'a>, parts: &mut [BoundPart]) {
         if expanded.order_by.is_empty() {
             return;
         }
         for (core, part) in expanded.cores.iter().zip(parts).rev() {
-            if let ExpandedCoreKind::Query(query) = &core.kind {
+            if let (ExpandedCoreKind::Query(query), BoundCore::Query(bound)) = (&core.kind, &mut part.core) {
                 self.authorize_unread(&query.sources, part.is_aggregate, part.has_window);
+                self.keep_named_columns(&mut Arc::make_mut(bound).sources);
             }
         }
     }
@@ -644,7 +648,7 @@ impl<'a> Binder<'a> {
         &mut self,
         id: QueryId,
         query: &ExpandedQuery<'a>,
-        sources: Vec<BoundSource>,
+        mut sources: Vec<BoundSource>,
         clauses: Box<BoundClauses>,
         mut scope: Box<Scope>,
         keeps_scope: bool,
@@ -654,6 +658,7 @@ impl<'a> Binder<'a> {
         self.raise_fault_below_windows(&mut scope);
         if !keeps_scope {
             self.authorize_unread(&query.sources, clauses.is_aggregate, has_window);
+            self.keep_named_columns(&mut sources);
         }
         let results: Vec<BoundExpression> = if keeps_scope {
             scope.results.iter().map(|result| result.expression.clone()).collect()
@@ -718,11 +723,7 @@ impl<'a> Binder<'a> {
             clauses.having = Some(self.bind_clause(having)?);
             self.change_scope(|scope| scope.fault_below_windows = below);
         }
-        self.change_scope(|scope| scope.is_before_groups = true);
-        clauses.filter = self.bind_conditions(query, sources)?;
-        // The arguments of a source find its rows, so they are computed before the groups too.
-        self.bind_arguments(query, sources)?;
-        self.change_scope(|scope| scope.is_before_groups = false);
+        clauses.filter = self.bind_row_conditions(query, sources)?;
         let windows = query.written.map_or(&[][..], |written| &written.windows);
         if self.is_renaming() {
             self.bind_window_names(windows)?;
@@ -767,8 +768,26 @@ impl<'a> Binder<'a> {
         Ok(())
     }
 
+    /// What finds the rows of a query before they are grouped: WHERE, which it gives, and the conditions of the joins
+    /// and the arguments of the sources, which go to `sources`.
+    pub(crate) fn bind_row_conditions(
+        &mut self,
+        query: &ExpandedQuery<'a>,
+        sources: &mut [BoundSource],
+    ) -> Nested<Option<Box<BoundExpression>>> {
+        self.change_scope(|scope| {
+            scope.is_before_groups = true;
+            scope.is_in_where = true;
+        });
+        let filter = self.bind_conditions(query, sources)?;
+        self.change_scope(|scope| scope.is_in_where = false);
+        self.bind_arguments(query, sources)?;
+        self.change_scope(|scope| scope.is_before_groups = false);
+        Ok(filter)
+    }
+
     /// The arguments of the sources that are functions.
-    pub(crate) fn bind_arguments(
+    fn bind_arguments(
         &mut self,
         query: &ExpandedQuery<'a>,
         sources: &mut [BoundSource],
@@ -843,7 +862,12 @@ impl<'a> ExpandedSelect<'a> {
         sources: Vec<ExpandedSource<'a>>,
         columns: Vec<ExpandedColumn<'a>>,
     ) -> ExpandedSelect<'a> {
-        let kind = ExpandedCoreKind::Query(ExpandedQuery { written: None, sources, columns });
+        ExpandedSelect::of_query(reach, ExpandedQuery { written: None, filter: None, sources, columns })
+    }
+
+    /// One query that SQLite makes up.
+    pub(crate) fn of_query(reach: Reach<'a>, query: ExpandedQuery<'a>) -> ExpandedSelect<'a> {
+        let kind = ExpandedCoreKind::Query(query);
         ExpandedSelect::of_cores(vec![ExpandedCore { operator: None, reach, kind }], &[])
     }
 

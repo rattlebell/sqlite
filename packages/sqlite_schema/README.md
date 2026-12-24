@@ -116,11 +116,20 @@ What a planner does with a bound statement:
 - `Numbering` gives new sources and queries their numbers, and `renew` copies a query so that it can stand beside the
   first one. `read_common_tables` says which common tables the copy reads once more.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
-  decides an AND or an OR, and `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
+  decides an AND or an OR, `without_marks` what stands behind COLLATE and `likely` with its kin, and
+  `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
 - `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
   an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
-- `BoundTable::fits_rows_of` says whether `INSERT INTO … SELECT *` can copy the rows of a table as they are.
+- `BoundInsert::is_whole_source` marks `INSERT INTO … SELECT * FROM …`, and `BoundTable::fits_rows_of` says whether that
+  can copy the rows of a table as they are. `BoundTable::matching_indexes` names the index of the source for each of the
+  target.
 - `SourceName` is how EXPLAIN QUERY PLAN calls a source or a target.
+- `BoundSource::named_columns` is what SQLite asks whether an index covers a source: `colUsed`. It can hold more than
+  the expressions read, since a test for NULL that is answered leaves no column behind. A generated column in it means
+  every column of the table. Where a planner makes one query of two, as `flattenSubquery` does, SQLite works the list
+  out anew from the expressions.
+- `BoundUpdate::from` holds the `BoundJoinedRows` of an UPDATE with a FROM clause, the query that SQLite makes of it. The
+  target is its first source, a view with its query, and has its `named_columns` there.
 
 What the caller hands in, an `Environment`:
 
@@ -253,10 +262,10 @@ of the parser, `trigger_depth` 1000, `trigger_steps` 65,000 statements in a trig
 database, and `common_table_sources` 50,000 sources before a statement reads one more common table, where 0 sets no
 limit. Beside them:
 
-- **The size of a bound statement.** A statement has at most 1,000,000 bound expressions and sources, with those of the
-  views, common tables, and triggers it uses, else `TooLarge`. What an alias or the name of a window stands for counts
-  at each place. SQLite has no such bound: a dozen views that each read the one before it twice are small texts and a
-  tree without end.
+- **The size of a bound statement.** A statement has at most 1,000,000 bound expressions and sources, `MAXIMUM_SIZE`,
+  with those of the views, common tables, and triggers it uses, else `TooLarge`. What an alias or the name of a window
+  stands for counts at each place. SQLite has no such bound: a dozen views that each read the one before it twice are
+  small texts and a tree without end.
 - **The depth of a bound statement.** Expressions and queries nest at most 14,000 levels, `MAXIMUM_DEPTH`, with those of
   the views, else `TreeTooDeep`, so that nothing which goes down the tree overflows a stack of 8 MB. An expression
   counts for one to three levels, a query in an expression for 5, one over a window for 5 more, and a query behind FROM,
@@ -308,7 +317,8 @@ limit. Beside them:
   in a window, and in the ORDER BY of the arguments of an aggregate. Where a few hundred views or aliases nest there with
   more around them, some are `TreeTooDeep` that it takes. Its measure itself is matched for row values alone, so in the
   other places some are taken that it refuses. What SQLite computes while it parses, such as `x NOT IN ()`, counts as
-  written, as in `sqlite_syntax`, so it can take such expressions where the limit on their depth refuses them here.
+  written, as in `sqlite_syntax`, and so do several constant rows of VALUES in a query, which SQLite writes the program
+  for while it parses. So it can take such expressions where the limit on their depth refuses them here.
 - **`INSERT INTO a SELECT * FROM b HAVING …`** is refused, and so are arguments behind the table, as in `FROM b(1)`.
   SQLite takes both where it copies the rows of a whole table at once, and then ignores what it did not read.
 - **A subquery in the target of ON CONFLICT** has the authorizer asked for a SELECT. SQLite only compares the target.

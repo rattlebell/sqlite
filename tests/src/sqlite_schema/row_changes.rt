@@ -163,7 +163,9 @@ pub fn run() {
     check_unknown_defaults();
     check_returning();
     check_views();
+    check_view_filters();
     check_triggers();
+    check_trigger_conditions();
     check_unread_order();
     check_joined_rows_in_triggers();
     check_compounds_of_changed_rows();
@@ -273,6 +275,21 @@ fn check_transferred_columns() {
     assert_eq!(copied.values, [Given(first), Generated, Given(third)]);
     let inserted = insert_of(&connection, "INSERT INTO a SELECT * FROM plain");
     assert_eq!(inserted.values, [Given(first), Generated, Given(second)]);
+
+    for (statement, is_whole) in [
+        ("INSERT INTO a SELECT * FROM b", true),
+        ("INSERT INTO plain SELECT * FROM plain NOT INDEXED", true),
+        ("INSERT INTO plain(x, z) SELECT * FROM plain", false),
+        ("INSERT INTO plain SELECT x, z FROM plain", false),
+        ("INSERT INTO plain SELECT plain.* FROM plain", false),
+        ("INSERT INTO plain SELECT * FROM plain WHERE x", false),
+        ("INSERT INTO plain SELECT * FROM plain LIMIT 1", false),
+        ("WITH other AS (SELECT 1) INSERT INTO plain SELECT * FROM plain", false),
+        ("INSERT INTO plain VALUES (1, 2)", false),
+        ("INSERT INTO plain DEFAULT VALUES", false),
+    ] {
+        assert_eq!(insert_of(&connection, statement).is_whole_source, is_whole, "{}", statement);
+    }
 }
 
 fn check_upserts() {
@@ -324,11 +341,24 @@ fn check_assignments() {
         assert_eq!(shown_columns(&update_of(&connection, statement).assignments), expected, "{}", statement);
     }
 
-    let update = update_of(&connection, "UPDATE t SET b = u.b FROM u WHERE u.a = t.a");
-    assert_eq!((update.from.len(), update.is_aggregate), (1, false));
-    let update = update_of(&connection, "UPDATE t SET b = max(u.b) FROM u, u AS x");
     // SQLite joins the target with what stands behind FROM as one source.
-    assert_eq!((update.from.len(), update.is_aggregate), (1, true));
+    for (statement, expected) in [
+        ("UPDATE t SET b = u.b FROM u WHERE u.a = t.a", Some((2, false))),
+        ("UPDATE t SET b = max(u.b) FROM u, u AS x", Some((2, true))),
+        ("UPDATE t SET b = 1 WHERE a = 1", None),
+    ] {
+        let from = update_of(&connection, statement).from;
+        assert_eq!(from.map(|rows| (rows.sources.len(), rows.is_aggregate)), expected, "{}", statement);
+    }
+
+    // Only the WHERE beside a FROM is that of a query, in which SQLite answers a test for NULL of what is never NULL.
+    let update = update_of(&connection, "UPDATE t SET b = 1 WHERE a IS NULL");
+    assert!(matches!(update.filter.map(|filter| filter.kind), Some(BoundExpressionKind::NullTest { .. })));
+    let update = update_of(&connection, "UPDATE t SET b = t.a IS NULL FROM u WHERE t.a IS NULL");
+    assert!(matches!(update.filter.map(|filter| filter.kind), Some(BoundExpressionKind::Plus(_))));
+    assert!(matches!(update.assignments[0].value.kind, BoundExpressionKind::NullTest { .. }));
+    let delete = delete_of(&connection, "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t WHERE a IS NULL)");
+    assert_eq!(delete.filter.as_ref().map(holds_null_test), Some(true));
 }
 
 /// A function that is not there refuses only a statement that takes the DEFAULT.
@@ -407,6 +437,65 @@ fn check_views() {
     let delete = delete_of(&connection, "DELETE FROM v WHERE a = 1");
     assert!(matches!(&delete.target, ChangeTarget::View(view) if view.query.is_some()));
     assert!(delete.filter.is_some());
+}
+
+/// SQLite asks the WHERE of a change of a view twice: in the query over the view, where it answers a test for NULL of
+/// what is never NULL, and once more over the rows of that query, where it does not.
+fn check_view_filters() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE t(a NOT NULL, b)",
+        "CREATE TABLE k(id INTEGER PRIMARY KEY, d)",
+        "CREATE VIEW v AS SELECT a, b FROM t",
+        "CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN SELECT 1; END",
+        "CREATE TRIGGER vu INSTEAD OF UPDATE ON v BEGIN SELECT 1; END",
+    ]);
+    let condition = "(SELECT 1 FROM t WHERE (SELECT 5 FROM k WHERE t.a IS NOT NULL))";
+    let delete = delete_of(&connection, &format!("DELETE FROM v WHERE {}", condition));
+    let update = update_of(&connection, &format!("UPDATE v AS x SET b = 1 WHERE {}", condition));
+    for (target, filter) in [(delete.target, delete.filter), (update.target, update.filter)] {
+        let ChangeTarget::View(view) = target else {
+            panic!("no view: {:?}", target);
+        };
+        let Some(BoundCore::Query(query)) = view.query.as_ref().map(|query| &query.first) else {
+            panic!("no query: {:?}", view);
+        };
+        assert_eq!(query.filter.as_ref().map(holds_null_test), Some(false));
+        assert_eq!(filter.as_ref().map(holds_null_test), Some(true));
+    }
+
+    // Beside a FROM the view is a source of the joined rows, and the WHERE is asked over these alone.
+    let update = update_of(&connection, "UPDATE v SET b = d FROM k WHERE v.a = k.d");
+    assert!(matches!(&update.target, ChangeTarget::View(view) if view.query.is_none()));
+    assert!(update.filter.is_some());
+    let Some([target, _]) = update.from.as_ref().map(|rows| &rows.sources[..]) else {
+        panic!("{:?}", update.from);
+    };
+    assert_eq!(target.id, update.source);
+    let BoundSourceKind::Query { query, .. } = &target.kind else {
+        panic!("no query: {:?}", target);
+    };
+    assert!(matches!(&query.first, BoundCore::Query(query) if query.filter.is_none()));
+
+    // The query and the filter see the common tables of the statement, but the query does not see the alias of the target.
+    connection.check_refusal("WITH c AS (SELECT 1 AS y) DELETE FROM v WHERE a IN (SELECT y FROM c)", None);
+    connection.check_refusal("DELETE FROM v AS x WHERE x.a = 1", Some("no such column: x.a"));
+    connection.check_refusal("DELETE FROM v AS x WHERE v.a = 1", Some("no such column: v.a"));
+}
+
+/// The condition of WHEN is no query, so SQLite answers no test for NULL in one that stands there.
+fn check_trigger_conditions() {
+    let query = "(SELECT 1 FROM t WHERE (SELECT 5 FROM k WHERE t.a IS NOT NULL AND d = 1))";
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE t(a NOT NULL, b)",
+        "CREATE TABLE k(id INTEGER PRIMARY KEY, d)",
+        &format!("CREATE TRIGGER r AFTER DELETE ON k WHEN {} BEGIN SELECT 1 FROM t WHERE {}; END", query, query),
+    ]);
+    let program = connection.prepared("DELETE FROM k").row_programs.remove(0);
+    assert_eq!(program.condition.as_ref().map(holds_null_test), Some(true));
+    let [BoundStep::Select(select)] = &program.steps[..] else {
+        panic!("{:?}", program);
+    };
+    assert!(!select.descent().expressions().any(|(part, _)| is_null_test(part)));
 }
 
 /// The triggers of a row: the newest one first, those of the temporary database before the others.
@@ -744,6 +833,15 @@ fn check_implicit_delete() {
     assert!(implicit.is_some_and(|implicit| !implicit.is_judged_at_once && implicit.needs_open_violation));
     connection.settings.enforces_foreign_keys = false;
     assert!(implicit_delete(&connection, "DROP TABLE p").is_none());
+}
+
+fn is_null_test(expression: &BoundExpression) -> bool {
+    matches!(expression.kind, BoundExpressionKind::NullTest { .. })
+}
+
+/// Whether a test for NULL is left in an expression or in a query of it.
+fn holds_null_test(expression: &BoundExpression) -> bool {
+    expression.descent().expressions().any(|(part, _)| is_null_test(part))
 }
 
 fn column(position: usize) -> ColumnIndex {
