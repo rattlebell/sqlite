@@ -11,22 +11,24 @@ use rattlebell__sqlite_vm::DatabaseId;
 
 use crate::bind::common_table::OwnTable;
 use crate::bind::join::Equality;
-use crate::bind::query::{BoundResults, ExpandedSelect, InnerExpansion, Nested, NestedQuery};
+use crate::bind::query::{BoundResults, ExpandedSelect, Nested, NestedQuery};
 use crate::bind::result_name::{column_definitions, lacking_collation, unique_names, view_names};
 use crate::bind::Permission;
 use crate::binder::{
     Binder, FoundTable, Located, NameTarget, Place, Scope, SourceText, TableIdentity, TableKey, TextOwner,
     ViewDescription, VisibleColumn, VisibleColumns, VisibleSource,
 };
-use crate::bound::expression::{BoundSubquery, RowReference};
+use crate::bound::expression::{BoundCollation, BoundSubquery, RowReference};
 use crate::bound::query::{
     BoundCore, BoundResultColumn, BoundSelect, BoundSource, BoundSourceKind, IndexChoice, QueryOrigin,
 };
 use crate::bound::table::{BoundTableColumn, BoundVirtualTable};
 use crate::bound::{CommonTableId, SourceId};
+use crate::definition::names::binary_collation;
 use crate::definition::table::{Relation, Table};
 use crate::definition::view::View;
 use crate::definition::virtual_table::{DeclaredTable, VirtualTable};
+use crate::depth::INNER_QUERY_LEVELS;
 use crate::environment::{Action, ModuleRequest};
 use crate::error::query::QueryFault;
 use crate::error::SchemaError;
@@ -150,7 +152,7 @@ impl<'a> Binder<'a> {
         let common_table = match &source.kind {
             ExpandedSourceKind::Recursive(id)
             | ExpandedSourceKind::Query { origin: QueryOrigin::CommonTable(id), .. } => {
-                self.common_tables.get(id.0 as usize).map(|table| table.name.clone())
+                self.common_tables.get(id.position()).map(|table| table.name.clone())
             }
             _ => source.visible.table.as_ref().map(|table| table.name.clone()),
         };
@@ -174,16 +176,11 @@ impl<'a> Binder<'a> {
             SourceKind::Table { name, index } => (name, None, index.as_ref()),
             SourceKind::Function { name, arguments } => (name, Some(&arguments[..]), None),
             SourceKind::Select(select) => {
-                self.enter_nested_query()?;
-                let select = self.expand_select(select);
-                self.leave_nested_query();
-                return self.query_source(select?, alias);
+                let select = self.within_nested_query(|binder| binder.expand_select(select))?;
+                return self.query_source(select, alias);
             }
             SourceKind::Joined(from) => {
-                self.enter_nested_query()?;
-                let source = self.expand_joined(from, alias);
-                self.leave_nested_query();
-                return source;
+                return self.within_nested_query(|binder| binder.expand_joined(from, alias));
             }
         };
         self.expand_named(&WrittenTable { name, arguments, index, alias }, own, fault)
@@ -209,8 +206,10 @@ impl<'a> Binder<'a> {
     ) -> Nested<Box<ExpandedSource<'a>>> {
         let sources = self.expand_from(from, None)?;
         if self.expands_all() {
-            walk_conditions(from, &mut InnerExpansion(self))?;
-            walk_arguments(from, &mut InnerExpansion(self))?;
+            self.expand_inner_queries(|found| {
+                walk_conditions(from, found)?;
+                walk_arguments(from, found)
+            })?;
         }
         self.joined_source(sources, alias)
     }
@@ -449,14 +448,14 @@ impl<'a> Binder<'a> {
                 self.bind_view(*database, *view, cause)
             }
             ExpandedSourceKind::Query { select, cause, .. } => {
-                let outer_cause = self.text.cause;
-                self.enter_nested_query()?;
-                self.text.cause = cause.or(outer_cause);
-                self.queries.is_unnamed = cause.is_none();
-                let bound = self.bind_nested(select);
-                self.text.cause = outer_cause;
-                self.leave_nested_query();
-                bound
+                self.within_nested_query(|binder| {
+                    let outer_cause = binder.text.cause;
+                    binder.text.cause = cause.or(outer_cause);
+                    binder.queries.is_unnamed = cause.is_none();
+                    let bound = binder.bind_nested(select);
+                    binder.text.cause = outer_cause;
+                    bound
+                })
             }
             ExpandedSourceKind::Stored(_) | ExpandedSourceKind::Recursive(_) => return Ok(None),
         };
@@ -493,12 +492,14 @@ impl<'a> Binder<'a> {
                 BoundSourceKind::Query { query: Box::new(query), is_correlated, origin }
             }
             ExpandedSourceKind::Query { origin, .. } => {
-                visible.columns = typed_columns(&visible.columns, &query.columns);
+                let binary = self.collation(&binary_collation());
+                visible.columns = typed_columns(&visible.columns, &query.columns, &binary);
                 BoundSourceKind::Query { query: Box::new(query), is_correlated, origin: origin.clone() }
             }
             ExpandedSourceKind::Recursive(id) => {
+                let binary = self.collation(&binary_collation());
                 if let Some(columns) = self.queries.own_columns.get(id) {
-                    visible.columns = typed_columns(&visible.columns, columns);
+                    visible.columns = typed_columns(&visible.columns, columns, &binary);
                 }
                 BoundSourceKind::Recursive(*id)
             }
@@ -516,11 +517,9 @@ impl<'a> Binder<'a> {
     /// The query of a view within its own text, where it sees no common table of the statement. `cause` is what the
     /// authorizer hears the view called: its name as the statement writes it.
     fn bind_view(&mut self, database: DatabaseId, view: &'a View, cause: &'a Text) -> Nested<NestedQuery> {
-        self.enter_nested_query()?;
         let text = self.view_text(database, view, cause);
-        let bound = self.within_text(text, |binder| binder.bind_view_query(view));
-        self.leave_nested_query();
-        let bound = bound?;
+        let bound =
+            self.within_nested_query(|binder| binder.within_text(text, |binder| binder.bind_view_query(view)))?;
         self.check_view_columns(view, bound.results.select.columns.len());
         Ok(bound)
     }
@@ -603,13 +602,12 @@ impl<'a> Binder<'a> {
     }
 
     fn describe_new_view(&mut self, database: DatabaseId, view: &'a View) -> Nested<ViewDescription> {
-        self.enter_nested_query()?;
         let text = self.view_text(database, view, &view.name);
-        let described = self.within_text(text, |binder| {
-            binder.with_first_fault(&view.select, |binder| binder.find_view_columns(view))
-        });
-        self.leave_nested_query();
-        described
+        self.within_nested_query(|binder| {
+            binder.within_text(text, |binder| {
+                binder.with_first_fault(&view.select, |binder| binder.find_view_columns(view))
+            })
+        })
     }
 
     fn find_view_columns(&mut self, view: &'a View) -> Nested<ViewDescription> {
@@ -618,7 +616,7 @@ impl<'a> Binder<'a> {
         let (bound, _) = self.within_scope_alone(scope, |binder| binder.bind_view_query(view));
         let query = bound?;
         self.end_type_faults()?;
-        Ok(describe_results(view, &query.results)?)
+        Ok(describe_results(view, &query.results, &self.collation(&binary_collation()))?)
     }
 
     /// What the module of a virtual table of the schema makes of it.
@@ -649,8 +647,10 @@ impl<'a> Binder<'a> {
         name: &'a ObjectName,
         arguments: &'a [Expression],
     ) -> Nested<Box<BoundSubquery>> {
-        let expanded = self.expand_table_as_query(name, arguments)?;
-        self.bind_nested(&expanded).map(NestedQuery::into_subquery)
+        self.within_levels(INNER_QUERY_LEVELS, |binder| {
+            let expanded = binder.expand_table_as_query(name, arguments)?;
+            binder.bind_nested(&expanded).map(NestedQuery::into_subquery)
+        })
     }
 
     pub(crate) fn expand_table_as_query(
@@ -801,7 +801,11 @@ impl<'a> WrittenTable<'a> {
 }
 
 /// The columns of a view whose query gives these.
-fn describe_results(view: &View, results: &BoundResults) -> Result<ViewDescription, SchemaError> {
+fn describe_results(
+    view: &View,
+    results: &BoundResults,
+    binary: &Arc<BoundCollation>,
+) -> Result<ViewDescription, SchemaError> {
     let definitions = column_definitions(results, None)?;
     let names = if view.columns.is_empty() {
         view_names(&results.descriptions)
@@ -815,8 +819,8 @@ fn describe_results(view: &View, results: &BoundResults) -> Result<ViewDescripti
         return Ok(ViewDescription { columns: named.clone(), read_columns: named });
     }
     Ok(ViewDescription {
-        columns: typed_columns(&named, &definitions),
-        read_columns: typed_columns(&named, &results.select.columns),
+        columns: typed_columns(&named, &definitions, binary),
+        read_columns: typed_columns(&named, &results.select.columns, binary),
     })
 }
 
@@ -828,12 +832,18 @@ fn named_columns(names: Vec<Text>) -> Vec<VisibleColumn> {
     names.into_iter().map(VisibleColumn::named).collect()
 }
 
-/// The columns of a query with what its names made of them.
-fn typed_columns(columns: &VisibleColumns, types: &[BoundResultColumn]) -> Arc<VisibleColumns> {
+/// The columns of a query with what its names made of them. For the query that reads one, its collation is that of a
+/// column, whether COLLATE named it or not, and `binary` where the result has none. So such a column goes before the
+/// other side of a comparison, as one of a table does, while its result alone would not. `sqlite3SubqueryColumnTypes` in
+/// `select.c`, and `sqlite3ExprCollSeq` in `expr.c`.
+fn typed_columns(
+    columns: &VisibleColumns,
+    types: &[BoundResultColumn],
+    binary: &Arc<BoundCollation>,
+) -> Arc<VisibleColumns> {
     let typed = columns.iter().zip(types).map(|(column, typed)| VisibleColumn {
         affinity: typed.affinity,
-        // For the query that reads it, the collation is that of a column, whether COLLATE named it or not.
-        collation: typed.collation.as_ref().map(|collation| collation.collation.clone()),
+        collation: Some(typed.collation.as_ref().map_or(binary, |collation| &collation.collation).clone()),
         declared_type: typed.declared_type.clone(),
         ..column.clone()
     });
