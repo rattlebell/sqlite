@@ -1,0 +1,157 @@
+#![dialect(Rust)]
+
+//! What SQLite makes of an expression while it parses, before it looks at any name: a few parts are constants from then
+//! on. `parse.y`, and `sqlite3ExprAnd` in `expr.c`.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_syntax::{BinaryOperator, Expression, ExpressionKind, InSet, Literal, UnaryOperator};
+
+use crate::bind::literal::number_value;
+use crate::binder::SIZE_LIMIT;
+use crate::error::SchemaErrorKind;
+use crate::walk::{walk_expression, Node, Step, Visitor};
+
+/// The operands of AND: one with a side that is always false is 0, and nobody looks at the names in it, unless a function
+/// is called there.
+pub(super) struct Conjunct {
+    pub(super) is_false: bool,
+    /// The same of its sides, where it is an AND itself.
+    pub(super) sides: Option<Box<(Conjunct, Conjunct)>>,
+}
+
+/// Looks at the expressions of one text. Nested ones can be asked for again and again, so it counts its steps and gives
+/// up over an expression past every measure.
+pub(crate) struct ParseTime<'t> {
+    text: &'t [u8],
+    /// Whether ALTER TABLE reads the text for its names, for which SQLite computes no AND ahead: `IN_RENAME_OBJECT`.
+    is_renaming: bool,
+    visited: usize,
+}
+
+/// Looks for the call of a function, but behind no COLLATE and in no query, as `EP_HasFunc` of SQLite goes up a tree.
+struct CallSearch {
+    visited: usize,
+}
+
+/// That a search found something.
+struct Found;
+
+impl Conjunct {
+    /// What is no AND, and is looked at once it is bound.
+    pub(super) const OTHER: Conjunct = Conjunct { is_false: false, sides: None };
+}
+
+impl<'t> ParseTime<'t> {
+    pub(crate) fn new(text: &'t [u8], is_renaming: bool) -> ParseTime<'t> {
+        ParseTime { text, is_renaming, visited: 0 }
+    }
+
+    /// How many steps it took.
+    pub(super) fn visited(&self) -> usize {
+        self.visited
+    }
+
+    fn count(&mut self, steps: usize) -> Result<(), SchemaErrorKind> {
+        self.visited = self.visited.saturating_add(steps);
+        if self.visited > SIZE_LIMIT as usize { Err(SchemaErrorKind::TooLarge) } else { Ok(()) }
+    }
+
+    /// Whether an expression is a constant from then on, so that no name in it is ever looked at.
+    pub(crate) fn is_settled(&mut self, expression: &Expression) -> Result<bool, SchemaErrorKind> {
+        match &expression.kind {
+            ExpressionKind::Binary { operator: BinaryOperator::And, .. } => Ok(self.conjunct_of(expression)?.is_false),
+            ExpressionKind::NullTest { operand, .. } => self.is_value(operand),
+            ExpressionKind::In { operand, set: InSet::List(values), .. } if values.is_empty() => {
+                Ok(!self.holds_call(operand)?)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Which parts of nested ANDs are always false, all found at once, so that the work grows with their number.
+    pub(super) fn conjunct_of(&mut self, expression: &Expression) -> Result<Conjunct, SchemaErrorKind> {
+        self.count(1)?;
+        let ExpressionKind::Binary { operator: BinaryOperator::And, left, right } = &expression.kind else {
+            return Ok(Conjunct { is_false: self.is_false(expression)?, sides: None });
+        };
+        let sides = Box::new((self.conjunct_of(left)?, self.conjunct_of(right)?));
+        // What is always false holds no call, so only the other side is looked through.
+        let is_false = match (sides.0.is_false, sides.1.is_false) {
+            _ if self.is_renaming => false,
+            (true, true) => true,
+            (true, false) => !self.holds_call(right)?,
+            (false, true) => !self.holds_call(left)?,
+            (false, false) => false,
+        };
+        Ok(Conjunct { is_false, sides: Some(sides) })
+    }
+
+    /// Whether an expression that is no AND is 0.
+    fn is_false(&mut self, expression: &Expression) -> Result<bool, SchemaErrorKind> {
+        match &expression.kind {
+            ExpressionKind::Literal(Literal::Number(number)) => {
+                // SQLite reads a number with separators only later.
+                let text = self.text.get(expression.span.start..expression.span.end).unwrap_or_default();
+                Ok(!text.contains(&b'_') && matches!(number_value(number, false), Ok(Value::Integer(0))))
+            }
+            ExpressionKind::NullTest { is_negated: false, .. } | ExpressionKind::In { is_negated: false, .. } => {
+                self.is_settled(expression)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether an expression is a number, a text, or a blob, and so never NULL. `sqlite3PExprIsNull` in `parse.y`.
+    pub(super) fn is_value(&mut self, expression: &Expression) -> Result<bool, SchemaErrorKind> {
+        let mut inner = expression;
+        loop {
+            self.count(1)?;
+            match &inner.kind {
+                ExpressionKind::Unary { operator: UnaryOperator::Plus | UnaryOperator::Minus, operand }
+                | ExpressionKind::NullTest { operand, .. } => inner = operand,
+                ExpressionKind::Literal(Literal::Number(_) | Literal::String(_) | Literal::Blob(_)) => return Ok(true),
+                _ => return self.is_settled(inner),
+            }
+        }
+    }
+
+    pub(super) fn holds_call(&mut self, expression: &Expression) -> Result<bool, SchemaErrorKind> {
+        let mut search = CallSearch { visited: 0 };
+        let holds = walk_expression(expression, &mut search).is_err();
+        self.count(search.visited)?;
+        Ok(holds)
+    }
+}
+
+impl<'a> Visitor<'a> for CallSearch {
+    type Stop = Found;
+
+    fn visit(&mut self, node: Node<'a>) -> Result<Step, Found> {
+        self.visited += 1;
+        let Node::Expression(expression) = node else {
+            return Ok(Step::Past);
+        };
+        match &expression.kind {
+            ExpressionKind::Function(_)
+            | ExpressionKind::Like(_)
+            | ExpressionKind::Binary { operator: BinaryOperator::Extract | BinaryOperator::ExtractValue, .. }
+            | ExpressionKind::Literal(Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp) => {
+                Err(Found)
+            }
+            ExpressionKind::Collate { .. } => Ok(Step::Past),
+            ExpressionKind::In { operand, set, .. } if is_query_set(operand, set) => {
+                walk_expression(operand, self)?;
+                Ok(Step::Past)
+            }
+            _ => Ok(Step::Into),
+        }
+    }
+}
+
+/// Whether what stands behind `operand IN` is a query for SQLite, as a list of rows is too.
+pub(super) fn is_query_set(operand: &Expression, set: &InSet) -> bool {
+    match set {
+        InSet::List(values) => !values.is_empty() && matches!(operand.kind, ExpressionKind::Row(_)),
+        InSet::Select(_) | InSet::Table { .. } => true,
+    }
+}
