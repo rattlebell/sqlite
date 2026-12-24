@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+
+//! How many expressions stand on top of each other, over the queries and the views around them too. SQLite refuses a
+//! statement where that are too many.
+
+use rattlebell__sqlite_syntax::{
+    Expression, ExpressionKind, InSet, Limit, ParseErrorKind, Raise, ResultColumnKind, RowLimit, Select, SelectCore,
+};
+
+use crate::bind::parse_time::ParseTime;
+use crate::bind::query::Nested;
+use crate::binder::Binder;
+use crate::environment::Functions;
+use crate::walk::core_at;
+
+/// Measures the expressions of one text as SQLite counts them: a row value is as high as a literal, each dot in a name is
+/// one more, and what stands in a FROM clause, in a window, or in the ORDER BY of a call does not count.
+/// `sqlite3ExprSetHeightAndFlags` in `expr.c`. The parser holds the nesting to its limit by the same count, but for what
+/// only the functions of the connection tell.
+struct Heights<'e, 't> {
+    functions: &'e dyn Functions,
+    parser: ParseTime<'t>,
+}
+
+impl Heights<'_, '_> {
+    fn of(&mut self, expression: &Expression) -> u32 {
+        let inner = match &expression.kind {
+            ExpressionKind::Column(reference) => match &reference.table {
+                Some(table) => 1 + u32::from(table.schema.is_some()),
+                None => 0,
+            },
+            ExpressionKind::Literal(_)
+            | ExpressionKind::Parameter(_)
+            | ExpressionKind::Row(_)
+            | ExpressionKind::Raise(Raise::Ignore) => 0,
+            ExpressionKind::Unary { operand, .. }
+            | ExpressionKind::NullTest { operand, .. }
+            | ExpressionKind::Cast { operand, .. }
+            | ExpressionKind::Collate { operand, .. } => self.of(operand),
+            ExpressionKind::Binary { left, right, .. } => self.of(left).max(self.of(right)),
+            ExpressionKind::Like(like) => {
+                let operands = self.of(&like.pattern).max(self.of(&like.operand));
+                operands.max(self.highest(&like.escape)) + u32::from(like.is_negated)
+            }
+            ExpressionKind::Between { operand, low, high, is_negated } => {
+                self.of(operand).max(self.of(low)).max(self.of(high)) + u32::from(*is_negated)
+            }
+            ExpressionKind::In { operand, set, is_negated } => {
+                self.of(operand).max(self.of_set(operand, set)) + u32::from(*is_negated)
+            }
+            ExpressionKind::Exists(select) | ExpressionKind::Subquery(select) => self.of_select(select),
+            ExpressionKind::Function(call) => self.highest(&call.arguments),
+            ExpressionKind::Case { operand, branches, otherwise } => {
+                let ends = self.highest(operand.as_deref()).max(self.highest(otherwise.as_deref()));
+                ends.max(self.highest(branches.iter().flat_map(|branch| [&branch.when, &branch.then])))
+            }
+            ExpressionKind::Raise(Raise::Error { message, .. }) => self.of(message),
+        };
+        inner.saturating_add(1)
+    }
+
+    /// What stands behind `operand IN`. The rows of a list are a query, whose results are the values in them, and a single
+    /// constant gets a plus before it.
+    fn of_set(&mut self, operand: &Expression, set: &InSet) -> u32 {
+        let values = match set {
+            InSet::List(values) => values,
+            InSet::Select(select) => return self.of_select(select),
+            InSet::Table { .. } => return 0,
+        };
+        if matches!(operand.kind, ExpressionKind::Row(_)) {
+            return self.highest(values.iter().flat_map(values_of_row));
+        }
+        let highest = self.highest(values);
+        let is_compared = match &values[..] {
+            // Past every measure, the steps taken so far refuse the statement.
+            [value] => self.parser.is_compared(operand, value, self.functions).unwrap_or(false),
+            _ => false,
+        };
+        highest + u32::from(is_compared)
+    }
+
+    /// LIMIT and OFFSET, which are one expression for SQLite.
+    fn of_limit(&mut self, limit: &RowLimit) -> u32 {
+        let offset = self.highest(limit.offset.as_ref().map(|offset| &offset.count));
+        self.of(&limit.count).max(offset).saturating_add(1)
+    }
+
+    /// The highest expression of a query. `heightOfSelect` in `expr.c`.
+    fn of_select(&mut self, select: &Select) -> u32 {
+        let limit = select.limit.as_ref().map_or(0, |limit| self.of_limit(limit));
+        let mut highest = self.highest(select.order_by.iter().map(|term| &term.expression)).max(limit);
+        for position in 0..=select.compounds.len() {
+            highest = highest.max(match core_at(select, position) {
+                SelectCore::Values(rows) => self.highest(rows.iter().flatten()),
+                SelectCore::Query(query) => {
+                    let results = query.columns.iter().map(|column| match &column.kind {
+                        ResultColumnKind::Expression { expression, .. } => self.of(expression),
+                        ResultColumnKind::All => 1,
+                        ResultColumnKind::AllOf(_) => 2,
+                    });
+                    let results = results.max().unwrap_or(0);
+                    let clauses = query.filter.iter().chain(&query.group_by).chain(&query.having);
+                    results.max(self.highest(clauses))
+                }
+            });
+        }
+        highest
+    }
+
+    fn highest<'x>(&mut self, expressions: impl IntoIterator<Item = &'x Expression>) -> u32 {
+        expressions.into_iter().map(|expression| self.of(expression)).max().unwrap_or(0)
+    }
+}
+
+/// The values of a row in the list behind IN.
+pub(crate) fn values_of_row(row: &Expression) -> &[Expression] {
+    match &row.kind {
+        ExpressionKind::Row(values) => values,
+        _ => std::slice::from_ref(row),
+    }
+}
+
+impl<'a> Binder<'a> {
+    /// The height of what a clause holds. A view keeps none for a column or a literal alone, `EXPRDUP_REDUCE` in `expr.c`.
+    pub(crate) fn clause_height(&mut self, expression: &Expression) -> Nested<u32> {
+        let height = self.measure(|heights| heights.of(expression))?;
+        Ok(if height == 1 && self.is_from_schema() { 0 } else { height })
+    }
+
+    pub(crate) fn limit_height(&mut self, limit: &RowLimit) -> Nested<u32> {
+        self.measure(|heights| heights.of_limit(limit))
+    }
+
+    fn measure(&mut self, measure: impl FnOnce(&mut Heights<'_, '_>) -> u32) -> Nested<u32> {
+        let parser = ParseTime::new(self.text.bytes, self.is_renaming());
+        let mut heights = Heights { functions: self.environment.functions, parser };
+        let height = measure(&mut heights);
+        self.charge(heights.parser.steps())?;
+        Ok(height)
+    }
+
+    /// Counts the height of an expression to those around the query, and gives the height before, which the one who calls
+    /// it puts back. SQLite refuses expressions that are too high together, as those of views that read each other can be,
+    /// before it looks at the names in the innermost one. `sqlite3ResolveExprNames` in `resolve.c`.
+    pub(crate) fn add_height(&mut self, height: u32) -> Nested<u32> {
+        let maximum = self.environment.settings.limits.get(Limit::ExpressionDepth);
+        let outer_height = self.queries.height;
+        let height = outer_height.saturating_add(height);
+        if height > maximum {
+            self.looks_past_fault = false;
+            return Err(Box::new(ParseErrorKind::ExpressionTooDeep { maximum }.into()));
+        }
+        self.queries.height = height;
+        Ok(outer_height)
+    }
+}
