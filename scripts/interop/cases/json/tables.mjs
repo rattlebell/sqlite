@@ -1,11 +1,11 @@
 import { expectAnswer } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
 import { DEFAULT_LENGTH_LIMIT, findAnswerDifferences, openFunctions } from '../../functions.mjs';
-import { buildJsonb, pickJsonScalar, pickJsonText } from '../../json.mjs';
+import { elementTypes, firstBytes, labelA, nestJsonb, pickJsonbWord, pickJsonScalar, wrapJsonb } from '../../json.mjs';
 import { createTopicCases } from '../../topics.mjs';
 import { encodeBlob, encodeText, pickOperand, toHex, toSqlLiteral, toWordsSql } from '../../values.mjs';
 import { pickDamagedWord } from './damage.mjs';
-import { encodeDamaged, pickJsonWord, pickPathWord } from './reading.mjs';
+import { pickDamagedText, pickJsonWord, pickPathWord } from './reading.mjs';
 
 // Each row of a table-valued function in its order, as the words of its columns, with the subtype of value.
 
@@ -119,32 +119,29 @@ const buildValueScans = (random, encoding) =>
   ]);
 };
 
-// A container of the type whose payload is the digits, with the longest header, so that no size decides its length.
-const wrapJsonb = (type, digits) =>
-{
-  const header = Buffer.alloc(9);
-  header[0] = 0xf0 | type;
-  header.writeUInt32BE(digits.length / 2, 5);
+// The longest header, so that no size decides its length.
+const LONGEST_HEADER_LENGTH = 9;
 
-  return header.toString('hex') + digits;
+const wrapElements = (type, elements) =>
+{
+  return wrapJsonb(type, Buffer.concat(elements), LONGEST_HEADER_LENGTH);
 };
 
-const ARRAY = 11;
-const OBJECT = 12;
-const LABEL_A = '1761';
+const labelB = wrapJsonb(elementTypes.text, Buffer.from('b'));
+const [one, two] = ['1', '2'].map((digit) => wrapJsonb(elementTypes.integer, Buffer.from(digit)));
 
 // Damaged JSONB as it is, which mostly is none as a whole, and as an element in the middle of a sound container.
 const pickAnyDamage = (random) =>
 {
   const word = pickDamagedWord(random);
-  const digits = toHex(word);
+  const damaged = Buffer.from(toHex(word), 'hex');
 
   return random.pickFrom([
     word,
-    `b:${wrapJsonb(ARRAY, `1331${digits}1332`)}`,
-    `b:${wrapJsonb(OBJECT, `${LABEL_A}${digits}17621332`)}`,
+    encodeBlob(wrapElements(elementTypes.array, [one, damaged, two])),
+    encodeBlob(wrapElements(elementTypes.object, [labelA, damaged, labelB, two])),
     // The damaged element is the label.
-    `b:${wrapJsonb(OBJECT, `${LABEL_A}1331${digits}1332`)}`,
+    encodeBlob(wrapElements(elementTypes.object, [labelA, one, damaged, two])),
   ]);
 };
 
@@ -154,27 +151,22 @@ const buildShortScans = (_, encoding) =>
 {
   const payloads = ['', '00', '1331', '176113', '0000000117', '00000000000000011700'];
   const roots = [[], [encodeText('$[1]', encoding)], [encodeText('$.a', encoding)]];
-  const firsts = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
-  const blobs = payloads.flatMap((payload) => firsts.flatMap((first) =>
+  const nothing = wrapJsonb(elementTypes.null, Buffer.alloc(0));
+  const blobs = payloads.flatMap((payload) => firstBytes.flatMap((first) =>
   {
-    const element = `${first}${payload}`;
+    const element = Buffer.from(`${first}${payload}`, 'hex');
 
-    return [element, wrapJsonb(ARRAY, `00${element}`), wrapJsonb(OBJECT, `${LABEL_A}${element}`)];
+    return [
+      element,
+      wrapElements(elementTypes.array, [nothing, element]),
+      wrapElements(elementTypes.object, [labelA, element]),
+    ];
   }));
 
   return blobs.flatMap((blob, i) => roots.flatMap((root) => [everyColumn, placeColumns].map((columns) =>
   {
-    return buildScan(tableNames[i % tableNames.length], [`b:${blob}`, ...root], columns);
+    return buildScan(tableNames[i % tableNames.length], [encodeBlob(blob), ...root], columns);
   })));
-};
-
-// The blob with depth containers around a number.
-const nestJsonb = (depth, isObject) =>
-{
-  return Array.from({ length: depth }).reduce((inner) =>
-  {
-    return isObject ? wrapJsonb(OBJECT, `${LABEL_A}${inner}`) : wrapJsonb(ARRAY, inner);
-  }, '1331');
 };
 
 // Around the 1000 of JSON_MAX_DEPTH, which binds the texts and the roots, and not a walk over JSONB.
@@ -190,11 +182,20 @@ const buildDeepScans = (_, encoding) =>
       ...tableNames.flatMap((name) => roots.map((root) => buildScan(name, [word, root], placeColumns))),
     ];
   });
-  const blobs = [false, true].flatMap((isObject) => [
-    buildScan('json_tree', [`b:${nestJsonb(100, isObject)}`]),
-    buildScan('json_tree', [`b:${nestJsonb(300, isObject)}`], placeColumns),
-    buildScan('jsonb_tree', [`b:${nestJsonb(5000, isObject)}`], ['rowid', 'type', 'id', 'parent']),
-  ]);
+  const containers = [
+    { type: elementTypes.array, prefix: Buffer.alloc(0) },
+    { type: elementTypes.object, prefix: labelA },
+  ];
+  const blobs = containers.flatMap(({ type, prefix }) =>
+  {
+    const nest = (depth) => encodeBlob(nestJsonb(depth, type, prefix, LONGEST_HEADER_LENGTH));
+
+    return [
+      buildScan('json_tree', [nest(100)]),
+      buildScan('json_tree', [nest(300)], placeColumns),
+      buildScan('jsonb_tree', [nest(5000)], ['rowid', 'type', 'id', 'parent']),
+    ];
+  });
 
   return [...texts, ...blobs];
 };
@@ -204,17 +205,8 @@ export const jsonTableCases = createTopicCases({
   firstSeed: 82400,
   topics: [
     { name: 'JSON, texts', buildQuestions: buildRandomScans(8000, pickJsonWord) },
-    {
-      name: 'JSON, texts with damaged characters',
-      buildQuestions: buildRandomScans(4000, (random, encoding) =>
-      {
-        return encodeDamaged(random, encoding, pickJsonText(random));
-      }),
-    },
-    {
-      name: 'JSON, JSONB in every form',
-      buildQuestions: buildRandomScans(6000, (random) => encodeBlob(buildJsonb(random))),
-    },
+    { name: 'JSON, texts with damaged characters', buildQuestions: buildRandomScans(4000, pickDamagedText) },
+    { name: 'JSON, JSONB in every form', buildQuestions: buildRandomScans(6000, pickJsonbWord) },
     { name: 'JSON, damaged JSONB', buildQuestions: buildRandomScans(16000, pickAnyDamage) },
     { name: 'JSON, short blobs', buildQuestions: buildShortScans },
     { name: 'JSON, labels and roots', buildQuestions: buildLabelScans },

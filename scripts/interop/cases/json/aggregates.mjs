@@ -1,6 +1,4 @@
-import {
-  buildAggregateCall, buildAggregateSubtypeCall, createFunctionCases, createLimitCases, pickWindowQuestion,
-} from '../../functions.mjs';
+import { buildAggregateCall, createFunctionCases, createLimitCases, pickWindowQuestion } from '../../functions.mjs';
 import { encodeText } from '../../values.mjs';
 import { pickFillingWord, pickLabelWord, pickPartWord } from './building.mjs';
 
@@ -41,9 +39,9 @@ const buildGroupQuestions = (random, encoding) =>
     const aggregate = pickAggregate(random);
     const rowCount = random.pickFrom([0, 1, 1, 2, 3, 5, 8, 13]);
     const rows = Array.from({ length: rowCount }, () => buildRow(random, encoding, aggregate));
-    const buildQuestion = random.pickBelow(5) === 0 ? buildAggregateSubtypeCall : buildAggregateCall;
+    const outerName = random.pickBelow(5) === 0 ? 'subtype' : undefined;
 
-    return buildQuestion({ ...aggregate, rows: rows });
+    return buildAggregateCall({ ...aggregate, rows: rows, outerName: outerName });
   });
 };
 

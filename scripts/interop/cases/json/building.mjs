@@ -1,9 +1,8 @@
-import {
-  buildCall, buildOuterCall, buildSubtypeCall, createFunctionCases, createLimitCases,
-} from '../../functions.mjs';
-import { buildJsonb } from '../../json.mjs';
-import { buildEdgeValues, encodeBlob, encodeText, pickOperand, takeBytesAs } from '../../values.mjs';
+import { buildCall, createFunctionCases, createLimitCases, toCall } from '../../functions.mjs';
+import { pickJsonbWord } from '../../json.mjs';
+import { buildEdgeValues, encodeText, pickOperand, takeBytesAs } from '../../values.mjs';
 import { pickDamagedWord } from './damage.mjs';
+import { buildJsonTopic } from './random-calls.mjs';
 import { pickJsonWord } from './reading.mjs';
 
 const plainTexts = ['a', 'b', '', 'é', 'a"b', '\\', "it's", '\n\t\u{1}', '\0', 'x\0y', '@', ',', '}', '[1]', '{"a":1}'];
@@ -13,11 +12,6 @@ const jsonTexts = [
   ...['null', 'true', '7', '-1.5', '1e999', '"a"', '"x\\ny"', '"@,"', '"a\\"},{"', '[]', '{}', '[1,[2]]', '[[],{}]'],
   ...['{"a":[5]}', '{"a":1,"b":{"a":null}}', `["${'long '.repeat(24)}"]`],
 ];
-
-export const pickJsonbWord = (random) =>
-{
-  return encodeBlob(buildJsonb(random));
-};
 
 // A value of SQL that becomes a part of JSON: of each type, and also a text of JSON with and without its subtype.
 export const pickPartWord = (random, encoding) =>
@@ -60,25 +54,8 @@ const pickBuildingCall = (random, encoding) =>
     () => [random.pickFrom(['json_object', 'jsonb_object']), ...pickMembers(random.pickBelow(5))],
     () => [random.pickFrom(['json_object', 'jsonb_object']), ...pickParts(random.pickBelow(4))],
   ];
-  const [name, ...words] = random.pickFrom([...calls.slice(0, 3), ...calls])();
 
-  return { name: name, words: words };
-};
-
-const outerNames = ['json', 'jsonb', 'json_quote', 'json_array', 'jsonb_array', 'json_array_length', 'json_type'];
-
-// The value or the subtype of the call, or the value of another function of JSON around it.
-export const pickQuestionOver = (random, call) =>
-{
-  return random.pickFrom([
-    ...[buildCall, buildCall, buildCall, buildSubtypeCall],
-    (inner) => buildOuterCall(random.pickFrom(outerNames), inner),
-  ])(call);
-};
-
-const buildRandomQuestions = (random, encoding) =>
-{
-  return Array.from({ length: 16000 }, () => pickQuestionOver(random, pickBuildingCall(random, encoding)));
+  return toCall(random.pickFrom([...calls.slice(0, 3), ...calls])());
 };
 
 const buildEdgeQuestions = (_, encoding) =>
@@ -113,19 +90,18 @@ const pickLimitedCalls = (random, encoding, limit) =>
     const others = [filling, 'i:1', 'null', 'r:3fb999999999999a', encodeText('a', encoding), pickJsonbWord(random)];
     const words = [filling, random.pickFrom(others), random.pickFrom(others)].slice(0, 1 + random.pickBelow(3));
     const members = words.flatMap((word) => [encodeText('a', encoding), word]);
-    const [name, ...values] = random.pickFrom([
+
+    return toCall(random.pickFrom([
       ['json_quote', filling],
       ...['json_array', 'jsonb_array'].map((array) => [array, ...words]),
       ...['json_object', 'jsonb_object'].flatMap((object) => [[object, ...members], [object, ...members.toReversed()]]),
-    ]);
-
-    return { name: name, words: values };
+    ]));
   });
 };
 
 export const jsonBuildingCases = [
   ...createFunctionCases(82300, [
-    { name: 'JSON, building', buildQuestions: buildRandomQuestions },
+    buildJsonTopic('building', 16000, pickBuildingCall),
     { name: 'JSON, building of edge values', buildQuestions: buildEdgeQuestions },
   ]),
   ...createLimitCases(82340, [{ name: 'JSON, building around the limit on the length', buildCalls: pickLimitedCalls }]),

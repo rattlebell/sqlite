@@ -1,7 +1,9 @@
-import { buildCall, createFunctionCases, createLimitCases } from '../../functions.mjs';
+import { buildCall, createFunctionCases, createLimitCases, toCall } from '../../functions.mjs';
+import { elementTypes, labelA, nestJsonb, pickJsonbWord } from '../../json.mjs';
 import { encodeBlob, encodeText } from '../../values.mjs';
-import { pickFillingWord, pickJsonbWord, pickPartWord, pickQuestionOver } from './building.mjs';
+import { pickFillingWord, pickPartWord } from './building.mjs';
 import { pickDamagedWord } from './damage.mjs';
+import { buildJsonTopic, over } from './random-calls.mjs';
 import { buildDeepForms, pickJsonWord, pickPathWord } from './reading.mjs';
 
 const placements = ['set', 'insert', 'replace', 'array_insert'];
@@ -34,14 +36,6 @@ const pickRemovalCall = (random, encoding, word) =>
   return { name: pickForm(random, 'remove'), words: random.pickBelow(100) === 0 ? [] : [word, ...paths] };
 };
 
-const buildQuestions = (count, pickWord, pickCall) => (random, encoding) =>
-{
-  return Array.from({ length: count }, () =>
-  {
-    return pickQuestionOver(random, pickCall(random, encoding, pickWord(random, encoding)));
-  });
-};
-
 const pickEditCall = (random, encoding, word) =>
 {
   return random.pickBelow(3) === 0
@@ -66,10 +60,9 @@ const writeObject = (random, depth) =>
   return `{${members.join(',')}}`;
 };
 
-// Both of its arguments are picked alike.
-const pickPatchCall = (pickWord) => (random, encoding, word) =>
+const pickPatchCall = (pickWord) => (random, encoding) =>
 {
-  const words = [word, pickWord(random, encoding)];
+  const words = [pickWord(random, encoding), pickWord(random, encoding)];
 
   return { name: pickForm(random, 'patch'), words: random.pickBelow(40) === 0 ? ['null', words[0]] : words };
 };
@@ -105,7 +98,8 @@ const buildSizeQuestions = (random, encoding) =>
     const json = encode(`${open}["${'x'.repeat(size - 5)}",12]${close}`);
     const [first, second, end] = ['[0]', '[1]', '[#]'].map((step) => encode(`$${path}${step}`));
     const longer = encode('y'.repeat(random.pickFrom([1, 2, 3, 12, 250, 260])));
-    const calls = [
+
+    return [
       ['jsonb_set', json, end, 'i:5'],
       ['jsonb_set', json, second, longer, end, longer],
       ['jsonb_array_insert', json, second, longer, first, 'null'],
@@ -115,22 +109,11 @@ const buildSizeQuestions = (random, encoding) =>
       ['jsonb_remove', json, first, first],
       ['jsonb_insert', json, encode(`$${path}[#].k`), longer],
     ];
-
-    return calls.map(([name, ...words]) => buildCall({ name: name, words: words }));
-  }));
+  })).map(toCall).map(buildCall);
 };
 
-// The number 1 in count containers, each the prefix with what it holds behind it.
-const buildDeepJsonb = (count, code, prefix) =>
-{
-  return Array.from({ length: count }).reduce((held) =>
-  {
-    const size = prefix.length + held.length;
-    const header = Buffer.from([0xd0 | code, size >> 8, size & 0xff]);
-
-    return Buffer.concat([header, prefix, held]);
-  }, Buffer.from('1331', 'hex'));
-};
+// Long enough for the size of every container below.
+const DEEP_HEADER_LENGTH = 3;
 
 // JSONB is read however deep it nests, and it is an error as it is written as a text or merged.
 const buildDeepJsonbQuestions = (_, encoding) =>
@@ -138,11 +121,12 @@ const buildDeepJsonbQuestions = (_, encoding) =>
   return [998, 999, 1000, 1001, 1002, 2000].flatMap((count) =>
   {
     const [arrays, objects] = [
-      buildDeepJsonb(count, 11, Buffer.alloc(0)),
-      buildDeepJsonb(count, 12, Buffer.from('1761', 'hex')),
+      nestJsonb(count, elementTypes.array, Buffer.alloc(0), DEEP_HEADER_LENGTH),
+      nestJsonb(count, elementTypes.object, labelA, DEEP_HEADER_LENGTH),
     ].map(encodeBlob);
     const [arrayPath, objectPath] = ['[0]', '.a'].map((step) => encodeText(`$${step.repeat(count)}`, encoding));
-    const words = [
+
+    return [
       ...['json_patch', 'jsonb_patch'].flatMap((name) => [
         [name, objects, objects],
         [name, encodeText('{}', encoding), objects],
@@ -156,9 +140,7 @@ const buildDeepJsonbQuestions = (_, encoding) =>
         [`${prefix}_replace`, encodeText('[1]', encoding), encodeText('$[0]', encoding), arrays],
       ]),
     ];
-
-    return words.map(([name, ...others]) => buildCall({ name: name, words: others }));
-  });
+  }).map(toCall).map(buildCall);
 };
 
 const buildDeepQuestions = (_, encoding) =>
@@ -185,8 +167,8 @@ const buildDeepQuestions = (_, encoding) =>
         [name, encode('{}'), json],
         [name, json, encode('{"a":null}')],
       ]),
-    ].map(([name, ...others]) => buildCall({ name: name, words: others }));
-  });
+    ];
+  }).map(toCall).map(buildCall);
 };
 
 const pickLimitedCalls = (random, encoding, limit) =>
@@ -197,7 +179,8 @@ const pickLimitedCalls = (random, encoding, limit) =>
   {
     const filling = pickFillingWord(random, encoding, limit);
     const part = pickFillingWord(random, encoding, Math.ceil(limit / 2));
-    const [name, ...words] = random.pickFrom([
+
+    return toCall(random.pickFrom([
       [pickForm(random, 'set'), encode('[1]'), encode('$[0]'), filling],
       [pickForm(random, 'set'), encode('{"a":1}'), encode('$.b'), part, encode('$.c'), part],
       [pickForm(random, 'insert'), encode('{"a":{}}'), encode('$.a.b[0].c'), filling],
@@ -205,26 +188,19 @@ const pickLimitedCalls = (random, encoding, limit) =>
       // The first one is longer than the limit for a while.
       [pickForm(random, 'replace'), encode('[1,[2,3]]'), encode('$[0]'), filling, encode('$[1]'), filling],
       [pickForm(random, 'replace'), encode('[1,2]'), encode('$[0]'), filling, encode('$[0]'), 'null'],
-    ]);
-
-    return { name: name, words: words };
+    ]));
   });
-};
-
-const buildTopic = (name, count, pickWord, pickCall) =>
-{
-  return { name: `JSON, ${name}`, buildQuestions: buildQuestions(count, pickWord, pickCall) };
 };
 
 export const jsonChangingCases = [
   ...createFunctionCases(82200, [
-    buildTopic('placement of values', 20000, pickJsonWord, pickPlacementCall),
-    buildTopic('removal', 10000, pickJsonWord, pickRemovalCall),
-    buildTopic('edits of JSONB', 12000, pickJsonbWord, pickEditCall),
-    buildTopic('edits of damaged JSONB', 24000, pickDamagedWord, pickEditCall),
-    buildTopic('patches of objects', 12000, pickObjectWord, pickPatchCall(pickObjectWord)),
-    buildTopic('patches of any JSON', 8000, pickAnyJsonWord, pickPatchCall(pickAnyJsonWord)),
-    buildTopic('patches with damaged JSONB', 12000, pickAnyDamagedWord, pickPatchCall(pickAnyDamagedWord)),
+    buildJsonTopic('placement of values', 20000, over(pickJsonWord, pickPlacementCall)),
+    buildJsonTopic('removal', 10000, over(pickJsonWord, pickRemovalCall)),
+    buildJsonTopic('edits of JSONB', 12000, over(pickJsonbWord, pickEditCall)),
+    buildJsonTopic('edits of damaged JSONB', 24000, over(pickDamagedWord, pickEditCall)),
+    buildJsonTopic('patches of objects', 12000, pickPatchCall(pickObjectWord)),
+    buildJsonTopic('patches of any JSON', 8000, pickPatchCall(pickAnyJsonWord)),
+    buildJsonTopic('patches with damaged JSONB', 12000, pickPatchCall(pickAnyDamagedWord)),
     { name: 'JSON, edits around the sizes of a header', buildQuestions: buildSizeQuestions },
   ]),
   ...createFunctionCases(82230, [

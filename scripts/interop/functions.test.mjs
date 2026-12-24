@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
-  buildAggregateCall, buildAggregateSubtypeCall, buildCall, buildOuterCall, buildSubtypeCall, buildWindowCall,
-  createLimitCases, findAnswerDifferences, findLimitedDifferences, isSameLength, pickWindowQuestion,
+  buildAggregateCall, buildCall, buildColumnCalls, buildWindowCall, createLimitCases, findAnswerDifferences,
+  findLimitedDifferences, isSameLength, pickWindowQuestion, toCall,
 } from './functions.mjs';
 import { createRandom } from './random.mjs';
-import { toWordSql } from './values.mjs';
+import { toWordSql, toWordsSql } from './values.mjs';
 
 // A program that keeps what it is asked and answers each command by answerOf.
 const createProgram = (answerOf) =>
@@ -82,48 +82,59 @@ describe('buildCall', () =>
     assert.equal(expression, "\"->>\"(json(CAST(x'5b5d' AS TEXT)), 0)");
     assert.equal(command, 'call binary ->>/2 j:5b5d,i:0');
   });
-});
 
-describe('buildSubtypeCall', () =>
-{
-  it('asks both programs for the subtype of the same call', () =>
+  it('asks both programs for the outer function on the answer of the call', () =>
   {
-    assert.deepEqual(buildSubtypeCall({ name: 'json', words: ['t:31'] }), {
-      expression: "subtype(json(CAST(x'31' AS TEXT)))",
-      sql: "SELECT 'i:' || subtype(json(CAST(x'31' AS TEXT)));",
-      command: 'subtype binary json/1 t:31',
-    });
-  });
-});
-
-describe('buildOuterCall', () =>
-{
-  it('asks both programs for the function on the answer of the call', () =>
-  {
-    assert.deepEqual(buildOuterCall('jsonb', { name: 'json_quote', words: ['i:1'] }), {
+    assert.deepEqual(buildCall({ name: 'json_quote', words: ['i:1'], outerName: 'jsonb' }), {
       expression: 'jsonb(json_quote(1))',
       sql: `WITH r(v) AS MATERIALIZED (SELECT jsonb(json_quote(1))) SELECT ${toWordSql('v')} FROM r;`,
-      command: 'call_on binary jsonb json_quote/1 i:1',
+      command: 'on jsonb call binary json_quote/1 i:1',
     });
   });
 });
 
-describe('buildAggregateSubtypeCall', () =>
+describe('toCall', () =>
 {
-  it('asks both programs for the subtype of what the rows give', () =>
+  it('parts the name from the words, of which there can be none', () =>
   {
-    const { sql, command } = buildAggregateSubtypeCall({ name: 'max', argumentCount: 1, rows: [['i:1']] });
+    assert.deepEqual(toCall(['substr', 't:61', 'i:1']), { name: 'substr', words: ['t:61', 'i:1'] });
+    assert.deepEqual(toCall(['pi']), { name: 'pi', words: [] });
+  });
+});
 
-    assert.equal(
-      sql,
-      "WITH input(id, sort_key, a1) AS MATERIALIZED (VALUES (1, 0, 1)) SELECT 'i:' || subtype(max(a1)) FROM input;",
-    );
-    assert.equal(command, 'aggregate_subtype binary max/1 i:1');
+describe('buildColumnCalls', () =>
+{
+  it('gives each call its own arguments from one row, and keeps the order of the calls', () =>
+  {
+    const calls = [
+      { name: 'max', words: ['i:1', 'i:2'], collation: 'nocase' },
+      { name: 'pi', words: [] },
+      { name: 'json', words: ['t:31'], outerName: 'jsonb' },
+    ];
+    const input = "input(id, sort_key, a1, a2, a3) AS MATERIALIZED (VALUES (1, 0, 1, 2, CAST(x'31' AS TEXT)))";
+    const columns = 'max(a1 COLLATE nocase, a2), pi(), jsonb(json(a3))';
+    const results = `r(v1, v2, v3) AS MATERIALIZED (SELECT ${columns} FROM input)`;
+
+    assert.deepEqual(buildColumnCalls(calls), {
+      expression: `${columns} over the row i:1,i:2,t:31`,
+      sql: `WITH ${input}, ${results} SELECT ${toWordsSql(['v1', 'v2', 'v3'])} FROM r;`,
+      command: 'columns call nocase max/2 i:1,i:2 then call binary pi/0 - then on jsonb call binary json/1 t:31',
+    });
   });
 });
 
 describe('buildAggregateCall', () =>
 {
+  it('asks both programs for the outer function on what the rows give', () =>
+  {
+    const call = { name: 'max', argumentCount: 1, rows: [['i:1']], outerName: 'subtype' };
+    const { expression, sql, command } = buildAggregateCall(call);
+
+    assert.equal(expression, 'subtype(max(a1)) over the rows i:1');
+    assert.ok(sql.includes('r(v) AS MATERIALIZED (SELECT subtype(max(a1)) FROM input)'));
+    assert.equal(command, 'on subtype aggregate binary max/1 i:1');
+  });
+
   it('gives a text of JSON its subtype in the call, in the rows that have one', () =>
   {
     const call = { name: 'json_group_object', argumentCount: 2, rows: [['t:61', 'j:5b5d'], ['t:62', 'i:1']] };

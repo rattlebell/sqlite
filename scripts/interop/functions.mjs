@@ -2,10 +2,10 @@ import { expectAnswer, shortenAroundDifference } from './bench.mjs';
 import { expectNoDifferences } from './differences.mjs';
 import { applyLayout } from './layouts.mjs';
 import { createTopicCases } from './topics.mjs';
-import { countBytes, takeBytesAs, toSqlLiteral, toWordSql } from './values.mjs';
+import { countBytes, takeBytesAs, toSqlLiteral, toWordSql, toWordsSql } from './values.mjs';
 
-// A question is one call of a function, as { expression, sql, command }: the call for a reader, the statement for
-// sqlite3, and the command for the test program. Both answer `ok <words>` or `error <text>`.
+// A question is one statement with a call of a function or some, as { expression, sql, command }: the call for a
+// reader, the statement for sqlite3, and the command for the test program. Both answer `ok <words>` or `error <text>`.
 
 export const DEFAULT_LENGTH_LIMIT = 1_000_000_000;
 
@@ -95,92 +95,80 @@ const toRowWord = (words) =>
   return words.length === 0 ? '-' : words.join(',');
 };
 
-const toCallSql = ({ name, words, collation = 'binary' }) =>
+// The call of a function on the SQL of its arguments. outerName, which can be left out, is a function of one argument
+// around it, which sees the subtype of what the call answers too.
+const toCallSql = ({ name, collation = 'binary', outerName }, values) =>
 {
-  return `${toNameSql(name)}(${toArgumentsSql(words.map(toSqlLiteral), collation)})`;
+  const call = `${toNameSql(name)}(${toArgumentsSql(values, collation)})`;
+
+  return outerName === undefined ? call : `${outerName}(${call})`;
 };
 
-const toCallCommand = (command, { name, words, collation = 'binary' }) =>
+const wrapCommand = (outerName, command) =>
 {
-  return `${command} ${collation} ${name}/${words.length} ${toRowWord(words)}`;
+  return outerName === undefined ? command : `on ${outerName} ${command}`;
 };
 
-const toValueSql = (expression, answerSql = toWordSql('v')) =>
+const toCallCommand = ({ name, words, collation = 'binary', outerName }) =>
 {
-  return `WITH r(v) AS MATERIALIZED (SELECT ${expression}) SELECT ${answerSql} FROM r;`;
+  return wrapCommand(outerName, `call ${collation} ${name}/${words.length} ${toRowWord(words)}`);
 };
 
-// The call of a scalar function with the words of its arguments. answerSql is what sqlite3 answers of the result v.
-export const buildCall = ({ answerSql, ...call }) =>
+// The call of a scalar function, as the builders below take it, from its name and the words of its arguments.
+export const toCall = ([name, ...words]) =>
 {
-  const expression = toCallSql(call);
+  return { name: name, words: words };
+};
+
+// The call { name, words, collation, outerName } of a scalar function. answerSql is what sqlite3 answers of its
+// result v.
+export const buildCall = ({ answerSql = toWordSql('v'), ...call }) =>
+{
+  const expression = toCallSql(call, call.words.map(toSqlLiteral));
 
   return {
     expression: expression,
-    sql: toValueSql(expression, answerSql),
-    command: toCallCommand('call', call),
+    sql: `WITH r(v) AS MATERIALIZED (SELECT ${expression}) SELECT ${answerSql} FROM r;`,
+    command: toCallCommand(call),
   };
 };
 
-// The call of the function outerName, with one argument, on what a scalar function answers, with its subtype.
-export const buildOuterCall = (outerName, call) =>
+// Calls of scalar functions, as buildCall takes them, as the columns of one statement in their order. They read their
+// arguments from a table, since sqlite3 may evaluate a call with constant arguments ahead of the others.
+export const buildColumnCalls = (calls) =>
 {
-  const expression = `${outerName}(${toCallSql(call)})`;
-  const [command, collation, ...rest] = toCallCommand('call_on', call).split(' ');
+  const words = calls.flatMap((call) => call.words);
+  const input = buildInput(words.length, [{ key: 0, words: words }]);
+  const columns = calls.map((call, i) =>
+  {
+    const start = calls.slice(0, i).reduce((count, earlier) => count + earlier.words.length, 0);
+
+    return toCallSql(call, input.arguments.slice(start, start + call.words.length));
+  }).join(', ');
+  const names = calls.map((_, i) => `v${i + 1}`);
+  const results = `r(${names.join(', ')}) AS MATERIALIZED (SELECT ${columns} FROM input)`;
 
   return {
-    expression: expression,
-    sql: toValueSql(expression),
-    command: [command, collation, outerName, ...rest].join(' '),
+    expression: `${columns} over the row ${toRowWord(words)}`,
+    sql: `WITH ${input.sql}, ${results} SELECT ${toWordsSql(names)} FROM r;`,
+    command: `columns ${calls.map(toCallCommand).join(' then ')}`,
   };
 };
 
-// The subtype of what a scalar function answers, which only a function around the call sees.
-export const buildSubtypeCall = (call) =>
+// The call { name, argumentCount, rows, collation, outerName } of an aggregate over rows, each the words of its
+// arguments.
+export const buildAggregateCall = ({ rows, argumentCount, ...aggregate }) =>
 {
-  const expression = `subtype(${toCallSql(call)})`;
-
-  return {
-    expression: expression,
-    sql: `SELECT 'i:' || ${expression};`,
-    command: toCallCommand('subtype', call),
-  };
-};
-
-// The parts of a question over an aggregate: the table of its rows, the call, and the command for the test program.
-const buildAggregateParts = (command, { name, argumentCount, rows, collation = 'binary' }) =>
-{
+  const { name, collation = 'binary', outerName } = aggregate;
   const input = buildInput(argumentCount, rows.map((words, i) => ({ key: i, words: words })));
+  const call = toCallSql(aggregate, input.arguments);
+  const rowWords = rows.map(toRowWord);
+  const command = ['aggregate', collation, `${name}/${argumentCount}`, ...rowWords].join(' ');
 
   return {
-    inputSql: input.sql,
-    call: `${name}(${toArgumentsSql(input.arguments, collation)})`,
-    rowWords: rows.map(toRowWord).join(' '),
-    command: [command, collation, `${name}/${argumentCount}`, ...rows.map(toRowWord)].join(' '),
-  };
-};
-
-// The call of an aggregate over rows, each the words of its arguments.
-export const buildAggregateCall = (aggregate) =>
-{
-  const { inputSql, call, rowWords, command } = buildAggregateParts('aggregate', aggregate);
-
-  return {
-    expression: `${call} over the rows ${rowWords}`,
-    sql: `WITH ${inputSql}, r(v) AS MATERIALIZED (SELECT ${call} FROM input) SELECT ${toWordSql('v')} FROM r;`,
-    command: command,
-  };
-};
-
-// The subtype of what an aggregate answers.
-export const buildAggregateSubtypeCall = (aggregate) =>
-{
-  const { inputSql, call, rowWords, command } = buildAggregateParts('aggregate_subtype', aggregate);
-
-  return {
-    expression: `subtype(${call}) over the rows ${rowWords}`,
-    sql: `WITH ${inputSql} SELECT 'i:' || subtype(${call}) FROM input;`,
-    command: command,
+    expression: `${call} over the rows ${rowWords.join(' ')}`,
+    sql: `WITH ${input.sql}, r(v) AS MATERIALIZED (SELECT ${call} FROM input) SELECT ${toWordSql('v')} FROM r;`,
+    command: wrapCommand(outerName, command),
   };
 };
 
@@ -193,7 +181,8 @@ export const buildWindowCall = ({ name, argumentCount, rows, frame, collation = 
   const exclude = excludesCurrent ? ' EXCLUDE CURRENT ROW' : '';
   const frameSql = `ROWS BETWEEN ${preceding} PRECEDING AND ${following} FOLLOWING${exclude}`;
   const input = buildInput(argumentCount, rows);
-  const call = `${name}(${toArgumentsSql(input.arguments, collation)}) OVER (ORDER BY sort_key ${frameSql})`;
+  const callSql = toCallSql({ name: name, collation: collation }, input.arguments);
+  const call = `${callSql} OVER (ORDER BY sort_key ${frameSql})`;
   const rowWords = rows.map(({ key, words }) => `${key}=${toRowWord(words)}`);
   const results = `r(id, v) AS MATERIALIZED (SELECT id, ${call} FROM input)`;
 

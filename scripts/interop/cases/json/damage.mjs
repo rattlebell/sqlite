@@ -1,7 +1,8 @@
 import { buildCall, createFunctionCases } from '../../functions.mjs';
-import { buildJsonb, damageJsonb } from '../../json.mjs';
+import { buildJsonb, damageJsonb, firstBytes, pickJsonbWord } from '../../json.mjs';
 import { encodeBlob, encodeText } from '../../values.mjs';
-import { buildJsonQuestions, pickReadingCall } from './reading.mjs';
+import { buildJsonTopic, over } from './random-calls.mjs';
+import { pickReadingCall } from './reading.mjs';
 
 export const pickDamagedWord = (random) =>
 {
@@ -15,10 +16,7 @@ const buildShortQuestions = (_, encoding) =>
 {
   const payloads = ['', '00', '31', '1331', '133113', '6162', '5b5d', '000000', '00000001', '000000000000000131'];
   const paths = ['$', '$[0]', '$.a'].map((path) => encodeText(path, encoding));
-  const words = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0')).flatMap((first) =>
-  {
-    return payloads.map((payload) => `b:${first}${payload}`);
-  });
+  const words = firstBytes.flatMap((first) => payloads.map((payload) => `b:${first}${payload}`));
 
   return words.flatMap((word) => [
     ...['json', 'json_error_position', 'json_valid', 'json_type'].map((name) => ({ name: name, words: [word] })),
@@ -28,13 +26,7 @@ const buildShortQuestions = (_, encoding) =>
 };
 
 export const jsonDamageCases = createFunctionCases(82100, [
-  {
-    name: 'JSON, JSONB in every form',
-    buildQuestions: buildJsonQuestions(12000, (random) => encodeBlob(buildJsonb(random)), pickReadingCall),
-  },
-  {
-    name: 'JSON, damaged JSONB',
-    buildQuestions: buildJsonQuestions(24000, pickDamagedWord, pickReadingCall),
-  },
+  buildJsonTopic('JSONB in every form', 12000, over(pickJsonbWord, pickReadingCall)),
+  buildJsonTopic('damaged JSONB', 24000, over(pickDamagedWord, pickReadingCall)),
   { name: 'JSON, short blobs', buildQuestions: buildShortQuestions },
 ]);

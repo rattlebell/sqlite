@@ -1,4 +1,7 @@
-// Random JSON for the cases over the functions of JSON: texts, paths, and JSONB, whole and damaged.
+import { encodeBlob } from './values.mjs';
+
+// JSON for the cases over the functions of JSON: random texts and paths, and JSONB, built by hand and random, whole and
+// damaged.
 
 const toUnicodeEscape = (digits) =>
 {
@@ -228,36 +231,78 @@ export const pickAbbreviation = (random) =>
 };
 
 // The codes of the types of JSONB.
-const elementTypes = {
+export const elementTypes = {
   ...{ null: 0, true: 1, false: 2, integer: 3, integer5: 4, real: 5, real5: 6 },
   ...{ text: 7, escaped: 8, text5: 9, raw: 10, array: 11, object: 12 },
 };
 
-// The headers with the size in bytes behind the first one, whose upper half has the code: how many bytes, and the
-// greatest size.
-const sizeForms = [
-  { code: 12, bytes: 1, mostSize: 0xff },
-  { code: 13, bytes: 2, mostSize: 0xffff },
-  { code: 14, bytes: 4, mostSize: 0xffff_ffff },
-  { code: 15, bytes: 8, mostSize: 0xffff_ffff },
+// The headers by their length in bytes, with the greatest size each can have. The upper half of the first byte is the
+// size itself, or the code that says how many bytes with the size follow.
+const headerForms = [
+  { length: 1, mostSize: 11 },
+  { length: 2, code: 12, mostSize: 0xff },
+  { length: 3, code: 13, mostSize: 0xffff },
+  { length: 5, code: 14, mostSize: 0xffff_ffff },
+  { length: 9, code: 15, mostSize: 0xffff_ffff },
 ];
 
-const buildElement = (random, type, payload) =>
+const findHeaderForms = (size) =>
+{
+  return headerForms.filter(({ mostSize }) => size <= mostSize);
+};
+
+// The element of the type with the payload. Its header is the shortest one, or as long as headerLength says, since a
+// longer header than it needs is JSONB too.
+export const wrapJsonb = (type, payload, headerLength) =>
 {
   const size = payload.length;
+  const forms = findHeaderForms(size);
+  const form = headerLength === undefined ? forms[0] : forms.find(({ length }) => length === headerLength);
 
-  // A longer header than it needs is JSONB too.
-  if (size <= 11 && random.pickBelow(6) > 0)
+  if (form === undefined)
   {
-    return Buffer.concat([Buffer.from([(size << 4) | type]), payload]);
+    throw new Error(`no header of ${headerLength} bytes has the size ${size}`);
   }
 
-  const forms = sizeForms.filter(({ mostSize }) => size <= mostSize);
-  const { code, bytes } = random.pickBelow(6) > 0 ? forms[0] : random.pickFrom(forms);
   const sizeBytes = Buffer.alloc(8);
   sizeBytes.writeUInt32BE(size, 4);
 
-  return Buffer.concat([Buffer.from([(code << 4) | type]), sizeBytes.subarray(8 - bytes), payload]);
+  return Buffer.concat([
+    Buffer.from([((form.code ?? size) << 4) | type]),
+    sizeBytes.subarray(sizeBytes.length + 1 - form.length),
+    payload,
+  ]);
+};
+
+// The label a of an object.
+export const labelA = wrapJsonb(elementTypes.text, Buffer.from('a'));
+
+// The number 1 in depth containers of the type, each with the prefix ahead of what it holds and a header of
+// headerLength bytes, as wrapJsonb takes it.
+export const nestJsonb = (depth, type, prefix, headerLength) =>
+{
+  return Array.from({ length: depth }).reduce((held) =>
+  {
+    return wrapJsonb(type, Buffer.concat([prefix, held]), headerLength);
+  }, wrapJsonb(elementTypes.integer, Buffer.from('1')));
+};
+
+// Every first byte an element can have, sound or not, in hex.
+export const firstBytes = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+
+const buildElement = (random, type, payload) =>
+{
+  const forms = findHeaderForms(payload.length);
+
+  if (forms[0].length === 1 && random.pickBelow(6) > 0)
+  {
+    return wrapJsonb(type, payload);
+  }
+
+  const longerForms = forms.filter(({ length }) => length > 1);
+  const { length } = random.pickBelow(6) > 0 ? longerForms[0] : random.pickFrom(longerForms);
+
+  return wrapJsonb(type, payload, length);
 };
 
 const buildTextElement = (random) =>
@@ -311,6 +356,11 @@ const buildAnyElement = (random, depth) =>
 export const buildJsonb = (random) =>
 {
   return buildAnyElement(random, random.pickBelow(5));
+};
+
+export const pickJsonbWord = (random) =>
+{
+  return encodeBlob(buildJsonb(random));
 };
 
 // The JSONB with some bytes changed, cut out, or put in, or without its end.
