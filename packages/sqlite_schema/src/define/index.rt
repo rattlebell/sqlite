@@ -7,7 +7,7 @@ use crate::define::constraint_index::{missing_key_terms, rowid_term, IndexCopies
 use crate::define::{Asker, DefinitionContext, OwnColumns};
 use crate::definition::index::{Index, IndexOrigin, IndexTerm, IndexValue, Uniqueness};
 use crate::definition::names::binary_collation;
-use crate::definition::table::{RelationKind, RowKey, Table};
+use crate::definition::table::{ColumnIndex, RelationKind, RowKey, Table};
 use crate::error::definition::DefinitionFault;
 use crate::error::name::{DefinitionPlace, NameFault};
 use crate::error::SchemaError;
@@ -33,23 +33,20 @@ pub(crate) fn define_index_over(
 ) -> Result<Index, SchemaError> {
     let name = create.name.name.text();
     let asker = context.asker_about(&table.name);
-    if let Some(filter) = &create.filter {
-        let checked = own_columns.check(table, &[(filter, DefinitionPlace::IndexFilter)], name, context);
-        if checked.is_err() {
-            // SQLite goes on to the first term, whose own fault takes the place of this one where it is a name alone.
-            let first = create.columns.first();
-            if let Some(first) = first.filter(|first| matches!(first.expression.kind, ExpressionKind::Column(_))) {
-                define_term(first, table, own_columns, name, context, asker.as_ref())?;
-            }
-        }
-        checked?;
-    }
-    let mut key = Vec::with_capacity(create.columns.len());
+    let terms = read_index_terms(create, table, context, &mut IndexMaker { name, table, own_columns, context, asker })?;
+    let mut key = Vec::with_capacity(terms.len());
     let mut copies = IndexCopies::default();
-    for column in &create.columns {
-        let term = define_term(column, table, own_columns, name, context, asker.as_ref())?;
-        copies.add_name(&term.collation)?;
-        key.push(term);
+    for ReadTerm { written, place, collation } in terms {
+        let collation = collation.cloned().unwrap_or_else(binary_collation);
+        copies.add_name(&collation)?;
+        let value = match place {
+            Some(place) => IndexValue::Column(place),
+            None => {
+                let expression = without_collations(&written.expression);
+                IndexValue::Expression(context.defined(expression, expression.span))
+            }
+        };
+        key.push(IndexTerm { value, collation, direction: context.direction(written.direction) });
     }
     let payload = match &table.key {
         RowKey::Rowid { .. } => vec![rowid_term()],
@@ -76,37 +73,110 @@ pub(crate) fn check_indexable(kind: RelationKind) -> Result<(), DefinitionFault>
     }
 }
 
-/// `asker` asks for a term that is a column of the table alone, where somebody has to be asked. For the names in an
-/// expression the binder asks.
-fn define_term(
-    column: &IndexedColumn,
-    table: &Table,
-    own_columns: &mut OwnColumns,
-    index: &Text,
+/// Who has `read_index_terms` go over a CREATE INDEX: the definition makes the index of it, and ALTER TABLE notes what
+/// each name means.
+pub(crate) trait IndexReader<'a> {
+    /// The column of the table that has a name.
+    fn find_column(&self, name: &Text) -> Option<ColumnIndex>;
+
+    /// Reads a term that is a column of the table alone.
+    fn read_column(&mut self, column: ColumnIndex, term: &TermName<'a>) -> Result<(), SchemaError>;
+
+    /// Reads an expression over the row of the table: the one behind WHERE, or a term that is no column alone.
+    fn read_expression(&mut self, expression: &'a Expression, place: DefinitionPlace) -> Result<(), SchemaError>;
+}
+
+/// A term of an index as it is written, with what it means.
+pub(crate) struct ReadTerm<'a> {
+    written: &'a IndexedColumn,
+    /// The column it is, or `None` for an expression.
+    place: Option<ColumnIndex>,
+    /// What it compares by, or `None` for an expression that says nothing about that and so compares by BINARY.
+    collation: Option<&'a Text>,
+}
+
+/// Goes over the expressions of an index in the order that decides which fault comes first. `sqlite3CreateIndex` in
+/// `build.c`.
+pub(crate) fn read_index_terms<'a>(
+    create: &'a CreateIndex,
+    table: &'a Table,
     context: &DefinitionContext<'_>,
-    asker: Option<&Asker<'_>>,
-) -> Result<IndexTerm, SchemaError> {
-    let expression = &column.expression;
-    let term = TermName::of(expression);
-    let place = term.as_ref().and_then(|term| own_columns.find(term.name));
-    let (value, own_collation) = match (place, term) {
-        (Some(place), _) => {
-            let own = &table.columns[place.position()];
-            if let Some(asker) = asker {
-                asker.binder.authorize_read(&asker.table, &own.name)?;
+    reader: &mut impl IndexReader<'a>,
+) -> Result<Vec<ReadTerm<'a>>, SchemaError> {
+    if let Some(filter) = &create.filter {
+        let read = reader.read_expression(filter, DefinitionPlace::IndexFilter);
+        if read.is_err() {
+            // SQLite still resolves the first term, but goes into no expression any more. So the fault of a term that is a
+            // name and nothing else, not even with a COLLATE, takes the place of this one.
+            let first = create.columns.first().map(|column| &column.expression);
+            if let Some(first) = first.filter(|first| is_bare_name(first)) {
+                read_term(first, reader)?;
             }
-            (IndexValue::Column(place), own.collation.clone())
         }
-        (None, Some(TermName { name, is_string: true, .. })) => return Err(missing_column(name, expression)),
-        (None, _) => {
-            own_columns.check(table, &[(expression, DefinitionPlace::IndexTerm)], index, context)?;
-            let value = without_collations(expression);
-            (IndexValue::Expression(context.defined(value, value.span)), binary_collation())
+        read?;
+    }
+    let mut terms = Vec::with_capacity(create.columns.len());
+    for written in &create.columns {
+        let place = read_term(&written.expression, reader)?;
+        let own_collation = place.map(|place| &table.columns[place.position()].collation);
+        let collation = declared_collation(&written.expression).or(own_collation);
+        match collation {
+            Some(collation) => context.check_collation(collation)?,
+            None => context.check_collation(&binary_collation())?,
         }
-    };
-    let collation = declared_collation(expression).cloned().unwrap_or(own_collation);
-    context.check_collation(&collation)?;
-    Ok(IndexTerm { value, collation, direction: context.direction(column.direction) })
+        terms.push(ReadTerm { written, place, collation });
+    }
+    Ok(terms)
+}
+
+/// Whether a term is a column, with its table or without one, or a string that stands for one.
+fn is_bare_name(term: &Expression) -> bool {
+    matches!(term.kind, ExpressionKind::Column(_) | ExpressionKind::Literal(Literal::String(_)))
+}
+
+/// Reads a term, and gives the column it is, if it is one alone.
+fn read_term<'a>(
+    term: &'a Expression,
+    reader: &mut impl IndexReader<'a>,
+) -> Result<Option<ColumnIndex>, SchemaError> {
+    let named = TermName::of(term);
+    let place = named.as_ref().and_then(|named| reader.find_column(named.name));
+    match (place, named) {
+        (Some(column), Some(named)) => reader.read_column(column, &named)?,
+        (None, Some(TermName { name, is_string: true, .. })) => return Err(missing_column(name, term)),
+        _ => reader.read_expression(term, DefinitionPlace::IndexTerm)?,
+    }
+    Ok(place)
+}
+
+/// What makes an index of its CREATE statement.
+struct IndexMaker<'d> {
+    /// The name of the index.
+    name: &'d Text,
+    table: &'d Table,
+    own_columns: &'d mut OwnColumns,
+    context: &'d DefinitionContext<'d>,
+    /// Asks for a term that is a column of the table alone, where somebody has to be asked. For the names in an expression
+    /// the binder asks.
+    asker: Option<Asker<'d>>,
+}
+
+impl<'a> IndexReader<'a> for IndexMaker<'_> {
+    fn find_column(&self, name: &Text) -> Option<ColumnIndex> {
+        self.own_columns.find(name)
+    }
+
+    fn read_column(&mut self, column: ColumnIndex, _term: &TermName<'a>) -> Result<(), SchemaError> {
+        if let Some(asker) = &self.asker {
+            asker.binder.authorize_read(&asker.table, &self.table.columns[column.position()].name)?;
+        }
+        Ok(())
+    }
+
+    fn read_expression(&mut self, expression: &'a Expression, place: DefinitionPlace) -> Result<(), SchemaError> {
+        self.own_columns.check(self.table, &[(expression, place)], self.name, self.context)?;
+        Ok(())
+    }
 }
 
 /// What a term of an index, or of a PRIMARY KEY or a UNIQUE constraint, is called where it is a name.
@@ -145,13 +215,13 @@ impl<'a> TermName<'a> {
 }
 
 /// The fault of a string in a term that is no column.
-pub(crate) fn missing_column(name: &Text, term: &Expression) -> SchemaError {
+pub(super) fn missing_column(name: &Text, term: &Expression) -> SchemaError {
     let fault = NameFault::NoSuchColumn { column: name.clone(), is_quoted: false };
     SchemaError::at(fault, without_collations(term).span.start)
 }
 
 /// The collation that the outermost COLLATE of a term names.
-pub(crate) fn declared_collation(term: &Expression) -> Option<&Text> {
+pub(super) fn declared_collation(term: &Expression) -> Option<&Text> {
     match &term.kind {
         ExpressionKind::Collate { collation, .. } => Some(collation.text()),
         _ => None,

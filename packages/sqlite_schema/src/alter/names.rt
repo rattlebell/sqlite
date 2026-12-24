@@ -20,15 +20,14 @@ use crate::binder::{
 use crate::bound::expression::RowReference;
 use crate::catalog::Catalog;
 use crate::define::{
-    changed_table, check_indexable, check_trigger_target, declared_collation, define_columns, missing_column,
-    DefinitionContext, TermName,
+    changed_table, check_indexable, check_trigger_target, define_columns, read_index_terms, read_own_expressions,
+    DefinitionContext, IndexReader, TermName,
 };
-use crate::definition::names::{binary_collation, known_text, NameKey};
+use crate::definition::names::{known_text, NameKey};
 use crate::definition::schema::DatabaseSchema;
 use crate::definition::table::{ColumnIndex, Relation};
 use crate::environment::Environment;
 use crate::error::alter::AlterFault;
-use crate::error::definition::DefinitionFault;
 use crate::error::name::{DefinitionPlace, NameFault};
 use crate::error::SchemaError;
 use crate::protection::Protection;
@@ -69,8 +68,39 @@ impl OwnTable {
         self.row.columns.find(&NameKey::new(name)).map(ColumnIndex::new)
     }
 
-    fn column(&self, name: &Text) -> Option<NameTarget> {
-        self.find(name).map(|column| NameTarget::Column { table: self.identity.clone(), column })
+    /// Notes a name that means a column of the table, if it does.
+    fn note_column(&self, binder: &mut Binder<'_>, span: Span, name: &Text) {
+        if let Some(column) = self.find(name) {
+            binder.note_name(span, || NameTarget::Column { table: self.identity.clone(), column });
+        }
+    }
+
+    fn note_columns<'n>(&self, binder: &mut Binder<'_>, columns: impl IntoIterator<Item = &'n Name>) {
+        for column in columns {
+            self.note_column(binder, column.span(), column.text());
+        }
+    }
+}
+
+/// Notes the names in an index over a table of the schema.
+struct IndexNames<'r, 'a> {
+    reader: &'r mut NameReader<'a>,
+    own: OwnTable,
+}
+
+impl<'a> IndexReader<'a> for IndexNames<'_, 'a> {
+    fn find_column(&self, name: &Text) -> Option<ColumnIndex> {
+        self.own.find(name)
+    }
+
+    fn read_column(&mut self, column: ColumnIndex, term: &TermName<'a>) -> Result<(), SchemaError> {
+        let target = || NameTarget::Column { table: self.own.identity.clone(), column };
+        self.reader.binder.note_name(term.span, target);
+        Ok(())
+    }
+
+    fn read_expression(&mut self, expression: &'a Expression, place: DefinitionPlace) -> Result<(), SchemaError> {
+        self.reader.bind_own(&[(expression, place)], &self.own)
     }
 }
 
@@ -131,63 +161,38 @@ impl<'a> NameReader<'a> {
         TableIdentity { database: self.database, name: name.clone() }
     }
 
-    fn note(&mut self, span: Span, target: Option<NameTarget>) {
-        if let Some(target) = target {
-            self.binder.note_name(span, || target);
-        }
-    }
-
     fn read_table(&mut self, sql: &'a Text, create: &'a CreateTable) -> Result<(), SchemaError> {
         self.begin_definition(sql);
         let (table, _) = define_columns(create, None, &self.context(sql))?;
         let table = Arc::new(table);
         let row = self.binder.visible_table(self.database, &table, RowReference::OwnRow);
         let own = OwnTable { identity: self.own(&table.name), row };
-        self.note(create.name.name.span(), Some(NameTarget::Table(own.identity.clone())));
+        self.binder.note_name(create.name.name.span(), || NameTarget::Table(own.identity.clone()));
         // `define_columns` refused any other body.
         let TableBody::Definition { columns, constraints, .. } = &create.body else {
             return Err(AlterFault::Corrupt.into());
         };
-        let mut checks = Vec::new();
-        let mut generated = Vec::new();
-        for column in columns {
-            self.note(column.name.span(), own.column(column.name.text()));
-            for constraint in &column.constraints {
-                match &constraint.kind {
-                    ColumnConstraintKind::Check(condition) => {
-                        checks.push((&condition.expression, DefinitionPlace::Check));
-                    }
-                    ColumnConstraintKind::Generated { expression, .. } => {
-                        generated.push((expression, DefinitionPlace::GeneratedColumn));
-                    }
-                    ColumnConstraintKind::References(reference) => self.note_parent(reference, &own),
-                    _ => {}
-                }
+        own.note_columns(&mut self.binder, columns.iter().map(|column| &column.name));
+        for constraint in columns.iter().flat_map(|column| &column.constraints) {
+            if let ColumnConstraintKind::References(reference) = &constraint.kind {
+                self.note_parent(reference, &own);
             }
         }
         for constraint in constraints {
             match &constraint.kind {
                 TableConstraintKind::PrimaryKey { columns, .. } | TableConstraintKind::Unique { columns, .. } => {
                     for term in columns.iter().filter_map(|column| TermName::within_collations(&column.expression)) {
-                        self.note(term.span, own.column(term.name));
+                        own.note_column(&mut self.binder, term.span, term.name);
                     }
                 }
-                TableConstraintKind::Check { condition, .. } => {
-                    checks.push((&condition.expression, DefinitionPlace::Check));
-                }
+                TableConstraintKind::Check { .. } => {}
                 TableConstraintKind::ForeignKey { columns, reference } => {
-                    for column in columns {
-                        self.note(column.span(), own.column(column.text()));
-                    }
+                    own.note_columns(&mut self.binder, columns);
                     self.note_parent(reference, &own);
                 }
             }
         }
-        self.bind_own(&checks, &own)?;
-        if table.columns.iter().all(|column| column.is_generated()) {
-            return Err(DefinitionFault::NoGivenColumn.into());
-        }
-        self.bind_own(&generated, &own)
+        read_own_expressions(create, &table, |expressions| self.bind_own(expressions, &own))
     }
 
     /// Without the queries, only the name of a table is changed outside of them, and no name before a column.
@@ -213,29 +218,24 @@ impl<'a> NameReader<'a> {
         let parent = reference.table.text();
         if self.reach == Reach::Whole || self.environment.settings.enforces_foreign_keys {
             let target = NameTarget::Table(self.own(parent));
-            self.note(reference.table.span(), Some(target));
+            self.binder.note_name(reference.table.span(), || target);
         }
         if parent.eq_ignore_case(&own.identity.name) {
-            for column in &reference.columns {
-                self.note(column.span(), own.column(column.text()));
-            }
+            own.note_columns(&mut self.binder, &reference.columns);
         } else if let Some(table) = self.schema.find_table(parent).filter(|_| !reference.columns.is_empty()) {
             let row = self.binder.visible_table(self.database, table, RowReference::OwnRow);
             let parent = OwnTable { identity: self.own(&table.name), row };
-            for column in &reference.columns {
-                self.note(column.span(), parent.column(column.text()));
-            }
+            parent.note_columns(&mut self.binder, &reference.columns);
         }
     }
 
     fn read_virtual_table(&mut self, sql: &'a Text, create: &'a CreateVirtualTable) -> Result<(), SchemaError> {
         self.begin_definition(sql);
         let target = NameTarget::Table(self.own(create.name.name.text()));
-        self.note(create.name.name.span(), Some(target));
+        self.binder.note_name(create.name.name.span(), || target);
         Ok(())
     }
 
-    /// The faults come in the order of `define_index`.
     fn read_index(&mut self, sql: &'a Text, create: &'a CreateIndex) -> Result<(), SchemaError> {
         self.begin_definition(sql);
         let context = self.context(sql);
@@ -248,28 +248,8 @@ impl<'a> NameReader<'a> {
         };
         let row = self.binder.visible_table(self.database, table, RowReference::OwnRow);
         let own = OwnTable { identity: self.own(&table.name), row };
-        self.note(create.table.span(), Some(NameTarget::Table(own.identity.clone())));
-        if let Some(filter) = &create.filter {
-            let bound = self.bind_own(&[(filter, DefinitionPlace::IndexFilter)], &own);
-            if bound.is_err() {
-                let first = create.columns.first().map(|column| &column.expression);
-                if let Some(first) = first.filter(|first| TermName::of(first).is_some_and(|name| !name.is_string)) {
-                    self.bind_own(&[(first, DefinitionPlace::IndexTerm)], &own)?;
-                }
-            }
-            bound?;
-        }
-        for column in &create.columns {
-            let term = &column.expression;
-            let named = TermName::of(term);
-            let is_string = named.as_ref().is_some_and(|name| name.is_string);
-            match named.map(|name| (name.span, own.column(name.name), name.name)) {
-                Some((span, Some(target), _)) => self.note(span, Some(target)),
-                Some((_, None, name)) if is_string => return Err(missing_column(name, term)),
-                _ => self.bind_own(&[(term, DefinitionPlace::IndexTerm)], &own)?,
-            }
-            context.check_collation(declared_collation(term).unwrap_or(&binary_collation()))?;
-        }
+        self.binder.note_name(create.table.span(), || NameTarget::Table(own.identity.clone()));
+        read_index_terms(create, table, &context, &mut IndexNames { reader: self, own })?;
         Ok(())
     }
 
@@ -306,7 +286,7 @@ impl<'a> NameReader<'a> {
         let is_kept = Protection::new(catalog, &self.environment, database).is_kept_shadow(name);
         check_trigger_target(create, relation.kind(), is_kept, &self.context(sql))?;
         let identity = TableIdentity { database, name: relation.name().clone() };
-        self.note(create.table.name.span(), Some(NameTarget::Table(identity.clone())));
+        self.binder.note_name(create.table.name.span(), || NameTarget::Table(identity.clone()));
         if self.reach == Reach::Whole {
             self.read_trigger_body(create, steps, &identity, relation)?;
         }
@@ -322,7 +302,8 @@ impl<'a> NameReader<'a> {
     ) -> Result<(), SchemaError> {
         let row = self.binder.visible_relation(identity.database, relation, RowReference::New)?;
         if let TriggerEvent::UpdateOf(columns) = &create.event {
-            self.note_columns(columns, &OwnTable { identity: identity.clone(), row: row.clone() });
+            let own = OwnTable { identity: identity.clone(), row: row.clone() };
+            own.note_columns(&mut self.binder, columns);
         }
         let mut scope = Scope::new(Place::Statement);
         if create.event != TriggerEvent::Delete {
@@ -341,12 +322,6 @@ impl<'a> NameReader<'a> {
             Ok(())
         })?;
         Ok(())
-    }
-
-    fn note_columns(&mut self, columns: &[Name], own: &OwnTable) {
-        for column in columns {
-            self.note(column.span(), own.column(column.text()));
-        }
     }
 }
 
@@ -393,11 +368,7 @@ fn read_changes<'a>(
     };
     let row = binder.visible_relation(database, relation, RowReference::Excluded)?;
     let own = OwnTable { identity: TableIdentity { database, name: relation.name().clone() }, row };
-    for column in set_columns(step) {
-        if let Some(target) = own.column(column.text()) {
-            binder.note_name(column.span(), || target);
-        }
-    }
+    own.note_columns(binder, set_columns(step));
     if queries.upserts.is_empty() {
         return Ok(());
     }
@@ -413,10 +384,10 @@ fn read_changes<'a>(
 }
 
 /// The columns that a statement gives values to, by their names alone.
-fn set_columns(step: &TriggerStep) -> Vec<&Name> {
+fn set_columns(step: &TriggerStep) -> impl Iterator<Item = &Name> {
     let inserted = match &step.kind {
         TriggerStepKind::Insert { target, .. } => &target.columns[..],
         _ => &[],
     };
-    inserted.iter().chain(assignments_of(step).flat_map(|assignment| &assignment.columns)).collect()
+    inserted.iter().chain(assignments_of(step).flat_map(|assignment| &assignment.columns))
 }
