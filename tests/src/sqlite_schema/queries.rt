@@ -1,18 +1,826 @@
 //! What the clauses of a query are bound to.
 
-use rattlebell__sqlite_schema::BoundStatement;
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{
+    prepare, Authorization, BoundCore, BoundExpression, BoundExpressionKind, BoundFrameBound, BoundSelect, BoundSource,
+    BoundSourceKind, BoundStatement, DeclaredTable, Environment, IndexChoice, ModuleRequest, ModuleTable, Modules,
+    OrderedValue, QueryFault, RowField, RowReference, SchemaError, SchemaErrorKind, SchemaRisk, SchemaSettings, SortOrder,
+    SourceId,
+};
+use rattlebell__sqlite_syntax::{CompoundOperator, Direction, FrameExclusion, JoinKind, Limit, ParseErrorKind, Text};
 
-use crate::sqlite_schema::support::TestConnection;
+use crate::sqlite_schema::support::{text, TestAuthorizer, TestConnection};
+
+const SCHEMA: [&str; 9] = [
+    "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c)",
+    "CREATE TABLE p(a, b)",
+    "CREATE TABLE q(b, c)",
+    "CREATE TABLE r(a, c COLLATE nocase, d INT)",
+    "CREATE INDEX i ON t(b)",
+    "CREATE VIEW plain AS SELECT B, a+1, likely(A), c COLLATE nocase, rowid, true, CAST(b AS int), x'00' FROM t",
+    "CREATE VIEW mixed AS SELECT b, a, 1, NULL FROM t UNION ALL SELECT 1, 'x', 2.5, CAST(b AS int) FROM t",
+    "CREATE VIEW v AS SELECT a FROM t",
+    "CREATE VIEW n AS SELECT count(*) FROM p",
+];
+
+/// Queries with the columns of their results: the name, the declared type, the affinity, and the collation of each.
+const COLUMNS: [(&str, &str); 7] = [
+    ("SELECT B AS x, a, d FROM t JOIN r USING (a)", "x TEXT Text -|a INTEGER Integer -|d INT Integer -"),
+    (
+        "SELECT * FROM plain",
+        "b TEXT Text -|a+1 - - -|a - - -|c - Blob nocase|a:1 INTEGER Integer -|column6 - - -|\
+         CAST(b AS int) - Integer -|x'00' - - -",
+    ),
+    ("SELECT * FROM mixed", "b - Blob -|a - Blob -|1 - - -|NULL - Integer -"),
+    ("SELECT c FROM r UNION SELECT b FROM t", "c - Blob nocase"),
+    ("SELECT * FROM (SELECT b FROM t UNION ALL SELECT d FROM r)", "b INT Blob -"),
+    ("SELECT * FROM (VALUES (1, 'a'))", "column1 - - -|column2 - - -"),
+    ("SELECT x FROM (SELECT a, a AS x, a FROM t)", "x INTEGER Integer -"),
+];
+
+/// Queries with what they are bound to, as `Shape` writes it. A column is a number behind its source.
+const SHAPES: [(&str, &str); 33] = [
+    ("SELECT * FROM t", "SELECT t.rowid, t.1, t.2 FROM t"),
+    ("SELECT x.b FROM t AS x INDEXED BY i, p NOT INDEXED", "SELECT x.1 FROM x BY i JOIN p BY NONE"),
+    ("SELECT * FROM p JOIN q USING (b)", "SELECT p.0, p.1, q.1 FROM p JOIN q ON (p.1 = q.0)"),
+    ("SELECT * FROM p NATURAL LEFT JOIN q", "SELECT p.0, p.1, q.1 FROM p LEFT JOIN q ON (p.1 = q.0)"),
+    ("SELECT b FROM p LEFT JOIN q USING (b)", "SELECT p.1 FROM p LEFT JOIN q ON (p.1 = q.0)"),
+    ("SELECT b FROM p RIGHT JOIN q USING (b)", "SELECT q.0 FROM p RIGHT JOIN q ON (p.1 = q.0)"),
+    ("SELECT b, q.b FROM p FULL JOIN q USING (b)", "SELECT coalesce(p.1, q.0), q.0 FROM p FULL JOIN q ON (p.1 = q.0)"),
+    (
+        "SELECT c FROM p JOIN q USING (b) FULL JOIN r USING (a, c)",
+        "SELECT coalesce(q.1, r.1) FROM p JOIN q ON (p.1 = q.0) FULL JOIN r ON (p.0 = r.0) ON (q.1 = r.1)",
+    ),
+    (
+        "SELECT 1 FROM p FULL JOIN q USING (b) FULL JOIN t USING (b)",
+        "SELECT 1 FROM p FULL JOIN q ON (p.1 = q.0) FULL JOIN t ON (coalesce(p.1, q.0) = t.1)",
+    ),
+    (
+        "SELECT * FROM p, q ON p.a = c WHERE p.a = 1",
+        "SELECT p.0, p.1, q.0, q.1 FROM p JOIN q ON (p.0 = q.1) WHERE (p.0 = 1)",
+    ),
+    (
+        "SELECT q.c, d FROM p LEFT JOIN (q JOIN r USING (c)) ON p.b = q.b",
+        "SELECT ?.2, ?.6 FROM p LEFT JOIN (SELECT q.1, q.0, q.1, q.rowid, r.0, r.1, r.2, r.rowid FROM q \
+         JOIN r ON (q.1 = r.1)) ON (p.1 = ?.1)",
+    ),
+    ("SELECT * FROM (p) AS x", "SELECT x.0, x.1 FROM x"),
+    ("SELECT x.a FROM (SELECT b AS a FROM p) AS x", "SELECT x.0 FROM (SELECT p.1 FROM p) AS x"),
+    ("SELECT * FROM v", "SELECT v.0 FROM (SELECT t.rowid FROM t) AS v"),
+    ("SELECT DISTINCT a FROM p LIMIT 2, 3", "SELECT DISTINCT p.0 FROM p LIMIT 3 OFFSET 2"),
+    ("SELECT a, b AS x FROM p ORDER BY 2, x DESC, a", "SELECT p.0, p.1 FROM p ORDER BY #2, #2 DESC, #1"),
+    ("SELECT a FROM p ORDER BY b, p.a, a = 1", "SELECT p.0 FROM p ORDER BY p.1, #1, (p.0 = 1)"),
+    ("SELECT b AS a FROM p ORDER BY a, p.a", "SELECT p.1 FROM p ORDER BY #1, p.0"),
+    ("SELECT a FROM p ORDER BY 1 COLLATE rtrim", "SELECT p.0 FROM p ORDER BY #1 COLLATE rtrim"),
+    ("SELECT c FROM r ORDER BY c, d", "SELECT r.1 FROM r ORDER BY #1 COLLATE nocase, r.2"),
+    (
+        "SELECT b AS x, count(*) FROM p GROUP BY 1, a HAVING count(*) = 1",
+        "SELECT p.1, count() FROM p GROUP BY p.1, p.0 HAVING (count() = 1)",
+    ),
+    ("SELECT b AS a FROM p GROUP BY a", "SELECT p.1 FROM p GROUP BY p.0"),
+    ("SELECT max(a) AS m FROM p WHERE b = 1 ORDER BY m", "SELECT max(p.0) FROM p WHERE (p.1 = 1) ORDER BY #1"),
+    (
+        "SELECT a FROM p UNION SELECT b FROM q ORDER BY b DESC LIMIT 1",
+        "SELECT p.0 FROM p UNION SELECT q.0 FROM q BY BINARY ORDER BY #1 DESC LIMIT 1",
+    ),
+    (
+        "SELECT c FROM r UNION SELECT b FROM q ORDER BY 1",
+        "SELECT r.1 FROM r UNION SELECT q.0 FROM q BY nocase ORDER BY #1 COLLATE nocase",
+    ),
+    (
+        "SELECT a FROM p EXCEPT SELECT b FROM q ORDER BY a COLLATE rtrim",
+        "SELECT p.0 FROM p EXCEPT SELECT q.0 FROM q BY BINARY ORDER BY #1 COLLATE rtrim",
+    ),
+    ("VALUES (1, 'a'), (2, 'b')", "VALUES (1, 'a'), (2, 'b')"),
+    ("VALUES (1)", "SELECT 1"),
+    ("SELECT 1 UNION ALL VALUES (2), (3)", "SELECT 1 UNION ALL VALUES (2), (3)"),
+    (
+        "WITH c(x) AS (SELECT a FROM p) SELECT x FROM c WHERE x = 1",
+        "SELECT c.0 FROM (SELECT p.0 FROM p) AS c WHERE (c.0 = 1)",
+    ),
+    (
+        "WITH c(x) AS (SELECT 1 UNION SELECT b FROM c JOIN p ON x = a) SELECT x FROM c",
+        "SELECT c.0 FROM (SELECT 1 UNION SELECT p.1 FROM @c JOIN p ON (c.0 = p.0) BY BINARY FROM 1) AS c",
+    ),
+    ("SELECT x FROM j(1, 2), p", "SELECT j.0 FROM j(1, 2) JOIN p"),
+    ("SELECT x, low FROM p, j(p.a) WHERE high = 2", "SELECT j.0, j.1 FROM p JOIN j(p.0) WHERE (j.2 = 2)"),
+];
+
+/// Calls over the rows of a window with that window, as `describe_window` writes it.
+const FRAMES: [(&str, &str); 13] = [
+    ("sum(b) OVER ()", "Range Unbounded CurrentRow"),
+    ("sum(b) OVER w", "PARTITION a ORDER b DESC Rows Unbounded CurrentRow"),
+    ("sum(b) OVER x", "PARTITION a ORDER b DESC Range Unbounded CurrentRow"),
+    ("sum(b) OVER (x ROWS 2 PRECEDING)", "PARTITION a ORDER b DESC Rows Preceding(2) CurrentRow"),
+    ("sum(b) OVER (y ORDER BY c)", "PARTITION a ORDER c Range Unbounded CurrentRow"),
+    ("row_number() OVER (ORDER BY c ROWS 2 PRECEDING)", "ORDER c Rows Unbounded CurrentRow"),
+    ("rank() OVER w", "PARTITION a ORDER b DESC Range Unbounded CurrentRow"),
+    ("ntile(2) OVER y", "PARTITION a Rows CurrentRow Unbounded"),
+    ("lead(b) OVER y", "PARTITION a Rows Unbounded Unbounded"),
+    ("percent_rank() OVER y", "PARTITION a Groups CurrentRow Unbounded"),
+    ("cume_dist() OVER y", "PARTITION a Groups Following(1) Unbounded"),
+    ("first_value(b) OVER (ORDER BY c GROUPS 1 PRECEDING EXCLUDE TIES)", "ORDER c Groups Preceding(1) CurrentRow Ties"),
+    ("sum(b) OVER (ROWS BETWEEN c PRECEDING AND 1 FOLLOWING)", "Rows Preceding(NULL) Following(1)"),
+];
+
+/// Queries with a hole for each expression. The numbers are the holes in the order SQLite comes by them, which leaves out
+/// those it never looks at.
+const WALKS: [(&str, &[usize]); 9] = [
+    (
+        "SELECT #, a + #, -#, # IS NULL, CAST(# AS int), # COLLATE nocase, # LIKE # ESCAPE #, # BETWEEN # AND #, \
+         # IN (#, #), # IN (SELECT #), EXISTS (SELECT #), abs(#), (#, #) = (#, #), \
+         CASE # WHEN # THEN # WHEN # THEN # ELSE # END, # = # FROM p",
+        &[
+            1, 2, 3, 4, 5, 6, 8, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+            31,
+        ],
+    ),
+    (
+        "SELECT max(#), group_concat(# ORDER BY #, #) FILTER (WHERE #), count(*) FILTER (WHERE #) OVER w, \
+         sum(#) FILTER (WHERE #) OVER (PARTITION BY #, # ORDER BY #, # ROWS BETWEEN # PRECEDING AND # FOLLOWING) \
+         FROM p GROUP BY b WINDOW v AS (PARTITION BY # ORDER BY #), w AS (PARTITION BY # ORDER BY #)",
+        &[1, 3, 4, 2, 5, 6, 7, 11, 12, 9, 10, 8, 18, 17, 16, 15],
+    ),
+    (
+        "SELECT # FROM p JOIN (SELECT # FROM (SELECT #) WHERE #) ON # LEFT JOIN p AS s ON # WHERE # GROUP BY #, # \
+         HAVING # ORDER BY #, # LIMIT # OFFSET #",
+        &[3, 2, 4, 1, 7, 5, 6, 8, 9, 10, 11, 12, 13, 14],
+    ),
+    (
+        "SELECT # FROM p WHERE # UNION SELECT # FROM (SELECT #) AS s UNION ALL SELECT # FROM p GROUP BY # ORDER BY 1 \
+         LIMIT # OFFSET #",
+        &[5, 6, 7, 8, 4, 3, 1, 2],
+    ),
+    ("SELECT # FROM p WHERE a IN (VALUES (#), (#))", &[1, 3, 2]),
+    ("SELECT # FROM p WHERE b = (SELECT # UNION SELECT # ORDER BY 1 LIMIT #)", &[1, 3, 4, 2]),
+    ("WITH c AS (SELECT #), d AS (SELECT # FROM c), e AS (SELECT #) SELECT #, (SELECT # FROM d) FROM d", &[1, 2, 4, 5]),
+    ("SELECT # FROM (p JOIN (SELECT #) ON #) JOIN p AS s ON # WHERE #", &[2, 1, 5, 3, 4]),
+    ("SELECT # FROM j(#, #), p WHERE #", &[1, 4, 2, 3]),
+];
+
+/// Statements with every access they ask for.
+const ACCESSES: [(&str, &[&str]); 10] = [
+    (
+        "SELECT 1 FROM p UNION ALL SELECT b FROM q ORDER BY b",
+        &[
+            "SELECT NULL NULL NULL NULL",
+            "SELECT NULL NULL NULL NULL",
+            "READ 'q' 'b' 'main' NULL",
+            "SELECT NULL NULL NULL NULL",
+            "READ 'p' 'b' 'main' NULL",
+            "READ 'q' 'b' 'main' NULL",
+        ],
+    ),
+    ("SELECT 1 FROM t", &["SELECT NULL NULL NULL NULL", "READ 't' '' NULL NULL"]),
+    ("SELECT 1 FROM main.t", &["SELECT NULL NULL NULL NULL", "READ 't' '' 'main' NULL"]),
+    (
+        "SELECT * FROM p JOIN q USING (b)",
+        &[
+            "SELECT NULL NULL NULL NULL",
+            "READ 'p' 'a' 'main' NULL",
+            "READ 'p' 'b' 'main' NULL",
+            "READ 'q' 'c' 'main' NULL",
+        ],
+    ),
+    (
+        "SELECT 1 FROM n",
+        &[
+            "SELECT NULL NULL NULL NULL",
+            "SELECT NULL NULL NULL 'n'",
+            "FUNCTION NULL 'count' NULL 'n'",
+            "READ 'p' '' 'main' 'n'",
+        ],
+    ),
+    (
+        "WITH c AS (SELECT b FROM t) SELECT b FROM c",
+        &["SELECT NULL NULL NULL NULL", "SELECT NULL NULL NULL 'c'", "READ 't' 'b' 'main' 'c'"],
+    ),
+    (
+        "WITH c(x) AS (SELECT 1 UNION ALL SELECT x FROM c) SELECT x FROM c",
+        &[
+            "SELECT NULL NULL NULL NULL",
+            "SELECT NULL NULL NULL 'c'",
+            "SELECT NULL NULL NULL 'c'",
+            "SELECT NULL NULL NULL 'c'",
+            "RECURSIVE NULL NULL NULL 'c'",
+        ],
+    ),
+    ("SELECT 1 UNION SELECT 2 UNION SELECT 3", &["SELECT NULL NULL NULL NULL"; 5]),
+    ("SELECT 1 UNION SELECT 2 ORDER BY 1 COLLATE nocase", &["SELECT NULL NULL NULL NULL"; 4]),
+    ("VALUES (1), (2)", &["SELECT NULL NULL NULL NULL"; 2]),
+];
+
+/// Refused statements with the place of the error.
+const PLACES: [(&str, Option<usize>); 11] = [
+    ("SELECT nope FROM t", Some(7)),
+    ("SELECT 1 FROM nope", None),
+    ("SELECT a FROM t ORDER BY 2", None),
+    ("SELECT a FROM t ORDER BY count(*)", Some(25)),
+    ("SELECT count(*) AS n FROM t WHERE n", Some(7)),
+    ("SELECT a, rank() OVER () FROM t GROUP BY 2", Some(10)),
+    ("SELECT 1 FROM p JOIN q ON nope", None),
+    ("SELECT 1 FROM p JOIN q ON abs(CASE 1 WHEN nope THEN 1 END)", None),
+    ("SELECT 1 FROM p JOIN q ON 1 IN (SELECT nope)", Some(39)),
+    ("SELECT 1 FROM p JOIN q ON EXISTS (SELECT nope)", Some(41)),
+    ("SELECT nope FROM (SELECT 1 AS n)", Some(7)),
+];
+
+const TOO_NESTED: &str = "VIEWs and/or subqueries nested too deep";
+const TOO_HIGH: &str = "Expression tree is too large (maximum depth 1000)";
+
+/// Bodies of views that read the view before, with the first view of such a nest that SQLite refuses and its message.
+const VIEW_NESTS: [(&str, usize, &str); 10] = [
+    ("SELECT * FROM {}", 1000, TOO_NESTED),
+    ("SELECT a FROM ({}) UNION ALL SELECT 1", 1000, TOO_NESTED),
+    ("WITH c AS (SELECT * FROM {}) SELECT a FROM (SELECT * FROM c)", 334, TOO_NESTED),
+    ("WITH RECURSIVE c(a) AS (SELECT a FROM {} UNION SELECT a FROM c) SELECT a FROM c", 500, TOO_NESTED),
+    ("SELECT (SELECT a FROM {}) AS a", 501, TOO_HIGH),
+    ("SELECT 1 AS a WHERE 1 IN {}", 500, TOO_HIGH),
+    ("SELECT 1 AS a WHERE 1 NOT IN (SELECT a FROM {})", 334, TOO_HIGH),
+    ("SELECT 1 AS a FROM v0 JOIN v0 AS y ON (SELECT a FROM {})", 501, TOO_HIGH),
+    ("SELECT 1 AS a LIMIT (SELECT a FROM {})", 334, TOO_HIGH),
+    ("SELECT CASE WHEN (SELECT a FROM {}) THEN 1 END AS a", 334, TOO_HIGH),
+];
+
+/// Queries over `t(a, b)` with the least limit on the depth of an expression under which SQLite takes them.
+const HEIGHTS: [(&str, u32); 24] = [
+    ("SELECT a FROM t", 1),
+    ("SELECT (SELECT a FROM t)", 3),
+    ("SELECT (SELECT (SELECT a FROM t))", 6),
+    ("SELECT (SELECT main.t.a FROM t)", 7),
+    ("SELECT 1 WHERE EXISTS (SELECT * FROM t)", 3),
+    ("SELECT 1 LIMIT 1 OFFSET (SELECT 1)", 4),
+    ("SELECT (SELECT 1 LIMIT 1)", 5),
+    ("SELECT (SELECT group_concat(1 ORDER BY 1))", 5),
+    ("SELECT sum(1) OVER (ORDER BY (SELECT 1))", 3),
+    ("SELECT (SELECT 1 FROM t JOIN t AS s ON 1)", 3),
+    ("SELECT (SELECT 1 FROM t JOIN t AS s ON t.a WHERE t.b)", 6),
+    ("SELECT (SELECT 1 FROM t JOIN t AS s USING (a))", 4),
+    ("SELECT 1 ORDER BY -(SELECT 1)", 4),
+    ("SELECT 1 GROUP BY (SELECT 1)", 3),
+    ("SELECT -a AS x FROM t WHERE x", 2),
+    ("SELECT (SELECT a FROM (SELECT a FROM t))", 3),
+    ("SELECT 1 WHERE (1, -(-2)) = (SELECT 1, 2)", 4),
+    ("SELECT CASE WHEN 1 THEN (SELECT 1) END", 4),
+    ("SELECT 1 NOT LIKE (SELECT 1)", 5),
+    ("SELECT 1 NOT BETWEEN 1 AND (SELECT 1)", 5),
+    ("SELECT CAST((SELECT 1) AS int) IS NOT NULL", 5),
+    ("SELECT 1 IN ((SELECT 1), 2)", 4),
+    ("VALUES ((SELECT 1)), (2)", 3),
+    ("SELECT (SELECT 1 GROUP BY 1 HAVING -1)", 5),
+];
 
 pub fn run() {
     check_result_names();
+    check_columns();
+    check_shapes();
+    check_frames();
+    check_common_tables();
+    check_correlation();
+    check_walks();
+    check_accesses();
+    check_refused_accesses();
+    check_places();
+    check_virtual_tables();
+    check_prohibited_views();
+    check_limits();
+    check_deepest_views();
+    check_growing_views();
+    check_heights();
 }
 
+/// The modules `j`, whose table stands under its name and takes two arguments, `secret`, which no text of the schema may
+/// name, and `store`, whose tables a CREATE makes.
+struct TestModules;
+
+impl TestModules {
+    fn table(declaration: &str, risk: SchemaRisk) -> ModuleTable {
+        let connection = TestConnection::with_schema(&[]);
+        match DeclaredTable::parse(&text(declaration), &connection.environment()) {
+            Ok(declared) => ModuleTable { declared, is_read_only: true, risk },
+            Err(error) => panic!("{}: {}", error, declaration),
+        }
+    }
+}
+
+impl Modules for TestModules {
+    fn declare(&self, request: &ModuleRequest<'_>) -> Result<Option<ModuleTable>, Text> {
+        if request.module.as_bytes() != b"store" {
+            return Ok(None);
+        }
+        match request.arguments {
+            [] => Err(text("store needs a column")),
+            arguments => {
+                let columns: Vec<String> = arguments.iter().map(|argument| argument.to_string()).collect();
+                let declaration = format!("CREATE TABLE x({})", columns.join(", "));
+                Ok(Some(TestModules::table(&declaration, SchemaRisk::Innocuous)))
+            }
+        }
+    }
+
+    fn find_eponymous(&self, name: &Text) -> Option<ModuleTable> {
+        let declaration = "CREATE TABLE x(x, low HIDDEN, high HIDDEN)";
+        match name.as_bytes() {
+            b"j" => Some(TestModules::table(declaration, SchemaRisk::Innocuous)),
+            b"secret" => Some(TestModules::table(declaration, SchemaRisk::DirectOnly)),
+            _ => None,
+        }
+    }
+
+    fn is_shadow_name(&self, _module: &Text, _suffix: &Text) -> bool {
+        false
+    }
+}
+
+fn environment(connection: &TestConnection) -> Environment<'_> {
+    Environment { modules: &TestModules, ..connection.environment() }
+}
+
+fn select_of(connection: &TestConnection, statement: &str) -> Result<BoundSelect, SchemaError> {
+    let prepared = prepare(statement.as_bytes(), &connection.catalog, &environment(connection))?;
+    match prepared.statement.map(|statement| statement.kind) {
+        Some(BoundStatement::Select(select)) => Ok(*select),
+        _ => panic!("no query: {}", statement),
+    }
+}
+
+fn bound(connection: &TestConnection, statement: &str) -> BoundSelect {
+    match select_of(connection, statement) {
+        Ok(select) => select,
+        Err(error) => panic!("{}: {}", error, statement),
+    }
+}
+
+fn refusal_of(connection: &TestConnection, statement: &str) -> SchemaError {
+    match select_of(connection, statement) {
+        Ok(_) => panic!("taken: {}", statement),
+        Err(error) => error,
+    }
+}
+
+fn names_of(select: &BoundSelect) -> Vec<String> {
+    select.columns.iter().map(|column| column.name.to_string()).collect()
+}
+
+/// The names under each setting of `PRAGMA short_column_names` and `PRAGMA full_column_names`.
 fn check_result_names() {
-    let connection = TestConnection::with_schema(&["CREATE TABLE t(a, b)"]);
-    let BoundStatement::Select(select) = connection.bound("SELECT a AS x, b FROM t") else {
-        panic!("no SELECT");
+    let mut connection = TestConnection::with_schema(&SCHEMA);
+    let queries = [
+        "SELECT a, B, t.c, a+1 AS n, a  + 1, rowid FROM t",
+        "SELECT x.a, x.rowid FROM t AS x",
+        "SELECT * FROM t AS x",
+        "SELECT * FROM (SELECT a, b FROM t) AS x",
+        "SELECT * FROM p NATURAL JOIN q",
+    ];
+    let mut names_under = |has_short_column_names, has_full_column_names| {
+        connection.settings =
+            SchemaSettings { has_short_column_names, has_full_column_names, ..connection.settings };
+        queries.map(|query| names_of(&bound(&connection, query)).join("|"))
     };
-    let names: Vec<String> = select.columns.iter().map(|column| column.name.to_string()).collect();
-    assert_eq!(names, ["x", "b"]);
+    assert_eq!(names_under(true, false), ["a|b|c|n|a  + 1|a", "a|a", "a|b|c", "a|b", "a|b|c"]);
+    assert_eq!(names_under(true, true), ["t.a|t.b|t.c|n|a  + 1|t.a", "t.a|t.a", "a|b|c", "a|b", "a|b|c"]);
+    assert_eq!(names_under(false, true), ["t.a|t.b|t.c|n|a  + 1|t.a", "t.a|t.a", "x.a|x.b|x.c", "x.a|x.b", "p.a|p.b|q.c"]);
+    assert_eq!(names_under(false, false), ["a|B|t.c|n|a  + 1|rowid", "x.a|x.rowid", "a|b|c", "a|b", "a|b|c"]);
+}
+
+fn check_columns() {
+    let connection = TestConnection::with_schema(&SCHEMA);
+    for (query, expected) in &COLUMNS {
+        let columns = bound(&connection, query).columns.into_iter().map(|column| {
+            let declared = column.declared_type.map_or("-".to_string(), |declared| declared.to_string());
+            let affinity = column.affinity.map_or("-".to_string(), |affinity| format!("{:?}", affinity));
+            let collation = column.collation.map_or("-".to_string(), |collation| collation.collation.name.to_string());
+            let collation = if collation == "BINARY" { "-".to_string() } else { collation };
+            format!("{} {} {} {}", column.name, declared, affinity, collation)
+        });
+        assert_eq!(columns.collect::<Vec<String>>().join("|"), *expected, "{}", query);
+    }
+}
+
+fn check_shapes() {
+    let connection = TestConnection::with_schema(&SCHEMA);
+    for (query, expected) in &SHAPES {
+        assert_eq!(Shape::default().select(&bound(&connection, query)), *expected, "{}", query);
+    }
+}
+
+/// Writes down what a query is bound to.
+#[derive(Default)]
+struct Shape {
+    /// The names of the sources that came by.
+    names: Vec<(SourceId, String)>,
+}
+
+impl Shape {
+    fn select(&mut self, select: &BoundSelect) -> String {
+        let mut shape = self.core(&select.first);
+        for compound in &select.compounds {
+            let operator = match compound.operator {
+                CompoundOperator::Union => "UNION",
+                CompoundOperator::UnionAll => "UNION ALL",
+                CompoundOperator::Except => "EXCEPT",
+                CompoundOperator::Intersect => "INTERSECT",
+            };
+            shape = format!("{} {} {}", shape, operator, self.core(&compound.core));
+        }
+        if !select.compound_collations.is_empty() {
+            let names: Vec<String> = select.compound_collations.iter().map(|one| one.name.to_string()).collect();
+            shape = format!("{} BY {}", shape, names.join(", "));
+        }
+        if let Some(recursion) = &select.recursion {
+            shape = format!("{} FROM {}", shape, recursion.first_queries);
+        }
+        let mut terms = Vec::new();
+        for term in &select.order_by {
+            let value = match &term.value {
+                OrderedValue::Result(column) => format!("#{}", column.position() + 1),
+                OrderedValue::Expression(expression) => self.expression(expression),
+            };
+            terms.push(format!("{}{}", value, describe_order(&term.order)));
+        }
+        if !terms.is_empty() {
+            shape = format!("{} ORDER BY {}", shape, terms.join(", "));
+        }
+        if let Some(limit) = &select.limit {
+            shape = format!("{} LIMIT {}", shape, self.expression(&limit.count));
+            if let Some(offset) = &limit.offset {
+                shape = format!("{} OFFSET {}", shape, self.expression(offset));
+            }
+        }
+        shape
+    }
+
+    fn core(&mut self, core: &BoundCore) -> String {
+        let query = match core {
+            BoundCore::Values(rows) => {
+                let rows: Vec<String> = rows.iter().map(|row| format!("({})", self.list(row))).collect();
+                return format!("VALUES {}", rows.join(", ")).trim_end().to_string();
+            }
+            BoundCore::Query(query) => query,
+        };
+        let mut from = String::new();
+        for source in &query.sources {
+            let joined = match source.join {
+                _ if from.is_empty() => " FROM ",
+                JoinKind::Inner => " JOIN ",
+                JoinKind::Cross => " CROSS JOIN ",
+                JoinKind::Left => " LEFT JOIN ",
+                JoinKind::Right => " RIGHT JOIN ",
+                JoinKind::Full => " FULL JOIN ",
+            };
+            from = format!("{}{}{}", from, joined, self.source(source));
+        }
+        let mut shape = "SELECT ".to_string();
+        if query.is_distinct {
+            shape.push_str("DISTINCT ");
+        }
+        shape.push_str(&self.list(&query.results));
+        shape.push_str(&from);
+        if let Some(filter) = &query.filter {
+            shape = format!("{} WHERE {}", shape, self.expression(filter));
+        }
+        if !query.group_by.is_empty() {
+            let terms: Vec<String> = query.group_by.iter().map(|term| self.expression(&term.expression)).collect();
+            shape = format!("{} GROUP BY {}", shape, terms.join(", "));
+        }
+        if let Some(having) = &query.having {
+            shape = format!("{} HAVING {}", shape, self.expression(having));
+        }
+        assert_eq!(query.is_aggregate, shape.contains("GROUP BY") || shape.contains("max("), "{}", shape);
+        shape
+    }
+
+    fn source(&mut self, source: &BoundSource) -> String {
+        let name = source.name.as_ref().map(|name| name.to_string());
+        self.names.push((source.id, name.clone().unwrap_or("?".to_string())));
+        let name = name.unwrap_or_default();
+        let mut shape = match &source.kind {
+            BoundSourceKind::Table { index, .. } => match index {
+                IndexChoice::Any => name,
+                IndexChoice::Only(index) => format!("{} BY {}", name, index.name),
+                IndexChoice::Never => format!("{} BY NONE", name),
+            },
+            BoundSourceKind::Virtual { arguments, .. } => format!("{}({})", name, self.list(arguments)),
+            BoundSourceKind::Query { query, .. } if name.is_empty() => format!("({})", self.select(query)),
+            BoundSourceKind::Query { query, .. } => format!("({}) AS {}", self.select(query), name),
+            BoundSourceKind::Recursive(_) => format!("@{}", name),
+        };
+        for condition in &source.conditions {
+            shape = format!("{} ON {}", shape, self.expression(condition));
+        }
+        shape
+    }
+
+    fn list(&self, expressions: &[BoundExpression]) -> String {
+        expressions.iter().map(|expression| self.expression(expression)).collect::<Vec<String>>().join(", ")
+    }
+
+    fn expression(&self, expression: &BoundExpression) -> String {
+        match &expression.kind {
+            BoundExpressionKind::Literal(Value::Integer(number)) => number.to_string(),
+            BoundExpressionKind::Literal(Value::Text(text)) => format!("'{}'", String::from_utf8_lossy(text)),
+            BoundExpressionKind::Literal(Value::Null) => "NULL".to_string(),
+            BoundExpressionKind::Column(column) => {
+                let RowReference::Source(id) = column.row else {
+                    panic!("no row of a source: {:?}", column);
+                };
+                let name = self.names.iter().find(|(source, _)| *source == id).map_or("absent", |(_, name)| name);
+                match column.field {
+                    RowField::Rowid => format!("{}.rowid", name),
+                    RowField::Column(column) => format!("{}.{}", name, column.position()),
+                }
+            }
+            BoundExpressionKind::Comparison(comparison) => {
+                format!("({} = {})", self.expression(&comparison.left), self.expression(&comparison.right))
+            }
+            BoundExpressionKind::Call(call) => format!("{}({})", call.function.name(), self.list(&call.arguments)),
+            BoundExpressionKind::Aggregate(call) => format!("{}({})", call.function.name(), self.list(&call.arguments)),
+            other => panic!("no such shape: {:?}", other),
+        }
+    }
+}
+
+fn describe_order(order: &SortOrder) -> String {
+    let collation = &order.collation.name;
+    let collation = if collation.as_bytes() == b"BINARY" { String::new() } else { format!(" COLLATE {}", collation) };
+    let direction = if order.direction == Direction::Descending { " DESC" } else { "" };
+    format!("{}{}", collation, direction)
+}
+
+fn check_frames() {
+    let connection = TestConnection::with_schema(&["CREATE TABLE t(a, b, c)"]);
+    let windows = "WINDOW x AS (PARTITION BY a ORDER BY b DESC), w AS (PARTITION BY a ORDER BY b DESC ROWS UNBOUNDED \
+                   PRECEDING), y AS (PARTITION BY a)";
+    for (call, expected) in &FRAMES {
+        let select = bound(&connection, &format!("SELECT {} FROM t {}", call, windows));
+        assert_eq!(describe_window(&select), *expected, "{}", call);
+    }
+    // Calls that name one window share it.
+    let select = bound(&connection, &format!("SELECT sum(b) OVER x, max(b) OVER x FROM t {}", windows));
+    let BoundCore::Query(query) = &select.first else {
+        panic!("no query");
+    };
+    match (&query.results[0].kind, &query.results[1].kind) {
+        (BoundExpressionKind::Window(first), BoundExpressionKind::Window(second)) => {
+            assert!(std::sync::Arc::ptr_eq(&first.window, &second.window));
+        }
+        others => panic!("no windows: {:?}", others),
+    }
+}
+
+/// The window of the only result.
+fn describe_window(select: &BoundSelect) -> String {
+    let BoundCore::Query(query) = &select.first else {
+        panic!("no query");
+    };
+    let BoundExpressionKind::Window(call) = &query.results[0].kind else {
+        panic!("no window");
+    };
+    let mut words = Vec::new();
+    for (word, terms) in [("PARTITION", &call.window.partition_by), ("ORDER", &call.window.order_by)] {
+        if !terms.is_empty() {
+            words.push(word.to_string());
+        }
+        for term in terms {
+            let BoundExpressionKind::Column(column) = &term.expression.kind else {
+                panic!("no column: {:?}", term);
+            };
+            let RowField::Column(index) = column.field else {
+                panic!("no column: {:?}", term);
+            };
+            words.push(format!("{}{}", ["a", "b", "c"][index.position()], describe_order(&term.order)));
+        }
+    }
+    let frame = &call.window.frame;
+    words.push(format!("{:?}", frame.unit));
+    for end in [&frame.start, &frame.end] {
+        words.push(match end {
+            BoundFrameBound::Unbounded => "Unbounded".to_string(),
+            BoundFrameBound::CurrentRow => "CurrentRow".to_string(),
+            BoundFrameBound::Preceding(distance) => format!("Preceding({})", Shape::default().expression(distance)),
+            BoundFrameBound::Following(distance) => format!("Following({})", Shape::default().expression(distance)),
+        });
+    }
+    if frame.exclusion != FrameExclusion::NoOthers {
+        words.push(format!("{:?}", frame.exclusion));
+    }
+    words.join(" ")
+}
+
+fn check_common_tables() {
+    let connection = TestConnection::with_schema(&SCHEMA);
+    let prepared = connection.prepared(
+        "WITH c(x) AS (SELECT a FROM p), d AS MATERIALIZED (SELECT x FROM c), e AS (SELECT * FROM nope), \
+         f(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM f WHERE x < 3) SELECT * FROM c, d, d AS o, f",
+    );
+    let tables = prepared.common_tables.iter();
+    let tables: Vec<String> =
+        tables.map(|table| format!("{} {:?} {}", table.name, table.materialization, table.use_count)).collect();
+    // The rows a table reads of itself are no use of it.
+    assert_eq!(tables, ["c Any 3", "d Materialized 2", "f Any 1"]);
+}
+
+/// Whether a query says that it names a row around it.
+fn check_correlation() {
+    let connection = TestConnection::with_schema(&SCHEMA);
+    let is_correlated = |inner: &str| {
+        let select = bound(&connection, &format!("SELECT ({}) FROM p", inner));
+        let BoundCore::Query(query) = select.first else {
+            panic!("no query");
+        };
+        match &query.results[0].kind {
+            BoundExpressionKind::Subquery(subquery) => subquery.is_correlated,
+            other => panic!("no subquery: {:?}", other),
+        }
+    };
+    assert!(!is_correlated("SELECT b FROM q"));
+    assert!(is_correlated("SELECT a FROM q"));
+    assert!(is_correlated("SELECT 1 FROM (SELECT a FROM q)"));
+    assert!(is_correlated("SELECT 1 UNION SELECT a"));
+    assert!(is_correlated("SELECT 1 FROM q ORDER BY a"));
+    assert!(!is_correlated("SELECT (SELECT c) FROM q"));
+    assert!(is_correlated("SELECT (SELECT a) FROM q"));
+}
+
+/// Each hole of a query is a query over a table that does not exist. The first one that SQLite comes by is the fault, and
+/// so all of them in their order, as each that was found gets a table.
+fn check_walks() {
+    let connection = TestConnection::with_schema(&SCHEMA);
+    for (template, expected) in &WALKS {
+        let mut parts = template.split('#');
+        let mut query = parts.next().unwrap_or_default().to_string();
+        for (hole, part) in (1..).zip(parts) {
+            query = format!("{}(SELECT 1 FROM hole{}_){}", query, hole, part);
+        }
+        let mut found = Vec::new();
+        while let Err(error) = select_of(&connection, &query) {
+            let message = error.to_string();
+            let Some(name) = message.strip_prefix("no such table: ") else {
+                panic!("{}: {}", message, query);
+            };
+            found.push(name.trim_start_matches("hole").trim_end_matches('_').parse::<usize>().unwrap());
+            query = query.replace(name, "p");
+        }
+        assert_eq!(found, *expected, "{}", template);
+    }
+}
+
+fn check_accesses() {
+    let mut connection = TestConnection::with_schema(&SCHEMA);
+    connection.authorizer = Some(TestAuthorizer::new(&[]));
+    for (statement, expected) in &ACCESSES {
+        bound(&connection, statement);
+        let heard = connection.authorizer.as_ref().map(TestAuthorizer::take_heard).unwrap_or_default();
+        assert_eq!(heard, *expected, "{}", statement);
+    }
+}
+
+/// A query that is ignored keeps its columns and gives no row.
+fn check_refused_accesses() {
+    let mut connection = TestConnection::with_schema(&SCHEMA);
+    let mut answer = |access, authorization| {
+        connection.authorizer = Some(TestAuthorizer::new(&[(access, authorization)]));
+        let describe = |query: &str| match select_of(&connection, query) {
+            Ok(select) => format!("{} of {}", Shape::default().select(&select), names_of(&select).join("|")),
+            Err(error) => error.to_string(),
+        };
+        ["SELECT a FROM p", "SELECT a FROM (SELECT a FROM p) AS x", "SELECT a FROM v", "SELECT 1 FROM p"].map(describe)
+    };
+    let query = "SELECT NULL NULL NULL NULL";
+    assert_eq!(answer(query, Authorization::Deny), ["not authorized"; 4]);
+    assert_eq!(
+        answer(query, Authorization::Ignore),
+        [
+            "SELECT p.0 FROM p LIMIT 0 of a",
+            "SELECT x.0 FROM (SELECT p.0 FROM p LIMIT 0) AS x LIMIT 0 of a",
+            "SELECT v.0 FROM (SELECT t.rowid FROM t) AS v LIMIT 0 of a",
+            "SELECT 1 FROM p LIMIT 0 of 1",
+        ],
+    );
+    let unread = "READ 'p' '' NULL NULL";
+    assert_eq!(answer(unread, Authorization::Deny)[3], "not authorized");
+    assert_eq!(answer(unread, Authorization::Ignore)[3], "SELECT 1 FROM p of 1");
+    let of_view = answer("SELECT NULL NULL NULL 'v'", Authorization::Ignore);
+    assert_eq!(of_view[2], "SELECT v.0 FROM (SELECT t.rowid FROM t LIMIT 0) AS v of a");
+}
+
+fn check_places() {
+    let connection = TestConnection::with_schema(&SCHEMA);
+    for (statement, offset) in &PLACES {
+        assert_eq!(refusal_of(&connection, statement).offset, *offset, "{}", statement);
+    }
+    // An error in the text of a view has no place in that of the statement.
+    let connection = TestConnection::with_schema(&["CREATE VIEW v AS SELECT nope"]);
+    assert_eq!(refusal_of(&connection, "SELECT * FROM v").offset, None);
+}
+
+fn check_virtual_tables() {
+    let schema = [
+        "CREATE VIRTUAL TABLE s USING store(a INTEGER, b HIDDEN)",
+        "CREATE VIRTUAL TABLE e USING store",
+        "CREATE VIRTUAL TABLE m USING missing(a)",
+        "CREATE VIEW v AS SELECT x FROM secret",
+        "CREATE TABLE p(a)",
+    ];
+    let mut connection = TestConnection::with_schema(&schema);
+    let describe = |connection: &TestConnection, query: &str| match select_of(connection, query) {
+        Ok(select) => Shape::default().select(&select),
+        Err(error) => error.to_string(),
+    };
+    let cases = [
+        ("SELECT * FROM s", "SELECT s.0 FROM s()"),
+        ("SELECT a, b FROM s AS o", "SELECT o.0, o.1 FROM o()"),
+        ("SELECT 1 FROM s(1)", "SELECT 1 FROM s(1)"),
+        ("SELECT 1 FROM s(1, 2)", "too many arguments on s() - max 1"),
+        ("SELECT * FROM e", "store needs a column"),
+        ("SELECT * FROM m", "no such module: missing"),
+        ("SELECT * FROM j", "SELECT j.0 FROM j()"),
+        ("SELECT * FROM main.j AS o", "SELECT o.0 FROM o()"),
+        ("SELECT * FROM j(1, 2, 3)", "too many arguments on j() - max 2"),
+        ("SELECT * FROM j(nope)", "no such column: nope"),
+        ("SELECT * FROM p LEFT JOIN j(o.a) LEFT JOIN p AS o", "table-function argument references tables to its right"),
+        ("SELECT * FROM secret", "SELECT secret.0 FROM secret()"),
+        ("SELECT * FROM v", "unsafe use of virtual table \"secret\""),
+    ];
+    for (query, expected) in &cases {
+        assert_eq!(describe(&connection, query), *expected, "{}", query);
+    }
+    // A table of the schema goes before one that stands under the name of its module.
+    connection = TestConnection::with_schema(&["CREATE TABLE j(y)"]);
+    assert_eq!(describe(&connection, "SELECT * FROM j"), "SELECT j.0 FROM j");
+}
+
+/// What `SQLITE_DBCONFIG_ENABLE_VIEW` turns off.
+fn check_prohibited_views() {
+    let mut connection = TestConnection::with_schema(&SCHEMA);
+    connection.settings.reads_views = false;
+    assert_eq!(refusal_of(&connection, "SELECT * FROM v").to_string(), "access to view \"v\" prohibited");
+    bound(&connection, "SELECT * FROM t");
+}
+
+fn check_limits() {
+    let mut connection = TestConnection::with_schema(&SCHEMA);
+    let numbers = |count: usize| vec!["1"; count].join(", ");
+    let fault_of = |connection: &TestConnection, query: &str| refusal_of(connection, query).kind;
+    bound(&connection, &format!("SELECT {} ORDER BY {}", numbers(2000), numbers(2000)));
+    let too_many_columns = SchemaErrorKind::Query(QueryFault::TooManyColumns);
+    assert_eq!(fault_of(&connection, &format!("SELECT * FROM (SELECT {}) AS x, p", numbers(1999))), too_many_columns);
+    let too_many_terms = SchemaErrorKind::Statement(ParseErrorKind::TooManyOrderingTerms);
+    connection.settings.limits.set(Limit::Columns, 3);
+    assert_eq!(fault_of(&connection, "SELECT 1 ORDER BY 1, 1, 1, 1"), too_many_terms);
+    let too_many_groups = SchemaErrorKind::Query(QueryFault::TooManyGroupTerms);
+    assert_eq!(fault_of(&connection, "SELECT 1 GROUP BY 1, 1, 1, 1"), too_many_groups);
+    assert_eq!(fault_of(&connection, "SELECT *, a, b FROM p"), too_many_columns);
+}
+
+/// The table `v0` and as many views `v1`, `v2`, … over it, each with this body, in which `{}` is the one before.
+fn with_views(table: &str, body: &str, count: usize) -> TestConnection {
+    let mut statements = vec![table.to_string()];
+    for view in 1..=count {
+        statements.push(format!("CREATE VIEW v{} AS {}", view, body.replace("{}", &format!("v{}", view - 1))));
+    }
+    let statements: Vec<&str> = statements.iter().map(|statement| statement.as_str()).collect();
+    TestConnection::with_schema(&statements)
+}
+
+/// The deepest views that SQLite takes fit on the stack of the main thread, which has 8 MB, and it refuses the next one.
+fn check_deepest_views() {
+    for (body, first_refused, message) in &VIEW_NESTS {
+        let connection = with_views("CREATE TABLE v0(a)", body, *first_refused);
+        assert_eq!(names_of(&bound(&connection, &format!("SELECT * FROM v{}", first_refused - 1))), ["a"], "{}", body);
+        let error = refusal_of(&connection, &format!("SELECT * FROM v{}", first_refused));
+        assert_eq!(error.to_string(), *message, "{}", body);
+    }
+    let count = 900;
+    let circle: Vec<String> =
+        (0..count).map(|view| format!("CREATE VIEW v{} AS SELECT * FROM v{}", view, (view + 1) % count)).collect();
+    let circle: Vec<&str> = circle.iter().map(|statement| statement.as_str()).collect();
+    let error = refusal_of(&TestConnection::with_schema(&circle), "SELECT * FROM v5");
+    assert_eq!(error.to_string(), "view v5 is circularly defined");
+}
+
+/// Views whose reads double with each view end at a limit and not with the memory.
+fn check_growing_views() {
+    let columns: Vec<String> = (0..1000).map(|column| format!("a{}", column)).collect();
+    let wide_table = format!("CREATE TABLE v0({})", columns.join(", "));
+    let too_many_references = SchemaErrorKind::Query(QueryFault::TooManyReferences { table: text("v0") });
+    for body in ["SELECT 1 FROM {} AS x, {} AS y", "SELECT (SELECT 1 FROM {}) + (SELECT 1 FROM {})"] {
+        let error = refusal_of(&with_views("CREATE TABLE v0(a)", body, 60), "SELECT * FROM v60");
+        assert_eq!(error.kind, too_many_references, "{}", body);
+        let error = refusal_of(&with_views(&wide_table, body, 15), "SELECT * FROM v15");
+        assert_eq!(error.kind, SchemaErrorKind::TooLarge, "{}", body);
+    }
+}
+
+/// The least `Limit::ExpressionDepth` under which each query passes, as that of the shell of SQLite.
+fn check_heights() {
+    let mut connection = TestConnection::with_schema(&["CREATE TABLE t(a, b)"]);
+    for (query, expected) in &HEIGHTS {
+        let least = (1..40).find(|limit| {
+            connection.settings.limits.set(Limit::ExpressionDepth, *limit);
+            let error = select_of(&connection, query).err();
+            error.is_none_or(|error| !error.to_string().starts_with("Expression tree is too large"))
+        });
+        assert_eq!(least, Some(*expected), "{}", query);
+    }
 }
