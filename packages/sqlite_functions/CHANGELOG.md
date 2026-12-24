@@ -2,6 +2,12 @@
 
 What changed for a user of `rattlebell__sqlite_functions` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- let another package put a text into the encoding of a database (#21)
+
 ## 0.2.0
 
 ### Breaking changes
