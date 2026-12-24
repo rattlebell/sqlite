@@ -16,7 +16,7 @@ use crate::bind::query::{ExpandedCoreKind, ExpandedQuery, ExpandedSelect, Nested
 use crate::bind::target::{ChangeEvent, Target, WrittenPlace};
 use crate::binder::{Binder, Scope};
 use crate::bound::change::{BoundAssignment, BoundUpdate, RowEffects};
-use crate::bound::expression::{BoundExpression, BoundExpressionKind, RowField, RowReference};
+use crate::bound::expression::{BoundColumn, BoundExpression, BoundExpressionKind, RowField, RowReference};
 use crate::bound::query::{BoundSelect, BoundSource, QueryOrigin};
 use crate::bound::QueryId;
 use crate::definition::names::{is_blank, known_text};
@@ -46,6 +46,8 @@ pub(crate) struct WrittenAssignment<'a> {
 /// The rows of an UPDATE with a FROM clause.
 pub(crate) struct JoinedRows {
     sources: Vec<BoundSource>,
+    /// The columns of the target that something in the query names.
+    named_columns: Vec<ColumnIndex>,
     query: QueryId,
     is_aggregate: bool,
 }
@@ -304,15 +306,15 @@ impl<'a> Binder<'a> {
         let permission = self.authorize(Action::Select, None)?;
         self.with_expansion(
             |binder| {
-                binder.expand_joined_rows(target, from)?;
+                binder.expand_joined_rows(target, from, change)?;
                 binder.expand_inner_queries(|found| {
                     walk_assignments(&change.assignments, found)?;
                     walk_optional(change.filter.as_ref(), found)
                 })
             },
             |binder| {
-                let query = binder.expand_joined_rows(target, from)?;
-                let (values, filter, rows) = binder.bind_joined_query(target, &query, change, written)?;
+                let query = binder.expand_joined_rows(target, from, change)?;
+                let (values, filter, rows) = binder.bind_joined_query(target, &query, written)?;
                 // Without the query there is no row to change.
                 let nothing = || BoundExpression::plain(BoundExpressionKind::Literal(Value::Integer(0)));
                 let filter = if permission == Permission::Ignored { Some(nothing()) } else { filter };
@@ -323,7 +325,12 @@ impl<'a> Binder<'a> {
 
     /// The target with what stands behind FROM, which is one source however many are written there. In a trigger SQLite
     /// makes a query even of a single one: `sqlite3TriggerUpdateStep` in `trigger.c`.
-    fn expand_joined_rows(&mut self, target: &Target<'a>, from: &'a FromClause) -> Nested<ExpandedQuery<'a>> {
+    fn expand_joined_rows(
+        &mut self,
+        target: &Target<'a>,
+        from: &'a FromClause,
+        change: &'a UpdateChange,
+    ) -> Nested<ExpandedQuery<'a>> {
         target.check_view()?;
         let mut sources = vec![*target.as_source()];
         if from.joins.is_empty() && !self.row_work.is_in_program() {
@@ -331,27 +338,29 @@ impl<'a> Binder<'a> {
         } else {
             sources.push(*self.within_nested_query(|binder| binder.expand_joined(from, None))?);
         }
-        Ok(ExpandedQuery { written: None, sources, columns: Vec::new() })
+        Ok(ExpandedQuery { written: None, filter: change.filter.as_ref(), sources, columns: Vec::new() })
     }
 
     fn bind_joined_query(
         &mut self,
         target: &Target<'a>,
         query: &ExpandedQuery<'a>,
-        change: &'a UpdateChange,
         written: &[WrittenAssignment<'a>],
     ) -> Nested<(Vec<BoundExpression>, Option<BoundExpression>, JoinedRows)> {
         let id = self.numbering.next_query()?;
         let (mut sources, visible) = self.bind_sources(&query.sources)?;
         let outer_windows = self.open_query(id, query, visible)?;
-        let bound = self.bind_joined_clauses(query, &mut sources, change, written);
+        let bound = self.bind_joined_clauses(query, &mut sources, written);
         self.queries.windows = outer_windows;
         let mut scope = self.close_scope();
         let (values, filter) = bound?;
         self.raise_fault_below_windows(&mut scope);
         if target.is_virtual() {
-            // A module is handed every column, so SQLite counts them all as read: `colUsed` in `sqlite3Update`.
-            self.queries.read_sources.insert(target.id);
+            // A module is handed every column, so SQLite counts them all as named: `colUsed` in `sqlite3Update`.
+            for column in 0..target.visible.columns.len() {
+                let field = RowField::Column(ColumnIndex::new(column));
+                self.note_read(&BoundColumn { row: target.visible.row, field });
+            }
         }
         self.authorize_unread(&query.sources, scope.has_aggregate, scope.has_window);
         if repeats_target(&query.sources[0], &query.sources[1..]) {
@@ -360,16 +369,18 @@ impl<'a> Binder<'a> {
         }
         // The target has a place of its own in the statement.
         sources.remove(0);
-        Ok((values, filter, JoinedRows { sources, query: id, is_aggregate: scope.has_aggregate }))
+        self.keep_named_columns(&mut sources);
+        let named_columns = self.take_named_columns(target.id);
+        let rows = JoinedRows { sources, named_columns, query: id, is_aggregate: scope.has_aggregate };
+        Ok((values, filter.map(|filter| *filter), rows))
     }
 
     fn bind_joined_clauses(
         &mut self,
         query: &ExpandedQuery<'a>,
         sources: &mut [BoundSource],
-        change: &'a UpdateChange,
         written: &[WrittenAssignment<'a>],
-    ) -> Nested<(Vec<BoundExpression>, Option<BoundExpression>)> {
+    ) -> Nested<(Vec<BoundExpression>, Option<Box<BoundExpression>>)> {
         self.check_sources(&query.sources, sources);
         let mut values = Vec::with_capacity(written.len());
         for assignment in written {
@@ -378,17 +389,8 @@ impl<'a> Binder<'a> {
         self.change_scope(|scope| {
             scope.allows_windows = false;
             scope.allows_aggregates = scope.has_aggregate;
-            scope.is_before_groups = true;
-            // Unlike that of any other UPDATE, it is the WHERE of a query.
-            scope.is_in_where = true;
         });
-        let filter = match &change.filter {
-            Some(filter) => Some(*self.bind_clause(filter)?),
-            None => None,
-        };
-        self.change_scope(|scope| scope.is_in_where = false);
-        self.bind_arguments(query, sources)?;
-        self.change_scope(|scope| scope.is_before_groups = false);
+        let filter = self.bind_row_conditions(query, sources)?;
         Ok((values, filter))
     }
 
@@ -414,9 +416,12 @@ impl<'a> Binder<'a> {
         };
         let rows = match from {
             Some(rows) => rows,
-            None => {
-                JoinedRows { sources: Vec::new(), query: self.numbering.next_query()?, is_aggregate: false }
-            }
+            None => JoinedRows {
+                sources: Vec::new(),
+                named_columns: Vec::new(),
+                query: self.numbering.next_query()?,
+                is_aggregate: false,
+            },
         };
         Ok(BoundUpdate {
             target: self.bind_target(target, view)?,
@@ -425,6 +430,7 @@ impl<'a> Binder<'a> {
             index: target.index(),
             assignments,
             from: rows.sources,
+            named_columns: rows.named_columns,
             query: rows.query,
             is_aggregate: rows.is_aggregate,
             filter,

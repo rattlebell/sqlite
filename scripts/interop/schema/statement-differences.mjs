@@ -129,10 +129,11 @@ const isAlwaysTrue = (token) =>
 const isInSettledOr = (tokens, access) =>
 {
   const { name } = unreadSourcePattern.exec(access)?.groups ?? {};
+  const hasQuery = (settled) => settled.includes('select') || settled.includes('values');
 
   return tokens
     .flatMap((token, place) => (isAlwaysTrue(token) ? [cutSettledOr(tokens, place)] : []))
-    .some((settled) => settled.includes('select') && (name === undefined || hasName(settled, name)));
+    .some((settled) => hasQuery(settled) && (name === undefined || hasName(settled, name)));
 };
 
 // The table of a query that only names columns of one, or null.

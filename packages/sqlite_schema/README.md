@@ -122,6 +122,10 @@ What a planner does with a bound statement:
   an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
 - `BoundTable::fits_rows_of` says whether `INSERT INTO … SELECT *` can copy the rows of a table as they are.
 - `SourceName` is how EXPLAIN QUERY PLAN calls a source or a target.
+- `BoundSource::named_columns` is what SQLite asks whether an index covers a source: `colUsed`. It can hold more than
+  the expressions read, since a test for NULL that is answered leaves no column behind. A generated column in it means
+  every column of the table. Where a planner makes one query of two, as `flattenSubquery` does, SQLite works the list
+  out anew from the expressions. `BoundUpdate::named_columns` is that of the target beside a FROM.
 
 What the caller hands in, an `Environment`:
 
