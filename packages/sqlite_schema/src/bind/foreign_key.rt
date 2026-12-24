@@ -2,7 +2,7 @@
 
 //! The foreign keys that a change of rows can break, and what they do then. `fkey.c`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
@@ -12,10 +12,11 @@ use rattlebell__sqlite_vm::{Comparison, DatabaseId, UnaryOperator};
 use crate::bind::access::Permission;
 use crate::bind::column::column_of;
 use crate::bind::target::Target;
-use crate::bind::update::{ChangedColumns, UpdateParts};
+use crate::bind::update::{AssignedFields, UpdateParts};
 use crate::binder::{Binder, KeyAction, ProgramKey, TableIdentity, TableKey, VisibleSource};
 use crate::bound::change::{
-    BoundAssignment, BoundDelete, BoundForeignKey, BoundStep, KeyPair, ParentKey, RowProgramOrigin, UniqueKey,
+    both, BoundAssignment, BoundDelete, BoundForeignKey, BoundStep, ChangedColumns, KeyPair, ParentKey,
+    RowProgramOrigin, UniqueKey,
 };
 use crate::bound::comparison::ValueType;
 use crate::bound::expression::{
@@ -24,8 +25,8 @@ use crate::bound::expression::{
 use crate::bound::query::{
     BoundCore, BoundQuery, BoundResultColumn, BoundSelect, BoundSource, BoundSourceKind, IndexChoice, SourceName,
 };
-use crate::definition::index::IndexOrigin;
-use crate::definition::names::{known_text, NameKey};
+use crate::definition::index::{Index, IndexOrigin};
+use crate::definition::names::{binary_collation, known_text, NameKey};
 use crate::definition::schema::TableReference;
 use crate::definition::table::{ColumnIndex, ForeignKey, ForeignKeyPosition, Relation, Table};
 use crate::environment::Action;
@@ -109,25 +110,30 @@ impl<'a> Binder<'a> {
             return false;
         };
         let mut references = self.references_to(target.database, &table.name);
-        table.foreign_keys.iter().any(|key| changes_child(changed, key))
-            || references.any(|reference| changes_parent(changed, table, reference.key()))
+        let has = |column| changed.has(column);
+        table.foreign_keys.iter().any(|key| changes_child(has, key))
+            || references.any(|reference| changes_parent(has, table, reference.key()))
     }
 
     /// Whether an UPDATE of these columns writes the whole row again for the sake of a foreign key: of one that points to
     /// its own table, whichever end of it changes, or of one that does something. `sqlite3FkRequired`.
-    pub(crate) fn rewrites_for_keys(&self, target: &Target<'a>, changed: &ChangedColumns) -> bool {
-        let Some(table) = target.table().filter(|_| self.environment.settings.enforces_foreign_keys) else {
+    pub(crate) fn rewrites_for_keys(
+        &self,
+        database: DatabaseId,
+        table: &Table,
+        changed: &BTreeSet<ColumnIndex>,
+    ) -> bool {
+        if !self.environment.settings.enforces_foreign_keys {
             return false;
-        };
-        let mut references = self.references_to(target.database, &table.name);
+        }
+        let has = |column| changed.contains(&column);
+        let mut references = self.references_to(database, &table.name);
         let rewrites = |reference: &TableReference| {
             reference.key().on_update != ReferenceAction::NoAction
                 || reference.child.name.eq_ignore_case(&table.name)
         };
-        references.any(|reference| rewrites(reference) && changes_parent(changed, table, reference.key()))
-            || table.foreign_keys.iter().any(|key| {
-                key.parent.eq_ignore_case(&table.name) && changes_child(changed, key)
-            })
+        references.any(|reference| rewrites(reference) && changes_parent(has, table, reference.key()))
+            || table.foreign_keys.iter().any(|key| key.parent.eq_ignore_case(&table.name) && changes_child(has, key))
     }
 
     /// The foreign keys that a change can break, without what they do then. `sqlite3FkCheck`.
@@ -186,7 +192,7 @@ impl<'a> Binder<'a> {
             for (position, key) in table.foreign_keys.iter().enumerate().rev() {
                 let is_untouched = match change {
                     KeyChange::Update(changed) => {
-                        !key.parent.eq_ignore_case(&table.name) && !changes_child(changed, key)
+                        !key.parent.eq_ignore_case(&table.name) && !changes_child(|column| changed.has(column), key)
                     }
                     KeyChange::Insert { .. } | KeyChange::Delete { .. } => false,
                 };
@@ -201,7 +207,7 @@ impl<'a> Binder<'a> {
             let key = reference.key();
             let is_immediate = !key.is_deferred && !self.environment.settings.defers_foreign_keys;
             let is_untouched = match change {
-                KeyChange::Update(changed) => !changes_parent(changed, table, key),
+                KeyChange::Update(changed) => !changes_parent(|column| changed.has(column), table, key),
                 KeyChange::Insert { is_alone } => is_alone && is_immediate,
                 KeyChange::Delete { .. } => false,
             };
@@ -258,7 +264,7 @@ impl<'a> Binder<'a> {
             permission = self.authorize_read(&identity, &parent.columns[column.position()].name)?;
         }
         let parent = match permission {
-            Permission::Granted => Some(self.parent_key(database, parent, &found)?),
+            Permission::Granted => Some(self.parent_key(database, parent, table, &found)?),
             Permission::Ignored => None,
         };
         let child = self.bound_table(database, table)?;
@@ -291,7 +297,7 @@ impl<'a> Binder<'a> {
         if permission == Permission::Ignored {
             return Ok(None);
         }
-        let parent = Some(self.parent_key(database, table, found)?);
+        let parent = Some(self.parent_key(database, table, child, found)?);
         let child = self.bound_table(database, child)?;
         Ok(Some(BoundForeignKey { child, position: reference.position, parent, action: None }))
     }
@@ -300,13 +306,16 @@ impl<'a> Binder<'a> {
         &mut self,
         database: DatabaseId,
         parent: &'a Arc<Table>,
+        child: &Table,
         found: &FoundKey,
     ) -> Result<ParentKey, SchemaError> {
         let row = self.visible_table(database, parent, RowReference::OwnRow);
-        let pairs = found.columns.iter().map(|(child, column)| {
+        let is_composite = found.columns.len() > 1;
+        let pairs = found.columns.iter().map(|(from, to)| {
             // It compares by its own type and collation alone, whatever the column has that points to it.
-            let rule = self.lone_rule(&ValueType::of(&column_of(&row, column.position())));
-            KeyPair { child: *child, parent: RowField::of(parent, *column), rule }
+            let rule = self.lone_rule(&ValueType::of(&column_of(&row, to.position())));
+            let is_searchable = is_composite || leads_index(child, *from);
+            KeyPair { child: *from, parent: RowField::of(parent, *to), rule, is_searchable }
         });
         let columns = pairs.collect();
         Ok(ParentKey { table: self.bound_table(database, parent)?, key: found.key.clone(), columns })
@@ -403,17 +412,17 @@ impl<'a> Binder<'a> {
         self.open_own_target(action.database, child, true)
     }
 
-    /// `(old.a, …) = (child.a, …)`: the rows that point to the one that changed.
+    /// `old.a = child.a AND …`: the rows that point to the one that changed.
     fn bind_children(&mut self, action: &KeyAction, child: &VisibleSource) -> Result<BoundExpression, SchemaError> {
-        let mut rules = Vec::with_capacity(action.parent.columns.len());
-        let mut old = Vec::with_capacity(action.parent.columns.len());
-        let mut own = Vec::with_capacity(action.parent.columns.len());
+        let mut conditions = Vec::with_capacity(action.parent.columns.len());
         for pair in &action.parent.columns {
-            old.push(self.bind_trigger_column_at(&action.old, action.parent_column(pair))?);
-            own.push(self.bind_column_at(child, pair.child.position())?);
-            rules.push(pair.rule.clone());
+            let old = self.bind_trigger_column_at(&action.old, action.parent_column(pair))?;
+            let own = self.bind_column_at(child, pair.child.position())?;
+            conditions.push(pair.condition(old, own));
         }
-        Ok(comparison(Comparison::Equal, old, own, rules))
+        // A key has a column at least. Without one no row would point by it.
+        let no_row = || BoundExpression::plain(BoundExpressionKind::Literal(Value::Null));
+        Ok(conditions.into_iter().reduce(both).unwrap_or_else(no_row))
     }
 
     /// `SELECT RAISE(ABORT, …) FROM child WHERE …`
@@ -465,7 +474,7 @@ impl<'a> Binder<'a> {
         let target = self.open_child(action, child)?;
         let names: Vec<&Text> =
             action.parent.columns.iter().map(|pair| &child.columns[pair.child.position()].name).collect();
-        let mut changed = ChangedColumns::none(&target);
+        let mut assigned = AssignedFields::default();
         let mut assignments = Vec::with_capacity(names.len());
         for (pair, name) in action.parent.columns.iter().zip(&names) {
             let value = match action.action {
@@ -475,7 +484,7 @@ impl<'a> Binder<'a> {
                 ReferenceAction::SetDefault => self.bind_own_default(action.database, child, pair.child)?,
                 _ => BoundExpression::plain(BoundExpressionKind::Literal(Value::Null)),
             };
-            if let Some(column) = self.assign_column(&target, name, &mut changed)? {
+            if let Some(column) = self.assign_column(&target, name, &mut assigned)? {
                 assignments.push(BoundAssignment { columns: vec![Some(column)], value });
             }
         }
@@ -484,7 +493,7 @@ impl<'a> Binder<'a> {
             target: &target,
             names: &names,
             assignments,
-            changed,
+            assigned,
             view: None,
             from: None,
             filter: Some(filter),
@@ -535,17 +544,26 @@ fn mismatch(child: &Table, key: &ForeignKey) -> SchemaError {
 }
 
 /// `fkChildIsModified`
-fn changes_child(changed: &ChangedColumns, key: &ForeignKey) -> bool {
-    key.columns.iter().any(|column| changed.has(column.child))
+fn changes_child(has_changed: impl Fn(ColumnIndex) -> bool, key: &ForeignKey) -> bool {
+    key.columns.iter().any(|column| has_changed(column.child))
 }
 
 /// `fkParentIsModified`
-fn changes_parent(changed: &ChangedColumns, parent: &Table, key: &ForeignKey) -> bool {
-    let is_changed = |column: Option<ColumnIndex>| column.is_some_and(|column| changed.has(column));
+fn changes_parent(has_changed: impl Fn(ColumnIndex) -> bool, parent: &Table, key: &ForeignKey) -> bool {
     key.columns.iter().any(|column| match &column.parent {
-        Some(name) => is_changed(parent.find_column(name)),
-        None => parent.primary_key_columns().any(|column| changed.has(column)),
+        Some(name) => parent.find_column(name).is_some_and(&has_changed),
+        None => parent.primary_key_columns().any(&has_changed),
     })
+}
+
+/// Whether a search of a table by a column can go by its rowid or by an index over every row, in the order of `BINARY`.
+/// `fkChildKeyIsIndexed`.
+fn leads_index(table: &Table, column: ColumnIndex) -> bool {
+    let leads = |index: &Index| {
+        let first = index.key.first().filter(|term| term.value.column() == Some(column));
+        index.filter.is_none() && first.is_some_and(|term| term.collation.eq_ignore_case(&binary_collation()))
+    };
+    table.rowid_alias() == Some(column) || table.indexes.iter().any(|index| leads(index))
 }
 
 /// What is unique in a parent over the columns that a key points to. `sqlite3FkLocateIndex`.

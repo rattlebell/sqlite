@@ -120,9 +120,22 @@ What a planner does with a bound statement:
   `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
 - `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
   an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
-- `BoundInsert::is_whole_source` marks `INSERT INTO … SELECT * FROM …`, and `BoundTable::fits_rows_of` says whether that
-  can copy the rows of a table as they are. `BoundTable::matching_indexes` names the index of the source for each of the
-  target.
+- `BoundUpdate::changed` and `BoundUpsertUpdate::changed` are the `ChangedColumns`: which columns get a new value, the
+  generated ones that rest on them among them (`has`), whether the rowid does (`has_rowid`), whether the row leaves its
+  place (`moves_row`), whether all of it is written again for a foreign key (`rewrites_for_keys`), whether an expression
+  of the definition names what changes (`is_named_by`), and whether the entry in an index is written again (`touches`).
+- `BoundInsert::transfer` is a `RowTransfer` where `INSERT INTO … SELECT * FROM …` can copy the rows of a table as they
+  are: the source, the `IndexPosition` of its index for each one of the target, and whether the target has to be empty
+  for it.
+- `InsertedRows::Row` holds the values of `VALUES (…)` with one row, which is no query, and `BoundInsert::is_alone` says
+  that nothing but the one row changes in the whole statement.
+- `Table` answers what its CREATE declares: `is_own_tree`, `rowid_conflict`, `is_autoincrement`, and `can_be_null` for a
+  field of a row that is there. `BoundTable::own_index` is the index that holds the rows of a table WITHOUT ROWID, and
+  `BoundExpression::can_be_null` asks its caller about each column.
+- `DatabaseSchema::sequence_table` gives `sqlite_sequence` where AUTOINCREMENT can use it.
+- `KeyPair::condition` compares a column of a parent with that of a child as SQLite does, by an index of the child where
+  one can serve.
+- `CheckPosition` is the place of a constraint in `Table::checks`, as `IndexPosition` is that of an index.
 - `SourceName` is how EXPLAIN QUERY PLAN calls a source or a target.
 - `BoundSource::named_columns` is what SQLite asks whether an index covers a source: `colUsed`. It can hold more than
   the expressions read, since a test for NULL that is answered leaves no column behind. A generated column in it means
@@ -153,9 +166,10 @@ What the caller hands in, an `Environment`:
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. What a bound statement or a `SchemaPlan`
 consists of can hold a function, a collation, or an `f64`, so these types have no comparison; the ids, `ColumnIndex`,
-`IndexPosition`, `ForeignKeyPosition`, `ValuePosition`, `BoundColumn`, `RowReference`, `RowField`, `QueryOrigin`,
-`RowForm`, `IndexChoice`, `Recursion`, `InsertedValue`, `UniqueKey`, `RowProgramOrigin`, `AnalyzedIndexes`, `NewTreeId`,
-`NewTree`, `AddedRow`, `ChangedRow`, `SourceName`, and `Numbering` have one. `ValueType` holds a collation as well.
+`IndexPosition`, `CheckPosition`, `ForeignKeyPosition`, `ValuePosition`, `BoundColumn`, `RowReference`, `RowField`,
+`QueryOrigin`, `RowForm`, `IndexChoice`, `Recursion`, `InsertedValue`, `ChangedColumns`, `UniqueKey`,
+`RowProgramOrigin`, `AnalyzedIndexes`, `NewTreeId`, `NewTree`, `AddedRow`, `ChangedRow`, `SourceName`, and `Numbering`
+have one. `ValueType` holds a collation as well.
 `ModuleTable`, `DeclaredTable`, and `ModuleCall` hold the handle of a virtual table, and so a module. `TreePart`,
 `TreePartMut`, and `Descent` hold parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it has the
 loose `PartialEq` alone.

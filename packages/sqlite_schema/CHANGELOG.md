@@ -30,8 +30,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - A COLLATE behind the first value of a row counts in what compares the outcome of the row, as in SQLite: `y = ((1, 2)
     IS (1, 2 COLLATE rtrim))` compares by `BINARY`, whatever the collation of `y` is.
   - `QueryFault::IndexOfRecursion` is `QueryFault::NoQuerySolution`.
-  - `ComputedColumns` finds the faults of generated columns and the order they are computed in, and
-    `BoundTable::fits_rows_of` whether the rows of one table can go into another one as they are.
+  - `ComputedColumns` finds the faults of generated columns and the order they are computed in.
 - fold tests for NULL and check rows of VALUES as SQLite does (#23)
   - `BoundSource` has the field `named_columns`: the columns of it that the statement names, also where no expression is
     left that reads them.
@@ -40,11 +39,24 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - The query of a `BoundView` holds the WHERE of the statement and so gives only the rows that this keeps. The `filter`
     of the `BoundUpdate` or the `BoundDelete` is asked once more over them. An UPDATE with a FROM clause has no query
     there.
-  - `BoundInsert` has the field `is_whole_source`, which marks a query that gives one table as it is, and
-    `BoundTable::matching_indexes` names the index of that table for each one of the target.
 - build on `rattlebell__sqlite_vm` 0.3.0 and `rattlebell__sqlite_functions` 0.3.0 (#24)
   - The functions and the virtual tables it takes in are those of these versions, whose `CallError` has an
     `Option<String>` as its `text`.
+- tell a planner what a change touches (#26)
+  - `BoundUpdate` and `BoundUpsertUpdate` have the field `changed`, the `ChangedColumns`: which columns change with the
+    generated ones that rest on them, whether the row moves or is written again for a foreign key, and which indexes
+    that touches.
+  - `InsertedRows` has the variant `Row` with the values of `VALUES (…)` with one row, which was a `Query` with columns
+    that nobody named.
+  - `BoundInsert` has the fields `transfer`, a `RowTransfer` where the rows of a whole table go in as they are, with the
+    index of the source for each one of the target, and `is_alone`, whether nothing but its one row changes in the whole
+    statement.
+  - `KeyPair` has the field `is_searchable` and the method `condition`, which compares the key of a parent with a column
+    of a child as SQLite does. The filter of the action of a foreign key is made of it, so it can hold a second condition
+    by which an index of the child serves, and those of several columns are joined by AND.
+  - `Table::is_own_tree`, `rowid_conflict`, `is_autoincrement`, and `can_be_null`, `BoundTable::own_index`,
+    `BoundExpression::can_be_null`, and `DatabaseSchema::sequence_table` answer what the definition says of a row.
+  - `CheckPosition` is the place of a constraint in `Table::checks`.
 
 ### Fixes
 

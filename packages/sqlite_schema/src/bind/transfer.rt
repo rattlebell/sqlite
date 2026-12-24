@@ -3,48 +3,53 @@
 //! `INSERT INTO a SELECT * FROM b` between two tables of one shape. SQLite copies the rows as they are, and so takes the
 //! generated columns of the star, which any other INSERT refuses. `xferOptimization` in `insert.c`.
 //!
-//! Where it can do so only into an empty table, it writes the program of any other INSERT behind that, and refuses the
-//! statement after all. So nothing here is about such a target, with a unique index or with an index over its rowids.
+//! Where it can do so only into an empty table, it writes the program of any other INSERT behind that, and so refuses
+//! those columns after all.
 
 use std::sync::Arc;
 
 use rattlebell__sqlite_syntax::{
-    ConflictAction, IndexHint, ObjectName, Quantifier, ResultColumnKind, Select, SelectCore, SourceKind,
+    ConflictAction, IndexHint, Quantifier, ResultColumnKind, Select, SelectCore, SourceKind,
 };
 use rattlebell__sqlite_vm::DatabaseId;
 
-use crate::binder::{Binder, Located};
-use crate::definition::table::{Relation, RowKey, Table};
+use crate::bind::target::Target;
+use crate::binder::Binder;
+use crate::bound::change::{InsertedRows, RowTransfer};
+use crate::bound::expression::{BoundExpressionKind, RowReference};
+use crate::bound::query::{BoundCore, BoundSourceKind};
+use crate::bound::table::BoundTable;
+use crate::definition::table::{RowKey, Table};
 use crate::error::SchemaError;
 
 impl<'a> Binder<'a> {
-    /// Whether the rows of `select` are those of another table that fits the target.
-    pub(crate) fn is_transfer(
+    /// How the rows of a query go into the target as they are, or `None` where SQLite looks at each of them. The caller
+    /// has seen that the statement names no columns, and that the target sets off no trigger and the statement gives
+    /// nothing back.
+    pub(crate) fn find_transfer(
         &mut self,
-        database: DatabaseId,
-        target: &'a Arc<Table>,
-        select: &'a Select,
+        target: &Target<'a>,
+        select: &Select,
+        rows: &InsertedRows,
         conflict: Option<ConflictAction>,
-    ) -> Result<bool, SchemaError> {
-        let takes_rows = takes_rows_behind_others(target, conflict);
-        let Some(name) = self.whole_source(select).filter(|_| takes_rows) else {
-            return Ok(false);
+    ) -> Result<Option<RowTransfer>, SchemaError> {
+        // Where a common table is in reach, SQLite takes the name of the source for one that could mean it.
+        let is_whole_table = self.queries.reach.is_empty() && is_whole_table(select);
+        let (Some(table), Some(source)) = (target.table(), whole_source(rows).filter(|_| is_whole_table)) else {
+            return Ok(None);
         };
-        let Located::Stored { database: home, relation: Relation::Table(source) } = self.locate_relation(name)? else {
-            return Ok(false);
-        };
-        if Arc::ptr_eq(source, target) || self.has_keys(database, target) {
-            return Ok(false);
+        if self.has_keys(target.database, table) {
+            return Ok(None);
         }
-        let target = self.bound_table(database, target)?;
-        let source = self.bound_table(home, source)?;
-        Ok(target.fits_rows_of(&source))
-    }
-
-    /// The source that a query gives with every column, every row, and nothing else, or `None` also where a common table
-    /// is in reach, which SQLite takes for one that the name could mean.
-    pub(crate) fn whole_source<'s>(&self, select: &'s Select) -> Option<&'s ObjectName> {
-        if self.queries.reach.is_empty() { whole_table(select) } else { None }
+        let bound = self.bound_table(target.database, table)?;
+        if shares_tree(&bound, source) {
+            return Ok(None);
+        }
+        Ok(bound.fitting_indexes(source).map(|indexes| RowTransfer {
+            source: source.clone(),
+            indexes,
+            needs_empty_target: !takes_rows_behind_others(table, conflict),
+        }))
     }
 
     /// Whether a foreign key comes from a table or points to it, while they are enforced.
@@ -54,10 +59,10 @@ impl<'a> Binder<'a> {
     }
 }
 
-/// The table that a query gives with every column, every row, and nothing else.
-fn whole_table(select: &Select) -> Option<&ObjectName> {
+/// Whether a query is written as one of every column and every row of one source, and nothing else.
+fn is_whole_table(select: &Select) -> bool {
     let SelectCore::Query(query) = &select.first else {
-        return None;
+        return false;
     };
     let is_plain = select.with.is_empty()
         && select.compounds.is_empty()
@@ -66,24 +71,54 @@ fn whole_table(select: &Select) -> Option<&ObjectName> {
         && query.quantifier != Some(Quantifier::Distinct)
         && query.filter.is_none()
         && query.group_by.is_empty();
-    let from = query.from.as_ref().filter(|from| is_plain && from.joins.is_empty())?;
-    match (&query.columns[..], &from.first.kind) {
-        ([column], SourceKind::Table { name, index: None | Some(IndexHint::NotIndexed) })
-            if matches!(column.kind, ResultColumnKind::All) =>
-        {
-            Some(name)
-        }
-        _ => None,
-    }
+    let from = query.from.as_ref().filter(|from| from.joins.is_empty());
+    let has_one_table = from.is_some_and(|from| {
+        matches!(from.first.kind, SourceKind::Table { index: None | Some(IndexHint::NotIndexed), .. })
+    });
+    let is_star = matches!(&query.columns[..], [column] if matches!(column.kind, ResultColumnKind::All));
+    is_plain && has_one_table && is_star
+}
+
+/// The table that such a query reads, or `None` where it is no table with a tree of its own, or where the authorizer
+/// answers `Ignore` to the query, which then has a limit, or to a column, which then is NULL.
+fn whole_source(rows: &InsertedRows) -> Option<&Arc<BoundTable>> {
+    let InsertedRows::Query(select) = rows else {
+        return None;
+    };
+    let BoundCore::Query(query) = &select.first else {
+        return None;
+    };
+    let [source] = &query.sources[..] else {
+        return None;
+    };
+    let BoundSourceKind::Table { table, .. } = &source.kind else {
+        return None;
+    };
+    let is_read = query.results.iter().all(|result| {
+        matches!(&result.kind, BoundExpressionKind::Column(column) if column.row == RowReference::Source(source.id))
+    });
+    (select.limit.is_none() && is_read).then_some(table)
+}
+
+/// Whether two tables are one, or have a tree in common, as only a damaged schema says it.
+fn shares_tree(target: &BoundTable, source: &BoundTable) -> bool {
+    let roots = |table: &'_ BoundTable| -> Vec<_> {
+        std::iter::once(table.table.root).chain(table.table.indexes.iter().map(|index| index.root)).collect()
+    };
+    let of_target = roots(target);
+    target.database == source.database && roots(source).iter().any(|root| of_target.contains(root))
 }
 
 /// Whether a table that has rows already can take more of them unseen.
 fn takes_rows_behind_others(target: &Table, conflict: Option<ConflictAction>) -> bool {
-    let conflict = match &target.key {
-        RowKey::Rowid { alias: Some(alias) } => conflict.or(alias.conflict),
-        RowKey::Rowid { alias: None } if target.indexes.is_empty() => conflict,
-        RowKey::Rowid { alias: None } | RowKey::PrimaryKey(_) => return false,
+    let can_keep_rowids = match &target.key {
+        RowKey::Rowid { alias } => alias.is_some() || target.indexes.is_empty(),
+        RowKey::PrimaryKey(_) => false,
     };
-    matches!(conflict, None | Some(ConflictAction::Abort | ConflictAction::Rollback))
+    can_keep_rowids
+        && matches!(
+            conflict.or(target.rowid_conflict()),
+            None | Some(ConflictAction::Abort | ConflictAction::Rollback)
+        )
         && target.indexes.iter().all(|index| index.uniqueness.is_none())
 }
