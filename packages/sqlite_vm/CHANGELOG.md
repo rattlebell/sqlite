@@ -11,8 +11,11 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 ### Fixes
 
 - give the message of SQLite for every failure (#24)
-  - A `CallError` that comes from another error has the text that SQLite prints for its code, such as `database is locked`
-    or `database disk image is malformed`. The error itself still says what happened.
+  - A `CallError` that comes from another error has the text that SQLite prints for its code, such as `database is
+    locked` or `constraint failed`. The error itself still says what happened, but for `VmError::Failed`, which knows no
+    more and prints `SQL logic error` too.
+  - A virtual table whose constructor fails with an error and no text of its own gets `vtable constructor failed: ` with
+    its name.
 
 ## 0.2.0
 
