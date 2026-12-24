@@ -137,7 +137,6 @@ What a planner does with a bound statement:
 - `DatabaseSchema::sequence_table` gives `sqlite_sequence` where AUTOINCREMENT can use it.
 - `KeyPair::condition` compares a column of a parent with that of a child as SQLite does, by an index of the child where
   one can serve.
-- `CheckPosition` is the place of a constraint in `Table::checks`, as `IndexPosition` is that of an index.
 - `Uniqueness::has_no_nulls` tells whether SQLite takes a unique index for one whose key is never NULL, on which the
   weight of the index, the entries it compares, and what ANALYZE counts depend. An expression in `Index::key` stands
   there with its COLLATE, which counts where another one is compared with it.

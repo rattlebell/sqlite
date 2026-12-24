@@ -59,7 +59,6 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     the action of an UPDATE looks for a new key, which was one comparison of two rows.
   - `Table::is_own_tree`, `rowid_conflict`, `is_autoincrement`, and `can_be_null`, `BoundTable::own_index`,
     `BoundExpression::can_be_null`, and `DatabaseSchema::sequence_table` answer what the definition says of a row.
-  - `CheckPosition` is the place of a constraint in `Table::checks`.
   - `Column` has the field `declared_collation`, an `Option`, in place of `collation`, which is a method now and gives
     `BINARY` where the text names none.
   - The value of a generated column that is a name alone, as in `AS (x)`, is the `Plus` of that column, as in SQLite.
