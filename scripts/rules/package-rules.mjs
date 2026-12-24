@@ -90,6 +90,66 @@ const isCoreFile = (path) =>
   return /^packages\/[^/]+\/src\/core(?:\.rt$|\/)/u.test(path);
 };
 
+// The word crate where it starts a path to another module than these. In pub(crate) it starts none.
+const buildOtherModulePattern = (moduleNames) =>
+{
+  return new RegExp(
+    `\\bcrate\\b(?!\\s*::\\s*(?:${moduleNames.join('|')})\\s*::)(?!(?<=\\bpub\\s*\\(\\s*crate)\\s*\\))`,
+    'gu',
+  );
+};
+
+// The modules of sqlite_planner, each with the others it may name.
+const plannerModules = [
+  { name: 'access', namedModules: ['error', 'plan'] },
+  { name: 'choose', namedModules: ['access', 'depth', 'environment', 'error', 'expression', 'plan'] },
+  { name: 'depth', namedModules: ['error'] },
+  { name: 'environment', namedModules: ['error'] },
+  { name: 'error', namedModules: [] },
+  { name: 'expression', namedModules: ['error'] },
+  { name: 'plan', namedModules: [] },
+  { name: 'write', namedModules: ['depth', 'error', 'expression', 'plan'] },
+];
+
+// What a file of sqlite_planner outside of write may name of sqlite_vm: values, and nothing a program is made of.
+const plannerVmNames = [
+  ...['Affinity', 'BinaryOperator', 'BuildError', 'Comparison', 'DatabaseId', 'DatabaseUse', 'TransactionAction'],
+  ...['apply_affinity', 'cast'],
+];
+
+// The name of sqlite_vm where no such name alone, or list of them, follows: another name, a glob, a path into a module,
+// or another name for the package.
+const buildOtherVmNamePattern = () =>
+{
+  const name = `(?:${plannerVmNames.join('|')})\\b`;
+
+  return new RegExp(
+    `\\brattlebell__sqlite_vm\\b(?!\\s*::\\s*(?:${name}|\\{\\s*${name}(?:\\s*,\\s*${name})*\\s*,?\\s*\\}))`,
+    'gu',
+  );
+};
+
+// The module of sqlite_planner a file belongs to, null for the root of the package and for a file of another one.
+const findPlannerModuleName = (path) =>
+{
+  const moduleName = /^packages\/sqlite_planner\/src\/(?<name>\w+)(?:\.rt$|\/)/u.exec(path)?.groups.name ?? null;
+
+  return moduleName === 'lib' ? null : moduleName;
+};
+
+const plannerEdgeSearches = plannerModules.map((plannerModule) =>
+{
+  const moduleNames = [plannerModule.name, ...plannerModule.namedModules];
+
+  return {
+    rule: 'rule 7',
+    isSearchedIn: (path) => findPlannerModuleName(path) === plannerModule.name,
+    pattern: buildOtherModulePattern(moduleNames),
+    formatFault: () =>
+      `${plannerModule.name} of sqlite_planner names crate other than in a path to ${moduleNames.join(', ')}`,
+  };
+});
+
 // What no code of the files isSearchedIn takes may hold; formatFault takes the text the pattern found.
 const sourceSearches = [
   {
@@ -113,7 +173,7 @@ const sourceSearches = [
   {
     rule: 'rule 7',
     isSearchedIn: isCoreFile,
-    pattern: /\bcrate\b(?!\s*::\s*core\s*::)(?!(?<=\bpub\s*\(\s*crate)\s*\))/gu,
+    pattern: buildOtherModulePattern(['core']),
     formatFault: () => 'a core file names crate other than in a path that starts with crate::core::',
   },
   {
@@ -134,6 +194,32 @@ const sourceSearches = [
     isSearchedIn: (path) => path.startsWith('packages/sqlite_schema/src/') && path !== SCHEMA_READING_FILE_PATH,
     pattern: /\brattlebell__sqlite_btree\b/gu,
     formatFault: () => `a file of sqlite_schema beside ${SCHEMA_READING_FILE_PATH} names rattlebell__sqlite_btree`,
+  },
+  ...plannerEdgeSearches,
+  {
+    rule: 'rule 7',
+    isSearchedIn: (path) =>
+    {
+      const moduleName = findPlannerModuleName(path);
+
+      return moduleName !== null && plannerModules.every((plannerModule) => plannerModule.name !== moduleName);
+    },
+    // Once, at the start of the file.
+    pattern: /^/gu,
+    formatFault: () => 'plannerModules in scripts/rules/package-rules.mjs lacks the module of this file',
+  },
+  {
+    rule: 'rule 7',
+    isSearchedIn: (path) => findPlannerModuleName(path) !== null,
+    pattern: /\bsuper\b/gu,
+    formatFault: () => 'a file of sqlite_planner writes super: write the path from crate::',
+  },
+  {
+    rule: 'rule 7',
+    isSearchedIn: (path) => ![null, 'write'].includes(findPlannerModuleName(path)),
+    pattern: buildOtherVmNamePattern(),
+    formatFault: (crateName) =>
+      `a file outside of write names more of ${crateName} than ${plannerVmNames.join(', ')}, each alone or in one list`,
   },
 ];
 

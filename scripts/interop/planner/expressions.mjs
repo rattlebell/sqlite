@@ -1,0 +1,209 @@
+import { repeatByWeight } from '../random.mjs';
+import { buildEdgeValues, collations, decodeReal, decodeText, pickOperand, toSqlLiteral } from '../values.mjs';
+
+// Expressions made from a seed over a scope: { columns, keys, encoding, statement }, the names of the columns, those
+// that reach the key of the table, the encoding of the database, and { hasFault } of the statement so far. A key stands
+// behind a plus, which keeps it from being looked up: a statement that wants it looked up writes that itself. Each kind
+// of expression is a function in a list, which gets the random numbers, the scope, and write, which gives an operand.
+
+const comparisons = [
+  ...['=', '==', '<', '<=', '>', '>=', '<>', '!='],
+  ...['IS', 'IS NOT', 'IS DISTINCT FROM', 'IS NOT DISTINCT FROM'],
+];
+const operators = ['+', '-', '*', '/', '%', '||', '&', '|', '<<', '>>'];
+const castTypes = ['INTEGER', 'TEXT', 'REAL', 'NUMERIC', 'BLOB', 'VARCHAR(3)'];
+const patterns = ["'%'", "'a%'", "'_'", "'%1%'", "'A'", "'[a-c]*'", "'*'", "''", 'NULL', "'é'"];
+
+// A real as SQL that both programs take, with the digits that JavaScript needs to tell it from its neighbours.
+const writeReal = (word) =>
+{
+  const number = decodeReal(word);
+
+  if (!Number.isFinite(number))
+  {
+    return number < 0 ? '-1e999' : '1e999';
+  }
+
+  const digits = Object.is(number, -0) ? '-0' : `${number}`;
+
+  return /[.e]/u.test(digits) ? digits : `${digits}.0`;
+};
+
+const writeWord = (word, encoding) =>
+{
+  if (word.startsWith('r:'))
+  {
+    return writeReal(word);
+  }
+
+  const text = word.startsWith('t:') ? decodeText(word, encoding) : null;
+
+  // What can stand in quotes does. Everything else, such as damaged bytes, is cast from its bytes.
+  return text !== null && /^[\w .+-]*$/u.test(text) ? `'${text}'` : toSqlLiteral(word);
+};
+
+const plainLiterals = ['NULL', '0', '1', '2', '3', '-1', 'TRUE', 'FALSE', '0x1F', '1.0', '.5e1', "'a'", "'A '", "''"];
+
+export const writeLiteral = (random, { encoding }) =>
+{
+  const pick = random.pickFrom([
+    () => random.pickFrom(plainLiterals),
+    () => writeWord(random.pickFrom(buildEdgeValues(encoding)), encoding),
+    () => writeWord(pickOperand(random, encoding), encoding),
+  ]);
+
+  return pick();
+};
+
+// Without a table a literal takes the place of a column.
+const writeColumn = (random, scope) =>
+{
+  const { columns, keys } = scope;
+
+  if (columns.length === 0)
+  {
+    return writeLiteral(random, scope);
+  }
+
+  const name = random.pickFrom([...columns, ...columns, ...keys]);
+
+  return keys.includes(name) ? `+${name}` : name;
+};
+
+const writeList = (random, write) =>
+{
+  return Array.from({ length: random.pickBelow(4) }, write).join(', ');
+};
+
+// The calls that take any value for each argument, by how many they take. The README of sqlite_functions names why
+// concat and concat_ws differ over a blob in UTF-16, so they are not here.
+const functionNames = {
+  1: [
+    ...['abs', 'length', 'octet_length', 'lower', 'upper', 'typeof', 'hex', 'quote', 'trim', 'ltrim', 'rtrim', 'round'],
+    ...['unicode', 'char', 'sign', 'likely', 'unlikely', 'json', 'json_quote', 'json_valid', 'unistr_quote'],
+    ...['ceil', 'floor', 'unhex'],
+  ],
+  2: [
+    ...['coalesce', 'ifnull', 'nullif', 'instr', 'round', 'substr', 'trim', 'min', 'max', 'glob', 'like', 'iif'],
+    ...['json_extract', 'json_array', 'printf', 'pow', 'mod'],
+  ],
+  3: ['coalesce', 'substr', 'replace', 'min', 'max', 'iif', 'json_object', 'like'],
+};
+
+const writeCall = (random, scope, write) =>
+{
+  const count = random.pickFrom([1, 1, 2, 2, 3]);
+
+  return `${random.pickFrom(functionNames[count])}(${Array.from({ length: count }, write).join(', ')})`;
+};
+
+export const writeRow = (count, write) =>
+{
+  return `(${Array.from({ length: count }, write).join(', ')})`;
+};
+
+const writeRowComparison = (random, scope, write) =>
+{
+  const count = 2 + random.pickBelow(2);
+  const row = () => writeRow(count, write);
+
+  return random.pickFrom([
+    () => `${row()} ${random.pickFrom(comparisons)} ${row()}`,
+    () => `${row()} BETWEEN ${row()} AND ${row()}`,
+    () => `CASE ${row()} WHEN ${row()} THEN 1 END`,
+  ])();
+};
+
+const writeCase = (random, scope, write) =>
+{
+  const base = random.pickBelow(2) === 0 ? '' : ` ${write()}`;
+  const branches = Array.from({ length: 1 + random.pickBelow(2) }, () => ` WHEN ${write()} THEN ${write()}`);
+  const other = random.pickBelow(2) === 0 ? '' : ` ELSE ${write()}`;
+
+  return `CASE${base}${branches.join('')}${other} END`;
+};
+
+const writePattern = (random, scope, write) =>
+{
+  const pattern = random.pickBelow(4) === 0 ? write() : random.pickFrom(patterns);
+  const escape = random.pickFrom(['', '', " ESCAPE 'a'", ` ESCAPE ${write()}`]);
+
+  return random.pickFrom([
+    `${write()} ${random.pickFrom(['LIKE', 'NOT LIKE'])} ${pattern}${escape}`,
+    `${write()} ${random.pickFrom(['GLOB', 'NOT GLOB'])} ${pattern}`,
+  ]);
+};
+
+// What a statement fails for, wherever it stands. What SQLite only finds once it writes the instructions, such as a row
+// value out of place, is left out: sqlite3 takes it where its planner needs no value there, and the README of
+// sqlite_schema says so.
+const writeFault = (random, scope, write) =>
+{
+  return random.pickFrom([
+    'nosuch',
+    'nosuch.a',
+    `nosuch(${write()})`,
+    `abs(${write()}, 1)`,
+    `(${write()}, 1) = (1, 2, 3)`,
+    'abs(-9223372036854775807 - 1)',
+    `json_extract('[1', ${write()})`,
+    `likelihood(${write()}, 2.0)`,
+  ]);
+};
+
+// Whether a fault stands here. One statement gets one at most, since of two the package can find the other one first.
+export const takeFault = (random, scope, share) =>
+{
+  const isTaken = !scope.statement.hasFault && random.pickBelow(share) === 0;
+  scope.statement.hasFault ||= isTaken;
+
+  return isTaken;
+};
+
+// The kinds of expressions with how often each is taken.
+const kinds = [
+  [4, (random, scope) => writeLiteral(random, scope)],
+  [8, (random, scope) => writeColumn(random, scope)],
+  [2, (random, scope, write) => `${random.pickFrom(['- ', '+', '~', 'NOT '])}${write()}`],
+  [4, (random, scope, write) => `${write()} ${random.pickFrom(operators)} ${write()}`],
+  [5, (random, scope, write) => `${write()} ${random.pickFrom(comparisons)} ${write()}`],
+  [3, (random, scope, write) => `${write()} ${random.pickFrom(['AND', 'OR'])} ${write()}`],
+  [1, (random, scope, write) => `${write()} ${random.pickFrom(['ISNULL', 'NOTNULL', 'NOT NULL', 'IS NULL'])}`],
+  [1, (random, scope, write) => `${write()} IS ${random.pickFrom(['', 'NOT '])}${random.pickFrom(['TRUE', 'FALSE'])}`],
+  [2, (random, scope, write) => `${write()} ${random.pickFrom(['', 'NOT '])}BETWEEN ${write()} AND ${write()}`],
+  [2, (random, scope, write) => `${write()} ${random.pickFrom(['', 'NOT '])}IN (${writeList(random, write)})`],
+  [2, writeCase],
+  [2, (random, scope, write) => `CAST(${write()} AS ${random.pickFrom(castTypes)})`],
+  [2, (random, scope, write) => `${write()} COLLATE ${random.pickFrom(collations)}`],
+  [1, (random, scope, write) => `${write()} ${random.pickFrom(['->', '->>'])} ${write()}`],
+  [2, writePattern],
+  [5, writeCall],
+  [1, writeRowComparison],
+];
+
+const weightedKinds = repeatByWeight(kinds);
+const leafKinds = [writeLiteral, writeColumn, writeColumn];
+
+// One expression in FAULT_SHARE has a fault, wherever in a statement it stands.
+const FAULT_SHARE = 60;
+
+// An expression of depth operations inside of each other at most. An operand that is more than a name or a number
+// stands in parentheses, but for a few, so that the order in which the operators bind counts too.
+export const writeExpression = (random, scope, depth = 3) =>
+{
+  const writeOperand = () =>
+  {
+    const operand = writeExpression(random, scope, depth - 1 - random.pickBelow(2));
+
+    return /^[\w.]+$/u.test(operand) || random.pickBelow(8) === 0 ? operand : `(${operand})`;
+  };
+
+  if (depth <= 0)
+  {
+    return random.pickFrom(leafKinds)(random, scope);
+  }
+
+  const kind = takeFault(random, scope, FAULT_SHARE) ? writeFault : random.pickFrom(weightedKinds);
+
+  return kind(random, scope, writeOperand);
+};

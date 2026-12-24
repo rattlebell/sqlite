@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+//! The columns of rows, stored and generated. `sqlite3ExprCodeGetColumnOfTable` in `expr.c`.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_functions::SchemaPlace;
+use rattlebell__sqlite_schema::{
+    BoundColumn, BoundTable, Column, ColumnIndex, RowField, RowReference, SourceId, Table,
+};
+use rattlebell__sqlite_vm::{Affinity, Condition, Instruction, JoinCursor, Register, StrictColumn, TreeCursor};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::default::default_value;
+use crate::plan::statement::PlannedExpression;
+use crate::write::record::recorded_columns;
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::{Definition, TableRow};
+
+/// The levels that a generated column takes beside those of its expression, by the measure of
+/// `BoundExpression::levels`.
+const GENERATED_COLUMN_LEVELS: u32 = 1;
+
+impl RoutineWriter<'_> {
+    pub(crate) fn write_column(&mut self, column: BoundColumn, into: Register) -> Result<(), PlanError> {
+        let row = match column.row {
+            RowReference::Source(source) => self.scope.source(source)?,
+            RowReference::OwnRow => &self.scope.definition().ok_or(PlanErrorKind::Inconsistent)?.row,
+            RowReference::Old | RowReference::New | RowReference::Excluded => {
+                return Err(PlanErrorKind::Inconsistent.into());
+            }
+        };
+        let row = row.clone();
+        match (column.field, row.cursor) {
+            (RowField::Rowid, TreeCursor::Table(cursor)) => {
+                self.code.push(Instruction::Rowid { cursor, into });
+                Ok(())
+            }
+            (RowField::Rowid, TreeCursor::Index(_)) => Err(PlanErrorKind::Inconsistent.into()),
+            (RowField::Column(column), _) => self.write_column_of_table(&row, column, into),
+        }
+    }
+
+    fn write_column_of_table(&mut self, row: &TableRow, column: ColumnIndex, into: Register) -> Result<(), PlanError> {
+        let columns = &row.table.table.columns;
+        let definition = columns.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        if definition.is_stored() {
+            return self.write_stored(row, column, definition, into);
+        }
+        let levels = GENERATED_COLUMN_LEVELS;
+        self.within_levels(levels, |writer| writer.write_generated(row, column, definition, into))
+    }
+
+    #[inline(never)]
+    fn write_stored(
+        &mut self,
+        row: &TableRow,
+        column: ColumnIndex,
+        definition: &Column,
+        into: Register,
+    ) -> Result<(), PlanError> {
+        let place = place_in_record(&row.table.table, column)?;
+        let missing = self.missing_value(&row.table, column, definition);
+        self.code.push(Instruction::Column { cursor: row.cursor.into(), column: place, missing, into });
+        if definition.affinity == Affinity::Real {
+            self.code.push(Instruction::IntegerToReal { register: into });
+        }
+        Ok(())
+    }
+
+    /// What a record that ends before the column has there. `sqlite3ColumnDefault` in `update.c`.
+    fn missing_value(&self, table: &BoundTable, column: ColumnIndex, definition: &Column) -> Value {
+        let default = table.columns.get(column.position()).and_then(|bound| bound.value.as_ref());
+        let value = default.and_then(|default| default_value(default, definition.affinity, self.statement.encoding));
+        value.unwrap_or(Value::Null)
+    }
+
+    /// `sqlite3ExprCodeGeneratedColumn`, and `sqlite3TableAffinity` for one column.
+    fn write_generated(
+        &mut self,
+        row: &TableRow,
+        column: ColumnIndex,
+        definition: &Column,
+        into: Register,
+    ) -> Result<(), PlanError> {
+        // Within a definition whoever began that has asked.
+        if self.scope.definition().is_none() && !self.statement.definitions.has_value(&row.table, column) {
+            return Ok(());
+        }
+        let bound = row.table.columns.get(column.position()).and_then(|bound| bound.value.as_ref());
+        let value = bound.ok_or(PlanErrorKind::Inconsistent)?;
+        let own_row = Definition { row: row.clone(), place: SchemaPlace::GeneratedColumn };
+        self.write_unless_on_null_row(row.cursor.into(), into, |writer| {
+            writer.write_defined(value, own_row, |writer, value| writer.write_value(value, into))?;
+            writer.push_type_of(&row.table.table, definition, into);
+            Ok(())
+        })
+    }
+
+    /// Makes a computed value one of its column.
+    #[inline(never)]
+    fn push_type_of(&mut self, table: &Table, column: &Column, register: Register) {
+        if let Some(column_type) = column.strict_type {
+            let declared = column.declared_type.as_ref().map(|declared| declared.to_string()).unwrap_or_default();
+            let description = format!("{} column {}.{}", declared, table.name, column.name);
+            let columns = vec![StrictColumn { column_type, description }];
+            self.code.push(Instruction::CheckTypes { values: register.into(), columns });
+        } else if column.affinity != Affinity::Blob {
+            let affinities = vec![column.affinity];
+            self.code.push(Instruction::ApplyAffinity { registers: register.into(), affinities });
+        }
+    }
+
+    /// The value of a column of a query that was merged into this one, which an outer join can leave without a row.
+    pub(crate) fn write_if_matched(
+        &mut self,
+        source: SourceId,
+        value: &PlannedExpression,
+        into: Register,
+    ) -> Result<(), PlanError> {
+        let cursor = self.scope.source(source)?.cursor.into();
+        // A constant within it is one only where there is a row.
+        self.write_unless_on_null_row(cursor, into, |writer| {
+            writer.without_constants(|writer| writer.write_value(value, into))
+        })
+    }
+
+    /// Writes with `write` what gives a value for a row, and NULL for the row that an outer join makes up.
+    fn write_unless_on_null_row(
+        &mut self,
+        cursor: JoinCursor,
+        into: Register,
+        write: impl FnOnce(&mut Self) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        let done = self.code.label();
+        self.code.push(Instruction::Load { value: Value::Null, into: into.into() });
+        self.code.push(Instruction::JumpIf { condition: Condition::OnNullRow { cursor }, to: done });
+        write(self)?;
+        self.code.place(done);
+        Ok(())
+    }
+}
+
+/// Where the record of a row has a stored column.
+fn place_in_record(table: &Table, column: ColumnIndex) -> Result<usize, PlanError> {
+    let place = recorded_columns(table)?.iter().position(|recorded| *recorded == column);
+    Ok(place.ok_or(PlanErrorKind::Inconsistent)?)
+}
