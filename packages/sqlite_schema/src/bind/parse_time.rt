@@ -4,10 +4,14 @@
 //! on. `parse.y`, and `sqlite3ExprAnd` in `expr.c`.
 
 use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_functions::Stability;
 use rattlebell__sqlite_syntax::{BinaryOperator, Expression, ExpressionKind, InSet, Literal, UnaryOperator};
 
+use crate::bind::column::truth_of_name;
+use crate::bind::function::{takes_one_row, WrittenCall};
 use crate::bind::literal::number_value;
 use crate::binder::SIZE_LIMIT;
+use crate::environment::Functions;
 use crate::error::SchemaErrorKind;
 use crate::walk::{walk_expression, Node, Step, Visitor};
 
@@ -26,6 +30,31 @@ pub(crate) struct ParseTime<'t> {
     /// Whether ALTER TABLE reads the text for its names, for which SQLite computes no AND ahead: `IN_RENAME_OBJECT`.
     is_renaming: bool,
     visited: usize,
+    /// How many expressions the searches for constants went through.
+    searched: usize,
+}
+
+/// What a constant holds that decides what SQLite makes of it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ConstantParts {
+    /// Whether a COLLATE is in it. `EP_Collate` in `expr.c`.
+    pub(crate) has_collation: bool,
+    /// Whether an IS is in it, behind which SQLite takes `true` and `false` for such only once it resolves names.
+    pub(crate) has_is: bool,
+}
+
+/// Looks for what makes an expression no constant. `exprNodeIsConstant` in `expr.c`.
+struct ConstantSearch<'s, 't> {
+    parser: &'s mut ParseTime<'t>,
+    functions: &'s dyn Functions,
+    parts: ConstantParts,
+}
+
+/// Why a search for a constant ended.
+enum NoConstant {
+    /// Something else is in it.
+    Other,
+    Fault(SchemaErrorKind),
 }
 
 /// Looks for the call of a function, but behind no COLLATE and in no query, as `EP_HasFunc` of SQLite goes up a tree.
@@ -43,12 +72,17 @@ impl Conjunct {
 
 impl<'t> ParseTime<'t> {
     pub(crate) fn new(text: &'t [u8], is_renaming: bool) -> ParseTime<'t> {
-        ParseTime { text, is_renaming, visited: 0 }
+        ParseTime { text, is_renaming, visited: 0, searched: 0 }
     }
 
-    /// How many steps it took.
+    /// How many steps it took, without those of the searches for constants.
     pub(super) fn visited(&self) -> usize {
         self.visited
+    }
+
+    /// How many steps it took in all.
+    pub(super) fn steps(&self) -> usize {
+        self.visited.saturating_add(self.searched)
     }
 
     fn count(&mut self, steps: usize) -> Result<(), SchemaErrorKind> {
@@ -120,6 +154,103 @@ impl<'t> ParseTime<'t> {
         let holds = walk_expression(expression, &mut search).is_err();
         self.count(search.visited)?;
         Ok(holds)
+    }
+
+    /// What an expression holds that is a constant by then, or `None` for any other one. `sqlite3ExprIsConstant` in
+    /// `expr.c`.
+    pub(crate) fn constant_parts(
+        &mut self,
+        expression: &Expression,
+        functions: &dyn Functions,
+    ) -> Result<Option<ConstantParts>, SchemaErrorKind> {
+        let mut search = ConstantSearch { parser: self, functions, parts: ConstantParts::default() };
+        match walk_expression(expression, &mut search) {
+            Ok(()) => Ok(Some(search.parts)),
+            Err(NoConstant::Other) => Ok(None),
+            Err(NoConstant::Fault(fault)) => Err(fault),
+        }
+    }
+
+    /// Whether SQLite makes `x IN (value)` the comparison `x = +value`. `parse.y`.
+    pub(crate) fn is_compared(
+        &mut self,
+        operand: &Expression,
+        value: &Expression,
+        functions: &dyn Functions,
+    ) -> Result<bool, SchemaErrorKind> {
+        if matches!(operand.kind, ExpressionKind::Row(_)) {
+            return Ok(false);
+        }
+        Ok(self.constant_parts(value, functions)?.is_some_and(|parts| !parts.has_collation))
+    }
+}
+
+impl ConstantSearch<'_, '_> {
+    /// Goes through nested ANDs with what was found of them all at once.
+    fn walk_conjunct(&mut self, expression: &Expression, conjunct: &Conjunct) -> Result<(), NoConstant> {
+        if conjunct.is_false {
+            return Ok(());
+        }
+        match (&expression.kind, &conjunct.sides) {
+            (ExpressionKind::Binary { left, right, .. }, Some(sides)) => {
+                self.walk_conjunct(left, &sides.0)?;
+                self.walk_conjunct(right, &sides.1)
+            }
+            _ => walk_expression(expression, self),
+        }
+    }
+
+    /// Whether the function of a call gives the same value throughout a statement. `exprNodeIsConstantFunction`.
+    fn is_steady(&self, call: &WrittenCall<'_>) -> bool {
+        let found = call.find_function(self.functions);
+        found.is_ok_and(|function| {
+            takes_one_row(function) && function.properties().stability != Stability::Volatile
+        })
+    }
+}
+
+impl<'a> Visitor<'a> for ConstantSearch<'_, '_> {
+    type Stop = NoConstant;
+
+    fn visit(&mut self, node: Node<'a>) -> Result<Step, NoConstant> {
+        self.parser.searched += 1;
+        if self.parser.searched > SIZE_LIMIT as usize {
+            return Err(NoConstant::Fault(SchemaErrorKind::TooLarge));
+        }
+        let Node::Expression(expression) = node else {
+            return Err(NoConstant::Other);
+        };
+        if let ExpressionKind::Binary { operator: BinaryOperator::And, .. } = &expression.kind {
+            let conjunct = self.parser.conjunct_of(expression).map_err(NoConstant::Fault)?;
+            self.walk_conjunct(expression, &conjunct)?;
+            return Ok(Step::Past);
+        }
+        if self.parser.is_settled(expression).map_err(NoConstant::Fault)? {
+            return Ok(Step::Past);
+        }
+        if let Some(call) = WrittenCall::of_expression(expression) {
+            if call.is_filtered() || !self.is_steady(&call) {
+                return Err(NoConstant::Other);
+            }
+            // SQLite goes past the ORDER BY of the call.
+            call.arguments().iter().try_for_each(|argument| walk_expression(argument, self))?;
+            return Ok(Step::Past);
+        }
+        let is_constant = match &expression.kind {
+            ExpressionKind::Column(reference) => truth_of_name(reference).is_some(),
+            ExpressionKind::Raise(_) | ExpressionKind::Exists(_) | ExpressionKind::Subquery(_) => false,
+            ExpressionKind::In { operand, set, .. } => !is_query_set(operand, set),
+            ExpressionKind::Collate { .. } => {
+                self.parts.has_collation = true;
+                true
+            }
+            ExpressionKind::Binary { operator: BinaryOperator::Is | BinaryOperator::IsNot, .. } => {
+                self.parts.has_is = true;
+                true
+            }
+            _ => true,
+        };
+        if is_constant { Ok(Step::Into) } else { Err(NoConstant::Other) }
     }
 }
 

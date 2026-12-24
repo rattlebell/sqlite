@@ -161,6 +161,8 @@ const buildNested = (random, tables, writeSource) =>
     ['SELECT', '(', ...innerQuery, 'AS', 'i', 'WHERE', 'i', '.', innerColumn, '=', 'o', '.', outerColumn, ')', 'FROM',
       ...writeSource(outer), 'o'],
     ['SELECT', outerColumn, 'FROM', ...writeSource(outer), 'UNION', ...innerQuery, 'ORDER BY', '1'],
+    ['VALUES', '(', '1', ')', ',', '(', '(', ...innerQuery, ')', ')', 'UNION', 'SELECT', outerColumn, 'FROM',
+      ...writeSource(outer), 'ORDER BY', outerColumn],
     ['SELECT', innerColumn, 'FROM', '(', ...innerQuery, ')'],
     ['WITH', 'w', '(', 'k', ')', 'AS', '(', ...innerQuery, ')', 'SELECT', 'k', ',', outerColumn, 'FROM', 'w', ',',
       ...writeSource(outer)],
