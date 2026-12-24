@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+//! Conditions, which jump, and the values of AND, OR, and `IS NULL`.
+//!
+//! An AND or an OR that jumps computes its right side only where the left one decides nothing. As a value it computes
+//! both. SQLite cuts that short, and turns the sides of a jump around, only where one of them holds a query:
+//! `exprEvalRhsFirst` and `exprComputeOperands` in `expr.c`.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::BoundExpressionKind;
+use rattlebell__sqlite_vm::{BinaryOperator, Condition, Instruction, Label, Register, UnaryOperator};
+
+use crate::depth::Descent;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::statement::PlannedExpression;
+use crate::write::routine::RoutineWriter;
+
+/// Where a condition jumps, and by which value.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Jump {
+    /// Whether it jumps where the condition is true, or where it is false.
+    pub(crate) when: bool,
+    /// Whether it jumps where the condition is NULL.
+    pub(crate) if_null: bool,
+    pub(crate) to: Label,
+}
+
+impl Jump {
+    /// The jump wherever this one goes on.
+    fn otherwise(self, to: Label) -> Jump {
+        Jump { when: !self.when, if_null: !self.if_null, to }
+    }
+
+    /// The jump of what has the opposite truth.
+    pub(crate) fn inverted_if(self, is_inverted: bool) -> Jump {
+        Jump { when: self.when != is_inverted, ..self }
+    }
+}
+
+impl RoutineWriter<'_> {
+    /// `sqlite3ExprIfTrue` and `sqlite3ExprIfFalse`.
+    pub(crate) fn jump(&mut self, condition: &PlannedExpression, jump: Jump) -> Result<(), PlanError> {
+        match &condition.kind {
+            BoundExpressionKind::Unary { operator: UnaryOperator::BitNot, .. } => self.jump_by_value(condition, jump),
+            BoundExpressionKind::Unary { .. }
+            | BoundExpressionKind::Binary { operator: BinaryOperator::And | BinaryOperator::Or, .. }
+            | BoundExpressionKind::Comparison(_)
+            | BoundExpressionKind::NullTest { .. }
+            | BoundExpressionKind::Between(_)
+            | BoundExpressionKind::In(_) => {
+                self.within_levels(condition.levels(), |writer| writer.jump_by_parts(condition, jump))
+            }
+            _ => self.jump_by_value(condition, jump),
+        }
+    }
+
+    /// Jumps by a condition that needs no value of its own for it.
+    fn jump_by_parts(&mut self, condition: &PlannedExpression, jump: Jump) -> Result<(), PlanError> {
+        match &condition.kind {
+            BoundExpressionKind::Unary { operator, operand } => match operator {
+                UnaryOperator::Not => self.jump(operand, jump.inverted_if(true)),
+                UnaryOperator::IsTrue => self.jump_by_truth(operand, true, jump),
+                UnaryOperator::IsNotTrue => self.jump_by_truth(operand, true, jump.inverted_if(true)),
+                UnaryOperator::IsFalse => self.jump_by_truth(operand, false, jump),
+                UnaryOperator::IsNotFalse => self.jump_by_truth(operand, false, jump.inverted_if(true)),
+                UnaryOperator::BitNot => Err(PlanErrorKind::Inconsistent.into()),
+            },
+            BoundExpressionKind::Binary { .. } => self.jump_by_logic(condition, jump),
+            BoundExpressionKind::Comparison(comparison) => self.jump_by_comparison(comparison, jump),
+            BoundExpressionKind::NullTest { operand, is_negated } => {
+                self.jump_by_null_test(operand, jump.when != *is_negated, jump.to)
+            }
+            BoundExpressionKind::Between(between) => self.jump_by_between(between, jump),
+            BoundExpressionKind::In(membership) => self.jump_by_membership(membership, jump),
+            _ => Err(PlanErrorKind::Inconsistent.into()),
+        }
+    }
+
+    /// Jumps by whether an expression `IS truth`, which NULL is not.
+    fn jump_by_truth(&mut self, operand: &PlannedExpression, truth: bool, jump: Jump) -> Result<(), PlanError> {
+        // Where the test holds, the operand has the truth, and where it does not, NULL or the other one.
+        let of_operand = Jump { when: truth == jump.when, if_null: !jump.when, to: jump.to };
+        self.jump(operand, of_operand)
+    }
+
+    fn jump_by_logic(&mut self, condition: &PlannedExpression, jump: Jump) -> Result<(), PlanError> {
+        match &condition.computed_part().kind {
+            BoundExpressionKind::Binary {
+                operator: operator @ (BinaryOperator::And | BinaryOperator::Or),
+                left,
+                right,
+            } => self.jump_by_both(
+                *operator,
+                jump,
+                |writer, jump| writer.jump(left, jump),
+                |writer, jump| writer.jump(right, jump),
+            ),
+            _ => self.jump(condition.computed_part(), jump),
+        }
+    }
+
+    /// Jumps by an AND or an OR of two conditions, each of which gets the jump it has to take.
+    pub(crate) fn jump_by_both(
+        &mut self,
+        operator: BinaryOperator,
+        jump: Jump,
+        left: impl FnOnce(&mut Self, Jump) -> Result<(), PlanError>,
+        right: impl FnOnce(&mut Self, Jump) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        // One side alone makes an OR true, and one alone makes an AND false.
+        if jump.when == (operator == BinaryOperator::Or) {
+            left(self, jump)?;
+            return right(self, jump);
+        }
+        let past = self.code.label();
+        left(self, jump.otherwise(past))?;
+        right(self, jump)?;
+        self.code.place(past);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn jump_by_null_test(&mut self, operand: &PlannedExpression, when_null: bool, to: Label) -> Result<(), PlanError> {
+        let registers = self.value_of(operand)?.into();
+        let condition = if when_null { Condition::AnyNull { registers } } else { Condition::NoNull { registers } };
+        self.code.push(Instruction::JumpIf { condition, to });
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn jump_by_value(&mut self, condition: &PlannedExpression, jump: Jump) -> Result<(), PlanError> {
+        let register = self.value_of(condition)?;
+        self.jump_by_register(register, jump);
+        Ok(())
+    }
+
+    pub(crate) fn jump_by_register(&mut self, register: Register, jump: Jump) {
+        let Jump { when, if_null, to } = jump;
+        let condition =
+            if when { Condition::IsTrue { register, if_null } } else { Condition::IsFalse { register, if_null } };
+        self.code.push(Instruction::JumpIf { condition, to });
+    }
+
+    /// The value of an AND or an OR, whose sides are both computed unless a constant decides it.
+    pub(crate) fn write_logic(&mut self, expression: &PlannedExpression, into: Register) -> Result<(), PlanError> {
+        match &expression.computed_part().kind {
+            BoundExpressionKind::Binary {
+                operator: operator @ (BinaryOperator::And | BinaryOperator::Or),
+                left,
+                right,
+            } => self.write_binary(*operator, left, right, into),
+            _ => {
+                let register = self.value_of(expression.computed_part())?;
+                // With itself, a value gives its truth.
+                let operator = BinaryOperator::And;
+                self.code.push(Instruction::Binary { operator, left: register, right: register, into });
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn write_null_test(
+        &mut self,
+        operand: &PlannedExpression,
+        is_negated: bool,
+        into: Register,
+    ) -> Result<(), PlanError> {
+        let registers = self.value_of(operand)?.into();
+        let done = self.code.label();
+        self.code.push(Instruction::Load { value: Value::Integer(i64::from(!is_negated)), into: into.into() });
+        self.code.push(Instruction::JumpIf { condition: Condition::AnyNull { registers }, to: done });
+        self.code.push(Instruction::Load { value: Value::Integer(i64::from(is_negated)), into: into.into() });
+        self.code.place(done);
+        Ok(())
+    }
+}
