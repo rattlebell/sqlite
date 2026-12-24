@@ -104,9 +104,12 @@ What the caller hands in, an `Environment`:
 
 - `Functions` finds the function of a call. The `FunctionRegistry` of `sqlite_functions` is one.
 - `Collations` finds a collation, the three of SQLite among them. `BuiltInCollations` finds these three alone.
-- `Modules` declares virtual tables. `DeclaredTable::parse` reads the CREATE TABLE a module declares its columns with.
-  `NoModules` is for a connection without any. A table WITHOUT ROWID that takes writes needs a key of one column, else it
-  is `vtable constructor failed`.
+- `Modules` gives the virtual tables, each as a `ModuleTable`: the `TableDeclaration` of `sqlite_vm` and whether the
+  table takes writes, both as its connected `VirtualTable` has them. `ModuleRequest` names a table by the texts of the
+  schema, which need not be UTF-8, and the connection finds the table by them. `NoModules` is for a connection without
+  any. A bound statement holds the `DeclaredTable` made of it, with the declaration in it: `has_constraint_support` is no
+  matter of this package, and the planner reads it there. A declaration with more columns than `SchemaSettings::limits`
+  allows, or with a NUL in a text, is `vtable constructor failed`.
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
 - `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
 
@@ -143,6 +146,9 @@ loose `PartialEq` alone.
 - **Programs of rows can repeat.** A trigger that sets itself off is one entry of `PreparedStatement::row_programs`. The
   depth is counted when it runs, against `SchemaSettings::trigger_depth`. Only a chain of triggers that is too deep
   without any repeating is refused here.
+- **A virtual table can use every database.** Where a statement reads one whose declaration says `uses_every_database`,
+  `PreparedStatement::databases` has every database of the catalog, and has each as written where the statement writes
+  one, also those that can only be read, so that it fails once it runs, as in SQLite.
 - **Statistics.** This package reads none. ANALYZE writes them, so they have to be read again behind it.
 
 What a connection has to bring:
@@ -273,6 +279,12 @@ limit. Beside them:
 - **`PRAGMA table_list`** has its rows in the order of the catalog, where SQLite has that of its hash table.
 - **AUTOINCREMENT over a view named `sqlite_sequence`, and DROP TABLE beside a view named `sqlite_stat1`**, which only
   `writable_schema` can make, take the view for no table of statistics; SQLite tries to write it and fails.
+- **The key of a virtual table with a rowid.** A declaration cannot say that such a table has a PRIMARY KEY, as
+  `sqlite_dbpage` has with `pgno INTEGER PRIMARY KEY`, so `table_info` shows none.
+- **The index of a virtual table WITHOUT ROWID** has the name of the table in its own, as in `sqlite_butoindex_t_1`.
+  SQLite puts the name there that the module gives the table in its declaration.
+- **A limit on columns that is lowered later** counts for every virtual table. SQLite goes on with one that it connected
+  before.
 - **`match`, `regexp`, and the functions SQLite has for its own tests** are the affair of the registry.
 
 ## License

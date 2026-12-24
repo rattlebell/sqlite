@@ -1,84 +1,92 @@
 #![dialect(Rust)]
 
-use rattlebell__sqlite_syntax::{tokens, StatementKind, TableBody, Text, TextSource, TokenKind};
-use rattlebell__sqlite_vm::DatabaseId;
+//! The tables of modules, each in the form of every other table. Only the two ways here lead to one.
 
-use crate::define::table::{TableDraft, TablePurpose};
-use crate::define::DefinitionContext;
-use crate::definition::names::{joined_text, known_text};
-use crate::definition::schema::newest_format;
-use crate::definition::table::{Column, ColumnValue, RowKey, Table};
+use rattlebell__sqlite_syntax::{ConflictAction, Direction, Limit, Text};
+use rattlebell__sqlite_vm::ColumnDeclaration;
+
+use crate::define::column::DeclaredType;
+use crate::define::constraint_index::ConstraintIndexes;
+use crate::definition::affinity::affinity_of;
+use crate::definition::table::{Column, ColumnIndex, Table};
 use crate::definition::virtual_table::DeclaredTable;
-use crate::environment::Environment;
-use crate::error::definition::DefinitionFault;
+use crate::environment::{Environment, ModuleRequest, ModuleTable};
+use crate::error::name::NameFault;
 use crate::error::SchemaError;
 
-impl DeclaredTable {
-    /// The table that a module declares with a CREATE TABLE, whose name means nothing. `HIDDEN` in the type of a column
-    /// hides it. `sqlite3_declare_vtab` in `vtab.c`.
-    ///
-    /// SQLite takes only the columns and the PRIMARY KEY of it: a UNIQUE, a CHECK, or a foreign key there says nothing,
-    /// nor does a DEFAULT, and INTEGER PRIMARY KEY makes no column the rowid.
-    pub fn parse(declaration: &Text, environment: &Environment<'_>) -> Result<DeclaredTable, SchemaError> {
-        let bytes = declaration.as_bytes();
-        let is_word = |kind: &TokenKind| !matches!(kind, TokenKind::Space | TokenKind::Comment);
-        let mut kinds = tokens(bytes).map(|token| token.kind).filter(is_word);
-        if kinds.next() != Some(TokenKind::Create) || kinds.next() != Some(TokenKind::Table) {
-            return Err(DefinitionFault::NoTableDeclaration.into());
-        }
-        let parsed = environment.parse(bytes, TextSource::Caller)?;
-        let Some(StatementKind::CreateTable(create)) = parsed.statement.map(|statement| statement.kind) else {
-            return Err(DefinitionFault::NoTableDeclaration.into());
-        };
-        let TableBody::Definition { options, .. } = &create.body else {
-            return Err(DefinitionFault::NoTableDeclaration.into());
-        };
-        // The declaration stands in no database, and nothing in it can name one.
-        let database_name = known_text("main");
-        let context = DefinitionContext {
-            environment: *environment,
-            database: DatabaseId::MAIN,
-            database_name: &database_name,
-            sql: declaration,
-            source: TextSource::Caller,
-            is_renaming: false,
-            reads_checks: false,
-            format: newest_format(),
-            catalog: None,
-        };
-        let draft = TableDraft::read(&create, TablePurpose::Declaration, &context)?;
-        let (mut table, _) = draft.finish(options, None)?;
-        for column in &mut table.columns {
-            column.value = ColumnValue::Given { default: None };
-            take_hidden(column);
-        }
-        let integer_key = table.rowid_alias();
-        if let RowKey::Rowid { alias } = &mut table.key {
-            *alias = None;
-        }
-        Ok(DeclaredTable::new(table, integer_key))
+/// How the name of the index begins that the key of a virtual table has. SQLite gives it another one than to an index of a
+/// constraint, so that no index of the schema has it. `sqlite3CreateIndex` in `build.c`.
+const DECLARED_INDEX: &str = "sqlite_butoindex_";
+
+impl Environment<'_> {
+    /// What the module of a virtual table of the schema makes of it.
+    pub(crate) fn declare_table(&self, request: &ModuleRequest<'_>) -> Result<DeclaredTable, SchemaError> {
+        let answer = self.modules.declare(request);
+        let answer = answer.map_err(|message| SchemaError::from(NameFault::Module { message }))?;
+        let table = answer.ok_or_else(|| NameFault::NoSuchModule { module: request.module.clone() })?;
+        define_declared_table(table, request.table, self)
+    }
+
+    /// The table that stands under a name with no CREATE.
+    pub(crate) fn find_eponymous(&self, name: &Text) -> Result<Option<DeclaredTable>, SchemaError> {
+        self.modules.find_eponymous(name).map(|table| define_declared_table(table, name, self)).transpose()
     }
 }
 
-/// Cuts the word HIDDEN out of the type of a column, with one blank beside it, and hides the column where it stood. The
-/// affinity stays that of the whole type. `vtabCallConstructor` in `vtab.c`.
-fn take_hidden(column: &mut Column) {
-    const WORD: &[u8] = b"hidden";
-    let Some(declared_type) = &column.declared_type else {
-        return;
+/// The virtual table `name` as its module declares it. `sqlite3_declare_vtab` in `vtab.c`.
+///
+/// There a module writes a CREATE TABLE, and the constructor of a table fails where SQLite does not take it: with more
+/// columns than the connection allows, and with a NUL in a name or a type, which ends the text in its middle.
+fn define_declared_table(
+    module_table: ModuleTable,
+    name: &Text,
+    environment: &Environment<'_>,
+) -> Result<DeclaredTable, SchemaError> {
+    let ModuleTable { declaration, is_writable } = module_table;
+    let refusal = || SchemaError::from(NameFault::ModuleConstructor { table: name.clone() });
+    if declaration.columns().len() > environment.settings.limits.get(Limit::Columns) as usize {
+        return Err(refusal());
+    }
+    let columns: Option<Vec<Column>> = declaration.columns().iter().map(declared_column).collect();
+    let mut table = Table::of_columns(name.clone(), None, columns.ok_or_else(refusal)?);
+    for column in &table.columns {
+        environment.check_collation(&column.collation)?;
+    }
+    if let Some(key) = declaration.key() {
+        give_key(&mut table, key)?;
+    }
+    Ok(DeclaredTable::new(table, declaration, is_writable))
+}
+
+/// A column as a CREATE TABLE makes it, or `None` where a text of it holds a NUL.
+fn declared_column(declaration: &ColumnDeclaration) -> Option<Column> {
+    let declared_type = Text::new(declaration.declared_type.as_str())?;
+    let (text, affinity) = if declaration.is_hidden {
+        // For SQLite the word HIDDEN is a part of the type until its affinity is found, so that a hidden column without
+        // another type has one all the same, which is numeric. `vtabCallConstructor` in `vtab.c`.
+        let affinity = affinity_of(declared_type.as_bytes());
+        (Some(declared_type), affinity)
+    } else {
+        let declared_type = DeclaredType::read(Some(&declared_type));
+        (declared_type.text, declared_type.affinity)
     };
-    let bytes = declared_type.as_bytes();
-    let is_word_at = |start: usize| {
-        let end = start + WORD.len();
-        bytes.get(start..end).is_some_and(|word| word.eq_ignore_ascii_case(WORD))
-            && (start == 0 || bytes[start - 1] == b' ')
-            && bytes.get(end).is_none_or(|byte| *byte == b' ')
-    };
-    let Some(start) = (0..bytes.len()).find(|start| is_word_at(*start)) else {
-        return;
-    };
-    let behind = bytes.get(start + WORD.len() + 1..).unwrap_or_default();
-    let before = if behind.is_empty() { &bytes[..start.saturating_sub(1)] } else { &bytes[..start] };
-    column.declared_type = Some(joined_text(&[before, behind]));
-    column.is_hidden = true;
+    Some(Column {
+        collation: Text::new(declaration.collation.as_str())?,
+        is_hidden: declaration.is_hidden,
+        ..Column::plain(Text::new(declaration.name.as_str())?, text, affinity)
+    })
+}
+
+/// Makes a table one WITHOUT ROWID, whose PRIMARY KEY is over the columns at these places.
+fn give_key(table: &mut Table, key: &[usize]) -> Result<(), SchemaError> {
+    let mut indexes = ConstraintIndexes::new(DECLARED_INDEX, table.name.clone());
+    let mut terms = Vec::with_capacity(key.len());
+    for place in key {
+        let column = &mut table.columns[*place];
+        column.not_null = Some(ConflictAction::Abort);
+        terms.push(indexes.term(ColumnIndex::new(*place), &column.collation, Direction::Ascending)?);
+    }
+    indexes.add(true, None, terms)?;
+    (table.indexes, table.key) = indexes.without_rowid(&table.columns, None)?;
+    Ok(())
 }

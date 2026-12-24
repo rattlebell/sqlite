@@ -34,8 +34,9 @@ const explainPattern = /^explain(?:\s+query\s+plan)?\b\s*/iu;
 const alterPattern = /\balter\b/iu;
 const heardAccessPattern = /^authorizer: (?<access>.*?) -> OK\n/gmsu;
 const insertPattern = /\binsert\b/iu;
-const memberQueryPattern = /\bin\s*\(\s*select\b/iu;
-const furtherRowPattern = /\bvalues\b.*\)\s*,\s*\(/isu;
+const blankPattern = String.raw`(?:\s|--[^\n]*|/\*[^]*?\*/)*`;
+const memberQueryPattern = new RegExp(String.raw`\bin${blankPattern}\(${blankPattern}select\b`, 'iu');
+const furtherRowPattern = new RegExp(String.raw`\bvalues\b.*\)${blankPattern},${blankPattern}\(`, 'isu');
 const unseenFaultPattern = new RegExp(
   `^(?:${[
     'row value misused',
