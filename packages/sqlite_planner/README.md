@@ -12,9 +12,9 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 
 This version plans a query over one table by its rowid or by a scan, and what needs no table. It plans INSERT, UPDATE,
 and DELETE over a stored table, with every index, constraint, and conflict clause, with its triggers, and with foreign
-keys and their actions where the connection enforces them. Everything else is an `Err` of the kind `Unsupported`, which
-names what is missing: of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a virtual table as its
-target.
+keys and their actions where the connection enforces them. It plans every CREATE, DROP, and ALTER TABLE, and REINDEX.
+Everything else is an `Err` of the kind `Unsupported`, which names what is missing: of a change, ON CONFLICT, RETURNING,
+UPDATE with FROM, and a view or a virtual table as its target, and whole statements, ANALYZE, VACUUM, and EXPLAIN.
 
 ## Example
 
@@ -60,7 +60,23 @@ A program changes databases. What changes the connection is a `ConnectionTask`:
 - `Pragma { database, name, value }`: read or set what the PRAGMA names. `read_schema_pragma` of `sqlite_schema` answers
   those that only read the schema.
 
-BEGIN, COMMIT, and the statements of a savepoint are programs.
+BEGIN, COMMIT, and the statements of a savepoint are programs, and so are those that change the schema.
+
+A program rests on the schemas it was planned with, and the `Catalog` is a copy of what the databases hold. So read the
+schema of every database anew, and put it into the catalog with `replace`:
+
+- behind each program of a CREATE, a DROP, or an ALTER TABLE that came to its end. It writes the next cookie, but one
+  statement can change the temporary schema too, as ALTER TABLE does for a view there;
+- behind a ROLLBACK or a ROLLBACK TO, and behind a failure that ended the transaction, if such a program ran in that
+  transaction. The cookie does not show it: the next change writes the number that the lost one had;
+- where a program answers `SchemaChanged` before it did anything, since another connection changed the schema. Then
+  prepare and plan the statement again, as `sqlite3_step` does.
+
+What was planned before that is void, so plan it again too. REINDEX changes no schema.
+
+The handle of a virtual table has to be connected before a program over the table is compiled, DROP TABLE and ALTER
+TABLE among them, else it is `Build`. Only CREATE VIRTUAL TABLE takes a new one and connects it. DROP TABLE and RENAME
+TO end the handle, and so does a rollback behind the CREATE, so the table then needs another one under its name.
 
 A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
 ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
@@ -90,11 +106,11 @@ bound. Under REPLACE every unique index writes how a row leaves the table: its e
 search for each parent, the scan for the children of each key, and the call of each trigger. So the program grows with
 the square of the number of indexes, and with the product of it and the number of keys and triggers. The changes of a
 statement and of all the triggers and actions that it sets off have 5,000,000 such parts at most, else
-`TooManyChangeParts`, which comes before any of them is written. A part is a column of a row, a term of an entry, or an
-old column that a trigger reads, and a search or a scan has some for each column of the key and of the table it reads.
-SQLite ends at 250,000,000 instructions. What a statement repeats of the texts and BLOBs of the schema, such as a long
-DEFAULT for each index, each step of a trigger, and each foreign key that sets it, or a long name in each message, has
-250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`.
+`TooManyChangeParts`, which comes before any of them is written. The indexes that a statement fills count too. A part is
+a column of a row, a term of an entry, or an old column that a trigger reads, and a search or a scan has some for each
+column of the key and of the table it reads. SQLite ends at 250,000,000 instructions. What a statement repeats of the
+texts and BLOBs of the schema, such as a long DEFAULT for each index, each step of a trigger, and each foreign key that
+sets it, or a long name in each message, has 250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`.
 
 ## What differs from SQLite
 
@@ -120,6 +136,10 @@ DEFAULT for each index, each step of a trigger, and each foreign key that sets i
   or one comparison of. So `d LIKE 'y%' OR (json(d) AND c IS NULL)` can fail here alone. To look a value of such a side
   up among the expressions of the indexes, a statement compares 1,000,000 expressions at most, and past that it finds
   none.
+- **ALTER TABLE** finds what is wrong with a new text of the schema, such as an index over the column that goes, before
+  it runs, as `sqlite_schema` says. SQLite finds it while it runs. Where ADD COLUMN computes a CHECK or a generated
+  column for the rows that are there, and that fails, the statement ends with the message of the failure, such as
+  `integer overflow`. SQLite loses it and says `SQL logic error`.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
   is the same.
 - **The opcodes** are those of `sqlite_vm`, and so is their number and their order. Within one expression, how often a
