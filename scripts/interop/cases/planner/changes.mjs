@@ -739,8 +739,8 @@ const readTable = ({ columns = '*', shown = {} }, table) =>
   return `SELECT ${shown[table] ?? columns} FROM ${table} NOT INDEXED`;
 };
 
-// The rows behind each change. A query shows its rows itself.
-const showTables = (topic) =>
+// The statements of a topic, with the rows behind each change. A query shows its rows itself.
+export const showTables = (topic) =>
 {
   const reads = (topic.tables ?? ['t']).map((table) => readTable(topic, table));
 
