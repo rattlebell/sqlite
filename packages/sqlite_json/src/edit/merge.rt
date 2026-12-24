@@ -1,0 +1,140 @@
+#![dialect(Rust)]
+
+//! The merge patch of RFC 7396 over JSONB.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
+
+use rattlebell__sqlite_vm::CallError;
+
+use crate::element::{append_header, malformed, stretched_to, Element, ElementType, MAX_DEPTH};
+use crate::escape::Label;
+
+/// `null` as JSONB, for which a patch stands that has no target.
+const NULL: &[u8] = &[0];
+
+/// The element `target` as `patch` changes it, both of them whole and in containers `depth` deep. `jsonMergePatch` in
+/// `json.c`, which changes the target in place and looks for each label from the start of the object. Here the members
+/// of an object stand in a list with an index over their labels, so that two long objects take no quadratic time.
+pub(crate) fn merge_patch(target: &[u8], patch: &[u8], depth: usize) -> Result<Vec<u8>, CallError> {
+    let changes = Element::read(patch, 0).ok_or_else(malformed)?;
+    if changes.element_type != Some(ElementType::Object) {
+        return Ok(stretched_to(target.len(), patch).into_owned());
+    }
+    let old = Element::read(target, 0).ok_or_else(malformed)?;
+    let is_object = old.element_type == Some(ElementType::Object);
+    let mut members = Members::new(if is_object { old.payload(target) } else { &[] });
+    let mut place = changes.payload_start;
+    while place < changes.end {
+        let (label, value) = Element::read_member(patch, place).ok_or_else(malformed)?;
+        place = value.end;
+        let name = Label::of(label, patch);
+        let value_type = value.element_type;
+        let value = &patch[value.start..value.end];
+        let found = members.find(name)?;
+        if value_type == Some(ElementType::Null) {
+            if let Some(found) = found {
+                members.remove(found, name);
+            }
+            continue;
+        }
+        if found.is_none() && value_type != Some(ElementType::Object) {
+            members.push(&patch[label.start..label.end], name, Cow::Borrowed(value));
+            continue;
+        }
+        if depth >= MAX_DEPTH {
+            return Err(CallError::failed("JSON nested too deep"));
+        }
+        let old_value = found.map_or(NULL, |found| &*members.list[found].value);
+        let merged = Cow::Owned(merge_patch(old_value, value, depth + 1)?);
+        match found {
+            Some(found) => members.list[found].value = merged,
+            None => members.push(&patch[label.start..label.end], name, merged),
+        }
+    }
+    let payload = members.into_payload();
+    let mut merged = Vec::with_capacity(payload.len() + old.payload_start);
+    if payload.len() == old.payload_range().len() {
+        // The header stays as it is where the size does, which matters for one that is longer than it needs to be.
+        merged.extend_from_slice(&target[..old.payload_start]);
+        merged[0] = merged[0] & 0xf0 | ElementType::Object.code();
+    } else {
+        append_header(ElementType::Object, payload.len(), &mut merged);
+    }
+    merged.extend_from_slice(&payload);
+    Ok(merged)
+}
+
+/// The members of an object that a patch changes, read as far as it looked for one.
+struct Members<'a> {
+    /// The payload of the object.
+    payload: &'a [u8],
+    /// Where the first member begins that is not read yet. No member comes behind the last one before all are read.
+    unread: usize,
+    /// The members read and added, in their order.
+    list: Vec<Member<'a>>,
+    /// Where the members stand in the list that have a label with these characters, in their order.
+    places: BTreeMap<Vec<u32>, VecDeque<usize>>,
+}
+
+struct Member<'a> {
+    /// The label as an element, and what it stands for.
+    label: &'a [u8],
+    name: Label<'a>,
+    /// The value as an element.
+    value: Cow<'a, [u8]>,
+    is_removed: bool,
+}
+
+impl<'a> Members<'a> {
+    fn new(payload: &'a [u8]) -> Members<'a> {
+        Members { payload, unread: 0, list: Vec::new(), places: BTreeMap::new() }
+    }
+
+    /// The place in the list of the first member with the label `name`. A damaged member is a fault where the search
+    /// comes to it, and one behind the member found is not seen.
+    fn find(&mut self, name: Label<'_>) -> Result<Option<usize>, CallError> {
+        if let Some(places) = self.places.get(&name.characters()) {
+            if let Some(place) = places.iter().find(|place| name.is_same(self.list[**place].name)) {
+                return Ok(Some(*place));
+            }
+        }
+        while self.unread < self.payload.len() {
+            let (label, value) = Element::read_member(self.payload, self.unread).ok_or_else(malformed)?;
+            self.unread = value.end;
+            let read_name = Label::of(label, self.payload);
+            let value = Cow::Borrowed(&self.payload[value.start..value.end]);
+            self.push(&self.payload[label.start..label.end], read_name, value);
+            if name.is_same(read_name) {
+                return Ok(Some(self.list.len() - 1));
+            }
+        }
+        Ok(None)
+    }
+
+    fn push(&mut self, label: &'a [u8], name: Label<'a>, value: Cow<'a, [u8]>) {
+        self.places.entry(name.characters()).or_default().push_back(self.list.len());
+        self.list.push(Member { label, name, value, is_removed: false });
+    }
+
+    /// Takes out the member at `place`, which `find` gave for `name`.
+    fn remove(&mut self, place: usize, name: Label<'_>) {
+        self.list[place].is_removed = true;
+        if let Some(places) = self.places.get_mut(&name.characters()) {
+            if let Some(index) = places.iter().position(|other| *other == place) {
+                places.remove(index);
+            }
+        }
+    }
+
+    /// The members as the payload of an object, those that nobody looked at as they were.
+    fn into_payload(self) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(self.payload.len());
+        for member in self.list.iter().filter(|member| !member.is_removed) {
+            payload.extend_from_slice(member.label);
+            payload.extend_from_slice(&member.value);
+        }
+        payload.extend_from_slice(&self.payload[self.unread..]);
+        payload
+    }
+}

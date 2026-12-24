@@ -1,5 +1,7 @@
 // A value is a word, as tests/src/interop/words.rt has it: null, i:<decimal>, r:<8 bytes in hex>,
-// t:<the bytes as stored in hex>, or b:<hex>. The order of a key names each column, as in binary:asc,nocase:desc.
+// t:<the bytes as stored in hex>, or b:<hex>. An argument of a function can be j:<the bytes as stored in hex> too, a
+// text with the subtype of JSON. That text has to be one json() gives, since json() of it is its SQL. The order of a
+// key names each column, as in binary:asc,nocase:desc.
 
 export const encodeText = (text, encoding) =>
 {
@@ -23,6 +25,11 @@ export const encodeReal = (number) =>
   return `r:${bytes.toString('hex')}`;
 };
 
+export const encodeBlob = (bytes) =>
+{
+  return `b:${bytes.toString('hex')}`;
+};
+
 const decodeReal = (word) =>
 {
   return Buffer.from(word.slice('r:'.length), 'hex').readDoubleBE();
@@ -40,7 +47,7 @@ export const countBytes = (word) =>
   return toHex(word).length / 2;
 };
 
-// The text or the blob, as type says with t or b, that has the bytes of another one.
+// The text, the blob, or the text of JSON, as type says with t, b, or j, that has the bytes of another one.
 export const takeBytesAs = (type, word) =>
 {
   return `${type}:${toHex(word)}`;
@@ -66,6 +73,7 @@ export const toSqlLiteral = (word) =>
     r: () => `ieee754_from_blob(x'${content}')`,
     t: () => `CAST(x'${content}' AS TEXT)`,
     b: () => `x'${content}'`,
+    j: () => `json(CAST(x'${content}' AS TEXT))`,
   };
 
   return literals[type]();
