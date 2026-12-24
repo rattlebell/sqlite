@@ -226,6 +226,10 @@ is no other way to the trees, and no second machine on them.
   would go on with the old one. So `Instruction::DropTree` in a nested program is `VmError::Locked` unless every
   statement around it is running a `VirtualDestroy`. Any other statement that runs is in its way too, also one the
   module left on a row.
+- **No change of a table under a statement around it.** That goes on with the columns and the indexes it was built for.
+  So `Instruction::RequireNoWriter`, with which a `CREATE INDEX` begins, is `VmError::Locked` in a nested program where
+  a statement around it writes the table, and `Instruction::RequireNoOther`, which a column that is dropped needs, is
+  that always.
 - **Hold no lock across a call of the port.** A table is shared, and a program it runs can come back to it.
 - **Savepoints.** A table that is written in the transaction hears of each, but for those of the programs that a call of
   it runs, which are over before the call. In the middle of a call it can hear of one: that of a statement around the

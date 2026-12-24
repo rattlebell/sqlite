@@ -16,6 +16,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `value` where an implementation writes none.
   - `FunctionContext::new` takes the `StatementMemory` in place of the time of the step.
   - `Instruction::SetNullRow` and `Condition::OnNullRow` take a `JoinCursor`, which every cursor of a tree turns into.
+  - `OtherStatements` is gone. `Instruction::RequireNoOther` has no operand and counts every other statement, and
+    `Instruction::RequireNoWriter` counts those that change the tree it names.
   - `VmError`, `Instruction`, and `BuildFault` are `#[non_exhaustive]`.
 
 ## 0.1.0
