@@ -47,7 +47,7 @@ export const encodeBlob = (bytes) =>
   return `b:${bytes.toString('hex')}`;
 };
 
-const decodeReal = (word) =>
+export const decodeReal = (word) =>
 {
   return Buffer.from(word.slice('r:'.length), 'hex').readDoubleBE();
 };

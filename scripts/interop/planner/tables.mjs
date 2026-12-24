@@ -30,7 +30,8 @@ const generatedExpressions = [
   (column) => column,
 ];
 
-const collate = (random) =>
+// A COLLATE for one of four, and an empty text for the others.
+export const collate = (random) =>
 {
   return random.pickBelow(4) === 0 ? ` COLLATE ${random.pickFrom(collations)}` : '';
 };

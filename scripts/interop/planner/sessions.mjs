@@ -8,6 +8,7 @@ import {
   buildRunQuestion, decodeHex, decodeStatement, formatErrorPlace, hexToStatement, joinLinesBehindSemicolon,
   normalizeShownText, statementToHex,
 } from '../syntax/questions.mjs';
+import { createTopicCases } from '../topics.mjs';
 import { formatPlan } from './plan-lines.mjs';
 import { normalizeRow, parseQuotedRows } from './quoted-rows.mjs';
 
@@ -167,8 +168,8 @@ const findCounterDifference = async ({ sqlite, planner }) =>
     : [`changes(), total_changes(), last_insert_rowid(): sqlite3 ${counters}, the package ${packageCounters}`];
 };
 
-// Runs one statement on both sides: { isTaken, rowCount, difference }, where difference is a text with the first thing
-// that is not the same, or null. The plan is asked for before the statement changes anything, unless isPlanLeftOut.
+// Runs one statement on both sides: { isTaken, difference }, where difference is a text with the first thing that is
+// not the same, or null. The plan is asked for before the statement changes anything, unless isPlanLeftOut.
 export const compareStatement = async (session, statement, { isPlanLeftOut = false } = {}) =>
 {
   const joined = joinLinesBehindSemicolon(statement);
@@ -184,7 +185,6 @@ export const compareStatement = async (session, statement, { isPlanLeftOut = fal
 
   return {
     isTaken: sqliteAnswer.failure === null,
-    rowCount: sqliteAnswer.rows.length,
     difference: difference === undefined ? null : `${decodeStatement(joined)}\n${difference}`,
   };
 };
@@ -198,8 +198,8 @@ export const checkPackageDatabase = async ({ sqlite }) =>
 };
 
 // Holds the package to sqlite3 for statements that run one behind the other over one database. A statement is a string,
-// or { sql, otherPlan } where its plan differs until a later pull request, with the reason why. options holds the
-// encoding of the database, and setup, the statements by which sqlite3 fills it.
+// or { sql, otherPlan } where the package does not choose the plan of sqlite3 yet, with what it lacks. options holds
+// the encoding of the database, and setup, the statements by which sqlite3 fills it.
 export const compareStatements = async (bench, statements, options = {}) =>
 {
   const session = await openPlannerSession(bench);
@@ -215,4 +215,17 @@ export const compareStatements = async (bench, statements, options = {}) =>
 
   expectNoDifferences(differences);
   await checkPackageDatabase(session);
+};
+
+// Cases for topics, each { name, statements, buildSetup }, where buildSetup gives the setup for an encoding. Nothing is
+// random in them, so firstSeed only tells the steps of one from those of another.
+export const createPlannerCases = (firstSeed, topics) =>
+{
+  return createTopicCases({
+    subject: 'planner',
+    firstSeed: firstSeed,
+    topics: topics,
+    check: (bench, { statements, buildSetup }, { encoding }) =>
+      compareStatements(bench, statements, { encoding: encoding, setup: buildSetup(encoding) }),
+  });
 };

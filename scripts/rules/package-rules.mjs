@@ -101,15 +101,33 @@ const buildOtherModulePattern = (moduleNames) =>
 
 // The modules of sqlite_planner, each with the others it may name.
 const plannerModules = [
-  { name: 'access', namedModules: ['depth', 'error', 'expression', 'plan'] },
+  { name: 'access', namedModules: ['error', 'expression', 'plan'] },
   { name: 'choose', namedModules: ['access', 'depth', 'environment', 'error', 'expression', 'plan'] },
   { name: 'depth', namedModules: ['error'] },
   { name: 'environment', namedModules: ['error'] },
   { name: 'error', namedModules: [] },
   { name: 'expression', namedModules: ['error'] },
-  { name: 'plan', namedModules: ['error', 'expression'] },
+  { name: 'plan', namedModules: [] },
   { name: 'write', namedModules: ['depth', 'error', 'expression', 'plan'] },
 ];
+
+// What a file of sqlite_planner outside of write may name of sqlite_vm: values, and nothing a program is made of.
+const plannerVmNames = [
+  ...['Affinity', 'BinaryOperator', 'BuildError', 'Comparison', 'DatabaseId', 'DatabaseUse', 'TransactionAction'],
+  ...['apply_affinity', 'cast'],
+];
+
+// The name of sqlite_vm where no such name alone, or list of them, follows: another name, a glob, a path into a module,
+// or another name for the package.
+const buildOtherVmNamePattern = () =>
+{
+  const name = `(?:${plannerVmNames.join('|')})\\b`;
+
+  return new RegExp(
+    `\\brattlebell__sqlite_vm\\b(?!\\s*::\\s*(?:${name}|\\{\\s*${name}(?:\\s*,\\s*${name})*\\s*,?\\s*\\}))`,
+    'gu',
+  );
+};
 
 // The module of sqlite_planner a file belongs to, null for the root of the package and for a file of another one.
 const findPlannerModuleName = (path) =>
@@ -199,8 +217,9 @@ const sourceSearches = [
   {
     rule: 'rule 7',
     isSearchedIn: (path) => ![null, 'write'].includes(findPlannerModuleName(path)),
-    pattern: /\b(?:Instruction|Label|Register|RegisterRange|\w+Builder|\w*Cursor)\b/gu,
-    formatFault: (typeName) => `${typeName} of sqlite_vm stands outside of write, the module that writes programs`,
+    pattern: buildOtherVmNamePattern(),
+    formatFault: (crateName) =>
+      `a file outside of write names more of ${crateName} than ${plannerVmNames.join(', ')}, each alone or in one list`,
   },
 ];
 
