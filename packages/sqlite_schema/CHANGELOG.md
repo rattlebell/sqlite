@@ -33,6 +33,14 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `ComputedColumns` finds the faults of generated columns and the order they are computed in, and
     `BoundTable::fits_rows_of` whether the rows of one table can go into another one as they are.
 
+### Fixes
+
+- fold tests for NULL and check rows of VALUES as SQLite does (#23)
+  - In a WHERE, `x IS NULL` of a column that is never NULL is the `Plus` of a 0, and reads no row of a query around it.
+  - `VALUES (1), ((1, 1) = (1, 2, 3) OR 2)` is taken, since nothing needs the comparison that is wrong.
+  - `MAXIMUM_SIZE` is the limit that `TooLarge` names.
+  - `BoundExpression::without_marks` gives an expression without COLLATE and without `likely` and its kin.
+
 ## 0.1.0
 
 ### Features
