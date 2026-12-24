@@ -22,7 +22,7 @@ use crate::bind::column::{truth_of_name, NameMeaning};
 use crate::bind::comparison::{last_result, row_fault, value_count};
 use crate::bind::function::{takes_one_row, WrittenCall};
 use crate::bind::literal::number_value;
-use crate::binder::{Binder, Place, Scope};
+use crate::binder::{Binder, LateFault, Place, Scope};
 use crate::bound::expression::{
     BoundBetween, BoundBranch, BoundCase, BoundComparison, BoundExpression, BoundExpressionKind, BoundIn, BoundInSet,
     BoundRaise, BoundSubquery, ExpressionCollation,
@@ -393,15 +393,15 @@ impl<'a> Binder<'a> {
         &mut self,
         operator: BinaryOperator,
         (left, right): (&BoundExpression, &BoundExpression),
-        faults: [Option<Box<SchemaError>>; 2],
+        faults: [Option<LateFault>; 2],
     ) -> Result<(), Box<SchemaError>> {
         let [earlier_fault, mut left_fault] = faults;
         let mut right_fault = self.take_late_fault();
         if left_fault.is_some() || right_fault.is_some() {
             let mut visited = 0;
             match decisive_side(operator, left, right, &mut visited).0 {
-                Some(Side::Left) => right_fault = None,
-                Some(Side::Right) => left_fault = None,
+                Some(Side::Left) => right_fault = self.fault_of_unread(right_fault),
+                Some(Side::Right) => left_fault = self.fault_of_unread(left_fault),
                 None => {}
             }
             self.charge(visited)?;
@@ -414,7 +414,9 @@ impl<'a> Binder<'a> {
     fn is_written_false(&mut self, expression: &'a Expression) -> Result<bool, Box<SchemaError>> {
         match &expression.kind {
             ExpressionKind::Literal(Literal::Number(number)) => {
-                Ok(matches!(number_value(number, false), Ok(Value::Integer(0))))
+                // SQLite reads a number with separators only later.
+                let text = self.text.bytes.get(expression.span.start..expression.span.end).unwrap_or_default();
+                Ok(!text.contains(&b'_') && matches!(number_value(number, false), Ok(Value::Integer(0))))
             }
             ExpressionKind::NullTest { operand, is_negated: false } => self.is_written_value(operand),
             ExpressionKind::In { operand, set: InSet::List(values), is_negated: false } if values.is_empty() => {
@@ -565,9 +567,51 @@ impl<'a> Binder<'a> {
     }
 
     /// An error about an expression, at the place SQLite gives for it.
-    fn fault_in(&self, fault: NameFault, expression: &'a Expression) -> Box<SchemaError> {
-        let offset = first_offset(expression, self.text.bytes).filter(|_| !self.is_from_schema());
+    fn fault_in(&mut self, fault: NameFault, expression: &'a Expression) -> Box<SchemaError> {
+        let offset = if self.is_from_schema() { None } else { self.first_offset(expression) };
         Box::new(SchemaError { kind: fault.into(), offset })
+    }
+
+    /// The place SQLite gives for an error about an expression: that of the first of its left operands that has one.
+    /// `sqlite3RecordErrorOffsetOfExpr` in `printf.c`.
+    fn first_offset(&mut self, expression: &'a Expression) -> Option<usize> {
+        let text = self.text.bytes;
+        let mut inner = expression;
+        loop {
+            inner = match &inner.kind {
+                ExpressionKind::Literal(_) | ExpressionKind::Column(_) | ExpressionKind::Parameter(_) => {
+                    return Some(inner.span.start);
+                }
+                ExpressionKind::Function(call) => return WrittenCall::of_function(call).written_name(text).1,
+                ExpressionKind::Like(like) => return WrittenCall::of_like(like).written_name(text).1,
+                ExpressionKind::Binary {
+                    operator: WrittenOperator::Extract | WrittenOperator::ExtractValue, left, right,
+                } => return WrittenCall::of_extract("->", left, right).written_name(text).1,
+                // The constant that SQLite makes of these while it parses has no place.
+                ExpressionKind::Binary { operator: WrittenOperator::And, .. }
+                    if self.conjunct_of(inner).map_or(true, |conjunct| conjunct.is_false) =>
+                {
+                    return None;
+                }
+                ExpressionKind::NullTest { operand, .. } if self.is_written_value(operand).unwrap_or(true) => {
+                    return None;
+                }
+                ExpressionKind::In { set: InSet::List(values), .. } if values.is_empty() => return None,
+                ExpressionKind::Unary { operand, .. }
+                | ExpressionKind::NullTest { operand, .. }
+                | ExpressionKind::Between { operand, .. }
+                | ExpressionKind::In { operand, .. }
+                | ExpressionKind::Cast { operand, .. }
+                | ExpressionKind::Collate { operand, .. }
+                | ExpressionKind::Case { operand: Some(operand), .. } => operand,
+                ExpressionKind::Binary { left, .. } => left,
+                ExpressionKind::Case { operand: None, .. }
+                | ExpressionKind::Exists(_)
+                | ExpressionKind::Subquery(_)
+                | ExpressionKind::Row(_)
+                | ExpressionKind::Raise(_) => return None,
+            };
+        }
     }
 
     fn bind_between(&mut self, written: [&'a Expression; 3], is_negated: bool) -> Bound {
@@ -604,7 +648,7 @@ impl<'a> Binder<'a> {
     fn bind_in(&mut self, operand: &'a Expression, set: &'a InSet, is_negated: bool) -> Bound {
         let values = match set {
             InSet::List(values) if values.is_empty() => return self.bind_in_nothing(operand, is_negated),
-            InSet::List(values) if !matches!(operand.kind, ExpressionKind::Row(_)) => values,
+            InSet::List(values) if !is_query_set(operand, set) => values,
             InSet::List(_) | InSet::Select(_) | InSet::Table { .. } => {
                 return self.bind_in_query(operand, set, is_negated);
             }
@@ -661,7 +705,9 @@ impl<'a> Binder<'a> {
         let earlier_fault = self.take_late_fault();
         let bound = self.bind(operand)?;
         // The constant decides, so nobody needs the value of x.
-        self.restore_late_fault(earlier_fault);
+        let fault = self.take_late_fault();
+        let fault = self.fault_of_unread(fault);
+        self.restore_late_fault(earlier_fault.or(fault));
         let operator = if is_negated { BinaryOperator::Or } else { BinaryOperator::And };
         let collation = first_explicit_collation([(&*bound, operand)]);
         let kind = BoundExpressionKind::Binary { operator, left: truth(is_negated), right: bound };
@@ -980,6 +1026,10 @@ impl<'a> Visitor<'a> for CallSearch {
                 Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp,
             ) => Err(Found),
             ExpressionKind::Collate { .. } => Ok(Step::Past),
+            ExpressionKind::In { operand, set, .. } if is_query_set(operand, set) => {
+                walk_expression(operand, self)?;
+                Ok(Step::Past)
+            }
             _ => Ok(Step::Into),
         }
     }
@@ -999,8 +1049,8 @@ impl<'a> Visitor<'a> for VariableSearch<'_> {
             ExpressionKind::Raise(_)
             | ExpressionKind::Exists(_)
             | ExpressionKind::Subquery(_)
-            | ExpressionKind::Collate { .. }
-            | ExpressionKind::In { set: InSet::Select(_) | InSet::Table { .. }, .. } => false,
+            | ExpressionKind::Collate { .. } => false,
+            ExpressionKind::In { operand, set, .. } => !is_query_set(operand, set),
             _ => WrittenCall::of_expression(expression).is_none_or(|call| self.is_steady(&call)),
         };
         if is_constant { Ok(Step::Into) } else { Err(Found) }
@@ -1103,6 +1153,21 @@ fn decisive_side(
     if is_right { (Some(Side::Right), right) } else { (Some(Side::Left), left) }
 }
 
+/// The part of an expression that SQLite writes a program for: of an AND or an OR that one side decides alone, that side.
+pub(crate) fn computed_part(expression: &BoundExpression) -> &BoundExpression {
+    let mut part = expression;
+    while let BoundExpressionKind::Binary { operator: operator @ (BinaryOperator::And | BinaryOperator::Or), left, right } =
+        &part.kind
+    {
+        part = match decisive_side(*operator, left, right, &mut 0).0 {
+            Some(Side::Left) => left,
+            Some(Side::Right) => right,
+            None => break,
+        };
+    }
+    part
+}
+
 /// Whether an expression is always true or always false, as SQLite knows it of a small integer without a sign and of what
 /// AND and OR make of one.
 fn constant_truth(expression: &BoundExpression, visited: &mut usize) -> Option<bool> {
@@ -1127,6 +1192,14 @@ fn bare_name(expression: &Expression) -> Option<(&ColumnReference, Span)> {
     match &inner.kind {
         ExpressionKind::Column(reference) if reference.table.is_none() => Some((reference, inner.span)),
         _ => None,
+    }
+}
+
+/// Whether what stands behind `operand IN` is a query for SQLite, as a list of rows is too.
+pub(super) fn is_query_set(operand: &Expression, set: &InSet) -> bool {
+    match set {
+        InSet::List(values) => !values.is_empty() && matches!(operand.kind, ExpressionKind::Row(_)),
+        InSet::Select(_) | InSet::Table { .. } => true,
     }
 }
 
@@ -1163,35 +1236,4 @@ fn is_comparison(operator: WrittenOperator) -> bool {
             | WrittenOperator::Greater
             | WrittenOperator::GreaterOrEqual
     )
-}
-
-/// The place SQLite gives for an error about an expression: that of the first of its left operands that has one.
-/// `sqlite3RecordErrorOffsetOfExpr` in `printf.c`.
-fn first_offset(expression: &Expression, text: &[u8]) -> Option<usize> {
-    let mut inner = expression;
-    loop {
-        inner = match &inner.kind {
-            ExpressionKind::Literal(_) | ExpressionKind::Column(_) | ExpressionKind::Parameter(_) => {
-                return Some(inner.span.start);
-            }
-            ExpressionKind::Function(call) => return WrittenCall::of_function(call).written_name(text).1,
-            ExpressionKind::Like(like) => return WrittenCall::of_like(like).written_name(text).1,
-            ExpressionKind::Binary { operator: WrittenOperator::Extract | WrittenOperator::ExtractValue, left, right } => {
-                return WrittenCall::of_extract("->", left, right).written_name(text).1;
-            }
-            ExpressionKind::Unary { operand, .. }
-            | ExpressionKind::NullTest { operand, .. }
-            | ExpressionKind::Between { operand, .. }
-            | ExpressionKind::In { operand, .. }
-            | ExpressionKind::Cast { operand, .. }
-            | ExpressionKind::Collate { operand, .. }
-            | ExpressionKind::Case { operand: Some(operand), .. } => operand,
-            ExpressionKind::Binary { left, .. } => left,
-            ExpressionKind::Case { operand: None, .. }
-            | ExpressionKind::Exists(_)
-            | ExpressionKind::Subquery(_)
-            | ExpressionKind::Row(_)
-            | ExpressionKind::Raise(_) => return None,
-        };
-    }
 }
