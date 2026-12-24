@@ -7,15 +7,19 @@ use rattlebell__sqlite_format::{Collation, KeyColumn, TextEncoding, TreeKind, Va
 use rattlebell__sqlite_vfs::{MemoryVfs, SharedVfs, Vfs, VfsError, VfsErrorKind, VfsOperation};
 use rattlebell__sqlite_vm::{
     Accumulator, AccumulatorFunction, AccumulatorId, Affinity, AggregateFunction, BinaryOperator, BuildError,
-    BuildFault, CallError, Comparison, Condition, ConflictClause, ConstraintKind, CoroutineId, Counters, Cursor,
-    DatabaseId, DatabaseUse, Direction, ExplainLine, Failure, FunctionCall, FunctionContext, HeaderField, IndexCursor,
-    IndexSource, Instruction, JoinCursor, KeyOrderId, KeySource, Label, OtherStatements, Program, ProgramBuilder,
-    Register, RegisterComparison, RegisterRange, Root, RoutineBuilder, RoutineId, RowSetId, RowUse, ScalarCall,
-    ScalarFunction, SeekBound, SorterCursor, StatementMemory, StrictColumn, StrictType, SubroutineId, SubtypedValue,
-    TableCursor, TableSource, TransactionAction, TreeCursor, UnaryOperator, ValueOrderId, ValueType, ViolationTiming,
-    VmError, WindowAccumulator, WindowFunction, WriteIntent,
+    BuildFault, CallError, ColumnDeclaration, ColumnUse, Comparison, Condition, ConflictClause, ConflictResolution,
+    ConnectedTable, ConstraintKind, ConstructorCall, CoroutineId, Counters, Creation, Cursor, DatabaseId, DatabaseUse,
+    Direction, EphemeralIndex, ExplainLine, Failure, FunctionCall, FunctionContext, HeaderField, HostStatement,
+    IndexCursor, IndexPlan, IndexQuestion, IndexSource, Instruction, JoinCursor, KeyOrderId, KeySource, Label,
+    ListArgument, Module, OtherStatements, Program, ProgramBuilder, Register, RegisterComparison, RegisterRange, Root,
+    RoutineBuilder, RoutineId, RowSetId, RowUse, ScalarCall, ScalarFunction, SeekBound, SorterCursor, StatementMemory,
+    StrictColumn, StrictType, SubroutineId, SubtypedValue, Table, TableChange, TableCursor, TableDeclaration,
+    TableFunction, TableScan, TableSource, TableWriter, TransactionAction, TreeCursor, Trust, UnaryOperator,
+    ValueOrderId, ValueType, ViolationTiming, VirtualChange, VirtualCursor, VirtualTable, VirtualTableId, VmError,
+    WindowAccumulator, WindowFunction, WriteIntent,
 };
 
+use super::support::{build_program, open_machine, run_program};
 use crate::lawful;
 use crate::pages::page;
 use crate::sqlite_vm::{ascending, descending};
@@ -27,6 +31,8 @@ pub fn run() {
     check_handles_of_a_second_builder();
     check_databases_of_instructions();
     check_faults_of_a_routine();
+    check_faults_of_virtual_tables();
+    check_programs_of_virtual_tables();
     check_faults_of_a_program();
     check_limits();
     check_first_fault();
@@ -73,6 +79,86 @@ impl WindowFunction for Named {
     fn begin(&self) -> Box<dyn WindowAccumulator + Send> {
         panic!("no program runs here")
     }
+}
+
+impl TableFunction for Named {
+    fn name(&self) -> &str {
+        self.0
+    }
+
+    fn call(&self, _call: &FunctionCall<'_>, _host: &mut dyn HostStatement) -> Result<SubtypedValue, CallError> {
+        panic!("no program runs here")
+    }
+}
+
+/// A module, and its table of three columns, that is connected and never read or written.
+#[derive(Clone, Copy)]
+pub struct Documents {
+    pub is_writable: bool,
+}
+
+impl Module for Documents {
+    fn name(&self) -> &str {
+        "documents"
+    }
+
+    fn connect(
+        &self,
+        _call: &ConstructorCall<'_>,
+        _host: &mut dyn HostStatement,
+    ) -> Result<ConnectedTable, CallError> {
+        let columns = ["title", "body", "rank"].into_iter().map(ColumnDeclaration::new).collect();
+        Ok(ConnectedTable::new(Arc::new(*self), TableDeclaration::new(columns)?)?)
+    }
+
+    fn creation(&self) -> Creation<'_> {
+        Creation::Connects
+    }
+}
+
+impl Table for Documents {
+    fn best_index(&self, _question: &IndexQuestion) -> Result<Option<IndexPlan>, CallError> {
+        panic!("nobody plans here")
+    }
+
+    fn open(&self, _host: &mut dyn HostStatement) -> Result<Box<dyn TableScan + Send>, CallError> {
+        panic!("nobody reads here")
+    }
+
+    fn writer(&self) -> Option<&(dyn TableWriter + Send + Sync)> {
+        if self.is_writable {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl TableWriter for Documents {
+    fn update(
+        &self,
+        _change: &TableChange<'_>,
+        _resolution: ConflictResolution,
+        _host: &mut dyn HostStatement,
+    ) -> Result<Option<i64>, CallError> {
+        panic!("nobody writes here")
+    }
+}
+
+/// The virtual table `docs` of the main database, which nobody connected.
+fn unconnected_documents(is_writable: bool) -> Arc<VirtualTable> {
+    Arc::new(VirtualTable::new(Arc::new(Documents { is_writable }), "main", "docs", Vec::new()))
+}
+
+/// The same one, which a machine connected.
+fn connected_documents(is_writable: bool) -> Arc<VirtualTable> {
+    let documents = unconnected_documents(is_writable);
+    let program = build_program(&[], |routine| {
+        let table = routine.virtual_table(Arc::clone(&documents));
+        routine.push(Instruction::VirtualConnect { table });
+    });
+    run_program(&mut open_machine().1, program).unwrap();
+    documents
 }
 
 /// A key of `count` columns.
@@ -136,10 +222,16 @@ struct Parts {
     table: TableCursor,
     index: IndexCursor,
     sorter: SorterCursor,
+    documents: VirtualTableId,
+    scan: VirtualCursor,
+    /// The values of a list.
+    list: EphemeralIndex,
     row_set: RowSetId,
     sum: AccumulatorId,
     longest: AccumulatorId,
     nullif: ScalarCall,
+    /// The function of a virtual table.
+    snippet: ScalarCall,
     coroutine: CoroutineId,
     subroutine: SubroutineId,
     /// The routine with two arguments.
@@ -150,14 +242,24 @@ struct Parts {
 
 impl Parts {
     /// Those of `routine`, but for those of the kind `foreign`, by its prefix in EXPLAIN, which `other` gives.
-    fn new(routine: &mut RoutineBuilder, other: &mut RoutineBuilder, foreign: &str) -> Parts {
+    /// `documents` is connected.
+    fn new(
+        documents: &Arc<VirtualTable>,
+        routine: &mut RoutineBuilder,
+        other: &mut RoutineBuilder,
+        foreign: &str,
+    ) -> Parts {
         let (_, _, trigger) = named_program(None);
         let mixed_key = vec![ascending(Collation::Binary), descending(Collation::NoCase)];
         let sum = AccumulatorFunction::Window(Arc::new(Named("sum")));
         let longest = AccumulatorFunction::Aggregate(Arc::new(Named("longest")));
 
+        // A foreign `documents` gets a place behind the table that `routine` has for its cursor.
+        other.virtual_table(Arc::clone(documents));
         let mut builders = [routine, other];
         let from = |kind: &str| usize::from(kind == foreign);
+        // The cursor and what it stands on are of one builder, so that only one handle is foreign.
+        let scanned = builders[from("v")].virtual_table(Arc::clone(documents));
         Parts {
             registers: builders[from("r")].registers(6),
             here: builders[from("@")].label(),
@@ -165,10 +267,14 @@ impl Parts {
             table: builders[from("t")].table_cursor(stored_table(DatabaseId::MAIN), 3),
             index: builders[from("i")].index_cursor(stored_index(plain_key(2)), 3),
             sorter: builders[from("s")].sorter(plain_key(1), 3),
+            documents: builders[from("vt")].virtual_table(Arc::clone(documents)),
+            scan: builders[from("v")].virtual_cursor(scanned),
+            list: builders[from("index")].ephemeral_index(plain_key(1)),
             row_set: builders[from("set")].row_set(),
             sum: builders[from("a")].accumulator(sum, Collation::Binary),
             longest: builders[from("a")].accumulator(longest, Collation::RTrim),
             nullif: builders[from("f")].scalar_call(Arc::new(Named("nullif")), Collation::NoCase),
+            snippet: builders[from("f")].table_call(Arc::new(Named("snippet")), Collation::Binary),
             coroutine: builders[from("co")].coroutine(),
             subroutine: builders[from("sub")].subroutine(),
             trigger,
@@ -191,6 +297,8 @@ fn filled(line: &str) -> String {
     line.replace("{table}", "t0(db0,page2)")
         .replace("{index}", "i1(db0,page3,Binary:Ascending,Binary:Ascending)")
         .replace("{sorter}", "s2(Binary:Ascending)")
+        .replace("{documents}", "vt1(main.docs)")
+        .replace("{scan}", "v3(vt0)")
 }
 
 /// Every instruction, and every kind of an operand with parts, with its line for `filled`. `here` stands at 0 and
@@ -201,8 +309,15 @@ fn instructions(parts: &Parts) -> Vec<(Instruction, &'static str)> {
     let range = |start, length| parts.range(start, length);
     let (here, there) = (parts.here, parts.there);
     let (table, index, sorter) = (parts.table, parts.index, parts.sorter);
+    let (documents, scan) = (parts.documents, parts.scan);
     let database = DatabaseId::MAIN;
-    let jump_if = |condition| JumpIf { condition, to: there };
+    let update = |change, resolution, is_last_rowid| VirtualUpdate {
+        table: documents,
+        change,
+        resolution,
+        is_last_rowid,
+    };
+    let jump_if = |condition|JumpIf { condition, to: there };
     let fail = |clause, failure| Fail { clause, failure };
     let compared = |comparison, affinity| RegisterComparison {
         comparison,
@@ -440,9 +555,78 @@ fn instructions(parts: &Parts) -> Vec<(Instruction, &'static str)> {
             "JumpIfInRowSet row_set=set0 rowid=r0 to=@1",
         ),
         (ClearRowSet { row_set: parts.row_set }, "ClearRowSet row_set=set0"),
+        (VirtualConnect { table: documents }, "VirtualConnect table={documents}"),
+        (VirtualCreate { table: documents }, "VirtualCreate table={documents}"),
+        (VirtualDestroy { table: documents }, "VirtualDestroy table={documents}"),
+        (
+            VirtualFilter {
+                cursor: scan,
+                number: -3,
+                text: Some("it's".to_string()),
+                arguments: range(1, 3),
+                lists: vec![ListArgument { argument: 2, values: parts.list }],
+                if_none: there,
+            },
+            "VirtualFilter cursor={scan} number=-3 text='it''s' arguments=r1..=r3 lists=[2:index0] if_none=@1",
+        ),
+        (
+            VirtualFilter {
+                cursor: scan,
+                number: 0,
+                text: None,
+                arguments: range(1, 1),
+                lists: Vec::new(),
+                if_none: there,
+            },
+            "VirtualFilter cursor={scan} number=0 arguments=r1 lists=[] if_none=@1",
+        ),
+        (VirtualNext { cursor: scan, to: here }, "VirtualNext cursor={scan} to=@0"),
+        (
+            VirtualColumn { cursor: scan, column: 2, column_use: ColumnUse::Unassigned, into: register(0) },
+            "VirtualColumn cursor={scan} column=2 column_use=Unassigned into=r0",
+        ),
+        (VirtualRowid { cursor: scan, into: register(0) }, "VirtualRowid cursor={scan} into=r0"),
+        (SetNullRow { cursor: scan.into() }, "SetNullRow cursor={scan}"),
+        (jump_if(Condition::OnNullRow { cursor: scan.into() }), "JumpIf condition=OnNullRow cursor={scan} to=@1"),
+        (
+            update(
+                VirtualChange::Insert { rowid: register(0), columns: range(1, 3) },
+                ConflictResolution::Fail(ConflictClause::Rollback),
+                true,
+            ),
+            "VirtualUpdate table={documents} change=Insert rowid=r0 columns=r1..=r3 resolution=Fail(Rollback) \
+                is_last_rowid=true",
+        ),
+        (
+            update(
+                VirtualChange::Update {
+                    key: register(0),
+                    new_key: register(1),
+                    columns: range(2, 3),
+                    unassigned: vec![0, 2],
+                },
+                ConflictResolution::Replace,
+                false,
+            ),
+            "VirtualUpdate table={documents} change=Update key=r0 new_key=r1 columns=r2..=r4 unassigned=[0,2] \
+                resolution=Replace is_last_rowid=false",
+        ),
+        (
+            update(VirtualChange::Delete { key: register(4) }, ConflictResolution::Ignore, false),
+            "VirtualUpdate table={documents} change=Delete key=r4 resolution=Ignore is_last_rowid=false",
+        ),
+        (VirtualRename { table: documents, name: register(2) }, "VirtualRename table={documents} name=r2"),
+        (
+            VirtualCheck { table: documents, is_quick: true, into: register(2) },
+            "VirtualCheck table={documents} is_quick=true into=r2",
+        ),
         (
             CallScalar { call: parts.nullif, arguments: range(0, 2), into: register(2) },
             "CallScalar call=f0(nullif,NoCase) arguments=r0..=r1 into=r2",
+        ),
+        (
+            CallScalar { call: parts.snippet, arguments: range(0, 1), into: register(2) },
+            "CallScalar call=f1(snippet,Binary) arguments=r0 into=r2",
         ),
         (
             StepAccumulator { accumulator: parts.longest, arguments: range(0, 1), is_kept: Some(register(2)) },
@@ -516,16 +700,19 @@ pub fn variants_in(program: &Program) -> BTreeSet<String> {
     variants
 }
 
-/// What `variants_in` finds where every instruction is.
+/// What `variants_in` finds where every instruction is, but for those over virtual tables, which need a module that
+/// answers: `virtual_tables.rt` runs them.
 pub fn every_variant() -> BTreeSet<String> {
-    variants_in(&build_every_instruction().0)
+    let mut variants = variants_in(&build_every_instruction().0);
+    variants.retain(|name| !name.starts_with("Virtual"));
+    variants
 }
 
 /// A program of every instruction, with the lines EXPLAIN has for it.
 fn build_every_instruction() -> (Program, Vec<String>) {
     let mut lines = Vec::new();
     let program = build_main(WRITING, |routine| {
-        let parts = Parts::new(routine, &mut other_main(), "none");
+        let parts = Parts::new(&connected_documents(true), routine, &mut other_main(), "none");
         routine.place(parts.here);
         for (address, (instruction, line)) in instructions(&parts).into_iter().enumerate() {
             routine.push(instruction);
@@ -591,18 +778,21 @@ fn check_cursors() {
     }
 }
 
-/// The field of the first operand in `line` whose value is `prefix` with a number, or no registers in place of some.
+/// The field of the first operand in `line` whose value is `prefix` with a number, no registers in place of some, or a
+/// list of arguments, each with its index.
 fn first_field<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     line.split(' ').filter_map(|operand| operand.split_once('=')).find_map(|(field, value)| {
         let is_no_register = prefix == "r" && field == "registers" && value == "[]";
+        let is_list = prefix == "index" && field == "lists" && value != "[]";
         let number = value.strip_prefix(prefix).unwrap_or_default();
-        (is_no_register || number.starts_with(|character: char| character.is_ascii_digit())).then_some(field)
+        let is_numbered = number.starts_with(|character: char| character.is_ascii_digit());
+        (is_no_register || is_list || is_numbered).then_some(field)
     })
 }
 
 /// How many `instructions` there are.
-fn instruction_count() -> usize {
-    instructions(&Parts::new(&mut other_main(), &mut other_main(), "none")).len()
+fn instruction_count(documents: &Arc<VirtualTable>) -> usize {
+    instructions(&Parts::new(documents, &mut other_main(), &mut other_main(), "none")).len()
 }
 
 /// Builds a program whose main routine holds the instruction `index` of `instructions` alone, sound but for its handles
@@ -610,6 +800,7 @@ fn instruction_count() -> usize {
 /// things of its own at their places. For `None` another program gives them, and their places do not exist here. The
 /// answer is the line of the instruction and what is wrong.
 fn build_alone(
+    documents: &Arc<VirtualTable>,
     write: Option<WriteIntent>,
     index: usize,
     other: Option<RoutineId>,
@@ -619,11 +810,11 @@ fn build_alone(
     let mut routine = program.write_routine(main);
     let mut other_routine = other.map_or_else(other_main, |id| program.write_routine(id));
     if other.is_some() {
-        let own = Parts::new(&mut routine, &mut other_main(), "none");
+        let own = Parts::new(documents, &mut routine, &mut other_main(), "none");
         routine.place(own.here);
         routine.place(own.there);
     }
-    let parts = Parts::new(&mut routine, &mut other_routine, foreign);
+    let parts = Parts::new(documents, &mut routine, &mut other_routine, foreign);
     let (instruction, text) = instructions(&parts).swap_remove(index);
     if foreign != "@" {
         routine.place(parts.here);
@@ -640,10 +831,14 @@ fn build_alone(
 /// program.
 fn check_every_operand() {
     let (_, main, trigger) = named_program(WRITING);
-    for kind in ["none", "r", "@", "t", "i", "s", "set", "a", "f", "vo", "ko", "co", "sub"] {
-        for index in 0..instruction_count() {
+    let documents = connected_documents(true);
+    let kinds = [
+        "none", "r", "@", "t", "i", "s", "vt", "v", "index", "set", "a", "f", "vo", "ko", "co", "sub",
+    ];
+    for kind in kinds {
+        for index in 0..instruction_count(&documents) {
             for other in [Some(main), Some(trigger), None] {
-                let (line, error) = build_alone(WRITING, index, other, kind);
+                let (line, error) = build_alone(&documents, WRITING, index, other, kind);
                 match first_field(&line, kind) {
                     None => assert_eq!(error, None, "{kind} {line}"),
                     Some(field) => {
@@ -697,14 +892,16 @@ fn check_handles_of_a_second_builder() {
     }
 }
 
-/// Which instructions need a database that is written, and which one that is there.
+/// Which instructions need a database that is written, and which one that is there. A virtual table needs none: what it
+/// writes there it writes by programs of its own.
 fn check_databases_of_instructions() {
+    let documents = connected_documents(true);
     let writing = [
         "InsertRow", "InsertKey", "Delete", "DeleteKey", "Clear", "CreateTree", "DropTree", "WriteHeader",
         "IncrementalVacuum",
     ];
-    for index in 0..instruction_count() {
-        let (line, error) = build_alone(None, index, None, "none");
+    for index in 0..instruction_count(&documents) {
+        let (line, error) = build_alone(&documents, None, index, None, "none");
         let is_writing = writing.contains(&line.split(' ').next().unwrap());
         let fault = is_writing.then_some((Some(0), BuildFault::NotWritten(DatabaseId::MAIN)));
         assert_eq!(error.map(|error| (error.instruction, error.fault)), fault, "{line}");
@@ -988,6 +1185,195 @@ fn check_faults_of_a_routine() {
         .err();
         assert_eq!(error, Some(BuildError { routine: Some(main), instruction, fault }), "{name}");
     }
+}
+
+fn delete_from(table: VirtualTableId, key: Register) -> Instruction {
+    let (change, resolution) = (VirtualChange::Delete { key }, ConflictResolution::Ignore);
+    Instruction::VirtualUpdate { table, change, resolution, is_last_rowid: false }
+}
+
+/// Pushes an insert of `count` values.
+fn push_insert(routine: &mut RoutineBuilder, table: VirtualTableId, count: usize) {
+    let (rowid, columns) = (routine.register(), routine.registers(count));
+    let (change, resolution) = (VirtualChange::Insert { rowid, columns }, ConflictResolution::Replace);
+    routine.push(Instruction::VirtualUpdate { table, change, resolution, is_last_rowid: true });
+}
+
+/// Pushes an update with `count` values, of which the statement assigns none to the columns `unassigned`.
+fn push_update(routine: &mut RoutineBuilder, table: VirtualTableId, count: usize, unassigned: Vec<usize>) {
+    let (key, columns) = (routine.register(), routine.registers(count));
+    let change = VirtualChange::Update { key, new_key: key, columns, unassigned };
+    let resolution = ConflictResolution::Replace;
+    routine.push(Instruction::VirtualUpdate { table, change, resolution, is_last_rowid: false });
+}
+
+/// Pushes the start of a scan with `count` arguments, of which `listed` are lists.
+fn push_filter(routine: &mut RoutineBuilder, cursor: VirtualCursor, count: usize, listed: &[usize]) {
+    let values = routine.ephemeral_index(plain_key(1));
+    let lists = listed.iter().map(|argument| ListArgument { argument: *argument, values }).collect();
+    let (arguments, if_none) = (routine.registers(count), routine.label());
+    routine.push(Instruction::VirtualFilter { cursor, number: 0, text: None, arguments, lists, if_none });
+    routine.place(if_none);
+}
+
+fn push_virtual_column(routine: &mut RoutineBuilder, table: VirtualTableId, column: usize) {
+    let (cursor, into) = (routine.virtual_cursor(table), routine.register());
+    routine.push(Instruction::VirtualColumn { cursor, column, column_use: ColumnUse::Read, into });
+}
+
+fn check_faults_of_virtual_tables() {
+    use BuildFault::*;
+    // What is wrong, how to write it over the virtual table 0 of the routine, the instruction that shows it, and the
+    // fault. The loop below adds the last `Halt`.
+    type Case = (&'static str, fn(&mut RoutineBuilder, VirtualTableId), Option<usize>, BuildFault);
+    let of_unconnected: Vec<Case> = vec![
+        ("a drop", |routine, table| routine.push(Instruction::VirtualDestroy { table }), Some(0), NotConnected),
+        ("a new name", |routine, table| {
+            let name = routine.register();
+            routine.push(Instruction::VirtualRename { table, name });
+        }, Some(0), NotConnected),
+        ("a check", |routine, table| {
+            let into = routine.register();
+            routine.push(Instruction::VirtualCheck { table, is_quick: false, into });
+        }, Some(0), NotConnected),
+        ("a change", |routine, table| {
+            let key = routine.register();
+            routine.push(delete_from(table, key));
+        }, Some(0), NotConnected),
+        ("a scan", |routine, table| {
+            let cursor = routine.virtual_cursor(table);
+            push_filter(routine, cursor, 0, &[]);
+        }, Some(0), NotConnected),
+        ("a row of NULLs", |routine, table| {
+            let cursor = routine.virtual_cursor(table).into();
+            routine.push(Instruction::SetNullRow { cursor });
+        }, Some(0), NotConnected),
+        ("a cursor that nobody uses", |routine, table| {
+            routine.virtual_cursor(table);
+        }, None, NotConnected),
+        ("a scan behind what connects the table", |routine, table| {
+            routine.push(Instruction::VirtualConnect { table });
+            let cursor = routine.virtual_cursor(table);
+            push_filter(routine, cursor, 0, &[]);
+        }, Some(1), NotConnected),
+        ("a change behind what creates the table", |routine, table| {
+            routine.push(Instruction::VirtualCreate { table });
+            push_insert(routine, table, 3);
+        }, Some(1), NotConnected),
+    ];
+    let of_read_only: Vec<Case> = vec![
+        ("a delete", |routine, table| {
+            let key = routine.register();
+            routine.push(delete_from(table, key));
+        }, Some(0), NotWritable),
+        ("an insert", |routine, table| push_insert(routine, table, 3), Some(0), NotWritable),
+    ];
+    let of_connected: Vec<Case> = vec![
+        ("a column past the last", |routine, table| push_virtual_column(routine, table, 3), Some(0), NoColumn),
+        ("the highest column", |routine, table| push_virtual_column(routine, table, usize::MAX), Some(0), NoColumn),
+        ("an unassigned column past the last", |routine, table| {
+            push_update(routine, table, 3, vec![2, 3]);
+        }, Some(0), NoColumn),
+        ("a value too few", |routine, table| push_insert(routine, table, 2), Some(0), Lengths),
+        ("a value too many", |routine, table| push_update(routine, table, 4, Vec::new()), Some(0), Lengths),
+        ("no value", |routine, table| push_insert(routine, table, 0), Some(0), Lengths),
+        ("a list past the arguments", |routine, table| {
+            let cursor = routine.virtual_cursor(table);
+            push_filter(routine, cursor, 2, &[0, 2]);
+        }, Some(0), NoArgument),
+        ("a list at the highest argument", |routine, table| {
+            let cursor = routine.virtual_cursor(table);
+            push_filter(routine, cursor, 2, &[usize::MAX]);
+        }, Some(0), NoArgument),
+        ("a list without an argument", |routine, table| {
+            let cursor = routine.virtual_cursor(table);
+            push_filter(routine, cursor, 0, &[0]);
+        }, Some(0), NoArgument),
+        ("two lists for one argument", |routine, table| {
+            let cursor = routine.virtual_cursor(table);
+            push_filter(routine, cursor, 2, &[1, 0, 1]);
+        }, Some(0), NoArgument),
+        ("a cursor on a table of another program", |routine, _| {
+            let mut other = other_main();
+            let (_, past_those_here) = (
+                other.virtual_table(unconnected_documents(true)),
+                other.virtual_table(unconnected_documents(true)),
+            );
+            let cursor = routine.virtual_cursor(past_those_here);
+            push_filter(routine, cursor, 0, &[]);
+        }, Some(0), ForeignHandle { operand: "source" }),
+        ("a virtual cursor in the place of a sorter", |routine, table| {
+            routine.sorter(plain_key(1), 1);
+            let mut other = other_main();
+            let foreign = other.virtual_table(unconnected_documents(true));
+            routine.virtual_cursor(table);
+            push_filter(routine, other.virtual_cursor(foreign), 0, &[]);
+        }, Some(0), ForeignHandle { operand: "cursor" }),
+        ("a cursor on a tree in the place of a virtual one", |routine, table| {
+            routine.virtual_cursor(table);
+            let cursor = other_main().table_cursor(stored_table(DatabaseId::MAIN), 1);
+            count_entries(routine, cursor.into());
+        }, Some(0), ForeignHandle { operand: "cursor" }),
+    ];
+
+    let main = named_program(None).1;
+    let groups = [
+        (unconnected_documents(true), of_unconnected),
+        (connected_documents(false), of_read_only),
+        (connected_documents(true), of_connected),
+    ];
+    for (documents, cases) in groups {
+        for (name, write, instruction, fault) in cases {
+            let error = build_main(None, |routine| {
+                let table = routine.virtual_table(Arc::clone(&documents));
+                write(routine, table);
+                routine.push(Instruction::Halt);
+            })
+            .err();
+            assert_eq!(error, Some(BuildError { routine: Some(main), instruction, fault }), "{name}");
+        }
+    }
+}
+
+/// What needs no connection or nothing to write, and a table that two routines name.
+fn check_programs_of_virtual_tables() {
+    let documents = unconnected_documents(false);
+    for is_created in [false, true] {
+        let program = build_main(None, |routine| {
+            let table = routine.virtual_table(Arc::clone(&documents));
+            routine.push(match is_created {
+                true => Instruction::VirtualCreate { table },
+                false => Instruction::VirtualConnect { table },
+            });
+            routine.push(Instruction::Halt);
+        });
+        assert_eq!(program.unwrap().explain()[0].operands, "table=vt0(main.docs)");
+    }
+
+    let read_only = connected_documents(false);
+    let (mut program, main, trigger) = named_program(None);
+    let mut routine = program.write_routine(main);
+    routine.virtual_table(documents);
+    let table = routine.virtual_table(Arc::clone(&read_only));
+    let cursor = routine.virtual_cursor(table);
+    push_filter(&mut routine, cursor, 2, &[1, 0]);
+    routine.push(Instruction::VirtualDestroy { table });
+    routine.push(Instruction::Halt);
+    program.define(routine);
+    let mut routine = program.write_routine(trigger);
+    let table = routine.virtual_table(read_only);
+    push_virtual_column(&mut routine, table, 2);
+    routine.push(Instruction::Halt);
+    program.define(routine);
+    let lines: Vec<String> = program.build().unwrap().explain().iter().map(ExplainLine::to_string).collect();
+    let expected = [
+        "main @0 VirtualFilter cursor=v0(vt1) number=0 arguments=r0..=r1 lists=[1:index0,0:index0] if_none=@1",
+        "main @1 VirtualDestroy table=vt1(main.docs)",
+        "main @2 Halt",
+        "after_insert @0 VirtualColumn cursor=v0(vt0) column=2 column_use=Read into=r2",
+        "after_insert @1 Halt",
+    ];
+    assert_eq!(lines, expected);
 }
 
 fn check_faults_of_a_program() {
@@ -1300,7 +1686,7 @@ fn check_literals() {
     }
 }
 
-/// A routine and a function whose names would break the line of EXPLAIN.
+/// A routine, a function, and a virtual table whose names would break the line of EXPLAIN.
 fn check_names_with_line_breaks() {
     let mut program = ProgramBuilder::new(TextEncoding::Utf8);
     let main = program.routine("main", 0);
@@ -1311,6 +1697,9 @@ fn check_names_with_line_breaks() {
     let call = routine.scalar_call(Arc::new(Named("null\r\nif")), Collation::Binary);
     routine.push(Instruction::Invoke { routine: trigger, arguments, if_ignored, is_recursive: false });
     routine.push(Instruction::CallScalar { call, arguments, into });
+    let module = Arc::new(Documents { is_writable: false });
+    let table = routine.virtual_table(Arc::new(VirtualTable::new(module, "ma\nin", "do\rcs", Vec::new())));
+    routine.push(Instruction::VirtualConnect { table });
     routine.place(if_ignored);
     routine.push(Instruction::Halt);
     program.define(routine);
@@ -1318,13 +1707,14 @@ fn check_names_with_line_breaks() {
     let lines = program.build().unwrap().explain();
     let (carriage_return, line_feed) = (escaped("000d"), escaped("000a"));
     let expected = [
-        format!("main @0 Invoke routine=p1(after{line_feed}insert) arguments=[] if_ignored=@2 is_recursive=false"),
+        format!("main @0 Invoke routine=p1(after{line_feed}insert) arguments=[] if_ignored=@3 is_recursive=false"),
         format!("main @1 CallScalar call=f0(null{carriage_return}{line_feed}if,Binary) arguments=[] into=r0"),
-        "main @2 Halt".to_string(),
+        format!("main @2 VirtualConnect table=vt0(ma{line_feed}in.do{carriage_return}cs)"),
+        "main @3 Halt".to_string(),
         format!("after{line_feed}insert @0 Halt"),
     ];
     assert_eq!(lines.iter().map(ExplainLine::to_string).collect::<Vec<String>>(), expected);
-    assert_eq!(lines[3].routine, "after\ninsert");
+    assert_eq!(lines[4].routine, "after\ninsert");
 }
 
 /// The time of a step stands still, and the next step has a time of its own.
@@ -1411,11 +1801,12 @@ fn check_texts_of_errors() {
 
 fn check_laws_of_handles() {
     let (mut lesser, mut lesser_again, mut greater) = (other_main(), other_main(), other_main());
-    let none = Parts::new(&mut lesser, &mut other_main(), "none");
-    let again = Parts::new(&mut lesser_again, &mut other_main(), "none");
+    let documents = connected_documents(true);
+    let none = Parts::new(&documents, &mut lesser, &mut other_main(), "none");
+    let again = Parts::new(&documents, &mut lesser_again, &mut other_main(), "none");
     // Each handle of the second round comes behind that of the first.
-    Parts::new(&mut greater, &mut other_main(), "none");
-    let second = Parts::new(&mut greater, &mut other_main(), "none");
+    Parts::new(&documents, &mut greater, &mut other_main(), "none");
+    let second = Parts::new(&documents, &mut greater, &mut other_main(), "none");
 
     assert!(lawful::holds_laws(&none.register(0), &again.register(0), &second.register(0)));
     assert!(lawful::holds_laws(&none.registers, &again.registers, &second.registers));
@@ -1440,6 +1831,15 @@ fn check_laws_of_handles() {
     let (table, sorter): (Cursor, Cursor) = (table.into(), none.sorter.into());
     assert!(lawful::holds_laws(&table, &again.table.into(), &sorter));
     assert!(lawful::holds_laws(&index.into(), &Cursor::Tree(again.index.into()), &sorter));
+
+    assert!(lawful::holds_laws(&none.documents, &again.documents, &second.documents));
+    let joined = |parts: &Parts| -> JoinCursor { parts.scan.into() };
+    assert!(lawful::holds_laws(&joined(&none), &joined(&again), &joined(&second)));
+    assert!(lawful::holds_laws(&none.table.into(), &JoinCursor::Tree(again.table.into()), &joined(&none)));
+    let list = |parts: &Parts| ListArgument { argument: 1, values: parts.list };
+    assert!(lawful::holds_laws(&list(&none), &list(&again), &list(&second)));
+    let change = |parts: &Parts| VirtualChange::Insert { rowid: parts.register(0), columns: parts.range(1, 3) };
+    assert!(lawful::holds_laws(&change(&none), &change(&again), &VirtualChange::Delete { key: none.register(0) }));
 
     let compared = |parts: &Parts| RegisterComparison {
         comparison: Comparison::Is,
@@ -1509,7 +1909,9 @@ fn check_laws() {
         &HeaderField::SchemaCookie,
         &HeaderField::IncrementalVacuum,
     ));
-    assert!(lawful::holds_laws(&ConflictClause::Abort, &ConflictClause::Abort, &ConflictClause::Rollback));
+    let fail = || ConflictResolution::Fail(ConflictClause::Abort);
+    assert!(lawful::holds_laws(&fail(), &fail(), &ConflictResolution::Ignore));
+    assert!(lawful::holds_laws(&ColumnUse::Read, &ColumnUse::Read, &ColumnUse::Unassigned));
     assert!(lawful::holds_laws(&ConstraintKind::Check, &ConstraintKind::Check, &ConstraintKind::Unique));
 
     let counters = |changes| Counters { changes, total_changes: 4, last_insert_rowid: 2 };
