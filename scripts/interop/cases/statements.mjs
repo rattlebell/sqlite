@@ -43,6 +43,7 @@ const unseenFaultPattern = new RegExp(
     'hex literal too big: .*',
     String.raw`misuse of aggregate: .*\(\)`,
     'no such collation sequence: .*',
+    String.raw`RAISE\(\) may only be used within a trigger-program`,
   ].join('|')})$`,
   'su',
 );
@@ -135,9 +136,9 @@ const findAccessDifferences = (texts, sqliteAnswer, packageAnswer) =>
 };
 
 // sqlite3 finds some faults once it writes the program for a value, which it does not for the results and the ORDER BY of
-// a query behind EXISTS, for a row in a row that a WHERE takes apart, for a column that INSERT names twice, nor for a
-// comparison that finds a row by its key. And where INSERT copies a whole table, it does not look at the arguments behind
-// that.
+// a query behind EXISTS, for a row in a row that a WHERE takes apart, for a column that INSERT names twice, for a column of
+// a view that is not read, nor for a comparison that finds a row by its key. And where INSERT copies a whole table, it does
+// not look at the arguments behind that.
 const isUnseenFault = (statement, sqliteAnswer, packageAnswer) =>
 {
   if (!sqliteAnswer.isTaken || packageAnswer.isTaken)

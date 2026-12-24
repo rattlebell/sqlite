@@ -203,6 +203,9 @@ query decides:
 | `too many FROM clause terms, max: …`                                                               | the same                                                       |
 | `more than … aggregate terms`                                                                      | the aggregates and the columns the planner gathers for a group |
 
+INDEXED BY behind a common table that reads itself is `no query solution` here already, since its rows never have an
+index.
+
 The values of a PRAGMA are not judged here either: `BoundStatement::Pragma` hands them to the connection.
 
 ## Limits
@@ -233,7 +236,8 @@ limit. Beside them:
   is too big, or an aggregate without groups is refused here even where SQLite writes no program for the value, such as
   in `EXISTS (SELECT (1, 2))`, in the ORDER BY of a query behind EXISTS, in `WHERE ((1, 2), 3) = ((1, 2), 3)`, or for a
   column that an INSERT names twice. So is a comparison by a collation that is not there, even where the planner finds
-  the rows by their INTEGER PRIMARY KEY.
+  the rows by their INTEGER PRIMARY KEY, and a RAISE outside a trigger in a column of a view that the query does not
+  read.
 - **A view with a column whose collation is not there** is refused by every statement and pragma that asks for its
   columns. SQLite remembers the columns, so it refuses only the first one and takes those behind it.
 - **Two queries that SQLite refuses once it rewrites their windows** are taken. In
@@ -246,7 +250,12 @@ limit. Beside them:
   behind the first one. It also asks for the functions in the DEFAULT of a column that a statement reads, which reading
   never calls; here they are asked for where a statement computes the DEFAULT. ADD COLUMN asks for its
   `PRAGMA quick_check` with the rest, and SQLite only as the statement runs. Where the UPDATE of an INTEGER PRIMARY KEY
-  is ignored, no foreign key is looked at for it, since it keeps its value.
+  is ignored, no foreign key is looked at for it, since it keeps its value. For a column that the USING of a FULL JOIN
+  shares, each table is asked for in its own database, where SQLite names the database of the last one for all of them,
+  and asks for none where that is a query. An alias in WHERE asks once more for the column of a table that it stands
+  for, as in SQLite, but not for that of a query beside a table, as in `SELECT s.x AS z FROM (SELECT …) AS s, t WHERE z`.
+- **A column that RETURNING may not read** is NULL where the authorizer answers `Ignore`, as in any other query. SQLite
+  asks as well, and gives the value all the same.
 - **The depth of nested queries.** The height that SQLite gives a query in the ORDER BY of a window or of the arguments
   of an aggregate is not matched, so a few hundred views that nest there are taken up to another count.
 - **`INSERT INTO a SELECT * FROM b HAVING …`** is refused, and so are arguments behind the table, as in `FROM b(1)`.

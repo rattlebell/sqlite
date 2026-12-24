@@ -12,24 +12,24 @@
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_syntax::{
     BinaryOperator as WrittenOperator, CaseBranch, ColumnReference, Expression, ExpressionKind, FunctionCall, InSet,
-    Like, Literal, ObjectKind, Parameter, ParseErrorKind, Raise, ResultColumnKind, Select, SelectCore, Span, Text,
+    Like, Literal, Number, ObjectKind, Parameter, ParseErrorKind, Raise, ResultColumnKind, Select, SelectCore, Span, Text,
     UnaryOperator as WrittenUnary,
 };
-use rattlebell__sqlite_vm::{Affinity, BinaryOperator, Comparison, UnaryOperator};
+use rattlebell__sqlite_vm::{BinaryOperator, Comparison, UnaryOperator};
 
-use crate::bind::column::{truth_of_name, NameMeaning};
 use crate::bind::comparison::{last_result, row_fault, value_count};
 use crate::bind::function::WrittenCall;
 use crate::bind::height::values_of_row;
-use crate::bind::literal::number_value;
+use crate::bind::literal::{number_token, number_value};
 use crate::bind::parse_time::{is_query_set, Conjunct, ParseTime};
 use crate::bind::query::NestedQuery;
 use crate::binder::{Binder, LateFault, Place, Scope};
 use crate::bound::expression::{
-    BoundBetween, BoundBranch, BoundCase, BoundComparison, BoundExpression, BoundExpressionKind, BoundIn, BoundInSet,
-    BoundRaise, BoundSubquery, ExpressionCollation,
+    is_small, BoundBetween, BoundBranch, BoundCase, BoundComparison, BoundExpression, BoundExpressionKind, BoundIn,
+    BoundInSet, BoundRaise, BoundSubquery, ExpressionCollation,
 };
 use crate::definition::affinity::affinity_of;
+use crate::definition::names::{known_text, without_quotes};
 use crate::error::name::{NameFault, ProhibitedPart};
 use crate::error::{SchemaError, SchemaErrorKind};
 
@@ -156,8 +156,7 @@ impl<'a> Binder<'a> {
                 self.bind_case(operand.as_deref(), branches, otherwise.as_deref())
             }
             ExpressionKind::Cast { operand, type_name } => {
-                let name = type_name.as_ref().map_or(&b""[..], |name| name.text().as_bytes());
-                self.bind_cast(operand, affinity_of(name))
+                self.bind_cast(operand, type_name.as_ref().map(|name| name.text()))
             }
             ExpressionKind::Collate { operand, collation } => self.bind_collate(operand, collation.text()),
             ExpressionKind::Raise(raise) => self.bind_raise(raise),
@@ -169,25 +168,28 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_literal(&mut self, literal: &'a Literal, span: Span) -> Bound {
-        let value = match literal {
-            Literal::Null => Value::Null,
-            Literal::Number(number) => match number_value(number, false) {
-                Ok(value) => value,
-                Err(fault) => self.note_fault_in_number(fault, span),
-            },
-            Literal::String(text) => Value::Text(text.as_bytes().to_vec()),
-            Literal::Blob(bytes) => Value::Blob(bytes.clone()),
+        let (value, token) = match literal {
+            Literal::Null => (Value::Null, None),
+            Literal::Number(number) => return Ok(self.bind_number(number, span, false)),
+            Literal::String(text) => (Value::Text(text.as_bytes().to_vec()), None),
+            Literal::Blob(bytes) => (Value::Blob(bytes.clone()), self.written_at(span)),
             Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp => {
                 return self.bind_call(&WrittenCall::of_keyword(clock_function(literal), span));
             }
         };
-        Ok(without_affinity(BoundExpressionKind::Literal(value), None))
+        let kind = BoundExpressionKind::Literal(value);
+        Ok(Box::new(BoundExpression { token, ..BoundExpression::plain(kind) }))
     }
 
-    /// SQLite converts a number once it writes the program. The value stands in for the one that is refused.
-    fn note_fault_in_number(&mut self, fault: NameFault, span: Span) -> Value {
-        self.note_late_fault(self.error_at(fault, span));
-        Value::Null
+    /// A number with the minus before it, if there is one. SQLite converts it once it writes the program, so NULL stands
+    /// in for one that is refused.
+    fn bind_number(&mut self, number: &Number, span: Span, is_negative: bool) -> Box<BoundExpression> {
+        let value = number_value(number, is_negative).unwrap_or_else(|fault| {
+            self.note_late_fault(self.error_at(fault, span));
+            Value::Null
+        });
+        let token = number_token(number, &value, is_negative);
+        Box::new(BoundExpression { token, ..BoundExpression::plain(BoundExpressionKind::Literal(value)) })
     }
 
     /// A parameter, which in a text of the schema is NULL. `sqlite3ExprAssignVarNumber` in `expr.c` and
@@ -197,12 +199,12 @@ impl<'a> Binder<'a> {
             return Err(Box::new(self.error_at(fault, span)));
         }
         let is_null = self.is_from_schema() || self.place() == Place::DefaultValue;
-        let kind = if is_null {
-            BoundExpressionKind::Literal(Value::Null)
-        } else {
-            BoundExpressionKind::Parameter(parameter.number)
-        };
-        Ok(without_affinity(kind, None))
+        if is_null {
+            return Ok(without_affinity(BoundExpressionKind::Literal(Value::Null), None));
+        }
+        let token = parameter.name.as_ref().map_or_else(|| known_text("?"), |name| name.text().clone());
+        let kind = BoundExpressionKind::Parameter(parameter.number);
+        Ok(Box::new(BoundExpression { token: Some(token), ..BoundExpression::plain(kind) }))
     }
 
     fn place(&self) -> Place {
@@ -215,26 +217,19 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_unary(&mut self, operator: WrittenUnary, operand: &'a Expression) -> Bound {
-        if let (WrittenUnary::Minus, ExpressionKind::Literal(Literal::Number(_))) = (operator, &operand.kind) {
-            return self.bind_negative_number(operand);
+        if let (WrittenUnary::Minus, ExpressionKind::Literal(Literal::Number(number))) = (operator, &operand.kind) {
+            return self.bind_negative_number(number, operand.span);
         }
         let bound = self.bind_value(operand)?;
         Ok(build_unary(operator, bound, operand))
     }
 
     /// A number with the minus before it, which make one constant.
-    fn bind_negative_number(&mut self, written: &'a Expression) -> Bound {
+    fn bind_negative_number(&mut self, number: &'a Number, span: Span) -> Bound {
         self.charge(1)?;
-        let value = match &written.kind {
-            ExpressionKind::Literal(Literal::Number(number)) => match number_value(number, true) {
-                Ok(value) => value,
-                Err(fault) => self.note_fault_in_number(fault, written.span),
-            },
-            _ => Value::Null,
-        };
+        let literal = self.bind_number(number, span, true);
         // Only a 0 without a sign is known to be false.
-        let is_zero = value == Value::Integer(0);
-        let literal = without_affinity(BoundExpressionKind::Literal(value), None);
+        let is_zero = matches!(literal.kind, BoundExpressionKind::Literal(Value::Integer(0)));
         Ok(if is_zero { without_affinity(BoundExpressionKind::Negate(literal), None) } else { literal })
     }
 
@@ -396,7 +391,8 @@ impl<'a> Binder<'a> {
         Ok(without_affinity(BoundExpressionKind::NullTest { operand, is_negated }, collation))
     }
 
-    /// `x IS y`. SQLite looks at a bare name behind IS first, since `true` and `false` ask for the truth of x there.
+    /// `x IS y`. SQLite looks at a bare name behind IS first, since `true` and `false` ask for the truth of x there, also
+    /// where they come in with an alias.
     fn bind_is(
         &mut self,
         expression: &'a Expression,
@@ -405,41 +401,21 @@ impl<'a> Binder<'a> {
         is_negated: bool,
     ) -> Bound {
         let operator = if is_negated { Comparison::IsNot } else { Comparison::Is };
-        let Some((reference, span)) = bare_name(right) else {
+        if !is_bare_name(right) {
             return self.bind_comparison(expression, operator, left, right);
-        };
-        if let Some(is_true) = self.truth_behind_is(reference, span)? {
-            let operator = match (is_negated, is_true) {
-                (false, true) => UnaryOperator::IsTrue,
-                (false, false) => UnaryOperator::IsFalse,
-                (true, true) => UnaryOperator::IsNotTrue,
-                (true, false) => UnaryOperator::IsNotFalse,
-            };
-            let operand = self.bind_value(left)?;
-            let collation = first_explicit_collation([(&*operand, left)]);
-            return Ok(without_affinity(BoundExpressionKind::Unary { operator, operand }, collation));
         }
         let bound_right = self.bind(right)?;
+        let truth = behind_collation(&bound_right, right);
+        if let Some(is_true) = truth.as_truth() {
+            let token = truth.token.clone();
+            let bound_left = self.bind_value(left)?;
+            return Ok(build_truth_test((is_negated, is_true), token, (bound_left, left), (&bound_right, right)));
+        }
         if written_count(left).is_some_and(|count| count != 1) {
             return Err(self.refuse_row(expression));
         }
         let bound_left = self.bind(left)?;
         self.build_comparison(expression, operator, (bound_left, left), (bound_right, right))
-    }
-
-    /// `true` or `false`, where a name behind IS stands for one of these and for no column.
-    fn truth_behind_is(
-        &mut self,
-        reference: &'a ColumnReference,
-        span: Span,
-    ) -> Result<Option<bool>, Box<SchemaError>> {
-        if truth_of_name(reference).is_none() {
-            return Ok(None);
-        }
-        Ok(match self.look_up(reference, span)? {
-            NameMeaning::Truth(is_true) => Some(is_true),
-            NameMeaning::Expression(_) => None,
-        })
     }
 
     fn bind_comparison(
@@ -689,7 +665,7 @@ impl<'a> Binder<'a> {
         let subquery = self.bind_inner_query(select)?;
         let affinity = last_result(&subquery.query, 0).and_then(|result| result.affinity);
         let kind = BoundExpressionKind::Subquery(subquery);
-        Ok(Box::new(BoundExpression { kind, affinity, collation: None }))
+        Ok(Box::new(BoundExpression { affinity, ..BoundExpression::plain(kind) }))
     }
 
     /// The query behind EXISTS, or in parentheses.
@@ -713,7 +689,7 @@ impl<'a> Binder<'a> {
         let values = self.bind_values(&written)?;
         let affinity = values.first().and_then(|value| value.affinity);
         let collation = values.first().and_then(|value| value.collation.clone());
-        Ok(Box::new(BoundExpression { kind: BoundExpressionKind::Row(values), affinity, collation }))
+        Ok(Box::new(BoundExpression { kind: BoundExpressionKind::Row(values), affinity, collation, token: None }))
     }
 
     fn bind_case(
@@ -769,18 +745,21 @@ impl<'a> Binder<'a> {
         without_affinity(BoundExpressionKind::Case(Box::new(case)), collation)
     }
 
-    fn bind_cast(&mut self, written: &'a Expression, affinity: Affinity) -> Bound {
+    fn bind_cast(&mut self, written: &'a Expression, type_name: Option<&Text>) -> Bound {
         let operand = self.bind_value(written)?;
         let collation = passed_collation(&operand, written);
+        let affinity = affinity_of(type_name.map_or(&b""[..], |name| name.as_bytes()));
+        let token = Some(type_name.map(without_quotes).unwrap_or_default());
         let kind = BoundExpressionKind::Cast { operand, affinity };
-        Ok(Box::new(BoundExpression { kind, affinity: Some(affinity), collation }))
+        Ok(Box::new(BoundExpression { kind, affinity: Some(affinity), collation, token }))
     }
 
     fn bind_collate(&mut self, operand: &'a Expression, collation: &Text) -> Bound {
         let operand = self.bind_value(operand)?;
         let affinity = operand.affinity;
         let collation = Some(ExpressionCollation { collation: self.collation(collation), is_explicit: true });
-        Ok(Box::new(BoundExpression { kind: BoundExpressionKind::Collate(operand), affinity, collation }))
+        let kind = BoundExpressionKind::Collate(operand);
+        Ok(Box::new(BoundExpression { kind, affinity, collation, token: None }))
     }
 
     fn bind_raise(&mut self, raise: &'a Raise) -> Bound {
@@ -790,7 +769,11 @@ impl<'a> Binder<'a> {
                 BoundRaise::Error { action: *action, message: self.bind_value(message)? }
             }
         };
-        if self.text.owner.is_none_or(|owner| owner.object != ObjectKind::Trigger) {
+        // RETURNING is a trigger for SQLite, and so is a view that a trigger reads. `TK_RAISE` in `sqlite3ExprCodeTarget`.
+        let is_in_trigger = self.text.owner.is_some_and(|owner| owner.object == ObjectKind::Trigger)
+            || self.row_work.is_in_program()
+            || self.row_work.returned_table.is_some();
+        if !is_in_trigger {
             self.note_late_fault(NameFault::RaiseOutsideTrigger.into());
         }
         Ok(without_affinity(BoundExpressionKind::Raise(bound), None))
@@ -867,14 +850,11 @@ impl<'a> Binder<'a> {
         left: &'a Expression,
         right: &'a Expression,
     ) -> Option<Box<SchemaError>> {
-        if let Some((reference, span)) = bare_name(right) {
-            match self.truth_behind_is(reference, span) {
-                Ok(Some(_)) => return self.next_fault_of(left),
-                Ok(None) => {}
+        if is_bare_name(right) {
+            match self.bind(right) {
+                Ok(bound) if behind_collation(&bound, right).as_truth().is_some() => return self.next_fault_of(left),
+                Ok(_) => {}
                 Err(fault) => return Some(fault),
-            }
-            if let Err(fault) = self.bind_name(reference, span) {
-                return Some(fault);
             }
         }
         self.own_fault_of(expression)
@@ -918,7 +898,7 @@ pub(crate) fn without_affinity(
     kind: BoundExpressionKind,
     collation: Option<ExpressionCollation>,
 ) -> Box<BoundExpression> {
-    Box::new(BoundExpression { kind, affinity: None, collation })
+    Box::new(BoundExpression { collation, ..BoundExpression::plain(kind) })
 }
 
 /// 1 or 0.
@@ -950,6 +930,24 @@ fn build_binary(
 ) -> Box<BoundExpression> {
     let collation = first_explicit_collation([(&*left, written_left), (&*right, written_right)]);
     without_affinity(BoundExpressionKind::Binary { operator, left, right }, collation)
+}
+
+/// `x IS true` and its kin, which take the collation of a COLLATE on both sides and compare by none.
+fn build_truth_test(
+    (is_negated, is_true): (bool, bool),
+    token: Option<Text>,
+    (operand, written): (Box<BoundExpression>, &Expression),
+    truth: (&BoundExpression, &Expression),
+) -> Box<BoundExpression> {
+    let operator = match (is_negated, is_true) {
+        (false, true) => UnaryOperator::IsTrue,
+        (false, false) => UnaryOperator::IsFalse,
+        (true, true) => UnaryOperator::IsNotTrue,
+        (true, false) => UnaryOperator::IsNotFalse,
+    };
+    let collation = first_explicit_collation([(&*operand, written), truth]);
+    let kind = BoundExpressionKind::Unary { operator, operand };
+    Box::new(BoundExpression { kind, affinity: None, collation, token })
 }
 
 /// The collation that goes through a CAST or a plus. SQLite marks the operators over a COLLATE while it parses, so one
@@ -1010,9 +1008,7 @@ pub(crate) fn computed_part(expression: &BoundExpression) -> &BoundExpression {
 fn constant_truth(expression: &BoundExpression, visited: &mut usize) -> Option<bool> {
     *visited += 1;
     match &expression.kind {
-        BoundExpressionKind::Literal(Value::Integer(value)) => {
-            (0..=i64::from(i32::MAX)).contains(value).then_some(*value != 0)
-        }
+        BoundExpressionKind::Literal(Value::Integer(value)) => is_small(*value).then_some(*value != 0),
         BoundExpressionKind::Binary { operator: operator @ (BinaryOperator::And | BinaryOperator::Or), left, right } => {
             decisive_side(*operator, left, right, visited).1
         }
@@ -1020,16 +1016,24 @@ fn constant_truth(expression: &BoundExpression, visited: &mut usize) -> Option<b
     }
 }
 
-/// The name that an expression is, behind any COLLATE, where no table stands before it.
-fn bare_name(expression: &Expression) -> Option<(&ColumnReference, Span)> {
+/// Whether an expression is a name, behind any COLLATE, where no table stands before it.
+fn is_bare_name(expression: &Expression) -> bool {
     let mut inner = expression;
     while let ExpressionKind::Collate { operand, .. } = &inner.kind {
         inner = operand;
     }
-    match &inner.kind {
-        ExpressionKind::Column(reference) if reference.table.is_none() => Some((reference, inner.span)),
-        _ => None,
+    matches!(&inner.kind, ExpressionKind::Column(reference) if reference.table.is_none())
+}
+
+/// A bound expression without the COLLATE that is written around it. One that came in with an alias stays.
+fn behind_collation<'t>(bound: &'t BoundExpression, written: &Expression) -> &'t BoundExpression {
+    let (mut bound, mut written) = (bound, written);
+    while let (BoundExpressionKind::Collate(inner), ExpressionKind::Collate { operand, .. }) =
+        (&bound.kind, &written.kind)
+    {
+        (bound, written) = (inner, operand);
     }
+    bound
 }
 
 /// How many values an expression gives, as its text tells it. `None` for a star, which only the schema counts.

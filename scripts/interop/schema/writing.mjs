@@ -8,6 +8,7 @@ const punctuation = new Set(['(', ')', ',', ';', '.']);
 
 export const newNames = [
   'n1', 'n2', 'a', 'b', 'T', '"q n"', '"q""n"', '[b k]', '`t k`', "'s t'", 'é', '"order"', 'order', '"n1"', '[a]', 'sqlite_n',
+  '"x.y"',
 ];
 
 export const constraintNames = ['c1', 'C1', '"c 2"', '[c3]', "'c4'", `"c'5"`];
