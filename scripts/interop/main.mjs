@@ -25,6 +25,8 @@ import { plannerChangeCases } from './cases/planner/changes.mjs';
 import { plannerExpressionCases } from './cases/planner/expressions.mjs';
 import { plannerLockCases } from './cases/planner/locks.mjs';
 import { plannerQueryCases } from './cases/planner/queries.mjs';
+import { plannerRowProgramSessionCases } from './cases/planner/row_program_sessions.mjs';
+import { plannerRowProgramCases } from './cases/planner/row_programs.mjs';
 import { plannerStatementCases } from './cases/planner/statements.mjs';
 import { rowCases } from './cases/rows.mjs';
 import { schemaCases } from './cases/schema.mjs';
@@ -66,6 +68,8 @@ const cases = [
   ...plannerExpressionCases,
   ...plannerQueryCases,
   ...plannerChangeCases,
+  ...plannerRowProgramCases,
+  ...plannerRowProgramSessionCases,
   ...plannerLockCases,
   ...plannerStatementCases,
 ];

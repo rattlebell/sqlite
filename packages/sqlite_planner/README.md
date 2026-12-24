@@ -11,9 +11,10 @@ so can the lines of a plan. Treat them as you treat the statement and the schema
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
 This version plans a query over one table by its rowid or by a scan, and what needs no table. It plans INSERT, UPDATE,
-and DELETE over a stored table, with every index, constraint, and conflict clause. Everything else is an `Err` of the
-kind `Unsupported`, which names what is missing: of a change, triggers, foreign keys that are enforced, ON CONFLICT,
-RETURNING, UPDATE with FROM, and a view or a virtual table as its target.
+and DELETE over a stored table, with every index, constraint, and conflict clause, with its triggers, and with foreign
+keys and their actions where the connection enforces them. Everything else is an `Err` of the kind `Unsupported`, which
+names what is missing: of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a virtual table as its
+target.
 
 ## Example
 
@@ -93,6 +94,13 @@ name each other are written anew wherever they are named, with 1,000,000 express
   these. So rows without ORDER BY can come in another order, and with LIMIT other rows come: `SELECT b FROM ix LIMIT 1`
   over `ix(a, b UNIQUE, c)` reads the index in SQLite and the table here. It also sorts where the rowid or an equality
   in WHERE gives the order already.
+- **A trigger under UPDATE OR REPLACE.** Where a new entry of an index makes such an UPDATE remove another row, SQLite
+  holds the row that it changes in place, and a DELETE trigger that writes the same table fails with `constraint
+  failed`. The machine has no such lock, so the statement is `Unsupported` here as soon as a trigger could do that.
+- **A key that is taken again.** Where REPLACE makes an UPDATE of a table WITHOUT ROWID remove a row, and what that sets
+  off puts another row under the same key, the statement fails with `UNIQUE constraint failed`, as every such change
+  does. For a primary key of several columns SQLite 3.55.0 misses that row: it writes over it and leaves its entries in
+  the other indexes, which `PRAGMA integrity_check` reports.
 - **The terms of WHERE.** Where WHERE compares a column by equality with a constant, SQLite puts the constant in the
   place of the column in its other terms, and it asks for the terms of a row equality behind all others. So another
   error can come first, a function can be called more or less often, and one side can fail where the other gives an

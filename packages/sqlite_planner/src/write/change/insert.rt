@@ -12,6 +12,7 @@ use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::change::{InsertPlan, InsertWork, NewRowid, NewRows, NewValue, RowSource};
 use crate::plan::select::SelectPlan;
 use crate::write::change::checks::NewRow;
+use crate::write::change::effects::{ChangeImages, ChangeSide};
 use crate::write::change::row::RowUse;
 use crate::write::change::sequence::Sequence;
 use crate::write::change::target::OpenedTable;
@@ -31,8 +32,7 @@ struct GivenRow {
 impl RoutineWriter<'_> {
     /// `sqlite3Insert` in `insert.c`.
     pub(crate) fn write_insert(&mut self, insert: &InsertPlan) -> Result<(), PlanError> {
-        let sequences = insert.sequences.as_ref();
-        let sequence = sequences.map(|table| self.begin_sequence(table, &insert.target)).transpose()?;
+        let sequence = insert.sequences.as_ref().map(|_| self.sequence_of(&insert.target)).transpose()?;
         match &insert.work {
             InsertWork::Copy(copy) => self.copy_table(&insert.target, copy, sequence)?,
             InsertWork::Rows { copy_if_empty, rows } => {
@@ -41,9 +41,6 @@ impl RoutineWriter<'_> {
                 }
                 self.insert_rows(&insert.target, rows, sequence)?;
             }
-        }
-        if let Some(sequence) = sequence {
-            self.end_sequence(sequence);
         }
         Ok(())
     }
@@ -141,11 +138,63 @@ impl RoutineWriter<'_> {
                 NewValue::Kept => return Err(PlanErrorKind::Inconsistent.into()),
             }
         }
+        let effects = &rows.effects;
+        let images = self.change_images(effects, target.table.columns.len())?;
+        if let Some(images) = images.as_ref().filter(|_| !effects.before.is_empty()) {
+            self.run_before_insert(target, rows, &registers, given, images)?;
+        }
         self.write_rowid(target, rows, &registers, given, sequence)?;
 
         let new = NewRow { target, registers: &registers, old: None, skipped: given.next_row };
         let records = self.check_row(&new, &rows.checks)?;
-        self.put_row(target, &registers, &records, RowUse::Insert)
+        if let Some(images) = &images {
+            self.copy_new_image(images, &target.table, &registers)?;
+            self.check_keys(effects, images, ChangeSide::New)?;
+        }
+        self.put_row(target, &registers, &records, RowUse::Insert)?;
+        if let Some(images) = &images {
+            self.run_programs(effects.after.iter().copied(), images, given.next_row)?;
+        }
+        Ok(())
+    }
+
+    /// Runs the BEFORE triggers over what is known of a new row by then: the values that the statement gives,
+    /// converted, and -1 for a rowid that the table is still to choose. None of that goes into the table.
+    fn run_before_insert(
+        &mut self,
+        target: &OpenedTable,
+        rows: &NewRows,
+        registers: &RowRegisters,
+        given: GivenRow,
+        images: &ChangeImages,
+    ) -> Result<(), PlanError> {
+        let shown = self.row_registers(&target.table)?;
+        if let Some(rowid) = shown.rowid {
+            let chosen = Instruction::Load { value: Value::Integer(-1), into: rowid.into() };
+            // A value of the statement is computed twice, here and where the row goes in.
+            let is_given = match &rows.rowid {
+                Some(NewRowid::Computed(value)) => self.write_value(value, rowid).map(|()| true)?,
+                Some(NewRowid::Given(place)) => self.copy_given(given, *place, rowid).map(|()| true)?,
+                Some(NewRowid::Chosen) | None => false,
+            };
+            if is_given {
+                let has_value = self.code.label();
+                let condition = Condition::NoNull { registers: rowid.into() };
+                self.code.push(Instruction::JumpIf { condition, to: has_value });
+                self.code.push(chosen);
+                self.code.place(has_value);
+                self.code.push(Instruction::RequireInteger { register: rowid, otherwise: None });
+            } else {
+                self.code.push(chosen);
+            }
+        }
+        for (from, into) in registers.columns.iter().zip(shown.columns.iter()) {
+            self.code.push(Instruction::Copy { from: (*from).into(), into: (*into).into() });
+        }
+        let new = NewRow { target, registers: &shown, old: None, skipped: given.next_row };
+        self.show_before_change(&new)?;
+        self.copy_new_image(images, &target.table, &shown)?;
+        self.run_programs(rows.effects.before.iter().copied(), images, given.next_row)
     }
 
     /// The rowid of a new row, which the table chooses in place of NULL.

@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+
+//! What rests on all changes of a statement together, those in the programs among them.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{BoundRowProgram, BoundTable, RowProgramId, RowProgramOrigin};
+
+use crate::choose::change::effects::keys::is_same_table;
+use crate::choose::Chooser;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::change::{ChangePlan, DeletePlan, InsertWork, Resolution, RowCheck};
+use crate::plan::row_program::{EffectsPlan, RowProgramPlan, SequencePlan, StepPlan};
+
+/// Goes from a change to those in the programs that it sets off, in the order in which SQLite writes them. It comes to
+/// each program once, as `getRowTrigger` in `trigger.c` does.
+struct ChangeWalk<'p> {
+    chooser: &'p Chooser<'p>,
+    programs: &'p [RowProgramPlan],
+    bound: &'p [BoundRowProgram],
+    is_seen: Vec<bool>,
+    /// What is still to be looked at, the next one last.
+    open: Vec<Open<'p>>,
+}
+
+enum Open<'p> {
+    Change(&'p ChangePlan),
+    Program(RowProgramId),
+}
+
+impl<'p> Iterator for ChangeWalk<'p> {
+    type Item = &'p ChangePlan;
+
+    fn next(&mut self) -> Option<&'p ChangePlan> {
+        loop {
+            match self.open.pop()? {
+                Open::Change(change) => {
+                    let set_off = self.set_off_by(change);
+                    self.open.extend(set_off.into_iter().rev().map(Open::Program));
+                    return Some(change);
+                }
+                Open::Program(id) => {
+                    let is_seen = self.is_seen.get_mut(id.position())?;
+                    if !std::mem::replace(is_seen, true) {
+                        let steps = self.programs.get(id.position())?.steps.iter().rev();
+                        self.open.extend(steps.filter_map(|step| match step {
+                            StepPlan::Change(change) => Some(Open::Change(change)),
+                            StepPlan::Query(_) => None,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl ChangeWalk<'_> {
+    /// The programs of a change, in the order in which SQLite comes to them.
+    fn set_off_by(&self, change: &ChangePlan) -> Vec<RowProgramId> {
+        let target = change.target();
+        match change {
+            ChangePlan::Insert(insert) => match &insert.work {
+                InsertWork::Copy(_) => Vec::new(),
+                InsertWork::Rows { rows, .. } => {
+                    let replaced = self.set_off_by_removal(target, &rows.checks.replaced);
+                    [rows.effects.before.clone(), replaced, rows.effects.after.clone()].concat()
+                }
+            },
+            ChangePlan::Update(update) => {
+                // SQLite asks which old columns the triggers read before anything else.
+                let triggers = self.triggers_in_order(target, &update.effects);
+                let replaced = self.set_off_by_removal(target, &update.checks.replaced);
+                triggers.into_iter().chain(replaced).chain(update.effects.actions()).collect()
+            }
+            ChangePlan::Delete(DeletePlan::Clear { .. }) => Vec::new(),
+            ChangePlan::Delete(DeletePlan::Rows { effects, .. }) => self.set_off_by_removal(target, effects),
+        }
+    }
+
+    fn set_off_by_removal(&self, target: &BoundTable, effects: &EffectsPlan) -> Vec<RowProgramId> {
+        self.triggers_in_order(target, effects).into_iter().chain(effects.actions()).collect()
+    }
+
+    /// The triggers before and behind a change, in the one order that the table has them in. `sqlite3TriggerColmask`.
+    fn triggers_in_order(&self, target: &BoundTable, effects: &EffectsPlan) -> Vec<RowProgramId> {
+        let mut triggers = [&effects.before[..], &effects.after[..]].concat();
+        if !effects.before.is_empty() && !effects.after.is_empty() {
+            let of_table = self.chooser.catalog.triggers_of(target.database, &target.table.name);
+            triggers.sort_by_cached_key(|id| {
+                let origin = self.bound.get(id.position()).map(|program| &program.origin);
+                of_table.iter().position(|(home, known)| {
+                    matches!(origin, Some(RowProgramOrigin::Trigger { database, trigger })
+                        if database == home && Arc::ptr_eq(trigger, known))
+                })
+            });
+        }
+        triggers
+    }
+}
+
+impl Chooser<'_> {
+    fn walk<'p>(
+        &'p self,
+        open: Vec<Open<'p>>,
+        programs: &'p [RowProgramPlan],
+        bound: &'p [BoundRowProgram],
+    ) -> ChangeWalk<'p> {
+        ChangeWalk { chooser: self, programs, bound, is_seen: vec![false; programs.len()], open }
+    }
+
+    /// The tables with AUTOINCREMENT that the statement puts rows into. SQLite writes their rows of `sqlite_sequence`
+    /// when all is done, so this order shows in the rowids there. `autoIncBegin` in `insert.c`.
+    pub(crate) fn sequences(
+        &self,
+        change: &ChangePlan,
+        programs: &[RowProgramPlan],
+        bound: &[BoundRowProgram],
+    ) -> Vec<SequencePlan> {
+        let mut found: Vec<SequencePlan> = Vec::new();
+        for change in self.walk(vec![Open::Change(change)], programs, bound) {
+            let ChangePlan::Insert(insert) = change else { continue };
+            let Some(sequences) = &insert.sequences else { continue };
+            if !found.iter().any(|known| is_same_table(&known.target, &insert.target)) {
+                found.push(SequencePlan { target: Arc::clone(&insert.target), sequences: Arc::clone(sequences) });
+            }
+        }
+        found
+    }
+
+    /// Refuses an UPDATE OR REPLACE whose removed rows set off a change of the very table. SQLite locks the tree of the
+    /// table for that time and ends such a statement with `constraint failed`, and the machine has no such lock.
+    /// `OP_CursorLock` in `sqlite3GenerateConstraintChecks`.
+    pub(crate) fn refuse_locked_updates(
+        &self,
+        change: &ChangePlan,
+        programs: &[RowProgramPlan],
+        bound: &[BoundRowProgram],
+    ) -> Result<(), PlanError> {
+        for change in self.walk(vec![Open::Change(change)], programs, bound) {
+            let ChangePlan::Update(update) = change else { continue };
+            let locks = |step: &RowCheck| {
+                matches!(step, RowCheck::Entry { if_taken: Some(Resolution::Replace), .. })
+            };
+            let replaced = &update.checks.replaced;
+            if !replaced.has_triggers() || !update.checks.steps.iter().any(locks) {
+                continue;
+            }
+            let mut under_lock = self.walk(replaced.programs().map(Open::Program).collect(), programs, bound);
+            if under_lock.any(|change| is_same_table(change.target(), &update.target)) {
+                let unsupported = "a trigger that changes the table of an UPDATE OR REPLACE while it removes a row";
+                return Err(PlanErrorKind::Unsupported(unsupported).into());
+            }
+        }
+        Ok(())
+    }
+}
