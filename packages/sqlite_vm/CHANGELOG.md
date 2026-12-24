@@ -8,6 +8,12 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 
 - add Bloom filters (#20)
 
+### Fixes
+
+- give the message of SQLite for every failure (#24)
+  - A `CallError` that comes from another error has the text that SQLite prints for its code, such as `database is locked`
+    or `database disk image is malformed`. The error itself still says what happened.
+
 ## 0.2.0
 
 ### Breaking changes

@@ -115,8 +115,8 @@ The machine:
   ends.
 - `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`. `is_in_transaction` answers whether a
   transaction begun by hand is open, and `set_defer_foreign_keys` is the pragma of that name.
-- `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`. The error itself names nothing of
-  the database: the text for the person who wrote the statement is `message`.
+- `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`. The error itself says what the
+  machine met and names nothing of the database: the text of SQLite for the person who wrote the statement is `message`.
 
 Functions, which are closures that the caller hands to the builder with their name in SQL, by `scalar_call` and
 `accumulator`: a `ScalarFunction` gives a value, an `AggregateFunction` an `Accumulator`, and a `WindowFunction` a
