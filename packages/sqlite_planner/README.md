@@ -10,12 +10,13 @@ so can the lines of a plan. Treat them as you treat the statement and the schema
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
-This version plans a query over one table by its rowid, by an index, or by a scan, as SQLite chooses, and what needs no
-table. It plans INSERT, UPDATE, and DELETE over a stored table, with every index, constraint, and conflict clause, with
-its triggers, and with foreign keys and their actions where the connection enforces them. It plans every CREATE, DROP,
-and ALTER TABLE, REINDEX, VACUUM, and EXPLAIN of all these. Everything else is an `Err` of the kind `Unsupported`, which
-names what is missing: of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a virtual table as its
-target, and one whole statement, ANALYZE.
+This version plans a query over up to 64 stored tables, with every kind of join but RIGHT and FULL JOIN, by rowids, by
+indexes, and by the key of a table WITHOUT ROWID, as SQLite chooses, and what needs no table. More tables are the error
+`TooManyTables`. It plans INSERT, UPDATE, and DELETE over a stored table, with every index, constraint, and conflict
+clause, with its triggers, and with foreign keys and their actions where the connection enforces them. It plans every
+CREATE, DROP, and ALTER TABLE, REINDEX, VACUUM, and EXPLAIN of all these. Everything else is an `Err` of the kind
+`Unsupported`, which names what is missing: of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a
+virtual table as its target, and one whole statement, ANALYZE.
 
 ## Example
 
@@ -166,17 +167,20 @@ statement and of all the triggers and actions that it sets off have 5,000,000 su
 the tables that a VACUUM copies. A part is a column of a row, a term of an entry, or an old column that a trigger reads,
 and a search or a scan has some for each column of the key, of the table, and of the index it reads. SQLite ends at
 250,000,000 instructions. What a statement repeats of the texts and BLOBs of the schema, such as a long DEFAULT for each
-index, each step of a trigger, and each foreign key that sets it, or a long name in each message and each line of the
-plan, has 250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`. The same bound holds for the lines of an
-EXPLAIN, whose instructions each name the whole key that they work with.
+index, each step of a trigger, and each foreign key that sets it, or a long name in each message and in the line of the
+plan for each table that is joined, has 250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`. The same
+bound holds for the lines of an EXPLAIN, whose instructions each name the whole key that they work with.
 
 ## What differs from SQLite
 
-- **This version** searches by no index for OR, LIKE, or GLOB, skips no first column of an index, and builds no index
-  for a single statement. So rows without ORDER BY can come in another order there, and with LIMIT other rows. An UPDATE
-  in a trigger for which SQLite searches by several indexes for OR reads its table there first, so a later INSERT from a
-  query into the same table, in the same trigger, gathers its rows, where this version does not. It shows where that
-  query ends the trigger by `RAISE(IGNORE)`.
+- **This version** searches by no index for OR, LIKE, or GLOB, takes no skip scan, builds no automatic index and no
+  Bloom filter, and turns no EXISTS into a join. SQLite can choose other loops by each of these, so rows without
+  ORDER BY can come in another order there, and with LIMIT other rows. An UPDATE in a trigger for which SQLite searches
+  by several indexes for OR reads its table there first, so a later INSERT from a query into the same table, in the same
+  trigger, gathers its rows, where this version does not. It shows where that query ends the trigger by
+  `RAISE(IGNORE)`.
+- **LEFT JOIN.** Where a LEFT JOIN is made an inner one, a constant call behind COLLATE in a list of its ON is computed
+  before the loops, so it can fail where SQLite never reaches it.
 - **A virtual column of the type ANY.** SQLite ends some queries over an index with such a column of a STRICT table by
   `internal query planner error`. This package answers them.
 - **A key that is taken again.** Where REPLACE makes an UPDATE of a table WITHOUT ROWID remove a row, and what that sets

@@ -4,9 +4,7 @@
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_functions::SchemaPlace;
-use rattlebell__sqlite_schema::{
-    BoundColumn, BoundTable, Column, ColumnIndex, RowField, SourceId, Table,
-};
+use rattlebell__sqlite_schema::{BoundColumn, BoundTable, Column, ColumnIndex, RowField, SourceId, Table};
 use rattlebell__sqlite_vm::{Affinity, Condition, Instruction, JoinCursor, Register, StrictColumn, TreeCursor};
 
 use crate::error::{PlanError, PlanErrorKind};
@@ -15,7 +13,7 @@ use crate::plan::loops::place_in_entry;
 use crate::plan::statement::PlannedExpression;
 use crate::write::expression::definition::own_bytes;
 use crate::write::routine::RoutineWriter;
-use crate::write::scope::{Definition, EntryRow, RecordPlace, RowPlace, TableRow};
+use crate::write::scope::{ComputedEntry, Definition, EntryRow, RecordPlace, RowPlace, TableRow};
 
 /// The levels that a generated column takes beside those of its expression, by the measure of
 /// `BoundExpression::levels`.
@@ -29,12 +27,40 @@ impl RoutineWriter<'_> {
             return Ok(());
         }
         if let (Some(entry), RowField::Column(place)) = (self.scope.entry(column.row), column.field) {
-            let (cursor, column) = (entry.into(), place.position());
-            self.code.push(Instruction::Column { cursor, column, missing: Value::Null, into });
-            return Ok(());
+            return self.write_computed_column(entry, place.position(), into);
         }
         let row = self.scope.row(column.row)?.clone();
         self.write_field(&row, column.field, into)
+    }
+
+    /// Reads an expression that an entry holds. On the row of NULLs of a LEFT JOIN there is no entry, and the
+    /// expression can have a value all the same, so that it is computed there. `sqlite3IndexedExprLookup`.
+    #[inline(never)]
+    fn write_computed_column(&mut self, entry: ComputedEntry, column: usize, into: Register) -> Result<(), PlanError> {
+        let read = Instruction::Column { cursor: entry.cursor.into(), column, missing: Value::Null, into };
+        let row = self.scope.source(entry.source)?.clone();
+        let RowPlace::Entry(found) = &row.place else { return Err(PlanErrorKind::Inconsistent.into()) };
+        if !found.can_lack_row {
+            self.code.push(read);
+            return Ok(());
+        }
+        let bound = row.table.indexes.get(found.index).ok_or(PlanErrorKind::Inconsistent)?;
+        let definition = bound.expressions.get(column).and_then(Option::as_ref).ok_or(PlanErrorKind::Inconsistent)?;
+        if !self.statement.definitions.has_values_for(&row.table, definition)? {
+            return Ok(());
+        }
+        let (without_row, done) = (self.code.label(), self.code.label());
+        let condition = Condition::OnNullRow { cursor: entry.cursor.into() };
+        self.code.push(Instruction::JumpIf { condition, to: without_row });
+        self.code.push(read);
+        self.code.push(Instruction::Jump { to: done });
+        self.code.place(without_row);
+        let own_row = Definition { row: row.clone(), place: SchemaPlace::Index };
+        self.without_constants(|writer| {
+            writer.write_defined(definition, own_row, |writer, value| writer.write_value(value, into))
+        })?;
+        self.code.place(done);
+        Ok(())
     }
 
     /// Reads the rowid or a column of a row, wherever that stands.
@@ -76,19 +102,31 @@ impl RoutineWriter<'_> {
         if let Some(fixed) = fixed {
             // `exprPartidxExprLookup`.
             self.statement.definitions.count_expression(&fixed.value)?;
-            self.write_value(&fixed.value, into)?;
-            let affinities = vec![fixed.affinity];
-            self.code.push(Instruction::ApplyAffinity { registers: into.into(), affinities });
-            return Ok(());
+            let write_fixed = |writer: &mut Self| {
+                writer.write_value(&fixed.value, into)?;
+                let affinities = vec![fixed.affinity];
+                writer.code.push(Instruction::ApplyAffinity { registers: into.into(), affinities });
+                Ok(())
+            };
+            if !found.can_lack_row {
+                return write_fixed(self);
+            }
+            return self.write_unless_on_null_row(found.entry.into(), into, |writer| {
+                writer.without_constants(write_fixed)
+            });
         }
         let bound = row.table.indexes.get(found.index).ok_or(PlanErrorKind::Inconsistent)?;
         if let Some(column) = place_in_entry(&row.table, &bound.index, field) {
             let cursor = found.entry.into();
             self.code.push(Instruction::Column { cursor, column, missing: Value::Null, into });
-            if let RowField::Column(column) = field {
-                self.push_real(column_of(&row.table.table, column)?, into);
+            let RowField::Column(column) = field else { return Ok(()) };
+            let definition = column_of(&row.table.table, column)?;
+            if definition.is_stored() {
+                self.push_real(definition, into);
+                return Ok(());
             }
-            return Ok(());
+            // To SQLite the entry holds the expression of a virtual column, and its value is made one of the column.
+            return self.push_type_of(&row.table.table, definition, into);
         }
         let RowField::Column(column) = field else { return Err(PlanErrorKind::Inconsistent.into()) };
         self.write_column_of_table(row, found.row.as_ref(), column, into)
