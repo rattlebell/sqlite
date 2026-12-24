@@ -2,15 +2,317 @@
 
 //! What an INSERT means. `sqlite3Insert` in `insert.c`.
 
-use rattlebell__sqlite_syntax::Insert;
+use std::sync::Arc;
 
-use crate::binder::Binder;
-use crate::bound::change::BoundInsert;
-use crate::error::{SchemaError, SchemaErrorKind};
+use rattlebell__sqlite_syntax::{
+    ConflictAction, Expression, Insert, InsertQuery, InsertSource, InsertTarget, Name, ResultColumn, SelectCore,
+};
+
+use crate::bind::access::Permission;
+use crate::bind::column::is_rowid_name;
+use crate::bind::foreign_key::KeyChange;
+use crate::bind::query::check_written_change;
+use crate::bind::result_name::numbered_column;
+use crate::bind::target::{ChangeEvent, Target};
+use crate::binder::{Binder, Place, Scope};
+use crate::bound::change::{BoundInsert, InsertedRows, InsertedValue, RowEffects};
+use crate::bound::expression::{BoundExpressionKind, RowReference};
+use crate::bound::query::{BoundCore, BoundResultColumn, BoundSelect};
+use crate::definition::names::NameKey;
+use crate::definition::table::{ColumnIndex, ColumnValue, Table};
+use crate::environment::Action;
+use crate::error::name::NameFault;
+use crate::error::row_change::RowChangeFault;
+use crate::error::SchemaError;
+use crate::walk::ChangeStatement;
+
+/// An INSERT of a statement or of a trigger.
+pub(crate) struct InsertParts<'a> {
+    pub(crate) target: &'a InsertTarget,
+    /// `None` for `DEFAULT VALUES`.
+    pub(crate) query: Option<&'a InsertQuery>,
+    pub(crate) conflict: Option<ConflictAction>,
+    pub(crate) returning: &'a [ResultColumn],
+}
+
+/// Where the columns of a target take their values from.
+struct InsertedColumns {
+    /// For each column the place of its value.
+    given: Vec<Option<usize>>,
+    /// The place of the rowid.
+    rowid: Option<usize>,
+}
 
 impl<'a> Binder<'a> {
-    /// An INSERT of a statement, with all that it sets off.
-    pub(crate) fn prepare_insert(&mut self, _insert: &'a Insert) -> Result<BoundInsert, SchemaError> {
-        Err(SchemaErrorKind::Unfinished.into())
+    /// An INSERT of a statement, with all that it sets off, or `None` where the authorizer leaves it out.
+    pub(crate) fn prepare_insert(&mut self, insert: &'a Insert) -> Result<Option<BoundInsert>, SchemaError> {
+        check_written_change(ChangeStatement::Insert(insert), self.text.bytes)?;
+        let query = match &insert.source {
+            InsertSource::Query(query) => Some(query),
+            InsertSource::DefaultValues => None,
+        };
+        let target = &insert.target;
+        let parts = InsertParts { target, query, conflict: target.conflict, returning: &insert.returning };
+        let bound = self.within_change(&insert.with, |binder| binder.bind_insert(parts));
+        self.bind_row_programs(bound)
     }
+
+    /// The same for one that a trigger can hold too.
+    pub(crate) fn bind_insert(&mut self, parts: InsertParts<'a>) -> Result<Option<BoundInsert>, SchemaError> {
+        let InsertParts { target: written, query, conflict, returning } = parts;
+        let named = self.name_target(&written.table, None)?;
+        let action = Action::Insert { table: named.name };
+        if self.authorize(action, Some(named.database))? == Permission::Ignored {
+            return Ok(None);
+        }
+        let target = self.open_target(named, ChangeEvent::Insert, !returning.is_empty())?;
+        let triggers = target.triggers_for(ChangeEvent::Insert);
+        let listed = match &written.columns[..] {
+            [] => None,
+            columns => Some(listed_columns(&target, columns)?),
+        };
+        let (rows, count) = self.bind_inserted_rows(query)?;
+        let columns = match listed {
+            Some(listed) if count == written.columns.len() => listed,
+            Some(_) => {
+                let columns = written.columns.len();
+                return Err(RowChangeFault::ValuesForColumns { values: count, columns }.into());
+            }
+            None => {
+                let can_transfer = triggers.is_empty() && returning.is_empty();
+                self.columns_in_order(&target, query.filter(|_| can_transfer), conflict, count)?
+            }
+        };
+        let clauses = query.map_or(&[][..], |query| &query.upserts);
+        let clauses = self.read_upserts(&target, clauses, columns.rowid.is_some(), conflict)?;
+        self.require_defaults(&target, &columns);
+
+        let is_single = matches!(&rows, InsertedRows::Defaults) || query.is_some_and(|query| single_row(query).is_some());
+        let mut is_alone = is_single
+            && !self.row_work.is_in_program()
+            && triggers.is_empty()
+            && returning.is_empty()
+            && !clauses.replaces;
+        for clause in &clauses.applied {
+            is_alone = is_alone && !self.upsert_sets_off(&target, clause)?;
+        }
+        let change = KeyChange::Insert { is_alone };
+        let effects = self.begin_effects(&target, triggers, change, conflict)?;
+        self.require_replaced_nulls(&target, conflict, |_| true)?;
+        let replaced = if clauses.replaces { self.replaced_effects(&target)? } else { RowEffects::default() };
+        let upserts = self.bind_upserts(&target, clauses.applied)?;
+        let returning = self.bind_returning(&target, RowReference::New, returning)?;
+        Ok(Some(BoundInsert {
+            target: self.bind_target(&target, None)?,
+            source: target.id,
+            rows,
+            values: inserted_values(&target, &columns),
+            // The column that is another name of the rowid has the value already.
+            rowid: columns.rowid.filter(|_| alias_of(&target).is_none()),
+            conflict,
+            upserts,
+            effects: self.end_effects(&target, effects)?,
+            replaced,
+            returning,
+        }))
+    }
+
+    /// The rows with how many values each has.
+    fn bind_inserted_rows(
+        &mut self,
+        query: Option<&'a InsertQuery>,
+    ) -> Result<(InsertedRows, usize), SchemaError> {
+        let Some(query) = query else {
+            return Ok((InsertedRows::Defaults, 0));
+        };
+        let select = match single_row(query) {
+            Some(row) => self.bind_inserted_row(row)?,
+            None => {
+                let select = self.prepare_results(&query.select)?.select;
+                // SQLite writes the program of the query before it counts.
+                self.end_late_faults()?;
+                select
+            }
+        };
+        let count = select.columns.len();
+        Ok((InsertedRows::Query(Box::new(select)), count))
+    }
+
+    /// `VALUES (…)` with a single row, which is no query for SQLite: nobody is asked for a SELECT, and no aggregate and no
+    /// WITH of its own is in reach.
+    fn bind_inserted_row(&mut self, row: &'a [Expression]) -> Result<BoundSelect, SchemaError> {
+        let values = self.over_rows(Scope::new(Place::Statement), |binder| {
+            row.iter().map(|value| binder.bind_clause(value).map(|value| *value)).collect::<Result<Vec<_>, _>>()
+        })?;
+        let columns = values.iter().enumerate().map(|(place, value)| BoundResultColumn {
+            name: numbered_column(place),
+            declared_type: None,
+            affinity: value.affinity,
+            collation: value.collation.clone(),
+        });
+        Ok(BoundSelect {
+            columns: columns.collect(),
+            first: BoundCore::Values(vec![values]),
+            compounds: Vec::new(),
+            compound_collations: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            recursion: None,
+        })
+    }
+
+    /// The columns of an INSERT that names none: all but the hidden and the generated ones, in their order. `transfer` is
+    /// the query where the rows of a whole table may come from it, which SQLite takes with the generated columns of its
+    /// star.
+    fn columns_in_order(
+        &mut self,
+        target: &Target<'a>,
+        transfer: Option<&'a InsertQuery>,
+        conflict: Option<ConflictAction>,
+        count: usize,
+    ) -> Result<InsertedColumns, SchemaError> {
+        let columns = &target.visible.columns;
+        if count == 0 {
+            return Ok(InsertedColumns { given: vec![None; columns.len()], rowid: None });
+        }
+        let table = target.table();
+        let is_written: Vec<bool> = (0..columns.len())
+            .map(|place| !columns[place].is_hidden && !table.is_some_and(|table| table.columns[place].is_generated()))
+            .collect();
+        let written_count = is_written.iter().filter(|is_written| **is_written).count();
+        let is_transfer = match (table, transfer) {
+            (Some(table), Some(query)) if count != written_count => {
+                self.is_transfer(target.database, table, &query.select, conflict)?
+            }
+            _ => false,
+        };
+        if count != written_count && !is_transfer {
+            let (table, columns) = (target.label(), written_count);
+            return Err(RowChangeFault::ValuesForTable { table, columns, values: count }.into());
+        }
+        let mut next = 0;
+        let mut given = Vec::with_capacity(columns.len());
+        for is_written in is_written {
+            given.push(is_written.then_some(next));
+            next += usize::from(is_written || is_transfer);
+        }
+        let rowid = alias_of(target).and_then(|alias| given[alias.position()]);
+        Ok(InsertedColumns { given, rowid })
+    }
+
+    /// Notes the fault of a DEFAULT that the rows take. Of several, SQLite shows that of the last column.
+    fn require_defaults(&mut self, target: &Target<'a>, columns: &InsertedColumns) {
+        let Some(table) = target.table() else {
+            return;
+        };
+        for (place, given) in columns.given.iter().enumerate().rev() {
+            if given.is_some() || table.rowid_alias() == Some(ColumnIndex::new(place)) {
+                continue;
+            }
+            if let Err(fault) = self.require_default(target, table, place) {
+                self.note_late_fault(fault);
+            }
+        }
+    }
+
+    /// Refuses a DEFAULT that SQLite took with the table and that gives no value here.
+    fn require_default(
+        &mut self,
+        target: &Target<'a>,
+        table: &'a Arc<Table>,
+        place: usize,
+    ) -> Result<(), SchemaError> {
+        let ColumnValue::Given { default: Some(default) } = &table.columns[place].value else {
+            return Ok(());
+        };
+        self.authorize_default(&default.expression)?;
+        let bound = self.bound_table(target.database, table)?;
+        let Some(value) = &bound.columns[place].value else {
+            return Ok(());
+        };
+        value.try_for_each(|expression, _| match &expression.kind {
+            BoundExpressionKind::MissingFunction { name } => {
+                Err(NameFault::UnknownFunction { function: name.clone() }.into())
+            }
+            BoundExpressionKind::Refused(fault) => Err((**fault).clone()),
+            _ => Ok(()),
+        })
+    }
+
+    /// Looks at each DEFAULT that takes the place of a NULL where a NOT NULL constraint of `REPLACE` meets one.
+    pub(crate) fn require_replaced_nulls(
+        &mut self,
+        target: &Target<'a>,
+        conflict: Option<ConflictAction>,
+        is_written: impl Fn(ColumnIndex) -> bool,
+    ) -> Result<(), SchemaError> {
+        let Some(table) = target.table() else {
+            return Ok(());
+        };
+        for (place, column) in table.columns.iter().enumerate() {
+            let index = ColumnIndex::new(place);
+            let replaces = column.not_null.is_some_and(|own| conflict.unwrap_or(own) == ConflictAction::Replace);
+            if replaces && is_written(index) && table.rowid_alias() != Some(index) {
+                self.require_default(target, table, place)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The only row of a VALUES.
+fn single_row(query: &InsertQuery) -> Option<&[Expression]> {
+    match &query.select.first {
+        SelectCore::Values(rows) if query.select.compounds.is_empty() => match &rows[..] {
+            [row] => Some(row),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The column that is another name of the rowid of a target.
+fn alias_of(target: &Target<'_>) -> Option<ColumnIndex> {
+    target.table().and_then(|table| table.rowid_alias())
+}
+
+/// The columns that an INSERT names. Of two values for one column the first one counts, but of those for the rowid the
+/// last one.
+fn listed_columns(target: &Target<'_>, names: &[Name]) -> Result<InsertedColumns, SchemaError> {
+    let alias = alias_of(target);
+    let has_rowid = target.table().is_none_or(|table| table.has_rowid());
+    let mut columns = InsertedColumns { given: vec![None; target.visible.columns.len()], rowid: None };
+    for (value, name) in names.iter().enumerate() {
+        let name = name.text();
+        let Some(place) = target.visible.columns.find(&NameKey::new(name)) else {
+            if !has_rowid || !is_rowid_name(name) {
+                return Err(RowChangeFault::MissingColumn { table: target.label(), column: name.clone() }.into());
+            }
+            columns.rowid = Some(value);
+            continue;
+        };
+        if target.table().is_some_and(|table| table.columns[place].is_generated()) {
+            let column = target.visible.columns[place].name.clone();
+            return Err(RowChangeFault::InsertedGeneratedColumn { column }.into());
+        }
+        columns.given[place].get_or_insert(value);
+        if alias == Some(ColumnIndex::new(place)) {
+            columns.rowid = Some(value);
+        }
+    }
+    if let Some(alias) = alias {
+        columns.given[alias.position()] = columns.rowid;
+    }
+    Ok(columns)
+}
+
+fn inserted_values(target: &Target<'_>, columns: &InsertedColumns) -> Vec<InsertedValue> {
+    let is_generated =
+        |place: usize| target.table().is_some_and(|table| table.columns[place].is_generated());
+    let values = columns.given.iter().enumerate().map(|(place, given)| match given {
+        Some(value) => InsertedValue::Given(*value),
+        None if is_generated(place) => InsertedValue::Generated,
+        None => InsertedValue::Default,
+    });
+    values.collect()
 }

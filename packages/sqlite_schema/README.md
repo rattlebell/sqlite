@@ -133,8 +133,9 @@ What the caller hands in, an `Environment`:
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. What a bound statement or a `SchemaPlan`
 consists of can hold a function, a collation, or an `f64`, so these types have no comparison; `NewTreeId`, `NewTree`,
-`AddedRow`, `ChangedRow`, `ModuleCall`, the ids, and `RowReference` and `RowField` have one. `Environment` holds
-traits, and `PragmaRows` values, so it has the loose `PartialEq` alone.
+`AddedRow`, `ChangedRow`, `ModuleCall`, the ids, `RowReference`, `RowField`, `InsertedValue`, `UniqueKey`, and
+`RowProgramOrigin` have one. `Environment` holds traits, and `PragmaRows` values, so it has the loose `PartialEq`
+alone.
 
 ## What the packages above can rest on
 
@@ -151,11 +152,17 @@ traits, and `PragmaRows` values, so it has the loose `PartialEq` alone.
   `BoundCollation::require` gives it.
 - **What a definition gets wrong counts late.** SQLite takes a table whose CHECK calls a function that is not there, and
   refuses the INSERT. So such an expression is `BoundExpressionKind::MissingFunction` or `Refused`, and the planner
-  raises the fault once it writes instructions for it. A table with either can still be read.
+  raises the fault once it writes instructions for it. A table with either can still be read. Only the DEFAULTs that an
+  INSERT or an UPDATE takes are judged here.
 - **Generated columns can loop.** SQLite looks for a loop only when it makes a table, so a stored schema can hold one.
   Whoever computes generated columns has to notice, and gives `DefinitionFault::GeneratedColumnLoop`.
+- **A change says what each row sets off.** `RowEffects` names the triggers and the foreign keys in the order of SQLite,
+  apart for a new or changed row, for the row an upsert updates, and in `replaced` for a row that a constraint of
+  REPLACE removes. A foreign key without a parent to look in is there with `None`, and one that the change cannot break
+  is not there.
 - **Programs of rows can repeat.** A trigger that sets itself off is one entry of `PreparedStatement::row_programs`. The
-  depth is counted when it runs, against `SchemaSettings::trigger_depth`.
+  depth is counted when it runs, against `SchemaSettings::trigger_depth`. Only a chain of triggers that is too deep
+  without any repeating is refused here.
 - **Statistics.** This package reads none. ANALYZE writes them, so they have to be read again behind it.
 
 What a connection has to bring:
@@ -196,8 +203,9 @@ their own, since they change no definition.
 - **Trust.** Without `PRAGMA trusted_schema`, a view, a trigger, or another text of the schema can call only functions
   and name only virtual tables that are `Trust::Innocuous`; `Trust::DirectOnly` never stands there.
 - **The authorizer** is asked while a statement is prepared, for the same accesses with the same codes and arguments; the
-  end of this README names where it hears more, less, or another order. `Authorization::Ignore` for a part of a CREATE, a DROP, or an ALTER TABLE leaves the whole statement undone. SQLite
-  can stop half way there, such as with a table whose index has no row.
+  end of this README names where it hears more, less, or another order. `Authorization::Ignore` for a part of a CREATE,
+  a DROP, or an ALTER TABLE leaves the whole statement undone. SQLite can stop half way there, such as with a table
+  whose index has no row.
 - **The schema of a file is hostile.** It comes through the same parser and the same bounds as a statement.
 
 ## Messages that are due elsewhere
@@ -248,6 +256,9 @@ the parser has them:
   runs.
 - **The depth of nested queries.** The height that SQLite gives a query in the ORDER BY of a window or of the arguments
   of an aggregate is not matched, so a few hundred views that nest there are taken up to another count.
+- **`INSERT INTO a SELECT * FROM b HAVING …`** is refused, and so is `b(NOT INDEXED)` in its place. SQLite takes both
+  where it copies the rows of a whole table at once, and then ignores what it did not read.
+- **A subquery in the target of ON CONFLICT** has the authorizer asked for a SELECT. SQLite only compares the target.
 - **Damaged roots.** A table or an index with the root 0, or an index with the root 1, is `invalid rootpage`. SQLite
   takes it, and fails later or reads the wrong tree.
 - **Names in broken UTF-16** hold U+FFFD for a surrogate without its other half.

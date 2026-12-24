@@ -1,0 +1,724 @@
+//! INSERT, UPDATE, and DELETE: where the values come from, what a changed row sets off, and what the authorizer hears.
+
+use std::collections::BTreeSet;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{
+    prepare, Authorization, BoundAssignment, BoundDelete, BoundExpressionKind, BoundForeignKey, BoundInsert,
+    BoundReturning, BoundRowProgram, BoundStatement, BoundStep, BoundUpdate, ChangeTarget, ColumnIndex, ImplicitDelete,
+    InsertedRows, InsertedValue, PreparedStatement, RowEffects, RowField, RowProgramId, RowProgramOrigin, UniqueKey,
+};
+use rattlebell__sqlite_syntax::ConflictAction;
+use rattlebell__sqlite_vm::DatabaseId;
+
+use crate::sqlite_schema::support::{TestAuthorizer, TestConnection};
+
+/// Tables with foreign keys and triggers between them.
+const LINKED: [&str; 10] = [
+    "PRAGMA foreign_keys = ON",
+    "PRAGMA recursive_triggers = ON",
+    "CREATE TABLE p(a INTEGER PRIMARY KEY, b UNIQUE, c)",
+    "CREATE TABLE child(x REFERENCES p(b) ON DELETE CASCADE ON UPDATE SET NULL, y)",
+    "CREATE TABLE held(z REFERENCES p ON DELETE RESTRICT)",
+    "CREATE TABLE log(n)",
+    "CREATE TRIGGER cd AFTER DELETE ON child BEGIN INSERT INTO log VALUES (old.y); END",
+    "CREATE TRIGGER pu BEFORE UPDATE OF c ON p WHEN new.c > old.c BEGIN UPDATE log SET n = (SELECT max(b) FROM p); END",
+    "CREATE VIEW v AS SELECT a, b FROM p",
+    "CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN DELETE FROM log WHERE n = old.b; END",
+];
+
+/// A statement, and what `sqlite3` prints of it under `.auth on` over the same schema, each access once.
+const ACCESSES: &str = r##"INSERT INTO log VALUES (abs(1))
+INSERT 'log' NULL 'main' NULL
+FUNCTION NULL 'abs' NULL NULL
+
+INSERT INTO child VALUES (1, 2)
+INSERT 'child' NULL 'main' NULL
+READ 'p' 'b' 'main' NULL
+
+INSERT INTO p(b) SELECT n FROM log
+INSERT 'p' NULL 'main' NULL
+SELECT NULL NULL NULL NULL
+READ 'log' 'n' 'main' NULL
+READ 'held' 'z' 'main' NULL
+READ 'child' 'x' 'main' NULL
+
+INSERT INTO p VALUES (1, 2, 3) ON CONFLICT (b) DO UPDATE SET c = excluded.c RETURNING a
+INSERT 'p' NULL 'main' NULL
+READ 'p' 'b' 'main' NULL
+UPDATE 'p' 'c' 'main' NULL
+READ 'p' 'c' 'main' 'pu'
+FUNCTION NULL 'max' NULL 'pu'
+READ 'p' 'b' 'main' 'pu'
+UPDATE 'log' 'n' 'main' 'pu'
+SELECT NULL NULL NULL 'pu'
+READ 'p' 'a' 'main' NULL
+READ 'held' 'z' 'main' NULL
+READ 'child' 'x' 'main' NULL
+
+REPLACE INTO p VALUES (1, 2, 3)
+INSERT 'p' NULL 'main' NULL
+READ 'held' 'z' 'main' NULL
+READ 'child' 'x' 'main' NULL
+SELECT NULL NULL NULL NULL
+READ 'p' 'a' 'main' NULL
+DELETE 'child' NULL 'main' NULL
+READ 'p' 'b' 'main' NULL
+INSERT 'log' NULL 'main' 'cd'
+READ 'child' 'y' 'main' 'cd'
+
+UPDATE p SET b = 1
+UPDATE 'p' 'b' 'main' NULL
+READ 'child' 'x' 'main' NULL
+READ 'p' 'b' 'main' NULL
+UPDATE 'child' 'x' 'main' NULL
+
+UPDATE p SET c = 1 WHERE rowid = 1
+UPDATE 'p' 'c' 'main' NULL
+READ 'p' 'a' 'main' NULL
+READ 'p' 'c' 'main' 'pu'
+FUNCTION NULL 'max' NULL 'pu'
+READ 'p' 'b' 'main' 'pu'
+UPDATE 'log' 'n' 'main' 'pu'
+SELECT NULL NULL NULL 'pu'
+
+UPDATE log SET n = b FROM p WHERE p.a = log.n
+UPDATE 'log' 'n' 'main' NULL
+SELECT NULL NULL NULL NULL
+READ 'p' 'b' 'main' NULL
+READ 'p' 'a' 'main' NULL
+READ 'log' 'n' 'main' NULL
+
+DELETE FROM p
+DELETE 'p' NULL 'main' NULL
+READ 'held' 'z' 'main' NULL
+READ 'child' 'x' 'main' NULL
+SELECT NULL NULL NULL NULL
+READ 'p' 'a' 'main' NULL
+DELETE 'child' NULL 'main' NULL
+READ 'p' 'b' 'main' NULL
+INSERT 'log' NULL 'main' 'cd'
+READ 'child' 'y' 'main' 'cd'
+
+DELETE FROM v WHERE a = 1
+DELETE 'v' NULL 'main' NULL
+SELECT NULL NULL NULL 'v'
+READ 'p' 'a' 'main' 'v'
+READ 'p' 'b' 'main' 'v'
+READ 'v' 'a' 'main' 'v'
+READ 'v' 'b' 'main' 'v'
+DELETE 'log' NULL 'main' 'vd'
+READ 'log' 'n' 'main' 'vd'
+READ 'v' 'b' 'main' 'vd'
+
+DELETE FROM child WHERE y IN (SELECT n FROM log)
+DELETE 'child' NULL 'main' NULL
+READ 'log' 'n' 'main' NULL
+READ 'child' 'y' 'main' NULL
+SELECT NULL NULL NULL NULL
+INSERT 'log' NULL 'main' 'cd'
+READ 'child' 'y' 'main' 'cd'
+READ 'p' 'b' 'main' NULL
+
+DROP TABLE p
+DELETE 'sqlite_master' NULL 'main' NULL
+DROP_TABLE 'p' NULL 'main' NULL
+DELETE 'p' NULL 'main' NULL
+READ 'held' 'z' 'main' NULL
+READ 'child' 'x' 'main' NULL
+SELECT NULL NULL NULL NULL
+READ 'p' 'a' 'main' NULL
+DELETE 'child' NULL 'main' NULL
+READ 'p' 'b' 'main' NULL
+INSERT 'log' NULL 'main' 'cd'
+READ 'child' 'y' 'main' 'cd'
+DROP_TRIGGER 'pu' 'p' 'main' NULL
+READ 'sqlite_master' 'name' 'main' NULL
+READ 'sqlite_master' 'type' 'main' NULL
+READ 'sqlite_master' 'tbl_name' 'main' NULL
+UPDATE 'sqlite_master' 'rootpage' 'main' NULL
+READ 'sqlite_master' 'rootpage' 'main' NULL"##;
+
+pub fn run() {
+    check_accesses();
+    check_answers();
+    check_inserted_values();
+    check_transferred_columns();
+    check_upserts();
+    check_assignments();
+    check_unknown_defaults();
+    check_returning();
+    check_views();
+    check_triggers();
+    check_trigger_switches();
+    check_trigger_depth();
+    check_recursion();
+    check_foreign_keys();
+    check_key_order();
+    check_single_rows();
+    check_replaced_rows();
+    check_implicit_delete();
+}
+
+fn check_accesses() {
+    let mut connection = TestConnection::with_schema(&LINKED);
+    connection.authorizer = Some(TestAuthorizer::new(&[]));
+    for block in ACCESSES.split("\n\n") {
+        let mut lines = block.lines();
+        let Some(statement) = lines.next() else {
+            panic!("an empty block");
+        };
+        connection.prepared(statement);
+        let heard = connection.authorizer.as_ref().map(|authorizer| authorizer.take_heard()).unwrap_or_default();
+        let heard: BTreeSet<&str> = heard.iter().map(|access| access.as_str()).collect();
+        assert_eq!(heard, lines.collect::<BTreeSet<&str>>(), "{}", statement);
+    }
+}
+
+/// What an authorizer that does not allow everything leaves of a statement.
+fn check_answers() {
+    let mut connection = TestConnection::with_schema(&LINKED);
+    connection.authorizer = Some(TestAuthorizer::new(&[
+        ("INSERT 'log' NULL 'main' NULL", Authorization::Ignore),
+        ("INSERT 'log' NULL 'main' 'cd'", Authorization::Ignore),
+        ("UPDATE 'p' 'c' 'main' NULL", Authorization::Ignore),
+        ("DELETE 'log' NULL 'main' NULL", Authorization::Ignore),
+        ("READ 'held' 'z' 'main' NULL", Authorization::Ignore),
+        ("UPDATE 'log' 'n' 'main' NULL", Authorization::Deny),
+    ]));
+    assert!(matches!(connection.bound("INSERT INTO log VALUES (nope)"), BoundStatement::Nothing));
+    let trigger = programs_of(&connection.prepared("DELETE FROM child")).remove(0);
+    assert_eq!(trigger, "cd: ");
+
+    let update = update_of(&connection, "UPDATE p SET b = 1, c = 2");
+    assert_eq!(shown_columns(&update.assignments), ["1"]);
+    let update = update_of(&connection, "UPDATE p SET (b, c) = (SELECT 1, 2)");
+    assert_eq!(shown_columns(&update.assignments), ["1, -"]);
+    assert!(update_of(&connection, "UPDATE p SET c = 1").assignments.is_empty());
+
+    assert!(!delete_of(&connection, "DELETE FROM log").may_clear);
+    assert!(delete_of(&connection, "DELETE FROM child").may_clear);
+    // Its key finds no row any more.
+    assert_eq!(shown_keys(&delete_of(&connection, "DELETE FROM p").effects.parent_keys), ["child.0"]);
+    assert_eq!(refusal_of(&connection, "UPDATE log SET n = 1"), "not authorized");
+}
+
+fn check_inserted_values() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)",
+        "CREATE TABLE plain(a, b)",
+        "CREATE TABLE g(a, b AS (a + 1), c DEFAULT 3)",
+        "CREATE VIRTUAL TABLE f USING fts5(x)",
+    ]);
+    use InsertedValue::{Default as Missing, Generated, Given};
+    let cases: [(&str, &[InsertedValue], Option<usize>); 11] = [
+        ("INSERT INTO t VALUES (1, 2, 3)", &[Given(0), Given(1), Given(2)], None),
+        ("INSERT INTO t(c, a) VALUES (1, 2)", &[Given(1), Missing, Given(0)], None),
+        // The first value of a column counts, but the last one of the rowid under any of its names.
+        ("INSERT INTO t(b, b, a, rowid) VALUES (1, 2, 3, 4)", &[Given(3), Given(0), Missing], None),
+        ("INSERT INTO t(rowid) VALUES (1)", &[Given(0), Missing, Missing], None),
+        ("INSERT INTO plain(oid, b) VALUES (1, 2)", &[Missing, Given(1)], Some(0)),
+        ("INSERT INTO plain DEFAULT VALUES", &[Missing, Missing], None),
+        ("INSERT INTO g VALUES (1, 2)", &[Given(0), Generated, Given(1)], None),
+        ("INSERT INTO g(a) SELECT 1", &[Given(0), Generated, Missing], None),
+        ("INSERT INTO f VALUES (1)", &[Given(0), Missing, Missing], None),
+        ("INSERT INTO f(rank, rowid) VALUES (1, 2)", &[Missing, Missing, Given(0)], Some(1)),
+        ("INSERT INTO f DEFAULT VALUES", &[Missing, Missing, Missing], None),
+    ];
+    for (statement, values, rowid) in cases {
+        let insert = insert_of(&connection, statement);
+        assert_eq!((&insert.values[..], insert.rowid), (values, rowid), "{}", statement);
+        let has_no_rows = matches!(insert.rows, InsertedRows::Defaults);
+        assert_eq!(has_no_rows, statement.ends_with("DEFAULT VALUES"), "{}", statement);
+    }
+
+    assert_eq!(insert_of(&connection, "REPLACE INTO t VALUES (1, 2, 3)").conflict, Some(ConflictAction::Replace));
+    let InsertedRows::Query(rows) = insert_of(&connection, "INSERT INTO plain VALUES (1, 'x')").rows else {
+        panic!("no rows");
+    };
+    let names: Vec<String> = rows.columns.iter().map(|column| column.name.to_string()).collect();
+    assert_eq!(names, ["column1", "column2"]);
+}
+
+/// The generated columns of `SELECT *` stay behind where SQLite copies the rows as they are.
+fn check_transferred_columns() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE a(x, y AS (x + 1), z)",
+        "CREATE TABLE b(x, y AS (x + 1), z)",
+        "CREATE TABLE plain(x, z)",
+    ]);
+    use InsertedValue::{Generated, Given};
+    let copied = insert_of(&connection, "INSERT INTO a SELECT * FROM b");
+    assert_eq!(copied.values, [Given(0), Generated, Given(2)]);
+    let inserted = insert_of(&connection, "INSERT INTO a SELECT * FROM plain");
+    assert_eq!(inserted.values, [Given(0), Generated, Given(1)]);
+}
+
+fn check_upserts() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, c)",
+        "CREATE UNIQUE INDEX i ON t(c)",
+        "CREATE TABLE bare(a)",
+        "CREATE TRIGGER r AFTER UPDATE OF c ON t BEGIN SELECT 1; END",
+    ]);
+    // A clause that no conflict can reach is left out: a second one for an index, one for the rowid without a rowid, and
+    // one for the rest without a rest.
+    for (values, clauses, expected) in [
+        ("t(a, b)", "(b) DO NOTHING ON CONFLICT (a) DO NOTHING", vec!["sqlite_autoindex_t_1", "rowid"]),
+        ("t(c, b)", "(b) DO NOTHING ON CONFLICT (a) DO NOTHING", vec!["sqlite_autoindex_t_1"]),
+        ("t(a, b)", "(c) DO NOTHING ON CONFLICT (c) DO NOTHING ON CONFLICT DO NOTHING", vec!["i", "-"]),
+        ("t(b, c)", "(b) DO NOTHING ON CONFLICT (c) DO NOTHING ON CONFLICT DO NOTHING", vec!["sqlite_autoindex_t_1", "i"]),
+        ("bare(rowid, a)", "DO NOTHING", vec!["-"]),
+        ("bare(a, a)", "DO NOTHING", vec![]),
+    ] {
+        let insert = insert_of(&connection, &format!("INSERT INTO {} VALUES (1, 2) ON CONFLICT {}", values, clauses));
+        let shown: Vec<String> = insert.upserts.iter().map(|upsert| shown_key(upsert.target.as_ref())).collect();
+        assert_eq!(shown, expected, "{} {}", values, clauses);
+    }
+
+    let update = "INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (b) DO UPDATE SET c = excluded.a, a = t.a WHERE c > 1";
+    let prepared = connection.prepared(update);
+    let insert = into_insert(prepared.kind.clone());
+    let Some(update) = &insert.upserts[0].update else {
+        panic!("{:?}", insert.upserts);
+    };
+    assert_eq!(shown_columns(&update.assignments), ["2", "rowid"]);
+    assert!(update.filter.is_some());
+    assert_eq!(shown_programs(&prepared, &update.effects.after), ["r"]);
+    // Whatever stands behind OR, the row of an upsert changes as one of OR ABORT.
+    assert_eq!(prepared.row_programs[0].conflict, Some(ConflictAction::Abort));
+}
+
+fn check_assignments() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)",
+        "CREATE TABLE u(a, b)",
+    ]);
+    for (statement, expected) in [
+        ("UPDATE t SET b = 1, a = 2, oid = 3", vec!["1", "rowid", "rowid"]),
+        ("UPDATE t SET (b, c) = (1, 2)", vec!["1", "2"]),
+        ("UPDATE t SET (c, a) = (SELECT 1, 2)", vec!["2, rowid"]),
+        ("UPDATE u SET (b, rowid) = (SELECT 1, 2)", vec!["1, rowid"]),
+    ] {
+        assert_eq!(shown_columns(&update_of(&connection, statement).assignments), expected, "{}", statement);
+    }
+
+    let update = update_of(&connection, "UPDATE t SET b = u.b FROM u WHERE u.a = t.a");
+    assert_eq!((update.from.len(), update.is_aggregate), (1, false));
+    let update = update_of(&connection, "UPDATE t SET b = max(u.b) FROM u, u AS x");
+    // SQLite joins the target with what stands behind FROM as one source.
+    assert_eq!((update.from.len(), update.is_aggregate), (1, true));
+}
+
+/// A function that is not there refuses only a statement that takes the DEFAULT.
+fn check_unknown_defaults() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE n(a, b NOT NULL DEFAULT (nofunc()))",
+        "CREATE TABLE r(a, b NOT NULL ON CONFLICT REPLACE DEFAULT (nofunc()))",
+    ]);
+    for (statement, is_taken) in [
+        ("INSERT INTO n VALUES (1, 2)", true),
+        ("INSERT INTO n(a) VALUES (1)", false),
+        ("INSERT OR REPLACE INTO n VALUES (1, 2)", false),
+        ("INSERT OR ABORT INTO r VALUES (1, 2)", true),
+        ("INSERT INTO r VALUES (1, 2)", false),
+        ("UPDATE n SET b = 1", true),
+        ("UPDATE OR REPLACE n SET a = 1", true),
+        ("UPDATE OR REPLACE n SET b = 1", false),
+        ("UPDATE r SET b = 1", false),
+    ] {
+        if is_taken {
+            connection.prepared(statement);
+        } else {
+            assert_eq!(refusal_of(&connection, statement), "unknown function: nofunc()", "{}", statement);
+        }
+    }
+}
+
+fn check_returning() {
+    let connection =
+        TestConnection::with_schema(&["CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)", "CREATE TABLE u(a)"]);
+    let names = |returning: Option<BoundReturning>| {
+        let Some(returning) = returning else {
+            panic!("no RETURNING");
+        };
+        assert_eq!(returning.columns.len(), returning.results.len());
+        returning.columns.iter().map(|column| column.name.to_string()).collect::<Vec<_>>()
+    };
+    let statement = "INSERT INTO t(b) VALUES (1) RETURNING *, b || 1, b AS n, rowid";
+    assert_eq!(names(insert_of(&connection, statement).returning), ["a", "b", "b || 1", "n", "a"]);
+    let update = update_of(&connection, "UPDATE t SET b = 1 RETURNING t.b");
+    let declared = update.returning.as_ref().and_then(|returning| returning.columns[0].declared_type.clone());
+    assert_eq!(declared.map(|name| name.to_string()).as_deref(), Some("TEXT"));
+    assert_eq!(names(update.returning), ["b"]);
+    assert!(delete_of(&connection, "DELETE FROM t").returning.is_none());
+
+    // A query over the table itself sees every change so far, so its value is no constant.
+    for (table, is_correlated) in [("t", true), ("u", false)] {
+        let delete = delete_of(&connection, &format!("DELETE FROM t RETURNING (SELECT count(*) FROM {})", table));
+        let results = delete.returning.map(|returning| returning.results).unwrap_or_default();
+        let BoundExpressionKind::Subquery(query) = &results[0].kind else {
+            panic!("{:?}", results);
+        };
+        assert_eq!(query.is_correlated, is_correlated, "{}", table);
+    }
+}
+
+fn check_views() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE t(a, b)",
+        "CREATE VIEW v AS SELECT a, b FROM t",
+        "CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
+        "CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN SELECT 1; END",
+    ]);
+    let insert = insert_of(&connection, "INSERT INTO v VALUES (1, 2)");
+    assert!(matches!(&insert.target, ChangeTarget::View(view) if view.query.is_none()));
+    assert_eq!((insert.effects.before.len(), insert.effects.after.len()), (1, 0));
+    let delete = delete_of(&connection, "DELETE FROM v WHERE a = 1");
+    assert!(matches!(&delete.target, ChangeTarget::View(view) if view.query.is_some()));
+    assert!(delete.filter.is_some());
+}
+
+/// The triggers of a row: the newest one first, those of the temporary database before the others.
+fn check_triggers() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE t(a, b)",
+        "CREATE TABLE log(n)",
+        "CREATE TRIGGER first AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (new.a), (old.a); SELECT 1; END",
+        "CREATE TRIGGER second AFTER UPDATE OF b ON t WHEN new.b BEGIN DELETE FROM log; END",
+        "CREATE TRIGGER before BEFORE UPDATE OF a, b ON t BEGIN UPDATE log SET n = 1; END",
+        "CREATE TEMP TRIGGER temporary AFTER UPDATE ON main.t BEGIN SELECT 1; END",
+        "CREATE TRIGGER other AFTER DELETE ON t BEGIN SELECT 1; END",
+    ]);
+    let prepared = connection.prepared("UPDATE t SET a = 1");
+    let update = into_update(prepared.kind.clone());
+    assert_eq!(shown_programs(&prepared, &update.effects.before), ["before"]);
+    assert_eq!(shown_programs(&prepared, &update.effects.after), ["temporary", "first"]);
+
+    let prepared = connection.prepared("UPDATE OR IGNORE t SET b = 1");
+    let update = into_update(prepared.kind.clone());
+    assert_eq!(shown_programs(&prepared, &update.effects.after), ["temporary", "second", "first"]);
+    let expected = ["before: UPDATE", "temporary: SELECT", "second?: DELETE", "first: INSERT SELECT"];
+    assert_eq!(programs_of(&prepared), expected);
+    assert!(prepared.row_programs.iter().all(|program| program.conflict == Some(ConflictAction::Ignore)));
+    // What stands behind OR counts for every statement of a trigger.
+    let [BoundStep::Insert(insert), _] = &prepared.row_programs[3].steps[..] else {
+        panic!("{:?}", prepared.row_programs[3]);
+    };
+    assert_eq!(insert.conflict, Some(ConflictAction::Ignore));
+    let RowProgramOrigin::Trigger { database, .. } = &prepared.row_programs[1].origin else {
+        panic!("{:?}", prepared.row_programs[1]);
+    };
+    assert_eq!(*database, DatabaseId::TEMPORARY);
+}
+
+/// `SQLITE_DBCONFIG_ENABLE_TRIGGER` leaves the triggers of the temporary database running.
+fn check_trigger_switches() {
+    let mut connection = TestConnection::with_schema(&[
+        "CREATE TABLE t(a)",
+        "CREATE VIEW v AS SELECT a FROM t",
+        "CREATE TRIGGER stored AFTER INSERT ON t BEGIN SELECT nope; END",
+        "CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN SELECT 1; END",
+        "CREATE TEMP TRIGGER temporary AFTER INSERT ON main.t BEGIN SELECT 1; END",
+    ]);
+    assert_eq!(refusal_of(&connection, "INSERT INTO t VALUES (1)"), "no such column: nope");
+    connection.settings.runs_triggers = false;
+    assert_eq!(programs_of(&connection.prepared("INSERT INTO t VALUES (1)")), ["temporary: SELECT"]);
+    assert_eq!(refusal_of(&connection, "INSERT INTO v VALUES (1)"), "cannot modify v because it is a view");
+}
+
+fn check_trigger_depth() {
+    let count = 40;
+    let mut statements = vec!["CREATE TABLE t0(a)".to_string()];
+    for place in 1..=count {
+        statements.push(format!("CREATE TABLE t{}(a)", place));
+        let body = format!("INSERT INTO t{} VALUES (new.a)", place);
+        statements.push(format!("CREATE TRIGGER r{} AFTER INSERT ON t{} BEGIN {}; END", place, place - 1, body));
+    }
+    let mut connection = TestConnection::with_schema(&statements.iter().map(String::as_str).collect::<Vec<_>>());
+    connection.settings.trigger_depth = count;
+    assert_eq!(connection.prepared("INSERT INTO t0 VALUES (1)").row_programs.len(), count as usize);
+    connection.settings.trigger_depth = count - 1;
+    assert_eq!(refusal_of(&connection, "INSERT INTO t0 VALUES (1)"), "triggers nested too deep");
+    connection.prepared("INSERT INTO t1 VALUES (1)");
+}
+
+/// A trigger that sets itself off is there once.
+fn check_recursion() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE t(a)",
+        "CREATE TABLE u(a)",
+        "CREATE TRIGGER tu AFTER INSERT ON t BEGIN INSERT INTO u VALUES (1); INSERT INTO t VALUES (2); END",
+        "CREATE TRIGGER ut AFTER INSERT ON u BEGIN INSERT OR IGNORE INTO t VALUES (3); END",
+    ]);
+    let prepared = connection.prepared("INSERT INTO t VALUES (1)");
+    // What stands behind OR of a step makes another program of the triggers that it sets off.
+    let expected = ["tu: INSERT INSERT", "ut: INSERT", "tu: INSERT INSERT", "ut: INSERT"];
+    assert_eq!(programs_of(&prepared), expected);
+    let conflicts: Vec<_> = prepared.row_programs.iter().map(|program| program.conflict).collect();
+    assert_eq!(conflicts, [None, None, Some(ConflictAction::Ignore), Some(ConflictAction::Ignore)]);
+    let [_, BoundStep::Insert(insert)] = &prepared.row_programs[0].steps[..] else {
+        panic!("{:?}", prepared.row_programs[0]);
+    };
+    assert_eq!(insert.effects.after.iter().map(|id| id.position()).collect::<Vec<_>>(), [0]);
+}
+
+fn check_foreign_keys() {
+    let mut connection = TestConnection::with_schema(&LINKED);
+    let prepared = connection.prepared("DELETE FROM p");
+    let delete = into_delete(prepared.kind.clone());
+    assert_eq!(shown_keys(&delete.effects.parent_keys), ["held.0", "child.0"]);
+    let actions: Vec<_> = delete.effects.parent_keys.iter().map(|key| key.action.map(|id| id.position())).collect();
+    assert_eq!(actions, [Some(0), Some(1)]);
+    assert_eq!(programs_of(&prepared), ["held.0 Restrict: SELECT", "child.0 Cascade: DELETE", "cd: INSERT"]);
+
+    let prepared = connection.prepared("UPDATE p SET a = 1, b = 2");
+    let update = into_update(prepared.kind.clone());
+    assert_eq!(shown_keys(&update.effects.parent_keys), ["held.0", "child.0"]);
+    // A key that does nothing has no program. The condition is whether the key of the parent is another one.
+    assert_eq!(programs_of(&prepared), ["child.0 SetNull?: UPDATE"]);
+    let BoundStep::Update(action) = &prepared.row_programs[0].steps[0] else {
+        panic!("{:?}", prepared.row_programs[0]);
+    };
+    assert_eq!(shown_columns(&action.assignments), ["0"]);
+    assert!(matches!(action.assignments[0].value.kind, BoundExpressionKind::Literal(Value::Null)));
+
+    let insert = insert_of(&connection, "INSERT INTO child VALUES (1, 2)");
+    let [key] = &insert.effects.child_keys[..] else {
+        panic!("{:?}", insert.effects);
+    };
+    let Some(parent) = &key.parent else {
+        panic!("{:?}", key);
+    };
+    assert_eq!(shown_key(Some(&parent.key)), "sqlite_autoindex_p_1");
+    assert_eq!((parent.columns[0].child, parent.columns[0].parent), (column(0), RowField::Column(column(1))));
+
+    // A change of other columns looks at no key.
+    let update = update_of(&connection, "UPDATE child SET y = 1");
+    assert!(update.effects.child_keys.is_empty() && update.effects.parent_keys.is_empty());
+    // RESTRICT is judged at once, which nobody asks for while all keys wait.
+    connection.settings.defers_foreign_keys = true;
+    assert_eq!(programs_of(&connection.prepared("DELETE FROM p")), ["child.0 Cascade: DELETE", "cd: INSERT"]);
+    connection.settings.enforces_foreign_keys = false;
+    let delete = delete_of(&connection, "DELETE FROM p");
+    assert!(delete.effects.child_keys.is_empty() && delete.effects.parent_keys.is_empty());
+}
+
+/// Of the keys that point to a table the newest table comes first, and in it the last key.
+fn check_key_order() {
+    let connection = TestConnection::with_schema(&[
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(a PRIMARY KEY, b, c, UNIQUE (b, c))",
+        "CREATE TABLE one(x REFERENCES p, y REFERENCES p(a) DEFERRABLE INITIALLY DEFERRED, z REFERENCES P)",
+        "CREATE TABLE two(x, y, FOREIGN KEY (x, y) REFERENCES p(c, b))",
+    ]);
+    let delete = delete_of(&connection, "DELETE FROM p");
+    assert_eq!(shown_keys(&delete.effects.parent_keys), ["two.0", "one.2", "one.1", "one.0"]);
+    // Of its own keys those that wait for the end come last.
+    let insert = insert_of(&connection, "INSERT INTO one VALUES (1, 2, 3)");
+    assert_eq!(shown_keys(&insert.effects.child_keys), ["one.2", "one.0", "one.1"]);
+    // The columns stand in the order of the key of the parent.
+    let insert = insert_of(&connection, "INSERT INTO two VALUES (1, 2)");
+    let parent = insert.effects.child_keys[0].parent.as_ref().map(|parent| &parent.columns);
+    let pairs = parent.map(|columns| columns.iter().map(|pair| (pair.child, pair.parent)).collect::<Vec<_>>());
+    let expected = vec![(column(1), RowField::Column(column(1))), (column(0), RowField::Column(column(2)))];
+    assert_eq!(pairs, Some(expected));
+}
+
+/// A single new row can break no key that points to its table, unless something else in the statement changes rows.
+fn check_single_rows() {
+    let connection = TestConnection::with_schema(&[
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(a INTEGER PRIMARY KEY, b)",
+        "CREATE TABLE child(x REFERENCES p)",
+        "CREATE TABLE late(x REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+    ]);
+    for (statement, expected) in [
+        ("INSERT INTO p VALUES (1, 2)", vec!["late.0"]),
+        ("INSERT INTO p DEFAULT VALUES", vec!["late.0"]),
+        ("INSERT INTO p VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = 1", vec!["late.0"]),
+        ("INSERT INTO p VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET a = 1", vec!["late.0", "child.0"]),
+        ("INSERT INTO p VALUES (1, 2), (3, 4)", vec!["late.0", "child.0"]),
+        ("INSERT INTO p SELECT 1, 2", vec!["late.0", "child.0"]),
+        ("INSERT INTO p VALUES (1, 2) RETURNING a", vec!["late.0", "child.0"]),
+        ("REPLACE INTO p VALUES (1, 2)", vec!["late.0", "child.0"]),
+    ] {
+        let insert = insert_of(&connection, statement);
+        assert_eq!(shown_keys(&insert.effects.parent_keys), expected, "{}", statement);
+    }
+}
+
+/// What a row sets off that a constraint of REPLACE removes.
+fn check_replaced_rows() {
+    let mut connection = TestConnection::with_schema(&[
+        "PRAGMA recursive_triggers = ON",
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE ON CONFLICT REPLACE, c)",
+        "CREATE TABLE plain(a, b)",
+        "CREATE TRIGGER gone AFTER DELETE ON t BEGIN SELECT 1; END",
+        "CREATE TRIGGER lost AFTER DELETE ON plain BEGIN SELECT 1; END",
+    ]);
+    let count = |effects: &RowEffects| effects.before.len() + effects.after.len();
+    for (statement, expected) in [
+        ("INSERT INTO t VALUES (1, 2, 3)", 1),
+        ("INSERT OR ABORT INTO t VALUES (1, 2, 3)", 0),
+        ("INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (a) DO NOTHING", 1),
+        ("INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (b) DO NOTHING", 0),
+        ("REPLACE INTO t VALUES (1, 2, 3) ON CONFLICT (b) DO NOTHING", 1),
+        ("REPLACE INTO t VALUES (1, 2, 3) ON CONFLICT DO NOTHING", 0),
+        // Without a rowid of its own a new row meets no other one.
+        ("REPLACE INTO t(b) VALUES (2) ON CONFLICT (b) DO NOTHING", 0),
+        ("REPLACE INTO plain VALUES (1, 2)", 0),
+        ("REPLACE INTO plain(rowid) VALUES (1)", 1),
+    ] {
+        assert_eq!(count(&insert_of(&connection, statement).replaced), expected, "{}", statement);
+    }
+    for (statement, expected) in [
+        ("UPDATE t SET b = 1", 1),
+        ("UPDATE t SET a = 1", 1),
+        ("UPDATE t SET c = 1", 0),
+        ("UPDATE OR FAIL t SET b = 1", 0),
+        ("UPDATE OR REPLACE plain SET a = 1", 0),
+        ("UPDATE OR REPLACE plain SET rowid = 1", 1),
+    ] {
+        assert_eq!(count(&update_of(&connection, statement).replaced), expected, "{}", statement);
+    }
+    connection.settings.runs_triggers_recursively = false;
+    assert_eq!(count(&insert_of(&connection, "INSERT INTO t VALUES (1, 2, 3)").replaced), 0);
+}
+
+/// The rows that DROP TABLE deletes first.
+fn check_implicit_delete() {
+    let mut connection = TestConnection::with_schema(&[
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(a PRIMARY KEY, b)",
+        "CREATE TABLE child(x REFERENCES p ON DELETE SET NULL)",
+        "CREATE TABLE loose(x REFERENCES p(b), y REFERENCES missing DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE alone(a)",
+        "CREATE TRIGGER pd AFTER DELETE ON p BEGIN SELECT nope; END",
+    ]);
+    let implicit_delete = |connection: &TestConnection, statement: &str| -> Option<ImplicitDelete> {
+        match connection.bound(statement) {
+            BoundStatement::Schema(mut plan) => plan.databases.remove(0).implicit_delete,
+            other => panic!("{}: {:?}", statement, other),
+        }
+    };
+    // No trigger of the table runs, and a key that means nothing does not hinder.
+    let Some(implicit) = implicit_delete(&connection, "DROP TABLE p") else {
+        panic!("no deletion");
+    };
+    assert_eq!((implicit.needs_open_violation, implicit.is_judged_at_once), (false, true));
+    assert_eq!(shown_keys(&implicit.delete.effects.parent_keys), ["child.0"]);
+    assert!(implicit.delete.effects.before.is_empty() && implicit.delete.effects.after.is_empty());
+    assert_eq!(programs_of(&connection.prepared("DROP TABLE p")), ["child.0 SetNull: UPDATE"]);
+
+    // A key whose parent is gone finds no row there. Nothing points to this table, so its rows can only close violations.
+    let Some(implicit) = implicit_delete(&connection, "DROP TABLE loose") else {
+        panic!("no deletion");
+    };
+    assert!(implicit.needs_open_violation);
+    let keys = &implicit.delete.effects.child_keys;
+    assert_eq!((shown_keys(keys), keys[0].parent.is_none()), (vec!["loose.1".to_string()], true));
+
+    assert!(implicit_delete(&connection, "DROP TABLE child").is_none());
+    assert!(implicit_delete(&connection, "DROP TABLE alone").is_none());
+    connection.settings.defers_foreign_keys = true;
+    let implicit = implicit_delete(&connection, "DROP TABLE child");
+    assert!(implicit.is_some_and(|implicit| !implicit.is_judged_at_once && implicit.needs_open_violation));
+    connection.settings.enforces_foreign_keys = false;
+    assert!(implicit_delete(&connection, "DROP TABLE p").is_none());
+}
+
+fn column(position: usize) -> ColumnIndex {
+    ColumnIndex::new(position)
+}
+
+fn into_insert(statement: BoundStatement) -> BoundInsert {
+    match statement {
+        BoundStatement::Insert(insert) => *insert,
+        other => panic!("{:?}", other),
+    }
+}
+
+fn into_update(statement: BoundStatement) -> BoundUpdate {
+    match statement {
+        BoundStatement::Update(update) => *update,
+        other => panic!("{:?}", other),
+    }
+}
+
+fn into_delete(statement: BoundStatement) -> BoundDelete {
+    match statement {
+        BoundStatement::Delete(delete) => *delete,
+        other => panic!("{:?}", other),
+    }
+}
+
+fn insert_of(connection: &TestConnection, statement: &str) -> BoundInsert {
+    into_insert(connection.bound(statement))
+}
+
+fn update_of(connection: &TestConnection, statement: &str) -> BoundUpdate {
+    into_update(connection.bound(statement))
+}
+
+fn delete_of(connection: &TestConnection, statement: &str) -> BoundDelete {
+    into_delete(connection.bound(statement))
+}
+
+fn refusal_of(connection: &TestConnection, statement: &str) -> String {
+    match prepare(statement.as_bytes(), &connection.catalog, &connection.environment()) {
+        Ok(prepared) => panic!("{}: {:?}", statement, prepared.statement),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// The columns of each assignment by their places, with `-` for one that stays as it is.
+fn shown_columns(assignments: &[BoundAssignment]) -> Vec<String> {
+    let shown = |field: &Option<RowField>| match field {
+        Some(RowField::Column(column)) => column.position().to_string(),
+        Some(RowField::Rowid) => "rowid".to_string(),
+        None => "-".to_string(),
+    };
+    let assignments = assignments.iter();
+    assignments.map(|assignment| assignment.columns.iter().map(shown).collect::<Vec<_>>().join(", ")).collect()
+}
+
+/// `rowid`, the name of an index, or `-` for whatever is left.
+fn shown_key(key: Option<&UniqueKey>) -> String {
+    match key {
+        Some(UniqueKey::Rowid) => "rowid".to_string(),
+        Some(UniqueKey::Index(index)) => index.name.to_string(),
+        None => "-".to_string(),
+    }
+}
+
+/// Each foreign key by its table and its place there.
+fn shown_keys(keys: &[BoundForeignKey]) -> Vec<String> {
+    keys.iter().map(|key| format!("{}.{}", key.child.table.name, key.position)).collect()
+}
+
+fn shown_origin(program: &BoundRowProgram) -> String {
+    match &program.origin {
+        RowProgramOrigin::Trigger { trigger, .. } => trigger.name.to_string(),
+        RowProgramOrigin::ForeignKey { table, position, action, .. } => format!("{}.{} {:?}", table, position, action),
+    }
+}
+
+fn shown_programs(prepared: &PreparedStatement, programs: &[RowProgramId]) -> Vec<String> {
+    programs.iter().map(|id| shown_origin(&prepared.row_programs[id.position()])).collect()
+}
+
+/// Every program of a statement: where it comes from, a `?` for a condition, and its steps.
+fn programs_of(prepared: &PreparedStatement) -> Vec<String> {
+    let shown = prepared.row_programs.iter().map(|program| {
+        let steps = program.steps.iter().map(|step| match step {
+            BoundStep::Insert(_) => "INSERT",
+            BoundStep::Update(_) => "UPDATE",
+            BoundStep::Delete(_) => "DELETE",
+            BoundStep::Select(_) => "SELECT",
+        });
+        let condition = if program.condition.is_some() { "?" } else { "" };
+        format!("{}{}: {}", shown_origin(program), condition, steps.collect::<Vec<_>>().join(" "))
+    });
+    shown.collect()
+}
