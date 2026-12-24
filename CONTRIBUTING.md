@@ -103,6 +103,10 @@ of date, or a constant needs it and the crate's rule lacks `const_eval = True`".
 by a test, or compute it in a function. It leaves a crate undecided too at a text of more than 65,536 bytes in one
 `const`: split such a text into two.
 
+A program that reaches `downcast` on a `Box<dyn Any>` gets no verdict either, because the library of Rattle holds that
+method unproved. The log names it as `alloc::object::unproved`. `downcast_ref` and `downcast_mut` are proved, so borrow
+the value through one of them.
+
 ## The title of a pull request
 
 The changelog of each package is written from the titles of the pull requests merged to `main` whose scope names the

@@ -1,7 +1,7 @@
 # @rattlebell/sqlite_functions
 
 The built-in functions of [SQLite 3](https://sqlite.org/lang_corefunc.html), for Rattle: scalar, mathematical,
-aggregate, and window functions and the dates, over the function traits of `sqlite_vm`, with a registry that an
+aggregate, and window functions and the dates, over the function types of `sqlite_vm`, with a registry that an
 application adds its own to. It parses no SQL and runs no statement: the planner asks the registry which function a call
 means and builds the program that calls it.
 
@@ -45,10 +45,11 @@ assert!(registry.find("upper", 1).is_ok());
 - `FunctionSettings`: the `TimeZone` for `localtime` and `utc`, the `LikeSettings`, the most memory an accumulator may
   hold, and the options `sqlite_compileoption_get` lists.
 - `FunctionDefinition`: a name, an `ArgumentCount`, an `Implementation`, and `FunctionProperties`. `scalar` makes one
-  from a closure, `new` one from any `Implementation`, over the traits of `sqlite_vm`.
+  from a closure, `new` one from any `Implementation`, whose functions are closures of the types of `sqlite_vm`. None of
+  them knows its name: the planner gives that of the definition to the builder of a program.
 - `FunctionProperties`: the `Stability` (whether it is deterministic), the `Trust` (innocuous, or for direct use only),
-  and whether it uses a collation and reads or gives a subtype. The default is what `sqlite3_create_function` gives a
-  function without a flag.
+  which is that of `sqlite_vm`, and whether it uses a collation and reads or gives a subtype. The default is what
+  `sqlite3_create_function` gives a function without a flag.
 - `Implementation` says what a program does for a call:
   - `Scalar`: it calls one of the `ScalarForms`. `like` has the `LikeShape` of `LIKE` and `GLOB`.
   - `Inline`: it calls nothing, since the planner writes instructions for the `InlineFunction`.
@@ -87,7 +88,7 @@ Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `Functi
 - **A frame that moves.** An aggregate gives rows back by `invert`. Where `moving` holds another function, as for `min`
   and `max`, that one follows a frame that gives rows back, and `function` stays for a group, for a frame that only
   grows, and for one with EXCLUDE, whose rows are gathered anew for each row. So a definition with `moving` needs a
-  `function` that is an `AccumulatorFunction::Window` of the same name; `FunctionDefinition::new` refuses any other.
+  `function` that is an `AccumulatorFunction::Window`; `FunctionDefinition::new` refuses any other.
 - **A sum over a frame** has the last bits of SQLite only if the rows leave and enter in its order: with a frame of
   ROWS each row leaves right after the last value that counts it, before the next one enters.
 - **Subtypes.** `subtype` alone reads one. `min` and `max` of a group keep that of the value they give, and every other

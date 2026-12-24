@@ -2,9 +2,9 @@
 
 The program a statement of [SQLite 3](https://sqlite.org/opcode.html) becomes, and the machine that runs it over the
 trees of `sqlite_btree`, for Rattle: the values of SQL with their affinities, conversions, comparisons, and operators,
-typed instructions with a builder that checks them, transactions with savepoints and conflict clauses, the traits of the
-functions a program calls, and a sorter that goes to a temporary file. It parses no SQL, resolves no name, and chooses
-no plan: the planner builds programs with the builder.
+typed instructions with a builder that checks them, transactions with savepoints and conflict clauses, the types of the
+functions a program calls, the traits of virtual tables, and a sorter that goes to a temporary file. It parses no SQL,
+resolves no name, and chooses no plan: the planner builds programs with the builder.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -118,20 +118,42 @@ The machine:
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`. The error itself names nothing of
   the database: the text for the person who wrote the statement is `message`.
 
-Functions, which the caller hands to the builder: `ScalarFunction`, `AggregateFunction` with its `Accumulator`, and
-`WindowFunction` with its `WindowAccumulator`, which can take a row out again. Each call gets a `FunctionCall`: the
-arguments, the collation, and a `FunctionContext` with the clock, random bytes, the counters, and the limit on the
-length of a value; an accumulator gives its value for the context alone. `FunctionError::text` is the text for the
-person who wrote the statement. It can name what the arguments hold, so `Display` and `Debug` print the kind alone.
+Functions, which are closures that the caller hands to the builder with their name in SQL, by `scalar_call` and
+`accumulator`: a `ScalarFunction` gives a value, an `AggregateFunction` an `Accumulator`, and a `WindowFunction` a
+`WindowAccumulator`, which can take a row out again. Each call gets a `FunctionCall`: the arguments, the collation, and
+a `FunctionContext` with the clock, random bytes, the counters, the limit on the length of a value, and the memory of
+the statement; an accumulator gives its value for the context alone. A function fails with a `CallError`, as a virtual
+table does: the `VmError` that ends the statement, and the text for the person who wrote it. The text can name what the
+arguments hold, so `Display` and `Debug` print the `VmError` alone.
+
+Virtual tables, with the traits of the [C interface](https://sqlite.org/vtab.html):
+
+- `Module` makes tables. `connect` gives a `ConnectedTable`: the `Table`, and a `TableDeclaration` with its columns, the
+  hidden ones among them. `creation` says whether `CREATE VIRTUAL TABLE` can make one, and so whether the module has an
+  eponymous table: `Never` and `Connects` have one, `Creates` with its `TableCreator` has none. A table-valued function
+  is an eponymous table whose arguments are the hidden columns.
+- `Table` answers the plan for a question, opens a `TableScan` for each cursor, and gives its `TableWriter` and its own
+  form of a function, a `TableFunction`, as `match` of FTS5 is one, where it has them. `rename`, `destroy`, and
+  `check_integrity` do nothing unless a table that keeps something in the database says what.
+- `TableWriter::update` is one change of a row under a `ConflictResolution`. The other methods are the points of the
+  transaction and its savepoints, for a table that keeps rows in memory.
+- `VirtualTable::new(module, database, name, arguments)` is the handle of one table, and `VirtualTable::eponymous` that
+  of an eponymous one. The planner asks it for the `declaration`, for `find_function`, and for `best_index`, which holds
+  the answer of the module against the `IndexQuestion` and gives a `CheckedPlan`. The machine never asks for a plan.
+- `RoutineBuilder::virtual_table` takes the handle into a program, `virtual_cursor` gives a cursor over it, and
+  `table_call` declares a call of its function, with the name that EXPLAIN shows. The instructions are those that begin
+  with `Virtual`.
 
 Sorting: `Sorter::new(vfs, order: KeyOrder, SorterSettings)`, then `insert` for each record, `sort`, and `next` with
 `record`. It is stable. Past `SorterSettings::memory_limit` it writes sorted runs to one temporary file.
 
-Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `Number`, `RealText`, `SubtypedValue`, and
-`Instruction` hold an `f64`, so they have the loose `PartialEq` alone. `ValueOrder`, `IndexSource`,
-`AccumulatorFunction`, `Program`, `ProgramBuilder`, `RoutineBuilder`, `FunctionContext`, `FunctionCall`, `Sorter`,
-`Machine`, and `Row` hold a collation, a function, an open file, or values lent by the machine, so they have no
-comparison.
+Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `Number`, `RealText`, `SubtypedValue`,
+`Instruction`, `IndexQuestion`, `IndexConstraint`, `IndexPlan`, `CheckedPlan`, and `PlanAnswer` hold an `f64`, so they
+have the loose `PartialEq` alone. `ValueOrder`, `IndexSource`, `AccumulatorFunction`, `Program`, `ProgramBuilder`,
+`RoutineBuilder`, `StatementMemory`, `FunctionContext`, `FunctionCall`, `Sorter`, `Machine`, and `Row` hold a collation,
+a function, an open file, or values lent by the machine, so they have no comparison. Nor have `Creation`,
+`ConnectedTable`, `VirtualTable`, `TableChange`, `FilterCall`, `ValueList`, and `TableOverload`, which hold a part of a
+module or what the machine lends to one.
 
 ## What a program can rest on
 
@@ -173,6 +195,76 @@ comparison.
   [`rattlebell__sqlite_pager`](../sqlite_pager/README.md) says. No instruction changes the mode or copies the log, and
   `sqlite_btree` passes neither on. So a caller changes the mode before it gives the pager to the trees.
 
+## Tables that keep their data in the database
+
+FTS5 and the R-tree keep what they hold in tables of the same database, their shadow tables. A module reads and writes
+such tables by programs it runs within the statement that called it, through the `HostStatement` each call gets. That is
+what `sqlite3_step` within `xUpdate` is in SQLite, with the SQL text left to the package that builds the programs. There
+is no other way to the trees, and no second machine on them.
+
+- **A nested program is a statement like any other**, with `prepare`, `step`, `row`, and `finalize`. It sees the changes
+  of the statement, and its own are undone and committed with that, never by themselves.
+- **It belongs to the call that prepared it** and ends with that call. One prepared by `Table::open` or by a call of the
+  `TableScan` ends with the scan. The module holds a `StatementId` and the machine the run, so nothing the module keeps
+  can hold a cursor over a rollback.
+- **A nested program that fails** undoes its own changes alone, and the module may go on. The statement ends all the
+  same, whatever the module answers, after a failure that ends the transaction, after an interrupt, and where the
+  nested program had given out a row before it failed. It is undone then, also after a nested `ConflictClause::Fail`.
+- **A statement that only reads** becomes one that writes as soon as a nested program writes, so its failure undoes what
+  that wrote. While it stands on a row, it is then in the way of a `COMMIT` and of a new savepoint of SQL, which are
+  `VmError::WritersRunning`. SQLite lets that commit through.
+- **The counters** move as in SQLite. A nested program shows its own `changes()` as it ends, adds them to
+  `total_changes()`, and its inserts move `last_insert_rowid()`. A module puts the last back by
+  `set_last_insert_rowid`.
+- **A schema that changes within the statement.** `create`, `rename`, and `destroy` change it by nested programs, which
+  set the cookie. A nested program built before that is `VmError::SchemaChanged` at its next step. That undoes nothing,
+  so whoever builds the program reads the schema again through the same port and builds it anew. A schema read so holds
+  until this statement fails, or the transaction or a savepoint around it is undone: the cookie goes back then, and its
+  next value would name another schema. So forget the schemas read since.
+- **No transaction.** `Instruction::Transaction` in a nested program is `VmError::NestedTransaction`.
+- **No drop of a tree but in `destroy`.** A drop can move another tree to the root it frees, and a statement around it
+  would go on with the old one. So `Instruction::DropTree` in a nested program is `VmError::Locked` unless every
+  statement around it is running a `VirtualDestroy`. Any other statement that runs is in its way too, also one the
+  module left on a row.
+- **No change of a table under a statement around it.** That goes on with the columns and the indexes it was built for.
+  So `Instruction::RequireNoWriter`, with which a `CREATE INDEX` begins, is `VmError::Locked` in a nested program where
+  a statement around it writes the table, and `Instruction::RequireNoOther`, which a column that is dropped needs, is
+  that always.
+- **Hold no lock across a call of the port.** A table is shared, and a program it runs can come back to it.
+- **Savepoints.** A table that is written in the transaction hears of each, but for those of the programs that a call of
+  it runs, which are over before the call. In the middle of a call it can hear of one: that of a statement around the
+  call, which only read before.
+- **What a table holds in memory** it writes out in `savepoint`, as FTS5 does, or undoes in `roll_back_to`. One that
+  does neither keeps rows of a statement that was undone. So that a statement that only reads never takes the rows of
+  one before it along, a table that holds some hears `savepoint` and `release` before the first call for such a
+  statement.
+- **Bounds.** Nested statements go at most 100 deep, then `VmError::CallsTooDeep`. They count for the progress hook, and
+  the limits of the machine hold for them.
+
+## What the holder of a virtual table can rest on
+
+- The planner, or the package over it, keeps the `Arc<VirtualTable>` of each table. The schema needs none: it keeps the
+  name of the module, its arguments, and the columns of the declaration.
+- A table is connected by a program with `VirtualConnect`, or created by one with `VirtualCreate`. Before that a handle
+  has no declaration and no plan, and `build` takes it for these two instructions alone.
+- Any holder may ask for `declaration`, `find_function`, `best_index`, and `is_writable`, also while a statement runs.
+- A handle belongs to the machine that connected it. On another one it is `VmError::ForeignVirtualTable`.
+- A handle ends as its table is dropped or renamed, and as the statement, the savepoint, or the transaction that
+  connected or created it is undone. It never comes back, also where the drop is undone. A program over an ended handle
+  is `VmError::SchemaChanged`, and whoever builds it anew makes a new handle and connects that.
+- A statement that runs keeps the connection it began with while another one renames the table. To drop a table another
+  running statement names is `VmError::Locked`.
+- The subtype of an argument reaches `filter` and `update`. It takes the place of `sqlite3_value_pointer`: a function
+  answers a value that names what it means, under a subtype, and the module looks that up among what it was given.
+
+## The memory of a statement
+
+`FunctionContext::with_memory(|state: &mut T| ..)` lends a function a value it keeps from one row to the next, one for
+each type `T`, which begins as `T::default()` and goes as the run of the statement ends. It is `sqlite3_set_auxdata`
+with a negative argument number, as the cache of the JSON functions uses it. There is no form for one argument, since
+only the planner knows which arguments are constant: a function that keeps what it made of an argument compares the
+argument itself.
+
 ## Assumptions and limits
 
 - A NaN is NULL everywhere, as SQLite stores none.
@@ -187,10 +279,11 @@ comparison.
   a sorter are read directly), the subtype `MEM_Cleared`, `OP_Expire`, `OP_MaxPgcnt`, the notes of EXPLAIN QUERY PLAN,
   and what only makes a plan faster: `OP_DeferredSeek`, `OP_SeekScan`, `OP_SeekHit`, `OP_IfNoHope`, the Bloom filters,
   `OP_RowCell`, and the hints of `P5`.
-- `LIKE` and `GLOB` are functions and stand with them, in a later package.
-- Not there either: virtual tables, auxiliary data of functions, the hooks and the shared cache of a connection, sorter
-  threads, `NULLS LAST` as a flag of a key, a conversion of whole texts between encodings, count estimates, `VACUUM`,
-  `ATTACH` by SQL, `OP_JournalMode`, and `OP_Checkpoint`.
+- `LIKE` and `GLOB` are functions and stand with them, in
+  [`rattlebell__sqlite_functions`](../sqlite_functions/README.md).
+- Not there either: the hooks and the shared cache of a connection, sorter threads, `NULLS LAST` as a flag of a key, a
+  conversion of whole texts between encodings, count estimates, `VACUUM`, `ATTACH` by SQL, `OP_JournalMode`, and
+  `OP_Checkpoint`.
 
 ## License
 

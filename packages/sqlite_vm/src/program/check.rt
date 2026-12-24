@@ -2,18 +2,21 @@
 
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::mem;
 
 use crate::core::database::DatabaseId;
 use crate::program::declaration::{
     AccumulatorDeclaration, AccumulatorFunction, CursorDeclaration, CursorSource, DatabaseUse, IndexSource,
-    KeyOrderDeclaration, Root, TableSource,
+    KeyOrderDeclaration, Root, TableAccess, TableSource, TableUse,
 };
 use crate::program::handle::{
-    AccumulatorId, Cursor, KeyOrderId, Place, Register, RegisterRange, RoutineId, TreeCursor,
+    AccumulatorId, Cursor, KeyOrderId, Place, Register, RegisterRange, RoutineId, TreeCursor, VirtualCursor,
+    VirtualTableId,
 };
-use crate::program::instruction::Instruction;
+use crate::program::instruction::{Instruction, ListArgument};
 use crate::program::operands::{describe, Key, Operand};
 use crate::program::Routine;
+use crate::virtual_table::declaration::TableDeclaration;
 
 /// SQLite numbers registers by an `int` and stops at its memory. This is far above what a statement within its other
 /// limits needs: the most terms of a compound `SELECT`, 500, with the most columns, 2000, take a million.
@@ -28,6 +31,7 @@ const MAX_PARAMETER_COUNT: usize = 32_766;
 
 /// What is wrong with a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum BuildFault {
     /// It has no routine.
     NoMain,
@@ -59,7 +63,7 @@ pub enum BuildFault {
     NoPlace,
     /// A label is placed twice.
     PlacedTwice,
-    /// The cursor reads fewer columns.
+    /// The cursor reads fewer columns, or the virtual table has fewer.
     NoColumn,
     /// The program has fewer parameters.
     NoParameter,
@@ -71,6 +75,14 @@ pub enum BuildFault {
     UnknownDatabase(DatabaseId),
     /// The program only reads the database.
     NotWritten(DatabaseId),
+    /// The virtual table is not connected, so nobody knows its columns.
+    NotConnected,
+    /// The virtual table is only read.
+    NotWritable,
+    /// The virtual table has no rowid.
+    NoRowid,
+    /// A list stands for an argument the instruction does not have, or for one that another list stands for.
+    NoArgument,
     /// The function of the accumulator takes no row out again.
     NoInverse,
     /// The routine takes another number of arguments.
@@ -114,7 +126,7 @@ impl fmt::Display for BuildFault {
             }
             BuildFault::NoPlace => f.write_str("a label stands in front of no instruction"),
             BuildFault::PlacedTwice => f.write_str("a label is placed twice"),
-            BuildFault::NoColumn => f.write_str("the column is past the columns of the cursor"),
+            BuildFault::NoColumn => f.write_str("the column is past the columns of the cursor or of the virtual table"),
             BuildFault::NoParameter => f.write_str("the parameter is past the parameters of the statement"),
             BuildFault::Lengths => f.write_str("two operands that go together have different lengths"),
             BuildFault::KeyLength => {
@@ -126,6 +138,10 @@ impl fmt::Display for BuildFault {
             BuildFault::NotWritten(database) => {
                 write!(f, "the program names database {} only for reading", database.number())
             }
+            BuildFault::NotConnected => f.write_str("the virtual table is not connected"),
+            BuildFault::NotWritable => f.write_str("the virtual table cannot be written"),
+            BuildFault::NoRowid => f.write_str("the virtual table has no rowid"),
+            BuildFault::NoArgument => f.write_str("a list stands for no argument, or for the same one as another"),
             BuildFault::NoInverse => f.write_str("the function of the accumulator is none for windows"),
             BuildFault::ArgumentCount => f.write_str("the routine takes another number of arguments"),
             BuildFault::RowOfRoutine => f.write_str("only the main routine gives rows"),
@@ -165,6 +181,8 @@ pub(crate) struct ProgramFacts<'a> {
     pub(crate) argument_counts: &'a [usize],
     /// All registers of the main routine, or `None` if it was not written.
     pub(crate) main_registers: Option<RegisterRange>,
+    /// Each virtual table of the routines, once.
+    pub(crate) tables: &'a [TableUse],
 }
 
 impl ProgramFacts<'_> {
@@ -255,7 +273,7 @@ impl RoutineCheck<'_> {
             self.check_operand(field, &operand)?;
         }
         let gives_row = matches!(instruction, Instruction::EmitRow { .. });
-        require(!gives_row || self.id == RoutineId::MAIN,BuildFault::RowOfRoutine)
+        require(!gives_row || self.id == RoutineId::MAIN, BuildFault::RowOfRoutine)
     }
 
     fn check_operand(&self, field: &'static str, operand: &Operand<'_>) -> Result<(), BuildFault> {
@@ -300,18 +318,46 @@ impl RoutineCheck<'_> {
             Operand::ChangedCursor(cursor) => {
                 let declaration = self.declaration_of((*cursor).into(), field)?;
                 self.check_declaration(declaration)?;
-                match &declaration.source {
-                    CursorSource::Table(TableSource::Stored { database, .. })
-                    | CursorSource::Index(IndexSource::Stored { database, .. }) => {
-                        self.program.check_changed(*database)
-                    }
-                    CursorSource::Table(TableSource::Ephemeral(_))
-                    | CursorSource::Index(IndexSource::Ephemeral(_))
-                    | CursorSource::Sorter { .. } => Ok(()),
+                match declaration.source.stored_tree() {
+                    Some((database, _)) => self.program.check_changed(database),
+                    None => Ok(()),
                 }
             }
             Operand::Column { column, cursor } => {
                 require(*column < self.declaration_of(*cursor, field)?.column_count, BuildFault::NoColumn)
+            }
+            Operand::VirtualTable { table, access } => match access {
+                TableAccess::Connects | TableAccess::Creates => self.table_of(*table, field).map(|_| ()),
+                TableAccess::Uses => self.table_declaration_of(*table, field).map(|_| ()),
+                TableAccess::Writes => {
+                    self.table_declaration_of(*table, field)?;
+                    require(self.table_of(*table, field)?.table.is_writable(), BuildFault::NotWritable)
+                }
+            },
+            Operand::VirtualCursor(cursor) => self.table_under(*cursor, field).map(|_| ()),
+            Operand::RowidCursor(cursor) => {
+                require(self.table_under(*cursor, field)?.key().is_none(), BuildFault::NoRowid)
+            }
+            Operand::VirtualColumn { column, cursor } => {
+                require(*column < self.table_under(*cursor, field)?.columns().len(), BuildFault::NoColumn)
+            }
+            Operand::VirtualRow { registers, table } => {
+                require_own(self.has_registers(*registers))?;
+                let column_count = self.table_declaration_of(*table, field)?.columns().len();
+                require(registers.len() == column_count, BuildFault::Lengths)
+            }
+            Operand::VirtualColumns { columns, table } => {
+                let column_count = self.table_declaration_of(*table, field)?.columns().len();
+                require(columns.iter().all(|column| *column < column_count), BuildFault::NoColumn)
+            }
+            Operand::Lists { lists, length } => {
+                let mut taken = vec![false; *length];
+                for ListArgument { argument, values } in *lists {
+                    require_own(self.owns(values.0, routine.ephemeral_indexes.len()))?;
+                    let is_free = taken.get_mut(*argument).is_some_and(|is_taken| !mem::replace(is_taken, true));
+                    require(is_free, BuildFault::NoArgument)?;
+                }
+                Ok(())
             }
             Operand::RowSet(row_set) => require_own(self.owns(row_set.0, routine.row_sets)),
             Operand::Accumulator(accumulator) => self.accumulator_of(*accumulator, field).map(|_| ()),
@@ -368,6 +414,33 @@ impl RoutineCheck<'_> {
         Ok(declaration)
     }
 
+    /// What the program does with a virtual table.
+    fn table_of(&self, table: VirtualTableId, field: &'static str) -> Result<&TableUse, BuildFault> {
+        let tables = &self.routine.virtual_tables;
+        require(self.owns(table.0, tables.len()), BuildFault::ForeignHandle { operand: field })?;
+        Ok(&self.program.tables[tables[table.0.index]])
+    }
+
+    /// What a virtual table said of itself. One that is not connected said nothing.
+    fn table_declaration_of(
+        &self,
+        table: VirtualTableId,
+        field: &'static str,
+    ) -> Result<&TableDeclaration, BuildFault> {
+        self.table_of(table, field)?.declaration.as_deref().ok_or(BuildFault::NotConnected)
+    }
+
+    /// The table a virtual cursor stands on. A handle of another program can have the place of a cursor of another
+    /// kind.
+    fn table_under(&self, cursor: VirtualCursor, field: &'static str) -> Result<&TableDeclaration, BuildFault> {
+        let foreign = BuildFault::ForeignHandle { operand: field };
+        require(self.owns(cursor.0, self.routine.cursors.len()), foreign)?;
+        match &self.routine.cursors[cursor.0.index].source {
+            CursorSource::Virtual(table) => self.table_declaration_of(*table, "source"),
+            CursorSource::Table(_) | CursorSource::Index(_) | CursorSource::Sorter { .. } => Err(foreign),
+        }
+    }
+
     fn accumulator_of(
         &self,
         accumulator: AccumulatorId,
@@ -409,6 +482,9 @@ impl RoutineCheck<'_> {
             CursorSource::Index(IndexSource::Ephemeral(index)) => {
                 require(self.owns(index.0, self.routine.ephemeral_indexes.len()), foreign)?;
             }
+            CursorSource::Virtual(table) => {
+                self.table_declaration_of(*table, "source")?;
+            }
             CursorSource::Sorter { .. } => {}
         }
         require(self.key_length(declaration) <= declaration.column_count, BuildFault::KeyLength)
@@ -417,7 +493,7 @@ impl RoutineCheck<'_> {
     /// How many columns the key of a cursor has, 0 for a table.
     fn key_length(&self, declaration: &CursorDeclaration) -> usize {
         match &declaration.source {
-            CursorSource::Table(_) => 0,
+            CursorSource::Table(_) | CursorSource::Virtual(_) => 0,
             CursorSource::Index(IndexSource::Stored { key, .. }) | CursorSource::Sorter { key } => key.len(),
             CursorSource::Index(IndexSource::Ephemeral(index)) => {
                 self.routine.ephemeral_indexes.get(index.0.index).map_or(0, Vec::len)

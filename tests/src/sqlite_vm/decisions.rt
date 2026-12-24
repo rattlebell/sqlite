@@ -5,14 +5,18 @@
 use rattlebell__sqlite_vm::core::failure::FailureKind;
 use rattlebell__sqlite_vm::core::savepoint_names::SavepointNames;
 use rattlebell__sqlite_vm::core::transaction::{
-    access_of, decide_commit, end_failed_begin, end_statement, may_write, shown_changes,
-    stays_open_after_failed_commit, CommitDecision, CommitRequest, DeferredViolations, Ending, FailedBegin,
-    FailedBeginFate, Outcome, Refusal, StatementAccess, TransactionFate,
+    access_of, access_with_nested_writer, decide_commit, end_failed_begin, end_statement, hears_of_closing,
+    hears_of_opening, may_write, reach_of, shown_changes, stays_open_after_failed_commit, CommitDecision,
+    CommitRequest, DeferredViolations, Ending, FailedBegin, FailedBeginFate, FailureReach, NestedFailure, Outcome,
+    Refusal, SavepointOwner, StatementAccess, TransactionFate,
 };
 use rattlebell__sqlite_vm::{ConflictClause, ConstraintKind, DatabaseId};
 
 pub fn run() {
     check_access();
+    check_access_with_nested_writer();
+    check_reach_of_nested_failures();
+    check_heard_savepoints();
     check_failed_begins();
     check_ends();
     check_ends_with_violations();
@@ -37,17 +41,19 @@ const ENDING: Ending = Ending {
     immediate_violations: 0,
     deferred_violations: DeferredViolations { deferred: 0, postponed: 0 },
     is_damaged: false,
+    is_nested: false,
 };
 
+const ROLLS_BACK: Outcome =
+    Outcome { transaction: TransactionFate::RollsBack, refusal: None, is_damaging: false };
 const COMMITS: Outcome =
-    Outcome { transaction: TransactionFate::Commits { is_statement_undone: false }, refusal: None };
+    Outcome { transaction: TransactionFate::Commits { is_statement_undone: false }, ..ROLLS_BACK };
 const UNDONE_COMMITS: Outcome =
-    Outcome { transaction: TransactionFate::Commits { is_statement_undone: true }, refusal: None };
+    Outcome { transaction: TransactionFate::Commits { is_statement_undone: true }, ..ROLLS_BACK };
 const GOES_ON: Outcome =
-    Outcome { transaction: TransactionFate::GoesOn { is_statement_undone: false }, refusal: None };
+    Outcome { transaction: TransactionFate::GoesOn { is_statement_undone: false }, ..ROLLS_BACK };
 const UNDONE_GOES_ON: Outcome =
-    Outcome { transaction: TransactionFate::GoesOn { is_statement_undone: true }, refusal: None };
-const ROLLS_BACK: Outcome = Outcome { transaction: TransactionFate::RollsBack, refusal: None };
+    Outcome { transaction: TransactionFate::GoesOn { is_statement_undone: true }, ..ROLLS_BACK };
 
 fn refused(outcome: Outcome, refusal: Refusal) -> Outcome {
     Outcome { refusal: Some(refusal), ..outcome }
@@ -67,12 +73,19 @@ fn check_row(ending: Ending, row: &Row) {
     check_places(Ending { access: StatementAccess::Writes, ..ending }, row.last_bare, row.inside_bare);
 }
 
-/// Holds `ending` against its outcomes. A writer beside keeps the transaction open as one begun by hand does.
+/// Holds `ending` against its outcomes. A writer beside keeps the transaction open as one begun by hand does, and so
+/// does a statement around it. But where that is a reader alone, no transaction is left that damage could count for.
 fn check_places(ending: Ending, last: Outcome, inside: Outcome) {
     assert_eq!(end_statement(ending), last, "{:?}", ending);
+    let nested = Ending { is_nested: true, ..ending };
+    assert_eq!(end_statement(nested), inside, "{:?}", nested);
+
+    let is_damaging = ending.failure == Some(FailureKind::Damage);
     for (is_autocommit, is_writer_beside) in [(false, false), (false, true), (true, true)] {
-        let ending = Ending { is_autocommit, is_writer_beside, ..ending };
-        assert_eq!(end_statement(ending), inside, "{:?}", ending);
+        for is_nested in [false, true] {
+            let ending = Ending { is_autocommit, is_writer_beside, is_nested, ..ending };
+            assert_eq!(end_statement(ending), Outcome { is_damaging, ..inside }, "{:?}", ending);
+        }
     }
 }
 
@@ -106,6 +119,71 @@ fn check_access() {
     for (is_writing, is_autocommit, is_other_running, access) in table {
         let answer = access_of(is_writing, is_autocommit, is_other_running);
         assert_eq!(answer, access, "{} {} {}", is_writing, is_autocommit, is_other_running);
+    }
+}
+
+/// What a statement does once one nested in it writes.
+fn check_access_with_nested_writer() {
+    use StatementAccess::*;
+    // Whether autocommit is on, and whether another statement runs, beside what a reader becomes.
+    let table = [
+        (true, false, Writes),
+        (true, true, WritesUnderSavepoint),
+        (false, false, WritesUnderSavepoint),
+        (false, true, WritesUnderSavepoint),
+    ];
+    for (is_autocommit, is_other_running, raised) in table {
+        let access = |access, is_transacting| {
+            access_with_nested_writer(access, is_transacting, is_autocommit, is_other_running)
+        };
+        assert_eq!(access(Reads, false), raised, "{} {}", is_autocommit, is_other_running);
+        // What is written while it works on the transaction is not its own.
+        assert_eq!(access(Reads, true), Reads);
+        for writing in [Writes, WritesUnderSavepoint] {
+            assert_eq!([false, true].map(|is_transacting| access(writing, is_transacting)), [writing, writing]);
+        }
+    }
+}
+
+/// How far a failure of a nested statement goes: one that costs the transaction or an interrupt ends every statement
+/// around it, and one behind a row the nearest.
+fn check_reach_of_nested_failures() {
+    use ConflictClause::*;
+    use FailureKind::*;
+    let failures = [Ordinary(Abort), Ordinary(Fail), Ordinary(Rollback), FileSystem, Damage, NoRoom, TooLong];
+    for failure in failures {
+        let reach = |is_transaction_lost, has_given_row| {
+            reach_of(NestedFailure { failure, is_transaction_lost, has_given_row })
+        };
+        assert_eq!(reach(false, false), FailureReach::Itself, "{:?}", failure);
+        assert_eq!(reach(false, true), FailureReach::Host, "{:?}", failure);
+        assert_eq!([reach(true, false), reach(true, true)], [FailureReach::EveryHost; 2], "{:?}", failure);
+    }
+    let interrupted = NestedFailure { failure: Interrupted, is_transaction_lost: false, has_given_row: false };
+    assert_eq!(reach_of(interrupted), FailureReach::EveryHost);
+}
+
+/// Which savepoints a virtual table hears of.
+fn check_heard_savepoints() {
+    use SavepointOwner::*;
+    // How deep the outermost statement is nested that calls the table, and whose savepoint it is.
+    let openings = [
+        (None, Sql, true),
+        (None, Statement { depth: 0 }, true),
+        (None, Statement { depth: 4 }, true),
+        (Some(0), Sql, true),
+        (Some(0), Statement { depth: 0 }, true),
+        (Some(0), Statement { depth: 1 }, false),
+        (Some(2), Statement { depth: 1 }, true),
+        (Some(2), Statement { depth: 2 }, true),
+        (Some(2), Statement { depth: 3 }, false),
+    ];
+    for (caller, owner, hears) in openings {
+        assert_eq!(hears_of_opening(caller, owner), hears, "{:?} {:?}", caller, owner);
+    }
+    let closings = [(0, 0, false), (1, 0, true), (1, 1, false), (3, 1, true), (3, 3, false)];
+    for (known, savepoint, hears) in closings {
+        assert_eq!(hears_of_closing(known, savepoint), hears, "{} {}", known, savepoint);
     }
 }
 
@@ -365,6 +443,7 @@ fn check_constraint_words() {
         (ConstraintKind::Trigger, "trigger"),
         (ConstraintKind::Unique, "UNIQUE"),
         (ConstraintKind::DataType, "datatype"),
+        (ConstraintKind::VirtualTable, "virtual table"),
     ];
     for (kind, words) in table {
         assert_eq!(kind.to_string(), words, "{:?}", kind);

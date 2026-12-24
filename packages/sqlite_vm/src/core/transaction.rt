@@ -49,6 +49,58 @@ pub fn access_of(is_writing: bool, is_autocommit: bool, is_other_running: bool) 
     }
 }
 
+/// Whether a statement that does `access` begins to write as soon as one that is nested in it does. While it
+/// `is_transacting`, what its tables write belongs to the transaction and not to it, so it goes on as it was: as it
+/// opens, releases, or commits by an instruction of its own, and as a table writes out what it held back for the
+/// statements before.
+pub fn begins_to_write_with_nested(access: StatementAccess, is_transacting: bool) -> bool {
+    access == StatementAccess::Reads && !is_transacting
+}
+
+/// What a statement does to the databases once one that is nested in it writes. One that begins to write with it does
+/// so as one that begins there. `is_other_running` leaves out those nested in it.
+pub fn access_with_nested_writer(
+    access: StatementAccess,
+    is_transacting: bool,
+    is_autocommit: bool,
+    is_other_running: bool,
+) -> StatementAccess {
+    if begins_to_write_with_nested(access, is_transacting) {
+        access_of(true, is_autocommit, is_other_running)
+    } else {
+        access
+    }
+}
+
+/// Whose savepoint one is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavepointOwner {
+    /// One that SQL opened by its name.
+    Sql,
+    /// That of a statement.
+    Statement {
+        /// How many statements it is nested in.
+        depth: usize,
+    },
+}
+
+/// Whether a virtual table is told that a savepoint of `owner` opens. `caller` is how deep the outermost statement is
+/// nested that a call of the table runs for, `None` where no call runs. A savepoint of a statement that the call itself
+/// runs is over before the call, so the table, which is in the middle of its work, does not hear of it. That of a
+/// statement around the call outlives it.
+pub fn hears_of_opening(caller: Option<usize>, owner: SavepointOwner) -> bool {
+    match (caller, owner) {
+        (Some(caller), SavepointOwner::Statement { depth }) => depth <= caller,
+        (None, _) | (_, SavepointOwner::Sql) => true,
+    }
+}
+
+/// Whether a virtual table is told that `savepoint` is released or gone back to, where it knows of `known` savepoints:
+/// one more than the number of the highest that was opened to it and not released since. `iSavepoint` of `VTable`.
+pub fn hears_of_closing(known: usize, savepoint: usize) -> bool {
+    known > savepoint
+}
+
 /// What the end of a statement that could not begin depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FailedBegin {
@@ -104,6 +156,8 @@ pub struct Ending {
     pub deferred_violations: DeferredViolations,
     /// Whether the transaction met damage before.
     pub is_damaged: bool,
+    /// Whether it runs within another statement, which alone can commit what it did.
+    pub is_nested: bool,
 }
 
 /// What becomes of the transaction when a statement ends.
@@ -140,6 +194,8 @@ pub struct Outcome {
     pub transaction: TransactionFate,
     /// The failure this decision found.
     pub refusal: Option<Refusal>,
+    /// Whether the transaction, where it goes on, counts as damaged by this statement.
+    pub is_damaging: bool,
 }
 
 /// How a statement ends, as `sqlite3VdbeHalt` in `vdbeaux.c` decides it, but for two cases. Where a failed statement
@@ -147,13 +203,17 @@ pub struct Outcome {
 /// nothing else. Here the statement is undone and the rest committed, because a rollback takes the place of every
 /// cursor, and other statements that read would end. And a transaction that met damage is never committed, also not
 /// after a statement that failed with `ConflictClause::Fail`.
+///
+/// A nested statement never ends the transaction by itself but by a failure that costs it. Where nothing but readers
+/// run, damage it met is not kept in mind, since there is no change the transaction could lose by it.
 pub fn end_statement(ending: Ending) -> Outcome {
     let undoing = undoing_of(ending.failure, ending.access);
     if undoing == Undoing::Transaction {
-        return Outcome { transaction: TransactionFate::RollsBack, refusal: None };
+        return Outcome { transaction: TransactionFate::RollsBack, refusal: None, is_damaging: false };
     }
 
-    let stays_open = !ending.is_autocommit || ending.is_writer_beside;
+    let outlives_statement = !ending.is_autocommit || ending.is_writer_beside;
+    let stays_open = outlives_statement || ending.is_nested;
     let refusal = if undoing == Undoing::Statement {
         None
     } else if ending.immediate_violations != 0 {
@@ -165,7 +225,8 @@ pub fn end_statement(ending: Ending) -> Outcome {
     };
     let is_failed = undoing == Undoing::Statement || refusal.is_some();
     let is_statement_undone = is_failed && ending.access == StatementAccess::WritesUnderSavepoint;
-    let is_damaged = ending.is_damaged || ending.failure == Some(FailureKind::Damage);
+    let has_met_damage = ending.failure == Some(FailureKind::Damage);
+    let is_damaged = ending.is_damaged || has_met_damage;
     let transaction = if stays_open {
         TransactionFate::GoesOn { is_statement_undone }
     } else if is_damaged || is_failed && !is_statement_undone {
@@ -173,7 +234,40 @@ pub fn end_statement(ending: Ending) -> Outcome {
     } else {
         TransactionFate::Commits { is_statement_undone }
     };
-    Outcome { transaction, refusal }
+    Outcome { transaction, refusal, is_damaging: outlives_statement && has_met_damage }
+}
+
+/// What the reach of a failure of a nested statement depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NestedFailure {
+    /// What failed.
+    pub failure: FailureKind,
+    /// Whether the transaction was rolled back for it.
+    pub is_transaction_lost: bool,
+    /// Whether the statement had given out a row before, with which its savepoint went.
+    pub has_given_row: bool,
+}
+
+/// Which statements end with a failure of one nested in them, whatever the virtual table between them answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureReach {
+    /// None: what it did is undone, and the table may go on.
+    Itself,
+    /// The one it is nested in.
+    Host,
+    /// Every one around it.
+    EveryHost,
+}
+
+/// How far a failure of a nested statement reaches.
+pub fn reach_of(nested: NestedFailure) -> FailureReach {
+    if nested.is_transaction_lost || nested.failure == FailureKind::Interrupted {
+        FailureReach::EveryHost
+    } else if nested.has_given_row {
+        FailureReach::Host
+    } else {
+        FailureReach::Itself
+    }
 }
 
 /// What `changes()` shows after a statement that counted `counted` changes. `failure` is the clause of the failure it

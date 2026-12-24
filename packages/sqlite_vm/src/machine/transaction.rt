@@ -1,0 +1,530 @@
+#![dialect(Rust)]
+
+//! The points of a transaction: where a statement and its savepoint begin and end, and where the transaction does. Each
+//! has an order in which the trees and the virtual tables take part, which stands here alone. A table is called only
+//! between two steps of `Session`, so a program that it runs finds the session whole.
+//!
+//! A savepoint has the number of those that are open: of SQL, and of the statements that its own one is nested in.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_btree::BtreeError;
+use rattlebell__sqlite_pager::PagerError;
+
+use crate::core::failure::ConstraintKind;
+use crate::core::transaction::{
+    shown_changes, stays_open_after_failed_commit, CommitDecision, FailedBeginFate, Refusal, SavepointOwner,
+    StatementAccess, TransactionFate,
+};
+use crate::error::{CallError, StatementFailure, VmError};
+use crate::machine::nested::CallingStatement;
+use crate::machine::session::RaisedDatabase;
+use crate::machine::Machine;
+use crate::program::declaration::TableAccess;
+use crate::program::instruction::TransactionAction;
+use crate::program::Program;
+use crate::step::StatementId;
+use crate::virtual_table::handle::{Connection, VirtualTable};
+use crate::virtual_table::{HostStatement, TableWriter};
+
+/// The failure a statement ended with, after what it asks for is done.
+pub(super) struct EndingFailure {
+    pub(super) failure: StatementFailure,
+    /// Whether the transaction was rolled back under the statement.
+    pub(super) is_transaction_lost: bool,
+}
+
+impl Machine {
+    /// Has a statement begin: its databases, then the savepoint where a rollback of the whole transaction would undo
+    /// more than it. The tables hear of that before the trees, so what they write out lies below it. A failure leaves
+    /// nothing open that was not before, but for the locks of a transaction begun by hand. `OP_Transaction`.
+    pub(super) fn begin_statement(
+        &mut self,
+        caller: CallingStatement<'_>,
+        program: &Program,
+    ) -> Result<(), EndingFailure> {
+        let statement = caller.statement;
+        let hosts = self.statements.hosts_of(statement);
+        let access = self.session.access_of_next(changes_something(program));
+        let mut raised = Vec::new();
+        if let Err(error) = self.session.begin(statement, &hosts, program, access, &mut raised) {
+            return Err(self.end_failed_begin(statement, error.into(), access, &raised));
+        }
+        if access == StatementAccess::Reads {
+            return Ok(());
+        }
+
+        let mut without_savepoint = self.session.raise_hosts(&hosts);
+        let raised_hosts = without_savepoint.len();
+        if access == StatementAccess::WritesUnderSavepoint {
+            without_savepoint.push(statement);
+        }
+        for (index, owner) in without_savepoint.iter().enumerate() {
+            if let Err(failure) = self.open_statement_savepoint(caller, *owner) {
+                self.session.spare_hosts(&without_savepoint[index.min(raised_hosts)..raised_hosts]);
+                // What a table wrote before it failed belongs to the transaction, so its databases go on writing.
+                let raised = if self.tables.is_empty() { raised } else { Vec::new() };
+                return Err(self.end_failed_begin(statement, failure, access, &raised));
+            }
+        }
+        Ok(())
+    }
+
+    /// Does what the failure of a statement that could not begin asks for. `raised` began to write for it.
+    fn end_failed_begin(
+        &mut self,
+        statement: StatementId,
+        failure: StatementFailure,
+        access: StatementAccess,
+        raised: &[RaisedDatabase],
+    ) -> EndingFailure {
+        let fate = self.session.fate_of_failed_begin(statement, failure.kind(), access);
+        match fate {
+            // The failure that led here counts, not one of the rollback, which the next begin finishes.
+            FailedBeginFate::RollsBack => {
+                let _ = self.roll_back(statement);
+            }
+            FailedBeginFate::GoesOn { is_damaged } => {
+                self.session.lower(raised);
+                if is_damaged {
+                    self.session.note_damage();
+                }
+            }
+        }
+        self.session.leave(statement);
+        EndingFailure { failure, is_transaction_lost: fate == FailedBeginFate::RollsBack }
+    }
+
+    /// Opens the savepoint of `owner`, the statement that calls or one around it.
+    fn open_statement_savepoint(
+        &mut self,
+        caller: CallingStatement<'_>,
+        owner: StatementId,
+    ) -> Result<(), StatementFailure> {
+        let savepoint_owner = SavepointOwner::Statement { depth: self.statements.depth_of(owner) };
+        self.open_savepoint(caller, savepoint_owner, |machine| machine.session.open_savepoint(owner))
+    }
+
+    /// Tells the tables of a savepoint and then has `in_trees` open it. After a failure it is as if it never opened.
+    /// `sqlite3VtabSavepoint`.
+    fn open_savepoint(
+        &mut self,
+        caller: CallingStatement<'_>,
+        owner: SavepointOwner,
+        in_trees: impl FnOnce(&mut Machine) -> Result<(), VmError>,
+    ) -> Result<(), StatementFailure> {
+        let savepoint = self.tables.number_savepoint(owner);
+        let mut told = Vec::new();
+        let mut answer = Ok(());
+        while let Some(joined) = self.tables.next_to_open(owner, &told) {
+            answer = self.tell_table(caller, &joined, |writer, host| writer.savepoint(savepoint, host));
+            if answer.is_err() {
+                break;
+            }
+            self.tables.note_opened(&joined.handle, savepoint);
+            told.push(joined.handle);
+        }
+        let answer = answer.and_then(|()| Ok(in_trees(self)?));
+        if answer.is_err() {
+            // The failure that led here counts. Nothing was done since the savepoint, so nothing can be lost.
+            let _ = self.release_in_tables(caller, savepoint);
+        }
+        answer
+    }
+
+    /// Tells the tables that a savepoint is released, which the trees have done. Each hears of it once, and the first
+    /// failure counts.
+    fn release_in_tables(
+        &mut self,
+        caller: CallingStatement<'_>,
+        savepoint: usize,
+    ) -> Result<(), StatementFailure> {
+        let mut told = Vec::new();
+        let mut answer = Ok(());
+        while let Some(joined) = self.tables.next_to_release(savepoint, &told) {
+            let released = self.tell_table(caller, &joined, |writer, host| writer.release(savepoint, host));
+            answer = answer.and(released);
+            told.push(joined.handle);
+        }
+        self.tables.release_savepoints(savepoint);
+        answer
+    }
+
+    /// Has a virtual table that a statement is about to call write out what it holds back, or every table for `None`,
+    /// where the statement only reads so far. It hears of a savepoint that opens and is released at once. What it holds
+    /// belongs to the statements before, so a savepoint that this one gets in the middle of the call, as a program of
+    /// the table begins to write, has to lie above that.
+    pub(super) fn settle_tables(
+        &mut self,
+        caller: CallingStatement<'_>,
+        handle: Option<&Arc<VirtualTable>>,
+    ) -> Result<(), StatementFailure> {
+        if !self.session.is_only_reading(caller.statement) {
+            return Ok(());
+        }
+        let owner = SavepointOwner::Statement { depth: self.statements.depth_of(caller.statement) };
+        let Some(mut joined) = self.tables.next_to_settle(handle, owner) else { return Ok(()) };
+
+        // What is written now makes none of these a statement that writes.
+        let mut statements = self.statements.hosts_of(caller.statement);
+        statements.push(caller.statement);
+        let were_transacting: Vec<bool> =
+            statements.iter().map(|statement| self.session.set_transacting(*statement, true)).collect();
+        let savepoint = self.tables.number_savepoint(owner);
+        let answer = loop {
+            let told = self.tell_table(caller, &joined, |writer, host| writer.savepoint(savepoint, host));
+            if told.is_err() {
+                self.tables.note_written(&joined.handle);
+                break told;
+            }
+            self.tables.note_opened(&joined.handle, savepoint);
+            match self.tables.next_to_settle(handle, owner) {
+                Some(next) => joined = next,
+                None => break Ok(()),
+            }
+        };
+        let answer = answer.and(self.release_in_tables(caller, savepoint));
+        for (statement, was_transacting) in statements.iter().zip(were_transacting) {
+            self.session.set_transacting(*statement, was_transacting);
+        }
+        answer
+    }
+
+    /// Has each virtual table that the program writes join the transaction, before its first instruction. `OP_VBegin`.
+    pub(super) fn join_written_tables(
+        &mut self,
+        caller: CallingStatement<'_>,
+        program: &Program,
+        connections: &[Option<Connection>],
+    ) -> Result<(), StatementFailure> {
+        for (used, connection) in program.tables.iter().zip(connections) {
+            if used.access == TableAccess::Writes {
+                self.join_table(caller, connection.as_ref().ok_or(VmError::SchemaChanged)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Has a table that can be written join the transaction, if it did not before: it begins its part, and hears of the
+    /// youngest savepoint. While the tables write out what they hold for a commit, it is `VmError::Locked`.
+    /// `sqlite3VtabBegin`.
+    pub(super) fn join_table(
+        &mut self,
+        caller: CallingStatement<'_>,
+        connection: &Connection,
+    ) -> Result<(), StatementFailure> {
+        self.require_no_sync()?;
+        if self.tables.has_joined(&connection.handle) {
+            return Ok(());
+        }
+        self.tell_table(caller, connection, |writer, host| writer.begin(host))?;
+        if self.tables.has_joined(&connection.handle) {
+            // A program that its `begin` ran wrote it too.
+            return Ok(());
+        }
+        match self.tables.join(connection.clone()) {
+            Some(youngest) => self.tell_table(caller, connection, |writer, host| writer.savepoint(youngest, host)),
+            None => Ok(()),
+        }
+    }
+
+    /// `VmError::Locked` while the tables write out what they hold for a commit.
+    pub(super) fn require_no_sync(&self) -> Result<(), VmError> {
+        if self.tables.is_syncing() { Err(VmError::Locked) } else { Ok(()) }
+    }
+
+    /// Calls the part of a table that writes it, as `call_table`. One that has none any more, though it had as the
+    /// program was built, fails.
+    pub(super) fn call_writer<Answer>(
+        &mut self,
+        caller: CallingStatement<'_>,
+        connection: &Connection,
+        job: impl FnOnce(&(dyn TableWriter + Send + Sync), &mut dyn HostStatement) -> Result<Answer, CallError>,
+    ) -> Result<Result<Answer, CallError>, StatementFailure> {
+        let Connection { handle, table, .. } = connection;
+        match table.writer() {
+            Some(writer) => self.call_table(caller, Some(handle), |host| job(writer, host)),
+            None => Ok(Err(CallError::failed(format!("table {} may not be modified", handle.name())))),
+        }
+    }
+
+    /// Tells a table of a point of the transaction, whatever fails.
+    fn tell_table(
+        &mut self,
+        caller: CallingStatement<'_>,
+        connection: &Connection,
+        point: impl FnOnce(&(dyn TableWriter + Send + Sync), &mut dyn HostStatement) -> Result<(), CallError>,
+    ) -> Result<(), StatementFailure> {
+        Ok(self.call_writer(caller, connection, point)??)
+    }
+
+    /// Gives up the savepoint of a statement before it hands out a row, so that those of two statements never cross.
+    /// Where a table fails at it, the statement cannot be undone any more, so the whole transaction is.
+    /// `OP_ResultRow`.
+    pub(super) fn release_statement_savepoint(
+        &mut self,
+        caller: CallingStatement<'_>,
+    ) -> Result<(), StatementFailure> {
+        if !self.session.close_savepoint(caller.statement, false)? {
+            return Ok(());
+        }
+        let released = match self.tables.youngest_savepoint() {
+            Some(savepoint) => self.release_in_tables(caller, savepoint),
+            None => Ok(()),
+        };
+        if released.is_err() {
+            let _ = self.roll_back(caller.statement);
+        }
+        released
+    }
+
+    /// Closes the savepoint of a statement that ends, if it has one: the trees, then the tables. The changes of the
+    /// statement go before if it `is_undone`. `sqlite3VdbeCloseStatement`.
+    fn close_statement_savepoint(
+        &mut self,
+        caller: CallingStatement<'_>,
+        is_undone: bool,
+    ) -> Result<(), StatementFailure> {
+        if !self.session.close_savepoint(caller.statement, is_undone)? {
+            return Ok(());
+        }
+        let Some(savepoint) = self.tables.youngest_savepoint() else { return Ok(()) };
+        if is_undone {
+            self.tables.roll_back_to(savepoint);
+        }
+        self.release_in_tables(caller, savepoint)
+    }
+
+    /// Ends a statement whose cursors are closed: with `failure`, or without one after its last instruction and after a
+    /// reset. `changes` is what it counted, `None` where its program counts none for `changes()`. `sqlite3VdbeHalt`.
+    pub(super) fn end_statement(
+        &mut self,
+        caller: CallingStatement<'_>,
+        failure: Option<StatementFailure>,
+        changes: Option<i64>,
+    ) -> Result<(), EndingFailure> {
+        let statement = caller.statement;
+        let kind = failure.as_ref().map(StatementFailure::kind);
+        let Some(outcome) = self.session.outcome_of(statement, kind) else {
+            return failure.map_or(Ok(()), |failure| Err(EndingFailure { failure, is_transaction_lost: false }));
+        };
+        let mut failure = outcome.refusal.map(failure_of_refusal).or(failure);
+        let mut fate = outcome.transaction;
+
+        if let TransactionFate::GoesOn { is_statement_undone } | TransactionFate::Commits { is_statement_undone } = fate
+        {
+            if let Err(close_failure) = self.close_statement_savepoint(caller, is_statement_undone) {
+                if failure.as_ref().map_or(true, |failure| matches!(failure.cause.error, VmError::Constraint(_))) {
+                    failure = Some(close_failure);
+                }
+                fate = TransactionFate::RollsBack;
+            }
+        }
+
+        match fate {
+            TransactionFate::GoesOn { .. } => {
+                if outcome.is_damaging {
+                    self.session.note_damage();
+                }
+            }
+            TransactionFate::Commits { is_statement_undone } => {
+                if let Err(commit_failure) = self.commit_or_roll_back(caller) {
+                    // A statement that was undone failed for its own reason, which another try would meet again.
+                    if !is_statement_undone {
+                        failure = Some(commit_failure);
+                    }
+                }
+            }
+            // The failure that led here counts, not one of the rollback, which the next begin finishes.
+            TransactionFate::RollsBack => {
+                let _ = self.roll_back(statement);
+            }
+        }
+        let is_transaction_lost = self.session.has_lost_transaction(statement);
+        self.session.leave(statement);
+        self.keep_sound_connections();
+
+        if let Some(changes) = changes {
+            let clause = failure.as_ref().map(|failure| failure.clause);
+            self.session.publish_changes(shown_changes(changes, clause, fate));
+        }
+        failure.map_or(Ok(()), |failure| Err(EndingFailure { failure, is_transaction_lost }))
+    }
+
+    /// Lets the connections of virtual tables stay for good where nothing was written that they could rest on, also as
+    /// a statement that only read fails.
+    fn keep_sound_connections(&mut self) {
+        if self.session.is_autocommit() && !self.session.is_writer_running() {
+            self.tables.keep_connections();
+        }
+    }
+
+    /// Does what `action` says for the statement that runs. Where that undoes changes, its cursors are closed before.
+    /// `OP_AutoCommit`, `OP_Savepoint`.
+    pub(super) fn transact(
+        &mut self,
+        caller: CallingStatement<'_>,
+        action: &TransactionAction,
+    ) -> Result<(), StatementFailure> {
+        if self.statements.depth_of(caller.statement) > 0 {
+            return Err(VmError::NestedTransaction.into());
+        }
+        self.session.set_transacting(caller.statement, true);
+        let answer = match action {
+            TransactionAction::Begin => self.session.begin_by_hand().map_err(Into::into),
+            TransactionAction::Commit => {
+                self.commit_by_hand(caller, "cannot commit transaction - SQL statements in progress")
+            }
+            TransactionAction::Rollback => self.roll_back_by_hand(caller.statement),
+            TransactionAction::Savepoint(name) => self.open_named_savepoint(caller, name),
+            TransactionAction::Release(name) => self.release_named_savepoint(caller, name),
+            TransactionAction::RollbackTo(name) => self.roll_back_to_named_savepoint(caller.statement, name),
+        };
+        self.session.set_transacting(caller.statement, false);
+        answer
+    }
+
+    /// `COMMIT`, and the release of the savepoint that began the transaction. `while_writing` is the text where a
+    /// statement that writes is in the way.
+    fn commit_by_hand(
+        &mut self,
+        caller: CallingStatement<'_>,
+        while_writing: &str,
+    ) -> Result<(), StatementFailure> {
+        match self.session.commit_decision() {
+            CommitDecision::Commit => self.commit_or_roll_back(caller),
+            CommitDecision::NoTransaction => {
+                Err(failure_with(VmError::NoTransaction, "cannot commit - no transaction is active"))
+            }
+            CommitDecision::WritersRunning => Err(failure_with(VmError::WritersRunning, while_writing)),
+            CommitDecision::Refused(refusal) => {
+                if refusal == Refusal::Damage {
+                    let _ = self.roll_back(caller.statement);
+                }
+                Err(failure_of_refusal(refusal))
+            }
+        }
+    }
+
+    fn roll_back_by_hand(&mut self, statement: StatementId) -> Result<(), StatementFailure> {
+        if self.session.is_autocommit() {
+            return Err(failure_with(VmError::NoTransaction, "cannot rollback - no transaction is active"));
+        }
+        Ok(self.roll_back(statement)?)
+    }
+
+    fn open_named_savepoint(
+        &mut self,
+        caller: CallingStatement<'_>,
+        name: &str,
+    ) -> Result<(), StatementFailure> {
+        if self.session.is_writer_running() {
+            let message = "cannot open savepoint - SQL statements in progress";
+            return Err(failure_with(VmError::WritersRunning, message));
+        }
+        self.open_savepoint(caller, SavepointOwner::Sql, |machine| machine.session.open_named(name))
+    }
+
+    fn release_named_savepoint(
+        &mut self,
+        caller: CallingStatement<'_>,
+        name: &str,
+    ) -> Result<(), StatementFailure> {
+        let while_writing = "cannot release savepoint - SQL statements in progress";
+        let place = self.find_savepoint(name)?;
+        if self.session.begins_transaction(place) {
+            return self.commit_by_hand(caller, while_writing);
+        }
+        if self.session.is_writer_running() {
+            return Err(failure_with(VmError::WritersRunning, while_writing));
+        }
+        if let Err(error) = self.session.release_named(place) {
+            let _ = self.roll_back(caller.statement);
+            return Err(error.into());
+        }
+        self.release_in_tables(caller, place)
+    }
+
+    fn roll_back_to_named_savepoint(
+        &mut self,
+        statement: StatementId,
+        name: &str,
+    ) -> Result<(), StatementFailure> {
+        let place = self.find_savepoint(name)?;
+        if let Err(error) = self.session.roll_back_to_named(&[statement], place) {
+            let _ = self.roll_back(statement);
+            return Err(error.into());
+        }
+        self.tables.roll_back_to(place);
+        self.end_aborted();
+        Ok(())
+    }
+
+    /// The place of the savepoint of SQL with this name, which is its number too.
+    fn find_savepoint(&self, name: &str) -> Result<usize, StatementFailure> {
+        let place = self.session.find_savepoint(name);
+        place.ok_or_else(|| failure_with(VmError::NoSavepoint, &format!("no such savepoint: {}", name)))
+    }
+
+    fn commit_or_roll_back(&mut self, caller: CallingStatement<'_>) -> Result<(), StatementFailure> {
+        let is_autocommit = self.session.is_autocommit();
+        let committed = self.commit(caller);
+        if let Err(failure) = &committed {
+            let is_busy = matches!(failure.cause.error, VmError::Btree(BtreeError::Pager(PagerError::Busy)));
+            if !stays_open_after_failed_commit(is_busy, is_autocommit) {
+                // The failure of the commit counts, not one of the rollback, which the next begin finishes.
+                let _ = self.roll_back(caller.statement);
+            }
+        }
+        committed
+    }
+
+    /// Commits: the tables write out what they hold while the transaction is whole and the statement runs, then the
+    /// trees commit, then the tables hear of it. `vdbeCommit`.
+    fn commit(&mut self, caller: CallingStatement<'_>) -> Result<(), StatementFailure> {
+        self.tables.begin_sync();
+        let mut synced = Ok(());
+        while let Some(joined) = self.tables.next_to_sync() {
+            synced = self.tell_table(caller, &joined, |writer, host| writer.sync(host));
+            if synced.is_err() {
+                break;
+            }
+        }
+        self.tables.end_sync();
+        synced?;
+        // A program of a table can have met damage that the table kept to itself.
+        self.session.require_sound()?;
+        self.session.commit()?;
+        self.tables.commit();
+        Ok(())
+    }
+
+    /// Rolls back: the trees, then the tables. It ends each statement that uses what is undone, but for `statement` and
+    /// the ones around it. `sqlite3RollbackAll`.
+    fn roll_back(&mut self, statement: StatementId) -> Result<(), VmError> {
+        self.keep_sound_connections();
+        let mut own = self.statements.hosts_of(statement);
+        own.push(statement);
+        let answer = self.session.roll_back(&own);
+        self.tables.roll_back();
+        self.end_aborted();
+        answer
+    }
+}
+
+/// Whether a program changes a database or a virtual table, whose changes the transaction has to hold too.
+fn changes_something(program: &Program) -> bool {
+    let changes_table = |access| matches!(access, TableAccess::Writes | TableAccess::Creates);
+    program.is_writing() || program.tables.iter().any(|used| changes_table(used.access))
+}
+
+fn failure_with(error: VmError, message: &str) -> StatementFailure {
+    CallError { error, text: message.to_string() }.into()
+}
+
+fn failure_of_refusal(refusal: Refusal) -> StatementFailure {
+    match refusal {
+        Refusal::ViolatedKey => VmError::Constraint(ConstraintKind::ForeignKey).into(),
+        Refusal::Damage => VmError::DamagedTransaction.into(),
+    }
+}

@@ -8,9 +8,10 @@ use rattlebell__sqlite_btree::TreeKind;
 use rattlebell__sqlite_format::{Collation, KeyColumn, PageNumber, RecordReader, TextEncoding, Value};
 use rattlebell__sqlite_vfs::LinuxVfs;
 use rattlebell__sqlite_vm::{
-    Affinity, Comparison, Condition, ConflictClause, ConstraintKind, DatabaseUse, Direction, HeaderField, IndexCursor,
-    Instruction, Label, Machine, MachineSettings, Program, ProgramBuilder, Register, RegisterComparison, RegisterRange,
-    Root, RoutineBuilder, SeekBound, StatementId, TableCursor, TransactionAction, TreeCursor, VmError,
+    Affinity, Comparison, Condition, ConflictClause, ConflictResolution, ConstraintKind, DatabaseUse, Direction,
+    HeaderField, IndexCursor, Instruction, Label, Machine, MachineSettings, Program, ProgramBuilder, Register,
+    RegisterComparison, RegisterRange, Root, RoutineBuilder, SeekBound, StatementId, TableCursor, TransactionAction,
+    TreeCursor, VmError,
 };
 
 use super::tree_operations::{answer_tree_command, TreeOperations};
@@ -19,8 +20,9 @@ use super::words::{encoding_named, key_named, page_at, values_of, variant_named}
 use crate::pages::page;
 use crate::sqlite_vm::support::{
     define_counting_main, define_main, define_transaction, index_at, integer, integers_of_rows, load, load_all,
-    load_one, push_emit, push_emit_entry, push_fail, push_insert_key, push_insert_row, push_walk, register_at,
-    remaining_rows, table_at, text, Rows, MAIN, READING, WRITING,
+    load_one, push_emit, push_emit_entry, push_fail, push_insert_key, push_insert_key_registers,
+    push_insert_registers, push_insert_row, push_key_of_row, push_walk, register_at, remaining_rows, table_at, text,
+    Rows, MAIN, READING, WRITING,
 };
 
 const CLAUSES: [ConflictClause; 3] = [ConflictClause::Abort, ConflictClause::Fail, ConflictClause::Rollback];
@@ -39,14 +41,6 @@ struct Target<'a> {
     index: PageNumber,
     /// The root of `sqlite_sequence` if the table has `AUTOINCREMENT`.
     sequence: Option<PageNumber>,
-}
-
-/// What an insert does with a row that breaks a constraint.
-#[derive(Clone, Copy)]
-enum OnConflict {
-    Fail(ConflictClause),
-    Ignore,
-    Replace,
 }
 
 impl Connection {
@@ -76,10 +70,10 @@ impl Connection {
                     counters.changes, counters.total_changes, counters.last_insert_rowid
                 ));
             }
-            ["insert", on_conflict, target, rows] => {
-                let (on_conflict, target) = (on_conflict_named(on_conflict), target_named(target));
+            ["insert", resolution, target, rows] => {
+                let (resolution, target) = (resolution_named(resolution), target_named(target));
                 let rows: Vec<Vec<Value>> = rows.split(';').map(values_of).collect();
-                self.write(|routine| push_insert(routine, &target, on_conflict, &rows))?;
+                self.write(|routine| push_insert(routine, &target, resolution, &rows))?;
             }
             ["move_rows", target, amount] => {
                 let (target, amount) = (target_named(target), amount.parse().unwrap());
@@ -288,11 +282,11 @@ fn expect_no_row(rows: Rows) {
     assert!(rows.is_empty(), "a statement that answers nothing gave a row");
 }
 
-fn on_conflict_named(word: &str) -> OnConflict {
+fn resolution_named(word: &str) -> ConflictResolution {
     match word {
-        "ignore" => OnConflict::Ignore,
-        "replace" => OnConflict::Replace,
-        clause => OnConflict::Fail(variant_named(&CLAUSES, clause)),
+        "ignore" => ConflictResolution::Ignore,
+        "replace" => ConflictResolution::Replace,
+        clause => ConflictResolution::Fail(variant_named(&CLAUSES, clause)),
     }
 }
 
@@ -358,18 +352,18 @@ fn push_store(
     (rowid, row): (Register, RegisterRange),
     is_last_rowid: bool,
 ) {
-    let key = routine.registers(2);
-    let record = routine.register();
-    routine.push(Instruction::Copy { from: register_at(row, 1).into(), into: register_at(key, 0).into() });
-    routine.push(Instruction::Copy { from: rowid.into(), into: register_at(key, 1).into() });
-    routine.push(Instruction::MakeRecord { values: key, affinities: None, into: record });
-    routine.push(Instruction::InsertKey { cursor: index, record, is_counted: false });
-    routine.push(Instruction::MakeRecord { values: row, affinities: None, into: record });
-    routine.push(Instruction::InsertRow { cursor: table, rowid, record, is_counted: true, is_last_rowid });
+    let key = push_key_of_row(routine, register_at(row, 1), rowid);
+    push_insert_key_registers(routine, index, key);
+    push_insert_registers(routine, table, rowid, row, true, is_last_rowid);
 }
 
 /// `INSERT OR <clause> INTO <table>(a, b) VALUES …`, whose rows a coroutine gives.
-fn push_insert(routine: &mut RoutineBuilder, target: &Target<'_>, on_conflict: OnConflict, rows: &[Vec<Value>]) {
+fn push_insert(
+    routine: &mut RoutineBuilder,
+    target: &Target<'_>,
+    resolution: ConflictResolution,
+    rows: &[Vec<Value>],
+) {
     let (table, index) = open_target(routine, target);
     let sequence = target.sequence.map(|root| push_read_sequence(routine, target.name, root));
 
@@ -397,25 +391,25 @@ fn push_insert(routine: &mut RoutineBuilder, target: &Target<'_>, on_conflict: O
     let highest = sequence.as_ref().map(|sequence| sequence.highest);
     routine.push(Instruction::ChooseRowid { cursor: table, highest, into: rowid });
 
-    match on_conflict {
-        OnConflict::Ignore => {
+    match resolution {
+        ConflictResolution::Ignore => {
             routine.push(Instruction::JumpIf { condition: Condition::AnyNull { registers: b.into() }, to: next });
         }
-        OnConflict::Fail(_) | OnConflict::Replace => {
+        ConflictResolution::Fail(_) | ConflictResolution::Replace => {
             let filled = routine.label();
             routine.push(Instruction::JumpIf { condition: Condition::NoNull { registers: b.into() }, to: filled });
             // No row to replace stands behind a NULL, so REPLACE is ABORT there.
-            let clause = if let OnConflict::Fail(clause) = on_conflict { clause } else { ConflictClause::Abort };
+            let clause = if let ConflictResolution::Fail(clause) = resolution { clause } else { ConflictClause::Abort };
             push_fail(routine, clause, ConstraintKind::NotNull);
             routine.place(filled);
         }
     }
 
     push_seek_conflict(routine, index, a, free);
-    match on_conflict {
-        OnConflict::Fail(clause) => push_fail(routine, clause, ConstraintKind::Unique),
-        OnConflict::Ignore => routine.push(Instruction::Jump { to: next }),
-        OnConflict::Replace => {
+    match resolution {
+        ConflictResolution::Fail(clause) => push_fail(routine, clause, ConstraintKind::Unique),
+        ConflictResolution::Ignore => routine.push(Instruction::Jump { to: next }),
+        ConflictResolution::Replace => {
             let other = routine.register();
             routine.push(Instruction::Column { cursor: index.into(), column: 1, missing: Value::Null, into: other });
             let bound = SeekBound::Equal;
@@ -450,12 +444,12 @@ fn push_read_sequence(routine: &mut RoutineBuilder, table_name: &str, root: Page
     let cursor = table_at(routine, root, 2);
     let values = routine.registers(2);
     let (previous, rowid, name) = (routine.register(), routine.register(), routine.register());
-    let sequence = Sequence { cursor, values, highest: register_at(values,1), previous, rowid };
+    let sequence = Sequence { cursor, values, highest: register_at(values, 1), previous, rowid };
     let (found, ready) = (routine.label(), routine.label());
-    load(routine, text(table_name), register_at(values,0));
+    load(routine, text(table_name), register_at(values, 0));
     push_walk(routine, cursor, Direction::Forwards, |routine| {
         routine.push(Instruction::Column { cursor: cursor.into(), column: 0, missing: Value::Null, into: name });
-        push_jump_if(routine, name, Comparison::Equal, register_at(values,0), found);
+        push_jump_if(routine, name, Comparison::Equal, register_at(values, 0), found);
     });
     load(routine, integer(0), sequence.highest);
     routine.push(Instruction::Jump { to: ready });
@@ -473,13 +467,11 @@ fn push_read_sequence(routine: &mut RoutineBuilder, table_name: &str, root: Page
 fn push_write_sequence(routine: &mut RoutineBuilder, sequence: &Sequence) {
     let Sequence { cursor, values, highest, previous, rowid } = *sequence;
     let (has_row, end) = (routine.label(), routine.label());
-    let record = routine.register();
     push_jump_if(routine, highest, Comparison::LessOrEqual, previous, end);
     routine.push(Instruction::JumpIf { condition: Condition::NoNull { registers: rowid.into() }, to: has_row });
     routine.push(Instruction::ChooseRowid { cursor, highest: None, into: rowid });
     routine.place(has_row);
-    routine.push(Instruction::MakeRecord { values, affinities: None, into: record });
-    routine.push(Instruction::InsertRow { cursor, rowid, record, is_counted: false, is_last_rowid: false });
+    push_insert_registers(routine, cursor, rowid, values, false, false);
     routine.place(end);
 }
 

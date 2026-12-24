@@ -9,18 +9,20 @@ use rattlebell__sqlite_format::{PageNumber, TreeKind, Value};
 use crate::core::comparison::Comparison;
 use crate::core::conversion::{Affinity, ValueType};
 use crate::core::database::DatabaseId;
-use crate::core::failure::{ConflictClause, ConstraintKind};
+use crate::core::failure::{ConflictClause, ConflictResolution, ConstraintKind};
 use crate::core::operators::{BinaryOperator, UnaryOperator};
 use crate::core::rowid::SeekBound;
-use crate::program::declaration::Root;
+use crate::program::declaration::{Root, TableAccess};
 use crate::program::handle::{
-    AccumulatorId, CoroutineId, Cursor, IndexCursor, KeyOrderId, Label, Register, RegisterRange, RoutineId, RowSetId,
-    ScalarCall, SorterCursor, SubroutineId, TableCursor, TreeCursor, ValueOrderId,
+    AccumulatorId, CoroutineId, Cursor, IndexCursor, JoinCursor, KeyOrderId, Label, Register, RegisterRange, RoutineId,
+    RowSetId, ScalarCall, SorterCursor, SubroutineId, TableCursor, TreeCursor, ValueOrderId, VirtualCursor,
+    VirtualTableId,
 };
 use crate::program::instruction::{
-    Condition, Direction, Failure, HeaderField, Instruction, KeySource, OtherStatements, RegisterComparison,
-    StrictColumn, TransactionAction, ViolationTiming,
+    Condition, Direction, Failure, HeaderField, Instruction, KeySource, ListArgument, RegisterComparison, StrictColumn,
+    TransactionAction, ViolationTiming, VirtualChange,
 };
+use crate::virtual_table::ColumnUse;
 
 /// What an operand is, with what the check has to know of it. An operand that depends on another one, such as a column
 /// on its cursor, stands behind that.
@@ -46,6 +48,19 @@ pub(crate) enum Operand<'a> {
     ChangedCursor(TreeCursor),
     /// A column of the records of a cursor.
     Column { column: usize, cursor: Cursor },
+    /// A virtual table, with what the instruction does with it.
+    VirtualTable { table: VirtualTableId, access: TableAccess },
+    VirtualCursor(VirtualCursor),
+    /// A virtual cursor whose table has a rowid.
+    RowidCursor(VirtualCursor),
+    /// A column of the table a virtual cursor stands on.
+    VirtualColumn { column: usize, cursor: VirtualCursor },
+    /// The registers of a value for each column of a virtual table.
+    VirtualRow { registers: RegisterRange, table: VirtualTableId },
+    /// Columns of a virtual table.
+    VirtualColumns { columns: &'a [usize], table: VirtualTableId },
+    /// Which of `length` arguments are lists.
+    Lists { lists: &'a [ListArgument], length: usize },
     RowSet(RowSetId),
     Accumulator(AccumulatorId),
     /// An accumulator whose function takes rows out again.
@@ -142,6 +157,7 @@ operands_by_type! {
     CoroutineId: coroutine => Operand::Coroutine(*coroutine);
     SubroutineId: subroutine => Operand::Subroutine(*subroutine);
     Cursor, TreeCursor, TableCursor, IndexCursor, SorterCursor: cursor => Operand::Cursor((*cursor).into());
+    VirtualCursor: cursor => Operand::VirtualCursor(*cursor);
     RowSetId: row_set => Operand::RowSet(*row_set);
     AccumulatorId: accumulator => Operand::Accumulator(*accumulator);
     ScalarCall: call => Operand::ScalarCall(*call);
@@ -152,8 +168,8 @@ operands_by_type! {
     Vec<PageNumber>: pages => Operand::Pages(pages);
     Value: value => Operand::Constant(value);
     String: text => Operand::Text(text);
-    i64, bool, Affinity, BinaryOperator, Comparison, ConflictClause, ConstraintKind, Direction, HeaderField,
-    OtherStatements, SeekBound, TreeKind, UnaryOperator, ViolationTiming: value => Operand::Plain(value);
+    i32, i64, bool, Affinity, BinaryOperator, ColumnUse, Comparison, ConflictClause, ConflictResolution, ConstraintKind,
+    Direction, HeaderField, SeekBound, TreeKind, UnaryOperator, ViolationTiming: value => Operand::Plain(value);
 }
 
 /// Adds the operands of `$value` to `$operands` and gives the name of its variant, by a row for each variant. A field
@@ -231,6 +247,41 @@ impl<'a> FieldValue<'a> for &'a RegisterComparison {
         left.add_to(operands, "left");
         right.add_to(operands, "right");
         order.add_to(operands, "order");
+    }
+}
+
+impl<'a> FieldValue<'a> for &'a JoinCursor {
+    fn add_to(self, operands: &mut NamedOperands<'a>, field: &'static str) {
+        match self {
+            JoinCursor::Tree(cursor) => cursor.add_to(operands, field),
+            JoinCursor::Virtual(cursor) => cursor.add_to(operands, field),
+        }
+    }
+}
+
+/// What a `VirtualUpdate` does with a row of the table it stands beside.
+struct ChangeOf<'a> {
+    change: &'a VirtualChange,
+    table: VirtualTableId,
+}
+
+impl<'a> FieldValue<'a> for ChangeOf<'a> {
+    fn add_to(self, operands: &mut NamedOperands<'a>, field: &'static str) {
+        let ChangeOf { change, table } = self;
+        let mut parts = Vec::new();
+        let added = &mut parts;
+        let variant = add_operands!(added, change, VirtualChange {
+            Insert { rowid, columns => Operand::VirtualRow { registers: *columns, table } };
+            Update {
+                key,
+                new_key,
+                columns => Operand::VirtualRow { registers: *columns, table },
+                unassigned => Operand::VirtualColumns { columns: unassigned, table }
+            };
+            Delete { key };
+        });
+        operands.push((field, Operand::Variant(variant)));
+        operands.append(&mut parts);
     }
 }
 
@@ -325,6 +376,34 @@ pub(crate) fn describe(instruction: &Instruction) -> Description<'_> {
         JumpIfInRowSet { row_set, rowid, to };
         ClearRowSet { row_set };
 
+        VirtualConnect { table => virtual_table(*table, TableAccess::Connects) };
+        VirtualCreate { table => virtual_table(*table, TableAccess::Creates) };
+        VirtualDestroy { table => virtual_table(*table, TableAccess::Uses) };
+        VirtualFilter {
+            cursor,
+            number,
+            text,
+            arguments,
+            lists => Operand::Lists { lists, length: arguments.len() },
+            if_none
+        };
+        VirtualNext { cursor, to };
+        VirtualColumn {
+            cursor,
+            column => Operand::VirtualColumn { column: *column, cursor: *cursor },
+            column_use,
+            into
+        };
+        VirtualRowid { cursor => Operand::RowidCursor(*cursor), into };
+        VirtualUpdate {
+            table => virtual_table(*table, TableAccess::Writes),
+            change => ChangeOf { change, table: *table },
+            resolution,
+            is_last_rowid
+        };
+        VirtualRename { table => virtual_table(*table, TableAccess::Uses), name };
+        VirtualCheck { table => virtual_table(*table, TableAccess::Uses), is_quick, into };
+
         CallScalar { call, arguments, into };
         StepAccumulator { accumulator, arguments, is_kept };
         InvertAccumulator { accumulator => Operand::WindowAccumulator(*accumulator), arguments };
@@ -335,7 +414,8 @@ pub(crate) fn describe(instruction: &Instruction) -> Description<'_> {
         CountViolation { timing, amount };
         CheckViolations;
         PublishChanges;
-        RequireNoOther { statements };
+        RequireNoOther;
+        RequireNoWriter { database, root };
         ReadHeader { database, field, into };
         WriteHeader { database => Operand::ChangedDatabase(*database), field, value };
         PageCount { database, into };
@@ -347,6 +427,10 @@ pub(crate) fn describe(instruction: &Instruction) -> Description<'_> {
 
 fn key_values(registers: RegisterRange, key: Key) -> Operand<'static> {
     Operand::KeyValues { registers, key }
+}
+
+fn virtual_table(table: VirtualTableId, access: TableAccess) -> Operand<'static> {
+    Operand::VirtualTable { table, access }
 }
 
 /// The key that `source` gives.

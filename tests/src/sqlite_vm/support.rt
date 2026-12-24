@@ -1,16 +1,19 @@
-//! What the tests of the machine share: a connection over files in memory, the way from a routine to its rows, and the
-//! instructions that go together in many routines. The commands of `interop/programs.rt` build their programs with it.
+//! What the tests of the machine share: a connection over files in memory, the way from a routine to its rows, the
+//! steps of a transaction, and the instructions that go together in many routines. The commands of
+//! `interop/programs.rt` build their programs with it. `stored_table.rt` has the statements over a table that is no
+//! virtual one.
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_btree::Btree;
+use rattlebell__sqlite_btree::{Btree, BtreeError};
 use rattlebell__sqlite_format::{AutoVacuum, KeyColumn, PageNumber, TextEncoding, TreeKind, Value};
+use rattlebell__sqlite_pager::PagerError;
 use rattlebell__sqlite_vfs::MemoryVfs;
 use rattlebell__sqlite_vm::{
-    ConflictClause, ConstraintKind, Cursor, DatabaseId, DatabaseUse, Direction, Failure, IndexCursor, IndexSource,
-    Instruction, Label, Machine, MachineSettings, Program, ProgramBuilder, Register, RegisterRange, Root,
-    RoutineBuilder, RoutineId, StatementId, Step, TableCursor, TableSource, TransactionAction, TreeCursor, VmError,
-    WriteIntent,
+    ColumnUse, ConflictClause, ConstraintKind, Cursor, DatabaseId, DatabaseUse, Direction, Failure, IndexCursor,
+    IndexSource, Instruction, Label, Machine, MachineSettings, Program, ProgramBuilder, Register, RegisterRange, Root,
+    RoutineBuilder, RoutineId, Row, ScalarCall, StatementId, Step, TableCursor, TableSource, TransactionAction,
+    TreeCursor, VirtualCursor, VirtualTable, VirtualTableId, VmError, WriteIntent,
 };
 
 use crate::databases::{new_database, open_btree};
@@ -19,9 +22,17 @@ use crate::pages::{geometry, page};
 pub const DATABASE: &str = "/database";
 
 pub const MAIN: DatabaseId = DatabaseId::MAIN;
+pub const TEMPORARY: DatabaseId = DatabaseId::TEMPORARY;
 pub const NULL: Value = Value::Null;
-pub const READING:DatabaseUse = DatabaseUse { database: DatabaseId::MAIN, write: None, schema_cookie: None };
+pub const READING: DatabaseUse = DatabaseUse { database: DatabaseId::MAIN, write: None, schema_cookie: None };
 pub const WRITING: DatabaseUse = DatabaseUse { write: Some(WriteIntent::Reserved), ..READING };
+
+/// The answer where another connection is in the way.
+pub const BUSY: VmError = VmError::Btree(BtreeError::Pager(PagerError::Busy));
+/// The answer to `push_fail` with `ConstraintKind::Check`, by which the statements here break a constraint.
+pub const BROKEN: VmError = VmError::Constraint(ConstraintKind::Check);
+/// The answer to a foreign key that is violated.
+pub const VIOLATED: VmError = VmError::Constraint(ConstraintKind::ForeignKey);
 
 pub type Rows = Vec<Vec<Value>>;
 
@@ -72,6 +83,23 @@ pub fn define_main(
     write: impl FnOnce(&mut RoutineBuilder),
 ) -> Arc<Program> {
     define_routines(program, databases, |_| Vec::new(), |routine, _| write(routine))
+}
+
+/// As `define_main`, with `parameter_count` parameters, which are in the registers that `write` gets.
+pub fn define_with_parameters(
+    mut program: ProgramBuilder,
+    databases: &[DatabaseUse],
+    parameter_count: usize,
+    write: impl FnOnce(&mut RoutineBuilder, RegisterRange),
+) -> Arc<Program> {
+    program.set_parameter_count(parameter_count);
+    define_main(program, databases, |routine| {
+        let parameters = routine.registers(parameter_count);
+        for parameter in 0..parameter_count {
+            routine.push(Instruction::LoadParameter { parameter, into: register_at(parameters, parameter) });
+        }
+        write(routine, parameters);
+    })
 }
 
 /// As `define_main`, with the routines that `define` adds behind the main one, which `write` can then invoke.
@@ -136,6 +164,55 @@ pub fn run_program(machine: &mut Machine, program: Arc<Program>) -> Result<Rows,
     Ok(rows)
 }
 
+/// Runs `program` for what it does.
+pub fn execute(machine: &mut Machine, program: Arc<Program>) -> Result<(), VmError> {
+    run_program(machine, program).map(|_| ())
+}
+
+/// A statement of `program` that gave its first row.
+pub fn start(machine: &mut Machine, program: Arc<Program>) -> StatementId {
+    let statement = machine.prepare(program);
+    assert_eq!(machine.step(statement), Ok(Step::Row));
+    statement
+}
+
+/// The error and the message of a statement of `program`, which fails before its first row.
+pub fn failure_of(machine: &mut Machine, program: Arc<Program>) -> (VmError, String) {
+    let statement = machine.prepare(program);
+    let error = machine.step(statement).unwrap_err();
+    let message = machine.message(statement).unwrap().to_string();
+    machine.finalize(statement).unwrap();
+    (error, message)
+}
+
+pub fn transact(machine: &mut Machine, action: TransactionAction) -> Result<(), VmError> {
+    execute(machine, build_transaction(&[], action))
+}
+
+pub fn begin(machine: &mut Machine) {
+    transact(machine, TransactionAction::Begin).unwrap();
+}
+
+pub fn commit(machine: &mut Machine) -> Result<(), VmError> {
+    transact(machine, TransactionAction::Commit)
+}
+
+pub fn roll_back(machine: &mut Machine) {
+    transact(machine, TransactionAction::Rollback).unwrap();
+}
+
+pub fn savepoint(machine: &mut Machine, name: &str) {
+    transact(machine, TransactionAction::Savepoint(name.to_string())).unwrap();
+}
+
+pub fn release(machine: &mut Machine, name: &str) -> Result<(), VmError> {
+    transact(machine, TransactionAction::Release(name.to_string()))
+}
+
+pub fn roll_back_to(machine: &mut Machine, name: &str) {
+    transact(machine, TransactionAction::RollbackTo(name.to_string())).unwrap();
+}
+
 /// The rows a statement still gives up to its end, or why it failed.
 pub fn remaining_rows(machine: &mut Machine, statement: StatementId) -> Result<Rows, VmError> {
     let mut rows = Vec::new();
@@ -147,8 +224,11 @@ pub fn remaining_rows(machine: &mut Machine, statement: StatementId) -> Result<R
 
 /// The row a statement stands on.
 pub fn row_of(machine: &Machine, statement: StatementId) -> Option<Vec<Value>> {
-    let row = machine.row(statement)?;
-    Some((0..row.column_count()).map(|column| row.get(column).unwrap().to_value()).collect())
+    machine.row(statement).map(values_of)
+}
+
+pub fn values_of(row: Row<'_>) -> Vec<Value> {
+    (0..row.column_count()).map(|column| row.get(column).unwrap().to_value()).collect()
 }
 
 /// The rows of a program over the main database, which `write` writes up to its last `Halt`.
@@ -226,7 +306,7 @@ pub fn index_at(
     key: Vec<KeyColumn>,
     column_count: usize,
 ) -> IndexCursor {
-    let source = IndexSource::Stored { database: MAIN,root: Root::Page(root), key };
+    let source = IndexSource::Stored { database: MAIN, root: Root::Page(root), key };
     routine.index_cursor(source, column_count)
 }
 
@@ -263,8 +343,25 @@ pub fn push_emit_value(routine: &mut RoutineBuilder, value: Value) {
     push_emit(routine, register);
 }
 
+/// Calls a function, and answers the register that gets its value.
+pub fn push_call(routine: &mut RoutineBuilder, call: ScalarCall, arguments: RegisterRange) -> Register {
+    let into = routine.register();
+    routine.push(Instruction::CallScalar { call, arguments, into });
+    into
+}
+
+/// Calls a function and gives out its value.
+pub fn push_call_and_emit(routine: &mut RoutineBuilder, call: ScalarCall, arguments: RegisterRange) {
+    let value = push_call(routine, call, arguments);
+    push_emit(routine, value);
+}
+
 pub fn push_record(routine: &mut RoutineBuilder, values: &[Value]) -> Register {
     let values = load_all(routine, values);
+    push_record_of_registers(routine, values)
+}
+
+fn push_record_of_registers(routine: &mut RoutineBuilder, values: RegisterRange) -> Register {
     let into = routine.register();
     routine.push(Instruction::MakeRecord { values, affinities: None, into });
     into
@@ -286,14 +383,40 @@ fn push_insert(
     values: &[Value],
     is_counted: bool,
 ) {
-    let record = push_record(routine, values);
-    let rowid = load_one(routine, integer(rowid));
-    routine.push(Instruction::InsertRow { cursor, rowid, record, is_counted, is_last_rowid: is_counted });
+    let (values, rowid) = (load_all(routine, values), load_one(routine, integer(rowid)));
+    push_insert_registers(routine, cursor, rowid, values, is_counted, is_counted);
+}
+
+/// Inserts a row whose rowid and values are in registers. `is_counted` and `is_last_rowid` are those of `InsertRow`.
+pub fn push_insert_registers(
+    routine: &mut RoutineBuilder,
+    cursor: TableCursor,
+    rowid: Register,
+    values: impl Into<RegisterRange>,
+    is_counted: bool,
+    is_last_rowid: bool,
+) {
+    let record = push_record_of_registers(routine, values.into());
+    routine.push(Instruction::InsertRow { cursor, rowid, record, is_counted, is_last_rowid });
 }
 
 pub fn push_insert_key(routine: &mut RoutineBuilder, cursor: IndexCursor, values: &[Value]) {
-    let record = push_record(routine, values);
+    let key = load_all(routine, values);
+    push_insert_key_registers(routine, cursor, key);
+}
+
+/// Inserts a key whose values are in registers.
+pub fn push_insert_key_registers(routine: &mut RoutineBuilder, cursor: IndexCursor, key: RegisterRange) {
+    let record = push_record_of_registers(routine, key);
     routine.push(Instruction::InsertKey { cursor, record, is_counted: false });
+}
+
+/// The key a row has in an index of one column: the value of that, and the rowid behind it.
+pub fn push_key_of_row(routine: &mut RoutineBuilder, value: Register, rowid: Register) -> RegisterRange {
+    let key = routine.registers(2);
+    routine.push(Instruction::Copy { from: value.into(), into: register_at(key, 0).into() });
+    routine.push(Instruction::Copy { from: rowid.into(), into: register_at(key, 1).into() });
+    key
 }
 
 /// Fails for a constraint, without a detail in the message.
@@ -333,6 +456,66 @@ pub fn push_walk(
     body(routine);
     routine.push(Instruction::Step { cursor, direction, to: each });
     routine.place(end);
+}
+
+/// Writes a loop over the rows a virtual table gives by the plan `number` for `arguments`. `body` stands on each row.
+pub fn push_scan(
+    routine: &mut RoutineBuilder,
+    cursor: VirtualCursor,
+    number: i32,
+    arguments: RegisterRange,
+    body: impl FnOnce(&mut RoutineBuilder),
+) {
+    let (each, end) = (routine.label(), routine.label());
+    let lists = Vec::new();
+    routine.push(Instruction::VirtualFilter { cursor, number, text: None, arguments, lists, if_none: end });
+    routine.place(each);
+    body(routine);
+    routine.push(Instruction::VirtualNext { cursor, to: each });
+    routine.place(end);
+}
+
+/// Reads the rowid and the first `column_count` columns of the row a virtual cursor stands on, and gives them out.
+pub fn push_emit_scanned(routine: &mut RoutineBuilder, cursor: VirtualCursor, column_count: usize) {
+    let values = routine.registers(1 + column_count);
+    routine.push(Instruction::VirtualRowid { cursor, into: register_at(values, 0) });
+    for column in 0..column_count {
+        let into = register_at(values, 1 + column);
+        routine.push(Instruction::VirtualColumn { cursor, column, column_use: ColumnUse::Read, into });
+    }
+    push_emit(routine, values);
+}
+
+/// The program over `databases` of `write`, which gets the virtual table `table` as the routine names it.
+pub fn over_table(
+    databases: &[DatabaseUse],
+    table: &Arc<VirtualTable>,
+    write: impl FnOnce(&mut RoutineBuilder, VirtualTableId),
+) -> Arc<Program> {
+    build_program(databases, |routine| {
+        let table = routine.virtual_table(Arc::clone(table));
+        write(routine, table);
+    })
+}
+
+pub fn connecting(table: &Arc<VirtualTable>) -> Arc<Program> {
+    over_table(&[READING], table, |routine, table| routine.push(Instruction::VirtualConnect { table }))
+}
+
+/// A `SELECT` over `databases` of the rowid and every column of the rows a connected virtual table gives by the plan
+/// `number` for `arguments`.
+pub fn scan_table(
+    databases: &[DatabaseUse],
+    table: &Arc<VirtualTable>,
+    number: i32,
+    arguments: &[Value],
+) -> Arc<Program> {
+    let column_count = table.declaration().unwrap().columns().len();
+    over_table(databases, table, |routine, table| {
+        let cursor = routine.virtual_cursor(table);
+        let arguments = load_all(routine, arguments);
+        push_scan(routine, cursor, number, arguments, |routine| push_emit_scanned(routine, cursor, column_count));
+    })
 }
 
 /// Goes one step and gives out the entry there, or a single text without one.
