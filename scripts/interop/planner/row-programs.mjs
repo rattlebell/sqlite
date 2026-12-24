@@ -5,7 +5,7 @@ import { isPicked, maybe, repeatByWeight } from '../random.mjs';
 // tells whether a is the rowid, keys holds each list of columns that a foreign key can point to, and reads the query of
 // all of its rows.
 //
-// Left out until the planner plans them: queries within an expression, compound queries, joins, upserts, and views.
+// Left out until the planner plans them: queries within an expression, compound queries, upserts, and views.
 
 // How many rows a connection changes before its triggers rest.
 const MOST_CHANGES = 2000;
@@ -113,9 +113,9 @@ const writeGiven = (random, given) =>
   return given.length > 0 && !isPicked(random, 3) ? random.pickFrom(given) : random.pickFrom(values);
 };
 
-const writeCondition = (random, given) =>
+const writeCondition = (random, given, names = columnNames) =>
 {
-  const column = random.pickFrom(columnNames);
+  const column = random.pickFrom(names);
   const value = writeGiven(random, given);
 
   return random.pickFrom([
@@ -123,13 +123,31 @@ const writeCondition = (random, given) =>
     `${column} IS ${value}`,
     `${column} > ${value}`,
     `${column} IS NOT ${value}`,
-    `a = ${value}`,
+    `${names[0]} = ${value}`,
   ]);
 };
 
-const writeWhere = (random, given) =>
+const writeWhere = (random, given, names = columnNames) =>
 {
-  return isPicked(random, 5) ? '' : ` WHERE ${writeCondition(random, given)}`;
+  return isPicked(random, 5) ? '' : ` WHERE ${writeCondition(random, given, names)}`;
+};
+
+// What a query reads: { from, names }, one table, or two that are joined.
+const buildSource = (random, { tables, given }) =>
+{
+  const [first, second] = [random.pickFrom(tables), random.pickFrom(tables)];
+
+  if (isPicked(random, 2))
+  {
+    return { from: first.name, names: columnNames };
+  }
+
+  const names = ['s', 'o'].flatMap((alias) => columnNames.map((column) => `${alias}.${column}`));
+  const equality = `o.${random.pickFrom(columnNames)} = s.${random.pickFrom(columnNames)}`;
+  const condition = maybe(random, 3, () => ` AND ${writeCondition(random, given, names)}`);
+  const join = random.pickFrom([' JOIN ', ' CROSS JOIN ', ' LEFT JOIN ', ' LEFT JOIN ']);
+
+  return { from: `${first.name} AS s${join}${second.name} AS o ON ${equality}${condition}`, names: names };
 };
 
 const writeAlternative = (random) =>
@@ -154,10 +172,13 @@ const writeInsert = (random, { tables, given }) =>
 
   if (isPicked(random, 5))
   {
-    const source = random.pickFrom(tables);
-    const results = columns.map((column) => (isPicked(random, 3) ? writeGiven(random, given) : column));
+    const source = buildSource(random, { tables: tables, given: given });
+    const results = columns.map((column) => (isPicked(random, 3)
+      ? writeGiven(random, given)
+      : random.pickFrom(source.names.filter((name) => name.endsWith(column)))));
+    const where = writeWhere(random, given, source.names);
 
-    return `${into}${names} SELECT ${results.join(', ')} FROM ${source.name}${writeWhere(random, given)} LIMIT 3`;
+    return `${into}${names} SELECT ${results.join(', ')} FROM ${source.from}${where} LIMIT 3`;
   }
 
   // Rows that are not constant are a compound query.

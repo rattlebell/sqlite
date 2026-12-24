@@ -32,7 +32,7 @@ const buildResults = (random, scope) =>
 };
 
 // The table as a statement reads it, at times with the index that it asks for.
-const writeSource = (random, { table, indexes }) =>
+export const writeSource = (random, { table, indexes }) =>
 {
   const hints = [' NOT INDEXED', ...indexes.map((name) => ` INDEXED BY ${name}`)];
 
@@ -106,13 +106,19 @@ const writeLimit = (random, { scope }) =>
 
 const clauses = [writeWhere, writeOrderBy, writeLimit];
 
-const writeSelect = (random, scope) =>
+// A query over what from holds, whose columns are those of the scope.
+export const writeQuery = (random, scope, from) =>
 {
   const query = { scope: scope, results: buildResults(random, scope) };
   const results = query.results.map((result) => result.sql).join(', ');
   const written = clauses.map((write) => write(random, query)).join('');
 
-  return `SELECT ${results}${writeFrom(random, scope)}${written}`;
+  return `SELECT ${results}${from}${written}`;
+};
+
+const writeSelect = (random, scope) =>
+{
+  return writeQuery(random, scope, writeFrom(random, scope));
 };
 
 const withoutTable = (scope) =>
@@ -156,7 +162,7 @@ const weightedKinds = repeatByWeight(statementKinds);
 
 // The scope of expressions.mjs, with what the trees of the table are ordered by, the names of its indexes, and the
 // filters of those.
-const buildScope = (table, encoding) =>
+export const buildScope = (table, encoding) =>
 {
   return {
     table: table.name,
