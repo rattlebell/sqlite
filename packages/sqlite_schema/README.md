@@ -16,42 +16,14 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 ```rust
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{Collation, SchemaFormat, TextEncoding};
+use rattlebell__sqlite_format::{SchemaFormat, TextEncoding};
 use rattlebell__sqlite_functions::{FunctionRegistry, FunctionSettings};
 use rattlebell__sqlite_schema::{
-    prepare, BoundStatement, Catalog, Collations, DatabaseSchema, Environment, ModuleRequest, ModuleTable, Modules,
-    SchemaHeader, SchemaRow, SchemaSettings,
+    prepare, BoundStatement, BuiltInCollations, Catalog, DatabaseSchema, Environment, NoModules, SchemaHeader, SchemaRow,
+    SchemaSettings,
 };
 use rattlebell__sqlite_syntax::Text;
-
-struct BuiltInCollations;
-
-impl Collations for BuiltInCollations {
-    fn find(&self, name: &Text) -> Option<Collation> {
-        match name.to_string().to_ascii_uppercase().as_str() {
-            "BINARY" => Some(Collation::Binary),
-            "NOCASE" => Some(Collation::NoCase),
-            "RTRIM" => Some(Collation::RTrim),
-            _ => None,
-        }
-    }
-}
-
-struct NoModules;
-
-impl Modules for NoModules {
-    fn declare(&self, _request: &ModuleRequest<'_>) -> Result<Option<ModuleTable>, Text> {
-        Ok(None)
-    }
-
-    fn find_eponymous(&self, _name: &Text) -> Option<ModuleTable> {
-        None
-    }
-
-    fn is_shadow_name(&self, _module: &Text, _suffix: &Text) -> bool {
-        false
-    }
-}
+use rattlebell__sqlite_vm::DatabaseId;
 
 let functions = FunctionRegistry::new(FunctionSettings::default());
 let environment = Environment {
@@ -77,8 +49,9 @@ let rows = vec![
 ];
 let format = SchemaFormat::new(4).unwrap();
 let header = SchemaHeader { cookie: 1, format, encoding: TextEncoding::Utf8, page_count: 3 };
-let main = DatabaseSchema::from_rows(Text::new("main").unwrap(), rows, header, &environment).unwrap();
-let temporary = DatabaseSchema::empty(Text::new("temp").unwrap(), header);
+let [main, temporary] = ["main", "temp"].map(|name| Text::new(name).unwrap());
+let main = DatabaseSchema::from_rows(DatabaseId::MAIN, main, rows, header, &environment).unwrap();
+let temporary = DatabaseSchema::empty(DatabaseId::TEMPORARY, temporary, header);
 let catalog = Catalog::new(Arc::new(main), Arc::new(temporary));
 
 let query = prepare(b"SELECT * FROM t WHERE b = 'x'", &catalog, &environment).unwrap().statement.unwrap();
@@ -100,17 +73,19 @@ assert_eq!(plan.databases[0].cookie, 2);
 
 The schema:
 
-- `DatabaseSchema::from_rows(name, rows, header, &environment)` makes the schema of one database from the rows of its
-  schema table, and `read(&mut btree, name, &environment)` fetches them from the trees first. `empty` is that of a
-  database nothing was put into yet. It holds each `Table`, `View`, `VirtualTable`, `Index`, and `Trigger`.
-- `Catalog` holds the schemas of a connection: `new(main, temporary)`, `attach`, `detach`, and `replace`.
-  `find_relation`, `find_index`, and `find_trigger` look a name up as SQLite does: in the temporary database first, then
-  in the main one, then in those that are attached.
+- `DatabaseSchema::from_rows(database, name, rows, header, &environment)` makes the schema of one database from the rows
+  of its schema table, and `read(&mut btree, database, name, &environment)` fetches them from the trees first. `empty`
+  is that of a database nothing was put into yet. It holds each `Table`, `View`, `VirtualTable`, `Index`, and `Trigger`,
+  and the `DatabaseId` it was made with.
+- `Catalog` holds the schemas of a connection, each under its own id: `new(main, temporary)`, `attach`, `detach`, and
+  `replace`. `find_relation`, `find_index`, and `find_trigger` look a name up as SQLite does: in the temporary database
+  first, then in the main one, then in those that are attached.
 - `Table` says what its CREATE means: each `Column` with its affinity, collation, and `ColumnValue`, the `RowKey`, the
   indexes, the CHECK constraints, and the foreign keys. An expression of it stands there as a tree of `sqlite_syntax`;
   `BoundTable` holds the bound one.
 - `read_schema_pragma(pragma, database, argument, &catalog, &environment)` gives the rows of `table_info`,
   `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, and `foreign_key_list`.
+  `SchemaPragma::from_name` finds the one a statement names.
 
 Statements:
 
@@ -126,16 +101,18 @@ Statements:
 What the caller hands in, an `Environment`:
 
 - `Functions` finds the function of a call. The `FunctionRegistry` of `sqlite_functions` is one.
-- `Collations` finds a collation, the three of SQLite among them.
+- `Collations` finds a collation, the three of SQLite among them. `BuiltInCollations` finds these three alone.
 - `Modules` declares virtual tables. `DeclaredTable::parse` reads the CREATE TABLE a module declares its columns with.
+  `NoModules` is for a connection without any.
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
 - `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. What a bound statement or a `SchemaPlan`
-consists of can hold a function, a collation, or an `f64`, so these types have no comparison; the ids, `BoundColumn`,
-`RowReference`, `RowField`, `QueryOrigin`, `IndexChoice`, `Recursion`, `InsertedValue`, `UniqueKey`,
-`RowProgramOrigin`, `NewTreeId`, `NewTree`, `AddedRow`, `ChangedRow`, and `ModuleCall` have one. `Environment` holds
-traits. `PragmaRows` holds values, so it has the loose `PartialEq` alone.
+consists of can hold a function, a collation, or an `f64`, so these types have no comparison; the ids, `ColumnIndex`,
+`IndexPosition`, `ForeignKeyPosition`, `ValuePosition`, `BoundColumn`, `RowReference`, `RowField`, `QueryOrigin`,
+`IndexChoice`, `Recursion`, `InsertedValue`, `UniqueKey`, `RowProgramOrigin`, `AnalyzedIndexes`, `NewTreeId`, `NewTree`,
+`AddedRow`, `ChangedRow`, and `ModuleCall` have one. `Environment` holds traits. `PragmaRows` holds values, so it has the
+loose `PartialEq` alone.
 
 ## What the packages above can rest on
 
@@ -236,7 +213,7 @@ the parser has them:
 - **The depth of a bound statement.** Expressions and queries nest at most 4000 levels, with those of the views, else
   `TreeTooDeep`, so that no walk over the tree overflows a stack of 8 MB.
 - **The size of a schema.** The rows of a schema table cannot be longer than its file. The copies of keys and names that
-  its indexes make take at most 100 MB, and it has at most 10,000,000 objects.
+  its indexes make take at most 100 MB, else `IndexesTooLarge`, and it has at most 10,000,000 objects.
 - Every map over names is an ordered one, so no choice of names makes a lookup slow.
 
 ## What differs from SQLite

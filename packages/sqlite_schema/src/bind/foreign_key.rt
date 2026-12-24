@@ -27,12 +27,12 @@ use crate::bound::query::{
 use crate::definition::index::IndexOrigin;
 use crate::definition::names::{known_text, NameKey};
 use crate::definition::schema::TableReference;
-use crate::definition::table::{ColumnIndex, ColumnValue, ForeignKey, Relation, Table};
+use crate::definition::table::{ColumnIndex, ColumnValue, ForeignKey, ForeignKeyPosition, Relation, Table};
 use crate::environment::Action;
 use crate::error::name::NameFault;
 use crate::error::row_change::RowChangeFault;
 use crate::error::SchemaError;
-use crate::protection::is_kept_shadow;
+use crate::protection::Protection;
 
 /// The message of a key that takes no change of its parent.
 const FOREIGN_KEY_FAULT: &str = "FOREIGN KEY constraint failed";
@@ -85,7 +85,7 @@ impl KeyAction {
 
 impl TableReference {
     fn key(&self) -> &ForeignKey {
-        &self.child.foreign_keys[self.position]
+        &self.child.foreign_keys[self.position.position()]
     }
 }
 
@@ -99,7 +99,8 @@ impl<'a> Binder<'a> {
     ) -> Result<Option<BoundDelete>, SchemaError> {
         let settings = &self.environment.settings;
         let is_child = table.foreign_keys.iter().any(|key| key.is_deferred || settings.defers_foreign_keys);
-        if !settings.enforces_foreign_keys || (self.references_to(database, &table.name).is_empty() && !is_child) {
+        let is_parent = self.references_to(database, &table.name).next().is_some();
+        if !settings.enforces_foreign_keys || !(is_parent || is_child) {
             return Ok(None);
         }
         let delete = self.within_change(&[], |binder| {
@@ -111,8 +112,12 @@ impl<'a> Binder<'a> {
     }
 
     /// The foreign keys that point to a table.
-    pub(crate) fn references_to(&self, database: DatabaseId, table: &Text) -> &'a [TableReference] {
-        self.catalog.schema(database).map_or(&[], |schema| schema.references_to(table))
+    pub(crate) fn references_to(
+        &self,
+        database: DatabaseId,
+        table: &Text,
+    ) -> impl Iterator<Item = &'a TableReference> + use<'a> {
+        self.catalog.schema(database).map(|schema| schema.references_to(table)).into_iter().flatten()
     }
 
     /// Whether an UPDATE of these columns has to look at any foreign key. `sqlite3FkRequired`.
@@ -120,7 +125,7 @@ impl<'a> Binder<'a> {
         let Some(table) = target.table().filter(|_| self.environment.settings.enforces_foreign_keys) else {
             return false;
         };
-        let mut references = self.references_to(target.database, &table.name).iter();
+        let mut references = self.references_to(target.database, &table.name);
         table.foreign_keys.iter().any(|key| changes_child(changed, key))
             || references.any(|reference| changes_parent(changed, table, reference.key()))
     }
@@ -131,7 +136,7 @@ impl<'a> Binder<'a> {
         let Some(table) = target.table().filter(|_| self.environment.settings.enforces_foreign_keys) else {
             return false;
         };
-        let mut references = self.references_to(target.database, &table.name).iter().map(TableReference::key);
+        let mut references = self.references_to(target.database, &table.name).map(TableReference::key);
         references.any(|key| key.on_update != ReferenceAction::NoAction && changes_parent(changed, table, key))
             || table.foreign_keys.iter().any(|key| {
                 key.parent.eq_ignore_case(&table.name) && changes_child(changed, key)
@@ -155,13 +160,11 @@ impl<'a> Binder<'a> {
                 return Ok(AffectedKeys::default());
             }
         }
-        let references = self.references_to(target.database, &table.name);
-        let mut found = Vec::with_capacity(references.len());
-        for reference in references {
+        let mut references: Vec<(&'a TableReference, Option<FoundKey>)> = Vec::new();
+        for reference in self.references_to(target.database, &table.name) {
             self.charge(1 + reference.key().columns.len() + table.indexes.len())?;
-            found.push(find_parent_key(table, reference.key()));
+            references.push((reference, find_parent_key(table, reference.key())));
         }
-        let references: Vec<(&'a TableReference, Option<FoundKey>)> = references.iter().zip(found).collect();
         let is_broken = |(reference, found): &&(&'a TableReference, Option<FoundKey>)| {
             found.is_none() && self.acts(reference.key(), change)
         };
@@ -201,6 +204,7 @@ impl<'a> Binder<'a> {
                     KeyChange::Insert { .. } | KeyChange::Delete { .. } => false,
                 };
                 if key.is_deferred == is_deferred && !is_untouched {
+                    let position = ForeignKeyPosition::new(position);
                     let bound = self.bind_child_key(target.database, table, position, is_dropping)?;
                     affected.of_table.extend(bound);
                 }
@@ -234,10 +238,10 @@ impl<'a> Binder<'a> {
         &mut self,
         database: DatabaseId,
         table: &'a Arc<Table>,
-        position: usize,
+        position: ForeignKeyPosition,
         is_dropping: bool,
     ) -> Result<Option<BoundForeignKey>, SchemaError> {
-        let key = &table.foreign_keys[position];
+        let key = &table.foreign_keys[position.position()];
         self.charge(1 + key.columns.len())?;
         let schema = self.catalog.schema(database);
         let parent = match schema.and_then(|schema| schema.find_relation(&key.parent)) {
@@ -354,7 +358,7 @@ impl<'a> Binder<'a> {
         let is_update = matches!(change, KeyChange::Update(_));
         for key in keys {
             let table = key.child.table.clone();
-            let definition = &table.foreign_keys[key.position];
+            let definition = &table.foreign_keys[key.position.position()];
             let Some(parent) = key.parent.clone().filter(|_| self.acts(definition, change)) else {
                 continue;
             };
@@ -414,7 +418,7 @@ impl<'a> Binder<'a> {
 
     /// The table of a key as what its action changes.
     fn open_child(&mut self, action: &KeyAction, child: &'a Arc<Table>) -> Result<Target<'a>, SchemaError> {
-        if is_kept_shadow(self.catalog, &self.environment, action.database, &child.name) {
+        if Protection::new(self.catalog, &self.environment, action.database).is_kept_shadow(&child.name) {
             return Err(RowChangeFault::ReadOnlyTable { table: child.name.clone() }.into());
         }
         self.open_own_target(action.database, child, true)
@@ -600,15 +604,8 @@ fn changes_parent(changed: &ChangedColumns, parent: &Table, key: &ForeignKey) ->
     let is_changed = |column: Option<ColumnIndex>| column.is_some_and(|column| changed.has(column));
     key.columns.iter().any(|column| match &column.parent {
         Some(name) => is_changed(parent.find_column(name)),
-        None => primary_key_columns(parent).any(|column| changed.has(column)),
+        None => parent.primary_key_columns().any(|column| changed.has(column)),
     })
-}
-
-/// The columns of PRIMARY KEY, whatever holds them.
-fn primary_key_columns(table: &Table) -> impl Iterator<Item = ColumnIndex> + '_ {
-    let index = table.indexes.iter().find(|index| index.origin == IndexOrigin::PrimaryKey);
-    let terms = index.into_iter().flat_map(|index| &index.key).filter_map(|term| term.value.column());
-    table.rowid_alias().into_iter().chain(terms)
 }
 
 /// What is unique in a parent over the columns that a key points to. `sqlite3FkLocateIndex`.

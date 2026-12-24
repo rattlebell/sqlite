@@ -8,94 +8,81 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_format::PageNumber;
 use rattlebell__sqlite_syntax::{
-    parse, CreateIndex, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, ObjectKind, ObjectName, ParseSettings,
-    StatementKind, TableBody, Text, TextSource,
+    CreateIndex, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, ObjectKind, ObjectName, StatementKind,
+    TableBody, Text, TextSource,
 };
+use rattlebell__sqlite_vm::DatabaseId;
 
 use crate::define::{
     check_indexable, check_trigger_target, define_index_over, define_table, define_trigger, define_view,
     define_virtual_table, DefinitionContext, IndexCopies, OwnColumns,
 };
-use crate::definition::index::{Index, IndexOrigin};
+use crate::definition::index::Index;
 use crate::definition::names::{known_text, NameKey, NamedList};
-use crate::definition::schema::{
-    DatabaseSchema, SchemaHeader, SchemaRow, SCHEMA_TABLE, SCHEMA_TABLE_ALIAS, TEMPORARY_SCHEMA_TABLE,
-    TEMPORARY_SCHEMA_TABLE_ALIAS,
-};
+use crate::definition::schema::{schema_table_name, schema_table_names, DatabaseSchema, SchemaHeader, SchemaRow};
 use crate::definition::table::{Relation, RelationKind, Table};
 use crate::definition::trigger::Trigger;
 use crate::environment::Environment;
 use crate::error::definition::DefinitionFault;
 use crate::error::name::NameFault;
-use crate::error::{from_parser, SchemaError, SchemaErrorKind};
-use crate::protection::{is_shadow_of, shadow_owner};
+use crate::error::{SchemaError, SchemaErrorKind};
+use crate::protection::is_kept_shadow;
 
 /// How many tables, indexes, and triggers a schema may have, `SQLITE_MAX_SCHEMA`.
 const OBJECT_LIMIT: usize = 10_000_000;
 
 impl DatabaseSchema {
-    /// The schema of the database `name` from the rows of its schema table, in the order of their rowids, and from its
-    /// header. A row that is damaged is an `Err` with the words of SQLite, unless the settings let a schema be read past
-    /// it: then it defines nothing, and `damaged_rows` has its rowid.
+    /// The schema of a database, which statements call `name`, from the rows of its schema table, in the order of their
+    /// rowids, and from its header. A row that is damaged is an `Err` with the words of SQLite, unless the settings let a
+    /// schema be read past it: then it defines nothing, and `damaged_rows` has its rowid.
     ///
     /// SQLite takes a table or an index whose root is 0, and an index whose root is page 1, which cannot be its tree.
     /// Here both are damage.
     pub fn from_rows(
+        database: DatabaseId,
         name: Text,
         rows: Vec<SchemaRow>,
         header: SchemaHeader,
         environment: &Environment<'_>,
     ) -> Result<DatabaseSchema, SchemaError> {
-        DatabaseSchema::read_rows(name, rows, header, environment).map_err(|fault| match fault {
-            ReadFault::Damaged { row, detail } => {
-                SchemaErrorKind::Malformed { name: row.name, detail: detail.map(Box::new) }.into()
-            }
-            ReadFault::Unbounded(error) => error,
+        let empty = DatabaseSchema::empty(database, name, header);
+        empty.with_rows(rows, environment, |row, detail| {
+            SchemaErrorKind::Malformed { name: row.name.clone(), detail: detail.map(Box::new) }.into()
         })
     }
 
-    /// The same for whoever has words of its own for a damaged row, as ALTER TABLE does.
-    pub(crate) fn read_rows(
-        name: Text,
+    /// Puts the objects of these rows into a schema that has nothing but its schema table. `describe` makes the error of a
+    /// damaged row out of what SQLite says about it, if anything, since ALTER TABLE has other words than whoever reads a
+    /// schema for the first time.
+    pub(crate) fn with_rows(
+        mut self,
         rows: Vec<SchemaRow>,
-        header: SchemaHeader,
         environment: &Environment<'_>,
-    ) -> Result<DatabaseSchema, ReadFault> {
-        let mut schema = DatabaseSchema::empty(name, header);
+        describe: impl Fn(&SchemaRow, Option<SchemaErrorKind>) -> SchemaError,
+    ) -> Result<DatabaseSchema, SchemaError> {
         let mut damaged_rows = Vec::new();
-        let mut reader = SchemaReader::new(&schema, environment);
+        let mut reader = SchemaReader::new(&self, environment);
         for row in &rows {
             match reader.read(row) {
                 Ok(()) => {}
-                Err(RowFault::Unbounded(error)) => return Err(ReadFault::Unbounded(error)),
+                Err(RowFault::Unbounded(error)) => return Err(error),
                 Err(RowFault::Damaged(_)) if environment.settings.allows_schema_writes => damaged_rows.push(row.rowid),
-                Err(RowFault::Damaged(detail)) => return Err(ReadFault::Damaged { row: row.clone(), detail }),
+                Err(RowFault::Damaged(detail)) => return Err(describe(row, detail)),
             }
             if reader.object_count() > OBJECT_LIMIT {
-                return Err(ReadFault::Unbounded(DefinitionFault::TooManyObjects.into()));
+                return Err(DefinitionFault::TooManyObjects.into());
             }
         }
-        let ReadSchema { relations, indexes, triggers } = reader.finish();
-        if let Some((_, schema_table)) = relations.first() {
+        (self.relations, self.indexes, self.triggers) = reader.finish();
+        if let Some(schema_table) = self.relations.values().first() {
             // It may have an index by now.
-            schema.schema_table = schema_table.clone();
+            self.schema_table = schema_table.clone();
         }
-        schema.relations = NamedList::from_named(relations);
-        schema.indexes = NamedList::from_named(indexes);
-        schema.triggers = NamedList::from_named(triggers);
-        schema.link_references();
-        schema.rows = rows;
-        schema.damaged_rows = damaged_rows;
-        Ok(schema)
+        self.link_references();
+        self.rows = rows;
+        self.damaged_rows = damaged_rows;
+        Ok(self)
     }
-}
-
-/// Why the rows give no schema.
-pub(crate) enum ReadFault {
-    /// A row is damaged, with what SQLite says about that, if anything.
-    Damaged { row: SchemaRow, detail: Option<SchemaErrorKind> },
-    /// The schema would take more memory than there is.
-    Unbounded(SchemaError),
 }
 
 /// Why a row defines nothing.
@@ -111,10 +98,7 @@ const MISMATCH: RowFault = RowFault::Damaged(None);
 
 impl From<SchemaError> for RowFault {
     fn from(error: SchemaError) -> RowFault {
-        match error.kind {
-            SchemaErrorKind::TooLarge => RowFault::Unbounded(error),
-            fault => RowFault::Damaged(Some(fault)),
-        }
+        if error.kind.is_bound() { RowFault::Unbounded(error) } else { RowFault::Damaged(Some(error.kind)) }
     }
 }
 
@@ -127,10 +111,10 @@ impl From<DefinitionFault> for RowFault {
 /// A schema with the rows read so far. Each name is found without a look at the others, so the work grows with the length
 /// of the rows, times the logarithm of their number.
 struct SchemaReader<'a> {
+    database: DatabaseId,
     name: &'a Text,
     header: SchemaHeader,
     environment: &'a Environment<'a>,
-    is_temporary: bool,
     /// The schema table first, then in the order of their rows.
     relations: Vec<StoredRelation>,
     relation_places: BTreeMap<NameKey, usize>,
@@ -170,32 +154,19 @@ struct StoredIndex {
     root: Option<PageNumber>,
 }
 
-/// All that the rows define, under its names.
-struct ReadSchema {
-    relations: Vec<(NameKey, Relation)>,
-    indexes: Vec<(NameKey, Arc<Index>)>,
-    triggers: Vec<(NameKey, Arc<Trigger>)>,
-}
-
 impl<'a> SchemaReader<'a> {
     /// The reader of a schema that has nothing but its schema table yet.
     fn new(empty: &'a DatabaseSchema, environment: &'a Environment<'a>) -> SchemaReader<'a> {
-        let is_temporary = empty.name.eq_ignore_case(&known_text("temp"));
-        // Every name that `sqlite3FindTable` finds the schema table under.
-        let names: &[&str] = if is_temporary {
-            &[TEMPORARY_SCHEMA_TABLE, TEMPORARY_SCHEMA_TABLE_ALIAS, SCHEMA_TABLE_ALIAS, SCHEMA_TABLE]
-        } else {
-            &[SCHEMA_TABLE, SCHEMA_TABLE_ALIAS]
-        };
+        let names = schema_table_names(empty.database);
         let (schema_table, tables) = match &empty.schema_table {
             Relation::Table(table) => (StoredRelation::Table(0), vec![StoredTable::new((**table).clone(), Vec::new())]),
             other => (StoredRelation::Other(other.clone()), Vec::new()),
         };
         SchemaReader {
+            database: empty.database,
             name: &empty.name,
             header: empty.header,
             environment,
-            is_temporary,
             relations: vec![schema_table],
             relation_places: names.iter().map(|name| (NameKey::new(&known_text(name)), 0)).collect(),
             tables,
@@ -206,6 +177,10 @@ impl<'a> SchemaReader<'a> {
             roots: BTreeSet::new(),
             index_copies: IndexCopies::default(),
         }
+    }
+
+    fn is_temporary(&self) -> bool {
+        self.database == DatabaseId::TEMPORARY
     }
 
     fn object_count(&self) -> usize {
@@ -223,19 +198,19 @@ impl<'a> SchemaReader<'a> {
             return Err(MISMATCH);
         }
         let root = self.page_of(root)?;
-        let settings = ParseSettings { limits: self.environment.settings.limits, source: TextSource::StoredSchema };
-        let parsed = parse(sql.as_bytes(), &settings).map_err(from_parser)?;
+        let parsed = self.environment.parse(sql.as_bytes(), TextSource::StoredSchema)?;
         if parsed.tail < sql.as_bytes().len() {
             return Err(MISMATCH);
         }
         let context = DefinitionContext {
             environment: *self.environment,
-            database: self.name,
+            database: self.database,
+            database_name: self.name,
             sql,
             source: TextSource::StoredSchema,
             is_renaming: false,
             format: self.header.format,
-            home: None,
+            catalog: None,
         };
         match parsed.statement.map(|statement| statement.kind) {
             Some(StatementKind::CreateTable(create)) => self.read_table(row, root, &create, &context),
@@ -262,7 +237,7 @@ impl<'a> SchemaReader<'a> {
         create: &CreateTable,
         context: &DefinitionContext<'_>,
     ) -> Result<(), RowFault> {
-        if !self.is_new_relation(row, root, "table", &create.name, create.if_not_exists, context)? {
+        if !self.is_new_relation(row, root, ObjectKind::Table, &create.name, create.if_not_exists, context)? {
             return Ok(());
         }
         // SQLite stores AS SELECT with the columns of the result.
@@ -300,7 +275,7 @@ impl<'a> SchemaReader<'a> {
         create: &CreateVirtualTable,
         context: &DefinitionContext<'_>,
     ) -> Result<(), RowFault> {
-        if !self.is_new_relation(row, root, "table", &create.name, create.if_not_exists, context)? {
+        if !self.is_new_relation(row, root, ObjectKind::Table, &create.name, create.if_not_exists, context)? {
             return Ok(());
         }
         // SQLite looks at no root here, though a virtual table has no tree.
@@ -316,7 +291,7 @@ impl<'a> SchemaReader<'a> {
         create: &CreateView,
         context: &DefinitionContext<'_>,
     ) -> Result<(), RowFault> {
-        if !self.is_new_relation(row, root, "view", &create.name, create.if_not_exists, context)? {
+        if !self.is_new_relation(row, root, ObjectKind::View, &create.name, create.if_not_exists, context)? {
             return Ok(());
         }
         let view = Relation::View(Arc::new(define_view(create, context)?));
@@ -342,7 +317,7 @@ impl<'a> SchemaReader<'a> {
             StoredRelation::Table(place) => *place,
             StoredRelation::Other(_) => return Err(MISMATCH),
         };
-        self.check_names(row, "index", name, &self.tables[place].table.name)?;
+        self.check_names(row, ObjectKind::Index, name, &self.tables[place].table.name)?;
         if self.index_places.contains_key(&NameKey::new(name)) {
             if create.if_not_exists {
                 return Err(MISMATCH);
@@ -366,8 +341,7 @@ impl<'a> SchemaReader<'a> {
         let StoredIndex { index, table, root: old_root } = &self.indexes[place];
         let (table, old_root) = (*table, *old_root);
         // The key of a table WITHOUT ROWID is the tree of the table, whatever another row says.
-        let is_table = index.origin == IndexOrigin::PrimaryKey && !self.tables[table].table.has_rowid();
-        if is_table && root != old_root {
+        if self.tables[table].table.is_own_tree(index) && root != old_root {
             return Err(DefinitionFault::InvalidRoot.into());
         }
         self.check_index_root(table, root, old_root)?;
@@ -387,13 +361,13 @@ impl<'a> SchemaReader<'a> {
     ) -> Result<(), RowFault> {
         let name = unqualified(&create.name)?;
         let target = create.table.name.text();
-        let database = create.table.schema.as_ref().map(|schema| schema.text()).filter(|_| self.is_temporary);
+        let database = create.table.schema.as_ref().map(|schema| schema.text()).filter(|_| self.is_temporary());
         let is_own = database.is_none_or(|database| database.eq_ignore_case(self.name));
         let kind = self.find_relation(target).filter(|_| is_own).map(|relation| relation.kind());
-        if kind.is_none() && !self.is_temporary {
+        if kind.is_none() && !self.is_temporary() {
             return Err(self.missing_table(target));
         }
-        self.check_names(row, "trigger", name, target)?;
+        self.check_names(row, ObjectKind::Trigger, name, target)?;
         if self.trigger_names.contains(&NameKey::new(name)) {
             if create.if_not_exists {
                 return Err(MISMATCH);
@@ -405,9 +379,13 @@ impl<'a> SchemaReader<'a> {
         // forgets it where there is none, or where that table can have no such trigger, since another program may have
         // dropped the table. What is here it forgets likewise.
         if let Some(kind) = kind {
-            match check_trigger_target(create, kind, self.is_kept_shadow(target), context) {
+            let is_kept = is_kept_shadow(self.environment, target, |owner| match self.find_relation(owner)? {
+                StoredRelation::Table(_) => None,
+                StoredRelation::Other(relation) => Some(relation),
+            });
+            match check_trigger_target(create, kind, is_kept, context) {
                 Ok(()) => {}
-                Err(fault) if self.is_temporary && fault != DefinitionFault::TriggerOnSystemTable => return Ok(()),
+                Err(fault) if self.is_temporary() && fault != DefinitionFault::TriggerOnSystemTable => return Ok(()),
                 Err(fault) => return Err(fault.into()),
             }
         }
@@ -427,13 +405,13 @@ impl<'a> SchemaReader<'a> {
         &self,
         row: &SchemaRow,
         root: Option<PageNumber>,
-        kind: &str,
+        kind: ObjectKind,
         name: &ObjectName,
         may_exist: bool,
         context: &DefinitionContext<'_>,
     ) -> Result<bool, RowFault> {
         // Whatever stands at the first page is the schema table, under its name.
-        let schema_table = known_text(if self.is_temporary { TEMPORARY_SCHEMA_TABLE } else { SCHEMA_TABLE });
+        let schema_table = known_text(schema_table_name(self.database));
         let own_name = if root == Some(PageNumber::FIRST) { &schema_table } else { unqualified(name)? };
         self.check_names(row, kind, own_name, own_name)?;
         if let Some(relation) = self.find_relation(own_name) {
@@ -450,13 +428,17 @@ impl<'a> SchemaReader<'a> {
     }
 
     /// Refuses a row whose first columns say something else than its text. `sqlite3CheckObjectName` in `build.c`.
-    fn check_names(&self, row: &SchemaRow, kind: &str, name: &Text, table: &Text) -> Result<(), RowFault> {
+    fn check_names(
+        &self,
+        row: &SchemaRow,
+        kind: ObjectKind,
+        name: &Text,
+        table: &Text,
+    ) -> Result<(), RowFault> {
         let is_equal = |stored: &Option<Text>, name: &Text| {
             stored.as_ref().is_some_and(|stored| stored.eq_ignore_case(name))
         };
-        let is_sound = is_equal(&row.kind, &known_text(kind))
-            && is_equal(&row.name, name)
-            && is_equal(&row.table_name, table);
+        let is_sound = row.names_kind(kind) && is_equal(&row.name, name) && is_equal(&row.table_name, table);
         if is_sound || self.environment.settings.is_schema_writable() { Ok(()) } else { Err(MISMATCH) }
     }
 
@@ -472,15 +454,6 @@ impl<'a> SchemaReader<'a> {
         match root {
             Some(root) if root != PageNumber::FIRST && is_free(root) => Ok(()),
             _ => Err(DefinitionFault::InvalidRoot),
-        }
-    }
-
-    /// Whether a table is one of a module that defensive mode keeps.
-    fn is_kept_shadow(&self, name: &Text) -> bool {
-        let owner = shadow_owner(name).filter(|_| self.environment.settings.is_defensive);
-        match owner.and_then(|owner| self.find_relation(&owner)) {
-            Some(StoredRelation::Other(Relation::Virtual(table))) => is_shadow_of(self.environment, table, name),
-            _ => false,
         }
     }
 
@@ -502,8 +475,8 @@ impl<'a> SchemaReader<'a> {
         place
     }
 
-    /// Puts the indexes with their roots into their tables.
-    fn finish(self) -> ReadSchema {
+    /// Puts the indexes with their roots into their tables, and gives all that the rows define under its names.
+    fn finish(self) -> (NamedList<Relation>, NamedList<Arc<Index>>, NamedList<Arc<Trigger>>) {
         let indexes: Vec<Arc<Index>> = self.indexes.into_iter().map(StoredIndex::finish).collect();
         let mut tables: Vec<Relation> = Vec::with_capacity(self.tables.len());
         for StoredTable { mut table, constraint_indexes, statement_indexes, .. } in self.tables {
@@ -516,11 +489,10 @@ impl<'a> SchemaReader<'a> {
             StoredRelation::Table(place) => tables[place].clone(),
             StoredRelation::Other(relation) => relation,
         });
-        ReadSchema {
-            relations: relations.map(|relation| (NameKey::new(relation.name()), relation)).collect(),
-            indexes: indexes.iter().map(|index| (NameKey::new(&index.name), index.clone())).collect(),
-            triggers: self.triggers.into_iter().map(|trigger| (NameKey::new(&trigger.name), trigger)).collect(),
-        }
+        let relations = relations.map(|relation| (NameKey::new(relation.name()), relation)).collect();
+        let triggers = self.triggers.into_iter().map(|trigger| (NameKey::new(&trigger.name), trigger)).collect();
+        let indexes = indexes.into_iter().map(|index| (NameKey::new(&index.name), index)).collect();
+        (NamedList::from_named(relations), NamedList::from_named(indexes), NamedList::from_named(triggers))
     }
 }
 
