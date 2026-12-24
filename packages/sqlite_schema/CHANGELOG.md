@@ -19,8 +19,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - No source and no query stands twice in a statement any more, also not in a window that several calls name, which
     counts at each of them for `TooLarge` and `TreeTooDeep`. `Numbering` gives further ones their numbers and copies a
     query.
-  - `BoundCommonTable::use_count` counts what the copy behind an alias reads, as SQLite does, and `read_common_tables`
-    gives what a further copy adds to it.
+  - `BoundCommonTable::use_count` counts what the copies read that SQLite makes while it resolves the names, such as the
+    one behind an alias, and `read_common_tables` gives what a copy adds to it that is made while the statement is
+    planned.
   - `PreparedStatement` has the fields `numbering` and `settings`.
   - `BoundSource::name` is a `SourceName`, which `BoundUpdate` and `BoundDelete` have too.
   - `ModuleTable` has the field `handle`, the `VirtualTable` of `sqlite_vm`, and `DeclaredTable::handle` gives it back.
