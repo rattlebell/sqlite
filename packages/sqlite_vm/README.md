@@ -2,9 +2,9 @@
 
 The program a statement of [SQLite 3](https://sqlite.org/opcode.html) becomes, and the machine that runs it over the
 trees of `sqlite_btree`, for Rattle: the values of SQL with their affinities, conversions, comparisons, and operators,
-typed instructions with a builder that checks them, transactions with savepoints and conflict clauses, the traits of the
-functions a program calls and of virtual tables, and a sorter that goes to a temporary file. It parses no SQL, resolves
-no name, and chooses no plan: the planner builds programs with the builder.
+typed instructions with a builder that checks them, transactions with savepoints and conflict clauses, the types of the
+functions a program calls, the traits of virtual tables, and a sorter that goes to a temporary file. It parses no SQL,
+resolves no name, and chooses no plan: the planner builds programs with the builder.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -118,12 +118,13 @@ The machine:
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`. The error itself names nothing of
   the database: the text for the person who wrote the statement is `message`.
 
-Functions, which the caller hands to the builder: `ScalarFunction`, `AggregateFunction` with its `Accumulator`, and
-`WindowFunction` with its `WindowAccumulator`, which can take a row out again. Each call gets a `FunctionCall`: the
-arguments, the collation, and a `FunctionContext` with the clock, random bytes, the counters, the limit on the length of
-a value, and the memory of the statement; an accumulator gives its value for the context alone. A function fails with a
-`CallError`, as a virtual table does: the `VmError` that ends the statement, and the text for the person who wrote it.
-The text can name what the arguments hold, so `Display` and `Debug` print the `VmError` alone.
+Functions, which are closures that the caller hands to the builder with their name in SQL, by `scalar_call` and
+`accumulator`: a `ScalarFunction` gives a value, an `AggregateFunction` an `Accumulator`, and a `WindowFunction` a
+`WindowAccumulator`, which can take a row out again. Each call gets a `FunctionCall`: the arguments, the collation, and
+a `FunctionContext` with the clock, random bytes, the counters, the limit on the length of a value, and the memory of
+the statement; an accumulator gives its value for the context alone. A function fails with a `CallError`, as a virtual
+table does: the `VmError` that ends the statement, and the text for the person who wrote it. The text can name what the
+arguments hold, so `Display` and `Debug` print the `VmError` alone.
 
 Virtual tables, with the traits of the [C interface](https://sqlite.org/vtab.html):
 

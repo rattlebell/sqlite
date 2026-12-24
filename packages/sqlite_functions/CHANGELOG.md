@@ -6,12 +6,13 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
 
 ### Breaking changes
 
-- build on `rattlebell__sqlite_vm` 0.2.0, whose `CallError` is the error of a function (#16)
-
-### Features
-
-- give a package that adds built-in functions what this one makes its own with: `FunctionDefinition::built_in` and its
-  kind, `Gathering`, and the reading and making of texts (#16)
+- build on `rattlebell__sqlite_vm` 0.2.0 (#16)
+  - A function fails with the `CallError` of `sqlite_vm`, in place of a `FunctionError`.
+  - A function is a closure without a name, so `ScalarForms` and `Implementation` hold an `Arc<ScalarFunction>`, an
+    `Arc<AggregateFunction>`, or an `Arc<WindowFunction>` of `sqlite_vm`.
+  - The name stands in the definition alone: `FunctionDefinition::new` takes it as its first argument,
+    `Implementation::Inline` holds the `InlineFunction` alone, and `DefinitionError::NamesDiffer` is gone.
+  - `Trust` is the type of `sqlite_vm`, which this package exports under the name it had.
 
 ## 0.1.0
 
