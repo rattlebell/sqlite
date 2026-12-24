@@ -59,8 +59,7 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
   parse the text that their twins give, so JSON5 in JSONB does not outlast them.
 - **An aggregate over a window** takes the row that leaves the frame out of the text, so a frame that moves is not
   gathered anew for each row. `json_group_object` leaves out a row whose label is NULL. The aggregates read the subtypes
-  of their arguments, which no table for the rows of a window keeps. So a planner computes the arguments where the row
-  enters the frame and where it leaves, as SQLite does for each function with `reads_subtype`.
+  of their arguments, and the README of `sqlite_functions` says what a planner does for that in a window.
 - **The rows of a table** come in the order of the JSON, their rowids counted from 0. `id` and `parent` are places in
   the JSONB, which rise but leave gaps. `root` is `$` where the call gives none. Without the JSON, with NULL for it or
   for the root, and with a root that leads nowhere, a table is empty. `value` has the subtype of JSON where it is an
@@ -71,12 +70,18 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
   gives if it is an array or an object. JSONB needs none, but as in SQLite `jsonb_array`, `jsonb_object`,
   `jsonb_group_object`, and a `jsonb_group_array` without rows have it too.
 - **The parsed text** stays in the memory of the statement, the four used last, so the next row with the same text does
-  not parse it again. `json_valid` and `json_error_position` parse theirs each time. As in SQLite a text that an edit
-  wrote is there with the JSONB it was written from, but for some that are shorter than 100 bytes. So the bytes of
-  `jsonb(json_set(…))` can be others than a parse of that text gives, such as `0x10` for a 16; they are the same JSON.
+  not parse it again. A number and a blob that are read as a text are parsed each time, and so is each argument of
+  `json_valid` and `json_error_position`. As in SQLite a text that an edit wrote is there with the JSONB it was written
+  from, but for some that are shorter than 100 bytes. So the bytes of `jsonb(json_set(…))` can be others than a parse of
+  that text gives, such as `0x10` for a 16; they are the same JSON.
 
 ## Limits
 
+- Where a statement keeps an equal text twice, from a parse and from an edit, SQLite tells the answer of an edit by its
+  address, and gives any other argument the one used least recently. A value has no address here, so an argument with the
+  subtype of JSON gets the one used last. That can be another one than in SQLite where the text comes from no edit, such
+  as in `jsonb(json('16'))` behind `json_set('0x10', '$.a', 1)`, or where two edits in the arguments of one call write
+  the same text. Then the JSONB can hold a number or a text in another form, such as `0x10` for a 16.
 - Arrays and objects nest at most 1000 deep, which is `JSON_MAX_DEPTH`. A text with deeper ones is malformed, and JSONB
   with them, which SQLite can be given but does not make, is the error `JSON nested too deep` where it becomes a text.
   `json_pretty` stops one level before. A path of 1000 steps that all lead somewhere is `JSON path too deep`, and so is
