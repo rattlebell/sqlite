@@ -1,0 +1,214 @@
+#![dialect(Rust)]
+
+//! `ALTER TABLE … ADD COLUMN`. `sqlite3AlterBeginAddColumn` and `sqlite3AlterFinishAddColumn` in `alter.c`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::SchemaFormat;
+use rattlebell__sqlite_syntax::{ColumnDefinition, Expression, ExpressionKind, Literal, UnaryOperator};
+use rattlebell__sqlite_vm::StrictType;
+
+use crate::alter::accesses::{
+    authorize_bare_rows, authorize_quick_check, authorize_row_check, authorize_type_check, ADD_COLUMN,
+};
+use crate::alter::rewrite::{is_kind, Rewrite};
+use crate::alter::row_check::{is_any_false, is_null, is_of_other_type, no_row, no_row_with};
+use crate::alter::schema_text::SchemaText;
+use crate::alter::scan::fragment_end;
+use crate::alter::{column_text, refuse_rowid_name, Subject};
+use crate::bind::Permission;
+use crate::binder::Binder;
+use crate::change::{new_definition, statement_text};
+use crate::define::{define_added_column, AddedColumn, ComputedColumns};
+use crate::definition::table::{Column, ColumnIndex, ColumnValue, Relation, Table};
+use crate::error::alter::{AlterFault, RowidEdit};
+use crate::error::{AlterStage, SchemaError};
+use crate::plan::{RowCheck, SchemaPlan};
+
+/// The first format in which a row may hold fewer values than its table has columns.
+const FORMAT_WITH_DEFAULTS: u32 = 3;
+
+const TYPE_MISMATCH: &str = "type mismatch on DEFAULT";
+
+pub(super) fn add_column<'a>(
+    binder: &mut Binder<'a>,
+    subject: &Subject<'a>,
+    definition: &ColumnDefinition,
+    plan: &mut SchemaPlan,
+) -> Result<Permission, SchemaError> {
+    let database = subject.identity.database;
+    let table = match subject.relation {
+        Some(Relation::Table(table)) => table,
+        Some(Relation::View(_)) => return Err(AlterFault::ColumnForView.into()),
+        Some(Relation::Virtual(_)) | None => return Err(AlterFault::UnalterableVirtualTable.into()),
+    };
+    subject.check_alterable(binder)?;
+    let statement = statement_text(binder);
+    let added = define_added_column(table, definition, &new_definition(binder, database, &statement))?;
+    let mut permission = binder.authorize_alteration(&subject.identity, None)?;
+    if permission == Permission::Ignored {
+        return Ok(permission);
+    }
+    if added.is_primary_key {
+        return Err(AlterFault::PrimaryKeyColumn.into());
+    }
+    if added.is_unique {
+        return Err(AlterFault::UniqueColumn.into());
+    }
+    refuse_rowid_name(table, &added.column.name, RowidEdit::Add)?;
+    let messages = refusals_of_rows(binder, &added);
+    let mut checks = Vec::with_capacity(messages.len());
+    if !messages.is_empty() {
+        let bound = binder.bound_table(database, table)?;
+        for message in messages {
+            permission = permission.and(authorize_row_check(binder, database)?);
+            permission = permission.and(authorize_bare_rows(binder, &subject.identity)?);
+            checks.push(no_row(&bound, message));
+        }
+    }
+    permission = permission.and(binder.authorize_schema_rows(database, &ADD_COLUMN)?);
+
+    let written = binder.text.bytes.get(definition.name.span().start..).unwrap_or_default();
+    let written = &written[..fragment_end(written)];
+    let mut rewrite = Rewrite::new(binder, database);
+    let environment = binder.environment;
+    rewrite.change_rows(database, |row| {
+        let is_meant = is_kind(row, "table") && row.name.as_ref() == Some(&table.name);
+        let Some(sql) = row.sql.as_ref().filter(|_| is_meant) else {
+            return Ok(None);
+        };
+        let text = SchemaText::read(row, sql, &environment)?;
+        let mut changed = row.clone();
+        changed.sql = Some(column_text::add_column(sql, text.table()?, written)?);
+        Ok(Some(changed))
+    })?;
+    rewrite.reload(AlterStage::AddColumn)?;
+
+    if judges_every_row(&added) {
+        permission = permission.and(authorize_quick_check(binder, &subject.identity)?);
+    } else if default_type(&added.column).is_some() {
+        permission = permission.and(authorize_type_check(binder, database)?);
+    }
+    if let Some(Relation::Table(new_table)) =
+        rewrite.schema().and_then(|schema| schema.find_relation(&table.name)).cloned()
+    {
+        checks.extend(checks_of_values(binder, subject, &new_table, &added)?);
+    }
+    rewrite.finish(binder, plan);
+    let change = plan.change_of(binder.catalog, database);
+    change.checks = checks;
+    let format = binder.catalog.schema(database).map_or(0, |schema| schema.header().format.get());
+    if format < FORMAT_WITH_DEFAULTS {
+        change.format = SchemaFormat::new(FORMAT_WITH_DEFAULTS).ok();
+    }
+    Ok(permission)
+}
+
+/// What a column cannot be where the table has a row already, whatever the row holds.
+fn refusals_of_rows(binder: &Binder<'_>, added: &AddedColumn) -> Vec<&'static str> {
+    let default = match &added.column.value {
+        ColumnValue::Generated { .. } if added.column.is_stored() => return vec!["cannot add a STORED column"],
+        ColumnValue::Generated { .. } => return Vec::new(),
+        ColumnValue::Given { default } => default.as_ref().map(|default| known_value(&default.expression)),
+    };
+    let mut messages = Vec::new();
+    if default == Some(KnownValue::None) {
+        messages.push("Cannot add a column with non-constant default");
+    }
+    let has_default = default.is_some_and(|value| value != KnownValue::Null);
+    if binder.environment.settings.enforces_foreign_keys && added.has_foreign_key && has_default {
+        messages.push("Cannot add a REFERENCES column with non-NULL default value");
+    }
+    if added.column.not_null.is_some() && !has_default {
+        messages.push("Cannot add a NOT NULL column with default value NULL");
+    }
+    messages
+}
+
+/// What SQLite knows of a DEFAULT without computing it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KnownValue {
+    /// Nothing.
+    None,
+    /// That it is NULL.
+    Null,
+    /// That it is some other value.
+    Other,
+}
+
+/// `sqlite3ValueFromExpr` in `vdbemem.c`.
+fn known_value(expression: &Expression) -> KnownValue {
+    let mut expression = expression;
+    loop {
+        expression = match &expression.kind {
+            ExpressionKind::Unary { operator: UnaryOperator::Plus | UnaryOperator::Minus, operand } => operand,
+            ExpressionKind::Cast { operand, .. } => operand,
+            ExpressionKind::Literal(Literal::Null) => return KnownValue::Null,
+            ExpressionKind::Literal(Literal::Number(_) | Literal::String(_) | Literal::Blob(_)) => {
+                return KnownValue::Other
+            }
+            // The only names that a DEFAULT takes are `true` and `false`.
+            ExpressionKind::Column(_) => return KnownValue::Other,
+            _ => return KnownValue::None,
+        };
+    }
+}
+
+/// Whether SQLite runs `PRAGMA quick_check` over the table, since a CHECK or the values of a generated column can have any
+/// fault.
+fn judges_every_row(added: &AddedColumn) -> bool {
+    let column = &added.column;
+    added.has_check || column.is_generated() && (column.not_null.is_some() || declared_type(column).is_some())
+}
+
+/// The type that the DEFAULT of a column has to have, where it can have another one.
+fn default_type(column: &Column) -> Option<StrictType> {
+    let ColumnValue::Given { default: Some(default) } = &column.value else {
+        return None;
+    };
+    declared_type(column).filter(|_| known_value(&default.expression) != KnownValue::Null)
+}
+
+/// The type of a column in a STRICT table, unless it takes every value.
+fn declared_type(column: &Column) -> Option<StrictType> {
+    column.strict_type.filter(|declared| *declared != StrictType::Any)
+}
+
+/// What the present rows have to fulfil once they have the column. The rows fulfilled all the rest before, so that of
+/// `quick_check` only the column is looked at, and each CHECK, since one that the table had can have been written past.
+fn checks_of_values(
+    binder: &mut Binder<'_>,
+    subject: &Subject<'_>,
+    new_table: &Arc<Table>,
+    added: &AddedColumn,
+) -> Result<Vec<RowCheck>, SchemaError> {
+    let is_judged = judges_every_row(added);
+    let declared = if is_judged { declared_type(&added.column) } else { default_type(&added.column) };
+    if !is_judged && declared.is_none() {
+        return Ok(Vec::new());
+    }
+    let bound = binder.bound_new_table(subject.identity.database, new_table)?;
+    let place = ColumnIndex::new(new_table.columns.len().saturating_sub(1));
+    if is_judged {
+        // `quick_check` writes the CHECKs from the last one to the first, and each fault takes the place of the one before.
+        let computed = ComputedColumns::of(&bound);
+        let limits = &binder.environment.settings.limits;
+        bound.checks.iter().try_for_each(|check| computed.check(check, limits))?;
+        if added.column.is_generated() && (added.column.not_null.is_some() || declared.is_some()) {
+            computed.check(&is_null(&bound, place), limits)?;
+        }
+    }
+    let mut checks = Vec::new();
+    if is_judged && added.column.not_null.is_some() {
+        checks.push(no_row_with(&bound, is_null(&bound, place), "NOT NULL constraint failed"));
+    }
+    if let Some(declared) = declared {
+        let fault = is_of_other_type(binder, &bound, place, declared)?;
+        checks.extend(fault.map(|fault| no_row_with(&bound, fault, TYPE_MISMATCH)));
+    }
+    if is_judged {
+        let fault = is_any_false(&bound.checks);
+        checks.extend(fault.map(|fault| no_row_with(&bound, fault, "CHECK constraint failed")));
+    }
+    Ok(checks)
+}

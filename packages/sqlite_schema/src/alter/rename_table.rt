@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+
+//! `ALTER TABLE … RENAME TO`. `sqlite3AlterRenameTable` in `alter.c`.
+
+use std::collections::BTreeSet;
+
+use rattlebell__sqlite_syntax::Text;
+use rattlebell__sqlite_vm::DatabaseId;
+
+use crate::alter::accesses::{authorize_test, RENAME_TABLE, RENAME_TABLE_IN_TEMPORARY};
+use crate::alter::edit::replace_names;
+use crate::alter::names::{Reach, TextNames};
+use crate::alter::rewrite::{is_free_name, is_kind, is_of_table, Rewrite};
+use crate::alter::schema_text::SchemaText;
+use crate::alter::Subject;
+use crate::bind::Permission;
+use crate::binder::{Binder, NameTarget, TableIdentity};
+use crate::bound::change::BoundStep;
+use crate::change::rename_in_sequences;
+use crate::definition::schema::SchemaRow;
+use crate::definition::table::Relation;
+use crate::definition::virtual_table::VirtualTable;
+use crate::error::alter::AlterFault;
+use crate::error::{AlterStage, SchemaError};
+use crate::plan::{ModuleCall, SchemaPlan};
+use crate::protection::{begins_with, check_new_name, is_shadow_of};
+
+/// What the index of a constraint is called before the name of its table.
+const CONSTRAINT_INDEX: &str = "sqlite_autoindex_";
+
+pub(super) fn rename_table<'a>(
+    binder: &mut Binder<'a>,
+    subject: &Subject<'a>,
+    new_name: &Text,
+    plan: &mut SchemaPlan,
+) -> Result<Permission, SchemaError> {
+    let TableIdentity { database, name } = &subject.identity;
+    let database = *database;
+    refuse_taken_name(binder, subject, new_name)?;
+    subject.check_alterable(binder)?;
+    check_new_name(binder.catalog, &binder.environment, database, new_name)?;
+    if let Some(Relation::View(_)) = subject.relation {
+        return Err(AlterFault::UnalterableView { view: name.clone() }.into());
+    }
+    if binder.authorize_alteration(&subject.identity, None)? == Permission::Ignored {
+        return Ok(Permission::Ignored);
+    }
+    let virtual_table = match subject.relation {
+        Some(Relation::Virtual(table)) => {
+            binder.declare_virtual_table(database, table)?;
+            Some(table)
+        }
+        _ => None,
+    };
+    let mut permission = binder.authorize_schema_rows(database, &RENAME_TABLE)?;
+    let (sequence, sequence_permission) = rename_in_sequences(binder, database, name, new_name)?;
+    permission = permission.and(sequence_permission);
+    if database != DatabaseId::TEMPORARY {
+        let accesses = &RENAME_TABLE_IN_TEMPORARY;
+        permission = permission.and(binder.authorize_schema_rows(DatabaseId::TEMPORARY, accesses)?);
+    }
+    permission = permission.and(authorize_test(binder, database)?);
+
+    let mut rewrite = Rewrite::new(binder, database);
+    rename_in(&mut rewrite, database, &subject.identity, new_name, Reach::by(&binder.environment))?;
+    if database != DatabaseId::TEMPORARY {
+        rename_in(&mut rewrite, DatabaseId::TEMPORARY, &subject.identity, new_name, Reach::by(&binder.environment))?;
+    }
+    rewrite.reload(AlterStage::Rename)?;
+    match virtual_table {
+        Some(table) => renamed_by_module(&rewrite, binder, subject, table, new_name)?.test(Some(AlterStage::Rename), true)?,
+        None => rewrite.test(Some(AlterStage::Rename), true)?,
+    }
+    rewrite.finish(binder, plan);
+    let change = plan.change_of(binder.catalog, database);
+    change.steps.extend(sequence.map(|update| BoundStep::Update(Box::new(update))));
+    if virtual_table.is_some() {
+        change.module_call = Some(ModuleCall::Rename { table: name.clone(), new_name: new_name.clone() });
+    }
+    Ok(permission)
+}
+
+/// The schema as it is once the module has renamed the tables it keeps for a virtual table too. SQLite tests that one, and
+/// `OP_VRename` in `vdbe.c` has the module leave views and triggers alone, so that one which names such a table is in the
+/// way.
+fn renamed_by_module<'a>(
+    rewrite: &Rewrite<'a>,
+    binder: &Binder<'_>,
+    subject: &Subject<'_>,
+    table: &VirtualTable,
+    new_name: &Text,
+) -> Result<Rewrite<'a>, SchemaError> {
+    let TableIdentity { database, name } = &subject.identity;
+    let mut renamed = rewrite.clone();
+    let rows = binder.catalog.schema(*database).map_or(&[][..], |schema| schema.rows());
+    let names = rows.iter().filter(|row| is_kind(row, "table")).filter_map(|row| row.name.as_ref());
+    for shadow in names.filter(|shadow| is_shadow_of(&binder.environment, table, shadow)) {
+        let suffix = &shadow.as_bytes()[name.as_bytes().len()..];
+        let new_shadow = Text::new([new_name.as_bytes(), suffix].concat()).unwrap_or_default();
+        let shadow = TableIdentity { database: *database, name: shadow.clone() };
+        rename_in(&mut renamed, *database, &shadow, &new_shadow, Reach::WithoutQueries)?;
+        if *database != DatabaseId::TEMPORARY {
+            rename_in(&mut renamed, DatabaseId::TEMPORARY, &shadow, &new_shadow, Reach::WithoutQueries)?;
+        }
+    }
+    renamed.reload(AlterStage::Rename)?;
+    Ok(renamed)
+}
+
+/// Refuses a name that something of the database has, or that the virtual table keeps something under once it has it.
+fn refuse_taken_name(binder: &Binder<'_>, subject: &Subject<'_>, new_name: &Text) -> Result<(), AlterFault> {
+    let catalog = binder.catalog;
+    let schema = catalog.schema(subject.identity.database);
+    let own_name = schema.map(|schema| schema.name());
+    let is_taken = catalog.find_relation(own_name, new_name).is_some()
+        || schema.is_some_and(|schema| schema.find_index(new_name).is_some());
+    let is_shadow = match subject.relation {
+        Some(Relation::Virtual(table)) => is_shadow_of(&binder.environment, table, new_name),
+        _ => false,
+    };
+    if is_taken || is_shadow {
+        return Err(AlterFault::NameTaken { name: new_name.clone() });
+    }
+    Ok(())
+}
+
+/// Gives a table its new name in the rows of one database: in all of them where it is the one of the table, and else in
+/// the views and triggers of the temporary one.
+fn rename_in(
+    rewrite: &mut Rewrite<'_>,
+    database: DatabaseId,
+    table: &TableIdentity,
+    new_name: &Text,
+    reach: Reach,
+) -> Result<(), SchemaError> {
+    let name = &table.name;
+    let is_home = database == table.database;
+    let is_meant = |row: &SchemaRow| {
+        if is_home {
+            is_free_name(row) && (!is_kind(row, "index") || is_of_table(row, name))
+        } else {
+            is_kind(row, "view") || is_kind(row, "trigger")
+        }
+    };
+    // Those of the table, by the rowids of their rows.
+    let mut own_triggers = BTreeSet::new();
+    rewrite.rename(database, reach, is_meant, |text: &SchemaText<'_>, names: TextNames| {
+        if names.trigger_table.is_some_and(|trigger_table| trigger_table.database == table.database) {
+            own_triggers.insert(text.row.rowid);
+        }
+        let spans = names.uses.into_iter().filter(|name| match &name.target {
+            NameTarget::Table(target) => target.is_same(table),
+            _ => false,
+        });
+        Ok(replace_names(text.sql, spans.map(|name| name.span).collect(), new_name, true))
+    })?;
+    let is_temporary = database == DatabaseId::TEMPORARY;
+    rewrite.change_rows(database, |row| {
+        if !is_of_table(row, name) {
+            return Ok(None);
+        }
+        // A trigger of the temporary database can be one of a table that has this name in another database.
+        if is_temporary && (is_kind(row, "trigger") || !is_home) && !own_triggers.contains(&row.rowid) {
+            return Ok(None);
+        }
+        let is_constraint_index = is_kind(row, "index")
+            && row.name.as_ref().is_some_and(|index| begins_with(index, CONSTRAINT_INDEX));
+        if !is_free_name(row) && !is_constraint_index {
+            return Ok(None);
+        }
+        let mut renamed = row.clone();
+        renamed.table_name = Some(new_name.clone());
+        if is_kind(row, "table") {
+            renamed.name = Some(new_name.clone());
+        } else if is_constraint_index {
+            renamed.name = row.name.as_ref().map(|index| constraint_index_name(index, name, new_name));
+        }
+        Ok(Some(renamed))
+    })
+}
+
+/// The name of the index of a constraint with the new name of its table. SQLite counts the characters of the old one.
+fn constraint_index_name(index: &Text, table: &Text, new_table: &Text) -> Text {
+    let is_start = |byte: &&u8| **byte & 0xc0 != 0x80;
+    let skipped = CONSTRAINT_INDEX.len() + table.as_bytes().iter().filter(is_start).count();
+    let bytes = index.as_bytes();
+    let starts = bytes.iter().enumerate().filter(|(_, byte)| is_start(byte));
+    let end = starts.map(|(place, _)| place).nth(skipped).unwrap_or(bytes.len());
+    let name = [CONSTRAINT_INDEX.as_bytes(), new_table.as_bytes(), &bytes[end..]].concat();
+    // None of the parts holds a NUL.
+    Text::new(name).unwrap_or_default()
+}

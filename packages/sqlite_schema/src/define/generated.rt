@@ -6,9 +6,11 @@ use rattlebell__sqlite_syntax::{Limit, Limits};
 
 use crate::bind::computed_part;
 use crate::bound::expression::{BoundColumn, BoundExpression, BoundExpressionKind, RowField};
+use crate::bound::table::{BoundIndex, BoundTable};
+use crate::definition::index::IndexValue;
 use crate::definition::table::Table;
 use crate::error::definition::DefinitionFault;
-use crate::error::SchemaErrorKind;
+use crate::error::{SchemaError, SchemaErrorKind};
 
 /// What the value of a column needs.
 enum Need<'t> {
@@ -38,30 +40,87 @@ pub(super) fn check_generated_columns(
     limits: &Limits,
 ) -> Result<(), SchemaErrorKind> {
     let mut generated = generated.iter();
-    let mut needs = Vec::with_capacity(table.columns.len());
-    for column in &table.columns {
-        let value = if column.is_generated() { generated.next() } else { None };
-        needs.push(match value.filter(|_| !column.is_stored()) {
-            Some(BoundExpression { kind: BoundExpressionKind::Refused(error), .. }) => Need::Refused(&error.kind),
-            Some(value) => Need::Columns(virtual_columns_in(value, table)),
-            None => Need::Columns(Vec::new()),
-        });
+    let values = table.columns.iter().map(|column| if column.is_generated() { generated.next() } else { None });
+    ComputedColumns::new(table, values).check_columns(0..table.columns.len(), limits)
+}
+
+/// The columns of a table that a statement computes, with what stands in the way of each. SQLite takes a column without a
+/// value in a schema, and refuses the statement that computes it.
+pub(crate) struct ComputedColumns<'t> {
+    table: &'t Table,
+    needs: Vec<Need<'t>>,
+    /// As `depths_of` gives them.
+    depths: Vec<Option<usize>>,
+}
+
+impl<'t> ComputedColumns<'t> {
+    /// Those of a table whose definition is bound.
+    pub(crate) fn of(bound: &'t BoundTable) -> ComputedColumns<'t> {
+        ComputedColumns::new(&bound.table, bound.columns.iter().map(|column| column.value.as_ref()))
     }
-    let depths = depths_of(&needs);
-    if let Some(last) = depths.iter().rposition(|depth| depth.is_none()) {
-        let faulty = last_fault(last, &needs, &depths);
-        return Err(match &needs[faulty] {
-            Need::Refused(fault) => (*fault).clone(),
-            Need::Columns(_) => {
-                DefinitionFault::GeneratedColumnLoop { column: table.columns[faulty].name.clone() }.into()
+
+    /// `values` has one for each column. That of a column which is not virtual says nothing.
+    fn new(table: &'t Table, values: impl Iterator<Item = Option<&'t BoundExpression>>) -> ComputedColumns<'t> {
+        let mut needs = Vec::with_capacity(table.columns.len());
+        for (column, value) in table.columns.iter().zip(values) {
+            needs.push(match value.filter(|_| !column.is_stored()) {
+                Some(BoundExpression { kind: BoundExpressionKind::Refused(error), .. }) => Need::Refused(&error.kind),
+                Some(value) => Need::Columns(virtual_columns_in(value, table)),
+                None => Need::Columns(Vec::new()),
+            });
+        }
+        let depths = depths_of(&needs);
+        ComputedColumns { table, needs, depths }
+    }
+
+    /// Refuses a statement that computes an expression over the rows of the table.
+    pub(crate) fn check(&self, expression: &BoundExpression, limits: &Limits) -> Result<(), SchemaError> {
+        if let BoundExpressionKind::Refused(fault) = &expression.kind {
+            return Err((**fault).clone());
+        }
+        Ok(self.check_columns(virtual_columns_in(expression, self.table), limits)?)
+    }
+
+    /// Refuses a statement that fills an index. SQLite computes the filter before the key, and names the last fault.
+    pub(crate) fn check_index(&self, index: &BoundIndex, limits: &Limits) -> Result<(), SchemaError> {
+        for (term, expression) in index.index.key.iter().zip(&index.expressions).rev() {
+            match (&term.value, expression) {
+                (_, Some(expression)) => self.check(expression, limits)?,
+                (IndexValue::Column(column), None) => self.check_columns([column.position()], limits)?,
+                _ => {}
             }
-        });
+        }
+        index.filter.as_ref().map_or(Ok(()), |filter| self.check(filter, limits))
     }
-    let deepest = depths.into_iter().flatten().max().unwrap_or(0);
-    if deepest > limits.get(Limit::ExpressionDepth) as usize {
-        return Err(DefinitionFault::GeneratedColumnsTooDeep.into());
+
+    /// `columns` are in the order in which they are computed.
+    fn check_columns(
+        &self,
+        columns: impl IntoIterator<Item = usize>,
+        limits: &Limits,
+    ) -> Result<(), SchemaErrorKind> {
+        let mut last = None;
+        let mut deepest = 0;
+        for column in columns {
+            match self.depths[column] {
+                Some(depth) => deepest = deepest.max(depth),
+                None => last = Some(column),
+            }
+        }
+        if let Some(last) = last {
+            let faulty = last_fault(last, &self.needs, &self.depths);
+            return Err(match &self.needs[faulty] {
+                Need::Refused(fault) => (*fault).clone(),
+                Need::Columns(_) => {
+                    DefinitionFault::GeneratedColumnLoop { column: self.table.columns[faulty].name.clone() }.into()
+                }
+            });
+        }
+        if deepest > limits.get(Limit::ExpressionDepth) as usize {
+            return Err(DefinitionFault::GeneratedColumnsTooDeep.into());
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// How many columns stand above one another in what each column needs, itself among them, or `None` for one that leads

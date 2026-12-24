@@ -1,0 +1,223 @@
+#![dialect(Rust)]
+
+//! `ALTER TABLE` with ADD CHECK, DROP CONSTRAINT, SET NOT NULL, and DROP NOT NULL. `sqlite3AlterAddConstraint`,
+//! `sqlite3AlterDropConstraint`, and `sqlite3AlterSetNotNull` in `alter.c`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_syntax::{Condition, Name, Text};
+
+use crate::alter::accesses::{
+    authorize_bare_rows, authorize_row_check, ADD_CONSTRAINT, DROP_CONSTRAINT, FIND_CONSTRAINT, REPLACE_CONSTRAINT,
+};
+use crate::alter::constraint_text::{self, joined};
+use crate::alter::rewrite::{is_kind, is_of_table, Rewrite};
+use crate::alter::row_check::{is_false, is_null, no_row_with, reads_column};
+use crate::alter::scan::{fragment_end, skip_blanks, token_from};
+use crate::alter::Subject;
+use crate::bind::Permission;
+use crate::binder::{Binder, Place, SourceText};
+use crate::bound::expression::RowReference;
+use crate::define::ComputedColumns;
+use crate::definition::table::{ColumnIndex, Table};
+use crate::error::alter::{AlterFault, TableEdit};
+use crate::error::name::NameFault;
+use crate::error::{AlterStage, SchemaError};
+use crate::plan::{RowCheck, SchemaPlan};
+
+const VIOLATION: &str = "constraint failed";
+
+pub(super) fn add_check<'a>(
+    binder: &mut Binder<'a>,
+    subject: &Subject<'a>,
+    name: Option<&Name>,
+    condition: &'a Condition,
+    plan: &mut SchemaPlan,
+) -> Result<Permission, SchemaError> {
+    let database = subject.identity.database;
+    let table = editable_table(binder, subject)?;
+    if binder.authorize_alteration(&subject.identity, None)? == Permission::Ignored {
+        return Ok(Permission::Ignored);
+    }
+    let definition = SourceText::of_new_definition(binder.text.bytes, &binder.environment);
+    binder.within_text(definition, |binder| {
+        let row = binder.visible_table(database, table, RowReference::OwnRow);
+        binder.bind_own_expression(&condition.expression, row, Place::Check)
+    })?;
+    let mut permission = Permission::Granted;
+    if name.is_some() {
+        permission = binder.authorize_schema_rows(database, &FIND_CONSTRAINT)?;
+    }
+    // SQLite looks for a row in the way with a query of its own, which reads the condition anew.
+    permission = permission.and(authorize_row_check(binder, database)?);
+    let row = binder.visible_table(database, table, RowReference::OwnRow);
+    let condition = binder.bind_own_expression(&condition.expression, row, Place::Statement)?;
+    let bound = binder.bound_table(database, table)?;
+    // A fault in a query of its own has no place in the statement.
+    let computable = ComputedColumns::of(&bound).check(&condition, &binder.environment.settings.limits);
+    computable.map_err(|fault| SchemaError::from(fault.kind))?;
+    if !reads_column(&condition) {
+        permission = permission.and(authorize_bare_rows(binder, &subject.identity)?);
+    }
+    permission = permission.and(binder.authorize_schema_rows(database, &ADD_CONSTRAINT)?);
+
+    // Behind the name of the table stands ADD.
+    let constraint = fragment_behind_word(binder.text.bytes, subject.name_end);
+    let mut rewrite = Rewrite::new(binder, database);
+    if let Some(name) = name.map(Name::text) {
+        let refuse_same = |sql: &Text| {
+            if constraint_text::has_constraint(sql, name) {
+                return Err(AlterFault::ConstraintExists { constraint: name.clone() });
+            }
+            Ok(None)
+        };
+        change_table_text(&mut rewrite, subject, refuse_same)?;
+    }
+    let add = |sql: &Text| constraint_text::add_constraint(sql, constraint, None).map(Some);
+    change_table_text(&mut rewrite, subject, add)?;
+    rewrite.reload(AlterStage::DropConstraint)?;
+    let check = no_row_with(&bound, is_false(condition), VIOLATION);
+    finish(binder, subject, rewrite, Some(check), plan);
+    Ok(permission)
+}
+
+pub(super) fn drop_constraint<'a>(
+    binder: &mut Binder<'a>,
+    subject: &Subject<'a>,
+    name: &Text,
+    plan: &mut SchemaPlan,
+) -> Result<Permission, SchemaError> {
+    let database = subject.identity.database;
+    editable_table(binder, subject)?;
+    if binder.authorize_alteration(&subject.identity, None)? == Permission::Ignored {
+        return Ok(Permission::Ignored);
+    }
+    let permission = binder.authorize_schema_rows(database, &DROP_CONSTRAINT)?;
+    let mut rewrite = Rewrite::new(binder, database);
+    let mut is_foreign_key = false;
+    change_table_text(&mut rewrite, subject, |sql| {
+        let dropped = constraint_text::drop_named(sql, name)?;
+        is_foreign_key |= dropped.is_foreign_key;
+        Ok(Some(dropped.sql))
+    })?;
+    rewrite.reload(AlterStage::DropConstraint)?;
+    finish(binder, subject, rewrite, None, plan);
+    if is_foreign_key {
+        let message = joined(&[
+            b"cannot drop foreign key ",
+            name.as_bytes(),
+            b": deferred foreign key violations are pending",
+        ]);
+        plan.change_of(binder.catalog, database).open_violation_message = Some(message);
+    }
+    Ok(permission)
+}
+
+pub(super) fn set_not_null<'a>(
+    binder: &mut Binder<'a>,
+    subject: &Subject<'a>,
+    column: &Name,
+    plan: &mut SchemaPlan,
+) -> Result<Permission, SchemaError> {
+    let database = subject.identity.database;
+    let table = editable_table(binder, subject)?;
+    let place = find_edited_column(table, column)?;
+    let name = &table.columns[place.position()].name;
+    let mut permission = binder.authorize_alteration(&subject.identity, Some(name))?;
+    if permission == Permission::Ignored {
+        return Ok(permission);
+    }
+    permission = permission.and(authorize_row_check(binder, database)?);
+    permission = permission.and(binder.authorize_read(&subject.identity, name)?);
+    let bound = binder.bound_table(database, table)?;
+    let fault = is_null(&bound, place);
+    ComputedColumns::of(&bound).check(&fault, &binder.environment.settings.limits)?;
+    if table.rowid_alias() == Some(place) {
+        permission = permission.and(authorize_bare_rows(binder, &subject.identity)?);
+    }
+    permission = permission.and(binder.authorize_schema_rows(database, &REPLACE_CONSTRAINT)?);
+
+    // Behind the name of the column stands SET.
+    let constraint = fragment_behind_word(binder.text.bytes, column.span().end);
+    let mut rewrite = Rewrite::new(binder, database);
+    change_table_text(&mut rewrite, subject, |sql| {
+        let without = constraint_text::drop_not_null(sql, place)?;
+        constraint_text::add_constraint(&without, constraint, Some(place)).map(Some)
+    })?;
+    rewrite.reload(AlterStage::DropConstraint)?;
+    let check = no_row_with(&bound, fault, VIOLATION);
+    finish(binder, subject, rewrite, Some(check), plan);
+    Ok(permission)
+}
+
+pub(super) fn drop_not_null<'a>(
+    binder: &mut Binder<'a>,
+    subject: &Subject<'a>,
+    column: &Name,
+    plan: &mut SchemaPlan,
+) -> Result<Permission, SchemaError> {
+    let database = subject.identity.database;
+    let table = editable_table(binder, subject)?;
+    let place = find_edited_column(table, column)?;
+    let name = &table.columns[place.position()].name;
+    let permission = binder.authorize_alteration(&subject.identity, Some(name))?;
+    if permission == Permission::Ignored {
+        return Ok(permission);
+    }
+    let permission = permission.and(binder.authorize_schema_rows(database, &DROP_CONSTRAINT)?);
+    let mut rewrite = Rewrite::new(binder, database);
+    change_table_text(&mut rewrite, subject, |sql| constraint_text::drop_not_null(sql, place).map(Some))?;
+    rewrite.reload(AlterStage::DropConstraint)?;
+    finish(binder, subject, rewrite, None, plan);
+    Ok(permission)
+}
+
+/// `alterFindTable` in `alter.c`.
+fn editable_table<'a>(binder: &Binder<'a>, subject: &Subject<'a>) -> Result<&'a Arc<Table>, AlterFault> {
+    let table = subject.ordinary_table(TableEdit::EditConstraint)?;
+    subject.check_alterable(binder)?;
+    Ok(table)
+}
+
+/// `alterFindCol` in `alter.c`.
+fn find_edited_column(table: &Table, name: &Name) -> Result<ColumnIndex, NameFault> {
+    let missing = || NameFault::NoSuchColumn { column: name.text().clone(), is_quoted: false };
+    table.find_column(name.text()).ok_or_else(missing)
+}
+
+/// What a statement has behind the word that follows `start`, for the text of a table.
+fn fragment_behind_word(statement: &[u8], start: usize) -> &[u8] {
+    let word = token_from(statement, skip_blanks(statement, start));
+    let fragment = statement.get(skip_blanks(statement, word.end)..).unwrap_or_default();
+    &fragment[..fragment_end(fragment)]
+}
+
+/// Changes the text of the table where `change` gives another one.
+fn change_table_text(
+    rewrite: &mut Rewrite<'_>,
+    subject: &Subject<'_>,
+    mut change: impl FnMut(&Text) -> Result<Option<Text>, AlterFault>,
+) -> Result<(), SchemaError> {
+    rewrite.change_rows(subject.identity.database, |row| {
+        let is_meant = is_kind(row, "table") && is_of_table(row, &subject.identity.name);
+        let Some(sql) = row.sql.as_ref().filter(|_| is_meant) else {
+            return Ok(None);
+        };
+        Ok(change(sql)?.map(|sql| {
+            let mut changed = row.clone();
+            changed.sql = Some(sql);
+            changed
+        }))
+    })
+}
+
+fn finish(
+    binder: &mut Binder<'_>,
+    subject: &Subject<'_>,
+    rewrite: Rewrite<'_>,
+    check: Option<RowCheck>,
+    plan: &mut SchemaPlan,
+) {
+    rewrite.finish(binder, plan);
+    plan.change_of(binder.catalog, subject.identity.database).checks.extend(check);
+}
