@@ -4,11 +4,12 @@ use rattlebell__sqlite_format::{CellPayload, OverflowPage, PageNumber, PageSet, 
 use rattlebell__sqlite_pager::Pager;
 
 use crate::allocation::{allocate_page, free_page, PageChoice};
+use crate::core::content_pages::next_content_page;
 use crate::core::pages_in_use::PagesInUse;
 use crate::core::tree_fault::TreeFault;
 use crate::error::{on_page, BtreeError};
 use crate::links::{Link, LinkWalk};
-use crate::pointer_map::write_entry_if_mapped;
+use crate::pointer_map::{has_pointer_map, write_entry_if_mapped};
 use crate::seek::PathPagesInUse;
 use crate::tree_page::{geometry_of, TreePage};
 
@@ -45,8 +46,9 @@ pub(crate) fn read_part(
     Ok(())
 }
 
-/// The pages of the overflow chain of `payload`, in their order, for a caller that frees them: all are different. Of a
-/// chain that comes back to itself a reader may take the bytes, since `LinkWalk` finds it only after some rounds.
+/// The pages of the overflow chain of `payload`, in their order, for a caller that changes or frees them: all are
+/// different. Of a chain that comes back to itself a reader may take the bytes, since `LinkWalk` finds it only after
+/// some rounds.
 pub(crate) fn chain_pages(
     pager: &mut Pager,
     page: &TreePage,
@@ -65,9 +67,24 @@ pub(crate) fn chain_pages(
     Ok(pages)
 }
 
-/// Frees the overflow chain of `payload`, if it has one, as `clearCellOverflow` of `btree.c`. A cell of `page` states
-/// it, and `used` are the pages the change uses besides. A chain that breaks the format, comes back to itself, or names
-/// one of these pages is an `Err` before any of it is free.
+/// The pages of the overflow chain of `payload`, which a cell of `page` states, once all of them have joined `used`,
+/// the pages the change uses besides. A chain that breaks the format, comes back to itself, or names one of these is
+/// an `Err`.
+fn claim_chain(
+    pager: &mut Pager,
+    page: &TreePage,
+    payload: &CellPayload,
+    used: &mut PathPagesInUse<'_>,
+) -> Result<Vec<PageNumber>, BtreeError> {
+    let pages = chain_pages(pager, page, payload)?;
+    for overflow_page in &pages {
+        on_page(*overflow_page, used.pages().claim(*overflow_page))?;
+    }
+    Ok(pages)
+}
+
+/// Frees the overflow chain of `payload`, if it has one, as `clearCellOverflow` of `btree.c`. A chain that
+/// `claim_chain` refuses is an `Err` before any of it is free.
 pub(crate) fn free_overflow(
     pager: &mut Pager,
     page: &TreePage,
@@ -77,36 +94,63 @@ pub(crate) fn free_overflow(
     let Some(payload) = payload else {
         return Ok(());
     };
-    let pages = chain_pages(pager, page, payload)?;
-    if pages.is_empty() {
-        return Ok(());
-    }
-    let used = used.pages();
     // All of them count as used until each is free, so that none is taken for the trunk that names the others.
-    for overflow_page in &pages {
-        on_page(*overflow_page, used.claim(*overflow_page))?;
+    for overflow_page in claim_chain(pager, page, payload, used)? {
+        free_page(pager, used.pages(), overflow_page)?;
     }
-    for overflow_page in pages {
-        free_page(pager, used, overflow_page)?;
+    Ok(())
+}
+
+/// Writes `bytes` over `payload`, which is as long and stated by a cell of `page`, and leaves the cell and its chain
+/// where they are, as `btreeOverwriteCell` of `btree.c`. A page that holds its part already is not written, and a chain
+/// that `claim_chain` refuses is an `Err` before anything is.
+pub(crate) fn overwrite_payload(
+    pager: &mut Pager,
+    page: &TreePage,
+    payload: &CellPayload,
+    bytes: &[u8],
+    used: &mut PathPagesInUse<'_>,
+) -> Result<(), BtreeError> {
+    let pages = claim_chain(pager, page, payload, used)?;
+    let (local, spilled) = bytes.split_at(payload.local_length);
+    if page.image[payload.local_range()] != *local {
+        pager.write(page.number)?[payload.local_range()].copy_from_slice(local);
+    }
+    let parts = spilled.chunks(page.geometry.overflow_capacity());
+    for (index, (overflow_page, content)) in pages.iter().zip(parts).enumerate() {
+        let image = pager.read(*overflow_page)?;
+        if on_page(*overflow_page, OverflowPage::parse(&image, &page.geometry))?.content.starts_with(content) {
+            continue;
+        }
+        // The image goes before the write, which would have to copy the page for it.
+        drop(image);
+        OverflowPage { next: pages.get(index + 1).copied(), content }.write_to(pager.write(*overflow_page)?);
     }
     Ok(())
 }
 
 /// Writes `spilled`, which is not empty, to a new overflow chain and answers its first page. The caller notes that page
 /// in the pointer map with the cell that names it.
+///
+/// With a pointer map, each page is the free one nearest to the place behind the page before, and the first the one
+/// nearest to the start of the file, as in `fillInCell` of `btree.c`.
 pub(crate) fn write_chain(
     pager: &mut Pager,
     used: &mut PagesInUse,
-    near: PageNumber,
     spilled: &[u8],
 ) -> Result<PageNumber, BtreeError> {
-    let capacity = geometry_of(pager)?.overflow_capacity();
-    let first = allocate_page(pager, used, PageChoice::Near(near))?;
+    let geometry = geometry_of(pager)?;
+    let has_map = has_pointer_map(pager)?;
+    let first_choice = if has_map { PageChoice::Near(PageNumber::FIRST) } else { PageChoice::Any };
+    let first = allocate_page(pager, used, first_choice)?;
     let mut page = first;
-    let mut parts = spilled.chunks(capacity).peekable();
+    let mut parts = spilled.chunks(geometry.overflow_capacity()).peekable();
     while let Some(content) = parts.next() {
         let next = match parts.peek() {
-            Some(_) => Some(allocate_page(pager, used, PageChoice::Near(page))?),
+            Some(_) => {
+                let place_behind = if has_map { next_content_page(page, &geometry) } else { None };
+                Some(allocate_page(pager, used, PageChoice::Near(place_behind.unwrap_or(page)))?)
+            }
             None => None,
         };
         OverflowPage { next, content }.write_to(pager.write(page)?);

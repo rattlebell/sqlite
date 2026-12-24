@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { createRandom } from '../../random.mjs';
 import { buildJsonTopic, over } from './random-calls.mjs';
+import { createRandom } from './random.mjs';
 
 describe('buildJsonTopic', () =>
 {

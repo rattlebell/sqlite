@@ -16,7 +16,7 @@ const createTable = (name, columns) =>
   };
 };
 
-const createIndex = (name, table, columns, order) =>
+export const createIndex = (name, table, columns, order) =>
 {
   const sqlTerms = toOrderSql(order, columns);
 

@@ -12,6 +12,32 @@ export const autoVacuumModes = ['none', 'full', 'incremental'];
 // The most a page of 512 bytes can spare.
 export const MOST_RESERVED = 32;
 
+// A layout for each page size of lists with each of its numbers of reserved bytes, each of its encodings, and each
+// auto-vacuum mode. The later of these changes first. Without its list, no bytes are reserved, and the texts are UTF-8.
+export const buildLayouts = (lists) =>
+{
+  return lists.pageSizes.flatMap((pageSize) =>
+    (lists.reservedByteCounts ?? [0]).flatMap((reserved) =>
+      (lists.encodings ?? ['UTF-8']).flatMap((encoding) =>
+        autoVacuumModes.map((autoVacuum) => ({
+          pageSize: pageSize,
+          reserved: reserved,
+          encoding: encoding,
+          autoVacuum: autoVacuum,
+        })),
+      ),
+    ),
+  );
+};
+
+// layout as the name of a case has it.
+export const formatLayout = (layout) =>
+{
+  const { pageSize, reserved, encoding, autoVacuum } = layout;
+
+  return `${pageSize} bytes, ${reserved} reserved, ${encoding}, auto-vacuum ${autoVacuum}`;
+};
+
 // Has sqlite3 make its empty database with layout.
 export const applyLayout = async (sqlite, layout) =>
 {

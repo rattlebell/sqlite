@@ -7,6 +7,7 @@ use rattlebell__sqlite_format::{PageKind, PageNumber, PageRole, PointerMapEntry,
 use rattlebell__sqlite_pager::Pager;
 
 use crate::allocation::{allocate_page, free_page, PageChoice};
+use crate::core::distribution::InsertOrder;
 use crate::core::page_cells::PageCells;
 use crate::core::pages_in_use::PagesInUse;
 use crate::core::sibling_cells::{dividers_around, Sibling, SiblingCells, Spread};
@@ -33,34 +34,36 @@ fn levels_of(path: &TreePath) -> Vec<Level> {
 }
 
 /// Brings a tree back into its form after a change of the last page of `path` and of the one at `depth`, which can be
-/// the same: each page holds what fits on it, and none but the root is more than two thirds empty. `overfull` are the
-/// cells of the page at `depth` where they do not fit on it any more. It goes up from the last page, past the one at
-/// `depth` only as far as pages change. As `balance` of `btree.c`. `used` holds the pages of `path` and those the
-/// change took before.
+/// the same: each of them holds what fits on it, and none but the root is more than two thirds empty. `overfull` are
+/// the cells of the page at `depth` where they do not fit on it any more. It goes up from the last page as far as pages
+/// change, and from the one at `depth` again. As `balance` of `btree.c`, which `sqlite3BtreeDelete` calls for each of
+/// the two. `used` holds the pages of `path` and those the change took before.
 ///
-/// It answers whether cells moved, after which no path into the tree holds.
+/// Where a page was overfull, cells moved, and no path into the tree holds any more.
 pub(crate) fn balance(
     pager: &mut Pager,
     path: &TreePath,
     depth: usize,
     overfull: Option<PageCells>,
+    insert_order: InsertOrder,
     used: &mut PathPagesInUse<'_>,
-) -> Result<bool, BtreeError> {
+) -> Result<(), BtreeError> {
     let tree = path.tree;
     let mut levels = levels_of(path);
     levels[depth].overfull = overfull;
-    let mut has_moved = false;
-    let mut least_depth = depth;
     while let Some(mut level) = levels.pop() {
         if level.overfull.is_none() && !is_underfull(pager, tree, &level)? {
-            if levels.len() <= least_depth {
-                return Ok(has_moved);
+            if levels.len() <= depth {
+                return Ok(());
             }
+            // The pages between did not change. One can be too empty since a shorter entry replaced another on it, and
+            // stays so, as in SQLite.
+            levels.truncate(depth + 1);
             continue;
         }
         let Some(mut parent) = levels.pop() else {
             if level.overfull.is_none() {
-                return Ok(has_moved);
+                return Ok(());
             }
             // The root is overfull, so its cells go to a new page below it, which the next round spreads.
             let child = deepen(pager, used.pages(), tree, &mut level)?;
@@ -72,14 +75,11 @@ pub(crate) fn balance(
             append_page(pager, used.pages(), tree, &mut parent, level)?;
         } else {
             let is_root = levels.is_empty();
-            spread_siblings(pager, used.pages(), tree, &mut parent, level, is_root)?;
+            spread_siblings(pager, used.pages(), tree, &mut parent, level, is_root, insert_order)?;
         }
-        has_moved = true;
-        // The parent changed too.
-        least_depth = least_depth.min(levels.len());
         levels.push(parent);
     }
-    Ok(has_moved)
+    Ok(())
 }
 
 fn is_underfull(pager: &mut Pager, tree: TreeKind, level: &Level) -> Result<bool, BtreeError> {
@@ -134,7 +134,7 @@ fn append_page(
         return Err(BtreeError::corrupt(level.page, TreeFault::NoCells));
     };
     let divider = on_page(level.page, last_kept.row_divider(level.page, &geometry_of(pager)?))?;
-    let new_page = allocate_page(pager, used, PageChoice::Near(level.page))?;
+    let new_page = allocate_page(pager, used, PageChoice::Any)?;
     // After `deepen` the page is a new one, which holds none of its cells yet.
     PageCells { role, cells }.write(pager, level.page)?;
     PageCells { role, cells: vec![new] }.write(pager, new_page)?;
@@ -156,6 +156,7 @@ fn spread_siblings(
     parent: &mut Level,
     level: Level,
     is_root: bool,
+    insert_order: InsertOrder,
 ) -> Result<(), BtreeError> {
     let geometry = geometry_of(pager)?;
     let old_parent = match parent.overfull.take() {
@@ -165,19 +166,26 @@ fn spread_siblings(
     if parent.index > old_parent.cells.len() {
         return Err(BtreeError::corrupt(parent.page, TreeFault::UsedTwice));
     }
-    let dividers = dividers_around(parent.index, old_parent.cells.len());
+    let dividers = dividers_around(parent.index, old_parent.cells.len(), insert_order);
     let children = dividers.start..=dividers.end;
     let siblings = read_siblings(pager, used, tree, parent, &old_parent, children, level)?;
     let mut pages: Vec<PageNumber> = siblings.iter().map(|sibling| sibling.page).collect();
     let cells = on_page(parent.page, SiblingCells::join(siblings, &old_parent, dividers, &geometry))?;
-    let ranges = on_page(parent.page, cells.distribute())?;
+    let ranges = on_page(parent.page, cells.distribute(insert_order))?;
 
+    let mut near = pages[0];
     while pages.len() < ranges.len() {
-        pages.push(allocate_page(pager, used, PageChoice::Near(pages[pages.len() - 1]))?);
+        let choice = match insert_order {
+            InsertOrder::Any => PageChoice::Near(near),
+            InsertOrder::Ascending => PageChoice::Near(PageNumber::FIRST),
+        };
+        near = allocate_page(pager, used, choice)?;
+        pages.push(near);
     }
-    // In ascending order, so that a scan reads the file forwards, and the pages at the end become free.
-    pages.sort();
+    // The last of the old pages become free, whatever their numbers.
     let surplus = pages.split_off(ranges.len());
+    // In ascending order, so that a scan reads the file forwards.
+    pages.sort();
     let spread = on_page(parent.page, cells.spread(&ranges, &pages, old_parent))?;
     let Spread { contents, parent: new_parent } = spread;
 

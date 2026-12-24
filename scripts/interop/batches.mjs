@@ -86,7 +86,7 @@ const changeExtraTables = (random, model, layout) =>
   const cleared = random.pickFrom(model.extraTables);
   model.rows.get(cleared.name).clear();
 
-  return [...fills, { type: 'dropTable', table: dropped }, { type: 'clearTable', table: cleared }];
+  return [...fills, { type: 'dropTree', tree: dropped }, { type: 'clearTable', table: cleared }];
 };
 
 const changeKeyed = (random, model, layout) =>
@@ -129,6 +129,15 @@ export const buildBatch = (random, model, layout, round) =>
     ...changeExtraTables(random, model, layout),
     { type: 'vacuum', pageCount: 3 },
   ];
+};
+
+// The batches of the first roundCount rounds, with the model they leave.
+export const buildBatches = (random, layout, roundCount) =>
+{
+  const model = createModel();
+  const batches = Array.from({ length: roundCount }, (_, round) => buildBatch(random, model, layout, round));
+
+  return { model: model, batches: batches };
 };
 
 // The rows of a table as the command rows of the test program describes them.

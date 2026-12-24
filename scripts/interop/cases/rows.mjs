@@ -3,7 +3,15 @@ import { existsSync } from 'node:fs';
 
 import { buildBatch, createModel, formatModelRows } from '../batches.mjs';
 import { expectAnswer, expectText } from '../bench.mjs';
-import { applyLayout, autoVacuumModes, encodings, MOST_RESERVED, pageSizes } from '../layouts.mjs';
+import {
+  applyLayout,
+  autoVacuumModes,
+  buildLayouts,
+  encodings,
+  formatLayout,
+  MOST_RESERVED,
+  pageSizes,
+} from '../layouts.mjs';
 import { expectWholeFile } from '../logs.mjs';
 import { createRandom } from '../random.mjs';
 import { createSqliteStore, createTreesStore, loadSchema } from '../stores.mjs';
@@ -65,9 +73,7 @@ const startBatches = (bench, layout, seed) =>
 
   const applyNext = async (store) =>
   {
-    const batch = buildBatch(random, model, layout, round);
-    // sqlite3 counts the cookie up by one for each change of the schema, so a thousand more is always new.
-    await store.applyBatch(batch, 1000 * (round + 1));
+    await store.applyBatch(buildBatch(random, model, layout, round), round);
     round += 1;
   };
 
@@ -146,20 +152,10 @@ const checkBatchesBetweenKills = async (bench, layout, seed) =>
 };
 
 // Every layout, where half have reserved bytes.
-const layouts = pageSizes
-  .flatMap((pageSize) =>
-    encodings.flatMap((encoding) =>
-      autoVacuumModes.map((autoVacuum) => ({ pageSize: pageSize, encoding: encoding, autoVacuum: autoVacuum })),
-    ),
-  )
-  .map((layout, i) => ({ ...layout, reserved: i % 2 === 0 ? 0 : MOST_RESERVED }));
-
-const formatLayout = (layout) =>
-{
-  const { pageSize, reserved, encoding, autoVacuum } = layout;
-
-  return `${pageSize} bytes, ${reserved} reserved, ${encoding}, auto-vacuum ${autoVacuum}`;
-};
+const layouts = buildLayouts({ pageSizes: pageSizes, encodings: encodings }).map((layout, i) => ({
+  ...layout,
+  reserved: i % 2 === 0 ? 0 : MOST_RESERVED,
+}));
 
 const writerNames = ['sqlite3', 'trees', 'programs'];
 

@@ -1,9 +1,9 @@
 import { buildCall, createFunctionCases, createLimitCases, toCall } from '../../functions.mjs';
 import { elementTypes, labelA, nestJsonb, pickJsonbWord } from '../../json.mjs';
+import { buildJsonTopic, over } from '../../random-calls.mjs';
 import { encodeBlob, encodeText } from '../../values.mjs';
 import { pickFillingWord, pickPartWord } from './building.mjs';
 import { pickDamagedWord } from './damage.mjs';
-import { buildJsonTopic, over } from './random-calls.mjs';
 import { buildDeepForms, pickJsonWord, pickPathWord } from './reading.mjs';
 
 const placements = ['set', 'insert', 'replace', 'array_insert'];

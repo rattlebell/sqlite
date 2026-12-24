@@ -1,8 +1,7 @@
 import { expectAnswer, expectPagerPages, expectPagesInTransaction, loadFilePages } from '../bench.mjs';
-import { applyLayout, autoVacuumModes, MOST_RESERVED, pageSizes } from '../layouts.mjs';
+import { applyLayout, autoVacuumModes, buildLayouts, formatLayout, MOST_RESERVED, pageSizes } from '../layouts.mjs';
 import { createNotes, expectNotes, NEW_TEXT, OLD_TEXT, replaceText, startSqliteWithNotes } from '../notes.mjs';
 
-const reservedByteCounts = [0, MOST_RESERVED];
 const journalModes = ['delete', 'truncate', 'persist', 'memory', 'off'];
 
 const PAGE_SIZE = 1024;
@@ -118,20 +117,11 @@ const checkNewDatabase = async (bench, autoVacuum) =>
   await expectPagesInTransaction(pager, await loadFilePages(bench, PAGE_SIZE));
 };
 
-const layouts = pageSizes.flatMap((pageSize) =>
-  reservedByteCounts.flatMap((reserved) =>
-    autoVacuumModes.map((autoVacuum) => ({
-      pageSize: pageSize,
-      reserved: reserved,
-      encoding: 'UTF-8',
-      autoVacuum: autoVacuum,
-    })),
-  ),
-);
+const layouts = buildLayouts({ pageSizes: pageSizes, reservedByteCounts: [0, MOST_RESERVED] });
 
 export const pageCases = [
   ...layouts.map((layout) => ({
-    name: `pages: ${layout.pageSize} bytes, ${layout.reserved} of them reserved, auto-vacuum ${layout.autoVacuum}`,
+    name: `pages: ${formatLayout(layout)}`,
     run: (bench) => checkLayout(bench, layout),
   })),
   ...journalModes.map((journalMode) => ({
