@@ -84,7 +84,8 @@ export const buildStatementQuestion = (statement) =>
   return { command: formatHeredoc([statement]), parseAnswer: parseStatementAnswer };
 };
 
-// The same for a statement that is carried out, which can fail while it runs too.
+// The same for a statement that is carried out, which can fail while it runs too. The value of one that is taken has its
+// rows, for which each has to stand on one line.
 export const buildRunQuestion = (statement) =>
 {
   return {
@@ -93,20 +94,6 @@ export const buildRunQuestion = (statement) =>
     {
       const pattern = /^(?:Parse e|Runtime e|E)rror near line \d+ of <heredoc>: (?<error>[^]*)\n$/mu;
       const shown = pattern.exec(answer)?.groups.error;
-
-      return shown === undefined ? { isTaken: true } : parseShownError(shown);
-    },
-  };
-};
-
-// The rows of a query on one line, each of which stands on a line too, or why it has none.
-export const buildRowsQuestion = (query) =>
-{
-  return {
-    command: `${query};`,
-    parseAnswer: (answer) =>
-    {
-      const shown = /^(?:Parse e|Runtime e|E)rror near line \d+: (?<error>[^]*)\n$/mu.exec(answer)?.groups.error;
 
       return shown === undefined
         ? { isTaken: true, rows: answer.split('\n').filter((row) => row !== '') }

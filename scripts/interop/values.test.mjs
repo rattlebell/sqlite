@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { encodings } from './layouts.mjs';
-import { buildEdgeValues, countBytes, damagedHexes, takeBytesAs, toHex } from './values.mjs';
+import { buildEdgeValues, countBytes, damagedHexes, formatRow, recodeWord, takeBytesAs, toHex } from './values.mjs';
 
 describe('the bytes of a word', () =>
 {
@@ -16,6 +16,31 @@ describe('the bytes of a word', () =>
   {
     assert.equal(takeBytesAs('b', 't:c3a9'), 'b:c3a9');
     assert.equal(takeBytesAs('t', 'b:'), 't:');
+  });
+});
+
+describe('recodeWord', () =>
+{
+  it('gives the word of the same text in another encoding, and any other word as it is', () =>
+  {
+    assert.equal(recodeWord('t:c3a9', 'UTF-8', 'UTF-16be'), 't:00e9');
+    assert.equal(recodeWord('t:00e9', 'UTF-16be', 'UTF-8'), 't:c3a9');
+    assert.equal(recodeWord('b:c3a9', 'UTF-8', 'UTF-16be'), 'b:c3a9');
+    assert.equal(recodeWord('null', 'UTF-8', 'UTF-16le'), 'null');
+  });
+
+  it('keeps bytes that are no text where the encoding stays', () =>
+  {
+    assert.equal(recodeWord('t:80ff', 'UTF-8', 'UTF-8'), 't:80ff');
+  });
+});
+
+describe('formatRow', () =>
+{
+  it('decodes the texts, shows an integer without its type, and keeps that of a blob', () =>
+  {
+    assert.equal(formatRow('i:7,t:00e9,null,b:00e9,t:', 'UTF-16be'), '7|é|null|b:00e9|');
+    assert.equal(formatRow('i:-1,t:2c7c', 'UTF-8'), '-1|,|');
   });
 });
 

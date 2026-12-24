@@ -5,7 +5,7 @@ import {
   buildAggregateCall, buildCall, buildWindowCall, createLimitCases, findAnswerDifferences, findLimitedDifferences,
   isSameLength, pickWindowQuestion,
 } from './functions.mjs';
-import { createRandom } from './random.mjs';
+import { buildSeries } from './random.mjs';
 import { toWordSql } from './values.mjs';
 
 // A program that keeps what it is asked and answers each command by answerOf.
@@ -135,8 +135,7 @@ describe('buildWindowCall', () =>
 
 describe('pickWindowQuestion', () =>
 {
-  const random = createRandom(0);
-  const commands = Array.from({ length: 500 }, () =>
+  const commands = buildSeries(0, 500, (random) =>
   {
     return pickWindowQuestion(random, { name: 'rank', argumentCount: 0 }, () => []).command;
   });

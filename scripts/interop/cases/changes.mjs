@@ -1,22 +1,21 @@
 import assert from 'node:assert/strict';
 
 import { askForValue } from '../bench.mjs';
-import { createRandom } from '../random.mjs';
 import { buildObjectsQuery, buildSchemaChange, parseObject } from '../schema/changes.mjs';
+import { judgePreparation } from '../schema/refusals.mjs';
 import { askForSchemaCorpus, openSchemaSession, setSchema } from '../schema/sessions.mjs';
-import { askSqlite, compareAnswers, expectSameVerdicts, formatAnswer, parseRefusal, pickTexts } from '../syntax/judging.mjs';
-import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
+import { askPackage, askSqlite, expectSameVerdicts, formatAnswers, loadRows, pickTexts } from '../syntax/judging.mjs';
+import { buildMutatedStatement, createMutationSource, narrowMutationSource } from '../syntax/mutations.mjs';
 import {
-  buildRowsQuestion,
   buildRunQuestion,
-  decodeHex,
   decodeStatement,
   encodeStatement,
   joinLinesBehindSemicolon,
   normalizeLineEnds,
   statementToHex,
 } from '../syntax/questions.mjs';
-import { decodeText, toWordsSql } from '../values.mjs';
+import { createSeedCases } from '../topics.mjs';
+import { formatRow, toWordsSql } from '../values.mjs';
 
 const SEQUENCE_COUNT = 1000;
 const STATEMENTS_PER_SEQUENCE = 12;
@@ -29,44 +28,50 @@ const FEWEST_TAKEN = 0.3;
 const changePattern = /^(?:create|drop|alter)\b/iu;
 const stateColumns = ['rowid', 'type', 'name', 'tbl_name', '(rootpage > 0)', 'sql'];
 
-const askPackage = async (session, statement) =>
-{
-  const answer = await askForValue(session.schema, `change ${statementToHex(statement)}`);
-  const [state, ...words] = answer.split(' ');
-
-  if (state === 'refused')
+// What has the name of the first of the tables that a module keeps for itself, of a later one, and of one that a rename
+// makes, with and without an apostrophe in it.
+const moduleRefusals = [
   {
-    const [offset, message] = words;
-
-    return parseRefusal(statement, offset, message);
-  }
-
-  assert.equal(state, 'changed', `${decodeStatement(statement)} leaves a broken schema: ${decodeHex(words[0] ?? '')}`);
-
-  return { isTaken: true, tail: Number(words[0]) };
-};
+    creations: ['CREATE TABLE f_data(a)'],
+    statement: 'CREATE VIRTUAL TABLE f USING fts5(a)',
+  },
+  {
+    creations: ['CREATE TABLE t(a)', 'CREATE INDEX f_data ON t(a)'],
+    statement: 'CREATE VIRTUAL TABLE f USING fts5(a)',
+  },
+  {
+    creations: [`CREATE TABLE "it's_data"(a)`],
+    statement: `CREATE VIRTUAL TABLE "it's" USING fts5(a)`,
+  },
+  {
+    creations: ['CREATE TABLE t(a)', `CREATE INDEX "it's_config" ON t(a)`],
+    statement: `CREATE VIRTUAL TABLE "it's" USING fts5(a)`,
+  },
+  {
+    creations: ['CREATE VIEW f_docsize AS SELECT 1'],
+    statement: 'CREATE VIRTUAL TABLE f USING fts5(a, b)',
+  },
+  {
+    creations: ['CREATE TABLE t(a)', 'CREATE VIRTUAL TABLE f USING fts5(a)', `CREATE INDEX "g'_idx" ON t(a)`],
+    statement: `ALTER TABLE f RENAME TO "g'"`,
+  },
+];
 
 const loadDatabases = async (session) =>
 {
-  const { rows } = await askSqlite(session, buildRowsQuestion('SELECT name FROM pragma_database_list'));
+  const databases = await loadRows(session, 'SELECT name FROM pragma_database_list');
 
-  return rows.includes('temp') ? rows : [...rows, 'temp'];
+  return databases.includes('temp') ? databases : [...databases, 'temp'];
 };
 
 const loadObjects = async (session, databases) =>
 {
-  const answer = await askSqlite(session, buildRowsQuestion(buildObjectsQuery(databases)));
-  assert.ok(answer.isTaken, `the objects of the schema: ${answer.message}`);
-
-  return answer.rows.map(parseObject);
+  return (await loadRows(session, buildObjectsQuery(databases))).map(parseObject);
 };
 
 const formatState = (cookie, rows) =>
 {
-  const formatWord = (word) => (word.startsWith('t:') ? decodeText(word, 'UTF-8') : word.replace(/^i:/u, ''));
-  const lines = rows.map((row) => row.split(',').map(formatWord).join('|'));
-
-  return [`cookie ${cookie}`, ...lines].join('\n');
+  return [`cookie ${cookie}`, ...rows.map((row) => formatRow(row, 'UTF-8'))].join('\n');
 };
 
 // The rows of the schema table of a database and its cookie, from both programs. A schema of the package begins with the
@@ -74,13 +79,13 @@ const formatState = (cookie, rows) =>
 const loadStates = async (session, database) =>
 {
   const query = `SELECT ${toWordsSql(stateColumns)} FROM ${database}.sqlite_schema ORDER BY rowid`;
-  const cookie = await askSqlite(session, buildRowsQuestion(`PRAGMA ${database}.schema_version`));
-  const { rows } = await askSqlite(session, buildRowsQuestion(query));
+  const [cookie] = await loadRows(session, `PRAGMA ${database}.schema_version`);
+  const rows = await loadRows(session, query);
   const answer = await askForValue(session.schema, `state ${database}`);
   const [, packageCookie, packageRows] = answer.split(' ');
 
   return {
-    sqliteState: formatState(Number(cookie.rows[0]) + 1, rows),
+    sqliteState: formatState(Number(cookie) + 1, rows),
     packageState: formatState(packageCookie, packageRows.split(';').filter((row) => row !== '')),
   };
 };
@@ -105,20 +110,16 @@ const findStateDifferences = async (session, databases) =>
 // What stands behind the statement would run in sqlite3 alone, so it is cut off where the package says where that ends.
 const judgeChange = async (session, databases, statement) =>
 {
-  const packageAnswer = await askPackage(session, statement);
-  const text = packageAnswer.isTaken ? statement.slice(0, packageAnswer.tail) : statement;
+  const command = `change ${statementToHex(statement)}`;
+  const packageAnswer = await askPackage(session.schema, command, { statement: statement, state: 'changed' });
+  const text = packageAnswer.isTaken ? statement.slice(0, Number(packageAnswer.words[0])) : statement;
   const sqliteAnswer = await askSqlite(session, buildRunQuestion(text));
-  const { verdict, reasons } = compareAnswers(sqliteAnswer, packageAnswer, () => []);
+  const { verdict, reasons } = judgePreparation(session.plannerRefusals, sqliteAnswer, packageAnswer);
   const differences = verdict === 'fault' ? [] : await findStateDifferences(session, databases);
 
   return {
     verdict: differences.length > 0 ? 'fault' : verdict,
-    lines: [
-      ...reasons,
-      `sqlite3: ${formatAnswer(sqliteAnswer)}`,
-      `package: ${formatAnswer(packageAnswer)}`,
-      ...differences,
-    ],
+    lines: [...reasons, ...formatAnswers(sqliteAnswer, packageAnswer), ...differences],
   };
 };
 
@@ -136,12 +137,12 @@ const pickStatement = (random, objects, sources) =>
   return kind === 3 ? buildMutatedStatement(random, own) : random.pickFrom(random.pickFrom([own, all]).statements);
 };
 
-const createSource = (statements, tokens) =>
+// The changes among the statements, and what their mutations take from.
+const pickChanges = (source, statements) =>
 {
   const changes = statements.filter((statement) => changePattern.test(statement));
-  const { tokenLists } = createMutationSource(changes);
 
-  return { statements: changes, tokenLists: tokenLists, tokens: tokens };
+  return { statements: changes, ...narrowMutationSource(source, changes) };
 };
 
 // The judgements of the statements one after the other over one schema, up to the first fault.
@@ -176,16 +177,15 @@ const judgeSequence = async (session, random, creations, sources) =>
   return judgements;
 };
 
-const checkSequences = async (bench, seed) =>
+const checkSequences = async (bench, { random }) =>
 {
   const session = await openSchemaSession(bench);
-  const random = createRandom(seed);
   const corpus = await askForSchemaCorpus(session);
   const everyStatement = corpus.flatMap(({ creations, statements }) => [...creations, ...statements]);
-  const { tokens } = createMutationSource(everyStatement);
-  const all = createSource(everyStatement, tokens);
+  const source = createMutationSource(everyStatement);
+  const all = pickChanges(source, everyStatement);
   const groups = corpus
-    .map(({ creations, statements }) => ({ creations: creations, own: createSource(statements, tokens) }))
+    .map(({ creations, statements }) => ({ creations: creations, own: pickChanges(source, statements) }))
     .filter(({ own }) => own.statements.length > 0);
   const judgements = [];
 
@@ -200,7 +200,30 @@ const checkSequences = async (bench, seed) =>
   assert.ok(takenCount >= FEWEST_TAKEN * judgements.length, `only ${takenCount} of ${judgements.length} are carried out`);
 };
 
-export const changeCases = [0, 1].map((seed) => ({
-  name: `changes: ${SEQUENCE_COUNT} schemas under ${STATEMENTS_PER_SEQUENCE} changes each, seed ${seed}`,
-  run: (bench) => checkSequences(bench, seed),
-}));
+// The module refuses each statement, since something else has the name of one of its own tables. Those it made or renamed
+// by then have to be as before again.
+const checkModuleRefusals = async (bench) =>
+{
+  const session = await openSchemaSession(bench);
+  const judgements = [];
+
+  for (const { creations, statement } of moduleRefusals)
+  {
+    session.restartSteps(...creations);
+    await setSchema(session, creations.map(encodeStatement));
+    const { verdict, lines } = await judgeChange(session, await loadDatabases(session), encodeStatement(statement));
+    judgements.push({ verdict: verdict, text: [...creations, statement, ...lines].join('\n') });
+  }
+
+  expectSameVerdicts(judgements, 0);
+  assert.equal(pickTexts(judgements, 'refused').length, moduleRefusals.length, 'the statements that the module refuses');
+};
+
+export const changeCases = [
+  { name: 'changes: what is in the way of the tables of a module', run: checkModuleRefusals },
+  ...createSeedCases(
+    `changes: ${SEQUENCE_COUNT} schemas under ${STATEMENTS_PER_SEQUENCE} changes each`,
+    [0, 1],
+    checkSequences,
+  ),
+];
