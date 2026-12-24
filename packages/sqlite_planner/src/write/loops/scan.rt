@@ -3,67 +3,90 @@
 //! The loop over the rows of one table.
 
 use rattlebell__sqlite_schema::BoundTable;
-use rattlebell__sqlite_vm::{Direction, Instruction, Label, Root, SeekBound, TableSource, TreeCursor};
+use rattlebell__sqlite_vm::{Direction, Instruction, Label, Register, Root, TableSource, TreeCursor};
 
 use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::loops::{AccessPath, LevelPlan};
 use crate::plan::select::SelectPlan;
 use crate::write::expression::Jump;
 use crate::write::key::{tree_of_index, TableRoots};
+use crate::write::loops::lists::OpenList;
 use crate::write::record::recorded_columns;
 use crate::write::routine::RoutineWriter;
-use crate::write::scope::TableRow;
 
 /// A loop whose instructions are written up to the work on its row.
 pub(crate) struct OpenLevel {
     /// In front of the step to the next row.
     pub(crate) next_row: Label,
-    /// The cursor to step on with and the first instruction for a row, or `None` where there is one row at most.
-    step: Option<(TreeCursor, Label)>,
+    /// Behind the last row for the values that the lists of IN have right now.
+    pub(crate) next_value: Label,
     /// Behind the loop.
-    done: Label,
+    pub(crate) done: Label,
+    pub(crate) direction: Direction,
+    /// What goes on to the next row, or `None` where there is one at most.
+    pub(crate) step: Option<LoopStep>,
+    /// The lists of IN that the loop goes over, from the outside in.
+    pub(crate) lists: Vec<OpenList>,
+}
+
+/// The step from one row to the next.
+pub(crate) struct LoopStep {
+    pub(crate) cursor: TreeCursor,
+    /// The first instruction for a row.
+    pub(crate) each_row: Label,
+    pub(crate) second_pass: Option<SecondPass>,
+}
+
+/// The way through the entries that the first pass has left out, since NULLs come at the other end.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SecondPass {
+    /// 1 in the first pass and 0 in the second one.
+    pub(crate) passes_left: Register,
+    /// Behind the last entry of a pass.
+    pub(crate) next_pass: Label,
+    /// Where the second one begins.
+    pub(crate) start: Label,
 }
 
 impl RoutineWriter<'_> {
-    /// Goes to the first row and checks what has to hold for it. `sqlite3WhereCodeOneLoopStart` in `wherecode.c`, with
-    /// the lines of `sqlite3WhereExplainOneScan`.
+    /// Goes to the first row and checks what has to hold for it. `sqlite3WhereCodeOneLoopStart` in `wherecode.c`.
     pub(crate) fn begin_level(&mut self, level: &LevelPlan<SelectPlan>) -> Result<OpenLevel, PlanError> {
-        let (next_row, done) = (self.code.label(), self.code.label());
-        let name = level.shown_name();
-        // The line of EXPLAIN QUERY PLAN holds it, also for the loops of a foreign key, which no text writes.
-        self.statement.definitions.count_bytes(name.as_bytes().len())?;
-        let step = match &level.path {
-            AccessPath::Scan { table } => {
-                self.statement.lines.note(&[b"SCAN ", name.as_bytes()])?;
-                let cursor = self.cursor_on(table)?;
-                let each_row = self.code.label();
-                self.code.push(Instruction::Rewind { cursor, direction: Direction::Forwards, if_empty: done });
-                self.code.place(each_row);
-                self.scope.put_source(level.source, TableRow::at(table, cursor)?);
-                Some((cursor, each_row))
-            }
-            AccessPath::Rowid { table, rowid } => {
-                let suffix = b" USING INTEGER PRIMARY KEY (rowid=?)";
-                self.statement.lines.note(&[b"SEARCH ", name.as_bytes(), suffix])?;
-                let row_cursor = self.cursor_on(table)?;
-                let TreeCursor::Table(cursor) = row_cursor else { return Err(PlanErrorKind::Inconsistent.into()) };
-                let rowid = self.value_of(rowid)?;
-                self.code.push(Instruction::SeekRow { cursor, bound: SeekBound::Equal, rowid, if_none: done });
-                self.scope.put_source(level.source, TableRow::at(table, row_cursor)?);
-                None
-            }
+        self.note_level(level)?;
+        let done = self.code.label();
+        let mut open = OpenLevel {
+            next_row: self.code.label(),
+            next_value: self.code.label(),
+            done,
+            direction: if level.is_backward { Direction::Backwards } else { Direction::Forwards },
+            step: None,
+            lists: Vec::new(),
         };
-        for check in &level.checks {
-            self.jump(check, Jump::unless_true(next_row))?;
+        match &level.path {
+            AccessPath::Rowids(rowid) => self.seek_rowid(level, rowid, &mut open)?,
+            AccessPath::RowidRange { lower, upper } => {
+                self.begin_rowid_range(level, [lower.as_ref(), upper.as_ref()], &mut open)?;
+            }
+            AccessPath::Index(path) => self.begin_entries(level, path, &mut open)?,
         }
-        Ok(OpenLevel { next_row, step, done })
+        for check in &level.checks {
+            self.jump(check, Jump::unless_true(open.next_row))?;
+        }
+        Ok(open)
     }
 
     /// Goes on with the next row, if there is one. `sqlite3WhereEnd` in `where.c`.
     pub(crate) fn end_level(&mut self, level: OpenLevel) {
         self.code.place(level.next_row);
-        if let Some((cursor, each_row)) = level.step {
-            self.code.push(Instruction::Step { cursor, direction: Direction::Forwards, to: each_row });
+        if let Some(LoopStep { cursor, each_row, second_pass }) = level.step {
+            self.code.push(Instruction::Step { cursor, direction: level.direction, to: each_row });
+            if let Some(SecondPass { passes_left, next_pass, start }) = second_pass {
+                self.code.place(next_pass);
+                self.code.push(Instruction::DecrementJumpIfZero { register: passes_left, to: start });
+            }
+        }
+        self.code.place(level.next_value);
+        for list in level.lists.into_iter().rev() {
+            self.end_list(list);
         }
         self.code.place(level.done);
     }

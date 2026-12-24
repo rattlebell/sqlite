@@ -1,0 +1,137 @@
+#![dialect(Rust)]
+
+//! The expressions that the entries of an index hold, read there in place of computing them again.
+//! `sqlite3IndexedExprLookup` in `expr.c` with `whereAddIndexedExpr` in `where.c`.
+
+use std::collections::BTreeSet;
+
+use rattlebell__sqlite_schema::{
+    BoundExpression, BoundExpressionKind, BoundIndex, BoundSelect, BoundTable, Numbering, RowField, RowReference,
+    SourceId,
+};
+use rattlebell__sqlite_vm::{BinaryOperator, UnaryOperator};
+
+use crate::error::PlanError;
+use crate::expression::computed_row::{replace_computed, ComputedRow, ExpressionPlace, PlacedExpression};
+use crate::expression::constant::Constant;
+use crate::expression::definition::columns_of;
+use crate::plan::loops::{place_in_entry, AccessPath, EntryCoverage, IndexPath, LoopPlan};
+
+/// The row that the entries of an index are for whoever reads the expressions in them, or `None` without any.
+pub(crate) fn computed_entry(
+    bound: &BoundIndex,
+    numbering: &mut Numbering,
+) -> Result<Option<ComputedRow>, PlanError> {
+    let is_read = |definition: &&BoundExpression| Constant::of(*definition).is_none();
+    let columns: Vec<_> =
+        bound.expressions.iter().map(|definition| definition.as_ref().filter(is_read).cloned()).collect();
+    if columns.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    Ok(Some(ComputedRow { source: numbering.next_source()?, columns }))
+}
+
+/// The expression with a column of `entry` for each part that the entry of a row of `source` holds.
+pub(crate) fn read_entry(
+    expression: &BoundExpression,
+    place: ExpressionPlace,
+    (source, entry): (SourceId, &ComputedRow),
+) -> Result<BoundExpression, PlanError> {
+    replace_computed(expression, place, &[entry], |placed| {
+        !is_only_tested(placed)
+            && !(placed.place.needs_subtype && can_give_subtype(placed.expression))
+            && columns_of(placed.expression).all(|column| column.row == RowReference::Source(source))
+    })
+}
+
+impl LoopPlan<BoundSelect> {
+    /// The expression as it is computed for each row of the loops.
+    pub(crate) fn read_entries(&self, expression: &BoundExpression) -> Result<BoundExpression, PlanError> {
+        let mut read = expression.clone();
+        for level in &self.levels {
+            if let Some(entry) = level.path.index_path().and_then(|path| path.entry.as_ref()) {
+                read = read_entry(&read, ExpressionPlace::VALUE, (level.source, entry))?;
+            }
+        }
+        Ok(read)
+    }
+
+    /// Finds out whether the entries stand in for the rows where that was open, once all is known that is computed for
+    /// each row: `computed`, beside what the loops check themselves. `sqlite3WhereEnd` in `where.c`.
+    pub(crate) fn settle_coverage<'e>(&mut self, computed: impl Iterator<Item = &'e BoundExpression> + Clone) {
+        for level in &mut self.levels {
+            let AccessPath::Index(path) = &mut level.path else { continue };
+            if path.coverage != EntryCoverage::Open {
+                continue;
+            }
+            let checked = level.checks.iter().chain(&path.entry_checks).flat_map(columns_of);
+            let read = computed.clone().flat_map(columns_of).chain(checked);
+            let of_source = read.filter(|column| column.row == RowReference::Source(level.source));
+            let fields = of_source.map(|column| column.field).collect();
+            let lacks_column = lacks_field(&level.table, path, fields);
+            path.coverage = if lacks_column { EntryCoverage::Rows } else { EntryCoverage::Entries };
+            path.reads_row = lacks_column;
+        }
+    }
+}
+
+/// Whether the entries of an index lack one of the fields, or what a virtual column among them is computed from.
+fn lacks_field(table: &BoundTable, path: &IndexPath<BoundSelect>, fields: Vec<RowField>) -> bool {
+    let Some(bound) = table.indexes.get(path.index) else { return true };
+    let mut open = fields;
+    let mut computed = BTreeSet::new();
+    while let Some(field) = open.pop() {
+        if place_in_entry(table, &bound.index, field).is_some() {
+            continue;
+        }
+        let RowField::Column(column) = field else { return true };
+        if path.fixed_columns.iter().any(|fixed| fixed.column == column) || !computed.insert(column) {
+            continue;
+        }
+        let is_stored = table.table.columns.get(column.position()).is_none_or(|column| column.is_stored());
+        let value = table.columns.get(column.position()).and_then(|bound| bound.value.as_ref());
+        match value.filter(|_| !is_stored) {
+            Some(value) => open.extend(columns_of(value).map(|column| column.field)),
+            None => return true,
+        }
+    }
+    false
+}
+
+/// Whether an expression is a condition of which SQLite computes the operands alone. `sqlite3ExprIfFalse` in `expr.c`.
+fn is_only_tested(placed: PlacedExpression<'_>) -> bool {
+    placed.place.is_condition
+        && match &placed.expression.kind {
+            BoundExpressionKind::Binary { operator, .. } => {
+                matches!(operator, BinaryOperator::And | BinaryOperator::Or)
+            }
+            BoundExpressionKind::Unary { operator, .. } => *operator != UnaryOperator::BitNot,
+            BoundExpressionKind::Comparison(_)
+            | BoundExpressionKind::NullTest { .. }
+            | BoundExpressionKind::Between(_)
+            | BoundExpressionKind::In(_) => true,
+            _ => false,
+        }
+}
+
+/// Whether the value of an expression can have a subtype, which an index does not keep. `sqlite3ExprCanReturnSubtype`
+/// in `expr.c`.
+fn can_give_subtype(expression: &BoundExpression) -> bool {
+    let mut open = vec![expression];
+    while let Some(part) = open.pop() {
+        match &part.kind {
+            BoundExpressionKind::Call(call) => {
+                if call.function.properties().gives_subtype {
+                    return true;
+                }
+                open.extend(&call.arguments);
+            }
+            BoundExpressionKind::Case(_)
+            | BoundExpressionKind::Plus(_)
+            | BoundExpressionKind::Collate(_)
+            | BoundExpressionKind::Cast { .. } => open.extend(part.operands()),
+            _ => {}
+        }
+    }
+    false
+}
