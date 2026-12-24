@@ -9,10 +9,22 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - give the message of SQLite for every failure (#24)
   - `CallError::text` is an `Option<String>`: `None` for an error that `?` turns into a `CallError`, where it was what
     the error prints. The new `CallError::message` gives what to show: the text, or without one, that of SQLite.
+- find misplaced index entries, pin cursors, and fail by a constraint of no kind (#0)
+  - `IndexSource::Stored` takes an `IndexColumn` for each column of its key in place of a `KeyColumn`: that as `order`,
+    and with `is_computed` whether the column is an expression or a virtual column.
+  - `ConstraintKind` has the new variant `Unspecified`.
 
 ### Features
 
 - add Bloom filters (#20)
+- find misplaced index entries, pin cursors, and fail by a constraint of no kind (#0)
+  - `Instruction::DeleteKey` finds the entry of a row also where a computed column of the index has another value in it
+    than the row gives now, as SQLite does. Its key has a value for each column of such an index, which `build` checks.
+  - `Instruction::PinCursor` keeps the tree of a cursor from a change through any other one until
+    `Instruction::UnpinCursor`. Such a change fails with the new `VmError::TreePinned`, `SQLITE_CONSTRAINT_PINNED`.
+  - `ConstraintKind::Unspecified` is the bare `SQLITE_CONSTRAINT`, with the message `constraint failed`.
+  - `RoutineBuilder::filling_cursor` gives a cursor for entries that come in the order of their index, whose pages it
+    leaves full.
 
 ### Fixes
 
