@@ -21,6 +21,9 @@ import { jsonTableCases } from './cases/json/tables.mjs';
 import { lockCases } from './cases/locks.mjs';
 import { logCases } from './cases/logs.mjs';
 import { pageCases } from './cases/pages.mjs';
+import { plannerExpressionCases } from './cases/planner/expressions.mjs';
+import { plannerQueryCases } from './cases/planner/queries.mjs';
+import { plannerStatementCases } from './cases/planner/statements.mjs';
 import { programCases } from './cases/programs.mjs';
 import { rowCases } from './cases/rows.mjs';
 import { schemaCases } from './cases/schema.mjs';
@@ -60,6 +63,9 @@ const cases = [
   ...schemaCases,
   ...statementCases,
   ...changeCases,
+  ...plannerExpressionCases,
+  ...plannerQueryCases,
+  ...plannerStatementCases,
 ];
 
 // A case is { name, run }, where run takes a bench and throws where an answer is not what it has to be.
