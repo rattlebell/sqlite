@@ -1,11 +1,12 @@
 #![dialect(Rust)]
 
-use rattlebell__sqlite_schema::RowField;
+use rattlebell__sqlite_schema::{ColumnIndex, RowField};
 use rattlebell__sqlite_vm::Instruction;
 
 use crate::error::{PlanError, PlanErrorKind};
-use crate::plan::change::{KeptColumn, UpdatePlan};
+use crate::plan::change::{KeptColumn, NewValue, UpdatePlan};
 use crate::write::change::checks::NewRow;
+use crate::write::change::effects::{ChangeImages, ChangeSide};
 use crate::write::change::pass::FoundRow;
 use crate::write::change::row::RowUse;
 use crate::write::change::target::RowKeyValues;
@@ -24,22 +25,65 @@ impl RoutineWriter<'_> {
         let target = row.target;
         let registers = self.row_registers(&update.target)?;
         self.write_new_rowid(update, row, &registers)?;
+        let effects = &update.effects;
+        let images = self.change_images(effects, target.table.columns.len())?;
+        if let Some(images) = &images {
+            self.read_old_image(images, effects, target, row.key)?;
+        }
         let stored = target.stored_row()?;
         self.write_new_values(&update.columns, &registers, |writer, KeptColumn, column, into| {
             writer.write_field(&stored, RowField::Column(column), into)
         })?;
 
         let new = NewRow { target, registers: &registers, old: Some(row.key), skipped: row.next_row };
+        if let Some(images) = images.as_ref().filter(|_| !effects.before.is_empty()) {
+            self.run_before_update(update, row, &new, images)?;
+        }
         let records = self.check_row(&new, &update.checks)?;
         if update.checks.replace_rows() || update.changes_key {
             // The checks looked at other rows, and the row itself may have gone with one that was in the way.
             self.seek_row(target.rows, row.key, row.next_row)?;
         }
+        if let Some(images) = &images {
+            self.check_keys(effects, images, ChangeSide::Old)?;
+        }
         self.remove_entries(target, |index| update.checks.makes_entry_of(index))?;
-        if update.changes_key {
+        if update.changes_key || update.rewrites_for_keys {
             self.code.push(Instruction::Delete { cursor: target.rows, is_counted: false });
         }
-        self.put_row(target, &registers, &records, RowUse::Update)
+        if let Some(images) = &images {
+            self.copy_new_image(images, &target.table, &registers)?;
+            self.check_keys(effects, images, ChangeSide::New)?;
+        }
+        self.put_row(target, &registers, &records, RowUse::Update)?;
+        if let Some(images) = &images {
+            self.run_actions(effects, images)?;
+            self.run_programs(effects.after.iter().copied(), images, row.next_row)?;
+        }
+        Ok(())
+    }
+
+    /// Runs the BEFORE triggers over the new values. They can change the row themselves, or take it out, so what the
+    /// statement leaves as it is gets read once more behind them.
+    fn run_before_update(
+        &mut self,
+        update: &UpdatePlan,
+        row: &FoundRow<'_>,
+        new: &NewRow<'_>,
+        images: &ChangeImages,
+    ) -> Result<(), PlanError> {
+        self.show_before_change(new)?;
+        self.copy_new_image(images, &update.target, new.registers)?;
+        self.run_programs(update.effects.before.iter().copied(), images, row.next_row)?;
+        self.seek_row(row.target.rows, row.key, row.next_row)?;
+        let stored = row.target.stored_row()?;
+        for (place, value) in update.columns.iter().enumerate() {
+            if matches!(value, NewValue::Own(KeptColumn)) {
+                let column = ColumnIndex::new(place);
+                self.write_field(&stored, RowField::Column(column), new.registers.column(column)?)?;
+            }
+        }
+        Ok(())
     }
 
     fn write_new_rowid(
