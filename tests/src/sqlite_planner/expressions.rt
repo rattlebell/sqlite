@@ -1,3 +1,576 @@
-//! The value of each kind of expression.
+//! The value of each kind of expression. The answers are those of sqlite3.
 
-pub fn run() {}
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{to_utf8, AutoVacuum, NewDatabase, TextEncoding, TreeKind, Value};
+use rattlebell__sqlite_functions::{
+    ArgumentCount, FunctionDefinition, FunctionProperties, FunctionRegistry, FunctionSettings, Origin, Stability,
+};
+use rattlebell__sqlite_planner::{plan, CompiledStatement, PlanEnvironment, PlanErrorKind};
+use rattlebell__sqlite_schema::{prepare, Environment, SchemaHeader};
+use rattlebell__sqlite_vfs::MemoryVfs;
+use rattlebell__sqlite_vm::{
+    DatabaseId, IndexSource, Instruction, Machine, MachineSettings, Program, ProgramBuilder, Root, TableSource,
+};
+
+use crate::databases::{new_database, open_btree};
+use crate::pages::{geometry, to_hex, ENCODINGS};
+use crate::sqlite_schema::support::{header, schema_of, writable, TestConnection};
+use crate::sqlite_vm::support::{
+    blob, define_main, integer, push_emit, push_insert_key, push_insert_row, remaining_rows, run_program, text,
+    DATABASE, MAIN, NULL, WRITING,
+};
+
+pub fn run() {
+    if !plans_queries() {
+        return;
+    }
+    gives_known_values();
+    computes_only_what_counts();
+    reads_bytes_in_the_encoding();
+    fails_by_the_first_fault();
+    calls_as_often_as_sqlite();
+    jumps_by_conditions();
+    reads_parameters();
+    reads_stored_columns();
+    gives_defaults_to_short_records();
+    computes_generated_columns();
+    refuses_generated_columns_without_a_value();
+    stays_on_the_stack();
+}
+
+/// The parts of the package that plan and write a query stand in other files. Without them no expression runs.
+fn plans_queries() -> bool {
+    let unsupported = PlanErrorKind::Unsupported("SELECT").to_string();
+    Bench::new(TextEncoding::Utf8).compile("SELECT 1").err() != Some(unsupported)
+}
+
+/// A connection with two functions that give their argument and count their calls: `tick`, which gives the same value
+/// for the same argument, and `spin`, which could give another one each time.
+struct Bench {
+    connection: TestConnection,
+    functions: FunctionRegistry,
+    machine: Machine,
+    encoding: TextEncoding,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Bench {
+    fn new(encoding: TextEncoding) -> Bench {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut functions = FunctionRegistry::new(FunctionSettings::default());
+        rattlebell__sqlite_json::register(&mut functions);
+        for (name, stability) in [("tick", Stability::Constant), ("spin", Stability::Volatile)] {
+            let count = Arc::clone(&calls);
+            let function = FunctionDefinition::scalar(name, ArgumentCount::Exactly(1), move |call| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(call.arguments[0].clone())
+            });
+            let properties = FunctionProperties { stability, ..FunctionProperties::BUILT_IN };
+            functions.register(Origin::BuiltIn, function.unwrap().with_properties(properties));
+        }
+        let new_database = NewDatabase { encoding, ..new_database(geometry(4096, 0), AutoVacuum::Off) };
+        let vfs = Arc::new(MemoryVfs::new(1, 0));
+        let trees = open_btree(vfs.clone(), DATABASE, new_database);
+        let machine = Machine::new(vfs, trees, MachineSettings::default());
+        let mut bench = Bench { connection: TestConnection::with_schema(&[]), functions, machine, encoding, calls };
+        bench.take_schema(&[]);
+        bench
+    }
+
+    /// With the table that `creation` makes, whose tree has these records, under the rowids from 1 on where it has
+    /// rowids. So a record can end early, and a schema can hold what CREATE TABLE refuses.
+    fn with_table(encoding: TextEncoding, creation: &str, kind: TreeKind, records: &[Vec<Value>]) -> Bench {
+        let mut bench = Bench::new(encoding);
+        let program = define_main(ProgramBuilder::new(encoding), &[WRITING], |routine| {
+            let page = routine.register();
+            routine.push(Instruction::CreateTree { database: MAIN, kind, into: page });
+            push_emit(routine, page);
+            let root = Root::In(page);
+            match kind {
+                TreeKind::Table => {
+                    let cursor = routine.table_cursor(TableSource::Stored { database: MAIN, root }, 1);
+                    for (record, rowid) in records.iter().zip(1..) {
+                        push_insert_row(routine, cursor, rowid, record);
+                    }
+                }
+                TreeKind::Index => {
+                    let source = IndexSource::Stored { database: MAIN, root, key: Vec::new() };
+                    let cursor = routine.index_cursor(source, records[0].len());
+                    records.iter().for_each(|record| push_insert_key(routine, cursor, record));
+                }
+            }
+        });
+        let made = run_program(&mut bench.machine, program).unwrap();
+        bench.take_schema(&[format!("table|t|t|{}|{}", shown(&made[0], encoding), creation)]);
+        bench
+    }
+
+    fn take_schema(&mut self, lines: &[String]) {
+        // Nothing here writes the schema table, so the cookie of the file stays 0.
+        let header = SchemaHeader { cookie: 0, encoding: self.encoding, ..header() };
+        let schema = schema_of(writable(DatabaseId::MAIN, "main"), lines, header, &self.connection.environment());
+        self.connection.catalog.replace(Arc::new(schema));
+    }
+
+    fn compile(&self, statement: &str) -> Result<Arc<Program>, String> {
+        let environment = Environment { functions: &self.functions, ..self.connection.environment() };
+        let catalog = &self.connection.catalog;
+        let prepared = prepare(statement.as_bytes(), catalog, &environment).map_err(|error| error.to_string())?;
+        let planned = plan(&prepared.statement.unwrap(), &PlanEnvironment { catalog });
+        let compiled = planned.and_then(|planned| planned.compile()).map_err(|error| error.to_string())?;
+        match compiled {
+            CompiledStatement::Program(program) => Ok(Arc::new(program)),
+            CompiledStatement::Task(_) => panic!("no program: {}", statement),
+        }
+    }
+
+    /// The rows of a statement, parted by blanks, or its message.
+    fn answer(&mut self, statement: &str, parameters: &[Value]) -> Result<String, String> {
+        let program = self.compile(statement)?;
+        let running = self.machine.prepare(program);
+        for (place, parameter) in parameters.iter().enumerate() {
+            self.machine.bind(running, place, parameter.clone()).unwrap();
+        }
+        let rows = remaining_rows(&mut self.machine, running)
+            .map_err(|_| self.machine.message(running).unwrap_or_default().to_string());
+        let _ = self.machine.finalize(running);
+        Ok(rows?.iter().map(|row| shown(row, self.encoding)).collect::<Vec<_>>().join(" "))
+    }
+
+    fn check(&mut self, statement: &str, expected: &str) {
+        assert_eq!(self.answer(statement, &[]), Ok(expected.to_string()), "{}", statement);
+    }
+
+    fn check_failure(&mut self, statement: &str, message: &str) {
+        assert_eq!(self.answer(statement, &[]), Err(message.to_string()), "{}", statement);
+    }
+
+    fn check_calls(&mut self, statement: &str, expected: usize) {
+        self.calls.store(0, Ordering::SeqCst);
+        self.answer(statement, &[]).unwrap();
+        assert_eq!(self.calls.load(Ordering::SeqCst), expected, "{}", statement);
+    }
+}
+
+/// The values of a row as SQL writes them, but for a real, which Rust writes.
+fn shown(row: &[Value], encoding: TextEncoding) -> String {
+    let shown_value = |value: &Value| match value {
+        Value::Null => "NULL".to_string(),
+        Value::Integer(number) => number.to_string(),
+        Value::Real(number) => format!("{:?}", number),
+        Value::Text(bytes) => format!("'{}'", String::from_utf8_lossy(&to_utf8(bytes, encoding))),
+        Value::Blob(bytes) => format!("x'{}'", to_hex(bytes)),
+    };
+    row.iter().map(shown_value).collect::<Vec<_>>().join(",")
+}
+
+/// Holds expressions to values that are the same in every encoding.
+fn check_values<const COUNT: usize>(values: [(&str, &str); COUNT]) {
+    for encoding in ENCODINGS {
+        let mut bench = Bench::new(encoding);
+        for (expression, expected) in values {
+            bench.check(&format!("SELECT {}", expression), expected);
+        }
+    }
+}
+
+fn gives_known_values() {
+    check_values([
+        // Operators.
+        ("1 + 1.0", "2.0"),
+        ("'12abc' + 1", "13"),
+        ("9223372036854775807 + 1", "9.223372036854776e18"),
+        ("-9223372036854775808", "-9223372036854775808"),
+        ("-(-9223372036854775808)", "9.223372036854776e18"),
+        // Only of a literal, which the shell shows as 0.0.
+        ("-0.0", "-0.0"),
+        ("-(0.0 + 0)", "0.0"),
+        ("-'5x'", "-5"),
+        ("+'5'", "'5'"),
+        ("7 / 2", "3"),
+        ("7 / 0", "NULL"),
+        ("7 % 0.5", "NULL"),
+        ("-7 >> 1", "-4"),
+        ("1 << 64", "0"),
+        ("~5", "-6"),
+        ("~NULL", "NULL"),
+        ("'a' || 1 || 2.0", "'a12.0'"),
+        ("NULL || 'a'", "NULL"),
+        ("0x7fffffffffffffff", "9223372036854775807"),
+        ("1e400", "inf"),
+        ("x'00ff'", "x'00ff'"),
+        ("'ä€'", "'ä€'"),
+        // Truth.
+        ("NULL AND 0", "0"),
+        ("0 AND NULL", "0"),
+        ("NULL AND 1", "NULL"),
+        ("NULL OR 1", "1"),
+        ("0 OR NULL", "NULL"),
+        ("2 AND 3", "1"),
+        ("0 OR 0.5", "1"),
+        ("'1x' AND 1", "1"),
+        ("NOT NULL", "NULL"),
+        ("NOT 'a'", "1"),
+        ("NOT 0.1", "0"),
+        ("NULL IS TRUE", "0"),
+        ("NULL IS NOT TRUE", "1"),
+        ("2 IS TRUE", "1"),
+        ("0 IS FALSE", "1"),
+        ("NULL IS NOT FALSE", "1"),
+        ("(1 + NULL) IS NULL", "1"),
+        ("(1 + 1) IS NOT NULL", "1"),
+        // Comparisons.
+        ("1 = 1.0", "1"),
+        ("1 = '1'", "0"),
+        ("'a' < x'61'", "1"),
+        ("2 < '1'", "1"),
+        ("NULL = NULL", "NULL"),
+        ("NULL IS 1", "0"),
+        ("1 IS NOT 1", "0"),
+        ("9007199254740993 = 9007199254740992.0", "0"),
+        ("9223372036854775807 < 9223372036854775808.0", "1"),
+        ("'a' = 'A' COLLATE nocase", "1"),
+        ("'a' = 'A'", "0"),
+        ("'a ' COLLATE rtrim = 'a'", "1"),
+        ("CAST('1' AS TEXT) = 1", "1"),
+        ("CAST(1 AS INTEGER) = '1.0'", "1"),
+        ("CAST(1 AS REAL) = '1'", "1"),
+        // Rows.
+        ("(1, 2) = (1, 2)", "1"),
+        ("(1, NULL) = (1, 2)", "NULL"),
+        ("(NULL, 1) = (NULL, 2)", "0"),
+        ("(1, 2) <> (1, 3)", "1"),
+        ("(1, NULL) <> (1, 2)", "NULL"),
+        ("(1, NULL) IS (1, NULL)", "1"),
+        ("(1, NULL) IS NOT (1, 2)", "1"),
+        ("(1, 2) < (1, 3)", "1"),
+        ("(1, 2) < (1, 2)", "0"),
+        ("(1, 2) <= (1, 2)", "1"),
+        ("(1, NULL) < (2, 0)", "1"),
+        ("(NULL, 1) < (1, 2)", "NULL"),
+        ("(1, 3, 'a') > (1, 2, NULL)", "1"),
+        ("(1, 2) >= (1, 2)", "1"),
+        ("(1, 'a') = (1, 'A' COLLATE nocase)", "1"),
+        ("(2, 1) BETWEEN (1, 9) AND (2, 1)", "1"),
+        ("(2, 1) NOT BETWEEN (1, 9) AND (2, 0)", "1"),
+        ("(1, 2) BETWEEN (1, NULL) AND (0, 0)", "0"),
+        // BETWEEN.
+        ("2 BETWEEN 1 AND 3", "1"),
+        ("2 NOT BETWEEN 1 AND 3", "0"),
+        ("NULL BETWEEN 1 AND 3", "NULL"),
+        ("2 BETWEEN NULL AND 1", "0"),
+        ("2 BETWEEN NULL AND 3", "NULL"),
+        ("2 NOT BETWEEN 3 AND NULL", "1"),
+        ("'b' BETWEEN 'A' COLLATE nocase AND 'C' COLLATE nocase", "1"),
+        // IN.
+        ("1 IN (1)", "1"),
+        ("1 IN (2, 1)", "1"),
+        ("1 IN (2, NULL)", "NULL"),
+        ("1 NOT IN (2, NULL)", "NULL"),
+        ("NULL IN (1, 2)", "NULL"),
+        ("1 IN (3, 2, 1)", "1"),
+        ("4 IN (3, 2, 1)", "0"),
+        ("4 IN (3, 2, NULL)", "NULL"),
+        ("4 NOT IN (3, 2, NULL)", "NULL"),
+        ("NULL IN (3, 2, 1)", "NULL"),
+        ("NULL IN ()", "0"),
+        ("1 NOT IN ()", "1"),
+        ("1 IN ('1', '2', '3')", "0"),
+        ("CAST(1 AS INTEGER) IN ('1', '2', '3')", "1"),
+        ("CAST(1 AS REAL) IN ('1', '2', '3')", "1"),
+        ("CAST(1 AS TEXT) IN (1, 2, 3)", "1"),
+        ("'A' COLLATE nocase IN ('a', 'b', 'c')", "1"),
+        ("'A' COLLATE nocase IN ('a', 'b')", "1"),
+        ("x'31' IN ('1', 1, 2)", "0"),
+        // One of several values.
+        ("CASE WHEN 0 THEN 1 WHEN NULL THEN 2 ELSE 3 END", "3"),
+        ("CASE WHEN 0 THEN 1 END", "NULL"),
+        ("CASE 1 WHEN 1.0 THEN 'a' ELSE 'b' END", "'a'"),
+        ("CASE NULL WHEN NULL THEN 'a' ELSE 'b' END", "'b'"),
+        ("CASE 'a' COLLATE nocase WHEN 'A' THEN 1 ELSE 2 END", "1"),
+        ("CASE (1, 2) WHEN (1, 3) THEN 'a' WHEN (1, 2) THEN 'b' END", "'b'"),
+        ("iif(1, 'a', 'b')", "'a'"),
+        ("iif(NULL, 'a', 'b')", "'b'"),
+        ("iif(0, 'a')", "NULL"),
+        ("iif(0, 'a', 1, 'b', 'c')", "'b'"),
+        ("iif(0, 'a', 0, 'b', 'c')", "'c'"),
+        ("coalesce(NULL, NULL, 3, 4)", "3"),
+        ("coalesce(NULL, NULL)", "NULL"),
+        ("ifnull(NULL, 2)", "2"),
+        ("likely(5)", "5"),
+        ("unlikely(NULL)", "NULL"),
+        ("+likelihood('a' COLLATE nocase, 0.25)", "'a'"),
+        // Calls.
+        ("abs(-5)", "5"),
+        ("min('b', 'A' COLLATE nocase)", "'A'"),
+        ("max(1, 'a', x'00', NULL)", "NULL"),
+        ("max(1, 'a', x'00')", "x'00'"),
+        ("nullif('a', 'A')", "'a'"),
+        ("nullif('a' COLLATE nocase, 'A')", "NULL"),
+        ("'abc' LIKE 'A%'", "1"),
+        ("'abc' NOT LIKE 'A%'", "0"),
+        ("'a%' LIKE 'a\\%' ESCAPE '\\'", "1"),
+        ("'abc' GLOB 'A*'", "0"),
+        // The mark of JSON goes with a value, but not through an operator.
+        ("json_array(json('[1]'), '[1]')", "'[[1],\"[1]\"]'"),
+        ("json_array(coalesce(json('[1]'), 1), iif(1, json('[2]')))", "'[[1],[2]]'"),
+        ("json_array(+json('[3]'), likely(json('[4]')))", "'[[3],[4]]'"),
+        ("json_array(json('[1]') || '')", "'[\"[1]\"]'"),
+        // CAST.
+        ("CAST('12abc' AS INTEGER)", "12"),
+        ("CAST(1.9 AS INTEGER)", "1"),
+        ("CAST(1e19 AS INTEGER)", "9223372036854775807"),
+        ("CAST(5 AS REAL)", "5.0"),
+        ("CAST(5 AS TEXT)", "'5'"),
+        ("CAST('1.0' AS NUMERIC)", "1"),
+        ("CAST(NULL AS TEXT)", "NULL"),
+    ]);
+}
+
+/// `abs` of the least integer fails, and `json` of a word. So where one of them stands and a value comes, it was not
+/// computed.
+fn computes_only_what_counts() {
+    check_values([
+        // The side of an AND or an OR that a constant decides, and what stands behind the pair that decides.
+        ("0 AND abs(-9223372036854775808)", "0"),
+        ("abs(-9223372036854775808) OR 1", "1"),
+        ("(1, abs(-9223372036854775808)) = (2, 1)", "0"),
+        ("(1, 2) < (2, abs(-9223372036854775808))", "1"),
+        ("CASE WHEN 1 THEN 2 ELSE abs(-9223372036854775808) END", "2"),
+        ("iif(0, abs(-9223372036854775808), 3)", "3"),
+        ("coalesce(1, abs(-9223372036854775808))", "1"),
+        // The conditions of a CASE jump, so an AND within one stops early.
+        ("CASE WHEN (1 = 2) AND abs(-9223372036854775808) THEN 1 ELSE 2 END", "2"),
+        ("CASE WHEN (1 = 1) OR abs(-9223372036854775808) THEN 1 ELSE 2 END", "1"),
+        ("CASE WHEN NOT ((1 = 1) OR abs(-9223372036854775808)) THEN 1 ELSE 2 END", "2"),
+        ("CASE WHEN 3 NOT BETWEEN 4 AND abs(-9223372036854775808) THEN 1 ELSE 2 END", "1"),
+        ("CASE WHEN 1 IN (1, abs(-9223372036854775808)) THEN 1 ELSE 2 END", "1"),
+        ("CASE WHEN (NULL AND 1) IS NOT TRUE THEN 1 ELSE 2 END", "1"),
+        ("CASE WHEN (NULL OR 0) IS FALSE THEN 1 ELSE 2 END", "2"),
+        ("CASE WHEN NOT (1 IN (2, 3, NULL)) THEN 1 ELSE 2 END", "2"),
+        ("CASE WHEN 1 NOT IN (2, 3, 4) THEN 1 ELSE 2 END", "1"),
+        ("CASE WHEN (1, NULL) = (1, 2) THEN 1 ELSE 2 END", "2"),
+    ]);
+}
+
+/// What tells the encodings apart.
+fn reads_bytes_in_the_encoding() {
+    let answers = ["x'35',-5,'12','3132'", "x'3500',0,'\u{3231}','3132'", "x'0035',0,'\u{3132}','3132'"];
+    for (encoding, expected) in ENCODINGS.into_iter().zip(answers) {
+        let statement = "SELECT CAST('5' AS BLOB), -x'35', CAST(x'3132' AS TEXT), hex(x'3132')";
+        Bench::new(encoding).check(statement, expected);
+    }
+}
+
+fn fails_by_the_first_fault() {
+    let failures = [
+        ("abs(-9223372036854775808) + json('bad')", "integer overflow"),
+        ("json('bad') + abs(-9223372036854775808)", "malformed JSON"),
+        // As a value an AND computes both sides, whatever the left one is.
+        ("(1 = 2) AND abs(-9223372036854775808)", "integer overflow"),
+        ("(1 = 2) AND (json('bad') OR abs(-9223372036854775808))", "malformed JSON"),
+        ("2 BETWEEN 3 AND abs(-9223372036854775808)", "integer overflow"),
+        // An index takes in every value before anything is looked for in it.
+        ("json('bad') IN (1, 2, abs(-9223372036854775808))", "integer overflow"),
+        ("json('bad') IN (1, abs(-9223372036854775808))", "malformed JSON"),
+        ("(1, json('bad')) = (1, abs(-9223372036854775808))", "malformed JSON"),
+        ("(json('bad'), 1) BETWEEN (abs(-9223372036854775808), 1) AND (1, 1)", "malformed JSON"),
+        ("CASE json('bad') WHEN abs(-9223372036854775808) THEN 1 END", "malformed JSON"),
+        ("'a' LIKE 'a' ESCAPE 'ab'", "ESCAPE expression must be a single character"),
+    ];
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    for (expression, message) in failures {
+        bench.check_failure(&format!("SELECT {}", expression), message);
+    }
+}
+
+/// A table of the numbers from 1 to 3.
+fn numbers() -> Bench {
+    let records = [1, 2, 3].map(|number| vec![integer(number)]);
+    Bench::with_table(TextEncoding::Utf8, "CREATE TABLE t(a)", TreeKind::Table, &records)
+}
+
+fn calls_as_often_as_sqlite() {
+    let counts = [
+        // With constants alone it is called once, unless it could give another value.
+        ("tick(1)", 1),
+        ("tick(tick(1) + 1)", 2),
+        ("spin(1)", 3),
+        ("tick(a)", 3),
+        ("CASE WHEN a = 2 THEN tick(1) ELSE 0 END", 1),
+        ("CASE WHEN a = 9 THEN tick(1) ELSE 0 END", 0),
+        ("(a > 5) AND tick(a)", 3),
+        ("0 AND tick(a)", 0),
+        // An operand of several comparisons is computed once.
+        ("spin(a) BETWEEN 5 AND 6", 3),
+        ("CASE spin(a) WHEN 5 THEN 1 WHEN 6 THEN 2 END", 3),
+        ("CASE (spin(a), 1) WHEN (5, 1) THEN 1 WHEN (6, 1) THEN 2 END", 3),
+        ("coalesce(a, tick(a))", 0),
+        ("iif(a > 5, tick(a), 0)", 0),
+        ("(a, 1) = (9, tick(a))", 0),
+        ("(a, 1) = (NULL, tick(a))", 3),
+        // The values of a list, for an index over all of them, or one by one until the first that is equal.
+        ("a IN (tick(7), tick(8), tick(9))", 3),
+        ("a IN (tick(8), tick(9))", 2),
+        ("a IN (spin(a), spin(9))", 3),
+        // The value that is looked for is computed anew each time.
+        ("tick(1) IN (7, 8, 9)", 3),
+    ];
+    let mut bench = numbers();
+    for (expression, expected) in counts {
+        bench.check_calls(&format!("SELECT {} FROM t", expression), expected);
+    }
+}
+
+/// The rowids for which each condition holds, and those for which its opposite does. NULL counts as false for both.
+fn jumps_by_conditions() {
+    let conditions = [
+        ("a", "2", "1 4"),
+        ("a IS NULL", "3", "1 2 4"),
+        ("a IS TRUE", "2", "1 3 4"),
+        ("a IS NOT TRUE", "1 3 4", "2"),
+        ("a IS FALSE", "1 4", "2 3"),
+        ("a IS NOT FALSE", "2 3", "1 4"),
+        ("a = 1", "2", "1 4"),
+        ("a IS 1", "2", "1 3 4"),
+        ("a > 0", "2 4", "1"),
+        ("~a", "1 2 4", ""),
+        ("a AND +rowid > 1", "2", "1 4"),
+        ("a OR +rowid > 3", "2 4", "1"),
+        ("a BETWEEN 1 AND 5", "2", "1 4"),
+        ("a IN (1, 2)", "2", "1 4"),
+        ("a IN (1, 2, 3)", "2", "1 4"),
+        ("a IN (1, 2, 3, NULL)", "2", ""),
+        ("(a, 2) = (1, rowid)", "2", "1 3 4"),
+    ];
+    let records = [integer(0), integer(1), NULL, text("x")].map(|value| vec![value]);
+    let mut bench = Bench::with_table(TextEncoding::Utf8, "CREATE TABLE t(a)", TreeKind::Table, &records);
+    for (condition, held, failed) in conditions {
+        bench.check(&format!("SELECT rowid FROM t WHERE {}", condition), held);
+        bench.check(&format!("SELECT rowid FROM t WHERE NOT ({})", condition), failed);
+    }
+}
+
+fn reads_parameters() {
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    let parameters = [integer(5), text("5"), blob(b"5")];
+    let answer = bench.answer("SELECT ?, ?3, ?2 = 5, ?1 + ?2, ?2 IN (?, 5, 6)", &parameters);
+    // The last parameter has no value.
+    assert_eq!(answer.as_deref(), Ok("5,x'35',0,10,NULL"));
+}
+
+fn reads_stored_columns() {
+    let creation = "CREATE TABLE t(id INTEGER PRIMARY KEY, r REAL, v AS (r + 1), s TEXT AS (r || '') STORED, x)";
+    // A record has nothing for v, and an integer for a real without a fraction.
+    let records = [
+        vec![NULL, integer(2), text("2.0"), text("a")],
+        vec![NULL, Value::Real(0.5), text("0.5"), NULL],
+    ];
+    let mut bench = Bench::with_table(TextEncoding::Utf8, creation, TreeKind::Table, &records);
+    bench.check("SELECT id, rowid, r, v, s, x FROM t", "1,1,2.0,3.0,'2.0','a' 2,2,0.5,1.5,'0.5',NULL");
+
+    // The columns of the key stand first.
+    let creation = "CREATE TABLE t(a, b REAL, c, d AS (c || a), PRIMARY KEY(c)) WITHOUT ROWID";
+    let records = [vec![text("k"), integer(1), integer(2)]];
+    let mut bench = Bench::with_table(TextEncoding::Utf8, creation, TreeKind::Index, &records);
+    bench.check("SELECT a, b, c, d FROM t", "1,2.0,'k','k1'");
+}
+
+/// Each DEFAULT with the value that its column has in a record from before it was added.
+fn gives_defaults_to_short_records() {
+    let defaults = [
+        ("", "NULL"),
+        ("DEFAULT 5", "5"),
+        ("TEXT DEFAULT -5", "'-5'"),
+        ("REAL DEFAULT 5", "5.0"),
+        ("INTEGER DEFAULT '1e3'", "1000"),
+        ("REAL DEFAULT 'x'", "'x'"),
+        ("DEFAULT TRUE", "1"),
+        ("TEXT DEFAULT FALSE", "'0'"),
+        ("TEXT DEFAULT 1e3", "'1000.0'"),
+        ("TEXT DEFAULT 0x10", "'16'"),
+        ("DEFAULT x'00ff'", "x'00ff'"),
+        ("DEFAULT 9223372036854775808", "9.223372036854776e18"),
+        ("DEFAULT (-(-9223372036854775808))", "9.223372036854776e18"),
+        ("DEFAULT (-(-0x10))", "16"),
+        ("DEFAULT (-'12abc')", "-12"),
+        ("DEFAULT (+CAST(1.5 AS INTEGER))", "1"),
+        ("TEXT DEFAULT (CAST(CAST('12x' AS INTEGER) AS REAL))", "'12.0'"),
+        ("DEFAULT (CAST(NULL AS TEXT))", "NULL"),
+        // Numbers that no other statement takes.
+        ("DEFAULT -0x10000000000000000", "0"),
+        ("DEFAULT -0x8000000000000000", "9.223372036854776e18"),
+        // ALTER TABLE does not take these, but a schema can hold them.
+        ("DEFAULT CURRENT_TIMESTAMP", "NULL"),
+        ("DEFAULT (1 + 1)", "NULL"),
+    ];
+    for encoding in ENCODINGS {
+        for (column, expected) in defaults {
+            let creation = format!("CREATE TABLE t(a, b {})", column);
+            let mut bench = Bench::with_table(encoding, &creation, TreeKind::Table, &[vec![integer(1)]]);
+            bench.check("SELECT b FROM t", expected);
+        }
+    }
+}
+
+fn computes_generated_columns() {
+    let creation = "CREATE TABLE t(a, b INT AS (a + 1), c TEXT AS (b), d AS (a IN (1, 2, NULL)), \
+                    e AS (CASE d WHEN 1 THEN 'in' ELSE c END))";
+    let records = [integer(1), text("5"), NULL].map(|value| vec![value]);
+    let mut bench = Bench::with_table(TextEncoding::Utf8, creation, TreeKind::Table, &records);
+    bench.check("SELECT b, c, d, e FROM t", "2,'2',1,'in' 6,'6',NULL,'6' NULL,NULL,NULL,NULL");
+    bench.check("SELECT rowid FROM t WHERE d", "1");
+
+    let strict = "CREATE TABLE t(a ANY, b INT AS (a), c TEXT AS (a)) STRICT";
+    let mut bench = Bench::with_table(TextEncoding::Utf8, strict, TreeKind::Table, &[vec![text("x")]]);
+    bench.check("SELECT c FROM t", "'x'");
+    bench.check_failure("SELECT b FROM t", "cannot store TEXT value in INT column t.b");
+
+    // The clock may not stand there, which shows only once the function runs.
+    let clock = "CREATE TABLE t(a, b AS (date(a)))";
+    let mut bench = Bench::with_table(TextEncoding::Utf8, clock, TreeKind::Table, &[vec![text("now")]]);
+    bench.check_failure("SELECT b FROM t", "non-deterministic use of date() in a generated column");
+}
+
+fn refuses_generated_columns_without_a_value() {
+    let creation = "CREATE TABLE t(a, b AS (nosuch(a)), c AS (b), d AS (e), e AS (d), f AS (a))";
+    let mut bench = Bench::with_table(TextEncoding::Utf8, creation, TreeKind::Table, &[vec![integer(1)]]);
+    bench.check("SELECT a, f FROM t", "1,1");
+    bench.check("SELECT 0 AND b FROM t", "0");
+    bench.check_failure("SELECT c FROM t", "unknown function: nosuch()");
+    // The last fault that comes up is the one that counts.
+    bench.check_failure("SELECT c, d FROM t", "generated column loop on \"d\"");
+    bench.check_failure("SELECT d, c FROM t", "unknown function: nosuch()");
+
+    // Each column names the one before it twice, so that the last one would hold the first one 2^30 times.
+    let mut bench = chained(30, |before| format!("{} + {}", before, before));
+    bench.check("SELECT c10 FROM t", "1024");
+    bench.check_failure("SELECT c30 FROM t", "statement is too large: it uses more than 1000000 expressions");
+}
+
+/// A table whose column c0 is 1, and each of the `count` columns behind it what `value` makes of the one before.
+fn chained(count: usize, value: impl Fn(&str) -> String) -> Bench {
+    let column = |place: usize| format!(", c{} AS ({})", place, value(&format!("c{}", place - 1)));
+    let creation = format!("CREATE TABLE t(c0{})", (1..=count).map(column).collect::<String>());
+    Bench::with_table(TextEncoding::Utf8, &creation, TreeKind::Table, &[vec![integer(1)]])
+}
+
+/// About as deep as SQLite takes it, by what costs the most stack. `check_depth` in `statements.rt` goes to the limit
+/// of the package.
+fn stays_on_the_stack() {
+    let mut bench = numbers();
+    let nested = |count, before: &str, behind: &str| format!("{}a{}", before.repeat(count), behind.repeat(count));
+    let rows = nested(990, "((", ", 1) = (1, 1))");
+    bench.check(&format!("SELECT {} FROM t", rows), "1 0 0");
+    let ranges = nested(990, "((", ", 1) BETWEEN (0, 1) AND (1, 1))");
+    bench.check(&format!("SELECT {} FROM t", ranges), "1 1 1");
+    let choices = nested(830, "CASE WHEN ", " THEN 1 ELSE 0 END");
+    bench.check(&format!("SELECT {} FROM t", choices), "1 1 1");
+    bench.check(&format!("SELECT rowid FROM t WHERE {}", nested(990, "NOT ", "")), "1 2 3");
+    bench.check(&format!("SELECT rowid FROM t WHERE {}", vec!["a"; 990].join(" AND ")), "1 2 3");
+
+    let mut bench = chained(999, |before| format!("{} BETWEEN 1 AND 2", before));
+    bench.check("SELECT c999 FROM t", "1");
+}
