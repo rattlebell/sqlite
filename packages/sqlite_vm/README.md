@@ -123,15 +123,18 @@ Functions, which are closures that the caller hands to the builder with their na
 `WindowAccumulator`, which can take a row out again. Each call gets a `FunctionCall`: the arguments, the collation, and
 a `FunctionContext` with the clock, random bytes, the counters, the limit on the length of a value, and the memory of
 the statement; an accumulator gives its value for the context alone. A function fails with a `CallError`, as a virtual
-table does: the `VmError` that ends the statement, and the text for the person who wrote it. The text can name what the
-arguments hold, so `Display` and `Debug` print the `VmError` alone.
+table does: the `VmError` that ends the statement, and the text for the person who wrote it. One without a text, such as
+one that `?` makes of another error, gets that of SQLite for the error, which `CallError::message` gives. The text can
+name what the arguments hold, so `Display` and `Debug` print the `VmError` alone.
 
 Virtual tables, with the traits of the [C interface](https://sqlite.org/vtab.html):
 
 - `Module` makes tables. `connect` gives a `ConnectedTable`: the `Table`, and a `TableDeclaration` with its columns, the
   hidden ones among them. `creation` says whether `CREATE VIRTUAL TABLE` can make one, and so whether the module has an
   eponymous table: `Never` and `Connects` have one, `Creates` with its `TableCreator` has none. A table-valued function
-  is an eponymous table whose arguments are the hidden columns.
+  is an eponymous table whose arguments are the hidden columns. A constructor that fails without a text gives
+  `vtable constructor failed: ` with the name of the table, and one that hands on the failure of a program it ran keeps
+  the text of that.
 - `Table` answers the plan for a question, opens a `TableScan` for each cursor, and gives its `TableWriter` and its own
   form of a function, a `TableFunction`, as `match` of FTS5 is one, where it has them. `rename`, `destroy`, and
   `check_integrity` do nothing unless a table that keeps something in the database says what.
