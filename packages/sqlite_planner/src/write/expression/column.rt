@@ -11,10 +11,11 @@ use rattlebell__sqlite_vm::{Affinity, Condition, Instruction, JoinCursor, Regist
 
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::default::{default_operand, default_value};
+use crate::plan::loops::place_in_entry;
 use crate::plan::statement::PlannedExpression;
 use crate::write::expression::definition::own_bytes;
 use crate::write::routine::RoutineWriter;
-use crate::write::scope::{Definition, RowPlace, TableRow};
+use crate::write::scope::{Definition, EntryRow, RecordPlace, RowPlace, TableRow};
 
 /// The levels that a generated column takes beside those of its expression, by the measure of
 /// `BoundExpression::levels`.
@@ -27,6 +28,11 @@ impl RoutineWriter<'_> {
             self.code.push(Instruction::Copy { from: from.into(), into: into.into() });
             return Ok(());
         }
+        if let (Some(entry), RowField::Column(place)) = (self.scope.entry(column.row), column.field) {
+            let (cursor, column) = (entry.into(), place.position());
+            self.code.push(Instruction::Column { cursor, column, missing: Value::Null, into });
+            return Ok(());
+        }
         let row = self.scope.row(column.row)?.clone();
         self.write_field(&row, column.field, into)
     }
@@ -34,26 +40,15 @@ impl RoutineWriter<'_> {
     /// Reads the rowid or a column of a row, wherever that stands.
     pub(crate) fn write_field(&mut self, row: &TableRow, field: RowField, into: Register) -> Result<(), PlanError> {
         match (&row.place, field) {
-            (RowPlace::Cursor { cursor: TreeCursor::Table(cursor), .. }, RowField::Rowid) => {
-                self.code.push(Instruction::Rowid { cursor: *cursor, into });
+            (RowPlace::Cursor(record), RowField::Rowid) => {
+                let TreeCursor::Table(cursor) = record.cursor else { return Err(PlanErrorKind::Inconsistent.into()) };
+                self.code.push(Instruction::Rowid { cursor, into });
                 Ok(())
             }
-            (RowPlace::Cursor { cursor: TreeCursor::Index(_), .. }, RowField::Rowid) => {
-                Err(PlanErrorKind::Inconsistent.into())
+            (RowPlace::Cursor(record), RowField::Column(column)) => {
+                self.write_column_of_table(row, Some(record), column, into)
             }
-            (RowPlace::Cursor { cursor, record_places }, RowField::Column(column)) => {
-                let definition = column_of(&row.table.table, column)?;
-                if !definition.is_stored() {
-                    let levels = GENERATED_COLUMN_LEVELS;
-                    return self.within_levels(levels, |writer| writer.write_virtual(row, *cursor, column, into));
-                }
-                let place = record_places.get(column.position()).copied().flatten();
-                let place = place.ok_or(PlanErrorKind::Inconsistent)?;
-                let missing = self.missing_value(&row.table, column, definition)?;
-                self.code.push(Instruction::Column { cursor: (*cursor).into(), column: place, missing, into });
-                self.push_real(definition, into);
-                Ok(())
-            }
+            (RowPlace::Entry(found), _) => self.write_field_of_entry(row, found, field, into),
             (RowPlace::Registers(registers), RowField::Rowid) => {
                 let from = registers.rowid.ok_or(PlanErrorKind::Inconsistent)?;
                 self.code.push(Instruction::Copy { from: from.into(), into: into.into() });
@@ -66,6 +61,59 @@ impl RoutineWriter<'_> {
                 Ok(())
             }
         }
+    }
+
+    /// Reads from the entry of an index what it holds, and the rest from the row.
+    #[inline(never)]
+    fn write_field_of_entry(
+        &mut self,
+        row: &TableRow,
+        found: &EntryRow,
+        field: RowField,
+        into: Register,
+    ) -> Result<(), PlanError> {
+        let fixed = found.fixed_columns.iter().find(|fixed| field == RowField::Column(fixed.column));
+        if let Some(fixed) = fixed {
+            // `exprPartidxExprLookup`.
+            self.statement.definitions.count_expression(&fixed.value)?;
+            self.write_value(&fixed.value, into)?;
+            let affinities = vec![fixed.affinity];
+            self.code.push(Instruction::ApplyAffinity { registers: into.into(), affinities });
+            return Ok(());
+        }
+        let bound = row.table.indexes.get(found.index).ok_or(PlanErrorKind::Inconsistent)?;
+        if let Some(column) = place_in_entry(&row.table, &bound.index, field) {
+            let cursor = found.entry.into();
+            self.code.push(Instruction::Column { cursor, column, missing: Value::Null, into });
+            if let RowField::Column(column) = field {
+                self.push_real(column_of(&row.table.table, column)?, into);
+            }
+            return Ok(());
+        }
+        let RowField::Column(column) = field else { return Err(PlanErrorKind::Inconsistent.into()) };
+        self.write_column_of_table(row, found.row.as_ref(), column, into)
+    }
+
+    /// Reads a column from the record of a row, or computes a virtual one, which may need nothing but what an entry
+    /// holds.
+    fn write_column_of_table(
+        &mut self,
+        row: &TableRow,
+        record: Option<&RecordPlace>,
+        column: ColumnIndex,
+        into: Register,
+    ) -> Result<(), PlanError> {
+        let definition = column_of(&row.table.table, column)?;
+        if !definition.is_stored() {
+            let (levels, cursor) = (GENERATED_COLUMN_LEVELS, row.cursor()?);
+            return self.within_levels(levels, |writer| writer.write_virtual(row, cursor, column, into));
+        }
+        let record = record.ok_or(PlanErrorKind::Inconsistent)?;
+        let place = record.columns.get(column.position()).copied().flatten().ok_or(PlanErrorKind::Inconsistent)?;
+        let missing = self.missing_value(&row.table, column, definition)?;
+        self.code.push(Instruction::Column { cursor: record.cursor.into(), column: place, missing, into });
+        self.push_real(definition, into);
+        Ok(())
     }
 
     /// Makes an integer that a column of reals holds in place of one a real again.

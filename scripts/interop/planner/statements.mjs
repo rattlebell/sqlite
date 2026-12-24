@@ -1,90 +1,47 @@
 import { maybe, repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 import { collations } from '../values.mjs';
+import { writeCondition, writeSearched } from './conditions.mjs';
 import { takeFault, writeExpression, writeLiteral, writeRow } from './expressions.mjs';
 import { collate, writeStoredValue } from './tables.mjs';
 
 // Statements made from a seed over a table of tables.mjs. A clause is a function that gets the random numbers and the
-// query so far, { scope, results, where }, and gives its text, or an empty one. A new clause is a function and its entry
-// in clauses, a new kind of statement one in statementKinds, or in changeKinds for one that changes the table.
-//
-// Nothing here orders by the key of the table, since the rows then need no sorter: the cases by hand hold that.
+// query so far, { scope, results }, and gives its text, or an empty one. A new clause is a function and its entry in
+// clauses, a new kind of statement one in statementKinds, or in changeKinds for one that changes the table.
 
 const MOST_RESULTS = 4;
 
-// { sql, expression, name, isSortable }: name is an alias, if it has one, and expression what stands before it. No result
-// that is a key alone can be sorted by.
+// { sql, name }: name is an alias, if it has one. Every third one can come from an index alone.
 const buildResult = (random, scope, place) =>
 {
-  const plainKey = random.pickBelow(6) === 0 && scope.keys.length > 0 ? random.pickFrom(scope.keys) : null;
+  const isSearched = random.pickBelow(3) === 0 && scope.columns.length > 0;
+  const expression = isSearched ? writeSearched(random, scope) : writeExpression(random, scope);
   const name = random.pickBelow(3) === 0 ? `r${place}` : null;
-  const expression = plainKey ?? writeExpression(random, scope);
 
-  return {
-    sql: name === null ? expression : `${expression} AS ${name}`,
-    expression: expression,
-    name: name,
-    isSortable: plainKey === null,
-  };
+  return { sql: name === null ? expression : `${expression} AS ${name}`, name: name };
 };
 
 const buildResults = (random, scope) =>
 {
   if (scope.columns.length > 0 && random.pickBelow(6) === 0)
   {
-    const every = random.pickFrom(['*', `${scope.table}.*`]);
-
-    return [{ sql: every, expression: every, name: null, isSortable: false }];
+    return [{ sql: random.pickFrom(['*', `${scope.table}.*`]), name: null }];
   }
 
   return Array.from({ length: 1 + random.pickBelow(MOST_RESULTS) }, (_, i) => buildResult(random, scope, i + 1));
 };
 
-const writeFrom = (scope) =>
+// The table as a statement reads it, at times with the index that it asks for.
+const writeSource = (random, { table, indexes }) =>
 {
-  return scope.table === null ? '' : ` FROM ${scope.source}`;
+  const hints = [' NOT INDEXED', ...indexes.map((name) => ` INDEXED BY ${name}`)];
+
+  return `${table}${random.pickBelow(8) === 0 ? random.pickFrom(hints) : ''}`;
 };
 
-// The only condition that looks a key up: an equality of the rowid. A table WITHOUT ROWID has none.
-const writeKeySearch = (random, { scope }) =>
+const writeFrom = (random, scope) =>
 {
-  const value = random.pickFrom([`${random.pickBelow(40) - 20}`, writeLiteral(random, scope)]);
-
-  return scope.keys.includes('rowid') ? `rowid = ${value}` : null;
-};
-
-const equalityPattern = /(?<![<>!=])==?(?!=)/u;
-const failingCallPattern = /json|->|ESCAPE|like\(|abs\(/u;
-
-const equalRowsPattern = /, .*(?:=|IS|IS NOT DISTINCT FROM) \(.*, /u;
-
-// Left out until the planner searches the terms of a row value: SQLite asks for rows that are equal behind the other
-// terms, by one term for each column. exprAnalyze in whereexpr.c.
-// Left out until the planner puts the constants of equalities into the other terms, where a call can then fail that no
-// row reaches, as in rowid = 1 AND json_extract(+oid, 'bad'). propagateConstants in select.c.
-const canFailInOtherOrder = (condition) =>
-{
-  const canMove = / AND /u.test(condition) && equalityPattern.test(condition);
-
-  return failingCallPattern.test(condition) && (canMove || equalRowsPattern.test(condition));
-};
-
-const writeCondition = (random, query) =>
-{
-  const { statement } = query.scope;
-  const { hasFault } = statement;
-  const term = () => `(${writeExpression(random, query.scope)})`;
-  const first = random.pickBelow(5) === 0 ? writeKeySearch(random, query) ?? term() : term();
-  const condition = random.pickBelow(3) === 0 ? `${first} AND ${term()}` : first;
-
-  if (canFailInOtherOrder(condition))
-  {
-    statement.hasFault = hasFault;
-
-    return writeCondition(random, query);
-  }
-
-  return condition;
+  return scope.table === null ? '' : ` FROM ${writeSource(random, scope)}`;
 };
 
 const writeWhere = (random, query) =>
@@ -92,47 +49,16 @@ const writeWhere = (random, query) =>
   return maybe(random, 2, () => ` WHERE ${writeCondition(random, query)}`);
 };
 
-// ORDER BY reads a number or a column through all of these. sqlite3ExprSkipCollateAndLikely in expr.c.
-const removeMarks = (expression) =>
+const writeOrderTerm = (random, { scope, results }) =>
 {
-  return expression.replaceAll(/ COLLATE \w+|(?:un)?likely\(|[()]/gu, '');
-};
-
-// Left out until the planner drops a fixed column from ORDER BY: a column alone that WHERE sets equal to a constant, by
-// which SQLite does not order. wherePathSatisfiesOrderBy in where.c.
-const canBeFixed = (expression, { scope, where }) =>
-{
-  // IN with one value is an equality.
-  const canFix = equalityPattern.test(where) || / IS |NULL| IN /u.test(where);
-
-  return canFix && scope.columns.includes(removeMarks(expression));
-};
-
-// A number alone would be the place of a result, which can be a key.
-const writeOrderExpression = (random, query) =>
-{
-  const { scope } = query;
-  const expression = writeExpression(random, scope, 1 + random.pickBelow(2));
-  const bare = removeMarks(expression);
-
-  const isPlace = /^[-+\s]*\w+$/u.test(bare) && !scope.columns.includes(bare);
-
-  return isPlace || canBeFixed(expression, query) ? `${expression} || ''` : expression;
-};
-
-const writeOrderTerm = (random, query) =>
-{
-  const { scope, results } = query;
-  const isSortable = (result) => result.isSortable && !canBeFixed(result.expression, query);
-  const places = results.flatMap((result, i) => (isSortable(result) ? [`${i + 1}`] : []));
-  const names = results.flatMap((result) => (isSortable(result) && result.name !== null ? [result.name] : []));
+  const names = results.flatMap((result) => (result.name === null ? [] : [result.name]));
   const term = random.pickFrom([
-    () => writeOrderExpression(random, query),
-    () => writeOrderExpression(random, query),
-    ...(places.length > 0 ? [() => random.pickFrom(places)] : []),
+    () => writeExpression(random, scope, 1 + random.pickBelow(2)),
+    () => `${1 + random.pickBelow(results.length)}`,
     ...(names.length > 0 ? [() => random.pickFrom(names)] : []),
+    ...(scope.columns.length > 0 ? Array.from({ length: 4 }, () => () => writeSearched(random, scope)) : []),
   ])();
-  const collation = collate(random);
+  const collation = random.pickBelow(3) === 0 ? collate(random) : '';
 
   return [
     takeFault(random, scope, 30) ? '99' : term,
@@ -178,17 +104,15 @@ const writeLimit = (random, { scope }) =>
   });
 };
 
-// Those behind WHERE.
-const clauses = [writeOrderBy, writeLimit];
+const clauses = [writeWhere, writeOrderBy, writeLimit];
 
 const writeSelect = (random, scope) =>
 {
-  const source = { scope: scope, results: buildResults(random, scope) };
-  const query = { ...source, where: writeWhere(random, source) };
+  const query = { scope: scope, results: buildResults(random, scope) };
   const results = query.results.map((result) => result.sql).join(', ');
   const written = clauses.map((write) => write(random, query)).join('');
 
-  return `SELECT ${results}${writeFrom(scope)}${query.where}${written}`;
+  return `SELECT ${results}${writeFrom(random, scope)}${written}`;
 };
 
 const withoutTable = (scope) =>
@@ -206,7 +130,8 @@ const writeConstant = (random, scope) =>
 };
 
 // Either every row is constant, or every row has a COLLATE, by which it counts as one that is not. Left out until the
-// planner plans a compound query: rows of both kinds, which are one for SQLite too. sqlite3MultiValues in insert.c.
+// planner plans a compound query: rows of both kinds, which are one for SQLite too, and a fault with rows behind it,
+// since SQLite can find it before it has read them. sqlite3MultiValues in insert.c.
 const writeValues = (random, scope) =>
 {
   const inner = withoutTable(scope);
@@ -217,7 +142,7 @@ const writeValues = (random, scope) =>
   ]);
   const rows = Array.from({ length: 1 + random.pickBelow(4) }, () => writeRow(columnCount, writeValue));
 
-  return `VALUES ${rows.join(', ')}`;
+  return `VALUES ${(scope.statement.hasFault ? rows.slice(0, 1) : rows).join(', ')}`;
 };
 
 // The kinds of statements with how often each is taken.
@@ -229,13 +154,17 @@ const statementKinds = [
 
 const weightedKinds = repeatByWeight(statementKinds);
 
+// The scope of expressions.mjs, with what the trees of the table are ordered by, the names of its indexes, and the
+// filters of those.
 const buildScope = (table, encoding) =>
 {
   return {
     table: table.name,
-    source: table.source,
     columns: table.columns.map((column) => column.name),
     keys: table.keys,
+    searched: [...table.keys, ...table.indexes.flatMap((index) => index.values)],
+    indexes: table.indexes.map((index) => index.name),
+    filters: table.indexes.flatMap((index) => (index.filter === null ? [] : [index.filter])),
     encoding: encoding,
     statement: { hasFault: false },
   };
@@ -292,7 +221,7 @@ const writeInsertedQuery = (random, { scope }, columns) =>
   const where = writeWhere(random, { scope: scope });
   const limit = random.pickFrom([' LIMIT 3', ' LIMIT 5', ' LIMIT 2 OFFSET 2']);
 
-  return ` SELECT ${results.join(', ')}${writeFrom(scope)}${where}${limit}`;
+  return ` SELECT ${results.join(', ')}${writeFrom(random, scope)}${where}${limit}`;
 };
 
 const writeInsert = (random, target) =>
@@ -336,7 +265,7 @@ const writeUpdate = (random, target) =>
   });
   const where = writeWhere(random, { scope: scope });
 
-  return `UPDATE${writeConflictClause(random)} ${scope.source} SET ${assignments.join(', ')}${where}`;
+  return `UPDATE${writeConflictClause(random)} ${writeSource(random, scope)} SET ${assignments.join(', ')}${where}`;
 };
 
 const writeDelete = (random, { scope }) =>
@@ -344,7 +273,7 @@ const writeDelete = (random, { scope }) =>
   // Without a condition the table is empty from then on, which leaves little to see.
   const where = random.pickBelow(8) === 0 ? '' : ` WHERE ${writeCondition(random, { scope: scope })}`;
 
-  return `DELETE${writeFrom(scope)}${where}`;
+  return `DELETE${writeFrom(random, scope)}${where}`;
 };
 
 const changeKinds = [writeInsert, writeInsert, writeInsert, writeUpdate, writeUpdate, writeDelete];

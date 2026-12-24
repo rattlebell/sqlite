@@ -10,23 +10,24 @@ so can the lines of a plan. Treat them as you treat the statement and the schema
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
-This version plans a query over one table by its rowid or by a scan, and what needs no table. It plans INSERT, UPDATE,
-and DELETE over a stored table, with every index, constraint, and conflict clause, with its triggers, and with foreign
-keys and their actions where the connection enforces them. It plans every CREATE, DROP, and ALTER TABLE, REINDEX,
-VACUUM, and EXPLAIN of all these. Everything else is an `Err` of the kind `Unsupported`, which names what is missing: of
-a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a virtual table as its target, and one whole
-statement, ANALYZE.
+This version plans a query over one table by its rowid, by an index, or by a scan, as SQLite chooses, and what needs no
+table. It plans INSERT, UPDATE, and DELETE over a stored table, with every index, constraint, and conflict clause, with
+its triggers, and with foreign keys and their actions where the connection enforces them. It plans every CREATE, DROP,
+and ALTER TABLE, REINDEX, VACUUM, and EXPLAIN of all these. Everything else is an `Err` of the kind `Unsupported`, which
+names what is missing: of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a virtual table as its
+target, and one whole statement, ANALYZE.
 
 ## Example
 
 ```rust
-use rattlebell__sqlite_planner::{plan, CompiledStatement, PlanEnvironment};
+use rattlebell__sqlite_planner::{plan, CompiledStatement, PlanEnvironment, PlannerSettings, Statistics};
 use rattlebell__sqlite_schema::prepare;
 
 // `catalog` and `environment` are those of `sqlite_schema`, over a database with the table t(a INTEGER PRIMARY KEY, b).
 let prepared = prepare(b"SELECT b FROM t WHERE a = ?", &catalog, &environment)?;
 let statement = prepared.statement.unwrap();
-let chosen = plan(&statement, &PlanEnvironment { catalog: &catalog })?;
+let (statistics, settings) = (Statistics::default(), PlannerSettings::default());
+let chosen = plan(&statement, &PlanEnvironment { catalog: &catalog, statistics: &statistics, settings })?;
 
 let lines: Vec<String> = chosen.describe()?.iter().map(|line| line.detail.to_string()).collect();
 assert_eq!(lines, ["SEARCH t USING INTEGER PRIMARY KEY (rowid=?)"]);
@@ -45,8 +46,13 @@ assert_eq!(program.parameter_count(), 1);
 - `CompiledStatement::programs()` gives that program, or those of the task in the order they run.
 - `StatementPlan::explain_columns()` gives the names of the columns of an EXPLAIN, or `None` for a statement without
   one.
-- `PlanEnvironment { catalog }` is what a plan rests on beside the statement: the schemas it was prepared with. The
-  settings of the connection come with the statement.
+- `PlanEnvironment { catalog, statistics, settings }` is what a plan rests on beside the statement: the schemas it was
+  prepared with, what ANALYZE found out about their rows, and the settings of the connection that only a plan reads. The
+  other settings come with the statement.
+- `Statistics` holds what ANALYZE found out, for each database. `DatabaseStatistics::queries(&schema)` gives the
+  statements that read it, and `DatabaseStatistics::from_rows(&schema, &rows)` takes their rows.
+  `Statistics::replace` puts that in the place of what was known of the database, and `Statistics::detach` forgets it.
+- `PlannerSettings { reverses_unordered_rows }` is what `PRAGMA reverse_unordered_selects` sets.
 - `PlanError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte that
   `sqlite3_error_offset` gives.
 
@@ -131,6 +137,9 @@ of the statement is that of its EXPLAIN.
   and `p5` are NULL. ATTACH and DETACH show the program of their values, VACUUM shows its programs in the order they
   run, and a PRAGMA gives no row.
 
+A connection reads the statistics with each schema it reads, and again behind ANALYZE, as SQLite does. Without them, or
+with those of an older schema, `plan` goes by the guesses of SQLite. A plan is right with any.
+
 A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
 ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
 `changes()`, `total_changes()`, and `last_insert_rowid()`.
@@ -156,41 +165,38 @@ with 8 MB. SQLite takes 1,000 operations inside of each other, which are 3,000 l
 name each other are written anew wherever they are named, and a DEFAULT for each INSERT that leaves its column out and
 each foreign key that sets it, with 1,000,000 expressions a statement at most, else `TooLarge`; SQLite has no such
 bound. Under REPLACE every unique index writes how a row leaves the table: its entries in all the other indexes, the
-search for each parent, the scan for the children of each key, and the call of each trigger. So the program grows with
-the square of the number of indexes, and with the product of it and the number of keys and triggers. The changes of a
+search for each parent and for the children of each key, and the call of each trigger. So the program grows with the
+square of the number of indexes, and with the product of it and the number of keys and triggers. The changes of a
 statement and of all the triggers and actions that it sets off have 5,000,000 such parts at most, else
-`TooManyChangeParts`, which comes before any of them is written. The indexes that a statement fills count too, and
-so do the tables that a VACUUM copies. A part is a column of a row, a term of an entry, or an old column that a trigger
-reads, and a search or a scan has some for each column of the key and of the table it reads. SQLite ends at 250,000,000
-instructions. What a statement repeats of the texts and BLOBs of the schema, such as a long DEFAULT for each index, each
-step of a trigger, and each foreign key that sets it, or a long name in each message, has 250,000,000 bytes at most, all
-together, else `TooManyRepeatedBytes`. The same bound holds for the lines of an EXPLAIN, whose instructions each name
-the whole key that they work with.
+`TooManyChangeParts`, which comes before any of them is written. The indexes that a statement fills count too, and so do
+the tables that a VACUUM copies. A part is a column of a row, a term of an entry, or an old column that a trigger reads,
+and a search or a scan has some for each column of the key, of the table, and of the index it reads. SQLite ends at
+250,000,000 instructions. What a statement repeats of the texts and BLOBs of the schema, such as a long DEFAULT for each
+index, each step of a trigger, and each foreign key that sets it, or a long name in each message and each line of the
+plan, has 250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`. The same bound holds for the lines of an
+EXPLAIN, whose instructions each name the whole key that they work with.
 
 ## What differs from SQLite
 
-- **This version** uses no index, neither for a search nor as a covering one, nor the key of a table WITHOUT ROWID. It
-  scans a table for a range of its rowid and for IN and OR over it, such as `rowid IN (3, 1)`. SQLite searches by all of
-  these. So rows without ORDER BY can come in another order, and with LIMIT other rows come: `SELECT b FROM ix LIMIT 1`
-  over `ix(a, b UNIQUE, c)` reads the index in SQLite and the table here. It also sorts where the rowid or an equality
-  in WHERE gives the order already. The rows that point to a changed row by a foreign key are found in the same way: by
-  their rowid where that holds the key and compares as an integer, else by a scan. An UPDATE or a DELETE in a trigger
-  that SQLite finds its one row for by a unique index changes it there at once, where this version can gather the rows
-  first. A later INSERT from a query into the same table, in the same trigger, then gathers its rows too, which shows
-  where that query ends the trigger by `RAISE(IGNORE)`.
+- **This version** searches by no index for OR, LIKE, or GLOB, skips no first column of an index, and builds no index
+  for a single statement. So rows without ORDER BY can come in another order there, and with LIMIT other rows. An UPDATE
+  in a trigger for which SQLite searches by several indexes for OR reads its table there first, so a later INSERT from a
+  query into the same table, in the same trigger, gathers its rows, where this version does not. It shows where that
+  query ends the trigger by `RAISE(IGNORE)`.
+- **A virtual column of the type ANY.** SQLite ends some queries over an index with such a column of a STRICT table by
+  `internal query planner error`. This package answers them.
 - **A key that is taken again.** Where REPLACE makes an UPDATE of a table WITHOUT ROWID remove a row, and what that sets
   off puts another row under the same key, the statement fails with `UNIQUE constraint failed`, as every such change
   does. For a primary key of several columns SQLite 3.55.0 misses that row: it writes over it and leaves its entries in
   the other indexes, which `PRAGMA integrity_check` reports.
 - **The terms of WHERE.** Where WHERE compares a column by equality with a constant, SQLite puts the constant in the
-  place of the column in its other terms, and it asks for the terms of a row equality behind all others. So another
-  error can come first, a function can be called more or less often, and one side can fail where the other gives an
-  answer, as with `rowid = 1 AND json_extract(+oid, 'bad')`. Below an OR, SQLite also knows that `c IS NULL` never holds
-  for a column that is NOT NULL, and passes over what stands beside it, as long as an index could serve the sides before
-  it. Here a LIKE or a GLOB with a fixed beginning is no such side, nor is an OR of comparisons that SQLite makes one IN
-  or one comparison of. So `d LIKE 'y%' OR (json(d) AND c IS NULL)` can fail here alone. To look a value of such a side
-  up among the expressions of the indexes, a statement compares 1,000,000 expressions at most, and past that it finds
-  none.
+  place of the column in its other terms. So another way to the rows can be chosen, another error can come first, a
+  function can be called more or less often, and one side can fail where the other gives an answer, as with
+  `rowid = 1 AND json_extract(+oid, 'bad')`. Below an OR, SQLite also knows that `c IS NULL` never holds for a column
+  that is NOT NULL, and passes over what stands beside it, as long as an index could serve the sides before it. Here a
+  LIKE or a GLOB with a fixed beginning is no such side, nor is an OR of comparisons that SQLite makes one IN or one
+  comparison of. So `d LIKE 'y%' OR (json(d) AND c IS NULL)` can fail here alone. To look a value of such a side up
+  among the expressions of the indexes, a statement compares 1,000,000 expressions at most, and past that it finds none.
 - **ALTER TABLE** finds what is wrong with a new text of the schema, such as an index over the column that goes, before
   it runs, as `sqlite_schema` says. SQLite finds it while it runs. Where ADD COLUMN computes a CHECK or a generated
   column for the rows that are there, and that fails, the statement ends with the message of the failure, such as
@@ -211,7 +217,7 @@ the whole key that they work with.
   a database counts as a reader, so a DROP TABLE beside it is refused with `database table is locked`.
 - **The opcodes** are those of `sqlite_vm`, and so are their operands, their number, their order, and their addresses,
   which begin anew with each routine. Within one expression, how often a function is called and which error comes first
-  follow SQLite. Over the rows of a query both also depend on the first and the third point here.
+  follow SQLite. Over the rows of a query both also depend on the way to them and on the terms of WHERE.
 - **`OP_SeekScan` and `OP_DeferredSeek`** have no counterpart. They save time in some searches and show neither in a
   plan nor in an answer.
 

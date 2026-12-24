@@ -1,0 +1,302 @@
+#![dialect(Rust)]
+
+//! The rows that the entries of an index name, and those of a table WITHOUT ROWID by its key.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{IndexTerm, IndexValue, RowField, Table};
+use rattlebell__sqlite_syntax::Direction as KeyDirection;
+use rattlebell__sqlite_vm::{
+    Affinity, Condition, Direction, IndexCursor, Instruction, KeySource, Label, Register, RegisterRange, SeekBound,
+    TreeCursor,
+};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::loops::{IndexPath, KeyBound, KeyValue, LevelPlan};
+use crate::plan::select::SelectPlan;
+use crate::write::change::target::RowKeyValues;
+use crate::write::expression::Jump;
+use crate::write::key::tree_of_entries;
+use crate::write::loops::scan::{LoopStep, OpenLevel, SecondPass};
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::{EntryRow, RecordPlace, RowPlace, TableRow};
+
+/// Where a loop over entries begins and ends, in the direction it goes.
+struct EntryRange<'p> {
+    start: Option<&'p KeyBound<SelectPlan>>,
+    end: Option<&'p KeyBound<SelectPlan>>,
+    /// Whether the loop has to begin behind the entries with NULL.
+    begins_past_null: bool,
+    /// Whether it has to end in front of them.
+    ends_at_null: bool,
+}
+
+/// The registers of a key: the values of the equalities, and behind them those of a bound.
+struct KeyRegisters {
+    values: RegisterRange,
+    equality_count: usize,
+    /// How many columns the entries are in order by. A row of values can bound more, since SQLite orders the rows of a
+    /// table WITHOUT ROWID by all of their columns. No two of them have one key, so that changes nothing, and what a
+    /// row bounds is checked again for each entry.
+    ordered_count: usize,
+}
+
+impl KeyRegisters {
+    fn first(&self, count: usize) -> Result<RegisterRange, PlanError> {
+        Ok(self.values.part(0, count.min(self.ordered_count)).ok_or(PlanErrorKind::Inconsistent)?)
+    }
+
+    /// The register at a place behind those of the equalities.
+    fn of_bound(&self, place: usize) -> Result<Register, PlanError> {
+        Ok(self.values.get(self.equality_count + place).ok_or(PlanErrorKind::Inconsistent)?)
+    }
+}
+
+/// The key in front of which a loop ends, or right behind it.
+#[derive(Clone, Copy)]
+struct LastKey {
+    key: RegisterRange,
+    /// Whether an entry that has the key is still one of the loop.
+    is_included: bool,
+}
+
+impl<'p> EntryRange<'p> {
+    fn of(path: &'p IndexPath<SelectPlan>, table: &Table, terms: &[&IndexTerm], is_backward: bool) -> EntryRange<'p> {
+        let bounded = terms.get(path.equalities.len());
+        let can_be_null = bounded.is_some_and(|term| match &term.value {
+            IndexValue::Rowid => false,
+            IndexValue::Column(column) => table.can_be_null(RowField::Column(*column)),
+            IndexValue::Expression(_) => true,
+        });
+        let has_open_start = path.lower.is_none() && path.upper.is_some() && can_be_null;
+        let begins_past_null = has_open_start || path.has_nulls_apart;
+        let (lower, upper) = (path.lower.as_ref(), path.upper.as_ref());
+        let is_falling = bounded.is_some_and(|term| (term.direction == KeyDirection::Ascending) == is_backward);
+        if is_falling {
+            EntryRange { start: upper, end: lower, begins_past_null: false, ends_at_null: begins_past_null }
+        } else {
+            EntryRange { start: lower, end: upper, begins_past_null, ends_at_null: false }
+        }
+    }
+}
+
+impl RoutineWriter<'_> {
+    /// Goes to the first entry, checks what it can answer alone, and goes to its row.
+    pub(crate) fn begin_entries(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        path: &IndexPath<SelectPlan>,
+        open: &mut OpenLevel,
+    ) -> Result<(), PlanError> {
+        let table = &level.table;
+        let bound = table.indexes.get(path.index).ok_or(PlanErrorKind::Inconsistent)?;
+        let side_index = level.side_index();
+        let entry = match side_index {
+            Some(_) => {
+                let (source, column_count) = tree_of_entries(table, bound)?;
+                self.code.index_cursor(source, column_count)
+            }
+            None => match self.cursor_on(table)? {
+                TreeCursor::Index(rows) => rows,
+                TreeCursor::Table(_) => return Err(PlanErrorKind::Inconsistent.into()),
+            },
+        };
+        // What the entries are in order by.
+        let payload = side_index.map_or(&[][..], |bound| &bound.index.payload);
+        let terms: Vec<&IndexTerm> = bound.index.key.iter().chain(payload).collect();
+        let range = EntryRange::of(path, &table.table, &terms, level.is_backward);
+        self.seek_entries(path, &terms, &range, entry, open)?;
+        if path.is_one_entry {
+            open.step = None;
+        }
+        if side_index.is_none() {
+            self.scope.put_source(level.source, TableRow::at(table, entry.into())?);
+            return Ok(());
+        }
+        let rows = if path.reads_row { Some(self.cursor_on(table)?) } else { None };
+        let fixed_columns = path.fixed_columns.clone();
+        let row = rows.map(|cursor| RecordPlace::at(table, cursor)).transpose()?;
+        let place = RowPlace::Entry(EntryRow { entry, index: path.index, row, fixed_columns }.into());
+        self.scope.put_source(level.source, TableRow { table: table.clone(), place });
+        if let Some(computed) = &path.entry {
+            self.scope.put_entry(computed.source, entry);
+        }
+        for check in &path.entry_checks {
+            self.jump(check, Jump::unless_true(open.next_row))?;
+        }
+        if let Some(rows) = rows {
+            let key = self.read_key_of_entry(table, bound, entry)?;
+            match (rows, key) {
+                (TreeCursor::Table(cursor), RowKeyValues::Rowid(rowid)) => {
+                    self.code.push(Instruction::RequireRow { cursor, rowid });
+                }
+                _ => self.seek_row(rows, key, open.next_row)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Goes to the first entry between the bounds, and ends the loop behind the last one.
+    fn seek_entries(
+        &mut self,
+        path: &IndexPath<SelectPlan>,
+        terms: &[&IndexTerm],
+        range: &EntryRange<'_>,
+        entry: IndexCursor,
+        open: &mut OpenLevel,
+    ) -> Result<(), PlanError> {
+        let count_of = |bound: Option<&KeyBound<SelectPlan>>| bound.map_or(1, |bound| bound.values.len());
+        let equality_count = path.equalities.len();
+        let registers = self.code.registers(equality_count + count_of(range.start).max(count_of(range.end)));
+        let key = KeyRegisters { values: registers, equality_count, ordered_count: terms.len() };
+        self.write_equalities(path, terms, &key, open)?;
+
+        let second_pass = path.has_nulls_apart.then(|| SecondPass {
+            passes_left: self.code.register(),
+            next_pass: self.code.label(),
+            start: self.code.label(),
+        });
+        let missed = second_pass.map_or(open.next_value, |pass| pass.next_pass);
+        let mut is_included = range.start.is_none_or(|bound| !bound.is_strict);
+        let mut start_count = equality_count;
+        if let Some(bound) = range.start {
+            start_count += self.write_bound(bound, &key, missed)?;
+        } else if range.begins_past_null || second_pass.is_some() {
+            self.code.push(Instruction::Load { value: Value::Null, into: key.of_bound(0)?.into() });
+            start_count += 1;
+            is_included = !range.begins_past_null;
+        }
+        if let Some(SecondPass { passes_left, .. }) = second_pass {
+            self.code.push(Instruction::Load { value: Value::Integer(1), into: passes_left.into() });
+        }
+        self.seek_first(entry, key.first(start_count)?, is_included, open.direction, missed);
+        let (each_row, body) = (self.code.label(), self.code.label());
+        if let Some(SecondPass { start, .. }) = second_pass {
+            // The entries with NULL where the first pass had the others, or the other way round.
+            let first = self.code.label();
+            self.code.push(Instruction::Jump { to: first });
+            self.code.place(start);
+            let count = if is_included { start_count - 1 } else { start_count };
+            self.seek_first(entry, key.first(count)?, true, open.direction, missed);
+            self.code.place(first);
+        }
+
+        let mut last = LastKey { key: key.first(equality_count)?, is_included: true };
+        if let Some(bound) = range.end {
+            let count = equality_count + self.write_bound(bound, &key, missed)?;
+            last = LastKey { key: key.first(count)?, is_included: !bound.is_strict };
+        } else if range.ends_at_null {
+            if second_pass.is_none() {
+                self.code.push(Instruction::Load { value: Value::Null, into: key.of_bound(0)?.into() });
+            }
+            last = LastKey { key: key.first(equality_count + 1)?, is_included: second_pass.is_some() };
+        }
+        self.code.place(each_row);
+        if let Some(SecondPass { passes_left, .. }) = second_pass {
+            let of_second = self.code.label();
+            let condition = Condition::IsFalse { register: passes_left, if_null: false };
+            self.code.push(Instruction::JumpIf { condition, to: of_second });
+            self.end_behind(entry, last, open.direction, missed);
+            self.code.push(Instruction::Jump { to: body });
+            self.code.place(of_second);
+            let is_included = range.begins_past_null;
+            let last = LastKey { key: key.first(equality_count + 1)?, is_included };
+            self.end_behind(entry, last, open.direction, missed);
+        } else {
+            self.end_behind(entry, last, open.direction, missed);
+        }
+        self.code.place(body);
+        open.step = Some(LoopStep { cursor: entry.into(), each_row, second_pass });
+        Ok(())
+    }
+
+    /// Computes what the first columns of the key are equal to, with a loop for each list among it.
+    fn write_equalities(
+        &mut self,
+        path: &IndexPath<SelectPlan>,
+        terms: &[&IndexTerm],
+        key: &KeyRegisters,
+        open: &mut OpenLevel,
+    ) -> Result<(), PlanError> {
+        for (place, (value, term)) in path.equalities.iter().zip(terms).enumerate() {
+            let into = key.values.get(place).ok_or(PlanErrorKind::Inconsistent)?;
+            let direction = match (term.direction, open.direction) {
+                (KeyDirection::Ascending, direction) => direction,
+                (KeyDirection::Descending, Direction::Forwards) => Direction::Backwards,
+                (KeyDirection::Descending, Direction::Backwards) => Direction::Forwards,
+            };
+            self.write_key_value(value, direction, into, open)?;
+            let affinity = match value {
+                KeyValue::Equal { affinity, .. }
+                | KeyValue::Is { affinity, .. }
+                | KeyValue::Each { affinity, .. } => *affinity,
+                KeyValue::Null => None,
+            };
+            self.apply_key_affinity(into, affinity);
+        }
+        Ok(())
+    }
+
+    /// Computes the values of a bound behind the equalities, and says how many there are. No entry is behind NULL, so
+    /// that it goes to `if_null` then.
+    fn write_bound(
+        &mut self,
+        bound: &KeyBound<SelectPlan>,
+        key: &KeyRegisters,
+        if_null: Label,
+    ) -> Result<usize, PlanError> {
+        for (place, (value, _)) in bound.values.iter().enumerate() {
+            self.write_value(value, key.of_bound(place)?)?;
+        }
+        if !bound.is_null {
+            self.jump_if_null(key.of_bound(0)?, if_null);
+        }
+        for (place, (_, affinity)) in bound.values.iter().enumerate() {
+            self.apply_key_affinity(key.of_bound(place)?, *affinity);
+        }
+        Ok(bound.values.len())
+    }
+
+    fn apply_key_affinity(&mut self, register: Register, affinity: Option<Affinity>) {
+        if let Some(affinity) = affinity {
+            let affinities = vec![affinity];
+            self.code.push(Instruction::ApplyAffinity { registers: register.into(), affinities });
+        }
+    }
+
+    /// Goes to the first entry in a direction that has the key or stands behind it, or behind it alone.
+    fn seek_first(
+        &mut self,
+        cursor: IndexCursor,
+        key: RegisterRange,
+        is_included: bool,
+        direction: Direction,
+        if_none: Label,
+    ) {
+        if key.len() == 0 {
+            self.code.push(Instruction::Rewind { cursor: cursor.into(), direction, if_empty: if_none });
+            return;
+        }
+        let bound = match (direction, is_included) {
+            (Direction::Forwards, true) => SeekBound::AtOrAfter,
+            (Direction::Forwards, false) => SeekBound::After,
+            (Direction::Backwards, true) => SeekBound::AtOrBefore,
+            (Direction::Backwards, false) => SeekBound::Before,
+        };
+        self.code.push(Instruction::SeekKey { cursor, bound, key, if_none });
+    }
+
+    /// Jumps where the entry stands behind the last key of the loop.
+    fn end_behind(&mut self, cursor: IndexCursor, last: LastKey, direction: Direction, to: Label) {
+        if last.key.len() == 0 {
+            return;
+        }
+        let is_forward = direction == Direction::Forwards;
+        self.code.push(Instruction::CompareKey {
+            left: KeySource::Entry(cursor),
+            right: last.key,
+            if_less: Some(to).filter(|_| !is_forward),
+            if_equal: Some(to).filter(|_| !last.is_included),
+            if_greater: Some(to).filter(|_| is_forward),
+        });
+    }
+}

@@ -1,12 +1,10 @@
 import { buildEdgeValues, collations, encodeText, pickOperand } from '../values.mjs';
 import { writeWord } from './expressions.mjs';
 
-// A table made from a seed: { name, source, keys, columns, setup, isStrict }. keys holds each name by which a statement
-// reaches the rowid or the first column of the key, in the order of which the rows stand. source is how a statement names
-// the table to read it. setup holds the statements by which sqlite3 makes and fills it. A column is { name, type,
-// isRowid, isGenerated }.
-
-const MOST_ROWS = 12;
+// A table made from a seed: { name, keys, columns, indexes, setup, isStrict }. keys holds each name by which a
+// statement reaches the rowid or the first column of the key, in the order of which the rows stand. setup holds the
+// statements by which sqlite3 makes and fills it. A column is { name, type, isRowid, isGenerated }, and an index of
+// CREATE INDEX { name, values, filter }, with what its key holds and which rows it has, or null for all.
 
 const columnNames = ['a', 'b', 'c', '"d e"', 'f'];
 const types = ['', '', 'INTEGER', 'INT', 'TEXT', 'VARCHAR(10)', 'REAL', 'NUMERIC', 'BLOB', 'ANY'];
@@ -77,7 +75,7 @@ const buildInsert = (random, table, encoding) =>
 
 const buildInserts = (random, table, encoding) =>
 {
-  return Array.from({ length: random.pickBelow(MOST_ROWS) }, () => buildInsert(random, table, encoding));
+  return Array.from({ length: random.pickBelow(table.mostRows) }, () => buildInsert(random, table, encoding));
 };
 
 const buildGeneratedColumn = (random, name, columns, isStrict) =>
@@ -181,39 +179,87 @@ const conditions = [
   (column) => `${column} IS NOT NULL`,
 ];
 
-const writeIndexTerm = (random, columns) =>
+// SQLite ends some queries over an index with a virtual column of the type ANY of a STRICT table by "internal query
+// planner error", as the README of sqlite_planner says, so no index here has a generated column of such a table.
+const writeIndexValue = (random, { columns, isStrict }) =>
 {
-  const { name } = random.pickFrom(columns);
-  const value = random.pickBelow(3) === 0 ? `(${random.pickFrom(generatedExpressions)(name)})` : name;
+  const { name } = random.pickFrom(columns.filter((column) => !(isStrict && column.isGenerated)));
 
-  return `${value}${collate(random)}${random.pickFrom(['', ' DESC'])}`;
+  return random.pickBelow(3) === 0 ? `(${random.pickFrom(generatedExpressions)(name)})` : name;
 };
 
 const buildIndex = (random, table, place) =>
 {
-  const terms = Array.from({ length: 1 + random.pickBelow(3) }, () => writeIndexTerm(random, table.columns));
-  const { name } = random.pickFrom(table.columns);
-  const filter = random.pickBelow(3) === 0 ? ` WHERE ${random.pickFrom(conditions)(name)}` : '';
-  const kind = random.pickFrom(['', 'UNIQUE ']);
+  const name = `i${place}`;
+  const values = Array.from({ length: 1 + random.pickBelow(3) }, () => writeIndexValue(random, table));
+  const terms = values.map((value) => `${value}${collate(random)}${random.pickFrom(['', ' DESC'])}`);
+  const filtered = random.pickFrom(table.columns);
+  const filter = random.pickBelow(3) === 0 ? random.pickFrom(conditions)(filtered.name) : null;
+  const kind = random.pickBelow(3) === 0 ? 'UNIQUE ' : '';
+  const written = `CREATE ${kind}INDEX ${name} ON ${table.name}(${terms.join(', ')})`;
 
-  return `CREATE ${kind}INDEX i${place} ON ${table.name}(${terms.join(', ')})${filter}`;
+  return { name: name, values: values, filter: filter, sql: filter === null ? written : `${written} WHERE ${filter}` };
 };
 
-// The same with constraints, and with further indexes, which a statement goes past.
+const buildIndexes = (random, table, count) =>
+{
+  return Array.from({ length: count }, (_, i) => buildIndex(random, table, i));
+};
+
+// The same with constraints, and with further indexes.
 export const buildConstrainedTable = (random, encoding) =>
 {
   return buildTable(random, encoding, {
+    ...plainParts,
     constrain: (columns) => columns.map((column) =>
       ({ ...column, end: `${column.end}${writeColumnConstraint(random, column)}` })),
-    buildIndexes: (table) => Array.from({ length: random.pickBelow(3) }, (_, i) => buildIndex(random, table, i)),
-    writeSource: (name) => `${name} NOT INDEXED`,
+    buildIndexes: (table) => buildIndexes(random, table, random.pickBelow(3)),
   });
 };
 
-const plainParts = { constrain: (columns) => columns, buildIndexes: () => [], writeSource: (name) => name };
-
-export const buildTable = (random, encoding, { constrain, buildIndexes, writeSource } = plainParts) =>
+// The counts as ANALYZE writes them for an index, though of rows that nobody has: how many there are, and how many of
+// them are alike in the first columns of the key. Left out until the planner skips the first column of an index:
+// statistics without the word against that.
+const writeStatistics = (random, { name, values }) =>
 {
+  const counts = values.reduce(
+    (known) => [...known, 1 + random.pickBelow(known.at(-1))],
+    [random.pickFrom([1, 3, 20, 100, 2000, 1000000])],
+  );
+  const words = ['noskipscan', ...random.pickFrom([[], [], [], ['unordered'], [`sz=${1 + random.pickBelow(400)}`]])];
+
+  return `UPDATE sqlite_stat1 SET stat = '${[...counts, ...words].join(' ')}' WHERE idx = '${name}'`;
+};
+
+const buildStatistics = (random, indexes) =>
+{
+  const counted = ['ANALYZE', "UPDATE sqlite_stat1 SET stat = stat || ' noskipscan' WHERE idx IS NOT NULL"];
+  const invented = indexes.filter(() => random.pickBelow(3) > 0).map((index) => writeStatistics(random, index));
+
+  return random.pickFrom([[], counted, [...counted, ...invented]]);
+};
+
+// The same with one to three indexes, more rows, and in two of three tables with statistics.
+export const buildIndexedTable = (random, encoding) =>
+{
+  return buildTable(random, encoding, {
+    ...plainParts,
+    mostRows: 40,
+    buildIndexes: (table) => buildIndexes(random, table, 1 + random.pickBelow(3)),
+    buildStatistics: (indexes) => buildStatistics(random, indexes),
+  });
+};
+
+const plainParts = {
+  mostRows: 12,
+  constrain: (columns) => columns,
+  buildIndexes: () => [],
+  buildStatistics: () => [],
+};
+
+export const buildTable = (random, encoding, parts = plainParts) =>
+{
+  const { constrain } = parts;
   const isStrict = random.pickBelow(4) === 0;
   const stored = columnNames.slice(0, 2 + random.pickBelow(3)).map((name) =>
     ({ name: name, type: random.pickFrom(isStrict ? strictTypes : types), end: collate(random) }));
@@ -222,19 +268,21 @@ export const buildTable = (random, encoding, { constrain, buildIndexes, writeSou
     ? [buildGeneratedColumn(random, columnNames[stored.length], key.columns, isStrict)]
     : [];
   const columns = constrain([...key.columns, ...generated]);
-  const table = { name: random.pickFrom(['t', '"t 1"']), isStrict: isStrict, columns: columns };
+  const { mostRows } = parts;
+  const table = { name: random.pickFrom(['t', '"t 1"']), isStrict: isStrict, columns: columns, mostRows: mostRows };
   const options = [...key.options, ...(isStrict ? ['STRICT'] : [])];
   const creation = buildCreation(table, key.constraints, options);
-  const indexes = buildIndexes(table);
+  const indexes = parts.buildIndexes(table);
   const inserts = buildInserts(random, table, encoding);
   const addition = buildAddition(random, table, encoding);
+  const statistics = parts.buildStatistics(indexes);
 
   return {
     name: table.name,
-    source: writeSource(table.name),
     keys: key.keys,
     columns: addition.columns,
+    indexes: indexes,
     isStrict: isStrict,
-    setup: [creation, ...indexes, ...inserts, ...addition.setup],
+    setup: [creation, ...indexes.map((index) => index.sql), ...inserts, ...addition.setup, ...statistics],
   };
 };
