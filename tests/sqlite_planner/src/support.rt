@@ -1,6 +1,6 @@
 //! A connection that prepares, plans, and runs statements over a file of Linux or a database in memory. The tests of
 //! the package and the commands of `interop/planner.rt` run every statement by it. `support/tasks.rt` has what a
-//! statement asks of the connection itself, and `support/created.rt` makes tables and indexes.
+//! statement asks of the connection itself, and `support/created.rt` what a test finds in a database.
 
 mod created;
 mod tasks;
@@ -18,13 +18,13 @@ use rattlebell__sqlite_schema::{
 use rattlebell__sqlite_vfs::{LinuxVfs, MemoryVfs, SharedVfs};
 use rattlebell__sqlite_vm::{
     CallError, Counters, DatabaseId, DatabaseUse, Direction, HeaderField, Instruction, Machine, MachineSettings,
-    Program, ProgramBuilder, RoutineBuilder, StatementId, Step, VmError,
+    Program, ProgramBuilder, RoutineBuilder, StatementId, Step, TransactionAction, VirtualTable, VmError,
 };
 use sqlite_schema_tests::support::{writable, TestConnection};
 use sqlite_test_support::databases::{new_database, try_open_btree};
 use sqlite_test_support::pages::{geometry, page, schema_format};
 use sqlite_vm_tests::support::{
-    define_main, push_emit, push_emit_entry, push_walk, register_at, row_of, table_in, Rows, READING,
+    connecting, define_main, push_emit, push_emit_entry, push_walk, register_at, row_of, table_in, Rows, READING,
 };
 
 /// Where the main database of `PlannedConnection::in_memory` stands.
@@ -116,6 +116,8 @@ struct ReadyStatement {
     /// Whether it reads or writes a database.
     uses_databases: bool,
     changes_schema: bool,
+    /// Whether it takes back changes of the transaction, which can be some of the schema.
+    rolls_back: bool,
 }
 
 pub struct PlannedConnection {
@@ -124,6 +126,8 @@ pub struct PlannedConnection {
     vfs: SharedVfs,
     /// The encoding of every database.
     encoding: TextEncoding,
+    /// Whether the transaction that is open changed a schema.
+    has_changed_schema: bool,
     /// The schemas and the settings, under which each statement is prepared.
     pub schema: TestConnection,
 }
@@ -155,6 +159,7 @@ impl PlannedConnection {
             machine: Machine::new(Arc::clone(&vfs), main, MachineSettings::default()),
             vfs,
             encoding,
+            has_changed_schema: false,
             schema: TestConnection::with_schema(&[]),
         };
         let [main, temporary] = [(DatabaseId::MAIN, "main"), (DatabaseId::TEMPORARY, "temp")]
@@ -248,6 +253,23 @@ impl PlannedConnection {
         Ok(rows)
     }
 
+    /// Does `job` while a query stands on its first row.
+    pub fn while_reading(&mut self, query: &str, job: impl FnOnce(&mut PlannedConnection)) {
+        let prepared = self.prepare(query.as_bytes()).unwrap().0.unwrap();
+        let CompiledStatement::Program(program) = self.make_ready(&prepared).unwrap().compiled else {
+            panic!("no query: {}", query);
+        };
+        let statement = self.machine.prepare(Arc::new(program));
+        assert_eq!(self.machine.step(statement), Ok(Step::Row), "{}", query);
+        job(self);
+        self.machine.finalize(statement).unwrap();
+    }
+
+    /// Connects a virtual table of the main database, as a connection does before a statement names it.
+    pub fn connect_table(&mut self, handle: &Arc<VirtualTable>) {
+        self.rows_of_program(connecting(handle)).unwrap();
+    }
+
     /// Runs the first statement of a text and gives the length of what it took of it. A schema that is old is read
     /// again before the statement did anything, as `sqlite3_step` does.
     fn run_first(&mut self, text: &[u8], parameters: &[Value], rows: &mut Rows) -> Result<usize, Failure> {
@@ -281,6 +303,10 @@ impl PlannedConnection {
             compiled: plan(statement, &self.plan_environment())?.compile()?,
             uses_databases: !statement.databases.is_empty(),
             changes_schema: matches!(statement.kind, BoundStatement::Schema(_)),
+            rolls_back: matches!(
+                statement.kind,
+                BoundStatement::Transaction(TransactionAction::Rollback | TransactionAction::RollbackTo(_))
+            ),
         })
     }
 
@@ -299,8 +325,14 @@ impl PlannedConnection {
         if !self.is_in_transaction() && (was_in_transaction || ready.uses_databases) {
             self.schema.settings.defers_foreign_keys = false;
         }
-        done?;
-        if ready.changes_schema { self.read_schemas() } else { Ok(()) }
+        // A failure can end the transaction too. An old schema can have the cookie of the new one, so what was read of
+        // it is worth nothing any more.
+        let is_ended_by_failure = done.is_err() && was_in_transaction && !self.is_in_transaction();
+        let is_schema_old = (done.is_ok() && ready.changes_schema)
+            || (self.has_changed_schema && (ready.rolls_back || is_ended_by_failure));
+        self.has_changed_schema = self.is_in_transaction() && (self.has_changed_schema || ready.changes_schema);
+        let read = if is_schema_old { self.read_schemas() } else { Ok(()) };
+        done.and(read)
     }
 
     /// Runs a program to its end. The rows it gave before a failure stay.
