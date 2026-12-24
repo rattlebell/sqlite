@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rattlebell__sqlite_format::PageNumber;
 use rattlebell__sqlite_syntax::{
     ColumnConstraintKind, ColumnDefinition, Condition, ConflictAction, ConstraintName, CreateTable, DefaultValue, Direction,
-    Expression, IndexedColumn, ParseErrorKind, Reference, Span, TableBody, TableConstraintKind, TableOptions, Text,
+    Expression, IndexedColumn, Limit, ParseErrorKind, Reference, Span, TableBody, TableConstraintKind, TableOptions, Text,
 };
 use rattlebell__sqlite_vm::Affinity;
 
@@ -43,10 +43,7 @@ pub(crate) fn define_new_table(
     context: &DefinitionContext<'_>,
 ) -> Result<(Table, Permission), SchemaError> {
     let name = create.name.name.text();
-    let TableBody::Definition { options, .. } = &create.body else {
-        return Err(SchemaErrorKind::Malformed { name: Some(name.clone()), detail: None }.into());
-    };
-    let (table, permission) = TableDraft::read(create, TablePurpose::Stored, context)?.finish(options, root)?;
+    let (table, permission) = define_columns(create, root, context)?;
     let mut own_columns = OwnColumns::new(&table);
     let has_given_column = table.columns.iter().any(|column| !column.is_generated());
     if !has_given_column {
@@ -60,11 +57,68 @@ pub(crate) fn define_new_table(
     let expressions: Vec<_> = checks.chain(generated).collect();
     // SQLite has no word for a table there, and shows none: an expression of a table reaches no other one.
     let bound = own_columns.check(&table, &expressions, ObjectWord::Index, name, context)?;
-    if !context.is_stored() {
+    // SQLite computes them once for a table that a statement makes, and never for a text of the schema.
+    if context.home.is_some() {
         let generated = bound.get(table.checks.len()..).unwrap_or_default();
         check_generated_columns(&table, generated, &context.environment.settings.limits)?;
     }
     Ok((table, permission))
+}
+
+/// The same before anything looks at the names in a CHECK or in a generated column, for whoever wants to look at them
+/// itself.
+pub(crate) fn define_columns(
+    create: &CreateTable,
+    root: Option<PageNumber>,
+    context: &DefinitionContext<'_>,
+) -> Result<(Table, Permission), SchemaError> {
+    let TableBody::Definition { options, .. } = &create.body else {
+        let name = Some(create.name.name.text().clone());
+        return Err(SchemaErrorKind::Malformed { name, detail: None }.into());
+    };
+    TableDraft::read(create, TablePurpose::Stored, context)?.finish(options, root)
+}
+
+/// The column of an ADD COLUMN, with what ALTER TABLE asks of it.
+pub(crate) struct AddedColumn {
+    pub(crate) column: Column,
+    pub(crate) is_primary_key: bool,
+    pub(crate) is_unique: bool,
+    pub(crate) has_check: bool,
+    pub(crate) has_foreign_key: bool,
+}
+
+/// Reads the column that an ADD COLUMN puts behind those of a table, with the faults it has on its own. Its CHECK and the
+/// expression of a generated one wait for the new text of the table. `sqlite3AlterBeginAddColumn` in `alter.c`.
+pub(crate) fn define_added_column(
+    table: &Table,
+    definition: &ColumnDefinition,
+    context: &DefinitionContext<'_>,
+) -> Result<AddedColumn, SchemaError> {
+    // Until the text is written, the copy of the table that takes the column goes by a name no other table has.
+    let name = Text::new([b"sqlite_altertab_", table.name.as_bytes()].concat()).unwrap_or_default();
+    let place = ColumnIndex::new(table.columns.len());
+    if place.position() >= context.environment.settings.limits.get(Limit::Columns) as usize {
+        return Err(ParseErrorKind::TooManyTableColumns { table: name }.into());
+    }
+    let mut draft = TableDraft::empty(name, TablePurpose::Stored, context);
+    let names = table.columns.iter().enumerate();
+    draft.places = names.map(|(place, column)| (NameKey::new(&column.name), ColumnIndex::new(place))).collect();
+    draft.standard_types = vec![None; table.columns.len()];
+    draft.columns = table.columns.clone();
+    draft.add_column(definition)?;
+    if table.is_strict() {
+        // A type that a STRICT table does not take is refused with the new text of the table.
+        draft.columns[place.position()].strict_type =
+            draft.standard_types[place.position()].map(|standard| standard.strict_type());
+    }
+    Ok(AddedColumn {
+        is_primary_key: draft.is_key_column(place),
+        is_unique: draft.indexes.count() > 0,
+        has_check: !draft.checks.is_empty(),
+        has_foreign_key: !draft.foreign_keys.is_empty(),
+        column: draft.columns.swap_remove(place.position()),
+    })
 }
 
 /// What a CREATE TABLE is read for.
@@ -105,13 +159,25 @@ impl<'a> TableDraft<'a> {
         purpose: TablePurpose,
         context: &'a DefinitionContext<'a>,
     ) -> Result<TableDraft<'a>, SchemaError> {
-        let name = create.name.name.text().clone();
+        let mut draft = TableDraft::empty(create.name.name.text().clone(), purpose, context);
+        if let TableBody::Definition { columns, constraints, .. } = &create.body {
+            for column in columns {
+                draft.add_column(column)?;
+            }
+            for constraint in constraints {
+                draft.add_constraint(constraint.name.as_ref(), &constraint.kind)?;
+            }
+        }
+        Ok(draft)
+    }
+
+    fn empty(name: Text, purpose: TablePurpose, context: &'a DefinitionContext<'a>) -> TableDraft<'a> {
         let prefix = match purpose {
             TablePurpose::Stored => "sqlite_autoindex_",
             // SQLite gives it another name, so that no index of the schema has it.
             TablePurpose::Declaration => "sqlite_butoindex_",
         };
-        let mut draft = TableDraft {
+        TableDraft {
             context,
             purpose,
             asker: context.asker_about(&name),
@@ -125,16 +191,7 @@ impl<'a> TableDraft<'a> {
             checks: Vec::new(),
             foreign_keys: Vec::new(),
             name,
-        };
-        if let TableBody::Definition { columns, constraints, .. } = &create.body {
-            for column in columns {
-                draft.add_column(column)?;
-            }
-            for constraint in constraints {
-                draft.add_constraint(constraint.name.as_ref(), &constraint.kind)?;
-            }
         }
-        Ok(draft)
     }
 
     /// `sqlite3AddColumn` in `build.c`, and what the constraints of the column add.
@@ -370,7 +427,7 @@ impl<'a> TableDraft<'a> {
             let name = if is_primary_key { TermName::within_collations(term) } else { TermName::of(term) };
             let Some(column) = name.as_ref().and_then(|name| self.find(name.name)) else {
                 return Err(match name {
-                    Some(TermName { name, is_string: true }) => missing_column(name, term),
+                    Some(TermName { name, is_string: true, .. }) => missing_column(name, term),
                     _ => self.constraint_fault(term),
                 });
             };

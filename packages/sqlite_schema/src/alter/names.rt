@@ -1,0 +1,412 @@
+#![dialect(Rust)]
+
+//! What each name in a text of the schema means. SQLite keeps the token of each name while it parses, resolves the tree,
+//! and then looks for what it changes; here `Binder` notes both at once.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_syntax::{
+    ColumnConstraintKind, CreateIndex, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, Expression, Name,
+    Reference, Span, StatementKind, TableBody, TableConstraintKind, Text, TextSource, TriggerEvent, TriggerStep,
+    TriggerStepKind,
+};
+use rattlebell__sqlite_vm::DatabaseId;
+
+use crate::alter::schema_text::SchemaText;
+use crate::alter::trigger_queries::{assignments_of, StepQueries};
+use crate::binder::{
+    Binder, Located, NameTarget, NameUse, Place, Scope, SourceText, TableIdentity, TextOwner, VisibleSource,
+};
+use crate::bound::expression::RowReference;
+use crate::catalog::Catalog;
+use crate::define::{
+    changed_table, check_indexable, check_trigger_target, declared_collation, define_columns, missing_column,
+    DefinitionContext, TermName,
+};
+use crate::definition::names::{known_text, NameKey};
+use crate::definition::schema::DatabaseSchema;
+use crate::definition::table::{ColumnIndex, Relation};
+use crate::environment::Environment;
+use crate::error::alter::AlterFault;
+use crate::error::definition::DefinitionFault;
+use crate::error::name::{NameFault, ObjectWord};
+use crate::error::SchemaError;
+use crate::protection::is_kept_shadow;
+
+/// The names in a text.
+pub(super) struct TextNames {
+    pub(super) uses: Vec<NameUse>,
+    /// What the text is a trigger of, if it is one.
+    pub(super) trigger_table: Option<TableIdentity>,
+}
+
+/// How much of a text counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reach {
+    Whole,
+    /// Without the queries of views and the steps of triggers, which `PRAGMA legacy_alter_table` leaves alone.
+    WithoutQueries,
+}
+
+/// Reads the texts of one database one after the other, against the schemas of a catalog. What it finds of a table serves
+/// all of them.
+pub(super) struct NameReader<'a> {
+    binder: Binder<'a>,
+    environment: Environment<'a>,
+    database: DatabaseId,
+    schema: &'a DatabaseSchema,
+    reach: Reach,
+}
+
+/// The columns of the table that a text defines, or that an index is over.
+struct OwnTable {
+    identity: TableIdentity,
+    row: VisibleSource,
+}
+
+impl OwnTable {
+    fn find(&self, name: &Text) -> Option<ColumnIndex> {
+        self.row.columns.find(&NameKey::new(name)).map(ColumnIndex::new)
+    }
+
+    fn column(&self, name: &Text) -> Option<NameTarget> {
+        self.find(name).map(|column| NameTarget::Column { table: self.identity.clone(), column })
+    }
+}
+
+impl<'a> NameReader<'a> {
+    pub(super) fn new(
+        environment: Environment<'a>,
+        catalog: &'a Catalog,
+        database: DatabaseId,
+        reach: Reach,
+    ) -> Result<NameReader<'a>, SchemaError> {
+        let schema = catalog.schema(database).ok_or(AlterFault::Corrupt)?;
+        let text = SourceText::of_statement(&[], &environment);
+        Ok(NameReader { binder: Binder::new(text, catalog, environment), environment, database, schema, reach })
+    }
+
+    /// The names of a text, or the first of them that means nothing.
+    pub(super) fn read(&mut self, text: &'a SchemaText<'a>) -> Result<TextNames, SchemaError> {
+        let trigger_table = match &text.statement {
+            StatementKind::CreateTable(create) => self.read_table(text.sql, create).map(|()| None),
+            StatementKind::CreateVirtualTable(create) => self.read_virtual_table(text.sql, create).map(|()| None),
+            StatementKind::CreateIndex(create) => self.read_index(text.sql, create).map(|()| None),
+            StatementKind::CreateView(create) => self.read_view(text.sql, create).map(|()| None),
+            StatementKind::CreateTrigger(create) => self.read_trigger(text.sql, create, &text.steps).map(Some),
+            _ => Err(AlterFault::Corrupt.into()),
+        };
+        let uses = self.binder.names.take().unwrap_or_default();
+        Ok(TextNames { uses, trigger_table: trigger_table? })
+    }
+
+    /// The text as SQLite reads it here: as a new one, and not as one of the schema.
+    fn context(&self, sql: &'a Text) -> DefinitionContext<'a> {
+        DefinitionContext {
+            environment: self.environment,
+            database: self.schema.name(),
+            sql,
+            source: TextSource::Caller,
+            format: self.schema.header().format,
+            home: None,
+        }
+    }
+
+    fn begin_definition(&mut self, sql: &'a Text) {
+        self.binder.begin_text(SourceText::of_new_definition(sql.as_bytes(), &self.environment));
+    }
+
+    fn begin_query(&mut self, sql: &'a Text, word: ObjectWord, name: &'a Text) {
+        self.binder.begin_text(SourceText {
+            bytes: sql.as_bytes(),
+            owner: Some(TextOwner { word, name, database: self.database }),
+            cause: None,
+            takes_quoted_strings: self.environment.settings.takes_quoted_strings_in_statements,
+        });
+    }
+
+    fn own(&self, name: &Text) -> TableIdentity {
+        TableIdentity { database: self.database, name: name.clone() }
+    }
+
+    fn note(&mut self, span: Span, target: Option<NameTarget>) {
+        if let Some(target) = target {
+            self.binder.note_name(span, || target);
+        }
+    }
+
+    fn read_table(&mut self, sql: &'a Text, create: &'a CreateTable) -> Result<(), SchemaError> {
+        self.begin_definition(sql);
+        let (table, _) = define_columns(create, None, &self.context(sql))?;
+        let table = Arc::new(table);
+        let row = self.binder.visible_table(self.database, &table, RowReference::OwnRow);
+        let own = OwnTable { identity: self.own(&table.name), row };
+        self.note(create.name.name.span(), Some(NameTarget::Table(own.identity.clone())));
+        // `define_columns` refused any other body.
+        let TableBody::Definition { columns, constraints, .. } = &create.body else {
+            return Err(AlterFault::Corrupt.into());
+        };
+        let mut checks = Vec::new();
+        let mut generated = Vec::new();
+        for column in columns {
+            self.note(column.name.span(), own.column(column.name.text()));
+            for constraint in &column.constraints {
+                match &constraint.kind {
+                    ColumnConstraintKind::Check(condition) => checks.push((&condition.expression, Place::Check)),
+                    ColumnConstraintKind::Generated { expression, .. } => {
+                        generated.push((expression, Place::GeneratedColumn));
+                    }
+                    ColumnConstraintKind::References(reference) => self.note_parent(reference, &own),
+                    _ => {}
+                }
+            }
+        }
+        for constraint in constraints {
+            match &constraint.kind {
+                TableConstraintKind::PrimaryKey { columns, .. } | TableConstraintKind::Unique { columns, .. } => {
+                    for term in columns.iter().filter_map(|column| TermName::within_collations(&column.expression)) {
+                        self.note(term.span, own.column(term.name));
+                    }
+                }
+                TableConstraintKind::Check { condition, .. } => checks.push((&condition.expression, Place::Check)),
+                TableConstraintKind::ForeignKey { columns, reference } => {
+                    for column in columns {
+                        self.note(column.span(), own.column(column.text()));
+                    }
+                    self.note_parent(reference, &own);
+                }
+            }
+        }
+        self.bind_own(&checks, &own)?;
+        if table.columns.iter().all(|column| column.is_generated()) {
+            return Err(DefinitionFault::NoGivenColumn.into());
+        }
+        self.bind_own(&generated, &own)
+    }
+
+    /// Without the queries, only the name of a table is changed outside of them, and no name before a column.
+    fn bind_own(&mut self, expressions: &[(&'a Expression, Place)], own: &OwnTable) -> Result<(), SchemaError> {
+        let count = self.binder.names.as_ref().map_or(0, Vec::len);
+        for (expression, place) in expressions {
+            self.binder.bind_own_expression(expression, own.row.clone(), *place)?;
+        }
+        if self.reach == Reach::WithoutQueries {
+            if let Some(names) = &mut self.binder.names {
+                names.truncate(count);
+            }
+        }
+        Ok(())
+    }
+
+    /// The table that a foreign key points to is one of the same database, whether it is there or not.
+    fn note_parent(&mut self, reference: &'a Reference, own: &OwnTable) {
+        let parent = reference.table.text();
+        if self.reach == Reach::Whole || self.environment.settings.enforces_foreign_keys {
+            let target = NameTarget::Table(self.own(parent));
+            self.note(reference.table.span(), Some(target));
+        }
+        if parent.eq_ignore_case(&own.identity.name) {
+            for column in &reference.columns {
+                self.note(column.span(), own.column(column.text()));
+            }
+        } else if let Some(table) = self.schema.find_table(parent).filter(|_| !reference.columns.is_empty()) {
+            let row = self.binder.visible_table(self.database, table, RowReference::OwnRow);
+            let parent = OwnTable { identity: self.own(&table.name), row };
+            for column in &reference.columns {
+                self.note(column.span(), parent.column(column.text()));
+            }
+        }
+    }
+
+    fn read_virtual_table(&mut self, sql: &'a Text, create: &'a CreateVirtualTable) -> Result<(), SchemaError> {
+        self.begin_definition(sql);
+        let target = NameTarget::Table(self.own(create.name.name.text()));
+        self.note(create.name.name.span(), Some(target));
+        Ok(())
+    }
+
+    /// The faults come in the order of `define_index`.
+    fn read_index(&mut self, sql: &'a Text, create: &'a CreateIndex) -> Result<(), SchemaError> {
+        self.begin_definition(sql);
+        let context = self.context(sql);
+        let schema = self.schema;
+        let name = create.table.text();
+        let relation = schema.find_relation(name).ok_or_else(|| self.missing_table(name))?;
+        check_indexable(relation.kind())?;
+        let Relation::Table(table) = relation else {
+            return Err(AlterFault::Corrupt.into());
+        };
+        let row = self.binder.visible_table(self.database, table, RowReference::OwnRow);
+        let own = OwnTable { identity: self.own(&table.name), row };
+        self.note(create.table.span(), Some(NameTarget::Table(own.identity.clone())));
+        if let Some(filter) = &create.filter {
+            let bound = self.bind_own(&[(filter, Place::IndexFilter)], &own);
+            if bound.is_err() {
+                let first = create.columns.first().map(|column| &column.expression);
+                if let Some(first) = first.filter(|first| TermName::of(first).is_some_and(|name| !name.is_string)) {
+                    self.bind_own(&[(first, Place::IndexTerm)], &own)?;
+                }
+            }
+            bound?;
+        }
+        for column in &create.columns {
+            let term = &column.expression;
+            let named = TermName::of(term);
+            let is_string = named.as_ref().is_some_and(|name| name.is_string);
+            match named.map(|name| (name.span, own.column(name.name), name.name)) {
+                Some((span, Some(target), _)) => self.note(span, Some(target)),
+                Some((_, None, name)) if is_string => return Err(missing_column(name, term)),
+                _ => self.bind_own(&[(term, Place::IndexTerm)], &own)?,
+            }
+            context.check_collation(declared_collation(term).unwrap_or(&known_text("BINARY")))?;
+        }
+        Ok(())
+    }
+
+    fn missing_table(&self, name: &Text) -> SchemaError {
+        NameFault::NoSuchTable { database: Some(self.schema.name().clone()), table: name.clone() }.into()
+    }
+
+    fn read_view(&mut self, sql: &'a Text, create: &'a CreateView) -> Result<(), SchemaError> {
+        self.begin_query(sql, ObjectWord::View, create.name.name.text());
+        if self.reach == Reach::Whole {
+            self.binder.prepare_select(&create.select)?;
+        }
+        Ok(())
+    }
+
+    /// Reads a trigger, and gives its table. `renameResolveTrigger` in `alter.c`.
+    fn read_trigger(
+        &mut self,
+        sql: &'a Text,
+        create: &'a CreateTrigger,
+        steps: &'a [StepQueries],
+    ) -> Result<TableIdentity, SchemaError> {
+        self.begin_query(sql, ObjectWord::Trigger, create.name.name.text());
+        let catalog = self.binder.catalog;
+        let name = create.table.name.text();
+        let written = create.table.schema.as_ref().map(|schema| schema.text());
+        let (database, relation) =
+            catalog.find_trigger_table(self.database, written, name).ok_or_else(|| match self.database {
+                DatabaseId::TEMPORARY => {
+                    NameFault::NoSuchTable { database: written.cloned(), table: name.clone() }.into()
+                }
+                _ => self.missing_table(name),
+            })?;
+        let is_kept = is_kept_shadow(catalog, &self.environment, database, name);
+        check_trigger_target(create, relation.kind(), is_kept, &self.context(sql))?;
+        let identity = TableIdentity { database, name: relation.name().clone() };
+        self.note(create.table.name.span(), Some(NameTarget::Table(identity.clone())));
+        if self.reach == Reach::Whole {
+            self.read_trigger_body(create, steps, &identity, relation)?;
+        }
+        Ok(identity)
+    }
+
+    fn read_trigger_body(
+        &mut self,
+        create: &'a CreateTrigger,
+        steps: &'a [StepQueries],
+        identity: &TableIdentity,
+        relation: &'a Relation,
+    ) -> Result<(), SchemaError> {
+        let row = self.binder.visible_relation(identity.database, relation, RowReference::New)?;
+        if let TriggerEvent::UpdateOf(columns) = &create.event {
+            self.note_columns(columns, &OwnTable { identity: identity.clone(), row: row.clone() });
+        }
+        let mut scope = Scope::new(Place::Statement);
+        if create.event != TriggerEvent::Delete {
+            scope.rows.push(VisibleSource { name: Some(known_text("new")), ..row.clone() });
+        }
+        if create.event != TriggerEvent::Insert {
+            scope.rows.push(VisibleSource { name: Some(known_text("old")), row: RowReference::Old, ..row });
+        }
+        let ((), _) = self.binder.within_scope(scope, |binder| {
+            if let Some(condition) = &create.condition {
+                binder.bind_expression(condition)?;
+            }
+            for (step, queries) in create.steps.iter().zip(steps) {
+                read_step(binder, step, queries)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn note_columns(&mut self, columns: &[Name], own: &OwnTable) {
+        for column in columns {
+            self.note(column.span(), own.column(column.text()));
+        }
+    }
+}
+
+/// Reads a statement of a trigger, whose NEW and OLD are in reach.
+fn read_step<'a>(
+    binder: &mut Binder<'a>,
+    step: &'a TriggerStep,
+    queries: &'a StepQueries,
+) -> Result<(), SchemaError> {
+    match &step.kind {
+        TriggerStepKind::Select(select) => {
+            binder.prepare_select(select)?;
+        }
+        TriggerStepKind::Insert { query, .. } => {
+            binder.prepare_select(&query.select)?;
+        }
+        TriggerStepKind::Update(_) | TriggerStepKind::Delete(_) => {}
+    }
+    let start = binder.names.as_ref().map_or(0, Vec::len);
+    let read = read_changes(binder, step, queries);
+    if let Some(names) = &mut binder.names {
+        let mut noted = names.split_off(start);
+        noted.retain(|name| queries.keeps(name));
+        names.append(&mut noted);
+    }
+    read
+}
+
+/// Reads what a statement changes, and what it makes of that.
+fn read_changes<'a>(
+    binder: &mut Binder<'a>,
+    step: &'a TriggerStep,
+    queries: &'a StepQueries,
+) -> Result<(), SchemaError> {
+    for query in &queries.changes {
+        binder.prepare_select(query)?;
+    }
+    let Some(target) = changed_table(step) else {
+        return Ok(());
+    };
+    let located = binder.locate_relation(target.schema.as_ref().map(|schema| schema.text()), target.name.text())?;
+    let Located::Stored { database, relation } = located else {
+        return Ok(());
+    };
+    let row = binder.visible_relation(database, relation, RowReference::Excluded)?;
+    let own = OwnTable { identity: TableIdentity { database, name: relation.name().clone() }, row };
+    for column in set_columns(step) {
+        if let Some(target) = own.column(column.text()) {
+            binder.note_name(column.span(), || target);
+        }
+    }
+    if queries.upserts.is_empty() {
+        return Ok(());
+    }
+    let mut scope = Scope::new(Place::Statement);
+    scope.rows.push(VisibleSource { name: Some(known_text("excluded")), ..own.row });
+    let ((), _) = binder.within_scope(scope, |binder| {
+        for query in &queries.upserts {
+            binder.prepare_select(query)?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// The columns that a statement gives values to, by their names alone.
+fn set_columns(step: &TriggerStep) -> Vec<&Name> {
+    let inserted = match &step.kind {
+        TriggerStepKind::Insert { target, .. } => &target.columns[..],
+        _ => &[],
+    };
+    inserted.iter().chain(assignments_of(step).flat_map(|assignment| &assignment.columns)).collect()
+}
