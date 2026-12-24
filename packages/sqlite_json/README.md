@@ -59,6 +59,12 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
   parse the text that their twins give, so JSON5 in JSONB does not outlast them.
 - **An aggregate over a window** takes the row that leaves the frame out of the text, so a frame that moves is not
   gathered anew for each row. `json_group_object` leaves out a row whose label is NULL.
+- **The rows of a table** come in the order of the JSON, their rowids counted from 0. `id` and `parent` are places in
+  the JSONB, which rise but leave gaps. `root` is `$` where the call gives none. Without the JSON, with NULL for it or
+  for the root, and with a root that leads nowhere, a table is empty. `value` has the subtype of JSON where it is an
+  array or an object, in the tables for JSONB too.
+- **A table over a damaged blob** gives the rows before the damage, and then the error `malformed JSON`. The row of the
+  damaged element can still come out where the statement does not read its value.
 - **The subtype** `JSON_SUBTYPE` is on each text that is JSON but the one of `json_pretty`, and on what `json_extract`
   gives if it is an array or an object. JSONB needs none, but as in SQLite `jsonb_array`, `jsonb_object`,
   `jsonb_group_object`, and a `jsonb_group_array` without rows have it too.
@@ -80,6 +86,9 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
 - A `json_group_object` whose text fills the limit but for its last bracket is NULL and no error, as in SQLite.
 - That limit is also the only bound on what `json_pretty` makes of a damaged blob: SQLite writes some bytes of one again
   and again, so a hundred of them can become megabytes. Set a lower limit for blobs of an unknown origin.
+- `json_tree` and `jsonb_tree` go into JSONB of any depth, since the bound of 1000 is one of the text. The walk takes
+  linear time, but `value` and `fullkey` are written anew for each row, so over deep JSON a statement that reads them
+  takes time and gives bytes that grow with the square of its size, as in SQLite.
 
 ## License
 

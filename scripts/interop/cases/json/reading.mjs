@@ -72,7 +72,7 @@ export const pickJsonWord = (random, encoding) =>
 };
 
 // The text with bytes in it that are no characters.
-const encodeDamaged = (random, encoding, text) =>
+export const encodeDamaged = (random, encoding, text) =>
 {
   const parts = [...text].map((character) => toHex(encodeText(character, encoding)));
   const place = random.pickBelow(parts.length + 1);
