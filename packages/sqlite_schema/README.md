@@ -127,7 +127,9 @@ What a planner does with a bound statement:
 - `BoundSource::named_columns` is what SQLite asks whether an index covers a source: `colUsed`. It can hold more than
   the expressions read, since a test for NULL that is answered leaves no column behind. A generated column in it means
   every column of the table. Where a planner makes one query of two, as `flattenSubquery` does, SQLite works the list
-  out anew from the expressions. `BoundUpdate::named_columns` is that of the target beside a FROM.
+  out anew from the expressions.
+- `BoundUpdate::from` holds the `BoundJoinedRows` of an UPDATE with a FROM clause, the query that SQLite makes of it. The
+  target is its first source, a view with its query, and has its `named_columns` there.
 
 What the caller hands in, an `Environment`:
 

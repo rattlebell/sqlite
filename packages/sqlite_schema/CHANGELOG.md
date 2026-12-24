@@ -34,9 +34,12 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     `BoundTable::fits_rows_of` whether the rows of one table can go into another one as they are.
 - fold tests for NULL and check rows of VALUES as SQLite does (#23)
   - `BoundSource` has the field `named_columns`: the columns of it that the statement names, also where no expression is
-    left that reads them. `BoundUpdate` has it for its target beside a FROM.
+    left that reads them.
+  - `BoundUpdate::from` is an `Option<BoundJoinedRows>`, `None` without a FROM clause. Its `sources` begin with the
+    target, a view with its query, and `query` and `is_aggregate` stand there and no longer in the `BoundUpdate`.
   - The query of a `BoundView` holds the WHERE of the statement and so gives only the rows that this keeps. The `filter`
-    of the `BoundUpdate` or the `BoundDelete` is asked once more over them.
+    of the `BoundUpdate` or the `BoundDelete` is asked once more over them. An UPDATE with a FROM clause has no query
+    there.
   - `BoundInsert` has the field `is_whole_source`, which marks a query that gives one table as it is, and
     `BoundTable::matching_indexes` names the index of that table for each one of the target.
 
