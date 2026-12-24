@@ -42,6 +42,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     there.
   - `BoundInsert` has the field `is_whole_source`, which marks a query that gives one table as it is, and
     `BoundTable::matching_indexes` names the index of that table for each one of the target.
+- build on `rattlebell__sqlite_vm` 0.3.0 and `rattlebell__sqlite_functions` 0.3.0 (#24)
+  - The functions and the virtual tables it takes in are those of these versions, whose `CallError` has an
+    `Option<String>` as its `text`.
 
 ### Fixes
 
