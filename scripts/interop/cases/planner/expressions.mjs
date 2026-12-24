@@ -71,6 +71,25 @@ const faults = [
   `SELECT id, failing FROM made`,
   'SELECT id FROM made WHERE failing',
   'SELECT 0 AND failing, coalesce(id, failing) FROM made',
+  // Behind a COLLATE a call is computed before all else.
+  ...[
+    `${overflow} + 1`,
+    `(${overflow} COLLATE rtrim) + 1`,
+    `${overflow} COLLATE rtrim`,
+    `('a' COLLATE rtrim < 'b') + ${overflow}`,
+    `max(v, ${overflow})`,
+    `max(v, ${overflow} COLLATE rtrim)`,
+    `(1 BETWEEN 3 COLLATE rtrim AND ${overflow})`,
+    `(1 BETWEEN ${overflow} AND 3 COLLATE rtrim)`,
+  ].map((value) => `SELECT id FROM made WHERE +id > 5 AND +id < ${value}`),
+  ...[
+    `1 BETWEEN ${overflow} COLLATE rtrim AND 3`,
+    `1 NOT BETWEEN ${overflow} COLLATE rtrim AND 3`,
+    `1 IN (2, ${overflow} COLLATE rtrim)`,
+    `1 NOT IN (2, ${overflow} COLLATE rtrim)`,
+    `(${overflow} COLLATE rtrim) IS NOT NULL`,
+    `NOT ((${overflow} COLLATE rtrim) IS NULL)`,
+  ].map((value) => `SELECT ${value} WHERE 0`),
 ];
 
 const defaults = [
