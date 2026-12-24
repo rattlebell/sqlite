@@ -4,10 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::{AutoVacuum, Value, ValueRef};
-use rattlebell__sqlite_schema::{
-    prepare, read_schema_pragma, BoundStatement, Catalog, DatabaseSchema, ModuleCall, ReadError, SchemaError,
-    SchemaErrorKind, SchemaPlan, SchemaRow,
-};
+use rattlebell__sqlite_schema::{read_schema_pragma, BoundStatement, Catalog, DatabaseSchema, ReadError, SchemaRow};
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vfs::LinuxVfs;
 use rattlebell__sqlite_vm::DatabaseId;
@@ -19,7 +16,7 @@ use crate::pages::{bytes_of, geometry, to_hex};
 use crate::sqlite_schema::corpus::entries;
 use crate::sqlite_schema::definitions::rows;
 use crate::sqlite_schema::pragmas::{pragma_named, SCHEMA};
-use crate::sqlite_schema::support::{empty_schema, writable, TestAuthorizer, TestConnection};
+use crate::sqlite_schema::support::{empty_schema, writable, ChangeError, TestConnection};
 
 pub struct SchemaCommands {
     connection: TestConnection,
@@ -56,10 +53,8 @@ impl SchemaCommands {
     /// `taken <tail> <accesses> <names>`, where a comma stands between two of the accesses it asks the authorizer about,
     /// as the shell shows them under `.auth on`, and between two names of the columns of its result, or `-` without one;
     /// `refused <offset> <message>`, whose offset is `-` for none; or `empty` for a text without a statement.
-    fn describe_statement(&mut self, text: &[u8]) -> String {
-        self.connection.authorizer = Some(TestAuthorizer::new(&[]));
-        let answer = prepare(text, &self.connection.catalog, &self.connection.environment());
-        let accesses = self.connection.authorizer.take().map_or(Vec::new(), |authorizer| authorizer.take_heard());
+    fn describe_statement(&self, text: &[u8]) -> String {
+        let (answer, accesses) = self.connection.prepare_allowed(text);
         let prepared = match answer {
             Ok(prepared) => prepared,
             Err(error) => return describe_refusal(error.offset, &error),
@@ -88,46 +83,22 @@ impl SchemaCommands {
         Ok(())
     }
 
-    /// `changed <tail>` for a statement that is done as far as it changes the schema, `broken <message>` where the schema
-    /// cannot be read behind it, or `refused <offset> <message>`. A refusal by the module of a virtual table, for what is
-    /// in the way of a table it wants to make or to rename, leaves everything as it was.
+    /// `changed <tail>` for a statement that is done as far as it changes the schema, `broken <message>` where the
+    /// schema cannot be read behind it, or `refused <offset> <message>`, by the package or by the module of a virtual
+    /// table. Only the first one changes anything.
     fn change(&mut self, text: &[u8]) -> String {
-        let environment = self.connection.environment();
-        let prepared = match prepare(text, &self.connection.catalog, &environment) {
+        let prepared = match self.connection.prepare(text) {
             Ok(prepared) => prepared,
             Err(error) => return describe_refusal(error.offset, &error),
         };
         if let Some(BoundStatement::Schema(plan)) = prepared.statement.map(|statement| statement.kind) {
-            let catalog = self.connection.catalog.clone();
-            if let Err(error) = self.connection.apply(&plan) {
-                let Some(message) = self.refusal_of_module(&plan, &catalog, &error) else {
-                    return format!("broken {}", to_hex(error.to_string().as_bytes()));
-                };
-                self.connection.catalog = catalog;
-                return describe_refusal(None, &message);
+            match self.connection.apply(&plan) {
+                Ok(()) => {}
+                Err(ChangeError::Module(refusal)) => return describe_refusal(None, &refusal),
+                Err(ChangeError::Schema(error)) => return format!("broken {}", to_hex(error.to_string().as_bytes())),
             }
         }
         format!("changed {}", prepared.tail)
-    }
-
-    /// What `fts5` says where one of the tables it keeps its index in could not be made or renamed, or `None` where a
-    /// schema could not be read. `catalog` is the one from before the statement. `sqlite3Fts5CreateTable` in
-    /// `fts5_storage.c` words the refusal of a new table, and that of a rename is the result code alone.
-    fn refusal_of_module(&self, plan: &SchemaPlan, catalog: &Catalog, error: &SchemaError) -> Option<String> {
-        if matches!(error.kind, SchemaErrorKind::Malformed { .. }) {
-            return None;
-        }
-        plan.databases.iter().find_map(|change| match change.module_call.as_ref()? {
-            ModuleCall::Create { table } => {
-                let row_count = |catalog: &Catalog| Some(catalog.schema(change.database)?.rows().len());
-                let made_count = row_count(&self.connection.catalog)? - row_count(catalog)?;
-                let table = table.to_string().replace('\'', "''");
-                let ending = ending_behind(made_count)?;
-                Some(format!("fts5: error creating shadow table {}{}: {}", table, ending, error))
-            }
-            ModuleCall::Rename { .. } => Some("SQL logic error".to_string()),
-            ModuleCall::Destroy { .. } => None,
-        })
     }
 
     /// `state <cookie> <rows>` with the rows of the schema table of a database, a semicolon between them and a comma
@@ -174,14 +145,6 @@ fn statement_of(hex: &str) -> String {
     }
 }
 
-/// What the name of the table has that a CREATE VIRTUAL TABLE makes behind `made_count` others, its own among them, such
-/// as `_data` behind one. The connection knows the tables of `fts5` and their order, so it is asked by a table `x`.
-fn ending_behind(made_count: usize) -> Option<String> {
-    let connection = TestConnection::with_schema(&["CREATE VIRTUAL TABLE x USING fts5(a)"]);
-    let name = connection.catalog.schema(DatabaseId::MAIN)?.rows().get(made_count)?.name.as_ref()?.to_string();
-    name.strip_prefix('x').map(str::to_string)
-}
-
 /// The values of a row of the schema table, with 1 for the root of a tree.
 fn state_of(row: &SchemaRow) -> [ValueRef<'_>; 6] {
     let root = row.root.map_or(Value::Null, |root| Value::Integer(i64::from(root > 0)));
@@ -206,7 +169,7 @@ fn describe_creations() -> String {
     for entry in entries() {
         creations.extend(entry.schema);
     }
-    for block in blocks_of(rows::texts()) {
+    for block in blocks_of(vec![rows::TEXT]) {
         let lines = split_mark(block, REFUSAL).map_or(block, |(lines, _)| lines);
         creations.extend(lines.lines().filter_map(|line| line.splitn(5, '|').nth(4)));
     }
