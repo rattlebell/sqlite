@@ -132,10 +132,10 @@ What the caller hands in, an `Environment`:
 - `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. What a bound statement or a `SchemaPlan`
-consists of can hold a function, a collation, or an `f64`, so these types have no comparison; `NewTreeId`, `NewTree`,
-`AddedRow`, `ChangedRow`, `ModuleCall`, the ids, `RowReference`, `RowField`, `InsertedValue`, `UniqueKey`, and
-`RowProgramOrigin` have one. `Environment` holds traits, and `PragmaRows` values, so it has the loose `PartialEq`
-alone.
+consists of can hold a function, a collation, or an `f64`, so these types have no comparison; the ids, `BoundColumn`,
+`RowReference`, `RowField`, `QueryOrigin`, `IndexChoice`, `Recursion`, `InsertedValue`, `UniqueKey`,
+`RowProgramOrigin`, `NewTreeId`, `NewTree`, `AddedRow`, `ChangedRow`, and `ModuleCall` have one. `Environment` holds
+traits. `PragmaRows` holds values, so it has the loose `PartialEq` alone.
 
 ## What the packages above can rest on
 
@@ -177,15 +177,17 @@ What a connection has to bring:
 
 A `DatabaseChange` lists what has to happen in one database, in the order of its fields:
 
-1. the DELETE that DROP TABLE begins with under foreign keys;
-2. the changes of `sqlite_sequence` and `sqlite_stat1` to `sqlite_stat4`;
-3. the format and the encoding of a new database, and the trees to make;
-4. the rows of the schema table that come, change, and go;
-5. the checks that every present row has to pass, each with its message;
-6. the work on the data: an index to fill, a table to fill from a query, a column to take out of each record;
-7. the trees to drop, the largest root first;
-8. what a module of a virtual table has to be told;
-9. the next cookie.
+1. the table that no other running statement may write to;
+2. the DELETE that DROP TABLE begins with under foreign keys;
+3. the changes of `sqlite_sequence` and `sqlite_stat1` to `sqlite_stat4`;
+4. the format and the encoding of a new database, and the trees to make;
+5. the rows of the schema table that come, change, and go;
+6. the checks that every present row has to pass, each with its message, and the message for a foreign key that goes
+   while a deferred violation is open;
+7. the work on the data: an index to fill, a table to fill from a query, a column to take out of each record;
+8. the trees to drop, the largest root first;
+9. what a module of a virtual table has to be told; for a rename it renames its own tables too;
+10. the next cookie.
 
 The plan is the only home of these facts, and one executor above carries them out, simple ones too: with a second one
 here, the order of the writes and the roots that move under auto-vacuum would have two homes. Once a plan is carried
@@ -239,9 +241,9 @@ the parser has them:
 
 ## What differs from SQLite
 
-- **Of two faults in one statement** the other one can be reported. A syntax error always goes first, since the whole
-  statement is parsed before a name is looked up. A fault in what SQLite computes away, such as behind `0 AND`, can
-  count here and not there, or the other way round.
+- **Of two faults in one statement** the other one can be reported, and so can the other one of two constraints that the
+  present rows violate. A syntax error always goes first, since the whole statement is parsed before a name is looked up.
+  A fault in what SQLite computes away, such as behind `0 AND`, can count here and not there, or the other way round.
 - **The place of an error** is there for every fault that can have one. SQLite forgets it once it writes the program of a
   trigger or of a foreign key behind the fault. For an ALTER TABLE that adds a CHECK, it can give a place within a query
   of its own, which nobody wrote.
@@ -259,7 +261,8 @@ the parser has them:
   `a IN (SELECT …)` where the planner looks into the table itself, nor for the functions in a constant row of VALUES
   behind the first one. It also asks for the functions in the DEFAULT of a column that a statement reads, which reading
   never calls; here they are asked for where a statement computes the DEFAULT. ADD COLUMN asks for its
-  `PRAGMA quick_check` with the rest, and SQLite only as the statement runs.
+  `PRAGMA quick_check` with the rest, and SQLite only as the statement runs. Where the UPDATE of an INTEGER PRIMARY KEY
+  is ignored, no foreign key is looked at for it, since it keeps its value.
 - **The depth of nested queries.** The height that SQLite gives a query in the ORDER BY of a window or of the arguments
   of an aggregate is not matched, so a few hundred views that nest there are taken up to another count.
 - **`INSERT INTO a SELECT * FROM b HAVING …`** is refused, and so are arguments behind the table, as in `FROM b(1)`.
