@@ -227,11 +227,12 @@ limit. Beside them:
 - **The size of a bound statement.** A statement has at most 1,000,000 bound expressions and sources, with those of the
   views, common tables, and triggers it uses, else `TooLarge`. SQLite has no such bound: a dozen views that each read
   the one before it twice are small texts and a tree without end.
-- **The depth of a bound statement.** Expressions and queries nest at most 12,500 levels, with those of the views, else
-  `TreeTooDeep`, so that nothing which goes down the tree overflows a stack of 8 MB. An expression counts for one or two
-  levels, a query in an expression for 5, one over a window for 5 more, and a query behind FROM, a view, or a common
-  table for 9, each as the room it takes on the stack. All that SQLite takes stays below, but views and queries past its
-  own limits can get this error in place of the one of SQLite.
+- **The depth of a bound statement.** Expressions and queries nest at most 14,000 levels, with those of the views, else
+  `TreeTooDeep`, so that nothing which goes down the tree overflows a stack of 8 MB. An expression counts for one to
+  three levels, a query in an expression for 5, one over a window for 5 more, and a query behind FROM, a view, or a
+  common table for 9, each as the room it takes on the stack. All that SQLite takes stays below, but for views that nest
+  where it measures only in part, as said in "What differs from SQLite". Views and queries past its own limits can get
+  this error in place of the one of SQLite.
 - **The size of a schema.** The rows of a schema table cannot be longer than its file. The copies of keys and names that
   its indexes make take at most 100 MB, else `IndexesTooLarge`.
 - Every map over names is an ordered one, so no choice of names makes a lookup slow.
@@ -260,20 +261,21 @@ limit. Beside them:
 - **What the authorizer hears.** A query inside another one is asked for before its columns are read, and SQLite asks for
   it behind the names. Only the planner knows which columns of an inner query nobody needs, so the `Read` without a
   column that SQLite asks for a table read no more can be missing here, or there. SQLite also asks so for a view or a
-  common table of which nothing is read, where it computes the rows apart; here only its query is asked for. Nor does SQLite ask for the query of
-  `a IN (SELECT …)` where the planner looks into the table itself, for one that never runs, as in `1 OR (SELECT …)`, nor
-  for the functions in a constant row of VALUES behind the first one. It also asks for the functions in the DEFAULT of a
-  column that a statement reads, which reading never calls; here they are asked for where a statement computes the
-  DEFAULT. ADD COLUMN asks for its `PRAGMA quick_check` with the rest, and SQLite only as the statement runs. Where the
-  UPDATE of an INTEGER PRIMARY KEY is ignored, no foreign key is looked at for it, since it keeps its value. For a column
-  that the USING of a FULL JOIN shares, each table is asked for in its own database, where SQLite names the database of
-  the last one for all of them, and asks for none where that is a query. An alias in WHERE asks once more for the column
-  of a table that it stands for, as in SQLite, but not for that of a query beside a table, as in
-  `SELECT s.x AS z FROM (SELECT …) AS s, t WHERE z`.
+  common table of which nothing is read, where it computes the rows apart; here only its query is asked for. Nor does
+  SQLite ask for the query of `a IN (SELECT …)` where the planner looks into the table itself, for one that never runs,
+  as in `1 OR (SELECT …)`, nor for the functions in a constant row of VALUES behind the first one. It also asks for the
+  functions in the DEFAULT of a column that a statement reads, which reading never calls; here they are asked for where a
+  statement computes the DEFAULT. ADD COLUMN asks for its `PRAGMA quick_check` with the rest, and SQLite only as the
+  statement runs. Where the UPDATE of an INTEGER PRIMARY KEY is ignored, no foreign key is looked at for it, since it
+  keeps its value. For a column that the USING of a FULL JOIN shares, each table is asked for in its own database, where
+  SQLite names the database of the last one for all of them, and asks for none where that is a query. An alias in WHERE
+  asks once more for the column of a table that it stands for, as in SQLite, but not for that of a query beside a table,
+  as in `SELECT s.x AS z FROM (SELECT …) AS s, t WHERE z`.
 - **A column that RETURNING may not read** is NULL where the authorizer answers `Ignore`, as in any other query. SQLite
   asks as well, and gives the value all the same.
-- **The depth of nested queries.** The height that SQLite gives a query in the ORDER BY of a window or of the arguments
-  of an aggregate is not matched, so a few hundred views that nest there are taken up to another count.
+- **The depth of nested queries.** SQLite measures only in part how high the expressions are in a FILTER, in a window,
+  and in the ORDER BY of the arguments of an aggregate. That is not matched, so where a few hundred views or aliases nest
+  there, some are taken that SQLite refuses, and some are `TreeTooDeep` that it takes.
 - **`INSERT INTO a SELECT * FROM b HAVING …`** is refused, and so are arguments behind the table, as in `FROM b(1)`.
   SQLite takes both where it copies the rows of a whole table at once, and then ignores what it did not read.
 - **A subquery in the target of ON CONFLICT** has the authorizer asked for a SELECT. SQLite only compares the target.
