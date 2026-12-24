@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { createRandom } from './random.mjs';
-import { createTopicCases } from './topics.mjs';
+import { createSeedCases, createTopicCases } from './topics.mjs';
 
 describe('createTopicCases', () =>
 {
@@ -50,5 +50,25 @@ describe('createTopicCases', () =>
     });
 
     await assert.rejects(firstCase.run({ steps: [] }), { message: '2 answers differ' });
+  });
+});
+
+describe('createSeedCases', () =>
+{
+  it('names each case by its seed and gives the check the numbers of it', async () =>
+  {
+    const cases = createSeedCases('changes', [0, 7], async (bench, { seed, random }) =>
+    {
+      bench.push([seed, random.pickBelow(1000)]);
+    });
+    const bench = [];
+
+    for (const seedCase of cases)
+    {
+      await seedCase.run(bench);
+    }
+
+    assert.deepEqual(cases.map(({ name }) => name), ['changes, seed 0', 'changes, seed 7']);
+    assert.deepEqual(bench, [0, 7].map((seed) => [seed, createRandom(seed).pickBelow(1000)]));
   });
 });

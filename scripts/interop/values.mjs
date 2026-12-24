@@ -17,6 +17,23 @@ export const decodeText = (word, encoding) =>
   return (encoding === 'UTF-16be' ? bytes.swap16() : bytes).toString(encoding === 'UTF-8' ? 'utf8' : 'utf16le');
 };
 
+// The word of a text in another encoding, or the word itself of any other value. Where the encodings are the same, the
+// bytes stay as they are, also those that are no whole text.
+export const recodeWord = (word, encoding, newEncoding) =>
+{
+  return encoding === newEncoding || !word.startsWith('t:')
+    ? word
+    : encodeText(decodeText(word, encoding), newEncoding);
+};
+
+// A row of words, parted by commas, as a reader wants to see it. Only a real and a blob keep their type.
+export const formatRow = (row, encoding) =>
+{
+  const formatWord = (word) => (word.startsWith('t:') ? decodeText(word, encoding) : word.replace(/^i:/u, ''));
+
+  return row.split(',').map(formatWord).join('|');
+};
+
 export const encodeReal = (number) =>
 {
   const bytes = Buffer.alloc(8);

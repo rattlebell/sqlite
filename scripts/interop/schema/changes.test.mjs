@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { createRandom } from '../random.mjs';
+import { buildSeries } from '../random.mjs';
 import { encodeText } from '../values.mjs';
 import { buildSchemaChange, parseObject } from './changes.mjs';
 
@@ -31,12 +31,7 @@ describe('buildSchemaChange', () =>
 {
   const table = { database: 'main', type: 'table', name: 'the "t"', columns: ['a', 'b c'] };
   const index = { database: 'main', type: 'index', name: 'i', columns: [''] };
-  const buildMany = (objects) =>
-  {
-    const random = createRandom(1);
-
-    return Array.from({ length: 200 }, () => buildSchemaChange(random, objects));
-  };
+  const buildMany = (objects) => buildSeries(1, 200, (random) => buildSchemaChange(random, objects));
 
   it('alters and drops a table under its name in any quotes', () =>
   {

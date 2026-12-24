@@ -1,20 +1,16 @@
 import assert from 'node:assert/strict';
 
-import { askForValue, expectAnswer } from '../bench.mjs';
+import { askForValue } from '../bench.mjs';
 import { encodings } from '../layouts.mjs';
-import { createRandom } from '../random.mjs';
-import { buildRowDamage, formatStoredRow, parseStoredRow, storedRowsQuery } from '../schema/stored-rows.mjs';
-import { askSqlite, expectFewOtherFaults, expectNoFaults, pickTexts } from '../syntax/judging.mjs';
-import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
+import { openSchemaSession } from '../schema/sessions.mjs';
+import { buildRowDamage, parseStoredRow, storedRowsQuery } from '../schema/stored-rows.mjs';
 import {
-  buildRowsQuestion,
-  decodeHex,
-  formatHeredoc,
-  hexToStatement,
-  joinLinesBehindSemicolon,
-  normalizeShownText,
-} from '../syntax/questions.mjs';
-import { decodeText, encodeText, toSqlLiteral, toWordsSql } from '../values.mjs';
+  askPackage, askSqlite, compareAnswers, expectSameVerdicts, formatAnswers, loadRows, pickTexts,
+} from '../syntax/judging.mjs';
+import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
+import { buildRunQuestion, formatHeredoc, hexToStatement, joinLinesBehindSemicolon } from '../syntax/questions.mjs';
+import { createSeedCases } from '../topics.mjs';
+import { decodeText, formatRow, recodeWord, toSqlLiteral, toWordsSql } from '../values.mjs';
 
 const DATABASE_NAME = 'test.db';
 const SCHEMA_COUNT = 1000;
@@ -26,8 +22,9 @@ const FEWEST_OF_A_KIND = 0.1;
 // Of the damaged schemas both refuse, the share for which SQLite may name another fault than the package. It looks names
 // up while it still parses, and so finds a wrong name before a wrong word behind it.
 const MOST_OTHER_FAULTS = 0.015;
-const MODULE_FAULT_PATTERN = /vtable constructor failed: |invalid fts5 file format /u;
 
+// The module of the test program does not look at the tables behind its own.
+const moduleFaultPattern = /vtable constructor failed: |invalid fts5 file format /u;
 const moduleStatement = 'CREATE VIRTUAL TABLE f USING fts5(a, b)';
 // A row that no statement writes, since sqlite3 creates no table of a module it does not have.
 const missingModuleInsert =
@@ -43,18 +40,10 @@ const pragmaColumns = {
 
 const openSession = async (bench) =>
 {
-  const sqlite = bench.startSqlite();
-  await expectAnswer(sqlite, '.mode list', '');
-  const schema = bench.startTestProgram('schema');
-  const creations = (await askForValue(schema, 'creations')).split(';').map(hexToStatement);
+  const session = await openSchemaSession(bench);
+  const creations = (await askForValue(session.schema, 'creations')).split(';').map(hexToStatement);
 
-  return {
-    restartSteps: bench.restartSteps,
-    sqlite: sqlite,
-    schema: schema,
-    creations: creations,
-    source: createMutationSource(creations),
-  };
+  return { ...session, creations: creations, source: createMutationSource(creations) };
 };
 
 const toKindRank = (statement) =>
@@ -93,14 +82,6 @@ const writeSchema = async (session, statements, layout) =>
   await session.sqlite.ask(commands.join('\n'));
 };
 
-const loadStoredRows = async (session) =>
-{
-  const answer = await askSqlite(session, buildRowsQuestion(storedRowsQuery));
-  assert.ok(answer.isTaken, `sqlite3 does not read what it wrote: ${answer.message}`);
-
-  return answer.rows.map(parseStoredRow);
-};
-
 const changeStoredRows = async (session, statements) =>
 {
   await session.sqlite.ask(
@@ -114,71 +95,45 @@ const changeStoredRows = async (session, statements) =>
   );
 };
 
-// The package gives and takes each text in UTF-8, and sqlite3 in the encoding of the database. In a database in UTF-8 a
-// name can hold bytes that are none.
-const toStoredWord = (word, encoding) =>
-{
-  return encoding === 'UTF-8' || !word.startsWith('t:')
-    ? word
-    : encodeText(decodeHex(word.slice('t:'.length)), encoding);
-};
-
-const toPackageWord = (word, encoding) =>
-{
-  return encoding === 'UTF-8' || !word.startsWith('t:') ? word : encodeText(decodeText(word, encoding), 'UTF-8');
-};
-
 // What both programs say of the schema: whether they read it, and why not. The shell takes no name in double quotes for a
 // string unless it is told to.
 const readSchema = async (session) =>
 {
   await session.sqlite.ask('.dbconfig dqs_dml on');
-  const answer = await askForValue(session.schema, `read ${DATABASE_NAME}`);
-  const [state, message] = answer.split(' ');
+  const packageAnswer = await askPackage(session.schema, `read ${DATABASE_NAME}`, { statement: '', state: 'read' });
+  const sqliteAnswer = await askSqlite(session, buildRunQuestion('SELECT 1 FROM sqlite_schema WHERE 0'));
 
-  return {
-    sqliteAnswer: await askSqlite(session, buildRowsQuestion('SELECT 1 FROM sqlite_schema WHERE 0')),
-    packageAnswer:
-      state === 'read' ? { isTaken: true } : { isTaken: false, message: normalizeShownText(decodeHex(message)) },
-  };
+  return { sqliteAnswer: sqliteAnswer, packageAnswer: packageAnswer };
+};
+
+const askPackageForPragma = async (session, pragma, argument) =>
+{
+  const answer = await askPackage(session.schema, `pragma ${pragma} ${argument}`, { statement: '', state: 'rows' });
+
+  return answer.isTaken ? { isTaken: true, rows: answer.words[0].split(';').filter((row) => row !== '') } : answer;
 };
 
 // The rows of a pragma from both programs. The argument is a word whose text is in the encoding of the database, 'null'
-// for none.
+// for none. The package gives and takes each text in UTF-8, and sqlite3 in the encoding of the database. In a database in
+// UTF-8 a name can hold bytes that are none.
 const askForPragma = async (session, pragma, argument, encoding) =>
 {
   const source =
     argument === 'null' ? `pragma_${pragma} WHERE schema = 'main'` : `pragma_${pragma}(${toSqlLiteral(argument)}, 'main')`;
   const query = `SELECT ${toWordsSql(pragmaColumns[pragma])} FROM ${source}`;
-  const sqliteAnswer = await askSqlite(session, buildRowsQuestion(query));
-  const answer = await askForValue(session.schema, `pragma ${pragma} ${toPackageWord(argument, encoding)}`);
-  const [state, value] = answer.split(' ');
+  const sqliteAnswer = await askSqlite(session, buildRunQuestion(query));
+  const packageAnswer = await askPackageForPragma(session, pragma, recodeWord(argument, encoding, 'UTF-8'));
+  const recodeRow = (row) => row.split(',').map((word) => recodeWord(word, 'UTF-8', encoding)).join(',');
 
   return {
     sqliteAnswer: sqliteAnswer,
-    packageAnswer:
-      state === 'rows'
-        ? {
-            isTaken: true,
-            rows: value
-              .split(';')
-              .filter((row) => row !== '')
-              .map((row) => row.split(',').map((word) => toStoredWord(word, encoding)).join(',')),
-          }
-        : { isTaken: false, message: normalizeShownText(decodeHex(value)) },
+    packageAnswer: packageAnswer.isTaken ? { isTaken: true, rows: packageAnswer.rows.map(recodeRow) } : packageAnswer,
   };
 };
 
 const formatRows = (answer, encoding) =>
 {
-  if (!answer.isTaken)
-  {
-    return answer.message;
-  }
-
-  const formatWord = (word) => (word.startsWith('t:') ? decodeText(word, encoding) : word.replace(/^i:/u, ''));
-
-  return (answer.rows ?? ['it is read']).map((row) => row.split(',').map(formatWord).join('|')).join('\n');
+  return answer.isTaken ? answer.rows.map((row) => formatRow(row, encoding)).join('\n') : answer.message;
 };
 
 const findDifference = (subject, answers, encoding) =>
@@ -187,8 +142,7 @@ const findDifference = (subject, answers, encoding) =>
     formatRows(answer, encoding),
   );
 
-  // The module of the test program does not look at the tables behind its own.
-  if (MODULE_FAULT_PATTERN.test(sqliteText)) return [];
+  if (moduleFaultPattern.test(sqliteText)) return [];
 
   return sqliteText === packageText ? [] : [`${subject}\nsqlite3: ${sqliteText}\npackage: ${packageText}`];
 };
@@ -238,30 +192,25 @@ const findPragmaDifferences = async (session, encoding) =>
   return [...differences, ...findDifference('table_list', sorted, encoding)];
 };
 
-// The verdict is 'read' or 'refused' where both programs say the same, 'refused for another fault' where both refuse it,
-// and else 'fault'.
+// The verdict of compareAnswers with lines that show it. A schema that both programs read has to have the same pragmas.
 const judgeSchema = async (session, encoding) =>
 {
-  const answers = await readSchema(session);
-  const { sqliteAnswer, packageAnswer } = answers;
+  const { sqliteAnswer, packageAnswer } = await readSchema(session);
 
-  if (sqliteAnswer.isTaken && packageAnswer.isTaken)
+  if (!sqliteAnswer.isTaken && moduleFaultPattern.test(sqliteAnswer.message))
   {
-    const differences = await findPragmaDifferences(session, encoding);
-
-    return { verdict: differences.length === 0 ? 'read' : 'fault', differences: differences };
+    return { verdict: 'refused', lines: [] };
   }
 
-  const differences = findDifference('the schema', answers, encoding);
+  const { verdict, reasons } = compareAnswers(sqliteAnswer, packageAnswer, () =>
+    packageAnswer.isTaken ? 'only sqlite3 refuses it' : null,
+  );
+  const differences = verdict === 'taken' ? await findPragmaDifferences(session, encoding) : [];
 
-  if (differences.length === 0)
-  {
-    return { verdict: 'refused', differences: [] };
-  }
-
-  const isRefusedByBoth = !sqliteAnswer.isTaken && !packageAnswer.isTaken;
-
-  return { verdict: isRefusedByBoth ? 'refused for another fault' : 'fault', differences: differences };
+  return {
+    verdict: differences.length > 0 ? 'fault' : verdict,
+    lines: [...reasons, ...formatAnswers(sqliteAnswer, packageAnswer), ...differences],
+  };
 };
 
 const pickLayout = (random) =>
@@ -271,10 +220,9 @@ const pickLayout = (random) =>
 
 // The judgements of the schemas that writeNext has written to the file, each with the text of what is in it.
 // writeNext takes the session, the source of random numbers, and the layout, and gives what it wrote as lines.
-const judgeSchemas = async (bench, seed, writeNext) =>
+const judgeSchemas = async (bench, { seed, random }, writeNext) =>
 {
   const session = await openSession(bench);
-  const random = createRandom(seed);
   const judgements = [];
 
   for (let i = 0; i < SCHEMA_COUNT; i += 1)
@@ -282,13 +230,13 @@ const judgeSchemas = async (bench, seed, writeNext) =>
     session.restartSteps(`seed ${seed}`, `schema ${i}`);
     const layout = pickLayout(random);
     const written = await writeNext(session, random, layout);
-    const { verdict, differences } = await judgeSchema(session, layout.encoding);
-    const text = [`schema ${i} in ${layout.encoding}`, ...written, ...differences].join('\n');
+    const { verdict, lines } = await judgeSchema(session, layout.encoding);
+    const text = [`schema ${i} in ${layout.encoding}`, ...written, ...lines].join('\n');
     judgements.push({ verdict: verdict, writtenCount: written.length, text: text });
   }
 
   session.restartSteps(`seed ${seed}`);
-  expectNoFaults(pickTexts(judgements, 'fault'));
+  expectSameVerdicts(judgements, MOST_OTHER_FAULTS);
 
   return judgements;
 };
@@ -298,35 +246,34 @@ const writeSoundSchema = async (session, random, layout) =>
   const statements = pickStatements(random, session);
   await writeSchema(session, random.pickBelow(8) === 0 ? [moduleStatement, ...statements] : statements, layout);
 
-  return (await loadStoredRows(session)).map((row) => formatStoredRow(row, layout.encoding));
+  return (await loadRows(session, storedRowsQuery)).map((row) => formatRow(row, layout.encoding));
 };
 
 const writeDamagedSchema = async (session, random, layout) =>
 {
   await writeSchema(session, pickStatements(random, session), layout);
   await changeStoredRows(session, random.pickBelow(8) === 0 ? [missingModuleInsert] : []);
-  const rows = await loadStoredRows(session);
-  const params = { rows: rows, encoding: layout.encoding, source: session.source };
+  const rows = await loadRows(session, storedRowsQuery);
+  const params = { rows: rows.map(parseStoredRow), encoding: layout.encoding, source: session.source };
   const damages = Array.from({ length: 1 + random.pickBelow(2) }, () => buildRowDamage(random, params));
   await changeStoredRows(session, damages);
 
-  return [...rows.map((row) => formatStoredRow(row, layout.encoding)), ...damages];
+  return [...rows.map((row) => formatRow(row, layout.encoding)), ...damages];
 };
 
-const checkSoundSchemas = async (bench, seed) =>
+const checkSoundSchemas = async (bench, seedParams) =>
 {
-  const judgements = await judgeSchemas(bench, seed, writeSoundSchema);
-  assert.equal(pickTexts(judgements, 'read').length, SCHEMA_COUNT, 'the schemas that sqlite3 wrote and reads');
+  const judgements = await judgeSchemas(bench, seedParams, writeSoundSchema);
+  assert.equal(pickTexts(judgements, 'taken').length, SCHEMA_COUNT, 'the schemas that sqlite3 wrote and reads');
   const objectCount = judgements.reduce((count, judgement) => count + judgement.writtenCount, 0);
   assert.ok(objectCount >= FEWEST_OBJECTS * SCHEMA_COUNT, `only ${objectCount} objects in ${SCHEMA_COUNT} schemas`);
 };
 
-const checkDamagedSchemas = async (bench, seed) =>
+const checkDamagedSchemas = async (bench, seedParams) =>
 {
-  const judgements = await judgeSchemas(bench, seed, writeDamagedSchema);
-  const readCount = pickTexts(judgements, 'read').length;
+  const judgements = await judgeSchemas(bench, seedParams, writeDamagedSchema);
+  const readCount = pickTexts(judgements, 'taken').length;
   const refusedCount = judgements.length - readCount;
-  expectFewOtherFaults(pickTexts(judgements, 'refused for another fault'), refusedCount, MOST_OTHER_FAULTS);
   assert.ok(
     Math.min(readCount, refusedCount) >= FEWEST_OF_A_KIND * judgements.length,
     `${readCount} schemas are read and ${refusedCount} refused, so one of both is hardly compared`,
@@ -334,12 +281,10 @@ const checkDamagedSchemas = async (bench, seed) =>
 };
 
 export const schemaCases = [
-  ...[0, 1].map((seed) => ({
-    name: `schema: ${SCHEMA_COUNT} schemas that sqlite3 wrote, by its pragmas, seed ${seed}`,
-    run: (bench) => checkSoundSchemas(bench, seed),
-  })),
-  ...[2, 3].map((seed) => ({
-    name: `schema: ${SCHEMA_COUNT} schemas with damaged rows, seed ${seed}`,
-    run: (bench) => checkDamagedSchemas(bench, seed),
-  })),
+  ...createSeedCases(
+    `schema: ${SCHEMA_COUNT} schemas that sqlite3 wrote, by its pragmas`,
+    [0, 1],
+    checkSoundSchemas,
+  ),
+  ...createSeedCases(`schema: ${SCHEMA_COUNT} schemas with damaged rows`, [2, 3], checkDamagedSchemas),
 ];

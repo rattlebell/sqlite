@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import {
   buildCompletenessQuestion,
   buildCreateQuestion,
+  buildRunQuestion,
   buildStatementQuestion,
   formatErrorPlace,
   joinLinesBehindSemicolon,
@@ -99,6 +100,47 @@ describe('buildStatementQuestion', () =>
     assert.deepEqual(parseStatementAnswer(errorBeforeRows), { isTaken: true });
     assert.deepEqual(parseStatementAnswer('Runtime error near line 1 of <heredoc>: a\n'), { isTaken: true });
     assert.deepEqual(parseStatementAnswer(''), { isTaken: true });
+  });
+});
+
+describe('buildRunQuestion', () =>
+{
+  const parseRunAnswer = (answer) => buildRunQuestion('').parseAnswer(answer);
+
+  it('sends the statement itself, whether or not a semicolon ends it', () =>
+  {
+    assert.equal(buildRunQuestion('SELECT 1').command, '.read <<%%end-of-heredoc%%\nSELECT 1\n%%end-of-heredoc%%');
+  });
+
+  it('reads the rows of a statement that is taken, of which there may be none', () =>
+  {
+    assert.deepEqual(parseRunAnswer('i:1,null\ni:2,t:\n\n'), { isTaken: true, rows: ['i:1,null', 'i:2,t:'] });
+    assert.deepEqual(parseRunAnswer('\n'), { isTaken: true, rows: [] });
+  });
+
+  it('reads an error with its place, and one that comes while the statement runs, also behind rows', () =>
+  {
+    const place = '\n  SELECT a\n         ^--- error here';
+
+    assert.deepEqual(parseRunAnswer(`Parse error near line 1 of <heredoc>: no such column: a${place}\n`), {
+      isTaken: false,
+      message: 'no such column: a',
+      place: place,
+    });
+    const runtimeRefusal = { isTaken: false, message: 'UNIQUE constraint failed: t.a', place: '' };
+
+    for (const start of ['Runtime error', 'Error'])
+    {
+      const shown = `${start} near line 1 of <heredoc>: UNIQUE constraint failed: t.a (19)\n`;
+
+      assert.deepEqual(parseRunAnswer(shown), runtimeRefusal);
+      assert.deepEqual(parseRunAnswer(`i:1\n${shown}`), runtimeRefusal);
+    }
+  });
+
+  it('passes over an error outside of the heredoc', () =>
+  {
+    assert.equal(parseRunAnswer('Error near line 7: no such savepoint: before\n').isTaken, true);
   });
 });
 

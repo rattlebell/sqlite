@@ -1,15 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { createRandom } from '../random.mjs';
+import { buildSeries } from '../random.mjs';
 import { listTokens, writeName, writeObject, writeTokens } from './writing.mjs';
 
-const buildMany = (build) =>
-{
-  const random = createRandom(1);
-
-  return Array.from({ length: 300 }, () => build(random));
-};
+const buildMany = (build) => buildSeries(1, 300, build);
 
 const collectForms = (build) => [...new Set(buildMany(build))].sort();
 

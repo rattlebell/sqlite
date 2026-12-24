@@ -1,15 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { createRandom } from '../random.mjs';
+import { buildSeries } from '../random.mjs';
 import { buildCreation } from './creations.mjs';
 
-const buildMany = (tables) =>
-{
-  const random = createRandom(1);
-
-  return Array.from({ length: 400 }, () => buildCreation(random, tables).join(' '));
-};
+const buildMany = (tables) => buildSeries(1, 400, (random) => buildCreation(random, tables).join(' '));
 
 describe('buildCreation', () =>
 {

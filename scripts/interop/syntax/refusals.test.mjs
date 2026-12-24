@@ -70,8 +70,8 @@ describe('judgeAnswers', () =>
   const cases = [
     { name: 'both take', parser: taken, sqlite: taken, verdict: 'taken' },
     { name: 'both refuse in the same words', parser: syntaxError, sqlite: syntaxError, verdict: 'refused' },
-    { name: 'sqlite3 misses a name', parser: taken, sqlite: schemaError, verdict: 'left to the schema' },
-    { name: 'sqlite3 refuses in words of both', parser: taken, sqlite: sizeError, verdict: 'left to the schema' },
+    { name: 'sqlite3 misses a name', parser: taken, sqlite: schemaError, verdict: 'left' },
+    { name: 'sqlite3 refuses in words of both', parser: taken, sqlite: sizeError, verdict: 'left' },
     { name: 'a name goes first', parser: syntaxError, sqlite: schemaError, verdict: 'refused for another fault' },
     { name: 'words of both go first', parser: syntaxError, sqlite: sizeError, verdict: 'refused for another fault' },
     { name: 'only sqlite3 refuses the words', parser: taken, sqlite: syntaxError, verdict: 'fault' },
@@ -87,7 +87,7 @@ describe('judgeAnswers', () =>
   {
     it(`finds "${testCase.verdict}" where ${testCase.name}`, () =>
     {
-      assert.equal(judgeAnswers(refusalTables, testCase.parser, testCase.sqlite).verdict, testCase.verdict);
+      assert.equal(judgeAnswers(refusalTables, testCase.sqlite, testCase.parser).verdict, testCase.verdict);
     });
   }
 });
@@ -121,13 +121,13 @@ describe('findLimitedPrograms', () =>
   {
     it(`finds "${testCase.programs}" where ${testCase.name}`, () =>
     {
-      assert.equal(findLimitedPrograms(tables, limitMessage, testCase.parser, testCase.sqlite), testCase.programs);
+      assert.equal(findLimitedPrograms(tables, limitMessage, testCase.sqlite, testCase.parser), testCase.programs);
     });
   }
 
   it('sees what judgeAnswers lets pass, a limit of parse that is one too low or too high', () =>
   {
-    assert.equal(judgeAnswers(tables, limited, schemaError).verdict, 'refused for another fault');
-    assert.equal(judgeAnswers(tables, taken, limited).verdict, 'left to the schema');
+    assert.equal(judgeAnswers(tables, schemaError, limited).verdict, 'refused for another fault');
+    assert.equal(judgeAnswers(tables, limited, taken).verdict, 'left');
   });
 });

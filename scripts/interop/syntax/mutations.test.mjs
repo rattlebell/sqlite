@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { createRandom } from '../random.mjs';
-import { buildMutatedStatement, createMutationSource } from './mutations.mjs';
+import { buildSeries } from '../random.mjs';
+import { buildMutatedStatement, createMutationSource, narrowMutationSource } from './mutations.mjs';
 
 describe('createMutationSource', () =>
 {
@@ -20,16 +20,23 @@ describe('createMutationSource', () =>
   });
 });
 
+describe('narrowMutationSource', () =>
+{
+  it('keeps the tokens of the source beside the statements it is given', () =>
+  {
+    const source = createMutationSource(['SELECT a', 'DROP b']);
+
+    assert.deepEqual(narrowMutationSource(source, ['c d']), {
+      tokenLists: [['c', ' ', 'd']],
+      tokens: ['SELECT', ' ', 'a', 'DROP', 'b'],
+    });
+  });
+});
+
 describe('buildMutatedStatement', () =>
 {
   const source = createMutationSource(['SELECT a FROM t WHERE b = 1', "INSERT INTO t VALUES (1, 'a')", ';']);
-
-  const buildStatements = (seed) =>
-  {
-    const random = createRandom(seed);
-
-    return Array.from({ length: 500 }, () => buildMutatedStatement(random, source));
-  };
+  const buildStatements = (seed) => buildSeries(seed, 500, (random) => buildMutatedStatement(random, source));
 
   it('gives the same statements for the same seed', () =>
   {
