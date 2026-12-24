@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
 
 ### Features
 
-- add the package rattlebell__sqlite_planner (#25)
+- add the package rattlebell__sqlite_planner (#25, #26)
