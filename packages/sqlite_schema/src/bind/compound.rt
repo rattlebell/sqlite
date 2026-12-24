@@ -1,1 +1,257 @@
 #![dialect(Rust)]
+
+//! What the queries of a compound have in common: how many columns, of which type, and by what they compare.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_syntax::{Compound, CompoundOperator, ExpressionKind, OrderingTerm};
+use rattlebell__sqlite_vm::{Affinity, BinaryOperator};
+
+use crate::bind::comparison::last_result;
+use crate::bind::query::{BoundPart, ExpandedCore, ExpandedCoreKind, ExpandedSelect};
+use crate::binder::Binder;
+use crate::bound::expression::{
+    BoundCollation, BoundColumn, BoundExpression, BoundExpressionKind, ExpressionCollation, RowReference,
+};
+use crate::bound::query::{BoundCore, BoundResultColumn, BoundSourceKind};
+use crate::bound::{CommonTableId, SourceId};
+use crate::error::query::QueryFault;
+use crate::error::SchemaError;
+
+/// The kinds of values that an expression can give, one bit for each, as `sqlite3ExprDataType` has them.
+const NUMBER: u8 = 1;
+const TEXT: u8 = 2;
+const BLOB: u8 = 4;
+const ANYTHING: u8 = NUMBER | TEXT | BLOB;
+
+/// The query behind another one in a compound, which SQLite looks at first.
+#[derive(Clone, Copy)]
+pub(crate) struct CoreBehind {
+    operator: CompoundOperator,
+    column_count: usize,
+    is_values: bool,
+}
+
+/// What a column of a result is for the query that reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct ColumnType {
+    pub(crate) affinity: Option<Affinity>,
+    pub(crate) collation: Option<ExpressionCollation>,
+}
+
+impl CoreBehind {
+    pub(crate) fn new(operator: CompoundOperator, core: &ExpandedCoreKind<'_>) -> CoreBehind {
+        CoreBehind { operator, column_count: core.column_count(), is_values: core.is_values() }
+    }
+
+    /// Refuses a query with another number of columns than the one behind it. `sqlite3SelectWrongNumTermsError`.
+    pub(crate) fn check_count(&self, column_count: usize) -> Result<(), SchemaError> {
+        if column_count == self.column_count {
+            Ok(())
+        } else if self.is_values {
+            Err(QueryFault::UnequalValues.into())
+        } else {
+            Err(QueryFault::UnequalCompound { operator: self.operator }.into())
+        }
+    }
+}
+
+impl ColumnType {
+    pub(crate) fn of(column: &BoundResultColumn) -> ColumnType {
+        ColumnType { affinity: column.affinity, collation: column.collation.clone() }
+    }
+}
+
+impl ExpandedSelect<'_> {
+    /// Whether SQLite reads a compound through `SELECT * FROM (…)`, since it cannot merge the queries by another
+    /// collation than it orders by. The terms still mean the results of the compound, but the results are then called as
+    /// those of a subquery are. `convertCompoundSelectToSubquery` in `select.c`.
+    pub(crate) fn is_ordered_outside(&self) -> bool {
+        let has_collation = |term: &OrderingTerm| matches!(term.expression.kind, ExpressionKind::Collate { .. });
+        self.recursion.is_none() && self.compares_rows() && self.order_by.iter().any(has_collation)
+    }
+
+    /// Whether its form alone keeps SQLite from making it one with a query that reads it, with whatever it reads itself.
+    pub(crate) fn is_computed_apart(&self) -> bool {
+        let is_distinct = |core: &ExpandedCore<'_>| match &core.kind {
+            ExpandedCoreKind::Query(query) => query.is_distinct(),
+            ExpandedCoreKind::Rows(_) => false,
+        };
+        self.recursion.is_some() || self.compares_rows() || self.cores.iter().any(is_distinct)
+    }
+
+    /// Whether it is a compound that compares the rows of its queries.
+    fn compares_rows(&self) -> bool {
+        self.compounds.iter().any(|compound| compound.operator != CompoundOperator::UnionAll)
+    }
+}
+
+impl Binder<'_> {
+    /// What each column of a compound compares by: the collation of the leftmost query that has one.
+    /// `multiSelectCollSeq` in `select.c`.
+    pub(crate) fn compound_collation(&mut self, parts: &[BoundPart], column: usize) -> Arc<BoundCollation> {
+        let collation = parts.iter().find_map(|part| match &part.core {
+            BoundCore::Query(query) => query.results.get(column).and_then(|result| result.collation.as_ref()),
+            BoundCore::Values(_) => None,
+        });
+        let collation = collation.map(|collation| collation.collation.clone());
+        self.used_collation(collation)
+    }
+
+    /// The collations by which a compound finds rows that come twice, or none where it keeps every row.
+    pub(crate) fn compound_collations(
+        &mut self,
+        compounds: &[Compound],
+        parts: &[BoundPart],
+    ) -> Vec<Arc<BoundCollation>> {
+        if compounds.iter().all(|compound| compound.operator == CompoundOperator::UnionAll) {
+            return Vec::new();
+        }
+        let count = parts.first().map_or(0, |part| part.descriptions.len());
+        (0..count).map(|column| self.compound_collation(parts, column)).collect()
+    }
+}
+
+/// The types of the columns of a compound, which the leftmost query that has one gives. Where another query gives values
+/// that do not fit it, the column takes everything. `own` is the common table whose query it is: while SQLite looks for
+/// the types, the columns of that one have none. `sqlite3SubqueryColumnTypes` in `select.c`.
+pub(crate) fn column_types(parts: &[BoundPart], own: Option<CommonTableId>) -> Vec<ColumnType> {
+    let own_sources: Vec<Option<SourceId>> = parts.iter().map(|part| own_source(&part.core, own)).collect();
+    let count = parts.first().map_or(0, |part| part.descriptions.len());
+    let types = (0..count).map(|column| {
+        let results = || {
+            let results = parts.iter().zip(&own_sources);
+            results.filter_map(|(part, own)| Some((result_of(&part.core, column)?, &part.core, *own)))
+        };
+        let mut affinity = None;
+        let mut kinds = 0;
+        for (result, core, own) in results() {
+            // Behind the query that gives the type, and before it, the values of the others count.
+            let own_affinity = affinity_of_result(result, own);
+            if affinity.is_none() && own_affinity.is_some() {
+                affinity = own_affinity;
+            } else {
+                kinds |= kinds_of_result(result, core, own);
+            }
+        }
+        let first = results().next().map(|(result, ..)| result);
+        if parts.len() > 1 {
+            let is_cast = first.is_some_and(|first| matches!(first.kind, BoundExpressionKind::Cast { .. }));
+            affinity = affinity.map(|affinity| fit(affinity, kinds, is_cast));
+        }
+        ColumnType { affinity, collation: first.and_then(|first| first.collation.clone()) }
+    });
+    types.collect()
+}
+
+/// The affinity of a column whose other queries give values of these kinds.
+fn fit(affinity: Affinity, kinds: u8, is_cast: bool) -> Affinity {
+    match affinity {
+        Affinity::Blob => Affinity::Blob,
+        Affinity::Text if kinds & NUMBER != 0 => Affinity::Blob,
+        Affinity::Text => Affinity::Text,
+        _ if kinds & TEXT != 0 => Affinity::Blob,
+        // CAST as a number may give an integer where the type is REAL.
+        _ if is_cast => Affinity::FlexibleNumeric,
+        other => other,
+    }
+}
+
+/// The source of a query that is the common table it stands in.
+fn own_source(core: &BoundCore, own: Option<CommonTableId>) -> Option<SourceId> {
+    let (BoundCore::Query(query), Some(own)) = (core, own) else {
+        return None;
+    };
+    let is_own = |kind: &BoundSourceKind| matches!(kind, BoundSourceKind::Recursive(table) if *table == own);
+    query.sources.iter().find(|source| is_own(&source.kind)).map(|source| source.id)
+}
+
+/// A column of the result of a query. Of several rows of VALUES, SQLite takes the first.
+fn result_of(core: &BoundCore, column: usize) -> Option<&BoundExpression> {
+    match core {
+        BoundCore::Query(query) => query.results.get(column),
+        BoundCore::Values(rows) => rows.first().and_then(|row| row.get(column)),
+    }
+}
+
+/// The affinity of a result while the columns of this source have none. `sqlite3ExprAffinity`.
+fn affinity_of_result(mut result: &BoundExpression, own: Option<SourceId>) -> Option<Affinity> {
+    loop {
+        result = match &result.kind {
+            BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), .. })
+                if own == Some(*source) =>
+            {
+                return None;
+            }
+            BoundExpressionKind::Collate(operand) if own.is_some() => operand,
+            BoundExpressionKind::Subquery(subquery) if own.is_some() => match last_result(&subquery.query, 0) {
+                Some(inner) => inner,
+                None => return result.affinity,
+            },
+            _ => return result.affinity,
+        };
+    }
+}
+
+/// The kinds of values a result can give. The rows of VALUES come to SQLite as the columns of a table.
+fn kinds_of_result(result: &BoundExpression, core: &BoundCore, own: Option<SourceId>) -> u8 {
+    match core {
+        BoundCore::Values(_) => kinds_of_affinity(result.affinity),
+        BoundCore::Query(_) => kinds_of(result, own),
+    }
+}
+
+fn kinds_of_affinity(affinity: Option<Affinity>) -> u8 {
+    match affinity {
+        None | Some(Affinity::Blob) => ANYTHING,
+        Some(Affinity::Text) => TEXT | BLOB,
+        Some(Affinity::Numeric | Affinity::Integer | Affinity::Real | Affinity::FlexibleNumeric) => NUMBER | BLOB,
+    }
+}
+
+/// The kinds of values an expression can give. `sqlite3ExprDataType` in `expr.c`.
+fn kinds_of(expression: &BoundExpression, own: Option<SourceId>) -> u8 {
+    let mut open = vec![expression];
+    let mut kinds = 0;
+    while let Some(expression) = open.pop() {
+        kinds |= match &expression.kind {
+            BoundExpressionKind::Collate(operand) | BoundExpressionKind::Plus(operand) => {
+                open.push(operand);
+                0
+            }
+            BoundExpressionKind::Literal(value) => match value {
+                Value::Null => 0,
+                Value::Integer(_) | Value::Real(_) => NUMBER,
+                Value::Text(_) => TEXT,
+                Value::Blob(_) => BLOB,
+            },
+            BoundExpressionKind::Binary { operator: BinaryOperator::Concatenate, .. } => TEXT | BLOB,
+            BoundExpressionKind::Parameter(_)
+            | BoundExpressionKind::Call(_)
+            | BoundExpressionKind::Aggregate(_)
+            | BoundExpressionKind::Window(_)
+            | BoundExpressionKind::MissingFunction { .. } => ANYTHING,
+            BoundExpressionKind::Column(_)
+            | BoundExpressionKind::Subquery(_)
+            | BoundExpressionKind::Cast { .. }
+            | BoundExpressionKind::Row(_) => kinds_of_affinity(affinity_of_result(expression, own)),
+            BoundExpressionKind::Case(case) => {
+                open.extend(case.branches.iter().map(|branch| &branch.then));
+                open.extend(&case.otherwise);
+                0
+            }
+            BoundExpressionKind::Unary { .. }
+            | BoundExpressionKind::Negate(_)
+            | BoundExpressionKind::Binary { .. }
+            | BoundExpressionKind::Comparison(_)
+            | BoundExpressionKind::NullTest { .. }
+            | BoundExpressionKind::Between(_)
+            | BoundExpressionKind::In(_)
+            | BoundExpressionKind::Exists(_)
+            | BoundExpressionKind::Refused(_)
+            | BoundExpressionKind::Raise(_) => NUMBER,
+        };
+    }
+    kinds
+}
