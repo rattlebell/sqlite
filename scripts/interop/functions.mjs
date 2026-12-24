@@ -41,6 +41,12 @@ const askSqlite = async (sqlite, sql) =>
   return error === null ? `ok ${answer}` : `error ${error[1]}`;
 };
 
+// An operator that is a function too, such as ->, needs quotes around its name.
+const toNameSql = (name) =>
+{
+  return /^\w+$/u.test(name) ? name : `"${name}"`;
+};
+
 const toArgumentsSql = (values, collation) =>
 {
   const [first, ...others] = values;
@@ -69,15 +75,37 @@ const toRowWord = (words) =>
   return words.length === 0 ? '-' : words.join(',');
 };
 
-// The call of a scalar function with the words of its arguments. answerSql is what sqlite3 answers of the result v.
-export const buildCall = ({ name, words, collation = 'binary', answerSql = toWordSql('v') }) =>
+const toCallSql = ({ name, words, collation = 'binary' }) =>
 {
-  const expression = `${name}(${toArgumentsSql(words.map(toSqlLiteral), collation)})`;
+  return `${toNameSql(name)}(${toArgumentsSql(words.map(toSqlLiteral), collation)})`;
+};
+
+const toCallCommand = (command, { name, words, collation = 'binary' }) =>
+{
+  return `${command} ${collation} ${name}/${words.length} ${toRowWord(words)}`;
+};
+
+// The call of a scalar function with the words of its arguments. answerSql is what sqlite3 answers of the result v.
+export const buildCall = ({ answerSql = toWordSql('v'), ...call }) =>
+{
+  const expression = toCallSql(call);
 
   return {
     expression: expression,
     sql: `WITH r(v) AS MATERIALIZED (SELECT ${expression}) SELECT ${answerSql} FROM r;`,
-    command: `call ${collation} ${name}/${words.length} ${toRowWord(words)}`,
+    command: toCallCommand('call', call),
+  };
+};
+
+// The subtype of what a scalar function answers, which only a function around the call sees.
+export const buildSubtypeCall = (call) =>
+{
+  const expression = `subtype(${toCallSql(call)})`;
+
+  return {
+    expression: expression,
+    sql: `SELECT 'i:' || ${expression};`,
+    command: toCallCommand('subtype', call),
   };
 };
 
@@ -221,7 +249,7 @@ export const findLimitedDifferences = async (bench, { encoding, lengthLimit }, a
   await expectAnswer(sqlite, `.limit length ${lengthLimit}`, '');
   const questions = calls.map((call, i) => ({
     ...buildCall(call),
-    sql: `SELECT octet_length(${call.name}(${toColumns(call.words.length)}))FROM t WHERE id=${i + 1};`,
+    sql: `SELECT octet_length(${toNameSql(call.name)}(${toColumns(call.words.length)}))FROM t WHERE id=${i + 1};`,
   }));
   const differences = await findAnswerDifferences(programs, questions, isSameLength);
 
