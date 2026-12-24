@@ -251,7 +251,9 @@ limit. Beside them:
   the rows by their INTEGER PRIMARY KEY, and a RAISE outside a trigger in a column of a view that the query does not
   read.
 - **A view with a column whose collation is not there** is refused by every statement and pragma that asks for its
-  columns. SQLite remembers the columns, so it refuses only the first one and takes those behind it.
+  columns. SQLite remembers the columns, so it refuses only the first one and takes those behind it. Where the collation
+  is in a later query of a UNION ALL behind FROM, nothing compares by it, and it is taken here. SQLite refuses it where
+  its planner makes one query of that and the one around it.
 - **Two queries that SQLite refuses once it rewrites their windows** are taken. In
   `SELECT 2, row_number() OVER () FROM t GROUP BY 1` it reads the constant 2 as the number of a result, which is not
   there. In `SELECT sum(count(*)) OVER () FROM t HAVING 1` it finds no aggregate for the HAVING.
