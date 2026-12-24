@@ -183,7 +183,7 @@ describe('findRuleBreaches of a source file', () =>
     {
       name: 'a module of the planner that names itself and one of its row',
       path: plannerAccessPath,
-      text: 'use crate::expression::A;\nuse crate::access::terms::B;\npub(crate) struct C;',
+      text: 'use crate::plan::A;\nuse crate::access::terms::B;\npub(crate) struct C;',
     },
     {
       name: 'the values of the machine in a plan',
