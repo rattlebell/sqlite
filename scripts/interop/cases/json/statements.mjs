@@ -19,13 +19,6 @@ const pickValueWord = (random, encoding) =>
   return random.pickFrom([...words, ...words.map((word) => takeBytesAs('b', word)), 'i:16']);
 };
 
-// SQLite knows the answer of an edit again by its address, and in UTF-16 it copies the answer, which then finds the
-// equal text used least recently. sqlite_json gives it that of the edit there too, so only UTF-8 asks for this form.
-const canAskOnEdit = (encoding) =>
-{
-  return encoding === 'UTF-8';
-};
-
 // The text has a number in base 16, since SQLite keeps only such a short text of an edit.
 const buildCallOnEdit = (edit, text, encoding) =>
 {
@@ -46,9 +39,7 @@ const pickColumnCall = (random, encoding) =>
     ...edits.map((edit) => () => toCall([edit, word, path, 'i:1'])),
     () => toCall(['json_remove', word, path]),
     () => toCall(['json_patch', word, pickValueWord(random, encoding)]),
-    ...(canAskOnEdit(encoding)
-      ? [() => buildCallOnEdit(random.pickFrom(edits), random.pickFrom(hexadecimalTexts), encoding)]
-      : []),
+    () => buildCallOnEdit(random.pickFrom(edits), random.pickFrom(hexadecimalTexts), encoding),
   ])();
 };
 
@@ -72,9 +63,7 @@ const buildKnownQuestions = (_, encoding) =>
     [json, edit('0x10'), jsonb],
     [edit('0x10'), edit('0X10'), jsonb],
     [edit('0x10'), toCall(['jsonb', 'i:16']), toCall(['jsonb', takeBytesAs('b', encode('16'))]), jsonb, jsonb],
-    ...(canAskOnEdit(encoding)
-      ? [[json, ...['0x10', '0X10'].map((text) => buildCallOnEdit('json_set', text, encoding))]]
-      : []),
+    [json, ...['0x10', '0X10'].map((text) => buildCallOnEdit('json_set', text, encoding))],
   ];
 
   return statements.map(buildColumnCalls);

@@ -78,10 +78,11 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
 ## Limits
 
 - Where a statement keeps an equal text twice, from a parse and from an edit, SQLite tells the answer of an edit by its
-  address, and gives any other argument the one used least recently. A value has no address here, so an argument with the
-  subtype of JSON gets the one used last. That can be another one than in SQLite where the text comes from no edit, such
-  as in `jsonb(json('16'))` behind `json_set('0x10', '$.a', 1)`, or where two edits in the arguments of one call write
-  the same text. Then the JSONB can hold a number or a text in another form, such as `0x10` for a 16.
+  address, and gives any other argument the one used least recently. In a database of UTF-16 it converts each answer, so
+  there every argument is such a one, here too. A value has no address here, so in UTF-8 an argument with the subtype of
+  JSON gets the one used last. That can be another one than in SQLite where the text comes from no edit, such as in
+  `jsonb(json('16'))` behind `json_set('0x10', '$.a', 1)`, or where two edits in the arguments of one call write the
+  same text. Then the JSONB can hold a number or a text in another form, such as `0x10` for a 16.
 - Arrays and objects nest at most 1000 deep, which is `JSON_MAX_DEPTH`. A text with deeper ones is malformed, and JSONB
   with them, which SQLite can be given but does not make, is the error `JSON nested too deep` where it becomes a text.
   `json_pretty` stops one level before. A path of 1000 steps that all lead somewhere is `JSON path too deep`, and so is
