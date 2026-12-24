@@ -6,8 +6,8 @@ use std::convert::Infallible;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_syntax::{
-    Assignment, ConflictAction, Expression, ExpressionKind, FromClause, IndexHint, Name, ParseErrorKind, ResultColumn,
-    Text, Update, UpdateChange,
+    tokens, Assignment, ConflictAction, Expression, ExpressionKind, FromClause, IndexHint, Name, ParseErrorKind,
+    ResultColumn, Text, TokenKind, Update, UpdateChange,
 };
 
 use crate::bind::access::Permission;
@@ -42,6 +42,8 @@ pub(crate) struct ChangedColumns {
 pub(crate) struct WrittenAssignment<'a> {
     pub(crate) columns: &'a [Name],
     value: &'a Expression,
+    /// Whether the value is one of a list of columns, which is a list in parentheses too where it holds a single one.
+    is_of_list: bool,
 }
 
 /// The rows of an UPDATE with a FROM clause.
@@ -77,7 +79,10 @@ impl ChangedColumns {
         let alias = target.table().and_then(|table| table.rowid_alias());
         for name in names {
             let column = target.visible.columns.find(&NameKey::new(name)).map(ColumnIndex::new);
-            let is_rowid = if column.is_some() { column == alias } else { is_rowid_name(name) };
+            let is_rowid = match column {
+                Some(_) => column == alias,
+                None => target.has_rowid() && is_rowid_name(name),
+            };
             changed.rowid |= is_rowid;
             if let Some(column) = column.or(alias.filter(|_| is_rowid)) {
                 changed.add(column);
@@ -125,7 +130,7 @@ impl<'a> Binder<'a> {
         self.bind_row_programs(bound)
     }
 
-    /// The same for one that a trigger can hold too.
+    /// An UPDATE without the common tables before it, as a trigger can hold it too.
     pub(crate) fn bind_update(
         &mut self,
         change: &'a UpdateChange,
@@ -136,7 +141,7 @@ impl<'a> Binder<'a> {
         let named = self.name_target(&change.table, index)?;
         let names = written_names(&change.assignments);
         let target = self.open_target(named, ChangeEvent::Update(&names), !returning.is_empty())?;
-        let written = split_assignments(&change.assignments);
+        let written = split_assignments(&change.assignments, self.text.bytes);
         let first = written.first().filter(|_| change.from.is_none()).map(|assignment| assignment.value);
         self.check_returning(&target, returning, true, first)?;
         let mut changed = ChangedColumns::none(&target);
@@ -200,7 +205,7 @@ impl<'a> Binder<'a> {
 
     /// The value of an assignment, which has to be a row of as many values as it has columns.
     fn bind_assigned(&mut self, assignment: &WrittenAssignment<'a>) -> Nested<BoundExpression> {
-        if assignment.columns.len() == 1 {
+        if !assignment.is_of_list {
             return self.bind_clause(assignment.value).map(|value| *value);
         }
         let height = self.clause_height(assignment.value)?;
@@ -232,9 +237,8 @@ impl<'a> Binder<'a> {
         changed: &mut ChangedColumns,
     ) -> Result<Option<RowField>, SchemaError> {
         let table = target.table();
-        let has_rowid = table.is_none_or(|table| table.has_rowid());
         let Some(position) = target.visible.columns.find(&NameKey::new(name)) else {
-            if !has_rowid || !is_rowid_name(name) {
+            if !target.has_rowid() || !is_rowid_name(name) {
                 return Err(NameFault::NoSuchColumn { column: name.clone(), is_quoted: false }.into());
             }
             let is_granted = self.authorize_update(target, &known_text(AUTHORIZED_ROWID))?;
@@ -386,7 +390,7 @@ impl<'a> Binder<'a> {
         change: &'a UpdateChange,
         written: &[WrittenAssignment<'a>],
     ) -> Nested<(Vec<BoundExpression>, Option<BoundExpression>)> {
-        self.check_arguments(&query.sources, sources);
+        self.check_sources(&query.sources, sources);
         let mut values = Vec::with_capacity(written.len());
         for assignment in written {
             values.push(self.bind_assigned(assignment)?);
@@ -477,20 +481,36 @@ pub(crate) fn written_names(assignments: &[Assignment]) -> Vec<&Text> {
     assignments.iter().flat_map(|assignment| &assignment.columns).map(|name| name.text()).collect()
 }
 
-/// Assignments with each row value taken apart, as the parser of SQLite does.
-pub(crate) fn split_assignments(assignments: &[Assignment]) -> Vec<WrittenAssignment<'_>> {
+/// Assignments with each row value taken apart, as the parser of SQLite does. `text` is the one they are written in.
+pub(crate) fn split_assignments<'a>(assignments: &'a [Assignment], text: &[u8]) -> Vec<WrittenAssignment<'a>> {
     let mut split = Vec::with_capacity(assignments.len());
     for assignment in assignments {
         let columns = &assignment.columns[..];
-        match &assignment.value.kind {
+        let value = &assignment.value;
+        match &value.kind {
             ExpressionKind::Row(values) if columns.len() > 1 => {
                 let pairs = columns.chunks(1).zip(values);
-                split.extend(pairs.map(|(columns, value)| WrittenAssignment { columns, value }));
+                split.extend(pairs.map(|(columns, value)| WrittenAssignment { columns, value, is_of_list: false }));
             }
-            _ => split.push(WrittenAssignment { columns, value: &assignment.value }),
+            _ => {
+                let is_of_list = columns.len() > 1 || is_list_of_one(assignment, text);
+                split.push(WrittenAssignment { columns, value, is_of_list });
+            }
         }
     }
     split
+}
+
+/// Whether an assignment is `(column) = (SELECT …)`. SQLite takes a subquery apart there as it does for several columns,
+/// `sqlite3ExprListAppendVector` in `expr.c`, while any other value is that of the column. The tree holds one name for
+/// both forms, so the text tells whether a parenthesis closes behind it.
+fn is_list_of_one(assignment: &Assignment, text: &[u8]) -> bool {
+    let ([name], ExpressionKind::Subquery(_)) = (&assignment.columns[..], &assignment.value.kind) else {
+        return false;
+    };
+    let between = text.get(name.span().end..assignment.value.span.start).unwrap_or_default();
+    let mut behind = tokens(between).filter(|token| !matches!(token.kind, TokenKind::Space | TokenKind::Comment));
+    behind.next().is_some_and(|token| token.kind == TokenKind::Rp)
 }
 
 /// Whether the target of an UPDATE stands behind FROM once more, both under one alias or both without one.

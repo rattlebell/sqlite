@@ -6,16 +6,17 @@
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_functions::FunctionDefinition;
 use rattlebell__sqlite_syntax::{
-    ColumnReference, Direction, Expression, ExpressionKind, InSet, Limit, Literal, Name, OrderingTerm, ParseErrorKind,
-    Span, Text, UnaryOperator,
+    ColumnReference, Direction, Expression, ExpressionKind, InSet, Limit, Literal, Name, NullsPosition, OrderingTerm,
+    ParseErrorKind, Span, Text, UnaryOperator as WrittenUnary,
 };
+use rattlebell__sqlite_vm::UnaryOperator;
 
 use crate::bind::literal::number_value;
 use crate::bind::query::{BoundPart, ExpandedCoreKind, ExpandedSelect, Nested};
 use crate::bind::star::ExpandedColumn;
 use crate::binder::{Binder, NameTarget, NamedResult, Place, Scope};
 use crate::bound::expression::{
-    BoundAggregate, BoundColumn, BoundExpression, BoundExpressionKind, BoundFrameBound, BoundInSet, BoundWindow,
+    is_small, BoundAggregate, BoundColumn, BoundExpression, BoundExpressionKind, BoundFrameBound, BoundInSet, BoundWindow,
     ExpressionCollation, RowField, RowReference, SortOrder, SortTerm,
 };
 use crate::bound::query::{OrderedValue, ResultOrder};
@@ -255,7 +256,7 @@ impl<'a> Binder<'a> {
         }
         let affinity = expression.affinity;
         let kind = BoundExpressionKind::Collate(Box::new(expression));
-        Ok(BoundExpression { kind, affinity, collation: Some(collation) })
+        Ok(BoundExpression { kind, affinity, collation: Some(collation), token: None })
     }
 
     /// The name of an aggregate in an expression that goes over the rows of the innermost query.
@@ -477,14 +478,14 @@ fn written_number(mut expression: &Expression) -> Option<(i64, Span)> {
     let mut sign = 1;
     loop {
         match &expression.kind {
-            ExpressionKind::Unary { operator: UnaryOperator::Plus, operand } => expression = operand,
-            ExpressionKind::Unary { operator: UnaryOperator::Minus, operand } => {
+            ExpressionKind::Unary { operator: WrittenUnary::Plus, operand } => expression = operand,
+            ExpressionKind::Unary { operator: WrittenUnary::Minus, operand } => {
                 sign = -sign;
                 expression = operand;
             }
             ExpressionKind::Literal(Literal::Number(number)) => {
                 return match number_value(number, false) {
-                    Ok(Value::Integer(value)) if (0..=i64::from(i32::MAX)).contains(&value) => {
+                    Ok(Value::Integer(value)) if is_small(value) => {
                         Some((value.checked_mul(sign)?, expression.span))
                     }
                     _ => None,
@@ -503,7 +504,8 @@ pub(crate) fn likeness(left: &BoundExpression, right: &BoundExpression) -> Liken
         return if are_same(left, right) { Likeness::Same } else { Likeness::Different };
     }
     let (left, right) = (without_bound_collation(left), without_bound_collation(right));
-    if are_same(left, right) { Likeness::ButCollation } else { Likeness::Different }
+    // SQLite looks at a small number before it looks for COLLATE.
+    if !left.is_small_integer() && are_same(left, right) { Likeness::ButCollation } else { Likeness::Different }
 }
 
 fn without_bound_collation(mut expression: &BoundExpression) -> &BoundExpression {
@@ -511,6 +513,30 @@ fn without_bound_collation(mut expression: &BoundExpression) -> &BoundExpression
         expression = operand;
     }
     expression
+}
+
+/// An expression without the NOT around it, and how many there are. For SQLite `x NOT IN (…)` is `NOT x IN (…)`, and
+/// with BETWEEN it is the same, so that the NOT of these counts too.
+fn without_not(mut expression: &BoundExpression) -> (&BoundExpression, usize) {
+    let mut count = 0;
+    while let BoundExpressionKind::Unary { operator: UnaryOperator::Not, operand } = &expression.kind {
+        count += 1;
+        expression = operand;
+    }
+    let is_negated = match &expression.kind {
+        BoundExpressionKind::In(set) => set.is_negated,
+        BoundExpressionKind::Between(between) => between.is_negated,
+        _ => false,
+    };
+    (expression, count + usize::from(is_negated))
+}
+
+/// Where the nulls stand in an order, whether it says so or not.
+fn position_of_nulls(order: &SortOrder) -> NullsPosition {
+    order.nulls.unwrap_or(match order.direction {
+        Direction::Ascending => NullsPosition::First,
+        Direction::Descending => NullsPosition::Last,
+    })
 }
 
 /// The pairs of expressions that are left to compare. It needs no stack, however deep they nest.
@@ -538,7 +564,8 @@ impl<'t> OpenPairs<'t> {
     fn add_terms(&mut self, left: &'t [SortTerm], right: &'t [SortTerm]) -> bool {
         let is_alike = |(left, right): (&'t SortTerm, &'t SortTerm)| {
             self.pairs.push((&left.expression, &right.expression));
-            left.order.direction == right.order.direction && left.order.nulls == right.order.nulls
+            left.order.direction == right.order.direction
+                && position_of_nulls(&left.order) == position_of_nulls(&right.order)
         };
         left.len() == right.len() && left.iter().zip(right).all(is_alike)
     }
@@ -574,6 +601,10 @@ impl<'t> OpenPairs<'t> {
     /// Compares what two expressions are themselves, and adds what is in them.
     fn compare(&mut self, left: &'t BoundExpression, right: &'t BoundExpression) -> bool {
         use BoundExpressionKind as Kind;
+        let ((left, left_count), (right, right_count)) = (without_not(left), without_not(right));
+        if left_count != right_count || left.token != right.token {
+            return false;
+        }
         match (&left.kind, &right.kind) {
             (Kind::Literal(left), Kind::Literal(right)) => left == right,
             (Kind::Parameter(left), Kind::Parameter(right)) => left == right,
@@ -604,8 +635,7 @@ impl<'t> OpenPairs<'t> {
                 Kind::NullTest { operand: right, is_negated: is_right_negated },
             ) => is_left_negated == is_right_negated && self.add(left, right),
             (Kind::Between(left), Kind::Between(right)) => {
-                left.is_negated == right.is_negated
-                    && self.add(&left.operand, &right.operand)
+                self.add(&left.operand, &right.operand)
                     && self.add(&left.low, &right.low)
                     && self.add(&left.high, &right.high)
             }
@@ -613,9 +643,7 @@ impl<'t> OpenPairs<'t> {
                 let (BoundInSet::List(left_values), BoundInSet::List(right_values)) = (&left.set, &right.set) else {
                     return false;
                 };
-                left.is_negated == right.is_negated
-                    && self.add(&left.operand, &right.operand)
-                    && self.add_all(left_values, right_values)
+                self.add(&left.operand, &right.operand) && self.add_all(left_values, right_values)
             }
             (Kind::Call(left), Kind::Call(right)) => {
                 is_same_function(&left.function, &right.function) && self.add_all(&left.arguments, &right.arguments)
@@ -627,7 +655,7 @@ impl<'t> OpenPairs<'t> {
                     && self.add_all(&left.arguments, &right.arguments)
                     && self.add_optional(&left.filter, &right.filter)
             }
-            (Kind::MissingFunction { name: left }, Kind::MissingFunction { name: right }) => left == right,
+            (Kind::MissingFunction { name: left }, Kind::MissingFunction { name: right }) => left.eq_ignore_case(right),
             (Kind::Case(left), Kind::Case(right)) => {
                 let branches = left.branches.iter().zip(&right.branches);
                 for (left, right) in branches {

@@ -43,6 +43,7 @@ const buildCondition = (random, table, qualifier) =>
     [...column, 'IN', '(', ...other, ',', '2', ')'],
     ['lower', '(', ...column, ')', 'IS NOT', ...other],
     ['CASE', ...column, 'WHEN', ...other, 'THEN', '1', 'END'],
+    [...column, 'IS NOT', 'true'],
   ]);
 };
 
@@ -164,6 +165,8 @@ const buildNested = (random, tables, writeSource) =>
     ['VALUES', '(', '1', ')', ',', '(', '(', ...innerQuery, ')', ')', 'UNION', 'SELECT', outerColumn, 'FROM',
       ...writeSource(outer), 'ORDER BY', outerColumn],
     ['SELECT', innerColumn, 'FROM', '(', ...innerQuery, ')'],
+    ['SELECT', '*', 'FROM', ...writeSource(outer), 'JOIN', '(', ...writeSource(inner), 'JOIN', ...writeSource(outer),
+      'AS', 'o', ')'],
     ['WITH', 'w', '(', 'k', ')', 'AS', '(', ...innerQuery, ')', 'SELECT', 'k', ',', outerColumn, 'FROM', 'w', ',',
       ...writeSource(outer)],
     ['WITH', 'w', 'AS', '(', ...innerQuery, ')', 'SELECT', outerColumn, 'FROM', ...writeSource(outer)],

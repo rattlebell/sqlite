@@ -18,8 +18,9 @@ use crate::bound::query::BoundCommonTable;
 use crate::bound::table::BoundTable;
 use crate::bound::{QueryId, SourceId};
 use crate::catalog::Catalog;
-use crate::definition::names::{NameKey, NamedList};
+use crate::definition::names::{joined_name, nul_free_text, NameKey, NamedList};
 use crate::definition::table::{ColumnIndex, Relation};
+use crate::definition::DefinedExpression;
 use crate::environment::{Environment, ModuleTable};
 use crate::error::name::{DefinitionPlace, NameFault};
 use crate::error::{SchemaError, SchemaErrorKind};
@@ -30,6 +31,9 @@ pub(crate) struct Binder<'a> {
     pub(crate) environment: Environment<'a>,
     /// The text that is bound right now: the statement, or one of the schema that it reads.
     pub(crate) text: SourceText<'a>,
+    /// The expression of a definition that is bound right now. The definitions of the schema keep the texts of their
+    /// expressions alone, so that a place in one is looked up here and not in `text`.
+    pub(crate) defined: Option<&'a DefinedExpression>,
     /// The queries around what is bound right now, the innermost one last.
     pub(crate) scopes: Vec<Scope>,
     pub(crate) common_tables: Vec<BoundCommonTable>,
@@ -158,6 +162,8 @@ pub(crate) struct VisibleSource {
     pub(crate) has_alias: bool,
     /// The table or the view it is. `main.t.x` names a column through it.
     pub(crate) table: Option<TableIdentity>,
+    /// Whether it is joined sources in parentheses, whose columns go by their `ColumnOrigin` first.
+    pub(crate) is_joined: bool,
     pub(crate) columns: Arc<VisibleColumns>,
     /// Whether `rowid` and its other names can mean its rowid.
     pub(crate) has_rowid: bool,
@@ -186,18 +192,50 @@ impl TableIdentity {
 /// A column of a source.
 #[derive(Debug, Clone)]
 pub(crate) struct VisibleColumn {
+    /// Its name among all of the source. Of joined sources in parentheses it can be another one than in its own source,
+    /// such as `b:1`, since they may bring a name twice.
     pub(crate) name: Text,
     pub(crate) affinity: Option<Affinity>,
     pub(crate) collation: Option<ExpressionCollation>,
     pub(crate) declared_type: Option<Text>,
     /// Whether a star leaves it out.
     pub(crate) is_hidden: bool,
-    /// The source it comes from, where that is one of joined sources in parentheses.
-    pub(crate) origin: Option<Text>,
-    /// The database of that source, where it is a table or a view.
-    pub(crate) origin_database: Option<DatabaseId>,
+    /// Whether a star without a table leaves it out of joined sources in parentheses, since USING or NATURAL makes it one
+    /// with another. `COLFLAG_NOEXPAND` in SQLite.
+    pub(crate) is_left_out: bool,
+    /// How it is found by the names of the source it comes from, where that is one of joined sources in parentheses.
+    /// Where SQLite reads a text for ALTER TABLE, only the columns that USING shares have one.
+    pub(crate) origin: Option<ColumnOrigin>,
     /// What it is among the columns of joined sources in parentheses.
     pub(crate) role: ColumnRole,
+}
+
+/// The names that a column of joined sources in parentheses has from its own source.
+///
+/// SQLite keeps them as one text, `database.table.column`, and takes that apart at its first two dots wherever it looks
+/// for one. So where a name has a dot itself, the parts are others than the names: the column x of a table `a.b` is the
+/// column `b.x` of a table `a`. `sqlite3MatchEName` in `resolve.c`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct ColumnOrigin {
+    /// The database, `*` for a query, which is in none.
+    pub(crate) database: Text,
+    /// The alias of the source, or its name.
+    pub(crate) table: Text,
+    pub(crate) column: Text,
+}
+
+impl ColumnOrigin {
+    pub(crate) fn new(database: &Text, table: &Text, column: &Text) -> ColumnOrigin {
+        let joined = joined_name(&joined_name(database, table), column);
+        let mut parts = joined.as_bytes().splitn(3, |byte| *byte == b'.').map(nul_free_text);
+        let mut next = || parts.next().unwrap_or_default();
+        ColumnOrigin { database: next(), table: next(), column: next() }
+    }
+
+    /// That of a column which USING or NATURAL makes one, and which belongs to neither source.
+    pub(crate) fn of_shared(column: &Text) -> ColumnOrigin {
+        ColumnOrigin::new(&Text::default(), &Text::default(), column)
+    }
 }
 
 /// What a column is among those of joined sources in parentheses. Everywhere else it is `Ordinary`.
@@ -215,11 +253,12 @@ pub(crate) enum ColumnRole {
 #[derive(Debug, Clone)]
 pub(crate) struct VisibleColumns {
     columns: Vec<VisibleColumn>,
-    /// The place of each column but the rowids.
+    /// The place of each column by its name.
     places: NamedList<usize>,
+    /// The place of each column of joined sources in parentheses by the name it has from its own source, but the rowids.
+    origins: NamedList<usize>,
     /// The places of the rowids of joined sources in parentheses.
     rowids: Vec<usize>,
-    is_joined: bool,
 }
 
 /// A result of a query with its alias.
@@ -322,36 +361,33 @@ impl Place {
 impl VisibleColumns {
     pub(crate) fn new(columns: Vec<VisibleColumn>) -> VisibleColumns {
         let mut places = Vec::with_capacity(columns.len());
+        let mut origins = Vec::new();
         let mut rowids = Vec::new();
         for (place, column) in columns.iter().enumerate() {
-            if column.role == ColumnRole::Rowid {
-                rowids.push(place);
-            } else {
-                places.push((NameKey::new(&column.name), place));
+            places.push((NameKey::new(&column.name), place));
+            match &column.origin {
+                Some(_) if column.role == ColumnRole::Rowid => rowids.push(place),
+                Some(origin) => origins.push((NameKey::new(&origin.column), place)),
+                None => {}
             }
         }
-        let is_joined = columns.iter().any(|column| column.origin.is_some());
-        VisibleColumns { columns, places: NamedList::from_named(places), rowids, is_joined }
+        let (places, origins) = (NamedList::from_named(places), NamedList::from_named(origins));
+        VisibleColumns { columns, places, origins, rowids }
     }
 
     /// The first column of a name.
     pub(crate) fn find(&self, name: &NameKey) -> Option<usize> {
-        self.find_all(name).next()
+        self.places.find_all(name).next().copied()
     }
 
-    /// Every column of a name, in their order.
-    pub(crate) fn find_all(&self, name: &NameKey) -> impl Iterator<Item = usize> {
-        self.places.find_all(name).copied()
+    /// Every column of joined sources in parentheses that has the name from its own source, in their order.
+    pub(crate) fn find_origins(&self, name: &NameKey) -> impl Iterator<Item = usize> {
+        self.origins.find_all(name).copied()
     }
 
     /// The rowids of joined sources in parentheses.
     pub(crate) fn rowids(&self) -> &[usize] {
         &self.rowids
-    }
-
-    /// Whether they are those of joined sources in parentheses, each with its origin.
-    pub(crate) fn is_joined(&self) -> bool {
-        self.is_joined
     }
 }
 
@@ -399,6 +435,7 @@ impl<'a> Binder<'a> {
             catalog,
             environment,
             text,
+            defined: None,
             scopes: Vec::new(),
             common_tables: Vec::new(),
             row_programs: Vec::new(),
@@ -559,6 +596,15 @@ impl<'a> Binder<'a> {
         } else {
             SchemaError::at(kind, span.start)
         }
+    }
+
+    /// What stands at a place of an expression that is bound right now, as it is written.
+    pub(crate) fn written_at(&self, span: Span) -> Option<Text> {
+        let (source, start) = match self.defined {
+            Some(defined) => (defined.text.as_bytes(), defined.start),
+            None => (self.text.bytes, 0),
+        };
+        source.get(span.start.checked_sub(start)?..span.end.checked_sub(start)?).and_then(Text::new)
     }
 
     /// Counts what is bound, and refuses a statement that grows past every measure.

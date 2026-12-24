@@ -13,7 +13,6 @@ use crate::bind::common_table::{FoundTable, OwnTable, Reach};
 use crate::bind::join::Equality;
 use crate::bind::query::{BoundResults, ExpandedSelect, InnerExpansion, Nested, NestedQuery};
 use crate::bind::result_name::{column_definitions, lacking_collation, unique_names, view_names};
-use crate::bind::star::{joined_columns, JoinedNames};
 use crate::bind::Permission;
 use crate::binder::{
     Binder, ColumnRole, Located, NameTarget, NameUse, Place, Scope, SourceText, TableIdentity, TextOwner, VisibleColumn,
@@ -45,16 +44,12 @@ pub(crate) struct ExpandedSource<'a> {
     pub(crate) kind: ExpandedSourceKind<'a>,
     /// What the names of its query see of it. The columns of a query get their types once its names are bound.
     pub(crate) visible: VisibleSource,
-    /// Its name as it is written, where it has one.
-    written: Option<&'a ObjectName>,
-    /// The arguments behind its name, where it is called like a function.
-    pub(crate) arguments: Option<&'a [Expression]>,
+    /// Its name with what is written behind it, where it has one.
+    written: Option<WrittenTable<'a>>,
     /// The condition of ON.
     pub(crate) condition: Option<&'a Expression>,
     /// What USING or NATURAL makes of the join.
     pub(crate) equalities: Vec<Equality>,
-    /// What stars know of the columns beside their names, for joined sources in parentheses.
-    pub(crate) joined: Option<JoinedNames>,
 }
 
 pub(crate) enum ExpandedSourceKind<'a> {
@@ -145,15 +140,12 @@ impl<'a> Binder<'a> {
     }
 
     fn keep_source(&mut self, source: Box<ExpandedSource<'a>>, sources: &mut Vec<ExpandedSource<'a>>) {
-        self.note_source_names(&source);
+        self.note_source_name(&source);
         sources.push(*source);
     }
 
-    /// Keeps the names of a source that its `VisibleSource` has no place for, for the names of the results.
-    pub(crate) fn note_source_names(&mut self, source: &ExpandedSource<'a>) {
-        if let Some(joined) = &source.joined {
-            self.queries.joined_names.insert(source.id, joined.names.clone());
-        }
+    /// Keeps what a source is called without its alias, for the names of the results.
+    pub(crate) fn note_source_name(&mut self, source: &ExpandedSource<'a>) {
         if !self.environment.settings.has_full_column_names {
             return;
         }
@@ -230,14 +222,12 @@ impl<'a> Binder<'a> {
         sources: Vec<ExpandedSource<'a>>,
         alias: Option<&'a Name>,
     ) -> Nested<Box<ExpandedSource<'a>>> {
-        let joined = joined_columns(&sources, self.is_renaming());
+        let joined = self.joined_columns(&sources);
         self.check_column_count(joined.expanded.len())?;
         let reach = self.queries.reach.clone();
         let select = Box::new(ExpandedSelect::of_columns(reach, sources, joined.expanded));
         let kind = ExpandedSourceKind::Query { select, origin: QueryOrigin::Joined, cause: None };
-        let mut source = self.source(kind, alias.map(|alias| alias.text().clone()), joined.visible)?;
-        source.joined = Some(joined.names);
-        Ok(source)
+        self.source(kind, alias.map(|alias| alias.text().clone()), joined.visible)
     }
 
     /// The source that a name in a FROM clause stands for.
@@ -363,6 +353,7 @@ impl<'a> Binder<'a> {
             name: Some(view.name.clone()),
             has_alias: false,
             table: Some(TableIdentity { database, name: view.name.clone() }),
+            is_joined: false,
             columns: description.read_columns,
             has_rowid: false,
             rowid_alias: None,
@@ -425,6 +416,7 @@ impl<'a> Binder<'a> {
             name,
             has_alias: false,
             table: None,
+            is_joined: matches!(kind, ExpandedSourceKind::Query { origin: QueryOrigin::Joined, .. }),
             columns: Arc::new(VisibleColumns::new(columns)),
             has_rowid: false,
             rowid_alias: None,
@@ -478,7 +470,7 @@ impl<'a> Binder<'a> {
             // Its columns are known, and nobody looks at its query.
             ExpandedSourceKind::View { .. } if self.queries.is_describing => return Ok(None),
             ExpandedSourceKind::View { database, view } => {
-                let cause = source.written.map_or(&view.name, |written| written.name.text());
+                let cause = source.written.map_or(&view.name, |written| written.name.name.text());
                 self.bind_view(*database, *view, cause)
             }
             ExpandedSourceKind::Query { select, cause, .. } => {
@@ -748,7 +740,7 @@ impl<'a> Binder<'a> {
         let owner = self.text.owner.filter(|owner| owner.database != DatabaseId::TEMPORARY);
         for source in sources {
             let is_query = matches!(source.kind, ExpandedSourceKind::Query { .. } | ExpandedSourceKind::View { .. });
-            let Some(written) = source.written.filter(|_| !is_query) else {
+            let Some(WrittenTable { name: written, .. }) = source.written.filter(|_| !is_query) else {
                 continue;
             };
             if self.queries.read_sources.contains(&source.id) {
@@ -765,22 +757,27 @@ impl<'a> Binder<'a> {
         self.text.cause = cause;
     }
 
-    /// A virtual table takes as many arguments as it has hidden columns, and a common table none within its own query.
-    /// SQLite counts them before it writes the program for anything in the query. `sqlite3WhereTabFuncArgs` in
-    /// `whereexpr.c`.
-    pub(crate) fn check_arguments(&mut self, sources: &[ExpandedSource<'a>], bound: &[BoundSource]) {
+    /// A virtual table takes as many arguments as it has hidden columns, and a common table none within its own query,
+    /// where it has no index either. SQLite looks at both before it writes the program for anything in the query.
+    /// `sqlite3WhereTabFuncArgs` in `whereexpr.c`, and `whereLoopAddBtree` in `where.c`, which finds no way to the rows.
+    pub(crate) fn check_sources(&mut self, sources: &[ExpandedSource<'a>], bound: &[BoundSource]) {
         for (source, bound) in sources.iter().zip(bound) {
             match (&bound.kind, source.written) {
                 (BoundSourceKind::Virtual { table, .. }, _) => {
                     let columns = &table.declared.declared.table().columns;
                     let maximum = columns.iter().filter(|column| column.is_hidden).count();
-                    if source.arguments.is_some_and(|arguments| arguments.len() > maximum) {
+                    if source.arguments().is_some_and(|arguments| arguments.len() > maximum) {
                         let table = table.name.clone();
                         self.note_late_fault(QueryFault::TooManyArguments { table, maximum }.into());
                     }
                 }
-                (BoundSourceKind::Recursive(_), Some(written)) if source.arguments.is_some() => {
-                    self.note_late_fault(QueryFault::NotAFunction { name: written.name.text().clone() }.into());
+                (BoundSourceKind::Recursive(_), Some(written)) => {
+                    if let Err(fault) = written.refuse_arguments() {
+                        self.note_late_fault(fault);
+                    }
+                    if matches!(written.index, Some(IndexHint::IndexedBy(_))) {
+                        self.note_late_fault(QueryFault::IndexOfRecursion.into());
+                    }
                 }
                 _ => {}
             }
@@ -795,11 +792,14 @@ impl<'a> ExpandedSource<'a> {
             kind,
             visible,
             written: None,
-            arguments: None,
             condition: None,
             equalities: Vec::new(),
-            joined: None,
         })
+    }
+
+    /// The arguments behind its name, where it is called like a function.
+    pub(crate) fn arguments(&self) -> Option<&'a [Expression]> {
+        self.written.and_then(|written| written.arguments)
     }
 }
 
@@ -810,8 +810,7 @@ impl<'a> WrittenTable<'a> {
             source.visible.name = Some(alias.text().clone());
             source.visible.has_alias = true;
         }
-        source.written = Some(self.name);
-        source.arguments = self.arguments;
+        source.written = Some(*self);
     }
 
     /// `cannotBeFunction` in `select.c`.
@@ -888,8 +887,8 @@ pub(crate) fn named_column(name: Text) -> VisibleColumn {
         collation: None,
         declared_type: None,
         is_hidden: false,
+        is_left_out: false,
         origin: None,
-        origin_database: None,
         role: ColumnRole::Ordinary,
     }
 }
