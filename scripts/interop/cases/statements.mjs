@@ -29,39 +29,6 @@ const MOST_UNSEEN_FAULTS = 0.0005;
 const FEWEST_NAMED = 0.5;
 const NAME_SEPARATOR = String.fromCodePoint(0x1f);
 
-// INSERT INTO a SELECT * FROM b, where SQLite may copy the rows without a look at the rest of the statement.
-const copiedTables = {
-  creations: [
-    'CREATE TABLE plain(x, z)',
-    'CREATE TABLE other(x, z)',
-    'CREATE TABLE replacing(x NOT NULL ON CONFLICT REPLACE DEFAULT (absent()), z)',
-    'CREATE TABLE filled(x NOT NULL, z)',
-    'CREATE TABLE declared(x COLLATE binary, g AS (x + 1))',
-    'CREATE TABLE "upper"(x COLLATE BINARY, g AS (x + 1))',
-    'CREATE TABLE bare(x, g AS (x + 1))',
-    'CREATE TABLE named(x, g AS (x))',
-    'CREATE TABLE plus(x, g AS (+x))',
-    'CREATE TABLE minus(x, g AS (-x))',
-  ],
-  statements: [
-    'INSERT INTO replacing SELECT * FROM filled',
-    'INSERT INTO replacing(x, z) SELECT * FROM filled',
-    'INSERT INTO plain SELECT * FROM other WINDOW w AS () ON CONFLICT (nope) DO NOTHING',
-    'INSERT INTO plain SELECT * FROM other WINDOW w AS (ORDER BY nope)',
-    'INSERT OR FAIL INTO plain SELECT * FROM other WINDOW w AS () ON CONFLICT (nope) DO NOTHING',
-    'INSERT INTO plain SELECT * FROM other HAVING 1',
-    'INSERT INTO plain SELECT * FROM other HAVING nope',
-    'INSERT OR FAIL INTO plain SELECT * FROM other HAVING nope',
-    'INSERT INTO plain(x, z) SELECT * FROM other HAVING 1',
-    'INSERT INTO declared SELECT * FROM bare',
-    'INSERT INTO bare SELECT * FROM declared',
-    'INSERT INTO declared SELECT * FROM "upper"',
-    'INSERT INTO named SELECT * FROM plus',
-    'INSERT INTO plus SELECT * FROM named',
-    'INSERT INTO named SELECT * FROM minus',
-  ],
-};
-
 const buildNames = (letter, count) =>
 {
   return Array.from({ length: count }, (_, i) => `${letter}${i}`).join(', ');
@@ -236,14 +203,14 @@ const checkMutatedStatements = async (bench, { random }) =>
   expectSoundJudgements(judgements);
 };
 
-// What each program says of a change that the corpus of the package does not hold: whether SQLite copies a table as it
-// is, and up to how many columns it takes a key.
+// What each program says of a key over many columns, which the corpus of the package does not hold: up to how many
+// columns it takes one.
 const checkRowChanges = async (bench) =>
 {
   const session = await openSchemaSession(bench);
   const judgements = [];
 
-  for (const { creations, statements } of [copiedTables, ...wideKeys])
+  for (const { creations, statements } of wideKeys)
   {
     await setSchema(session, creations);
     judgements.push(...(await judgeStatements(session, creations, statements)));
@@ -314,6 +281,6 @@ const checkResultNames = async (bench) =>
 export const statementCases = [
   { name: 'statements: the corpus over its schemas', run: checkCorpus },
   { name: 'statements: the names of the result columns', run: checkResultNames },
-  { name: 'statements: copies of whole tables, and keys of many columns', run: checkRowChanges },
+  { name: 'statements: keys of many columns', run: checkRowChanges },
   ...createSeedCases(`statements: ${MUTATED_COUNT} mutated statements`, [0, 1], checkMutatedStatements),
 ];

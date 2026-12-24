@@ -44,8 +44,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     `Option<String>` as its `text`.
 - tell a planner what a change touches (#26)
   - `BoundUpdate` and `BoundUpsertUpdate` have the field `changed`, the `ChangedColumns`: which columns change with the
-    generated ones that rest on them, whether the row moves or is written again for a foreign key, and which indexes
-    that touches.
+    generated ones that rest on them, whether the row moves or is written again for a foreign key, which expressions
+    name what changes, and which indexes that touches.
+  - `BoundExpressionKind::Refused` holds a `BoundRefusal`, the fault with the columns that the expression names, in
+    place of the fault alone.
   - `InsertedRows` has the variant `Row` with the values of `VALUES (…)` with one row, which was a `Query` with columns
     that nobody named.
   - `BoundInsert` has the fields `transfer`, a `RowTransfer` where the rows of a whole table go in as they are, with the
@@ -62,12 +64,15 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     `BINARY` where the text names none.
   - The value of a generated column that is a name alone, as in `AS (x)`, is the `Plus` of that column, as in SQLite.
     The text stays as it is written.
+  - `Uniqueness` has the field `has_no_nulls`, whether SQLite knows that the key of the index is never NULL.
+  - An expression in the key of an index keeps its COLLATE, in the `Index` and in the `BoundIndex`.
 
 ### Fixes
 
 - tell a planner what a change touches (#26)
   - `INSERT INTO a SELECT * FROM b` between tables of one shape is taken where SQLite copies the rows whatever stands
-    in the target, also with generated columns, or with a HAVING or an ON CONFLICT clause that it does not read then.
+    in the target, also with generated columns, with a HAVING or an ON CONFLICT clause that it does not read then, or
+    with more columns than `Limit::Columns` lets a result have.
   - An UPDATE that names the rowid more than once keeps it where the authorizer ignores the last of these names.
   - A foreign key over so many columns that the condition for it is higher than the limit on expressions is refused, as
     in SQLite.

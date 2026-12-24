@@ -123,8 +123,8 @@ What a planner does with a bound statement:
 - `BoundUpdate::changed` and `BoundUpsertUpdate::changed` are the `ChangedColumns`: which columns get a new value, the
   generated ones that rest on them among them (`has`), whether the rowid does (`has_rowid`), whether the row leaves its
   place (`moves_row`), whether all of it is written again for a foreign key (`rewrites_for_keys`), whether an expression
-  over the row names what changes (`is_named_by`), whether a CHECK constraint does, also one that is `Refused`
-  (`is_named_by_check`), and whether the entry in an index is written again (`touches`).
+  over the row names what changes, such as a CHECK constraint, also one that is `Refused` (`is_named_by`), and whether
+  the entry in an index is written again (`touches`).
 - `BoundInsert::transfer` is a `RowTransfer` where `INSERT INTO … SELECT * FROM …` can copy the rows of a table as they
   are: the source, the `IndexPosition` of its index for each one of the target, and whether the target has to be empty
   for it. Where it has not, SQLite reads nothing else of the statement, so its HAVING and its ON CONFLICT clauses are
@@ -138,6 +138,9 @@ What a planner does with a bound statement:
 - `KeyPair::condition` compares a column of a parent with that of a child as SQLite does, by an index of the child where
   one can serve.
 - `CheckPosition` is the place of a constraint in `Table::checks`, as `IndexPosition` is that of an index.
+- `Uniqueness::has_no_nulls` tells whether SQLite takes a unique index for one whose key is never NULL, on which the
+  weight of the index, the entries it compares, and what ANALYZE counts depend. An expression in `Index::key` stands
+  there with its COLLATE, which counts where another one is compared with it.
 - `SourceName` is how EXPLAIN QUERY PLAN calls a source or a target.
 - `BoundSource::named_columns` is what SQLite asks whether an index covers a source: `colUsed`. It can hold more than
   the expressions read, since a test for NULL that is answered leaves no column behind. A generated column in it means
@@ -189,7 +192,8 @@ parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it ha
 - **What a definition gets wrong counts late.** SQLite takes a table whose CHECK calls a function that is not there, and
   refuses the INSERT. So such an expression is `BoundExpressionKind::MissingFunction` or `Refused`, and the planner
   raises the fault once it writes instructions for it. A table with either can still be read. The first keeps its name
-  and its arguments, the second its fault alone. Only the DEFAULTs that an INSERT or an UPDATE takes are judged here.
+  and its arguments, the second is a `BoundRefusal` with its fault and the `fields` of the row that it names. Only the
+  DEFAULTs that an INSERT or an UPDATE takes are judged here.
 - **Generated columns can loop.** SQLite looks for a loop only when it makes a table, so a stored schema can hold one.
   Whoever computes generated columns asks `ComputedColumns` first, which gives `DefinitionFault::GeneratedColumnLoop`.
 - **A change says what each row sets off.** `RowEffects` names the triggers and the foreign keys in the order of SQLite,
