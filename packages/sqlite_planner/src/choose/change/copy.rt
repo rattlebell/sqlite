@@ -1,0 +1,89 @@
+#![dialect(Rust)]
+
+//! `INSERT INTO a SELECT * FROM b` between tables of one shape. `xferOptimization` in `insert.c`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{
+    BoundCore, BoundExpressionKind, BoundInsert, BoundQuery, BoundSourceKind, BoundTable, InsertedRows, Relation,
+    RowKey, RowReference,
+};
+use rattlebell__sqlite_syntax::ConflictAction;
+use rattlebell__sqlite_vm::ConflictClause;
+
+use crate::choose::change::checks::refusal_of;
+use crate::choose::Chooser;
+use crate::plan::change::{CopiedRowids, Refusal, TableCopy};
+
+/// A copy, and whether it needs a target without a row, since it looks for no row that is in the way.
+pub(crate) struct PossibleCopy {
+    pub(crate) copy: TableCopy,
+    pub(crate) needs_empty_target: bool,
+}
+
+impl Chooser<'_> {
+    /// How the rows of an INSERT can go into the target as they are, or `None` where each needs a look.
+    pub(crate) fn copy(&self, insert: &BoundInsert, target: &BoundTable) -> Option<PossibleCopy> {
+        let InsertedRows::Query(query) = &insert.rows else { return None };
+        let BoundCore::Query(query) = &query.first else { return None };
+        let source = whole_table(query).filter(|_| insert.is_whole_source)?;
+        if shares_tree(target, source) || self.has_keys(target) || !target.fits_rows_of(source) {
+            return None;
+        }
+        let table = &target.table;
+        let (alias, own) = match &table.key {
+            RowKey::Rowid { alias } => (alias.as_ref(), alias.and_then(|alias| alias.conflict)),
+            RowKey::PrimaryKey(_) => (None, None),
+        };
+        // Any other clause than these two needs an empty target, where no rowid is taken.
+        let clause = match refusal_of(insert.conflict.or(own).unwrap_or(ConflictAction::Abort)) {
+            Some(Refusal::Fail(clause @ (ConflictClause::Abort | ConflictClause::Rollback))) => Some(clause),
+            _ => None,
+        };
+        let needs_empty_target = (alias.is_none() && !table.indexes.is_empty())
+            || table.indexes.iter().any(|index| index.uniqueness.is_some())
+            || clause.is_none();
+        let rowids = match &table.key {
+            RowKey::Rowid { alias: Some(_) } => {
+                Some(CopiedRowids::Unique(clause.unwrap_or(ConflictClause::Abort)))
+            }
+            RowKey::Rowid { alias: None } if table.indexes.is_empty() => Some(CopiedRowids::Chosen),
+            RowKey::Rowid { alias: None } => Some(CopiedRowids::Kept),
+            RowKey::PrimaryKey(_) => None,
+        };
+        let copy = TableCopy { source: Arc::clone(source), rowids, indexes: target.matching_indexes(source)? };
+        Some(PossibleCopy { copy, needs_empty_target })
+    }
+
+    /// Whether a foreign key comes from a table or points to it, while they are enforced.
+    fn has_keys(&self, target: &BoundTable) -> bool {
+        let name = &target.table.name;
+        let relations = self.catalog.schema(target.database).map_or(&[][..], |schema| schema.relations());
+        let mut keys = relations.iter().flat_map(|relation| match relation {
+            Relation::Table(table) => &table.foreign_keys[..],
+            Relation::View(_) | Relation::Virtual(_) => &[],
+        });
+        self.settings.enforces_foreign_keys
+            && (!target.table.foreign_keys.is_empty() || keys.any(|key| key.parent.eq_ignore_case(name)))
+    }
+}
+
+/// The table whose every column a query gives, unless the authorizer hides one.
+fn whole_table(query: &BoundQuery) -> Option<&Arc<BoundTable>> {
+    let [source] = &query.sources[..] else { return None };
+    let BoundSourceKind::Table { table, .. } = &source.kind else { return None };
+    let is_column = |kind: &BoundExpressionKind| {
+        matches!(kind, BoundExpressionKind::Column(column) if column.row == RowReference::Source(source.id))
+    };
+    query.results.iter().all(|result| is_column(&result.kind)).then_some(table)
+}
+
+/// Whether two tables are one, or share a tree, as in a damaged schema.
+fn shares_tree(target: &BoundTable, source: &BoundTable) -> bool {
+    let roots = |table: &BoundTable| {
+        let indexes = table.table.indexes.iter().map(|index| index.root);
+        std::iter::once(table.table.root).chain(indexes).collect::<Vec<_>>()
+    };
+    let of_source = roots(source);
+    target.database == source.database && roots(target).iter().any(|root| of_source.contains(root))
+}

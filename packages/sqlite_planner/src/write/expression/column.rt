@@ -5,7 +5,7 @@
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_functions::SchemaPlace;
 use rattlebell__sqlite_schema::{
-    BoundColumn, BoundTable, Column, ColumnIndex, RowField, RowReference, SourceId, Table,
+    BoundColumn, BoundTable, Column, ColumnIndex, RowField, SourceId, Table,
 };
 use rattlebell__sqlite_vm::{Affinity, Condition, Instruction, JoinCursor, Register, StrictColumn, TreeCursor};
 
@@ -14,7 +14,7 @@ use crate::expression::default::default_value;
 use crate::plan::statement::PlannedExpression;
 use crate::write::record::recorded_columns;
 use crate::write::routine::RoutineWriter;
-use crate::write::scope::{Definition, TableRow};
+use crate::write::scope::{Definition, RowPlace, TableRow};
 
 /// The levels that a generated column takes beside those of its expression, by the measure of
 /// `BoundExpression::levels`.
@@ -22,49 +22,59 @@ const GENERATED_COLUMN_LEVELS: u32 = 1;
 
 impl RoutineWriter<'_> {
     pub(crate) fn write_column(&mut self, column: BoundColumn, into: Register) -> Result<(), PlanError> {
-        let row = match column.row {
-            RowReference::Source(source) => self.scope.source(source)?,
-            RowReference::OwnRow => &self.scope.definition().ok_or(PlanErrorKind::Inconsistent)?.row,
-            RowReference::Old | RowReference::New | RowReference::Excluded => {
-                return Err(PlanErrorKind::Inconsistent.into());
-            }
-        };
-        let row = row.clone();
-        match (column.field, row.cursor) {
-            (RowField::Rowid, TreeCursor::Table(cursor)) => {
-                self.code.push(Instruction::Rowid { cursor, into });
+        let row = self.scope.row(column.row)?.clone();
+        self.write_field(&row, column.field, into)
+    }
+
+    /// Reads the rowid or a column of a row, wherever that stands.
+    pub(crate) fn write_field(&mut self, row: &TableRow, field: RowField, into: Register) -> Result<(), PlanError> {
+        match (&row.place, field) {
+            (RowPlace::Cursor(TreeCursor::Table(cursor)), RowField::Rowid) => {
+                self.code.push(Instruction::Rowid { cursor: *cursor, into });
                 Ok(())
             }
-            (RowField::Rowid, TreeCursor::Index(_)) => Err(PlanErrorKind::Inconsistent.into()),
-            (RowField::Column(column), _) => self.write_column_of_table(&row, column, into),
+            (RowPlace::Cursor(TreeCursor::Index(_)), RowField::Rowid) => Err(PlanErrorKind::Inconsistent.into()),
+            (RowPlace::Cursor(cursor), RowField::Column(column)) => {
+                self.write_column_at_cursor(row, *cursor, column, into)
+            }
+            (RowPlace::Registers(registers), RowField::Rowid) => {
+                let from = registers.rowid.ok_or(PlanErrorKind::Inconsistent)?;
+                self.code.push(Instruction::Copy { from: from.into(), into: into.into() });
+                Ok(())
+            }
+            (RowPlace::Registers(registers), RowField::Column(column)) => {
+                let from = registers.column(column)?;
+                self.code.push(Instruction::Copy { from: from.into(), into: into.into() });
+                self.push_real(column_of(&row.table.table, column)?, into);
+                Ok(())
+            }
         }
     }
 
-    fn write_column_of_table(&mut self, row: &TableRow, column: ColumnIndex, into: Register) -> Result<(), PlanError> {
-        let columns = &row.table.table.columns;
-        let definition = columns.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?;
-        if definition.is_stored() {
-            return self.write_stored(row, column, definition, into);
-        }
-        let levels = GENERATED_COLUMN_LEVELS;
-        self.within_levels(levels, |writer| writer.write_generated(row, column, definition, into))
-    }
-
-    #[inline(never)]
-    fn write_stored(
+    fn write_column_at_cursor(
         &mut self,
         row: &TableRow,
+        cursor: TreeCursor,
         column: ColumnIndex,
-        definition: &Column,
         into: Register,
     ) -> Result<(), PlanError> {
-        let place = place_in_record(&row.table.table, column)?;
-        let missing = self.missing_value(&row.table, column, definition);
-        self.code.push(Instruction::Column { cursor: row.cursor.into(), column: place, missing, into });
-        if definition.affinity == Affinity::Real {
-            self.code.push(Instruction::IntegerToReal { register: into });
+        let definition = column_of(&row.table.table, column)?;
+        if definition.is_stored() {
+            let place = place_in_record(&row.table.table, column)?;
+            let missing = self.missing_value(&row.table, column, definition);
+            self.code.push(Instruction::Column { cursor: cursor.into(), column: place, missing, into });
+            self.push_real(definition, into);
+            return Ok(());
         }
-        Ok(())
+        let levels = GENERATED_COLUMN_LEVELS;
+        self.within_levels(levels, |writer| writer.write_virtual(row, cursor, column, into))
+    }
+
+    /// Makes an integer that a column of reals holds in place of one a real again.
+    fn push_real(&mut self, column: &Column, register: Register) {
+        if column.affinity == Affinity::Real {
+            self.code.push(Instruction::IntegerToReal { register });
+        }
     }
 
     /// What a record that ends before the column has there. `sqlite3ColumnDefault` in `update.c`.
@@ -74,36 +84,40 @@ impl RoutineWriter<'_> {
         value.unwrap_or(Value::Null)
     }
 
-    /// `sqlite3ExprCodeGeneratedColumn`, and `sqlite3TableAffinity` for one column.
-    fn write_generated(
+    fn write_virtual(
         &mut self,
         row: &TableRow,
+        cursor: TreeCursor,
         column: ColumnIndex,
-        definition: &Column,
         into: Register,
     ) -> Result<(), PlanError> {
         // Within a definition whoever began that has asked.
         if self.scope.definition().is_none() && !self.statement.definitions.has_value(&row.table, column) {
             return Ok(());
         }
+        self.write_unless_on_null_row(cursor.into(), into, |writer| writer.write_generated(row, column, into))
+    }
+
+    /// Computes a generated column of a row out of its others. `sqlite3ExprCodeGeneratedColumn`.
+    pub(crate) fn write_generated(
+        &mut self,
+        row: &TableRow,
+        column: ColumnIndex,
+        into: Register,
+    ) -> Result<(), PlanError> {
         let bound = row.table.columns.get(column.position()).and_then(|bound| bound.value.as_ref());
         let value = bound.ok_or(PlanErrorKind::Inconsistent)?;
         let own_row = Definition { row: row.clone(), place: SchemaPlace::GeneratedColumn };
-        self.write_unless_on_null_row(row.cursor.into(), into, |writer| {
-            writer.write_defined(value, own_row, |writer, value| writer.write_value(value, into))?;
-            writer.push_type_of(&row.table.table, definition, into);
-            Ok(())
-        })
+        self.write_defined(value, own_row, |writer, value| writer.write_value(value, into))?;
+        self.push_type_of(&row.table.table, column_of(&row.table.table, column)?, into);
+        Ok(())
     }
 
-    /// Makes a computed value one of its column.
+    /// Makes a computed value one of its column. The type of a stored one is checked with those of all others.
     #[inline(never)]
     fn push_type_of(&mut self, table: &Table, column: &Column, register: Register) {
-        if let Some(column_type) = column.strict_type {
-            let declared = column.declared_type.as_ref().map(|declared| declared.to_string()).unwrap_or_default();
-            let description = format!("{} column {}.{}", declared, table.name, column.name);
-            let columns = vec![StrictColumn { column_type, description }];
-            self.code.push(Instruction::CheckTypes { values: register.into(), columns });
+        if let Some(strict) = strict_column(table, column).filter(|_| !column.is_stored()) {
+            self.code.push(Instruction::CheckTypes { values: register.into(), columns: vec![strict] });
         } else if column.affinity != Affinity::Blob {
             let affinities = vec![column.affinity];
             self.code.push(Instruction::ApplyAffinity { registers: register.into(), affinities });
@@ -117,7 +131,7 @@ impl RoutineWriter<'_> {
         value: &PlannedExpression,
         into: Register,
     ) -> Result<(), PlanError> {
-        let cursor = self.scope.source(source)?.cursor.into();
+        let cursor = self.scope.source(source)?.cursor()?.into();
         // A constant within it is one only where there is a row.
         self.write_unless_on_null_row(cursor, into, |writer| {
             writer.without_constants(|writer| writer.write_value(value, into))
@@ -138,6 +152,17 @@ impl RoutineWriter<'_> {
         self.code.place(done);
         Ok(())
     }
+}
+
+fn column_of(table: &Table, column: ColumnIndex) -> Result<&Column, PlanError> {
+    table.columns.get(column.position()).ok_or_else(|| PlanErrorKind::Inconsistent.into())
+}
+
+/// The type that a column of a STRICT table asks for, or `None` in any other table.
+pub(crate) fn strict_column(table: &Table, column: &Column) -> Option<StrictColumn> {
+    let column_type = column.strict_type?;
+    let declared = column.declared_type.as_ref().map(|declared| declared.to_string()).unwrap_or_default();
+    Some(StrictColumn { column_type, description: format!("{} column {}.{}", declared, table.name, column.name) })
 }
 
 /// Where the record of a row has a stored column.

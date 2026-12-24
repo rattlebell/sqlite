@@ -1,0 +1,129 @@
+#![dialect(Rust)]
+
+//! The rows that an UPDATE or a DELETE changes, one after the other.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::BoundTable;
+use rattlebell__sqlite_vm::{
+    Direction, IndexCursor, IndexSource, Instruction, Label, RowSetId, TreeCursor,
+};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::change::{ChangedRows, RowPass};
+use crate::write::change::target::{own_index, OpenedTable, RowKeyValues};
+use crate::write::key::key_of;
+use crate::write::routine::RoutineWriter;
+
+/// A row to change, which the cursor on the rows stands on.
+pub(crate) struct FoundRow<'w> {
+    pub(crate) target: &'w OpenedTable,
+    pub(crate) key: RowKeyValues,
+    /// Where the statement goes on with the next one.
+    pub(crate) next_row: Label,
+}
+
+/// The keys of rows, each once.
+#[derive(Clone, Copy)]
+enum GatheredKeys {
+    Rowids(RowSetId),
+    /// Those of a table WITHOUT ROWID, with how many columns they have.
+    Keys { cursor: IndexCursor, column_count: usize },
+}
+
+impl RoutineWriter<'_> {
+    /// Finds the rows and writes with `change` what becomes of each. The indexes for which `is_opened` holds are open for
+    /// it, by their places in the table.
+    pub(crate) fn change_rows(
+        &mut self,
+        table: &Arc<BoundTable>,
+        rows: &ChangedRows,
+        is_opened: impl Fn(usize) -> bool,
+        change: impl FnOnce(&mut Self, &FoundRow<'_>) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        let open = |writer: &mut Self| {
+            // SQLite looks for faults of the loops before it writes anything about a row.
+            writer.statement.definitions.finish()?;
+            let cursor = writer.scope.source(rows.source)?.cursor()?;
+            writer.open_indexes(table, cursor, is_opened)
+        };
+        match rows.pass {
+            RowPass::Single | RowPass::Many => self.write_loops(&rows.loops, |writer, labels| {
+                let target = open(writer)?;
+                let key = writer.read_row_key(&target)?;
+                change(writer, &FoundRow { target: &target, key, next_row: labels.next_row })
+            }),
+            RowPass::Off => {
+                let gathered = self.gather_nothing(table)?;
+                let mut target = None;
+                self.write_loops(&rows.loops, |writer, _| {
+                    let opened = open(writer)?;
+                    let key = writer.read_row_key(&opened)?;
+                    target = Some(opened);
+                    writer.gather(gathered, key)
+                })?;
+                let target = target.ok_or(PlanErrorKind::Inconsistent)?;
+                self.change_gathered(&target, gathered, change)
+            }
+        }
+    }
+
+    fn gather_nothing(&mut self, table: &BoundTable) -> Result<GatheredKeys, PlanError> {
+        let Some(own) = own_index(table) else { return Ok(GatheredKeys::Rowids(self.code.row_set())) };
+        let key = key_of(own)?;
+        let column_count = key.len();
+        let tree = self.code.ephemeral_index(key);
+        let cursor = self.code.index_cursor(IndexSource::Ephemeral(tree), column_count);
+        Ok(GatheredKeys::Keys { cursor, column_count })
+    }
+
+    fn gather(&mut self, gathered: GatheredKeys, key: RowKeyValues) -> Result<(), PlanError> {
+        match (gathered, key) {
+            (GatheredKeys::Rowids(row_set), RowKeyValues::Rowid(rowid)) => {
+                self.code.push(Instruction::AddToRowSet { row_set, rowid });
+            }
+            (GatheredKeys::Keys { cursor, .. }, RowKeyValues::Key(values)) => {
+                let record = self.code.register();
+                self.code.push(Instruction::MakeRecord { values, affinities: None, into: record });
+                self.code.push(Instruction::InsertKey { cursor, record, is_counted: false });
+            }
+            _ => return Err(PlanErrorKind::Inconsistent.into()),
+        }
+        Ok(())
+    }
+
+    /// Goes to each gathered row that is still there, in the order of the keys.
+    fn change_gathered(
+        &mut self,
+        target: &OpenedTable,
+        gathered: GatheredKeys,
+        change: impl FnOnce(&mut Self, &FoundRow<'_>) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        let (each_row, next_row, done) = (self.code.label(), self.code.label(), self.code.label());
+        let direction = Direction::Forwards;
+        let key = match gathered {
+            GatheredKeys::Rowids(row_set) => {
+                self.code.place(each_row);
+                let into = self.code.register();
+                self.code.push(Instruction::NextOfRowSet { row_set, into, if_empty: done });
+                RowKeyValues::Rowid(into)
+            }
+            GatheredKeys::Keys { cursor, column_count } => {
+                self.code.push(Instruction::Rewind { cursor: cursor.into(), direction, if_empty: done });
+                self.code.place(each_row);
+                RowKeyValues::Key(self.read_columns(cursor.into(), 0..column_count)?)
+            }
+        };
+        self.seek_row(target.rows, key, next_row)?;
+        change(self, &FoundRow { target, key, next_row })?;
+        self.code.place(next_row);
+        self.code.push(match gathered {
+            GatheredKeys::Rowids(_) => Instruction::Jump { to: each_row },
+            GatheredKeys::Keys { cursor, .. } => {
+                Instruction::Step { cursor: TreeCursor::from(cursor), direction, to: each_row }
+            }
+        });
+        self.code.place(done);
+        Ok(())
+    }
+}

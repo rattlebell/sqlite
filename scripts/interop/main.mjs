@@ -21,10 +21,11 @@ import { jsonTableCases } from './cases/json/tables.mjs';
 import { lockCases } from './cases/locks.mjs';
 import { logCases } from './cases/logs.mjs';
 import { pageCases } from './cases/pages.mjs';
+import { plannerChangeCases } from './cases/planner/changes.mjs';
 import { plannerExpressionCases } from './cases/planner/expressions.mjs';
+import { plannerLockCases } from './cases/planner/locks.mjs';
 import { plannerQueryCases } from './cases/planner/queries.mjs';
 import { plannerStatementCases } from './cases/planner/statements.mjs';
-import { programCases } from './cases/programs.mjs';
 import { rowCases } from './cases/rows.mjs';
 import { schemaCases } from './cases/schema.mjs';
 import { sortingCases } from './cases/sorting.mjs';
@@ -45,7 +46,6 @@ const cases = [
   ...valueCases,
   ...sortingCases,
   ...syntaxCases,
-  ...programCases,
   ...registryCases,
   ...scalarCases,
   ...mathCases,
@@ -65,6 +65,8 @@ const cases = [
   ...changeCases,
   ...plannerExpressionCases,
   ...plannerQueryCases,
+  ...plannerChangeCases,
+  ...plannerLockCases,
   ...plannerStatementCases,
 ];
 

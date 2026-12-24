@@ -1,0 +1,182 @@
+#![dialect(Rust)]
+
+//! The checks of a new row, in the order of `sqlite3GenerateConstraintChecks` in `insert.c`, and with the clause that
+//! counts for each.
+
+use rattlebell__sqlite_schema::{BoundIndex, BoundTable, ColumnIndex, RowKey};
+use rattlebell__sqlite_syntax::ConflictAction;
+use rattlebell__sqlite_vm::ConflictClause;
+
+use crate::choose::change::changed_columns::ChangedColumns;
+use crate::choose::Chooser;
+use crate::error::PlanError;
+use crate::plan::change::{NullAction, Refusal, Resolution, RowCheck, RowChecks};
+
+/// What the checks of a new row rest on.
+pub(crate) struct CheckedRow<'q> {
+    pub(crate) table: &'q BoundTable,
+    /// What stands behind OR, which goes before the clauses of the constraints.
+    pub(crate) conflict: Option<ConflictAction>,
+    /// Whether another row can have its rowid, or its key in a table WITHOUT ROWID. `pkChng`.
+    pub(crate) has_new_key: bool,
+    /// What an UPDATE changes, or `None` for a row that is new altogether. `aiChng`.
+    pub(crate) changes: Option<&'q ChangedColumns>,
+}
+
+impl CheckedRow<'_> {
+    fn action(&self, own: Option<ConflictAction>) -> ConflictAction {
+        self.conflict.or(own).unwrap_or(ConflictAction::Abort)
+    }
+
+    fn is_changed(&self, column: ColumnIndex) -> bool {
+        self.changes.is_none_or(|changes| changes.has(column))
+    }
+
+    fn has_generated_columns(&self) -> bool {
+        self.table.table.columns.iter().any(|column| column.is_generated())
+    }
+}
+
+impl Chooser<'_> {
+    pub(crate) fn row_checks(&mut self, row: &CheckedRow<'_>) -> Result<RowChecks, PlanError> {
+        let mut steps = Vec::new();
+        if row.has_generated_columns() {
+            steps.push(RowCheck::ComputeGenerated);
+        }
+        self.add_null_checks(row, &mut steps)?;
+
+        // The columns are converted as late as possible, so that a conversion a STRICT table refuses comes behind the
+        // checks that need none. `bAffinityDone`.
+        let mut is_converted = false;
+        for place in self.conditions(row) {
+            if !std::mem::replace(&mut is_converted, true) {
+                steps.push(RowCheck::Convert);
+            }
+            // REPLACE has nothing to put in the place of the row.
+            let if_broken = refusal_of(row.action(None)).unwrap_or(Refusal::Fail(ConflictClause::Abort));
+            steps.push(RowCheck::Condition { place, if_broken });
+        }
+
+        let rowid = rowid_check(row);
+        // Where only the rowid replaces rows, the other constraints can still refuse the row, so they come first.
+        // `ipkTop`.
+        let (first, last) = match rowid {
+            Some(Resolution::Replace) if row.conflict != Some(ConflictAction::Replace) => (None, rowid),
+            _ => (rowid, None),
+        };
+        steps.extend(first.map(|if_taken| RowCheck::Rowid { if_taken }));
+        for (index, bound) in row.table.indexes.iter().enumerate() {
+            if row.changes.is_some_and(|changes| !changes.touches(row.table, bound)) {
+                continue;
+            }
+            if !std::mem::replace(&mut is_converted, true) {
+                steps.push(RowCheck::Convert);
+            }
+            steps.push(RowCheck::Entry { index, if_taken: entry_check(row, bound) });
+        }
+        steps.extend(last.map(|if_taken| RowCheck::Rowid { if_taken }));
+        if !is_converted {
+            steps.push(RowCheck::Convert);
+        }
+        Ok(RowChecks { steps })
+    }
+
+    /// The NOT NULL constraints. Those of generated columns come last, and behind them stands a second look at each
+    /// column that a DEFAULT was put in, which can be NULL too.
+    fn add_null_checks(&mut self, row: &CheckedRow<'_>, steps: &mut Vec<RowCheck>) -> Result<(), PlanError> {
+        let table = row.table;
+        let mut second_look = Vec::new();
+        let mut has_default = false;
+        let mut has_generated = false;
+        for (place, (column, bound)) in table.table.columns.iter().zip(&table.columns).enumerate() {
+            let place = ColumnIndex::new(place);
+            let Some(own) = column.not_null.filter(|_| table.table.rowid_alias() != Some(place)) else { continue };
+            let is_generated = column.is_generated();
+            if !is_generated && !row.is_changed(place) {
+                continue;
+            }
+            let refusal = refusal_of(row.action(Some(own)));
+            // Nothing takes the place of a NULL that is computed.
+            let last_refusal = refusal.unwrap_or(Refusal::Fail(ConflictClause::Abort));
+            let last_check = RowCheck::NotNull { column: place, if_null: NullAction::Refuse(last_refusal) };
+            if is_generated {
+                has_generated = true;
+                second_look.push(last_check);
+                continue;
+            }
+            match (refusal, &bound.value) {
+                (Some(_), _) => steps.push(last_check),
+                (None, None) => {
+                    steps.push(last_check.clone());
+                    second_look.push(last_check);
+                }
+                (None, Some(default)) => {
+                    has_default = true;
+                    let if_null = NullAction::Default(self.expression(default)?);
+                    steps.push(RowCheck::NotNull { column: place, if_null });
+                    second_look.push(last_check);
+                }
+            }
+        }
+        if has_default && row.has_generated_columns() {
+            steps.push(RowCheck::ComputeGenerated);
+        }
+        if has_default || has_generated {
+            steps.extend(second_look);
+        }
+        Ok(())
+    }
+
+    /// The places of the CHECKs that the row could break.
+    fn conditions(&self, row: &CheckedRow<'_>) -> Vec<usize> {
+        if self.settings.ignores_check_constraints {
+            return Vec::new();
+        }
+        let checks = row.table.checks.iter().enumerate();
+        checks
+            .filter(|(_, condition)| row.changes.is_none_or(|changes| changes.is_named_by(condition)))
+            .map(|(place, _)| place)
+            .collect()
+    }
+}
+
+/// What happens where another row has the rowid, or `None` where none can.
+fn rowid_check(row: &CheckedRow<'_>) -> Option<Resolution> {
+    match &row.table.table.key {
+        RowKey::Rowid { alias } if row.has_new_key => {
+            Some(resolution_of(row.action(alias.and_then(|alias| alias.conflict))))
+        }
+        RowKey::Rowid { .. } | RowKey::PrimaryKey(_) => None,
+    }
+}
+
+/// What happens where another row has the key of the new entry of an index, or `None` where that is of no account.
+fn entry_check(row: &CheckedRow<'_>, bound: &BoundIndex) -> Option<Resolution> {
+    let uniqueness = bound.index.uniqueness?;
+    let resolution = resolution_of(row.action(uniqueness.conflict));
+    let is_own_tree = matches!(&row.table.table.key, RowKey::PrimaryKey(key) if *key == bound.index);
+    if is_own_tree {
+        let is_only_index = row.table.indexes.len() == 1;
+        // The new entry takes the place of an equal one, so nobody has to look for that.
+        let is_replaced_unseen = is_only_index && matches!(resolution, Resolution::Replace);
+        if !row.has_new_key || is_replaced_unseen {
+            return None;
+        }
+    }
+    Some(resolution)
+}
+
+fn resolution_of(action: ConflictAction) -> Resolution {
+    refusal_of(action).map_or(Resolution::Replace, Resolution::Refuse)
+}
+
+/// What an action does with a row that a constraint does not take, or `None` for REPLACE, which takes it.
+pub(crate) fn refusal_of(action: ConflictAction) -> Option<Refusal> {
+    match action {
+        ConflictAction::Rollback => Some(Refusal::Fail(ConflictClause::Rollback)),
+        ConflictAction::Abort => Some(Refusal::Fail(ConflictClause::Abort)),
+        ConflictAction::Fail => Some(Refusal::Fail(ConflictClause::Fail)),
+        ConflictAction::Ignore => Some(Refusal::Skip),
+        ConflictAction::Replace => None,
+    }
+}

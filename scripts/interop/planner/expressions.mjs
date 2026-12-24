@@ -29,7 +29,8 @@ const writeReal = (word) =>
   return /[.e]/u.test(digits) ? digits : `${digits}.0`;
 };
 
-const writeWord = (word, encoding) =>
+// A word of values.mjs as SQL that both programs take.
+export const writeWord = (word, encoding) =>
 {
   if (word.startsWith('r:'))
   {

@@ -10,8 +10,10 @@ so can the lines of a plan. Treat them as you treat the statement and the schema
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
-This version plans a query over one table by its rowid or by a scan, and what needs no table. Everything else is an
-`Err` of the kind `Unsupported`, which names what is missing.
+This version plans a query over one table by its rowid or by a scan, and what needs no table. It plans INSERT, UPDATE,
+and DELETE over a stored table, with every index, constraint, and conflict clause. Everything else is an `Err` of the
+kind `Unsupported`, which names what is missing: of a change, triggers, foreign keys that are enforced, ON CONFLICT,
+RETURNING, UPDATE with FROM, and a view or a virtual table as its target.
 
 ## Example
 
@@ -58,6 +60,10 @@ A program changes databases. What changes the connection is a `ConnectionTask`:
   those that only read the schema.
 
 BEGIN, COMMIT, and the statements of a savepoint are programs.
+
+A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
+ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
+`changes()`, `total_changes()`, and `last_insert_rowid()`.
 
 ## How it is built
 

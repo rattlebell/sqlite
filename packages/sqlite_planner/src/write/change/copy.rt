@@ -1,0 +1,119 @@
+#![dialect(Rust)]
+
+//! The copy of a whole table, record by record. `xferOptimization` in `insert.c`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::BoundTable;
+use rattlebell__sqlite_vm::{Direction, IndexCursor, Instruction, Label, SeekBound, TableCursor, TreeCursor};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::change::{CopiedRowids, TableCopy};
+use crate::write::change::sequence::Sequence;
+use crate::write::change::target::OpenedTable;
+use crate::write::routine::RoutineWriter;
+
+impl RoutineWriter<'_> {
+    /// Copies the rows and ends the statement where the target has no row, and goes on otherwise.
+    pub(crate) fn copy_into_empty_table(
+        &mut self,
+        table: &Arc<BoundTable>,
+        copy: &TableCopy,
+        sequence: Option<Sequence>,
+    ) -> Result<(), PlanError> {
+        let (is_empty, has_rows) = (self.code.label(), self.code.label());
+        let cursor = self.cursor_on(table)?;
+        self.code.push(Instruction::Rewind { cursor, direction: Direction::Forwards, if_empty: is_empty });
+        self.code.push(Instruction::Jump { to: has_rows });
+        self.code.place(is_empty);
+        self.copy_table(table, copy, sequence)?;
+        if let Some(sequence) = sequence {
+            self.end_sequence(sequence);
+        }
+        self.code.push(Instruction::Halt);
+        self.code.place(has_rows);
+        Ok(())
+    }
+
+    /// Copies the rows with the entries of their indexes.
+    pub(crate) fn copy_table(
+        &mut self,
+        table: &Arc<BoundTable>,
+        copy: &TableCopy,
+        sequence: Option<Sequence>,
+    ) -> Result<(), PlanError> {
+        let source = self.open_table(&copy.source, |place| copy.indexes.contains(&place))?;
+        let target = self.open_table(table, |_| true)?;
+        let done = self.code.label();
+        match (copy.rowids, source.rows, target.rows) {
+            (Some(rowids), TreeCursor::Table(from), TreeCursor::Table(into)) => {
+                self.copy_rows(&target, from, into, rowids, sequence, done)?;
+            }
+            (None, TreeCursor::Index(_), TreeCursor::Index(_)) => {}
+            _ => return Err(PlanErrorKind::Inconsistent.into()),
+        }
+        for (place, matching) in copy.indexes.iter().enumerate() {
+            let (_, into) = target.index(place)?;
+            let (_, from) = source.index(*matching)?;
+            self.copy_entries(from, into, TreeCursor::from(into) == target.rows);
+        }
+        self.code.place(done);
+        Ok(())
+    }
+
+    /// Copies the rows of a table with a rowid, or jumps where there is none.
+    fn copy_rows(
+        &mut self,
+        target: &OpenedTable,
+        from: TableCursor,
+        into: TableCursor,
+        rowids: CopiedRowids,
+        sequence: Option<Sequence>,
+        if_empty: Label,
+    ) -> Result<(), PlanError> {
+        let (rowid, record) = (self.code.register(), self.code.register());
+        let each_row = self.code.label();
+        let direction = Direction::Forwards;
+        self.code.push(Instruction::Rewind { cursor: from.into(), direction, if_empty });
+        self.code.place(each_row);
+        match rowids {
+            CopiedRowids::Chosen => {
+                self.code.push(Instruction::ChooseRowid { cursor: into, highest: None, into: rowid });
+            }
+            CopiedRowids::Kept => self.code.push(Instruction::Rowid { cursor: from, into: rowid }),
+            CopiedRowids::Unique(clause) => {
+                self.code.push(Instruction::Rowid { cursor: from, into: rowid });
+                let free = self.code.label();
+                let bound = SeekBound::Equal;
+                self.code.push(Instruction::SeekRow { cursor: into, bound, rowid, if_none: free });
+                self.fail_by_rowid(&target.table, clause)?;
+                self.code.place(free);
+            }
+        }
+        if let Some(sequence) = sequence {
+            self.code.push(Instruction::RaiseTo { register: sequence.highest, at_least: rowid });
+        }
+        self.code.push(Instruction::RowData { cursor: from.into(), into: record });
+        self.code.push(Instruction::InsertRow {
+            cursor: into,
+            rowid,
+            record,
+            is_counted: true,
+            is_last_rowid: true,
+        });
+        self.code.push(Instruction::Step { cursor: from.into(), direction, to: each_row });
+        Ok(())
+    }
+
+    fn copy_entries(&mut self, from: IndexCursor, into: IndexCursor, is_counted: bool) {
+        let (each_entry, done) = (self.code.label(), self.code.label());
+        let record = self.code.register();
+        let direction = Direction::Forwards;
+        self.code.push(Instruction::Rewind { cursor: from.into(), direction, if_empty: done });
+        self.code.place(each_entry);
+        self.code.push(Instruction::RowData { cursor: from.into(), into: record });
+        self.code.push(Instruction::InsertKey { cursor: into, record, is_counted });
+        self.code.push(Instruction::Step { cursor: from.into(), direction, to: each_entry });
+        self.code.place(done);
+    }
+}

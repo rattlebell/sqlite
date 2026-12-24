@@ -1,0 +1,129 @@
+#![dialect(Rust)]
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{
+    BoundCore, BoundExpression, BoundExpressionKind, BoundInsert, BoundSelect, BoundTable, InsertedRows, InsertedValue,
+    RowKey, Table,
+};
+use rattlebell__sqlite_syntax::Text;
+
+use crate::choose::change::checks::CheckedRow;
+use crate::choose::change::copy::PossibleCopy;
+use crate::choose::change::effects::refuse_effects;
+use crate::choose::change::returning::refuse_returning;
+use crate::choose::change::target::stored_target;
+use crate::choose::change::upsert::refuse_upserts;
+use crate::choose::Chooser;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::change::{InsertPlan, InsertWork, NewRowid, NewRows, NewValue, RowSource};
+
+/// The table that holds the highest rowid that each table with AUTOINCREMENT ever had.
+const SEQUENCES: &str = "sqlite_sequence";
+
+/// `name` and `seq`.
+const SEQUENCE_COLUMNS: usize = 2;
+
+impl Chooser<'_> {
+    /// `sqlite3Insert` in `insert.c`.
+    pub(crate) fn insert(&mut self, insert: &BoundInsert) -> Result<InsertPlan, PlanError> {
+        let target = stored_target(&insert.target)?;
+        refuse_returning(insert.returning.as_ref())?;
+        refuse_upserts(&insert.upserts)?;
+        refuse_effects(&insert.effects)?;
+        refuse_effects(&insert.replaced)?;
+
+        let sequences = self.sequences_of(target)?;
+        let work = match self.copy(insert, target) {
+            Some(PossibleCopy { copy, needs_empty_target: false }) => InsertWork::Copy(copy),
+            possible => {
+                let copy_if_empty = possible.map(|possible| possible.copy);
+                InsertWork::Rows { copy_if_empty, rows: self.new_rows(insert, target)? }
+            }
+        };
+        Ok(InsertPlan { target: Arc::clone(target), sequences, work })
+    }
+
+    /// Each row by itself.
+    fn new_rows(&mut self, insert: &BoundInsert, target: &BoundTable) -> Result<NewRows, PlanError> {
+        // The values of the only row, or `None` where a query gives them.
+        let (source, row) = match &insert.rows {
+            InsertedRows::Defaults => (RowSource::Single, Some(&[][..])),
+            InsertedRows::Query(query) => match single_row(query) {
+                Some(row) => (RowSource::Single, Some(row)),
+                None => {
+                    let query = self.select(query)?;
+                    let reads_target = query.reads(target);
+                    let source = if reads_target { RowSource::Gathered(query) } else { RowSource::Routine(query) };
+                    (source, None)
+                }
+            },
+        };
+
+        let alias = target.table.rowid_alias();
+        let mut columns = Vec::with_capacity(insert.values.len());
+        let mut given_rowid = insert.rowid.map(|value| value.position());
+        for (place, (value, column)) in insert.values.iter().zip(&target.columns).enumerate() {
+            let is_alias = alias.is_some_and(|alias| alias.position() == place);
+            columns.push(match value {
+                InsertedValue::Given(value) if is_alias => {
+                    given_rowid = Some(value.position());
+                    NewValue::Rowid
+                }
+                InsertedValue::Default if is_alias => NewValue::Rowid,
+                InsertedValue::Given(value) => match row {
+                    Some(row) => NewValue::Computed(self.expression(value_at(row, value.position())?)?),
+                    None => NewValue::Given(value.position()),
+                },
+                InsertedValue::Default => {
+                    NewValue::Default(column.value.as_ref().map(|value| self.expression(value)).transpose()?)
+                }
+                InsertedValue::Generated => NewValue::Generated,
+            });
+        }
+        let rowid = if target.table.has_rowid() { Some(self.new_rowid(given_rowid, row)?) } else { None };
+        let has_new_key = !matches!(rowid, Some(NewRowid::Chosen));
+        let checks =
+            self.row_checks(&CheckedRow { table: target, conflict: insert.conflict, has_new_key, changes: None })?;
+        Ok(NewRows { source, rowid, columns, checks })
+    }
+
+    /// `given` is the place of the rowid in the row, and `row` the only one.
+    fn new_rowid(&mut self, given: Option<usize>, row: Option<&[BoundExpression]>) -> Result<NewRowid, PlanError> {
+        let Some(place) = given else { return Ok(NewRowid::Chosen) };
+        let Some(row) = row else { return Ok(NewRowid::Given(place)) };
+        let value = value_at(row, place)?;
+        if matches!(value.kind, BoundExpressionKind::Literal(Value::Null)) {
+            return Ok(NewRowid::Chosen);
+        }
+        Ok(NewRowid::Computed(self.expression(value)?))
+    }
+
+    /// The table that holds the highest rowid of the target, if that is kept. `autoIncBegin` in `insert.c`.
+    fn sequences_of(&self, target: &BoundTable) -> Result<Option<Arc<Table>>, PlanError> {
+        if !matches!(&target.table.key, RowKey::Rowid { alias: Some(alias) } if alias.is_autoincrement) {
+            return Ok(None);
+        }
+        let name = Text::new(SEQUENCES).ok_or(PlanErrorKind::Inconsistent)?;
+        let schema = self.catalog.schema(target.database).ok_or(PlanErrorKind::Inconsistent)?;
+        let table = schema.find_table(&name);
+        let sound = table.filter(|table| table.has_rowid() && table.columns.len() == SEQUENCE_COLUMNS);
+        Ok(Some(Arc::clone(sound.ok_or(PlanErrorKind::DamagedSequences)?)))
+    }
+}
+
+fn value_at(row: &[BoundExpression], place: usize) -> Result<&BoundExpression, PlanError> {
+    row.get(place).ok_or_else(|| PlanErrorKind::Inconsistent.into())
+}
+
+/// The only row of a VALUES, which is no query for SQLite.
+fn single_row(query: &BoundSelect) -> Option<&[BoundExpression]> {
+    match &query.first {
+        BoundCore::Values { rows, .. } if query.compounds.is_empty() => match &rows[..] {
+            [row] => Some(row),
+            _ => None,
+        },
+        _ => None,
+    }
+}

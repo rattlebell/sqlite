@@ -1,0 +1,123 @@
+#![dialect(Rust)]
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{BoundAssignment, BoundTable, BoundUpdate, ColumnIndex, RowField};
+use rattlebell__sqlite_syntax::ConflictAction;
+
+use crate::choose::change::changed_columns::ChangedColumns;
+use crate::choose::change::checks::CheckedRow;
+use crate::choose::change::effects::refuse_effects;
+use crate::choose::change::joined::refuse_joined;
+use crate::choose::change::returning::refuse_returning;
+use crate::choose::change::rows::ChangedSource;
+use crate::choose::change::target::stored_target;
+use crate::choose::Chooser;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::change::{NewValue, UpdatePlan};
+use crate::plan::statement::PlannedExpression;
+
+/// The values that an UPDATE gives, by what they go to.
+struct AssignedValues {
+    rowid: Option<PlannedExpression>,
+    /// For each column of the table its value, if it has one.
+    columns: Vec<Option<PlannedExpression>>,
+}
+
+impl AssignedValues {
+    /// Puts a value in the place of what the field had before, since the last one counts.
+    fn put(&mut self, field: RowField, value: PlannedExpression) -> Result<(), PlanError> {
+        let place = match field {
+            RowField::Rowid => &mut self.rowid,
+            RowField::Column(column) => {
+                self.columns.get_mut(column.position()).ok_or(PlanErrorKind::Inconsistent)?
+            }
+        };
+        *place = Some(value);
+        Ok(())
+    }
+
+    fn fields(&self) -> impl Iterator<Item = RowField> + '_ {
+        let columns = self.columns.iter().enumerate().filter(|(_, value)| value.is_some());
+        let columns = columns.map(|(place, _)| RowField::Column(ColumnIndex::new(place)));
+        self.rowid.iter().map(|_| RowField::Rowid).chain(columns)
+    }
+}
+
+impl Chooser<'_> {
+    /// `sqlite3Update` in `update.c`.
+    pub(crate) fn update(&mut self, update: &BoundUpdate) -> Result<UpdatePlan, PlanError> {
+        let target = stored_target(&update.target)?;
+        refuse_joined(update)?;
+        refuse_returning(update.returning.as_ref())?;
+        refuse_effects(&update.effects)?;
+        refuse_effects(&update.replaced)?;
+
+        let assigned = self.assigned_values(&update.assignments, target)?;
+        let changes = ChangedColumns::of(target, assigned.fields());
+        let checks = self.row_checks(&CheckedRow {
+            table: target,
+            conflict: update.conflict,
+            has_new_key: changes.has_key(),
+            changes: Some(&changes),
+        })?;
+        let source = ChangedSource {
+            id: update.source,
+            name: &update.name,
+            table: target,
+            index: &update.index,
+            filter: update.filter.as_ref(),
+        };
+        let allows_many = !changes.has_key() && !may_replace(target, update.conflict, &changes);
+        let rows = self.changed_rows(&source, allows_many, |index| {
+            target.indexes.iter().any(|bound| *bound.index == *index && changes.touches(target, bound))
+        })?;
+        Ok(UpdatePlan {
+            target: Arc::clone(target),
+            rows,
+            rowid: assigned.rowid,
+            columns: new_columns(target, assigned.columns),
+            changes_key: changes.has_key(),
+            checks,
+        })
+    }
+
+    fn assigned_values(
+        &mut self,
+        assignments: &[BoundAssignment],
+        target: &BoundTable,
+    ) -> Result<AssignedValues, PlanError> {
+        let mut assigned = AssignedValues { rowid: None, columns: vec![None; target.table.columns.len()] };
+        for BoundAssignment { columns, value } in assignments {
+            let value = self.expression(value)?;
+            // Only a query has a value for more than one column.
+            let [column] = columns[..] else { return Err(PlanErrorKind::Inconsistent.into()) };
+            if let Some(field) = column {
+                assigned.put(field, value)?;
+            }
+        }
+        Ok(assigned)
+    }
+}
+
+/// Whether the clause REPLACE can count for a row, by which the loops then find no row while others change.
+/// `bReplace` in `sqlite3Update`.
+fn may_replace(target: &BoundTable, conflict: Option<ConflictAction>, changes: &ChangedColumns) -> bool {
+    let replaces = Some(ConflictAction::Replace);
+    let mut touched = target.indexes.iter().filter(|bound| changes.touches(target, bound));
+    conflict == replaces
+        || conflict.is_none()
+            && touched.any(|bound| bound.index.uniqueness.is_some_and(|unique| unique.conflict == replaces))
+}
+
+fn new_columns(target: &BoundTable, assigned: Vec<Option<PlannedExpression>>) -> Vec<NewValue> {
+    let alias = target.table.rowid_alias();
+    let columns = target.table.columns.iter().zip(assigned).enumerate();
+    let columns = columns.map(|(place, (column, value))| match value {
+        _ if alias == Some(ColumnIndex::new(place)) => NewValue::Rowid,
+        _ if column.is_generated() => NewValue::Generated,
+        Some(value) => NewValue::Computed(value),
+        None => NewValue::Kept,
+    });
+    columns.collect()
+}
