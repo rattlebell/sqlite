@@ -1,0 +1,181 @@
+#![dialect(Rust)]
+
+//! Changes of JSONB: an element is taken out, replaced, or put in where a path leads, and two objects are merged.
+
+mod merge;
+
+use std::ops::Range;
+
+use crate::element::{append_element, append_header, change_payload_size, stretched_to, Element, ElementType, MAX_DEPTH};
+use crate::escape::Label;
+use crate::path::{follow, take_step, ElementName, Landing, PathFault};
+
+pub(crate) use merge::merge_patch;
+
+/// The most bytes an edit may make of JSONB, the largest allocation of SQLite. It is far below the 4 GiB from which on
+/// a header cannot hold the size of a payload.
+const MOST_BYTES: usize = 2_147_483_391;
+
+/// What to do where a path leads. The bytes are an element as JSONB, whole. The numbers are those of `eEdit` in
+/// `json.c`.
+#[derive(Clone, Copy)]
+pub(crate) enum Edit<'a> {
+    /// Takes the element out, with its label. `JEDIT_DEL`.
+    Remove,
+    /// Puts another one in its place, if there is one. `JEDIT_REPL`.
+    Replace(&'a [u8]),
+    /// Puts one in where none is. `JEDIT_INS`.
+    Insert(&'a [u8]),
+    /// Does the one or the other. `JEDIT_SET`.
+    Set(&'a [u8]),
+    /// Puts one in before the element of an array or behind the last one. `JEDIT_AINS`.
+    InsertIntoArray(&'a [u8]),
+}
+
+/// Changes `jsonb` where `path`, without its `$`, leads to, and leaves it as it is where the path leads to nothing and
+/// the edit cannot put anything in, or where it fails. `jsonLookupStep` in `json.c` with its `eEdit`. Of the outermost
+/// element, to which the empty path leads, nothing is left to take out, so `Remove` makes no sense there.
+pub(crate) fn edit_at(jsonb: &mut Vec<u8>, path: &[u8], edit: Edit<'_>) -> Result<(), PathFault> {
+    let mut containers = Vec::new();
+    match follow(jsonb, 0, path, |container| containers.push(container))? {
+        Landing::Element { start, name, .. } => {
+            let label_start = name.and_then(ElementName::label_start);
+            // The outermost element counts as all there is, whatever its header says after an edit of a damaged blob.
+            let end = if path.is_empty() { jsonb.len() } else { Element::read_or_empty(jsonb, start).end };
+            match edit {
+                Edit::Remove => replace(jsonb, &containers, label_start.unwrap_or(start)..end, &[]),
+                Edit::Replace(value) | Edit::Set(value) => {
+                    replace(jsonb, &containers, start..end, &stretched_to(end - start, value))
+                }
+                Edit::Insert(_) => Ok(()),
+                Edit::InsertIntoArray(_) if path.is_empty() || label_start.is_some() => Err(PathFault::NoArrayElement),
+                Edit::InsertIntoArray(value) => replace(jsonb, &containers, start..start, value),
+            }
+        }
+        Landing::End { container, key, rest } => {
+            let (Edit::Insert(value) | Edit::Set(value) | Edit::InsertIntoArray(value)) = edit else { return Ok(()) };
+            let needs_array = matches!(edit, Edit::InsertIntoArray(_));
+            match build_addition(value, key, rest, containers.len(), needs_array)? {
+                Some(addition) => append_to(jsonb, containers, container, addition),
+                None => Ok(()),
+            }
+        }
+        Landing::Nowhere => Ok(()),
+    }
+}
+
+/// What to put into a container that nests `depth` deep for `path` to lead to `value` behind it: `value` with the label
+/// `key` in an object, and in new containers for each step that `path` still has. `None` where a step leads nowhere in
+/// an empty container, such as `[1]`. `needs_array` says that the last step has to be one into an array.
+/// `jsonCreateEditSubstructure` in `json.c`.
+fn build_addition(
+    value: &[u8],
+    key: Option<Label<'_>>,
+    path: &[u8],
+    depth: usize,
+    needs_array: bool,
+) -> Result<Option<Vec<u8>>, PathFault> {
+    let mut keys = vec![key];
+    let mut rest_of_path = path;
+    loop {
+        if needs_array && keys[keys.len() - 1].is_some() && rest_of_path.last() != Some(&b']') {
+            return Err(PathFault::NoArrayElement);
+        }
+        let Some(first) = rest_of_path.first() else { break };
+        if depth + keys.len() >= MAX_DEPTH {
+            return Err(PathFault::TooDeep);
+        }
+        let mut container = Vec::new();
+        append_header(if *first == b'.' { ElementType::Object } else { ElementType::Array }, 0, &mut container);
+        match take_step(&container, Element::read_or_empty(&container, 0), rest_of_path)? {
+            Landing::End { key, rest, .. } => {
+                keys.push(key);
+                rest_of_path = rest;
+            }
+            Landing::Element { .. } | Landing::Nowhere => return Ok(None),
+        }
+    }
+    // The size of a container depends on what it holds, so the parts before the value come from the inside out.
+    let mut parts = Vec::new();
+    let mut size = value.len();
+    for (level, key) in keys.iter().enumerate().rev() {
+        let mut label = Vec::new();
+        if let Some(key) = key {
+            let label_type = if key.has_escapes { ElementType::Text5 } else { ElementType::TextRaw };
+            append_element(label_type, key.text, &mut label);
+        }
+        size += label.len();
+        parts.push(label);
+        if level > 0 {
+            let mut header = Vec::new();
+            append_header(if key.is_some() { ElementType::Object } else { ElementType::Array }, size, &mut header);
+            size += header.len();
+            parts.push(header);
+        }
+    }
+    parts.reverse();
+    let mut addition = parts.concat();
+    addition.extend_from_slice(value);
+    Ok(Some(addition))
+}
+
+/// Puts `addition` at the end of `container`, which nests in `containers`.
+fn append_to(
+    jsonb: &mut Vec<u8>,
+    mut containers: Vec<Element>,
+    container: Element,
+    mut addition: Vec<u8>,
+) -> Result<(), PathFault> {
+    if container.payload_start > container.start {
+        containers.push(container);
+    } else if let Some(first) = Element::read(&addition, 0) {
+        // A container that reaches past the end of the JSONB. SQLite puts the addition before it, and then takes the
+        // first element of that for the container and lets it grow by the addition.
+        if let Some(element_type) = first.element_type {
+            let size = first.payload_range().len() + addition.len();
+            change_payload_size(element_type, 0..first.payload_start, size, &mut addition);
+        }
+    }
+    replace(jsonb, &containers, container.end..container.end, &addition)
+}
+
+/// Puts `bytes` in the place of `range`, which lies in the innermost of `containers`, and mends the sizes of these,
+/// each of which holds the one behind it. A header is written anew only where the payload gets another size, as
+/// `jsonBlobEdit` and `jsonAfterEditSizeAdjust` in `json.c` do it.
+fn replace(jsonb: &mut Vec<u8>, containers: &[Element], range: Range<usize>, bytes: &[u8]) -> Result<(), PathFault> {
+    if jsonb.len() + bytes.len() > MOST_BYTES {
+        return Err(PathFault::OutOfMemory);
+    }
+    // In a damaged blob an element can reach past its container, and what is taken out be more than that holds. The
+    // size then wraps around, as the `u32` of SQLite does.
+    let mut growth = (bytes.len() as u32).wrapping_sub(range.len() as u32);
+    // The headers that get another length, from the inside out. All others are written in their place.
+    let mut moving: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
+    for container in containers.iter().rev() {
+        let Some(element_type) = container.element_type.filter(|_| growth != 0) else { break };
+        let place = container.start..container.payload_start;
+        let size = (container.payload_range().len() as u32).wrapping_add(growth);
+        let mut header = Vec::new();
+        append_header(element_type, size as usize, &mut header);
+        growth = growth.wrapping_add(header.len() as u32).wrapping_sub(place.len() as u32);
+        if header.len() == place.len() {
+            jsonb[place].copy_from_slice(&header);
+        } else {
+            moving.push((place, header));
+        }
+    }
+    // One splice from the outermost header that moves something to the end of `range`, so that what stands behind it
+    // moves once, however many headers there are.
+    let start = moving.last().map_or(range.start, |(place, _)| place.start);
+    let mut region = Vec::new();
+    let mut place = start;
+    for (header_place, header) in moving.iter().rev() {
+        region.extend_from_slice(&jsonb[place..header_place.start]);
+        region.extend_from_slice(header);
+        place = header_place.end;
+    }
+    region.extend_from_slice(&jsonb[place..range.start]);
+    region.extend_from_slice(bytes);
+    jsonb.splice(start..range.end, region);
+    Ok(())
+}

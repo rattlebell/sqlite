@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
-  buildAggregateCall, buildCall, buildWindowCall, createLimitCases, findAnswerDifferences, findLimitedDifferences,
-  isSameLength, pickWindowQuestion,
+  buildAggregateCall, buildAggregateSubtypeCall, buildCall, buildOuterCall, buildSubtypeCall, buildWindowCall,
+  createLimitCases, findAnswerDifferences, findLimitedDifferences, isSameLength, pickWindowQuestion,
 } from './functions.mjs';
 import { createRandom } from './random.mjs';
 import { toWordSql } from './values.mjs';
@@ -74,10 +74,67 @@ describe('buildCall', () =>
 
     assert.equal(sql, 'WITH r(v) AS MATERIALIZED (SELECT hex(1)) SELECT octet_length(v) FROM r;');
   });
+
+  it('puts quotes around the name of an operator for sqlite3 alone', () =>
+  {
+    const { expression, command } = buildCall({ name: '->>', words: ['j:5b5d', 'i:0'] });
+
+    assert.equal(expression, "\"->>\"(json(CAST(x'5b5d' AS TEXT)), 0)");
+    assert.equal(command, 'call binary ->>/2 j:5b5d,i:0');
+  });
+});
+
+describe('buildSubtypeCall', () =>
+{
+  it('asks both programs for the subtype of the same call', () =>
+  {
+    assert.deepEqual(buildSubtypeCall({ name: 'json', words: ['t:31'] }), {
+      expression: "subtype(json(CAST(x'31' AS TEXT)))",
+      sql: "SELECT 'i:' || subtype(json(CAST(x'31' AS TEXT)));",
+      command: 'subtype binary json/1 t:31',
+    });
+  });
+});
+
+describe('buildOuterCall', () =>
+{
+  it('asks both programs for the function on the answer of the call', () =>
+  {
+    assert.deepEqual(buildOuterCall('jsonb', { name: 'json_quote', words: ['i:1'] }), {
+      expression: 'jsonb(json_quote(1))',
+      sql: `WITH r(v) AS MATERIALIZED (SELECT jsonb(json_quote(1))) SELECT ${toWordSql('v')} FROM r;`,
+      command: 'call_on binary jsonb json_quote/1 i:1',
+    });
+  });
+});
+
+describe('buildAggregateSubtypeCall', () =>
+{
+  it('asks both programs for the subtype of what the rows give', () =>
+  {
+    const { sql, command } = buildAggregateSubtypeCall({ name: 'max', argumentCount: 1, rows: [['i:1']] });
+
+    assert.equal(
+      sql,
+      "WITH input(id, sort_key, a1) AS MATERIALIZED (VALUES (1, 0, 1)) SELECT 'i:' || subtype(max(a1)) FROM input;",
+    );
+    assert.equal(command, 'aggregate_subtype binary max/1 i:1');
+  });
 });
 
 describe('buildAggregateCall', () =>
 {
+  it('gives a text of JSON its subtype in the call, in the rows that have one', () =>
+  {
+    const call = { name: 'json_group_object', argumentCount: 2, rows: [['t:61', 'j:5b5d'], ['t:62', 'i:1']] };
+    const { expression, sql, command } = buildAggregateCall(call);
+    const rows = "(1, 0, CAST(x'61' AS TEXT), CAST(x'5b5d' AS TEXT), 1), (2, 1, CAST(x'62' AS TEXT), 1, 0)";
+
+    assert.ok(sql.startsWith(`WITH input(id, sort_key, a1, a2, is_json2) AS MATERIALIZED (VALUES ${rows}),`));
+    assert.ok(expression.startsWith('json_group_object(a1, iif(is_json2, json(a2), a2)) over the rows'));
+    assert.equal(command, 'aggregate binary json_group_object/2 t:61,j:5b5d t:62,i:1');
+  });
+
   it('gathers the rows in their order', () =>
   {
     const call = { name: 'group_concat', argumentCount: 2, rows: [['i:1', 'b:2c'], ['null', 'i:0']] };
@@ -256,6 +313,18 @@ describe('findLimitedDifferences', () =>
       'SELECT octet_length(hex(a1,a2))FROM t WHERE id=1;',
       'SELECT octet_length(hex(a1,a2))FROM t WHERE id=2;',
     ]);
+  });
+
+  it('gives an aggregate all of its rows', async () =>
+  {
+    const bench = createBench('1');
+    const aggregate = { name: 'group_concat', argumentCount: 1, rows: [['i:1'], ['null']] };
+    const differences = await findLimitedDifferences(bench, { encoding: 'UTF-8', lengthLimit: 70 }, [aggregate]);
+
+    assert.deepEqual(differences, []);
+    assert.equal(bench.functions.asked.at(-1), 'aggregate binary group_concat/1 i:1 null');
+    assert.ok(bench.sqlite.asked.includes('INSERT INTO t VALUES (1, 1), (1, NULL);'));
+    assert.equal(bench.sqlite.asked.at(-1), 'SELECT octet_length(group_concat(a1))FROM t WHERE id=1;');
   });
 });
 
