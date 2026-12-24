@@ -97,41 +97,7 @@ const writeTerm = (random, scope) =>
   return servesLaterLoops(term) ? `+(${term})` : `(${term})`;
 };
 
-// IN with one value is an equality.
-const equalityPattern = /(?<![<>!=])==?(?!=)| IN \(/u;
-
-// Every name of the rowid is one column.
-const findNames = (condition, { columns, keys }) =>
-{
-  const names = condition.match(/"[^"]*"|\w+/gu) ?? [];
-  const known = names.filter((name) => columns.includes(name) || keys.includes(name));
-
-  return known.map((name) => (keys.includes(name) ? keys[0] : name));
-};
-
-// Left out until the planner puts the constants of equalities into the other terms, by which SQLite can use another
-// index, and a call can fail that no row reaches, as in rowid = 1 AND json_extract(+oid, 'bad'). propagateConstants in
-// select.c.
-const canMoveConstants = (condition, scope) =>
-{
-  const names = findNames(condition, scope);
-
-  return / AND /u.test(condition) && equalityPattern.test(condition) && new Set(names).size < names.length;
-};
-
 export const writeCondition = (random, { scope }) =>
 {
-  const { statement } = scope;
-  const { hasFault } = statement;
-  const terms = Array.from({ length: 1 + random.pickBelow(3) }, () => writeTerm(random, scope));
-  const condition = terms.join(' AND ');
-
-  if (canMoveConstants(condition, scope))
-  {
-    statement.hasFault = hasFault;
-
-    return writeCondition(random, { scope: scope });
-  }
-
-  return condition;
+  return Array.from({ length: 1 + random.pickBelow(3) }, () => writeTerm(random, scope)).join(' AND ');
 };

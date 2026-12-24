@@ -188,9 +188,8 @@ const writeIndexValue = (random, { columns, isStrict }) =>
   return random.pickBelow(3) === 0 ? `(${random.pickFrom(generatedExpressions)(name)})` : name;
 };
 
-const buildIndex = (random, table, place) =>
+const buildIndex = (random, table, name) =>
 {
-  const name = `i${place}`;
   const values = Array.from({ length: 1 + random.pickBelow(3) }, () => writeIndexValue(random, table));
   const terms = values.map((value) => `${value}${collate(random)}${random.pickFrom(['', ' DESC'])}`);
   const filtered = random.pickFrom(table.columns);
@@ -201,9 +200,9 @@ const buildIndex = (random, table, place) =>
   return { name: name, values: values, filter: filter, sql: filter === null ? written : `${written} WHERE ${filter}` };
 };
 
-const buildIndexes = (random, table, count) =>
+const buildIndexes = (random, table, count, prefix = 'i') =>
 {
-  return Array.from({ length: count }, (_, i) => buildIndex(random, table, i));
+  return Array.from({ length: count }, (_, i) => buildIndex(random, table, `${prefix}${i}`));
 };
 
 // The same with constraints, and with further indexes.
@@ -211,32 +210,29 @@ export const buildConstrainedTable = (random, encoding) =>
 {
   return buildTable(random, encoding, {
     ...plainParts,
-    constrain: (columns) => columns.map((column) =>
-      ({ ...column, end: `${column.end}${writeColumnConstraint(random, column)}` })),
+    constrain: (columns) => constrainColumns(random, columns),
     buildIndexes: (table) => buildIndexes(random, table, random.pickBelow(3)),
   });
 };
 
 // The counts as ANALYZE writes them for an index, though of rows that nobody has: how many there are, and how many of
-// them are alike in the first columns of the key. Left out until the planner skips the first column of an index:
-// statistics without the word against that.
+// them are alike in the first columns of the key.
 const writeStatistics = (random, { name, values }) =>
 {
   const counts = values.reduce(
     (known) => [...known, 1 + random.pickBelow(known.at(-1))],
     [random.pickFrom([1, 3, 20, 100, 2000, 1000000])],
   );
-  const words = ['noskipscan', ...random.pickFrom([[], [], [], ['unordered'], [`sz=${1 + random.pickBelow(400)}`]])];
+  const words = random.pickFrom([[], [], [], ['unordered'], [`sz=${1 + random.pickBelow(400)}`]]);
 
   return `UPDATE sqlite_stat1 SET stat = '${[...counts, ...words].join(' ')}' WHERE idx = '${name}'`;
 };
 
 const buildStatistics = (random, indexes) =>
 {
-  const counted = ['ANALYZE', "UPDATE sqlite_stat1 SET stat = stat || ' noskipscan' WHERE idx IS NOT NULL"];
   const invented = indexes.filter(() => random.pickBelow(3) > 0).map((index) => writeStatistics(random, index));
 
-  return random.pickFrom([[], counted, [...counted, ...invented]]);
+  return random.pickFrom([[], ['ANALYZE'], ['ANALYZE', ...invented]]);
 };
 
 // The same with one to three indexes, more rows, and in two of three tables with statistics.
@@ -250,7 +246,45 @@ export const buildIndexedTable = (random, encoding) =>
   });
 };
 
+const constrainColumns = (random, columns) =>
+{
+  return columns.map((column) => ({ ...column, end: `${column.end}${writeColumnConstraint(random, column)}` }));
+};
+
+// How many rows a table has at most, less one, by the number of sources that a join has at most, so that the rows of a
+// join without a condition stay few.
+const mostRowsOfJoined = { 2: 24, 3: 12, 4: 7, 5: 5, 6: 4 };
+
+const buildJoinedTable = (random, encoding, { name, sourceCount }) =>
+{
+  const isConstrained = random.pickBelow(2) === 0;
+
+  return buildTable(random, encoding, {
+    ...plainParts,
+    names: [name],
+    mostRows: mostRowsOfJoined[sourceCount],
+    constrain: (columns) => (isConstrained ? constrainColumns(random, columns) : columns),
+    buildIndexes: (table) => buildIndexes(random, table, random.pickBelow(4), `${name}i`),
+  });
+};
+
+// Tables that are joined: { tables, sourceCount, setup }, with how many sources a join over them has at most.
+export const buildJoinedTables = (random, encoding) =>
+{
+  const sourceCount = random.pickFrom([2, 2, 2, 3, 3, 3, 4, 4, 5, 6]);
+  const tables = Array.from({ length: Math.min(sourceCount, 2 + random.pickBelow(3)) }, (_, i) =>
+    buildJoinedTable(random, encoding, { name: `t${i + 1}`, sourceCount: sourceCount }));
+  const statistics = buildStatistics(random, tables.flatMap((table) => table.indexes));
+
+  return {
+    tables: tables,
+    sourceCount: sourceCount,
+    setup: [...tables.flatMap((table) => table.setup), ...statistics],
+  };
+};
+
 const plainParts = {
+  names: ['t', '"t 1"'],
   mostRows: 12,
   constrain: (columns) => columns,
   buildIndexes: () => [],
@@ -269,7 +303,7 @@ export const buildTable = (random, encoding, parts = plainParts) =>
     : [];
   const columns = constrain([...key.columns, ...generated]);
   const { mostRows } = parts;
-  const table = { name: random.pickFrom(['t', '"t 1"']), isStrict: isStrict, columns: columns, mostRows: mostRows };
+  const table = { name: random.pickFrom(parts.names), isStrict: isStrict, columns: columns, mostRows: mostRows };
   const options = [...key.options, ...(isStrict ? ['STRICT'] : [])];
   const creation = buildCreation(table, key.constraints, options);
   const indexes = parts.buildIndexes(table);

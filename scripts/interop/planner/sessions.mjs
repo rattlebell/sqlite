@@ -36,10 +36,18 @@ export const openPlannerSession = async (bench) =>
   return { bench: bench, sqlite: sqlite, planner: bench.startTestProgram('planner') };
 };
 
+// Lines of the shell by which sqlite3 goes without what the package does not do yet, since each of them can take
+// another loop, show another line, or compute a call that fails: an automatic index, a skip scan, the constants of
+// equalities in the other terms, a Bloom filter, and EXISTS as a join. An automatic index is never one of a single
+// table, but the way over it changes which other ways stay in the list. whereLoopAddBtree in where.c.
+const settings = [
+  'PRAGMA automatic_index = OFF;',
+  '.testctrl optimizations -SkipScan -PropagateConst -BloomFilter -ExistsToJoin',
+];
+
 // Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each. Beside
-// the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends, and
-// settings are lines of the shell for the connection of sqlite3 that is compared.
-export const startDatabase = async (session, { isOldFormat = false, setup = [], settings = [], ...layout } = {}) =>
+// the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends.
+export const startDatabase = async (session, { isOldFormat = false, setup = [], ...layout } = {}) =>
 {
   const { bench, sqlite, planner } = session;
   await expectAnswer(sqlite, `.open --new ${SQLITE_DATABASE}`, '');
@@ -54,12 +62,8 @@ export const startDatabase = async (session, { isOldFormat = false, setup = [], 
   const written = ['BEGIN;', 'CREATE TABLE made(a);', 'DROP TABLE made;', ...setup.map((sql) => `${sql};`), 'COMMIT;'];
   const commands = ['PRAGMA synchronous = OFF;', ...written, `.open ${SQLITE_DATABASE}`];
   await expectAnswer(sqlite, commands.join('\n'), '');
-
-  if (settings.length > 0)
-  {
-    // The shell shows some settings again.
-    await expectAnswer(sqlite, [`.output ${OUTPUT_FILE}`, ...settings, '.output'].join('\n'), '');
-  }
+  // The shell shows some settings again.
+  await expectAnswer(sqlite, [`.output ${OUTPUT_FILE}`, ...settings, '.output'].join('\n'), '');
 
   await bench.copyDatabase(PACKAGE_DATABASE);
   await expectAnswer(planner, `open ${PACKAGE_DATABASE}`, 'ok');

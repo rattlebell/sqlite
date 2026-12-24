@@ -11,7 +11,6 @@ import { compareStatement, findDamage, openPlannerSession, startDatabase } from 
 // - databaseCount and statementCount: how many databases, and how many statements over each.
 // - fewestTaken: the smallest share of the statements that sqlite3 takes, so that the comparison is one of rows and not
 //   of refusals.
-// - settings: those of startDatabase, for a kind that needs any.
 // - buildDatabase(random, encoding): a database, whose field setup holds the statements that fill it, and autoVacuum
 //   its mode, if it has one.
 // - openSession(bench): the session, for a kind that needs more than openPlannerSession opens.
@@ -45,7 +44,7 @@ const compareUpToLast = async (compareNext, statementCount) =>
 const compareSessions = async (bench, kind, { seed, random, encoding }) =>
 {
   const { unit, databaseCount, statementCount, fewestTaken, buildDatabase, openDatabase } = kind;
-  const { settings, openSession = openPlannerSession } = kind;
+  const { openSession = openPlannerSession } = kind;
   const session = await openSession(bench);
   const differences = [];
   let takenCount = 0;
@@ -55,7 +54,7 @@ const compareSessions = async (bench, kind, { seed, random, encoding }) =>
     bench.restartSteps(`seed ${seed}`, `${unit} ${i}`);
     const database = buildDatabase(random, encoding);
     const { autoVacuum, setup } = database;
-    await startDatabase(session, { encoding: encoding, autoVacuum: autoVacuum, setup: setup, settings: settings });
+    await startDatabase(session, { encoding: encoding, autoVacuum: autoVacuum, setup: setup });
     const compareNext = await openDatabase(session, { random: random, database: database, encoding: encoding });
     const compared = await compareUpToLast(compareNext, statementCount);
     // What is open is taken back, so that the file of the package is whole. Without a transaction both sides refuse it.
