@@ -16,13 +16,13 @@ use crate::alter::row_check::{is_any_false, is_null, is_of_other_type, no_row, n
 use crate::alter::schema_text::stored_table;
 use crate::alter::scan::fragment_end;
 use crate::alter::{column_text, refuse_rowid_name, Subject};
-use crate::bind::Permission;
+use crate::bind::{Definition, ParseTime, Permission};
 use crate::binder::Binder;
-use crate::change::{new_definition, statement_text, Halt};
+use crate::change::{new_definition, Halt};
 use crate::define::{define_added_column, AddedColumn, ComputedColumns};
 use crate::definition::table::{Column, ColumnIndex, ColumnValue, Relation, Table};
 use crate::error::alter::{AlterFault, RowidEdit};
-use crate::error::{AlterStage, SchemaError};
+use crate::error::{AlterStage, SchemaError, SchemaErrorKind};
 use crate::plan::{RowCheck, SchemaPlan};
 
 /// The first format in which a row may hold fewer values than its table has columns.
@@ -33,7 +33,7 @@ const TYPE_MISMATCH: &str = "type mismatch on DEFAULT";
 pub(super) fn add_column<'a>(
     binder: &mut Binder<'a>,
     subject: &Subject<'a>,
-    definition: &ColumnDefinition,
+    definition: &'a ColumnDefinition,
 ) -> Result<SchemaPlan, Halt> {
     let database = subject.identity.database;
     let table = match subject.relation {
@@ -42,8 +42,8 @@ pub(super) fn add_column<'a>(
         Some(Relation::Virtual(_)) | None => return Err(AlterFault::UnalterableVirtualTable.into()),
     };
     subject.check_alterable(binder)?;
-    let statement = statement_text(binder);
-    let added = define_added_column(table, definition, &new_definition(binder, database, &statement))?;
+    binder.check_parsed_definition(Definition::Column(definition))?;
+    let added = define_added_column(table, definition, &new_definition(binder, database))?;
     binder.authorize_alteration(&subject.identity, None)?.required()?;
     if added.is_primary_key {
         return Err(AlterFault::PrimaryKeyColumn.into());
@@ -52,7 +52,7 @@ pub(super) fn add_column<'a>(
         return Err(AlterFault::UniqueColumn.into());
     }
     refuse_rowid_name(table, &added.column.name, RowidEdit::Add)?;
-    let messages = refusals_of_rows(binder, &added);
+    let messages = refusals_of_rows(binder, &added)?;
     let mut permission = Permission::Granted;
     let mut checks = Vec::with_capacity(messages.len());
     if !messages.is_empty() {
@@ -76,7 +76,7 @@ pub(super) fn add_column<'a>(
 
     if judges_every_row(&added) {
         permission = permission.and(authorize_quick_check(binder, &subject.identity)?);
-    } else if default_type(&added.column).is_some() {
+    } else if default_type(&added.column, binder.text.bytes)?.is_some() {
         permission = permission.and(authorize_type_check(binder, database)?);
     }
     if let Some(Relation::Table(new_table)) =
@@ -97,11 +97,12 @@ pub(super) fn add_column<'a>(
 }
 
 /// What a column cannot be where the table has a row already, whatever the row holds.
-fn refusals_of_rows(binder: &Binder<'_>, added: &AddedColumn) -> Vec<&'static str> {
+fn refusals_of_rows(binder: &Binder<'_>, added: &AddedColumn) -> Result<Vec<&'static str>, SchemaErrorKind> {
     let default = match &added.column.value {
-        ColumnValue::Generated { .. } if added.column.is_stored() => return vec!["cannot add a STORED column"],
-        ColumnValue::Generated { .. } => return Vec::new(),
-        ColumnValue::Given { default } => default.as_ref().map(|default| known_value(&default.expression)),
+        ColumnValue::Generated { .. } if added.column.is_stored() => return Ok(vec!["cannot add a STORED column"]),
+        ColumnValue::Generated { .. } => return Ok(Vec::new()),
+        ColumnValue::Given { default: None } => None,
+        ColumnValue::Given { default: Some(default) } => Some(known_value(&default.expression, binder.text.bytes)?),
     };
     let mut messages = Vec::new();
     if default == Some(KnownValue::None) {
@@ -114,7 +115,7 @@ fn refusals_of_rows(binder: &Binder<'_>, added: &AddedColumn) -> Vec<&'static st
     if added.column.not_null.is_some() && !has_default {
         messages.push("Cannot add a NOT NULL column with default value NULL");
     }
-    messages
+    Ok(messages)
 }
 
 /// What SQLite knows of a DEFAULT without computing it.
@@ -128,20 +129,22 @@ enum KnownValue {
     Other,
 }
 
-/// `sqlite3ValueFromExpr` in `vdbemem.c`.
-fn known_value(expression: &Expression) -> KnownValue {
+/// `sqlite3ValueFromExpr` in `vdbemem.c`. `text` is the statement that the expression is written in.
+fn known_value(expression: &Expression, text: &[u8]) -> Result<KnownValue, SchemaErrorKind> {
     let mut expression = expression;
     loop {
         expression = match &expression.kind {
             ExpressionKind::Unary { operator: UnaryOperator::Plus | UnaryOperator::Minus, operand } => operand,
             ExpressionKind::Cast { operand, .. } => operand,
-            ExpressionKind::Literal(Literal::Null) => return KnownValue::Null,
+            ExpressionKind::Literal(Literal::Null) => return Ok(KnownValue::Null),
             ExpressionKind::Literal(Literal::Number(_) | Literal::String(_) | Literal::Blob(_)) => {
-                return KnownValue::Other
+                return Ok(KnownValue::Other)
             }
             // The only names that a DEFAULT takes are `true` and `false`.
-            ExpressionKind::Column(_) => return KnownValue::Other,
-            _ => return KnownValue::None,
+            ExpressionKind::Column(_) => return Ok(KnownValue::Other),
+            // The parser of SQLite has made a number of it, such as of `0 AND …`.
+            _ if ParseTime::new(text, false).is_settled(expression)? => return Ok(KnownValue::Other),
+            _ => return Ok(KnownValue::None),
         };
     }
 }
@@ -153,12 +156,13 @@ fn judges_every_row(added: &AddedColumn) -> bool {
     added.has_check || column.is_generated() && (column.not_null.is_some() || declared_type(column).is_some())
 }
 
-/// The type that the DEFAULT of a column has to have, where it can have another one.
-fn default_type(column: &Column) -> Option<StrictType> {
+/// The type that the DEFAULT of a column in the statement `text` has to have, where it can have another one.
+fn default_type(column: &Column, text: &[u8]) -> Result<Option<StrictType>, SchemaErrorKind> {
     let ColumnValue::Given { default: Some(default) } = &column.value else {
-        return None;
+        return Ok(None);
     };
-    declared_type(column).filter(|_| known_value(&default.expression) != KnownValue::Null)
+    let is_null = known_value(&default.expression, text)? == KnownValue::Null;
+    Ok(declared_type(column).filter(|_| !is_null))
 }
 
 /// The type of a column in a STRICT table, unless it takes every value.
@@ -175,7 +179,11 @@ fn checks_of_values(
     added: &AddedColumn,
 ) -> Result<Vec<RowCheck>, SchemaError> {
     let is_judged = judges_every_row(added);
-    let declared = if is_judged { declared_type(&added.column) } else { default_type(&added.column) };
+    let declared = if is_judged {
+        declared_type(&added.column)
+    } else {
+        default_type(&added.column, binder.text.bytes)?
+    };
     if !is_judged && declared.is_none() {
         return Ok(Vec::new());
     }

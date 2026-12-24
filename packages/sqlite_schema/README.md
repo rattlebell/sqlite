@@ -105,11 +105,14 @@ What the caller hands in, an `Environment`:
 - `Functions` finds the function of a call. The `FunctionRegistry` of `sqlite_functions` is one.
 - `Collations` finds a collation, the three of SQLite among them. `BuiltInCollations` finds these three alone.
 - `Modules` gives the virtual tables, each as a `ModuleTable`: the `TableDeclaration` of `sqlite_vm` and whether the
-  table takes writes, both as its connected `VirtualTable` has them. `ModuleRequest` names a table by the texts of the
-  schema, which need not be UTF-8, and the connection finds the table by them. `NoModules` is for a connection without
-  any. A bound statement holds the `DeclaredTable` made of it, with the declaration in it: `has_constraint_support` is no
-  matter of this package, and the planner reads it there. A declaration with more columns than `SchemaSettings::limits`
-  allows, or with a NUL in a text, is `vtable constructor failed`.
+  table takes writes, both as its connected `VirtualTable` has them, and `row_key`, the column of a table with a rowid
+  that the module declares INTEGER PRIMARY KEY, as `sqlite_dbpage` does with `pgno`. `table_info` and `table_xinfo` show
+  that one as the key, and it is no name of the rowid. `ModuleRequest` names a table by the texts of the schema, which
+  need not be UTF-8, and the connection finds the table by them. `NoModules` is for a connection without any. A bound
+  statement holds the `DeclaredTable` made of it, with the declaration in it: `has_constraint_support` is no matter of
+  this package, and the planner reads it there. A declaration with more columns than `SchemaSettings::limits` allows or
+  with a NUL in a text is `vtable constructor failed`, and so is a `row_key` that is no column or stands beside the key
+  of a table WITHOUT ROWID, and a table WITHOUT ROWID that takes writes with a key of several columns.
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
 - `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
 
@@ -270,7 +273,6 @@ limit. Beside them:
 - **A subquery in the target of ON CONFLICT** has the authorizer asked for a SELECT. SQLite only compares the target.
 - **Damaged roots.** A table or an index with the root 0, or an index with the root 1, is `invalid rootpage`. SQLite
   takes it, and fails later or reads the wrong tree. Under `writable_schema` the object is there without a root.
-- **Names in broken UTF-16** hold U+FFFD for a surrogate without its other half.
 - **A result column whose name is there three times already** gets the next number that is free. SQLite takes a random
   one.
 - **A temporary trigger on a bare name of a table in another database** follows that name whenever a schema is read.
@@ -280,8 +282,6 @@ limit. Beside them:
 - **`PRAGMA table_list`** has its rows in the order of the catalog, where SQLite has that of its hash table.
 - **AUTOINCREMENT over a view named `sqlite_sequence`, and DROP TABLE beside a view named `sqlite_stat1`**, which only
   `writable_schema` can make, take the view for no table of statistics; SQLite tries to write it and fails.
-- **The key of a virtual table with a rowid.** A declaration cannot say that such a table has a PRIMARY KEY, as
-  `sqlite_dbpage` has with `pgno INTEGER PRIMARY KEY`, so `table_info` shows none.
 - **The index of a virtual table WITHOUT ROWID** has the name of the table in its own, as in `sqlite_butoindex_t_1`.
   SQLite puts the name there that the module gives the table in its declaration.
 - **A limit on columns that is lowered later** counts for every virtual table. SQLite goes on with one that it connected
