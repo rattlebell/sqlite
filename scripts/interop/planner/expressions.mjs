@@ -1,4 +1,5 @@
-import { buildEdgeValues, collations, decodeText, pickOperand, toSqlLiteral } from '../values.mjs';
+import { repeatByWeight } from '../random.mjs';
+import { buildEdgeValues, collations, decodeReal, decodeText, pickOperand, toSqlLiteral } from '../values.mjs';
 
 // Expressions made from a seed over a scope: { columns, keys, encoding, statement }, the names of the columns, those
 // that reach the key of the table, the encoding of the database, and { hasFault } of the statement so far. A key stands
@@ -16,7 +17,7 @@ const patterns = ["'%'", "'a%'", "'_'", "'%1%'", "'A'", "'[a-c]*'", "'*'", "''",
 // A real as SQL that both programs take, with the digits that JavaScript needs to tell it from its neighbours.
 const writeReal = (word) =>
 {
-  const number = Buffer.from(word.slice('r:'.length), 'hex').readDoubleBE();
+  const number = decodeReal(word);
 
   if (!Number.isFinite(number))
   {
@@ -96,7 +97,7 @@ const writeCall = (random, scope, write) =>
   return `${random.pickFrom(functionNames[count])}(${Array.from({ length: count }, write).join(', ')})`;
 };
 
-const writeRow = (count, write) =>
+export const writeRow = (count, write) =>
 {
   return `(${Array.from({ length: count }, write).join(', ')})`;
 };
@@ -180,7 +181,7 @@ const kinds = [
   [1, writeRowComparison],
 ];
 
-const weightedKinds = kinds.flatMap(([weight, write]) => Array.from({ length: weight }, () => write));
+const weightedKinds = repeatByWeight(kinds);
 const leafKinds = [writeLiteral, writeColumn, writeColumn];
 
 // One expression in FAULT_SHARE has a fault, wherever in a statement it stands.

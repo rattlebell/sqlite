@@ -18,6 +18,12 @@ export const createRandom = (seed) =>
   };
 };
 
+// Each value of the entries [weight, value] as often as its weight says, to pick from.
+export const repeatByWeight = (entries) =>
+{
+  return entries.flatMap(([weight, value]) => Array.from({ length: weight }, () => value));
+};
+
 // What build makes one after the other of the numbers of one seed.
 export const buildSeries = (seed, count, build) =>
 {

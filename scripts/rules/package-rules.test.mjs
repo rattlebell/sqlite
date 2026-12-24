@@ -65,6 +65,7 @@ const coreFolderModulePath = 'packages/sqlite_pager/src/core/mod.rt';
 const schemaPath = 'packages/sqlite_schema/src/stored.rt';
 const schemaReadingPath = 'packages/sqlite_schema/src/reading.rt';
 const plannerRootPath = 'packages/sqlite_planner/src/lib.rt';
+const plannerAccessPath = 'packages/sqlite_planner/src/access/terms.rt';
 const plannerPlanModulePath = 'packages/sqlite_planner/src/plan.rt';
 const plannerPlanPath = 'packages/sqlite_planner/src/plan/loops.rt';
 const plannerWritePath = 'packages/sqlite_planner/src/write/loops.rt';
@@ -134,8 +135,15 @@ describe('findRuleBreaches of a source file', () =>
     { name: 'the writer in plan.rt', path: plannerPlanModulePath, text: 'use crate::write::A;', rule: 'rule 7', line: 1 },
     { name: 'a list of the planner', path: plannerPlanPath, text: 'use crate::{error::A};', rule: 'rule 7', line: 1 },
     { name: 'super in the planner', path: plannerPlanPath, text: 'use super::write::A;', rule: 'rule 7', line: 1 },
-    { name: 'an instruction in a plan', path: plannerPlanPath, text: 'struct A(\nInstruction);', rule: 'rule 7', line: 2 },
-    { name: 'a cursor in a plan', path: plannerPlanPath, text: 'struct A(TreeCursor);', rule: 'rule 7', line: 1 },
+    ...[
+      { name: 'a condition of the machine', text: '\nuse rattlebell__sqlite_vm::Condition;', line: 2 },
+      { name: 'one over several lines', text: 'use rattlebell__sqlite_vm::{\n  Affinity,\n  Condition,\n};', line: 1 },
+      { name: 'one in a nested list', text: 'use {\n  std::A, rattlebell__sqlite_vm::{cast, Root}};', line: 2 },
+      { name: 'one in a list of its own', text: 'use rattlebell__sqlite_vm::{Affinity, {Condition}};', line: 1 },
+      { name: 'one by its full path', text: 'struct A(\nrattlebell__sqlite_vm::Program);', line: 2 },
+      { name: 'a longer name than one allowed', text: 'use rattlebell__sqlite_vm::Comparisons;', line: 1 },
+      { name: 'every name of the machine', text: 'use rattlebell__sqlite_vm::*;', line: 1 },
+    ].map((testCase) => ({ ...testCase, path: plannerPlanPath, rule: 'rule 7' })),
     { name: 'an unknown module', path: plannerUnknownPath, text: 'use crate::error::A;', rule: 'rule 7', line: 1 },
   ];
 
@@ -173,14 +181,19 @@ describe('findRuleBreaches of a source file', () =>
     { name: 'the trees where the schema is read', path: schemaReadingPath, text: 'use rattlebell__sqlite_btree::A;' },
     { name: 'the root of the planner', path: plannerRootPath, text: 'mod write;\npub use write::A;' },
     {
-      name: 'a plan that names its own module and one of its row',
+      name: 'a module of the planner that names itself and one of its row',
+      path: plannerAccessPath,
+      text: 'use crate::expression::A;\nuse crate::access::terms::B;\npub(crate) struct C;',
+    },
+    {
+      name: 'the values of the machine in a plan',
       path: plannerPlanPath,
-      text: 'use crate::expression::A;\nuse crate::plan::select::B;\npub(crate) struct C;',
+      text: 'use rattlebell__sqlite_vm::{\n  cast,\n  Affinity,\n};\nfn a(b: rattlebell__sqlite_vm::Comparison) {}',
     },
     {
       name: 'an instruction in the writer of the planner',
       path: plannerWritePath,
-      text: 'use crate::plan::loops::A;\nfn a(b: Instruction, c: Label, d: TreeCursor) {}',
+      text: 'use crate::plan::loops::A;\nuse rattlebell__sqlite_vm::{Instruction, Label};',
     },
     { name: 'the one unconfined file', path: 'packages/sqlite_vfs/src/linux.rt', text: '#[unconfined]\nfn a() {}' },
     { name: 'the one proof file', path: 'packages/sqlite_vfs/proofs/Lib.antt', text: '' },

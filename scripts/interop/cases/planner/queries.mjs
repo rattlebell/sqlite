@@ -1,5 +1,4 @@
-import { encodings } from '../../layouts.mjs';
-import { compareStatements } from '../../planner/sessions.mjs';
+import { createPlannerCases } from '../../planner/sessions.mjs';
 
 // The rows and the plans of queries over one table, on both sides. No table has a further index, since the choice of an
 // index is not planned yet.
@@ -17,7 +16,7 @@ const setup = [
   'CREATE TABLE empty(a INTEGER PRIMARY KEY, b)',
 ];
 
-const laterPlan = (reason, statements) => statements.map((sql) => ({ sql: sql, otherPlan: reason }));
+const withOtherPlan = (reason, statements) => statements.map((sql) => ({ sql: sql, otherPlan: reason }));
 
 const scans = [
   'SELECT * FROM t',
@@ -73,8 +72,8 @@ const lookups = [
   'SELECT b FROM t WHERE a = abs(-9223372036854775808)',
   `SELECT b FROM t WHERE a = 5 ORDER BY ${Array(63).fill('c').join(', ')}`,
   `SELECT b FROM t WHERE a = 5 ORDER BY ${Array(64).fill('c').join(', ')}`,
-  ...laterPlan('a range of rowids is searched later', ['SELECT a FROM t WHERE a > 5', 'SELECT a FROM t WHERE a < 2.5']),
-  ...laterPlan('the terms of a row value are searched later', ["SELECT a FROM t WHERE (a, b) = (2, 'x')"]),
+  ...withOtherPlan('no search of a range of rowids', ['SELECT a FROM t WHERE a > 5', 'SELECT a FROM t WHERE a < 2.5']),
+  ...withOtherPlan('no search by the terms of a row value', ["SELECT a FROM t WHERE (a, b) = (2, 'x')"]),
 ];
 
 const orders = [
@@ -101,7 +100,7 @@ const orders = [
   'SELECT abs(-9223372036854775807 - (a = 7)) FROM t ORDER BY b IS NULL',
   // A sorter keeps no subtype.
   "SELECT json_array(json('[1]')), json('[1]') FROM t ORDER BY b, 2 LIMIT 1",
-  ...laterPlan('the order of the rowid needs no sorter later', [
+  ...withOtherPlan('a sorter also where the rows come in the order', [
     'SELECT a, b FROM t ORDER BY a',
     'SELECT a, b FROM t ORDER BY a DESC LIMIT 2',
     'SELECT b FROM t WHERE b = 2 ORDER BY b, c',
@@ -137,11 +136,12 @@ const values = [
   'VALUES (1), (?)',
 ];
 
-const topics = { scans: scans, lookups: lookups, orders: orders, limits: limits, values: values };
+const buildSetup = () => setup;
 
-export const plannerQueryCases = encodings.flatMap((encoding) =>
-  Object.entries(topics).map(([topic, statements]) => ({
-    name: `planner: ${topic} over one table, ${encoding}`,
-    run: (bench) => compareStatements(bench, statements, { encoding: encoding, setup: setup }),
-  })),
-);
+export const plannerQueryCases = createPlannerCases(83100, [
+  { name: 'scans over one table', statements: scans, buildSetup: buildSetup },
+  { name: 'lookups over one table', statements: lookups, buildSetup: buildSetup },
+  { name: 'orders over one table', statements: orders, buildSetup: buildSetup },
+  { name: 'limits over one table', statements: limits, buildSetup: buildSetup },
+  { name: 'values over one table', statements: values, buildSetup: buildSetup },
+]);
