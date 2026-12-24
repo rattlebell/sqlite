@@ -1,0 +1,150 @@
+#![dialect(Rust)]
+
+//! The value of SQL that an element of JSONB stands for, and the JSON that a value of SQL is.
+
+use std::borrow::Cow;
+
+use rattlebell__sqlite_format::{TextEncoding, Value};
+use rattlebell__sqlite_functions::{blob_value, text_value, utf8_text_of};
+use rattlebell__sqlite_vm::{parse_real, CallError, FunctionContext, Number, NumberExtent, SubtypedValue};
+
+use crate::argument::is_jsonb;
+use crate::element::{append_element, malformed, parse_integer_payload, Element, ElementType};
+use crate::escape::unescaped;
+use crate::parse::{parse, parse_written, INFINITY, NEGATIVE_INFINITY};
+use crate::text::{holds_blob, TextWriter};
+
+/// The subtype of a text that is JSON, so that a function puts it into other JSON as it is, not as a string. It is the
+/// letter J, as `JSON_SUBTYPE` in `json.c`.
+pub const JSON_SUBTYPE: u8 = 74;
+
+/// The text of JSON `text`, which is in UTF-8, as the value of a function, which marks it as such.
+pub(crate) fn json_value(text: Cow<'_, [u8]>, context: &FunctionContext<'_>) -> Result<SubtypedValue, CallError> {
+    Ok(SubtypedValue { subtype: JSON_SUBTYPE, ..text_value(text, context)? })
+}
+
+/// Appends the JSON that `argument` is, as `jsonAppendSqlValue` in `json.c`: a text of JSON and JSONB as they are, and
+/// any other text as a string. The text fails for a blob that is no JSONB.
+pub(crate) fn append_value(argument: &SubtypedValue, context: &FunctionContext<'_>, text: &mut TextWriter) {
+    match &argument.value {
+        Value::Real(real) if !real.is_nan() => text.append_real(*real),
+        Value::Blob(blob) if is_jsonb(blob) => text.append_element(blob, 0),
+        Value::Blob(_) => text.fail_for_blob(),
+        Value::Text(_) if argument.subtype != JSON_SUBTYPE => {
+            text.append_string(&utf8_text_of(argument.value.as_value_ref(), context.encoding).unwrap_or_default());
+        }
+        value => text.append(&utf8_text_of(value.as_value_ref(), context.encoding).unwrap_or(Cow::Borrowed(b"null"))),
+    }
+}
+
+/// The JSONB that `argument` is, as `jsonFunctionArgToBlob` in `json.c`. Unlike in the text of `append_value`, a text
+/// with the subtype of JSON has to be JSON.
+pub(crate) fn element_of_value<'a>(
+    argument: &'a SubtypedValue,
+    context: &FunctionContext<'_>,
+) -> Result<Cow<'a, [u8]>, CallError> {
+    let element_type = match &argument.value {
+        Value::Blob(blob) if is_jsonb(blob) => return Ok(Cow::Borrowed(blob)),
+        Value::Blob(_) => return Err(holds_blob()),
+        Value::Integer(_) => ElementType::Integer,
+        Value::Real(_) => ElementType::Real,
+        Value::Null | Value::Text(_) => ElementType::TextRaw,
+    };
+    let mut jsonb = Vec::new();
+    match (utf8_text_of(argument.value.as_value_ref(), context.encoding), &argument.value) {
+        (None, _) => append_element(ElementType::Null, &[], &mut jsonb),
+        (Some(_), Value::Real(real)) if real.is_infinite() => {
+            append_element(element_type, if *real > 0.0 { INFINITY } else { NEGATIVE_INFINITY }, &mut jsonb);
+        }
+        (Some(text), Value::Text(_)) if argument.subtype == JSON_SUBTYPE => {
+            jsonb = parse(&text).map_err(|_| malformed())?.jsonb;
+        }
+        (Some(text), _) => append_element(element_type, &text, &mut jsonb),
+    }
+    Ok(Cow::Owned(jsonb))
+}
+
+/// What an array or an object is in SQL, and what a function gives that makes JSON.
+#[derive(Clone, Copy)]
+pub(crate) enum ContainerForm {
+    /// Its text of JSON.
+    Text,
+    /// The element itself.
+    Jsonb,
+}
+
+impl ContainerForm {
+    /// An empty text for JSON of this form.
+    pub(crate) fn begin_text(self, context: &FunctionContext<'_>) -> TextWriter {
+        match self {
+            ContainerForm::Text => TextWriter::new(context.length_limit),
+            ContainerForm::Jsonb => TextWriter::for_jsonb(context.length_limit),
+        }
+    }
+
+    /// `jsonb` as the value of a function, as `jsonReturnParse` in `json.c`: the text of the element it begins with,
+    /// with the subtype, or all of its bytes without one.
+    pub(crate) fn value_of_jsonb(
+        self,
+        jsonb: &[u8],
+        context: &FunctionContext<'_>,
+    ) -> Result<SubtypedValue, CallError> {
+        match self {
+            ContainerForm::Text => {
+                let mut text = self.begin_text(context);
+                text.append_element(jsonb, 0);
+                json_value(Cow::Owned(text.finish()?), context)
+            }
+            ContainerForm::Jsonb => blob_value(jsonb.to_vec(), context),
+        }
+    }
+
+    /// The JSON that this package wrote as `text`, as the value of a function: a text with its subtype, or JSONB
+    /// without one, as `jsonReturnString` in `json.c`.
+    pub(crate) fn value_of_text(
+        self,
+        text: Vec<u8>,
+        context: &FunctionContext<'_>,
+    ) -> Result<SubtypedValue, CallError> {
+        match self {
+            ContainerForm::Text => json_value(Cow::Owned(text), context),
+            ContainerForm::Jsonb => blob_value(parse_written(&text), context),
+        }
+    }
+}
+
+/// The value of the element of `jsonb` that begins at `start`, as `jsonReturnFromBlob` in `json.c`. An array and an
+/// object are in `form`, so the text of one has its subtype, and nothing else has one.
+pub(crate) fn value_of_element(
+    jsonb: &[u8],
+    start: usize,
+    form: ContainerForm,
+    context: &FunctionContext<'_>,
+) -> Result<SubtypedValue, CallError> {
+    let element = Element::read(jsonb, start).ok_or_else(malformed)?;
+    let payload = element.payload(jsonb);
+    let value = match element.element_type.ok_or_else(malformed)? {
+        element_type if element_type.is_word() && !payload.is_empty() => return Err(malformed()),
+        ElementType::Null => Value::Null,
+        ElementType::True => Value::Integer(1),
+        ElementType::False => Value::Integer(0),
+        ElementType::Integer | ElementType::Integer5 => match parse_integer_payload(payload).ok_or_else(malformed)? {
+            // One in base 10 that no `i64` holds is the real that CAST gives.
+            (Number::Real(_), 10) => Value::Real(parse_real(payload, TextEncoding::Utf8).value),
+            (number, _) => number.into_value(),
+        },
+        ElementType::Real | ElementType::Real5 => {
+            let real = parse_real(payload, TextEncoding::Utf8);
+            if real.extent != NumberExtent::Whole {
+                return Err(malformed());
+            }
+            Value::Real(real.value)
+        }
+        ElementType::Text | ElementType::TextRaw => return text_value(Cow::Borrowed(payload), context),
+        ElementType::TextEscaped | ElementType::Text5 => return text_value(Cow::Owned(unescaped(payload)), context),
+        ElementType::Array | ElementType::Object => {
+            return form.value_of_jsonb(&jsonb[element.start..element.end], context);
+        }
+    };
+    Ok(value.into())
+}

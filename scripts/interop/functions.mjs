@@ -2,10 +2,10 @@ import { expectAnswer, shortenAroundDifference } from './bench.mjs';
 import { expectNoDifferences } from './differences.mjs';
 import { applyLayout } from './layouts.mjs';
 import { createTopicCases } from './topics.mjs';
-import { countBytes, toSqlLiteral, toWordSql } from './values.mjs';
+import { countBytes, takeBytesAs, toSqlLiteral, toWordSql, toWordsSql } from './values.mjs';
 
-// A question is one call of a function, as { expression, sql, command }: the call for a reader, the statement for
-// sqlite3, and the command for the test program. Both answer `ok <words>` or `error <text>`.
+// A question is one statement with a call of a function or some, as { expression, sql, command }: the call for a
+// reader, the statement for sqlite3, and the command for the test program. Both answer `ok <words>` or `error <text>`.
 
 export const DEFAULT_LENGTH_LIMIT = 1_000_000_000;
 
@@ -41,6 +41,12 @@ const askSqlite = async (sqlite, sql) =>
   return error === null ? `ok ${answer}` : `error ${error[1]}`;
 };
 
+// An operator that is a function too, such as ->, needs quotes around its name.
+const toNameSql = (name) =>
+{
+  return /^\w+$/u.test(name) ? name : `"${name}"`;
+};
+
 const toArgumentsSql = (values, collation) =>
 {
   const [first, ...others] = values;
@@ -53,15 +59,35 @@ const toColumns = (argumentCount) =>
   return Array.from({ length: argumentCount }, (_, i) => `a${i + 1}`);
 };
 
-// The rows of words as a table with the columns id, sort_key, a1, a2, and so on.
-const toInputSql = (argumentCount, rows) =>
+const isJsonWord = (word) =>
 {
-  const names = ['id', 'sort_key', ...toColumns(argumentCount)];
-  const lines = rows.map(({ key, words }, i) => `(${[i + 1, key, ...words.map(toSqlLiteral)].join(', ')})`);
+  return word.startsWith('j:');
+};
+
+// The rows of words as a table with the columns id, sort_key, a1, a2, and so on, and the arguments that a call takes
+// from it. No table keeps a subtype, so where a column holds a text of JSON, another one, is_json1 for a1, says in
+// which rows, and the call itself gives it the subtype.
+const buildInput = (argumentCount, rows) =>
+{
+  const columns = toColumns(argumentCount);
+  const jsonPlaces = columns.map((_, i) => i).filter((i) => rows.some(({ words }) => isJsonWord(words[i])));
+  const names = ['id', 'sort_key', ...columns, ...jsonPlaces.map((i) => `is_json${i + 1}`)];
+  const lines = rows.map(({ key, words }, i) =>
+  {
+    const values = words.map((word) => toSqlLiteral(isJsonWord(word) ? takeBytesAs('t', word) : word));
+
+    return `(${[i + 1, key, ...values, ...jsonPlaces.map((place) => Number(isJsonWord(words[place])))].join(', ')})`;
+  });
   const noRow = `SELECT ${names.map(() => 'NULL').join(', ')} WHERE 0`;
   const body = rows.length === 0 ? noRow : `VALUES ${lines.join(', ')}`;
 
-  return `input(${names.join(', ')}) AS MATERIALIZED (${body})`;
+  return {
+    sql: `input(${names.join(', ')}) AS MATERIALIZED (${body})`,
+    arguments: columns.map((column, i) =>
+    {
+      return jsonPlaces.includes(i) ? `iif(is_json${i + 1}, json(${column}), ${column})` : column;
+    }),
+  };
 };
 
 const toRowWord = (words) =>
@@ -69,28 +95,80 @@ const toRowWord = (words) =>
   return words.length === 0 ? '-' : words.join(',');
 };
 
-// The call of a scalar function with the words of its arguments. answerSql is what sqlite3 answers of the result v.
-export const buildCall = ({ name, words, collation = 'binary', answerSql = toWordSql('v') }) =>
+// The call of a function on the SQL of its arguments. outerName, which can be left out, is a function of one argument
+// around it, which sees the subtype of what the call answers too.
+const toCallSql = ({ name, collation = 'binary', outerName }, values) =>
 {
-  const expression = `${name}(${toArgumentsSql(words.map(toSqlLiteral), collation)})`;
+  const call = `${toNameSql(name)}(${toArgumentsSql(values, collation)})`;
+
+  return outerName === undefined ? call : `${outerName}(${call})`;
+};
+
+const wrapCommand = (outerName, command) =>
+{
+  return outerName === undefined ? command : `on ${outerName} ${command}`;
+};
+
+const toCallCommand = ({ name, words, collation = 'binary', outerName }) =>
+{
+  return wrapCommand(outerName, `call ${collation} ${name}/${words.length} ${toRowWord(words)}`);
+};
+
+// The call of a scalar function, as the builders below take it, from its name and the words of its arguments.
+export const toCall = ([name, ...words]) =>
+{
+  return { name: name, words: words };
+};
+
+// The call { name, words, collation, outerName } of a scalar function. answerSql is what sqlite3 answers of its
+// result v.
+export const buildCall = ({ answerSql = toWordSql('v'), ...call }) =>
+{
+  const expression = toCallSql(call, call.words.map(toSqlLiteral));
 
   return {
     expression: expression,
     sql: `WITH r(v) AS MATERIALIZED (SELECT ${expression}) SELECT ${answerSql} FROM r;`,
-    command: `call ${collation} ${name}/${words.length} ${toRowWord(words)}`,
+    command: toCallCommand(call),
   };
 };
 
-// The call of an aggregate over rows, each the words of its arguments.
-export const buildAggregateCall = ({ name, argumentCount, rows, collation = 'binary' }) =>
+// Calls of scalar functions, as buildCall takes them, as the columns of one statement in their order. They read their
+// arguments from a table, since sqlite3 may evaluate a call with constant arguments ahead of the others.
+export const buildColumnCalls = (calls) =>
 {
-  const input = toInputSql(argumentCount, rows.map((words, i) => ({ key: i, words: words })));
-  const call = `${name}(${toArgumentsSql(toColumns(argumentCount), collation)})`;
+  const words = calls.flatMap((call) => call.words);
+  const input = buildInput(words.length, [{ key: 0, words: words }]);
+  const columns = calls.map((call, i) =>
+  {
+    const start = calls.slice(0, i).reduce((count, earlier) => count + earlier.words.length, 0);
+
+    return toCallSql(call, input.arguments.slice(start, start + call.words.length));
+  }).join(', ');
+  const names = calls.map((_, i) => `v${i + 1}`);
+  const results = `r(${names.join(', ')}) AS MATERIALIZED (SELECT ${columns} FROM input)`;
 
   return {
-    expression: `${call} over the rows ${rows.map(toRowWord).join(' ')}`,
-    sql: `WITH ${input}, r(v) AS MATERIALIZED (SELECT ${call} FROM input) SELECT ${toWordSql('v')} FROM r;`,
-    command: ['aggregate', collation, `${name}/${argumentCount}`, ...rows.map(toRowWord)].join(' '),
+    expression: `${columns} over the row ${toRowWord(words)}`,
+    sql: `WITH ${input.sql}, ${results} SELECT ${toWordsSql(names)} FROM r;`,
+    command: `columns ${calls.map(toCallCommand).join(' then ')}`,
+  };
+};
+
+// The call { name, argumentCount, rows, collation, outerName } of an aggregate over rows, each the words of its
+// arguments.
+export const buildAggregateCall = ({ rows, argumentCount, ...aggregate }) =>
+{
+  const { name, collation = 'binary', outerName } = aggregate;
+  const input = buildInput(argumentCount, rows.map((words, i) => ({ key: i, words: words })));
+  const call = toCallSql(aggregate, input.arguments);
+  const rowWords = rows.map(toRowWord);
+  const command = ['aggregate', collation, `${name}/${argumentCount}`, ...rowWords].join(' ');
+
+  return {
+    expression: `${call} over the rows ${rowWords.join(' ')}`,
+    sql: `WITH ${input.sql}, r(v) AS MATERIALIZED (SELECT ${call} FROM input) SELECT ${toWordSql('v')} FROM r;`,
+    command: wrapCommand(outerName, command),
   };
 };
 
@@ -102,14 +180,16 @@ export const buildWindowCall = ({ name, argumentCount, rows, frame, collation = 
   const { preceding, following, excludesCurrent } = frame;
   const exclude = excludesCurrent ? ' EXCLUDE CURRENT ROW' : '';
   const frameSql = `ROWS BETWEEN ${preceding} PRECEDING AND ${following} FOLLOWING${exclude}`;
-  const call = `${name}(${toArgumentsSql(toColumns(argumentCount), collation)}) OVER (ORDER BY sort_key ${frameSql})`;
+  const input = buildInput(argumentCount, rows);
+  const callSql = toCallSql({ name: name, collation: collation }, input.arguments);
+  const call = `${callSql} OVER (ORDER BY sort_key ${frameSql})`;
   const rowWords = rows.map(({ key, words }) => `${key}=${toRowWord(words)}`);
   const results = `r(id, v) AS MATERIALIZED (SELECT id, ${call} FROM input)`;
 
   return {
     expression: `${call} over the rows ${rowWords.join(' ')}`,
     sql: [
-      `WITH ${toInputSql(argumentCount, rows)}, ${results}`,
+      `WITH ${input.sql}, ${results}`,
       `SELECT group_concat(${toWordSql('v')}, ',' ORDER BY id) FROM r;`,
     ].join(' '),
     command: [
@@ -200,29 +280,36 @@ export const isSameLength = (expected, actual) =>
   return expected === (word[1] === undefined ? 'ok ' : `ok ${word[1].length / 2}`);
 };
 
-// Asks both programs the calls { name, words } under a limit on the length, which at least one of their answers may
-// pass, but for the calls with an argument that is longer than the limit itself. sqlite3 takes the arguments from a
-// table, which it fills before it gets the limit, since the limit binds a statement too. So the limit has to leave room
-// for the statement, which is as short as it can be: none below 60 does.
+// Asks both programs the calls under a limit on the length, which at least one of their answers may pass, but for the
+// calls with an argument that is longer than the limit itself. A call is { name, words } for a scalar function, and
+// what buildAggregateCall takes for an aggregate, with a row at least. sqlite3 takes the arguments from a table, which
+// it fills before it gets the limit, since the limit binds a statement too. So the limit has to leave room for the
+// statement, which is as short as it can be: none below 60 does.
 export const findLimitedDifferences = async (bench, { encoding, lengthLimit }, allCalls) =>
 {
+  const toRows = ({ words, rows = [words] }) => rows;
   // The word of a number is always shorter than the limit.
-  const calls = allCalls.filter(({ words }) => words.every((word) => countBytes(word) <= lengthLimit));
+  const calls = allCalls.filter((call) => toRows(call).flat().every((word) => countBytes(word) <= lengthLimit));
   const programs = await openFunctions(bench, { encoding: encoding, lengthLimit: lengthLimit });
   const { sqlite } = programs;
-  const columns = toColumns(Math.max(...calls.map(({ words }) => words.length)));
-  const rows = calls.map(({ words }, i) =>
+  const columns = toColumns(Math.max(...calls.map((call) => toRows(call)[0].length)));
+  const lines = calls.flatMap((call, i) => toRows(call).map((words) =>
   {
     return `(${[i + 1, ...columns.map((_, j) => toSqlLiteral(words[j] ?? 'null'))].join(', ')})`;
-  });
-  await expectAnswer(sqlite, `.limit length ${DEFAULT_LENGTH_LIMIT}`, '');
-  await expectAnswer(sqlite, `CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, ${columns.join(', ')});`, '');
-  await expectAnswer(sqlite, `INSERT INTO t VALUES ${rows.join(', ')};`, '');
-  await expectAnswer(sqlite, `.limit length ${lengthLimit}`, '');
-  const questions = calls.map((call, i) => ({
-    ...buildCall(call),
-    sql: `SELECT octet_length(${call.name}(${toColumns(call.words.length)}))FROM t WHERE id=${i + 1};`,
   }));
+  await expectAnswer(sqlite, `.limit length ${DEFAULT_LENGTH_LIMIT}`, '');
+  await expectAnswer(sqlite, `CREATE TEMP TABLE t(id INTEGER, ${columns.join(', ')});`, '');
+  await expectAnswer(sqlite, `INSERT INTO t VALUES ${lines.join(', ')};`, '');
+  await expectAnswer(sqlite, `.limit length ${lengthLimit}`, '');
+  const questions = calls.map((call, i) =>
+  {
+    const callSql = `${toNameSql(call.name)}(${toColumns(toRows(call)[0].length)})`;
+
+    return {
+      ...(call.rows === undefined ? buildCall(call) : buildAggregateCall(call)),
+      sql: `SELECT octet_length(${callSql})FROM t WHERE id=${i + 1};`,
+    };
+  });
   const differences = await findAnswerDifferences(programs, questions, isSameLength);
 
   return differences.map((difference) => `under the limit ${lengthLimit}: ${difference}`);

@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
-  buildAggregateCall, buildCall, buildWindowCall, createLimitCases, findAnswerDifferences, findLimitedDifferences,
-  isSameLength, pickWindowQuestion,
+  buildAggregateCall, buildCall, buildColumnCalls, buildWindowCall, createLimitCases, findAnswerDifferences,
+  findLimitedDifferences, isSameLength, pickWindowQuestion, toCall,
 } from './functions.mjs';
 import { createRandom } from './random.mjs';
-import { toWordSql } from './values.mjs';
+import { toWordSql, toWordsSql } from './values.mjs';
 
 // A program that keeps what it is asked and answers each command by answerOf.
 const createProgram = (answerOf) =>
@@ -74,10 +74,78 @@ describe('buildCall', () =>
 
     assert.equal(sql, 'WITH r(v) AS MATERIALIZED (SELECT hex(1)) SELECT octet_length(v) FROM r;');
   });
+
+  it('puts quotes around the name of an operator for sqlite3 alone', () =>
+  {
+    const { expression, command } = buildCall({ name: '->>', words: ['j:5b5d', 'i:0'] });
+
+    assert.equal(expression, "\"->>\"(json(CAST(x'5b5d' AS TEXT)), 0)");
+    assert.equal(command, 'call binary ->>/2 j:5b5d,i:0');
+  });
+
+  it('asks both programs for the outer function on the answer of the call', () =>
+  {
+    assert.deepEqual(buildCall({ name: 'json_quote', words: ['i:1'], outerName: 'jsonb' }), {
+      expression: 'jsonb(json_quote(1))',
+      sql: `WITH r(v) AS MATERIALIZED (SELECT jsonb(json_quote(1))) SELECT ${toWordSql('v')} FROM r;`,
+      command: 'on jsonb call binary json_quote/1 i:1',
+    });
+  });
+});
+
+describe('toCall', () =>
+{
+  it('parts the name from the words, of which there can be none', () =>
+  {
+    assert.deepEqual(toCall(['substr', 't:61', 'i:1']), { name: 'substr', words: ['t:61', 'i:1'] });
+    assert.deepEqual(toCall(['pi']), { name: 'pi', words: [] });
+  });
+});
+
+describe('buildColumnCalls', () =>
+{
+  it('gives each call its own arguments from one row, and keeps the order of the calls', () =>
+  {
+    const calls = [
+      { name: 'max', words: ['i:1', 'i:2'], collation: 'nocase' },
+      { name: 'pi', words: [] },
+      { name: 'json', words: ['t:31'], outerName: 'jsonb' },
+    ];
+    const input = "input(id, sort_key, a1, a2, a3) AS MATERIALIZED (VALUES (1, 0, 1, 2, CAST(x'31' AS TEXT)))";
+    const columns = 'max(a1 COLLATE nocase, a2), pi(), jsonb(json(a3))';
+    const results = `r(v1, v2, v3) AS MATERIALIZED (SELECT ${columns} FROM input)`;
+
+    assert.deepEqual(buildColumnCalls(calls), {
+      expression: `${columns} over the row i:1,i:2,t:31`,
+      sql: `WITH ${input}, ${results} SELECT ${toWordsSql(['v1', 'v2', 'v3'])} FROM r;`,
+      command: 'columns call nocase max/2 i:1,i:2 then call binary pi/0 - then on jsonb call binary json/1 t:31',
+    });
+  });
 });
 
 describe('buildAggregateCall', () =>
 {
+  it('asks both programs for the outer function on what the rows give', () =>
+  {
+    const call = { name: 'max', argumentCount: 1, rows: [['i:1']], outerName: 'subtype' };
+    const { expression, sql, command } = buildAggregateCall(call);
+
+    assert.equal(expression, 'subtype(max(a1)) over the rows i:1');
+    assert.ok(sql.includes('r(v) AS MATERIALIZED (SELECT subtype(max(a1)) FROM input)'));
+    assert.equal(command, 'on subtype aggregate binary max/1 i:1');
+  });
+
+  it('gives a text of JSON its subtype in the call, in the rows that have one', () =>
+  {
+    const call = { name: 'json_group_object', argumentCount: 2, rows: [['t:61', 'j:5b5d'], ['t:62', 'i:1']] };
+    const { expression, sql, command } = buildAggregateCall(call);
+    const rows = "(1, 0, CAST(x'61' AS TEXT), CAST(x'5b5d' AS TEXT), 1), (2, 1, CAST(x'62' AS TEXT), 1, 0)";
+
+    assert.ok(sql.startsWith(`WITH input(id, sort_key, a1, a2, is_json2) AS MATERIALIZED (VALUES ${rows}),`));
+    assert.ok(expression.startsWith('json_group_object(a1, iif(is_json2, json(a2), a2)) over the rows'));
+    assert.equal(command, 'aggregate binary json_group_object/2 t:61,j:5b5d t:62,i:1');
+  });
+
   it('gathers the rows in their order', () =>
   {
     const call = { name: 'group_concat', argumentCount: 2, rows: [['i:1', 'b:2c'], ['null', 'i:0']] };
@@ -256,6 +324,18 @@ describe('findLimitedDifferences', () =>
       'SELECT octet_length(hex(a1,a2))FROM t WHERE id=1;',
       'SELECT octet_length(hex(a1,a2))FROM t WHERE id=2;',
     ]);
+  });
+
+  it('gives an aggregate all of its rows', async () =>
+  {
+    const bench = createBench('1');
+    const aggregate = { name: 'group_concat', argumentCount: 1, rows: [['i:1'], ['null']] };
+    const differences = await findLimitedDifferences(bench, { encoding: 'UTF-8', lengthLimit: 70 }, [aggregate]);
+
+    assert.deepEqual(differences, []);
+    assert.equal(bench.functions.asked.at(-1), 'aggregate binary group_concat/1 i:1 null');
+    assert.ok(bench.sqlite.asked.includes('INSERT INTO t VALUES (1, 1), (1, NULL);'));
+    assert.equal(bench.sqlite.asked.at(-1), 'SELECT octet_length(group_concat(a1))FROM t WHERE id=1;');
   });
 });
 

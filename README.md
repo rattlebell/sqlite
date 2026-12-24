@@ -23,7 +23,7 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 | `sqlite_vm`        | the program of a statement and its execution, virtual tables, sorting                     | btree, pager, vfs, format | ready   |
 | `sqlite_planner`   | statements to programs: indexes, statistics, joins, triggers, foreign keys, windows       | schema, vm             | planned |
 | `sqlite_functions` | scalar, aggregate, and window functions, dates, the registry that finds a function        | vm, format             | ready   |
-| `sqlite_json`      | the JSON functions                                                                        | functions              | planned |
+| `sqlite_json`      | the JSON functions, JSON5 and JSONB, `json_each` and `json_tree`                          | functions, vm, format  | ready   |
 | `sqlite_wal`       | the write-ahead log, for a single process: frames, transactions, recovery, checkpoints    | vfs, format            | ready   |
 | `sqlite_fts5`      | full text search                                                                          | planner                | planned |
 | `sqlite_rtree`     | the R-tree                                                                                | planner                | planned |

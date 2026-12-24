@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { encodings } from './layouts.mjs';
-import { buildEdgeValues, countBytes, damagedHexes, takeBytesAs, toHex } from './values.mjs';
+import { buildEdgeValues, countBytes, damagedHexes, takeBytesAs, toHex, toSqlLiteral } from './values.mjs';
 
 describe('the bytes of a word', () =>
 {
@@ -16,6 +16,18 @@ describe('the bytes of a word', () =>
   {
     assert.equal(takeBytesAs('b', 't:c3a9'), 'b:c3a9');
     assert.equal(takeBytesAs('t', 'b:'), 't:');
+  });
+});
+
+describe('toSqlLiteral', () =>
+{
+  it('gives the text of JSON its subtype through json()', () =>
+  {
+    assert.deepEqual(['t:5b5d', 'b:5b5d', 'j:5b5d'].map(toSqlLiteral), [
+      "CAST(x'5b5d' AS TEXT)",
+      "x'5b5d'",
+      "json(CAST(x'5b5d' AS TEXT))",
+    ]);
   });
 });
 

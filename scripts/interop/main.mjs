@@ -10,6 +10,13 @@ import { registryCases } from './cases/functions/registry.mjs';
 import { scalarCases } from './cases/functions/scalars.mjs';
 import { windowCases } from './cases/functions/windows.mjs';
 import { journalCases } from './cases/journals.mjs';
+import { jsonAggregateCases } from './cases/json/aggregates.mjs';
+import { jsonBuildingCases } from './cases/json/building.mjs';
+import { jsonChangingCases } from './cases/json/changing.mjs';
+import { jsonDamageCases } from './cases/json/damage.mjs';
+import { jsonReadingCases } from './cases/json/reading.mjs';
+import { jsonStatementCases } from './cases/json/statements.mjs';
+import { jsonTableCases } from './cases/json/tables.mjs';
 import { lockCases } from './cases/locks.mjs';
 import { logCases } from './cases/logs.mjs';
 import { pageCases } from './cases/pages.mjs';
@@ -40,6 +47,13 @@ const cases = [
   ...dateCases,
   ...aggregateCases,
   ...windowCases,
+  ...jsonReadingCases,
+  ...jsonDamageCases,
+  ...jsonChangingCases,
+  ...jsonBuildingCases,
+  ...jsonAggregateCases,
+  ...jsonStatementCases,
+  ...jsonTableCases,
 ];
 
 // A case is { name, run }, where run takes a bench and throws where an answer is not what it has to be.

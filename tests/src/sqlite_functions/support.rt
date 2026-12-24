@@ -17,7 +17,7 @@ use crate::pages::ENCODINGS;
 use crate::sqlite_format::values::in_encoding;
 use crate::sqlite_vm::values::assert_same;
 
-pub use crate::sqlite_vm::support::{blob, text};
+pub use crate::sqlite_vm::support::{blob, text, TOO_BIG};
 
 /// 2025-02-28 12:34:56.789 UTC, the time an `Evaluator` starts with.
 const NOW_MILLISECONDS: i64 = 1_740_746_096_789;
@@ -53,10 +53,10 @@ pub fn error_of(evaluator: &Evaluator, name: &str, arguments: &[Value]) -> Strin
     }
 }
 
-/// A row of a window: the value its ORDER BY sorts by, and the arguments.
-pub struct WindowRow {
+/// A row of a window: the value its ORDER BY sorts by, and the arguments, with or without subtypes.
+pub struct WindowRow<Argument = Value> {
     pub key: i64,
-    pub arguments: Vec<Value>,
+    pub arguments: Vec<Argument>,
 }
 
 /// `ROWS BETWEEN preceding PRECEDING AND following FOLLOWING`, with EXCLUDE CURRENT ROW if `excludes_current`.
@@ -87,10 +87,12 @@ impl Default for Evaluator {
 }
 
 impl Evaluator {
-    /// Over the built-in functions with `settings`, for texts of UTF-8.
+    /// Over the built-in functions with `settings`, those of JSON among them, for texts of UTF-8.
     pub fn new(settings: FunctionSettings) -> Evaluator {
+        let mut registry = FunctionRegistry::new(settings);
+        rattlebell__sqlite_json::register(&mut registry);
         Evaluator {
-            registry: FunctionRegistry::new(settings),
+            registry,
             collation: Collation::Binary,
             counters: Counters::default(),
             encoding: TextEncoding::Utf8,
@@ -105,6 +107,11 @@ impl Evaluator {
         Evaluator { encoding, ..Evaluator::default() }
     }
 
+    /// Begins another statement, which knows nothing of what the functions kept in the one before.
+    pub fn begin_statement(&mut self) {
+        self.memory = StatementMemory::default();
+    }
+
     pub fn context(&self) -> FunctionContext<'_> {
         FunctionContext::new(&self.vfs, &self.memory, self.counters, self.encoding, self.length_limit)
     }
@@ -117,13 +124,17 @@ impl Evaluator {
 
     /// The value of a scalar function in a statement.
     pub fn call(&self, name: &str, arguments: &[Value]) -> Result<Value, CallError> {
-        self.call_with_subtypes(name, &subtyped(arguments)).map(|answer| answer.value)
+        self.call_with_subtypes(name, arguments).map(|answer| answer.value)
     }
 
-    /// As `call`, with the subtypes of the arguments and of the value.
-    pub fn call_with_subtypes(&self, name: &str, arguments: &[SubtypedValue]) -> Result<SubtypedValue, CallError> {
+    /// As `call`, with the subtype of the value, and of the arguments where they have one.
+    pub fn call_with_subtypes<Argument: Clone + Into<SubtypedValue>>(
+        &self,
+        name: &str,
+        arguments: &[Argument],
+    ) -> Result<SubtypedValue, CallError> {
         let function = self.scalar_forms(name, arguments.len()).in_statement();
-        function(&self.call_of(arguments))
+        function(&self.call_of(&subtyped(arguments)))
     }
 
     /// The value of a scalar function in a schema.
@@ -146,7 +157,7 @@ impl Evaluator {
     /// As `check`, for the value of an aggregate over a group.
     pub fn check_aggregate(&self, name: &str, argument_count: usize, rows: &[Vec<Value>], expected: &Value) {
         match self.aggregate(name, argument_count, rows) {
-            Ok(value) => assert_same(value.as_value_ref(), expected.as_value_ref(), (name, rows)),
+            Ok(answer) => assert_same(answer.value.as_value_ref(), expected.as_value_ref(), (name, rows)),
             Err(error) => panic!("{} over {:?}: {}", name, rows, error.text),
         }
     }
@@ -160,18 +171,23 @@ impl Evaluator {
         rows: &[WindowRow],
         expected: &[Value],
     ) {
-        let values = match self.window(name, argument_count, frame, rows) {
-            Ok(values) => values,
+        let answers = match self.window(name, argument_count, frame, rows) {
+            Ok(answers) => answers,
             Err(error) => panic!("{} over a window: {}", name, error.text),
         };
-        assert_eq!(values.len(), expected.len(), "{} gives a value for each row", name);
-        for (place, (value, expected)) in values.iter().zip(expected).enumerate() {
-            assert_same(value.as_value_ref(), expected.as_value_ref(), (name, "at the row", place));
+        assert_eq!(answers.len(), expected.len(), "{} gives a value for each row", name);
+        for (place, (answer, expected)) in answers.iter().zip(expected).enumerate() {
+            assert_same(answer.value.as_value_ref(), expected.as_value_ref(), (name, "at the row", place));
         }
     }
 
     /// The value of an aggregate over a group, whose rows have `argument_count` arguments each.
-    pub fn aggregate(&self, name: &str, argument_count: usize, rows: &[Vec<Value>]) -> Result<Value, CallError> {
+    pub fn aggregate<Argument: Clone + Into<SubtypedValue>>(
+        &self,
+        name: &str,
+        argument_count: usize,
+        rows: &[Vec<Argument>],
+    ) -> Result<SubtypedValue, CallError> {
         match self.definition(name, argument_count).implementation() {
             Implementation::Aggregate { function, .. } => self.gather(begin(function), rows.iter().cloned()),
             _ => panic!("{} is no aggregate", name),
@@ -180,13 +196,13 @@ impl Evaluator {
 
     /// The value of a function over a window for each of `rows`, which stand in the order of their keys. A function
     /// with a frame of its own takes that in place of `frame`.
-    pub fn window(
+    pub fn window<Argument: Clone + Into<SubtypedValue>>(
         &self,
         name: &str,
         argument_count: usize,
         frame: RowsFrame,
-        rows: &[WindowRow],
-    ) -> Result<Vec<Value>, CallError> {
+        rows: &[WindowRow<Argument>],
+    ) -> Result<Vec<SubtypedValue>, CallError> {
         match self.definition(name, argument_count).implementation() {
             Implementation::Window { function, frame: Some(fixed) } => {
                 self.slide(&**function, rows, |current| fixed_bounds(*fixed, rows, current))
@@ -223,26 +239,26 @@ impl Evaluator {
         }
     }
 
-    fn gather(
+    fn gather<Argument: Clone + Into<SubtypedValue>>(
         &self,
         mut accumulator: Box<dyn Accumulator + Send>,
-        rows: impl Iterator<Item = Vec<Value>>,
-    ) -> Result<Value, CallError> {
+        rows: impl Iterator<Item = Vec<Argument>>,
+    ) -> Result<SubtypedValue, CallError> {
         for row in rows {
             accumulator.step(&self.call_of(&subtyped(&row)))?;
         }
-        Ok(accumulator.finish(&self.context())?.value)
+        accumulator.finish(&self.context())
     }
 
     /// The frame of each row, gathered anew. `arguments_of` gives those of a step from the gathered row and the current
     /// one.
-    fn gather_each(
+    fn gather_each<Argument: Clone + Into<SubtypedValue>>(
         &self,
         begin: impl Fn() -> Box<dyn Accumulator + Send>,
         frame: RowsFrame,
-        rows: &[WindowRow],
-        arguments_of: fn(&WindowRow, &WindowRow) -> Vec<Value>,
-    ) -> Result<Vec<Value>, CallError> {
+        rows: &[WindowRow<Argument>],
+        arguments_of: impl Fn(&WindowRow<Argument>, &WindowRow<Argument>) -> Vec<Argument>,
+    ) -> Result<Vec<SubtypedValue>, CallError> {
         let value_of = |current: usize| {
             let places = frame.bounds(rows.len(), current).filter(|place| !frame.excludes_current || *place != current);
             self.gather(begin(), places.map(|place| arguments_of(&rows[place], &rows[current])))
@@ -252,12 +268,12 @@ impl Evaluator {
 
     /// One accumulator that follows the frame. As `windowCodeStep` in `window.c` does for a frame of ROWS, it gives
     /// back the rows that leave before it takes in those that enter, which decides the last bits of a sum.
-    fn slide(
+    fn slide<Argument: Clone + Into<SubtypedValue>>(
         &self,
         function: &WindowFunction,
-        rows: &[WindowRow],
+        rows: &[WindowRow<Argument>],
         bounds: impl Fn(usize) -> Range<usize>,
-    ) -> Result<Vec<Value>, CallError> {
+    ) -> Result<Vec<SubtypedValue>, CallError> {
         let mut accumulator = function();
         let mut held = 0..0;
         let mut values = Vec::new();
@@ -271,7 +287,7 @@ impl Evaluator {
                 accumulator.step(&self.call_of(&subtyped(&rows[held.end].arguments)))?;
                 held.end += 1;
             }
-            values.push(accumulator.value(&self.context())?.value);
+            values.push(accumulator.value(&self.context())?);
         }
         Ok(values)
     }
@@ -305,20 +321,23 @@ fn begin(function: &AccumulatorFunction) -> Box<dyn Accumulator + Send> {
     }
 }
 
-fn own_arguments(gathered: &WindowRow, _current: &WindowRow) -> Vec<Value> {
+fn own_arguments<Argument: Clone>(gathered: &WindowRow<Argument>, _current: &WindowRow<Argument>) -> Vec<Argument> {
     gathered.arguments.clone()
 }
 
 /// As `Implementation::FrameRow` asks for them: `nth_value` takes the number of the wanted row from the current one.
-fn arguments_with_wanted_row(gathered: &WindowRow, current: &WindowRow) -> Vec<Value> {
+fn arguments_with_wanted_row<Argument: Clone>(
+    gathered: &WindowRow<Argument>,
+    current: &WindowRow<Argument>,
+) -> Vec<Argument> {
     gathered.arguments.iter().take(1).chain(current.arguments.iter().skip(1)).cloned().collect()
 }
 
-fn subtyped(values: &[Value]) -> Vec<SubtypedValue> {
-    values.iter().cloned().map(SubtypedValue::from).collect()
+fn subtyped<Argument: Clone + Into<SubtypedValue>>(values: &[Argument]) -> Vec<SubtypedValue> {
+    values.iter().cloned().map(Into::into).collect()
 }
 
-fn fixed_bounds(frame: FixedFrame, rows: &[WindowRow], current: usize) -> Range<usize> {
+fn fixed_bounds<Argument>(frame: FixedFrame, rows: &[WindowRow<Argument>], current: usize) -> Range<usize> {
     let key = rows[current].key;
     let count = rows.len();
     let group_start = rows.iter().position(|row| row.key == key).unwrap();
