@@ -36,7 +36,8 @@ const heardAccessPattern = /^authorizer: (?<access>.*?) -> OK\n/gmsu;
 const insertPattern = /\binsert\b/iu;
 const blankPattern = String.raw`(?:\s|--[^\n]*|/\*[^]*?\*/)*`;
 const memberQueryPattern = new RegExp(String.raw`\bin${blankPattern}\(${blankPattern}select\b`, 'iu');
-const furtherRowPattern = new RegExp(String.raw`\bvalues\b.*\)${blankPattern},${blankPattern}\(`, 'isu');
+const settledOrPattern = new RegExp(String.raw`\bor${blankPattern}\d|\b\d+${blankPattern}or\b`, 'iu');
+const furtherRowPattern =new RegExp(String.raw`\bvalues\b.*\)${blankPattern},${blankPattern}\(`, 'isu');
 const unseenFaultPattern = new RegExp(
   `^(?:${[
     'row value misused',
@@ -109,14 +110,15 @@ const isKnownAccessDifference = ({ schemaText, statement }, access, queryCount) 
     : new RegExp(String.raw`\bdefault\b[^,]*\b${RegExp.escape(functionName)}\s*\(`, 'iu').test(schemaText);
 };
 
-// The planner of sqlite3 can look for a member of a query in the table itself, and then asks for no such query. And the
-// parser computes a constant row of VALUES behind the first one before anybody is asked for its functions.
+// The planner of sqlite3 can look for a member of a query in the table itself, and then asks for no such query, nor for one
+// beside a number that settles an OR. And the parser computes a constant row of VALUES behind the first one before anybody
+// is asked for its functions.
 const isPassedOver = (statement, access) =>
 {
   const isOfQuery = queryPattern.test(access) || unreadSourcePattern.test(access);
 
   return (
-    (isOfQuery && memberQueryPattern.test(statement)) ||
+    (isOfQuery && (memberQueryPattern.test(statement) || settledOrPattern.test(statement))) ||
     (functionPattern.test(access) && furtherRowPattern.test(statement))
   );
 };
