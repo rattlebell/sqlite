@@ -257,7 +257,8 @@ limit. Beside them:
   there. In `SELECT sum(count(*)) OVER () FROM t HAVING 1` it finds no aggregate for the HAVING.
 - **What the authorizer hears.** A query inside another one is asked for before its columns are read, and SQLite asks for
   it behind the names. Only the planner knows which columns of an inner query nobody needs, so the `Read` without a
-  column that SQLite asks for a table read no more can be missing here, or there. Nor does SQLite ask for the query of
+  column that SQLite asks for a table read no more can be missing here, or there. SQLite also asks so for a view or a
+  common table of which nothing is read, where it computes the rows apart; here only its query is asked for. Nor does SQLite ask for the query of
   `a IN (SELECT …)` where the planner looks into the table itself, for one that never runs, as in `1 OR (SELECT …)`, nor
   for the functions in a constant row of VALUES behind the first one. It also asks for the functions in the DEFAULT of a
   column that a statement reads, which reading never calls; here they are asked for where a statement computes the
