@@ -3,19 +3,24 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { askForValue, expectAnswer } from '../bench.mjs';
-import { createRandom } from '../random.mjs';
+import { expectNoDifferences } from '../differences.mjs';
+import {
+  askPackage, askSqlite, expectSameVerdicts, formatAnswer, formatAnswers, pickTexts,
+} from '../syntax/judging.mjs';
 import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
 import {
   buildCompletenessQuestion,
   buildCreateQuestion,
   buildStatementQuestion,
+  decodeHex,
   decodeStatement,
-  formatErrorPlace,
+  hexToStatement,
   joinLinesBehindSemicolon,
   normalizeLineEnds,
-  normalizeShownText,
+  statementToHex,
 } from '../syntax/questions.mjs';
 import { findLimitedPrograms, findRefusal, judgeAnswers, parseRefusalTables } from '../syntax/refusals.mjs';
+import { createSeedCases } from '../topics.mjs';
 
 const readmePath = join(import.meta.dirname, '..', '..', '..', 'packages/sqlite_syntax/README.md');
 
@@ -25,7 +30,6 @@ const LOW_LIMIT = 70;
 const COUNTS_BELOW_LIMIT = 25;
 // The most a statement grows to. The default length of a statement is a billion bytes.
 const MOST_COUNT = 100_000;
-const SHOWN_FAULTS = 10;
 const SHOWN_LENGTH = 400;
 // Of the statements both refuse, the share for which SQLite may name another fault than parse does. It looks names up
 // while it still parses, and so finds a wrong name before a wrong word behind it.
@@ -44,21 +48,6 @@ const schemaStatements = [
 const loadRefusalTables = async () =>
 {
   return parseRefusalTables(await readFile(readmePath, 'utf8'));
-};
-
-const decodeHex = (hex) =>
-{
-  return Buffer.from(hex, 'hex').toString();
-};
-
-const hexToStatement = (hex) =>
-{
-  return Buffer.from(hex, 'hex').toString('latin1');
-};
-
-const statementToHex = (statement) =>
-{
-  return Buffer.from(statement, 'latin1').toString('hex');
 };
 
 // Each statement of tests/src/sqlite_syntax/corpus.rt with the message it is refused with, or null.
@@ -107,29 +96,19 @@ const openSession = async (bench) =>
   };
 };
 
-const askSqlite = async (session, question) =>
-{
-  return question.parseAnswer(`${await session.sqlite.ask(question.command)}\n`);
-};
-
 // limit is { name, value }, or null for the default of every limit.
 const askParser = async (session, statement, limit) =>
 {
   const limitWords = limit === null ? [] : [limit.name, limit.value];
-  const answer = await session.syntax.ask(['parse', statementToHex(statement), ...limitWords].join(' '));
-  const [status, state, ...words] = answer.split(' ');
-  assert.equal(status, 'ok', `what the printer gives for ${decodeStatement(statement)} is refused: ${answer}`);
+  const command = ['parse', statementToHex(statement), ...limitWords].join(' ');
+  const answer = await askPackage(session.syntax, command, { statement: statement, state: 'taken' });
 
-  if (state === 'refused')
+  if (!answer.isTaken)
   {
-    const [offset, message] = words;
-    const place = formatErrorPlace(statement, offset === '-' ? null : Number(offset));
-
-    return { isTaken: false, message: normalizeShownText(decodeHex(message)), place: place };
+    return answer;
   }
 
-  assert.equal(state, 'taken', `no statement in ${decodeStatement(statement)}`);
-  const [tail, printed, sameness, schemaText] = words;
+  const [tail, printed, sameness, schemaText] = answer.words;
 
   return {
     isTaken: true,
@@ -159,21 +138,6 @@ const parseStatement = async (session, statement, limit) =>
 const buildQuestion = (parsed, text) =>
 {
   return parsed.hasSchemaText ? buildCreateQuestion(text) : buildStatementQuestion(text);
-};
-
-const formatAnswer = (answer) =>
-{
-  return answer.isTaken ? 'takes it' : `${answer.message}${answer.place}`;
-};
-
-const describeFault = (parsed, sqliteAnswer, reason) =>
-{
-  return [
-    reason,
-    decodeStatement(parsed.text).slice(0, SHOWN_LENGTH),
-    `parse: ${formatAnswer(parsed.parserAnswer).slice(0, SHOWN_LENGTH)}`,
-    `sqlite3: ${formatAnswer(sqliteAnswer).slice(0, SHOWN_LENGTH)}`,
-  ].join('\n');
 };
 
 const isInSchema = (parsed, sqliteAnswer) =>
@@ -225,33 +189,28 @@ const findCompletenessFaults = async (session, text) =>
   return answer === `${isComplete}` ? [] : [`is_complete is not ${isComplete}, as sqlite3 has it`];
 };
 
-// What both programs say of a statement, with the verdict and each fault as a text.
+// The judgement of a statement, with what both programs say of it.
 const judgeStatement = async (session, statement, limit = null) =>
 {
   const parsed = await parseStatement(session, normalizeLineEnds(statement), limit);
-  const sqliteAnswer = await askSqlite(session, buildQuestion(parsed, parsed.text));
-  const { verdict, reason } = judgeAnswers(session.refusalTables, parsed.parserAnswer, sqliteAnswer);
-  const reasons = [
-    ...(verdict === 'fault' ? [reason] : []),
+  const { text, parserAnswer } = parsed;
+  const sqliteAnswer = await askSqlite(session, buildQuestion(parsed, text));
+  const { verdict, reasons } = judgeAnswers(session.refusalTables, sqliteAnswer, parserAnswer);
+  const faults = [
     ...(await findPrintFaults(session, parsed, sqliteAnswer)),
     ...findSchemaTextFaults(parsed, sqliteAnswer),
-    ...(await findCompletenessFaults(session, parsed.text)),
+    ...(await findCompletenessFaults(session, text)),
   ];
+  const shown = [decodeStatement(text), ...formatAnswers(sqliteAnswer, parserAnswer)];
 
   return {
-    verdict: verdict,
-    parserAnswer: parsed.parserAnswer,
+    verdict: faults.length > 0 ? 'fault' : verdict,
+    text: [...reasons, ...faults, ...shown.map((line) => line.slice(0, SHOWN_LENGTH))].join('\n'),
+    parserAnswer: parserAnswer,
     sqliteAnswer: sqliteAnswer,
     hasSchemaText: parsed.hasSchemaText,
     isInSchema: isInSchema(parsed, sqliteAnswer),
-    faults: reasons.map((entry) => describeFault(parsed, sqliteAnswer, entry)),
   };
-};
-
-const expectNoFaults = (judgements) =>
-{
-  const faults = judgements.flatMap((judgement) => judgement.faults);
-  assert.equal(faults.length, 0, `${faults.length} faults:\n\n${faults.slice(0, SHOWN_FAULTS).join('\n\n')}`);
 };
 
 // seedStep is the step that says where the statements come from.
@@ -267,14 +226,7 @@ const checkStatements = async (session, statements, seedStep) =>
 
   // Each fault names its statement, so the commands of the last one say nothing more.
   session.restartSteps(seedStep);
-  expectNoFaults(judgements);
-  const countVerdict = (verdict) => judgements.filter((judgement) => judgement.verdict === verdict).length;
-  const otherFaultCount = countVerdict('refused for another fault');
-  const refusedCount = otherFaultCount + countVerdict('refused');
-  assert.ok(
-    otherFaultCount <= MOST_OTHER_FAULTS * refusedCount,
-    `sqlite3 names another fault than parse for ${otherFaultCount} of ${refusedCount} refused statements`,
-  );
+  expectSameVerdicts(judgements, MOST_OTHER_FAULTS);
 
   return judgements;
 };
@@ -292,12 +244,11 @@ const checkCorpus = async (bench) =>
   );
 };
 
-const checkMutatedStatements = async (bench, seed) =>
+const checkMutatedStatements = async (bench, { seed, random }) =>
 {
   const session = await openSession(bench);
   const corpus = await askForCorpus(session.syntax);
   const source = createMutationSource(corpus.map((entry) => entry.statement));
-  const random = createRandom(seed);
   const statements = Array.from({ length: MUTATED_COUNT }, () =>
     joinLinesBehindSemicolon(buildMutatedStatement(random, source)),
   );
@@ -314,9 +265,9 @@ const checkLimit = async (session, growth, value, limit) =>
   {
     const statement = hexToStatement(await askForValue(session.syntax, `growth ${growth.index} ${count}`));
     const judgement = await judgeStatement(session, statement, limit);
-    expectNoFaults([judgement]);
-    const { parserAnswer, sqliteAnswer } = judgement;
-    const programs = findLimitedPrograms(session.refusalTables, growth.message, parserAnswer, sqliteAnswer);
+    expectNoDifferences(pickTexts([judgement], 'fault'));
+    const { sqliteAnswer, parserAnswer } = judgement;
+    const programs = findLimitedPrograms(session.refusalTables, growth.message, sqliteAnswer, parserAnswer);
     assert.ok(['both', 'neither'].includes(programs), `${programs} keeps to ${subject} for the count ${count}`);
     limitedPrograms.push(programs);
   }
@@ -379,8 +330,5 @@ export const syntaxCases = [
   { name: 'syntax: every message of parse has a statement that is refused with it', run: checkRefusalTable },
   { name: 'syntax: the statements of the corpus', run: checkCorpus },
   { name: 'syntax: statements around each limit', run: checkLimits },
-  ...[0, 1, 2, 3].map((seed) => ({
-    name: `syntax: ${MUTATED_COUNT} mutated statements, seed ${seed}`,
-    run: (bench) => checkMutatedStatements(bench, seed),
-  })),
+  ...createSeedCases(`syntax: ${MUTATED_COUNT} mutated statements`, [0, 1, 2, 3], checkMutatedStatements),
 ];

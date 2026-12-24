@@ -1,0 +1,300 @@
+#![dialect(Rust)]
+
+//! Stars, written out. `selectExpander` in `select.c`.
+
+use rattlebell__sqlite_syntax::{Expression, Limit, Name, ResultColumn, ResultColumnKind, Span, Text};
+
+use crate::bind::from::ExpandedSource;
+use crate::bind::join::keeps_right;
+use crate::bind::result_name::unique_names;
+use crate::binder::{Binder, ColumnOrigin, ColumnRole, NameTarget, VisibleColumn};
+use crate::definition::names::{joined_name, known_text, NameKey, ROWID_NAMES};
+use crate::error::name::NameFault;
+use crate::error::query::QueryFault;
+use crate::error::{SchemaError, SchemaErrorKind};
+
+/// A column of a result.
+pub(crate) enum ExpandedColumn<'a> {
+    Written {
+        expression: &'a Expression,
+        alias: Option<&'a Name>,
+        /// The text that names it without an alias. The values of VALUES have none.
+        text: Option<Span>,
+    },
+    /// A column that a star gives.
+    Star(StarColumn),
+}
+
+/// A column of a source that a star gives.
+pub(crate) struct StarColumn {
+    /// The place of the source.
+    pub(crate) source: usize,
+    /// The place of the column in it, or `None` for its rowid.
+    pub(crate) column: Option<usize>,
+    pub(crate) name: Text,
+    /// The name of the result.
+    alias: Text,
+    pub(crate) search: StarSearch,
+    /// Where the star stands, or `None` for one that SQLite makes up.
+    pub(crate) star: Option<Span>,
+}
+
+/// How SQLite comes to the column, since it writes a name for each and looks that up.
+#[derive(Clone, Copy)]
+pub(crate) enum StarSearch {
+    /// Nothing else can be meant.
+    Place,
+    /// By its name with that of its source and its database, which two sources can share.
+    Qualified,
+    /// By its name alone, which a RIGHT or FULL JOIN makes one with that of another source, and which several of the joined
+    /// sources in parentheses can have.
+    Name,
+}
+
+/// The columns of joined sources in parentheses.
+pub(crate) struct JoinedColumns<'a> {
+    pub(crate) expanded: Vec<ExpandedColumn<'a>>,
+    pub(crate) visible: Vec<VisibleColumn>,
+}
+
+impl<'a> JoinedColumns<'a> {
+    /// Adds a column that the query over the sources takes from this one of them.
+    fn add(&mut self, source: usize, column: Option<usize>, search: StarSearch, visible: VisibleColumn) {
+        let name = visible.name.clone();
+        let column = StarColumn { source, column, name: name.clone(), alias: name, search, star: None };
+        self.expanded.push(ExpandedColumn::Star(column));
+        self.visible.push(visible);
+    }
+
+    /// Gives each column a name that no other one has. One that comes again behind one that USING shares is left out.
+    fn make_unique(&mut self) {
+        let names = self.visible.iter().map(|column| Some(column.name.clone())).collect();
+        let unique = unique_names(names, |place| self.visible[place].role == ColumnRole::Shared);
+        for ((column, name), is_repeated) in self.visible.iter_mut().zip(unique.names).zip(unique.repeats_shared) {
+            column.name = name;
+            column.is_left_out |= is_repeated;
+        }
+    }
+}
+
+impl<'a> ExpandedColumn<'a> {
+    pub(crate) fn of_value(expression: &'a Expression) -> ExpandedColumn<'a> {
+        ExpandedColumn::Written { expression, alias: None, text: None }
+    }
+
+    /// The name that `AS` or a star gives it.
+    pub(crate) fn alias(&self) -> Option<&Text> {
+        match self {
+            ExpandedColumn::Written { alias, .. } => alias.map(|alias| alias.text()),
+            ExpandedColumn::Star(star) => Some(&star.alias),
+        }
+    }
+}
+
+impl<'a> Binder<'a> {
+    /// The columns of a result with each star written out. SQLite goes on behind a star that means nothing, and shows the
+    /// last fault.
+    pub(crate) fn expand_stars(
+        &mut self,
+        columns: &'a [ResultColumn],
+        sources: &[ExpandedSource<'a>],
+    ) -> Result<Vec<ExpandedColumn<'a>>, SchemaError> {
+        let mut expanded = Vec::with_capacity(columns.len());
+        let mut fault: Option<SchemaErrorKind> = None;
+        for column in columns {
+            match &column.kind {
+                ResultColumnKind::Expression { expression, alias } => {
+                    let text = Some(column.span);
+                    expanded.push(ExpandedColumn::Written { expression, alias: alias.as_ref(), text });
+                }
+                ResultColumnKind::All => {
+                    if !self.expand_star(None, star_of(column), sources, &mut expanded)? {
+                        fault = Some(QueryFault::NoTables.into());
+                    }
+                }
+                ResultColumnKind::AllOf(table) => {
+                    if !self.expand_star(Some(table), star_of(column), sources, &mut expanded)? {
+                        fault = Some(NameFault::NoSuchTable { database: None, table: table.text().clone() }.into());
+                    }
+                }
+            }
+            self.check_column_count(expanded.len())?;
+        }
+        match fault {
+            Some(fault) => Err(fault.into()),
+            None => Ok(expanded),
+        }
+    }
+
+    /// `*` over these sources, which nobody wrote.
+    pub(crate) fn expand_whole_star(
+        &mut self,
+        sources: &[ExpandedSource<'a>],
+    ) -> Result<Vec<ExpandedColumn<'a>>, SchemaError> {
+        let mut expanded = Vec::new();
+        self.expand_star(None, None, sources, &mut expanded)?;
+        self.check_column_count(expanded.len())?;
+        Ok(expanded)
+    }
+
+    pub(crate) fn check_column_count(&self, count: usize) -> Result<(), SchemaError> {
+        if count > self.environment.settings.limits.get(Limit::Columns) as usize {
+            return Err(QueryFault::TooManyColumns.into());
+        }
+        Ok(())
+    }
+
+    /// Adds the columns of one star, and gives whether it means any source.
+    fn expand_star(
+        &mut self,
+        table: Option<&'a Name>,
+        star: Option<Span>,
+        sources: &[ExpandedSource<'a>],
+        expanded: &mut Vec<ExpandedColumn<'a>>,
+    ) -> Result<bool, SchemaError> {
+        let settings = &self.environment.settings;
+        let has_long_names = settings.has_full_column_names && !settings.has_short_column_names;
+        let last_right = sources.iter().rposition(|source| keeps_right(source.visible.join));
+        let is_renaming = self.is_renaming();
+        let mut is_known = false;
+        for (place, source) in sources.iter().enumerate() {
+            let is_joined = source.visible.is_joined;
+            if !is_joined && table.is_some_and(|table| !source.visible.is_named(table.text())) {
+                continue;
+            }
+            self.charge(source.visible.columns.len())?;
+            self.note_star_table(source, table);
+            let own_search = search_of(sources, place, is_renaming);
+            let is_left_of_right = last_right.is_some_and(|right| place < right);
+            for (column, visible) in source.visible.columns.iter().enumerate() {
+                let is_of_table = match table.filter(|_| is_joined) {
+                    Some(table) => {
+                        visible.origin.as_ref().is_some_and(|origin| origin.table.eq_ignore_case(table.text()))
+                    }
+                    None => true,
+                };
+                let is_left_out = table.is_none() && visible.is_left_out;
+                if visible.role == ColumnRole::Rowid || !is_of_table || visible.is_hidden || is_left_out {
+                    continue;
+                }
+                is_known = true;
+                let name = &visible.name;
+                if place > 0 && table.is_none() && source.shares(name) {
+                    continue;
+                }
+                let is_shared_later =
+                    || sources[place + 1..].iter().any(|later| later.shares(name));
+                // SQLite writes the name of the source before every one in a text that it reads for ALTER TABLE.
+                let search = if is_left_of_right && table.is_none() && !is_renaming && is_shared_later() {
+                    StarSearch::Name
+                } else {
+                    own_search
+                };
+                let alias = if has_long_names { joined_name(&source.label(), name) } else { name.clone() };
+                let column = StarColumn { source: place, column: Some(column), name: name.clone(), alias, search, star };
+                expanded.push(ExpandedColumn::Star(column));
+            }
+        }
+        Ok(is_known)
+    }
+
+    /// Notes the table before the dot of `table.*`, for ALTER TABLE.
+    fn note_star_table(&mut self, source: &ExpandedSource<'a>, written: Option<&'a Name>) {
+        if let (Some(written), Some(table)) = (written, &source.visible.table) {
+            // An alias stays as it is when the table is renamed.
+            if !source.visible.has_alias && written.text().eq_ignore_case(&table.name) {
+                self.note_name(written.span(), || NameTarget::Table(table.clone()));
+            }
+        }
+    }
+
+    /// The columns that the query over joined sources in parentheses has: each one that USING shares, all of the
+    /// sources, and their rowids, still with the names from their sources. `SF_NestedFrom` in SQLite.
+    pub(crate) fn joined_columns(&self, sources: &[ExpandedSource<'a>]) -> JoinedColumns<'a> {
+        let is_renaming = self.is_renaming();
+        let mut joined = JoinedColumns { expanded: Vec::new(), visible: Vec::new() };
+        for (place, source) in sources.iter().enumerate() {
+            let next = sources.get(place + 1);
+            let search = search_of(sources, place, is_renaming);
+            for name in next.iter().flat_map(|next| &next.visible.using) {
+                let shared = VisibleColumn {
+                    role: ColumnRole::Shared,
+                    origin: Some(ColumnOrigin::of_shared(name)),
+                    ..VisibleColumn::named(name.clone())
+                };
+                joined.add(place, None, StarSearch::Name, shared);
+            }
+            let shares = |name: &Text| source.shares(name) || next.is_some_and(|next| next.shares(name));
+            let (database, label) = (self.database_name(&source.visible), source.label());
+            let origin_of = |name: &Text| Some(ColumnOrigin::new(&database, &label, name)).filter(|_| !is_renaming);
+            for (column, seen) in source.visible.columns.iter().enumerate() {
+                if seen.role == ColumnRole::Rowid || seen.is_hidden {
+                    continue;
+                }
+                let origin = if source.visible.is_joined && !is_renaming {
+                    seen.origin.clone()
+                } else {
+                    origin_of(&seen.name)
+                };
+                let is_left_out = !is_renaming && (shares(&seen.name) || seen.is_left_out);
+                let seen = VisibleColumn { role: ColumnRole::Ordinary, origin, is_left_out, ..seen.clone() };
+                joined.add(place, Some(column), search, seen);
+            }
+            if source.visible.has_rowid {
+                let is_free = |name: &&Text| source.visible.columns.find(&NameKey::new(name)).is_none();
+                // `sqlite3RowidAlias` in `expr.c` takes the first name of a rowid that is no column.
+                let rowids = ROWID_NAMES.map(known_text);
+                if let Some(name) = rowids.iter().find(is_free) {
+                    let seen = VisibleColumn {
+                        role: ColumnRole::Rowid,
+                        origin: origin_of(name),
+                        ..VisibleColumn::named(name.clone())
+                    };
+                    joined.add(place, None, search, seen);
+                }
+            }
+        }
+        joined.make_unique();
+        joined
+    }
+}
+
+/// Where the star of a result stands, which is the last character of it.
+fn star_of(column: &ResultColumn) -> Option<Span> {
+    Some(Span { start: column.span.end.saturating_sub(1), end: column.span.end })
+}
+
+/// How the columns of a source are looked up behind a star that gives them with the name of the source.
+fn search_of(sources: &[ExpandedSource<'_>], place: usize, is_renaming: bool) -> StarSearch {
+    let source = &sources[place];
+    if source.visible.is_joined {
+        // SQLite writes the name of a source only beside another one, or in a text it reads for ALTER TABLE.
+        return match &source.visible.name {
+            _ if sources.len() == 1 && !is_renaming => StarSearch::Name,
+            // Sources among the joined ones can have the alias too.
+            Some(_) => StarSearch::Qualified,
+            None => StarSearch::Place,
+        };
+    }
+    let Some(name) = &source.visible.name else {
+        return StarSearch::Place;
+    };
+    let database = |source: &ExpandedSource<'_>| source.visible.table.as_ref().map(|table| table.database);
+    let is_shared = sources.iter().enumerate().any(|(other_place, other)| {
+        let is_same = other.visible.is_named(name) && database(other) == database(source);
+        other_place != place && (is_same || other.visible.is_joined)
+    });
+    if is_shared { StarSearch::Qualified } else { StarSearch::Place }
+}
+
+impl ExpandedSource<'_> {
+    /// Its alias, or its name without one, or what SQLite calls a query without a name.
+    pub(crate) fn label(&self) -> Text {
+        self.visible.name.clone().unwrap_or_else(|| known_text(&format!("(subquery-{})", self.id.number())))
+    }
+
+    /// Whether USING or NATURAL makes a column of this name one with one before it.
+    fn shares(&self, name: &Text) -> bool {
+        self.visible.using.iter().any(|shared| shared.eq_ignore_case(name))
+    }
+}

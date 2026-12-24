@@ -1,0 +1,114 @@
+#![dialect(Rust)]
+
+//! `ALTER TABLE … RENAME COLUMN`. `sqlite3AlterRenameColumn` in `alter.c`.
+
+use rattlebell__sqlite_syntax::{Name, ObjectKind, Quoting, StatementKind, Text};
+
+use crate::alter::accesses::{
+    authorize_beside, authorize_quotes, authorize_test, RENAME_COLUMN, RENAME_COLUMN_IN_TEMPORARY,
+};
+use crate::alter::edit::replace_names;
+use crate::alter::joins::JoinOrder;
+use crate::alter::names::{Reach, TextNames};
+use crate::alter::rewrite::{is_free_name, is_view_or_trigger, Rewrite};
+use crate::alter::schema_text::SchemaText;
+use crate::alter::{find_column, refuse_rowid_name, Subject};
+use crate::binder::{Binder, NameTarget, NameUse, TableIdentity};
+use crate::change::Halt;
+use crate::definition::schema::SchemaRow;
+use crate::definition::table::ColumnIndex;
+use crate::error::alter::{AlterFault, RowidEdit, TableEdit};
+use crate::error::AlterStage;
+use crate::plan::SchemaPlan;
+
+/// The column that gets another name.
+struct RenamedColumn<'t> {
+    table: &'t TableIdentity,
+    column: ColumnIndex,
+    /// Its name so far.
+    name: &'t Text,
+}
+
+pub(super) fn rename_column<'a>(
+    binder: &mut Binder<'a>,
+    subject: &Subject<'a>,
+    column: &Name,
+    new_name: &Name,
+) -> Result<SchemaPlan, Halt> {
+    let database = subject.identity.database;
+    subject.check_alterable(binder)?;
+    let table = subject.ordinary_table(TableEdit::RenameColumn)?;
+    binder.authorize_alteration(&subject.identity, None)?.required()?;
+    let place = find_column(binder, table, column)?;
+    let mut permission = authorize_test(binder, database)?.and(authorize_quotes(binder, database)?);
+    refuse_rowid_name(table, column.text(), RowidEdit::RenameFrom)?;
+    refuse_rowid_name(table, new_name.text(), RowidEdit::RenameTo)?;
+    permission = permission
+        .and(binder.authorize_schema_rows(database, &RENAME_COLUMN)?)
+        .and(authorize_beside(binder, database, &RENAME_COLUMN_IN_TEMPORARY)?)
+        .and(authorize_test(binder, database)?);
+
+    let mut rewrite = Rewrite::new(binder, database);
+    rewrite.test(None, true)?;
+    rewrite.fix_quotes()?;
+    let renamed =
+        RenamedColumn { table: &subject.identity, column: place, name: &table.columns[place.position()].name };
+    let is_quoted = new_name.quoting() != Quoting::Bare;
+    let write = |text: &SchemaText<'_>, names: TextNames| {
+        renamed.check_joins(text, &names.uses)?;
+        let spans = names.uses.into_iter().filter(|name| renamed.is_meant_by(name)).map(|name| name.span);
+        Ok(replace_names(text.sql, spans.collect(), new_name.text(), is_quoted))
+    };
+    for reached in rewrite.databases() {
+        let is_meant = |row: &SchemaRow| {
+            if reached == database {
+                is_free_name(row) && (!row.is_kind(ObjectKind::Index) || row.table_name.as_ref() == Some(&table.name))
+            } else {
+                is_view_or_trigger(row)
+            }
+        };
+        rewrite.rename(reached, Reach::Whole, is_meant, |_| false, write)?;
+    }
+    rewrite.reload(AlterStage::Rename)?;
+    rewrite.test(Some(AlterStage::Rename), false)?;
+    let plan = rewrite.finish(binder);
+    permission.required()?;
+    Ok(plan)
+}
+
+impl RenamedColumn<'_> {
+    fn is_meant_by(&self, name: &NameUse) -> bool {
+        match &name.target {
+            NameTarget::Column { table, column } => *column == self.column && table.is_same(self.table),
+            _ => false,
+        }
+    }
+
+    /// Refuses a join that finds the column by its name, since that could then mean another one, or none.
+    /// `renameColumnJoinCheck` in `alter.c`.
+    fn check_joins(&self, text: &SchemaText<'_>, names: &[NameUse]) -> Result<(), AlterFault> {
+        let joins = names.iter().filter_map(|used| match &used.target {
+            NameTarget::JoinedColumn { name, is_natural, left, right } => {
+                let is_own = left.iter().chain(right).any(|table| table.is_same(self.table));
+                (is_own && name.eq_ignore_case(self.name)).then_some((used.span, *is_natural))
+            }
+            _ => None,
+        });
+        let joins: Vec<_> = joins.collect();
+        // Hardly any text has two, and only then their order counts.
+        let named = match joins[..] {
+            [(_, is_natural)] => Some(is_natural),
+            [] => None,
+            _ => JoinOrder::of(&text.statement).named(joins.into_iter()),
+        };
+        let Some(is_natural) = named else {
+            return Ok(());
+        };
+        let (object, name) = match &text.statement {
+            StatementKind::CreateTrigger(create) => (ObjectKind::Trigger, &create.name.name),
+            StatementKind::CreateView(create) => (ObjectKind::View, &create.name.name),
+            _ => return Ok(()),
+        };
+        Err(AlterFault::JoinedColumn { column: self.name.clone(), is_natural, object, name: name.text().clone() })
+    }
+}

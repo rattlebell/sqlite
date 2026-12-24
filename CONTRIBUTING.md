@@ -32,10 +32,12 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    No error holds a path or the content of a database, since both can be personal. `scripts/check.sh` holds the first
    two, and refuses the key `unsafeDependencies`, under which bell takes a dependency too.
 
-   The errors of `sqlite_syntax` and `sqlite_json` differ: they hold text of the statement, or the path that a function
-   of JSON was given, exactly where the message of SQLite does, since that message is what a program over SQLite shows
-   and compares. Whoever takes such an error treats it as it treats the statement or the argument, which can hold
-   personal data.
+   An error that carries the message of SQLite differs: it holds text of the statement, of the schema, or of an argument
+   exactly where that message does, since the message is what a program over SQLite shows and compares. Text of the
+   statement and of the schema may stand in its `Display`. Text of an argument, such as the path that a function of JSON
+   was given, stands in a field of its own, as in `CallError` of `sqlite_vm`, and `Display` and `Debug` leave it out. The
+   README of its package says so, and whoever takes such an error treats it as it treats the source of that text, which
+   can hold personal data.
 4. **Tests live in `tests/src/<name>.rt`**, outside the package folder, since a pack takes every allowed file below
    it. The module names no dialect: a submodule of `tests/src/main.rt` is in the Rust dialect with it, unless it
    names another, as `lawful.rt` does. Its `pub fn run()` checks known answers from the file format or the grammar of
@@ -58,6 +60,9 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    `crate::core::`. It writes no `super`, also not in `pub(super)`, which becomes `pub(crate)`, so that there is one
    form to search for. `scripts/check.sh` holds these edges. `fundamentals` has no such rule, since none of its packages
    does IO.
+
+   In `sqlite_schema` nearly all is decided over values, so it has no core: `src/reading.rt` alone does IO, and no other
+   file of the package names `rattlebell__sqlite_btree`. `scripts/check.sh` holds that too.
 
    The test program is a crate of its own, so a package whose decisions it tests writes `#[doc(hidden)]` and
    `pub mod core;` in its root. That module is no part of the API: the README of the package does not list it, and a
@@ -107,6 +112,10 @@ by a test, or compute it in a function. It leaves a crate undecided too at a tex
 A program that reaches `downcast` on a `Box<dyn Any>` gets no verdict either, because the library of Rattle holds that
 method unproved. The log names it as `alloc::object::unproved`. `downcast_ref` and `downcast_mut` are proved, so borrow
 the value through one of them.
+
+Nor does it prove that another crate reads a public field of a struct that recurs, such as a node of a tree, and has a
+private field beside it. The log names "a field of another crate's struct that has private ones". So the fields of such
+a struct are all public, or all private behind methods.
 
 ## The title of a pull request
 

@@ -1,0 +1,287 @@
+#![dialect(Rust)]
+
+//! What a change of the schema has to do, as values. This package carries none of it out: whoever builds programs has one
+//! place for the order of the writes, and so has the schema.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{PageNumber, SchemaFormat, TextEncoding};
+use rattlebell__sqlite_syntax::{ObjectKind, Text};
+use rattlebell__sqlite_vm::DatabaseId;
+
+use crate::bound::change::{BoundDelete, BoundStep};
+use crate::bound::expression::BoundExpression;
+use crate::bound::query::BoundSelect;
+use crate::bound::table::{BoundIndex, BoundTable};
+use crate::catalog::Catalog;
+use crate::definition::schema::newest_format;
+use crate::definition::table::ColumnIndex;
+use crate::settings::SchemaSettings;
+use crate::words::kind_word;
+
+pub use crate::place::NewTreeId;
+
+/// What CREATE, DROP, or ALTER TABLE has to do. It is empty where IF EXISTS, IF NOT EXISTS, or the authorizer leaves
+/// nothing to do.
+#[derive(Debug, Clone, Default)]
+pub struct SchemaPlan {
+    /// The databases it changes: that of the object, and the temporary one where the change reaches its views or triggers.
+    pub databases: Vec<DatabaseChange>,
+}
+
+impl SchemaPlan {
+    /// The change of a database, which begins as nothing but the next cookie.
+    pub(crate) fn change_of(&mut self, catalog: &Catalog, database: DatabaseId) -> &mut DatabaseChange {
+        let known = self.databases.iter().position(|change| change.database == database);
+        let place = known.unwrap_or_else(|| {
+            self.databases.push(DatabaseChange::of(catalog, database));
+            self.databases.len() - 1
+        });
+        &mut self.databases[place]
+    }
+}
+
+/// What a statement has to do in one database, in the order of the fields. Once it is done, the schema has to be read
+/// again from its rows. Where SQLite takes another order, a field says so: only a statement that fails half way could show
+/// it, and that one is undone as a whole.
+#[derive(Debug, Clone)]
+pub struct DatabaseChange {
+    /// The database.
+    pub database: DatabaseId,
+    /// The root of the table that no other running statement of the connection may write to, or the statement fails as
+    /// locked. `OP_NoWriter`.
+    pub unwritten_table: Option<PageNumber>,
+    /// The rows that DROP TABLE deletes first while foreign keys are enforced. SQLite deletes the statistics of the table
+    /// before them.
+    pub implicit_delete: Option<ImplicitDelete>,
+    /// Changes of the tables SQLite keeps beside the schema: `sqlite_sequence` and `sqlite_stat1` to `sqlite_stat4`. For
+    /// DROP INDEX SQLite takes the row of the index out before its statistics.
+    pub steps: Vec<BoundStep>,
+    /// The format the header takes, where it needs a higher one or the database has none yet.
+    pub format: Option<SchemaFormat>,
+    /// The encoding the header takes, where the database has none yet.
+    pub encoding: Option<TextEncoding>,
+    /// The trees to make, in their order, which decides their roots.
+    pub new_trees: Vec<NewTree>,
+    /// The rows of the schema table that come, in their order, which decides their rowids. SQLite makes the tree of a row
+    /// right before the row. For a new table it writes an empty row first, and fills it once everything of the statement
+    /// but `sqlite_sequence` is done.
+    pub added_rows: Vec<AddedRow>,
+    /// The rows of the schema table that change.
+    pub changed_rows: Vec<ChangedRow>,
+    /// The rowids of the rows of the schema table that go.
+    pub removed_rows: Vec<i64>,
+    /// What has to hold for the rows that are there. Otherwise the statement fails and changes nothing.
+    pub checks: Vec<RowCheck>,
+    /// The message the statement fails with where a deferred violation of a foreign key is open. DROP CONSTRAINT has one
+    /// for a foreign key, since nothing could find that violation again without it.
+    pub open_violation_message: Option<Text>,
+    /// What happens to the rows of tables and indexes.
+    pub work: Vec<DataWork>,
+    /// The roots of the trees to drop, the largest first. In a database that vacuums itself, the last tree then moves into
+    /// the place of the dropped one, and the row of the schema table that names it follows.
+    pub dropped_trees: Vec<PageNumber>,
+    /// What a module has to be told. `xCreate` finds the new schema, since a module makes its own tables from there.
+    /// `xRename` finds the changed rows and has to rename each table that the module keeps for the virtual one, with ALTER
+    /// TABLE under `SchemaSettings::alters_tables_as_before`: `OP_VRename` in `vdbe.c`. `cookie` is written behind it, over
+    /// what those statements left.
+    pub module_call: Option<ModuleCall>,
+    /// The cookie of the schema from then on.
+    pub cookie: u32,
+}
+
+impl DatabaseChange {
+    /// Nothing but the next cookie of a database of the catalog.
+    pub(crate) fn of(catalog: &Catalog, database: DatabaseId) -> DatabaseChange {
+        let current_cookie = catalog.schema(database).map_or(0, |schema| schema.header().cookie);
+        DatabaseChange {
+            database,
+            unwritten_table: None,
+            implicit_delete: None,
+            steps: Vec::new(),
+            format: None,
+            encoding: None,
+            new_trees: Vec::new(),
+            added_rows: Vec::new(),
+            changed_rows: Vec::new(),
+            removed_rows: Vec::new(),
+            checks: Vec::new(),
+            open_violation_message: None,
+            work: Vec::new(),
+            dropped_trees: Vec::new(),
+            module_call: None,
+            cookie: current_cookie.wrapping_add(1),
+        }
+    }
+
+    /// Makes a tree.
+    pub(crate) fn add_tree(&mut self, has_rowids: bool) -> NewTreeId {
+        let id = NewTreeId::new(self.new_trees.len());
+        self.new_trees.push(NewTree { id, has_rowids });
+        id
+    }
+
+    /// Sets the format and the encoding of a database that has none yet, as its first table, view, or virtual table does.
+    /// `sqlite3StartTable` in `build.c`.
+    pub(crate) fn begin_schema(&mut self, catalog: &Catalog, settings: &SchemaSettings) {
+        if let Some(format) = missing_format(catalog, self.database, settings) {
+            self.format = Some(format);
+            // Every database of a connection has the encoding of the main one.
+            self.encoding = catalog.schema(DatabaseId::MAIN).map(|schema| schema.header().encoding);
+        }
+    }
+}
+
+/// The format that the first table gives a database, or `None` where it has one. A database without a page has none, nor
+/// has one whose header was written for something else, such as `PRAGMA user_version`.
+fn missing_format(catalog: &Catalog, database: DatabaseId, settings: &SchemaSettings) -> Option<SchemaFormat> {
+    let header = catalog.schema(database)?.header();
+    if header.page_count > 0 && header.format.get() > 0 {
+        return None;
+    }
+    if settings.creates_legacy_format { SchemaFormat::new(1).ok() } else { Some(newest_format()) }
+}
+
+/// The format of a database for what a statement puts into it.
+pub(crate) fn format_of(catalog: &Catalog, database: DatabaseId, settings: &SchemaSettings) -> SchemaFormat {
+    let current = catalog.schema(database).map(|schema| schema.header().format);
+    missing_format(catalog, database, settings).or(current).unwrap_or(newest_format())
+}
+
+/// The DELETE of every row that DROP TABLE begins with while foreign keys are enforced. `sqlite3FkDropTable` in `fkey.c`.
+#[derive(Debug, Clone)]
+pub struct ImplicitDelete {
+    /// The deletion. It sets off the actions of foreign keys, and no trigger.
+    pub delete: BoundDelete,
+    /// Whether it is left out while no deferred violation is open. So it is for a table that no foreign key points to: that
+    /// its rows go can close a violation and opens none.
+    pub needs_open_violation: bool,
+    /// Whether the statement fails right behind it for an immediate violation that it opened. It is judged before the
+    /// schema changes. Under `PRAGMA defer_foreign_keys` every violation waits for the end of the transaction.
+    pub is_judged_at_once: bool,
+}
+
+/// A tree to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NewTree {
+    /// What the rest of the plan names it by.
+    pub id: NewTreeId,
+    /// Whether its entries have rowids. An index and a table WITHOUT ROWID have none.
+    pub has_rowids: bool,
+}
+
+/// A row that comes into the schema table.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AddedRow {
+    /// What the row defines. `type_word` is what the column `type` holds for it.
+    pub object: ObjectKind,
+    /// The column `name`.
+    pub name: Text,
+    /// The column `tbl_name`.
+    pub table_name: Text,
+    /// The column `rootpage`: the root of a new tree, or 0.
+    pub root: Option<NewTreeId>,
+    /// The column `sql`.
+    pub sql: Option<Text>,
+}
+
+impl AddedRow {
+    /// The row of an object with no root yet. `table` is the table of an index or a trigger, and `None` for a table or a
+    /// view, whose own name stands in both columns.
+    pub(crate) fn of(object: ObjectKind, name: &Text, table: Option<&Text>, sql: Option<&Text>) -> AddedRow {
+        AddedRow {
+            object,
+            name: name.clone(),
+            table_name: table.unwrap_or(name).clone(),
+            root: None,
+            sql: sql.cloned(),
+        }
+    }
+
+    /// The column `type`: `table`, `index`, `view`, or `trigger`.
+    pub fn type_word(&self) -> &'static str {
+        kind_word(self.object)
+    }
+
+    pub(crate) fn with_root(self, tree: NewTreeId) -> AddedRow {
+        AddedRow { root: Some(tree), ..self }
+    }
+}
+
+/// A row of the schema table that changes. Its root stays.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChangedRow {
+    /// Its rowid.
+    pub rowid: i64,
+    /// The column `name` from then on.
+    pub name: Option<Text>,
+    /// The column `tbl_name` from then on.
+    pub table_name: Option<Text>,
+    /// The column `sql` from then on.
+    pub sql: Option<Text>,
+}
+
+/// What no row of a table may be like.
+#[derive(Debug, Clone)]
+pub struct RowCheck {
+    /// The table, as it was before the statement, or with the column that ADD COLUMN gives it where the check is about that
+    /// column. The present rows then hold nothing for it, so it has its default there.
+    pub table: Arc<BoundTable>,
+    /// What is true for a row that is in the way, over `RowReference::OwnRow`, or `None` where every row is.
+    pub fault: Option<BoundExpression>,
+    /// The message the statement fails with.
+    pub message: Text,
+}
+
+/// Work on the rows of a table.
+#[derive(Debug, Clone)]
+pub enum DataWork {
+    /// Fills a new index from its table.
+    FillIndex {
+        /// The table.
+        table: Arc<BoundTable>,
+        /// The index.
+        index: Box<BoundIndex>,
+        /// Its tree.
+        tree: NewTreeId,
+    },
+    /// Fills a new table with the rows of a query.
+    FillTable {
+        /// The table.
+        table: Arc<BoundTable>,
+        /// The query.
+        query: Box<BoundSelect>,
+        /// Its tree.
+        tree: NewTreeId,
+    },
+    /// Writes every record of a table without one of its columns.
+    RemoveColumn {
+        /// The table, as it was before the statement.
+        table: Arc<BoundTable>,
+        /// The column.
+        column: ColumnIndex,
+    },
+}
+
+/// What the module of a virtual table has to be told.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ModuleCall {
+    /// The table comes, `xCreate`.
+    Create {
+        /// Its name.
+        table: Text,
+    },
+    /// The table goes, `xDestroy`.
+    Destroy {
+        /// Its name.
+        table: Text,
+    },
+    /// The table gets another name, `xRename`.
+    Rename {
+        /// Its name before.
+        table: Text,
+        /// Its new name.
+        new_name: Text,
+    },
+}

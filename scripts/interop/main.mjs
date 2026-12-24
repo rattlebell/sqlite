@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 
 import { openBench, shortenAroundDifference } from './bench.mjs';
+import { changeCases } from './cases/changes.mjs';
 import { damageCases } from './cases/damage.mjs';
 import { aggregateCases } from './cases/functions/aggregates.mjs';
 import { dateCases } from './cases/functions/dates.mjs';
@@ -22,7 +23,9 @@ import { logCases } from './cases/logs.mjs';
 import { pageCases } from './cases/pages.mjs';
 import { programCases } from './cases/programs.mjs';
 import { rowCases } from './cases/rows.mjs';
+import { schemaCases } from './cases/schema.mjs';
 import { sortingCases } from './cases/sorting.mjs';
+import { statementCases } from './cases/statements.mjs';
 import { syntaxCases } from './cases/syntax.mjs';
 import { valueCases } from './cases/values.mjs';
 import { walCases } from './cases/wal.mjs';
@@ -54,6 +57,9 @@ const cases = [
   ...jsonAggregateCases,
   ...jsonStatementCases,
   ...jsonTableCases,
+  ...schemaCases,
+  ...statementCases,
+  ...changeCases,
 ];
 
 // A case is { name, run }, where run takes a bench and throws where an answer is not what it has to be.

@@ -1,0 +1,463 @@
+#![dialect(Rust)]
+
+//! What the binding of a statement goes along with: the catalog, the names in reach, and what the parts of the statement
+//! share. The files below `bind` add to `Binder` what each kind of clause means.
+
+mod known;
+mod name_use;
+mod query_stack;
+mod reach;
+mod row_work;
+mod scope;
+mod text;
+mod visible;
+mod windows;
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_syntax::{ObjectName, ParseErrorKind, Span, Text};
+use rattlebell__sqlite_vm::{DatabaseId, DatabaseUse, WriteIntent};
+
+use crate::bound::change::BoundRowProgram;
+use crate::bound::expression::BoundCollation;
+use crate::bound::query::BoundCommonTable;
+use crate::bound::{QueryId, SourceId};
+use crate::catalog::Catalog;
+use crate::definition::names::NameKey;
+use crate::definition::schema::DatabaseAccess;
+use crate::definition::table::Relation;
+use crate::definition::virtual_table::DeclaredTable;
+use crate::definition::DefinedExpression;
+use crate::depth::MAXIMUM_DEPTH;
+use crate::environment::Environment;
+use crate::error::name::NameFault;
+use crate::error::{SchemaError, SchemaErrorKind};
+use crate::settings::SIZE_LIMIT;
+
+pub(crate) use known::{KnownCatalog, ViewDescription};
+pub(crate) use name_use::{NameTarget, NameUse};
+pub(crate) use query_stack::{QueryHeights, QueryStack};
+pub(crate) use reach::{FoundTable, Reach};
+pub(crate) use row_work::{KeyAction, OpenProgram, ProgramKey, RowTask, RowWork};
+pub(crate) use scope::{NamedResult, Place, Scope};
+pub(crate) use text::{SourceText, TextOwner};
+pub(crate) use visible::{
+    ColumnOrigin, ColumnRole, TableIdentity, TableKey, VisibleColumn, VisibleColumns, VisibleSource,
+};
+pub(crate) use windows::{NamedWindows, WindowParts};
+
+pub(crate) struct Binder<'a> {
+    pub(crate) catalog: &'a Catalog,
+    pub(crate) environment: Environment<'a>,
+    pub(crate) known: KnownCatalog,
+    /// The text that is bound right now: the statement, or one of the schema that it reads.
+    pub(crate) text: SourceText<'a>,
+    /// The expression of a definition that is bound right now. The definitions of the schema keep the texts of their
+    /// expressions alone, so that a place in one is looked up here and not in `text`.
+    pub(crate) defined: Option<&'a DefinedExpression>,
+    /// The queries around what is bound right now, the innermost one last.
+    pub(crate) scopes: Vec<Scope>,
+    pub(crate) common_tables: Vec<BoundCommonTable>,
+    pub(crate) row_programs: Vec<BoundRowProgram>,
+    /// What each name of the text means, for ALTER TABLE. `None` for a statement, which nobody rewrites.
+    pub(crate) names: Option<Vec<NameUse>>,
+    /// Off while SQLite asks nobody, such as for the columns of a view.
+    pub(crate) asks_authorizer: bool,
+    uses: Vec<DatabaseUse>,
+    /// Whether the statement reads every database, since it reads a virtual table that says so of itself.
+    reads_every_database: bool,
+    /// Whether it does so outside of the programs that its rows set off, and then writes every database once it writes one.
+    writes_every_database: bool,
+    /// The first fault that SQLite finds only once it writes the program, and so after every one in a name.
+    late_fault: Option<LateFault>,
+    /// The fault that SQLite finds in the types of what the sources of the queries give. It goes through them once it knows
+    /// every name and before it writes any program, whether anybody needs the value of the query or not.
+    /// `sqlite3SelectAddTypeInfo` in `select.c`.
+    pub(crate) type_fault: Option<Box<SchemaError>>,
+    /// Whether SQLite looks at the operands behind the one that brought the last error, whose faults then replace it.
+    pub(crate) looks_past_fault: bool,
+    /// How many levels are around what is bound right now, those of the queries and views around it too: `within_levels`.
+    pub(crate) depth: u32,
+    pub(crate) queries: QueryStack<'a>,
+    pub(crate) row_work: RowWork<'a>,
+    source_count: u32,
+    query_count: u32,
+    size: u32,
+}
+
+/// A fault that SQLite finds only once it writes the program.
+pub(crate) struct LateFault {
+    pub(crate) error: Box<SchemaError>,
+    /// How many scopes were around the aggregate or the window function that it is in an operand of. SQLite computes these
+    /// on their own, before the expressions of their query, so that it counts even where nobody needs their value.
+    aggregate_depth: Option<usize>,
+}
+
+/// What a name in a FROM clause, or of the target of a change, stands for.
+pub(crate) enum Located<'a> {
+    /// Something of the schema.
+    Stored { database: DatabaseId, relation: &'a Relation },
+    /// A table that stands under this name with no CREATE.
+    Eponymous(DeclaredTable),
+}
+
+/// What was around a text before `Binder::within_text` went on in another one.
+struct OuterText<'a> {
+    text: SourceText<'a>,
+    names: Option<Vec<NameUse>>,
+    reach: Reach<'a>,
+    inner_heights: QueryHeights,
+}
+
+impl<'a> Located<'a> {
+    /// The database it is in, and its name there. A table with no CREATE counts to the main database, under the name that
+    /// is written.
+    pub(crate) fn place(&self, written: &'a Text) -> (DatabaseId, &'a Text) {
+        match self {
+            Located::Stored { database, relation } => (*database, relation.name()),
+            Located::Eponymous(_) => (DatabaseId::MAIN, written),
+        }
+    }
+}
+
+impl<'a> Binder<'a> {
+    pub(crate) fn new(text: SourceText<'a>, catalog: &'a Catalog, environment: Environment<'a>) -> Binder<'a> {
+        Binder {
+            catalog,
+            environment,
+            known: KnownCatalog::default(),
+            text,
+            defined: None,
+            scopes: Vec::new(),
+            common_tables: Vec::new(),
+            row_programs: Vec::new(),
+            names: None,
+            asks_authorizer: true,
+            uses: Vec::new(),
+            reads_every_database: false,
+            writes_every_database: false,
+            late_fault: None,
+            type_fault: None,
+            looks_past_fault: false,
+            depth: 0,
+            queries: QueryStack::default(),
+            row_work: RowWork::default(),
+            source_count: 0,
+            query_count: 0,
+            size: 0,
+        }
+    }
+
+    /// Goes on with the next text that ALTER TABLE reads for its names. What the binder found of the catalog stays, and all
+    /// else begins anew. The measure of a statement counts there for what the views in the texts add to them, since the
+    /// texts themselves are as large as the schema is.
+    pub(crate) fn begin_text(&mut self, text: SourceText<'a>) {
+        let own_size = u32::try_from(text.bytes.len()).unwrap_or(u32::MAX);
+        *self = Binder {
+            known: std::mem::take(&mut self.known),
+            names: Some(Vec::new()),
+            asks_authorizer: false,
+            size: self.size.saturating_sub(own_size),
+            ..Binder::new(text, self.catalog, self.environment)
+        };
+    }
+
+    /// Binds within another text, such as that of a view, which sees no common table of the text around it. What ALTER
+    /// TABLE wants to know of the names stays with that one too.
+    pub(crate) fn within_text<T>(&mut self, text: SourceText<'a>, bind: impl FnOnce(&mut Binder<'a>) -> T) -> T {
+        // Views may nest deep, so what is around each of them stays off the stack.
+        let outer = Box::new(OuterText {
+            text: std::mem::replace(&mut self.text, text),
+            names: self.names.take(),
+            reach: std::mem::take(&mut self.queries.reach),
+            inner_heights: std::mem::take(&mut self.queries.inner_heights),
+        });
+        let bound = bind(self);
+        let outer = *outer;
+        self.text = outer.text;
+        self.names = outer.names;
+        self.queries.reach = outer.reach;
+        self.queries.inner_heights = outer.inner_heights;
+        bound
+    }
+
+    /// Binds what SQLite looks at without a question to the authorizer.
+    pub(crate) fn without_asking<T>(&mut self, bind: impl FnOnce(&mut Binder<'a>) -> T) -> T {
+        let asked = std::mem::replace(&mut self.asks_authorizer, false);
+        let bound = bind(self);
+        self.asks_authorizer = asked;
+        bound
+    }
+
+    /// Binds within one more scope and gives it back with all that came by. The outermost one ends with the late faults of
+    /// all that was bound in it.
+    pub(crate) fn within_scope<T>(
+        &mut self,
+        scope: Scope,
+        bind: impl FnOnce(&mut Binder<'a>) -> Result<T, SchemaError>,
+    ) -> Result<(T, Scope), SchemaError> {
+        self.scopes.push(scope);
+        let depth = self.scopes.len();
+        let bound = bind(self);
+        debug_assert_eq!(self.scopes.len(), depth);
+        let scope = self.scopes.pop().unwrap_or_else(|| Scope::new(Place::Statement));
+        let bound = bound?;
+        self.raise_late_fault()?;
+        Ok((bound, scope))
+    }
+
+    /// Binds with one scope alone in reach, none of those around it, and gives the late fault of what is bound beside it.
+    pub(crate) fn within_scope_alone<T>(
+        &mut self,
+        scope: Scope,
+        bind: impl FnOnce(&mut Binder<'a>) -> T,
+    ) -> (T, Option<SchemaError>) {
+        let outer_scopes = std::mem::replace(&mut self.scopes, vec![scope]);
+        let outer_fault = self.late_fault.take();
+        let bound = bind(self);
+        self.scopes = outer_scopes;
+        let late_fault = std::mem::replace(&mut self.late_fault, outer_fault);
+        (bound, late_fault.map(|fault| *fault.error))
+    }
+
+    /// What the expression that is bound right now is part of.
+    pub(crate) fn place(&self) -> Place {
+        self.scopes.last().map_or(Place::Statement, |scope| scope.place)
+    }
+
+    /// Whether the text is read for the names that ALTER TABLE changes. SQLite then computes nothing ahead and takes
+    /// most calls as they are, `IN_RENAME_OBJECT`.
+    pub(crate) fn is_renaming(&self) -> bool {
+        self.names.is_some()
+    }
+
+    /// Notes a fault that SQLite finds only once it writes the program. Any other fault goes before it, and of several of
+    /// this kind the first one counts. For a text that ALTER TABLE reads SQLite writes no program.
+    pub(crate) fn note_late_fault(&mut self, fault: SchemaError) {
+        if !self.is_renaming() && self.late_fault.is_none() {
+            self.late_fault = Some(LateFault { error: Box::new(fault), aggregate_depth: None });
+        }
+    }
+
+    /// Notes that the late fault is in an operand of an aggregate or a window function of the query with the scope at this
+    /// place, unless it is one from before.
+    pub(crate) fn mark_fault_in_aggregate(&mut self, owner: usize, had_late_fault: bool) {
+        if let Some(fault) = self.late_fault.as_mut().filter(|_| !had_late_fault) {
+            fault.aggregate_depth = Some(owner + 1);
+        }
+    }
+
+    pub(crate) fn has_late_fault(&self) -> bool {
+        self.late_fault.is_some()
+    }
+
+    /// Takes the late fault out, for whoever binds what SQLite may never write a program for.
+    pub(crate) fn take_late_fault(&mut self) -> Option<LateFault> {
+        self.late_fault.take()
+    }
+
+    /// The late fault of an operand whose value nobody needs, if it counts all the same.
+    pub(crate) fn fault_of_unread(&self, fault: Option<LateFault>) -> Option<LateFault> {
+        fault.filter(|fault| fault.aggregate_depth == Some(self.scopes.len()))
+    }
+
+    /// Puts back what `take_late_fault` gave, or what is left of it, in place of what was noted since.
+    pub(crate) fn restore_late_fault(&mut self, fault: Option<LateFault>) {
+        self.late_fault = fault;
+    }
+
+    /// Ends with the late fault, if nothing more is bound around.
+    pub(crate) fn raise_late_fault(&mut self) -> Result<(), SchemaError> {
+        if self.scopes.is_empty() { self.end_late_faults() } else { Ok(()) }
+    }
+
+    /// Ends with the late fault, where SQLite writes the program of the parts so far.
+    pub(crate) fn end_late_faults(&mut self) -> Result<(), SchemaError> {
+        self.end_type_faults()?;
+        self.take_late_fault().map_or(Ok(()), |fault| Err(*fault.error))
+    }
+
+    /// Ends with the fault in the types, where SQLite knows every name of a query with no other around it.
+    pub(crate) fn end_type_faults(&mut self) -> Result<(), SchemaError> {
+        self.type_fault.take().map_or(Ok(()), |fault| Err(*fault))
+    }
+
+    /// Notes that something names a row of the scope at this place, so that every scope inside of it depends on it.
+    pub(crate) fn mark_correlation(&mut self, owner: usize) {
+        for scope in self.scopes.iter_mut().skip(owner + 1) {
+            scope.is_correlated = true;
+        }
+    }
+
+    /// Whether the text comes from the schema, where neither a parameter nor each function may stand.
+    pub(crate) fn is_from_schema(&self) -> bool {
+        self.text.owner.is_some()
+    }
+
+    /// An error at a place of the text that is bound right now. SQLite gives a place for the statement alone.
+    pub(crate) fn error_at(&self, kind: impl Into<SchemaErrorKind>, span: Span) -> SchemaError {
+        if self.is_from_schema() {
+            kind.into().into()
+        } else {
+            SchemaError::at(kind, span.start)
+        }
+    }
+
+    /// What stands at a place of an expression that is bound right now, as it is written.
+    pub(crate) fn written_at(&self, span: Span) -> Option<Text> {
+        let (source, start) = match self.defined {
+            Some(defined) => (defined.text.as_bytes(), defined.start),
+            None => (self.text.bytes, 0),
+        };
+        source.get(span.start.checked_sub(start)?..span.end.checked_sub(start)?).and_then(Text::new)
+    }
+
+    /// Counts what is bound, and refuses a statement that grows past every measure.
+    pub(crate) fn charge(&mut self, count: usize) -> Result<(), SchemaError> {
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        self.size = self.size.saturating_add(count);
+        if self.size > SIZE_LIMIT {
+            return Err(SchemaErrorKind::TooLarge.into());
+        }
+        Ok(())
+    }
+
+    /// Goes on as many levels deeper, and refuses what would not fit on the stack. Whatever calls itself on its way through
+    /// a statement passes here each time.
+    pub(crate) fn within_levels<T>(
+        &mut self,
+        levels: u32,
+        bind: impl FnOnce(&mut Binder<'a>) -> Result<T, Box<SchemaError>>,
+    ) -> Result<T, Box<SchemaError>> {
+        if self.depth + levels > MAXIMUM_DEPTH {
+            return Err(Box::new(ParseErrorKind::TreeTooDeep { maximum: MAXIMUM_DEPTH }.into()));
+        }
+        self.depth += levels;
+        let bound = bind(self);
+        self.depth -= levels;
+        bound
+    }
+
+    /// How much was bound so far. It grows with every expression, so it tells whether something came before or after.
+    pub(crate) fn size(&self) -> u32 {
+        self.size
+    }
+
+    pub(crate) fn next_source(&mut self) -> SourceId {
+        self.source_count += 1;
+        SourceId(self.source_count - 1)
+    }
+
+    pub(crate) fn next_query(&mut self) -> QueryId {
+        self.query_count += 1;
+        QueryId(self.query_count - 1)
+    }
+
+    /// The collation of a name. One that is not there is an error only once something compares by it.
+    pub(crate) fn collation(&mut self, name: &Text) -> Arc<BoundCollation> {
+        let collations = self.environment.collations;
+        let bound = self.known.collations.entry(NameKey::new(name)).or_insert_with(|| {
+            Arc::new(BoundCollation { name: name.clone(), collation: collations.find(name) })
+        });
+        bound.clone()
+    }
+
+    /// Notes that the statement reads a database.
+    pub(crate) fn mark_read(&mut self, database: DatabaseId) {
+        self.mark_use(database, false);
+    }
+
+    /// Notes that the statement writes a database.
+    pub(crate) fn mark_write(&mut self, database: DatabaseId) {
+        self.mark_use(database, true);
+    }
+
+    /// Notes that the statement takes this lock on every database at once, whatever its schema is by then. One that can
+    /// only be read is read. `sqlite3BeginTransaction` in `build.c`.
+    pub(crate) fn mark_every_write(&mut self, intent: WriteIntent) {
+        let uses = self.catalog.databases().map(|(database, schema)| {
+            let write = (schema.access() == DatabaseAccess::ReadWrite).then_some(intent);
+            DatabaseUse { database, write, schema_cookie: None }
+        });
+        self.uses = uses.collect();
+    }
+
+    /// Notes that the statement goes over the rows of a virtual table, which may use every database.
+    /// `sqlite3VtabUsesAllSchemas` in `where.c`.
+    pub(crate) fn mark_virtual_read(&mut self, table: &DeclaredTable) {
+        // Where only the columns of a view are looked for, SQLite writes no program that reads the table.
+        if table.declaration().uses_every_database() && !self.queries.is_describing {
+            self.reads_every_database = true;
+            // SQLite asks whether the program at hand writes, and it notes the writes of a trigger with the statement.
+            self.writes_every_database |= !self.row_work.is_in_program();
+        }
+    }
+
+    fn mark_use(&mut self, database: DatabaseId, writes: bool) {
+        let write = writes.then_some(WriteIntent::Reserved);
+        if let Some(known) = self.uses.iter_mut().find(|known| known.database == database) {
+            known.write = known.write.or(write);
+            return;
+        }
+        let schema_cookie = self.catalog.schema(database).map(|schema| schema.header().cookie);
+        self.uses.push(DatabaseUse { database, write, schema_cookie });
+    }
+
+    /// The databases the statement uses, in the order of their numbers. One that can only be read counts as written too
+    /// where every one is, so that the statement fails once it runs, as `sqlite3BeginWriteOperation` in `build.c` has it.
+    pub(crate) fn take_uses(&mut self) -> Vec<DatabaseUse> {
+        if self.reads_every_database {
+            let writes = self.writes_every_database && self.uses.iter().any(|known| known.write.is_some());
+            let catalog = self.catalog;
+            for (database, _) in catalog.databases() {
+                self.mark_use(database, writes);
+            }
+        }
+        let mut uses = std::mem::take(&mut self.uses);
+        uses.sort_by_key(|known| known.database);
+        uses
+    }
+
+    /// Notes what a name of the text means, where somebody wants to know.
+    pub(crate) fn note_name(&mut self, span: Span, target: impl FnOnce() -> NameTarget) {
+        if let Some(names) = &mut self.names {
+            names.push(NameUse { span, target: target() });
+        }
+    }
+
+    /// What the name of a table or a view stands for. `sqlite3LocateTable` in `build.c`, with the rule of `attach.c` that
+    /// a text of the schema stays in its own database.
+    pub(crate) fn locate_relation(&mut self, name: &ObjectName) -> Result<Located<'a>, SchemaError> {
+        let database = name.schema.as_ref().map(|schema| schema.text());
+        let catalog = self.catalog;
+        let home = self.text.file_owner();
+        if let (Some(owner), Some(database)) = (home, database) {
+            if catalog.find_database(database) != Some(owner.database) {
+                let fault = NameFault::ForeignDatabase {
+                    object: owner.object,
+                    name: owner.name.clone(),
+                    database: database.clone(),
+                };
+                return Err(fault.into());
+            }
+        }
+        let home_name = home.and_then(|owner| catalog.schema(owner.database)).map(|schema| schema.name());
+        let located = self.find_located(home_name.or(database), name.name.text())?;
+        if let Located::Stored { database, .. } = located {
+            self.mark_read(database);
+        }
+        Ok(located)
+    }
+
+    /// The search of `locate_relation` alone, in the database that is written or in all of them, which notes nothing as
+    /// read.
+    pub(crate) fn find_located(&self, database: Option<&Text>, name: &Text) -> Result<Located<'a>, SchemaError> {
+        if let Some((database, relation)) = self.catalog.find_relation(database, name) {
+            return Ok(Located::Stored { database, relation });
+        }
+        if let Some(table) = self.environment.find_eponymous(name)? {
+            return Ok(Located::Eponymous(table));
+        }
+        Err(NameFault::NoSuchTable { database: database.cloned(), table: name.clone() }.into())
+    }
+}

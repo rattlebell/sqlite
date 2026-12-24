@@ -1,0 +1,703 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::ops::Deref;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{Collation, Value};
+use rattlebell__sqlite_functions::FunctionDefinition;
+use rattlebell__sqlite_syntax::{Direction, FrameExclusion, FrameUnit, NullsPosition, RaiseAction, Text};
+use rattlebell__sqlite_vm::{Affinity, BinaryOperator, Comparison, UnaryOperator};
+
+use crate::bound::query::{BoundCore, BoundSelect, BoundSourceKind, OrderedValue};
+use crate::bound::{QueryId, SourceId};
+use crate::definition::names::truth_of;
+use crate::definition::table::{ColumnIndex, Table};
+use crate::depth::{
+    AGGREGATE_LEVELS, CASE_LEVELS, INNER_QUERY_LEVELS, OPERATION_LEVELS, SIMPLE_LEVELS, SOURCE_QUERY_LEVELS,
+    WINDOW_LEVELS,
+};
+use crate::error::name::NameFault;
+use crate::error::SchemaError;
+
+/// An expression in which every name is bound.
+#[derive(Debug, Clone)]
+pub struct BoundExpression {
+    /// What it is.
+    pub kind: BoundExpressionKind,
+    /// The type it prefers when it is compared, or `None` where it has none, which is not the same as `Blob`.
+    pub affinity: Option<Affinity>,
+    /// What it brings to the collation of a comparison, or `None` where it leaves that to the other side.
+    pub collation: Option<ExpressionCollation>,
+    /// How it is written, where SQLite tells two expressions of one meaning apart by that, as `sqlite3ExprCompare` in
+    /// `expr.c` does with `u.zToken`: `1.0` is not `1.00` for it, and neither serves an index over the other one. It is
+    ///
+    /// - of a number its digits with the minus before them, but `None` for an integer from 0 to 2147483647, which counts
+    ///   by its value alone,
+    /// - of a blob the whole of it, as in `x'00FF'`,
+    /// - of `true` and `false` the word, also of the one behind `IS`,
+    /// - of a parameter its name, or `?` without one,
+    /// - of a CAST the name of the type.
+    pub token: Option<Text>,
+}
+
+/// The kinds of bound expressions.
+#[derive(Debug, Clone)]
+pub enum BoundExpressionKind {
+    /// A constant. A text is UTF-8, whatever the encoding of the database is.
+    Literal(Value),
+    /// A parameter, by the number `sqlite3_bind` takes.
+    Parameter(u32),
+    /// A column of a row.
+    Column(BoundColumn),
+    /// An operator before its operand.
+    Unary {
+        /// The operator.
+        operator: UnaryOperator,
+        /// The operand.
+        operand: Box<BoundExpression>,
+    },
+    /// `-x`. A number with a minus before it is a literal.
+    Negate(Box<BoundExpression>),
+    /// `+x`, which is x but no column, so that no index serves it.
+    Plus(Box<BoundExpression>),
+    /// An operator between its operands.
+    Binary {
+        /// The operator.
+        operator: BinaryOperator,
+        /// The operand before it.
+        left: Box<BoundExpression>,
+        /// The operand behind it.
+        right: Box<BoundExpression>,
+    },
+    /// Two values or two rows of one length, compared.
+    Comparison(Box<BoundComparison>),
+    /// Whether a value is NULL.
+    NullTest {
+        /// The value.
+        operand: Box<BoundExpression>,
+        /// Whether it is true for what is not NULL.
+        is_negated: bool,
+    },
+    /// `x BETWEEN low AND high`, which computes x once.
+    Between(Box<BoundBetween>),
+    /// `x IN (…)`. With one constant in the parentheses it is a `Comparison`, as SQLite has it.
+    In(Box<BoundIn>),
+    /// `EXISTS (SELECT …)`
+    Exists(Box<BoundSubquery>),
+    /// `(SELECT …)`: the first row, or NULL without one. With several columns it is a row value.
+    Subquery(Box<BoundSubquery>),
+    /// The call of a function that takes the arguments of one row, or of one the planner writes out.
+    Call(Box<BoundCall>),
+    /// The call of a function over the rows of a group.
+    Aggregate(Box<BoundAggregate>),
+    /// The call of a function with OVER.
+    Window(Box<BoundWindowCall>),
+    /// The call of a function the connection does not have, in the definition of a table or an index. It is an error only
+    /// once the planner needs its value: `NameFault::UnknownFunction`.
+    MissingFunction {
+        /// The name.
+        name: Text,
+    },
+    /// An expression of a definition that SQLite takes and refuses with this fault once a statement needs its value, such
+    /// as a CHECK that is a row value. A read of the table never needs it, so the planner raises the fault, which has a
+    /// place only where the statement itself holds the definition.
+    Refused(Box<SchemaError>),
+    /// `CASE … END`
+    Case(Box<BoundCase>),
+    /// `CAST(x AS type)`
+    Cast {
+        /// The operand.
+        operand: Box<BoundExpression>,
+        /// What it becomes.
+        affinity: Affinity,
+    },
+    /// `x COLLATE name`, which is x with another `BoundExpression::collation`, but no column, so that only an index of
+    /// this collation serves it.
+    Collate(Box<BoundExpression>),
+    /// A row value: two expressions or more.
+    Row(Vec<BoundExpression>),
+    /// `RAISE(…)`
+    Raise(BoundRaise),
+}
+
+/// Whether SQLite keeps an integer without a sign as 32 bits. `sqlite3GetInt32` in `util.c`.
+pub(crate) fn is_small(value: i64) -> bool {
+    (0..=i64::from(i32::MAX)).contains(&value)
+}
+
+/// Where an expression stands inside of another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Position {
+    /// How many levels it takes down to it, its own among them, by the measure of `crate::depth`.
+    pub(crate) depth: u32,
+    /// Whether one of them is a query.
+    pub(crate) is_in_query: bool,
+}
+
+/// What is left to look at inside of an expression.
+enum Part<'t> {
+    Expression(&'t BoundExpression),
+    Select(&'t BoundSelect),
+}
+
+/// The parts that are left to look at.
+struct OpenParts<'t> {
+    parts: Vec<(Part<'t>, Position)>,
+    /// Where the parts stand that are added next.
+    position: Position,
+}
+
+impl BoundExpression {
+    /// An expression that brings nothing to a comparison.
+    pub(crate) fn plain(kind: BoundExpressionKind) -> BoundExpression {
+        BoundExpression { kind, affinity: None, collation: None, token: None }
+    }
+
+    /// A text that no COLLATE stands behind.
+    pub(crate) fn text(bytes: &[u8]) -> BoundExpression {
+        BoundExpression::plain(BoundExpressionKind::Literal(Value::Text(bytes.to_vec())))
+    }
+
+    /// `true` or `false`, which is 1 or 0 and still not the number. `sqlite3ExprIdToTrueFalse` in `expr.c`.
+    pub(crate) fn of_truth(is_true: bool, word: &Text) -> BoundExpression {
+        let kind = BoundExpressionKind::Literal(Value::Integer(i64::from(is_true)));
+        BoundExpression { token: Some(word.clone()), ..BoundExpression::plain(kind) }
+    }
+
+    /// What `x IS true` asks x for, where this is `true` or `false` and no other number.
+    pub(crate) fn as_truth(&self) -> Option<bool> {
+        match &self.kind {
+            BoundExpressionKind::Literal(Value::Integer(_)) => self.token.as_ref().and_then(truth_of),
+            _ => None,
+        }
+    }
+
+    /// Whether it is a number that counts by its value alone, `EP_IntValue` in SQLite.
+    pub(crate) fn is_small_integer(&self) -> bool {
+        self.token.is_none()
+            && matches!(&self.kind, BoundExpressionKind::Literal(Value::Integer(value)) if is_small(*value))
+    }
+
+    /// The expressions right below it in their order, without those of its query.
+    pub(crate) fn operands(&self) -> Vec<&BoundExpression> {
+        match &self.kind {
+            BoundExpressionKind::Literal(_)
+            | BoundExpressionKind::Parameter(_)
+            | BoundExpressionKind::Column(_)
+            | BoundExpressionKind::Exists(_)
+            | BoundExpressionKind::Subquery(_)
+            | BoundExpressionKind::MissingFunction { .. }
+            | BoundExpressionKind::Refused(_)
+            | BoundExpressionKind::Raise(BoundRaise::Ignore) => Vec::new(),
+            BoundExpressionKind::Unary { operand, .. }
+            | BoundExpressionKind::Negate(operand)
+            | BoundExpressionKind::Plus(operand)
+            | BoundExpressionKind::NullTest { operand, .. }
+            | BoundExpressionKind::Cast { operand, .. }
+            | BoundExpressionKind::Collate(operand)
+            | BoundExpressionKind::Raise(BoundRaise::Error { message: operand, .. }) => vec![&**operand],
+            BoundExpressionKind::Binary { left, right, .. } => vec![&**left, &**right],
+            BoundExpressionKind::Comparison(comparison) => vec![&comparison.left, &comparison.right],
+            BoundExpressionKind::Between(between) => vec![&between.operand, &between.low, &between.high],
+            BoundExpressionKind::In(membership) => {
+                let values = match &membership.set {
+                    BoundInSet::List(values) => &values[..],
+                    BoundInSet::Query(_) => &[],
+                };
+                std::iter::once(&membership.operand).chain(values).collect()
+            }
+            BoundExpressionKind::Call(call) => call.arguments.iter().collect(),
+            BoundExpressionKind::Aggregate(call) => {
+                call.arguments.iter().chain(values_of(&call.order_by)).chain(&call.filter).collect()
+            }
+            BoundExpressionKind::Window(call) => {
+                let window = &call.window;
+                let distances = [&window.frame.start, &window.frame.end].into_iter().filter_map(|bound| bound.distance());
+                let terms = values_of(&window.partition_by).chain(values_of(&window.order_by));
+                call.arguments.iter().chain(&call.filter).chain(terms).chain(distances).collect()
+            }
+            BoundExpressionKind::Case(case) => {
+                let branches = case.branches.iter().flat_map(|branch| [&branch.when, &branch.then]);
+                case.operand.iter().chain(branches).chain(&case.otherwise).collect()
+            }
+            BoundExpressionKind::Row(values) => values.iter().collect(),
+        }
+    }
+
+    /// The room that it takes on the stack, without that of its query and of its operands: as many levels as its binding.
+    fn levels(&self) -> u32 {
+        match &self.kind {
+            BoundExpressionKind::Literal(_)
+            | BoundExpressionKind::Parameter(_)
+            | BoundExpressionKind::Column(_)
+            | BoundExpressionKind::Unary { .. }
+            | BoundExpressionKind::Negate(_)
+            | BoundExpressionKind::Plus(_)
+            | BoundExpressionKind::NullTest { .. }
+            | BoundExpressionKind::Exists(_)
+            | BoundExpressionKind::Subquery(_)
+            | BoundExpressionKind::MissingFunction { .. }
+            | BoundExpressionKind::Refused(_)
+            | BoundExpressionKind::Cast { .. }
+            | BoundExpressionKind::Collate(_)
+            | BoundExpressionKind::Raise(_) => SIMPLE_LEVELS,
+            BoundExpressionKind::Binary { .. }
+            | BoundExpressionKind::Comparison(_)
+            | BoundExpressionKind::Between(_)
+            | BoundExpressionKind::In(_)
+            | BoundExpressionKind::Call(_)
+            | BoundExpressionKind::Row(_) => OPERATION_LEVELS,
+            BoundExpressionKind::Case(_) => CASE_LEVELS,
+            BoundExpressionKind::Aggregate(_) => OPERATION_LEVELS + AGGREGATE_LEVELS,
+            BoundExpressionKind::Window(_) => OPERATION_LEVELS + WINDOW_LEVELS,
+        }
+    }
+
+    /// Its query, where it is one or looks into one.
+    fn subquery(&self) -> Option<&BoundSubquery> {
+        match &self.kind {
+            BoundExpressionKind::Exists(subquery) | BoundExpressionKind::Subquery(subquery) => Some(&**subquery),
+            BoundExpressionKind::In(membership) => match &membership.set {
+                BoundInSet::Query(subquery) => Some(subquery),
+                BoundInSet::List(_) => None,
+            },
+            BoundExpressionKind::Literal(_)
+            | BoundExpressionKind::Parameter(_)
+            | BoundExpressionKind::Column(_)
+            | BoundExpressionKind::Unary { .. }
+            | BoundExpressionKind::Negate(_)
+            | BoundExpressionKind::Plus(_)
+            | BoundExpressionKind::Binary { .. }
+            | BoundExpressionKind::Comparison(_)
+            | BoundExpressionKind::NullTest { .. }
+            | BoundExpressionKind::Between(_)
+            | BoundExpressionKind::Call(_)
+            | BoundExpressionKind::Aggregate(_)
+            | BoundExpressionKind::Window(_)
+            | BoundExpressionKind::MissingFunction { .. }
+            | BoundExpressionKind::Refused(_)
+            | BoundExpressionKind::Case(_)
+            | BoundExpressionKind::Cast { .. }
+            | BoundExpressionKind::Collate(_)
+            | BoundExpressionKind::Row(_)
+            | BoundExpressionKind::Raise(_) => None,
+        }
+    }
+
+    /// Calls `meet` for this expression and for each one inside of it, those of its queries too: first what is around, and
+    /// of the operands beside each other the last one first. It needs no stack, however deep they nest.
+    pub(crate) fn try_for_each<Stop>(
+        &self,
+        meet: impl FnMut(&BoundExpression, Position) -> Result<(), Stop>,
+    ) -> Result<(), Stop> {
+        self.try_for_each_part(|expression| expression, meet)
+    }
+
+    /// Goes through them as `try_for_each` does, where `pick` gives the expression that stands in for each one, such as a
+    /// part of it.
+    pub(crate) fn try_for_each_part<Stop>(
+        &self,
+        pick: impl Fn(&BoundExpression) -> &BoundExpression,
+        mut meet: impl FnMut(&BoundExpression, Position) -> Result<(), Stop>,
+    ) -> Result<(), Stop> {
+        let position = Position { depth: 0, is_in_query: false };
+        let mut open = OpenParts { parts: vec![(Part::Expression(self), position)], position };
+        while let Some((part, position)) = open.parts.pop() {
+            match part {
+                Part::Expression(expression) => {
+                    let expression = pick(expression);
+                    open.position = Position { depth: position.depth + expression.levels(), ..position };
+                    meet(expression, open.position)?;
+                    open.add_operands(expression);
+                }
+                Part::Select(select) => {
+                    open.position = Position { is_in_query: true, ..position };
+                    open.add_select(select);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'t> OpenParts<'t> {
+    fn add(&mut self, expression: &'t BoundExpression) {
+        self.parts.push((Part::Expression(expression), self.position));
+    }
+
+    fn add_all(&mut self, expressions: impl IntoIterator<Item = &'t BoundExpression>) {
+        for expression in expressions {
+            self.add(expression);
+        }
+    }
+
+    fn add_operands(&mut self, expression: &'t BoundExpression) {
+        self.add_all(expression.operands());
+        if let Some(subquery) = expression.subquery() {
+            self.add_query(&subquery.query, INNER_QUERY_LEVELS);
+        }
+    }
+
+    fn add_query(&mut self, select: &'t BoundSelect, levels: u32) {
+        let position = Position { depth: self.position.depth + levels, ..self.position };
+        self.parts.push((Part::Select(select), position));
+    }
+
+    fn add_select(&mut self, select: &'t BoundSelect) {
+        self.add_core(&select.first);
+        for compound in &select.compounds {
+            self.add_core(&compound.core);
+        }
+        for term in &select.order_by {
+            if let OrderedValue::Expression(expression) = &term.value {
+                self.add(expression);
+            }
+        }
+        if let Some(limit) = &select.limit {
+            self.add(&limit.count);
+            self.add_all(&limit.offset);
+        }
+    }
+
+    fn add_core(&mut self, core: &'t BoundCore) {
+        let query = match core {
+            BoundCore::Values { rows, .. } => return rows.iter().for_each(|row| self.add_all(row)),
+            BoundCore::Query(query) => query,
+        };
+        for source in &query.sources {
+            self.add_all(&source.conditions);
+            match &source.kind {
+                BoundSourceKind::Virtual { arguments, .. } => self.add_all(arguments),
+                BoundSourceKind::Query { query, .. } => self.add_query(query, SOURCE_QUERY_LEVELS),
+                BoundSourceKind::Table { .. } | BoundSourceKind::Recursive(_) => {}
+            }
+        }
+        self.add_all(&query.results);
+        self.add_all(&query.filter);
+        self.add_terms(&query.group_by);
+        self.add_all(&query.having);
+    }
+
+    fn add_terms(&mut self, terms: &'t [SortTerm]) {
+        self.add_all(values_of(terms));
+    }
+}
+
+fn values_of(terms: &[SortTerm]) -> impl Iterator<Item = &BoundExpression> {
+    terms.iter().map(|term| &term.expression)
+}
+
+/// The collation an expression brings to a comparison.
+#[derive(Debug, Clone)]
+pub struct ExpressionCollation {
+    /// The collation.
+    pub collation: Arc<BoundCollation>,
+    /// Whether COLLATE names it, which goes before the collation of a column on the other side.
+    pub is_explicit: bool,
+}
+
+/// A collation a statement names, or one of its columns.
+#[derive(Debug, Clone)]
+pub struct BoundCollation {
+    /// The name. An index serves an order or a comparison whose collation has the same one, but for the case of A to Z.
+    pub name: Text,
+    /// The collation, or `None` where the connection has none of that name. That is an error only once something
+    /// compares by it.
+    pub collation: Option<Collation>,
+}
+
+impl BoundCollation {
+    /// The collation to compare by, or `no such collation sequence`.
+    pub fn require(&self) -> Result<&Collation, SchemaError> {
+        self.collation.as_ref().ok_or_else(|| NameFault::NoSuchCollation { collation: self.name.clone() }.into())
+    }
+}
+
+/// A column of a row, or the rowid of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundColumn {
+    /// Which row.
+    pub row: RowReference,
+    /// What of it.
+    pub field: RowField,
+}
+
+/// The rows an expression can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RowReference {
+    /// The current row of a source, of this query or of one around it.
+    Source(SourceId),
+    /// The row that the definition of a table speaks of: in a CHECK, a generated column, or a term of an index.
+    OwnRow,
+    /// `OLD` of a trigger, and the row a DELETE returns.
+    Old,
+    /// `NEW` of a trigger, and the row an INSERT or an UPDATE returns.
+    New,
+    /// `excluded`: the row an upsert could not insert.
+    Excluded,
+}
+
+/// What of a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RowField {
+    /// Its rowid, also where a column is another name of it.
+    Rowid,
+    /// A column of the table, or of the result of the query, that gives the rows.
+    Column(ColumnIndex),
+}
+
+impl RowField {
+    /// What holds a column of a table.
+    pub(crate) fn of(table: &Table, column: ColumnIndex) -> RowField {
+        if table.rowid_alias() == Some(column) { RowField::Rowid } else { RowField::Column(column) }
+    }
+}
+
+/// How two values of a comparison are made comparable.
+#[derive(Debug, Clone)]
+pub struct ComparisonRule {
+    /// What both are converted by first, or `None` for not at all.
+    pub affinity: Option<Affinity>,
+    /// What their texts compare by.
+    pub collation: Arc<BoundCollation>,
+}
+
+/// Two values or two rows, compared.
+#[derive(Debug, Clone)]
+pub struct BoundComparison {
+    /// The operator.
+    pub operator: Comparison,
+    /// The operand before it.
+    pub left: BoundExpression,
+    /// The operand behind it.
+    pub right: BoundExpression,
+    /// One rule for each pair of values: a single one, unless both sides are rows.
+    pub rules: Vec<ComparisonRule>,
+}
+
+/// `x BETWEEN low AND high`
+#[derive(Debug, Clone)]
+pub struct BoundBetween {
+    /// What is compared.
+    pub operand: BoundExpression,
+    /// The lower end, which is included.
+    pub low: BoundExpression,
+    /// How the operand compares with it, one rule for each pair of values.
+    pub low_rules: Vec<ComparisonRule>,
+    /// The upper end, which is included.
+    pub high: BoundExpression,
+    /// How the operand compares with it, one rule for each pair of values.
+    pub high_rules: Vec<ComparisonRule>,
+    /// Whether NOT stands before BETWEEN.
+    pub is_negated: bool,
+}
+
+/// `x IN (…)`
+#[derive(Debug, Clone)]
+pub struct BoundIn {
+    /// What is looked for.
+    pub operand: BoundExpression,
+    /// Where.
+    pub set: BoundInSet,
+    /// Whether NOT stands before IN.
+    pub is_negated: bool,
+    /// How they compare, one rule for each value of the operand.
+    pub rules: Vec<ComparisonRule>,
+}
+
+/// Where `IN` looks.
+#[derive(Debug, Clone)]
+pub enum BoundInSet {
+    /// A list of values.
+    List(Vec<BoundExpression>),
+    /// A query. `x IN table` is one over all columns of the table, and `(a, b) IN ((1, 2), (3, 4))` is VALUES.
+    Query(Box<BoundSubquery>),
+}
+
+/// A query inside an expression.
+#[derive(Debug, Clone)]
+pub struct BoundSubquery {
+    /// The query.
+    pub query: BoundSelect,
+    /// Whether it names a row of a query around it, so that its result can differ from row to row.
+    pub is_correlated: bool,
+}
+
+/// The function of a call, which reads as the `FunctionDefinition` it had when the statement was prepared.
+#[derive(Clone)]
+pub struct BoundFunction(Arc<FunctionDefinition>);
+
+impl BoundFunction {
+    pub(crate) fn of(definition: &FunctionDefinition) -> BoundFunction {
+        BoundFunction(Arc::new(definition.clone()))
+    }
+}
+
+impl Deref for BoundFunction {
+    type Target = FunctionDefinition;
+
+    fn deref(&self) -> &FunctionDefinition {
+        &self.0
+    }
+}
+
+impl fmt::Debug for BoundFunction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("BoundFunction").field(&self.name()).finish()
+    }
+}
+
+/// The call of a function.
+#[derive(Debug, Clone)]
+pub struct BoundCall {
+    /// The function, which is an `Implementation::Scalar` or `Inline`.
+    pub function: BoundFunction,
+    /// The arguments. LIKE and its kin have the pattern first.
+    pub arguments: Vec<BoundExpression>,
+    /// Whether DISTINCT stands before them. The value is the same with it, but SQLite takes no such call for the same as
+    /// one without, such as that of an index.
+    pub is_distinct: bool,
+    /// What it compares by, where `FunctionProperties::uses_collation` says that it does.
+    pub collation: Option<Arc<BoundCollation>>,
+}
+
+/// The call of a function over the rows of a group.
+#[derive(Debug, Clone)]
+pub struct BoundAggregate {
+    /// The function, which is an `Implementation::Aggregate`.
+    pub function: BoundFunction,
+    /// The arguments.
+    pub arguments: Vec<BoundExpression>,
+    /// Whether DISTINCT stands before them, which then are one.
+    pub is_distinct: bool,
+    /// The order the rows go in.
+    pub order_by: Vec<SortTerm>,
+    /// The condition of FILTER.
+    pub filter: Option<BoundExpression>,
+    /// What it compares by, where `FunctionProperties::uses_collation` says that it does.
+    pub collation: Option<Arc<BoundCollation>>,
+    /// The query whose groups it goes over: the one it stands in, or one around it whose rows alone it names.
+    pub owner: QueryId,
+}
+
+/// The call of a function with OVER.
+#[derive(Debug, Clone)]
+pub struct BoundWindowCall {
+    /// The function, which is no `Implementation::Scalar` or `Inline`.
+    pub function: BoundFunction,
+    /// The arguments.
+    pub arguments: Vec<BoundExpression>,
+    /// The condition of FILTER.
+    pub filter: Option<BoundExpression>,
+    /// What it compares by, where `FunctionProperties::uses_collation` says that it does.
+    pub collation: Option<Arc<BoundCollation>>,
+    /// The rows it goes over. Calls that name the same window share it.
+    pub window: Arc<BoundWindow>,
+    /// Where the function stands in the text of the statement, in bytes, for the fault that names it where the call is
+    /// copied to a place that takes none. A call in a text of the schema has no such place.
+    pub offset: Option<usize>,
+}
+
+/// A window with all that it takes from the windows it builds on.
+#[derive(Debug, Clone)]
+pub struct BoundWindow {
+    /// The terms of PARTITION BY, each with its order.
+    pub partition_by: Vec<SortTerm>,
+    /// The terms of ORDER BY.
+    pub order_by: Vec<SortTerm>,
+    /// The frame, which is that of the function where SQLite sets it, such as for `row_number`.
+    pub frame: BoundFrame,
+}
+
+/// The rows of a partition that a window function sees.
+#[derive(Debug, Clone)]
+pub struct BoundFrame {
+    /// What the bounds count.
+    pub unit: FrameUnit,
+    /// Where it begins.
+    pub start: BoundFrameBound,
+    /// Where it ends.
+    pub end: BoundFrameBound,
+    /// What it leaves out.
+    pub exclusion: FrameExclusion,
+}
+
+/// An end of a frame.
+#[derive(Debug, Clone)]
+pub enum BoundFrameBound {
+    /// The first row of the partition as a start, and the last one as an end.
+    Unbounded,
+    /// `x PRECEDING`
+    Preceding(Box<BoundExpression>),
+    /// `CURRENT ROW`
+    CurrentRow,
+    /// `x FOLLOWING`
+    Following(Box<BoundExpression>),
+}
+
+impl BoundFrameBound {
+    fn distance(&self) -> Option<&BoundExpression> {
+        match self {
+            BoundFrameBound::Preceding(distance) | BoundFrameBound::Following(distance) => Some(&**distance),
+            BoundFrameBound::Unbounded | BoundFrameBound::CurrentRow => None,
+        }
+    }
+}
+
+/// `CASE … END`
+#[derive(Debug, Clone)]
+pub struct BoundCase {
+    /// What each WHEN is compared with. Without it each WHEN is a condition.
+    pub operand: Option<BoundExpression>,
+    /// The branches, at least one.
+    pub branches: Vec<BoundBranch>,
+    /// The value behind ELSE.
+    pub otherwise: Option<BoundExpression>,
+}
+
+/// A branch of CASE.
+#[derive(Debug, Clone)]
+pub struct BoundBranch {
+    /// The expression behind WHEN.
+    pub when: BoundExpression,
+    /// How it compares with the operand, one rule for each pair of values. Empty without an operand.
+    pub rules: Vec<ComparisonRule>,
+    /// The expression behind THEN.
+    pub then: BoundExpression,
+}
+
+/// `RAISE(…)`
+#[derive(Debug, Clone)]
+pub enum BoundRaise {
+    /// `RAISE(IGNORE)`
+    Ignore,
+    /// `RAISE(ABORT, message)` and its kin.
+    Error {
+        /// What happens to the changes.
+        action: RaiseAction,
+        /// The message.
+        message: Box<BoundExpression>,
+    },
+}
+
+/// A term of an order that is computed from the row: of a window, of an aggregate, or of a GROUP BY.
+#[derive(Debug, Clone)]
+pub struct SortTerm {
+    /// What it orders by.
+    pub expression: BoundExpression,
+    /// How.
+    pub order: SortOrder,
+}
+
+/// How the values of a term are ordered.
+#[derive(Debug, Clone)]
+pub struct SortOrder {
+    /// What texts compare by.
+    pub collation: Arc<BoundCollation>,
+    /// ASC or DESC.
+    pub direction: Direction,
+    /// NULLS FIRST or NULLS LAST, where it is written.
+    pub nulls: Option<NullsPosition>,
+}

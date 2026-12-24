@@ -1,0 +1,100 @@
+#![dialect(Rust)]
+
+use rattlebell__sqlite_syntax::{StatementKind, Text, TextSource};
+
+use crate::alter::plan_alter_table;
+use crate::bind::plain_rows_from;
+use crate::binder::{Binder, SourceText};
+use crate::catalog::Catalog;
+use crate::change::{
+    plan_create_index, plan_create_table, plan_create_trigger, plan_create_view, plan_create_virtual_table, plan_drop,
+    prepare_analyze, prepare_reindex, Halt,
+};
+use crate::environment::{Environment, SavepointOperation, TransactionOperation};
+use crate::error::SchemaError;
+use crate::plan::SchemaPlan;
+use crate::statement::{BoundStatement, PreparedStatement};
+
+/// What stands at the start of a text of SQL.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    /// The statement, or `None` where nothing but blanks, comments, and semicolons is left.
+    pub statement: Option<PreparedStatement>,
+    /// Where the next statement begins, behind the semicolon.
+    pub tail: usize,
+}
+
+/// Prepares the first statement of a text: parses it, finds what each name in it means, and works out what a change of
+/// the schema has to do. It changes nothing, not even the catalog. `sqlite3_prepare`, but for the plan of the query.
+pub fn prepare(text: &[u8], catalog: &Catalog, environment: &Environment<'_>) -> Result<Prepared, SchemaError> {
+    let parsed = environment.parse(text, TextSource::Caller)?;
+    let Some(statement) = parsed.statement else {
+        return Ok(Prepared { statement: None, tail: parsed.tail });
+    };
+    let schema_text = parsed.schema_text.unwrap_or_default();
+    // What stands behind the statement is no part of what it defines.
+    let source = SourceText {
+        plain_rows_from: plain_rows_from(&statement.kind),
+        ..SourceText::of_statement(text.get(..parsed.tail).unwrap_or(text), environment)
+    };
+    let mut binder = Binder::new(source, catalog, *environment);
+    let kind = prepare_kind(&mut binder, &statement.kind, &schema_text)?;
+    let prepared = PreparedStatement {
+        kind,
+        explain: statement.explain,
+        parameters: statement.parameters.clone(),
+        databases: binder.take_uses(),
+        common_tables: std::mem::take(&mut binder.common_tables),
+        row_programs: std::mem::take(&mut binder.row_programs),
+    };
+    Ok(Prepared { statement: Some(prepared), tail: parsed.tail })
+}
+
+/// `schema_text` is what the schema table holds of a CREATE statement, empty for any other one and for CREATE TABLE … AS
+/// SELECT.
+fn prepare_kind<'a>(
+    binder: &mut Binder<'a>,
+    kind: &'a StatementKind,
+    schema_text: &'a Text,
+) -> Result<BoundStatement, SchemaError> {
+    Ok(match kind {
+        StatementKind::Select(select) => BoundStatement::Select(Box::new(binder.prepare_select(select)?)),
+        StatementKind::Insert(insert) => match binder.prepare_insert(insert)? {
+            Some(insert) => BoundStatement::Insert(Box::new(insert)),
+            None => BoundStatement::Nothing,
+        },
+        StatementKind::Update(update) => BoundStatement::Update(Box::new(binder.prepare_update(update)?)),
+        StatementKind::Delete(delete) => BoundStatement::Delete(Box::new(binder.prepare_delete(delete)?)),
+        StatementKind::CreateTable(create) => schema_statement(plan_create_table(binder, create, schema_text))?,
+        StatementKind::CreateIndex(create) => schema_statement(plan_create_index(binder, create, schema_text))?,
+        StatementKind::CreateView(create) => schema_statement(plan_create_view(binder, create, schema_text))?,
+        StatementKind::CreateTrigger(create) => schema_statement(plan_create_trigger(binder, create, schema_text))?,
+        StatementKind::CreateVirtualTable(create) => {
+            schema_statement(plan_create_virtual_table(binder, create, schema_text))?
+        }
+        StatementKind::Drop(drop) => schema_statement(plan_drop(binder, drop))?,
+        StatementKind::AlterTable(alter) => schema_statement(plan_alter_table(binder, alter))?,
+        StatementKind::Reindex(name) => BoundStatement::Reindex(prepare_reindex(binder, name.as_ref())?),
+        StatementKind::Analyze(name) => BoundStatement::Analyze(Box::new(prepare_analyze(binder, name.as_ref())?)),
+        StatementKind::Begin(mode) => binder.prepare_begin(*mode)?,
+        StatementKind::Commit => binder.prepare_transaction(TransactionOperation::Commit)?,
+        StatementKind::Rollback => binder.prepare_transaction(TransactionOperation::Rollback)?,
+        StatementKind::Savepoint(name) => binder.prepare_savepoint(SavepointOperation::Begin, name)?,
+        StatementKind::Release(name) => binder.prepare_savepoint(SavepointOperation::Release, name)?,
+        StatementKind::RollbackTo(name) => binder.prepare_savepoint(SavepointOperation::Rollback, name)?,
+        StatementKind::Attach { file, schema, key } => binder.prepare_attach(file, schema, key.as_ref())?,
+        StatementKind::Detach(schema) => binder.prepare_detach(schema)?,
+        StatementKind::Vacuum { schema, into } => binder.prepare_vacuum(schema.as_ref(), into.as_ref())?,
+        StatementKind::Pragma { name, value } => binder.prepare_pragma(name, value.as_ref())?,
+    })
+}
+
+/// A change of the schema with its plan, which is empty where nothing is to be done.
+fn schema_statement(planned: Result<SchemaPlan, Halt>) -> Result<BoundStatement, SchemaError> {
+    let plan = match planned {
+        Ok(plan) => plan,
+        Err(Halt::NothingToDo) => SchemaPlan::default(),
+        Err(Halt::Fault(error)) => return Err(error),
+    };
+    Ok(BoundStatement::Schema(Box::new(plan)))
+}

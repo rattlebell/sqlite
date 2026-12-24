@@ -1,24 +1,19 @@
-// Statements made out of others by changes a seed repeats. A statement is a string of bytes, as questions.mjs has it.
+import { cutTokens } from './tokens.mjs';
 
-// Blanks and comments are tokens too, so that the tokens joined are the statement.
-const tokenPattern = new RegExp(
-  [
-    /\s+|--[^\n]*|\/\*[^]*?\*\//u,
-    /'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]/u,
-    /[\w$\u0080-\u00ff]+/u,
-    /->>|->|<<|>>|<=|>=|<>|!=|==|\|\||[^]/u,
-  ]
-    .map((pattern) => pattern.source)
-    .join('|'),
-  'gu',
-);
+// Statements made out of others by changes a seed repeats. A statement is a string of bytes, as questions.mjs has it.
 
 // What the mutations take from: the tokens of each statement, and every token there is, once.
 export const createMutationSource = (statements) =>
 {
-  const tokenLists = statements.map((statement) => statement.match(tokenPattern));
+  const tokenLists = statements.map(cutTokens);
 
   return { tokenLists: tokenLists, tokens: [...new Set(tokenLists.flat())] };
+};
+
+// The source of the mutations of these statements alone, which take their tokens from all of source.
+export const narrowMutationSource = (source, statements) =>
+{
+  return { tokenLists: statements.map(cutTokens), tokens: source.tokens };
 };
 
 const dropToken = (random, tokens) =>

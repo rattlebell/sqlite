@@ -1,0 +1,100 @@
+#![dialect(Rust)]
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_syntax::{CreateIndex, ObjectKind, Text};
+use rattlebell__sqlite_vm::DatabaseId;
+
+use crate::bind::{Definition, SchemaRowAccess};
+use crate::binder::{Binder, Located, TableIdentity};
+use crate::change::create_table::{home_of, new_definition};
+use crate::change::halt::Halt;
+use crate::define::{check_indexable, define_index, ComputedColumns, OwnColumns};
+use crate::definition::table::Relation;
+use crate::environment::Action;
+use crate::error::change::ChangeFault;
+use crate::error::definition::DefinitionFault;
+use crate::error::SchemaError;
+use crate::plan::{AddedRow, DataWork, SchemaPlan};
+use crate::protection::Protection;
+
+/// `CREATE INDEX`. `schema_text` is what the schema table holds of it. `sqlite3CreateIndex` in `build.c`.
+///
+/// Where the authorizer answers `Ignore` to any part of it, the whole is left undone. SQLite goes on without that part, and
+/// could leave an index that is empty.
+pub(crate) fn plan_create_index<'a>(
+    binder: &mut Binder<'a>,
+    create: &'a CreateIndex,
+    schema_text: &'a Text,
+) -> Result<SchemaPlan, Halt> {
+    binder.check_parsed_definition(Definition::Index(create))?;
+    let catalog = binder.catalog;
+    let database = home_of(binder, &create.name, None, create.table.text())?;
+    let located = find_target(binder, create, database)?;
+    let (_, table_name) = located.place(create.table.text());
+    let environment = binder.environment;
+    let protection = Protection::new(catalog, &environment, database);
+    if protection.is_kept(table_name) {
+        return Err(ChangeFault::NotIndexable { table: table_name.clone() }.into());
+    }
+    if let Located::Stored { relation, .. } = located {
+        check_indexable(relation.kind())?;
+    }
+    let Located::Stored { relation: Relation::Table(table), .. } = located else {
+        return Err(DefinitionFault::IndexOnVirtualTable.into());
+    };
+
+    let name = create.name.name.text();
+    protection.check_new_name(name)?;
+    let schema = catalog.schema(database).map(|schema| schema.name());
+    if catalog.find_relation(schema, name).is_some() {
+        return Err(ChangeFault::NameOfTable { name: name.clone() }.into());
+    }
+    if catalog.find_index(schema, name).is_some() {
+        if create.if_not_exists {
+            binder.mark_read(database);
+            return Err(Halt::NothingToDo);
+        }
+        return Err(DefinitionFault::AlreadyExists { object: ObjectKind::Index, name: name.clone() }.into());
+    }
+
+    let identity = TableIdentity { database, name: table.name.clone() };
+    binder.authorize_new_index(&identity, name)?.required()?;
+    let context = new_definition(binder, database);
+    let index = Arc::new(define_index(create, table, &mut OwnColumns::new(table), None, &context)?);
+    // SQLite fills the index as REINDEX does.
+    binder.authorize_schema_rows(database, &[SchemaRowAccess::Insert])?.required()?;
+    binder.authorize(Action::Reindex { index: name }, Some(database))?.required()?;
+    let bound = binder.bound_new_index(database, table, &index)?;
+    let table = binder.bound_table(database, table)?;
+    // It is filled at once, so what refuses a value of it refuses the statement.
+    ComputedColumns::of(&table).check_index(&bound, &binder.environment.settings.limits)?;
+    binder.mark_write(database);
+
+    let mut plan = SchemaPlan::default();
+    let change = plan.change_of(catalog, database);
+    change.unwritten_table = table.table.root;
+    let tree = change.add_tree(false);
+    let row = AddedRow::of(ObjectKind::Index, &index.name, Some(&index.table), Some(schema_text));
+    change.added_rows.push(row.with_root(tree));
+    change.work.push(DataWork::FillIndex { table, index: Box::new(bound), tree });
+    Ok(plan)
+}
+
+/// What the index is over. An index stands in the database of its table, so there alone it is looked for, while for one of
+/// the temporary database SQLite looks through all of them.
+fn find_target<'a>(
+    binder: &Binder<'a>,
+    create: &'a CreateIndex,
+    database: DatabaseId,
+) -> Result<Located<'a>, SchemaError> {
+    let is_temporary = database == DatabaseId::TEMPORARY;
+    let schema = binder.catalog.schema(database).map(|schema| schema.name()).filter(|_| !is_temporary);
+    let name = create.table.text();
+    let located = binder.find_located(schema, name)?;
+    let (home, table) = located.place(name);
+    if is_temporary && home != DatabaseId::TEMPORARY {
+        return Err(ChangeFault::TemporaryIndex { table: table.clone() }.into());
+    }
+    Ok(located)
+}

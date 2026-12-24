@@ -1,0 +1,274 @@
+#![dialect(Rust)]
+
+//! What SQLite makes of an expression while it parses, before it looks at any name: a few parts are constants from then
+//! on. `parse.y`, and `sqlite3ExprAnd` in `expr.c`.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_functions::Stability;
+use rattlebell__sqlite_syntax::{BinaryOperator, Expression, ExpressionKind, InSet, Literal, UnaryOperator};
+
+use crate::bind::function::{takes_one_row, WrittenCall};
+use crate::bind::literal::number_value;
+use crate::definition::names::truth_of_name;
+use crate::environment::Functions;
+use crate::error::SchemaErrorKind;
+use crate::settings::SIZE_LIMIT;
+use crate::walk::{search, Look, Node};
+
+/// The operands of AND: one with a side that is always false is 0, and nobody looks at the names in it, unless a function
+/// is called there.
+pub(super) struct Conjunct {
+    pub(super) is_false: bool,
+    /// What is known of its sides, where it is an AND itself.
+    pub(super) sides: Option<Box<(Conjunct, Conjunct)>>,
+}
+
+/// Looks at the expressions of one text. Nested ones can be asked for again and again, so it counts its steps and gives
+/// up over an expression past every measure.
+pub(crate) struct ParseTime<'t> {
+    text: &'t [u8],
+    /// Whether ALTER TABLE reads the text for its names, for which SQLite computes no AND ahead: `IN_RENAME_OBJECT`.
+    is_renaming: bool,
+    visited: usize,
+    /// How many expressions the searches for constants went through.
+    searched: usize,
+}
+
+/// What a constant holds that decides what SQLite makes of it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ConstantParts {
+    /// Whether a COLLATE is in it. `EP_Collate` in `expr.c`.
+    pub(crate) has_collation: bool,
+    /// Whether an IS is in it, behind which SQLite takes `true` and `false` for such only once it resolves names.
+    pub(crate) has_is: bool,
+}
+
+impl Conjunct {
+    /// What is no AND, and is looked at once it is bound.
+    pub(super) const OTHER: Conjunct = Conjunct { is_false: false, sides: None };
+}
+
+impl<'t> ParseTime<'t> {
+    pub(crate) fn new(text: &'t [u8], is_renaming: bool) -> ParseTime<'t> {
+        ParseTime { text, is_renaming, visited: 0, searched: 0 }
+    }
+
+    /// How many steps it took, without those of the searches for constants.
+    pub(super) fn visited(&self) -> usize {
+        self.visited
+    }
+
+    /// How many steps it took in all.
+    pub(super) fn steps(&self) -> usize {
+        self.visited.saturating_add(self.searched)
+    }
+
+    fn count(&mut self, steps: usize) -> Result<(), SchemaErrorKind> {
+        self.visited = self.visited.saturating_add(steps);
+        if self.visited > SIZE_LIMIT as usize { Err(SchemaErrorKind::TooLarge) } else { Ok(()) }
+    }
+
+    /// Whether an expression is a constant from then on, so that no name in it is ever looked at.
+    pub(crate) fn is_settled(&mut self, expression: &Expression) -> Result<bool, SchemaErrorKind> {
+        match &expression.kind {
+            ExpressionKind::Binary { operator: BinaryOperator::And, .. } => Ok(self.conjunct_of(expression)?.is_false),
+            ExpressionKind::NullTest { operand, .. } => self.is_value(operand),
+            ExpressionKind::In { operand, set: InSet::List(values), .. } if values.is_empty() => {
+                Ok(!self.holds_call(operand)?)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Which parts of nested ANDs are always false, all found at once, so that the work grows with their number.
+    pub(super) fn conjunct_of(&mut self, expression: &Expression) -> Result<Conjunct, SchemaErrorKind> {
+        self.count(1)?;
+        let ExpressionKind::Binary { operator: BinaryOperator::And, left, right } = &expression.kind else {
+            return Ok(Conjunct { is_false: self.is_false(expression)?, sides: None });
+        };
+        let sides = Box::new((self.conjunct_of(left)?, self.conjunct_of(right)?));
+        // What is always false holds no call, so only the other side is looked through.
+        let is_false = match (sides.0.is_false, sides.1.is_false) {
+            _ if self.is_renaming => false,
+            (true, true) => true,
+            (true, false) => !self.holds_call(right)?,
+            (false, true) => !self.holds_call(left)?,
+            (false, false) => false,
+        };
+        Ok(Conjunct { is_false, sides: Some(sides) })
+    }
+
+    /// Whether an expression that is no AND is 0.
+    fn is_false(&mut self, expression: &Expression) -> Result<bool, SchemaErrorKind> {
+        match &expression.kind {
+            ExpressionKind::Literal(Literal::Number(number)) => {
+                // SQLite reads a number with separators only later.
+                let text = self.text.get(expression.span.start..expression.span.end).unwrap_or_default();
+                Ok(!text.contains(&b'_') && matches!(number_value(number, false), Ok(Value::Integer(0))))
+            }
+            ExpressionKind::NullTest { is_negated: false, .. } | ExpressionKind::In { is_negated: false, .. } => {
+                self.is_settled(expression)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether an expression is a number, a text, or a blob, and so never NULL. `sqlite3PExprIsNull` in `parse.y`.
+    pub(super) fn is_value(&mut self, expression: &Expression) -> Result<bool, SchemaErrorKind> {
+        let mut inner = expression;
+        loop {
+            self.count(1)?;
+            match &inner.kind {
+                ExpressionKind::Unary { operator: UnaryOperator::Plus | UnaryOperator::Minus, operand }
+                | ExpressionKind::NullTest { operand, .. } => inner = operand,
+                ExpressionKind::Literal(Literal::Number(_) | Literal::String(_) | Literal::Blob(_)) => return Ok(true),
+                _ => return self.is_settled(inner),
+            }
+        }
+    }
+
+    /// Whether an expression calls a function, but behind no COLLATE and in no query, as `EP_HasFunc` of SQLite goes up a
+    /// tree.
+    pub(super) fn holds_call(&mut self, expression: &Expression) -> Result<bool, SchemaErrorKind> {
+        let search = search(expression, |node| {
+            let Node::Expression(expression) = node else {
+                return Look::Past;
+            };
+            match &expression.kind {
+                _ if WrittenCall::of_expression(expression).is_some() => Look::Found,
+                ExpressionKind::Collate { .. } => Look::Past,
+                ExpressionKind::In { operand, set, .. } if is_query_set(operand, set) => Look::Only(vec![&**operand]),
+                _ => Look::Into,
+            }
+        });
+        self.count(search.visited)?;
+        Ok(search.is_found)
+    }
+
+    /// Whether an expression holds what `look` finds, in the parts of it that are not settled.
+    pub(crate) fn holds<'a>(
+        &mut self,
+        expression: &'a Expression,
+        mut look: impl FnMut(Node<'a>) -> Look<'a>,
+    ) -> Result<bool, SchemaErrorKind> {
+        let mut fault = None;
+        let search = search(expression, |node| match self.unsettled_parts(node) {
+            Ok(Some(parts)) => Look::Only(parts),
+            Ok(None) => look(node),
+            Err(found) => {
+                fault = Some(found);
+                Look::Found
+            }
+        });
+        fault.map_or(Ok(search.is_found), Err)
+    }
+
+    /// What a search for constants still has to look at of a node that is an AND or settled, and `None` for any other
+    /// one, which it looks at itself.
+    fn unsettled_parts<'a>(&mut self, node: Node<'a>) -> Result<Option<Vec<&'a Expression>>, SchemaErrorKind> {
+        self.searched += 1;
+        if self.searched > SIZE_LIMIT as usize {
+            return Err(SchemaErrorKind::TooLarge);
+        }
+        let Node::Expression(expression) = node else {
+            return Ok(None);
+        };
+        if let ExpressionKind::Binary { operator: BinaryOperator::And, .. } = &expression.kind {
+            // What was found of nested ANDs all at once counts for each of them.
+            let mut leaves = Vec::new();
+            add_leaves(expression, &self.conjunct_of(expression)?, &mut leaves);
+            return Ok(Some(leaves));
+        }
+        Ok(self.is_settled(expression)?.then(Vec::new))
+    }
+
+    /// What an expression holds that is a constant by then, or `None` for any other one. `sqlite3ExprIsConstant` in
+    /// `expr.c`.
+    pub(crate) fn constant_parts(
+        &mut self,
+        expression: &Expression,
+        functions: &dyn Functions,
+    ) -> Result<Option<ConstantParts>, SchemaErrorKind> {
+        let mut parts = ConstantParts::default();
+        let changes = self.holds(expression, |node| look_for_change(node, |call| is_steady(call, functions), &mut parts))?;
+        Ok((!changes).then_some(parts))
+    }
+
+    /// Whether an expression is a constant where no call of a function is one, as `sqlite3ExprIsConstant` has it for
+    /// whoever hands it no connection.
+    pub(super) fn is_constant_without_calls(&mut self, expression: &Expression) -> Result<bool, SchemaErrorKind> {
+        let mut parts = ConstantParts::default();
+        Ok(!self.holds(expression, |node| look_for_change(node, |_| false, &mut parts))?)
+    }
+
+    /// Whether SQLite makes `x IN (value)` the comparison `x = +value`. `parse.y`.
+    pub(crate) fn is_compared(
+        &mut self,
+        operand: &Expression,
+        value: &Expression,
+        functions: &dyn Functions,
+    ) -> Result<bool, SchemaErrorKind> {
+        if matches!(operand.kind, ExpressionKind::Row(_)) {
+            return Ok(false);
+        }
+        Ok(self.constant_parts(value, functions)?.is_some_and(|parts| !parts.has_collation))
+    }
+}
+
+/// Adds to `leaves` what stands in nested ANDs beside what is always false, from the left.
+fn add_leaves<'a>(expression: &'a Expression, conjunct: &Conjunct, leaves: &mut Vec<&'a Expression>) {
+    match (&expression.kind, &conjunct.sides) {
+        _ if conjunct.is_false => {}
+        (ExpressionKind::Binary { left, right, .. }, Some(sides)) => {
+            add_leaves(left, &sides.0, leaves);
+            add_leaves(right, &sides.1, leaves);
+        }
+        _ => leaves.push(expression),
+    }
+}
+
+/// Looks for what makes an expression no constant, and notes in `parts` what it goes by. `is_steady` says whether a call
+/// of a function is a constant where its arguments are. `exprNodeIsConstant` in `expr.c`.
+fn look_for_change<'a>(
+    node: Node<'a>,
+    is_steady: impl FnOnce(&WrittenCall<'a>) -> bool,
+    parts: &mut ConstantParts,
+) -> Look<'a> {
+    let Node::Expression(expression) = node else {
+        return Look::Found;
+    };
+    if let Some(call) = WrittenCall::of_expression(expression) {
+        let is_constant = !call.is_filtered() && is_steady(&call);
+        // SQLite goes past the ORDER BY of the call.
+        return if is_constant { Look::Only(call.into_arguments()) } else { Look::Found };
+    }
+    let is_constant = match &expression.kind {
+        ExpressionKind::Column(reference) => truth_of_name(reference).is_some(),
+        ExpressionKind::Raise(_) | ExpressionKind::Exists(_) | ExpressionKind::Subquery(_) => false,
+        ExpressionKind::In { operand, set, .. } => !is_query_set(operand, set),
+        ExpressionKind::Collate { .. } => {
+            parts.has_collation = true;
+            true
+        }
+        ExpressionKind::Binary { operator: BinaryOperator::Is | BinaryOperator::IsNot, .. } => {
+            parts.has_is = true;
+            true
+        }
+        _ => true,
+    };
+    if is_constant { Look::Into } else { Look::Found }
+}
+
+/// Whether the function of a call gives the same value throughout a statement. `exprNodeIsConstantFunction`.
+fn is_steady(call: &WrittenCall<'_>, functions: &dyn Functions) -> bool {
+    let found = call.find_function(functions);
+    found.is_ok_and(|function| takes_one_row(function) && function.properties().stability != Stability::Volatile)
+}
+
+/// Whether what stands behind `operand IN` is a query for SQLite, as a list of rows is too.
+pub(super) fn is_query_set(operand: &Expression, set: &InSet) -> bool {
+    match set {
+        InSet::List(values) => !values.is_empty() && matches!(operand.kind, ExpressionKind::Row(_)),
+        InSet::Select(_) | InSet::Table { .. } => true,
+    }
+}

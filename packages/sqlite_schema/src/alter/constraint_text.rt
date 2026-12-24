@@ -1,0 +1,246 @@
+#![dialect(Rust)]
+
+//! A constraint more or less in the text of a CREATE TABLE. SQLite finds it by the tokens alone and never by the tree, so
+//! what it takes for the end of one is decided here, not by the grammar.
+
+use rattlebell__sqlite_syntax::{Text, TokenKind};
+
+use crate::alter::scan::{column_end, part_from, skip_blanks, token_from, Part};
+use crate::definition::names::{joined_text, nul_free_text, without_quotes};
+use crate::definition::table::ColumnIndex;
+use crate::error::alter::AlterFault;
+
+/// The text of a table without one of its constraints.
+pub(super) struct DroppedConstraint {
+    pub(super) sql: Text,
+    /// Whether it was a foreign key, which may not go while a deferred violation is open.
+    pub(super) is_foreign_key: bool,
+}
+
+/// What `find_constraint` looks for.
+#[derive(Clone, Copy)]
+enum Wanted<'n> {
+    /// The constraint of a name.
+    Named(&'n Text),
+    /// The NOT NULL of a column, with a name or without one.
+    NotNullOf(usize),
+}
+
+/// A constraint in a text: from its first token to its end, with the token that tells what it is.
+struct FoundConstraint {
+    start: usize,
+    end: usize,
+    kind: TokenKind,
+}
+
+/// The text without the constraint of a name. `dropConstraintFunc` in `alter.c`.
+pub(super) fn drop_named(sql: &Text, name: &Text) -> Result<DroppedConstraint, AlterFault> {
+    let Some(found) = find_constraint(sql.as_bytes(), Wanted::Named(name))? else {
+        return Err(AlterFault::NoSuchConstraint { constraint: name.clone() });
+    };
+    let is_foreign_key = match found.kind {
+        TokenKind::Not | TokenKind::Check => false,
+        TokenKind::References | TokenKind::Foreign => true,
+        _ => return Err(AlterFault::UndroppableConstraint { constraint: name.clone() }),
+    };
+    Ok(DroppedConstraint { sql: cut(sql.as_bytes(), &found), is_foreign_key })
+}
+
+/// The text without the NOT NULL of a column, and as it is where the column has none.
+pub(super) fn drop_not_null(sql: &Text, column: ColumnIndex) -> Result<Text, AlterFault> {
+    let found = find_constraint(sql.as_bytes(), Wanted::NotNullOf(column.position()))?;
+    Ok(found.map_or_else(|| sql.clone(), |found| cut(sql.as_bytes(), &found)))
+}
+
+/// The text with a constraint more, behind a column or, without one, behind everything else of the table.
+/// `addConstraintFunc` in `alter.c`.
+pub(super) fn add_constraint(
+    sql: &Text,
+    constraint: &[u8],
+    column: Option<ColumnIndex>,
+) -> Result<Text, AlterFault> {
+    let text = sql.as_bytes();
+    let mut start = body_start(text)?;
+    let mut place = 0;
+    let end = loop {
+        // Over the name of the column, or the comma that ended the one before.
+        let end = column_end(text, part_from(text, start).end)?;
+        let is_done = match column {
+            Some(column) => place >= column.position(),
+            None => end.is_last,
+        };
+        if is_done {
+            break end.start;
+        }
+        start = end.start;
+        place += 1;
+    };
+    let before: &[u8] = if column.is_none() { b", " } else { b" " };
+    Ok(joined_text(&[&text[..end], before, constraint, &text[end..]]))
+}
+
+/// Whether a constraint of the table has the name already. `findConstraintFunc` in `alter.c`.
+pub(super) fn has_constraint(sql: &Text, name: &Text) -> bool {
+    let text = sql.as_bytes();
+    let Ok(mut end) = body_start(text) else {
+        return false;
+    };
+    loop {
+        let part = part_from(text, end);
+        end = part.end;
+        match part.kind {
+            TokenKind::Illegal => return false,
+            TokenKind::Constraint => {
+                let start = skip_blanks(text, end);
+                if is_named(text, start, part_from(text, start), name) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The place behind the first opening parenthesis. `skipCreateTable` in `alter.c`.
+pub(super) fn body_start(text: &[u8]) -> Result<usize, AlterFault> {
+    let mut end = 0;
+    loop {
+        let token = token_from(text, end);
+        end = token.end;
+        match token.kind {
+            TokenKind::Lp => return Ok(end),
+            TokenKind::Illegal => return Err(AlterFault::Corrupt),
+            _ => {}
+        }
+    }
+}
+
+/// The search of `dropConstraintFunc`, which goes over each column and each constraint of the table once.
+fn find_constraint(text: &[u8], wanted: Wanted<'_>) -> Result<Option<FoundConstraint>, AlterFault> {
+    let mut end = body_start(text)?;
+    let mut place = 0;
+    loop {
+        let start = end;
+        let part = part_from(text, start);
+        end = part.end;
+        let is_in_reach = match wanted {
+            Wanted::Named(_) => true,
+            Wanted::NotNullOf(column) => column == place,
+        };
+        match part.kind {
+            TokenKind::Constraint if is_in_reach => {
+                let name_start = skip_blanks(text, end);
+                let name = part_from(text, name_start);
+                let (kind, constraint_end) = named_constraint(text, name.end);
+                let is_wanted = match wanted {
+                    Wanted::Named(wanted) => is_named(text, name_start, name, wanted),
+                    Wanted::NotNullOf(_) => kind == TokenKind::Not,
+                };
+                if is_wanted {
+                    return Ok(Some(FoundConstraint { start, end: constraint_end, kind }));
+                }
+                end = constraint_end;
+            }
+            TokenKind::Not if matches!(wanted, Wanted::NotNullOf(_)) && is_in_reach => {
+                if part_from(text, end).kind == TokenKind::Null {
+                    let end = constraint_end(text, end, TokenKind::Not);
+                    return Ok(Some(FoundConstraint { start, end, kind: TokenKind::Not }));
+                }
+            }
+            TokenKind::Comma => place += 1,
+            TokenKind::Rp | TokenKind::Illegal => return Ok(None),
+            _ => {}
+        }
+    }
+}
+
+/// What stands behind the name of a constraint, and where that ends. A name with nothing of its own behind it counts as a
+/// CHECK, so that it may go: `CONSTRAINT one CONSTRAINT two NOT NULL`.
+fn named_constraint(text: &[u8], start: usize) -> (TokenKind, usize) {
+    let first = part_from(text, start);
+    match first.kind {
+        TokenKind::Constraint
+        | TokenKind::Default
+        | TokenKind::Collate
+        | TokenKind::Comma
+        | TokenKind::Rp
+        | TokenKind::Generated
+        | TokenKind::As => (TokenKind::Check, start),
+        kind => (kind, constraint_end(text, first.end, kind)),
+    }
+}
+
+/// Where a constraint ends of which `first` is the first token and `start` the place behind that. `getConstraint` in
+/// `alter.c`.
+fn constraint_end(text: &[u8], start: usize, first: TokenKind) -> usize {
+    let mut kind = first;
+    let mut end = start;
+    if kind == TokenKind::Foreign {
+        // The columns, and then REFERENCES itself.
+        let references = part_from(text, end_of_words(text, end, None));
+        kind = references.kind;
+        end = references.end;
+    }
+    if kind == TokenKind::References {
+        // The name of the table may be a word that ends a constraint elsewhere.
+        end = skip_blanks(text, part_from(text, end).end);
+        if text.get(end) == Some(&b'(') {
+            end = part_from(text, end).end;
+        }
+    }
+    end_of_words(text, end, Some(kind))
+}
+
+/// Where the next word stands that begins or ends something else than the constraint `kind`.
+fn end_of_words(text: &[u8], start: usize, kind: Option<TokenKind>) -> usize {
+    let mut end = start;
+    let mut previous = None;
+    loop {
+        let part = part_from(text, end);
+        let is_end = match part.kind {
+            TokenKind::Constraint
+            | TokenKind::Primary
+            | TokenKind::Unique
+            | TokenKind::Check
+            | TokenKind::Collate
+            | TokenKind::References
+            | TokenKind::Foreign
+            | TokenKind::Rp
+            | TokenKind::Comma
+            | TokenKind::Illegal
+            | TokenKind::As
+            | TokenKind::Generated => true,
+            // ON DELETE SET DEFAULT goes on.
+            TokenKind::Default => previous != Some(TokenKind::Set),
+            TokenKind::Deferrable => kind == Some(TokenKind::Not),
+            // So does NOT DEFERRABLE.
+            TokenKind::Not => {
+                kind != Some(TokenKind::References) || part_from(text, part.end).kind != TokenKind::Deferrable
+            }
+            _ => false,
+        };
+        if is_end {
+            return end;
+        }
+        end = part.end;
+        previous = Some(part.kind);
+    }
+}
+
+/// Whether a part is a name, in quotes or without. `quotedCompare` in `alter.c`.
+fn is_named(text: &[u8], start: usize, part: Part, name: &Text) -> bool {
+    let written = nul_free_text(&text[start..part.end]);
+    part.kind != TokenKind::Illegal && without_quotes(&written).eq_ignore_case(name)
+}
+
+/// The text without a constraint, and without the comma before it where nothing else of the column or the table follows.
+fn cut(text: &[u8], found: &FoundConstraint) -> Text {
+    let end = skip_blanks(text, found.end);
+    let is_last = matches!(token_from(text, end).kind, TokenKind::Rp | TokenKind::Comma);
+    let before = &text[..found.start];
+    if is_last {
+        joined_text(&[before.strip_suffix(b",").unwrap_or(before), &text[end..]])
+    } else {
+        joined_text(&[before, b" ", &text[end..]])
+    }
+}

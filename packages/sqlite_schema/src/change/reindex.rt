@@ -1,0 +1,111 @@
+#![dialect(Rust)]
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_syntax::{ObjectName, Text};
+use rattlebell__sqlite_vm::DatabaseId;
+
+use crate::bind::Permission;
+use crate::binder::Binder;
+use crate::definition::index::{Index, IndexValue};
+use crate::definition::names::is_named;
+use crate::definition::table::{IndexPosition, Relation, Table};
+use crate::environment::Action;
+use crate::error::drop::DropFault;
+use crate::error::SchemaError;
+use crate::statement::ReindexedTable;
+
+/// `REINDEX`, of what a name means or of everything. `sqlite3Reindex` in `build.c`.
+pub(crate) fn prepare_reindex<'a>(
+    binder: &mut Binder<'a>,
+    name: Option<&'a ObjectName>,
+) -> Result<Vec<ReindexedTable>, SchemaError> {
+    // Without a name, every index is meant.
+    let named = name.map(|name| find_named(binder, name)).transpose()?;
+    let mut databases: Vec<_> = binder.catalog.databases().collect();
+    databases.sort_by_key(|(database, _)| *database);
+    let mut reindexed = Vec::new();
+    for (database, schema) in databases {
+        for relation in schema.relations() {
+            let Relation::Table(table) = relation else {
+                continue;
+            };
+            let mut indexes = Vec::new();
+            for (place, index) in table.indexes.iter().enumerate() {
+                let is_meant = named.as_ref().is_none_or(|named| named.takes(database, table, index));
+                if is_meant && may_reindex(binder, database, index)? {
+                    indexes.push(IndexPosition::new(place));
+                }
+            }
+            if !indexes.is_empty() {
+                reindexed.push(ReindexedTable { table: binder.bound_table(database, table)?, indexes });
+            }
+        }
+    }
+    Ok(reindexed)
+}
+
+/// The indexes that a name means. It can mean an index and a table at once.
+struct NamedIndexes<'a> {
+    /// Every index over an expression.
+    has_expressions: bool,
+    /// Every index with this collation.
+    collation: Option<&'a Text>,
+    /// Every index of this table.
+    table: Option<(DatabaseId, &'a Text)>,
+    index: Option<(DatabaseId, &'a Text)>,
+}
+
+fn find_named<'a>(binder: &mut Binder<'a>, name: &'a ObjectName) -> Result<NamedIndexes<'a>, SchemaError> {
+    let text = name.name.text();
+    let schema = match &name.schema {
+        Some(schema) => Some(binder.named_database(schema)?.1),
+        None => None,
+    };
+    let is_collation = schema.is_none() && binder.environment.collations.find(text).is_some();
+    let mut named = NamedIndexes {
+        has_expressions: schema.is_none() && is_named(text, "expressions"),
+        collation: is_collation.then_some(text),
+        table: None,
+        index: None,
+    };
+    if !is_collation {
+        let catalog = binder.catalog;
+        named.table = catalog.find_relation(schema, text).map(|(database, relation)| (database, relation.name()));
+        named.index = catalog.find_index(schema, text).map(|(database, index)| (database, &index.name));
+    }
+    if !named.has_expressions && !is_collation && named.table.is_none() && named.index.is_none() {
+        return Err(DropFault::NothingToReindex.into());
+    }
+    Ok(named)
+}
+
+impl NamedIndexes<'_> {
+    fn takes(&self, database: DatabaseId, table: &Table, index: &Index) -> bool {
+        self.table == Some((database, &table.name))
+            || self.index == Some((database, &index.name))
+            || (self.has_expressions && has_expression(table, index))
+            || self.collation.is_some_and(|collation| {
+                index.key.iter().chain(&index.payload).any(|term| term.collation.eq_ignore_case(collation))
+            })
+    }
+}
+
+/// Whether a term of the key is computed: an expression, or a generated column that no row holds. `Index::bHasExpr` of
+/// SQLite.
+fn has_expression(table: &Table, index: &Index) -> bool {
+    index.key.iter().any(|term| match &term.value {
+        IndexValue::Expression(_) => true,
+        IndexValue::Rowid => false,
+        IndexValue::Column(column) => {
+            let column = table.columns.get(column.position());
+            column.is_some_and(|column| !column.is_stored())
+        }
+    })
+}
+
+fn may_reindex(binder: &mut Binder<'_>, database: DatabaseId, index: &Arc<Index>) -> Result<bool, SchemaError> {
+    binder.mark_write(database);
+    let permission = binder.authorize(Action::Reindex { index: &index.name }, Some(database))?;
+    Ok(permission == Permission::Granted)
+}

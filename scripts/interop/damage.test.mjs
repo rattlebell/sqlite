@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { damageDatabase, isDifferenceStated, isPageReadDifferently } from './damage.mjs';
-import { createRandom } from './random.mjs';
+import { buildSeries } from './random.mjs';
 
 const PAGE_SIZE = 512;
 
@@ -74,12 +74,7 @@ describe('damageDatabase', () =>
 {
   const database = { file: Buffer.alloc(8 * PAGE_SIZE, 7), pageSize: PAGE_SIZE, schemaPages: [1, 3] };
 
-  const damageMany = (seed) =>
-  {
-    const random = createRandom(seed);
-
-    return Array.from({ length: 300 }, () => damageDatabase(random, database));
-  };
+  const damageMany = (seed) => buildSeries(seed, 300, (random) => damageDatabase(random, database));
 
   it('repeats with its seed', () =>
   {
