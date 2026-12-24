@@ -2,6 +2,31 @@
 
 What changed for a user of `rattlebell__sqlite_schema` in each release, the newest first.
 
+## 0.2.0
+
+### Breaking changes
+
+- open the bound statement to a planner (#22)
+  - `BoundExpression`, `BoundExpressionKind`, and every type that holds an expression or a subquery in one take the form
+    of a query as a parameter, `Q = BoundSelect`, and so do `ResultOrder`, `OrderedValue`, and `BoundLimit`.
+  - The children of these kinds, `BoundCore::Query`, the query of a `BoundSourceKind` and of a `BoundView`, and
+    `InsertedRows::Query` are held in an `Arc` in place of a `Box`.
+  - `BoundExpressionKind` has the kinds `Element` and `IfMatched`, which `prepare` never gives. `operands`, `subquery`,
+    `levels`, `try_for_each`, `try_for_each_outside_queries`, `try_map_parts`, and `try_rewrite` go through a tree, and
+    `likeness`, `computed_part`, `value_count`, `value_types`, `BoundSelect::last_result`, and
+    `ComparisonRule::between` answer what SQLite makes of it.
+  - No source and no query stands twice in a statement any more. `Numbering` gives further ones their numbers and copies
+    a query.
+  - `BoundCommonTable::use_count` counts what the copy behind an alias reads, as SQLite does, and `read_common_tables`
+    gives what a further copy adds to it.
+  - `PreparedStatement` has the fields `numbering` and `settings`.
+  - `BoundSource::name` is a `SourceName`, which `BoundUpdate` and `BoundDelete` have too.
+  - `ModuleTable` has the field `handle`, the `VirtualTable` of `sqlite_vm`. `DeclaredTable::handle` gives it back, and
+    each `ModuleCall` carries it. These three types have no comparison any more.
+  - `QueryFault::IndexOfRecursion` is `QueryFault::NoQuerySolution`.
+  - `ComputedColumns` finds the faults of generated columns and the order they are computed in, and
+    `BoundTable::fits_rows_of` whether the rows of one table can go into another one as they are.
+
 ## 0.1.0
 
 ### Features

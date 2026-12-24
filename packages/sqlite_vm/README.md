@@ -243,8 +243,8 @@ is no other way to the trees, and no second machine on them.
 
 ## What the holder of a virtual table can rest on
 
-- The planner, or the package over it, keeps the `Arc<VirtualTable>` of each table. The schema needs none: it keeps the
-  name of the module, its arguments, and the columns of the declaration.
+- The connection keeps the `Arc<VirtualTable>` of each table, and hands it to whoever names the table in a program. The
+  schema keeps the name of the module and its arguments, and a statement bound against it holds the handle.
 - A table is connected by a program with `VirtualConnect`, or created by one with `VirtualCreate`. Before that a handle
   has no declaration and no plan, and `build` takes it for these two instructions alone.
 - Any holder may ask for `declaration`, `find_function`, `best_index`, and `is_writable`, also while a statement runs.

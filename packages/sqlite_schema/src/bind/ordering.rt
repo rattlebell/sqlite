@@ -3,7 +3,9 @@
 //! ORDER BY and GROUP BY, whose terms can mean a result by its number, its alias, or its expression.
 //! `resolveOrderGroupBy` and `resolveCompoundOrderBy` in `resolve.c`.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_syntax::{
@@ -11,7 +13,6 @@ use rattlebell__sqlite_syntax::{
     UnaryOperator,
 };
 
-use crate::bind::likeness::{likeness, Likeness};
 use crate::bind::literal::number_value;
 use crate::bind::query::{BoundPart, ExpandedCoreKind, ExpandedSelect, Nested};
 use crate::bind::star::ExpandedColumn;
@@ -20,6 +21,7 @@ use crate::bound::expression::{
     is_small, BoundColumn, BoundExpression, BoundExpressionKind, BoundWindowCall, ExpressionCollation, RowField,
     SortOrder, SortTerm,
 };
+use crate::bound::likeness::Likeness;
 use crate::bound::query::{OrderedValue, ResultOrder};
 use crate::definition::names::known_text;
 use crate::definition::table::ColumnIndex;
@@ -97,7 +99,7 @@ impl<'a> Binder<'a> {
 
     /// An expression, or the result that is the same. Of several SQLite takes the last one.
     fn result_or_expression(&self, expression: Box<BoundExpression>) -> OrderedValue {
-        let is_same = |result: &NamedResult| likeness(&expression, &result.expression) == Likeness::Same;
+        let is_same = |result: &NamedResult| expression.likeness(&result.expression) == Likeness::Same;
         match self.results().iter().rposition(is_same) {
             Some(result) => OrderedValue::Result(ColumnIndex::new(result)),
             None => OrderedValue::Expression(*expression),
@@ -124,7 +126,31 @@ impl<'a> Binder<'a> {
             let collation = self.written_collation(&term.expression).or(own);
             order_by.push(ResultOrder { value, order: self.sort_order(term, collation.as_ref()) });
         }
+        self.count_named_results(&order_by)?;
         Ok(order_by)
+    }
+
+    /// Counts what the results read that ORDER BY names. SQLite puts a copy of the result in the place of each such term,
+    /// though it never computes one. `sqlite3ResolveOrderGroupBy`.
+    fn count_named_results(&mut self, order_by: &[ResultOrder]) -> Result<(), SchemaError> {
+        if self.common_tables.is_empty() {
+            return Ok(());
+        }
+        let mut counts: BTreeMap<ColumnIndex, u32> = BTreeMap::new();
+        for term in order_by {
+            if let OrderedValue::Result(column) = term.value {
+                *counts.entry(column).or_default() += 1;
+            }
+        }
+        for (column, count) in counts {
+            let Some(result) = self.results().get(column.position()) else {
+                continue;
+            };
+            let (size, tables) = (size_of(&result.expression), result.expression.read_common_tables());
+            self.charge(size)?;
+            self.count_uses(&tables, count);
+        }
+        Ok(())
     }
 
     /// GROUP BY. A term that is the number of a result becomes a copy of it.
@@ -211,14 +237,10 @@ impl<'a> Binder<'a> {
         let Some(result) = results.get(result) else {
             return Err(out_of_range(OrderedClause::GroupBy, place, results.len()).into());
         };
-        let mut size = 0;
-        let measured: Result<(), Infallible> = result.expression.try_for_each(|_, _| {
-            size += 1;
-            Ok(())
-        });
-        debug_assert!(measured.is_ok());
         let (expression, offset) = (result.expression.clone(), result.last_call);
-        self.charge(size)?;
+        self.charge(size_of(&expression))?;
+        let expression = self.numbering.renew_expression(&expression)?;
+        self.count_uses(&expression.read_common_tables(), 1);
         if let Some(call) = misused_window(&expression) {
             // SQLite finds it only once it computes the groups.
             let function = known_text(call.function.name());
@@ -232,7 +254,7 @@ impl<'a> Binder<'a> {
             self.note_late_fault(SchemaError { kind: NameFault::MisusedAggregate { function }.into(), offset });
         }
         let affinity = expression.affinity;
-        let kind = BoundExpressionKind::Collate(Box::new(expression));
+        let kind = BoundExpressionKind::Collate(Arc::new(expression));
         Ok(BoundExpression { kind, affinity, collation: Some(collation), token: None })
     }
 
@@ -339,7 +361,7 @@ impl<'a> Binder<'a> {
         let scope = looked_in.unwrap_or_else(|| Scope::new(Place::Statement));
         let result = match bound {
             Ok(bound) => {
-                let is_near = |result: &NamedResult| likeness(&result.expression, &bound) != Likeness::Different;
+                let is_near = |result: &NamedResult| result.expression.likeness(&bound) != Likeness::Different;
                 scope.results.iter().position(is_near)
             }
             Err(fault) if fault.kind.is_own_limit() => return Err(*fault),
@@ -407,6 +429,17 @@ impl<'a> Binder<'a> {
 /// The fault of the term at this place, from 0, whose number no result has.
 fn out_of_range(clause: OrderedClause, place: usize, maximum: usize) -> QueryFault {
     QueryFault::TermOutOfRange { clause, term: place + 1, maximum }
+}
+
+/// How many expressions a copy of this one holds, itself and those of its queries among them.
+fn size_of(expression: &BoundExpression) -> usize {
+    let mut size = 0;
+    let measured: Result<(), Infallible> = expression.try_for_each(|_, _| {
+        size += 1;
+        Ok(())
+    });
+    debug_assert!(measured.is_ok());
+    size
 }
 
 /// The window function of an expression that SQLite names where it looks at the expression once more and allows none:
