@@ -10,6 +10,7 @@ const REFERENCE_NAME = 'reference.db';
 const LAYOUT = { pageSize: 4096, reserved: 0, encoding: 'UTF-8', autoVacuum: 'none' };
 const OK = 'ok';
 const BUSY = 5;
+const CORRUPT_INDEX = 779;
 const CONSTRAINT_NOT_NULL = 1299;
 const CONSTRAINT_PRIMARY_KEY = 1555;
 const CONSTRAINT_UNIQUE = 2067;
@@ -314,6 +315,40 @@ const checkBusy = async (bench) =>
   await expectSameDatabases(observer);
 };
 
+// The type of the text is what it was before the column made an integer of it, and that of the column is what a DELETE
+// computes, so every third row has its entry in another place of the index than its key.
+const misplacedSql = [
+  'CREATE TABLE misplaced(c INTEGER, f AS (typeof(c)));',
+  'CREATE INDEX by_type ON misplaced(f);',
+  "INSERT INTO misplaced SELECT iif(value % 3, value, '-9223372036854775809') FROM generate_series(1, 600);",
+].join(' ');
+const ENTRY_COUNTS_SQL = 'PRAGMA integrity_check(10000); SELECT count(*) FROM misplaced;';
+
+const checkMisplacedEntries = async (bench) =>
+{
+  const reference = bench.startSqlite();
+  await expectAnswer(reference, `.open ${REFERENCE_NAME}`, '');
+  await expectAnswer(reference, misplacedSql, '');
+  const observer = bench.startSqlite();
+  await expectAnswer(observer, misplacedSql, '');
+  const faults = await observer.ask('PRAGMA integrity_check(10000);');
+  assert.equal(faults.split('\n').length, 200, 'the entries that stand under another key');
+  const [tableRoot, indexRoot] = (await observer.ask('SELECT rootpage FROM sqlite_schema ORDER BY rowid;')).split('\n');
+  const programs = await bench.startTrees('programs', LAYOUT);
+  const toDeletion = (rowid) =>
+    `delete_computed_key ${indexRoot} binary:asc,binary:asc 0 ${encodeText('integer', LAYOUT.encoding)},i:${rowid}`;
+
+  for (const rowid of [300, 3, 600, 301, 1])
+  {
+    await expectAnswer(reference, `DELETE FROM misplaced WHERE rowid = ${rowid};`, '');
+    await expectAnswer(programs, toDeletion(rowid), 'ok');
+    await expectAnswer(programs, `delete_row ${tableRoot} ${rowid}`, 'ok');
+    await expectAnswer(observer, ENTRY_COUNTS_SQL, await reference.ask(ENTRY_COUNTS_SQL));
+  }
+
+  assert.equal(parseProgramsOutcome(await programs.ask(toDeletion(300))), CORRUPT_INDEX, 'an entry that is gone');
+};
+
 export const programCases = [
   ...tableNames.flatMap((table) =>
     Object.keys(clauseCodes).flatMap((clause) =>
@@ -325,4 +360,5 @@ export const programCases = [
     run: (bench) => checkStatements(bench, statements),
   })),
   { name: 'programs: a lock of sqlite3 is busy until it is gone', run: checkBusy },
+  { name: 'programs: a delete finds index entries under another key', run: checkMisplacedEntries },
 ];

@@ -10,17 +10,17 @@ use rattlebell__sqlite_format::{
 use rattlebell__sqlite_vfs::{MemoryVfs, Vfs};
 use rattlebell__sqlite_vm::core::rowid::random_rowid;
 use rattlebell__sqlite_vm::{
-    Condition, Direction, IndexSource, Instruction, Machine, MachineSettings, Register, Root, RoutineBuilder,
-    SeekBound, TableCursor, TableSource, TreeCursor, UnaryOperator, VmError, WriteIntent,
+    Condition, Direction, IndexColumn, IndexSource, Instruction, Machine, MachineSettings, Register, Root,
+    RoutineBuilder, SeekBound, TableCursor, TableSource, TreeCursor, UnaryOperator, VmError, WriteIntent,
 };
 use sqlite_test_support::pages::{page, record};
 use sqlite_test_support::random::below;
 
 use super::support::{
-    blob, build_calling_program, build_program, connect, connect_with, create_tree, index_at, integer, integers, load,
-    load_all, load_one, open_machine, open_trees, push_emit_entry, push_insert_key, push_insert_registers,
-    push_insert_row, push_seek_and_emit, push_step_and_emit, push_walk, run_program, run_writing, table_at, text,
-    try_run, Rows, DATABASE, MAIN, READING, WRITING,
+    blob, build_calling_program, build_program, connect, connect_with, create_tree, failure_of, index_at, integer,
+    integers, integers_of_rows, load, load_all, load_one, open_machine, open_trees, push_emit_entry, push_insert_key,
+    push_insert_registers, push_insert_row, push_seek_and_emit, push_step_and_emit, push_walk, run_program,
+    run_writing, start, stored_key, stored_rowids, table_at, text, try_run, Rows, DATABASE, MAIN, READING, WRITING,
 };
 use super::values::SEEK_BOUNDS;
 use super::{ascending, descending};
@@ -43,6 +43,11 @@ pub fn run() {
     read_short_records();
     read_long_records();
     delete_keys();
+    delete_misplaced_keys();
+    compare_misplaced_keys();
+    pin_cursors();
+    pin_across_statements_and_calls();
+    fill_an_index();
     use_ephemeral_trees();
     spill_an_ephemeral_tree();
     use_ephemeral_trees_in_calls();
@@ -820,6 +825,225 @@ fn delete_keys() {
         assert_eq!(delete(value), Err(VmError::MissingKey));
     }
     assert_eq!(read_tree(&mut machine, TreeKind::Index, root, Direction::Backwards), integers([5, 3, 1]));
+}
+
+/// The key of an index over `count` columns, of which the one at `computed` is a computed one.
+fn computed_key(count: usize, computed: usize) -> Vec<IndexColumn> {
+    (0..count)
+        .map(|place| IndexColumn { order: ascending(Collation::NoCase), is_computed: place == computed })
+        .collect()
+}
+
+/// Deletes the entry with `values` from the index at `root`.
+fn delete_from(
+    machine: &mut Machine,
+    root: PageNumber,
+    key: Vec<IndexColumn>,
+    values: &[Value],
+) -> Result<Rows, VmError> {
+    try_run(machine, |routine| {
+        let source = IndexSource::Stored { database: MAIN, root: Root::Page(root), key };
+        let cursor = routine.index_cursor(source, values.len());
+        let key = load_all(routine, values);
+        routine.push(Instruction::DeleteKey { cursor, key });
+    })
+}
+
+/// An entry with another value in a computed column goes where its other values name it, however far it stands from the
+/// place of the key.
+fn delete_misplaced_keys() {
+    let (_, mut machine) = open_machine();
+    let root = create_tree(&mut machine, TreeKind::Index);
+    assert_eq!(delete_from(&mut machine, root, computed_key(2, 0), &integers_of([5, 1])), Err(VmError::MissingKey));
+    let mut rowids: BTreeSet<i64> = (1..=400).collect();
+    run_writing(&mut machine, |routine| {
+        let cursor = index_at(routine, root, vec![ascending(Collation::Binary); 2], 2);
+        for rowid in &rowids {
+            push_insert_key(routine, cursor, &integers_of([rowid * 10, *rowid]));
+        }
+    });
+
+    // What the row computes now, and its rowid: at its place, beside it, and far from it on both sides.
+    let found = [
+        (integer(70), 7), (integer(55), 5), (integer(2045), 200), (integer(1005), 380), (integer(3000), 21),
+        (Value::Null, 400), (Value::Null, 2), (text("x"), 1), (text("x"), 399), (Value::Real(0.5), 150),
+    ];
+    for (value, rowid) in found {
+        let deleted = delete_from(&mut machine, root, computed_key(2, 0), &[value.clone(), integer(rowid)]);
+        assert_eq!(deleted, Ok(Vec::new()), "{:?} {}", value, rowid);
+        rowids.remove(&rowid);
+        let left = run_writing(&mut machine, |routine| {
+            let cursor = index_at(routine, root, Vec::new(), 2);
+            push_walk(routine, cursor, Direction::Forwards, |routine| push_emit_entry(routine, cursor.into(), &[1]));
+        });
+        assert_eq!(left, integers(rowids.iter().copied()), "{:?} {}", value, rowid);
+    }
+
+    // No entry has the rowid, no column is computed, or it is the other one.
+    for (key, rowid) in [(computed_key(2, 0), 7), (computed_key(2, 2), 8), (computed_key(2, 1), 8)] {
+        assert_eq!(delete_from(&mut machine, root, key, &integers_of([85, rowid])), Err(VmError::MissingKey));
+    }
+}
+
+fn integers_of<const COUNT: usize>(values: [i64; COUNT]) -> Vec<Value> {
+    values.map(integer).to_vec()
+}
+
+/// What the columns beside the computed one compare by, and which columns SQLite knows as computed ones.
+fn compare_misplaced_keys() {
+    let (_, mut machine) = open_machine();
+    let root = create_tree(&mut machine, TreeKind::Index);
+    let insert = |machine: &mut Machine, values: &[Value]| {
+        run_writing(machine, |routine| {
+            let cursor = index_at(routine, root, vec![ascending(Collation::NoCase); values.len()], values.len());
+            push_insert_key(routine, cursor, values);
+        });
+    };
+    insert(&mut machine, &[text("Abc"), integer(1), integer(7)]);
+    let mut delete = |name: &str| {
+        delete_from(&mut machine, root, computed_key(3, 1), &[text(name), integer(2), Value::Real(7.0)])
+    };
+    assert_eq!(delete("abd"), Err(VmError::MissingKey));
+    assert_eq!(delete("aBC"), Ok(Vec::new()));
+    assert_eq!(delete("aBC"), Err(VmError::MissingKey));
+
+    for (computed, expected) in [(63, Ok(Vec::new())), (64, Err(VmError::MissingKey))] {
+        let mut values = vec![integer(1); 66];
+        insert(&mut machine, &values);
+        values[computed] = integer(2);
+        assert_eq!(delete_from(&mut machine, root, computed_key(66, computed), &values), expected);
+    }
+
+    // An entry that ends before the rowid is damage, not another row.
+    let root = page(2);
+    let mut machine = open_written(|btree| {
+        assert_eq!(btree.create_tree(TreeKind::Index), Ok(root));
+        let order = KeyOrder::new(vec![ascending(Collation::Binary)], TextEncoding::Utf8);
+        let cursor = btree.open_key_cursor(root, order);
+        btree.insert_key(cursor, &record(&[integer(1).as_value_ref()])).unwrap();
+    });
+    let deleted = delete_from(&mut machine, root, computed_key(2, 0), &integers_of([2, 1]));
+    assert_eq!(deleted, Err(VmError::DamagedRecord(RecordError::MissingValue)));
+}
+
+/// A pinned cursor keeps its tree from a change through every other cursor, and through its own from a clear alone.
+fn pin_cursors() {
+    type Change = fn(&mut RoutineBuilder, TreeCursor);
+    let insert: Change = |routine, cursor| push_insert_integer(routine, cursor, 9);
+    let delete: Change = |routine, cursor| {
+        push_seek_integer(routine, cursor, 1);
+        routine.push(Instruction::Delete { cursor, is_counted: false });
+    };
+    let clear: Change = |routine, cursor| routine.push(Instruction::Clear { cursor, count: None, is_counted: false });
+    let delete_key: Change = |routine, cursor| {
+        let TreeCursor::Index(cursor) = cursor else { panic!("only an index has keys") };
+        let key = load_all(routine, &[integer(3)]);
+        routine.push(Instruction::DeleteKey { cursor, key });
+    };
+
+    for kind in [TreeKind::Table, TreeKind::Index] {
+        let (_, mut machine) = open_machine();
+        let root = create_filled(&mut machine, kind, 1..=3);
+        let beside = create_filled(&mut machine, kind, 1..=3);
+        let mut change = |write: &dyn Fn(&mut RoutineBuilder, TreeCursor, TreeCursor)| {
+            try_run(&mut machine, |routine| {
+                let (pinned, other) = (cursor_at(routine, kind, root), cursor_at(routine, kind, root));
+                push_seek_integer(routine, pinned, 2);
+                routine.push(Instruction::PinCursor { cursor: pinned });
+                write(routine, pinned, other);
+            })
+        };
+        let mut changes = vec![insert, delete, clear];
+        if kind == TreeKind::Index {
+            changes.push(delete_key);
+        }
+        for (number, refused) in changes.iter().enumerate() {
+            let changed = change(&|routine, _, other| refused(routine, other));
+            assert_eq!(changed, Err(VmError::TreePinned), "{:?} {}", kind, number);
+        }
+        assert_eq!(change(&|routine, pinned, _| clear(routine, pinned)), Err(VmError::TreePinned), "{:?}", kind);
+
+        // Other trees change, and so does this one through the cursor itself or once that is unpinned, by one
+        // `UnpinCursor` for however many pins. The statements above failed, which let go of their pins.
+        let changed = change(&|routine, pinned, other| {
+            let beside = cursor_at(routine, kind, beside);
+            insert(routine, beside);
+            routine.push(Instruction::Delete { cursor: pinned, is_counted: false });
+            routine.push(Instruction::PinCursor { cursor: pinned });
+            routine.push(Instruction::UnpinCursor { cursor: pinned });
+            insert(routine, other);
+        });
+        assert_eq!(changed, Ok(Vec::new()), "{:?}", kind);
+        assert_eq!(read_tree(&mut machine, kind, root, Direction::Forwards), integers([1, 3, 9]), "{:?}", kind);
+    }
+}
+
+/// The pin of a statement that stands on a row holds for the others, and one in a routine around the change for that.
+fn pin_across_statements_and_calls() {
+    let (_, mut machine) = open_machine();
+    let root = create_filled(&mut machine, TreeKind::Table, 1..=3);
+    let insert = || {
+        build_program(&[WRITING], |routine| {
+            let cursor = table_at(routine, root, 1);
+            push_insert_row(routine, cursor, 9, &[integer(9)]);
+        })
+    };
+    let reader = start(&mut machine, build_program(&[READING], |routine| {
+        let cursor = table_at(routine, root, 1).into();
+        push_seek_integer(routine, cursor, 2);
+        routine.push(Instruction::PinCursor { cursor });
+        push_emit_entry(routine, cursor, &[0]);
+    }));
+    assert_eq!(failure_of(&mut machine, insert()), (VmError::TreePinned, "constraint failed".to_string()));
+    machine.reset(reader).unwrap();
+    assert_eq!(run_program(&mut machine, insert()), Ok(Vec::new()));
+    machine.finalize(reader).unwrap();
+
+    let program = build_calling_program(
+        |program| {
+            let trigger = program.routine("trigger", 0);
+            let mut routine = program.write_routine(trigger);
+            let cursor = table_at(&mut routine, root, 1);
+            push_insert_row(&mut routine, cursor, 10, &[integer(10)]);
+            routine.push(Instruction::Halt);
+            program.define(routine);
+            vec![trigger]
+        },
+        |routine, routines| {
+            let cursor = table_at(routine, root, 1).into();
+            let (arguments, if_ignored) = (routine.registers(0), routine.label());
+            routine.push(Instruction::PinCursor { cursor });
+            routine.push(Instruction::Invoke { routine: routines[0], arguments, if_ignored, is_recursive: true });
+            routine.place(if_ignored);
+        },
+    );
+    assert_eq!(run_program(&mut machine, program), Err(VmError::TreePinned));
+    assert_eq!(stored_rowids(&mut machine, READING, root), [1, 2, 3, 9]);
+}
+
+/// A cursor that fills an index in its order leaves fewer pages than another one, and puts each entry at its place.
+fn fill_an_index() {
+    let fill = |is_filling: bool| {
+        let (_, mut machine) = open_machine();
+        let root = create_tree(&mut machine, TreeKind::Index);
+        let pages = run_writing(&mut machine, |routine| {
+            let key = stored_key(vec![ascending(Collation::Binary)]);
+            let source = IndexSource::Stored { database: MAIN, root: Root::Page(root), key };
+            let cursor =
+                if is_filling { routine.filling_cursor(source, 1) } else { routine.index_cursor(source, 1) };
+            for value in (0..2000).chain([-1]) {
+                push_insert_key(routine, cursor, &[integer(value)]);
+            }
+            let into = routine.register();
+            routine.push(Instruction::PageCount { database: MAIN, into });
+            routine.push(Instruction::EmitRow { values: into.into() });
+        });
+        let entries = read_tree(&mut machine, TreeKind::Index, root, Direction::Forwards);
+        assert_eq!(entries, integers(-1..2000), "{}", is_filling);
+        integers_of_rows(pages)[0]
+    };
+    let (filled, other) = (fill(true), fill(false));
+    assert!(filled < other, "{} pages against {}", filled, other);
 }
 
 /// Several cursors on one ephemeral table and one index, beside a stored tree with the same root page.
