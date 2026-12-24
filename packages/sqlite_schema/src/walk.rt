@@ -4,8 +4,8 @@
 
 use rattlebell__sqlite_syntax::{
     CommonTable, Expression, ExpressionKind, FrameBound, FromClause, InSet, InsertQuery, JoinConstraint, OrderingTerm, Over,
-    Query, Raise, ResultColumn, ResultColumnKind, Select, SelectCore, Source, SourceKind, TriggerStep, TriggerStepKind,
-    UpsertAction, Window,
+    Query, Raise, ResultColumn, ResultColumnKind, RowLimit, Select, SelectCore, Source, SourceKind, TriggerStep,
+    TriggerStepKind, UpsertAction, Window,
 };
 
 /// What a walk comes by. Each is met before what it holds.
@@ -30,6 +30,12 @@ pub(crate) trait Visitor<'a> {
     type Stop;
 
     fn visit(&mut self, node: Node<'a>) -> Result<Step, Self::Stop>;
+
+    /// Whether the walk goes into the distances of the frames of windows. SQLite makes one that is no constant NULL while
+    /// it parses, so that whatever it looks for later is not in there. `sqlite3WindowOffsetExpr` in `window.c`.
+    fn looks_into_distances(&self) -> bool {
+        true
+    }
 }
 
 /// A whole query with its common tables: its result columns, WHERE, GROUP BY, HAVING, the windows, FROM, then the query
@@ -38,41 +44,95 @@ pub(crate) fn walk_select<'a, V: Visitor<'a>>(select: &'a Select, visitor: &mut 
     if visitor.visit(Node::Select(select))? == Step::Past {
         return Ok(());
     }
-    let mut cores: Vec<&'a SelectCore> = vec![&select.first];
-    cores.extend(select.compounds.iter().map(|compound| &compound.core));
-    let last = cores.len() - 1;
-    for (position, core) in cores.into_iter().enumerate().rev() {
-        let query = match core {
+    for position in (0..=select.compounds.len()).rev() {
+        match core_at(select, position) {
             SelectCore::Values(rows) => {
-                for value in rows.iter().flatten() {
-                    walk_expression(value, visitor)?;
-                }
-                None
+                walk_rows(rows, visitor)?;
+                walk_end(select, position, visitor)?;
             }
             SelectCore::Query(query) => {
-                walk_query_expressions(query, visitor)?;
-                Some(query)
-            }
-        };
-        if position == last {
-            walk_ordering(&select.order_by, visitor)?;
-            if let Some(limit) = &select.limit {
-                walk_expression(&limit.count, visitor)?;
-                if let Some(offset) = &limit.offset {
-                    walk_expression(&offset.count, visitor)?;
+                walk_results(&query.columns, visitor)?;
+                walk_optional(query.filter.as_ref(), visitor)?;
+                walk_groups(query, visitor)?;
+                walk_end(select, position, visitor)?;
+                walk_named_windows(query, visitor)?;
+                if let Some(from) = &query.from {
+                    walk_from(from, visitor)?;
                 }
-            }
-        }
-        if let Some(query) = query {
-            for window in &query.windows {
-                walk_window(&window.window, visitor)?;
-            }
-            if let Some(from) = &query.from {
-                walk_from(from, visitor)?;
             }
         }
     }
     walk_common_tables(&select.with, visitor)
+}
+
+/// The query at a place of a compound, from the left.
+pub(crate) fn core_at(select: &Select, position: usize) -> &SelectCore {
+    match position.checked_sub(1).and_then(|behind| select.compounds.get(behind)) {
+        Some(compound) => &compound.core,
+        None => &select.first,
+    }
+}
+
+/// The expressions of one query of a compound as the expansion of SQLite comes by them, when its sources are known: the
+/// conditions of ON are part of WHERE by then, and the arguments of its sources are the last. Of the sources only these
+/// are met.
+pub(crate) fn walk_joined_expressions<'a, V: Visitor<'a>>(
+    select: &'a Select,
+    position: usize,
+    visitor: &mut V,
+) -> Result<(), V::Stop> {
+    let query = match core_at(select, position) {
+        SelectCore::Values(rows) => {
+            walk_rows(rows, visitor)?;
+            return walk_end(select, position, visitor);
+        }
+        SelectCore::Query(query) => query,
+    };
+    walk_results(&query.columns, visitor)?;
+    walk_optional(query.filter.as_ref(), visitor)?;
+    query.from.iter().try_for_each(|from| walk_conditions(from, visitor))?;
+    walk_groups(query, visitor)?;
+    walk_end(select, position, visitor)?;
+    walk_named_windows(query, visitor)?;
+    query.from.iter().try_for_each(|from| walk_arguments(from, visitor))
+}
+
+/// The conditions of ON in a FROM clause, but not those of joined sources in parentheses.
+pub(crate) fn walk_conditions<'a, V: Visitor<'a>>(from: &'a FromClause, visitor: &mut V) -> Result<(), V::Stop> {
+    for join in &from.joins {
+        if let Some(JoinConstraint::On(condition)) = &join.constraint {
+            walk_expression(condition, visitor)?;
+        }
+    }
+    Ok(())
+}
+
+/// The arguments of the sources in a FROM clause, but not those of joined sources in parentheses.
+pub(crate) fn walk_arguments<'a, V: Visitor<'a>>(from: &'a FromClause, visitor: &mut V) -> Result<(), V::Stop> {
+    for source in std::iter::once(&from.first).chain(from.joins.iter().map(|join| &join.source)) {
+        if let SourceKind::Function { arguments, .. } = &source.kind {
+            walk_all(arguments, visitor)?;
+        }
+    }
+    Ok(())
+}
+
+/// ORDER BY and LIMIT, where the query at this place is the last one, which they belong to.
+fn walk_end<'a, V: Visitor<'a>>(select: &'a Select, position: usize, visitor: &mut V) -> Result<(), V::Stop> {
+    if position < select.compounds.len() {
+        return Ok(());
+    }
+    walk_ordering(&select.order_by, visitor)?;
+    let Some(limit) = &select.limit else {
+        return Ok(());
+    };
+    walk_expression(&limit.count, visitor)?;
+    walk_optional(limit.offset.as_ref().map(|offset| &offset.count), visitor)
+}
+
+/// The rows of VALUES, each a query of a compound for SQLite, and so the last one first.
+fn walk_rows<'a, V: Visitor<'a>>(rows: &'a [Vec<Expression>], visitor: &mut V) -> Result<(), V::Stop> {
+    rows.iter().rev().try_for_each(|row| walk_all(row, visitor))
 }
 
 pub(crate) fn walk_common_tables<'a, V: Visitor<'a>>(
@@ -82,11 +142,14 @@ pub(crate) fn walk_common_tables<'a, V: Visitor<'a>>(
     tables.iter().try_for_each(|table| walk_select(&table.select, visitor))
 }
 
-fn walk_query_expressions<'a, V: Visitor<'a>>(query: &'a Query, visitor: &mut V) -> Result<(), V::Stop> {
-    walk_results(&query.columns, visitor)?;
-    walk_optional(query.filter.as_ref(), visitor)?;
+fn walk_groups<'a, V: Visitor<'a>>(query: &'a Query, visitor: &mut V) -> Result<(), V::Stop> {
     walk_all(&query.group_by, visitor)?;
     walk_optional(query.having.as_ref(), visitor)
+}
+
+/// The windows behind WINDOW, the one defined last first, as SQLite links them.
+fn walk_named_windows<'a, V: Visitor<'a>>(query: &'a Query, visitor: &mut V) -> Result<(), V::Stop> {
+    query.windows.iter().rev().try_for_each(|window| walk_window(&window.window, None, visitor))
 }
 
 /// The columns of a result, or of RETURNING.
@@ -125,7 +188,7 @@ fn walk_source<'a, V: Visitor<'a>>(source: &'a Source, visitor: &mut V) -> Resul
     }
 }
 
-/// An expression: itself, then its operands from the left, then its window.
+/// An expression: itself, then its operands from the left, then its window. `sqlite3WalkExprNN`.
 pub(crate) fn walk_expression<'a, V: Visitor<'a>>(
     expression: &'a Expression,
     visitor: &mut V,
@@ -167,12 +230,13 @@ pub(crate) fn walk_expression<'a, V: Visitor<'a>>(
         }
         ExpressionKind::Exists(select) | ExpressionKind::Subquery(select) => walk_select(select, visitor),
         ExpressionKind::Function(call) => {
-            walk_all(&call.arguments, visitor)?;
+            // The order of the arguments hangs on the call as its left operand, `sqlite3ExprAddFunctionOrderBy`.
             walk_ordering(&call.order_by, visitor)?;
-            if let Some(Over::Window(window)) = &call.over {
-                walk_window(window, visitor)?;
+            walk_all(&call.arguments, visitor)?;
+            match &call.over {
+                Some(Over::Window(window)) => walk_window(window, call.filter.as_ref(), visitor),
+                Some(Over::Name(_)) | None => walk_optional(call.filter.as_ref(), visitor),
             }
-            walk_optional(call.filter.as_ref(), visitor)
         }
         ExpressionKind::Row(values) => walk_all(values, visitor),
         ExpressionKind::Case { operand, branches, otherwise } => {
@@ -185,6 +249,80 @@ pub(crate) fn walk_expression<'a, V: Visitor<'a>>(
         }
         ExpressionKind::Raise(Raise::Error { message, .. }) => walk_expression(message, visitor),
     }
+}
+
+/// How many expressions stand on top of each other, as SQLite counts them: a row value is as high as a literal, each dot
+/// in a name is one more, and what stands in a FROM clause, in a window, or in the ORDER BY of a call does not count.
+/// `sqlite3ExprSetHeightAndFlags` in `expr.c`. The parser holds the nesting to its limit by the same count.
+pub(crate) fn height_of(expression: &Expression) -> u32 {
+    let inner = match &expression.kind {
+        ExpressionKind::Column(reference) => match &reference.table {
+            Some(table) => 1 + u32::from(table.schema.is_some()),
+            None => 0,
+        },
+        ExpressionKind::Literal(_)
+        | ExpressionKind::Parameter(_)
+        | ExpressionKind::Row(_)
+        | ExpressionKind::Raise(Raise::Ignore) => 0,
+        ExpressionKind::Unary { operand, .. }
+        | ExpressionKind::NullTest { operand, .. }
+        | ExpressionKind::Cast { operand, .. }
+        | ExpressionKind::Collate { operand, .. } => height_of(operand),
+        ExpressionKind::Binary { left, right, .. } => height_of(left).max(height_of(right)),
+        ExpressionKind::Like(like) => {
+            let operands = height_of(&like.pattern).max(height_of(&like.operand));
+            operands.max(highest(&like.escape)) + u32::from(like.is_negated)
+        }
+        ExpressionKind::Between { operand, low, high, is_negated } => {
+            height_of(operand).max(height_of(low)).max(height_of(high)) + u32::from(*is_negated)
+        }
+        ExpressionKind::In { operand, set, is_negated } => {
+            let set = match set {
+                InSet::List(values) => highest(values),
+                InSet::Select(select) => height_of_select(select),
+                InSet::Table { .. } => 0,
+            };
+            height_of(operand).max(set) + u32::from(*is_negated)
+        }
+        ExpressionKind::Exists(select) | ExpressionKind::Subquery(select) => height_of_select(select),
+        ExpressionKind::Function(call) => highest(&call.arguments),
+        ExpressionKind::Case { operand, branches, otherwise } => {
+            let branches = branches.iter().map(|branch| height_of(&branch.when).max(height_of(&branch.then))).max();
+            let ends = highest(operand.as_deref()).max(highest(otherwise.as_deref()));
+            ends.max(branches.unwrap_or(0))
+        }
+        ExpressionKind::Raise(Raise::Error { message, .. }) => height_of(message),
+    };
+    inner.saturating_add(1)
+}
+
+/// The height of LIMIT and OFFSET, which are one expression for SQLite.
+pub(crate) fn height_of_limit(limit: &RowLimit) -> u32 {
+    let offset = highest(limit.offset.as_ref().map(|offset| &offset.count));
+    height_of(&limit.count).max(offset).saturating_add(1)
+}
+
+/// The height of the highest expression of a query. `heightOfSelect` in `expr.c`.
+fn height_of_select(select: &Select) -> u32 {
+    let limit = select.limit.as_ref().map(height_of_limit);
+    let order = highest(select.order_by.iter().map(|term| &term.expression));
+    let cores = (0..=select.compounds.len()).map(|position| match core_at(select, position) {
+        SelectCore::Values(rows) => highest(rows.iter().flatten()),
+        SelectCore::Query(query) => {
+            let results = query.columns.iter().map(|column| match &column.kind {
+                ResultColumnKind::Expression { expression, .. } => height_of(expression),
+                ResultColumnKind::All => 1,
+                ResultColumnKind::AllOf(_) => 2,
+            });
+            let results = results.max().unwrap_or(0);
+            results.max(highest(&query.filter)).max(highest(&query.group_by)).max(highest(&query.having))
+        }
+    });
+    cores.max().unwrap_or(0).max(order).max(limit.unwrap_or(0))
+}
+
+fn highest<'a>(expressions: impl IntoIterator<Item = &'a Expression>) -> u32 {
+    expressions.into_iter().map(height_of).max().unwrap_or(0)
 }
 
 /// A statement of a trigger.
@@ -225,10 +363,16 @@ pub(crate) fn walk_insert_query<'a, V: Visitor<'a>>(query: &'a InsertQuery, visi
     Ok(())
 }
 
-fn walk_window<'a, V: Visitor<'a>>(window: &'a Window, visitor: &mut V) -> Result<(), V::Stop> {
+/// A window with the FILTER of the call it belongs to, which SQLite keeps as a part of it.
+pub(crate) fn walk_window<'a, V: Visitor<'a>>(
+    window: &'a Window,
+    filter: Option<&'a Expression>,
+    visitor: &mut V,
+) -> Result<(), V::Stop> {
     walk_ordering(&window.order_by, visitor)?;
     walk_all(&window.partition_by, visitor)?;
-    let Some(frame) = &window.frame else {
+    walk_optional(filter, visitor)?;
+    let Some(frame) = window.frame.as_ref().filter(|_| visitor.looks_into_distances()) else {
         return Ok(());
     };
     for bound in [&frame.start, &frame.end] {

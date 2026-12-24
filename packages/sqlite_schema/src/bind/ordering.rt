@@ -1,1 +1,664 @@
 #![dialect(Rust)]
+
+//! ORDER BY and GROUP BY, whose terms can mean a result by its number, its alias, or its expression.
+//! `resolveOrderGroupBy` and `resolveCompoundOrderBy` in `resolve.c`.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_syntax::{
+    ColumnReference, Direction, Expression, ExpressionKind, InSet, Limit, Literal, Name, OrderingTerm, ParseErrorKind,
+    Span, Text, UnaryOperator,
+};
+
+use crate::bind::literal::number_value;
+use crate::bind::query::{BoundPart, ExpandedCoreKind, ExpandedSelect, Nested};
+use crate::bind::star::ExpandedColumn;
+use crate::binder::{Binder, NameTarget, NamedResult, Place, Scope};
+use crate::bound::expression::{
+    BoundAggregate, BoundColumn, BoundExpression, BoundExpressionKind, BoundFrameBound, BoundInSet, BoundWindow,
+    ExpressionCollation, RowField, SortOrder, SortTerm,
+};
+use crate::bound::query::{OrderedValue, ResultOrder};
+use crate::definition::names::known_text;
+use crate::definition::table::ColumnIndex;
+use crate::environment::FunctionDefinition;
+use crate::error::name::{FunctionClass, NameFault};
+use crate::error::query::{OrderedClause, QueryFault};
+use crate::error::{SchemaError, SchemaErrorKind};
+use crate::walk::{walk_expression, Node, Step, Visitor};
+
+/// The highest number of a result that SQLite can write down.
+const HIGHEST_NUMBER: i64 = 0xffff;
+
+/// Looks for a query in an expression.
+struct QuerySearch {
+    visited: usize,
+}
+
+/// That a search found something.
+struct Found;
+
+/// What a term of GROUP BY means.
+enum GroupedValue {
+    /// The result at this place, from 0.
+    Result(usize),
+    Expression {
+        expression: Box<BoundExpression>,
+        /// Whether an aggregate over the rows of the query is written in it, and does not come from an alias.
+        writes_aggregate: bool,
+    },
+}
+
+/// How an expression stands to another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Likeness {
+    Same,
+    /// One is the other with COLLATE.
+    ButCollation,
+    Different,
+}
+
+impl<'a> Binder<'a> {
+    /// The ORDER BY of a query that is no compound. Its scope is the innermost one, with the results in it.
+    pub(crate) fn bind_order_by(
+        &mut self,
+        terms: &'a [OrderingTerm],
+        columns: &[ExpandedColumn<'a>],
+    ) -> Nested<Vec<ResultOrder>> {
+        let mut bound = Vec::with_capacity(terms.len());
+        for (place, term) in terms.iter().enumerate() {
+            let written = without_collation(&term.expression);
+            let named = match bare_name(written) {
+                Some(name) => self.scopes.last().and_then(|scope| result_with_alias(scope, name)),
+                None => None,
+            };
+            if let (Some(result), Some(name)) = (named, bare_name(written)) {
+                let target = self.scopes.last().and_then(|scope| star_target(scope, columns, result));
+                self.note_star_name(name, target);
+                bound.push(OrderedValue::Result(ColumnIndex::new(result)));
+            } else if let Some(result) = self.numbered_result(OrderedClause::OrderBy, place, written)? {
+                bound.push(OrderedValue::Result(ColumnIndex::new(result)));
+            } else {
+                let expression = self.bind_clause(&term.expression)?;
+                bound.push(self.result_or_expression(expression));
+            }
+        }
+        if self.is_renaming() {
+            return Ok(Vec::new());
+        }
+        self.order_results(terms, bound)
+    }
+
+    /// An expression, or the result that is the same. Of several SQLite takes the last one.
+    fn result_or_expression(&self, expression: Box<BoundExpression>) -> OrderedValue {
+        let results = self.scopes.last().map_or(&[][..], |scope| &scope.results);
+        let same = results.iter().rposition(|result| likeness(&expression, &result.expression) == Likeness::Same);
+        match same {
+            Some(result) => OrderedValue::Result(ColumnIndex::new(result)),
+            None => OrderedValue::Expression(*expression),
+        }
+    }
+
+    /// The terms of ORDER BY, of which the values are bound.
+    fn order_results(&mut self, terms: &[OrderingTerm], bound: Vec<OrderedValue>) -> Nested<Vec<ResultOrder>> {
+        if terms.len() > self.column_limit() {
+            return Err(Box::new(ParseErrorKind::TooManyOrderingTerms.into()));
+        }
+        let mut order_by = Vec::with_capacity(terms.len());
+        for (place, (term, value)) in terms.iter().zip(bound).enumerate() {
+            let own = match &value {
+                OrderedValue::Expression(expression) => expression.collation.clone(),
+                OrderedValue::Result(column) => {
+                    let results = self.scopes.last().map_or(&[][..], |scope| &scope.results);
+                    let maximum = results.len();
+                    let result = results.get(column.position());
+                    let result = result.ok_or_else(|| {
+                        let clause = OrderedClause::OrderBy;
+                        SchemaError::from(QueryFault::TermOutOfRange { clause, term: place + 1, maximum })
+                    })?;
+                    result.expression.collation.clone()
+                }
+            };
+            let collation = self.written_collation(&term.expression).or(own);
+            order_by.push(ResultOrder { value, order: self.sort_order(term, collation) });
+        }
+        Ok(order_by)
+    }
+
+    /// GROUP BY. A term that is the number of a result becomes a copy of it.
+    pub(crate) fn bind_group_by(&mut self, terms: &'a [Expression]) -> Nested<Vec<SortTerm>> {
+        let mut bound = Vec::with_capacity(terms.len());
+        for (place, term) in terms.iter().enumerate() {
+            bound.push(match self.numbered_result(OrderedClause::GroupBy, place, without_collation(term))? {
+                Some(result) => GroupedValue::Result(result),
+                None => {
+                    self.open_group_term(term);
+                    let expression = self.bind_clause(term)?;
+                    GroupedValue::Expression { expression, writes_aggregate: self.close_group_term() }
+                }
+            });
+        }
+        if self.is_renaming() {
+            return Ok(Vec::new());
+        }
+        Ok(self.group_results(terms, bound)?)
+    }
+
+    /// Prepares the scope for a term of GROUP BY. An aggregate behind an alias marks a term only where the alias is all of
+    /// it. Inside of an expression SQLite finds it once it computes the groups, as one that has no rows to go over.
+    fn open_group_term(&mut self, term: &Expression) {
+        let is_inside = bare_name(term).is_none() && !self.is_renaming();
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.has_aggregate = false;
+            scope.is_before_groups = is_inside;
+        }
+    }
+
+    /// Gives whether the term holds an aggregate that is written in it. The query is known to have groups, so that nobody
+    /// asks the scope for its aggregates any more.
+    fn close_group_term(&mut self) -> bool {
+        self.scopes.last_mut().is_some_and(|scope| {
+            scope.is_before_groups = false;
+            scope.has_aggregate
+        })
+    }
+
+    /// The terms of GROUP BY, of which the values are bound.
+    fn group_results(
+        &mut self,
+        terms: &'a [Expression],
+        bound: Vec<GroupedValue>,
+    ) -> Result<Vec<SortTerm>, SchemaError> {
+        if terms.len() > self.column_limit() {
+            return Err(QueryFault::TooManyGroupTerms.into());
+        }
+        let mut group_by = Vec::with_capacity(terms.len());
+        let mut has_aggregate = false;
+        for (place, (written, term)) in terms.iter().zip(bound).enumerate() {
+            let (expression, is_marked) = match term {
+                GroupedValue::Result(result) => {
+                    let is_whole = std::ptr::eq(without_collation(written), written);
+                    (self.copy_to_group(written, result, place)?, is_whole)
+                }
+                GroupedValue::Expression { expression, writes_aggregate } => {
+                    has_aggregate |= writes_aggregate;
+                    (*expression, bare_name(written).is_some())
+                }
+            };
+            has_aggregate |= is_marked && self.own_aggregate(&expression).is_some();
+            group_by.push(expression);
+        }
+        if has_aggregate {
+            return Err(QueryFault::AggregateInGroupBy.into());
+        }
+        let terms = group_by.into_iter().map(|expression| {
+            let collation = expression.collation.as_ref().map(|collation| collation.collation.clone());
+            let collation = self.used_collation(collation);
+            SortTerm { expression, order: SortOrder { collation, direction: Direction::Ascending, nulls: None } }
+        });
+        Ok(terms.collect())
+    }
+
+    /// The result that a term of GROUP BY names by its number, with the collation of the term.
+    fn copy_to_group(
+        &mut self,
+        written: &Expression,
+        result: usize,
+        place: usize,
+    ) -> Result<BoundExpression, SchemaError> {
+        let results = self.scopes.last().map_or(&[][..], |scope| &scope.results);
+        let maximum = results.len();
+        let Some(result) = results.get(result) else {
+            let fault = QueryFault::TermOutOfRange { clause: OrderedClause::GroupBy, term: place + 1, maximum };
+            return Err(fault.into());
+        };
+        let mut size = 0;
+        let mut window = None;
+        let measured: Result<(), Found> = result.expression.try_for_each(|part, position| {
+            size += 1;
+            if let BoundExpressionKind::Window(call) = &part.kind {
+                if !position.is_in_query {
+                    window = Some(known_text(call.function.name()));
+                }
+            }
+            Ok(())
+        });
+        debug_assert!(measured.is_ok());
+        let (expression, offset) = (result.expression.clone(), result.last_call);
+        self.charge(size)?;
+        if let Some(function) = window {
+            // SQLite finds it only once it computes the groups.
+            let kind = NameFault::MisusedFunction { class: FunctionClass::Window, function }.into();
+            self.note_late_fault(SchemaError { kind, offset });
+        }
+        let Some(collation) = self.written_collation(written) else {
+            return Ok(expression);
+        };
+        if let Some(function) = self.own_aggregate(&expression) {
+            self.note_late_fault(SchemaError { kind: NameFault::MisusedAggregate { function }.into(), offset });
+        }
+        let affinity = expression.affinity;
+        let kind = BoundExpressionKind::Collate(Box::new(expression));
+        Ok(BoundExpression { kind, affinity, collation: Some(collation) })
+    }
+
+    /// The name of an aggregate in an expression that goes over the rows of the innermost query.
+    fn own_aggregate(&self, expression: &BoundExpression) -> Option<Text> {
+        let query = self.scopes.last().and_then(|scope| scope.query);
+        let found = expression.try_for_each(|part, _| match &part.kind {
+            BoundExpressionKind::Aggregate(call) if query == Some(call.owner) => {
+                Err(known_text(call.function.name()))
+            }
+            _ => Ok(()),
+        });
+        found.err()
+    }
+
+    /// The ORDER BY of a compound, each term of which has to be a result of one of its queries. The leftmost query that
+    /// has it counts.
+    pub(crate) fn bind_compound_order(
+        &mut self,
+        expanded: &ExpandedSelect<'a>,
+        parts: &mut [BoundPart],
+    ) -> Result<Vec<ResultOrder>, SchemaError> {
+        let terms = expanded.order_by;
+        if terms.len() > self.column_limit() {
+            return Err(ParseErrorKind::TooManyOrderingTerms.into());
+        }
+        let mut found: Vec<Option<usize>> = vec![None; terms.len()];
+        for (part, core) in parts.iter_mut().zip(&expanded.cores) {
+            if found.iter().all(|result| result.is_some()) {
+                break;
+            }
+            let Some(scope) = part.scope.take() else {
+                continue;
+            };
+            let mut scope = *scope;
+            let columns = match &core.kind {
+                ExpandedCoreKind::Query(query) => &query.columns[..],
+                ExpandedCoreKind::Rows(_) => &[],
+            };
+            for (place, term) in terms.iter().enumerate() {
+                if found[place].is_some() {
+                    continue;
+                }
+                let written = without_collation(&term.expression);
+                let maximum = scope.results.len();
+                if let Some((number, span)) = written_number(written) {
+                    let result = usize::try_from(number).ok().and_then(|number| number.checked_sub(1));
+                    let result = result.filter(|result| *result < maximum);
+                    found[place] = Some(result.ok_or_else(|| {
+                        let clause = OrderedClause::OrderBy;
+                        self.error_at(QueryFault::TermOutOfRange { clause, term: place + 1, maximum }, span)
+                    })?);
+                } else {
+                    let (looked_in, result) = self.match_result(scope, written, columns)?;
+                    scope = looked_in;
+                    found[place] = result;
+                }
+            }
+        }
+        let mut order_by = Vec::with_capacity(terms.len());
+        for (place, (term, result)) in terms.iter().zip(found).enumerate() {
+            let result = result.ok_or(QueryFault::UnmatchedTerm { term: place + 1 })?;
+            let order = match self.written_collation(&term.expression) {
+                Some(collation) => self.sort_order(term, Some(collation)),
+                None => {
+                    let collation = self.compound_collation(parts, result);
+                    SortOrder { collation, direction: term.direction, nulls: term.nulls }
+                }
+            };
+            order_by.push(ResultOrder { value: OrderedValue::Result(ColumnIndex::new(result)), order });
+        }
+        Ok(order_by)
+    }
+
+    /// The result of a query that a term of the ORDER BY of its compound is, if any, with the scope of the query. A term
+    /// that means nothing there is no fault, since it may be a result of the next query.
+    fn match_result(
+        &mut self,
+        scope: Scope,
+        written: &'a Expression,
+        columns: &[ExpandedColumn<'a>],
+    ) -> Result<(Scope, Option<usize>), SchemaError> {
+        if let Some(name) = bare_name(written) {
+            if let Some(result) = result_with_alias(&scope, name) {
+                self.note_star_name(name, star_target(&scope, columns, result));
+                return Ok((scope, Some(result)));
+            }
+        }
+        let mut search = QuerySearch { visited: 0 };
+        let holds_query = walk_expression(written, &mut search).is_err();
+        self.charge(search.visited)?;
+        if holds_query {
+            return Ok((scope, None));
+        }
+        let scope = Scope { allows_aggregates: true, allows_windows: false, is_before_groups: false, ..scope };
+        let noted = self.names.as_ref().map_or(0, |names| names.len());
+        let mut looked_in = None;
+        let (bound, _) = self.within_scope_alone(scope, |binder| {
+            let bound = binder.bind_value(written);
+            looked_in = binder.scopes.pop();
+            binder.scopes.push(Scope::new(Place::Statement));
+            Ok(bound)
+        });
+        let scope = looked_in.unwrap_or_else(|| Scope::new(Place::Statement));
+        let result = match bound? {
+            Ok(bound) => {
+                let is_near = |result: &NamedResult| likeness(&result.expression, &bound) != Likeness::Different;
+                scope.results.iter().position(is_near)
+            }
+            Err(fault) if fault.kind == SchemaErrorKind::TooLarge => return Err(*fault),
+            Err(_) => None,
+        };
+        if let Some(names) = self.names.as_mut().filter(|_| result.is_none()) {
+            names.truncate(noted);
+        }
+        Ok((scope, result))
+    }
+
+    /// The result whose number a term is, from 0. One past the last result is a fault only behind those of the names.
+    /// SQLite writes the number down in 16 bits.
+    fn numbered_result(
+        &self,
+        clause: OrderedClause,
+        place: usize,
+        written: &Expression,
+    ) -> Result<Option<usize>, SchemaError> {
+        let Some((number, span)) = written_number(written) else {
+            return Ok(None);
+        };
+        let result = Some(number).filter(|number| *number <= HIGHEST_NUMBER).and_then(|number| {
+            usize::try_from(number).ok().and_then(|number| number.checked_sub(1))
+        });
+        let maximum = self.scopes.last().map_or(0, |scope| scope.results.len());
+        match result {
+            Some(result) => Ok(Some(result)),
+            None => Err(self.error_at(QueryFault::TermOutOfRange { clause, term: place + 1, maximum }, span)),
+        }
+    }
+
+    fn column_limit(&self) -> usize {
+        self.environment.settings.limits.get(Limit::Columns) as usize
+    }
+
+    /// The collation that COLLATE gives a term.
+    fn written_collation(&mut self, term: &Expression) -> Option<ExpressionCollation> {
+        match &term.kind {
+            ExpressionKind::Collate { collation, .. } => {
+                Some(ExpressionCollation { collation: self.collation(collation.text()), is_explicit: true })
+            }
+            _ => None,
+        }
+    }
+
+    /// How a term of ORDER BY sorts, by the collation of its value.
+    pub(crate) fn sort_order(&mut self, term: &OrderingTerm, collation: Option<ExpressionCollation>) -> SortOrder {
+        SortOrder {
+            collation: self.used_collation(collation.map(|collation| collation.collation)),
+            direction: term.direction,
+            nulls: term.nulls,
+        }
+    }
+
+    /// Notes the column that a term means through the star that gives it, for ALTER TABLE. `resolveRenameStarTerm`.
+    fn note_star_name(&mut self, name: &Name, target: Option<NameTarget>) {
+        if let Some(target) = target {
+            self.note_name(name.span(), || target);
+        }
+    }
+}
+
+/// An expression without the COLLATE around it.
+fn without_collation(mut expression: &Expression) -> &Expression {
+    while let ExpressionKind::Collate { operand, .. } = &expression.kind {
+        expression = operand;
+    }
+    expression
+}
+
+/// The name that an expression is, where no table stands before it.
+fn bare_name(expression: &Expression) -> Option<&Name> {
+    match &expression.kind {
+        ExpressionKind::Column(reference) => match &**reference {
+            ColumnReference { table: None, name } => Some(name),
+            ColumnReference { .. } => None,
+        },
+        _ => None,
+    }
+}
+
+/// The first result with this alias. `resolveAsName`.
+fn result_with_alias(scope: &Scope, name: &Name) -> Option<usize> {
+    let is_named = |result: &NamedResult| result.alias.as_ref().is_some_and(|alias| alias.eq_ignore_case(name.text()));
+    scope.results.iter().position(is_named)
+}
+
+/// The column of a table that a result is, where a star gives it.
+fn star_target(scope: &Scope, columns: &[ExpandedColumn<'_>], result: usize) -> Option<NameTarget> {
+    if !matches!(columns.get(result), Some(ExpandedColumn::Star(_))) {
+        return None;
+    }
+    let BoundExpressionKind::Column(BoundColumn { row, field }) = &scope.results.get(result)?.expression.kind else {
+        return None;
+    };
+    let source = scope.sources.iter().find(|source| source.row == *row)?;
+    let column = match field {
+        RowField::Column(column) => Some(*column),
+        RowField::Rowid => source.rowid_alias,
+    };
+    Some(NameTarget::Column { table: source.table.clone()?, column: column? })
+}
+
+/// The number that an expression is, with a sign or without one, and where its digits stand. A larger one than SQLite
+/// keeps in 32 bits is a value like any other. `sqlite3ExprIsInteger` in `expr.c`.
+fn written_number(mut expression: &Expression) -> Option<(i64, Span)> {
+    let mut sign = 1;
+    loop {
+        match &expression.kind {
+            ExpressionKind::Unary { operator: UnaryOperator::Plus, operand } => expression = operand,
+            ExpressionKind::Unary { operator: UnaryOperator::Minus, operand } => {
+                sign = -sign;
+                expression = operand;
+            }
+            ExpressionKind::Literal(Literal::Number(number)) => {
+                return match number_value(number, false) {
+                    Ok(Value::Integer(value)) if value <= i64::from(i32::MAX) => {
+                        Some((value.checked_mul(sign)?, expression.span))
+                    }
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Whether two expressions are the same, so that the value of one is that of the other. Neither is one that holds a
+/// query. `sqlite3ExprCompare` in `expr.c`.
+fn likeness(left: &BoundExpression, right: &BoundExpression) -> Likeness {
+    let is_collated = |expression: &BoundExpression| matches!(expression.kind, BoundExpressionKind::Collate(_));
+    if is_collated(left) == is_collated(right) {
+        return if are_same(left, right) { Likeness::Same } else { Likeness::Different };
+    }
+    let (left, right) = (without_bound_collation(left), without_bound_collation(right));
+    if are_same(left, right) { Likeness::ButCollation } else { Likeness::Different }
+}
+
+fn without_bound_collation(mut expression: &BoundExpression) -> &BoundExpression {
+    while let BoundExpressionKind::Collate(operand) = &expression.kind {
+        expression = operand;
+    }
+    expression
+}
+
+/// The pairs of expressions that are left to compare. It needs no stack, however deep they nest.
+struct OpenPairs<'t> {
+    pairs: Vec<(&'t BoundExpression, &'t BoundExpression)>,
+}
+
+impl<'t> OpenPairs<'t> {
+    fn add(&mut self, left: &'t BoundExpression, right: &'t BoundExpression) -> bool {
+        self.pairs.push((left, right));
+        true
+    }
+
+    /// Adds two lists, and gives whether they are of one length.
+    fn add_all(&mut self, left: &'t [BoundExpression], right: &'t [BoundExpression]) -> bool {
+        self.pairs.extend(left.iter().zip(right));
+        left.len() == right.len()
+    }
+
+    fn add_optional(&mut self, left: &'t Option<BoundExpression>, right: &'t Option<BoundExpression>) -> bool {
+        self.add_all(left.as_slice(), right.as_slice())
+    }
+
+    /// Adds two orders, and gives whether they sort alike.
+    fn add_terms(&mut self, left: &'t [SortTerm], right: &'t [SortTerm]) -> bool {
+        let is_alike = |(left, right): (&'t SortTerm, &'t SortTerm)| {
+            self.pairs.push((&left.expression, &right.expression));
+            left.order.direction == right.order.direction && left.order.nulls == right.order.nulls
+        };
+        left.len() == right.len() && left.iter().zip(right).all(is_alike)
+    }
+
+    fn add_bound(&mut self, left: &'t BoundFrameBound, right: &'t BoundFrameBound) -> bool {
+        match (left, right) {
+            (BoundFrameBound::Unbounded, BoundFrameBound::Unbounded)
+            | (BoundFrameBound::CurrentRow, BoundFrameBound::CurrentRow) => true,
+            (BoundFrameBound::Preceding(left), BoundFrameBound::Preceding(right))
+            | (BoundFrameBound::Following(left), BoundFrameBound::Following(right)) => self.add(left, right),
+            _ => false,
+        }
+    }
+
+    fn add_window(&mut self, left: &'t BoundWindow, right: &'t BoundWindow) -> bool {
+        left.frame.unit == right.frame.unit
+            && left.frame.exclusion == right.frame.exclusion
+            && self.add_bound(&left.frame.start, &right.frame.start)
+            && self.add_bound(&left.frame.end, &right.frame.end)
+            && self.add_terms(&left.partition_by, &right.partition_by)
+            && self.add_terms(&left.order_by, &right.order_by)
+    }
+
+    fn add_aggregate(&mut self, left: &'t BoundAggregate, right: &'t BoundAggregate) -> bool {
+        is_same_function(&left.function, &right.function)
+            && left.is_distinct == right.is_distinct
+            && left.owner == right.owner
+            && self.add_all(&left.arguments, &right.arguments)
+            && self.add_terms(&left.order_by, &right.order_by)
+            && self.add_optional(&left.filter, &right.filter)
+    }
+
+    /// Compares what two expressions are themselves, and adds what is in them.
+    fn compare(&mut self, left: &'t BoundExpression, right: &'t BoundExpression) -> bool {
+        use BoundExpressionKind as Kind;
+        match (&left.kind, &right.kind) {
+            (Kind::Literal(left), Kind::Literal(right)) => left == right,
+            (Kind::Parameter(left), Kind::Parameter(right)) => left == right,
+            (Kind::Column(left), Kind::Column(right)) => left.row == right.row && left.field == right.field,
+            (
+                Kind::Unary { operator: left_operator, operand: left },
+                Kind::Unary { operator: right_operator, operand: right },
+            ) => left_operator == right_operator && self.add(left, right),
+            (Kind::Negate(left), Kind::Negate(right)) | (Kind::Plus(left), Kind::Plus(right)) => self.add(left, right),
+            (
+                Kind::Binary { operator: left_operator, left: left_first, right: left_second },
+                Kind::Binary { operator: right_operator, left: right_first, right: right_second },
+            ) => {
+                left_operator == right_operator
+                    && self.add(left_first, right_first)
+                    && self.add(left_second, right_second)
+            }
+            (Kind::Comparison(left), Kind::Comparison(right)) => {
+                left.operator == right.operator
+                    && self.add(&left.left, &right.left)
+                    && self.add(&left.right, &right.right)
+            }
+            (
+                Kind::NullTest { operand: left, is_negated: is_left_negated },
+                Kind::NullTest { operand: right, is_negated: is_right_negated },
+            ) => is_left_negated == is_right_negated && self.add(left, right),
+            (Kind::Between(left), Kind::Between(right)) => {
+                left.is_negated == right.is_negated
+                    && self.add(&left.operand, &right.operand)
+                    && self.add(&left.low, &right.low)
+                    && self.add(&left.high, &right.high)
+            }
+            (Kind::In(left), Kind::In(right)) => {
+                let (BoundInSet::List(left_values), BoundInSet::List(right_values)) = (&left.set, &right.set) else {
+                    return false;
+                };
+                left.is_negated == right.is_negated
+                    && self.add(&left.operand, &right.operand)
+                    && self.add_all(left_values, right_values)
+            }
+            (Kind::Call(left), Kind::Call(right)) => {
+                is_same_function(&left.function, &right.function) && self.add_all(&left.arguments, &right.arguments)
+            }
+            (Kind::Aggregate(left), Kind::Aggregate(right)) => self.add_aggregate(left, right),
+            (Kind::Window(left), Kind::Window(right)) => {
+                is_same_function(&left.function, &right.function)
+                    && self.add_window(&left.window, &right.window)
+                    && self.add_all(&left.arguments, &right.arguments)
+                    && self.add_optional(&left.filter, &right.filter)
+            }
+            (Kind::MissingFunction { name: left }, Kind::MissingFunction { name: right }) => left == right,
+            (Kind::Case(left), Kind::Case(right)) => {
+                let branches = left.branches.iter().zip(&right.branches);
+                for (left, right) in branches {
+                    self.add(&left.when, &right.when);
+                    self.add(&left.then, &right.then);
+                }
+                left.branches.len() == right.branches.len()
+                    && self.add_optional(&left.operand, &right.operand)
+                    && self.add_optional(&left.otherwise, &right.otherwise)
+            }
+            (
+                Kind::Cast { operand: left, affinity: left_affinity },
+                Kind::Cast { operand: right, affinity: right_affinity },
+            ) => left_affinity == right_affinity && self.add(left, right),
+            (Kind::Collate(left_operand), Kind::Collate(right_operand)) => {
+                let name = |expression: &'t BoundExpression| {
+                    expression.collation.as_ref().map(|collation| &collation.collation.name)
+                };
+                let is_same = match (name(left), name(right)) {
+                    (Some(left), Some(right)) => left.eq_ignore_case(right),
+                    (left, right) => left == right,
+                };
+                is_same && self.add(left_operand, right_operand)
+            }
+            (Kind::Row(left), Kind::Row(right)) => self.add_all(left, right),
+            // No RAISE is the same as another one, and neither is a query.
+            _ => false,
+        }
+    }
+}
+
+fn are_same(left: &BoundExpression, right: &BoundExpression) -> bool {
+    let mut open = OpenPairs { pairs: vec![(left, right)] };
+    while let Some((left, right)) = open.pairs.pop() {
+        if !open.compare(left, right) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_same_function(left: &FunctionDefinition, right: &FunctionDefinition) -> bool {
+    left.name().eq_ignore_ascii_case(right.name())
+}
+
+impl<'a> Visitor<'a> for QuerySearch {
+    type Stop = Found;
+
+    fn visit(&mut self, node: Node<'a>) -> Result<Step, Found> {
+        self.visited += 1;
+        match node {
+            Node::Expression(Expression {
+                kind: ExpressionKind::In { set: InSet::Table { .. }, .. }, ..
+            })
+            | Node::Select(_) => Err(Found),
+            Node::Expression(_) | Node::Source(_) => Ok(Step::Into),
+        }
+    }
+}
