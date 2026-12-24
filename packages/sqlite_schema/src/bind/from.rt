@@ -47,6 +47,8 @@ pub(crate) struct ExpandedSource<'a> {
     pub(crate) visible: VisibleSource,
     /// Its name as it is written, where it has one.
     written: Option<&'a ObjectName>,
+    /// Whether an alias stands behind that name.
+    pub(crate) has_alias: bool,
     /// The arguments behind its name.
     pub(crate) arguments: &'a [Expression],
     /// The condition of ON.
@@ -104,19 +106,20 @@ enum NamedSource<'a, 'o> {
 }
 
 /// A virtual table, of the schema or under the name of its module.
-struct NamedVirtualTable<'a> {
-    database: DatabaseId,
-    name: &'a Text,
-    module: &'a Text,
-    declared: ModuleTable,
+pub(crate) struct NamedVirtualTable<'a> {
+    pub(crate) database: DatabaseId,
+    pub(crate) name: &'a Text,
+    pub(crate) module: &'a Text,
+    pub(crate) declared: ModuleTable,
 }
 
-/// A name in a FROM clause with what stands behind it.
-struct WrittenTable<'a> {
-    name: &'a ObjectName,
-    arguments: Option<&'a [Expression]>,
-    index: Option<&'a IndexHint>,
-    alias: Option<&'a Name>,
+/// A name in a FROM clause, or of the target of a change, with what stands behind it.
+#[derive(Clone, Copy)]
+pub(crate) struct WrittenTable<'a> {
+    pub(crate) name: &'a ObjectName,
+    pub(crate) arguments: Option<&'a [Expression]>,
+    pub(crate) index: Option<&'a IndexHint>,
+    pub(crate) alias: Option<&'a Name>,
 }
 
 impl<'a> Binder<'a> {
@@ -149,7 +152,7 @@ impl<'a> Binder<'a> {
     }
 
     /// Keeps the names of a source that its `VisibleSource` has no place for, for the names of the results.
-    fn note_source_names(&mut self, source: &ExpandedSource<'a>) {
+    pub(crate) fn note_source_names(&mut self, source: &ExpandedSource<'a>) {
         if let Some(joined) = &source.joined {
             self.queries.joined_names.insert(source.id, joined.names.clone());
         }
@@ -211,7 +214,11 @@ impl<'a> Binder<'a> {
 
     /// Joined sources in parentheses: a query over all their columns, which still go by the names of their sources.
     /// `SF_NestedFrom` in SQLite.
-    fn expand_joined(&mut self, from: &'a FromClause, alias: Option<&'a Name>) -> Nested<Box<ExpandedSource<'a>>> {
+    pub(crate) fn expand_joined(
+        &mut self,
+        from: &'a FromClause,
+        alias: Option<&'a Name>,
+    ) -> Nested<Box<ExpandedSource<'a>>> {
         let sources = self.expand_from(from, None)?;
         if self.expands_all() {
             walk_conditions(from, &mut InnerExpansion(self))?;
@@ -252,11 +259,7 @@ impl<'a> Binder<'a> {
             NamedSource::View { database, view } => self.expand_view(database, view, written, fault)?,
             NamedSource::Virtual(table) => self.expand_virtual(*table, fault, written)?,
         };
-        if let Some(alias) = written.alias {
-            source.visible.name = Some(alias.text().clone());
-        }
-        source.written = Some(written.name);
-        source.arguments = written.arguments.unwrap_or_default();
+        written.label(&mut source);
         Ok(source)
     }
 
@@ -345,7 +348,7 @@ impl<'a> Binder<'a> {
         self.view_source(database, view, description, fault)
     }
 
-    fn view_source(
+    pub(crate) fn view_source(
         &mut self,
         database: DatabaseId,
         view: &'a Arc<View>,
@@ -376,13 +379,23 @@ impl<'a> Binder<'a> {
         fault: &mut Option<QueryFault>,
         written: &WrittenTable<'a>,
     ) -> Nested<Box<ExpandedSource<'a>>> {
-        let NamedVirtualTable { database, name, module, declared } = named;
         let is_of_file = self.text.owner.is_some_and(|owner| owner.database != DatabaseId::TEMPORARY);
-        if is_of_file && !is_safe_in_schema(&self.environment, declared.trust) {
-            *fault = Some(QueryFault::UnsafeVirtualTable { table: name.clone() });
+        if is_of_file && !is_safe_in_schema(&self.environment, named.declared.trust) {
+            *fault = Some(QueryFault::UnsafeVirtualTable { table: named.name.clone() });
         }
         written.refuse_index()?;
         let id = self.next_source();
+        let (table, visible) = self.bound_virtual_table(named, id)?;
+        Ok(ExpandedSource::new(id, ExpandedSourceKind::Virtual(table), visible))
+    }
+
+    /// A virtual table with its columns as the names in an expression see them.
+    pub(crate) fn bound_virtual_table(
+        &mut self,
+        named: NamedVirtualTable<'a>,
+        id: SourceId,
+    ) -> Result<(Arc<BoundVirtualTable>, VisibleSource), SchemaError> {
+        let NamedVirtualTable { database, name, module, declared } = named;
         let table = declared.declared.table().clone();
         // The module names its table as it likes. Only the columns of the declaration count.
         let visible = VisibleSource {
@@ -396,7 +409,7 @@ impl<'a> Binder<'a> {
             columns.map(|column| BoundTableColumn { collation: self.collation(&column.collation), value: None });
         let columns = columns.collect();
         let bound = BoundVirtualTable { database, name: name.clone(), module: module.clone(), declared, columns };
-        Ok(ExpandedSource::new(id, ExpandedSourceKind::Virtual(Arc::new(bound)), visible))
+        Ok((Arc::new(bound), visible))
     }
 
     /// A source that is a query, or the rows of one.
@@ -461,6 +474,7 @@ impl<'a> Binder<'a> {
                 let outer_cause = self.text.cause;
                 self.enter_nested_query()?;
                 self.text.cause = cause.or(outer_cause);
+                self.queries.is_unnamed = cause.is_none();
                 let bound = self.bind_nested(select);
                 self.text.cause = outer_cause;
                 self.leave_nested_query();
@@ -480,6 +494,11 @@ impl<'a> Binder<'a> {
         query: Option<NestedQuery>,
     ) -> Nested<(BoundSource, VisibleSource)> {
         let mut visible = source.visible.clone();
+        if visible.table.is_some() && visible.table == self.row_work.returned_table {
+            // Each row that RETURNING gives finds the table as it is by then, so no query over it gives the same twice.
+            // The scope of the clause is the outermost one. `sqlite3ProcessReturningSubqueries` in `trigger.c`.
+            self.mark_correlation(0);
+        }
         let is_correlated = query.as_ref().is_some_and(|query| query.is_correlated);
         let query = query.map_or_else(empty_query, |query| query.results.select);
         let kind = match &source.kind {
@@ -570,7 +589,7 @@ impl<'a> Binder<'a> {
         self.describe_view(database, view).map(|description| description.columns).map_err(|fault| *fault)
     }
 
-    fn describe_view(&mut self, database: DatabaseId, view: &'a View) -> Nested<ViewDescription> {
+    pub(crate) fn describe_view(&mut self, database: DatabaseId, view: &'a View) -> Nested<ViewDescription> {
         let key = (database, NameKey::new(&view.name));
         if let Some(known) = self.queries.views.get(&key) {
             return Ok(known.clone());
@@ -742,12 +761,13 @@ impl<'a> Binder<'a> {
 }
 
 impl<'a> ExpandedSource<'a> {
-    fn new(id: SourceId, kind: ExpandedSourceKind<'a>, visible: VisibleSource) -> Box<ExpandedSource<'a>> {
+    pub(crate) fn new(id: SourceId, kind: ExpandedSourceKind<'a>, visible: VisibleSource) -> Box<ExpandedSource<'a>> {
         Box::new(ExpandedSource {
             id,
             kind,
             visible,
             written: None,
+            has_alias: false,
             arguments: &[],
             condition: None,
             equalities: Vec::new(),
@@ -757,6 +777,16 @@ impl<'a> ExpandedSource<'a> {
 }
 
 impl<'a> WrittenTable<'a> {
+    /// Gives a source what stands around its name.
+    pub(crate) fn label(&self, source: &mut ExpandedSource<'a>) {
+        if let Some(alias) = self.alias {
+            source.visible.name = Some(alias.text().clone());
+        }
+        source.written = Some(self.name);
+        source.has_alias = self.alias.is_some();
+        source.arguments = self.arguments.unwrap_or_default();
+    }
+
     /// `cannotBeFunction` in `select.c`.
     fn refuse_arguments(&self) -> Result<(), SchemaError> {
         match self.arguments {
@@ -766,7 +796,7 @@ impl<'a> WrittenTable<'a> {
     }
 
     /// The index the statement asks for. `sqlite3IndexedByLookup` in `select.c`.
-    fn find_index(&self, table: &Table) -> Result<IndexChoice, SchemaError> {
+    pub(crate) fn find_index(&self, table: &Table) -> Result<IndexChoice, SchemaError> {
         let name = match self.index {
             None => return Ok(IndexChoice::Any),
             Some(IndexHint::NotIndexed) => return Ok(IndexChoice::Never),
@@ -778,7 +808,7 @@ impl<'a> WrittenTable<'a> {
     }
 
     /// Refuses the name of an index for a source that has none.
-    fn refuse_index(&self) -> Result<(), SchemaError> {
+    pub(crate) fn refuse_index(&self) -> Result<(), SchemaError> {
         match self.index {
             Some(IndexHint::IndexedBy(name)) => Err(no_such_index(name.text()).into()),
             Some(IndexHint::NotIndexed) | None => Ok(()),

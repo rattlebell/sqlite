@@ -1,0 +1,455 @@
+#![dialect(Rust)]
+
+//! What a statement changes the rows of: a table, a view with INSTEAD OF triggers, or a virtual table.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_syntax::{
+    CommonTable, Expression, IndexHint, TargetTable, Text, TriggerEvent, TriggerTime,
+};
+use rattlebell__sqlite_vm::DatabaseId;
+
+use crate::bind::common_table::Reach;
+use crate::bind::from::{ExpandedSource, ExpandedSourceKind, NamedVirtualTable, WrittenTable};
+use crate::bind::query::{ExpandedSelect, InnerExpansion, Nested};
+use crate::bind::star::joined_name;
+use crate::binder::{Binder, Located, NameTarget, Place, Scope, TableIdentity, VisibleSource};
+use crate::bound::change::{BoundView, ChangeTarget};
+use crate::bound::expression::{BoundExpression, RowReference};
+use crate::bound::query::{BoundSelect, IndexChoice};
+use crate::bound::table::BoundVirtualTable;
+use crate::bound::SourceId;
+use crate::definition::table::{Relation, Table};
+use crate::definition::trigger::Trigger;
+use crate::definition::view::View;
+use crate::error::query::QueryFault;
+use crate::error::row_change::RowChangeFault;
+use crate::error::SchemaError;
+use crate::protection::{is_read_only, is_safe_in_schema};
+use crate::walk::walk_optional;
+
+/// What happens to rows, as triggers wait for it.
+#[derive(Clone, Copy)]
+pub(crate) enum ChangeEvent<'e> {
+    Insert,
+    /// Of these columns, by the names that the statement gives them.
+    Update(&'e [&'e Text]),
+    Delete,
+}
+
+/// The name of a target with what the catalog has for it.
+pub(crate) struct NamedTarget<'a> {
+    pub(crate) database: DatabaseId,
+    pub(crate) name: &'a Text,
+    written: WrittenTable<'a>,
+    located: Located<'a>,
+}
+
+/// What a statement changes the rows of.
+pub(crate) struct Target<'a> {
+    pub(crate) id: SourceId,
+    pub(crate) database: DatabaseId,
+    pub(crate) name: &'a Text,
+    kind: TargetKind<'a>,
+    /// What the names in the statement see of it.
+    pub(crate) visible: VisibleSource,
+    /// What the statement writes for it, or `None` for one that nobody wrote.
+    written: Option<WrittenTable<'a>>,
+    /// The triggers of any event that may run, in their order.
+    triggers: Vec<(DatabaseId, &'a Arc<Trigger>)>,
+    /// Why the query of a view may not be read, which matters only where the statement reads it.
+    view_fault: Option<QueryFault>,
+}
+
+enum TargetKind<'a> {
+    Table { table: &'a Arc<Table>, index: IndexChoice },
+    View(&'a Arc<View>),
+    Virtual(Arc<BoundVirtualTable>),
+}
+
+impl ChangeEvent<'_> {
+    /// Whether a trigger for `event` runs. `checkColumnOverlap` in `trigger.c`.
+    fn sets_off(self, event: &TriggerEvent) -> bool {
+        match (self, event) {
+            (ChangeEvent::Insert, TriggerEvent::Insert)
+            | (ChangeEvent::Delete, TriggerEvent::Delete)
+            | (ChangeEvent::Update(_), TriggerEvent::Update) => true,
+            (ChangeEvent::Update(changed), TriggerEvent::UpdateOf(columns)) => {
+                columns.iter().any(|column| changed.iter().any(|name| name.eq_ignore_case(column.text())))
+            }
+            _ => false,
+        }
+    }
+}
+
+impl<'a> Target<'a> {
+    /// The table, unless it is a view or a virtual table.
+    pub(crate) fn table(&self) -> Option<&'a Arc<Table>> {
+        match &self.kind {
+            TargetKind::Table { table, .. } => Some(*table),
+            TargetKind::View(_) | TargetKind::Virtual(_) => None,
+        }
+    }
+
+    pub(crate) fn view(&self) -> Option<&'a Arc<View>> {
+        match &self.kind {
+            TargetKind::View(view) => Some(*view),
+            TargetKind::Table { .. } | TargetKind::Virtual(_) => None,
+        }
+    }
+
+    pub(crate) fn is_virtual(&self) -> bool {
+        matches!(self.kind, TargetKind::Virtual(_))
+    }
+
+    /// The index the statement asks for.
+    pub(crate) fn index(&self) -> IndexChoice {
+        match &self.kind {
+            TargetKind::Table { index, .. } => index.clone(),
+            TargetKind::View(_) | TargetKind::Virtual(_) => IndexChoice::Any,
+        }
+    }
+
+    /// What the messages about its columns call it: its alias, or its name as it is written.
+    pub(crate) fn label(&self) -> Text {
+        match &self.written {
+            None => self.name.clone(),
+            Some(WrittenTable { alias: Some(alias), .. }) => alias.text().clone(),
+            Some(WrittenTable { name, .. }) => match &name.schema {
+                Some(schema) => joined_name(schema.text(), name.name.text()),
+                None => name.name.text().clone(),
+            },
+        }
+    }
+
+    /// The triggers that run for `event`. `sqlite3TriggersExist`.
+    pub(crate) fn triggers_for(&self, event: ChangeEvent<'_>) -> Vec<(DatabaseId, &'a Arc<Trigger>)> {
+        let triggers = self.triggers.iter().filter(|(_, trigger)| event.sets_off(&trigger.statement.event));
+        triggers.copied().collect()
+    }
+
+    /// Its columns as another row has them, under another name.
+    pub(crate) fn row(&self, row: RowReference, name: Text) -> VisibleSource {
+        VisibleSource { row, name: Some(name), ..self.visible.clone() }
+    }
+
+    /// A scope over its rows.
+    pub(crate) fn scope(&self) -> Scope {
+        let mut scope = Scope::new(Place::Statement);
+        scope.sources.push(self.visible.clone());
+        scope
+    }
+
+    /// It as a source of a query.
+    pub(crate) fn as_source(&self) -> Box<ExpandedSource<'a>> {
+        let database = self.database;
+        let kind = match &self.kind {
+            TargetKind::Table { table, index } => {
+                ExpandedSourceKind::Table { database, table: *table, index: index.clone() }
+            }
+            TargetKind::View(view) => ExpandedSourceKind::View { database, view: *view },
+            TargetKind::Virtual(table) => ExpandedSourceKind::Virtual(table.clone()),
+        };
+        let mut source = ExpandedSource::new(self.id, kind, self.visible.clone());
+        if let Some(written) = &self.written {
+            written.label(&mut source);
+        }
+        source
+    }
+
+    /// Refuses a view whose query no statement may read.
+    pub(crate) fn check_view(&self) -> Result<(), SchemaError> {
+        self.view_fault.as_ref().map_or(Ok(()), |fault| Err(fault.clone().into()))
+    }
+
+    fn has_alias(&self) -> bool {
+        self.written.is_some_and(|written| written.alias.is_some())
+    }
+}
+
+/// Whether a trigger runs before the row changes, or in place of that.
+pub(crate) fn is_before(trigger: &Trigger) -> bool {
+    matches!(trigger.statement.time, TriggerTime::Before | TriggerTime::InsteadOf)
+}
+
+impl<'a> Binder<'a> {
+    /// Binds a statement that changes rows, or a step of a program that such a one sets off. No other query is around it.
+    ///
+    /// The scope below all others has nothing in reach. It keeps the late faults back, so that those of all parts come
+    /// behind every fault in a name.
+    pub(crate) fn within_change<T>(
+        &mut self,
+        with: &'a [CommonTable],
+        bind: impl FnOnce(&mut Binder<'a>) -> Result<T, SchemaError>,
+    ) -> Result<T, SchemaError> {
+        let outer_text = self.text;
+        let outer_reach = self.enter_with(with)?;
+        let outer_scopes = std::mem::replace(&mut self.scopes, vec![Scope::new(Place::Statement)]);
+        let bound = bind(self).and_then(|bound| self.end_late_faults().map(|_| bound));
+        self.scopes = outer_scopes;
+        self.queries.reach = outer_reach;
+        self.text = outer_text;
+        // Behind a fault in a name no late one counts.
+        drop(self.take_late_fault());
+        bound
+    }
+
+    /// Ends with the first late fault so far, where SQLite writes the program of the parts before.
+    pub(crate) fn end_late_faults(&mut self) -> Result<(), SchemaError> {
+        self.take_late_fault().map_or(Ok(()), |fault| Err(*fault))
+    }
+
+    /// Binds within one more scope, and leaves the late faults to whoever binds the statement.
+    pub(crate) fn over_rows<T>(
+        &mut self,
+        scope: Scope,
+        bind: impl FnOnce(&mut Binder<'a>) -> Nested<T>,
+    ) -> Result<T, SchemaError> {
+        self.scopes.push(scope);
+        let bound = bind(self);
+        self.scopes.pop();
+        bound.map_err(|fault| *fault)
+    }
+
+    /// What the name of a target stands for, which is never a common table. `sqlite3SrcListLookup` in `delete.c`.
+    pub(crate) fn name_target(
+        &mut self,
+        table: &'a TargetTable,
+        index: Option<&'a IndexHint>,
+    ) -> Result<NamedTarget<'a>, SchemaError> {
+        let written = WrittenTable { name: &table.name, arguments: None, index, alias: table.alias.as_ref() };
+        let name = table.name.name.text();
+        let located = self.locate_relation(table.name.schema.as_ref().map(|schema| schema.text()), name)?;
+        let (database, name) = match &located {
+            Located::Stored { database, relation } => (*database, relation.name()),
+            Located::Eponymous(_) => (DatabaseId::MAIN, name),
+        };
+        match &located {
+            Located::Stored { relation: Relation::Table(table), .. } => drop(written.find_index(table)?),
+            _ => written.refuse_index()?,
+        }
+        self.note_name(written.name.name.span(), || {
+            NameTarget::Table(TableIdentity { database, name: name.clone() })
+        });
+        Ok(NamedTarget { database, name, written, located })
+    }
+
+    /// The columns of a target and its triggers, unless `event` may not happen to it. `sqlite3IsReadOnly` in `delete.c`.
+    pub(crate) fn open_target(
+        &mut self,
+        named: NamedTarget<'a>,
+        event: ChangeEvent<'_>,
+        is_returning: bool,
+    ) -> Result<Target<'a>, SchemaError> {
+        let NamedTarget { database, name, written, located } = named;
+        let triggers = self.triggers_of(database, name);
+        let mut target = match &located {
+            Located::Stored { relation: Relation::Table(table), .. } => {
+                let index = written.find_index(table)?;
+                self.target_table(database, table, index)?
+            }
+            Located::Stored { relation: Relation::View(view), .. } => self.target_view(database, view)?,
+            Located::Stored { relation: Relation::Virtual(table), .. } => {
+                let declared = self.declare_virtual_table(database, table)?;
+                self.target_virtual(NamedVirtualTable { database, name, module: &table.module, declared })?
+            }
+            Located::Eponymous(declared) => {
+                self.target_virtual(NamedVirtualTable { database, name, module: name, declared: declared.clone() })?
+            }
+        };
+        target.triggers = triggers;
+        target.written = Some(written);
+        if let Some(alias) = written.alias {
+            target.visible.name = Some(alias.text().clone());
+        }
+        self.check_writable(&target, &located, event, is_returning)?;
+        self.note_source_names(&target.as_source());
+        self.mark_write(database);
+        Ok(target)
+    }
+
+    /// The same for a table that SQLite names itself, whose changes are its own or those of a foreign key.
+    pub(crate) fn open_own_target(
+        &mut self,
+        database: DatabaseId,
+        table: &'a Arc<Table>,
+        has_triggers: bool,
+    ) -> Result<Target<'a>, SchemaError> {
+        let mut target = self.target_table(database, table, IndexChoice::Any)?;
+        if has_triggers {
+            target.triggers = self.triggers_of(database, &table.name);
+        }
+        self.mark_write(database);
+        Ok(target)
+    }
+
+    fn target_table(
+        &mut self,
+        database: DatabaseId,
+        table: &'a Arc<Table>,
+        index: IndexChoice,
+    ) -> Result<Target<'a>, SchemaError> {
+        let id = self.next_source();
+        let visible = self.visible_table(database, table, RowReference::Source(id));
+        self.charge(1 + visible.columns.len())?;
+        Ok(Target {
+            id,
+            database,
+            name: &table.name,
+            kind: TargetKind::Table { table, index },
+            visible,
+            written: None,
+            triggers: Vec::new(),
+            view_fault: None,
+        })
+    }
+
+    fn target_view(&mut self, database: DatabaseId, view: &'a Arc<View>) -> Result<Target<'a>, SchemaError> {
+        let description = self.describe_view(database, view).map_err(|fault| *fault)?;
+        let mut view_fault = None;
+        let source = self.view_source(database, view, description, &mut view_fault).map_err(|fault| *fault)?;
+        Ok(Target {
+            id: source.id,
+            database,
+            name: &view.name,
+            kind: TargetKind::View(view),
+            visible: source.visible,
+            written: None,
+            triggers: Vec::new(),
+            view_fault,
+        })
+    }
+
+    fn target_virtual(&mut self, named: NamedVirtualTable<'a>) -> Result<Target<'a>, SchemaError> {
+        let id = self.next_source();
+        let (database, name) = (named.database, named.name);
+        let (table, visible) = self.bound_virtual_table(named, id)?;
+        Ok(Target {
+            id,
+            database,
+            name,
+            kind: TargetKind::Virtual(table),
+            visible,
+            written: None,
+            triggers: Vec::new(),
+            view_fault: None,
+        })
+    }
+
+    fn check_writable(
+        &self,
+        target: &Target<'a>,
+        located: &Located<'a>,
+        event: ChangeEvent<'_>,
+        is_returning: bool,
+    ) -> Result<(), SchemaError> {
+        let refuse = || Err(RowChangeFault::ReadOnlyTable { table: target.name.clone() }.into());
+        if let TargetKind::Virtual(table) = &target.kind {
+            if table.declared.is_read_only {
+                return refuse();
+            }
+            // Within a program even one of the temporary database has to be safe. `vtabIsReadOnly` in `delete.c`.
+            if self.row_work.is_in_program() && !is_safe_in_schema(&self.environment, table.declared.trust) {
+                return Err(QueryFault::UnsafeVirtualTable { table: target.name.clone() }.into());
+            }
+        }
+        if let Located::Stored { relation, .. } = located {
+            if is_read_only(self.catalog, &self.environment, target.database, relation) {
+                return refuse();
+            }
+        }
+        // RETURNING is a trigger for SQLite, and with it any other trigger of the view will do.
+        let is_changed = if is_returning { !target.triggers.is_empty() } else { !target.triggers_for(event).is_empty() };
+        if target.view().is_some() && !is_changed {
+            return Err(RowChangeFault::View { view: target.name.clone() }.into());
+        }
+        Ok(())
+    }
+
+    /// The triggers of a table or a view that may run at all. `triggersReallyExist` in `trigger.c`.
+    fn triggers_of(&self, database: DatabaseId, name: &Text) -> Vec<(DatabaseId, &'a Arc<Trigger>)> {
+        let runs_all = self.environment.settings.runs_triggers;
+        let catalog = self.catalog;
+        let mut triggers = catalog.triggers_of(database, name);
+        triggers.retain(|(home, _)| runs_all || *home == DatabaseId::TEMPORARY);
+        triggers
+    }
+
+    /// The condition of WHERE over the rows of a target, behind the query of a view, which SQLite runs first.
+    pub(crate) fn bind_target_rows(
+        &mut self,
+        target: &Target<'a>,
+        filter: Option<&'a Expression>,
+    ) -> Result<(Option<BoundSelect>, Option<BoundExpression>), SchemaError> {
+        let query = match target.view() {
+            Some(view) => {
+                // From here on the view is the cause of every access.
+                self.text.cause = Some(&view.name);
+                Some(self.bind_view_rows(target, view, filter).map_err(|fault| *fault)?)
+            }
+            None => None,
+        };
+        let filter = self.bind_filter(target.scope(), filter)?;
+        Ok((query, filter))
+    }
+
+    pub(crate) fn bind_filter(
+        &mut self,
+        scope: Scope,
+        filter: Option<&'a Expression>,
+    ) -> Result<Option<BoundExpression>, SchemaError> {
+        let Some(filter) = filter else {
+            return Ok(None);
+        };
+        self.over_rows(scope, |binder| binder.bind_clause(filter)).map(|filter| Some(*filter))
+    }
+
+    /// `SELECT * FROM view WHERE …`. The condition does not see the alias of the target there, and has to mean something
+    /// both ways. `sqlite3MaterializeView` in `delete.c`.
+    fn bind_view_rows(
+        &mut self,
+        target: &Target<'a>,
+        view: &'a Arc<View>,
+        filter: Option<&'a Expression>,
+    ) -> Nested<BoundSelect> {
+        self.with_expansion(
+            |binder| {
+                target.check_view()?;
+                walk_optional(filter, &mut InnerExpansion(binder))
+            },
+            |binder| {
+                target.check_view()?;
+                let description = binder.describe_view(target.database, view)?;
+                let sources = vec![*binder.view_source(target.database, view, description, &mut None)?];
+                let columns = binder.expand_whole_star(&sources)?;
+                let visible = sources[0].visible.clone();
+                let expanded = ExpandedSelect::of_columns(Reach::default(), sources, columns);
+                let results = *binder.bind_nested(&expanded)?.results;
+                let query = results.select;
+                if target.has_alias() {
+                    let mut scope = Scope::new(Place::Statement);
+                    scope.sources.push(visible);
+                    binder.bind_filter(scope, filter)?;
+                }
+                Ok(query)
+            },
+        )
+    }
+
+    /// A target as the statement keeps it, with the query of a view where its rows are read.
+    pub(crate) fn bind_target(
+        &mut self,
+        target: &Target<'a>,
+        query: Option<BoundSelect>,
+    ) -> Result<ChangeTarget, SchemaError> {
+        Ok(match &target.kind {
+            TargetKind::Table { table, .. } => ChangeTarget::Table(self.bound_table(target.database, *table)?),
+            TargetKind::Virtual(table) => ChangeTarget::Virtual(table.clone()),
+            TargetKind::View(view) => ChangeTarget::View(Box::new(BoundView {
+                database: target.database,
+                name: view.name.clone(),
+                query,
+            })),
+        })
+    }
+}
