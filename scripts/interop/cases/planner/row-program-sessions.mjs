@@ -46,7 +46,6 @@ const openSchema = async (session, { random, database: schema }) =>
 {
   await session.checker.ask(`.open ${PACKAGE_DATABASE}`);
   const reads = [...schema.tables.map((table) => table.reads), 'SELECT * FROM log', 'SELECT * FROM sqlite_sequence'];
-  const isPlanLeftOut = schema.showsChanges || schema.pointsByRowid;
   const settings = ['PRAGMA foreign_keys = 1', 'PRAGMA recursive_triggers = 1'].filter(() => random.pickBelow(3) > 0);
   let place = -1;
 
@@ -59,7 +58,7 @@ const openSchema = async (session, { random, database: schema }) =>
   {
     place += 1;
     const statement = buildProgramStatement(random, schema);
-    const changed = await compareStatement(session, statement, { isPlanLeftOut: isPlanLeftOut });
+    const changed = await compareStatement(session, statement, { isPlanLeftOut: schema.showsChanges });
 
     if (changed.differences.some((difference) => isKeyTakenAgain(difference, schema)))
     {

@@ -36,8 +36,9 @@ export const openPlannerSession = async (bench) =>
 const plainLayout = { pageSize: 4096, reserved: 0, encoding: 'UTF-8', autoVacuum: 'none' };
 
 // Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each. Beside
-// the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends.
-export const startDatabase = async (session, { isOldFormat = false, setup = [], ...layout } = {}) =>
+// the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends, and
+// settings are lines of the shell for the connection of sqlite3 that is compared.
+export const startDatabase = async (session, { isOldFormat = false, setup = [], settings = [], ...layout } = {}) =>
 {
   const { bench, sqlite, planner } = session;
   await expectAnswer(sqlite, `.open --new ${SQLITE_DATABASE}`, '');
@@ -52,6 +53,13 @@ export const startDatabase = async (session, { isOldFormat = false, setup = [], 
   const written = ['BEGIN;', 'CREATE TABLE made(a);', 'DROP TABLE made;', ...setup.map((sql) => `${sql};`), 'COMMIT;'];
   const commands = ['PRAGMA synchronous = OFF;', ...written, `.open ${SQLITE_DATABASE}`];
   await expectAnswer(sqlite, commands.join('\n'), '');
+
+  if (settings.length > 0)
+  {
+    // The shell shows some settings again.
+    await expectAnswer(sqlite, [`.output ${OUTPUT_FILE}`, ...settings, '.output'].join('\n'), '');
+  }
+
   await bench.copyDatabase(PACKAGE_DATABASE);
   await expectAnswer(planner, `open ${PACKAGE_DATABASE}`, 'ok');
 };
@@ -246,10 +254,10 @@ const findCounterDifference = async ({ sqlite, planner }) =>
 
 // Runs one statement on both sides: { isTaken, rows, differences }, where rows are those of sqlite3, each a text with a
 // word for each value, and differences is a list of one text with the first thing that is not the same, or of none. The
-// plan is asked for before the statement changes anything, unless isPlanLeftOut. adaptFailure gets the failures of
-// sqlite3 and of the package, and gives what is expected of the package where the two are known to differ.
-// toComparedRows gives what of the rows is compared. packageStatement is what the package runs, where the two may not
-// write one file.
+// plan is asked for before the statement changes anything, unless isPlanLeftOut, since EXPLAIN QUERY PLAN sets changes()
+// back to 0 in sqlite3. adaptFailure gets the failures of sqlite3 and of the package, and gives what is expected of the
+// package where the two are known to differ. toComparedRows gives what of the rows is compared. packageStatement is what
+// the package runs, where the two may not write one file.
 export const compareStatement = async (
   session,
   statement,
@@ -293,13 +301,6 @@ export const findDamage = async ({ sqlite }) =>
   return packageAnswer === answer
     ? []
     : [`the integrity check over the file of sqlite3: ${answer}\nand over that of the package: ${packageAnswer}`];
-};
-
-// Marks statements for which the package does not choose the plan of sqlite3 yet. The first argument says what it
-// lacks, for the reader of the call alone.
-export const withOtherPlan = (_, statements) =>
-{
-  return statements.map((sql) => ({ sql: sql, isPlanLeftOut: true }));
 };
 
 // The differences of statements that run one behind the other in an open session, as texts in their order. A statement

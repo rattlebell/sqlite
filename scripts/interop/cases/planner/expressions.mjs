@@ -81,7 +81,7 @@ const faults = [
     `max(v, ${FAILING} COLLATE rtrim)`,
     `(1 BETWEEN 3 COLLATE rtrim AND ${FAILING})`,
     `(1 BETWEEN ${FAILING} AND 3 COLLATE rtrim)`,
-  ].map((value) => `SELECT id FROM made WHERE +id > 5 AND +id < ${value}`),
+  ].map((value) => `SELECT id FROM made WHERE id > 5 AND id < ${value}`),
   ...[
     `1 BETWEEN ${FAILING} COLLATE rtrim AND 3`,
     `1 NOT BETWEEN ${FAILING} COLLATE rtrim AND 3`,

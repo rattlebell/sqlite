@@ -1,31 +1,70 @@
 #![dialect(Rust)]
 
-use rattlebell__sqlite_schema::{BoundExpression, BoundExpressionKind, BoundQuery, OrderedValue, ResultOrder};
+use rattlebell__sqlite_schema::{
+    BoundExpression, BoundExpressionKind, BoundLimit, BoundQuery, OrderedValue, ResultOrder,
+};
 
-use crate::access::{plan_loops, LoopQuestion};
+use crate::access::{plan_loops, LoopPurpose, LoopQuestion, WantedTerm};
 use crate::choose::Chooser;
-use crate::error::{refuse_if, PlanError};
+use crate::error::{refuse_if, PlanError, PlanErrorKind};
 use crate::plan::select::{CorePlan, SelectPlan};
-
-/// How many terms of ORDER BY SQLite looks at to do without a sorter. It sorts by more of them also where there is one
-/// row at most. `BMS` in `sqliteInt.h`.
-const MOST_WEIGHED_TERMS: usize = 63;
 
 impl Chooser<'_> {
     /// How one `SELECT …` gives its rows, in the order of `order_by`. `sqlite3Select` in `select.c`.
-    pub(crate) fn core(&mut self, query: &BoundQuery, order_by: &[ResultOrder]) -> Result<CorePlan, PlanError> {
+    pub(crate) fn core(
+        &mut self,
+        query: &BoundQuery,
+        order_by: &[ResultOrder],
+        limit: Option<&BoundLimit>,
+    ) -> Result<CorePlan, PlanError> {
         refuse_if(query.is_distinct, "DISTINCT")?;
         refuse_if(!query.group_by.is_empty(), "GROUP BY")?;
         refuse_if(query.having.is_some(), "HAVING")?;
         refuse_if(query.is_aggregate, "an aggregate")?;
         refuse_if(query.results.iter().chain(ordered_expressions(order_by)).any(holds_window), "a window")?;
 
-        let question = LoopQuestion { sources: &query.sources, filter: query.filter.as_ref() };
-        let loops = plan_loops(&question)?.try_map(|expression| self.expression(expression))?;
-        let results = self.expressions(&query.results)?;
-        let is_in_order = loops.gives_one_row() && order_by.len() <= MOST_WEIGHED_TERMS;
-        let sorted_by = if is_in_order { Vec::new() } else { self.order(order_by)? };
-        Ok(CorePlan { loops, results, sorted_by })
+        let mut wanted = Vec::with_capacity(order_by.len());
+        for term in order_by {
+            let value = match &term.value {
+                OrderedValue::Expression(expression) => expression,
+                OrderedValue::Result(column) => {
+                    query.results.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?
+                }
+            };
+            wanted.push(WantedTerm { value, order: &term.order });
+        }
+        let question = LoopQuestion {
+            sources: &query.sources,
+            filter: query.filter.as_ref(),
+            purpose: LoopPurpose::Query { results: &query.results, order_by: wanted, limit },
+            estimates: self.estimates,
+            reverses_unordered_rows: self.planner_settings.reverses_unordered_rows,
+        };
+        let mut loops = plan_loops(&question, &mut self.numbering)?;
+        let read = |expression: &BoundExpression| loops.read_entries(expression);
+        let results = query.results.iter().map(read).collect::<Result<Vec<_>, _>>()?;
+        let mut order = Vec::with_capacity(order_by.len());
+        for term in order_by {
+            let value = match &term.value {
+                OrderedValue::Result(column) => OrderedValue::Result(*column),
+                OrderedValue::Expression(expression) => OrderedValue::Expression(read(expression)?),
+            };
+            order.push(ResultOrder { value, order: term.order.clone() });
+        }
+        // What the loops see to alone is computed for no row, unless a sorter has to know where it changes.
+        let is_sorted = loops.order.term_count < order.len();
+        let compared: &[ResultOrder] = if is_sorted { &order } else { &[] };
+        loops.settle_coverage(results.iter().chain(ordered_expressions(compared)));
+
+        let term_count = loops.order.term_count;
+        let loops = loops.try_map(|expression| self.expression(expression))?;
+        let results = self.expressions(&results)?;
+        if !is_sorted {
+            return Ok(CorePlan { loops, results, ordered_by: Vec::new(), sorted_by: Vec::new() });
+        }
+        let mut ordered_by = self.order(&order)?;
+        let sorted_by = ordered_by.split_off(term_count);
+        Ok(CorePlan { loops, results, ordered_by, sorted_by })
     }
 
     /// The terms a sorter orders by. SQLite keeps every one, also a constant and one that stands there twice.
@@ -42,7 +81,7 @@ impl Chooser<'_> {
     }
 }
 
-fn ordered_expressions(order_by: &[ResultOrder]) -> impl Iterator<Item = &BoundExpression> {
+fn ordered_expressions(order_by: &[ResultOrder]) -> impl Iterator<Item = &BoundExpression> + Clone {
     order_by.iter().filter_map(|term| match &term.value {
         OrderedValue::Expression(expression) => Some(expression),
         OrderedValue::Result(_) => None,

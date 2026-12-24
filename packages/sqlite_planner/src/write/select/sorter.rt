@@ -3,14 +3,15 @@
 //! The rows of a query that a sorter puts in order before they go out.
 
 use rattlebell__sqlite_format::{Collation, KeyColumn, SortDirection, Value};
-use rattlebell__sqlite_schema::{OrderedValue, SortOrder};
-use rattlebell__sqlite_syntax::{Direction as SortedDirection, NullsPosition};
+use rattlebell__sqlite_schema::{OrderedValue, ResultOrder};
 use rattlebell__sqlite_vm::{
-    Cursor, Direction, IndexCursor, IndexSource, Instruction, KeySource, Label, Register, RegisterRange, SorterCursor,
+    Condition, Cursor, Direction, IndexCursor, IndexSource, Instruction, KeyOrderId, KeySource, Label, Register,
+    RegisterRange, SorterCursor, SubroutineId,
 };
 
 use crate::error::{PlanError, PlanErrorKind};
-use crate::plan::select::CorePlan;
+use crate::expression::order::has_nulls_apart;
+use crate::plan::select::{CorePlan, SelectPlan};
 use crate::plan::statement::PlannedExpression;
 use crate::write::key::key_column;
 use crate::write::record::register_of;
@@ -62,15 +63,10 @@ impl<'p> SortedRecord<'p> {
             }
             let column = key.len();
             key.push(key_column);
-            let value = match &term.value {
-                OrderedValue::Expression(expression) => expression,
-                OrderedValue::Result(result) => {
-                    let place = result.position();
-                    *columns_of_terms.get_mut(place).ok_or(PlanErrorKind::Inconsistent)? = Some(column);
-                    core.results.get(place).ok_or(PlanErrorKind::Inconsistent)?
-                }
-            };
-            terms.push(SortedTerm { value, column, null_column });
+            if let OrderedValue::Result(result) = &term.value {
+                *columns_of_terms.get_mut(result.position()).ok_or(PlanErrorKind::Inconsistent)? = Some(column);
+            }
+            terms.push(SortedTerm { value: value_of_term(core, term)?, column, null_column });
         }
         if is_counted {
             key.push(KeyColumn { collation: Collation::Binary, direction: SortDirection::Ascending });
@@ -91,17 +87,24 @@ impl<'p> SortedRecord<'p> {
     }
 }
 
-/// Whether the nulls stand on the other side than the direction puts them on, as the least of all values.
-fn has_nulls_apart(order: &SortOrder) -> bool {
-    matches!(
-        (order.direction, order.nulls),
-        (SortedDirection::Ascending, Some(NullsPosition::Last))
-            | (SortedDirection::Descending, Some(NullsPosition::First))
-    )
+/// The rows that are the same by the terms that the loops see to, which go out before the first one of the next such
+/// group comes into the sorter. `nOBSat` of `SortCtx` in `select.c`.
+#[derive(Clone, Copy)]
+struct SortedGroup {
+    /// The values of those terms in the group.
+    values: RegisterRange,
+    /// Those of the row at hand.
+    values_of_row: RegisterRange,
+    order: KeyOrderId,
+    /// Gives out the rows of the sorter.
+    subroutine: SubroutineId,
+    start: Label,
+    /// Behind the last row.
+    done: Label,
 }
 
 impl RoutineWriter<'_> {
-    /// Gives out the rows of a query in the order of its `sorted_by`.
+    /// Gives out the rows of a query in the order of its `sorted_by`, within that of its `ordered_by`.
     pub(crate) fn emit_sorted_rows(
         &mut self,
         core: &CorePlan,
@@ -110,9 +113,72 @@ impl RoutineWriter<'_> {
     ) -> Result<(), PlanError> {
         let record = SortedRecord::of(core, limit.is_some())?;
         let sorter = self.open_sorter(&record, limit);
-        self.write_loops(&core.loops, |writer, labels| writer.sort_row(&record, sorter, labels.next_row))?;
-        self.statement.lines.note(&[b"USE TEMP B-TREE FOR ORDER BY"])?;
-        self.emit_rows_of_sorter(&record, sorter, limit, destination)
+        let group = if core.ordered_by.is_empty() { None } else { Some(self.sorted_group(core)?) };
+        self.write_loops(&core.loops, |writer, labels| {
+            let too_late = if core.loops.order.begins_anew { labels.next_value } else { labels.next_row };
+            writer.sort_row(core, &record, (sorter, group), too_late)
+        })?;
+        let sorted_count = core.sorted_by.len().to_string();
+        let sorted_terms: [&[u8]; 3] = match (group, core.sorted_by.len()) {
+            (None, _) => [b"", b"", b""],
+            (Some(_), 1) => [b"LAST TERM OF ", b"", b""],
+            (Some(_), _) => [b"LAST ", sorted_count.as_bytes(), b" TERMS OF "],
+        };
+        let [before, count, behind] = sorted_terms;
+        self.statement.lines.note(&[b"USE TEMP B-TREE FOR ", before, count, behind, b"ORDER BY"])?;
+        if let Some(SortedGroup { subroutine, start, done, .. }) = group {
+            self.code.push(Instruction::Gosub { subroutine, to: start });
+            self.code.push(Instruction::Jump { to: done });
+            self.code.place(start);
+            self.emit_rows_of_sorter(&record, sorter, limit, destination)?;
+            self.code.push(Instruction::Return { subroutine });
+            self.code.place(done);
+        } else {
+            self.emit_rows_of_sorter(&record, sorter, limit, destination)?;
+        }
+        Ok(())
+    }
+
+    /// The group in front of the first row. It is taken for one of NULLs, since a sorter without a row gives none out.
+    fn sorted_group(&mut self, core: &CorePlan) -> Result<SortedGroup, PlanError> {
+        let key = core.ordered_by.iter().map(|term| key_column(&term.order.collation, term.order.direction));
+        let key = key.collect::<Result<Vec<_>, _>>()?;
+        let count = key.len();
+        let group = SortedGroup {
+            values: self.code.registers(count),
+            values_of_row: self.code.registers(count),
+            order: self.code.key_order(key),
+            subroutine: self.code.subroutine(),
+            start: self.code.label(),
+            done: self.code.label(),
+        };
+        self.code.push(Instruction::Load { value: Value::Null, into: group.values });
+        Ok(group)
+    }
+
+    /// Gives out the group before where the row at hand begins another one, and ends there once LIMIT has all its rows.
+    fn begin_group(&mut self, sorter: RowSorter, group: SortedGroup) {
+        let SortedGroup { values, values_of_row, order, subroutine, start, done } = group;
+        let (is_other, is_same) = (self.code.label(), self.code.label());
+        self.code.push(Instruction::CompareKey {
+            left: KeySource::Registers { values, order },
+            right: values_of_row,
+            if_less: Some(is_other),
+            if_equal: Some(is_same),
+            if_greater: Some(is_other),
+        });
+        self.code.place(is_other);
+        self.code.push(Instruction::Gosub { subroutine, to: start });
+        match sorter {
+            RowSorter::All(sorter) => self.code.push(Instruction::ClearSorter { sorter }),
+            RowSorter::First { cursor, room, .. } => {
+                self.code.push(Instruction::Clear { cursor: cursor.into() });
+                let condition = Condition::IsFalse { register: room, if_null: false };
+                self.code.push(Instruction::JumpIf { condition, to: done });
+            }
+        }
+        self.code.push(Instruction::Copy { from: values_of_row, into: values });
+        self.code.place(is_same);
     }
 
     fn open_sorter(&mut self, record: &SortedRecord<'_>, limit: Option<RowLimit>) -> RowSorter {
@@ -126,45 +192,61 @@ impl RoutineWriter<'_> {
         RowSorter::First { cursor, row_count, room: limit.sorter_room() }
     }
 
-    /// Puts a row into the sorter, or jumps to `next_row` where enough rows go before it. `selectInnerLoop` and
+    /// Puts a row into the sorter, or jumps to `too_late` where enough rows go before it. `selectInnerLoop` and
     /// `pushOntoSorter` in `select.c`.
     fn sort_row(
         &mut self,
+        core: &CorePlan,
         record: &SortedRecord<'_>,
-        sorter: RowSorter,
-        next_row: Label,
+        (sorter, group): (RowSorter, Option<SortedGroup>),
+        too_late: Label,
     ) -> Result<(), PlanError> {
         let values = self.code.registers(record.column_count());
+        if let RowSorter::All(_) = sorter {
+            self.write_kept_results(record, values)?;
+        }
+        if let Some(group) = group {
+            for (place, term) in core.ordered_by.iter().enumerate() {
+                self.write_value(value_of_term(core, term)?, register_of(group.values_of_row, place)?)?;
+            }
+        }
+        self.write_sorted_terms(record, values)?;
+        if let Some(group) = group {
+            // What fails for this row fails before the group in front of it goes out.
+            if let RowSorter::First { .. } = sorter {
+                self.write_kept_results(record, values)?;
+            }
+            self.begin_group(sorter, group);
+        }
         match sorter {
             RowSorter::All(sorter) => {
-                self.write_kept_results(record, values)?;
-                self.write_sorted_terms(record, values)?;
                 let record = self.make_record(values, None);
                 self.code.push(Instruction::SorterInsert { sorter, record });
             }
             RowSorter::First { cursor, row_count, room } => {
-                self.write_sorted_terms(record, values)?;
-                self.make_room(record, values, cursor, room, next_row)?;
+                self.make_room(record, values, cursor, room, too_late)?;
                 let count_column = record.key.len().checked_sub(1).ok_or(PlanErrorKind::Inconsistent)?;
                 let count = register_of(values, count_column)?;
                 self.code.push(Instruction::Copy { from: row_count.into(), into: count.into() });
                 self.code.push(Instruction::AddTo { register: row_count, amount: 1 });
-                // They are computed only for a row that stays, as `pDeferredRowLoad` has it.
-                self.write_kept_results(record, values)?;
+                // Without groups they are computed only for a row that stays, as `pDeferredRowLoad` has it.
+                if group.is_none() {
+                    self.write_kept_results(record, values)?;
+                }
                 self.put_entry(cursor, values, None);
             }
         }
         Ok(())
     }
 
-    /// Takes the last row out of a full sorter, or jumps to `next_row` where the new one does not go before it.
+    /// Takes the last row out of a full sorter, or jumps to `too_late` where the new one does not go before it.
     fn make_room(
         &mut self,
         record: &SortedRecord<'_>,
         values: RegisterRange,
         cursor: IndexCursor,
         room: Register,
-        next_row: Label,
+        too_late: Label,
     ) -> Result<(), PlanError> {
         let term_columns = record.key.len().checked_sub(1).ok_or(PlanErrorKind::Inconsistent)?;
         let terms = values.part(0, term_columns).ok_or(PlanErrorKind::Inconsistent)?;
@@ -173,13 +255,13 @@ impl RoutineWriter<'_> {
         self.code.push(Instruction::Rewind {
             cursor: cursor.into(),
             direction: Direction::Backwards,
-            if_empty: next_row,
+            if_empty: too_late,
         });
         self.code.push(Instruction::CompareKey {
             left: KeySource::Entry(cursor),
             right: terms,
-            if_less: Some(next_row),
-            if_equal: Some(next_row),
+            if_less: Some(too_late),
+            if_equal: Some(too_late),
             if_greater: None,
         });
         self.code.push(Instruction::Delete { cursor: cursor.into(), is_counted: false });
@@ -238,5 +320,16 @@ impl RoutineWriter<'_> {
         });
         self.code.place(done);
         Ok(())
+    }
+}
+
+/// What a term of ORDER BY compares.
+fn value_of_term<'p>(
+    core: &'p CorePlan,
+    term: &'p ResultOrder<SelectPlan>,
+) -> Result<&'p PlannedExpression, PlanError> {
+    match &term.value {
+        OrderedValue::Expression(expression) => Ok(expression),
+        OrderedValue::Result(result) => Ok(core.results.get(result.position()).ok_or(PlanErrorKind::Inconsistent)?),
     }
 }
