@@ -291,7 +291,7 @@ SELECT NULL NULL NULL NULL
 READ 'p' 'a' 'main' NULL"##;
 
 /// Refused statements, with `^` before the place of the error where it has one.
-const PLACES: [&str; 15] = [
+const PLACES: [&str; 22] = [
     "SELECT ^nope FROM t",
     // SQLite goes on behind a call, and shows the last fault.
     "SELECT abs(nope) AND (1, 2) IN ((^nope, 1))",
@@ -301,6 +301,14 @@ const PLACES: [&str; 15] = [
     "SELECT rank() OVER () FROM t ORDER BY count(*)",
     "SELECT ^count(*) AS n FROM t WHERE n",
     "SELECT a, ^rank() OVER () FROM t GROUP BY 2",
+    // Of several window functions it is the one whose name the message has: `corpus/queries.rt`.
+    "SELECT row_number() OVER () + ^ntile(2) OVER () FROM t GROUP BY 1",
+    "SELECT ^rank() OVER () + (row_number() OVER () + ntile(2) OVER ()) FROM t GROUP BY 1",
+    "SELECT CASE ^row_number() OVER () WHEN 1 THEN rank() OVER () END FROM t GROUP BY 1",
+    "SELECT (^row_number() OVER (), 1) = (rank() OVER (), 2) FROM t GROUP BY 1",
+    "SELECT rank() OVER () + abs(1) + (^ntile(2) OVER () IS NULL) FROM t GROUP BY 1",
+    "SELECT max(row_number() OVER (), abs(1), 2, rank() OVER ()) + ^ntile(2) OVER () FROM t GROUP BY 1",
+    "SELECT max(^row_number() OVER (), abs(1), 2, rank() OVER ()) + 1 FROM t GROUP BY 1",
     "SELECT 1 FROM p JOIN q ON nope",
     "SELECT 1 FROM p JOIN q ON abs(CASE 1 WHEN nope THEN 1 END)",
     "SELECT 1 FROM p JOIN q ON 1 IN (SELECT ^nope)",
@@ -379,6 +387,8 @@ pub fn run() {
     check_limits();
     check_common_table_limit();
     check_deepest_views();
+    check_refused_depth();
+    check_taken_depth();
     check_nested_queries();
     check_growing_views();
     check_heights();
@@ -811,6 +821,28 @@ fn check_limits() {
     connection.check_refusal(&format!("SELECT {} ORDER BY {}", numbers(2000), numbers(2000)), None);
     let too_many_columns = SchemaErrorKind::Query(QueryFault::TooManyColumns);
     check_fault(&connection, &format!("SELECT * FROM (SELECT {}) AS x, p", numbers(1999)), &too_many_columns);
+    // A row of VALUES is a query too, wherever it stands, but for the only one of an INSERT.
+    let row = |count: usize| format!("({})", numbers(count));
+    let shapes: [&dyn Fn(String) -> String; 11] = [
+        &|row| format!("VALUES {}", row),
+        &|row| format!("VALUES {}, {}", row, row),
+        &|row| format!("VALUES {}, (random())", row.replacen('1', "random()", 1)),
+        &|row| format!("SELECT 1 FROM (VALUES {})", row),
+        &|row| format!("SELECT 1 FROM (VALUES {}, {})", row, row),
+        &|row| format!("SELECT EXISTS (VALUES {})", row),
+        &|row| format!("SELECT EXISTS (VALUES {}, {})", row, row),
+        &|row| format!("WITH c AS (VALUES {}) SELECT 1 FROM c", row),
+        &|row| format!("SELECT {} IN ({}, {})", row, row, row),
+        &|row| format!("CREATE TABLE of_rows AS VALUES {}", row),
+        &|row| format!("INSERT INTO p VALUES {}, {}", row, row),
+    ];
+    for shape in &shapes {
+        let refusal = connection.refusal(&shape(row(2000))).map(|error| error.kind);
+        assert_ne!(refusal.as_ref(), Some(&too_many_columns));
+        check_fault(&connection, &shape(row(2001)), &too_many_columns);
+    }
+    let supplied = "table p has 2 columns but 2001 values were supplied";
+    connection.check_refusal(&format!("INSERT INTO p VALUES {}", row(2001)), Some(supplied));
     let too_many_terms = SchemaErrorKind::Statement(ParseErrorKind::TooManyOrderingTerms);
     connection.settings.limits.set(Limit::Columns, 3);
     check_fault(&connection, "SELECT 1 ORDER BY 1, 1, 1, 1", &too_many_terms);
@@ -895,6 +927,45 @@ fn check_deepest_views() {
     let circle: Vec<String> =
         (0..count).map(|view| view_line(view, &format!("SELECT * FROM v{}", (view + 1) % count))).collect();
     TestConnection::with_rows(&circle).check_refusal("SELECT * FROM v5", Some("view v5 is circularly defined"));
+}
+
+/// Views whose queries and expressions nest together end at a limit, and not with the stack of the main thread. SQLite
+/// refuses each of these too.
+fn check_refused_depth() {
+    for body in [
+        "SELECT abs(sum(1) OVER (ORDER BY abs(abs((SELECT a FROM {}))))) AS a",
+        "SELECT abs(abs(abs((SELECT a FROM {})))) AS a",
+        "SELECT abs((SELECT a FROM {})) NOT IN () AS a",
+        "SELECT CASE WHEN (SELECT a FROM {}) IS 1 IS 1 IS 1 THEN 1 END AS a",
+        "WITH c AS (SELECT sum(1) OVER (ORDER BY abs((SELECT a FROM {}))) AS a) SELECT a FROM c UNION ALL SELECT abs(a) FROM c",
+        "SELECT 1 AS a FROM v0 JOIN v0 AS y ON max(1, (SELECT a FROM {})) ORDER BY count(DISTINCT (SELECT a FROM {}))",
+    ] {
+        let refusal = with_views("CREATE TABLE v0(a)", body, 999).refusal("SELECT * FROM v999");
+        assert!(refusal.is_some(), "{}", body);
+    }
+    // The same where nothing but the expansion goes down, which looks for a table that is not there.
+    let body = format!("SELECT {}(SELECT a FROM {{}}){} AS a", "abs(".repeat(300), ")".repeat(300));
+    assert!(with_views("CREATE TABLE v0(a)", &body, 300).refusal("SELECT nope FROM v300").is_some());
+}
+
+/// As many queries and expressions on top of each other as SQLite takes: 999 views of which 499 read the next one in an
+/// expression, and an expression of 1000 levels over 998 views.
+fn check_taken_depth() {
+    let mut lines = vec!["table|v0|v0|2|CREATE TABLE v0(a)".to_string()];
+    lines.extend((1..=998).map(|view| {
+        let body = if view <= 499 { "SELECT (SELECT a FROM {}) AS a" } else { "SELECT * FROM {}" };
+        view_line(view, &body.replace("{}", &format!("v{}", view - 1)))
+    }));
+    TestConnection::with_rows(&lines).check_refusal("SELECT * FROM v998", None);
+
+    let first = format!("SELECT a{} AS a FROM v0", " IS 1".repeat(990));
+    let mut lines = vec!["table|v0|v0|2|CREATE TABLE v0(a)".to_string(), view_line(1, &first)];
+    lines.extend((2..=998).map(|view| view_line(view, &format!("SELECT * FROM v{}", view - 1))));
+    TestConnection::with_rows(&lines).check_refusal("SELECT * FROM v998", None);
+
+    // Of a window that no call names SQLite looks for the tables alone, and measures no expression.
+    let unused = with_views("CREATE TABLE v0(a)", "SELECT 1 AS a FROM v0 WINDOW w AS (ORDER BY (SELECT a FROM {}))", 998);
+    unused.check_refusal("SELECT * FROM v998", None);
 }
 
 /// Queries inside of each other take the time of their text, however many others are around each: SQLite takes 43 on top

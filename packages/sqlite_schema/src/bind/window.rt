@@ -11,7 +11,6 @@ use rattlebell__sqlite_syntax::{
 };
 
 use crate::bind::function::needs_window;
-use crate::bind::query::InnerExpansion;
 use crate::binder::{Binder, WindowParts};
 use crate::bound::expression::{
     BoundExpression, BoundExpressionKind, BoundFrame, BoundFrameBound, BoundWindow,
@@ -55,6 +54,9 @@ impl<'a> Binder<'a> {
         function: Option<&FunctionDefinition>,
         has_filter: bool,
     ) -> Result<Arc<BoundWindow>, SchemaError> {
+        if self.is_renaming() {
+            return self.bind_written_window(over);
+        }
         let fixed = function.and_then(fixed_frame);
         let (parts, place, mut fault) = match over {
             Over::Name(name) => {
@@ -84,17 +86,15 @@ impl<'a> Binder<'a> {
         } else if has_filter && function.is_some_and(needs_window) {
             fault = Some(QueryFault::FilteredWindowFunction);
         }
-        let partitions: Vec<&'a Expression> = parts.partition_by.iter().collect();
-        let orders: Vec<&'a Expression> = parts.order_by.iter().map(|term| &term.expression).collect();
         if let Some(fault) = fault {
-            let behind = self.last_fault_of(&partitions);
-            let behind = self.last_fault_of(&orders).or(behind);
+            let behind = self.last_fault_of(&parts.partitions());
+            let behind = self.last_fault_of(&parts.orders()).or(behind);
             return Err(behind.map_or_else(|| fault.into(), |fault| *fault));
         }
         if let Some(known) = place.and_then(|place| self.queries.windows.bound(place, fixed)) {
             return Ok(known.clone());
         }
-        let window = Arc::new(self.bind_window_parts(&parts, &partitions, &orders, fixed)?);
+        let window = Arc::new(self.bind_window_parts(&parts, fixed)?);
         if let Some(place) = place {
             self.queries.windows.keep_bound(place, fixed, window.clone());
         }
@@ -104,15 +104,14 @@ impl<'a> Binder<'a> {
     fn bind_window_parts(
         &mut self,
         parts: &WindowParts<'a>,
-        partitions: &[&'a Expression],
-        orders: &[&'a Expression],
         fixed: Option<FixedFrame>,
     ) -> Result<BoundWindow, SchemaError> {
-        let partitions = match self.bind_values(partitions) {
+        let orders = parts.orders();
+        let partitions = match self.bind_values(&parts.partitions()) {
             Ok(partitions) => partitions,
-            Err(fault) => return Err(*self.last_fault_of(orders).unwrap_or(fault)),
+            Err(fault) => return Err(*self.last_fault_of(&orders).unwrap_or(fault)),
         };
-        let orders = self.bind_values(orders).map_err(|fault| *fault)?;
+        let orders = self.bind_values(&orders).map_err(|fault| *fault)?;
         let partition_by =
             partitions.into_iter().map(|expression| self.sort_term(expression, Direction::Ascending, None)).collect();
         let orders = parts.order_by.iter().zip(orders);
@@ -150,25 +149,39 @@ impl<'a> Binder<'a> {
         self.bind_value(distance).map_err(|fault| *fault)
     }
 
-    /// Looks for the tables in the windows behind WINDOW that no call names. SQLite looks up no other name in them.
+    /// Looks for the tables in the windows behind WINDOW that no call names, also in the queries inside of others there.
+    /// SQLite looks up no other name in them.
     pub(crate) fn expand_unused_windows(&mut self, written: &'a [NamedWindow]) -> Result<(), SchemaError> {
-        for (place, window) in written.iter().enumerate().rev() {
-            if !self.queries.windows.is_bound(place) {
-                walk_window(&window.window, None, &mut InnerExpansion(self)).map_err(|fault| *fault)?;
+        let expands_all = std::mem::replace(&mut self.queries.expands_all, true);
+        let unused = written.iter().enumerate().rev().filter(|(place, _)| !self.queries.windows.is_bound(*place));
+        let unused: Vec<&'a NamedWindow> = unused.map(|(_, window)| window).collect();
+        let expanded = self.expand_inner_queries(|found| {
+            unused.into_iter().try_for_each(|window| walk_window(&window.window, None, found))
+        });
+        self.queries.expands_all = expands_all;
+        expanded.map_err(|fault| *fault)
+    }
+
+    /// Looks at the names in the windows behind WINDOW for ALTER TABLE, once in each and whether a call names it or not:
+    /// what a window takes from another one stands there alone. SQLite links the last one first. `resolveSelectStep` in
+    /// `resolve.c`.
+    pub(crate) fn bind_window_names(&mut self, written: &'a [NamedWindow]) -> Result<(), SchemaError> {
+        for named in written.iter().rev() {
+            let orders = named.window.order_by.iter().map(|term| &term.expression);
+            for expression in orders.chain(&named.window.partition_by) {
+                self.bind_expression(expression)?;
             }
         }
         Ok(())
     }
 
-    /// Looks at the names in the windows behind WINDOW, which ALTER TABLE changes also where no call names the window.
-    pub(crate) fn bind_unused_windows(&mut self) -> Result<(), SchemaError> {
-        for place in 0..self.queries.windows.len() {
-            let parts = self.queries.windows.parts(place);
-            let orders = parts.order_by.iter().map(|term| &term.expression);
-            for expression in orders.chain(parts.partition_by) {
-                self.bind_expression(expression)?;
-            }
-        }
-        Ok(())
+    /// What stands in the window of a call itself, which is all that SQLite reads of it for ALTER TABLE: it calls no
+    /// `sqlite3WindowUpdate` then. So a name there leads nowhere, and nothing is wrong with a frame or a FILTER.
+    fn bind_written_window(&mut self, over: &'a Over) -> Result<Arc<BoundWindow>, SchemaError> {
+        let parts = match over {
+            Over::Name(_) => WindowParts::default(),
+            Over::Window(window) => WindowParts { frame: None, ..WindowParts::of(window) },
+        };
+        self.bind_window_parts(&parts, None).map(Arc::new)
     }
 }

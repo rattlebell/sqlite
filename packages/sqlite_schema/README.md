@@ -224,8 +224,11 @@ limit. Beside them:
 - **The size of a bound statement.** A statement has at most 1,000,000 bound expressions and sources, with those of the
   views, common tables, and triggers it uses, else `TooLarge`. SQLite has no such bound: a dozen views that each read
   the one before it twice are small texts and a tree without end.
-- **The depth of a bound statement.** Expressions and queries nest at most 4000 levels, with those of the views, else
-  `TreeTooDeep`, so that no walk over the tree overflows a stack of 8 MB.
+- **The depth of a bound statement.** Expressions and queries nest at most 12,500 levels, with those of the views, else
+  `TreeTooDeep`, so that nothing which goes down the tree overflows a stack of 8 MB. An expression counts for one or two
+  levels, a query in an expression for 5, one over a window for 5 more, and a query behind FROM, a view, or a common
+  table for 9, each as the room it takes on the stack. All that SQLite takes stays below, but views and queries past its
+  own limits can get this error in place of the one of SQLite.
 - **The size of a schema.** The rows of a schema table cannot be longer than its file. The copies of keys and names that
   its indexes make take at most 100 MB, else `IndexesTooLarge`.
 - Every map over names is an ordered one, so no choice of names makes a lookup slow.

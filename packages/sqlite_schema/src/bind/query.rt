@@ -5,10 +5,12 @@
 //! SQLite goes through a query twice: `sqlite3SelectExpand` finds every table, view, common table, and star in it, and
 //! only then `sqlite3ResolveSelectNames` looks at the names. The structs `Expanded…` stand between the two.
 
+use std::convert::Infallible;
+
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_syntax::{
-    CompoundOperator, Expression, ExpressionKind, InSet, Limit, OrderingTerm, Quantifier, Query, RowLimit, Select,
-    SelectCore,
+    CompoundOperator, Expression, ExpressionKind, InSet, Limit, ObjectName, OrderingTerm, ParseErrorKind, Quantifier,
+    Query, RowLimit, Select, SelectCore,
 };
 
 use crate::bind::common_table::OwnTable;
@@ -27,9 +29,10 @@ use crate::bound::query::{
     Recursion, ResultOrder, RowForm,
 };
 use crate::bound::QueryId;
+use crate::depth::{INNER_EXPANSION_LEVELS, INNER_QUERY_LEVELS, SOURCE_QUERY_LEVELS};
 use crate::environment::Action;
 use crate::error::query::QueryFault;
-use crate::error::SchemaError;
+use crate::error::{SchemaError, SchemaErrorKind};
 use crate::walk::{core_at, walk_joined_expressions, Node, Step, Visitor};
 
 /// A query whose sources and stars are known, and whose names are not looked at yet.
@@ -94,9 +97,9 @@ pub(crate) struct BoundResults {
 
 /// What comes of a part of a query on the way to the queries in it.
 ///
-/// Views and queries may nest a thousand levels deep, and the stack of a program has 8 MB. So what leads from one query to
-/// the next keeps little on the stack: it hands boxes on, and leaves the work before and behind the next query to
-/// functions of their own.
+/// SQLite takes a thousand views and queries inside of each other. So what leads from one query to the next keeps no more
+/// on the stack than the measure of `crate::depth` gives a query: it hands boxes on, and leaves the work before and
+/// behind the next query to functions of their own.
 pub(crate) type Nested<T> = Result<T, Box<SchemaError>>;
 
 /// A bound query that another one holds.
@@ -127,8 +130,15 @@ pub(crate) struct CorePlace<'a> {
     pub(crate) keeps_scope: bool,
 }
 
-/// Expands each query in an expression, for its fault.
-pub(crate) struct InnerExpansion<'b, 'a>(pub(crate) &'b mut Binder<'a>);
+/// The queries in some expressions, in their order, but not those inside of each other.
+#[derive(Default)]
+pub(crate) struct InnerQueries<'a>(Vec<InnerQuery<'a>>);
+
+enum InnerQuery<'a> {
+    Select(&'a Select),
+    /// `x IN table`
+    Table { name: &'a ObjectName, arguments: &'a [Expression] },
+}
 
 impl<'a> Binder<'a> {
     /// A whole query: first every table, view, join, and star in it, and only then its names, so that a fault in the
@@ -137,13 +147,28 @@ impl<'a> Binder<'a> {
         self.prepare_results(select).map(|results| results.select)
     }
 
+    /// A whole query whose rows nobody reads, which is a step of a trigger. SQLite drops its ORDER BY before it looks for
+    /// a table or a name, so that nothing in there is a fault and nobody is asked for it. `sqlite3Select` in `select.c`.
+    pub(crate) fn prepare_unread_select(&mut self, select: &'a Select) -> Result<BoundSelect, SchemaError> {
+        self.prepare_ordered(select, &[]).map(|results| results.select)
+    }
+
     /// A whole query with what a table made of it takes the names and the types of its columns from.
     pub(crate) fn prepare_results(&mut self, select: &'a Select) -> Result<BoundResults, SchemaError> {
-        let results = self.with_first_fault(select, |binder| {
+        self.prepare_ordered(select, &select.order_by)
+    }
+
+    /// A whole query with these terms as its ORDER BY.
+    fn prepare_ordered(
+        &mut self,
+        select: &'a Select,
+        order_by: &'a [OrderingTerm],
+    ) -> Result<BoundResults, SchemaError> {
+        let results = self.with_first_ordered_fault(select, order_by, |binder| {
             // The empty scope keeps the late faults of all parts together until the last part is bound.
             let scope = Scope::new(Place::Statement);
             let (results, _) = binder.within_scope(scope, |binder| {
-                let expanded = binder.expand_select(select).map_err(|fault| *fault)?;
+                let expanded = binder.expand_ordered(select, order_by).map_err(|fault| *fault)?;
                 binder.bind_select(&expanded, true).map_err(|fault| *fault)
             })?;
             Ok(results)
@@ -160,8 +185,10 @@ impl<'a> Binder<'a> {
     }
 
     fn bind_inner_select(&mut self, select: &'a Select) -> Nested<Box<BoundSubquery>> {
-        let expanded = self.expand_select(select)?;
-        self.bind_nested(&expanded).map(NestedQuery::into_subquery)
+        self.within_levels(INNER_QUERY_LEVELS, |binder| {
+            let expanded = binder.expand_select(select)?;
+            binder.bind_nested(&expanded).map(NestedQuery::into_subquery)
+        })
     }
 
     /// Binds a query that another one holds, with a scope of its own.
@@ -181,10 +208,19 @@ impl<'a> Binder<'a> {
         select: &'a Select,
         bind: impl FnOnce(&mut Binder<'a>) -> Nested<T>,
     ) -> Nested<T> {
+        self.with_first_ordered_fault(select, &select.order_by, bind)
+    }
+
+    fn with_first_ordered_fault<T>(
+        &mut self,
+        select: &'a Select,
+        order_by: &'a [OrderingTerm],
+        bind: impl FnOnce(&mut Binder<'a>) -> Nested<T>,
+    ) -> Nested<T> {
         self.check_written(select)?;
         let find_fault = |binder: &mut Binder<'a>| {
             binder.check_parsed(select)?;
-            binder.expand_select(select).map(|_| ())
+            binder.expand_ordered(select, order_by).map(|_| ())
         };
         self.with_expansion(find_fault, bind)
     }
@@ -232,35 +268,53 @@ impl<'a> Binder<'a> {
         let expanded_all = std::mem::replace(&mut self.queries.expands_all, true);
         let fault = self.without_asking(expand).err();
         self.queries.expands_all = expanded_all;
-        fault.filter(|fault| !fault.kind.is_own_limit())
+        let is_too_deep = |fault: &SchemaError| {
+            matches!(fault.kind, SchemaErrorKind::Statement(ParseErrorKind::TreeTooDeep { .. }))
+        };
+        fault.filter(|fault| !fault.kind.is_own_limit() && !is_too_deep(fault))
     }
 
-    /// Goes one query deeper, as far as SQLite does, until `leave_nested_query`. `checkSubqueryNestingDepth` in
-    /// `select.c`.
-    pub(crate) fn enter_nested_query(&mut self) -> Nested<()> {
+    /// Goes on one query deeper, as far as SQLite does. `checkSubqueryNestingDepth` in `select.c`.
+    pub(crate) fn within_nested_query<T>(&mut self, bind: impl FnOnce(&mut Binder<'a>) -> Nested<T>) -> Nested<T> {
         if self.queries.nesting + 1 >= self.environment.settings.limits.get(Limit::ExpressionDepth) {
             return Err(Box::new(QueryFault::NestedTooDeep.into()));
         }
         self.queries.nesting += 1;
-        Ok(())
+        let bound = self.within_levels(SOURCE_QUERY_LEVELS, bind);
+        self.queries.nesting -= 1;
+        bound
     }
 
-    pub(crate) fn leave_nested_query(&mut self) {
-        self.queries.nesting -= 1;
+    /// Goes on with other common tables in reach.
+    pub(crate) fn within_reach<T>(&mut self, reach: Reach<'a>, bind: impl FnOnce(&mut Binder<'a>) -> T) -> T {
+        let outer = std::mem::replace(&mut self.queries.reach, reach);
+        let bound = bind(self);
+        self.queries.reach = outer;
+        bound
     }
 
     /// The sources and the stars of a query, the last one of a compound first. `sqlite3SelectExpand` in `select.c`.
     pub(crate) fn expand_select(&mut self, select: &'a Select) -> Nested<ExpandedSelect<'a>> {
-        let outer = self.enter_with(&select.with)?;
-        let cores = self.expand_cores(select, 0..select.compounds.len() + 1, None);
-        self.queries.reach = outer;
-        Ok(ExpandedSelect::new(select, self.text.bytes, cores?))
+        self.expand_ordered(select, &select.order_by)
     }
 
-    /// Some queries of a compound. `own` is the common table whose query it is, for those of them that read it.
+    fn expand_ordered(
+        &mut self,
+        select: &'a Select,
+        order_by: &'a [OrderingTerm],
+    ) -> Nested<ExpandedSelect<'a>> {
+        let outer = self.enter_with(&select.with)?;
+        let cores = self.expand_cores(select, order_by, 0..select.compounds.len() + 1, None);
+        self.queries.reach = outer;
+        Ok(ExpandedSelect::new(select, order_by, self.text.bytes, cores?))
+    }
+
+    /// Some queries of a compound with these terms as its ORDER BY. `own` is the common table whose query it is, for those
+    /// of them that read it.
     pub(crate) fn expand_cores(
         &mut self,
         select: &'a Select,
+        order_by: &'a [OrderingTerm],
         places: std::ops::Range<usize>,
         own: Option<&OwnTable<'a>>,
     ) -> Nested<Vec<ExpandedCore<'a>>> {
@@ -271,7 +325,7 @@ impl<'a> Binder<'a> {
                 let is_star_fault = expanded.as_ref().is_err_and(|(_, is_star_fault)| *is_star_fault);
                 if expanded.is_ok() || is_star_fault {
                     // SQLite goes on behind a star that means nothing, and shows the fault it meets last.
-                    walk_joined_expressions(select, place, &mut InnerExpansion(self))?;
+                    self.expand_inner_queries(|found| walk_joined_expressions(select, order_by, place, found))?;
                 }
             }
             let kinds = expanded.map_err(|(fault, _)| fault)?;
@@ -312,6 +366,23 @@ impl<'a> Binder<'a> {
         };
         let columns = self.expand_stars(&query.columns, &sources).map_err(|fault| (Box::new(fault), true))?;
         Ok(vec![ExpandedCoreKind::Query(ExpandedQuery { written: Some(query), sources, columns })])
+    }
+
+    /// Expands each query in the expressions that `walk` goes through, for its fault. The walk is over before the first one
+    /// is expanded, so that no expression around a query stays on the stack.
+    pub(crate) fn expand_inner_queries(
+        &mut self,
+        walk: impl FnOnce(&mut InnerQueries<'a>) -> Result<(), Infallible>,
+    ) -> Nested<()> {
+        let mut found = InnerQueries::default();
+        let Ok(()) = walk(&mut found);
+        for query in found.0 {
+            self.within_levels(INNER_EXPANSION_LEVELS, |binder| match query {
+                InnerQuery::Select(select) => binder.expand_select(select).map(drop),
+                InnerQuery::Table { name, arguments } => binder.expand_table_as_query(name, arguments).map(drop),
+            })?;
+        }
+        Ok(())
     }
 
     /// Whether the expansion goes into the queries in expressions too.
@@ -469,10 +540,7 @@ impl<'a> Binder<'a> {
             let is_compound_ignored = is_compound && self.ask_for_select() == Permission::Ignored;
             let is_routine_ignored = is_routine && self.ask_for_select() == Permission::Ignored;
             let is_ignored = is_compound_ignored || is_routine_ignored;
-            let outer = std::mem::replace(&mut self.queries.reach, core.reach.clone());
-            let bound = self.bind_core(&core.kind, &end, &mut parts);
-            self.queries.reach = outer;
-            bound?;
+            self.within_reach(core.reach.clone(), |binder| binder.bind_core(&core.kind, &end, &mut parts))?;
             if let Some(part) = parts.last_mut() {
                 part.is_ignored = is_ignored;
             }
@@ -513,10 +581,7 @@ impl<'a> Binder<'a> {
     /// The clause belongs to the last query, so a query in it reads the common tables that this one does.
     fn bind_limit_of(&mut self, expanded: &ExpandedSelect<'a>, limit: &'a RowLimit) -> Nested<Box<BoundLimit>> {
         let reach = expanded.cores.last().map(|last| last.reach.clone()).unwrap_or_default();
-        let outer = std::mem::replace(&mut self.queries.reach, reach);
-        let bound = self.bind_limit(limit);
-        self.queries.reach = outer;
-        bound
+        self.within_reach(reach, |binder| binder.bind_limit(limit))
     }
 
     /// LIMIT and OFFSET, which can name nothing.
@@ -660,8 +725,9 @@ impl<'a> Binder<'a> {
         // The arguments of a source find its rows, so they are computed before the groups too.
         self.bind_arguments(query, sources)?;
         self.change_scope(|scope| scope.is_before_groups = false);
+        let windows = query.written.map_or(&[][..], |written| &written.windows);
         if self.is_renaming() {
-            self.bind_unused_windows()?;
+            self.bind_window_names(windows)?;
         }
         // SQLite takes an aggregate in the ORDER BY of any query, and refuses it for want of groups once it writes the
         // program.
@@ -677,7 +743,9 @@ impl<'a> Binder<'a> {
             scope.is_before_groups = false;
         });
         clauses.group_by = self.bind_group_by(group_by)?;
-        self.expand_unused_windows(query.written.map_or(&[], |written| &written.windows))?;
+        if !self.is_renaming() {
+            self.expand_unused_windows(windows)?;
+        }
         if let Some(behind) = &end.behind {
             behind.check_count(clauses.descriptions.len())?;
         }
@@ -757,12 +825,13 @@ impl BoundPart {
 }
 
 impl<'a> ExpandedSelect<'a> {
-    pub(crate) fn new(select: &'a Select, source: &'a [u8], cores: Vec<ExpandedCore<'a>>) -> ExpandedSelect<'a> {
-        ExpandedSelect {
-            order_by: &select.order_by,
-            limit: select.limit.as_ref(),
-            ..ExpandedSelect::of_cores(cores, source)
-        }
+    pub(crate) fn new(
+        select: &'a Select,
+        order_by: &'a [OrderingTerm],
+        source: &'a [u8],
+        cores: Vec<ExpandedCore<'a>>,
+    ) -> ExpandedSelect<'a> {
+        ExpandedSelect { order_by, limit: select.limit.as_ref(), ..ExpandedSelect::of_cores(cores, source) }
     }
 
     /// Queries with no clause behind them.
@@ -809,18 +878,18 @@ impl ExpandedCoreKind<'_> {
     }
 }
 
-impl<'a> Visitor<'a> for InnerExpansion<'_, 'a> {
-    type Stop = Box<SchemaError>;
+impl<'a> Visitor<'a> for InnerQueries<'a> {
+    type Stop = Infallible;
 
-    fn visit(&mut self, node: Node<'a>) -> Result<Step, Box<SchemaError>> {
+    fn visit(&mut self, node: Node<'a>) -> Result<Step, Infallible> {
         match node {
             Node::Select(select) => {
-                self.0.expand_select(select)?;
+                self.0.push(InnerQuery::Select(select));
                 Ok(Step::Past)
             }
             Node::Expression(expression) => {
                 if let ExpressionKind::In { set: InSet::Table { name, arguments }, .. } = &expression.kind {
-                    self.0.expand_table_as_query(name, arguments)?;
+                    self.0.push(InnerQuery::Table { name, arguments });
                 }
                 Ok(Step::Into)
             }
