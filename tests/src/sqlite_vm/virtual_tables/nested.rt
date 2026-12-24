@@ -1,0 +1,543 @@
+//! The programs a virtual table runs within the statement that calls it: whose they are, what they undo, and what a
+//! failure of one means for the statement around it.
+
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rattlebell__sqlite_format::{AutoVacuum, PageNumber, TextEncoding, TreeKind, Value};
+use rattlebell__sqlite_vm::{
+    ConflictClause, ConflictResolution, ConstraintKind, Counters, DatabaseId, DatabaseUse, Instruction,
+    MachineSettings, Program, ProgramBuilder, Root, StatementId, Step, TransactionAction, ViolationTiming,
+    VirtualChange, VirtualTable, VmError,
+};
+
+use super::bench::{
+    connecting, insert, insert_and_fail, insert_plain, inserting_plain, over_table, scanning, Bench, Variants,
+};
+use super::notes::{run_nested, EVERY_NOTE};
+use super::shelf::Shelf;
+use crate::sqlite_vm::support::{
+    build_program, build_transaction, connect, connect_with, create_tree_in, define_main, integer, load_one,
+    push_emit_value, push_fail, push_insert_row, push_scan, remaining_rows, scan_table, select_rowids, stored_rowids,
+    table_at, table_in, text, MAIN, NULL, READING, WRITING,
+};
+
+const BROKEN: VmError = VmError::Constraint(ConstraintKind::Check);
+const TEMPORARY: DatabaseId = DatabaseId::TEMPORARY;
+
+pub fn run(variants: &mut Variants) {
+    check_a_failure_the_module_goes_on_after(variants);
+    check_a_failure_behind_a_row(variants);
+    check_a_failure_at_an_early_end(variants);
+    check_a_lost_transaction(variants);
+    check_an_interrupt(variants);
+    check_damage(variants);
+    check_whose_a_statement_is(variants);
+    check_parameters(variants);
+    check_no_transaction_within(variants);
+    check_the_deepest_statement(variants);
+    check_a_reader_that_writes(variants);
+    check_a_reader_that_finds_a_note_held_back(variants);
+    check_a_reader_that_writes_another_database(variants);
+    check_who_hears_of_a_nested_savepoint(variants);
+    check_counters(variants);
+}
+
+fn inserting_and_failing(root: PageNumber, rowids: &[i64], clause: ConflictClause) -> Arc<Program> {
+    inserting_plain(root, rowids, |routine| push_fail(routine, clause, ConstraintKind::Check))
+}
+
+/// A nested program that fails undoes itself alone, and what the module does next goes with the statement.
+fn check_a_failure_the_module_goes_on_after(variants: &mut Variants) {
+    for is_by_hand in [false, true] {
+        let mut bench = Bench::new(variants);
+        let (table, plain) = (bench.create("a"), bench.create_plain());
+        if is_by_hand {
+            bench.begin();
+        }
+        for (clause, rowid, stored) in
+            [(ConflictClause::Abort, 10, &[13][..]), (ConflictClause::Fail, 20, &[13, 21, 22, 23])]
+        {
+            let failing = inserting_and_failing(plain, &[rowid + 1, rowid + 2], clause);
+            let going_on = insert_plain(plain, &[rowid + 3]);
+            bench.journal.plan(&format!("a insert {}", rowid), move |host| {
+                let failure = run_nested(host, failing, Vec::new()).unwrap_err();
+                assert_eq!((failure.error, &*failure.text), (BROKEN, "CHECK constraint failed"));
+                run_nested(host, going_on, Vec::new()).map(|_| ())
+            });
+            bench.execute(insert(&table, &[rowid]));
+            assert_eq!(bench.plain_rowids(plain), stored);
+        }
+
+        // With the statement all of it goes.
+        let nested = insert_plain(plain, &[31]);
+        bench.journal.plan("a insert 30", move |host| run_nested(host, nested, Vec::new()).map(|_| ()));
+        assert_eq!(bench.run(insert_and_fail(&table, &[30], ConflictClause::Abort)), Err(BROKEN));
+        // So it does where the module hands the failure on.
+        let nested = inserting_and_failing(plain, &[41], ConflictClause::Fail);
+        bench.journal.plan("a insert 40", move |host| run_nested(host, nested, Vec::new()).map(|_| ()));
+        let failure = bench.failure_of(insert(&table, &[40]));
+        assert_eq!(failure, (BROKEN, "CHECK constraint failed".to_string()));
+
+        assert_eq!(bench.machine.is_in_transaction(), is_by_hand);
+        if is_by_hand {
+            bench.commit();
+        }
+        assert_eq!(bench.plain_rowids(plain), [13, 21, 22, 23]);
+        assert_eq!(bench.durable_notes("a"), Some(vec![10, 20]));
+    }
+}
+
+/// With its first row a nested program gives up its savepoint, so it cannot be undone alone any more.
+fn check_a_failure_behind_a_row(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let (table, plain) = (bench.create("a"), bench.create_plain());
+    bench.begin();
+    bench.execute(insert(&table, &[1]));
+    bench.execute(insert_plain(plain, &[1]));
+    let failing = inserting_plain(plain, &[2], |routine| {
+        push_emit_value(routine, NULL);
+        push_fail(routine, ConflictClause::Abort, ConstraintKind::Check);
+    });
+    let other = select_rowids(READING, plain);
+    bench.journal.plan("a insert 2", move |host| {
+        let reader = host.prepare(Arc::clone(&other), Vec::new())?;
+        assert_eq!(run_nested(host, failing, Vec::new()).unwrap_err().error, BROKEN);
+        // Nothing runs any more, and what the module says of it does not count.
+        assert_eq!(host.step(reader).unwrap_err().error, BROKEN);
+        assert_eq!(host.prepare(other, Vec::new()).unwrap_err().error, BROKEN);
+        assert_eq!(host.finalize(reader), Ok(()));
+        Ok(())
+    });
+    assert_eq!(bench.failure_of(insert(&table, &[2])), (BROKEN, "CHECK constraint failed".to_string()));
+    bench.commit();
+    assert_eq!(bench.durable_notes("a"), Some(vec![1]));
+    assert_eq!(bench.plain_rowids(plain), [1]);
+}
+
+/// A nested program that ends early keeps its changes, and fails if they break a foreign key, whoever ends it.
+fn check_a_failure_at_an_early_end(variants: &mut Variants) {
+    const VIOLATED: VmError = VmError::Constraint(ConstraintKind::ForeignKey);
+    for is_finalized in [true, false] {
+        for amount in [0, 1] {
+            let mut bench = Bench::new(variants);
+            let (table, plain) = (bench.create("a"), bench.create_plain());
+            let program = inserting_plain(plain, &[1], |routine| {
+                routine.push(Instruction::CountViolation { timing: ViolationTiming::Immediate, amount });
+                push_emit_value(routine, NULL);
+                let cursor = table_at(routine, plain, 1);
+                push_insert_row(routine, cursor, 2, &[NULL]);
+            });
+            bench.journal.plan("a insert 1", move |host| {
+                let statement = host.prepare(program, Vec::new())?;
+                assert_eq!(host.step(statement), Ok(Step::Row));
+                if is_finalized {
+                    let ended = host.finalize(statement).map_err(|failure| failure.error);
+                    assert_eq!(ended, if amount == 0 { Ok(()) } else { Err(VIOLATED) });
+                }
+                Ok(())
+            });
+            let (answer, stored) = if amount == 0 { (Ok(Vec::new()), vec![1]) } else { (Err(VIOLATED), vec![]) };
+            assert_eq!(bench.run(insert(&table, &[1])), answer);
+            assert_eq!(bench.plain_rowids(plain), stored);
+            assert_eq!(bench.durable_notes("a"), Some(stored));
+        }
+    }
+}
+
+/// Where a nested program costs the transaction, every statement around it ends, whatever the modules answer.
+fn check_a_lost_transaction(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let (table, other, plain) = (bench.create("a"), bench.create("b"), bench.create_plain());
+    bench.begin();
+    bench.execute(insert(&table, &[1]));
+    bench.calls();
+    let failing = inserting_and_failing(plain, &[1], ConflictClause::Rollback);
+    let within = insert(&other, &[1]);
+    bench.journal.plan("b insert 1", move |host| {
+        assert_eq!(run_nested(host, failing, Vec::new()).unwrap_err().error, BROKEN);
+        Ok(())
+    });
+    bench.journal.plan("a insert 2", move |host| {
+        assert_eq!(run_nested(host, within, Vec::new()).unwrap_err().error, BROKEN);
+        Ok(())
+    });
+    assert_eq!(bench.run(insert(&table, &[2, 3])), Err(BROKEN));
+    assert!(!bench.machine.is_in_transaction());
+    let calls = bench.calls();
+    assert_eq!(calls[calls.len() - 3..], ["b insert 1", "a rollback", "b rollback"]);
+    assert_eq!((bench.notes_in(&table), bench.notes_in(&other)), (vec![], vec![]));
+    assert_eq!(bench.plain_rowids(plain), []);
+
+    // Nothing is left behind that is in the way.
+    bench.execute(insert(&table, &[4]));
+    assert_eq!(bench.durable_notes("a"), Some(vec![4]));
+}
+
+fn check_an_interrupt(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let (table, plain) = (bench.create("a"), bench.create_plain());
+    let is_interrupted = Arc::new(AtomicBool::new(false));
+    let asked = Arc::clone(&is_interrupted);
+    bench.machine.set_progress_hook(NonZeroU32::MIN, move || asked.load(Ordering::Relaxed));
+    let reader = select_rowids(READING, plain);
+    bench.journal.plan("a insert 1", move |host| {
+        // The hook counts the instructions of a nested program too.
+        is_interrupted.store(true, Ordering::Relaxed);
+        assert_eq!(run_nested(host, reader, Vec::new()).unwrap_err().error, VmError::Interrupted);
+        is_interrupted.store(false, Ordering::Relaxed);
+        Ok(())
+    });
+    assert_eq!(bench.run(insert(&table, &[1])), Err(VmError::Interrupted));
+    assert_eq!(bench.notes_in(&table), []);
+}
+
+/// Damage that a nested program meets keeps the transaction from its commit, though the module keeps it to itself.
+fn check_damage(variants: &mut Variants) {
+    for (call, is_by_hand) in [("a insert 1", false), ("a insert 1", true), ("a sync", false), ("a sync", true)] {
+        let mut bench = Bench::new(variants);
+        let (table, plain) = (bench.create("a"), bench.create_plain());
+        let damaged = build_program(&[READING], |routine| {
+            let (cursor, rowid) = (table_at(routine, plain, 1), load_one(routine, integer(7)));
+            routine.push(Instruction::RequireRow { cursor, rowid });
+        });
+        bench.journal.plan(call, move |host| {
+            assert_eq!(run_nested(host, damaged, Vec::new()).unwrap_err().error, VmError::MissingRow);
+            Ok(())
+        });
+        if is_by_hand {
+            bench.begin();
+            bench.execute(insert(&table, &[1]));
+            assert_eq!(bench.transact(TransactionAction::Commit), Err(VmError::DamagedTransaction));
+        } else {
+            assert_eq!(bench.run(insert(&table, &[1])), Err(VmError::DamagedTransaction));
+        }
+        assert!(!bench.machine.is_in_transaction());
+        assert_eq!(bench.calls().last().unwrap(), "a rollback");
+        // It is over with the transaction.
+        bench.execute(insert(&table, &[2]));
+        assert_eq!(bench.durable_notes("a"), Some(vec![2]));
+    }
+}
+
+/// A table reaches the statements of its own call or scan alone, and the application none of a table.
+fn check_whose_a_statement_is(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let (table, plain) = (bench.create("a"), bench.create_plain());
+    bench.execute(insert_plain(plain, &[1, 2]));
+    let of_application = bench.machine.prepare(select_rowids(READING, plain));
+    assert_eq!(bench.machine.step(of_application), Ok(Step::Row));
+
+    let kept = Arc::new(Mutex::new(None::<StatementId>));
+    let (left, found) = (Arc::clone(&kept), Arc::clone(&kept));
+    let reader = select_rowids(READING, plain);
+    bench.journal.plan("a insert 1", move |host| {
+        let statement = host.prepare(reader, Vec::new())?;
+        assert_eq!(host.step(statement), Ok(Step::Row));
+        assert!(host.row(statement).is_some());
+        *left.lock().unwrap() = Some(statement);
+        Ok(())
+    });
+    bench.journal.plan("a insert 2", move |host| {
+        // That of the call before went with it.
+        for statement in [found.lock().unwrap().unwrap(), of_application] {
+            assert_eq!(host.step(statement).unwrap_err().error, VmError::NoStatement);
+            assert!(host.row(statement).is_none());
+            assert_eq!(host.finalize(statement).unwrap_err().error, VmError::NoStatement);
+        }
+        Ok(())
+    });
+    bench.execute(insert(&table, &[1, 2]));
+    assert_eq!(remaining_rows(&mut bench.machine, of_application), Ok(vec![vec![integer(2)]]));
+
+    // One that a scan prepared is there from one row to the next, and still none of the application.
+    let left = Arc::clone(&kept);
+    let reader = select_rowids(READING, plain);
+    let shelf = Shelf::new(1, vec![vec![NULL.into()]; 2]).on_filter(move |_, host| {
+        let statement = host.prepare(Arc::clone(&reader), Vec::new())?;
+        assert_eq!(host.step(statement), Ok(Step::Row));
+        *left.lock().unwrap() = Some(statement);
+        Ok(())
+    });
+    let shelf = shelf.eponymous();
+    bench.execute(connecting(&shelf));
+    let scan = bench.start(scan_table(&[], &shelf, 0, &[]));
+    let nested = kept.lock().unwrap().unwrap();
+    let machine = &mut bench.machine;
+    assert_eq!(machine.step(nested), Err(VmError::NoStatement));
+    assert_eq!(machine.reset(nested), Err(VmError::NoStatement));
+    assert_eq!(machine.bind(nested, 0, NULL), Err(VmError::NoStatement));
+    assert_eq!(machine.clear_bindings(nested), Err(VmError::NoStatement));
+    assert_eq!(machine.finalize(nested), Err(VmError::NoStatement));
+    assert!(machine.row(nested).is_none() && machine.message(nested).is_none());
+    assert_eq!(remaining_rows(machine, scan).unwrap().len(), 1);
+    // With the scan its statement ended, so nothing reads the table any more.
+    let drop_plain = build_program(&[WRITING], |routine| {
+        let (root, into) = (Root::Page(plain), routine.register());
+        routine.push(Instruction::DropTree { database: MAIN, root, into });
+    });
+    bench.execute(drop_plain);
+}
+
+fn check_parameters(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    bench.create("a");
+    let settings = MachineSettings { length_limit: 50, ..MachineSettings::default() };
+    bench.machine = connect_with(&bench.vfs, AutoVacuum::Off, settings);
+    let table = bench.connect("a");
+
+    let mut program = ProgramBuilder::new(TextEncoding::Utf8);
+    program.set_parameter_count(2);
+    let program = define_main(program, &[], |routine| {
+        let values = routine.registers(2);
+        for parameter in 0..2 {
+            let into = values.get(parameter).unwrap();
+            routine.push(Instruction::LoadParameter { parameter, into });
+        }
+        routine.push(Instruction::EmitRow { values });
+    });
+    bench.journal.plan("a insert 1", move |host| {
+        let mut run = |parameters| run_nested(host, Arc::clone(&program), parameters);
+        assert_eq!(run(vec![integer(1), text("b")]), Ok(vec![vec![integer(1), text("b")]]));
+        assert_eq!(run(vec![Value::Real(f64::NAN), NULL]), Ok(vec![vec![NULL, NULL]]));
+        for parameters in [vec![], vec![NULL], vec![NULL; 3]] {
+            assert_eq!(run(parameters).unwrap_err().error, VmError::NoParameter);
+        }
+        assert_eq!(run(vec![NULL, text(&"b".repeat(51))]).unwrap_err().error, VmError::TooLong);
+        Ok(())
+    });
+    bench.execute(insert(&table, &[1]));
+}
+
+fn check_no_transaction_within(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.savepoint("x");
+    bench.journal.plan("a insert 1", |host| {
+        let name = || "x".to_string();
+        for action in [
+            TransactionAction::Begin,
+            TransactionAction::Commit,
+            TransactionAction::Rollback,
+            TransactionAction::Savepoint(name()),
+            TransactionAction::Release(name()),
+            TransactionAction::RollbackTo(name()),
+        ] {
+            let failure = run_nested(host, build_transaction(&[], action), Vec::new()).unwrap_err();
+            assert_eq!(failure.error, VmError::NestedTransaction);
+        }
+        Ok(())
+    });
+    bench.execute(insert(&table, &[1]));
+    bench.release("x");
+    assert_eq!(bench.durable_notes("a"), Some(vec![1]));
+}
+
+/// A table that reads itself goes as deep as statements nest.
+fn check_the_deepest_statement(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let itself = Arc::new(Mutex::new(None::<Arc<Program>>));
+    let depth = Arc::new(AtomicUsize::new(0));
+    let (program, count) = (Arc::clone(&itself), Arc::clone(&depth));
+    let shelf = Shelf::new(1, vec![vec![NULL.into()]]).on_filter(move |_, host| {
+        count.fetch_add(1, Ordering::Relaxed);
+        let program = program.lock().unwrap().clone().unwrap();
+        run_nested(host, program, Vec::new()).map(|_| ())
+    });
+    let shelf = shelf.eponymous();
+    bench.execute(connecting(&shelf));
+    let scan = scan_table(&[], &shelf, 0, &[]);
+    *itself.lock().unwrap() = Some(Arc::clone(&scan));
+    let failure = bench.failure_of(scan);
+    assert_eq!(failure, (VmError::CallsTooDeep, VmError::CallsTooDeep.to_string()));
+    // The outermost one and the 100 within it.
+    assert_eq!(depth.load(Ordering::Relaxed), 101);
+    *itself.lock().unwrap() = None;
+}
+
+/// A `SELECT` within which a table writes is undone and committed as a statement that writes.
+fn check_a_reader_that_writes(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let (first, second, plain) = (bench.create("a"), bench.create("b"), bench.create_plain());
+    let scan_and_fail = scanning_and_failing(&first);
+    let plan_insert = |bench: &Bench<'_>, rowid| {
+        let nested = insert_plain(plain, &[rowid]);
+        bench.journal.plan("a open", move |host| run_nested(host, nested, Vec::new()).map(|_| ()));
+    };
+
+    // Alone under autocommit.
+    plan_insert(&bench, 1);
+    bench.execute(scanning(&first));
+    plan_insert(&bench, 2);
+    assert_eq!(bench.run(Arc::clone(&scan_and_fail)), Err(BROKEN));
+    assert_eq!(bench.plain_rowids(plain), [1]);
+    assert_eq!(stored_rowids(&mut connect(&bench.vfs), READING, plain), [1]);
+
+    // In a transaction it gets its savepoint as the nested one begins. The table hears of it, though in the middle of a
+    // call, since it outlives that, but not of the one of the nested statement.
+    bench.begin();
+    bench.execute(insert(&first, &[1]));
+    bench.execute(insert(&second, &[1]));
+    bench.calls();
+    plan_insert(&bench, 3);
+    bench.execute(scanning(&first));
+    let opened = ["a open", "a savepoint 0", "b savepoint 0", "b savepoint 1", "b release 1"];
+    // The savepoint goes with the first row.
+    assert_eq!(bench.calls(), [&opened[..], &["a filter 0", "a release 0", "b release 0", "a close"]].concat());
+    plan_insert(&bench, 4);
+    assert_eq!(bench.run(scan_and_fail), Err(BROKEN));
+    let undone = ["a roll_back_to 0", "b roll_back_to 0", "a release 0", "b release 0"];
+    assert_eq!(bench.calls(), [&opened[..], &["a filter 0", "a close"], &undone].concat());
+    assert_eq!(bench.plain_rowids(plain), [1, 3]);
+
+    // While it stands on a row it is in the way of a commit, as every statement that writes.
+    bench.execute(insert(&first, &[2]));
+    plan_insert(&bench, 5);
+    let reader = bench.start(scanning(&first));
+    assert_eq!(bench.transact(TransactionAction::Commit), Err(VmError::WritersRunning));
+    assert_eq!(remaining_rows(&mut bench.machine, reader).unwrap().len(), 1);
+    bench.commit();
+    assert_eq!(bench.plain_rowids(plain), [1, 3, 5]);
+    assert_eq!((bench.durable_notes("a"), bench.durable_notes("b")), (Some(vec![1, 2]), Some(vec![1])));
+}
+
+/// What a table writes out as a scan begins was held back for the statements before, so it neither goes with a reader
+/// that fails nor makes a writer of it.
+fn check_a_reader_that_finds_a_note_held_back(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.begin();
+    bench.execute(insert(&table, &[1]));
+    bench.calls();
+    assert_eq!(bench.run(scanning_and_failing(&table)), Err(BROKEN));
+    // It hears of a savepoint before the first call of the statement, and of none after.
+    assert_eq!(bench.calls(), ["a savepoint 0", "a release 0", "a open", "a filter 0", "a close"]);
+    assert_eq!(bench.notes_in(&table), [1]);
+
+    // A table that fails there fails the reader, and still holds its note.
+    bench.execute(insert(&table, &[2]));
+    bench.journal.plan("a savepoint 0", |_| Err(VmError::Interrupted.into()));
+    assert_eq!(bench.run(scanning(&table)), Err(VmError::Interrupted));
+    assert_eq!(bench.notes_in(&table), [1, 2]);
+
+    bench.execute(insert(&table, &[3]));
+    let reader = bench.start(scanning(&table));
+    bench.commit();
+    assert_eq!(remaining_rows(&mut bench.machine, reader).unwrap().len(), 2);
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 2, 3]));
+}
+
+/// A `SELECT` over a table that fails behind its last row.
+fn scanning_and_failing(table: &Arc<VirtualTable>) -> Arc<Program> {
+    build_program(&[READING], |routine| {
+        let table = routine.virtual_table(Arc::clone(table));
+        let cursor = routine.virtual_cursor(table);
+        let nothing = routine.registers(0);
+        push_scan(routine, cursor, EVERY_NOTE, nothing, |_| {});
+        push_fail(routine, ConflictClause::Abort, ConstraintKind::Check);
+    })
+}
+
+/// What a nested program does in a database that the statement does not name goes with the statement too.
+fn check_a_reader_that_writes_another_database(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    let root = create_tree_in(&mut bench.machine, TEMPORARY, TreeKind::Table);
+    let inserting = |rowid| {
+        build_program(&[DatabaseUse { database: TEMPORARY, ..WRITING }], |routine| {
+            let cursor = table_in(routine, TEMPORARY, root, 1);
+            push_insert_row(routine, cursor, rowid, &[NULL]);
+        })
+    };
+    let reading = DatabaseUse { database: TEMPORARY, ..READING };
+    for is_by_hand in [false, true] {
+        if is_by_hand {
+            bench.begin();
+        }
+        for (rowid, program, stored) in [
+            (1, scanning(&table), &[1][..]),
+            (2, scanning_and_failing(&table), &[1]),
+            (3, scanning(&table), &[1, 3]),
+        ] {
+            let nested = inserting(rowid);
+            bench.journal.plan("a filter 0", move |host| run_nested(host, nested, Vec::new()).map(|_| ()));
+            let answer = bench.run(program);
+            assert_eq!(answer.is_ok(), rowid != 2);
+            let found = stored_rowids(&mut bench.machine, reading, root);
+            // The rows of the first round are there in the second one.
+            assert_eq!(found, if is_by_hand { &[1, 3] } else { stored });
+        }
+    }
+    bench.commit();
+    assert_eq!(stored_rowids(&mut bench.machine, reading, root), [1, 3]);
+}
+
+/// The table that runs a program hears nothing of its savepoint, and every other one does.
+fn check_who_hears_of_a_nested_savepoint(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let (first, second, plain) = (bench.create("a"), bench.create("b"), bench.create_plain());
+    bench.begin();
+    bench.execute(insert(&first, &[1]));
+    bench.execute(insert(&second, &[1]));
+    bench.savepoint("x");
+    bench.calls();
+
+    let nested = insert_plain(plain, &[1]);
+    bench.journal.plan("a insert 2", move |host| run_nested(host, nested, Vec::new()).map(|_| ()));
+    bench.execute(insert(&first, &[2]));
+    let calls = ["a savepoint 1", "b savepoint 1", "a insert 2", "b savepoint 2", "b release 2"];
+    assert_eq!(bench.calls(), [&calls[..], &["a release 1", "b release 1"]].concat());
+
+    // One that fails takes back what the other one did in it.
+    let within = insert_and_fail(&second, &[2], ConflictClause::Abort);
+    bench.journal.plan("a insert 3", move |host| {
+        assert_eq!(run_nested(host, within, Vec::new()).unwrap_err().error, BROKEN);
+        Ok(())
+    });
+    bench.execute(insert(&first, &[3]));
+    let calls = bench.calls();
+    let within = ["a insert 3", "b savepoint 2", "b insert 2", "b roll_back_to 2", "b release 2", "a release 1"];
+    assert_eq!(calls[calls.len() - 7..], [&within[..], &["b release 1"]].concat());
+    bench.commit();
+    assert_eq!((bench.durable_notes("a"), bench.durable_notes("b")), (Some(vec![1, 2, 3]), Some(vec![1])));
+
+    // A table that joins within its own call hears of what is open around that call.
+    bench.begin();
+    let itself = insert(&first, &[5]);
+    bench.journal.plan("a filter 0", move |host| run_nested(host, itself, Vec::new()).map(|_| ()));
+    bench.calls();
+    bench.execute(scanning(&first));
+    let calls = ["a open", "a filter 0", "a begin", "a savepoint 0", "a insert 5", "a release 0", "a close"];
+    assert_eq!(bench.calls(), calls);
+    bench.roll_back();
+}
+
+/// `changes()`, `total_changes()`, and `last_insert_rowid()`.
+fn check_counters(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let (table, plain) = (bench.create("a"), bench.create_plain());
+    let before = bench.machine.counters().total_changes;
+    let nested = insert_plain(plain, &[10, 11]);
+    bench.journal.plan("a insert 1", move |host| {
+        run_nested(host, nested, Vec::new())?;
+        let counters = Counters { changes: 2, total_changes: before + 2, last_insert_rowid: 11 };
+        assert_eq!(host.context().counters, counters);
+        Ok(())
+    });
+    bench.execute(insert(&table, &[1]));
+    // The table wrote its note to the log as the transaction was committed, and put the last rowid back.
+    let counters = Counters { changes: 1, total_changes: before + 4, last_insert_rowid: 1 };
+    assert_eq!(bench.machine.counters(), counters);
+
+    // Of a table that does not put it back, as it runs for a program that takes no rowid from it.
+    let nested = insert_plain(plain, &[12]);
+    bench.journal.plan("a delete 1", move |host| run_nested(host, nested, Vec::new()).map(|_| ()));
+    bench.execute(over_table(&table, |routine, table| {
+        let change = VirtualChange::Delete { key: load_one(routine, integer(1)) };
+        let resolution = ConflictResolution::Fail(ConflictClause::Abort);
+        routine.push(Instruction::VirtualUpdate { table, change, resolution, is_last_rowid: true });
+    }));
+    assert_eq!(bench.machine.counters().last_insert_rowid, 12);
+    assert_eq!(bench.notes_in(&table), []);
+}

@@ -1,0 +1,539 @@
+//! How a virtual table comes to be and ends, and what that makes of its handle: `sqlite3VtabCallCreate`,
+//! `sqlite3VtabCallConnect`, `sqlite3VtabCallDestroy`, and `OP_VRename`. SQLite expires its statements and reads the
+//! schema again where the machine answers `VmError::SchemaChanged` for a handle that has ended.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_vm::{
+    CallError, ConflictClause, ConnectedTable, ConstraintKind, ConstructorCall, Creation, HostStatement, Instruction,
+    Module, Program, Step, TransactionAction, VirtualTable, VmError,
+};
+
+use super::bench::{
+    connecting, creating, dropping, insert, inserting_plain, over_table, push_scan_of_notes, renaming, scanning,
+    text_of_note, Bench, Variants,
+};
+use super::notes::{run_nested, Journal, Notes};
+use super::shelf::Shelf;
+use crate::sqlite_vm::support::{
+    build_program, connect, integer, integers, push_emit_value, push_fail, remaining_rows, scan_table, text, NULL,
+    READING,
+};
+
+const BROKEN: VmError = VmError::Constraint(ConstraintKind::Check);
+
+pub fn run(variants: &mut Variants) {
+    check_a_creation(variants);
+    check_a_creation_that_is_undone(variants);
+    check_a_connection_that_is_undone(variants);
+    check_connections_that_stay(variants);
+    check_constructors_that_fail(variants);
+    check_a_creation_without_a_part_for_it(variants);
+    check_a_table_connected_within_a_scan(variants);
+    check_the_handle_of_another_machine(variants);
+    check_a_drop(variants);
+    check_a_drop_that_is_undone(variants);
+    check_a_drop_that_fails(variants);
+    check_a_drop_beside_others(variants);
+    check_a_drop_within_a_scan(variants);
+    check_a_rename(variants);
+    check_a_rename_beside_a_reader(variants);
+}
+
+/// Holds that no program begins over a handle, neither one that was built before, nor one that connects or creates.
+fn check_ended(bench: &mut Bench<'_>, table: &Arc<VirtualTable>, built_before: Option<&Arc<Program>>) {
+    assert!(table.declaration().is_none() && !table.is_writable());
+    bench.calls();
+    let programs = built_before.cloned().into_iter().chain([connecting(table), creating(table)]);
+    for program in programs {
+        assert_eq!(bench.run(program), Err(VmError::SchemaChanged));
+    }
+    assert_eq!(bench.calls(), Vec::<String>::new());
+}
+
+fn check_a_creation(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.handle("a", &["x", "y"]);
+    assert!(table.declaration().is_none() && !table.is_writable());
+    let statement = bench.machine.prepare(creating(&table));
+    // The module writes to its shadow tables in the statement that makes them.
+    assert_eq!(bench.machine.step(statement), Ok(Step::Done));
+    assert_eq!(bench.calls(), ["a create", "a begin", "a sync", "a commit"]);
+    assert_eq!(table.declaration().unwrap().columns()[0].name, "text");
+    assert!(table.is_writable());
+    let rows = vec![vec![integer(1), text("x")], vec![integer(2), text("y")]];
+    assert_eq!(bench.run(scanning(&table)), Ok(rows));
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 2]));
+
+    // The table is there now, so the same statement cannot make it again, and does no harm.
+    bench.calls();
+    assert_eq!(bench.machine.step(statement), Err(VmError::SchemaChanged));
+    assert_eq!(bench.calls(), Vec::<String>::new());
+    assert_eq!(bench.notes_in(&table), [1, 2]);
+}
+
+fn check_a_creation_that_is_undone(variants: &mut Variants) {
+    let create_and_fail = |table: &Arc<VirtualTable>| {
+        over_table(table, |routine, table| {
+            routine.push(Instruction::VirtualCreate { table });
+            push_fail(routine, ConflictClause::Abort, ConstraintKind::Check);
+        })
+    };
+    // What makes and undoes it, with the calls of that.
+    type Way = fn(&mut Bench<'_>, &Arc<VirtualTable>, Arc<Program>);
+    let ways: [(Way, &[&str]); 5] = [
+        (|bench, _, failing| assert_eq!(bench.run(failing), Err(BROKEN)), &["a begin", "a rollback"]),
+        (
+            |bench, _, failing| {
+                bench.begin();
+                assert_eq!(bench.run(failing), Err(BROKEN));
+            },
+            &["a begin", "a savepoint 0", "a roll_back_to 0", "a rollback"],
+        ),
+        (
+            |bench, table, _| {
+                bench.begin();
+                bench.savepoint("x");
+                bench.execute(creating(table));
+                bench.roll_back_to("x");
+            },
+            &["a begin", "a savepoint 1", "a release 1", "a roll_back_to 0", "a rollback"],
+        ),
+        (
+            // Its savepoint is released into the one that is gone back to.
+            |bench, table, _| {
+                bench.begin();
+                bench.savepoint("x");
+                bench.savepoint("y");
+                bench.execute(creating(table));
+                bench.release("y");
+                bench.roll_back_to("x");
+            },
+            &["a begin", "a savepoint 2", "a release 2", "a release 1", "a roll_back_to 0", "a rollback"],
+        ),
+        (
+            |bench, table, _| {
+                bench.begin();
+                bench.execute(creating(table));
+                bench.roll_back();
+            },
+            &["a begin", "a savepoint 0", "a release 0", "a rollback"],
+        ),
+    ];
+    for (undo, calls) in ways {
+        let mut bench = Bench::new(variants);
+        let table = bench.handle("a", &["x"]);
+        let failing = create_and_fail(&table);
+        undo(&mut bench, &table, Arc::clone(&failing));
+        assert_eq!(bench.calls(), [&["a create"], calls].concat());
+        check_ended(&mut bench, &table, Some(&failing));
+
+        // A new handle makes it in the same transaction.
+        let again = bench.handle("a", &["y"]);
+        bench.execute(creating(&again));
+        if bench.machine.is_in_transaction() {
+            bench.commit();
+        }
+        assert_eq!(bench.run(scanning(&again)), Ok(vec![vec![integer(1), text("y")]]));
+        assert_eq!(bench.durable_notes("a"), Some(vec![1]));
+    }
+}
+
+fn check_a_connection_that_is_undone(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    bench.create("a");
+    for is_to_savepoint in [false, true] {
+        let table = bench.handle("a", &[]);
+        bench.begin();
+        if is_to_savepoint {
+            bench.savepoint("x");
+        }
+        bench.execute(connecting(&table));
+        let scan = scanning(&table);
+        if is_to_savepoint {
+            bench.roll_back_to("x");
+            check_ended(&mut bench, &table, Some(&scan));
+        }
+        bench.roll_back();
+        check_ended(&mut bench, &table, Some(&scan));
+    }
+}
+
+fn check_connections_that_stay(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    bench.create("a");
+    // A statement that only reads undoes nothing as it fails.
+    let table = bench.handle("a", &[]);
+    let program = build_program(&[READING], |routine| {
+        let table = routine.virtual_table(Arc::clone(&table));
+        routine.push(Instruction::VirtualConnect { table });
+        push_fail(routine, ConflictClause::Abort, ConstraintKind::Check);
+    });
+    assert_eq!(bench.run(program), Err(BROKEN));
+    assert_eq!(bench.calls(), ["a connect"]);
+
+    // Once connected it is not connected again, and a later rollback leaves it.
+    bench.execute(connecting(&table));
+    assert_eq!(bench.calls(), Vec::<String>::new());
+    bench.begin();
+    bench.execute(insert(&table, &[1]));
+    bench.roll_back();
+    assert_eq!(bench.notes_in(&table), []);
+
+    // So it is after the commit of the transaction that made it.
+    bench.begin();
+    let other = bench.handle("b", &[]);
+    bench.execute(creating(&other));
+    bench.savepoint("x");
+    bench.roll_back_to("x");
+    bench.commit();
+    bench.begin();
+    bench.execute(insert(&other, &[1]));
+    bench.roll_back();
+    assert_eq!(bench.notes_in(&other), []);
+}
+
+fn check_constructors_that_fail(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    bench.create("a");
+    let failures = [
+        (CallError { error: VmError::Failed, text: String::new() }, "vtable constructor failed: a"),
+        (CallError::failed("the shelf is empty"), "the shelf is empty"),
+    ];
+    let table = bench.handle("a", &[]);
+    for (failure, message) in failures {
+        bench.journal.plan("a connect", move |_| Err(failure));
+        assert_eq!(bench.failure_of(connecting(&table)), (VmError::Failed, message.to_string()));
+    }
+    let missing = bench.handle("none", &[]);
+    let message = "no such table: none_log".to_string();
+    assert_eq!(bench.failure_of(connecting(&missing)), (VmError::Failed, message));
+
+    // One that comes back to itself. After every failure the handle can still be connected.
+    let itself = connecting(&table);
+    bench.journal.plan("a connect", move |host| {
+        let failure = run_nested(host, itself, Vec::new()).unwrap_err();
+        assert_eq!((failure.error, &*failure.text), (VmError::Locked, "vtable constructor called recursively: a"));
+        Ok(())
+    });
+    bench.execute(connecting(&table));
+    assert_eq!(bench.notes_in(&table), []);
+
+    // A failure of a nested program that ends the statement ends a connection that was made all the same.
+    let plain = bench.create_plain();
+    let failing = inserting_plain(plain, &[1], |routine| {
+        push_emit_value(routine, NULL);
+        push_fail(routine, ConflictClause::Abort, ConstraintKind::Check);
+    });
+    let lone = Arc::new(VirtualTable::eponymous(Arc::new(Lone { program: Some(failing) })).unwrap());
+    assert_eq!(bench.run(connecting(&lone)), Err(BROKEN));
+    check_ended(&mut bench, &lone, None);
+    assert_eq!(bench.plain_rowids(plain), []);
+}
+
+/// A module that has an eponymous table alone.
+struct Lone {
+    /// What it runs as it connects that, whether it fails or not.
+    program: Option<Arc<Program>>,
+}
+
+impl Module for Lone {
+    fn name(&self) -> &str {
+        "lone"
+    }
+
+    fn connect(
+        &self,
+        call: &ConstructorCall<'_>,
+        host: &mut dyn HostStatement,
+    ) -> Result<ConnectedTable, CallError> {
+        assert_eq!((call.module, call.database, call.table), ("lone", "main", "lone"));
+        if let Some(program) = &self.program {
+            let _ = run_nested(host, Arc::clone(program), Vec::new());
+        }
+        Shelf::new(1, Vec::new()).connect(call, host)
+    }
+
+    fn creation(&self) -> Creation<'_> {
+        Creation::Never
+    }
+}
+
+fn check_a_creation_without_a_part_for_it(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let module = Arc::new(Lone { program: None });
+    let lone = Arc::new(VirtualTable::new(Arc::clone(&module) as _, "main", "a", Vec::new()));
+    let message = "no such module: lone".to_string();
+    assert_eq!(bench.failure_of(creating(&lone)), (VmError::Failed, message));
+    let lone = Arc::new(VirtualTable::eponymous(module).unwrap());
+    bench.execute(connecting(&lone));
+    assert_eq!(bench.run(scan_table(&[], &lone, 0, &[])), Ok(vec![]));
+
+    // One that keeps nothing in the database is connected, and one that does has no eponymous table.
+    let shelf = Shelf::new(1, vec![vec![integer(7).into()]]);
+    let shelf = Arc::new(VirtualTable::new(Arc::new(shelf), "main", "b", Vec::new()));
+    bench.execute(creating(&shelf));
+    assert_eq!(bench.run(scan_table(&[], &shelf, 0, &[])), Ok(vec![vec![integer(1), integer(7)]]));
+    let notes = Notes { journal: Journal::default(), has_constraint_support: false };
+    assert!(VirtualTable::eponymous(Arc::new(notes)).is_none());
+}
+
+fn check_a_table_connected_within_a_scan(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    let made = bench.create("b");
+    bench.execute(insert(&table, &[1]));
+    bench.execute(insert(&made, &[5]));
+    let other = bench.handle("b", &[]);
+    let within = Arc::clone(&other);
+    bench.journal.plan("a filter 0", move |host| {
+        run_nested(host, connecting(&within), Vec::new())?;
+        // The program over it can be built only now.
+        assert_eq!(run_nested(host, scanning(&within), Vec::new()), Ok(vec![vec![integer(5), text_of_note(5)]]));
+        Ok(())
+    });
+    bench.calls();
+    bench.execute(scanning(&table));
+    assert_eq!(
+        bench.calls(),
+        ["a open", "a filter 0", "b connect", "b open", "b filter 0", "b close", "a close"]
+    );
+    assert_eq!(bench.notes_in(&other), [5]);
+}
+
+fn check_the_handle_of_another_machine(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    let programs = [scanning(&table), insert(&table, &[1]), connecting(&table), dropping(&table)];
+    let own = std::mem::replace(&mut bench.machine, connect(&bench.vfs));
+    for program in programs {
+        assert_eq!(bench.run(program), Err(VmError::ForeignVirtualTable));
+    }
+    assert_eq!(bench.run(creating(&table)), Err(VmError::SchemaChanged));
+    assert_eq!(bench.calls(), Vec::<String>::new());
+    bench.machine = own;
+    assert_eq!(bench.notes_in(&table), []);
+}
+
+/// A table that was dropped hears nothing any more.
+fn check_a_drop(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.begin();
+    bench.execute(insert(&table, &[1]));
+    let scan = scanning(&table);
+    bench.calls();
+    bench.execute(dropping(&table));
+    assert_eq!(bench.calls(), ["a savepoint 0", "a destroy"]);
+    check_ended(&mut bench, &table, Some(&scan));
+    bench.savepoint("x");
+    bench.commit();
+    assert_eq!(bench.calls(), Vec::<String>::new());
+    assert_eq!(bench.durable_notes("a"), None);
+
+    // Its name is free, also for a table that another transaction makes.
+    bench.create("a");
+    assert_eq!(bench.durable_notes("a"), Some(vec![]));
+}
+
+fn check_a_drop_that_is_undone(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let mut table = bench.create("a");
+    bench.execute(insert(&table, &[1]));
+    for way in ["statement", "savepoint", "transaction"] {
+        bench.begin();
+        bench.execute(insert(&table, &[2]));
+        bench.savepoint("x");
+        let scan = scanning(&table);
+        bench.calls();
+        if way == "statement" {
+            let drop_and_fail = over_table(&table, |routine, table| {
+                routine.push(Instruction::VirtualDestroy { table });
+                push_fail(routine, ConflictClause::Abort, ConstraintKind::Check);
+            });
+            assert_eq!(bench.run(drop_and_fail), Err(BROKEN));
+        } else {
+            bench.execute(dropping(&table));
+        }
+        // The undoing is none of its business any more.
+        assert_eq!(bench.calls(), ["a savepoint 1", "a destroy"]);
+        if way == "transaction" { bench.roll_back() } else { bench.roll_back_to("x") }
+        assert_eq!(bench.calls(), Vec::<String>::new());
+        check_ended(&mut bench, &table, Some(&scan));
+
+        table = bench.connect("a");
+        let is_open = bench.machine.is_in_transaction();
+        assert_eq!(bench.notes_in(&table), if is_open { vec![1, 2] } else { vec![1] });
+        if is_open {
+            bench.roll_back();
+            // With the transaction went the connection made in it.
+            check_ended(&mut bench, &table, None);
+            table = bench.connect("a");
+        }
+    }
+}
+
+/// After a drop that failed the table goes on as it was.
+fn check_a_drop_that_fails(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.begin();
+    bench.execute(insert(&table, &[1]));
+    bench.calls();
+    bench.journal.plan("a destroy", |_| Err(CallError::failed("the notes are precious")));
+    let failure = (VmError::Failed, "the notes are precious".to_string());
+    assert_eq!(bench.failure_of(dropping(&table)), failure);
+    assert_eq!(bench.calls(), ["a savepoint 0", "a destroy", "a roll_back_to 0", "a release 0"]);
+    bench.execute(insert(&table, &[2]));
+    bench.commit();
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 2]));
+}
+
+/// A program that gives out a row before it opens its scan of a table.
+fn emitting_before_scan(table: &Arc<VirtualTable>) -> Arc<Program> {
+    build_program(&[READING], |routine| {
+        let table = routine.virtual_table(Arc::clone(table));
+        push_emit_value(routine, integer(0));
+        push_scan_of_notes(routine, table);
+    })
+}
+
+/// While another statement that names a table runs, the table is not dropped.
+fn check_a_drop_beside_others(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.execute(insert(&table, &[1, 2]));
+    let programs = [scanning(&table), emitting_before_scan(&table), {
+        over_table(&table, |routine, _| push_emit_value(routine, NULL))
+    }];
+    for program in programs {
+        let statement = bench.start(program);
+        bench.calls();
+        assert_eq!(bench.run(dropping(&table)), Err(VmError::Locked));
+        assert_eq!(bench.calls().iter().filter(|call| *call == "a destroy").count(), 0);
+        bench.machine.reset(statement).unwrap();
+        bench.machine.finalize(statement).unwrap();
+    }
+
+    // The statement around counts too, though it is one with the nested one.
+    let itself = dropping(&table);
+    bench.journal.plan("a insert 3", move |host| {
+        assert_eq!(run_nested(host, itself, Vec::new()).unwrap_err().error, VmError::Locked);
+        Ok(())
+    });
+    bench.execute(insert(&table, &[3]));
+    assert_eq!(bench.notes_in(&table), [1, 2, 3]);
+
+    // One that is prepared and does not run is in nobody's way.
+    let idle = bench.machine.prepare(scanning(&table));
+    bench.execute(dropping(&table));
+    assert_eq!(bench.machine.step(idle), Err(VmError::SchemaChanged));
+}
+
+/// The scans that a program has open itself end before its table does, and the program gets none again.
+fn check_a_drop_within_a_scan(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.execute(insert(&table, &[1, 2]));
+    let program = |is_scanning_again| {
+        over_table(&table, |routine, table| {
+            let cursor = routine.virtual_cursor(table);
+            let (none, end) = (routine.label(), routine.label());
+            let arguments = routine.registers(0);
+            let filter = Instruction::VirtualFilter {
+                cursor,
+                number: 0,
+                text: None,
+                arguments,
+                lists: Vec::new(),
+                if_none: none,
+            };
+            routine.push(filter.clone());
+            routine.push(Instruction::VirtualDestroy { table });
+            routine.push(Instruction::VirtualNext { cursor, to: end });
+            if is_scanning_again {
+                routine.push(filter);
+            }
+            push_emit_value(routine, text("no row is left"));
+            routine.place(none);
+            routine.place(end);
+        })
+    };
+    let (again, once) = (program(true), program(false));
+    bench.calls();
+    bench.begin();
+    assert_eq!(bench.run(again), Err(VmError::SchemaChanged));
+    assert_eq!(bench.calls(), ["a open", "a filter 0", "a close", "a destroy"]);
+    bench.roll_back();
+    check_ended(&mut bench, &table, Some(&once));
+    let table = bench.connect("a");
+    assert_eq!(bench.notes_in(&table), [1, 2]);
+}
+
+fn check_a_rename(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.execute(insert(&table, &[1]));
+    let scan = scanning(&table);
+    bench.begin();
+    bench.execute(insert(&table, &[2]));
+    bench.calls();
+    bench.execute(renaming(&table, "b"));
+    // It has its part in the transaction still.
+    assert_eq!(bench.calls(), ["a savepoint 0", "a rename b", "a release 0"]);
+    check_ended(&mut bench, &table, Some(&scan));
+    bench.commit();
+    assert_eq!(bench.calls(), ["a sync", "a commit"]);
+    assert_eq!((bench.durable_notes("a"), bench.durable_notes("b")), (None, Some(vec![1, 2])));
+
+    // The undoing brings the name back, and not the handle.
+    let table = bench.connect("b");
+    let scan = scanning(&table);
+    bench.begin();
+    bench.execute(renaming(&table, "c"));
+    let renamed = bench.connect("c");
+    assert_eq!(bench.notes_in(&renamed), [1, 2]);
+    bench.roll_back();
+    check_ended(&mut bench, &table, Some(&scan));
+    check_ended(&mut bench, &renamed, None);
+    let table = bench.connect("b");
+    assert_eq!(bench.notes_in(&table), [1, 2]);
+
+    // One that failed leaves both.
+    bench.journal.plan("b rename c", |_| Err(CallError::failed("the name is taken")));
+    let failure = (VmError::Failed, "the name is taken".to_string());
+    assert_eq!(bench.failure_of(renaming(&table, "c")), failure);
+    assert_eq!(bench.notes_in(&table), [1, 2]);
+
+    // A table that keeps nothing under its name is not asked, and its handle ends as well.
+    let shelf = Shelf::new(1, Vec::new()).eponymous();
+    bench.execute(connecting(&shelf));
+    bench.execute(renaming(&shelf, "c"));
+    check_ended(&mut bench, &shelf, None);
+}
+
+/// A statement that runs goes on with the table it began with.
+fn check_a_rename_beside_a_reader(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.execute(insert(&table, &[1, 2]));
+    let before_scan = bench.start(emitting_before_scan(&table));
+    let within_scan = bench.start(scanning(&table));
+    bench.execute(renaming(&table, "b"));
+    assert_eq!(remaining_rows(&mut bench.machine, before_scan), Ok(integers([1, 2])));
+    let row = vec![integer(2), text_of_note(2)];
+    assert_eq!(remaining_rows(&mut bench.machine, within_scan), Ok(vec![row]));
+    // Their next runs are new ones.
+    for statement in [before_scan, within_scan] {
+        assert_eq!(bench.machine.step(statement), Err(VmError::SchemaChanged));
+    }
+
+    // Also where the transaction around is undone, but for what it reads then.
+    let table = bench.connect("b");
+    bench.begin();
+    let before_scan = bench.start(emitting_before_scan(&table));
+    bench.execute(renaming(&table, "c"));
+    bench.transact(TransactionAction::Rollback).unwrap();
+    assert_eq!(remaining_rows(&mut bench.machine, before_scan), Err(VmError::AbortedByRollback));
+    assert_eq!(bench.durable_notes("b"), Some(vec![1, 2]));
+}

@@ -1,0 +1,394 @@
+//! The points of a transaction and the calls the tables of notes get at each, in their order: `sqlite3VtabBegin`,
+//! `sqlite3VtabSavepoint`, `sqlite3VtabSync`, and `callFinaliser` in `vtab.c`. A table that is told of a savepoint
+//! writes out what it holds, so the rows show too on which side of the savepoint that lies.
+
+use rattlebell__sqlite_btree::BtreeError;
+use rattlebell__sqlite_pager::PagerError;
+use rattlebell__sqlite_vm::{
+    CallError, ConflictClause, ConflictResolution, ConstraintKind, Step, TransactionAction, VmError,
+};
+
+use super::bench::{
+    creating, dropping, insert, insert_and_fail, insert_plain, inserting, push_insert_note, scanning, Bench, Variants,
+};
+use super::notes::{run_nested, EVERY_NOTE};
+use crate::sqlite_vm::support::{connect, push_emit_value, push_scan, remaining_rows, select_rowids, NULL, READING};
+
+const BUSY: VmError = VmError::Btree(BtreeError::Pager(PagerError::Busy));
+const BROKEN: VmError = VmError::Constraint(ConstraintKind::Check);
+
+pub fn run(variants: &mut Variants) {
+    check_a_statement_alone(variants);
+    check_statements_of_a_transaction(variants);
+    check_a_statement_that_fails(variants);
+    check_a_row(variants);
+    check_savepoints(variants);
+    check_a_savepoint_before_the_first_write(variants);
+    check_a_failed_sync(variants);
+    check_a_busy_commit(variants);
+    check_who_is_kept_out_of_a_sync(variants);
+    check_a_failed_begin(variants);
+    check_a_failed_savepoint(variants);
+    check_a_failed_release(variants);
+    check_a_rollback_beside_a_scan(variants);
+    check_writers_in_turns(variants);
+}
+
+/// A failure that a table answers.
+fn broken() -> CallError {
+    CallError::failed("the notes are full")
+}
+
+fn check_a_statement_alone(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    // It has no savepoint, since a rollback of everything undoes it alone.
+    bench.execute(insert(&table, &[1, 2]));
+    assert_eq!(bench.calls(), ["a begin", "a insert 1", "a insert 2", "a sync", "a commit"]);
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 2]));
+
+    assert_eq!(bench.run(insert_and_fail(&table, &[3], ConflictClause::Abort)), Err(BROKEN));
+    assert_eq!(bench.calls(), ["a begin", "a insert 3", "a rollback"]);
+    assert_eq!(bench.run(insert_and_fail(&table, &[4], ConflictClause::Fail)), Err(BROKEN));
+    assert_eq!(bench.calls(), ["a begin", "a insert 4", "a sync", "a commit"]);
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 2, 4]));
+
+    // One that only reads takes no part.
+    assert_eq!(bench.notes_in(&table), [1, 2, 4]);
+    bench.execute(scanning(&table));
+    assert_eq!(bench.calls(), ["a open", "a filter 0", "a close"]);
+}
+
+fn check_statements_of_a_transaction(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.begin();
+    // It joins once the savepoint of the statement is open, so it hears of that then.
+    bench.execute(insert(&table, &[1]));
+    assert_eq!(bench.calls(), ["a begin", "a savepoint 0", "a insert 1", "a release 0"]);
+    bench.execute(insert(&table, &[2]));
+    assert_eq!(bench.calls(), ["a savepoint 0", "a insert 2", "a release 0"]);
+    assert_eq!(bench.durable_notes("a"), Some(vec![]));
+    bench.commit();
+    assert_eq!(bench.calls(), ["a sync", "a commit"]);
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 2]));
+
+    bench.begin();
+    bench.execute(insert(&table, &[3]));
+    bench.execute(insert(&table, &[4]));
+    bench.calls();
+    bench.roll_back();
+    assert_eq!(bench.calls(), ["a rollback"]);
+    assert_eq!(bench.notes_in(&table), [1, 2]);
+
+    // The next transaction begins with it anew.
+    bench.execute(insert(&table, &[5]));
+    assert_eq!(bench.calls(), ["a begin", "a insert 5", "a sync", "a commit"]);
+}
+
+fn check_a_statement_that_fails(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.begin();
+    bench.execute(insert(&table, &[1]));
+    bench.calls();
+    // What waited before it lies below its savepoint, and stays.
+    assert_eq!(bench.run(insert_and_fail(&table, &[2, 3], ConflictClause::Abort)), Err(BROKEN));
+    assert_eq!(
+        bench.calls(),
+        ["a savepoint 0", "a insert 2", "a insert 3", "a roll_back_to 0", "a release 0"]
+    );
+    assert_eq!(bench.run(insert_and_fail(&table, &[4], ConflictClause::Fail)), Err(BROKEN));
+    assert_eq!(bench.calls(), ["a savepoint 0", "a insert 4", "a release 0"]);
+    bench.commit();
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 4]));
+
+    bench.begin();
+    bench.execute(insert(&table, &[5]));
+    bench.calls();
+    assert_eq!(bench.run(insert_and_fail(&table, &[6], ConflictClause::Rollback)), Err(BROKEN));
+    assert_eq!(bench.calls(), ["a savepoint 0", "a insert 6", "a rollback"]);
+    assert!(!bench.machine.is_in_transaction());
+    assert_eq!(bench.notes_in(&table), [1, 4]);
+}
+
+fn check_a_row(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.begin();
+    let program = inserting(&table, &[1], |routine, table| {
+        push_emit_value(routine, NULL);
+        push_insert_note(routine, table, 2, ConflictResolution::Ignore);
+    });
+    let statement = bench.start(program);
+    // The savepoint goes with the first row.
+    assert_eq!(bench.calls(), ["a begin", "a savepoint 0", "a insert 1", "a release 0"]);
+    assert_eq!(bench.machine.step(statement), Ok(Step::Done));
+    assert_eq!(bench.calls(), ["a insert 2"]);
+    bench.commit();
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 2]));
+}
+
+fn check_savepoints(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.savepoint("x");
+    bench.execute(insert(&table, &[1]));
+    assert_eq!(bench.calls(), ["a begin", "a savepoint 1", "a insert 1", "a release 1"]);
+    bench.savepoint("y");
+    assert_eq!(bench.calls(), ["a savepoint 1"]);
+    bench.execute(insert(&table, &[2]));
+    assert_eq!(bench.calls(), ["a savepoint 2", "a insert 2", "a release 2"]);
+    bench.savepoint("z");
+    bench.execute(insert(&table, &[3]));
+    bench.calls();
+
+    // A return takes every savepoint above with it, and stays one itself.
+    bench.roll_back_to("y");
+    assert_eq!(bench.calls(), ["a roll_back_to 1"]);
+    assert_eq!(bench.notes_in(&table), [1]);
+    bench.execute(insert(&table, &[4]));
+    bench.calls();
+    bench.roll_back_to("y");
+    assert_eq!(bench.calls(), ["a roll_back_to 1"]);
+    bench.execute(insert(&table, &[5]));
+    bench.calls();
+    bench.release("y");
+    assert_eq!(bench.calls(), ["a release 1"]);
+    assert_eq!(bench.notes_in(&table), [1, 5]);
+
+    // One released with those above it is one release, by the lowest.
+    bench.savepoint("v");
+    bench.savepoint("w");
+    assert_eq!(bench.calls(), ["a savepoint 1", "a savepoint 2"]);
+    bench.release("v");
+    assert_eq!(bench.calls(), ["a release 1"]);
+
+    // The release of the one that began the transaction is its commit.
+    bench.release("x");
+    assert_eq!(bench.calls(), ["a sync", "a commit"]);
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 5]));
+}
+
+/// A table hears of the youngest savepoint as it joins, and of a return to one that is older than its part.
+fn check_a_savepoint_before_the_first_write(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.begin();
+    bench.savepoint("x");
+    bench.savepoint("y");
+    bench.execute(insert(&table, &[1]));
+    assert_eq!(bench.calls(), ["a begin", "a savepoint 2", "a insert 1", "a release 2"]);
+    bench.roll_back_to("x");
+    assert_eq!(bench.calls(), ["a roll_back_to 0"]);
+    bench.commit();
+    assert_eq!(bench.calls(), ["a sync", "a commit"]);
+    assert_eq!(bench.durable_notes("a"), Some(vec![]));
+}
+
+fn check_a_failed_sync(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let (first, second) = (bench.create("a"), bench.create("b"));
+    // Of one statement.
+    bench.journal.plan("a sync", |_| Err(broken()));
+    let failure = (VmError::Failed, "the notes are full".to_string());
+    assert_eq!(bench.failure_of(insert(&first, &[1])), failure);
+    assert_eq!(bench.calls(), ["a begin", "a insert 1", "a sync", "a rollback"]);
+    assert_eq!(bench.machine.counters().changes, 0);
+
+    // Of a transaction, where what another table wrote out already is undone too.
+    bench.begin();
+    bench.execute(insert(&first, &[1]));
+    bench.execute(insert(&second, &[1]));
+    bench.calls();
+    bench.journal.plan("b sync", |_| Err(broken()));
+    assert_eq!(bench.transact(TransactionAction::Commit), Err(VmError::Failed));
+    assert_eq!(bench.calls(), ["a sync", "b sync", "a rollback", "b rollback"]);
+    assert!(!bench.machine.is_in_transaction());
+    assert_eq!((bench.durable_notes("a"), bench.durable_notes("b")), (Some(vec![]), Some(vec![])));
+    assert_eq!((bench.notes_in(&first), bench.notes_in(&second)), (vec![], vec![]));
+}
+
+/// A transaction that cannot be committed for now goes on, and the tables sync again for the next try.
+fn check_a_busy_commit(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    let plain = bench.create_plain();
+    bench.execute(insert_plain(plain, &[1, 2]));
+    let mut other = connect(&bench.vfs);
+    let reader = other.prepare(select_rowids(READING, plain));
+    assert_eq!(other.step(reader), Ok(Step::Row));
+
+    bench.begin();
+    bench.execute(insert(&table, &[1]));
+    bench.calls();
+    assert_eq!(bench.transact(TransactionAction::Commit), Err(BUSY));
+    assert_eq!(bench.calls(), ["a sync"]);
+    assert!(bench.machine.is_in_transaction());
+    bench.execute(insert(&table, &[2]));
+    assert_eq!(bench.calls(), ["a savepoint 0", "a insert 2", "a release 0"]);
+
+    remaining_rows(&mut other, reader).unwrap();
+    bench.commit();
+    assert_eq!(bench.calls(), ["a sync", "a commit"]);
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 2]));
+}
+
+/// While tables write out what they hold for a commit, none can join, be created, or be dropped.
+fn check_who_is_kept_out_of_a_sync(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let (first, second) = (bench.create("a"), bench.create("b"));
+    let third = bench.handle("c", &[]);
+    let programs = [insert(&second, &[1]), dropping(&second), creating(&third)];
+    bench.journal.plan("a sync", move |host| {
+        for program in programs {
+            assert_eq!(run_nested(host, program, Vec::new()).unwrap_err().error, VmError::Locked);
+        }
+        Ok(())
+    });
+    bench.execute(insert(&first, &[1]));
+    assert_eq!(bench.calls(), ["a begin", "a insert 1", "a sync", "a commit"]);
+    assert_eq!(bench.durable_notes("a"), Some(vec![1]));
+
+    // Nothing is left of it.
+    bench.execute(insert(&second, &[1]));
+    bench.execute(creating(&third));
+    assert_eq!(bench.durable_notes("c"), Some(vec![]));
+}
+
+fn check_a_failed_begin(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    for is_by_hand in [false, true] {
+        if is_by_hand {
+            bench.begin();
+        }
+        bench.journal.plan("a begin", |_| Err(broken()));
+        assert_eq!(bench.run(insert(&table, &[1])), Err(VmError::Failed));
+        assert_eq!(bench.calls(), ["a begin"]);
+        assert_eq!(bench.machine.is_in_transaction(), is_by_hand);
+        bench.execute(insert(&table, &[2 + i64::from(is_by_hand)]));
+        bench.calls();
+    }
+    bench.commit();
+    assert_eq!(bench.durable_notes("a"), Some(vec![2, 3]));
+}
+
+fn check_a_failed_savepoint(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let (first, second) = (bench.create("a"), bench.create("b"));
+    bench.begin();
+    bench.execute(insert(&first, &[1]));
+    bench.execute(insert(&second, &[1]));
+    bench.calls();
+    // The one that heard of it hears that it is over, and the statement never began.
+    bench.journal.plan("b savepoint 0", |_| Err(broken()));
+    assert_eq!(bench.run(insert(&first, &[2])), Err(VmError::Failed));
+    assert_eq!(bench.calls(), ["a savepoint 0", "b savepoint 0", "a release 0"]);
+
+    bench.journal.plan("b savepoint 0", |_| Err(broken()));
+    assert_eq!(bench.transact(TransactionAction::Savepoint("x".to_string())), Err(VmError::Failed));
+    assert_eq!(bench.calls(), ["a savepoint 0", "b savepoint 0", "a release 0"]);
+    let no_savepoint = bench.transact(TransactionAction::Release("x".to_string()));
+    assert_eq!(no_savepoint, Err(VmError::NoSavepoint));
+
+    bench.execute(insert(&first, &[3]));
+    bench.commit();
+    assert_eq!((bench.durable_notes("a"), bench.durable_notes("b")), (Some(vec![1, 3]), Some(vec![1])));
+}
+
+/// A statement whose savepoint is gone cannot be undone alone, so a table that fails then costs the transaction.
+fn check_a_failed_release(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let (first, second) = (bench.create("a"), bench.create("b"));
+    bench.begin();
+    bench.execute(insert(&first, &[1]));
+    bench.execute(insert(&second, &[1]));
+    bench.calls();
+    bench.journal.plan("a release 0", |_| Err(broken()));
+    assert_eq!(bench.run(insert(&first, &[2])), Err(VmError::Failed));
+    // The other table writes out its note as it hears of the savepoint, by a statement that has one of its own.
+    let began = ["a savepoint 0", "b savepoint 0", "a savepoint 1", "a release 1", "a insert 2"];
+    let ended = ["a release 0", "b release 0", "a rollback", "b rollback"];
+    assert_eq!(bench.calls(), [&began[..], &ended[..]].concat());
+    assert!(!bench.machine.is_in_transaction());
+    assert_eq!(bench.notes_in(&first), []);
+
+    // The same at a row.
+    bench.begin();
+    bench.execute(insert(&first, &[1]));
+    bench.journal.plan("a release 0", |_| Err(broken()));
+    let program = inserting(&first, &[2], |routine, _| push_emit_value(routine, NULL));
+    assert_eq!(bench.run(program), Err(VmError::Failed));
+    assert!(!bench.machine.is_in_transaction());
+    assert_eq!(bench.notes_in(&first), []);
+
+    // The release of a savepoint of SQL fails as a statement does, and the transaction goes on.
+    bench.begin();
+    bench.execute(insert(&first, &[1]));
+    bench.savepoint("x");
+    bench.execute(insert(&first, &[2]));
+    bench.journal.plan("a release 0", |_| Err(broken()));
+    assert_eq!(bench.transact(TransactionAction::Release("x".to_string())), Err(VmError::Failed));
+    bench.commit();
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 2]));
+}
+
+/// A scan that stays open between two rows has a statement open that reads what another one undoes.
+fn check_a_rollback_beside_a_scan(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.execute(insert(&table, &[1, 2, 3]));
+
+    bench.begin();
+    bench.execute(insert(&table, &[4]));
+    let reader = bench.start(scanning(&table));
+    bench.calls();
+    bench.roll_back();
+    assert_eq!(bench.calls(), ["a rollback", "a close"]);
+    assert_eq!(bench.machine.step(reader), Err(VmError::AbortedByRollback));
+    assert_eq!(remaining_rows(&mut bench.machine, reader).unwrap().len(), 3);
+
+    // A return to a savepoint ends a statement that writes, and leaves one that only reads where it is. The note that
+    // waited as the scan began belongs to the statement before, so it makes no writer of the reader.
+    bench.savepoint("x");
+    bench.execute(insert(&table, &[5]));
+    let reader = bench.start(scanning(&table));
+    let writer = bench.start(inserting(&table, &[6], |routine, table| {
+        let (cursor, nothing) = (routine.virtual_cursor(table), routine.registers(0));
+        push_scan(routine, cursor, EVERY_NOTE, nothing, |routine| push_emit_value(routine, NULL));
+    }));
+    bench.calls();
+    bench.roll_back_to("x");
+    assert_eq!(bench.calls(), ["a roll_back_to 0", "a close"]);
+    assert_eq!(bench.machine.step(writer), Err(VmError::AbortedByRollback));
+    assert_eq!(remaining_rows(&mut bench.machine, reader).unwrap().len(), 2);
+    bench.release("x");
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 2, 3]));
+
+    // A commit leaves it where it is, if it had nothing to write out.
+    bench.begin();
+    bench.execute(insert(&table, &[6]));
+    bench.savepoint("x");
+    let reader = bench.start(scanning(&table));
+    bench.commit();
+    assert_eq!(remaining_rows(&mut bench.machine, reader).unwrap().len(), 3);
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 2, 3, 6]));
+}
+
+/// The last of several writers under autocommit commits for all.
+fn check_writers_in_turns(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    let stepping = |rowid| inserting(&table, &[rowid], |routine, _| push_emit_value(routine, NULL));
+    let first = bench.start(stepping(1));
+    assert_eq!(bench.calls(), ["a begin", "a insert 1"]);
+    let second = bench.start(stepping(2));
+    assert_eq!(bench.calls(), ["a savepoint 0", "a insert 2", "a release 0"]);
+    assert_eq!(bench.machine.step(first), Ok(Step::Done));
+    assert_eq!(bench.calls(), Vec::<String>::new());
+    assert_eq!(bench.durable_notes("a"), Some(vec![]));
+    assert_eq!(bench.machine.step(second), Ok(Step::Done));
+    assert_eq!(bench.calls(), ["a sync", "a commit"]);
+    assert_eq!(bench.durable_notes("a"), Some(vec![1, 2]));
+}

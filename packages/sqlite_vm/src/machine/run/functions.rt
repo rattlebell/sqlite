@@ -2,14 +2,18 @@
 
 //! Calls of scalar functions, and accumulators.
 
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Collation;
+
 use crate::error::StatementFailure;
 use crate::function::{FunctionCall, FunctionContext, RowUse, StatementMemory, SubtypedValue, WindowAccumulator};
 use crate::machine::frame::AccumulatorState;
-use crate::machine::nested::NestedStatements;
 use crate::machine::run::{Run, RunContext};
-use crate::machine::session::Session;
-use crate::program::declaration::{AccumulatorFunction, CalledFunction};
+use crate::machine::Machine;
+use crate::program::declaration::{AccumulatorFunction, CalledFunction, ScalarDeclaration};
 use crate::program::handle::{AccumulatorId, Register, RegisterRange, ScalarCall};
+use crate::virtual_table::TableFunction;
 
 impl Run<'_> {
     /// `OP_Function`.
@@ -19,18 +23,38 @@ impl Run<'_> {
         arguments: RegisterRange,
         into: Register,
     ) -> Result<(), StatementFailure> {
-        let declaration = &self.routine().scalar_calls[call.0.index];
-        let context = function_context(self.context, self.session, &self.execution.memory);
-        let call = FunctionCall {
-            arguments: self.execution.frame.registers.range(arguments),
-            collation: &declaration.collation,
-            context,
-        };
-        let value = match &declaration.function {
-            CalledFunction::Scalar(function) => function.call(&call)?,
-            CalledFunction::OfTable(function) => function.call(&call, &mut NestedStatements { context })?,
+        let ScalarDeclaration { function, collation } = &self.routine().scalar_calls[call.0.index];
+        let value = match function {
+            CalledFunction::Scalar(function) => {
+                let arguments = self.execution.frame.registers.range(arguments);
+                let context = function_context(self.context, self.machine, &self.execution.memory);
+                function.call(&FunctionCall { arguments, collation, context })?
+            }
+            CalledFunction::OfTable(function) => self.call_table_function(function, collation, arguments)?,
         };
         self.take_answer(value, into)
+    }
+
+    /// Calls a function of a virtual table, which can run programs. What it is of has no part in the call, so the table
+    /// goes on hearing of the savepoints of these.
+    fn call_table_function(
+        &mut self,
+        function: &Arc<dyn TableFunction + Send + Sync>,
+        collation: &Collation,
+        arguments: RegisterRange,
+    ) -> Result<SubtypedValue, StatementFailure> {
+        // The machine is lent to the programs, so the call has the file system for itself.
+        let vfs = self.machine.vfs.clone();
+        let memory = &self.execution.memory;
+        let (counters, length_limit) = (self.machine.session.counters, self.machine.settings.length_limit);
+        let encoding = self.context.program.encoding;
+        let call = FunctionCall {
+            arguments: self.execution.frame.registers.range(arguments),
+            collation,
+            context: FunctionContext::new(&vfs, memory, counters, encoding, length_limit),
+        };
+        self.record_format = None;
+        Ok(self.machine.call_table(self.context.caller(memory), None, |host| function.call(&call, host))??)
     }
 
     /// `OP_AggStep`.
@@ -68,7 +92,7 @@ impl Run<'_> {
     ) -> Result<(), StatementFailure> {
         let index = accumulator.0.index;
         let function = &self.routine().accumulators[index].function;
-        let context = function_context(self.context, self.session, &self.execution.memory);
+        let context = function_context(self.context, self.machine, &self.execution.memory);
         let state = begun(&mut self.execution.frame.accumulators[index], function);
         let value = window_of(state).value(&context)?;
         self.take_answer(value, into)
@@ -83,7 +107,7 @@ impl Run<'_> {
         let index = accumulator.0.index;
         let function = &self.routine().accumulators[index].function;
         let state = self.execution.frame.accumulators[index].take();
-        let context = function_context(self.context, self.session, &self.execution.memory);
+        let context = function_context(self.context, self.machine, &self.execution.memory);
         let value = match state.unwrap_or_else(|| begin(function)) {
             AccumulatorState::Aggregate(aggregate) => aggregate.finish(&context)?,
             AccumulatorState::Window(window) => window.finish(&context)?,
@@ -103,7 +127,7 @@ impl Run<'_> {
         let call = FunctionCall {
             arguments: frame.registers.range(arguments),
             collation: &declaration.collation,
-            context: function_context(self.context, self.session, &self.execution.memory),
+            context: function_context(self.context, self.machine, &self.execution.memory),
         };
         (begun(&mut frame.accumulators[index], &declaration.function), call)
     }
@@ -117,13 +141,13 @@ impl Run<'_> {
 }
 
 /// What a function can ask for beside its arguments.
-pub(super) fn function_context<'r>(
-    context: &RunContext<'r>,
-    session: &Session,
+fn function_context<'r>(
+    context: &RunContext<'_>,
+    machine: &'r Machine,
     memory: &'r StatementMemory,
 ) -> FunctionContext<'r> {
-    let (encoding, length_limit) = (context.program.encoding, context.settings.length_limit);
-    FunctionContext::new(context.vfs, memory, session.counters, encoding, length_limit)
+    let (encoding, length_limit) = (context.program.encoding, machine.settings.length_limit);
+    FunctionContext::new(&machine.vfs, memory, machine.session.counters, encoding, length_limit)
 }
 
 fn begin(function: &AccumulatorFunction) -> AccumulatorState {
