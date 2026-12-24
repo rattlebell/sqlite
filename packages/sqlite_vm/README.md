@@ -166,8 +166,10 @@ module or what the machine lends to one.
 - The machine picks the record format: `MakeRecord` names none.
 - Conflict clauses: `Abort`, `Fail`, and `Rollback` belong to a `Fail`. `IGNORE` and `REPLACE` are jumps and deletes the
   program writes out itself, as in SQLite.
-- A subroutine, a coroutine, a row set, an accumulator, and an ephemeral tree are declarations of a routine, not values
-  in a register. Each call of the routine has its own.
+- A subroutine, a coroutine, a row set, a Bloom filter, an accumulator, and an ephemeral tree are declarations of a
+  routine, not values in a register. Each call of the routine has its own.
+- A Bloom filter knows a text by its bytes. So a program puts one only before a search whose texts compare by the
+  collation `BINARY`: under another one, `JumpIfNotInFilter` would lose rows. `build` does not see this.
 
 ## What a caller of the machine can rest on
 
@@ -270,15 +272,16 @@ argument itself.
 - A NaN is NULL everywhere, as SQLite stores none.
 - `parse_real` takes about the first 19 digits into account, as `sqlite3AtoF`, so the last bit can differ from the
   nearest real, exactly where that of SQLite does.
-- The builder refuses a routine with more than 16777216 registers, a cursor over more than 65535 columns, and a
-  statement with more than 32766 parameters. The last is the limit of SQLite.
+- The builder refuses a routine with more than 16777216 registers, a cursor over more than 65535 columns, a statement
+  with more than 32766 parameters, and a Bloom filter with no byte or more than 10000000. The last two are the limits of
+  SQLite.
 - A text, a blob, and a record have at most `MachineSettings::length_limit` bytes, and calls of routines nest at most
   `MachineSettings::depth_limit` deep. The defaults are those of SQLite.
 - A sorter that failed on its temporary file has given up its records: each call answers the same error until `clear`.
 - Of the opcodes of SQLite these have no instruction, since the program can do without: `OP_OpenPseudo` (the columns of
   a sorter are read directly), the subtype `MEM_Cleared`, `OP_Expire`, `OP_MaxPgcnt`, the notes of EXPLAIN QUERY PLAN,
-  and what only makes a plan faster: `OP_DeferredSeek`, `OP_SeekScan`, `OP_SeekHit`, `OP_IfNoHope`, the Bloom filters,
-  `OP_RowCell`, and the hints of `P5`.
+  and what only makes a plan faster: `OP_DeferredSeek`, `OP_SeekScan`, `OP_SeekHit`, `OP_IfNoHope`, `OP_RowCell`,
+  and the hints of `P5`.
 - `LIKE` and `GLOB` are functions and stand with them, in
   [`rattlebell__sqlite_functions`](../sqlite_functions/README.md).
 - Not there either: the hooks and the shared cache of a connection, sorter threads, `NULLS LAST` as a flag of a key, a

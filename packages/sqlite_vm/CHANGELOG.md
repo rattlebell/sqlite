@@ -2,6 +2,12 @@
 
 What changed for a user of `rattlebell__sqlite_vm` in each release, the newest first.
 
+## 0.2.1
+
+### Features
+
+- add Bloom filters (#20)
+
 ## 0.2.0
 
 ### Breaking changes
