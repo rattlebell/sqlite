@@ -7,18 +7,22 @@ import { encodeBlob, encodeText, pickOperand, toHex, toSqlLiteral, toWordsSql } 
 import { pickDamagedWord } from './damage.mjs';
 import { pickDamagedText, pickJsonWord, pickPathWord } from './reading.mjs';
 
-// Each row of a table-valued function in its order, as the words of its columns, with the subtype of value.
+// Each row of a table-valued function in its order, as the words of its columns, with the subtypes of those that an array
+// or an object can be in.
 
 const tableNames = ['json_each', 'json_tree', 'jsonb_each', 'jsonb_tree'];
 
+const subtypeColumns = ['subtype(key)', 'subtype(value)'];
+
 const everyColumn = [
-  ...['rowid', 'key', 'value', 'type', 'atom', 'id', 'parent', 'fullkey', 'path', 'json', 'root', 'subtype'],
+  ...['rowid', 'key', 'value', 'type', 'atom', 'id', 'parent', 'fullkey', 'path', 'json', 'root'],
+  ...subtypeColumns,
 ];
 
-// The column subtype is that of value. The machine has NULL where there is none, and the function gives 0.
+// The machine has NULL where there is no subtype, and the function gives 0.
 const toColumnSql = (name) =>
 {
-  return name === 'subtype' ? 'nullif(subtype(value), 0)' : name;
+  return subtypeColumns.includes(name) ? `nullif(${name}, 0)` : name;
 };
 
 // Those that a damaged element has too, so that the walk goes on behind it.
