@@ -45,8 +45,9 @@ assert!(registry.find("upper", 1).is_ok());
 - `FunctionSettings`: the `TimeZone` for `localtime` and `utc`, the `LikeSettings`, the most memory an accumulator may
   hold, and the options `sqlite_compileoption_get` lists.
 - `FunctionDefinition`: a name, an `ArgumentCount`, an `Implementation`, and `FunctionProperties`. `scalar` makes one
-  from a closure, `new` one from any `Implementation`, whose functions are closures of the types of `sqlite_vm`. None of
-  them knows its name: the planner gives that of the definition to the builder of a program.
+  from a closure, `aggregate` one from a closure that begins a `WindowAccumulator`, which serves a group and the frame
+  of a window alike, and `new` one from any `Implementation`, whose functions are closures of the types of `sqlite_vm`.
+  None of them knows its name: the planner gives that of the definition to the builder of a program.
 - `FunctionProperties`: the `Stability` (whether it is deterministic), the `Trust` (innocuous, or for direct use only),
   which is that of `sqlite_vm`, and whether it uses a collation and reads or gives a subtype. The default is what
   `sqlite3_create_function` gives a function without a flag.
@@ -59,6 +60,12 @@ assert!(registry.find("upper", 1).is_ok());
     and `lag`.
 - `like_functions` and `glob_function` make these functions again for other `LikeSettings`.
 - `TimeZone` is the trait of the local time, and `Utc` the zone without an offset.
+- For a package that adds functions SQLite has built in, such as those of JSON: `FunctionProperties::BUILT_IN` are the
+  properties of most of them. `argument` gives an argument of a call, `utf8_text_of` reads a value as a text in UTF-8,
+  and `c_text_argument` an argument so up to its first NUL, as `until_nul` cuts any text. `text_value` and `blob_value`
+  make the value of a function under the limit, and `out_of_memory` is the failure of one that would keep more than
+  `LARGEST_ALLOCATION`. `append_character` writes a character in UTF-8 and `decode_character` reads one of at most 4
+  bytes, a surrogate too, and `count_tail_bytes` tells how many more bytes than characters a text has.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `FunctionDefinition`, `Implementation`,
 `ScalarForms`, `FunctionSettings`, and `FunctionRegistry` hold functions or a time zone, so they have no comparison.
@@ -91,9 +98,11 @@ Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `Functi
   `function` that is an `AccumulatorFunction::Window`; `FunctionDefinition::new` refuses any other.
 - **A sum over a frame** has the last bits of SQLite only if the rows leave and enter in its order: with a frame of
   ROWS each row leaves right after the last value that counts it, before the next one enters.
-- **Subtypes.** `subtype` alone reads one. `min` and `max` of a group keep that of the value they give, and every other
-  aggregate and window function drops it, as in SQLite. In a window no argument has one: SQLite keeps the rows of a
-  partition in a table, which holds none.
+- **Subtypes.** Of the functions here `subtype` alone reads one. `min` and `max` of a group keep that of the value they
+  give, and every other aggregate and window function drops it, as in SQLite.
+- **Subtypes in a window.** The rows of a partition wait in a table, which holds no subtype. So for a function with
+  `reads_subtype`, such as `json_group_array`, the program computes the arguments anew where a row enters the frame and
+  where it leaves, as SQLite does. Every other function takes them from the table.
 
 ## The values
 
