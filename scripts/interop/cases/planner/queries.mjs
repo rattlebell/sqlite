@@ -1,7 +1,7 @@
-import { createPlannerCases, withoutPlans } from '../../planner/sessions.mjs';
+import { createPlannerCases } from '../../planner/sessions.mjs';
 
-// The rows and the plans of queries over one table, on both sides. No table has a further index, since the choice of an
-// index is not planned yet.
+// The rows and the plans of queries over one table, on both sides. No table has a further index; one-table.mjs holds
+// the choice of one.
 
 const setup = [
   'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c TEXT COLLATE NOCASE, d REAL)',
@@ -72,10 +72,9 @@ const lookups = [
   'SELECT b FROM t WHERE a = abs(-9223372036854775808)',
   `SELECT b FROM t WHERE a = 5 ORDER BY ${Array(63).fill('c').join(', ')}`,
   `SELECT b FROM t WHERE a = 5 ORDER BY ${Array(64).fill('c').join(', ')}`,
-  // The package lacks the search of a range of rowids.
-  ...withoutPlans(['SELECT a FROM t WHERE a > 5', 'SELECT a FROM t WHERE a < 2.5']),
-  // The package lacks the search by the terms of a row value.
-  ...withoutPlans(["SELECT a FROM t WHERE (a, b) = (2, 'x')"]),
+  'SELECT a FROM t WHERE a > 5',
+  'SELECT a FROM t WHERE a < 2.5',
+  "SELECT a FROM t WHERE (a, b) = (2, 'x')",
 ];
 
 const orders = [
@@ -102,12 +101,9 @@ const orders = [
   'SELECT abs(-9223372036854775807 - (a = 7)) FROM t ORDER BY b IS NULL',
   // A sorter keeps no subtype.
   "SELECT json_array(json('[1]')), json('[1]') FROM t ORDER BY b, 2 LIMIT 1",
-  // The package takes a sorter also where the rows come in the order.
-  ...withoutPlans([
-    'SELECT a, b FROM t ORDER BY a',
-    'SELECT a, b FROM t ORDER BY a DESC LIMIT 2',
-    'SELECT b FROM t WHERE b = 2 ORDER BY b, c',
-  ]),
+  'SELECT a, b FROM t ORDER BY a',
+  'SELECT a, b FROM t ORDER BY a DESC LIMIT 2',
+  'SELECT b FROM t WHERE b = 2 ORDER BY b, c',
 ];
 
 const limits = [

@@ -1,0 +1,249 @@
+#![dialect(Rust)]
+
+//! The choice among the ways to the rows. `whereShortCut` and `wherePathSolver` in `where.c`, for one source.
+
+mod order;
+
+use rattlebell__sqlite_schema::IndexChoice;
+
+use crate::access::candidates::coverage::{covers_named_columns, Coverage};
+use crate::access::candidates::tree::{SearchedTree, TreeChoice};
+use crate::access::candidates::{Candidate, Candidates};
+use crate::access::solver::order::{OrderQuestion, Ordering};
+use crate::access::terms::{Operator, Terms};
+use crate::access::{LoopPurpose, LoopQuestion, StoredSource};
+use crate::cost::estimate::LogEstimate;
+use crate::cost::table::TableEstimate;
+use crate::expression::constant::literal_integer;
+use crate::expression::sources::SourceSet;
+
+/// The most columns that the key of an index has for the shortcut. `aLTermSpace` in `whereInt.h`.
+const MOST_SHORTCUT_COLUMNS: usize = 3;
+
+/// How many rows SQLite takes a query to give where it knows nothing. A LIMIT of more counts for none.
+const ASSUMED_RESULT_LOG: i16 = 320;
+
+/// The way that is taken.
+pub(crate) struct Solution {
+    pub(crate) way: Candidate,
+    /// How many terms of the wanted order it sees to.
+    pub(crate) ordered_terms: usize,
+    pub(crate) is_backward: bool,
+    pub(crate) has_nulls_apart: bool,
+    /// `bOrderedInnerLoop` in `whereInt.h`.
+    pub(crate) begins_anew: bool,
+}
+
+/// What a way costs together with the sort behind it. `WherePath` in `whereInt.h`.
+struct Path {
+    way: Candidate,
+    cost: LogEstimate,
+    unsorted_cost: LogEstimate,
+    ordering: Ordering,
+}
+
+/// A source with its trees.
+type SearchedSource<'q> = (&'q StoredSource<'q>, &'q [SearchedTree<'q>], &'q TableEstimate);
+
+/// The way that costs least, or `None` where the index that the statement asks for does not serve it.
+pub(crate) fn solve(
+    question: &LoopQuestion<'_>,
+    (source, trees, estimate): SearchedSource<'_>,
+    terms: &Terms<'_>,
+) -> Option<Solution> {
+    let purpose = &question.purpose;
+    let term_count = purpose.order_by().len();
+    let reverses_rows = question.reverses_unordered_rows && term_count == 0;
+    if let Some(way) = shortcut(source, trees, terms) {
+        return Some(Solution {
+            way,
+            ordered_terms: term_count,
+            is_backward: reverses_rows,
+            has_nulls_apart: false,
+            begins_anew: false,
+        });
+    }
+    let mut candidates = Candidates::new();
+    candidates.add_source((0, source), (trees, estimate), terms, purpose);
+    let mut solver =
+        Solver { source, trees, terms, purpose, limit: known_limit(purpose), candidates: candidates.all };
+    let cheapest = solver.cheapest(None)?;
+    if term_count == 0 {
+        return Some(Solution {
+            way: cheapest.way,
+            ordered_terms: 0,
+            is_backward: reverses_rows,
+            has_nulls_apart: false,
+            begins_anew: false,
+        });
+    }
+    // A way to equal values is taken for better than the whole table, whatever the sort costs.
+    // `whereInterstageHeuristic`.
+    if cheapest.way.equality_count > 0 {
+        solver.candidates.retain(Candidate::is_constrained);
+    }
+    let row_count = cheapest.way.row_count;
+    let sorted_rows = if row_count.log() < 0 { LogEstimate::from_log(1) } else { row_count.scaled(1) };
+    let chosen = solver.cheapest(Some(sorted_rows))?;
+    Some(solver.ordered(chosen))
+}
+
+/// The way to a single row by a rowid or by a whole key, which needs no comparison with any other. `whereShortCut`.
+fn shortcut(source: &StoredSource<'_>, trees: &[SearchedTree<'_>], terms: &Terms<'_>) -> Option<Candidate> {
+    if !matches!(source.index, IndexChoice::Any) {
+        return None;
+    }
+    trees.iter().find_map(|tree| {
+        let is_over_rowids = tree.choice == TreeChoice::Rowids;
+        if !tree.is_unique || tree.filter.is_some() || tree.key_count > MOST_SHORTCUT_COLUMNS {
+            return None;
+        }
+        let operators: &[Operator] = if is_over_rowids || tree.is_unique_without_nulls {
+            &[Operator::Equal, Operator::Is]
+        } else {
+            &[Operator::Equal]
+        };
+        let mut is_transitive = false;
+        let mut found = Vec::with_capacity(tree.key_count);
+        for column in 0..tree.key_count {
+            let scanned = terms.scan(&tree.scanned(column, 0)?, operators);
+            let is_ready = |term: usize| terms.all.get(term).is_some_and(|term| term.needs().is_empty());
+            let first = scanned.into_iter().find(|found| is_ready(found.term))?;
+            is_transitive = first.is_transitive;
+            found.push(first.term);
+        }
+        let covers = !is_over_rowids && covers_named_columns(tree, source);
+        Some(Candidate {
+            place: 0,
+            tree: tree.choice,
+            sort_index: 0,
+            needs: SourceSet::default(),
+            run_cost: LogEstimate::from_log(if is_over_rowids { 33 } else { 39 }),
+            row_count: LogEstimate::from_log(1),
+            equality_count: found.len(),
+            terms: found,
+            lower_columns: None,
+            upper_columns: None,
+            is_one_row: true,
+            is_transitive,
+            coverage: if covers { Coverage::Entries } else { Coverage::Rows },
+        })
+    })
+}
+
+/// The LIMIT where it is a number that SQLite reckons with. `computeLimitRegisters` in `select.c`.
+fn known_limit(purpose: &LoopPurpose<'_>) -> Option<LogEstimate> {
+    let LoopPurpose::Query { limit: Some(limit), .. } = purpose else { return None };
+    let count = u64::try_from(literal_integer(&limit.count)?).ok().filter(|count| *count > 0)?;
+    Some(LogEstimate::of(count)).filter(|limit| limit.log() < ASSUMED_RESULT_LOG)
+}
+
+struct Solver<'q> {
+    source: &'q StoredSource<'q>,
+    trees: &'q [SearchedTree<'q>],
+    terms: &'q Terms<'q>,
+    purpose: &'q LoopPurpose<'q>,
+    limit: Option<LogEstimate>,
+    candidates: Vec<Candidate>,
+}
+
+impl Solver<'_> {
+    /// The first of the ways that cost least. `sorted_rows` says about how many rows a sorter would get, or is `None`
+    /// where the order does not count yet.
+    fn cheapest(&self, sorted_rows: Option<LogEstimate>) -> Option<Path> {
+        let term_count = self.purpose.order_by().len();
+        let mut best: Option<Path> = None;
+        for way in self.candidates.iter().filter(|way| way.needs.is_empty()) {
+            let unsorted_cost = way.run_cost.plus(LogEstimate::ONE);
+            let ordering = match sorted_rows {
+                Some(_) => self.order_question(false).answer(way, self.tree_of(way)?),
+                None => Ordering::NONE,
+            };
+            let sorted_terms = ordering.term_count.filter(|sorted| *sorted < term_count);
+            let (cost, unsorted_cost) = match sorted_rows.zip(sorted_terms) {
+                Some((rows, sorted_terms)) => {
+                    let sorting = self.cost_of_sort(rows, term_count, sorted_terms);
+                    (unsorted_cost.plus(sorting).scaled(3), unsorted_cost)
+                }
+                None => (unsorted_cost, unsorted_cost.scaled(-2)),
+            };
+            let path = Path { way: way.clone(), cost, unsorted_cost, ordering };
+            if best.as_ref().is_none_or(|best| self.is_better(&path, best)) {
+                best = Some(path);
+            }
+        }
+        best
+    }
+
+    fn is_better(&self, path: &Path, best: &Path) -> bool {
+        let rank = |path: &Path| (path.cost, path.way.row_count, path.unsorted_cost);
+        let entry_width = |path: &Path| {
+            let tree = self.tree_of(&path.way).filter(|tree| tree.choice != TreeChoice::Rowids);
+            tree.map(|tree| tree.estimate.entry_width)
+        };
+        match rank(path).cmp(&rank(best)) {
+            core::cmp::Ordering::Less => true,
+            core::cmp::Ordering::Greater => false,
+            // `whereLoopIsNoBetter`.
+            core::cmp::Ordering::Equal => entry_width(path).zip(entry_width(best)).is_some_and(|(new, old)| new < old),
+        }
+    }
+
+    /// `whereSortingCost`.
+    fn cost_of_sort(&self, rows: LogEstimate, term_count: usize, sorted_terms: usize) -> LogEstimate {
+        let result_count = match self.purpose {
+            LoopPurpose::Query { results, .. } => results.len(),
+            LoopPurpose::Change { .. } | LoopPurpose::Count => 0,
+        };
+        let mut cost = rows.times(LogEstimate::of((result_count as u64 + 59) / 30));
+        let mut compared_rows = rows;
+        if sorted_terms > 0 {
+            let left = term_count.saturating_sub(sorted_terms) as u64;
+            let share = (left * 100).checked_div(term_count as u64).unwrap_or(0);
+            cost = cost.times(LogEstimate::of(share)).scaled(-66);
+        }
+        if let Some(limit) = self.limit {
+            cost = cost.scaled(if sorted_terms > 0 { 16 } else { 10 });
+            compared_rows = rows.min(limit);
+        }
+        cost.times(compared_rows.search_steps())
+    }
+
+    /// The solution that a path is. A sorter can use an order that begins anew with each value of a list, too.
+    fn ordered(&self, path: Path) -> Solution {
+        let Path { way, ordering, .. } = path;
+        let mut solution = Solution {
+            ordered_terms: ordering.term_count.unwrap_or(0),
+            is_backward: ordering.is_backward,
+            has_nulls_apart: ordering.has_nulls_apart,
+            begins_anew: false,
+            way,
+        };
+        let way = &solution.way;
+        let is_rowid_list = way.tree == TreeChoice::Rowids && way.equality_count > 0;
+        if solution.ordered_terms > 0 || way.is_one_row || is_rowid_list {
+            return solution;
+        }
+        let Some(tree) = self.tree_of(way) else { return solution };
+        let anew = self.order_question(true).answer(way, tree);
+        solution.has_nulls_apart |= anew.has_nulls_apart;
+        if anew.term_count == Some(self.purpose.order_by().len()) {
+            solution.begins_anew = true;
+            solution.is_backward = anew.is_backward;
+        }
+        solution
+    }
+
+    fn order_question(&self, begins_anew: bool) -> OrderQuestion<'_> {
+        OrderQuestion {
+            order_by: self.purpose.order_by(),
+            terms: self.terms,
+            source: (0, self.source),
+            begins_anew,
+        }
+    }
+
+    fn tree_of(&self, way: &Candidate) -> Option<&SearchedTree<'_>> {
+        self.trees.iter().find(|tree| tree.choice == way.tree)
+    }
+}
