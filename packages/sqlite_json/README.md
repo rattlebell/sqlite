@@ -50,6 +50,12 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
   flag 4 only what tells it from a text.
 - **A wrong path** is an error only where the walk comes to the fault: behind a step that finds nothing it stays unseen.
   The error quotes the path, so it can hold content of the database.
+- **The rows of a table** come in the order of the JSON, their rowids counted from 0. `id` and `parent` are places in
+  the JSONB, which rise but leave gaps. `root` is `$` where the call gives none. Without the JSON, with NULL for it or
+  for the root, and with a root that leads nowhere, a table is empty. `value` has the subtype of JSON where it is an
+  array or an object, in the tables for JSONB too.
+- **A table over a damaged blob** gives the rows before the damage, and then the error `malformed JSON`. The row of the
+  damaged element can still come out where the statement does not read its value.
 - **The subtype** `JSON_SUBTYPE` is on what `json` and `->` give, and on what `json_extract` gives if it is an array or
   an object. JSONB needs none, and `json_pretty` gives a plain text.
 - **The parsed text** stays in the memory of the statement, the four used last, so the next row with the same text does
@@ -64,6 +70,9 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
   can fail some bytes before the limit, up to 100 where the package writes a number of its own.
 - That limit is also the only bound on what `json_pretty` makes of a damaged blob: SQLite writes some bytes of one again
   and again, so a hundred of them can become megabytes. Set a lower limit for blobs of an unknown origin.
+- `json_tree` and `jsonb_tree` go into JSONB of any depth, since the bound of 1000 is one of the text. The walk takes
+  linear time, but `value` and `fullkey` are written anew for each row, so over deep JSON a statement that reads them
+  takes time and gives bytes that grow with the square of its size, as in SQLite.
 
 ## License
 

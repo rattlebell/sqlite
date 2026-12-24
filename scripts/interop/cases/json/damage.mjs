@@ -1,18 +1,13 @@
 import { buildCall, createFunctionCases } from '../../functions.mjs';
 import { buildJsonb, damageJsonb } from '../../json.mjs';
-import { encodeText } from '../../values.mjs';
+import { encodeBlob, encodeText } from '../../values.mjs';
 import { buildJsonQuestions, pickReadingCall } from './reading.mjs';
 
-const toBlobWord = (bytes) =>
-{
-  return `b:${bytes.toString('hex')}`;
-};
-
-const pickDamagedWord = (random) =>
+export const pickDamagedWord = (random) =>
 {
   const damaged = damageJsonb(random, buildJsonb(random));
 
-  return toBlobWord(damaged.length > 0 && random.pickBelow(3) === 0 ? damageJsonb(random, damaged) : damaged);
+  return encodeBlob(damaged.length > 0 && random.pickBelow(3) === 0 ? damageJsonb(random, damaged) : damaged);
 };
 
 // Every blob of one byte, and each first byte with some bytes behind it that could be a payload.
@@ -35,7 +30,7 @@ const buildShortQuestions = (_, encoding) =>
 export const jsonDamageCases = createFunctionCases(82100, [
   {
     name: 'JSON, JSONB in every form',
-    buildQuestions: buildJsonQuestions(12000, (random) => toBlobWord(buildJsonb(random)), pickReadingCall),
+    buildQuestions: buildJsonQuestions(12000, (random) => encodeBlob(buildJsonb(random)), pickReadingCall),
   },
   {
     name: 'JSON, damaged JSONB',

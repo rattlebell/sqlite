@@ -24,7 +24,7 @@ const pickWholeCall = (random, encoding, word) =>
   return { name: name, words: words };
 };
 
-const pickPathWord = (random, encoding) =>
+export const pickPathWord = (random, encoding) =>
 {
   return random.pickBelow(30) === 0 ? 'null' : encodeText(pickPath(random), encoding);
 };
@@ -66,8 +66,13 @@ const encodeJson = (random, encoding, text) =>
   return random.pickBelow(6) === 0 ? takeBytesAs('b', word) : word;
 };
 
+export const pickJsonWord = (random, encoding) =>
+{
+  return encodeJson(random, encoding, pickJsonText(random));
+};
+
 // The text with bytes in it that are no characters.
-const encodeDamaged = (random, encoding, text) =>
+export const encodeDamaged = (random, encoding, text) =>
 {
   const parts = [...text].map((character) => toHex(encodeText(character, encoding)));
   const place = random.pickBelow(parts.length + 1);
@@ -167,24 +172,14 @@ const pickLimitedCalls = (random, encoding, limit) =>
 
 export const jsonReadingCases = [
   ...createFunctionCases(82000, [
-    buildTopic(
-      'texts',
-      12000,
-      (random, encoding) => encodeJson(random, encoding, pickJsonText(random)),
-      pickWholeCall,
-    ),
+    buildTopic('texts', 12000, pickJsonWord, pickWholeCall),
     buildTopic(
       'numbers and strings',
       12000,
       (random, encoding) => encodeJson(random, encoding, pickJsonScalar(random)),
       pickReadingCall,
     ),
-    buildTopic(
-      'paths',
-      16000,
-      (random, encoding) => encodeJson(random, encoding, pickJsonText(random)),
-      pickPathCall,
-    ),
+    buildTopic('paths', 16000, pickJsonWord, pickPathCall),
     buildTopic(
       'texts with damaged characters',
       8000,
