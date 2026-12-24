@@ -6,13 +6,14 @@ use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_functions::SchemaPlace;
 use rattlebell__sqlite_schema::{BoundIndex, BoundTable, ColumnIndex, IndexOrigin, IndexPosition, IndexValue};
 use rattlebell__sqlite_vm::{
-    Condition, ConflictClause, ConflictResolution, ConstraintKind, Failure, Instruction, Label, Register, SeekBound,
-    TreeCursor,
+    Condition, ConflictClause, ConflictResolution, ConstraintKind, Failure, Instruction, Label, Register,
+    RegisterRange, SeekBound, TreeCursor,
 };
 
 use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::change::{CheckPosition, NullAction, RowCheck, RowChecks};
-use crate::write::change::row::{entry_affinities, NewRecords};
+use crate::plan::row_program::EffectsPlan;
+use crate::write::change::row::{entry_affinities, NewRecords, RowRemoval};
 use crate::write::change::target::{OpenedTable, RowKeyValues};
 use crate::write::expression::Jump;
 use crate::write::record::entry_terms;
@@ -27,6 +28,15 @@ pub(crate) struct NewRow<'w> {
     pub(crate) old: Option<RowKeyValues>,
     /// Where the statement goes on without it.
     pub(crate) skipped: Label,
+}
+
+/// The rows that go while a new one is checked, because REPLACE puts it in their place.
+struct Replacing<'p> {
+    effects: &'p EffectsPlan,
+    /// How many went, where that sets something off. `regTrigCnt`.
+    count: Option<Register>,
+    /// The keys that were looked for in the indexes, by their places in the table.
+    checked_keys: Vec<(IndexPosition, RegisterRange)>,
 }
 
 /// A constraint as the message names it.
@@ -49,20 +59,30 @@ impl RoutineWriter<'_> {
     /// Checks a new row whose given columns and rowid stand in their registers, and makes its records.
     pub(crate) fn check_row(&mut self, row: &NewRow<'_>, checks: &RowChecks) -> Result<NewRecords, PlanError> {
         let mut entries = vec![None; row.table().indexes.len()];
+        let mut replacing = self.begin_replacing(checks);
         for check in &checks.steps {
             match check {
                 RowCheck::ComputeGenerated => self.compute_generated(row)?,
                 RowCheck::NotNull { column, if_null } => self.check_not_null(row, *column, if_null)?,
                 RowCheck::Convert => self.convert_columns(row.table(), row.registers, true)?,
                 RowCheck::Condition { check, if_broken } => self.check_condition(row, *check, *if_broken)?,
-                RowCheck::Rowid { if_taken } => self.check_rowid(row, *if_taken)?,
+                RowCheck::Rowid { if_taken } => self.check_rowid(row, *if_taken, &replacing)?,
                 RowCheck::Entry { index, if_taken } => {
                     let entry = entries.get_mut(index.position()).ok_or(PlanErrorKind::Inconsistent)?;
-                    *entry = self.make_entry(row, *index, *if_taken)?;
+                    *entry = self.make_entry(row, *index, *if_taken, &mut replacing)?;
                 }
             }
         }
+        self.check_keys_again(row, &entries, &replacing)?;
         Ok(NewRecords { entries, row: self.make_row_record(row.table(), row.registers) })
+    }
+
+    /// Makes a new row what a BEFORE trigger sees of it: with its generated columns, and converted, but not checked.
+    pub(crate) fn show_before_change(&mut self, row: &NewRow<'_>) -> Result<(), PlanError> {
+        if row.table().table.columns.iter().any(|column| column.is_generated()) {
+            self.compute_generated(row)?;
+        }
+        self.convert_columns(row.table(), row.registers, true)
     }
 
     /// `sqlite3ComputeGeneratedColumns`.
@@ -121,7 +141,12 @@ impl RoutineWriter<'_> {
         Ok(())
     }
 
-    fn check_rowid(&mut self, row: &NewRow<'_>, if_taken: ConflictResolution) -> Result<(), PlanError> {
+    fn check_rowid(
+        &mut self,
+        row: &NewRow<'_>,
+        if_taken: ConflictResolution,
+        replacing: &Replacing<'_>,
+    ) -> Result<(), PlanError> {
         let (TreeCursor::Table(cursor), Some(rowid)) = (row.target.rows, row.registers.rowid) else {
             return Err(PlanErrorKind::Inconsistent.into());
         };
@@ -130,9 +155,17 @@ impl RoutineWriter<'_> {
             self.jump_if_same_row(row.table(), RowKeyValues::Rowid(rowid), old, free)?;
         }
         self.code.push(Instruction::SeekRow { cursor, bound: SeekBound::Equal, rowid, if_none: free });
-        match if_taken {
+        match (if_taken, replacing.count) {
             // The new row takes the place of the other one, whose entries alone have to go.
-            ConflictResolution::Replace => self.remove_entries(row.target, |_| true)?,
+            (ConflictResolution::Replace, None) => self.remove_entries(row.target, |_| true)?,
+            (ConflictResolution::Replace, Some(count)) => {
+                let other = RowKeyValues::Rowid(rowid);
+                let removal = RowRemoval { row: other, entry: None, is_counted: false, effects: replacing.effects };
+                let removed = self.code.label();
+                self.remove_row(row.target, &removal, removed)?;
+                self.code.place(removed);
+                self.code.push(Instruction::AddTo { register: count, amount: 1 });
+            }
             _ => {
                 let broken = self.rowid_constraint(row.table())?;
                 self.refuse(row, if_taken, broken);
@@ -149,6 +182,7 @@ impl RoutineWriter<'_> {
         row: &NewRow<'_>,
         place: IndexPosition,
         if_taken: Option<ConflictResolution>,
+        replacing: &mut Replacing<'_>,
     ) -> Result<Option<Register>, PlanError> {
         let (index, cursor) = row.target.index(place)?;
         let into = self.code.register();
@@ -162,24 +196,100 @@ impl RoutineWriter<'_> {
             self.code.push(Instruction::MakeRecord { values, affinities, into });
             if let Some(if_taken) = if_taken {
                 let key = values.part(0, index.index.key.len()).ok_or(PlanErrorKind::Inconsistent)?;
-                let condition = Condition::AnyNull { registers: key };
-                self.code.push(Instruction::JumpIf { condition, to: free });
-                self.code.push(Instruction::SeekKey { cursor, bound: SeekBound::Equal, key, if_none: free });
-                let other = self.read_key_of_entry(row.target, index, cursor)?;
-                if let Some(old) = row.old {
-                    self.jump_if_same_row(row.table(), other, old, free)?;
-                }
+                let other = self.seek_other_row(row, place, key, free)?;
                 match if_taken {
-                    ConflictResolution::Replace => self.replace_row(row.target, other, place)?,
+                    ConflictResolution::Replace => {
+                        // No trigger may move the row that an UPDATE is about to change.
+                        let is_pinned = row.old.is_some() && replacing.effects.has_triggers();
+                        if is_pinned {
+                            self.code.push(Instruction::PinCursor { cursor: row.target.rows });
+                        }
+                        self.replace_row(row.target, other, place, replacing.effects)?;
+                        if is_pinned {
+                            self.code.push(Instruction::UnpinCursor { cursor: row.target.rows });
+                        }
+                        if let Some(count) = replacing.count {
+                            self.code.push(Instruction::AddTo { register: count, amount: 1 });
+                        }
+                    }
                     _ => {
                         let broken = self.key_constraint(row.table(), index)?;
                         self.refuse(row, if_taken, broken);
                     }
                 }
+                replacing.checked_keys.push((place, key));
             }
         }
         self.code.place(free);
         Ok(Some(into))
+    }
+
+    /// Goes to the entry that another row has with this key in an index, or jumps where there is none.
+    fn seek_other_row(
+        &mut self,
+        row: &NewRow<'_>,
+        place: IndexPosition,
+        key: RegisterRange,
+        if_none: Label,
+    ) -> Result<RowKeyValues, PlanError> {
+        let (index, cursor) = row.target.index(place)?;
+        self.code.push(Instruction::JumpIf { condition: Condition::AnyNull { registers: key }, to: if_none });
+        self.code.push(Instruction::SeekKey { cursor, bound: SeekBound::Equal, key, if_none });
+        let other = self.read_key_of_entry(row.target, index, cursor)?;
+        if let Some(old) = row.old {
+            self.jump_if_same_row(row.table(), other, old, if_none)?;
+        }
+        Ok(other)
+    }
+
+    fn begin_replacing<'p>(&mut self, checks: &'p RowChecks) -> Replacing<'p> {
+        let count = (checks.replace_rows() && !checks.replaced.is_empty()).then(|| {
+            let count = self.code.register();
+            self.code.push(Instruction::Load { value: Value::Integer(0), into: count.into() });
+            count
+        });
+        Replacing { effects: &checks.replaced, count, checked_keys: Vec::new() }
+    }
+
+    /// Looks for the rowid and the keys of a new row a second time where a row went and set something off, which can
+    /// have put another row there. That ends the statement, whatever its clause is.
+    fn check_keys_again(
+        &mut self,
+        row: &NewRow<'_>,
+        entries: &[Option<Register>],
+        replacing: &Replacing<'_>,
+    ) -> Result<(), PlanError> {
+        let Some(count) = replacing.count else { return Ok(()) };
+        let done = self.code.label();
+        self.code.push(Instruction::JumpIf {
+            condition: Condition::IsFalse { register: count, if_null: true },
+            to: done,
+        });
+        if let (TreeCursor::Table(cursor), Some(rowid)) = (row.target.rows, row.registers.rowid) {
+            let free = self.code.label();
+            if let Some(old) = row.old {
+                self.jump_if_same_row(row.table(), RowKeyValues::Rowid(rowid), old, free)?;
+            }
+            self.code.push(Instruction::SeekRow { cursor, bound: SeekBound::Equal, rowid, if_none: free });
+            self.fail_by_rowid(row.table(), ConflictClause::Abort)?;
+            self.code.place(free);
+        }
+        for (place, key) in &replacing.checked_keys {
+            let free = self.code.label();
+            let (index, _) = row.target.index(*place)?;
+            if index.filter.is_some() {
+                // An index that leaves the row out has NULL in place of its entry.
+                let entry = entries.get(place.position()).copied().flatten().ok_or(PlanErrorKind::Inconsistent)?;
+                let condition = Condition::AnyNull { registers: entry.into() };
+                self.code.push(Instruction::JumpIf { condition, to: free });
+            }
+            self.seek_other_row(row, *place, *key, free)?;
+            let broken = self.key_constraint(row.table(), index)?;
+            self.fail(ConflictClause::Abort, broken);
+            self.code.place(free);
+        }
+        self.code.place(done);
+        Ok(())
     }
 
     /// Passes a row over that breaks a constraint, or ends the statement.
