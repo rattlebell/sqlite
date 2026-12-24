@@ -6,9 +6,9 @@ use std::sync::Arc;
 use rattlebell__sqlite_format::{Collation, KeyColumn, TextEncoding, TreeKind, Value};
 use rattlebell__sqlite_vfs::{MemoryVfs, SharedVfs, Vfs, VfsError, VfsErrorKind, VfsOperation};
 use rattlebell__sqlite_vm::{
-    AccumulatorFunction, AccumulatorId, Affinity, BinaryOperator, BuildError, BuildFault, CallError, ColumnUse,
-    Comparison, Condition, ConflictClause, ConflictResolution, ConstraintKind, CoroutineId, Counters, Cursor,
-    DatabaseId, DatabaseUse, Direction, EphemeralIndex, ExplainLine, Failure, FunctionCall, FunctionContext,
+    AccumulatorFunction, AccumulatorId, Affinity, BinaryOperator, BloomFilterId, BuildError, BuildFault, CallError,
+    ColumnUse, Comparison, Condition, ConflictClause, ConflictResolution, ConstraintKind, CoroutineId, Counters,
+    Cursor, DatabaseId, DatabaseUse, Direction, EphemeralIndex, ExplainLine, Failure, FunctionCall, FunctionContext,
     HeaderField, IndexCursor, IndexSource, Instruction, JoinCursor, KeyOrderId, KeySource, Label, ListArgument,
     Program, ProgramBuilder, Register, RegisterComparison, RegisterRange, Root, RoutineBuilder, RoutineId, RowSetId,
     RowUse, ScalarCall, ScalarFunction, SeekBound, SorterCursor, StatementMemory, StrictColumn, StrictType,
@@ -144,6 +144,7 @@ struct Parts {
     /// The values of a list.
     list: EphemeralIndex,
     row_set: RowSetId,
+    bloom_filter: BloomFilterId,
     sum: AccumulatorId,
     longest: AccumulatorId,
     nullif: ScalarCall,
@@ -188,6 +189,7 @@ impl Parts {
             scan: builders[from("v")].virtual_cursor(scanned),
             list: builders[from("index")].ephemeral_index(plain_key(1)),
             row_set: builders[from("set")].row_set(),
+            bloom_filter: builders[from("bf")].bloom_filter(10_000, 2),
             sum: builders[from("a")].accumulator("sum", sum, Collation::Binary),
             longest: builders[from("a")].accumulator("longest", uncalled_aggregate(), Collation::RTrim),
             nullif: builders[from("f")].scalar_call("nullif", uncalled(), Collation::NoCase),
@@ -472,6 +474,15 @@ fn instructions(parts: &Parts) -> Vec<(Instruction, &'static str)> {
             "JumpIfInRowSet row_set=set0 rowid=r0 to=@1",
         ),
         (ClearRowSet { row_set: parts.row_set }, "ClearRowSet row_set=set0"),
+        (ClearFilter { filter: parts.bloom_filter }, "ClearFilter filter=bf0(10000)"),
+        (
+            AddToFilter { filter: parts.bloom_filter, key: range(1, 2) },
+            "AddToFilter filter=bf0(10000) key=r1..=r2",
+        ),
+        (
+            JumpIfNotInFilter { filter: parts.bloom_filter, key: range(0, 2), to: there },
+            "JumpIfNotInFilter filter=bf0(10000) key=r0..=r1 to=@1",
+        ),
         (VirtualConnect { table: documents }, "VirtualConnect table={documents}"),
         (VirtualCreate { table: documents }, "VirtualCreate table={documents}"),
         (VirtualDestroy { table: documents }, "VirtualDestroy table={documents}"),
@@ -750,7 +761,7 @@ fn check_every_operand() {
     let (_, main, trigger) = named_program(WRITING);
     let documents = connected(writable_documents());
     let kinds = [
-        "none", "r", "@", "t", "i", "s", "vt", "v", "index", "set", "a", "f", "vo", "ko", "co", "sub",
+        "none", "r", "@", "t", "i", "s", "vt", "v", "index", "set", "bf", "a", "f", "vo", "ko", "co", "sub",
     ];
     for kind in kinds {
         for index in 0..instruction_count(&documents) {
@@ -965,6 +976,24 @@ fn check_faults_of_a_routine() {
             let (values, order) = (routine.registers(1), routine.key_order(plain_key(2)));
             routine.push(compare_key(KeySource::Registers { values, order }, values));
         }, Some(0), Lengths),
+        ("a value too few for a key put into a filter", |routine| {
+            let (filter, key) = (routine.bloom_filter(1, 2), routine.registers(1));
+            routine.push(Instruction::AddToFilter { filter, key });
+        }, Some(0), Lengths),
+        ("a value too many for a key put into a filter", |routine| {
+            let (filter, key) = (routine.bloom_filter(1, 2), routine.registers(3));
+            routine.push(Instruction::AddToFilter { filter, key });
+        }, Some(0), Lengths),
+        ("a value too few for a key looked for in a filter", |routine| {
+            let (filter, key, to) = (routine.bloom_filter(1, 2), routine.registers(1), routine.label());
+            routine.place(to);
+            routine.push(Instruction::JumpIfNotInFilter { filter, key, to });
+        }, Some(0), Lengths),
+        ("a value too many for a key looked for in a filter", |routine| {
+            let (filter, key, to) = (routine.bloom_filter(1, 2), routine.registers(3), routine.label());
+            routine.place(to);
+            routine.push(Instruction::JumpIfNotInFilter { filter, key, to });
+        }, Some(0), Lengths),
         ("more values than the order has columns", |routine| {
             let (values, order) = (routine.registers(1), routine.key_order(plain_key(1)));
             let right = routine.registers(2);
@@ -1109,6 +1138,15 @@ fn check_fault(
 ) {
     let error = BuildError { routine: Some(named_program(None).1), instruction, fault };
     assert_eq!(build_main(write, write_main).err(), Some(error), "{name}");
+}
+
+/// The fault of a main routine that `write` writes but for its last `Halt`, with the instruction that shows it.
+fn fault_of_main(write: impl FnOnce(&mut RoutineBuilder)) -> Option<(Option<usize>, BuildFault)> {
+    let built = build_main(None, |routine| {
+        write(routine);
+        routine.push(Instruction::Halt);
+    });
+    built.err().map(|error| (error.instruction, error.fault))
 }
 
 fn push_delete(routine: &mut RoutineBuilder, table: VirtualTableId) {
@@ -1362,17 +1400,14 @@ fn check_faults_of_a_program() {
 
 fn check_limits() {
     let write_registers = |count: usize| {
-        build_main(None, |routine| {
+        fault_of_main(|routine| {
             routine.register();
             let registers = routine.registers(count);
             assert_eq!(registers.len(), count);
             assert!(registers.get(count - 1).is_some() && registers.get(count).is_none());
             routine.register();
             routine.push(load(registers));
-            routine.push(Instruction::Halt);
         })
-        .err()
-        .map(|error| (error.instruction, error.fault))
     };
     assert_eq!(write_registers(16_777_214), None);
     for count in [16_777_215, usize::MAX - 1, usize::MAX] {
@@ -1380,17 +1415,32 @@ fn check_limits() {
     }
 
     let write_columns = |count: usize| {
-        build_main(None, |routine| {
+        fault_of_main(|routine| {
             let sorter = routine.sorter(plain_key(1), count);
             routine.push(Instruction::ClearSorter { sorter });
-            routine.push(Instruction::Halt);
         })
-        .err()
-        .map(|error| (error.instruction, error.fault))
     };
     assert_eq!(write_columns(65_535), None);
     for count in [65_536, usize::MAX] {
         assert_eq!(write_columns(count), Some((Some(0), BuildFault::TooManyColumns)));
+    }
+
+    // A filter that no instruction names is wrong at no instruction.
+    let write_filter = |byte_count: usize, is_used: bool| {
+        fault_of_main(|routine| {
+            let filter = routine.bloom_filter(byte_count, 1);
+            if is_used {
+                routine.push(Instruction::ClearFilter { filter });
+            }
+        })
+    };
+    for (is_used, instruction) in [(true, Some(0)), (false, None)] {
+        for byte_count in [1, 10_000_000] {
+            assert_eq!(write_filter(byte_count, is_used), None);
+        }
+        for byte_count in [0, 10_000_001, usize::MAX] {
+            assert_eq!(write_filter(byte_count, is_used), Some((instruction, BuildFault::FilterSize)));
+        }
     }
 
     for (count, fault) in [(32_766, None), (32_767, Some(BuildFault::TooManyParameters))] {
@@ -1679,6 +1729,7 @@ fn check_texts_of_errors() {
         (BuildFault::TooManyParameters, "the statement has more than 32766 parameters"),
         (BuildFault::TooManyRegisters, "the routine has more than 16777216 registers"),
         (BuildFault::TooManyColumns, "a cursor has more than 65535 columns"),
+        (BuildFault::FilterSize, "a Bloom filter has no byte, or more than 10000000"),
         (BuildFault::ForeignHandle { operand: "into" }, "the operand `into` was given out by another builder"),
         (BuildFault::NoPlace, "a label stands in front of no instruction"),
         (BuildFault::PlacedTwice, "a label is placed twice"),
@@ -1730,6 +1781,7 @@ fn check_laws_of_handles() {
     assert!(lawful::holds_laws(&none.index, &again.index, &second.index));
     assert!(lawful::holds_laws(&none.sorter, &again.sorter, &second.sorter));
     assert!(lawful::holds_laws(&none.row_set, &again.row_set, &second.row_set));
+    assert!(lawful::holds_laws(&none.bloom_filter, &again.bloom_filter, &second.bloom_filter));
     assert!(lawful::holds_laws(&none.sum, &again.sum, &again.longest));
     assert!(lawful::holds_laws(&none.nullif, &again.nullif, &second.nullif));
     assert!(lawful::holds_laws(&none.value_order, &again.value_order, &second.value_order));
