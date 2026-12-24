@@ -93,6 +93,10 @@ Cursors:
 - `insert_row(cursor, rowid, payload)` and `insert_key(cursor, record)` replace the entry with the same key and leave
   the cursor on the new one. `delete(cursor)` leaves it in the gap, from where `next` and `previous` go to the entries
   beside it.
+- A key is written over one of its length, and a row over one of its length that the cursor has read where it stands.
+  Every other entry takes its overflow pages before those of the old one become free, as in SQLite.
+- `expect_ascending_keys(cursor)` says that the keys a `KeyCursorId` puts in come in the order of the index, as where
+  `CREATE INDEX` fills it. Then the pages are left full. In any other order the index is sound all the same.
 
 A change never invalidates a cursor. The others of the tree keep their entry, or stand in its gap once it is gone, also
 after a vacuum or a rollback to a savepoint. A `rollback` takes the position of every cursor, `end_read` closes them,
@@ -113,8 +117,8 @@ of `sqlite_format`.
 - The trees do not relate a table to its indexes: the caller changes both.
 - `payload_length` is what the entry states. `payload` compares it with the size of the database before it allocates.
 - A payload has at most 2147483647 bytes, as a value of SQLite.
-- The files are not equal byte for byte to those of SQLite: a vacuum moves pages to other places, and an entry that is
-  replaced by one of the same size is written anew.
+- The files are not equal byte for byte to those of SQLite: a vacuum moves pages to other places. The same changes in
+  the same order leave as many pages, as many free ones, and the same roots, also with auto-vacuum.
 - A read of a damaged database can give entries that are wrong but well formed, also twice. A walk ends all the same: no
   tree is read deeper than 20 pages, a chain at most as long as the database, and a cursor that enters more pages in one
   direction than the database has answers an error.

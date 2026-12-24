@@ -20,6 +20,7 @@ import { jsonStatementCases } from './cases/json/statements.mjs';
 import { jsonTableCases } from './cases/json/tables.mjs';
 import { lockCases } from './cases/locks.mjs';
 import { logCases } from './cases/logs.mjs';
+import { pageUseCases } from './cases/page-use.mjs';
 import { pageCases } from './cases/pages.mjs';
 import { plannerExpressionCases } from './cases/planner/expressions.mjs';
 import { plannerQueryCases } from './cases/planner/queries.mjs';
@@ -41,6 +42,7 @@ const cases = [
   ...walCases,
   ...logCases,
   ...rowCases,
+  ...pageUseCases,
   ...damageCases,
   ...valueCases,
   ...sortingCases,

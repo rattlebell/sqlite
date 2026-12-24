@@ -86,7 +86,7 @@ const changeExtraTables = (random, model, layout) =>
   const cleared = random.pickFrom(model.extraTables);
   model.rows.get(cleared.name).clear();
 
-  return [...fills, { type: 'dropTable', table: dropped }, { type: 'clearTable', table: cleared }];
+  return [...fills, { type: 'dropTree', tree: dropped }, { type: 'clearTable', table: cleared }];
 };
 
 const changeKeyed = (random, model, layout) =>

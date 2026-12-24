@@ -7,14 +7,16 @@ use rattlebell__sqlite_format::{
 };
 use rattlebell__sqlite_pager::{Pager, PagerError, PagerSettings, TransactionState, WriteIntent};
 
+use crate::core::distribution::InsertOrder;
 use crate::core::integrity_fault::IntegrityFault;
 use crate::core::vacuum_plan::PageMove;
 use crate::cursor::{
-    record_values, Cursor, CursorId, CursorPosition, CursorTree, EntryKey, KeyCursorId, RowCursorId, SeekPosition,
+    record_values, Cursor, CursorId, CursorPosition, CursorTree, EntryKey, KeyCursorId, KnownRow, RowCursorId,
+    SeekPosition,
 };
 use crate::delete::delete_entry;
 use crate::error::BtreeError;
-use crate::insert::{insert_entry, NewEntry};
+use crate::insert::{insert_entry, overwrite_entry, NewEntry};
 use crate::integrity;
 use crate::seek::{find_key, find_row, Landing, WalkDirection};
 use crate::trees;
@@ -171,6 +173,19 @@ impl Btree {
         KeyCursorId(self.open_cursor(root, CursorTree::Index(order)))
     }
 
+    /// Says that the keys this cursor puts into its index come in the order of the index, as those out of a sorter do.
+    /// Then the pages stay as full as they can be, in place of leaving room for keys between. With keys in another
+    /// order the index is as sound, but takes more pages. `sqlite3BtreeCursorHintFlags` with `BTREE_BULKLOAD`.
+    ///
+    /// SQLite says so for the index that `CREATE INDEX` or `REINDEX` fills, and for each index, a table without rowid
+    /// among them, that `INSERT INTO … SELECT` copies as a whole. It never says so for a table with rowids, whose last
+    /// page is left full anyway where rows come in order.
+    pub fn expect_ascending_keys(&mut self, cursor: KeyCursorId) -> Result<(), BtreeError> {
+        let (cursor, _) = self.cursor(cursor)?;
+        cursor.insert_order = InsertOrder::Ascending;
+        Ok(())
+    }
+
     /// Closes a cursor.
     pub fn close_cursor(&mut self, cursor: impl Into<CursorId>) -> Result<(), BtreeError> {
         let index = self.cursor_index(cursor.into())?;
@@ -244,16 +259,21 @@ impl Btree {
         cursor.read_payload(pager, offset, buffer)
     }
 
-    /// Puts a row into the table, in place of the one with its rowid if there is one, and goes to it.
+    /// Puts a row into the table, in place of the one with its rowid if there is one, and goes to it. Where the cursor
+    /// stands on that one, has read it, and its payload is as long, the new payload is written over it. Otherwise the
+    /// row takes the pages it needs before those of the old one become free.
     pub fn insert_row(&mut self, cursor: RowCursorId, rowid: i64, payload: &[u8]) -> Result<(), BtreeError> {
         let index = self.cursor_index(cursor.into())?;
         self.require_change()?;
         let landing = find_row(&mut self.pager, self.cursors[index].root, rowid)?;
-        self.insert(index, landing, NewEntry::Row { rowid, payload })
+        let is_read = self.cursors[index].known_row().is_some_and(|known| known.rowid == rowid && known.is_read);
+        self.insert(index, landing, NewEntry::Row { rowid, payload }, is_read)
     }
 
     /// Puts the record of a key into the index, in place of the one that orders as it if there is one, and goes to it.
-    /// Bytes that are no record, or one with fewer values than the key has columns, are `BtreeError::Key`.
+    /// One as long as the old one is written over it. Any other takes the pages it needs before those of the old one
+    /// become free. Bytes that are no record, or one with fewer values than the key has columns, are
+    /// `BtreeError::Key`.
     pub fn insert_key(&mut self, cursor: KeyCursorId, record: &[u8]) -> Result<(), BtreeError> {
         let index = self.cursor_index(cursor.into())?;
         self.require_change()?;
@@ -265,7 +285,7 @@ impl Btree {
         }
         let probe = KeyProbe { values: &values, on_prefix: Ordering::Equal };
         let landing = find_key(&mut self.pager, cursor.root, order, &probe)?;
-        self.insert(index, landing, NewEntry::Key(record))
+        self.insert(index, landing, NewEntry::Key(record), true)
     }
 
     /// Takes the entry out of its tree. The cursor then stands in the gap: `next` and `previous` go to the entries
@@ -275,7 +295,8 @@ impl Btree {
         self.require_change()?;
         let path = self.cursors[index].entry(&mut self.pager)?.clone();
         self.save_cursors(CursorScope::Tree(self.cursors[index].root))?;
-        self.change(|pager| delete_entry(pager, &path))
+        let insert_order = self.cursors[index].insert_order;
+        self.change(|pager| delete_entry(pager, &path, insert_order))
     }
 
     /// Makes an empty tree and answers its root. In a database with auto-vacuum other pages may move for it.
@@ -347,7 +368,15 @@ impl Btree {
         trees::write_empty_root(&mut self.pager, PageNumber::FIRST, TreeKind::Table)
     }
 
-    fn insert(&mut self, index: usize, landing: Option<Landing>, entry: NewEntry<'_>) -> Result<(), BtreeError> {
+    /// Puts `entry` where the search for it ended. `may_overwrite` says whether its payload is written over one of the
+    /// same length.
+    fn insert(
+        &mut self,
+        index: usize,
+        landing: Option<Landing>,
+        entry: NewEntry<'_>,
+        may_overwrite: bool,
+    ) -> Result<(), BtreeError> {
         // A write transaction has made the first page of an empty database.
         let Some(landing) = landing else {
             return Err(BtreeError::Pager(PagerError::NoTransaction));
@@ -361,10 +390,18 @@ impl Btree {
         }
         self.cursors[index].position = CursorPosition::Unpositioned;
         self.save_cursors(CursorScope::Tree(self.cursors[index].root))?;
-        let path = self.change(|pager| insert_entry(pager, landing, entry))?;
-        self.cursors[index].position = match path {
-            Some(path) => CursorPosition::OnEntry(path),
-            None => CursorPosition::Saved(key),
+        let insert_order = self.cursors[index].insert_order;
+        let is_replacement = matches!(landing, Landing::Entry(_));
+        let (path, is_overwritten) = self.change(|pager| match landing {
+            Landing::Entry(path) if may_overwrite && overwrite_entry(pager, &path, payload)? => Ok((Some(path), true)),
+            landing => Ok((insert_entry(pager, landing, entry, insert_order)?, false)),
+        })?;
+        self.cursors[index].position = match (path, key) {
+            (Some(path), EntryKey::Row(rowid)) if is_replacement => {
+                CursorPosition::OnEntry(path, Some(KnownRow { rowid, is_read: is_overwritten }))
+            }
+            (Some(path), _) => CursorPosition::OnEntry(path, None),
+            (None, key) => CursorPosition::Saved(key),
         };
         Ok(())
     }
@@ -372,7 +409,8 @@ impl Btree {
     fn open_cursor(&mut self, root: PageNumber, tree: CursorTree) -> u64 {
         self.last_cursor += 1;
         let position = CursorPosition::Unpositioned;
-        self.cursors.push(Cursor { number: self.last_cursor, root, tree, position });
+        let insert_order = InsertOrder::Any;
+        self.cursors.push(Cursor { number: self.last_cursor, root, tree, position, insert_order });
         self.last_cursor
     }
 

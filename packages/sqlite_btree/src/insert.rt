@@ -4,9 +4,10 @@ use rattlebell__sqlite_format::{NewCell, PageNumber};
 use rattlebell__sqlite_pager::Pager;
 
 use crate::balance::balance;
+use crate::core::distribution::InsertOrder;
 use crate::core::page_cells::CellBytes;
 use crate::error::BtreeError;
-use crate::overflow::{free_overflow, write_chain};
+use crate::overflow::{free_overflow, overwrite_payload, write_chain};
 use crate::page_cells::{put_cell, take_cell};
 use crate::seek::{Landing, PathPagesInUse, TreePath};
 use crate::tree_page::{geometry_of, TreePage};
@@ -25,43 +26,57 @@ pub(crate) enum NewEntry<'a> {
     Key(&'a [u8]),
 }
 
+/// Writes `payload` over that of the entry at the end of `path` if both are equally long, and answers whether they are.
+/// No page is taken or freed for it.
+pub(crate) fn overwrite_entry(pager: &mut Pager, path: &TreePath, payload: &[u8]) -> Result<bool, BtreeError> {
+    let page = TreePage::read(pager, path.here.page, path.tree)?;
+    match page.cell(path.here.index)?.payload {
+        Some(old) if old.length == payload.len() as u64 => {
+            overwrite_payload(pager, &page, &old, payload, &mut PathPagesInUse::new(path))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Puts `entry` where the search for it ended, in place of the entry with its key if there is one, as
 /// `sqlite3BtreeInsert` of `btree.c`. It answers the path to the entry, or `None` where the tree was balanced.
 pub(crate) fn insert_entry(
     pager: &mut Pager,
     landing: Landing,
     entry: NewEntry<'_>,
+    insert_order: InsertOrder,
 ) -> Result<Option<TreePath>, BtreeError> {
-    let (path, is_replacement) = match landing {
-        Landing::Entry(path) => (path, true),
-        Landing::Gap(path) => (path, false),
+    let (path, replaced) = match landing {
+        Landing::Entry(path) => {
+            let page = TreePage::read(pager, path.here.page, path.tree)?;
+            let cell = page.cell(path.here.index)?;
+            (path, Some((page, cell)))
+        }
+        Landing::Gap(path) => (path, None),
     };
     let mut used = PathPagesInUse::new(&path);
-    let mut left_child = None;
-    if is_replacement {
-        let page = TreePage::read(pager, path.here.page, path.tree)?;
-        let cell = page.cell(path.here.index)?;
-        free_overflow(pager, &page, cell.payload.as_ref(), &mut used)?;
+    // Only a key can stand on an interior page, and the new one keeps the page below the old.
+    let left_child = replaced.as_ref().and_then(|(_, cell)| cell.left_child);
+    // The new chain comes before the old one goes, so it takes none of its pages.
+    let cell = build_cell(pager, &mut used, left_child, entry)?;
+    if let Some((page, old_cell)) = replaced {
+        free_overflow(pager, &page, old_cell.payload.as_ref(), &mut used)?;
         take_cell(pager, path.here.page, path.tree, path.here.index)?;
-        // Only a key can stand on an interior page, and the new one keeps the page below the old.
-        left_child = cell.left_child;
     }
-    let cell = build_cell(pager, &mut used, path.here.page, left_child, entry)?;
     let overfull = put_cell(pager, path.here.page, path.tree, path.here.index, cell)?;
-    if overfull.is_none() && !is_replacement {
+    // A page that a shorter entry leaves too empty stays so until a delete, as in SQLite.
+    if overfull.is_none() {
         return Ok(Some(path));
     }
-    // A shorter entry in place of a longer one may leave its page too empty.
-    let has_moved = balance(pager, &path, path.above.len(), overfull, &mut used)?;
-    Ok(if has_moved { None } else { Some(path) })
+    balance(pager, &path, path.above.len(), overfull, insert_order, &mut used)?;
+    Ok(None)
 }
 
-/// The cell of `entry` for the page `number`, with what does not fit into it written to an overflow chain, as
-/// `fillInCell` of `btree.c`.
+/// The cell of `entry`, with what does not fit into it written to an overflow chain, as `fillInCell` of `btree.c`.
 fn build_cell(
     pager: &mut Pager,
     used: &mut PathPagesInUse<'_>,
-    number: PageNumber,
     left_child: Option<PageNumber>,
     entry: NewEntry<'_>,
 ) -> Result<CellBytes, BtreeError> {
@@ -73,7 +88,7 @@ fn build_cell(
     match cell {
         NewCell::Whole(bytes) => Ok(bytes.into()),
         NewCell::Spilling(cell) => {
-            let first = write_chain(pager, used.pages(), number, cell.spilled())?;
+            let first = write_chain(pager, used.pages(), cell.spilled())?;
             Ok(cell.into_bytes(first).into())
         }
     }

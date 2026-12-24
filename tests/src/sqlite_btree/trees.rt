@@ -2,15 +2,15 @@
 
 use std::collections::BTreeMap;
 
-use rattlebell__sqlite_btree::{Btree, BtreeError, PageMove, TreeFault, TreeKind};
-use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, PageNumber, TextEncoding};
+use rattlebell__sqlite_btree::{Btree, BtreeError, PageMove, SeekPosition, TreeFault, TreeKind};
+use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, PageNumber, TextEncoding, ValueRef};
 use rattlebell__sqlite_pager::WriteIntent;
 use rattlebell__sqlite_vfs::MemoryVfs;
 
-use super::{commit_and_check, fill, new_writer, open_file, payload, PATH};
+use super::{commit_and_check, fill, key_order, new_writer, open_file, payload, row, PATH};
 use crate::databases::new_database;
 use crate::files::read_file;
-use crate::pages::{geometry, page, put_pieces};
+use crate::pages::{geometry, page, put_pieces, record};
 use crate::random::below;
 
 pub fn run() {
@@ -20,6 +20,8 @@ pub fn run() {
         check_many_trees(auto_vacuum);
     }
     check_freelist();
+    check_replaced_entries();
+    check_expected_order();
     check_header_fields();
 }
 
@@ -151,6 +153,71 @@ fn check_freelist() {
         let entries = commit_and_check(&vfs, &mut btree, &[kept]).remove(0);
         assert_eq!((entries.len(), entries[0].payload.len(), entries[1].payload.len()), (30, 60_000, 700));
     }
+}
+
+/// Only a row the cursor has read, and any key, is written over by one of its length. Every other row gets its new
+/// pages before the old ones are free, as in SQLite.
+fn check_replaced_entries() {
+    // A row of 5000 bytes has a chain of 9 pages of 512 bytes.
+    let (long, chain_length) = (5000, 9);
+    let (_, mut btree) = new_writer(new_database(geometry(512, 0), AutoVacuum::Off));
+    let table = btree.create_tree(TreeKind::Table).unwrap();
+    fill(&mut btree, table, 0..2, long);
+    let free_page_count = |btree: &mut Btree| btree.header().unwrap().unwrap().fields.tree.free_page_count;
+    let page_count = btree.pager().page_count();
+
+    let cursor = btree.open_row_cursor(table);
+    assert_eq!(btree.seek_rowid(cursor, 1), Ok(SeekPosition::Found));
+    assert_eq!(btree.rowid(cursor), Ok(1));
+    btree.insert_row(cursor, 1, &row(5, long)).unwrap();
+    assert_eq!((btree.pager().page_count(), free_page_count(&mut btree)), (page_count, 0));
+    assert_eq!(btree.payload(cursor), Ok(row(5, long)));
+
+    // Read, but one byte longer.
+    btree.insert_row(cursor, 1, &row(6, long + 1)).unwrap();
+    let page_count = page_count + chain_length;
+    assert_eq!((btree.pager().page_count(), free_page_count(&mut btree)), (page_count, chain_length));
+
+    // Found, but not read. The new chain takes the free pages, and leaves those of the old one.
+    btree.close_cursor(cursor).unwrap();
+    let cursor = btree.open_row_cursor(table);
+    assert_eq!(btree.seek_rowid(cursor, 1), Ok(SeekPosition::Found));
+    let free_pages = |btree: &mut Btree| btree.pager().page_count() - page_count + free_page_count(btree);
+    btree.insert_row(cursor, 1, &row(7, long + 1)).unwrap();
+    assert_eq!(free_pages(&mut btree), chain_length);
+    assert_eq!(btree.payload(cursor), Ok(row(7, long + 1)));
+
+    let index = btree.create_tree(TreeKind::Index).unwrap();
+    let keys = btree.open_key_cursor(index, key_order());
+    let key = |value: &[u8]| record(&[ValueRef::Blob(b"key"), ValueRef::Blob(value)]);
+    btree.insert_key(keys, &key(&row(1, long))).unwrap();
+    let before = (btree.pager().page_count(), free_page_count(&mut btree));
+    btree.insert_key(keys, &key(&row(2, long))).unwrap();
+    assert_eq!((btree.pager().page_count(), free_page_count(&mut btree)), before);
+    assert_eq!(btree.payload(keys), Ok(key(&row(2, long))));
+}
+
+/// Keys that come in order fill the pages of an index to the end where the cursor says so. Keys out of order are sound
+/// all the same.
+fn check_expected_order() {
+    let count_pages = |expects_order: bool, keys: &mut dyn Iterator<Item = u32>| {
+        let (vfs, mut btree) = new_writer(new_database(geometry(512, 0), AutoVacuum::Off));
+        let index = btree.create_tree(TreeKind::Index).unwrap();
+        let cursor = btree.open_key_cursor(index, key_order());
+        if expects_order {
+            btree.expect_ascending_keys(cursor).unwrap();
+        }
+        for number in keys {
+            btree.insert_key(cursor, &record(&[ValueRef::Blob(&number.to_be_bytes())])).unwrap();
+        }
+        assert_eq!(commit_and_check(&vfs, &mut btree, &[index])[0].len(), 5000);
+        btree.pager().page_count()
+    };
+    let (even, filled) = (count_pages(false, &mut (0..5000)), count_pages(true, &mut (0..5000)));
+    // A cell of 7 bytes and its offset of 2 leave room for 56 keys on a leaf, whose next key is on the page above, so
+    // 88 leaves hold them, with 3 pages above those, their root, and the first page of the file.
+    assert!(filled <= 93 && filled < even, "{} pages, and {} in order", even, filled);
+    count_pages(true, &mut (0..5000).rev());
 }
 
 fn check_header_fields() {

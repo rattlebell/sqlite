@@ -4,18 +4,22 @@ import { askForValue, expectAnswer } from './bench.mjs';
 import { itemIndexes, itemTable, keyedTable } from './trees.mjs';
 import { decodeText, encodeText, toSqlLiteral } from './values.mjs';
 
-// A store applies a batch in one transaction, through sqlite3 or through the trees, which leaves the same rows.
+// A store applies a batch in one transaction, through sqlite3 or through the trees, which leaves the same rows. The
+// trees change in the order in which the program of each statement changes them, so that both take the same pages.
 
 const operationsToSql = {
   createTree: ({ tree }) => `${tree.sql};`,
-  dropTable: ({ table }) => `DROP TABLE ${table.name};`,
+  createFilledIndex: ({ index }) => `${index.sql};`,
+  dropTree: ({ tree }) => `DROP ${tree.type.toUpperCase()} ${tree.name};`,
   clearTable: ({ table }) => `DELETE FROM ${table.name};`,
   putRow: ({ table, rowid, values }) =>
     `REPLACE INTO ${table.name}(rowid, ${table.columns.join(', ')}) ` +
     `VALUES (${rowid}, ${values.map(toSqlLiteral).join(', ')});`,
   takeRow: ({ table, rowid }) => `DELETE FROM ${table.name} WHERE rowid = ${rowid};`,
+  // REPLACE would delete the row before it inserts the new one, which an update puts in its place.
   putKeyed: ({ key, value }) =>
-    `REPLACE INTO ${keyedTable.name} VALUES (${toSqlLiteral(key)}, ${toSqlLiteral(value)});`,
+    `INSERT INTO ${keyedTable.name} VALUES (${toSqlLiteral(key)}, ${toSqlLiteral(value)}) ` +
+    'ON CONFLICT DO UPDATE SET v = excluded.v;',
   takeKeyed: ({ key }) => `DELETE FROM ${keyedTable.name} WHERE k = ${toSqlLiteral(key)};`,
   vacuum: ({ pageCount }) => `PRAGMA incremental_vacuum(${pageCount});`,
 };
@@ -58,10 +62,31 @@ export const createTreesStore = (trees, encoding) =>
     await expectAnswer(trees, `insert_row 1 ${entry.rowid} ${values}`, 'ok');
   };
 
-  // Only the table item has indexes. command is insert_key or delete_key.
+  const createTree = async (schema, tree) =>
+  {
+    const [type, name, table, sql] = [tree.type, tree.name, tree.table, tree.sql].map((text) =>
+      encodeText(text, encoding),
+    );
+    const rowid = Math.max(0, ...Array.from(schema.values(), (entry) => entry.rowid)) + 1;
+    const root = await askForValue(trees, `create ${tree.kind}`);
+    const entry = { rowid: rowid, type: type, name: name, table: table, root: root, sql: sql };
+    schema.set(tree.name, entry);
+
+    // The row of a table is there from the start of its statement on, and gets its values at the end.
+    if (tree.type === 'table')
+    {
+      await expectAnswer(trees, `insert_row 1 ${rowid} null,null,null,null,null`, 'ok');
+    }
+
+    await saveSchemaEntry(entry);
+
+    return root;
+  };
+
+  // Only the table item has indexes, of which the last one made comes first. command is insert_key or delete_key.
   const changeIndexes = async (schema, command, operation, values) =>
   {
-    for (const index of operation.table === itemTable && values !== null ? itemIndexes : [])
+    for (const index of operation.table === itemTable && values !== null ? itemIndexes.toReversed() : [])
     {
       const key = index.columns.map((column) =>
         column === 'rowid' ? `i:${operation.rowid}` : values[itemTable.columns.indexOf(column)],
@@ -71,22 +96,19 @@ export const createTreesStore = (trees, encoding) =>
   };
 
   const operationsToCalls = {
-    createTree: async (schema, { tree }) =>
+    createTree: (schema, { tree }) => createTree(schema, tree),
+
+    // keys holds the words of each key in the order of the index.
+    createFilledIndex: async (schema, { index, keys }) =>
     {
-      const [type, name, table, sql] = [tree.type, tree.name, tree.table, tree.sql].map((text) =>
-        encodeText(text, encoding),
-      );
-      const rowid = Math.max(0, ...Array.from(schema.values(), (entry) => entry.rowid)) + 1;
-      const root = await askForValue(trees, `create ${tree.kind}`);
-      const entry = { rowid: rowid, type: type, name: name, table: table, root: root, sql: sql };
-      schema.set(tree.name, entry);
-      await saveSchemaEntry(entry);
+      const root = await createTree(schema, index);
+      await expectAnswer(trees, `fill_index ${root} ${index.order} ${keys.join(';')}`, 'ok');
     },
 
-    dropTable: async (schema, { table }) =>
+    dropTree: async (schema, { tree }) =>
     {
-      const { rowid, root } = schema.get(table.name);
-      schema.delete(table.name);
+      const { rowid, root } = schema.get(tree.name);
+      schema.delete(tree.name);
       await expectAnswer(trees, `delete_row 1 ${rowid}`, 'ok');
       const movedRoot = await askForValue(trees, `drop ${root}`);
 
@@ -106,8 +128,8 @@ export const createTreesStore = (trees, encoding) =>
     {
       const { table, rowid, values, previousValues } = operation;
       await changeIndexes(schema, 'delete_key', operation, previousValues);
-      await expectAnswer(trees, `insert_row ${schema.get(table.name).root} ${rowid} ${values.join(',')}`, 'ok');
       await changeIndexes(schema, 'insert_key', operation, values);
+      await expectAnswer(trees, `insert_row ${schema.get(table.name).root} ${rowid} ${values.join(',')}`, 'ok');
     },
 
     takeRow: async (schema, operation) =>
