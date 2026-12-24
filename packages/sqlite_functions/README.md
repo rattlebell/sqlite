@@ -59,6 +59,11 @@ assert!(registry.find("upper", 1).is_ok());
     and `lag`.
 - `like_functions` and `glob_function` make these functions again for other `LikeSettings`.
 - `TimeZone` is the trait of the local time, and `Utc` the zone without an offset.
+- For a package that adds functions SQLite has built in, such as those of JSON: `FunctionDefinition::built_in_scalar` and
+  `built_in_aggregate` define one with `FunctionProperties::BUILT_IN`, the aggregate over a `WindowAccumulator`, which
+  serves a group and the frame of a window alike. `argument` gives an argument of a call, `utf8_text_of` reads a value as
+  a text in UTF-8, and `c_text_argument` an argument so up to its first NUL. `text_value` and `blob_value` make the value
+  of a function under the limit, and `append_character` writes a character in UTF-8 as SQLite does, a surrogate too.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `FunctionDefinition`, `Implementation`,
 `ScalarForms`, `FunctionSettings`, and `FunctionRegistry` hold functions or a time zone, so they have no comparison.
