@@ -65,13 +65,11 @@ const equalRowsPattern = /, .*(?:=|IS|IS NOT DISTINCT FROM) \(.*, /u;
 
 // Left out until the planner searches the terms of a row value: SQLite asks for rows that are equal behind the other
 // terms, by one term for each column. exprAnalyze in whereexpr.c.
-// Left out until sqlite_schema does it: a test for NULL of a column that is NOT NULL is a constant in WHERE, which
-// SQLite asks for first. resolveExprStep in resolve.c.
 // Left out until the planner puts the constants of equalities into the other terms, where a call can then fail that no
 // row reaches, as in rowid = 1 AND json_extract(+oid, 'bad'). propagateConstants in select.c.
 const canFailInOtherOrder = (condition) =>
 {
-  const canMove = / AND /u.test(condition) && (equalityPattern.test(condition) || /NULL/u.test(condition));
+  const canMove = / AND /u.test(condition) && equalityPattern.test(condition);
 
   return failingCallPattern.test(condition) && (canMove || equalRowsPattern.test(condition));
 };
