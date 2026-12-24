@@ -26,6 +26,7 @@ const FEWEST_OF_A_KIND = 0.1;
 // Of the damaged schemas both refuse, the share for which SQLite may name another fault than the package. It looks names
 // up while it still parses, and so finds a wrong name before a wrong word behind it.
 const MOST_OTHER_FAULTS = 0.015;
+const MODULE_FAULT_PATTERN = /vtable constructor failed: |invalid fts5 file format /u;
 
 const moduleStatement = 'CREATE VIRTUAL TABLE f USING fts5(a, b)';
 // A row that no statement writes, since sqlite3 creates no table of a module it does not have.
@@ -187,7 +188,7 @@ const findDifference = (subject, answers, encoding) =>
   );
 
   // The module of the test program does not look at the tables behind its own.
-  if (sqliteText.includes('vtable constructor failed: ')) return [];
+  if (MODULE_FAULT_PATTERN.test(sqliteText)) return [];
 
   return sqliteText === packageText ? [] : [`${subject}\nsqlite3: ${sqliteText}\npackage: ${packageText}`];
 };
