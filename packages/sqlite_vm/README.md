@@ -174,8 +174,16 @@ a part of a module or what the machine lends to one.
   program writes out itself, as in SQLite.
 - `DeleteKey` finds the entry of a row also where a computed column has another value in it than the row gives now, by
   the other columns and the rowid behind them. So its key has a value for each column of such an index, and `build`
-  refuses a shorter one. `build` does not see a computed column that is declared as a stored one: there such an entry is
-  `VmError::MissingKey`, as one that is not there.
+  refuses a shorter one. This ends after the first 64 columns of the key, as the mask of SQLite does: a computed column
+  behind them counts as a stored one, for `build` too. `build` does not see a computed column that is declared as a
+  stored one: there such an entry is `VmError::MissingKey`, as one that is not there.
+- A UNIQUE index whose key is known to be never NULL, `Uniqueness::has_no_nulls` of `sqlite_schema`, is declared without
+  a computed column, also over an expression or a virtual column, and its `DeleteKey` has the columns of the key without
+  the rowid. That gives the answers of SQLite, whose `OP_IdxDelete` has the same key there: an entry under another value
+  than the row gives now is `VmError::MissingKey`, and where another row has its entry under that value, that one goes.
+- `DeleteKey` with `may_be_missing` passes over a missing entry. A program sets it under `PRAGMA writable_schema`
+  without the defensive mode, by which SQLite takes out a row whose index is damaged. An entry that is damaged itself is
+  an error all the same.
 - `PinCursor` holds a cursor on its entry while triggers run, as an UPDATE does that replaces a row. A change of its
   tree through another cursor, one of another statement among them, is `VmError::TreePinned` until `UnpinCursor`. A
   cursor that closes, as each does once its statement ends or fails, lets go of its tree.
