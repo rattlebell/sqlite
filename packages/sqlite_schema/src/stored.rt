@@ -19,7 +19,9 @@ use crate::define::{
 };
 use crate::definition::index::Index;
 use crate::definition::names::{known_text, NameKey, NamedList};
-use crate::definition::schema::{schema_table_name, schema_table_names, DatabaseSchema, SchemaHeader, SchemaRow};
+use crate::definition::schema::{
+    schema_table_name, schema_table_names, DatabaseAccess, DatabaseSchema, OpenDatabase, SchemaHeader, SchemaRow,
+};
 use crate::definition::table::{Relation, RelationKind, Table};
 use crate::definition::trigger::Trigger;
 use crate::environment::Environment;
@@ -28,25 +30,25 @@ use crate::error::name::NameFault;
 use crate::error::{SchemaError, SchemaErrorKind};
 use crate::protection::is_kept_shadow;
 
-/// How many tables, indexes, and triggers a schema may have, `SQLITE_MAX_SCHEMA`.
-const OBJECT_LIMIT: usize = 10_000_000;
-
 impl DatabaseSchema {
-    /// The schema of a database, which statements call `name`, from the rows of its schema table, in the order of their
-    /// rowids, and from its header. A row that is damaged is an `Err` with the words of SQLite, unless the settings let a
-    /// schema be read past it: then it defines nothing, and `damaged_rows` has its rowid.
+    /// The schema of a database from the rows of its schema table, in the order of their rowids, and from its header. A row
+    /// that is damaged is an `Err` with the words of SQLite, unless the settings let a schema be read past it: then
+    /// `damaged_rows` has its rowid. Such a row defines nothing, but for one whose root is no page of the file, or behind
+    /// whose statement more text stands: its object is there, and a wrong root is an error once something opens the tree.
+    ///
+    /// Of a database that can only be read, the triggers and the CHECKs are left out, so that what is wrong with them is
+    /// no fault either.
     ///
     /// SQLite takes a table or an index whose root is 0, and an index whose root is page 1, which cannot be its tree.
     /// Here both are damage.
     pub fn from_rows(
-        database: DatabaseId,
-        name: Text,
+        database: OpenDatabase,
         rows: Vec<SchemaRow>,
         header: SchemaHeader,
         environment: &Environment<'_>,
     ) -> Result<DatabaseSchema, SchemaError> {
-        let empty = DatabaseSchema::empty(database, name, header);
-        empty.with_rows(rows, environment, |row, detail| {
+        let empty = DatabaseSchema::empty(database, header);
+        empty.with_rows(rows, environment, ReadMoment::BeforeStatements, |row, detail| {
             SchemaErrorKind::Malformed { name: row.name.clone(), detail: detail.map(Box::new) }.into()
         })
     }
@@ -58,20 +60,20 @@ impl DatabaseSchema {
         mut self,
         rows: Vec<SchemaRow>,
         environment: &Environment<'_>,
+        moment: ReadMoment,
         describe: impl Fn(&SchemaRow, Option<SchemaErrorKind>) -> SchemaError,
     ) -> Result<DatabaseSchema, SchemaError> {
         let mut damaged_rows = Vec::new();
-        let mut reader = SchemaReader::new(&self, environment);
-        for row in &rows {
+        let mut reader = SchemaReader::new(&self, environment, moment);
+        reader.check_size()?;
+        for row in rows.iter().filter(|row| self.access == DatabaseAccess::ReadWrite || is_read_without_writing(row)) {
             match reader.read(row) {
                 Ok(()) => {}
                 Err(RowFault::Unbounded(error)) => return Err(error),
                 Err(RowFault::Damaged(_)) if environment.settings.allows_schema_writes => damaged_rows.push(row.rowid),
                 Err(RowFault::Damaged(detail)) => return Err(describe(row, detail)),
             }
-            if reader.object_count() > OBJECT_LIMIT {
-                return Err(DefinitionFault::TooManyObjects.into());
-            }
+            reader.check_size()?;
         }
         (self.relations, self.indexes, self.triggers) = reader.finish();
         if let Some(schema_table) = self.relations.values().first() {
@@ -83,6 +85,16 @@ impl DatabaseSchema {
         self.damaged_rows = damaged_rows;
         Ok(self)
     }
+}
+
+/// Who reads the rows, which decides whether defensive mode keeps the tables of a module from the triggers in them.
+/// `sqlite3ReadOnlyShadowTables` in `build.c`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadMoment {
+    /// Whoever wants to prepare a statement over them.
+    BeforeStatements,
+    /// ALTER TABLE, which reads them again while it runs. From a statement that runs nothing is kept.
+    WithinStatement,
 }
 
 /// Why a row defines nothing.
@@ -113,8 +125,10 @@ impl From<DefinitionFault> for RowFault {
 struct SchemaReader<'a> {
     database: DatabaseId,
     name: &'a Text,
+    access: DatabaseAccess,
     header: SchemaHeader,
     environment: &'a Environment<'a>,
+    moment: ReadMoment,
     /// The schema table first, then in the order of their rows.
     relations: Vec<StoredRelation>,
     relation_places: BTreeMap<NameKey, usize>,
@@ -123,6 +137,8 @@ struct SchemaReader<'a> {
     indexes: Vec<StoredIndex>,
     index_places: BTreeMap<NameKey, usize>,
     triggers: Vec<Arc<Trigger>>,
+    /// The names of those whose table is in this database. A temporary trigger that lost its table in another one leaves
+    /// its name to the next, so its name is not here.
     trigger_names: BTreeSet<NameKey>,
     /// The roots of the indexes, each with the place of its table, since no two indexes of a table may share one.
     roots: BTreeSet<(usize, PageNumber)>,
@@ -156,7 +172,11 @@ struct StoredIndex {
 
 impl<'a> SchemaReader<'a> {
     /// The reader of a schema that has nothing but its schema table yet.
-    fn new(empty: &'a DatabaseSchema, environment: &'a Environment<'a>) -> SchemaReader<'a> {
+    fn new(
+        empty: &'a DatabaseSchema,
+        environment: &'a Environment<'a>,
+        moment: ReadMoment,
+    ) -> SchemaReader<'a> {
         let names = schema_table_names(empty.database);
         let (schema_table, tables) = match &empty.schema_table {
             Relation::Table(table) => (StoredRelation::Table(0), vec![StoredTable::new((**table).clone(), Vec::new())]),
@@ -165,8 +185,10 @@ impl<'a> SchemaReader<'a> {
         SchemaReader {
             database: empty.database,
             name: &empty.name,
+            access: empty.access,
             header: empty.header,
             environment,
+            moment,
             relations: vec![schema_table],
             relation_places: names.iter().map(|name| (NameKey::new(&known_text(name)), 0)).collect(),
             tables,
@@ -183,13 +205,19 @@ impl<'a> SchemaReader<'a> {
         self.database == DatabaseId::TEMPORARY
     }
 
-    fn object_count(&self) -> usize {
-        self.relations.len() + self.indexes.len() + self.triggers.len()
+    /// Refuses more objects than the settings allow, of which the schema table is the first.
+    fn check_size(&self) -> Result<(), DefinitionFault> {
+        let count = self.relations.len() + self.indexes.len() + self.triggers.len();
+        if count > self.environment.settings.schema_objects as usize {
+            return Err(DefinitionFault::TooManyObjects);
+        }
+        Ok(())
     }
 
-    /// Takes in what a row defines, or nothing of it. `sqlite3InitCallback` in `prepare.c`.
+    /// Takes in what a row defines. A row with a wrong root or with more than one statement is damaged, and defines its
+    /// object all the same. `sqlite3InitCallback` in `prepare.c`.
     fn read(&mut self, row: &SchemaRow) -> Result<(), RowFault> {
-        let root = row.root.ok_or(MISMATCH)?;
+        let root = StoredRoot::new(row.root.ok_or(MISMATCH)?, self.header.page_count);
         let Some(sql) = row.sql.as_ref().filter(|sql| !sql.as_bytes().is_empty()) else {
             let name = row.name.as_ref().ok_or(MISMATCH)?;
             return self.read_constraint_index(name, root);
@@ -197,11 +225,18 @@ impl<'a> SchemaReader<'a> {
         if !matches!(sql.as_bytes(), [b'c' | b'C', b'r' | b'R', ..]) {
             return Err(MISMATCH);
         }
-        let root = self.page_of(root)?;
-        let parsed = self.environment.parse(sql.as_bytes(), TextSource::StoredSchema)?;
-        if parsed.tail < sql.as_bytes().len() {
-            return Err(MISMATCH);
+        match self.read_statement(row, root.page, sql) {
+            Err(RowFault::Unbounded(error)) => Err(RowFault::Unbounded(error)),
+            // SQLite looks at the root first, so its fault is the one that is told.
+            _ if !root.is_within_file => Err(DefinitionFault::InvalidRoot.into()),
+            Ok(end) if end < sql.as_bytes().len() => Err(MISMATCH),
+            read => read.map(|_| ()),
         }
+    }
+
+    /// Takes in what the first statement of a row defines, and gives the end of that statement.
+    fn read_statement(&mut self, row: &SchemaRow, root: Option<PageNumber>, sql: &Text) -> Result<usize, RowFault> {
+        let parsed = self.environment.parse(sql.as_bytes(), TextSource::StoredSchema)?;
         let context = DefinitionContext {
             environment: *self.environment,
             database: self.database,
@@ -209,6 +244,7 @@ impl<'a> SchemaReader<'a> {
             sql,
             source: TextSource::StoredSchema,
             is_renaming: false,
+            reads_checks: self.access == DatabaseAccess::ReadWrite,
             format: self.header.format,
             catalog: None,
         };
@@ -219,15 +255,8 @@ impl<'a> SchemaReader<'a> {
             Some(StatementKind::CreateIndex(create)) => self.read_index(row, root, &create, &context),
             Some(StatementKind::CreateTrigger(create)) => self.read_trigger(row, &create, &context),
             _ => Err(MISMATCH),
-        }
-    }
-
-    /// The page of a root, or `None` for 0.
-    fn page_of(&self, root: i64) -> Result<Option<PageNumber>, DefinitionFault> {
-        match u32::try_from(root) {
-            Ok(number) if number <= self.header.page_count => Ok(PageNumber::new(number)),
-            _ => Err(DefinitionFault::InvalidRoot),
-        }
+        }?;
+        Ok(parsed.tail)
     }
 
     fn read_table(
@@ -243,9 +272,6 @@ impl<'a> SchemaReader<'a> {
         // SQLite stores AS SELECT with the columns of the result.
         if matches!(create.body, TableBody::Select(_)) {
             return Err(MISMATCH);
-        }
-        if root.is_none() {
-            return Err(DefinitionFault::InvalidRoot.into());
         }
         let table = define_table(create, root, context)?;
         for index in &table.indexes {
@@ -265,7 +291,7 @@ impl<'a> SchemaReader<'a> {
         }
         self.add_relation(NameKey::new(&table.name), StoredRelation::Table(place));
         self.tables.push(StoredTable::new(table, constraint_indexes));
-        Ok(())
+        if root.is_none() { Err(DefinitionFault::InvalidRoot.into()) } else { Ok(()) }
     }
 
     fn read_virtual_table(
@@ -326,31 +352,38 @@ impl<'a> SchemaReader<'a> {
         }
         let StoredTable { table, own_columns, .. } = &mut self.tables[place];
         let own_columns = own_columns.get_or_insert_with(|| OwnColumns::new(table));
+        let root = index_root(root);
         let index = define_index_over(create, table, own_columns, root, context)?;
         self.index_copies.add_index(table, &index)?;
-        self.check_index_root(place, root, None)?;
-        let index = self.add_index(Arc::new(index), place);
-        self.tables[place].statement_indexes.push(index);
-        Ok(())
-    }
-
-    /// Gives the index of a constraint the root of its row, which has no text.
-    fn read_constraint_index(&mut self, name: &Text, root: i64) -> Result<(), RowFault> {
-        let place = self.index_places.get(&NameKey::new(name)).copied().ok_or(DefinitionFault::OrphanIndex)?;
-        let root = self.page_of(root)?;
-        let StoredIndex { index, table, root: old_root } = &self.indexes[place];
-        let (table, old_root) = (*table, *old_root);
-        // The key of a table WITHOUT ROWID is the tree of the table, whatever another row says.
-        if self.tables[table].table.is_own_tree(index) && root != old_root {
+        if root.is_some_and(|root| self.roots.contains(&(place, root))) {
             return Err(DefinitionFault::InvalidRoot.into());
         }
-        self.check_index_root(table, root, old_root)?;
+        let index = self.add_index(Arc::new(index), place);
+        self.tables[place].statement_indexes.push(index);
+        if root.is_none() { Err(DefinitionFault::InvalidRoot.into()) } else { Ok(()) }
+    }
+
+    /// Gives the index of a constraint the root of its row, which has no text, also where that root is wrong.
+    fn read_constraint_index(&mut self, name: &Text, root: StoredRoot) -> Result<(), RowFault> {
+        let place = self.index_places.get(&NameKey::new(name)).copied().ok_or(DefinitionFault::OrphanIndex)?;
+        let StoredIndex { index, table, root: old_root } = &self.indexes[place];
+        let (table, old_root) = (*table, *old_root);
+        let is_own_tree = self.tables[table].table.is_own_tree(index);
+        let new_root = index_root(root.page);
+        if new_root == old_root && new_root.is_some() && root.is_within_file {
+            return Ok(());
+        }
+        // The key of a table WITHOUT ROWID is the tree of the table, whatever another row says.
+        if is_own_tree {
+            return Err(DefinitionFault::InvalidRoot.into());
+        }
         if let Some(old_root) = old_root {
             self.roots.remove(&(table, old_root));
         }
-        self.roots.extend(root.map(|root| (table, root)));
-        self.indexes[place].root = root;
-        Ok(())
+        self.indexes[place].root = new_root;
+        // No two indexes of a table may share a tree. `sqlite3IndexHasDuplicateRootPage` in `prepare.c`.
+        let is_free = new_root.is_some_and(|root| self.roots.insert((table, root)));
+        if is_free && root.is_within_file { Ok(()) } else { Err(DefinitionFault::InvalidRoot.into()) }
     }
 
     fn read_trigger(
@@ -379,19 +412,21 @@ impl<'a> SchemaReader<'a> {
         // forgets it where there is none, or where that table can have no such trigger, since another program may have
         // dropped the table. What is here it forgets likewise.
         if let Some(kind) = kind {
-            let is_kept = is_kept_shadow(self.environment, target, |owner| match self.find_relation(owner)? {
+            let find = |owner: &Text| match self.find_relation(owner)? {
                 StoredRelation::Table(_) => None,
                 StoredRelation::Other(relation) => Some(relation),
-            });
+            };
+            let is_kept = self.moment == ReadMoment::BeforeStatements && is_kept_shadow(self.environment, target, find);
             match check_trigger_target(create, kind, is_kept, context) {
                 Ok(()) => {}
                 Err(fault) if self.is_temporary() && fault != DefinitionFault::TriggerOnSystemTable => return Ok(()),
                 Err(fault) => return Err(fault.into()),
             }
         }
-        let trigger = define_trigger(create, context)?;
-        self.trigger_names.insert(NameKey::new(name));
-        self.triggers.push(Arc::new(trigger));
+        if kind.is_some() {
+            self.trigger_names.insert(NameKey::new(name));
+        }
+        self.triggers.push(Arc::new(define_trigger(create, kind.is_some(), context)?));
         Ok(())
     }
 
@@ -440,21 +475,6 @@ impl<'a> SchemaReader<'a> {
         };
         let is_sound = row.names_kind(kind) && is_equal(&row.name, name) && is_equal(&row.table_name, table);
         if is_sound || self.environment.settings.is_schema_writable() { Ok(()) } else { Err(MISMATCH) }
-    }
-
-    /// Refuses a root that no index can have, or that another index of the table has. `old_root` is what the index had so
-    /// far. `sqlite3IndexHasDuplicateRootPage` in `prepare.c`.
-    fn check_index_root(
-        &self,
-        table: usize,
-        root: Option<PageNumber>,
-        old_root: Option<PageNumber>,
-    ) -> Result<(), DefinitionFault> {
-        let is_free = |root| Some(root) == old_root || !self.roots.contains(&(table, root));
-        match root {
-            Some(root) if root != PageNumber::FIRST && is_free(root) => Ok(()),
-            _ => Err(DefinitionFault::InvalidRoot),
-        }
     }
 
     fn missing_table(&self, table: &Text) -> RowFault {
@@ -522,6 +542,35 @@ impl StoredIndex {
         index.root = self.root;
         Arc::new(index)
     }
+}
+
+/// Whether a row counts in a database that can only be read. `sqlite3InitOne` in `prepare.c` asks for those with
+/// `type<>'trigger'`, which holds for no NULL.
+fn is_read_without_writing(row: &SchemaRow) -> bool {
+    row.kind.as_ref().is_some_and(|kind| kind.as_bytes() != b"trigger")
+}
+
+/// The root that a row names.
+#[derive(Clone, Copy)]
+struct StoredRoot {
+    /// The page, or `None` for 0 and for what is no number of a page.
+    page: Option<PageNumber>,
+    /// Whether the file has the page. 0 stands for no tree, and passes.
+    is_within_file: bool,
+}
+
+impl StoredRoot {
+    fn new(root: i64, page_count: u32) -> StoredRoot {
+        match u32::try_from(root) {
+            Ok(number) => StoredRoot { page: PageNumber::new(number), is_within_file: number <= page_count },
+            Err(_) => StoredRoot { page: None, is_within_file: false },
+        }
+    }
+}
+
+/// The root of an index, which cannot begin at the first page, where the schema table does.
+fn index_root(root: Option<PageNumber>) -> Option<PageNumber> {
+    root.filter(|root| *root != PageNumber::FIRST)
 }
 
 /// The name of an object in a stored text, which names no database.

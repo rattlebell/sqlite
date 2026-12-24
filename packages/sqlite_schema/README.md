@@ -19,8 +19,8 @@ use std::sync::Arc;
 use rattlebell__sqlite_format::{SchemaFormat, TextEncoding};
 use rattlebell__sqlite_functions::{FunctionRegistry, FunctionSettings};
 use rattlebell__sqlite_schema::{
-    prepare, BoundStatement, BuiltInCollations, Catalog, DatabaseSchema, Environment, NoModules, SchemaHeader, SchemaRow,
-    SchemaSettings,
+    prepare, BoundStatement, BuiltInCollations, Catalog, DatabaseAccess, DatabaseSchema, Environment, NoModules,
+    OpenDatabase, SchemaHeader, SchemaRow, SchemaSettings,
 };
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::DatabaseId;
@@ -49,9 +49,10 @@ let rows = vec![
 ];
 let format = SchemaFormat::new(4).unwrap();
 let header = SchemaHeader { cookie: 1, format, encoding: TextEncoding::Utf8, page_count: 3 };
-let [main, temporary] = ["main", "temp"].map(|name| Text::new(name).unwrap());
-let main = DatabaseSchema::from_rows(DatabaseId::MAIN, main, rows, header, &environment).unwrap();
-let temporary = DatabaseSchema::empty(DatabaseId::TEMPORARY, temporary, header);
+let [main, temporary] = [(DatabaseId::MAIN, "main"), (DatabaseId::TEMPORARY, "temp")]
+    .map(|(id, name)| OpenDatabase { id, name: Text::new(name).unwrap(), access: DatabaseAccess::ReadWrite });
+let main = DatabaseSchema::from_rows(main, rows, header, &environment).unwrap();
+let temporary = DatabaseSchema::empty(temporary, header);
 let catalog = Catalog::new(Arc::new(main), Arc::new(temporary));
 
 let query = prepare(b"SELECT * FROM t WHERE b = 'x'", &catalog, &environment).unwrap().statement.unwrap();
@@ -73,10 +74,11 @@ assert_eq!(plan.databases[0].cookie, 2);
 
 The schema:
 
-- `DatabaseSchema::from_rows(database, name, rows, header, &environment)` makes the schema of one database from the rows
-  of its schema table, and `read(&mut btree, database, name, &environment)` fetches them from the trees first. `empty`
-  is that of a database nothing was put into yet. It holds each `Table`, `View`, `VirtualTable`, `Index`, and `Trigger`,
-  and the `DatabaseId` it was made with.
+- `DatabaseSchema::from_rows(database, rows, header, &environment)` makes the schema of one database from the rows of its
+  schema table, and `read(&mut btree, database, &environment)` fetches them from the trees first. `empty` is that of a
+  database nothing was put into yet. It holds each `Table`, `View`, `VirtualTable`, `Index`, and `Trigger`.
+- `OpenDatabase` says which database that is: its `DatabaseId`, its name, and its `DatabaseAccess`. Of one that can only
+  be read, the triggers and the CHECK constraints are left out, as SQLite does.
 - `Catalog` holds the schemas of a connection, each under its own id: `new(main, temporary)`, `attach`, `detach`, and
   `replace`. `find_relation`, `find_index`, and `find_trigger` look a name up as SQLite does: in the temporary database
   first, then in the main one, then in those that are attached.
@@ -103,7 +105,8 @@ What the caller hands in, an `Environment`:
 - `Functions` finds the function of a call. The `FunctionRegistry` of `sqlite_functions` is one.
 - `Collations` finds a collation, the three of SQLite among them. `BuiltInCollations` finds these three alone.
 - `Modules` declares virtual tables. `DeclaredTable::parse` reads the CREATE TABLE a module declares its columns with.
-  `NoModules` is for a connection without any.
+  `NoModules` is for a connection without any. A table WITHOUT ROWID that takes writes needs a key of one column, else it
+  is `vtable constructor failed`.
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
 - `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
 
@@ -204,8 +207,10 @@ The values of a PRAGMA are not judged here either: `BoundStatement::Pragma` hand
 
 ## Limits
 
-Hostile input is an error, never a panic. Beside the limits of SQLite, which `SchemaSettings::limits` holds as far as
-the parser has them:
+Hostile input is an error, never a panic. `SchemaSettings` holds the limits of SQLite with its defaults: `limits` those
+of the parser, `trigger_depth` 1000, `trigger_steps` 65,000 statements in a trigger, `schema_objects` 10,000,000 in a
+database, and `common_table_sources` 50,000 sources before a statement reads one more common table, where 0 sets no
+limit. Beside them:
 
 - **The size of a bound statement.** A statement has at most 1,000,000 bound expressions and sources, with those of the
   views, common tables, and triggers it uses, else `TooLarge`. SQLite has no such bound: a dozen views that each read
@@ -213,7 +218,7 @@ the parser has them:
 - **The depth of a bound statement.** Expressions and queries nest at most 4000 levels, with those of the views, else
   `TreeTooDeep`, so that no walk over the tree overflows a stack of 8 MB.
 - **The size of a schema.** The rows of a schema table cannot be longer than its file. The copies of keys and names that
-  its indexes make take at most 100 MB, else `IndexesTooLarge`, and it has at most 10,000,000 objects.
+  its indexes make take at most 100 MB, else `IndexesTooLarge`.
 - Every map over names is an ordered one, so no choice of names makes a lookup slow.
 
 ## What differs from SQLite
@@ -246,12 +251,12 @@ the parser has them:
   SQLite takes both where it copies the rows of a whole table at once, and then ignores what it did not read.
 - **A subquery in the target of ON CONFLICT** has the authorizer asked for a SELECT. SQLite only compares the target.
 - **Damaged roots.** A table or an index with the root 0, or an index with the root 1, is `invalid rootpage`. SQLite
-  takes it, and fails later or reads the wrong tree.
+  takes it, and fails later or reads the wrong tree. Under `writable_schema` the object is there without a root.
 - **Names in broken UTF-16** hold U+FFFD for a surrogate without its other half.
 - **A result column whose name is there three times already** gets the next number that is free. SQLite takes a random
   one.
-- **A temporary trigger on a bare table name** follows that name whenever a schema is read. SQLite keeps the table it
-  had until it reads the temporary schema again.
+- **A temporary trigger on a bare name of a table in another database** follows that name whenever a schema is read.
+  SQLite keeps the table it had until it reads the temporary schema again.
 - **Five or more temporary triggers on tables of other databases** run in the order they were made. SQLite takes the
   order of its hash table.
 - **`PRAGMA table_list`** has its rows in the order of the catalog, where SQLite has that of its hash table.

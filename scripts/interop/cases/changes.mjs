@@ -55,6 +55,18 @@ const moduleRefusals = [
     creations: ['CREATE TABLE t(a)', 'CREATE VIRTUAL TABLE f USING fts5(a)', `CREATE INDEX "g'_idx" ON t(a)`],
     statement: `ALTER TABLE f RENAME TO "g'"`,
   },
+  {
+    creations: ['CREATE VIRTUAL TABLE f USING fts5(a)', 'CREATE TABLE g_idx(a)'],
+    statement: 'ALTER TABLE f RENAME TO g',
+  },
+  {
+    creations: ['CREATE VIRTUAL TABLE f USING fts5(a)', 'CREATE VIEW g_config AS SELECT 1'],
+    statement: 'ALTER TABLE f RENAME TO g',
+  },
+  {
+    creations: ['CREATE VIRTUAL TABLE f USING fts5(a)'],
+    statement: 'ALTER TABLE f RENAME TO sqlite',
+  },
 ];
 
 const loadDatabases = async (session) =>

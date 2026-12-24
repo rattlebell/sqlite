@@ -14,7 +14,8 @@ use crate::catalog::Catalog;
 use crate::definition::index::{Index, IndexOrigin, IndexTerm, IndexValue};
 use crate::definition::names::is_named;
 use crate::definition::schema::{database_of_schema_table, schema_table_names};
-use crate::definition::table::{Column, ColumnValue, Relation, RowKey, Table};
+use crate::definition::table::{Column, ColumnIndex, ColumnValue, Relation, RowKey, Table};
+use crate::definition::virtual_table::DeclaredTable;
 use crate::environment::Environment;
 use crate::error::SchemaError;
 use crate::protection::Protection;
@@ -86,8 +87,8 @@ pub fn read_schema_pragma(
         (SchemaPragma::TableInfo, Some(name)) => reader.table_info(name)?,
         (SchemaPragma::TableExtendedInfo, Some(name)) => reader.table_extended_info(name)?,
         (SchemaPragma::IndexList, Some(name)) => reader.index_list(name),
-        (SchemaPragma::IndexInfo, Some(name)) => reader.index_info(name),
-        (SchemaPragma::IndexExtendedInfo, Some(name)) => reader.index_extended_info(name),
+        (SchemaPragma::IndexInfo, Some(name)) => reader.index_info(name)?,
+        (SchemaPragma::IndexExtendedInfo, Some(name)) => reader.index_extended_info(name)?,
         (SchemaPragma::ForeignKeyList, Some(name)) => reader.foreign_key_list(name),
     };
     Ok(PragmaRows { columns: column_names(pragma), rows })
@@ -204,14 +205,18 @@ impl<'a> Reader<'a> {
     /// None for a name that nothing has.
     fn columns_of(&self, name: &Text) -> Result<Vec<ColumnReport>, SchemaError> {
         let Some((database, relation)) = self.find_relation(name) else {
-            let eponymous = self.environment.modules.find_eponymous(name);
-            return Ok(eponymous.map_or(Vec::new(), |module_table| columns_of_table(module_table.declared.table())));
+            let eponymous = self.environment.find_eponymous(name)?;
+            return Ok(eponymous.map_or(Vec::new(), |module_table| columns_of_declared(&module_table.declared)));
         };
-        if let Relation::View(view) = relation {
-            let columns = self.binder().view_columns(database, view)?;
-            return Ok(columns.iter().map(ColumnReport::of_view).collect());
-        }
-        Ok(self.table_of(database, relation)?.map_or(Vec::new(), |table| columns_of_table(&table)))
+        Ok(match relation {
+            Relation::Table(table) => columns_of_table(table, table.primary_key_columns()),
+            Relation::View(view) => {
+                self.binder().view_columns(database, view)?.iter().map(ColumnReport::of_view).collect()
+            }
+            Relation::Virtual(table) => {
+                columns_of_declared(&self.binder().declare_virtual_table(database, table)?.declared)
+            }
+        })
     }
 
     /// The table that something of the schema is, which for a virtual one is what its module declares, or `None` for a
@@ -301,16 +306,16 @@ impl<'a> Reader<'a> {
         rows.collect()
     }
 
-    fn index_info(&self, name: &Text) -> Vec<Vec<Value>> {
-        let Some((table, index)) = self.find_index(name) else {
-            return Vec::new();
+    fn index_info(&self, name: &Text) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let Some((table, index)) = self.find_index(name)? else {
+            return Ok(Vec::new());
         };
-        index.key.iter().zip(0..).map(|(term, place)| describe_term(&table, term, place)).collect()
+        Ok(index.key.iter().zip(0..).map(|(term, place)| describe_term(&table, term, place)).collect())
     }
 
-    fn index_extended_info(&self, name: &Text) -> Vec<Vec<Value>> {
-        let Some((table, index)) = self.find_index(name) else {
-            return Vec::new();
+    fn index_extended_info(&self, name: &Text) -> Result<Vec<Vec<Value>>, SchemaError> {
+        let Some((table, index)) = self.find_index(name)? else {
+            return Ok(Vec::new());
         };
         let key = index.key.iter().map(|term| (term, true));
         let payload = index.payload.iter().map(|term| (term, false));
@@ -321,25 +326,27 @@ impl<'a> Reader<'a> {
             row.push(flag(is_key));
             row
         });
-        rows.collect()
+        Ok(rows.collect())
     }
 
     /// An index with its table, or the key of a table WITHOUT ROWID of this name.
-    fn find_index(&self, name: &Text) -> Option<(Arc<Table>, Arc<Index>)> {
-        let database = self.database_name()?;
+    fn find_index(&self, name: &Text) -> Result<Option<(Arc<Table>, Arc<Index>)>, SchemaError> {
+        let Some(database) = self.database_name() else {
+            return Ok(None);
+        };
         if let Some((owner, index)) = self.catalog.find_index(database, name) {
-            let table = self.catalog.schema(owner)?.find_table(&index.table)?;
-            return Some((table.clone(), index.clone()));
+            let table = self.catalog.schema(owner).and_then(|schema| schema.find_table(&index.table));
+            return Ok(table.map(|table| (table.clone(), index.clone())));
         }
         let table = match self.find_relation(name) {
-            Some((database, relation)) => self.table_of(database, relation).ok()??,
-            None => self.environment.modules.find_eponymous(name)?.declared.table().clone(),
+            // SQLite asks no module for a table of the schema here, so none refuses it.
+            Some((database, relation)) => self.table_of(database, relation).ok().flatten(),
+            None => self.environment.find_eponymous(name)?.map(|module_table| module_table.declared.table().clone()),
         };
-        let index = match &table.key {
-            RowKey::PrimaryKey(index) => index.clone(),
-            RowKey::Rowid { .. } => return None,
-        };
-        Some((table, index))
+        Ok(table.and_then(|table| match &table.key {
+            RowKey::PrimaryKey(index) => Some((table.clone(), index.clone())),
+            RowKey::Rowid { .. } => None,
+        }))
     }
 
     fn foreign_key_list(&self, name: &Text) -> Vec<Vec<Value>> {
@@ -382,21 +389,26 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn columns_of_table(table: &Table) -> Vec<ColumnReport> {
-    let key_places = key_places_of(table);
-    table.columns.iter().zip(key_places).map(|(column, place)| ColumnReport::of_table(column, place)).collect()
+fn columns_of_declared(declared: &DeclaredTable) -> Vec<ColumnReport> {
+    let table = declared.table();
+    columns_of_table(table, table.primary_key_columns().chain(declared.integer_key()))
 }
 
-/// For each column of a table its place in the primary key from 1 on, or 0. Of a column that stands there twice, the
-/// first place counts.
-fn key_places_of(table: &Table) -> Vec<i64> {
+/// The columns of a table with the places of `key` in them, from 1 on. Of a column that stands in the key twice, the first
+/// place counts. SQLite looks no further than the key has places for each column once, so a column that comes behind so
+/// many repetitions gets the place after them.
+fn columns_of_table(table: &Table, key: impl Iterator<Item = ColumnIndex>) -> Vec<ColumnReport> {
+    let last_place = table.columns.len() + 1;
     let mut places = vec![0; table.columns.len()];
-    for (column, place) in table.primary_key_columns().zip(1..) {
+    for (column, place) in key.zip(1..) {
         if let Some(known @ 0) = places.get_mut(column.position()) {
-            *known = place;
+            *known = last_place.min(place);
         }
     }
-    places
+    let reports = table.columns.iter().zip(places).map(|(column, place)| {
+        ColumnReport::of_table(column, i64::try_from(place).unwrap_or(i64::MAX))
+    });
+    reports.collect()
 }
 
 /// The columns that both pragmas of an index have.

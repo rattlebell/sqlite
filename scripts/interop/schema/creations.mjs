@@ -69,6 +69,7 @@ const buildTableConstraint = (random, table, objects) =>
   return random.pickFrom([
     ['UNIQUE', '(', column(), 'COLLATE', 'nocase', ')'],
     ['PRIMARY KEY', '(', column(), 'DESC', ')'],
+    ['PRIMARY KEY', '(', column(), ',', column(), ',', column(), ',', column(), ')'],
     ['CHECK', '(', ...buildCondition(random, table, writeName(random, table.name)), ')'],
     ['FOREIGN KEY', '(', column(), ')', 'REFERENCES', writeName(random, parent.name),
       ...maybe(random, ['ON DELETE CASCADE'])],
