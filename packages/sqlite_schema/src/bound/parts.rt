@@ -8,10 +8,13 @@ use std::sync::Arc;
 
 use crate::bound::expression::{
     BoundAggregate, BoundBetween, BoundBranch, BoundCall, BoundCase, BoundComparison, BoundExpression,
-    BoundExpressionKind, BoundFrame, BoundFrameBound, BoundIn, BoundInSet, BoundRaise, BoundSubquery, BoundWindow,
-    BoundWindowCall, SortTerm,
+    BoundExpressionKind, BoundFrame, BoundFrameBound, BoundIn, BoundInSet, BoundMissingCall, BoundRaise, BoundSubquery,
+    BoundWindow, BoundWindowCall, SortTerm,
 };
-use crate::bound::query::{BoundCore, BoundSelect, BoundSourceKind, OrderedValue};
+use crate::bound::query::{
+    cores_of, BoundCompound, BoundCore, BoundLimit, BoundQuery, BoundSelect, BoundSource, BoundSourceKind, OrderedValue,
+    ResultOrder,
+};
 use crate::depth::{AGGREGATE_LEVELS, CASE_LEVELS, OPERATION_LEVELS, SIMPLE_LEVELS, WINDOW_LEVELS};
 
 /// What `BoundExpression::try_map_parts` puts in place of the parts of an expression. `Q` is the form of the queries in
@@ -27,27 +30,35 @@ pub trait PartMap<Q, P> {
     fn map_subquery(&mut self, subquery: &BoundSubquery<Q>) -> Result<BoundSubquery<P>, Self::Stop>;
 }
 
+/// A part of a bound tree to look at.
+#[derive(Debug, Clone)]
+pub enum TreePart<'t, Q = BoundSelect> {
+    /// An expression.
+    Expression(&'t BoundExpression<Q>),
+    /// A query: that of an expression, or one behind FROM.
+    Query(&'t Q),
+}
+
 /// A part of a bound tree that a change can put another one in place of.
 #[derive(Debug)]
-pub enum TreePart<'t> {
+pub enum TreePartMut<'t> {
     /// An expression.
     Expression(&'t mut BoundExpression),
     /// A query: that of an expression, or one behind FROM.
     Query(&'t mut BoundSelect),
 }
 
-impl<Q> BoundExpression<Q> {
-    /// The expressions right below it in their order, without those of its query.
-    pub fn operands(&self) -> Vec<&BoundExpression<Q>> {
-        match &self.kind {
+/// The one list of what stands right below an expression, for the borrow of a kind and the type of its parts. `$open`
+/// borrows what is shared as the kind is borrowed, and `$window` gives the expressions of a window.
+macro_rules! parts_of_expression {
+    ($kind:expr, $part:ident, $open:path, $window:path) => {{
+        let mut parts = Vec::new();
+        match $kind {
             BoundExpressionKind::Literal(_)
             | BoundExpressionKind::Parameter(_)
             | BoundExpressionKind::Column(_)
-            | BoundExpressionKind::Exists(_)
-            | BoundExpressionKind::Subquery(_)
-            | BoundExpressionKind::MissingFunction { .. }
             | BoundExpressionKind::Refused(_)
-            | BoundExpressionKind::Raise(BoundRaise::Ignore) => Vec::new(),
+            | BoundExpressionKind::Raise(BoundRaise::Ignore) => {}
             BoundExpressionKind::Unary { operand, .. }
             | BoundExpressionKind::Negate(operand)
             | BoundExpressionKind::Plus(operand)
@@ -56,67 +67,162 @@ impl<Q> BoundExpression<Q> {
             | BoundExpressionKind::Collate(operand)
             | BoundExpressionKind::Raise(BoundRaise::Error { message: operand, .. })
             | BoundExpressionKind::Element { row: operand, .. }
-            | BoundExpressionKind::IfMatched { value: operand, .. } => vec![&**operand],
-            BoundExpressionKind::Binary { left, right, .. } => vec![&**left, &**right],
-            BoundExpressionKind::Comparison(comparison) => vec![&comparison.left, &comparison.right],
-            BoundExpressionKind::Between(between) => vec![&between.operand, &between.low, &between.high],
-            BoundExpressionKind::In(membership) => {
-                let values = match &membership.set {
-                    BoundInSet::List(values) => &values[..],
-                    BoundInSet::Query(_) => &[],
-                };
-                std::iter::once(&membership.operand).chain(values).collect()
+            | BoundExpressionKind::IfMatched { value: operand, .. } => {
+                parts.push($part::Expression($open(operand)));
             }
-            BoundExpressionKind::Call(call) => call.arguments.iter().collect(),
+            BoundExpressionKind::Binary { left, right, .. } => {
+                add(&mut parts, $part::Expression, [$open(left), $open(right)]);
+            }
+            BoundExpressionKind::Comparison(comparison) => {
+                let BoundComparison { left, right, .. } = $open(comparison);
+                add(&mut parts, $part::Expression, [left, right]);
+            }
+            BoundExpressionKind::Between(between) => {
+                let BoundBetween { operand, low, high, .. } = $open(between);
+                add(&mut parts, $part::Expression, [operand, low, high]);
+            }
+            BoundExpressionKind::In(membership) => {
+                let BoundIn { operand, set, .. } = $open(membership);
+                parts.push($part::Expression(operand));
+                match set {
+                    BoundInSet::List(values) => add(&mut parts, $part::Expression, values),
+                    BoundInSet::Query(subquery) => {
+                        let BoundSubquery { query, .. } = $open(subquery);
+                        parts.push($part::Query(query));
+                    }
+                }
+            }
+            BoundExpressionKind::Exists(subquery) | BoundExpressionKind::Subquery(subquery) => {
+                let BoundSubquery { query, .. } = $open(subquery);
+                parts.push($part::Query(query));
+            }
+            BoundExpressionKind::Call(call) => {
+                let BoundCall { arguments, .. } = $open(call);
+                add(&mut parts, $part::Expression, arguments);
+            }
+            BoundExpressionKind::MissingFunction(call) => {
+                let BoundMissingCall { arguments, .. } = $open(call);
+                add(&mut parts, $part::Expression, arguments);
+            }
             BoundExpressionKind::Aggregate(call) => {
-                call.arguments.iter().chain(values_of(&call.order_by)).chain(&call.filter).collect()
+                let BoundAggregate { arguments, order_by, filter, .. } = $open(call);
+                add(&mut parts, $part::Expression, arguments);
+                add(&mut parts, $part::Expression, values_of!(order_by));
+                add(&mut parts, $part::Expression, filter);
             }
             BoundExpressionKind::Window(call) => {
-                let window = &call.window;
-                let bounds = [&window.frame.start, &window.frame.end];
-                let distances = bounds.into_iter().filter_map(|bound| bound.distance());
-                let terms = values_of(&window.partition_by).chain(values_of(&window.order_by));
-                call.arguments.iter().chain(&call.filter).chain(terms).chain(distances).collect()
+                let BoundWindowCall { arguments, filter, window, .. } = $open(call);
+                add(&mut parts, $part::Expression, arguments);
+                add(&mut parts, $part::Expression, filter);
+                add(&mut parts, $part::Expression, $window($open(window)));
             }
             BoundExpressionKind::Case(case) => {
-                let branches = case.branches.iter().flat_map(|branch| [&branch.when, &branch.then]);
-                case.operand.iter().chain(branches).chain(&case.otherwise).collect()
+                let BoundCase { operand, branches, otherwise } = $open(case);
+                add(&mut parts, $part::Expression, operand);
+                for BoundBranch { when, then, .. } in branches {
+                    add(&mut parts, $part::Expression, [when, then]);
+                }
+                add(&mut parts, $part::Expression, otherwise);
             }
-            BoundExpressionKind::Row(values) => values.iter().collect(),
+            BoundExpressionKind::Row(values) => add(&mut parts, $part::Expression, values),
         }
+        parts
+    }};
+}
+
+/// The one list of the expressions of a window, for the borrow of the window. `$open` is that of `parts_of_expression`.
+macro_rules! expressions_of_window {
+    ($window:expr, $open:path) => {{
+        let BoundWindow { partition_by, order_by, frame: BoundFrame { start, end, .. } } = $window;
+        let mut expressions: Vec<_> = values_of!(partition_by).chain(values_of!(order_by)).collect();
+        for bound in [start, end] {
+            match bound {
+                BoundFrameBound::Preceding(distance) | BoundFrameBound::Following(distance) => {
+                    expressions.push($open(distance));
+                }
+                BoundFrameBound::Unbounded | BoundFrameBound::CurrentRow => {}
+            }
+        }
+        expressions
+    }};
+}
+
+/// The one list of what stands right in a query, for the borrow of the query and the type of its parts. `$open` is that
+/// of `parts_of_expression`.
+macro_rules! parts_of_query {
+    ($select:expr, $part:ident, $open:path) => {{
+        let mut parts = Vec::new();
+        let BoundSelect { first, compounds, order_by, limit, .. } = $select;
+        for core in cores_of!(first, compounds) {
+            let query = match core {
+                BoundCore::Values { rows, .. } => {
+                    for row in rows {
+                        add(&mut parts, $part::Expression, row);
+                    }
+                    continue;
+                }
+                BoundCore::Query(query) => query,
+            };
+            let BoundQuery { sources, results, filter, group_by, having, .. } = $open(query);
+            for BoundSource { conditions, kind, .. } in sources {
+                add(&mut parts, $part::Expression, conditions);
+                match kind {
+                    BoundSourceKind::Virtual { arguments, .. } => add(&mut parts, $part::Expression, arguments),
+                    BoundSourceKind::Query { query, .. } => parts.push($part::Query($open(query))),
+                    BoundSourceKind::Table { .. } | BoundSourceKind::Recursive(_) => {}
+                }
+            }
+            add(&mut parts, $part::Expression, results);
+            add(&mut parts, $part::Expression, filter);
+            add(&mut parts, $part::Expression, values_of!(group_by));
+            add(&mut parts, $part::Expression, having);
+        }
+        for ResultOrder { value, .. } in order_by {
+            match value {
+                OrderedValue::Expression(expression) => parts.push($part::Expression(expression)),
+                OrderedValue::Result(_) => {}
+            }
+        }
+        if let Some(BoundLimit { count, offset }) = limit {
+            parts.push($part::Expression(count));
+            add(&mut parts, $part::Expression, offset);
+        }
+        parts
+    }};
+}
+
+/// What borrowed terms order by.
+macro_rules! values_of {
+    ($terms:expr) => {
+        $terms.into_iter().map(|SortTerm { expression, .. }| expression)
+    };
+}
+
+fn add<E, P>(parts: &mut Vec<P>, part: impl Fn(E) -> P, expressions: impl IntoIterator<Item = E>) {
+    parts.extend(expressions.into_iter().map(part));
+}
+
+impl<Q> BoundExpression<Q> {
+    /// Its operands in their order, and its query behind them.
+    pub fn parts(&self) -> Vec<TreePart<'_, Q>> {
+        parts_of_expression!(&self.kind, TreePart, Arc::as_ref, BoundWindow::expressions)
+    }
+
+    /// The expressions right below it in their order, without those of its query.
+    pub fn operands(&self) -> Vec<&BoundExpression<Q>> {
+        let operands = self.parts().into_iter().filter_map(|part| match part {
+            TreePart::Expression(operand) => Some(operand),
+            TreePart::Query(_) => None,
+        });
+        operands.collect()
     }
 
     /// Its query, where it is one or looks into one.
-    pub fn subquery(&self) -> Option<&BoundSubquery<Q>> {
-        match &self.kind {
-            BoundExpressionKind::Exists(subquery) | BoundExpressionKind::Subquery(subquery) => Some(&**subquery),
-            BoundExpressionKind::In(membership) => match &membership.set {
-                BoundInSet::Query(subquery) => Some(&**subquery),
-                BoundInSet::List(_) => None,
-            },
-            BoundExpressionKind::Literal(_)
-            | BoundExpressionKind::Parameter(_)
-            | BoundExpressionKind::Column(_)
-            | BoundExpressionKind::Unary { .. }
-            | BoundExpressionKind::Negate(_)
-            | BoundExpressionKind::Plus(_)
-            | BoundExpressionKind::Binary { .. }
-            | BoundExpressionKind::Comparison(_)
-            | BoundExpressionKind::NullTest { .. }
-            | BoundExpressionKind::Between(_)
-            | BoundExpressionKind::Call(_)
-            | BoundExpressionKind::Aggregate(_)
-            | BoundExpressionKind::Window(_)
-            | BoundExpressionKind::MissingFunction { .. }
-            | BoundExpressionKind::Refused(_)
-            | BoundExpressionKind::Case(_)
-            | BoundExpressionKind::Cast { .. }
-            | BoundExpressionKind::Collate(_)
-            | BoundExpressionKind::Row(_)
-            | BoundExpressionKind::Raise(_)
-            | BoundExpressionKind::Element { .. }
-            | BoundExpressionKind::IfMatched { .. } => None,
-        }
+    pub fn subquery(&self) -> Option<&Q> {
+        self.parts().into_iter().find_map(|part| match part {
+            TreePart::Expression(_) => None,
+            TreePart::Query(query) => Some(query),
+        })
     }
 
     /// The levels it takes by itself, by the measure of `MAXIMUM_DEPTH`: as many as its binding. Those of its operands
@@ -132,7 +238,6 @@ impl<Q> BoundExpression<Q> {
             | BoundExpressionKind::NullTest { .. }
             | BoundExpressionKind::Exists(_)
             | BoundExpressionKind::Subquery(_)
-            | BoundExpressionKind::MissingFunction { .. }
             | BoundExpressionKind::Refused(_)
             | BoundExpressionKind::Cast { .. }
             | BoundExpressionKind::Collate(_)
@@ -144,6 +249,7 @@ impl<Q> BoundExpression<Q> {
             | BoundExpressionKind::Between(_)
             | BoundExpressionKind::In(_)
             | BoundExpressionKind::Call(_)
+            | BoundExpressionKind::MissingFunction(_)
             | BoundExpressionKind::Row(_) => OPERATION_LEVELS,
             BoundExpressionKind::Case(_) => CASE_LEVELS,
             BoundExpressionKind::Aggregate(_) => OPERATION_LEVELS + AGGREGATE_LEVELS,
@@ -172,7 +278,6 @@ impl<Q> BoundExpression<Q> {
             Kind::Literal(value) => Kind::Literal(value.clone()),
             Kind::Parameter(number) => Kind::Parameter(*number),
             Kind::Column(column) => Kind::Column(*column),
-            Kind::MissingFunction { name } => Kind::MissingFunction { name: name.clone() },
             Kind::Refused(fault) => Kind::Refused(fault.clone()),
             Kind::Unary { operator, operand } => {
                 Kind::Unary { operator: *operator, operand: map_shared(operand, map)? }
@@ -201,6 +306,11 @@ impl<Q> BoundExpression<Q> {
             Kind::Exists(subquery) => Kind::Exists(Arc::new(map.map_subquery(subquery)?)),
             Kind::Subquery(subquery) => Kind::Subquery(Arc::new(map.map_subquery(subquery)?)),
             Kind::Call(call) => Kind::Call(Arc::new(call.map_parts(map)?)),
+            Kind::MissingFunction(call) => Kind::MissingFunction(Arc::new(BoundMissingCall {
+                name: call.name.clone(),
+                arguments: map_all(&call.arguments, map)?,
+                is_distinct: call.is_distinct,
+            })),
             Kind::Aggregate(call) => Kind::Aggregate(Arc::new(call.map_parts(map)?)),
             Kind::Window(call) => Kind::Window(Arc::new(call.map_parts(map)?)),
             Kind::Case(case) => Kind::Case(Arc::new(case.map_parts(map)?)),
@@ -340,13 +450,6 @@ impl<Q> BoundFrameBound<Q> {
             BoundFrameBound::Following(distance) => BoundFrameBound::Following(map_shared(distance, map)?),
         })
     }
-
-    fn distance(&self) -> Option<&BoundExpression<Q>> {
-        match self {
-            BoundFrameBound::Preceding(distance) | BoundFrameBound::Following(distance) => Some(&**distance),
-            BoundFrameBound::Unbounded | BoundFrameBound::CurrentRow => None,
-        }
-    }
 }
 
 impl<Q> BoundCase<Q> {
@@ -370,131 +473,36 @@ impl<Q> BoundCase<Q> {
 impl BoundExpression {
     /// Its operands in the order of `operands`, and its query behind them, each to be changed where it stands. What
     /// another expression shares with it is copied first, and that one keeps what it has.
-    pub fn parts_mut(&mut self) -> Vec<TreePart<'_>> {
-        let mut parts = Vec::new();
-        match &mut self.kind {
-            BoundExpressionKind::Literal(_)
-            | BoundExpressionKind::Parameter(_)
-            | BoundExpressionKind::Column(_)
-            | BoundExpressionKind::MissingFunction { .. }
-            | BoundExpressionKind::Refused(_)
-            | BoundExpressionKind::Raise(BoundRaise::Ignore) => {}
-            BoundExpressionKind::Unary { operand, .. }
-            | BoundExpressionKind::Negate(operand)
-            | BoundExpressionKind::Plus(operand)
-            | BoundExpressionKind::NullTest { operand, .. }
-            | BoundExpressionKind::Cast { operand, .. }
-            | BoundExpressionKind::Collate(operand)
-            | BoundExpressionKind::Raise(BoundRaise::Error { message: operand, .. })
-            | BoundExpressionKind::Element { row: operand, .. }
-            | BoundExpressionKind::IfMatched { value: operand, .. } => add(&mut parts, [Arc::make_mut(operand)]),
-            BoundExpressionKind::Binary { left, right, .. } => {
-                add(&mut parts, [Arc::make_mut(left), Arc::make_mut(right)]);
-            }
-            BoundExpressionKind::Comparison(comparison) => {
-                let comparison = Arc::make_mut(comparison);
-                add(&mut parts, [&mut comparison.left, &mut comparison.right]);
-            }
-            BoundExpressionKind::Between(between) => {
-                let between = Arc::make_mut(between);
-                add(&mut parts, [&mut between.operand, &mut between.low, &mut between.high]);
-            }
-            BoundExpressionKind::In(membership) => {
-                let membership = Arc::make_mut(membership);
-                add(&mut parts, [&mut membership.operand]);
-                match &mut membership.set {
-                    BoundInSet::List(values) => add(&mut parts, values),
-                    BoundInSet::Query(subquery) => parts.push(TreePart::Query(&mut Arc::make_mut(subquery).query)),
-                }
-            }
-            BoundExpressionKind::Exists(subquery) | BoundExpressionKind::Subquery(subquery) => {
-                parts.push(TreePart::Query(&mut Arc::make_mut(subquery).query));
-            }
-            BoundExpressionKind::Call(call) => add(&mut parts, &mut Arc::make_mut(call).arguments),
-            BoundExpressionKind::Aggregate(call) => {
-                let call = Arc::make_mut(call);
-                add(&mut parts, &mut call.arguments);
-                add_terms(&mut parts, &mut call.order_by);
-                add(&mut parts, &mut call.filter);
-            }
-            BoundExpressionKind::Window(call) => {
-                let call = Arc::make_mut(call);
-                let window = Arc::make_mut(&mut call.window);
-                add(&mut parts, &mut call.arguments);
-                add(&mut parts, &mut call.filter);
-                add_terms(&mut parts, &mut window.partition_by);
-                add_terms(&mut parts, &mut window.order_by);
-                for bound in [&mut window.frame.start, &mut window.frame.end] {
-                    if let BoundFrameBound::Preceding(distance) | BoundFrameBound::Following(distance) = bound {
-                        add(&mut parts, [Arc::make_mut(distance)]);
-                    }
-                }
-            }
-            BoundExpressionKind::Case(case) => {
-                let case = Arc::make_mut(case);
-                add(&mut parts, &mut case.operand);
-                for branch in &mut case.branches {
-                    add(&mut parts, [&mut branch.when, &mut branch.then]);
-                }
-                add(&mut parts, &mut case.otherwise);
-            }
-            BoundExpressionKind::Row(values) => add(&mut parts, values),
-        }
-        parts
+    pub fn parts_mut(&mut self) -> Vec<TreePartMut<'_>> {
+        parts_of_expression!(&mut self.kind, TreePartMut, Arc::make_mut, BoundWindow::expressions_mut)
+    }
+}
+
+impl<Q> BoundWindow<Q> {
+    /// The expressions that stand in it.
+    pub(crate) fn expressions(&self) -> Vec<&BoundExpression<Q>> {
+        expressions_of_window!(self, Arc::as_ref)
+    }
+}
+
+impl BoundWindow {
+    /// The expressions that stand in it, to be changed as `BoundExpression::parts_mut` says.
+    pub(crate) fn expressions_mut(&mut self) -> Vec<&mut BoundExpression> {
+        expressions_of_window!(self, Arc::make_mut)
     }
 }
 
 impl BoundSelect {
-    /// Each expression that stands right in the query and each query behind its FROM, to be changed where it stands. So
-    /// a change of a whole query goes over these alone, and `try_rewrite` goes on into what stands below them. What
-    /// another query shares with it is copied first, and that one keeps what it has.
-    pub fn parts_mut(&mut self) -> Vec<TreePart<'_>> {
-        let mut parts = Vec::new();
-        add_core(&mut parts, &mut self.first);
-        for compound in &mut self.compounds {
-            add_core(&mut parts, &mut compound.core);
-        }
-        for term in &mut self.order_by {
-            if let OrderedValue::Expression(expression) = &mut term.value {
-                add(&mut parts, [expression]);
-            }
-        }
-        if let Some(limit) = &mut self.limit {
-            add(&mut parts, [&mut limit.count]);
-            add(&mut parts, &mut limit.offset);
-        }
-        parts
+    /// Each expression that stands right in the query and each query behind its FROM, in the order of the text but for
+    /// the conditions of the joins, which stand with their sources before the results.
+    pub fn parts(&self) -> Vec<TreePart<'_>> {
+        parts_of_query!(self, TreePart, Arc::as_ref)
     }
-}
 
-fn add_core<'t>(parts: &mut Vec<TreePart<'t>>, core: &'t mut BoundCore) {
-    let query = match core {
-        BoundCore::Values { rows, .. } => return rows.iter_mut().for_each(|row| add(parts, row)),
-        BoundCore::Query(query) => Arc::make_mut(query),
-    };
-    for source in &mut query.sources {
-        add(parts, &mut source.conditions);
-        match &mut source.kind {
-            BoundSourceKind::Virtual { arguments, .. } => add(parts, arguments),
-            BoundSourceKind::Query { query, .. } => parts.push(TreePart::Query(Arc::make_mut(query))),
-            BoundSourceKind::Table { .. } | BoundSourceKind::Recursive(_) => {}
-        }
+    /// What `parts` gives, to be changed where it stands. So a change of a whole query goes over these alone, and
+    /// `try_rewrite` goes on into what stands below them. What another query shares with it is copied first, and that
+    /// one keeps what it has.
+    pub fn parts_mut(&mut self) -> Vec<TreePartMut<'_>> {
+        parts_of_query!(self, TreePartMut, Arc::make_mut)
     }
-    add(parts, &mut query.results);
-    add(parts, &mut query.filter);
-    add_terms(parts, &mut query.group_by);
-    add(parts, &mut query.having);
-}
-
-fn add_terms<'t>(parts: &mut Vec<TreePart<'t>>, terms: &'t mut [SortTerm]) {
-    add(parts, terms.iter_mut().map(|term| &mut term.expression));
-}
-
-fn add<'t>(parts: &mut Vec<TreePart<'t>>, expressions: impl IntoIterator<Item = &'t mut BoundExpression>) {
-    parts.extend(expressions.into_iter().map(TreePart::Expression));
-}
-
-/// What terms order by.
-pub(crate) fn values_of<Q>(terms: &[SortTerm<Q>]) -> impl Iterator<Item = &BoundExpression<Q>> {
-    terms.iter().map(|term| &term.expression)
 }

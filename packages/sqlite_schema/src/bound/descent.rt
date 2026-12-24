@@ -4,14 +4,14 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use crate::bound::expression::{BoundExpression, SortTerm};
-use crate::bound::parts::{values_of, TreePart};
-use crate::bound::query::{BoundCore, BoundSelect, BoundSourceKind, OrderedValue, QueryOrigin};
+use crate::bound::expression::{BoundExpression, BoundExpressionKind};
+use crate::bound::parts::{TreePart, TreePartMut};
+use crate::bound::query::{BoundCore, BoundSelect, BoundSourceKind, QueryOrigin};
 use crate::bound::CommonTableId;
 use crate::depth::{INNER_QUERY_LEVELS, SOURCE_QUERY_LEVELS};
 use crate::walk::Step;
 
-/// Where an expression stands inside of another one.
+/// Where a part stands inside of another one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExpressionPosition {
     /// How many levels it takes down to it by the measure of `MAXIMUM_DEPTH`: `BoundExpression::levels` of each
@@ -22,81 +22,99 @@ pub struct ExpressionPosition {
     pub is_in_query: bool,
 }
 
-/// What is left to look at inside of an expression.
-enum Part<'t> {
-    Expression(&'t BoundExpression),
-    Select(&'t BoundSelect),
-}
-
-/// The parts that are left to look at.
-struct OpenParts<'t> {
-    parts: Vec<(Part<'t>, ExpressionPosition)>,
-    /// Where the parts stand that are added next.
-    position: ExpressionPosition,
-}
-
 impl ExpressionPosition {
+    const START: ExpressionPosition = ExpressionPosition { depth: 0, is_in_query: false };
+
     fn below(self, levels: u32) -> ExpressionPosition {
         ExpressionPosition { depth: self.depth.saturating_add(levels), ..self }
     }
 }
 
+/// The way down through a bound tree: each part, expressions and queries alike, comes before what it holds, and of the
+/// parts beside each other the last one comes first.
+#[derive(Debug, Clone)]
+pub struct Descent<'t> {
+    /// The parts that are left, each with the position it stands below.
+    open: Vec<(TreePart<'t>, ExpressionPosition)>,
+    /// Whether it leaves out what SQLite writes no program for: the side of an AND or an OR that does not count, and the
+    /// arguments of a function that is not there.
+    is_computed_alone: bool,
+}
+
+impl<'t> Descent<'t> {
+    fn new(whole: TreePart<'t>, is_computed_alone: bool) -> Descent<'t> {
+        Descent { open: vec![(whole, ExpressionPosition::START)], is_computed_alone }
+    }
+
+    /// The expressions alone, those of the queries among them.
+    pub fn expressions(self) -> impl Iterator<Item = (&'t BoundExpression, ExpressionPosition)> {
+        self.filter_map(|(part, position)| match part {
+            TreePart::Expression(expression) => Some((expression, position)),
+            TreePart::Query(_) => None,
+        })
+    }
+
+    /// Leaves parts to be met. `levels` are those before a query among them.
+    fn open_parts(&mut self, parts: Vec<TreePart<'t>>, position: ExpressionPosition, levels: u32) {
+        self.open.extend(parts.into_iter().map(|part| match part {
+            TreePart::Expression(_) => (part, position),
+            TreePart::Query(_) => (part, position.below(levels)),
+        }));
+    }
+}
+
+impl<'t> Iterator for Descent<'t> {
+    type Item = (TreePart<'t>, ExpressionPosition);
+
+    fn next(&mut self) -> Option<(TreePart<'t>, ExpressionPosition)> {
+        let (part, position) = self.open.pop()?;
+        Some(match part {
+            TreePart::Expression(whole) => {
+                let expression = if self.is_computed_alone { whole.computed_part() } else { whole };
+                let position = position.below(expression.levels());
+                let is_missing = matches!(expression.kind, BoundExpressionKind::MissingFunction(_));
+                if !(is_missing && self.is_computed_alone) {
+                    self.open_parts(expression.parts(), position, INNER_QUERY_LEVELS);
+                }
+                (TreePart::Expression(expression), position)
+            }
+            TreePart::Query(select) => {
+                let inside = ExpressionPosition { is_in_query: true, ..position };
+                self.open_parts(select.parts(), inside, SOURCE_QUERY_LEVELS);
+                (TreePart::Query(select), position)
+            }
+        })
+    }
+}
+
 impl<Q> BoundExpression<Q> {
-    /// Calls `meet` for this expression and for each one inside of it but those of its queries: first what is around,
-    /// and of the operands beside each other the last one first. An `Err` ends it.
-    pub fn try_for_each_outside_queries<'t, Stop>(
-        &'t self,
-        mut meet: impl FnMut(&'t BoundExpression<Q>, ExpressionPosition) -> Result<(), Stop>,
-    ) -> Result<(), Stop> {
-        let mut open = vec![(self, ExpressionPosition { depth: 0, is_in_query: false })];
-        while let Some((expression, position)) = open.pop() {
+    /// This expression and each one inside of it but those of its queries, in the order of `descent`.
+    pub fn expressions_outside_queries(&self) -> impl Iterator<Item = (&BoundExpression<Q>, ExpressionPosition)> {
+        let mut open = vec![(self, ExpressionPosition::START)];
+        std::iter::from_fn(move || {
+            let (expression, position) = open.pop()?;
             let position = position.below(expression.levels());
-            meet(expression, position)?;
             open.extend(expression.operands().into_iter().map(|operand| (operand, position)));
-        }
-        Ok(())
+            Some((expression, position))
+        })
     }
 }
 
 impl BoundExpression {
-    /// Calls `meet` for this expression and for each one inside of it, those of its queries too: first what is around,
-    /// and of the operands beside each other the last one first. An `Err` ends it.
-    pub fn try_for_each<'t, Stop>(
-        &'t self,
-        meet: impl FnMut(&'t BoundExpression, ExpressionPosition) -> Result<(), Stop>,
-    ) -> Result<(), Stop> {
-        self.try_for_each_part(|expression| expression, meet)
+    /// This expression and all that stands inside of it.
+    pub fn descent(&self) -> Descent<'_> {
+        Descent::new(TreePart::Expression(self), false)
     }
 
-    /// Goes through them as `try_for_each` does, where `pick` gives the expression that stands in for each one, such as
-    /// a part of it.
-    pub(crate) fn try_for_each_part<'t, Stop>(
-        &'t self,
-        pick: impl Fn(&BoundExpression) -> &BoundExpression,
-        mut meet: impl FnMut(&'t BoundExpression, ExpressionPosition) -> Result<(), Stop>,
-    ) -> Result<(), Stop> {
-        let mut open = OpenParts::new(Part::Expression(self));
-        while let Some((part, position)) = open.parts.pop() {
-            match part {
-                Part::Expression(expression) => {
-                    let expression = pick(expression);
-                    open.position = position.below(expression.levels());
-                    meet(expression, open.position)?;
-                    open.add_operands(expression);
-                }
-                Part::Select(select) => {
-                    open.position = ExpressionPosition { is_in_query: true, ..position };
-                    open.add_select(select);
-                }
-            }
-        }
-        Ok(())
+    /// What of it SQLite writes a program for, `computed_part` of each expression, so that no fault of the rest counts.
+    pub(crate) fn computed_descent(&self) -> Descent<'_> {
+        Descent::new(TreePart::Expression(self), true)
     }
 
     /// The common tables that the queries in it read, each as often as they do. A copy of it that is put into the
     /// statement adds them to `BoundCommonTable::use_count`.
     pub fn read_common_tables(&self) -> Vec<CommonTableId> {
-        common_tables_in(Part::Expression(self))
+        common_tables_in(self.descent())
     }
 
     /// Changes this expression and what stands inside of it, its queries too. `meet` gets each part before what it
@@ -104,39 +122,39 @@ impl BoundExpression {
     /// ends it, with what is changed by then.
     pub fn try_rewrite<Stop>(
         &mut self,
-        meet: impl FnMut(TreePart<'_>) -> Result<Step, Stop>,
+        meet: impl FnMut(TreePartMut<'_>) -> Result<Step, Stop>,
     ) -> Result<(), Stop> {
-        rewrite(TreePart::Expression(self), meet)
+        rewrite(TreePartMut::Expression(self), meet)
     }
 }
 
 impl BoundSelect {
+    /// This query and all that stands inside of it.
+    pub fn descent(&self) -> Descent<'_> {
+        Descent::new(TreePart::Query(self), false)
+    }
+
     /// The common tables that this query and those in it read, as `BoundExpression::read_common_tables` gives them.
     pub fn read_common_tables(&self) -> Vec<CommonTableId> {
-        common_tables_in(Part::Select(self))
+        common_tables_in(self.descent())
     }
 
     /// Changes this query and what stands inside of it, as `BoundExpression::try_rewrite` does with an expression.
     pub fn try_rewrite<Stop>(
         &mut self,
-        meet: impl FnMut(TreePart<'_>) -> Result<Step, Stop>,
+        meet: impl FnMut(TreePartMut<'_>) -> Result<Step, Stop>,
     ) -> Result<(), Stop> {
-        rewrite(TreePart::Query(self), meet)
+        rewrite(TreePartMut::Query(self), meet)
     }
 }
 
-fn common_tables_in(whole: Part<'_>) -> Vec<CommonTableId> {
+fn common_tables_in(descent: Descent<'_>) -> Vec<CommonTableId> {
     let mut tables = Vec::new();
-    let mut open = OpenParts::new(whole);
-    while let Some((part, _)) = open.parts.pop() {
-        let select = match part {
-            Part::Expression(expression) => {
-                open.add_operands(expression);
-                continue;
-            }
-            Part::Select(select) => select,
+    for (part, _) in descent {
+        let TreePart::Query(select) = part else {
+            continue;
         };
-        for core in std::iter::once(&select.first).chain(select.compounds.iter().map(|compound| &compound.core)) {
+        for core in select.cores() {
             let BoundCore::Query(query) = core else {
                 continue;
             };
@@ -145,96 +163,28 @@ fn common_tables_in(whole: Part<'_>) -> Vec<CommonTableId> {
                 _ => None,
             }));
         }
-        open.add_select(select);
     }
     tables
 }
 
 fn rewrite<Stop>(
-    whole: TreePart<'_>,
-    mut meet: impl FnMut(TreePart<'_>) -> Result<Step, Stop>,
+    whole: TreePartMut<'_>,
+    mut meet: impl FnMut(TreePartMut<'_>) -> Result<Step, Stop>,
 ) -> Result<(), Stop> {
     let mut open = vec![whole];
     while let Some(part) = open.pop() {
         match part {
-            TreePart::Expression(expression) => {
-                if meet(TreePart::Expression(&mut *expression))? == Step::Into {
+            TreePartMut::Expression(expression) => {
+                if meet(TreePartMut::Expression(&mut *expression))? == Step::Into {
                     open.extend(expression.parts_mut());
                 }
             }
-            TreePart::Query(query) => {
-                if meet(TreePart::Query(&mut *query))? == Step::Into {
+            TreePartMut::Query(query) => {
+                if meet(TreePartMut::Query(&mut *query))? == Step::Into {
                     open.extend(query.parts_mut());
                 }
             }
         }
     }
     Ok(())
-}
-
-impl<'t> OpenParts<'t> {
-    fn new(whole: Part<'t>) -> OpenParts<'t> {
-        let position = ExpressionPosition { depth: 0, is_in_query: false };
-        OpenParts { parts: vec![(whole, position)], position }
-    }
-
-    fn add(&mut self, expression: &'t BoundExpression) {
-        self.parts.push((Part::Expression(expression), self.position));
-    }
-
-    fn add_all(&mut self, expressions: impl IntoIterator<Item = &'t BoundExpression>) {
-        for expression in expressions {
-            self.add(expression);
-        }
-    }
-
-    fn add_operands(&mut self, expression: &'t BoundExpression) {
-        self.add_all(expression.operands());
-        if let Some(subquery) = expression.subquery() {
-            self.add_query(&subquery.query, INNER_QUERY_LEVELS);
-        }
-    }
-
-    fn add_query(&mut self, select: &'t BoundSelect, levels: u32) {
-        self.parts.push((Part::Select(select), self.position.below(levels)));
-    }
-
-    fn add_select(&mut self, select: &'t BoundSelect) {
-        self.add_core(&select.first);
-        for compound in &select.compounds {
-            self.add_core(&compound.core);
-        }
-        for term in &select.order_by {
-            if let OrderedValue::Expression(expression) = &term.value {
-                self.add(expression);
-            }
-        }
-        if let Some(limit) = &select.limit {
-            self.add(&limit.count);
-            self.add_all(&limit.offset);
-        }
-    }
-
-    fn add_core(&mut self, core: &'t BoundCore) {
-        let query = match core {
-            BoundCore::Values { rows, .. } => return rows.iter().for_each(|row| self.add_all(row)),
-            BoundCore::Query(query) => query,
-        };
-        for source in &query.sources {
-            self.add_all(&source.conditions);
-            match &source.kind {
-                BoundSourceKind::Virtual { arguments, .. } => self.add_all(arguments),
-                BoundSourceKind::Query { query, .. } => self.add_query(query, SOURCE_QUERY_LEVELS),
-                BoundSourceKind::Table { .. } | BoundSourceKind::Recursive(_) => {}
-            }
-        }
-        self.add_all(&query.results);
-        self.add_all(&query.filter);
-        self.add_terms(&query.group_by);
-        self.add_all(&query.having);
-    }
-
-    fn add_terms(&mut self, terms: &'t [SortTerm]) {
-        self.add_all(values_of(terms));
-    }
 }

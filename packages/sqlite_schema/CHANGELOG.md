@@ -11,18 +11,21 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     of a query as a parameter, `Q = BoundSelect`, and so do `ResultOrder`, `OrderedValue`, and `BoundLimit`.
   - The children of these kinds, `BoundCore::Query`, the query of a `BoundSourceKind` and of a `BoundView`, and
     `InsertedRows::Query` are held in an `Arc` in place of a `Box`.
-  - `BoundExpressionKind` has the kinds `Element` and `IfMatched`, which `prepare` never gives. `operands`, `subquery`,
-    `levels`, `try_for_each`, `try_for_each_outside_queries`, `try_map_parts`, and `try_rewrite` go through a tree, and
-    `likeness`, `computed_part`, `value_count`, `value_types`, `BoundSelect::last_result`, and
-    `ComparisonRule::between` answer what SQLite makes of it.
-  - No source and no query stands twice in a statement any more. `Numbering` gives further ones their numbers and copies
-    a query.
+  - `BoundExpressionKind` has the kinds `Element` and `IfMatched`, which `prepare` never gives, and `MissingFunction`
+    holds a `BoundMissingCall` with the arguments. `parts`, `operands`, `subquery`, `levels`, `descent`,
+    `expressions_outside_queries`, `try_map_parts`, `parts_mut`, and `try_rewrite` go through a tree, and `likeness`,
+    `computed_part`, `value_count`, `value_types`, `BoundSelect::last_result`, and `ComparisonRule::between` answer what
+    SQLite makes of it.
+  - No source and no query stands twice in a statement any more, also not in a window that several calls name, which
+    counts at each of them for `TooLarge` and `TreeTooDeep`. `Numbering` gives further ones their numbers and copies a
+    query.
   - `BoundCommonTable::use_count` counts what the copy behind an alias reads, as SQLite does, and `read_common_tables`
     gives what a further copy adds to it.
   - `PreparedStatement` has the fields `numbering` and `settings`.
   - `BoundSource::name` is a `SourceName`, which `BoundUpdate` and `BoundDelete` have too.
-  - `ModuleTable` has the field `handle`, the `VirtualTable` of `sqlite_vm`. `DeclaredTable::handle` gives it back, and
-    each `ModuleCall` carries it. These three types have no comparison any more.
+  - `ModuleTable` has the field `handle`, the `VirtualTable` of `sqlite_vm`, and `DeclaredTable::handle` gives it back.
+    `ModuleCall` is the `DeclaredTable` with its `ModuleWork`: `Create`, `Destroy`, or `Rename`. `ModuleTable`,
+    `DeclaredTable`, and `ModuleCall` have no comparison any more.
   - `QueryFault::IndexOfRecursion` is `QueryFault::NoQuerySolution`.
   - `ComputedColumns` finds the faults of generated columns and the order they are computed in, and
     `BoundTable::fits_rows_of` whether the rows of one table can go into another one as they are.
