@@ -1,3 +1,278 @@
-//! What stands around a query: transactions, the tasks of a connection, and how deep a statement may nest.
+//! What stands around a query: transactions, the tasks of a connection, and how deep a statement may nest. The messages
+//! are those that sqlite3 prints, but for the one about the depth, which SQLite does not have.
 
-pub fn run() {}
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{TextEncoding, Value};
+use rattlebell__sqlite_schema::{
+    BoundCore, BoundExpression, BoundExpressionKind, BoundSelect, BoundStatement, BoundSubquery, PartMap,
+    PreparedStatement,
+};
+use rattlebell__sqlite_vm::UnaryOperator;
+
+use super::support::{FailureStage, PlannedConnection, MAIN_PATH};
+use crate::pages::ENCODINGS;
+use crate::sqlite_schema::support::TestConnection;
+use crate::sqlite_vm::support::{blob, integer, integers, text, NULL};
+
+/// `MAXIMUM_DEPTH` in `depth.rt` of the package.
+const MAXIMUM_DEPTH: u32 = 4_000;
+
+/// What goes around another expression, which takes the place of the parameter.
+const WRAPPERS: [&str; 10] = [
+    "NOT ?",
+    "-?",
+    "? + 1",
+    "1 || ?",
+    "? IS NOT 3",
+    "? BETWEEN 1 AND 2",
+    "? IN (1, 2, 3)",
+    "coalesce(?, 1)",
+    "CASE WHEN ? THEN 1 ELSE 2 END",
+    "CAST(? AS TEXT)",
+];
+
+pub fn run() {
+    check_transactions();
+    check_savepoints();
+    check_places_of_failures();
+    check_pragmas();
+    check_what_is_missing();
+    check_attached_databases();
+    check_filled_tables();
+    check_parameters();
+    check_schema_of_another_connection();
+    check_depth();
+}
+
+fn connection() -> PlannedConnection {
+    PlannedConnection::in_memory(TextEncoding::Utf8)
+}
+
+/// Holds a text to the message it fails with while it runs.
+fn check_failure(connection: &mut PlannedConnection, text: &str, message: &str) {
+    assert_eq!(connection.failure(text), (FailureStage::Running, message.to_string()), "{}", text);
+}
+
+fn check_transactions() {
+    let mut connection = connection();
+    check_failure(&mut connection, "COMMIT", "cannot commit - no transaction is active");
+    check_failure(&mut connection, "ROLLBACK", "cannot rollback - no transaction is active");
+    for begin in ["BEGIN", "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE TRANSACTION"] {
+        for end in ["COMMIT", "END", "ROLLBACK"] {
+            assert!(connection.rows(begin).is_empty());
+            assert!(connection.is_in_transaction(), "{}", begin);
+            check_failure(&mut connection, "BEGIN", "cannot start a transaction within a transaction");
+            assert!(connection.rows(end).is_empty());
+            assert!(!connection.is_in_transaction(), "{}", end);
+        }
+    }
+    let answer = connection.run("BEGIN; COMMIT; COMMIT; BEGIN");
+    let (start, failure) = answer.failure.unwrap();
+    assert_eq!((start, failure.code), (14, Some(1)));
+    assert!(!connection.is_in_transaction());
+}
+
+fn check_savepoints() {
+    let mut connection = connection();
+    check_failure(&mut connection, "RELEASE a", "no such savepoint: a");
+    connection.rows("SAVEPOINT a; SAVEPOINT b; SAVEPOINT A; ROLLBACK TO b; RELEASE a");
+    assert!(!connection.is_in_transaction());
+    connection.rows("BEGIN; SAVEPOINT a; RELEASE a");
+    assert!(connection.is_in_transaction());
+    check_failure(&mut connection, "ROLLBACK TO a", "no such savepoint: a");
+    connection.rows("ROLLBACK");
+}
+
+fn check_places_of_failures() {
+    let mut connection = connection();
+    for blank in ["", " ", ";", "-- nothing", " ;; /* nothing */ ; "] {
+        assert!(connection.rows(blank).is_empty());
+        assert_eq!(connection.describe(blank).unwrap().0, None, "{:?}", blank);
+    }
+    let (start, failure) = connection.run("BEGIN; SELECT nosuch; COMMIT").failure.unwrap();
+    assert_eq!((start, failure.stage, failure.offset), (6, FailureStage::Preparing, Some(8)));
+    assert_eq!((failure.message.as_str(), failure.code), ("no such column: nosuch", None));
+    // What stands before the failure is done.
+    assert!(connection.is_in_transaction());
+    connection.rows("COMMIT");
+    assert_eq!(connection.failure("SELECT").1, "incomplete input");
+}
+
+fn check_pragmas() {
+    let mut connection = connection();
+    let value_of = |connection: &mut PlannedConnection, name: &str| connection.rows(&format!("PRAGMA {}", name));
+    let names = [
+        ("foreign_keys", 0),
+        ("full_column_names", 0),
+        ("ignore_check_constraints", 0),
+        ("legacy_alter_table", 0),
+        ("recursive_triggers", 0),
+        ("short_column_names", 1),
+        ("writable_schema", 0),
+        ("defer_foreign_keys", 0),
+    ];
+    for (name, first) in names {
+        assert_eq!(value_of(&mut connection, name), integers([first]), "{}", name);
+        for (word, is_on) in [("1", 1), ("off", 0), ("TRUE", 1), ("full", 0), ("'yes'", 1), ("-1", 0), ("256", 0)] {
+            assert!(connection.rows(&format!("PRAGMA {} = {}", name, word)).is_empty());
+            assert_eq!(value_of(&mut connection, name), integers([is_on]), "{} = {}", name, word);
+        }
+    }
+    connection.rows("BEGIN; PRAGMA foreign_keys = 1; PRAGMA defer_foreign_keys = 1");
+    assert_eq!(connection.rows("PRAGMA foreign_keys; PRAGMA defer_foreign_keys"), integers([0, 1]));
+    connection.rows("COMMIT");
+    assert_eq!(value_of(&mut connection, "defer_foreign_keys"), integers([0]));
+
+    connection.create_filled("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL)", &[]);
+    let columns = vec![
+        vec![integer(0), text("a"), text("INTEGER"), integer(0), NULL, integer(1)],
+        vec![integer(1), text("b"), text("TEXT"), integer(1), NULL, integer(0)],
+    ];
+    assert_eq!(connection.rows("PRAGMA table_info(t)"), columns);
+}
+
+fn check_what_is_missing() {
+    let mut connection = connection();
+    connection.create_filled("CREATE TABLE t(a)", &[]);
+    for statement in [
+        "EXPLAIN SELECT 1",
+        "EXPLAIN QUERY PLAN SELECT 1",
+        "INSERT INTO t VALUES(1)",
+        "UPDATE t SET a = 1",
+        "DELETE FROM t",
+        "CREATE TABLE u(a)",
+        "VACUUM",
+        "PRAGMA page_size",
+    ] {
+        assert_eq!(connection.failure(statement).0, FailureStage::Unsupported, "{}", statement);
+    }
+    assert_eq!(connection.failure("PRAGMA page_size").1, "this connection does not take PRAGMA page_size");
+}
+
+fn check_attached_databases() {
+    let mut connection = connection();
+    check_failure(&mut connection, "DETACH main", "cannot detach database main");
+    check_failure(&mut connection, "DETACH other", "no such database: other");
+    check_failure(&mut connection, "ATTACH ':memory:' AS Main", "database Main is already in use");
+    check_failure(&mut connection, "ATTACH abs(-9223372036854775807 - 1) AS x", "integer overflow");
+
+    let row = vec![integer(1), text("x")];
+    let mut other = connection.open_beside("/other", TextEncoding::Utf8);
+    other.create_filled("CREATE TABLE u(a, b)", &[row.clone()]);
+    connection.rows("ATTACH '/other' AS other");
+    assert_eq!(connection.rows("SELECT * FROM other.u; SELECT * FROM u"), [row.clone(), row]);
+    connection.rows("BEGIN; SELECT * FROM u");
+    check_failure(&mut connection, "DETACH other", "database other is locked");
+    connection.rows("COMMIT; DETACH OTHER");
+    assert_eq!(connection.failure("SELECT * FROM u").1, "no such table: u");
+
+    // NULL is an empty text, and a number its text.
+    connection.rows("ATTACH NULL AS NULL; DETACH ''; ATTACH ':memory:' AS 2; DETACH '2'");
+    for number in 0..10 {
+        connection.rows(&format!("ATTACH ':memory:' AS a{}", number));
+    }
+    check_failure(&mut connection, "ATTACH ':memory:' AS b", "too many attached databases - max 10");
+
+    let mut connection = self::connection();
+    connection.open_beside("/wide", TextEncoding::Utf16Le).create_filled("CREATE TABLE u(a)", &[]);
+    let message = "attached databases must use the same text encoding as main database";
+    check_failure(&mut connection, "ATTACH '/wide' AS wide", message);
+}
+
+fn check_filled_tables() {
+    for encoding in ENCODINGS {
+        let mut connection = PlannedConnection::in_memory(encoding);
+        let rows = [vec![integer(7), text("x")], vec![integer(-2), NULL]];
+        connection.create_filled("CREATE TABLE t(a INTEGER PRIMARY KEY, b, c AS (a + 1))", &rows);
+        assert_eq!(connection.rows("SELECT a, rowid FROM t"), [[-2, -2], [7, 7]].map(|row| row.map(integer)));
+        let keyed = [vec![integer(1), blob(b"x")], vec![integer(2), NULL]];
+        connection.create_filled("CREATE TABLE w(a, b, PRIMARY KEY(b, a DESC)) WITHOUT ROWID", &keyed);
+        assert_eq!(connection.rows("SELECT a FROM w"), integers([2, 1]));
+        assert_eq!(connection.plan_of("SELECT a FROM w"), ["SCAN w"]);
+        assert_eq!(connection.counters().changes, 0);
+    }
+}
+
+fn check_parameters() {
+    let mut connection = connection();
+    let answer = connection.run_with("SELECT ?2, ?1; SELECT ?, ?3", &[integer(1), text("x")]);
+    assert_eq!(answer.rows, [[text("x"), integer(1)], [integer(1), NULL]]);
+    assert_eq!(answer.failure, None);
+}
+
+/// The schema changes under a connection that has read it, once in a way that a statement cannot be prepared, and once
+/// so that only its program finds out.
+fn check_schema_of_another_connection() {
+    let mut first = connection();
+    let mut second = first.open_beside(MAIN_PATH, TextEncoding::Utf8);
+    first.create_filled("CREATE TABLE t(a)", &[vec![integer(1)]]);
+    assert_eq!(second.rows("SELECT * FROM t"), integers([1]));
+    first.create_filled("CREATE TABLE u(a)", &[vec![integer(2)]]);
+    assert_eq!(second.rows("SELECT * FROM t; SELECT * FROM u"), integers([1, 2]));
+}
+
+/// The deepest statement runs on the stack of this program, and one level more is refused.
+fn check_depth() {
+    let schema = TestConnection::with_schema(&[]);
+    let mut connection = connection();
+    for wrapper in WRAPPERS {
+        let wrapper = result_of(&schema.prepared(&format!("SELECT {}", wrapper)));
+        let rows = connection.run_prepared(&selecting(&schema, nested(&wrapper, MAXIMUM_DEPTH)));
+        assert_eq!(rows.map(|rows| rows.len()), Ok(1), "{:?}", wrapper);
+        let failure = connection.run_prepared(&selecting(&schema, nested(&wrapper, MAXIMUM_DEPTH + 1))).unwrap_err();
+        let message = "statement nests too deep: the tree holds at most 4000 levels of expressions";
+        assert_eq!((failure.stage, failure.message.as_str()), (FailureStage::Preparing, message), "{:?}", wrapper);
+    }
+}
+
+/// The only result of a query without a source.
+fn result_of(statement: &PreparedStatement) -> BoundExpression {
+    match &statement.kind {
+        BoundStatement::Select(select) => match &select.first {
+            BoundCore::Query(query) => query.results[0].clone(),
+            BoundCore::Values { .. } => panic!("rows of VALUES"),
+        },
+        other => panic!("no query: {:?}", other),
+    }
+}
+
+/// The query whose only result is this one.
+fn selecting(schema: &TestConnection, result: BoundExpression) -> PreparedStatement {
+    let mut statement = schema.prepared("SELECT ?");
+    let BoundStatement::Select(select) = &mut statement.kind else { panic!("no query") };
+    let BoundCore::Query(query) = &mut select.first else { panic!("rows of VALUES") };
+    Arc::make_mut(query).results = vec![result];
+    statement
+}
+
+/// A parameter with `wrapper` around it as often as `levels` allow, and with NOT for those that are left.
+fn nested(wrapper: &BoundExpression, levels: u32) -> BoundExpression {
+    let mut expression = BoundExpression::plain(BoundExpressionKind::Parameter(1));
+    let mut left = levels - expression.levels();
+    while left >= wrapper.levels() {
+        expression = wrapper.try_map_parts(&mut Around(expression)).unwrap();
+        left -= wrapper.levels();
+    }
+    for _ in 0..left {
+        let kind = BoundExpressionKind::Unary { operator: UnaryOperator::Not, operand: Arc::new(expression) };
+        expression = BoundExpression::plain(kind);
+    }
+    expression
+}
+
+/// Puts an expression in place of the parameter among the operands of another one.
+struct Around(BoundExpression);
+
+impl PartMap<BoundSelect, BoundSelect> for Around {
+    type Stop = ();
+
+    fn map_operand(&mut self, operand: &BoundExpression) -> Result<BoundExpression, ()> {
+        let is_parameter = matches!(operand.kind, BoundExpressionKind::Parameter(_));
+        Ok(if is_parameter { self.0.clone() } else { operand.clone() })
+    }
+
+    fn map_subquery(&mut self, subquery: &BoundSubquery) -> Result<BoundSubquery, ()> {
+        Ok(subquery.clone())
+    }
+}
