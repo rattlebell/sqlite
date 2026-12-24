@@ -123,10 +123,12 @@ What a planner does with a bound statement:
 - `BoundUpdate::changed` and `BoundUpsertUpdate::changed` are the `ChangedColumns`: which columns get a new value, the
   generated ones that rest on them among them (`has`), whether the rowid does (`has_rowid`), whether the row leaves its
   place (`moves_row`), whether all of it is written again for a foreign key (`rewrites_for_keys`), whether an expression
-  of the definition names what changes (`is_named_by`), and whether the entry in an index is written again (`touches`).
+  over the row names what changes (`is_named_by`), whether a CHECK constraint does, also one that is `Refused`
+  (`is_named_by_check`), and whether the entry in an index is written again (`touches`).
 - `BoundInsert::transfer` is a `RowTransfer` where `INSERT INTO … SELECT * FROM …` can copy the rows of a table as they
   are: the source, the `IndexPosition` of its index for each one of the target, and whether the target has to be empty
-  for it.
+  for it. Where it has not, SQLite reads nothing else of the statement, so its HAVING and its ON CONFLICT clauses are
+  not there and no fault in them counts.
 - `InsertedRows::Row` holds the values of `VALUES (…)` with one row, which is no query, and `BoundInsert::is_alone` says
   that nothing but the one row changes in the whole statement.
 - `Table` answers what its CREATE declares: `is_own_tree`, `rowid_conflict`, `is_autoincrement`, and `can_be_null` for a
@@ -164,15 +166,11 @@ What the caller hands in, an `Environment`:
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
 - `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
 
-Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. What a bound statement or a `SchemaPlan`
-consists of can hold a function, a collation, or an `f64`, so these types have no comparison; the ids, `ColumnIndex`,
-`IndexPosition`, `CheckPosition`, `ForeignKeyPosition`, `ValuePosition`, `BoundColumn`, `RowReference`, `RowField`,
-`QueryOrigin`, `RowForm`, `IndexChoice`, `Recursion`, `InsertedValue`, `ChangedColumns`, `UniqueKey`,
-`RowProgramOrigin`, `AnalyzedIndexes`, `NewTreeId`, `NewTree`, `AddedRow`, `ChangedRow`, `SourceName`, and `Numbering`
-have one. `ValueType` holds a collation as well.
-`ModuleTable`, `DeclaredTable`, and `ModuleCall` hold the handle of a virtual table, and so a module. `TreePart`,
-`TreePartMut`, and `Descent` hold parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it has the
-loose `PartialEq` alone.
+Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. A type has no comparison where it holds, at any
+depth, a function, a collation, or an `f64`: so no bound expression and no query has one, and nothing that holds one of
+them, up to `BoundTable`, the bound statements, `PreparedStatement`, and `SchemaPlan`. `ModuleTable`, `DeclaredTable`,
+and `ModuleCall` hold the handle of a virtual table, and so a module. `TreePart`, `TreePartMut`, and `Descent` hold
+parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it has the loose `PartialEq` alone.
 
 ## What the packages above can rest on
 
@@ -333,8 +331,6 @@ limit. Beside them:
   other places some are taken that it refuses. What SQLite computes while it parses, such as `x NOT IN ()`, counts as
   written, as in `sqlite_syntax`, and so do several constant rows of VALUES in a query, which SQLite writes the program
   for while it parses. So it can take such expressions where the limit on their depth refuses them here.
-- **`INSERT INTO a SELECT * FROM b HAVING …`** is refused, and so are arguments behind the table, as in `FROM b(1)`.
-  SQLite takes both where it copies the rows of a whole table at once, and then ignores what it did not read.
 - **A subquery in the target of ON CONFLICT** has the authorizer asked for a SELECT. SQLite only compares the target.
 - **Damaged roots.** A table or an index with the root 0, or an index with the root 1, is `invalid rootpage`. SQLite
   takes it, and fails later or reads the wrong tree. Under `writable_schema` the object is there without a root.

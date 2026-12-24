@@ -9,15 +9,15 @@ use rattlebell__sqlite_vm::{Affinity, BinaryOperator, Comparison, DatabaseId};
 
 use crate::bound::comparison::ValueType;
 use crate::bound::expression::{
-    BoundCollation, BoundComparison, BoundExpression, BoundExpressionKind, BoundIn, BoundInSet, ComparisonRule,
-    ExpressionCollation, RowField,
+    BoundExpression, BoundExpressionKind, BoundIn, BoundInSet, ComparisonRule, RowField,
 };
+use crate::bound::own_expression::{search_fields, OwnExpression};
 use crate::bound::query::{BoundResultColumn, BoundSelect, BoundSource, IndexChoice, SourceName};
 use crate::bound::table::{BoundIndex, BoundTable, BoundVirtualTable};
 use crate::bound::{QueryId, RowProgramId, SourceId};
 use crate::definition::index::Index;
 use crate::definition::names::{binary_collation, known_text};
-use crate::definition::table::{ColumnIndex, ForeignKeyPosition, IndexPosition, Table, ValuePosition};
+use crate::definition::table::{CheckPosition, ColumnIndex, ForeignKeyPosition, IndexPosition, Table, ValuePosition};
 use crate::definition::trigger::Trigger;
 
 /// What a statement changes the rows of.
@@ -171,16 +171,16 @@ pub struct ChangedColumns {
 
 impl ChangedColumns {
     /// `columns` has the column that is another name of the rowid too where that changes, and every generated column.
-    /// `table` is `None` for a view and for a virtual table.
-    pub(crate) fn new(
-        table: Option<&Table>,
-        columns: BTreeSet<ColumnIndex>,
-        has_rowid: bool,
-        rewrites_for_keys: bool,
-    ) -> ChangedColumns {
+    /// `table` is `None` for a view and for a virtual table. What a foreign key makes of the change is not known yet.
+    pub(crate) fn new(table: Option<&Table>, columns: BTreeSet<ColumnIndex>, has_rowid: bool) -> ChangedColumns {
         let keyed = table.filter(|table| !table.has_rowid());
         let has_key = keyed.is_some_and(|table| table.primary_key_columns().any(|column| columns.contains(&column)));
-        ChangedColumns { columns: columns.into_iter().collect(), has_rowid, has_key, rewrites_for_keys }
+        ChangedColumns { columns: columns.into_iter().collect(), has_rowid, has_key, rewrites_for_keys: false }
+    }
+
+    /// The same change with what foreign keys make of it.
+    pub(crate) fn with_key_rewrites(self, rewrites_for_keys: bool) -> ChangedColumns {
+        ChangedColumns { rewrites_for_keys, ..self }
     }
 
     /// Whether a column changes. The one that is another name of the rowid does where that changes.
@@ -206,37 +206,39 @@ impl ChangedColumns {
         self.rewrites_for_keys
     }
 
-    /// Whether an expression of the definition of the table names what changes. Nobody knows what one that is
-    /// `BoundExpressionKind::Refused` names, so it does. `sqlite3ExprReferencesUpdatedColumn` in `insert.c`.
+    /// Whether an expression over a row of the table names what changes. One that is `BoundExpressionKind::Refused`
+    /// does not hold what it names, so it counts as one that does: of a CHECK, `is_named_by_check` knows better.
     pub fn is_named_by(&self, expression: &BoundExpression) -> bool {
-        expression.descent().expressions().any(|(part, _)| match &part.kind {
-            BoundExpressionKind::Column(column) => match column.field {
-                RowField::Rowid => self.has_rowid,
-                RowField::Column(column) => self.has(column),
-            },
-            BoundExpressionKind::Refused(_) => true,
-            _ => false,
-        })
+        matches!(expression.kind, BoundExpressionKind::Refused(_))
+            || search_fields(expression, |field| self.has_field(field)).is_found
+    }
+
+    /// Whether a CHECK constraint of the table names what changes, so that SQLite looks at it. It knows that also of
+    /// one that is `BoundExpressionKind::Refused`, and takes an UPDATE of any other column. False for a constraint that
+    /// the table does not have. `sqlite3ExprReferencesUpdatedColumn` in `insert.c`.
+    pub fn is_named_by_check(&self, table: &BoundTable, check: CheckPosition) -> bool {
+        OwnExpression::of_check(table, check).is_some_and(|check| self.is_named_in(&check))
     }
 
     /// Whether the entry of the row in an index of its table is written again. The tree of a table WITHOUT ROWID always
     /// is, since it holds the row itself. `aRegIdx` in `sqlite3Update` in `update.c`.
     pub fn touches(&self, table: &BoundTable, index: &BoundIndex) -> bool {
-        self.touches_by(table, index, |expression| self.is_named_by(expression))
-    }
-
-    /// As `touches`, with another answer to whether an expression of the index names what changes.
-    pub(crate) fn touches_by(
-        &self,
-        table: &BoundTable,
-        index: &BoundIndex,
-        is_named: impl Fn(&BoundExpression) -> bool,
-    ) -> bool {
         self.moves_row()
             || self.rewrites_for_keys
             || table.table.is_own_tree(&index.index)
             || index.index.key.iter().any(|term| term.value.column().is_some_and(|column| self.has(column)))
-            || index.expressions.iter().flatten().chain(&index.filter).any(is_named)
+            || OwnExpression::of_index(&table.table, index).flatten().any(|expression| self.is_named_in(&expression))
+    }
+
+    fn is_named_in(&self, expression: &OwnExpression<'_>) -> bool {
+        expression.search_fields(|field| self.has_field(field)).is_found
+    }
+
+    fn has_field(&self, field: RowField) -> bool {
+        match field {
+            RowField::Rowid => self.has_rowid,
+            RowField::Column(column) => self.has(column),
+        }
     }
 }
 
@@ -372,13 +374,17 @@ impl KeyPair {
     /// The condition that a row of the child points to a row of the parent, where `parent` is the value of the key
     /// there, and `child` the column of the child. `fkParentChildEq` in `fkey.c`.
     pub fn condition(&self, parent: BoundExpression, child: BoundExpression) -> BoundExpression {
+        let is_parent = |parent, child| {
+            let rules = vec![self.rule.clone()];
+            BoundExpression::compared(Comparison::Equal, parent, child, rules)
+        };
         if self.is_plain_for(child.affinity) {
-            return equality(parent, child, self.rule.clone());
+            return is_parent(parent, child);
         }
         // Next to the bare column its type would count. The plus takes that away, and with it every index.
-        let exact = equality(parent.clone(), plus(child.clone()), self.rule.clone());
+        let exact = is_parent(parent.clone(), child.clone().behind_plus());
         let binary = &self.rule.collation;
-        if !self.is_searchable || !binary.name.eq_ignore_case(&binary_collation()) {
+        if !self.has_near_condition() {
             return exact;
         }
         // So a second condition takes every row that the first one does, and more, by the type of the column: what is
@@ -391,11 +397,31 @@ impl KeyPair {
                 affinity: Affinity::Numeric,
             })
         };
-        let operand = in_collation(child, binary);
+        let operand = child.collated(binary.clone());
         let rule = ComparisonRule::between(&ValueType::of(&operand), &ValueType::default(), binary);
-        let set = BoundInSet::List(vec![plus(parent), plus(number)]);
+        let set = BoundInSet::List(vec![parent.behind_plus(), number.behind_plus()]);
         let near = BoundIn { operand, set, is_negated: false, rules: vec![rule] };
-        both(exact, BoundExpression::plain(BoundExpressionKind::In(Arc::new(near))))
+        let near = BoundExpression::plain(BoundExpressionKind::In(Arc::new(near)));
+        BoundExpression::binary(BinaryOperator::And, exact, near)
+    }
+
+    /// The height that SQLite gives this condition, where the value of the parent has the height `parent` and `child`
+    /// is the type of the column of the child. `sqlite3ExprSetHeightAndFlags` in `expr.c`.
+    pub(crate) fn condition_height(&self, parent: u32, child: Option<Affinity>) -> u32 {
+        if self.is_plain_for(child) {
+            return parent.saturating_add(1);
+        }
+        if self.has_near_condition() {
+            // The highest is the parent in the list, below a CAST, a plus, the IN, and the AND.
+            return parent.saturating_add(4);
+        }
+        // The column of the child is two high, with its plus.
+        parent.max(2).saturating_add(1)
+    }
+
+    /// Whether a condition stands beside the exact one so that an index can serve it.
+    fn has_near_condition(&self) -> bool {
+        self.is_searchable && self.rule.collation.name.eq_ignore_case(&binary_collation())
     }
 
     /// Whether a plain comparison with a column of this type goes by the type of the parent. `fkUsesLhsAffinity`.
@@ -406,28 +432,6 @@ impl KeyPair {
             Some(Affinity::Numeric | Affinity::Integer | Affinity::Real | Affinity::FlexibleNumeric) => true,
         }
     }
-}
-
-/// Two conditions that hold together, by AND.
-pub(crate) fn both(left: BoundExpression, right: BoundExpression) -> BoundExpression {
-    let (left, right) = (Arc::new(left), Arc::new(right));
-    BoundExpression::plain(BoundExpressionKind::Binary { operator: BinaryOperator::And, left, right })
-}
-
-fn equality(left: BoundExpression, right: BoundExpression, rule: ComparisonRule) -> BoundExpression {
-    let comparison = BoundComparison { operator: Comparison::Equal, left, right, rules: vec![rule] };
-    BoundExpression::plain(BoundExpressionKind::Comparison(Arc::new(comparison)))
-}
-
-fn plus(operand: BoundExpression) -> BoundExpression {
-    BoundExpression::plain(BoundExpressionKind::Plus(Arc::new(operand)))
-}
-
-/// `operand COLLATE collation`
-fn in_collation(operand: BoundExpression, collation: &Arc<BoundCollation>) -> BoundExpression {
-    let affinity = operand.affinity;
-    let collation = Some(ExpressionCollation { collation: collation.clone(), is_explicit: true });
-    BoundExpression { kind: BoundExpressionKind::Collate(Arc::new(operand)), affinity, collation, token: None }
 }
 
 /// What a trigger or the action of a foreign key does, over `RowReference::Old` and `RowReference::New`. It can set

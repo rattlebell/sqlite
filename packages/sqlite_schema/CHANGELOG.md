@@ -53,12 +53,24 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     statement.
   - `KeyPair` has the field `is_searchable` and the method `condition`, which compares the key of a parent with a column
     of a child as SQLite does. The filter of the action of a foreign key is made of it, so it can hold a second condition
-    by which an index of the child serves, and those of several columns are joined by AND.
+    by which an index of the child serves, and those of several columns are joined by AND. So is the condition by which
+    the action of an UPDATE looks for a new key, which was one comparison of two rows.
   - `Table::is_own_tree`, `rowid_conflict`, `is_autoincrement`, and `can_be_null`, `BoundTable::own_index`,
     `BoundExpression::can_be_null`, and `DatabaseSchema::sequence_table` answer what the definition says of a row.
   - `CheckPosition` is the place of a constraint in `Table::checks`.
+  - `Column` has the field `declared_collation`, an `Option`, in place of `collation`, which is a method now and gives
+    `BINARY` where the text names none.
+  - The value of a generated column that is a name alone, as in `AS (x)`, is the `Plus` of that column, as in SQLite.
+    The text stays as it is written.
 
 ### Fixes
+
+- tell a planner what a change touches (#26)
+  - `INSERT INTO a SELECT * FROM b` between tables of one shape is taken where SQLite copies the rows whatever stands
+    in the target, also with generated columns, or with a HAVING or an ON CONFLICT clause that it does not read then.
+  - An UPDATE that names the rowid more than once keeps it where the authorizer ignores the last of these names.
+  - A foreign key over so many columns that the condition for it is higher than the limit on expressions is refused, as
+    in SQLite.
 
 - fold tests for NULL and check rows of VALUES as SQLite does (#23)
   - In a WHERE, `x IS NULL` of a column that is never NULL is the `Plus` of a 0, and reads no row of a query around it.
