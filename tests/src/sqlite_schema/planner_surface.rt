@@ -1,0 +1,745 @@
+//! What the package gives to whoever plans a bound statement: the walk, the map, and the comparison of its tree, the
+//! numbers of its sources, and the questions that only SQLite's own rules answer.
+
+use std::collections::BTreeSet;
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{
+    BoundCollation, BoundColumn, BoundCore, BoundExpression, BoundExpressionKind, BoundRaise, BoundSelect,
+    BoundSourceKind, BoundStatement, BoundStep, BoundSubquery, BoundTable, ChangeTarget, ColumnIndex, ComparisonRule,
+    ComputedColumns, ExpressionCollation, ExpressionPosition, Likeness, ModuleCall, PartMap, QueryId, RowField,
+    RowReference, SchemaError, SchemaErrorKind, SourceId, SourceName, TreePart, ValueType, WalkStep, INNER_QUERY_LEVELS,
+    MAXIMUM_DEPTH, SOURCE_QUERY_LEVELS,
+};
+use rattlebell__sqlite_syntax::RaiseAction;
+use rattlebell__sqlite_vm::Affinity;
+
+use crate::sqlite_schema::support::{text, TestConnection};
+
+const SCHEMA: [&str; 4] = [
+    "CREATE TABLE t(a, b)",
+    "CREATE TABLE u(a, b)",
+    "CREATE VIEW v AS SELECT a, (SELECT max(u.b) FROM u WHERE u.a = t.a) AS m FROM t",
+    "CREATE VIRTUAL TABLE f USING fts5(c)",
+];
+
+/// Expressions of every kind that `prepare` gives in a query, over `t`.
+const EXPRESSIONS: [&str; 18] = [
+    "x'00' || ?2",
+    "NOT a",
+    "-a",
+    "+a",
+    "a = b AND (a, 1) < (b, 2)",
+    "a IS NULL",
+    "a NOT BETWEEN 1 AND b",
+    "a IN (1, b)",
+    "a IN (SELECT a FROM u)",
+    "EXISTS (SELECT 1 FROM u WHERE u.a = t.a)",
+    "(SELECT b FROM u)",
+    "abs(a)",
+    "group_concat(DISTINCT a)",
+    "group_concat(a, ',' ORDER BY b DESC NULLS LAST) FILTER (WHERE a > 1)",
+    "sum(a) FILTER (WHERE b) OVER (PARTITION BY a ORDER BY b ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING)",
+    "CASE a WHEN 1 THEN b WHEN 2 THEN 3 ELSE 4 END",
+    "CAST(a AS TEXT)",
+    "a COLLATE nocase",
+];
+
+/// How many kinds of expressions there are.
+const KIND_COUNT: usize = 25;
+
+pub fn run() {
+    let connection = TestConnection::with_schema(&SCHEMA);
+    check_maps(&connection);
+    check_map_from_below(&connection);
+    check_new_kinds(&connection);
+    check_walk(&connection);
+    check_rewrite(&connection);
+    check_renewal(&connection);
+    check_distinct_numbers(&connection);
+    check_comparison_rules();
+    check_generated_columns();
+    check_fitting_rows();
+    check_handles();
+    check_source_names();
+}
+
+fn plain(kind: BoundExpressionKind) -> BoundExpression {
+    BoundExpression::plain(kind)
+}
+
+fn number(value: i64) -> BoundExpression {
+    plain(BoundExpressionKind::Literal(Value::Integer(value)))
+}
+
+/// The first result of a query over `t`.
+fn bound(connection: &TestConnection, expression: &str) -> BoundExpression {
+    connection.query(&format!("SELECT {} FROM t", expression)).results.remove(0)
+}
+
+/// A subquery with two columns, which `prepare` takes only where it is compared.
+fn row_query(connection: &TestConnection) -> BoundExpression {
+    bound(connection, "(SELECT a, b FROM u) = (1, 2)").operands()[0].clone()
+}
+
+fn element(row: BoundExpression, place: usize) -> BoundExpression {
+    plain(BoundExpressionKind::Element { row: Arc::new(row), place })
+}
+
+fn if_matched(source: SourceId, value: BoundExpression) -> BoundExpression {
+    plain(BoundExpressionKind::IfMatched { source, value: Arc::new(value) })
+}
+
+fn source_of(expression: &BoundExpression) -> SourceId {
+    match expression.kind {
+        BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), .. }) => source,
+        _ => panic!("no column of a source: {:?}", expression),
+    }
+}
+
+fn shown(expression: &BoundExpression) -> String {
+    format!("{:?}", expression)
+}
+
+/// An expression of each kind, some of them several times.
+fn expressions_of_each_kind(connection: &TestConnection) -> Vec<BoundExpression> {
+    let mut all: Vec<BoundExpression> =
+        EXPRESSIONS.iter().map(|expression| bound(connection, expression)).collect();
+    let source = source_of(&bound(connection, "a"));
+    let fault = SchemaError { kind: SchemaErrorKind::TooLarge, offset: None };
+    let message = Arc::new(bound(connection, "a || 'b'"));
+    all.extend([
+        plain(BoundExpressionKind::MissingFunction { name: text("absent") }),
+        plain(BoundExpressionKind::Refused(Box::new(fault))),
+        plain(BoundExpressionKind::Raise(BoundRaise::Ignore)),
+        plain(BoundExpressionKind::Raise(BoundRaise::Error { action: RaiseAction::Abort, message })),
+        element(row_query(connection), 1),
+        if_matched(source, bound(connection, "a + 1")),
+    ]);
+    let kinds: BTreeSet<String> = all.iter().flat_map(kinds_in).collect();
+    assert_eq!(kinds.len(), KIND_COUNT, "{:?}", kinds);
+    all
+}
+
+/// The names of the kinds of an expression and of those in it.
+fn kinds_in(expression: &BoundExpression) -> Vec<String> {
+    let mut kinds = Vec::new();
+    let walked = expression.try_for_each(|part, _| {
+        let kind = format!("{:?}", part.kind);
+        kinds.push(kind.split(|letter: char| !letter.is_ascii_alphabetic()).next().unwrap_or_default().to_string());
+        Ok::<(), Infallible>(())
+    });
+    assert!(walked.is_ok());
+    kinds
+}
+
+/// Puts the place of a query in a list where the query was.
+#[derive(Default)]
+struct TakeQueries {
+    queries: Vec<BoundSelect>,
+    /// The operands it was asked for.
+    operands: Vec<String>,
+}
+
+impl PartMap<BoundSelect, usize> for TakeQueries {
+    type Stop = Infallible;
+
+    fn map_operand(&mut self, operand: &BoundExpression) -> Result<BoundExpression<usize>, Infallible> {
+        self.operands.push(shown(operand));
+        operand.try_map_parts(self)
+    }
+
+    fn map_subquery(&mut self, subquery: &BoundSubquery) -> Result<BoundSubquery<usize>, Infallible> {
+        self.queries.push(subquery.query.clone());
+        Ok(BoundSubquery { query: self.queries.len() - 1, is_correlated: subquery.is_correlated })
+    }
+}
+
+/// Puts the queries back.
+struct GiveQueries(Vec<BoundSelect>);
+
+impl PartMap<usize, BoundSelect> for GiveQueries {
+    type Stop = usize;
+
+    fn map_operand(&mut self, operand: &BoundExpression<usize>) -> Result<BoundExpression, usize> {
+        operand.try_map_parts(self)
+    }
+
+    fn map_subquery(&mut self, subquery: &BoundSubquery<usize>) -> Result<BoundSubquery, usize> {
+        let query = self.0.get(subquery.query).cloned().ok_or(subquery.query)?;
+        Ok(BoundSubquery { query, is_correlated: subquery.is_correlated })
+    }
+}
+
+/// A map into another form of queries and back gives the same expression, whatever its kind is.
+fn check_maps(connection: &TestConnection) {
+    for expression in expressions_of_each_kind(connection) {
+        let mut take = TakeQueries::default();
+        let Ok(mapped) = expression.try_map_parts(&mut take);
+        assert_eq!(mapped.operands().len(), expression.operands().len());
+        assert_eq!(mapped.subquery().is_some(), expression.subquery().is_some());
+        assert_eq!(mapped.levels(), expression.levels());
+        // The map asks for the operands in the order of `operands`, each before what stands in it.
+        let mut expected = Vec::new();
+        let mut open: Vec<&BoundExpression> = expression.operands().into_iter().rev().collect();
+        while let Some(operand) = open.pop() {
+            expected.push(shown(operand));
+            open.extend(operand.operands().into_iter().rev());
+        }
+        assert_eq!(take.operands, expected);
+
+        let has_query = !take.queries.is_empty();
+        match mapped.try_map_parts(&mut GiveQueries(take.queries)) {
+            Ok(back) => assert_eq!(shown(&back), shown(&expression)),
+            Err(place) => panic!("no query {}: {:?}", place, expression),
+        }
+        assert_eq!(mapped.try_map_parts(&mut GiveQueries(Vec::new())).is_err(), has_query);
+
+        // What is to be changed where it stands is the same as what is looked at.
+        let parts: Vec<String> = expression.operands().into_iter().map(shown).collect();
+        let query = expression.subquery().map(|subquery| format!("{:?}", subquery.query));
+        let mut copy = expression.clone();
+        let changeable: Vec<String> = copy
+            .parts_mut()
+            .into_iter()
+            .map(|part| match part {
+                TreePart::Expression(operand) => shown(operand),
+                TreePart::Query(query) => format!("{:?}", query),
+            })
+            .collect();
+        assert_eq!(changeable, parts.into_iter().chain(query).collect::<Vec<String>>());
+    }
+}
+
+/// Hands out what came of the operands before.
+struct ReadyParts(std::vec::IntoIter<BoundExpression<usize>>);
+
+impl PartMap<BoundSelect, usize> for ReadyParts {
+    type Stop = &'static str;
+
+    fn map_operand(&mut self, _operand: &BoundExpression) -> Result<BoundExpression<usize>, &'static str> {
+        self.0.next().ok_or("too few operands")
+    }
+
+    fn map_subquery(&mut self, _subquery: &BoundSubquery) -> Result<BoundSubquery<usize>, &'static str> {
+        Err("a query")
+    }
+}
+
+/// A deep expression is mapped from below, with no more of the stack than a flat one.
+fn check_map_from_below(connection: &TestConnection) {
+    let deep = bound(connection, &format!("a{}", " + abs(b)".repeat(900)));
+    let mut order = Vec::new();
+    let walked = deep.try_for_each_outside_queries(|part, _| {
+        order.push(part);
+        Ok::<(), Infallible>(())
+    });
+    assert!(walked.is_ok());
+    let mut ready: Vec<BoundExpression<usize>> = Vec::new();
+    for part in order.into_iter().rev() {
+        let operands = ready.split_off(ready.len() - part.operands().len());
+        match part.try_map_parts(&mut ReadyParts(operands.into_iter())) {
+            Ok(mapped) => ready.push(mapped),
+            Err(fault) => panic!("{}: {:?}", fault, part),
+        }
+    }
+    let [mapped] = &ready[..] else { panic!("{} expressions", ready.len()) };
+    assert_eq!(mapped.likeness(&deep), Likeness::Same);
+}
+
+/// The two kinds that only a planner makes.
+fn check_new_kinds(connection: &TestConnection) {
+    let query = connection.query("SELECT t.a, u.a FROM t, u");
+    let (first, second) = (source_of(&query.results[0]), source_of(&query.results[1]));
+    let row = || plain(BoundExpressionKind::Row(vec![number(1), number(2)]));
+    assert_eq!(element(row(), 0).likeness(&element(row(), 0)), Likeness::Same);
+    assert_eq!(element(row(), 0).likeness(&element(row(), 1)), Likeness::Different);
+    assert_eq!(element(row(), 0).likeness(&number(1)), Likeness::Different);
+    // No query is the same as another one, and neither are their elements.
+    let query = element(row_query(connection), 0);
+    assert_eq!(query.likeness(&query), Likeness::Different);
+    let matched = |source, value| if_matched(source, number(value));
+    assert_eq!(matched(first, 1).likeness(&matched(first, 1)), Likeness::Same);
+    assert_eq!(matched(first, 1).likeness(&matched(second, 1)), Likeness::Different);
+    assert_eq!(matched(first, 1).likeness(&matched(first, 2)), Likeness::Different);
+
+    assert_eq!(kinds_in(&element(row(), 1)), ["Element", "Row", "Literal", "Literal"]);
+    assert_eq!(kinds_in(&matched(first, 1)), ["IfMatched", "Literal"]);
+    assert_eq!((element(row(), 1).value_count(), matched(first, 1).value_count()), (1, 1));
+}
+
+/// Where the walk stands at each expression.
+fn check_walk(connection: &TestConnection) {
+    let positions_of = |expression: &BoundExpression| {
+        let mut positions = Vec::new();
+        let walked = expression.try_for_each(|part, position| {
+            if let BoundExpressionKind::Literal(Value::Integer(value)) = part.kind {
+                positions.push((value, position));
+            }
+            Ok::<(), Infallible>(())
+        });
+        assert!(walked.is_ok());
+        positions.sort();
+        positions
+    };
+    let outside = |depth| ExpressionPosition { depth, is_in_query: false };
+    let inside = |depth| ExpressionPosition { depth, is_in_query: true };
+    assert_eq!(positions_of(&bound(connection, "1 < -(2 + 3)")), [(1, outside(3)), (2, outside(6)), (3, outside(6))]);
+    let in_query = 2 + 1 + INNER_QUERY_LEVELS;
+    let nested = "1 < (SELECT 2 FROM (SELECT 3 AS x) LIMIT 4)";
+    let expected = [
+        (1, outside(3)),
+        (2, inside(in_query + 1)),
+        (3, inside(in_query + SOURCE_QUERY_LEVELS + 1)),
+        (4, inside(in_query + 1)),
+    ];
+    assert_eq!(positions_of(&bound(connection, nested)), expected);
+
+    // The walk outside of the queries leaves them alone, and one that is ended goes no further.
+    let mut count = 0;
+    let ended = bound(connection, nested).try_for_each_outside_queries(|_, position| {
+        assert!(!position.is_in_query);
+        count += 1;
+        if count == 2 { Err("enough") } else { Ok(()) }
+    });
+    assert_eq!((ended, count), (Err("enough"), 2));
+
+    let deep = bound(connection, &format!("a{}", " + 1".repeat(900)));
+    let deepest = positions_of(&deep).into_iter().map(|(_, position)| position.depth).max();
+    assert!(deepest.is_some_and(|depth| (1800..=MAXIMUM_DEPTH).contains(&depth)), "{:?}", deepest);
+}
+
+/// A closure over the parts of a whole query is all that a planner writes to put one expression in place of another.
+fn check_rewrite(connection: &TestConnection) {
+    let statement = "SELECT t.a, \
+        (SELECT max(u.b + t.a) FROM u, (SELECT 1 AS x UNION SELECT u.b FROM u) AS s ON s.x = t.a) \
+        FROM t WHERE t.b IN (t.a, 5) ORDER BY t.a + 1 LIMIT 3";
+    let select = connection.select(statement);
+    let BoundCore::Query(query) = &select.first else { panic!("no query") };
+    let (source, before) = (query.sources[0].id, format!("{:?}", select));
+
+    let mut changed = select.clone();
+    let mut count = 0;
+    let rewritten = changed.try_rewrite(|part| {
+        let TreePart::Expression(expression) = part else {
+            return Ok(WalkStep::Into);
+        };
+        match expression.kind {
+            BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(row), field: RowField::Column(column) })
+                if row == source && column == ColumnIndex::new(0) =>
+            {
+                *expression = number(7);
+                count += 1;
+                Ok::<WalkStep, Infallible>(WalkStep::Past)
+            }
+            _ => Ok(WalkStep::Into),
+        }
+    });
+    assert!(rewritten.is_ok());
+    assert_eq!(count, 5);
+    // What the two queries share is copied before it changes.
+    assert_eq!(format!("{:?}", select), before);
+    let expected = connection.select(&statement.replace("t.a", "7"));
+    let kinds = |select: &BoundSelect| {
+        let mut select = select.clone();
+        let mut kinds = Vec::new();
+        let walked = select.try_rewrite(|part| {
+            if let TreePart::Expression(expression) = part {
+                kinds.push(expression.kind.clone());
+            }
+            Ok::<WalkStep, Infallible>(WalkStep::Into)
+        });
+        assert!(walked.is_ok());
+        kinds.iter().filter(|kind| matches!(kind, BoundExpressionKind::Literal(Value::Integer(7)))).count()
+    };
+    assert_eq!((kinds(&changed), kinds(&expected)), (5, 5));
+
+    // An `Err` ends it, and `Past` keeps it out of what stands below.
+    let mut met = 0;
+    let ended = changed.try_rewrite(|_| {
+        met += 1;
+        if met == 3 { Err(met) } else { Ok(WalkStep::Into) }
+    });
+    assert_eq!(ended, Err(3));
+    let mut met = 0;
+    let walked = changed.try_rewrite(|_| {
+        met += 1;
+        Ok::<WalkStep, Infallible>(WalkStep::Past)
+    });
+    assert!(walked.is_ok());
+    assert_eq!(met, 1);
+}
+
+/// The numbers of the sources and of the queries of a tree, each as often as it stands there.
+#[derive(Default)]
+struct Numbers {
+    sources: Vec<SourceId>,
+    queries: Vec<QueryId>,
+}
+
+impl Numbers {
+    fn of(select: &BoundSelect) -> Numbers {
+        let mut numbers = Numbers::default();
+        let walked = select.clone().try_rewrite(|part| {
+            if let TreePart::Query(select) = part {
+                numbers.add(select);
+            }
+            Ok::<WalkStep, Infallible>(WalkStep::Into)
+        });
+        assert!(walked.is_ok());
+        numbers
+    }
+
+    fn of_expression(expression: &BoundExpression) -> Numbers {
+        let mut numbers = Numbers::default();
+        let walked = expression.clone().try_rewrite(|part| {
+            if let TreePart::Query(select) = part {
+                numbers.add(select);
+            }
+            Ok::<WalkStep, Infallible>(WalkStep::Into)
+        });
+        assert!(walked.is_ok());
+        numbers
+    }
+
+    fn add(&mut self, select: &BoundSelect) {
+        for core in std::iter::once(&select.first).chain(select.compounds.iter().map(|compound| &compound.core)) {
+            if let BoundCore::Query(query) = core {
+                self.queries.push(query.id);
+                self.sources.extend(query.sources.iter().map(|source| source.id));
+            }
+        }
+    }
+
+    fn are_distinct(&self) -> bool {
+        self.sources.iter().collect::<BTreeSet<_>>().len() == self.sources.len()
+            && self.queries.iter().collect::<BTreeSet<_>>().len() == self.queries.len()
+    }
+
+    fn share_none_with(&self, other: &Numbers) -> bool {
+        self.sources.iter().all(|source| !other.sources.contains(source))
+            && self.queries.iter().all(|query| !other.queries.contains(query))
+    }
+
+    /// What `shown` says of a tree with each of these numbers by its place here.
+    fn by_place(&self, mut shown: String) -> String {
+        for (place, source) in self.sources.iter().enumerate() {
+            shown = shown.replace(&format!("{:?}", source), &format!("source {}", place));
+        }
+        for (place, query) in self.queries.iter().enumerate() {
+            shown = shown.replace(&format!("{:?}", query), &format!("query {}", place));
+        }
+        shown
+    }
+}
+
+/// A renewed copy says the same with numbers of its own.
+fn check_renewal(connection: &TestConnection) {
+    for statement in [
+        "SELECT (SELECT max(u.a) FROM u WHERE u.a = t.b AND t.a IN (SELECT b FROM u AS w WHERE w.a = u.a)) FROM t",
+        "SELECT (SELECT sum(t.a) FROM u) FROM t",
+        "SELECT * FROM v, v AS w WHERE v.a = w.m",
+        "SELECT * FROM (SELECT a FROM t UNION SELECT b FROM u ORDER BY 1 LIMIT (SELECT 1)) AS s JOIN u ON u.a = s.a",
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c, t WHERE x < 9) SELECT * FROM c",
+        "VALUES ((SELECT a FROM t)), ((SELECT b FROM t))",
+    ] {
+        let prepared = connection.prepared(statement);
+        let BoundStatement::Select(select) = &prepared.kind else { panic!("no SELECT") };
+        let mut numbering = prepared.numbering;
+        let copy = match numbering.renew(select) {
+            Ok(copy) => copy,
+            Err(error) => panic!("{}: {}", error, statement),
+        };
+        let (old, new) = (Numbers::of(select), Numbers::of(&copy));
+        assert!(new.are_distinct() && new.share_none_with(&old), "{}", statement);
+        assert_eq!(new.sources.len(), old.sources.len(), "{}", statement);
+        assert_eq!(new.by_place(format!("{:?}", copy)), old.by_place(format!("{:?}", select)), "{}", statement);
+        let next = (numbering.next_source(), numbering.next_query());
+        let (Ok(source), Ok(query)) = next else { panic!("no number") };
+        assert!(!new.sources.contains(&source) && !new.queries.contains(&query), "{}", statement);
+    }
+
+    // What an expression names of the queries around it stays: a row, and the query whose rows an aggregate goes over.
+    let prepared = connection.prepared("SELECT (SELECT sum(t.a) FROM u WHERE u.a = 1), t.b FROM t");
+    let BoundStatement::Select(select) = &prepared.kind else { panic!("no SELECT") };
+    let BoundCore::Query(outer) = &select.first else { panic!("no query") };
+    let mut numbering = prepared.numbering;
+    let Ok(copy) = numbering.renew_expression(&outer.results[0]) else { panic!("no number") };
+    let (old, new) = (Numbers::of_expression(&outer.results[0]), Numbers::of_expression(&copy));
+    assert!(new.share_none_with(&old) && !new.sources.is_empty());
+    let subquery = copy.subquery().map(|subquery| &subquery.query.first);
+    let Some(BoundCore::Query(inner)) = subquery else { panic!("no query") };
+    let BoundExpressionKind::Aggregate(call) = &inner.results[0].kind else { panic!("no aggregate") };
+    assert_eq!((call.owner, source_of(&call.arguments[0])), (outer.id, outer.sources[0].id));
+    let filter = inner.filter.as_ref().map(|filter| &filter.kind);
+    let Some(BoundExpressionKind::Comparison(comparison)) = filter else { panic!("no comparison") };
+    assert_eq!(source_of(&comparison.left), inner.sources[0].id);
+
+    // A column has nothing to renew, and takes no number.
+    let before = numbering.clone();
+    let Ok(copy) = numbering.renew_expression(&if_matched(outer.sources[0].id, outer.results[1].clone())) else {
+        panic!("no number");
+    };
+    assert_eq!(source_of(copy.operands()[0]), outer.sources[0].id);
+    assert_eq!(numbering, before);
+}
+
+/// Each source and each query of a statement has a number of its own, also where one text stands for two of them.
+fn check_distinct_numbers(connection: &TestConnection) {
+    for (statement, source_count) in [
+        ("SELECT * FROM v, v AS w", 6),
+        ("SELECT (SELECT a FROM u) AS x FROM t WHERE x = 1", 3),
+        ("SELECT (SELECT a FROM u) AS x FROM t GROUP BY x HAVING x > 1 ORDER BY x + 2", 5),
+        ("SELECT (SELECT max(y) FROM (SELECT b AS y FROM u)) AS x FROM t WHERE x = 1 OR x IN (x, 2)", 9),
+        ("WITH c AS (SELECT a FROM u) SELECT * FROM c, c AS d", 4),
+    ] {
+        let prepared = connection.prepared(statement);
+        let BoundStatement::Select(select) = &prepared.kind else { panic!("no SELECT") };
+        let numbers = Numbers::of(select);
+        assert!(numbers.are_distinct(), "{}", statement);
+        assert_eq!(numbers.sources.len(), source_count, "{}", statement);
+        let mut numbering = prepared.numbering;
+        let Ok(next) = numbering.next_source() else { panic!("no number") };
+        assert!(numbers.sources.iter().all(|source| source.number() < next.number()), "{}", statement);
+        assert_eq!(prepared.settings, connection.settings);
+    }
+}
+
+/// `sqlite3CompareAffinity` and `sqlite3BinaryCompareCollSeq` in `expr.c`.
+fn check_comparison_rules() {
+    let numbers = [Affinity::Numeric, Affinity::Integer, Affinity::Real, Affinity::FlexibleNumeric];
+    let mut cases = vec![
+        (None, None, None),
+        (None, Some(Affinity::Blob), None),
+        (None, Some(Affinity::Text), Some(Affinity::Text)),
+        (Some(Affinity::Blob), Some(Affinity::Blob), None),
+        (Some(Affinity::Blob), Some(Affinity::Text), None),
+        (Some(Affinity::Text), Some(Affinity::Text), None),
+    ];
+    for number in numbers {
+        for other in [None, Some(Affinity::Blob), Some(Affinity::Text)].into_iter().chain(numbers.map(Some)) {
+            cases.push((Some(number), other, Some(Affinity::Numeric)));
+        }
+    }
+    let binary = BoundCollation::binary();
+    let of_affinity = |affinity| ValueType { affinity, collation: None };
+    for (left, right, expected) in cases {
+        for (left, right) in [(left, right), (right, left)] {
+            let rule = ComparisonRule::between(&of_affinity(left), &of_affinity(right), &binary);
+            assert_eq!(rule.affinity, expected, "{:?} {:?}", left, right);
+            assert!(Arc::ptr_eq(&rule.collation, &binary));
+        }
+    }
+    assert!(binary.require().is_ok() && binary.name == text("BINARY"));
+
+    let collated = |name: &str, is_explicit| {
+        let collation = Arc::new(BoundCollation { name: text(name), collation: None });
+        ValueType { affinity: None, collation: Some(ExpressionCollation { collation, is_explicit }) }
+    };
+    let (none, a, b) = (ValueType::default(), collated("a", false), collated("b", false));
+    let (explicit_a, explicit_b) = (collated("a", true), collated("b", true));
+    for (left, right, expected) in [
+        (&none, &b, "b"),
+        (&a, &none, "a"),
+        (&a, &b, "a"),
+        (&a, &explicit_b, "b"),
+        (&explicit_a, &b, "a"),
+        (&explicit_a, &explicit_b, "a"),
+    ] {
+        let rule = ComparisonRule::between(left, right, &binary);
+        assert_eq!(rule.collation.name, text(expected), "{:?} {:?}", left, right);
+        // One the connection lacks is an error only once something compares by it.
+        assert!(rule.collation.require().is_err());
+    }
+}
+
+/// The table that a DELETE takes the rows from.
+fn target_of(connection: &TestConnection, table: &str) -> Arc<BoundTable> {
+    match connection.bound(&format!("DELETE FROM {}", table)) {
+        BoundStatement::Delete(delete) => match &delete.target {
+            ChangeTarget::Table(table) => Arc::clone(table),
+            _ => panic!("no table: {}", table),
+        },
+        _ => panic!("no DELETE: {}", table),
+    }
+}
+
+/// The tables of a file, whose generated columns no CREATE TABLE took. SQLite gives the same faults for an INSERT.
+fn check_generated_columns() {
+    let connection = TestConnection::with_rows(&[
+        "table|g|g|2|CREATE TABLE g(a, b AS (d + 1), c AS (a), d AS (c + 1) STORED, e AS (b))",
+        "table|given|given|3|CREATE TABLE given(a, b DEFAULT 1)",
+        "table|unread|unread|4|CREATE TABLE unread(a, b AS (1 OR b))",
+        "table|l|l|5|CREATE TABLE l(a, b AS (c), c AS (b))",
+        "table|u|u|6|CREATE TABLE u(a, b AS (absent(a)), c AS (missing(a)))",
+        "table|k|k|7|CREATE TABLE k(a, b AS (absent(a)), c AS (c))",
+        "table|m|m|8|CREATE TABLE m(a, b AS (c + absent(a)), c AS (missing(a)), d AS (a))",
+        "table|p|p|9|CREATE TABLE p(a, b INT AS (c), c AS (absent(a)), CHECK (b > 0), CHECK (missing(b)))",
+        "index|i|p|10|CREATE INDEX i ON p(b)",
+    ]);
+    for (table, expected) in [
+        ("g", Ok(vec![2, 3, 1, 4])),
+        ("given", Ok(Vec::new())),
+        ("unread", Err("generated column loop on \"b\"")),
+        ("l", Err("generated column loop on \"c\"")),
+        ("u", Err("unknown function: missing()")),
+        ("k", Err("generated column loop on \"c\"")),
+        ("m", Err("unknown function: absent()")),
+    ] {
+        let order = ComputedColumns::order_in_new_row(&target_of(&connection, table));
+        let places = order.map(|order| order.into_iter().map(ColumnIndex::position).collect::<Vec<usize>>());
+        assert_eq!(places.map_err(|error| error.to_string()), expected.map_err(str::to_string), "{}", table);
+    }
+
+    // A stored row computes a virtual column wherever something names it, and a new row has it by then.
+    let (table, limits) = (target_of(&connection, "p"), connection.settings.limits);
+    let (stored, new) = (ComputedColumns::of(&table), ComputedColumns::of_new_row(&table));
+    let message = |checked: Result<(), SchemaError>| checked.err().map(|error| error.to_string());
+    let absent = Some("unknown function: absent()".to_string());
+    let missing = Some("unknown function: missing()".to_string());
+    assert_eq!(message(stored.check(&table.checks[0], &limits)), absent);
+    assert_eq!(message(new.check(&table.checks[0], &limits)), None);
+    assert_eq!(message(new.check(&table.checks[1], &limits)), missing);
+    assert_eq!(message(stored.check_index(&table.indexes[0], &limits)), absent);
+    assert_eq!(message(new.check_index(&table.indexes[0], &limits)), None);
+    assert_eq!(message(stored.check_rows(&[], &limits)), absent);
+    assert_eq!(message(new.check_rows(&[], &limits)), None);
+
+    // An expression over another table names columns that this one lacks, which is no reason to panic.
+    let wide = target_of(&connection, "g");
+    let given = target_of(&connection, "given");
+    for column in &wide.columns {
+        if let Some(value) = &column.value {
+            assert!(ComputedColumns::of(&given).check(value, &limits).is_ok());
+        }
+    }
+}
+
+fn check_fitting_rows() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE a(x INTEGER, y AS (x + 1), CHECK (x > 0))",
+        "CREATE TABLE same(z INTEGER, y AS (z + 1), CHECK (z > 0))",
+        "CREATE TABLE unchecked(x INTEGER, y AS (x + 1))",
+        "CREATE TABLE computed(x INTEGER, y AS (x + 2), CHECK (x > 0))",
+        "CREATE TABLE typed(x TEXT, y AS (x + 1), CHECK (x > 0))",
+        "CREATE TABLE indexed(x INTEGER, y AS (x + 1), CHECK (x > 0))",
+        "CREATE INDEX i ON indexed(y)",
+    ]);
+    let fits = |target, source| target_of(&connection, target).fits_rows_of(&target_of(&connection, source));
+    assert!(fits("a", "a") && fits("a", "same") && fits("same", "a"));
+    assert!(!fits("a", "unchecked") && !fits("a", "computed") && !fits("a", "typed"));
+    assert!(fits("a", "indexed") && !fits("indexed", "a"));
+}
+
+/// The handle that the modules of the connection gave comes back with the statement.
+fn check_handles() {
+    let connection = TestConnection::with_schema(&SCHEMA);
+    let known = connection.declared_table("f");
+    assert_eq!((known.handle().database(), known.handle().name()), ("main", "f"));
+    assert!(Arc::ptr_eq(known.handle(), connection.declared_table("main.F").handle()));
+    let eponymous = connection.declared_table("json_each");
+    assert_eq!(eponymous.handle().name(), "json_each");
+    let BoundStatement::Delete(delete) = connection.bound("DELETE FROM f") else { panic!("no DELETE") };
+    let ChangeTarget::Virtual(table) = &delete.target else { panic!("no virtual table") };
+    assert!(Arc::ptr_eq(known.handle(), table.declared.handle()));
+
+    let call_of = |statement: &str| {
+        let plan = connection.plan(statement);
+        plan.databases.into_iter().find_map(|change| change.module_call)
+    };
+    let Some(ModuleCall::Create { handle, .. }) = call_of("CREATE VIRTUAL TABLE temp.n USING fts5(a)") else {
+        panic!("no CREATE");
+    };
+    assert_eq!((handle.database(), handle.name(), handle.declaration().is_none()), ("temp", "n", true));
+    let Some(ModuleCall::Destroy { handle, .. }) = call_of("DROP TABLE f") else { panic!("no DROP") };
+    assert!(Arc::ptr_eq(known.handle(), &handle));
+    let Some(ModuleCall::Rename { handle, .. }) = call_of("ALTER TABLE f RENAME TO n") else { panic!("no RENAME") };
+    assert!(Arc::ptr_eq(known.handle(), &handle));
+}
+
+/// The two forms of a name, `-` for none.
+fn both_forms(name: &SourceName) -> String {
+    let form = |form: Option<rattlebell__sqlite_syntax::Text>| form.map_or("-".to_string(), |name| name.to_string());
+    format!("{} {}", form(name.shown()), form(name.shown_by_name()))
+}
+
+fn names_in(select: &BoundSelect) -> Vec<String> {
+    let mut names = Vec::new();
+    let walked = select.clone().try_rewrite(|part| {
+        if let TreePart::Query(select) = part {
+            if let BoundCore::Query(query) = &select.first {
+                names.extend(query.sources.iter().map(|source| both_forms(&source.name)));
+            }
+        }
+        Ok::<WalkStep, Infallible>(WalkStep::Into)
+    });
+    assert!(walked.is_ok());
+    names
+}
+
+/// How EXPLAIN QUERY PLAN calls a source, as the shell shows it for these statements under `.eqp on`.
+fn check_source_names() {
+    let connection = TestConnection::with_schema(&[
+        "CREATE TABLE t1(a)",
+        "CREATE TABLE log(a)",
+        "CREATE VIEW v AS SELECT * FROM main.T1",
+        "CREATE TEMP VIEW tv AS SELECT * FROM main.T1",
+        "CREATE TRIGGER r AFTER INSERT ON log BEGIN DELETE FROM T1 WHERE a IN (SELECT a FROM Log); END",
+        "CREATE TEMP TRIGGER tr AFTER DELETE ON t1 BEGIN SELECT * FROM main.V, main.T1 AS k, main.T1; END",
+        "CREATE TRIGGER rv INSTEAD OF DELETE ON v BEGIN SELECT 1; END",
+        "CREATE TRIGGER uv INSTEAD OF UPDATE ON v BEGIN SELECT 1; END",
+    ]);
+    for (statement, expected) in [
+        ("SELECT * FROM MAIN.T1", &["MAIN.T1 MAIN.T1"][..]),
+        ("SELECT * FROM T1", &["T1 T1"]),
+        ("SELECT * FROM main.t1 AS x", &["x main.t1"]),
+        // A view that is read never shows its database, and neither does what stands in the text of one of main.
+        ("SELECT * FROM main.V", &["V V", "T1 T1"]),
+        ("SELECT * FROM main.V AS w", &["w V", "T1 T1"]),
+        ("SELECT * FROM temp.TV", &["TV TV", "main.T1 main.T1"]),
+        ("SELECT * FROM (SELECT * FROM t1) AS s", &["s s", "t1 t1"]),
+        ("SELECT * FROM (SELECT * FROM t1)", &["- -", "t1 t1"]),
+        ("WITH C AS (SELECT * FROM t1) SELECT * FROM C AS D", &["D C", "t1 t1"]),
+        ("SELECT * FROM main.json_each('[1]')", &["main.json_each main.json_each"]),
+        ("SELECT * FROM main.json_each('[1]') AS q", &["q main.json_each"]),
+    ] {
+        assert_eq!(names_in(&connection.select(statement)), expected, "{}", statement);
+    }
+
+    // The targets of changes, those of a trigger among them.
+    let name_of = |statement: &str| match connection.bound(statement) {
+        BoundStatement::Update(update) => both_forms(&update.name),
+        BoundStatement::Delete(delete) => both_forms(&delete.name),
+        _ => panic!("no change: {}", statement),
+    };
+    assert_eq!(name_of("UPDATE main.T1 SET a = 1"), "main.T1 main.T1");
+    assert_eq!(name_of("UPDATE T1 AS x SET a = 1"), "x T1");
+    // With FROM the view is read as a source of the query is.
+    assert_eq!(name_of("UPDATE main.V SET a = 1 FROM log"), "V V");
+    assert_eq!(name_of("DELETE FROM main.V"), "main.V main.V");
+    assert_eq!(name_of("DELETE FROM main.V AS q"), "q main.V");
+    let program = connection.prepared("INSERT INTO log VALUES (1)").row_programs;
+    let Some(BoundStep::Delete(delete)) = program.first().and_then(|program| program.steps.first()) else {
+        panic!("no DELETE");
+    };
+    assert_eq!(both_forms(&delete.name), "T1 T1");
+    let inner = delete.filter.as_ref().and_then(BoundExpression::subquery).map(|subquery| names_in(&subquery.query));
+    assert_eq!(inner, Some(vec!["Log Log".to_string()]));
+    let programs = connection.prepared("DELETE FROM t1").row_programs;
+    let Some(BoundStep::Select(select)) = programs.first().and_then(|program| program.steps.first()) else {
+        panic!("no SELECT");
+    };
+    assert_eq!(names_in(select), ["V V", "k main.T1", "main.T1 main.T1", "T1 T1"]);
+
+    // The deletion that comes before a DROP TABLE has the name written there.
+    let schema = ["CREATE TABLE p(a PRIMARY KEY)", "CREATE TABLE c(a REFERENCES p)"];
+    let mut connection = TestConnection::with_schema(&schema);
+    connection.settings.enforces_foreign_keys = true;
+    let changes = connection.plan("DROP TABLE main.P").databases;
+    let deletes = changes.into_iter().filter_map(|change| change.implicit_delete);
+    assert_eq!(deletes.map(|implicit| both_forms(&implicit.delete.name)).collect::<Vec<_>>(), ["main.P main.P"]);
+    let sources = connection.query("SELECT * FROM p").sources;
+    assert!(matches!(&sources[0].kind, BoundSourceKind::Table { table, .. } if table.table.name == text("p")));
+}
