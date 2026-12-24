@@ -64,6 +64,10 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    In `sqlite_schema` nearly all is decided over values, so it has no core: `src/reading.rt` alone does IO, and no other
    file of the package names `rattlebell__sqlite_btree`. `scripts/check.sh` holds that too.
 
+   `sqlite_planner` does no IO at all, so what stands apart there is the choice of a plan from the program that carries
+   it out. `plannerModules` in `scripts/rules/package-rules.mjs` says for each module which others it may name, by paths
+   from `crate::` alone, and only `write` names the instructions, the registers, and the cursors of `sqlite_vm`.
+
    The test program is a crate of its own, so a package whose decisions it tests writes `#[doc(hidden)]` and
    `pub mod core;` in its root. That module is no part of the API: the README of the package does not list it, and a
    version may change it at will. So no other package names it, nor gives a sibling another name, below which a search
