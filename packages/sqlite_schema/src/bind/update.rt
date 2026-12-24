@@ -2,37 +2,33 @@
 
 //! What an UPDATE means. `sqlite3Update` in `update.c`.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_syntax::{
     tokens, Assignment, ConflictAction, Expression, ExpressionKind, FromClause, IndexHint, Name, ParseErrorKind,
     ResultColumn, Text, TokenKind, Update, UpdateChange,
 };
+use rattlebell__sqlite_vm::DatabaseId;
 
 use crate::bind::access::Permission;
 use crate::bind::column::AUTHORIZED_ROWID;
 use crate::bind::foreign_key::KeyChange;
 use crate::bind::from::{ExpandedSource, ExpandedSourceKind};
 use crate::bind::query::{ExpandedCoreKind, ExpandedQuery, ExpandedSelect, Nested};
-use crate::bind::target::{ChangeEvent, Target, WrittenPlace};
+use crate::bind::target::{ChangeEvent, Target};
 use crate::binder::{Binder, Scope};
-use crate::bound::change::{BoundAssignment, BoundJoinedRows, BoundUpdate, RowEffects};
+use crate::bound::change::{BoundAssignment, BoundJoinedRows, BoundUpdate, ChangedColumns, RowEffects};
 use crate::bound::expression::{BoundColumn, BoundExpression, BoundExpressionKind, RowField, RowReference};
 use crate::bound::query::{BoundSelect, BoundSource, QueryOrigin};
 use crate::definition::names::{is_blank, known_text};
-use crate::definition::table::{replaces, ColumnIndex};
+use crate::definition::table::{replaces, ColumnIndex, Table};
 use crate::environment::Action;
 use crate::error::name::NameFault;
 use crate::error::row_change::RowChangeFault;
 use crate::error::SchemaError;
 use crate::walk::{walk_assignments, walk_optional, ChangeStatement};
-
-/// The columns that an UPDATE changes, with those that are computed from them.
-pub(crate) struct ChangedColumns {
-    columns: Vec<bool>,
-    rowid: bool,
-    /// Whether a column of the PRIMARY KEY of a table WITHOUT ROWID is among them.
-    key: bool,
-}
 
 /// `columns = value`, where several columns stand before a subquery alone.
 pub(crate) struct WrittenAssignment<'a> {
@@ -48,7 +44,6 @@ pub(crate) struct UpdateParts<'p, 'a> {
     /// The columns, by the names that the statement gives them.
     pub(crate) names: &'p [&'p Text],
     pub(crate) assignments: Vec<BoundAssignment>,
-    pub(crate) changed: ChangedColumns,
     /// The query of a view, unless `from` has it.
     pub(crate) view: Option<BoundSelect>,
     pub(crate) from: Option<BoundJoinedRows>,
@@ -57,51 +52,10 @@ pub(crate) struct UpdateParts<'p, 'a> {
     pub(crate) returning: &'a [ResultColumn],
 }
 
-impl ChangedColumns {
-    pub(crate) fn none(target: &Target<'_>) -> ChangedColumns {
-        ChangedColumns { columns: vec![false; target.visible.columns.len()], rowid: false, key: false }
-    }
-
-    /// Those that assignments name, whatever the authorizer says to them.
-    pub(crate) fn named(target: &Target<'_>, names: &[&Text]) -> ChangedColumns {
-        let mut changed = ChangedColumns::none(target);
-        for place in names.iter().filter_map(|name| target.find_written(name)) {
-            changed.note(target, place);
-        }
-        changed
-    }
-
-    pub(crate) fn has(&self, column: ColumnIndex) -> bool {
-        self.columns.get(column.position()).copied().unwrap_or_default()
-    }
-
-    /// Whether the row takes another place in its tree.
-    pub(crate) fn moves_row(&self) -> bool {
-        self.rowid || self.key
-    }
-
-    fn note(&mut self, target: &Target<'_>, place: WrittenPlace) {
-        self.rowid |= place.field == RowField::Rowid;
-        let Some(column) = place.column.or(target.rowid_alias()) else {
-            return;
-        };
-        if let Some(is_changed) = self.columns.get_mut(column.position()) {
-            *is_changed = true;
-        }
-        let table = target.table().filter(|table| !table.has_rowid());
-        self.key |= table.is_some_and(|table| table.primary_key_columns().any(|key| key == column));
-    }
-
-    /// Whether an expression of the table names one of them. `sqlite3ExprReferencesUpdatedColumn` in `insert.c`.
-    fn touch(&self, expression: &BoundExpression) -> bool {
-        expression.descent().expressions().any(|(part, _)| match &part.kind {
-            BoundExpressionKind::Column(column) => match column.field {
-                RowField::Rowid => self.rowid,
-                RowField::Column(column) => self.has(column),
-            },
-            _ => false,
-        })
-    }
+/// A field that an assignment names, with what the authorizer leaves of its change.
+pub(crate) struct AssignedField {
+    field: RowField,
+    permission: Permission,
 }
 
 impl<'a> Binder<'a> {
@@ -128,23 +82,20 @@ impl<'a> Binder<'a> {
         let written = split_assignments(&change.assignments, self.text.bytes);
         let first = written.first().filter(|_| change.from.is_none()).map(|assignment| assignment.value);
         self.check_returning(&target, returning, true, first)?;
-        let mut changed = ChangedColumns::none(&target);
         let (assignments, view, filter, from) = match &change.from {
             None => {
-                let assignments = self.bind_assignments(&target, &written, || target.scope(), &mut changed)?;
+                let assignments = self.bind_assignments(&target, &written, || target.scope())?;
                 let (view, filter) = self.bind_target_rows(&target, change.filter.as_ref())?;
                 (assignments, view, filter, None)
             }
             Some(from) => {
-                let mut columns = Vec::with_capacity(written.len());
-                for assignment in &written {
-                    columns.push(self.assign_columns(&target, assignment, &mut changed)?);
-                }
+                let columns = written.iter().flat_map(|assignment| assignment.columns);
+                let assigned = columns.map(|name| self.assign_column(&target, name.text()));
+                let assigned = assigned.collect::<Result<Vec<_>, _>>()?;
                 let joined = self.bind_joined_rows(&target, from, change, &written);
                 let (values, filter, rows) = joined.map_err(|fault| *fault)?;
-                let assignments = columns.into_iter().zip(values);
-                let assignments = assignments.map(|(columns, value)| BoundAssignment { columns, value });
-                let assignments = assignments.filter(|assignment| assignment.columns.iter().any(Option::is_some));
+                let counts = written.iter().map(|assignment| assignment.columns.len());
+                let assignments = kept_assignments(&assigned, counts.zip(values)).into_iter().flatten();
                 (assignments.collect(), None, filter, Some(rows))
             }
         };
@@ -152,7 +103,6 @@ impl<'a> Binder<'a> {
             target: &target,
             names: &names,
             assignments,
-            changed,
             view,
             from,
             filter,
@@ -168,22 +118,28 @@ impl<'a> Binder<'a> {
         target: &Target<'a>,
         written: &[WrittenAssignment<'a>],
         scope: impl Fn() -> Scope,
-        changed: &mut ChangedColumns,
     ) -> Result<Vec<BoundAssignment>, SchemaError> {
-        let mut assignments = Vec::with_capacity(written.len());
+        let mut late_fault = self.take_late_fault();
+        let mut assigned = Vec::with_capacity(written.len());
+        let mut values = Vec::with_capacity(written.len());
+        let mut own_faults = Vec::with_capacity(written.len());
         for assignment in written {
-            let late_fault = self.take_late_fault();
             let value = self.over_rows(scope(), |binder| binder.bind_assigned(assignment))?;
-            let columns = self.assign_columns(target, assignment, changed)?;
-            // SQLite writes no program for a value that goes nowhere.
-            let is_used = columns.iter().any(Option::is_some);
-            if late_fault.is_some() || !is_used {
-                self.restore_late_fault(late_fault);
-            }
-            if is_used {
-                assignments.push(BoundAssignment { columns, value });
+            own_faults.push(self.take_late_fault());
+            values.push((assignment.columns.len(), value));
+            for name in assignment.columns {
+                assigned.push(self.assign_column(target, name.text())?);
             }
         }
+        let mut assignments = Vec::with_capacity(written.len());
+        for (assignment, own_fault) in kept_assignments(&assigned, values).into_iter().zip(own_faults) {
+            // SQLite writes no program for a value that goes nowhere.
+            if let Some(assignment) = assignment {
+                late_fault = late_fault.or(own_fault);
+                assignments.push(assignment);
+            }
+        }
+        self.restore_late_fault(late_fault);
         Ok(assignments)
     }
 
@@ -201,22 +157,12 @@ impl<'a> Binder<'a> {
         Ok(value)
     }
 
-    fn assign_columns(
-        &mut self,
-        target: &Target<'a>,
-        assignment: &WrittenAssignment<'a>,
-        changed: &mut ChangedColumns,
-    ) -> Result<Vec<Option<RowField>>, SchemaError> {
-        assignment.columns.iter().map(|name| self.assign_column(target, name.text(), changed)).collect()
-    }
-
-    /// The column that an assignment changes, or `None` for one that the authorizer leaves as it is.
+    /// What an assignment to a name gives a value. `kept_assignments` says what comes of all of them.
     pub(crate) fn assign_column(
         &mut self,
         target: &Target<'a>,
         name: &Text,
-        changed: &mut ChangedColumns,
-    ) -> Result<Option<RowField>, SchemaError> {
+    ) -> Result<AssignedField, SchemaError> {
         let Some(place) = target.find_written(name) else {
             return Err(NameFault::NoSuchColumn { column: name.clone(), is_quoted: false }.into());
         };
@@ -227,28 +173,52 @@ impl<'a> Binder<'a> {
         if place.column.is_some_and(|column| target.is_generated(column)) {
             return Err(RowChangeFault::UpdatedGeneratedColumn { column }.into());
         }
-        if !self.authorize_update(target, &column)? {
-            return Ok(None);
-        }
-        changed.note(target, place);
-        Ok(Some(place.field))
+        let action = Action::Update { table: target.name, column: &column };
+        let permission = self.authorize(action, Some(target.database))?;
+        Ok(AssignedField { field: place.field, permission })
     }
 
-    fn authorize_update(&self, target: &Target<'a>, column: &Text) -> Result<bool, SchemaError> {
-        let action = Action::Update { table: target.name, column };
-        Ok(self.authorize(action, Some(target.database))? == Permission::Granted)
+    /// What an UPDATE changes that assigns these fields. `table` is `None` for a view and for a virtual table.
+    pub(crate) fn changed_columns(
+        &mut self,
+        database: DatabaseId,
+        table: Option<&'a Arc<Table>>,
+        fields: impl IntoIterator<Item = RowField>,
+    ) -> Result<ChangedColumns, SchemaError> {
+        let mut columns = BTreeSet::new();
+        let mut has_rowid = false;
+        for field in fields {
+            match field {
+                RowField::Rowid => {
+                    has_rowid = true;
+                    columns.extend(table.and_then(|table| table.rowid_alias()));
+                }
+                RowField::Column(column) => {
+                    columns.insert(column);
+                }
+            }
+        }
+        let Some(table) = table else {
+            return Ok(ChangedColumns::new(None, columns, has_rowid));
+        };
+        self.add_generated(database, table, &mut columns, has_rowid)?;
+        let changed = ChangedColumns::new(Some(table), columns, has_rowid);
+        let rewrites_for_keys = self.rewrites_for_keys(database, table, &changed);
+        Ok(changed.with_key_rewrites(rewrites_for_keys))
     }
 
     /// Adds the generated columns that are computed from changed ones, however far apart.
-    pub(crate) fn add_generated(
+    fn add_generated(
         &mut self,
-        target: &Target<'a>,
-        changed: &mut ChangedColumns,
+        database: DatabaseId,
+        table: &'a Arc<Table>,
+        changed: &mut BTreeSet<ColumnIndex>,
+        has_rowid: bool,
     ) -> Result<(), SchemaError> {
-        let Some(table) = target.table().filter(|table| table.columns.iter().any(|column| column.is_generated())) else {
+        if !table.columns.iter().any(|column| column.is_generated()) {
             return Ok(());
-        };
-        let bound = self.bound_table(target.database, table)?;
+        }
+        let bound = self.bound_table(database, table)?;
         // For each column those that are computed from it, and behind them those computed from the rowid.
         let rowid = table.columns.len();
         let mut users: Vec<Vec<usize>> = vec![Vec::new(); rowid + 1];
@@ -257,23 +227,22 @@ impl<'a> Binder<'a> {
             let Some(expression) = &column.value else {
                 continue;
             };
-            for (part, _) in expression.descent().expressions() {
-                size += 1;
-                if let BoundExpressionKind::Column(column) = &part.kind {
-                    let used = match column.field {
-                        RowField::Rowid => rowid,
-                        RowField::Column(column) => column.position(),
-                    };
-                    users[used].push(user);
-                }
-            }
+            let searched = expression.search_fields(|field| {
+                let used = match field {
+                    RowField::Rowid => rowid,
+                    RowField::Column(column) => column.position(),
+                };
+                users[used].push(user);
+                false
+            });
+            size += searched.visited;
         }
         self.charge(size)?;
-        let mut open: Vec<usize> = (0..rowid).filter(|column| changed.columns[*column]).collect();
-        open.extend(changed.rowid.then_some(rowid));
+        let mut open: Vec<usize> = changed.iter().map(|column| column.position()).collect();
+        open.extend(has_rowid.then_some(rowid));
         while let Some(used) = open.pop() {
             for user in &users[used] {
-                if !std::mem::replace(&mut changed.columns[*user], true) {
+                if changed.insert(ColumnIndex::new(*user)) {
                     open.push(*user);
                 }
             }
@@ -383,8 +352,8 @@ impl<'a> Binder<'a> {
 
     /// An UPDATE with what each changed row sets off.
     pub(crate) fn finish_update(&mut self, parts: UpdateParts<'_, 'a>) -> Result<BoundUpdate, SchemaError> {
-        let UpdateParts { target, names, assignments, mut changed, view, from, filter, conflict, returning } = parts;
-        self.add_generated(target, &mut changed)?;
+        let UpdateParts { target, names, assignments, view, from, filter, conflict, returning } = parts;
+        let changed = self.changed_columns(target.database, target.table(), fields_of(&assignments))?;
         let change = KeyChange::Update(&changed);
         let triggers = target.triggers_for(ChangeEvent::Update(names));
         let mut effects = self.begin_effects(target, triggers, change, conflict)?;
@@ -407,6 +376,7 @@ impl<'a> Binder<'a> {
             source: target.id,
             index: target.index(),
             assignments,
+            changed,
             from,
             filter,
             conflict,
@@ -426,26 +396,49 @@ impl<'a> Binder<'a> {
         let Some(table) = target.table() else {
             return Ok(false);
         };
-        if table.has_rowid() && changed.rowid && replaces(conflict, table.rowid_conflict()) {
+        if changed.has_rowid() && replaces(conflict, table.rowid_conflict()) {
             return Ok(true);
         }
-        let touches_all = changed.moves_row() || self.rewrites_for_keys(target, changed);
         let bound = self.bound_table(target.database, table)?;
-        let is_touched = bound.indexes.iter().any(|bound| {
-            let index = &bound.index;
-            if !index.uniqueness.as_ref().is_some_and(|unique| replaces(conflict, unique.conflict)) {
-                return false;
-            }
-            if table.is_own_tree(index) {
-                return changed.key;
-            }
-            touches_all
-                || bound.filter.as_ref().is_some_and(|filter| changed.touch(filter))
-                || bound.expressions.iter().flatten().any(|expression| changed.touch(expression))
-                || index.key.iter().any(|term| term.value.column().is_some_and(|column| changed.has(column)))
+        let is_touched = bound.indexes.iter().any(|index| {
+            let unique = index.index.uniqueness.as_ref();
+            // A row that keeps its key meets no other one in the tree of its table, though that is written again.
+            let can_meet_row = changed.moves_row() || !table.is_own_tree(&index.index);
+            unique.is_some_and(|unique| replaces(conflict, unique.conflict))
+                && can_meet_row
+                && changed.touches(&bound, index)
         });
         Ok(is_touched)
     }
+}
+
+/// The assignments of these values, each to as many of the `assigned` fields as it says, or `None` for one of which the
+/// authorizer leaves nothing.
+///
+/// The rowid can be named more than once, and by several names. One that the authorizer ignores takes back the change
+/// by each name before it, but not by one behind it: `chngRowid` in `sqlite3Update`.
+pub(crate) fn kept_assignments(
+    assigned: &[AssignedField],
+    values: impl IntoIterator<Item = (usize, BoundExpression)>,
+) -> Vec<Option<BoundAssignment>> {
+    let is_ignored_rowid =
+        |assigned: &AssignedField| assigned.field == RowField::Rowid && assigned.permission == Permission::Ignored;
+    let last_ignored = assigned.iter().rposition(is_ignored_rowid).unwrap_or(0);
+    let mut fields = assigned.iter().enumerate().map(|(place, assigned)| {
+        let is_taken_back = assigned.field == RowField::Rowid && place < last_ignored;
+        (assigned.permission == Permission::Granted && !is_taken_back).then_some(assigned.field)
+    });
+    let assignments = values.into_iter().map(|(count, value)| {
+        let columns: Vec<Option<RowField>> = fields.by_ref().take(count).collect();
+        let is_kept = columns.iter().any(|column| column.is_some());
+        is_kept.then_some(BoundAssignment { columns, value })
+    });
+    assignments.collect()
+}
+
+/// The fields that assignments give a value.
+pub(crate) fn fields_of(assignments: &[BoundAssignment]) -> impl Iterator<Item = RowField> {
+    assignments.iter().flat_map(|assignment| &assignment.columns).filter_map(|column| *column)
 }
 
 /// The names of the columns of assignments, in their order.

@@ -30,8 +30,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - A COLLATE behind the first value of a row counts in what compares the outcome of the row, as in SQLite: `y = ((1, 2)
     IS (1, 2 COLLATE rtrim))` compares by `BINARY`, whatever the collation of `y` is.
   - `QueryFault::IndexOfRecursion` is `QueryFault::NoQuerySolution`.
-  - `ComputedColumns` finds the faults of generated columns and the order they are computed in, and
-    `BoundTable::fits_rows_of` whether the rows of one table can go into another one as they are.
+  - `ComputedColumns` finds the faults of generated columns and the order they are computed in.
 - fold tests for NULL and check rows of VALUES as SQLite does (#23)
   - `BoundSource` has the field `named_columns`: the columns of it that the statement names, also where no expression is
     left that reads them.
@@ -40,13 +39,42 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - The query of a `BoundView` holds the WHERE of the statement and so gives only the rows that this keeps. The `filter`
     of the `BoundUpdate` or the `BoundDelete` is asked once more over them. An UPDATE with a FROM clause has no query
     there.
-  - `BoundInsert` has the field `is_whole_source`, which marks a query that gives one table as it is, and
-    `BoundTable::matching_indexes` names the index of that table for each one of the target.
 - build on `rattlebell__sqlite_vm` 0.3.0 and `rattlebell__sqlite_functions` 0.3.0 (#24)
   - The functions and the virtual tables it takes in are those of these versions, whose `CallError` has an
     `Option<String>` as its `text`.
+- tell a planner what a change touches (#26)
+  - `BoundUpdate` and `BoundUpsertUpdate` have the field `changed`, the `ChangedColumns`: which columns change with the
+    generated ones that rest on them, whether the row moves or is written again for a foreign key, which expressions
+    name what changes, and which indexes that touches.
+  - `BoundExpressionKind::Refused` holds a `BoundRefusal`, the fault with the columns that the expression names, in
+    place of the fault alone.
+  - `InsertedRows` has the variant `Row` with the values of `VALUES (…)` with one row, which was a `Query` with columns
+    that nobody named.
+  - `BoundInsert` has the fields `transfer`, a `RowTransfer` where the rows of a whole table go in as they are, with the
+    index of the source for each one of the target, and `is_alone`, whether nothing but its one row changes in the whole
+    statement.
+  - `KeyPair` has the field `is_searchable` and the method `condition`, which compares the key of a parent with a column
+    of a child as SQLite does. The filter of the action of a foreign key is made of it, so it can hold a second condition
+    by which an index of the child serves, and those of several columns are joined by AND. So is the condition by which
+    the action of an UPDATE looks for a new key, which was one comparison of two rows.
+  - `Table::is_own_tree`, `rowid_conflict`, `is_autoincrement`, and `can_be_null`, `BoundTable::own_index`,
+    `BoundExpression::can_be_null`, and `DatabaseSchema::sequence_table` answer what the definition says of a row.
+  - `Column` has the field `declared_collation`, an `Option`, in place of `collation`, which is a method now and gives
+    `BINARY` where the text names none.
+  - The value of a generated column that is a name alone, as in `AS (x)`, is the `Plus` of that column, as in SQLite.
+    The text stays as it is written.
+  - `Uniqueness` has the field `has_no_nulls`, whether SQLite knows that the key of the index is never NULL.
+  - An expression in the key of an index keeps its COLLATE, in the `Index` and in the `BoundIndex`.
 
 ### Fixes
+
+- tell a planner what a change touches (#26)
+  - `INSERT INTO a SELECT * FROM b` between tables of one shape is taken where SQLite copies the rows whatever stands
+    in the target, also with generated columns, with a HAVING or an ON CONFLICT clause that it does not read then, or
+    with more columns than `Limit::Columns` lets a result have.
+  - An UPDATE that names the rowid more than once keeps it where the authorizer ignores the last of these names.
+  - A foreign key over so many columns that the condition for it is higher than the limit on expressions is refused, as
+    in SQLite.
 
 - fold tests for NULL and check rows of VALUES as SQLite does (#23)
   - In a WHERE, `x IS NULL` of a column that is never NULL is the `Plus` of a 0, and reads no row of a query around it.

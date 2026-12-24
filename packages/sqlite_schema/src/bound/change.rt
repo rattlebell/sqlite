@@ -1,17 +1,22 @@
 #![dialect(Rust)]
 
+use std::collections::BTreeSet;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
 use rattlebell__sqlite_syntax::{ConflictAction, ReferenceAction, Text};
-use rattlebell__sqlite_vm::DatabaseId;
+use rattlebell__sqlite_vm::{Affinity, BinaryOperator, Comparison, DatabaseId};
 
-use crate::bound::expression::{BoundExpression, ComparisonRule, RowField};
+use crate::bound::comparison::ValueType;
+use crate::bound::expression::{
+    BoundExpression, BoundExpressionKind, BoundIn, BoundInSet, ComparisonRule, RowField,
+};
 use crate::bound::query::{BoundResultColumn, BoundSelect, BoundSource, IndexChoice, SourceName};
-use crate::bound::table::{BoundTable, BoundVirtualTable};
+use crate::bound::table::{BoundIndex, BoundTable, BoundVirtualTable};
 use crate::bound::{QueryId, RowProgramId, SourceId};
 use crate::definition::index::Index;
-use crate::definition::table::{ColumnIndex, ForeignKeyPosition, ValuePosition};
+use crate::definition::names::{binary_collation, known_text};
+use crate::definition::table::{ColumnIndex, ForeignKeyPosition, IndexPosition, Table, ValuePosition};
 use crate::definition::trigger::Trigger;
 
 /// What a statement changes the rows of.
@@ -49,9 +54,12 @@ pub struct BoundInsert {
     pub source: SourceId,
     /// Where they come from.
     pub rows: InsertedRows,
-    /// Whether the statement names no columns and its query is `SELECT * FROM` one source and nothing else, with no WITH
-    /// before it. Only then SQLite copies the rows as they are, where `BoundTable::fits_rows_of` allows it.
-    pub is_whole_source: bool,
+    /// How the rows go in as they are, or `None` where SQLite looks at each of them.
+    pub transfer: Option<RowTransfer>,
+    /// Whether nothing but its one row changes in the whole statement, so that the row can end the statement at once
+    /// where it breaks a foreign key: nothing else could mend that. The opposite of `isMultiWrite` in `sqliteInt.h`, as
+    /// it stands where `sqlite3FkCheck` in `fkey.c` asks for it.
+    pub is_alone: bool,
     /// Where each column of the table takes its value from, in their order.
     pub values: Vec<InsertedValue>,
     /// Which value of a row is its rowid, where the statement names the rowid and no column stands for it.
@@ -72,10 +80,28 @@ pub struct BoundInsert {
 /// Where the rows of an INSERT come from.
 #[derive(Debug, Clone)]
 pub enum InsertedRows {
-    /// A query, or VALUES.
+    /// A query, or VALUES with several rows.
     Query(Arc<BoundSelect>),
+    /// `VALUES (…)` with a single row, which is no query for SQLite: its values.
+    Row(Vec<BoundExpression>),
     /// `DEFAULT VALUES`: one row.
     Defaults,
+}
+
+/// `INSERT INTO a SELECT * FROM b` between two tables of one shape: SQLite copies the entries of each tree as they are,
+/// and looks into none of them. `xferOptimization` in `insert.c`.
+///
+/// Two things that SQLite looks at too are not known here. `PRAGMA count_changes` has it look at each row, and VACUUM
+/// has it copy what else would need an empty target.
+#[derive(Debug, Clone)]
+pub struct RowTransfer {
+    /// The table that the rows come from.
+    pub source: Arc<BoundTable>,
+    /// For each index of the target, in the order of `Table::indexes`, the one of the source with the same entries.
+    pub indexes: Vec<IndexPosition>,
+    /// Whether the rows go in unseen only while the target has none. Else each of them is inserted as any other row,
+    /// which `BoundInsert::values` and what stands beside it is for.
+    pub needs_empty_target: bool,
 }
 
 /// Where a column of a new row takes its value from.
@@ -112,6 +138,8 @@ pub enum UniqueKey {
 pub struct BoundUpsertUpdate {
     /// The assignments, over the row in the table and `RowReference::Excluded`.
     pub assignments: Vec<BoundAssignment>,
+    /// What they change.
+    pub changed: ChangedColumns,
     /// The condition of WHERE.
     pub filter: Option<BoundExpression>,
     /// What the change of the row sets off.
@@ -128,6 +156,76 @@ pub struct BoundAssignment {
     pub value: BoundExpression,
 }
 
+/// What an UPDATE changes of a row: the fields that its assignments name, without those that the authorizer leaves as
+/// they are, and the generated columns that are computed from them, however far apart.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChangedColumns {
+    /// Each column once, in their order.
+    columns: Vec<ColumnIndex>,
+    has_rowid: bool,
+    /// Whether a column of the PRIMARY KEY of a table WITHOUT ROWID is among them.
+    has_key: bool,
+    rewrites_for_keys: bool,
+}
+
+impl ChangedColumns {
+    /// `columns` has the column that is another name of the rowid too where that changes, and every generated column.
+    /// `table` is `None` for a view and for a virtual table. What a foreign key makes of the change is not known yet.
+    pub(crate) fn new(table: Option<&Table>, columns: BTreeSet<ColumnIndex>, has_rowid: bool) -> ChangedColumns {
+        let keyed = table.filter(|table| !table.has_rowid());
+        let has_key = keyed.is_some_and(|table| table.primary_key_columns().any(|column| columns.contains(&column)));
+        ChangedColumns { columns: columns.into_iter().collect(), has_rowid, has_key, rewrites_for_keys: false }
+    }
+
+    /// The same change with what foreign keys make of it.
+    pub(crate) fn with_key_rewrites(self, rewrites_for_keys: bool) -> ChangedColumns {
+        ChangedColumns { rewrites_for_keys, ..self }
+    }
+
+    /// Whether a column changes. The one that is another name of the rowid does where that changes.
+    pub fn has(&self, column: ColumnIndex) -> bool {
+        self.columns.binary_search(&column).is_ok()
+    }
+
+    /// Whether the rowid changes, under whichever name.
+    pub fn has_rowid(&self) -> bool {
+        self.has_rowid
+    }
+
+    /// Whether the row takes another place in its tree: its rowid changes, or the PRIMARY KEY of a table WITHOUT ROWID.
+    /// `chngKey` in `sqlite3Update` in `update.c`.
+    pub fn moves_row(&self) -> bool {
+        self.has_rowid || self.has_key
+    }
+
+    /// Whether the row is written again with all its entries for the sake of a foreign key, though it keeps its place:
+    /// of a key that points to its own table, or of one that does something. The answer 2 of `sqlite3FkRequired` in
+    /// `fkey.c`.
+    pub fn rewrites_for_keys(&self) -> bool {
+        self.rewrites_for_keys
+    }
+
+    /// Whether an expression over a row of the table names what changes. SQLite looks at no CHECK that does not, also
+    /// where that is `BoundExpressionKind::Refused`. `sqlite3ExprReferencesUpdatedColumn` in `insert.c`.
+    pub fn is_named_by(&self, expression: &BoundExpression) -> bool {
+        let is_changed = |field| match field {
+            RowField::Rowid => self.has_rowid,
+            RowField::Column(column) => self.has(column),
+        };
+        expression.search_fields(is_changed).is_found
+    }
+
+    /// Whether the entry of the row in an index of its table is written again. The tree of a table WITHOUT ROWID always
+    /// is, since it holds the row itself. `aRegIdx` in `sqlite3Update` in `update.c`.
+    pub fn touches(&self, table: &BoundTable, index: &BoundIndex) -> bool {
+        self.moves_row()
+            || self.rewrites_for_keys
+            || table.table.is_own_tree(&index.index)
+            || index.index.key.iter().any(|term| term.value.column().is_some_and(|column| self.has(column)))
+            || index.expressions.iter().flatten().chain(&index.filter).any(|expression| self.is_named_by(expression))
+    }
+}
+
 /// `UPDATE`
 #[derive(Debug, Clone)]
 pub struct BoundUpdate {
@@ -141,6 +239,8 @@ pub struct BoundUpdate {
     pub index: IndexChoice,
     /// The assignments, without those that the authorizer leaves nothing of.
     pub assignments: Vec<BoundAssignment>,
+    /// What they change.
+    pub changed: ChangedColumns,
     /// The query that the rows and the values come from where the statement has a FROM clause.
     pub from: Option<BoundJoinedRows>,
     /// The condition of WHERE. With a FROM clause it is that of the joined rows and is asked once. Without one,
@@ -247,9 +347,75 @@ pub struct KeyPair {
     pub child: ColumnIndex,
     /// The column of the parent.
     pub parent: RowField,
-    /// How they compare, which is as the parent does. SQLite adds a second condition where an index of the child can
-    /// serve it, which changes no result: `fkParentChildEq` in `fkey.c`.
+    /// How they compare, which is as the parent does.
     pub rule: ComparisonRule,
+    /// Whether a search of the child can go by its column: the key has several, or the column is the rowid or comes
+    /// first in an index over every row that is ordered by `BINARY`. `fkChildKeyIsIndexed` in `fkey.c`.
+    pub is_searchable: bool,
+}
+
+impl KeyPair {
+    /// The condition that a row of the child points to a row of the parent, where `parent` is the value of the key
+    /// there, and `child` the column of the child. `fkParentChildEq` in `fkey.c`.
+    pub fn condition(&self, parent: BoundExpression, child: BoundExpression) -> BoundExpression {
+        let is_parent = |parent, child| {
+            let rules = vec![self.rule.clone()];
+            BoundExpression::compared(Comparison::Equal, parent, child, rules)
+        };
+        if self.is_plain_for(child.affinity) {
+            return is_parent(parent, child);
+        }
+        // Next to the bare column its type would count. The plus takes that away, and with it every index.
+        let exact = is_parent(parent.clone(), child.clone().behind_plus());
+        let binary = &self.rule.collation;
+        if !self.has_near_condition() {
+            return exact;
+        }
+        // So a second condition takes every row that the first one does, and more, by the type of the column: what is
+        // equal as the parent compares is the value of the parent itself or the same number.
+        let number = BoundExpression {
+            affinity: Some(Affinity::Numeric),
+            token: Some(known_text("NUMERIC")),
+            ..BoundExpression::plain(BoundExpressionKind::Cast {
+                operand: Arc::new(parent.clone()),
+                affinity: Affinity::Numeric,
+            })
+        };
+        let operand = child.collated(binary.clone());
+        let rule = ComparisonRule::between(&ValueType::of(&operand), &ValueType::default(), binary);
+        let set = BoundInSet::List(vec![parent.behind_plus(), number.behind_plus()]);
+        let near = BoundIn { operand, set, is_negated: false, rules: vec![rule] };
+        let near = BoundExpression::plain(BoundExpressionKind::In(Arc::new(near)));
+        BoundExpression::binary(BinaryOperator::And, exact, near)
+    }
+
+    /// The height that SQLite gives this condition, where the value of the parent has the height `parent` and `child`
+    /// is the type of the column of the child. `sqlite3ExprSetHeightAndFlags` in `expr.c`.
+    pub(crate) fn condition_height(&self, parent: u32, child: Option<Affinity>) -> u32 {
+        if self.is_plain_for(child) {
+            return parent.saturating_add(1);
+        }
+        if self.has_near_condition() {
+            // The highest is the parent in the list, below a CAST, a plus, the IN, and the AND.
+            return parent.saturating_add(4);
+        }
+        // The column of the child is two high, with its plus.
+        parent.max(2).saturating_add(1)
+    }
+
+    /// Whether a condition stands beside the exact one so that an index can serve it.
+    fn has_near_condition(&self) -> bool {
+        self.is_searchable && self.rule.collation.name.eq_ignore_case(&binary_collation())
+    }
+
+    /// Whether a plain comparison with a column of this type goes by the type of the parent. `fkUsesLhsAffinity`.
+    fn is_plain_for(&self, child: Option<Affinity>) -> bool {
+        match self.rule.affinity {
+            None | Some(Affinity::Blob) => matches!(child, None | Some(Affinity::Blob | Affinity::Text)),
+            Some(Affinity::Text) => child == Some(Affinity::Text),
+            Some(Affinity::Numeric | Affinity::Integer | Affinity::Real | Affinity::FlexibleNumeric) => true,
+        }
+    }
 }
 
 /// What a trigger or the action of a foreign key does, over `RowReference::Old` and `RowReference::New`. It can set

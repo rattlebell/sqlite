@@ -120,9 +120,26 @@ What a planner does with a bound statement:
   `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
 - `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
   an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
-- `BoundInsert::is_whole_source` marks `INSERT INTO … SELECT * FROM …`, and `BoundTable::fits_rows_of` says whether that
-  can copy the rows of a table as they are. `BoundTable::matching_indexes` names the index of the source for each of the
-  target.
+- `BoundUpdate::changed` and `BoundUpsertUpdate::changed` are the `ChangedColumns`: which columns get a new value, the
+  generated ones that rest on them among them (`has`), whether the rowid does (`has_rowid`), whether the row leaves its
+  place (`moves_row`), whether all of it is written again for a foreign key (`rewrites_for_keys`), whether an expression
+  over the row names what changes, such as a CHECK constraint, also one that is `Refused` (`is_named_by`), and whether
+  the entry in an index is written again (`touches`).
+- `BoundInsert::transfer` is a `RowTransfer` where `INSERT INTO … SELECT * FROM …` can copy the rows of a table as they
+  are: the source, the `IndexPosition` of its index for each one of the target, and whether the target has to be empty
+  for it. Where it has not, SQLite reads nothing else of the statement, so its HAVING and its ON CONFLICT clauses are
+  not there and no fault in them counts.
+- `InsertedRows::Row` holds the values of `VALUES (…)` with one row, which is no query, and `BoundInsert::is_alone` says
+  that nothing but the one row changes in the whole statement.
+- `Table` answers what its CREATE declares: `is_own_tree`, `rowid_conflict`, `is_autoincrement`, and `can_be_null` for a
+  field of a row that is there. `BoundTable::own_index` is the index that holds the rows of a table WITHOUT ROWID, and
+  `BoundExpression::can_be_null` asks its caller about each column.
+- `DatabaseSchema::sequence_table` gives `sqlite_sequence` where AUTOINCREMENT can use it.
+- `KeyPair::condition` compares a column of a parent with that of a child as SQLite does, by an index of the child where
+  one can serve.
+- `Uniqueness::has_no_nulls` tells whether SQLite takes a unique index for one whose key is never NULL, on which the
+  weight of the index, the entries it compares, and what ANALYZE counts depend. An expression in `Index::key` stands
+  there with its COLLATE, which counts where another one is compared with it.
 - `SourceName` is how EXPLAIN QUERY PLAN calls a source or a target.
 - `BoundSource::named_columns` is what SQLite asks whether an index covers a source: `colUsed`. It can hold more than
   the expressions read, since a test for NULL that is answered leaves no column behind. A generated column in it means
@@ -151,14 +168,11 @@ What the caller hands in, an `Environment`:
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
 - `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
 
-Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. What a bound statement or a `SchemaPlan`
-consists of can hold a function, a collation, or an `f64`, so these types have no comparison; the ids, `ColumnIndex`,
-`IndexPosition`, `ForeignKeyPosition`, `ValuePosition`, `BoundColumn`, `RowReference`, `RowField`, `QueryOrigin`,
-`RowForm`, `IndexChoice`, `Recursion`, `InsertedValue`, `UniqueKey`, `RowProgramOrigin`, `AnalyzedIndexes`, `NewTreeId`,
-`NewTree`, `AddedRow`, `ChangedRow`, `SourceName`, and `Numbering` have one. `ValueType` holds a collation as well.
-`ModuleTable`, `DeclaredTable`, and `ModuleCall` hold the handle of a virtual table, and so a module. `TreePart`,
-`TreePartMut`, and `Descent` hold parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it has the
-loose `PartialEq` alone.
+Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. A type has no comparison where it holds, at any
+depth, a function, a collation, or an `f64`: so no bound expression and no query has one, and nothing that holds one of
+them, up to `BoundTable`, the bound statements, `PreparedStatement`, and `SchemaPlan`. `ModuleTable`, `DeclaredTable`,
+and `ModuleCall` hold the handle of a virtual table, and so a module. `TreePart`, `TreePartMut`, and `Descent` hold
+parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it has the loose `PartialEq` alone.
 
 ## What the packages above can rest on
 
@@ -177,7 +191,8 @@ loose `PartialEq` alone.
 - **What a definition gets wrong counts late.** SQLite takes a table whose CHECK calls a function that is not there, and
   refuses the INSERT. So such an expression is `BoundExpressionKind::MissingFunction` or `Refused`, and the planner
   raises the fault once it writes instructions for it. A table with either can still be read. The first keeps its name
-  and its arguments, the second its fault alone. Only the DEFAULTs that an INSERT or an UPDATE takes are judged here.
+  and its arguments, the second is a `BoundRefusal` with its fault and the `fields` of the row that it names. Only the
+  DEFAULTs that an INSERT or an UPDATE takes are judged here.
 - **Generated columns can loop.** SQLite looks for a loop only when it makes a table, so a stored schema can hold one.
   Whoever computes generated columns asks `ComputedColumns` first, which gives `DefinitionFault::GeneratedColumnLoop`.
 - **A change says what each row sets off.** `RowEffects` names the triggers and the foreign keys in the order of SQLite,
@@ -319,8 +334,6 @@ limit. Beside them:
   other places some are taken that it refuses. What SQLite computes while it parses, such as `x NOT IN ()`, counts as
   written, as in `sqlite_syntax`, and so do several constant rows of VALUES in a query, which SQLite writes the program
   for while it parses. So it can take such expressions where the limit on their depth refuses them here.
-- **`INSERT INTO a SELECT * FROM b HAVING …`** is refused, and so are arguments behind the table, as in `FROM b(1)`.
-  SQLite takes both where it copies the rows of a whole table at once, and then ignores what it did not read.
 - **A subquery in the target of ON CONFLICT** has the authorizer asked for a SELECT. SQLite only compares the target.
 - **Damaged roots.** A table or an index with the root 0, or an index with the root 1, is `invalid rootpage`. SQLite
   takes it, and fails later or reads the wrong tree. Under `writable_schema` the object is there without a root.

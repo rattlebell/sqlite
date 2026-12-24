@@ -7,25 +7,24 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_syntax::{ConflictAction, RaiseAction, ReferenceAction, Text};
-use rattlebell__sqlite_vm::{Comparison, DatabaseId, UnaryOperator};
+use rattlebell__sqlite_vm::{BinaryOperator, Comparison, DatabaseId, UnaryOperator};
 
 use crate::bind::access::Permission;
 use crate::bind::column::column_of;
+use crate::bind::height::chained_height;
 use crate::bind::target::Target;
-use crate::bind::update::{ChangedColumns, UpdateParts};
+use crate::bind::update::{kept_assignments, UpdateParts};
 use crate::binder::{Binder, KeyAction, ProgramKey, TableIdentity, TableKey, VisibleSource};
 use crate::bound::change::{
-    BoundAssignment, BoundDelete, BoundForeignKey, BoundStep, KeyPair, ParentKey, RowProgramOrigin, UniqueKey,
+    BoundDelete, BoundForeignKey, BoundStep, ChangedColumns, KeyPair, ParentKey, RowProgramOrigin, UniqueKey,
 };
 use crate::bound::comparison::ValueType;
-use crate::bound::expression::{
-    BoundComparison, BoundExpression, BoundExpressionKind, BoundRaise, ComparisonRule, RowField, RowReference,
-};
+use crate::bound::expression::{BoundExpression, BoundExpressionKind, BoundRaise, RowField, RowReference};
 use crate::bound::query::{
     BoundCore, BoundQuery, BoundResultColumn, BoundSelect, BoundSource, BoundSourceKind, IndexChoice, SourceName,
 };
-use crate::definition::index::IndexOrigin;
-use crate::definition::names::{known_text, NameKey};
+use crate::definition::index::{Index, IndexOrigin};
+use crate::definition::names::{binary_collation, known_text, NameKey};
 use crate::definition::schema::TableReference;
 use crate::definition::table::{ColumnIndex, ForeignKey, ForeignKeyPosition, Relation, Table};
 use crate::environment::Action;
@@ -115,19 +114,23 @@ impl<'a> Binder<'a> {
 
     /// Whether an UPDATE of these columns writes the whole row again for the sake of a foreign key: of one that points to
     /// its own table, whichever end of it changes, or of one that does something. `sqlite3FkRequired`.
-    pub(crate) fn rewrites_for_keys(&self, target: &Target<'a>, changed: &ChangedColumns) -> bool {
-        let Some(table) = target.table().filter(|_| self.environment.settings.enforces_foreign_keys) else {
+    pub(crate) fn rewrites_for_keys(
+        &self,
+        database: DatabaseId,
+        table: &Table,
+        changed: &ChangedColumns,
+    ) -> bool {
+        if !self.environment.settings.enforces_foreign_keys {
             return false;
-        };
-        let mut references = self.references_to(target.database, &table.name);
+        }
+        let mut references = self.references_to(database, &table.name);
         let rewrites = |reference: &TableReference| {
             reference.key().on_update != ReferenceAction::NoAction
                 || reference.child.name.eq_ignore_case(&table.name)
         };
+        let mut own_keys = table.foreign_keys.iter().filter(|key| key.parent.eq_ignore_case(&table.name));
         references.any(|reference| rewrites(reference) && changes_parent(changed, table, reference.key()))
-            || table.foreign_keys.iter().any(|key| {
-                key.parent.eq_ignore_case(&table.name) && changes_child(changed, key)
-            })
+            || own_keys.any(|key| changes_child(changed, key))
     }
 
     /// The foreign keys that a change can break, without what they do then. `sqlite3FkCheck`.
@@ -197,6 +200,8 @@ impl<'a> Binder<'a> {
                 }
             }
         }
+        // SQLite goes on behind a condition that is too high, and shows any other fault it then comes by.
+        let mut has_fitting_heights = Ok(());
         for (reference, found) in references {
             let key = reference.key();
             let is_immediate = !key.is_deferred && !self.environment.settings.defers_foreign_keys;
@@ -211,13 +216,25 @@ impl<'a> Binder<'a> {
             match found {
                 Some(found) => {
                     let is_removal = !matches!(change, KeyChange::Insert { .. });
-                    affected.to_table.extend(self.bind_parent_key(target, table, reference, found, is_removal)?);
+                    let parent = self.parent_key(target.database, table, &reference.child, found)?;
+                    let mut height = scan_height(&parent, &reference.child, is_removal);
+                    if self.acts(key, change) {
+                        let is_update = matches!(change, KeyChange::Update(_));
+                        height = height.max(action_height(&parent, &reference.child, is_update));
+                    }
+                    match self.check_height(height) {
+                        Ok(()) => {
+                            let bound = self.bind_parent_key(target.database, reference, parent, is_removal)?;
+                            affected.to_table.extend(bound);
+                        }
+                        fault => has_fitting_heights = fault,
+                    }
                 }
                 None if is_dropping => {}
                 None => return Err(mismatch(&reference.child, key)),
             }
         }
-        Ok(affected)
+        has_fitting_heights.map(|()| affected)
     }
 
     /// A key of the table itself. One that points to nothing is `None` only where the table goes.
@@ -258,55 +275,57 @@ impl<'a> Binder<'a> {
             permission = self.authorize_read(&identity, &parent.columns[column.position()].name)?;
         }
         let parent = match permission {
-            Permission::Granted => Some(self.parent_key(database, parent, &found)?),
+            Permission::Granted => Some(self.parent_key(database, parent, table, &found)?),
             Permission::Ignored => None,
         };
         let child = self.bound_table(database, table)?;
         Ok(Some(BoundForeignKey { child, position, parent, action: None }))
     }
 
-    /// A key that points to the table, or `None` for one whose columns the authorizer hides, so that it finds no row.
-    /// `fkScanChildren`.
+    /// A key that points to the table of `parent`, or `None` for one whose columns the authorizer hides, so that it
+    /// finds no row. `fkScanChildren`.
     fn bind_parent_key(
         &mut self,
-        target: &Target<'a>,
-        table: &'a Arc<Table>,
+        database: DatabaseId,
         reference: &'a TableReference,
-        found: &FoundKey,
+        parent: ParentKey,
         is_removal: bool,
     ) -> Result<Option<BoundForeignKey>, SchemaError> {
-        let database = target.database;
         let child = &reference.child;
         let mut permission = Permission::Granted;
         let identity = TableIdentity { database, name: child.name.clone() };
-        for (column, _) in &found.columns {
-            permission = permission.and(self.authorize_read(&identity, &child.columns[column.position()].name)?);
+        for pair in &parent.columns {
+            permission = permission.and(self.authorize_read(&identity, &child.columns[pair.child.position()].name)?);
         }
-        if is_removal && Arc::ptr_eq(child, table) && !table.has_rowid() {
+        if is_removal && Arc::ptr_eq(child, &parent.table.table) && !child.has_rowid() {
             // Without a rowid, the row itself is told from the others by its key.
-            for (_, column) in &found.columns {
-                self.authorize_read(&identity, &table.columns[column.position()].name)?;
+            for pair in &parent.columns {
+                if let RowField::Column(column) = pair.parent {
+                    self.authorize_read(&identity, &child.columns[column.position()].name)?;
+                }
             }
         }
         if permission == Permission::Ignored {
             return Ok(None);
         }
-        let parent = Some(self.parent_key(database, table, found)?);
         let child = self.bound_table(database, child)?;
-        Ok(Some(BoundForeignKey { child, position: reference.position, parent, action: None }))
+        Ok(Some(BoundForeignKey { child, position: reference.position, parent: Some(parent), action: None }))
     }
 
     fn parent_key(
         &mut self,
         database: DatabaseId,
         parent: &'a Arc<Table>,
+        child: &Table,
         found: &FoundKey,
     ) -> Result<ParentKey, SchemaError> {
         let row = self.visible_table(database, parent, RowReference::OwnRow);
-        let pairs = found.columns.iter().map(|(child, column)| {
+        let is_composite = found.columns.len() > 1;
+        let pairs = found.columns.iter().map(|(from, to)| {
             // It compares by its own type and collation alone, whatever the column has that points to it.
-            let rule = self.lone_rule(&ValueType::of(&column_of(&row, column.position())));
-            KeyPair { child: *child, parent: RowField::of(parent, *column), rule }
+            let rule = self.lone_rule(&ValueType::of(&column_of(&row, to.position())));
+            let is_searchable = is_composite || leads_index(child, *from);
+            KeyPair { child: *from, parent: RowField::of(parent, *to), rule, is_searchable }
         });
         let columns = pairs.collect();
         Ok(ParentKey { table: self.bound_table(database, parent)?, key: found.key.clone(), columns })
@@ -352,20 +371,16 @@ impl<'a> Binder<'a> {
         Ok(())
     }
 
-    /// `NOT (old.a, …) IS (new.a, …)`: only a new key matters. SQLite compares column by column, which is the same.
+    /// `NOT (old.a IS new.a AND …)`: only a new key matters.
     pub(crate) fn bind_action_condition(&mut self, action: &KeyAction) -> Result<BoundExpression, SchemaError> {
-        let mut rules = Vec::with_capacity(action.parent.columns.len());
-        let mut old = Vec::with_capacity(action.parent.columns.len());
-        let mut new = Vec::with_capacity(action.parent.columns.len());
+        let mut conditions = Vec::with_capacity(action.parent.columns.len());
         for pair in &action.parent.columns {
             let column = action.parent_column(pair);
-            let (left, right) =
-                (self.bind_trigger_column_at(&action.old, column)?, self.bind_trigger_column_at(&action.new, column)?);
-            rules.extend(self.comparison_rules(&left, &right));
-            old.push(left);
-            new.push(right);
+            let old = self.bind_trigger_column_at(&action.old, column)?;
+            let new = self.bind_trigger_column_at(&action.new, column)?;
+            conditions.push(self.compare(Comparison::Is, old, new));
         }
-        let operand = Arc::new(comparison(Comparison::Is, old, new, rules));
+        let operand = Arc::new(over_whole_key(conditions));
         self.end_late_faults()?;
         Ok(BoundExpression::plain(BoundExpressionKind::Unary { operator: UnaryOperator::Not, operand }))
     }
@@ -403,17 +418,15 @@ impl<'a> Binder<'a> {
         self.open_own_target(action.database, child, true)
     }
 
-    /// `(old.a, …) = (child.a, …)`: the rows that point to the one that changed.
+    /// `old.a = child.a AND …`: the rows that point to the one that changed.
     fn bind_children(&mut self, action: &KeyAction, child: &VisibleSource) -> Result<BoundExpression, SchemaError> {
-        let mut rules = Vec::with_capacity(action.parent.columns.len());
-        let mut old = Vec::with_capacity(action.parent.columns.len());
-        let mut own = Vec::with_capacity(action.parent.columns.len());
+        let mut conditions = Vec::with_capacity(action.parent.columns.len());
         for pair in &action.parent.columns {
-            old.push(self.bind_trigger_column_at(&action.old, action.parent_column(pair))?);
-            own.push(self.bind_column_at(child, pair.child.position())?);
-            rules.push(pair.rule.clone());
+            let old = self.bind_trigger_column_at(&action.old, action.parent_column(pair))?;
+            let own = self.bind_column_at(child, pair.child.position())?;
+            conditions.push(pair.condition(old, own));
         }
-        Ok(comparison(Comparison::Equal, old, own, rules))
+        Ok(over_whole_key(conditions))
     }
 
     /// `SELECT RAISE(ABORT, …) FROM child WHERE …`
@@ -465,26 +478,25 @@ impl<'a> Binder<'a> {
         let target = self.open_child(action, child)?;
         let names: Vec<&Text> =
             action.parent.columns.iter().map(|pair| &child.columns[pair.child.position()].name).collect();
-        let mut changed = ChangedColumns::none(&target);
-        let mut assignments = Vec::with_capacity(names.len());
+        let mut named = Vec::with_capacity(names.len());
+        let mut values = Vec::with_capacity(names.len());
         for (pair, name) in action.parent.columns.iter().zip(&names) {
-            let value = match action.action {
+            values.push(match action.action {
                 ReferenceAction::Cascade => {
                     self.bind_trigger_column_at(&action.new, action.parent_column(pair))?
                 }
                 ReferenceAction::SetDefault => self.bind_own_default(action.database, child, pair.child)?,
                 _ => BoundExpression::plain(BoundExpressionKind::Literal(Value::Null)),
-            };
-            if let Some(column) = self.assign_column(&target, name, &mut changed)? {
-                assignments.push(BoundAssignment { columns: vec![Some(column)], value });
-            }
+            });
+            named.push(self.assign_column(&target, name)?);
         }
+        let assignments = kept_assignments(&named, values.into_iter().map(|value| (1, value)));
+        let assignments = assignments.into_iter().flatten().collect();
         let filter = self.bind_children(action, &target.visible)?;
         let update = self.finish_update(UpdateParts {
             target: &target,
             names: &names,
             assignments,
-            changed,
             view: None,
             from: None,
             filter: Some(filter),
@@ -509,25 +521,43 @@ impl<'a> Binder<'a> {
     }
 }
 
-/// A comparison of single values, or of rows where there are several.
-fn comparison(
-    operator: Comparison,
-    left: Vec<BoundExpression>,
-    right: Vec<BoundExpression>,
-    rules: Vec<ComparisonRule>,
-) -> BoundExpression {
-    let (left, right) = (row_of(left), row_of(right));
-    BoundExpression::plain(BoundExpressionKind::Comparison(Arc::new(BoundComparison { operator, left, right, rules })))
+/// The condition of each column of a key as one for the whole key.
+fn over_whole_key(conditions: Vec<BoundExpression>) -> BoundExpression {
+    // A key has a column at least. Without one no row would point by it.
+    let no_row = || BoundExpression::plain(BoundExpressionKind::Literal(Value::Null));
+    BoundExpression::joined(BinaryOperator::And, conditions).unwrap_or_else(no_row)
 }
 
-fn row_of(mut values: Vec<BoundExpression>) -> BoundExpression {
-    match values.pop() {
-        Some(only) if values.is_empty() => only,
-        last => {
-            values.extend(last);
-            BoundExpression::plain(BoundExpressionKind::Row(values))
-        }
+/// The height of the condition by which SQLite looks for the rows of `child` that point to a row of the parent, whose
+/// values stand in registers. `is_removal` is whether that row goes. `fkScanChildren`.
+fn scan_height(parent: &ParentKey, child: &Arc<Table>, is_removal: bool) -> u32 {
+    let mut heights: Vec<u32> = Vec::with_capacity(parent.columns.len() + 1);
+    for pair in &parent.columns {
+        // Every value but a rowid has a COLLATE.
+        let value = if pair.parent == RowField::Rowid { 1 } else { 2 };
+        heights.push(pair.condition_height(value, Some(child.columns[pair.child.position()].affinity)));
     }
+    if is_removal && Arc::ptr_eq(child, &parent.table.table) {
+        // The row itself does not count: `rowid <> …`, or else `NOT (a IS … AND …)` over the key.
+        heights.push(if child.has_rowid() { 2 } else { same_key_height(parent).saturating_add(1) });
+    }
+    chained_height(heights)
+}
+
+/// The height of the highest condition in the program of an action: of the WHERE over the child, or of the WHEN of an
+/// UPDATE. `fkActionTrigger`.
+fn action_height(parent: &ParentKey, child: &Table, is_update: bool) -> u32 {
+    let heights = parent.columns.iter().map(|pair| {
+        // For SQLite `old.a` is an operator over two names.
+        pair.condition_height(2, Some(child.columns[pair.child.position()].affinity))
+    });
+    let filter = chained_height(heights);
+    if is_update { filter.max(same_key_height(parent).saturating_add(1)) } else { filter }
+}
+
+/// The height of `old.a IS new.a AND …` over the columns of a key.
+fn same_key_height(parent: &ParentKey) -> u32 {
+    chained_height(parent.columns.iter().map(|_| 3))
 }
 
 fn mismatch(child: &Table, key: &ForeignKey) -> SchemaError {
@@ -541,11 +571,20 @@ fn changes_child(changed: &ChangedColumns, key: &ForeignKey) -> bool {
 
 /// `fkParentIsModified`
 fn changes_parent(changed: &ChangedColumns, parent: &Table, key: &ForeignKey) -> bool {
-    let is_changed = |column: Option<ColumnIndex>| column.is_some_and(|column| changed.has(column));
     key.columns.iter().any(|column| match &column.parent {
-        Some(name) => is_changed(parent.find_column(name)),
+        Some(name) => parent.find_column(name).is_some_and(|column| changed.has(column)),
         None => parent.primary_key_columns().any(|column| changed.has(column)),
     })
+}
+
+/// Whether a search of a table by a column can go by its rowid or by an index over every row, in the order of `BINARY`.
+/// `fkChildKeyIsIndexed`.
+fn leads_index(table: &Table, column: ColumnIndex) -> bool {
+    let leads = |index: &Index| {
+        let first = index.key.first().filter(|term| term.value.column() == Some(column));
+        index.filter.is_none() && first.is_some_and(|term| term.collation.eq_ignore_case(&binary_collation()))
+    };
+    table.rowid_alias() == Some(column) || table.indexes.iter().any(|index| leads(index))
 }
 
 /// What is unique in a parent over the columns that a key points to. `sqlite3FkLocateIndex`.
@@ -577,7 +616,7 @@ fn find_parent_key(parent: &Table, key: &ForeignKey) -> Option<FoundKey> {
             }
             let definition = &parent.columns[column.position()];
             let child = children.get(&NameKey::new(&definition.name))?;
-            term.collation.eq_ignore_case(&definition.collation).then_some((*child, column))
+            term.collation.eq_ignore_case(&definition.collation()).then_some((*child, column))
         });
         if let Some(columns) = pairs.collect::<Option<Vec<_>>>() {
             return Some(FoundKey { key: UniqueKey::Index(index.clone()), columns });

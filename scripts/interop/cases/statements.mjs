@@ -29,6 +29,32 @@ const MOST_UNSEEN_FAULTS = 0.0005;
 const FEWEST_NAMED = 0.5;
 const NAME_SEPARATOR = String.fromCodePoint(0x1f);
 
+const buildNames = (letter, count) =>
+{
+  return Array.from({ length: count }, (_, i) => `${letter}${i}`).join(', ');
+};
+
+// A foreign key around the most columns that the limit on the depth of an expression lets through, from another table
+// and from the table itself.
+const wideKeys = [996, 997, 998, 999].flatMap((count) =>
+{
+  const [parent, child] = ['a', 'b'].map((letter) => buildNames(letter, count));
+
+  return ['', 'ON DELETE CASCADE ON UPDATE CASCADE'].flatMap((actions) => [
+    [
+      `CREATE TABLE p(${parent}, PRIMARY KEY (${parent}))`,
+      `CREATE TABLE child(${child}, FOREIGN KEY (${child}) REFERENCES p ${actions})`,
+    ],
+    [
+      `CREATE TABLE p(${parent}, ${child}, UNIQUE (${parent}),
+         FOREIGN KEY (${child}) REFERENCES p(${parent}) ${actions})`,
+    ],
+  ]).map((creations) => ({
+    creations: ['PRAGMA foreign_keys = ON', ...creations],
+    statements: ['DELETE FROM p', 'UPDATE p SET a0 = 1'],
+  }));
+});
+
 const explainPattern = /^explain(?:\s+query\s+plan)?\b\s*/iu;
 const heardAccessPattern = /^authorizer: (?<access>.*?) -> OK\n/gmsu;
 
@@ -177,6 +203,24 @@ const checkMutatedStatements = async (bench, { random }) =>
   expectSoundJudgements(judgements);
 };
 
+// What each program says of a key over many columns, which the corpus of the package does not hold: up to how many
+// columns it takes one.
+const checkRowChanges = async (bench) =>
+{
+  const session = await openSchemaSession(bench);
+  const judgements = [];
+
+  for (const { creations, statements } of wideKeys)
+  {
+    await setSchema(session, creations);
+    judgements.push(...(await judgeStatements(session, creations, statements)));
+  }
+
+  expectSameVerdicts(judgements, 0);
+  assert.ok(pickTexts(judgements, 'taken').length > 0, 'the changes that are taken');
+  assert.ok(pickTexts(judgements, 'refused').length > 0, 'the changes that are refused');
+};
+
 // A row of defaults in each table, as far as its constraints let one in.
 const fillTables = async (session) =>
 {
@@ -237,5 +281,6 @@ const checkResultNames = async (bench) =>
 export const statementCases = [
   { name: 'statements: the corpus over its schemas', run: checkCorpus },
   { name: 'statements: the names of the result columns', run: checkResultNames },
+  { name: 'statements: keys of many columns', run: checkRowChanges },
   ...createSeedCases(`statements: ${MUTATED_COUNT} mutated statements`, [0, 1], checkMutatedStatements),
 ];
