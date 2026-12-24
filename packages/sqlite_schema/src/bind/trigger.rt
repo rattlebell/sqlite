@@ -7,73 +7,22 @@
 //! Here a statement only notes what it sets off, and `Binder::bind_row_programs` binds that from a list, in the same
 //! order, so that triggers may nest as deep as the settings allow.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::lang::rust::native::{Eq, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
-use rattlebell__sqlite_syntax::{ConflictAction, ObjectKind, TriggerEvent, TriggerStep, TriggerStepKind};
+use rattlebell__sqlite_syntax::{ConflictAction, ObjectKind, TriggerStep, TriggerStepKind};
 use rattlebell__sqlite_vm::DatabaseId;
 
-use crate::bind::foreign_key::{AffectedKeys, KeyAction, KeyChange};
+use crate::bind::foreign_key::{AffectedKeys, KeyChange};
 use crate::bind::insert::InsertParts;
 use crate::bind::target::{is_before, ChangeEvent, Target};
-use crate::binder::{Binder, SourceText, TableIdentity, TextOwner, VisibleSource};
+use crate::binder::{Binder, KeyAction, OpenProgram, ProgramKey, RowTask, SourceText, TextOwner, VisibleSource};
 use crate::bound::change::{BoundRowProgram, BoundStep, RowEffects, RowProgramOrigin};
-use crate::bound::expression::{BoundExpression, RowReference};
+use crate::bound::expression::BoundExpression;
 use crate::bound::RowProgramId;
-use crate::definition::names::{known_text, NameKey};
-use crate::definition::table::ForeignKeyPosition;
+use crate::definition::names::NameKey;
 use crate::definition::trigger::Trigger;
 use crate::error::row_change::RowChangeFault;
 use crate::error::SchemaError;
-
-/// What the changes of rows in a statement share.
-#[derive(Default)]
-pub(crate) struct RowWork<'a> {
-    /// NEW and OLD of the program that is bound right now.
-    pub(crate) trigger_rows: Vec<VisibleSource>,
-    /// The table whose rows RETURNING gives, while its results are bound.
-    pub(crate) returned_table: Option<TableIdentity>,
-    programs: BTreeMap<ProgramKey, RowProgramId>,
-    /// The programs that are bound or being bound.
-    begun: BTreeSet<RowProgramId>,
-    /// What the statement or the step that is bound right now sets off, in its order.
-    requests: Vec<RowTask<'a>>,
-    /// What is left to bind, the next one last.
-    open: Vec<RowTask<'a>>,
-    /// How many programs are around what is bound right now.
-    depth: u32,
-}
-
-/// What one program is there once for.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum ProgramKey {
-    /// A trigger with what stands behind OR of the statement that sets it off.
-    Trigger { database: DatabaseId, name: NameKey, conflict: Option<ConflictAction> },
-    /// What a foreign key does, by its table and its place there.
-    Action { database: DatabaseId, child: NameKey, position: ForeignKeyPosition, is_update: bool },
-}
-
-enum RowTask<'a> {
-    /// A trigger from its start.
-    Trigger { program: Arc<OpenProgram<'a>>, trigger: &'a Trigger },
-    /// A step of a trigger whose condition is bound.
-    Step { program: Arc<OpenProgram<'a>>, step: &'a TriggerStep },
-    Action { program: Arc<OpenProgram<'a>>, action: KeyAction },
-    /// What refuses the step whose own programs come before this.
-    Fault(SchemaError),
-}
-
-/// What a program is bound within.
-struct OpenProgram<'a> {
-    id: RowProgramId,
-    text: SourceText<'a>,
-    /// NEW and OLD, as far as its event has them.
-    rows: Vec<VisibleSource>,
-    conflict: Option<ConflictAction>,
-    /// How many programs are around it.
-    depth: u32,
-}
 
 /// What a change of a row sets off, while its statement is bound.
 pub(crate) struct OpenEffects<'a> {
@@ -82,13 +31,6 @@ pub(crate) struct OpenEffects<'a> {
     /// Those of the triggers that run behind the change.
     after: Vec<(DatabaseId, &'a Arc<Trigger>)>,
     conflict: Option<ConflictAction>,
-}
-
-impl RowWork<'_> {
-    /// Whether what is bound right now is part of a program, and not of the statement itself.
-    pub(crate) fn is_in_program(&self) -> bool {
-        self.depth > 0
-    }
 }
 
 impl<'a> Binder<'a> {
@@ -144,14 +86,10 @@ impl<'a> Binder<'a> {
                 database,
                 trigger: trigger.clone(),
             })?;
-            let text = SourceText {
-                bytes: trigger.sql.as_bytes(),
-                owner: Some(TextOwner { object: ObjectKind::Trigger, name: &trigger.name, database }),
-                cause: Some(&trigger.name),
-                takes_quoted_strings: self.environment.settings.takes_quoted_strings_in_statements,
-                plain_rows_from: 0,
-            };
-            let rows = rows_of(target, &trigger.statement.event);
+            let owner = TextOwner { object: ObjectKind::Trigger, name: &trigger.name, database };
+            let text =
+                SourceText::of_stored_query(trigger.sql.as_bytes(), owner, Some(&trigger.name), &self.environment);
+            let rows = target.visible.trigger_rows(&trigger.statement.event);
             let program = Arc::new(OpenProgram { id, text, rows, conflict, depth: self.row_work.depth });
             self.row_work.requests.push(RowTask::Trigger { program, trigger });
             programs.push(id);
@@ -169,10 +107,8 @@ impl<'a> Binder<'a> {
         // SQLite writes the program as if a statement with OR ABORT set it off.
         let conflict = Some(ConflictAction::Abort);
         let id = self.request_program(key, conflict, || origin)?;
-        // Nobody wrote it, so no name in it looks for a row, and nothing is the cause of what it does.
-        let text =
-            SourceText { bytes: &[], owner: None, cause: None, takes_quoted_strings: false, plain_rows_from: 0 };
-        let depth = self.row_work.depth;
+        let (text, depth) = (SourceText::unwritten(), self.row_work.depth);
+        // No name in it looks for a row, since nobody wrote one.
         let program = Arc::new(OpenProgram { id, text, rows: Vec::new(), conflict, depth });
         self.row_work.requests.push(RowTask::Action { program, action });
         Ok(id)
@@ -236,7 +172,7 @@ impl<'a> Binder<'a> {
                 if !self.begin_program(&program)? {
                     return Ok(());
                 }
-                if action.is_update() {
+                if action.is_update {
                     let condition = self.within_program(&program, |binder| binder.bind_action_condition(&action))?;
                     self.set_condition(program.id, condition);
                 }
@@ -265,11 +201,22 @@ impl<'a> Binder<'a> {
         program: &OpenProgram<'a>,
         bind: impl FnOnce(&mut Binder<'a>) -> Result<T, SchemaError>,
     ) -> Result<T, SchemaError> {
-        self.row_work.trigger_rows = program.rows.clone();
         self.row_work.depth = program.depth.saturating_add(1);
-        let bound = self.within_text(program.text, bind);
-        self.row_work.trigger_rows.clear();
+        let bound = self.within_trigger_rows(program.rows.clone(), |binder| binder.within_text(program.text, bind));
         self.row_work.depth = 0;
+        bound
+    }
+
+    /// Binds with NEW and OLD of a trigger, as far as its event has them. They stand in no scope, since each query within
+    /// looks for them itself.
+    pub(crate) fn within_trigger_rows<T>(
+        &mut self,
+        rows: Vec<VisibleSource>,
+        bind: impl FnOnce(&mut Binder<'a>) -> T,
+    ) -> T {
+        self.row_work.trigger_rows = rows;
+        let bound = bind(self);
+        self.row_work.trigger_rows.clear();
         bound
     }
 
@@ -326,21 +273,4 @@ impl<'a> Binder<'a> {
             TriggerStepKind::Select(select) => Some(BoundStep::Select(Box::new(self.prepare_select(select)?))),
         })
     }
-}
-
-/// NEW and OLD of a trigger.
-fn rows_of(target: &Target<'_>, event: &TriggerEvent) -> Vec<VisibleSource> {
-    match event {
-        TriggerEvent::Insert => vec![new_row(target)],
-        TriggerEvent::Delete => vec![old_row(target)],
-        TriggerEvent::Update | TriggerEvent::UpdateOf(_) => vec![new_row(target), old_row(target)],
-    }
-}
-
-pub(crate) fn new_row(target: &Target<'_>) -> VisibleSource {
-    target.row(RowReference::New, known_text("new"))
-}
-
-pub(crate) fn old_row(target: &Target<'_>) -> VisibleSource {
-    target.row(RowReference::Old, known_text("old"))
 }

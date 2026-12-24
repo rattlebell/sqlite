@@ -4,21 +4,20 @@
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_syntax::{Expression, ExpressionKind, JoinKind, ObjectKind, ParseErrorKind};
+use rattlebell__sqlite_syntax::{Expression, ObjectKind, ParseErrorKind, Text};
 use rattlebell__sqlite_vm::DatabaseId;
 
 use crate::binder::{
-    Binder, ColumnRole, Place, Scope, SourceText, TableIdentity, TextOwner, VisibleColumn, VisibleColumns,
-    VisibleSource,
+    Binder, Place, Scope, SourceText, TableKey, TextOwner, VisibleColumn, VisibleColumns, VisibleSource,
 };
-use crate::bound::expression::{BoundExpression, BoundExpressionKind, ExpressionCollation, RowReference};
+use crate::bound::expression::{BoundExpression, BoundExpressionKind, RowReference};
 use crate::bound::table::{BoundIndex, BoundTable, BoundTableColumn};
 use crate::definition::index::{Index, IndexValue};
-use crate::definition::names::NameKey;
-use crate::definition::table::{ColumnValue, Relation, Table};
+use crate::definition::table::{ColumnIndex, ColumnValue, Relation, Table};
 use crate::definition::DefinedExpression;
-use crate::error::name::DefinitionPlace;
+use crate::error::name::{DefinitionPlace, NameFault};
 use crate::error::{SchemaError, SchemaErrorKind};
+use crate::walk::bare_name;
 
 impl<'a> Binder<'a> {
     /// A table with the expressions of its definition. Every use of it in one statement shares them.
@@ -31,8 +30,8 @@ impl<'a> Binder<'a> {
         database: DatabaseId,
         table: &'a Arc<Table>,
     ) -> Result<Arc<BoundTable>, SchemaError> {
-        let key = (database, NameKey::new(&table.name));
-        if let Some(bound) = self.tables.get(&key) {
+        let key = TableKey::new(database, &table.name);
+        if let Some(bound) = self.known.tables.get(&key) {
             return Ok(bound.clone());
         }
         let owner = TextOwner { object: ObjectKind::Table, name: &table.name, database };
@@ -40,12 +39,42 @@ impl<'a> Binder<'a> {
         // expressions, which `Binder::defined` has. An error in a text of the schema has no place.
         let text = SourceText::of_stored_definition(&[], owner);
         // Nobody is asked while a schema is read.
-        let asked = std::mem::replace(&mut self.asks_authorizer, false);
-        let bound = self.within_text(text, |binder| binder.bind_definition(database, table));
-        self.asks_authorizer = asked;
+        let bound = self.without_asking(|binder| {
+            binder.within_text(text, |binder| binder.bind_definition(database, table))
+        });
         let bound = Arc::new(bound?);
-        self.tables.insert(key, bound.clone());
+        self.known.tables.insert(key, bound.clone());
         Ok(bound)
+    }
+
+    /// The table with the DEFAULT of a column that a statement needs the value of, or `None` where it has none. SQLite took
+    /// the DEFAULT with the table, and what it lacks now is a fault only here. `missing` is how it says that a function is
+    /// not there, which differs with who needs the value.
+    pub(crate) fn usable_default(
+        &mut self,
+        database: DatabaseId,
+        table: &'a Arc<Table>,
+        column: ColumnIndex,
+        missing: impl Fn(Text) -> NameFault,
+    ) -> Result<Option<Arc<BoundTable>>, SchemaError> {
+        let ColumnValue::Given { default: Some(default) } = &table.columns[column.position()].value else {
+            return Ok(None);
+        };
+        self.authorize_stored_default(&default.expression)?;
+        let bound = self.bound_table(database, table)?;
+        let mut size = 0;
+        if let Some(value) = &bound.columns[column.position()].value {
+            value.try_for_each(|expression, _| {
+                size += 1;
+                match &expression.kind {
+                    BoundExpressionKind::MissingFunction { name } => Err(SchemaError::from(missing(name.clone()))),
+                    BoundExpressionKind::Refused(fault) => Err((**fault).clone()),
+                    _ => Ok(()),
+                }
+            })?;
+        }
+        self.charge(size)?;
+        Ok(Some(bound))
     }
 
     /// A table that the statement makes, with the expressions of its definition as in `bound_table`. It lives shorter than
@@ -146,25 +175,16 @@ impl<'a> Binder<'a> {
         relation: &'a Relation,
         row: RowReference,
     ) -> Result<VisibleSource, SchemaError> {
-        let name = relation.name();
         match relation {
             Relation::Table(table) => Ok(self.visible_table(database, table, row)),
             Relation::Virtual(table) => {
                 let declared = self.declare_virtual_table(database, table)?;
                 Ok(self.visible_new_table(database, declared.table(), row))
             }
-            Relation::View(view) => Ok(VisibleSource {
-                row,
-                name: Some(name.clone()),
-                has_alias: false,
-                table: Some(TableIdentity { database, name: name.clone() }),
-                is_joined: false,
-                columns: self.view_columns(database, view)?,
-                has_rowid: false,
-                rowid_alias: None,
-                join: JoinKind::Inner,
-                using: Vec::new(),
-            }),
+            Relation::View(view) => {
+                let columns = self.view_columns(database, view)?;
+                Ok(VisibleSource::of_view(row, database, &view.name, columns))
+            }
         }
     }
 
@@ -206,7 +226,7 @@ impl<'a> Binder<'a> {
                     // SQLite puts a plus before a generated column that is a name alone, `sqlite3AddGenerated`, and does not
                     // go past that.
                     let reached = expressions.filter(|(expression, place)| {
-                        *place == DefinitionPlace::GeneratedColumn && !is_name_alone(expression)
+                        *place == DefinitionPlace::GeneratedColumn && bare_name(expression).is_none()
                     });
                     return Err(reached.fold(fault, |fault, &(expression, place)| {
                         self.fault_behind(fault, expression, row.clone(), place)
@@ -250,16 +270,16 @@ impl<'a> Binder<'a> {
         if !stored.is_some_and(|stored| Arc::ptr_eq(stored, table)) {
             return self.visible_new_table(database, table, row);
         }
-        let key = (database, NameKey::new(&table.name));
-        let columns = match self.visible_columns.get(&key) {
+        let key = TableKey::new(database, &table.name);
+        let columns = match self.known.visible_columns.get(&key) {
             Some(columns) => columns.clone(),
             None => {
                 let columns = self.columns_of(table);
-                self.visible_columns.insert(key, columns.clone());
+                self.known.visible_columns.insert(key, columns.clone());
                 columns
             }
         };
-        visible_source(database, table, columns, row)
+        VisibleSource::of_table(row, database, table, columns)
     }
 
     /// A table that is not in the catalog, as the names in an expression see it.
@@ -270,29 +290,19 @@ impl<'a> Binder<'a> {
         row: RowReference,
     ) -> VisibleSource {
         let columns = self.columns_of(table);
-        visible_source(database, table, columns, row)
+        VisibleSource::of_table(row, database, table, columns)
     }
 
     fn columns_of(&mut self, table: &Table) -> Arc<VisibleColumns> {
         let columns = table.columns.iter().map(|column| VisibleColumn {
-            name: column.name.clone(),
             affinity: Some(column.affinity),
-            collation: Some(ExpressionCollation {
-                collation: self.collation(&column.collation),
-                is_explicit: false,
-            }),
+            collation: Some(self.collation(&column.collation)),
             declared_type: column.declared_type.clone(),
             is_hidden: column.is_hidden,
-            is_left_out: false,
-            origin: None,
-            role: ColumnRole::Ordinary,
+            ..VisibleColumn::named(column.name.clone())
         });
         Arc::new(VisibleColumns::new(columns.collect()))
     }
-}
-
-fn is_name_alone(expression: &Expression) -> bool {
-    matches!(&expression.kind, ExpressionKind::Column(reference) if reference.table.is_none())
 }
 
 /// What an expression of a definition has in reach: the row of its table, and nothing where it stands behind DEFAULT.
@@ -303,24 +313,4 @@ fn own_scope(row: VisibleSource, place: Place) -> Scope {
         scope.rows.push(row);
     }
     scope
-}
-
-fn visible_source(
-    database: DatabaseId,
-    table: &Table,
-    columns: Arc<VisibleColumns>,
-    row: RowReference,
-) -> VisibleSource {
-    VisibleSource {
-        row,
-        name: Some(table.name.clone()),
-        has_alias: false,
-        table: Some(TableIdentity { database, name: table.name.clone() }),
-        is_joined: false,
-        columns,
-        has_rowid: table.has_rowid(),
-        rowid_alias: table.rowid_alias(),
-        join: JoinKind::Inner,
-        using: Vec::new(),
-    }
 }

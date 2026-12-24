@@ -16,13 +16,13 @@ use crate::bind::comparison::value_count;
 use crate::bind::foreign_key::KeyChange;
 use crate::bind::from::{ExpandedSource, ExpandedSourceKind};
 use crate::bind::query::{ExpandedCoreKind, ExpandedQuery, ExpandedSelect, InnerExpansion, Nested};
-use crate::bind::target::{ChangeEvent, Target};
+use crate::bind::target::{ChangeEvent, Target, WrittenPlace};
 use crate::binder::{Binder, Scope};
 use crate::bound::change::{BoundAssignment, BoundUpdate, RowEffects};
 use crate::bound::expression::{BoundExpression, BoundExpressionKind, RowField, RowReference};
 use crate::bound::query::{BoundSelect, BoundSource, QueryOrigin};
 use crate::bound::QueryId;
-use crate::definition::names::{is_rowid_name, known_text, NameKey};
+use crate::definition::names::{is_blank, known_text};
 use crate::definition::table::{replaces, ColumnIndex};
 use crate::environment::Action;
 use crate::error::name::NameFault;
@@ -76,17 +76,8 @@ impl ChangedColumns {
     /// Those that assignments name, whatever the authorizer says to them.
     pub(crate) fn named(target: &Target<'_>, names: &[&Text]) -> ChangedColumns {
         let mut changed = ChangedColumns::none(target);
-        let alias = target.table().and_then(|table| table.rowid_alias());
-        for name in names {
-            let column = target.visible.columns.find(&NameKey::new(name)).map(ColumnIndex::new);
-            let is_rowid = match column {
-                Some(_) => column == alias,
-                None => target.has_rowid() && is_rowid_name(name),
-            };
-            changed.rowid |= is_rowid;
-            if let Some(column) = column.or(alias.filter(|_| is_rowid)) {
-                changed.add(column);
-            }
+        for place in names.iter().filter_map(|name| target.find_written(name)) {
+            changed.note(target, place);
         }
         changed
     }
@@ -100,10 +91,16 @@ impl ChangedColumns {
         self.rowid || self.key
     }
 
-    fn add(&mut self, column: ColumnIndex) {
+    fn note(&mut self, target: &Target<'_>, place: WrittenPlace) {
+        self.rowid |= place.field == RowField::Rowid;
+        let Some(column) = place.column.or(target.rowid_alias()) else {
+            return;
+        };
         if let Some(is_changed) = self.columns.get_mut(column.position()) {
             *is_changed = true;
         }
+        let table = target.table().filter(|table| !table.has_rowid());
+        self.key |= table.is_some_and(|table| table.primary_key_columns().any(|key| key == column));
     }
 
     /// Whether an expression of the table names one of them. `sqlite3ExprReferencesUpdatedColumn` in `insert.c`.
@@ -209,10 +206,7 @@ impl<'a> Binder<'a> {
             return self.bind_clause(assignment.value).map(|value| *value);
         }
         let height = self.clause_height(assignment.value)?;
-        let outer_height = self.add_height(height)?;
-        let value = self.bind_row(assignment.value);
-        self.queries.height = outer_height;
-        let value = value?;
+        let value = *self.within_height(height, |binder| binder.bind_row(assignment.value))?;
         let (columns, values) = (assignment.columns.len(), value_count(&value));
         if columns != values {
             self.note_late_fault(ParseErrorKind::AssignmentSizeMismatch { columns, values }.into());
@@ -236,32 +230,21 @@ impl<'a> Binder<'a> {
         name: &Text,
         changed: &mut ChangedColumns,
     ) -> Result<Option<RowField>, SchemaError> {
-        let table = target.table();
-        let Some(position) = target.visible.columns.find(&NameKey::new(name)) else {
-            if !target.has_rowid() || !is_rowid_name(name) {
-                return Err(NameFault::NoSuchColumn { column: name.clone(), is_quoted: false }.into());
-            }
-            let is_granted = self.authorize_update(target, &known_text(AUTHORIZED_ROWID))?;
-            changed.rowid |= is_granted;
-            if let Some(alias) = table.and_then(|table| table.rowid_alias()).filter(|_| is_granted) {
-                changed.add(alias);
-            }
-            return Ok(is_granted.then_some(RowField::Rowid));
+        let Some(place) = target.find_written(name) else {
+            return Err(NameFault::NoSuchColumn { column: name.clone(), is_quoted: false }.into());
         };
-        let index = ColumnIndex::new(position);
-        let is_alias = table.is_some_and(|table| table.rowid_alias() == Some(index));
-        let column = &target.visible.columns[position].name;
-        if table.is_some_and(|table| table.columns[position].is_generated()) {
-            return Err(RowChangeFault::UpdatedGeneratedColumn { column: column.clone() }.into());
+        let column = match place.column {
+            Some(column) => target.visible.columns[column.position()].name.clone(),
+            None => known_text(AUTHORIZED_ROWID),
+        };
+        if place.column.is_some_and(|column| target.is_generated(column)) {
+            return Err(RowChangeFault::UpdatedGeneratedColumn { column }.into());
         }
-        if !self.authorize_update(target, column)? {
+        if !self.authorize_update(target, &column)? {
             return Ok(None);
         }
-        changed.add(index);
-        changed.rowid |= is_alias;
-        changed.key |= table
-            .is_some_and(|table| !table.has_rowid() && table.primary_key_columns().any(|column| column == index));
-        Ok(Some(if is_alias { RowField::Rowid } else { RowField::Column(index) }))
+        changed.note(target, place);
+        Ok(Some(place.field))
     }
 
     fn authorize_update(&self, target: &Target<'a>, column: &Text) -> Result<bool, SchemaError> {
@@ -373,6 +356,10 @@ impl<'a> Binder<'a> {
         let mut scope = self.close_scope();
         let (values, filter) = bound?;
         self.raise_fault_below_windows(&mut scope);
+        if target.is_virtual() {
+            // A module is handed every column, so SQLite counts them all as read: `colUsed` in `sqlite3Update`.
+            self.queries.read_sources.insert(target.id);
+        }
         self.authorize_unread(&query.sources, scope.has_aggregate, scope.has_window);
         if repeats_target(&query.sources[0], &query.sources[1..]) {
             let table = target.visible.name.clone().unwrap_or_default();
@@ -509,7 +496,7 @@ fn is_list_of_one(assignment: &Assignment, text: &[u8]) -> bool {
         return false;
     };
     let between = text.get(name.span().end..assignment.value.span.start).unwrap_or_default();
-    let mut behind = tokens(between).filter(|token| !matches!(token.kind, TokenKind::Space | TokenKind::Comment));
+    let mut behind = tokens(between).filter(|token| !is_blank(token.kind));
     behind.next().is_some_and(|token| token.kind == TokenKind::Rp)
 }
 
@@ -519,8 +506,10 @@ fn repeats_target(target: &ExpandedSource<'_>, sources: &[ExpandedSource<'_>]) -
     sources.iter().any(|source| match &source.kind {
         ExpandedSourceKind::Query { select, origin: QueryOrigin::Joined, .. } => repeats_in(target, select),
         _ => {
-            let is_same = source.visible.table.is_some() && source.visible.table == target.visible.table;
-            is_same && source.visible.has_alias == target.visible.has_alias && same_name(source, target)
+            let (own, other) = (&target.visible, &source.visible);
+            own.table.as_ref().is_some_and(|table| other.is_of(table))
+                && own.has_alias == other.has_alias
+                && own.name.as_ref().is_some_and(|name| other.is_named(name))
         }
     })
 }
@@ -530,11 +519,4 @@ fn repeats_in(target: &ExpandedSource<'_>, select: &ExpandedSelect<'_>) -> bool 
         ExpandedCoreKind::Query(query) => repeats_target(target, &query.sources),
         ExpandedCoreKind::Rows(_) => false,
     })
-}
-
-fn same_name(left: &ExpandedSource<'_>, right: &ExpandedSource<'_>) -> bool {
-    match (&left.visible.name, &right.visible.name) {
-        (Some(left), Some(right)) => left.eq_ignore_case(right),
-        _ => false,
-    }
 }

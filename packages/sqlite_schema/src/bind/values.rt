@@ -7,6 +7,8 @@
 //! hold an aggregate or a window function, and which faults a CREATE finds. So `RowSplitter` decides it, and every other
 //! place asks for the `RowForm`.
 
+use std::convert::Infallible;
+
 use rattlebell__sqlite_syntax::{
     CommonTable, CompoundOperator, CreateTrigger, Expression, ExpressionKind, StatementKind, TableBody,
 };
@@ -24,7 +26,8 @@ use crate::environment::Functions;
 use crate::error::query::QueryFault;
 use crate::error::SchemaErrorKind;
 use crate::walk::{
-    walk_change, walk_expression, walk_select, walk_trigger_step, ChangeStatement, Node, Step, Visitor,
+    search, walk_change, walk_optional, walk_select, walk_trigger_step, ChangeStatement, Look, Node, Searched, Step,
+    Visitor,
 };
 
 /// Some rows of VALUES that stand behind each other.
@@ -51,12 +54,6 @@ struct RowTraits {
     has_type: bool,
 }
 
-/// Looks for a function with OVER.
-struct WindowSearch;
-
-/// That a search found something.
-struct Found;
-
 /// Looks for the first common table of a text.
 struct CommonTableSearch {
     first: Option<usize>,
@@ -81,8 +78,21 @@ impl ValueRows<'_> {
         self.rows.iter().find(|row| row.len() != self.column_count()).copied()
     }
 
-    fn holds_window(&self) -> bool {
-        self.rows.iter().copied().flatten().any(|value| walk_expression(value, &mut WindowSearch).is_err())
+    /// Looks for a function with OVER in the values, but not in their queries.
+    fn search_window(&self) -> Searched {
+        let mut visited = 0;
+        let is_found = self.rows.iter().copied().flatten().any(|value| {
+            let searched = search(value, |node| match node {
+                Node::Expression(Expression { kind: ExpressionKind::Function(call), .. }) if call.over.is_some() => {
+                    Look::Found
+                }
+                Node::Expression(_) => Look::Into,
+                Node::Select(_) | Node::Source(_) => Look::Past,
+            });
+            visited += searched.visited;
+            searched.is_found
+        });
+        Searched { is_found, visited }
     }
 }
 
@@ -176,7 +186,7 @@ impl<'a> Binder<'a> {
         let split = splitter.split(&rows);
         self.charge(splitter.visited())?;
         let split = split.map_err(|fault| Box::new(fault.into()))?;
-        Ok(queries_of(split, is_alone))
+        self.queries_of(split, is_alone)
     }
 
     /// The query that VALUES is behind another one of a compound: SQLite reads what is a compound itself through a query
@@ -203,8 +213,35 @@ impl<'a> Binder<'a> {
     }
 
     /// The rows behind `(a, b) IN` as a query, for which SQLite has no routine. `sqlite3ExprListToValues` in `expr.c`.
-    pub(crate) fn rows_as_query(&mut self, rows: Vec<&'a [Expression]>) -> ExpandedSelect<'a> {
-        self.select_of_rows(queries_of(vec![ValueRows { form: RowForm::Queries, rows }], true))
+    pub(crate) fn rows_as_query(&mut self, rows: Vec<&'a [Expression]>) -> Nested<ExpandedSelect<'a>> {
+        let queries = self.queries_of(vec![ValueRows { form: RowForm::Queries, rows }], true)?;
+        Ok(self.select_of_rows(queries))
+    }
+
+    /// The queries that rows are, joined by UNION ALL. Rows that are queries of their own stay together where nothing
+    /// stands beside them, since SQLite then writes them all at once, but not where one holds a window function:
+    /// `multiSelectValues` in `select.c`.
+    fn queries_of(&mut self, split: Vec<ValueRows<'a>>, is_alone: bool) -> Nested<Vec<ExpandedCoreKind<'a>>> {
+        let is_together = match &split[..] {
+            [only] if is_alone && only.rows.len() > 1 => {
+                let window = only.search_window();
+                self.charge(window.visited)?;
+                !window.is_found
+            }
+            _ => false,
+        };
+        let mut queries = Vec::with_capacity(split.len());
+        for rows in split {
+            if is_together || rows.form == RowForm::Routine {
+                queries.push(ExpandedCoreKind::Rows(rows));
+            } else {
+                queries.extend(rows.rows.into_iter().map(|row| {
+                    let columns = row.iter().map(ExpandedColumn::of_value).collect();
+                    ExpandedCoreKind::Query(ExpandedQuery { written: None, sources: Vec::new(), columns })
+                }));
+            }
+        }
+        Ok(queries)
     }
 
     fn select_of_rows(&self, queries: Vec<ExpandedCoreKind<'a>>) -> ExpandedSelect<'a> {
@@ -228,10 +265,7 @@ impl<'a> Binder<'a> {
     /// Rows that are queries of their own, the last one first. SQLite writes them without a look at what they are over, so
     /// that an aggregate in one has no rows to go over. `multiSelectValues` in `select.c`.
     fn bind_row_queries(&mut self, rows: &[&'a [Expression]]) -> Nested<Vec<Vec<BoundExpression>>> {
-        let mut scope = Scope::new(Place::Statement);
-        scope.allows_aggregates = true;
-        scope.allows_windows = true;
-        self.scopes.push(scope);
+        self.scopes.push(Scope::of_results(None, Vec::new()));
         let mut bound: Vec<Vec<BoundExpression>> = Vec::with_capacity(rows.len());
         let fault = rows.iter().rev().find_map(|row| self.bind_row_query(row, &mut bound).err());
         drop(self.close_scope());
@@ -269,7 +303,7 @@ impl<'a> Binder<'a> {
         for (index, row) in routine.rows.iter().enumerate() {
             let place = if index == 0 { Place::Statement } else { Place::ComputedRow };
             let (values, late_fault) =
-                self.within_scope_alone(Scope::new(place), |binder| binder.bind_row_values(row).map_err(|fault| *fault));
+                self.within_scope_alone(Scope::new(place), |binder| binder.bind_row_values(row));
             if let Some(fault) = late_fault {
                 self.note_late_fault(fault);
             }
@@ -309,33 +343,11 @@ impl<'a> Binder<'a> {
     }
 }
 
-/// The queries that rows are, joined by UNION ALL. Rows that are queries of their own stay together where nothing stands
-/// beside them, since SQLite then writes them all at once, but not where one holds a window function: `multiSelectValues`
-/// in `select.c`.
-fn queries_of(split: Vec<ValueRows<'_>>, is_alone: bool) -> Vec<ExpandedCoreKind<'_>> {
-    let is_together = match &split[..] {
-        [only] => is_alone && only.rows.len() > 1 && !only.holds_window(),
-        _ => false,
-    };
-    let mut queries = Vec::with_capacity(split.len());
-    for rows in split {
-        if is_together || rows.form == RowForm::Routine {
-            queries.push(ExpandedCoreKind::Rows(rows));
-        } else {
-            queries.extend(rows.rows.into_iter().map(|row| {
-                let columns = row.iter().map(ExpandedColumn::of_value).collect();
-                ExpandedCoreKind::Query(ExpandedQuery { written: None, sources: Vec::new(), columns })
-            }));
-        }
-    }
-    queries
-}
-
 /// From where on a statement holds each row of VALUES as a query of its own: behind the name of its first common table.
 /// `Parse.bHasWith`.
 pub(crate) fn plain_rows_from(statement: &StatementKind) -> usize {
     let mut search = CommonTableSearch { first: None };
-    let walked: Result<(), Found> = match statement {
+    let Ok(()) = match statement {
         StatementKind::Select(select) => walk_select(select, &mut search),
         StatementKind::Insert(insert) => search.walk_change(ChangeStatement::Insert(insert)),
         StatementKind::Update(update) => search.walk_change(ChangeStatement::Update(update)),
@@ -348,21 +360,19 @@ pub(crate) fn plain_rows_from(statement: &StatementKind) -> usize {
         },
         _ => Ok(()),
     };
-    debug_assert!(walked.is_ok());
     search.first.unwrap_or(usize::MAX)
 }
 
-/// The same for a new trigger alone.
+/// From where on a new trigger holds each row of VALUES as a query of its own, as `plain_rows_from` has it.
 pub(crate) fn plain_rows_of_trigger(create: &CreateTrigger) -> usize {
     let mut search = CommonTableSearch { first: None };
-    let condition = create.condition.iter().try_for_each(|condition| walk_expression(condition, &mut search));
-    let steps = create.steps.iter().try_for_each(|step| walk_trigger_step(step, &mut search));
-    debug_assert!(condition.and(steps).is_ok());
+    let Ok(()) = walk_optional(create.condition.as_ref(), &mut search);
+    let Ok(()) = create.steps.iter().try_for_each(|step| walk_trigger_step(step, &mut search));
     search.first.unwrap_or(usize::MAX)
 }
 
 impl CommonTableSearch {
-    fn walk_change(&mut self, statement: ChangeStatement<'_>) -> Result<(), Found> {
+    fn walk_change(&mut self, statement: ChangeStatement<'_>) -> Result<(), Infallible> {
         self.note(statement.common_tables());
         walk_change(statement, self)
     }
@@ -374,26 +384,12 @@ impl CommonTableSearch {
 }
 
 impl<'a> Visitor<'a> for CommonTableSearch {
-    type Stop = Found;
+    type Stop = Infallible;
 
-    fn visit(&mut self, node: Node<'a>) -> Result<Step, Found> {
+    fn visit(&mut self, node: Node<'a>) -> Result<Step, Infallible> {
         if let Node::Select(select) = node {
             self.note(&select.with);
         }
         Ok(Step::Into)
-    }
-}
-
-impl<'a> Visitor<'a> for WindowSearch {
-    type Stop = Found;
-
-    fn visit(&mut self, node: Node<'a>) -> Result<Step, Found> {
-        match node {
-            Node::Expression(Expression { kind: ExpressionKind::Function(call), .. }) if call.over.is_some() => {
-                Err(Found)
-            }
-            Node::Expression(_) => Ok(Step::Into),
-            Node::Select(_) | Node::Source(_) => Ok(Step::Past),
-        }
     }
 }

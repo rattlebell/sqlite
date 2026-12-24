@@ -1,58 +1,24 @@
 #![dialect(Rust)]
 
-//! The common tables behind WITH: which one a name means, and how one reads itself. `resolveFromTermToCte` in
+//! The common tables behind WITH: what a use of one reads, and how one reads itself. `resolveFromTermToCte` in
 //! `select.c`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use rattlebell__sqlite_syntax::{CommonTable, CompoundOperator, Name, SelectCore, SourceKind, Text};
 
-use crate::bind::compound::{column_types, ColumnType, CoreBehind};
-use crate::bind::query::{BoundPart, ExpandedSelect, Nested};
+use crate::bind::comparison::ValueType;
+use crate::bind::compound::{column_types, CoreBehind};
+use crate::bind::query::{BoundPart, ExpandedSelect, Nested, NestedQuery};
 use crate::bind::result_name::{definitions_of, unique_names};
-use crate::binder::{Binder, Place, Scope};
+use crate::binder::{Binder, FoundTable, Place, Reach, Scope};
 use crate::bound::query::{BoundCommonTable, Recursion};
 use crate::bound::CommonTableId;
 use crate::definition::names::NameKey;
 use crate::environment::Action;
 use crate::error::query::QueryFault;
 use crate::error::SchemaError;
-use crate::walk::core_at;
-
-/// The common tables in reach of a query. A copy costs nothing, so that each query in an expression can keep it.
-#[derive(Clone, Default)]
-pub(crate) struct Reach<'a> {
-    /// The innermost WITH.
-    clause: Option<Arc<WithClause<'a>>>,
-    /// The innermost of the common tables whose query is around.
-    open: Option<Arc<OpenTable>>,
-}
-
-/// A WITH with those around it.
-struct WithClause<'a> {
-    /// Its number. A query that is read twice has a WITH of its own each time.
-    number: u32,
-    tables: &'a [CommonTable],
-    /// The place of each table by its name.
-    names: BTreeMap<NameKey, usize>,
-    outer: Option<Arc<WithClause<'a>>>,
-}
-
-/// A common table whose query is around.
-struct OpenTable {
-    clause: u32,
-    index: usize,
-    /// Whether it is one of the queries that read the table: `multiple recursive references`.
-    reads_itself: bool,
-    outer: Option<Arc<OpenTable>>,
-}
-
-/// A common table that a name means.
-pub(crate) struct FoundTable<'a> {
-    clause: Arc<WithClause<'a>>,
-    index: usize,
-}
+use crate::walk::{core_at, sources_of};
 
 /// A common table for the queries of its own that read it.
 pub(crate) struct OwnTable<'a> {
@@ -60,73 +26,6 @@ pub(crate) struct OwnTable<'a> {
     pub(crate) id: CommonTableId,
     /// The names of its columns.
     pub(crate) columns: Vec<Text>,
-}
-
-/// How a common table reads itself.
-#[derive(Clone, Copy)]
-pub(crate) struct ExpandedRecursion {
-    table: CommonTableId,
-    /// How many queries come before the first that reads it.
-    first_queries: usize,
-}
-
-impl ExpandedRecursion {
-    pub(crate) fn bound(&self) -> Recursion {
-        Recursion { table: self.table, first_queries: self.first_queries }
-    }
-}
-
-impl<'a> Reach<'a> {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.clause.is_none()
-    }
-
-    /// The common table of a name, looked for from the innermost WITH outwards. `searchWith`.
-    pub(crate) fn find(&self, name: &Text) -> Option<FoundTable<'a>> {
-        let key = NameKey::new(name);
-        let mut clause = self.clause.as_ref();
-        while let Some(here) = clause {
-            if let Some(index) = here.names.get(&key) {
-                return Some(FoundTable { clause: here.clone(), index: *index });
-            }
-            clause = here.outer.as_ref();
-        }
-        None
-    }
-}
-
-impl<'a> FoundTable<'a> {
-    pub(crate) fn table(&self) -> &'a CommonTable {
-        &self.clause.tables[self.index]
-    }
-
-    /// Refuses the table inside of its own query, where it is not one of the sources that make it recursive.
-    pub(crate) fn check_reach(&self, reach: &Reach<'a>) -> Result<(), SchemaError> {
-        let mut open = reach.open.as_ref();
-        while let Some(here) = open {
-            if here.clause == self.clause.number && here.index == self.index {
-                let table = self.table().name.text().clone();
-                return Err(if here.reads_itself {
-                    QueryFault::NestedCommonTable { table }.into()
-                } else {
-                    QueryFault::CircularCommonTable { table }.into()
-                });
-            }
-            open = here.outer.as_ref();
-        }
-        Ok(())
-    }
-
-    /// The reach of its own query: the WITH it stands in and those around it.
-    fn own_reach(&self, outer: &Reach<'a>, reads_itself: bool) -> Reach<'a> {
-        let open = OpenTable {
-            clause: self.clause.number,
-            index: self.index,
-            reads_itself,
-            outer: outer.open.clone(),
-        };
-        Reach { clause: Some(self.clause.clone()), open: Some(Arc::new(open)) }
-    }
 }
 
 impl<'a> Binder<'a> {
@@ -137,19 +36,14 @@ impl<'a> Binder<'a> {
             return Ok(outer);
         }
         self.charge(tables.len())?;
-        let mut names = BTreeMap::new();
-        for (index, table) in tables.iter().enumerate() {
-            names.entry(NameKey::new(table.name.text())).or_insert(index);
-        }
         self.queries.clause_count += 1;
-        let clause = WithClause { number: self.queries.clause_count, tables, names, outer: outer.clause.clone() };
-        self.queries.reach.clause = Some(Arc::new(clause));
+        self.queries.reach.enter(self.queries.clause_count, tables);
         Ok(outer)
     }
 
     /// Counts one more use of a common table, and gives its number.
     pub(crate) fn read_common_table(&mut self, found: &FoundTable<'a>) -> CommonTableId {
-        let key = (found.clause.number, found.index);
+        let key = found.key();
         let id = match self.queries.common_table_ids.get(&key) {
             Some(id) => *id,
             None => {
@@ -173,20 +67,16 @@ impl<'a> Binder<'a> {
     /// Notes the names in the tables of the innermost WITH that no query reads, since ALTER TABLE changes these too. A
     /// fault in one is none of the text around it. `renameWalkWith` in `alter.c`.
     pub(crate) fn note_unread_tables(&mut self, reach: &Reach<'a>) {
-        let Some(clause) = &reach.clause else {
-            return;
-        };
-        for index in 0..clause.tables.len() {
-            if self.queries.common_table_ids.contains_key(&(clause.number, index)) {
+        for found in reach.innermost_tables() {
+            if self.queries.common_table_ids.contains_key(&found.key()) {
                 continue;
             }
-            let found = FoundTable { clause: clause.clone(), index };
             let id = self.read_common_table(&found);
             let outer = std::mem::replace(&mut self.queries.reach, reach.clone());
             let scope = Scope::new(Place::Statement);
-            let _ = self.within_scope_alone(scope, |binder| {
-                let (expanded, _) = binder.expand_common_table(&found, id).map_err(|fault| *fault)?;
-                binder.bind_nested(&expanded).map(|_| ()).map_err(|fault| *fault)
+            let _: (Nested<NestedQuery>, _) = self.within_scope_alone(scope, |binder| {
+                let (expanded, _) = binder.expand_common_table(&found, id)?;
+                binder.bind_nested(&expanded)
             });
             self.queries.reach = outer;
         }
@@ -242,7 +132,7 @@ impl<'a> Binder<'a> {
         self.enter_with(&select.with)?;
         let own = OwnTable { name: table.name.text(), id, columns: columns.clone() };
         // Rows of VALUES at the start are a query each.
-        expanded.recursion = Some(ExpandedRecursion { table: id, first_queries: expanded.cores.len() });
+        expanded.recursion = Some(Recursion { table: id, first_queries: expanded.cores.len() });
         let end = select.compounds.len() + 1;
         expanded.cores.extend(self.expand_cores(select, first..end, Some(&own))?);
         Ok((expanded, columns))
@@ -253,8 +143,8 @@ impl<'a> Binder<'a> {
     pub(crate) fn bind_recursive_parts(
         &mut self,
         expanded: &ExpandedSelect<'a>,
-        recursion: &ExpandedRecursion,
-    ) -> Nested<(Vec<BoundPart>, Vec<ColumnType>)> {
+        recursion: &Recursion,
+    ) -> Nested<(Vec<BoundPart>, Vec<ValueType>)> {
         let first = recursion.first_queries;
         let end = expanded.cores.len();
         let behind = expanded.cores.get(first).and_then(CoreBehind::new);
@@ -276,15 +166,12 @@ impl<'a> Binder<'a> {
             self.set_own_columns(recursion.table, &types, &parts);
             self.restore_use_counts(&use_counts);
             parts.truncate(first);
-            let asked = std::mem::replace(&mut self.asks_authorizer, false);
-            let bound = self.bind_parts(expanded, first..end, None);
-            self.asks_authorizer = asked;
-            parts.extend(bound?);
+            parts.extend(self.without_asking(|binder| binder.bind_parts(expanded, first..end, None))?);
         }
         Ok((parts, types))
     }
 
-    fn set_own_columns(&mut self, table: CommonTableId, types: &[ColumnType], parts: &[BoundPart]) {
+    fn set_own_columns(&mut self, table: CommonTableId, types: &[ValueType], parts: &[BoundPart]) {
         let descriptions = parts.first().map_or(&[][..], |part| &part.descriptions);
         self.queries.own_columns.insert(table, definitions_of(types, descriptions, None));
     }
@@ -299,7 +186,7 @@ impl<'a> Binder<'a> {
     }
 
     /// What a query that reads itself may not hold, and the authorizer. `generateWithRecursiveQuery`.
-    pub(crate) fn check_recursion(&mut self, recursion: &ExpandedRecursion, parts: &[BoundPart]) {
+    pub(crate) fn check_recursion(&mut self, recursion: &Recursion, parts: &[BoundPart]) {
         if parts.last().is_some_and(|part| part.has_window) {
             self.note_late_fault(QueryFault::RecursiveWindow.into());
         }
@@ -358,16 +245,13 @@ fn count_references(core: &SelectCore, name: &Text) -> usize {
     let SelectCore::Query(query) = core else {
         return 0;
     };
-    let sources = query.from.iter().flat_map(|from| {
-        std::iter::once(&from.first).chain(from.joins.iter().map(|join| &join.source))
-    });
     let is_named = |kind: &SourceKind| match kind {
         SourceKind::Table { name: written, .. } | SourceKind::Function { name: written, .. } => {
             written.schema.is_none() && written.name.text().eq_ignore_case(name)
         }
         SourceKind::Select(_) | SourceKind::Joined(_) => false,
     };
-    sources.filter(|source| is_named(&source.kind)).count()
+    query.from.iter().flat_map(sources_of).filter(|source| is_named(&source.kind)).count()
 }
 
 /// The second of two common tables of one WITH that have the same name. `sqlite3WithAdd`.
