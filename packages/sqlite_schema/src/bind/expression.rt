@@ -420,11 +420,13 @@ impl<'a> Binder<'a> {
             let bound_left = self.bind_value(left)?;
             return Ok(build_truth_test((is_negated, is_true), token, (bound_left, left), (&bound_right, right)));
         }
-        if written_count(left).is_some_and(|count| count != 1) {
+        if self.has_other_size(left, &[right])? {
             return Err(self.refuse_row(expression));
         }
+        let had_fault = self.has_late_fault();
         let bound_left = self.bind(left)?;
-        self.build_comparison(expression, operator, (bound_left, left), (bound_right, right))
+        self.check_sizes(expression, &[&bound_left, &bound_right], had_fault)?;
+        Ok(self.build_comparison(operator, (bound_left, left), (bound_right, right)))
     }
 
     fn bind_comparison(
@@ -434,30 +436,86 @@ impl<'a> Binder<'a> {
         left: &'a Expression,
         right: &'a Expression,
     ) -> Bound {
-        // SQLite compares the sizes before it looks at a name.
-        if differ(written_count(left), written_count(right)) {
+        if self.has_other_size(left, &[right])? {
             return Err(self.refuse_row(expression));
         }
+        let had_fault = self.has_late_fault();
         let bound_left = match self.bind(left) {
             Ok(bound) => bound,
             Err(fault) => return Err(self.last_fault(fault, &[right])),
         };
         let bound_right = self.bind(right)?;
-        self.build_comparison(expression, operator, (bound_left, left), (bound_right, right))
+        self.check_sizes(expression, &[&bound_left, &bound_right], had_fault)?;
+        Ok(self.build_comparison(operator, (bound_left, left), (bound_right, right)))
     }
 
     fn build_comparison(
         &mut self,
-        expression: &'a Expression,
         operator: Comparison,
         (left, written_left): (Box<BoundExpression>, &'a Expression),
         (right, written_right): (Box<BoundExpression>, &'a Expression),
-    ) -> Bound {
-        if value_count(&left) != value_count(&right) {
+    ) -> Box<BoundExpression> {
+        let collation = first_explicit_collation([(&*left, written_left), (&*right, written_right)]);
+        Box::new(BoundExpression { collation, ..self.compare(operator, *left, *right) })
+    }
+
+    /// Whether SQLite finds another number of values in one of `others` than in the expression they are compared with. It
+    /// counts them before it looks at a name. `resolveExprStep` in `resolve.c`.
+    fn has_other_size(
+        &mut self,
+        expression: &Expression,
+        others: &[&Expression],
+    ) -> Result<bool, Box<SchemaError>> {
+        let count = self.written_count(expression)?;
+        for other in others {
+            if count.zip(self.written_count(other)?).is_some_and(|(count, other)| count != other) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// How many values an expression gives, as its text tells it. `None` for a star, which only the schema counts. Where
+    /// no query is around, SQLite has not looked for the tables yet, and each star is still one result.
+    fn written_count(&mut self, expression: &Expression) -> Result<Option<usize>, Box<SchemaError>> {
+        let select = match &expression.kind {
+            ExpressionKind::Row(values) => return Ok(Some(values.len())),
+            ExpressionKind::Subquery(select) => select,
+            _ => return Ok(Some(1)),
+        };
+        let knows_stars = self.queries.is_in_query;
+        Ok(match select.compounds.last().map_or(&select.first, |compound| &compound.core) {
+            SelectCore::Values(rows) => {
+                let is_star = !knows_stars && self.reads_through_star(rows, !select.compounds.is_empty())?;
+                if is_star { Some(1) } else { rows.first().map(Vec::len) }
+            }
+            SelectCore::Query(query) => {
+                let is_expression = |kind: &ResultColumnKind| matches!(kind, ResultColumnKind::Expression { .. });
+                let is_counted = !knows_stars || query.columns.iter().all(|column| is_expression(&column.kind));
+                is_counted.then_some(query.columns.len())
+            }
+        })
+    }
+
+    /// Refuses to compare the first of these with the others where they give another number of values. Of a star that was
+    /// one result when SQLite counted, it finds that only once it writes the program.
+    fn check_sizes(
+        &mut self,
+        expression: &'a Expression,
+        compared: &[&BoundExpression],
+        had_fault: bool,
+    ) -> Result<(), Box<SchemaError>> {
+        let count = value_count(compared[0]);
+        let Some(other) = compared.iter().find(|bound| value_count(bound) != count) else {
+            return Ok(());
+        };
+        if self.queries.is_in_query {
             return Err(self.refuse_row(expression));
         }
-        let collation = first_explicit_collation([(&*left, written_left), (&*right, written_right)]);
-        Ok(Box::new(BoundExpression { collation, ..self.compare(operator, *left, *right) }))
+        // Beside a single value SQLite computes the other one as a single value too.
+        let fault = if count == 1 { row_fault(other) } else { NameFault::RowValueMisused };
+        self.note_size_fault(fault, had_fault);
+        Ok(())
     }
 
     /// `row value misused` where SQLite finds it together with the names.
@@ -516,12 +574,12 @@ impl<'a> Binder<'a> {
 
     fn bind_between(&mut self, written: [&'a Expression; 3], is_negated: bool) -> Bound {
         let [operand, low, high] = written;
-        let count = written_count(operand);
-        if differ(count, written_count(low)) || differ(count, written_count(high)) {
+        if self.has_other_size(operand, &[low, high])? {
             return Err(self.refuse_row(operand));
         }
+        let had_fault = self.has_late_fault();
         let bound = self.bind_all(&written, false)?;
-        self.build_between(bound, written, is_negated)
+        self.build_between(bound, written, is_negated, had_fault)
     }
 
     fn build_between(
@@ -529,16 +587,14 @@ impl<'a> Binder<'a> {
         bound: Vec<BoundExpression>,
         written: [&'a Expression; 3],
         is_negated: bool,
+        had_fault: bool,
     ) -> Bound {
         let collation = first_explicit_collation(bound.iter().zip(written));
         let mut parts = bound.into_iter();
         let (Some(operand), Some(low), Some(high)) = (parts.next(), parts.next(), parts.next()) else {
             return Err(self.refuse_row(written[0]));
         };
-        let count = value_count(&operand);
-        if value_count(&low) != count || value_count(&high) != count {
-            return Err(self.refuse_row(written[0]));
-        }
+        self.check_sizes(written[0], &[&operand, &low, &high], had_fault)?;
         let low_rules = self.comparison_rules(&operand, &low);
         let high_rules = self.comparison_rules(&operand, &high);
         let between = BoundBetween { operand, low, low_rules, high, high_rules, is_negated };
@@ -620,12 +676,14 @@ impl<'a> Binder<'a> {
     /// `x IN (c)` with a constant, which SQLite makes `x = +c`.
     fn bind_in_constant(&mut self, operand: &'a Expression, value: &'a Expression, is_negated: bool) -> Bound {
         // The plus hides the size of a row value behind it until the program is written.
-        if differ(written_count(operand), Some(1)) {
+        if self.written_count(operand)?.is_some_and(|count| count != 1) {
             return Err(self.refuse_row(operand));
         }
+        let had_fault = self.has_late_fault();
         let left = self.bind(operand)?;
         let right = self.bind_constant(value)?;
-        let bound = self.build_comparison(operand, Comparison::Equal, (left, operand), (right, value))?;
+        self.check_sizes(operand, &[&left, &right], had_fault)?;
+        let bound = self.build_comparison(Comparison::Equal, (left, operand), (right, value));
         Ok(if is_negated { negate(bound) } else { bound })
     }
 
@@ -874,15 +932,18 @@ impl<'a> Binder<'a> {
             }
             ExpressionKind::Parameter(parameter) => return self.bind_parameter(parameter, expression.span).err(),
             ExpressionKind::Between { operand, low, high, is_negated: false } => {
-                let count = written_count(operand);
-                differ(count, written_count(low)) || differ(count, written_count(high))
+                self.has_other_size(operand, &[low, high])
             }
-            ExpressionKind::Binary { operator, left, right } => {
-                is_comparison(*operator) && differ(written_count(left), written_count(right))
+            ExpressionKind::Binary { operator, left, right } if is_comparison(*operator) => {
+                self.has_other_size(left, &[right])
             }
-            _ => false,
+            _ => Ok(false),
         };
-        is_misused.then(|| self.refuse_row(expression))
+        match is_misused {
+            Ok(true) => Some(self.refuse_row(expression)),
+            Ok(false) => None,
+            Err(fault) => Some(fault),
+        }
     }
 }
 
@@ -1032,27 +1093,6 @@ fn behind_collation<'t>(bound: &'t BoundExpression, written: &Expression) -> &'t
         (bound, written) = (inner, operand);
     }
     bound
-}
-
-/// How many values an expression gives, as its text tells it. `None` for a star, which only the schema counts.
-fn written_count(expression: &Expression) -> Option<usize> {
-    let select = match &expression.kind {
-        ExpressionKind::Row(values) => return Some(values.len()),
-        ExpressionKind::Subquery(select) => select,
-        _ => return Some(1),
-    };
-    match select.compounds.last().map_or(&select.first, |compound| &compound.core) {
-        SelectCore::Values(rows) => rows.first().map(Vec::len),
-        SelectCore::Query(query) => {
-            let is_expression = |kind: &ResultColumnKind| matches!(kind, ResultColumnKind::Expression { .. });
-            query.columns.iter().all(|column| is_expression(&column.kind)).then_some(query.columns.len())
-        }
-    }
-}
-
-/// Whether two sizes are known and not the same.
-fn differ(left: Option<usize>, right: Option<usize>) -> bool {
-    left.zip(right).is_some_and(|(left, right)| left != right)
 }
 
 fn is_comparison(operator: WrittenOperator) -> bool {
