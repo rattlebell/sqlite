@@ -1,7 +1,9 @@
 import { expectAnswer } from '../../bench.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { buildProgramSchema, buildProgramStatement } from '../../planner/row-programs.mjs';
-import { compareStatement, openPlannerSession, PACKAGE_DATABASE } from '../../planner/sessions.mjs';
+import {
+  compareStatement, isInTransaction, openPlannerSession, PACKAGE_DATABASE,
+} from '../../planner/sessions.mjs';
 
 // Sessions of random changes over tables with triggers and foreign keys. Behind each statement the rows of every table
 // are compared, the counters, and what PRAGMA foreign_key_check of sqlite3 finds in the file of either side.
@@ -13,18 +15,6 @@ const isKeyTakenAgain = (difference, { tables }) =>
   const failure = /the package fails running with 1555: UNIQUE constraint failed: (\w+)\.a, \1\.b$/mu.exec(difference);
 
   return failure !== null && tables.some((table) => table.isKeyless && table.name === failure[1]);
-};
-
-const isInTransaction = async ({ sqlite }) =>
-{
-  if ((await sqlite.ask('BEGIN;')) !== '')
-  {
-    return true;
-  }
-
-  await expectAnswer(sqlite, 'ROLLBACK;', '');
-
-  return false;
 };
 
 // checker is a sqlite3 of its own over the file of the package, which sees what is committed there.

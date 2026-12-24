@@ -33,10 +33,14 @@ export const openPlannerSession = async (bench) =>
 };
 
 // Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each.
-export const startDatabase = async (session, { encoding = 'UTF-8', setup = [] } = {}) =>
+export const startDatabase = async (session, { encoding = 'UTF-8', autoVacuum = 'none', setup = [] } = {}) =>
 {
   const { bench, sqlite, planner } = session;
-  const pragmas = [`PRAGMA encoding = '${encoding}';`, 'PRAGMA synchronous = OFF;'];
+  const pragmas = [
+    `PRAGMA encoding = '${encoding}';`,
+    `PRAGMA auto_vacuum = ${autoVacuum};`,
+    'PRAGMA synchronous = OFF;',
+  ];
   // The empty table goes, but the file then has its encoding, also with an empty setup.
   const written = ['BEGIN;', 'CREATE TABLE made(a);', 'DROP TABLE made;', ...setup.map((sql) => `${sql};`), 'COMMIT;'];
   const commands = [`.open --new ${SQLITE_DATABASE}`, ...pragmas, ...written, `.open ${SQLITE_DATABASE}`];
@@ -57,7 +61,7 @@ const parseLoggedCode = (log, message) =>
 };
 
 // The rows go to a file, since the answer of a live program is read by lines and as UTF-8. Errors stay in the answer.
-const askSqlite = async ({ bench, sqlite }, statement) =>
+export const askSqlite = async ({ bench, sqlite }, statement) =>
 {
   const question = buildRunQuestion(statement);
   const commands = [`.log ${LOG_FILE}`, `.output ${OUTPUT_FILE}`, question.command, '.output', '.log off'];
@@ -122,6 +126,28 @@ const askPackageForPlan = async ({ planner }, statement) =>
 
     return { id: id, parent: parent, detail: hexToStatement(detail) };
   });
+};
+
+// What the package says is missing in it for a statement, or an empty text where it can prepare it or refuses it.
+export const askForMissingPart = async ({ planner }, statement) =>
+{
+  const answer = await askForValue(planner, `plan ${statementToHex(statement)}`);
+  const [stage, , , , message] = answer.split(' ');
+
+  return stage === 'unsupported' ? decodeHex(message) : '';
+};
+
+// Whether sqlite3 has a transaction open.
+export const isInTransaction = async ({ sqlite }) =>
+{
+  if ((await sqlite.ask('BEGIN;')) !== '')
+  {
+    return true;
+  }
+
+  await expectAnswer(sqlite, 'ROLLBACK;', '');
+
+  return false;
 };
 
 const askSqliteForPlan = async (session, statement) =>
@@ -207,15 +233,22 @@ const findCounterDifference = async ({ sqlite, planner }) =>
 
 // Runs one statement on both sides: { isTaken, rows, difference }, where rows are those of sqlite3, each a text with a
 // word for each value, and difference is a text with the first thing that is not the same, or null. The plan is asked
-// for before the statement changes anything, unless isPlanLeftOut.
-export const compareStatement = async (session, statement, { isPlanLeftOut = false } = {}) =>
+// for before the statement changes anything, unless isPlanLeftOut. adaptFailure gets the failures of sqlite3 and of the
+// package, and gives what is expected of the package where the two are known to differ.
+export const compareStatement = async (
+  session,
+  statement,
+  { isPlanLeftOut = false, adaptFailure = (failure) => failure } = {},
+) =>
 {
   const joined = joinLinesBehindSemicolon(statement);
   const planDifference = isPlanLeftOut ? [] : await findPlanDifference(session, joined);
   const sqliteAnswer = await askSqlite(session, joined);
   const packageAnswer = await askPackage(session, joined);
+  const expectedFailure =
+    sqliteAnswer.failure === null ? null : adaptFailure(sqliteAnswer.failure, packageAnswer.failure);
   const [difference] = [
-    ...findFailureDifference(sqliteAnswer.failure, packageAnswer.failure),
+    ...findFailureDifference(expectedFailure, packageAnswer.failure),
     ...findFirstRowDifference(sqliteAnswer.rows, packageAnswer.rows),
     ...planDifference,
     ...(await findCounterDifference(session)),
