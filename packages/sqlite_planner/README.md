@@ -72,11 +72,15 @@ one. So a query that nobody planned cannot get into a program.
 ## Limits
 
 Hostile input is an error, never a panic. The bounds of `sqlite_schema` hold for the statement. Beside them, expressions
-nest at most 4,000 levels here, by the measure of `BoundExpression::levels`, else `TreeTooDeep`. SQLite takes 1,000
-operations inside of each other, which are 3,000 levels at most.
+nest at most 5,000 levels here, by the measure of `BoundExpression::levels`, else `TreeTooDeep`. SQLite takes 1,000
+operations inside of each other, which are 3,000 levels at most. Generated columns that name each other are written
+anew wherever they are named, with 1,000,000 expressions a statement at most, else `TooLarge`; SQLite has no such bound.
 
 ## What differs from SQLite
 
+- **This version** scans a table for a range of its rowid, where SQLite searches, and sorts where the rowid or an
+  equality in WHERE gives the order already. Where WHERE compares a column or a row by equality, SQLite asks for its
+  other terms in another order, so another error can come first.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
   is the same.
 - **The opcodes** are those of `sqlite_vm`, and so is their number and their order. What runs, how often a function is
