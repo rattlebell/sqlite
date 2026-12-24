@@ -36,9 +36,11 @@ const MOST_UNSEEN_FAULTS = 0.0005;
 const FEWEST_NAMED = 0.5;
 const NAME_SEPARATOR = String.fromCodePoint(0x1f);
 const EXPLAIN_PATTERN = /^explain(?:\s+query\s+plan)?\b\s*/iu;
+const ALTER_PATTERN = /\balter\b/iu;
 const HEARD_ACCESS_PATTERN = /^authorizer: (?<access>.*?) -> OK\n/gmsu;
 const UNSEEN_FAULT_PATTERN = /^(?:row value misused|hex literal too big: .*|misuse of aggregate: .*\(\))$/su;
 const UNREAD_SOURCE_PATTERN = /^READ '.*' '' \S+ \S+$/su;
+const QUICK_CHECK_PATTERN = /^PRAGMA 'quick_check' /su;
 const DEFAULT_FUNCTION_PATTERN = /^FUNCTION NULL '(?<functionName>.*)' NULL \S+$/su;
 
 const askPackage = async (session, statement) =>
@@ -80,9 +82,15 @@ const buildAccessQuestion = (statement) =>
 
 // The README of sqlite_schema names these differences. Of a query that reads another one, the planner of sqlite3 drops
 // columns nobody needs, and then asks for a source that is read no more. And sqlite3 asks for the functions in the DEFAULT
-// of a column that is read, which the statement does not name.
-const isKnownAccessDifference = (schemaText, access, queryCount) =>
+// of a column that is read, which the statement does not name. The check of all rows that ADD COLUMN needs begins only as
+// the statement runs, which it does not behind EXPLAIN.
+const isKnownAccessDifference = ({ schemaText, statement }, access, queryCount) =>
 {
+  if (QUICK_CHECK_PATTERN.test(access))
+  {
+    return ALTER_PATTERN.test(statement);
+  }
+
   const { functionName } = DEFAULT_FUNCTION_PATTERN.exec(access)?.groups ?? {};
 
   return functionName === undefined
@@ -90,13 +98,13 @@ const isKnownAccessDifference = (schemaText, access, queryCount) =>
     : new RegExp(String.raw`\bdefault\b[^,]*\b${RegExp.escape(functionName)}\s*\(`, 'iu').test(schemaText);
 };
 
-const findAccessDifferences = ({ schemaText, statement }, sqliteAnswer, packageAnswer) =>
+const findAccessDifferences = (texts, sqliteAnswer, packageAnswer) =>
 {
   const [heard, asked] = [sqliteAnswer, packageAnswer].map((answer) => new Set(answer.accesses));
   // sqlite3 asks for no query it dropped, and the text holds none of a view.
   const heardCount = sqliteAnswer.accesses.filter((access) => access.startsWith('SELECT ')).length;
-  const queryCount = Math.max(heardCount, statement.match(/\bselect\b/giu)?.length ?? 0);
-  const isUnknown = (access) => !isKnownAccessDifference(schemaText, access, queryCount);
+  const queryCount = Math.max(heardCount, texts.statement.match(/\bselect\b/giu)?.length ?? 0);
+  const isUnknown = (access) => !isKnownAccessDifference(texts, access, queryCount);
 
   return [
     ...Array.from(heard.difference(asked)).filter(isUnknown).map((access) => `only sqlite3 asks for ${access}`),

@@ -244,7 +244,8 @@ the parser has them:
   it behind the names. Only the planner knows which columns of an inner query nobody needs, so the `Read` without a
   column that SQLite asks for a table read no more can be missing here, or there. SQLite also asks for the functions in
   the DEFAULT of a column that a statement reads, which reading never calls; here they are asked for where a statement
-  computes the DEFAULT.
+  computes the DEFAULT. ADD COLUMN asks for its `PRAGMA quick_check` with the rest, and SQLite only as the statement
+  runs.
 - **The depth of nested queries.** The height that SQLite gives a query in the ORDER BY of a window or of the arguments
   of an aggregate is not matched, so a few hundred views that nest there are taken up to another count.
 - **Damaged roots.** A table or an index with the root 0, or an index with the root 1, is `invalid rootpage`. SQLite
