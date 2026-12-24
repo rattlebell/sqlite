@@ -3,30 +3,19 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{to_utf8, AutoVacuum, NewDatabase, TextEncoding, TreeKind, Value};
-use rattlebell__sqlite_functions::{
-    ArgumentCount, FunctionDefinition, FunctionProperties, FunctionRegistry, FunctionSettings, Origin, Stability,
-};
-use rattlebell__sqlite_planner::{plan, CompiledStatement, PlanEnvironment};
-use rattlebell__sqlite_schema::{prepare, Environment, SchemaHeader};
-use rattlebell__sqlite_vfs::MemoryVfs;
-use rattlebell__sqlite_vm::{
-    DatabaseId, IndexSource, Instruction, Machine, MachineSettings, Program, ProgramBuilder, Root, TableSource,
-};
+use rattlebell__sqlite_format::{to_utf8, TextEncoding, TreeKind, Value};
+use rattlebell__sqlite_functions::{ArgumentCount, FunctionDefinition, FunctionProperties, Stability};
 
-use crate::databases::{new_database, open_btree};
-use crate::pages::{geometry, to_hex, ENCODINGS};
-use crate::sqlite_schema::support::{header, schema_of, writable, TestConnection};
-use crate::sqlite_vm::support::{
-    blob, define_main, integer, push_emit, push_insert_key, push_insert_row, remaining_rows, run_program, text,
-    DATABASE, MAIN, NULL, WRITING,
-};
+use super::support::PlannedConnection;
+use crate::pages::{to_hex, ENCODINGS};
+use crate::sqlite_vm::support::{blob, integer, text, NULL};
 
 pub fn run() {
     gives_known_values();
     computes_only_what_counts();
     reads_bytes_in_the_encoding();
     fails_by_the_first_fault();
+    computes_collated_constants_first();
     calls_as_often_as_sqlite();
     jumps_by_conditions();
     reads_parameters();
@@ -40,18 +29,14 @@ pub fn run() {
 /// A connection with two functions that give their argument and count their calls: `tick`, which gives the same value
 /// for the same argument, and `spin`, which could give another one each time.
 struct Bench {
-    connection: TestConnection,
-    functions: FunctionRegistry,
-    machine: Machine,
-    encoding: TextEncoding,
+    connection: PlannedConnection,
     calls: Arc<AtomicUsize>,
 }
 
 impl Bench {
     fn new(encoding: TextEncoding) -> Bench {
+        let mut connection = PlannedConnection::in_memory(encoding);
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut functions = FunctionRegistry::new(FunctionSettings::default());
-        rattlebell__sqlite_json::register(&mut functions);
         for (name, stability) in [("tick", Stability::Constant), ("spin", Stability::Volatile)] {
             let count = Arc::clone(&calls);
             let function = FunctionDefinition::scalar(name, ArgumentCount::Exactly(1), move |call| {
@@ -59,75 +44,26 @@ impl Bench {
                 Ok(call.arguments[0].clone())
             });
             let properties = FunctionProperties { stability, ..FunctionProperties::BUILT_IN };
-            functions.register(Origin::BuiltIn, function.unwrap().with_properties(properties));
+            connection.schema.register(function.unwrap().with_properties(properties));
         }
-        let new_database = NewDatabase { encoding, ..new_database(geometry(4096, 0), AutoVacuum::Off) };
-        let vfs = Arc::new(MemoryVfs::new(1, 0));
-        let trees = open_btree(vfs.clone(), DATABASE, new_database);
-        let machine = Machine::new(vfs, trees, MachineSettings::default());
-        let mut bench = Bench { connection: TestConnection::with_schema(&[]), functions, machine, encoding, calls };
-        bench.take_schema(&[]);
-        bench
+        Bench { connection, calls }
     }
 
-    /// With the table that `creation` makes, whose tree has these records, under the rowids from 1 on where it has
-    /// rowids. So a record can end early, and a schema can hold what CREATE TABLE refuses.
+    /// With the table `t` that `create_unchecked` makes.
     fn with_table(encoding: TextEncoding, creation: &str, kind: TreeKind, records: &[Vec<Value>]) -> Bench {
         let mut bench = Bench::new(encoding);
-        let program = define_main(ProgramBuilder::new(encoding), &[WRITING], |routine| {
-            let page = routine.register();
-            routine.push(Instruction::CreateTree { database: MAIN, kind, into: page });
-            push_emit(routine, page);
-            let root = Root::In(page);
-            match kind {
-                TreeKind::Table => {
-                    let cursor = routine.table_cursor(TableSource::Stored { database: MAIN, root }, 1);
-                    for (record, rowid) in records.iter().zip(1..) {
-                        push_insert_row(routine, cursor, rowid, record);
-                    }
-                }
-                TreeKind::Index => {
-                    let source = IndexSource::Stored { database: MAIN, root, key: Vec::new() };
-                    let cursor = routine.index_cursor(source, records[0].len());
-                    records.iter().for_each(|record| push_insert_key(routine, cursor, record));
-                }
-            }
-        });
-        let made = run_program(&mut bench.machine, program).unwrap();
-        bench.take_schema(&[format!("table|t|t|{}|{}", shown(&made[0], encoding), creation)]);
+        bench.connection.create_unchecked(creation, kind, records);
         bench
-    }
-
-    fn take_schema(&mut self, lines: &[String]) {
-        // Nothing here writes the schema table, so the cookie of the file stays 0.
-        let header = SchemaHeader { cookie: 0, encoding: self.encoding, ..header() };
-        let schema = schema_of(writable(DatabaseId::MAIN, "main"), lines, header, &self.connection.environment());
-        self.connection.catalog.replace(Arc::new(schema));
-    }
-
-    fn compile(&self, statement: &str) -> Result<Arc<Program>, String> {
-        let environment = Environment { functions: &self.functions, ..self.connection.environment() };
-        let catalog = &self.connection.catalog;
-        let prepared = prepare(statement.as_bytes(), catalog, &environment).map_err(|error| error.to_string())?;
-        let planned = plan(&prepared.statement.unwrap(), &PlanEnvironment { catalog });
-        let compiled = planned.and_then(|planned| planned.compile()).map_err(|error| error.to_string())?;
-        match compiled {
-            CompiledStatement::Program(program) => Ok(Arc::new(program)),
-            CompiledStatement::Task(_) => panic!("no program: {}", statement),
-        }
     }
 
     /// The rows of a statement, parted by blanks, or its message.
     fn answer(&mut self, statement: &str, parameters: &[Value]) -> Result<String, String> {
-        let program = self.compile(statement)?;
-        let running = self.machine.prepare(program);
-        for (place, parameter) in parameters.iter().enumerate() {
-            self.machine.bind(running, place, parameter.clone()).unwrap();
+        let answer = self.connection.run_with(statement, parameters);
+        if let Some((_, failure)) = answer.failure {
+            return Err(failure.message);
         }
-        let rows = remaining_rows(&mut self.machine, running)
-            .map_err(|_| self.machine.message(running).unwrap_or_default().to_string());
-        let _ = self.machine.finalize(running);
-        Ok(rows?.iter().map(|row| shown(row, self.encoding)).collect::<Vec<_>>().join(" "))
+        let encoding = self.connection.encoding();
+        Ok(answer.rows.iter().map(|row| shown(row, encoding)).collect::<Vec<_>>().join(" "))
     }
 
     fn check(&mut self, statement: &str, expected: &str) {
@@ -377,6 +313,17 @@ fn fails_by_the_first_fault() {
     }
 }
 
+/// A constant with a COLLATE is computed before the first row, but for one below an OR, which waits for its row.
+fn computes_collated_constants_first() {
+    let creation = "CREATE TABLE t(a)";
+    let mut empty = Bench::with_table(TextEncoding::Utf8, creation, TreeKind::Table, &[]);
+    empty.check_failure("SELECT (+(json('x') COLLATE binary)) = a FROM t", "malformed JSON");
+    empty.check("SELECT (-(json('x') COLLATE nocase)) OR a FROM t", "");
+    let mut filled = Bench::with_table(TextEncoding::Utf8, creation, TreeKind::Table, &[vec![integer(1)]]);
+    let both = "SELECT (-(json('x') COLLATE nocase)) OR (-(abs(-9223372036854775808) COLLATE nocase)) FROM t";
+    filled.check_failure(both, "integer overflow");
+}
+
 /// A table of the numbers from 1 to 3.
 fn numbers() -> Bench {
     let records = [1, 2, 3].map(|number| vec![integer(number)]);
@@ -413,6 +360,8 @@ fn calls_as_often_as_sqlite() {
     for (expression, expected) in counts {
         bench.check_calls(&format!("SELECT {} FROM t", expression), expected);
     }
+    // A constant stays one however large it is.
+    bench.check_calls(&format!("SELECT tick({}) FROM t", ["1"; 70].join(" + ")), 1);
 }
 
 /// The rowids for which each condition holds, and those for which its opposite does. NULL counts as false for both.
@@ -484,6 +433,12 @@ fn gives_defaults_to_short_records() {
         ("TEXT DEFAULT 0x10", "'16'"),
         ("DEFAULT x'00ff'", "x'00ff'"),
         ("DEFAULT 9223372036854775808", "9.223372036854776e18"),
+        ("DEFAULT -9223372036854775809", "-9.223372036854776e18"),
+        ("INTEGER DEFAULT -9223372036854775809", "-9.223372036854776e18"),
+        ("NUMERIC DEFAULT -9223372036854775809", "-9.223372036854776e18"),
+        ("REAL DEFAULT -9223372036854775809", "-9.223372036854776e18"),
+        ("TEXT DEFAULT -9223372036854775809", "'-9223372036854775809'"),
+        ("BLOB DEFAULT -9223372036854775809", "-9.223372036854776e18"),
         ("DEFAULT (-(-9223372036854775808))", "9.223372036854776e18"),
         ("DEFAULT (-(-0x10))", "16"),
         ("DEFAULT (-'12abc')", "-12"),
@@ -519,10 +474,16 @@ fn computes_generated_columns() {
     bench.check("SELECT c FROM t", "'x'");
     bench.check_failure("SELECT b FROM t", "cannot store TEXT value in INT column t.b");
 
-    // The clock may not stand there, which shows only once the function runs.
-    let clock = "CREATE TABLE t(a, b AS (date(a)))";
-    let mut bench = Bench::with_table(TextEncoding::Utf8, clock, TreeKind::Table, &[vec![text("now")]]);
-    bench.check_failure("SELECT b FROM t", "non-deterministic use of date() in a generated column");
+    // The clock may not stand there, which shows only once the function runs, also where it runs as a constant.
+    for value in [
+        "date(a)",
+        "((date('now') COLLATE BINARY) || '') || a",
+        "a || ((date('now') COLLATE nocase) || 'x')",
+    ] {
+        let clock = format!("CREATE TABLE t(a, b AS ({}))", value);
+        let mut bench = Bench::with_table(TextEncoding::Utf8, &clock, TreeKind::Table, &[vec![text("now")]]);
+        bench.check_failure("SELECT b FROM t", "non-deterministic use of date() in a generated column");
+    }
 }
 
 fn refuses_generated_columns_without_a_value() {
@@ -534,6 +495,13 @@ fn refuses_generated_columns_without_a_value() {
     // The last fault that comes up is the one that counts.
     bench.check_failure("SELECT c, d FROM t", "generated column loop on \"d\"");
     bench.check_failure("SELECT d, c FROM t", "unknown function: nosuch()");
+
+    // These 15,000 references take far too long where each one looks at every column up to the one without a value.
+    let columns: String = (0..1500).map(|place| format!(", c{} AS ({})", place, ["a"; 10].join(" + "))).collect();
+    let creation = format!("CREATE TABLE t(a, b AS (a){}, bad AS (decimal(a)))", columns);
+    let mut bench = Bench::with_table(TextEncoding::Utf8, &creation, TreeKind::Table, &[vec![integer(1)]]);
+    let sums = vec![["b"; 10].join(" + "); 1500].join(", ");
+    bench.check(&format!("SELECT {} FROM t", sums), &vec!["10"; 1500].join(","));
 
     // Each column names the one before it twice, so that the last one would hold the first one 2^30 times.
     let mut bench = chained(30, |before| format!("{} + {}", before, before));

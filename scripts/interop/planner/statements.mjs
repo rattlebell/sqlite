@@ -1,6 +1,8 @@
+import { repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 import { collations } from '../values.mjs';
-import { takeFault, writeExpression, writeLiteral } from './expressions.mjs';
+import { takeFault, writeExpression, writeLiteral, writeRow } from './expressions.mjs';
+import { collate } from './tables.mjs';
 
 // Statements made from a seed over a table of tables.mjs. A clause is a function that gets the random numbers and the
 // query so far, { scope, results, where }, and gives its text, or an empty one. A new clause is a function and its entry
@@ -61,12 +63,12 @@ const failingCallPattern = /json|->|ESCAPE|like\(|abs\(/u;
 
 const equalRowsPattern = /, .*(?:=|IS|IS NOT DISTINCT FROM) \(.*, /u;
 
-// Left out until pull request 3: SQLite asks for rows that are equal behind the other terms, by one term for each
-// column. exprAnalyze in whereexpr.c.
+// Left out until the planner searches the terms of a row value: SQLite asks for rows that are equal behind the other
+// terms, by one term for each column. exprAnalyze in whereexpr.c.
 // Left out until sqlite_schema does it: a test for NULL of a column that is NOT NULL is a constant in WHERE, which
 // SQLite asks for first. resolveExprStep in resolve.c.
-// Left out until pull request 6: SQLite puts the constant of an equality into the other terms, where a call can then
-// fail that no row reaches, as in rowid = 1 AND json_extract(+oid, 'bad'). propagateConstants in select.c.
+// Left out until the planner puts the constants of equalities into the other terms, where a call can then fail that no
+// row reaches, as in rowid = 1 AND json_extract(+oid, 'bad'). propagateConstants in select.c.
 const canFailInOtherOrder = (condition) =>
 {
   const canMove = / AND /u.test(condition) && (equalityPattern.test(condition) || /NULL/u.test(condition));
@@ -103,8 +105,8 @@ const removeMarks = (expression) =>
   return expression.replaceAll(/ COLLATE \w+|(?:un)?likely\(|[()]/gu, '');
 };
 
-// Left out until pull request 3: a column alone that WHERE sets equal to a constant, by which SQLite does not order.
-// wherePathSatisfiesOrderBy in where.c.
+// Left out until the planner drops a fixed column from ORDER BY: a column alone that WHERE sets equal to a constant, by
+// which SQLite does not order. wherePathSatisfiesOrderBy in where.c.
 const canBeFixed = (expression, { scope, where }) =>
 {
   // IN with one value is an equality.
@@ -137,7 +139,7 @@ const writeOrderTerm = (random, query) =>
     ...(places.length > 0 ? [() => random.pickFrom(places)] : []),
     ...(names.length > 0 ? [() => random.pickFrom(names)] : []),
   ])();
-  const collation = random.pickBelow(4) === 0 ? ` COLLATE ${random.pickFrom(collations)}` : '';
+  const collation = collate(random);
 
   return [
     takeFault(random, scope, 30) ? '99' : term,
@@ -210,8 +212,8 @@ const writeConstant = (random, scope) =>
   return `(${/ IS /u.test(value) ? writeLiteral(random, scope) : value}) || ''`;
 };
 
-// Either every row is constant, or every row has a COLLATE, by which it counts as one that is not. Left out until pull
-// request 5: rows of both kinds, which are a compound query for SQLite too. sqlite3MultiValues in insert.c.
+// Either every row is constant, or every row has a COLLATE, by which it counts as one that is not. Left out until the
+// planner plans a compound query: rows of both kinds, which are one for SQLite too. sqlite3MultiValues in insert.c.
 const writeValues = (random, scope) =>
 {
   const inner = withoutTable(scope);
@@ -220,8 +222,7 @@ const writeValues = (random, scope) =>
     () => writeConstant(random, inner),
     () => `(${writeExpression(random, inner, 2)}) COLLATE ${random.pickFrom(collations)}`,
   ]);
-  const writeRow = () => `(${Array.from({ length: columnCount }, writeValue).join(', ')})`;
-  const rows = Array.from({ length: 1 + random.pickBelow(4) }, writeRow);
+  const rows = Array.from({ length: 1 + random.pickBelow(4) }, () => writeRow(columnCount, writeValue));
 
   return `VALUES ${rows.join(', ')}`;
 };
@@ -233,7 +234,7 @@ const statementKinds = [
   [1, writeValues],
 ];
 
-const weightedKinds = statementKinds.flatMap(([weight, write]) => Array.from({ length: weight }, () => write));
+const weightedKinds = repeatByWeight(statementKinds);
 
 // A statement over the table, with one character for each of its bytes.
 export const buildStatement = (random, table, encoding) =>

@@ -5,7 +5,7 @@ import { encodings } from '../../layouts.mjs';
 import { checkPackageDatabase, compareStatement, openPlannerSession, startDatabase } from '../../planner/sessions.mjs';
 import { buildStatement } from '../../planner/statements.mjs';
 import { buildTable } from '../../planner/tables.mjs';
-import { createRandom } from '../../random.mjs';
+import { createSeedCases } from '../../topics.mjs';
 
 const TABLE_COUNT = 150;
 const STATEMENTS_PER_TABLE = 40;
@@ -16,9 +16,8 @@ const FEWEST_TAKEN = 0.5;
 // Another seed than 0 tries statements that no run before had: PLANNER_SEED=7 scripts/check-against-sqlite.sh
 const firstSeed = Number(process.env.PLANNER_SEED ?? 0);
 
-const compareRandomStatements = async (bench, { seed, encoding }) =>
+const compareRandomStatements = async (bench, { seed, random, encoding }) =>
 {
-  const random = createRandom(seed);
   const session = await openPlannerSession(bench);
   const differences = [];
   let takenCount = 0;
@@ -52,7 +51,10 @@ const compareRandomStatements = async (bench, { seed, encoding }) =>
   );
 };
 
-export const plannerStatementCases = encodings.map((encoding, i) => ({
-  name: `planner: ${TABLE_COUNT * STATEMENTS_PER_TABLE} statements over one table, ${encoding}, seed ${firstSeed + i}`,
-  run: (bench) => compareRandomStatements(bench, { seed: firstSeed + i, encoding: encoding }),
-}));
+export const plannerStatementCases = encodings.flatMap((encoding, i) =>
+  createSeedCases(
+    `planner: ${TABLE_COUNT * STATEMENTS_PER_TABLE} statements over one table, ${encoding}`,
+    [firstSeed + i],
+    (bench, { seed, random }) => compareRandomStatements(bench, { seed: seed, random: random, encoding: encoding }),
+  ),
+);

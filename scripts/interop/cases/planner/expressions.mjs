@@ -1,5 +1,5 @@
 import { encodings } from '../../layouts.mjs';
-import { compareStatements } from '../../planner/sessions.mjs';
+import { compareStatements, createPlannerCases } from '../../planner/sessions.mjs';
 import { encodeStatement } from '../../syntax/questions.mjs';
 import { buildEdgeValues, collations, toSqlLiteral } from '../../values.mjs';
 
@@ -90,12 +90,20 @@ const faults = [
     `(${overflow} COLLATE rtrim) IS NOT NULL`,
     `NOT ((${overflow} COLLATE rtrim) IS NULL)`,
   ].map((value) => `SELECT ${value} WHERE 0`),
+  // It is computed before the first row, but below an OR.
+  `SELECT (+(${malformed} COLLATE binary)) = a FROM empty`,
+  `SELECT (-(${malformed} COLLATE nocase)) OR a FROM empty`,
+  `SELECT (-(${malformed} COLLATE nocase)) OR (-(${overflow} COLLATE nocase)) FROM made`,
+  // A constant of a generated column stays one of it.
+  'SELECT a FROM clocked',
+  'SELECT b FROM clocked',
+  'SELECT c FROM clocked',
 ];
 
 const defaults = [
   ...["5", '-5', "'1e3'", "'x'", 'TRUE', '1e3', '0x10', "x'00ff'", '9223372036854775808', '(-(-0x10))', '(-0.0)'],
   ...["(-'12abc')", '(+CAST(1.5 AS INTEGER))', '(CAST(NULL AS TEXT))', '(-9999999999999999999)', "'é'"],
-  ...['-0x8000000000000000', '-0x10000000000000000'],
+  ...['-0x8000000000000000', '-0x10000000000000000', '-9223372036854775808', '-9223372036854775809'],
 ];
 const types = ['', 'INTEGER', 'REAL', 'TEXT', 'NUMERIC', 'BLOB'];
 
@@ -115,6 +123,12 @@ const tables = [
   "INSERT INTO keyed VALUES (1, 1, 'a'), (2, NULL, 'B'), (0, 2.5, 'A')",
   'CREATE TABLE strict(a ANY, b INT AS (a), c TEXT AS (a)) STRICT',
   "INSERT INTO strict(a) VALUES (1), ('2')",
+  'CREATE TABLE empty(a)',
+  // CREATE TABLE computes a constant of a generated column and fails with it, where ALTER TABLE takes the column.
+  'CREATE TABLE clocked(a)',
+  "INSERT INTO clocked VALUES ('x')",
+  "ALTER TABLE clocked ADD COLUMN b AS (((date('now') COLLATE BINARY) || '') || a)",
+  "ALTER TABLE clocked ADD COLUMN c AS (a || ((date('now') COLLATE nocase) || 'x'))",
 ];
 
 const stored = [
@@ -141,27 +155,16 @@ const depths = [
 ].flatMap(([before, behind]) =>
   [800, 1100].map((count) => `SELECT ${nest(count, before, behind)} FROM one`));
 
-const topics = {
-  'expressions over pairs of values': { statements: pairs, buildSetup: buildPairs },
-  'faults in expressions': { statements: faults, buildSetup: () => tables },
-  'stored and generated columns': { statements: stored, buildSetup: () => tables },
-};
-
-const createCase = (topic, statements, options) =>
-{
-  return {
-    name: `planner: ${topic}, ${options.encoding}`,
-    run: (bench) => compareStatements(bench, statements, options),
-  };
-};
-
 // The first count of a depth is one that SQLite takes, and the second one that it refuses, in any encoding alike.
 export const plannerExpressionCases = [
-  ...encodings.flatMap((encoding) =>
-    Object.entries(topics).map(([topic, { statements, buildSetup }]) =>
-      createCase(topic, statements, { encoding: encoding, setup: buildSetup(encoding) }))),
-  createCase('deep expressions', depths, {
-    encoding: 'UTF-8',
-    setup: ['CREATE TABLE one(a)', 'INSERT INTO one VALUES (1)'],
-  }),
+  ...createPlannerCases(83000, [
+    { name: 'expressions over pairs of values', statements: pairs, buildSetup: buildPairs },
+    { name: 'faults in expressions', statements: faults, buildSetup: () => tables },
+    { name: 'stored and generated columns', statements: stored, buildSetup: () => tables },
+  ]),
+  {
+    name: 'planner: deep expressions, UTF-8',
+    run: (bench) =>
+      compareStatements(bench, depths, { setup: ['CREATE TABLE one(a)', 'INSERT INTO one VALUES (1)'] }),
+  },
 ];
