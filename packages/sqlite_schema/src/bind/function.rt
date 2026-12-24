@@ -28,6 +28,10 @@ use crate::error::{SchemaError, SchemaErrorKind};
 use crate::protection::is_safe_in_schema;
 use crate::walk::{walk_expression, Node, Step, Visitor};
 
+/// The most arguments that a function is looked for with where a call of its name has another number of them. None of
+/// SQLite needs more.
+const PROBED_ARGUMENTS: usize = 8;
+
 /// A call as it is written, or the one that an operator stands for.
 pub(crate) struct WrittenCall<'a> {
     name: CallName<'a>,
@@ -135,12 +139,21 @@ impl<'a> WrittenCall<'a> {
         &self,
         functions: &'f dyn Functions,
     ) -> Result<&'f FunctionDefinition, LookupError> {
-        let name = match &self.name {
-            // No function has a name that is no UTF-8.
-            CallName::Written(name) => str::from_utf8(name.text().as_bytes()).map_err(|_| LookupError::Unknown)?,
-            CallName::Operator { function, .. } => function,
-        };
-        functions.find(name, self.arguments.len())
+        functions.find(self.function_name().ok_or(LookupError::Unknown)?, self.arguments.len())
+    }
+
+    /// The function of its name that takes the fewest arguments, whatever the call has.
+    fn find_function_of_name<'f>(&self, functions: &'f dyn Functions) -> Option<&'f FunctionDefinition> {
+        let name = self.function_name()?;
+        (0..=PROBED_ARGUMENTS).find_map(|count| functions.find(name, count).ok())
+    }
+
+    /// The name of the function, or `None` for one that is no UTF-8, which no function has.
+    fn function_name(&self) -> Option<&str> {
+        match &self.name {
+            CallName::Written(name) => str::from_utf8(name.text().as_bytes()).ok(),
+            CallName::Operator { function, .. } => Some(function),
+        }
     }
 
     /// The name as the messages show it, with its place. An operator keeps the case it is written in.
@@ -321,14 +334,17 @@ impl<'a> Binder<'a> {
     ) -> Option<CallFault> {
         let is_over_rows = function.is_some_and(|function| !takes_one_row(function));
         let needs_window = function.is_some_and(needs_window);
-        let implementation = function.map(FunctionDefinition::implementation);
-        let takes_window = needs_window
-            || matches!(implementation, Some(Implementation::Aggregate { function: AccumulatorFunction::Window(_), .. }));
         let has_window = call.over.is_some();
         let (allows_aggregates, allows_windows) =
             self.scopes.last().map_or((false, false), |scope| (scope.allows_aggregates, scope.allows_windows));
-        if has_window && function.is_some() && !takes_window {
-            return Some(self.call_fault(call, |function| NameFault::NotAWindowFunction { function }));
+        if has_window {
+            // SQLite looks at any function of the name here.
+            let named = function.or_else(|| {
+                call.find_function_of_name(self.environment.functions).filter(|_| has_other_arguments)
+            });
+            if named.is_some_and(|function| !takes_window(function)) {
+                return Some(self.call_fault(call, |function| NameFault::NotAWindowFunction { function }));
+            }
         }
         if is_over_rows && (!allows_aggregates || (needs_window && !has_window) || (has_window && !allows_windows)) {
             let class = if needs_window || has_window { FunctionClass::Window } else { FunctionClass::Aggregate };
@@ -394,9 +410,12 @@ impl<'a> Binder<'a> {
         let AggregateOperands { arguments, order_by, window, filter } = operands?;
         let own_collation = first_explicit_collation(arguments.iter().zip(call.arguments.iter().copied()));
         let collation = self.collation_of_arguments(&function, &arguments);
+        let (_, offset) = call.written_name(self.text.bytes);
+        let offset = offset.filter(|_| !self.is_from_schema());
         let kind = if let Some(window) = window {
             if let Some(scope) = self.scopes.last_mut() {
                 scope.has_window = true;
+                scope.last_call = offset;
             }
             let call = BoundWindowCall { function, arguments, filter, collation, window };
             BoundExpressionKind::Window(Box::new(call))
@@ -410,6 +429,7 @@ impl<'a> Binder<'a> {
             let mut query = None;
             if let Some(scope) = self.scopes.get_mut(owner) {
                 scope.has_aggregate = true;
+                scope.last_call = offset;
                 query = scope.query.filter(|_| scope.allows_aggregates && !scope.is_before_groups);
             }
             if query.is_none() {
@@ -458,7 +478,13 @@ impl<'a> Binder<'a> {
             order_by.push(SortTerm { expression, order });
         }
         let window = match call.over {
-            Some(over) => Some(self.window_of(over, function)?),
+            Some(over) => match self.bind_window(over, function, call.filter.is_some()) {
+                Ok(window) => Some(window),
+                Err(error) => {
+                    let behind: Vec<&'a Expression> = call.filter.into_iter().collect();
+                    return Err(self.last_fault_of(&behind).unwrap_or(Box::new(error)));
+                }
+            },
             None => None,
         };
         let filter = match call.filter {
@@ -492,15 +518,6 @@ impl<'a> Binder<'a> {
         let first = first.map(|collation| collation.collation.clone());
         Some(self.used_collation(first))
     }
-
-    /// The window behind OVER.
-    fn window_of(
-        &mut self,
-        _over: &'a Over,
-        _function: Option<&FunctionDefinition>,
-    ) -> Result<Arc<BoundWindow>, SchemaError> {
-        Err(SchemaErrorKind::Unfinished.into())
-    }
 }
 
 /// Whether a function takes the arguments of one row, and not the rows of a group or of a window.
@@ -514,6 +531,15 @@ pub(crate) fn needs_window(function: &FunctionDefinition) -> bool {
         function.implementation(),
         Implementation::Window { .. } | Implementation::FrameRow { .. } | Implementation::OffsetRow(_)
     )
+}
+
+/// Whether a function can be called with OVER.
+fn takes_window(function: &FunctionDefinition) -> bool {
+    needs_window(function)
+        || matches!(
+            function.implementation(),
+            Implementation::Aggregate { function: AccumulatorFunction::Window(_), .. }
+        )
 }
 
 /// Whether the second argument of `likelihood` is anything but a number with a point that is 1.0 at most.

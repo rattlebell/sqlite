@@ -187,9 +187,6 @@ const findDifference = (subject, answers, encoding) =>
   // The module of the test program does not look at the tables behind its own.
   if (sqliteText.includes('vtable constructor failed: ')) return [];
 
-  // TODO(C): only until views are bound.
-  if (packageText === 'not written yet' || /\|(?:view|virtual)\|/u.test(sqliteText)) return [];
-
   return sqliteText === packageText ? [] : [`${subject}\nsqlite3: ${sqliteText}\npackage: ${packageText}`];
 };
 
