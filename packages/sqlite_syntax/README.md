@@ -6,8 +6,7 @@ the message of SQLite, never a panic.
 
 **An error can hold text of the statement**, exactly where the message of SQLite does, such as the token in
 `near "x": syntax error`. A statement can hold personal data, so treat the text of an error like the statement itself: a
-log that may not hold the one may not hold the other. Every other package of this repository keeps content out of its
-errors.
+log that may not hold the one may not hold the other.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
