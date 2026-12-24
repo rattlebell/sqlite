@@ -242,22 +242,28 @@ the parser has them:
 - **Of two faults in one statement** the other one can be reported. A syntax error always goes first, since the whole
   statement is parsed before a name is looked up. A fault in what SQLite computes away, such as behind `0 AND`, can
   count here and not there, or the other way round.
-- **A fault in a value nobody needs**: a row value out of place, a hexadecimal number that is too big, or an aggregate
-  without groups is refused here even where SQLite writes no program for the value, such as in
-  `EXISTS (SELECT (1, 2))`, in the ORDER BY of a query behind EXISTS, or in `WHERE ((1, 2), 3) = ((1, 2), 3)`.
-- **A number constant in GROUP BY beside a window function**, such as in
-  `SELECT 2, row_number() OVER () FROM t GROUP BY 1`, groups by that constant. SQLite reads the constant itself as the
-  number of a result once it rewrites the windows, and refuses it when there is none.
+- **The place of an error** is there for every fault that can have one. SQLite forgets it once it writes the program of a
+  trigger or of a foreign key behind the fault. For an ALTER TABLE that adds a CHECK, it can give a place within a query
+  of its own, which nobody wrote.
+- **A fault in a value nobody needs**: a row value or a query of several columns out of place, a hexadecimal number that
+  is too big, or an aggregate without groups is refused here even where SQLite writes no program for the value, such as
+  in `EXISTS (SELECT (1, 2))`, in the ORDER BY of a query behind EXISTS, in `WHERE ((1, 2), 3) = ((1, 2), 3)`, or for a
+  column that an INSERT names twice. So is a comparison by a collation that is not there, even where the planner finds
+  the rows by their INTEGER PRIMARY KEY.
+- **Two queries that SQLite refuses once it rewrites their windows** are taken. In
+  `SELECT 2, row_number() OVER () FROM t GROUP BY 1` it reads the constant 2 as the number of a result, which is not
+  there. In `SELECT sum(count(*)) OVER () FROM t HAVING 1` it finds no aggregate for the HAVING.
 - **What the authorizer hears.** A query inside another one is asked for before its columns are read, and SQLite asks for
   it behind the names. Only the planner knows which columns of an inner query nobody needs, so the `Read` without a
-  column that SQLite asks for a table read no more can be missing here, or there. SQLite also asks for the functions in
-  the DEFAULT of a column that a statement reads, which reading never calls; here they are asked for where a statement
-  computes the DEFAULT. ADD COLUMN asks for its `PRAGMA quick_check` with the rest, and SQLite only as the statement
-  runs.
+  column that SQLite asks for a table read no more can be missing here, or there. Nor does SQLite ask for the query of
+  `a IN (SELECT …)` where the planner looks into the table itself, nor for the functions in a constant row of VALUES
+  behind the first one. It also asks for the functions in the DEFAULT of a column that a statement reads, which reading
+  never calls; here they are asked for where a statement computes the DEFAULT. ADD COLUMN asks for its
+  `PRAGMA quick_check` with the rest, and SQLite only as the statement runs.
 - **The depth of nested queries.** The height that SQLite gives a query in the ORDER BY of a window or of the arguments
   of an aggregate is not matched, so a few hundred views that nest there are taken up to another count.
-- **`INSERT INTO a SELECT * FROM b HAVING …`** is refused, and so is `b(NOT INDEXED)` in its place. SQLite takes both
-  where it copies the rows of a whole table at once, and then ignores what it did not read.
+- **`INSERT INTO a SELECT * FROM b HAVING …`** is refused, and so are arguments behind the table, as in `FROM b(1)`.
+  SQLite takes both where it copies the rows of a whole table at once, and then ignores what it did not read.
 - **A subquery in the target of ON CONFLICT** has the authorizer asked for a SELECT. SQLite only compares the target.
 - **Damaged roots.** A table or an index with the root 0, or an index with the root 1, is `invalid rootpage`. SQLite
   takes it, and fails later or reads the wrong tree.

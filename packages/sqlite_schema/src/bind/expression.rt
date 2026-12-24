@@ -22,6 +22,7 @@ use crate::bind::column::{truth_of_name, NameMeaning};
 use crate::bind::comparison::{last_result, row_fault, value_count};
 use crate::bind::function::{takes_one_row, WrittenCall};
 use crate::bind::literal::number_value;
+use crate::bind::parse_time::{is_query_set, Conjunct, ParseTime};
 use crate::binder::{Binder, LateFault, Place, Scope};
 use crate::bound::expression::{
     BoundBetween, BoundBranch, BoundCase, BoundComparison, BoundExpression, BoundExpressionKind, BoundIn, BoundInSet,
@@ -42,24 +43,11 @@ pub(crate) const MAXIMUM_DEPTH: u32 = 4000;
 /// What comes of an operand, small enough for the stack of a deep tree.
 pub(crate) type Bound = Result<Box<BoundExpression>, Box<SchemaError>>;
 
-/// What SQLite makes of the operands of AND while it parses: an AND with a side that is always false is 0, and nobody
-/// looks at the names in it, unless a function is called there. `sqlite3ExprAnd` in `expr.c`.
-struct Conjunct {
-    is_false: bool,
-    /// The same of its sides, where it is an AND itself.
-    sides: Option<Box<(Conjunct, Conjunct)>>,
-}
-
 /// Which side of an AND or an OR SQLite writes a program for, where one of them decides the value.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
     Left,
     Right,
-}
-
-/// Looks for the call of a function, but behind no COLLATE and in no query, as `EP_HasFunc` of SQLite goes up a tree.
-struct CallSearch {
-    visited: usize,
 }
 
 /// Looks for what makes an expression no constant. `sqlite3ExprIsConstant` in `expr.c`.
@@ -284,7 +272,7 @@ impl<'a> Binder<'a> {
     ) -> Bound {
         let arithmetic = match operator {
             WrittenOperator::And => {
-                let conjunct = self.conjunct_of(expression)?;
+                let conjunct = self.at_parse_time(|parser| parser.conjunct_of(expression))?;
                 return self.bind_conjunction(expression, conjunct);
             }
             WrittenOperator::Or => {
@@ -327,21 +315,15 @@ impl<'a> Binder<'a> {
         Ok(build_binary(operator, (bound_left, left), (bound_right, right)))
     }
 
-    /// Which parts of nested ANDs are always false, all found at once, so that the work grows with their number.
-    fn conjunct_of(&mut self, expression: &'a Expression) -> Result<Conjunct, Box<SchemaError>> {
-        let ExpressionKind::Binary { operator: WrittenOperator::And, left, right } = &expression.kind else {
-            return Ok(Conjunct { is_false: self.is_written_false(expression)?, sides: None });
-        };
-        let sides = Box::new((self.conjunct_of(left)?, self.conjunct_of(right)?));
-        // What is always false holds no call, so only the other side is looked through.
-        let is_false = match (sides.0.is_false, sides.1.is_false) {
-            _ if self.is_renaming() => false,
-            (true, true) => true,
-            (true, false) => !self.holds_call(right)?,
-            (false, true) => !self.holds_call(left)?,
-            (false, false) => false,
-        };
-        Ok(Conjunct { is_false, sides: Some(sides) })
+    /// Asks what SQLite makes of a part of the text while it parses.
+    fn at_parse_time<T>(
+        &mut self,
+        ask: impl FnOnce(&mut ParseTime<'a>) -> Result<T, SchemaErrorKind>,
+    ) -> Result<T, Box<SchemaError>> {
+        let mut parser = ParseTime::new(self.text.bytes, self.is_renaming());
+        let answer = ask(&mut parser);
+        self.charge(parser.visited())?;
+        answer.map_err(|kind| Box::new(kind.into()))
     }
 
     /// Binds an operand of AND or OR.
@@ -410,51 +392,6 @@ impl<'a> Binder<'a> {
         Ok(())
     }
 
-    /// Whether SQLite takes an expression for 0 while it parses.
-    fn is_written_false(&mut self, expression: &'a Expression) -> Result<bool, Box<SchemaError>> {
-        match &expression.kind {
-            ExpressionKind::Literal(Literal::Number(number)) => {
-                // SQLite reads a number with separators only later.
-                let text = self.text.bytes.get(expression.span.start..expression.span.end).unwrap_or_default();
-                Ok(!text.contains(&b'_') && matches!(number_value(number, false), Ok(Value::Integer(0))))
-            }
-            ExpressionKind::NullTest { operand, is_negated: false } => self.is_written_value(operand),
-            ExpressionKind::In { operand, set: InSet::List(values), is_negated: false } if values.is_empty() => {
-                Ok(!self.holds_call(operand)?)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    /// Whether SQLite takes an expression for a number, a text, or a blob while it parses, and so never for NULL.
-    /// `sqlite3PExprIsNull` in `parse.y`.
-    fn is_written_value(&mut self, expression: &'a Expression) -> Result<bool, Box<SchemaError>> {
-        let mut inner = expression;
-        loop {
-            match &inner.kind {
-                ExpressionKind::Unary { operator: WrittenUnary::Plus | WrittenUnary::Minus, operand }
-                | ExpressionKind::NullTest { operand, .. } => inner = operand,
-                ExpressionKind::Literal(Literal::Number(_) | Literal::String(_) | Literal::Blob(_)) => return Ok(true),
-                ExpressionKind::In { operand, set: InSet::List(values), .. } if values.is_empty() => {
-                    return Ok(!self.holds_call(operand)?);
-                }
-                ExpressionKind::Binary { operator: WrittenOperator::And, .. } => {
-                    // Each test of a chain of them asks again.
-                    self.charge(1)?;
-                    return Ok(self.conjunct_of(inner)?.is_false);
-                }
-                _ => return Ok(false),
-            }
-        }
-    }
-
-    fn holds_call(&mut self, expression: &'a Expression) -> Result<bool, Box<SchemaError>> {
-        let mut search = CallSearch { visited: 0 };
-        let holds = walk_expression(expression, &mut search).is_err();
-        self.charge(search.visited)?;
-        Ok(holds)
-    }
-
     /// Whether SQLite knows while it parses that an expression is a constant without a COLLATE in it.
     fn is_plain_constant(&mut self, expression: &'a Expression) -> Result<bool, Box<SchemaError>> {
         let mut search = VariableSearch { functions: self.environment.functions, visited: 0 };
@@ -465,7 +402,7 @@ impl<'a> Binder<'a> {
 
     /// `x IS NULL`. Of a number, a text, or a blob SQLite knows it while it parses.
     fn bind_null_test(&mut self, written: &'a Expression, is_negated: bool) -> Bound {
-        if self.is_written_value(written)? {
+        if self.at_parse_time(|parser| parser.is_value(written))? {
             return Ok(truth(is_negated));
         }
         let operand = match self.bind_value(written) {
@@ -588,12 +525,9 @@ impl<'a> Binder<'a> {
                     operator: WrittenOperator::Extract | WrittenOperator::ExtractValue, left, right,
                 } => return WrittenCall::of_extract("->", left, right).written_name(text).1,
                 // The constant that SQLite makes of these while it parses has no place.
-                ExpressionKind::Binary { operator: WrittenOperator::And, .. }
-                    if self.conjunct_of(inner).map_or(true, |conjunct| conjunct.is_false) =>
+                ExpressionKind::Binary { operator: WrittenOperator::And, .. } | ExpressionKind::NullTest { .. }
+                    if self.at_parse_time(|parser| parser.is_settled(inner)).unwrap_or(true) =>
                 {
-                    return None;
-                }
-                ExpressionKind::NullTest { operand, .. } if self.is_written_value(operand).unwrap_or(true) => {
                     return None;
                 }
                 ExpressionKind::In { set: InSet::List(values), .. } if values.is_empty() => return None,
@@ -605,11 +539,12 @@ impl<'a> Binder<'a> {
                 | ExpressionKind::Collate { operand, .. }
                 | ExpressionKind::Case { operand: Some(operand), .. } => operand,
                 ExpressionKind::Binary { left, .. } => left,
+                ExpressionKind::Raise(Raise::Error { message, .. }) => message,
                 ExpressionKind::Case { operand: None, .. }
                 | ExpressionKind::Exists(_)
                 | ExpressionKind::Subquery(_)
                 | ExpressionKind::Row(_)
-                | ExpressionKind::Raise(_) => return None,
+                | ExpressionKind::Raise(Raise::Ignore) => return None,
             };
         }
     }
@@ -699,7 +634,7 @@ impl<'a> Binder<'a> {
 
     /// `x IN ()` is 0 without a look at x. Only where x calls a function, which could be an aggregate, it is `0 AND x`.
     fn bind_in_nothing(&mut self, operand: &'a Expression, is_negated: bool) -> Bound {
-        if !self.holds_call(operand)? {
+        if !self.at_parse_time(|parser| parser.holds_call(operand))? {
             return Ok(truth(is_negated));
         }
         let earlier_fault = self.take_late_fault();
@@ -960,7 +895,7 @@ impl<'a> Binder<'a> {
             ExpressionKind::Binary { operator: WrittenOperator::ExtractValue, left, right } => {
                 self.fault_of_call(&WrittenCall::of_extract("->>", left, right))
             }
-            ExpressionKind::NullTest { operand, .. } => match self.is_written_value(operand) {
+            ExpressionKind::NullTest { operand, .. } => match self.at_parse_time(|parser| parser.is_value(operand)) {
                 Ok(is_value) => {
                     let fault = if is_value { None } else { self.next_fault_of(operand) };
                     self.looks_past_fault = !is_value;
@@ -988,7 +923,7 @@ impl<'a> Binder<'a> {
             ExpressionKind::Exists(select) | ExpressionKind::Subquery(select) => {
                 return self.bind_inner_query(select).err();
             }
-            ExpressionKind::In { operand, set: set @ InSet::Select(_), is_negated: false } => {
+            ExpressionKind::In { operand, set, is_negated: false } if is_query_set(operand, set) => {
                 return self.bind_set(operand, set).err();
             }
             ExpressionKind::Parameter(parameter) => return self.bind_parameter(parameter, expression.span).err(),
@@ -1002,36 +937,6 @@ impl<'a> Binder<'a> {
             _ => false,
         };
         is_misused.then(|| self.refuse_row(expression))
-    }
-}
-
-impl Conjunct {
-    /// What is no AND, and is looked at once it is bound.
-    const OTHER: Conjunct = Conjunct { is_false: false, sides: None };
-}
-
-impl<'a> Visitor<'a> for CallSearch {
-    type Stop = Found;
-
-    fn visit(&mut self, node: Node<'a>) -> Result<Step, Found> {
-        self.visited += 1;
-        let Node::Expression(expression) = node else {
-            return Ok(Step::Past);
-        };
-        match &expression.kind {
-            ExpressionKind::Function(_)
-            | ExpressionKind::Like(_)
-            | ExpressionKind::Binary { operator: WrittenOperator::Extract | WrittenOperator::ExtractValue, .. }
-            | ExpressionKind::Literal(
-                Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp,
-            ) => Err(Found),
-            ExpressionKind::Collate { .. } => Ok(Step::Past),
-            ExpressionKind::In { operand, set, .. } if is_query_set(operand, set) => {
-                walk_expression(operand, self)?;
-                Ok(Step::Past)
-            }
-            _ => Ok(Step::Into),
-        }
     }
 }
 
@@ -1192,14 +1097,6 @@ fn bare_name(expression: &Expression) -> Option<(&ColumnReference, Span)> {
     match &inner.kind {
         ExpressionKind::Column(reference) if reference.table.is_none() => Some((reference, inner.span)),
         _ => None,
-    }
-}
-
-/// Whether what stands behind `operand IN` is a query for SQLite, as a list of rows is too.
-pub(super) fn is_query_set(operand: &Expression, set: &InSet) -> bool {
-    match set {
-        InSet::List(values) => !values.is_empty() && matches!(operand.kind, ExpressionKind::Row(_)),
-        InSet::Select(_) | InSet::Table { .. } => true,
     }
 }
 

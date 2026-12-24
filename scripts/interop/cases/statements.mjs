@@ -38,8 +38,24 @@ const NAME_SEPARATOR = String.fromCodePoint(0x1f);
 const EXPLAIN_PATTERN = /^explain(?:\s+query\s+plan)?\b\s*/iu;
 const ALTER_PATTERN = /\balter\b/iu;
 const HEARD_ACCESS_PATTERN = /^authorizer: (?<access>.*?) -> OK\n/gmsu;
-const UNSEEN_FAULT_PATTERN = /^(?:row value misused|hex literal too big: .*|misuse of aggregate: .*\(\))$/su;
+const INSERT_PATTERN = /\binsert\b/iu;
+const MEMBER_QUERY_PATTERN = /\bin\s*\(\s*select\b/iu;
+const FURTHER_ROW_PATTERN = /\bvalues\b.*\)\s*,\s*\(/isu;
+const UNSEEN_FAULT_PATTERN = new RegExp(
+  `^(?:${[
+    'row value misused',
+    String.raw`sub-select returns \d+ columns - expected \d+`,
+    'hex literal too big: .*',
+    String.raw`misuse of aggregate: .*\(\)`,
+    'no such collation sequence: .*',
+  ].join('|')})$`,
+  'su',
+);
+const UNREAD_ARGUMENTS_PATTERN = /^'.*' is not a function$/su;
+const ROW_PROGRAM_PATTERN = /\bcreate\s+(?:temp(?:orary)?\s+)?trigger\b|\bforeign_keys\s*=\s*on\b/iu;
+const QUERY_PATTERN = /^SELECT /u;
 const UNREAD_SOURCE_PATTERN = /^READ '.*' '' \S+ \S+$/su;
+const FUNCTION_PATTERN = /^FUNCTION /u;
 const QUICK_CHECK_PATTERN = /^PRAGMA 'quick_check' /su;
 const DEFAULT_FUNCTION_PATTERN = /^FUNCTION NULL '(?<functionName>.*)' NULL \S+$/su;
 
@@ -98,25 +114,71 @@ const isKnownAccessDifference = ({ schemaText, statement }, access, queryCount) 
     : new RegExp(String.raw`\bdefault\b[^,]*\b${RegExp.escape(functionName)}\s*\(`, 'iu').test(schemaText);
 };
 
+// The planner of sqlite3 can look for a member of a query in the table itself, and then asks for no such query. And the
+// parser computes a constant row of VALUES behind the first one before anybody is asked for its functions.
+const isPassedOver = (statement, access) =>
+{
+  const isOfQuery = QUERY_PATTERN.test(access) || UNREAD_SOURCE_PATTERN.test(access);
+
+  return (
+    (isOfQuery && MEMBER_QUERY_PATTERN.test(statement)) ||
+    (FUNCTION_PATTERN.test(access) && FURTHER_ROW_PATTERN.test(statement))
+  );
+};
+
 const findAccessDifferences = (texts, sqliteAnswer, packageAnswer) =>
 {
   const [heard, asked] = [sqliteAnswer, packageAnswer].map((answer) => new Set(answer.accesses));
   // sqlite3 asks for no query it dropped, and the text holds none of a view.
-  const heardCount = sqliteAnswer.accesses.filter((access) => access.startsWith('SELECT ')).length;
+  const heardCount = sqliteAnswer.accesses.filter((access) => QUERY_PATTERN.test(access)).length;
   const queryCount = Math.max(heardCount, texts.statement.match(/\bselect\b/giu)?.length ?? 0);
   const isUnknown = (access) => !isKnownAccessDifference(texts, access, queryCount);
+  const isAskedInVain = (access) => isUnknown(access) && !isPassedOver(texts.statement, access);
 
   return [
     ...Array.from(heard.difference(asked)).filter(isUnknown).map((access) => `only sqlite3 asks for ${access}`),
-    ...Array.from(asked.difference(heard)).filter(isUnknown).map((access) => `only the package asks for ${access}`),
+    ...Array.from(asked.difference(heard)).filter(isAskedInVain).map((access) => `only the package asks for ${access}`),
   ];
 };
 
 // sqlite3 finds some faults once it writes the program for a value, which it does not for the results and the ORDER BY of
-// a query behind EXISTS, nor for a row in a row that a WHERE takes apart.
-const isUnseenFault = (sqliteAnswer, packageAnswer) =>
+// a query behind EXISTS, for a row in a row that a WHERE takes apart, for a column that INSERT names twice, nor for a
+// comparison that finds a row by its key. And where INSERT copies a whole table, it does not look at the arguments behind
+// that.
+const isUnseenFault = (statement, sqliteAnswer, packageAnswer) =>
 {
-  return sqliteAnswer.isTaken && !packageAnswer.isTaken && UNSEEN_FAULT_PATTERN.test(packageAnswer.message);
+  if (!sqliteAnswer.isTaken || packageAnswer.isTaken)
+  {
+    return false;
+  }
+
+  const { message } = packageAnswer;
+
+  return (
+    UNSEEN_FAULT_PATTERN.test(message) || (INSERT_PATTERN.test(statement) && UNREAD_ARGUMENTS_PATTERN.test(message))
+  );
+};
+
+// sqlite3 goes on behind some faults, and forgets the place of one once it writes the program of a trigger or of a foreign
+// key. And ALTER TABLE reads a new CHECK in a query of its own, where it can find the place.
+const isOtherPlace = ({ schemaText, statement }, sqliteAnswer, packageAnswer) =>
+{
+  const isSameFault = sqliteAnswer.message !== undefined && sqliteAnswer.message === packageAnswer.message;
+  const isForgotten = sqliteAnswer.place === '' && ROW_PROGRAM_PATTERN.test(schemaText);
+
+  return isSameFault && (isForgotten || ALTER_PATTERN.test(statement));
+};
+
+const judgeAnswers = (texts, sqliteAnswer, packageAnswer) =>
+{
+  if (isUnseenFault(texts.statement, sqliteAnswer, packageAnswer))
+  {
+    return { verdict: 'unseen fault', reasons: ['only the package refuses it'] };
+  }
+
+  return isOtherPlace(texts, sqliteAnswer, packageAnswer)
+    ? { verdict: 'refused', reasons: [] }
+    : compareAnswers(sqliteAnswer, packageAnswer, (...answers) => findAccessDifferences(texts, ...answers));
 };
 
 // Has both programs judge a statement behind EXPLAIN, where sqlite3 does not run it. What stands behind the statement
@@ -160,10 +222,7 @@ const judgeStatement = async (session, schemaText, statement) =>
 {
   const { text, sqliteAnswer, packageAnswer } = await askBoth(session, statement);
   const decoded = decodeStatement(text);
-  const texts = { schemaText: schemaText, statement: decoded };
-  const { verdict, reasons } = isUnseenFault(sqliteAnswer, packageAnswer)
-    ? { verdict: 'unseen fault', reasons: ['only the package refuses it'] }
-    : compareAnswers(sqliteAnswer, packageAnswer, (...answers) => findAccessDifferences(texts, ...answers));
+  const { verdict, reasons } = judgeAnswers({ schemaText: schemaText, statement: decoded }, sqliteAnswer, packageAnswer);
   const shown = [
     schemaText,
     decoded,
