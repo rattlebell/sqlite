@@ -1,9 +1,11 @@
 #![dialect(Rust)]
 
+mod blob;
 mod change;
 mod cursor;
 mod databases;
 mod frame;
+mod hooks;
 mod joined_tables;
 mod nested;
 mod run;
@@ -14,7 +16,7 @@ mod transaction;
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::mem;
-use std::num::NonZeroU32;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use rattlebell__sqlite_btree::Btree;
@@ -26,6 +28,7 @@ use crate::core::schema_changes::SchemaChanges;
 use crate::error::{CallError, StatementFailure, VmError};
 use crate::function::{Counters, FunctionContext};
 use crate::machine::frame::admit;
+use crate::machine::hooks::Hooks;
 use crate::machine::joined_tables::JoinedTables;
 use crate::machine::nested::CallingStatement;
 use crate::machine::run::{run_to_next_row, RunContext};
@@ -35,10 +38,11 @@ use crate::machine::transaction::EndingFailure;
 use crate::program::Program;
 use crate::sorter::SorterSettings;
 use crate::sql_compiler::SqlCompiler;
-use crate::step::{Row, StatementId, Step};
+use crate::step::{Row, StatementCounters, StatementId, Step};
 use crate::virtual_table::handle::{MachineIdentity, VirtualTable};
 
 pub use crate::machine::databases::DatabaseReader;
+pub use crate::machine::hooks::RowChange;
 
 /// The bounds a machine keeps to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -49,38 +53,21 @@ pub struct MachineSettings {
     pub length_limit: usize,
     /// How deep calls of routines nest. `SQLITE_LIMIT_TRIGGER_DEPTH`.
     pub depth_limit: usize,
+    /// The most instructions of one run, from its first step to its end, or `None` for no bound. Those of the
+    /// statements that virtual tables run within it count too. Past it the statement ends with
+    /// `VmError::TooManyInstructions`, whatever hook is set. SQLite has no such bound.
+    pub instruction_limit: Option<NonZeroU64>,
 }
 
 impl Default for MachineSettings {
-    /// What SQLite starts with: 1000000000 bytes, and 1000 calls.
+    /// What SQLite starts with: 1000000000 bytes, 1000 calls, and as many instructions as it takes.
     fn default() -> MachineSettings {
-        MachineSettings { sorter: SorterSettings::default(), length_limit: 1_000_000_000, depth_limit: 1000 }
-    }
-}
-
-/// What is asked now and then whether a statement goes on.
-pub(crate) struct ProgressHook {
-    /// After how many instructions it is asked.
-    pub(crate) instructions: NonZeroU32,
-    /// How many ran since it was asked last, over all steps.
-    pub(crate) count: u32,
-    pub(crate) is_interrupted: Box<dyn FnMut() -> bool + Send>,
-}
-
-impl ProgressHook {
-    /// Counts the instruction that comes next, and asks before it whether that is due.
-    pub(crate) fn count_instruction(&mut self) -> Result<(), VmError> {
-        if self.count >= self.instructions.get() {
-            self.count = 0;
-            self.ask()?;
+        MachineSettings {
+            sorter: SorterSettings::default(),
+            length_limit: 1_000_000_000,
+            depth_limit: 1000,
+            instruction_limit: None,
         }
-        self.count += 1;
-        Ok(())
-    }
-
-    /// Asks at once, whatever the count says.
-    fn ask(&mut self) -> Result<(), VmError> {
-        if (self.is_interrupted)() { Err(VmError::Interrupted) } else { Ok(()) }
     }
 }
 
@@ -97,7 +84,10 @@ pub struct Machine {
     tables: JoinedTables,
     settings: MachineSettings,
     statements: StatementStore,
-    progress: Option<ProgressHook>,
+    /// The instructions so far of the run that a call for the application is about, with those of the statements nested
+    /// in it. Between two calls the statement keeps them.
+    run_instructions: u64,
+    hooks: Hooks,
     sql_compiler: Option<Arc<dyn SqlCompiler + Send + Sync>>,
 }
 
@@ -113,7 +103,8 @@ impl Machine {
             tables: JoinedTables::default(),
             settings,
             statements: StatementStore::default(),
-            progress: None,
+            run_instructions: 0,
+            hooks: Hooks::default(),
             sql_compiler: None,
         }
     }
@@ -173,7 +164,9 @@ impl Machine {
     /// `is_in_transaction` answers whether a transaction outlived it.
     pub fn step(&mut self, statement: StatementId) -> Result<Step, VmError> {
         self.statements.of_application_mut(statement)?.message = None;
-        let stepped = self.take_execution(statement).and_then(|execution| self.go_on(statement, execution));
+        let stepped = self.within_run(statement, |machine| {
+            machine.take_execution(statement).and_then(|execution| machine.go_on(statement, execution))
+        });
         stepped.map_err(|failure| self.note_failure(statement, failure))
     }
 
@@ -186,13 +179,14 @@ impl Machine {
     /// takes values again, and those it has stay.
     pub fn reset(&mut self, statement: StatementId) -> Result<(), VmError> {
         self.statements.of_application_mut(statement)?.message = None;
-        self.reset_statement(statement).map_err(|failure| self.note_failure(statement, failure))
+        self.within_run(statement, |machine| machine.reset_statement(statement))
+            .map_err(|failure| self.note_failure(statement, failure))
     }
 
     /// Resets the statement and forgets it, also where the reset fails.
     pub fn finalize(&mut self, statement: StatementId) -> Result<(), VmError> {
         self.statements.of_application_mut(statement)?;
-        self.finalize_statement(statement).map_err(|failure| failure.error)
+        self.within_run(statement, |machine| machine.finalize_statement(statement)).map_err(|failure| failure.error)
     }
 
     /// Runs the statement to its end, hands each row to `take_row`, and forgets the statement. A failure of `take_row`
@@ -224,19 +218,9 @@ impl Machine {
         self.statements.of_application(statement)?.message.as_deref()
     }
 
-    /// Asks `is_interrupted` each time that many instructions ran, also over several steps. Where it says yes, the
-    /// statement ends with `VmError::Interrupted`. `sqlite3_progress_handler`, which also serves for an interrupt.
-    pub fn set_progress_hook(
-        &mut self,
-        instructions: NonZeroU32,
-        is_interrupted: impl FnMut() -> bool + Send + 'static,
-    ) {
-        self.progress = Some(ProgressHook { instructions, count: 0, is_interrupted: Box::new(is_interrupted) });
-    }
-
-    /// Asks nobody any more.
-    pub fn clear_progress_hook(&mut self) {
-        self.progress = None;
+    /// What the runs of the statement did since `prepare`, with those of a step that failed. `sqlite3_stmt_status`.
+    pub fn statement_counters(&self, statement: StatementId) -> Option<StatementCounters> {
+        Some(self.statements.of_application(statement)?.counters)
     }
 
     /// Changes the bounds from the next instruction on, also for a statement that stands on a row. A value that is
@@ -292,6 +276,26 @@ impl Machine {
         !self.session.is_autocommit()
     }
 
+    /// Does `job` for a statement of the application, whose count of instructions goes on with every instruction that
+    /// runs meanwhile, those of nested statements among them.
+    fn within_run<T>(&mut self, statement: StatementId, job: impl FnOnce(&mut Machine) -> T) -> T {
+        self.run_instructions = self.statements.get(statement).map_or(0, |running| running.run_instructions);
+        let answer = job(self);
+        if let Ok(running) = self.statements.get_mut(statement) {
+            running.run_instructions = self.run_instructions;
+        }
+        answer
+    }
+
+    /// Counts the instruction that comes next against the limit of the run and for the progress hook.
+    fn count_instruction(&mut self) -> Result<(), VmError> {
+        if self.settings.instruction_limit.is_some_and(|limit| self.run_instructions >= limit.get()) {
+            return Err(VmError::TooManyInstructions);
+        }
+        self.run_instructions += 1;
+        self.hooks.progress.count(1)
+    }
+
     /// Keeps the message of a failure for `message` and answers its error.
     fn note_failure(&mut self, statement: StatementId, failure: StatementFailure) -> VmError {
         if let Ok(failed) = self.statements.get_mut(statement) {
@@ -324,7 +328,11 @@ impl Machine {
             StatementState::Aborted => Err(VmError::AbortedByRollback.into()),
             StatementState::Ready | StatementState::Finished => {
                 stepping.nested_failure = None;
+                stepping.counters.runs += 1;
                 let program = Arc::clone(&stepping.program);
+                if self.statements.depth_of(statement) == 0 {
+                    self.run_instructions = 0;
+                }
                 self.begin(statement, &program)
             }
         }
@@ -335,13 +343,15 @@ impl Machine {
         let stepping = self.statements.get_mut(statement)?;
         let program = Arc::clone(&stepping.program);
         let bindings = mem::take(&mut stepping.bindings);
+        let mut counters = stepping.counters;
         execution.row = None;
         execution.memory.begin_step();
         let context = RunContext { statement, program: &program, bindings: &bindings };
-        let answer = run_to_next_row(&context, &mut execution, self);
+        let answer = run_to_next_row(&context, &mut execution, &mut counters, self);
 
         let stepped = self.statements.get_mut(statement)?;
         stepped.bindings = bindings;
+        stepped.counters = counters;
         let failure = match answer {
             Ok(Step::Row) => {
                 stepped.state = StatementState::Running(execution);
