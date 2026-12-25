@@ -1,0 +1,123 @@
+//! Calls that read or free every page of a tree and ask on their way whether they go on.
+
+use rattlebell__sqlite_btree::{Btree, BtreeError, TreeKind};
+use rattlebell__sqlite_format::{AutoVacuum, PageNumber};
+use rattlebell__sqlite_pager::{PagerError, WriteIntent};
+use sqlite_test_support::databases::new_database;
+use sqlite_test_support::files::read_file;
+use sqlite_test_support::pages::{geometry, page};
+
+use super::{commit_and_check, fill, new_writer, PATH};
+
+pub fn run() {
+    // Many rows on leaves, then a few whose chains have nearly all pages.
+    for (count, length) in [(3000, 90), (2, 150_000)] {
+        for auto_vacuum in [AutoVacuum::Off, AutoVacuum::Incremental] {
+            check_questions(auto_vacuum, count, length);
+            check_answers(auto_vacuum, count, length);
+        }
+    }
+    check_short_walks();
+}
+
+/// A call over the tree at a root, or over the database with that tree.
+type LongCall = fn(&mut Btree, PageNumber, &mut dyn FnMut() -> bool) -> Result<(), BtreeError>;
+
+const READS: [LongCall; 2] = [
+    |btree, root, goes_on| btree.count_entries(root, goes_on).map(|_| ()),
+    |btree, root, goes_on| btree.check_integrity(&[page(1), root], 9, goes_on).map(|faults| assert_eq!(faults, [])),
+];
+
+const CHANGES: [LongCall; 2] = [
+    |btree, root, goes_on| btree.clear_tree(root, goes_on).map(|_| ()),
+    |btree, root, goes_on| btree.drop_tree(root, goes_on).map(|_| ()),
+];
+
+fn interrupted() -> Result<(), BtreeError> {
+    Err(BtreeError::Pager(PagerError::Interrupted))
+}
+
+/// How often `call` asks while the answer is yes.
+fn questions_of(btree: &mut Btree, root: PageNumber, call: LongCall) -> u32 {
+    let mut questions = 0;
+    let answer = call(btree, root, &mut || {
+        questions += 1;
+        true
+    });
+    assert_eq!(answer, Ok(()));
+    questions
+}
+
+/// Each call asks with every hundredth page. The count of the entries reads no chain, and every other call each page.
+fn check_questions(auto_vacuum: AutoVacuum, count: i64, length: usize) {
+    let (_, mut btree) = new_writer(new_database(geometry(512, 0), auto_vacuum));
+    let root = btree.create_tree(TreeKind::Table).unwrap();
+    fill(&mut btree, root, 0..count, length);
+    let page_count = btree.pager().page_count();
+    assert!(page_count > 550);
+    let has_chains = length > 512;
+    let counted = questions_of(&mut btree, root, READS[0]);
+    assert!(if has_chains { counted == 0 } else { counted + 1 >= page_count / 100 });
+    btree.open_savepoint().unwrap();
+    for call in [READS[1], CHANGES[0], CHANGES[1]] {
+        // The page 1 and those of the pointer map are no part of the tree.
+        let questions = questions_of(&mut btree, root, call);
+        assert!((page_count - 10) / 100 <= questions && questions <= page_count / 100, "{}", questions);
+        btree.rollback_to_savepoint(0).unwrap();
+    }
+}
+
+/// A no at any question ends the call. A read leaves the transaction as it was, and a change asks for a rollback, after
+/// which every row is there.
+fn check_answers(auto_vacuum: AutoVacuum, count: i64, length: usize) {
+    let (vfs, mut btree) = new_writer(new_database(geometry(512, 0), auto_vacuum));
+    let root = btree.create_tree(TreeKind::Table).unwrap();
+    fill(&mut btree, root, 0..count, length);
+    let rows = commit_and_check(&vfs, &mut btree, &[root]);
+    let file = read_file(&*vfs, PATH);
+    let mut interrupt_at = |btree: &mut Btree, call: LongCall, refused: u32| {
+        let mut questions = 0;
+        let answer = call(btree, root, &mut || {
+            questions += 1;
+            questions < refused
+        });
+        // It is not asked again once it said no.
+        assert!(questions <= refused);
+        assert_eq!(answer, if questions == refused { interrupted() } else { Ok(()) });
+        questions == refused
+    };
+    for call in READS {
+        for refused in 1..5 {
+            if interrupt_at(&mut btree, call, refused) {
+                fill(&mut btree, page(1), 0..1, 10);
+                btree.rollback().unwrap();
+                btree.begin_write(WriteIntent::Reserved).unwrap();
+            }
+        }
+    }
+    for call in CHANGES {
+        for refused in 1..5 {
+            btree.open_savepoint().unwrap();
+            assert!(interrupt_at(&mut btree, call, refused));
+            assert_eq!(btree.commit(), Err(BtreeError::RollbackDue));
+            assert_eq!(btree.clear_tree(root, &mut || true), Err(BtreeError::RollbackDue));
+            btree.rollback_to_savepoint(0).unwrap();
+            btree.release_savepoint(0).unwrap();
+            assert_eq!(btree.count_entries(root, &mut || true), Ok(count as u64));
+        }
+    }
+    assert!(commit_and_check(&vfs, &mut btree, &[root]) == rows);
+    // Only the header counts the commit.
+    assert!(read_file(&*vfs, PATH)[100..] == file[100..]);
+}
+
+/// Of a tree with fewer pages nobody is asked, not even who would say no.
+fn check_short_walks() {
+    let (vfs, mut btree) = new_writer(new_database(geometry(512, 0), AutoVacuum::Off));
+    let root = btree.create_tree(TreeKind::Table).unwrap();
+    fill(&mut btree, root, 0..20, 700);
+    for call in [READS[0], READS[1], CHANGES[0]] {
+        assert_eq!(call(&mut btree, root, &mut || false), Ok(()));
+    }
+    assert_eq!(commit_and_check(&vfs, &mut btree, &[root])[0].len(), 0);
+}
