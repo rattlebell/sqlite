@@ -150,6 +150,17 @@ export const isInTransaction = async ({ sqlite }) =>
   return false;
 };
 
+// The plan that the rows of EXPLAIN QUERY PLAN hold.
+export const rowsToPlan = (rows) =>
+{
+  return rows.map((row) =>
+  {
+    const [id, parent, , detail] = row.split(',').map((word) => word.slice('i:'.length));
+
+    return { id: id, parent: parent, detail: hexToStatement(detail) };
+  });
+};
+
 const askSqliteForPlan = async (session, statement) =>
 {
   const { rows, failure } = await askSqlite(session, `EXPLAIN QUERY PLAN ${statement}`);
@@ -159,12 +170,7 @@ const askSqliteForPlan = async (session, statement) =>
     return [{ id: '1', parent: '0', detail: failure.message }];
   }
 
-  return rows.map((row) =>
-  {
-    const [id, parent, , detail] = row.split(',').map((word) => word.slice('i:'.length));
-
-    return { id: id, parent: parent, detail: hexToStatement(detail) };
-  });
+  return rowsToPlan(rows);
 };
 
 const formatFailure = (failure) =>
@@ -234,11 +240,12 @@ const findCounterDifference = async ({ sqlite, planner }) =>
 // Runs one statement on both sides: { isTaken, rows, difference }, where rows are those of sqlite3, each a text with a
 // word for each value, and difference is a text with the first thing that is not the same, or null. The plan is asked
 // for before the statement changes anything, unless isPlanLeftOut. adaptFailure gets the failures of sqlite3 and of the
-// package, and gives what is expected of the package where the two are known to differ.
+// package, and gives what is expected of the package where the two are known to differ. toComparedRows gives what of the
+// rows is compared.
 export const compareStatement = async (
   session,
   statement,
-  { isPlanLeftOut = false, adaptFailure = (failure) => failure } = {},
+  { isPlanLeftOut = false, adaptFailure = (failure) => failure, toComparedRows = (rows) => rows } = {},
 ) =>
 {
   const joined = joinLinesBehindSemicolon(statement);
@@ -249,7 +256,7 @@ export const compareStatement = async (
     sqliteAnswer.failure === null ? null : adaptFailure(sqliteAnswer.failure, packageAnswer.failure);
   const [difference] = [
     ...findFailureDifference(expectedFailure, packageAnswer.failure),
-    ...findFirstRowDifference(sqliteAnswer.rows, packageAnswer.rows),
+    ...findFirstRowDifference(toComparedRows(sqliteAnswer.rows), toComparedRows(packageAnswer.rows)),
     ...planDifference,
     ...(await findCounterDifference(session)),
   ];
