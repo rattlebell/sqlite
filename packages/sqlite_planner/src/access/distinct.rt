@@ -1,0 +1,77 @@
+#![dialect(Rust)]
+
+//! What a DISTINCT rests on: whether equal rows can come at all, and what the loops do to bring them together.
+
+use rattlebell__sqlite_schema::{BoundExpression, RowField};
+
+use crate::access::candidates::tree::{SearchedSource, SearchedTree, TreeChoice};
+use crate::access::solver::Solution;
+use crate::access::terms::{Operator, Terms};
+use crate::access::{LoopPurpose, OrderUse, WantedTerm};
+use crate::expression::sources::SourceSet;
+use crate::plan::loops::RowDistinction;
+
+/// How many rows have to be the same in the columns of an entry, as a logarithm, before a search for the next other
+/// ones pays. It is about twelve.
+const LEAST_SKIPPED_ROWS_LOG: i16 = 36;
+
+impl<'q> LoopPurpose<'q> {
+    /// The purpose as the search takes it, with what is known of equal rows before it begins. A DISTINCT without a
+    /// wanted order is one itself, in which equal rows only have to come together. One beside an order of too many
+    /// terms counts for nothing. `sqlite3WhereBegin` in `where.c`.
+    pub(crate) fn with_distinct_settled(
+        &self,
+        sources: &[SearchedSource<'_>],
+        terms: &Terms<'_>,
+    ) -> (LoopPurpose<'q>, RowDistinction) {
+        let mut settled = self.clone();
+        let LoopPurpose::Query { order_by, order_use, distinct, .. } = &mut settled else {
+            return (settled, RowDistinction::Unknown);
+        };
+        if !self.weighs_order() {
+            *distinct = None;
+        }
+        let Some(values) = distinct else { return (settled, RowDistinction::Unknown) };
+        if tells_rows_apart(values, sources, terms) {
+            return (settled, RowDistinction::Unique);
+        }
+        if order_by.is_empty() {
+            *order_by = values.clone();
+            *order_use = OrderUse::Distinction;
+        }
+        (settled, RowDistinction::Unknown)
+    }
+}
+
+/// Whether no two rows have the same values, by the rowid or by a unique index. `isDistinctRedundant`.
+fn tells_rows_apart(values: &[WantedTerm<'_>], sources: &[SearchedSource<'_>], terms: &Terms<'_>) -> bool {
+    let [searched] = sources else { return false };
+    let field_of = |value: &BoundExpression| terms.context.column_of(value.without_marks()).map(|(_, field)| field);
+    values.iter().any(|wanted| field_of(wanted.value) == Some(RowField::Rowid))
+        || searched.trees.iter().any(|tree| {
+            let is_unique_index = tree.choice != TreeChoice::Rowids && tree.is_unique && tree.filter.is_none();
+            is_unique_index && (0..tree.key_count).all(|place| is_told(tree, place, values, terms))
+        })
+}
+
+/// Whether a column of the key has one value in all rows, or is one of the values and holds no NULL.
+fn is_told(tree: &SearchedTree<'_>, place: usize, values: &[WantedTerm<'_>], terms: &Terms<'_>) -> bool {
+    let Some((column, scanned)) = tree.columns.get(place).zip(tree.scanned(place, 0)) else { return false };
+    let is_value = |wanted: &WantedTerm<'_>| {
+        let is_column = matches!(column.target, Some(RowField::Column(_)))
+            && terms.context.column_of(wanted.value.without_marks()).map(|(_, field)| field) == column.target;
+        is_column && column.order.is_some_and(|order| order.collation.eq_ignore_case(&wanted.order.collation.name))
+    };
+    terms.find(&scanned, &[Operator::Equal], SourceSet::default()).is_some()
+        || !column.is_nullable && values.iter().any(is_value)
+}
+
+/// How many columns of its entries the last loop leaves behind once it had a row, where that is worth a search.
+/// `SQLITE_DISABLE_SKIPAHEAD_DISTINCT` in `sqlite3WhereEnd`.
+pub(crate) fn skipped_columns(solution: &Solution, sources: &[SearchedSource<'_>]) -> Option<usize> {
+    let way = solution.ways.last().filter(|_| solution.order.distinction == RowDistinction::Together)?;
+    let tree = sources.get(way.place)?.tree(way.tree)?;
+    let is_counted = tree.choice != TreeChoice::Rowids && tree.estimate.has_statistics;
+    let is_worth_it = tree.estimate.rows_alike(way.distinct_columns).log() >= LEAST_SKIPPED_ROWS_LOG;
+    (is_counted && way.distinct_columns > 0 && is_worth_it).then_some(way.distinct_columns)
+}

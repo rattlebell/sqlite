@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+//! The conditions of HAVING that count before the rows are gathered. `havingToWhere` in `select.c`.
+
+use rattlebell__sqlite_format::{Collation, Value};
+use rattlebell__sqlite_schema::{BoundExpression, BoundExpressionKind, BoundQuery, GroupTerm, Likeness, SortTerm};
+use rattlebell__sqlite_vm::{Affinity, BinaryOperator, UnaryOperator};
+
+use crate::error::PlanError;
+use crate::expression::constant::can_change_alone;
+use crate::expression::mapping::{map_parts, Mapped};
+
+/// HAVING, taken apart.
+pub(crate) struct GroupConditions {
+    /// What is the same for all rows of a group, so that it can be asked of each row.
+    pub(crate) of_rows: Vec<BoundExpression>,
+    /// What is left for the group.
+    pub(crate) having: Option<BoundExpression>,
+}
+
+impl GroupConditions {
+    pub(crate) fn of(query: &BoundQuery, terms: &[GroupTerm]) -> Result<GroupConditions, PlanError> {
+        let Some(having) = &query.having else {
+            return Ok(GroupConditions { of_rows: Vec::new(), having: None });
+        };
+        // A WHERE that never holds takes no condition more, unless that calls a function. `sqlite3ExprAnd` in `expr.c`.
+        let never_holds = query.filter.as_ref().is_some_and(is_false)
+            && query.sources.iter().all(|source| source.conditions.is_empty());
+        let mut of_rows: Vec<BoundExpression> = Vec::new();
+        let map = |part: &BoundExpression, (): ()| match &part.kind {
+            BoundExpressionKind::Binary { operator: BinaryOperator::And, .. } => Mapped::Kept(vec![(); 2]),
+            _ if is_same_in_group(part, terms) && !is_false(part) => {
+                if !never_holds || !of_rows.is_empty() || calls_function(part) {
+                    of_rows.push(part.clone());
+                }
+                Mapped::Replaced(BoundExpression::plain(BoundExpressionKind::Literal(Value::Integer(1))))
+            }
+            _ => Mapped::Replaced(part.clone()),
+        };
+        let having = map_parts((having, ()), map, |subquery| Ok(subquery.clone()))?;
+        Ok(GroupConditions { of_rows, having: Some(having) })
+    }
+}
+
+/// Whether an expression is `0` or `false` as it is written. `ExprAlwaysFalse` in `sqliteInt.h`.
+fn is_false(expression: &BoundExpression) -> bool {
+    matches!(expression.kind, BoundExpressionKind::Literal(Value::Integer(0))) && !expression.decides_nothing
+}
+
+/// Whether a function is called, but behind a COLLATE, which does not pass that on. `EP_HasFunc` in `sqliteInt.h`.
+fn calls_function(expression: &BoundExpression) -> bool {
+    let mut open = vec![expression];
+    while let Some(part) = open.pop() {
+        match &part.kind {
+            BoundExpressionKind::Call(_) => return true,
+            BoundExpressionKind::Collate(_) => {}
+            _ => open.extend(part.operands()),
+        }
+    }
+    false
+}
+
+/// Whether an expression has the same value for all rows of a group. `sqlite3ExprIsConstantOrGroupBy` in `expr.c`.
+fn is_same_in_group(expression: &BoundExpression, terms: &[GroupTerm]) -> bool {
+    let mut open = vec![expression];
+    while let Some(part) = open.pop() {
+        if is_binary_term(part, terms) {
+            continue;
+        }
+        if part.subquery().is_some() || tells_rows_apart(part, terms) || can_change_alone(part) {
+            return false;
+        }
+        open.extend(part.operands());
+    }
+    true
+}
+
+/// Whether an expression is a term of GROUP BY that compares texts by their bytes. `exprIsBinaryGroupByTerm`.
+fn is_binary_term(expression: &BoundExpression, terms: &[GroupTerm]) -> bool {
+    terms.iter().any(|GroupTerm { term: SortTerm { expression: term, order }, .. }| {
+        matches!(order.collation.collation, Some(Collation::Binary))
+            && expression.likeness(term) != Likeness::Different
+    })
+}
+
+/// What an operator can tell of its operands. `GBOP_GROUPBY` and its kin in `expr.c`.
+#[derive(Default)]
+struct Operands {
+    /// One is a term of GROUP BY.
+    has_term: bool,
+    /// One that is a term can be a number, of which 1 and 1.0 are equal and still not the same.
+    has_number: bool,
+    /// One that is a term has no affinity.
+    has_plain_term: bool,
+    /// One has the affinity TEXT.
+    has_text: bool,
+}
+
+/// Whether the value of an operator can be another one for each row of a group, though an operand is a term of
+/// GROUP BY. `exprGroupByOperandUnsafe`.
+fn tells_rows_apart(expression: &BoundExpression, terms: &[GroupTerm]) -> bool {
+    let mut seen = Operands::default();
+    let is_in = matches!(expression.kind, BoundExpressionKind::In(_));
+    for (place, operand) in expression.operands().into_iter().enumerate() {
+        let is_text = operand.affinity == Some(Affinity::Text);
+        seen.has_text |= is_text;
+        if !is_binary_term(operand, terms) {
+            continue;
+        }
+        let is_text_with_numbers = is_text && !keeps_affinity(operand);
+        let is_number = is_text_with_numbers || (!is_text && !is_concatenation(operand));
+        seen.has_term = true;
+        seen.has_number |= is_number;
+        // The values of a list are compared as if they had none.
+        let is_listed = is_in && place > 0;
+        seen.has_plain_term |= operand.affinity.is_none() || is_text_with_numbers || (is_listed && is_number);
+    }
+    if !seen.has_term {
+        return false;
+    }
+    match &expression.kind {
+        BoundExpressionKind::Comparison(_) | BoundExpressionKind::In(_) | BoundExpressionKind::Between(_) => {
+            seen.has_plain_term && seen.has_text
+        }
+        BoundExpressionKind::NullTest { .. }
+        | BoundExpressionKind::Binary { operator: BinaryOperator::And | BinaryOperator::Or, .. }
+        | BoundExpressionKind::Unary { operator: UnaryOperator::Not, .. } => false,
+        _ => seen.has_number,
+    }
+}
+
+fn is_concatenation(expression: &BoundExpression) -> bool {
+    matches!(expression.kind, BoundExpressionKind::Binary { operator: BinaryOperator::Concatenate, .. })
+}
+
+/// Whether the affinity of an expression was applied to its value: to that of a column or a CAST.
+/// `sqlite3ExprTextMayBeNumeric`.
+fn keeps_affinity(mut expression: &BoundExpression) -> bool {
+    loop {
+        match &expression.kind {
+            BoundExpressionKind::Collate(operand)
+            | BoundExpressionKind::Plus(operand)
+            | BoundExpressionKind::IfMatched { value: operand, .. } => expression = operand,
+            kind => return matches!(kind, BoundExpressionKind::Column(_) | BoundExpressionKind::Cast { .. }),
+        }
+    }
+}
