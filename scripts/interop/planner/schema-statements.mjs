@@ -53,15 +53,13 @@ const buildTable = (random) =>
   return `CREATE ${place}${name}(${columns.join(', ')}${constraint}${writeLongComment(random)})${option}`;
 };
 
-// The planner uses no index yet, neither for a search nor in place of the table. So NOT INDEXED and the + before a
-// column keep sqlite3 from it too, here and below.
 const buildTableOfQuery = (random, table) =>
 {
   const results = random.pickFrom(['*', writeColumn(random, table), `1 AS one, ${writeColumn(random, table)}`]);
-  const filter = maybe(random, 2, () => ` WHERE +${writeColumn(random, table)} IS NOT NULL`);
+  const filter = maybe(random, 2, () => ` WHERE ${writeColumn(random, table)} IS NOT NULL`);
   const created = `${random.pickFrom(['TABLE', 'TABLE', 'TEMP TABLE'])} ${random.pickFrom(newNames)}`;
 
-  return `CREATE ${created} AS SELECT ${results} FROM ${writeSource(random, table)} NOT INDEXED${filter}`;
+  return `CREATE ${created} AS SELECT ${results} FROM ${writeSource(random, table)}${filter}`;
 };
 
 const buildIndex = (random, table) =>
@@ -95,26 +93,26 @@ const buildCopy = (random, table) =>
   const columns = table.columns.filter(() => random.pickBelow(3) > 0);
   const names = (columns.length === 0 ? table.columns : columns).map((name) => writeName(random, name)).join(', ');
   const source = writeSource(random, table);
-  const query =`SELECT ${names} FROM ${source} NOT INDEXED LIMIT ${MOST_COPIED_ROWS}`;
+  const query = `SELECT ${names} FROM ${source} LIMIT ${MOST_COPIED_ROWS}`;
 
   return `INSERT OR IGNORE INTO ${source}(${names}) ${query}`;
 };
 
 const buildFilter = (random, table) =>
 {
-  return isPicked(random, 4) ? '' :` WHERE +${writeColumn(random, table)} IS ${random.pickFrom(values)}`;
+  return isPicked(random, 4) ? '' : ` WHERE ${writeColumn(random, table)} IS ${random.pickFrom(values)}`;
 };
 
 const buildUpdate = (random, table) =>
 {
   const assignment = `${writeColumn(random, table)} = ${random.pickFrom(values)}`;
 
-  return `UPDATE ${writeSource(random, table)} NOT INDEXED SET ${assignment}${buildFilter(random, table)}`;
+  return `UPDATE ${writeSource(random, table)} SET ${assignment}${buildFilter(random, table)}`;
 };
 
 const buildDelete = (random, table) =>
 {
-  return `DELETE FROM ${writeSource(random, table)} NOT INDEXED${buildFilter(random, table)}`;
+  return `DELETE FROM ${writeSource(random, table)}${buildFilter(random, table)}`;
 };
 
 // No statement changes the index of a constraint, so most of these are passed over.

@@ -338,15 +338,15 @@ export const compareStatements = async (bench, statements, options = {}) =>
   expectNoDifferences([...differences, ...(await findDamage(session))]);
 };
 
-// Cases for topics, each { name, statements, buildSetup }, where buildSetup gives the setup for an encoding. Nothing is
-// random in them, so firstSeed only tells the steps of one from those of another.
+// Cases for topics, each { name, setup, statements }. Nothing is random in them, so firstSeed only tells the steps of
+// one from those of another.
 export const createPlannerCases = (firstSeed, topics) =>
 {
   return createTopicCases({
     subject: 'planner',
     firstSeed: firstSeed,
     topics: topics,
-    check: (bench, { statements, buildSetup }, { encoding }) =>
-      compareStatements(bench, statements, { encoding: encoding, setup: buildSetup(encoding) }),
+    check: (bench, { setup, statements }, { encoding }) =>
+      compareStatements(bench, statements, { encoding: encoding, setup: setup }),
   });
 };

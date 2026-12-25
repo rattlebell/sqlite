@@ -4,7 +4,8 @@ import { writeExpression, writeLiteral, writeRow } from './expressions.mjs';
 
 // The conditions of WHERE, made from a seed over a scope as statements.mjs builds it. A condition is one or more terms
 // that hold together. Half of the terms ask for a value that a tree of the table is ordered by: a new form of such a
-// term is a function and its entry in searches.
+// term is its entry in searches and a function, which gets the random numbers, the scope, and writeValue, which gives
+// the other side.
 
 const comparisons = ['=', '=', '==', 'IS', 'IS NOT DISTINCT FROM', '<', '<=', '>', '>=', '<>', 'IS NOT'];
 const rowComparisons = ['=', 'IS', '<', '<=', '>', '>=', '<>'];
@@ -35,22 +36,22 @@ const writeSought = (random, scope) =>
   ])();
 };
 
-const writeComparison = (random, scope) =>
+const writeComparison = (random, scope, writeValue) =>
 {
-  const sides = [writeSearched(random, scope), writeSought(random, scope)];
+  const sides = [writeSearched(random, scope), writeValue()];
   const [left, right] = random.pickBelow(4) === 0 ? sides.toReversed() : sides;
 
   return `${left} ${random.pickFrom(comparisons)} ${right}`;
 };
 
-const writeRange = (random, scope) =>
+const writeRange = (random, scope, writeValue) =>
 {
-  return `${writeSearched(random, scope)} BETWEEN ${writeSought(random, scope)} AND ${writeSought(random, scope)}`;
+  return `${writeSearched(random, scope)} BETWEEN ${writeValue()} AND ${writeValue()}`;
 };
 
-const writeList = (random, scope) =>
+const writeList = (random, scope, writeValue) =>
 {
-  const values = Array.from({ length: random.pickBelow(5) }, () => writeSought(random, scope));
+  const values = Array.from({ length: random.pickBelow(5) }, () => writeValue());
 
   return `${writeSearched(random, scope)} ${random.pickFrom(['IN', 'IN', 'IN', 'NOT IN'])} (${values.join(', ')})`;
 };
@@ -60,18 +61,37 @@ const writeNullTest = (random, scope) =>
   return `${writeSearched(random, scope)} ${random.pickFrom(['IS NULL', 'IS NOT NULL'])}`;
 };
 
-const writeRowSearch = (random, scope) =>
+const writeRowSearch = (random, scope, writeValue) =>
 {
   const count = 2 + random.pickBelow(2);
   const searched = writeRow(count, () => writeSearched(random, scope));
 
-  return `${searched} ${random.pickFrom(rowComparisons)} ${writeRow(count, () => writeSought(random, scope))}`;
+  return `${searched} ${random.pickFrom(rowComparisons)} ${writeRow(count, () => writeValue())}`;
 };
 
 // What a partial index asks for, so that it can serve.
-const writeFilter = (random, scope) =>
+const writeFilter = (random, scope, writeValue) =>
 {
-  return scope.filters.length === 0 ? writeComparison(random, scope) : random.pickFrom(scope.filters);
+  return scope.filters.length === 0 ? writeComparison(random, scope, writeValue) : random.pickFrom(scope.filters);
+};
+
+// A value that is a condition by itself, such as one that an index holds.
+const writeTruthTest = (random, scope) =>
+{
+  return `${random.pickFrom(['', 'NOT '])}${writeSearched(random, scope)}`;
+};
+
+// They begin with a wildcard, so that no range of an index serves them, but their length counts.
+const likePatterns = ["'%'", "'%1%'", "'_a%'", "'%integer'", "'%abcdefgh'"];
+const globPatterns = ["'*'", "'*1*'", "'[a-c]*'", "'[^a][b][c][d][e]'", "'[]]*'", "'*abcdefgh'"];
+
+const writePatternTest = (random, scope) =>
+{
+  const value = writeSearched(random, scope);
+  const [name, patterns] = random.pickFrom([['like', likePatterns], ['glob', globPatterns]]);
+  const pattern = random.pickFrom(patterns);
+
+  return random.pickFrom([`${value} ${name.toUpperCase()} ${pattern}`, `${name}(${pattern}, ${value})`]);
 };
 
 const searches = [
@@ -81,9 +101,17 @@ const searches = [
   [1, writeNullTest],
   [1, writeRowSearch],
   [2, writeFilter],
+  [1, writeTruthTest],
+  [1, writePatternTest],
 ];
 
 const weightedSearches = repeatByWeight(searches);
+
+// A term that asks for a value of the scope, whose other side comes from writeValue.
+export const writeSearchTerm = (random, scope, writeValue) =>
+{
+  return random.pickFrom(weightedSearches)(random, scope, writeValue);
+};
 
 // Left out until the planner takes several loops for OR, and a range for LIKE and GLOB: behind a plus, SQLite does not
 // look into a term.
@@ -91,8 +119,12 @@ const servesLaterLoops = (term) => / OR |LIKE|GLOB|like\(|glob\(/u.test(term);
 
 const writeTerm = (random, scope) =>
 {
-  const isSearch = scope.columns.length > 0 && random.pickBelow(2) === 0;
-  const term = isSearch ? random.pickFrom(weightedSearches)(random, scope) : writeExpression(random, scope);
+  if (scope.columns.length > 0 && random.pickBelow(2) === 0)
+  {
+    return `(${writeSearchTerm(random, scope, () => writeSought(random, scope))})`;
+  }
+
+  const term = writeExpression(random, scope);
 
   return servesLaterLoops(term) ? `+(${term})` : `(${term})`;
 };

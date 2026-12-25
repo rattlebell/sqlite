@@ -1,4 +1,5 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
+import { writeStatistics } from '../../planner/sql-parts.mjs';
 
 // Queries over several tables: in which order the planner takes them, how it finds the rows of each, and which rows it
 // gives in which order, on both sides.
@@ -192,12 +193,6 @@ const chains = {
 
 const dimensions = Array.from({ length: 8 }, (_, i) => i + 1);
 
-const buildCounts = (rows) =>
-{
-  return ['ANALYZE', 'DELETE FROM sqlite_stat1', ...rows.map(([table, index, stat]) =>
-    `INSERT INTO sqlite_stat1 VALUES ('${table}', ${index === null ? 'NULL' : `'${index}'`}, '${stat}')`)];
-};
-
 const starSetup = [
   `CREATE TABLE fact(id INTEGER PRIMARY KEY, ${dimensions.map((place) => `f${place}`).join(', ')}, v)`,
   ...dimensions.flatMap((place) => [
@@ -229,15 +224,21 @@ const starStatements = [2, 4, 6, 8].flatMap((count) => {
   ];
 });
 
-const buildStar = (name, factCounts, dimensionCount) => ({
+const buildCounts = (factCounts, dimensionCount) => [
+  ['fact', 'f1i', factCounts[0]],
+  ['fact', 'f23i', factCounts[1]],
+  ...dimensions.map((place) => [`d${place}`, `dn${place}`, `${dimensionCount * place} ${place}`]),
+];
+
+const stars = [
+  { name: 'a star without statistics', rows: [] },
+  { name: 'a star with a large middle', rows: buildCounts(['1000000 300000', '1000000 300000 90000'], 1000) },
+  { name: 'a star with a middle that is small', rows: buildCounts(['500 100', '500 200 50'], 2000) },
+].map(({ name, rows }) => ({
   name: name,
-  setup: [...starSetup, ...(factCounts === null ? [] : buildCounts([
-    ['fact', 'f1i', factCounts[0]],
-    ['fact', 'f23i', factCounts[1]],
-    ...dimensions.map((place) => [`d${place}`, `dn${place}`, `${dimensionCount * place} ${place}`]),
-  ]))],
+  setup: [...starSetup, ...writeStatistics(rows)],
   statements: starStatements,
-});
+}));
 
 const orders = {
   name: 'orders over two tables',
@@ -432,7 +433,9 @@ const equalInAll = {
       + 'WITHOUT ROWID',
     'CREATE INDEX wd ON w(d, f DESC)',
     "INSERT INTO w VALUES (1, 2, 'c', 3, 'f'), (2, 2, 'c', 3, 'g')",
-    ...buildCounts([['w', 'wd', '20 18 17 sz=260'], ['w', 'w', '1 1 1 1 1'], ['w', 'sqlite_autoindex_w_1', '1 1']]),
+    ...writeStatistics([
+      ['w', 'wd', '20 18 17 sz=260'], ['w', 'w', '1 1 1 1 1'], ['w', 'sqlite_autoindex_w_1', '1 1'],
+    ]),
   ],
   statements: ['JOIN', 'LEFT JOIN'].flatMap((join) => [
     `SELECT 1 FROM w NATURAL ${join} w AS x`,
@@ -514,7 +517,7 @@ const counted = [
     'CREATE INDEX qc ON q(c, d)',
     `INSERT INTO p VALUES ${Array.from({ length: 20 }, (_, i) => `(${i}, ${i % 7}, ${i % 3})`).join(', ')}`,
     `INSERT INTO q VALUES ${Array.from({ length: 30 }, (_, i) => `(${i}, ${i % 5}, ${i % 4}, ${i % 6})`).join(', ')}`,
-    ...(rows.length === 0 ? [] : buildCounts(rows)),
+    ...writeStatistics(rows),
   ],
   statements: [
     'p.b = q.b', 'p.a = q.a', 'p.b = q.a', 'p.a = q.b', 'p.b = q.c AND p.c = q.d', 'p.b = q.b AND q.c = 1',
@@ -528,13 +531,183 @@ const counted = [
   ]),
 }));
 
+// The longer the pattern of an operator is, the fewer rows SQLite expects, so that its table can come first. A call by
+// the name of the function lowers nothing, and the ] behind a class counts as a character. whereLoopOutputAdjust and
+// exprNodePatternLengthEst in where.c.
+const patterns = {
+  name: 'the length of a pattern',
+  setup: [
+    'CREATE TABLE t(a, b, c)',
+    'CREATE TABLE u(a, b, c)',
+    "INSERT INTO t VALUES ('abcde', 1, 1), ('ABCDE', 2, 2), ('x', 3, 3)",
+    "INSERT INTO u VALUES (1, 'abc', 1), (2, 'ABC', 2), (3, 'y', 3)",
+  ],
+  statements: [
+    "like('abcde', t.a)", "t.a LIKE 'abcde'", "t.a LIKE '%abcde'", "t.a LIKE '_%_'", "t.a LIKE 'ab%'",
+    "glob('abcde', t.a)", "t.a GLOB 'abcde'", "t.a GLOB '[a][b][c][d][e]'", "t.a GLOB '[a-c]*'", "t.a GLOB '[]]*'",
+    "t.a GLOB '[a'", "t.a GLOB '*?*'", "t.a LIKE '[a]'", "t.a NOT LIKE 'abcde'", "t.a LIKE 'abcde' ESCAPE 'x'",
+    "t.a LIKE 'ab' || 'cde'", "likely(t.a LIKE 'abcde')",
+  ].flatMap((condition) => ["u.b LIKE 'abc'", "u.b GLOB 'abc'", "like('abc', u.b)", 'u.b = 5'].flatMap((other) => [
+    `SELECT * FROM u, t WHERE ${condition} AND ${other}`,
+    `SELECT * FROM t, u WHERE ${condition} AND ${other}`,
+  ])),
+};
+
+// Each bound of a BETWEEN takes the stated chance, but what SQLite says of it for the other table does not, since it
+// stood before. exprAnalyze and markTermAsChild in whereexpr.c.
+const statedChances = {
+  name: 'the chance of a BETWEEN of two tables',
+  setup: [
+    'CREATE TABLE t(a, b)',
+    'CREATE INDEX ta ON t(a)',
+    'CREATE TABLE u(b, c, d)',
+    'CREATE INDEX ub ON u(b)',
+    'CREATE INDEX uc ON u(c)',
+    'INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4)',
+    'INSERT INTO u VALUES (1, 2, 1), (2, 4, 2), (3, 3, 3), (4, 1, 4)',
+  ],
+  statements: ['t.a BETWEEN u.b AND u.c', 't.a >= u.b AND t.a <= u.c', 'u.b BETWEEN t.a AND t.b', 't.a > u.b'].flatMap(
+    (condition) => [
+      condition, `likely(${condition})`, `unlikely(${condition})`,
+      ...['0.5', '0.01', '0.0001'].map((chance) => `likelihood(${condition}, ${chance})`),
+    ],
+  ).flatMap((condition) => ['', ' AND t.b = 1', ' AND u.d = 1', ' AND t.b > 1', ' AND u.d > 1'].flatMap((other) => [
+    `SELECT * FROM t, u WHERE ${condition}${other}`,
+    `SELECT * FROM u, t WHERE ${condition}${other}`,
+  ])),
+};
+
+// The row of NULLs of a LEFT JOIN has the value of an expression of the index too, for which SQLite needs no column
+// that it drops from an AND or OR.
+const simplifiedEntries = {
+  name: 'an AND or OR with a constant side in the index of a LEFT JOIN',
+  setup: [
+    'CREATE TABLE u(a)',
+    'CREATE TABLE t(a, b)',
+    'CREATE INDEX ti ON t(a, (b OR 1))',
+    'CREATE INDEX tj ON t(a, (0 AND b))',
+    'CREATE INDEX tk ON t(a, (b OR 0))',
+    'INSERT INTO u VALUES (1), (2), (3)',
+    'INSERT INTO t VALUES (1, 0), (2, NULL)',
+  ],
+  statements: [['ti', 't.b OR 1'], ['tj', '0 AND t.b'], ['tk', 't.b OR 0']].flatMap(([index, value]) => [
+    `SELECT ${value} FROM u LEFT JOIN t INDEXED BY ${index} ON t.a = u.a`,
+    `SELECT ${value} FROM u LEFT JOIN t ON t.a = u.a`,
+    `SELECT u.a FROM u LEFT JOIN t INDEXED BY ${index} ON t.a = u.a AND (${value})`,
+    `SELECT u.a, NOT (${value}) FROM u JOIN t INDEXED BY ${index} ON t.a = u.a`,
+  ]),
+};
+
+// The ON of a LEFT JOIN computes an OR as it stands, so an index covers the table only where the row of NULLs finds
+// each column in it too. EP_OuterON in sqlite3ExprSimplifiedAndOr in expr.c.
+const wholeEntries = {
+  name: 'an OR with a constant side in the ON of a LEFT JOIN',
+  setup: [
+    'CREATE TABLE a(x)',
+    'CREATE TABLE t(a, b)',
+    'CREATE INDEX i ON t((b OR 1))',
+    'CREATE TABLE u(a, b)',
+    'CREATE INDEX j ON u((likely(a)), b, (a OR 1))',
+    'INSERT INTO a VALUES (0), (1), (2), (NULL)',
+    'INSERT INTO t VALUES (1, 0), (2, NULL), (3, 5)',
+    'INSERT INTO u VALUES (1, 0), (0, NULL), (NULL, 5)',
+  ],
+  statements: [
+    ...['LEFT JOIN', 'JOIN'].flatMap((join) => [
+      't.b OR 1', '(t.b OR 1) = a.x', '(t.b OR 1) >= a.x', '(t.b OR 1) IS a.x', '(t.b OR 1) IS NOT a.x',
+      '(t.b OR 1) IN (a.x, 2)', '(t.b OR 1) NOT IN (a.x, 2)',
+    ].flatMap((condition) => [
+      `SELECT a.x FROM a ${join} t ON ${condition}`,
+      `SELECT a.x, (t.b OR 1) FROM a ${join} t ON ${condition}`,
+    ])),
+    'SELECT a.x, (t.b OR 1) FROM a LEFT JOIN t',
+    'SELECT a.x FROM a LEFT JOIN u ON (u.a OR 1) = a.x AND likely(u.a) = a.x',
+    'SELECT a.x FROM a LEFT JOIN u ON +(u.a OR 1) = a.x AND likely(u.a) IN (a.x, 1)',
+  ],
+};
+
+// Whether an index covers a table is asked of WHERE and each ON as the statement has them, joined by one AND, and not
+// of the terms that SQLite takes from them. whereIsCoveringIndex in where.c.
+const wholeConditions = {
+  name: 'a whole condition in an index',
+  setup: [
+    'CREATE TABLE u(x)',
+    'CREATE TABLE t(a, b, c, d)',
+    'CREATE INDEX i ON t((a AND b), c)',
+    'CREATE INDEX j ON t((likely(d)), c)',
+    'CREATE INDEX k ON t(c) WHERE a > 1',
+    'CREATE INDEX l ON t((d COLLATE nocase), c)',
+    'INSERT INTO u VALUES (1), (2)',
+    'INSERT INTO t VALUES (1, 1, 1, 0), (2, 1, 2, 1), (3, 0, 3, 1), (4, NULL, 4, NULL)',
+  ],
+  statements: [
+    'SELECT c FROM t WHERE a AND b',
+    'SELECT c FROM t INDEXED BY i WHERE a AND b AND c',
+    'SELECT c FROM t INDEXED BY i WHERE c AND (a AND b)',
+    'SELECT c FROM t INDEXED BY i JOIN u ON a AND b',
+    'SELECT c FROM t INDEXED BY i JOIN u ON b WHERE a',
+    'SELECT c FROM t INDEXED BY i LEFT JOIN u ON a AND b',
+    'SELECT c FROM t WHERE likely(d)',
+    'SELECT c FROM t WHERE likely(d) IN ()',
+    'SELECT u.x FROM u, t WHERE likely(t.d)',
+    'SELECT u.x FROM u, t WHERE likely(t.d) IN ()',
+    'SELECT u.x FROM u JOIN t ON likely(t.d)',
+    'SELECT u.x FROM u LEFT JOIN t ON likely(t.d)',
+    'SELECT c FROM t WHERE d COLLATE nocase',
+    'SELECT c FROM t INDEXED BY l WHERE d COLLATE nocase AND c',
+    'SELECT c FROM t INDEXED BY k WHERE likely(a > 1)',
+    'SELECT c FROM t INDEXED BY k WHERE (0 OR a > 1)',
+    'SELECT c FROM t INDEXED BY k WHERE (0 OR a > 1) AND c = 2',
+    'SELECT c FROM t INDEXED BY k WHERE a > 1 AND (a > 1 OR c)',
+  ],
+};
+
+// A NULL test that no row passes becomes false, but what it asks still counts where SQLite tells which terms an entry
+// can answer alone, for the cost of an index. TK_ISNULL in exprAnalyze in whereexpr.c.
+const settledTests = {
+  name: 'a NULL test that no row passes beside an index',
+  setup: [
+    'CREATE TABLE u(x)',
+    'CREATE TABLE t(a NOT NULL, b, c, PRIMARY KEY(c)) WITHOUT ROWID',
+    'CREATE INDEX i ON t((c))',
+    'CREATE INDEX j ON t(c, a DESC, (typeof(a)))',
+    'INSERT INTO u VALUES (1), (2)',
+    'INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)',
+  ],
+  statements: [
+    't.a COLLATE nocase IS NULL', '(t.a COLLATE nocase IS NULL OR t.c = 1)', 't.c COLLATE nocase IS NULL',
+    't.a IS NULL',
+  ].flatMap((condition) => [
+    `SELECT t.a FROM u, t ON t.c = u.rowid WHERE ${condition}`,
+    `SELECT t.a FROM u CROSS JOIN t WHERE ${condition} AND t.c = u.rowid`,
+    `SELECT t.a FROM u CROSS JOIN t WHERE t.c = u.rowid AND ${condition}`,
+    `SELECT t.b FROM t INDEXED BY i WHERE ${condition} AND t.c > 1`,
+    `SELECT t.b FROM t INDEXED BY j WHERE ${condition} AND t.c > 1`,
+  ]),
+};
+
+// An empty table ends the whole join where its loop begins, whichever bounds the loop has. addrHalt in wherecode.c.
+const endedJoins = {
+  name: 'an empty table inside of a join',
+  setup: [
+    'CREATE TABLE a(x)',
+    "INSERT INTO a VALUES ('1'), ('[')",
+    'CREATE TABLE e(id INTEGER PRIMARY KEY, y)',
+    'CREATE INDEX ey ON e(y)',
+  ],
+  statements: ['CROSS JOIN', 'LEFT JOIN'].flatMap((join) => [
+    'e.id < 5', 'e.id <= 5', 'e.id > 5', 'e.id > 1 AND e.id < 5', 'e.id = 5', 'e.id IN (1, 5)', 'e.y < 5',
+    'e.y = 5', '1',
+  ].flatMap((condition) => [
+    `SELECT * FROM a ${join} e ON ${condition} WHERE json(a.x) IS NOT NULL`,
+    `SELECT * FROM a ${join} e ON ${condition} WHERE json(a.x) IS NOT NULL ORDER BY e.id DESC`,
+  ])),
+};
+
 const topics = [
-  innerJoins, joinForms, leftJoins, madeInner, unread, chains,
-  buildStar('a star without statistics', null, 0),
-  buildStar('a star with a large middle', ['1000000 300000', '1000000 300000 90000'], 1000),
-  buildStar('a star with a middle that is small', ['500 100', '500 200 50'], 2000),
-  orders, rowValues, selfJoins, keyed, specialIndexes, equivalences, equalInAll, failing, manyTables, ...counted,
+  innerJoins, joinForms, leftJoins, madeInner, unread, chains, ...stars, orders, rowValues, selfJoins, keyed,
+  specialIndexes, equivalences, equalInAll, failing, manyTables, ...counted, patterns, statedChances, simplifiedEntries,
+  wholeEntries, wholeConditions, settledTests, endedJoins,
 ];
 
-export const plannerJoinCases = createPlannerCases(83700, topics.map(({ name, setup, statements }) =>
-  ({ name: name, statements: statements, buildSetup: () => setup })));
+export const plannerJoinCases = createPlannerCases(83700, topics);
