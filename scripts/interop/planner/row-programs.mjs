@@ -1,9 +1,9 @@
 import { isPicked, maybe, repeatByWeight } from '../random.mjs';
 
 // Schemas made from a seed, whose tables have triggers and foreign keys between them, and statements that change their
-// rows. A schema is { tables, setup, showsChanges, pointsByRowid }. A table is { name, columns, isKeyless, hasAlias,
-// searched, keys, reads }: hasAlias tells whether a is the rowid, searched holds each column that an index or a key of
-// the table finds, keys each list of columns that a foreign key can point to, and reads the query of all of its rows.
+// rows. A schema is { tables, setup, showsChanges, pointsByRowid }. A table is { name, isKeyless, hasAlias, searched,
+// keys, reads }: hasAlias tells whether a is the rowid, searched holds each column that an index or a key of the table
+// finds, keys each list of columns that a foreign key can point to, and reads the query of all of its rows.
 //
 // Left out until the planner looks rows up by an index: a bare name of a searched column in a condition, and a foreign
 // key of such columns in the child, whose rows an action then takes in the order of the index.
@@ -68,7 +68,6 @@ const buildTable = (random, name) =>
 
   return {
     name: name,
-    columns: columnNames,
     isKeyless: key.options !== undefined,
     hasAlias: hasAlias,
     searched: keys.flat(),
@@ -158,8 +157,9 @@ const writeKeyValue = (random, table, column, given) =>
     : writeGiven(random, given);
 };
 
-const writeInsert = (random, { tables, table = random.pickFrom(tables), given }) =>
+const writeInsert = (random, { tables, given }) =>
 {
+  const table = random.pickFrom(tables);
   const into = `INSERT${writeAlternative(random)} INTO ${table.name}`;
   const columns = isPicked(random, 4) ? pickSome(random, columnNames) : columnNames;
   const names = `(${columns.join(', ')})`;
@@ -194,16 +194,19 @@ const writeAssignment = (random, table, given) =>
   ])()}`;
 };
 
-const writeUpdate = (random, { tables, table = random.pickFrom(tables), given }) =>
+const writeUpdate = (random, { tables, given }) =>
 {
+  const table = random.pickFrom(tables);
   const assignments = Array.from({ length: 1 + random.pickBelow(2) }, () => writeAssignment(random, table, given));
   const where = writeWhere(random, table, given);
 
   return `UPDATE${writeAlternative(random)} ${table.name} SET ${assignments.join(', ')}${where}`;
 };
 
-const writeDelete = (random, { tables, table = random.pickFrom(tables), given }) =>
+const writeDelete = (random, { tables, given }) =>
 {
+  const table = random.pickFrom(tables);
+
   return `DELETE FROM ${table.name} WHERE ${writeCondition(random, table, given)}`;
 };
 
