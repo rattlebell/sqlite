@@ -63,7 +63,7 @@ Transactions:
 - `pager() -> &Pager` answers what the pager knows, such as its `transaction()`, `page_count()`, `savepoint_count()`,
   and `settings()`. A shared reference changes nothing past the trees.
 - `header()`, and `update_caller_fields(change)`, which writes the fields of the header the trees do not use, such as
-  the schema cookie.
+  the schema cookie, and the schema format, which a new database leaves at 0 until its first table is made.
 
 Trees:
 

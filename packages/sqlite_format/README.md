@@ -70,8 +70,9 @@ The database header:
 
 - `DatabaseHeader`: `new(&NewDatabase)`, `parse(page)`, `write_to(page)`, `stated_page_count()`, which is `None` where
   the size of the file counts instead, and `record_commit(page_count)`.
-- `NewDatabase { geometry, encoding, auto_vacuum }`, `TextEncoding`, `AutoVacuum`, `SchemaFormat::new(number)`, and
-  `SchemaFormat::NEWEST`, which a new database gets.
+- `NewDatabase { geometry, encoding, auto_vacuum }`, `TextEncoding`, and `AutoVacuum`.
+- `SchemaFormat`: `new(number)`, `UNSET`, which the header of a new database has, and `NEWEST`, which the first table
+  gives it.
 - `FormatVersion`: `RollbackJournal` or `WriteAheadLog`, what a program has to know to read the file. `WriteVersion`,
   what it has to know to write it: `Known(FormatVersion)`, or `Unknown(u8)` from a later SQLite.
 - `HeaderFields { tree: TreeFields, caller: CallerFields }`: the fields above the pager, those the trees write and those

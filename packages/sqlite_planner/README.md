@@ -103,6 +103,12 @@ schema of every database anew, and put it into the catalog with `replace`:
 
 What was planned before that is void, so plan it again too. REINDEX changes no schema.
 
+SQLite turns `SchemaSettings::creates_legacy_format` off whenever it reads the whole schema of the main database and
+finds the format 4, since a VACUUM under it gives the copy the format 1, in which no index descends. So turn it off with
+the first read, and with each one behind an ALTER TABLE of a table of the main database, a VACUUM, a ROLLBACK or a
+ROLLBACK TO that took back a change of a schema, and a change of another connection. Leave it as it is with the read
+behind an own CREATE or DROP, for which SQLite reads the new rows alone.
+
 A program that changes the schema writes no encoding, where the first CREATE of SQLite writes that of the connection
 beside the schema format. A program runs in one encoding, and every database has it from the start. So give a database
 without a schema its encoding before you plan the statement: open a file without a page as a new database in it, and
