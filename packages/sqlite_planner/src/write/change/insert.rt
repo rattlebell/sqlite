@@ -6,7 +6,6 @@ use rattlebell__sqlite_vm::{Condition, Instruction, Label, Register, RegisterRan
 
 use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::change::{InsertPlan, InsertWork, InsertedColumn, NewRowid, NewRows, RowSource};
-use crate::plan::select::SelectPlan;
 use crate::write::change::checks::NewRow;
 use crate::write::change::effects::{ChangeImages, ChangeSide};
 use crate::write::change::row::RowUse;
@@ -18,11 +17,11 @@ use crate::write::select::RowDestination;
 
 /// A row that the source of an INSERT gave.
 #[derive(Debug, Clone, Copy)]
-struct GivenRow {
+pub(crate) struct GivenRow {
     /// Its values, or `None` where the source is the statement itself, which gives each where it goes.
     values: Option<RegisterRange>,
     /// Where the statement goes on without it.
-    next_row: Label,
+    pub(crate) next_row: Label,
 }
 
 impl RoutineWriter<'_> {
@@ -52,52 +51,45 @@ impl RoutineWriter<'_> {
         rows: &NewRows,
         highest: Option<Register>,
     ) -> Result<(), PlanError> {
-        match &rows.source {
+        let open = |writer: &mut Self| writer.open_table(table, |_| true);
+        self.for_given_rows(&rows.source, open, |writer, target, given| {
+            writer.insert_row(target, rows, given, highest)
+        })
+    }
+
+    /// Writes with `insert` what becomes of each row that a source gives. `open` stands in front of it, behind all that
+    /// SQLite writes of a query before the target is open.
+    pub(crate) fn for_given_rows<Target>(
+        &mut self,
+        source: &RowSource,
+        open: impl FnOnce(&mut Self) -> Result<Target, PlanError>,
+        insert: impl FnOnce(&mut Self, &Target, GivenRow) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        match source {
             RowSource::Single => {
-                let target = self.open_table(table, |_| true)?;
+                let target = open(self)?;
                 let next_row = self.code.label();
-                self.insert_row(&target, rows, GivenRow { values: None, next_row }, highest)?;
+                insert(self, &target, GivenRow { values: None, next_row })?;
                 self.code.place(next_row);
                 Ok(())
             }
-            RowSource::Routine(query) => self.insert_as_given(table, rows, query, highest),
-            RowSource::Gathered(query) => self.insert_gathered(table, rows, query, highest),
+            RowSource::Routine(query) => self.take_rows(query, |writer, values, next_row| {
+                let target = open(writer)?;
+                insert(writer, &target, GivenRow { values: Some(values), next_row })
+            }),
+            RowSource::Gathered(query) => {
+                let gathered = self.code.ephemeral_table();
+                let gathered = self.code.table_cursor(TableSource::Ephemeral(gathered), query.column_count());
+                self.emit_rows(query, RowDestination::Table(gathered))?;
+                self.statement.definitions.finish()?;
+
+                let target = open(self)?;
+                self.walk(gathered.into(), |writer, labels| {
+                    let values = writer.read_columns(gathered.into(), 0..query.column_count())?;
+                    insert(writer, &target, GivenRow { values: Some(values), next_row: labels.next_row })
+                })
+            }
         }
-    }
-
-    /// Puts in each row as soon as a query gives it.
-    fn insert_as_given(
-        &mut self,
-        table: PlacedTable<'_>,
-        rows: &NewRows,
-        query: &SelectPlan,
-        highest: Option<Register>,
-    ) -> Result<(), PlanError> {
-        self.take_rows(query, |writer, values, next_row| {
-            let target = writer.open_table(table, |_| true)?;
-            writer.insert_row(&target, rows, GivenRow { values: Some(values), next_row }, highest)
-        })
-    }
-
-    /// Puts in the rows of a query once it has given the last one.
-    fn insert_gathered(
-        &mut self,
-        table: PlacedTable<'_>,
-        rows: &NewRows,
-        query: &SelectPlan,
-        highest: Option<Register>,
-    ) -> Result<(), PlanError> {
-        let gathered = self.code.ephemeral_table();
-        let gathered = self.code.table_cursor(TableSource::Ephemeral(gathered), query.column_count());
-        self.emit_rows(query, RowDestination::Table(gathered))?;
-        self.statement.definitions.finish()?;
-
-        let target = self.open_table(table, |_| true)?;
-        self.walk(gathered.into(), |writer, labels| {
-            let values = writer.read_columns(gathered.into(), 0..query.column_count())?;
-            let given = GivenRow { values: Some(values), next_row: labels.next_row };
-            writer.insert_row(&target, rows, given, highest)
-        })
     }
 
     fn insert_row(
@@ -129,7 +121,7 @@ impl RoutineWriter<'_> {
         }
         self.put_row(target, &registers, &records, RowUse::Insert)?;
         if let Some(images) = &images {
-            self.run_programs(effects.after.iter().copied(), images, given.next_row)?;
+            self.run_triggers_after(effects, images, given.next_row)?;
         }
         Ok(())
     }
@@ -148,8 +140,7 @@ impl RoutineWriter<'_> {
         if let Some(into) = shown.rowid {
             // A value of the statement is computed twice, here and where the row goes in.
             let rowid = rows.rowid.as_ref().ok_or(PlanErrorKind::Inconsistent)?;
-            let unknown = Instruction::Load { value: Value::Integer(-1), into: into.into() };
-            self.write_rowid_or(rowid, given, into, unknown)?;
+            self.write_shown_rowid(rowid, given, into)?;
         }
         for (from, into) in registers.columns.iter().zip(shown.columns.iter()) {
             self.code.push(Instruction::Copy { from: (*from).into(), into: (*into).into() });
@@ -181,6 +172,32 @@ impl RoutineWriter<'_> {
         Ok(())
     }
 
+    /// Writes the rowid that a trigger sees before a row has one.
+    pub(crate) fn write_shown_rowid(
+        &mut self,
+        rowid: &NewRowid,
+        given: GivenRow,
+        into: Register,
+    ) -> Result<(), PlanError> {
+        let unknown = Instruction::Load { value: Value::Integer(-1), into: into.into() };
+        self.write_rowid_or(rowid, given, into, unknown)
+    }
+
+    /// Writes the rowid that a new row is given, as it is, and says whether it is given one.
+    pub(crate) fn write_given_rowid(
+        &mut self,
+        rowid: &NewRowid,
+        given: GivenRow,
+        into: Register,
+    ) -> Result<bool, PlanError> {
+        match rowid {
+            NewRowid::Chosen => return Ok(false),
+            NewRowid::Computed(value) => self.write_value(value, into)?,
+            NewRowid::Given(place) => self.copy_given(given, *place, into)?,
+        }
+        Ok(true)
+    }
+
     /// Writes the rowid that a new row is given, or `otherwise` in place of a missing one and of NULL.
     fn write_rowid_or(
         &mut self,
@@ -189,18 +206,7 @@ impl RoutineWriter<'_> {
         into: Register,
         otherwise: Instruction,
     ) -> Result<(), PlanError> {
-        let is_given = match rowid {
-            NewRowid::Chosen => false,
-            NewRowid::Computed(value) => {
-                self.write_value(value, into)?;
-                true
-            }
-            NewRowid::Given(place) => {
-                self.copy_given(given, *place, into)?;
-                true
-            }
-        };
-        if is_given {
+        if self.write_given_rowid(rowid, given, into)? {
             let has_value = self.code.label();
             let condition = Condition::NoNull { registers: into.into() };
             self.code.push(Instruction::JumpIf { condition, to: has_value });
@@ -213,7 +219,7 @@ impl RoutineWriter<'_> {
         Ok(())
     }
 
-    fn copy_given(&mut self, given: GivenRow, place: ValuePosition, into: Register) -> Result<(), PlanError> {
+    pub(crate) fn copy_given(&mut self, given: GivenRow, place: ValuePosition, into: Register) -> Result<(), PlanError> {
         let from = given.values.and_then(|values| values.get(place.position())).ok_or(PlanErrorKind::Inconsistent)?;
         self.code.push(Instruction::Copy { from: from.into(), into: into.into() });
         Ok(())

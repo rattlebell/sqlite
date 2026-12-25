@@ -13,11 +13,12 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 This version plans a query over up to 64 stored tables, with every kind of join but RIGHT and FULL JOIN, by rowids, by
 indexes, and by the key of a table WITHOUT ROWID, as SQLite chooses, and what needs no table. More tables are the error
 `TooManyTables`. It plans INSERT, UPDATE, and DELETE over a stored table, with every index, constraint, and conflict
-clause, with its triggers, and with foreign keys and their actions where the connection enforces them. It plans every
-CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE, VACUUM, and EXPLAIN of all these. ANALYZE writes `sqlite_stat1` alone,
-as a build of SQLite without `SQLITE_ENABLE_STAT4` does. Everything else is an `Err` of the kind `Unsupported`, which
-names what is missing: of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a virtual table as its
-target.
+clause, with ON CONFLICT and RETURNING, with its triggers, and with foreign keys and their actions where the connection
+enforces them. It plans an UPDATE with one stored table behind FROM, an INSERT into a view with INSTEAD OF triggers, and
+one into a virtual table. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE, VACUUM, and EXPLAIN of all
+these. ANALYZE writes `sqlite_stat1` alone, as a build of SQLite without `SQLITE_ENABLE_STAT4` does. Everything else is
+an `Err` of the kind `Unsupported`, which names what is missing: of a change, UPDATE and DELETE of a view or of a
+virtual table, several tables or a query behind the FROM of an UPDATE, and any FROM of an UPDATE within a trigger.
 
 ## Example
 
@@ -177,16 +178,19 @@ name each other are written anew wherever they are named, and a DEFAULT for each
 each foreign key that sets it, with 1,000,000 expressions a statement at most, else `TooLarge`; SQLite has no such
 bound. Under REPLACE every unique index writes how a row leaves the table: its entries in all the other indexes, the
 search for each parent and for the children of each key, and the call of each trigger. So the program grows with the
-square of the number of indexes, and with the product of it and the number of keys and triggers. The changes of a
-statement and of all the triggers and actions that it sets off have 5,000,000 such parts at most, else
-`TooManyChangeParts`, which comes before any of them is written. The indexes that a statement fills count too, and so do
-the tables that a VACUUM copies, and the indexes that an ANALYZE counts, with 13 parts for each column of a key. A part
+square of the number of indexes, and with the product of it and the number of keys and triggers. An ON CONFLICT clause
+with DO UPDATE is written once for each unique key that it answers for: the whole update of the other row, with all that
+this sets off and with each expression of RETURNING. The changes of a statement and of all the triggers and actions that
+it sets off have 5,000,000 such parts at most, else `TooManyChangeParts`, which comes before any of them is written. The
+indexes that a statement fills count too, and so do the tables that a VACUUM copies, and the indexes that an ANALYZE
+counts, with 13 parts for each column of a key. A part
 is a column of a row, a term of an entry, or an old column that a trigger reads, and a search or a scan has some for
 each column of the key, of the table, and of the index it reads. SQLite ends at 250,000,000 instructions. What a
 statement repeats of the texts and BLOBs of the schema, such as a long DEFAULT for each index, each step of a trigger,
 and each foreign key that sets it, or a long name in each message and in the line of the plan for each table that is
-joined, has 250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`. The same bound holds for the lines of
-an EXPLAIN, whose instructions each name the whole key that they work with.
+joined, and of its own in an ON CONFLICT clause, has 250,000,000 bytes at most, all together, else
+`TooManyRepeatedBytes`. The same bound holds for the lines of an EXPLAIN, whose instructions each name the whole key
+that they work with.
 
 An ANALYZE without a name writes every database but the temporary one, and a transaction of the machine writes one such
 database at most. So it fails with `a transaction cannot write several databases` while another one is attached. To name
@@ -208,6 +212,20 @@ one, as in `ANALYZE main`, works.
   off puts another row under the same key, the statement fails with `UNIQUE constraint failed`, as every such change
   does. For a primary key of several columns SQLite 3.55.0 misses that row: it writes over it and leaves its entries in
   the other indexes, which `PRAGMA integrity_check` reports.
+- **RETURNING of a column of type REAL.** SQLite 3.55.0 keeps an integral value of a new row there as an integer, so an
+  expression that only hands it on, such as `+c`, `ifnull(c, 1)`, or `max(c, 1)`, gives `5` for a column c with 5.0,
+  though `typeof` says `real`. Here it is `5.0`.
+- **An integer in a view.** INSERT into a view converts no value. SQLite makes an integer a real where an INSTEAD OF
+  trigger reads it from a column of type REAL. Here the trigger reads the integer: `sqlite_schema` does not say yet
+  which types the columns of a changed view have. RETURNING gives the real.
+- **Faults of an upsert.** Where the query of an INSERT has no solution for its INDEXED BY, and an ON CONFLICT clause is
+  wrong too, the clause is named first, and SQLite names the query first. An index that leads an upsert to a missing row
+  of a table WITHOUT ROWID ends the statement with `corrupt database`, as in SQLite, but by the code 1 in place of 11.
+- **An UPDATE or a DELETE that asks a NOT NULL column for NULL.** `sqlite_schema` leaves such a test out of WHERE, as
+  SQLite does, but does not say for a change that it named the column. So an index without that column can be scanned
+  where SQLite scans the table. No row is changed either way where the test has to hold.
+- **Two faults of an UPDATE with FROM.** Where the values, the sources, or WHERE have a fault and RETURNING has a star
+  with a table, such as `t.*`, SQLite names the star, and `sqlite_schema` the fault before it.
 - **The terms of WHERE.** Where WHERE compares a column by equality with a constant, SQLite puts the constant in the
   place of the column in its other terms. So another way to the rows can be chosen, another error can come first, a
   function can be called more or less often, and one side can fail where the other gives an answer, as with

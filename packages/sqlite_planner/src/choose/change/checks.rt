@@ -8,9 +8,10 @@ use rattlebell__sqlite_syntax::ConflictAction;
 use rattlebell__sqlite_vm::{ConflictClause, ConflictResolution};
 
 use crate::choose::change::effects::RowChange;
+use crate::choose::change::upsert::ConflictClauses;
 use crate::choose::Chooser;
 use crate::error::PlanError;
-use crate::plan::change::{CheckPosition, NullAction, RowCheck, RowChecks};
+use crate::plan::change::{CheckPosition, KeyConflict, NullAction, RowCheck, RowChecks};
 
 /// What the checks of a new row rest on.
 pub(crate) struct CheckedRow<'q> {
@@ -40,7 +41,12 @@ impl CheckedRow<'_> {
 }
 
 impl Chooser<'_> {
-    pub(crate) fn row_checks(&mut self, row: &CheckedRow<'_>) -> Result<RowChecks, PlanError> {
+    /// `clauses` are those of an INSERT.
+    pub(crate) fn row_checks(
+        &mut self,
+        row: &CheckedRow<'_>,
+        clauses: ConflictClauses<'_>,
+    ) -> Result<RowChecks, PlanError> {
         let replaced = self.effects(row.replaced, row.table.columns.len(), RowChange::Delete)?;
         let mut steps = Vec::new();
         if row.has_generated_columns() {
@@ -58,29 +64,37 @@ impl Chooser<'_> {
             steps.push(RowCheck::Condition { check, if_broken: resolution_of(row.action(None)) });
         }
 
-        let rowid = rowid_check(row);
+        let rowid = rowid_check(row, &clauses);
+        if matches!(rowid, Some(KeyConflict::Update(_))) && !std::mem::replace(&mut is_converted, true) {
+            // An update by the rowid reads the converted values too.
+            steps.push(RowCheck::Convert);
+        }
+        let order = clauses.order_of_indexes(row.table);
         // Where only the rowid replaces rows, the other constraints can still refuse the row, so they come first.
         // `ipkTop`.
-        let (first, last) = match rowid {
-            Some(ConflictResolution::Replace) if row.conflict != Some(ConflictAction::Replace) => (None, rowid),
-            _ => (rowid, None),
+        let is_rowid_last = rowid == Some(KeyConflict::Resolve(ConflictResolution::Replace))
+            && row.conflict != Some(ConflictAction::Replace);
+        let before_rowid = if is_rowid_last { order.len() } else { clauses.indexes_before_rowid() };
+        let (before, behind) = order.split_at(before_rowid.min(order.len()));
+        let mut add_entries = |places: &[usize], steps: &mut Vec<RowCheck>| {
+            for (place, bound) in places.iter().filter_map(|place| Some((*place, row.table.indexes.get(*place)?))) {
+                if row.changes.is_some_and(|changes| !changes.touches(row.table, bound)) {
+                    continue;
+                }
+                if !std::mem::replace(&mut is_converted, true) {
+                    steps.push(RowCheck::Convert);
+                }
+                let if_taken = entry_check(row, bound, &clauses, replaced.is_empty());
+                steps.push(RowCheck::Entry { index: IndexPosition::new(place), if_taken });
+            }
         };
-        steps.extend(first.map(|if_taken| RowCheck::Rowid { if_taken }));
-        for (place, bound) in row.table.indexes.iter().enumerate() {
-            if row.changes.is_some_and(|changes| !changes.touches(row.table, bound)) {
-                continue;
-            }
-            if !std::mem::replace(&mut is_converted, true) {
-                steps.push(RowCheck::Convert);
-            }
-            let if_taken = entry_check(row, bound, replaced.is_empty());
-            steps.push(RowCheck::Entry { index: IndexPosition::new(place), if_taken });
-        }
-        steps.extend(last.map(|if_taken| RowCheck::Rowid { if_taken }));
+        add_entries(before, &mut steps);
+        steps.extend(rowid.map(|if_taken| RowCheck::Rowid { if_taken }));
+        add_entries(behind, &mut steps);
         if !is_converted {
             steps.push(RowCheck::Convert);
         }
-        Ok(RowChecks { steps, replaced })
+        Ok(RowChecks { steps, upserts: clauses.updates, replaced })
     }
 
     /// The CHECKs that the row could break.
@@ -138,30 +152,38 @@ fn add_null_checks(row: &CheckedRow<'_>, steps: &mut Vec<RowCheck>) {
 }
 
 /// What happens where another row has the rowid, or `None` where none can.
-fn rowid_check(row: &CheckedRow<'_>) -> Option<ConflictResolution> {
+fn rowid_check(row: &CheckedRow<'_>, clauses: &ConflictClauses<'_>) -> Option<KeyConflict> {
     let table = &row.table.table;
     let can_be_taken = table.has_rowid() && row.has_new_key;
-    can_be_taken.then(|| resolution_of(row.action(table.rowid_conflict())))
+    let own = || KeyConflict::Resolve(resolution_of(row.action(table.rowid_conflict())));
+    can_be_taken.then(|| clauses.conflict_over(None).unwrap_or_else(own))
 }
 
 /// What happens where another row has the key of the new entry of an index, or `None` where that is of no account.
 /// `goes_alone` is whether a row that goes because of REPLACE sets nothing off.
-fn entry_check(row: &CheckedRow<'_>, bound: &BoundIndex, goes_alone: bool) -> Option<ConflictResolution> {
+fn entry_check(
+    row: &CheckedRow<'_>,
+    bound: &BoundIndex,
+    clauses: &ConflictClauses<'_>,
+    goes_alone: bool,
+) -> Option<KeyConflict> {
     let uniqueness = bound.index.uniqueness?;
-    let resolution = resolution_of(row.action(uniqueness.conflict));
+    let own = || KeyConflict::Resolve(resolution_of(row.action(uniqueness.conflict)));
+    let conflict = clauses.conflict_over(Some(&bound.index)).unwrap_or_else(own);
     if row.table.table.is_own_tree(&bound.index) {
         let is_only_index = row.table.indexes.len() == 1;
         // The new entry takes the place of an equal one, so nobody has to look for that.
-        let is_replaced_unseen = is_only_index && goes_alone && resolution == ConflictResolution::Replace;
+        let is_replaced_unseen =
+            is_only_index && goes_alone && conflict == KeyConflict::Resolve(ConflictResolution::Replace);
         if !row.has_new_key || is_replaced_unseen {
             return None;
         }
     }
-    Some(resolution)
+    Some(conflict)
 }
 
 /// What an action does with a row that breaks a constraint.
-fn resolution_of(action: ConflictAction) -> ConflictResolution {
+pub(crate) fn resolution_of(action: ConflictAction) -> ConflictResolution {
     match action {
         ConflictAction::Rollback => ConflictResolution::Fail(ConflictClause::Rollback),
         ConflictAction::Abort => ConflictResolution::Fail(ConflictClause::Abort),

@@ -30,10 +30,38 @@ const compareQuery = async (session, statement) =>
   return { isTaken: isTaken, differences: differences, isLast: false };
 };
 
+// sqlite3 plans the query of an INSERT before it looks at the clauses behind it, and the package plans nothing before
+// every name of the statement is bound. So of an INDEXED BY that does not serve and a faulty clause it reports the other
+// one. For an UPDATE with FROM sqlite3 reports a star with a table in RETURNING in place of a fault that it met before,
+// and the package reports the first one.
+const adaptFailure = (statement, sqliteFailure, packageFailure) =>
+{
+  const isOtherFault = sqliteFailure.message === 'no query solution'
+    || (/^UPDATE .* FROM /su.test(statement)
+      && sqliteFailure.message === 'RETURNING may not use "TABLE.*" wildcards');
+
+  return isOtherFault && packageFailure?.stage === 'preparing' ? packageFailure : sqliteFailure;
+};
+
+// A row with each real that sqlite3 stores as an integer in the form of one. Of a new row, RETURNING gives out such a
+// real as an integer in sqlite3 where an expression hands on the column. The README of the package says more.
+const toStoredForm = (row) =>
+{
+  return row.split(',').map((word) =>
+  {
+    const number = word.startsWith('r:') ? Buffer.from(word.slice('r:'.length), 'hex').readDoubleBE() : NaN;
+
+    return Number.isInteger(number) && number >= -(2 ** 47) && number < 2 ** 47 ? `i:${number}` : word;
+  }).join(',');
+};
+
 // The rows of the table are compared behind the change.
 const compareChange = async (session, statement, table) =>
 {
-  const changed = await compareStatement(session, statement);
+  const changed = await compareStatement(session, statement, {
+    adaptFailure: (sqliteFailure, packageFailure) => adaptFailure(statement, sqliteFailure, packageFailure),
+    toComparedRows: (rows) => rows.map(toStoredForm),
+  });
   const read = await compareStatement(session, readTable(table));
   const canBeRandom = read.rows.some((row) => row.split(',').some(isNearHighestRowid));
 
