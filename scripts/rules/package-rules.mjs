@@ -101,10 +101,10 @@ const buildOtherModulePattern = (moduleNames) =>
 
 // The modules of sqlite_planner, each with the others it may name.
 const plannerModules = [
-  { name: 'access', namedModules: ['cost', 'error', 'expression', 'plan'] },
+  { name: 'access', namedModules: ['cost', 'environment', 'error', 'expression', 'plan'] },
   {
     name: 'choose',
-    namedModules: ['access', 'cost', 'depth', 'environment', 'error', 'expression', 'plan', 'rewrite'],
+    namedModules: ['access', 'depth', 'environment', 'error', 'expression', 'plan', 'rewrite'],
   },
   { name: 'cost', namedModules: [] },
   { name: 'depth', namedModules: ['error'] },
