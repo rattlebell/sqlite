@@ -171,7 +171,8 @@ a part of a module or what the machine lends to one.
   trigger reaches too: `ChooseRowid` and `RaiseTo` take it.
 - `build` does not always see a handle of another program. It holds numbers alone, so where its builder has the same
   number there and its place exists here, it names what stands at that place. So use a handle in its own program only.
-- The machine picks the record format: `MakeRecord` names none.
+- The machine picks the record format: `MakeRecord` names none. A new database has the schema format 0, so the program
+  of its first table writes `HeaderField::SchemaFormat` before it makes a record.
 - Conflict clauses: `Abort`, `Fail`, and `Rollback` belong to a `Fail`. `IGNORE` and `REPLACE` are jumps and deletes the
   program writes out itself, as in SQLite.
 - `DeleteKey` finds the entry of a row also where a computed column has another value in it than the row gives now, by

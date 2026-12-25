@@ -121,6 +121,8 @@ struct ReadyStatement {
     /// Whether it reads or writes a database.
     uses_databases: bool,
     changes_schema: bool,
+    /// Whether it is an ALTER TABLE of a table of the main database.
+    alters_main: bool,
     /// Whether it takes back changes of the transaction, which can be some of the schema.
     rolls_back: bool,
 }
@@ -327,6 +329,11 @@ impl PlannedConnection {
             compiled: plan(statement, &self.plan_environment())?.compile()?,
             uses_databases: !statement.databases.is_empty(),
             changes_schema: matches!(statement.kind, BoundStatement::Schema(_)),
+            // Only ALTER TABLE changes a row of the schema table that is there.
+            alters_main: matches!(&statement.kind, BoundStatement::Schema(plan) if plan
+                .databases
+                .iter()
+                .any(|change| change.database == DatabaseId::MAIN && !change.changed_rows.is_empty())),
             rolls_back: matches!(
                 statement.kind,
                 BoundStatement::Transaction(TransactionAction::Rollback | TransactionAction::RollbackTo(_))
@@ -352,10 +359,15 @@ impl PlannedConnection {
         // A failure can end the transaction too. An old schema can have the cookie of the new one, so what was read of
         // it is worth nothing any more.
         let is_ended_by_failure = done.is_err() && was_in_transaction && !self.is_in_transaction();
-        let is_schema_old = (done.is_ok() && ready.changes_schema)
-            || (self.has_changed_schema && (ready.rolls_back || is_ended_by_failure));
+        let is_change_lost = self.has_changed_schema && (ready.rolls_back || is_ended_by_failure);
         self.has_changed_schema = self.is_in_transaction() && (self.has_changed_schema || ready.changes_schema);
-        let read = if is_schema_old { self.read_schemas() } else { Ok(()) };
+        let read = if is_change_lost || (done.is_ok() && ready.alters_main) {
+            self.read_schemas()
+        } else if done.is_ok() && ready.changes_schema {
+            self.read_own_change()
+        } else {
+            Ok(())
+        };
         done.and(read)
     }
 
@@ -407,7 +419,18 @@ impl PlannedConnection {
         })
     }
 
+    /// Reads every schema where SQLite does so too, which then keeps VACUUM from taking the format 4 away.
+    /// `sqlite3InitOne` in `prepare.c`.
     fn read_schemas(&mut self) -> Result<(), Failure> {
+        self.read_own_change()?;
+        if self.schema.catalog.schema(DatabaseId::MAIN).unwrap().header().format == SchemaFormat::NEWEST {
+            self.schema.settings.creates_legacy_format = false;
+        }
+        Ok(())
+    }
+
+    /// Reads every schema behind an own CREATE or DROP, for which SQLite reads the new rows alone.
+    fn read_own_change(&mut self) -> Result<(), Failure> {
         self.database_ids().into_iter().try_for_each(|database| self.read_schema(database))
     }
 
@@ -483,7 +506,7 @@ fn stored_encoding(btree: &mut Btree) -> Result<Option<TextEncoding>, BtreeError
 
 /// The header of a database without a page.
 fn empty_header(encoding: TextEncoding) -> SchemaHeader {
-    SchemaHeader { cookie: 0, format: SchemaFormat::NEWEST, encoding, page_count: 0 }
+    SchemaHeader { cookie: 0, format: SchemaFormat::UNSET, encoding, page_count: 0 }
 }
 
 fn reading(database: DatabaseId) -> DatabaseUse {
@@ -505,9 +528,7 @@ fn header_of(row: &[Value], encoding: TextEncoding) -> SchemaHeader {
     let [Value::Integer(cookie), Value::Integer(format), Value::Integer(page_count)] = *row else {
         panic!("no header: {:?}", row);
     };
-    // A database without a page takes the newest format with its header. One behind a VACUUM without a table has 0,
-    // which tells the next table to write a format.
-    let format = if page_count == 0 { SchemaFormat::NEWEST } else { schema_format(format as u32) };
+    let format = schema_format(format as u32);
     SchemaHeader { cookie: cookie as u32, format, encoding, page_count: page_count as u32 }
 }
 

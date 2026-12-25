@@ -1,11 +1,16 @@
+import assert from 'node:assert/strict';
+
+import { expectAnswer } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
 import { autoVacuumModes, withAutoVacuumModes } from '../../layouts.mjs';
 import {
-  compareDatabases, compareSchemaStatement, loadObjects, openInspectedSession,
+  compareDatabases, compareSchemaStatement, loadObjects, loadSchemaFormats, openInspectedSession,
 } from '../../planner/databases.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { buildSessionStatement } from '../../planner/schema-statements.mjs';
-import { askForMissingPart, compareStatement, startDatabase } from '../../planner/sessions.mjs';
+import {
+  askForMissingPart, compareStatement, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
+} from '../../planner/sessions.mjs';
 import { buildLongText, FAILING, MANY_ROWS } from '../../planner/sql-parts.mjs';
 import { isPicked } from '../../random.mjs';
 import { encodeStatement } from '../../syntax/questions.mjs';
@@ -745,6 +750,21 @@ const compareTopic = async (bench, { statements, setup = [] }, options) =>
   expectNoDifferences(differences);
 };
 
+// The first table gives a file its format, also one whose header a transaction without a table wrote. The encoding is
+// compared only behind that table, since the package writes it with the header.
+const compareFirstTable = async (bench) =>
+{
+  const session = await openInspectedSession(bench);
+  await expectAnswer(session.sqlite, `.open --new ${SQLITE_DATABASE}`, '');
+  await expectAnswer(session.planner, `open ${PACKAGE_DATABASE}`, 'ok');
+  const written = await compareStatement(session, 'BEGIN IMMEDIATE; COMMIT');
+  expectNoDifferences(written.differences);
+  assert.deepEqual(await loadSchemaFormats(session), ['schema format 0', 'schema format 0']);
+
+  const { differences } = await compareBehindStatement(session, 'CREATE TABLE t(a)');
+  expectNoDifferences(differences);
+};
+
 // The objects come from the statements, which find an empty database.
 const buildDatabase = (random) =>
 {
@@ -798,6 +818,7 @@ const openDatabase = async (session, { random, database: { autoVacuum, enforcesK
 };
 
 export const plannerSchemaChangeCases = [
+  { name: 'planner schema changes: the first table of a file with a header', run: compareFirstTable },
   ...createTopicCases({
     subject: 'planner schema changes',
     firstSeed: 0,

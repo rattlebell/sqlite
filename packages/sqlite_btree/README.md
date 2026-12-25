@@ -64,7 +64,7 @@ Transactions:
   and `settings()`. A shared reference changes nothing past the trees.
 - `geometry() -> PageGeometry`: the size of the pages, while the database is empty the one of `new_database`.
 - `header()`, and `update_caller_fields(change)`, which writes the fields of the header the trees do not use, such as
-  the schema cookie.
+  the schema cookie, and the schema format, which a new database leaves at 0 until its first table is made.
 
 Trees:
 
