@@ -145,9 +145,13 @@ What a planner does with a bound statement:
 - `BoundExpression::is_folded` marks a 0 or a 1 that the parser of SQLite has in place of a condition, such as
   `x IN ()`. Behind a plus or a minus, SQLite takes it for no number where it guesses how many rows `y = +0` keeps.
 - `BoundExpression::decides_nothing` marks a number that `computed_part` lets decide no AND and no OR, so that both
-  sides are computed. `prepare` gives it to a number with separators, such as `1_0`, and to the 0 or the 1 of a test for
-  NULL in a WHERE over a column that is never NULL. A planner gives it to the numbers in the ON of a LEFT JOIN that it
-  turns into an inner join.
+  sides are computed: one with separators, such as `1_0`, and the 0 or the 1 of a test for NULL in a WHERE over a column
+  that is never NULL.
+- `BoundExpression::on` is the `OnClause` of what is written in an ON: that of an `Inner` join, or of an `Outer` one,
+  whose numbers decide no AND and no OR either. What an alias brings into an ON has none. SQLite takes it for a part of
+  WHERE, so that `SELECT u.x = t.a AS n FROM t LEFT JOIN u ON n` has no row for a `t` without a match. A planner that
+  makes a LEFT JOIN an inner one marks its ON anew as `Inner`, but for the lists of a row, of IN, of BETWEEN, and of
+  CASE, into which SQLite does not look, and all of the arguments of a function that is joined so.
 - `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
   an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
 - `BoundUpdate::changed` and `BoundUpsertUpdate::changed` are the `ChangedColumns`: which columns get a new value, the
@@ -378,12 +382,15 @@ limit. Beside them:
   of its own, which nobody wrote.
 - **A fault in a value nobody needs**: a row value or a query of several columns out of place, a hexadecimal number that
   is too big, or an aggregate without groups is refused here even where SQLite writes no program for the value, such as
-  in `EXISTS (SELECT (1, 2))`, in the ORDER BY of a query behind EXISTS, in `WHERE ((1, 2), 3) = ((1, 2), 3)`, or for a
-  column that an INSERT names twice. So is a comparison by a collation that is not there, even where the planner finds
-  the rows by their INTEGER PRIMARY KEY, and a RAISE outside a trigger in a column of a view that the query does not
-  read. Beside a constant that decides an AND or an OR they are taken as in SQLite, but for an aggregate over the rows
-  of an INSERT, an UPDATE, a DELETE, or a RETURNING, as in `UPDATE t SET b = 1 WHERE (SELECT 0 AND count(t.a) FROM u)`,
-  and for one within an argument of another aggregate.
+  in `EXISTS (SELECT (1, 2))`, in the ORDER BY of a query behind EXISTS, in `WHERE ((1, 2), 3) = ((1, 2), 3)`, for a
+  column that an INSERT names twice, or in the ON of a LEFT JOIN that the planner leaves out, as in
+  `SELECT t.a FROM t LEFT JOIN u ON u.rowid = (1 OR (t.a, 1))`. So is a comparison by a collation that is not there, even
+  where the planner finds the rows by their INTEGER PRIMARY KEY, and a RAISE outside a trigger in a column of a view that
+  the query does not read. Beside a constant that decides an AND or an OR they are taken as in SQLite, but for an
+  aggregate over the rows of an INSERT, an UPDATE, a DELETE, or a RETURNING, as in
+  `UPDATE t SET b = 1 WHERE (SELECT 0 AND count(t.a) FROM u)`, for one within an argument of another aggregate, and in
+  the ON of a LEFT JOIN that is an inner one because of WHERE, as in
+  `SELECT max(b) FROM t LEFT JOIN u ON 1 + (0 AND count(*)) WHERE x = 1`.
 - **A foreign key that names `sqlite_master`** hinders no change of the schema here. With `PRAGMA foreign_keys` on, SQLite
   refuses with `foreign key mismatch` each one that removes a row there or writes a column of the key.
 - **A fault that ADD COLUMN raises while it judges a row** keeps its message in a program that computes the check itself.

@@ -476,7 +476,7 @@ const failing = {
     `SELECT a.id FROM a ${join} b ON json_extract('[', a.id) OR 1`,
     `SELECT a.id FROM a ${join} b ON 1 OR json_extract('[', a.id)`,
     `SELECT a.id FROM a ${join} b ON 1 OR (a.x COLLATE nosuch = 1)`,
-    `SELECT a.id FROM a ${join} b ON b.id = (1 OR (a.x, 1))`,
+    `SELECT a.id, b.x FROM a ${join} b ON b.id = (1 OR (a.x, 1))`,
     `SELECT a.id FROM a ${join} b ON b.id = (0 AND json_extract('[', a.id))`,
   ]),
 };
@@ -657,6 +657,65 @@ const formerLists = {
   ],
 };
 
+const overflow = 'abs(-9223372036854775808)';
+
+// The value that an alias brings into the ON of a LEFT JOIN is no part of that ON to SQLite. A condition that is one
+// alone holds the rows without a match too, as WHERE does, and can name a source to its right. Its numbers decide an
+// AND or an OR. resolveAlias in resolve.c.
+const aliases = {
+  name: 'an alias in the ON of a LEFT JOIN',
+  setup: [
+    'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)',
+    'CREATE TABLE u(x, y)',
+    'CREATE INDEX ux ON u(x)',
+    'CREATE INDEX ue ON u((y + 1), x)',
+    'CREATE INDEX uo ON u((x OR 1), y)',
+    'CREATE TABLE v(p INTEGER PRIMARY KEY, q NOT NULL)',
+    'INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, NULL, 0)',
+    'INSERT INTO u VALUES (1, 10), (2, 20), (0, 30)',
+    'INSERT INTO v VALUES (1, 1), (2, 0), (5, 7)',
+  ],
+  statements: [
+    ...[
+      ['u.x = t.a', 'n'], ['u.x = t.a', 'n COLLATE nocase'], ['u.x = t.a', 'likely(n)'], ['u.x = t.a', '+n'],
+      ['u.x = t.a', 'n = 1'], ['u.x = t.a', 'n OR 0'], ['u.x = t.a', 'n OR n'], ['u.x = t.a', 'n AND u.y > 10'],
+      ['u.x = t.a AND t.b = 1', 'n'], ['t.a - 1', 'n AND u.x > 0'], ['u.x > 1', 'n AND u.x = t.a'],
+      ['u.x IS NULL', 'u.x = t.a AND n'], ['u.x IN (t.a, 2)', 'n'], ['u.y + 1', 'n = 21'], ['u.y + 1 = 21', 'n'],
+      ['t.a IS NULL', 'n OR u.x = t.a'],
+      ...['0', '1'].flatMap((number) => [
+        'n', 'n AND u.x = t.a', 'n OR u.x = t.a', 'likely(n OR u.x = t.a)', 'n OR 0', `n AND ${overflow}`,
+        `NOT (n AND ${overflow})`,
+      ].map((condition) => [number, condition])),
+      [`0 AND ${overflow}`, 'n IS 0'], [`0 AND ${overflow}`, `(0 AND ${overflow}) IS 0`],
+    ].map(([value, condition]) => `SELECT ${value} AS n, t.a, u.x FROM t LEFT JOIN u ON ${condition}`),
+    ...['n', 'n = t.a', 'n AND (u.x OR 1) = t.a'].map((condition) => (
+      `SELECT u.x OR 1 AS n, t.a FROM t LEFT JOIN u INDEXED BY uo ON ${condition}`)),
+    ...['v.q IS NULL', 'v.q IS NOT NULL', 'v.p'].flatMap((value) => [
+      `SELECT ${value} AS n, t.a, v.p FROM t LEFT JOIN v ON n`,
+      `SELECT ${value} AS n, t.a, v.p FROM t LEFT JOIN v ON n AND v.p = t.a`,
+      `SELECT ${value} AS n, u.x FROM t LEFT JOIN u ON n LEFT JOIN v ON v.p = t.a`,
+      `SELECT ${value} AS n, u.x FROM t LEFT JOIN u ON n AND u.x = t.a LEFT JOIN v ON v.p = u.x`,
+    ]),
+    ...['n', 'v.p = n', 'v.p = t.a AND n'].flatMap((condition) => ['LEFT JOIN', 'JOIN'].map((join) => (
+      `SELECT u.x AS n, u.x, v.q FROM t LEFT JOIN u ON u.x = t.a ${join} v ON ${condition}`))),
+    'SELECT v.p AS n FROM t LEFT JOIN u ON n AND 1 LEFT JOIN v ON v.p = t.a',
+  ],
+};
+
+// The ON of a LEFT JOIN takes no constant out of its place, and once the join is an inner one, no list of the ON does.
+// A call behind COLLATE shows it, since SQLite computes it before the loops elsewhere. sqlite3ExprIsConstantNotJoin in
+// expr.c.
+const constantsOfJoins = {
+  name: 'a constant that fails in the ON of a LEFT JOIN without a row',
+  setup: ['CREATE TABLE t(a INTEGER PRIMARY KEY)', 'CREATE TABLE u(x)', 'INSERT INTO t VALUES (1)'],
+  statements: [
+    `u.x IN (1, ${overflow} COLLATE nocase)`, `u.x BETWEEN 1 AND ${overflow} COLLATE nocase`,
+    `(u.x, 1) = (1, ${overflow} COLLATE nocase)`, `u.x = CASE t.a WHEN 1 THEN ${overflow} COLLATE nocase END`,
+    `u.x > ${overflow} COLLATE nocase`,
+  ].flatMap((condition) => ['t.a > 5', 't.a > 5 AND u.x'].flatMap((filter) => ['LEFT JOIN', 'JOIN'].map((join) => (
+    `SELECT t.a FROM t ${join} u ON ${condition} WHERE ${filter}`)))),
+};
+
 // Whether an index covers a table is asked of WHERE and each ON as the statement has them, joined by one AND, and not
 // of the terms that SQLite takes from them. whereIsCoveringIndex in where.c.
 const wholeConditions = {
@@ -738,7 +797,7 @@ const endedJoins = {
 const topics = [
   innerJoins, joinForms, leftJoins, madeInner, unread, chains, ...stars, orders, rowValues, selfJoins, keyed,
   specialIndexes, equivalences, equalInAll, failing, manyTables, ...counted, patterns, statedChances, simplifiedEntries,
-  wholeEntries, formerLists, wholeConditions, settledTests, endedJoins,
+  wholeEntries, formerLists, aliases, constantsOfJoins, wholeConditions, settledTests, endedJoins,
 ];
 
 export const plannerJoinCases = createPlannerCases(83700, topics);
