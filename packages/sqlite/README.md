@@ -288,8 +288,16 @@ task runs a statement in between, and one whose task is dropped still runs to it
 ## Files that others use too
 
 A program with the C library, another process, or another connection can use a file at the same time, with the locks of
-SQLite. **A database in WAL mode is the exception: one connection has it alone**, and any other is refused as busy
-meanwhile. This version puts no database into WAL mode, nor out of it.
+SQLite. **A database in WAL mode is the exception: one connection has it alone**, from its first statement that reads the
+file to its end, and any other is refused as busy meanwhile. This version puts no database into WAL mode, nor out of it.
+
+## How it is held against SQLite
+
+`scripts/check-against-sqlite.sh` sends the same statements to a `Connection` and to the `sqlite3` of the release the
+port follows, and compares the rows, the messages, the codes, and the counters behind each one. Both also work in turns
+on one file, over every page size, encoding, and auto-vacuum mode, with a rollback journal and with a log that the other
+left, and `sqlite3` finds each file whole. Either one is killed within a transaction, and both then read the same rows;
+and each refuses the other by the locks of SQLite. What this version refuses as `Unsupported` is left out.
 
 ## What is not there yet
 

@@ -64,15 +64,18 @@ const compareCreation = async (session, creation) =>
   });
 };
 
-export const rtreeDefinitionCases = createSessionCases([
-  {
-    commandSet: 'rtree',
-    name: 'definitions of a table',
-    unit: 'database',
-    databaseCount: 4,
-    statementCount: 200,
-    fewestTaken: 0.3,
-    buildDatabase: () => ({ setup: [] }),
-    openDatabase: async (session, { random }) => () => compareCreation(session, writeCreation(random)),
-  },
-]);
+export const rtreeDefinitionCases = createSessionCases({
+  commandSet: 'rtree',
+  firstSeed: 0,
+  kinds: [
+    {
+      name: 'definitions of a table',
+      unit: 'database',
+      databaseCount: 4,
+      statementCount: 200,
+      fewestTaken: 0.3,
+      buildDatabase: () => ({ setup: [] }),
+      openDatabase: async (session, { random }) => () => compareCreation(session, writeCreation(random)),
+    },
+  ],
+});

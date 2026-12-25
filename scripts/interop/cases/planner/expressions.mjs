@@ -159,7 +159,8 @@ const depths = [
 export const plannerExpressionCases = [
   ...encodings.map((encoding) => ({
     name: `planner: expressions over pairs of values, ${encoding}`,
-    run: (bench) => compareStatements(bench, pairs, { encoding: encoding, setup: buildPairs(encoding) }),
+    run: (bench) =>
+      compareStatements(bench, 'planner', pairs, { encoding: encoding, setup: buildPairs(encoding) }),
   })),
   ...createPlannerCases(83000, [
     { name: 'faults in expressions', setup: tables, statements: faults },
@@ -168,6 +169,8 @@ export const plannerExpressionCases = [
   {
     name: 'planner: deep expressions, UTF-8',
     run: (bench) =>
-      compareStatements(bench, depths, { setup: ['CREATE TABLE one(a)', 'INSERT INTO one VALUES (1)'] }),
+      compareStatements(bench, 'planner', depths, {
+        setup: ['CREATE TABLE one(a)', 'INSERT INTO one VALUES (1)'],
+      }),
   },
 ];

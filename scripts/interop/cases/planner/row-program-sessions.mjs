@@ -63,15 +63,20 @@ const openSchema = async (session, { random, database: schema }) =>
   };
 };
 
-export const plannerRowProgramSessionCases = createSessionCases([
-  {
-    name: 'changes that set off triggers and foreign keys',
-    unit: 'schema',
-    databaseCount: 60,
-    statementCount: 40,
-    fewestTaken: 0.4,
-    buildDatabase: buildProgramSchema,
-    openSession: openInspectedSession,
-    openDatabase: openSchema,
-  },
-]);
+// As random-sessions.mjs has a kind. The cases of the commands connection run it too.
+export const rowProgramSessionKind = {
+  name: 'changes that set off triggers and foreign keys',
+  unit: 'schema',
+  databaseCount: 60,
+  statementCount: 40,
+  fewestTaken: 0.4,
+  buildDatabase: buildProgramSchema,
+  openKindSession: openInspectedSession,
+  openDatabase: openSchema,
+};
+
+export const plannerRowProgramSessionCases = createSessionCases({
+  commandSet: 'planner',
+  firstSeed: 0,
+  kinds: [rowProgramSessionKind],
+});

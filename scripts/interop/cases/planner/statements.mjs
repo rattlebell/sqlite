@@ -56,7 +56,8 @@ const compareEach = (build, compare) => (session, { random, database, encoding }
   };
 };
 
-export const plannerStatementCases = createSessionCases([
+// As random-sessions.mjs has a kind. The cases of the commands connection run them too.
+export const statementSessionKinds = [
   {
     name: 'statements over one table',
     unit: 'table',
@@ -93,4 +94,10 @@ export const plannerStatementCases = createSessionCases([
     buildDatabase: buildJoinedTables,
     openDatabase: compareEach(buildJoin, compareQuery),
   },
-]);
+];
+
+export const plannerStatementCases = createSessionCases({
+  commandSet: 'planner',
+  firstSeed: 0,
+  kinds: statementSessionKinds,
+});
