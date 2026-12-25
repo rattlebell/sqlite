@@ -5,7 +5,7 @@ use rattlebell__sqlite_format::{
 };
 use rattlebell__sqlite_pager::{Pager, PagerError};
 
-use crate::core::integrity_fault::{FaultKind, FaultPlace, IntegrityFault};
+use crate::core::integrity_fault::{FaultKind, FaultPlace, IntegrityFault, IntegrityReport, IntegrityScope};
 use crate::core::page_check::{CheckedCell, PageCheck};
 use crate::core::tree_fault::{TreeFault, MAX_DEPTH};
 use crate::error::BtreeError;
@@ -14,14 +14,16 @@ use crate::long_walk::LongWalk;
 use crate::pointer_map::{has_pointer_map, read_entry};
 use crate::tree_page::geometry_of;
 
-/// The faults of a database whose trees stand at `roots`, up to `limit` of them, in the order in which
-/// `sqlite3BtreeIntegrityCheck` of `btree.c` reports them. An `Err` is a failure of the pager or a no of `goes_on`.
+/// The faults of the trees at `roots` and of what `scope` adds, up to `limit` of them, in the order in which
+/// `sqlite3BtreeIntegrityCheck` of `btree.c` reports them, with the entries it counts. An `Err` is a failure of the
+/// pager or a no of `goes_on`.
 pub(crate) fn check_integrity(
     pager: &mut Pager,
     roots: &[PageNumber],
+    scope: IntegrityScope,
     limit: usize,
     goes_on: &mut dyn FnMut() -> bool,
-) -> Result<Vec<IntegrityFault>, BtreeError> {
+) -> Result<IntegrityReport, BtreeError> {
     let geometry = geometry_of(pager)?;
     let Some(header) = pager.header()? else {
         return Err(BtreeError::Pager(PagerError::NoTransaction));
@@ -36,28 +38,41 @@ pub(crate) fn check_integrity(
         has_pointer_map,
         used: PageSet::new(),
         faults: Vec::new(),
+        entry_count: 0,
         limit,
         long_walk: LongWalk::new(goes_on),
     };
     if geometry.lock_byte_page().get() <= page_count {
         check.used.insert(geometry.lock_byte_page());
     }
-    check.check_freelist(&fields.tree)?;
-    let largest_root = roots.iter().copied().max();
-    match fields.tree.largest_root {
-        Some(stated) if largest_root != Some(stated) => {
-            check.report(FaultPlace::Database, FaultKind::LargestRoot { given: largest_root, stated });
-        }
-        None if fields.caller.is_incremental_vacuum => {
-            check.report(FaultPlace::Database, FaultKind::IncrementalVacuum);
-        }
-        Some(_) | None => {}
+    let is_whole = scope == IntegrityScope::Database;
+    if scope != IntegrityScope::Trees {
+        check.check_freelist(&fields.tree)?;
     }
+    if is_whole {
+        let largest_root = roots.iter().copied().max();
+        match fields.tree.largest_root {
+            Some(stated) if largest_root != Some(stated) => {
+                check.report(FaultPlace::Database, FaultKind::LargestRoot { given: largest_root, stated });
+            }
+            None if fields.caller.is_incremental_vacuum => {
+                check.report(FaultPlace::Database, FaultKind::IncrementalVacuum);
+            }
+            Some(_) | None => {}
+        }
+    }
+    let mut entry_counts = Vec::with_capacity(roots.len());
     for root in roots {
-        check.check_tree(*root)?;
+        // The first page has no entry in the pointer map.
+        if is_whole && *root != PageNumber::FIRST {
+            check.check_entry(root.get(), PointerMapEntry::Root, FaultPlace::Database)?;
+        }
+        entry_counts.push(check.check_tree(*root)?);
     }
-    check.check_use();
-    Ok(check.faults)
+    if is_whole {
+        check.check_use();
+    }
+    Ok(IntegrityReport { faults: check.faults, entry_counts })
 }
 
 /// One run of the check. Each page is read at most once as a page of a tree, a chain, or the freelist, since `used`
@@ -70,6 +85,8 @@ struct IntegrityCheck<'a> {
     /// The pages something uses.
     used: PageSet,
     faults: Vec<IntegrityFault>,
+    /// The entries of the tree at hand, on the pages that were read so far.
+    entry_count: u64,
     limit: usize,
     long_walk: LongWalk<'a>,
 }
@@ -180,15 +197,13 @@ impl<'a> IntegrityCheck<'a> {
         Ok(())
     }
 
-    fn check_tree(&mut self, root: PageNumber) -> Result<(), BtreeError> {
-        // The first page has no entry in the pointer map.
-        if root != PageNumber::FIRST {
-            self.check_entry(root.get(), PointerMapEntry::Root, FaultPlace::Database)?;
-        }
+    /// Checks a tree and answers how many entries it has.
+    fn check_tree(&mut self, root: PageNumber) -> Result<u64, BtreeError> {
+        self.entry_count = 0;
         let visit = PageVisit { root, number: root.get(), named_by: FaultPlace::Database, depth: 1 };
         let mut largest_rowid = i64::MAX;
         self.check_page(visit, &mut largest_rowid)?;
-        Ok(())
+        Ok(self.entry_count)
     }
 
     /// Checks a page and all below it and answers how many levels lie below it, as `checkTreePage`. The walk goes from
@@ -216,6 +231,9 @@ impl<'a> IntegrityCheck<'a> {
             }
         };
 
+        if page.has_entries() {
+            self.entry_count += page.cell_count() as u64;
+        }
         let names_right_child = self.has_pointer_map && page.right_child().is_some();
         let place_of = |cell: usize| {
             if names_right_child {

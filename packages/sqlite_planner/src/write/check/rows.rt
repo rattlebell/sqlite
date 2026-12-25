@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+
+//! The loop over the rows of a table, with what is checked of each of them beside its columns and its entries.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_functions::SchemaPlace;
+use rattlebell__sqlite_schema::IndexValue;
+use rattlebell__sqlite_vm::{Comparison, Instruction, KeySource, RegisterRange, TreeCursor};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::check::TableCheckPlan;
+use crate::plan::loops::field_of;
+use crate::write::check::entries::CheckedIndex;
+use crate::write::check::messages::Messages;
+use crate::write::expression::Jump;
+use crate::write::key::tree_of_entries;
+use crate::write::record::{recorded_columns, register_of};
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::{Definition, TableRow};
+
+impl RoutineWriter<'_> {
+    /// Checks each row of a table. `counts` are the numbers of the entries of all trees.
+    pub(crate) fn check_rows(
+        &mut self,
+        plan: &TableCheckPlan,
+        counts: RegisterRange,
+        messages: &Messages,
+    ) -> Result<(), PlanError> {
+        let table = &plan.table;
+        let rows = self.cursor_on(table)?;
+        let row = TableRow::at(table, rows)?;
+        let last_column = recorded_columns(&table.table)?.len().checked_sub(1).ok_or(PlanErrorKind::Inconsistent)?;
+        let row_number = self.load_integer(0);
+        let last_key = self.begin_key_order(plan)?;
+        let mut indexes = Vec::with_capacity(plan.indexes.len());
+        for check in &plan.indexes {
+            let bound = table.indexes.get(check.index.position()).ok_or(PlanErrorKind::Inconsistent)?;
+            let (source, column_count) = tree_of_entries(table, bound)?;
+            let cursor = self.code.index_cursor(source, column_count);
+            let row_count = bound.filter.is_some().then(|| self.load_integer(0));
+            indexes.push(CheckedIndex { check, bound, cursor, column_count, row_count });
+        }
+        self.walk(rows, |writer, _| {
+            writer.code.push(Instruction::AddTo { register: row_number, amount: 1 });
+            let damaged = messages.damaged;
+            writer.code.push(Instruction::JumpIfDamaged { cursor: rows, column: last_column, to: damaged });
+            if let Some(last_key) = last_key {
+                writer.check_key_order(&row, last_key, messages)?;
+            }
+            for check in &plan.columns {
+                writer.check_column(&row, check, messages)?;
+            }
+            writer.check_conditions(plan, &row, messages)?;
+            indexes.iter().try_for_each(|index| writer.check_entry(&row, index, row_number, messages))
+        })?;
+        // A row without its entry has its message, so this is about the entries without a row.
+        for CheckedIndex { check, bound, row_count, .. } in &indexes {
+            let Some(row_count) = *row_count else { continue };
+            let entries = register_of(counts, plan.first_index_tree + check.index.position())?;
+            let sound = self.code.label();
+            self.jump_by_registers(Comparison::Equal, row_count, entries, false, sound);
+            let message = self.load_message(&[b"wrong # of entries in index ", bound.index.name.as_bytes()])?;
+            self.report(message, messages);
+            self.code.place(sound);
+        }
+        Ok(())
+    }
+
+    /// Registers for the key of the last row, all NULL in front of the first one, or `None` for a table with a rowid.
+    fn begin_key_order(&mut self, plan: &TableCheckPlan) -> Result<Option<RegisterRange>, PlanError> {
+        let Some(own) = plan.table.own_index() else { return Ok(None) };
+        let last_key = self.code.registers(own.index.key.len());
+        self.code.push(Instruction::Load { value: Value::Null, into: last_key });
+        Ok(Some(last_key))
+    }
+
+    /// Checks that a row of a table WITHOUT ROWID comes behind the last one, whose place it then takes.
+    fn check_key_order(
+        &mut self,
+        row: &TableRow,
+        last_key: RegisterRange,
+        messages: &Messages,
+    ) -> Result<(), PlanError> {
+        let (table, TreeCursor::Index(rows)) = (&row.table, row.cursor()?) else {
+            return Err(PlanErrorKind::Inconsistent.into());
+        };
+        let sound = self.code.label();
+        self.code.push(Instruction::CompareKey {
+            left: KeySource::Entry(rows),
+            right: last_key,
+            if_less: None,
+            if_equal: None,
+            if_greater: Some(sound),
+        });
+        self.jump_if_null(register_of(last_key, 0)?, sound);
+        let message = self.load_message(&[b"row not in PRIMARY KEY order for ", table.table.name.as_bytes()])?;
+        self.report(message, messages);
+        self.code.place(sound);
+
+        let own = table.own_index().ok_or(PlanErrorKind::Inconsistent)?;
+        for (place, term) in own.index.key.iter().enumerate() {
+            let field = match &term.value {
+                IndexValue::Column(_) => field_of(&table.table, &term.value),
+                IndexValue::Rowid | IndexValue::Expression(_) => None,
+            };
+            self.write_field(row, field.ok_or(PlanErrorKind::Inconsistent)?, register_of(last_key, place)?)?;
+        }
+        Ok(())
+    }
+
+    /// Checks the CHECKs of a row, all of which have one message. One that is NULL holds.
+    fn check_conditions(
+        &mut self,
+        plan: &TableCheckPlan,
+        row: &TableRow,
+        messages: &Messages,
+    ) -> Result<(), PlanError> {
+        if plan.conditions.is_empty() {
+            return Ok(());
+        }
+        let (broken, sound) = (self.code.label(), self.code.label());
+        for place in &plan.conditions {
+            let condition = plan.table.checks.get(*place).ok_or(PlanErrorKind::Inconsistent)?;
+            // Otherwise the statement is refused in the end.
+            if self.statement.definitions.has_values_for(&plan.table, condition)? {
+                let definition = Definition { row: row.clone(), place: SchemaPlace::Check };
+                let jump = Jump { when: false, if_null: false, to: broken };
+                self.write_defined(condition, definition, |writer, condition| writer.jump(condition, jump))?;
+            }
+        }
+        self.code.push(Instruction::Jump { to: sound });
+        self.code.place(broken);
+        let message = self.load_message(&[b"CHECK constraint failed in ", plan.table.table.name.as_bytes()])?;
+        self.report(message, messages);
+        self.code.place(sound);
+        Ok(())
+    }
+}

@@ -344,14 +344,15 @@ const findCounterDifference = async ({ sqlite, packageProgram }, toComparedCount
     : [`changes(), total_changes(), last_insert_rowid(): sqlite3 ${counters}, the package ${packageCounters}`];
 };
 
-// Runs one statement on both sides: { isTaken, rows, differences }, where rows are those of sqlite3, each a text with a
-// word for each value, and differences is a list of one text with the first thing that is not the same, or of none. The
-// plan is asked for before the statement changes anything, unless isPlanLeftOut, since EXPLAIN QUERY PLAN sets changes()
-// back to 0 in sqlite3. adaptFailure gets the failures of sqlite3 and of the package, and gives what is expected of the
-// package where the two are known to differ. toComparedRows gives what of the rows is compared, and toComparedCounters
-// what of changes(), total_changes(), and last_insert_rowid(), which it gets in a list. packageStatement is what the
-// package runs, where the two may not write one file. parameters are the values of its parameters, each a literal. The
-// shell keeps them in a table, so changes() and its kin are then left out.
+// Runs one statement on both sides: { isTaken, rows, packageAnswer, differences }, where rows are those of sqlite3, each
+// a text with a word for each value, packageAnswer is { rows, failure } of the package, and differences is a list of one
+// text with the first thing that is not the same, or of none. The plan is asked for before the statement changes
+// anything, unless isPlanLeftOut, since EXPLAIN QUERY PLAN sets changes() back to 0 in sqlite3. adaptFailure gets the
+// failures of sqlite3 and of the package, and gives what is expected of the package where the two are known to differ.
+// toComparedRows gives what of the rows is compared, and toComparedCounters what of changes(), total_changes(), and
+// last_insert_rowid(), which it gets in a list. packageStatement is what the package runs, where the two may not write
+// one file. parameters are the values of its parameters, each a literal. The shell keeps them in a table, so changes()
+// and its kin are then left out.
 export const compareStatement = async (
   session,
   statement,
@@ -390,6 +391,7 @@ export const compareStatement = async (
   return {
     isTaken: sqliteAnswer.failure === null,
     rows: sqliteAnswer.rows,
+    packageAnswer: packageAnswer,
     differences: differences.slice(0, 1).map((difference) => `${decodeStatement(joined)}\n${difference}`),
   };
 };

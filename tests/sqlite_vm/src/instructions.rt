@@ -5,14 +5,14 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{AutoVacuum, Collation, PageNumber, TextEncoding, TreeKind, Value};
+use rattlebell__sqlite_format::{AutoVacuum, Collation, PageNumber, RecordError, TextEncoding, TreeKind, Value};
 use rattlebell__sqlite_vfs::MemoryVfs;
 use rattlebell__sqlite_vm::{
     Affinity, BinaryOperator, BloomFilterId, Comparison, Condition, ConflictClause, ConstraintKind, Cursor, Direction,
-    Failure, HeaderField, IndexCursor, IndexSource, Instruction, KeySource, Label, Machine, MachineSettings, Program,
-    ProgramBuilder, Register, RegisterComparison, RegisterRange, Root, RoutineBuilder, SchemaRowUse, SeekBound,
-    SorterCursor, StrictColumn, StrictType, TableCursor, TableSource, TransactionAction, TreeCursor, UnaryOperator,
-    ValueType, ViolationTiming, VmError,
+    Failure, HeaderField, IndexCursor, IndexSource, Instruction, IntegrityScope, KeySource, Label, Machine,
+    MachineSettings, Program, ProgramBuilder, Register, RegisterComparison, RegisterRange, Root, RoutineBuilder,
+    SchemaRowUse, SeekBound, SorterCursor, StrictColumn, StrictType, TableCursor, TableSource, TransactionAction,
+    TreeCursor, UnaryOperator, ValueType, ViolationTiming, VmError,
 };
 use sqlite_test_support::pages::{bytes_of, page, widened, ENCODINGS};
 
@@ -20,11 +20,11 @@ use super::functions::{abs, sum};
 use super::program::{every_variant, variants_in};
 use super::support::{
     blob, build_calling_program, build_program, build_transaction, connect_with, create_tree, define_counting_main,
-    define_main, define_with_parameters, failure_of, integer, integers, load_all, load_one, open_machine,
-    open_machine_with, push_call, push_delete, push_delete_key, push_emit, push_emit_entry, push_emit_value,
-    push_emit_value_unless, push_insert_key, push_insert_registers, push_insert_row, push_record, push_sorted,
-    push_walk, register_at, remaining_rows, run_program, stored_rowids, table_at, text, try_run, Rows, MAIN, NULL,
-    READING, VIOLATED, WRITING,
+    define_main, define_with_parameters, failure_of, index_at, index_source, integer, integers, load_all, load_one,
+    open_machine, open_machine_with, push_call, push_delete, push_delete_key, push_emit, push_emit_entry,
+    push_emit_value, push_emit_value_unless, push_insert_key, push_insert_registers, push_insert_row, push_record,
+    push_sorted, push_walk, register_at, remaining_rows, run_program, stored_rowids, table_at, text, try_run, Rows,
+    MAIN, NULL, READING, VIOLATED, WRITING,
 };
 use super::{ascending, descending};
 
@@ -52,6 +52,9 @@ pub fn run() {
     read_entries(&mut bench);
     locate_values(&mut bench);
     seek_entries(&mut bench);
+    read_headers(&mut bench);
+    seek_near_keys(&mut bench);
+    read_entry_rowids(&mut bench);
     change_entries(&mut bench);
     refuse_rowids();
     choose_rowids(&mut bench);
@@ -1093,6 +1096,105 @@ fn seek_entries(bench: &mut Bench) {
     assert_eq!(require(4), Err(VmError::MissingRow));
 }
 
+/// What the header of a record says alone: the types of its values, and whether it is sound up to a column.
+fn read_headers(bench: &mut Bench) {
+    const ALL: [ValueType; 5] =
+        [ValueType::Null, ValueType::Integer, ValueType::Real, ValueType::Text, ValueType::Blob];
+    let mut headers = |record: &[u8]| {
+        bench.rows(|routine| {
+            let table = routine.ephemeral_table();
+            let cursor = routine.table_cursor(TableSource::Ephemeral(table), 4);
+            let (rowid, bytes) = (load_one(routine, integer(1)), load_one(routine, blob(record)));
+            routine.push(Instruction::InsertRow {
+                cursor,
+                rowid,
+                record: bytes,
+                is_counted: false,
+                is_last_rowid: false,
+                reported: None,
+            });
+            for column in 0..4 {
+                let (damaged, end) = (routine.label(), routine.label());
+                routine.push(Instruction::JumpIfDamaged { cursor: cursor.into(), column, to: damaged });
+                for value_type in ALL {
+                    let to = routine.label();
+                    let (cursor, missing) = (cursor.into(), text("missing"));
+                    let types = ALL.into_iter().filter(|other| *other != value_type).collect();
+                    routine.push(Instruction::JumpByColumnType { cursor, column, missing, types, to });
+                    push_emit_value(routine, text(&format!("{:?}", value_type)));
+                    routine.place(to);
+                }
+                routine.push(Instruction::Jump { to: end });
+                routine.place(damaged);
+                push_emit_value(routine, NULL);
+                routine.place(end);
+            }
+        })
+    };
+    let types = |names: [Option<&str>; 4]| names.map(|name| vec![name.map_or(NULL, |name| text(name))]);
+    // A NaN is a real, a type that the format reserves NULL, and a record that ends has what it is missing.
+    let sound = [&[5, 7, 10, 9, 14][..], &[0xff; 8], &[1]].concat();
+    assert_eq!(headers(&sound), types([Some("Real"), Some("Null"), Some("Integer"), Some("Blob")]));
+    assert_eq!(headers(&[2, 13]), types([Some("Text"), Some("Text"), Some("Text"), Some("Text")]));
+    // The third value has a byte too few, and the last one leaves a byte.
+    assert_eq!(headers(&[4, 1, 1, 1, 5, 5]), types([Some("Integer"), Some("Integer"), None, None]));
+    assert_eq!(headers(&[4, 1, 1, 1, 5, 5, 5, 5]), types([Some("Integer"), Some("Integer"), None, None]));
+    assert_eq!(headers(&[9, 1, 1]), types([None; 4]));
+}
+
+/// `OP_IFindKey`: near the place of a key it finds an entry whose computed column is off by two units at most.
+fn seek_near_keys(bench: &mut Bench) {
+    let root = create_tree(&mut bench.machine, TreeKind::Index);
+    let key = || vec![ascending(Collation::Binary); 2];
+    let real = |units: u64| Value::Real(f64::from_bits(1.5_f64.to_bits() + units));
+    bench.rows(|routine| {
+        let cursor = index_at(routine, root, key(), 2);
+        for rowid in 0..60 {
+            push_insert_key(routine, cursor, &[real(rowid * 100), integer(rowid as i64)]);
+        }
+        push_insert_key(routine, cursor, &[text("a"), integer(100)]);
+    });
+    let mut seek = |computed: &[usize], value: Value, rowid: i64| {
+        bench.rows(|routine| {
+            let cursor = routine.index_cursor(index_source(Root::Page(root), key(), computed), 2);
+            let (key, if_none) = (load_all(routine, &[value, integer(rowid)]), routine.label());
+            routine.push(Instruction::SeekNearKey { cursor, key, if_none });
+            push_emit_entry(routine, cursor.into(), &[1]);
+            routine.place(if_none);
+        })
+    };
+    for rowid in [0, 5, 30, 59] {
+        for units in [0, 1, 2] {
+            assert_eq!(seek(&[0], real(rowid * 100 + units), rowid as i64), integers([rowid as i64]));
+        }
+        assert_eq!(seek(&[0], real(rowid * 100 + 3), rowid as i64), Rows::new());
+        assert_eq!(seek(&[0], real(rowid * 100 + 1), 99), Rows::new());
+        assert_eq!(seek(&[], real(rowid * 100 + 1), rowid as i64), Rows::new());
+    }
+    assert_eq!(seek(&[0], real(2998), 30), integers([30]));
+    assert_eq!(seek(&[0], text("b"), 100), Rows::new());
+}
+
+/// `OP_IdxRowid`: the last value of an entry, however many there are.
+fn read_entry_rowids(bench: &mut Bench) {
+    let mut rowid_of = |entry: &[Value]| {
+        bench.try_rows(|routine| {
+            let cursor = push_index(routine, &[]);
+            push_insert_key(routine, cursor, entry);
+            let (into, end, direction) = (routine.register(), routine.label(), Direction::Forwards);
+            routine.push(Instruction::EntryRowid { cursor, into });
+            push_emit(routine, into);
+            routine.push(Instruction::Step { cursor: cursor.into(), direction, to: end, counted_as: None });
+            routine.push(Instruction::EntryRowid { cursor, into });
+            push_emit(routine, into);
+            routine.place(end);
+        })
+    };
+    assert_eq!(rowid_of(&[text("a"), integer(300)]), Ok(vec![vec![integer(300)], vec![NULL]]));
+    assert_eq!(rowid_of(&[text("a"), integer(5), integer(1)]), Ok(vec![vec![integer(1)], vec![NULL]]));
+    assert_eq!(rowid_of(&[integer(5), text("a")]), Err(VmError::DamagedRecord(RecordError::MissingValue)));
+}
+
 /// Gives out the first column of every entry of an index of `push_index` in one row.
 fn push_emit_keys(routine: &mut RoutineBuilder, cursor: IndexCursor) {
     push_walk(routine, cursor, Direction::Forwards, |routine| push_emit_entry(routine, cursor.into(), &[0]));
@@ -1475,12 +1577,17 @@ fn check_and_vacuum(bench: &mut Bench) {
         let values = load_all(routine, &[integer(100), integer(1)]);
         let (budget, into) = (register_at(values, 0), register_at(values, 1));
         let count = routine.register();
-        let mut push_check = |routine: &mut RoutineBuilder, roots| {
-            routine.push(Instruction::CheckIntegrity { database: MAIN, roots, budget, into });
+        let mut push_check = |routine: &mut RoutineBuilder, roots: Vec<PageNumber>| {
+            let (scope, counts) = (IntegrityScope::Database, routine.registers(roots.len()));
+            routine.push(Instruction::CheckIntegrity { database: MAIN, roots, scope, budget, counts, into });
             push_emit(routine, values);
+            push_emit(routine, counts);
             routine.push(Instruction::PageCount { database: MAIN, into: count });
             push_emit(routine, count);
         };
+        let cursor = table_at(routine, root, 1);
+        push_insert_row(routine, cursor, 1, &[NULL]);
+        push_insert_row(routine, cursor, 2, &[NULL]);
         push_check(routine, vec![PageNumber::FIRST, root]);
         push_check(routine, vec![PageNumber::FIRST]);
         routine.push(Instruction::DropTree { database: MAIN, root: Root::Page(root), into });
@@ -1494,11 +1601,14 @@ fn check_and_vacuum(bench: &mut Bench) {
     });
     let expected = [
         vec![integer(100), NULL],
+        vec![integer(0), integer(2)],
         vec![integer(3)],
         vec![integer(98), text("max rootpage (1) disagrees with header (3)\nPage 3: never used")],
+        vec![integer(0)],
         vec![integer(3)],
         vec![text("gave a page back")],
         vec![integer(98), NULL],
+        vec![integer(0)],
         // The page of the pointer map goes with the last one it maps.
         vec![integer(1)],
     ];

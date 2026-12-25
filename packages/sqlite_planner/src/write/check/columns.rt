@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+
+//! The check of the values of a row against their columns: NOT NULL, and the types.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{Column, RowField};
+use rattlebell__sqlite_vm::{
+    Affinity, Condition, Instruction, Label, Register, StrictType, TreeCursor, ValueType,
+};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::check::{ColumnCheck, TypeCheck};
+use crate::write::check::messages::Messages;
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::{RowPlace, TableRow};
+
+/// Where the type of a value is known from.
+enum TypedValue {
+    /// The header of a record, which says it without a look at the value.
+    Stored {
+        cursor: TreeCursor,
+        column: usize,
+        /// What a record that ends before the column has there.
+        missing: Value,
+    },
+    /// The value itself, for a column that no record holds.
+    Computed(Register),
+}
+
+impl RoutineWriter<'_> {
+    /// Checks a column of a row. It has one message at most: NULL where that may not be, or else a wrong type.
+    pub(crate) fn check_column(
+        &mut self,
+        row: &TableRow,
+        check: &ColumnCheck,
+        messages: &Messages,
+    ) -> Result<(), PlanError> {
+        let table = &row.table.table;
+        let column = table.columns.get(check.column.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        let field = RowField::Column(check.column);
+        let value = self.code.register();
+        let typed = self.typed_value(row, check, column, value)?;
+        let (sound, wrong) = (self.code.label(), self.code.label());
+        let message = self.code.register();
+        if check.rejects_null {
+            let filled = if check.type_check.is_some() { self.code.label() } else { sound };
+            match &typed {
+                TypedValue::Stored { .. } => {
+                    // The header says that a value is a real where it is no number, which counts as NULL.
+                    let types = vec![ValueType::Integer, ValueType::Text, ValueType::Blob];
+                    self.jump_by_type(&typed, types, filled);
+                    self.write_field(row, field, value)?;
+                }
+                TypedValue::Computed(_) => {}
+            }
+            let condition = Condition::NoNull { registers: value.into() };
+            self.code.push(Instruction::JumpIf { condition, to: filled });
+            self.write_column_message(&[b"NULL value in "], row, column, message)?;
+            if check.type_check.is_some() {
+                self.code.push(Instruction::Jump { to: wrong });
+                self.code.place(filled);
+            }
+        }
+        match check.type_check {
+            None => {}
+            Some(TypeCheck::Strict) => {
+                self.jump_by_type(&typed, types_of(column.strict_type), sound);
+                let declared = column.declared_type.clone().unwrap_or_default();
+                let declared = declared.as_bytes().to_ascii_uppercase();
+                self.write_column_message(&[b"non-", &declared, b" value in "], row, column, message)?;
+            }
+            Some(TypeCheck::Text) => {
+                self.jump_by_type(&typed, vec![ValueType::Null, ValueType::Text, ValueType::Blob], sound);
+                self.write_column_message(&[b"NUMERIC value in "], row, column, message)?;
+            }
+            Some(TypeCheck::Numeric) => {
+                let types = vec![ValueType::Null, ValueType::Integer, ValueType::Real, ValueType::Blob];
+                self.jump_by_type(&typed, types, sound);
+                if matches!(typed, TypedValue::Stored { .. }) {
+                    self.write_field(row, field, value)?;
+                }
+                let affinities = vec![Affinity::Numeric];
+                self.code.push(Instruction::ApplyAffinity { registers: value.into(), affinities });
+                let types = vec![ValueType::Null, ValueType::Text, ValueType::Blob];
+                self.jump_by_type(&TypedValue::Computed(value), types, sound);
+                self.write_column_message(&[b"TEXT value in "], row, column, message)?;
+            }
+        }
+        self.code.place(wrong);
+        self.report(message, messages);
+        self.code.place(sound);
+        Ok(())
+    }
+
+    /// Where the type of a column stands. One that no record holds is computed into `value` first.
+    fn typed_value(
+        &mut self,
+        row: &TableRow,
+        check: &ColumnCheck,
+        column: &Column,
+        value: Register,
+    ) -> Result<TypedValue, PlanError> {
+        if !column.is_stored() {
+            self.write_field(row, RowField::Column(check.column), value)?;
+            return Ok(TypedValue::Computed(value));
+        }
+        let RowPlace::Cursor(record) = &row.place else { return Err(PlanErrorKind::Inconsistent.into()) };
+        let place = record.columns.get(check.column.position()).copied().flatten().ok_or(PlanErrorKind::Inconsistent)?;
+        let missing = self.missing_value(&row.table, check.column, column)?;
+        Ok(TypedValue::Stored { cursor: record.cursor, column: place, missing })
+    }
+
+    fn jump_by_type(&mut self, typed: &TypedValue, types: Vec<ValueType>, to: Label) {
+        self.code.push(match typed {
+            TypedValue::Stored { cursor, column, missing } => Instruction::JumpByColumnType {
+                cursor: *cursor,
+                column: *column,
+                missing: missing.clone(),
+                types,
+                to,
+            },
+            TypedValue::Computed(register) => {
+                Instruction::JumpIf { condition: Condition::HasType { register: *register, types }, to }
+            }
+        });
+    }
+
+    /// Writes what is wrong with a column, and its name behind that of the table.
+    fn write_column_message(
+        &mut self,
+        fault: &[&[u8]],
+        row: &TableRow,
+        column: &Column,
+        into: Register,
+    ) -> Result<(), PlanError> {
+        let names: [&[u8]; 3] = [row.table.table.name.as_bytes(), b".", column.name.as_bytes()];
+        self.write_message(&[fault, &names].concat(), into)
+    }
+}
+
+/// The types that the record of a STRICT table can hold for a column. An integer stands there for a real.
+fn types_of(strict_type: Option<StrictType>) -> Vec<ValueType> {
+    match strict_type {
+        None | Some(StrictType::Any) => {
+            vec![ValueType::Null, ValueType::Integer, ValueType::Real, ValueType::Text, ValueType::Blob]
+        }
+        Some(StrictType::Blob) => vec![ValueType::Null, ValueType::Blob],
+        Some(StrictType::Integer) => vec![ValueType::Null, ValueType::Integer],
+        Some(StrictType::Real) => vec![ValueType::Null, ValueType::Integer, ValueType::Real],
+        Some(StrictType::Text) => vec![ValueType::Null, ValueType::Text],
+    }
+}
