@@ -68,13 +68,15 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - complete what a planner asks of a statement (#31)
   - `BoundStep` has the variant `Nothing` for an INSERT of a trigger that the authorizer leaves out, which was not among
     the steps. `changes()` is 0 behind it.
-  - `RowCheck` has the fields `code`, a `RowCheckCode` with its `number`, and `is_condition_of_query`, whether SQLite
-    looks for the row with a query, whose constant parts are computed over an empty table too.
+  - `RowCheck` has the field `refused`, the `RefusedRows`, in place of `fault` and `message`: `Every` row, each that is
+    `Judged` by a fault, or each that is `Searched` for with a query, whose constant parts are computed over an empty
+    table too. The last one fails with the bare `SQLITE_CONSTRAINT` and has no message, the others fail with
+    `SQLITE_ERROR` and their message.
   - `DatabaseChange` has the field `is_only_statement`, whether no other statement of the connection may run. DROP COLUMN
     sets it also for a VIRTUAL column, for which `work` is empty.
   - `BoundCall` has the field `is_infix`, whether LIKE or its kin stands between the operands, and the method
-    `overloading_argument`, the argument whose virtual table can give a function of its own. `likeness` does not ask for
-    `is_infix`, as SQLite does not.
+    `overloading_argument`, the argument whose virtual table can give a function of its own. `x NOT LIKE y` counts as
+    not infix, since SQLite marks the NOT there. `likeness` does not ask for `is_infix`, as SQLite does not.
   - `PreparedStatement::row_programs` has the order of SQLite: an UPDATE and a DELETE have all their triggers first, the
     newest first whatever the time of each, then those of a replaced row, then the actions of foreign keys. The lists of
     `RowEffects` name them as before.
