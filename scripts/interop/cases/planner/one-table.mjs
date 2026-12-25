@@ -630,6 +630,26 @@ const rowsInEntries = {
   ],
 };
 
+// The values of a row that is compared more than once are looked for in the entry with the marks around them, those of
+// another row without them. exprCodeVector in expr.c.
+const comparedRows = {
+  name: 'a row with a marked value of an index',
+  setup: [
+    'CREATE TABLE t(a, b, c)',
+    `CREATE INDEX ti ON t((${marked}), a)`,
+    'CREATE INDEX tj ON t((typeof(c)), a)',
+    "INSERT INTO t VALUES (1, 2, 'x'), (2, 3, 4), (NULL, 2, NULL)",
+  ],
+  statements: ['ti', 'tj'].flatMap((index) => [marked, 'typeof(c)'].flatMap((value) => [
+    `CASE (a, ${value}) WHEN (1, 'TEXT') THEN 1 END`,
+    `CASE (a, ${value}) WHEN (1, 'TEXT') THEN 1 WHEN (2, 'integer') THEN 2 ELSE 3 END`,
+    `CASE (1, 'text') WHEN (a, ${value}) THEN 1 END`,
+    `CASE ${value} WHEN 'TEXT' THEN 1 END`,
+    `(a, ${value}) BETWEEN (1, 'a') AND (2, 'z')`,
+    `(a, ${value}) = (1, 'TEXT')`,
+  ].map((result) => `SELECT ${result} FROM t INDEXED BY ${index}`))),
+};
+
 // An entry keeps no subtype, so a call that asks for one computes the JSON anew, also through what hands it on.
 // resolveSetOneExprSubtypeArg in resolve.c.
 const subtypes = {
@@ -688,7 +708,7 @@ const rowidsBehindKeys = {
 
 const topics = [
   rowids, indexed, ranges, orders, coverings, expressions, marks, keyed, ...statistics, impossible, failing,
-  convertedTwice, nestedFilters, simplified, rowsInEntries, subtypes, untrue, rowidsBehindKeys,
+  convertedTwice, nestedFilters, simplified, rowsInEntries, comparedRows, subtypes, untrue, rowidsBehindKeys,
 ];
 
 export const plannerOneTableCases = createPlannerCases(83600, topics);
