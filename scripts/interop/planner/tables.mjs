@@ -1,8 +1,10 @@
-import { buildEdgeValues, collations, encodeText, pickOperand, toSqlLiteral } from '../values.mjs';
+import { buildEdgeValues, collations, encodeText, pickOperand } from '../values.mjs';
+import { writeWord } from './expressions.mjs';
 
-// A table made from a seed: { name, keys, columns, setup }. keys holds each name by which a statement reaches the
-// rowid or the first column of the key, in the order of which the rows stand. setup holds the statements by which
-// sqlite3 makes and fills it. No table has a further index.
+// A table made from a seed: { name, source, keys, columns, setup, isStrict }. keys holds each name by which a statement
+// reaches the rowid or the first column of the key, in the order of which the rows stand. source is how a statement names
+// the table to read it. setup holds the statements by which sqlite3 makes and fills it. A column is { name, type,
+// isRowid, isGenerated }.
 
 const MOST_ROWS = 12;
 
@@ -46,27 +48,30 @@ const pickStoredValue = (random, encoding) =>
     () => pickOperand(random, encoding),
   ]);
 
-  return toSqlLiteral(pick());
+  return writeWord(pick(), encoding);
+};
+
+// A value that the column takes, unless a constraint refuses it.
+export const writeStoredValue = (random, table, column, encoding) =>
+{
+  const value = pickStoredValue(random, encoding);
+
+  if (column.isRowid)
+  {
+    return `${random.pickBelow(40) - 20}`;
+  }
+
+  // A STRICT table refuses a value of another type.
+  return table.isStrict && column.type !== 'ANY' ? `CAST(${value} AS ${column.type})` : value;
 };
 
 const buildInsert = (random, table, encoding) =>
 {
   const values = table.columns
     .filter((column) => !column.isGenerated)
-    .map((column) =>
-    {
-      const value = pickStoredValue(random, encoding);
+    .map((column) => writeStoredValue(random, table, column, encoding));
 
-      if (column.isRowid)
-      {
-        return `${random.pickBelow(40) - 20}`;
-      }
-
-      // A STRICT table refuses a value of another type.
-      return table.isStrict && column.type !== 'ANY' ? `CAST(${value} AS ${column.type})` : value;
-    });
-
-  // A row whose key is there already, or is NULL, is left out.
+  // A row that a constraint refuses is left out.
   return `INSERT OR IGNORE INTO ${table.name} VALUES(${values.join(', ')})`;
 };
 
@@ -143,7 +148,71 @@ const buildKey = (random, columns) =>
   return { columns: columns, keys: [name], constraints: [constraint], options: ['WITHOUT ROWID'] };
 };
 
-export const buildTable = (random, encoding) =>
+const writeClause = (random) =>
+{
+  const action = random.pickFrom(['ABORT', 'ROLLBACK', 'FAIL', 'IGNORE', 'REPLACE', 'REPLACE']);
+
+  return random.pickBelow(3) === 0 ? ` ON CONFLICT ${action}` : '';
+};
+
+const writeColumnConstraint = (random, column) =>
+{
+  if (column.isRowid)
+  {
+    return `${writeClause(random)}${random.pickFrom(['', ' AUTOINCREMENT'])}`;
+  }
+
+  // A generated column takes no DEFAULT.
+  const defaultTexts = column.isGenerated ? [''] : ['', ' DEFAULT 5', " DEFAULT ''"];
+
+  return random.pickFrom([
+    () => '',
+    () => '',
+    () => ` UNIQUE${writeClause(random)}`,
+    () => `${random.pickFrom(defaultTexts)} NOT NULL${writeClause(random)}`,
+    () => ` CHECK (${random.pickFrom(conditions)(column.name)})`,
+  ])();
+};
+
+const conditions = [
+  (column) => `typeof(${column}) <> 'blob'`,
+  (column) => `${column} IS NOT 3`,
+  (column) => `length(${column}) < 9`,
+  (column) => `${column} IS NOT NULL`,
+];
+
+const writeIndexTerm = (random, columns) =>
+{
+  const { name } = random.pickFrom(columns);
+  const value = random.pickBelow(3) === 0 ? `(${random.pickFrom(generatedExpressions)(name)})` : name;
+
+  return `${value}${collate(random)}${random.pickFrom(['', ' DESC'])}`;
+};
+
+const buildIndex = (random, table, place) =>
+{
+  const terms = Array.from({ length: 1 + random.pickBelow(3) }, () => writeIndexTerm(random, table.columns));
+  const { name } = random.pickFrom(table.columns);
+  const filter = random.pickBelow(3) === 0 ? ` WHERE ${random.pickFrom(conditions)(name)}` : '';
+  const kind = random.pickFrom(['', 'UNIQUE ']);
+
+  return `CREATE ${kind}INDEX i${place} ON ${table.name}(${terms.join(', ')})${filter}`;
+};
+
+// The same with constraints, and with further indexes, which a statement goes past.
+export const buildConstrainedTable = (random, encoding) =>
+{
+  return buildTable(random, encoding, {
+    constrain: (columns) => columns.map((column) =>
+      ({ ...column, end: `${column.end}${writeColumnConstraint(random, column)}` })),
+    buildIndexes: (table) => Array.from({ length: random.pickBelow(3) }, (_, i) => buildIndex(random, table, i)),
+    writeSource: (name) => `${name} NOT INDEXED`,
+  });
+};
+
+const plainParts = { constrain: (columns) => columns, buildIndexes: () => [], writeSource: (name) => name };
+
+export const buildTable = (random, encoding, { constrain, buildIndexes, writeSource } = plainParts) =>
 {
   const isStrict = random.pickBelow(4) === 0;
   const stored = columnNames.slice(0, 2 + random.pickBelow(3)).map((name) =>
@@ -152,16 +221,20 @@ export const buildTable = (random, encoding) =>
   const generated = random.pickBelow(3) === 0
     ? [buildGeneratedColumn(random, columnNames[stored.length], key.columns, isStrict)]
     : [];
-  const table = { name: random.pickFrom(['t', '"t 1"']), isStrict: isStrict, columns: [...key.columns, ...generated] };
+  const columns = constrain([...key.columns, ...generated]);
+  const table = { name: random.pickFrom(['t', '"t 1"']), isStrict: isStrict, columns: columns };
   const options = [...key.options, ...(isStrict ? ['STRICT'] : [])];
   const creation = buildCreation(table, key.constraints, options);
+  const indexes = buildIndexes(table);
   const inserts = buildInserts(random, table, encoding);
   const addition = buildAddition(random, table, encoding);
 
   return {
     name: table.name,
+    source: writeSource(table.name),
     keys: key.keys,
-    columns: addition.columns.map((column) => column.name),
-    setup: [creation, ...inserts, ...addition.setup],
+    columns: addition.columns,
+    isStrict: isStrict,
+    setup: [creation, ...indexes, ...inserts, ...addition.setup],
   };
 };

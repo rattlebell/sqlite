@@ -1,0 +1,250 @@
+#![dialect(Rust)]
+
+//! The checks of a new row, as its plan lists them. `sqlite3GenerateConstraintChecks` in `insert.c`.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_functions::SchemaPlace;
+use rattlebell__sqlite_schema::{BoundIndex, BoundTable, ColumnIndex, IndexOrigin, IndexPosition, IndexValue};
+use rattlebell__sqlite_vm::{
+    Condition, ConflictClause, ConflictResolution, ConstraintKind, Failure, Instruction, Label, Register, SeekBound,
+    TreeCursor,
+};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::change::{CheckPosition, NullAction, RowCheck, RowChecks};
+use crate::write::change::row::{entry_affinities, NewRecords};
+use crate::write::change::target::{OpenedTable, RowKeyValues};
+use crate::write::expression::Jump;
+use crate::write::record::entry_terms;
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::{Definition, RowPlace, RowRegisters, TableRow};
+
+/// A row that a statement wants to put into a table.
+pub(crate) struct NewRow<'w> {
+    pub(crate) target: &'w OpenedTable,
+    pub(crate) registers: &'w RowRegisters,
+    /// The row that it takes the place of, in an UPDATE.
+    pub(crate) old: Option<RowKeyValues>,
+    /// Where the statement goes on without it.
+    pub(crate) skipped: Label,
+}
+
+/// A constraint as the message names it.
+struct BrokenConstraint {
+    kind: ConstraintKind,
+    detail: String,
+}
+
+impl NewRow<'_> {
+    fn table(&self) -> &BoundTable {
+        &self.target.table
+    }
+
+    fn as_row(&self) -> TableRow {
+        TableRow { table: self.target.table.clone(), place: RowPlace::Registers(self.registers.clone()) }
+    }
+}
+
+impl RoutineWriter<'_> {
+    /// Checks a new row whose given columns and rowid stand in their registers, and makes its records.
+    pub(crate) fn check_row(&mut self, row: &NewRow<'_>, checks: &RowChecks) -> Result<NewRecords, PlanError> {
+        let mut entries = vec![None; row.table().indexes.len()];
+        for check in &checks.steps {
+            match check {
+                RowCheck::ComputeGenerated => self.compute_generated(row)?,
+                RowCheck::NotNull { column, if_null } => self.check_not_null(row, *column, if_null)?,
+                RowCheck::Convert => self.convert_columns(row.table(), row.registers, true)?,
+                RowCheck::Condition { check, if_broken } => self.check_condition(row, *check, *if_broken)?,
+                RowCheck::Rowid { if_taken } => self.check_rowid(row, *if_taken)?,
+                RowCheck::Entry { index, if_taken } => {
+                    let entry = entries.get_mut(index.position()).ok_or(PlanErrorKind::Inconsistent)?;
+                    *entry = self.make_entry(row, *index, *if_taken)?;
+                }
+            }
+        }
+        Ok(NewRecords { entries, row: self.make_row_record(row.table(), row.registers) })
+    }
+
+    /// `sqlite3ComputeGeneratedColumns`.
+    fn compute_generated(&mut self, row: &NewRow<'_>) -> Result<(), PlanError> {
+        self.convert_columns(row.table(), row.registers, false)?;
+        let own_row = row.as_row();
+        for column in self.statement.definitions.order_in_new_row(row.table()) {
+            self.write_generated(&own_row, column, row.registers.column(column)?)?;
+        }
+        Ok(())
+    }
+
+    fn check_not_null(
+        &mut self,
+        row: &NewRow<'_>,
+        column: ColumnIndex,
+        if_null: &NullAction,
+    ) -> Result<(), PlanError> {
+        let register = row.registers.column(column)?;
+        let sound = self.code.label();
+        self.code.push(Instruction::JumpIf {
+            condition: Condition::NoNull { registers: register.into() },
+            to: sound,
+        });
+        match if_null {
+            NullAction::Default(default) => self.write_value(default, register)?,
+            NullAction::Refuse(resolution) => {
+                let detail = self.column_name(row.table(), column)?;
+                self.refuse(row, *resolution, BrokenConstraint { kind: ConstraintKind::NotNull, detail });
+            }
+        }
+        self.code.place(sound);
+        Ok(())
+    }
+
+    fn check_condition(
+        &mut self,
+        row: &NewRow<'_>,
+        check: CheckPosition,
+        if_broken: ConflictResolution,
+    ) -> Result<(), PlanError> {
+        let condition = row.table().checks.get(check.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        if !self.statement.definitions.has_condition(row.table(), check)? {
+            return Ok(());
+        }
+        let holds = self.code.label();
+        let definition = Definition { row: row.as_row(), place: SchemaPlace::Check };
+        let jump = Jump { when: true, if_null: true, to: holds };
+        self.write_defined(condition, definition, |writer, condition| writer.jump(condition, jump))?;
+        let declared = row.table().table.checks.get(check.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        let label = declared.label();
+        self.statement.definitions.count_bytes(label.as_bytes().len())?;
+        let detail = label.to_string();
+        self.refuse(row, if_broken, BrokenConstraint { kind: ConstraintKind::Check, detail });
+        self.code.place(holds);
+        Ok(())
+    }
+
+    fn check_rowid(&mut self, row: &NewRow<'_>, if_taken: ConflictResolution) -> Result<(), PlanError> {
+        let (TreeCursor::Table(cursor), Some(rowid)) = (row.target.rows, row.registers.rowid) else {
+            return Err(PlanErrorKind::Inconsistent.into());
+        };
+        let free = self.code.label();
+        if let Some(old) = row.old {
+            self.jump_if_same_row(row.table(), RowKeyValues::Rowid(rowid), old, free)?;
+        }
+        self.code.push(Instruction::SeekRow { cursor, bound: SeekBound::Equal, rowid, if_none: free });
+        match if_taken {
+            // The new row takes the place of the other one, whose entries alone have to go.
+            ConflictResolution::Replace => self.remove_entries(row.target, |_| true)?,
+            _ => {
+                let broken = self.rowid_constraint(row.table())?;
+                self.refuse(row, if_taken, broken);
+            }
+        }
+        self.code.place(free);
+        Ok(())
+    }
+
+    /// Makes the entry of an index, and gives the register of its record. No other row may have its key, unless that
+    /// holds a NULL.
+    fn make_entry(
+        &mut self,
+        row: &NewRow<'_>,
+        place: IndexPosition,
+        if_taken: Option<ConflictResolution>,
+    ) -> Result<Option<Register>, PlanError> {
+        let (index, cursor) = row.target.index(place)?;
+        let into = self.code.register();
+        if index.filter.is_some() {
+            self.code.push(Instruction::Load { value: Value::Null, into: into.into() });
+        }
+        let free = self.code.label();
+        let column_count = entry_terms(&index.index).count();
+        if let Some(values) = self.write_entry(&row.as_row(), place, column_count, free)? {
+            let affinities = Some(entry_affinities(row.table(), index));
+            self.code.push(Instruction::MakeRecord { values, affinities, into });
+            if let Some(if_taken) = if_taken {
+                let key = values.part(0, index.index.key.len()).ok_or(PlanErrorKind::Inconsistent)?;
+                let condition = Condition::AnyNull { registers: key };
+                self.code.push(Instruction::JumpIf { condition, to: free });
+                self.code.push(Instruction::SeekKey { cursor, bound: SeekBound::Equal, key, if_none: free });
+                let other = self.read_key_of_entry(row.target, index, cursor)?;
+                if let Some(old) = row.old {
+                    self.jump_if_same_row(row.table(), other, old, free)?;
+                }
+                match if_taken {
+                    ConflictResolution::Replace => self.replace_row(row.target, other, place)?,
+                    _ => {
+                        let broken = self.key_constraint(row.table(), index)?;
+                        self.refuse(row, if_taken, broken);
+                    }
+                }
+            }
+        }
+        self.code.place(free);
+        Ok(Some(into))
+    }
+
+    /// Passes a row over that breaks a constraint, or ends the statement.
+    fn refuse(&mut self, row: &NewRow<'_>, resolution: ConflictResolution, broken: BrokenConstraint) {
+        match resolution.clause_of_broken_constraint() {
+            Some(clause) => self.fail(clause, broken),
+            None => self.code.push(Instruction::Jump { to: row.skipped }),
+        }
+    }
+
+    fn fail(&mut self, clause: ConflictClause, broken: BrokenConstraint) {
+        let failure = Failure::Constraint { kind: broken.kind, detail: Some(broken.detail) };
+        self.code.push(Instruction::Fail { clause, failure });
+    }
+
+    /// Ends the statement because a rowid is taken. `sqlite3RowidConstraint` in `build.c`.
+    pub(crate) fn fail_by_rowid(&mut self, table: &BoundTable, clause: ConflictClause) -> Result<(), PlanError> {
+        let broken = self.rowid_constraint(table)?;
+        self.fail(clause, broken);
+        Ok(())
+    }
+
+    fn rowid_constraint(&mut self, table: &BoundTable) -> Result<BrokenConstraint, PlanError> {
+        if let Some(alias) = table.table.rowid_alias() {
+            let detail = self.column_name(table, alias)?;
+            return Ok(BrokenConstraint { kind: ConstraintKind::PrimaryKey, detail });
+        }
+        let name = &table.table.name;
+        self.statement.definitions.count_bytes(name.as_bytes().len())?;
+        Ok(BrokenConstraint { kind: ConstraintKind::Rowid, detail: format!("{}.rowid", name) })
+    }
+
+    /// `sqlite3UniqueConstraint` in `build.c`.
+    fn key_constraint(&mut self, table: &BoundTable, bound: &BoundIndex) -> Result<BrokenConstraint, PlanError> {
+        let index = &bound.index;
+        let mut columns = Vec::with_capacity(index.key.len());
+        for term in &index.key {
+            match &term.value {
+                IndexValue::Column(column) => columns.push(*column),
+                IndexValue::Rowid | IndexValue::Expression(_) => {
+                    self.statement.definitions.count_bytes(index.name.as_bytes().len())?;
+                    let name = index.name.to_string().replace('\'', "''");
+                    return Ok(BrokenConstraint { kind: kind_of(bound), detail: format!("index '{}'", name) });
+                }
+            }
+        }
+        let names = columns.into_iter().map(|column| self.column_name(table, column));
+        let names = names.collect::<Result<Vec<_>, _>>()?;
+        Ok(BrokenConstraint { kind: kind_of(bound), detail: names.join(", ") })
+    }
+
+    /// A column as the messages name it.
+    fn column_name(&mut self, table: &BoundTable, column: ColumnIndex) -> Result<String, PlanError> {
+        let table = &table.table;
+        let column = table.columns.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        for name in [&table.name, &column.name] {
+            self.statement.definitions.count_bytes(name.as_bytes().len())?;
+        }
+        Ok(format!("{}.{}", table.name, column.name))
+    }
+}
+
+fn kind_of(bound: &BoundIndex) -> ConstraintKind {
+    match bound.index.origin {
+        IndexOrigin::PrimaryKey => ConstraintKind::PrimaryKey,
+        IndexOrigin::Statement | IndexOrigin::Unique => ConstraintKind::Unique,
+    }
+}
