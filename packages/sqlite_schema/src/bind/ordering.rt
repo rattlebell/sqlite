@@ -4,6 +4,7 @@
 //! `resolveOrderGroupBy` and `resolveCompoundOrderBy` in `resolve.c`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_syntax::{
@@ -16,8 +17,10 @@ use crate::bind::literal::number_value;
 use crate::bind::query::{BoundPart, ExpandedCoreKind, ExpandedSelect, Nested};
 use crate::bind::star::ExpandedColumn;
 use crate::binder::{Binder, NameTarget, NamedResult, Place, Scope};
+use crate::bound::comparison::ValueType;
 use crate::bound::expression::{
-    is_small, BoundColumn, BoundExpression, BoundExpressionKind, BoundWindowCall, ExpressionCollation, SortOrder,
+    is_small, BoundCollation, BoundColumn, BoundExpression, BoundExpressionKind, BoundWindowCall, ExpressionCollation,
+    SortOrder,
 };
 use crate::bound::likeness::Likeness;
 use crate::bound::query::{GroupTerm, OrderedValue, ResultOrder};
@@ -40,21 +43,6 @@ enum GroupedValue {
         /// Whether an aggregate over the rows of the query is written in it, and does not come from an alias.
         writes_aggregate: bool,
     },
-}
-
-/// What a term of ORDER BY means.
-struct OrderedTerm {
-    value: OrderedValue,
-    /// As `ResultOrder::is_collated`.
-    is_collated: bool,
-}
-
-impl OrderedTerm {
-    /// A term that is the result at this place, from 0, by its number, its alias, or a query of the compound.
-    fn of_result(term: &OrderingTerm, result: usize) -> OrderedTerm {
-        let is_collated = declared_collation(&term.expression).is_some();
-        OrderedTerm { value: OrderedValue::Result(ColumnIndex::new(result)), is_collated }
-    }
 }
 
 impl<'a> Binder<'a> {
@@ -91,7 +79,7 @@ impl<'a> Binder<'a> {
         &mut self,
         terms: &'a [OrderingTerm],
         columns: &[ExpandedColumn<'a>],
-    ) -> Nested<Vec<OrderedTerm>> {
+    ) -> Nested<Vec<OrderedValue>> {
         let maximum = self.results().len();
         let mut bound = Vec::with_capacity(terms.len());
         for (place, term) in terms.iter().enumerate() {
@@ -103,16 +91,14 @@ impl<'a> Binder<'a> {
             if let (Some(result), Some(name)) = (named, bare_name(written)) {
                 let target = self.scopes.last().and_then(|scope| star_target(scope, columns, result));
                 self.note_star_name(name, target);
-                bound.push(OrderedTerm::of_result(term, result));
+                bound.push(result_of_term(term, result));
             } else {
                 let number = self.numbered_result(OrderedClause::OrderBy, place, written, HIGHEST_NUMBER, maximum)?;
                 bound.push(match number {
-                    Some(result) => OrderedTerm::of_result(term, result),
+                    Some(result) => result_of_term(term, result),
                     None => {
                         let expression = self.bind_clause(&term.expression)?;
-                        // The COLLATE can also come from the alias of a query around this one.
-                        let is_collated = expression.is_collated();
-                        OrderedTerm { value: self.result_or_expression(expression), is_collated }
+                        self.result_or_expression(expression)
                     }
                 });
             }
@@ -123,7 +109,8 @@ impl<'a> Binder<'a> {
     /// An expression, or the result that is the same.
     fn result_or_expression(&self, expression: Box<BoundExpression>) -> OrderedValue {
         match self.last_result_like(&expression) {
-            Some(result) => OrderedValue::Result(result),
+            // The COLLATE can also come from the alias of a query around this one.
+            Some(column) => OrderedValue::Result { column, is_collated: repeated_collation(&expression).is_some() },
             None => OrderedValue::Expression(*expression),
         }
     }
@@ -135,24 +122,30 @@ impl<'a> Binder<'a> {
     }
 
     /// The terms of ORDER BY, of which the values are bound.
-    fn order_results(&mut self, terms: &[OrderingTerm], bound: Vec<OrderedTerm>) -> Nested<Vec<ResultOrder>> {
+    fn order_results(&mut self, terms: &[OrderingTerm], bound: Vec<OrderedValue>) -> Nested<Vec<ResultOrder>> {
         if terms.len() > self.column_limit() {
             return Err(Box::new(ParseErrorKind::TooManyOrderingTerms.into()));
         }
         let mut order_by = Vec::with_capacity(terms.len());
-        for (place, (term, ordered)) in terms.iter().zip(bound).enumerate() {
-            let own = match &ordered.value {
+        let mut highest_copy = 0;
+        for (place, (term, value)) in terms.iter().zip(bound).enumerate() {
+            let own = match &value {
                 OrderedValue::Expression(expression) => expression.collation.clone(),
-                OrderedValue::Result(column) => {
+                OrderedValue::Result { column, is_collated } => {
                     let results = self.results();
                     let result = results.get(column.position()).ok_or_else(|| {
                         SchemaError::from(out_of_range(OrderedClause::OrderBy, place, results.len()))
                     })?;
+                    if *is_collated {
+                        highest_copy = highest_copy.max(result.collated_height());
+                    }
                     result.expression.collation.clone()
                 }
             };
-            order_by.push(self.result_order(term, ordered, own.as_ref()));
+            order_by.push(self.result_order(term, value, added_collation(&term.expression), own.as_ref()));
         }
+        // SQLite goes on behind a copy that is too high, and shows any other fault it then comes by.
+        self.check_height(highest_copy)?;
         self.count_named_results(&order_by)?;
         Ok(order_by)
     }
@@ -165,7 +158,7 @@ impl<'a> Binder<'a> {
         }
         let mut counts: BTreeMap<ColumnIndex, u32> = BTreeMap::new();
         for term in order_by {
-            if let OrderedValue::Result(column) = term.value {
+            if let OrderedValue::Result { column, .. } = term.value {
                 *counts.entry(column).or_default() += 1;
             }
         }
@@ -231,32 +224,37 @@ impl<'a> Binder<'a> {
         }
         let mut group_by = Vec::with_capacity(terms.len());
         let mut has_aggregate = false;
+        let mut highest_copy = 0;
         for (place, (written, term)) in terms.iter().zip(bound).enumerate() {
-            let (expression, result, is_marked) = match term {
+            let (expression, result, is_collated, is_marked) = match term {
                 GroupedValue::Result(result) => {
-                    let is_whole = !matches!(written.kind, ExpressionKind::Collate { .. });
-                    (self.copy_to_group(written, result, place)?, Some(ColumnIndex::new(result)), is_whole)
+                    let is_collated = added_collation(written).is_some();
+                    let expression = self.copy_to_group(written, result, place)?;
+                    (expression, Some(ColumnIndex::new(result)), is_collated, !is_collated)
                 }
                 GroupedValue::Expression { expression, writes_aggregate } => {
                     has_aggregate |= writes_aggregate;
                     let result = self.last_result_like(&expression);
-                    let is_doubled = expression.is_collated() && result.is_some();
-                    let own = expression.collation.clone().filter(|_| is_doubled);
                     // SQLite writes the COLLATE of the term around its copy of the result, which has it already, and so
                     // takes the two for different expressions. `resolveAlias` in `resolve.c`.
-                    let expression = match own {
-                        Some(own) => expression.collated(own.collation),
+                    let doubled = repeated_collation(&expression).filter(|_| result.is_some()).cloned();
+                    let is_collated = doubled.is_some();
+                    let expression = match doubled {
+                        Some(collation) => expression.collated(collation),
                         None => *expression,
                     };
-                    (expression, result, bare_name(written).is_some())
+                    (expression, result, is_collated, bare_name(written).is_some())
                 }
             };
+            let copied = result.filter(|_| is_collated).and_then(|result| self.results().get(result.position()));
+            highest_copy = highest_copy.max(copied.map_or(0, |copied| copied.collated_height()));
             has_aggregate |= is_marked && self.own_aggregate(&expression).is_some();
             group_by.push((expression, result));
         }
         if has_aggregate {
             return Err(QueryFault::AggregateInGroupBy.into());
         }
+        self.check_height(highest_copy)?;
         let terms = group_by.into_iter().map(|(expression, result)| {
             let term = self.sort_term(expression, Direction::Ascending, None);
             GroupTerm { term, result }
@@ -284,13 +282,13 @@ impl<'a> Binder<'a> {
             let kind = NameFault::MisusedFunction { class: FunctionClass::Window, function }.into();
             self.note_late_fault(SchemaError { kind, offset: call.offset });
         }
-        let Some(collation) = self.written_collation(written) else {
+        let Some(name) = added_collation(written) else {
             return Ok(expression);
         };
         if let Some(function) = self.own_aggregate(&expression) {
             self.note_late_fault(SchemaError { kind: NameFault::MisusedAggregate { function }.into(), offset });
         }
-        Ok(expression.collated(collation.collation))
+        Ok(expression.collated(self.collation(name)))
     }
 
     /// The name of an aggregate in an expression that goes over the rows of the innermost query.
@@ -305,11 +303,13 @@ impl<'a> Binder<'a> {
     }
 
     /// The ORDER BY of a compound, each term of which has to be a result of one of its queries. The leftmost query that
-    /// has it counts.
+    /// has it counts. `outer_types` are the types that the columns have for the query around the compound, as
+    /// `BoundSelect::is_ordered_outside` says, or `None` for a compound that is ordered by itself.
     pub(crate) fn bind_compound_order(
         &mut self,
         expanded: &ExpandedSelect<'a>,
         parts: &mut [BoundPart],
+        outer_types: Option<&[ValueType]>,
     ) -> Result<Vec<ResultOrder>, SchemaError> {
         let terms = expanded.order_by;
         if terms.len() > self.column_limit() {
@@ -349,8 +349,18 @@ impl<'a> Binder<'a> {
         let mut order_by = Vec::with_capacity(terms.len());
         for (place, (term, result)) in terms.iter().zip(found).enumerate() {
             let result = result.ok_or(QueryFault::UnmatchedTerm { term: place + 1 })?;
-            let ordered = OrderedTerm::of_result(term, result);
-            order_by.push(self.result_order(term, ordered, compound_collation(parts, result)));
+            let declared = declared_collation(&term.expression);
+            let (written, own) = match outer_types {
+                // The query around the compound orders by a copy of its own column, which has the collation of the
+                // first query. It gets that of the compound only where no COLLATE stands around the term.
+                // `sqlite3ConvertedOrderByColl` in `select.c`.
+                Some(types) if declared.is_some() => {
+                    let own = types.get(result).and_then(|column| column.collation.as_ref());
+                    (added_collation(&term.expression), own)
+                }
+                _ => (declared, compound_collation(parts, result)),
+            };
+            order_by.push(self.result_order(term, result_of_term(term, result), written, own));
         }
         Ok(order_by)
     }
@@ -431,23 +441,17 @@ impl<'a> Binder<'a> {
         self.environment.settings.limits.get(Limit::Columns) as usize
     }
 
-    /// The collation that COLLATE gives a term.
-    fn written_collation(&mut self, term: &Expression) -> Option<ExpressionCollation> {
-        let name = declared_collation(term)?;
-        Some(ExpressionCollation { collation: self.collation(name), is_explicit: true })
-    }
-
-    /// How a term of ORDER BY sorts: by the collation that is written around it, or else by its `own` one.
+    /// How a term of ORDER BY sorts: by the collation that is `written` around it, or else by its `own` one.
     fn result_order(
         &mut self,
         term: &OrderingTerm,
-        OrderedTerm { value, is_collated }: OrderedTerm,
+        value: OrderedValue,
+        written: Option<&Text>,
         own: Option<&ExpressionCollation>,
     ) -> ResultOrder {
-        let written = self.written_collation(&term.expression);
+        let written = written.map(|name| ExpressionCollation { collation: self.collation(name), is_explicit: true });
         let collation = self.used_collation(written.as_ref().or(own));
-        let order = SortOrder { collation, direction: term.direction, nulls: term.nulls };
-        ResultOrder { value, order, is_collated }
+        ResultOrder { value, order: SortOrder { collation, direction: term.direction, nulls: term.nulls } }
     }
 
     /// Notes the column that a term means through the star that gives it, for ALTER TABLE. `resolveRenameStarTerm`.
@@ -456,6 +460,26 @@ impl<'a> Binder<'a> {
             self.note_name(name.span(), || target);
         }
     }
+}
+
+/// A term of ORDER BY that is the result at this place, from 0, by its number, its alias, or a query of the compound.
+fn result_of_term(term: &OrderingTerm, result: usize) -> OrderedValue {
+    let is_collated = added_collation(&term.expression).is_some();
+    OrderedValue::Result { column: ColumnIndex::new(result), is_collated }
+}
+
+/// The name of the collation that SQLite writes around the copy of a result that it puts in the place of a term: that
+/// of the outermost COLLATE. It writes none for an empty name, and the copy then compares as the result does, whatever
+/// COLLATE stands further inside. `sqlite3ExprAddCollateToken` in `expr.c`.
+fn added_collation(term: &Expression) -> Option<&Text> {
+    declared_collation(term).filter(|name| !name.as_bytes().is_empty())
+}
+
+/// `added_collation` of a term that is bound, and the same as a result. The copy of that has the COLLATE already, and
+/// gets it once more.
+fn repeated_collation(term: &BoundExpression) -> Option<&Arc<BoundCollation>> {
+    let collation = term.collation.as_ref().filter(|_| term.is_collated())?;
+    Some(&collation.collation).filter(|collation| !collation.name.as_bytes().is_empty())
 }
 
 /// The fault of the term at this place, from 0, whose number no result has.
