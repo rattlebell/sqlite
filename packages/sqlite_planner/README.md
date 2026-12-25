@@ -201,6 +201,8 @@ the whole key that they work with.
   is the same. `notused` is 0, where SQLite shows the cost that it estimates for a loop.
 - **EXPLAIN of a PRAGMA** does nothing. SQLite sets some of them already as it prepares them, so
   `EXPLAIN PRAGMA foreign_keys = ON` sets it there.
+- **A half-read EXPLAIN** stands in nobody's way, since it uses no database. In SQLite one of a statement that would use
+  a database counts as a reader, so a DROP TABLE beside it is refused with `database table is locked`.
 - **The opcodes** are those of `sqlite_vm`, and so are their operands, their number, their order, and their addresses,
   which begin anew with each routine. Within one expression, how often a function is called and which error comes first
   follow SQLite. Over the rows of a query both also depend on the first and the third point here.
