@@ -150,8 +150,9 @@ What a planner does with a bound statement:
 - `BoundExpression::on` is the `OnClause` of what is written in an ON: that of an `Inner` join, or of an `Outer` one,
   whose numbers decide no AND and no OR either. What an alias brings into an ON has none. SQLite takes it for a part of
   WHERE, so that `SELECT u.x = t.a AS n FROM t LEFT JOIN u ON n` has no row for a `t` without a match. A planner that
-  makes a LEFT JOIN an inner one marks its ON anew as `Inner`, but for the lists of a row, of IN, of BETWEEN, and of
-  CASE, into which SQLite does not look, and all of the arguments of a function that is joined so.
+  makes a LEFT JOIN an inner one marks its ON anew as `Inner`, but leaves the lists of a row, of IN, of BETWEEN, and of
+  CASE as they are, since SQLite does not look into them. The arguments of a function behind an outer join are `Outer`
+  too, with what an alias brings along. Where such a join becomes an inner one, all of them is `Inner`, every list too.
 - `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
   an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
 - `BoundUpdate::changed` and `BoundUpsertUpdate::changed` are the `ChangedColumns`: which columns get a new value, the
@@ -390,7 +391,9 @@ limit. Beside them:
   aggregate over the rows of an INSERT, an UPDATE, a DELETE, or a RETURNING, as in
   `UPDATE t SET b = 1 WHERE (SELECT 0 AND count(t.a) FROM u)`, for one within an argument of another aggregate, and in
   the ON of a LEFT JOIN that is an inner one because of WHERE, as in
-  `SELECT max(b) FROM t LEFT JOIN u ON 1 + (0 AND count(*)) WHERE x = 1`.
+  `SELECT max(b) FROM t LEFT JOIN u ON 1 + (0 AND count(*)) WHERE x = 1`. The other way round, what an alias brings
+  into an argument of a function behind a LEFT, RIGHT, or FULL JOIN is taken here with such a constant beside it, as in
+  `SELECT 1 OR (1, 2) AS n FROM t LEFT JOIN json_each(n)`, where SQLite computes both sides and refuses it.
 - **A foreign key that names `sqlite_master`** hinders no change of the schema here. With `PRAGMA foreign_keys` on, SQLite
   refuses with `foreign key mismatch` each one that removes a row there or writes a column of the key.
 - **A fault that ADD COLUMN raises while it judges a row** keeps its message in a program that computes the check itself.
