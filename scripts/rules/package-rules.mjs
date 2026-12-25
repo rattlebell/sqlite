@@ -136,7 +136,7 @@ const packageModules = {
     { path: 'auxiliary', namedPaths: ['core', 'current_match', 'failure'] },
     {
       path: 'current_match',
-      namedPaths: ['auxiliary', 'core', 'failure', 'lent', 'locale', 'open_table', 'shadow', 'storage'],
+      namedPaths: ['core', 'failure', 'lent', 'locale', 'open_table', 'shadow', 'storage'],
     },
     {
       path: 'cursor',
