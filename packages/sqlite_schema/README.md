@@ -116,8 +116,9 @@ What a planner does with a bound statement:
 - `BoundExpression::compared`, `binary`, and `joined` make a comparison, two operands with an operator between them, and
   a row of conditions as one tree that stays low. `RowField::of` says what holds a column of a table, which is the rowid
   for another name of it, and `SourceName::of` is the name of a source that no statement wrote.
-- `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise, and
-  `BoundCall::overloading_argument` gives the argument whose virtual table SQLite asks for a function of its own.
+- `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise. In `x NOT LIKE y` the call
+  counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
+  argument whose virtual table SQLite asks for a function of its own.
 - `Numbering` gives new sources and queries their numbers, and `renew` copies a query so that it can stand beside the
   first one. `read_common_tables` says which common tables the copy reads once more.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
@@ -185,9 +186,9 @@ parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it ha
   `PreparedStatement::databases`; where the machine finds another one, the caller reads the schema again, puts it into
   the catalog with `replace`, and prepares the statement anew. `DatabaseSchema::is_current` compares.
 - **No name is left to look up.** A column is a `SourceId` with a place in the table, a star is written out, a view and
-  a common table are queries, and an operator that is a function, such as LIKE or `->`, is a call. For LIKE and its kin
-  `BoundCall::is_infix` keeps which of the two was written, and `likeness` takes both for the same, as SQLite does.
-  `CommonTableId` and `RowProgramId` are places in the lists of the statement.
+  a common table are queries, and an operator that is a function, such as LIKE or `->`, is a call. `likeness` takes
+  `x LIKE y` and `like(y, x)` for the same, as SQLite does. `CommonTableId` and `RowProgramId` are places in the lists
+  of the statement.
 - **No source stands twice.** Each source and each query of a statement has a number of its own, also where a view is
   read twice, the alias of a result stands for its expression, or several calls name one window. Whoever copies a part
   of a statement keeps it so with `Numbering::renew`.
@@ -239,8 +240,9 @@ A `DatabaseChange` lists what has to happen in one database, in the order of its
    for any other DELETE or UPDATE, so that `PreparedStatement::row_programs` can hold their actions;
 4. the format and the encoding of a new database, and the trees to make;
 5. the rows of the schema table that come, change, and go;
-6. the checks that every present row has to pass, each with its message, its `RowCheckCode`, and whether SQLite asks for
-   the row with a query, and the message for a foreign key that goes while a deferred violation is open;
+6. the checks that every present row has to pass, each with the `RefusedRows`, which say how the statement fails and
+   whether SQLite judges one row after the other or looks for one with a query, and the message for a foreign key that
+   goes while a deferred violation is open;
 7. whether no other statement of the connection may run, which DROP COLUMN needs for a VIRTUAL column too, and the work
    on the data: an index to fill, a table to fill from a query, a column to take out of each record;
 8. the trees to drop, the largest root first;
