@@ -78,7 +78,9 @@ pub(crate) struct NewRows {
     pub(crate) rowid: Option<NewRowid>,
     /// Where each column of the table takes its value from, in their order.
     pub(crate) columns: Vec<NewValue<InsertedColumn>>,
-    pub(crate) checks: RowChecks,
+    pub(crate) checks: RowChecks<KeyConflict>,
+    /// The updates that the checks name, in the order of their clauses.
+    pub(crate) upserts: Vec<UpsertPlan>,
     /// What each row sets off.
     pub(crate) effects: EffectsPlan,
 }
@@ -196,7 +198,7 @@ pub(crate) struct RowUpdate {
     /// Whether the old row goes for the sake of a foreign key, with all its entries, before the new one is put in.
     pub(crate) rewrites_for_keys: bool,
     /// Those of the new row. An index that has no part in them keeps its entries.
-    pub(crate) checks: RowChecks,
+    pub(crate) checks: RowChecks<ConflictResolution>,
     /// What the change of the row sets off.
     pub(crate) effects: EffectsPlan,
 }
@@ -251,13 +253,12 @@ pub(crate) enum RowPass {
     },
 }
 
-/// Every check of a new row in the order it runs, with what else happens to the row between them.
-/// `sqlite3GenerateConstraintChecks` in `insert.c`.
+/// Every check of a new row in the order it runs, with what else happens to the row between them. `Conflict` is what
+/// can be done about another row that has a key of the new one: a `KeyConflict` in an INSERT, and a
+/// `ConflictResolution` in an UPDATE, which has no ON CONFLICT clause. `sqlite3GenerateConstraintChecks` in `insert.c`.
 #[derive(Debug, Clone)]
-pub(crate) struct RowChecks {
-    pub(crate) steps: Vec<RowCheck>,
-    /// The updates that `KeyConflict::Update` names, in the order of their clauses.
-    pub(crate) upserts: Vec<UpsertPlan>,
+pub(crate) struct RowChecks<Conflict> {
+    pub(crate) steps: Vec<RowCheck<Conflict>>,
     /// What each row sets off that goes because REPLACE puts the new one in its place. Where that is anything, it can
     /// put another row in the way of the new one, so every key is looked up a second time behind the steps.
     pub(crate) replaced: EffectsPlan,
@@ -267,7 +268,7 @@ pub(crate) struct RowChecks {
 /// statement and that of the constraint are settled in it. Where REPLACE has nothing to put in the place of a value or
 /// of a row, it is ABORT, as `ConflictResolution::clause_of_broken_constraint` has it.
 #[derive(Debug, Clone)]
-pub(crate) enum RowCheck {
+pub(crate) enum RowCheck<Conflict> {
     /// Converts the columns that are given, and computes the generated ones. `sqlite3ComputeGeneratedColumns`.
     ComputeGenerated,
     /// The column may not be NULL.
@@ -277,17 +278,33 @@ pub(crate) enum RowCheck {
     /// The CHECK holds or is NULL.
     Condition { check: CheckPosition, if_broken: ConflictResolution },
     /// No other row has the rowid.
-    Rowid { if_taken: KeyConflict },
+    Rowid { if_taken: Conflict },
     /// Makes the entry of the index. Without `if_taken` no other row can stand in its way.
-    Entry { index: IndexPosition, if_taken: Option<KeyConflict> },
+    Entry { index: IndexPosition, if_taken: Option<Conflict> },
 }
 
-/// What happens where another row has the rowid of a new one, or its key in an index.
+/// What happens where another row has the rowid of an inserted one, or its key in an index.
 #[derive(Debug, Clone, Copy, core::cmp::PartialEq)]
 pub(crate) enum KeyConflict {
     Resolve(ConflictResolution),
-    /// The other row changes, by the update at this place of `RowChecks::upserts`, and the new one is given up.
-    Update(usize),
+    /// The other row changes, by this update of the statement, and the new one is given up.
+    Update(UpsertPosition),
+}
+
+impl From<ConflictResolution> for KeyConflict {
+    fn from(resolution: ConflictResolution) -> KeyConflict {
+        KeyConflict::Resolve(resolution)
+    }
+}
+
+/// The place of an update in `NewRows::upserts`, from 0 on.
+#[derive(Debug, Clone, Copy, core::cmp::PartialEq)]
+pub(crate) struct UpsertPosition(usize);
+
+impl UpsertPosition {
+    pub(crate) fn new(position: usize) -> UpsertPosition {
+        UpsertPosition(position)
+    }
 }
 
 /// The place of a CHECK in `Table::checks` and in `BoundTable::checks`, from 0 on. A plan names the condition by it,
@@ -314,9 +331,24 @@ pub(crate) enum NullAction {
     Refuse(ConflictResolution),
 }
 
-impl RowCheck {
+impl NewRows {
+    /// The update that a conflict names. A plan without it contradicts itself.
+    pub(crate) fn upsert(&self, position: UpsertPosition) -> Option<&UpsertPlan> {
+        self.upserts.get(position.0)
+    }
+
+    /// The update of an upsert for each step that leads to one, which writes the whole of it.
+    pub(crate) fn updating_steps(&self) -> impl Iterator<Item = UpsertPosition> + '_ {
+        self.checks.steps.iter().filter_map(|step| match step.if_taken()? {
+            KeyConflict::Update(position) => Some(position),
+            KeyConflict::Resolve(_) => None,
+        })
+    }
+}
+
+impl<Conflict: Copy> RowCheck<Conflict> {
     /// What happens where another row has the key that the step looks for, or `None` where it looks for none.
-    fn if_taken(&self) -> Option<KeyConflict> {
+    fn if_taken(&self) -> Option<Conflict> {
         match self {
             RowCheck::Rowid { if_taken } => Some(*if_taken),
             RowCheck::Entry { if_taken, .. } => *if_taken,
@@ -346,27 +378,34 @@ impl UpsertPlan {
     }
 }
 
-impl RowChecks {
+impl<Conflict: Copy + Into<KeyConflict>> RowChecks<Conflict> {
     /// Whether one of them can remove a row of the table.
     pub(crate) fn replace_rows(&self) -> bool {
         self.replacing_steps().next().is_some()
     }
 
     /// Those that can remove a row of the table. Each writes the whole removal.
-    pub(crate) fn replacing_steps(&self) -> impl Iterator<Item = &RowCheck> {
-        self.steps.iter().filter(|step| step.if_taken() == Some(KeyConflict::Resolve(ConflictResolution::Replace)))
+    pub(crate) fn replacing_steps(&self) -> impl Iterator<Item = &RowCheck<Conflict>> {
+        self.steps.iter().filter(|step| step.if_taken().map(Into::into) == Some(ConflictResolution::Replace.into()))
     }
 
     /// What happens where the rowid is taken, if that is looked for behind the key of an index.
-    pub(crate) fn delayed_rowid(&self) -> Option<KeyConflict> {
+    pub(crate) fn delayed_rowid(&self) -> Option<Conflict> {
         let behind = self.steps.iter().skip_while(|step| !matches!(step, RowCheck::Entry { .. }));
         behind.filter(|step| matches!(step, RowCheck::Rowid { .. })).find_map(RowCheck::if_taken)
     }
 
+    /// Whether an index of the table gets a new entry.
+    pub(crate) fn makes_entry_of(&self, wanted: IndexPosition) -> bool {
+        self.steps.iter().any(|step| matches!(step, RowCheck::Entry { index, .. } if *index == wanted))
+    }
+}
+
+impl RowChecks<KeyConflict> {
     /// What the steps do about other rows, each once, in the order in which SQLite writes them. It writes the look at
     /// the rowid before those at the indexes, whenever it runs.
     pub(crate) fn conflicts(&self) -> Vec<KeyConflict> {
-        let (of_rowid, of_indexes): (Vec<&RowCheck>, Vec<&RowCheck>) =
+        let (of_rowid, of_indexes): (Vec<_>, Vec<_>) =
             self.steps.iter().partition(|step| matches!(step, RowCheck::Rowid { .. }));
         let mut found = Vec::new();
         for conflict in of_rowid.into_iter().chain(of_indexes).filter_map(RowCheck::if_taken) {
@@ -375,18 +414,5 @@ impl RowChecks {
             }
         }
         found
-    }
-
-    /// The update of an upsert for each step that leads to one, which writes the whole of it.
-    pub(crate) fn updating_steps(&self) -> impl Iterator<Item = &UpsertPlan> {
-        self.steps.iter().filter_map(|step| match step.if_taken()? {
-            KeyConflict::Update(place) => self.upserts.get(place),
-            KeyConflict::Resolve(_) => None,
-        })
-    }
-
-    /// Whether an index of the table gets a new entry.
-    pub(crate) fn makes_entry_of(&self, wanted: IndexPosition) -> bool {
-        self.steps.iter().any(|step| matches!(step, RowCheck::Entry { index, .. } if *index == wanted))
     }
 }

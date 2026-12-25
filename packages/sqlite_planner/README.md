@@ -181,6 +181,11 @@ ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is 
 An expression of a plan is the `BoundExpression` of `sqlite_schema`, with the plan of a query in the place of each bound
 one. So a query that nobody planned cannot get into a program.
 
+A statement over a damaged schema can have several faults, such as generated columns that name each other. SQLite goes
+on behind some of them, and the last one that it comes to counts. `compile` therefore writes the whole statement, and a
+log of its faults says in the end which one that is. So `compile` and `describe` can refuse what `plan` has taken, also
+with `no query solution`.
+
 ## Limits
 
 Hostile input is an error, never a panic. The bounds of `sqlite_schema` hold for the statement. Beside them, expressions
