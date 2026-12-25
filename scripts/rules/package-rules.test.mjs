@@ -70,6 +70,10 @@ const plannerPlanModulePath = 'packages/sqlite_planner/src/plan.rt';
 const plannerPlanPath = 'packages/sqlite_planner/src/plan/loops.rt';
 const plannerWritePath = 'packages/sqlite_planner/src/write/loops.rt';
 const plannerUnknownPath = 'packages/sqlite_planner/src/helpers/loops.rt';
+const searchCorePath = 'packages/sqlite_fts5/src/core.rt';
+const searchSettingsPath = 'packages/sqlite_fts5/src/core/settings.rt';
+const searchQueryPath = 'packages/sqlite_fts5/src/core/query/parser.rt';
+const searchUnknownPath = 'packages/sqlite_fts5/src/core/helpers.rt';
 
 describe('blankCommentsAndLiterals', () =>
 {
@@ -145,6 +149,10 @@ describe('findRuleBreaches of a source file', () =>
       { name: 'every name of the machine', text: 'use rattlebell__sqlite_vm::*;', line: 1 },
     ].map((testCase) => ({ ...testCase, path: plannerPlanPath, rule: 'rule 7' })),
     { name: 'an unknown module', path: plannerUnknownPath, text: 'use crate::error::A;', rule: 'rule 7', line: 1 },
+    { name: 'a wrong edge in core', path: searchSettingsPath, text: 'use crate::core::query::A;', rule: 'rule 7', line: 1 },
+    { name: 'a list of core modules', path: searchQueryPath, text: 'use crate::core::{store::A};', rule: 'rule 7', line: 1 },
+    { name: 'super below core', path: searchQueryPath, text: 'use super::A;', rule: 'rule 7', line: 1 },
+    { name: 'an unknown core module', path: searchUnknownPath, text: 'fn a() {}', rule: 'rule 7', line: 1 },
   ];
 
   for (const testCase of refusedCases)
@@ -195,6 +203,12 @@ describe('findRuleBreaches of a source file', () =>
       path: plannerWritePath,
       text: 'use crate::plan::loops::A;\nuse rattlebell__sqlite_vm::{Instruction, Label};',
     },
+    {
+      name: 'a module of a core that names itself and one of its row',
+      path: searchQueryPath,
+      text: 'use crate::core::position::A;\nuse crate::core::\n  query::B;',
+    },
+    { name: 'the modules of a core', path: searchCorePath, text: 'pub mod position;\npub mod query;' },
     { name: 'the one unconfined file', path: 'packages/sqlite_vfs/src/linux.rt', text: '#[unconfined]\nfn a() {}' },
     { name: 'the one proof file', path: 'packages/sqlite_vfs/proofs/Lib.antt', text: '' },
   ];
