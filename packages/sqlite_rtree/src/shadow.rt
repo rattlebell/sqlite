@@ -11,9 +11,9 @@ use rattlebell__sqlite_vm::{integer_of, CallError, HostStatement, TextSettings, 
 
 use crate::core::coordinate::CoordinateKind;
 use crate::core::damage::TreeDamage;
-use crate::core::node::ROOT;
+use crate::core::node_number::NodeNumber;
 use crate::core::shape::{TreeShape, SMALLEST_NODE};
-use crate::core::store::{Mapping, TreeReader, TreeStore};
+use crate::core::store::{EntryCounts, Mapping, TreeReader, TreeStore};
 
 /// How many rows a table is taken to have while nobody analysed it. `RTREE_DEFAULT_ROWEST` in `rtree.c`.
 const DEFAULT_ROW_ESTIMATE: i64 = 1_048_576;
@@ -23,20 +23,34 @@ const LEAST_ROW_ESTIMATE: i64 = 100;
 
 const SETTINGS: TextSettings = TextSettings { is_from_schema: false, allows_virtual_tables: false };
 
-/// The shadow tables of one table by their names, with the texts of SQL that read and write them.
+// What the name of each shadow table has behind that of the table and an underscore.
+const NODES: &str = "node";
+const LEAVES: &str = "rowid";
+const PARENTS: &str = "parent";
+
+/// Whether a table with this behind its name and an underscore is a shadow table. `rtreeShadowName`.
+pub(crate) fn is_shadow_name(suffix: &str) -> bool {
+    [NODES, LEAVES, PARENTS].iter().any(|name| suffix.eq_ignore_ascii_case(name))
+}
+
+fn shadow_name(table: &str, suffix: &str) -> String {
+    format!("{}_{}", table, suffix)
+}
+
+/// The shadow tables of one table, with the texts of SQL that read and write them.
 pub(crate) struct ShadowTables {
     /// The database in quotes.
     database: String,
     /// The table without quotes.
     table: String,
     auxiliary_count: usize,
-    /// `_node`: from the number of a node to its bytes.
+    /// From the number of a node to its bytes.
     nodes: KeyedTable,
-    /// `_rowid`: from a rowid to the number of the leaf that has the row. It has the auxiliary columns too.
+    /// From a rowid to the number of the leaf that has the row. It has the auxiliary columns too.
     leaves: KeyedTable,
-    /// `_parent`: from the number of a node to that of the node above it.
+    /// From the number of a node to that of the node above it.
     parents: KeyedTable,
-    /// Has a row of `_rowid` lead to another leaf.
+    /// Has a row of `leaves` lead to another leaf.
     move_row: String,
     read_auxiliary: String,
     write_auxiliary: String,
@@ -44,6 +58,11 @@ pub(crate) struct ShadowTables {
 
 /// A table that leads from an integer to a value. Each text takes the key first and the value second.
 struct KeyedTable {
+    suffix: &'static str,
+    /// The database and the table, each in quotes.
+    name: String,
+    key: &'static str,
+    value: &'static str,
     /// The keys of all rows.
     read_keys: String,
     read: String,
@@ -53,12 +72,23 @@ struct KeyedTable {
 }
 
 impl KeyedTable {
-    fn new(name: &str, key: &str, value: &str) -> KeyedTable {
+    /// The one of `table` with these two columns. `database` is in quotes already.
+    fn new(
+        database: &str,
+        table: &str,
+        suffix: &'static str,
+        (key, value): (&'static str, &'static str),
+    ) -> KeyedTable {
+        let name = format!("{}.{}", database, quoted_name(&shadow_name(table, suffix)));
         KeyedTable {
+            suffix,
+            key,
+            value,
             read_keys: format!("SELECT {} FROM {}", key, name),
             read: format!("SELECT {} FROM {} WHERE {}=?1", value, name, key),
             write: format!("INSERT OR REPLACE INTO {}({},{})VALUES(?1,?2)", name, key, value),
             remove: format!("DELETE FROM {} WHERE {}=?1", name, key),
+            name,
         }
     }
 }
@@ -67,16 +97,16 @@ impl ShadowTables {
     /// Those of the table `table`, whose columns behind its box are `auxiliary_count`.
     pub(crate) fn new(database: &str, table: &str, auxiliary_count: usize) -> ShadowTables {
         let database = quoted_name(database);
-        let rows = shadow_name(&database, table, "_rowid");
+        let leaves = KeyedTable::new(&database, table, LEAVES, ("rowid", "nodeno"));
         let assignments: Vec<String> =
             (0..auxiliary_count).map(|column| format!("a{}=?{}", column, column + 2)).collect();
         ShadowTables {
-            nodes: KeyedTable::new(&shadow_name(&database, table, "_node"), "nodeno", "data"),
-            leaves: KeyedTable::new(&rows, "rowid", "nodeno"),
-            parents: KeyedTable::new(&shadow_name(&database, table, "_parent"), "nodeno", "parentnode"),
-            move_row: format!("UPDATE {} SET nodeno=?2 WHERE rowid=?1", rows),
-            read_auxiliary: format!("SELECT * FROM {} WHERE rowid=?1", rows),
-            write_auxiliary: format!("UPDATE {} SET {} WHERE rowid=?1", rows, assignments.join(",")),
+            nodes: KeyedTable::new(&database, table, NODES, ("nodeno", "data")),
+            parents: KeyedTable::new(&database, table, PARENTS, ("nodeno", "parentnode")),
+            move_row: format!("UPDATE {} SET nodeno=?2 WHERE rowid=?1", leaves.name),
+            read_auxiliary: format!("SELECT * FROM {} WHERE rowid=?1", leaves.name),
+            write_auxiliary: format!("UPDATE {} SET {} WHERE rowid=?1", leaves.name, assignments.join(",")),
+            leaves,
             database,
             table: table.to_string(),
             auxiliary_count,
@@ -95,15 +125,12 @@ impl ShadowTables {
         let page_size = page_size.and_then(|size| usize::try_from(size).ok()).unwrap_or(0);
         let shape = TreeShape::for_page(dimensions, kind, page_size).ok_or(TreeDamage::NodeSize)?;
         let auxiliary: String = (0..self.auxiliary_count).map(|column| format!(",a{}", column)).collect();
-        let [rows, nodes, parents] = ["_rowid", "_node", "_parent"].map(|suffix| self.name_of(suffix));
-        for text in [
-            format!("CREATE TABLE {}(rowid INTEGER PRIMARY KEY,nodeno{})", rows, auxiliary),
-            format!("CREATE TABLE {}(nodeno INTEGER PRIMARY KEY,data)", nodes),
-            format!("CREATE TABLE {}(nodeno INTEGER PRIMARY KEY,parentnode)", parents),
-            format!("INSERT INTO {}VALUES({},zeroblob({}))", nodes, ROOT, shape.node_size()),
-        ] {
-            run(host, &text, Vec::new())?;
+        for (table, further_columns) in [(&self.leaves, &*auxiliary), (&self.nodes, ""), (&self.parents, "")] {
+            let columns = format!("{} INTEGER PRIMARY KEY,{}{}", table.key, table.value, further_columns);
+            run(host, &format!("CREATE TABLE {}({})", table.name, columns), Vec::new())?;
         }
+        let (root, node_size) = (NodeNumber::ROOT.get(), shape.node_size());
+        run(host, &format!("INSERT INTO {}VALUES({},zeroblob({}))", self.nodes.name, root, node_size), Vec::new())?;
         Ok(shape)
     }
 
@@ -114,11 +141,12 @@ impl ShadowTables {
         kind: CoordinateKind,
         host: &mut dyn HostStatement,
     ) -> Result<TreeShape, CallError> {
-        let text = format!("SELECT length(data) FROM {} WHERE nodeno={}", self.name_of("_node"), ROOT);
+        let text = format!("SELECT length(data) FROM {} WHERE nodeno={}", self.nodes.name, NodeNumber::ROOT.get());
         let node_size = first_integer(host, &text)?.and_then(|size| usize::try_from(size).ok()).unwrap_or(0);
         if node_size < SMALLEST_NODE {
             // The name is written as within single quotes, which it does not stand in.
-            let text = format!("undersize RTree blobs in \"{}_node\"", self.table.replace('\'', "''"));
+            let name = shadow_name(&self.table, NODES).replace('\'', "''");
+            let text = format!("undersize RTree blobs in \"{}\"", name);
             return Err(CallError { error: TreeDamage::NodeSize.into(), text: Some(text) });
         }
         Ok(TreeShape::new(dimensions, kind, node_size).ok_or(TreeDamage::NodeSize)?)
@@ -148,9 +176,9 @@ impl ShadowTables {
 
     /// About how many rows the tree has, as ANALYZE counted them. `rtreeQueryStat1`.
     pub(crate) fn estimate_rows(&self, host: &mut dyn HostStatement) -> Result<i64, CallError> {
-        let rows = in_quotes(until_nul(format!("{}_rowid", self.table).as_bytes()), b'\'');
-        let rows = String::from_utf8_lossy(&rows);
-        let text = format!("SELECT stat FROM {}.sqlite_stat1 WHERE tbl={}", self.database, rows);
+        let leaves = in_quotes(until_nul(shadow_name(&self.table, LEAVES).as_bytes()), b'\'');
+        let leaves = String::from_utf8_lossy(&leaves);
+        let text = format!("SELECT stat FROM {}.sqlite_stat1 WHERE tbl={}", self.database, leaves);
         match first_integer(host, &text) {
             Ok(rows) => Ok(rows.unwrap_or(0).max(LEAST_ROW_ESTIMATE)),
             // There is no such table while nobody analysed the database.
@@ -161,7 +189,7 @@ impl ShadowTables {
 
     /// How many columns `_rowid` has.
     pub(crate) fn count_row_columns(&self, host: &mut dyn HostStatement) -> Result<usize, CallError> {
-        let statement = host.prepare_sql(&format!("SELECT * FROM {}", self.name_of("_rowid")), SETTINGS, Vec::new())?;
+        let statement = host.prepare_sql(&format!("SELECT * FROM {}", self.leaves.name), SETTINGS, Vec::new())?;
         let count = host.column_count(statement);
         host.finalize(statement)?;
         Ok(count)
@@ -169,29 +197,26 @@ impl ShadowTables {
 
     /// Gives the tables the names of those of `table`. `rtreeRename`.
     pub(crate) fn rename(&self, table: &str, host: &mut dyn HostStatement) -> Result<(), CallError> {
-        for suffix in ["_node", "_parent", "_rowid"] {
-            let new_name = quoted_name(&format!("{}{}", table, suffix));
-            run(host, &format!("ALTER TABLE {} RENAME TO {}", self.name_of(suffix), new_name), Vec::new())?;
+        for shadow in [&self.nodes, &self.parents, &self.leaves] {
+            let new_name = quoted_name(&shadow_name(table, shadow.suffix));
+            run(host, &format!("ALTER TABLE {} RENAME TO {}", shadow.name, new_name), Vec::new())?;
         }
         Ok(())
     }
 
     /// Drops the tables. `rtreeDestroy`.
     pub(crate) fn drop_tables(&self, host: &mut dyn HostStatement) -> Result<(), CallError> {
-        for suffix in ["_node", "_rowid", "_parent"] {
-            run(host, &format!("DROP TABLE {}", self.name_of(suffix)), Vec::new())?;
+        for shadow in [&self.nodes, &self.leaves, &self.parents] {
+            run(host, &format!("DROP TABLE {}", shadow.name), Vec::new())?;
         }
         Ok(())
     }
 
-    fn name_of(&self, suffix: &str) -> String {
-        shadow_name(&self.database, &self.table, suffix)
-    }
-
-    fn mapping(&self, mapping: Mapping) -> &KeyedTable {
+    /// The table that has an entry, and the key of the entry there.
+    fn place_of(&self, mapping: Mapping) -> (&KeyedTable, i64) {
         match mapping {
-            Mapping::LeafOfRow => &self.leaves,
-            Mapping::ParentOfNode => &self.parents,
+            Mapping::LeafOfRow(rowid) => (&self.leaves, rowid),
+            Mapping::ParentOfNode(node) => (&self.parents, node.get()),
         }
     }
 }
@@ -235,9 +260,14 @@ impl<'a> ShadowStore<'a> {
         run(self.host, &self.tables.write_auxiliary, parameters)
     }
 
-    /// How many entries a mapping has.
-    pub(crate) fn count_entries(&mut self, mapping: Mapping) -> Result<i64, CallError> {
-        let statement = self.host.prepare_sql(&self.tables.mapping(mapping).read_keys, SETTINGS, Vec::new())?;
+    /// How many entries `_rowid` and `_parent` have.
+    pub(crate) fn count_entries(&mut self) -> Result<EntryCounts, CallError> {
+        let tables = self.tables;
+        Ok(EntryCounts { rows: self.count_rows(&tables.leaves)?, nodes: self.count_rows(&tables.parents)? })
+    }
+
+    fn count_rows(&mut self, table: &KeyedTable) -> Result<i64, CallError> {
+        let statement = self.host.prepare_sql(&table.read_keys, SETTINGS, Vec::new())?;
         let mut count = 0;
         self.host.run_each(statement, &mut |_| {
             count += 1;
@@ -247,8 +277,8 @@ impl<'a> ShadowStore<'a> {
     }
 
     /// What stands for a node in `_node`, which can be a value of any type.
-    pub(crate) fn read_node_value(&mut self, number: i64) -> Result<Option<Value>, CallError> {
-        self.read(&self.tables.nodes, number)
+    pub(crate) fn read_node_value(&mut self, number: NodeNumber) -> Result<Option<Value>, CallError> {
+        self.read(&self.tables.nodes, number.get())
     }
 
     fn read(&mut self, table: &KeyedTable, key: i64) -> Result<Option<Value>, CallError> {
@@ -258,6 +288,10 @@ impl<'a> ShadowStore<'a> {
 
     fn write(&mut self, table: &KeyedTable, key: Value, value: Value) -> Result<(), CallError> {
         run(self.host, &table.write, vec![key, value])
+    }
+
+    fn remove(&mut self, table: &KeyedTable, key: i64) -> Result<(), CallError> {
+        run(self.host, &table.remove, vec![Value::Integer(key)])
     }
 
     /// The key that a table chose in the last `write`.
@@ -271,46 +305,50 @@ impl TreeReader for ShadowStore<'_> {
 
     /// The bytes of a node as `sqlite3_blob_open` has them. That opens neither a number nor NULL, so none of these has
     /// a byte here, which is damage as well.
-    fn read_node(&mut self, number: i64) -> Result<Option<Vec<u8>>, CallError> {
+    fn read_node(&mut self, number: NodeNumber) -> Result<Option<Vec<u8>>, CallError> {
         Ok(self.read_node_value(number)?.map(|node| match node {
             Value::Blob(bytes) | Value::Text(bytes) => bytes,
             _ => Vec::new(),
         }))
     }
 
-    fn read_mapping(&mut self, mapping: Mapping, key: i64) -> Result<Option<i64>, CallError> {
-        let node = self.read(self.tables.mapping(mapping), key)?;
+    fn read_mapping(&mut self, mapping: Mapping) -> Result<Option<NodeNumber>, CallError> {
+        let (table, key) = self.tables.place_of(mapping);
+        let node = self.read(table, key)?;
         let encoding = self.encoding();
-        Ok(node.map(|node| integer_of(node.as_value_ref(), encoding)))
+        Ok(node.map(|node| NodeNumber::new(integer_of(node.as_value_ref(), encoding))))
     }
 }
 
 impl TreeStore for ShadowStore<'_> {
-    fn write_node(&mut self, number: i64, bytes: &[u8]) -> Result<(), CallError> {
-        self.write(&self.tables.nodes, Value::Integer(number), Value::Blob(bytes.to_vec()))
+    fn write_node(&mut self, number: NodeNumber, bytes: &[u8]) -> Result<(), CallError> {
+        self.write(&self.tables.nodes, Value::Integer(number.get()), Value::Blob(bytes.to_vec()))
     }
 
-    fn add_node(&mut self, bytes: &[u8]) -> Result<i64, CallError> {
+    fn add_node(&mut self, bytes: &[u8]) -> Result<NodeNumber, CallError> {
         self.write(&self.tables.nodes, Value::Null, Value::Blob(bytes.to_vec()))?;
-        Ok(self.last_key())
+        Ok(NodeNumber::new(self.last_key()))
     }
 
-    fn remove_node(&mut self, number: i64) -> Result<(), CallError> {
-        run(self.host, &self.tables.nodes.remove, vec![Value::Integer(number)])
+    fn remove_node(&mut self, number: NodeNumber) -> Result<(), CallError> {
+        self.remove(&self.tables.nodes, number.get())
     }
 
     /// A row that is there keeps its auxiliary columns.
-    fn write_mapping(&mut self, mapping: Mapping, key: i64, node: i64) -> Result<(), CallError> {
-        let (tables, node) = (self.tables, Value::Integer(node));
-        let has_more_columns = mapping == Mapping::LeafOfRow && tables.auxiliary_count > 0;
-        if has_more_columns && self.read_mapping(mapping, key)?.is_some() {
-            return run(self.host, &tables.move_row, vec![Value::Integer(key), node]);
+    fn write_mapping(&mut self, mapping: Mapping, node: NodeNumber) -> Result<(), CallError> {
+        let tables = self.tables;
+        let (table, key) = tables.place_of(mapping);
+        let (key, node) = (Value::Integer(key), Value::Integer(node.get()));
+        let has_more_columns = matches!(mapping, Mapping::LeafOfRow(_)) && tables.auxiliary_count > 0;
+        if has_more_columns && self.read_mapping(mapping)?.is_some() {
+            return run(self.host, &tables.move_row, vec![key, node]);
         }
-        self.write(tables.mapping(mapping), Value::Integer(key), node)
+        self.write(table, key, node)
     }
 
-    fn remove_mapping(&mut self, mapping: Mapping, key: i64) -> Result<(), CallError> {
-        run(self.host, &self.tables.mapping(mapping).remove, vec![Value::Integer(key)])
+    fn remove_mapping(&mut self, mapping: Mapping) -> Result<(), CallError> {
+        let (table, key) = self.tables.place_of(mapping);
+        self.remove(table, key)
     }
 }
 
@@ -318,11 +356,6 @@ impl From<TreeDamage> for VmError {
     fn from(_: TreeDamage) -> VmError {
         VmError::DamagedVirtualTable
     }
-}
-
-/// `database` is in quotes already.
-fn shadow_name(database: &str, table: &str, suffix: &str) -> String {
-    format!("{}.{}", database, quoted_name(&format!("{}{}", table, suffix)))
 }
 
 /// Runs a statement that gives no row.
