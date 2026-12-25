@@ -3,6 +3,7 @@
 //! How the sources of a query are joined: ON, USING, and NATURAL. `sqlite3ProcessJoin` in `select.c`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_syntax::{
@@ -17,13 +18,14 @@ use crate::bind::height::chained_height;
 use crate::bind::parse_time::is_query_set;
 use crate::bind::query::{ExpandedQuery, Nested};
 use crate::binder::{Binder, NameTarget, VisibleSource};
-use crate::bound::expression::{BoundColumn, BoundExpression, BoundExpressionKind, RowReference};
+use crate::bound::expression::{BoundColumn, BoundExpression, BoundExpressionKind, OnClause, RowReference};
+use crate::bound::parts::TreePartMut;
 use crate::bound::query::{BoundSource, BoundSourceKind};
 use crate::bound::SourceId;
 use crate::definition::names::{known_text, NameKey};
 use crate::error::query::QueryFault;
 use crate::error::SchemaError;
-use crate::walk::{search, Look, Node};
+use crate::walk::{search, Look, Node, Step};
 
 /// The height of an equality of two columns.
 const EQUALITY_HEIGHT: u32 = 2;
@@ -174,22 +176,33 @@ impl<'a> Binder<'a> {
         };
         let mut behind = conditions;
         for (place, source) in query.sources.iter().enumerate() {
+            let on = Some(clause_of(source.visible.join));
             if let Some((condition, rest)) = behind.split_first().filter(|_| source.condition.is_some()) {
                 behind = rest;
-                let bound = self.bind_value_before(condition, rest)?;
-                sources[place].conditions.push(*bound);
+                self.change_scope(|scope| scope.on = on);
+                let bound = self.bind_value_before(condition, rest);
+                self.change_scope(|scope| scope.on = None);
+                sources[place].conditions.push(*bound?);
             }
             for equality in &source.equalities {
                 let bound = self.bind_equality(equality)?;
-                sources[place].conditions.push(bound);
+                sources[place].conditions.push(BoundExpression { on, ..bound });
             }
         }
         // SQLite goes on behind a conjunct that it cannot compute, and so shows the fault of the last one. Those that read
         // nothing of the sources it computes before the loops, and there a fault ends it.
         let conditions = filter.as_deref().into_iter().chain(sources.iter().flat_map(|source| &source.conditions));
         let conjuncts = conditions.rev().flat_map(|condition| condition.conjuncts().into_iter().rev());
-        let before_loops = conjuncts.clone().filter(|conjunct| !reads_any(conjunct, sources));
-        self.check_ungrouped(before_loops.chain(conjuncts));
+        let has_right = last_right(sources.iter().map(|source| source.join)).is_some();
+        let before_loops = conjuncts.clone().filter(|conjunct| {
+            let is_of_match = match conjunct.without_marks().on {
+                Some(OnClause::Outer) => true,
+                Some(OnClause::Inner) => has_right,
+                None => false,
+            };
+            !is_of_match && !reads_any(conjunct, sources)
+        });
+        self.check_ungrouped(before_loops.chain(conjuncts).map(BoundExpression::computed_descent));
         Ok(filter)
     }
 
@@ -330,6 +343,29 @@ fn is_outer(join: JoinKind) -> bool {
     matches!(join, JoinKind::Left | JoinKind::Right | JoinKind::Full)
 }
 
+/// What the ON of a join is for the expressions in it.
+fn clause_of(join: JoinKind) -> OnClause {
+    if is_outer(join) { OnClause::Outer } else { OnClause::Inner }
+}
+
+/// Marks an argument of a source that such a join joins, and all that stands in it but its queries. SQLite makes a
+/// condition of the join of it once it knows the names, so the copies that stand for an alias are marked too.
+/// `sqlite3WhereTabFuncArgs` in `whereexpr.c`.
+pub(crate) fn mark_argument(argument: &mut BoundExpression, join: JoinKind) {
+    if !is_outer(join) {
+        return;
+    }
+    let Ok(()) = argument.try_rewrite(|part| -> Result<Step, Infallible> {
+        match part {
+            TreePartMut::Expression(part) => {
+                part.on = Some(clause_of(join));
+                Ok(Step::Into)
+            }
+            TreePartMut::Query(_) => Ok(Step::Past),
+        }
+    });
+}
+
 /// Refuses a condition of a join and an argument of a source that name a source behind it, where an outer join makes the
 /// order of the sources count. `sqlite3SelectCheckOnClauses` in `select.c`.
 pub(crate) fn check_references(sources: &[BoundSource]) -> Result<(), SchemaError> {
@@ -340,7 +376,8 @@ pub(crate) fn check_references(sources: &[BoundSource]) -> Result<(), SchemaErro
     let places = sources.iter().enumerate().map(|(place, source)| (source.id, place)).collect();
     for (place, source) in sources.iter().enumerate().skip(1) {
         if is_outer(source.join) || last_right.is_some() {
-            check_reach(&source.conditions, &places, place, false)?;
+            // One that is an alias alone is a condition of WHERE.
+            check_reach(source.conditions.iter().filter(|condition| condition.on.is_some()), &places, place, false)?;
         }
     }
     let mut next_outer = first_outer;
@@ -367,8 +404,8 @@ pub(crate) fn check_references(sources: &[BoundSource]) -> Result<(), SchemaErro
 }
 
 /// Refuses expressions that name a source behind the one at `last`.
-fn check_reach(
-    expressions: &[BoundExpression],
+fn check_reach<'e>(
+    expressions: impl IntoIterator<Item = &'e BoundExpression>,
     places: &BTreeMap<SourceId, usize>,
     last: usize,
     is_argument: bool,
