@@ -48,7 +48,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Condition::PendingViolations` holds while more violations of foreign keys came than went by the end of the
     transaction, which is what `ALTER TABLE … DROP CONSTRAINT` asks. `Condition::NoViolations` asks for a count of
     exactly 0, and a `DROP TABLE` can bring it below that.
-- run SQL within a statement (#38)
+- run SQL within a statement (#42)
   - `HostStatement::prepare_sql` takes the text of a statement and has the `SqlCompiler` make its program, which the
     connection gives to `Machine::set_sql_compiler`. A step has it compiled anew where the schema changed.
   - `HostStatement::rows` runs a statement to its end and answers its rows, and `HostStatement::column_count` and
