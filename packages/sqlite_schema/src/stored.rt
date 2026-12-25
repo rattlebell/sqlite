@@ -11,7 +11,6 @@ use rattlebell__sqlite_syntax::{
     CreateIndex, CreateTable, CreateTrigger, CreateView, CreateVirtualTable, ObjectKind, ObjectName, StatementKind,
     TableBody, Text, TextSource,
 };
-use rattlebell__sqlite_vm::DatabaseId;
 
 use crate::bind::check_stored;
 use crate::define::{
@@ -47,10 +46,10 @@ impl DatabaseSchema {
         database: OpenDatabase,
         rows: Vec<SchemaRow>,
         header: SchemaHeader,
-        environment: &Environment<'_>,
+        environment: &Environment,
     ) -> Result<DatabaseSchema, SchemaError> {
         let empty = DatabaseSchema::empty(database, header);
-        empty.with_rows(rows, environment, ReadMoment::BeforeStatements, |row, detail| {
+        empty.with_rows(rows, environment, |row, detail| {
             SchemaErrorKind::Malformed { name: row.name.clone(), detail: detail.map(Box::new) }.into()
         })
     }
@@ -61,15 +60,15 @@ impl DatabaseSchema {
     pub(crate) fn with_rows(
         mut self,
         rows: Vec<SchemaRow>,
-        environment: &Environment<'_>,
-        moment: ReadMoment,
+        environment: &Environment,
         describe: impl Fn(&SchemaRow, Option<SchemaErrorKind>) -> SchemaError,
     ) -> Result<DatabaseSchema, SchemaError> {
         let environment = &environment.for_stored_texts();
         let mut damaged_rows = Vec::new();
-        let mut reader = SchemaReader::new(&self, environment, moment);
+        let mut reader = SchemaReader::new(&self, environment);
         reader.check_size()?;
-        for row in rows.iter().filter(|row| self.access == DatabaseAccess::ReadWrite || is_read_without_writing(row)) {
+        let is_writable = self.access() == DatabaseAccess::ReadWrite;
+        for row in rows.iter().filter(|row| is_writable || is_read_without_writing(row)) {
             match reader.read(row) {
                 Ok(()) => {}
                 Err(RowFault::Unbounded(error)) => return Err(error),
@@ -88,16 +87,6 @@ impl DatabaseSchema {
         self.damaged_rows = damaged_rows;
         Ok(self)
     }
-}
-
-/// Who reads the rows, which decides whether defensive mode keeps the tables of a module from the triggers in them.
-/// `sqlite3ReadOnlyShadowTables` in `build.c`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReadMoment {
-    /// Whoever wants to prepare a statement over them.
-    BeforeStatements,
-    /// ALTER TABLE, which reads them again while it runs. From a statement that runs nothing is kept.
-    WithinStatement,
 }
 
 /// Why a row defines nothing.
@@ -126,12 +115,9 @@ impl From<DefinitionFault> for RowFault {
 /// A schema with the rows read so far. Each name is found without a look at the others, so the work grows with the length
 /// of the rows, times the logarithm of their number.
 struct SchemaReader<'a> {
-    database: DatabaseId,
-    name: &'a Text,
-    access: DatabaseAccess,
+    opened: &'a OpenDatabase,
     header: SchemaHeader,
-    environment: &'a Environment<'a>,
-    moment: ReadMoment,
+    environment: &'a Environment,
     /// The schema table first, then in the order of their rows.
     relations: Vec<StoredRelation>,
     relation_places: BTreeMap<NameKey, usize>,
@@ -175,23 +161,16 @@ struct StoredIndex {
 
 impl<'a> SchemaReader<'a> {
     /// The reader of a schema that has nothing but its schema table yet.
-    fn new(
-        empty: &'a DatabaseSchema,
-        environment: &'a Environment<'a>,
-        moment: ReadMoment,
-    ) -> SchemaReader<'a> {
-        let names = schema_table_names(empty.database);
+    fn new(empty: &'a DatabaseSchema, environment: &'a Environment) -> SchemaReader<'a> {
+        let names = schema_table_names(empty.database());
         let (schema_table, tables) = match &empty.schema_table {
             Relation::Table(table) => (StoredRelation::Table(0), vec![StoredTable::new((**table).clone(), Vec::new())]),
             other => (StoredRelation::Other(other.clone()), Vec::new()),
         };
         SchemaReader {
-            database: empty.database,
-            name: &empty.name,
-            access: empty.access,
+            opened: &empty.opened,
             header: empty.header,
             environment,
-            moment,
             relations: vec![schema_table],
             relation_places: names.iter().map(|name| (NameKey::new(&known_text(name)), 0)).collect(),
             tables,
@@ -240,13 +219,13 @@ impl<'a> SchemaReader<'a> {
             check_stored(&statement.kind, sql.as_bytes())?;
         }
         let context = DefinitionContext {
-            environment: *self.environment,
-            database: self.database,
-            database_name: self.name,
+            environment: self.environment,
+            database: self.opened.id,
+            database_name: &self.opened.name,
             sql: sql.as_bytes(),
             source: TextSource::StoredSchema,
             is_renaming: false,
-            reads_checks: self.access == DatabaseAccess::ReadWrite,
+            reads_checks: self.opened.access == DatabaseAccess::ReadWrite,
             format: self.header.format,
             catalog: None,
         };
@@ -397,7 +376,7 @@ impl<'a> SchemaReader<'a> {
         let name = unqualified(&create.name)?;
         let target = create.table.name.text();
         let database = named_database(create, context);
-        let is_own = database.is_none_or(|database| database.eq_ignore_case(self.name));
+        let is_own = database.is_none_or(|database| database.eq_ignore_case(&self.opened.name));
         let kind = self.find_relation(target).filter(|_| is_own).map(|relation| relation.kind());
         if kind.is_none() && !context.is_temporary() {
             return Err(self.missing_table(target));
@@ -418,7 +397,7 @@ impl<'a> SchemaReader<'a> {
                 StoredRelation::Table(_) => None,
                 StoredRelation::Other(relation) => Some(relation),
             };
-            let is_kept = self.moment == ReadMoment::BeforeStatements && is_kept_shadow(self.environment, target, find);
+            let is_kept = is_kept_shadow(self.environment, target, find);
             match check_trigger_target(create, kind, is_kept, context) {
                 Ok(()) => {}
                 Err(fault) if context.is_temporary() && fault != DefinitionFault::TriggerOnSystemTable => return Ok(()),
@@ -448,7 +427,7 @@ impl<'a> SchemaReader<'a> {
         context: &DefinitionContext<'_>,
     ) -> Result<bool, RowFault> {
         // Whatever stands at the first page is the schema table, under its name.
-        let schema_table = known_text(schema_table_name(self.database));
+        let schema_table = known_text(schema_table_name(self.opened.id));
         let own_name = if root == Some(PageNumber::FIRST) { &schema_table } else { unqualified(name)? };
         self.check_names(row, kind, own_name, own_name)?;
         if let Some(relation) = self.find_relation(own_name) {
@@ -480,7 +459,7 @@ impl<'a> SchemaReader<'a> {
     }
 
     fn missing_table(&self, table: &Text) -> RowFault {
-        let fault = NameFault::NoSuchTable { database: Some(self.name.clone()), table: table.clone() };
+        let fault = NameFault::NoSuchTable { database: Some(self.opened.name.clone()), table: table.clone() };
         SchemaError::from(fault).into()
     }
 
