@@ -1,9 +1,9 @@
 # @rattlebell/sqlite_schema
 
 The schema of a [SQLite 3](https://sqlite.org/schematab.html) database in memory for Rattle: what its CREATE texts
-define, what each name of a statement means against it, and what a statement that changes it has to do. It reads the
-schema table and writes nothing: a change is a value that says which rows, trees, and records have to change, for the
-package that builds programs. A statement or a schema that SQLite refuses is an `Err` with the message of SQLite, never
+define, what each name of a statement means against it, and what a statement that changes it has to do. It opens no
+database: it is handed the rows of the schema table, and a change is a value that says which rows, trees, and records
+have to change, for the package that builds programs. A statement or a schema that SQLite refuses is an `Err` with the message of SQLite, never
 a panic.
 
 **An error can hold names and text of the statement and of the schema**, exactly where the message of SQLite does, such
@@ -20,19 +20,19 @@ use rattlebell__sqlite_format::{SchemaFormat, TextEncoding};
 use rattlebell__sqlite_functions::{FunctionRegistry, FunctionSettings};
 use rattlebell__sqlite_schema::{
     prepare, BoundStatement, BuiltInCollations, Catalog, DatabaseAccess, DatabaseSchema, Environment, NoModules,
-    OpenDatabase, SchemaHeader, SchemaRow, SchemaSettings, TextSettings,
+    OpenDatabase, SchemaHeader, SchemaRow, SchemaSettings,
 };
 use rattlebell__sqlite_syntax::Text;
-use rattlebell__sqlite_vm::DatabaseId;
+use rattlebell__sqlite_vm::{DatabaseId, TextSettings};
 
-let functions = FunctionRegistry::new(FunctionSettings::default());
 let environment = Environment {
-    functions: &functions,
-    collations: &BuiltInCollations,
-    modules: &NoModules,
+    functions: Arc::new(FunctionRegistry::new(FunctionSettings::default())),
+    collations: Arc::new(BuiltInCollations),
+    modules: Arc::new(NoModules),
     authorizer: None,
     settings: SchemaSettings::default(),
     text: TextSettings::default(),
+    is_within_statement: false,
 };
 
 // What the schema table holds after `CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE)`.
@@ -76,8 +76,14 @@ assert_eq!(plan.databases[0].cookie, 2);
 The schema:
 
 - `DatabaseSchema::from_rows(database, rows, header, &environment)` makes the schema of one database from the rows of its
-  schema table, and `read(&mut btree, database, &environment)` fetches them from the trees first. `empty` is that of a
-  database nothing was put into yet. It holds each `Table`, `View`, `VirtualTable`, `Index`, and `Trigger`.
+  schema table. `empty` is the schema of a database nothing was put into yet. It holds each `Table`, `View`,
+  `VirtualTable`, `Index`, and `Trigger`, and `opened` gives back the `OpenDatabase` it is of, for whoever reads the
+  schema again.
+- `SchemaRows::new(&header, page_size)` collects the rows for `from_rows` as a program reads them: `push` takes the five
+  values of each as they are stored, and `into_rows` gives them all. In a damaged file many rows can share a page, so
+  `push` refuses rows that are together larger than the database, before they fill the memory.
+  `SchemaHeader::empty(encoding)` is the header of a database without a page. No header holds the encoding that it gets
+  with its first change, so the caller says it.
 - `OpenDatabase` says which database that is: its `DatabaseId`, its name, and its `DatabaseAccess`. Of one that can only
   be read, the triggers and the CHECK constraints are left out, as SQLite does.
 - `Catalog` holds the schemas of a connection, each under its own id: `new(main, temporary)`, `attach`, `detach`, and
@@ -168,7 +174,10 @@ What a planner does with a bound statement:
 - `BoundUpdate::from` holds the `BoundJoinedRows` of an UPDATE with a FROM clause, the query that SQLite makes of it. The
   target is its first source, a view with its query, and has its `named_columns` there.
 
-What the caller hands in, an `Environment`:
+What the caller hands in, an `Environment`. It owns its parts, each behind an `Arc`, so a clone of it is cheap, outlives
+the call, and can go to another thread. `is_same` tells whoever keeps what it prepared whether that still holds: the
+parts are the same ones behind the same `Arc`s, the settings are equal, and `is_within_statement` is the same. So a
+connection that changes its functions puts the changed registry behind a new `Arc`.
 
 - `Functions` finds the function of a call. The `FunctionRegistry` of `sqlite_functions` is one.
 - `Collations` finds a collation, the three of SQLite among them. `BuiltInCollations` finds these three alone.
@@ -192,6 +201,9 @@ What the caller hands in, an `Environment`:
   `allows_virtual_tables` a virtual table is `no such table`, also where a view or a foreign key names it. It counts for
   the text and for the views and triggers that the text uses, and not for a text that SQLite reads for itself: one that
   ALTER TABLE rewrites, the rows of a schema, and a view whose columns `table_list` counts.
+- `is_within_statement` says that the statement runs within another one, as the SQL of a virtual table does. "Protection"
+  says what that changes. A schema that is read while a statement runs takes `true` too: behind the plan that the
+  statement carried out, and for ATTACH.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. A type has no comparison where it holds, at any
 depth, a function, a collation, or an `f64`: so no bound expression and no query has one, and nothing that holds one of
@@ -270,8 +282,10 @@ A `DatabaseChange` lists what has to happen in one database, in the order of its
 
 The plan is the only home of these facts, and one executor above carries them out, simple ones too: with a second one
 here, the order of the writes and the roots that move under auto-vacuum would have two homes. Once a plan is carried
-out, the schema is read again from its rows, as after a change of another connection. Where SQLite writes in another
-order, the comment of the field says so.
+out, the schema is read again from its rows. SQLite does so while the statement still runs, so this read takes
+`is_within_statement: true`, else defensive mode refuses a trigger of a shadow table that was there before the mode.
+After a change of another connection, and after a ROLLBACK, it is read before the next statement, with `false`. Where
+SQLite writes in another order, the comment of the field says so.
 
 IF EXISTS and IF NOT EXISTS with nothing to do give a plan without a database. REINDEX and ANALYZE are statements of
 their own, since they change no definition.
@@ -283,7 +297,8 @@ Its trees and rows stand in the order in which SQLite makes them, first the tabl
 
 - **Names.** A name that begins with `sqlite_` cannot be made, unless `PRAGMA writable_schema` is on.
 - **Defensive mode** takes back what `writable_schema` gives, and refuses a write to a shadow table and the CREATE of a
-  name that is one.
+  name that is one. Within another statement, `Environment::is_within_statement`, it keeps no shadow table, since a
+  module has to write its own, and still takes back what `writable_schema` gives.
 - **Trust.** Without `PRAGMA trusted_schema`, a view, a trigger, or another text of the schema can call only functions
   and name only virtual tables that are `Trust::Innocuous`; `Trust::DirectOnly` never stands there. A statement under
   `TextSettings::is_from_schema` is held to the same.
@@ -329,8 +344,8 @@ limit. Beside them:
   with calls of its own has to keep to that room; the walks and `try_rewrite` need no stack. All that SQLite takes stays
   below, but for views that nest where it measures only in part, as said in "What differs from SQLite". Views and
   queries past its own limits can get this error in place of the one of SQLite.
-- **The size of a schema.** The rows of a schema table cannot be longer than its file. The copies of keys and names that
-  its indexes make take at most 100 MB, else `IndexesTooLarge`.
+- **The size of a schema.** `SchemaRows` refuses the rows of a schema table that are together longer than its file. The
+  copies of keys and names that its indexes make take at most 100 MB, else `IndexesTooLarge`.
 - Every map over names is an ordered one, so no choice of names makes a lookup slow.
 
 ## What differs from SQLite

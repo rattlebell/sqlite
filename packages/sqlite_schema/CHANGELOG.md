@@ -96,9 +96,27 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundSelect` has the field `is_ordered_outside`, whether SQLite reads the compound through `SELECT * FROM (…)` to
     order it. Whoever builds a `BoundSelect` sets it to `false` for a query that is no such compound.
     `BoundSelect::of_source` is public and builds one over one source from its results and its filter.
+- prepare a statement that runs within another one (#51)
+  - `Environment` owns its parts, each behind an `Arc`, and has no lifetime. To move over, put the functions, the
+    collations, the modules, and the authorizer behind an `Arc`, which asks each to be `Send + Sync`, and write
+    `Environment` in place of `Environment<'_>`. A connection that changes its functions puts the changed registry
+    behind a new `Arc`.
+  - `Environment` has the field `is_within_statement`, `false` for a statement of the application. With `true`, as for
+    the SQL of a virtual table, defensive mode keeps no shadow table from the statement. The read of the schema behind
+    a plan that a statement carried out takes `true` too.
+  - `Environment` has the field `text`, the `TextSettings` of `sqlite_vm`: what the SQL of a virtual table may use, as
+    its module says. The default is what a statement of the application may.
+  - `DatabaseSchema::read` and `ReadError` are gone, and with them the dependency on `rattlebell__sqlite_btree`. To move
+    over, read the header and the rows of the schema table by a program of the machine, collect the rows in
+    `SchemaRows`, and hand both to `DatabaseSchema::from_rows`.
 
 ### Features
 
+- prepare a statement that runs within another one (#51)
+  - `Environment::is_same` tells whether what was prepared under one environment still holds under another.
+  - `SchemaRows` collects the rows of a schema table that a program reads, and refuses more than the database can hold.
+    `SchemaHeader::empty` is the header of a database without a page.
+  - `DatabaseSchema::opened` gives the `OpenDatabase` that the schema is of.
 - complete what a planner asks of a statement (#32)
   - The statement VACUUM holds the trees and the rows that the new database gets, and the tables to copy, in the order of
     SQLite.
@@ -125,6 +143,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     is taken and changes nothing, as in SQLite. It was refused with `no such collation sequence: `.
   - ANALYZE and REINDEX have the tables of a database in the order in which SQLite goes through them, that of its hash
     table, and ask the authorizer in it. They came in the order of the schema.
+- prepare a statement that runs within another one (#51)
+  - VACUUM of a database in a format below 4 is taken where the row of a view or a trigger is damaged, which was read
+    past under `writable_schema`, also once that is off again. SQLite copies these rows unread.
+  - Such a VACUUM is taken in defensive mode too where a trigger of a shadow table is there from before the mode.
 - complete what a planner asks of a statement (#32)
   - DROP TABLE deletes the rows first also where the only foreign key that names the table cannot be bound, so
     `ImplicitDelete::needs_open_violation` is false there.

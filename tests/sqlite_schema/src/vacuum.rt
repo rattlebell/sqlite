@@ -1,11 +1,16 @@
 //! What VACUUM puts into the new database, against the schema table that sqlite3 leaves behind the same statement.
 
-use rattlebell__sqlite_format::PageNumber;
-use rattlebell__sqlite_schema::{BoundStatement, BoundTable, DataWork, DatabaseChange, NewTreeId, RowKey};
-use rattlebell__sqlite_syntax::Direction;
-use rattlebell__sqlite_vm::DatabaseId;
+use std::sync::Arc;
 
-use crate::support::{table_line, writable, TestConnection};
+use rattlebell__sqlite_format::PageNumber;
+use rattlebell__sqlite_schema::{
+    BoundStatement, BoundTable, DataWork, DatabaseChange, IndexValue, NewTreeId, RowKey, SchemaHeader,
+};
+use rattlebell__sqlite_syntax::{Direction, Limit};
+use rattlebell__sqlite_vm::DatabaseId;
+use sqlite_test_support::pages::schema_format;
+
+use crate::support::{header, schema_of, table_line, writable, TestConnection};
 
 /// The rows of a schema with every kind of object, of which a table was dropped.
 const STORED: [&str; 26] = [
@@ -88,6 +93,8 @@ pub fn run() {
     check_sequences();
     check_empty();
     check_reordered();
+    check_unread_rows();
+    check_other_definition();
     check_filled_table();
     check_missing_collation();
     check_damaged();
@@ -235,10 +242,87 @@ fn check_reordered() {
     let descending = Some((DatabaseId::attached(0), Direction::Descending));
     assert_eq!(reordered.collect::<Vec<_>>(), [descending, None, descending]);
 
-    connection.settings.creates_legacy_format = true;
+    connection.environment.settings.creates_legacy_format = true;
     let copy = copy_of(&connection, "VACUUM");
     assert_eq!(copy.format.map(|format| format.get()), Some(1));
     assert!(copies(&copy).iter().all(|copy| copy.reordered.is_none()));
+}
+
+/// The rows of views and triggers are copied unread, so a damaged one that was read past under `writable_schema` is in
+/// the way of nothing, also once that is off and where the tables have to be read in another format.
+fn check_unread_rows() {
+    let mut connection = TestConnection::with_schema(&[]);
+    connection.environment.settings.allows_schema_writes = true;
+    let lines = [
+        "table|t|t|2|CREATE TABLE t(a)",
+        "index|i|t|3|CREATE INDEX i ON t(a DESC)",
+        "view|v|v|0|CREATE VIEW v AS SELEC",
+        "trigger|r|t|0|CREATE TRIGGER r AFTER INSERT ON t BEGIN SELEC; END",
+    ];
+    let header = SchemaHeader { format: schema_format(1), ..header() };
+    let schema = schema_of(writable(DatabaseId::MAIN, "main"), &lines, header, &connection.environment);
+    assert_eq!(schema.damaged_rows(), [3, 4]);
+    connection.catalog.replace(Arc::new(schema));
+    connection.environment.settings.allows_schema_writes = false;
+    for is_defensive in [false, true] {
+        connection.environment.settings.is_defensive = is_defensive;
+        let copy = copy_of(&connection, "VACUUM");
+        assert_eq!(shown_work(&copy), ["t 2>2, i 3>3"]);
+        assert!(copies(&copy)[0].reordered.is_some());
+    }
+
+    // In defensive mode a row whose first columns say something else than its text defines nothing. What VACUUM does
+    // not run defines nothing either, though `writable_schema` is on and defensive mode off while it runs.
+    connection.environment.settings.allows_schema_writes = true;
+    let others = [
+        "view|i|t|0|CREATE INDEX i ON t(b)",
+        "view|other|t|0|CREATE INDEX other ON t(b)",
+        "table|sqlite_sequence|sqlite_sequence|5|CREATE TABLE t(b)",
+    ];
+    for other in others {
+        let table = "table|t|t|2|CREATE TABLE t(a, b)";
+        let index = "index|i|t|3|CREATE INDEX i ON t(a DESC)";
+        for lines in [[table, other, index], [other, table, index]] {
+            let schema = schema_of(writable(DatabaseId::MAIN, "main"), &lines, header, &connection.environment);
+            connection.catalog.replace(Arc::new(schema));
+            let copy = copy_of(&connection, "VACUUM");
+            assert_eq!(shown_work(&copy), ["t 2>2, i 3>3"], "{}", other);
+            let filled = copies(&copy)[0].reordered.map(|table| &table.table);
+            let indexes: Vec<_> = filled.iter().flat_map(|table| &table.indexes).map(|index| &index.key[0]).collect();
+            assert!(matches!(&indexes[..], [term] if term.direction == Direction::Descending), "{}", other);
+            assert!(matches!(&indexes[0].value, IndexValue::Column(column) if column.position() == 0), "{}", other);
+        }
+    }
+}
+
+/// The rows go into no table that differs from the old one in more than the directions of its indexes, since the new
+/// trees are those of the old one.
+fn check_other_definition() {
+    let mut connection = TestConnection::in_format(1);
+    connection.carry_out("CREATE TABLE t(a)");
+    connection.carry_out("CREATE INDEX i ON t(a DESC, a + 1)");
+    assert!(copies(&copy_of(&connection, "VACUUM"))[0].reordered.is_some());
+    // The schema was read before the limit was lowered, which only the index is past.
+    connection.environment.settings.limits.set(Limit::Columns, 1);
+    connection.check_refusal("VACUUM", Some("malformed database schema (t)"));
+
+    // The row of a view defines the table where it stands first, and VACUUM does not run it.
+    let mut connection = TestConnection::with_schema(&[]);
+    connection.environment.settings.allows_schema_writes = true;
+    let header = SchemaHeader { format: schema_format(1), ..header() };
+    let index = "index|i|t|3|CREATE INDEX i ON t(a DESC)";
+    for (view, table) in [
+        ("t(a PRIMARY KEY, b) WITHOUT ROWID", "t(a PRIMARY KEY, b UNIQUE) WITHOUT ROWID"),
+        ("t(a, b)", "t(a, b, c)"),
+        ("t(a, b)", "t(b, a)"),
+        ("t(a, b)", "t(a, b AS (a))"),
+    ] {
+        let row = |kind: &str, definition: &str| format!("{}|t|t|2|CREATE TABLE {}", kind, definition);
+        let lines = [&*row("view", view), &*row("table", table), index];
+        let schema = schema_of(writable(DatabaseId::MAIN, "main"), &lines, header, &connection.environment);
+        connection.catalog.replace(Arc::new(schema));
+        connection.check_refusal("VACUUM", Some("malformed database schema (t)"));
+    }
 }
 
 /// The table to insert the rows into has no root, and nothing that VACUUM turns off.
@@ -281,7 +365,7 @@ fn check_missing_collation() {
 fn check_damaged() {
     let check = |rows: &[&str], expected: Result<&[&str], &str>| {
         let mut connection = TestConnection::with_schema(&[]);
-        connection.settings.allows_schema_writes = true;
+        connection.environment.settings.allows_schema_writes = true;
         connection.take_rows(writable(DatabaseId::MAIN, "main"), rows);
         match expected {
             Ok(work) => assert_eq!(shown_work(&copy_of(&connection, "VACUUM")), work, "{:?}", rows),
