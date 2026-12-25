@@ -78,8 +78,9 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
   system, a little longer each time. `Patience::Handler(closure)` gets how often the call asked it before and answers
   whether to try again, as the callback of `sqlite3_busy_handler`, and does the waiting itself. `interrupt` is a flag
   any thread may set. Each wait asks it before the patience, and one it ends is `PagerError::Interrupted`.
-- `CacheCounters { pages_found, pages_read, pages_written, pages_held }`: the first three count from the open on, as
-  hit, miss, and write of `sqlite3_db_status` do.
+- `CacheCounters { pages_found, pages_read, pages_written, pages_spilled, pages_held }`: the first four count from the
+  open on, as hit, miss, write, and spill of `sqlite3_db_status` do. The spilled pages are those of the written ones
+  that went out before the commit, for want of room in the cache.
 - `JournalMode`: `Delete`, `Truncate`, `Persist`, `Memory`, `Off`. `Synchronous`: `Off`, `Normal`, `Full`, `Extra`.
 - `WriteIntent`: `Reserved` lets others read until the commit, `Exclusive` keeps them out.
 - `CheckpointMode`, `CheckpointOutcome`, and `WalFault` are those of `rattlebell__sqlite_wal`.
