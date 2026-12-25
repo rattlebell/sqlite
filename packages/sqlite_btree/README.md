@@ -13,7 +13,7 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 use std::sync::Arc;
 
 use rattlebell__sqlite_btree::{Btree, BtreeError, SeekPosition, TreeKind};
-use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, PageGeometry, PageSize, TextEncoding};
+use rattlebell__sqlite_format::NewDatabase;
 use rattlebell__sqlite_pager::{Pager, PagerOptions, PagerSettings, WriteIntent};
 use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode};
 
@@ -40,12 +40,7 @@ fn store(btree: &mut Btree) -> Result<Vec<i64>, BtreeError> {
 
 let options = PagerOptions { access: OpenMode::ReadWriteCreate, settings: PagerSettings::default() };
 let pager = Pager::open(Arc::new(MemoryVfs::new(1, 0)), "/notes", options).unwrap();
-let new_database = NewDatabase {
-    geometry: PageGeometry::new(PageSize::new(4096).unwrap(), 0).unwrap(),
-    encoding: TextEncoding::Utf8,
-    auto_vacuum: AutoVacuum::Off,
-};
-let mut btree = Btree::open(pager, new_database);
+let mut btree = Btree::open(pager, NewDatabase::default());
 assert_eq!(store(&mut btree), Ok(vec![1, 3]));
 ```
 
