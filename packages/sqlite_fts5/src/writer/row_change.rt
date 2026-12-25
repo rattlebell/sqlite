@@ -2,29 +2,28 @@
 
 //! INSERT, UPDATE, and DELETE of a row.
 
-use rattlebell__sqlite_format::{Value, ValueRef};
-use rattlebell__sqlite_vm::{
-    integer_of, whole_number_of, CallError, ConflictResolution, HostStatement, SubtypedValue,
-};
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_vm::{integer_of, CallError, ConflictResolution, HostStatement, SubtypedValue};
 
-use crate::core::declaration::{ContentKind, TableDefinition};
+use crate::core::declaration::TableDefinition;
 use crate::core::tokenizer::Tokenizer;
-use crate::failure::{mismatch, without_text};
-use crate::locale::LocaleMark;
-use crate::shadow::content::{ContentRow, ContentRows};
+use crate::failure::mismatch;
+use crate::shadow::whole_integer_of;
 use crate::storage::row::NewRow;
 use crate::storage::Storage;
 
 /// One change of a table, with what it works with. `columns` always has the declared ones alone.
 pub(crate) struct RowChange<'a> {
-    pub(crate) definition: &'a TableDefinition,
-    pub(crate) mark: &'a LocaleMark,
     pub(crate) storage: &'a mut Storage,
     pub(crate) tokenizer: &'a mut dyn Tokenizer,
     pub(crate) host: &'a mut dyn HostStatement,
 }
 
 impl RowChange<'_> {
+    pub(crate) fn definition(&self) -> &TableDefinition {
+        self.storage.definition()
+    }
+
     /// Adds a row and answers its rowid.
     pub(crate) fn insert(
         &mut self,
@@ -33,11 +32,12 @@ impl RowChange<'_> {
         resolution: ConflictResolution,
     ) -> Result<i64, CallError> {
         self.require_plain_texts(columns)?;
-        if let (true, Some(rowid)) = (self.replaces(resolution), self.whole_rowid(rowid)) {
+        let whole_rowid = whole_integer_of(rowid, self.host.context().encoding);
+        if let (true, Some(rowid)) = (self.replaces(resolution), whole_rowid) {
             self.storage.delete(rowid, self.tokenizer, self.host)?;
         }
         let row = NewRow::new(rowid, columns, &[], None);
-        Ok(self.storage.insert(&row, self.tokenizer, self.host)?)
+        self.storage.insert(&row, self.tokenizer, self.host)
     }
 
     /// Gives the row `key` other values and the rowid `new_key`. Where a table does not replace a row that is in the
@@ -54,18 +54,18 @@ impl RowChange<'_> {
         let [old, new] = [key, new_key].map(|key| integer_of(key.as_value_ref(), encoding));
         let is_moved = old != new;
         let keeps_index = self.keeps_index(is_moved, unassigned)?;
-        self.whole_rowid(new_key).ok_or_else(mismatch)?;
+        whole_integer_of(new_key, encoding).ok_or_else(mismatch)?;
 
         if keeps_index {
-            let row = self.find_row(old)?;
+            let row = self.storage.find_row(old, self.host)?;
             let row = NewRow::new(new_key, columns, unassigned, row.as_ref());
             self.storage.insert_content(&row, true, self.host)?;
         } else if is_moved && !self.replaces(resolution) {
-            let row = self.find_row(old)?;
+            let row = self.storage.find_row(old, self.host)?;
             let row = NewRow::new(new_key, columns, unassigned, row.as_ref());
             let rowid = self.storage.insert_content(&row, false, self.host)?;
             self.storage.delete(old, self.tokenizer, self.host)?;
-            self.storage.insert_into_index(rowid, &row, self.tokenizer, self.host)?;
+            self.storage.index_columns(rowid, &row.columns, self.tokenizer, self.host)?;
         } else {
             let row = self.storage.delete(old, self.tokenizer, self.host)?;
             if is_moved {
@@ -79,22 +79,25 @@ impl RowChange<'_> {
 
     /// Takes out a row.
     pub(crate) fn delete(&mut self, key: &Value) -> Result<(), CallError> {
-        if matches!(self.definition.content, ContentKind::Contentless { deletes: false, .. }) {
-            let message = format!("cannot DELETE from contentless fts5 table: {}", self.definition.name);
+        let definition = self.definition();
+        if definition.keeps_no_indexed_text() && !definition.deletes_without_text() {
+            let message = format!("cannot DELETE from contentless fts5 table: {}", definition.name);
             return Err(CallError::failed(message));
         }
         let rowid = integer_of(key.as_value_ref(), self.host.context().encoding);
-        self.storage.delete(rowid, self.tokenizer, self.host)?;
-        Ok(())
+        self.storage.delete(rowid, self.tokenizer, self.host).map(drop)
     }
 
     /// Whether an UPDATE of a table without its texts leaves the index as it is, since it assigns only columns that the
     /// index does not hold. One that changes the index needs every text of it. `fts5ContentlessUpdate`.
     fn keeps_index(&self, is_moved: bool, unassigned: &[usize]) -> Result<bool, CallError> {
-        let ContentKind::Contentless { deletes, .. } = self.definition.content else { return Ok(false) };
+        let definition = self.definition();
+        if !definition.keeps_no_indexed_text() {
+            return Ok(false);
+        }
         let mut keeps_text = false;
         let mut assigns_text = false;
-        for (number, _) in self.definition.columns.iter().enumerate().filter(|(_, column)| column.is_indexed) {
+        for (number, _) in definition.columns.iter().enumerate().filter(|(_, column)| column.is_indexed) {
             if unassigned.contains(&number) {
                 keeps_text = true;
             } else {
@@ -104,41 +107,27 @@ impl RowChange<'_> {
         if !assigns_text && !is_moved {
             return Ok(true);
         }
-        let refused = match deletes {
+        let refused = match definition.deletes_without_text() {
             false => "cannot UPDATE contentless fts5 table",
             true if keeps_text => "cannot UPDATE a subset of columns on fts5 contentless-delete table",
             true => return Ok(false),
         };
-        Err(CallError::failed(format!("{}: {}", refused, self.definition.name)))
+        Err(CallError::failed(format!("{}: {}", refused, definition.name)))
     }
 
     /// Whether the table takes out a row that is in the way of another one. Any other kind of content fails with it, as
     /// `ABORT` does, or does not see it.
     fn replaces(&self, resolution: ConflictResolution) -> bool {
-        let can_replace = self.definition.content == ContentKind::Stored || self.definition.deletes_without_text();
+        let can_replace = self.definition().stores_text() || self.definition().deletes_without_text();
         can_replace && resolution == ConflictResolution::Replace
     }
 
     /// A value of `fts5_locale()` belongs only into a table that keeps locales.
     fn require_plain_texts(&self, columns: &[SubtypedValue]) -> Result<(), CallError> {
-        if !self.definition.has_locales && columns.iter().any(|column| self.mark.is_on(&column.value)) {
+        let mark = self.storage.mark();
+        if !self.definition().has_locales && columns.iter().any(|column| mark.is_on(&column.value)) {
             return Err(CallError { text: Some("fts5_locale() requires locale=1".to_string()), ..mismatch() });
         }
         Ok(())
-    }
-
-    /// `rowid` as an integer, where it is one or a text of one.
-    fn whole_rowid(&self, rowid: &Value) -> Option<i64> {
-        match whole_number_of(rowid.as_value_ref(), self.host.context().encoding) {
-            ValueRef::Integer(rowid) => Some(rowid),
-            _ => None,
-        }
-    }
-
-    /// The content of a row that an UPDATE replaces, for the columns that it leaves alone.
-    /// `sqlite3Fts5StorageFindDeleteRow`.
-    fn find_row(&mut self, rowid: i64) -> Result<Option<ContentRow>, CallError> {
-        let walk = self.storage.walk(ContentRows::WithRowid(Value::Integer(rowid)), self.host)?;
-        walk.into_first(self.host).map_err(without_text)
     }
 }
