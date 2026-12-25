@@ -1,0 +1,320 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__sqlite_planner::{PlanError, PlanErrorKind};
+use rattlebell__sqlite_schema::{AlterFault, DefinitionFault, DropFault, NameFault, SchemaError, SchemaErrorKind};
+use rattlebell__sqlite_syntax::ParseErrorKind;
+use rattlebell__sqlite_vm::{BuildFault, CallError, ConstraintKind, ResultCode, VmError};
+
+use crate::core::parameter_slots::ParameterFault;
+use crate::core::transaction_end::TransactionEnded;
+use crate::core::uri::UriFault;
+
+/// Why a call failed.
+///
+/// `Display` and `Debug` show its kind and its code. Its message can hold what a row, an argument, or a path holds, so
+/// it stands in `message` alone: mind where that goes.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Error {
+    kind: ErrorKind,
+    code: ResultCode,
+    message: String,
+    offset: Option<usize>,
+}
+
+/// What a program can act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Another connection, or a statement of this one, holds a lock that the call needs. It can be tried again.
+    Busy,
+    /// Another statement of this connection is in the way.
+    Locked,
+    /// The change breaks a constraint. `Unspecified` stands for every fault that SQLite counts among them and that is
+    /// none of the others.
+    Constraint(ConstraintKind),
+    /// The database is only read.
+    ReadOnly,
+    /// The statement was ended from outside.
+    Interrupted,
+    /// Another statement rolled back what this one was using.
+    Aborted,
+    /// The database is damaged.
+    Corrupt,
+    /// The file is no database.
+    NotADatabase,
+    /// The disk or the table is full.
+    Full,
+    /// The file system failed.
+    Io,
+    /// The database cannot be opened, such as for a file that is missing or a URI that says nothing.
+    CannotOpen,
+    /// A value, a statement, a result, or a schema is larger than the limit.
+    TooLarge,
+    /// There is no memory left.
+    OutOfMemory,
+    /// This version does not do that yet.
+    Unsupported,
+    /// The statement is refused before it runs: its words, a name in it, or what it asks for.
+    Statement,
+    /// The statement began and failed for a reason of its own, which the message names, such as a function without an
+    /// answer or a COMMIT without a transaction.
+    Failed,
+    /// A value that has to be an integer is none, such as one for an `INTEGER PRIMARY KEY`.
+    Mismatch,
+    /// The values do not fit the parameters of the statement.
+    Parameters,
+    /// The authorizer refuses it.
+    Unauthorized,
+    /// Other connections changed the schema again and again while the statement was to begin.
+    SchemaChanged,
+    /// A column of a row does not give what was asked for.
+    Column(ColumnFault),
+    /// The program calls what it may not call there.
+    Misuse,
+    /// This package broke a rule of its own. Please report it.
+    Internal,
+}
+
+/// Why a column of a row does not give what was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ColumnFault {
+    /// The row has no column of this name or number.
+    Missing,
+    /// Two columns have this name. Read them by their number, or name them apart with `AS`.
+    Ambiguous,
+    /// The value is NULL, and the type asked for has no place for it. Ask for an `Option`.
+    Null,
+    /// The value is of another type than the one asked for, or beyond what that holds.
+    WrongType,
+}
+
+impl Error {
+    /// What a program can act on.
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// The extended result code that SQLite has for it, or for what comes closest.
+    pub fn code(&self) -> ResultCode {
+        self.code
+    }
+
+    /// The text for a person, in the words of SQLite where SQLite has some. It can hold text of the statement and of
+    /// the schema, and also what a row, an argument, or a path holds.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The byte of the statement at which the fault stands, where that is known. `sqlite3_error_offset`
+    pub fn offset(&self) -> Option<usize> {
+        self.offset
+    }
+
+    /// A column that does not give what was asked for. An unknown column has the code by which the calls of SQLite for
+    /// a column refuse it, and a value that does not fit has that of a value that is no integer.
+    pub(crate) fn of_column(fault: ColumnFault, message: String) -> Error {
+        let error = match fault {
+            ColumnFault::Missing => VmError::NoParameter,
+            ColumnFault::Ambiguous => VmError::Failed,
+            ColumnFault::Null | ColumnFault::WrongType => VmError::NoInteger,
+        };
+        Error { kind: ErrorKind::Column(fault), code: error.code(), message, offset: None }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (code {})", self.kind, self.code.number())
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Error").field("kind", &self.kind).field("code", &self.code.number()).finish_non_exhaustive()
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// A failure of a statement that runs, of a file, or of a transaction.
+impl From<CallError> for Error {
+    fn from(error: CallError) -> Error {
+        let code = error.error.code();
+        let kind = match error.error {
+            VmError::Constraint(kind) => ErrorKind::Constraint(kind),
+            _ => find_kind(code, ErrorKind::Failed),
+        };
+        Error { kind, code, message: error.message().into_owned(), offset: None }
+    }
+}
+
+/// The same with the text that SQLite has for the code.
+impl From<VmError> for Error {
+    fn from(error: VmError) -> Error {
+        CallError::from(error).into()
+    }
+}
+
+/// A statement that gets no program.
+impl From<PlanError> for Error {
+    fn from(error: PlanError) -> Error {
+        let code = ResultCode::new(find_refusal_code(&error.kind));
+        let kind = match &error.kind {
+            PlanErrorKind::Unsupported(_) => ErrorKind::Unsupported,
+            // SQLite answers these two with codes that stand for other failures.
+            PlanErrorKind::Schema(SchemaErrorKind::Definition(DefinitionFault::TooManyObjects)) => ErrorKind::TooLarge,
+            PlanErrorKind::Schema(SchemaErrorKind::Name(NameFault::FunctionNotAuthorized { .. })) => {
+                ErrorKind::Unauthorized
+            }
+            _ => find_kind(code, ErrorKind::Statement),
+        };
+        Error { kind, code, message: error.kind.to_string(), offset: error.offset }
+    }
+}
+
+/// A statement or a schema that is refused.
+impl From<SchemaError> for Error {
+    fn from(error: SchemaError) -> Error {
+        PlanError::from(error).into()
+    }
+}
+
+/// Values that do not fit the parameters of a statement.
+impl From<ParameterFault> for Error {
+    fn from(fault: ParameterFault) -> Error {
+        CallError { error: VmError::NoParameter, text: Some(fault.to_string()) }.into()
+    }
+}
+
+/// A guard whose transaction has ended before it.
+impl From<TransactionEnded> for Error {
+    fn from(fault: TransactionEnded) -> Error {
+        CallError { error: VmError::NoTransaction, text: Some(fault.to_string()) }.into()
+    }
+}
+
+/// A name that is no database.
+impl From<UriFault> for Error {
+    fn from(fault: UriFault) -> Error {
+        let kind = match fault {
+            UriFault::Unsupported { .. } => ErrorKind::Unsupported,
+            _ => ErrorKind::CannotOpen,
+        };
+        let code = match fault {
+            // `SQLITE_PERM`
+            UriFault::AccessModeNotAllowed { .. } => ResultCode::new(3),
+            _ => VmError::Failed.code(),
+        };
+        Error { kind, code, message: fault.to_string(), offset: None }
+    }
+}
+
+/// The kind that the primary code stands for. `SQLITE_ERROR` says no more than that something failed, so the caller
+/// says what that is.
+fn find_kind(code: ResultCode, of_plain_error: ErrorKind) -> ErrorKind {
+    match code.number() & 0xff {
+        1 => of_plain_error,
+        4 => ErrorKind::Aborted,
+        5 => ErrorKind::Busy,
+        6 => ErrorKind::Locked,
+        7 => ErrorKind::OutOfMemory,
+        8 => ErrorKind::ReadOnly,
+        9 => ErrorKind::Interrupted,
+        10 => ErrorKind::Io,
+        11 => ErrorKind::Corrupt,
+        13 => ErrorKind::Full,
+        14 => ErrorKind::CannotOpen,
+        17 => ErrorKind::SchemaChanged,
+        18 => ErrorKind::TooLarge,
+        19 => ErrorKind::Constraint(ConstraintKind::Unspecified),
+        20 => ErrorKind::Mismatch,
+        21 => ErrorKind::Misuse,
+        23 => ErrorKind::Unauthorized,
+        25 => ErrorKind::Parameters,
+        26 => ErrorKind::NotADatabase,
+        _ => ErrorKind::Internal,
+    }
+}
+
+/// The code with which SQLite refuses the statement. A limit that this port has alone gets the code of a value that is
+/// too long, and what no statement can cause gets that of a fault within SQLite.
+fn find_refusal_code(kind: &PlanErrorKind) -> i32 {
+    match kind {
+        PlanErrorKind::Schema(kind) => find_schema_code(kind),
+        PlanErrorKind::NoQuerySolution | PlanErrorKind::TooManyTables { .. } | PlanErrorKind::Unsupported(_) => 1,
+        PlanErrorKind::MissingRoot => 11,
+        // `SQLITE_CORRUPT_SEQUENCE`, `autoIncBegin` in `insert.c`.
+        PlanErrorKind::DamagedSequences => 523,
+        PlanErrorKind::TooManyChangeParts { .. } | PlanErrorKind::TooManyRepeatedBytes { .. } => 18,
+        PlanErrorKind::Build(error) => match error.fault {
+            BuildFault::TooManyParameters | BuildFault::TooManyRegisters | BuildFault::TooManyColumns => 18,
+            _ => 2,
+        },
+        PlanErrorKind::Inconsistent => 2,
+    }
+}
+
+fn find_schema_code(kind: &SchemaErrorKind) -> i32 {
+    match kind {
+        // `sqlite3RunParser` in `tokenize.c` for the first one, and limits of this port for the others.
+        SchemaErrorKind::Statement(ParseErrorKind::StatementTooLong | ParseErrorKind::TreeTooDeep { .. })
+        | SchemaErrorKind::TooLarge
+        | SchemaErrorKind::IndexesTooLarge => 18,
+        // `SQLITE_ERROR_MISSING_COLLSEQ`, `sqlite3GetCollSeq` in `callback.c`.
+        SchemaErrorKind::Name(NameFault::NoSuchCollation { .. }) => 257,
+        // `sqlite3AuthReadCol` and `sqlite3AuthCheck` in `auth.c`. A function that is refused has the plain code.
+        SchemaErrorKind::Name(NameFault::NotAuthorized | NameFault::ReadProhibited { .. }) => 23,
+        // `sqlite3InitCallback` in `prepare.c` breaks off the read of the rows, whose code hides its own.
+        SchemaErrorKind::Definition(DefinitionFault::TooManyObjects) => 4,
+        SchemaErrorKind::Malformed { .. }
+        | SchemaErrorKind::Alter(AlterFault::Corrupt)
+        | SchemaErrorKind::Drop(DropFault::UnusableStatistics) => 11,
+        // What `sqlite3ErrorMsg` in `util.c` sets for every other message.
+        _ => 1,
+    }
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ErrorKind::Busy => "the database is locked",
+            ErrorKind::Locked => "another statement of the connection is in the way",
+            ErrorKind::Constraint(ConstraintKind::Unspecified) => "a constraint failed",
+            ErrorKind::Constraint(kind) => return write!(f, "a {} constraint failed", kind),
+            ErrorKind::ReadOnly => "the database is only read",
+            ErrorKind::Interrupted => "the statement was interrupted",
+            ErrorKind::Aborted => "another statement rolled back the transaction",
+            ErrorKind::Corrupt => "the database is damaged",
+            ErrorKind::NotADatabase => "the file is not a database",
+            ErrorKind::Full => "the database or the disk is full",
+            ErrorKind::Io => "the file system failed",
+            ErrorKind::CannotOpen => "the database cannot be opened",
+            ErrorKind::TooLarge => "a limit on sizes is exceeded",
+            ErrorKind::OutOfMemory => "out of memory",
+            ErrorKind::Unsupported => "this version does not support it",
+            ErrorKind::Statement => "the statement was refused",
+            ErrorKind::Failed => "the statement failed",
+            ErrorKind::Mismatch => "a value is not an integer where one has to be",
+            ErrorKind::Parameters => "the values do not fit the parameters of the statement",
+            ErrorKind::Unauthorized => "the authorizer refused it",
+            ErrorKind::SchemaChanged => "the schema of the database changed",
+            ErrorKind::Column(fault) => return fault.fmt(f),
+            ErrorKind::Misuse => "the call is not allowed here",
+            ErrorKind::Internal => "a fault of this package",
+        })
+    }
+}
+
+impl fmt::Display for ColumnFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ColumnFault::Missing => "the row has no such column",
+            ColumnFault::Ambiguous => "two columns of the row have this name",
+            ColumnFault::Null => "the value of the column is NULL",
+            ColumnFault::WrongType => "the value of the column does not fit the type",
+        })
+    }
+}

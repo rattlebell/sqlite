@@ -2,7 +2,7 @@
 # and test_program and defines build_test_program.
 
 bell="$root/node_modules/.bin/bell"
-test_program="$root/tests/.rattlebell/build/sqlite_tests"
+test_program="$root/tests/.rattlebell/build/test_program"
 
 [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
 
