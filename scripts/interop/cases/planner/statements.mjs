@@ -15,47 +15,29 @@ const readTable = ({ source, keys }) =>
 // Each comparison gives { isTaken, differences, isLast }, where isLast ends the statements over the table.
 const compareQuery = async (session, statement) =>
 {
-  const { isTaken, difference } = await compareStatement(session, statement);
+  const { isTaken, differences } = await compareStatement(session, statement);
 
-  return { isTaken: isTaken, differences: difference === null ? [] : [difference], isLast: false };
+  return { isTaken: isTaken, differences: differences, isLast: false };
 };
 
 // The rows of the table are compared behind the change.
 const compareChange = async (session, statement, table) =>
 {
-  const { isTaken, difference } = await compareStatement(session, statement);
+  const changed = await compareStatement(session, statement);
   const read = await compareStatement(session, readTable(table));
   const differences = [
-    ...(difference === null ? [] : [difference]),
-    ...(read.difference === null ? [] : [`${decodeStatement(statement)}\n${read.difference}`]),
+    ...changed.differences,
+    ...read.differences.map((difference) => `${decodeStatement(statement)}\n${difference}`),
   ];
   // Behind a difference the two tables are not the same any more, and behind the highest rowid the next is random.
   const isLast = differences.length > 0 || read.rows.some((row) => row.split(',').includes(HIGHEST_ROWID_WORD));
 
-  return { isTaken: isTaken, differences: differences, isLast: isLast };
+  return { isTaken: changed.isTaken, differences: differences, isLast: isLast };
 };
 
-// Runs statements of build over one table, each held to sqlite3 by compare.
-const compareOverTable = (build, compare) =>
-  async (session, { random, database: table, encoding, statementCount }) =>
-  {
-    const differences = [];
-    let takenCount = 0;
-
-    for (let i = 0; i < statementCount; i += 1)
-    {
-      const compared = await compare(session, build(random, table, encoding), table);
-      takenCount += compared.isTaken ? 1 : 0;
-      differences.push(...compared.differences);
-
-      if (compared.isLast)
-      {
-        break;
-      }
-    }
-
-    return { takenCount: takenCount, differences: differences };
-  };
+// The openDatabase of a kind whose statements come from build, each held to sqlite3 by compare.
+const compareEach = (build, compare) => (session, { random, database, encoding }) =>
+  () => compare(session, build(random, database, encoding), database);
 
 export const plannerStatementCases = createSessionCases([
   {
@@ -65,7 +47,7 @@ export const plannerStatementCases = createSessionCases([
     statementCount: 40,
     fewestTaken: 0.5,
     buildDatabase: buildTable,
-    compareOver: compareOverTable(buildStatement, compareQuery),
+    openDatabase: compareEach(buildStatement, compareQuery),
   },
   {
     name: 'changes over one table',
@@ -74,6 +56,6 @@ export const plannerStatementCases = createSessionCases([
     statementCount: 40,
     fewestTaken: 0.4,
     buildDatabase: buildConstrainedTable,
-    compareOver: compareOverTable(buildChange, compareChange),
+    openDatabase: compareEach(buildChange, compareChange),
   },
 ]);

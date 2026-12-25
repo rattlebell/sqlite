@@ -3,9 +3,9 @@ import { buildSchemaChange } from '../schema/changes.mjs';
 import { newNames, writeName } from '../schema/writing.mjs';
 
 // Statements of a session that creates, fills, changes, and drops objects. An object is { database, type, name,
-// tableName, columns }, the columns by their names. Most faults come by themselves: a name that is taken, a UNIQUE
-// that the rows break, a column that something else names. Some values are long, and some tables get many rows, so
-// that their trees take several pages.
+// columns }, the columns by their names. Most faults come by themselves: a name that is taken, a UNIQUE that the rows
+// break, a column that something else names. Some values are long, and some tables get many rows, so that their trees
+// take several pages.
 
 const mostRows = [4, 4, 90];
 const MOST_COPIED_ROWS = 60;

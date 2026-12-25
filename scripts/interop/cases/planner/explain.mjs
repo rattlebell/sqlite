@@ -1,12 +1,12 @@
 import { expectNoDifferences } from '../../differences.mjs';
 import { formatPlan } from '../../planner/plan-lines.mjs';
 import {
-  compareStatement, findDamage, openPlannerSession, rowsToPlan, startDatabase,
+  findDamage, findDifferences, openPlannerSession, rowsToPlan, startDatabase,
 } from '../../planner/sessions.mjs';
 import { statementToHex } from '../../syntax/questions.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
-// EXPLAIN and EXPLAIN QUERY PLAN as statements of their own, on both sides. compareStatement compares the counters too,
+// EXPLAIN and EXPLAIN QUERY PLAN as statements of their own, on both sides. findDifferences compares the counters too,
 // and a table is read behind each statement that would change it.
 
 const setup = [
@@ -80,23 +80,18 @@ const compareExplained = async (bench, { prefix, toComparedRows }, { encoding })
 {
   const session = await openPlannerSession(bench);
   await startDatabase(session, { encoding: encoding, setup: setup });
-  const differences = [];
-
-  const compare = async (statement, options) =>
-  {
-    const { difference } = await compareStatement(session, statement, { isPlanLeftOut: true, ...options });
-    differences.push(...(difference === null ? [] : [difference]));
-  };
-
-  await compare('PRAGMA foreign_keys = ON');
-
-  for (const statement of explained)
-  {
-    // So that the counters show whether the EXPLAIN sets them.
-    await compare('UPDATE t SET c = c');
-    await compare(`${prefix} ${statement}`, { toComparedRows: toComparedRows });
-    await compare('SELECT * FROM t; SELECT * FROM log');
-  }
+  const statements = [
+    { sql: 'PRAGMA foreign_keys = ON' },
+    ...explained.flatMap((statement) => [
+      // So that the counters show whether the EXPLAIN sets them.
+      { sql: 'UPDATE t SET c = c' },
+      { sql: `${prefix} ${statement}`, toComparedRows: toComparedRows },
+      { sql: 'SELECT * FROM t; SELECT * FROM log' },
+    ]),
+  ];
+  const differences = await findDifferences(
+    session, statements.map((statement) => ({ ...statement, isPlanLeftOut: true })),
+  );
 
   expectNoDifferences([...differences, ...(await findDamage(session))]);
 };

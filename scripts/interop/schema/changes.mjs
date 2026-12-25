@@ -8,7 +8,7 @@ const COLUMN_SEPARATOR = String.fromCodePoint(0x1f);
 
 // The rows of the objects of these databases. The columns of a view are left out, since a view that names what is gone has
 // none, and so are those of a virtual table.
-export const buildObjectsQuery = (databases) =>
+export const buildObjectsSelect = (databases) =>
 {
   const selects = databases.map((database) =>
     [
@@ -18,9 +18,16 @@ export const buildObjectsQuery = (databases) =>
     ].join(' '),
   );
 
-  return `SELECT ${toWordsSql(['database', 'type', 'name', 'columns'])} FROM (${selects.join(' UNION ALL ')})`;
+  return selects.join(' UNION ALL ');
 };
 
+// The same rows as words, for a session that shows the values as they are.
+export const buildObjectsQuery = (databases) =>
+{
+  return `SELECT ${toWordsSql(['database', 'type', 'name', 'columns'])} FROM (${buildObjectsSelect(databases)})`;
+};
+
+// The object of a row of words. One without columns gets a single column with an empty name.
 export const parseObject = (row) =>
 {
   const [database, type, name, columns] = row.split(',').map((word) => (word === 'null' ? '' : decodeText(word, 'UTF-8')));

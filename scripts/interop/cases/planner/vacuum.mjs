@@ -3,11 +3,12 @@ import { dirname, join } from 'node:path';
 
 import { expectAnswer } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
-import { autoVacuumModes } from '../../layouts.mjs';
+import { withAutoVacuumModes } from '../../layouts.mjs';
 import { openInspectedSession } from '../../planner/databases.mjs';
 import {
   compareStatement, findDamage, findDifferences, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
 } from '../../planner/sessions.mjs';
+import { buildLongText, manyRows } from '../../planner/sql-parts.mjs';
 import { createTopicCases } from '../../topics.mjs';
 import { describeTreePage, HEADER_LENGTH, readPageSize } from '../../tree-pages.mjs';
 
@@ -18,10 +19,6 @@ const SQLITE_COPY = 'copy.db';
 const PACKAGE_COPY = 'package-copy.db';
 
 const SHOWN_LENGTH = 600;
-
-const manyRows = 'WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 3000)';
-
-const buildLongText = (length) => `'${'long '.repeat(length / 5)}'`;
 
 const oldFormatTopic = (name, setup) => ({ name: `the old format, ${name}`, isOldFormat: true, setup: setup });
 
@@ -239,14 +236,13 @@ const compareCopies = async (bench, { statements = [], ...database }, options) =
   // Without it sqlite3 leaves what a page held before between its cells, where the package writes zeros.
   await expectAnswer(session.sqlite, 'PRAGMA secure_delete = ON;', '1');
   const intoStatement = { packageStatement: `VACUUM INTO '${PACKAGE_COPY}'` };
-  const { difference: intoDifference } = await compareStatement(
-    session, `VACUUM INTO '${SQLITE_COPY}'`, intoStatement,
-  );
-  const intoDifferences = await findFileDifferences(session, SQLITE_COPY, PACKAGE_COPY);
-  const { difference } = await compareStatement(session, 'VACUUM');
+  const into = await compareStatement(session, `VACUUM INTO '${SQLITE_COPY}'`, intoStatement);
+  const copyDifferences = await findFileDifferences(session, SQLITE_COPY, PACKAGE_COPY);
+  const vacuumed = await compareStatement(session, 'VACUUM');
   const differences = [
-    ...[intoDifference, difference].filter((text) => text !== null),
-    ...intoDifferences,
+    ...into.differences,
+    ...vacuumed.differences,
+    ...copyDifferences,
     ...(await findFileDifferences(session, SQLITE_DATABASE, PACKAGE_DATABASE)),
     ...(await findDifferences(session, statements)),
     ...(await findDamage(session)),
@@ -257,8 +253,6 @@ const compareCopies = async (bench, { statements = [], ...database }, options) =
 export const plannerVacuumCases = createTopicCases({
   subject: 'planner: VACUUM',
   firstSeed: 84000,
-  topics: autoVacuumModes.flatMap((autoVacuum) =>
-    topics.map((topic) => ({ ...topic, name: `${topic.name}, auto_vacuum ${autoVacuum}`, autoVacuum: autoVacuum })),
-  ),
+  topics: withAutoVacuumModes(topics),
   check: (bench, { name, ...topic }, { encoding }) => compareCopies(bench, topic, { encoding: encoding }),
 });
