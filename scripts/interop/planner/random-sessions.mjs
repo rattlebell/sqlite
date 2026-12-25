@@ -3,10 +3,9 @@ import assert from 'node:assert/strict';
 import { expectNoDifferences } from '../differences.mjs';
 import { encodings } from '../layouts.mjs';
 import { createSeedCases } from '../topics.mjs';
-import { compareStatement, findDamage, openPlannerSession, startDatabase } from './sessions.mjs';
+import { compareStatement, findDamage, openSession, startDatabase } from './sessions.mjs';
 
 // Sessions of random statements over random databases, on both sides. A kind of them is an entry:
-// - commandSet: that of openPlannerSession, which begins the name of the case; planner for a kind without one.
 // - name: what the statements are, in the name of the case.
 // - unit: what a database is called in the steps and in a difference, such as table.
 // - databaseCount and statementCount: how many databases, and how many statements over each.
@@ -14,13 +13,13 @@ import { compareStatement, findDamage, openPlannerSession, startDatabase } from 
 //   of refusals.
 // - buildDatabase(random, encoding): a database, whose field setup holds the statements that fill it, and options, which
 //   it can lack, further ones of startDatabase.
-// - openSession(bench, commandSet): the session, for a kind that needs more than openPlannerSession opens.
+// - openKindSession(bench, commandSet): the session, for a kind that needs another one than openSession opens.
 // - openDatabase(session, { random, database, encoding }): prepares the session for a database that both sides have
 //   open, and gives compareNext(), which runs the next statement and gives { isTaken, differences, isLast }. isLast
 //   ends the statements over the database, and can be missing where they go on, as in the answer of compareStatement.
 
-// Another seed than 0 tries statements that no run before had: PLANNER_SEED=7 scripts/check-against-sqlite.sh
-const firstSeed = Number(process.env.PLANNER_SEED ?? 0);
+// Another number than 0 tries statements that no run before had: PLANNER_SEED=7 scripts/check-against-sqlite.sh
+export const seedShift = Number(process.env.PLANNER_SEED ?? 0);
 
 const compareUpToLast = async (compareNext, statementCount) =>
 {
@@ -42,11 +41,11 @@ const compareUpToLast = async (compareNext, statementCount) =>
   return { takenCount: takenCount, differences: differences };
 };
 
-const compareSessions = async (bench, kind, { seed, random, encoding }) =>
+const compareSessions = async (bench, kind, { commandSet, seed, random, encoding }) =>
 {
   const { unit, databaseCount, statementCount, fewestTaken, buildDatabase, openDatabase } = kind;
-  const { commandSet, openSession = openPlannerSession } = kind;
-  const session = await openSession(bench, commandSet);
+  const { openKindSession = openSession } = kind;
+  const session = await openKindSession(bench, commandSet);
   const differences = [];
   let takenCount = 0;
 
@@ -71,14 +70,13 @@ const compareSessions = async (bench, kind, { seed, random, encoding }) =>
   assert.ok(takenCount >= fewestTaken * totalCount, `sqlite3 takes only ${takenCount} of ${totalCount} statements`);
 };
 
-// A case for each kind in each encoding.
-export const createSessionCases = (kinds) =>
+// A case for each kind in each encoding, whose statements the package runs by a set of commands, as openSession has it.
+export const createSessionCases = ({ commandSet, firstSeed, kinds }) =>
 {
-  return kinds.flatMap(({ commandSet = 'planner', ...kind }) => encodings.flatMap((encoding, i) =>
+  return kinds.flatMap((kind) => encodings.flatMap((encoding, i) =>
     createSeedCases(
       `${commandSet}: ${kind.databaseCount * kind.statementCount} ${kind.name}, ${encoding}`,
-      [firstSeed + i],
-      (bench, { seed, random }) =>
-        compareSessions(bench, { ...kind, commandSet: commandSet }, { seed: seed, random: random, encoding: encoding }),
+      [firstSeed + seedShift + i],
+      (bench, seeded) => compareSessions(bench, kind, { ...seeded, commandSet: commandSet, encoding: encoding }),
     )));
 };
