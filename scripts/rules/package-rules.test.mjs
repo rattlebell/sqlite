@@ -262,9 +262,18 @@ describe('findRuleBreaches of a package root', () =>
     assert.deepEqual(findRootBreaches('//! Files.\n\n#[doc(hidden)]\npub mod core;\nmod error;\n'), []);
   });
 
+  it('accepts the hidden public plan of sqlite_fts5', () =>
+  {
+    const text = '#[doc(hidden)]\npub mod core;\n#[doc(hidden)]\npub mod plan;\n';
+    const breaches = findSourceBreaches('packages/sqlite_fts5/src/lib.rt', text);
+
+    assert.deepEqual(breaches, []);
+  });
+
   const refusedCases = [
     { name: 'a public core that the documents show', text: 'mod error;\npub mod core;', line: 2 },
     { name: 'another public module', text: 'mod error;\n#[doc(hidden)]\npub mod traits;', line: 2 },
+    { name: 'the hidden plan of another package', text: 'mod error;\n#[doc(hidden)]\npub mod plan;', line: 2 },
     { name: 'a dialect', text: '//! Files.\n#![dialect(Rust)]\nmod error;', line: 2 },
     { name: 'a function', text: 'mod error;\n\npub fn a() {}', line: 3 },
     { name: 'a private use', text: 'mod error;\nuse error::A;', line: 2 },
