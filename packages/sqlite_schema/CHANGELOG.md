@@ -134,6 +134,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - complete what a planner asks of constants and triggers (#61)
   - `BoundExpression::conjuncts` gives what the ANDs of a condition join, and `is_of_outer_join` answers whether an
     expression is written in the ON of a LEFT, RIGHT, or FULL JOIN.
+  - `keeps_left` and `keeps_right` say which rows without a match a join gives, and `last_right` and `may_lack_row`
+    which sources of a FROM clause its joins may leave without a row.
 - list the pragmas that read the schema (#52)
   - `SchemaPragma::ALL` lists them, and each has its `name`.
 - answer what a planner asks of a change and of a folded number (#50)
