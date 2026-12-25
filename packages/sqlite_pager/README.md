@@ -73,7 +73,9 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
   `CopyProgress { pages_left, page_count }` counts in pages of the source.
 - `PagerOptions { access, settings }` and `PagerSettings { journal_mode, synchronous, cache_limit,
   auto_checkpoint_frames, max_page_count, keeps_lock }`, whose `Default` is what SQLite starts with. Past
-  `max_page_count` a new page is `PagerError::Full`. `keeps_lock` is `PRAGMA locking_mode = EXCLUSIVE`.
+  `max_page_count` a new page is `PagerError::Full`. `keeps_lock` is `PRAGMA locking_mode = EXCLUSIVE`. `cache_limit` is
+  a `CacheLimit`, either a number of `Pages` or the `Bytes` that they may take, for whoever does not know how large the
+  pages of a database are before it opens it.
 - `Waiting { patience, interrupt }`: `Patience::Timeout(milliseconds)` sleeps between the tries by the clock of the file
   system, a little longer each time. `Patience::Handler(closure)` gets how often the call asked it before and answers
   whether to try again, as the callback of `sqlite3_busy_handler`, and does the waiting itself. `interrupt` is a flag
@@ -148,8 +150,8 @@ hold a closure and have neither a comparison nor a `Debug`.
   change. The rollback after it undoes them only where the journal still counts, and is `PagerError::RollbackLost` where
   it does not or nothing can tell. In WAL mode that error says the same of a commit that failed and cannot be cut out of
   the log. The next begin finds all of its changes or none.
-- The cache holds `cache_limit` pages, but grows past it while the pages are changed and another program reads, because
-  no page goes into the file before that program is done. It is counted in pages, not in bytes.
+- The cache holds what `cache_limit` allows, but grows past it while the pages are changed and another program reads,
+  because no page goes into the file before that program is done.
 - The first 64 KiB of the pages that savepoints need stay in memory, and more go to a temporary file. With
   `JournalMode::Memory` all of them stay in memory.
 - The page of the lock bytes, the one with the offset 2^30, is `PagerError::NoSuchPage`, and `append_page` passes over

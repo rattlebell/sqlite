@@ -310,7 +310,7 @@ Each of these is `ErrorKind::Unsupported`, whose message names it:
 - What the planner refuses; the README of [`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list.
 
 A program cannot register functions of its own yet, nor end a statement from another thread. Many CREATE statements in a
-row take long in a database that has thousands of tables, since the whole schema is read behind each.
+row take long in a database that has thousands of tables, since each of them reads the whole schema.
 
 ## What will not come
 
