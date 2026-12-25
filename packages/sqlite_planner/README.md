@@ -50,8 +50,8 @@ assert_eq!(program.parameter_count(), 1);
 - `CompiledStatement::programs()` gives that program, or those of the task in the order they run.
 - `StatementPlan::fixed_columns()` gives the names of the columns of an EXPLAIN and of `PRAGMA page_size`, which stand
   in no bound statement, or `None` for any other statement.
-- `StatementPlan::read_parameters()` gives the places of the parameters, counted from 0, whose values the plan rests on,
-  such as that of the pattern in `x LIKE ?`.
+- `StatementPlan::read_parameters()` gives the `PlannedParameters`: what the plan rests on of the values that the
+  parameters had. `PlannedParameters::fit(&values)` says whether the plan is right with other values too.
 - `PlanEnvironment { catalog, statistics, settings, parameters }` is what a plan rests on beside the statement: the
   schemas it was prepared with, what ANALYZE found out about their rows, the settings of the connection that only a plan
   reads, and the values that the parameters have right now, or fewer where the last ones have none yet. The other
@@ -66,7 +66,8 @@ assert_eq!(program.parameter_count(), 1);
   `sqlite3_error_offset` gives.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `StatementPlan`, `CompiledStatement`,
-`ConnectionTask`, and `VacuumTask` hold functions and collations, and `PlanEnvironment` holds the catalog.
+`ConnectionTask`, and `VacuumTask` hold functions and collations, `PlanEnvironment` holds the catalog, and
+`PlannedParameters` holds values, of which one can be a real number.
 
 ## What a connection does itself
 
@@ -119,9 +120,12 @@ the first read, and with each one behind an ALTER TABLE of a table of the main d
 ROLLBACK TO, a failure that ended the transaction, and a change of another connection. Leave it as it is with the read
 behind an own CREATE or DROP, for which SQLite reads the new rows alone.
 
-A program also rests on the values of the parameters that `read_parameters` names. Where one of them has another value
-than in the `PlanEnvironment` of the plan, plan the statement again before you run it, else rows can be missing. The
-other parameters can take any value.
+A program also rests on some values of its parameters. So keep a copy of `read_parameters` beside it, and ask that by
+`fit` before each run with other values. Where they do not fit, plan the statement again first, else rows can be
+missing. The plan rests on the whole value where it decides which rows an index has to give, such as the pattern in
+`x LIKE ?`, and on a LIMIT. Where a value only tells how many rows to expect, as in `x = ? ORDER BY y`, it rests on
+whether that is 0 or 1, so a change from 5 to 6 needs no new plan, and one from 5 to 1 does. Every other parameter can
+take any value. `PlannedParameters` holds the values themselves, so treat it as you treat them.
 
 A program that changes the schema writes no encoding, where the first CREATE of SQLite writes that of the connection
 beside the schema format. A program runs in one encoding, and every database has it from the start. So give a database
@@ -228,9 +232,6 @@ but rows without ORDER BY can come in another order:
   place of the column in its other terms. So another way to the rows can be chosen, another error can come first, a
   function can be called more or less often, and one side can fail where the other gives an answer, as with
   `rowid = 1 AND json_extract(+oid, 'bad')`.
-- **A constant that SQLite works out while it parses.** SQLite expects more rows where a column is equal to 0 or 1 than
-  for any other value, but not where that comes from `x IN ()` or `1 IS NULL` behind a plus or alone in a list, as in
-  `a IN ((x IN ()))`. Here it is a 0 or 1 like any other, so another way can be chosen over a small table.
 - **ALTER TABLE** finds what is wrong with a new text of the schema, such as an index over the column that goes, before
   it runs, as `sqlite_schema` says. SQLite finds it while it runs. Where ADD COLUMN computes a CHECK or a generated
   column for the rows that are there, and that fails, the statement ends with the message of the failure, such as

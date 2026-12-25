@@ -6,13 +6,15 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
     BoundCollation, BoundComparison, BoundExpression, BoundExpressionKind, BoundIn, BoundInSet, ComparisonRule,
-    ExpressionCollation, Likeness, ValueType,
+    Likeness, SourceId, ValueType,
 };
-use rattlebell__sqlite_vm::{BinaryOperator, Comparison};
+use rattlebell__sqlite_vm::Comparison;
 
 use crate::access::terms::analysis::Analysis;
-use crate::access::terms::tree::{computed_form, operands_of, place_of_term, put_in_tree, term_in};
+use crate::access::terms::tree::{changed_form, computed_form};
 use crate::access::terms::{ConditionOrigin, Constraint, Operator, Term, TermContext};
+use crate::error::PlanError;
+use crate::expression::definition::disjuncts;
 use crate::expression::sources::SourceSet;
 
 /// How many pairs of terms of the two sides of an OR are looked at for one comparison that holds for both. SQLite looks
@@ -38,9 +40,9 @@ pub(crate) struct Alternatives {
 pub(crate) struct Side {
     /// The whole of it.
     pub(crate) expression: BoundExpression,
-    /// The place of the source that it speaks of, or `None` for conditions that hold together, of which each can speak
-    /// of another one.
-    pub(crate) place: Option<usize>,
+    /// The source that it speaks of, or `None` for conditions that hold together, of which each can speak of another
+    /// one.
+    pub(crate) source: Option<SourceId>,
     /// The one term that it is, or those conditions with what follows from them. `WhereAndInfo`.
     pub(crate) terms: Vec<Term>,
 }
@@ -49,55 +51,55 @@ impl Analysis<'_> {
     /// Takes an OR apart, and adds what follows from it as a whole: a comparison that holds for both of two sides, and
     /// a list of IN for sides that each make the same column equal to something.
     /// `exprAnalyzeOrTerm`.
-    pub(crate) fn analyze_or(&mut self, place: usize, expression: &BoundExpression) {
+    pub(crate) fn analyze_or(&mut self, place: usize, expression: &BoundExpression) -> Result<(), PlanError> {
         if self.context.side_depth >= MOST_NESTED_ORS {
-            return;
+            return Ok(());
         }
         let context = TermContext { side_depth: self.context.side_depth + 1, ..self.context };
         let origin = self.origin_of(place);
-        let is_of_outer_join = origin.outer_join.is_some();
-        let mut whole = expression.clone();
-        let mut split = SplitOr::of(&mut whole, origin, context);
-        split.analyze_conditions(origin, context);
-        let SplitOr { terms, conditions, searched, listed, is_changed, operands } = split;
-        let membership = if listed.is_empty() { None } else { membership_of(&terms, listed) };
-        let operands = operands.iter().map(|operand| computed_form(term_in(operand, is_of_outer_join)));
-        let mut expressions: Vec<BoundExpression> = operands.collect();
-        // What follows from a side stands for itself.
-        expressions.extend(terms.iter().skip(expressions.len()).map(|term| term.expression.clone()));
-        let sides = terms.into_iter().zip(conditions).zip(expressions).map(|((term, conditions), expression)| {
-            let place = term.constraint.map(|constraint| constraint.place);
-            match conditions {
-                Some(terms) => Side { expression, place: None, terms },
-                None => Side { expression: term.expression.clone(), place, terms: vec![term] },
+        let operands = disjuncts(expression);
+        let SplitOr { terms, conditions, searched, listed } = SplitOr::of(&operands, origin, context)?;
+        let changed = changed_form(expression, &operands, &terms, origin.outer_join.is_some())?;
+        let membership = if listed.is_empty() { None } else { membership_of(&terms, listed, context) };
+        let mut sides = Vec::new();
+        if !searched.is_empty() {
+            for (term, conditions) in terms.into_iter().zip(conditions) {
+                sides.push(match conditions {
+                    Some(terms) => Side { expression: computed_form(term.form_in_tree())?, source: None, terms },
+                    None => Side {
+                        expression: term.expression.clone(),
+                        source: term.constraint.map(|constraint| constraint.source),
+                        terms: vec![term],
+                    },
+                });
             }
-        });
-        let sides: Vec<Side> = if searched.is_empty() { Vec::new() } else { sides.collect() };
-        if is_changed {
+        }
+        if let Some(changed) = changed {
+            let computed = computed_form(&changed)?;
             self.change(place, |term| {
-                term.expression = computed_form(&whole);
-                term.in_tree = Some(whole);
+                term.expression = computed;
+                term.in_tree = Some(changed);
             });
         }
         let combined = combined_comparisons(&sides);
         self.change(place, |term| term.alternatives = Some(Alternatives { sides, searched }));
         for comparison in combined {
             let combined = self.add(&comparison, origin, false);
-            self.analyze(combined);
+            self.analyze(combined)?;
         }
         if let Some(membership) = membership {
             let membership = self.add(&membership, origin, false);
-            self.analyze(membership);
+            self.analyze(membership)?;
             self.mark_as_child(membership, place);
         }
+        Ok(())
     }
 }
 
 /// An OR on the way to its sides.
-struct SplitOr<'e> {
-    /// The sides where they stand in the expression, with their marks.
-    operands: Vec<&'e mut BoundExpression>,
-    /// Each side as one term, and behind them those that follow from one.
+struct SplitOr {
+    /// Each side as one term, and behind them those that follow from one. Their `in_tree` has what was changed in the
+    /// conditions of a side too.
     terms: Vec<Term>,
     /// For each term the conditions that it is, where no search can rest on it as a whole.
     conditions: Vec<Option<Vec<Term>>>,
@@ -105,66 +107,74 @@ struct SplitOr<'e> {
     searched: SourceSet,
     /// The sources of which one column can be equal to something in every side. `chngToIN`.
     listed: SourceSet,
-    /// Whether a part of the expression is another one now: `Term::in_tree`.
-    is_changed: bool,
 }
 
-impl<'e> SplitOr<'e> {
-    fn of(whole: &'e mut BoundExpression, origin: ConditionOrigin, context: TermContext<'_>) -> SplitOr<'e> {
-        let mut operands = operands_of(whole, BinaryOperator::Or);
+impl SplitOr {
+    fn of(
+        operands: &[&BoundExpression],
+        origin: ConditionOrigin,
+        context: TermContext<'_>,
+    ) -> Result<SplitOr, PlanError> {
         let mut analysis = Analysis::new(context, true);
-        for operand in &operands {
+        for operand in operands {
             analysis.add(operand, origin, true);
         }
-        analysis.analyze_all();
+        analysis.analyze_all()?;
         let terms = analysis.all;
-        let is_changed = put_in_tree(&mut operands, &terms, origin.outer_join.is_some());
         let conditions = terms.iter().map(|_| None).collect();
-        SplitOr { operands, terms, conditions, searched: SourceSet::ALL, listed: SourceSet::ALL, is_changed }
-    }
-
-    /// Finds out of which sources every side says something. SQLite looks into no further side once there is none.
-    fn analyze_conditions(&mut self, origin: ConditionOrigin, context: TermContext<'_>) {
-        for (place, term) in self.terms.iter().enumerate() {
-            if self.searched.is_empty() {
+        let mut split = SplitOr { terms, conditions, searched: SourceSet::ALL, listed: SourceSet::ALL };
+        // SQLite looks into no further side once there is no source that every one says something of.
+        for place in 0..split.terms.len() {
+            if split.searched.is_empty() {
                 break;
             }
-            let Some(operator) = term.operator() else {
-                let mut own = term.expression.clone();
-                let is_of_outer_join = origin.outer_join.is_some();
-                let operand = self.operands.get_mut(place);
-                let operand = operand.and_then(|operand| place_of_term(operand, is_of_outer_join));
-                let mut parts = operands_of(operand.unwrap_or(&mut own), BinaryOperator::And);
-                let mut analysis = Analysis::new(context, false);
-                for part in &parts {
-                    analysis.add(part, origin, true);
-                }
-                analysis.analyze_all();
-                self.is_changed |= put_in_tree(&mut parts, &analysis.all, is_of_outer_join);
-                self.listed = SourceSet::default();
-                self.searched = self.searched.shared_with(constrained_by(&analysis.all));
-                if let Some(conditions) = self.conditions.get_mut(place) {
-                    *conditions = Some(analysis.all);
-                }
-                continue;
-            };
-            // The copy the other way round stands behind the sides and speaks for both.
-            if term.child_count > 0 {
-                continue;
-            }
-            let parent = term.parent.and_then(|parent| self.terms.get(parent));
-            let constrained = constrained_by(std::iter::once(term).chain(parent));
-            self.searched = self.searched.shared_with(constrained);
-            let is_equality = operator == Operator::Equal;
-            self.listed = if is_equality { self.listed.shared_with(constrained) } else { SourceSet::default() };
+            split.analyze_side(place, origin, context)?;
         }
+        Ok(split)
+    }
+
+    /// Finds out of which sources one term says something, and leaves those alone that every one before it has too.
+    fn analyze_side(
+        &mut self,
+        place: usize,
+        origin: ConditionOrigin,
+        context: TermContext<'_>,
+    ) -> Result<(), PlanError> {
+        let Some(term) = self.terms.get(place) else { return Ok(()) };
+        let Some(operator) = term.operator() else {
+            let whole = term.form_in_tree();
+            let parts = whole.conjuncts();
+            let mut analysis = Analysis::new(context, false);
+            for part in &parts {
+                analysis.add(part, origin, true);
+            }
+            analysis.analyze_all()?;
+            let changed = changed_form(whole, &parts, &analysis.all, origin.outer_join.is_some())?;
+            self.listed = SourceSet::default();
+            self.searched = self.searched.shared_with(constrained_by(&analysis.all, context));
+            if let Some((term, conditions)) = self.terms.get_mut(place).zip(self.conditions.get_mut(place)) {
+                term.in_tree = changed.or(term.in_tree.take());
+                *conditions = Some(analysis.all);
+            }
+            return Ok(());
+        };
+        // The copy the other way round stands behind the sides and speaks for both.
+        if term.child_count > 0 {
+            return Ok(());
+        }
+        let parent = term.parent.and_then(|parent| self.terms.get(parent));
+        let constrained = constrained_by(std::iter::once(term).chain(parent), context);
+        self.searched = self.searched.shared_with(constrained);
+        let is_equality = operator == Operator::Equal;
+        self.listed = if is_equality { self.listed.shared_with(constrained) } else { SourceSet::default() };
+        Ok(())
     }
 }
 
-/// The sources that some terms say something of.
-fn constrained_by<'t>(terms: impl IntoIterator<Item = &'t Term>) -> SourceSet {
+/// The sources that some terms say something of, but for those of the queries around.
+fn constrained_by<'t>(terms: impl IntoIterator<Item = &'t Term>, context: TermContext<'_>) -> SourceSet {
     let constraints = terms.into_iter().filter_map(|term| term.constraint);
-    SourceSet::union(constraints.map(|constraint| SourceSet::of(constraint.place)))
+    SourceSet::union(constraints.map(|constraint| context.set_of(constraint.source)))
 }
 
 /// The comparisons that hold where one of two sides does: of `x > 1 OR (x = 1 AND y > 2)` that is `x >= 1`.
@@ -176,8 +186,9 @@ fn combined_comparisons(sides: &[Side]) -> Vec<BoundExpression> {
 
 /// `whereCombineDisjuncts`.
 fn combined_comparison(one: &Term, two: &Term) -> Option<BoundExpression> {
-    let is_generated = |term: &Term| term.is_not_null || term.is_pattern_bound;
-    if is_generated(one) || is_generated(two) {
+    let is_equivalence = |term: &Term| term.constraint.is_some_and(|constraint| constraint.is_equivalence);
+    let is_left_out = |term: &Term| term.is_not_null || term.is_pattern_bound || is_equivalence(term);
+    if is_left_out(one) || is_left_out(two) {
         return None;
     }
     let operator = combined_operator(one.operator()?, two.operator()?)?;
@@ -215,17 +226,17 @@ fn combined_operator(one: Operator, two: Operator) -> Option<Comparison> {
 
 /// `x IN (1, 2)` for `x = 1 OR x = 2`, where each side makes the same column of one of these sources equal to
 /// something. If all of them compare two columns there can be two such sources.
-fn membership_of(sides: &[Term], sources: SourceSet) -> Option<BoundExpression> {
+fn membership_of(sides: &[Term], sources: SourceSet, context: TermContext<'_>) -> Option<BoundExpression> {
     let mut looked_at = None;
     for _ in 0..2 {
         let start = sides.iter().position(|term| {
             term.constraint.is_some_and(|constraint| {
-                Some(constraint.place) != looked_at && SourceSet::of(constraint.place).overlaps(sources)
+                Some(constraint.source) != looked_at && context.set_of(constraint.source).overlaps(sources)
             })
         })?;
         let sides = sides.get(start..)?;
         let common = sides.first()?.constraint?;
-        looked_at = Some(common.place);
+        looked_at = Some(common.source);
         if let Some(equalities) = equalities_of(sides, common) {
             return membership(&equalities);
         }
@@ -239,7 +250,7 @@ fn equalities_of(sides: &[Term], common: Constraint) -> Option<Vec<&BoundCompari
     let mut equalities: Vec<&BoundComparison> = Vec::with_capacity(sides.len());
     for term in sides {
         let constraint = term.constraint?;
-        if constraint.place != common.place {
+        if constraint.source != common.source {
             continue;
         }
         let equality = term.comparison()?;
@@ -275,11 +286,7 @@ fn membership(equalities: &[&BoundComparison]) -> Option<BoundExpression> {
     }
     let own = first.left.collation.as_ref().map(|own| own.collation.clone());
     let operand = match collation.filter(|collation| !is_same(&own, &Some(collation.clone()))) {
-        Some(collation) => BoundExpression {
-            affinity: first.left.affinity,
-            collation: Some(ExpressionCollation { collation, is_explicit: true }),
-            ..BoundExpression::plain(BoundExpressionKind::Collate(Arc::new(first.left.clone())))
-        },
+        Some(collation) => first.left.clone().collated(collation),
         None => first.left.clone(),
     };
     let rule =
