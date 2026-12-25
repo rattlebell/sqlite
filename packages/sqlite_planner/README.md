@@ -91,22 +91,16 @@ A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it
 
 BEGIN, COMMIT, and the statements of a savepoint are programs, and so are those that change the schema.
 
-A program rests on the schemas it was planned with, and the `Catalog` is a copy of what the databases hold. So read the
-schema of every database anew, and put it into the catalog with `replace`:
-
-- behind each program of a CREATE, a DROP, or an ALTER TABLE that came to its end. It writes the next cookie, but one
-  statement can change the temporary schema too, as ALTER TABLE does for a view there;
-- behind a ROLLBACK or a ROLLBACK TO, and behind a failure that ended the transaction, if such a program ran in that
-  transaction. The cookie does not show it: the next change writes the number that the lost one had;
-- where a program answers `SchemaChanged` before it did anything, since another connection changed the schema. Then
-  prepare and plan the statement again, as `sqlite3_step` does.
-
-What was planned before that is void, so plan it again too. REINDEX changes no schema.
+A program rests on the schemas it was planned with, and the `Catalog` is a copy of what the databases hold. So behind
+each program, also one that failed, read the schema of each database anew that `Machine::take_changed_schemas` names,
+and put it into the catalog with `replace`. The README of [`rattlebell__sqlite_vm`](../sqlite_vm/README.md) says which
+these are. What was planned before that is void, so plan it again. Where a program answers `SchemaChanged`, it did
+nothing yet: then prepare and plan the statement again, as `sqlite3_step` does.
 
 SQLite turns `SchemaSettings::creates_legacy_format` off whenever it reads the whole schema of the main database and
 finds the format 4, since a VACUUM under it gives the copy the format 1, in which no index descends. So turn it off with
-the first read, and with each one behind an ALTER TABLE of a table of the main database, a VACUUM, a ROLLBACK or a
-ROLLBACK TO that took back a change of a schema, and a change of another connection. Leave it as it is with the read
+the first read, and with each one behind an ALTER TABLE of a table of the main database, a VACUUM, a ROLLBACK, a
+ROLLBACK TO, a failure that ended the transaction, and a change of another connection. Leave it as it is with the read
 behind an own CREATE or DROP, for which SQLite reads the new rows alone.
 
 A program that changes the schema writes no encoding, where the first CREATE of SQLite writes that of the connection

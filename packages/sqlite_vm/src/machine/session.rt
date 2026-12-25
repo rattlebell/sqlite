@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 
 use rattlebell__sqlite_btree::Btree;
@@ -40,6 +40,8 @@ struct RunningStatement {
     root: StatementId,
     /// Those of its program and of the statements nested in it.
     databases: Vec<DatabaseUse>,
+    /// Those whose schema it changed, of which nobody was told yet.
+    untold_schemas: BTreeSet<DatabaseId>,
     /// Its savepoint stands above those of SQL and of the statements around it, in every database that writes.
     access: StatementAccess,
     /// Whether what nested statements write belongs to the transaction alone: while an instruction of it opens,
@@ -208,6 +210,7 @@ impl Session {
         let mut running = RunningStatement {
             root: hosts.first().copied().unwrap_or(statement),
             databases,
+            untold_schemas: BTreeSet::new(),
             access,
             is_transacting: false,
             is_destroying: false,
@@ -350,10 +353,7 @@ impl Session {
         // It has one itself, so there is one to close.
         let place = self.savepoint_count().saturating_sub(1);
         if is_undone {
-            self.schemas().for_each(SchemaChanges::note_undoing);
-            for (_, _, trees) in self.writing() {
-                trees.trees_to_change().rollback_to_savepoint(place)?;
-            }
+            self.roll_back_to_place(place)?;
             self.violations = violations_before;
         }
         self.release_savepoints(place)?;
@@ -386,6 +386,7 @@ impl Session {
 
     /// Forgets a statement that ended, with the transactions of the databases that nobody uses any more.
     pub(crate) fn leave(&mut self, statement: StatementId) {
+        self.tell_changed_schemas(statement);
         self.running.remove(&statement);
         self.end_unused();
     }
@@ -507,7 +508,6 @@ impl Session {
 
         let header = trees.header()?;
         if used.schema_cookie.is_some_and(|expected| expected != schema_cookie_of(header.as_ref())) {
-            self.schema_of(used.database)?.note_other_schema();
             return Err(VmError::SchemaChanged);
         }
         if header.is_some_and(|header| header.encoding != encoding) {
@@ -633,7 +633,7 @@ impl Session {
     /// for those of `own`: the one that asks for it and the ones around it. The first error counts, and the others are
     /// rolled back all the same. `sqlite3RollbackAll` in `main.c`.
     pub(crate) fn roll_back(&mut self, own: &[StatementId]) -> Result<(), VmError> {
-        self.schemas().for_each(SchemaChanges::note_undoing);
+        self.note_undoing();
         let mut answer = Ok(());
         let mut undone = Vec::new();
         for (database, _, trees) in self.writing() {
@@ -658,23 +658,49 @@ impl Session {
         self.savepoints.clear();
         self.violations = DeferredViolations::default();
         self.is_deferring = false;
-        self.schemas().for_each(SchemaChanges::end_transaction);
+        self.databases.values_mut().for_each(|connected| connected.schema.end_transaction());
     }
 
-    /// What is known of the changes of the schema of a database.
-    pub(crate) fn schema_of(&mut self, database: DatabaseId) -> Result<&mut SchemaChanges, VmError> {
-        self.databases.get_mut(&database).map(|connected| &mut connected.schema).ok_or(VmError::UnknownDatabase)
+    /// Takes note that a statement changes the schema of a database. `tell_changed_schemas` tells it if it `is_told` at
+    /// all, and otherwise only what undoes it does.
+    pub(crate) fn note_schema_change(&mut self, statement: StatementId, database: DatabaseId, is_told: bool) {
+        if let Some(connected) = self.databases.get_mut(&database) {
+            connected.schema.note_change();
+        }
+        if let Some(running) = self.running.get_mut(&statement).filter(|_| is_told) {
+            running.untold_schemas.insert(database);
+        }
     }
 
-    fn schemas(&mut self) -> impl Iterator<Item = &mut SchemaChanges> + '_ {
-        self.databases.values_mut().map(|connected| &mut connected.schema)
+    /// Tells that a statement is through with the rows it changed in schemas. In between they need not make a schema:
+    /// the row of a table can wait for its values, and an index has its row before it has its entries.
+    pub(crate) fn tell_changed_schemas(&mut self, statement: StatementId) {
+        if let Some(running) = self.running.get_mut(&statement) {
+            let changed = mem::take(&mut running.untold_schemas);
+            self.outdate_schemas(changed);
+        }
     }
 
-    /// The databases whose schema whoever asks by `take` has to read anew.
-    pub(crate) fn take_changed_schemas(&mut self, take: impl Fn(&mut SchemaChanges) -> bool) -> Vec<DatabaseId> {
+    /// Has whoever read the schemas of `databases` read them anew.
+    pub(crate) fn outdate_schemas(&mut self, databases: impl IntoIterator<Item = DatabaseId>) {
+        for database in databases {
+            if let Some(connected) = self.databases.get_mut(&database) {
+                connected.schema.outdate();
+            }
+        }
+    }
+
+    /// Takes note that changes of the transaction are undone, and answers the databases whose schema can be another
+    /// one by that.
+    fn note_undoing(&mut self) -> Vec<DatabaseId> {
+        self.databases_where(SchemaChanges::note_undoing)
+    }
+
+    /// Asks what is known of each schema by `ask`, and answers the databases of those that say yes.
+    pub(crate) fn databases_where(&mut self, ask: impl Fn(&mut SchemaChanges) -> bool) -> Vec<DatabaseId> {
         self.databases
             .iter_mut()
-            .filter_map(|(database, connected)| take(&mut connected.schema).then_some(*database))
+            .filter_map(|(database, connected)| ask(&mut connected.schema).then_some(*database))
             .collect()
     }
 
@@ -728,7 +754,6 @@ impl Session {
     /// Goes back to the savepoint of SQL at `place`, and ends each statement but `own` that this takes something from.
     /// An error is as for `release_named`.
     pub(crate) fn roll_back_to_named(&mut self, own: &[StatementId], place: usize) -> Result<(), VmError> {
-        self.schemas().for_each(SchemaChanges::note_undoing);
         let with_other_schema = self.roll_back_to_place(place)?;
         self.abort_others(own, |other| {
             other.is_writing() || with_other_schema.iter().any(|database| other.uses(*database))
@@ -741,16 +766,12 @@ impl Session {
         Ok(())
     }
 
-    /// Goes back to the savepoint at `place` in each database that writes, and answers those whose schema cookie that
-    /// changed.
+    /// Goes back to the savepoint at `place` in each database that writes, and answers those whose schema can be another
+    /// one by that.
     fn roll_back_to_place(&mut self, place: usize) -> Result<Vec<DatabaseId>, VmError> {
-        let mut with_other_schema = Vec::new();
-        for (database, _, trees) in self.writing() {
-            let cookie_before = schema_cookie_of(trees.trees().header()?.as_ref());
+        let with_other_schema = self.note_undoing();
+        for (_, _, trees) in self.writing() {
             trees.trees_to_change().rollback_to_savepoint(place)?;
-            if schema_cookie_of(trees.trees().header()?.as_ref()) != cookie_before {
-                with_other_schema.push(database);
-            }
         }
         Ok(with_other_schema)
     }

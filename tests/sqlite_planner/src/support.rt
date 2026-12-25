@@ -76,6 +76,11 @@ impl Failure {
         let message = format!("this connection does not take {}", what);
         Failure { stage: FailureStage::Unsupported, offset: None, code: None, message }
     }
+
+    /// Whether the statement did nothing, since it was prepared under another schema.
+    fn is_outdated(&self) -> bool {
+        self.code == Some(VmError::SchemaChanged.code().number())
+    }
 }
 
 impl From<PlanError> for Failure {
@@ -120,7 +125,6 @@ struct ReadyStatement {
     compiled: CompiledStatement,
     /// Whether it reads or writes a database.
     uses_databases: bool,
-    changes_schema: bool,
     /// Whether it is an ALTER TABLE of a table of the main database.
     alters_main: bool,
     /// Whether it takes back changes of the transaction, which can be some of the schema.
@@ -137,8 +141,6 @@ pub struct PlannedConnection {
     reader_count: usize,
     /// The encoding of every database.
     encoding: TextEncoding,
-    /// Whether the transaction that is open changed a schema.
-    has_changed_schema: bool,
     /// The schemas and the settings, under which each statement is prepared.
     pub schema: TestConnection,
 }
@@ -183,7 +185,6 @@ impl PlannedConnection {
             files: BTreeMap::from([(DatabaseId::MAIN, main_file)]),
             reader_count: 0,
             encoding,
-            has_changed_schema: false,
             schema: TestConnection::with_schema(&[]),
         };
         let [main, temporary] = [(DatabaseId::MAIN, "main"), (DatabaseId::TEMPORARY, "temp")]
@@ -304,7 +305,7 @@ impl PlannedConnection {
             let Some(statement) = statement else { return Ok(tail) };
             let ready = self.make_ready(&statement)?;
             match self.carry_out(ready, parameters, rows) {
-                Err(failure) if failure.code == Some(VmError::SchemaChanged.code().number()) => self.read_schemas()?,
+                Err(failure) if failure.is_outdated() => {}
                 Err(failure) => return Err(failure),
                 Ok(()) => return Ok(tail),
             }
@@ -328,7 +329,6 @@ impl PlannedConnection {
         Ok(ReadyStatement {
             compiled: plan(statement, &self.plan_environment())?.compile()?,
             uses_databases: !statement.databases.is_empty(),
-            changes_schema: matches!(statement.kind, BoundStatement::Schema(_)),
             // Only ALTER TABLE changes a row of the schema table that is there.
             alters_main: matches!(&statement.kind, BoundStatement::Schema(plan) if plan
                 .databases
@@ -348,7 +348,10 @@ impl PlannedConnection {
     fn carry_out(&mut self, ready: ReadyStatement, parameters: &[Value], rows: &mut Rows) -> Result<(), Failure> {
         let program = match ready.compiled {
             CompiledStatement::Program(program) => Arc::new(program),
-            CompiledStatement::Task(task) => return self.carry_out_task(task, parameters, rows),
+            CompiledStatement::Task(task) => {
+                let done = self.carry_out_task(task, parameters, rows);
+                return self.read_changed_schemas(done, false);
+            }
         };
         let was_in_transaction = self.is_in_transaction();
         let done = self.run_program(program, parameters, rows);
@@ -356,19 +359,24 @@ impl PlannedConnection {
         if !self.is_in_transaction() && (was_in_transaction || ready.uses_databases) {
             self.schema.settings.defers_foreign_keys = false;
         }
-        // A failure can end the transaction too. An old schema can have the cookie of the new one, so what was read of
-        // it is worth nothing any more.
+        // A failure can end the transaction too.
         let is_ended_by_failure = done.is_err() && was_in_transaction && !self.is_in_transaction();
-        let is_change_lost = self.has_changed_schema && (ready.rolls_back || is_ended_by_failure);
-        self.has_changed_schema = self.is_in_transaction() && (self.has_changed_schema || ready.changes_schema);
-        let read = if is_change_lost || (done.is_ok() && ready.alters_main) {
-            self.read_schemas()
-        } else if done.is_ok() && ready.changes_schema {
-            self.read_own_change()
-        } else {
-            Ok(())
-        };
-        done.and(read)
+        let is_whole = ready.rolls_back || is_ended_by_failure || (done.is_ok() && ready.alters_main);
+        self.read_changed_schemas(done, is_whole)
+    }
+
+    /// Reads anew the schemas that the machine names behind a statement, and answers what came of the statement and of
+    /// that. It `is_whole` where SQLite reads the whole schema, and not the new rows alone as behind an own CREATE or
+    /// DROP.
+    fn read_changed_schemas(&mut self, done: Result<(), Failure>, is_whole: bool) -> Result<(), Failure> {
+        let changed = self.machine.take_changed_schemas();
+        let read = changed.iter().try_for_each(|database| self.read_schema(*database));
+        // One that is outdated did nothing yet, so what is wrong with the schema counts.
+        let is_outdated = matches!(&done, Err(failure) if failure.is_outdated());
+        if !changed.is_empty() && (is_whole || is_outdated) {
+            self.keep_newest_format();
+        }
+        if is_outdated { read.and(done) } else { done.and(read) }
     }
 
     /// Runs a program to its end. The rows it gave before a failure stay.
@@ -413,19 +421,20 @@ impl PlannedConnection {
         })
     }
 
-    /// Reads every schema where SQLite does so too, which then keeps VACUUM from taking the format 4 away.
-    /// `sqlite3InitOne` in `prepare.c`.
+    /// Reads every schema anew, those that the machine would name among them.
     fn read_schemas(&mut self) -> Result<(), Failure> {
-        self.read_own_change()?;
-        if self.schema.catalog.schema(DatabaseId::MAIN).unwrap().header().format == SchemaFormat::NEWEST {
-            self.schema.settings.creates_legacy_format = false;
-        }
+        self.machine.take_changed_schemas();
+        self.database_ids().into_iter().try_for_each(|database| self.read_schema(database))?;
+        self.keep_newest_format();
         Ok(())
     }
 
-    /// Reads every schema behind an own CREATE or DROP, for which SQLite reads the new rows alone.
-    fn read_own_change(&mut self) -> Result<(), Failure> {
-        self.database_ids().into_iter().try_for_each(|database| self.read_schema(database))
+    /// Does what `sqlite3InitOne` in `prepare.c` does behind each read of the whole schema of the main database, which
+    /// keeps VACUUM from taking the format 4 away.
+    fn keep_newest_format(&mut self) {
+        if self.schema.catalog.schema(DatabaseId::MAIN).unwrap().header().format == SchemaFormat::NEWEST {
+            self.schema.settings.creates_legacy_format = false;
+        }
     }
 
     fn database_ids(&self) -> Vec<DatabaseId> {

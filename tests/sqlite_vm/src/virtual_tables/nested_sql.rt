@@ -5,17 +5,18 @@ use std::sync::{Arc, Mutex};
 
 use rattlebell__sqlite_format::TextEncoding;
 use rattlebell__sqlite_vm::{
-    CallError, ConflictClause, ConstraintKind, DatabaseId, DatabaseUse, HostStatement, Program, ProgramBuilder,
-    SqlCompiler, StatementId, Step, TextSettings, VmError,
+    CallError, ConflictClause, ConstraintKind, DatabaseId, DatabaseUse, HostStatement, Instruction, Program,
+    ProgramBuilder, SqlCompiler, StatementId, Step, TextSettings, VmError,
 };
 use sqlite_test_support::lawful;
 
-use super::bench::{insert, push_insert_note, Bench, Variants, ABORT};
-use super::notes::{cookie_within, Journal};
+use super::bench::{insert, notes_handle, push_insert_note, rows_of_notes, scanning, Bench, Variants, ABORT};
+use super::notes::{cookie_within, Journal, Notes};
 use crate::stored_table::{push_inserts, schema_table};
 use crate::support::{
-    build_program, define_main, define_with_parameters, integer, push_emit, push_emit_value, push_fail,
-    push_next_cookie, run_nested, text, Rows, BROKEN, MAIN, NULL, READING, TEMPORARY, WRITING,
+    begin, build_program, connecting, define_main, define_with_parameters, integer, load_one, push_emit,
+    push_emit_value, push_fail, push_next_cookie, roll_back, run_nested, text, Rows, BROKEN, MAIN, NULL, READING,
+    TEMPORARY, WRITING,
 };
 
 pub fn run(variants: &mut Variants) {
@@ -23,6 +24,7 @@ pub fn run(variants: &mut Variants) {
     check_a_machine_without_a_compiler(variants);
     check_a_text_whose_schema_changed(variants);
     check_a_schema_that_the_statement_changes(variants);
+    check_a_handle_that_a_rollback_ended(variants);
     check_a_change_that_was_undone(variants);
     check_a_text_that_stays_outdated(variants);
     check_a_text_that_means_something_else(variants);
@@ -66,9 +68,14 @@ impl SqlCompiler for CookieCompiler {
     }
 
     fn forget_schemas(&self, databases: &[DatabaseId]) {
-        let numbers: Vec<_> = databases.iter().map(|database| database.number()).collect();
-        self.journal.note(format!("forget {:?}", numbers));
+        self.journal.note(forgotten(databases));
     }
+}
+
+/// The line of a journal for the schemas a compiler has to forget.
+fn forgotten(databases: &[DatabaseId]) -> String {
+    let numbers: Vec<_> = databases.iter().map(|database| database.number()).collect();
+    format!("forget {:?}", numbers)
 }
 
 /// A compiler that does the same for every text.
@@ -193,24 +200,43 @@ fn check_a_text_whose_schema_changed(variants: &mut Variants) {
     assert_eq!(calls, [compiled(1), forget(), compiled(2), forget(), compiled(3)]);
 }
 
-/// What the statement around did to the schemas so far, the compiler has to forget before the next text: rows whose
-/// cookie comes later, and those of the temporary one, whose cookie stays. It hears of each change once.
-fn check_a_schema_that_the_statement_changes(variants: &mut Variants) {
+/// A bench whose machine has a compiler for which each text tells the cookie, and the journal of that.
+fn bench_telling_cookies(variants: &mut Variants) -> (Bench<'_>, Journal) {
     let journal = Journal::default();
     let compiler = CookieCompiler { build: Box::new(|_, cookie| Ok(telling_cookie(cookie))), journal: journal.clone() };
     let mut bench = Bench::new(variants);
     bench.machine.set_sql_compiler(Arc::new(compiler));
-    let table = bench.create("a");
-    for rowid in 1..=3 {
-        bench.journal.plan(&format!("a insert {}", rowid), |host| {
+    (bench, journal)
+}
+
+/// The compiler has to forget the schemas that the statement around changed, also the temporary one, whose cookie
+/// stays. It hears of each change once, and not before the statement is through with it: as it writes the cookie, or
+/// has a module rename its own tables.
+fn check_a_schema_that_the_statement_changes(variants: &mut Variants) {
+    let (mut bench, journal) = bench_telling_cookies(variants);
+    let [table, renamed] = ["a", "b"].map(|name| bench.create(name));
+    for call in ["a insert 1", "a insert 2", "a insert 3", "b rename c"] {
+        bench.journal.plan(call, |host| {
             for _ in 0..2 {
                 host.prepare_sql("q", PLAIN, Vec::new())?;
             }
             Ok(())
         });
     }
-
+    let compiled = |cookie: u32| format!("compile q at {}", cookie);
     let databases = [WRITING, DatabaseUse { database: TEMPORARY, ..WRITING }];
+
+    let renaming = define_main(ProgramBuilder::new(TextEncoding::Utf8), &databases, |routine| {
+        let table = routine.virtual_table(Arc::clone(&renamed));
+        push_inserts(routine, schema_table(TEMPORARY), &[1]);
+        let name = load_one(routine, text("c"));
+        routine.push(Instruction::VirtualRename { table, name });
+        push_next_cookie(routine);
+    });
+    bench.execute(renaming);
+    assert_eq!(journal.take_calls(), ["forget [1]".to_string(), compiled(2), compiled(2)]);
+    assert_eq!(bench.machine.take_changed_schemas(), [MAIN, TEMPORARY]);
+
     let altering = define_main(ProgramBuilder::new(TextEncoding::Utf8), &databases, |routine| {
         let table = routine.virtual_table(Arc::clone(&table));
         for database in [MAIN, TEMPORARY] {
@@ -222,29 +248,75 @@ fn check_a_schema_that_the_statement_changes(variants: &mut Variants) {
         push_insert_note(routine, table, 3, ABORT);
     });
     bench.execute(altering);
-    let compiled = |cookie: u32| format!("compile q at {}", cookie);
+    // The module that renamed its tables wrote a cookie too.
     let expected = [
+        compiled(4),
+        compiled(4),
         "forget [0, 1]".to_string(),
-        compiled(1),
-        compiled(1),
-        "forget [0]".to_string(),
-        compiled(2),
-        compiled(2),
-        compiled(2),
-        compiled(2),
+        compiled(5),
+        compiled(5),
+        compiled(5),
+        compiled(5),
     ];
     assert_eq!(journal.take_calls(), expected);
     assert_eq!(bench.machine.take_changed_schemas(), [MAIN, TEMPORARY]);
 }
 
+/// A compiler that keeps its one program, a scan of the table `b` by a handle of its own, until it has to forget.
+struct ScanCompiler {
+    module: Journal,
+    journal: Journal,
+    kept: Mutex<Option<Arc<Program>>>,
+}
+
+impl SqlCompiler for ScanCompiler {
+    fn compile(&self, _: &str, _: TextSettings, host: &mut dyn HostStatement) -> Result<Arc<Program>, CallError> {
+        let kept = self.kept.lock().unwrap().clone();
+        if let Some(program) = kept {
+            return Ok(program);
+        }
+        self.journal.note("connect".to_string());
+        let module = Notes { journal: self.module.clone(), has_constraint_support: false };
+        let handle = notes_handle(module, "b", &[]);
+        run_nested(host, connecting(&handle), Vec::new())?;
+        Ok(Arc::clone(self.kept.lock().unwrap().insert(scanning(&handle))))
+    }
+
+    fn forget_schemas(&self, databases: &[DatabaseId]) {
+        self.journal.note(forgotten(databases));
+        *self.kept.lock().unwrap() = None;
+    }
+}
+
+/// The rollback of the transaction in which a virtual table was connected ends its handle, though no schema changed. So
+/// a program that is refused for that has the compiler forget it, and the connection too.
+fn check_a_handle_that_a_rollback_ended(variants: &mut Variants) {
+    let journal = Journal::default();
+    let mut bench = Bench::new(variants);
+    let [outer, scanned] = ["a", "b"].map(|name| bench.create(name));
+    let compiler = ScanCompiler { module: bench.journal.clone(), journal: journal.clone(), kept: Mutex::default() };
+    bench.machine.set_sql_compiler(Arc::new(compiler));
+    bench.execute(insert(&scanned, &[7]));
+
+    let nothing: [DatabaseId; 0] = [];
+    for (rowid, calls, changed) in [(1, &["connect"][..], &nothing[..]), (2, &["forget [0]", "connect"], &[MAIN])] {
+        begin(&mut bench.machine);
+        bench.journal.plan(&format!("a insert {}", rowid), |host| {
+            let statement = host.prepare_sql("q", PLAIN, Vec::new())?;
+            assert_eq!(host.run_to_end(statement), Ok(rows_of_notes(&[(7, "note 7")])));
+            Ok(())
+        });
+        bench.execute(insert(&outer, &[rowid]));
+        assert_eq!(journal.take_calls(), calls);
+        assert_eq!(bench.machine.take_changed_schemas(), changed);
+        roll_back(&mut bench.machine);
+    }
+}
+
 /// The cookie of a change that was undone comes again with the next one, so the compiler has to forget what it read for
 /// it: behind a nested statement that failed, and behind the whole transaction. Without a change it keeps that.
 fn check_a_change_that_was_undone(variants: &mut Variants) {
-    let journal = Journal::default();
-    let build = |_: &str, cookie| Ok(telling_cookie(cookie));
-    let compiler = Arc::new(CookieCompiler { build: Box::new(build), journal: journal.clone() });
-    let mut bench = Bench::new(variants);
-    bench.machine.set_sql_compiler(compiler);
+    let (mut bench, journal) = bench_telling_cookies(variants);
     let (outer, inner) = (bench.create("a"), bench.create("b"));
 
     let prepare = |host: &mut dyn HostStatement| host.prepare_sql("q", PLAIN, Vec::new()).map(|_| ());
