@@ -254,7 +254,9 @@ but rows without ORDER BY can come in another order:
   `constraint failed`.
 - **VACUUM of a database of the old schema format**, in which every index ascends, puts the rows of a table in anew
   where one of its indexes descends by its text. With a generated column in the table SQLite fails there, such as
-  with `table vacuum_db92099c92c285b0.t has 1 columns but 2 values were supplied`. Here it works.
+  with `table vacuum_db92099c92c285b0.t has 1 columns but 2 values were supplied`. Here it works. It works too for a
+  table whose generated columns read each other, which only `PRAGMA writable_schema` can make, where SQLite says
+  `generated column loop on "d"`.
 - **ANALYZE** writes no `sqlite_stat4`, and where that table is there from another build, it deletes the rows as SQLite
   without `SQLITE_ENABLE_STAT4` does. The order of its rows in `sqlite_stat1` can be another one where the connection
   dropped a table before, as `sqlite_schema` says. Under `PRAGMA analysis_limit` SQLite can go round for ever in an
