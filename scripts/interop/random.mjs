@@ -18,6 +18,18 @@ export const createRandom = (seed) =>
   };
 };
 
+// True once in outOf times.
+export const isPicked = (random, outOf) =>
+{
+  return random.pickBelow(outOf) === 0;
+};
+
+// What write gives once in outOf times, and an empty text otherwise. write draws its numbers only where it is called.
+export const maybe = (random, outOf, write) =>
+{
+  return isPicked(random, outOf) ? write() : '';
+};
+
 // Each value of the entries [weight, value] as often as its weight says, to pick from.
 export const repeatByWeight = (entries) =>
 {

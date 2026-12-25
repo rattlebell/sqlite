@@ -1,12 +1,8 @@
-import { compareStatements } from '../../planner/sessions.mjs';
-import { createTopicCases } from '../../topics.mjs';
-import { showTables } from './changes.mjs';
+import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
 
 // What the change of a row sets off, on both sides: triggers, and foreign keys with their actions. The rows of each
 // table are compared behind each change. A bare name of an indexed column could be looked up by its index, which is not
 // planned yet, so such a name has a + before it.
-
-const clauses = ['', ' OR ABORT', ' OR ROLLBACK', ' OR FAIL', ' OR IGNORE', ' OR REPLACE'];
 
 const FAILING = 'abs(-9223372036854775808)';
 
@@ -855,15 +851,4 @@ const keyTopics = [
   },
 ];
 
-export const plannerRowProgramCases = createTopicCases({
-  subject: 'planner',
-  firstSeed: 0,
-  topics: [...triggerTopics, ...conflictTopics, ...keyTopics],
-  check: (bench, topic, { encoding }) =>
-  {
-    const statements = showTables(topic)
-      .map((sql) => (topic.otherPlan === undefined ? sql : { sql: sql, otherPlan: topic.otherPlan }));
-
-    return compareStatements(bench, statements, { encoding: encoding, setup: topic.setup });
-  },
-});
+export const plannerRowProgramCases = createChangeCases([...triggerTopics, ...conflictTopics, ...keyTopics]);

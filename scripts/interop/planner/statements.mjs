@@ -1,4 +1,4 @@
-import { repeatByWeight } from '../random.mjs';
+import { maybe, repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 import { collations } from '../values.mjs';
 import { takeFault, writeExpression, writeLiteral, writeRow } from './expressions.mjs';
@@ -11,11 +11,6 @@ import { collate, writeStoredValue } from './tables.mjs';
 // Nothing here orders by the key of the table, since the rows then need no sorter: the cases by hand hold that.
 
 const MOST_RESULTS = 4;
-
-const maybe = (random, text) =>
-{
-  return random.pickBelow(2) === 0 ? text() : '';
-};
 
 // { sql, expression, name, isSortable }: name is an alias, if it has one, and expression what stands before it. No result
 // that is a key alone can be sorted by.
@@ -94,7 +89,7 @@ const writeCondition = (random, query) =>
 
 const writeWhere = (random, query) =>
 {
-  return maybe(random, () => ` WHERE ${writeCondition(random, query)}`);
+  return maybe(random, 2, () => ` WHERE ${writeCondition(random, query)}`);
 };
 
 // ORDER BY reads a number or a column through all of these. sqlite3ExprSkipCollateAndLikely in expr.c.
@@ -149,7 +144,7 @@ const writeOrderTerm = (random, query) =>
 
 const writeOrderBy = (random, query) =>
 {
-  return maybe(random, () =>
+  return maybe(random, 2, () =>
   {
     const terms = Array.from({ length: 1 + random.pickBelow(3) }, () => writeOrderTerm(random, query));
 
@@ -174,7 +169,7 @@ const writeCount = (random, scope) =>
 
 const writeLimit = (random, { scope }) =>
 {
-  return maybe(random, () =>
+  return maybe(random, 2, () =>
   {
     const count = writeCount(random, scope);
     const offset = writeCount(random, scope);
