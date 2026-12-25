@@ -41,12 +41,14 @@ assert!(registry.find("upper", 1).is_ok());
 
 - `FunctionRegistry::new(FunctionSettings)` holds every built-in function, and `match` as one of the application, as
   SQLite has it on each connection. `find(name, argument_count)` is the function a call means, else a `LookupError`.
-  `register(Origin, FunctionDefinition)` adds one and gives back the one it takes the place of, `remove` takes one of
-  the application out, and `functions` lists all of them. `overload(name, ArgumentCount)` is for a name that only a
-  virtual table gives a meaning, as `sqlite3_overload_function` is: it adds a function of the application whose calls
-  fail with `unable to use function <name> in the requested context`. It leaves the registry alone where a function is
-  there already: for `Exactly` one that answers a call with that number of arguments, also one that takes any number,
-  and for `AtLeast` only one with the same `ArgumentCount`.
+  `find_any(name)` is the one SQLite comes to first whatever numbers of arguments it takes, by which it words the
+  message for a call that no function of the name fits. `register(Origin, FunctionDefinition)` adds one and gives back
+  the one it takes the place of, `remove` takes one of the application out, and `functions` lists all of them.
+  `overload(name, ArgumentCount)` is for a name that only a virtual table gives a meaning, as
+  `sqlite3_overload_function` is: it adds a function of the application whose calls fail with
+  `unable to use function <name> in the requested context`. It leaves the registry alone where a function is there
+  already: for `Exactly` one that answers a call with that number of arguments, also one that takes any number, and for
+  `AtLeast` only one with the same `ArgumentCount`.
 - `FunctionSettings`: the `TimeZone` for `localtime` and `utc`, the `LikeSettings`, the most memory an accumulator may
   hold, and the options `sqlite_compileoption_get` lists.
 - `FunctionDefinition`: a name, an `ArgumentCount`, an `Implementation`, and `FunctionProperties`. `scalar` makes one
@@ -69,10 +71,8 @@ assert!(registry.find("upper", 1).is_ok());
 - `SOURCE_ID` is the check-in of SQLite this package follows, which `sqlite3_sourceid` gives.
 - For a package that adds functions SQLite has built in, such as those of JSON: `FunctionProperties::BUILT_IN` are the
   properties of most of them. `argument` gives an argument of a call, `utf8_text_of` reads a value as a text in UTF-8,
-  and `c_text_argument` an argument so up to its first NUL, as `until_nul` cuts any text. `text_value` and `blob_value`
-  make the value of a function under the limit, and `out_of_memory` is the failure of one that would keep more than
-  `LARGEST_ALLOCATION`. `append_character` writes a character in UTF-8 and `decode_character` reads one of at most 4
-  bytes, a surrogate too, and `count_tail_bytes` tells how many more bytes than characters a text has.
+  and `c_text_argument` an argument so up to its first NUL. `text_value` and `blob_value` make the value of a function
+  under the limit, and `out_of_memory` is the failure of one that would keep more than `LARGEST_ALLOCATION`.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `FunctionDefinition`, `Implementation`,
 `ScalarForms`, `FunctionSettings`, and `FunctionRegistry` hold functions or a time zone, so they have no comparison.
