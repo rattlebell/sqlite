@@ -90,31 +90,46 @@ const isCoreFile = (path) =>
   return /^packages\/[^/]+\/src\/core(?:\.rt$|\/)/u.test(path);
 };
 
-// The word crate where it starts a path to another module than these. In pub(crate) it starts none.
-const buildOtherModulePattern = (moduleNames) =>
+// The word crate where it starts a path to another module than these, each a path from crate such as core::store. In
+// pub(crate) it starts none.
+const buildOtherModulePattern = (modulePaths) =>
 {
+  const paths = modulePaths.map((path) => path.replaceAll('::', '\\s*::\\s*')).join('|');
+
   return new RegExp(
-    `\\bcrate\\b(?!\\s*::\\s*(?:${moduleNames.join('|')})\\s*::)(?!(?<=\\bpub\\s*\\(\\s*crate)\\s*\\))`,
+    `\\bcrate\\b(?!\\s*::\\s*(?:${paths})\\s*::)(?!(?<=\\bpub\\s*\\(\\s*crate)\\s*\\))`,
     'gu',
   );
 };
 
-// The modules of sqlite_planner, each with the others it may name.
-const plannerModules = [
-  { name: 'access', namedModules: ['cost', 'environment', 'error', 'expression', 'plan'] },
-  {
-    name: 'choose',
-    namedModules: ['access', 'depth', 'environment', 'error', 'expression', 'plan', 'rewrite'],
-  },
-  { name: 'cost', namedModules: [] },
-  { name: 'depth', namedModules: ['error'] },
-  { name: 'environment', namedModules: ['cost', 'error'] },
-  { name: 'error', namedModules: [] },
-  { name: 'expression', namedModules: ['error'] },
-  { name: 'plan', namedModules: ['expression'] },
-  { name: 'rewrite', namedModules: ['error', 'expression'] },
-  { name: 'write', namedModules: ['depth', 'error', 'expression', 'plan'] },
-];
+// The modules of each package whose edges are held one by one, by their paths from crate, each with the others it may
+// name.
+const packageModules = {
+  sqlite_fts5: [
+    { path: 'core::declaration', namedPaths: ['core::quoting', 'core::settings'] },
+    { path: 'core::position', namedPaths: [] },
+    {
+      path: 'core::query',
+      namedPaths: ['core::declaration', 'core::position', 'core::quoting', 'core::tokenizer'],
+    },
+    { path: 'core::quoting', namedPaths: [] },
+    { path: 'core::settings', namedPaths: ['core::quoting'] },
+    { path: 'core::sizes', namedPaths: [] },
+    { path: 'core::tokenizer', namedPaths: [] },
+  ],
+  sqlite_planner: [
+    { path: 'access', namedPaths: ['cost', 'environment', 'error', 'expression', 'plan'] },
+    { path: 'choose', namedPaths: ['access', 'depth', 'environment', 'error', 'expression', 'plan', 'rewrite'] },
+    { path: 'cost', namedPaths: [] },
+    { path: 'depth', namedPaths: ['error'] },
+    { path: 'environment', namedPaths: ['cost', 'error'] },
+    { path: 'error', namedPaths: [] },
+    { path: 'expression', namedPaths: ['error'] },
+    { path: 'plan', namedPaths: ['expression'] },
+    { path: 'rewrite', namedPaths: ['error', 'expression'] },
+    { path: 'write', namedPaths: ['depth', 'error', 'expression', 'plan'] },
+  ],
+};
 
 // What a file of sqlite_planner outside of write may name of sqlite_vm: values, and nothing a program is made of.
 const plannerVmNames = [
@@ -134,26 +149,40 @@ const buildOtherVmNamePattern = () =>
   );
 };
 
-// The module of sqlite_planner a file belongs to, null for the root of the package and for a file of another one.
-const findPlannerModuleName = (path) =>
+// The package of packageModules and the module in it that a file belongs to. Null for a file of another package, and for
+// lib.rt and core.rt, which hold no code.
+const findFileModule = (path) =>
 {
-  const moduleName = /^packages\/sqlite_planner\/src\/(?<name>\w+)(?:\.rt$|\/)/u.exec(path)?.groups.name ?? null;
+  const names = /^packages\/(?<packageName>\w+)\/src\/(?<path>(?:core\/)?\w+)(?:\.rt$|\/)/u.exec(path)?.groups;
 
-  return moduleName === 'lib' ? null : moduleName;
+  if (names === undefined || !Object.hasOwn(packageModules, names.packageName) || ['core', 'lib'].includes(names.path))
+  {
+    return null;
+  }
+
+  return { packageName: names.packageName, path: names.path.replace('/', '::') };
 };
 
-const plannerEdgeSearches = plannerModules.map((plannerModule) =>
+const isFileOfModule = (path, packageName, modulePath) =>
 {
-  const moduleNames = [plannerModule.name, ...plannerModule.namedModules];
+  const fileModule = findFileModule(path);
 
-  return {
-    rule: 'rule 7',
-    isSearchedIn: (path) => findPlannerModuleName(path) === plannerModule.name,
-    pattern: buildOtherModulePattern(moduleNames),
-    formatFault: () =>
-      `${plannerModule.name} of sqlite_planner names crate other than in a path to ${moduleNames.join(', ')}`,
-  };
-});
+  return fileModule?.packageName === packageName && fileModule.path === modulePath;
+};
+
+const moduleEdgeSearches = Object.entries(packageModules).flatMap(([packageName, modules]) =>
+  modules.map((module) =>
+  {
+    const modulePaths = [module.path, ...module.namedPaths];
+
+    return {
+      rule: 'rule 7',
+      isSearchedIn: (path) => isFileOfModule(path, packageName, module.path),
+      pattern: buildOtherModulePattern(modulePaths),
+      formatFault: () => `${module.path} of ${packageName} names crate other than in a path to ${modulePaths.join(', ')}`,
+    };
+  }),
+);
 
 // What no code of the files isSearchedIn takes may hold; formatFault takes the text the pattern found.
 const sourceSearches = [
@@ -171,9 +200,9 @@ const sourceSearches = [
   },
   {
     rule: 'rule 7',
-    isSearchedIn: isCoreFile,
+    isSearchedIn: (path) => isCoreFile(path) || findFileModule(path) !== null,
     pattern: /\bsuper\b/gu,
-    formatFault: () => 'a core file writes super: write the path from crate::core::, and pub(crate) for pub(super)',
+    formatFault: () => 'the file writes super: write the path from crate::, and pub(crate) for pub(super)',
   },
   {
     rule: 'rule 7',
@@ -200,28 +229,25 @@ const sourceSearches = [
     pattern: /\brattlebell__sqlite_btree\b/gu,
     formatFault: () => `a file of sqlite_schema beside ${SCHEMA_READING_FILE_PATH} names rattlebell__sqlite_btree`,
   },
-  ...plannerEdgeSearches,
+  ...moduleEdgeSearches,
   {
     rule: 'rule 7',
     isSearchedIn: (path) =>
     {
-      const moduleName = findPlannerModuleName(path);
+      const fileModule = findFileModule(path);
 
-      return moduleName !== null && plannerModules.every((plannerModule) => plannerModule.name !== moduleName);
+      return (
+        fileModule !== null && packageModules[fileModule.packageName].every((module) => module.path !== fileModule.path)
+      );
     },
     // Once, at the start of the file.
     pattern: /^/gu,
-    formatFault: () => 'plannerModules in scripts/rules/package-rules.mjs lacks the module of this file',
+    formatFault: () => 'packageModules in scripts/rules/package-rules.mjs lacks the module of this file',
   },
   {
     rule: 'rule 7',
-    isSearchedIn: (path) => findPlannerModuleName(path) !== null,
-    pattern: /\bsuper\b/gu,
-    formatFault: () => 'a file of sqlite_planner writes super: write the path from crate::',
-  },
-  {
-    rule: 'rule 7',
-    isSearchedIn: (path) => ![null, 'write'].includes(findPlannerModuleName(path)),
+    isSearchedIn: (path) =>
+      findFileModule(path)?.packageName === 'sqlite_planner' && !isFileOfModule(path, 'sqlite_planner', 'write'),
     pattern: buildOtherVmNamePattern(),
     formatFault: (crateName) =>
       `a file outside of write names more of ${crateName} than ${plannerVmNames.join(', ')}, each alone or in one list`,
