@@ -42,6 +42,7 @@ assert_eq!(program.parameter_count(), 1);
 - `StatementPlan::describe()` says the plan in the words of EXPLAIN QUERY PLAN, a `PlanLine { id, parent, detail }` for
   each row.
 - `StatementPlan::compile()` gives a `CompiledStatement`: a `Program` for the machine, or a `ConnectionTask`.
+- `CompiledStatement::programs()` gives that program, or those of the task in the order they run.
 - `StatementPlan::explain_columns()` gives the names of the columns of an EXPLAIN, or `None` for a statement without
   one.
 - `PlanEnvironment { catalog }` is what a plan rests on beside the statement: the schemas it was prepared with. The
@@ -49,8 +50,8 @@ assert_eq!(program.parameter_count(), 1);
 - `PlanError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte that
   `sqlite3_error_offset` gives.
 
-Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `StatementPlan`, `CompiledStatement`, and
-`ConnectionTask` hold functions and collations, and `PlanEnvironment` holds the catalog.
+Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `StatementPlan`, `CompiledStatement`,
+`ConnectionTask`, and `VacuumTask` hold functions and collations, and `PlanEnvironment` holds the catalog.
 
 ## What a connection does itself
 
@@ -62,19 +63,22 @@ A program changes databases. What changes the connection is a `ConnectionTask`:
   out of the `Catalog` with `detach`.
 - `Pragma { database, name, value }`: read or set what the PRAGMA names. `read_schema_pragma` of `sqlite_schema` answers
   those that only read the schema.
-- `Vacuum { database, file, new_database, begin, copy }`: write the database anew, as below.
+- `Vacuum(VacuumTask { database, file, new_database, begin, copy })`: write the database anew, as below.
 
 A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it gives:
 
 1. Run `file`, if there is one: its one row holds the value behind INTO.
 2. Refuse within a transaction, with `cannot VACUUM from within a transaction`, and while another statement of the
    connection runs, with `cannot VACUUM - SQL statements in progress`. Refuse a value behind INTO that is no text, with
-   `non-text filename`, and a file that has bytes, with `output file already exists`.
-3. Open the new database: the file behind INTO, else a temporary one that nobody else sees. It has the page size, the
-   reserved bytes, the auto-vacuum mode, and the encoding of the old one, or what a PRAGMA asked for since. In WAL mode
-   the page size stays without INTO. A database without a table has no encoding that binds it, so its copy takes the one
-   of the connection, which has to be decided here: the header of a new database always names one, where SQLite leaves
-   the field 0 that no table has set yet. Give the new database to the machine under the id `new_database`, by
+   `non-text filename`. SQLite attaches the new database, so with as many attached ones as the connection may have,
+   refuse with `too many attached databases - max 10`, also without INTO.
+3. Open the new database: the file behind INTO, else a temporary one that nobody else sees. Refuse a file that does not
+   open, with `unable to open database: ` and its name, and then one that has bytes, with `output file already exists`.
+   The new database has the page size, the reserved bytes, the auto-vacuum mode, and the encoding of the old one, or
+   what a PRAGMA asked for since. The page size of a database in memory stays, with INTO and without, and that of one in
+   WAL mode stays without INTO. A database without a table has no encoding that binds it, so its copy takes the one of
+   the connection, which has to be decided here: the header of a new database always names one, where SQLite leaves the
+   field 0 that no table has set yet. Give the new database to the machine under the id `new_database`, by
    `Machine::attach_copy`.
 4. Run `begin`. It begins the transaction and locks the old database for this connection alone, or only reads it with
    INTO. Where the schema moved, it answers `SchemaChanged` before it did anything: then close the new database, and go
@@ -144,12 +148,13 @@ bound. Under REPLACE every unique index writes how a row leaves the table: its e
 search for each parent, the scan for the children of each key, and the call of each trigger. So the program grows with
 the square of the number of indexes, and with the product of it and the number of keys and triggers. The changes of a
 statement and of all the triggers and actions that it sets off have 5,000,000 such parts at most, else
-`TooManyChangeParts`, which comes before any of them is written. The indexes that a statement fills count too. A part is
-a column of a row, a term of an entry, or an old column that a trigger reads, and a search or a scan has some for each
-column of the key and of the table it reads. SQLite ends at 250,000,000 instructions. What a statement repeats of the
-texts and BLOBs of the schema, such as a long DEFAULT for each index, each step of a trigger, and each foreign key that
-sets it, or a long name in each message, has 250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`. The
-same bound holds for the lines of an EXPLAIN, whose instructions each name the whole key that they work with.
+`TooManyChangeParts`, which comes before any of them is written. The indexes that a statement fills count too, and
+so do the tables that a VACUUM copies. A part is a column of a row, a term of an entry, or an old column that a trigger
+reads, and a search or a scan has some for each column of the key and of the table it reads. SQLite ends at 250,000,000
+instructions. What a statement repeats of the texts and BLOBs of the schema, such as a long DEFAULT for each index, each
+step of a trigger, and each foreign key that sets it, or a long name in each message, has 250,000,000 bytes at most, all
+together, else `TooManyRepeatedBytes`. The same bound holds for the lines of an EXPLAIN, whose instructions each name
+the whole key that they work with.
 
 ## What differs from SQLite
 
