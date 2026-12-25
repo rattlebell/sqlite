@@ -226,8 +226,6 @@ parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it ha
 
 What a connection has to bring:
 
-- **`match`.** The registry of `sqlite_functions` does not have it. SQLite puts a function in its place that fails when
-  it runs, so the connection registers one, or `a MATCH b` is `no such function: match`.
 - **`SchemaSettings::defers_foreign_keys`** follows `PRAGMA defer_foreign_keys`, and each COMMIT and ROLLBACK turns it
   off.
 - **The encoding of an attached database** has to be that of the main one; `sqlite_vm` refuses the others.
