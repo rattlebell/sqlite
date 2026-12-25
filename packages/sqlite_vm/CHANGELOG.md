@@ -45,6 +45,14 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - read a changed schema within the statement that changed it (#66)
   - `SqlCompiler` has the new method `read_schema`, which `Instruction::ReadSchema` calls. One that does nothing and
     answers `Ok` leaves the schema as it knew it, and nobody else tells it of the change.
+- open a machine to what a connection does beside programs (#0)
+  - `Instruction::InsertRow` and `Instruction::Delete` have the new field `reported`, a `RowReport` for the update hook.
+    With `None` they do what they did.
+  - `Instruction::Step` has the new field `is_full_scan`, which only a counter goes by.
+  - `MachineSettings` has the new field `instruction_limit`. `None` sets no bound, as before.
+  - `ConstraintKind` has the new variant `CommitHook`, and `SorterError` the new variant `Interrupted`.
+  - A walk over a whole tree and the merge of a sorter ask the progress hook too, so it is asked more often than by the
+    count of the instructions.
 
 ### Features
 
@@ -93,8 +101,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `VmError::DamagedSchema` and `VmError::Unauthorized` are `SQLITE_CORRUPT` and `SQLITE_AUTH`, for a compiler that
     reads a damaged schema or asks an authorizer.
 - exchange all pages, and tell what a connection asks of them (#59)
-  - Where the flag of `Waiting` of the pager ends a wait for a lock, `VmError::code` is that of `VmError::Interrupted`,
-    and a `COMMIT` that waited is rolled back.
+  - Where the flag of `Waiting` of the pager ends a wait for a lock, the answer is `VmError::Interrupted`, and a
+    `COMMIT` that waited is rolled back.
 - show functions and virtual tables by their names (#67)
   - `VirtualTable` has a `Debug`, which prints its module, its database, and its name, but not its arguments, since these
     can hold what does not belong into a log.
@@ -127,6 +135,15 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Machine::replace_with_copy` puts the pages that a `VACUUM` wrote in place of the old ones within the transaction.
   - `Machine::pager_settings`, `change_pager_settings`, and `set_waiting` read and change how the pagers work, also while
     statements run.
+  - `Machine::set_update_hook`, `set_commit_hook`, and `set_rollback_hook` tell an application of changes, commits, and
+    rollbacks, and let it refuse a commit.
+  - `Machine::statement_counters` says what the runs of a statement did: full scans, sorts, instructions, and what its
+    Bloom filters spared.
+  - `MachineSettings::instruction_limit` bounds the instructions of a run, past which it is
+    `VmError::TooManyInstructions`.
+  - `Machine::open_blob`, `blob_length`, `read_blob`, and `write_blob` read and write a text or a blob in parts, which
+    `Instruction::LocateValue` finds.
+  - `DatabaseReader::is_written` says whether a backup out of the database could take what is not committed.
 
 ### Fixes
 
