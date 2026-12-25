@@ -42,7 +42,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - attach the new database of vacuum and list a program line by line (#34)
   - `Machine::attach_copy` adds the database that a `VACUUM` fills, under an id that the caller names. A transaction may
     write it beside a durable database.
-- run SQL within a statement (#38)
+- run SQL within a statement (#42)
   - `HostStatement::prepare_sql` takes the text of a statement and has the `SqlCompiler` make its program, which the
     connection gives to `Machine::set_sql_compiler`. A step has it compiled anew where the schema changed.
   - `HostStatement::rows` runs a statement to its end and answers its rows, and `HostStatement::column_count` and
