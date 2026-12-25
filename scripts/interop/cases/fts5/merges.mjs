@@ -1,8 +1,6 @@
 import { expectNoDifferences } from '../../differences.mjs';
-import {
-  exchangeFiles, findSearchDifferences, findShadowDifferences, openSearchSession,
-} from '../../fts5/sessions.mjs';
-import { findDamage } from '../../planner/sessions.mjs';
+import { createCommandWriter } from '../../fts5/commands.mjs';
+import { findPartsDifferences, keepChanges, openSearchSession } from '../../fts5/sessions.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
 // Tables with so many rows that their segments have several levels, their terms lists over many leaves, and these an
@@ -25,7 +23,7 @@ const buildInsert = (first, last) =>
   return `INSERT INTO ft(rowid, a, b) SELECT id, a, b FROM src WHERE id BETWEEN ${first} AND ${last}`;
 };
 
-const command = (name, value = 'NULL') => `INSERT INTO ft(ft, rank) VALUES('${name}', ${value})`;
+const command = createCommandWriter('ft');
 
 const reads = [
   "SELECT rowid FROM ft WHERE ft MATCH 'common' AND rowid > 590 AND rowid < 604",
@@ -51,7 +49,7 @@ const parts = [
     ...[buildInsert(751, ROW_COUNT), 'COMMIT', command('merge', '20')],
   ],
   [command('optimize'), "DELETE FROM ft WHERE ft MATCH 'seventh' AND rowid < 150", command('integrity-check')],
-];
+].map((statements) => [...statements, ...reads]);
 
 const topics = [
   { name: 'small pages', options: '', settings: [command('pgsz', '64'), command('automerge', '0')] },
@@ -79,8 +77,7 @@ const topics = [
     name: 'tombstones',
     options: ", content='', contentless_delete=1",
     settings: [command('pgsz', '64'), command('automerge', '0'), command('deletemerge', '5')],
-    // The README of sqlite_fts5 says why last_insert_rowid() differs behind a DELETE without the text.
-    toComparedCounters: ([changes]) => [changes],
+    toComparedCounters: keepChanges,
   },
 ];
 
@@ -92,17 +89,7 @@ export const fts5MergeCases = createTopicCases({
   {
     const setup = [...buildSource, `CREATE VIRTUAL TABLE ft USING fts5(a, b${options})`, ...settings];
     const session = await openSearchSession(bench, { encoding: encoding, setup: setup });
-    const differences = [];
 
-    for (const [i, statements] of parts.entries())
-    {
-      differences.push(
-        ...(await findSearchDifferences(session, [...statements, ...reads], comparison)),
-        ...(await findShadowDifferences(session, 'ft', comparison)),
-      );
-      await exchangeFiles(session, i % 2 === 1);
-    }
-
-    expectNoDifferences([...differences, ...(await findDamage(session))]);
+    expectNoDifferences(await findPartsDifferences(session, { ...comparison, tables: ['ft'], parts: parts }));
   },
 });
