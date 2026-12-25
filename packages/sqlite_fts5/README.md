@@ -1,7 +1,7 @@
 # @rattlebell/sqlite_fts5
 
 [FTS5](https://sqlite.org/fts5.html), the full text search of SQLite 3, for Rattle. The package grows part by part: so
-far it has the tokenizers, the query language, and the options of a table, which the index and the virtual table build
+far it has the tokenizers, the options of a table, and the query language, which the index and the virtual table build
 on.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
@@ -15,8 +15,8 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 - `Tokenizers` holds the tokenizers of a connection by their names. `new` has the four of SQLite, `unicode61`, `ascii`,
   `porter`, and `trigram`, with their options, and `default` has none. `register` adds a `TokenizerFactory`, which makes
   a tokenizer from the arguments behind its name in the option `tokenize`, and `create` makes one from the words of
-  that option. An `UnknownTokenizer` is a name that nothing has, and a `TokenizerError` a tokenizer that cannot be made
-  or cannot go on.
+  that option. A `TokenizerCreationError` is a name that nothing has or arguments that the tokenizer refuses, in the
+  words of SQLite, and a `TokenizerError` what a tokenizer says that cannot be made or cannot go on.
 
 `Tokenizers` holds functions, so it has no comparison and no hash.
 
