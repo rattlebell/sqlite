@@ -2,8 +2,18 @@ const BROKEN_KEY = 'FOREIGN KEY constraint failed';
 
 const toPrimaryCode = (code) => String(Number(code) % 256);
 
-// The extended result code of a statement that failed with message while it ran, out of what sqlite3 logged for it, or
-// null. The shell shows the primary code alone.
+// The shell shows the primary code alone, so the extended one of a failure comes out of what sqlite3 logged for the
+// statement. Each entry begins a line. Without an entry the code is null.
+
+// The code of a statement that was refused before it ran, as sqlite3RunParser in tokenize.c logs it.
+export const parseRefusalCode = (log) =>
+{
+  // A statement that ran before in the same text can have entries of its own, and so can a name in double quotes that
+  // counts as a string.
+  return [...log.matchAll(/^\((\d+)\) (?:(?!^\(\d+\) )[^])*? in "/gmu)].at(-1)?.[1] ?? null;
+};
+
+// The code of a statement that failed with message while it ran.
 export const parseLoggedCode = (log, message) =>
 {
   // A statement that ends by OR FAIL checks its foreign keys behind the entry of the log, and fails by those instead.

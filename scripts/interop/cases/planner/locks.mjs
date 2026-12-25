@@ -1,15 +1,16 @@
 import { expectAnswer } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
-import { findDamage, findDifferences, openPlannerSession, startDatabase } from '../../planner/sessions.mjs';
+import { findDamage, findDifferences, openSession, startDatabase } from '../../planner/sessions.mjs';
 
 // Statements that meet the lock of another connection, and once more behind it. The other one is a sqlite3 that has
 // both databases open and holds the same lock on each.
 
 const setup = ['CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE)', 'INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)'];
 
-const compareBehindLocks = async (bench) =>
+// The cases of the commands connection run it too.
+export const compareBehindLocks = async (bench, commandSet) =>
 {
-  const session = await openPlannerSession(bench);
+  const session = await openSession(bench, commandSet);
   await startDatabase(session, { setup: setup });
   const holder = bench.startSqlite();
   await expectAnswer(holder, ".open test.db\nATTACH 'package.db' AS package;", '');
@@ -38,5 +39,8 @@ const compareBehindLocks = async (bench) =>
 };
 
 export const plannerLockCases = [
-  { name: 'planner: a lock of sqlite3 is busy until it is gone', run: compareBehindLocks },
+  {
+    name: 'planner: a lock of sqlite3 is busy until it is gone',
+    run: (bench) => compareBehindLocks(bench, 'planner'),
+  },
 ];
