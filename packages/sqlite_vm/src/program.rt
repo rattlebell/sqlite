@@ -13,10 +13,11 @@ use rattlebell__sqlite_format::{KeyColumn, KeyOrder, PageNumber, TextEncoding};
 use crate::core::comparison::ValueOrder;
 use crate::core::database::DatabaseId;
 use crate::program::declaration::{
-    AccumulatorDeclaration, CursorDeclaration, DatabaseUse, FilterDeclaration, Root, ScalarDeclaration, TableUse,
+    AccumulatorDeclaration, CalledFunction, CursorDeclaration, DatabaseUse, FilterDeclaration, Root,
+    ScalarDeclaration, TableAccess, TableUse,
 };
 use crate::program::explain::ExplainLine;
-use crate::program::handle::{Cursor, RoutineId, WriterId};
+use crate::program::handle::{Cursor, RoutineId, TreeCursor, WriterId};
 use crate::program::instruction::Instruction;
 use crate::program::operands::{describe, Operand};
 
@@ -100,6 +101,39 @@ impl Program {
             || self.routines.iter().any(|routine| routine.instructions.iter().any(is_transacting))
     }
 
+    /// Whether it changes a database or a virtual table, whose changes the transaction has to hold too.
+    pub(crate) fn changes_something(&self) -> bool {
+        let changes_table = |access| matches!(access, TableAccess::Writes | TableAccess::Creates);
+        self.is_writing() || self.tables.iter().any(|used| changes_table(used.access))
+    }
+
+    /// Whether it can call a virtual table, itself or by a function that runs programs.
+    pub(crate) fn can_call_tables(&self) -> bool {
+        !self.tables.is_empty() || self.calls_hosted_functions()
+    }
+
+    fn calls_hosted_functions(&self) -> bool {
+        let mut calls = self.routines.iter().flat_map(|routine| &routine.scalar_calls);
+        calls.any(|call| matches!(call.function, CalledFunction::Hosted(_)))
+    }
+
+    /// Whether all it changes is one row of one virtual table, which it does at most once: by a `VirtualUpdate` that
+    /// stands in the main routine and that nothing behind it leads back to. Where that is not plain it is no such
+    /// program, as with a function that can write itself. SQLite has the parser say so, by `sqlite3MultiWrite`.
+    pub(crate) fn changes_one_virtual_row(&self) -> bool {
+        let main = &self.routines[RoutineId::MAIN.0];
+        let is_update = |instruction: &Instruction| matches!(instruction, Instruction::VirtualUpdate { .. });
+        let Some(place) = main.instructions.iter().position(is_update) else { return false };
+        let is_straight = main.coroutines == 0 && main.subroutines == 0;
+        if !is_straight || self.calls_hosted_functions() {
+            return false;
+        }
+
+        let changing = self.routines.iter().flat_map(Routine::changing_instructions);
+        let mut from_update_on = main.instructions[place..].iter();
+        changing.count() == 1 && !from_update_on.any(|instruction| main.leads_to(instruction, place))
+    }
+
     /// Whether an instruction of it changes the entries of the tree at `root`, which was known as it was built.
     /// `vdbeProgramOpensWriter` in `vdbeaux.c`, which passes over `OP_Clear`. It counts here, since a statement that
     /// clears a table would leave the entries of an index that is new.
@@ -107,16 +141,42 @@ impl Program {
         let tree = Some((database, Root::Page(root)));
         self.routines.iter().any(|routine| {
             let is_changing = |operand: &Operand<'_>| match operand {
-                Operand::ChangedCursor(cursor) => {
-                    let place = Cursor::from(*cursor).place();
-                    routine.cursors[place.index].source.stored_tree() == tree
-                }
+                Operand::ChangedCursor(cursor) => routine.stored_tree_of(*cursor) == tree,
                 Operand::ChangedRoot { root, database } => Some((*database, *root)) == tree,
                 _ => false,
             };
             routine.instructions.iter().any(|instruction| {
                 describe(instruction).operands.iter().any(|(_, operand)| is_changing(operand))
             })
+        })
+    }
+}
+
+impl Routine {
+    /// The database and the root of the stored tree a cursor stands on, `None` for an ephemeral one.
+    fn stored_tree_of(&self, cursor: TreeCursor) -> Option<(DatabaseId, Root)> {
+        self.cursors[Cursor::from(cursor).place().index].source.stored_tree()
+    }
+
+    /// Those that change a database, a virtual table, or the state of the transaction. Whatever names a virtual table
+    /// and not a cursor over it is one of them.
+    fn changing_instructions(&self) -> impl Iterator<Item = &Instruction> + '_ {
+        let is_changing = |operand: &Operand<'_>| match operand {
+            Operand::VirtualTable { .. } | Operand::ChangedRoot { .. } | Operand::ChangedDatabase(_) => true,
+            Operand::ChangedCursor(cursor) => self.stored_tree_of(*cursor).is_some(),
+            _ => false,
+        };
+        self.instructions.iter().filter(move |instruction| match instruction {
+            Instruction::Transaction { .. } | Instruction::CountViolation { .. } => true,
+            _ => describe(instruction).operands.iter().any(|(_, operand)| is_changing(operand)),
+        })
+    }
+
+    /// Whether `instruction` can jump to the one at `place` or before it.
+    fn leads_to(&self, instruction: &Instruction, place: usize) -> bool {
+        describe(instruction).operands.iter().any(|(_, operand)| match operand {
+            Operand::Label(label) => self.labels[label.0.index] <= place,
+            _ => false,
         })
     }
 }
