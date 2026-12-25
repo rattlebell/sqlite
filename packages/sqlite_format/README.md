@@ -121,6 +121,9 @@ Texts, which may be damaged, so that no function refuses one:
   `count_tail_bytes(utf8)` all of them, which is how many more bytes than characters a whole text has.
 - `first_characters_and_tails(content, count)`: the first characters, where every byte of a tail belongs to what stands
   before it, also at the start.
+- `split_at_character(text, count: u64) -> (&[u8], &[u8])`: the first characters and what stands behind them, as `substr`
+  cuts a text, and `count_characters(text)` is how many `length` counts. Of a damaged text that can be another number
+  than of `characters`, since a byte of a tail that no lead byte stands before takes every such byte behind it.
 - `until_nul(text)`: the text up to its first NUL, where a C string ends.
 - `is_space(byte)`: whether a byte is white space to SQLite, with the vertical tab. `without_leading_spaces(text)` is the
   text behind it.
