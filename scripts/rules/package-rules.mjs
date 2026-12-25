@@ -124,6 +124,10 @@ const packageModules = {
     'core::sizes': ['core::numbers'],
     'core::store': [],
     'core::tokenizer': [],
+    'core::vocabulary': [
+      ...['core::declaration', 'core::failure', 'core::index', 'core::numbers', 'core::position'],
+      'core::store',
+    ],
     auxiliary: ['core', 'current_match', 'failure'],
     current_match: ['core', 'failure', 'lent', 'locale', 'open_table', 'shadow', 'storage'],
     cursor: [
@@ -141,7 +145,7 @@ const packageModules = {
     shadow: ['core', 'failure'],
     storage: ['core', 'failure', 'locale', 'shadow'],
     table: ['core', 'cursor', 'failure', 'open_table', 'plan', 'registry', 'storage', 'writer'],
-    vocabulary: ['core', 'failure', 'open_table', 'registry', 'shadow'],
+    vocabulary: ['core', 'failure', 'open_table', 'registry'],
     writer: ['core', 'failure', 'open_table', 'shadow', 'storage'],
   },
   sqlite_planner: {
