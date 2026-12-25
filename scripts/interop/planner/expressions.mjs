@@ -1,10 +1,10 @@
 import { repeatByWeight } from '../random.mjs';
 import { buildEdgeValues, collations, decodeReal, decodeText, pickOperand, toSqlLiteral } from '../values.mjs';
 
-// Expressions made from a seed over a scope: { columns, keys, encoding, statement }, the names of the columns, those
-// that reach the key of the table, the encoding of the database, and { hasFault } of the statement so far. A key stands
-// behind a plus, which keeps it from being looked up: a statement that wants it looked up writes that itself. Each kind
-// of expression is a function in a list, which gets the random numbers, the scope, and write, which gives an operand.
+// Expressions made from a seed over a scope: { columns, searched, encoding, statement }, the names of the columns, what
+// the trees of the table are ordered by, the encoding of the database, and { hasFault } of the statement so far. Each
+// kind of expression is a function in a list, which gets the random numbers, the scope, and write, which gives an
+// operand.
 
 const comparisons = [
   ...['=', '==', '<', '<=', '>', '>=', '<>', '!='],
@@ -43,7 +43,9 @@ export const writeWord = (word, encoding) =>
   return text !== null && /^[\w .+-]*$/u.test(text) ? `'${text}'` : toSqlLiteral(word);
 };
 
-const plainLiterals = ['NULL', '0', '1', '2', '3', '-1', 'TRUE', 'FALSE', '0x1F', '1.0', '.5e1', "'a'", "'A '", "''"];
+const plainLiterals = [
+  'NULL', '0', '-0', '1', '2', '3', '-1', 'TRUE', 'FALSE', '0x1F', '1.0', '.5e1', "'a'", "'A '", "''",
+];
 
 export const writeLiteral = (random, { encoding }) =>
 {
@@ -59,16 +61,14 @@ export const writeLiteral = (random, { encoding }) =>
 // Without a table a literal takes the place of a column.
 const writeColumn = (random, scope) =>
 {
-  const { columns, keys } = scope;
+  const { columns, searched } = scope;
 
   if (columns.length === 0)
   {
     return writeLiteral(random, scope);
   }
 
-  const name = random.pickFrom([...columns, ...columns, ...keys]);
-
-  return keys.includes(name) ? `+${name}` : name;
+  return random.pickFrom([...columns, ...columns, ...searched]);
 };
 
 const writeList = (random, write) =>
@@ -82,7 +82,7 @@ const functionNames = {
   1: [
     ...['abs', 'length', 'octet_length', 'lower', 'upper', 'typeof', 'hex', 'quote', 'trim', 'ltrim', 'rtrim', 'round'],
     ...['unicode', 'char', 'sign', 'likely', 'unlikely', 'json', 'json_quote', 'json_valid', 'unistr_quote'],
-    ...['ceil', 'floor', 'unhex'],
+    ...['ceil', 'floor', 'unhex', 'json_array'],
   ],
   2: [
     ...['coalesce', 'ifnull', 'nullif', 'instr', 'round', 'substr', 'trim', 'min', 'max', 'glob', 'like', 'iif'],

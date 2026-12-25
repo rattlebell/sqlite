@@ -13,7 +13,10 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_btree::{Btree, BtreeError};
 use rattlebell__sqlite_format::{AutoVacuum, DatabaseHeader, NewDatabase, SchemaFormat, TextEncoding, Value};
-use rattlebell__sqlite_planner::{plan, CompiledStatement, PlanEnvironment, PlanError, PlanErrorKind, PlanLine};
+use rattlebell__sqlite_planner::{
+    plan, CompiledStatement, DatabaseStatistics, PlanEnvironment, PlanError, PlanErrorKind, PlanLine, PlannerSettings,
+    StatementPlan, Statistics,
+};
 use rattlebell__sqlite_schema::{
     BoundStatement, Catalog, DatabaseSchema, PreparedStatement, SchemaError, SchemaHeader, SchemaRow,
 };
@@ -27,7 +30,8 @@ use sqlite_test_support::databases::{new_database, try_open_btree};
 use sqlite_test_support::files::read_file;
 use sqlite_test_support::pages::{geometry, in_encoding, page, schema_format};
 use sqlite_vm_tests::support::{
-    connecting, define_main, push_emit, push_emit_entry, push_walk, register_at, step_to_end, table_in, Rows, READING,
+    connecting, define_main, integers, push_emit, push_emit_entry, push_walk, register_at, step_to_end, table_in, Rows,
+    READING,
 };
 
 use vacuum::DatabaseFile;
@@ -80,16 +84,9 @@ impl Failure {
 
 impl From<PlanError> for Failure {
     fn from(error: PlanError) -> Failure {
-        let stage = match error.kind {
-            PlanErrorKind::Unsupported(_) => FailureStage::Unsupported,
-            PlanErrorKind::Schema(_)
-            | PlanErrorKind::Build(_)
-            | PlanErrorKind::Inconsistent
-            | PlanErrorKind::DamagedSequences
-            | PlanErrorKind::MissingRoot
-            | PlanErrorKind::TooManyChangeParts { .. }
-            | PlanErrorKind::TooManyRepeatedBytes { .. } => FailureStage::Preparing,
-        };
+        // The planner runs nothing, so what it refuses fails before it runs.
+        let is_unsupported = matches!(error.kind, PlanErrorKind::Unsupported(_));
+        let stage = if is_unsupported { FailureStage::Unsupported } else { FailureStage::Preparing };
         Failure { stage, offset: error.offset, code: None, message: error.to_string() }
     }
 }
@@ -141,6 +138,9 @@ pub struct PlannedConnection {
     has_changed_schema: bool,
     /// The schemas and the settings, under which each statement is prepared.
     pub schema: TestConnection,
+    /// What ANALYZE wrote into the databases, as it was when their schemas were read.
+    statistics: Statistics,
+    pub planner_settings: PlannerSettings,
 }
 
 impl PlannedConnection {
@@ -185,6 +185,8 @@ impl PlannedConnection {
             encoding,
             has_changed_schema: false,
             schema: TestConnection::with_schema(&[]),
+            statistics: Statistics::default(),
+            planner_settings: PlannerSettings::default(),
         };
         let [main, temporary] = [(DatabaseId::MAIN, "main"), (DatabaseId::TEMPORARY, "temp")]
             .map(|(id, name)| Arc::new(DatabaseSchema::empty(writable(id, name), empty_header(encoding))));
@@ -252,16 +254,25 @@ impl PlannedConnection {
         Ok((Some(plan(&statement, &self.plan_environment())?.describe()?), tail))
     }
 
+    /// The plan of a statement that has to be taken.
+    pub fn planned(&self, statement: &str) -> StatementPlan {
+        plan(&self.schema.prepared(statement), &self.plan_environment()).unwrap()
+    }
+
+    /// The program of a statement that has to have one.
+    pub fn program(&self, statement: &str) -> Program {
+        let CompiledStatement::Program(program) = self.planned(statement).compile().unwrap() else {
+            panic!("no program: {}", statement);
+        };
+        program
+    }
+
     /// The lines of the plan of a statement that has to be taken, each indented by two blanks below the one it belongs
     /// to.
-    pub fn plan_of(&mut self, statement: &str) -> Vec<String> {
-        let lines = match self.describe(statement) {
-            Ok((lines, _)) => lines.unwrap_or_default(),
-            Err(failure) => panic!("{}: {}", failure.message, statement),
-        };
+    pub fn plan_of(&self, statement: &str) -> Vec<String> {
         let mut depths = BTreeMap::from([(0, 0)]);
         let mut shown = Vec::new();
-        for line in lines {
+        for line in self.planned(statement).describe().unwrap() {
             let depth = depths[&line.parent];
             depths.insert(line.id, depth + 1);
             shown.push(format!("{}{}", "  ".repeat(depth), line.detail));
@@ -279,11 +290,7 @@ impl PlannedConnection {
 
     /// Does `job` while a query stands on its first row.
     pub fn while_reading(&mut self, query: &str, job: impl FnOnce(&mut PlannedConnection)) {
-        let prepared = self.prepare(query.as_bytes()).unwrap().0.unwrap();
-        let CompiledStatement::Program(program) = self.make_ready(&prepared).unwrap().compiled else {
-            panic!("no query: {}", query);
-        };
-        let statement = self.machine.prepare(Arc::new(program));
+        let statement = self.machine.prepare(Arc::new(self.program(query)));
         assert_eq!(self.machine.step(statement), Ok(Step::Row), "{}", query);
         self.reader_count += 1;
         job(self);
@@ -342,7 +349,8 @@ impl PlannedConnection {
     }
 
     fn plan_environment(&self) -> PlanEnvironment<'_> {
-        PlanEnvironment { catalog: &self.schema.catalog }
+        let (catalog, statistics) = (&self.schema.catalog, &self.statistics);
+        PlanEnvironment { catalog, statistics, settings: self.planner_settings }
     }
 
     fn carry_out(&mut self, ready: ReadyStatement, parameters: &[Value], rows: &mut Rows) -> Result<(), Failure> {
@@ -448,7 +456,29 @@ impl PlannedConnection {
         let rows = rows.map(|row| schema_row_of(&row, self.encoding)).collect();
         let schema = DatabaseSchema::from_rows(opened, rows, header, &self.schema.environment())?;
         self.schema.catalog.replace(Arc::new(schema));
+        self.read_statistics(database);
         Ok(())
+    }
+
+    /// Reads what ANALYZE wrote into a database, as far as that can be read. `sqlite3AnalysisLoad` in `analyze.c`.
+    fn read_statistics(&mut self, database: DatabaseId) {
+        self.statistics.detach(database);
+        let schema = Arc::clone(self.schema.catalog.schema(database).unwrap());
+        let queries = DatabaseStatistics::queries(&schema);
+        let rows: Vec<_> = queries.iter().map(|query| self.rows_before_failure(query.as_bytes())).collect();
+        self.statistics.replace(DatabaseStatistics::from_rows(&schema, &rows));
+    }
+
+    /// The rows of a query of the connection's own up to where it fails, if it does. It is asked while the schemas are
+    /// read, so none of them is read again for it. `init.busy` in `sqlite3InitOne`.
+    fn rows_before_failure(&mut self, query: &[u8]) -> Rows {
+        let statement = self.schema.prepare(query).ok().and_then(|prepared| prepared.statement);
+        let planned = statement.and_then(|statement| plan(&statement, &self.plan_environment()).ok());
+        let mut rows = Vec::new();
+        if let Some(CompiledStatement::Program(program)) = planned.and_then(|planned| planned.compile().ok()) {
+            let _ = self.run_program(Arc::new(program), &[], &mut rows);
+        }
+        rows
     }
 
     fn read_header(&mut self, database: DatabaseId) -> Result<SchemaHeader, Failure> {
@@ -463,6 +493,12 @@ impl PlannedConnection {
 /// An empty database in memory, in UTF-8.
 pub fn empty_connection() -> PlannedConnection {
     PlannedConnection::in_memory(TextEncoding::Utf8)
+}
+
+/// Holds a query that gives one integer in each row to its rows and to its plan.
+pub fn check(connection: &mut PlannedConnection, query: &str, rows: &[i64], plan: &[&str]) {
+    assert_eq!(connection.rows(query), integers(rows.iter().copied()), "{}", query);
+    assert_eq!(connection.plan_of(query), plan, "{}", query);
 }
 
 /// The names of as many columns: `c0`, `c1`, and so on.

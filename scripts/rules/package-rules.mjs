@@ -101,20 +101,25 @@ const buildOtherModulePattern = (moduleNames) =>
 
 // The modules of sqlite_planner, each with the others it may name.
 const plannerModules = [
-  { name: 'access', namedModules: ['error', 'plan'] },
-  { name: 'choose', namedModules: ['access', 'depth', 'environment', 'error', 'expression', 'plan'] },
+  { name: 'access', namedModules: ['cost', 'environment', 'error', 'expression', 'plan'] },
+  {
+    name: 'choose',
+    namedModules: ['access', 'depth', 'environment', 'error', 'expression', 'plan', 'rewrite'],
+  },
+  { name: 'cost', namedModules: [] },
   { name: 'depth', namedModules: ['error'] },
-  { name: 'environment', namedModules: ['error'] },
+  { name: 'environment', namedModules: ['cost', 'error'] },
   { name: 'error', namedModules: [] },
   { name: 'expression', namedModules: ['error'] },
-  { name: 'plan', namedModules: [] },
+  { name: 'plan', namedModules: ['expression'] },
+  { name: 'rewrite', namedModules: ['error', 'expression'] },
   { name: 'write', namedModules: ['depth', 'error', 'expression', 'plan'] },
 ];
 
 // What a file of sqlite_planner outside of write may name of sqlite_vm: values, and nothing a program is made of.
 const plannerVmNames = [
   ...['Affinity', 'BinaryOperator', 'BuildError', 'Comparison', 'ConflictClause', 'ConflictResolution', 'DatabaseId'],
-  ...['DatabaseUse', 'TransactionAction', 'apply_affinity', 'cast'],
+  ...['DatabaseUse', 'TransactionAction', 'UnaryOperator', 'apply_affinity', 'cast'],
 ];
 
 // The name of sqlite_vm where no such name alone, or list of them, follows: another name, a glob, a path into a module,

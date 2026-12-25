@@ -1,0 +1,204 @@
+#![dialect(Rust)]
+
+//! The choice among the ways to the rows. `sqlite3WhereBegin` with `whereShortCut` in `where.c`.
+
+mod order;
+mod paths;
+mod star;
+
+use rattlebell__sqlite_schema::IndexChoice;
+
+use crate::access::candidates::coverage::{covers_named_columns, Coverage};
+use crate::access::candidates::tree::{SearchedSource, TreeChoice};
+use crate::access::candidates::{Candidate, Candidates};
+use crate::access::solver::paths::{Path, PathSearch};
+use crate::access::terms::{Operator, Terms};
+use crate::access::{LoopPurpose, LoopQuestion, MOST_WEIGHED_TERMS};
+use crate::cost::estimate::LogEstimate;
+use crate::expression::constant::literal_integer;
+use crate::expression::sources::SourceSet;
+use crate::plan::loops::LoopOrder;
+
+/// The most columns that the key of an index has for the shortcut. `aLTermSpace` in `whereInt.h`.
+const MOST_SHORTCUT_COLUMNS: usize = 3;
+
+/// How many rows SQLite takes a query to give where it knows nothing. A LIMIT of more counts for none.
+const ASSUMED_RESULT_LOG: i16 = 320;
+
+/// How many paths are kept, by how many sources there are. A star needs more of them.
+const PATHS_OF_ONE: usize = 1;
+const PATHS_OF_TWO: usize = 5;
+const PATHS_OF_MORE: usize = 12;
+const PATHS_OF_STAR: usize = 18;
+
+/// The ways that are taken.
+pub(crate) struct Solution {
+    /// One for each source, from the outside in, without those of `unread`.
+    pub(crate) ways: Vec<Candidate>,
+    /// The sources whose loops go from the last row to the first. `revMask` in `whereInt.h`.
+    pub(crate) backward: SourceSet,
+    /// What they do for the wanted order.
+    pub(crate) order: LoopOrder,
+    /// The sources of a LEFT JOIN that need no loop: each gives one row for a row on its left, and nobody reads it.
+    pub(crate) unread: SourceSet,
+}
+
+/// The ways that cost least together, or `None` where the index that the statement asks for does not serve it.
+pub(crate) fn solve(
+    question: &LoopQuestion<'_>,
+    sources: &[SearchedSource<'_>],
+    terms: &Terms<'_>,
+) -> Option<Solution> {
+    let purpose = &question.purpose;
+    let term_count = purpose.order_by().len();
+    let is_reversed = question.environment.settings.reverses_unordered_rows && term_count == 0;
+    let reversed = if is_reversed { SourceSet::ALL } else { SourceSet::default() };
+    let shortcut = match sources {
+        [source] => shortcut(source, terms),
+        _ => None,
+    };
+    if let Some(way) = shortcut {
+        return Some(Solution {
+            ways: vec![way],
+            backward: reversed,
+            order: LoopOrder { term_count, begins_anew: false },
+            unread: SourceSet::default(),
+        });
+    }
+    let ways = Candidates::of(sources, terms, purpose).all;
+    let mut search =
+        PathSearch { sources, terms, purpose, limit: known_limit(purpose), ways, kept_paths: PATHS_OF_MORE };
+    let is_star = search.raise_cost_of_dimensions();
+    search.kept_paths = match sources.len() {
+        0 | 1 => PATHS_OF_ONE,
+        2 => PATHS_OF_TWO,
+        _ if is_star => PATHS_OF_STAR,
+        _ => PATHS_OF_MORE,
+    };
+    let mut path = search.cheapest(None)?;
+    if term_count > 0 {
+        search.keep_to_equalities(&path);
+        let row_count = path.row_count;
+        let sorted_rows = if row_count.log() < 0 { LogEstimate::from_log(1) } else { row_count.scaled(1) };
+        path = search.cheapest(Some(sorted_rows))?;
+    }
+    let mut solution = search.solution(path)?;
+    solution.backward = solution.backward.with(reversed);
+    solution.pass_over_unread_joins(sources, terms, purpose);
+    Some(solution)
+}
+
+/// The way to a single row by a rowid or by a whole key, which needs no comparison with any other. `whereShortCut`.
+fn shortcut(searched: &SearchedSource<'_>, terms: &Terms<'_>) -> Option<Candidate> {
+    let SearchedSource { source, trees, .. } = searched;
+    if !matches!(source.index, IndexChoice::Any) {
+        return None;
+    }
+    trees.iter().find_map(|tree| {
+        let is_over_rowids = tree.choice == TreeChoice::Rowids;
+        if !tree.is_unique || tree.filter.is_some() || tree.key_count > MOST_SHORTCUT_COLUMNS {
+            return None;
+        }
+        let operators: &[Operator] = if is_over_rowids || tree.is_unique_without_nulls {
+            &[Operator::Equal, Operator::Is]
+        } else {
+            &[Operator::Equal]
+        };
+        let mut is_transitive = false;
+        let mut found = Vec::with_capacity(tree.key_count);
+        for column in 0..tree.key_count {
+            let scanned = terms.scan(&tree.scanned(column, 0)?, operators);
+            let is_ready = |term: usize| terms.all.get(term).is_some_and(|term| term.needs().is_empty());
+            let first = scanned.into_iter().find(|found| is_ready(found.term))?;
+            is_transitive = first.is_transitive;
+            found.push(first.term);
+        }
+        let covers = !is_over_rowids && covers_named_columns(tree, source);
+        Some(Candidate {
+            place: 0,
+            tree: tree.choice,
+            sort_index: 0,
+            needs: SourceSet::default(),
+            run_cost: LogEstimate::from_log(if is_over_rowids { 33 } else { 39 }),
+            row_count: LogEstimate::from_log(1),
+            equalities: found,
+            lower: None,
+            upper: None,
+            is_one_row: true,
+            is_transitive,
+            coverage: if covers { Coverage::Entries } else { Coverage::Rows },
+            has_nulls_apart: false,
+        })
+    })
+}
+
+/// The LIMIT where it is a number that SQLite reckons with. `computeLimitRegisters` in `select.c`.
+fn known_limit(purpose: &LoopPurpose<'_>) -> Option<LogEstimate> {
+    let LoopPurpose::Query { limit: Some(limit), .. } = purpose else { return None };
+    let count = u64::try_from(literal_integer(&limit.count)?).ok().filter(|count| *count > 0)?;
+    Some(LogEstimate::of(count)).filter(|limit| limit.log() < ASSUMED_RESULT_LOG)
+}
+
+impl PathSearch<'_> {
+    /// A way to equal values is taken for better than the whole table, whatever the sort costs. That goes for each loop
+    /// of a path from the outside in, up to the first one without such a way. `whereInterstageHeuristic`.
+    fn keep_to_equalities(&mut self, path: &Path) {
+        let taken = path.ways.iter().filter_map(|way| self.ways.get(*way));
+        let equal = taken.take_while(|way| !way.equalities.is_empty());
+        let sources = SourceSet::union(equal.map(|way| SourceSet::of(way.place)));
+        self.ways.retain(|way| way.is_constrained() || !SourceSet::of(way.place).overlaps(sources));
+    }
+
+    /// The solution that a path over all sources is. A sorter can use an order that begins anew with each row around
+    /// the innermost loop, too.
+    fn solution(&mut self, path: Path) -> Option<Solution> {
+        let mut backward = path.backward;
+        let ordered_terms = path.ordered_terms.unwrap_or(0);
+        let term_count = self.purpose.order_by().len();
+        let last = self.ways.get(*path.ways.last()?)?;
+        let is_rowid_list = last.tree == TreeChoice::Rowids && !last.equalities.is_empty();
+        let mut begins_anew = false;
+        if term_count > 0 && ordered_terms == 0 && !last.is_one_row && !is_rowid_list {
+            let anew = self.ordering_of(&path.ways, true);
+            if anew.term_count == Some(term_count) {
+                begins_anew = true;
+                backward = anew.backward;
+            }
+        }
+        let ways = path.ways.iter().map(|way| self.ways.get(*way).cloned()).collect::<Option<Vec<_>>>()?;
+        let order = LoopOrder { term_count: ordered_terms, begins_anew };
+        Some(Solution { ways, backward, order, unread: SourceSet::default() })
+    }
+}
+
+impl Solution {
+    /// Gives up each loop over a source of a LEFT JOIN that gives one row at most and that nothing but its own ON
+    /// reads. `whereOmitNoopJoin`.
+    fn pass_over_unread_joins(
+        &mut self,
+        sources: &[SearchedSource<'_>],
+        terms: &Terms<'_>,
+        purpose: &LoopPurpose<'_>,
+    ) {
+        let LoopPurpose::Query { results, order_by, .. } = purpose else { return };
+        if order_by.len() > MOST_WEIGHED_TERMS {
+            return;
+        }
+        let read = results.iter().chain(order_by.iter().map(|term| term.value)).map(|value| terms.read_by(value));
+        let read = SourceSet::union(read);
+        for level in (1..self.ways.len()).rev() {
+            let Some(way) = self.ways.get(level) else { continue };
+            let own = SourceSet::of(way.place);
+            let is_joined = sources.get(way.place).is_some_and(|searched| searched.source.can_lack_row());
+            let is_read = read.overlaps(own)
+                || terms.all.iter().any(|term| {
+                    let is_left = term.outer_join.is_none_or(|join| !SourceSet::of(join).overlaps(self.unread));
+                    is_left && term.reads.overlaps(own) && term.outer_join != Some(way.place)
+                });
+            if is_joined && way.is_one_row && !is_read {
+                self.ways.remove(level);
+                self.unread = self.unread.with(own);
+            }
+        }
+    }
+}

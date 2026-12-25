@@ -1,13 +1,12 @@
 import { isPicked, maybe, repeatByWeight } from '../random.mjs';
+import { writeAlternative, writeConflictClause } from './sql-parts.mjs';
 
 // Schemas made from a seed, whose tables have triggers and foreign keys between them, and statements that change their
-// rows. A schema is { tables, setup, showsChanges, pointsByRowid }. A table is { name, isKeyless, hasAlias, searched,
-// keys, reads }: hasAlias tells whether a is the rowid, searched holds each column that an index or a key of the table
-// finds, keys each list of columns that a foreign key can point to, and reads the query of all of its rows.
+// rows. A schema is { tables, setup, showsChanges }. A table is { name, isKeyless, hasAlias, keys, reads }: hasAlias
+// tells whether a is the rowid, keys holds each list of columns that a foreign key can point to, and reads the query of
+// all of its rows.
 //
-// Left out until the planner looks rows up by an index: a bare name of a searched column in a condition, and a foreign
-// key of such columns in the child, whose rows an action then takes in the order of the index.
-// Left out until the planner plans them: queries within an expression, compound queries, joins, upserts, and views.
+// Left out until the planner plans them: queries within an expression, compound queries, upserts, and views.
 
 // How many rows a connection changes before its triggers rest.
 const MOST_CHANGES = 2000;
@@ -16,7 +15,6 @@ const columnNames = ['a', 'b', 'c', 'd'];
 const types = ['', '', 'INTEGER', 'INT', 'TEXT', 'REAL', 'NUMERIC'];
 const values = ['NULL', '0', '1', '1', '2', '2', '3', '3', '4', '5', "'1'", "'2'", "'a'", "'A'", '1.0', '1.5'];
 const actions = ['NO ACTION', 'RESTRICT', 'SET NULL', 'SET DEFAULT', 'CASCADE', 'CASCADE', 'CASCADE'];
-const conflictActions = ['ABORT', 'ROLLBACK', 'FAIL', 'IGNORE', 'IGNORE', 'REPLACE', 'REPLACE', 'REPLACE'];
 const events = ['INSERT', 'UPDATE', 'DELETE'];
 
 // Some of a list, and never none.
@@ -27,16 +25,11 @@ const pickSome = (random, list) =>
   return some.length === 0 ? [random.pickFrom(list)] : some;
 };
 
-const writeClause = (random, outOf) =>
-{
-  return maybe(random, outOf, () => ` ON CONFLICT ${random.pickFrom(conflictActions)}`);
-};
-
 const writeColumnEnd = (random, name) =>
 {
   return [
     maybe(random, 3, () => ` DEFAULT ${random.pickFrom(['1', '2', '9'])}`),
-    maybe(random, 6, () => ` NOT NULL${writeClause(random, 3)}`),
+    maybe(random, 6, () => ` NOT NULL${writeConflictClause(random, 3)}`),
     maybe(random, 8, () => ` CHECK (${name} IS NOT 4)`),
     maybe(random, 8, () => ' COLLATE NOCASE'),
   ].join('');
@@ -45,7 +38,7 @@ const writeColumnEnd = (random, name) =>
 // The key of a table: how its columns end, what stands behind them, and which columns it finds.
 const buildKey = (random) =>
 {
-  const clause = writeClause(random, 4);
+  const clause = writeConflictClause(random, 4);
 
   return random.pickFrom([
     () => ({ alias: ` PRIMARY KEY${clause}${maybe(random, 3, () => ' AUTOINCREMENT')}`, keys: [['a']] }),
@@ -60,18 +53,15 @@ const buildKey = (random) =>
 const buildTable = (random, name) =>
 {
   const key = buildKey(random);
-  // Left out until the planner scans an index: a second one of a table WITHOUT ROWID, which SQLite scans in its place.
-  const isUnique = key.options === undefined && !key.keys[0].includes('b') && isPicked(random, 2);
-  const clause = writeClause(random, 4);
+  const isUnique = isPicked(random, 2);
+  const clause = writeConflictClause(random, 4);
   const hasAlias = key.alias !== undefined;
-  const keys = [...key.keys, ...(isUnique ? [['b']] : [])];
 
   return {
     name: name,
     isKeyless: key.options !== undefined,
     hasAlias: hasAlias,
-    searched: keys.flat(),
-    keys: keys,
+    keys: [...key.keys, ...(isUnique ? [['b']] : [])],
     definitions: [
       ...columnNames.map((column) => (hasAlias && column === 'a'
         ? `a INTEGER${key.alias}`
@@ -80,7 +70,7 @@ const buildTable = (random, name) =>
       ...(isUnique ? [`UNIQUE (b)${clause}`] : []),
     ],
     options: key.options ?? '',
-    reads: `SELECT ${key.options === undefined ? 'rowid, ' : ''}* FROM ${name} NOT INDEXED`,
+    reads: `SELECT ${key.options === undefined ? 'rowid, ' : ''}* FROM ${name}`,
   };
 };
 
@@ -97,14 +87,12 @@ const pickFaultyParent = (random, tables) =>
   return random.pickFrom([{ name: 'missing', columns: ['a'] }, { name: random.pickFrom(tables).name, columns: ['c'] }]);
 };
 
-const writeForeignKey = (random, table, parent) =>
+const writeForeignKey = (random, parent) =>
 {
-  const free = columnNames.filter((column) => !table.searched.includes(column));
-  // SQLite would look for a rowid in the smallest index of the table.
-  const canPointByRowid = table.hasAlias && table.keys.length === 1;
+  const first = random.pickFrom(columnNames);
   const child = parent.columns.length === 1
-    ? [random.pickFrom(canPointByRowid && isPicked(random, 4) ? ['a'] : free)]
-    : random.pickFrom([free.slice(0, 2), free.slice(-2).toReversed()]);
+    ? [first]
+    : [first, random.pickFrom(columnNames.filter((column) => column !== first))];
 
   return [
     `FOREIGN KEY (${child.join(', ')}) REFERENCES ${parent.name}(${parent.columns.join(', ')})`,
@@ -114,39 +102,47 @@ const writeForeignKey = (random, table, parent) =>
   ].join('');
 };
 
-const writeName = (table, column) =>
-{
-  return table.searched.includes(column) ? `+${column}` : column;
-};
-
 // What a statement can name: the values of OLD and NEW within a trigger, and those of the counters.
 const writeGiven = (random, given) =>
 {
   return given.length > 0 && !isPicked(random, 3) ? random.pickFrom(given) : random.pickFrom(values);
 };
 
-const writeCondition = (random, table, given) =>
+const writeCondition = (random, given, names = columnNames) =>
 {
-  const column = random.pickFrom(columnNames);
+  const column = random.pickFrom(names);
   const value = writeGiven(random, given);
 
   return random.pickFrom([
-    () => `${writeName(table, column)} = ${value}`,
-    () => `${writeName(table, column)} IS ${value}`,
-    () => `${writeName(table, column)} > ${value}`,
-    () => `${writeName(table, column)} IS NOT ${value}`,
-    () => (table.hasAlias ? `a = ${value}` : `+a = ${value}`),
-  ])();
+    `${column} = ${value}`,
+    `${column} IS ${value}`,
+    `${column} > ${value}`,
+    `${column} IS NOT ${value}`,
+    `${names[0]} = ${value}`,
+  ]);
 };
 
-const writeWhere = (random, table, given) =>
+const writeWhere = (random, given, names = columnNames) =>
 {
-  return isPicked(random, 5) ? '' : ` WHERE ${writeCondition(random, table, given)}`;
+  return isPicked(random, 5) ? '' : ` WHERE ${writeCondition(random, given, names)}`;
 };
 
-const writeAlternative = (random) =>
+// What a query reads: { from, names }, one table, or two that are joined.
+const buildSource = (random, { tables, given }) =>
 {
-  return maybe(random, 2, () => ` OR ${random.pickFrom(conflictActions)}`);
+  const [first, second] = [random.pickFrom(tables), random.pickFrom(tables)];
+
+  if (isPicked(random, 2))
+  {
+    return { from: first.name, names: columnNames };
+  }
+
+  const names = ['s', 'o'].flatMap((alias) => columnNames.map((column) => `${alias}.${column}`));
+  const equality = `o.${random.pickFrom(columnNames)} = s.${random.pickFrom(columnNames)}`;
+  const condition = maybe(random, 3, () => ` AND ${writeCondition(random, given, names)}`);
+  const join = random.pickFrom([' JOIN ', ' CROSS JOIN ', ' LEFT JOIN ', ' LEFT JOIN ']);
+
+  return { from: `${first.name} AS s${join}${second.name} AS o ON ${equality}${condition}`, names: names };
 };
 
 const writeKeyValue = (random, table, column, given) =>
@@ -160,18 +156,19 @@ const writeKeyValue = (random, table, column, given) =>
 const writeInsert = (random, { tables, given }) =>
 {
   const table = random.pickFrom(tables);
-  const into = `INSERT${writeAlternative(random)} INTO ${table.name}`;
+  const into = `INSERT${writeAlternative(random, 2)} INTO ${table.name}`;
   const columns = isPicked(random, 4) ? pickSome(random, columnNames) : columnNames;
   const names = `(${columns.join(', ')})`;
 
   if (isPicked(random, 5))
   {
-    const source = random.pickFrom(tables);
-    const results = columns.map((column) => (isPicked(random, 3) ? writeGiven(random, given) : column));
+    const source = buildSource(random, { tables: tables, given: given });
+    const results = columns.map((column) => (isPicked(random, 3)
+      ? writeGiven(random, given)
+      : random.pickFrom(source.names.filter((name) => name.endsWith(column)))));
+    const where = writeWhere(random, given, source.names);
 
-    const where = writeWhere(random, source, given);
-
-    return `${into}${names} SELECT ${results.join(', ')} FROM ${source.name} NOT INDEXED${where} LIMIT 3`;
+    return `${into}${names} SELECT ${results.join(', ')} FROM ${source.from}${where} LIMIT 3`;
   }
 
   // Rows that are not constant are a compound query.
@@ -198,16 +195,13 @@ const writeUpdate = (random, { tables, given }) =>
 {
   const table = random.pickFrom(tables);
   const assignments = Array.from({ length: 1 + random.pickBelow(2) }, () => writeAssignment(random, table, given));
-  const where = writeWhere(random, table, given);
 
-  return `UPDATE${writeAlternative(random)} ${table.name} SET ${assignments.join(', ')}${where}`;
+  return `UPDATE${writeAlternative(random, 2)} ${table.name} SET ${assignments.join(', ')}${writeWhere(random, given)}`;
 };
 
 const writeDelete = (random, { tables, given }) =>
 {
-  const table = random.pickFrom(tables);
-
-  return `DELETE FROM ${table.name} WHERE ${writeCondition(random, table, given)}`;
+  return `DELETE FROM ${random.pickFrom(tables).name} WHERE ${writeCondition(random, given)}`;
 };
 
 const writeRaise = (random, { given }) =>
@@ -272,7 +266,7 @@ export const buildProgramSchema = (random) =>
       ...Array.from({ length: random.pickBelow(3) }, () => pickParent(random, tables)),
       ...(table === faulty ? [pickFaultyParent(random, tables)] : []),
     ];
-    const keys = parents.map((parent) => writeForeignKey(random, table, parent));
+    const keys = parents.map((parent) => writeForeignKey(random, parent));
 
     return `CREATE TABLE ${table.name}(${[...table.definitions, ...keys].join(', ')})${table.options}`;
   });
@@ -280,9 +274,6 @@ export const buildProgramSchema = (random) =>
   return {
     tables: tables,
     showsChanges: showsChanges,
-    // No foreign key begins at a but where that is the rowid. SQLite can search such a child by IN, which is not
-    // planned yet, so its plan is another one.
-    pointsByRowid: creations.some((creation) => creation.includes('FOREIGN KEY (a)')),
     setup: [
       ...creations,
       'CREATE TABLE log(id INTEGER PRIMARY KEY, what, a, b)',

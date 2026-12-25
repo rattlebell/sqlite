@@ -81,7 +81,7 @@ const faults = [
     `max(v, ${FAILING} COLLATE rtrim)`,
     `(1 BETWEEN 3 COLLATE rtrim AND ${FAILING})`,
     `(1 BETWEEN ${FAILING} AND 3 COLLATE rtrim)`,
-  ].map((value) => `SELECT id FROM made WHERE +id > 5 AND +id < ${value}`),
+  ].map((value) => `SELECT id FROM made WHERE id > 5 AND id < ${value}`),
   ...[
     `1 BETWEEN ${FAILING} COLLATE rtrim AND 3`,
     `1 NOT BETWEEN ${FAILING} COLLATE rtrim AND 3`,
@@ -157,10 +157,13 @@ const depths = [
 
 // The first count of a depth is one that SQLite takes, and the second one that it refuses, in any encoding alike.
 export const plannerExpressionCases = [
+  ...encodings.map((encoding) => ({
+    name: `planner: expressions over pairs of values, ${encoding}`,
+    run: (bench) => compareStatements(bench, pairs, { encoding: encoding, setup: buildPairs(encoding) }),
+  })),
   ...createPlannerCases(83000, [
-    { name: 'expressions over pairs of values', statements: pairs, buildSetup: buildPairs },
-    { name: 'faults in expressions', statements: faults, buildSetup: () => tables },
-    { name: 'stored and generated columns', statements: stored, buildSetup: () => tables },
+    { name: 'faults in expressions', setup: tables, statements: faults },
+    { name: 'stored and generated columns', setup: tables, statements: stored },
   ]),
   {
     name: 'planner: deep expressions, UTF-8',

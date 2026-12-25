@@ -465,7 +465,7 @@ const topics = [
       'CREATE INDEX j ON t(c DESC, b) WHERE b > 1000',
       'CREATE INDEX k ON keyed(b)',
       'REINDEX',
-      'CREATE TABLE u AS SELECT b, c FROM t NOT INDEXED',
+      'CREATE TABLE u AS SELECT b, c FROM t',
       `ALTER TABLE t ADD COLUMN d DEFAULT ${buildLongText(9000)}`,
       'ALTER TABLE t RENAME TO v',
       'ALTER TABLE v DROP COLUMN d',
@@ -494,7 +494,7 @@ const topics = [
       'ALTER TABLE x RENAME TO z',
       'ALTER TABLE z RENAME TO x',
       'SELECT * FROM w',
-      'SELECT * FROM u NOT INDEXED',
+      'SELECT * FROM u',
       'DROP TABLE x',
       'DROP TABLE u',
     ],
@@ -758,9 +758,9 @@ const droppedTableTopics = [
 ];
 
 // Runs one statement on both sides and compares the databases behind it: { isTaken, isInTransaction, differences }.
-const compareBehindStatement = async (session, statement, options) =>
+const compareBehindStatement = async (session, statement) =>
 {
-  const { isTaken, differences } = await compareSchemaStatement(session, statement, options);
+  const { isTaken, differences } = await compareSchemaStatement(session, statement);
   const databases = await compareDatabases(session);
 
   return {
@@ -831,11 +831,7 @@ const openDatabase = async (session, { random, database: { autoVacuum, enforcesK
   return async () =>
   {
     const text = await buildTakenStatement(session, random, state);
-    // Left out until the planner looks rows up by an index: the plans of the steps of a trigger and of the actions of a
-    // foreign key, for which SQLite searches the index of a UNIQUE.
-    const isPlanLeftOut = enforcesKeys || state.objects.some(({ type }) => type === 'trigger');
-    const { isTaken, isInTransaction, differences } =
-      await compareBehindStatement(session, encodeStatement(text), { isPlanLeftOut: isPlanLeftOut });
+    const { isTaken, isInTransaction, differences } = await compareBehindStatement(session, encodeStatement(text));
     run.push(text.slice(0, SHOWN_LENGTH));
 
     // Behind a difference the two sides are not the same any more.

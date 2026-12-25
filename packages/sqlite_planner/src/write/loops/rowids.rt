@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+
+//! The rows of a table by their rowids.
+
+use rattlebell__sqlite_format::Collation;
+use rattlebell__sqlite_vm::{
+    Affinity, Comparison, Condition, Direction, Instruction, Register, RegisterComparison, SeekBound, TableCursor,
+    TreeCursor,
+};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::loops::{KeyBound, KeyValue, LevelPlan};
+use crate::plan::select::SelectPlan;
+use crate::plan::statement::PlannedExpression;
+use crate::write::loops::scan::{LoopStep, OpenLevel};
+use crate::write::loops::seek_bound;
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::TableRow;
+
+/// A bound with whether it is the lower one.
+type RowidBound<'p> = (&'p KeyBound<SelectPlan>, bool);
+
+impl RoutineWriter<'_> {
+    /// Goes to the row with a rowid, or with each one of a list.
+    pub(crate) fn seek_rowid(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        rowid: &KeyValue<SelectPlan>,
+        open: &mut OpenLevel,
+    ) -> Result<(), PlanError> {
+        let cursor = self.open_rows(level)?;
+        let register = self.code.register();
+        self.write_key_value(rowid, open.direction, register, open)?;
+        let if_none = open.outer_next_row.unwrap_or(open.next_value);
+        self.code.push(Instruction::SeekRow { cursor, bound: SeekBound::Equal, rowid: register, if_none });
+        Ok(())
+    }
+
+    /// Goes to the first row between the bounds, and ends the loop behind the last one.
+    pub(crate) fn begin_rowid_range(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        [lower, upper]: [Option<&KeyBound<SelectPlan>>; 2],
+        open: &mut OpenLevel,
+    ) -> Result<(), PlanError> {
+        let cursor = self.open_rows(level)?;
+        let (lower, upper) = (lower.map(|bound| (bound, true)), upper.map(|bound| (bound, false)));
+        let is_backward = open.direction == Direction::Backwards;
+        let (start, end) = if is_backward { (upper, lower) } else { (lower, upper) };
+        match start {
+            Some((bound, _)) => {
+                let rowid = self.value_of(value_of_bound(bound)?)?;
+                let bound = seek_bound(open.direction, !bound.is_strict);
+                self.code.push(Instruction::SeekRow { cursor, bound, rowid, if_none: open.done });
+            }
+            None => {
+                let (cursor, direction) = (cursor.into(), open.direction);
+                // `addrHalt` in `wherecode.c`, with a bound at the end as without one.
+                self.code.push(Instruction::Rewind { cursor, direction, if_empty: open.no_rows });
+            }
+        }
+        // It is computed here even where it stays the same, so without a first row it cannot fail.
+        let last = match end {
+            Some(end) => {
+                let value = self.code.register();
+                self.write_value(value_of_bound(end.0)?, value)?;
+                Some((end, value))
+            }
+            None => None,
+        };
+        let each_row = self.code.label();
+        self.code.place(each_row);
+        open.step = Some(LoopStep { cursor: cursor.into(), each_row, second_pass: None });
+        if let Some((end, value)) = last {
+            self.end_behind_rowid(cursor, end, value, open);
+        }
+        Ok(())
+    }
+
+    /// Ends the loop once its row stands behind a bound.
+    fn end_behind_rowid(&mut self, cursor: TableCursor, end: RowidBound<'_>, value: Register, open: &OpenLevel) {
+        let (bound, is_lower) = end;
+        let rowid = self.code.register();
+        self.code.push(Instruction::Rowid { cursor, into: rowid });
+        let comparison = match (is_lower, bound.is_strict) {
+            (true, true) => Comparison::LessOrEqual,
+            (true, false) => Comparison::Less,
+            (false, true) => Comparison::GreaterOrEqual,
+            (false, false) => Comparison::Greater,
+        };
+        let order = self.code.value_order(Collation::Binary);
+        let affinity = Affinity::Numeric;
+        let compared = RegisterComparison { comparison, affinity, left: rowid, right: value, order };
+        let condition = Condition::Compares { compared, if_null: true };
+        self.code.push(Instruction::JumpIf { condition, to: open.done });
+    }
+
+    /// A cursor on the rows of a table, on which the row of the source stands from now on.
+    fn open_rows(&mut self, level: &LevelPlan<SelectPlan>) -> Result<TableCursor, PlanError> {
+        let rows = self.cursor_on(&level.table)?;
+        self.scope.put_source(level.source, TableRow::at(&level.table, rows)?);
+        match rows {
+            TreeCursor::Table(cursor) => Ok(cursor),
+            TreeCursor::Index(_) => Err(PlanErrorKind::Inconsistent.into()),
+        }
+    }
+}
+
+/// The value of a bound. Of a row it is the first one, which the others only narrow.
+fn value_of_bound(bound: &KeyBound<SelectPlan>) -> Result<&PlannedExpression, PlanError> {
+    let (value, _) = bound.values.first().ok_or(PlanErrorKind::Inconsistent)?;
+    Ok(value)
+}

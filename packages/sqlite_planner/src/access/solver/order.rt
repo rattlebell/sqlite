@@ -1,0 +1,228 @@
+#![dialect(Rust)]
+
+//! Which terms of a wanted order the ways to the rows see to. `wherePathSatisfiesOrderBy` in `where.c`.
+
+use rattlebell__sqlite_schema::RowField;
+use rattlebell__sqlite_syntax::Direction;
+
+use crate::access::candidates::tree::{SearchedSource, SearchedTree, TreeChoice, TreeColumn};
+use crate::access::candidates::Candidate;
+use crate::access::terms::scan::{rule_of, ScannedColumn};
+use crate::access::terms::{Operator, Terms};
+use crate::access::WantedTerm;
+use crate::expression::constant::Constant;
+use crate::expression::sources::SourceSet;
+
+/// What some loops do for a wanted order.
+#[derive(Debug, Clone, Copy, Default, core::cmp::PartialEq, core::cmp::Eq)]
+pub(crate) struct Ordering {
+    /// How many terms at the front the rows are ordered by. `None` where SQLite finds that the rows differ in what it
+    /// has matched so far, while a term is left that only a further loop can tell about.
+    pub(crate) term_count: Option<usize>,
+    /// The sources whose loop has to go backward for it.
+    pub(crate) backward: SourceSet,
+    /// Those where the entries with NULL have to come at the other end.
+    pub(crate) nulls_apart: SourceSet,
+}
+
+/// What is looked at for each nest of loops.
+#[derive(Clone, Copy)]
+pub(crate) struct OrderQuestion<'q> {
+    pub(crate) order_by: &'q [WantedTerm<'q>],
+    pub(crate) terms: &'q Terms<'q>,
+    pub(crate) sources: &'q [SearchedSource<'q>],
+    /// Whether the order may begin anew with each row of the outer loops and with each value of a list of IN.
+    /// `WHERE_ORDERBY_LIMIT`.
+    pub(crate) begins_anew: bool,
+}
+
+const FIXING: [Operator; 3] = [Operator::Equal, Operator::Is, Operator::IsNull];
+
+/// The search through the terms of one order. `obSat` and its kin.
+struct OrderMatch<'q> {
+    question: OrderQuestion<'q>,
+    is_satisfied: Vec<bool>,
+    ordering: Ordering,
+    /// Whether no two rows of the loops so far are alike in what has been matched. An inner loop counts only then.
+    is_distinct: bool,
+    /// The sources of which each row is alone with what has been matched. `orderDistinctMask`.
+    distinct: SourceSet,
+}
+
+/// A loop as the search comes to it.
+struct MetLoop<'q> {
+    way: &'q Candidate,
+    source: &'q SearchedSource<'q>,
+    tree: &'q SearchedTree<'q>,
+    /// Whether it has to go backward, once a term says so.
+    is_backward: Option<bool>,
+}
+
+impl<'q> OrderQuestion<'q> {
+    /// What the loops do for the order, given from the outside in.
+    pub(crate) fn answer<'w>(self, ways: impl Iterator<Item = &'w Candidate>) -> Ordering {
+        let mut found = OrderMatch {
+            question: self,
+            is_satisfied: vec![false; self.order_by.len()],
+            ordering: Ordering::default(),
+            is_distinct: true,
+            distinct: SourceSet::default(),
+        };
+        let mut ready = SourceSet::default();
+        let mut ways = ways.peekable();
+        while let Some(way) = ways.next() {
+            if !found.is_distinct || found.is_satisfied.iter().all(|is_satisfied| *is_satisfied) {
+                break;
+            }
+            if !self.begins_anew || ways.peek().is_none() {
+                let is_usable = found.match_loop(way, ready);
+                if !is_usable {
+                    return Ordering { term_count: Some(0), ..found.ordering };
+                }
+            }
+            ready = ready.with(SourceSet::of(way.place));
+        }
+        let prefix = found.is_satisfied.iter().take_while(|is_satisfied| **is_satisfied).count();
+        let is_known = prefix == self.order_by.len() || !found.is_distinct;
+        Ordering { term_count: is_known.then_some(prefix), ..found.ordering }
+    }
+
+    fn is_fixing(self, operator: Operator) -> bool {
+        FIXING.contains(&operator) || self.begins_anew && operator == Operator::In
+    }
+
+    /// Whether the terms of WHERE give a column of the order one value in all rows of a loop.
+    fn is_fixed(self, wanted: &WantedTerm<'_>, way: &Candidate, ready: SourceSet) -> bool {
+        let Some((place, field)) = self.terms.column_of(wanted.value.without_marks()) else { return false };
+        if place != way.place {
+            return false;
+        }
+        let column = ScannedColumn { place, target: Some(field), definition: None, order: None };
+        let operators = [Operator::Equal, Operator::Is, Operator::IsNull, Operator::In];
+        let operators = if self.begins_anew { &operators[..] } else { &FIXING[..] };
+        let Some((found, term)) = self.terms.find(&column, operators, ready) else { return false };
+        if term.operator() == Some(Operator::In) && !way.terms().any(|term| term == found) {
+            return false;
+        }
+        let Some(comparison) = term.comparison().filter(|_| field != RowField::Rowid) else { return true };
+        // A rowid has no collation. One that equals a value without a collation settles nothing for a column that has
+        // to equal it.
+        let is_collated = comparison.left.collation.is_some() || comparison.right.collation.is_some();
+        let has_same_collation = is_collated
+            && rule_of(term).is_some_and(|rule| rule.collation.name.eq_ignore_case(&wanted.order.collation.name));
+        let (left, right) = (comparison.left.affinity, comparison.right.affinity);
+        has_same_collation && right.is_none_or(|right| Some(right) == left)
+    }
+}
+
+impl<'q> OrderMatch<'q> {
+    /// Looks at the next loop, behind those over the sources of `ready`. Gives `false` for an index in no order.
+    fn match_loop(&mut self, way: &Candidate, ready: SourceSet) -> bool {
+        let question = self.question;
+        for (is_satisfied, wanted) in self.is_satisfied.iter_mut().zip(question.order_by) {
+            *is_satisfied = *is_satisfied || question.is_fixed(wanted, way, ready);
+        }
+        if !way.is_one_row {
+            let source = question.sources.get(way.place);
+            let Some((source, tree)) = source.and_then(|source| Some((source, source.tree(way.tree)?))) else {
+                return false;
+            };
+            if tree.estimate.is_unordered {
+                return false;
+            }
+            self.match_columns(MetLoop { way, source, tree, is_backward: None });
+        }
+        if self.is_distinct {
+            self.distinct = self.distinct.with(SourceSet::of(way.place));
+            self.pass_over_dependents();
+        }
+        true
+    }
+
+    /// Goes through the columns of the tree for as long as they order the rows as the terms want it.
+    fn match_columns(&mut self, mut met: MetLoop<'_>) {
+        let MetLoop { way, source, tree, .. } = met;
+        if tree.choice != TreeChoice::Rowids {
+            self.is_distinct = tree.is_unique;
+        }
+        let mut is_rowid_matched = false;
+        for (place, column) in tree.columns.iter().enumerate() {
+            let equality_count = way.equalities.len();
+            let mut is_list_of_several = false;
+            if let Some(term) = way.equalities.get(place) {
+                let operator = self.question.terms.all.get(*term).and_then(|term| term.operator());
+                if operator.is_some_and(|operator| self.question.is_fixing(operator)) {
+                    // Rows can still be alike where NULL is.
+                    self.is_distinct &= !matches!(operator, Some(Operator::IsNull | Operator::Is));
+                    continue;
+                }
+                is_list_of_several = way.equalities.iter().skip(place + 1).any(|further| further == term);
+            }
+            let can_repeat = match column.target {
+                Some(RowField::Rowid) => false,
+                Some(RowField::Column(_)) => place >= equality_count && column.is_nullable,
+                None => true,
+            };
+            self.is_distinct &= !can_repeat;
+            let has_rowid = source.source.table.table.has_rowid();
+            let holds_nulls_together = place < tree.key_count || !tree.is_primary_key() || has_rowid;
+            let can_move_nulls = place == equality_count && holds_nulls_together;
+            // The values of one list that two columns take from it do not come in their order.
+            if is_list_of_several || !self.match_column(&mut met, column, can_move_nulls) {
+                self.is_distinct &= place >= tree.key_count;
+                break;
+            }
+            is_rowid_matched |= column.target == Some(RowField::Rowid);
+        }
+        self.is_distinct |= is_rowid_matched;
+    }
+
+    /// Whether a column orders the rows by the first term that is left.
+    fn match_column(&mut self, met: &mut MetLoop<'_>, column: &TreeColumn<'_>, can_move_nulls: bool) -> bool {
+        let Some(place) = self.is_satisfied.iter().position(|is_satisfied| !is_satisfied) else { return false };
+        let Some(wanted) = self.question.order_by.get(place) else { return false };
+        if !column.holds_value(wanted.value, (met.way.place, met.source.source.id), self.question.terms) {
+            return false;
+        }
+        let has_same_collation =
+            column.order.is_none_or(|order| order.collation.eq_ignore_case(&wanted.order.collation.name));
+        if !has_same_collation {
+            return false;
+        }
+        let own = SourceSet::of(met.way.place);
+        let is_opposite = (column.direction == Direction::Descending)
+            != (wanted.order.direction == Direction::Descending);
+        match met.is_backward {
+            Some(is_backward) if is_backward != is_opposite => return false,
+            Some(_) => {}
+            None => {
+                met.is_backward = Some(is_opposite);
+                if is_opposite {
+                    self.ordering.backward = self.ordering.backward.with(own);
+                }
+            }
+        }
+        if wanted.order.has_nulls_apart() {
+            if !can_move_nulls {
+                return false;
+            }
+            self.ordering.nulls_apart = self.ordering.nulls_apart.with(own);
+        }
+        if let Some(is_satisfied) = self.is_satisfied.get_mut(place) {
+            *is_satisfied = true;
+        }
+        true
+    }
+
+    /// Where no two rows are alike in the terms so far, further terms over the same rows change nothing.
+    fn pass_over_dependents(&mut self) {
+        for (is_satisfied, wanted) in self.is_satisfied.iter_mut().zip(self.question.order_by) {
+            if *is_satisfied {
+                continue;
+            }
+            let reads = self.question.terms.read_by(wanted.value);
+            *is_satisfied =
+                if reads.is_empty() { Constant::of(wanted.value).is_some() } else { reads.is_within(self.distinct) };
+        }
+    }
+}

@@ -36,6 +36,15 @@ export const openPlannerSession = async (bench) =>
   return { bench: bench, sqlite: sqlite, planner: bench.startTestProgram('planner') };
 };
 
+// Lines of the shell by which sqlite3 goes without what the package does not do yet, since each of them can take
+// another loop, show another line, or compute a call that fails: an automatic index, a skip scan, the constants of
+// equalities in the other terms, a Bloom filter, and EXISTS as a join. An automatic index is never one of a single
+// table, but the way over it changes which other ways stay in the list. whereLoopAddBtree in where.c.
+const settings = [
+  'PRAGMA automatic_index = OFF;',
+  '.testctrl optimizations -SkipScan -PropagateConst -BloomFilter -ExistsToJoin',
+];
+
 // Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each. Beside
 // the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends.
 export const startDatabase = async (session, { isOldFormat = false, setup = [], ...layout } = {}) =>
@@ -53,6 +62,9 @@ export const startDatabase = async (session, { isOldFormat = false, setup = [], 
   const written = ['BEGIN;', 'CREATE TABLE made(a);', 'DROP TABLE made;', ...setup.map((sql) => `${sql};`), 'COMMIT;'];
   const commands = ['PRAGMA synchronous = OFF;', ...written, `.open ${SQLITE_DATABASE}`];
   await expectAnswer(sqlite, commands.join('\n'), '');
+  // The shell shows some settings again.
+  await expectAnswer(sqlite, [`.output ${OUTPUT_FILE}`, ...settings, '.output'].join('\n'), '');
+
   await bench.copyDatabase(PACKAGE_DATABASE);
   await expectAnswer(planner, `open ${PACKAGE_DATABASE}`, 'ok');
 };
@@ -247,10 +259,10 @@ const findCounterDifference = async ({ sqlite, planner }) =>
 
 // Runs one statement on both sides: { isTaken, rows, differences }, where rows are those of sqlite3, each a text with a
 // word for each value, and differences is a list of one text with the first thing that is not the same, or of none. The
-// plan is asked for before the statement changes anything, unless isPlanLeftOut. adaptFailure gets the failures of
-// sqlite3 and of the package, and gives what is expected of the package where the two are known to differ.
-// toComparedRows gives what of the rows is compared. packageStatement is what the package runs, where the two may not
-// write one file.
+// plan is asked for before the statement changes anything, unless isPlanLeftOut, since EXPLAIN QUERY PLAN sets changes()
+// back to 0 in sqlite3. adaptFailure gets the failures of sqlite3 and of the package, and gives what is expected of the
+// package where the two are known to differ. toComparedRows gives what of the rows is compared. packageStatement is what
+// the package runs, where the two may not write one file.
 export const compareStatement = async (
   session,
   statement,
@@ -296,8 +308,7 @@ export const findDamage = async ({ sqlite }) =>
     : [`the integrity check over the file of sqlite3: ${answer}\nand over that of the package: ${packageAnswer}`];
 };
 
-// The statements for findDifferences, with their plans left out of the comparison. A call where the package does not
-// choose the plan of sqlite3 yet says in a comment what it lacks.
+// The statements for findDifferences, with their plans left out of the comparison.
 export const withoutPlans = (statements) => statements.map((sql) => ({ sql: sql, isPlanLeftOut: true }));
 
 // The differences of statements that run one behind the other in an open session, as texts in their order. A statement
@@ -327,15 +338,15 @@ export const compareStatements = async (bench, statements, options = {}) =>
   expectNoDifferences([...differences, ...(await findDamage(session))]);
 };
 
-// Cases for topics, each { name, statements, buildSetup }, where buildSetup gives the setup for an encoding. Nothing is
-// random in them, so firstSeed only tells the steps of one from those of another.
+// Cases for topics, each { name, setup, statements }. Nothing is random in them, so firstSeed only tells the steps of
+// one from those of another.
 export const createPlannerCases = (firstSeed, topics) =>
 {
   return createTopicCases({
     subject: 'planner',
     firstSeed: firstSeed,
     topics: topics,
-    check: (bench, { statements, buildSetup }, { encoding }) =>
-      compareStatements(bench, statements, { encoding: encoding, setup: buildSetup(encoding) }),
+    check: (bench, { setup, statements }, { encoding }) =>
+      compareStatements(bench, statements, { encoding: encoding, setup: setup }),
   });
 };
