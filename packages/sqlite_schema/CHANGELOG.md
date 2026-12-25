@@ -129,8 +129,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - An UPDATE with a FROM clause reports `table.*` in RETURNING, a foreign key that cannot be bound, and a DEFAULT that
     REPLACE needs and that cannot be computed before a fault in FROM, in a value, or in WHERE, as SQLite does. It
     reported the fault of the query.
-  - Of several such DEFAULTs, an INSERT and an UPDATE report that of the last column, as SQLite does. They reported the
-    first.
+  - Of several such DEFAULTs, an INSERT and an UPDATE report that of the last column, as SQLite does, and an INSERT does
+    so before that of a column it leaves out. They reported the first.
 - answer what a planner asks of groups, entries, and statistics (#44)
   - `x IS true COLLATE nocase` and `x IS true` are two different expressions for `likeness`, as in SQLite.
   - A compound with UNION, INTERSECT, or EXCEPT has the column names and the declared types of SQLite, and asks the
