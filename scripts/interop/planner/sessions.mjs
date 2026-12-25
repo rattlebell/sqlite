@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
-import { askForValue, expectAnswer, expectText } from '../bench.mjs';
+import { askForValue, expectAnswer } from '../bench.mjs';
 import { expectNoDifferences } from '../differences.mjs';
 import { applyLayout, plainLayout } from '../layouts.mjs';
 import { findRowDifferences } from '../schema/row-differences.mjs';
@@ -40,22 +40,24 @@ export const startSessionSqlite = async (bench, databaseName) =>
 };
 
 // commandSet is the one of those that share tests/src/interop/statement_operations.rt that runs the statements of the
-// package: planner, connection, fts5, or rtree.
+// package: planner, connection, fts5, or rtree. inspector is a second sqlite3, which looks at the files while the session
+// goes on, and has none of them open until it is asked to.
 export const openSession = async (bench, commandSet) =>
 {
   return {
     bench: bench,
     sqlite: await startSessionSqlite(bench, SQLITE_DATABASE),
     packageProgram: bench.startTestProgram(commandSet),
+    inspector: bench.startSqlite({ databaseName: ':memory:' }),
   };
 };
 
-// Lines of the shell by which sqlite3 goes without what the package does not do yet, since each of them can take
-// another loop, show another line, or compute a call that fails: the constants of equalities in the other terms, and
-// EXISTS as a join. The last two have it take a name in double quotes that nothing has for a string, as the library and
-// the package do and the shell not.
+// Lines of the shell by which sqlite3 answers as the package does. It goes without the optimizations that the package
+// does not have yet, since each of them can take another loop, show another line, or compute a call that fails.
 const settings = [
+  // The constants of equalities in the other terms, and EXISTS as a join.
   '.testctrl optimizations -PropagateConst -ExistsToJoin',
+  // A name in double quotes that nothing has is a string for the library and the package, and not for the shell.
   '.dbconfig dqs_ddl on',
   '.dbconfig dqs_dml on',
 ];
@@ -66,6 +68,16 @@ export const openSqliteFile = async (sqlite, databaseName) =>
   // The shell shows some settings again.
   const commands = [`.open ${databaseName}`, `.output ${OUTPUT_FILE}`, ...settings, '.output'];
   await expectAnswer(sqlite, commands.join('\n'), '');
+};
+
+// Has both programs of a session leave their files for others, each by a new connection.
+export const openSessionFiles = async (
+  { sqlite, packageProgram },
+  { sqliteFile = SQLITE_DATABASE, packageFile = PACKAGE_DATABASE } = {},
+) =>
+{
+  await openSqliteFile(sqlite, sqliteFile);
+  await expectAnswer(packageProgram, `open ${packageFile}`, 'ok');
 };
 
 // Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each. Beside
@@ -157,7 +169,8 @@ const bindParameters = async ({ sqlite }, parameters) =>
   await expectAnswer(sqlite, ['.parameter clear', '.parameter init', ...commands].join('\n'), '');
 };
 
-const askPackage = async ({ packageProgram }, statement, parameters) =>
+// The answer of a set of commands to a text: { rows, failure }, as askSqlite gives it.
+export const askPackage = async ({ packageProgram }, statement, parameters = []) =>
 {
   const answer = await askForValue(packageProgram, `run ${formatOperands(statement, parameters)}`);
   const [, rows, ...failure] = answer.split(' ');
@@ -384,28 +397,24 @@ export const compareReadBehind = async (session, { statement, compared, read, ..
   return { isTaken: compared.isTaken, rows: rows, differences: differences, isLast: differences.length > 0 };
 };
 
-// What sqlite3 answers to a question over a file, which the shell then stands on.
-export const askOverFile = async (shell, file, question) =>
+// Where the commands of check answer something else over the file of the package than over that of sqlite3, in a list
+// of one text, or of none. sqlite runs them, and then stands on the file of the package. No transaction may be open in
+// the package.
+export const findCheckDifference = async (sqlite, check) =>
 {
-  const answer = await shell.ask(`.open ${file}\n${question}`);
-
-  // A failure names the line of the input that it stands in.
-  return answer.replace(/ near line \d+/u, '');
-};
-
-// The damage in the file of the package, in a list of one text, or of none: where the integrity check of sqlite3 finds
-// something else there than in the file of sqlite3 itself, since a few statements damage that one too. sqlite3 then
-// stands on the file of the package. No transaction may be open in the package.
-export const findDamage = async ({ sqlite }) =>
-{
-  const check = 'PRAGMA integrity_check;';
-  const answer = await askOverFile(sqlite, SQLITE_DATABASE, check);
-  const packageAnswer = await askOverFile(sqlite, PACKAGE_DATABASE, check);
+  // An error names the line of the input where it came up, which is another one each time.
+  const checkFile = async (file) => (await sqlite.ask(`.open ${file}\n${check}`)).replaceAll(/ near line \d+/gu, '');
+  const answer = await checkFile(SQLITE_DATABASE);
+  const packageAnswer = await checkFile(PACKAGE_DATABASE);
 
   return packageAnswer === answer
     ? []
-    : [`the integrity check over the file of sqlite3: ${answer}\nand over that of the package: ${packageAnswer}`];
+    : [`${check}\nover the file of sqlite3: ${answer}\nand over that of the package: ${packageAnswer}`];
 };
+
+// The damage in the file of the package, as findCheckDifference gives it. A few statements damage the file of sqlite3
+// itself too.
+export const findDamage = ({ sqlite }) => findCheckDifference(sqlite, 'PRAGMA integrity_check;');
 
 // The statements for findDifferences, with their plans left out of the comparison.
 export const withoutPlans = (statements) => statements.map((sql) => ({ sql: sql, isPlanLeftOut: true }));
@@ -427,8 +436,8 @@ export const findDifferences = async (session, statements) =>
 };
 
 // Holds the package to sqlite3 for statements that run one behind the other over one database. commandSet is that of
-// openSession, and options are those of startDatabase, such as the encoding and the setup.
-export const compareStatements = async (bench, commandSet, statements, options = {}) =>
+// openSession, and the other options are those of startDatabase, such as the encoding and the setup.
+export const compareStatements = async (bench, statements, { commandSet = 'planner', ...options } = {}) =>
 {
   const session = await openSession(bench, commandSet);
   await startDatabase(session, options);
@@ -458,7 +467,12 @@ export const createStatementCases = (commandSet, firstSeed, topics) =>
     firstSeed: firstSeed,
     topics: topics,
     check: (bench, { setup, statements, options }, { encoding }) =>
-      compareStatements(bench, commandSet, statements, { ...options, encoding: encoding, setup: setup }),
+      compareStatements(bench, statements, {
+        ...options,
+        commandSet: commandSet,
+        encoding: encoding,
+        setup: setup,
+      }),
   });
 };
 

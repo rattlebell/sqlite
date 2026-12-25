@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { stat } from 'node:fs/promises';
 
 import { expectAnswer, LARGE_CACHE, loadFilePages } from './bench.mjs';
 import { createNotes, OLD_TEXT, replaceText, replaceTextBySql } from './notes.mjs';
@@ -8,12 +7,6 @@ export const LOG_HEADER_LENGTH = 32;
 export const FRAME_HEADER_LENGTH = 24;
 
 export const COPY_NAME = 'copy.db';
-
-// files are the paths of the database the log is of.
-export const loadLogSize = async (files) =>
-{
-  return (await stat(files.walPath)).size;
-};
 
 // A sqlite3 on a copy of the database and its log, so that the files of the bench stay as they are.
 export const startSqliteOnCopy = async (bench) =>

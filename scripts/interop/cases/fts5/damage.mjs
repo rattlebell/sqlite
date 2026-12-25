@@ -1,6 +1,7 @@
 import { createCommandWriter } from '../../fts5/commands.mjs';
 import { buildDamage, buildDamageStatements, expectStatedDifferences, findDamageDifferences } from '../../fts5/damage.mjs';
 import { knownDamages } from '../../fts5/known-damages.mjs';
+import { buildNumbers } from '../../planner/sql-parts.mjs';
 import { createSeedCases } from '../../topics.mjs';
 
 // Both sides get the same damaged database, and each statement has to end in both with the same answer or the same
@@ -34,7 +35,7 @@ const buildSetup = ({ options, settings = [], pageSize }) => [
   `CREATE VIRTUAL TABLE t USING fts5(a, b${options})`,
   command('pgsz', pageSize),
   ...settings,
-  `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 60)
+  `${buildNumbers(60)}
    INSERT INTO t(rowid, a, b)
      SELECT i, 'aa ' || CASE i % 5 WHEN 0 THEN 'bb ab' ELSE 'cc aa' END, 'word' || i || ' bb' FROM n`,
 ];
