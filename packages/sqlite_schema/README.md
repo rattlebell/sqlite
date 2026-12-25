@@ -129,6 +129,8 @@ What a planner does with a bound statement:
 - `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise. In `x NOT LIKE y` the call
   counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
   argument whose virtual table SQLite asks for a function of its own.
+- `keeps_left` and `keeps_right` say which rows without a match a join gives, `last_right` which of several joins is the
+  last one that gives those on its right, and `may_lack_row` whether one of them may leave a source without a row.
 - `Numbering` gives new sources and queries their numbers, and `renew` copies a query so that it can stand beside the
   first one. `read_common_tables` says which common tables the copy reads once more.
 - `BoundQuery::original` is the number that EXPLAIN QUERY PLAN shows for a query. It is that of another one where SQLite
