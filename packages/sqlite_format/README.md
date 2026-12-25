@@ -98,6 +98,8 @@ Records and their order:
 - `read_damaged_value(record, column) -> Option<ValueRef<'_>>`: one value of a record that can be damaged, such as a
   sample in `sqlite_stat4`, where the reserved types 10 and 11 are NULL, as in SQLite. It is `None` where the record
   ends or a fault stands before the end of the value.
+- `content_length(serial_type) -> u64`: how many bytes of content a value has by its type in the header of a record, by
+  which a reader finds one value without the others.
 - `KeyOrder::new(columns: Vec<KeyColumn>, encoding)`: the order of the keys of an index. `KeyColumn` is a `collation`
   and a `direction`, `SortDirection::Ascending` or `Descending`.
   - `compare_record(record, probe) -> Result<Ordering, RecordError>`: how a record orders against a `KeyProbe`, over the

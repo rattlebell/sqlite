@@ -130,6 +130,10 @@ The machine:
   `finalize`. Its program finds the value by `Instruction::LocateValue`.
 - `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas.
 - `change_settings` changes the `MachineSettings` from the next instruction on. A sorter that is open keeps its own.
+- `MachineSettings` holds the bounds of the machine: `temporary_limit`, `row_set_limit`, and `bloom_filter_limit` for
+  what a statement keeps aside, `length_limit`, `depth_limit`, and `instruction_limit`. `temporary_storage`, a
+  `TemporaryStorage`, says whether temporary files lie in files or in memory, and `drop_temporary` closes the temporary
+  database, so that the next one follows a change of it.
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`, and `ResultCode::primary` the one
   of its whole family, 19 there. The error itself says what the machine met and names nothing of the database: the text
   of SQLite for the person who wrote the statement is `message`.
@@ -300,12 +304,12 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   closure that is `Send`, and one of a kind at a time.
 - **The update hook** hears of a change right behind it, before anybody knows whether the statement ends well. What is
   undone later was told all the same. A row that another cursor had taken out before is told to nobody.
-- **The commit hook** is asked once for each transaction that writes a durable database, also one that changed nothing
-  in the end, and not for one that writes the temporary database alone, for which SQLite asks too. Everything else that
-  could keep the commit back comes before: violated keys, the `sync` of virtual tables, and the lock of another program,
-  which is taken before the question. So with a hook a commit that has nothing to write can meet `PagerError::Busy`. A
-  yes rolls the transaction back, and the statement is `VmError::Constraint` with `ConstraintKind::CommitHook`, code
-  531. Behind a no only a fault of the file system can keep the commit back.
+- **The commit hook** is asked once for each transaction that writes a database, also the temporary one alone and also
+  one that changed nothing in the end, but not for one that writes nothing but the copy of a `VACUUM`. Everything else
+  that could keep the commit back comes before: violated keys, the `sync` of virtual tables, and the lock of another
+  program, which is taken before the question. So with a hook a commit that has nothing to write can meet
+  `PagerError::Busy`. A yes rolls the transaction back, and the statement is `VmError::Constraint` with
+  `ConstraintKind::CommitHook`, code 531. Behind a no only a fault of the file system can keep the commit back.
 - **The rollback hook** hears of each rollback of a whole transaction that was begun by hand or wrote: by `ROLLBACK`, by
   a failure, and by a yes of the commit hook. A statement under autocommit that fails and is undone is such a one.
   `ROLLBACK TO`, the undo of one statement within a transaction, the drop of the machine, and `VmError::TemporaryLost`,
@@ -336,10 +340,10 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   table without rowid. A value whose program does not write the database is `PagerError::ReadOnly` and stays open.
 - **A read goes along the pages of the value** up to the last byte it asks for, from the start each time. So one large
   read costs less than many small ones.
-- **Other statements may change the table**, and the next call finds the value anew. It ends the value with
-  `VmError::Aborted`, code 4, where the row is gone or the value has another type or length. SQLite ends it with every
-  change of its row by a statement, also one that leaves the value as it was. What was written before stays with the
-  transaction. A rollback, also a `ROLLBACK TO`, ends it too.
+- **Other statements may change the table.** A change of the row itself ends the value, and the next call is
+  `VmError::Aborted`, code 4: a row put in its place, whichever column is another one, a `DELETE`, or a table that is
+  emptied, also where the statement undoes that again. A change of other rows does not, nor does a write through another
+  open value. What was written before stays with the transaction. A rollback, also a `ROLLBACK TO`, ends it too.
 - **Bytes that the value does not have** are `VmError::PastValue`, and the value stays open. After a fault it is closed,
   and what becomes of the transaction is that of a step that fails with it.
 
@@ -370,7 +374,29 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   `replace_with_copy`, and once more where the transaction of the latter is undone. The copy brings the header of its
   source along, but the schema cookie goes on from the one the database had, by which other programs notice.
 - **The temporary database** is opened by the first of these calls that names it. It takes the encoding of the main
-  database, or that of the first program while it is empty, and keeps the settings and the form that a call gave it.
+  database, or that of the first program while it is empty, and keeps the settings and the form that a call gave it
+  until `drop_temporary`.
+
+## What is temporary
+
+Ephemeral trees, the temporary database with its journal, and sorters write to unnamed files, which nobody else sees.
+A database file from anybody can hold a view or a trigger that fills them without an end, so they have one bound.
+
+- **The bound** is `MachineSettings::temporary_limit`, for all these files of a machine together, on disk or in memory.
+  A write that would grow a file past it fails before it is made, as on a full disk: the code is 13 and the message
+  `database or disk is full`. A file that closes gives its bytes back, and so does one that is cut.
+- **What a full bound undoes** is the statement, where only ephemeral trees and sorters met it. The temporary database
+  loses its whole transaction, since its pager takes nothing but a rollback after a failed write. Where it is met at the
+  commit, behind that of a durable database, the answer is `VmError::TemporaryLost`.
+- **What does not count** is what never reaches a file: the pages in the cache of an ephemeral tree and of the
+  temporary database, the first 64 KiB of each of its journals, and the records of a sorter below its memory limit.
+- **`TemporaryStorage`** holds for each file that is opened after its change. In `Memory` one file holds at most 2 GiB,
+  whatever the bound is, so a machine that keeps its files there needs a bound that its memory can bear.
+- **`drop_temporary`** needs the temporary database unused, as `with_trees` does, and is nothing where none is open. The
+  schema counts as changed for `take_changed_schemas`. Finalize each statement over the old database: the schema cookie
+  begins anew, so the machine cannot tell that such a statement is out of date.
+- **A set of rowids** past `row_set_limit` ends its statement with `VmError::OutOfMemory`, the code 7. A Bloom filter
+  past `bloom_filter_limit` is left out, which costs time alone. Each bound is for one set and one filter.
 
 ## Tables that keep their data in the database
 
@@ -517,6 +543,10 @@ argument itself.
   SQLite.
 - A text, a blob, and a record have at most `MachineSettings::length_limit` bytes, and calls of routines nest at most
   `MachineSettings::depth_limit` deep. The defaults are those of SQLite. `instruction_limit` has none.
+- A stored record can be longer than `length_limit`, or say so in a damaged file. The machine asks for its length before
+  it reads it: a value of it that is short enough is read alone, and all that needs the whole record is
+  `VmError::TooLong`. A seek in an index and the integrity check compare keys within `sqlite_btree`, which holds them
+  against the pages of the file and not against `length_limit`.
 - A sorter that failed on its temporary file has given up its records: each call answers the same error until `clear`.
 - Of the opcodes of SQLite these have no instruction, since the program can do without: `OP_OpenPseudo` (the columns of
   a sorter are read directly), the subtype `MEM_Cleared`, `OP_Expire`, `OP_MaxPgcnt`, the notes of EXPLAIN QUERY PLAN,

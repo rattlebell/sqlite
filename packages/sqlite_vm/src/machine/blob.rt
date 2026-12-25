@@ -6,14 +6,14 @@
 use std::mem;
 use std::sync::Arc;
 
-use rattlebell__sqlite_btree::{Btree, BtreeError, RowCursorId, SeekPosition};
+use rattlebell__sqlite_btree::{BtreeError, RowCursorId, SeekPosition};
 use rattlebell__sqlite_format::{PageNumber, Value};
 use rattlebell__sqlite_pager::PagerError;
 
 use crate::core::conversion::ValueType;
-use crate::core::value_place::{header_length, place_of, ValuePlace, LENGTH_SIZE};
+use crate::core::value_place::ValuePlace;
 use crate::error::{StatementFailure, VmError};
-use crate::machine::cursor::{unless_gone, CursorHome, VersionedTrees};
+use crate::machine::cursor::{find_place, unless_gone, CursorHome, OpenCursor, VersionedTrees};
 use crate::machine::frame::{trees_at, CursorState};
 use crate::machine::statement::{Execution, StatementState};
 use crate::machine::Machine;
@@ -34,28 +34,35 @@ pub(crate) struct LocatedValue {
 }
 
 impl LocatedValue {
-    /// Finds the value of `column` in the row that `position` stands on, which is the cursor of the trees of `cursor`.
-    /// One that is neither a text nor a blob is `VmError::NoBytes`, also where there is no row or no column.
+    /// Finds the value of `column` in the row that `opened` stands on, the cursor that `cursor` names, which keeps it
+    /// open from here on. One that is neither a text nor a blob is `VmError::NoBytes`, also where there is no row or
+    /// no column.
     pub(crate) fn find(
         trees: &mut VersionedTrees,
-        position: RowCursorId,
+        opened: &OpenCursor<RowCursorId>,
         cursor: TableCursor,
         column: usize,
     ) -> Result<LocatedValue, VmError> {
-        let version = trees.version();
-        let trees = trees.trees();
-        let Some(rowid) = unless_gone(trees.rowid(position))? else { return Err(VmError::NoBytes(ValueType::Null)) };
-        match find_place(trees, position, column)? {
+        let position = opened.position;
+        let Some(rowid) = unless_gone(trees.trees().rowid(position))? else {
+            return Err(VmError::NoBytes(ValueType::Null));
+        };
+        match find_place(trees.trees(), position.into(), column)? {
             Some(place) if is_open_type(place.value_type) => {
-                Ok(LocatedValue { cursor, column, rowid, place, version })
+                opened.any.keep_open(trees, rowid);
+                Ok(LocatedValue { cursor, column, rowid, place, version: trees.version() })
             }
             other => Err(VmError::NoBytes(other.map_or(ValueType::Null, |place| place.value_type))),
         }
     }
 
-    /// Has the place hold again after a change of the trees, with `position` on the row. `VmError::Aborted` where the
-    /// row is gone or the value is of another type or length.
+    /// Has the place hold again after a change of other rows, which can move the record, with `position` on the row.
+    /// `VmError::Aborted` once a statement changed the row itself. One that is another one all the same is damage,
+    /// which ends the value alike.
     fn find_again(&mut self, trees: &mut VersionedTrees, position: RowCursorId) -> Result<(), VmError> {
+        if !trees.has_open_value(position.into()) {
+            return Err(VmError::Aborted);
+        }
         let version = trees.version();
         let trees = trees.trees();
         if version == self.version && unless_gone(trees.rowid(position))? == Some(self.rowid) {
@@ -65,7 +72,7 @@ impl LocatedValue {
             return Err(VmError::Aborted);
         }
         let ValuePlace { value_type, length, .. } = self.place;
-        match find_place(trees, position, self.column)? {
+        match find_place(trees, position.into(), self.column)? {
             Some(place) if place.value_type == value_type && place.length == length => self.place = place,
             Some(_) | None => return Err(VmError::Aborted),
         }
@@ -85,16 +92,6 @@ impl LocatedValue {
 
 fn is_open_type(value_type: ValueType) -> bool {
     matches!(value_type, ValueType::Text | ValueType::Blob)
-}
-
-/// The place of a value in the record of a row, of which this reads the header alone.
-fn find_place(trees: &mut Btree, position: RowCursorId, column: usize) -> Result<Option<ValuePlace>, VmError> {
-    let record_length = trees.payload_length(position)?;
-    let mut start = vec![0; record_length.min(LENGTH_SIZE) as usize];
-    trees.read_payload(position, 0, &mut start)?;
-    let mut header = vec![0; header_length(&start, record_length)?];
-    trees.read_payload(position, 0, &mut header)?;
-    Ok(place_of(&header, record_length, column)?)
 }
 
 /// What a call does with the bytes of an open value.
@@ -145,10 +142,11 @@ impl Machine {
     /// Fills `into` with the bytes of an open value from `offset` on, which reads the pages of the value up to the last
     /// of these bytes and none behind it. `sqlite3_blob_read`.
     ///
-    /// Bytes that the value does not have are `VmError::PastValue`, which changes nothing. Other statements can change
-    /// the row between two calls: the value is looked for anew, and where it is gone, or of another type or length, the
-    /// answer is `VmError::Aborted` from then on. SQLite ends it with each change of its row. After any other error too
-    /// the value is closed, with all that the statement wrote undone as after a failure of a step.
+    /// Bytes that the value does not have are `VmError::PastValue`, which changes nothing. A statement that writes the
+    /// row between two calls, whatever it changes there, or that deletes it ends the value: the answer is
+    /// `VmError::Aborted` from then on. A write through another open value does not, nor does a change of another row.
+    /// After any other error too the value is closed, with all that the statement wrote undone as after a failure of a
+    /// step.
     pub fn read_blob(&mut self, statement: StatementId, offset: u64, into: &mut [u8]) -> Result<(), VmError> {
         self.access_blob(statement, offset, Access::Read(into))
     }
