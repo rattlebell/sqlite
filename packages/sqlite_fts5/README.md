@@ -26,7 +26,8 @@ assert_eq!(names, ["fts5", "fts5vocab"]);
 - `Fts5` is FTS5 for one connection. `modules` gives what the connection registers, `add_tokenizer` adds a tokenizer
   that the option `tokenize` can name, and `add_function` an `AuxiliaryFunction`, which gets a `MatchContext`. Both also
   reach the modules that were given out before. A name replaces the same one, whatever the case of A to Z, also one of
-  SQLite: a `bm25` of the program is then the default of the column `rank` too.
+  SQLite: a `bm25` of the program is then the default of the column `rank` too. `add_function` refuses a name that no
+  function of SQL can have, with the `DefinitionError` of `sqlite_functions`, and keeps nothing of it.
 - `Fts5::register_functions` registers the functions of SQL in a `FunctionRegistry`: `fts5_locale`, `fts5_insttoken`,
   `fts5_source_id`, and each auxiliary function by its name, so that a statement which names one compiles. Without a
   table of FTS5 as its first argument such a one fails with `unable to use function … in the requested context`. A
