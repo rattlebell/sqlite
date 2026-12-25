@@ -187,8 +187,6 @@ bound holds for the lines of an EXPLAIN, whose instructions each name the whole 
   trigger, gathers its rows, where this version does not. It shows where that query ends the trigger by
   `RAISE(IGNORE)`. The samples of `sqlite_stat4`, which a SQLite built with `SQLITE_ENABLE_STAT4` writes and goes by,
   are not read.
-- **LEFT JOIN.** Where a LEFT JOIN is made an inner one, a constant call behind COLLATE in a list of its ON is computed
-  before the loops, so it can fail where SQLite never reaches it.
 - **A virtual column of the type ANY.** SQLite ends some queries over an index with such a column of a STRICT table by
   `internal query planner error`. This package answers them.
 - **A key that is taken again.** Where REPLACE makes an UPDATE of a table WITHOUT ROWID remove a row, and what that sets

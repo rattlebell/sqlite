@@ -113,9 +113,29 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     names the columns, also before a statement runs.
   - The `value` of `BoundStatement::Pragma` is one `Text`, without quotes and with its minus, in place of a
     `PragmaValue`.
+- complete what a planner asks of constants and triggers (#61)
+  - `BoundExpression` has the field `decides_nothing`, whether it is a number that decides no AND and no OR.
+    `computed_part` keeps both sides beside it, and `likeness` does not ask for it. `BoundExpression::plain` sets it to
+    `false`.
+  - `BoundExpression` has the field `on`, an `Option<OnClause>`: whether it is written in the ON of an `Inner` or of an
+    `Outer` join, but for what an alias brings there. The equalities of USING and NATURAL have it too, and so do the
+    arguments of a table-valued function behind a LEFT, RIGHT, or FULL JOIN. No number in the ON of an outer join decides
+    an AND or an OR for `computed_part`, and `likeness` does not ask for it. `BoundExpression::plain` sets it to `None`.
+  - `BoundQuery` has the field `original`, the number of the query that it is a copy of, or its own. `Numbering::renew`
+    keeps it, and the queries behind an alias, in a window with a name, and of a common table that is read again have
+    that of the first ones.
+  - `BoundAggregate` and `BoundWindowCall` have the field `written`, a `WrittenName` with the name of the function as the
+    statement has it and its place, which was the `offset` of a `BoundWindowCall`.
+  - `RowEffects` has the field `triggers`, one list of a `RowTrigger` for each trigger in the order of SQLite, in place
+    of `before` and `after`. The time of each is its `is_before`.
 
 ### Features
 
+- complete what a planner asks of constants and triggers (#61)
+  - `BoundExpression::conjuncts` gives what the ANDs of a condition join, and `is_of_outer_join` answers whether an
+    expression is written in the ON of a LEFT, RIGHT, or FULL JOIN.
+  - `keeps_left` and `keeps_right` say which rows without a match a join gives, and `last_right` and `may_lack_row`
+    which sources of a FROM clause its joins may leave without a row.
 - list the pragmas that read the schema (#52)
   - `SchemaPragma::ALL` lists them, and each has its `name`.
 - answer what a planner asks of a change and of a folded number (#50)
@@ -136,6 +156,17 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
+- complete what a planner asks of constants and triggers (#61)
+  - An aggregate in a WHERE, in the ON of an inner join, in an ORDER BY beside no window, or behind an alias is taken
+    where a constant decides the AND or the OR around it, as in SQLite, which never computes it there:
+    `SELECT max(b) FROM t WHERE a OR (0 AND count(*))`. It was refused with `misuse of aggregate: count()`. Where it is
+    refused, the message names it as the statement writes it, as in `COUNT()`, and a collation that is not there goes
+    before.
+  - A number with separators decides no AND and no OR, as in SQLite, so that `SELECT 1_0 OR (1, 2)` is
+    `row value misused`. Nor does a number in the ON of a LEFT, RIGHT, or FULL JOIN, as in `t LEFT JOIN u ON 1 OR (1, 2)`,
+    or in the arguments of a function that is joined so.
+  - An alias that is the whole ON of a join may name a source to its right, as in SQLite:
+    `SELECT v.p AS n FROM t LEFT JOIN u ON n LEFT JOIN v`. It was `ON clause references tables to its right`.
 - follow SQLite in calls with OVER and odd names (#55)
   - Where no function of the name fits a call with OVER, the message follows the one that SQLite comes to first.
   - A CAST to a type in quotes takes its affinity from what stands in the quotes: `CAST(x AS "x" int)` is NUMERIC. It
@@ -188,7 +219,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     in SQLite.
 
 - fold tests for NULL and check rows of VALUES as SQLite does (#23)
-  - In a WHERE, `x IS NULL` of a column that is never NULL is the `Plus` of a 0, and reads no row of a query around it.
+  - In a WHERE, `x IS NULL` of a column that is never NULL is a 0 and reads no row of a query around it.
   - `VALUES (1), ((1, 1) = (1, 2, 3) OR 2)` is taken, since nothing needs the comparison that is wrong. Where the
     row itself needs it, the statement is refused even if nobody needs the row, as in
     `1 OR (VALUES (1), ((1, 1) = (1, 2, 3)))`.

@@ -20,10 +20,12 @@ use crate::bind::expression::{clock_function, first_explicit_collation, without_
 use crate::bind::literal::number_value;
 use crate::bind::parse_time::ParseTime;
 use crate::binder::{Binder, Place, Scope};
+use crate::bound::descent::Descent;
 use crate::bound::expression::{
     BoundAggregate, BoundCall, BoundCollation, BoundExpression, BoundExpressionKind, BoundFunction, BoundMissingCall,
-    BoundWindow, BoundWindowCall, ExpressionCollation, SortTerm,
+    BoundWindow, BoundWindowCall, ExpressionCollation, SortTerm, WrittenName,
 };
+use crate::bound::QueryId;
 use crate::definition::names::known_text;
 use crate::depth::{AGGREGATE_LEVELS, WINDOW_LEVELS};
 use crate::error::name::{DefinitionPlace, FunctionClass, NameFault, ProhibitedPart};
@@ -452,18 +454,15 @@ impl<'a> Binder<'a> {
         let AggregateOperands { arguments, order_by, window, filter } = *operands?;
         let own_collation = first_explicit_collation(arguments.iter().zip(call.arguments.iter().copied()));
         let collation = self.collation_of_arguments(&function, &arguments);
-        let (_, offset) = call.written_name(self.text.bytes);
-        let offset = offset.filter(|_| !self.is_stored_text());
+        let (text, offset) = call.written_name(self.text.bytes);
+        let written = WrittenName { text, offset: offset.filter(|_| !self.is_stored_text()) };
         let kind = if let Some(window) = window {
-            if let Some(scope) = self.scopes.last_mut() {
-                scope.has_window = true;
-                scope.last_call = offset;
-            }
+            self.change_scope(|scope| scope.has_window = true);
             self.mark_fault_in_aggregate(innermost, had_late_fault);
             for operand in arguments.iter().chain(&filter) {
                 self.note_collation_below_windows(innermost, operand.collation.as_ref());
             }
-            let call = BoundWindowCall { function, arguments, filter, collation, window, offset };
+            let call = BoundWindowCall { function, written, arguments, filter, collation, window };
             BoundExpressionKind::Window(Arc::new(call))
         } else {
             if call.is_distinct {
@@ -473,25 +472,25 @@ impl<'a> Binder<'a> {
             let owner = (0..self.scopes.len()).rev().find(|&depth| self.scopes[depth].last_reference > start);
             let owner = owner.unwrap_or(innermost);
             let mut query = None;
+            let mut is_before_groups = false;
             if let Some(scope) = self.scopes.get_mut(owner) {
                 scope.has_aggregate = true;
-                scope.last_call = offset;
-                query = scope.query.filter(|_| scope.allows_aggregates && !scope.is_before_groups);
+                is_before_groups = scope.is_before_groups;
+                scope.has_ungrouped_aggregate |= is_before_groups;
+                query = scope.query.filter(|_| scope.allows_aggregates || is_before_groups);
             }
-            if query.is_some() {
+            if query.is_none() {
+                self.note_misused_aggregate(&written);
+            } else if !is_before_groups {
                 self.mark_fault_in_aggregate(owner, had_late_fault);
                 self.note_collation_below_windows(owner, own_collation.as_ref());
-            } else {
-                let CallFault { error, .. } =
-                    self.call_fault(call, |function| NameFault::MisusedAggregate { function });
-                self.note_late_fault(*error);
             }
             let owner = match query {
                 Some(query) => query,
                 None => self.numbering.next_query()?,
             };
             let is_distinct = call.is_distinct;
-            let call = BoundAggregate { function, arguments, is_distinct, order_by, filter, collation, owner };
+            let call = BoundAggregate { function, written, arguments, is_distinct, order_by, filter, collation, owner };
             BoundExpressionKind::Aggregate(Arc::new(call))
         };
         Ok(without_affinity(kind, own_collation))
@@ -548,6 +547,29 @@ impl<'a> Binder<'a> {
         Ok(Box::new(AggregateOperands { arguments, order_by, window, filter }))
     }
 
+    /// Notes an aggregate that SQLite would compute over the rows of the innermost query before these are in groups.
+    /// `computed` are the parts of each expression that it writes a program for, and the first expression with such an
+    /// aggregate counts. SQLite takes it until then, so that one which a constant decides away is none:
+    /// `(0 AND count(*)) + 1`.
+    pub(crate) fn check_ungrouped<'e>(&mut self, computed: impl IntoIterator<Item = Descent<'e>>) {
+        let Some(scope) = self.scopes.last_mut() else {
+            return;
+        };
+        if !std::mem::take(&mut scope.has_ungrouped_aggregate) {
+            return;
+        }
+        let query = scope.query;
+        let misused = computed.into_iter().find_map(|parts| aggregate_over(parts, query));
+        if let Some(call) = misused {
+            self.note_misused_aggregate(&call.written);
+        }
+    }
+
+    fn note_misused_aggregate(&mut self, written: &WrittenName) {
+        let kind = NameFault::MisusedAggregate { function: written.text.clone() }.into();
+        self.note_late_fault(SchemaError { kind, offset: written.offset });
+    }
+
     /// Notes a COLLATE that names no collation in a value below the windows of a query, should it have any.
     fn note_collation_below_windows(&mut self, owner: usize, collation: Option<&ExpressionCollation>) {
         let written = collation.filter(|collation| collation.is_explicit);
@@ -587,6 +609,14 @@ impl<'a> Binder<'a> {
         }
         Some(self.used_collation(arguments.iter().find_map(|argument| argument.collation.as_ref())))
     }
+}
+
+/// An aggregate over the rows of `query` among the parts of an expression. Of several SQLite calls the last one misused.
+pub(crate) fn aggregate_over(parts: Descent<'_>, query: Option<QueryId>) -> Option<&BoundAggregate> {
+    parts.expressions().find_map(|(part, _)| match &part.kind {
+        BoundExpressionKind::Aggregate(call) if query == Some(call.owner) => Some(&**call),
+        _ => None,
+    })
 }
 
 /// Whether a function takes the arguments of one row, and not the rows of a group or of a window.

@@ -3,6 +3,7 @@
 //! How the sources of a query are joined: ON, USING, and NATURAL. `sqlite3ProcessJoin` in `select.c`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_syntax::{
@@ -16,14 +17,16 @@ use crate::bind::from::ExpandedSource;
 use crate::bind::height::chained_height;
 use crate::bind::parse_time::is_query_set;
 use crate::bind::query::{ExpandedQuery, Nested};
-use crate::binder::{Binder, NameTarget, VisibleSource};
-use crate::bound::expression::{BoundColumn, BoundExpression, BoundExpressionKind, RowReference};
+use crate::binder::{Binder, NameTarget};
+use crate::bound::expression::{BoundColumn, BoundExpression, BoundExpressionKind, OnClause, RowReference};
+use crate::bound::join::{keeps_left, keeps_right, last_right};
+use crate::bound::parts::TreePartMut;
 use crate::bound::query::{BoundSource, BoundSourceKind};
 use crate::bound::SourceId;
 use crate::definition::names::{known_text, NameKey};
 use crate::error::query::QueryFault;
 use crate::error::SchemaError;
-use crate::walk::{search, Look, Node};
+use crate::walk::{search, Look, Node, Step};
 
 /// The height of an equality of two columns.
 const EQUALITY_HEIGHT: u32 = 2;
@@ -174,16 +177,33 @@ impl<'a> Binder<'a> {
         };
         let mut behind = conditions;
         for (place, source) in query.sources.iter().enumerate() {
+            let on = Some(clause_of(source.visible.join));
             if let Some((condition, rest)) = behind.split_first().filter(|_| source.condition.is_some()) {
                 behind = rest;
-                let bound = self.bind_value_before(condition, rest)?;
-                sources[place].conditions.push(*bound);
+                self.change_scope(|scope| scope.on = on);
+                let bound = self.bind_value_before(condition, rest);
+                self.change_scope(|scope| scope.on = None);
+                sources[place].conditions.push(*bound?);
             }
             for equality in &source.equalities {
                 let bound = self.bind_equality(equality)?;
-                sources[place].conditions.push(bound);
+                sources[place].conditions.push(BoundExpression { on, ..bound });
             }
         }
+        // SQLite goes on behind a conjunct that it cannot compute, and so shows the fault of the last one. Those that read
+        // nothing of the sources it computes before the loops, and there a fault ends it.
+        let conditions = filter.as_deref().into_iter().chain(sources.iter().flat_map(|source| &source.conditions));
+        let conjuncts = conditions.rev().flat_map(|condition| condition.conjuncts().into_iter().rev());
+        let has_right = last_right(sources.iter().map(|source| source.join)).is_some();
+        let before_loops = conjuncts.clone().filter(|conjunct| {
+            let is_of_match = match conjunct.without_marks().on {
+                Some(OnClause::Outer) => true,
+                Some(OnClause::Inner) => has_right,
+                None => false,
+            };
+            !is_of_match && !reads_any(conjunct, sources)
+        });
+        self.check_ungrouped(before_loops.chain(conjuncts).map(BoundExpression::computed_descent));
         Ok(filter)
     }
 
@@ -297,31 +317,33 @@ fn holds(span: Span, offset: usize) -> bool {
     span.start <= offset && offset < span.end
 }
 
-/// Whether a join gives the rows on its right that match none on the left.
-pub(crate) fn keeps_right(join: JoinKind) -> bool {
-    matches!(join, JoinKind::Right | JoinKind::Full)
-}
-
-/// Whether a join gives the rows on its left that match none on the right.
-fn keeps_left(join: JoinKind) -> bool {
-    matches!(join, JoinKind::Left | JoinKind::Full)
-}
-
-/// The place of the last source that a RIGHT or FULL JOIN joins, among sources that are joined in these ways. That join
-/// may leave each source before the place without a row.
-pub(crate) fn last_right(joins: impl Iterator<Item = JoinKind>) -> Option<usize> {
-    joins.enumerate().filter(|(_, join)| keeps_right(*join)).map(|(place, _)| place).last()
-}
-
-/// Whether an outer join may leave the source at a place without a row, so that each of its columns can be NULL.
-/// `JT_LEFT` and `JT_LTORJ` in SQLite.
-pub(crate) fn may_lack_row(sources: &[VisibleSource], place: usize) -> bool {
-    sources.get(place).is_some_and(|source| keeps_left(source.join))
-        || last_right(sources.iter().map(|source| source.join)).is_some_and(|right| place < right)
-}
-
 fn is_outer(join: JoinKind) -> bool {
-    matches!(join, JoinKind::Left | JoinKind::Right | JoinKind::Full)
+    keeps_left(join) || keeps_right(join)
+}
+
+/// What the ON of a join is for the expressions in it.
+fn clause_of(join: JoinKind) -> OnClause {
+    if is_outer(join) { OnClause::Outer } else { OnClause::Inner }
+}
+
+/// The clause that the arguments of a source are of which such a join joins. SQLite makes a condition of the join of
+/// each. For those of an inner join it changes nothing, so they have none here. `sqlite3WhereTabFuncArgs` in
+/// `whereexpr.c`.
+pub(crate) fn clause_of_arguments(join: JoinKind) -> Option<OnClause> {
+    is_outer(join).then_some(OnClause::Outer)
+}
+
+/// Makes all that stands for a name a part of a clause, but for the queries in it.
+pub(crate) fn mark_named(named: &mut BoundExpression, on: OnClause) {
+    let Ok(()) = named.try_rewrite(|part| -> Result<Step, Infallible> {
+        match part {
+            TreePartMut::Expression(part) => {
+                part.on = Some(on);
+                Ok(Step::Into)
+            }
+            TreePartMut::Query(_) => Ok(Step::Past),
+        }
+    });
 }
 
 /// Refuses a condition of a join and an argument of a source that name a source behind it, where an outer join makes the
@@ -334,7 +356,8 @@ pub(crate) fn check_references(sources: &[BoundSource]) -> Result<(), SchemaErro
     let places = sources.iter().enumerate().map(|(place, source)| (source.id, place)).collect();
     for (place, source) in sources.iter().enumerate().skip(1) {
         if is_outer(source.join) || last_right.is_some() {
-            check_reach(&source.conditions, &places, place, false)?;
+            // One that is an alias alone is a condition of WHERE.
+            check_reach(source.conditions.iter().filter(|condition| condition.on.is_some()), &places, place, false)?;
         }
     }
     let mut next_outer = first_outer;
@@ -361,20 +384,29 @@ pub(crate) fn check_references(sources: &[BoundSource]) -> Result<(), SchemaErro
 }
 
 /// Refuses expressions that name a source behind the one at `last`.
-fn check_reach(
-    expressions: &[BoundExpression],
+fn check_reach<'e>(
+    expressions: impl IntoIterator<Item = &'e BoundExpression>,
     places: &BTreeMap<SourceId, usize>,
     last: usize,
     is_argument: bool,
 ) -> Result<(), SchemaError> {
     for expression in expressions {
-        for (part, _) in expression.descent().expressions() {
-            if let BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), .. }) = &part.kind {
-                if places.get(source).is_some_and(|place| *place > last) {
-                    return Err(QueryFault::ReferenceToTheRight { is_argument }.into());
-                }
-            }
+        if read_sources(expression).any(|source| places.get(&source).is_some_and(|place| *place > last)) {
+            return Err(QueryFault::ReferenceToTheRight { is_argument }.into());
         }
     }
     Ok(())
+}
+
+/// Whether an expression reads a row of one of these sources.
+fn reads_any(expression: &BoundExpression, sources: &[BoundSource]) -> bool {
+    read_sources(expression).any(|read| sources.iter().any(|source| source.id == read))
+}
+
+/// The sources that an expression reads, also in the queries in it, each as often as it does.
+fn read_sources(expression: &BoundExpression) -> impl Iterator<Item = SourceId> + '_ {
+    expression.descent().expressions().filter_map(|(part, _)| match &part.kind {
+        BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), .. }) => Some(*source),
+        _ => None,
+    })
 }

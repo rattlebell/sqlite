@@ -129,16 +129,32 @@ What a planner does with a bound statement:
 - `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise. In `x NOT LIKE y` the call
   counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
   argument whose virtual table SQLite asks for a function of its own.
+- `keeps_left` and `keeps_right` say which rows without a match a join gives, `last_right` which of several joins is the
+  last one that gives those on its right, and `may_lack_row` whether one of them may leave a source without a row.
 - `Numbering` gives new sources and queries their numbers, and `renew` copies a query so that it can stand beside the
   first one. `read_common_tables` says which common tables the copy reads once more.
+- `BoundQuery::original` is the number that EXPLAIN QUERY PLAN shows for a query. It is that of another one where SQLite
+  makes a copy: of what stands behind an alias, of the lists of a window with a name, and of a common table for each
+  time that it is read, but not within a view. `Numbering::renew` keeps it.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
-  decides an AND or an OR, `without_collations` what stands behind COLLATE, `without_marks` what stands behind COLLATE
-  and `likely` with its kin, and `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
+  decides an AND or an OR, `conjuncts` what the ANDs of a condition join, each of which SQLite writes a program for,
+  `without_collations` what stands behind COLLATE, `without_marks` what stands behind COLLATE and `likely` with its kin,
+  and `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
+- `BoundAggregate::written` and `BoundWindowCall::written` are the name of the function as the statement has it, with
+  its place, for the messages that name it.
 - `likeness_by` compares as `likeness` does and asks a rule of the planner for each pair of parts first. A `Likeness` as
-  the answer settles the pair, such as `Same` for a parameter whose value is the constant of a partial index. Where the
-  planner wrapped something around a number, its rule answers with the `likeness` of the number.
+  the answer settles the pair, such as `Same` for a parameter whose value is the constant of a partial index.
 - `BoundExpression::is_folded` marks a 0 or a 1 that the parser of SQLite has in place of a condition, such as
   `x IN ()`. Behind a plus or a minus, SQLite takes it for no number where it guesses how many rows `y = +0` keeps.
+- `BoundExpression::decides_nothing` marks a number that `computed_part` lets decide no AND and no OR, so that both
+  sides are computed: one with separators, such as `1_0`, and the 0 or the 1 of a test for NULL in a WHERE over a column
+  that is never NULL.
+- `BoundExpression::on` is the `OnClause` of what is written in an ON: that of an `Inner` join, or of an `Outer` one,
+  whose numbers decide no AND and no OR either. What an alias brings into an ON has none. SQLite takes it for a part of
+  WHERE, so that `SELECT u.x = t.a AS n FROM t LEFT JOIN u ON n` has no row for a `t` without a match. A planner that
+  makes a LEFT JOIN an inner one marks its ON anew as `Inner`, but leaves the lists of a row, of IN, of BETWEEN, and of
+  CASE as they are, since SQLite does not look into them. The arguments of a function behind an outer join are `Outer`
+  too, with what an alias brings along. Where such a join becomes an inner one, all of them is `Inner`, every list too.
 - `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
   an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
 - `BoundUpdate::changed` and `BoundUpsertUpdate::changed` are the `ChangedColumns`: which columns get a new value, the
@@ -235,8 +251,9 @@ parts of a tree. `Environment` holds traits.
   Whoever computes generated columns asks `ComputedColumns` first, which gives `DefinitionFault::GeneratedColumnLoop`.
 - **A change says what each row sets off.** `RowEffects` names the triggers and the foreign keys in the order of SQLite,
   apart for a new or changed row, for the row an upsert updates, and in `replaced` for a row that a constraint of
-  REPLACE removes. A foreign key without a parent to look in is there with `None`, and one that the change cannot break
-  is not there.
+  REPLACE removes. The triggers are one list whatever the time of each, since SQLite asks all those of an UPDATE and a
+  DELETE for the columns they read before it runs one. A foreign key without a parent to look in is there with `None`,
+  and one that the change cannot break is not there.
 - **The programs of rows stand in the order SQLite writes them**, which decides whose fault is reported. An UPDATE and a
   DELETE write those of all triggers first, the newest trigger first whether it is BEFORE or AFTER, then those of a
   replaced row, then the actions of the foreign keys. An INSERT writes each where it runs. So of two programs with a
@@ -368,10 +385,20 @@ limit. Beside them:
   of its own, which nobody wrote.
 - **A fault in a value nobody needs**: a row value or a query of several columns out of place, a hexadecimal number that
   is too big, or an aggregate without groups is refused here even where SQLite writes no program for the value, such as
-  in `EXISTS (SELECT (1, 2))`, in the ORDER BY of a query behind EXISTS, in `WHERE ((1, 2), 3) = ((1, 2), 3)`, or for a
-  column that an INSERT names twice. So is a comparison by a collation that is not there, even where the planner finds
-  the rows by their INTEGER PRIMARY KEY, and a RAISE outside a trigger in a column of a view that the query does not
-  read.
+  in `EXISTS (SELECT (1, 2))`, in the ORDER BY of a query behind EXISTS, in `WHERE ((1, 2), 3) = ((1, 2), 3)`, for a
+  column that an INSERT names twice, or in the ON of a LEFT JOIN that the planner leaves out, as in
+  `SELECT t.a FROM t LEFT JOIN u ON u.rowid = (1 OR (t.a, 1))`. So is a comparison by a collation that is not there, even
+  where the planner finds the rows by their INTEGER PRIMARY KEY, and a RAISE outside a trigger in a column of a view that
+  the query does not read. Beside a constant that decides an AND or an OR they are taken as in SQLite, but for an
+  aggregate over the rows of an INSERT, an UPDATE, a DELETE, or a RETURNING, as in
+  `UPDATE t SET b = 1 WHERE (SELECT 0 AND count(t.a) FROM u)`, for one within an argument of another aggregate, and for
+  any of these faults in the ON of an outer join that is an inner one because of WHERE, or in the arguments of a function
+  behind such a join, as in `SELECT max(b) FROM t LEFT JOIN u ON 1 + (0 AND count(*)) WHERE x = 1` and in
+  `SELECT 1 FROM t RIGHT JOIN json_each(1 OR (1, 2)) WHERE t.a = 1`. The other way round, two faults are taken here
+  where SQLite computes both sides and refuses them: one that an alias brings along with such a constant into an argument
+  of a function behind a LEFT, RIGHT, or FULL JOIN, as in `SELECT 1 OR (1, 2) AS n FROM t LEFT JOIN json_each(n)`, and
+  one beside an alias of 0 where the whole of a WHERE or of an ON is an AND, as in
+  `SELECT 0 AS n FROM t WHERE n AND (1, 2)`.
 - **A foreign key that names `sqlite_master`** hinders no change of the schema here. With `PRAGMA foreign_keys` on, SQLite
   refuses with `foreign key mismatch` each one that removes a row there or writes a column of the key.
 - **A fault that ADD COLUMN raises while it judges a row** keeps its message in a program that computes the check itself.
@@ -394,14 +421,14 @@ limit. Beside them:
   column that SQLite asks for a table read no more can be missing here, or there. SQLite also asks so for a view or a
   common table of which nothing is read, where it computes the rows apart; here only its query is asked for. Nor does
   SQLite ask for the query of `a IN (SELECT …)` where the planner looks into the table itself, for one that never runs,
-  as in `1 OR (SELECT …)`, nor for the functions in a constant row of VALUES behind the first one. It also asks for the
-  functions in the DEFAULT of a column that a statement reads, which reading never calls; here they are asked for where a
-  statement computes the DEFAULT. ADD COLUMN asks for its `PRAGMA quick_check` with the rest, and SQLite only as the
-  statement runs. Where the UPDATE of an INTEGER PRIMARY KEY is ignored, no foreign key is looked at for it, since it
-  keeps its value. For a column that the USING of a FULL JOIN shares, each table is asked for in its own database, where
-  SQLite names the database of the last one for all of them, and asks for none where that is a query. An alias in WHERE
-  asks once more for the column of a table that it stands for, as in SQLite, but not for that of a query beside a table,
-  as in `SELECT s.x AS z FROM (SELECT …) AS s, t WHERE z`.
+  as in `1 OR (SELECT …)` and in the ORDER BY of a single row, nor for the functions in a constant row of VALUES behind
+  the first one. It also asks for the functions in the DEFAULT of a column that a statement reads, which reading never
+  calls; here they are asked for where a statement computes the DEFAULT. ADD COLUMN asks for its `PRAGMA quick_check`
+  with the rest, and SQLite only as the statement runs. Where the UPDATE of an INTEGER PRIMARY KEY is ignored, no
+  foreign key is looked at for it, since it keeps its value. For a column that the USING of a FULL JOIN shares, each
+  table is asked for in its own database, where SQLite names the database of the last one for all of them, and asks for
+  none where that is a query. An alias in WHERE asks once more for the column of a table that it stands for, as in
+  SQLite, but not for that of a query beside a table, as in `SELECT s.x AS z FROM (SELECT …) AS s, t WHERE z`.
 - **A column that RETURNING may not read** is NULL where the authorizer answers `Ignore`, as in any other query. SQLite
   asks as well, and gives the value all the same.
 - **The depth of nested queries.** SQLite measures only in part how high the expressions are in a row value, in a FILTER,
