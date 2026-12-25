@@ -97,12 +97,16 @@ impl<'a> Binder<'a> {
                 let columns = written.iter().flat_map(|assignment| assignment.columns);
                 let assigned = columns.map(|name| self.assign_column(&target, name.text()));
                 let assigned = assigned.collect::<Result<Vec<_>, _>>()?;
-                let (values, filter, rows) = match self.bind_joined_rows(&target, from, change, &written) {
+                let (joined, late_fault) =
+                    self.bind_apart(|binder| binder.bind_joined_rows(&target, from, change, &written));
+                let joined = joined.and_then(|joined| late_fault.map_or(Ok(joined), |fault| Err(fault.error)));
+                let (values, filter, rows) = match joined {
                     Ok(joined) => joined,
                     Err(fault) => {
-                        // SQLite does not ask whether the query had a fault and goes on, so that one it finds behind it
-                        // takes its place.
-                        self.bind_changed(&target, kept_fields(&assigned).flatten(), returning)?;
+                        // `sqlite3Update` in `update.c` does not ask whether `updateFromSelect` had a fault. It goes on
+                        // to `sqlite3GenerateConstraintChecks` in `insert.c` and to `sqlite3FkCheck` in `fkey.c`, and a
+                        // fault of these takes the place of the one before.
+                        self.bind_changed(&target, kept_fields(&assigned).flatten(), conflict, returning)?;
                         return Err(*fault);
                     }
                 };
@@ -221,18 +225,25 @@ impl<'a> Binder<'a> {
         Ok(changed.with_key_rewrites(rewrites_for_keys))
     }
 
-    /// What an UPDATE changes that assigns these fields, with the foreign keys that this can break. `table.*` in
-    /// RETURNING is refused before a foreign key that cannot be bound.
+    /// What an UPDATE changes that assigns these fields, with the foreign keys that this can break, and with those of
+    /// the rows that a constraint of `REPLACE` takes away, or `None` where it takes none. It ends with the first fault
+    /// of `table.*` in RETURNING, of a foreign key that cannot be bound, and of what SQLite finds as it writes the
+    /// statement, such as in the DEFAULT that takes the place of a NULL.
     fn bind_changed(
         &mut self,
         target: &Target<'a>,
         fields: impl IntoIterator<Item = RowField>,
+        conflict: Option<ConflictAction>,
         returning: &[ResultColumn],
-    ) -> Result<(ChangedColumns, RowEffects), SchemaError> {
+    ) -> Result<(ChangedColumns, RowEffects, Option<RowEffects>), SchemaError> {
         let changed = self.changed_columns(target.database, target.table(), fields)?;
         self.refuse_returned_star(returning)?;
         let effects = self.affected_keys(target, KeyChange::Update(&changed))?;
-        Ok((changed, effects))
+        self.require_replaced_nulls(target, conflict, |column| changed.has(column));
+        let replaces = self.replaces_on_update(target, &changed, conflict)?;
+        let replaced = if replaces { Some(self.replaced_keys(target)?) } else { None };
+        self.end_late_faults()?;
+        Ok((changed, effects, replaced))
     }
 
     /// Notes every column of a virtual table as named, since its module is handed them all: `colUsed` in
@@ -386,19 +397,13 @@ impl<'a> Binder<'a> {
     /// An UPDATE with what each changed row sets off.
     pub(crate) fn finish_update(&mut self, parts: UpdateParts<'_, 'a>) -> Result<BoundUpdate, SchemaError> {
         let UpdateParts { target, names, assignments, view, from, filter, conflict, returning } = parts;
-        let named_columns = match from.as_ref().and_then(|rows| rows.sources.first()) {
-            Some(source) => source.named_columns.clone(),
-            None => self.take_named_columns(target.id),
-        };
-        let (changed, mut effects) = self.bind_changed(target, fields_of(&assignments), returning)?;
-        self.require_replaced_nulls(target, conflict, |column| changed.has(column));
-        let replaces = self.replaces_on_update(target, &changed, conflict)?;
-        let mut replaced = if replaces { self.replaced_keys(target)? } else { RowEffects::default() };
-        self.end_late_faults()?;
+        let named_columns = from.is_none().then(|| self.take_named_columns(target.id));
+        let (changed, mut effects, mut replaced) =
+            self.bind_changed(target, fields_of(&assignments), conflict, returning)?;
 
         self.request_triggers(target, target.triggers_for(ChangeEvent::Update(names)), conflict, &mut effects)?;
-        if replaces {
-            self.request_replaced(target, &mut replaced)?;
+        if let Some(replaced) = &mut replaced {
+            self.request_replaced(target, replaced)?;
         }
         self.request_actions(target, &mut effects.parent_keys, KeyChange::Update(&changed))?;
         let returning = self.bind_returning(target, RowReference::New, returning)?;
@@ -419,7 +424,7 @@ impl<'a> Binder<'a> {
             filter,
             conflict,
             effects,
-            replaced,
+            replaced: replaced.unwrap_or_default(),
             returning,
         })
     }

@@ -133,9 +133,9 @@ What a planner does with a bound statement:
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
   decides an AND or an OR, `without_collations` what stands behind COLLATE, `without_marks` what stands behind COLLATE
   and `likely` with its kin, and `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
-- `likeness_by` compares as `likeness` does and asks a rule of the planner for each pair of parts first. The answer, a
-  `PairAnswer`, settles the pair, such as a parameter whose value is the constant of a partial index, or puts another
-  expression in place of the first part, such as a number in place of what the planner wrapped around it.
+- `likeness_by` compares as `likeness` does and asks a rule of the planner for each pair of parts first. A `Likeness` as
+  the answer settles the pair, such as `Same` for a parameter whose value is the constant of a partial index. Where the
+  planner wrapped something around a number, its rule answers with the `likeness` of the number.
 - `BoundExpression::is_folded` marks a 0 or a 1 that the parser of SQLite has in place of a condition, such as
   `x IN ()`. Behind a plus or a minus, SQLite takes it for no number where it guesses how many rows `y = +0` keeps.
 - `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
@@ -155,8 +155,9 @@ What a planner does with a bound statement:
 - `InsertedRows::Row` holds the values of `VALUES (…)` with one row, which is no query, and `BoundInsert::is_alone` says
   that nothing but the one row changes in the whole statement.
 - `Table` answers what its CREATE declares: `is_own_tree`, `rowid_conflict`, `is_autoincrement`, and `can_be_null` for a
-  field of a row that is there. `BoundTable::own_index` is the index that holds the rows of a table WITHOUT ROWID, and
-  `BoundExpression::can_be_null` asks its caller about each column.
+  field of a row that is there. `BoundTable::own_index` is the index that holds the rows of a table WITHOUT ROWID,
+  `BoundTable::column` a column of it as an expression over a row, and `BoundExpression::can_be_null` asks its caller
+  about each column.
 - `DatabaseSchema::sequence_table` gives `sqlite_sequence` where AUTOINCREMENT can use it, and `statistics_query` the
   statement that reads the rows ANALYZE left in `sqlite_stat1`.
 - `Index::entry_terms` gives what an entry of an index holds, the key and the payload behind it.
@@ -173,7 +174,8 @@ What a planner does with a bound statement:
 - `BoundUpdate::named_columns` and `BoundDelete::named_columns` are the same for the search of the rows that change: the
   columns that WHERE names, and all of them for an UPDATE of a virtual table.
 - `BoundUpdate::from` holds the `BoundJoinedRows` of an UPDATE with a FROM clause, the query that SQLite makes of it. The
-  target is its first source, a view with its query, and the `named_columns` of both are the same.
+  target is its first source, a view with its query, and has its `named_columns` there: those of the `BoundUpdate` are
+  `None` then.
 - `BoundView::affinities` is what an UPDATE of a view converts its new row by before the INSTEAD OF triggers run. An
   INSERT converts nothing.
 
@@ -347,10 +349,12 @@ limit. Beside them:
   A fault in what SQLite computes away, such as behind `0 AND`, can count here and not there, or the other way round.
   A statement that changes rows ends with a fault in its names or against its rules first, then with a foreign key that
   cannot be bound, then with what SQLite finds only as it writes the statement, and last with a fault of the programs that
-  its rows set off. In an UPDATE with a FROM clause, `table.*` in RETURNING and a foreign key that cannot be bound go
-  before a fault in FROM, in a value, or in WHERE, as in SQLite. SQLite decides by the order in which it writes code, so
-  it can report the other one: it writes a constant row value last, as in `WHERE (1, 2)`, and of two faults that it
-  finds as it writes the query of an UPDATE with a FROM clause it reports the last one.
+  its rows set off. In an UPDATE with a FROM clause, three things go before a fault in FROM, in a value, or in WHERE, as
+  in SQLite: `table.*` in RETURNING, a foreign key that cannot be bound, also one of a row that REPLACE removes, and a
+  DEFAULT that REPLACE needs and that cannot be computed. SQLite decides by the order in which it writes code, so it can
+  report the other one: it writes a constant row value last, as in `WHERE (1, 2)`, and of two faults that it finds as it
+  writes the query of an UPDATE with a FROM clause it reports the last one. Behind a fault in that query it also reports
+  what a CHECK, an index, or a generated column of the target gets wrong, which is left to the planner here.
 - **The order of ANALYZE and REINDEX.** Both go through a database table by table in the order that the hash table of
   SQLite has once it has read the schema. The rowids in `sqlite_stat1`, the questions to the authorizer, and the first
   of several unique indexes that fail follow it. A connection of SQLite that dropped a table since can have another order
