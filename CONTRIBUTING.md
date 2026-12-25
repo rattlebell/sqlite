@@ -80,8 +80,8 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 
    The tests of a package are a crate of their own, so a package whose decisions they test writes `#[doc(hidden)]` and
    `pub mod core;` in its root. That module is no part of the API: the README of the package does not list it, and a
-   version may change it at will. So no other package names it, nor gives a sibling another name, below which a search
-   would miss it; `scripts/check.sh` holds that too.
+   version may change it at will. So no other package names it, nor imports a sibling by a glob or under another name,
+   behind which a search would miss it; `scripts/check.sh` holds that too.
 
    A module outside the core can be one that the tests drive by itself too, since it works over the types of a sibling,
    as `plan` and `storage` in `sqlite_fts5` do over those of `sqlite_vm`. The root shows it as it shows the core, and no
