@@ -7,9 +7,9 @@ use std::sync::Arc;
 use rattlebell__sqlite::{
     Connection, ErrorKind, Flag, Limits, LinuxVfs, MemoryVfs, Named, Settings, Statement, Value, Vfs,
 };
+use sqlite_test_support::files::with_folder;
 
-use crate::engine_support::settings_over;
-use crate::support::{connect, connect_to, failure, names, rows, shown, shown_row, told, with_folder};
+use crate::support::{connect, connect_to, failure, names, rows, settings_over, shown, shown_row, told};
 
 /// A table with the numbers 1 to 3.
 const NUMBERS: &str = "CREATE TABLE t(a INTEGER UNIQUE, b TEXT); INSERT INTO t VALUES(1, 'x'), (2, NULL), (3, 'z')";
@@ -56,11 +56,21 @@ fn each_call_takes_a_statement_of_any_number_of_rows() {
     assert_eq!((row.get::<i64>("a"), row.get::<Option<String>>("b")), (Ok(2), Ok(None)));
 }
 
+/// As `sqlite3_changes` behind the same statements, but 0 where that still tells of the one before.
 fn execute_answers_what_its_statement_changed() {
     let connection = connect_to(NUMBERS);
+    let trigger = "CREATE TABLE log(a); \
+        CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.a), (new.a); END";
+    connection.run_script(trigger).unwrap();
     for (sql, changed) in [
         ("INSERT INTO t(a) VALUES(4), (5)", 2),
         ("SELECT * FROM t", 0),
+        ("EXPLAIN DELETE FROM t", 0),
+        ("CREATE TABLE u(a)", 0),
+        ("DELETE FROM t WHERE a = 100", 0),
+        ("BEGIN", 0),
+        ("COMMIT", 0),
+        ("-- nothing", 0),
         ("UPDATE t SET b = 'y' WHERE a > 100", 0),
         ("UPDATE t SET b = 'y'", 5),
         ("CREATE INDEX i ON t(b)", 0),
@@ -95,6 +105,12 @@ fn a_call_takes_one_statement() {
         ("DELETE FROM t;; -- all\n x", 24),
         ("DELETE FROM t;'", 14),
         ("DELETE FROM t;\0", 14),
+        // SQLite ends the text at a NUL without a word.
+        ("DELETE FROM t\0", 13),
+        ("DELETE FROM t;; \0", 16),
+        ("DELETE FROM t; /* é */ DELETE FROM t", 24),
+        ("DELETE FROM t;é", 14),
+        ("DELETE FROM t; \\", 15),
     ] {
         let refusals = [
             connection.execute(sql, ()).err(),
@@ -108,20 +124,25 @@ fn a_call_takes_one_statement() {
             assert!(refused.message().contains("run_script"), "{}", refused.message());
         }
     }
-    // Nothing of them ran, and what is no statement is none.
-    assert_eq!(rows(&connection, "SELECT a FROM t; -- the end\n /* and */ ;"), ["1", "2", "3"]);
+    for (sql, offset) in [("\0", 0), (" ;\0SELECT 1", 2)] {
+        let refused = connection.prepare(sql).err().unwrap();
+        assert_eq!((refused.message(), refused.offset()), ("unrecognized token: \"\"", Some(offset)), "{sql:?}");
+    }
+    // Nothing of them ran, and what is no statement is none, before one as behind it.
+    assert_eq!(rows(&connection, ";;SELECT a FROM t; -- the end\n /* é */ ;"), ["1", "2", "3"]);
 }
 
 fn a_text_without_a_statement_does_nothing() {
     let connection = connect_to(NUMBERS);
     connection.execute("DELETE FROM t WHERE a = 1", ()).unwrap();
-    for sql in ["", "  ", "-- a comment", ";", "/* open"] {
+    for sql in ["", "  \n", "-- a comment", ";", " ;; -- nothing\n;", "/* open"] {
         assert_eq!(connection.execute(sql, ()), Ok(0), "{sql}");
         assert!(connection.query(sql, ()).unwrap().is_empty());
         assert!(connection.query_first(sql, ()).unwrap().is_none());
         assert!(connection.stream(sql, ()).unwrap().next().is_none());
         connection.run_script(sql).unwrap();
-        assert_eq!(connection.prepare(sql).unwrap().parameter_count(), 0);
+        let statement = connection.prepare(sql).unwrap();
+        assert!(statement.parameter_count() == 0 && statement.is_read_only(), "{sql}");
     }
 }
 
@@ -215,15 +236,27 @@ fn a_script_names_the_place_of_its_fault() {
     assert_eq!(connection.is_autocommit(), Ok(false));
     connection.run_script("ROLLBACK").unwrap();
     assert_eq!(rows(&connection, "SELECT * FROM t"), ["4|é"]);
+
+    let connection = connect_to("CREATE TABLE t(a);; SELECT * FROM t; -- done");
+    for (script, begin, offset) in [
+        ("INSERT INTO t VALUES(1);;SELECT ?", 25, None),
+        ("INSERT INTO t VALUES(2); \0 INSERT INTO t VALUES(100)", 25, Some(25)),
+        ("INSERT INTO t VALUES(3)\0 INSERT INTO t VALUES(100)", 23, Some(23)),
+    ] {
+        let failed = connection.run_script(script).err().unwrap();
+        assert_eq!((failed.statement_begin(), failed.offset()), (Some(begin), offset), "{script:?}");
+    }
+    assert_eq!(rows(&connection, "SELECT a FROM t"), ["1", "2", "3"]);
 }
 
 fn a_statement_tells_what_it_is() {
     let connection = connect_to(NUMBERS);
-    let sql = "SELECT a AS id, b FROM t WHERE a = ?2 AND b = :title";
+    let sql = "SELECT a AS id, b, a + 1 FROM t WHERE a = ?2 AND b = :title";
     let commented = format!("{sql}; -- by its title");
     let statement = connection.prepare(&commented).unwrap();
-    assert_eq!(names(statement.columns()), ["id", "b"]);
-    assert_eq!(statement.columns()[1].declared_type.as_deref(), Some("TEXT"));
+    assert_eq!(names(statement.columns()), ["id", "b", "a + 1"]);
+    let types: Vec<_> = statement.columns().iter().map(|column| column.declared_type.as_deref()).collect();
+    assert_eq!(types, [Some("INTEGER"), Some("TEXT"), None]);
     assert_eq!(statement.parameter_count(), 3);
     // As SQLite, which counts from 1.
     let parameter_names = [0, 1, 2, 3, 4, usize::MAX].map(|number| statement.parameter_name(number));
@@ -234,6 +267,21 @@ fn a_statement_tells_what_it_is() {
     assert!(!insert.is_read_only() && insert.columns().is_empty());
     insert.execute((77,)).unwrap();
     assert_eq!(format!("{insert:?}"), r#"Statement { sql: "INSERT INTO t VALUES(?, 'visible')", .. }"#);
+
+    // As SQLite: `sqlite3_stmt_readonly` is 0 for a CREATE that has nothing to do and for the EXPLAIN of a write.
+    for (sql, is_read_only) in [
+        ("CREATE TABLE IF NOT EXISTS t(a)", false),
+        ("DROP TABLE IF EXISTS missing", false),
+        ("EXPLAIN DELETE FROM t", false),
+        ("EXPLAIN SELECT * FROM t", true),
+        ("BEGIN", true),
+        ("PRAGMA foreign_keys", true),
+        ("SELECT 1", true),
+    ] {
+        assert_eq!(connection.prepare(sql).unwrap().is_read_only(), is_read_only, "{sql}");
+    }
+    let plan = connection.prepare("EXPLAIN QUERY PLAN SELECT * FROM t").unwrap();
+    assert_eq!(names(plan.columns()), ["id", "parent", "notused", "detail"]);
 }
 
 fn the_settings_of_an_open_connection_change() {
