@@ -14,7 +14,7 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 ```rust
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, PageGeometry, PageNumber, PageSize, TextEncoding};
+use rattlebell__sqlite_format::{NewDatabase, PageNumber};
 use rattlebell__sqlite_pager::{Pager, PagerError, PagerOptions, PagerSettings, WriteIntent};
 use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode};
 
@@ -30,10 +30,8 @@ fn add_page(pager: &mut Pager, bytes: &[u8]) -> Result<PageNumber, PagerError> {
 let options = PagerOptions { access: OpenMode::ReadWriteCreate, settings: PagerSettings::default() };
 let mut pager = Pager::open(Arc::new(MemoryVfs::new(1, 0)), "notes", options).unwrap();
 
-let geometry = PageGeometry::new(PageSize::new(4096).unwrap(), 0).unwrap();
-let database = NewDatabase { geometry, encoding: TextEncoding::Utf8, auto_vacuum: AutoVacuum::Off };
 pager.begin_write(WriteIntent::Reserved).unwrap();
-pager.create_database(&database).unwrap();
+pager.create_database(&NewDatabase::default()).unwrap();
 pager.commit().unwrap();
 pager.end_read().unwrap();
 
