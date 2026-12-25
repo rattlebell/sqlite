@@ -130,7 +130,7 @@ const packageModules = {
     },
     { path: 'core::quoting', namedPaths: [] },
     { path: 'core::settings', namedPaths: ['core::quoting'] },
-    { path: 'core::sizes', namedPaths: ['core::declaration', 'core::numbers'] },
+    { path: 'core::sizes', namedPaths: ['core::numbers'] },
     { path: 'core::store', namedPaths: [] },
     { path: 'core::tokenizer', namedPaths: [] },
     { path: 'auxiliary', namedPaths: ['core', 'current_match', 'failure'] },
