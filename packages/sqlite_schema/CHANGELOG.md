@@ -87,7 +87,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundAssignment::value` is an `AssignedValue`: `Given` with the expression that stood there, or `Default` where a
     foreign key sets the DEFAULT of its column, which stands in the `BoundTable` of the target and was copied for each
     key.
-- answer what a planner asks of groups, entries, and statistics (#40)
+- answer what a planner asks of groups, entries, and statistics (#44)
   - `BoundQuery::group_by` holds a `GroupTerm` for each term: the `SortTerm`, and the result that it stands for. SQLite
     reads that result from the group where it is, behind COLLATE and `likely` with its kin, no plain column of a source
     of the query. A COLLATE around a term that is a result by its name or its text stands twice there, as in SQLite.
@@ -102,7 +102,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - complete what a planner asks of a statement (#32)
   - The statement VACUUM holds the trees and the rows that the new database gets, and the tables to copy, in the order of
     SQLite.
-- answer what a planner asks of groups, entries, and statistics (#40)
+- answer what a planner asks of groups, entries, and statistics (#44)
   - `SchemaRow::is_kind` answers whether a row stands for a table, an index, a view, or a trigger, and `kind_word` gives
     the word that the column `type` holds for each.
   - `Index::entry_terms` gives what an entry holds, `SortOrder::has_nulls_apart` says whether the nulls stand on the
@@ -113,7 +113,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
-- answer what a planner asks of groups, entries, and statistics (#40)
+- answer what a planner asks of groups, entries, and statistics (#44)
   - `x IS true COLLATE nocase` and `x IS true` are two different expressions for `likeness`, as in SQLite.
   - A compound with UNION, INTERSECT, or EXCEPT has the column names and the declared types of SQLite, and asks the
     authorizer as often, also where a COLLATE stands inside of a term of its ORDER BY, as in
@@ -123,6 +123,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     `Limit::ExpressionDepth` as in SQLite, as for `SELECT -a FROM t GROUP BY 1 COLLATE nocase` with a limit of 2.
   - `COLLATE ""` around a term of ORDER BY or GROUP BY that is the number of a result, or around its alias in ORDER BY,
     is taken and changes nothing, as in SQLite. It was refused with `no such collation sequence: `.
+  - ANALYZE has the tables of a database in the order in which SQLite counts them, that of its hash table, and asks the
+    authorizer in it. They came in the order of the schema.
 - complete what a planner asks of a statement (#32)
   - DROP TABLE deletes the rows first also where the only foreign key that names the table cannot be bound, so
     `ImplicitDelete::needs_open_violation` is false there.
