@@ -18,6 +18,8 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
   - `Value::into_encoding` brings a text of UTF-8 into the encoding of a database, and `Value::into_utf8` one of a
     database into UTF-8, without a copy where it is in that already. `Value::byte_count` tells how long a text or a blob
     is.
+- tell how long a value of a record is by its type (#0)
+  - `content_length` gives the bytes of content that a type in the header of a record stands for.
 
 ### Fixes
 

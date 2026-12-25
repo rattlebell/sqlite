@@ -131,7 +131,8 @@ hold a closure and have neither a comparison nor a `Debug`.
 - The limit of pages is raised to the pages the database has, at each begin and where it is set within a transaction,
   and stays there once the database shrinks. So `settings` tells the number that `PRAGMA max_page_count` answers.
 - A database without a path has nothing beside its file and nothing that outlives a crash: every journal mode but `Off`
-  counts as `Memory`, and every `synchronous` as `Off`. WAL mode is `PagerError::WalNeedsPath`.
+  counts as `Memory`, and every `synchronous` as `Off`. Of its journal the first 64 KiB stay in memory, and more go to
+  a temporary file, as SQLite has it for its temporary databases. WAL mode is `PagerError::WalNeedsPath`.
 - `data_version` also changes where nobody can tell whether the database did: once a log was opened or lost since the
   last transaction, because a commit there may leave the header as it was, and where a commit stands although it
   answered an error.
@@ -156,7 +157,7 @@ hold a closure and have neither a comparison nor a `Debug`.
 - The cache holds what `cache_limit` allows, but grows past it while the pages are changed and another program reads,
   because no page goes into the file before that program is done.
 - The first 64 KiB of the pages that savepoints need stay in memory, and more go to a temporary file. With
-  `JournalMode::Memory` all of them stay in memory.
+  `JournalMode::Memory` all of them stay in memory, but for those of a database without a path.
 - The page of the lock bytes, the one with the offset 2^30, is `PagerError::NoSuchPage`, and `append_page` passes over
   it.
 - A copy leaves the source free between two steps, so the source may change there: the next step then begins anew from

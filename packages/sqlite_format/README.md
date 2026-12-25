@@ -95,6 +95,8 @@ Records and their order:
   content from schema format 4 on, and a NaN is written as NULL.
 - `RecordReader::new(record)`: an iterator of `Result<ValueRef<'_>, RecordError>` that reads each value when it is asked
   for and ends after its first error.
+- `content_length(serial_type) -> u64`: how many bytes of content a value has by its type in the header of a record, by
+  which a reader finds one value without the others.
 - `KeyOrder::new(columns: Vec<KeyColumn>, encoding)`: the order of the keys of an index. `KeyColumn` is a `collation`
   and a `direction`, `SortDirection::Ascending` or `Descending`.
   - `compare_record(record, probe) -> Result<Ordering, RecordError>`: how a record orders against a `KeyProbe`, over the
