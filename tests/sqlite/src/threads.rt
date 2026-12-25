@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+
+//! What moves to another thread and what several of them share.
+//!
+//! What does not compile, checked by hand: `is_shared::<Connection>()`, since its engine stands in a cell, and with it
+//! `is_sent` of a `Statement`, of `Rows`, and of a `Transaction`, which hold a reference to it.
+
+use std::sync::mpsc::{channel, Sender};
+use std::thread;
+use std::time::Duration;
+
+use rattlebell__sqlite::{
+    Column, Connection, Error, ErrorKind, Limits, Row, Settings, Synchronous, TransactionMode, TransactionOptions,
+    Value,
+};
+
+use crate::support::{connect_to, rows, with_folder};
+
+pub fn run() {
+    is_sent::<Connection>();
+    is_shared::<Row>();
+    is_shared::<Value>();
+    is_shared::<Column>();
+    is_shared::<Error>();
+    is_shared::<Settings>();
+    a_connection_moves_within_a_transaction();
+    a_small_stack_is_enough();
+    connections_wait_for_each_other();
+    a_thread_answers_for_a_connection();
+}
+
+fn is_sent<T: Send>() {}
+
+fn is_shared<T: Send + Sync>() {}
+
+fn a_connection_moves_within_a_transaction() {
+    let mut connection = connect_to("CREATE TABLE t(a); CREATE TEMP TABLE u(a); BEGIN; INSERT INTO t VALUES(1)");
+    for number in 2..5 {
+        let moved = thread::spawn(move || {
+            connection.execute("INSERT INTO t VALUES(?)", (number,)).unwrap();
+            connection.execute("INSERT INTO u VALUES(?)", (number,)).unwrap();
+            connection
+        });
+        connection = moved.join().unwrap();
+    }
+    assert_eq!(connection.is_autocommit(), Ok(false));
+    let ended = thread::spawn(move || {
+        connection.execute("COMMIT", ()).unwrap();
+        let transaction = connection.begin().unwrap();
+        transaction.execute("DELETE FROM u WHERE a = 3", ()).unwrap();
+        transaction.commit().unwrap();
+        connection
+    });
+    let connection = ended.join().unwrap();
+    assert_eq!(rows(&connection, "SELECT a FROM t"), ["1", "2", "3", "4"]);
+    assert_eq!(rows(&connection, "SELECT a FROM u"), ["2", "4"]);
+}
+
+/// The deepest statement compiles on a stack of its own, and it is dropped here with the 512 kB that the README names.
+fn a_small_stack_is_enough() {
+    let small = thread::Builder::new().stack_size(512 * 1024).spawn(|| {
+        let connection = connect_to("CREATE TABLE t(a); INSERT INTO t VALUES(1)");
+        let deepest = format!("SELECT {}a{} FROM t", "(".repeat(900), ")".repeat(900));
+        assert_eq!(rows(&connection, &deepest), ["1"]);
+        let sum = format!("SELECT a{} FROM t", " + 1".repeat(900));
+        assert_eq!(rows(&connection, &sum), ["901"]);
+        connection.run_script(&format!("{deepest}; {sum}")).unwrap();
+        let negated = format!("SELECT {}a FROM t", "- ".repeat(990));
+        assert_eq!(rows(&connection, &negated), ["1"]);
+    });
+    small.unwrap().join().unwrap();
+}
+
+/// Each of them writes in turn, since a lock is waited for. The file is one of the machine, whose clock goes on while
+/// they wait.
+fn connections_wait_for_each_other() {
+    const EACH: i64 = 10;
+    with_folder(|folder| {
+        let path = format!("{folder}/count.db");
+        let settings = || Settings {
+            busy_timeout: Duration::from_secs(60),
+            // Nobody cuts the power here.
+            synchronous: Synchronous::Off,
+            ..Settings::from_uri(&path).unwrap()
+        };
+        let connection = Connection::open_with(settings()).unwrap();
+        connection.run_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(0)").unwrap();
+        let writers = [0, 1, 2].map(|_| {
+            let settings = settings();
+            thread::spawn(move || {
+                let mut connection = Connection::open_with(settings).unwrap();
+                for _ in 0..EACH {
+                    let immediate = TransactionOptions { mode: TransactionMode::Immediate };
+                    let transaction = connection.begin_with(immediate).unwrap();
+                    let row = transaction.query_first("SELECT a FROM t", ()).unwrap().unwrap();
+                    let number: i64 = row.get("a").unwrap();
+                    assert_eq!(transaction.execute("UPDATE t SET a = ?", (number + 1,)), Ok(1));
+                    transaction.commit().unwrap();
+                }
+            })
+        });
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(rows(&connection, "SELECT a FROM t"), [(3 * EACH).to_string()]);
+    });
+}
+
+// The example of the README for a program that is async, as it stands there.
+
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+
+/// A connection on a thread of its own, which ends once each clone of this is gone and each job is done.
+#[derive(Clone)]
+struct Database {
+    jobs: Sender<Job>,
+}
+
+impl Database {
+    fn open(settings: Settings) -> Result<Database, Error> {
+        let mut connection = Connection::open_with(settings)?;
+        let (jobs, queue) = channel::<Job>();
+        thread::spawn(move || {
+            for job in queue {
+                job(&mut connection);
+            }
+        });
+        Ok(Database { jobs })
+    }
+
+    /// Runs `work` on the thread and hands what it answers to `answer`, such as the sender of a oneshot channel.
+    fn call<Answer>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> Answer + Send + 'static,
+        answer: impl FnOnce(Answer) + Send + 'static,
+    ) {
+        // The thread takes jobs as long as this lives.
+        let _ = self.jobs.send(Box::new(move |connection| answer(work(connection))));
+    }
+}
+
+fn a_thread_answers_for_a_connection() {
+    let database = Database::open(Settings::default()).unwrap();
+    let (sender, answers) = channel();
+    let tell = |sender: &Sender<Result<Vec<Row>, Error>>| {
+        let sender = sender.clone();
+        move |answer| drop(sender.send(answer))
+    };
+    database.call(|connection| connection.run_script("CREATE TABLE t(a)"), |created| assert_eq!(created, Ok(())));
+    let other = database.clone();
+    for number in 0..3 {
+        let work = move |connection: &mut Connection| {
+            let transaction = connection.begin()?;
+            transaction.execute("INSERT INTO t VALUES(?)", (number,))?;
+            transaction.commit()?;
+            connection.query("SELECT a FROM t", ())
+        };
+        other.call(work, tell(&sender));
+        assert_eq!(answers.recv().unwrap().unwrap().len(), number as usize + 1);
+    }
+    // Nobody waits for this one.
+    let (gone, _) = channel();
+    database.call(|connection| connection.query("SELECT 1", ()), tell(&gone));
+    database.call(|connection| connection.query("nonsense", ()), tell(&sender));
+    assert_eq!(answers.recv().unwrap().err().unwrap().kind(), ErrorKind::Statement);
+    // The limits are the connection's, and so stay from one job to the next.
+    let limits = Limits { columns: 1, ..Limits::default() };
+    database.call(move |connection| connection.set_limits(limits), drop);
+    database.call(|connection| connection.query("SELECT 1, 2", ()), tell(&sender));
+    assert_eq!(answers.recv().unwrap().err().unwrap().message(), "too many columns in result set");
+}
