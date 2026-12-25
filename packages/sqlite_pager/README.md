@@ -49,6 +49,8 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
 - `Pager`, one open database. `Pager::open(vfs: SharedVfs, path, options: PagerOptions)` looks at no content yet. It
   holds an open file, so it has no comparison and no `Debug`. Dropping it rolls back what is open, and in WAL mode
   copies the log into the database and deletes it.
+  - `Pager::open_temporary(vfs, settings: PagerSettings)` gives an empty database over `Vfs::open_temporary`, a file
+    that no path names and that goes with the pager.
   - Transactions: `begin_read`, `begin_write(WriteIntent)`, `commit`, `rollback`, `end_read`, and `transaction`, which
     gives the `TransactionState`. A commit or a rollback goes on with the transaction that reads, until `end_read`.
   - Savepoints: `open_savepoint` gives the index, `release_savepoint(index)`, `rollback_to_savepoint(index)`, and
@@ -62,16 +64,28 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
     the database, with `None` for one that is not in WAL mode. Both need that no transaction is open.
   - `settings`, and `change_settings(change)`, whose journal mode, `synchronous`, and `auto_checkpoint_frames` hold from
     the next write transaction on.
+  - `set_waiting(Waiting)`: how each later call waits for the lock of another program. A new pager does not wait.
+  - What a connection asks beside the pages: `data_version() -> u32`, the number of `PRAGMA data_version`, which changes
+    once a transaction finds a change of somebody else, `counters() -> CacheCounters`, and
+    `log_frame_count() -> Option<u32>`, the committed frames of the open log.
 - `PagerOptions { access, settings }` and `PagerSettings { journal_mode, synchronous, cache_limit,
-  busy_timeout_milliseconds, auto_checkpoint_frames }`, whose `Default` is what SQLite starts with.
+  auto_checkpoint_frames, max_page_count, keeps_lock }`, whose `Default` is what SQLite starts with. Past
+  `max_page_count` a new page is `PagerError::Full`. `keeps_lock` is `PRAGMA locking_mode = EXCLUSIVE`.
+- `Waiting { patience, interrupt }`: `Patience::Timeout(milliseconds)` sleeps between the tries by the clock of the file
+  system, a little longer each time. `Patience::Handler(closure)` gets how often the call asked it before and answers
+  whether to try again, as the callback of `sqlite3_busy_handler`, and does the waiting itself. `interrupt` is a flag
+  any thread may set. Each wait asks it before the patience, and one it ends is `PagerError::Interrupted`.
+- `CacheCounters { pages_found, pages_read, pages_written, pages_held }`: the first three count from the open on, as
+  hit, miss, and write of `sqlite3_db_status` do.
 - `JournalMode`: `Delete`, `Truncate`, `Persist`, `Memory`, `Off`. `Synchronous`: `Off`, `Normal`, `Full`, `Extra`.
 - `WriteIntent`: `Reserved` lets others read until the commit, `Exclusive` keeps them out.
 - `CheckpointMode`, `CheckpointOutcome`, and `WalFault` are those of `rattlebell__sqlite_wal`.
-- `PagerError`, with `Display`. After `Busy` a call can be tried again. After `Vfs` or `Log` in a transaction that
-  writes, only a rollback goes on.
+- `PagerError`, with `Display`. After `Busy` or `Interrupted` a call can be tried again. After `Vfs` or `Log` in a
+  transaction that writes, only a rollback goes on.
 - `PageImage` is `Arc<Vec<u8>>`, so a page that was read stays as it was when the page changes.
 
-Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
+Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for `Pager` and for `Patience` and `Waiting`, which may
+hold a closure and have neither a comparison nor a `Debug`.
 
 ## Assumptions and limits
 
@@ -102,6 +116,20 @@ Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
 - With `Synchronous::Normal` a power loss may take back the newest commits in WAL mode, each as a whole, back to the
   last checkpoint. A change of the mode goes over the rollback journal with one sync for its records and their count, so
   there it relies on a device that writes in order, as every transaction over a journal does at that level.
+- **A lock that stays can keep two programs from each other for good.** With `keeps_lock` the pager holds what its
+  transactions took, a shared lock after a read and mostly the exclusive one after a change, until the setting is off
+  and one more transaction ends, or until the drop. A begin that fails gives back what it took, but not what an earlier
+  transaction left: two pagers that each keep a shared lock both read, and neither commits a change. The journal ends as
+  its mode says, where SQLite only clears its header in this mode.
+- The limit of pages is raised to the pages the database has, at each begin and where it is set within a transaction,
+  and stays there once the database shrinks. So `settings` tells the number that `PRAGMA max_page_count` answers.
+- A database without a path has nothing beside its file and nothing that outlives a crash: every journal mode but `Off`
+  counts as `Memory`, and every `synchronous` as `Off`. WAL mode is `PagerError::WalNeedsPath`.
+- `data_version` also changes where nobody can tell whether the database did: once a log was opened or lost since the
+  last transaction, because a commit there may leave the header as it was, and where a commit stands although it
+  answered an error.
+- A timeout is a sleep of at most 100 milliseconds between two tries, so an interrupt ends the wait no later than that.
+  One that is set while no lock is in the way does nothing here, and nobody sets the flag back but the caller.
 - A database that only a newer SQLite may write can be read.
 - A transaction over several attached databases, with its super-journal, cannot be written. The journal of one that a
   program with the C library left is recovered as SQLite does it, but its super-journal is not deleted. A super-journal
