@@ -106,15 +106,16 @@ const buildOtherModulePattern = (modulePaths) =>
 // name.
 const packageModules = {
   sqlite_fts5: [
-    { path: 'core::declaration', namedPaths: ['core::quoting', 'core::settings'] },
-    { path: 'core::position', namedPaths: [] },
+    { path: 'core::declaration', namedPaths: ['core::quoting'] },
+    { path: 'core::numbers', namedPaths: [] },
+    { path: 'core::position', namedPaths: ['core::numbers'] },
     {
       path: 'core::query',
       namedPaths: ['core::declaration', 'core::position', 'core::quoting', 'core::tokenizer'],
     },
     { path: 'core::quoting', namedPaths: [] },
     { path: 'core::settings', namedPaths: ['core::quoting'] },
-    { path: 'core::sizes', namedPaths: [] },
+    { path: 'core::sizes', namedPaths: ['core::declaration', 'core::numbers'] },
     { path: 'core::tokenizer', namedPaths: [] },
   ],
   sqlite_planner: [
