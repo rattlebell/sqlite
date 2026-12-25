@@ -47,6 +47,17 @@ describe('recodeWord', () =>
   {
     assert.equal(recodeWord('t:80ff', 'UTF-8', 'UTF-8'), 't:80ff');
   });
+
+  // The right sides are what sqlite3 gives for the texts of a database in UTF-16be.
+  it('reads bytes of UTF-8 that are no whole text as SQLite does', () =>
+  {
+    const recoded = ['5defbf', '80', 'ff', 'c080', 'eda080', 'f09f9880', '61c3'].map((hex) =>
+      recodeWord(`t:${hex}`, 'UTF-8', 'UTF-16be'));
+
+    assert.deepEqual(recoded, [
+      't:005d03ff', 't:0080', 't:fffd', 't:fffd', 't:fffd', 't:d83dde00', 't:0061fffd',
+    ]);
+  });
 });
 
 describe('formatRow', () =>

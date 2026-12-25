@@ -18,7 +18,7 @@ use crate::bind::foreign_key::KeyChange;
 use crate::bind::from::{ExpandedSource, ExpandedSourceKind};
 use crate::bind::query::{ExpandedCoreKind, ExpandedQuery, ExpandedSelect, Nested};
 use crate::bind::target::{ChangeEvent, Target};
-use crate::binder::{Binder, Scope};
+use crate::binder::{Binder, LateFault, Scope};
 use crate::bound::change::{BoundAssignment, BoundJoinedRows, BoundUpdate, ChangedColumns, RowEffects};
 use crate::bound::expression::{BoundColumn, BoundExpression, BoundExpressionKind, RowField, RowReference};
 use crate::bound::query::{BoundSelect, BoundSource, QueryOrigin};
@@ -85,7 +85,9 @@ impl<'a> Binder<'a> {
         let (assignments, view, filter, from) = match &change.from {
             None => {
                 let assignments = self.bind_assignments(&target, &written, || target.scope())?;
+                let fault_of_values = self.take_late_fault();
                 let (view, filter) = self.bind_target_rows(&target, change.filter.as_ref())?;
+                self.restore_fault_of_values(fault_of_values);
                 (assignments, view, filter, None)
             }
             Some(from) => {
@@ -135,6 +137,9 @@ impl<'a> Binder<'a> {
         for (assignment, own_fault) in kept_assignments(&assigned, values).into_iter().zip(own_faults) {
             // SQLite writes no program for a value that goes nowhere.
             if let Some(assignment) = assignment {
+                // It writes a new rowid before the triggers, whose faults hide some of those in the other values.
+                let gives_rowid = assignment.columns.contains(&Some(RowField::Rowid));
+                let own_fault = if gives_rowid { own_fault.map(LateFault::as_strong) } else { own_fault };
                 late_fault = late_fault.or(own_fault);
                 assignments.push(assignment);
             }
@@ -356,14 +361,25 @@ impl<'a> Binder<'a> {
         let changed = self.changed_columns(target.database, target.table(), fields_of(&assignments))?;
         let change = KeyChange::Update(&changed);
         let triggers = target.triggers_for(ChangeEvent::Update(names));
-        let mut effects = self.begin_effects(target, triggers, change, conflict)?;
-        self.require_replaced_nulls(target, conflict, |column| changed.has(column))?;
-        let replaced = if self.replaces_on_update(target, &changed, conflict)? {
-            self.replaced_effects(target)?
-        } else {
-            RowEffects::default()
+        self.refuse_returned_star(returning)?;
+        let keys = self.affected_keys(target, change)?;
+        let given_values = self.require_replaced_nulls(target, conflict, |column| changed.has(column));
+        let replaces = self.replaces_on_update(target, &changed, conflict)?;
+        let replaced_keys = if replaces { Some(self.replaced_keys(target)?) } else { None };
+        given_values?;
+        self.end_strong_late_faults()?;
+        if target.view().is_some() || from.is_some() {
+            // The values come before the triggers there.
+            self.end_late_faults()?;
+        }
+
+        let mut effects = self.request_effects(target, triggers, keys, conflict)?;
+        self.end_late_faults()?;
+        let replaced = match replaced_keys {
+            Some(keys) => self.request_replaced(target, keys)?,
+            None => RowEffects::default(),
         };
-        self.request_actions(target, &mut effects.keys.to_table, change)?;
+        self.request_actions(target, &mut effects.parent_keys, change)?;
         let returning = self.bind_returning(target, RowReference::New, returning)?;
         let name = match &from {
             // The target is one of the sources of the query then.
@@ -380,7 +396,7 @@ impl<'a> Binder<'a> {
             from,
             filter,
             conflict,
-            effects: self.end_effects(target, effects)?,
+            effects,
             replaced,
             returning,
         })
