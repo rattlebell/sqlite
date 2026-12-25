@@ -1,8 +1,8 @@
 # @rattlebell/sqlite_fts5
 
 [FTS5](https://sqlite.org/fts5.html), the full text search of SQLite 3, for Rattle. The package grows part by part: so
-far it has the tokenizers, the options of a table, and the query language, which the index and the virtual table build
-on.
+far it has the tokenizers, the options of a table, the query language, and the index, on the same bytes as SQLite, which
+the virtual table builds on.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -19,6 +19,14 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
   words of SQLite, and a `TokenizerError` what a tokenizer says that cannot be made or cannot go on.
 
 `Tokenizers` holds functions, so it has no comparison and no hash.
+
+## What differs from SQLite
+
+- **Damage in the index** is an error in a few places where SQLite reads on behind it: a position list that ends within a
+  number, a column that the table does not have, a segment that is named twice, and pages of a doclist index out of
+  order. A step to a later row does not read the lists between, so it can pass damage that the integrity check finds.
+- **A page size above 65516** counts as 65516. SQLite writes leaves there whose size does not go into their header, and
+  cannot read them again.
 
 ## License
 
