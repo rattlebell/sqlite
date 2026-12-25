@@ -1,6 +1,4 @@
-//! Tables of the module `fts5` on a connection that plans SQL, the statements that change them, and what these end
-//! with. The planner does not take a virtual table as the target of a change yet, so `Tables` reads such a statement
-//! itself.
+//! Tables of the module `fts5` on a connection that plans SQL, the statements over them, and what these end with.
 
 use std::fmt::Display;
 use std::sync::{Arc, Mutex};
@@ -11,15 +9,13 @@ use rattlebell__sqlite_fts5::locale::LocaleMark;
 use rattlebell__sqlite_fts5::storage::row::NewRow;
 use rattlebell__sqlite_fts5::storage::Storage;
 use rattlebell__sqlite_fts5::{Fts5, Tokenizer, TokenizerFactory, Tokenizers};
-use rattlebell__sqlite_vm::{
-    CallError, ConflictClause, ConflictResolution, HostStatement, HostedFunction, Instruction, ProgramBuilder,
-    SubtypedValue, VirtualChange,
-};
-use sqlite_planner_tests::support::{Failure, PlannedConnection, MAIN_PATH};
+use rattlebell__sqlite_vm::{CallError, HostStatement, HostedFunction, ProgramBuilder, SubtypedValue};
+use sqlite_planner_tests::support::{Answer, PlannedConnection, MAIN_PATH};
 use sqlite_test_support::pages::quoted;
-use sqlite_vm_tests::support::{
-    define_main, load_all, load_one, push_call, text, ABORT, MALFORMED, NULL, WRITING,
-};
+use sqlite_vm_tests::support::{define_main, push_call, text, MALFORMED, NULL, WRITING};
+
+use crate::support::selects::cursor_number_program;
+use crate::support::statements;
 
 /// The integrity check of `ft`.
 pub const CHECK: &str = "INSERT INTO ft(ft) VALUES('integrity-check')";
@@ -50,9 +46,6 @@ pub fn malformed() -> (i32, &'static str) {
 pub fn told((code, message): (i32, &str)) -> (Option<i32>, String) {
     (Some(code), message.to_string())
 }
-
-/// The names under which a statement of a test changes a table of FTS5.
-const TABLE_NAMES: [&str; 3] = ["ft", "moved", "t"];
 
 /// A connection with FTS5.
 pub struct Tables {
@@ -131,19 +124,26 @@ impl Tables {
         let fts5 = Fts5::new();
         connection.add_modules(fts5.modules());
         fts5.register_functions(connection.schema().functions()).unwrap();
+        let encoding = connection.encoding();
+        connection.set_fallback(move |sql, modules| cursor_number_program(sql, modules, encoding));
         Tables { connection, fts5, working: Arc::default() }
+    }
+
+    /// What comes of the statements of a text, which ends at the first one that fails.
+    pub fn answer(&mut self, text: impl AsRef<[u8]>) -> Answer {
+        statements::run(&mut self.connection, text)
     }
 
     /// Runs statements, none of which may fail.
     pub fn run(&mut self, script: &str) {
-        for statement in script.split(';').map(str::trim) {
-            self.run_statement(statement).unwrap_or_else(|failure| panic!("{}: {:?}", statement, failure));
+        if let Some((start, failure)) = self.answer(script).failure {
+            panic!("{}: {:?}", &script[start..], failure);
         }
     }
 
     /// The result code and the message with which a statement fails, or `None` where it does not.
     pub fn outcome(&mut self, statement: &str) -> Option<(Option<i32>, String)> {
-        self.run_statement(statement).err().map(|failure| (failure.code, failure.message))
+        self.answer(statement).failure.map(|(_, failure)| (failure.code, failure.message))
     }
 
     /// The same for a statement that has to fail.
@@ -156,69 +156,6 @@ impl Tables {
     #[track_caller]
     pub fn expect(&mut self, statement: &str, expected: Option<(i32, &str)>, context: impl Display) {
         assert_eq!(self.outcome(statement), expected.map(told), "{} {}", statement, context);
-    }
-
-    fn run_statement(&mut self, statement: &str) -> Result<(), Failure> {
-        match RowStatement::read(statement) {
-            Some(change) => self.change(&change),
-            None => self.connection.run(statement).failure.map_or(Ok(()), |(_, failure)| Err(failure)),
-        }
-    }
-
-    /// Runs a statement that changes a row of a table of FTS5, as SQLite compiles it.
-    fn change(&mut self, statement: &RowStatement<'_>) -> Result<(), Failure> {
-        let table = self.connection.virtual_table("main", statement.table)?;
-        let declaration = table.declaration().unwrap();
-        let names: Vec<&str> = declaration.columns().iter().map(|column| column.name.as_str()).collect();
-        let assigned = self.assigned_by(&statement.action, &names);
-        let value_of = |name: &str| {
-            let named = assigned.iter().find(|(assigned, _)| assigned == name);
-            named.map(|(_, value)| value.clone())
-        };
-        let columns: Vec<Value> = names.iter().map(|name| value_of(name).unwrap_or(Value::Null)).collect();
-        let key = match statement.action {
-            RowAction::Insert { .. } => Value::Null,
-            RowAction::Update { rowid, .. } | RowAction::Delete { rowid } => self.value(rowid),
-        };
-        let is_last_rowid = matches!(statement.action, RowAction::Insert { .. });
-        self.connection.change(statement.table, statement.resolution, is_last_rowid, |routine| match statement.action {
-            RowAction::Insert { .. } => {
-                let named = value_of("rowid").unwrap_or(Value::Null);
-                let is_given = named != Value::Null;
-                let rowid = load_one(routine, named);
-                if is_given {
-                    routine.push(Instruction::RequireInteger { register: rowid, otherwise: None });
-                }
-                VirtualChange::Insert { rowid, columns: load_all(routine, &columns) }
-            }
-            RowAction::Update { .. } => {
-                let new_key = load_one(routine, value_of("rowid").unwrap_or(key.clone()));
-                let unassigned = (0..names.len()).filter(|column| value_of(names[*column]).is_none()).collect();
-                let key = load_one(routine, key);
-                VirtualChange::Update { key, new_key, columns: load_all(routine, &columns), unassigned }
-            }
-            RowAction::Delete { .. } => VirtualChange::Delete { key: load_one(routine, key) },
-        })
-    }
-
-    /// The values that a statement gives by name.
-    fn assigned_by(&mut self, action: &RowAction<'_>, names: &[&str]) -> Vec<(String, Value)> {
-        match action {
-            RowAction::Insert { names: named, values } => {
-                let named = if named.is_empty() { names.to_vec() } else { named.split(", ").collect() };
-                let values = self.connection.rows(&format!("SELECT {}", values)).remove(0);
-                named.into_iter().map(str::to_string).zip(values).collect()
-            }
-            RowAction::Update { assignments, .. } => {
-                let assignments = assignments.split(", ").map(|assignment| assignment.split_once(" = ").unwrap());
-                assignments.map(|(name, value)| (name.to_string(), self.value(value))).collect()
-            }
-            RowAction::Delete { .. } => Vec::new(),
-        }
-    }
-
-    fn value(&mut self, expression: &str) -> Value {
-        self.connection.rows(&format!("SELECT {}", expression)).remove(0).remove(0)
     }
 
     /// Runs `job` over a storage of `ft` within a statement, which ends as it does. What waits behind the job is
@@ -282,69 +219,5 @@ impl Tables {
             }
         }
         lines
-    }
-}
-
-/// A statement that changes one row of a table of FTS5.
-struct RowStatement<'a> {
-    table: &'a str,
-    resolution: ConflictResolution,
-    action: RowAction<'a>,
-}
-
-/// What it does. A `, ` parts names and assignments alone.
-enum RowAction<'a> {
-    /// `INSERT INTO <table>(<names>) VALUES(<values>)`, with or without the names.
-    Insert { names: &'a str, values: &'a str },
-    /// `UPDATE <table> SET <assignments> WHERE rowid = <rowid>`, of a row that is there.
-    Update { assignments: &'a str, rowid: &'a str },
-    /// `DELETE FROM <table> WHERE rowid = <rowid>`, of a row that is there.
-    Delete { rowid: &'a str },
-}
-
-impl<'a> RowStatement<'a> {
-    /// `None` for any other statement, which the connection runs.
-    fn read(statement: &'a str) -> Option<RowStatement<'a>> {
-        let (verb, rest) = statement.split_once(' ')?;
-        let (resolution, rest) = match rest.strip_prefix("OR ") {
-            Some(rest) => {
-                let (clause, rest) = rest.split_once(' ')?;
-                (resolution_of(clause), rest)
-            }
-            None => (ABORT, rest),
-        };
-        let rest = match verb {
-            "INSERT" => rest.strip_prefix("INTO ")?,
-            "DELETE" => rest.strip_prefix("FROM ")?,
-            "UPDATE" => rest,
-            _ => return None,
-        };
-        let (table, rest) = rest.split_at(rest.find([' ', '('])?);
-        if !TABLE_NAMES.contains(&table) {
-            return None;
-        }
-        let action = match verb {
-            "INSERT" => {
-                let (names, values) = rest.split_once(" VALUES(")?;
-                RowAction::Insert { names: names.trim_matches(['(', ')']), values: values.strip_suffix(')')? }
-            }
-            "DELETE" => RowAction::Delete { rowid: rest.strip_prefix(" WHERE rowid = ")? },
-            _ => {
-                let (assignments, rowid) = rest.strip_prefix(" SET ")?.split_once(" WHERE rowid = ")?;
-                RowAction::Update { assignments, rowid }
-            }
-        };
-        Some(RowStatement { table, resolution, action })
-    }
-}
-
-fn resolution_of(clause: &str) -> ConflictResolution {
-    match clause {
-        "ABORT" => ABORT,
-        "FAIL" => ConflictResolution::Fail(ConflictClause::Fail),
-        "ROLLBACK" => ConflictResolution::Fail(ConflictClause::Rollback),
-        "IGNORE" => ConflictResolution::Ignore,
-        "REPLACE" => ConflictResolution::Replace,
-        _ => panic!("no clause: {}", clause),
     }
 }
