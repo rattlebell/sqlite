@@ -106,6 +106,7 @@ Programs:
   instruction of a routine is one that nothing follows: `Jump`, `EndCoroutine`, `Ignore`, `Fail`, or `Halt`.
 - An `Instruction` has a field for each operand, and its comment names the opcode of SQLite it does the work of.
 - `Program::explain` gives an `ExplainLine` for each instruction, whose `Display` is a line for EXPLAIN.
+  `Program::explain_lines` makes them one by one, since all of them can take far more memory than the program.
 
 The machine:
 
