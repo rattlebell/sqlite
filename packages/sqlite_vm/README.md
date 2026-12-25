@@ -111,7 +111,8 @@ Programs:
 The machine:
 
 - `Machine::new(vfs, main, MachineSettings)` is a connection to one database, given as a `Btree`. `attach` adds another
-  and gives its `DatabaseId`, and `detach` gives it back. `DatabaseId::TEMPORARY` is there from the start.
+  and gives its `DatabaseId`, `attach_copy` adds the one that `VACUUM` fills under an id that the caller names, and
+  `detach` gives either back. `DatabaseId::TEMPORARY` is there from the start.
 - `prepare` takes a program and gives a `StatementId`, for `bind`, `step`, and `row`: `Step::Row` for each row, then
   `Step::Done`, and the step after it begins anew. `reset` ends a run early, and `finalize` forgets the statement.
   Several statements can step in turns.
@@ -170,7 +171,8 @@ a part of a module or what the machine lends to one.
   trigger reaches too: `ChooseRowid` and `RaiseTo` take it.
 - `build` does not always see a handle of another program. It holds numbers alone, so where its builder has the same
   number there and its place exists here, it names what stands at that place. So use a handle in its own program only.
-- The machine picks the record format: `MakeRecord` names none.
+- The machine picks the record format, the oldest of the databases that the program writes: `MakeRecord` names none. A
+  program that writes a database of `attach_copy` takes the format of that one, since all its rows go there.
 - Conflict clauses: `Abort`, `Fail`, and `Rollback` belong to a `Fail`. `IGNORE` and `REPLACE` are jumps and deletes the
   program writes out itself, as in SQLite.
 - `DeleteKey` finds the entry of a row also where a computed column has another value in it than the row gives now, by
@@ -207,7 +209,8 @@ a part of a module or what the machine lends to one.
   `VmError::EncodingDiffers`, as SQLite refuses to attach it.
 - One transaction writes one durable database, and the temporary one beside it. A second durable one is
   `VmError::SeveralDatabasesWritten` before the first lock, because a commit of two needs a super-journal, which
-  `sqlite_pager` does not write.
+  `sqlite_pager` does not write. A database of `attach_copy` does not count here, and is committed first: until the
+  commit of the one it was copied from, nobody misses it.
 - A commit writes the durable database before the temporary one. Where the temporary one fails after that, the answer is
   `VmError::TemporaryLost`: the durable changes stay, and those of the temporary database are gone.
 - A rollback of the whole transaction ends every other running statement that used what it undid. The next step of such
