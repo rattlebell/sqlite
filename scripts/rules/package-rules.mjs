@@ -104,6 +104,27 @@ const buildOtherModulePattern = (modulePaths) =>
 // The modules of each package whose edges are held one by one, by their paths from crate, each with the others it may
 // name. The name core stands for every module below it.
 const packageModules = {
+  sqlite: {
+    'core::column': [],
+    'core::parameter_slots': [],
+    'core::pragma_values': [],
+    'core::row_budget': [],
+    'core::statement_cache': [],
+    'core::transaction_end': [],
+    'core::uri': ['core::pragma_values'],
+    connection: ['core::transaction_end', 'engine', 'error', 'flags', 'limits', 'settings'],
+    engine: ['core', 'error', 'flags', 'limits', 'settings'],
+    error: ['core::parameter_slots', 'core::transaction_end', 'core::uri'],
+    flags: [],
+    from_value: [],
+    limits: [],
+    parameters: ['core::parameter_slots'],
+    row: ['core::column', 'error', 'from_value'],
+    rows: ['connection', 'core::column', 'core::parameter_slots', 'engine', 'error', 'row'],
+    settings: ['core::uri', 'error', 'flags', 'limits'],
+    statement: ['connection', 'core', 'engine', 'error', 'parameters', 'row', 'rows'],
+    transaction: ['connection', 'core', 'engine', 'error'],
+  },
   sqlite_fts5: {
     'core::declaration': ['core::quoting'],
     'core::evaluation': [
@@ -352,6 +373,12 @@ const sourceSearches = [
     isSearchedIn: isCoreFile,
     pattern: /\brattlebell__(?!sqlite_format\b)\w+/gu,
     formatFault: (crateName) => `a core file names the package ${crateName}, not rattlebell__sqlite_format alone`,
+  },
+  {
+    rule: 'rule 7',
+    isSearchedIn: (path) => /^packages\/sqlite\/src\/(?!engine(?:\.rt$|\/))/u.test(path),
+    pattern: /\b(?:Btree|Machine|Pager)\b/gu,
+    formatFault: (typeName) => `a file of sqlite outside of engine names ${typeName}, which the engine alone holds`,
   },
   {
     rule: 'rule 7',
