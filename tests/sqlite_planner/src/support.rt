@@ -10,7 +10,7 @@ mod modules;
 mod tasks;
 mod vacuum;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::{Arc, MutexGuard};
 
@@ -20,18 +20,18 @@ use rattlebell__sqlite_planner::{
     CompiledStatement, PlanError, PlanErrorKind, PlanLine, PlannerSettings, StatementPlan,
 };
 use rattlebell__sqlite_schema::{BoundStatement, PreparedStatement, SchemaError};
-use rattlebell__sqlite_vfs::{LinuxVfs, MemoryVfs, SharedVfs};
+use rattlebell__sqlite_vfs::{LinuxVfs, MemoryVfs, OpenMode, SharedVfs};
 use rattlebell__sqlite_vm::{
     CallError, ConflictResolution, Counters, DatabaseId, Machine, MachineSettings, Program, ProgramBuilder,
     RoutineBuilder, Step, TransactionAction, VirtualChange, VirtualTable, VmError,
 };
 use sqlite_schema_tests::support::TestConnection;
-use sqlite_test_support::databases::try_open_btree;
+use sqlite_test_support::databases::{try_open_btree, try_open_btree_as};
 use sqlite_test_support::files::{plant_file, read_file};
 use sqlite_test_support::pages::in_encoding;
 use sqlite_vm_tests::support::{define_change, integers, put_behind, run_each, Rows, TakeRow};
 
-use compiler::{CompileFailure, Compiler, Run};
+use compiler::{analyzed_databases, CompileFailure, Compiler, Run};
 pub use modules::{ConnectedModules, SharedModule};
 use vacuum::DatabaseFile;
 
@@ -142,6 +142,8 @@ struct ReadyStatement {
 struct Effects {
     /// Whether it reads or writes a database.
     uses_databases: bool,
+    /// The databases whose statistics it writes.
+    analyzed_databases: BTreeSet<DatabaseId>,
     /// Whether it is an ALTER TABLE of a table of the main database.
     alters_main: bool,
     /// Whether it takes back changes of the transaction, which can be some of the schema.
@@ -163,8 +165,7 @@ pub struct PlannedConnection {
 impl PlannedConnection {
     /// Over a file of Linux, with the settings of the shell of SQLite.
     pub fn open(path: &str) -> Result<PlannedConnection, Failure> {
-        let connection =
-            PlannedConnection::over(Arc::new(LinuxVfs), path, NewDatabase::default(), MachineSettings::default())?;
+        let connection = PlannedConnection::over(Arc::new(LinuxVfs), path, NewDatabase::default())?;
         connection.schema().environment.settings.is_defensive = true;
         Ok(connection)
     }
@@ -176,23 +177,20 @@ impl PlannedConnection {
 
     /// Over an empty database in memory, whose first change makes it the new one given.
     pub fn in_memory_as(new_database: NewDatabase) -> PlannedConnection {
-        PlannedConnection::in_memory_with(new_database, MachineSettings::default())
-    }
-
-    /// Over an empty database in memory with texts in UTF-8, where no value has more than `length_limit` bytes.
-    pub fn in_memory_within(length_limit: usize) -> PlannedConnection {
-        let settings = MachineSettings { length_limit, ..MachineSettings::default() };
-        PlannedConnection::in_memory_with(new_in(TextEncoding::Utf8), settings)
-    }
-
-    fn in_memory_with(new_database: NewDatabase, settings: MachineSettings) -> PlannedConnection {
-        PlannedConnection::over(Arc::new(MemoryVfs::new(1, 0)), MAIN_PATH, new_database, settings).unwrap()
+        PlannedConnection::over(Arc::new(MemoryVfs::new(1, 0)), MAIN_PATH, new_database).unwrap()
     }
 
     /// A further connection, over the file at `path` where those of this connection stand: `MAIN_PATH` is the main
     /// database of `in_memory`, and any other path one that a statement can attach. `encoding` is that of an empty one.
     pub fn open_beside(&self, path: &str, encoding: TextEncoding) -> PlannedConnection {
-        PlannedConnection::over(Arc::clone(&self.vfs), path, new_in(encoding), MachineSettings::default()).unwrap()
+        PlannedConnection::over(Arc::clone(&self.vfs), path, new_in(encoding)).unwrap()
+    }
+
+    /// The same for one that may only read the file, which has an encoding.
+    pub fn open_beside_to_read(&self, path: &str) -> PlannedConnection {
+        let (vfs, new_database) = (Arc::clone(&self.vfs), new_in(self.encoding()));
+        let main = try_open_btree_as(Arc::clone(&vfs), path, new_database, OpenMode::ReadOnly).unwrap();
+        PlannedConnection::over_trees(vfs, path, main, new_database).unwrap()
     }
 
     /// The bytes of a file that stands where those of this connection do.
@@ -206,17 +204,22 @@ impl PlannedConnection {
     }
 
     /// `new_database` is what a file without a page becomes.
-    fn over(
+    fn over(vfs: SharedVfs, path: &str, new_database: NewDatabase) -> Result<PlannedConnection, Failure> {
+        let main = open_trees(&vfs, path, new_database)?;
+        PlannedConnection::over_trees(vfs, path, main, new_database)
+    }
+
+    /// The same where `main` are the trees of the file at `path`.
+    fn over_trees(
         vfs: SharedVfs,
         path: &str,
+        mut main: Btree,
         new_database: NewDatabase,
-        settings: MachineSettings,
     ) -> Result<PlannedConnection, Failure> {
-        let mut main = open_trees(&vfs, path, new_database)?;
         let encoding = stored_encoding(&mut main).map_err(VmError::Btree)?.unwrap_or(new_database.encoding);
         let main_file = DatabaseFile { vfs: Arc::clone(&vfs), path: path.to_string() };
         let compiler = Arc::new(Compiler::new(encoding));
-        let mut machine = Machine::new(Arc::clone(&vfs), main, settings);
+        let mut machine = Machine::new(Arc::clone(&vfs), main, MachineSettings::default());
         machine.set_sql_compiler(compiler.clone());
         let files = BTreeMap::from([(DatabaseId::MAIN, main_file)]);
         let mut connection = PlannedConnection { machine, vfs, files, reader_count: 0, compiler };
@@ -354,13 +357,8 @@ impl PlannedConnection {
     /// not take yet.
     pub fn run_by_hand(&mut self, program: Arc<Program>) -> Result<Rows, Failure> {
         let mut rows = Vec::new();
-        self.run_by_hand_into(program, &mut rows)?;
+        self.run_statement(program, Effects { uses_databases: true, ..Effects::default() }, &[], &mut rows)?;
         Ok(rows)
-    }
-
-    /// The same, where the rows that it gave before a failure stay in `rows`.
-    pub fn run_by_hand_into(&mut self, program: Arc<Program>, rows: &mut Rows) -> Result<(), Failure> {
-        self.run_statement(program, Effects { uses_databases: true, ..Effects::default() }, &[], rows)
     }
 
     /// Runs the statement of one change of a virtual table in the main database, whose registers `write` fills.
@@ -411,6 +409,7 @@ impl PlannedConnection {
     fn make_ready(&self, statement: &PreparedStatement) -> Result<ReadyStatement, Failure> {
         let effects = Effects {
             uses_databases: !statement.databases.is_empty(),
+            analyzed_databases: analyzed_databases(&statement.kind),
             // Only ALTER TABLE changes a row of the schema table that is there.
             alters_main: matches!(&statement.kind, BoundStatement::Schema(plan) if plan
                 .databases
@@ -451,6 +450,7 @@ impl PlannedConnection {
             self.schema().environment.settings.defers_foreign_keys = false;
         }
         if done.is_ok() && !effects.rolls_back {
+            self.compiler.read_statistics_again(effects.analyzed_databases);
             // `OP_ParseSchema` in `vdbe.c`: the statement reads what it changed while it runs.
             return self.within_statement(|connection| connection.read_changed_schemas(done, effects.alters_main));
         }
