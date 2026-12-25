@@ -25,6 +25,10 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - run SQL within a statement (#42)
   - `TableFunction` is `HostedFunction`, and `RoutineBuilder::table_call` is `RoutineBuilder::hosted_call`, since such a
     function need not belong to a virtual table: a function of SQL can run programs too.
+- store a real as an integer and fail by damage (#51)
+  - `SubtypedValue` has the new field `is_stored_as_integer`. `From<Value>` sets it to `false`, so write
+    `SubtypedValue { subtype, ..value.into() }`. A function that hands on its argument hands on the field too.
+  - `Failure` has the new variant `Damage`.
 
 ### Features
 
@@ -59,6 +63,11 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `Program::column_count` tell how many columns they have. `Row::to_values` copies one.
   - `Instruction::PageSize` gives the size of the pages of a database, of an empty one the size it gets.
   - `VmError::LockedVirtualTable` is `SQLITE_LOCKED_VTAB`, for a virtual table that takes no change under a scan.
+- store a real as an integer and fail by damage (#51)
+  - `Instruction::StoreAsInteger` lets a record without affinities hold a real as the integer it stands for, as SQLite
+    does with a column of the type REAL in RETURNING.
+  - `Failure::Damage` ends a statement that found the database damaged itself with the new `VmError::DamageFound`,
+    `SQLITE_CORRUPT`, and the message of the program. The transaction goes on behind it.
 
 ### Fixes
 
