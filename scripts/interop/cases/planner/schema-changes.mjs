@@ -772,7 +772,7 @@ const compareBehindStatement = async (session, statement) =>
 
 const compareTopic = async (bench, { statements, setup = [] }, options) =>
 {
-  const session = await openInspectedSession(bench);
+  const session = await openInspectedSession(bench, 'planner');
   await startDatabase(session, { ...options, setup: setup });
   const differences = [];
 
@@ -789,9 +789,9 @@ const compareTopic = async (bench, { statements, setup = [] }, options) =>
 // compared only behind that table, since the package writes it with the header.
 const compareFirstTable = async (bench) =>
 {
-  const session = await openInspectedSession(bench);
+  const session = await openInspectedSession(bench, 'planner');
   await expectAnswer(session.sqlite, `.open --new ${SQLITE_DATABASE}`, '');
-  await expectAnswer(session.planner, `open ${PACKAGE_DATABASE}`, 'ok');
+  await expectAnswer(session.packageProgram, `open ${PACKAGE_DATABASE}`, 'ok');
   const written = await compareStatement(session, 'BEGIN IMMEDIATE; COMMIT');
   expectNoDifferences(written.differences);
   assert.deepEqual(await loadSchemaFormats(session), ['schema format 0', 'schema format 0']);
@@ -806,8 +806,8 @@ const buildDatabase = (random) =>
   return { setup: [], options: { autoVacuum: random.pickFrom(autoVacuumModes) }, enforcesKeys: isPicked(random, 2) };
 };
 
-// The next statement that the planner takes. What it lacks is mostly in the steps of a trigger, such as a join.
-const buildTakenStatement = async (session, random, state) =>
+// The next statement that the package takes. What it lacks is mostly in the steps of a trigger, such as a join.
+export const buildTakenStatement = async (session, random, state) =>
 {
   let text = buildSessionStatement(random, state);
 
@@ -821,8 +821,6 @@ const buildTakenStatement = async (session, random, state) =>
 
 const openDatabase = async (session, { random, database: { options: { autoVacuum }, enforcesKeys } }) =>
 {
-  // The package takes a name in double quotes that nothing has for a string, which the shell does only if told to.
-  await session.sqlite.ask('.dbconfig dqs_ddl on\n.dbconfig dqs_dml on');
   await compareStatement(session, `PRAGMA foreign_keys = ${enforcesKeys}`);
   const settings = `auto_vacuum ${autoVacuum}, foreign keys ${enforcesKeys ? 'on' : 'off'}`;
   const run = [];
@@ -848,6 +846,18 @@ const openDatabase = async (session, { random, database: { options: { autoVacuum
   };
 };
 
+// As random-sessions.mjs has a kind. The cases of the commands connection run it too.
+export const schemaChangeSessionKind = {
+  name: 'changes of the schema',
+  unit: 'database',
+  databaseCount: 17,
+  statementCount: 40,
+  fewestTaken: 0.4,
+  buildDatabase: buildDatabase,
+  openKindSession: openInspectedSession,
+  openDatabase: openDatabase,
+};
+
 export const plannerSchemaChangeCases = [
   { name: 'planner schema changes: the first table of a file with a header', run: compareFirstTable },
   ...createTopicCases({
@@ -857,16 +867,5 @@ export const plannerSchemaChangeCases = [
     check: (bench, topic, { encoding }) =>
       compareTopic(bench, topic, { encoding: encoding, autoVacuum: topic.autoVacuum }),
   }),
-  ...createSessionCases([
-    {
-      name: 'changes of the schema',
-      unit: 'database',
-      databaseCount: 17,
-      statementCount: 40,
-      fewestTaken: 0.4,
-      buildDatabase: buildDatabase,
-      openSession: openInspectedSession,
-      openDatabase: openDatabase,
-    },
-  ]),
+  ...createSessionCases({ commandSet: 'planner', firstSeed: 0, kinds: [schemaChangeSessionKind] }),
 ];

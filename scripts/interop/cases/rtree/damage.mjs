@@ -129,15 +129,18 @@ const openDatabase = async (session, { random, database: { table } }) =>
   };
 };
 
-export const rtreeDamageCases = createSessionCases([
-  {
-    commandSet: 'rtree',
-    name: 'statements over damaged trees',
-    unit: 'tree',
-    databaseCount: 100,
-    statementCount: 12,
-    fewestTaken: 0.4,
-    buildDatabase: buildDatabase,
-    openDatabase: openDatabase,
-  },
-]);
+export const rtreeDamageCases = createSessionCases({
+  commandSet: 'rtree',
+  firstSeed: 0,
+  kinds: [
+    {
+      name: 'statements over damaged trees',
+      unit: 'tree',
+      databaseCount: 100,
+      statementCount: 12,
+      fewestTaken: 0.4,
+      buildDatabase: buildDatabase,
+      openDatabase: openDatabase,
+    },
+  ],
+});

@@ -231,7 +231,7 @@ const findFileDifferences = async (session, sqliteFile, packageFile) =>
 
 const compareCopies = async (bench, { statements = [], ...database }, options) =>
 {
-  const session = await openInspectedSession(bench);
+  const session = await openInspectedSession(bench, 'planner');
   await startDatabase(session, { ...options, ...database });
   // Without it sqlite3 leaves what a page held before between its cells, where the package writes zeros.
   await expectAnswer(session.sqlite, 'PRAGMA secure_delete = ON;', '1');

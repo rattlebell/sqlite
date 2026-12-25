@@ -11,7 +11,7 @@ import {
   normalizeShownText, statementToHex,
 } from '../syntax/questions.mjs';
 import { createTopicCases } from '../topics.mjs';
-import { parseLoggedCode } from './logged-codes.mjs';
+import { parseLoggedCode, parseRefusalCode } from './logged-codes.mjs';
 import { formatPlan } from './plan-lines.mjs';
 import { normalizeRow, parseQuotedRows } from './quoted-rows.mjs';
 
@@ -30,33 +30,60 @@ const LOG_FILE = 'log.txt';
 // Where a file stands that a session names, in the folder of the bench.
 export const toSessionPath = (bench, name) => join(dirname(bench.databasePath), name);
 
-const openSession = async (bench, sqlite, commandSet) =>
-{
-  await expectAnswer(sqlite, '.mode quote --limits off\n.headers off\n.explain off', '');
+// Has a shell of sqlite3 show its rows as askSqlite reads them.
+const showReadableRows = (sqlite) =>
+  expectAnswer(sqlite, '.mode quote --limits off\n.headers off\n.explain off', '');
 
-  return { bench: bench, sqlite: sqlite, planner: bench.startTestProgram(commandSet) };
+// A sqlite3 whose rows askSqlite reads, on the file of a name.
+export const startSessionSqlite = async (bench, databaseName) =>
+{
+  const sqlite = bench.startSqlite({ databaseName: databaseName });
+  await showReadableRows(sqlite);
+
+  return sqlite;
 };
 
-// commandSet is planner, or another set of the test program that has the commands of that one.
-export const openPlannerSession = (bench, commandSet = 'planner') =>
-  openSession(bench, bench.startSqlite(), commandSet);
+const openSessionBeside = async (bench, sqlite, commandSet) =>
+{
+  await showReadableRows(sqlite);
+
+  return { bench: bench, sqlite: sqlite, packageProgram: bench.startTestProgram(commandSet) };
+};
+
+// commandSet is the one of those that share tests/src/interop/statement_operations.rt that runs the statements of the
+// package: planner, connection, fts5, or rtree.
+export const openSession = (bench, commandSet) => openSessionBeside(bench, bench.startSqlite(), commandSet);
 
 // The same beside the sqlite3 whose ANALYZE writes samples, and which plans by them.
-export const openSamplingSession = (bench, commandSet = 'planner') =>
-  openSession(bench, bench.startSamplingSqlite(), commandSet);
+export const openSamplingSession = (bench, commandSet) =>
+  openSessionBeside(bench, bench.startSamplingSqlite(), commandSet);
 
 // Lines of the shell by which sqlite3 goes without what the package does not do yet, since each of them can take
 // another loop, show another line, or compute a call that fails: the constants of equalities in the other terms, and
-// EXISTS as a join.
-const settings = ['.testctrl optimizations -PropagateConst -ExistsToJoin'];
+// EXISTS as a join. The last two have it take a name in double quotes that nothing has for a string, as the library and
+// the package do and the shell not.
+const settings = [
+  '.testctrl optimizations -PropagateConst -ExistsToJoin',
+  '.dbconfig dqs_ddl on',
+  '.dbconfig dqs_dml on',
+];
+
+// Has a sqlite3 of a session leave its file for another one, by a connection of its own with the settings above.
+export const openSqliteFile = async (sqlite, databaseName) =>
+{
+  // The shell shows some settings again.
+  const commands = [`.open ${databaseName}`, `.output ${OUTPUT_FILE}`, ...settings, '.output'];
+  await expectAnswer(sqlite, commands.join('\n'), '');
+};
 
 // Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each. Beside
-// the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends, and
-// writesShadowTables whether setup changes the tables that a virtual table keeps, as only damage does.
+// the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends,
+// isWalMode whether it is in WAL mode, and writesShadowTables whether setup changes the tables that a virtual table
+// keeps, as only damage does.
 export const startDatabase = async (session, options = {}) =>
 {
-  const { isOldFormat = false, writesShadowTables = false, setup = [], ...layout } = options;
-  const { bench, sqlite, planner } = session;
+  const { isOldFormat = false, isWalMode = false, writesShadowTables = false, setup = [], ...layout } = options;
+  const { bench, sqlite, packageProgram } = session;
   await expectAnswer(sqlite, `.open --new ${SQLITE_DATABASE}`, '');
   await applyLayout(sqlite, { ...plainLayout, ...layout });
 
@@ -72,13 +99,17 @@ export const startDatabase = async (session, options = {}) =>
 
   // The empty table goes, but the file then has its encoding, also with an empty setup.
   const written = ['BEGIN;', 'CREATE TABLE made(a);', 'DROP TABLE made;', ...setup.map((sql) => `${sql};`), 'COMMIT;'];
-  const commands = ['PRAGMA synchronous = OFF;', ...written, `.open ${SQLITE_DATABASE}`];
-  await expectAnswer(sqlite, commands.join('\n'), '');
-  // The shell shows some settings again.
-  await expectAnswer(sqlite, [`.output ${OUTPUT_FILE}`, ...settings, '.output'].join('\n'), '');
+  await expectAnswer(sqlite, ['PRAGMA synchronous = OFF;', ...written].join('\n'), '');
+
+  if (isWalMode)
+  {
+    await expectAnswer(sqlite, 'PRAGMA journal_mode = wal;', "'wal'");
+  }
+
+  await openSqliteFile(sqlite, SQLITE_DATABASE);
 
   await bench.copyDatabase(PACKAGE_DATABASE);
-  await expectAnswer(planner, `open ${PACKAGE_DATABASE}`, 'ok');
+  await expectAnswer(packageProgram, `open ${PACKAGE_DATABASE}`, 'ok');
 };
 
 // The rows go to a file, since the answer of a live program is read by lines and as UTF-8. Errors stay in the answer.
@@ -97,11 +128,11 @@ export const askSqlite = async ({ bench, sqlite }, statement) =>
     return { rows: parseQuotedRows(output), failure: null };
   }
 
-  const stage = /^Parse error/u.test(shown) ? 'preparing' : 'running';
+  const failed = /^Parse error/u.test(shown)
+    ? { stage: 'preparing', code: parseRefusalCode(log) }
+    : { stage: 'running', code: parseLoggedCode(log, answer.message) };
 
-  const code = parseLoggedCode(log, answer.message);
-
-  return { rows: parseQuotedRows(output), failure: { ...answer, stage: stage, code: code } };
+  return { rows: parseQuotedRows(output), failure: { ...answer, ...failed } };
 };
 
 const parsePackageFailure = (statement, [stage, start, offset, code, message]) =>
@@ -134,9 +165,9 @@ const bindParameters = async ({ sqlite }, parameters) =>
   await expectAnswer(sqlite, ['.parameter clear', '.parameter init', ...commands].join('\n'), '');
 };
 
-const askPackage = async ({ planner }, statement, parameters) =>
+const askPackage = async ({ packageProgram }, statement, parameters) =>
 {
-  const answer = await askForValue(planner, `run ${formatOperands(statement, parameters)}`);
+  const answer = await askForValue(packageProgram, `run ${formatOperands(statement, parameters)}`);
   const [, rows, ...failure] = answer.split(' ');
 
   return {
@@ -147,9 +178,9 @@ const askPackage = async ({ planner }, statement, parameters) =>
 
 // The plan of a statement of the package, or null where it has none: where the package refuses it, which its run shows
 // too, and where several statements stand in the text, of which sqlite3 would run all behind the first one.
-const askPackageForPlan = async ({ planner }, statement, parameters) =>
+const askPackageForPlan = async ({ packageProgram }, statement, parameters) =>
 {
-  const answer = await askForValue(planner, `plan ${formatOperands(statement, parameters)}`);
+  const answer = await askForValue(packageProgram, `plan ${formatOperands(statement, parameters)}`);
   const [state, tail, lines] = answer.split(' ');
 
   if (state !== 'lines' || statement.slice(Number(tail)).trim() !== '')
@@ -166,9 +197,9 @@ const askPackageForPlan = async ({ planner }, statement, parameters) =>
 };
 
 // What the package says is missing in it for a statement, or an empty text where it can prepare it or refuses it.
-export const askForMissingPart = async ({ planner }, statement) =>
+export const askForMissingPart = async ({ packageProgram }, statement) =>
 {
-  const answer = await askForValue(planner, `plan ${statementToHex(statement)}`);
+  const answer = await askForValue(packageProgram, `plan ${statementToHex(statement)}`);
   const [stage, , , , message] = answer.split(' ');
 
   return stage === 'unsupported' ? decodeHex(message) : '';
@@ -224,10 +255,13 @@ const formatFailure = (failure) =>
 
 const findFailureDifference = (sqliteFailure, packageFailure) =>
 {
-  // sqlite3 logs no code for some failures, such as a lock of another connection.
-  const isCodeKnown = sqliteFailure === null || sqliteFailure.code !== null;
-  const known = isCodeKnown || packageFailure === null ? packageFailure : { ...packageFailure, code: null };
-  const [sqliteText, packageText] = [sqliteFailure, known].map(formatFailure);
+  const failures = [sqliteFailure, packageFailure];
+  // sqlite3 logs no code for some failures, such as a lock of another connection, and the commands planner have none for
+  // a statement that is refused.
+  const isCodeMissing = failures.some((failure) => failure?.code === null);
+  const [sqliteText, packageText] = failures
+    .map((failure) => (isCodeMissing && failure !== null ? { ...failure, code: null } : failure))
+    .map(formatFailure);
 
   return sqliteText === packageText ? [] : [`sqlite3 ${sqliteText}\nthe package ${packageText}`];
 };
@@ -248,6 +282,15 @@ const findFirstRowDifference = (sqliteRows, packageRows) =>
   return findRowDifferences(subject, rows, 'UTF-8');
 };
 
+// The differences of two answers, as askSqlite and askPackage give them.
+export const findAnswerDifferences = (sqliteAnswer, otherAnswer) =>
+{
+  return [
+    ...findFailureDifference(sqliteAnswer.failure, otherAnswer.failure),
+    ...findFirstRowDifference(sqliteAnswer.rows, otherAnswer.rows),
+  ];
+};
+
 const findPlanDifference = async (session, statement, parameters) =>
 {
   // sqlite3 carries out some pragmas while it prepares them, also behind EXPLAIN QUERY PLAN.
@@ -265,10 +308,17 @@ const findPlanDifference = async (session, statement, parameters) =>
   return sqliteLines === packageLines ? [] : [`sqlite3 plans\n${sqliteLines}\nthe package plans\n${packageLines}`];
 };
 
-const findCounterDifference = async ({ sqlite, planner }, toComparedCounters) =>
+const findCounterDifference = async ({ sqlite, packageProgram }, toComparedCounters) =>
 {
   const sqliteLine = await sqlite.ask('SELECT changes(), total_changes(), last_insert_rowid();');
-  const packageLine = await askForValue(planner, 'counters');
+
+  // A schema that cannot be read is in the way of every query, and the package is asked for them by no query.
+  if (/^Parse error/u.test(sqliteLine))
+  {
+    return [];
+  }
+
+  const packageLine = await askForValue(packageProgram, 'counters');
   const [counters, packageCounters] = [sqliteLine.split(','), packageLine.split('|')]
     .map((given) => toComparedCounters(given).join());
 
@@ -312,8 +362,10 @@ export const compareStatement = async (
   const expectedFailure =
     sqliteAnswer.failure === null ? null : adaptFailure(sqliteAnswer.failure, packageAnswer.failure);
   const differences = [
-    ...findFailureDifference(expectedFailure, packageAnswer.failure),
-    ...findFirstRowDifference(toComparedRows(sqliteAnswer.rows), toComparedRows(packageAnswer.rows)),
+    ...findAnswerDifferences(
+      { rows: toComparedRows(sqliteAnswer.rows), failure: expectedFailure },
+      { rows: toComparedRows(packageAnswer.rows), failure: packageAnswer.failure },
+    ),
     ...planDifference,
     ...(hasParameters ? [] : await findCounterDifference(session, toComparedCounters)),
   ];
@@ -383,13 +435,9 @@ export const findDifferences = async (session, statements) =>
 };
 
 // Holds the package to sqlite3 for statements that run one behind the other over one database. open opens the session
-// with commandSet, that of openPlannerSession, and the other options are those of startDatabase, such as the encoding
-// and the setup.
-export const compareStatements = async (
-  bench,
-  statements,
-  { open = openPlannerSession, commandSet, ...options } = {},
-) =>
+// with commandSet, as openSession does, and the other options are those of startDatabase, such as the encoding and the
+// setup.
+export const compareStatements = async (bench, commandSet, statements, { open = openSession, ...options } = {}) =>
 {
   const session = await open(bench, commandSet);
   await startDatabase(session, options);
@@ -410,7 +458,7 @@ const expectKnownKeys = (topic) =>
 
 // Cases for topics, each { name, setup, statements, options }, in which nothing is random. options, which a topic can
 // lack, are further ones of startDatabase. open opens the session of each.
-export const createStatementCases = (commandSet, topics, open = openPlannerSession) =>
+export const createStatementCases = (commandSet, topics, open = openSession) =>
 {
   topics.forEach(expectKnownKeys);
 
@@ -419,13 +467,7 @@ export const createStatementCases = (commandSet, topics, open = openPlannerSessi
     firstSeed: 0,
     topics: topics,
     check: (bench, { setup, statements, options }, { encoding }) =>
-      compareStatements(bench, statements, {
-        ...options,
-        open: open,
-        commandSet: commandSet,
-        encoding: encoding,
-        setup: setup,
-      }),
+      compareStatements(bench, commandSet, statements, { ...options, open: open, encoding: encoding, setup: setup }),
   });
 };
 

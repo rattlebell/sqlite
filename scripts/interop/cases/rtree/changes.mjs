@@ -67,15 +67,18 @@ const openDatabase = async (session, { random, database: { table, firstStatement
   };
 };
 
-export const rtreeChangeCases = createSessionCases([
-  {
-    commandSet: 'rtree',
-    name: 'changes and queries',
-    unit: 'tree',
-    databaseCount: 60,
-    statementCount: 40,
-    fewestTaken: 0.6,
-    buildDatabase: buildDatabase,
-    openDatabase: openDatabase,
-  },
-]);
+export const rtreeChangeCases = createSessionCases({
+  commandSet: 'rtree',
+  firstSeed: 0,
+  kinds: [
+    {
+      name: 'changes and queries',
+      unit: 'tree',
+      databaseCount: 60,
+      statementCount: 40,
+      fewestTaken: 0.6,
+      buildDatabase: buildDatabase,
+      openDatabase: openDatabase,
+    },
+  ],
+});
