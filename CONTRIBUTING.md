@@ -8,10 +8,10 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 ## The rules of a package
 
 1. **A plain Rattle root, the code in dialect modules.** `src/lib.rt` is plain Rattle and holds only the crate doc,
-   `mod` lines, and `pub use` lines; rule 7 names the one module that may be public. Every other module starts with
-   `#![dialect(Rust)]`. A plain root keeps the crate confined, so it can do no IO; the dialect keeps overflow, index,
-   and cast checked at run time, which leaves no proof goal. Every function is therefore partial, and the package README
-   says so in one line.
+   `mod` lines, and `pub use` lines; a module is public only under `#[doc(hidden)]`, as rule 7 describes. Every other
+   module starts with `#![dialect(Rust)]`. A plain root keeps the crate confined, so it can do no IO; the dialect keeps
+   overflow, index, and cast checked at run time, which leaves no proof goal. Every function is therefore partial, and
+   the package README says so in one line.
 
    A database reads and writes files, so one file differs from `fundamentals`: `packages/sqlite_vfs/src/linux.rt`, the
    implementation of the file system trait over Linux, marks its functions `#[unconfined]`. Everything above the trait
@@ -76,7 +76,7 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    but the values that `plannerVmNames` in `scripts/rules/package-rules.mjs` lists.
 
    In `sqlite_planner` and in `sqlite_fts5` each module names only the others that `packageModules` in that file lists
-   for it, by paths from `crate::` alone, and a new module gets a row there.
+   for it, by paths from `crate::` alone, and a new module gets a row there. The rows of a package form no cycle.
 
    The tests of a package are a crate of their own, so a package whose decisions they test writes `#[doc(hidden)]` and
    `pub mod core;` in its root. That module is no part of the API: the README of the package does not list it, and a
@@ -84,8 +84,8 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    would miss it; `scripts/check.sh` holds that too.
 
    A module outside the core can be one that the tests drive by itself too, since it works over the types of a sibling,
-   as `plan` and `storage` in `sqlite_fts5` do over those of `sqlite_vm`. `testedModules` in the same file lists these,
-   and the root shows them as it shows the core.
+   as `plan` and `storage` in `sqlite_fts5` do over those of `sqlite_vm`. The root shows it as it shows the core, and no
+   other package names it either.
 
 Every public item has a doc comment. A package that depends on a sibling takes it by path and by version, such as
 `{ "path": "../sqlite_format", "version": "^0.1.0" }`, since a publish needs the version.

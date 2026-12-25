@@ -103,78 +103,125 @@ const buildOtherModulePattern = (modulePaths) =>
 };
 
 // The modules of each package whose edges are held one by one, by their paths from crate, each with the others it may
-// name.
+// name. The name core stands for every module below it.
 const packageModules = {
-  sqlite_fts5: [
-    { path: 'core::declaration', namedPaths: ['core::quoting'] },
+  sqlite_fts5: {
+    'core::declaration': ['core::quoting'],
+    'core::evaluation': [
+      ...['core::declaration', 'core::failure', 'core::index', 'core::position', 'core::query', 'core::store'],
+      'core::tokenizer',
+    ],
+    'core::failure': ['core::store'],
+    'core::index': [
+      ...['core::declaration', 'core::failure', 'core::numbers', 'core::position', 'core::settings'],
+      'core::store',
+    ],
+    'core::numbers': [],
+    'core::position': ['core::numbers'],
+    'core::query': ['core::declaration', 'core::position', 'core::quoting', 'core::tokenizer'],
+    'core::quoting': [],
+    'core::settings': ['core::quoting'],
+    'core::sizes': ['core::numbers'],
+    'core::store': [],
+    'core::tokenizer': [],
+    auxiliary: ['core', 'current_match', 'failure'],
+    current_match: ['core', 'failure', 'lent', 'locale', 'open_table', 'shadow', 'storage'],
+    cursor: [
+      ...['auxiliary', 'core', 'current_match', 'failure', 'locale', 'open_table', 'plan', 'registry', 'shadow'],
+      'storage',
+    ],
+    failure: ['core'],
+    lent: [],
+    locale: ['failure'],
+    module: ['auxiliary', 'core', 'locale', 'plan', 'registry', 'storage', 'table'],
+    open_table: ['core', 'lent', 'locale', 'storage'],
+    plan: ['core::declaration', 'core::tokenizer'],
+    registry: ['auxiliary', 'core', 'current_match', 'locale', 'open_table'],
+    shadow: ['core', 'failure'],
+    storage: ['core', 'failure', 'locale', 'shadow'],
+    table: ['core', 'cursor', 'failure', 'open_table', 'plan', 'registry', 'storage', 'writer'],
+    writer: ['core', 'failure', 'open_table', 'shadow', 'storage'],
+  },
+  sqlite_planner: {
+    access: ['cost', 'environment', 'error', 'expression', 'plan'],
+    choose: ['access', 'depth', 'environment', 'error', 'expression', 'plan', 'rewrite'],
+    cost: [],
+    depth: ['error'],
+    environment: ['cost', 'error'],
+    error: [],
+    expression: ['error'],
+    plan: ['expression'],
+    rewrite: ['error', 'expression'],
+    write: ['depth', 'error', 'expression', 'plan'],
+  },
+};
+
+// The first cycle among the rows of one package, from a module back to itself, or null.
+const findModuleCycle = (modules) =>
+{
+  const modulePaths = Object.keys(modules);
+  const cycleFreePaths = new Set();
+
+  const findCycleFrom = (path, callerPaths) =>
+  {
+    if (callerPaths.includes(path))
     {
-      path: 'core::evaluation',
-      namedPaths: [
-        ...['core::declaration', 'core::failure', 'core::index', 'core::position', 'core::query', 'core::store'],
-        'core::tokenizer',
-      ],
-    },
-    { path: 'core::failure', namedPaths: ['core::store'] },
+      return [...callerPaths.slice(callerPaths.indexOf(path)), path];
+    }
+
+    if (cycleFreePaths.has(path))
     {
-      path: 'core::index',
-      namedPaths: [
-        ...['core::declaration', 'core::failure', 'core::numbers', 'core::position', 'core::settings'],
-        ...['core::store'],
-      ],
-    },
-    { path: 'core::numbers', namedPaths: [] },
-    { path: 'core::position', namedPaths: ['core::numbers'] },
+      return null;
+    }
+
+    const calledPaths = modules[path].flatMap((name) =>
+      modulePaths.filter((modulePath) => modulePath === name || modulePath.startsWith(`${name}::`)),
+    );
+
+    for (const calledPath of calledPaths)
     {
-      path: 'core::query',
-      namedPaths: ['core::declaration', 'core::position', 'core::quoting', 'core::tokenizer'],
-    },
-    { path: 'core::quoting', namedPaths: [] },
-    { path: 'core::settings', namedPaths: ['core::quoting'] },
-    { path: 'core::sizes', namedPaths: ['core::numbers'] },
-    { path: 'core::store', namedPaths: [] },
-    { path: 'core::tokenizer', namedPaths: [] },
-    { path: 'auxiliary', namedPaths: ['core', 'current_match', 'failure'] },
+      const cycle = findCycleFrom(calledPath, [...callerPaths, path]);
+
+      if (cycle !== null)
+      {
+        return cycle;
+      }
+    }
+
+    cycleFreePaths.add(path);
+
+    return null;
+  };
+
+  for (const path of modulePaths)
+  {
+    const cycle = findCycleFrom(path, []);
+
+    if (cycle !== null)
     {
-      path: 'current_match',
-      namedPaths: ['core', 'failure', 'lent', 'locale', 'open_table', 'shadow', 'storage'],
-    },
-    {
-      path: 'cursor',
-      namedPaths: [
-        ...['auxiliary', 'core', 'current_match', 'failure', 'locale', 'open_table', 'plan', 'registry', 'shadow'],
-        'storage',
-      ],
-    },
-    { path: 'failure', namedPaths: ['core'] },
-    { path: 'lent', namedPaths: [] },
-    { path: 'locale', namedPaths: ['failure'] },
-    {
-      path: 'module',
-      namedPaths: ['auxiliary', 'core', 'locale', 'plan', 'registry', 'storage', 'table'],
-    },
-    { path: 'open_table', namedPaths: ['core', 'lent', 'locale', 'storage'] },
-    { path: 'plan', namedPaths: ['core::declaration', 'core::tokenizer'] },
-    { path: 'registry', namedPaths: ['auxiliary', 'core', 'current_match', 'locale', 'open_table'] },
-    { path: 'shadow', namedPaths: ['core', 'failure'] },
-    { path: 'storage', namedPaths: ['core', 'failure', 'locale', 'shadow'] },
-    {
-      path: 'table',
-      namedPaths: ['core', 'cursor', 'failure', 'open_table', 'plan', 'registry', 'storage', 'writer'],
-    },
-    { path: 'writer', namedPaths: ['core', 'failure', 'locale', 'open_table', 'shadow', 'storage'] },
-  ],
-  sqlite_planner: [
-    { path: 'access', namedPaths: ['cost', 'environment', 'error', 'expression', 'plan'] },
-    { path: 'choose', namedPaths: ['access', 'depth', 'environment', 'error', 'expression', 'plan', 'rewrite'] },
-    { path: 'cost', namedPaths: [] },
-    { path: 'depth', namedPaths: ['error'] },
-    { path: 'environment', namedPaths: ['cost', 'error'] },
-    { path: 'error', namedPaths: [] },
-    { path: 'expression', namedPaths: ['error'] },
-    { path: 'plan', namedPaths: ['expression'] },
-    { path: 'rewrite', namedPaths: ['error', 'expression'] },
-    { path: 'write', namedPaths: ['depth', 'error', 'expression', 'plan'] },
-  ],
+      return cycle;
+    }
+  }
+
+  return null;
+};
+
+export const findCycleBreaches = (packageName, modules) =>
+{
+  const cycle = findModuleCycle(modules);
+
+  if (cycle === null)
+  {
+    return [];
+  }
+
+  return [
+    formatBreach(
+      'rule 7',
+      'scripts/rules/package-rules.mjs',
+      `the rows of ${packageName} in packageModules form the cycle ${cycle.join(' -> ')}`,
+    ),
+  ];
 };
 
 // What a file of sqlite_planner outside of write may name of sqlite_vm: values, and nothing a program is made of.
@@ -209,26 +256,36 @@ const findFileModule = (path) =>
   return { packageName: names.packageName, path: names.path.replace('/', '::') };
 };
 
-const isFileOfModule = (path, packageName, modulePath) =>
+const findModuleEdgeBreaches = (path, code) =>
 {
   const fileModule = findFileModule(path);
 
-  return fileModule?.packageName === packageName && fileModule.path === modulePath;
-};
-
-const moduleEdgeSearches = Object.entries(packageModules).flatMap(([packageName, modules]) =>
-  modules.map((module) =>
+  if (fileModule === null)
   {
-    const modulePaths = [module.path, ...module.namedPaths];
+    return [];
+  }
 
-    return {
-      rule: 'rule 7',
-      isSearchedIn: (path) => isFileOfModule(path, packageName, module.path),
-      pattern: buildOtherModulePattern(modulePaths),
-      formatFault: () => `${module.path} of ${packageName} names crate other than in a path to ${modulePaths.join(', ')}`,
-    };
-  }),
-);
+  const modules = packageModules[fileModule.packageName];
+
+  if (!Object.hasOwn(modules, fileModule.path))
+  {
+    return [
+      formatBreach(
+        'rule 7',
+        formatPlace(path, code, 0),
+        'packageModules in scripts/rules/package-rules.mjs lacks the module of this file',
+      ),
+    ];
+  }
+
+  const modulePaths = [fileModule.path, ...modules[fileModule.path]];
+  const fault =
+    `${fileModule.path} of ${fileModule.packageName} names crate other than in a path to ${modulePaths.join(', ')}`;
+
+  return Array.from(code.matchAll(buildOtherModulePattern(modulePaths)), (match) =>
+    formatBreach('rule 7', formatPlace(path, code, match.index), fault),
+  );
+};
 
 // What no code of the files isSearchedIn takes may hold; formatFault takes the text the pattern found.
 const sourceSearches = [
@@ -264,56 +321,68 @@ const sourceSearches = [
   },
   {
     rule: 'rule 7',
-    isSearchedIn: (path) => path.startsWith('packages/'),
-    // A path into core, core in a list, and another name for the crate, below which core would not be found.
-    pattern: /\brattlebell__\w+\s*(?:as\b|::\s*(?:core\b|\{(?:[^;]*?[\s,{])?(?:core\b|self\s+as\b)))/gu,
-    formatFault: () => 'a package reaches the core of another one, which is no part of its API',
-  },
-  {
-    rule: 'rule 7',
     isSearchedIn: (path) => path.startsWith('packages/sqlite_schema/src/') && path !== SCHEMA_READING_FILE_PATH,
     pattern: /\brattlebell__sqlite_btree\b/gu,
     formatFault: () => `a file of sqlite_schema beside ${SCHEMA_READING_FILE_PATH} names rattlebell__sqlite_btree`,
   },
-  ...moduleEdgeSearches,
   {
     rule: 'rule 7',
     isSearchedIn: (path) =>
     {
       const fileModule = findFileModule(path);
 
-      return (
-        fileModule !== null && packageModules[fileModule.packageName].every((module) => module.path !== fileModule.path)
-      );
+      return fileModule?.packageName === 'sqlite_planner' && fileModule.path !== 'write';
     },
-    // Once, at the start of the file.
-    pattern: /^/gu,
-    formatFault: () => 'packageModules in scripts/rules/package-rules.mjs lacks the module of this file',
-  },
-  {
-    rule: 'rule 7',
-    isSearchedIn: (path) =>
-      findFileModule(path)?.packageName === 'sqlite_planner' && !isFileOfModule(path, 'sqlite_planner', 'write'),
     pattern: buildOtherVmNamePattern(),
     formatFault: (crateName) =>
       `a file outside of write names more of ${crateName} than ${plannerVmNames.join(', ')}, each alone or in one list`,
   },
 ];
 
-// The modules of each package beside its core that work over the types of a sibling, so that they stand outside the core,
-// and that its root may show to the tests as it shows the core.
-const testedModules = { sqlite_fts5: ['locale', 'plan', 'shadow', 'storage'] };
+const rootPathPattern = /^packages\/(?<packageName>[^/]+)\/src\/lib\.rt$/u;
+
+const hiddenModulePattern = /#\[doc\(hidden\)\]\s*pub\s+mod\s+(?<moduleName>\w+)\s*;/gu;
+
+// A path into a hidden public module, such a module in a list, and another name for the crate, below which the module
+// would not be found.
+const buildHiddenModuleReachSource = (packageNameSource, moduleNames) =>
+{
+  const name = `(?:${moduleNames.join('|')})\\b`;
+
+  return `${packageNameSource}\\b\\s*(?:as\\b|::\\s*(?:${name}|\\{(?:[^;]*?[\\s,{])?(?:${name}|self\\s+as\\b)))`;
+};
+
+// The core counts as hidden in every package, also in one whose root is not among the files.
+const buildHiddenModuleSearch = (files) =>
+{
+  const packageSources = files
+    .filter((file) => rootPathPattern.test(file.path))
+    .map((file) =>
+    {
+      const hiddenModules = blankCommentsAndLiterals(file.text).matchAll(hiddenModulePattern);
+      const moduleNames = Array.from(hiddenModules, (match) => match.groups.moduleName);
+
+      return buildHiddenModuleReachSource(rootPathPattern.exec(file.path).groups.packageName, ['core', ...moduleNames]);
+    });
+  const reachSources = [...packageSources, buildHiddenModuleReachSource('\\w+', ['core'])];
+
+  return {
+    rule: 'rule 7',
+    isSearchedIn: (path) => path.startsWith('packages/'),
+    pattern: new RegExp(`\\b${CRATE_NAME_PREFIX}(?:${reachSources.join('|')})`, 'gu'),
+    formatFault: () => 'a package reaches a hidden module of another one, such as its core, which is no part of its API',
+  };
+};
+
+const allowedRootLinesPattern = new RegExp(
+  `^(?:\\s*(?:mod\\s+\\w+\\s*;|${hiddenModulePattern.source}|pub\\s+use\\s[\\w\\s:{},*]+;))*\\s*`,
+  'u',
+);
 
 // At most one breach, at the first place that is no mod line, no pub use line, and not a hidden public module.
 const findRootBreaches = (path, code) =>
 {
-  const hiddenNames = ['core', ...(testedModules[path.split('/')[1]] ?? [])].join('|');
-  const allowedLinesPattern = new RegExp(
-    `^(?:\\s*(?:mod\\s+\\w+\\s*;|#\\[doc\\(hidden\\)\\]\\s*pub\\s+mod\\s+(?:${hiddenNames})\\s*;` +
-      '|pub\\s+use\\s[\\w\\s:{},*]+;))*\\s*',
-    'u',
-  );
-  const allowedLines = allowedLinesPattern.exec(code)[0];
+  const allowedLines = allowedRootLinesPattern.exec(code)[0];
 
   if (allowedLines.length === code.length)
   {
@@ -329,10 +398,10 @@ const findRootBreaches = (path, code) =>
   ];
 };
 
-const findSourceBreaches = (file) =>
+const findSourceBreaches = (file, searches) =>
 {
   const code = blankCommentsAndLiterals(file.text);
-  const searchBreaches = sourceSearches
+  const searchBreaches = searches
     .filter((search) => search.isSearchedIn(file.path))
     .flatMap((search) =>
       Array.from(code.matchAll(search.pattern), (match) =>
@@ -341,16 +410,17 @@ const findSourceBreaches = (file) =>
     );
 
   return [
-    ...(/^packages\/[^/]+\/src\/lib\.rt$/u.test(file.path) ? findRootBreaches(file.path, code) : []),
+    ...(rootPathPattern.test(file.path) ? findRootBreaches(file.path, code) : []),
     ...searchBreaches,
+    ...findModuleEdgeBreaches(file.path, code),
   ];
 };
 
-const findFileBreaches = (file) =>
+const findFileBreaches = (file, searches) =>
 {
   if (file.path.endsWith('.rt'))
   {
-    return findSourceBreaches(file);
+    return findSourceBreaches(file, searches);
   }
 
   if (file.path.endsWith('.rs'))
@@ -463,9 +533,11 @@ const findPackageBreaches = (params) =>
 export const findRuleBreaches = (params) =>
 {
   const tableRows = parsePackageTable(params.readme);
+  const searches = [...sourceSearches, buildHiddenModuleSearch(params.files)];
 
   return [
-    ...params.files.flatMap(findFileBreaches),
+    ...Object.entries(packageModules).flatMap(([packageName, modules]) => findCycleBreaches(packageName, modules)),
+    ...params.files.flatMap((file) => findFileBreaches(file, searches)),
     ...params.manifests.flatMap((entry) =>
       findPackageBreaches({
         packageName: entry.packageName,
