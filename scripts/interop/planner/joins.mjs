@@ -20,7 +20,7 @@ const buildSource = (random, { tables, encoding, statement }, place) =>
   const table = random.pickFrom(tables);
   const scope = buildScope(table, encoding);
   const alias = `s${place}`;
-  const known = [...scope.columns, ...scope.keys];
+  const known = [...scope.columns, ...table.keys];
   const qualifyAll = (expressions) => expressions.map((expression) => qualify(expression, alias, known));
 
   return {
@@ -31,7 +31,6 @@ const buildSource = (random, { tables, encoding, statement }, place) =>
       ...scope,
       table: alias,
       columns: qualifyAll(scope.columns),
-      keys: qualifyAll(scope.keys),
       searched: qualifyAll(scope.searched),
       filters: qualifyAll(scope.filters),
       statement: statement,
@@ -47,7 +46,6 @@ const mergeScopes = (random, scopes) =>
     ...scopes[0],
     table: random.pickFrom(scopes).table,
     columns: merge('columns'),
-    keys: merge('keys'),
     searched: merge('searched'),
     filters: merge('filters'),
   };
