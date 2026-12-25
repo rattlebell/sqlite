@@ -1,0 +1,263 @@
+#![dialect(Rust)]
+
+//! The rows of a table of `fts5vocab`, made of a walk over the terms of the index: decisions over its entries alone.
+
+use crate::core::declaration::{Detail, TableDefinition};
+use crate::core::failure::{Corruption, Failure};
+use crate::core::index::term::scan::TermScan;
+use crate::core::numbers::take_padded_number;
+use crate::core::position::{Position, PositionReader};
+use crate::core::store::IndexStore;
+use crate::vocabulary::form::{Form, FormColumn};
+
+/// The entries of the terms up to the last one that a scan asked for.
+pub(crate) struct TermWalk {
+    pub(crate) scan: TermScan,
+    /// The last term, or `None` where each one counts. `zLeTerm`.
+    pub(crate) last: Option<Vec<u8>>,
+}
+
+impl TermWalk {
+    fn is_at_end(&self) -> bool {
+        self.scan.rowid().is_none() || self.last.as_ref().is_some_and(|last| last.as_slice() < self.scan.term())
+    }
+}
+
+/// A walk over the rows, which stands on one, before the first, or at the end. `Fts5VocabCursor`.
+pub(crate) enum TermRows {
+    /// The types `col` and `row`.
+    Counts(CountRows),
+    /// The type `instance`.
+    Instances(InstanceRows),
+}
+
+/// What a column of a row holds.
+pub(crate) enum TermValue<'a> {
+    /// The term, in UTF-8.
+    Term(&'a [u8]),
+    /// The name of the column of the table of FTS5 with this number.
+    ColumnName(u32),
+    Integer(i64),
+}
+
+impl TermRows {
+    /// Before the first row of `form` over the entries of `walk`, which is on its first one. Unless the statement
+    /// `reads_instance_count`, the type `row` need not give it.
+    pub(crate) fn new(
+        walk: TermWalk,
+        form: Form,
+        definition: &TableDefinition,
+        reads_instance_count: bool,
+    ) -> TermRows {
+        let tally = match (form, definition.detail) {
+            (Form::Instance, detail) => {
+                let place = Position::default();
+                return TermRows::Instances(InstanceRows { walk, detail, is_begun: false, read_length: 0, place });
+            }
+            (Form::TermInColumn, Detail::Full) => Tally::Places,
+            (Form::TermInColumn, Detail::Columns) => Tally::Columns,
+            (Form::Term, Detail::Full) if reads_instance_count => Tally::RowsWithInstances,
+            (Form::TermInColumn | Form::Term, _) => Tally::Rows,
+        };
+        let count = if form == Form::TermInColumn { definition.columns.len() } else { 1 };
+        TermRows::Counts(CountRows {
+            walk,
+            tally,
+            has_column_names: form == Form::TermInColumn && definition.detail != Detail::None,
+            term: Vec::new(),
+            counts: vec![TermCount::default(); count],
+            column: 0,
+        })
+    }
+
+    /// Goes to the next row, or to the first one, and answers whether there is one. `fts5VocabNextMethod`.
+    pub(crate) fn next(&mut self, store: &mut dyn IndexStore) -> Result<bool, Failure> {
+        match self {
+            TermRows::Counts(rows) => rows.next(store),
+            TermRows::Instances(rows) => rows.next(store),
+        }
+    }
+
+    /// What `column` holds in the row it stands on, or `None` for NULL. `fts5VocabColumnMethod`.
+    pub(crate) fn value(&self, column: FormColumn) -> Option<TermValue<'_>> {
+        match self {
+            TermRows::Counts(rows) => rows.value(column),
+            TermRows::Instances(rows) => rows.value(column),
+        }
+    }
+}
+
+/// How often a term stands somewhere.
+#[derive(Clone, Default)]
+struct TermCount {
+    /// `aDoc`.
+    rows: i64,
+    /// `aCnt`.
+    instances: i64,
+}
+
+/// How the entry of a row adds to the counts of its term.
+enum Tally {
+    /// As a row, in the first count.
+    Rows,
+    /// The same with each place of its list.
+    RowsWithInstances,
+    /// As a row for each column of its list, which holds columns alone.
+    Columns,
+    /// As a row for each column with a place of its list, and with each such place.
+    Places,
+}
+
+/// The counts of one term after the other.
+pub(crate) struct CountRows {
+    /// Stands on the first entry behind the term.
+    walk: TermWalk,
+    tally: Tally,
+    /// Whether the counts are those of columns that the index knows.
+    has_column_names: bool,
+    term: Vec<u8>,
+    /// A count for each column, or the one of the term.
+    counts: Vec<TermCount>,
+    /// The count of the row it stands on. `iCol`.
+    column: usize,
+}
+
+impl CountRows {
+    fn next(&mut self, store: &mut dyn IndexStore) -> Result<bool, Failure> {
+        let mut later = (self.column + 1)..self.counts.len();
+        if let Some(column) = later.find(|column| self.counts[*column].rows > 0) {
+            self.column = column;
+            return Ok(true);
+        }
+        if self.walk.is_at_end() {
+            return Ok(false);
+        }
+        self.count_term(store)?;
+        self.column = self.counts.iter().position(|count| count.rows > 0).ok_or(Corruption::Unnamed)?;
+        Ok(true)
+    }
+
+    /// Counts the entries of the next term, and goes behind them.
+    fn count_term(&mut self, store: &mut dyn IndexStore) -> Result<(), Failure> {
+        let scan = &mut self.walk.scan;
+        self.term.clear();
+        self.term.extend_from_slice(scan.term());
+        self.counts.fill(TermCount::default());
+        while scan.rowid().is_some() && scan.term() == self.term.as_slice() {
+            self.tally.add(scan.list(), &mut self.counts)?;
+            scan.next(store)?;
+        }
+        Ok(())
+    }
+
+    fn value(&self, column: FormColumn) -> Option<TermValue<'_>> {
+        let count = &self.counts[self.column];
+        let number = match column {
+            FormColumn::Term => return Some(TermValue::Term(&self.term)),
+            FormColumn::Column => {
+                return self.has_column_names.then_some(TermValue::ColumnName(self.column as u32));
+            }
+            FormColumn::RowCount => count.rows,
+            FormColumn::InstanceCount => count.instances,
+            FormColumn::Rowid | FormColumn::Offset => 0,
+        };
+        // What was not counted is NULL.
+        (number > 0).then_some(TermValue::Integer(number))
+    }
+}
+
+impl Tally {
+    /// Adds the row with `list`. A column that the table does not have is damage.
+    fn add(&self, list: &[u8], counts: &mut [TermCount]) -> Result<(), Failure> {
+        match self {
+            Tally::Rows => counts[0].rows += 1,
+            Tally::RowsWithInstances => {
+                counts[0].rows += 1;
+                counts[0].instances += count_places(list);
+            }
+            Tally::Columns => {
+                for Position { column: mark, offset: column } in PositionReader::new(list) {
+                    let count = counts.get_mut(column as usize).filter(|_| mark == 0);
+                    count.ok_or(Corruption::Unnamed)?.rows += 1;
+                }
+            }
+            Tally::Places => {
+                let mut last_column = None;
+                for Position { column, .. } in PositionReader::new(list) {
+                    let count = counts.get_mut(column as usize).ok_or(Corruption::Unnamed)?;
+                    if last_column.replace(column) != Some(column) {
+                        count.rows += 1;
+                    }
+                    count.instances += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How many places a list has, by its numbers alone: SQLite does not look at them for the type `row`, and so counts on
+/// where a `PositionReader` finds damage.
+fn count_places(mut list: &[u8]) -> i64 {
+    let mut count = 0;
+    while !list.is_empty() {
+        if take_padded_number(&mut list) == 1 {
+            take_padded_number(&mut list);
+        } else {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// The places of one entry after the other. With `detail=column` these are columns, and with `detail=none` an entry is
+/// one row without a place.
+pub(crate) struct InstanceRows {
+    walk: TermWalk,
+    detail: Detail,
+    /// Whether it stands on a row or behind one, and not before the first.
+    is_begun: bool,
+    /// How much of the list of the entry it read. `iInstOff`.
+    read_length: usize,
+    /// The place it read last. `iInstPos`.
+    place: Position,
+}
+
+impl InstanceRows {
+    /// `fts5VocabInstanceNext`.
+    fn next(&mut self, store: &mut dyn IndexStore) -> Result<bool, Failure> {
+        let mut is_on_new_entry = !std::mem::replace(&mut self.is_begun, true);
+        loop {
+            if is_on_new_entry && self.walk.is_at_end() {
+                return Ok(false);
+            }
+            let has_row = if self.detail == Detail::None { is_on_new_entry } else { self.go_to_next_place() };
+            if has_row {
+                return Ok(true);
+            }
+            self.walk.scan.next(store)?;
+            (self.read_length, self.place) = (0, Position::default());
+            is_on_new_entry = true;
+        }
+    }
+
+    fn go_to_next_place(&mut self) -> bool {
+        let list = self.walk.scan.list();
+        let mut places = PositionReader::behind(self.place, list.get(self.read_length..).unwrap_or(&[]));
+        let Some(place) = places.next() else { return false };
+        self.place = place;
+        self.read_length = list.len() - places.rest().len();
+        true
+    }
+
+    fn value(&self, column: FormColumn) -> Option<TermValue<'_>> {
+        match (column, self.detail) {
+            (FormColumn::Term, _) => Some(TermValue::Term(self.walk.scan.term())),
+            (FormColumn::Rowid, _) => self.walk.scan.rowid().map(TermValue::Integer),
+            (FormColumn::Column, Detail::Full) => Some(TermValue::ColumnName(self.place.column)),
+            (FormColumn::Column, Detail::Columns) => Some(TermValue::ColumnName(self.place.offset)),
+            (FormColumn::Offset, Detail::Full) => Some(TermValue::Integer(i64::from(self.place.offset))),
+            _ => None,
+        }
+    }
+}
