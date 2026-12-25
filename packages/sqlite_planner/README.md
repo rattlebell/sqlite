@@ -325,6 +325,10 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   its last row. A CHECK with `IS NULL` or `typeof` reads the whole value here, so a damaged overflow chain ends it, and
   SQLite looks at the type alone. Where the file ends within a page, the rest of that page is 0 here, and SQLite can
   fail with `disk I/O error`.
+- **The checks of a value.** A value of the reserved types 10 and 11 is an error where a check reads it, and NULL in
+  SQLite. Where a computed real in an index differs from that of the row in its last bits alone, SQLite reports
+  `values differ from index` if the text of the index names `COLLATE BINARY`, and this package takes that for the
+  collation it has without the words, which reports nothing in both.
 - **A check of a table without a tree**, whose row in the schema names no page, is refused before it runs.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
   is the same. `notused` is 0, where SQLite shows the cost that it estimates for a loop.

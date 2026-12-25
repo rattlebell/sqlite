@@ -162,6 +162,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `SchemaRows` collects the rows of a schema table that a program reads, and refuses more than the database can hold.
   - `SchemaHeader::empty` is the header of a database without a page.
   - `DatabaseSchema::opened` gives the `OpenDatabase` that the schema is of.
+- check the rows of a database against its schema (#64)
+  - `find_checked_relations` and `find_checked_children` give the tables, with their constraints, that
+    `PRAGMA integrity_check` and `PRAGMA foreign_key_check` go over, by a `CheckedTables`.
 - complete what a planner asks of a statement (#32)
   - The statement VACUUM holds the trees and the rows that the new database gets, and the tables to copy, in the order of
     SQLite.
