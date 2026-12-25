@@ -1,4 +1,5 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
+import { FAILING, writeStatistics } from '../../planner/sql-parts.mjs';
 
 // Searches in an index behind a first column that no condition speaks of: once for each value of that column, where the
 // statistics say that they are few.
@@ -38,8 +39,8 @@ const queries = [
   'SELECT * FROM k WHERE c = 7 AND d = 1',
   'SELECT * FROM k WHERE c < 2 ORDER BY b DESC, d DESC',
   'SELECT a FROM empty WHERE c = 7',
-  'SELECT a FROM t WHERE c = abs(-9223372036854775808)',
-  'SELECT a FROM empty WHERE c = abs(-9223372036854775808)',
+  `SELECT a FROM t WHERE c = ${FAILING}`,
+  `SELECT a FROM empty WHERE c = ${FAILING}`,
   'UPDATE t SET e = e + 1 WHERE c = 7',
   'UPDATE t SET b = 1 WHERE c = 8',
   'DELETE FROM t WHERE c = 9',
@@ -65,7 +66,7 @@ const statistics = [
   },
 ];
 
-const buildSetup = ({ tbdce, ubc, key = '10000 18 18 1' }) => [
+const setUp = ({ tbdce, ubc, key = '10000 18 18 1' }) => [
   'CREATE TABLE t(a INTEGER PRIMARY KEY, b, d, c, e)',
   'CREATE INDEX tbdce ON t(b, d DESC, c, e)',
   `INSERT INTO t VALUES ${rows.join(', ')}`,
@@ -76,16 +77,18 @@ const buildSetup = ({ tbdce, ubc, key = '10000 18 18 1' }) => [
   'INSERT OR IGNORE INTO k SELECT a % 3, d, a % 50, a FROM t',
   'CREATE TABLE empty(a INTEGER PRIMARY KEY, b, c)',
   'CREATE INDEX ebc ON empty(b, c)',
-  'ANALYZE',
-  'DELETE FROM sqlite_stat1',
-  `INSERT INTO sqlite_stat1 VALUES ('t', 'tbdce', '${tbdce}'), ('u', 'ubc', '${ubc}'), ('k', 'k', '${key}'),
-    ('empty', 'ebc', '10000 5000 2')`,
+  ...writeStatistics([
+    ['t', 'tbdce', tbdce],
+    ['u', 'ubc', ubc],
+    ['k', 'k', key],
+    ['empty', 'ebc', '10000 5000 2'],
+  ]),
 ];
 
 const topics = statistics.map(({ name, counts }) => ({
   name: `a search for each of ${name}`,
+  setup: setUp(counts),
   statements: queries,
-  buildSetup: () => buildSetup(counts),
 }));
 
 export const plannerSkipScanCases = createPlannerCases(88000, topics);

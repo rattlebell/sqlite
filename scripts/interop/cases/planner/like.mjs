@@ -1,5 +1,5 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { encodeStatement } from '../../syntax/questions.mjs';
+import { encodeStatement, encodeStatements } from '../../syntax/questions.mjs';
 
 // LIKE and GLOB with a fixed beginning, which an index serves by two bounds: once for the texts between them, and once
 // for the BLOBs.
@@ -12,7 +12,7 @@ const words = [
   "x'414243'", "x'616264'", "x'6162'", "x'4062'", "x'61006200'", "x'00610062'", "x'00410042'", "x'3132'", "x'ff'",
 ];
 
-const buildSetup = (extraRows) => [
+const setUp = (extraRows) => [
   'CREATE TABLE t(a INTEGER PRIMARY KEY, n TEXT COLLATE NOCASE, b TEXT, x COLLATE NOCASE, y, i INTEGER)',
   'CREATE INDEX tn ON t(n)',
   'CREATE INDEX tb ON t(b)',
@@ -146,11 +146,15 @@ const partialSetup = [
   'CREATE INDEX p4 ON p(d, c) WHERE b + 0.0 BETWEEN 3 AND 4',
   "CREATE INDEX p5 ON p(c, d) WHERE b IN (7, x'78')",
   'CREATE INDEX p6 ON p(c, b) WHERE abs(b + 1) = 3',
+  'CREATE TABLE u(a, b, k INTEGER PRIMARY KEY)',
+  'CREATE INDEX u1 ON u(b) WHERE a = 1 COLLATE nocase',
+  'CREATE INDEX u2 ON u(b DESC, a) WHERE CASE a + 1 WHEN 2 THEN 1 END',
+  'INSERT INTO u VALUES (1, -1, 1), (1, -2, 2), (2, -3, 3), (NULL, -4, 4), (1, -5, 5), (1, 6, 6)',
   "INSERT INTO p VALUES (1, 5, 1, 1), (2, 5.0, 1, 1), (3, '5', 1, 1), (4, 'x', 2, 1), (5, 2, 7, 1), (6, 3, 7, 1)",
   "INSERT INTO p VALUES (7, 7, 1, 2), (8, x'78', 1, 2), (9, 0, 1, 1), (10, -4, 1, 1)",
 ];
 
-const boundValues = ['5', '5.0', "'5'", "'x'", "x'78'", '-1', '1.5', '2', '9', '3', '0', '0.0', 'NULL', '7'];
+const boundValues = ['5', '5.0', "'5'", "'x'", "x'78'", '-1', '1.5', '1', '2', '9', '3', '0', '0.0', 'NULL', '7'];
 
 const partialStatements = boundValues.flatMap((value) => [
   ['SELECT a FROM p WHERE b = ? AND c = 1', [value]],
@@ -165,30 +169,33 @@ const partialStatements = boundValues.flatMap((value) => [
   ['SELECT a FROM p WHERE abs(b + ?) = 3 AND c = 1', [value]],
   ['SELECT a FROM p WHERE abs(b + 1) = ? AND c = 1', [value]],
   ['SELECT a FROM p WHERE iif(b = ?, 1) AND c = 1', [value]],
+  ['SELECT k FROM u WHERE a = ? COLLATE nocase AND b < 0', [value]],
+  ['SELECT k FROM u WHERE a = ? COLLATE rtrim AND b < 0', [value]],
+  ['SELECT k FROM u WHERE CASE a + ? WHEN 2 THEN 1 END AND b < 0', [value]],
+  ['SELECT k FROM u WHERE CASE a + 1 WHEN ? THEN 1 END AND b < 0', [value]],
+  ['SELECT k FROM u WHERE CASE a + 1 WHEN 2 THEN ? END AND b < 0', [value]],
 ]);
 
-const asStatements = (statements) => statements.map(encodeStatement);
-
 const withParameters = (statements) =>
-  statements.map(([sql, parameters]) => ({ sql: encodeStatement(sql), parameters: asStatements(parameters) }));
+  statements.map(([sql, parameters]) => ({ sql: encodeStatement(sql), parameters: encodeStatements(parameters) }));
 
 export const plannerLikeCases = createPlannerCases(89000, [
-  { name: 'a LIKE with each beginning', statements: asStatements(likes), buildSetup: () => buildSetup('') },
-  { name: 'a GLOB with each beginning', statements: asStatements(globs), buildSetup: () => buildSetup('') },
-  { name: 'a LIKE beside other conditions', statements: asStatements(further), buildSetup: () => buildSetup('') },
+  { name: 'a LIKE with each beginning', setup: setUp(''), statements: encodeStatements(likes) },
+  { name: 'a GLOB with each beginning', setup: setUp(''), statements: encodeStatements(globs) },
+  { name: 'a LIKE beside other conditions', setup: setUp(''), statements: encodeStatements(further) },
   {
     name: 'a LIKE that counts the case',
-    statements: asStatements(['PRAGMA case_sensitive_like = ON', ...likes, ...further]),
-    buildSetup: () => buildSetup(''),
+    setup: setUp(''),
+    statements: encodeStatements(['PRAGMA case_sensitive_like = ON', ...likes, ...further]),
   },
   {
     name: 'a plan that rests on the value of a parameter',
+    setup: setUp('ORDER BY a'),
     statements: withParameters(parameterStatements),
-    buildSetup: () => buildSetup('ORDER BY a'),
   },
   {
     name: 'a plan that rests on a parameter beside a partial index',
+    setup: partialSetup,
     statements: withParameters(partialStatements),
-    buildSetup: () => partialSetup,
   },
 ]);

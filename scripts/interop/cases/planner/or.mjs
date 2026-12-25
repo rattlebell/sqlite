@@ -1,5 +1,6 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { encodeStatement } from '../../syntax/questions.mjs';
+import { MANY_ROWS } from '../../planner/sql-parts.mjs';
+import { encodeStatements } from '../../syntax/questions.mjs';
 
 // An OR of which each side finds its rows by a search of its own, and what SQLite makes of an OR as a whole: a list of
 // IN, or one comparison that holds for both sides.
@@ -250,33 +251,69 @@ const manySides = [
   `SELECT a FROM t WHERE ${createChain(6, (i) => `(b = ${i} OR c = ${i})`, 'AND')}`,
 ];
 
-const asStatements = (statements) => statements.map(encodeStatement);
+// A side that speaks of a column of an outer loop, whose value makes two columns equal.
+const loopSetup = [
+  'CREATE TABLE o(b INT, x, y)',
+  'INSERT INTO o VALUES (1, 1, 1)',
+  'CREATE TABLE s(a INT, c INT, k INTEGER PRIMARY KEY)',
+  'CREATE INDEX sa ON s(a)',
+  'INSERT INTO s VALUES (1, 2, 1), (1, 1, 2)',
+  'CREATE TABLE m(a, b, c, k INTEGER PRIMARY KEY)',
+  `${MANY_ROWS} INSERT INTO m SELECT i % 3, i % 5, i % 7, i FROM n LIMIT 60`,
+  ...['a', 'b', 'c'].map((column) => `CREATE INDEX m${column} ON m(${column})`),
+];
+
+const loopStatements = [
+  ...['s.a = o.b', 's.a > o.b', 'o.b = s.a', 's.a IS o.b', 's.a < o.b + 1'].map((side) =>
+    `SELECT s.k FROM o CROSS JOIN s WHERE (s.a = o.b AND s.c = 1) OR (${side} AND s.c = 2)`),
+  ...['o.x = m.a OR m.b = 1', 'm.a = o.x OR m.b = 1', 'o.x = m.a OR o.y = m.b', 'o.x < m.a OR m.b = 1'].map((side) =>
+    `SELECT m.k FROM o CROSS JOIN m WHERE (m.c > 0 AND (${side})) OR m.c = 5`),
+  ...['1 AND 1', '0 AND 1', '1 AND 3'].map((bounds) =>
+    `SELECT m.k FROM o CROSS JOIN m WHERE (m.c > 0 AND o.x = m.b AND o.x BETWEEN ${bounds}) OR m.c = 5`),
+];
+
+// Beside the rows that the loops around a side give, its ways cost nearly the same.
+const costSetup = [
+  'CREATE TABLE q(x INT)',
+  `${MANY_ROWS} INSERT INTO q SELECT i FROM n LIMIT 30`,
+  'CREATE TABLE w(a INT, b REAL, c TEXT, d INT, k INTEGER, PRIMARY KEY (a, b, k)) WITHOUT ROWID',
+  'INSERT INTO w VALUES (1, 2, 5, 9, 5), (2, 2, 5, 1, 1), (3, 1, 7, 2, 7)',
+  'CREATE INDEX wb ON w(b, d)',
+  'ANALYZE',
+];
+
+const costSources = ['w', 'w CROSS JOIN q', 'q CROSS JOIN w', 'w CROSS JOIN q AS o CROSS JOIN q'];
+
+const costStatements = costSources.flatMap((sources) => ['', ' ORDER BY w.c'].map((order) =>
+  `SELECT w.k FROM ${sources} WHERE (w.a = 0 AND w.c = 2) OR (w.b = 2 AND w.c > 0)${order}`));
 
 export const plannerOrCases = createPlannerCases(90000, [
-  { name: 'an OR in a query', statements: asStatements([...queries, ...hints]), buildSetup: () => setup },
-  { name: 'an OR over a table WITHOUT ROWID', statements: asStatements(withoutRowid), buildSetup: () => setup },
+  { name: 'an OR in a query', setup: setup, statements: encodeStatements([...queries, ...hints]) },
+  { name: 'an OR over a table WITHOUT ROWID', setup: setup, statements: encodeStatements(withoutRowid) },
   {
     name: 'an OR with rows in reverse',
-    statements: asStatements(['PRAGMA reverse_unordered_selects = ON', ...queries, ...withoutRowid, ...joins]),
-    buildSetup: () => setup,
+    setup: setup,
+    statements: encodeStatements(['PRAGMA reverse_unordered_selects = ON', ...queries, ...withoutRowid, ...joins]),
   },
-  { name: 'an OR in a join', statements: asStatements(joins), buildSetup: () => setup },
+  { name: 'an OR in a join', setup: setup, statements: encodeStatements(joins) },
+  { name: 'an OR beside a column of an outer loop', setup: loopSetup, statements: loopStatements },
+  { name: 'an OR whose sides cost nearly the same', setup: costSetup, statements: costStatements },
   {
     name: 'an OR with statistics',
-    statements: asStatements([...queries, ...joins]),
-    buildSetup: () => [...setup, 'ANALYZE'],
+    setup: [...setup, 'ANALYZE'],
+    statements: encodeStatements([...queries, ...joins]),
   },
-  { name: 'an OR in a change', statements: asStatements(changes), buildSetup: () => setup },
+  { name: 'an OR in a change', setup: setup, statements: encodeStatements(changes) },
   {
     name: 'an OR in a change that sets off a trigger',
-    statements: asStatements(changes),
-    buildSetup: () => [...setup, ...triggers],
+    setup: [...setup, ...triggers],
+    statements: encodeStatements(changes),
   },
-  { name: 'an OR in a step of a trigger', statements: stepStatements, buildSetup: () => stepSetup },
+  { name: 'an OR in a step of a trigger', setup: stepSetup, statements: stepStatements },
   {
     name: 'an OR beside the filter of a partial index',
-    statements: asStatements(filterStatements),
-    buildSetup: () => filterSetup,
+    setup: filterSetup,
+    statements: encodeStatements(filterStatements),
   },
-  { name: 'an OR of many sides', statements: asStatements(manySides), buildSetup: () => setup },
+  { name: 'an OR of many sides', setup: setup, statements: encodeStatements(manySides) },
 ]);

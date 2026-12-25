@@ -1,11 +1,10 @@
 import { buildJoin } from '../../planner/joins.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { compareStatement, findDifferences, withoutPlans } from '../../planner/sessions.mjs';
+import { statisticsOf } from '../../planner/sql-parts.mjs';
 import { buildChange, buildStatement, canGiveRandomRowid, readTable } from '../../planner/statements.mjs';
 import { buildConstrainedTable, buildIndexedTable, buildJoinedTables, buildTable } from '../../planner/tables.mjs';
 import { decodeStatement } from '../../syntax/questions.mjs';
-
-const STATISTICS_QUERY = 'SELECT rowid, * FROM sqlite_stat1';
 
 // Each comparison gives { isTaken, differences, isLast }, where isLast ends the statements over the database.
 const compareQuery = async (session, statement) =>
@@ -41,7 +40,7 @@ const compareChange = async (session, statement, table) =>
 // each side writes itself come before the first one.
 const compareEach = (build, compare) => (session, { random, database, encoding }) =>
 {
-  let analysis = database.analysis.length === 0 ? [] : [...database.analysis, ...withoutPlans([STATISTICS_QUERY])];
+  let analysis = database.analysis.length === 0 ? [] : [...database.analysis, ...withoutPlans([statisticsOf()])];
 
   return async () =>
   {

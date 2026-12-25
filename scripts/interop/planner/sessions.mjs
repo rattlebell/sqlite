@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
@@ -366,10 +367,22 @@ export const compareStatements = async (bench, statements, options = {}) =>
   expectNoDifferences([...differences, ...(await findDamage(session))]);
 };
 
+const topicKeys = ['name', 'setup', 'statements'];
+
+// Without its setup a topic compares only what an empty database makes of the statements, which is the same on both
+// sides for most of them. So a key that nobody reads must not pass.
+const expectKnownKeys = (topic) =>
+{
+  const others = Object.keys(topic).filter((key) => !topicKeys.includes(key));
+  assert.deepEqual(others, [], `the keys of the topic "${topic.name}" that nothing reads`);
+};
+
 // Cases for topics, each { name, setup, statements }. Nothing is random in them, so firstSeed only tells the steps of
 // one from those of another.
 export const createPlannerCases = (firstSeed, topics) =>
 {
+  topics.forEach(expectKnownKeys);
+
   return createTopicCases({
     subject: 'planner',
     firstSeed: firstSeed,
