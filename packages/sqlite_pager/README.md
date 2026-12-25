@@ -122,9 +122,10 @@ hold a closure and have neither a comparison nor a `Debug`.
   there it relies on a device that writes in order, as every transaction over a journal does at that level.
 - **A lock that stays can keep two programs from each other for good.** With `keeps_lock` the pager holds what its
   transactions took, a shared lock after a read and mostly the exclusive one after a change, until the setting is off
-  and one more transaction ends, or until the drop. A begin that fails gives back what it took, but not what an earlier
-  transaction left: two pagers that each keep a shared lock both read, and neither commits a change. The journal ends as
-  its mode says, where SQLite only clears its header in this mode.
+  and one more transaction ends, or until the drop. A transaction that waited for the exclusive lock in vain leaves the
+  reserved one, which lets others read. A begin that fails gives back what it took, but not what an earlier transaction
+  left: two pagers that each keep a shared lock both read, and neither commits a change. The journal ends as its mode
+  says, where SQLite only clears its header in this mode.
 - The limit of pages is raised to the pages the database has, at each begin and where it is set within a transaction,
   and stays there once the database shrinks. So `settings` tells the number that `PRAGMA max_page_count` answers.
 - A database without a path has nothing beside its file and nothing that outlives a crash: every journal mode but `Off`
