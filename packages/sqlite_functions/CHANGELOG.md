@@ -9,12 +9,12 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
 - build on `rattlebell__sqlite_vm` 0.3.0 (#24)
   - The `text` of the `CallError` a function fails with is an `Option<String>`, and `CallError::message` gives what to
     show.
-- let a function run statements (#44)
+- let a function run statements (#50)
   - `Implementation` has the new variant `Hosted`, for which a `match` over it needs an arm.
 
 ### Features
 
-- let a function run statements (#44)
+- let a function run statements (#50)
   - `FunctionDefinition::hosted` makes a function that gets the statement around its call and can run programs within
     it, as `rtreecheck` does. `FunctionDefinition::takes_one_row` tells a function that is called for each row from one
     over a group or a window.
