@@ -94,7 +94,7 @@ A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it
    back to the first step with a new plan. Else run `copy`.
 5. Without INTO, put the pages of the new database in the place of the old ones, before the transaction ends and its
    lock with it: a file that is exchanged behind the transaction leaves a gap for another program. That is
-   `sqlite3BtreeCopyFile`, here `Btree::copy_pages` of `sqlite_btree`, which the machine does not pass on yet. The
+   `sqlite3BtreeCopyFile`, here `Machine::replace_with_copy`, which rolls the transaction back where it fails. The
    commit counts the change counter up.
 6. Commit, or roll back after a failure. Then close the new database and read every schema anew, also after a failure.
 

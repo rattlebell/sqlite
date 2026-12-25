@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 
-use rattlebell__sqlite_btree::Btree;
+use rattlebell__sqlite_btree::{Btree, BtreeError};
 use rattlebell__sqlite_format::{DatabaseHeader, TextEncoding};
-use rattlebell__sqlite_pager::{JournalMode, TransactionState};
+use rattlebell__sqlite_pager::{CopyProgress, JournalMode, PageCopy, PagerError, TransactionState, Waiting};
 use rattlebell__sqlite_vfs::SharedVfs;
 
 use crate::core::database::DatabaseId;
@@ -17,6 +17,7 @@ use crate::core::transaction::{
     may_write, CommitDecision, CommitRequest, DatabaseRole, DeferredViolations, Ending, FailedBegin, FailedBeginFate,
     Outcome, StatementAccess,
 };
+use crate::core::whole_database::{fate_of_copy, CopyFate, CopyStep, DatabaseUsers};
 use crate::error::{CallError, StatementFailure, VmError};
 use crate::function::Counters;
 use crate::machine::cursor::VersionedTrees;
@@ -81,11 +82,34 @@ struct ConnectedDatabase {
     role: DatabaseRole,
     trees: VersionedTrees,
     schema: SchemaChanges,
+    /// The copy whose pages stand here by half, as its last step left it. Its write transaction is no part of that of
+    /// the session: nobody but the next step commits it, and any other use of the database rolls it back before.
+    open_copy: Option<PageCopy>,
 }
 
 impl ConnectedDatabase {
     fn new(role: DatabaseRole, trees: Btree) -> ConnectedDatabase {
-        ConnectedDatabase { role, trees: VersionedTrees::new(trees), schema: SchemaChanges::default() }
+        let (trees, schema) = (VersionedTrees::new(trees), SchemaChanges::default());
+        ConnectedDatabase { role, trees, schema, open_copy: None }
+    }
+
+    /// Whether the transaction of the session writes it.
+    fn is_written(&mut self) -> bool {
+        self.open_copy.is_none() && self.trees.trees().pager().transaction() == TransactionState::Write
+    }
+
+    /// Rolls back a copy that stands here by half, if there is one. After an error too the copy is gone.
+    fn abandon_copy(&mut self) -> Result<(), BtreeError> {
+        if self.open_copy.is_none() {
+            return Ok(());
+        }
+        self.end_transaction()
+    }
+
+    /// Ends whatever transaction is open here, with the copy it holds.
+    fn end_transaction(&mut self) -> Result<(), BtreeError> {
+        self.open_copy = None;
+        self.trees.trees_to_change().end_read()
     }
 }
 
@@ -103,8 +127,8 @@ pub(crate) struct Session {
     databases: BTreeMap<DatabaseId, ConnectedDatabase>,
     /// The highest id so far, also after a `detach`, behind which `attach` goes on.
     highest_database: DatabaseId,
-    /// What the temporary database was opened with, which its trees do not tell while they are empty.
-    temporary_encoding: Option<TextEncoding>,
+    /// How the databases wait for the locks of others, or `None` while each does as it came.
+    waiting: Option<Waiting>,
     is_autocommit: bool,
     health: Health,
     savepoints: SavepointNames,
@@ -126,7 +150,7 @@ impl Session {
             vfs,
             databases: BTreeMap::from([(DatabaseId::MAIN, ConnectedDatabase::new(DatabaseRole::Durable, main))]),
             highest_database: DatabaseId::TEMPORARY,
-            temporary_encoding: None,
+            waiting: None,
             is_autocommit: true,
             health: Health::Sound,
             savepoints: SavepointNames::default(),
@@ -142,7 +166,7 @@ impl Session {
     pub(crate) fn attach(&mut self, trees: Btree) -> Result<DatabaseId, VmError> {
         let database = self.highest_database.next().ok_or(VmError::UnknownDatabase)?;
         self.highest_database = database;
-        self.databases.insert(database, ConnectedDatabase::new(DatabaseRole::Durable, trees));
+        self.add(database, DatabaseRole::Durable, trees);
         Ok(database)
     }
 
@@ -152,8 +176,23 @@ impl Session {
             return Err(VmError::DatabaseInUse);
         }
         self.highest_database = self.highest_database.max(database);
-        self.databases.insert(database, ConnectedDatabase::new(DatabaseRole::Copy, trees));
+        self.add(database, DatabaseRole::Copy, trees);
         Ok(())
+    }
+
+    fn add(&mut self, database: DatabaseId, role: DatabaseRole, mut trees: Btree) {
+        if let Some(waiting) = &self.waiting {
+            trees.set_waiting(waiting.clone());
+        }
+        self.databases.insert(database, ConnectedDatabase::new(role, trees));
+    }
+
+    /// Sets how each database waits for the locks of others, also one that is added later.
+    pub(crate) fn set_waiting(&mut self, waiting: Waiting) {
+        for connected in self.databases.values_mut() {
+            connected.trees.trees().set_waiting(waiting.clone());
+        }
+        self.waiting = Some(waiting);
     }
 
     pub(crate) fn detach(&mut self, database: DatabaseId) -> Result<Btree, VmError> {
@@ -161,8 +200,138 @@ impl Session {
         if !is_attached || !self.is_autocommit || !self.running.is_empty() {
             return Err(VmError::DatabaseInUse);
         }
+        self.end_leftover(database)?;
         let detached = self.databases.remove(&database).ok_or(VmError::UnknownDatabase)?;
         Ok(detached.trees.into_trees())
+    }
+
+    fn connected(&mut self, database: DatabaseId) -> Result<&mut ConnectedDatabase, VmError> {
+        self.databases.get_mut(&database).ok_or(VmError::UnknownDatabase)
+    }
+
+    /// A database for a call that is no program, the temporary one opened where it is not there yet.
+    pub(crate) fn opened_database(&mut self, database: DatabaseId) -> Result<&mut VersionedTrees, VmError> {
+        if database == DatabaseId::TEMPORARY && !self.databases.contains_key(&database) {
+            // The first program over it settles the encoding.
+            self.add_temporary(TextEncoding::Utf8)?;
+        }
+        self.database(database)
+    }
+
+    /// `VmError::DatabaseInUse` where somebody uses a database that a call wants for itself alone. A copy that stands
+    /// there by half is no use of it.
+    pub(crate) fn require_unused(&mut self, database: DatabaseId, has_joined_table: bool) -> Result<(), VmError> {
+        self.role_of(database)?;
+        let is_written = self.databases.get_mut(&database).is_some_and(ConnectedDatabase::is_written);
+        let is_named = self.running.values().any(|running| running.uses(database));
+        let users = DatabaseUsers { is_autocommit: self.is_autocommit, is_named, is_written, has_joined_table };
+        if users.is_unused() { Ok(()) } else { Err(VmError::DatabaseInUse) }
+    }
+
+    /// Ends what is open in a database that nobody uses: a copy that stands there by half, or a transaction that reads
+    /// and that nobody ended.
+    pub(crate) fn end_leftover(&mut self, database: DatabaseId) -> Result<(), VmError> {
+        match self.databases.get_mut(&database) {
+            Some(connected) => Ok(connected.end_transaction()?),
+            // The temporary one is not open yet.
+            None => Ok(()),
+        }
+    }
+
+    /// Rolls back a copy that stands in a database by half, before somebody else uses it.
+    pub(crate) fn abandon_copy(&mut self, database: DatabaseId) -> Result<(), VmError> {
+        match self.databases.get_mut(&database) {
+            Some(connected) => Ok(connected.abandon_copy()?),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether it is `copy` that stands in a database by half, which tells by where it stopped.
+    pub(crate) fn has_open_copy(&self, database: DatabaseId, copy: &PageCopy) -> bool {
+        self.databases.get(&database).is_some_and(|connected| connected.open_copy.as_ref() == Some(copy))
+    }
+
+    /// Does a step of `copy` into a database that nobody uses, and commits behind the last one.
+    pub(crate) fn step_copy(
+        &mut self,
+        database: DatabaseId,
+        copy: &mut PageCopy,
+        source: &mut Btree,
+        pages: u32,
+    ) -> Result<CopyProgress, VmError> {
+        let connected = self.connected(database)?;
+        let trees = connected.trees.trees_to_change();
+        let (step, answer) = match trees.copy_pages(copy, source, pages) {
+            Ok(progress) if progress.is_done() => match trees.commit() {
+                Ok(()) => (CopyStep::Committed, Ok(progress)),
+                Err(error) => {
+                    let is_lock_in_the_way =
+                        matches!(error, BtreeError::Pager(PagerError::Busy | PagerError::Interrupted));
+                    (CopyStep::CommitFailed { is_lock_in_the_way }, Err(error))
+                }
+            },
+            Ok(progress) => (CopyStep::Unfinished, Ok(progress)),
+            Err(error) if trees.pager().transaction() != TransactionState::Write => (CopyStep::NotBegun, Err(error)),
+            // With a transaction open this begins none, and only answers whether it can go on.
+            Err(error) => (CopyStep::Failed { is_rollback_due: trees.begin_read().is_err() }, Err(error)),
+        };
+
+        match fate_of_copy(step) {
+            CopyFate::StaysOpen => connected.open_copy = Some(copy.clone()),
+            // Behind a commit nothing is left to undo, and a lock that stays goes with the next begin or with the file.
+            // Behind a failure that one counts, not one of the rollback, which the next begin finishes.
+            CopyFate::Ended | CopyFate::RollsBack => {
+                let _ = connected.end_transaction();
+            }
+        }
+        if step == CopyStep::Committed {
+            connected.schema.outdate();
+        }
+        Ok(answer?)
+    }
+
+    /// Checks that all pages of a database can be exchanged for those of `copy` in the transaction that is open: that
+    /// it writes the database, and that neither a statement nor a savepoint holds on to the pages of before.
+    pub(crate) fn require_replaceable(&mut self, database: DatabaseId, copy: DatabaseId) -> Result<(), VmError> {
+        if self.role_of(database)? == DatabaseRole::Copy || self.role_of(copy)? != DatabaseRole::Copy {
+            return Err(VmError::UnknownDatabase);
+        }
+        let is_written = self.databases.get_mut(&database).is_some_and(ConnectedDatabase::is_written);
+        if self.is_autocommit || !is_written {
+            return Err(VmError::NoTransaction);
+        }
+        self.require_sound()?;
+        let is_named = self.running.values().any(|running| running.uses(database) || running.uses(copy));
+        if is_named || self.savepoint_count() > 0 { Err(VmError::DatabaseInUse) } else { Ok(()) }
+    }
+
+    /// Puts up to `count` further pages of the database `copy` in place of those of `database`, within the transaction.
+    pub(crate) fn replace_pages(
+        &mut self,
+        database: DatabaseId,
+        copy: DatabaseId,
+        pages: &mut PageCopy,
+        count: u32,
+    ) -> Result<CopyProgress, VmError> {
+        let (mut target, mut source) = (None, None);
+        for (connected, ConnectedDatabase { trees, .. }) in &mut self.databases {
+            if *connected == database {
+                target = Some(trees);
+            } else if *connected == copy {
+                source = Some(trees);
+            }
+        }
+        let (Some(target), Some(source)) = (target, source) else { return Err(VmError::UnknownDatabase) };
+        Ok(target.trees_to_change().copy_pages(pages, source.trees(), count)?)
+    }
+
+    /// Takes note that the transaction exchanged the schema of a database, which whoever read it hears of at once.
+    pub(crate) fn note_replaced_schema(&mut self, database: DatabaseId) {
+        self.schema_change_count += 1;
+        if let Some(connected) = self.databases.get_mut(&database) {
+            connected.schema.note_change(self.schema_change_count);
+            connected.schema.outdate();
+        }
     }
 
     pub(crate) fn is_autocommit(&self) -> bool {
@@ -328,7 +497,7 @@ impl Session {
 
     /// A database that a running statement names.
     pub(crate) fn database(&mut self, database: DatabaseId) -> Result<&mut VersionedTrees, VmError> {
-        self.databases.get_mut(&database).map(|connected| &mut connected.trees).ok_or(VmError::UnknownDatabase)
+        Ok(&mut self.connected(database)?.trees)
     }
 
     fn role_of(&self, database: DatabaseId) -> Result<DatabaseRole, VmError> {
@@ -468,9 +637,8 @@ impl Session {
 
     /// The databases that write.
     fn writing(&mut self) -> impl Iterator<Item = (DatabaseId, DatabaseRole, &mut VersionedTrees)> + '_ {
-        self.databases.iter_mut().filter_map(|(database, ConnectedDatabase { role, trees, .. })| {
-            let is_writing = trees.trees().pager().transaction() == TransactionState::Write;
-            is_writing.then_some((*database, *role, trees))
+        self.databases.iter_mut().filter_map(|(database, connected)| {
+            connected.is_written().then_some((*database, connected.role, &mut connected.trees))
         })
     }
 
@@ -492,6 +660,7 @@ impl Session {
         }
 
         for used in databases {
+            self.abandon_copy(used.database)?;
             self.begin_database(used, encoding, raised)?;
         }
         Ok(())
@@ -535,27 +704,28 @@ impl Session {
     }
 
     /// Opens the temporary database for a program of `encoding` with its first use. While it is empty and nobody uses
-    /// it, one of another encoding opens it anew, so that who only read it does not settle the encoding.
-    fn open_temporary(&mut self, encoding: TextEncoding) -> Result<(), VmError> {
-        let mut schema = SchemaChanges::default();
-        if let Some(connected) = self.databases.get_mut(&DatabaseId::TEMPORARY) {
-            schema = connected.schema;
-            let trees = connected.trees.trees();
-            let is_used = trees.pager().transaction() == TransactionState::Write
-                || self.running.values().any(|running| running.uses(DatabaseId::TEMPORARY));
-            if self.temporary_encoding == Some(encoding) || is_used {
-                return Ok(());
-            }
-            // Without a transaction the pager does not tell its pages.
-            trees.begin_read()?;
-            if trees.pager().page_count() > 0 {
-                return Ok(());
-            }
+    /// it, one of another encoding gives it that, so that who only read it does not settle the encoding.
+    pub(crate) fn open_temporary(&mut self, encoding: TextEncoding) -> Result<(), VmError> {
+        let is_named = self.running.values().any(|running| running.uses(DatabaseId::TEMPORARY));
+        let Some(connected) = self.databases.get_mut(&DatabaseId::TEMPORARY) else {
+            return self.add_temporary(encoding);
+        };
+        let trees = connected.trees.trees();
+        let is_used = is_named || trees.pager().transaction() == TransactionState::Write;
+        if trees.new_database().encoding == encoding || is_used {
+            return Ok(());
         }
+        // Without a transaction the pager does not tell its pages.
+        trees.begin_read()?;
+        if trees.pager().page_count() == 0 {
+            trees.change_new_database(|new_database| new_database.encoding = encoding);
+        }
+        Ok(trees.end_read()?)
+    }
+
+    fn add_temporary(&mut self, encoding: TextEncoding) -> Result<(), VmError> {
         let trees = open_scratch(&self.vfs, encoding, JournalMode::Memory)?;
-        let opened = ConnectedDatabase { schema, ..ConnectedDatabase::new(DatabaseRole::Temporary, trees) };
-        self.databases.insert(DatabaseId::TEMPORARY, opened);
-        self.temporary_encoding = Some(encoding);
+        self.add(DatabaseId::TEMPORARY, DatabaseRole::Temporary, trees);
         Ok(())
     }
 
