@@ -30,6 +30,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `ConstraintKind::Unspecified` is the bare `SQLITE_CONSTRAINT`, with the message `constraint failed`.
   - `RoutineBuilder::filling_cursor` gives a cursor for entries that come in the order of their index, whose pages it
     leaves full.
+- clear a stored tree without a cursor (#31)
+  - `Instruction::ClearTree` takes every entry out of the tree at a `Root`, as `OP_Clear` does. `Instruction::Clear`
+    stays for the tree of a cursor.
 
 ### Fixes
 

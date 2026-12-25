@@ -187,6 +187,9 @@ a part of a module or what the machine lends to one.
 - `PinCursor` holds a cursor on its entry while triggers run, as an UPDATE does that replaces a row. A change of its
   tree through another cursor, one of another statement among them, is `VmError::TreePinned` until `UnpinCursor`. A
   cursor that closes, as each does once its statement ends or fails, lets go of its tree.
+- `ClearTree` empties a stored tree by its root and opens no cursor. `Clear` empties the tree of a cursor, such as an
+  ephemeral one. Each change of a database looks at every cursor that is open on it, so a program that clears many
+  stored trees does it by `ClearTree`.
 - `Failure::Constraint` with `ConstraintKind::Unspecified` is the bare `SQLITE_CONSTRAINT`, with which `ALTER TABLE`
   ends where a row breaks the constraint it adds.
 - A subroutine, a coroutine, a row set, a Bloom filter, an accumulator, and an ephemeral tree are declarations of a
