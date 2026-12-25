@@ -61,19 +61,45 @@ Transactions:
 - `header()`, and `update_caller_fields(change)`, which writes the fields of the header the trees do not use, such as
   the schema cookie, and the schema format, which a new database leaves at 0 until its first table is made.
 
+The whole database, past its trees. `FormatVersion` comes from `sqlite_format`, and `CheckpointMode`, `Waiting`,
+`PageCopy`, and `CopyProgress` from `sqlite_pager`:
+
+- `convert_to(version: FormatVersion)` puts the database into WAL mode or back to the rollback journal, and
+  `checkpoint(mode: CheckpointMode) -> Option<CheckpointOutcome>` copies the log into it. Both need that no transaction
+  is open. WAL mode gives an empty database its first page, which has to hold the mode; the rollback journal is the mode
+  of an empty one, so that stays as it is.
+- `set_waiting(waiting: Waiting)` says how long each later call tries for a lock of another program.
+- `copy_pages(copy: &mut PageCopy, source: &mut Btree, pages) -> CopyProgress` puts the next `pages` pages of `source`
+  in place of those of this database, in a write transaction that the first call begins and the caller commits. Between
+  two calls the database holds a part of either. So until the copy `is_done` every change, a savepoint, a commit, and
+  the use as a source are `BtreeError::RollbackDue`, while a read is not refused and sees a part of either database. The
+  copy of an empty source has no schema, and gives an empty database its first page in the form of `new_database`.
+- `new_database()` and `change_new_database(change)` read and change what an empty database becomes. One with pages
+  keeps its form: there the value is only a note for a caller that builds the database anew, such as a `VACUUM`.
+- `read_page(page) -> Vec<u8>`: the bytes of a page as the transaction sees them, zeros for the page of the lock bytes.
+  All of them make an image of the database, before a commit too: the header there states how many pages there are.
+- `secure_delete()` and `set_secure_delete(setting: SecureDelete)`: whether zeros take the place of what is deleted from
+  then on. `Off` leaves the bytes in the file, `On` wipes them on every page, and `Fast` only on those that are written
+  anyway, so a page that becomes free keeps them.
+
 Trees:
 
 - `create_tree(kind: TreeKind) -> PageNumber`: an empty `Table` or `Index`.
-- `clear_tree(root) -> u64` takes every entry out and answers how many there were; `count_entries(root)` reads the
-  whole tree to count them.
-- `drop_tree(root) -> Option<PageMove>`: with auto-vacuum the root of another tree may move into the gap, from
+- `clear_tree(root, goes_on) -> u64` takes every entry out and answers how many there were.
+  `count_entries(root, goes_on) -> u64` reads the whole tree to count them.
+- `drop_tree(root, goes_on) -> Option<PageMove>`: with auto-vacuum the root of another tree may move into the gap, from
   `PageMove::from` to `PageMove::to`, and the caller has to rename it in its schema.
 - `incremental_vacuum(pages) -> u32`: gives back up to `pages` free pages and answers how many, 0 without auto-vacuum.
-- `check_integrity(roots, limit) -> Vec<IntegrityFault>` reads the whole database and answers what is wrong with it, at
-  most `limit` faults, none for a sound one. `roots` names every tree, the first page among them, in the order to check
-  them in. `IntegrityFault { place: FaultPlace, kind: FaultKind }` says where and what, and its `Display` is the line
-  `PRAGMA integrity_check` of SQLite 3.55.0 prints for it. Damage is no `Err`, except where the header of the file is no
-  longer one.
+- `check_integrity(roots, limit, goes_on) -> Vec<IntegrityFault>` reads the whole database and answers what is wrong
+  with it, at most `limit` faults, none for a sound one. `roots` names every tree, the first page among them, in the
+  order to check them in. `IntegrityFault { place: FaultPlace, kind: FaultKind }` says where and what, and its `Display`
+  is the line `PRAGMA integrity_check` of SQLite 3.55.0 prints for it. Damage is no `Err`, except where the header of
+  the file is no longer one.
+
+The four calls with `goes_on: &mut dyn FnMut() -> bool` can take as long as the database is large, so they ask it with
+every hundredth page. Where it answers `false` they end with `BtreeError::Interrupted`. `clear_tree` and `drop_tree`
+have freed a part of the tree by then, so they leave a rollback due. `PagerError::Interrupted` is another matter, a wait
+for a lock that ended, after which the call can be tried again.
 
 Cursors:
 
@@ -91,20 +117,22 @@ Cursors:
   beside it.
 - A key is written over one of its length, and a row over one of its length that the cursor has read where it stands.
   Every other entry takes its overflow pages before those of the old one become free, as in SQLite.
+- `overwrite_payload(cursor: RowCursorId, offset, bytes)` writes over a part of a row where it stands. The row keeps its
+  length, so bytes past its end are `BtreeError::PastPayload`, and a page that holds them already is not written.
 - `expect_ascending_keys(cursor)` says that the keys a `KeyCursorId` puts in come in the order of the index, as where
   `CREATE INDEX` fills it. Then the pages are left full. In any other order the index is sound all the same.
 
 A change never invalidates a cursor. The others of the tree keep their entry, or stand in its gap once it is gone, also
 after a vacuum or a rollback to a savepoint. A `rollback` takes the position of every cursor, `end_read` closes them,
-and `drop_tree` is `BtreeError::CursorsOpen` while any cursor is open.
+and `drop_tree` and `copy_pages` are `BtreeError::CursorsOpen` while any cursor is open.
 
 Errors: `BtreeError`, with `Display`. `Corrupt { page, fault: TreeFault }` names the page that shows the damage. After a
 change that failed halfway each further change, a savepoint, and a commit are `RollbackDue`, until a `rollback` or a
 `rollback_to_savepoint` to one opened before the failure.
 
-`BtreeError`, `TreeFault`, `IntegrityFault`, `FaultPlace`, `FaultKind`, `PageMove`, `SeekPosition`, and the ids of
-cursors have the lawful `Eq`, `Ord`, and `Hash`. `Btree` holds an open file, so it has no comparison. `TreeKind` is that
-of `sqlite_format`.
+`BtreeError`, `TreeFault`, `IntegrityFault`, `FaultPlace`, `FaultKind`, `PageMove`, `SecureDelete`, `SeekPosition`, and
+the ids of cursors have the lawful `Eq`, `Ord`, and `Hash`. `Btree` holds an open file, so it has no comparison.
+`TreeKind` is that of `sqlite_format`.
 
 ## Assumptions and limits
 
@@ -113,8 +141,11 @@ of `sqlite_format`.
 - The trees do not relate a table to its indexes: the caller changes both.
 - `payload_length` is what the entry states. `payload` compares it with the size of the database before it allocates.
 - A payload has at most 2147483647 bytes, as a value of SQLite.
-- The files are not equal byte for byte to those of SQLite: a vacuum moves pages to other places. The same changes in
-  the same order leave as many pages, as many free ones, and the same roots, also with auto-vacuum.
+- The files are not equal byte for byte to those of SQLite: a vacuum moves pages to other places, and a page that is
+  written anew has zeros between its cells, where SQLite can leave old bytes with `secure_delete` off. The same changes
+  in the same order leave as many pages, as many free ones, and the same roots, also with auto-vacuum.
+- `SecureDelete::On` wipes the database file. The rollback journal and the write-ahead log hold what a page was before
+  until they are cut or written over, as in SQLite.
 - A read of a damaged database can give entries that are wrong but well formed, also twice. A walk ends all the same: no
   tree is read deeper than 20 pages, a chain at most as long as the database, and a cursor that enters more pages in one
   direction than the database has answers an error.
@@ -122,7 +153,8 @@ of `sqlite_format`.
   change refuses a page it uses itself only where it would take that page as free or write the freelist into it. Every
   other page in use that a freelist names goes unnoticed, as in SQLite.
 - An overflow chain that comes back to itself, or names a page on the way from the root to its cell, is an error before
-  a page of it becomes free. One that names a page of another entry or tree goes unnoticed, as in SQLite.
+  a page of it becomes free or is written over; `clear_tree` and `drop_tree` find it as they come to that page, with a
+  rollback due. One that names a page of another entry or tree goes unnoticed, as in SQLite.
 - `check_integrity` finds what SQLite finds in the pages, and no more: not the order of the keys of an index, not a page
   of an index below a table or the reverse, and not whether an index has an entry for each row. The rest of
   `PRAGMA integrity_check` needs the schema.

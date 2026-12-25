@@ -253,8 +253,9 @@ a part of a module or what the machine lends to one.
 - A commit that fails on the file system may stand all the same, as in SQLite: the answer is that fault, and the next
   statement finds all changes of the transaction or none.
 - A database in WAL mode runs every program as another one does, and belongs to this one connection, as the README of
-  [`rattlebell__sqlite_pager`](../sqlite_pager/README.md) says. No instruction changes the mode or copies the log, and
-  `sqlite_btree` passes neither on. So a caller changes the mode before it gives the pager to the trees.
+  [`rattlebell__sqlite_pager`](../sqlite_pager/README.md) says. `Btree::convert_to` changes the mode and
+  `Btree::checkpoint` copies the log, but no instruction and no call of the machine reaches either yet. So a caller
+  changes the mode before it gives the trees to the machine, and leaves the log to the automatic checkpoint.
 
 ## Tables that keep their data in the database
 

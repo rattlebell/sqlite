@@ -1,0 +1,107 @@
+//! Bytes written over a part of a row, in its cell and in its chain, and the pages that takes.
+
+use rattlebell__sqlite_btree::BtreeError;
+use rattlebell__sqlite_format::{AutoVacuum, FormatVersion};
+use rattlebell__sqlite_pager::{CheckpointMode, PagerError, WriteIntent};
+use sqlite_test_support::databases::new_database;
+use sqlite_test_support::pages::geometry;
+
+use super::{commit_and_check, cursor_on, free_page_count, new_btree, new_writer, row, table_with_rows};
+
+pub fn run() {
+    check_parts();
+    check_refused_parts();
+    check_written_pages();
+}
+
+/// Every part of a row, over the edges of its pages too, while other cursors stand in the tree.
+fn check_parts() {
+    for auto_vacuum in [AutoVacuum::Off, AutoVacuum::Full] {
+        let (vfs, mut btree) = new_writer(new_database(geometry(512, 8), auto_vacuum));
+        let table = table_with_rows(&mut btree, 1..21, 3000);
+        let cursor = cursor_on(&mut btree, table, 9);
+        let beside = cursor_on(&mut btree, table, 10);
+        let on_same = cursor_on(&mut btree, table, 9);
+        let page_count = btree.pager().page_count();
+        let mut expected = row(9, 3000);
+        for (step, start) in [0, 1, 37, 38, 39, 500, 538, 539, 1500, 2999, 3000].into_iter().enumerate() {
+            for length in [0, 1, 2, 499, 500, 501, 1700, 3000] {
+                let end = (start + length).min(3000);
+                let bytes = vec![100 + step as u8; end - start];
+                assert_eq!(btree.overwrite_payload(cursor, start as u64, &bytes), Ok(()));
+                expected[start..end].copy_from_slice(&bytes);
+                assert_eq!(btree.payload(on_same), Ok(expected.clone()));
+            }
+        }
+        assert_eq!((btree.payload(beside), btree.rowid(beside)), (Ok(row(10, 3000)), Ok(10)));
+        assert_eq!((btree.next(cursor), btree.rowid(cursor)), (Ok(true), Ok(10)));
+        assert_eq!((btree.previous(on_same), btree.rowid(on_same)), (Ok(true), Ok(8)));
+        assert_eq!((btree.pager().page_count(), free_page_count(&mut btree)), (page_count, 0));
+
+        let entries = commit_and_check(&vfs, &mut btree, &[table]).remove(0);
+        for (entry, rowid) in entries.iter().zip(1..) {
+            assert_eq!(entry.payload, if rowid == 9 { expected.clone() } else { row(rowid, 3000) });
+        }
+    }
+}
+
+/// A part that the row does not have, a cursor on no row, and a call without a transaction change nothing, so none of
+/// them asks for a rollback.
+fn check_refused_parts() {
+    let (vfs, mut btree) = new_writer(new_database(geometry(512, 0), AutoVacuum::Off));
+    let table = table_with_rows(&mut btree, 1..21, 900);
+    let cursor = cursor_on(&mut btree, table, 9);
+    for (offset, length) in [(899, 2), (900, 1), (901, 0), (0, 901), (u64::MAX, 1), (u64::MAX, 0)] {
+        let bytes = vec![1; length];
+        assert_eq!(btree.overwrite_payload(cursor, offset, &bytes), Err(BtreeError::PastPayload));
+    }
+    let nowhere = btree.open_row_cursor(table);
+    assert_eq!(btree.overwrite_payload(nowhere, 0, b""), Err(BtreeError::NoEntry));
+    btree.seek_rowid(nowhere, 5).unwrap();
+    btree.delete(nowhere).unwrap();
+    assert_eq!(btree.overwrite_payload(nowhere, 0, b"a"), Err(BtreeError::NoEntry));
+    btree.close_cursor(nowhere).unwrap();
+    assert_eq!(btree.overwrite_payload(nowhere, 0, b"a"), Err(BtreeError::NoCursor));
+
+    let rows = commit_and_check(&vfs, &mut btree, &[table]).remove(0);
+    assert!(rows.len() == 19 && rows.iter().all(|entry| entry.payload == row(entry.rowid.unwrap(), 900)));
+    btree.commit().unwrap();
+    let no_transaction = Err(BtreeError::Pager(PagerError::NoTransaction));
+    assert_eq!(btree.overwrite_payload(cursor, 0, b"a"), no_transaction);
+}
+
+/// The log of a database in WAL mode has a frame for each page a transaction wrote, so it counts them.
+fn check_written_pages() {
+    let (_, mut btree) = new_btree(new_database(geometry(512, 0), AutoVacuum::Off));
+    btree.convert_to(FormatVersion::WriteAheadLog).unwrap();
+    btree.begin_write(WriteIntent::Reserved).unwrap();
+    let table = table_with_rows(&mut btree, 1..21, 5000);
+    btree.commit().unwrap();
+    btree.end_read().unwrap();
+
+    let mut content = row(9, 5000);
+    let mut count_written = |offset: usize, bytes: &[u8]| {
+        btree.checkpoint(CheckpointMode::Truncate).unwrap();
+        btree.begin_write(WriteIntent::Reserved).unwrap();
+        let cursor = cursor_on(&mut btree, table, 9);
+        btree.overwrite_payload(cursor, offset as u64, bytes).unwrap();
+        content[offset..offset + bytes.len()].copy_from_slice(bytes);
+        assert_eq!(btree.payload(cursor), Ok(content.clone()));
+        btree.commit().unwrap();
+        btree.end_read().unwrap();
+        btree.checkpoint(CheckpointMode::Passive).unwrap().unwrap().frame_count
+    };
+    let same = row(9, 5000);
+    assert_eq!(count_written(0, &same), 0);
+    // The cell, then a page of the chain, then one byte in each of two.
+    assert_eq!(count_written(0, b"new"), 1);
+    assert_eq!(count_written(2500, b"new"), 1);
+    let mut whole = same;
+    whole[..3].copy_from_slice(b"new");
+    whole[2500..2503].copy_from_slice(b"new");
+    whole[1000] = 1;
+    whole[4999] = 1;
+    assert_eq!(count_written(0, &whole), 2);
+    // The leaf and the 9 pages of the chain.
+    assert_eq!(count_written(0, &[3; 5000]), 10);
+}
