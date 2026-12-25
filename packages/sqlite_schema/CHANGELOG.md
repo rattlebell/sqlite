@@ -87,18 +87,29 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundAssignment::value` is an `AssignedValue`: `Given` with the expression that stood there, or `Default` where a
     foreign key sets the DEFAULT of its column, which stands in the `BoundTable` of the target and was copied for each
     key.
+- answer what a planner asks of groups, entries, and statistics (#37)
+  - `BoundQuery::group_by` holds a `GroupTerm` for each term: the `SortTerm`, and the result that it stands for, which
+    SQLite reads from the group. A COLLATE around a term that is a result by its name or its text stands twice there, as
+    in SQLite.
+  - `ResultOrder` has the field `is_collated`, whether a COLLATE is written around the term.
 
 ### Features
 
 - complete what a planner asks of a statement (#32)
   - The statement VACUUM holds the trees and the rows that the new database gets, and the tables to copy, in the order of
     SQLite.
-- tell the kind of a schema row (#37)
+- answer what a planner asks of groups, entries, and statistics (#37)
   - `SchemaRow::is_kind` answers whether a row stands for a table, an index, a view, or a trigger, and `kind_word` gives
     the word that the column `type` holds for each.
+  - `Index::entry_terms` gives what an entry holds, `SortOrder::has_nulls_apart` says whether the nulls stand on the
+    other side than the direction puts them on, and `DatabaseSchema::statistics_query` is the statement that reads what
+    ANALYZE left in `sqlite_stat1`.
+  - `BoundExpression::collated`, which puts a COLLATE around an expression, is public.
 
 ### Fixes
 
+- answer what a planner asks of groups, entries, and statistics (#37)
+  - `x IS true COLLATE nocase` and `x IS true` are two different expressions for `likeness`, as in SQLite.
 - complete what a planner asks of a statement (#32)
   - DROP TABLE deletes the rows first also where the only foreign key that names the table cannot be bound, so
     `ImplicitDelete::needs_open_violation` is false there.
