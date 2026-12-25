@@ -10,9 +10,9 @@ use rattlebell__sqlite_vfs::MemoryVfs;
 use rattlebell__sqlite_vm::{
     Affinity, BinaryOperator, BloomFilterId, Comparison, Condition, ConflictClause, ConstraintKind, Cursor, Direction,
     Failure, HeaderField, IndexCursor, IndexSource, Instruction, KeySource, Label, Machine, MachineSettings, Program,
-    ProgramBuilder, RegisterComparison, RegisterRange, Root, RoutineBuilder, SeekBound, SorterCursor, StrictColumn,
-    StrictType, TableCursor, TableSource, TransactionAction, TreeCursor, UnaryOperator, ValueType, ViolationTiming,
-    VmError,
+    ProgramBuilder, Register, RegisterComparison, RegisterRange, Root, RoutineBuilder, SeekBound, SorterCursor,
+    StrictColumn, StrictType, TableCursor, TableSource, TransactionAction, TreeCursor, UnaryOperator, ValueType,
+    ViolationTiming, VmError,
 };
 use sqlite_test_support::pages::{bytes_of, page, widened, ENCODINGS};
 
@@ -20,8 +20,8 @@ use super::functions::{abs, sum};
 use super::program::{every_variant, variants_in};
 use super::support::{
     blob, build_calling_program, build_program, build_transaction, connect_with, create_tree, define_counting_main,
-    define_main, define_with_parameters, integer, integers, load_all, load_one, open_machine, open_machine_with,
-    push_call, push_delete_key, push_emit, push_emit_entry, push_emit_value, push_emit_value_unless, push_insert_key,
+    define_main, define_with_parameters, failure_of, integer, integers, load_all, load_one, open_machine,
+    open_machine_with, push_call, push_delete_key, push_emit, push_emit_entry, push_emit_value, push_emit_value_unless, push_insert_key,
     push_insert_registers, push_insert_row, push_record, push_walk, register_at, remaining_rows, run_program,
     stored_rowids, table_at, text, try_run, Rows, MAIN, NULL, READING, VIOLATED, WRITING,
 };
@@ -47,6 +47,7 @@ pub fn run() {
     do_arithmetic_on_registers(&mut bench);
     move_subtypes(&mut bench);
     make_records(&mut bench);
+    store_reals_as_integers(&mut bench);
     read_entries(&mut bench);
     seek_entries(&mut bench);
     change_entries(&mut bench);
@@ -582,22 +583,32 @@ fn call_routines(bench: &mut Bench) {
     assert_eq!(rows, expected);
 }
 
+/// The error and the message that a statement ends with; `machine.rt` has those of the other instructions that fail.
 fn fail_for_each_reason(bench: &mut Bench) {
-    let constraint = |kind| Failure::Constraint { kind, detail: None };
-    for (failure, error) in [
-        (constraint(ConstraintKind::NotNull), VmError::Constraint(ConstraintKind::NotNull)),
-        (Failure::Other { message: "no".to_string() }, VmError::Failed),
-    ] {
-        let failed = bench.try_rows(|routine| {
+    let mut ends_with = |failure: &dyn Fn(&mut RoutineBuilder) -> Failure, error: VmError, message: &str| {
+        let program = build_program(&[], |routine| {
+            let failure = failure(routine);
             routine.push(Instruction::Fail { clause: ConflictClause::Abort, failure });
         });
-        assert_eq!(failed, Err(error));
+        bench.variants.append(&mut variants_in(&program));
+        assert_eq!(failure_of(&mut bench.machine, program), (error, message.to_string()));
+    };
+    for (kind, detail, message) in [
+        (ConstraintKind::Unique, Some("t.a"), "UNIQUE constraint failed: t.a"),
+        (ConstraintKind::NotNull, Some("t.b"), "NOT NULL constraint failed: t.b"),
+        (ConstraintKind::Check, Some("b<>9"), "CHECK constraint failed: b<>9"),
+        (ConstraintKind::ForeignKey, None, "FOREIGN KEY constraint failed"),
+        (ConstraintKind::Unspecified, None, "constraint failed"),
+    ] {
+        let constraint = |_: &mut RoutineBuilder| Failure::Constraint { kind, detail: detail.map(str::to_string) };
+        ends_with(&constraint, VmError::Constraint(kind), message);
     }
-    let raised = bench.try_rows(|routine| {
-        let message = load_one(routine, text("raised"));
-        routine.push(Instruction::Fail { clause: ConflictClause::Fail, failure: Failure::Raise { message } });
-    });
-    assert_eq!(raised, Err(VmError::Constraint(ConstraintKind::Trigger)));
+    for (raised, message) in [(text("no way"), "no way"), (integer(7), "7")] {
+        let raise = |routine: &mut RoutineBuilder| Failure::Raise { message: load_one(routine, raised.clone()) };
+        ends_with(&raise, VmError::Constraint(ConstraintKind::Trigger), message);
+    }
+    ends_with(&|_| Failure::Damage, VmError::DamageFound, "corrupt database");
+    ends_with(&|_| Failure::Other { message: "can't do it".to_string() }, VmError::Failed, "can't do it");
 }
 
 fn load_and_copy(bench: &mut Bench) {
@@ -877,24 +888,102 @@ fn make_records(bench: &mut Bench) {
     let (_, mut machine) = open_machine_with(settings);
     let digits = text(&format!("{:0>60}", 1));
     for (affinities, answer) in [
-        (Some(vec![Affinity::Integer; 2]), Ok(vec![vec![integer(1), integer(1)]])),
+        (Some(vec![Affinity::Integer; 2]), Ok(vec![vec![integer(1); 3]])),
         (None, Err(VmError::TooLong)),
     ] {
         let rows = try_run(&mut machine, |routine| {
-            let table = routine.ephemeral_table();
-            let cursor = routine.table_cursor(TableSource::Ephemeral(table), 2);
             let values = load_all(routine, &[digits.clone(), digits.clone()]);
-            let (rowid, record) = (load_one(routine, integer(1)), routine.register());
-            routine.push(Instruction::MakeRecord { values, affinities, into: record });
-            routine.push(Instruction::InsertRow { cursor, rowid, record, is_counted: false, is_last_rowid: false });
-            for column in [0, 1] {
-                let into = register_at(values, column);
-                routine.push(Instruction::Column { cursor: cursor.into(), column, missing: NULL, into });
-            }
-            push_emit(routine, values);
+            push_stored(routine, values, affinities);
         });
         assert_eq!(rows, answer);
     }
+}
+
+/// Puts registers into the record of a new table and gives out what it holds, behind the rowid 1.
+fn push_stored(routine: &mut RoutineBuilder, values: RegisterRange, affinities: Option<Vec<Affinity>>) {
+    let table = routine.ephemeral_table();
+    let cursor = routine.table_cursor(TableSource::Ephemeral(table), values.len());
+    let (rowid, record) = (load_one(routine, integer(1)), routine.register());
+    routine.push(Instruction::MakeRecord { values, affinities, into: record });
+    routine.push(Instruction::InsertRow { cursor, rowid, record, is_counted: false, is_last_rowid: false });
+    let columns: Vec<usize> = (0..values.len()).collect();
+    push_emit_entry(routine, cursor.into(), &columns);
+}
+
+/// What a record holds for a column c of the type REAL in `RETURNING +c`, `RETURNING CAST(c AS REAL)`, and the like.
+/// `values.rt` has which reals are integers there.
+fn store_reals_as_integers(bench: &mut Bench) {
+    let real = Value::Real;
+    for (value, expected) in [
+        (real(6.0), integer(6)),
+        (real(6.5), real(6.5)),
+        (integer(6), integer(6)),
+        (text("6.0"), text("6.0")),
+        (NULL, NULL),
+    ] {
+        let rows = bench.rows(|routine| {
+            let register = load_one(routine, value.clone());
+            routine.push(Instruction::StoreAsInteger { register });
+            push_emit(routine, register);
+            push_stored(routine, register.into(), None);
+        });
+        // The register itself keeps its value.
+        assert_eq!(rows, [vec![value], vec![integer(1), expected]]);
+    }
+
+    let cast = |register, affinity| Instruction::Cast { register, affinity };
+    let convert = |register: Register, affinity| Instruction::ApplyAffinity {
+        registers: register.into(),
+        affinities: vec![affinity],
+    };
+    let check = |register: Register, column_type| Instruction::CheckTypes {
+        values: register.into(),
+        columns: vec![StrictColumn { column_type, description: String::new() }],
+    };
+    // What happens to a real 6.0 and what a record holds then. A conversion that leaves a real as it is leaves the mark
+    // too, every other one gives a value like any other.
+    let cases: [(&dyn Fn(Register) -> Vec<Instruction>, Value); 11] = [
+        (&|register| vec![cast(register, Affinity::Numeric)], integer(6)),
+        (&|register| vec![cast(register, Affinity::Real)], real(6.0)),
+        (&|register| vec![cast(register, Affinity::Text), convert(register, Affinity::Real)], real(6.0)),
+        (&|register| vec![cast(register, Affinity::Integer), convert(register, Affinity::Real)], real(6.0)),
+        (&|register| vec![convert(register, Affinity::Blob)], integer(6)),
+        (&|register| vec![convert(register, Affinity::FlexibleNumeric)], integer(6)),
+        (&|register| vec![convert(register, Affinity::Real)], real(6.0)),
+        (&|register| vec![check(register, StrictType::Any)], integer(6)),
+        (&|register| vec![check(register, StrictType::Real)], real(6.0)),
+        (&|register| vec![Instruction::IntegerToReal { register }], real(6.0)),
+        (
+            &|register| {
+                let integer = Instruction::RequireInteger { register, otherwise: None };
+                vec![integer, Instruction::IntegerToReal { register }]
+            },
+            real(6.0),
+        ),
+    ];
+    for (place, (change, expected)) in cases.into_iter().enumerate() {
+        let rows = bench.rows(|routine| {
+            let register = load_one(routine, real(6.0));
+            routine.push(Instruction::StoreAsInteger { register });
+            for instruction in change(register) {
+                routine.push(instruction);
+            }
+            push_stored(routine, register.into(), None);
+        });
+        assert_eq!(rows, [[integer(1), expected]], "case {}", place);
+    }
+
+    // A copy is stored the same way, and what is computed is not.
+    let rows = bench.rows(|routine| {
+        let values = load_all(routine, &[real(6.0), NULL, integer(0)]);
+        let [column, copy, zero] = [0, 1, 2].map(|index| register_at(values, index));
+        routine.push(Instruction::StoreAsInteger { register: column });
+        routine.push(Instruction::Copy { from: column.into(), into: copy.into() });
+        let operator = BinaryOperator::Add;
+        routine.push(Instruction::Binary { operator, left: column, right: zero, into: column });
+        push_stored(routine, values, None);
+    });
+    assert_eq!(rows, [[integer(1), real(6.0), integer(6), integer(0)]]);
 }
 
 fn read_entries(bench: &mut Bench) {

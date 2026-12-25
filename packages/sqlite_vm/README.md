@@ -193,8 +193,15 @@ a part of a module or what the machine lends to one.
 - `ClearTree` empties a stored tree by its root and opens no cursor. `Clear` empties the tree of a cursor, such as an
   ephemeral one. Each change of a database looks at every cursor that is open on it, so a program that clears many
   stored trees does it by `ClearTree`.
+- `StoreAsInteger` marks a real in a register as one that a record holds as an integer where it can, as SQLite keeps
+  the value of a column of the type REAL for RETURNING. Only a record, a function that hands on its argument, and
+  `SubtypedValue::is_stored_as_integer` see the mark: the value stays a real for `typeof`, a comparison, and a text.
+  Whatever computes a value gives one without it.
 - `Failure::Constraint` with `ConstraintKind::Unspecified` is the bare `SQLITE_CONSTRAINT`, with which `ALTER TABLE`
   ends where a row breaks the constraint it adds.
+- `Failure::Damage` is for a program that finds damage by what it reads, as an upsert does whose index names no row. The
+  transaction goes on behind it, unlike behind damage that the machine meets. For a statement around this one, to which
+  a function or a virtual table hands the failure on, it is damage like any other.
 - A subroutine, a coroutine, a row set, a Bloom filter, an accumulator, and an ephemeral tree are declarations of a
   routine, not values in a register. Each call of the routine has its own.
 - A Bloom filter knows a text by its bytes. So a program puts one only before a search whose texts compare by the
