@@ -95,9 +95,16 @@ impl Select {
         }
     }
 
+    /// The program of the statement alone, over the table that it names.
+    pub fn program(&self, table: &Arc<VirtualTable>, encoding: TextEncoding) -> Arc<Program> {
+        define_main(ProgramBuilder::new(encoding), &[READING], |routine| {
+            self.write(routine, table, encoding, |_| {});
+        })
+    }
+
     /// Writes its loop, which runs `behind_row` once it gave a row. What the table does not check itself, such as a
     /// `<` for a limit of the rowid, nothing checks here.
-    fn write(
+    pub fn write(
         &self,
         routine: &mut RoutineBuilder,
         table: &Arc<VirtualTable>,
@@ -122,7 +129,7 @@ impl Select {
         let read = |routine: &mut RoutineBuilder, column: usize, into: Register| {
             routine.push(Instruction::VirtualColumn { cursor, column, column_use: ColumnUse::Read, into });
         };
-        push_scan(routine, cursor, plan.number, plan.text.clone(), arguments, |routine| {
+        let write_row = |routine: &mut RoutineBuilder| {
             let values = routine.registers(self.outputs.len());
             for (place, output) in self.outputs.iter().enumerate() {
                 let into = register_at(values, place);
@@ -144,13 +151,22 @@ impl Select {
             }
             push_emit(routine, values);
             behind_row(routine);
-        });
+        };
+        let (number, text) = (plan.number, plan.text.clone());
+        if !plan.has_one_row {
+            return push_scan(routine, cursor, number, text, arguments, write_row);
+        }
+        // Without a loop around it, a change of the row is one that gets no savepoint.
+        let if_none = routine.label();
+        routine.push(Instruction::VirtualFilter { cursor, number, text, arguments, lists: Vec::new(), if_none });
+        write_row(routine);
+        routine.place(if_none);
     }
 }
 
 /// The program for the text by which `fts5vocab` asks a table for the number of a cursor over it, such as
 /// `SELECT t.'t' FROM 'main'.'t' AS t WHERE t.'t' MATCH '*id'`.
-fn cursor_number_program(sql: &str, modules: &ConnectedModules, encoding: TextEncoding) -> Option<Arc<Program>> {
+pub fn cursor_number_program(sql: &str, modules: &ConnectedModules, encoding: TextEncoding) -> Option<Arc<Program>> {
     let rest = sql.strip_suffix(" MATCH '*id'")?.strip_prefix("SELECT t.'")?;
     let (_, rest) = rest.split_once("' FROM '")?;
     let (names, _) = rest.split_once("' AS t WHERE t.")?;
@@ -159,10 +175,7 @@ fn cursor_number_program(sql: &str, modules: &ConnectedModules, encoding: TextEn
     let table = modules.handle(database, &name)?;
     let declaration = table.declaration()?;
     let column = declaration.columns().iter().position(|column| column.name.eq_ignore_ascii_case(&name))?;
-    let select = Select::from("", &[Output::Column(column)]).matching(column, "*id");
-    Some(define_main(ProgramBuilder::new(encoding), &[READING], |routine| {
-        select.write(routine, &table, encoding, |_| {});
-    }))
+    Some(Select::from("", &[Output::Column(column)]).matching(column, "*id").program(&table, encoding))
 }
 
 impl Searches {
@@ -200,8 +213,6 @@ impl Searches {
             tables.fts5.add_function(name, Arc::clone(function));
         }
         tables.fts5.register_functions(tables.connection.schema().functions()).unwrap();
-        let encoding = tables.connection.encoding();
-        tables.connection.set_fallback(move |sql, modules| cursor_number_program(sql, modules, encoding));
         tables.run(script);
         Searches { tables }
     }
@@ -341,19 +352,34 @@ fn readable(value: &Value, encoding: TextEncoding) -> String {
 /// A change of one row.
 #[derive(Debug, Clone)]
 pub enum Change {
-    /// The rowid and the value of each column, with the two hidden ones.
+    /// The rowid, or NULL where the table chooses one, and the value of each column, with the two hidden ones.
     Insert(Value, Vec<Value>),
+    /// The row `key` gets the rowid `new_key` and a value for each column, which is NULL where a column is one of
+    /// `unassigned`.
+    Update { key: i64, new_key: Value, columns: Vec<Value>, unassigned: Vec<usize> },
     Delete(i64),
 }
 
 impl Change {
     /// Loads what the instruction of the change names, with the texts in `encoding`.
-    fn load(&self, routine: &mut RoutineBuilder, encoding: TextEncoding) -> VirtualChange {
+    pub fn load(&self, routine: &mut RoutineBuilder, encoding: TextEncoding) -> VirtualChange {
+        let load_columns = |routine: &mut RoutineBuilder, columns: &[Value]| {
+            let columns: Vec<Value> = columns.iter().map(|value| in_encoding(value.clone(), encoding)).collect();
+            load_all(routine, &columns)
+        };
         match self {
             Change::Insert(rowid, columns) => {
-                let columns: Vec<Value> = columns.iter().map(|value| in_encoding(value.clone(), encoding)).collect();
-                let rowid = load_one(routine, rowid.clone());
-                VirtualChange::Insert { rowid, columns: load_all(routine, &columns) }
+                let register = load_one(routine, in_encoding(rowid.clone(), encoding));
+                if *rowid != Value::Null {
+                    routine.push(Instruction::RequireInteger { register, otherwise: None });
+                }
+                VirtualChange::Insert { rowid: register, columns: load_columns(routine, columns) }
+            }
+            Change::Update { key, new_key, columns, unassigned } => {
+                let key = load_one(routine, Value::Integer(*key));
+                let new_key = load_one(routine, in_encoding(new_key.clone(), encoding));
+                let columns = load_columns(routine, columns);
+                VirtualChange::Update { key, new_key, columns, unassigned: unassigned.clone() }
             }
             Change::Delete(rowid) => VirtualChange::Delete { key: load_one(routine, Value::Integer(*rowid)) },
         }
