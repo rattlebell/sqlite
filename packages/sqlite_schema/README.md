@@ -75,8 +75,10 @@ assert_eq!(plan.databases[0].cookie, 2);
 The schema:
 
 - `DatabaseSchema::from_rows(database, rows, header, &environment)` makes the schema of one database from the rows of its
-  schema table, and `read(&mut btree, database, &environment)` fetches them from the trees first. `empty` is that of a
-  database nothing was put into yet. It holds each `Table`, `View`, `VirtualTable`, `Index`, and `Trigger`.
+  schema table, and `read(&mut btree, database, encoding_if_empty, &environment)` fetches them from the trees first. The
+  trees do not tell the encoding that a database without a page will get, so the caller says it. `empty` is the schema
+  of a database nothing was put into yet. It holds each `Table`, `View`, `VirtualTable`, `Index`, and `Trigger`, and
+  `opened` gives back the `OpenDatabase` it is of, for whoever reads the schema again.
 - `SchemaRows::new(&header, page_size)` collects the rows for `from_rows` where a program reads them: `push` takes the
   five values of each as they are stored, and `into_rows` gives them all. In a damaged file many rows can share a page,
   so `push` refuses rows that are together larger than the database, before they fill the memory.
@@ -163,8 +165,8 @@ What a planner does with a bound statement:
 
 What the caller hands in, an `Environment`. It owns its parts, each behind an `Arc`, so a clone of it is cheap, outlives
 the call, and can go to another thread. `is_same` tells whoever keeps what it prepared whether that still holds: the
-parts are the same ones behind the same `Arc`s, and the settings are equal. So a connection that changes its functions
-puts the changed registry behind a new `Arc`.
+parts are the same ones behind the same `Arc`s, the settings are equal, and `is_within_statement` is the same. So a
+connection that changes its functions puts the changed registry behind a new `Arc`.
 
 - `Functions` finds the function of a call. The `FunctionRegistry` of `sqlite_functions` is one.
 - `Collations` finds a collation, the three of SQLite among them. `BuiltInCollations` finds these three alone.
@@ -184,7 +186,8 @@ puts the changed registry behind a new `Arc`.
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
 - `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
 - `is_within_statement` says that the statement runs within another one, as the SQL of a virtual table does. "Protection"
-  says what that changes.
+  says what that changes. A schema that is read while a statement runs takes `true` too: behind the plan that the
+  statement carried out, and for ATTACH.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. A type has no comparison where it holds, at any
 depth, a function, a collation, or an `f64`: so no bound expression and no query has one, and nothing that holds one of
@@ -263,8 +266,10 @@ A `DatabaseChange` lists what has to happen in one database, in the order of its
 
 The plan is the only home of these facts, and one executor above carries them out, simple ones too: with a second one
 here, the order of the writes and the roots that move under auto-vacuum would have two homes. Once a plan is carried
-out, the schema is read again from its rows, as after a change of another connection. Where SQLite writes in another
-order, the comment of the field says so.
+out, the schema is read again from its rows. SQLite does so while the statement still runs, so this read takes
+`is_within_statement: true`, else defensive mode refuses a trigger of a shadow table that was there before the mode.
+After a change of another connection, and after a ROLLBACK, it is read before the next statement, with `false`. Where
+SQLite writes in another order, the comment of the field says so.
 
 IF EXISTS and IF NOT EXISTS with nothing to do give a plan without a database. REINDEX and ANALYZE are statements of
 their own, since they change no definition.
@@ -322,8 +327,9 @@ limit. Beside them:
   with calls of its own has to keep to that room; the walks and `try_rewrite` need no stack. All that SQLite takes stays
   below, but for views that nest where it measures only in part, as said in "What differs from SQLite". Views and
   queries past its own limits can get this error in place of the one of SQLite.
-- **The size of a schema.** `SchemaRows` refuses the rows of a schema table that are together longer than its file. The
-  copies of keys and names that its indexes make take at most 100 MB, else `IndexesTooLarge`.
+- **The size of a schema.** `SchemaRows` refuses the rows of a schema table that are together longer than its file, and
+  `DatabaseSchema::read` also counts what stands behind their five columns, before it copies a row. The copies of keys
+  and names that its indexes make take at most 100 MB, else `IndexesTooLarge`.
 - Every map over names is an ordered one, so no choice of names makes a lookup slow.
 
 ## What differs from SQLite
