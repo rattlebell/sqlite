@@ -2,8 +2,8 @@
 
 The built-in functions of [SQLite 3](https://sqlite.org/lang_corefunc.html), for Rattle: scalar, mathematical,
 aggregate, and window functions and the dates, over the function types of `sqlite_vm`, with a registry that an
-application adds its own to. It parses no SQL and runs no statement: the planner asks the registry which function a call
-means and builds the program that calls it.
+application adds its own to. It parses no SQL and runs no statement itself: the planner asks the registry which function
+a call means and builds the program that calls it.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -52,15 +52,18 @@ assert!(registry.find("upper", 1).is_ok());
 - `FunctionSettings`: the `TimeZone` for `localtime` and `utc`, the `LikeSettings`, the most memory an accumulator may
   hold, and the options `sqlite_compileoption_get` lists.
 - `FunctionDefinition`: a name, an `ArgumentCount`, an `Implementation`, and `FunctionProperties`. `scalar` makes one
-  from a closure, `aggregate` one from a closure that begins a `WindowAccumulator`, which serves a group and the frame
-  of a window alike, and `new` one from any `Implementation`, whose functions are closures of the types of `sqlite_vm`.
-  None of them knows its name: the planner gives that of the definition, which has it in lower case, to the builder of
-  a program.
+  from a closure, `hosted` one from a closure that can run programs within the statement that calls it, `aggregate` one
+  from a closure that begins a `WindowAccumulator`, which serves a group and the frame of a window alike, and `new` one
+  from any `Implementation`, whose functions are closures of the types of `sqlite_vm`. None of them knows its name: the
+  planner gives that of the definition, which has it in lower case, to the builder of a program.
 - `FunctionProperties`: the `Stability` (whether it is deterministic), the `Trust` (innocuous, or for direct use only),
   which is that of `sqlite_vm`, and whether it uses a collation and reads or gives a subtype. The default is what
   `sqlite3_create_function` gives a function without a flag.
 - `Implementation` says what a program does for a call:
   - `Scalar`: it calls one of the `ScalarForms`. `like` has the `LikeShape` of `LIKE` and `GLOB`.
+  - `Hosted`: it calls a `TableFunction` of `sqlite_vm` with the statement around the call, for a function that a module
+    brings beside its tables, such as `rtreecheck`. What the function runs there follows "Tables that keep their data in
+    the database" in the README of [`rattlebell__sqlite_vm`](../sqlite_vm/README.md).
   - `Inline`: it calls nothing, since the planner writes instructions for the `InlineFunction`.
   - `Aggregate`: it steps an accumulator over a group or over the frame of a window.
   - `Window`: it steps an accumulator over a frame, which can be a `FixedFrame` whatever the statement says.
@@ -73,6 +76,9 @@ assert!(registry.find("upper", 1).is_ok());
   properties of most of them. `argument` gives an argument of a call, `utf8_text_of` reads a value as a text in UTF-8,
   and `c_text_argument` an argument so up to its first NUL. `text_value` and `blob_value` make the value of a function
   under the limit, and `out_of_memory` is the failure of one that would keep more than `LARGEST_ALLOCATION`.
+- For a module that writes SQL or shows reals: `quoted_name` is a name in double quotes for a statement, `"%w"` of
+  `sqlite3_mprintf`, which ends before the first NUL of the name. `short_real_text` is a real with at most 6 significant
+  digits, `%g` there.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `FunctionDefinition`, `Implementation`,
 `ScalarForms`, `FunctionSettings`, and `FunctionRegistry` hold functions or a time zone, so they have no comparison.
