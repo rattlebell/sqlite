@@ -1,0 +1,557 @@
+//! The rows of `json_each`, `json_tree`, and their two forms for JSONB, by programs over the virtual tables. The
+//! commands of `interop/tables.rt` run theirs by `ElementTables` too.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{SortDirection, TextEncoding, Value};
+use rattlebell__sqlite_json::{modules, JSON_SUBTYPE};
+use rattlebell__sqlite_vm::{
+    ColumnUse, Comparison, ConstraintOperator, Creation, IndexConstraint, IndexPlan, IndexQuestion, Instruction,
+    Machine, MachineSettings, OrderTerm, PlanAnswer, Program, ProgramBuilder, RoutineBuilder, RowsWanted, Step, Trust,
+    UsedColumns, VirtualTable, VmError,
+};
+use sqlite_test_support::pages::{in_encoding, to_hex, ENCODINGS};
+use sqlite_vm_tests::support::{
+    blob, build_program, column_subject, connecting, define_main, execute, integer, load_all, open_machine_with,
+    push_emit, push_scan, register_at, row_of, single, text, Rows, NULL, TOO_BIG,
+};
+
+use super::support::{for_each_jsonb_damage, jsonb, jsonb_of, MALFORMED};
+
+/// The columns that say where an element stands.
+const PLACES: &str = "id,parent,key,type,fullkey,path";
+
+/// The columns that a call can read of a damaged element too.
+const SOUND_COLUMNS: &str = "id,type,fullkey";
+
+/// The four tables, connected.
+pub struct ElementTables {
+    machine: Machine,
+    encoding: TextEncoding,
+    tables: Vec<Arc<VirtualTable>>,
+}
+
+/// What a scan gave: its rows, and why it failed behind them, if it did.
+pub struct Scan {
+    pub rows: Rows,
+    pub error: Option<(VmError, String)>,
+}
+
+impl ElementTables {
+    pub fn connect(encoding: TextEncoding, length_limit: usize) -> ElementTables {
+        let (_, mut machine) = open_machine_with(MachineSettings { length_limit, ..MachineSettings::default() });
+        let mut tables = Vec::new();
+        for module in modules() {
+            let table = Arc::new(VirtualTable::eponymous(module).unwrap());
+            execute(&mut machine, connecting(&table)).unwrap();
+            tables.push(table);
+        }
+        ElementTables { machine, encoding, tables }
+    }
+
+    fn table(&self, name: &str) -> &Arc<VirtualTable> {
+        self.tables.iter().find(|table| table.name() == name).expect("the table is one of the four")
+    }
+
+    /// The `columns` of the rows that the table `name` gives for `arguments`. A column has its name in SQL, and that
+    /// name in `subtype(…)` stands for its subtype, which is NULL where there is none. The texts are in the encoding of
+    /// the tables.
+    pub fn scan(&mut self, name: &str, columns: &str, arguments: &[Value]) -> Scan {
+        self.run(define_main(ProgramBuilder::new(self.encoding), &[], |routine| {
+            push_scan_of(routine, self.table(name), columns, arguments);
+        }))
+    }
+
+    fn run(&mut self, program: Arc<Program>) -> Scan {
+        let statement = self.machine.prepare(program);
+        let mut rows = Vec::new();
+        let error = loop {
+            match self.machine.step(statement) {
+                Ok(Step::Row) => rows.push(row_of(&self.machine, statement).unwrap()),
+                Ok(Step::Done) => break None,
+                Err(error) => break Some((error, self.machine.message(statement).unwrap().to_string())),
+            }
+        };
+        // It answers the error once more.
+        let _ = self.machine.finalize(statement);
+        Scan { rows, error }
+    }
+
+    /// Holds a scan that does not fail to its rows, each written as `sqlite3` prints it.
+    #[track_caller]
+    fn check(&mut self, name: &str, columns: &str, arguments: &[Value], expected: &[&str]) {
+        let scan = self.scan(name, columns, arguments);
+        assert_eq!((lines_of(&scan.rows), scan.error), (lines(expected), None), "{}({:?})", name, arguments);
+    }
+
+    /// As `check`, for a scan that fails with `message` behind the rows.
+    #[track_caller]
+    fn check_failure(&mut self, name: &str, columns: &str, arguments: &[Value], expected: &[&str], message: &str) {
+        let scan = self.scan(name, columns, arguments);
+        let error = Some((VmError::Failed, message.to_string()));
+        assert_eq!((lines_of(&scan.rows), scan.error), (lines(expected), error), "{}({:?})", name, arguments);
+    }
+}
+
+impl Default for ElementTables {
+    /// In a database of UTF-8 with the limit SQLite begins with.
+    fn default() -> ElementTables {
+        ElementTables::connect(TextEncoding::Utf8, MachineSettings::default().length_limit)
+    }
+}
+
+/// Gives out `columns` of each row of a scan over `table` for `arguments`.
+fn push_scan_of(routine: &mut RoutineBuilder, table: &Arc<VirtualTable>, columns: &str, arguments: &[Value]) {
+    let declaration = table.declaration().unwrap();
+    let place_of = |name: &str| declaration.columns().iter().position(|column| column.name == name).unwrap();
+    // The numbers `jsonEachBestIndex` gives a plan without `json`, one with it, and one with `root` too.
+    let number = [0, 1, 3][arguments.len()];
+    let table = routine.virtual_table(Arc::clone(table));
+    let cursor = routine.virtual_cursor(table);
+    let arguments = load_all(routine, arguments);
+    push_scan(routine, cursor, number, arguments, |routine| {
+        let names: Vec<&str> = columns.split(',').collect();
+        let values = routine.registers(names.len());
+        for (index, name) in names.into_iter().enumerate() {
+            let into = register_at(values, index);
+            if name == "rowid" {
+                routine.push(Instruction::VirtualRowid { cursor, into });
+                continue;
+            }
+            let of_subtype = name.strip_prefix("subtype(").and_then(|rest| rest.strip_suffix(")"));
+            let column = place_of(of_subtype.unwrap_or(name));
+            routine.push(Instruction::VirtualColumn { cursor, column, column_use: ColumnUse::Read, into });
+            if of_subtype.is_some() {
+                routine.push(Instruction::ReadSubtype { from: into, into });
+            }
+        }
+        push_emit(routine, values);
+    });
+}
+
+fn lines(expected: &[&str]) -> Vec<String> {
+    expected.iter().map(|line| line.to_string()).collect()
+}
+
+/// Rows as `sqlite3` prints them with `.nullvalue NULL`, but for a blob, which is its literal.
+fn lines_of(rows: &Rows) -> Vec<String> {
+    let word_of = |value: &Value| match value {
+        Value::Null => "NULL".to_string(),
+        Value::Integer(integer) => integer.to_string(),
+        Value::Real(real) => format!("{:?}", real),
+        Value::Text(text) => String::from_utf8_lossy(text).into_owned(),
+        Value::Blob(blob) => format!("x'{}'", to_hex(blob)),
+    };
+    rows.iter().map(|row| row.iter().map(word_of).collect::<Vec<_>>().join("|")).collect()
+}
+
+pub fn run() {
+    modules_have_an_eponymous_table_alone();
+    the_best_plan_needs_the_json();
+    each_goes_over_one_container();
+    tree_goes_into_every_container();
+    a_root_names_where_the_walk_begins();
+    keys_become_steps_of_a_path();
+    the_hidden_columns_are_the_arguments();
+    nothing_to_walk_over_gives_no_row();
+    errors_come_before_the_first_row();
+    damage_ends_the_walk_where_it_stands();
+    a_damaged_blob_has_the_names_sqlite_gives();
+    texts_come_in_each_encoding();
+    the_limit_binds_each_value();
+    one_cursor_scans_again();
+    long_and_deep_json_takes_linear_time();
+    no_damage_makes_a_walk_panic();
+}
+
+fn modules_have_an_eponymous_table_alone() {
+    let names: Vec<String> = modules().iter().map(|module| module.name().to_string()).collect();
+    assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
+    assert!(modules().iter().all(|module| matches!(module.creation(), Creation::Never)));
+
+    let tables = ElementTables::default();
+    for table in &tables.tables {
+        let declaration = table.declaration().unwrap();
+        let name_of = |is_hidden: bool| {
+            let columns = declaration.columns().iter().filter(|column| column.is_hidden == is_hidden);
+            columns.map(|column| column.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(name_of(false), ["key", "value", "type", "atom", "id", "parent", "fullkey", "path"]);
+        assert_eq!(name_of(true), ["json", "root"]);
+        assert_eq!((declaration.trust(), declaration.key()), (Trust::Innocuous, None));
+        assert!(!table.is_writable());
+    }
+}
+
+/// That `column` compares by `operator` with a value that is known or not.
+fn constraint(column: Option<usize>, operator: Comparison, is_usable: bool) -> IndexConstraint {
+    let subject = column_subject(column, ConstraintOperator::Compares(operator), false);
+    IndexConstraint { subject, is_usable, right_side: None }
+}
+
+fn the_best_plan_needs_the_json() {
+    let tables = ElementTables::default();
+    let ask = |constraints: &[IndexConstraint], order: &[(Option<usize>, SortDirection)]| {
+        let order = order.iter().map(|(column, direction)| OrderTerm { column: *column, direction: *direction });
+        let question = IndexQuestion {
+            constraints: constraints.to_vec(),
+            order: order.collect(),
+            used_columns: UsedColumns::default(),
+            rows_wanted: RowsWanted::Ordered,
+        };
+        match tables.table("json_tree").best_index(&question).unwrap() {
+            PlanAnswer::Plan(plan) => Some(plan.plan().clone()),
+            PlanAnswer::Unusable => None,
+            PlanAnswer::AskWithoutLimit => panic!("the plan takes no limit"),
+        }
+    };
+    let plan = |number, constraints: &[usize]| {
+        let arguments = constraints.iter().copied().map(single).collect();
+        Some(IndexPlan { arguments, number, cost: 1.0, ..IndexPlan::default() })
+    };
+    let given = |column| constraint(Some(column), Comparison::Equal, true);
+    let unknown = |column| constraint(Some(column), Comparison::Equal, false);
+    let (json, root) = (8, 9);
+
+    // The arguments stand in the order of the columns, and any other constraint is left to the statement.
+    assert_eq!(ask(&[given(json)], &[]), plan(1, &[0]));
+    assert_eq!(ask(&[given(json), given(root)], &[]), plan(3, &[0, 1]));
+    assert_eq!(ask(&[given(root), given(0), given(json)], &[]), plan(3, &[2, 0]));
+    assert_eq!(ask(&[given(json), constraint(None, Comparison::Equal, true), unknown(0)], &[]), plan(1, &[0]));
+    // Of two the last one counts, and an operator that is not `=` does not.
+    assert_eq!(ask(&[given(json), given(json)], &[]), plan(1, &[1]));
+    assert_eq!(ask(&[given(json), constraint(Some(root), Comparison::Is, true)], &[]), plan(1, &[0]));
+
+    // Without the JSON the table can be read and is empty, at the cost of the default.
+    assert_eq!(ask(&[], &[]), Some(IndexPlan::default()));
+    assert_eq!(ask(&[given(root)], &[]), Some(IndexPlan::default()));
+
+    // An argument from a table that is not read yet makes the plan unusable, unless another constraint gives it.
+    assert_eq!(ask(&[unknown(json)], &[]), None);
+    assert_eq!(ask(&[given(json), unknown(root)], &[]), None);
+    assert_eq!(ask(&[constraint(Some(json), Comparison::Less, false)], &[]), None);
+    assert_eq!(ask(&[unknown(json), given(json)], &[]), plan(1, &[1]));
+    assert_eq!(ask(&[given(json), unknown(json)], &[]), plan(1, &[0]));
+
+    // The rows come by their rowids. The column `id` rises too, but SQLite does not say so.
+    let (ascending, descending) = (SortDirection::Ascending, SortDirection::Descending);
+    let is_ordered = |order: &[(Option<usize>, SortDirection)]| ask(&[given(json)], order).unwrap().is_ordered;
+    assert!(is_ordered(&[(None, ascending)]) && is_ordered(&[(None, ascending), (Some(0), descending)]));
+    assert!(!is_ordered(&[(None, descending)]) && !is_ordered(&[(Some(4), ascending)]));
+    assert!(!is_ordered(&[(Some(0), ascending), (None, ascending)]));
+    assert!(ask(&[], &[(None, ascending)]).unwrap().is_ordered);
+}
+
+const EVERY_VISIBLE: &str = "rowid,key,value,type,atom,id,parent,fullkey,path,subtype(value)";
+
+fn each_goes_over_one_container() {
+    let mut tables = ElementTables::default();
+    tables.check("json_each", EVERY_VISIBLE, &[text(r#"[null,true,1.5,"a\tb",[7],{"b":8}]"#)], &[
+        "0|0|NULL|null|NULL|2|NULL|$[0]|$|NULL",
+        "1|1|1|true|1|3|NULL|$[1]|$|NULL",
+        "2|2|1.5|real|1.5|4|NULL|$[2]|$|NULL",
+        "3|3|a\tb|text|a\tb|8|NULL|$[3]|$|NULL",
+        "4|4|[7]|array|NULL|13|NULL|$[4]|$|74",
+        "5|5|{\"b\":8}|object|NULL|16|NULL|$[5]|$|74",
+    ]);
+    // A key can come twice.
+    tables.check("json_each", EVERY_VISIBLE, &[text(r#"{"a":false,"b c":[1,2],"a":{}}"#)], &[
+        "0|a|0|false|0|2|NULL|$.a|$|NULL",
+        "1|b c|[1,2]|array|NULL|5|NULL|$.\"b c\"|$|74",
+        "2|a|{}|object|NULL|14|NULL|$.a|$|74",
+    ]);
+    // What is no container is a row of its own.
+    tables.check("json_each", EVERY_VISIBLE, &[text("6")], &["0|NULL|6|integer|6|0|NULL|$|$|NULL"]);
+    assert_eq!(JSON_SUBTYPE, 74);
+}
+
+fn tree_goes_into_every_container() {
+    let mut tables = ElementTables::default();
+    tables.check("json_tree", EVERY_VISIBLE, &[text(r#"{"a":[10,[],{"b":"x"}],"c":0x10}"#)], &[
+        "0|NULL|{\"a\":[10,[],{\"b\":\"x\"}],\"c\":16}|object|NULL|0|NULL|$|$|74",
+        "1|a|[10,[],{\"b\":\"x\"}]|array|NULL|2|0|$.a|$|74",
+        "2|0|10|integer|10|5|2|$.a[0]|$.a|NULL",
+        "3|1|[]|array|NULL|8|2|$.a[1]|$.a|74",
+        "4|2|{\"b\":\"x\"}|object|NULL|9|2|$.a[2]|$.a|74",
+        "5|b|x|text|x|10|9|$.a[2].b|$.a[2]|NULL",
+        "6|c|16|integer|16|14|0|$.c|$|NULL",
+    ]);
+    // Only the form of the containers in `value` differs, and they have the subtype as blobs too.
+    let nested = [text(r#"{"a":[10,"x"],"c":{}}"#)];
+    tables.check("jsonb_tree", "rowid,key,value,atom,id,parent,subtype(value)", &nested, &[
+        "0|NULL|x'bc17615b233130177817630c'|NULL|0|NULL|74",
+        "1|a|x'5b2331301778'|NULL|1|0|74",
+        "2|0|10|10|4|1|NULL",
+        "3|1|x|x|7|1|NULL",
+        "4|c|x'0c'|NULL|9|0|74",
+    ]);
+    tables.check("jsonb_each", "key,value,subtype(value)", &nested, &["a|x'5b2331301778'|74", "c|x'0c'|74"]);
+}
+
+fn a_root_names_where_the_walk_begins() {
+    let mut tables = ElementTables::default();
+    let json = r#"{"a":[10,{"b":[5]}]}"#;
+    // `json_tree` begins with the element itself, which has the key by which its container calls it, but no parent.
+    let columns = "key,value,id,parent,fullkey,path,root";
+    let rows: [(&str, &str, &[&str]); 7] = [
+        (json, "$.a[1].b", &["b|[5]|9|NULL|$.a[1].b|$.a[1]|$.a[1].b", "0|5|12|9|$.a[1].b[0]|$.a[1].b|$.a[1].b"]),
+        (json, "$.a[#-1].b[0]", &["0|5|12|NULL|$.a[#-1].b[0]|$.a[#-1].b|$.a[#-1].b[0]"]),
+        ("[7,8,9]", "$[#-1]", &["2|9|5|NULL|$[#-1]|$|$[#-1]"]),
+        ("[[]]", "$", &["NULL|[[]]|0|NULL|$|$|$", "0|[]|1|0|$[0]|$|$"]),
+        // The root stays as it is written, and what stands in quotes begins no step.
+        (r#"{"a.[b":[5]}"#, r#"$."a.[b"[00]"#, &[r#"0|5|7|NULL|$."a.[b"[00]|$."a.[b"|$."a.[b"[00]"#]),
+        (r#"{"a.[b":5}"#, r#"$."\u0061.[b""#, &[r#"a.[b|5|1|NULL|$."\u0061.[b"|$|$."\u0061.[b""#]),
+        (r#"{"q\".":{"x":1}}"#, r#"$."q\".".x"#, &[r#"x|1|7|NULL|$."q\".".x|$."q\"."|$."q\".".x"#]),
+    ];
+    for (json, root, expected) in rows {
+        tables.check("json_tree", columns, &[text(json), text(root)], expected);
+    }
+    // `json_each` begins in it. What is no container has no key there, and the whole root for its path.
+    let rows: [(&str, &str, &[&str]); 4] = [
+        (json, "$.a[1].b", &["0|5|12|NULL|$.a[1].b[0]|$.a[1].b|$.a[1].b"]),
+        (json, "$.a[0]", &["NULL|10|5|NULL|$.a[0]|$.a[0]|$.a[0]"]),
+        (r#"{"a":6}"#, "$.a", &["NULL|6|1|NULL|$.a|$.a|$.a"]),
+        ("[]", "$", &[]),
+    ];
+    for (json, root, expected) in rows {
+        tables.check("json_each", columns, &[text(json), text(root)], expected);
+    }
+}
+
+fn keys_become_steps_of_a_path() {
+    let mut tables = ElementTables::default();
+    let labels = r#"{"a":1,"aZ09":1,"1a":1,"":1,"a_b":1,"a b":1,"é":1,"q\"q":1,"b\\s":1,"\u0061":1,'\'':1}"#;
+    tables.check("json_each", "fullkey,key", &[text(labels)], &[
+        "$.a|a",
+        "$.aZ09|aZ09",
+        "$.\"1a\"|1a",
+        "$.\"\"|",
+        "$.\"a_b\"|a_b",
+        "$.\"a b\"|a b",
+        "$.\"é\"|é",
+        // The escapes stay as they are, and only a comparison looks behind them.
+        r#"$."q\"q"|q"q"#,
+        r#"$."b\\s"|b\s"#,
+        r#"$."\u0061"|a"#,
+        r#"$."\'"|'"#,
+    ]);
+    // In a text of SQL nothing is an escape, so each quote and each backslash gets one.
+    let raw = jsonb("cc1448715c2271133148625c5c73133238655c5c1333");
+    tables.check("json_each", "fullkey", &[raw], &[r#"$."q\"q""#, r#"$."b\\s""#, r#"$."e\\""#]);
+    // The last backslash of a damaged label has nothing to escape, so it gets one too.
+    tables.check("json_each", "fullkey", &[jsonb("5c28615c1331")], &[r#"$."a\\""#]);
+}
+
+/// A call without a root goes by `$`, which the column shows.
+fn the_hidden_columns_are_the_arguments() {
+    let mut tables = ElementTables::default();
+    let mut check = |arguments: &[Value], json: Value, root: &str| {
+        for name in ["json_each", "jsonb_tree"] {
+            let scan = tables.scan(name, "json,root", arguments);
+            assert_eq!((&scan.rows[0], scan.error), (&vec![json.clone(), text(root)], None));
+        }
+    };
+    check(&[text(" [ 1 ] ")], text(" [ 1 ] "), "$");
+    check(&[text(" [ 1 ] "), text("$[0]")], text(" [ 1 ] "), "$[0]");
+    check(&[jsonb("2b1331")], jsonb("2b1331"), "$");
+    // A number is read as its text, and so is a blob that is no JSONB. A text ends at its first NUL.
+    check(&[integer(5)], text("5"), "$");
+    check(&[blob(b"[1, 2]")], text("[1, 2]"), "$");
+    check(&[text("[1]\0]"), text("$[0]\0]")], text("[1]"), "$[0]");
+}
+
+fn nothing_to_walk_over_gives_no_row() {
+    let mut tables = ElementTables::default();
+    for name in ["json_each", "json_tree", "jsonb_each", "jsonb_tree"] {
+        let calls: [&[Value]; 6] = [
+            &[],
+            &[NULL],
+            &[NULL, text("no path")],
+            &[text("[1]"), NULL],
+            &[text("[1]"), text("$[1]")],
+            // A fault behind a step that finds nothing stays unseen.
+            &[text("[1]"), text("$.a[")],
+        ];
+        for arguments in calls {
+            tables.check(name, EVERY_VISIBLE, arguments, &[]);
+        }
+    }
+}
+
+fn errors_come_before_the_first_row() {
+    let mut tables = ElementTables::default();
+    let damaged_step = jsonb("9b1331ff000000000000");
+    for name in ["json_each", "json_tree", "jsonb_each", "jsonb_tree"] {
+        // Every fault on the way of the root is one of the path.
+        let calls: [(&[Value], &str); 8] = [
+            (&[text("[1")], MALFORMED),
+            (&[text("")], MALFORMED),
+            (&[text("[1"), NULL], MALFORMED),
+            (&[text("[1]"), text("")], "bad JSON path: ''"),
+            (&[text("[1]"), text("it's")], "bad JSON path: 'it''s'"),
+            (&[text("[1]"), text("$[0")], "bad JSON path: '$[0'"),
+            (&[text("[1]"), integer(0)], "bad JSON path: '0'"),
+            (&[damaged_step.clone(), text("$[2]")], "bad JSON path: '$[2]'"),
+        ];
+        for (arguments, message) in calls {
+            tables.check_failure(name, EVERY_VISIBLE, arguments, &[], message);
+        }
+    }
+}
+
+/// The array holds 1, then an element whose payload would need 15 bytes and a size of 8.
+fn damage_ends_the_walk_where_it_stands() {
+    let mut tables = ElementTables::default();
+    let damaged = || [jsonb("9b1331ff000000000000")];
+    // A row that does not read the element comes out, and only the way behind it fails.
+    let rows = ["1|integer|$[0]", "3||$[1]"];
+    tables.check_failure("json_each", SOUND_COLUMNS, &damaged(), &rows, MALFORMED);
+    tables.check_failure("json_tree", SOUND_COLUMNS, &damaged(), &["0|array|$", rows[0], rows[1]], MALFORMED);
+    tables.check_failure("json_each", "id,value", &damaged(), &["1|1"], MALFORMED);
+    tables.check_failure("json_tree", "id,value", &damaged(), &[], MALFORMED);
+    tables.check_failure("jsonb_tree", "id,atom", &damaged(), &["0|NULL", "1|1", "3|NULL"], MALFORMED);
+    // The root leads to an element without a payload that fits, which gives no row.
+    let unreadable = [damaged()[0].clone(), text("$[1]")];
+    tables.check("json_each", SOUND_COLUMNS, &unreadable, &[]);
+    tables.check("json_tree", SOUND_COLUMNS, &unreadable, &[]);
+}
+
+fn a_damaged_blob_has_the_names_sqlite_gives() {
+    let mut tables = ElementTables::default();
+    // An element reaches past the end of its array, and the walk leaves each container behind its own end.
+    tables.check("json_tree", "id,type,key,fullkey", &[jsonb("ab3b4b1331133213331334")], &[
+        "0|array|NULL|$",
+        "1|array|0|$[0]",
+        "2|array|0|$[0][0]",
+        "3|integer|0|$[0][0][0]",
+        "5|integer|1|$[0][0][1]",
+        "7|integer|1|$[1]",
+        "9|integer|2|$[2]",
+    ]);
+    // A label at the end is its own value.
+    tables.check("json_each", "id,type,key,value,fullkey", &[jsonb("2c1761")], &["1|text|a|a|$.a"]);
+    // A label can be no text, and as a key it has no subtype.
+    let array_label = [jsonb("5c2b13311332")];
+    tables.check("json_each", "id,type,key,value,fullkey", &array_label, &["1|integer|[1]|2|$.\"\u{13}1\""]);
+    tables.check("json_each", "key,subtype(key)", &array_label, &["[1]|NULL"]);
+    tables.check("json_tree", "key,subtype(key)", &array_label, &["NULL|NULL", "[1]|NULL"]);
+
+    // The first element has a code that no type has. As a root of `json_each` it is a container without keys.
+    let typeless = || jsonb("cb054d17611331");
+    let root = [typeless(), text("$[0]")];
+    tables.check("json_tree", "id,key,type,atom,fullkey,path", &root, &["2|0||NULL|$[0]|$"]);
+    tables.check("json_each", "id,type,atom,parent,fullkey,path", &root, &[
+        "3|text|a|NULL|$[0].a|$[0]",
+        "5|integer|1|NULL|$[0].\"1\"|$[0]",
+    ]);
+    tables.check_failure("json_each", "id,key", &root, &[], MALFORMED);
+    tables.check_failure("json_tree", "id,value", &root, &[], MALFORMED);
+}
+
+fn texts_come_in_each_encoding() {
+    for encoding in ENCODINGS {
+        let mut tables = ElementTables::connect(encoding, MachineSettings::default().length_limit);
+        let stored = |value: Value| in_encoding(value, encoding);
+        let arguments = [r#"{"é":["🙂",[1]]}"#, "$.é"].map(|argument| stored(text(argument)));
+        let scan = tables.scan("json_tree", "key,value,type,fullkey,path,json,root", &arguments);
+        let rows = [
+            ["é", r#"["🙂",[1]]"#, "array", "$.é", "$"],
+            ["0", "🙂", "text", "$.é[0]", "$.é"],
+            ["1", "[1]", "array", "$.é[1]", "$.é"],
+            ["0", "1", "integer", "$.é[1][0]", "$.é[1]"],
+        ];
+        let expected: Rows = rows
+            .into_iter()
+            .map(|row| {
+                let words = row.into_iter().map(|word| word.parse().map_or(stored(text(word)), integer));
+                words.chain(arguments.clone()).collect()
+            })
+            .collect();
+        assert_eq!((scan.rows, scan.error), (expected, None), "{:?}", encoding);
+    }
+}
+
+/// Each of the 30 quotes in the label gets a backslash, so the full key has 64 bytes, which no shorter limit lets by.
+fn the_limit_binds_each_value() {
+    let quotes = jsonb(&format!("cc22ca1e{}1331", "22".repeat(30)));
+    let full_key = format!("$.\"{}\"", "\\\"".repeat(30));
+    let mut tables = ElementTables::connect(TextEncoding::Utf8, 64);
+    tables.check("json_tree", "id,fullkey", &[quotes.clone()], &["0|$", &format!("2|{full_key}")]);
+    let mut tables = ElementTables::connect(TextEncoding::Utf8, 63);
+    let scan = tables.scan("json_tree", "id,fullkey", &[quotes.clone()]);
+    let too_long = Some((VmError::TooLong, TOO_BIG.to_string()));
+    assert_eq!((lines_of(&scan.rows), scan.error), (lines(&["0|$"]), too_long));
+    // A scan that does not read the full key does not write it.
+    tables.check("json_tree", "id,type", &[quotes], &["0|object", "2|integer"]);
+}
+
+/// As the inner loop of a join does, also where the scan before it failed to find a row or stood in the middle.
+fn one_cursor_scans_again() {
+    let mut tables = ElementTables::default();
+    let table = Arc::clone(tables.table("json_tree"));
+    let program = build_program(&[], |routine| {
+        let table = routine.virtual_table(table);
+        let cursor = routine.virtual_cursor(table);
+        for json in [text("[[5]]"), NULL, text("{\"a\":6}")] {
+            let arguments = load_all(routine, &[json]);
+            push_scan(routine, cursor, 1, arguments, |routine| {
+                let values = routine.registers(2);
+                let into = register_at(values, 0);
+                routine.push(Instruction::VirtualRowid { cursor, into });
+                let (column, column_use, into) = (6, ColumnUse::Read, register_at(values, 1));
+                routine.push(Instruction::VirtualColumn { cursor, column, column_use, into });
+                push_emit(routine, values);
+            });
+        }
+    });
+    let scan = tables.run(program);
+    assert_eq!((lines_of(&scan.rows), scan.error), (lines(&["0|$", "1|$[0]", "2|$[0][0]", "0|$", "1|$.a"]), None));
+}
+
+/// Each of these takes minutes where the work grows with the square.
+fn long_and_deep_json_takes_linear_time() {
+    let mut tables = ElementTables::default();
+    let count = 300_000;
+    let flat = [text(&format!("[{}1]", "1,".repeat(count - 1)))];
+    for (name, more) in [("json_each", 0), ("json_tree", 1)] {
+        let scan = tables.scan(name, "rowid,fullkey", &flat);
+        assert_eq!((scan.rows.len(), scan.error), (count + more, None));
+        let last = format!("{}|$[{}]", count - 1 + more, count - 1);
+        assert_eq!(lines_of(&scan.rows).last(), Some(&last));
+    }
+
+    // JSONB nests as deep as it likes, each container here with the longest header.
+    let nested: Vec<u8> = (0..count).flat_map(|depth| {
+        let size = ((count - depth - 1) * 9) as u32;
+        [&[0xfb, 0, 0, 0, 0][..], &size.to_be_bytes()].concat()
+    }).collect();
+    let scan = tables.scan("json_tree", "id,parent", &[blob(&nested)]);
+    assert_eq!((scan.rows.len(), scan.error), (count, None));
+    let last = format!("{}|{}", (count - 1) * 9, (count - 2) * 9);
+    assert_eq!(lines_of(&scan.rows).last(), Some(&last));
+
+    // Nothing in the quotes of a root is a step.
+    let root = format!("$.\"{}\"", "[".repeat(count));
+    let json = format!("{{\"{}\":1}}", "[".repeat(count));
+    tables.check("json_tree", "path", &[text(&json), text(&root)], &["$"]);
+}
+
+/// Every table takes each blob a byte away from a sound one, and those cut from it, and comes to an end.
+fn no_damage_makes_a_walk_panic() {
+    let mut tables = ElementTables::default();
+    let json = r#"{"a":[1,"x\u0041",null,{b:0x1F,"c":[.5,[]]}],"long enough to be long":true}"#;
+    for_each_jsonb_damage(&jsonb_of(json), |bytes| {
+        for name in ["json_each", "json_tree", "jsonb_each", "jsonb_tree"] {
+            for root in ["$", "$.a", "$.a[3]", "$.a[#-1].c"] {
+                for columns in [EVERY_VISIBLE, PLACES, SOUND_COLUMNS] {
+                    let scan = tables.scan(name, columns, &[blob(bytes), text(root)]);
+                    assert!(scan.rows.len() <= bytes.len(), "{} of {:?}", name, bytes);
+                    if let Some((error, message)) = scan.error {
+                        let is_known = message == MALFORMED || message == format!("bad JSON path: '{}'", root);
+                        assert!(error == VmError::Failed && is_known, "{}", message);
+                    }
+                }
+            }
+        }
+    });
+}

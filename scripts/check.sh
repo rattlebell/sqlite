@@ -35,16 +35,18 @@ step="wire every package into the test program"
 for dir in "$root"/packages/*/; do
   [ -d "$dir" ] || continue
   name=$(basename "$dir")
+  [ -f "$root/tests/$name/rattlebell.json" ] ||
+    fail "packages/$name: tests/$name/rattlebell.json, the manifest of its tests, is missing"
   node -e '
     const [manifest, name] = process.argv.slice(1);
     const dependency = (require(manifest).dependencies ?? {})["rattlebell__" + name];
-    process.exit(dependency?.path === "../packages/" + name ? 0 : 1);
-  ' "$root/tests/rattlebell.json" "$name" ||
-    fail "packages/$name: tests/rattlebell.json has no dependency rattlebell__$name with the path ../packages/$name"
+    process.exit(dependency?.path === "../../packages/" + name ? 0 : 1);
+  ' "$root/tests/$name/rattlebell.json" "$name" ||
+    fail "packages/$name: tests/$name/rattlebell.json does not take rattlebell__$name by the path ../../packages/$name"
   # The whole line as main writes it, so a call in a comment or of a longer name does not count. The build
-  # refuses the call without its mod line.
-  grep -Fqx "    $name::run();" "$root/tests/src/main.rt" ||
-    fail "packages/$name: tests/src/main.rt does not call $name::run(); on a line of its own"
+  # refuses the call without its dependency in tests/rattlebell.json.
+  grep -Fqx "    ${name}_tests::run();" "$root/tests/src/main.rt" ||
+    fail "packages/$name: tests/src/main.rt does not call ${name}_tests::run(); on a line of its own"
 done
 
 step="compare each package LICENSE with the root LICENSE"

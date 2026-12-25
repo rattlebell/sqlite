@@ -1,0 +1,151 @@
+use std::fs::{self, Permissions};
+use std::os::linux;
+use std::os::unix::fs::{chown, symlink, MetadataExt, PermissionsExt};
+
+use rattlebell__sqlite_vfs::{LinuxVfs, OpenMode, Vfs, VfsErrorKind, VfsOperation};
+use sqlite_test_support::files::content;
+use sqlite_test_support::lawful;
+
+use super::contract::{self, kind_of};
+
+pub fn run() {
+    let mut random = [0u8; 8];
+    LinuxVfs.fill_random(&mut random).unwrap();
+    let folder = format!("/tmp/sqlite_tests_{:016x}", u64::from_le_bytes(random));
+    fs::create_dir(&folder).unwrap();
+    let folder = LinuxVfs.full_path(&folder).unwrap();
+
+    contract::check(&LinuxVfs, &folder);
+    check_permissions(&folder);
+    check_links(&folder);
+    check_errors(&folder);
+    check_moved_by_rename(&folder);
+
+    assert!(lawful::holds_equality_laws(&LinuxVfs, &LinuxVfs));
+    assert_eq!(format!("{:?}", LinuxVfs), "LinuxVfs");
+    // 2026-01-01, before the test was written.
+    assert!(LinuxVfs.now_milliseconds() > 1_767_225_600_000);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+fn mode_of(path: &str) -> u32 {
+    fs::metadata(path).unwrap().mode() & 0o7777
+}
+
+fn check_permissions(folder: &str) {
+    let database = format!("{}/permissions", folder);
+    let journal = format!("{}/permissions-journal", folder);
+    let umask = linux::umask(0o027) as u32;
+    drop(LinuxVfs.open(&database, OpenMode::ReadWriteCreate).unwrap());
+    assert_eq!(mode_of(&database), 0o640);
+
+    for mode in [0o666, 0o600, 0o664] {
+        fs::set_permissions(&database, Permissions::from_mode(mode)).unwrap();
+        drop(LinuxVfs.open_companion(&journal, &database).unwrap());
+        assert_eq!(mode_of(&journal), mode);
+        LinuxVfs.delete(&journal).unwrap();
+    }
+
+    // A file that is there keeps its own, also an empty one.
+    fs::write(&journal, b"").unwrap();
+    fs::set_permissions(&journal, Permissions::from_mode(0o600)).unwrap();
+    drop(LinuxVfs.open_companion(&journal, &database).unwrap());
+    assert_eq!(mode_of(&journal), 0o600);
+    LinuxVfs.delete(&journal).unwrap();
+
+    if linux::geteuid() == 0 {
+        chown(&database, Some(12345), Some(23456)).unwrap();
+        drop(LinuxVfs.open_companion(&journal, &database).unwrap());
+        let metadata = fs::metadata(&journal).unwrap();
+        assert_eq!((metadata.uid(), metadata.gid()), (12345, 23456));
+    }
+    linux::umask(umask);
+}
+
+fn check_links(folder: &str) {
+    let real = format!("{}/real", folder);
+    fs::create_dir(&real).unwrap();
+    symlink("real", format!("{}/link", folder)).unwrap();
+    symlink("../real/database", format!("{}/real/relative", folder)).unwrap();
+    symlink(format!("{}/link/relative", folder), format!("{}/absolute", folder)).unwrap();
+
+    // Neither file exists yet: the first ends in a new name, the second in a dangling link.
+    let database = format!("{}/database", real);
+    assert_eq!(LinuxVfs.full_path(&format!("{}/link/database", folder)), Ok(database.clone()));
+    assert_eq!(LinuxVfs.full_path(&format!("{}/absolute", folder)), Ok(database.clone()));
+    assert_eq!(LinuxVfs.exists(&format!("{}/absolute", folder)), Ok(false));
+    assert_eq!(LinuxVfs.full_path(&format!("{}/link/../up", folder)), Ok(format!("{}/up", folder)));
+
+    drop(LinuxVfs.open(&database, OpenMode::ReadWriteCreate).unwrap());
+    assert_eq!(LinuxVfs.full_path(&format!("{}/absolute", folder)), Ok(database));
+    assert_eq!(LinuxVfs.exists(&format!("{}/absolute", folder)), Ok(true));
+    let refused = LinuxVfs.open(&format!("{}/absolute", folder), OpenMode::ReadWriteCreate);
+    assert_eq!(kind_of(refused, VfsOperation::Open), VfsErrorKind::Other);
+
+    symlink("loop", format!("{}/loop", folder)).unwrap();
+    let looped = LinuxVfs.full_path(&format!("{}/loop", folder));
+    assert_eq!(kind_of(looped, VfsOperation::FullPath), VfsErrorKind::Other);
+
+    // A chain of 200 links is followed, one of 201 is refused.
+    symlink("end", format!("{}/chain-1", folder)).unwrap();
+    for number in 2..202 {
+        symlink(format!("chain-{}", number - 1), format!("{}/chain-{}", folder, number)).unwrap();
+    }
+    assert_eq!(LinuxVfs.full_path(&format!("{}/chain-200", folder)), Ok(format!("{}/end", folder)));
+    let chained = LinuxVfs.full_path(&format!("{}/chain-201", folder));
+    assert_eq!(kind_of(chained, VfsOperation::FullPath), VfsErrorKind::Other);
+}
+
+fn check_errors(folder: &str) {
+    let file = format!("{}/plain", folder);
+    let below_file = format!("{}/plain/below", folder);
+    fs::write(&file, b"plain").unwrap();
+    let not_a_folder = LinuxVfs.delete(&below_file).unwrap_err();
+    assert_eq!((not_a_folder.kind, not_a_folder.errno), (VfsErrorKind::NotFound, Some(20)));
+    assert_eq!(LinuxVfs.exists(&below_file), Ok(false));
+    let missing = LinuxVfs.delete(&format!("{}/missing", folder)).unwrap_err();
+    assert_eq!((missing.kind, missing.errno), (VfsErrorKind::NotFound, Some(2)));
+    let no_folder = LinuxVfs.sync_directory(&format!("{}/missing/file", folder));
+    assert_eq!(kind_of(no_folder, VfsOperation::SyncDirectory), VfsErrorKind::NotFound);
+    let folder_as_file = LinuxVfs.open(folder, OpenMode::ReadWrite).err().unwrap();
+    assert_eq!((folder_as_file.kind, folder_as_file.errno), (VfsErrorKind::Other, Some(21)));
+    let long_name = LinuxVfs.open(&format!("{}/{}", folder, "n".repeat(300)), OpenMode::ReadOnly).err().unwrap();
+    assert_eq!((long_name.kind, long_name.errno), (VfsErrorKind::Other, Some(36)));
+
+    // The name of the database fits, that of its journal is too long for any file.
+    let database = format!("{}/{}", folder, "n".repeat(250));
+    drop(LinuxVfs.open(&database, OpenMode::ReadWriteCreate).unwrap());
+    assert_eq!(LinuxVfs.exists(&database), Ok(true));
+    assert_eq!(LinuxVfs.exists(&format!("{}-journal", database)), Ok(false));
+
+    let mut opened = LinuxVfs.open(&file, OpenMode::ReadWrite).unwrap();
+    assert_eq!(kind_of(opened.write_at(b"x", u64::MAX), VfsOperation::Write), VfsErrorKind::Other);
+    assert_eq!(kind_of(opened.read_at(&mut [0], u64::MAX), VfsOperation::Read), VfsErrorKind::Other);
+    assert_eq!(content(&mut opened), b"plain".to_vec());
+
+    // The superuser may do everything, so only another user meets a refusal.
+    if linux::geteuid() != 0 {
+        fs::set_permissions(&file, Permissions::from_mode(0)).unwrap();
+        let denied = LinuxVfs.open(&file, OpenMode::ReadOnly);
+        assert_eq!(kind_of(denied, VfsOperation::Open), VfsErrorKind::PermissionDenied);
+
+        let unreadable = format!("{}/unreadable", folder);
+        let inside = format!("{}/file", unreadable);
+        fs::create_dir(&unreadable).unwrap();
+        fs::write(&inside, b"").unwrap();
+        fs::set_permissions(&unreadable, Permissions::from_mode(0o300)).unwrap();
+        assert_eq!(LinuxVfs.sync_directory(&inside), Ok(()));
+        fs::set_permissions(&unreadable, Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+fn check_moved_by_rename(folder: &str) {
+    let (path, other) = (format!("{}/before", folder), format!("{}/after", folder));
+    let mut opened = LinuxVfs.open(&path, OpenMode::ReadWriteCreate).unwrap();
+    fs::rename(&path, &other).unwrap();
+    assert_eq!(opened.has_moved(), Ok(true));
+    fs::write(&path, b"another file").unwrap();
+    assert_eq!(opened.has_moved(), Ok(true));
+    fs::rename(&other, &path).unwrap();
+    assert_eq!(opened.has_moved(), Ok(false));
+}

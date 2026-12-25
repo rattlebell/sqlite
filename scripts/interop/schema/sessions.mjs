@@ -22,7 +22,7 @@ export const openSchemaSession = async (bench) =>
   };
 };
 
-// The statements of tests/src/sqlite_schema/corpus, those over one schema together: { creations, statements }.
+// The statements of tests/sqlite_schema/src/corpus, those over one schema together: { creations, statements }.
 export const askForSchemaCorpus = async (session) =>
 {
   const rows = (await askForValue(session.schema, 'corpus')).split(';').map((row) => row.split(':'));

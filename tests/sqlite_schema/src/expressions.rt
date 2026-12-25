@@ -1,0 +1,436 @@
+//! What the names and the operators in expressions are bound to.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{
+    Authorization, BoundCore, BoundExpression, BoundExpressionKind, BoundInSet, ComparisonRule, RowField,
+    SchemaErrorKind,
+};
+use rattlebell__sqlite_syntax::ParseErrorKind;
+use rattlebell__sqlite_vm::{Affinity, Comparison, DatabaseId, UnaryOperator};
+
+use crate::support::{header, read_lines, writable, TestAuthorizer, TestConnection};
+
+/// The table that most tests read.
+const TABLE: &str = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c, d REAL)";
+
+/// Constants with their values.
+const CONSTANTS: [(&str, Value); 18] = [
+    ("9223372036854775807", Value::Integer(i64::MAX)),
+    ("-9223372036854775808", Value::Integer(i64::MIN)),
+    ("9223372036854775808", Value::Real(9223372036854775808.0)),
+    ("- -9223372036854775809", Value::Null),
+    ("1_000", Value::Integer(1000)),
+    ("-2.5e-1", Value::Real(-0.25)),
+    ("0x7fffffffffffffff", Value::Integer(i64::MAX)),
+    ("0xffffffffffffffff", Value::Integer(-1)),
+    ("-0x10", Value::Integer(-16)),
+    ("0x00000000000000000001", Value::Integer(1)),
+    ("NULL", Value::Null),
+    ("true", Value::Integer(1)),
+    ("FALSE", Value::Integer(0)),
+    ("0 AND absent", Value::Integer(0)),
+    ("absent IN ()", Value::Integer(0)),
+    ("absent NOT IN ()", Value::Integer(1)),
+    ("'x' IS NULL", Value::Integer(0)),
+    ("-x'00' NOTNULL", Value::Integer(1)),
+];
+
+/// Comparisons with what each pair of values is converted by and the collation it compares by.
+const RULES: [(&str, &[(Option<Affinity>, &str)]); 32] = [
+    ("1 = '1'", &[(None, "BINARY")]),
+    ("a = '1'", &[(Some(Affinity::Numeric), "BINARY")]),
+    ("'1' < d", &[(Some(Affinity::Numeric), "BINARY")]),
+    ("b = 1", &[(Some(Affinity::Text), "BINARY")]),
+    ("c = 1", &[(None, "BINARY")]),
+    ("a = b", &[(Some(Affinity::Numeric), "BINARY")]),
+    ("b = c", &[(None, "BINARY")]),
+    ("+b = 1", &[(None, "BINARY")]),
+    ("(b) IS 1", &[(Some(Affinity::Text), "BINARY")]),
+    ("b || 'x' = 1", &[(None, "BINARY")]),
+    ("CAST(c AS INT) = '1'", &[(Some(Affinity::Numeric), "BINARY")]),
+    ("(SELECT b FROM t) = 1", &[(Some(Affinity::Text), "BINARY")]),
+    ("b COLLATE nocase = 1", &[(Some(Affinity::Text), "nocase")]),
+    ("c = b COLLATE rtrim", &[(None, "rtrim")]),
+    ("b COLLATE nocase = b COLLATE rtrim", &[(None, "nocase")]),
+    ("c = 'x' || b COLLATE nocase", &[(None, "nocase")]),
+    ("c = abs(b COLLATE nocase)", &[(None, "nocase")]),
+    ("c = CAST(b COLLATE nocase AS TEXT)", &[(None, "nocase")]),
+    ("c = (SELECT b COLLATE nocase FROM t)", &[(None, "BINARY")]),
+    ("(a, b) = ('1', 2)", &[(Some(Affinity::Numeric), "BINARY"), (Some(Affinity::Text), "BINARY")]),
+    ("(c, b COLLATE nocase) < (SELECT b, d FROM t)", &[(None, "BINARY"), (Some(Affinity::Numeric), "nocase")]),
+    ("b IN (1)", &[(Some(Affinity::Text), "BINARY")]),
+    ("b COLLATE nocase IN (1, a)", &[(Some(Affinity::Text), "nocase")]),
+    ("a IN (1, b COLLATE nocase)", &[(Some(Affinity::Numeric), "BINARY")]),
+    ("c IN (SELECT b COLLATE nocase FROM t)", &[(None, "nocase")]),
+    ("(1, b) IN (SELECT b, 1 FROM t)", &[(Some(Affinity::Text), "BINARY"), (Some(Affinity::Text), "BINARY")]),
+    ("(1, b) IN ((2, a), (3, d))", &[(None, "BINARY"), (Some(Affinity::Numeric), "BINARY")]),
+    // The rows of a VALUES have an affinity only where SQLite makes each one a query.
+    ("'5' IN (VALUES (5), (CAST(7 AS INTEGER)))", &[(None, "BINARY")]),
+    ("'5' = (VALUES (5), (CAST(7 AS INTEGER)))", &[(None, "BINARY")]),
+    ("'5' IN (VALUES (random()), (CAST(7 AS INTEGER)))", &[(Some(Affinity::Numeric), "BINARY")]),
+    ("'5' = (VALUES (random()), (CAST(7 AS INTEGER)))", &[(Some(Affinity::Numeric), "BINARY")]),
+    ("'5' IN (VALUES (CAST(7 AS INTEGER)), (random()))", &[(None, "BINARY")]),
+];
+
+/// Sources with a column `x` whose values have no collation of their own. For the query around it, it has BINARY.
+const COLUMNS_OF_QUERIES: [&str; 9] = [
+    "(SELECT 'A' AS x)",
+    "(SELECT c || '' AS x FROM t)",
+    "(SELECT 'A' AS x UNION SELECT 'B')",
+    "(SELECT column1 AS x FROM (VALUES ('A')))",
+    "(SELECT column1 AS x FROM (VALUES ('A'), ('B')))",
+    "(SELECT rowid AS x FROM t)",
+    "((SELECT 'A' AS x) JOIN t)",
+    "v",
+    "over_v",
+];
+
+/// Statements that are refused, with `^` before the place of the fault where SQLite gives one.
+const PLACES: [&str; 20] = [
+    "SELECT 1 + ^absent",
+    "SELECT 1, ^t.absent FROM t",
+    "SELECT 0_0 AND ^absent",
+    "SELECT 1 + ^absent(1)",
+    "SELECT 1 + ^abs()",
+    "SELECT ^a + (1, 2) = (1, 2) FROM t",
+    "SELECT (1, 2) = 3",
+    "SELECT (0 AND absent) = (1, 2)",
+    "SELECT abs(1) IN ((1, 2))",
+    "SELECT ^a BETWEEN (1, 2) AND 3 FROM t",
+    "SELECT (1, 2)",
+    "SELECT (SELECT 1, 2)",
+    "SELECT 1 + ^0x10000000000000000",
+    "SELECT -^0x10000000000000000",
+    "SELECT b COLLATE absent = 1 FROM t",
+    "SELECT ^likelihood(1, 2)",
+    "SELECT 1, ^row_number()",
+    "SELECT RAISE(IGNORE)",
+    "VALUES (1), (abs(1) = (1, 2))",
+    "VALUES (1), (abs(1) BETWEEN 1 AND (1, 2))",
+];
+
+/// What makes an expression one level deeper when it stands behind it.
+const OPERATORS: [&str; 10] = [
+    " + 1",
+    " COLLATE nocase",
+    " NOT LIKE 1",
+    " BETWEEN 1 AND 2",
+    " ISNULL",
+    " AND a",
+    " OR a",
+    " IS TRUE",
+    " IN (1)",
+    " NOT IN (1, 2)",
+];
+
+/// What nests queries, with how often it stands in each quarter of a statement. Together they come close to the most that
+/// the stack of the parser takes. SQLite adds up the levels of the expressions around a query, so that only behind row
+/// values so many of them pass.
+const NESTED_QUERIES: [(&str, &str, usize); 3] = [
+    ("(((SELECT ", " FROM t), 1) = (1, 1))", 80),
+    ("((EXISTS (SELECT ", " FROM t), 1) = (1, 1))", 70),
+    ("((a IN (SELECT ", "), 1) = (1, 1))", 60),
+];
+
+/// The most levels of expressions in a tree of the parser.
+const MAXIMUM_TREE_DEPTH: usize = 4000;
+/// SQLite counts the levels of an expression up to 1000, but from the start again behind a row value, and NOT LIKE is two
+/// of them.
+const LEVELS_BETWEEN_ROWS: usize = 490;
+
+pub fn run() {
+    check_rowid_alias();
+    check_constants();
+    check_rules();
+    check_columns_of_queries();
+    check_operators();
+    check_aggregate_owner();
+    check_places();
+    check_quoted_strings();
+    check_accesses();
+    check_refused_accesses();
+    check_deepest_statements();
+    check_deep_definition();
+}
+
+fn check_rowid_alias() {
+    let connection = TestConnection::with_schema(&["CREATE TABLE t(a INTEGER PRIMARY KEY, b)"]);
+    let results = connection.query("SELECT a, b, _rowid_ FROM t").results;
+    let fields = results.iter().map(|result| match &result.kind {
+        BoundExpressionKind::Column(column) => column.field,
+        _ => panic!("no column"),
+    });
+    let fields: Vec<RowField> = fields.collect();
+    assert_eq!(fields[0], RowField::Rowid);
+    assert!(matches!(fields[1], RowField::Column(column) if column.position() == 1));
+    assert_eq!(fields[2], RowField::Rowid);
+}
+
+fn check_constants() {
+    let connection = TestConnection::with_schema(&[TABLE]);
+    for (expression, value) in &CONSTANTS {
+        let bound = connection.expression(expression);
+        match &bound.kind {
+            BoundExpressionKind::Literal(actual) => assert_eq!(actual, value, "{}", expression),
+            // A minus before a minus is computed when the statement runs.
+            BoundExpressionKind::Negate(_) => assert_eq!(*value, Value::Null, "{}", expression),
+            other => panic!("{}: {:?}", expression, other),
+        }
+        assert!(bound.affinity.is_none() && bound.collation.is_none(), "{}", expression);
+    }
+}
+
+fn rules_of(bound: BoundExpression) -> Vec<ComparisonRule> {
+    match bound.kind {
+        BoundExpressionKind::Comparison(comparison) => comparison.rules.clone(),
+        BoundExpressionKind::In(membership) => membership.rules.clone(),
+        other => panic!("no comparison: {:?}", other),
+    }
+}
+
+fn check_rules() {
+    let connection = TestConnection::with_schema(&[TABLE]);
+    for (expression, expected) in &RULES {
+        let rules = rules_of(connection.expression(expression));
+        assert_eq!(rules.len(), expected.len(), "{}", expression);
+        for (rule, (affinity, collation)) in rules.iter().zip(*expected) {
+            assert_eq!(rule.affinity, *affinity, "{}", expression);
+            assert_eq!(rule.collation.name.to_string(), *collation, "{}", expression);
+        }
+    }
+}
+
+/// A column of a query compares by its own collation where it stands first, as one of a table does.
+fn check_columns_of_queries() {
+    let connection = TestConnection::with_schema(&[
+        TABLE,
+        "CREATE TABLE n(y TEXT COLLATE nocase)",
+        "CREATE VIEW v AS SELECT 'A' AS x",
+        "CREATE VIEW over_v AS SELECT x FROM v",
+    ]);
+    let collation_of = |with: &str, expression: &str, source: &str| {
+        let results = connection.query(&format!("{}SELECT {} FROM {}, n", with, expression, source)).results;
+        let rules: Vec<ComparisonRule> = results.into_iter().flat_map(rules_of).collect();
+        rules[0].collation.name.to_string()
+    };
+    let cases = [
+        ("x = y", "BINARY"),
+        ("y = x", "nocase"),
+        ("x IN (SELECT y FROM n)", "BINARY"),
+        ("x IN (y, 'q')", "BINARY"),
+        ("y IN (x, 'q')", "nocase"),
+        ("(x, 1) = (y, 1)", "BINARY"),
+        ("(y, 1) = (x, 1)", "nocase"),
+        // The collation of a query in parentheses is none, whatever its column has.
+        ("(SELECT x) = y", "nocase"),
+        // A COLLATE anywhere in a row counts before the collation of a column, and stands for that of the first value.
+        ("y = ((1, 2) IS (1, 2))", "nocase"),
+        ("y = ((1, 2) IS (1, 2 COLLATE rtrim))", "BINARY"),
+        ("y = ((1 COLLATE rtrim, 2) IS (1, 2))", "rtrim"),
+        ("x = ((y, 2 COLLATE rtrim) IS (1, 2))", "nocase"),
+        ("x = ((y, 2) IS (1, 2))", "BINARY"),
+    ];
+    for source in &COLUMNS_OF_QUERIES {
+        for (expression, collation) in &cases {
+            assert_eq!(collation_of("", expression, source), *collation, "{} {}", expression, source);
+        }
+    }
+    for (expression, collation) in &cases {
+        let with = "WITH c(x) AS (SELECT 'A') ";
+        assert_eq!(collation_of(with, expression, "c"), *collation, "{}", expression);
+        let with = "WITH RECURSIVE c(x) AS (SELECT 'A' UNION ALL SELECT x || '' FROM c) ";
+        assert_eq!(collation_of(with, expression, "c"), *collation, "{}", expression);
+    }
+
+    // The leftmost query of a compound that has a collation decides, and the rows of VALUES have none.
+    for (queries, collation) in [
+        ("SELECT 'A' UNION SELECT y FROM n", "nocase"),
+        ("VALUES ('A'), ('B') UNION SELECT y FROM n", "nocase"),
+        ("SELECT x FROM (SELECT 'A' AS x) UNION SELECT y FROM n", "BINARY"),
+        ("SELECT column1 FROM (VALUES ('A'), ('B')) UNION SELECT y FROM n", "BINARY"),
+        ("SELECT x FROM v UNION SELECT y FROM n", "BINARY"),
+        ("SELECT y FROM n UNION SELECT x FROM v", "nocase"),
+    ] {
+        assert_eq!(connection.select(queries).compound_collations[0].name.to_string(), collation, "{}", queries);
+    }
+}
+
+fn check_operators() {
+    let connection = TestConnection::with_schema(&[TABLE]);
+    let bound = |expression: &str| connection.expression(expression).kind;
+    assert!(matches!(
+        bound("a IS TRUE"),
+        BoundExpressionKind::Unary { operator: UnaryOperator::IsTrue, operand }
+            if matches!(operand.kind, BoundExpressionKind::Column(_))
+    ));
+    assert!(matches!(
+        bound("a IS NOT (false)"),
+        BoundExpressionKind::Unary { operator: UnaryOperator::IsNotFalse, .. }
+    ));
+    assert!(matches!(
+        bound("a IS 1"),
+        BoundExpressionKind::Comparison(comparison) if comparison.operator == Comparison::Is
+    ));
+    // SQLite makes this one an equation, whose constant is no literal any more.
+    let BoundExpressionKind::Unary { operator: UnaryOperator::Not, operand } = bound("a NOT IN (1)") else {
+        panic!("no NOT");
+    };
+    assert!(matches!(
+        &operand.kind,
+        BoundExpressionKind::Comparison(comparison)
+            if comparison.operator == Comparison::Equal && matches!(comparison.right.kind, BoundExpressionKind::Plus(_))
+    ));
+    assert!(matches!(
+        bound("a NOT IN (1, 2)"),
+        BoundExpressionKind::In(membership)
+            if membership.is_negated && matches!(&membership.set, BoundInSet::List(values) if values.len() == 2)
+    ));
+    let BoundExpressionKind::Unary { operator: UnaryOperator::Not, operand } = bound("a NOT LIKE 'x' ESCAPE 'y'") else {
+        panic!("no NOT");
+    };
+    let BoundExpressionKind::Call(call) = &operand.kind else {
+        panic!("no call");
+    };
+    assert_eq!(call.function.name(), "like");
+    assert!(matches!(call.arguments[0].kind, BoundExpressionKind::Literal(_)));
+    assert!(matches!(call.arguments[1].kind, BoundExpressionKind::Column(_)));
+    assert_eq!(call.arguments.len(), 3);
+    assert!(matches!(
+        bound("max(a, c COLLATE nocase)"),
+        BoundExpressionKind::Call(call)
+            if call.collation.as_ref().is_some_and(|collation| collation.name.to_string() == "nocase")
+    ));
+}
+
+/// The rows of `(a, b) IN ((…))` are a query of their own, whose aggregates go over its single row.
+fn check_aggregate_owner() {
+    let connection = TestConnection::with_schema(&[TABLE]);
+    let BoundExpressionKind::In(membership) = connection.expression("(1, 2) IN ((count(*), 1))").kind else {
+        panic!("no IN");
+    };
+    let BoundInSet::Query(subquery) = &membership.set else {
+        panic!("no query");
+    };
+    assert!(!subquery.is_correlated);
+    let BoundCore::Query(query) = &subquery.query.first else {
+        panic!("no single row");
+    };
+    assert!(query.is_aggregate);
+    assert!(matches!(&query.results[0].kind, BoundExpressionKind::Aggregate(call) if call.owner == query.id));
+    let BoundExpressionKind::In(membership) = connection.expression("(1, 2) IN ((a, 1), (3, 4))").kind else {
+        panic!("no IN");
+    };
+    assert!(matches!(
+        &membership.set,
+        BoundInSet::Query(subquery)
+            if subquery.is_correlated && matches!(&subquery.query.first, BoundCore::Values { rows, .. } if rows.len() == 2)
+    ));
+}
+
+fn check_places() {
+    TestConnection::with_schema(&[TABLE]).check_places(&PLACES);
+}
+
+fn check_quoted_strings() {
+    let mut connection = TestConnection::with_schema(&[TABLE]);
+    let bound = connection.expression("\"absent\"").kind;
+    assert!(matches!(bound, BoundExpressionKind::Literal(Value::Text(text)) if text == b"absent"));
+    connection.settings.takes_quoted_strings_in_statements = false;
+    let message = "no such column: \"absent\" - should this be a string literal in single-quotes?";
+    connection.check_refusal("SELECT \"absent\" FROM t", Some(message));
+    connection.check_refusal("SELECT absent.\"x\" FROM t", Some("no such column: absent.x"));
+}
+
+/// What the authorizer hears of an expression, as the shell writes it down under `.auth on`.
+fn check_accesses() {
+    let connection = TestConnection::with_schema(&[TABLE, "CREATE TABLE r(b)"]);
+    let heard = |statement: &str| {
+        let accesses = connection.accesses_of(statement).into_iter();
+        // The accesses of the query itself are those of its own part.
+        accesses.filter(|line| !line.starts_with("SELECT")).collect::<Vec<String>>()
+    };
+    assert_eq!(
+        heard("SELECT ABS(b), rowid, a LIKE x.c FROM t AS x"),
+        [
+            "FUNCTION NULL 'abs' NULL NULL",
+            "READ 't' 'b' 'main' NULL",
+            "READ 't' 'a' 'main' NULL",
+            "FUNCTION NULL 'like' NULL NULL",
+            "READ 't' 'c' 'main' NULL",
+            "READ 't' 'a' 'main' NULL",
+        ],
+    );
+    assert_eq!(heard("SELECT oid, b FROM r"), ["READ 'r' 'ROWID' 'main' NULL", "READ 'r' 'b' 'main' NULL"]);
+    // Nobody reads the column, so SQLite asks for the table alone.
+    assert_eq!(heard("SELECT 0 AND b FROM r"), ["READ 'r' '' NULL NULL"]);
+}
+
+fn check_refused_accesses() {
+    let mut connection = TestConnection::with_schema(&[TABLE]);
+    let column = "READ 't' 'b' 'main' NULL";
+    let function = "FUNCTION NULL 'abs' NULL NULL";
+    let operator = "FUNCTION NULL 'regexp' NULL NULL";
+    let denied = [column, function, operator].map(|access| (access, Authorization::Deny));
+    connection.authorizer = Some(TestAuthorizer::new(&denied));
+    connection.check_refusal("SELECT b FROM t", Some("access to t.b is prohibited"));
+    connection.check_refusal("SELECT Abs(a) FROM t", Some("not authorized to use function: Abs"));
+    connection.check_refusal("SELECT 'x' || a Regexp 1 FROM t", Some("not authorized to use function: Regexp"));
+    // The place of an operator is its own, not that of the expression.
+    connection.check_places(&["SELECT 'x' || a ^Regexp 1 FROM t"]);
+    connection.authorizer =
+        Some(TestAuthorizer::new(&[(column, Authorization::Ignore), (function, Authorization::Ignore)]));
+    for expression in ["b", "abs(a)", "abs(absent)"] {
+        let bound = connection.expression(expression);
+        assert!(matches!(bound.kind, BoundExpressionKind::Literal(Value::Null)), "{}", expression);
+        assert!(bound.affinity.is_none(), "{}", expression);
+    }
+    // SQLite looks at the likelihood before it asks, so the fault stays where the call becomes NULL.
+    let likelihood = "FUNCTION NULL 'likelihood' NULL NULL";
+    connection.authorizer = Some(TestAuthorizer::new(&[(likelihood, Authorization::Ignore)]));
+    let message = "second argument to likelihood() must be a constant between 0.0 and 1.0";
+    connection.check_refusal("SELECT likelihood(a, 5) FROM t", Some(message));
+    let bound = connection.expression("likelihood(a, 0.5)");
+    assert!(matches!(bound.kind, BoundExpressionKind::Literal(Value::Null)), "{:?}", bound);
+}
+
+/// An expression of about so many levels. A comparison of row values stands wherever SQLite would else count too many.
+fn nest(innermost: &str, operator: &str, levels: usize) -> String {
+    let mut text = innermost.to_string();
+    let mut count = 0;
+    while count < levels {
+        // The comparison and the row value are levels too.
+        let step = (levels - count).min(LEVELS_BETWEEN_ROWS);
+        text = format!("(({}{}, 1) = (1, 1))", text, operator.repeat(step.saturating_sub(2)));
+        count += step;
+    }
+    text
+}
+
+/// The deepest trees that the parser gives, on the stack of the main thread, of 8 MB.
+fn check_deepest_statements() {
+    let connection = TestConnection::with_schema(&[TABLE]);
+    for operator in OPERATORS {
+        let text = format!("SELECT {} FROM t", nest("a", operator, MAXIMUM_TREE_DEPTH - 1));
+        drop(connection.bound(&text));
+        let refusal = connection.refusal(&format!("SELECT {} FROM t", nest("a", operator, MAXIMUM_TREE_DEPTH)));
+        let too_deep = ParseErrorKind::TreeTooDeep { maximum: MAXIMUM_TREE_DEPTH as u32 };
+        assert_eq!(refusal.map(|error| error.kind), Some(SchemaErrorKind::Statement(too_deep)), "{}", operator);
+    }
+    for (before, behind, count) in NESTED_QUERIES {
+        let mut text = nest("a", " + 1", 2300);
+        for _ in 0..4 {
+            text = format!("(({}{}{}, 1) = (1, 1))", before.repeat(count), text, behind.repeat(count));
+        }
+        drop(connection.bound(&format!("SELECT {} FROM t", nest(&text, " NOT LIKE 1", LEVELS_BETWEEN_ROWS))));
+    }
+}
+
+/// A stored text past the depth of the parser is no damage that `writable_schema` could read past, since SQLite takes it.
+fn check_deep_definition() {
+    let mut connection = TestConnection::with_schema(&[]);
+    connection.settings.allows_schema_writes = true;
+    let line = format!("view|v|v|0|CREATE VIEW v AS SELECT {}", nest("1", " + 1", MAXIMUM_TREE_DEPTH));
+    let read = read_lines(writable(DatabaseId::MAIN, "main"), &[line], header(), &connection.environment());
+    let too_deep = ParseErrorKind::TreeTooDeep { maximum: MAXIMUM_TREE_DEPTH as u32 };
+    assert_eq!(read.err().map(|error| error.kind), Some(SchemaErrorKind::Statement(too_deep)));
+}

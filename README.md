@@ -59,7 +59,8 @@ Inside this repository every package reaches the build by path, so neither hold 
 | --------------------------------- | ----------------------------------------------------------------------------------------- |
 | `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`                       |
 | `tests`                           | `sqlite_tests`, the one private test program of every package                             |
-| `tests/src/<name>.rt`             | the checks of one package against known answers                                           |
+| `tests/<name>`                    | the private crate with the checks of one package against known answers                    |
+| `tests/support`                   | the private crate with what the checks of several packages share                          |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
 | `scripts/check-against-sqlite.sh` | the check against the `sqlite3` of SQLite, the same on a machine and in CI                |
 | `scripts/check-verified-build.sh` | the verified build of every package and the test program, the same on a machine and in CI |
