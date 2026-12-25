@@ -133,6 +133,7 @@ const packageModules = {
     { path: 'core::sizes', namedPaths: ['core::declaration', 'core::numbers'] },
     { path: 'core::store', namedPaths: [] },
     { path: 'core::tokenizer', namedPaths: [] },
+    { path: 'plan', namedPaths: ['core::declaration', 'core::tokenizer'] },
   ],
   sqlite_planner: [
     { path: 'access', namedPaths: ['error', 'plan'] },
@@ -269,11 +270,20 @@ const sourceSearches = [
   },
 ];
 
-// At most one breach, at the first place that is no mod line, no pub use line, and not the hidden public core.
+// The modules of each package beside its core that decide over values of a sibling, so that they stand outside the core,
+// and that its root may show to the tests as it shows the core.
+const testedModules = { sqlite_fts5: ['plan'] };
+
+// At most one breach, at the first place that is no mod line, no pub use line, and not a hidden public module.
 const findRootBreaches = (path, code) =>
 {
-  const allowedLines =
-    /^(?:\s*(?:mod\s+\w+\s*;|#\[doc\(hidden\)\]\s*pub\s+mod\s+core\s*;|pub\s+use\s[\w\s:{},*]+;))*\s*/u.exec(code)[0];
+  const hiddenNames = ['core', ...(testedModules[path.split('/')[1]] ?? [])].join('|');
+  const allowedLinesPattern = new RegExp(
+    `^(?:\\s*(?:mod\\s+\\w+\\s*;|#\\[doc\\(hidden\\)\\]\\s*pub\\s+mod\\s+(?:${hiddenNames})\\s*;` +
+      '|pub\\s+use\\s[\\w\\s:{},*]+;))*\\s*',
+    'u',
+  );
+  const allowedLines = allowedLinesPattern.exec(code)[0];
 
   if (allowedLines.length === code.length)
   {
