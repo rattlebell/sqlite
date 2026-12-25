@@ -120,6 +120,7 @@ The machine:
   ends.
 - `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`. `is_in_transaction` answers whether a
   transaction begun by hand is open, and `set_defer_foreign_keys` is the pragma of that name.
+- `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas.
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`. The error itself says what the
   machine met and names nothing of the database: the text of SQLite for the person who wrote the statement is `message`.
 
@@ -205,6 +206,16 @@ a part of a module or what the machine lends to one.
 - Without a transaction begun by hand, the last statement that writes commits as it ends.
 - A program names each database it uses with the schema cookie it was built for. Another cookie there is
   `VmError::SchemaChanged` before the first instruction, and the planner builds the statement anew.
+- The cookie is no proof that a schema is the one that was read: a change that is undone takes it back, and the next
+  change gives the same number to another schema. So whoever keeps the schemas calls `Machine::take_changed_schemas`
+  behind each statement, also behind one that failed, and reads those it names before it plans the next one. They are:
+  - each database whose schema table a program changed that writes a schema cookie, and each one whose cookie it wrote.
+    An `ALTER TABLE` renames in the temporary schema too, whose cookie stays;
+  - the same ones once more where a statement that fails, a savepoint, or a rollback may have undone such a change;
+  - one whose cookie another connection changed, as soon as a program for the old one is refused.
+
+  A program that changes the rows of a schema and writes no cookie counts as little as an `UPDATE sqlite_schema` does in
+  SQLite, which goes on with the schema it read.
 - `attach` takes a database of any text encoding. A program over one whose encoding is not its own is
   `VmError::EncodingDiffers`, as SQLite refuses to attach it.
 - No later `attach` gives an id again. A copy takes the id that its program names, which can be that of a database that
@@ -238,8 +249,8 @@ FTS5 and the R-tree keep what they hold in tables of the same database, their sh
 such tables by programs it runs within the statement that called it, through the `HostStatement` each call gets. That is
 what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the trees, and no second machine on them.
 
-- **A nested program is a statement like any other**, with `prepare`, `step`, `row`, and `finalize`, or `run_to_end` for
-  the whole run at once. It sees the changes of the statement, and its own are undone and committed with that, never by
+- **A nested program is a statement like any other**, with `prepare`, `step`, `row`, and `finalize`, or for the whole run
+  at once `run_each`, which hands out each row, and `run_to_end`, which gathers them. It sees the changes of the statement, and its own are undone and committed with that, never by
   themselves.
 - **It comes from SQL or from a builder.** `prepare_sql` takes the text of a statement and has the `SqlCompiler` of the
   machine make the program, which the connection sets by `Machine::set_sql_compiler`. This package knows no SQL, so it
@@ -264,14 +275,15 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   `total_changes()`, and its inserts move `last_insert_rowid()`. A module puts the last back by
   `set_last_insert_rowid`.
 - **A schema that changes within the statement.** `create`, `rename`, and `destroy` change it by nested programs, which
-  set the cookie. A nested program built before that is outdated as its next step begins it, before it did anything. The
-  machine has the compiler forget what it read by `SqlCompiler::forget_schemas` and the text compiled anew, at most 50
-  times for a step, as `sqlite3_step` does. A program from a builder is `VmError::SchemaChanged` there, for its builder
-  to do the same.
-- **A change of the schema that is undone** takes the cookie back, whether a nested statement failed or the transaction
-  or a savepoint was rolled back, and the next change gives the same number to another schema. The machine has the
-  compiler forget the schemas then too, before it asks for the next program. Whoever else keeps a schema read since,
-  such as the connection, forgets it itself.
+  set the cookie, and the statement around them may have changed rows of it whose cookie comes later. Before the machine
+  asks the compiler for the next program, it names it the databases whose schema changed since, or where a change was
+  undone, by `SqlCompiler::forget_schemas`. The others are as they were, so a program over one database needs no lock
+  on another one.
+- **A nested program that was built before the change** is outdated as its next step begins it, before it did anything.
+  That of a text is compiled anew, at most 50 times for a step, as `sqlite3_step` does. A program from a builder is
+  `VmError::SchemaChanged` there, for its builder to do the same.
+- **What the connection reads behind the statement** it hands the compiler itself: a change that
+  `Machine::take_changed_schemas` named to it is none that the compiler still hears of.
 - **No transaction.** `Instruction::Transaction` in a nested program is `VmError::NestedTransaction`.
 - **No drop of a tree but in `destroy`.** A drop can move another tree to the root it frees, and a statement around it
   would go on with the old one. So `Instruction::DropTree` in a nested program is `VmError::Locked` unless every

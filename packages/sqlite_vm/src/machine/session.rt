@@ -11,6 +11,7 @@ use rattlebell__sqlite_vfs::SharedVfs;
 use crate::core::database::DatabaseId;
 use crate::core::failure::{ConflictClause, FailureKind};
 use crate::core::savepoint_names::SavepointNames;
+use crate::core::schema_changes::SchemaChanges;
 use crate::core::transaction::{
     access_of, access_with_nested_writer, begins_to_write_with_nested, decide_commit, end_failed_begin, end_statement,
     may_write, CommitDecision, CommitRequest, DatabaseRole, DeferredViolations, Ending, FailedBegin, FailedBeginFate,
@@ -75,11 +76,12 @@ impl RunningStatement {
 struct ConnectedDatabase {
     role: DatabaseRole,
     trees: VersionedTrees,
+    schema: SchemaChanges,
 }
 
 impl ConnectedDatabase {
     fn new(role: DatabaseRole, trees: Btree) -> ConnectedDatabase {
-        ConnectedDatabase { role, trees: VersionedTrees::new(trees) }
+        ConnectedDatabase { role, trees: VersionedTrees::new(trees), schema: SchemaChanges::default() }
     }
 }
 
@@ -105,10 +107,6 @@ pub(crate) struct Session {
     violations: DeferredViolations,
     /// `PRAGMA defer_foreign_keys`, which ends with the transaction.
     is_deferring: bool,
-    /// Whether the transaction wrote a schema cookie. `DBFLAG_SchemaChange`.
-    has_written_cookie: bool,
-    /// Whether a schema cookie may have gone back since the last `take_undone_schema`.
-    is_schema_undone: bool,
     running: BTreeMap<StatementId, RunningStatement>,
     /// The statements that lost their place in a database by a rollback of another one, until `take_aborted`. They are
     /// no longer in `running`.
@@ -128,8 +126,6 @@ impl Session {
             savepoints: SavepointNames::default(),
             violations: DeferredViolations::default(),
             is_deferring: false,
-            has_written_cookie: false,
-            is_schema_undone: false,
             running: BTreeMap::new(),
             aborted: Vec::new(),
             counters: Counters::default(),
@@ -354,7 +350,7 @@ impl Session {
         // It has one itself, so there is one to close.
         let place = self.savepoint_count().saturating_sub(1);
         if is_undone {
-            self.is_schema_undone |= self.has_written_cookie;
+            self.schemas().for_each(SchemaChanges::note_undoing);
             for (_, _, trees) in self.writing() {
                 trees.trees_to_change().rollback_to_savepoint(place)?;
             }
@@ -455,7 +451,7 @@ impl Session {
 
     /// The databases that write.
     fn writing(&mut self) -> impl Iterator<Item = (DatabaseId, DatabaseRole, &mut VersionedTrees)> + '_ {
-        self.databases.iter_mut().filter_map(|(database, ConnectedDatabase { role, trees })| {
+        self.databases.iter_mut().filter_map(|(database, ConnectedDatabase { role, trees, .. })| {
             let is_writing = trees.trees().pager().transaction() == TransactionState::Write;
             is_writing.then_some((*database, *role, trees))
         })
@@ -511,6 +507,7 @@ impl Session {
 
         let header = trees.header()?;
         if used.schema_cookie.is_some_and(|expected| expected != schema_cookie_of(header.as_ref())) {
+            self.schema_of(used.database)?.note_other_schema();
             return Err(VmError::SchemaChanged);
         }
         if header.is_some_and(|header| header.encoding != encoding) {
@@ -522,7 +519,9 @@ impl Session {
     /// Opens the temporary database for a program of `encoding` with its first use. While it is empty and nobody uses
     /// it, one of another encoding opens it anew, so that who only read it does not settle the encoding.
     fn open_temporary(&mut self, encoding: TextEncoding) -> Result<(), VmError> {
+        let mut schema = SchemaChanges::default();
         if let Some(connected) = self.databases.get_mut(&DatabaseId::TEMPORARY) {
+            schema = connected.schema;
             let trees = connected.trees.trees();
             let is_used = trees.pager().transaction() == TransactionState::Write
                 || self.running.values().any(|running| running.uses(DatabaseId::TEMPORARY));
@@ -536,7 +535,8 @@ impl Session {
             }
         }
         let trees = open_scratch(&self.vfs, encoding, JournalMode::Memory)?;
-        self.databases.insert(DatabaseId::TEMPORARY, ConnectedDatabase::new(DatabaseRole::Temporary, trees));
+        let opened = ConnectedDatabase { schema, ..ConnectedDatabase::new(DatabaseRole::Temporary, trees) };
+        self.databases.insert(DatabaseId::TEMPORARY, opened);
         self.temporary_encoding = Some(encoding);
         Ok(())
     }
@@ -633,7 +633,7 @@ impl Session {
     /// for those of `own`: the one that asks for it and the ones around it. The first error counts, and the others are
     /// rolled back all the same. `sqlite3RollbackAll` in `main.c`.
     pub(crate) fn roll_back(&mut self, own: &[StatementId]) -> Result<(), VmError> {
-        self.is_schema_undone |= self.has_written_cookie;
+        self.schemas().for_each(SchemaChanges::note_undoing);
         let mut answer = Ok(());
         let mut undone = Vec::new();
         for (database, _, trees) in self.writing() {
@@ -658,18 +658,24 @@ impl Session {
         self.savepoints.clear();
         self.violations = DeferredViolations::default();
         self.is_deferring = false;
-        self.has_written_cookie = false;
+        self.schemas().for_each(SchemaChanges::end_transaction);
     }
 
-    /// Takes note that a statement writes a schema cookie.
-    pub(crate) fn note_written_cookie(&mut self) {
-        self.has_written_cookie = true;
+    /// What is known of the changes of the schema of a database.
+    pub(crate) fn schema_of(&mut self, database: DatabaseId) -> Result<&mut SchemaChanges, VmError> {
+        self.databases.get_mut(&database).map(|connected| &mut connected.schema).ok_or(VmError::UnknownDatabase)
     }
 
-    /// Whether a change of a schema may have been undone since the last call. Its cookie went back then, and a later
-    /// change can give the same number to another schema.
-    pub(crate) fn take_undone_schema(&mut self) -> bool {
-        mem::take(&mut self.is_schema_undone)
+    fn schemas(&mut self) -> impl Iterator<Item = &mut SchemaChanges> + '_ {
+        self.databases.values_mut().map(|connected| &mut connected.schema)
+    }
+
+    /// The databases whose schema whoever asks by `take` has to read anew.
+    pub(crate) fn take_changed_schemas(&mut self, take: impl Fn(&mut SchemaChanges) -> bool) -> Vec<DatabaseId> {
+        self.databases
+            .iter_mut()
+            .filter_map(|(database, connected)| take(&mut connected.schema).then_some(*database))
+            .collect()
     }
 
     /// Ends each statement but those of `own` that `is_ended` names.
@@ -722,7 +728,7 @@ impl Session {
     /// Goes back to the savepoint of SQL at `place`, and ends each statement but `own` that this takes something from.
     /// An error is as for `release_named`.
     pub(crate) fn roll_back_to_named(&mut self, own: &[StatementId], place: usize) -> Result<(), VmError> {
-        self.is_schema_undone |= self.has_written_cookie;
+        self.schemas().for_each(SchemaChanges::note_undoing);
         let with_other_schema = self.roll_back_to_place(place)?;
         self.abort_others(own, |other| {
             other.is_writing() || with_other_schema.iter().any(|database| other.uses(*database))
