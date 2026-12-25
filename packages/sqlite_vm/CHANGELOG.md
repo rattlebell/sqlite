@@ -75,6 +75,14 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - exchange all pages, and tell what a connection asks of them (#59)
   - Where the flag of `Waiting` of the pager ends a wait for a lock, `VmError::code` is that of `VmError::Interrupted`,
     and a `COMMIT` that waited is rolled back.
+- tell which schemas a statement changed (#49)
+  - `Machine::take_changed_schemas` names the databases whose schema has to be read anew, also after a change that was
+    undone, whose cookie the next one gives to another schema. `SqlCompiler::forget_schemas` names them to the compiler.
+  - `HostStatement::run_each` hands out the rows of a statement one by one.
+  - `ROLLBACK TO` ends every statement over a database whose schema the transaction changed, also where the change came
+    before the savepoint, as in SQLite.
+  - `VmError::DamagedSchema` and `VmError::Unauthorized` are `SQLITE_CORRUPT` and `SQLITE_AUTH`, for a compiler that
+    reads a damaged schema or asks an authorizer.
 
 ### Fixes
 
