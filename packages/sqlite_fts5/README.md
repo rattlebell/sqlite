@@ -3,7 +3,8 @@
 [FTS5](https://sqlite.org/fts5.html), the full text search of SQLite 3, for Rattle: the module `fts5` for the virtual
 tables of `sqlite_vm`, with the tokenizers of SQLite, and with the tokenizers and the auxiliary functions that a program
 adds. Its tables have the shadow tables of SQLite, so each of the two reads and writes what the other wrote. It parses
-no SQL of its own: what it does to its shadow tables runs as statements of the connection.
+no SQL of its own: what it does to its shadow tables runs as statements of the connection. Beside it stands the module
+`fts5vocab`, whose tables show the terms of a table of FTS5, by column, by term, or by instance.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -16,7 +17,7 @@ use rattlebell__sqlite_fts5::Fts5;
 
 let fts5 = Fts5::new();
 let names: Vec<String> = fts5.modules().iter().map(|module| module.name().to_string()).collect();
-assert_eq!(names, ["fts5"]);
+assert_eq!(names, ["fts5", "fts5vocab"]);
 ```
 
 ## API
@@ -83,13 +84,18 @@ assert_eq!(names, ["fts5"]);
 - **The tokens that one query matches** take up to 256 MiB of memory where it holds them: in a table with `tokendata`,
   and for a prefix when the caller asks which token stands where. A query that needs more is refused as full, where
   SQLite has no limit.
+- **A scan of `fts5vocab` that the index changes under** ends with `query aborted`, as in SQLite, but with the extended
+  code 516 in place of 4. It also ends so where another read of the transaction writes out rows that waited.
+- **An empty term**, which a tokenizer can give, is always NULL in `fts5vocab`. SQLite has an empty text for it once a
+  join begins the scan again.
+- **A term outside the main index**, which only damage puts among its terms, ends a scan of `fts5vocab`. SQLite goes on
+  behind some of them.
 - **A page size above 65516** counts as 65516. SQLite writes leaves there whose size does not go into their header, and
   cannot read them again.
 
 ## What is left out so far
 
-The auxiliary functions `bm25`, `highlight`, `snippet`, and `fts5_get_locale`, the function `fts5_locale`, and the
-module `fts5vocab`.
+The auxiliary functions `bm25`, `highlight`, `snippet`, and `fts5_get_locale`, and the function `fts5_locale`.
 
 ## License
 

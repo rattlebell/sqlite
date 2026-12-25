@@ -10,10 +10,11 @@ use rattlebell__sqlite_vm::{
     IndexConstraint, IndexQuestion, Instruction, OrderTerm, PlanAnswer, Program, ProgramBuilder, Register,
     RoutineBuilder, RowsWanted, SubtypedValue, UsedColumns, VirtualChange, VirtualTable, VirtualTableId,
 };
-use sqlite_planner_tests::support::{Failure, PlannedConnection};
+use sqlite_planner_tests::support::{ConnectedModules, Failure, PlannedConnection, MAIN_PATH};
 use sqlite_test_support::pages::in_encoding;
 use sqlite_vm_tests::support::{
-    column_subject, define_main, define_over_table, load_all, load_one, push_emit, register_at, text, Rows, WRITING,
+    column_subject, define_main, define_over_table, load_all, load_one, push_emit, register_at, text, Rows, READING,
+    WRITING,
 };
 
 use crate::support::words::WordsWithData;
@@ -81,10 +82,17 @@ impl Select {
             right_side: None,
         });
         let order = self.order.iter().map(|(column, direction)| OrderTerm { column: *column, direction: *direction });
+        let mut used_columns = UsedColumns::default();
+        let given = self.outputs.iter().filter_map(|output| match output {
+            Output::Column(column) => Some(*column),
+            Output::Rowid | Output::Call(..) => None,
+        });
+        let compared = self.constraints.iter().filter_map(|(column, ..)| *column);
+        given.chain(compared).for_each(|column| used_columns.insert(column));
         let question = IndexQuestion {
             constraints: constraints.collect(),
             order: order.collect(),
-            used_columns: UsedColumns::default(),
+            used_columns,
             rows_wanted: RowsWanted::Ordered,
         };
         match table.best_index(&question).map_err(|error| error.message().into_owned())? {
@@ -156,6 +164,23 @@ impl Select {
     }
 }
 
+/// The program for the text by which `fts5vocab` asks a table for the number of a cursor over it, such as
+/// `SELECT t.'t' FROM 'main'.'t' AS t WHERE t.'t' MATCH '*id'`.
+fn cursor_number_program(sql: &str, modules: &ConnectedModules, encoding: TextEncoding) -> Option<Arc<Program>> {
+    let rest = sql.strip_suffix(" MATCH '*id'")?.strip_prefix("SELECT t.'")?;
+    let (_, rest) = rest.split_once("' FROM '")?;
+    let (names, _) = rest.split_once("' AS t WHERE t.")?;
+    let (database, name) = names.split_once("'.'")?;
+    let name = name.replace("''", "'");
+    let table = modules.handle(database, &name)?;
+    let declaration = table.declaration()?;
+    let column = declaration.columns().iter().position(|column| column.name.eq_ignore_ascii_case(&name))?;
+    let select = Select::from("", &[Output::Column(column)]).matching(column, "*id");
+    Some(define_main(ProgramBuilder::new(encoding), &[READING], |routine| {
+        select.write(routine, &table, encoding, |_| {});
+    }))
+}
+
 /// Loads a value, with its mark by a function that gives it.
 fn push_subtyped(routine: &mut RoutineBuilder, value: &SubtypedValue, encoding: TextEncoding, into: Register) {
     let value = SubtypedValue { value: in_encoding(value.value.clone(), encoding), subtype: value.subtype };
@@ -178,6 +203,18 @@ impl Searches {
         script: &str,
         functions: &[(&str, Arc<AuxiliaryFunction>)],
     ) -> Searches {
+        let mut searches = Searches::on(PlannedConnection::in_memory(encoding), functions);
+        searches.run(script);
+        searches
+    }
+
+    /// Another connection to the main database, with none of the functions.
+    pub fn beside(&self) -> Searches {
+        Searches::on(self.connection.open_beside(MAIN_PATH, self.connection.encoding()), &[])
+    }
+
+    fn on(mut connection: PlannedConnection, functions: &[(&str, Arc<AuxiliaryFunction>)]) -> Searches {
+        let encoding = connection.encoding();
         let words: Arc<TokenizerFactory> =
             Arc::new(|_: &[&str], _: &Tokenizers| Ok(Box::new(WordsWithData) as Box<dyn Tokenizer + Send>));
         let fts5 = Fts5::new();
@@ -185,10 +222,9 @@ impl Searches {
         for (name, function) in functions {
             fts5.add_function(name, Arc::clone(function));
         }
-        let mut searches = Searches { connection: PlannedConnection::in_memory(encoding) };
-        searches.connection.add_modules(fts5.modules());
-        searches.run(script);
-        searches
+        connection.add_modules(fts5.modules());
+        connection.set_fallback(move |sql, modules| cursor_number_program(sql, modules, encoding));
+        Searches { connection }
     }
 
     /// Runs statements that name no table of FTS5 but to make it or to drop it.
@@ -196,8 +232,10 @@ impl Searches {
         self.connection.rows(text);
     }
 
+    /// A table of the main database, or of the one that stands before a dot.
     pub fn table(&mut self, name: &str) -> Arc<VirtualTable> {
-        self.connection.virtual_table("main", name).unwrap()
+        let (database, name) = name.split_once('.').unwrap_or(("main", name));
+        self.connection.virtual_table(database, name).unwrap()
     }
 
     /// `INSERT INTO table(rowid, …) VALUES (rowid, …)`.
@@ -208,7 +246,7 @@ impl Searches {
 
     pub fn insert_values(&mut self, table: &str, rowid: i64, columns: &[Value]) {
         let columns = columns.iter().cloned().chain([Value::Null, Value::Null]);
-        self.change(table, Change::Insert(Value::Integer(rowid), columns.collect())).unwrap();
+        self.try_change(table, Change::Insert(Value::Integer(rowid), columns.collect())).unwrap();
     }
 
     /// `INSERT INTO table(table, rank) VALUES (setting, value)`.
@@ -216,15 +254,16 @@ impl Searches {
         let column_count = self.table(table).declaration().unwrap().columns().len();
         let mut columns = vec![Value::Null; column_count - 2];
         columns.extend([text(setting), value]);
-        self.change(table, Change::Insert(Value::Null, columns)).unwrap();
+        self.try_change(table, Change::Insert(Value::Null, columns)).unwrap();
     }
 
     /// `DELETE FROM table WHERE rowid = rowid`.
     pub fn delete(&mut self, table: &str, rowid: i64) {
-        self.change(table, Change::Delete(rowid)).unwrap();
+        self.try_change(table, Change::Delete(rowid)).unwrap();
     }
 
-    fn change(&mut self, table: &str, change: Change) -> Result<Rows, Failure> {
+    /// Changes one row, by a statement of its own.
+    pub fn try_change(&mut self, table: &str, change: Change) -> Result<Rows, Failure> {
         let encoding = self.connection.encoding();
         let table = self.table(table);
         let program = define_over_table(ProgramBuilder::new(encoding), &[WRITING], &table, |routine, table| {
@@ -287,8 +326,18 @@ impl Searches {
 
     /// The rows of a `SELECT` where the table changes once it gave the first one, by a trigger as it were.
     pub fn lines_with_changes(&mut self, select: &Select, changes: &[Change]) -> Result<Vec<String>, String> {
+        self.lines_with_changes_of(select.table, select, changes)
+    }
+
+    /// The same where another table changes, which the one of the `SELECT` reads.
+    pub fn lines_with_changes_of(
+        &mut self,
+        changed: &str,
+        select: &Select,
+        changes: &[Change],
+    ) -> Result<Vec<String>, String> {
         let encoding = self.connection.encoding();
-        let changed = self.table(select.table);
+        let changed = self.table(changed);
         let program = self.program(select, |routine| {
             let behind = routine.label();
             routine.push(Instruction::Once { to: behind });

@@ -149,7 +149,7 @@ const packageModules = {
     { path: 'locale', namedPaths: ['failure'] },
     {
       path: 'module',
-      namedPaths: ['auxiliary', 'core', 'locale', 'plan', 'registry', 'storage', 'table'],
+      namedPaths: ['auxiliary', 'core', 'locale', 'plan', 'registry', 'storage', 'table', 'vocabulary'],
     },
     { path: 'open_table', namedPaths: ['core', 'lent', 'storage'] },
     { path: 'plan', namedPaths: ['core::declaration', 'core::tokenizer'] },
@@ -160,6 +160,7 @@ const packageModules = {
       path: 'table',
       namedPaths: ['core', 'cursor', 'failure', 'open_table', 'plan', 'registry', 'storage', 'writer'],
     },
+    { path: 'vocabulary', namedPaths: ['core', 'failure', 'open_table', 'registry', 'shadow'] },
     { path: 'writer', namedPaths: ['core', 'failure', 'locale', 'open_table', 'shadow', 'storage'] },
   ],
   sqlite_planner: [
