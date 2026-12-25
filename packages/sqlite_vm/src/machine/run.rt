@@ -23,7 +23,8 @@ use crate::error::{StatementFailure, VmError};
 use crate::function::StatementMemory;
 use crate::machine::frame::{Frame, Registers};
 use crate::machine::nested::CallingStatement;
-use crate::machine::run::cursors::record_in;
+use crate::machine::run::cursors::{record_in, OpenedTree};
+use crate::machine::run::sorting::OpenedSorter;
 use crate::machine::run::values::with_values;
 use crate::machine::run::virtual_tables::{LentRun, ScanPlan};
 use crate::machine::statement::Execution;
@@ -31,7 +32,7 @@ use crate::machine::Machine;
 use crate::program::handle::Label;
 use crate::program::instruction::Instruction;
 use crate::program::{Program, Routine};
-use crate::step::{StatementId, Step};
+use crate::step::{StatementCounters, StatementId, Step};
 
 /// What a run takes beside the state it changes.
 pub(crate) struct RunContext<'a> {
@@ -49,17 +50,17 @@ impl RunContext<'_> {
 
 /// Runs the instructions of a statement up to its next row or its end, as `sqlite3VdbeExec` in `vdbe.c`. The caller
 /// ends the statement after `Step::Done` and after a failure. A virtual table that it calls can run another statement
-/// of the machine within one instruction.
+/// of the machine within one instruction. What it does goes into `counters`.
 pub(crate) fn run_to_next_row(
     context: &RunContext<'_>,
     execution: &mut Execution,
+    counters: &mut StatementCounters,
     machine: &mut Machine,
 ) -> Result<Step, StatementFailure> {
-    let mut run = Run { context, execution, machine, record_format: None };
+    let mut run = Run { context, execution, counters, machine, record_format: None };
     loop {
-        if let Some(hook) = &mut run.machine.progress {
-            hook.count_instruction()?;
-        }
+        run.machine.count_instruction()?;
+        run.counters.instructions += 1;
         let instruction = run.take_instruction();
         if let Some(step) = run.execute_instruction(instruction)? {
             return Ok(step);
@@ -71,6 +72,7 @@ pub(crate) fn run_to_next_row(
 struct Run<'a> {
     context: &'a RunContext<'a>,
     execution: &'a mut Execution,
+    counters: &'a mut StatementCounters,
     machine: &'a mut Machine,
     /// The format of the records it makes, once it made one, until something may have changed that of a database.
     record_format: Option<SchemaFormat>,
@@ -249,9 +251,11 @@ impl<'a> Run<'a> {
                 let is_found = tree.cursor.rewind(tree.trees, *direction)?;
                 self.jump_if(!is_found, *if_empty);
             }
-            Instruction::Step { cursor, direction, to } => {
+            Instruction::LocateValue { cursor, column } => self.locate_value(*cursor, *column)?,
+            Instruction::Step { cursor, direction, to, is_full_scan } => {
                 let tree = self.open_tree(*cursor)?;
                 let is_found = tree.cursor.step(tree.trees, *direction)?;
+                self.counters.full_scan_steps += u64::from(is_found && *is_full_scan);
                 self.jump_if(is_found, *to);
             }
             Instruction::SeekRow { cursor, bound, rowid, if_none } => {
@@ -271,24 +275,23 @@ impl<'a> Run<'a> {
                 self.execution.frame.cursors[cursor.place().index].set_null_row();
             }
             Instruction::Count { cursor, into } => {
-                let tree = self.open_tree(*cursor)?;
-                let count = tree.trees.trees().count_entries(tree.cursor.root, &mut || true)?;
+                let OpenedTree { cursor, trees, progress, .. } = self.open_tree(*cursor)?;
+                let count = trees.trees().count_entries(cursor.root, &mut || progress.goes_on_with_pages())?;
                 self.set_integer(*into, count as i64);
             }
 
             Instruction::ChooseRowid { cursor, highest, into } => self.choose_rowid(*cursor, *highest, *into)?,
-            Instruction::InsertRow { cursor, rowid, record, is_counted, is_last_rowid } => {
-                self.insert_row(*cursor, *rowid, *record, *is_counted, *is_last_rowid)?;
+            Instruction::InsertRow { cursor, rowid, record, is_counted, is_last_rowid, reported } => {
+                let rowid = self.insert_row(*cursor, *rowid, *record, *is_counted, *is_last_rowid)?;
+                self.report_change((*cursor).into(), rowid, reported.as_ref());
             }
             Instruction::InsertKey { cursor, record, is_counted } => {
                 self.count_changes(*is_counted, 1);
                 let tree = self.open_tree_to_change(*cursor)?;
                 tree.cursor.insert_key(tree.trees, record_in(tree.registers, *record)?)?;
             }
-            Instruction::Delete { cursor, is_counted } => {
-                let tree = self.open_tree_to_change(*cursor)?;
-                tree.cursor.delete(tree.trees)?;
-                self.count_changes(*is_counted, 1);
+            Instruction::Delete { cursor, is_counted, reported } => {
+                self.delete_entry(*cursor, *is_counted, reported.as_ref())?;
             }
             Instruction::DeleteKey { cursor, key, may_be_missing } => {
                 let tree = self.open_tree_to_change(*cursor)?;
@@ -306,7 +309,7 @@ impl<'a> Run<'a> {
             }
             Instruction::Clear { cursor } => {
                 let tree = self.open_tree_to_change(*cursor)?;
-                tree.cursor.clear(tree.trees)?;
+                tree.cursor.clear(tree.trees, tree.progress)?;
             }
             Instruction::CreateTree { database, kind, into } => {
                 let root = self.machine.session.database_to_change(*database)?.trees_to_change().create_tree(*kind)?;
@@ -323,7 +326,9 @@ impl<'a> Run<'a> {
                 opened.sorter.insert(record_in(opened.registers, *record)?.to_vec())?;
             }
             Instruction::Sort { sorter, if_empty } => {
-                let is_found = self.open_sorter(*sorter).sorter.sort()?;
+                self.counters.sorts += 1;
+                let OpenedSorter { sorter, progress, .. } = self.open_sorter(*sorter);
+                let is_found = sorter.sort_while(&mut || progress.goes_on_with_record())?;
                 self.jump_if(!is_found, *if_empty);
             }
             Instruction::NextSorted { sorter, to } => {
@@ -355,6 +360,11 @@ impl<'a> Run<'a> {
                 let Frame { bloom_filters, registers, .. } = &self.execution.frame;
                 let filter = &bloom_filters[filter.0.index];
                 let may_be_inside = with_values(registers.range(*key), |key| filter.may_contain(key.iter().copied()));
+                if may_be_inside {
+                    self.counters.filter_misses += 1;
+                } else {
+                    self.counters.filter_hits += 1;
+                }
                 self.jump_if(!may_be_inside, *to);
             }
 
