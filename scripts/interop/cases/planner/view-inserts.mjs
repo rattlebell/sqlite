@@ -1,19 +1,9 @@
-import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
+import { LOG, clauses, createChangeCases, noteBy, takeBack } from '../../planner/change-topics.mjs';
 import { FAILING } from '../../planner/sql-parts.mjs';
 
 // INSERT into a view with INSTEAD OF triggers, on both sides: what the triggers see of a row, what they do with it, and
 // what RETURNING gives of it. Left out until the planner plans them: UPDATE and DELETE of a view, and a query behind
 // FROM.
-
-const LOG = 'CREATE TABLE log(id INTEGER PRIMARY KEY, what, a, b, c)';
-
-const noteBy = (name, values, event = 'INSTEAD OF INSERT ON v') =>
-{
-  return `CREATE TRIGGER ${name} ${event} BEGIN INSERT INTO log(what, a, b, c) VALUES ('${name}', ${values}); END`;
-};
-
-// Each statement behind the others and taken back, so that it finds the rows of the setup.
-const takeBack = (statements) => statements.flatMap((sql) => ['BEGIN', sql, 'ROLLBACK']);
 
 const typesOf = 'typeof(a), typeof(b), typeof(c)';
 
@@ -23,9 +13,9 @@ const topics = [
     setup: [
       'CREATE TABLE t(a INT, b TEXT, c REAL DEFAULT 5 NOT NULL)', 'INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)',
       'CREATE VIEW v AS SELECT a, b, c FROM t', LOG,
-      noteBy('notes', 'new.a, new.b, new.c'),
-      noteBy('notes_types', 'typeof(new.a), typeof(new.b), typeof(new.c)'),
-      noteBy('computes', "new.a || '', new.b = 5, new.c + 1"),
+      noteBy('notes', 'INSTEAD OF INSERT', 'new.a, new.b, new.c', 'v'),
+      noteBy('notes_types', 'INSTEAD OF INSERT', 'typeof(new.a), typeof(new.b), typeof(new.c)', 'v'),
+      noteBy('computes', 'INSTEAD OF INSERT', "new.a || '', new.b = 5, new.c + 1", 'v'),
     ],
     tables: ['t', 'log'],
     statements: takeBack([
@@ -55,7 +45,8 @@ const topics = [
     name: 'RETURNING of an INSERT into a view',
     setup: [
       'CREATE TABLE t(a INT, b TEXT, c REAL)', 'INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)',
-      'CREATE VIEW v AS SELECT a, b, c FROM t', LOG, noteBy('notes', 'new.a, new.b, new.c || typeof(new.c)'),
+      'CREATE VIEW v AS SELECT a, b, c FROM t', LOG,
+      noteBy('notes', 'INSTEAD OF INSERT', 'new.a, new.b, new.c || typeof(new.c)', 'v'),
     ],
     tables: ['log'],
     statements: takeBack([
@@ -73,7 +64,8 @@ const topics = [
     name: 'INSERT into a view with a rowid',
     setup: [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)', 'INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)',
-      'CREATE VIEW v AS SELECT a, b, c FROM t', LOG, noteBy('notes', 'new.a, new.b, new.c'),
+      'CREATE VIEW v AS SELECT a, b, c FROM t', LOG,
+      noteBy('notes', 'INSTEAD OF INSERT', 'new.a, new.b, new.c', 'v'),
     ],
     tables: ['t', 'log'],
     statements: takeBack([
@@ -97,8 +89,8 @@ const topics = [
         BEGIN INSERT INTO t VALUES (new.a, new.b); INSERT INTO u VALUES (new.a, new.c); END`,
       `CREATE TRIGGER skips INSTEAD OF INSERT ON v WHEN new.b = 'skip' BEGIN SELECT RAISE(IGNORE); END`,
       `CREATE TRIGGER fails INSTEAD OF INSERT ON v WHEN new.b = 'fail' BEGIN SELECT RAISE(FAIL, 'refused'); END`,
-      noteBy('notes', 'new.a, changes(), last_insert_rowid()'),
-      noteBy('notes_t', 'new.a, new.b, new.rowid', 'AFTER INSERT ON t'),
+      noteBy('notes', 'INSTEAD OF INSERT', 'new.a, changes(), last_insert_rowid()', 'v'),
+      noteBy('notes_t', 'AFTER INSERT', 'new.a, new.b, new.rowid'),
     ],
     tables: ['t', 'u', 'log'],
     statements: takeBack([

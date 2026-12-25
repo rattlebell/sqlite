@@ -396,18 +396,30 @@ const writeDelete = (random, { scope }) =>
 
 const changeKinds = [writeInsert, writeInsert, writeInsert, writeUpdate, writeUpdate, writeUpdateFrom, writeDelete];
 
-const writeReturning = (random, { scope }) =>
+const buildReturned = (random, scope) =>
 {
-  const results = isPicked(random, 3) ? ['*'] : buildResults(random, scope).map(writeResult);
-
-  return ` RETURNING ${results.join(', ')}`;
+  return isPicked(random, 3) ? [{ expression: '*', name: null }] : buildResults(random, scope);
 };
 
-// A statement that changes the table.
+// The places of the results that are more than a column. A * stands alone and gives columns only.
+const findComputedPlaces = ({ table, columns }, results) =>
+{
+  const plain = [...columns, '*', `${table}.*`];
+
+  return results.flatMap(({ expression }, i) => (plain.includes(expression) ? [] : [i]));
+};
+
+// A statement that changes the table: { statement, computedPlaces }, with the places in its rows of what RETURNING
+// computes, rather than reads from a column.
 export const buildChange = (random, table, encoding) =>
 {
-  const target = { scope: buildScope(table, encoding), table: table };
-  const change = random.pickFrom(changeKinds)(random, target);
+  const scope = buildScope(table, encoding);
+  const change = random.pickFrom(changeKinds)(random, { scope: scope, table: table });
+  const returned = isPicked(random, 3) ? buildReturned(random, scope) : [];
+  const returning = returned.length === 0 ? '' : ` RETURNING ${returned.map(writeResult).join(', ')}`;
 
-  return encodeStatement(`${change}${maybe(random, 3, () => writeReturning(random, target))}`);
+  return {
+    statement: encodeStatement(`${change}${returning}`),
+    computedPlaces: findComputedPlaces(scope, returned),
+  };
 };

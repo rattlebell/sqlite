@@ -8,6 +8,18 @@ import { conflictActions } from './sql-parts.mjs';
 // Each conflict clause of an INSERT or an UPDATE, and none.
 export const clauses = ['', ...conflictActions.map((action) => ` OR ${action}`)];
 
+export const LOG = 'CREATE TABLE log(id INTEGER PRIMARY KEY, what, a, b, c)';
+
+// A trigger that notes its name and three values.
+export const noteBy = (name, event, values, table = 't') =>
+{
+  return `CREATE TRIGGER ${name} ${event} ON ${table} BEGIN
+    INSERT INTO log(what, a, b, c) VALUES ('${name}', ${values}); END`;
+};
+
+// Each statement behind the others and taken back, so that it finds the rows of the setup.
+export const takeBack = (statements) => statements.flatMap((sql) => ['BEGIN', sql, 'ROLLBACK']);
+
 const readTable = ({ columns = '*', shown = {} }, table) =>
 {
   return `SELECT ${shown[table] ?? columns} FROM ${table}`;

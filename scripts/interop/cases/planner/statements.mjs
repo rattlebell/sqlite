@@ -1,5 +1,6 @@
 import { buildJoin } from '../../planner/joins.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
+import { adaptReturnedReals } from '../../planner/returned-reals.mjs';
 import { compareStatement, findDifferences, withoutPlans } from '../../planner/sessions.mjs';
 import { statisticsOf } from '../../planner/sql-parts.mjs';
 import { buildChange, buildStatement, canGiveRandomRowid, readTable } from '../../planner/statements.mjs';
@@ -24,24 +25,12 @@ const adaptFailure = (sqliteFailure, packageFailure) =>
   return isOtherFault ? packageFailure : sqliteFailure;
 };
 
-// A row with each real that sqlite3 stores as an integer in the form of one. Of a new row, RETURNING gives out such a
-// real as an integer in sqlite3 where an expression hands on the column. The README of the package says more.
-const toStoredForm = (row) =>
-{
-  return row.split(',').map((word) =>
-  {
-    const number = word.startsWith('r:') ? Buffer.from(word.slice('r:'.length), 'hex').readDoubleBE() : NaN;
-
-    return Number.isInteger(number) && number >= -(2 ** 47) && number < 2 ** 47 ? `i:${number}` : word;
-  }).join(',');
-};
-
 // The rows of the table are compared behind the change.
-const compareChange = async (session, statement, table) =>
+const compareChange = async (session, { statement, computedPlaces }, table) =>
 {
   const changed = await compareStatement(session, statement, {
     adaptFailure: adaptFailure,
-    toComparedRows: (rows) => rows.map(toStoredForm),
+    adaptRows: (sqliteRows, packageRows) => adaptReturnedReals(sqliteRows, packageRows, computedPlaces),
   });
   const read = await compareStatement(session, readTable(table));
   const canBeRandom = canGiveRandomRowid(table, read.rows);
