@@ -1,8 +1,11 @@
 import { isPicked, repeatByWeight } from '../random.mjs';
+import { createCommandWriter } from './commands.mjs';
 
 // Tables of FTS5 and the statements that change them, made from a seed. Every table is ft(a, b, c).
 
 export const TABLE = 'ft';
+
+const command = createCommandWriter(TABLE);
 
 const words = [
   ...['one', 'two', 'three', 'ab', 'abc', 'abd', 'x', 'häuser', 'Été', 'zeta', 'of', 'the', 'a1', 'running', 'run'],
@@ -69,17 +72,17 @@ export const buildTable = (random, kind, detail) =>
     ...(hasLocale ? ['locale=1'] : []),
   ];
   const settings = [
-    ...maybeOption(random, 2, `'pgsz', ${random.pickFrom([32, 40, 64, 200])}`),
-    ...maybeOption(random, 3, `'automerge', ${random.pickFrom([0, 2, 3])}`),
-    ...maybeOption(random, 3, `'crisismerge', ${random.pickFrom([2, 3, 5])}`),
-    ...(deletesWithoutText ? [] : maybeOption(random, 3, "'secure-delete', 1")),
+    ...maybeOption(random, 2, command('pgsz', random.pickFrom([32, 40, 64, 200]))),
+    ...maybeOption(random, 3, command('automerge', random.pickFrom([0, 2, 3]))),
+    ...maybeOption(random, 3, command('crisismerge', random.pickFrom([2, 3, 5]))),
+    ...(deletesWithoutText ? [] : maybeOption(random, 3, command('secure-delete', 1))),
   ];
   const rows = Array.from({ length: 5 }, (_, i) => `(${i + 1}, ${writeValues(random, table)})`);
   const source = [`CREATE TABLE ${kind.source}(a, b, c)`, `INSERT INTO ${kind.source}(rowid, a, b, c) VALUES ${rows}`];
   const setup = [
     ...(kind.source === undefined ? [] : source),
     `CREATE VIRTUAL TABLE ${TABLE} USING fts5(${options.join(', ')})`,
-    ...settings.map((setting) => `INSERT INTO ${TABLE}(${TABLE}, rank) VALUES(${setting})`),
+    ...settings,
   ];
 
   return { ...table, setup: setup };
@@ -145,7 +148,7 @@ const writeCommand = (random, { isInTransaction }) =>
   // sqlite_fts5 says.
   const isTaken = name !== 'integrity-check' || !isInTransaction;
 
-  return `INSERT INTO ${TABLE}(${TABLE}, rank) VALUES('${isTaken ? name : 'flush'}', ${value})`;
+  return command(isTaken ? name : 'flush', value);
 };
 
 const writeDeleteCommand = (random, table) =>
