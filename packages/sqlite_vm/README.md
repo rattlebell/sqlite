@@ -107,19 +107,22 @@ Programs:
 - An `Instruction` has a field for each operand, and its comment names the opcode of SQLite it does the work of.
 - `Program::explain` gives an `ExplainLine` for each instruction, whose `Display` is a line for EXPLAIN.
   It makes each when it is asked for, since all of them can take far more memory than the program.
+- `Program::instruction_count` tells about how large a program is, for whoever keeps programs.
 
 The machine:
 
 - `Machine::new(vfs, main, MachineSettings)` is a connection to one database, given as a `Btree`. `attach` adds another
   and gives its `DatabaseId`, `attach_copy` adds the one that `VACUUM` fills under an id that the caller names, and
-  `detach` gives either back. `DatabaseId::TEMPORARY` is there from the start.
+  `detach` gives either back. `DatabaseId::TEMPORARY` is there from the start. `change_settings` changes the bounds
+  later.
 - `prepare` takes a program and gives a `StatementId`, for `bind`, `step`, and `row`: `Step::Row` for each row, then
   `Step::Done`, and the step after it begins anew. `reset` ends a run early, and `finalize` forgets the statement.
   Several statements can step in turns.
 - `set_progress_hook` asks after each so many instructions whether to go on. Nothing else stops a program that never
   ends.
 - `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`. `is_in_transaction` answers whether a
-  transaction begun by hand is open, and `set_defer_foreign_keys` is the pragma of that name.
+  transaction begun by hand is open, and `set_defer_foreign_keys` is the pragma of that name, which
+  `defers_foreign_keys` reads.
 - `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas.
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`. The error itself says what the
   machine met and names nothing of the database: the text of SQLite for the person who wrote the statement is `message`.
