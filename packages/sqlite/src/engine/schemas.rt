@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::lang::rust::native::sync::Mutex;
 use std::lang::rust::native::{Eq, Ord, PartialEq, PartialOrd};
+use std::mem;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::{SchemaFormat, TextEncoding, ValueRef};
@@ -53,8 +54,7 @@ struct KnownSchemas {
 /// Why a schema that is old could not be read.
 pub(crate) struct UnreadSchema {
     pub(crate) failure: CompileFailure,
-    /// Whether no row of a schema was read before. SQLite then refuses a query that names no table too, since that
-    /// reads the schema for the encoding of its texts: `cmd ::= select` in `parse.y`.
+    /// Whether no row of a schema was read before.
     pub(crate) is_encoding_unknown: bool,
 }
 
@@ -81,7 +81,7 @@ impl Schemas {
         &self.state
     }
 
-    /// Takes note that these have to be read before the next text is compiled.
+    /// Takes note that these have to be read before anything counts that rests on them.
     pub(crate) fn note_old(&self, databases: impl IntoIterator<Item = DatabaseId>, reading: SchemaReading) {
         let mut known = self.known.lock();
         for database in databases {
@@ -95,9 +95,16 @@ impl Schemas {
         self.note_old(self.databases(), SchemaReading::Anew);
     }
 
-    /// Whether one of them has to be read before a text is compiled.
-    pub(crate) fn has_old(&self) -> bool {
-        !self.known.lock().old.is_empty()
+    /// Whether one of them, or its statistics, has to be read before what rests on the schemas counts. Within a
+    /// statement the statistics wait.
+    pub(crate) fn has_unread(&self, is_within_statement: bool) -> bool {
+        let known = self.known.lock();
+        !known.old.is_empty() || (!is_within_statement && !known.without_statistics.is_empty())
+    }
+
+    /// Whether a row of one was read before, so that the encoding of the texts is settled.
+    pub(crate) fn is_encoding_known(&self) -> bool {
+        self.known.lock().is_encoding_known
     }
 
     /// The databases that the state knows.
@@ -105,8 +112,8 @@ impl Schemas {
         self.state.get().catalog.databases().map(|(database, _)| database).collect()
     }
 
-    /// Reads every schema that is noted as old. One that cannot be read stays as it is and stays noted, so the next
-    /// text tries again. The first failure is the answer.
+    /// Reads every schema that is noted as old. One that cannot be read stays as it is and stays noted, so whoever
+    /// needs it next tries again. The first failure is the answer.
     pub(crate) fn read_old(&self, runner: &mut dyn RunProgram) -> Result<(), UnreadSchema> {
         let (old, is_encoding_unknown) = {
             let known = self.known.lock();
@@ -122,18 +129,31 @@ impl Schemas {
         answer.map_err(|failure| UnreadSchema { failure, is_encoding_unknown })
     }
 
-    /// Reads those of `databases` whose cookie is not the one that the state has, and answers whether there was one. In
-    /// a transaction begun by hand every database stays locked for reading behind that, where SQLite gives the lock
-    /// back. One behind the lock of another connection stays noted: a statement that names it fails for that by itself.
+    /// Reads those of `databases` that are noted as old or whose cookie is not the one that the state has, and answers
+    /// whether there was one. In a transaction begun by hand every database stays locked for reading behind that, where
+    /// SQLite gives the lock back. The first failure is the answer: what rests on the state could be wrong then.
     pub(crate) fn read_outdated(
         &self,
         databases: impl IntoIterator<Item = DatabaseId>,
         runner: &mut dyn RunProgram,
     ) -> Result<bool, CompileFailure> {
-        let state = self.state.get();
         let mut is_any_outdated = false;
         for database in databases {
-            if !is_outdated(&state, database, runner)? {
+            if self.is_outdated(database, runner)? {
+                self.read(database, SchemaReading::Anew, runner)?;
+                is_any_outdated = true;
+            }
+        }
+        Ok(is_any_outdated)
+    }
+
+    /// The same for every database, behind a text that is refused already. That stays the answer where a database is
+    /// out of reach, but for a schema that is damaged. One behind the lock of another connection is noted, so that the
+    /// next text tries again.
+    pub(crate) fn read_outdated_in_reach(&self, runner: &mut dyn RunProgram) -> Result<bool, CompileFailure> {
+        let mut is_any_outdated = false;
+        for database in self.databases() {
+            if !self.is_outdated(database, runner).unwrap_or(false) {
                 continue;
             }
             is_any_outdated = true;
@@ -146,12 +166,32 @@ impl Schemas {
         Ok(is_any_outdated)
     }
 
-    /// The schemas whose statistics are still to be read. No later call names them again: a plan without statistics
-    /// gives the same rows, so a failure to read them is none.
-    pub(crate) fn take_without_statistics(&self) -> Vec<Arc<DatabaseSchema>> {
-        let databases = std::mem::take(&mut self.known.lock().without_statistics);
+    /// Whether the schema of a database is not the one that the state has.
+    fn is_outdated(&self, database: DatabaseId, runner: &mut dyn RunProgram) -> Result<bool, CompileFailure> {
+        if self.known.lock().old.contains_key(&database) {
+            return Ok(true);
+        }
         let state = self.state.get();
-        databases.into_iter().filter_map(|database| state.catalog.schema(database).cloned()).collect()
+        let mut cookie = None;
+        let ran = runner.run(header_program(state.encoding, database)?, &mut |row| {
+            cookie = header_of(row, state.encoding).map(|(header, _)| header.cookie);
+            Ok(())
+        });
+        match ran {
+            // Another connection put a database of another encoding there.
+            Err(CallError { error: VmError::EncodingDiffers, .. }) if database == DatabaseId::MAIN => Ok(true),
+            Err(error) => Err(CompileFailure::NotRun(error)),
+            Ok(()) => {
+                let cookie = cookie.ok_or(CompileFailure::NotRun(VmError::DamagedSchema.into()))?;
+                Ok(state.catalog.schema(database).is_some_and(|schema| !schema.is_current(cookie)))
+            }
+        }
+    }
+
+    /// The databases whose statistics are still to be read. No later call names them again: a plan without statistics
+    /// gives the same rows, so a failure to read them is none.
+    pub(crate) fn take_without_statistics(&self) -> BTreeSet<DatabaseId> {
+        mem::take(&mut self.known.lock().without_statistics)
     }
 
     /// Puts what ANALYZE wrote into a database into the state.
@@ -179,7 +219,10 @@ impl Schemas {
         let origin = TextOrigin::Stored { is_within_statement };
         let read = runner.stack().run_deep(|deep| parse_schema(&state, opened, rows, origin, deep));
         let read = read.ok_or(CompileFailure::NoStack)??;
-        self.state.replace(|state| take_schema(state, read, reading));
+        let before = self.state.replace(|state| take_schema(state, read, reading));
+        // The two are one state, so the second is the last holder of the schema before.
+        drop(state);
+        before.release(runner.stack());
         let mut known = self.known.lock();
         known.old.remove(&database);
         known.without_statistics.insert(database);
@@ -196,27 +239,6 @@ pub(crate) fn spend_schema_row(budget: &mut RowBudget, row: Row<'_>) -> Result<(
         error: VmError::TooLong,
         text: Some(String::from("the schema has more bytes than the limit")),
     })
-}
-
-/// Whether a database has another cookie than its schema in the state. One that cannot be read counts as not outdated.
-/// This connection changed nothing there then, and a statement that names it fails for that by itself.
-fn is_outdated(
-    state: &CompilerState,
-    database: DatabaseId,
-    runner: &mut dyn RunProgram,
-) -> Result<bool, CompileFailure> {
-    let program = header_program(state.encoding, database)?;
-    let mut cookie = None;
-    let ran = runner.run(program, &mut |row| {
-        cookie = header_of(row, state.encoding).map(|(header, _)| header.cookie);
-        Ok(())
-    });
-    let (Some(cookie), Some(schema)) = (cookie, state.catalog.schema(database)) else {
-        // Another connection put a database of another encoding there.
-        let has_other_encoding = matches!(ran, Err(CallError { error: VmError::EncodingDiffers, .. }));
-        return Ok(has_other_encoding && database == DatabaseId::MAIN);
-    };
-    Ok(!schema.is_current(cookie))
 }
 
 /// The rows of the schema of a database. The main one says which encoding all of them have, so it is tried in each.
@@ -265,7 +287,7 @@ fn fetch_schema_in(
         })
     });
     if let Some(refusal) = refusal {
-        return Err(CompileFailure::Refused(refusal.into()));
+        return Err(refusal.into());
     }
     match ran {
         Err(error) if error.error == VmError::EncodingDiffers => Ok(None),
@@ -288,8 +310,7 @@ fn parse_schema(
     _: &DeepStack,
 ) -> Result<Arc<DatabaseSchema>, CompileFailure> {
     let modules = Arc::new(ModuleView::new(&state.modules, &BTreeSet::new()));
-    let schema = DatabaseSchema::from_rows(opened, rows, &state.environment(origin, modules));
-    Ok(Arc::new(schema.map_err(|error| CompileFailure::Refused(error.into()))?))
+    Ok(Arc::new(DatabaseSchema::from_rows(opened, rows, &state.environment(origin, modules))?))
 }
 
 /// Puts a schema that was read into the state, with what the read of the whole main one does to the settings.
