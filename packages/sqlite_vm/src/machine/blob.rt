@@ -1,0 +1,244 @@
+#![dialect(Rust)]
+
+//! A text or a blob that stays open, so that a caller reads and writes parts of it without the rest. Its statement
+//! stands on the row that gave it, which holds the transaction. `vdbeblob.c`.
+
+use std::mem;
+use std::sync::Arc;
+
+use rattlebell__sqlite_btree::{Btree, BtreeError, RowCursorId, SeekPosition};
+use rattlebell__sqlite_format::{PageNumber, Value};
+use rattlebell__sqlite_pager::PagerError;
+
+use crate::core::conversion::ValueType;
+use crate::core::value_place::{header_length, place_of, ValuePlace, LENGTH_SIZE};
+use crate::error::{StatementFailure, VmError};
+use crate::machine::cursor::{unless_gone, CursorHome, VersionedTrees};
+use crate::machine::frame::{trees_at, CursorState};
+use crate::machine::statement::{Execution, StatementState};
+use crate::machine::Machine;
+use crate::program::handle::TableCursor;
+use crate::program::Program;
+use crate::step::{StatementId, Step};
+
+/// The value that `LocateValue` found, as `Incrblob` of `vdbeblob.c` holds it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LocatedValue {
+    cursor: TableCursor,
+    column: usize,
+    rowid: i64,
+    /// A text or a blob.
+    place: ValuePlace,
+    /// The changes of the trees up to which the place holds.
+    version: u64,
+}
+
+impl LocatedValue {
+    /// Finds the value of `column` in the row that `position` stands on, which is the cursor of the trees of `cursor`.
+    /// One that is neither a text nor a blob is `VmError::NoBytes`, also where there is no row or no column.
+    pub(crate) fn find(
+        trees: &mut VersionedTrees,
+        position: RowCursorId,
+        cursor: TableCursor,
+        column: usize,
+    ) -> Result<LocatedValue, VmError> {
+        let version = trees.version();
+        let trees = trees.trees();
+        let Some(rowid) = unless_gone(trees.rowid(position))? else { return Err(VmError::NoBytes(ValueType::Null)) };
+        match find_place(trees, position, column)? {
+            Some(place) if is_open_type(place.value_type) => {
+                Ok(LocatedValue { cursor, column, rowid, place, version })
+            }
+            other => Err(VmError::NoBytes(other.map_or(ValueType::Null, |place| place.value_type))),
+        }
+    }
+
+    /// Has the place hold again after a change of the trees, with `position` on the row. `VmError::Aborted` where the
+    /// row is gone or the value is of another type or length.
+    fn find_again(&mut self, trees: &mut VersionedTrees, position: RowCursorId) -> Result<(), VmError> {
+        let version = trees.version();
+        let trees = trees.trees();
+        if version == self.version && unless_gone(trees.rowid(position))? == Some(self.rowid) {
+            return Ok(());
+        }
+        if trees.seek_rowid(position, self.rowid)? != SeekPosition::Found {
+            return Err(VmError::Aborted);
+        }
+        let ValuePlace { value_type, length, .. } = self.place;
+        match find_place(trees, position, self.column)? {
+            Some(place) if place.value_type == value_type && place.length == length => self.place = place,
+            Some(_) | None => return Err(VmError::Aborted),
+        }
+        self.version = version;
+        Ok(())
+    }
+
+    /// Where the bytes `offset` to `offset + length` of the value stand in the record. `VmError::PastValue` for some
+    /// that it does not have.
+    fn offset_of(&self, offset: u64, length: usize) -> Result<u64, VmError> {
+        match offset.checked_add(length as u64) {
+            Some(end) if end <= self.place.length => Ok(self.place.start + offset),
+            _ => Err(VmError::PastValue),
+        }
+    }
+}
+
+fn is_open_type(value_type: ValueType) -> bool {
+    matches!(value_type, ValueType::Text | ValueType::Blob)
+}
+
+/// The place of a value in the record of a row, of which this reads the header alone.
+fn find_place(trees: &mut Btree, position: RowCursorId, column: usize) -> Result<Option<ValuePlace>, VmError> {
+    let record_length = trees.payload_length(position)?;
+    let mut start = vec![0; record_length.min(LENGTH_SIZE) as usize];
+    trees.read_payload(position, 0, &mut start)?;
+    let mut header = vec![0; header_length(&start, record_length)?];
+    trees.read_payload(position, 0, &mut header)?;
+    Ok(place_of(&header, record_length, column)?)
+}
+
+/// What a call does with the bytes of an open value.
+enum Access<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+}
+
+impl Machine {
+    /// Opens a text or a blob, for `read_blob` and `write_blob`, as a statement that stands on the row of the value
+    /// until `finalize`. `program` goes to the row, finds the value by `LocateValue`, and gives a row of no columns.
+    /// `parameters` are the values of its parameters, such as the rowid. The program names the database as one that it
+    /// writes where the value is to be written: whether the column takes that, as one of an index does not, is up to
+    /// who builds the program. `sqlite3_blob_open`.
+    ///
+    /// The answer is `None` where the program gives no row, or gives one without a value. A value that is neither a
+    /// text nor a blob is `VmError::NoBytes`. As for every statement, a transaction stays open there as long as it
+    /// stands on the row, and under autocommit what was written is durable once it is finalized.
+    pub fn open_blob(
+        &mut self,
+        program: Arc<Program>,
+        parameters: Vec<Value>,
+    ) -> Result<Option<StatementId>, VmError> {
+        let statement = self.prepare(program);
+        let stepped = parameters
+            .into_iter()
+            .enumerate()
+            .try_for_each(|(index, value)| self.bind(statement, index, value))
+            .and_then(|()| self.step(statement));
+        if stepped == Ok(Step::Row) && self.blob_length(statement).is_some() {
+            return Ok(Some(statement));
+        }
+        let ended = self.finalize(statement);
+        stepped?;
+        ended?;
+        Ok(None)
+    }
+
+    /// The bytes of the value that a statement of `open_blob` holds open, which stay as many, or `None` once it holds
+    /// none. `sqlite3_blob_bytes`.
+    pub fn blob_length(&self, statement: StatementId) -> Option<u64> {
+        let StatementState::Running(execution) = &self.statements.of_application(statement)?.state else {
+            return None;
+        };
+        execution.frame.located.map(|located| located.place.length)
+    }
+
+    /// Fills `into` with the bytes of an open value from `offset` on, which reads the pages of the value up to the last
+    /// of these bytes and none behind it. `sqlite3_blob_read`.
+    ///
+    /// Bytes that the value does not have are `VmError::PastValue`, which changes nothing. Other statements can change
+    /// the row between two calls: the value is looked for anew, and where it is gone, or of another type or length, the
+    /// answer is `VmError::Aborted` from then on. SQLite ends it with each change of its row. After any other error too
+    /// the value is closed, with all that the statement wrote undone as after a failure of a step.
+    pub fn read_blob(&mut self, statement: StatementId, offset: u64, into: &mut [u8]) -> Result<(), VmError> {
+        self.access_blob(statement, offset, Access::Read(into))
+    }
+
+    /// Writes `bytes` over those of an open value from `offset` on, in place: the value keeps its length, and no index,
+    /// no constraint, and no hook hears of it. The errors are those of `read_blob`, and `PagerError::ReadOnly` for a
+    /// value whose program does not write the database, which changes nothing either. `sqlite3_blob_write`.
+    pub fn write_blob(&mut self, statement: StatementId, offset: u64, bytes: &[u8]) -> Result<(), VmError> {
+        self.access_blob(statement, offset, Access::Write(bytes))
+    }
+
+    fn access_blob(&mut self, statement: StatementId, offset: u64, access: Access<'_>) -> Result<(), VmError> {
+        self.statements.of_application_mut(statement)?.message = None;
+        let accessed = self.access_or_close(statement, offset, access);
+        accessed.map_err(|failure| self.note_failure(statement, failure))
+    }
+
+    /// Does a call on an open value, and closes the value after an error that is one of more than the call.
+    fn access_or_close(
+        &mut self,
+        statement: StatementId,
+        offset: u64,
+        access: Access<'_>,
+    ) -> Result<(), StatementFailure> {
+        let opened = self.statements.get_mut(statement)?;
+        let program = Arc::clone(&opened.program);
+        let mut execution = match mem::replace(&mut opened.state, StatementState::Finished) {
+            StatementState::Running(execution) if execution.frame.located.is_some() => execution,
+            other => {
+                opened.state = other;
+                return Err(VmError::Aborted.into());
+            }
+        };
+        let accessed = self.access_located(statement, &program, &mut execution, offset, access);
+        let failure = match accessed {
+            Ok(()) | Err(VmError::PastValue | VmError::Btree(BtreeError::Pager(PagerError::ReadOnly))) => {
+                self.statements.get_mut(statement)?.state = StatementState::Running(execution);
+                return Ok(accessed?);
+            }
+            // Nothing of the statement failed, so what it wrote before stays.
+            Err(VmError::Aborted) => None,
+            Err(error) => Some(error.into()),
+        };
+        self.within_run(statement, |machine| machine.end(statement, execution, failure))?;
+        Ok(accessed?)
+    }
+
+    /// Does a call on the value that `execution` holds open.
+    fn access_located(
+        &mut self,
+        statement: StatementId,
+        program: &Program,
+        execution: &mut Execution,
+        offset: u64,
+        access: Access<'_>,
+    ) -> Result<(), VmError> {
+        let Execution { frame, ephemeral, .. } = execution;
+        let located = frame.located.as_mut().ok_or(VmError::Aborted)?;
+        let CursorState::Table(cursor) = &frame.cursors[located.cursor.0.index] else {
+            return Err(VmError::Aborted);
+        };
+        let length = match &access {
+            Access::Read(into) => into.len(),
+            Access::Write(bytes) => bytes.len(),
+        };
+        located.offset_of(offset, length)?;
+
+        let position = cursor.position;
+        match access {
+            Access::Read(into) => {
+                let trees = trees_at(cursor.any.home, &mut self.session, ephemeral)?;
+                located.find_again(trees, position)?;
+                trees.trees().read_payload(position, located.offset_of(offset, length)?, into)?;
+            }
+            Access::Write(bytes) => {
+                let read_only = VmError::Btree(BtreeError::Pager(PagerError::ReadOnly));
+                let CursorHome::Stored(database) = cursor.any.home else { return Err(read_only) };
+                if !program.databases.iter().any(|used| used.database == database && used.is_writing()) {
+                    return Err(read_only);
+                }
+                if cursor.any.root == PageNumber::FIRST {
+                    self.session.note_schema_change(statement, database, program.changes_schema);
+                }
+                let trees = self.session.database_to_change(database)?;
+                located.find_again(trees, position)?;
+                let offset = located.offset_of(offset, length)?;
+                trees.trees_to_change().overwrite_payload(position, offset, bytes)?;
+                located.version = trees.version();
+            }
+        }
+        Ok(())
+    }
+}
