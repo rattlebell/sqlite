@@ -1,4 +1,4 @@
-import { createPlannerCases } from '../../planner/sessions.mjs';
+import { createPlannerCases, withOtherPlan } from '../../planner/sessions.mjs';
 
 // The rows and the plans of queries over one table, on both sides. No table has a further index, since the choice of an
 // index is not planned yet.
@@ -15,8 +15,6 @@ const setup = [
   'INSERT INTO generated(a, c, e) VALUES (1, 10, 1), (2, NULL, 2), (3, 7, 3)',
   'CREATE TABLE empty(a INTEGER PRIMARY KEY, b)',
 ];
-
-const withOtherPlan = (reason, statements) => statements.map((sql) => ({ sql: sql, otherPlan: reason }));
 
 const scans = [
   'SELECT * FROM t',
