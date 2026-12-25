@@ -15,7 +15,7 @@ use crate::bound::expression::BoundExpression;
 use crate::bound::query::BoundSelect;
 use crate::bound::table::{BoundIndex, BoundTable};
 use crate::catalog::Catalog;
-use crate::definition::schema::newest_format;
+use crate::definition::schema::{newest_format, SchemaHeader};
 use crate::definition::table::ColumnIndex;
 use crate::definition::virtual_table::DeclaredTable;
 use crate::settings::SchemaSettings;
@@ -78,6 +78,10 @@ pub struct DatabaseChange {
     /// The message the statement fails with where a deferred violation of a foreign key is open. DROP CONSTRAINT has one
     /// for a foreign key, since nothing could find that violation again without it.
     pub open_violation_message: Option<Text>,
+    /// Whether no other statement of the connection may run, one that only reads included, or this one fails as locked:
+    /// `Instruction::RequireNoOther`. DROP COLUMN needs it whatever the column is, also a VIRTUAL one, which gives `work`
+    /// nothing. `OP_DbLock`.
+    pub is_only_statement: bool,
     /// What happens to the rows of tables and indexes.
     pub work: Vec<DataWork>,
     /// The roots of the trees to drop, the largest first. In a database that vacuums itself, the last tree then moves into
@@ -109,11 +113,19 @@ impl DatabaseChange {
             removed_rows: Vec::new(),
             checks: Vec::new(),
             open_violation_message: None,
+            is_only_statement: false,
             work: Vec::new(),
             dropped_trees: Vec::new(),
             module_call: None,
             cookie: current_cookie.wrapping_add(1),
         }
+    }
+
+    /// The change of a new database that takes the place of one with this header, whose cookie it goes on with. The
+    /// catalog does not have it yet.
+    pub(crate) fn of_copy(catalog: &Catalog, original: &SchemaHeader) -> DatabaseChange {
+        let cookie = original.cookie.wrapping_add(1);
+        DatabaseChange { cookie, ..DatabaseChange::of(catalog, catalog.next_database()) }
     }
 
     /// Makes a tree.
@@ -141,7 +153,13 @@ fn missing_format(catalog: &Catalog, database: DatabaseId, settings: &SchemaSett
     if header.page_count > 0 && header.format.get() > 0 {
         return None;
     }
-    if settings.creates_legacy_format { SchemaFormat::new(1).ok() } else { Some(newest_format()) }
+    Some(first_format(settings))
+}
+
+/// The format that a database gets with its first table.
+pub(crate) fn first_format(settings: &SchemaSettings) -> SchemaFormat {
+    let legacy = if settings.creates_legacy_format { SchemaFormat::new(1).ok() } else { None };
+    legacy.unwrap_or(newest_format())
 }
 
 /// The format of a database for what a statement puts into it.
@@ -156,7 +174,8 @@ pub struct ImplicitDelete {
     /// The deletion. It sets off the actions of foreign keys, and no trigger.
     pub delete: BoundDelete,
     /// Whether it is left out while no deferred violation is open. So it is for a table that no foreign key points to: that
-    /// its rows go can close a violation and opens none.
+    /// its rows go can close a violation and opens none. A key that points to it counts also where it cannot be bound, since
+    /// the table has not what the key names.
     pub needs_open_violation: bool,
     /// Whether the statement fails right behind it for an immediate violation that it opened. It is judged before the
     /// schema changes. Under `PRAGMA defer_foreign_keys` every violation waits for the end of the transaction.
@@ -229,10 +248,41 @@ pub struct RowCheck {
     /// The table, as it was before the statement, or with the column that ADD COLUMN gives it where the check is about that
     /// column. The present rows then hold nothing for it, so it has its default there.
     pub table: Arc<BoundTable>,
-    /// What is true for a row that is in the way, over `RowReference::OwnRow`, or `None` where every row is.
-    pub fault: Option<BoundExpression>,
-    /// The message the statement fails with.
-    pub message: Text,
+    /// The rows that are in the way.
+    pub refused: RefusedRows,
+}
+
+/// The rows of a table that a statement fails for, and how it fails. A `fault` is true for such a row, and is an
+/// expression over `RowReference::OwnRow`.
+#[derive(Debug, Clone)]
+pub enum RefusedRows {
+    /// Every row, since none can get the new column of ADD COLUMN. The statement fails with `Failure::Other`.
+    Every {
+        /// The message.
+        message: Text,
+    },
+    /// Each row whose new column has a fault. ADD COLUMN computes it for one row after the other, as
+    /// `PRAGMA quick_check` judges a CHECK of a table, so nothing of it is computed over an empty table.
+    ///
+    /// SQLite runs that pragma within the statement and loses the message of a fault that ends the pragma itself. So where
+    /// computing the fault fails, SQLite ends with the bare message of the code: `ADD n AS (abs(a)) NOT NULL` over
+    /// -9223372036854775808 gives `SQL logic error` in place of `integer overflow`.
+    Judged {
+        /// The fault.
+        fault: BoundExpression,
+        /// The message, with which the statement fails as `Failure::Other`, whatever constraint it names. `None` for a
+        /// generated column whose value has not the type of the column in a STRICT table, since that ends the pragma. The
+        /// statement then fails with `Failure::Constraint` of the kind `ConstraintKind::Unspecified` and no detail.
+        message: Option<Text>,
+    },
+    /// Each row that a query with the fault as its WHERE finds, for ADD CHECK and SET NOT NULL. As in any WHERE, a part
+    /// that names no column is computed once before the first row, so what fails there fails over an empty table too:
+    /// `ADD CHECK (abs(-9223372036854775808))`. The statement fails with `Failure::Constraint` of the kind
+    /// `ConstraintKind::Unspecified` and no detail.
+    Searched {
+        /// The fault.
+        fault: BoundExpression,
+    },
 }
 
 /// Work on the rows of a table.
@@ -262,6 +312,32 @@ pub enum DataWork {
         table: Arc<BoundTable>,
         /// The column.
         column: ColumnIndex,
+    },
+    /// Fills a table of the new database of VACUUM with the rows of the one it is a copy of. SQLite copies the entries of
+    /// each tree as they are, first those of the table and then those of its indexes, and looks into none of them:
+    /// `xferOptimization` in `insert.c` under `DBFLAG_Vacuum`.
+    ///
+    /// Whoever plans it still decides the rowids of a table with neither an INTEGER PRIMARY KEY nor an index: VACUUM
+    /// numbers its rows anew, and VACUUM INTO keeps their rowids. A collation that the connection lacks is an error once
+    /// an index compares by it, as for REINDEX.
+    CopyTable {
+        /// The table as it is stored, in the old database. It has a root, and so has each of its indexes.
+        table: Arc<BoundTable>,
+        /// Its new tree.
+        tree: NewTreeId,
+        /// The new tree of each index, in the order of `Table::indexes`. For the key of a table WITHOUT ROWID it is that of
+        /// the table.
+        indexes: Vec<NewTreeId>,
+        /// The table to insert the rows into where the entries cannot be copied as they are, or `None`. Below the schema
+        /// format 4 every index ascends, and the new database has the newest format, in which one over a DESC term descends.
+        /// SQLite then inserts the rows as any other INSERT with a query does, in the order of the old table, and numbers
+        /// them anew without an INTEGER PRIMARY KEY, for VACUUM INTO too. It fails there where the table has a generated
+        /// column, since it gives each column a value.
+        ///
+        /// It is the table of the new database without a root and without what VACUUM turns off: its CHECK constraints, its
+        /// foreign keys, and AUTOINCREMENT, since `sqlite_sequence` is a copy of its own. NOT NULL and the types of a
+        /// STRICT table count.
+        reordered: Option<Arc<BoundTable>>,
     },
 }
 

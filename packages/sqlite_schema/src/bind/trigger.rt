@@ -6,13 +6,24 @@
 //! SQLite writes the program of a trigger where it comes to its first use, and so goes from one trigger into the next.
 //! Here a statement only notes what it sets off, and `Binder::bind_row_programs` binds that from a list, in the same
 //! order, so that triggers may nest as deep as the settings allow.
+//!
+//! One rule says which of several faults a statement ends with:
+//!
+//! 1. one in a name or against a rule of the statement itself, as it is bound, or any in the query of an INSERT;
+//! 2. a foreign key that cannot be bound;
+//! 3. the first one of those that SQLite finds only once it writes the statement: `Binder::note_late_fault`;
+//! 4. the first one in the programs that the statement sets off, in the order SQLite writes them. A fault in RETURNING, in
+//!    the update of an upsert, or in the next step of a program is found where it stands among them.
+//!
+//! SQLite decides it by the order in which it writes code and by each place where it asks whether anything was wrong
+//! before. A bound tree has neither, so with two faults SQLite can show the other one.
 
 use std::sync::Arc;
 
 use rattlebell__sqlite_syntax::{ConflictAction, ObjectKind, TriggerStep, TriggerStepKind};
 use rattlebell__sqlite_vm::DatabaseId;
 
-use crate::bind::foreign_key::{AffectedKeys, KeyChange};
+use crate::bind::foreign_key::KeyChange;
 use crate::bind::insert::InsertParts;
 use crate::bind::target::{is_before, ChangeEvent, Target};
 use crate::binder::{
@@ -26,62 +37,38 @@ use crate::definition::trigger::Trigger;
 use crate::error::row_change::RowChangeFault;
 use crate::error::SchemaError;
 
-/// What a change of a row sets off, while its statement is bound.
-pub(crate) struct OpenEffects<'a> {
-    pub(crate) keys: AffectedKeys,
-    before: Vec<RowProgramId>,
-    /// Those of the triggers that run behind the change.
-    after: Vec<(DatabaseId, &'a Arc<Trigger>)>,
-    conflict: Option<ConflictAction>,
-}
+/// The change of a row that a constraint of `REPLACE` takes away.
+const REPLACED: KeyChange<'static> = KeyChange::Delete { is_dropping: false };
 
 impl<'a> Binder<'a> {
-    /// The first part of what a change of a row sets off: which keys it can break, and the triggers before it. SQLite
-    /// shows a key that means nothing in place of every other fault but one in a name.
-    pub(crate) fn begin_effects(
+    /// The foreign keys that can break where a row goes because a constraint of `REPLACE` puts another one in its place.
+    pub(crate) fn replaced_keys(&mut self, target: &Target<'a>) -> Result<RowEffects, SchemaError> {
+        self.affected_keys(target, REPLACED)
+    }
+
+    /// Adds the programs that such a row sets off to its keys. `sqlite3GenerateRowDelete` in `delete.c`.
+    pub(crate) fn request_replaced(
         &mut self,
         target: &Target<'a>,
-        triggers: Vec<(DatabaseId, &'a Arc<Trigger>)>,
-        change: KeyChange<'_>,
-        conflict: Option<ConflictAction>,
-    ) -> Result<OpenEffects<'a>, SchemaError> {
-        let keys = self.affected_keys(target, change)?;
-        self.end_late_faults()?;
-        let (before, after): (Vec<_>, Vec<_>) = triggers.into_iter().partition(|(_, trigger)| is_before(trigger));
-        let before = self.request_triggers(target, before, conflict)?;
-        Ok(OpenEffects { keys, before, after, conflict })
+        effects: &mut RowEffects,
+    ) -> Result<(), SchemaError> {
+        if self.environment.settings.runs_triggers_recursively {
+            let triggers = target.triggers_for(ChangeEvent::Delete);
+            self.request_triggers(target, triggers, Some(ConflictAction::Replace), effects)?;
+        }
+        self.request_actions(target, &mut effects.parent_keys, REPLACED)
     }
 
-    /// The last part: the triggers behind the change.
-    pub(crate) fn end_effects(
-        &mut self,
-        target: &Target<'a>,
-        effects: OpenEffects<'a>,
-    ) -> Result<RowEffects, SchemaError> {
-        let OpenEffects { keys, before, after, conflict } = effects;
-        let after = self.request_triggers(target, after, conflict)?;
-        Ok(RowEffects { before, after, child_keys: keys.of_table, parent_keys: keys.to_table })
-    }
-
-    /// What a row sets off that goes because a constraint of `REPLACE` puts another one in its place.
-    /// `sqlite3GenerateRowDelete` in `delete.c`.
-    pub(crate) fn replaced_effects(&mut self, target: &Target<'a>) -> Result<RowEffects, SchemaError> {
-        let runs_triggers = self.environment.settings.runs_triggers_recursively;
-        let triggers = if runs_triggers { target.triggers_for(ChangeEvent::Delete) } else { Vec::new() };
-        let change = KeyChange::Delete { is_dropping: false };
-        let mut effects = self.begin_effects(target, triggers, change, Some(ConflictAction::Replace))?;
-        self.request_actions(target, &mut effects.keys.to_table, change)?;
-        self.end_effects(target, effects)
-    }
-
-    /// Notes triggers of a target. `sqlite3CodeRowTrigger`.
-    fn request_triggers(
+    /// Notes triggers of a target and adds their programs to what a change sets off. An UPDATE and a DELETE hand over all
+    /// of theirs at once: SQLite asks each for the columns it reads before it writes anything for the row, whether it runs
+    /// before the change or behind it, `sqlite3TriggerColmask`. `sqlite3CodeRowTrigger`.
+    pub(crate) fn request_triggers(
         &mut self,
         target: &Target<'a>,
         triggers: Vec<(DatabaseId, &'a Arc<Trigger>)>,
         conflict: Option<ConflictAction>,
-    ) -> Result<Vec<RowProgramId>, SchemaError> {
-        let mut programs = Vec::with_capacity(triggers.len());
+        effects: &mut RowEffects,
+    ) -> Result<(), SchemaError> {
         for (database, trigger) in triggers {
             let key = ProgramKey::Trigger { database, name: NameKey::new(&trigger.name), conflict };
             let id = self.request_program(key, conflict, || RowProgramOrigin::Trigger {
@@ -94,9 +81,10 @@ impl<'a> Binder<'a> {
             let rows = target.visible.trigger_rows(&trigger.statement.event);
             let program = Arc::new(OpenProgram { id, text, rows, conflict, depth: self.row_work.depth });
             self.row_work.requests.push(RowTask::Trigger { program, trigger });
+            let programs = if is_before(trigger) { &mut effects.before } else { &mut effects.after };
             programs.push(id);
         }
-        Ok(programs)
+        Ok(())
     }
 
     /// Notes what a foreign key does to its table where a row of `parent` changes.
@@ -169,7 +157,7 @@ impl<'a> Binder<'a> {
             RowTask::Step { program, step } => {
                 let conflict = program.conflict;
                 let step = self.within_program(&program, |binder| binder.bind_step(step, conflict));
-                self.keep_step(program.id, step)?;
+                self.keep_step(program.id, step.map(Some))?;
             }
             RowTask::Action { program, action } => {
                 if !self.begin_program(&program)? {
@@ -250,33 +238,26 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// A step of a trigger, or `None` for an INSERT that the authorizer leaves out. `outer` is what stands behind OR of
-    /// the statement that set the trigger off, which counts for every statement in it. `codeTriggerProgram`.
-    fn bind_step(
-        &mut self,
-        step: &'a TriggerStep,
-        outer: Option<ConflictAction>,
-    ) -> Result<Option<BoundStep>, SchemaError> {
+    /// A step of a trigger. `outer` is what stands behind OR of the statement that set the trigger off, which counts for
+    /// every statement in it. `codeTriggerProgram`.
+    fn bind_step(&mut self, step: &'a TriggerStep, outer: Option<ConflictAction>) -> Result<BoundStep, SchemaError> {
         Ok(match &step.kind {
             TriggerStepKind::Insert { target, query } => {
                 let parts =
                     InsertParts { target, query: Some(query), conflict: outer.or(target.conflict), returning: &[] };
                 let insert = self.within_change(&[], |binder| binder.bind_insert(parts))?;
-                insert.map(|insert| BoundStep::Insert(Box::new(insert)))
+                insert.map_or(BoundStep::Nothing, |insert| BoundStep::Insert(Box::new(insert)))
             }
             TriggerStepKind::Update(change) => {
                 let conflict = outer.or(change.conflict);
                 let update = self.within_change(&[], |binder| binder.bind_update(change, conflict, None, &[]))?;
-                Some(BoundStep::Update(Box::new(update)))
+                BoundStep::Update(Box::new(update))
             }
             TriggerStepKind::Delete(change) => {
                 let delete = self.within_change(&[], |binder| binder.bind_delete(change, None, &[]))?;
-                Some(BoundStep::Delete(Box::new(delete)))
+                BoundStep::Delete(Box::new(delete))
             }
-            TriggerStepKind::Select(select) => {
-                let select = self.prepare_unread_select(select)?;
-                Some(BoundStep::Select(Box::new(select)))
-            }
+            TriggerStepKind::Select(select) => BoundStep::Select(Box::new(self.prepare_unread_select(select)?)),
         })
     }
 }

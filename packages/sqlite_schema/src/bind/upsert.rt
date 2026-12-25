@@ -7,11 +7,10 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_syntax::{ConflictAction, Upsert, UpsertAction, UpsertTarget};
 
-use crate::bind::foreign_key::KeyChange;
 use crate::bind::target::{ChangeEvent, Target};
-use crate::bind::update::{fields_of, split_assignments, written_names};
+use crate::bind::update::{split_assignments, written_names, UpdateParts};
 use crate::binder::Binder;
-use crate::bound::change::{BoundUpsert, BoundUpsertUpdate, UniqueKey};
+use crate::bound::change::{BoundUpdate, BoundUpsert, BoundUpsertUpdate, UniqueKey};
 use crate::bound::expression::{BoundExpression, BoundExpressionKind, RowField};
 use crate::bound::likeness::Likeness;
 use crate::bound::table::BoundIndex;
@@ -25,8 +24,18 @@ use crate::error::SchemaError;
 pub(crate) struct ReadUpserts<'a> {
     /// Those that a conflict can reach, in their order.
     pub(crate) applied: Vec<AppliedUpsert<'a>>,
-    /// Whether a constraint without a clause can meet a conflict by `REPLACE`.
-    pub(crate) replaces: bool,
+    /// Whether a constraint without a clause can meet a conflict by `REPLACE`, and when SQLite writes what the row sets off
+    /// that then goes.
+    pub(crate) replacement: Option<Replacement>,
+}
+
+/// When SQLite looks at the first constraint of `REPLACE`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Replacement {
+    /// The rowid is one, which comes before every index, also those with a clause.
+    BeforeUpserts,
+    /// Only an index is one, which comes behind all others.
+    BehindUpserts,
 }
 
 /// An ON CONFLICT clause that a conflict can reach.
@@ -89,9 +98,12 @@ impl<'a> Binder<'a> {
             }
         }
         let mut open = open_indexes.iter().filter_map(|index| table.indexes[*index].uniqueness.as_ref());
-        let replaces_row = (has_open_rowid && replaces(conflict, table.rowid_conflict()))
-            || open.any(|unique| replaces(conflict, unique.conflict));
-        Ok(ReadUpserts { applied, replaces: replaces_row })
+        let replacement = if has_open_rowid && replaces(conflict, table.rowid_conflict()) {
+            Some(Replacement::BeforeUpserts)
+        } else {
+            open.any(|unique| replaces(conflict, unique.conflict)).then_some(Replacement::BehindUpserts)
+        };
+        Ok(ReadUpserts { applied, replacement })
     }
 
     /// What the target of a clause names. `sqlite3UpsertAnalyzeTarget`.
@@ -102,16 +114,14 @@ impl<'a> Binder<'a> {
         written: &'a UpsertTarget,
     ) -> Result<Option<UpsertKey>, SchemaError> {
         // SQLite only compares the target, and so never comes to what is wrong with its values.
-        let late_fault = self.take_late_fault();
-        let terms = self.over_rows(target.scope(), |binder| {
-            let terms = written.columns.iter().map(|column| binder.bind_clause(&column.expression));
-            terms.collect::<Result<Vec<_>, _>>()
+        let (bound, _): (Result<_, SchemaError>, _) = self.bind_apart(|binder| {
+            let terms = binder.over_rows(target.scope(), |binder| {
+                let terms = written.columns.iter().map(|column| binder.bind_clause(&column.expression));
+                terms.collect::<Result<Vec<_>, _>>()
+            })?;
+            Ok((terms, binder.bind_filter(target.scope(), written.filter.as_ref())?))
         });
-        let filter = terms.and_then(|terms| {
-            self.bind_filter(target.scope(), written.filter.as_ref()).map(|filter| (terms, filter))
-        });
-        self.restore_late_fault(late_fault);
-        let (terms, filter) = filter?;
+        let (terms, filter) = bound?;
         if let [term] = &terms[..] {
             if table.has_rowid() && is_field(term, RowField::Rowid) {
                 return Ok(Some(UpsertKey::Rowid));
@@ -196,13 +206,17 @@ impl<'a> Binder<'a> {
         let written = split_assignments(assignments, self.text.bytes);
         let assignments = self.bind_assignments(target, &written, scope)?;
         let filter = self.bind_filter(scope(), filter.as_ref())?;
-        let changed = self.changed_columns(target.database, target.table(), fields_of(&assignments))?;
-        let change = KeyChange::Update(&changed);
-        let triggers = target.triggers_for(ChangeEvent::Update(&names));
-        // What stands behind OR of the INSERT does not count for the update.
-        let mut effects = self.begin_effects(target, triggers, change, Some(ConflictAction::Abort))?;
-        self.request_actions(target, &mut effects.keys.to_table, change)?;
-        let effects = self.end_effects(target, effects)?;
+        let BoundUpdate { assignments, changed, filter, effects, .. } = self.finish_update(UpdateParts {
+            target,
+            names: &names,
+            assignments,
+            view: None,
+            from: None,
+            filter,
+            // What stands behind OR of the INSERT does not count for the update.
+            conflict: Some(ConflictAction::Abort),
+            returning: &[],
+        })?;
         Ok(Some(BoundUpsertUpdate { assignments, changed, filter, effects }))
     }
 }

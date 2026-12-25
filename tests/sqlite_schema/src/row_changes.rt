@@ -4,10 +4,10 @@ use std::collections::BTreeSet;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::{
-    Authorization, BoundAssignment, BoundCore, BoundExpression, BoundExpressionKind, BoundForeignKey, BoundFrameBound,
-    BoundReturning, BoundRowProgram, BoundSelect, BoundSourceKind, BoundStatement, BoundStep, BoundUpdate, ChangeTarget,
-    ColumnIndex, ImplicitDelete, InsertedRows, InsertedValue, PreparedStatement, RowEffects, RowField, RowProgramId,
-    RowProgramOrigin, UniqueKey, ValuePosition,
+    AssignedValue, Authorization, BoundAssignment, BoundCore, BoundExpression, BoundExpressionKind, BoundForeignKey,
+    BoundFrameBound, BoundReturning, BoundRowProgram, BoundSelect, BoundSourceKind, BoundStatement, BoundStep,
+    BoundUpdate, ChangeTarget, ColumnIndex, ImplicitDelete, InsertedRows, InsertedValue, PreparedStatement, RowEffects,
+    RowField, RowProgramId, RowProgramOrigin, UniqueKey, ValuePosition,
 };
 use rattlebell__sqlite_syntax::{ConflictAction, Limit};
 use rattlebell__sqlite_vm::{Affinity, DatabaseId};
@@ -174,6 +174,7 @@ pub fn run() {
     check_trigger_depth();
     check_recursion();
     check_foreign_keys();
+    check_set_defaults();
     check_key_order();
     check_wide_keys();
     check_single_rows();
@@ -202,8 +203,9 @@ fn check_answers() {
         ("UPDATE 'log' 'n' 'main' NULL", Authorization::Deny),
     ]));
     assert!(matches!(connection.bound("INSERT INTO log VALUES (nope)"), BoundStatement::Nothing));
+    // Behind an INSERT that is left out `changes()` is 0, as behind any other statement of a trigger.
     let trigger = programs_of(&connection.prepared("DELETE FROM child")).remove(0);
-    assert_eq!(trigger, "cd: ");
+    assert_eq!(trigger, "cd: nothing");
 
     let update = connection.update("UPDATE p SET b = 1, c = 2");
     assert_eq!(shown_columns(&update.assignments), ["1"]);
@@ -216,6 +218,24 @@ fn check_answers() {
     // Its key finds no row any more.
     assert_eq!(shown_keys(&connection.delete("DELETE FROM p").effects.parent_keys), ["child.0"]);
     connection.check_refusal("UPDATE log SET n = 1", Some("not authorized"));
+
+    // An UPDATE and a DELETE that are ignored go through their rows all the same.
+    let mut connection = TestConnection::with_schema(&[
+        "CREATE TABLE t(a)",
+        "CREATE TABLE u(a)",
+        "CREATE TRIGGER r AFTER INSERT ON t BEGIN UPDATE u SET a = 1; DELETE FROM u; SELECT a FROM u; END",
+    ]);
+    connection.authorizer = Some(TestAuthorizer::new(&[
+        ("UPDATE 'u' 'a' 'main' 'r'", Authorization::Ignore),
+        ("DELETE 'u' NULL 'main' 'r'", Authorization::Ignore),
+    ]));
+    let prepared = connection.prepared("INSERT INTO t VALUES (1)");
+    let [BoundStep::Update(update), BoundStep::Delete(delete), BoundStep::Select(_)] =
+        &prepared.row_programs[0].steps[..]
+    else {
+        panic!("{:?}", prepared.row_programs[0]);
+    };
+    assert!(update.assignments.is_empty() && !delete.may_clear);
 
     let mut connection = TestConnection::with_schema(&["CREATE TABLE n(a, b DEFAULT (abs(1)))"]);
     connection.authorizer = Some(TestAuthorizer::new(&[("FUNCTION NULL 'abs' NULL NULL", Authorization::Deny)]));
@@ -251,7 +271,7 @@ pub fn check_ignored_rowid() {
 /// The number that the last assignment to the rowid gives, which is the one that counts.
 fn assigned_rowid(update: &BoundUpdate) -> Option<i64> {
     let last = update.assignments.iter().rfind(|assignment| assignment.columns.contains(&Some(RowField::Rowid)))?;
-    match last.value.kind {
+    match given_value(last).kind {
         BoundExpressionKind::Literal(Value::Integer(number)) => Some(number),
         ref other => panic!("no number: {:?}", other),
     }
@@ -371,7 +391,7 @@ fn check_assignments() {
     assert!(matches!(update.filter.map(|filter| filter.kind), Some(BoundExpressionKind::NullTest { .. })));
     let update = connection.update("UPDATE t SET b = t.a IS NULL FROM u WHERE t.a IS NULL");
     assert!(matches!(update.filter.map(|filter| filter.kind), Some(BoundExpressionKind::Plus(_))));
-    assert!(matches!(update.assignments[0].value.kind, BoundExpressionKind::NullTest { .. }));
+    assert!(is_null_test(given_value(&update.assignments[0])));
     let delete = connection.delete("DELETE FROM t WHERE EXISTS (SELECT 1 FROM t WHERE a IS NULL)");
     assert_eq!(delete.filter.as_ref().map(holds_null_test), Some(true));
 }
@@ -532,7 +552,8 @@ fn check_triggers() {
     let prepared = connection.prepared("UPDATE OR IGNORE t SET b = 1");
     let update = into_update(prepared.kind.clone());
     assert_eq!(shown_programs(&prepared, &update.effects.after), ["temporary", "second", "first"]);
-    let expected = ["before: UPDATE", "temporary: SELECT", "second?: DELETE", "first: INSERT SELECT"];
+    // The programs come in the order of the triggers, whatever the time of each.
+    let expected = ["temporary: SELECT", "before: UPDATE", "second?: DELETE", "first: INSERT SELECT"];
     assert_eq!(programs_of(&prepared), expected);
     assert!(prepared.row_programs.iter().all(|program| program.conflict == Some(ConflictAction::Ignore)));
     // What stands behind OR counts for every statement of a trigger.
@@ -540,8 +561,8 @@ fn check_triggers() {
         panic!("{:?}", prepared.row_programs[3]);
     };
     assert_eq!(insert.conflict, Some(ConflictAction::Ignore));
-    let RowProgramOrigin::Trigger { database, .. } = &prepared.row_programs[1].origin else {
-        panic!("{:?}", prepared.row_programs[1]);
+    let RowProgramOrigin::Trigger { database, .. } = &prepared.row_programs[0].origin else {
+        panic!("{:?}", prepared.row_programs[0]);
     };
     assert_eq!(*database, DatabaseId::TEMPORARY);
 }
@@ -605,7 +626,8 @@ fn check_compounds_of_changed_rows() {
 
     let update = format!("INSERT INTO src VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = {}", query("excluded.a"));
     let insert = connection.insert(&update);
-    let update = insert.upserts[0].update.as_ref().map(|update| affinity_of_value(&update.assignments[0].value));
+    let assignment = insert.upserts[0].update.as_ref().map(|update| &update.assignments[0]);
+    let update = assignment.map(|assignment| affinity_of_value(given_value(assignment)));
     assert_eq!(update, Some(Some(Affinity::Integer)));
 
     let prepared = connection.prepared("DELETE FROM src");
@@ -706,7 +728,7 @@ fn check_foreign_keys() {
         panic!("{:?}", prepared.row_programs[0]);
     };
     assert_eq!(shown_columns(&action.assignments), ["0"]);
-    assert!(matches!(action.assignments[0].value.kind, BoundExpressionKind::Literal(Value::Null)));
+    assert!(matches!(given_value(&action.assignments[0]).kind, BoundExpressionKind::Literal(Value::Null)));
 
     let insert = connection.insert("INSERT INTO child VALUES (1, 2)");
     let [key] = &insert.effects.child_keys[..] else {
@@ -727,6 +749,34 @@ fn check_foreign_keys() {
     connection.settings.enforces_foreign_keys = false;
     let delete = connection.delete("DELETE FROM p");
     assert!(delete.effects.child_keys.is_empty() && delete.effects.parent_keys.is_empty());
+}
+
+/// SET DEFAULT names the DEFAULT of a column, which stands once in the table of the child, or nowhere without one.
+fn check_set_defaults() {
+    let connection = TestConnection::with_schema(&[
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE p(a INTEGER PRIMARY KEY)",
+        "CREATE TABLE filled(x DEFAULT 7 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT)",
+        "CREATE TABLE bare(x REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT)",
+        "CREATE TABLE alias(x INTEGER PRIMARY KEY DEFAULT 7 REFERENCES p ON DELETE SET DEFAULT ON UPDATE SET DEFAULT)",
+    ]);
+    // The newest table comes first.
+    let expected = [("rowid", true), ("0", false), ("0", true)];
+    for statement in ["DELETE FROM p", "UPDATE p SET a = 1"] {
+        let programs = connection.prepared(statement).row_programs;
+        assert_eq!(programs.len(), expected.len(), "{}", statement);
+        for (program, (shown, has_default)) in programs.iter().zip(expected) {
+            let [BoundStep::Update(action)] = &program.steps[..] else {
+                panic!("{:?}", program);
+            };
+            assert_eq!(shown_columns(&action.assignments), [shown], "{}", statement);
+            assert!(matches!(action.assignments[0].value, AssignedValue::Default), "{:?}", action.assignments);
+            let ChangeTarget::Table(table) = &action.target else {
+                panic!("no table: {:?}", action.target);
+            };
+            assert_eq!(table.columns[0].value.is_some(), has_default, "{}", statement);
+        }
+    }
 }
 
 /// Of the keys that point to a table the newest table comes first, and in it the last key.
@@ -927,6 +977,8 @@ fn check_implicit_delete() {
         "CREATE TABLE loose(x REFERENCES p(b), y REFERENCES missing DEFERRABLE INITIALLY DEFERRED)",
         "CREATE TABLE alone(a)",
         "CREATE TRIGGER pd AFTER DELETE ON p BEGIN SELECT nope; END",
+        "CREATE TABLE keyless(a, b)",
+        "CREATE TABLE stray(x REFERENCES keyless(b))",
     ]);
     let implicit_delete = |connection: &TestConnection, statement: &str| -> Option<ImplicitDelete> {
         connection.plan(statement).databases.remove(0).implicit_delete
@@ -948,6 +1000,12 @@ fn check_implicit_delete() {
     let keys = &implicit.delete.effects.child_keys;
     assert_eq!((shown_keys(keys), keys[0].parent.is_none()), (vec!["loose.1".to_string()], true));
 
+    // A key counts that names no unique columns of the table, though no row can break it.
+    let Some(implicit) = implicit_delete(&connection, "DROP TABLE keyless") else {
+        panic!("no deletion");
+    };
+    assert!(!implicit.needs_open_violation && implicit.delete.effects.parent_keys.is_empty());
+
     assert!(implicit_delete(&connection, "DROP TABLE child").is_none());
     assert!(implicit_delete(&connection, "DROP TABLE alone").is_none());
     connection.settings.defers_foreign_keys = true;
@@ -968,6 +1026,14 @@ fn holds_null_test(expression: &BoundExpression) -> bool {
 
 fn column(position: usize) -> ColumnIndex {
     ColumnIndex::new(position)
+}
+
+/// The expression that an assignment gives its columns.
+fn given_value(assignment: &BoundAssignment) -> &BoundExpression {
+    match &assignment.value {
+        AssignedValue::Given(value) => value,
+        AssignedValue::Default => panic!("no expression: {:?}", assignment),
+    }
 }
 
 /// The columns of each assignment by their places, with `-` for one that stays as it is.
@@ -1016,6 +1082,7 @@ fn programs_of(prepared: &PreparedStatement) -> Vec<String> {
             BoundStep::Update(_) => "UPDATE",
             BoundStep::Delete(_) => "DELETE",
             BoundStep::Select(_) => "SELECT",
+            BoundStep::Nothing => "nothing",
         });
         let condition = if program.condition.is_some() { "?" } else { "" };
         format!("{}{}: {}", shown_origin(program), condition, steps.collect::<Vec<_>>().join(" "))

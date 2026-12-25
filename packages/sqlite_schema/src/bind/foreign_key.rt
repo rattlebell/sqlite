@@ -16,7 +16,8 @@ use crate::bind::target::Target;
 use crate::bind::update::{kept_assignments, UpdateParts};
 use crate::binder::{Binder, KeyAction, ProgramKey, TableIdentity, TableKey, VisibleSource};
 use crate::bound::change::{
-    BoundDelete, BoundForeignKey, BoundStep, ChangedColumns, KeyPair, ParentKey, RowProgramOrigin, UniqueKey,
+    AssignedValue, BoundForeignKey, BoundStep, ChangedColumns, KeyPair, ParentKey, RowEffects, RowProgramOrigin,
+    UniqueKey,
 };
 use crate::bound::comparison::ValueType;
 use crate::bound::expression::{BoundExpression, BoundExpressionKind, BoundRaise, RowField, RowReference};
@@ -47,15 +48,6 @@ pub(crate) enum KeyChange<'c> {
     Delete { is_dropping: bool },
 }
 
-/// The keys that a change can break.
-#[derive(Default)]
-pub(crate) struct AffectedKeys {
-    /// Those of the table itself.
-    pub(crate) of_table: Vec<BoundForeignKey>,
-    /// Those that point to it.
-    pub(crate) to_table: Vec<BoundForeignKey>,
-}
-
 /// What a foreign key finds in its parent.
 struct FoundKey {
     key: UniqueKey,
@@ -70,36 +62,14 @@ impl TableReference {
 }
 
 impl<'a> Binder<'a> {
-    /// The deletion of every row that DROP TABLE begins with while foreign keys are enforced, or `None` where no foreign
-    /// key asks for it. No trigger of the table runs. `written` is the name behind DROP TABLE. `sqlite3FkDropTable`.
-    pub(crate) fn implicit_delete(
-        &mut self,
-        database: DatabaseId,
-        table: &'a Arc<Table>,
-        written: SourceName,
-    ) -> Result<Option<BoundDelete>, SchemaError> {
-        let settings = &self.environment.settings;
-        let is_child = table.foreign_keys.iter().any(|key| key.is_deferred || settings.defers_foreign_keys);
-        let is_parent = self.references_to(database, &table.name).next().is_some();
-        if !settings.enforces_foreign_keys || !(is_parent || is_child) {
-            return Ok(None);
-        }
-        let delete = self.within_change(&[], |binder| {
-            let mut target = binder.open_own_target(database, table, false)?;
-            target.source_name = written;
-            let permission = binder.authorize(Action::Delete { table: &table.name }, Some(database))?;
-            binder.finish_delete(&target, permission, (None, None), KeyChange::Delete { is_dropping: true }, &[])
-        });
-        self.bind_row_programs(delete).map(Some)
+    /// The foreign keys that point to a table.
+    fn references_to(&self, database: DatabaseId, table: &Text) -> impl Iterator<Item = &'a TableReference> + use<'a> {
+        self.catalog.schema(database).map(|schema| schema.references_to(table)).into_iter().flatten()
     }
 
-    /// The foreign keys that point to a table.
-    pub(crate) fn references_to(
-        &self,
-        database: DatabaseId,
-        table: &Text,
-    ) -> impl Iterator<Item = &'a TableReference> + use<'a> {
-        self.catalog.schema(database).map(|schema| schema.references_to(table)).into_iter().flatten()
+    /// Whether any foreign key names a table, also one that cannot be bound.
+    pub(crate) fn is_referenced(&self, database: DatabaseId, table: &Text) -> bool {
+        self.references_to(database, table).next().is_some()
     }
 
     /// Whether an UPDATE of these columns has to look at any foreign key. `sqlite3FkRequired`.
@@ -133,7 +103,8 @@ impl<'a> Binder<'a> {
             || own_keys.any(|key| changes_child(changed, key))
     }
 
-    /// The foreign keys that a change can break, without what they do then. `sqlite3FkCheck`.
+    /// The foreign keys that a change can break, without any program: neither a trigger nor what a key does then.
+    /// `sqlite3FkCheck`.
     ///
     /// SQLite goes on behind a key that means nothing and shows the last fault, which here takes the place of those
     /// before it.
@@ -141,13 +112,13 @@ impl<'a> Binder<'a> {
         &mut self,
         target: &Target<'a>,
         change: KeyChange<'_>,
-    ) -> Result<AffectedKeys, SchemaError> {
+    ) -> Result<RowEffects, SchemaError> {
         let Some(table) = target.table().filter(|_| self.environment.settings.enforces_foreign_keys) else {
-            return Ok(AffectedKeys::default());
+            return Ok(RowEffects::default());
         };
         if let KeyChange::Update(changed) = change {
             if !self.needs_keys_for_update(target, changed) {
-                return Ok(AffectedKeys::default());
+                return Ok(RowEffects::default());
             }
         }
         let mut references: Vec<(&'a TableReference, Option<FoundKey>)> = Vec::new();
@@ -181,8 +152,8 @@ impl<'a> Binder<'a> {
         table: &'a Arc<Table>,
         references: &[(&'a TableReference, Option<FoundKey>)],
         change: KeyChange<'_>,
-    ) -> Result<AffectedKeys, SchemaError> {
-        let mut affected = AffectedKeys::default();
+    ) -> Result<RowEffects, SchemaError> {
+        let mut affected = RowEffects::default();
         let is_dropping = matches!(change, KeyChange::Delete { is_dropping: true });
         // Those that can end the statement at once come before the deferred ones, and the last one declared comes first.
         for is_deferred in [false, true] {
@@ -196,7 +167,7 @@ impl<'a> Binder<'a> {
                 if key.is_deferred == is_deferred && !is_untouched {
                     let position = ForeignKeyPosition::new(position);
                     let bound = self.bind_child_key(target.database, table, position, is_dropping)?;
-                    affected.of_table.extend(bound);
+                    affected.child_keys.extend(bound);
                 }
             }
         }
@@ -225,7 +196,7 @@ impl<'a> Binder<'a> {
                     match self.check_height(height) {
                         Ok(()) => {
                             let bound = self.bind_parent_key(target.database, reference, parent, is_removal)?;
-                            affected.to_table.extend(bound);
+                            affected.parent_keys.extend(bound);
                         }
                         fault => has_fitting_heights = fault,
                     }
@@ -397,11 +368,10 @@ impl<'a> Binder<'a> {
             ReferenceAction::Restrict => binder.bind_restriction(action, child),
             ReferenceAction::Cascade if !action.is_update => {
                 let target = binder.open_child(action, child)?;
-                let table = Action::Delete { table: &child.name };
-                let permission = binder.authorize(table, Some(action.database))?;
-                let filter = binder.bind_children(action, &target.visible)?;
                 let change = KeyChange::Delete { is_dropping: false };
-                let delete = binder.finish_delete(&target, permission, (None, Some(filter)), change, &[])?;
+                let delete = binder.finish_delete(&target, change, &[], |binder| {
+                    Ok((None, Some(binder.bind_children(action, &target.visible)?)))
+                })?;
                 Ok(Some(BoundStep::Delete(Box::new(delete))))
             }
             ReferenceAction::Cascade | ReferenceAction::SetNull | ReferenceAction::SetDefault => {
@@ -483,10 +453,17 @@ impl<'a> Binder<'a> {
         for (pair, name) in action.parent.columns.iter().zip(&names) {
             values.push(match action.action {
                 ReferenceAction::Cascade => {
-                    self.bind_trigger_column_at(&action.new, action.parent_column(pair))?
+                    let column = action.parent_column(pair);
+                    AssignedValue::Given(self.bind_trigger_column_at(&action.new, column)?)
                 }
-                ReferenceAction::SetDefault => self.bind_own_default(action.database, child, pair.child)?,
-                _ => BoundExpression::plain(BoundExpressionKind::Literal(Value::Null)),
+                ReferenceAction::SetDefault => {
+                    // SQLite copies the DEFAULT into the statement, where a function that is not there is a fault like in
+                    // any other expression of it.
+                    let missing = |function| NameFault::NoSuchFunction { function };
+                    self.check_default(action.database, child, pair.child, missing)?;
+                    AssignedValue::Default
+                }
+                _ => AssignedValue::Given(BoundExpression::plain(BoundExpressionKind::Literal(Value::Null))),
             });
             named.push(self.assign_column(&target, name)?);
         }
@@ -504,20 +481,6 @@ impl<'a> Binder<'a> {
             returning: &[],
         })?;
         Ok(BoundStep::Update(Box::new(update)))
-    }
-
-    /// The DEFAULT of a column as a value that a statement writes, or NULL. SQLite copies it into the statement, where a
-    /// function that is not there is a fault like in any other expression of it.
-    fn bind_own_default(
-        &mut self,
-        database: DatabaseId,
-        table: &'a Arc<Table>,
-        column: ColumnIndex,
-    ) -> Result<BoundExpression, SchemaError> {
-        let missing = |function| NameFault::NoSuchFunction { function };
-        let bound = self.usable_default(database, table, column, missing)?;
-        let value = bound.and_then(|bound| bound.columns[column.position()].value.clone());
-        Ok(value.unwrap_or_else(|| BoundExpression::plain(BoundExpressionKind::Literal(Value::Null))))
     }
 }
 

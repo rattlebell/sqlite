@@ -113,6 +113,12 @@ What a planner does with a bound statement:
 - `try_rewrite` of either changes the whole tree where it stands, by one closure over each `TreePartMut`. `parts_mut`
   gives the parts of one step. A copy of a tree shares what no change reaches.
 - `Element` and `IfMatched` are kinds of expressions that a planner makes and `prepare` never gives.
+- `BoundExpression::compared`, `binary`, and `joined` make a comparison, two operands with an operator between them, and
+  a row of conditions as one tree that stays low. `RowField::of` says what holds a column of a table, which is the rowid
+  for another name of it, and `SourceName::of` is the name of a source that no statement wrote.
+- `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise. In `x NOT LIKE y` the call
+  counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
+  argument whose virtual table SQLite asks for a function of its own.
 - `Numbering` gives new sources and queries their numbers, and `renew` copies a query so that it can stand beside the
   first one. `read_common_tables` says which common tables the copy reads once more.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
@@ -125,6 +131,9 @@ What a planner does with a bound statement:
   place (`moves_row`), whether all of it is written again for a foreign key (`rewrites_for_keys`), whether an expression
   over the row names what changes, such as a CHECK constraint, also one that is `Refused` (`is_named_by`), and whether
   the entry in an index is written again (`touches`).
+- `BoundAssignment::value` is an `AssignedValue`: an expression that is `Given`, or `Default`, by which SET DEFAULT of a
+  foreign key names the DEFAULT of its column. That stands once, in the `BoundTable` of the target, however many keys
+  set it.
 - `BoundInsert::transfer` is a `RowTransfer` where `INSERT INTO … SELECT * FROM …` can copy the rows of a table as they
   are: the source, the `IndexPosition` of its index for each one of the target, and whether the target has to be empty
   for it. Where it has not, SQLite reads nothing else of the statement, so its HAVING and its ON CONFLICT clauses are
@@ -180,8 +189,9 @@ parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it ha
   `PreparedStatement::databases`; where the machine finds another one, the caller reads the schema again, puts it into
   the catalog with `replace`, and prepares the statement anew. `DatabaseSchema::is_current` compares.
 - **No name is left to look up.** A column is a `SourceId` with a place in the table, a star is written out, a view and
-  a common table are queries, and an operator that is a function, such as LIKE or `->`, is a call. `CommonTableId` and
-  `RowProgramId` are places in the lists of the statement.
+  a common table are queries, and an operator that is a function, such as LIKE or `->`, is a call. `likeness` takes
+  `x LIKE y` and `like(y, x)` for the same, as SQLite does. `CommonTableId` and `RowProgramId` are places in the lists
+  of the statement.
 - **No source stands twice.** Each source and each query of a statement has a number of its own, also where a view is
   read twice, the alias of a result stands for its expression, or several calls name one window. Whoever copies a part
   of a statement keeps it so with `Numbering::renew`.
@@ -199,6 +209,13 @@ parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it ha
   apart for a new or changed row, for the row an upsert updates, and in `replaced` for a row that a constraint of
   REPLACE removes. A foreign key without a parent to look in is there with `None`, and one that the change cannot break
   is not there.
+- **The programs of rows stand in the order SQLite writes them**, which decides whose fault is reported. An UPDATE and a
+  DELETE write those of all triggers first, the newest trigger first whether it is BEFORE or AFTER, then those of a
+  replaced row, then the actions of the foreign keys. An INSERT writes each where it runs. So of two programs with a
+  fault the first one counts, behind every fault of the statement itself. Only a fault in RETURNING or in the update of
+  an upsert waits for the programs that are written before it.
+- **A step of a trigger can be nothing.** `BoundStep::Nothing` is an INSERT that the authorizer leaves out. It writes no
+  row, and `changes()` is 0 behind it, as behind any other statement of a trigger that changes nothing.
 - **Programs of rows can repeat.** A trigger that sets itself off is one entry of `PreparedStatement::row_programs`. The
   depth is counted when it runs, against `SchemaSettings::trigger_depth`. Only a chain of triggers that is too deep
   without any repeating is refused here.
@@ -220,13 +237,17 @@ What a connection has to bring:
 A `DatabaseChange` lists what has to happen in one database, in the order of its fields:
 
 1. the table that no other running statement may write to;
-2. the DELETE that DROP TABLE begins with under foreign keys;
-3. the changes of `sqlite_sequence` and `sqlite_stat1` to `sqlite_stat4`;
+2. the DELETE that DROP TABLE begins with under foreign keys, and whether it waits for an open violation, as it does
+   where no key names the table, not even one that cannot be bound;
+3. the changes of `sqlite_sequence` and `sqlite_stat1` to `sqlite_stat4`, with the foreign keys that name these tables as
+   for any other DELETE or UPDATE, so that `PreparedStatement::row_programs` can hold their actions;
 4. the format and the encoding of a new database, and the trees to make;
 5. the rows of the schema table that come, change, and go;
-6. the checks that every present row has to pass, each with its message, and the message for a foreign key that goes
-   while a deferred violation is open;
-7. the work on the data: an index to fill, a table to fill from a query, a column to take out of each record;
+6. the checks that every present row has to pass, each with the `RefusedRows`, which say how the statement fails, with a
+   message or with the bare `constraint failed`, and whether SQLite judges one row after the other or looks for one with
+   a query, and the message for a foreign key that goes while a deferred violation is open;
+7. whether no other statement of the connection may run, which DROP COLUMN needs for a VIRTUAL column too, and the work
+   on the data: an index to fill, a table to fill from a query, a column to take out of each record;
 8. the trees to drop, the largest root first;
 9. what a module of a virtual table has to be told; for a rename it renames its own tables too;
 10. the next cookie.
@@ -238,6 +259,9 @@ order, the comment of the field says so.
 
 IF EXISTS and IF NOT EXISTS with nothing to do give a plan without a database. REINDEX and ANALYZE are statements of
 their own, since they change no definition.
+
+`BoundStatement::Vacuum` holds one too, the change of the new database, with a `DataWork::CopyTable` for each table.
+Its trees and rows stand in the order in which SQLite makes them, first the tables and then the indexes of CREATE INDEX.
 
 ## Protection
 
@@ -297,6 +321,9 @@ limit. Beside them:
 - **Of two faults in one statement** the other one can be reported, and so can the other one of two constraints that the
   present rows violate. A syntax error always goes first, since the whole statement is parsed before a name is looked up.
   A fault in what SQLite computes away, such as behind `0 AND`, can count here and not there, or the other way round.
+  A statement that changes rows ends with a fault in its names or against its rules first, then with a foreign key that
+  cannot be bound, then with what SQLite finds only as it writes the statement, and last with a fault of the programs that
+  its rows set off. SQLite decides by the order in which it writes code, so it can report the other one.
 - **The place of an error** is there for every fault that can have one. SQLite forgets it once it writes the program of a
   trigger or of a foreign key behind the fault. For an ALTER TABLE that adds a CHECK, it can give a place within a query
   of its own, which nobody wrote.
@@ -306,6 +333,12 @@ limit. Beside them:
   column that an INSERT names twice. So is a comparison by a collation that is not there, even where the planner finds
   the rows by their INTEGER PRIMARY KEY, and a RAISE outside a trigger in a column of a view that the query does not
   read.
+- **A foreign key that names `sqlite_master`** hinders no change of the schema here. With `PRAGMA foreign_keys` on, SQLite
+  refuses with `foreign key mismatch` each one that removes a row there or writes a column of the key.
+- **A fault that ADD COLUMN raises while it judges a row** keeps its message in a program that computes the check itself.
+  SQLite computes it in a `PRAGMA quick_check` within the statement and loses the message, so
+  `ALTER TABLE t ADD n AS (abs(a)) NOT NULL` over -9223372036854775808 ends there with `SQL logic error` in place of
+  `integer overflow`. The code is the same.
 - **A view with a column whose collation is not there** is refused by every statement and pragma that asks for its
   columns. SQLite remembers the columns, so it refuses only the first one and takes those behind it. Where the collation
   is in a later query of a UNION ALL behind FROM, nothing compares by it, and it is taken here. SQLite refuses it where
@@ -344,12 +377,16 @@ limit. Beside them:
 - **Five or more temporary triggers on tables of other databases** run in the order they were made. SQLite takes the
   order of its hash table.
 - **`PRAGMA table_list`** has its rows in the order of the catalog, where SQLite has that of its hash table.
-- **AUTOINCREMENT over a view named `sqlite_sequence`, and DROP TABLE beside a view named `sqlite_stat1`**, which only
-  `writable_schema` can make, take the view for no table of statistics; SQLite tries to write it and fails.
+- **A virtual table named `sqlite_sequence` or `sqlite_stat1` to `sqlite_stat4`**, which only `writable_schema` can make,
+  keeps its rows where DROP TABLE, DROP INDEX, a rename of a table, or ANALYZE of one table or index changes them in
+  SQLite.
 - **The index of a virtual table WITHOUT ROWID** has the name of the table in its own, as in `sqlite_butoindex_t_1`.
   SQLite puts the name there that the module gives the table in its declaration.
 - **A limit on columns that is lowered later** counts for every virtual table. SQLite goes on with one that it connected
   before.
+- **VACUUM** runs no text of the schema anew. So it goes on where SQLite fails at a function or at the collation of a
+  column that is gone, keeps each text as it is, and asks the authorizer for nothing. It refuses a schema that somebody
+  wrote to where a row does not stand for the table or the index of its name, and SQLite can lose such a table.
 - **`match`, `regexp`, and the functions SQLite has for its own tests** are the affair of the registry.
 
 ## License

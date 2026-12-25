@@ -8,22 +8,23 @@ use std::sync::Arc;
 use rattlebell__sqlite_syntax::{ObjectKind, Text};
 use rattlebell__sqlite_vm::{Comparison, DatabaseId};
 
-use crate::bind::{Permission, SchemaRowAccess};
+use crate::bind::{kept_assignments, KeyChange, Permission, SchemaRowAccess, Target, UpdateParts};
 use crate::binder::Binder;
-use crate::bound::change::{BoundAssignment, BoundDelete, BoundUpdate, ChangeTarget, RowEffects};
-use crate::bound::expression::{BoundExpression, RowField, RowReference};
+use crate::bound::change::{AssignedValue, BoundDelete, BoundUpdate, ChangeTarget, RowEffects};
+use crate::bound::expression::BoundExpression;
 use crate::bound::query::{IndexChoice, SourceName};
 use crate::bound::table::BoundTable;
-use crate::bound::SourceId;
 use crate::change::halt::Halt;
 use crate::change::table_text::define_written_table;
 use crate::definition::names::known_text;
 use crate::definition::schema::SCHEMA_TABLE;
 use crate::definition::system_table::{SystemTable, SEQUENCES};
-use crate::definition::table::{ColumnIndex, Table};
+use crate::definition::table::{Relation, Table};
 use crate::environment::Action;
 use crate::error::definition::DefinitionFault;
+use crate::error::drop::DropFault;
 use crate::error::name::NameFault;
+use crate::error::row_change::RowChangeFault;
 use crate::error::SchemaError;
 use crate::plan::{AddedRow, DatabaseChange, NewTreeId};
 
@@ -40,13 +41,6 @@ pub(crate) const FILLED_ROW: [SchemaRowAccess; 6] = [
     SchemaRowAccess::Update("sql"),
     SchemaRowAccess::Read("ROWID"),
 ];
-
-/// What the statistics that go are about.
-#[derive(Clone, Copy)]
-pub(crate) enum StatisticsOf<'a> {
-    Table(&'a Text),
-    Index(&'a Text),
-}
 
 /// Adds such a table to a change and gives it with its tree.
 pub(crate) fn create_system_table(
@@ -69,40 +63,37 @@ pub(crate) fn create_system_table(
     }
     binder.authorize_schema_rows(database, &FILLED_ROW)?.required()?;
     change.begin_schema(binder.catalog, &binder.environment.settings);
-    let sql = known_text(&format!("CREATE TABLE {}({})", system.name, system.columns.join(",")));
+    let (_, sql, tree) = add_system_table(change, system);
     let table = Arc::new(define_written_table(binder, database, &sql)?);
-    let tree = change.add_tree(true);
-    change.added_rows.push(AddedRow::of(ObjectKind::Table, &name, None, Some(&sql)).with_root(tree));
     Ok((binder.bound_new_table(database, &table)?, tree))
 }
 
-/// The deletion of all statistics about a table or an index that is about to go. `sqlite3ClearStatTables` in `build.c`.
+/// Adds the row and the tree of such a table, and gives its name, its text, and its tree.
+pub(super) fn add_system_table(change: &mut DatabaseChange, system: SystemTable) -> (Text, Text, NewTreeId) {
+    let name = known_text(system.name);
+    let sql = known_text(&format!("CREATE TABLE {}({})", system.name, system.columns.join(",")));
+    let tree = change.add_tree(true);
+    change.added_rows.push(AddedRow::of(ObjectKind::Table, &name, None, Some(&sql)).with_root(tree));
+    (name, sql, tree)
+}
+
+/// The deletion of all statistics about a table or an index that is about to go, whose name stands in the column `tbl` or
+/// `idx`. `sqlite3ClearStatTables` in `build.c`.
 pub(crate) fn delete_statistics(
     binder: &mut Binder<'_>,
     database: DatabaseId,
-    subject: StatisticsOf<'_>,
+    column: &str,
+    name: &Text,
 ) -> Result<Vec<BoundDelete>, SchemaError> {
     let mut deletes = Vec::new();
     for table in EVERY_STATISTICS {
-        deletes.extend(delete_from_statistics(binder, database, table, subject)?);
+        deletes.extend(delete_named(binder, database, table, column, name)?);
     }
     Ok(deletes)
 }
 
-/// The deletion of the statistics about a table or an index in one of their tables, or nothing where that is not there.
-pub(crate) fn delete_from_statistics(
-    binder: &mut Binder<'_>,
-    database: DatabaseId,
-    table: &str,
-    subject: StatisticsOf<'_>,
-) -> Result<Option<BoundDelete>, SchemaError> {
-    match subject {
-        StatisticsOf::Table(name) => delete_named(binder, database, table, "tbl", name),
-        StatisticsOf::Index(name) => delete_named(binder, database, table, "idx", name),
-    }
-}
-
-/// `DELETE FROM table WHERE column = 'text'`, or nothing where the table is not there.
+/// `DELETE FROM table WHERE column = 'text'`, or nothing where the table is not there. It sets off what a DELETE that
+/// somebody wrote does, so that a foreign key of another table which names this one can hinder the whole statement.
 pub(crate) fn delete_named(
     binder: &mut Binder<'_>,
     database: DatabaseId,
@@ -110,83 +101,78 @@ pub(crate) fn delete_named(
     column: &str,
     text: &Text,
 ) -> Result<Option<BoundDelete>, SchemaError> {
-    let Some(bound) = find_system_table(binder, database, table)? else {
+    let Some(stored) = find_changed(binder, database, table)? else {
         return Ok(None);
     };
-    let permission = binder.authorize(Action::Delete { table: &bound.table.name }, Some(database))?;
-    let source = binder.numbering.next_source()?;
-    let filter = bind_match(binder, &bound, column, text, source)?;
-    Ok(Some(BoundDelete {
-        name: SourceName::of(&bound.table.name),
-        target: ChangeTarget::Table(bound),
-        source,
-        index: IndexChoice::Any,
-        filter: Some(filter),
-        may_clear: permission == Permission::Granted,
-        effects: RowEffects::default(),
-        returning: None,
-    }))
+    let delete = binder.within_change(&[], |binder| {
+        let target = binder.open_own_target(database, stored, true)?;
+        binder.finish_delete(&target, KeyChange::Delete { is_dropping: false }, &[], |binder| {
+            Ok((None, Some(bind_match(binder, &target, stored, column, text)?)))
+        })
+    });
+    binder.bind_row_programs(delete).map(Some)
 }
 
-/// Gives the largest rowid of a table to its new name, where the database keeps any. The permission is what the
-/// authorizer leaves of it. `sqlite3AlterRenameTable` in `alter.c`.
+/// Gives the largest rowid of a table to its new name, where the database keeps any, with what that sets off. The
+/// permission is what the authorizer leaves of it. `sqlite3AlterRenameTable` in `alter.c`.
 pub(crate) fn rename_in_sequences(
     binder: &mut Binder<'_>,
     database: DatabaseId,
     name: &Text,
     new_name: &Text,
 ) -> Result<(Option<BoundUpdate>, Permission), SchemaError> {
-    let Some(stored) = find_stored(binder, database, SEQUENCES.name) else {
+    let Some(stored) = find_changed(binder, database, SEQUENCES.name)? else {
         return Ok((None, Permission::Granted));
     };
-    let bound = binder.bound_table(database, stored)?;
-    let column = known_text("name");
-    let place = find_named(&bound, "name")?;
-    let update = Action::Update { table: &bound.table.name, column: &column };
-    let permission = binder.authorize(update, Some(database))?;
-    let source = binder.numbering.next_source()?;
-    let filter = bind_match(binder, &bound, "name", name, source)?;
-    let field = RowField::of(&bound.table, place);
-    let changed = binder.changed_columns(database, Some(stored), [field])?;
-    let update = BoundUpdate {
-        name: SourceName::of(&bound.table.name),
-        target: ChangeTarget::Table(bound),
-        source,
-        index: IndexChoice::Any,
-        assignments: vec![BoundAssignment { columns: vec![Some(field)], value: BoundExpression::text(new_name.as_bytes()) }],
-        changed,
-        from: None,
-        filter: Some(filter),
-        conflict: None,
-        effects: RowEffects::default(),
-        replaced: RowEffects::default(),
-        returning: None,
-    };
-    Ok((Some(update), permission))
+    let update = binder.within_change(&[], |binder| {
+        let target = binder.open_own_target(database, stored, true)?;
+        let column = known_text("name");
+        let assigned = binder.assign_column(&target, &column)?;
+        let permission = assigned.permission;
+        let value = AssignedValue::Given(BoundExpression::text(new_name.as_bytes()));
+        let filter = bind_match(binder, &target, stored, "name", name)?;
+        let update = binder.finish_update(UpdateParts {
+            target: &target,
+            names: &[&column],
+            assignments: kept_assignments(&[assigned], [(1, value)]).into_iter().flatten().collect(),
+            view: None,
+            from: None,
+            filter: Some(filter),
+            conflict: None,
+            returning: &[],
+        })?;
+        Ok((Some(update), permission))
+    });
+    binder.bind_row_programs(update)
 }
 
 /// `column = 'text'`
 fn bind_match(
     binder: &mut Binder<'_>,
-    bound: &BoundTable,
+    target: &Target<'_>,
+    table: &Table,
     column: &str,
     text: &Text,
-    source: SourceId,
 ) -> Result<BoundExpression, SchemaError> {
-    let place = find_named(bound, column)?;
-    let row = binder.visible_table(bound.database, &bound.table, RowReference::Source(source));
-    let left = binder.bind_column_at(&row, place.position())?;
+    // A file that anybody may have written can lack the column.
+    let name = known_text(column);
+    let place = table.find_column(&name).ok_or(NameFault::NoSuchColumn { column: name, is_quoted: false })?;
+    let left = binder.bind_column_at(&target.visible, place.position())?;
     Ok(binder.compare(Comparison::Equal, left, BoundExpression::text(text.as_bytes())))
 }
 
-/// The deletion of every row of such a table, or nothing where it is not there. SQLite clears the tree and asks nobody.
+/// The deletion of every row of such a table, or nothing where it is not there. SQLite clears the tree with no statement,
+/// so that it asks nobody and looks at no foreign key: `openStatTable` in `analyze.c`.
 pub(crate) fn delete_every(
     binder: &mut Binder<'_>,
     database: DatabaseId,
     table: &str,
 ) -> Result<Option<BoundDelete>, SchemaError> {
-    let Some(bound) = find_system_table(binder, database, table)? else {
-        return Ok(None);
+    let bound = match find_kept(binder, database, table) {
+        Some(Relation::Table(stored)) => binder.bound_table(database, stored)?,
+        // It has no tree to clear.
+        Some(Relation::View(_) | Relation::Virtual(_)) => return Err(DropFault::UnusableStatistics.into()),
+        None => return Ok(None),
     };
     Ok(Some(BoundDelete {
         name: SourceName::of(&bound.table.name),
@@ -200,21 +186,21 @@ pub(crate) fn delete_every(
     }))
 }
 
-/// Such a table as the schema has it, which is a file that anybody may have written.
-pub(crate) fn find_system_table(
-    binder: &mut Binder<'_>,
+/// Such a table for a DELETE or an UPDATE that SQLite runs where it is there. One that is a view is refused. A virtual
+/// table is passed over, which only SQLite changes.
+fn find_changed<'a>(
+    binder: &Binder<'a>,
     database: DatabaseId,
     table: &str,
-) -> Result<Option<Arc<BoundTable>>, SchemaError> {
-    find_stored(binder, database, table).map(|stored| binder.bound_table(database, stored)).transpose()
+) -> Result<Option<&'a Arc<Table>>, RowChangeFault> {
+    match find_kept(binder, database, table) {
+        Some(Relation::Table(table)) => Ok(Some(table)),
+        Some(Relation::View(view)) => Err(RowChangeFault::View { view: view.name.clone() }),
+        Some(Relation::Virtual(_)) | None => Ok(None),
+    }
 }
 
-fn find_stored<'a>(binder: &Binder<'a>, database: DatabaseId, table: &str) -> Option<&'a Arc<Table>> {
-    binder.catalog.schema(database).and_then(|schema| schema.find_table(&known_text(table)))
-}
-
-/// The place of a column in such a table, which may lack it.
-fn find_named(bound: &BoundTable, column: &str) -> Result<ColumnIndex, NameFault> {
-    let name = known_text(column);
-    bound.table.find_column(&name).ok_or(NameFault::NoSuchColumn { column: name, is_quoted: false })
+/// What the schema has under the name of such a table, which can be anything in a file that somebody wrote by hand.
+pub(crate) fn find_kept<'a>(binder: &Binder<'a>, database: DatabaseId, table: &str) -> Option<&'a Relation> {
+    binder.catalog.schema(database).and_then(|schema| schema.find_relation(&known_text(table)))
 }
