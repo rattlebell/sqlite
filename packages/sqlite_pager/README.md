@@ -124,7 +124,7 @@ Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
   `JournalMode::Memory` all of them stay in memory.
 - The page of the lock bytes, the one with the offset 2^30, is `PagerError::NoSuchPage`, and `append_page` passes over
   it.
-- A write of a page is assumed to leave its neighbours whole on a power loss, as `sector_size` of `sqlite_vfs` says.
+- A write of a page is assumed to leave its neighbours whole on a power loss, as the README of `sqlite_vfs` says.
   Where a sector is larger than a page, the neighbours are not journaled.
 - A pager is for one thread at a time. Two pagers on one file lock each other out, also in one process.
 
