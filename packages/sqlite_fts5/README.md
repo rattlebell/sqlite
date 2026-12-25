@@ -4,7 +4,8 @@
 tables of `sqlite_vm`, with the tokenizers and the auxiliary functions of SQLite, `bm25`, `highlight`, `snippet`, and
 `fts5_get_locale`, and with those that a program adds. Its tables have the shadow tables of SQLite, so each of the two
 reads and writes what the other wrote. It parses no SQL of its own: what it does to its shadow tables runs as statements
-of the connection.
+of the connection. Beside it stands the module `fts5vocab`, whose tables show the terms of a table of FTS5, by column,
+by term, or by instance.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -17,7 +18,7 @@ use rattlebell__sqlite_fts5::Fts5;
 
 let fts5 = Fts5::new();
 let names: Vec<String> = fts5.modules().iter().map(|module| module.name().to_string()).collect();
-assert_eq!(names, ["fts5"]);
+assert_eq!(names, ["fts5", "fts5vocab"]);
 ```
 
 ## API
@@ -104,12 +105,18 @@ derives, since it holds the statement of the machine that calls the function, bo
 - **The last bits of `bm25`** can be others, since it takes the real nearest to each logarithm, and SQLite the one that
   the C library gives. With glibc 2.39 about one weight of a phrase in 1600 differs.
 - `snippet` without a query is `out of memory` as in SQLite, but with the result code 1 and not 7.
+- **A scan of `fts5vocab` that the index changes under** ends with `query aborted`, as in SQLite, but with the extended
+  code 516 in place of 4. It also ends so where another read of the transaction writes out rows that waited.
+- **An empty term**, which a tokenizer can give, is always NULL in `fts5vocab`. SQLite has an empty text for it once a
+  join begins the scan again.
+- **A term outside the main index**, which only damage puts among its terms, ends a scan of `fts5vocab`. SQLite goes on
+  behind some of them.
 - **A page size above 65516** counts as 65516. SQLite writes leaves there whose size does not go into their header, and
   cannot read them again.
 
 ## What is left out so far
 
-The module `fts5vocab`, and the function `fts5`, which hands the C interface to an extension.
+The function `fts5`, which hands the C interface to an extension.
 
 ## License
 
