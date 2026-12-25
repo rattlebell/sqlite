@@ -11,6 +11,9 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
 
 ### Fixes
 
+- keep the transaction that reads when the first page of an empty database cannot be made (#37)
+  - `Btree::begin_write` ended it after a failure of the file system, and answered a failure of the way back in place of
+    the first one.
 - lay out pages as sqlite does when it replaces and fills (#27)
   - An entry that is replaced takes its overflow pages before those of the old one become free, or is written over it
     where both are equally long. No page is joined with its neighbours for a shorter entry before the next delete.
