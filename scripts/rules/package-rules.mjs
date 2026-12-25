@@ -107,6 +107,13 @@ const buildOtherModulePattern = (modulePaths) =>
 const packageModules = {
   sqlite_fts5: [
     { path: 'core::declaration', namedPaths: ['core::quoting'] },
+    {
+      path: 'core::evaluation',
+      namedPaths: [
+        ...['core::declaration', 'core::failure', 'core::index', 'core::position', 'core::query', 'core::store'],
+        'core::tokenizer',
+      ],
+    },
     { path: 'core::failure', namedPaths: ['core::store'] },
     {
       path: 'core::index',
