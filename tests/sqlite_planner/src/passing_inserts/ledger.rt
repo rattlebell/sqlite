@@ -1,0 +1,172 @@
+//! A module whose tables keep numbered entries in memory and write down each row they are asked to take, as it reached
+//! them. The number of an entry is its rowid, or what its first column has, and no two entries have the same.
+
+use std::collections::BTreeMap;
+use std::mem;
+use std::sync::{Arc, Mutex};
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{ModuleRequest, ModuleTable, Modules};
+use rattlebell__sqlite_syntax::Text;
+use rattlebell__sqlite_vm::{
+    CallError, ColumnDeclaration, ConflictResolution, ConnectedTable, ConstraintKind, ConstructorCall, Creation,
+    HostStatement, IndexPlan, IndexQuestion, Module, Table, TableChange, TableDeclaration, TableScan, TableWriter,
+    Trust, VirtualTable, VmError,
+};
+use sqlite_schema_tests::support::text;
+
+/// The rowid and the columns of a row that the table was asked to take, and what it was to do with a taken number.
+pub type AskedRow = (Value, Vec<Value>, ConflictResolution);
+
+type Entries = BTreeMap<i64, Vec<Value>>;
+
+/// The module and its only table in one. A copy stands for the same one.
+#[derive(Clone, Default)]
+pub struct Ledger {
+    pages: Arc<Mutex<Pages>>,
+    handle: Arc<Mutex<Option<Arc<VirtualTable>>>>,
+}
+
+#[derive(Default)]
+struct Pages {
+    entries: Entries,
+    /// The entries as the transaction found them.
+    before: Entries,
+    /// The entries as each open savepoint found them.
+    savepoints: Vec<Entries>,
+    asked: Vec<AskedRow>,
+}
+
+impl Ledger {
+    /// The rows it was asked to take since this was asked for last.
+    pub fn take_asked(&self) -> Vec<AskedRow> {
+        mem::take(&mut self.pages.lock().unwrap().asked)
+    }
+
+    /// The numbers of the entries it has.
+    pub fn numbers(&self) -> Vec<i64> {
+        self.pages.lock().unwrap().entries.keys().copied().collect()
+    }
+
+    /// The handle of its table, which has to be connected once.
+    pub fn handle(&self) -> Arc<VirtualTable> {
+        let mut handle = self.handle.lock().unwrap();
+        let handle = handle
+            .get_or_insert_with(|| Arc::new(VirtualTable::new(Arc::new(self.clone()), "main", "ledger", Vec::new())));
+        Arc::clone(handle)
+    }
+}
+
+/// The number, a real, a text, and a column without a type that only a statement with its name writes.
+fn declaration() -> TableDeclaration {
+    let typed = |name: &str, declared_type: &str| ColumnDeclaration {
+        declared_type: declared_type.to_string(),
+        ..ColumnDeclaration::new(name)
+    };
+    let columns = vec![
+        typed("number", "INTEGER"),
+        typed("amount", "REAL"),
+        typed("note", "TEXT"),
+        ColumnDeclaration { is_hidden: true, ..ColumnDeclaration::new("secret") },
+    ];
+    TableDeclaration::new(columns).unwrap().with_constraint_support().with_trust(Trust::Innocuous)
+}
+
+impl Module for Ledger {
+    fn name(&self) -> &str {
+        "ledger"
+    }
+
+    fn connect(
+        &self,
+        _call: &ConstructorCall<'_>,
+        _host: &mut dyn HostStatement,
+    ) -> Result<ConnectedTable, CallError> {
+        Ok(ConnectedTable::new(Arc::new(self.clone()), declaration())?)
+    }
+
+    fn creation(&self) -> Creation<'_> {
+        Creation::Connects
+    }
+}
+
+impl Table for Ledger {
+    fn best_index(&self, _question: &IndexQuestion) -> Result<Option<IndexPlan>, CallError> {
+        Ok(None)
+    }
+
+    fn open(&self, _host: &mut dyn HostStatement) -> Result<Box<dyn TableScan + Send>, CallError> {
+        panic!("no program reads a ledger")
+    }
+
+    fn writer(&self) -> Option<&(dyn TableWriter + Send + Sync)> {
+        Some(self)
+    }
+}
+
+impl TableWriter for Ledger {
+    fn update(
+        &self,
+        change: &TableChange<'_>,
+        resolution: ConflictResolution,
+        _host: &mut dyn HostStatement,
+    ) -> Result<Option<i64>, CallError> {
+        let TableChange::Insert { rowid, columns } = change else { panic!("{:?} is no INSERT", change) };
+        let columns: Vec<Value> = columns.iter().map(|column| column.value.clone()).collect();
+        let mut pages = self.pages.lock().unwrap();
+        pages.asked.push(((*rowid).clone(), columns.clone(), resolution));
+        let number = match (rowid, &columns[0]) {
+            (Value::Integer(number), _) | (_, Value::Integer(number)) => *number,
+            _ => pages.entries.keys().next_back().map_or(1, |last| last + 1),
+        };
+        if resolution != ConflictResolution::Replace && pages.entries.contains_key(&number) {
+            let error = VmError::Constraint(ConstraintKind::VirtualTable);
+            return Err(CallError { error, text: Some(format!("entry {} is there", number)) });
+        }
+        pages.entries.insert(number, columns);
+        Ok(Some(number))
+    }
+
+    fn begin(&self, _host: &mut dyn HostStatement) -> Result<(), CallError> {
+        let mut pages = self.pages.lock().unwrap();
+        pages.before = pages.entries.clone();
+        pages.savepoints.clear();
+        Ok(())
+    }
+
+    fn rollback(&self) {
+        let mut pages = self.pages.lock().unwrap();
+        pages.entries = mem::take(&mut pages.before);
+    }
+
+    fn savepoint(&self, savepoint: usize, _host: &mut dyn HostStatement) -> Result<(), CallError> {
+        let mut pages = self.pages.lock().unwrap();
+        let entries = pages.entries.clone();
+        // It hears of the savepoints around its first change only then, all at once by the last one.
+        pages.savepoints.resize(savepoint + 1, entries);
+        Ok(())
+    }
+
+    fn release(&self, savepoint: usize, _host: &mut dyn HostStatement) -> Result<(), CallError> {
+        self.pages.lock().unwrap().savepoints.truncate(savepoint);
+        Ok(())
+    }
+
+    fn roll_back_to(&self, savepoint: usize) {
+        let mut pages = self.pages.lock().unwrap();
+        pages.savepoints.truncate(savepoint + 1);
+        pages.entries = pages.savepoints.last().cloned().unwrap_or_default();
+    }
+}
+
+impl Modules for Ledger {
+    fn declare(&self, request: &ModuleRequest<'_>) -> Result<Option<ModuleTable>, Text> {
+        let is_known = request.module.eq_ignore_case(&text("ledger"));
+        Ok(is_known.then(|| ModuleTable {
+            handle: self.handle(),
+            declaration: Arc::new(declaration()),
+            is_writable: true,
+            row_key: None,
+        }))
+    }
+}

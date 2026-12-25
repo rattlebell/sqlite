@@ -1,55 +1,12 @@
 import { repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 import { writeCondition, writeSearched, writeSearchTerm } from './conditions.mjs';
-import { buildScope, writeQuery, writeSource } from './statements.mjs';
+import { buildSource, mergeScopes } from './scopes.mjs';
+import { writeQuery } from './statements.mjs';
 
-// Queries made from a seed over several tables of tables.mjs. A source is { alias, scope }, where scope is that of
-// statements.mjs with the alias in front of each name. A new form of an ON is a function that gets the random numbers,
-// the scope of the source it joins, and that of the sources before it, and its entry in constraints.
-
-const names = /"[^"]*"|'[^']*'|\w+/gu;
-
-// The expression of an index with the alias in front of each column in it.
-const qualify = (expression, alias, columns) =>
-{
-  return expression.replaceAll(names, (name) => (columns.includes(name) ? `${alias}.${name}` : name));
-};
-
-const buildSource = (random, { tables, encoding, statement }, place) =>
-{
-  const table = random.pickFrom(tables);
-  const scope = buildScope(table, encoding);
-  const alias = `s${place}`;
-  const known = [...scope.columns, ...table.keys];
-  const qualifyAll = (expressions) => expressions.map((expression) => qualify(expression, alias, known));
-
-  return {
-    alias: alias,
-    names: scope.columns,
-    written: writeSource(random, { table: `${table.name} AS ${alias}`, indexes: scope.indexes }),
-    scope: {
-      ...scope,
-      table: alias,
-      columns: qualifyAll(scope.columns),
-      searched: qualifyAll(scope.searched),
-      filters: qualifyAll(scope.filters),
-      statement: statement,
-    },
-  };
-};
-
-const mergeScopes = (random, scopes) =>
-{
-  const merge = (part) => scopes.flatMap((scope) => scope[part]);
-
-  return {
-    ...scopes[0],
-    table: random.pickFrom(scopes).table,
-    columns: merge('columns'),
-    searched: merge('searched'),
-    filters: merge('filters'),
-  };
-};
+// Queries made from a seed over several tables of tables.mjs, each a source of scopes.mjs. A new form of an ON is a
+// function that gets the random numbers, the scope of the source it joins, and that of the sources before it, and its
+// entry in terms.
 
 const writeLink = (random, joined, before) =>
 {
@@ -107,9 +64,10 @@ const joinSource = (random, source, before) =>
 // A query over two or more of the tables, or over one of them several times.
 export const buildJoin = (random, { tables, sourceCount }, encoding) =>
 {
-  const parts = { tables: tables, encoding: encoding, statement: { hasFault: false } };
+  const shared = { encoding: encoding, statement: { hasFault: false } };
   const count = 2 + random.pickBelow(sourceCount - 1);
-  const [first, ...others] = Array.from({ length: count }, (_, i) => buildSource(random, parts, i + 1));
+  const [first, ...others] = Array.from({ length: count }, (_, i) =>
+    buildSource(random, { ...shared, table: random.pickFrom(tables), alias: `s${i + 1}` }));
   let from = ` FROM ${first.written}`;
   let before = { names: first.names, scope: first.scope };
 
