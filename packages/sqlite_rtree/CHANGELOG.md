@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__sqlite_rtree` in each release, the newes
 
 ### Features
 
-- add the package rattlebell__sqlite_rtree (#60)
+- add the package rattlebell__sqlite_rtree (#65)

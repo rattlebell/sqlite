@@ -10,8 +10,8 @@ import { isPicked, repeatByWeight } from '../random.mjs';
 // - writeShapeChange(): some of these columns with new values, each as [name, value].
 // - writeShapeTerm(): a term of a WHERE clause over them, { column, operator, value }.
 //
-// A statement has the forms that tests/sqlite_rtree/src/support.rt runs over a virtual table: a WHERE of terms joined
-// by AND, results that are columns, and constants to assign.
+// A statement has the forms that tests/sqlite_planner/src/support/virtual_tables.rt runs over a virtual table: a WHERE of
+// terms joined by AND, results that are columns, and constants to assign.
 
 const MOST_ROWS = 20;
 // The ids from 1 on that statements ask for.
