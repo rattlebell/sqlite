@@ -389,11 +389,14 @@ limit. Beside them:
   where the planner finds the rows by their INTEGER PRIMARY KEY, and a RAISE outside a trigger in a column of a view that
   the query does not read. Beside a constant that decides an AND or an OR they are taken as in SQLite, but for an
   aggregate over the rows of an INSERT, an UPDATE, a DELETE, or a RETURNING, as in
-  `UPDATE t SET b = 1 WHERE (SELECT 0 AND count(t.a) FROM u)`, for one within an argument of another aggregate, and in
-  the ON of a LEFT JOIN that is an inner one because of WHERE, as in
-  `SELECT max(b) FROM t LEFT JOIN u ON 1 + (0 AND count(*)) WHERE x = 1`. The other way round, what an alias brings
-  into an argument of a function behind a LEFT, RIGHT, or FULL JOIN is taken here with such a constant beside it, as in
-  `SELECT 1 OR (1, 2) AS n FROM t LEFT JOIN json_each(n)`, where SQLite computes both sides and refuses it.
+  `UPDATE t SET b = 1 WHERE (SELECT 0 AND count(t.a) FROM u)`, for one within an argument of another aggregate, and for
+  any of these faults in the ON of an outer join that is an inner one because of WHERE, or in the arguments of a function
+  behind such a join, as in `SELECT max(b) FROM t LEFT JOIN u ON 1 + (0 AND count(*)) WHERE x = 1` and in
+  `SELECT 1 FROM t RIGHT JOIN json_each(1 OR (1, 2)) WHERE t.a = 1`. The other way round, two faults are taken here
+  where SQLite computes both sides and refuses them: one that an alias brings along with such a constant into an argument
+  of a function behind a LEFT, RIGHT, or FULL JOIN, as in `SELECT 1 OR (1, 2) AS n FROM t LEFT JOIN json_each(n)`, and
+  one beside an alias of 0 where the whole of a WHERE or of an ON is an AND, as in
+  `SELECT 0 AS n FROM t WHERE n AND (1, 2)`.
 - **A foreign key that names `sqlite_master`** hinders no change of the schema here. With `PRAGMA foreign_keys` on, SQLite
   refuses with `foreign key mismatch` each one that removes a row there or writes a column of the key.
 - **A fault that ADD COLUMN raises while it judges a row** keeps its message in a program that computes the check itself.
