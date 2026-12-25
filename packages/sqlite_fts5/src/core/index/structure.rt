@@ -2,16 +2,21 @@
 
 //! The record of the structure: the segments of the index by the levels of their merges.
 
+use std::collections::BTreeSet;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__sqlite_format::Varint;
 
+use crate::core::declaration::{ContentKind, TableDefinition};
 use crate::core::failure::{Corruption, Failure};
 use crate::core::index::numbers::{read_size, read_varint};
 use crate::core::store::{BlockId, IndexStore, LeafNumber, SegmentId};
 
 /// The most segments and the most levels there can be. `FTS5_MAX_SEGMENT`.
 pub const MAX_SEGMENTS: usize = 2000;
+
+/// The most levels that a structure gets for a merge of all segments. `FTS5_MAX_LEVEL`.
+const MAX_LEVELS_TO_OPTIMIZE: usize = 64;
 
 /// What stands behind the cookie of a record whose segments have origins. `FTS5_STRUCTURE_V2`.
 const ORIGINS_MARK: [u8; 4] = [0xff, 0, 0, 1];
@@ -91,6 +96,16 @@ impl Structure {
         Ok(Structure::read(&record).ok_or(Corruption::Structure)?)
     }
 
+    /// Reads the record to change the segments after it. A segment that stands there twice is damage then, since a
+    /// merge would read what it writes itself.
+    pub fn load_to_change(store: &mut dyn IndexStore) -> Result<Structure, Failure> {
+        let structure = Structure::load(store)?;
+        if structure.used_ids().len() != structure.segment_count() {
+            return Err(Corruption::Structure.into());
+        }
+        Ok(structure)
+    }
+
     /// Writes the record.
     pub fn save(&self, store: &mut dyn IndexStore) -> Result<(), Failure> {
         Ok(store.write_block(BlockId::STRUCTURE, self.write())?)
@@ -156,6 +171,89 @@ impl Structure {
     pub fn segment_count(&self) -> usize {
         self.levels.iter().map(|level| level.segments.len()).sum()
     }
+
+    fn used_ids(&self) -> BTreeSet<SegmentId> {
+        self.levels.iter().flat_map(|level| &level.segments).map(|segment| segment.id).collect()
+    }
+
+    /// The lowest id that no segment has. `fts5AllocateSegid`.
+    pub fn free_id(&self) -> Result<SegmentId, Failure> {
+        if self.segment_count() >= MAX_SEGMENTS {
+            return Err(Failure::Full);
+        }
+        let used = self.used_ids();
+        let mut ids = (1..=MAX_SEGMENTS as u32).filter_map(SegmentId::new);
+        ids.find(|id| !used.contains(id)).ok_or(Failure::Full)
+    }
+
+    /// Moves segments to a lower level once a level got a new one, so that each level holds segments of about one
+    /// size: the new one, where the next level below with a segment has one that is as large, or else those behind it
+    /// that are no larger. `fts5StructurePromote`.
+    pub fn promote(&mut self, number: usize) {
+        let Some(newest) = self.levels[number].segments.last() else { return };
+        let size = newest.leaf_count();
+        let below = self.levels[..number].iter().rposition(|level| !level.segments.is_empty());
+        let largest_below = below.and_then(|below| {
+            let largest = self.levels[below].segments.iter().map(Segment::leaf_count).max()?;
+            Some((below, largest))
+        });
+        match largest_below {
+            Some((below, largest)) if largest >= size => self.promote_to(below, largest),
+            _ => self.promote_to(number, size),
+        }
+    }
+
+    /// Moves the segments behind a level into it, from the newest one, up to the first with more than `most_leaves`.
+    /// `fts5StructurePromoteTo`.
+    fn promote_to(&mut self, target: usize, most_leaves: u32) {
+        for number in target + 1..self.levels.len() {
+            if self.levels[number - 1].merging > 0 || self.levels[number].merging > 0 {
+                return;
+            }
+            while let Some(segment) = self.levels[number].segments.pop() {
+                if segment.leaf_count() > most_leaves {
+                    self.levels[number].segments.push(segment);
+                    return;
+                }
+                self.levels[target].segments.insert(0, segment);
+            }
+        }
+    }
+
+    /// The structure for a merge of every segment into one: all of them on a level of their own, unless one level has
+    /// them already, or all but the one that a merge of that level writes. `None` where there is nothing to do.
+    /// `fts5IndexOptimizeStruct`.
+    pub fn to_optimize(&self) -> Option<Structure> {
+        let count = self.segment_count();
+        let has_all = |level: &Level| {
+            let own_count = level.segments.len();
+            own_count > 0 && (own_count == count || own_count + 1 == count && level.merging == own_count)
+        };
+        match self.levels.iter().find(|level| has_all(level)) {
+            _ if count == 0 => None,
+            Some(level) if count == 1 && level.segments[0].origins.tombstone_pages == 0 => None,
+            Some(_) => Some(self.clone()),
+            None => {
+                let segments = self.levels.iter().rev().flat_map(|level| level.segments.iter().cloned()).collect();
+                let mut levels = vec![Level::default(); self.levels.len().min(MAX_LEVELS_TO_OPTIMIZE - 1)];
+                levels.push(Level { merging: 0, segments });
+                Some(Structure { levels, ..self.clone() })
+            }
+        }
+    }
+}
+
+/// Makes the index one without a segment. Its blocks have to be gone. The cookie is that of the settings, which stay.
+/// `sqlite3Fts5IndexReinit`.
+pub fn reinitialize(store: &mut dyn IndexStore, definition: &TableDefinition, cookie: u32) -> Result<(), Failure> {
+    let next_origin = u64::from(has_tombstones(definition));
+    store.write_block(BlockId::AVERAGES, Vec::new())?;
+    Structure { cookie, next_origin, ..Structure::default() }.save(store)
+}
+
+/// Whether the segments of a table note their deleted rows as tombstones. `bContentlessDelete`.
+pub(crate) fn has_tombstones(definition: &TableDefinition) -> bool {
+    matches!(definition.content, ContentKind::Contentless { deletes: true, .. })
 }
 
 impl Segment {
