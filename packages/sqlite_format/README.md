@@ -2,8 +2,10 @@
 
 The [file format of SQLite 3](https://sqlite.org/fileformat2.html) for Rattle: the database header, varints, records
 with their key order and collations, the encodings of texts, and the pages of trees, overflow chains, the freelist, and
-the pointer map, as functions over bytes and values. It does no IO. Bytes that break the format are an `Err`, never a
-panic, and no error holds content of a database.
+the pointer map, as functions over bytes and values. It also holds what SQLite looks for in the bytes of a text, such as
+white space and quotes: a rule of this kind that more than one package needs stands here, since the core of each may
+name this package alone. It does no IO. Bytes that break the format are an `Err`, never a panic, and no error holds
+content of a database.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -122,10 +124,12 @@ Texts, which may be damaged, so that no function refuses one:
 - `until_nul(text)`: the text up to its first NUL, where a C string ends.
 - `is_space(byte)`: whether a byte is white space to SQLite, with the vertical tab. `without_leading_spaces(text)` is the
   text behind it.
-- `begins_with(text, start)`: whether a text begins with another one, whatever the case of A to Z.
+- `without_start(text, start) -> Option<&[u8]>`: what stands behind the start of a text, whatever the case of A to Z.
+  `begins_with(text, start)` is whether it has that start.
+- `is_name_byte(byte)`: whether a name without quotes can hold a byte.
 - `unquote(text) -> Option<(Vec<u8>, usize)>`: what the quotes at the start of a text hold, and how many bytes they take
   with it. `is_quote(byte)` tells the four that can open, and one that nothing closes holds the rest.
-  `doubled(text, quote)` writes each quote in a text twice, as it stands between two of them.
+  `in_quotes(text, quote)` puts a text between two of them, from which `unquote` takes it out again.
 
 Pages:
 
