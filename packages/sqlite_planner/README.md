@@ -10,15 +10,15 @@ so can the lines of a plan. Treat them as you treat the statement and the schema
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
-This version plans a query over up to 64 stored tables, with every kind of join but RIGHT and FULL JOIN, by rowids, by
-indexes, and by the key of a table WITHOUT ROWID, as SQLite chooses, and what needs no table. More tables are the error
-`TooManyTables`. Where SQLite does, a join fills an [automatic index](https://sqlite.org/optoverview.html#autoindex)
-over a table that has no useful one, and a Bloom filter that spares it searches for keys that a table lacks. A query can
-gather its rows by aggregates, GROUP BY, HAVING, and DISTINCT. It plans INSERT, UPDATE, and DELETE over a stored table,
-with every index, constraint, and conflict clause, with ON CONFLICT and RETURNING, with its triggers, and with foreign
-keys and their actions where the connection enforces them. It plans an UPDATE with one stored table behind FROM, an
-INSERT into a view with INSTEAD OF triggers, and one into a virtual table. It plans every CREATE, DROP, and ALTER TABLE,
-REINDEX, ANALYZE, VACUUM, and EXPLAIN of all these. ANALYZE writes `sqlite_stat1` alone, as a build of SQLite without
+This version plans a query over up to 64 stored tables, with every kind of join, by rowids, by indexes, and by the key
+of a table WITHOUT ROWID, as SQLite chooses, and what needs no table. More tables are the error `TooManyTables`. Where
+SQLite does, a join fills an [automatic index](https://sqlite.org/optoverview.html#autoindex) over a table that has no
+useful one, and a Bloom filter that spares it searches for keys that a table lacks. A query can gather its rows by
+aggregates, GROUP BY, HAVING, and DISTINCT. It plans INSERT, UPDATE, and DELETE over a stored table, with every index,
+constraint, and conflict clause, with ON CONFLICT and RETURNING, with its triggers, and with foreign keys and their
+actions where the connection enforces them. It plans an UPDATE with one stored table behind FROM, an INSERT into a view
+with INSTEAD OF triggers, and one into a virtual table. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE,
+VACUUM, and EXPLAIN of all these. ANALYZE writes `sqlite_stat1` alone, as a build of SQLite without
 `SQLITE_ENABLE_STAT4` does. Everything else is an `Err` of the kind `Unsupported`, which names what is missing: of a
 query, a window, a compound, and a query within it, of a change, UPDATE and DELETE of a view or of a virtual table,
 several tables or a query behind the FROM of an UPDATE, and any FROM of an UPDATE within a trigger.
@@ -223,6 +223,11 @@ statement reads, and it is filled the first time that its loop begins, in a trig
 nor this package bounds its rows, nor the time to fill it. It is an ephemeral tree of `sqlite_vm` like every other one,
 and `PRAGMA automatic_index = OFF` goes without it. Its columns count among the 1,000,000 expressions that
 `sqlite_schema` allows a statement, since that counts each column of a table wherever the table is joined.
+
+A RIGHT or a FULL JOIN keeps the key of each row on its right that found a match, in an ephemeral tree of `sqlite_vm`
+too, and goes over those rows once more behind all loops. Neither SQLite nor this package bounds how many keys that are.
+What is done with a row stands in the program once, and both passes call it. Of several such joins only the last one
+searches by WHERE in its second pass, so a program holds WHERE twice at most for that.
 
 The Bloom filters of a statement have 1,000,000,000 bytes at most, all together, and one has no more than half of what
 the others left. SQLite gives each a byte for a row that the statistics speak of, from 10,000 to 10,000,000, so a

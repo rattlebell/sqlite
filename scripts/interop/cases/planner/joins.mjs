@@ -224,6 +224,26 @@ const starStatements = [2, 4, 6, 8].flatMap((count) => {
   ];
 });
 
+// Only a scan of a whole dimension costs more in a star, not the way over the sides of an OR.
+const starOfSides = {
+  name: 'a star whose dimension is found by an OR',
+  setup: [
+    'CREATE TABLE fact(a INTEGER, b, PRIMARY KEY (a DESC)) WITHOUT ROWID',
+    'CREATE TABLE d(a, b INTEGER PRIMARY KEY, c)',
+    'CREATE INDEX da ON d(a)',
+    'INSERT INTO fact VALUES (1, 2), (2, 3), (3, 1)',
+    'INSERT INTO d VALUES (1, 1, 1), (2, 2, 1), (1, 3, 2), (NULL, 4, 3)',
+    ...writeStatistics([['d', null, '8']]),
+  ],
+  statements: [
+    'd3.b < f.b OR d3.b = 3', 'd3.b < f.b OR d3.b = f.b', 'd3.b < f.b OR d3.a = f.a', 'd3.b < f.b',
+  ].flatMap((found) => [
+    `SELECT d1.b, d3.b FROM d AS d1 JOIN fact AS f ON f.b < d1.b JOIN d AS d3 ON (${found}) JOIN d AS d4 ON d4.b = f.a`,
+    `SELECT d1.b, d3.b FROM d AS d1, fact AS f, d AS d3, d AS d4 WHERE f.a + 1 <= d1.b AND d4.b = f.a AND (${found})`,
+    `SELECT f.b FROM fact AS f, d AS d1, d AS d2, d AS d3 WHERE d1.b = f.a AND d2.b = f.b AND (${found})`,
+  ]),
+};
+
 const buildCounts = (factCounts, dimensionCount) => [
   ['fact', 'f1i', factCounts[0]],
   ['fact', 'f23i', factCounts[1]],
@@ -848,9 +868,10 @@ const markedBounds = {
 };
 
 const topics = [
-  innerJoins, joinForms, leftJoins, madeInner, unread, chains, ...stars, orders, rowValues, selfJoins, keyed,
-  specialIndexes, equivalences, equalInAll, failing, manyTables, ...counted, patterns, statedChances, simplifiedEntries,
-  wholeEntries, formerLists, aliases, constantsOfJoins, wholeConditions, settledTests, endedJoins, markedBounds,
+  innerJoins, joinForms, leftJoins, madeInner, unread, chains, ...stars, starOfSides, orders, rowValues, selfJoins,
+  keyed, specialIndexes, equivalences, equalInAll, failing, manyTables, ...counted, patterns, statedChances,
+  simplifiedEntries, wholeEntries, formerLists, aliases, constantsOfJoins, wholeConditions, settledTests, endedJoins,
+  markedBounds,
 ];
 
 export const plannerJoinCases = createPlannerCases(83700, topics);
