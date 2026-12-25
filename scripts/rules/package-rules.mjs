@@ -133,29 +133,30 @@ const packageModules = {
     { path: 'core::sizes', namedPaths: ['core::declaration', 'core::numbers'] },
     { path: 'core::store', namedPaths: [] },
     { path: 'core::tokenizer', namedPaths: [] },
-    {
-      path: 'auxiliary',
-      namedPaths: ['core', 'current_match', 'failure', 'locale', 'open_table', 'shadow', 'storage'],
-    },
+    { path: 'auxiliary', namedPaths: ['core', 'current_match', 'failure'] },
     {
       path: 'current_match',
-      namedPaths: ['core', 'failure', 'lent', 'locale', 'open_table', 'shadow', 'storage'],
+      namedPaths: ['auxiliary', 'core', 'failure', 'lent', 'locale', 'open_table', 'shadow', 'storage'],
     },
     {
       path: 'cursor',
       namedPaths: [
         ...['auxiliary', 'core', 'current_match', 'failure', 'locale', 'open_table', 'plan', 'registry', 'shadow'],
-        'storage',
       ],
     },
     { path: 'failure', namedPaths: ['core'] },
     { path: 'lent', namedPaths: [] },
     { path: 'locale', namedPaths: ['failure'] },
+    {
+      path: 'module',
+      namedPaths: ['auxiliary', 'core', 'open_table', 'plan', 'registry', 'storage', 'table'],
+    },
     { path: 'open_table', namedPaths: ['core', 'lent', 'storage'] },
     { path: 'plan', namedPaths: ['core::declaration', 'core::tokenizer'] },
     { path: 'registry', namedPaths: ['auxiliary', 'core', 'current_match', 'locale', 'open_table'] },
     { path: 'shadow', namedPaths: ['core', 'failure'] },
     { path: 'storage', namedPaths: ['core', 'failure', 'locale', 'shadow'] },
+    { path: 'table', namedPaths: ['cursor', 'open_table', 'plan', 'registry', 'storage'] },
   ],
   sqlite_planner: [
     { path: 'access', namedPaths: ['error', 'plan'] },
