@@ -1,9 +1,11 @@
 //! A connection that prepares, plans, and runs statements over a file of Linux or a database in memory. The tests of
-//! the package and the commands of `interop/planner.rt` run every statement by it. `support/tasks.rt` has what a
-//! statement asks of the connection itself, and `support/created.rt` what a test finds in a database.
+//! the package and the commands of `interop/planner.rt` run every statement by it. `support/tasks.rt` and
+//! `support/vacuum.rt` have what a statement asks of the connection itself, and `support/created.rt` what a test finds
+//! in a database.
 
 mod created;
 mod tasks;
+mod vacuum;
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -22,10 +24,13 @@ use rattlebell__sqlite_vm::{
 };
 use sqlite_schema_tests::support::{writable, TestConnection};
 use sqlite_test_support::databases::{new_database, try_open_btree};
+use sqlite_test_support::files::read_file;
 use sqlite_test_support::pages::{geometry, page, schema_format};
 use sqlite_vm_tests::support::{
     connecting, define_main, push_emit, push_emit_entry, push_walk, register_at, row_of, table_in, Rows, READING,
 };
+
+use vacuum::DatabaseFile;
 
 /// Where the main database of `PlannedConnection::in_memory` stands.
 pub const MAIN_PATH: &str = "/main";
@@ -124,6 +129,10 @@ pub struct PlannedConnection {
     machine: Machine,
     /// Where the files of the databases stand.
     vfs: SharedVfs,
+    /// The file of each database but the temporary one.
+    files: BTreeMap<DatabaseId, DatabaseFile>,
+    /// How many queries stand on a row.
+    reader_count: usize,
     /// The encoding of every database.
     encoding: TextEncoding,
     /// Whether the transaction that is open changed a schema.
@@ -135,29 +144,42 @@ pub struct PlannedConnection {
 impl PlannedConnection {
     /// Over a file of Linux, with the settings of the shell of SQLite.
     pub fn open(path: &str) -> Result<PlannedConnection, Failure> {
-        let mut connection = PlannedConnection::over(Arc::new(LinuxVfs), path, TextEncoding::Utf8)?;
+        let mut connection = PlannedConnection::over(Arc::new(LinuxVfs), path, new_in(TextEncoding::Utf8))?;
         connection.schema.settings.is_defensive = true;
         Ok(connection)
     }
 
     /// Over an empty database in memory.
     pub fn in_memory(encoding: TextEncoding) -> PlannedConnection {
-        PlannedConnection::over(Arc::new(MemoryVfs::new(1, 0)), MAIN_PATH, encoding).unwrap()
+        PlannedConnection::in_memory_as(new_in(encoding))
+    }
+
+    /// Over an empty database in memory, whose first change makes it the new one given.
+    pub fn in_memory_as(new_database: NewDatabase) -> PlannedConnection {
+        PlannedConnection::over(Arc::new(MemoryVfs::new(1, 0)), MAIN_PATH, new_database).unwrap()
     }
 
     /// A further connection, over the file at `path` where those of this connection stand: `MAIN_PATH` is the main
     /// database of `in_memory`, and any other path one that a statement can attach. `encoding` is that of an empty one.
     pub fn open_beside(&self, path: &str, encoding: TextEncoding) -> PlannedConnection {
-        PlannedConnection::over(Arc::clone(&self.vfs), path, encoding).unwrap()
+        PlannedConnection::over(Arc::clone(&self.vfs), path, new_in(encoding)).unwrap()
     }
 
-    /// `encoding` is that of a database that is empty.
-    fn over(vfs: SharedVfs, path: &str, encoding: TextEncoding) -> Result<PlannedConnection, Failure> {
-        let mut main = open_trees(&vfs, path, encoding)?;
-        let encoding = stored_encoding(&mut main).map_err(VmError::Btree)?.unwrap_or(encoding);
+    /// The bytes of a file that stands where those of this connection do.
+    pub fn file(&self, path: &str) -> Vec<u8> {
+        read_file(&*self.vfs, path)
+    }
+
+    /// `new_database` is what a file without a page becomes.
+    fn over(vfs: SharedVfs, path: &str, new_database: NewDatabase) -> Result<PlannedConnection, Failure> {
+        let mut main = open_trees(&vfs, path, new_database)?;
+        let encoding = stored_encoding(&mut main).map_err(VmError::Btree)?.unwrap_or(new_database.encoding);
+        let main_file = DatabaseFile { vfs: Arc::clone(&vfs), path: path.to_string() };
         let mut connection = PlannedConnection {
             machine: Machine::new(Arc::clone(&vfs), main, MachineSettings::default()),
             vfs,
+            files: BTreeMap::from([(DatabaseId::MAIN, main_file)]),
+            reader_count: 0,
             encoding,
             has_changed_schema: false,
             schema: TestConnection::with_schema(&[]),
@@ -261,7 +283,9 @@ impl PlannedConnection {
         };
         let statement = self.machine.prepare(Arc::new(program));
         assert_eq!(self.machine.step(statement), Ok(Step::Row), "{}", query);
+        self.reader_count += 1;
         job(self);
+        self.reader_count -= 1;
         self.machine.finalize(statement).unwrap();
     }
 
@@ -424,9 +448,13 @@ pub fn empty_connection() -> PlannedConnection {
     PlannedConnection::in_memory(TextEncoding::Utf8)
 }
 
-/// The trees of a file, which becomes a database in `encoding` where it is empty.
-fn open_trees(vfs: &SharedVfs, path: &str, encoding: TextEncoding) -> Result<Btree, VmError> {
-    let new_database = NewDatabase { encoding, ..new_database(geometry(4096, 0), AutoVacuum::Off) };
+/// A new database as SQLite makes it without a pragma, but for its encoding.
+fn new_in(encoding: TextEncoding) -> NewDatabase {
+    NewDatabase { encoding, ..new_database(geometry(4096, 0), AutoVacuum::Off) }
+}
+
+/// The trees of a file, which becomes `new_database` where it is empty.
+fn open_trees(vfs: &SharedVfs, path: &str, new_database: NewDatabase) -> Result<Btree, VmError> {
     try_open_btree(Arc::clone(vfs), path, new_database).map_err(|error| VmError::Btree(error.into()))
 }
 
@@ -462,8 +490,9 @@ fn header_of(row: &[Value], encoding: TextEncoding) -> SchemaHeader {
     let [Value::Integer(cookie), Value::Integer(format), Value::Integer(page_count)] = *row else {
         panic!("no header: {:?}", row);
     };
-    // An empty database has the format 0, and takes the newest one with its first table.
-    let format = if format == 0 { 4 } else { format as u32 };
+    // A database without a page takes the newest format with its header. One behind a VACUUM without a table has 0,
+    // which tells the next table to write a format.
+    let format = if page_count == 0 { 4 } else { format as u32 };
     SchemaHeader { cookie: cookie as u32, format: schema_format(format), encoding, page_count: page_count as u32 }
 }
 
