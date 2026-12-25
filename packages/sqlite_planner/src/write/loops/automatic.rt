@@ -1,0 +1,60 @@
+#![dialect(Rust)]
+
+//! The filling of an automatic index. `constructAutomaticIndex` in `where.c`.
+
+use rattlebell__sqlite_vm::{BloomFilterId, Direction, IndexCursor, IndexSource, Instruction, Label};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::loops::{AutomaticIndex, IndexPath, LevelPlan};
+use crate::plan::select::SelectPlan;
+use crate::write::expression::Jump;
+use crate::write::key::key_of;
+use crate::write::record::entry_affinities;
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::TableRow;
+
+/// How many bytes the Bloom filter of such an index has, however many rows are expected.
+const FILTER_BYTES: usize = 10_000;
+
+impl RoutineWriter<'_> {
+    /// Fills the index from the rows of the table, the first time that the loop begins in each run of the routine, and
+    /// its Bloom filter with the keys. An empty table ends the loops around it too, by going to `no_rows`, but for a
+    /// LEFT JOIN. `prepare` of `sqlite_schema` counts every column of each source, so the instructions for the entries
+    /// need no bound of their own.
+    pub(crate) fn fill_automatic_index(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        (path, automatic): (&IndexPath<SelectPlan>, &AutomaticIndex<SelectPlan>),
+        no_rows: Label,
+    ) -> Result<(IndexCursor, Option<BloomFilterId>), PlanError> {
+        let AutomaticIndex { bound, conditions, has_filter, .. } = automatic;
+        let key_length = path.fixed_count();
+        let column_count = bound.index.entry_terms().count();
+        let tree = self.code.ephemeral_index(key_of(bound)?);
+        let index = self.code.index_cursor(IndexSource::Ephemeral(tree), column_count);
+        let (each_row, next_row, filled) = (self.code.label(), self.code.label(), self.code.label());
+        self.code.push(Instruction::Once { to: filled });
+        let mut filter = None;
+        if *has_filter {
+            self.note_filter(level)?;
+            filter = Some(self.new_filter(FILTER_BYTES, key_length));
+        }
+        let (cursor, direction) = (self.cursor_on(&level.table)?, Direction::Forwards);
+        let if_empty = if level.left_join.is_some() { filled } else { no_rows };
+        self.code.push(Instruction::Rewind { cursor, direction, if_empty });
+        self.code.place(each_row);
+        let row = TableRow::at(&level.table, cursor)?;
+        self.scope.put_source(level.source, row.clone());
+        conditions.iter().try_for_each(|condition| self.jump(condition, Jump::unless_true(next_row)))?;
+        let values = self.write_sound_entry(&row, bound, column_count, next_row)?;
+        if let Some(filter) = filter {
+            let key = values.part(0, key_length).ok_or(PlanErrorKind::Inconsistent)?;
+            self.code.push(Instruction::AddToFilter { filter, key });
+        }
+        self.put_entry(index, values, Some(entry_affinities(&level.table, bound)));
+        self.code.place(next_row);
+        self.code.push(Instruction::Step { cursor, direction, to: each_row });
+        self.code.place(filled);
+        Ok((index, filter))
+    }
+}
