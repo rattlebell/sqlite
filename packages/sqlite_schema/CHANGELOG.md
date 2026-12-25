@@ -95,6 +95,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `Environment` has the field `is_within_statement`, `false` for a statement of the application. With `true`, as for
     the SQL of a virtual table, defensive mode keeps no shadow table from the statement. The read of the schema behind
     a plan that a statement carried out takes `true` too.
+  - `Environment` has the field `text`, the `TextSettings` of `sqlite_vm`: what the SQL of a virtual table may use, as
+    its module says. The default is what a statement of the application may.
   - `DatabaseSchema::read` takes the encoding that a database without a page gets with its first change, which was
     always UTF-8.
 
