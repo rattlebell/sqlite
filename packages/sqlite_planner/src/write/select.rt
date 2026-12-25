@@ -2,15 +2,22 @@
 
 //! The instructions of queries. `sqlite3Select` in `select.c` and what it calls.
 
+mod aggregate;
+mod distinct;
+mod groups;
 mod limit;
 mod rows;
+mod sort_key;
 mod sorter;
 
 use rattlebell__sqlite_vm::{CoroutineId, Instruction, Label, RegisterRange, TableCursor};
 
 use crate::error::PlanError;
-use crate::plan::select::{SelectBody, SelectPlan};
+use crate::plan::loops::{LoopPlan, RowDistinction};
+use crate::plan::select::{CorePlan, RowsPlan, SelectBody, SelectPlan};
+use crate::write::loops::LoopLabels;
 use crate::write::routine::RoutineWriter;
+use crate::write::select::limit::RowLimit;
 
 /// Where the rows of a query go. `SelectDest` in `sqliteInt.h`.
 #[derive(Debug, Clone, Copy)]
@@ -31,15 +38,69 @@ impl RoutineWriter<'_> {
         let end = self.code.label();
         let limit = query.limit.as_ref().map(|limit| self.write_limit(limit, end)).transpose()?;
         match &query.body {
-            SelectBody::Core(core) if core.sorted_by.is_empty() => {
-                self.write_loops(&core.loops, |writer, labels| {
-                    writer.emit_row(&core.results, limit, labels, destination)
-                })?;
-            }
-            SelectBody::Core(core) => self.emit_sorted_rows(core, limit, destination)?,
+            SelectBody::Core(core) => self.emit_core(core, limit, destination)?,
             SelectBody::Values { form, rows } => self.emit_constant_rows(*form, rows, limit, end, destination)?,
         }
         self.code.place(end);
+        Ok(())
+    }
+
+    fn emit_core(
+        &mut self,
+        core: &CorePlan,
+        limit: Option<RowLimit>,
+        destination: RowDestination,
+    ) -> Result<(), PlanError> {
+        let sorting = if core.sorted_by.is_empty() { None } else { Some(self.begin_sorting(core, limit)?) };
+        let distinct = core.distinct.as_ref().map(|plan| self.distinct_filter(plan)).transpose()?;
+        // SQLite makes room for the rows of such a query too and never compares its row, so that OFFSET passes over it
+        // before it is computed.
+        let distinct = distinct.filter(|_| !core.rows.is_one_row());
+        if let Some(filter) = distinct {
+            self.reset_distinct(filter);
+        }
+        let give_row = |writer: &mut Self, labels: LoopLabels| match (distinct, &sorting) {
+            (None, None) => writer.emit_row(&core.results, limit, labels, destination),
+            (None, Some(sorting)) => writer.sort_row(core, sorting, None, labels),
+            (Some(filter), _) => {
+                let values = writer.code.registers(core.results.len());
+                writer.write_values(&core.results, values)?;
+                writer.filter_distinct(filter, values, labels.next_row);
+                if let Some(sorting) = &sorting {
+                    return writer.sort_row(core, sorting, Some(values), labels);
+                }
+                writer.skip_offset(limit, labels.next_row);
+                writer.emit_values(values, destination);
+                writer.count_row(limit, labels.end);
+                Ok(())
+            }
+        };
+        match &core.rows {
+            RowsPlan::Loops(loops) => {
+                // SQLite takes the line back together with the set of a DISTINCT that turns out to need none.
+                if !core.distinct.as_ref().is_some_and(|plan| plan.distinction == RowDistinction::Unique) {
+                    self.note_constant_row(loops)?;
+                }
+                self.write_loops(loops, give_row)?;
+            }
+            RowsPlan::Aggregate(group) => self.write_aggregate(group, give_row)?,
+            RowsPlan::Groups(groups) => self.write_groups(groups, give_row)?,
+            RowsPlan::Count(count) => self.write_count(count, give_row)?,
+        }
+        if core.distinct.as_ref().is_some_and(|plan| plan.distinction == RowDistinction::Unknown) {
+            self.statement.lines.note(&[b"USE TEMP B-TREE FOR DISTINCT"])?;
+        }
+        if let Some(sorting) = &sorting {
+            self.emit_sorted_rows(core, sorting, limit, destination)?;
+        }
+        Ok(())
+    }
+
+    /// Notes for EXPLAIN QUERY PLAN that a query without FROM has one row.
+    fn note_constant_row(&mut self, loops: &LoopPlan<SelectPlan>) -> Result<(), PlanError> {
+        if loops.levels.is_empty() {
+            self.statement.lines.note(&[b"SCAN CONSTANT ROW"])?;
+        }
         Ok(())
     }
 

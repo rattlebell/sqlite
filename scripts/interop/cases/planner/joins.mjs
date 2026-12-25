@@ -735,10 +735,41 @@ const endedJoins = {
   ])),
 };
 
+// Of the bounds that an inner loop has, SQLite passes over the mark of the rowid alone that the loop starts from, so an
+// index that holds the value with its mark gives every other one. sqlite3WhereCodeOneLoopStart in wherecode.c.
+const markedBounds = {
+  name: 'bounds with a mark that an index holds',
+  setup: [
+    'CREATE TABLE a(x, y)',
+    'CREATE INDEX plain ON a(y, (abs(x)))',
+    'CREATE INDEX marked ON a(y, (likely(x)))',
+    'CREATE INDEX collated ON a(y, (x COLLATE nocase))',
+    'INSERT INTO a VALUES (-1, 1), (2, 2), (4, 3), (NULL, 4)',
+    'CREATE TABLE b(id INTEGER PRIMARY KEY, z)',
+    'CREATE INDEX bz ON b(z)',
+    'INSERT INTO b VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)',
+  ],
+  statements: ['OFF', 'ON'].flatMap((isReversed) => [
+    `PRAGMA reverse_unordered_selects = ${isReversed}`,
+    ...[
+      ['plain', 'abs(a.x)'], ['plain', 'likely(abs(a.x))'], ['plain', 'abs(a.x) COLLATE nocase'],
+      ['marked', 'a.x'], ['marked', 'likely(a.x)'], ['marked', 'unlikely(likely(a.x))'],
+      ['collated', 'a.x COLLATE nocase'], ['collated', 'likely(a.x COLLATE nocase)'],
+    ].flatMap(([index, value]) => [
+      ...['>', '>=', '<', '<=', '=', 'IS', 'IN'].flatMap((operator) => ['b.id', 'b.z'].map((column) =>
+        `${column} ${operator} ${operator === 'IN' ? `(${value}, 9)` : value}`)),
+      `b.id >= ${value} AND b.id < 5`,
+      `b.id > 1 AND b.id <= ${value}`,
+      `(b.id, b.z) >= (${value}, 2)`,
+      `(b.id, b.z) <= (${value}, 2)`,
+    ].map((condition) => `SELECT b.id FROM a INDEXED BY ${index} CROSS JOIN b WHERE ${condition}`)),
+  ]),
+};
+
 const topics = [
   innerJoins, joinForms, leftJoins, madeInner, unread, chains, ...stars, orders, rowValues, selfJoins, keyed,
   specialIndexes, equivalences, equalInAll, failing, manyTables, ...counted, patterns, statedChances, simplifiedEntries,
-  wholeEntries, formerLists, wholeConditions, settledTests, endedJoins,
+  wholeEntries, formerLists, wholeConditions, settledTests, endedJoins, markedBounds,
 ];
 
 export const plannerJoinCases = createPlannerCases(83700, topics);
