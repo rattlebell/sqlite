@@ -18,15 +18,15 @@ use rattlebell__sqlite_planner::{
     StatementPlan, Statistics,
 };
 use rattlebell__sqlite_schema::{
-    BoundStatement, Catalog, DatabaseSchema, PreparedStatement, SchemaError, SchemaHeader, SchemaRow,
+    BoundStatement, Catalog, DatabaseSchema, PreparedStatement, SchemaError, SchemaHeader, SchemaRow, StatisticsTable,
 };
-use rattlebell__sqlite_vfs::{LinuxVfs, MemoryVfs, SharedVfs};
+use rattlebell__sqlite_vfs::{LinuxVfs, MemoryVfs, OpenMode, SharedVfs};
 use rattlebell__sqlite_vm::{
     CallError, Counters, DatabaseId, DatabaseUse, Direction, HeaderField, Instruction, Machine, MachineSettings,
     Program, ProgramBuilder, RoutineBuilder, StatementId, Step, TransactionAction, VirtualTable, VmError,
 };
 use sqlite_schema_tests::support::{writable, TestConnection};
-use sqlite_test_support::databases::{new_database, try_open_btree};
+use sqlite_test_support::databases::{new_database, try_open_btree, try_open_btree_as};
 use sqlite_test_support::files::read_file;
 use sqlite_test_support::pages::{geometry, in_encoding, page, schema_format};
 use sqlite_vm_tests::support::{
@@ -120,6 +120,8 @@ struct ReadyStatement {
     changes_schema: bool,
     /// Whether it is an ALTER TABLE of a table of the main database.
     alters_main: bool,
+    /// The databases whose statistics it writes.
+    analyzed_databases: Vec<DatabaseId>,
     /// Whether it takes back changes of the transaction, which can be some of the schema.
     rolls_back: bool,
 }
@@ -167,6 +169,13 @@ impl PlannedConnection {
         PlannedConnection::over(Arc::clone(&self.vfs), path, new_in(encoding)).unwrap()
     }
 
+    /// The same for one that may only read the file, which has an encoding.
+    pub fn open_beside_to_read(&self, path: &str) -> PlannedConnection {
+        let (vfs, new_database) = (Arc::clone(&self.vfs), new_in(self.encoding));
+        let main = try_open_btree_as(Arc::clone(&vfs), path, new_database, OpenMode::ReadOnly).unwrap();
+        PlannedConnection::over_trees(vfs, path, main, new_database).unwrap()
+    }
+
     /// The bytes of a file that stands where those of this connection do.
     pub fn file(&self, path: &str) -> Vec<u8> {
         read_file(&*self.vfs, path)
@@ -174,7 +183,17 @@ impl PlannedConnection {
 
     /// `new_database` is what a file without a page becomes.
     fn over(vfs: SharedVfs, path: &str, new_database: NewDatabase) -> Result<PlannedConnection, Failure> {
-        let mut main = open_trees(&vfs, path, new_database)?;
+        let main = open_trees(&vfs, path, new_database)?;
+        PlannedConnection::over_trees(vfs, path, main, new_database)
+    }
+
+    /// The same where `main` are the trees of the file at `path`.
+    fn over_trees(
+        vfs: SharedVfs,
+        path: &str,
+        mut main: Btree,
+        new_database: NewDatabase,
+    ) -> Result<PlannedConnection, Failure> {
         let encoding = stored_encoding(&mut main).map_err(VmError::Btree)?.unwrap_or(new_database.encoding);
         let main_file = DatabaseFile { vfs: Arc::clone(&vfs), path: path.to_string() };
         let mut connection = PlannedConnection {
@@ -332,15 +351,22 @@ impl PlannedConnection {
     }
 
     fn make_ready(&self, statement: &PreparedStatement) -> Result<ReadyStatement, Failure> {
+        let analyzed = match &statement.kind {
+            BoundStatement::Analyze(analyze) => &analyze.databases[..],
+            _ => &[],
+        };
+        // ANALYZE makes the table that it needs.
+        let makes_table = analyzed.iter().any(|known| matches!(known.statistics, StatisticsTable::New { .. }));
         Ok(ReadyStatement {
             compiled: plan(statement, &self.plan_environment())?.compile()?,
             uses_databases: !statement.databases.is_empty(),
-            changes_schema: matches!(statement.kind, BoundStatement::Schema(_)),
+            changes_schema: makes_table || matches!(statement.kind, BoundStatement::Schema(_)),
             // Only ALTER TABLE changes a row of the schema table that is there.
             alters_main: matches!(&statement.kind, BoundStatement::Schema(plan) if plan
                 .databases
                 .iter()
                 .any(|change| change.database == DatabaseId::MAIN && !change.changed_rows.is_empty())),
+            analyzed_databases: analyzed.iter().map(|known| known.database).collect(),
             rolls_back: matches!(
                 statement.kind,
                 BoundStatement::Transaction(TransactionAction::Rollback | TransactionAction::RollbackTo(_))
@@ -374,6 +400,10 @@ impl PlannedConnection {
         } else if done.is_ok() && ready.changes_schema {
             self.read_own_change()
         } else {
+            if done.is_ok() {
+                // `OP_LoadAnalysis`. A ROLLBACK leaves them as they are.
+                ready.analyzed_databases.into_iter().for_each(|database| self.read_statistics(database));
+            }
             Ok(())
         };
         done.and(read)
