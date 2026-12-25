@@ -95,6 +95,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     `sqlite_sequence`. Only `writable_schema` can make either.
   - Of several faulty triggers of an UPDATE or a DELETE the newest one is reported, whatever its time, where a BEFORE
     trigger went first. A fault of the statement itself goes before both, and so does a foreign key that cannot be bound.
+  - In the condition by which the action of a foreign key finds its rows, the value of the parent has the type of its
+    column. So a parent that holds the number 2 in a column without a type keeps a child with the text `'2'`.
 - tell a planner what a change touches (#26)
   - `INSERT INTO a SELECT * FROM b` between tables of one shape is taken where SQLite copies the rows whatever stands
     in the target, also with generated columns, with a HAVING or an ON CONFLICT clause that it does not read then, or
