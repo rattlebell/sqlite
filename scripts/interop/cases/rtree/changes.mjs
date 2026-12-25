@@ -1,11 +1,11 @@
 import { createSessionCases } from '../../planner/random-sessions.mjs';
-import { compareStatement } from '../../planner/sessions.mjs';
+import { compareReadBehind, compareStatement } from '../../planner/sessions.mjs';
 import { isPicked, repeatByWeight } from '../../random.mjs';
 import { buildBoxTable } from '../../rtree/box-tables.mjs';
 import {
   buildFilledTable, TABLE_READS, treePageSizes, writeChange, writeQuery,
 } from '../../rtree/table-statements.mjs';
-import { decodeStatement, encodeStatement } from '../../syntax/questions.mjs';
+import { encodeStatement } from '../../syntax/questions.mjs';
 
 // Sessions of random changes and queries over a table that either sqlite3 or each side for itself has made. Behind each
 // change the rows of the table and the bytes of its shadow tables are compared, and the counters, which tell how often
@@ -34,25 +34,19 @@ const buildDatabase = (random) =>
 
 const compareChange = async (session, statement) =>
 {
-  const { isTaken, differences } = await compareStatement(session, statement);
-  const read = await compareStatement(session, TABLE_READS, { isPlanLeftOut: true });
-  const readDifferences = read.differences.map((difference) => `${decodeStatement(statement)}\n${difference}`);
-  const found = [...differences, ...readDifferences];
+  const compared = await compareStatement(session, statement);
 
-  // Behind a difference the two tables are not the same any more.
-  return { isTaken: isTaken, differences: found, isLast: found.length > 0 };
-};
-
-const compareQuery = async (session, statement) =>
-{
-  const { isTaken, differences } = await compareStatement(session, statement);
-
-  return { isTaken: isTaken, differences: differences, isLast: false };
+  return compareReadBehind(session, {
+    statement: statement,
+    compared: compared,
+    read: TABLE_READS,
+    isPlanLeftOut: true,
+  });
 };
 
 const steps = repeatByWeight([
   [5, { write: writeChange, compare: compareChange }],
-  [3, { write: writeQuery, compare: compareQuery }],
+  [3, { write: writeQuery, compare: compareStatement }],
   [1, { write: (random) => random.pickFrom(transactionStatements), compare: compareChange }],
 ]);
 

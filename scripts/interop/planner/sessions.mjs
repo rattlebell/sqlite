@@ -319,16 +319,38 @@ export const compareStatement = async (
   };
 };
 
+// Runs a read behind a statement, and joins the differences of both: { isTaken, rows, differences, isLast }, where
+// isTaken is that of the statement and rows are those of the read. compared is what compareStatement gave for the
+// statement, which is the same string here as there, and the options are those of compareStatement for the read.
+export const compareReadBehind = async (session, { statement, compared, read, ...options }) =>
+{
+  const { rows, differences: readDifferences } = await compareStatement(session, read, options);
+  const differences = [
+    ...compared.differences,
+    ...readDifferences.map((difference) => `${decodeStatement(statement)}\n${difference}`),
+  ];
+
+  // Behind a difference the two databases are not the same any more.
+  return { isTaken: compared.isTaken, rows: rows, differences: differences, isLast: differences.length > 0 };
+};
+
+// What sqlite3 answers to a question over a file, which the shell then stands on.
+export const askOverFile = async (shell, file, question) =>
+{
+  const answer = await shell.ask(`.open ${file}\n${question}`);
+
+  // A failure names the line of the input that it stands in.
+  return answer.replace(/ near line \d+/u, '');
+};
+
 // The damage in the file of the package, in a list of one text, or of none: where the integrity check of sqlite3 finds
 // something else there than in the file of sqlite3 itself, since a few statements damage that one too. sqlite3 then
 // stands on the file of the package. No transaction may be open in the package.
 export const findDamage = async ({ sqlite }) =>
 {
-  // A failure of the check names the line of the input that it stands in.
-  const checkFile = async (file) =>
-    (await sqlite.ask(`.open ${file}\nPRAGMA integrity_check;`)).replace(/ near line \d+/u, '');
-  const answer = await checkFile(SQLITE_DATABASE);
-  const packageAnswer = await checkFile(PACKAGE_DATABASE);
+  const check = 'PRAGMA integrity_check;';
+  const answer = await askOverFile(sqlite, SQLITE_DATABASE, check);
+  const packageAnswer = await askOverFile(sqlite, PACKAGE_DATABASE, check);
 
   return packageAnswer === answer
     ? []

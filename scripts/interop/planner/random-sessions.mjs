@@ -17,7 +17,7 @@ import { compareStatement, findDamage, openPlannerSession, startDatabase } from 
 // - openSession(bench, commandSet): the session, for a kind that needs more than openPlannerSession opens.
 // - openDatabase(session, { random, database, encoding }): prepares the session for a database that both sides have
 //   open, and gives compareNext(), which runs the next statement and gives { isTaken, differences, isLast }. isLast
-//   ends the statements over the database.
+//   ends the statements over the database, and can be missing where they go on, as in the answer of compareStatement.
 
 // Another seed than 0 tries statements that no run before had: PLANNER_SEED=7 scripts/check-against-sqlite.sh
 const firstSeed = Number(process.env.PLANNER_SEED ?? 0);

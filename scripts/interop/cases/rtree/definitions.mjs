@@ -1,5 +1,5 @@
 import { createSessionCases } from '../../planner/random-sessions.mjs';
-import { compareStatement } from '../../planner/sessions.mjs';
+import { compareReadBehind, compareStatement } from '../../planner/sessions.mjs';
 import { isPicked, repeatByWeight } from '../../random.mjs';
 
 // CREATE VIRTUAL TABLE with random arguments. Behind one that is taken the columns of the table are compared and the
@@ -55,10 +55,13 @@ const compareCreation = async (session, creation) =>
 {
   const created = await compareStatement(session, creation, { adaptFailure: adaptFailure });
   const behind = created.isTaken ? 'PRAGMA table_info(r); SELECT * FROM r; DROP TABLE r; ' : '';
-  const read = await compareStatement(session, `${behind}SELECT name, sql FROM sqlite_schema`, { isPlanLeftOut: true });
-  const differences = [...created.differences, ...read.differences.map((difference) => `${creation}\n${difference}`)];
 
-  return { isTaken: created.isTaken, differences: differences, isLast: differences.length > 0 };
+  return compareReadBehind(session, {
+    statement: creation,
+    compared: created,
+    read: `${behind}SELECT name, sql FROM sqlite_schema`,
+    isPlanLeftOut: true,
+  });
 };
 
 export const rtreeDefinitionCases = createSessionCases([

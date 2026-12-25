@@ -1,5 +1,5 @@
 import { createSessionCases } from '../../planner/random-sessions.mjs';
-import { compareStatement } from '../../planner/sessions.mjs';
+import { compareReadBehind, compareStatement } from '../../planner/sessions.mjs';
 import { isPicked, repeatByWeight } from '../../random.mjs';
 import { buildBoxTable } from '../../rtree/box-tables.mjs';
 import { withExtendedCode, withoutMessageOfOtherRow } from '../../rtree/failures.mjs';
@@ -100,16 +100,32 @@ const openDatabase = async (session, { random, database: { table } }) =>
   return async () =>
   {
     const isChange = waiting.length === 0 && !isPicked(random, 3);
-    const statement = waiting.shift() ?? (isChange ? writeChange(random, table) : writeQuery(random, table));
-    const compared = await compareStatement(session, encodeStatement(statement), { adaptFailure: adaptFailure });
-    const read = isChange ? await compareStatement(session, TABLE_READS, { isPlanLeftOut: true }) : { differences: [] };
-    const found = [...compared.differences, ...read.differences.map((difference) => `${statement}\n${difference}`)];
+    const text = waiting.shift() ?? (isChange ? writeChange(random, table) : writeQuery(random, table));
+    const statement = encodeStatement(text);
+    const compared = await compareStatement(session, statement, { adaptFailure: adaptFailure });
+
+    if (!isChange)
+    {
+      return { ...compared, isLast: compared.differences.length > 0 };
+    }
+
+    const changed = await compareReadBehind(session, {
+      statement: statement,
+      compared: compared,
+      read: TABLE_READS,
+      isPlanLeftOut: true,
+    });
+
+    if (changed.isTaken)
+    {
+      return changed;
+    }
+
     // Where a change fails, sqlite3 still writes the nodes that it holds, and the package none of them. The statement
     // is undone on either side, but total_changes() and last_insert_rowid() tell of it from then on.
-    const isUndone = isChange && !compared.isTaken;
-    const differences = isUndone ? found.filter((difference) => !isOfCounters(difference)) : found;
+    const differences = changed.differences.filter((difference) => !isOfCounters(difference));
 
-    return { isTaken: compared.isTaken, differences: differences, isLast: isUndone || differences.length > 0 };
+    return { isTaken: false, differences: differences, isLast: true };
   };
 };
 

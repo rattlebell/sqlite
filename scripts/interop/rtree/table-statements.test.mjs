@@ -32,6 +32,21 @@ test('leaves no part of a statement without its text', () =>
   }
 });
 
+// sqlite3 and the package refuse a malformed statement alike, so the comparison would not tell of one.
+test('begins every statement with whole words', () =>
+{
+  const alternative = '( OR (ABORT|ROLLBACK|FAIL|IGNORE|REPLACE))?';
+  const beginning = new RegExp(
+    `^(CREATE VIRTUAL TABLE r |INSERT${alternative} INTO r\\(|UPDATE${alternative} r SET |DELETE FROM r( |$)|SELECT )`,
+    'u',
+  );
+
+  for (const text of buildTexts(7))
+  {
+    assert.match(text, beginning);
+  }
+});
+
 test('has no term beside an equality of the same column', () =>
 {
   for (const text of buildTexts(6))

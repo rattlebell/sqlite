@@ -1,3 +1,4 @@
+import { writeAlternative } from '../planner/sql-parts.mjs';
 import { isPicked, repeatByWeight } from '../random.mjs';
 
 // The statements that fill, change, and read a table over a tree, whatever stands in its rows. The table is r, and
@@ -20,9 +21,6 @@ const ID_LIMIT = 150;
 export const treePageSizes = repeatByWeight([[6, 512], [2, 1024], [1, 4096]]);
 
 const auxiliaryValues = ['NULL', '7', '-1.5', "'some text'", "'é€😀'", "''", "x'0102'", '9223372036854775807'];
-const conflictClauses = repeatByWeight([
-  [12, ''], [2, ' OR ABORT'], [2, ' OR FAIL'], [1, ' OR ROLLBACK'], [4, ' OR IGNORE'], [6, ' OR REPLACE'],
-]);
 
 const writeId = (random) =>
 {
@@ -90,7 +88,7 @@ const writeInsert = (random, table) =>
 {
   const count = random.pickFrom([1, 1, 1, 2, MOST_ROWS]);
 
-  return writeInsertOfRows(random, table, { clause: random.pickFrom(conflictClauses), count: count });
+  return writeInsertOfRows(random, table, { clause: writeAlternative(random, 2), count: count });
 };
 
 // The id is left out, or the rowid stands for it, and not every other column has a value.
@@ -104,7 +102,7 @@ const writeShortInsert = (random, table) =>
   ];
   const [names, values] = [0, 1].map((i) => row.map((entry) => entry[i]).join(', '));
 
-  return `INSERT${random.pickFrom(conflictClauses)} INTO r(${names}) VALUES (${values})`;
+  return `INSERT${writeAlternative(random, 2)} INTO r(${names}) VALUES (${values})`;
 };
 
 // Rows of the table once more, with new ids.
@@ -126,7 +124,7 @@ const writeUpdate = (random, table) =>
   ])().map(([name, value]) => `${name} = ${value}`);
   const where = isPicked(random, 2) ? ` WHERE ${idColumn} = ${writeId(random)}` : writeWhere(random, table);
 
-  return `UPDATE${random.pickFrom(conflictClauses)} r SET ${assignments.join(', ')}${where}`;
+  return `UPDATE${writeAlternative(random, 2)} r SET ${assignments.join(', ')}${where}`;
 };
 
 const writeDelete = (random, table) =>
