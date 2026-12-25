@@ -1,0 +1,186 @@
+#![dialect(Rust)]
+
+//! `snippet`: the part of a text that shows best what a query matches in it.
+
+use std::collections::BTreeSet;
+use std::ops::ControlFlow;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_functions::{out_of_memory, text_value};
+use rattlebell__sqlite_vm::{integer_of, CallError, SubtypedValue};
+
+use crate::auxiliary::highlight::{Highlighter, Marks};
+use crate::auxiliary::{column_argument, text_argument, wrong_argument_count, MatchContext};
+use crate::core::tokenizer::Token;
+use crate::current_match::PhraseInstance;
+use crate::failure::damaged;
+
+/// The most tokens a snippet has.
+const MOST_TOKENS: i64 = 64;
+
+/// `snippet(table, column, open, close, ellipsis, token_count)`: so many tokens of the column, or for a column below 0
+/// of the best one, with marks around what the query matches. `fts5SnippetFunction`.
+pub(crate) fn snippet(
+    context: &mut MatchContext<'_>,
+    arguments: &[SubtypedValue],
+) -> Result<SubtypedValue, CallError> {
+    let [column, open, close, ellipsis, token_count] = arguments else {
+        return Err(wrong_argument_count("snippet"));
+    };
+    if context.phrase_count() == 0 {
+        // SQLite asks for a byte for each phrase, and takes the answer to none for a lack of memory.
+        return Err(out_of_memory());
+    }
+    let encoding = context.function_context().encoding;
+    let column = column_argument(column, encoding);
+    let ellipsis = text_argument(ellipsis, encoding);
+    let token_count = integer_of(token_count.value.as_value_ref(), encoding).clamp(0, MOST_TOKENS) as usize;
+
+    let best = find_best(context, column, token_count)?;
+    let text = context.column_text(best.column)?;
+    let size = context.column_size(Some(best.column))?;
+    let Some(text) = text else { return Ok(Value::Null.into()) };
+    let (open, close) = (text_argument(open, encoding), text_argument(close, encoding));
+    let end = best.start + token_count;
+    // SQLite takes no tokens from the first one on for all of the text.
+    let window = (end > 0).then_some(best.start..end);
+
+    let mut highlighter =
+        Highlighter::over(context, best.column, &text, Marks { open: &open, close: &close }, window)?;
+    if best.start > 0 {
+        highlighter.append(&ellipsis);
+    }
+    highlighter.run(context)?;
+    if end as i64 >= size {
+        highlighter.copy_rest();
+    } else {
+        highlighter.append(&ellipsis);
+    }
+    text_value(highlighter.output.into(), &context.function_context())
+}
+
+/// A place for the snippet.
+struct Candidate {
+    column: usize,
+    /// The number of its first token.
+    start: usize,
+    /// How much it tells, 0 for nothing.
+    score: i64,
+}
+
+/// The place with the highest score, of several the first one, or the start of the column where none has any.
+fn find_best(
+    context: &mut MatchContext<'_>,
+    wanted: Option<usize>,
+    token_count: usize,
+) -> Result<Candidate, CallError> {
+    let instances = context.instances()?;
+    let mut best = Candidate { column: wanted.unwrap_or(0), start: 0, score: 0 };
+    for column in (0..context.column_count()).filter(|column| wanted.is_none_or(|wanted| wanted == *column)) {
+        let mut sentences = SentenceFinder::default();
+        let text = context.column_text(column)?;
+        let locale = context.column_locale(column)?;
+        if let Some(text) = &text {
+            context.tokenize(text, locale.as_deref(), &mut |token| sentences.take(text, token))?;
+        }
+        let size = context.column_size(Some(column))?;
+
+        let before = instances.partition_point(|instance| instance.column < column);
+        let through = instances.partition_point(|instance| instance.column <= column);
+        let column_instances = &instances[before..through];
+        for instance in column_instances {
+            let offset = instance.offset;
+            if offset as i64 > size {
+                return Err(damaged());
+            }
+            let window = window_from(column_instances, offset, token_count);
+            if let Some(last) = window.last() {
+                let end = last.offset + context.phrase_size(last.phrase);
+                let start = centred_start(offset, end, token_count, size);
+                best.replace_by(Candidate { column, start, score: score_of(window) });
+            }
+            let sentence = sentences.start_before(offset).filter(|_| size > token_count as i64);
+            if let Some(start) = sentence {
+                let bonus = if start == 0 { 120 } else { 100 };
+                let score = score_of(window_from(column_instances, start, token_count)) + bonus;
+                best.replace_by(Candidate { column, start, score });
+            }
+        }
+    }
+    Ok(best)
+}
+
+impl Candidate {
+    fn replace_by(&mut self, other: Candidate) {
+        if other.score > self.score {
+            *self = other;
+        }
+    }
+}
+
+/// The instances that begin within `token_count` tokens from `start` on, of those of one column.
+fn window_from(instances: &[PhraseInstance], start: usize, token_count: usize) -> &[PhraseInstance] {
+    let before = instances.partition_point(|instance| instance.offset < start);
+    let through = instances.partition_point(|instance| instance.offset < start + token_count);
+    &instances[before..through]
+}
+
+/// 1000 for each phrase, and 1 for each time it stands there again. `fts5SnippetScore`.
+fn score_of(window: &[PhraseInstance]) -> i64 {
+    let mut seen = BTreeSet::new();
+    window.iter().map(|instance| if seen.insert(instance.phrase) { 1000 } else { 1 }).sum()
+}
+
+/// Where a snippet begins that has the tokens from `first` up to `end` in its middle, as far as the column of `size`
+/// tokens lets it. The end of `fts5SnippetScore`.
+fn centred_start(first: usize, end: usize, token_count: usize, size: i64) -> usize {
+    let (first, end, token_count) = (first as i64, end as i64, token_count as i64);
+    let start = first - (token_count - (end - first)) / 2;
+    let start = if start + token_count > size { size - token_count } else { start };
+    start.max(0) as usize
+}
+
+/// Finds the tokens that begin a sentence: the first one, and each behind a `.` or a `:` with white space between.
+/// `Fts5SFinder`.
+#[derive(Default)]
+struct SentenceFinder {
+    token_count: usize,
+    /// The numbers of those tokens.
+    starts: Vec<usize>,
+    /// Up to where the text was searched for its last byte that is no white space, and the place of that one. So the
+    /// tokens of `trigram` in a long blank do not each go back over it.
+    searched: usize,
+    last_visible: Option<usize>,
+}
+
+impl SentenceFinder {
+    /// `fts5SentenceFinderCb`.
+    fn take(&mut self, text: &[u8], token: Token<'_>) -> ControlFlow<()> {
+        if !token.is_colocated {
+            if self.token_count == 0 || self.ends_sentence_before(text, token.start) {
+                self.starts.push(self.token_count);
+            }
+            self.token_count += 1;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn ends_sentence_before(&mut self, text: &[u8], start: usize) -> bool {
+        let start = start.min(text.len());
+        if start < self.searched {
+            (self.searched, self.last_visible) = (0, None);
+        }
+        let is_visible = |byte: &u8| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
+        if let Some(place) = text[self.searched..start].iter().rposition(is_visible) {
+            self.last_visible = Some(self.searched + place);
+        }
+        self.searched = start;
+        self.last_visible.is_some_and(|place| place + 1 < start && matches!(text[place], b'.' | b':'))
+    }
+
+    /// The start of the sentence that a token stands in, unless it is that token.
+    fn start_before(&self, token: usize) -> Option<usize> {
+        let through = self.starts.partition_point(|start| *start <= token);
+        self.starts[..through].last().copied().filter(|start| *start < token)
+    }
+}

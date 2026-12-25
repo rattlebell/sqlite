@@ -128,9 +128,14 @@ of date, or a constant needs it and the crate's rule lacks `const_eval = True`".
 by a test, or compute it in a function. It leaves a crate undecided too at a text of more than 65,536 bytes in one
 `const`: split such a text into two.
 
+The log shows the same fault for a closure that names no type for its parameter and gets a constant slice in more than
+one call, such as `asked(&[(TERM, LESS)])` beside `asked(&[(TERM, EQUAL)])`. So write the type of the parameter, as in
+`|constraints: &[Constraint]|`.
+
 A program that reaches `downcast` on a `Box<dyn Any>` gets no verdict either, because the library of Rattle holds that
 method unproved. The log names it as `alloc::object::unproved`. `downcast_ref` and `downcast_mut` are proved, so borrow
-the value through one of them.
+the value through one of them. The value is no `Arc`, for which the log says "no proof can be generated yet for `Any`":
+keep a value of its own type, such as a `String` or a struct.
 
 Nor does it prove that another crate reads a public field of a struct that recurs, such as a node of a tree, and has a
 private field beside it. The log names "a field of another crate's struct that has private ones". So the fields of such

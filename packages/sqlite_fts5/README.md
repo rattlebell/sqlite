@@ -1,9 +1,11 @@
 # @rattlebell/sqlite_fts5
 
 [FTS5](https://sqlite.org/fts5.html), the full text search of SQLite 3, for Rattle: the module `fts5` for the virtual
-tables of `sqlite_vm`, with the tokenizers of SQLite, and with the tokenizers and the auxiliary functions that a program
-adds. Its tables have the shadow tables of SQLite, so each of the two reads and writes what the other wrote. It parses
-no SQL of its own: what it does to its shadow tables runs as statements of the connection.
+tables of `sqlite_vm`, with the tokenizers and the auxiliary functions of SQLite, `bm25`, `highlight`, `snippet`, and
+`fts5_get_locale`, and with those that a program adds. Its tables have the shadow tables of SQLite, so each of the two
+reads and writes what the other wrote. It parses no SQL of its own: what it does to its shadow tables runs as statements
+of the connection. Beside it stands the module `fts5vocab`, whose tables show the terms of a table of FTS5, by column,
+by term, or by instance.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -16,14 +18,20 @@ use rattlebell__sqlite_fts5::Fts5;
 
 let fts5 = Fts5::new();
 let names: Vec<String> = fts5.modules().iter().map(|module| module.name().to_string()).collect();
-assert_eq!(names, ["fts5"]);
+assert_eq!(names, ["fts5", "fts5vocab"]);
 ```
 
 ## API
 
 - `Fts5` is FTS5 for one connection. `modules` gives what the connection registers, `add_tokenizer` adds a tokenizer
   that the option `tokenize` can name, and `add_function` an `AuxiliaryFunction`, which gets a `MatchContext`. Both also
-  reach the modules that were given out before. A name replaces the same one, whatever the case of A to Z.
+  reach the modules that were given out before. A name replaces the same one, whatever the case of A to Z, also one of
+  SQLite: a `bm25` of the program is then the default of the column `rank` too. `add_function` refuses a name that no
+  function of SQL can have, with the `DefinitionError` of `sqlite_functions`, and keeps nothing of it.
+- `Fts5::register_functions` registers the functions of SQL in a `FunctionRegistry`: `fts5_locale`, `fts5_insttoken`,
+  `fts5_source_id`, and each auxiliary function by its name, so that a statement which names one compiles. Without a
+  table of FTS5 as its first argument such a one fails with `unable to use function … in the requested context`. A
+  function that the program registered under the name of an auxiliary one stays.
 - `Tokenizer` is the trait of what makes tokens of a text: `tokenize` hands each `Token` to a `TokenSink`, which can
   break off, and `serves` says whether an index over its tokens answers `LIKE` or `GLOB`, a `PatternOperator`. A token
   with `is_colocated` stands at the place of the one before it, as a synonym. `TokenizeReason` says what the tokens are
@@ -43,8 +51,10 @@ derives, since it holds the statement of the machine that calls the function, bo
   has to hold stands in the README of `sqlite_vm`, under "What the compiler of a connection has to hold".
 - **The statements of a table run without the defensive setting**, whatever the connection has, since they write the
   shadow tables that this setting keeps from every other statement.
-- **One `Fts5` for each connection**, whose `modules` it registers. A blob of `fts5_locale()` is known by random bytes
-  that belong to one `Fts5`.
+- **One `Fts5` for each connection**, whose `modules` and functions it registers. A blob of `fts5_locale()` is known by
+  random bytes that belong to one `Fts5`.
+- **`register_functions` again after each `add_function`**, since the name of a new function is known to the registry
+  only then. A second call changes nothing else.
 
 ## What a caller can rest on
 
@@ -70,20 +80,27 @@ derives, since it holds the statement of the machine that calls the function, bo
 
 - `last_insert_rowid()` after a DELETE in a table with `contentless_delete=1` can be the id of another block of the
   index than in SQLite, as this package saves the structure of the index at once.
+- `total_changes()` can be higher than in SQLite: by 1 after each change of a setting, whose number a statement writes
+  here into the structure of the index, and by the rows that a read in the middle of a transaction writes out.
 - A blob of `fts5_locale()` that a table without `locale=1` meets while it takes a row out is read as its text. SQLite
   takes the random bytes of the blob for text there, and leaves the terms of the row in the index.
 - A table without a column whose shadow tables exist already is told that it has no column, and not that they exist.
-- **Damage in the index** is an error in a few places where SQLite reads on behind it: a position list that ends within
-  a number, a column that the table does not have where a query over some columns reads it with `detail=column`, a
-  segment that is named twice, one without a valid id or with a last leaf and no first one, pages of a doclist index out
-  of order, a leaf that names a place in its header or behind its content for its first term, a term that ends behind
-  the content of its leaf, one without a row before the next term of its leaf, a next term on an earlier leaf, and a
-  position list that goes on over the next term of its leaf, or over a row or a term which begins on a later leaf. A
-  step to a later row does not read the lists between, so it can pass damage that the integrity check finds.
+- **Damage in the index** is an error in a few places where SQLite reads on behind it: a column that the table does not
+  have where a query over some columns reads it with `detail=column`, a segment that is named twice, one without a valid
+  id or with a last leaf and no first one, pages of a doclist index out of order, a leaf that names a place in its
+  header or behind its content for its first term, a term that ends behind the content of its leaf, one without a row
+  before the next term of its leaf, a next term on an earlier leaf, and a position list that goes on over the next term
+  of its leaf, or over a row or a term which begins on a later leaf. A step to a later row does not read the lists
+  between, so it can pass damage that the integrity check finds, and it ends behind the last leaf that the structure
+  names, where SQLite can go on to the leaf that such a list made it read.
+- **A position list that ends within a number** ends before it, or is an error where a query over some columns, or one
+  for a prefix, reads it. SQLite takes the bytes behind the list for the rest of the number, which gives a place that
+  the row does not have, or an error.
 - **A column that the table does not have**, which only damage can name, is the last column of the table in
   `phrase_columns`, where SQLite gives the number from the index. With `detail=column` both give that number.
 - **Damage in the tombstones** of a table with `contentless_delete` is an error of a delete that reads it: a page
-  shorter than its header and 32 slots, and a rowid that stands there twice.
+  shorter than its header and 32 slots, and a rowid that stands there twice. More pages than memory has room for are
+  damage too, where SQLite is `out of memory`.
 - **The tombstones of a segment** grow to 256 MiB, or to 8 times what they took before where that is more. A delete that
   needs more is refused as full, where SQLite tries more pages without an end.
 - **The tokens that one query matches** take up to 256 MiB of memory where it holds them: in a table with `tokendata`,
@@ -93,13 +110,24 @@ derives, since it holds the statement of the machine that calls the function, bo
   ahead of the row, and for a prefix in descending order with `detail=none`.
 - **`ORDER BY rank` with a function of SQL alone**, such as `abs()`, fails with `no such function`, where SQLite sorts
   by it. Such a function sees only the number of the cursor, so it ranks nothing.
+- **The last bits of `bm25`** can be others, since it takes the real nearest to each logarithm, and SQLite the one that
+  the C library gives. With glibc 2.39 about one weight of a phrase in 1600 differs.
+- `snippet` without a query is `out of memory` as in SQLite, but with the result code 1 and not 7.
+- **A scan of `fts5vocab` that the index changes under** ends with `query aborted`, as in SQLite, but with the extended
+  code 516 in place of 4. It also ends so where another read of the transaction writes out rows that waited.
+- **An empty term**, which a tokenizer can give, is always NULL in `fts5vocab`. SQLite has an empty text for it once a
+  join begins the scan again.
+- **A term outside the main index**, which only damage puts among its terms, ends a scan of `fts5vocab`. SQLite goes on
+  behind some of them.
 - **A page size above 65516** counts as 65516. SQLite writes leaves there whose size does not go into their header, and
   cannot read them again.
 
-## What is left out so far
+## What is left out
 
-The auxiliary functions `bm25`, `highlight`, `snippet`, and `fts5_get_locale`, the functions `fts5_locale`
-and `fts5_insttoken`, and the module `fts5vocab`.
+- FTS3 and FTS4, which have shadow tables of another kind.
+- The function `fts5`, which hands the C interface to an extension. `Fts5` takes the tokenizers and functions of a
+  program itself.
+- `fts5_decode`, `fts5_expr`, and the other functions for debugging, which only a test build of SQLite has.
 
 ## License
 

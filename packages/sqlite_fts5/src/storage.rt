@@ -45,6 +45,8 @@ pub struct Storage {
     has_partial_row: bool,
     /// `nRead`.
     blocks_read: Cell<i64>,
+    /// How often this connection gave the index other segments, whatever came of it.
+    segment_changes: u64,
 }
 
 impl Storage {
@@ -73,8 +75,16 @@ impl Storage {
     ) -> Result<Storage, CallError> {
         let loaded = Some(LoadedSettings::load(host, &definition, None)?);
         let waiting = WaitingWrites::new(definition.detail);
-        let blocks_read = Cell::default();
-        Ok(Storage { definition, mark, loaded, totals: None, waiting, has_partial_row: false, blocks_read })
+        Ok(Storage {
+            definition,
+            mark,
+            loaded,
+            totals: None,
+            waiting,
+            has_partial_row: false,
+            blocks_read: Cell::default(),
+            segment_changes: 0,
+        })
     }
 
     /// Drops the shadow tables. `sqlite3Fts5DropAll`.
@@ -116,7 +126,7 @@ impl Storage {
     }
 
     /// The settings as the database has them now, with what another connection changed. It writes nothing, other than
-    /// `open_query`. `sqlite3Fts5IndexLoadConfig`.
+    /// `query`. `sqlite3Fts5IndexLoadConfig`.
     pub(crate) fn current_settings(&mut self, host: &mut dyn HostStatement) -> Result<Settings, CallError> {
         Ok(self.load_structure(host)?.1.settings)
     }
@@ -124,6 +134,13 @@ impl Storage {
     /// How many blocks of the index this connection read so far. `sqlite3Fts5IndexReads`.
     pub(crate) fn blocks_read(&self) -> i64 {
         self.blocks_read.get()
+    }
+
+    /// A number that is another one once this connection flushed, merged, emptied, or rolled back the index, after
+    /// which a walk over its segments cannot go on. A row that only waits in memory leaves it. SQLite compares the
+    /// pointer to its structure, which it drops then (`sqlite3Fts5StructureTest`).
+    pub(crate) fn segment_changes(&self) -> u64 {
+        self.segment_changes
     }
 
     /// Changes a setting by a special INSERT, whose name is in UTF-8. What waits is written first.
@@ -188,6 +205,8 @@ impl Storage {
         if self.waiting.is_empty() {
             return Ok(());
         }
+        // A new segment comes, and a merge or a secure delete can change the old ones, up to where a failure stops it.
+        self.segment_changes += 1;
         let written = self.write_segment(host);
         match &written {
             Ok(()) => self.waiting.clear(),
@@ -214,16 +233,25 @@ impl Storage {
     /// Merges segments up to about `page_count` pages, or all of them bit by bit for a negative number.
     /// `sqlite3Fts5StorageMerge`.
     pub fn merge(&mut self, page_count: i32, host: &mut dyn HostStatement) -> Result<(), CallError> {
-        self.flush_index(host)?;
-        let (_, loaded) = self.load_structure(host)?;
-        self.with_index(host, |index| merge(index, &self.definition, &loaded.settings, page_count)).map(drop)
+        self.rewrite_segments(host, |index, definition, settings| merge(index, definition, settings, page_count))
     }
 
     /// Merges all segments into one. `sqlite3Fts5StorageOptimize`.
     pub fn optimize(&mut self, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        self.rewrite_segments(host, optimize)
+    }
+
+    /// Writes out what waits, and runs an operation of the core that puts other segments in the place of those that are
+    /// there then. It counts as a change whatever it answers, also where it fails halfway.
+    fn rewrite_segments(
+        &mut self,
+        host: &mut dyn HostStatement,
+        operation: impl FnOnce(&mut dyn IndexStore, &TableDefinition, &Settings) -> Result<bool, Failure>,
+    ) -> Result<(), CallError> {
         self.flush_index(host)?;
         let (_, loaded) = self.load_structure(host)?;
-        self.with_index(host, |index| optimize(index, &self.definition, &loaded.settings)).map(drop)
+        self.segment_changes += 1;
+        self.with_index(host, |index| operation(index, &self.definition, &loaded.settings)).map(drop)
     }
 
     /// Forgets what is in memory and not written, for a savepoint that is undone: a savepoint is preceded by a flush.
@@ -232,6 +260,8 @@ impl Storage {
         self.totals = None;
         self.loaded = None;
         self.waiting.clear();
+        // The savepoint can take back segments that a flush or a merge wrote since.
+        self.segment_changes += 1;
     }
 
     /// The same for a whole transaction, with which a row that was half written is gone too.
@@ -246,9 +276,22 @@ impl Storage {
         if self.has_partial_row { Err(CallError::failed("fts5 tokenizer error")) } else { Ok(()) }
     }
 
-    /// The index as a query reads it: the structure for `view`. A table with `tokendata` writes first what waits,
-    /// since a query of it reads the segments alone.
-    pub fn open_query(&mut self, host: &mut dyn HostStatement) -> Result<Structure, CallError> {
+    /// Runs an operation of the core that begins a read of the index, with a view of it as it stands now: the segments,
+    /// and what waits. `open_query` comes first, since it can write out what waits, after which only a view with the
+    /// structure that it answers shows those rows.
+    pub fn query<Answer>(
+        &mut self,
+        host: &mut dyn HostStatement,
+        operation: impl FnOnce(&mut dyn IndexStore, &IndexView<'_>) -> Result<Answer, Failure>,
+    ) -> Result<Answer, CallError> {
+        let structure = self.open_query(host)?;
+        let view = self.view(&structure);
+        self.with_index(host, |index| operation(index, &view))
+    }
+
+    /// The structure of the segments as a query reads them. A table with `tokendata` writes first what waits, since a
+    /// query of it reads the segments alone.
+    fn open_query(&mut self, host: &mut dyn HostStatement) -> Result<Structure, CallError> {
         if self.definition.has_token_data {
             self.flush_index(host)?;
         }
@@ -256,7 +299,7 @@ impl Storage {
     }
 
     /// What the core reads for a query, together with what waits.
-    pub fn view<'a>(&'a self, structure: &'a Structure) -> IndexView<'a> {
+    fn view<'a>(&'a self, structure: &'a Structure) -> IndexView<'a> {
         IndexView {
             structure,
             pending: Some(&self.waiting.terms),
