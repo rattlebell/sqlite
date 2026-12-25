@@ -120,6 +120,12 @@ Texts, which may be damaged, so that no function refuses one:
 - `first_characters_and_tails(content, count)`: the first characters, where every byte of a tail belongs to what stands
   before it, also at the start.
 - `until_nul(text)`: the text up to its first NUL, where a C string ends.
+- `is_space(byte)`: whether a byte is white space to SQLite, with the vertical tab. `without_leading_spaces(text)` is the
+  text behind it.
+- `begins_with(text, start)`: whether a text begins with another one, whatever the case of A to Z.
+- `unquote(text) -> Option<(Vec<u8>, usize)>`: what the quotes at the start of a text hold, and how many bytes they take
+  with it. `is_quote(byte)` tells the four that can open, and one that nothing closes holds the rest.
+  `doubled(text, quote)` writes each quote in a text twice, as it stands between two of them.
 
 Pages:
 
