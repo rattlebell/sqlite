@@ -5,9 +5,10 @@
 use std::cmp::Ordering;
 
 use crate::core::failure::{Corruption, Failure};
-use crate::core::index::doclist_index::DoclistIndexReader;
-use crate::core::index::leaf::HEADER_LENGTH;
-use crate::core::index::segment_reader::{SegmentReader, Source};
+use crate::core::index::doclist::index::DoclistIndexReader;
+use crate::core::index::keys::shared_length;
+use crate::core::index::leaf::{LeafTerm, HEADER_LENGTH};
+use crate::core::index::segment_reader::SegmentReader;
 use crate::core::index::structure::Segment;
 use crate::core::index::view::IndexView;
 use crate::core::store::IndexStore;
@@ -27,12 +28,9 @@ pub enum Seek {
 
 /// Where a term was found on a leaf, or the one behind it.
 struct FoundTerm {
-    /// How many bytes it shares with the term that was looked for, which the leaf does not repeat.
-    shared: usize,
-    /// Where the rest of it stands.
-    start: usize,
-    end: usize,
-    /// Where the term begins, and where the footer goes on behind it.
+    /// Its place. What it shares is that with the term that was looked for.
+    term: LeafTerm,
+    /// Where it begins, and where the footer goes on behind it.
     offset: usize,
     footer_offset: usize,
 }
@@ -55,24 +53,54 @@ impl SegmentReader {
         term: &[u8],
         seek: Seek,
     ) -> Result<SegmentReader, Failure> {
-        let mut reader = SegmentReader::over(segment, view.definition.detail);
+        SegmentReader::find(store, view, segment, term, seek, None)
+    }
+
+    /// Reads the term behind the one this reader found in `segment`, and no other. It shares the leaf with this one
+    /// where both terms stand on one, since a leaf can have thousands, and a query can keep a reader on each of them.
+    pub(crate) fn at_next_term(
+        &self,
+        store: &mut dyn IndexStore,
+        view: &IndexView<'_>,
+        segment: &Segment,
+    ) -> Result<SegmentReader, Failure> {
+        // A doclist that goes on behind its leaf is the last one there, so the next term is the first of a later leaf.
+        let is_last_on_leaf = self.leaf().is_some_and(|leaf| self.doclist_end > leaf.content_end());
+        if is_last_on_leaf {
+            return SegmentReader::behind_leaf_of(store, view, segment, &self.term);
+        }
+        let next = [&self.term[..], &[0]].concat();
+        SegmentReader::find(store, view, segment, &next, Seek::OneFrom, Some(self))
+    }
+
+    /// Looks for a term, given a reader that can stand on the leaf where it is.
+    fn find(
+        store: &mut dyn IndexStore,
+        view: &IndexView<'_>,
+        segment: &Segment,
+        term: &[u8],
+        seek: Seek,
+        known: Option<&SegmentReader>,
+    ) -> Result<SegmentReader, Failure> {
+        let detail = view.definition.detail;
+        let Some(leaves) = segment.leaves else { return Ok(SegmentReader::without_entries(detail)) };
+        let mut reader = SegmentReader::over(segment, leaves, detail);
         reader.is_one_term = seek != Seek::EachFrom;
-        let Some(leaves) = segment.leaves else { return Ok(reader) };
         // Before the first key stands the first leaf, and so does a key whose leaf a merge has taken out.
         let indexed = store.find_leaf_at_or_before(segment.id, term)?;
         let named = indexed.and_then(|indexed| indexed.leaf).filter(|leaf| *leaf >= leaves.first);
         let has_doclist_index = named.is_some() && indexed.is_some_and(|indexed| indexed.has_doclist_index);
-        let number = named.unwrap_or(leaves.first).number();
+        let number = named.unwrap_or(leaves.first);
 
-        reader.leaf_number = number - 1;
-        reader.read_next_leaf(store)?;
+        reader.next_leaf = known.filter(|known| known.leaf_number == Some(number)).and_then(|known| known.leaf.clone());
+        reader.read_leaf(store, number)?;
         let is_range = matches!(seek, Seek::OneFrom | Seek::EachFrom);
         reader.find_on_leaf(store, term, is_range)?;
         if reader.is_at_end() || !reader.is_one_term {
             return Ok(reader);
         }
         let is_descending = seek == Seek::TermDescending;
-        if has_doclist_index && reader.term_place.leaf == number {
+        if has_doclist_index && reader.term_place.is_some_and(|place| place.leaf == number) {
             reader.open_doclist_index(store, is_descending)?;
         }
         if is_descending {
@@ -88,20 +116,21 @@ impl SegmentReader {
         segment: &Segment,
         term: &[u8],
     ) -> Result<SegmentReader, Failure> {
-        let mut reader = SegmentReader::over(segment, view.definition.detail);
+        let detail = view.definition.detail;
+        let Some(leaves) = segment.leaves else { return Ok(SegmentReader::without_entries(detail)) };
+        let mut reader = SegmentReader::over(segment, leaves, detail);
         reader.is_one_term = true;
         let Some(indexed) = store.find_leaf_after(segment.id, term)? else { return Ok(reader) };
         // SQLite looks for a leaf 0, which is not there.
-        let leaf = indexed.leaf.ok_or(Corruption::Leaf { segment: segment.id, leaf: 0 })?;
-        reader.leaf_number = leaf.number() - 1;
-        reader.read_next_leaf(store)?;
+        let number = indexed.leaf.ok_or(Corruption::Leaf { segment: segment.id, leaf: 0 })?;
+        reader.read_leaf(store, number)?;
         let Some(leaf) = &reader.leaf else { return Ok(reader) };
         let first_term = leaf.first_term_offset();
         if first_term > leaf.content_end() {
             return Err(Corruption::Unnamed.into());
         }
-        reader.list_offset = first_term;
-        reader.read_term(store, 0)?;
+        let term = leaf.whole_term_at(first_term);
+        reader.read_term(store, term)?;
         if indexed.has_doclist_index {
             reader.open_doclist_index(store, false)?;
         }
@@ -111,10 +140,11 @@ impl SegmentReader {
     /// Opens the doclist index that stands with the leaf of the term, unless the doclist ends on that leaf, since then
     /// it belongs to a later term. `fts5SegIterLoadDlidx`.
     fn open_doclist_index(&mut self, store: &mut dyn IndexStore, is_descending: bool) -> Result<(), Failure> {
-        let Source::Segment { id, .. } = self.source else { return Ok(()) };
+        let (Some(segment), Some(term_place)) = (self.segment(), self.term_place) else { return Ok(()) };
         let Some(leaf) = &self.leaf else { return Ok(()) };
-        if self.term_place.leaf != self.leaf_number || self.doclist_end >= leaf.content_end() {
-            self.doclist_index = Some(DoclistIndexReader::open(store, id, self.term_place.leaf, is_descending)?);
+        if self.leaf_number != Some(term_place.leaf) || self.doclist_end >= leaf.content_end() {
+            let index = DoclistIndexReader::open(store, segment.id, term_place.leaf, is_descending)?;
+            self.doclist_index = Some(index);
         }
         Ok(())
     }
@@ -131,19 +161,15 @@ impl SegmentReader {
             self.leaf = None;
             return Ok(());
         };
-        let length = leaf.bytes().len();
-        if found.end > length || found.end == found.start {
+        let LeafTerm { shared, start, end } = found.term;
+        if end > leaf.bytes().len() || end == start {
             return Err(self.damage());
         }
-        self.term = [&term[..found.shared], &leaf.bytes()[found.start..found.end]].concat();
+        self.term = [&term[..shared], &leaf.bytes()[start..end]].concat();
         self.footer_offset = found.footer_offset;
-        self.doclist_end = length + 1;
-        if found.footer_offset < length {
-            let distance = leaf.size_at(found.footer_offset);
-            self.footer_offset += distance.length;
-            self.doclist_end = found.offset + distance.value as usize;
-        }
-        self.begin_doclist(store, found.end)
+        self.doclist_end = found.offset;
+        self.read_doclist_end();
+        self.begin_doclist(store, end)
     }
 
     /// Goes over the terms of the leaf, and compares of each what it does not share with the one before.
@@ -156,15 +182,11 @@ impl SegmentReader {
         if offset > bytes.len() {
             return Err(self.damage());
         }
-        let mut start = offset;
-        // How many bytes of the term the one on the leaf begins with, and how many it shares with the one before.
+        let mut found = leaf.whole_term_at(offset);
+        // How many bytes of the term the one on the leaf begins with.
         let mut matched = 0;
-        let mut shared = 0;
         loop {
-            let length = leaf.size_at(start);
-            start += length.length;
-            let end = start + length.value as usize;
-            let found = FoundTerm { shared, start, end, offset, footer_offset };
+            let LeafTerm { shared, start, end } = found;
             // One that shares less with the one before than that did with the term is greater, one that shares more is
             // still less.
             let mut order = if shared < matched { Ordering::Greater } else { Ordering::Less };
@@ -174,10 +196,10 @@ impl SegmentReader {
             if shared == matched {
                 let rest = &bytes[start..end];
                 order = rest.cmp(&term[matched..]);
-                matched += rest.iter().zip(&term[matched..]).take_while(|(own, other)| own == other).count();
+                matched += shared_length(rest, &term[matched..]);
             }
             if order == Ordering::Equal || order == Ordering::Greater && is_range {
-                return Ok(Search::Found(found));
+                return Ok(Search::Found(FoundTerm { term: found, offset, footer_offset }));
             }
             if order == Ordering::Greater {
                 return Ok(Search::Missing);
@@ -192,9 +214,7 @@ impl SegmentReader {
             if offset >= bytes.len() {
                 return Err(self.damage());
             }
-            let size = leaf.size_at(offset);
-            shared = size.value as usize;
-            start = offset + size.length;
+            found = leaf.term_at(offset);
         }
     }
 
@@ -206,20 +226,11 @@ impl SegmentReader {
             if leaf.is_termless() {
                 continue;
             }
-            let first = leaf.size_at(leaf.content_end());
-            let offset = first.value as usize;
+            let (offset, footer_offset) = (self.doclist_end, self.footer_offset);
             if !(HEADER_LENGTH..leaf.content_end()).contains(&offset) {
                 return Err(self.damage());
             }
-            let length = leaf.size_at(offset);
-            let start = offset + length.length;
-            return Ok(Some(FoundTerm {
-                shared: 0,
-                start,
-                end: start + length.value as usize,
-                offset,
-                footer_offset: leaf.content_end() + first.length,
-            }));
+            return Ok(Some(FoundTerm { term: leaf.whole_term_at(offset), offset, footer_offset }));
         }
     }
 }

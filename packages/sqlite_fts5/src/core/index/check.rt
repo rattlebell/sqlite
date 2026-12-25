@@ -2,12 +2,14 @@
 
 //! The integrity check of the index: whether its parts agree with each other and with the text of the rows.
 
-use crate::core::declaration::Detail;
+use std::collections::BTreeSet;
+
+use crate::core::declaration::{Detail, TableDefinition};
 use crate::core::failure::{Corruption, Failure};
-use crate::core::index::doclist_index::DoclistIndexReader;
-use crate::core::index::leaf::Leaf;
+use crate::core::index::doclist::index::DoclistIndexReader;
+use crate::core::index::keys::{key, starts_in_indexes};
+use crate::core::index::leaf::{leaf_number, load_leaf, Leaf, LeafTerm};
 use crate::core::index::merged::{MergedReader, Terms};
-use crate::core::index::segment_reader::load_leaf;
 use crate::core::index::structure::Segment;
 use crate::core::index::tombstones::Tombstones;
 use crate::core::index::view::IndexView;
@@ -18,20 +20,50 @@ use crate::core::store::{BlockId, IndexStore, LeafNumber, SegmentId};
 /// Checks each segment, then reads every entry of every index. Damage is an error. `sqlite3Fts5IndexIntegrityCheck`.
 ///
 /// The answer is no where `checksum` is another one than that of the entries, of which SQLite says `fts5: checksum
-/// mismatch for table "…"`. The caller makes it out of the text of the rows, as the exclusive or of `entry_checksum`
-/// over all entries there have to be. Without one, as for a contentless table, the answer is yes.
+/// mismatch for table "…"`. The caller makes it out of the text of the rows, as the exclusive or of `checksum_of_row`
+/// over all of them. Without one, as for a contentless table, the answer is yes.
 pub fn check(store: &mut dyn IndexStore, view: &IndexView<'_>, checksum: Option<u64>) -> Result<bool, Failure> {
-    for segment in view.structure.levels.iter().flat_map(|level| &level.segments) {
+    for segment in view.structure.segments() {
         check_segment(store, view.version, segment)?;
     }
     let found = checksum_of_entries(store, view)?;
     Ok(checksum.is_none_or(|checksum| checksum == found))
 }
 
-/// The checksum of one entry. `index` is the byte in front of the keys of the main index or of a prefix index. With
-/// `detail=column` the place is column 0 and the column as its offset, with `detail=none` the first one.
+/// The checksum of the entries that a row has to have, whose tokens come in the order of their places. With
+/// `detail=column` the index has each token once for a column, and with `detail=none` once for the row.
+/// `fts5StorageIntegrityCallback`.
+pub fn checksum_of_row<T: AsRef<[u8]>>(
+    definition: &TableDefinition,
+    rowid: i64,
+    tokens: impl IntoIterator<Item = (Position, T)>,
+) -> u64 {
+    let mut checksum = 0;
+    let mut seen = BTreeSet::new();
+    let mut last_column = 0;
+    for (place, token) in tokens {
+        if definition.detail == Detail::Columns && place.column != last_column {
+            seen.clear();
+            last_column = place.column;
+        }
+        for (index, start) in starts_in_indexes(&definition.prefixes, token.as_ref()) {
+            // The place as the list of the entry has it.
+            let place = match definition.detail {
+                Detail::Full => place,
+                Detail::Columns => Position { column: 0, offset: place.column },
+                Detail::None => Position::default(),
+            };
+            if definition.detail == Detail::Full || seen.insert(key(index, start)) {
+                checksum ^= entry_checksum(rowid, place, index, start);
+            }
+        }
+    }
+    checksum
+}
+
+/// The checksum of one entry. `index` is the byte in front of the keys of the main index or of a prefix index.
 /// `sqlite3Fts5IndexEntryCksum`.
-pub fn entry_checksum(rowid: i64, place: Position, index: u8, token: &[u8]) -> u64 {
+fn entry_checksum(rowid: i64, place: Position, index: u8, token: &[u8]) -> u64 {
     let numbers = [u64::from(place.column), u64::from(place.offset), u64::from(index)];
     let bytes = token.iter().map(|byte| u64::from(*byte));
     numbers.into_iter().chain(bytes).fold(rowid as u64, |sum, number| sum.wrapping_mul(9).wrapping_add(number))
@@ -50,7 +82,7 @@ fn checksum_of_entries(store: &mut dyn IndexStore, view: &IndexView<'_>) -> Resu
         for place in PositionReader::new(&list).chain(bare_place) {
             checksum ^= entry_checksum(reader.rowid(), place, *index, token);
         }
-        merged.next(store, &mut tombstones)?;
+        merged.next(store, &mut tombstones, None)?;
     }
     Ok(checksum)
 }
@@ -84,7 +116,7 @@ fn check_segment(store: &mut dyn IndexStore, version: FileVersion, segment: &Seg
         last_with_key = number.number();
         last_with_row = leaves.last.number();
         if indexed.has_doclist_index {
-            last_with_row = check_doclist_index(store, version, segment.id, last_with_key)?;
+            last_with_row = check_doclist_index(store, version, segment.id, number)?;
         }
     }
     Ok(())
@@ -107,16 +139,9 @@ fn first_of_sound_terms(leaf: &Leaf) -> Option<Vec<u8>> {
     let mut first = None;
     let mut term = Vec::new();
     for offset in leaf.term_offsets() {
-        let mut start = offset;
-        let mut shared = 0;
-        if first.is_some() {
-            let size = leaf.size_at(start);
-            shared = size.value as usize;
-            start += size.length;
-        }
-        let length = leaf.size_at(start);
-        start += length.length;
-        let rest = content.get(start..start + length.value as usize)?;
+        let place = if first.is_none() { leaf.whole_term_at(offset) } else { leaf.term_at(offset) };
+        let LeafTerm { shared, start, end } = place;
+        let rest = content.get(start..end)?;
         if first.is_some() && rest <= term.get(shared..)? {
             return None;
         }
@@ -135,10 +160,10 @@ fn check_doclist_index(
     store: &mut dyn IndexStore,
     version: FileVersion,
     segment: SegmentId,
-    term_leaf: u32,
+    term_leaf: LeafNumber,
 ) -> Result<u32, Failure> {
     let mut index = DoclistIndexReader::open(store, segment, term_leaf, false)?;
-    let mut last = term_leaf;
+    let mut last = term_leaf.number();
     let mut has_ended = false;
     while !index.is_at_end() {
         if index.leaf() <= last {
@@ -173,6 +198,8 @@ fn begins_with_row(leaf: &Leaf, named: Option<i64>, version: FileVersion) -> boo
 }
 
 fn damage_of(segment: SegmentId, leaf: u32) -> Failure {
-    let number = LeafNumber::new(leaf);
-    number.map_or(Corruption::Leaf { segment, leaf }, |leaf| Corruption::Block(BlockId::leaf(segment, leaf))).into()
+    match leaf_number(segment, leaf) {
+        Ok(leaf) => Corruption::Block(BlockId::leaf(segment, leaf)).into(),
+        Err(damage) => damage.into(),
+    }
 }

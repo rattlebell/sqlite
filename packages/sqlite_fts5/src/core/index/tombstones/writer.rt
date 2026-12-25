@@ -2,19 +2,23 @@
 
 //! How a row of a table with `contentless_delete` gets its tombstones, and how their hash table grows.
 
+use std::collections::BTreeSet;
+
+use rattlebell__sqlite_format::put_u32;
+
 use crate::core::failure::{Corruption, Failure};
 use crate::core::index::structure::{Segment, Structure};
-use crate::core::index::tombstones::{TombstonePage, HEADER_LENGTH};
+use crate::core::index::tombstones::{page_of, TombstonePage, HEADER_LENGTH};
 use crate::core::settings::Settings;
-use crate::core::store::{BlockId, IndexStore};
+use crate::core::store::{BlockId, IndexStore, SegmentId};
 
-/// The least slots a page has, as `MINSLOT` of `fts5IndexTombstoneRebuild`.
+/// The least slots a page has. `MINSLOT` of `fts5IndexTombstoneRebuild`.
 const LEAST_SLOTS: usize = 32;
 
-/// How often a rebuild tries more pages. SQLite has no limit, so rows of a damaged page that meet on one page whatever
-/// their number keep it at work until its memory ends. The rowids of a sound table that need a ninth time are all
-/// multiples of one number above 10^10 apart.
-const MOST_GROWTHS: usize = 8;
+/// How many bytes the pages of a segment can always grow to, and how many times those they took before where that is
+/// more.
+const MOST_BYTES: u64 = 256 << 20;
+const MOST_GROWTH: u64 = 8;
 
 /// Marks a row as deleted in each segment that has rows of its origin, and writes the structure. Answers how many
 /// segments these are, which a flush wants to know of all deletes since the last one, as `nContentlessDelete`.
@@ -56,8 +60,8 @@ fn add_tombstone(
 ) -> Result<(), Failure> {
     let page_count = segment.origins.tombstone_pages;
     if page_count > 0 {
-        let number = (rowid % u64::from(page_count)) as u32;
-        let mut page = TombstonePage::load(store, segment.id, number)?;
+        let number = page_of(rowid, page_count);
+        let mut page = TombstonePage::load_to_change(store, segment.id, number)?;
         if page.has_room_for(rowid) {
             let block = BlockId::tombstones(segment.id, number);
             if !page.insert(rowid, page_count) {
@@ -66,54 +70,118 @@ fn add_tombstone(
             return Ok(store.write_block(block, page.bytes)?);
         }
     }
-    let old = (0..page_count).map(|number| TombstonePage::load(store, segment.id, number));
-    let old = old.collect::<Result<Vec<TombstonePage>, Failure>>()?;
-    let damage = Corruption::Block(BlockId::tombstones(segment.id, 0));
-    let mut pages = rebuild(&old, rowid, settings.page_size as usize).ok_or(damage)?;
-    let page_count = pages.len() as u32;
-    pages[(rowid % u64::from(page_count)) as usize].insert(rowid, page_count);
-    for (number, page) in pages.into_iter().enumerate() {
-        store.write_block(BlockId::tombstones(segment.id, number as u32), page.bytes)?;
-    }
-    segment.origins.tombstone_pages = page_count;
+    let old = OldPages::read(store, segment.id, page_count)?;
+    segment.origins.tombstone_pages = rebuild(store, segment.id, old, rowid, settings.page_size as usize)?;
     Ok(())
 }
 
-/// The rows of `old` on pages where `next` has room too. One page grows up to about the size of a block, and then their
-/// number does. `None` where the rows go on no number of pages. `fts5IndexTombstoneRebuild`.
-fn rebuild(old: &[TombstonePage], next: u64, page_size: usize) -> Option<Vec<TombstonePage>> {
-    let is_long = next > u64::from(u32::MAX) || old.iter().any(|page| page.key_size() == 8);
-    let key_size = if is_long { 8 } else { 4 };
+/// What the pages of a segment hold, for the ones that take their place.
+struct OldPages {
+    /// The rowids in the order of the pages and their slots, each once.
+    rowids: Vec<u64>,
+    has_row_zero: bool,
+    has_long_keys: bool,
+    page_count: u32,
+    byte_count: u64,
+    /// The number of keys in the header of the first page.
+    first_key_count: usize,
+}
+
+impl OldPages {
+    /// Reads the pages one after the other. SQLite deletes no row of a segment twice, so a rowid that stands there
+    /// twice is damage.
+    fn read(store: &mut dyn IndexStore, segment: SegmentId, page_count: u32) -> Result<OldPages, Failure> {
+        let mut old = OldPages {
+            rowids: Vec::new(),
+            has_row_zero: false,
+            has_long_keys: false,
+            page_count,
+            byte_count: 0,
+            first_key_count: 0,
+        };
+        let mut found = BTreeSet::new();
+        for number in 0..page_count {
+            let page = TombstonePage::load_to_change(store, segment, number)?;
+            if number == 0 {
+                old.has_row_zero = page.has_row_zero();
+                old.first_key_count = page.key_count() as usize;
+            }
+            old.has_long_keys |= page.key_size() == 8;
+            old.byte_count += page.bytes.len() as u64;
+            for rowid in (0..page.slot_count()).map(|slot| page.slot(slot)).filter(|rowid| *rowid != 0) {
+                if !found.insert(rowid) {
+                    return Err(Corruption::Block(BlockId::tombstones(segment, number)).into());
+                }
+                old.rowids.push(rowid);
+            }
+        }
+        Ok(old)
+    }
+}
+
+/// Writes the rows of `old` and `next` on new pages, and answers how many these are. One page grows up to about the
+/// size of a block, and then their number does. `fts5IndexTombstoneRebuild`.
+///
+/// It tries more pages until no one has too many rows, as SQLite does, which stops at no number of them. Here
+/// `MOST_BYTES` and `MOST_GROWTH` do, since a few rowids of a damaged page can ask for any number. Their order decides
+/// the slots.
+fn rebuild(
+    store: &mut dyn IndexStore,
+    segment: SegmentId,
+    old: OldPages,
+    next: u64,
+    page_size: usize,
+) -> Result<u32, Failure> {
+    let key_size = if old.has_long_keys || next > u64::from(u32::MAX) { 8 } else { 4 };
     let most_slots = LEAST_SLOTS.max(page_size.saturating_sub(HEADER_LENGTH) / key_size);
-    let (mut page_count, mut slot_count) = match old {
-        [] => (1, LEAST_SLOTS),
-        [page] if page.key_count() as usize <= most_slots / 4 => (1, LEAST_SLOTS.max(page.key_count() as usize * 4)),
-        _ => (old.len() * 2 + 1, most_slots),
+    let (mut page_count, mut slot_count) = match old.page_count {
+        0 => (1, LEAST_SLOTS),
+        1 if old.first_key_count <= most_slots / 4 => (1, LEAST_SLOTS.max(old.first_key_count * 4)),
+        count => (u64::from(count) * 2 + 1, most_slots),
     };
-    for _ in 0..=MOST_GROWTHS {
-        if let Some(pages) = distribute(old, &TombstonePage::free(key_size, slot_count), page_count) {
-            return Some(pages);
+    let most_bytes = MOST_BYTES.max(old.byte_count.saturating_mul(MOST_GROWTH));
+    let page_count = loop {
+        let page_length = (HEADER_LENGTH + slot_count * key_size) as u64;
+        let count = u32::try_from(page_count).map_err(|_| Failure::Full)?;
+        if page_count * page_length > most_bytes {
+            return Err(Failure::Full);
+        }
+        if has_room_on_pages(&old.rowids, count, slot_count) {
+            break count;
         }
         slot_count = most_slots;
         page_count = page_count * 2 + 1;
+    };
+
+    let mut rowids = old.rowids;
+    rowids.sort_by_key(|rowid| page_of(*rowid, page_count));
+    let mut rest = &rowids[..];
+    for number in 0..page_count {
+        let mut page = TombstonePage::free(key_size, slot_count);
+        let (own, others) = rest.split_at(rest.partition_point(|rowid| page_of(*rowid, page_count) == number));
+        rest = others;
+        let row_zero = (number == 0 && old.has_row_zero).then_some(0);
+        let new = (page_of(next, page_count) == number).then_some(next);
+        let block = BlockId::tombstones(segment, number);
+        for rowid in own.iter().copied().chain(row_zero).chain(new) {
+            if !page.insert(rowid, page_count) {
+                return Err(Corruption::Block(block).into());
+            }
+        }
+        store.write_block(block, page.bytes)?;
     }
-    None
+    Ok(page_count)
 }
 
-/// The rows of `old` on so many copies of a page, or `None` where one of them has too many. The order of the rows
-/// decides their slots. `fts5IndexTombstoneRehash`.
-fn distribute(old: &[TombstonePage], free: &TombstonePage, page_count: usize) -> Option<Vec<TombstonePage>> {
-    let mut pages = vec![free.clone(); page_count];
-    for rowid in old.iter().flat_map(TombstonePage::rowids) {
-        let page = &mut pages[(rowid % page_count as u64) as usize];
-        if !page.has_room_for(rowid) || !page.insert(rowid, page_count as u32) {
-            return None;
-        }
-    }
-    if old.first().is_some_and(TombstonePage::has_row_zero) {
-        pages[0].insert(0, page_count as u32);
-    }
-    Some(pages)
+/// Whether no page takes more rows than half of its slots where the rowids go on so many pages. What
+/// `fts5IndexTombstoneRehash` finds out as it fills them.
+fn has_room_on_pages(rowids: &[u64], page_count: u32, slot_count: usize) -> bool {
+    let mut counts = vec![0; page_count as usize];
+    rowids.iter().all(|rowid| {
+        let count = &mut counts[page_of(*rowid, page_count) as usize];
+        *count += 1;
+        *count <= slot_count / 2
+    })
 }
 
 impl TombstonePage {
@@ -124,10 +192,14 @@ impl TombstonePage {
         TombstonePage::new(bytes)
     }
 
-    /// Every rowid in a slot.
-    fn rowids(&self) -> impl Iterator<Item = u64> + '_ {
-        let slot_count = self.bytes.len().saturating_sub(HEADER_LENGTH) / self.key_size();
-        (0..slot_count).map(|slot| self.slot(slot)).filter(|rowid| *rowid != 0)
+    /// Reads a page that a delete changes. One without the slots that each has is damage here, since a table of such
+    /// pages would grow by far more than it holds.
+    fn load_to_change(store: &mut dyn IndexStore, segment: SegmentId, number: u32) -> Result<TombstonePage, Failure> {
+        let page = TombstonePage::load(store, segment, number)?;
+        if page.bytes.len() < HEADER_LENGTH + LEAST_SLOTS * page.key_size() {
+            return Err(Corruption::Block(BlockId::tombstones(segment, number)).into());
+        }
+        Ok(page)
     }
 
     /// Whether a slot can hold the rowid, and at most half of the slots are taken then.
@@ -136,12 +208,9 @@ impl TombstonePage {
         fits && (rowid == 0 || (self.key_count() as usize) < self.slot_count() / 2)
     }
 
-    /// Adds a rowid, also one that is there. Answers no where a damaged page has no slot for it, or not even a header;
+    /// Adds a rowid to a page that has the slots each has. Answers no where none of them is free, as on a damaged page;
     /// SQLite lets such a row stay. `fts5IndexTombstoneAddToPage`.
     fn insert(&mut self, rowid: u64, page_count: u32) -> bool {
-        if self.bytes.len() < HEADER_LENGTH {
-            return false;
-        }
         if rowid == 0 {
             self.bytes[1] = 1;
             return true;
@@ -149,10 +218,9 @@ impl TombstonePage {
         let key_size = self.key_size();
         let Some(slot) = self.slots_for(rowid, page_count).find(|slot| self.slot(*slot) == 0) else { return false };
         let start = HEADER_LENGTH + slot * key_size;
-        let Some(place) = self.bytes.get_mut(start..start + key_size) else { return false };
-        place.copy_from_slice(&rowid.to_be_bytes()[8 - key_size..]);
+        self.bytes[start..start + key_size].copy_from_slice(&rowid.to_be_bytes()[8 - key_size..]);
         let key_count = self.key_count().wrapping_add(1);
-        self.bytes[4..HEADER_LENGTH].copy_from_slice(&key_count.to_be_bytes());
+        put_u32(&mut self.bytes, 4, key_count);
         true
     }
 }

@@ -1,0 +1,307 @@
+//! What a small file can ask for: the work and the memory of a delete, a walk, and a query stay near its size.
+
+use std::ops::RangeInclusive;
+
+use rattlebell__sqlite_fts5::core::declaration::TableDefinition;
+use rattlebell__sqlite_fts5::core::failure::{Corruption, Failure};
+use rattlebell__sqlite_fts5::core::index::check::check;
+use rattlebell__sqlite_fts5::core::index::flush::{flush, PendingWrites};
+use rattlebell__sqlite_fts5::core::index::leaf::Leaf;
+use rattlebell__sqlite_fts5::core::index::merge::optimize;
+use rattlebell__sqlite_fts5::core::index::pending::PendingTerms;
+use rattlebell__sqlite_fts5::core::index::segment_reader::{Seek, SegmentReader};
+use rattlebell__sqlite_fts5::core::index::structure::{LeafRange, Level, Origins, Segment, Structure};
+use rattlebell__sqlite_fts5::core::index::term::matches::{TermMatches, TermQuery};
+use rattlebell__sqlite_fts5::core::index::tombstones::{delete_from_contentless, TombstonePage};
+use rattlebell__sqlite_fts5::core::index::view::IndexView;
+use rattlebell__sqlite_fts5::core::position::Position;
+use rattlebell__sqlite_fts5::core::settings::{FileVersion, Settings};
+use rattlebell__sqlite_fts5::core::store::{BlockId, IndexStore, IndexedLeaf, LeafNumber, SegmentId, StoreFailed};
+use sqlite_test_support::pages::to_hex;
+
+use crate::support::definitions::definition_of;
+use crate::support::digest::checksum;
+use crate::support::store::MemoryStore;
+
+pub fn run() {
+    check_short_pages();
+    check_doubled_rowid();
+    check_many_growths();
+    check_largest_table();
+    check_overlapping_lists();
+    check_list_ends();
+    check_shared_leaves();
+}
+
+fn segment(number: u32) -> SegmentId {
+    SegmentId::new(number).unwrap()
+}
+
+fn leaf(number: u32) -> LeafNumber {
+    LeafNumber::new(number).unwrap()
+}
+
+/// A structure with segments of so many leaves on one level.
+fn structure_of(segment_count: u32, leaf_count: u32, origins: Origins) -> Structure {
+    let leaves = Some(LeafRange { first: leaf(1), last: leaf(leaf_count) });
+    let segments = (1..=segment_count).map(|id| Segment { id: segment(id), leaves, origins }).collect();
+    let next_origin = if origins == Origins::default() { 0 } else { origins.last + 1 };
+    Structure { next_origin, levels: vec![Level { merging: 0, segments }], ..Structure::default() }
+}
+
+/// A store with one segment that has these pages of tombstones.
+fn with_tombstones(pages: Vec<Vec<u8>>) -> MemoryStore {
+    let origins = Origins { first: 1, last: 1, tombstone_pages: pages.len() as u32, deleted_rows: 0, row_count: 9999 };
+    let mut store = MemoryStore::default();
+    store.blocks.insert(BlockId::STRUCTURE, structure_of(1, 1, origins).write());
+    for (number, page) in pages.into_iter().enumerate() {
+        store.blocks.insert(BlockId::tombstones(segment(1), number as u32), page);
+    }
+    store
+}
+
+fn delete(store: &mut MemoryStore, page_size: u32, rowid: i64) -> Result<u32, Failure> {
+    delete_from_contentless(store, &Settings { page_size, ..Settings::default() }, 1, rowid)
+}
+
+fn damaged_page(number: u32) -> Failure {
+    Corruption::Block(BlockId::tombstones(segment(1), number)).into()
+}
+
+/// The pages of tombstones by their rowids, as `SELECT id, lower(hex(block)) FROM t_data` gives them.
+fn tombstones_of(store: &MemoryStore) -> (usize, u64) {
+    let pages = store.blocks.iter().filter(|(block, _)| **block >= BlockId::tombstones(segment(1), 0));
+    let rows: Vec<String> = pages.map(|(block, page)| format!("{} {}\n", block.rowid(), to_hex(page))).collect();
+    (rows.len(), checksum(rows.concat()))
+}
+
+/// Pages of a byte each would grow to twice as many of the full size.
+fn check_short_pages() {
+    let mut store = with_tombstones(vec![vec![4]; 100_000]);
+    assert_eq!(delete(&mut store, 65536, 77), Err(damaged_page(77)));
+    let slots = |key_size: u8, count: usize| [vec![key_size], vec![0; 7 + count * usize::from(key_size)]].concat();
+    for key_size in [4, 8] {
+        assert_eq!(delete(&mut with_tombstones(vec![slots(key_size, 32)]), 65536, 7), Ok(1));
+        assert_eq!(delete(&mut with_tombstones(vec![slots(key_size, 31)]), 65536, 7), Err(damaged_page(0)));
+    }
+}
+
+/// One rowid in more slots than half a page has stays on one page, however many there are.
+fn check_doubled_rowid() {
+    let page = |key_count: u32, slots: Vec<u8>| [&[4, 0, 0, 0][..], &key_count.to_be_bytes(), &slots].concat();
+    let mut pages = vec![page(0, vec![0; 128]); 1000];
+    pages[0] = page(8200, [0_u8, 0, 0, 7].repeat(8200));
+    assert_eq!(delete(&mut with_tombstones(pages), 65536, 5000), Err(damaged_page(0)));
+}
+
+/// A sound table whose rows block nine numbers of pages, one after the other. The pages are those of `sqlite3`:
+///
+/// ```sql
+/// CREATE VIRTUAL TABLE t USING fts5(a, content='', contentless_delete=1);
+/// INSERT INTO t(t, rank) VALUES('automerge', 0), ('deletemerge', 0);
+/// ```
+///
+/// The rows are inserted in one transaction and deleted in the order they have here, and row 4294967297 after them.
+fn check_many_growths() {
+    let mut store = with_tombstones(Vec::new());
+    let mut rowids: Vec<i64> = Vec::new();
+    for (first, step) in [(3, 4599), (1, 255), (2, 1023), (1, 127), (1, 2047)] {
+        for rowid in (0..=252).map(|i| first + step * i) {
+            if !rowids.contains(&rowid) {
+                delete(&mut store, 4050, rowid).unwrap();
+                rowids.push(rowid);
+            }
+        }
+    }
+    assert_eq!((rowids.len(), tombstones_of(&store)), (1261, (3, 0x9e0e792992811fcb)));
+    assert_eq!(delete(&mut store, 4050, 4294967297), Ok(1));
+    assert_eq!(tombstones_of(&store), (4095, 0x15f8a0ac5628528e));
+}
+
+/// Rowids that are multiples of each number of pages up to 4095 stand on one page of them all. A page of 65536 bytes
+/// holds half as many of them as they are, and 8191 such pages take more than 256 MiB.
+fn check_largest_table() {
+    const STEP: i64 = 63 * 5 * 31 * 127 * 17 * 73 * 11 * 2047 * 13;
+    let mut store = with_tombstones(Vec::new());
+    for i in 1..=4096 {
+        delete(&mut store, 65536, STEP * i).unwrap();
+    }
+    assert_eq!(tombstones_of(&store).0, 7);
+    let before = store.clone();
+    assert_eq!(delete(&mut store, 65536, STEP * 4097), Err(Failure::Full));
+    assert!(store == before);
+    // A row of another page still has its place.
+    assert_eq!(delete(&mut store, 65536, 1), Ok(1));
+    assert!(TombstonePage::new(store.blocks[&BlockId::tombstones(segment(1), 1)].clone()).contains(1, 7));
+}
+
+/// Leaves with the term `a`, of which each begins with a row, and each row has a position list up to the end of the
+/// last leaf. SQLite reads every leaf once for each row before it.
+fn check_overlapping_lists() {
+    const LEAF_COUNT: u32 = 50;
+    let definition = definition_of("a|prefix=2");
+    let mut store = MemoryStore::default();
+    let mut structure = structure_of(2, LEAF_COUNT, Origins::default());
+    // Its leaves have a header of 4 bytes, a rowid of 1, the header of the list with 2, and 40 bytes of the list.
+    let length_on = |number: u32| 40 + (LEAF_COUNT - number) * 43;
+    for number in 1..=LEAF_COUNT {
+        let header = length_on(number) * 2;
+        let header = [0x80 | (header >> 7) as u8, (header & 0x7f) as u8];
+        let row = [&[number as u8][..], &header, &[3; 40]].concat();
+        let block = if number == 1 {
+            Leaf::assemble(None, &[&[2, b'0', b'a'][..], &row].concat(), &[4])
+        } else {
+            Leaf::assemble(Some(4), &row, &[])
+        };
+        for id in [1, 2] {
+            store.write_block(BlockId::leaf(segment(id), leaf(number)), block.clone().unwrap()).unwrap();
+        }
+    }
+    for id in [1, 2] {
+        store.insert_leaf(segment(id), b"", IndexedLeaf { leaf: Some(leaf(1)), has_doclist_index: false }).unwrap();
+    }
+    structure.save(&mut store).unwrap();
+
+    let faults = |failure: Failure| match failure {
+        Failure::Corrupt(Corruption::Leaf { leaf, .. }) => leaf,
+        failure => panic!("another failure: {:?}", failure),
+    };
+    let settings = Settings::default();
+    assert_eq!(optimize(&mut store, &definition, &settings).map_err(faults), Err(2));
+    structure.levels[0].segments.pop();
+    let view = IndexView { structure: &structure, pending: None, definition: &definition, version: FileVersion::Four };
+    assert_eq!(check(&mut store, &view, None).map_err(faults), Err(2));
+    let query = TermQuery { token: b"a", ..TermQuery::default() };
+    for (query, fault) in [
+        (query, 2),
+        (TermQuery { is_prefix: true, ..query }, 2),
+        // The list of the last row is sound, and that of the one before is not.
+        (TermQuery { is_descending: true, ..query }, LEAF_COUNT),
+    ] {
+        assert_eq!(walk(&mut store, &view, &query).map_err(faults), Err(fault), "{:?}", query);
+    }
+    // The way over a list that nobody reads.
+    let mut reader = SegmentReader::at_start(&mut store, &structure.levels[0].segments[0], definition.detail).unwrap();
+    assert_eq!(reader.next(&mut store).map_err(faults), Err(2));
+    let mut reader = SegmentReader::at_term(&mut store, &view, &structure.levels[0].segments[0], b"0a", Seek::Term);
+    assert_eq!(reader.as_mut().unwrap().next_from(&mut store, 9).map_err(faults), Err(2));
+}
+
+/// The number of the rows that a query finds.
+fn walk(store: &mut dyn IndexStore, view: &IndexView<'_>, query: &TermQuery<'_>) -> Result<usize, Failure> {
+    let mut matches = TermMatches::open(store, view, query)?;
+    let mut count = 0;
+    while matches.rowid().is_some() {
+        matches.next(store)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// A list ends right before the first row of a later leaf, or before its first term where no row stands before that.
+fn check_list_ends() {
+    let definition = definition_of("a");
+    let structure = structure_of(1, 2, Origins::default());
+    let view = IndexView { structure: &structure, pending: None, definition: &definition, version: FileVersion::Four };
+    // Two bytes of the list stand on the first leaf, and two on the second one.
+    let row = Leaf::assemble(Some(6), &[3, 3, 8, 2, 2], &[]).unwrap();
+    let term = Leaf::assemble(None, &[3, 3, 2, b'0', b'b', 8, 2, 2], &[6]).unwrap();
+    for (second, row_count) in [(row, 2), (term, 1)] {
+        for (length, is_sound) in [(4, true), (5, false)] {
+            let first = Leaf::assemble(None, &[2, b'0', b'a', 1, length * 2, 3, 3], &[4]).unwrap();
+            let mut store = MemoryStore::default();
+            store.write_block(BlockId::leaf(segment(1), leaf(1)), first).unwrap();
+            store.write_block(BlockId::leaf(segment(1), leaf(2)), second.clone()).unwrap();
+            let count = walk(&mut store, &view, &TermQuery { token: b"a", ..TermQuery::default() });
+            let damage = Corruption::Leaf { segment: segment(1), leaf: 2 }.into();
+            assert_eq!(count, if is_sound { Ok(row_count) } else { Err(damage) });
+        }
+    }
+}
+
+/// A query in a table with `tokendata` keeps a reader on each of its terms. Those on one leaf read it once.
+fn check_shared_leaves() {
+    const TERM_COUNT: u32 = 3000;
+    let definition: TableDefinition = definition_of("a|tokendata=1");
+    let mut terms = PendingTerms::new(definition.detail);
+    for number in 0..TERM_COUNT {
+        let token = [b"a\0", &number.to_be_bytes()[2..]].concat();
+        terms.add_token(&[], &token, i64::from(number), Some(Position::default()));
+    }
+    let mut store = MemoryStore::default();
+    Structure::default().save(&mut store).unwrap();
+    let writes = PendingWrites { terms: &terms, row_count: 0, tombstone_count: 0 };
+    let mut version = FileVersion::Four;
+    assert_eq!(flush(&mut store, &definition, &Settings::default(), &mut version, writes), Ok(true));
+
+    let structure = Structure::load(&mut store).unwrap();
+    let leaf_count = structure.levels[0].segments[0].leaf_count();
+    assert!((4..20).contains(&leaf_count), "{}", leaf_count);
+    let view = IndexView { structure: &structure, pending: None, definition: &definition, version };
+    let mut counted = CountingStore { store, read_count: 0 };
+    let query = TermQuery { token: b"a", ..TermQuery::default() };
+    assert_eq!(walk(&mut counted, &view, &query), Ok(TERM_COUNT as usize));
+    // The last term of each leaf but the last one looks for more of its rows on the leaf behind.
+    assert_eq!(counted.read_count, 2 * leaf_count - 1);
+}
+
+/// A store to read an index from, which counts the blocks that it gives out.
+struct CountingStore {
+    store: MemoryStore,
+    read_count: u32,
+}
+
+impl IndexStore for CountingStore {
+    fn read_block(&mut self, block: BlockId) -> Result<Option<Vec<u8>>, StoreFailed> {
+        self.read_count += 1;
+        self.store.read_block(block)
+    }
+
+    fn find_leaf_at_or_before(
+        &mut self,
+        segment: SegmentId,
+        key: &[u8],
+    ) -> Result<Option<IndexedLeaf>, StoreFailed> {
+        self.store.find_leaf_at_or_before(segment, key)
+    }
+
+    fn find_leaf_after(&mut self, segment: SegmentId, key: &[u8]) -> Result<Option<IndexedLeaf>, StoreFailed> {
+        self.store.find_leaf_after(segment, key)
+    }
+
+    fn read_leaves(&mut self, segment: SegmentId) -> Result<Vec<(Vec<u8>, IndexedLeaf)>, StoreFailed> {
+        self.store.read_leaves(segment)
+    }
+
+    fn write_block(&mut self, _: BlockId, _: Vec<u8>) -> Result<(), StoreFailed> {
+        Err(StoreFailed)
+    }
+
+    fn delete_blocks(&mut self, _: RangeInclusive<BlockId>) -> Result<(), StoreFailed> {
+        Err(StoreFailed)
+    }
+
+    fn insert_leaf(&mut self, _: SegmentId, _: &[u8], _: IndexedLeaf) -> Result<(), StoreFailed> {
+        Err(StoreFailed)
+    }
+
+    fn change_leaf_key(&mut self, _: SegmentId, _: LeafNumber, _: &[u8]) -> Result<(), StoreFailed> {
+        Err(StoreFailed)
+    }
+
+    fn clear_doclist_index(&mut self, _: SegmentId, _: LeafNumber) -> Result<(), StoreFailed> {
+        Err(StoreFailed)
+    }
+
+    fn delete_leaf(&mut self, _: SegmentId, _: LeafNumber) -> Result<(), StoreFailed> {
+        Err(StoreFailed)
+    }
+
+    fn delete_leaves(&mut self, _: SegmentId) -> Result<(), StoreFailed> {
+        Err(StoreFailed)
+    }
+
+    fn require_secure_delete(&mut self) -> Result<(), StoreFailed> {
+        Err(StoreFailed)
+    }
+}

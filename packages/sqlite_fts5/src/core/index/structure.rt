@@ -5,15 +5,13 @@
 use std::collections::BTreeSet;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use rattlebell__sqlite_format::Varint;
+use rattlebell__sqlite_format::{get_u32, Varint};
 
-use crate::core::declaration::{ContentKind, TableDefinition};
+use crate::core::declaration::TableDefinition;
 use crate::core::failure::{Corruption, Failure};
-use crate::core::index::numbers::{read_size, read_varint};
+use crate::core::numbers::{take_padded, take_padded_number};
+use crate::core::settings::MAX_SEGMENTS;
 use crate::core::store::{BlockId, IndexStore, LeafNumber, SegmentId};
-
-/// The most segments and the most levels there can be. `FTS5_MAX_SEGMENT`.
-pub const MAX_SEGMENTS: usize = 2000;
 
 /// The most levels that a structure gets for a merge of all segments. `FTS5_MAX_LEVEL`.
 const MAX_LEVELS_TO_OPTIMIZE: usize = 64;
@@ -113,21 +111,23 @@ impl Structure {
 
     /// The structure that a record holds, or `None` for a damaged one. `fts5StructureDecode`.
     pub fn read(record: &[u8]) -> Option<Structure> {
-        let mut reader = RecordReader { record, offset: 4 };
-        let has_origins = record.get(4..8) == Some(&ORIGINS_MARK[..]);
+        // Like every number, the cookie reads as if zeros stood behind the end.
+        let cookie = get_u32(&[record.get(..4).unwrap_or(record), &[0; 4]].concat(), 0)?;
+        let mut rest = record.get(4..).unwrap_or(&[]);
+        let has_origins = rest.starts_with(&ORIGINS_MARK);
         if has_origins {
-            reader.offset = 8;
+            rest = &rest[ORIGINS_MARK.len()..];
         }
-        let level_count = reader.next_size() as usize;
-        let segment_count = reader.next_size() as usize;
+        let level_count = take_padded_number(&mut rest);
+        let segment_count = take_padded_number(&mut rest);
         if level_count > MAX_SEGMENTS || segment_count > MAX_SEGMENTS {
             return None;
         }
-        let written_leaves = reader.next_varint();
+        let written_leaves = take_padded(&mut rest).value;
         let mut levels: Vec<Level> = Vec::new();
-        let mut segments_left = segment_count;
+        let mut segments_left = segment_count as usize;
         for _ in 0..level_count {
-            let level = reader.next_level(has_origins, segments_left)?;
+            let level = Level::read(&mut rest, has_origins, segments_left)?;
             segments_left -= level.segments.len();
             // The output of the merge below stands here.
             if level.segments.is_empty() && levels.last().is_some_and(|below| below.merging > 0) {
@@ -138,11 +138,12 @@ impl Structure {
         if segments_left > 0 || levels.last().is_some_and(|top| top.merging > 0) {
             return None;
         }
-        let last_origin = levels.iter().flat_map(|level| &level.segments).map(|segment| segment.origins.last).max();
-        let next_origin = if has_origins { last_origin.unwrap_or(0).checked_add(1)? } else { 0 };
-        let mut cookie = [0; 4];
-        cookie[..record.len().min(4)].copy_from_slice(&record[..record.len().min(4)]);
-        Some(Structure { cookie: u32::from_be_bytes(cookie), written_leaves, next_origin, levels })
+        let mut structure = Structure { cookie, written_leaves, next_origin: 0, levels };
+        if has_origins {
+            let last_origin = structure.segments().map(|segment| segment.origins.last).max();
+            structure.next_origin = last_origin.unwrap_or(0).checked_add(1)?;
+        }
+        Some(structure)
     }
 
     /// The record for it. `fts5StructureWrite`.
@@ -167,22 +168,32 @@ impl Structure {
         record
     }
 
+    /// Every segment, from the first level on, and on each level from the oldest one.
+    pub fn segments(&self) -> impl Iterator<Item = &Segment> {
+        self.levels.iter().flat_map(|level| &level.segments)
+    }
+
+    /// Every segment, from the one that was written last.
+    pub fn newest_first(&self) -> impl Iterator<Item = &Segment> {
+        self.levels.iter().flat_map(|level| level.segments.iter().rev())
+    }
+
     /// How many segments all levels have. `nSegment`.
     pub fn segment_count(&self) -> usize {
-        self.levels.iter().map(|level| level.segments.len()).sum()
+        self.segments().count()
     }
 
     fn used_ids(&self) -> BTreeSet<SegmentId> {
-        self.levels.iter().flat_map(|level| &level.segments).map(|segment| segment.id).collect()
+        self.segments().map(|segment| segment.id).collect()
     }
 
     /// The lowest id that no segment has. `fts5AllocateSegid`.
     pub fn free_id(&self) -> Result<SegmentId, Failure> {
-        if self.segment_count() >= MAX_SEGMENTS {
+        if self.segment_count() >= MAX_SEGMENTS as usize {
             return Err(Failure::Full);
         }
         let used = self.used_ids();
-        let mut ids = (1..=MAX_SEGMENTS as u32).filter_map(SegmentId::new);
+        let mut ids = (1..=MAX_SEGMENTS).filter_map(SegmentId::new);
         ids.find(|id| !used.contains(id)).ok_or(Failure::Full)
     }
 
@@ -246,17 +257,54 @@ impl Structure {
 /// Makes the index one without a segment. Its blocks have to be gone. The cookie is that of the settings, which stay.
 /// `sqlite3Fts5IndexReinit`.
 pub fn reinitialize(store: &mut dyn IndexStore, definition: &TableDefinition, cookie: u32) -> Result<(), Failure> {
-    let next_origin = u64::from(has_tombstones(definition));
+    let next_origin = u64::from(definition.deletes_without_text());
     store.write_block(BlockId::AVERAGES, Vec::new())?;
     Structure { cookie, next_origin, ..Structure::default() }.save(store)
 }
 
-/// Whether the segments of a table note their deleted rows as tombstones. `bContentlessDelete`.
-pub(crate) fn has_tombstones(definition: &TableDefinition) -> bool {
-    matches!(definition.content, ContentKind::Contentless { deletes: true, .. })
+impl Level {
+    /// The level at the start of `rest`, which has at most `segments_left` segments.
+    fn read(rest: &mut &[u8], has_origins: bool, segments_left: usize) -> Option<Level> {
+        if rest.is_empty() {
+            return None;
+        }
+        let merging = take_padded_number(rest) as usize;
+        let count = take_padded_number(rest) as usize;
+        if count < merging || count > segments_left {
+            return None;
+        }
+        let segments = (0..count).map(|_| Segment::read(rest, has_origins)).collect::<Option<Vec<Segment>>>()?;
+        Some(Level { merging, segments })
+    }
 }
 
 impl Segment {
+    /// The segment at the start of `rest`. One without a valid id is damage here already, where SQLite goes on to look
+    /// for its leaves.
+    fn read(rest: &mut &[u8], has_origins: bool) -> Option<Segment> {
+        if rest.is_empty() {
+            return None;
+        }
+        let id = SegmentId::new(take_padded_number(rest))?;
+        let (first, last) = (take_padded_number(rest), take_padded_number(rest));
+        let mut origins = Origins::default();
+        if has_origins {
+            origins = Origins {
+                first: take_padded(rest).value,
+                last: take_padded(rest).value,
+                tombstone_pages: take_padded_number(rest),
+                deleted_rows: take_padded(rest).value,
+                row_count: take_padded(rest).value,
+            };
+        }
+        if last < first || last > LeafNumber::LAST.number() {
+            return None;
+        }
+        // A merge that took every leaf leaves 0 for the first one.
+        let leaves = LeafNumber::new(first).zip(LeafNumber::new(last)).map(|(first, last)| LeafRange { first, last });
+        Some(Segment { id, leaves, origins })
+    }
+
     fn append(&self, has_origins: bool, record: &mut Vec<u8>) {
         let (first, last) = self.leaves.map_or((0, 0), |leaves| (leaves.first.number(), leaves.last.number()));
         for number in [self.id.number(), first, last] {
@@ -271,65 +319,3 @@ impl Segment {
     }
 }
 
-/// The numbers of a record one behind the other.
-struct RecordReader<'a> {
-    record: &'a [u8],
-    offset: usize,
-}
-
-impl RecordReader<'_> {
-    fn next_varint(&mut self) -> u64 {
-        let varint = read_varint(self.record, self.offset);
-        self.offset += varint.length;
-        varint.value
-    }
-
-    fn next_size(&mut self) -> u32 {
-        let size = read_size(self.record, self.offset);
-        self.offset += size.length;
-        size.value
-    }
-
-    fn is_at_end(&self) -> bool {
-        self.offset >= self.record.len()
-    }
-
-    /// The next level, which has at most `segments_left` segments.
-    fn next_level(&mut self, has_origins: bool, segments_left: usize) -> Option<Level> {
-        if self.is_at_end() {
-            return None;
-        }
-        let merging = self.next_size() as usize;
-        let count = self.next_size() as usize;
-        if count < merging || count > segments_left {
-            return None;
-        }
-        let segments = (0..count).map(|_| self.next_segment(has_origins)).collect::<Option<Vec<Segment>>>()?;
-        Some(Level { merging, segments })
-    }
-
-    /// The next segment. One without a valid id is damage here already, where SQLite goes on to look for its leaves.
-    fn next_segment(&mut self, has_origins: bool) -> Option<Segment> {
-        if self.is_at_end() {
-            return None;
-        }
-        let id = SegmentId::new(self.next_size())?;
-        let (first, last) = (self.next_size(), self.next_size());
-        let mut origins = Origins::default();
-        if has_origins {
-            origins = Origins {
-                first: self.next_varint(),
-                last: self.next_varint(),
-                tombstone_pages: self.next_size(),
-                deleted_rows: self.next_varint(),
-                row_count: self.next_varint(),
-            };
-        }
-        if last < first || last > LeafNumber::LAST.number() {
-            return None;
-        }
-        // A merge that took every leaf leaves 0 for the first one.
-        let leaves = LeafNumber::new(first).zip(LeafNumber::new(last)).map(|(first, last)| LeafRange { first, last });
-        Some(Segment { id, leaves, origins })
-    }
-}

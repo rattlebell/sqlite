@@ -2,14 +2,20 @@
 
 //! A leaf of a segment: terms with their doclists, and behind them a footer with the places of the terms.
 
-use rattlebell__sqlite_format::Varint;
+use rattlebell__sqlite_format::{get_u16, put_u16, Varint};
 
 use crate::core::failure::{Corruption, Failure};
-use crate::core::index::numbers::{read_size, read_varint, Size};
+use crate::core::numbers::{read_size, read_varint, Size};
 use crate::core::store::{BlockId, IndexStore, LeafNumber, SegmentId};
 
 /// How many bytes stand before the content: where the first rowid is, and where the footer begins.
 pub const HEADER_LENGTH: usize = 4;
+
+/// Where the header has the offset of the first rowid that belongs to a term of a leaf before, or 0.
+pub(crate) const FIRST_ROWID_FIELD: usize = 0;
+
+/// Where the header has the end of the content.
+pub(crate) const CONTENT_END_FIELD: usize = 2;
 
 /// A leaf. Its header is sound, and nothing else is known of its bytes. `Fts5Data`, as `fts5LeafRead` gives it.
 #[derive(Debug, Clone)]
@@ -18,10 +24,21 @@ pub struct Leaf {
     content_end: usize,
 }
 
+/// Where a term stands on a leaf, which does not repeat what it shares with the term before.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LeafTerm {
+    /// How many bytes it shares with the term before.
+    pub(crate) shared: usize,
+    /// Where the rest of it stands.
+    pub(crate) start: usize,
+    /// The place behind it, where its doclist begins.
+    pub(crate) end: usize,
+}
+
 impl Leaf {
     /// The leaf with these bytes, or `None` where its header is wrong.
     pub fn new(bytes: Vec<u8>) -> Option<Leaf> {
-        let content_end = usize::from(u16::from_be_bytes([*bytes.get(2)?, *bytes.get(3)?]));
+        let content_end = usize::from(get_u16(&bytes, CONTENT_END_FIELD)?);
         (HEADER_LENGTH..=bytes.len()).contains(&content_end).then_some(Leaf { bytes, content_end })
     }
 
@@ -43,10 +60,9 @@ impl Leaf {
     /// stand in the content behind the one before, or the content is longer than a leaf can be.
     pub fn assemble(first_rowid: Option<usize>, content: &[u8], terms: &[usize]) -> Option<Vec<u8>> {
         let content_end = HEADER_LENGTH + content.len();
-        let first_rowid = u16::try_from(first_rowid.unwrap_or(0)).ok()?;
-        let mut bytes = first_rowid.to_be_bytes().to_vec();
-        bytes.extend_from_slice(&u16::try_from(content_end).ok()?.to_be_bytes());
-        bytes.extend_from_slice(content);
+        let mut bytes = [&[0; HEADER_LENGTH][..], content].concat();
+        put_u16(&mut bytes, FIRST_ROWID_FIELD, u16::try_from(first_rowid.unwrap_or(0)).ok()?);
+        put_u16(&mut bytes, CONTENT_END_FIELD, u16::try_from(content_end).ok()?);
         let mut last = 0;
         for term in terms {
             if !(HEADER_LENGTH.max(last + 1)..content_end).contains(term) {
@@ -68,6 +84,11 @@ impl Leaf {
         self.content_end
     }
 
+    /// A place that is not on the leaf any more. It stands for the end of a doclist that can go on on the next leaf.
+    pub(crate) fn place_behind(&self) -> usize {
+        self.bytes.len() + 1
+    }
+
     /// Whether it has neither a term nor a rowid, as one that a secure delete left.
     pub fn is_empty(&self) -> bool {
         self.bytes.len() == HEADER_LENGTH
@@ -81,13 +102,30 @@ impl Leaf {
     /// Where the first rowid stands that belongs to a term of a leaf before, or `None` where there is none. A damaged
     /// leaf can have it behind its end. `fts5LeafFirstRowidOff`.
     pub fn first_rowid_offset(&self) -> Option<usize> {
-        let offset = usize::from(u16::from_be_bytes([self.bytes[0], self.bytes[1]]));
-        (offset != 0).then_some(offset)
+        get_u16(&self.bytes, FIRST_ROWID_FIELD).map(usize::from).filter(|offset| *offset != 0)
     }
 
     /// Where the first term begins, as the footer has it. `fts5LeafFirstTermOff`.
     pub fn first_term_offset(&self) -> usize {
         self.size_at(self.content_end).value as usize
+    }
+
+    /// Where what a list of the leaf before still has on this one is over: at the first rowid, or else at the first
+    /// term. `None` where neither begins here, so that all of the content can belong to the list.
+    pub(crate) fn first_entry_offset(&self) -> Option<usize> {
+        self.first_rowid_offset().or_else(|| (!self.is_termless()).then(|| self.first_term_offset()))
+    }
+
+    /// The bytes that belong to a position list which goes on from the leaf before and has `rest` bytes left, or `None`
+    /// where a rowid or a term begins on the leaf before the list is over, as it does on no sound one. SQLite does not
+    /// look, and reads one leaf for many lists.
+    pub(crate) fn list_part(&self, rest: usize) -> Option<&[u8]> {
+        let content = &self.bytes[HEADER_LENGTH..self.content_end];
+        let is_over = match self.first_entry_offset() {
+            Some(entry) => entry.min(self.content_end) >= HEADER_LENGTH + rest,
+            None => true,
+        };
+        is_over.then(|| &content[..content.len().min(rest)])
     }
 
     /// Where each term begins, as the footer has it: the first one by its offset, each other one by the way from the
@@ -106,6 +144,20 @@ impl Leaf {
         })
     }
 
+    /// The term that begins at an offset and stands there whole, as the first one of a leaf does. A damaged one can end
+    /// behind the leaf.
+    pub(crate) fn whole_term_at(&self, offset: usize) -> LeafTerm {
+        let length = self.size_at(offset);
+        let start = offset + length.length;
+        LeafTerm { shared: 0, start, end: start + length.value as usize }
+    }
+
+    /// The term that begins at an offset behind another term of the leaf.
+    pub(crate) fn term_at(&self, offset: usize) -> LeafTerm {
+        let shared = self.size_at(offset);
+        LeafTerm { shared: shared.value as usize, ..self.whole_term_at(offset + shared.length) }
+    }
+
     /// The varint at an offset.
     pub fn varint_at(&self, offset: usize) -> Varint {
         read_varint(&self.bytes, offset)
@@ -117,26 +169,12 @@ impl Leaf {
     }
 }
 
-/// What stands before the position list of a row, but in a table of `detail=none`. `fts5GetPoslistSize`.
-#[derive(Debug, Clone, Copy)]
-pub struct EntryHeader {
-    /// How many bytes the position list has.
-    pub list_length: usize,
-    /// Whether the entry takes the row out of the older segments.
-    pub is_delete: bool,
-    /// How many bytes the header itself takes.
-    pub length: usize,
+/// The leaf of a segment with this number, or the damage of a block that names one which no leaf has.
+pub(crate) fn leaf_number(segment: SegmentId, number: u32) -> Result<LeafNumber, Corruption> {
+    LeafNumber::new(number).ok_or(Corruption::Leaf { segment, leaf: number })
 }
 
-impl EntryHeader {
-    /// The header at an offset of a block.
-    pub fn read(block: &[u8], offset: usize) -> EntryHeader {
-        let Size { value, length } = read_size(block, offset);
-        EntryHeader { list_length: (value >> 1) as usize, is_delete: value & 1 != 0, length }
-    }
-
-    /// Appends the header of an entry.
-    pub fn append(list_length: usize, is_delete: bool, block: &mut Vec<u8>) {
-        Varint::append((list_length as u64) << 1 | u64::from(is_delete), block);
-    }
+/// Reads the leaf with this number, which can be one that no leaf has.
+pub(crate) fn load_leaf(store: &mut dyn IndexStore, segment: SegmentId, number: u32) -> Result<Leaf, Failure> {
+    Leaf::load(store, segment, leaf_number(segment, number)?)
 }
