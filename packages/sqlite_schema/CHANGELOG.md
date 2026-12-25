@@ -81,6 +81,13 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     newest first whatever the time of each, then those of a replaced row, then the actions of foreign keys. The lists of
     `RowEffects` name them as before.
   - `BoundExpression::compared`, `binary`, and `joined`, `RowField::of`, and `SourceName::of` are public.
+  - `BoundStatement::Vacuum` has the field `copy`, the `DatabaseChange` of the new database, and `DataWork` has the
+    variant `CopyTable`. VACUUM refuses a schema with a row that does not stand for the object of its name.
+
+### Features
+
+- complete what a planner asks of a statement (#31)
+  - VACUUM says which trees, rows, and tables go into the new database, in the order of SQLite.
 
 ### Fixes
 

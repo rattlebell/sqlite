@@ -257,6 +257,9 @@ order, the comment of the field says so.
 IF EXISTS and IF NOT EXISTS with nothing to do give a plan without a database. REINDEX and ANALYZE are statements of
 their own, since they change no definition.
 
+`BoundStatement::Vacuum` holds one too, the change of the new database, with a `DataWork::CopyTable` for each table.
+Its trees and rows stand in the order in which SQLite makes them, first the tables and then the indexes of CREATE INDEX.
+
 ## Protection
 
 - **Names.** A name that begins with `sqlite_` cannot be made, unless `PRAGMA writable_schema` is on.
@@ -374,6 +377,9 @@ limit. Beside them:
   SQLite puts the name there that the module gives the table in its declaration.
 - **A limit on columns that is lowered later** counts for every virtual table. SQLite goes on with one that it connected
   before.
+- **VACUUM** runs no text of the schema anew. So it goes on where SQLite fails at a function or at the collation of a
+  column that is gone, keeps each text as it is, and asks the authorizer for nothing. It refuses a schema that somebody
+  wrote to where a row does not stand for the table or the index of its name, and SQLite can lose such a table.
 - **`match`, `regexp`, and the functions SQLite has for its own tests** are the affair of the registry.
 
 ## License
