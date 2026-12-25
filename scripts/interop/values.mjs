@@ -25,40 +25,46 @@ const readLeadBits = (lead) =>
   return mask === undefined ? Number(lead === 0xfd) : lead & mask;
 };
 
-// UTF-8 as sqlite3VdbeMemTranslate in utf.c reads it, which makes something else of a cut character than Node does: a lead
-// byte takes every byte behind it that goes on with a character, and such a byte alone is a character.
+// The code of the character of UTF-8 that begins at start, and its length in bytes, as READ_UTF8 in utf.c has them: a
+// lead byte takes every byte behind it that goes on with a character, and such a byte alone is a character.
+const readUtf8Character = (bytes, start) =>
+{
+  const lead = bytes[start];
+
+  if (lead < 0xc0)
+  {
+    return { code: lead, length: 1 };
+  }
+
+  const rest = bytes.subarray(start + 1);
+  const nextCharacter = rest.findIndex((byte) => (byte & 0xc0) !== 0x80);
+  const tail = nextCharacter === -1 ? rest : rest.subarray(0, nextCharacter);
+  // Of a character that is too long, the lowest 32 bits stay.
+  const code = tail.reduce((bits, byte) => ((bits << 6) | (byte & 0x3f)) >>> 0, readLeadBits(lead));
+  const isRefused = code < 0x80 || (code >= 0xd800 && code < 0xe000);
+
+  return { code: isRefused ? 0xfffd : code, length: 1 + tail.length };
+};
+
+// The units of UTF-16 for a code, as WRITE_UTF16LE in utf.c has them, also for one above U+10FFFF.
+const toUtf16Units = (code) =>
+{
+  return code <= 0xffff ? [code] : [0xd800 | (((code - 0x10000) >>> 10) & 0x3ff), 0xdc00 | (code & 0x3ff)];
+};
+
+// UTF-8 as sqlite3VdbeMemTranslate in utf.c reads it, which makes something else of a cut character than Node does.
 const decodeUtf8AsSqlite = (bytes) =>
 {
-  const units = [];
+  const characters = [];
 
   for (let i = 0; i < bytes.length; )
   {
-    const lead = bytes[i];
-    let code = lead < 0xc0 ? lead : readLeadBits(lead);
-    i += 1;
-
-    while (lead >= 0xc0 && i < bytes.length && (bytes[i] & 0xc0) === 0x80)
-    {
-      code = ((code << 6) | (bytes[i] & 0x3f)) >>> 0;
-      i += 1;
-    }
-
-    if (lead >= 0xc0 && (code < 0x80 || (code >= 0xd800 && code < 0xe000)))
-    {
-      code = 0xfffd;
-    }
-
-    if (code <= 0xffff)
-    {
-      units.push(code);
-    }
-    else
-    {
-      units.push(0xd800 | (((code - 0x10000) >>> 10) & 0x3ff), 0xdc00 | (code & 0x3ff));
-    }
+    const { code, length } = readUtf8Character(bytes, i);
+    characters.push(String.fromCharCode(...toUtf16Units(code)));
+    i += length;
   }
 
-  return units.map((unit) => String.fromCharCode(unit)).join('');
+  return characters.join('');
 };
 
 // The word of a text in another encoding, or the word itself of any other value. Where the encodings are the same, the
