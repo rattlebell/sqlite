@@ -2,7 +2,9 @@
 
 use std::cmp::Ordering;
 
-use rattlebell__sqlite_btree::{Btree, BtreeError, KeyCursorId, RowCursorId, SeekPosition, TreeFault, TreeKind};
+use rattlebell__sqlite_btree::{
+    Btree, BtreeError, KeyCursorId, RowCursorId, SecureDelete, SeekPosition, TreeFault, TreeKind,
+};
 use rattlebell__sqlite_format::{
     put_u32, AutoVacuum, Cell, DatabaseHeader, KeyProbe, PageHeader, PageNumber, ValueRef,
 };
@@ -18,8 +20,9 @@ use super::{fill, key_order, new_writer, open_file, open_writer, row, tree_check
 const PAGE_SIZE: usize = 512;
 
 pub fn run() {
-    for auto_vacuum in [AutoVacuum::Off, AutoVacuum::Full] {
-        let sound = SmallDatabase::new(auto_vacuum);
+    // Only with the setting on do zeros go wherever a damaged page says that something is deleted.
+    for (auto_vacuum, secure_delete) in [(AutoVacuum::Off, SecureDelete::On), (AutoVacuum::Full, SecureDelete::Off)] {
+        let sound = SmallDatabase { secure_delete, ..SmallDatabase::new(auto_vacuum) };
         assert_eq!(sound.use_file(&sound.file), Ok(()));
         check_damaged_bytes(&sound);
         for_each_exchange(&sound.file, PAGE_SIZE, |file| {
@@ -38,6 +41,8 @@ struct SmallDatabase {
     file: Vec<u8>,
     table: PageNumber,
     index: PageNumber,
+    /// The setting under which `use_file` changes it.
+    secure_delete: SecureDelete,
 }
 
 /// A key of the index, with `length` bytes behind its number.
@@ -67,12 +72,13 @@ impl SmallDatabase {
         assert!(header.fields.tree.free_page_count > 3);
         header.fields.caller.is_incremental_vacuum = false;
         header.write_to(&mut file);
-        SmallDatabase { file, table, index }
+        SmallDatabase { file, table, index, secure_delete: SecureDelete::Off }
     }
 
     /// Runs every operation on `file`, each from the same state, and answers the last failure.
     fn use_file(&self, file: &[u8]) -> Result<(), BtreeError> {
         let mut btree = open_writer(file)?;
+        btree.set_secure_delete(self.secure_delete);
         let mut answer = Ok(());
         for change in ENTRY_CHANGES {
             btree.open_savepoint()?;
@@ -103,8 +109,13 @@ type EntryChange = fn(&mut Btree, RowCursorId, KeyCursorId) -> Result<(), BtreeE
 /// What one operation does with the roots of the table and of the index.
 type TreeChange = fn(&mut Btree, PageNumber, PageNumber) -> Result<(), BtreeError>;
 
-const ENTRY_CHANGES: [EntryChange; 8] = [
+const ENTRY_CHANGES: [EntryChange; 9] = [
     read_all,
+    // The long row, in its cell and in its chain.
+    |btree, rows, _| {
+        btree.seek_rowid(rows, 70)?;
+        btree.overwrite_payload(rows, 20, &[4; 5]).and(btree.overwrite_payload(rows, 30, &[5; 1400]))
+    },
     |btree, rows, _| btree.insert_row(rows, 75, &[3; 2000]),
     |btree, rows, _| btree.insert_row(rows, 70, &[3; 10]),
     |btree, _, keys| btree.insert_key(keys, &key_record(95, 2000)),
@@ -114,11 +125,17 @@ const ENTRY_CHANGES: [EntryChange; 8] = [
     delete_keys,
 ];
 
-const TREE_CHANGES: [TreeChange; 6] = [
-    |btree, table, index| btree.count_entries(table).and(btree.count_entries(index)).map(|_| ()),
-    |btree, table, index| btree.clear_tree(table).and(btree.clear_tree(index)).map(|_| ()),
-    |btree, table, _| btree.drop_tree(table).map(|_| ()),
-    |btree, _, index| btree.drop_tree(index).map(|_| ()),
+const TREE_CHANGES: [TreeChange; 8] = [
+    |btree, _, _| (1..=btree.pager().page_count()).try_for_each(|number| btree.read_page(page(number)).map(|_| ())),
+    |btree, table, index| btree.check_integrity(&[page(1), table, index], 9, &mut || true).map(|_| ()),
+    |btree, table, index| {
+        btree.count_entries(table, &mut || true).and(btree.count_entries(index, &mut || true)).map(|_| ())
+    },
+    |btree, table, index| {
+        btree.clear_tree(table, &mut || true).and(btree.clear_tree(index, &mut || true)).map(|_| ())
+    },
+    |btree, table, _| btree.drop_tree(table, &mut || true).map(|_| ()),
+    |btree, _, index| btree.drop_tree(index, &mut || true).map(|_| ()),
     |btree, _, _| btree.create_tree(TreeKind::Table).and(btree.create_tree(TreeKind::Index)).map(|_| ()),
     |btree, _, _| btree.incremental_vacuum(u32::MAX).map(|_| ()),
 ];
@@ -261,8 +278,9 @@ fn put_first_overflow(file: &mut [u8], number: PageNumber, first_overflow: PageN
     cell.payload.unwrap().put_first_overflow(bytes, first_overflow);
 }
 
-/// An overflow chain that names a page twice, or the leaf of its own cell, is refused before a page of it is free: a
-/// page that is free twice would go to two trees.
+/// An overflow chain that names a page twice, or the leaf of its own cell, is refused before a page of it is free or
+/// written: a page that is free twice would go to two trees. A tree that is cleared frees each page as it comes to it,
+/// so there the chain is refused where it comes back, and the rollback mends what is free by then.
 fn check_repeated_chain_pages() {
     let file_with_row = |length: usize| {
         let (vfs, mut btree) = new_writer(new_database(geometry(PAGE_SIZE as u32, 0), AutoVacuum::Off));
@@ -270,7 +288,7 @@ fn check_repeated_chain_pages() {
         fill(&mut btree, page(2), 1..2, length);
         // A page is free already, so that the first of the chain would not become the trunk, whose second use shows.
         let other = btree.create_tree(TreeKind::Table).unwrap();
-        btree.drop_tree(other).unwrap();
+        btree.drop_tree(other, &mut || true).unwrap();
         btree.commit().unwrap();
         read_file(&*vfs, PATH)
     };
@@ -288,15 +306,27 @@ fn check_repeated_chain_pages() {
         let refused = Err(BtreeError::Corrupt { page: page_at_fault, fault });
         let mut btree = open_writer(&file).unwrap();
         let header = btree.header();
-        let changes: [fn(&mut Btree, RowCursorId) -> Result<(), BtreeError>; 2] =
-            [|btree, rows| btree.delete(rows), |btree, rows| btree.insert_row(rows, 1, b"short")];
-        for change in changes {
+        let changes: [fn(&mut Btree, RowCursorId) -> Result<(), BtreeError>; 4] = [
+            |btree, rows| btree.delete(rows),
+            |btree, rows| btree.insert_row(rows, 1, b"short"),
+            |btree, rows| btree.overwrite_payload(rows, 0, &[9; 600]),
+            |btree, _| btree.clear_tree(page(2), &mut || true).map(|_| ()),
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
             let rows = btree.open_row_cursor(page(2));
             assert_eq!(btree.seek_rowid(rows, 1), Ok(SeekPosition::Found));
-            assert_eq!(change(&mut btree, rows), refused);
+            let answer = change(&mut btree, rows);
+            if index == 3 {
+                let used_twice = BtreeError::Corrupt { page: page_at_fault, fault: TreeFault::UsedTwice };
+                assert_eq!(answer, Err(used_twice));
+            } else {
+                assert_eq!(answer, refused);
+            }
+            assert_eq!(btree.commit(), Err(BtreeError::RollbackDue));
             btree.rollback().unwrap();
             btree.begin_write(WriteIntent::Reserved).unwrap();
-            assert_eq!((btree.header(), btree.count_entries(page(2))), (header.clone(), Ok(1)));
+            assert_eq!(btree.header(), header);
+            assert_eq!(btree.count_entries(page(2), &mut || true), Ok(1));
         }
     }
 }
@@ -317,7 +347,7 @@ fn check_freed_root() {
 
     let mut btree = open_writer(&file).unwrap();
     let used_twice = BtreeError::Corrupt { page: page(4), fault: TreeFault::UsedTwice };
-    assert_eq!(btree.drop_tree(page(3)), Err(used_twice));
+    assert_eq!(btree.drop_tree(page(3), &mut || true), Err(used_twice));
     btree.rollback().unwrap();
     let rows = btree.open_row_cursor(page(4));
     assert_eq!((btree.first(rows), btree.payload(rows)), (Ok(true), Ok(row(1, 10))));
