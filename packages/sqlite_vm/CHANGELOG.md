@@ -20,6 +20,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - attach the new database of vacuum and list a program line by line (#34)
   - `Program::explain` gives an iterator in place of a `Vec`, which makes each line when it is asked for, since all of
     them together can take far more memory than the program.
+- drop a tree beside a statement that uses no database (#37)
+  - `Condition` has the new variant `PendingViolations`.
 
 ### Features
 
@@ -42,6 +44,10 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - attach the new database of vacuum and list a program line by line (#34)
   - `Machine::attach_copy` adds the database that a `VACUUM` fills, under an id that the caller names. A transaction may
     write it beside a durable database.
+- drop a tree beside a statement that uses no database (#37)
+  - `Condition::PendingViolations` holds while more violations of foreign keys came than went by the end of the
+    transaction, which is what `ALTER TABLE … DROP CONSTRAINT` asks. `Condition::NoViolations` asks for a count of
+    exactly 0, and a `DROP TABLE` can bring it below that.
 
 ### Fixes
 
@@ -51,6 +57,10 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     more and prints `SQL logic error` too.
   - A virtual table whose constructor fails with an error and no text of its own gets `vtable constructor failed: ` with
     its name.
+- drop a tree beside a statement that uses no database (#37)
+  - `Instruction::DropTree` and `Instruction::RequireNoOther` pass over a running statement that names no database and no
+    virtual table and has no `Instruction::Transaction`, such as a `VALUES (1), (2)` that stands on its first row. It was
+    `VmError::Locked`.
 
 ## 0.2.0
 
