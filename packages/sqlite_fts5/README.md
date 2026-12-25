@@ -121,9 +121,12 @@ derives, since it holds the statement of the machine that calls the function, bo
 - **A page size above 65516** counts as 65516. SQLite writes leaves there whose size does not go into their header, and
   cannot read them again.
 
-## What is left out so far
+## What is left out
 
-The function `fts5`, which hands the C interface to an extension.
+- FTS3 and FTS4, which have shadow tables of another kind.
+- The function `fts5`, which hands the C interface to an extension. `Fts5` takes the tokenizers and functions of a
+  program itself.
+- `fts5_decode`, `fts5_expr`, and the other functions for debugging, which only a test build of SQLite has.
 
 ## License
 
