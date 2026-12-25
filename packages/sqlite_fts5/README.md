@@ -51,13 +51,14 @@ assert_eq!(names, ["fts5"]);
   for what the next point and the section "Where it differs" name.
 - **What a statement adds waits in memory** until a savepoint, a read, or the end of the transaction writes it out, and
   a rollback drops it. A read in the middle of a transaction writes it out, so the file can then hold a segment more
-  than one of `sqlite3`. The answers are the same.
+  than one of `sqlite3`. It can hold one less where an integrity check or a prefix is asked between a DELETE and an
+  INSERT of one rowid, behind which SQLite does not let the terms of the row grow. The answers are the same.
 - **The kind of the content decides which changes a table takes.** One without content takes no DELETE and no UPDATE of
   what it indexes, and with `contentless_delete=1` an UPDATE of every indexed column alone. One with external content
   reads the old texts from there, so the content table has to change after the index.
-- **A failed change can leave the terms of its row behind** where it has no savepoint of its own, as in SQLite. After a
-  tokenizer that failed in the middle of a row every change is `fts5 tokenizer error`, and so is the COMMIT, until a
-  rollback.
+- **A failed change can leave the terms of its row and the totals behind** as they were when it met the fault, where it
+  has no savepoint of its own, as in SQLite, down to totals below 0. After a tokenizer that failed in the middle of a
+  row every change is `fts5 tokenizer error`, and so is the COMMIT, until a rollback.
 - **A tokenizer that the connection lacks** fails a CREATE. A table that is there already connects all the same: it can
   be dropped, renamed, and read without a query, and the tokenizer is made as soon as a statement needs it. Only
   `trigram` with arguments that it refuses fails at the connect, as in SQLite, so such a table cannot be dropped either.
