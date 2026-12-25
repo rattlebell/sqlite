@@ -1,3 +1,5 @@
+import { createCommandWriter } from './commands.mjs';
+
 // Damaged databases after those that SQL writes in fts5corrupt*.test in the sources of SQLite, some of them smaller
 // than there. The dumps of whole files and the random bytes of these tests are not here. A database has a table t that
 // setup makes, one damage after the other, each to the table as setup leaves it, two words and a rowid for
@@ -8,10 +10,10 @@ const FIRST_LEAF = 137438953473;
 
 const createTable = (options = 'x') => `CREATE VIRTUAL TABLE t USING fts5(${options})`;
 
-const set = (name, value = 'NULL') => `INSERT INTO t(t, rank) VALUES('${name}', ${value})`;
+const command = createCommandWriter('t');
 
-const smallPages = set('pgsz', 32);
-const secureDelete = set('secure-delete', 1);
+const smallPages = command('pgsz', 32);
+const secureDelete = command('secure-delete', 1);
 
 // Setup runs in one transaction, and until its end FTS5 holds the rows in memory.
 const writeOut = ['COMMIT', 'BEGIN'];
@@ -35,11 +37,13 @@ const zeros = (count) => `zeroblob(${count})`;
 
 const repeatHex = (byte, count) => `x'${byte.repeat(count)}'`;
 
-const isDoclistIndex = 'id & (1 << 36) <> 0';
+const doclistIndexCondition = 'id & (1 << 36) <> 0';
 
-const isLeaf = (place) =>
+const writeLeafCondition = (place) =>
 {
-  return `id = (SELECT id FROM t_data WHERE id > 10 AND NOT (${isDoclistIndex}) ORDER BY id LIMIT 1 OFFSET ${place})`;
+  const leaves = `SELECT id FROM t_data WHERE id > 10 AND NOT (${doclistIndexCondition})`;
+
+  return `id = (${leaves} ORDER BY id LIMIT 1 OFFSET ${place})`;
 };
 
 // The segment 1 with the leaves from 1 on, which nothing in t_idx names.
@@ -69,8 +73,8 @@ const leafEdits = [
 ];
 
 const damageLeaves = (places) => places.flatMap((place) => [
-  `DELETE FROM t_data WHERE ${isLeaf(place)}`,
-  ...leafEdits.map((block) => writeBlock(block, isLeaf(place))),
+  `DELETE FROM t_data WHERE ${writeLeafCondition(place)}`,
+  ...leafEdits.map((block) => writeBlock(block, writeLeafCondition(place))),
 ]);
 
 const spreadWords = "printf('xa%d xb%d xa xb%d', i % 5, i * 7 % 5, i)";
@@ -113,14 +117,14 @@ export const knownDamages = [
     setup: [createTable(), smallPages, insertRows(24, spreadWords)],
     damages: Array.from({ length: 20 }, (_, length) => writeBlock(
       `substr(block, 1, ${length})`,
-      `id = (SELECT max(id) FROM t_data WHERE NOT (${isDoclistIndex}))`,
+      `id = (SELECT max(id) FROM t_data WHERE NOT (${doclistIndexCondition}))`,
     )),
   },
   {
     name: 'a structure with fewer leaves than there are',
     words: ['x1', 'x2'],
     rowid: 9,
-    setup: [createTable(), smallPages, insertRows(24, "'x' || i || ' x1'"), set('optimize')],
+    setup: [createTable(), smallPages, insertRows(24, "'x' || i || ' x1'"), command('optimize')],
     damages: Array.from({ length: 8 }, (_, count) => writeBlock(
       `substr(block, 1, length(block) - 1) || unhex(printf('%02x', ${count}))`,
       'id = 10',
@@ -166,13 +170,13 @@ export const knownDamages = [
     name: 'a doclist index that is empty, goes on behind the last leaf, or names others',
     words: ['a', 'd'],
     rowid: 500,
-    setup: [createTable(), smallPages, insertRows(600, "'a b c d'"), set('optimize')],
+    setup: [createTable(), smallPages, insertRows(600, "'a b c d'"), command('optimize')],
     damages: [
       "x''",
       `x'0087FFFFFE0001' || ${zeros(256)} || x'01'`,
       `substr(block, 1, 6) || ${zeros(40)} || x'8080'`,
       "substr(block, 1, length(block) - 2) || x'0000'",
-    ].map((block) => writeBlock(block, isDoclistIndex)),
+    ].map((block) => writeBlock(block, doclistIndexCondition)),
     // Pages of a doclist index out of order, which one query meets a row before SQLite fails too.
     strictCount: 1,
     readOnCount: 1,
@@ -183,7 +187,7 @@ export const knownDamages = [
     rowid: 300,
     setup: [createTable('x, y'), `${insertRows(500, "replace(printf('%.10c', 'a'), 'a', 'abc ')")}`,
       "UPDATE t SET y = 'def def def' WHERE rowid < 400"],
-    damages: [0, 1, 2, 3].map((place) => writeBlock("x'4E20' || substr(block, 3)", isLeaf(place))),
+    damages: [0, 1, 2, 3].map((place) => writeBlock("x'4E20' || substr(block, 3)", writeLeafCondition(place))),
     statements: ["SELECT rowid FROM t('def') ORDER BY rowid DESC"],
   },
   {
@@ -197,9 +201,9 @@ export const knownDamages = [
     name: 'rows without lists that a secure delete reads',
     words: ['vulnerabilitytest', 'none'],
     rowid: 5000,
-    setup: [createTable('x, detail=none'), insertRows(8000, "'vulnerabilitytest'"), set('optimize'), secureDelete],
+    setup: [createTable('x, detail=none'), insertRows(8000, "'vulnerabilitytest'"), command('optimize'), secureDelete],
     damages: ["x'FFFF' || substr(block, 3)", `x'00040f7d9f49' || ${repeatHex('01', 3958)} || x'80'`].map(
-      (block) => writeBlock(block, isLeaf(1)),
+      (block) => writeBlock(block, writeLeafCondition(1)),
     ),
     statements: ['DELETE FROM t WHERE rowid = 7999'],
   },
@@ -207,7 +211,7 @@ export const knownDamages = [
     name: 'a term that is as long as its leaf',
     words: [`${'a'.repeat(300)}`, 'b'],
     rowid: 1,
-    setup: [createTable(), secureDelete, ...insertTexts('a'.repeat(300)), set('optimize')],
+    setup: [createTable(), secureDelete, ...insertTexts('a'.repeat(300)), command('optimize')],
     damages: [
       writeBlock(`x'00000fce9f4830' || ${repeatHex('61', 4039)} || x'0487ffffff7f'`),
       writeBlock("x'000000100430616161010187ffffff7f0406'"),
@@ -221,7 +225,7 @@ export const knownDamages = [
     setup: [
       createTable("x, content='', contentless_delete=1"),
       ...[1, 2].map((rowid) => `INSERT INTO t(rowid, x) VALUES(${rowid}, 'a b c d e f g h')`),
-      set('optimize'), 'DELETE FROM t WHERE rowid = 1',
+      command('optimize'), 'DELETE FROM t WHERE rowid = 1',
     ],
     damages: ['819C9B95A800', '019282AFF9A000', '01818180808013'].map((pages) => writeBlock(
       `substr(block, 1, 18) || x'${pages}' || x'0102'`, 'id = 10',
@@ -254,16 +258,18 @@ export const knownDamages = [
     name: 'other headers for the leaves of one doclist',
     words: ['shared', 'word1'],
     rowid: 9,
-    setup: [createTable(), set('pgsz', 64), insertRows(80, "'shared word' || (i % 10) || ' shared'"), set('optimize')],
+    setup: [
+      createTable(), command('pgsz', 64), insertRows(80, "'shared word' || (i % 10) || ' shared'"), command('optimize'),
+    ],
     damages: [0, 1, 2, 3, 4].map((place) => writeBlock(
-      "unhex(printf('%04X', length(block) + 50) || '7FFF') || substr(block, 5)", isLeaf(place),
+      "unhex(printf('%04X', length(block) + 50) || '7FFF') || substr(block, 5)", writeLeafCondition(place),
     )),
   },
   {
     name: 'a key that is longer than every term',
     words: ['a', 'c'],
     rowid: 1,
-    setup: [createTable(), set('pgsz', 64), insertRows(10, "'a b b a c c d'")],
+    setup: [createTable(), command('pgsz', 64), insertRows(10, "'a b b a c c d'")],
     damages: [`UPDATE t_idx SET term = x'306162' || ${zeros(5000)} WHERE segid = 1 AND pgno = 2`],
   },
   {

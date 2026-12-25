@@ -1,10 +1,11 @@
+import { createCommandWriter } from '../../fts5/commands.mjs';
 import { compareSearches } from '../../fts5/sessions.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
 // Statements over tables of FTS5, topic by topic, which the random ones do not reach. The rows of the tables that FTS5
 // keeps for the tables of a topic are compared behind them.
 
-const command = (name, value = 'NULL') => `INSERT INTO ft(ft, rank) VALUES('${name}', ${value})`;
+const command = createCommandWriter('ft');
 
 const rows = [
   "(1, 'one two three', 'two two', NULL)",
@@ -39,7 +40,7 @@ const topics = [
     setup: plainTable,
     statements: [
       ...['ALTER TABLE ft RENAME TO other', "SELECT rowid FROM other WHERE other MATCH 'one'"],
-      ...["INSERT INTO other(a) VALUES('one more')", "INSERT INTO other(other) VALUES('integrity-check')"],
+      ...["INSERT INTO other(a) VALUES('one more')", createCommandWriter('other')('integrity-check')],
       ...['BEGIN', "INSERT INTO other(a) VALUES('waits')", 'ALTER TABLE other RENAME TO "ft"', 'COMMIT'],
       ...['CREATE VIRTUAL TABLE gone USING fts5(a)', "INSERT INTO gone VALUES('x')", 'DROP TABLE gone'],
       'SELECT name FROM sqlite_schema ORDER BY name',
@@ -59,9 +60,9 @@ const topics = [
       ]),
       "INSERT INTO ft(ft, a) VALUES('optimize', 'x')",
       "INSERT INTO ft(ft, rowid, a, b, c) VALUES('delete', 1, 'one two three', 'two two', NULL)",
-      ...["INSERT INTO ft(ft, rowid) VALUES('delete', 'x')", "INSERT INTO ft(ft) VALUES('integrity-check')"],
-      ...[command('integrity-check', '1'), command('integrity-check', '0'), "INSERT INTO ft(ft) VALUES('delete-all')"],
-      ...["INSERT INTO ft(ft) VALUES('rebuild')", "INSERT INTO ft(ft) VALUES('integrity-check')"],
+      ...["INSERT INTO ft(ft, rowid) VALUES('delete', 'x')", command('integrity-check')],
+      ...[command('integrity-check', '1'), command('integrity-check', '0'), command('delete-all')],
+      ...[command('rebuild'), command('integrity-check')],
       ...["INSERT INTO ft(ft) VALUES(x'6f7074696d697a65')", 'INSERT INTO ft(ft) VALUES(5)', 'INSERT INTO ft(rank) VALUES(5)'],
     ],
     tables: ['ft'],
@@ -102,7 +103,7 @@ const topics = [
       ...["UPDATE ft SET b = fts5_locale('fr', 'été') WHERE rowid = 1", 'DELETE FROM ft WHERE rowid = 2'],
       ...["INSERT INTO plain VALUES(fts5_locale('en_US', 'x'), 'y')", "SELECT fts5_locale(NULL, 'x'), fts5_locale('a')"],
       "SELECT a FROM plain WHERE plain MATCH fts5_locale('en', 'one')",
-      "INSERT INTO ft(ft) VALUES('integrity-check')",
+      command('integrity-check'),
     ],
     tables: ['ft', 'plain'],
   },

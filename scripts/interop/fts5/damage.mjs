@@ -3,17 +3,21 @@ import assert from 'node:assert/strict';
 import { startDatabase } from '../planner/sessions.mjs';
 import { isPicked, repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
+import { createCommandWriter } from './commands.mjs';
 import { findSearchDifferences, openSearchSession } from './sessions.mjs';
 
-// Tables of FTS5 whose shadow tables were written over by SQL, so that both sides meet the same damage.
+// Tables of FTS5 whose shadow tables were written over by SQL, so that both sides meet the same damage. Every table is
+// t.
+
+const command = createCommandWriter('t');
 
 const inTransaction = (statements) => statements.flatMap((statement) => ['BEGIN', statement, 'ROLLBACK']);
 
-// What each damaged table is asked for, by the words first and second, which its rows have: whole doclists in both
-// directions, parts of them, their positions, the check, and changes, each of which is undone.
-export const buildDamageStatements = ({ table, first, second, rowid }) =>
+// What each damaged table is asked for, by two words that its rows have: whole doclists in both directions, parts of
+// them, their positions, the check, and changes, each of which is undone.
+export const buildDamageStatements = ({ words: [first, second], rowid }) =>
 {
-  const match = `FROM ${table} WHERE ${table} MATCH`;
+  const match = 'FROM t WHERE t MATCH';
 
   return [
     `SELECT rowid ${match} '${first}'`,
@@ -22,16 +26,16 @@ export const buildDamageStatements = ({ table, first, second, rowid }) =>
     `SELECT rowid ${match} '${first} AND ${second}'`,
     `SELECT rowid ${match} '${first} NOT ${second}*'`,
     `SELECT rowid ${match} '${first.slice(0, 1)}*'`,
-    `SELECT rowid, highlight(${table}, 0, '[', ']'), snippet(${table}, -1, '[', ']', '...', 5) ${match} '${second}'`,
+    `SELECT rowid, highlight(t, 0, '[', ']'), snippet(t, -1, '[', ']', '...', 5) ${match} '${second}'`,
     `SELECT rowid, rank ${match} '${second}*' ORDER BY rank`,
-    `SELECT rowid FROM ${table} WHERE rowid = ${rowid}`,
-    `INSERT INTO ${table}(${table}) VALUES('integrity-check')`,
+    `SELECT rowid FROM t WHERE rowid = ${rowid}`,
+    command('integrity-check'),
     ...inTransaction([
-      `DELETE FROM ${table} WHERE rowid = ${rowid}`,
-      `INSERT INTO ${table}(rowid) VALUES(${rowid + 1000})`,
-      `INSERT INTO ${table}(${table}, rank) VALUES('merge', -100)`,
-      `INSERT INTO ${table}(${table}) VALUES('optimize')`,
-      `INSERT INTO ${table}(${table}) VALUES('rebuild')`,
+      `DELETE FROM t WHERE rowid = ${rowid}`,
+      `INSERT INTO t(rowid) VALUES(${rowid + 1000})`,
+      command('merge', -100),
+      command('optimize'),
+      command('rebuild'),
     ]),
   ];
 };
@@ -79,9 +83,7 @@ export const findDamageDifferences = async (bench, { encoding, setup, damages, s
 
 const pickByte = (random) => random.pickFrom([0, 1, 2, 3, 4, 127, 128, 255, random.pickBelow(256), random.pickBelow(256)]);
 
-const toHex = (bytes) => bytes.map((byte) => byte.toString(16).padStart(2, '0')).join('');
-
-// One of the first rows of a table in the order of its key, or of the last ones.
+// One of the first rows of a shadow table in the order of its key, or of the last ones.
 const writeRowCondition = (random, table, key) =>
 {
   const direction = random.pickFrom(['ASC', 'DESC']);
@@ -93,27 +95,27 @@ const writeRowCondition = (random, table, key) =>
 const writeBlob = (random, column) =>
 {
   const start = `abs(${random.pickBelow(4000)} % max(length(${column}), 1))`;
-  const bytes = toHex(Array.from({ length: random.pickFrom([1, 1, 1, 2, 5]) }, () => pickByte(random)));
-  const width = random.pickFrom([bytes.length / 2, bytes.length / 2, 0, 3]);
+  const bytes = Buffer.from(Array.from({ length: random.pickFrom([1, 1, 1, 2, 5]) }, () => pickByte(random)));
+  const width = random.pickFrom([bytes.length, bytes.length, 0, 3]);
   const kept = `substr(${column}, 1, ${start})`;
 
   return isPicked(random, 6)
     ? `CAST(${kept} AS BLOB)`
-    : `CAST(${kept} || x'${bytes}' || substr(${column}, ${start} + ${width + 1}) AS BLOB)`;
+    : `CAST(${kept} || x'${bytes.toString('hex')}' || substr(${column}, ${start} + ${width + 1}) AS BLOB)`;
 };
 
 const damageKinds = repeatByWeight([
-  [12, (random, table) => `UPDATE ${table}_data SET block = ${writeBlob(random, 'block')}
-    WHERE ${writeRowCondition(random, `${table}_data`, 'id')}`],
-  [2, (random, table) => `UPDATE ${table}_data SET block = ${writeBlob(random, 'block')} WHERE id = 10`],
-  [1, (random, table) => `UPDATE ${table}_data SET block = ${writeBlob(random, 'block')} WHERE id = 1`],
-  [1, (random, table) => `DELETE FROM ${table}_data WHERE ${writeRowCondition(random, `${table}_data`, 'id')}`],
-  [1, (random, table) => `UPDATE OR REPLACE ${table}_idx SET term = ${writeBlob(random, 'term')}
-    WHERE ${writeRowCondition(random, `${table}_idx`, 'segid, term')}`],
-  [1, (random, table) => `UPDATE ${table}_idx SET pgno = pgno + ${random.pickFrom([-2, -1, 1, 2, 100])}
-    WHERE ${writeRowCondition(random, `${table}_idx`, 'segid, term')}`],
-  [1, (random, table) => `DELETE FROM ${table}_idx WHERE ${writeRowCondition(random, `${table}_idx`, 'segid, term')}`],
+  [12, (random) => `UPDATE t_data SET block = ${writeBlob(random, 'block')}
+    WHERE ${writeRowCondition(random, 't_data', 'id')}`],
+  [2, (random) => `UPDATE t_data SET block = ${writeBlob(random, 'block')} WHERE id = 10`],
+  [1, (random) => `UPDATE t_data SET block = ${writeBlob(random, 'block')} WHERE id = 1`],
+  [1, (random) => `DELETE FROM t_data WHERE ${writeRowCondition(random, 't_data', 'id')}`],
+  [1, (random) => `UPDATE OR REPLACE t_idx SET term = ${writeBlob(random, 'term')}
+    WHERE ${writeRowCondition(random, 't_idx', 'segid, term')}`],
+  [1, (random) => `UPDATE t_idx SET pgno = pgno + ${random.pickFrom([-2, -1, 1, 2, 100])}
+    WHERE ${writeRowCondition(random, 't_idx', 'segid, term')}`],
+  [1, (random) => `DELETE FROM t_idx WHERE ${writeRowCondition(random, 't_idx', 'segid, term')}`],
 ]);
 
-// A statement that damages the index of a table.
-export const buildDamage = (random, table) => random.pickFrom(damageKinds)(random, table);
+// A statement that damages the index of the table.
+export const buildDamage = (random) => random.pickFrom(damageKinds)(random);

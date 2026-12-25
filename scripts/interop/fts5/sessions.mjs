@@ -21,6 +21,10 @@ const roundRows = (rows) => rows.map((row) => row.split(',').map(roundWord).join
 // The README of sqlite_fts5 says why total_changes() differs.
 const leaveOutTotal = ([changes, , lastRowid]) => [changes, lastRowid];
 
+// toComparedCounters for a table with contentless_delete=1. The README of sqlite_fts5 says why last_insert_rowid()
+// differs behind a DELETE without the text.
+export const keepChanges = ([changes]) => [changes];
+
 // The differences of statements that run one behind the other. options are those of compareStatement for each of them.
 export const findSearchDifferences = (session, statements, options = {}) =>
 {
@@ -34,7 +38,7 @@ export const findSearchDifferences = (session, statements, options = {}) =>
 };
 
 // The differences in the rows of every table that FTS5 keeps for a table.
-export const findShadowDifferences = (session, table, options = {}) =>
+const findShadowDifferences = (session, table, options) =>
 {
   return findSearchDifferences(session, shadowNames.map((name) => `SELECT * FROM ${table}_${name}`), options);
 };
@@ -49,7 +53,7 @@ export const openSearchSession = async (bench, options) =>
 };
 
 // Has each side go on in the file that the other one wrote, or back in its own.
-export const exchangeFiles = async ({ sqlite, planner }, isBack = false) =>
+const exchangeFiles = async ({ sqlite, planner }, isBack) =>
 {
   const [sqliteFile, packageFile] =
     isBack ? [SQLITE_DATABASE, PACKAGE_DATABASE] : [PACKAGE_DATABASE, SQLITE_DATABASE];
@@ -57,17 +61,36 @@ export const exchangeFiles = async ({ sqlite, planner }, isBack = false) =>
   await expectAnswer(planner, `open ${packageFile}`, 'ok');
 };
 
+// The differences of parts, which are lists of statements, and behind each part those of what FTS5 keeps for tables.
+// From one part to the next the sides exchange their files, and at the end both files are checked for damage. No part
+// may leave a transaction open. comparison are the options of compareStatement for each statement.
+export const findPartsDifferences = async (session, { tables, parts, ...comparison }) =>
+{
+  const differences = [];
+
+  for (const [i, statements] of parts.entries())
+  {
+    if (i > 0)
+    {
+      await exchangeFiles(session, i % 2 === 0);
+    }
+
+    differences.push(...(await findSearchDifferences(session, statements, comparison)));
+
+    for (const table of tables)
+    {
+      differences.push(...(await findShadowDifferences(session, table, comparison)));
+    }
+  }
+
+  return [...differences, ...(await findDamage(session))];
+};
+
 // Holds the package to sqlite3 for statements over a database that setup makes, and then the tables of FTS5 that they
 // leave. options has the fields of startDatabase.
 export const compareSearches = async (bench, { tables, statements, ...options }) =>
 {
   const session = await openSearchSession(bench, options);
-  const differences = await findSearchDifferences(session, statements);
 
-  for (const table of tables)
-  {
-    differences.push(...(await findShadowDifferences(session, table)));
-  }
-
-  expectNoDifferences([...differences, ...(await findDamage(session))]);
+  expectNoDifferences(await findPartsDifferences(session, { tables: tables, parts: [statements] }));
 };
