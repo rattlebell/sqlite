@@ -1,13 +1,13 @@
 //! ALTER TABLE: the texts it leaves, what it asks the authorizer, and what it plans beside the texts.
 
 use rattlebell__sqlite_schema::{
-    Authorization, BoundStep, DataWork, DatabaseChange, ModuleCall, ModuleWork, RefusedRows,
+    Authorization, BoundStatement, BoundStep, DataWork, DatabaseChange, ModuleCall, ModuleWork, RefusedRows,
 };
 use rattlebell__sqlite_vm::DatabaseId;
 use sqlite_test_support::corpus::{answers_of, blocks_of};
 
 use crate::corpus::{entries, Entry};
-use crate::support::{text, TestAuthorizer, TestConnection};
+use crate::support::{text, writable, TestAuthorizer, TestConnection};
 
 const SCHEMA: [&str; 6] = [
     "CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE)",
@@ -205,6 +205,12 @@ table|t|t|2|CREATE TABLE t(a UNIQUE, b)
 ALTER TABLE t RENAME TO n
 !! error in  sqlite_autoindex_t_1 after rename: orphan index
 
+table|t|t|2|CREATE TABLE t(a UNIQUE)
+index|sqlite_autoindex_t_1|t|3|
+index|sqlite_autoindexfoo|t|4|CREATE INDEX sqlite_autoindexfoo ON t(a)
+ALTER TABLE t RENAME TO u
+!! error in index sqlite_autoindex_uo after rename: no such table: main.t
+
 table|t|t|2|CREATE TABLE t(a, b)
 INDEX|i|t|3|CREATE INDEX i ON t(b)
 VIEW|v|v|0|CREATE VIEW v AS SELECT b, nope FROM t
@@ -260,6 +266,7 @@ pub fn run() {
     check_format();
     check_rename_as_before();
     check_writable_schema();
+    check_damaged_names();
     check_missing_collation();
     check_defended_trigger();
     check_nested_windows();
@@ -332,13 +339,17 @@ fn check_quotes() {
 }
 
 /// The columns `name` and `tbl_name` of the schema table, which no text of the corpus shows.
+fn names_of_rows(connection: &TestConnection) -> Vec<(String, String)> {
+    let rows = connection.catalog.schema(DatabaseId::MAIN).map(|schema| schema.rows().to_vec()).unwrap_or_default();
+    let shown = |name: &Option<_>| name.as_ref().map(|name| format!("{}", name)).unwrap_or_default();
+    rows.iter().map(|row| (shown(&row.name), shown(&row.table_name))).collect()
+}
+
 fn check_names_of_rows() {
     let made = ["CREATE TABLE t(a UNIQUE, b PRIMARY KEY)", "CREATE INDEX i ON t(a)", "CREATE TABLE w(a UNIQUE)"];
     let mut connection = TestConnection::with_schema(&made);
     connection.carry_out("ALTER TABLE t RENAME TO \"n n\"");
-    let rows = connection.catalog.schema(DatabaseId::MAIN).map(|schema| schema.rows().to_vec()).unwrap_or_default();
-    let shown = |name: &Option<_>| name.as_ref().map(|name| format!("{}", name)).unwrap_or_default();
-    let names: Vec<_> = rows.iter().map(|row| (shown(&row.name), shown(&row.table_name))).collect();
+    let names = names_of_rows(&connection);
     let expected = [
         ("n n", "n n"),
         ("sqlite_autoindex_n n_1", "n n"),
@@ -577,6 +588,65 @@ fn check_writable_schema() {
     connection.carry_out(statement);
     let view = "CREATE VIEW w AS SELECT \"n\".a FROM \"n\"";
     assert_eq!(texts_of(&connection), ["CREATE TABLE \"n\"(a, b)", made[1], view, made[3]]);
+
+    // An index can have a name that only begins as that of a constraint. It gets a new one, and keeps its text.
+    let mut connection = TestConnection::with_schema(&["CREATE TABLE t(a UNIQUE)"]);
+    connection.settings.allows_schema_writes = true;
+    let index = "CREATE INDEX sqlite_autoindexfoo ON t(a)";
+    connection.carry_out(index);
+    connection.carry_out("ALTER TABLE t RENAME TO u");
+    let names = [("u", "u"), ("sqlite_autoindex_u_1", "u"), ("sqlite_autoindex_uo", "u")];
+    assert_eq!(names_of_rows(&connection), names.map(|(name, table)| (name.to_string(), table.to_string())));
+    assert_eq!(texts_of(&connection), ["CREATE TABLE \"u\"(a UNIQUE)", "", index]);
+
+    // The statement of SQLite passes over a row without a type, since it asks whether that is another one than `index`.
+    let rows = [
+        "table|t|t|2|CREATE TABLE t(a)",
+        "NULL|v|v|0|CREATE VIEW v AS SELECT a FROM t",
+        "view|w|w|0|CREATE VIEW w AS SELECT a FROM t",
+    ];
+    let untyped = "CREATE VIEW v AS SELECT a FROM t";
+    for (statement, table, view) in [
+        ("ALTER TABLE t RENAME TO n", "CREATE TABLE \"n\"(a)", "CREATE VIEW w AS SELECT a FROM \"n\""),
+        ("ALTER TABLE t RENAME a TO b", "CREATE TABLE t(b)", "CREATE VIEW w AS SELECT b FROM t"),
+    ] {
+        let mut connection = TestConnection::with_schema(&[]);
+        connection.settings.allows_schema_writes = true;
+        connection.take_rows(writable(DatabaseId::MAIN, "main"), &rows);
+        connection.carry_out(statement);
+        assert_eq!(texts_of(&connection), [table, untyped, view], "{}", statement);
+    }
+}
+
+/// Carries out a statement that is no UTF-8, or gives the message it is refused with.
+fn run_bytes(connection: &mut TestConnection, statement: &[u8]) -> Result<(), String> {
+    let prepared = connection.prepare(statement).map_err(|error| error.to_string())?;
+    let Some(BoundStatement::Schema(plan)) = prepared.statement.map(|statement| statement.kind) else {
+        panic!("no change of the schema: {}", String::from_utf8_lossy(statement));
+    };
+    connection.apply(&plan).map_err(|error| error.to_string())
+}
+
+/// SQLite counts each byte of a tail in the name of a table that no lead byte stands before, and cuts the name of an
+/// index as `substr` does, where it belongs to such a byte before it.
+fn check_damaged_names() {
+    for table in [&[0xbd, 0xbd][..], &[b'a', 0x80, 0x81]] {
+        let mut connection = TestConnection::with_schema(&[]);
+        assert_eq!(run_bytes(&mut connection, &[b"CREATE TABLE ", table, b"(x UNIQUE)"].concat()), Ok(()));
+        let renamed = run_bytes(&mut connection, &[b"ALTER TABLE ", table, b" RENAME TO u"].concat());
+        let message = "error in index sqlite_autoindex_u1 after rename: orphan index";
+        assert_eq!(renamed, Err(message.to_string()), "{:x?}", table);
+    }
+    for (index, expected) in [
+        (&b"sqlite_autoindex\x80xyz"[..], "sqlite_autoindex_uyz"),
+        (b"sqlite_autoindex_\x80xyz", "sqlite_autoindex_uxyz"),
+    ] {
+        let mut connection = TestConnection::with_schema(&["CREATE TABLE t(a)"]);
+        connection.settings.allows_schema_writes = true;
+        assert_eq!(run_bytes(&mut connection, &[b"CREATE INDEX ", index, b" ON t(a)"].concat()), Ok(()));
+        connection.carry_out("ALTER TABLE t RENAME TO u");
+        assert_eq!(names_of_rows(&connection)[1], (expected.to_string(), "u".to_string()), "{:x?}", index);
+    }
 }
 
 fn check_stored_rows() {
