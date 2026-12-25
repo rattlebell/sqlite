@@ -88,9 +88,11 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - What DROP TABLE, DROP INDEX, a rename of a table, and ANALYZE change in `sqlite_sequence` and in the tables of the
     statistics looks at the foreign keys that name these tables. So one that cannot be bound is refused with
     `foreign key mismatch`, and the actions of the others stand in `effects`.
-  - Of several faults in the triggers and the foreign keys of a statement, and in the statement itself, the one that
-    SQLite reports is reported: `UPDATE t` names the table missing in the newest of its triggers, where it was that of a
-    BEFORE trigger, and a foreign key that cannot be bound goes before both.
+  - DROP TABLE, DROP INDEX, a rename of a table, and ANALYZE refuse a view under the name of a table that they change, as
+    in `cannot modify sqlite_sequence because it is a view`, and a rename refuses a generated column `name` of
+    `sqlite_sequence`. Only `writable_schema` can make either.
+  - Of several faulty triggers of an UPDATE or a DELETE the newest one is reported, whatever its time, where a BEFORE
+    trigger went first. A fault of the statement itself goes before both, and so does a foreign key that cannot be bound.
 - tell a planner what a change touches (#26)
   - `INSERT INTO a SELECT * FROM b` between tables of one shape is taken where SQLite copies the rows whatever stands
     in the target, also with generated columns, with a HAVING or an ON CONFLICT clause that it does not read then, or

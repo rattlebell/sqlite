@@ -18,7 +18,7 @@ use crate::bind::foreign_key::KeyChange;
 use crate::bind::from::{ExpandedSource, ExpandedSourceKind};
 use crate::bind::query::{ExpandedCoreKind, ExpandedQuery, ExpandedSelect, Nested};
 use crate::bind::target::{ChangeEvent, Target};
-use crate::binder::{Binder, LateFault, Scope};
+use crate::binder::{Binder, Scope};
 use crate::bound::change::{BoundAssignment, BoundJoinedRows, BoundUpdate, ChangedColumns, RowEffects};
 use crate::bound::expression::{BoundColumn, BoundExpression, BoundExpressionKind, RowField, RowReference};
 use crate::bound::query::{BoundSelect, BoundSource, QueryOrigin};
@@ -55,7 +55,7 @@ pub(crate) struct UpdateParts<'p, 'a> {
 /// A field that an assignment names, with what the authorizer leaves of its change.
 pub(crate) struct AssignedField {
     field: RowField,
-    permission: Permission,
+    pub(crate) permission: Permission,
 }
 
 impl<'a> Binder<'a> {
@@ -85,9 +85,7 @@ impl<'a> Binder<'a> {
         let (assignments, view, filter, from) = match &change.from {
             None => {
                 let assignments = self.bind_assignments(&target, &written, || target.scope())?;
-                let fault_of_values = self.take_late_fault();
                 let (view, filter) = self.bind_target_rows(&target, change.filter.as_ref())?;
-                self.restore_fault_of_values(fault_of_values);
                 (assignments, view, filter, None)
             }
             Some(from) => {
@@ -121,14 +119,15 @@ impl<'a> Binder<'a> {
         written: &[WrittenAssignment<'a>],
         scope: impl Fn() -> Scope,
     ) -> Result<Vec<BoundAssignment>, SchemaError> {
-        let mut late_fault = self.take_late_fault();
         let mut assigned = Vec::with_capacity(written.len());
         let mut values = Vec::with_capacity(written.len());
         let mut own_faults = Vec::with_capacity(written.len());
         for assignment in written {
-            let value = self.over_rows(scope(), |binder| binder.bind_assigned(assignment))?;
-            own_faults.push(self.take_late_fault());
-            values.push((assignment.columns.len(), value));
+            let (value, own_fault) = self.bind_apart(|binder| {
+                binder.over_rows(scope(), |binder| binder.bind_assigned(assignment))
+            });
+            values.push((assignment.columns.len(), value?));
+            own_faults.push(own_fault);
             for name in assignment.columns {
                 assigned.push(self.assign_column(target, name.text())?);
             }
@@ -137,14 +136,10 @@ impl<'a> Binder<'a> {
         for (assignment, own_fault) in kept_assignments(&assigned, values).into_iter().zip(own_faults) {
             // SQLite writes no program for a value that goes nowhere.
             if let Some(assignment) = assignment {
-                // It writes a new rowid before the triggers, whose faults hide some of those in the other values.
-                let gives_rowid = assignment.columns.contains(&Some(RowField::Rowid));
-                let own_fault = if gives_rowid { own_fault.map(LateFault::as_strong) } else { own_fault };
-                late_fault = late_fault.or(own_fault);
+                self.note_behind(own_fault);
                 assignments.push(assignment);
             }
         }
-        self.restore_late_fault(late_fault);
         Ok(assignments)
     }
 
@@ -360,25 +355,17 @@ impl<'a> Binder<'a> {
         let UpdateParts { target, names, assignments, view, from, filter, conflict, returning } = parts;
         let changed = self.changed_columns(target.database, target.table(), fields_of(&assignments))?;
         let change = KeyChange::Update(&changed);
-        let triggers = target.triggers_for(ChangeEvent::Update(names));
         self.refuse_returned_star(returning)?;
-        let keys = self.affected_keys(target, change)?;
-        let given_values = self.require_replaced_nulls(target, conflict, |column| changed.has(column));
+        let mut effects = self.affected_keys(target, change)?;
+        self.require_replaced_nulls(target, conflict, |column| changed.has(column));
         let replaces = self.replaces_on_update(target, &changed, conflict)?;
-        let replaced_keys = if replaces { Some(self.replaced_keys(target)?) } else { None };
-        given_values?;
-        self.end_strong_late_faults()?;
-        if target.view().is_some() || from.is_some() {
-            // The values come before the triggers there.
-            self.end_late_faults()?;
-        }
-
-        let mut effects = self.request_effects(target, triggers, keys, conflict)?;
+        let mut replaced = if replaces { self.replaced_keys(target)? } else { RowEffects::default() };
         self.end_late_faults()?;
-        let replaced = match replaced_keys {
-            Some(keys) => self.request_replaced(target, keys)?,
-            None => RowEffects::default(),
-        };
+
+        self.request_triggers(target, target.triggers_for(ChangeEvent::Update(names)), conflict, &mut effects)?;
+        if replaces {
+            self.request_replaced(target, &mut replaced)?;
+        }
         self.request_actions(target, &mut effects.parent_keys, change)?;
         let returning = self.bind_returning(target, RowReference::New, returning)?;
         let name = match &from {
@@ -453,7 +440,7 @@ pub(crate) fn kept_assignments(
 }
 
 /// The fields that assignments give a value.
-pub(crate) fn fields_of(assignments: &[BoundAssignment]) -> impl Iterator<Item = RowField> {
+fn fields_of(assignments: &[BoundAssignment]) -> impl Iterator<Item = RowField> {
     assignments.iter().flat_map(|assignment| &assignment.columns).filter_map(|column| *column)
 }
 
