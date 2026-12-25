@@ -29,7 +29,8 @@ const writeReal = (word) =>
   return /[.e]/u.test(digits) ? digits : `${digits}.0`;
 };
 
-const writeWord = (word, encoding) =>
+// A word of values.mjs as SQL that both programs take.
+export const writeWord = (word, encoding) =>
 {
   if (word.startsWith('r:'))
   {
@@ -76,7 +77,7 @@ const writeList = (random, write) =>
 };
 
 // The calls that take any value for each argument, by how many they take. The README of sqlite_functions names why
-// concat and concat_ws differ over a blob in UTF-16, so they are not here.
+// concat and concat_ws differ over a blob in UTF-16, and pow in its last digit, so they are not here.
 const functionNames = {
   1: [
     ...['abs', 'length', 'octet_length', 'lower', 'upper', 'typeof', 'hex', 'quote', 'trim', 'ltrim', 'rtrim', 'round'],
@@ -85,7 +86,7 @@ const functionNames = {
   ],
   2: [
     ...['coalesce', 'ifnull', 'nullif', 'instr', 'round', 'substr', 'trim', 'min', 'max', 'glob', 'like', 'iif'],
-    ...['json_extract', 'json_array', 'printf', 'pow', 'mod'],
+    ...['json_extract', 'json_array', 'printf', 'mod'],
   ],
   3: ['coalesce', 'substr', 'replace', 'min', 'max', 'iif', 'json_object', 'like'],
 };

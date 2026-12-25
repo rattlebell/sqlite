@@ -65,6 +65,8 @@ const lookups = [
   'SELECT a FROM t NOT INDEXED WHERE a = 5',
   'SELECT a FROM t WHERE a = 5 OR 0',
   'SELECT a FROM t WHERE 0 OR (a = 5 AND b = 2)',
+  'SELECT a FROM t WHERE likely(a = 5 OR 0) OR 0',
+  'SELECT a FROM t WHERE (a = 5 COLLATE nocase) OR 0',
   'SELECT rowid, b FROM plain WHERE rowid = 2',
   'SELECT * FROM generated WHERE a = 3',
   'SELECT * FROM empty WHERE a = 1',
