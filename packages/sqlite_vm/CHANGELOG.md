@@ -20,6 +20,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - attach the new database of vacuum and list a program line by line (#34)
   - `Program::explain` gives an iterator in place of a `Vec`, which makes each line when it is asked for, since all of
     them together can take far more memory than the program.
+- run SQL within a statement (#42)
+  - `TableFunction` is `HostedFunction`, and `RoutineBuilder::table_call` is `RoutineBuilder::hosted_call`, since such a
+    function need not belong to a virtual table: a function of SQL can run programs too.
 
 ### Features
 
@@ -45,7 +48,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - run SQL within a statement (#42)
   - `HostStatement::prepare_sql` takes the text of a statement and has the `SqlCompiler` make its program, which the
     connection gives to `Machine::set_sql_compiler`. A step has it compiled anew where the schema changed.
-  - `HostStatement::rows` runs a statement to its end and answers its rows, and `HostStatement::column_count` and
+    `TextSettings` says whether the text may name a virtual table, and whether it is held to the trust of a view.
+  - `HostStatement::run_to_end` runs a statement to its end and answers its rows, and `HostStatement::column_count` and
     `Program::column_count` tell how many columns they have. `Row::to_values` copies one.
   - `Instruction::PageSize` gives the size of the pages of a database, of an empty one the size it gets.
   - `VmError::LockedVirtualTable` is `SQLITE_LOCKED_VTAB`, for a virtual table that takes no change under a scan.
