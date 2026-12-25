@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__sqlite_fts5` in each release, the newest
 
 ### Features
 
-- add the package rattlebell__sqlite_fts5
+- add the package rattlebell__sqlite_fts5 (#46)
