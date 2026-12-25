@@ -4,6 +4,11 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
 
 ## 0.1.1
 
+### Features
+
+- tell the page size of an empty database (#37)
+  - `Btree::geometry` gives the size of the pages, while a database is empty the one it gets with the first write.
+
 ### Fixes
 
 - lay out pages as sqlite does when it replaces and fills (#27)
