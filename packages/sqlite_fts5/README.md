@@ -93,8 +93,6 @@ derives, since it holds the statement of the machine that calls the function, bo
   ahead of the row, and for a prefix in descending order with `detail=none`.
 - **`ORDER BY rank` with a function of SQL alone**, such as `abs()`, fails with `no such function`, where SQLite sorts
   by it. Such a function sees only the number of the cursor, so it ranks nothing.
-- **A scan without a query** does not see what the same connection changes while it runs, where SQLite gives a new row
-  that is still ahead and leaves out one that is gone.
 - **A page size above 65516** counts as 65516. SQLite writes leaves there whose size does not go into their header, and
   cannot read them again.
 
