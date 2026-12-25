@@ -96,9 +96,20 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundSelect` has the field `is_ordered_outside`, whether SQLite reads the compound through `SELECT * FROM (…)` to
     order it. Whoever builds a `BoundSelect` sets it to `false` for a query that is no such compound.
     `BoundSelect::of_source` is public and builds one over one source from its results and its filter.
+- answer what a planner asks of a change and of a folded number (#46)
+  - `BoundExpression` has the field `is_folded`, whether it is a 0 or a 1 that the parser of SQLite has in place of a
+    condition, such as `x IN ()`. `likeness` does not ask for it. `BoundExpression::plain` sets it to `false`.
+  - `BoundUpdate` and `BoundDelete` have the field `named_columns`: the columns that WHERE names, by which SQLite asks
+    whether an index covers the search of the rows. With a FROM clause it is that of the first source.
+  - `BoundView` has the field `affinities`, the type that each column of the view prefers. An UPDATE converts its new
+    row by them.
 
 ### Features
 
+- answer what a planner asks of a change and of a folded number (#46)
+  - `BoundExpression::likeness_by` compares two expressions as `likeness` does, by a rule of the caller that can answer
+    for a pair of parts with a `PairAnswer`: whether they are the same, or which expression to compare in place of the
+    first.
 - complete what a planner asks of a statement (#32)
   - The statement VACUUM holds the trees and the rows that the new database gets, and the tables to copy, in the order of
     SQLite.
@@ -113,6 +124,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
+- answer what a planner asks of a change and of a folded number (#46)
+  - An UPDATE with a FROM clause reports `table.*` in RETURNING and a foreign key that cannot be bound before a fault in
+    FROM, in a value, or in WHERE, as SQLite does. It reported the fault of the query.
 - answer what a planner asks of groups, entries, and statistics (#44)
   - `x IS true COLLATE nocase` and `x IS true` are two different expressions for `likeness`, as in SQLite.
   - A compound with UNION, INTERSECT, or EXCEPT has the column names and the declared types of SQLite, and asks the

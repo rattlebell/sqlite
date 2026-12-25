@@ -11,6 +11,7 @@ use rattlebell__sqlite_vm::UnaryOperator;
 use crate::bound::expression::{
     BoundExpression, BoundExpressionKind, BoundFrame, BoundFrameBound, BoundInSet, RowReference, SortTerm,
 };
+use crate::bound::query::BoundSelect;
 
 /// How an expression stands to another one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -23,29 +24,116 @@ pub enum Likeness {
     Different,
 }
 
+/// What the rule of a caller of `BoundExpression::likeness_by` says of a pair of parts.
+#[derive(Debug, Clone, Copy)]
+pub enum PairAnswer<'t, Q = BoundSelect> {
+    /// Whether the two are the same, which nothing below them changes.
+    Settled(bool),
+    /// This expression, such as one inside of the first part, is compared in place of it.
+    Instead(&'t BoundExpression<Q>),
+}
+
 impl<Q> BoundExpression<Q> {
     /// Compares it with another one, which can be of a definition: a column of `RowReference::OwnRow` there is that
     /// column of any row. An expression that holds a query is like none, not even itself, and so are a RAISE and a
     /// `Refused`, which keeps its fault alone and not what it computes.
     pub fn likeness<P>(&self, other: &BoundExpression<P>) -> Likeness {
-        if self.is_collated() == other.is_collated() {
-            return if are_same(self, other) { Likeness::Same } else { Likeness::Different };
+        self.likeness_by(other, |_, _, _| None)
+    }
+
+    /// The same by a rule of the caller, which can answer for a pair of parts before they are compared, or leave them
+    /// to the comparison with `None`. So a parameter can stand for its value, as `sqlite3ExprCompare` takes it where it
+    /// has the `Parse` of the statement.
+    ///
+    /// The rule gets a part of this expression, the part of the other one in its place, and whether the two stand in a
+    /// list: the values of IN, the bounds of BETWEEN, or anything within a call, a CASE, or a row, where SQLite looks
+    /// for no value of a parameter. It is asked for the two expressions themselves first, also where one of them alone
+    /// has a COLLATE around it, and then without that. From there on it goes from the first operand to the last, each
+    /// with all that is below it, and ends at the first pair that differs. The NOT around a part is compared before,
+    /// and the rule sees the part without it.
+    pub fn likeness_by<'t, P>(
+        &'t self,
+        other: &'t BoundExpression<P>,
+        mut rule: impl FnMut(&'t BoundExpression<Q>, &'t BoundExpression<P>, bool) -> Option<PairAnswer<'t, Q>>,
+    ) -> Likeness {
+        let mut expression = self;
+        if expression.is_collated() != other.is_collated() {
+            match rule(expression, other, false) {
+                Some(PairAnswer::Settled(true)) => return Likeness::Same,
+                Some(PairAnswer::Settled(false)) => return Likeness::Different,
+                Some(PairAnswer::Instead(part)) => expression = part,
+                None => {}
+            }
         }
-        let (left, right) = (self.without_collations(), other.without_collations());
+        if expression.is_collated() == other.is_collated() {
+            return if are_same(expression, other, rule) { Likeness::Same } else { Likeness::Different };
+        }
         // SQLite looks at a small number before it looks for COLLATE.
-        if !left.is_small_integer() && are_same(left, right) { Likeness::ButCollation } else { Likeness::Different }
+        if expression.is_small_integer() || other.is_small_integer() {
+            return Likeness::Different;
+        }
+        let is_same = are_same(expression.without_collations(), other.without_collations(), rule);
+        if is_same { Likeness::ButCollation } else { Likeness::Different }
+    }
+
+    /// How many of its operands stand in front of its lists, for which SQLite has a place of their own: `pLeft` and
+    /// `pRight` of `Expr`.
+    fn count_before_lists(&self) -> usize {
+        match &self.kind {
+            BoundExpressionKind::Binary { .. } | BoundExpressionKind::Comparison(_) => 2,
+            BoundExpressionKind::Unary { .. }
+            | BoundExpressionKind::Negate(_)
+            | BoundExpressionKind::Plus(_)
+            | BoundExpressionKind::NullTest { .. }
+            | BoundExpressionKind::Between(_)
+            | BoundExpressionKind::In(_)
+            | BoundExpressionKind::Cast { .. }
+            | BoundExpressionKind::Collate(_)
+            | BoundExpressionKind::Element { .. }
+            | BoundExpressionKind::IfMatched { .. } => 1,
+            BoundExpressionKind::Literal(_)
+            | BoundExpressionKind::Parameter(_)
+            | BoundExpressionKind::Column(_)
+            | BoundExpressionKind::Exists(_)
+            | BoundExpressionKind::Subquery(_)
+            | BoundExpressionKind::Call(_)
+            | BoundExpressionKind::Aggregate(_)
+            | BoundExpressionKind::Window(_)
+            | BoundExpressionKind::MissingFunction(_)
+            | BoundExpressionKind::Refused(_)
+            | BoundExpressionKind::Case(_)
+            | BoundExpressionKind::Row(_)
+            | BoundExpressionKind::Raise(_) => 0,
+        }
     }
 }
 
 /// It needs no stack, however deep the expressions nest.
-fn are_same<Q, P>(left: &BoundExpression<Q>, right: &BoundExpression<P>) -> bool {
-    let mut open = vec![(left, right)];
-    while let Some((left, right)) = open.pop() {
+fn are_same<'t, Q, P>(
+    left: &'t BoundExpression<Q>,
+    right: &'t BoundExpression<P>,
+    mut rule: impl FnMut(&'t BoundExpression<Q>, &'t BoundExpression<P>, bool) -> Option<PairAnswer<'t, Q>>,
+) -> bool {
+    let mut open = vec![(left, right, false)];
+    while let Some((left, right, is_in_list)) = open.pop() {
         let ((left, left_count), (right, right_count)) = (without_not(left), without_not(right));
-        if left_count != right_count || left.token != right.token || !has_same_head(left, right) {
+        if left_count != right_count {
             return false;
         }
-        open.extend(left.operands().into_iter().zip(right.operands()));
+        let left = match rule(left, right, is_in_list) {
+            None => left,
+            Some(PairAnswer::Settled(true)) => continue,
+            // The other part has no NOT any more.
+            Some(PairAnswer::Instead(part)) if without_not(part).1 == 0 => part,
+            Some(PairAnswer::Settled(false) | PairAnswer::Instead(_)) => return false,
+        };
+        if left.token != right.token || !has_same_head(left, right) {
+            return false;
+        }
+        let first_listed = left.count_before_lists();
+        let operands = left.operands().into_iter().zip(right.operands()).enumerate();
+        let operands = operands.map(|(place, (left, right))| (left, right, is_in_list || place >= first_listed));
+        open.extend(operands.collect::<Vec<_>>().into_iter().rev());
     }
     true
 }

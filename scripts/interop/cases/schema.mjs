@@ -2,14 +2,18 @@ import assert from 'node:assert/strict';
 
 import { askForValue } from '../bench.mjs';
 import { encodings } from '../layouts.mjs';
+import { buildFaultyStatements, faultyTargets } from '../schema/fault-pairs.mjs';
 import { findRowDifferences } from '../schema/row-differences.mjs';
-import { openSchemaSession } from '../schema/sessions.mjs';
+import { openSchemaSession, setSchema } from '../schema/sessions.mjs';
+import { judgeStatementAnswers } from '../schema/statement-differences.mjs';
 import { buildRowDamage, parseStoredRow, storedRowsQuery } from '../schema/stored-rows.mjs';
 import {
   askPackage, askSqlite, compareAnswers, expectSameVerdicts, formatAnswers, loadRows, pickTexts,
 } from '../syntax/judging.mjs';
 import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
-import { buildRunQuestion, formatHeredoc, hexToStatement, joinLinesBehindSemicolon } from '../syntax/questions.mjs';
+import {
+  buildRunQuestion, formatHeredoc, hexToStatement, joinLinesBehindSemicolon, statementToHex,
+} from '../syntax/questions.mjs';
 import { createSeedCases } from '../topics.mjs';
 import { decodeText, formatRow, toSqlLiteral, toWordsSql } from '../values.mjs';
 
@@ -277,7 +281,35 @@ const checkDamagedSchemas = async (bench, seedParams) =>
   );
 };
 
+// Which of two faults a statement that changes rows ends with, and where in the text.
+const checkFaultPairs = async (bench) =>
+{
+  const session = await openSchemaSession(bench);
+  const judgements = [];
+
+  for (const { target, creations } of faultyTargets)
+  {
+    await setSchema(session, creations);
+
+    for (const statement of buildFaultyStatements(target))
+    {
+      session.restartSteps(...creations);
+      const command = `prepare ${statementToHex(statement)}`;
+      const packageAnswer = await askPackage(session.schema, command, { statement: statement, state: 'taken' });
+      const sqliteAnswer = await askSqlite(session, buildRunQuestion(statement));
+      const texts = { schemaText: creations.join('\n'), statement: statement };
+      const judgement = judgeStatementAnswers(session.plannerRefusals, texts, sqliteAnswer, packageAnswer);
+      const lines = [...creations, statement, ...judgement.reasons, ...formatAnswers(sqliteAnswer, packageAnswer)];
+      judgements.push({ verdict: judgement.verdict, text: lines.join('\n') });
+    }
+  }
+
+  expectSameVerdicts(judgements, 0);
+  assert.equal(pickTexts(judgements, 'refused').length, judgements.length, 'the statements that both refuse');
+};
+
 export const schemaCases = [
+  { name: 'schema: the fault of two in a statement that changes rows', run: checkFaultPairs },
   ...createSeedCases(
     `schema: ${SCHEMA_COUNT} schemas that sqlite3 wrote, by its pragmas`,
     [0, 1],
