@@ -4,7 +4,7 @@ import { damageDatabase, isDifferenceStated } from '../../damage.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
 import { encodings } from '../../layouts.mjs';
 import { loadDamagedFile, openDamagedFile, READ_SCHEMA_AGAIN, rewrite } from '../../planner/damaged-files.mjs';
-import { compareStatement, openPlannerSession, startDatabase } from '../../planner/sessions.mjs';
+import { compareStatement, openSession, startDatabase } from '../../planner/sessions.mjs';
 import { isPicked, maybe } from '../../random.mjs';
 import { createSeedCases } from '../../topics.mjs';
 import { wordToText } from '../../values.mjs';
@@ -310,7 +310,7 @@ const checkDatabase = async (session, kind, { random, encoding }) =>
 
 const checkDatabases = async (bench, kind, { seed, random, encoding }) =>
 {
-  const session = await openPlannerSession(bench);
+  const session = await openSession(bench, 'planner');
   const differences = [];
   let faultyCount = 0;
   let leftOutCount = 0;
