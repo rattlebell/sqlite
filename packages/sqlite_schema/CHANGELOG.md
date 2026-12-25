@@ -104,9 +104,16 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     source has them.
   - `BoundView` has the field `affinities`, the type that each column of the view prefers. An UPDATE converts its new
     row by them.
+- list the pragmas that read the schema (#52)
+  - `read_schema_pragma` gives the rows alone, a `Vec<Vec<Value>>`, and `PragmaRows` is gone. `SchemaPragma::columns`
+    names the columns, also before a statement runs.
+  - The `value` of `BoundStatement::Pragma` is one `Text`, without quotes and with its minus, in place of a
+    `PragmaValue`.
 
 ### Features
 
+- list the pragmas that read the schema (#52)
+  - `SchemaPragma::ALL` lists them, and each has its `name`.
 - answer what a planner asks of a change and of a folded number (#50)
   - `BoundExpression::likeness_by` compares two expressions as `likeness` does, by a rule of the caller that can answer
     for a pair of parts with a `Likeness`.
@@ -125,6 +132,12 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
+- find a shadow table whose suffix holds an underscore (#52)
+  - A table `v_node_map` belongs to a virtual table `v` whose module keeps something under `node_map`. So `table_list`
+    calls it a shadow table, and defensive mode keeps it from every statement, as in SQLite. Only what stands behind the
+    last underscore counted.
+  - Defensive mode takes DROP TABLE and ALTER TABLE of a virtual table under such a name.
+  - `table_list` goes through many tables beside many virtual tables without the product of the two.
 - answer what a planner asks of a change and of a folded number (#50)
   - An UPDATE with a FROM clause reports `table.*` in RETURNING, a foreign key that cannot be bound, and a DEFAULT that
     REPLACE needs and that cannot be computed before a fault in FROM, in a value, or in WHERE, as SQLite does. It
