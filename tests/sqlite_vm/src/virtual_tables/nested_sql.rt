@@ -5,23 +5,25 @@ use std::sync::{Arc, Mutex};
 
 use rattlebell__sqlite_format::TextEncoding;
 use rattlebell__sqlite_vm::{
-    CallError, ConflictClause, ConstraintKind, DatabaseUse, HostStatement, Program, ProgramBuilder, SqlCompiler,
-    StatementId, Step, TextSettings, VmError,
+    CallError, ConflictClause, ConstraintKind, DatabaseId, DatabaseUse, HostStatement, Program, ProgramBuilder,
+    SqlCompiler, StatementId, Step, TextSettings, VmError,
 };
 use sqlite_test_support::lawful;
 
-use super::bench::{insert, Bench, Variants};
-use super::notes::{cookie_within, push_next_cookie};
+use super::bench::{insert, push_insert_note, Bench, Variants, ABORT};
+use super::notes::cookie_within;
 use crate::journal::Journal;
+use crate::stored_table::{push_inserts, schema_table};
 use crate::support::{
-    build_program, define_with_parameters, integer, push_emit, push_emit_value, push_fail, run_nested, text, Rows,
-    BROKEN, NULL, READING, WRITING,
+    build_program, define_main, define_with_parameters, integer, push_emit, push_emit_value, push_fail,
+    push_next_cookie, run_nested, text, Rows, BROKEN, MAIN, NULL, READING, TEMPORARY, WRITING,
 };
 
 pub fn run(variants: &mut Variants) {
     check_a_statement_of_a_text(variants);
     check_a_machine_without_a_compiler(variants);
     check_a_text_whose_schema_changed(variants);
+    check_a_schema_that_the_statement_changes(variants);
     check_a_change_that_was_undone(variants);
     check_a_text_that_stays_outdated(variants);
     check_a_text_that_means_something_else(variants);
@@ -64,8 +66,9 @@ impl SqlCompiler for CookieCompiler {
         (self.build)(sql, cookie)
     }
 
-    fn forget_schemas(&self) {
-        self.journal.note("forget".to_string());
+    fn forget_schemas(&self, databases: &[DatabaseId]) {
+        let numbers: Vec<_> = databases.iter().map(|database| database.number()).collect();
+        self.journal.note(format!("forget {:?}", numbers));
     }
 }
 
@@ -80,7 +83,7 @@ where
         (self.0)(host)
     }
 
-    fn forget_schemas(&self) {}
+    fn forget_schemas(&self, _: &[DatabaseId]) {}
 }
 
 /// Has a table run `job` within a statement, on a machine with `compiler`, and answers what became of the statement.
@@ -187,7 +190,52 @@ fn check_a_text_whose_schema_changed(variants: &mut Variants) {
         Ok(())
     });
     let compiled = |cookie: u32| format!("compile cookie from a schema over stored tables at {}", cookie);
-    assert_eq!(calls, [compiled(1), "forget".to_string(), compiled(2), "forget".to_string(), compiled(3)]);
+    let forget = || "forget [0]".to_string();
+    assert_eq!(calls, [compiled(1), forget(), compiled(2), forget(), compiled(3)]);
+}
+
+/// What the statement around did to the schemas so far, the compiler has to forget before the next text: rows whose
+/// cookie comes later, and those of the temporary one, whose cookie stays. It hears of each change once.
+fn check_a_schema_that_the_statement_changes(variants: &mut Variants) {
+    let journal = Journal::default();
+    let compiler = CookieCompiler { build: Box::new(|_, cookie| Ok(telling_cookie(cookie))), journal: journal.clone() };
+    let mut bench = Bench::new(variants);
+    bench.machine.set_sql_compiler(Arc::new(compiler));
+    let table = bench.create("a");
+    for rowid in 1..=3 {
+        bench.journal.plan(&format!("a insert {}", rowid), |host| {
+            for _ in 0..2 {
+                host.prepare_sql("q", PLAIN, Vec::new())?;
+            }
+            Ok(())
+        });
+    }
+
+    let databases = [WRITING, DatabaseUse { database: TEMPORARY, ..WRITING }];
+    let altering = define_main(ProgramBuilder::new(TextEncoding::Utf8), &databases, |routine| {
+        let table = routine.virtual_table(Arc::clone(&table));
+        for database in [MAIN, TEMPORARY] {
+            push_inserts(routine, schema_table(database), &[100]);
+        }
+        push_insert_note(routine, table, 1, ABORT);
+        push_next_cookie(routine);
+        push_insert_note(routine, table, 2, ABORT);
+        push_insert_note(routine, table, 3, ABORT);
+    });
+    bench.execute(altering);
+    let compiled = |cookie: u32| format!("compile q at {}", cookie);
+    let expected = [
+        "forget [0, 1]".to_string(),
+        compiled(1),
+        compiled(1),
+        "forget [0]".to_string(),
+        compiled(2),
+        compiled(2),
+        compiled(2),
+        compiled(2),
+    ];
+    assert_eq!(journal.take_calls(), expected);
+    assert_eq!(bench.machine.take_changed_schemas(), [MAIN, TEMPORARY]);
 }
 
 /// The cookie of a change that was undone comes again with the next one, so the compiler has to forget what it read for
@@ -215,7 +263,8 @@ fn check_a_change_that_was_undone(variants: &mut Variants) {
     });
     bench.execute(insert(&outer, &[1]));
     // The creation of each table is a change, so these two are the third.
-    assert_eq!(journal.take_calls(), ["compile q at 3", "forget", "compile q at 3"]);
+    let changed_twice = ["forget [0]", "compile q at 3", "forget [0]", "compile q at 3"];
+    assert_eq!(journal.take_calls(), changed_twice);
 
     bench.journal.plan("a insert 2", change_and_fail);
     assert_eq!(bench.run(insert(&outer, &[2])), Err(VmError::Failed));
@@ -225,7 +274,19 @@ fn check_a_change_that_was_undone(variants: &mut Variants) {
     assert_eq!(bench.run(insert(&outer, &[4])), Err(VmError::Failed));
     bench.journal.plan("a insert 5", prepare);
     bench.execute(insert(&outer, &[5]));
-    assert_eq!(journal.take_calls(), ["compile q at 4", "forget", "compile q at 3", "compile q at 3"]);
+    let undone = ["forget [0]", "compile q at 4", "forget [0]", "compile q at 3", "compile q at 3"];
+    assert_eq!(journal.take_calls(), undone);
+
+    // What the connection asks for it hands the compiler itself.
+    bench.journal.plan("a insert 6", |host| {
+        change_schema(host);
+        Ok(())
+    });
+    bench.execute(insert(&outer, &[6]));
+    assert_eq!(bench.machine.take_changed_schemas(), [MAIN]);
+    bench.journal.plan("a insert 7", prepare);
+    bench.execute(insert(&outer, &[7]));
+    assert_eq!(journal.take_calls(), ["compile q at 4"]);
 }
 
 /// A compiler that never gives a program for the schema that is there is asked 50 times by a step, and the table may
@@ -263,7 +324,7 @@ fn check_a_text_that_means_something_else(variants: &mut Variants) {
     });
 }
 
-/// `run_to_end` forgets the statement, whether it comes to its end or fails.
+/// `run_each` forgets the statement, whether it comes to its end, fails, or is stopped at a row, and so `run_to_end`.
 fn check_a_run_to_the_end(variants: &mut Variants) {
     let build = |sql: &str, _: u32| {
         let is_failing = sql == "failing";
@@ -280,7 +341,15 @@ fn check_a_run_to_the_end(variants: &mut Variants) {
         assert_eq!(host.run_to_end(two), Ok(vec![vec![integer(1)], vec![integer(2)]]));
         let failing = host.prepare_sql("failing", PLAIN, Vec::new())?;
         assert_eq!(host.run_to_end(failing).unwrap_err().error, BROKEN);
-        for forgotten in [two, failing] {
+
+        let stopped = host.prepare_sql("two", PLAIN, Vec::new())?;
+        let mut taken = Vec::new();
+        let failure = host.run_each(stopped, &mut |row| {
+            taken.push(row.to_values());
+            Err(CallError::failed("enough"))
+        });
+        assert_eq!((&*failure.unwrap_err().message(), taken), ("enough", vec![vec![integer(1)]]));
+        for forgotten in [two, failing, stopped] {
             assert_eq!(host.finalize(forgotten).unwrap_err().error, VmError::NoStatement);
         }
         Ok(())
