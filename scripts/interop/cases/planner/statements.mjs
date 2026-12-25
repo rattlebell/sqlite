@@ -1,25 +1,9 @@
 import { buildJoin } from '../../planner/joins.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { compareStatement } from '../../planner/sessions.mjs';
-import { buildChange, buildStatement } from '../../planner/statements.mjs';
+import { buildChange, buildStatement, canGiveRandomRowid, readTable } from '../../planner/statements.mjs';
 import { buildConstrainedTable, buildIndexedTable, buildJoinedTables, buildTable } from '../../planner/tables.mjs';
 import { decodeStatement } from '../../syntax/questions.mjs';
-
-const HIGHEST_ROWID = 9223372036854775807n;
-const MOST_ROWS_OF_INSERT = 5n;
-
-// Whether an INSERT can come to the highest rowid and go on behind it, where the next one is random. word is a value of
-// a row as compareStatement gives it.
-const isNearHighestRowid = (word) =>
-{
-  return /^i:\d+$/u.test(word) && HIGHEST_ROWID - BigInt(word.slice(2)) < MOST_ROWS_OF_INSERT;
-};
-
-// Every row of a table, with its rowid where it has one.
-const readTable = ({ name, keys }) =>
-{
-  return `SELECT ${keys.includes('rowid') ? 'rowid, ' : ''}* FROM ${name}`;
-};
 
 // Each comparison gives { isTaken, differences, isLast }, where isLast ends the statements over the database.
 const compareQuery = async (session, statement) =>
@@ -34,7 +18,7 @@ const compareChange = async (session, statement, table) =>
 {
   const changed = await compareStatement(session, statement);
   const read = await compareStatement(session, readTable(table));
-  const canBeRandom = read.rows.some((row) => row.split(',').some(isNearHighestRowid));
+  const canBeRandom = canGiveRandomRowid(table, read.rows);
 
   // One INSERT can write the highest rowid and go on behind it.
   if (canBeRandom && statement.startsWith('INSERT'))
