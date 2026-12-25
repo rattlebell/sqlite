@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { encodings } from '../layouts.mjs';
 import { createRandom } from '../random.mjs';
 import { buildJoin } from './joins.mjs';
-import { buildStatement } from './statements.mjs';
+import { buildStatement, canGiveRandomRowid } from './statements.mjs';
 import { buildJoinedTables, buildTable } from './tables.mjs';
 
 const generators = [
@@ -46,3 +46,13 @@ for (const generator of generators)
     }
   });
 }
+
+test('takes the next rowid for a random one behind a high rowid alone, and not behind another high value', () =>
+{
+  const [withRowid, withoutRowid] = [{ keys: ['rowid', '_rowid_', 'oid'] }, { keys: ['a'] }];
+
+  assert.equal(canGiveRandomRowid(withRowid, ['i:9223372036854775807,null']), true);
+  assert.equal(canGiveRandomRowid(withRowid, ['i:-1,null', 'i:9223372036854775804,null']), true);
+  assert.equal(canGiveRandomRowid(withRowid, ['i:5,i:9223372036854775807', 'i:9223372036854775803,null']), false);
+  assert.equal(canGiveRandomRowid(withoutRowid, ['i:9223372036854775807']), false);
+});

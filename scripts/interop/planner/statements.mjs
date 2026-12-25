@@ -124,7 +124,7 @@ const writeSelect = (random, scope) =>
 
 const withoutTable = (scope) =>
 {
-  return { ...scope, table: null, columns: [], keys: [] };
+  return { ...scope, table: null, columns: [] };
 };
 
 // A constant without a collation, and by its || without the affinity of a CAST. No row with an IS is constant for
@@ -168,7 +168,6 @@ export const buildScope = (table, encoding) =>
   return {
     table: table.name,
     columns: table.columns.map((column) => column.name),
-    keys: table.keys,
     searched: [...table.keys, ...table.indexes.flatMap((index) => index.values)],
     indexes: table.indexes.map((index) => index.name),
     filters: table.indexes.flatMap((index) => (index.filter === null ? [] : [index.filter])),
@@ -183,7 +182,25 @@ export const buildStatement = (random, table, encoding) =>
   return encodeStatement(random.pickFrom(weightedKinds)(random, buildScope(table, encoding)));
 };
 
+// How many rows one INSERT writes.
 const MOST_INSERTED_ROWS = 4;
+
+const HIGHEST_ROWID = 9223372036854775807n;
+
+// Every row of a table, behind its rowid where it has one.
+export const readTable = ({ name, keys }) =>
+{
+  return `SELECT ${keys.includes('rowid') ? 'rowid, ' : ''}* FROM ${name}`;
+};
+
+// Whether an INSERT can come to the highest rowid and go on behind it, where the next one is random. rows are those of
+// readTable, as compareStatement gives them.
+export const canGiveRandomRowid = ({ keys }, rows) =>
+{
+  const isNearHighest = (word) => HIGHEST_ROWID - BigInt(word.slice('i:'.length)) < MOST_INSERTED_ROWS;
+
+  return keys.includes('rowid') && rows.some((row) => isNearHighest(row.split(',')[0]));
+};
 
 const pickGivenColumns = (random, table) =>
 {
@@ -221,7 +238,7 @@ const writeInsertedQuery = (random, { scope }, columns) =>
   const results = columns.map((column) =>
     (random.pickBelow(3) === 0 ? `(${writeExpression(random, scope, 2)})` : column.name));
   const where = writeWhere(random, { scope: scope });
-  const limit = random.pickFrom([' LIMIT 3', ' LIMIT 5', ' LIMIT 2 OFFSET 2']);
+  const limit = random.pickFrom([' LIMIT 3', ` LIMIT ${MOST_INSERTED_ROWS}`, ' LIMIT 2 OFFSET 2']);
 
   return ` SELECT ${results.join(', ')}${writeFrom(random, scope)}${where}${limit}`;
 };

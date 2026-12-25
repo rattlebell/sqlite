@@ -202,6 +202,9 @@ bound holds for the lines of an EXPLAIN, whose instructions each name the whole 
   that is NOT NULL, and passes over what stands beside it, as long as an index could serve the sides before it. Here a
   LIKE or a GLOB with a fixed beginning is no such side, nor is an OR of comparisons that SQLite makes one IN or one
   comparison of. So `d LIKE 'y%' OR (json(d) AND c IS NULL)` can fail here alone.
+- **A column on the right alone.** SQLite reads `5 = a` as `a = 5` everywhere. Here it does so to find rows, but not
+  below an OR, nor where it looks for the condition in the expressions and in the filter of an index. So an index with
+  `WHERE a = 5 OR b = 1` does not serve `5 = a OR b = 1`, and with INDEXED BY that is `no query solution`.
 - **ALTER TABLE** finds what is wrong with a new text of the schema, such as an index over the column that goes, before
   it runs, as `sqlite_schema` says. SQLite finds it while it runs. Where ADD COLUMN computes a CHECK or a generated
   column for the rows that are there, and that fails, the statement ends with the message of the failure, such as
