@@ -1,0 +1,219 @@
+#![dialect(Rust)]
+
+//! Writes what waits in memory: a segment of the first level, with the merges that follow on it.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::core::declaration::{Detail, TableDefinition};
+use crate::core::failure::{Corruption, Failure};
+use crate::core::index::leaf::EntryHeader;
+use crate::core::index::merge::{automerge, crisismerge};
+use crate::core::index::numbers::read_varint;
+use crate::core::index::pending::PendingTerms;
+use crate::core::index::secure_delete::delete_entry;
+use crate::core::index::structure::{LeafRange, Level, Origins, Segment, Structure};
+use crate::core::index::writer::SegmentWriter;
+use crate::core::settings::{FileVersion, Settings};
+use crate::core::store::{IndexStore, LeafNumber};
+
+/// What came since the last flush.
+#[derive(Debug, Clone, Copy)]
+pub struct PendingWrites<'a> {
+    /// The terms with their rows.
+    pub terms: &'a PendingTerms,
+    /// How many rows were written, without those that were deleted. `nPendingRow`.
+    pub row_count: u64,
+    /// How many tombstones were written. `nContentlessDelete`.
+    pub tombstone_count: u32,
+}
+
+/// The write before the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct LastWrite {
+    /// Its row. `iWriteRowid`.
+    pub rowid: i64,
+    /// Whether it deleted the row. `bDelete`.
+    pub is_delete: bool,
+}
+
+/// Whether what waits has to be flushed before a row is written or deleted, since the rows of a term have to ascend, or
+/// since there is too much of it. A connection that has not written yet has a `LastWrite::default()` before.
+/// `sqlite3Fts5IndexBeginWrite`.
+pub fn needs_flush_before(rowid: i64, last: LastWrite, terms: &PendingTerms, settings: &Settings) -> bool {
+    // An update deletes a row and writes it again.
+    let is_in_order = rowid > last.rowid || rowid == last.rowid && last.is_delete;
+    !is_in_order || terms.byte_count() > settings.hash_size
+}
+
+/// Writes what waits, and says whether anything did. The caller then forgets all of it. Without a term and a tombstone
+/// nothing is written, and the caller keeps the count of the rows, which had no token, for the next segment. With
+/// `secure-delete` a deleted row leaves the segments at once, which can raise `version`. `fts5IndexFlush`,
+/// `fts5FlushOneHash`.
+pub fn flush(
+    store: &mut dyn IndexStore,
+    definition: &TableDefinition,
+    settings: &Settings,
+    version: &mut FileVersion,
+    writes: PendingWrites<'_>,
+) -> Result<bool, Failure> {
+    if writes.terms.is_empty() && writes.tombstone_count == 0 {
+        return Ok(false);
+    }
+    let mut structure = Structure::load_to_change(store)?;
+    let mut leaf_count = 0;
+    if !writes.terms.is_empty() {
+        let id = structure.free_id()?;
+        let mut flush = Flush { writer: SegmentWriter::new(id, settings), detail: definition.detail };
+        for (key, doclist) in writes.terms.doclists_from(&[]) {
+            if settings.is_secure_delete {
+                flush.append_securely(store, &mut structure, definition, version, key, &doclist)?;
+            } else {
+                flush.append(store, key, &doclist)?;
+            }
+        }
+        if let Some(last) = flush.writer.finish(store)? {
+            leaf_count = last.number();
+            let leaves = Some(LeafRange { first: LeafNumber::FIRST, last });
+            add_segment(&mut structure, Segment { id, leaves, origins: Origins::default() }, writes.row_count)?;
+        }
+    }
+    let written = u64::from(leaf_count) + u64::from(writes.tombstone_count);
+    automerge(store, &mut structure, definition, settings, written)?;
+    crisismerge(store, &mut structure, definition, settings)?;
+    structure.save(store)?;
+    Ok(true)
+}
+
+/// Puts a segment out of memory onto the first level.
+fn add_segment(structure: &mut Structure, mut segment: Segment, row_count: u64) -> Result<(), Failure> {
+    if structure.next_origin > 0 {
+        let origin = structure.next_origin;
+        segment.origins = Origins { first: origin, last: origin, row_count, ..Origins::default() };
+        structure.next_origin = origin.checked_add(1).ok_or(Corruption::Structure)?;
+    }
+    if structure.levels.is_empty() {
+        structure.levels.push(Level::default());
+    }
+    structure.levels[0].segments.push(segment);
+    structure.promote(0);
+    Ok(())
+}
+
+/// The segment that a flush writes.
+struct Flush {
+    writer: SegmentWriter,
+    detail: Detail,
+}
+
+impl Flush {
+    /// Appends a term with its doclist as they are.
+    fn append(&mut self, store: &mut dyn IndexStore, key: &[u8], doclist: &[u8]) -> Result<(), Failure> {
+        self.writer.append_term(store, key)?;
+        if self.writer.append_doclist(doclist) {
+            return Ok(());
+        }
+        for entry in Entries::new(doclist, self.detail) {
+            self.append_entry(store, &entry)?;
+        }
+        Ok(())
+    }
+
+    /// Takes each row that is deleted out of the segments, and appends the term with the others alone.
+    fn append_securely(
+        &mut self,
+        store: &mut dyn IndexStore,
+        structure: &mut Structure,
+        definition: &TableDefinition,
+        version: &mut FileVersion,
+        key: &[u8],
+        doclist: &[u8],
+    ) -> Result<(), Failure> {
+        let mut is_term_written = false;
+        for entry in Entries::new(doclist, self.detail) {
+            if entry.is_delete {
+                delete_entry(store, structure, definition, version, key, entry.rowid)?;
+                if !entry.has_row {
+                    continue;
+                }
+            }
+            if !is_term_written {
+                self.writer.append_term(store, key)?;
+                is_term_written = true;
+            }
+            if entry.is_delete && self.detail != Detail::None {
+                self.writer.append_rowid(store, entry.rowid)?;
+                // The header is not part of the list here, so that a leaf that is full gets a number behind it.
+                self.writer.append_header(entry.list.len(), false);
+                self.writer.append_new_list(store, entry.list)?;
+            } else {
+                self.append_entry(store, &Entry { is_delete: false, ..entry })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn append_entry(&mut self, store: &mut dyn IndexStore, entry: &Entry<'_>) -> Result<(), Failure> {
+        self.writer.append_rowid(store, entry.rowid)?;
+        if self.detail == Detail::None {
+            self.writer.append_marks(entry.is_delete, entry.has_row);
+            self.writer.end_full_leaf(store)
+        } else {
+            self.writer.append_new_list(store, entry.list_with_header)
+        }
+    }
+}
+
+/// An entry of a doclist in memory.
+struct Entry<'a> {
+    rowid: i64,
+    is_delete: bool,
+    /// Whether the row has the term, also after it was deleted.
+    has_row: bool,
+    /// The position list, which is empty with `detail=none`.
+    list: &'a [u8],
+    list_with_header: &'a [u8],
+}
+
+/// The entries of a doclist in memory.
+struct Entries<'a> {
+    rest: &'a [u8],
+    detail: Detail,
+    rowid: i64,
+}
+
+impl<'a> Entries<'a> {
+    fn new(doclist: &'a [u8], detail: Detail) -> Entries<'a> {
+        Entries { rest: doclist, detail, rowid: 0 }
+    }
+
+    /// Takes the next bytes, of which there can be fewer.
+    fn take(&mut self, length: usize) -> &'a [u8] {
+        let (taken, rest) = self.rest.split_at(length.min(self.rest.len()));
+        self.rest = rest;
+        taken
+    }
+}
+
+impl<'a> Iterator for Entries<'a> {
+    type Item = Entry<'a>;
+
+    fn next(&mut self) -> Option<Entry<'a>> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let distance = read_varint(self.rest, 0);
+        self.take(distance.length);
+        self.rowid = self.rowid.wrapping_add(distance.value as i64);
+        let rowid = self.rowid;
+        if self.detail == Detail::None {
+            // No way to a next row is a zero, so these are the marks of this one.
+            let marks = self.rest.iter().take(2).take_while(|byte| **byte == 0).count();
+            self.take(marks);
+            return Some(Entry { rowid, is_delete: marks > 0, has_row: marks != 1, list: &[], list_with_header: &[] });
+        }
+        let header = EntryHeader::read(self.rest, 0);
+        let list_with_header = self.take(header.length + header.list_length);
+        let list = list_with_header.get(header.length..).unwrap_or(&[]);
+        Some(Entry { rowid, is_delete: header.is_delete, has_row: !list.is_empty(), list, list_with_header })
+    }
+}
