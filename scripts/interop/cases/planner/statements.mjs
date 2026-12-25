@@ -1,6 +1,5 @@
 import { buildJoin } from '../../planner/joins.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
-import { adaptReturnedReals } from '../../planner/returned-reals.mjs';
 import { compareStatement, findDifferences, withoutPlans } from '../../planner/sessions.mjs';
 import { statisticsOf } from '../../planner/sql-parts.mjs';
 import { buildChange, buildStatement, canGiveRandomRowid, readTable } from '../../planner/statements.mjs';
@@ -26,12 +25,9 @@ const adaptFailure = (sqliteFailure, packageFailure) =>
 };
 
 // The rows of the table are compared behind the change.
-const compareChange = async (session, { statement, computedPlaces }, table) =>
+const compareChange = async (session, statement, table) =>
 {
-  const changed = await compareStatement(session, statement, {
-    adaptFailure: adaptFailure,
-    adaptRows: (sqliteRows, packageRows) => adaptReturnedReals(sqliteRows, packageRows, computedPlaces),
-  });
+  const changed = await compareStatement(session, statement, { adaptFailure: adaptFailure });
   const read = await compareStatement(session, readTable(table));
   const canBeRandom = canGiveRandomRowid(table, read.rows);
 

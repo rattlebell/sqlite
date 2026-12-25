@@ -237,12 +237,8 @@ but rows without ORDER BY can come in another order:
   off puts another row under the same key, the statement fails with `UNIQUE constraint failed`, as every such change
   does. For a primary key of several columns SQLite 3.55.0 misses that row: it writes over it and leaves its entries in
   the other indexes, which `PRAGMA integrity_check` reports.
-- **RETURNING of a column of type REAL.** SQLite 3.55.0 keeps an integral value of a new row there as an integer, so an
-  expression that only hands it on, such as `+c`, `ifnull(c, 1)`, or `max(c, 1)`, gives `5` for a column c with 5.0,
-  though `typeof` says `real`. Here it is `5.0`.
 - **Faults of an upsert.** Where the query of an INSERT has no solution for its INDEXED BY, and an ON CONFLICT clause is
-  wrong too, the clause is named first, and SQLite names the query first. An index that leads an upsert to a missing row
-  of a table WITHOUT ROWID ends the statement with `corrupt database`, as in SQLite, but by the code 1 in place of 11.
+  wrong too, the clause is named first, and SQLite names the query first.
 - **The terms of WHERE.** Where WHERE compares a column by equality with a constant, SQLite puts the constant in the
   place of the column in its other terms. So another way to the rows can be chosen, another error can come first, a
   function can be called more or less often, and one side can fail where the other gives an answer, as with
