@@ -1,0 +1,145 @@
+#![dialect(Rust)]
+
+//! How long a call waits for the lock of another connection, by the clock of a file system in memory, which goes on by
+//! what is slept alone.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rattlebell__sqlite::{Connection, Error, ErrorKind, JournalMode, MemoryVfs, Settings, Vfs};
+use sqlite_test_support::watched_vfs::{Interlude, WatchedVfs};
+
+use crate::engine_support::settings_over;
+use crate::support::{connect, failure, rows};
+
+/// The milliseconds that a call of the connections here waits.
+const TIMEOUT: i64 = 1000;
+
+pub fn run() {
+    a_call_waits_once_whatever_it_reads();
+    a_call_waits_once_for_a_reader();
+    two_locks_are_one_wait();
+    a_known_schema_is_no_second_wait();
+    the_open_waits_once();
+    a_call_goes_on_as_the_lock_goes();
+}
+
+fn patient_settings(files: &MemoryVfs) -> Settings {
+    let busy_timeout = Duration::from_millis(TIMEOUT as u64);
+    Settings { busy_timeout, ..settings_over(Arc::new(files.clone())) }
+}
+
+/// A file with a table, the connection that made it, and one that waits.
+fn two_connections() -> (MemoryVfs, Connection, Connection) {
+    let files = MemoryVfs::new(1, 0);
+    let one = connect(&files);
+    one.run_script("CREATE TABLE t(a); INSERT INTO t VALUES(1)").unwrap();
+    let patient = Connection::open_with(patient_settings(&files)).unwrap();
+    (files, one, patient)
+}
+
+/// What a call answers and the milliseconds that it waited.
+fn timed<Answer>(files: &MemoryVfs, call: impl FnOnce() -> Answer) -> (Answer, i64) {
+    let before = files.now_milliseconds();
+    let answer = call();
+    (answer, files.now_milliseconds() - before)
+}
+
+/// Holds a call that has to be busy against the one wait it may take.
+fn expect_one_wait<Answer>(files: &MemoryVfs, name: &str, call: impl FnOnce() -> Result<Answer, Error>) {
+    let (answer, waited) = timed(files, call);
+    assert_eq!((failure(answer).0, waited), (ErrorKind::Busy, TIMEOUT), "{name}");
+}
+
+fn a_call_waits_once_whatever_it_reads() {
+    let (files, one, mut patient) = two_connections();
+    one.execute("BEGIN EXCLUSIVE", ()).unwrap();
+
+    // What needs no schema looks for no lock, though none was read yet.
+    let (transaction, waited) = timed(&files, || patient.begin());
+    let transaction = transaction.unwrap();
+    assert_eq!(waited, 0);
+    assert_eq!(timed(&files, || transaction.execute("PRAGMA foreign_keys = ON", ())), (Ok(0), 0));
+    assert_eq!(timed(&files, || transaction.execute("-- nothing", ())), (Ok(0), 0));
+
+    let sql = "SELECT * FROM t";
+    expect_one_wait(&files, "query", || transaction.query(sql, ()));
+    expect_one_wait(&files, "query_first", || transaction.query_first(sql, ()));
+    expect_one_wait(&files, "stream", || transaction.stream(sql, ()).map(drop));
+    expect_one_wait(&files, "prepare", || transaction.prepare(sql).map(drop));
+    expect_one_wait(&files, "execute", || transaction.execute("INSERT INTO t VALUES(2)", ()));
+    expect_one_wait(&files, "run_script", || transaction.run_script("PRAGMA foreign_keys; SELECT * FROM t"));
+    expect_one_wait(&files, "PRAGMA", || transaction.query("PRAGMA table_info(t)", ()));
+    assert_eq!(timed(&files, || transaction.commit().is_ok()), (true, 0));
+
+    one.execute("COMMIT", ()).unwrap();
+    assert_eq!(timed(&files, || rows(&patient, sql)), (vec![String::from("1")], 0));
+}
+
+fn a_call_waits_once_for_a_reader() {
+    let (files, one, mut patient) = two_connections();
+    let reader = one.stream("SELECT * FROM t", ()).unwrap();
+    expect_one_wait(&files, "execute", || patient.execute("INSERT INTO t VALUES(2)", ()));
+    let transaction = patient.begin().unwrap();
+    transaction.execute("INSERT INTO t VALUES(2)", ()).unwrap();
+    let (committed, waited) = timed(&files, || transaction.commit());
+    let refused = committed.err().unwrap();
+    assert_eq!((refused.error.kind(), waited), (ErrorKind::Busy, TIMEOUT));
+    drop(reader);
+    refused.transaction.unwrap().commit().unwrap();
+    assert_eq!(rows(&one, "SELECT * FROM t"), ["1", "2"]);
+}
+
+/// The other connection lets the call read the schema in the middle of the wait, and stands in the way of its write
+/// from then on.
+fn two_locks_are_one_wait() {
+    let (files, one, _) = two_connections();
+    one.execute("BEGIN EXCLUSIVE", ()).unwrap();
+    let watched = WatchedVfs::new(files.clone());
+    let settings = Settings { vfs: Arc::new(watched.clone()), ..patient_settings(&files) };
+    let patient = Connection::open_with(settings).unwrap();
+    let (one, changed_at) = (Arc::new(Mutex::new(one)), Arc::new(Mutex::new(0)));
+    let (holder, clock, place) = (Arc::clone(&one), files.clone(), Arc::clone(&changed_at));
+    let change_hands: Interlude = Box::new(move || {
+        holder.lock().unwrap().run_script("COMMIT; BEGIN IMMEDIATE").unwrap();
+        *place.lock().unwrap() = clock.now_milliseconds();
+    });
+    watched.interrupt(vec![(30, change_hands)]);
+    expect_one_wait(&files, "execute", || patient.execute("INSERT INTO t VALUES(2)", ()));
+    let changed_at = *changed_at.lock().unwrap();
+    assert!((1..TIMEOUT).contains(&changed_at), "{changed_at}");
+    one.lock().unwrap().execute("COMMIT", ()).unwrap();
+    assert_eq!(timed(&files, || patient.execute("INSERT INTO t VALUES(2)", ())), (Ok(1), 0));
+}
+
+fn a_known_schema_is_no_second_wait() {
+    let (files, one, patient) = two_connections();
+    let statement = patient.prepare("SELECT * FROM t").unwrap();
+    assert_eq!(rows(&patient, "SELECT * FROM t"), ["1"]);
+    one.run_script("ALTER TABLE t ADD COLUMN b; BEGIN EXCLUSIVE").unwrap();
+    expect_one_wait(&files, "a text", || patient.query("SELECT * FROM t", ()));
+    expect_one_wait(&files, "a statement", || statement.query(()));
+    // A refused text is looked at again under the new schema, which takes a lock too.
+    let (refused, waited) = timed(&files, || patient.query("SELECT * FROM nope", ()));
+    assert_eq!((failure(refused).2.as_str(), waited), ("no such table: nope", TIMEOUT));
+    let (refused, waited) = timed(&files, || patient.query("SELECT * FRM t", ()));
+    assert_eq!((failure(refused).2.as_str(), waited), ("near \"FRM\": syntax error", 0));
+}
+
+fn the_open_waits_once() {
+    let (files, one, _) = two_connections();
+    one.execute("BEGIN EXCLUSIVE", ()).unwrap();
+    let settings = Settings { journal_mode: Some(JournalMode::Delete), ..patient_settings(&files) };
+    expect_one_wait(&files, "open_with", || Connection::open_with(settings).map(drop));
+}
+
+/// Each call of the program has a wait of its own, also behind one that used its wait up.
+fn a_call_goes_on_as_the_lock_goes() {
+    let (files, one, patient) = two_connections();
+    let reader = one.stream("SELECT * FROM t", ()).unwrap();
+    for _ in 0..2 {
+        expect_one_wait(&files, "execute", || patient.execute("INSERT INTO t VALUES(2)", ()));
+    }
+    drop(reader);
+    assert_eq!(timed(&files, || patient.execute("INSERT INTO t VALUES(2)", ())), (Ok(1), 0));
+}
