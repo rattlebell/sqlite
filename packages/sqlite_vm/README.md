@@ -125,9 +125,23 @@ The machine:
   transaction begun by hand is open, and `set_defer_foreign_keys` is the pragma of that name, which
   `defers_foreign_keys` reads.
 - `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas.
+- `change_settings` changes the `MachineSettings` from the next instruction on. A sorter that is open keeps its own.
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`, and `ResultCode::primary` the one
   of its whole family, 19 there. The error itself says what the machine met and names nothing of the database: the text
   of SQLite for the person who wrote the statement is `message`.
+
+A database as a whole, for what no program can say:
+
+- `with_trees(database, job)` lends the `Btree` of a database that nobody uses to a closure, for the change of the
+  journal mode, a checkpoint, and the form of a new database.
+- `reader(database)` gives a `DatabaseReader` with `page_count` and `read_page`, also while statements run and within a
+  transaction. All pages in their order are the database as a file.
+- `copy_pages(database, copy, source, pages)` is a step of a backup into a database that nobody uses, out of the
+  `DatabaseReader` of another machine. `PageCopy` and `CopyProgress` are those of `sqlite_pager`.
+- `replace_with_copy(database, copy)` puts the pages of the database that `attach_copy` added in place of the old ones,
+  within the transaction, for a `VACUUM` without INTO.
+- `pager_settings` and `change_pager_settings` read and change the `PagerSettings` of a database at any time, and
+  `set_waiting` says how each database waits for a lock, also one that is attached later.
 
 Functions, which are closures that the caller hands to the builder with their name in SQL, by `scalar_call` and
 `accumulator`: a `ScalarFunction` gives a value, an `AggregateFunction` an `Accumulator`, and a `WindowFunction` a
@@ -166,10 +180,10 @@ Sorting: `Sorter::new(vfs, order: KeyOrder, SorterSettings)`, then `insert` for 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `Number`, `RealText`, `SubtypedValue`,
 `Instruction`, `IndexQuestion`, `IndexConstraint`, `IndexPlan`, `CheckedPlan`, and `PlanAnswer` hold an `f64`, so they
 have the loose `PartialEq` alone. `ValueOrder`, `IndexSource`, `IndexColumn`, `AccumulatorFunction`, `Program`,
-`ProgramBuilder`, `RoutineBuilder`, `StatementMemory`, `FunctionContext`, `FunctionCall`, `Sorter`, `Machine`, and `Row`
-hold a collation, a function, an open file, or values lent by the machine, so they have no comparison. Nor have
-`Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`, `FilterCall`, `ValueList`, and `TableOverload`, which hold
-a part of a module or what the machine lends to one.
+`ProgramBuilder`, `RoutineBuilder`, `StatementMemory`, `FunctionContext`, `FunctionCall`, `Sorter`, `Machine`,
+`DatabaseReader`, and `Row` hold a collation, a function, an open file, or values lent by the machine, so they have no
+comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`, `FilterCall`, `ValueList`, and
+`TableOverload`, which hold a part of a module or what the machine lends to one.
 
 ## What a program can rest on
 
@@ -266,9 +280,36 @@ a part of a module or what the machine lends to one.
 - A commit that fails on the file system may stand all the same, as in SQLite: the answer is that fault, and the next
   statement finds all changes of the transaction or none.
 - A database in WAL mode runs every program as another one does, and belongs to this one connection, as the README of
-  [`rattlebell__sqlite_pager`](../sqlite_pager/README.md) says. `Btree::convert_to` changes the mode and
-  `Btree::checkpoint` copies the log, but no instruction and no call of the machine reaches either yet. So a caller
-  changes the mode before it gives the trees to the machine, and leaves the log to the automatic checkpoint.
+  [`rattlebell__sqlite_pager`](../sqlite_pager/README.md) says. No instruction changes the mode or copies the log:
+  `Btree::convert_to` and `Btree::checkpoint` do, in a job of `Machine::with_trees`.
+
+## A database as a whole
+
+- **A database is unused** when no transaction was begun by hand, no running statement names it, no virtual table takes
+  part in a transaction, and nothing in it waits for the commit of a statement that still writes elsewhere. `with_trees`
+  and each step of `copy_pages` need that, else they are `VmError::DatabaseInUse`.
+- **A job of `with_trees`** finds no transaction open. One that it leaves open is rolled back, and the progress hook
+  does not reach into it. So a checkpoint goes to its end, as a commit and a rollback do; the flag of `Waiting` ends
+  only its wait for a lock.
+- **Between two steps of a backup** its database is locked against every other program and holds a part of either
+  database. Nobody sees or commits that: whatever uses the database next rolls it back first, be it a program, a reader,
+  a job, a `detach`, or another copy. The backup then begins anew with its next step. Its write is no part of the
+  transaction of the machine, so statements over other databases commit and roll back beside it. Only a change of the
+  settings of the pager leaves the half copy as it is.
+- **A backup goes on** after a lock of another program and after a fault of its source. After a fault of the database
+  it writes, that is rolled back at once and the next step begins anew. Behind the last step a further call copies once
+  more. Whoever gives a backup up in the middle ends it by a job that does nothing.
+- **A reader sees what its machine has not committed yet**, and so does a backup out of it. `sqlite3_backup_step`
+  refuses a source that writes, which is up to the caller here.
+- **`replace_with_copy` needs a transaction begun by hand that writes the database**, without a savepoint, a virtual
+  table, or a running statement over either of the two. Any failure behind these checks rolls the whole transaction
+  back, since half of the pages may be there. It asks the progress hook with every thousandth page. The `COMMIT` stays
+  with the caller.
+- **The schema counts as changed** for `take_changed_schemas` behind the last step of a backup and behind
+  `replace_with_copy`, and once more where the transaction of the latter is undone. The copy brings the header of its
+  source along, but the schema cookie goes on from the one the database had, by which other programs notice.
+- **The temporary database** is opened by the first of these calls that names it. It takes the encoding of the main
+  database, or that of the first program while it is empty, and keeps the settings and the form that a call gave it.
 
 ## Tables that keep their data in the database
 
@@ -423,8 +464,8 @@ argument itself.
 - `LIKE` and `GLOB` are functions and stand with them, in
   [`rattlebell__sqlite_functions`](../sqlite_functions/README.md).
 - Not there either: the hooks and the shared cache of a connection, sorter threads, `NULLS LAST` as a flag of a key, a
-  conversion of whole texts between encodings, count estimates, `VACUUM`, `ATTACH` by SQL, `OP_JournalMode`, and
-  `OP_Checkpoint`.
+  conversion of whole texts between encodings, count estimates, `VACUUM` and `ATTACH` by SQL, and `OP_JournalMode` and
+  `OP_Checkpoint`, in whose place `Machine::with_trees` stands.
 
 ## License
 
