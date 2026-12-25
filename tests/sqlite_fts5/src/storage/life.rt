@@ -1,0 +1,225 @@
+//! What a table keeps in memory between statements, how it ends, and what a query reads of it.
+
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{TextEncoding, Value};
+use rattlebell__sqlite_fts5::core::sizes::{RowSizes, Totals};
+use rattlebell__sqlite_fts5::shadow::content::ContentRows;
+use rattlebell__sqlite_fts5::{Token, TokenSink, TokenizeReason, Tokenizer, TokenizerError};
+use rattlebell__sqlite_vm::{CallError, Direction, HostStatement, TextSettings, VmError};
+use sqlite_vm_tests::support::{integer, text, NULL};
+
+use crate::support::stored::Tables;
+
+const CHECK: &str = "INSERT INTO ft(ft) VALUES('integrity-check')";
+
+pub fn run() {
+    check_names_of_the_shadow_tables();
+    check_rows_that_are_read();
+    check_what_waits_for_a_query();
+    check_what_a_rollback_forgets();
+    check_a_flush_that_failed();
+    check_a_tokenizer_that_fails();
+    check_rows_that_are_not_there();
+}
+
+fn table(arguments: &str) -> Tables {
+    let mut tables = Tables::in_memory(TextEncoding::Utf8);
+    tables.run(&format!("CREATE VIRTUAL TABLE ft USING fts5({})", arguments));
+    tables
+}
+
+fn check_names_of_the_shadow_tables() {
+    let cases = [
+        ("a, b", "it's,it's_data,it's_idx,it's_content,it's_docsize,it's_config"),
+        ("a, b, content='', columnsize=0", "it's,it's_data,it's_idx,it's_config"),
+        (
+            "a, b UNINDEXED, content='', contentless_unindexed=1",
+            "it's,it's_data,it's_idx,it's_content,it's_docsize,it's_config",
+        ),
+        ("a, content=x", "it's,it's_data,it's_idx,it's_docsize,it's_config"),
+    ];
+    for (arguments, expected) in cases {
+        let mut tables = table(arguments);
+        tables.run("ALTER TABLE ft RENAME TO \"it's\"");
+        let names = tables.connection.rows("SELECT name FROM sqlite_schema");
+        let expected: Vec<Vec<Value>> = expected.split(',').map(|name| vec![text(name)]).collect();
+        assert_eq!(names, expected, "{}", arguments);
+        tables.run("DROP TABLE \"it's\"");
+        assert!(tables.connection.rows("SELECT name FROM sqlite_schema").is_empty(), "{}", arguments);
+    }
+}
+
+fn check_rows_that_are_read() {
+    let mut tables = table("a, b UNINDEXED, locale=1");
+    tables.run(
+        "INSERT INTO ft VALUES(fts5_locale('en', 'one two'), 5);
+        INSERT INTO ft VALUES('three', NULL);
+        INSERT INTO ft(rowid, a) VALUES(9, 'four five six')",
+    );
+    let read = tables.work(|table, host| {
+        let storage = &mut table.storage;
+        let first = storage.read_row(Value::Integer(1), host)?.unwrap();
+        assert_eq!((first.rowid, first.texts), (1, vec![text("one two"), integer(5)]));
+        assert_eq!(first.locales, [text("en"), NULL]);
+        assert_eq!(storage.read_row(Value::Real(2.0), host)?.unwrap().locales, [NULL, NULL]);
+        assert_eq!(storage.read_row(text("none"), host)?, None);
+
+        let mut rowids = Vec::new();
+        for (first, last, direction) in
+            [(2, i64::MAX, Direction::Forwards), (9, 2, Direction::Backwards), (3, 8, Direction::Forwards)]
+        {
+            let mut walk = storage.walk(ContentRows::Between { first, last, direction }, host)?;
+            while let Some(row) = walk.next(host)? {
+                rowids.push(row.rowid);
+            }
+            walk.close(host)?;
+        }
+        assert_eq!(rowids, [2, 9, 9, 2]);
+
+        assert_eq!(storage.row_sizes(9, host)?, RowSizes(vec![3, 0]));
+        assert_eq!(storage.row_sizes(3, host).unwrap_err().error, VmError::DamagedVirtualTable);
+        storage.totals(host)
+    });
+    assert_eq!(read.unwrap(), Totals { row_count: 3, tokens: vec![6, 0] });
+
+    // A content table of the user can have a rowid twice.
+    let mut tables = table("a, content=texts, content_rowid=number");
+    tables.run("CREATE TABLE texts(number, a); INSERT INTO texts VALUES(1, 'one'), (2, 'two'), (1, 'again')");
+    let rows = tables.work(|table, host| {
+        let mut walk = table.storage.walk(ContentRows::WithRowid(Value::Integer(1)), host)?;
+        let mut texts = Vec::new();
+        while let Some(row) = walk.next(host)? {
+            texts.extend(row.texts);
+        }
+        walk.close(host)?;
+        Ok(texts)
+    });
+    assert_eq!(rows.unwrap(), [text("one"), text("again")]);
+}
+
+/// A query reads what waits together with the segments. With `tokendata` it is written first.
+fn check_what_waits_for_a_query() {
+    for (arguments, segment_count) in [("a", 0), ("a, tokendata=1", 1)] {
+        let mut tables = table(arguments);
+        tables.run("BEGIN; INSERT INTO ft VALUES('one')");
+        let found = tables.work(|table, host| {
+            let structure = table.storage.open_query(host)?;
+            let view = table.storage.view(&structure);
+            let segments = structure.levels.iter().map(|level| level.segments.len()).sum::<usize>();
+            Ok((segments, view.pending.is_none_or(|pending| pending.is_empty()), table.storage.totals(host)?.row_count))
+        });
+        assert_eq!(found.unwrap(), (segment_count, segment_count == 1, 1), "{}", arguments);
+        tables.run(CHECK);
+        tables.run("COMMIT");
+        tables.beside().run(CHECK);
+    }
+
+    // The flush leaves `last_insert_rowid()` as the row set it, though it writes rows of its own.
+    let mut tables = table("a");
+    let rowids = tables.work(|table, host| {
+        host.set_last_insert_rowid(77);
+        table.storage.flush(host)?;
+        let untouched = host.context().counters.last_insert_rowid;
+        table.storage.delete(5, &mut *table.tokenizer, host)?;
+        host.set_last_insert_rowid(78);
+        table.storage.flush(host)?;
+        Ok((untouched, host.context().counters.last_insert_rowid))
+    });
+    assert_eq!(rowids.unwrap(), (77, 78));
+}
+
+fn check_what_a_rollback_forgets() {
+    let mut tables = table("a");
+    tables.run("INSERT INTO ft VALUES('one')");
+    let before = tables.dump();
+    tables.run("BEGIN; INSERT INTO ft VALUES('two'); DELETE FROM ft WHERE rowid = 1; ROLLBACK");
+    assert_eq!(tables.dump(), before);
+    tables.run(CHECK);
+    tables.run("BEGIN; INSERT INTO ft(ft, rank) VALUES('automerge', 7); ROLLBACK");
+    let automerge = tables.work(|table, host| Ok(table.storage.settings(host)?.automerge));
+    assert_eq!(automerge.unwrap(), 4);
+    tables.run("INSERT INTO ft VALUES('three')");
+    tables.beside().run(CHECK);
+}
+
+/// Behind a flush that failed the segments can be half written, so that no other may run before a rollback.
+fn check_a_flush_that_failed() {
+    let mut tables = table("a");
+    tables.run("INSERT INTO ft VALUES('one'); BEGIN; INSERT INTO ft VALUES('two')");
+    let failures = tables.work(|table, host| {
+        let settings = TextSettings { is_from_schema: false, allows_virtual_tables: false };
+        let mut run = |host: &mut dyn HostStatement, sql: &str| {
+            let statement = host.prepare_sql(sql, settings, Vec::new())?;
+            host.run_to_end(statement)
+        };
+        run(host, "ALTER TABLE ft_idx RENAME TO aside")?;
+        let first = table.storage.flush(host).unwrap_err();
+        run(host, "ALTER TABLE aside RENAME TO ft_idx")?;
+        let second = table.storage.flush(host).unwrap_err();
+        assert_eq!(table.storage.optimize(host), Err(second.clone()));
+        table.storage.forget();
+        table.storage.flush(host)?;
+        Ok((first, second))
+    });
+    let malformed = CallError::from(VmError::DamagedVirtualTable);
+    assert_eq!(failures.unwrap(), (malformed.clone(), malformed));
+    tables.run("ROLLBACK; INSERT INTO ft VALUES('two')");
+    tables.run(CHECK);
+}
+
+/// Takes the letters before a `!` for tokens and fails there.
+struct Fragile;
+
+impl Tokenizer for Fragile {
+    fn tokenize(
+        &mut self,
+        text: &[u8],
+        _locale: Option<&[u8]>,
+        _reason: TokenizeReason,
+        sink: &mut TokenSink<'_>,
+    ) -> Result<(), TokenizerError> {
+        for (start, letter) in text.chunks(1).enumerate() {
+            if letter == b"!" {
+                return Err(TokenizerError { message: None });
+            }
+            if sink(Token { text: letter, start, end: start + 1, is_colocated: false }) == ControlFlow::Break(()) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_a_tokenizer_that_fails() {
+    let factory = Arc::new(|_: &[&str], _: &_| Ok(Box::new(Fragile) as _));
+    let mut tables = Tables::with_tokenizer(TextEncoding::Utf8, "fragile", factory);
+    tables.run("CREATE VIRTUAL TABLE ft USING fts5(a, tokenize=fragile); INSERT INTO ft VALUES('ab')");
+    let before = tables.dump();
+    tables.run("BEGIN");
+    assert_eq!(tables.failure("INSERT INTO ft VALUES('cd!')"), (Some(1), "SQL logic error".to_string()));
+    let partial = (Some(1), "fts5 tokenizer error".to_string());
+    assert_eq!(tables.failure("INSERT INTO ft VALUES('ef')"), partial);
+    // A COMMIT that fails so undoes the transaction.
+    assert_eq!(tables.failure("COMMIT"), partial);
+    assert_eq!(tables.dump(), before);
+
+    // A check that fails so writes nothing, and the table goes on.
+    tables.run("UPDATE ft_content SET c0 = '!'; BEGIN");
+    assert_eq!(tables.failure(CHECK), (Some(1), "SQL logic error".to_string()));
+    tables.run("INSERT INTO ft VALUES('gh'); COMMIT");
+}
+
+fn check_rows_that_are_not_there() {
+    for arguments in ["a", "a, content='', contentless_delete=1"] {
+        let mut tables = table(arguments);
+        tables.run("INSERT INTO ft VALUES('one two')");
+        let totals = tables.work(|table, host| {
+            assert_eq!(table.storage.delete(5, &mut *table.tokenizer, host)?, None);
+            table.storage.totals(host)
+        });
+        assert_eq!(totals.unwrap(), Totals { row_count: 1, tokens: vec![2] }, "{}", arguments);
+        tables.run(CHECK);
+    }
+}
