@@ -12,12 +12,13 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 
 This version plans a query over up to 64 stored tables, with every kind of join but RIGHT and FULL JOIN, by rowids, by
 indexes, and by the key of a table WITHOUT ROWID, as SQLite chooses, and what needs no table. More tables are the error
-`TooManyTables`. It plans INSERT, UPDATE, and DELETE over a stored table, with every index, constraint, and conflict
-clause, with its triggers, and with foreign keys and their actions where the connection enforces them. It plans every
-CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE, VACUUM, and EXPLAIN of all these. ANALYZE writes `sqlite_stat1` alone,
-as a build of SQLite without `SQLITE_ENABLE_STAT4` does. Everything else is an `Err` of the kind `Unsupported`, which
-names what is missing: of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a virtual table as its
-target.
+`TooManyTables`. A query can gather its rows by aggregates, GROUP BY, HAVING, and DISTINCT. It plans INSERT, UPDATE, and
+DELETE over a stored table, with every index, constraint, and conflict clause, with its triggers, and with foreign keys
+and their actions where the connection enforces them. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE,
+VACUUM, and EXPLAIN of all these. ANALYZE writes `sqlite_stat1` alone, as a build of SQLite without
+`SQLITE_ENABLE_STAT4` does. Everything else is an `Err` of the kind `Unsupported`, which names what is missing: of a
+query, a window, a compound, and a query within it, of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or
+a virtual table as its target.
 
 ## Example
 
@@ -235,6 +236,9 @@ but rows without ORDER BY can come in another order:
   place of the column in its other terms. So another way to the rows can be chosen, another error can come first, a
   function can be called more or less often, and one side can fail where the other gives an answer, as with
   `rowid = 1 AND json_extract(+oid, 'bad')`.
+- **A constant that SQLite works out while it parses.** SQLite expects more rows where a column is equal to 0 or 1 than
+  for any other value, but not where that comes from `x IN ()` or `1 IS NULL` behind a plus or alone in a list, as in
+  `a IN ((x IN ()))`. Here it is a 0 or 1 like any other, so another way can be chosen over a small table.
 - **ALTER TABLE** finds what is wrong with a new text of the schema, such as an index over the column that goes, before
   it runs, as `sqlite_schema` says. SQLite finds it while it runs. Where ADD COLUMN computes a CHECK or a generated
   column for the rows that are there, and that fails, the statement ends with the message of the failure, such as

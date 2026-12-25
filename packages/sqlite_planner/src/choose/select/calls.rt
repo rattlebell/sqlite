@@ -1,0 +1,90 @@
+#![dialect(Rust)]
+
+//! How the functions over gathered rows take them in. `analyzeAggregate` in `expr.c`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{BoundAggregate, BoundExpression, BoundExpressionKind, Likeness};
+
+use crate::choose::select::gathered::GatheredCall;
+use crate::choose::select::grouping::distinct_plan;
+use crate::choose::Chooser;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::computed_row::ExpressionPlace;
+use crate::plan::aggregate::{AggregateCall, StepOrder};
+use crate::plan::loops::RowDistinction;
+
+impl GatheredCall {
+    pub(crate) fn aggregate(&self) -> Result<&BoundAggregate, PlanError> {
+        match &self.expression.kind {
+            BoundExpressionKind::Aggregate(aggregate) => Ok(aggregate),
+            _ => Err(PlanErrorKind::Inconsistent.into()),
+        }
+    }
+
+    /// Where the call stands in the query.
+    pub(crate) fn place(&self) -> ExpressionPlace {
+        ExpressionPlace { needs_subtype: self.needs_subtype, ..ExpressionPlace::VALUE }
+    }
+}
+
+/// The value of which the only function counts equal ones once, so that the loops can help with it.
+/// `WHERE_AGG_DISTINCT` in `sqliteInt.h`.
+pub(crate) fn distinct_argument(calls: &[GatheredCall]) -> Result<Option<&BoundExpression>, PlanError> {
+    let [call] = calls else { return Ok(None) };
+    let aggregate = call.aggregate()?;
+    Ok(aggregate.arguments.first().filter(|_| looks_for_equals(aggregate)))
+}
+
+/// Whether the function takes the rows in an order of its own. `min()` and `max()` pass over the one that is written.
+fn has_order(call: &BoundAggregate) -> bool {
+    !call.order_by.is_empty() && !call.function.properties().uses_collation
+}
+
+/// The call without an ORDER BY that its function passes over, since nobody computes the terms of that.
+pub(crate) fn without_idle_order(mut call: BoundExpression) -> BoundExpression {
+    if let BoundExpressionKind::Aggregate(aggregate) = &mut call.kind {
+        if !aggregate.order_by.is_empty() && !has_order(aggregate) {
+            Arc::make_mut(aggregate).order_by.clear();
+        }
+    }
+    call
+}
+
+/// Whether the order of its own is one by the only argument. SQLite then keeps no other value of a row, `bOBPayload`.
+fn is_ordered_by_argument(call: &BoundAggregate) -> bool {
+    has_order(call)
+        && matches!((&call.order_by[..], &call.arguments[..]), ([term], [argument])
+            if term.expression.likeness(argument) == Likeness::Same)
+}
+
+/// Whether DISTINCT keeps a set of the values that were there. In an order by the value itself equal ones meet.
+fn looks_for_equals(call: &BoundAggregate) -> bool {
+    call.is_distinct && !is_ordered_by_argument(call)
+}
+
+impl Chooser<'_> {
+    /// The plan of a call. Its parts are computed as those of `computed`, which is the same call over whatever row it
+    /// gets them from.
+    pub(crate) fn aggregate_call(
+        &mut self,
+        call: &GatheredCall,
+        computed: &BoundExpression,
+        distinction: RowDistinction,
+    ) -> Result<AggregateCall, PlanError> {
+        let written = call.aggregate()?;
+        let distinct = looks_for_equals(written).then(|| distinct_plan(&written.arguments, distinction));
+        let BoundExpressionKind::Aggregate(planned) = self.expression(computed)?.kind else {
+            return Err(PlanErrorKind::Inconsistent.into());
+        };
+        let BoundAggregate { function, arguments, order_by, filter, collation, .. } = Arc::unwrap_or_clone(planned);
+        let mut terms = order_by;
+        let order = if is_ordered_by_argument(written) {
+            let term = terms.pop().ok_or(PlanErrorKind::Inconsistent)?;
+            Some(StepOrder::ByArgument { term, is_distinct: written.is_distinct })
+        } else {
+            has_order(written).then_some(StepOrder::ByTerms(terms))
+        };
+        Ok(AggregateCall { function, arguments, collation, filter, distinct, order })
+    }
+}

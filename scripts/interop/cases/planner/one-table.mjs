@@ -706,9 +706,34 @@ const rowidsBehindKeys = {
   ],
 };
 
+// Of a condition SQLite tests the operands, so it does not find the condition itself in an entry. Behind a mark it
+// takes the value of the condition, which it finds. default_expr in sqlite3ExprIfTrue in expr.c.
+const testedConditions = [
+  'b > 1', 'b IS NULL', 'b IN (1, 3)', 'b BETWEEN 1 AND 2', 'NOT b', 'b AND c', '(b, c) > (1, 2)',
+];
+
+const markedConditions = {
+  name: 'a condition behind a mark in an index',
+  setup: [
+    'CREATE TABLE t(a, b, c)',
+    ...testedConditions.map((condition, i) => `CREATE INDEX t${i} ON t(a, (${condition}))`),
+    'INSERT INTO t VALUES (1, 1, 1), (2, 2, 0), (3, NULL, 3), (4, 0, 4), (5, 3, NULL)',
+  ],
+  statements: testedConditions.flatMap((condition, i) => [
+    `(${condition})`, `likely(${condition})`, `NOT (${condition})`, `NOT likely(${condition})`,
+    `NOT unlikely(likely(${condition}))`, `NOT (${condition}) COLLATE nocase`, `likely(${condition}) IS NOT TRUE`,
+    `NOT likely(NOT (${condition}))`, `a > 1 AND NOT likely(${condition})`, `NOT likely(${condition}) OR a = 2`,
+    `iif(likely(${condition}), 0, 1)`, `CASE WHEN likely(${condition}) THEN 0 ELSE 1 END`,
+  ].flatMap((where) => [
+    `SELECT a FROM t INDEXED BY t${i} WHERE ${where}`,
+    `SELECT a FROM t INDEXED BY t${i} GROUP BY a HAVING ${where}`,
+  ])),
+};
+
 const topics = [
   rowids, indexed, ranges, orders, coverings, expressions, marks, keyed, ...statistics, impossible, failing,
   convertedTwice, nestedFilters, simplified, rowsInEntries, comparedRows, subtypes, untrue, rowidsBehindKeys,
+  markedConditions,
 ];
 
 export const plannerOneTableCases = createPlannerCases(83600, topics);

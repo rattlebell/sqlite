@@ -9,12 +9,12 @@ use crate::access::candidates::tree::{SearchedSource, SearchedTree, TreeChoice, 
 use crate::access::candidates::Candidate;
 use crate::access::terms::scan::{rule_of, ScannedColumn};
 use crate::access::terms::{Operator, Terms};
-use crate::access::WantedTerm;
+use crate::access::{OrderUse, WantedTerm, MOST_WEIGHED_TERMS};
 use crate::expression::constant::Constant;
 use crate::expression::sources::SourceSet;
 
 /// What some loops do for a wanted order.
-#[derive(Debug, Clone, Copy, Default, core::cmp::PartialEq, core::cmp::Eq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Ordering {
     /// How many terms at the front the rows are ordered by. `None` where SQLite finds that the rows differ in what it
     /// has matched so far, while a term is left that only a further loop can tell about.
@@ -23,12 +23,16 @@ pub(crate) struct Ordering {
     pub(crate) backward: SourceSet,
     /// Those where the entries with NULL have to come at the other end.
     pub(crate) nulls_apart: SourceSet,
+    /// How many columns at the front of its entries a source needs for the values of DISTINCT, for each source with
+    /// some, by its place.
+    pub(crate) distinct_columns: Vec<(usize, usize)>,
 }
 
 /// What is looked at for each nest of loops.
 #[derive(Clone, Copy)]
 pub(crate) struct OrderQuestion<'q> {
     pub(crate) order_by: &'q [WantedTerm<'q>],
+    pub(crate) order_use: OrderUse,
     pub(crate) terms: &'q Terms<'q>,
     pub(crate) sources: &'q [SearchedSource<'q>],
     /// Whether the order may begin anew with each row of the outer loops and with each value of a list of IN.
@@ -61,6 +65,9 @@ struct MetLoop<'q> {
 impl<'q> OrderQuestion<'q> {
     /// What the loops do for the order, given from the outside in.
     pub(crate) fn answer<'w>(self, ways: impl Iterator<Item = &'w Candidate>) -> Ordering {
+        if self.order_by.len() > MOST_WEIGHED_TERMS {
+            return Ordering { term_count: Some(0), ..Ordering::default() };
+        }
         let mut found = OrderMatch {
             question: self,
             is_satisfied: vec![false; self.order_by.len()],
@@ -88,7 +95,12 @@ impl<'q> OrderQuestion<'q> {
     }
 
     fn is_fixing(self, operator: Operator) -> bool {
-        FIXING.contains(&operator) || self.begins_anew && operator == Operator::In
+        FIXING.contains(&operator) || self.goes_by_list_value() && operator == Operator::In
+    }
+
+    /// Whether it is enough that the rows for each value of a list of IN are in order.
+    fn goes_by_list_value(self) -> bool {
+        self.begins_anew || self.order_use == OrderUse::FirstRow
     }
 
     /// Whether the terms of WHERE give a column of the order one value in all rows of a loop.
@@ -100,7 +112,7 @@ impl<'q> OrderQuestion<'q> {
         }
         let column = ScannedColumn { place, target: Some(field), definition: None, order: None };
         let operators = [Operator::Equal, Operator::Is, Operator::IsNull, Operator::In];
-        let operators = if self.begins_anew { &operators[..] } else { &FIXING[..] };
+        let operators = if self.goes_by_list_value() { &operators[..] } else { &FIXING[..] };
         let Some((found, term)) = self.terms.find(&column, operators, ready) else { return false };
         if term.operator() == Some(Operator::In) && !way.terms().any(|term| term == found) {
             return false;
@@ -172,7 +184,7 @@ impl<'q> OrderMatch<'q> {
             let holds_nulls_together = place < tree.key_count || !tree.is_primary_key() || has_rowid;
             let can_move_nulls = place == fixed_count && holds_nulls_together;
             // The values of one list that two columns take from it do not come in their order.
-            if is_list_of_several || !self.match_column(&mut met, column, can_move_nulls) {
+            if is_list_of_several || !self.match_column(&mut met, place, can_move_nulls) {
                 self.is_distinct &= place >= tree.key_count;
                 break;
             }
@@ -181,29 +193,31 @@ impl<'q> OrderMatch<'q> {
         self.is_distinct |= is_rowid_matched;
     }
 
-    /// Whether a column orders the rows by the first term that is left.
-    fn match_column(&mut self, met: &mut MetLoop<'_>, column: &TreeColumn<'_>, can_move_nulls: bool) -> bool {
-        let Some(place) = self.is_satisfied.iter().position(|is_satisfied| !is_satisfied) else { return false };
-        let Some(wanted) = self.question.order_by.get(place) else { return false };
-        let of_source = (met.way.place, met.source.source.id);
-        if !column.holds_value(wanted.value, of_source, &self.question.terms.context) {
-            return false;
-        }
-        let has_same_collation =
-            column.order.is_none_or(|order| order.collation.eq_ignore_case(&wanted.order.collation.name));
-        if !has_same_collation {
-            return false;
-        }
+    /// Whether the column at a place of the tree orders the rows by the first term that is left. For GROUP BY and
+    /// DISTINCT it does so by any of them.
+    fn match_column(&mut self, met: &mut MetLoop<'_>, tree_place: usize, can_move_nulls: bool) -> bool {
+        let Some(column) = met.tree.columns.get(tree_place) else { return false };
+        let question = self.question;
+        let most = if question.order_use.brings_together() { question.order_by.len() } else { 1 };
+        let left = self.is_satisfied.iter().zip(question.order_by).enumerate();
+        let left = left.filter(|(_, (is_satisfied, _))| !**is_satisfied).take(most);
+        let mut found = left.filter(|(_, (_, wanted))| self.is_ordered_by(wanted, met, column));
+        let Some((place, (_, wanted))) = found.next() else { return false };
         let own = SourceSet::of(met.way.place);
-        let is_opposite = (column.direction == Direction::Descending)
-            != (wanted.order.direction == Direction::Descending);
-        match met.is_backward {
-            Some(is_backward) if is_backward != is_opposite => return false,
-            Some(_) => {}
-            None => {
-                met.is_backward = Some(is_opposite);
-                if is_opposite {
-                    self.ordering.backward = self.ordering.backward.with(own);
+        if question.order_use == OrderUse::Distinction {
+            self.ordering.distinct_columns.push((met.way.place, tree_place + 1));
+        }
+        if question.order_use != OrderUse::Grouping {
+            let is_opposite = (column.direction == Direction::Descending)
+                != (wanted.order.direction == Direction::Descending);
+            match met.is_backward {
+                Some(is_backward) if is_backward != is_opposite => return false,
+                Some(_) => {}
+                None => {
+                    met.is_backward = Some(is_opposite);
+                    if is_opposite {
+                        self.ordering.backward = self.ordering.backward.with(own);
+                    }
                 }
             }
         }
@@ -219,13 +233,24 @@ impl<'q> OrderMatch<'q> {
         true
     }
 
+    /// Whether a term asks for the values of a column by its collation.
+    fn is_ordered_by(&self, wanted: &WantedTerm<'_>, met: &MetLoop<'_>, column: &TreeColumn<'_>) -> bool {
+        let of_source = (met.way.place, met.source.source.id);
+        column.holds_value(wanted.value, of_source, &self.question.terms.context)
+            && column.order.is_none_or(|order| order.collation.eq_ignore_case(&wanted.order.collation.name))
+    }
+
     /// Where no two rows are alike in the terms so far, further terms over the same rows change nothing.
     fn pass_over_dependents(&mut self) {
         for (is_satisfied, wanted) in self.is_satisfied.iter_mut().zip(self.question.order_by) {
             if *is_satisfied {
                 continue;
             }
-            let reads = self.question.terms.context.read_by(wanted.value);
+            let reads = if wanted.is_argument {
+                SourceSet::default()
+            } else {
+                self.question.terms.context.read_by(wanted.value)
+            };
             *is_satisfied =
                 if reads.is_empty() { Constant::of(wanted.value).is_some() } else { reads.is_within(self.distinct) };
         }
