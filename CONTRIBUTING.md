@@ -160,7 +160,8 @@ request is merged with a merge commit, since the changelog reads the title from 
 - The scope is the name of the package, its folder under `packages/`, when a user of that package notices the change,
   wherever its code lies. Else it is the part the change works on, such as `ci`, `release`, or `tests`.
 - A change that the users of several packages notice gets a pull request of its own per package, since a title has one
-  scope.
+  scope. Changes that only make sense together come as one, with the scope `packages`. Its title gives no entry, so the
+  pull request writes its lines into the changelog of each package by hand, each with its number.
 
 ## Adding a package
 
