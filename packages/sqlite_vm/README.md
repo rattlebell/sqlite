@@ -47,7 +47,8 @@ fn rows_above_two(root: PageNumber, schema_cookie: u32) -> Result<Program, Build
     routine.push(Instruction::JumpIf { condition, to: next_row });
     routine.push(Instruction::EmitRow { values: a.into() });
     routine.place(next_row);
-    routine.push(Instruction::Step { cursor: cursor.into(), direction: Direction::Forwards, to: each_row });
+    let (cursor, direction) = (cursor.into(), Direction::Forwards);
+    routine.push(Instruction::Step { cursor, direction, to: each_row, is_full_scan: true });
     routine.place(end);
     routine.push(Instruction::Halt);
     program.define(routine);
@@ -114,16 +115,19 @@ The machine:
 
 - `Machine::new(vfs, main, MachineSettings)` is a connection to one database, given as a `Btree`. `attach` adds another
   and gives its `DatabaseId`, `attach_copy` adds the one that `VACUUM` fills under an id that the caller names, and
-  `detach` gives either back. `DatabaseId::TEMPORARY` is there from the start. `change_settings` changes the bounds
-  later.
+  `detach` gives either back. `DatabaseId::TEMPORARY` is there from the start.
 - `prepare` takes a program and gives a `StatementId`, for `bind`, `step`, and `row`: `Step::Row` for each row, then
   `Step::Done`, and the step after it begins anew. `reset` ends a run early, and `finalize` forgets the statement.
   Several statements can step in turns. `run_each` runs one to its end at once, hands out each row, and forgets it.
-- `set_progress_hook` asks after each so many instructions whether to go on. Nothing else stops a program that never
-  ends.
-- `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`. `is_in_transaction` answers whether a
-  transaction begun by hand is open, and `set_defer_foreign_keys` is the pragma of that name, which
-  `defers_foreign_keys` reads.
+- A program that never ends is stopped by `set_progress_hook`, which asks after each so many instructions whether to go
+  on, or by `MachineSettings::instruction_limit`, past which a run is `VmError::TooManyInstructions`.
+- `set_update_hook` tells of each change of a row as a `RowChange` with its `DatabaseId`, `set_commit_hook` asks before
+  a commit, and `set_rollback_hook` tells of a rollback. A `clear_` call takes each hook away.
+- `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`, and `statement_counters` what the runs of
+  one statement did, as `StatementCounters`. `is_in_transaction` answers whether a transaction begun by hand is open,
+  and `set_defer_foreign_keys` is the pragma of that name, which `defers_foreign_keys` reads.
+- `open_blob` holds a text or a blob of a row open as a statement, for `blob_length`, `read_blob`, `write_blob`, and
+  `finalize`. Its program finds the value by `Instruction::LocateValue`.
 - `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas.
 - `change_settings` changes the `MachineSettings` from the next instruction on. A sorter that is open keeps its own.
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`, and `ResultCode::primary` the one
@@ -135,7 +139,8 @@ A database as a whole, for what no program can say:
 - `with_trees(database, job)` lends the `Btree` of a database that nobody uses to a closure, for the change of the
   journal mode, a checkpoint, and the form of a new database.
 - `reader(database)` gives a `DatabaseReader` with `page_count` and `read_page`, also while statements run and within a
-  transaction. All pages in their order are the database as a file.
+  transaction. All pages in their order are the database as a file. `is_written` says whether the machine writes the
+  database at the moment.
 - `copy_pages(database, copy, source, pages)` is a step of a backup into a database that nobody uses, out of the
   `DatabaseReader` of another machine. `PageCopy` and `CopyProgress` are those of `sqlite_pager`.
 - `replace_with_copy(database, copy)` puts the pages of the database that `attach_copy` added in place of the old ones,
@@ -224,6 +229,12 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   a function or a virtual table hands the failure on, it is damage like any other.
 - A subroutine, a coroutine, a row set, a Bloom filter, an accumulator, and an ephemeral tree are declarations of a
   routine, not values in a register. Each call of the routine has its own.
+- `InsertRow` and `Delete` tell the update hook of their row where they have a `RowReport`, the name of the table and
+  the kind of the change. So the program says which changes a hook hears of: SQLite leaves out a table without rowid, an
+  internal one such as `sqlite_sequence`, a row that goes for `REPLACE`, and the old row of an `UPDATE`, whose new row
+  is the one it reports. `ClearTree` reports nothing, nor does SQLite for a `DELETE` that empties a table at once.
+  `build` refuses a report on the row of an ephemeral table or on an index.
+- `Step` says by `is_full_scan` that no condition narrows its loop, for the counter of that name alone.
 - A Bloom filter knows a text by its bytes. So a program puts one only before a search whose texts compare by the
   collation `BINARY`: under another one, `JumpIfNotInFilter` would lose rows. `build` does not see this.
 
@@ -273,13 +284,62 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   and the rest of the transaction, which is empty then, is committed. SQLite rolls back there. `Btree::rollback` takes
   the place of every cursor, so the statements that read would end.
 - `COMMIT` that finds another program in its way is `VmError::Btree` with `PagerError::Busy` and leaves the transaction
-  open. The next step tries again. Where the flag of `Waiting` ends that wait, it is `PagerError::Interrupted`, with the
-  code 9 of `VmError::Interrupted`, and the transaction is rolled back, as after any other interrupted write.
+  open. The next step tries again. Where the flag of `Waiting` ends that wait, it is `VmError::Interrupted`, and the
+  transaction is rolled back, as after any other interrupted write.
 - A commit that fails on the file system may stand all the same, as in SQLite: the answer is that fault, and the next
   statement finds all changes of the transaction or none.
 - A database in WAL mode runs every program as another one does, and belongs to this one connection, as the README of
   [`rattlebell__sqlite_pager`](../sqlite_pager/README.md) says. No instruction changes the mode or copies the log:
   `Btree::convert_to` and `Btree::checkpoint` do, in a job of `Machine::with_trees`.
+
+## Hooks, counters, and what stops a run
+
+- **A hook runs in the middle of a call and gets no machine**, so it cannot change anything under the statement. It is a
+  closure that is `Send`, and one of a kind at a time.
+- **The update hook** hears of a change right behind it, before anybody knows whether the statement ends well. What is
+  undone later was told all the same. A row that another cursor had taken out before is told to nobody.
+- **The commit hook** is asked once for each transaction that writes a durable database, also one that changed nothing
+  in the end, and not for one that writes the temporary database alone, for which SQLite asks too. Everything else that
+  could keep the commit back comes before: violated keys, the `sync` of virtual tables, and the lock of another program,
+  which is taken before the question. So with a hook a commit that has nothing to write can meet `PagerError::Busy`. A
+  yes rolls the transaction back, and the statement is `VmError::Constraint` with `ConstraintKind::CommitHook`, code
+  531. Behind a no only a fault of the file system can keep the commit back.
+- **The rollback hook** hears of each rollback of a whole transaction that was begun by hand or wrote: by `ROLLBACK`, by
+  a failure, and by a yes of the commit hook. A statement under autocommit that fails and is undone is such a one.
+  `ROLLBACK TO`, the undo of one statement within a transaction, the drop of the machine, and `VmError::TemporaryLost`,
+  behind which the durable changes stay, are none.
+- **The progress hook** is asked by one rule, whatever takes the time. Work counts in instructions, and before work that
+  goes past the interval the hook is asked and the count begins anew. A walk over a whole tree, by `Count`, `ClearTree`,
+  `Clear`, `DropTree`, `CheckIntegrity`, and the end of a call with ephemeral trees, counts each hundred pages as a
+  hundred instructions, `replace_with_copy` each thousand as a thousand, and the merge of a sorter that has more runs
+  than one merge takes each record as one. A `Sorter` that a virtual table sorts by itself asks nobody.
+- **An interrupt**, which is a yes of that hook, the flag of `Waiting` that ends the wait for a lock, or
+  `TooManyInstructions`, undoes the statement where it only reads, and otherwise the whole transaction, also one begun
+  by hand and also where the statement had not begun yet. All of them have the code 9 of SQLite.
+- **The instruction limit** holds for each run of a statement from its first step to its end or its `reset`. What
+  virtual tables run within it counts for it. It is independent of the progress hook, and a walk counts as one
+  instruction here.
+- **`StatementCounters`** go on over all runs of a statement until `finalize`, and leave out what virtual tables ran
+  within it. Of the counters of `sqlite3_stmt_status` three are not there: `AUTOINDEX`, since no program marks the rows
+  of an index that is made for one query, `REPREPARE`, since a statement here has one program for good, and `MEMUSED`.
+  The number of instructions is not that of SQLite, whose programs are others.
+
+## A value that stays open
+
+- **`open_blob` is a statement that stands on its row** until `finalize`, with all that this means for a transaction:
+  under autocommit what it wrote is durable then, and while it stands there a `COMMIT` finds a statement that writes. It
+  reads the header of the record and nothing of the content.
+- **A value keeps its length.** `write_blob` writes over the bytes where they stand. No index, no constraint, no
+  counter, and no hook hears of it, so whoever builds the program refuses a column that an index or a key has, and a
+  table without rowid. A value whose program does not write the database is `PagerError::ReadOnly` and stays open.
+- **A read goes along the pages of the value** up to the last byte it asks for, from the start each time. So one large
+  read costs less than many small ones.
+- **Other statements may change the table**, and the next call finds the value anew. It ends the value with
+  `VmError::Aborted`, code 4, where the row is gone or the value has another type or length. SQLite ends it with every
+  change of its row by a statement, also one that leaves the value as it was. What was written before stays with the
+  transaction. A rollback, also a `ROLLBACK TO`, ends it too.
+- **Bytes that the value does not have** are `VmError::PastValue`, and the value stays open. After a fault it is closed,
+  and what becomes of the transaction is that of a step that fails with it.
 
 ## A database as a whole
 
@@ -298,11 +358,12 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   it writes, that is rolled back at once and the next step begins anew. Behind the last step a further call copies once
   more. Whoever gives a backup up in the middle ends it by a job that does nothing.
 - **A reader sees what its machine has not committed yet**, and so does a backup out of it. `sqlite3_backup_step`
-  refuses a source that writes, which is up to the caller here.
+  refuses a source that writes, which is up to the caller here: `DatabaseReader::is_written` says so, also of a
+  statement under autocommit that stands on a row, of which `Machine::is_in_transaction` knows nothing.
 - **`replace_with_copy` needs a transaction begun by hand that writes the database**, without a savepoint, a virtual
   table, or a running statement over either of the two. Any failure behind these checks rolls the whole transaction
-  back, since half of the pages may be there. It asks the progress hook with every thousandth page. The `COMMIT` stays
-  with the caller.
+  back, since half of the pages may be there, and so does a yes of the progress hook. The `COMMIT` stays with the
+  caller.
 - **The schema counts as changed** for `take_changed_schemas` behind the last step of a backup and behind
   `replace_with_copy`, and once more where the transaction of the latter is undone. The copy brings the header of its
   source along, but the schema cookie goes on from the one the database had, by which other programs notice.
@@ -383,8 +444,8 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   `savepoint` and `release` before the first call for such a statement.
 - **Sorting.** `sorter` gives a `Sorter` over the temporary files and the memory limit of the machine. It belongs to the
   module, and no statement ends it.
-- **Bounds.** Nested statements go at most 100 deep, then `VmError::CallsTooDeep`. They count for the progress hook, and
-  the limits of the machine hold for them.
+- **Bounds.** Nested statements go at most 100 deep, then `VmError::CallsTooDeep`. They count for the progress hook and
+  for the instruction limit of the statement around them, and the other limits of the machine hold for each.
 
 ## What the compiler of a connection has to hold
 
@@ -446,7 +507,7 @@ argument itself.
   with more than 32766 parameters, and a Bloom filter with no byte or more than 10000000. The last two are the limits of
   SQLite.
 - A text, a blob, and a record have at most `MachineSettings::length_limit` bytes, and calls of routines nest at most
-  `MachineSettings::depth_limit` deep. The defaults are those of SQLite.
+  `MachineSettings::depth_limit` deep. The defaults are those of SQLite. `instruction_limit` has none.
 - A sorter that failed on its temporary file has given up its records: each call answers the same error until `clear`.
 - Of the opcodes of SQLite these have no instruction, since the program can do without: `OP_OpenPseudo` (the columns of
   a sorter are read directly), the subtype `MEM_Cleared`, `OP_Expire`, `OP_MaxPgcnt`, the notes of EXPLAIN QUERY PLAN,
@@ -454,9 +515,9 @@ argument itself.
   and the hints of `P5`.
 - `LIKE` and `GLOB` are functions and stand with them, in
   [`rattlebell__sqlite_functions`](../sqlite_functions/README.md).
-- Not there either: the hooks and the shared cache of a connection, sorter threads, `NULLS LAST` as a flag of a key, a
-  conversion of whole texts between encodings, count estimates, `VACUUM` and `ATTACH` by SQL, and `OP_JournalMode` and
-  `OP_Checkpoint`, in whose place `Machine::with_trees` stands.
+- Not there either: the shared cache of a connection, the hooks before an update and behind a commit to the log, sorter
+  threads, `NULLS LAST` as a flag of a key, a conversion of whole texts between encodings, count estimates, `VACUUM` and
+  `ATTACH` by SQL, and `OP_JournalMode` and `OP_Checkpoint`, in whose place `Machine::with_trees` stands.
 
 ## License
 
