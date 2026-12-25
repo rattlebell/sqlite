@@ -70,7 +70,8 @@ The tree:
 - `Parameters { count, names }` answers what `sqlite3_bind_parameter_count` and `sqlite3_bind_parameter_name` do. SQLite
   numbers a parameter by the place it comes first at, and the tree holds that number.
 - `Span { start, end }` is a range of bytes in the text given to `parse`, not in one it was cut from.
-- `Text` holds bytes without a NUL, UTF-8 as a rule, and `Verbatim` a part that SQLite keeps as it was written.
+- `Text` holds bytes without a NUL, UTF-8 as a rule, which its clones share, and `Verbatim` a part that SQLite keeps as it
+  was written.
 
 `tokens(text: &[u8]) -> Tokens` gives every token of a text, blanks and comments among them, each a
 `Token { kind: TokenKind, span }`. `is_complete(text: &[u8]) -> bool` is `sqlite3_complete`: whether a text ends with a
