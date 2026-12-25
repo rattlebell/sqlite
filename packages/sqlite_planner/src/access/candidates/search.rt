@@ -6,23 +6,22 @@
 use std::vec;
 
 use rattlebell__sqlite_format::Value;
-use rattlebell__sqlite_functions::Implementation;
+use rattlebell__sqlite_functions::{glob_function, like_functions, Implementation, LikeSettings, LikeShape};
 use rattlebell__sqlite_schema::{
-    BoundCollation, BoundExpression, BoundExpressionKind, BoundInSet, IndexChoice,
+    BoundCall, BoundCollation, BoundExpression, BoundExpressionKind, BoundInSet, IndexChoice, RowField,
 };
 use rattlebell__sqlite_vm::Affinity;
 
 use crate::access::candidates::coverage::{coverage_of, is_covered, Coverage};
 use crate::access::candidates::partial::serves;
 use crate::access::candidates::tree::{SearchedSource, SearchedTree, TreeChoice};
-use crate::access::candidates::{Candidate, Candidates, SearchLimitReached, MORE_FOR_EACH_SOURCE};
-use crate::access::terms::scan::{compared_affinity, FoundTerm};
-use crate::access::terms::{Operator, Target, Term, Terms};
+use crate::access::candidates::{Bound, Candidate, Candidates, SearchLimitReached, MORE_FOR_EACH_SOURCE};
+use crate::access::terms::scan::FoundTerm;
+use crate::access::terms::{Operator, Term, Terms};
 use crate::access::{LoopPurpose, StoredSource, WantedTerm};
 use crate::cost::estimate::LogEstimate;
 use crate::cost::table::TableEstimate;
 use crate::expression::constant::literal_integer;
-use crate::expression::definition::is_collated_as;
 use crate::expression::sources::SourceSet;
 
 const EQUALITIES: [Operator; 4] = [Operator::Equal, Operator::Is, Operator::In, Operator::IsNull];
@@ -86,10 +85,7 @@ impl StoredSource<'_> {
         };
         match self.index {
             IndexChoice::Any => true,
-            IndexChoice::Never => match tree.choice {
-                TreeChoice::Rowids => true,
-                TreeChoice::Index(_) => tree.is_primary_key() && !self.table.table.has_rowid(),
-            },
+            IndexChoice::Never => bound.is_none_or(|bound| self.table.table.is_own_tree(&bound.index)),
             IndexChoice::Only(only) => bound.is_some_and(|bound| bound.index == *only),
         }
     }
@@ -112,10 +108,9 @@ impl SourceSearch<'_> {
             needs: self.needs,
             run_cost: rows.scaled(LOOKUP),
             row_count: rows,
-            terms: Vec::new(),
-            equality_count: 0,
-            lower_columns: None,
-            upper_columns: None,
+            equalities: Vec::new(),
+            lower: None,
+            upper: None,
             is_one_row: false,
             is_transitive: false,
             coverage,
@@ -150,7 +145,7 @@ impl SourceSearch<'_> {
         if coverage != Coverage::Rows {
             return own_cost;
         }
-        let covered = self.terms.all.iter().take_while(|term| is_covered(&term.expression, tree, self.source));
+        let covered = self.terms.all.iter().take_while(|term| is_covered(term.form_in_tree(), tree, self.source));
         let lookups = covered.fold(rows.scaled(LOOKUP), |lookups, term| match term.probability {
             Some(probability) => lookups.times(probability),
             None if term.operator().is_some_and(Operator::is_equality) => lookups.scaled(-20),
@@ -162,15 +157,10 @@ impl SourceSearch<'_> {
     /// Whether a term of the wanted order is a column of the key. `indexMightHelpWithOrderBy`.
     fn can_help_order(&self, tree: &SearchedTree<'_>) -> bool {
         let is_of_key = |term: &WantedTerm<'_>| {
-            let value = term.value.without_marks();
+            let rowid = Some((self.place, RowField::Rowid));
             let mut key = tree.columns.iter().take(tree.key_count);
-            match self.terms.column_of(value) {
-                Some((place, Target::Rowid)) if place == self.place => true,
-                Some((place, target)) if place == self.place => key.any(|column| column.target == target),
-                _ => key
-                    .filter_map(|column| column.definition)
-                    .any(|definition| is_collated_as(value, definition, self.source.id)),
-            }
+            self.terms.column_of(term.value.without_marks()) == rowid
+                || key.any(|column| column.holds_value(term.value, (self.place, self.source.id), self.terms))
         };
         !tree.estimate.is_unordered && self.purpose.order_by().iter().any(is_of_key)
     }
@@ -186,9 +176,10 @@ impl SourceSearch<'_> {
             };
             let narrowed = self.narrow(tree, around, found);
             let Some(NarrowedWay { way, list_length, row_count }) = narrowed else { continue };
-            let can_go_on = way.upper_columns.is_none()
-                && way.equality_count < tree.columns.len()
-                && (way.equality_count < tree.key_count || !tree.is_primary_key());
+            let equality_count = way.equalities.len();
+            let can_go_on = way.upper.is_none()
+                && equality_count < tree.columns.len()
+                && (equality_count < tree.key_count || !tree.is_primary_key());
             let further = can_go_on.then(|| self.open_way(tree, way.clone(), list_length, row_count));
             self.candidates.insert(way)?;
             open.extend(further);
@@ -204,14 +195,14 @@ impl SourceSearch<'_> {
         row_count: LogEstimate,
     ) -> OpenWay {
         let mut operators: Vec<Operator> = Vec::with_capacity(EQUALITIES.len() + RANGES.len());
-        if way.lower_columns.is_none() {
+        if way.lower.is_none() {
             operators.extend(EQUALITIES);
         }
         if !tree.estimate.is_unordered {
-            let is_wanted = |operator: &Operator| way.lower_columns.is_none() || !is_lower_bound(*operator);
+            let is_wanted = |operator: &Operator| way.lower.is_none() || !is_lower_bound(*operator);
             operators.extend(RANGES.into_iter().filter(is_wanted));
         }
-        let column = tree.scanned(way.equality_count, self.place);
+        let column = tree.scanned(way.equalities.len(), self.place);
         let found = column.map(|column| self.terms.scan(&column, &operators)).unwrap_or_default();
         OpenWay { way, list_length, row_count, found: found.into_iter() }
     }
@@ -221,7 +212,7 @@ impl SourceSearch<'_> {
         let term = self.terms.all.get(found.term)?;
         let operator = term.operator()?;
         let own = SourceSet::of(self.place);
-        let position = around.way.equality_count;
+        let position = around.way.equalities.len();
         let column = tree.columns.get(position)?;
         // Only the ON of a LEFT JOIN decides which rows of its source match. `constraintCompatibleWithOuterJoin`.
         let is_of_another_join = self.source.can_lack_row() && term.outer_join != Some(self.place);
@@ -230,7 +221,6 @@ impl SourceSearch<'_> {
             return None;
         }
         let mut way = around.way.clone();
-        way.terms.push(found.term);
         way.needs = way.needs.with(term.needs());
         let mut row_count = around.row_count;
         let mut list_length = LogEstimate::ONE;
@@ -241,22 +231,20 @@ impl SourceSearch<'_> {
             }
         }
         if RANGES.contains(&operator) {
-            let columns = self.compared_columns(tree, position, term);
-            let bounds = if is_lower_bound(operator) {
-                way.lower_columns = Some(columns);
-                [Some(term), None]
+            let bound = Bound { term: found.term, columns: self.compared_columns(tree, position, term) };
+            if is_lower_bound(operator) {
+                way.lower = Some(bound);
             } else {
-                let lower = around.way.lower_columns.and(around.way.terms.last());
-                way.upper_columns = Some(columns);
-                [lower.and_then(|lower| self.terms.all.get(*lower)), Some(term)]
-            };
+                way.upper = Some(bound);
+            }
+            let bounds = [way.lower, way.upper].map(|bound| self.terms.all.get(bound?.term));
             row_count = rows_in_range(row_count, bounds);
         } else {
-            way.equality_count += 1;
+            way.equalities.push(found.term);
             if operator.is_equality() {
                 way.is_transitive |= found.is_transitive;
                 let is_whole_key = around.list_length == LogEstimate::ONE && position + 1 == tree.key_count;
-                way.is_one_row |= if column.column.is_none() && column.target == Target::Rowid {
+                way.is_one_row |= if column.column.is_none() && column.target == Some(RowField::Rowid) {
                     true
                 } else {
                     column.column.is_some()
@@ -279,8 +267,7 @@ impl SourceSearch<'_> {
         way.row_count = row_count.times(list_length);
         self.adjust_row_count(&mut way, tree.estimate.rows_alike(0));
         // A further bound of the same column counts anew from the rows before it.
-        let is_range = way.lower_columns.is_some() || way.upper_columns.is_some();
-        let row_count = if is_range { around.row_count } else { row_count };
+        let row_count = if way.is_range() { around.row_count } else { row_count };
         Some(NarrowedWay { way, list_length, row_count })
     }
 
@@ -305,7 +292,7 @@ impl SourceSearch<'_> {
         if !tree.estimate.has_statistics || steps.log() < 10 {
             return true;
         }
-        let rows_alike = tree.estimate.rows_alike(around.way.equality_count);
+        let rows_alike = tree.estimate.rows_alike(around.way.equalities.len());
         let gain = rows_alike.times(list_length.search_steps()).scaled(10).over(list_length.times(steps));
         gain.log() >= 0 || around.list_length.log() < 2
     }
@@ -324,17 +311,22 @@ impl SourceSearch<'_> {
         let further = left.iter().zip(right).zip(&comparison.rules).zip(columns).skip(1);
         let bounded = further.take_while(|(((value, bound), rule), column)| {
             // Another name of the rowid is none of its columns here.
-            let is_own = self.terms.column_of(value) == Some((self.place, column.target))
-                && (column.target == Target::Rowid) != column.column.is_some();
+            let field = self.terms.column_of(value).filter(|(place, _)| *place == self.place).map(|(_, field)| field);
+            let is_own = field.is_some_and(|field| {
+                column.target == Some(field) && (field == RowField::Rowid) != column.column.is_some()
+            });
             let (affinity, collation) = match column.order {
                 Some(order) => (order.affinity, order.collation),
                 None => (Some(Affinity::Integer), &binary.name),
             };
+            // Beside a bound without a type SQLite takes that of the column as it is, so that INTEGER is another one
+            // than NUMERIC, and where two are none of numbers it is BLOB. `sqlite3CompareAffinity` in `expr.c`.
+            let compared_by = bound.affinity.map_or(value.affinity, |_| rule.affinity.or(Some(Affinity::Blob)));
             // The rowid has no collation, so SQLite takes it only where the other side has one.
             is_own
                 && (value.collation.is_some() || bound.collation.is_some())
                 && Some(column.direction) == direction
-                && compared_affinity(value.affinity, bound.affinity) == affinity
+                && compared_by == affinity
                 && rule.collation.name.eq_ignore_case(collation)
         });
         1 + bounded.count()
@@ -349,7 +341,7 @@ impl SourceSearch<'_> {
         let mut reduction = 0;
         for (place, term) in self.terms.all.iter().enumerate() {
             let is_used = || {
-                let mut used = way.terms.iter().filter_map(|used| Some((*used, self.terms.all.get(*used)?)));
+                let mut used = way.terms().filter_map(|used| Some((used, self.terms.all.get(used)?)));
                 used.any(|(used, follower)| used == place || follower.parent == Some(place))
             };
             let is_ready = term.reads.is_within(way.needs.with(own)) && term.reads.overlaps(own);
@@ -405,33 +397,48 @@ fn rows_in_range(rows: LogEstimate, bounds: [Option<&Term>; 2]) -> LogEstimate {
     bounded.min(rows.scaled(-(bounds.count() as i16)))
 }
 
-/// How many bytes of a pattern of LIKE or GLOB stand for themselves, in the longest text of the pattern. A row that
-/// has them all is rare. `estLikePatternLength`.
+/// How many bytes of the pattern in `x LIKE pattern` and its kin stand for themselves, in the longest text of the
+/// pattern. A row that has them all is rare. The same as a call, `like(pattern, x)`, says nothing to SQLite.
+/// `estLikePatternLength`.
 fn length_of_pattern(expression: &BoundExpression) -> i16 {
     let BoundExpressionKind::Call(call) = &expression.kind else { return 0 };
-    if !matches!(call.function.implementation(), Implementation::Scalar { like: Some(_), .. }) {
-        return 0;
-    }
-    let is_like = call.function.name().eq_ignore_ascii_case("like");
-    let Some(pattern) = call.arguments.first() else { return 0 };
+    let Some(pattern) = call.arguments.first().filter(|_| call.is_infix) else { return 0 };
+    let Some(shape) = shape_of_pattern(call) else { return 0 };
     let texts = pattern.expressions_outside_queries().filter_map(|(part, _)| match &part.kind {
         BoundExpressionKind::Literal(Value::Text(text)) => Some(text),
         _ => None,
     });
     let lengths = texts.map(|text| {
-        let mut bytes = text.iter();
+        let mut bytes = text.iter().copied().peekable();
         let mut length: i16 = 0;
         while let Some(byte) = bytes.next() {
-            match (is_like, byte) {
-                (true, b'%' | b'_') | (false, b'*' | b'?') => {}
-                (false, b'[') => {
-                    bytes.next();
-                    bytes.by_ref().take_while(|byte| **byte != b']').for_each(drop);
-                }
-                _ => length = length.saturating_add(1),
+            if shape.set == Some(byte) {
+                // The bracket behind the members of the set counts, as SQLite has it.
+                bytes.next();
+                while bytes.next_if(|member| *member != b']').is_some() {}
+            } else if byte != shape.any_text && byte != shape.any_character {
+                length = length.saturating_add(1);
             }
         }
         length
     });
     lengths.max().unwrap_or(0)
+}
+
+/// What stands for other text in the pattern of an operator. A function of the application says nothing of that. SQLite
+/// goes by the name of the operator, and takes the pattern of REGEXP and of MATCH for one of GLOB.
+fn shape_of_pattern(call: &BoundCall) -> Option<LikeShape> {
+    let shape_of = |implementation: &Implementation| match implementation {
+        Implementation::Scalar { like, .. } => *like,
+        _ => None,
+    };
+    shape_of(call.function.implementation()).or_else(|| {
+        let settings = LikeSettings::default();
+        let own = if call.function.name().eq_ignore_ascii_case("like") {
+            like_functions(settings).into_iter().next()?
+        } else {
+            glob_function(settings.pattern_limit)
+        };
+        shape_of(own.implementation())
+    })
 }

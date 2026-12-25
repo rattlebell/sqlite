@@ -51,8 +51,9 @@ assert_eq!(program.parameter_count(), 1);
   prepared with, what ANALYZE found out about their rows, and the settings of the connection that only a plan reads. The
   other settings come with the statement.
 - `Statistics` holds what ANALYZE found out, for each database. `DatabaseStatistics::queries(&schema)` gives the
-  statements that read it, and `DatabaseStatistics::from_rows(&schema, &rows)` takes their rows.
-  `Statistics::replace` puts that in the place of what was known of the database, and `Statistics::detach` forgets it.
+  statements that read it, and `DatabaseStatistics::from_rows(&schema, &rows)` takes the rows of each of them, in the
+  same order. `Statistics::replace` puts that in the place of what was known of the database, and `Statistics::detach`
+  forgets it.
 - `PlannerSettings { reverses_unordered_rows }` is what `PRAGMA reverse_unordered_selects` sets.
 - `PlanError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte that
   `sqlite3_error_offset` gives.
@@ -184,7 +185,8 @@ bound holds for the lines of an EXPLAIN, whose instructions each name the whole 
   ORDER BY can come in another order there, and with LIMIT other rows. An UPDATE in a trigger for which SQLite searches
   by several indexes for OR reads its table there first, so a later INSERT from a query into the same table, in the same
   trigger, gathers its rows, where this version does not. It shows where that query ends the trigger by
-  `RAISE(IGNORE)`.
+  `RAISE(IGNORE)`. The samples of `sqlite_stat4`, which a SQLite built with `SQLITE_ENABLE_STAT4` writes and goes by,
+  are not read.
 - **LEFT JOIN.** Where a LEFT JOIN is made an inner one, a constant call behind COLLATE in a list of its ON is computed
   before the loops, so it can fail where SQLite never reaches it.
 - **A virtual column of the type ANY.** SQLite ends some queries over an index with such a column of a STRICT table by
@@ -199,8 +201,7 @@ bound holds for the lines of an EXPLAIN, whose instructions each name the whole 
   `rowid = 1 AND json_extract(+oid, 'bad')`. Below an OR, SQLite also knows that `c IS NULL` never holds for a column
   that is NOT NULL, and passes over what stands beside it, as long as an index could serve the sides before it. Here a
   LIKE or a GLOB with a fixed beginning is no such side, nor is an OR of comparisons that SQLite makes one IN or one
-  comparison of. So `d LIKE 'y%' OR (json(d) AND c IS NULL)` can fail here alone. To look a value of such a side up
-  among the expressions of the indexes, a statement compares 1,000,000 expressions at most, and past that it finds none.
+  comparison of. So `d LIKE 'y%' OR (json(d) AND c IS NULL)` can fail here alone.
 - **ALTER TABLE** finds what is wrong with a new text of the schema, such as an index over the column that goes, before
   it runs, as `sqlite_schema` says. SQLite finds it while it runs. Where ADD COLUMN computes a CHECK or a generated
   column for the rows that are there, and that fails, the statement ends with the message of the failure, such as

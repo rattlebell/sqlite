@@ -14,8 +14,10 @@ use rattlebell__sqlite_vm::{BinaryOperator, UnaryOperator};
 use crate::error::PlanError;
 use crate::expression::computed_row::{replace_computed, ComputedRow, ExpressionPlace, PlacedExpression};
 use crate::expression::constant::Constant;
-use crate::expression::definition::columns_of;
-use crate::plan::loops::{place_in_entry, AccessPath, EntryCoverage, IndexPath, LoopPlan};
+use crate::expression::definition::{columns_of, computed_columns_of};
+use crate::plan::loops::{
+    place_in_entry, AccessPath, EntryCoverage, IndexPath, LevelPlan, LoopOrder, LoopPlan,
+};
 
 /// The row that the entries of an index are for whoever reads the expressions in them, or `None` without any.
 pub(crate) fn computed_entry(
@@ -44,7 +46,38 @@ pub(crate) fn read_entry(
     })
 }
 
-impl LoopPlan<BoundSelect> {
+/// Loops over indexes of which it still can turn out whether their entries stand in for the rows.
+pub(crate) struct OpenLoops {
+    /// The loops as they are where each index that is open goes to the rows.
+    loops: LoopPlan<BoundSelect>,
+    /// The places of the levels whose entries stand in for the rows unless a column is read that they lack, which
+    /// shows once each expression that they hold is read there. `WHERE_EXPRIDX`.
+    open: Vec<usize>,
+}
+
+impl OpenLoops {
+    /// Loops of which none is open.
+    pub(crate) fn of(loops: LoopPlan<BoundSelect>) -> OpenLoops {
+        OpenLoops { loops, open: Vec::new() }
+    }
+
+    /// Puts a loop inside of the others.
+    pub(crate) fn push(&mut self, level: LevelPlan<BoundSelect>, is_open: bool) {
+        if is_open {
+            self.open.push(self.loops.levels.len());
+        }
+        self.loops.levels.push(level);
+    }
+
+    pub(crate) fn levels(&self) -> &[LevelPlan<BoundSelect>] {
+        &self.loops.levels
+    }
+
+    /// What the loops do for the wanted order.
+    pub(crate) fn order(&self) -> LoopOrder {
+        self.loops.order
+    }
+
     /// The expression as its value is computed for each row of the loops.
     pub(crate) fn read_entries(&self, expression: &BoundExpression) -> Result<BoundExpression, PlanError> {
         self.read_entries_at(expression, ExpressionPlace::VALUE)
@@ -57,7 +90,7 @@ impl LoopPlan<BoundSelect> {
         place: ExpressionPlace,
     ) -> Result<BoundExpression, PlanError> {
         let mut read = expression.clone();
-        for level in &self.levels {
+        for level in &self.loops.levels {
             if let Some(entry) = level.path.index_path().and_then(|path| path.entry.as_ref()) {
                 read = read_entry(&read, place, (level.source, entry))?;
             }
@@ -65,36 +98,55 @@ impl LoopPlan<BoundSelect> {
         Ok(read)
     }
 
-    /// Finds out whether the entries stand in for the rows where that was open, once all is known that is computed for
-    /// each row: `computed`, beside what the loops compute themselves. `sqlite3WhereEnd` in `where.c`.
-    pub(crate) fn settle_coverage<'e>(&mut self, computed: impl Iterator<Item = &'e BoundExpression>) {
-        let mut read: BTreeSet<BoundColumn> = computed.flat_map(columns_of).collect();
-        read.extend(self.levels.iter().flat_map(|level| level.expressions()).flat_map(columns_of));
-        for level in &mut self.levels {
-            let AccessPath::Index(path) = &mut level.path else { continue };
-            if path.coverage != EntryCoverage::Open {
-                continue;
+    /// The loops once all is known that is computed for each row: `computed`, beside what they compute themselves.
+    /// `sqlite3WhereEnd` in `where.c`.
+    pub(crate) fn settle<'e>(self, computed: impl Iterator<Item = &'e BoundExpression>) -> LoopPlan<BoundSelect> {
+        let OpenLoops { mut loops, open } = self;
+        let mut read: BTreeSet<BoundColumn> = computed.flat_map(computed_columns_of).collect();
+        // What the ON of a LEFT JOIN reads, which is computed as it stands: `RoutineWriter::within_outer_join`.
+        let mut read_as_it_stands: BTreeSet<BoundColumn> = BTreeSet::new();
+        for level in &loops.levels {
+            let expressions = level.expressions_of_match().into_iter();
+            match &level.left_join {
+                Some(join) => {
+                    read_as_it_stands.extend(expressions.flat_map(columns_of));
+                    read.extend(join.checks.iter().flat_map(computed_columns_of));
+                }
+                None => read.extend(expressions.flat_map(computed_columns_of)),
             }
-            let of_source = read.iter().filter(|column| column.row == RowReference::Source(level.source));
+        }
+        for place in open {
+            let Some(level) = loops.levels.get_mut(place) else { continue };
+            let AccessPath::Index(path) = &mut level.path else { continue };
+            let of_source = read.iter().chain(&read_as_it_stands);
+            let of_source = of_source.filter(|column| column.row == RowReference::Source(level.source));
             let mut fields: Vec<RowField> = of_source.map(|column| column.field).collect();
             if let Some(entry) = path.entry.as_ref().filter(|_| level.left_join.is_some()) {
-                fields.extend(fields_of_definitions(entry, &read));
+                // For the row of NULLs SQLite computes what it reads by the expression of the statement, which is the
+                // definition. `sqlite3IndexedExprLookup` in `expr.c`.
+                fields.extend(definitions_of(entry, &read).flat_map(computed_columns_of).map(|column| column.field));
+                let as_they_stand = definitions_of(entry, &read_as_it_stands);
+                fields.extend(as_they_stand.flat_map(columns_of).map(|column| column.field));
             }
-            let lacks_column = lacks_field(&level.table, path, fields);
-            path.coverage = if lacks_column { EntryCoverage::Rows } else { EntryCoverage::Entries };
-            path.reads_row = lacks_column;
+            if !lacks_field(&level.table, path, fields) {
+                path.coverage = EntryCoverage::Entries;
+                path.reads_row = false;
+            }
         }
+        loops
     }
 }
 
-/// What the expressions of an entry that are read are computed from, as they are for the row of NULLs of a LEFT JOIN.
-fn fields_of_definitions(entry: &ComputedRow, read: &BTreeSet<BoundColumn>) -> Vec<RowField> {
+/// The expressions of an entry that are read.
+fn definitions_of<'e>(
+    entry: &'e ComputedRow,
+    read: &'e BTreeSet<BoundColumn>,
+) -> impl Iterator<Item = &'e BoundExpression> {
     let of_entry = read.iter().filter(|column| column.row == RowReference::Source(entry.source));
-    let definitions = of_entry.filter_map(|column| match column.field {
+    of_entry.filter_map(|column| match column.field {
         RowField::Column(place) => entry.columns.get(place.position())?.as_ref(),
         RowField::Rowid => None,
-    });
-    definitions.flat_map(columns_of).map(|column| column.field).collect()
+    })
 }
 
 /// Whether the entries of an index lack one of the fields, or what a virtual column among them is computed from.
@@ -113,7 +165,7 @@ fn lacks_field(table: &BoundTable, path: &IndexPath<BoundSelect>, fields: Vec<Ro
         let is_stored = table.table.columns.get(column.position()).is_none_or(|column| column.is_stored());
         let value = table.columns.get(column.position()).and_then(|bound| bound.value.as_ref());
         match value.filter(|_| !is_stored) {
-            Some(value) => open.extend(columns_of(value).map(|column| column.field)),
+            Some(value) => open.extend(computed_columns_of(value).into_iter().map(|column| column.field)),
             None => return true,
         }
     }
@@ -128,8 +180,9 @@ fn is_only_tested(placed: PlacedExpression<'_>) -> bool {
                 matches!(operator, BinaryOperator::And | BinaryOperator::Or)
             }
             BoundExpressionKind::Unary { operator, .. } => *operator != UnaryOperator::BitNot,
-            BoundExpressionKind::Comparison(_)
-            | BoundExpressionKind::NullTest { .. }
+            // One of rows is computed as a value.
+            BoundExpressionKind::Comparison(comparison) => comparison.left.value_count() == 1,
+            BoundExpressionKind::NullTest { .. }
             | BoundExpressionKind::Between(_)
             | BoundExpressionKind::In(_) => true,
             _ => false,
