@@ -39,12 +39,12 @@ export const openPlannerSession = async (bench, commandSet = 'planner') =>
 };
 
 // Lines of the shell by which sqlite3 goes without what the package does not do yet, since each of them can take
-// another loop, show another line, or compute a call that fails: an automatic index, a skip scan, the constants of
-// equalities in the other terms, a Bloom filter, and EXISTS as a join. An automatic index is never one of a single
-// table, but the way over it changes which other ways stay in the list. whereLoopAddBtree in where.c.
+// another loop, show another line, or compute a call that fails: an automatic index, the constants of equalities in the
+// other terms, a Bloom filter, and EXISTS as a join. An automatic index is never one of a single table, but the way
+// over it changes which other ways stay in the list. whereLoopAddBtree in where.c.
 const settings = [
   'PRAGMA automatic_index = OFF;',
-  '.testctrl optimizations -SkipScan -PropagateConst -BloomFilter -ExistsToJoin',
+  '.testctrl optimizations -PropagateConst -BloomFilter -ExistsToJoin',
 ];
 
 // Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each. Beside
@@ -116,9 +116,24 @@ const parsePackageFailure = (statement, [stage, start, offset, code, message]) =
   };
 };
 
-const askPackage = async ({ planner }, statement) =>
+// The words behind a command of the test program for a statement whose parameters have these values, each a literal.
+const formatOperands = (statement, parameters) =>
 {
-  const answer = await askForValue(planner, `run ${statementToHex(statement)}`);
+  const values = parameters.length === 0 ? [] : [`SELECT ${parameters.join(', ')}`];
+
+  return [statement, ...values].map(statementToHex).join(' ');
+};
+
+// Gives the parameters ?1, ?2, and so on of all further statements of sqlite3 these values, or none without any.
+const bindParameters = async ({ sqlite }, parameters) =>
+{
+  const commands = parameters.map((value, i) => `REPLACE INTO temp.sqlite_parameters VALUES ('?${i + 1}', ${value});`);
+  await expectAnswer(sqlite, ['.parameter clear', '.parameter init', ...commands].join('\n'), '');
+};
+
+const askPackage = async ({ planner }, statement, parameters) =>
+{
+  const answer = await askForValue(planner, `run ${formatOperands(statement, parameters)}`);
   const [, rows, ...failure] = answer.split(' ');
 
   return {
@@ -129,9 +144,10 @@ const askPackage = async ({ planner }, statement) =>
 
 // The plan of a statement of the package, or null where it has none: where the package refuses it, which its run shows
 // too, and where several statements stand in the text, of which sqlite3 would run all behind the first one.
-const askPackageForPlan = async ({ planner }, statement) =>
+const askPackageForPlan = async ({ planner }, statement, parameters) =>
 {
-  const [state, tail, lines] = (await askForValue(planner, `plan ${statementToHex(statement)}`)).split(' ');
+  const answer = await askForValue(planner, `plan ${formatOperands(statement, parameters)}`);
+  const [state, tail, lines] = answer.split(' ');
 
   if (state !== 'lines' || statement.slice(Number(tail)).trim() !== '')
   {
@@ -229,10 +245,11 @@ const findFirstRowDifference = (sqliteRows, packageRows) =>
   return findRowDifferences(subject, rows, 'UTF-8');
 };
 
-const findPlanDifference = async (session, statement) =>
+const findPlanDifference = async (session, statement, parameters) =>
 {
   // sqlite3 carries out some pragmas while it prepares them, also behind EXPLAIN QUERY PLAN.
-  const packagePlan = /^\s*pragma\b/iu.test(statement) ? null : await askPackageForPlan(session, statement);
+  const isPragma = /^\s*pragma\b/iu.test(statement);
+  const packagePlan = isPragma ? null : await askPackageForPlan(session, statement, parameters);
 
   if (packagePlan === null)
   {
@@ -263,7 +280,8 @@ const findCounterDifference = async ({ sqlite, planner }, toComparedCounters) =>
 // back to 0 in sqlite3. adaptFailure gets the failures of sqlite3 and of the package, and gives what is expected of the
 // package where the two are known to differ. toComparedRows gives what of the rows is compared, and toComparedCounters
 // what of changes(), total_changes(), and last_insert_rowid(), which it gets in a list. packageStatement is what the
-// package runs, where the two may not write one file.
+// package runs, where the two may not write one file. parameters are the values of its parameters, each a literal. The
+// shell keeps them in a table, so changes() and its kin are then left out.
 export const compareStatement = async (
   session,
   statement,
@@ -273,20 +291,28 @@ export const compareStatement = async (
     toComparedRows = (rows) => rows,
     toComparedCounters = (counters) => counters,
     packageStatement = statement,
+    parameters = [],
   } = {},
 ) =>
 {
+  const hasParameters = parameters.length > 0;
+
+  if (hasParameters)
+  {
+    await bindParameters(session, parameters);
+  }
+
   const joined = joinLinesBehindSemicolon(statement);
-  const planDifference = isPlanLeftOut ? [] : await findPlanDifference(session, joined);
+  const planDifference = isPlanLeftOut ? [] : await findPlanDifference(session, joined, parameters);
   const sqliteAnswer = await askSqlite(session, joined);
-  const packageAnswer = await askPackage(session, joinLinesBehindSemicolon(packageStatement));
+  const packageAnswer = await askPackage(session, joinLinesBehindSemicolon(packageStatement), parameters);
   const expectedFailure =
     sqliteAnswer.failure === null ? null : adaptFailure(sqliteAnswer.failure, packageAnswer.failure);
   const differences = [
     ...findFailureDifference(expectedFailure, packageAnswer.failure),
     ...findFirstRowDifference(toComparedRows(sqliteAnswer.rows), toComparedRows(packageAnswer.rows)),
     ...planDifference,
-    ...(await findCounterDifference(session, toComparedCounters)),
+    ...(hasParameters ? [] : await findCounterDifference(session, toComparedCounters)),
   ];
 
   return {

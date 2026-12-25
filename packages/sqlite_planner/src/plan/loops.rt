@@ -47,7 +47,7 @@ pub(crate) struct LevelPlan<Q> {
     pub(crate) is_backward: bool,
     /// What has to hold for a row of the source beside what the path sees to, in the order it is checked. Of a LEFT
     /// JOIN that is its ON, which decides what a match is.
-    pub(crate) checks: Vec<BoundExpression<Q>>,
+    pub(crate) checks: Vec<RowCheck<Q>>,
     /// What a LEFT JOIN does once it has a match, or `None` for any other join.
     pub(crate) left_join: Option<LeftJoin<Q>>,
     /// The place of the outer loop to go on with where the key finds no row, if that is the innermost one that the key
@@ -56,6 +56,15 @@ pub(crate) struct LevelPlan<Q> {
     /// Whether an empty table ends the loops before the first one begins, so that nothing computed in those around this
     /// one can fail. `OP_IfEmpty` in `sqlite3WhereBegin`.
     pub(crate) ends_if_empty: bool,
+}
+
+/// A condition that has to hold for a row of a loop.
+#[derive(Debug, Clone)]
+pub(crate) struct RowCheck<Q> {
+    pub(crate) condition: BoundExpression<Q>,
+    /// Whether the loop goes between the bounds of a pattern that settle the condition for each text there, so that it
+    /// is checked for BLOBs alone. `TERM_LIKECOND` in `whereInt.h`.
+    pub(crate) is_for_blobs: bool,
 }
 
 /// The loop over the source of a LEFT JOIN. Where no row matches it goes on once with a row of NULLs.
@@ -74,6 +83,24 @@ pub(crate) enum AccessPath<Q> {
     RowidRange { lower: Option<KeyBound<Q>>, upper: Option<KeyBound<Q>> },
     /// The rows that the entries of an index name, or those of a table WITHOUT ROWID by its key.
     Index(Box<IndexPath<Q>>),
+    /// The rows for each side of an OR one after the other, each row once. `WHERE_MULTI_OR`.
+    Sides(SidesPath<Q>),
+}
+
+/// The way to the rows of a source for which one side of an OR holds.
+#[derive(Debug, Clone)]
+pub(crate) struct SidesPath<Q> {
+    /// Whether a row for which several sides hold may come once for each of them.
+    pub(crate) takes_duplicates: bool,
+    pub(crate) sides: Vec<SidePlan<Q>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SidePlan<Q> {
+    /// What EXPLAIN QUERY PLAN counts the side as.
+    pub(crate) number: usize,
+    /// The loop over the source alone, with what holds the row beside the side itself as far as that helps the search.
+    pub(crate) loops: LoopPlan<Q>,
 }
 
 /// The way over the entries of an index.
@@ -81,11 +108,17 @@ pub(crate) enum AccessPath<Q> {
 pub(crate) struct IndexPath<Q> {
     /// The place of the index in the table.
     pub(crate) index: usize,
-    /// What the first columns of the key are equal to. Those with a list are loops, the first one the outermost.
+    /// How many columns at the front of the key it goes through value by value, with a search for each.
+    /// `WHERE_SKIPSCAN`.
+    pub(crate) skipped_count: usize,
+    /// What the columns behind those are equal to. Those with a list are loops, the first one the outermost.
     pub(crate) equalities: Vec<KeyValue<Q>>,
     /// The bounds of the columns behind them.
     pub(crate) lower: Option<KeyBound<Q>>,
     pub(crate) upper: Option<KeyBound<Q>>,
+    /// Whether these are the two bounds of a pattern of LIKE or GLOB, each a text. A BLOB fits a pattern by the same
+    /// bytes, so the loop goes between the bounds once more as BLOBs. `iLikeRepCntr` in `whereInt.h`.
+    pub(crate) is_of_pattern: bool,
     /// Whether the entries with NULL in the column behind the equalities come at the other end.
     /// `WHERE_BIGNULL_SORT`.
     pub(crate) has_nulls_apart: bool,
@@ -99,7 +132,7 @@ pub(crate) struct IndexPath<Q> {
     /// Whether the loop goes to the row of the table that an entry names.
     pub(crate) reads_row: bool,
     /// What has to hold for an entry before the loop goes to its row.
-    pub(crate) entry_checks: Vec<BoundExpression<Q>>,
+    pub(crate) entry_checks: Vec<RowCheck<Q>>,
     /// The columns that have one value in all entries of a partial index, so that nobody reads them.
     pub(crate) fixed_columns: Vec<FixedColumn<Q>>,
     /// The expressions that the entries hold, unless they are computed all the same.
@@ -168,13 +201,19 @@ impl<Q> LoopPlan<Q> {
     pub(crate) fn gives_one_row(&self) -> bool {
         self.levels.iter().all(|level| match &level.path {
             AccessPath::Rowids(rowid) => !matches!(rowid, KeyValue::Each { .. }),
-            AccessPath::RowidRange { .. } => false,
+            AccessPath::RowidRange { .. } | AccessPath::Sides(_) => false,
             AccessPath::Index(path) => path.is_one_row,
         })
     }
 
+    /// Whether a loop has to remember its rows, so that none of them comes twice.
+    pub(crate) fn leaves_out_duplicates(&self) -> bool {
+        self.levels.iter().any(|level| matches!(&level.path, AccessPath::Sides(path) if !path.takes_duplicates))
+    }
+
     /// Whether a loop goes over an index for which `is_changed` holds, so that a change of a row can bring the loop to
-    /// that row again. The tree of the table itself, by its rowid or by its key, is no such index.
+    /// that row again. The tree of the table itself, by its rowid or by its key, is no such index. The indexes for the
+    /// sides of an OR are not looked at.
     pub(crate) fn goes_over_index(&self, is_changed: impl Fn(&BoundIndex) -> bool) -> bool {
         self.levels.iter().filter_map(LevelPlan::side_index).any(is_changed)
     }
@@ -210,13 +249,20 @@ impl<Q> LevelPlan<Q> {
 
     /// Those of them that find a row and decide whether it is a match.
     pub(crate) fn expressions_of_match(&self) -> Vec<&BoundExpression<Q>> {
-        let mut expressions: Vec<_> = self.checks.iter().collect();
+        let mut expressions: Vec<_> = self.checks.iter().map(|check| &check.condition).collect();
         let (values, bounds): (Vec<&KeyValue<Q>>, _) = match &self.path {
             AccessPath::Rowids(rowid) => (vec![rowid], [None, None]),
             AccessPath::RowidRange { lower, upper } => (Vec::new(), [lower.as_ref(), upper.as_ref()]),
             AccessPath::Index(path) => {
-                expressions.extend(&path.entry_checks);
+                expressions.extend(path.entry_checks.iter().map(|check| &check.condition));
                 (path.equalities.iter().collect(), [path.lower.as_ref(), path.upper.as_ref()])
+            }
+            AccessPath::Sides(path) => {
+                for side in &path.sides {
+                    expressions.extend(&side.loops.constant_checks);
+                    expressions.extend(side.loops.levels.iter().flat_map(LevelPlan::expressions));
+                }
+                (Vec::new(), [None, None])
             }
         };
         for value in values {
@@ -235,8 +281,15 @@ impl<Q> AccessPath<Q> {
     pub(crate) fn index_path(&self) -> Option<&IndexPath<Q>> {
         match self {
             AccessPath::Index(path) => Some(path),
-            AccessPath::Rowids(_) | AccessPath::RowidRange { .. } => None,
+            AccessPath::Rowids(_) | AccessPath::RowidRange { .. } | AccessPath::Sides(_) => None,
         }
+    }
+}
+
+impl<Q> IndexPath<Q> {
+    /// How many columns at the front of the key have one value in each search. `nEq` in `whereInt.h`.
+    pub(crate) fn fixed_count(&self) -> usize {
+        self.skipped_count + self.equalities.len()
     }
 }
 
