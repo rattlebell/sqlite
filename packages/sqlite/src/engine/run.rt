@@ -12,7 +12,9 @@ use rattlebell__sqlite_vm::{CallError, StatementId, Step, VmError};
 
 use crate::core::column::Column;
 use crate::core::parameter_slots::{fill_slots, ParameterList};
-use crate::engine::compiler::{Compiled, Work};
+use crate::engine::compiler::{find_statement, Compiled, Work};
+use crate::engine::deep_stack::Stack;
+use crate::engine::own_programs::OwnRunner;
 use crate::engine::schemas::SchemaReading;
 use crate::engine::Engine;
 use crate::error::Error;
@@ -71,20 +73,76 @@ impl Engine {
     /// A run of a statement with these values, which begins with its first step. A statement that was compiled under an
     /// old schema or an old setting is compiled anew.
     pub fn start(&mut self, compiled: &Arc<Compiled>, parameters: ParameterList) -> Result<Run, Error> {
-        let compiled = self.renew(compiled)?;
-        let values = fill_slots(parameters, compiled.parameters())?;
-        Ok(Run { compiled, values, source: RowSource::Waiting })
+        self.start_on(compiled, parameters, Stack::Unknown)
     }
 
     /// The next row of a run, whose texts are in UTF-8, or `None` at its end and each time after that. An error ends it
     /// too.
     pub fn step(&mut self, run: &mut Run) -> Result<Option<Vec<Value>>, Error> {
+        self.step_on(run, Stack::Unknown)
+    }
+
+    /// Runs a statement to its end, passes over its rows, and answers how many rows it changed, without those of its
+    /// triggers. That is 0 for one that is no INSERT, UPDATE, or DELETE, where `changes` still tells of the last one.
+    pub fn execute(&mut self, compiled: &Arc<Compiled>, parameters: ParameterList) -> Result<u64, Error> {
+        self.execute_on(compiled, parameters, Stack::Unknown)
+    }
+
+    /// Runs every statement of a text to its end, one after the other, and passes over their rows. It stops at the
+    /// first failure, whose offset is that in the whole text, or where the statement begins. What ran before stays.
+    ///
+    /// The whole script is one job on the deep stack, so it starts one thread for all of its statements.
+    pub fn run_script(&mut self, text: &str) -> Result<(), Error> {
+        let ran = Stack::Unknown.run_deep(|deep| self.run_statements(text, Stack::Deep(deep)));
+        ran.unwrap_or_else(|| Err(Error::without_stack()))
+    }
+
+    fn run_statements(&mut self, text: &str, stack: Stack<'_>) -> Result<(), Error> {
+        let mut begin = find_statement(text, 0);
+        while let Some(place) = begin {
+            let rest = text.get(place..).unwrap_or_default();
+            let next = self.run_first(rest, stack).map_err(|error| error.within(place))?;
+            begin = next.map(|next| place + next);
+        }
+        Ok(())
+    }
+
+    /// Runs the statement at the start of a text to its end, and answers where the next one begins.
+    fn run_first(&mut self, text: &str, stack: Stack<'_>) -> Result<Option<usize>, Error> {
+        let compiled = self.prepare_on(text, stack)?;
+        self.execute_on(&compiled, ParameterList::Positional(Vec::new()), stack)?;
+        Ok(compiled.next())
+    }
+
+    fn execute_on(
+        &mut self,
+        compiled: &Arc<Compiled>,
+        parameters: ParameterList,
+        stack: Stack<'_>,
+    ) -> Result<u64, Error> {
+        let mut run = self.start_on(compiled, parameters, stack)?;
+        while self.step_on(&mut run, stack)?.is_some() {}
+        Ok(if run.compiled.changes_rows { self.changes() } else { 0 })
+    }
+
+    fn start_on(
+        &mut self,
+        compiled: &Arc<Compiled>,
+        parameters: ParameterList,
+        stack: Stack<'_>,
+    ) -> Result<Run, Error> {
+        let compiled = self.renew(compiled, stack)?;
+        let values = fill_slots(parameters, compiled.parameters())?;
+        Ok(Run { compiled, values, source: RowSource::Waiting })
+    }
+
+    fn step_on(&mut self, run: &mut Run, stack: Stack<'_>) -> Result<Option<Vec<Value>>, Error> {
         match &mut run.source {
-            RowSource::Waiting => self.begin(run),
+            RowSource::Waiting => self.begin(run, stack),
             RowSource::Stepping(statement) => {
                 let statement = *statement;
                 let stepped = self.step_statement(statement);
-                self.take_step(run, statement, stepped)
+                self.take_step(run, statement, stepped, stack)
             }
             RowSource::Ready(rows) => Ok(rows.next()),
             RowSource::Ended => Ok(None),
@@ -97,21 +155,22 @@ impl Engine {
         run.values.clear();
         let RowSource::Stepping(statement) = mem::replace(&mut run.source, RowSource::Ended) else { return Ok(()) };
         let reset = self.machine.reset(statement).map_err(|error| self.describe_failure(statement, error));
-        self.finish(statement, &run.compiled, reset)
+        self.finish(statement, &run.compiled, reset, Stack::Unknown)
     }
 
     /// The first step. While the schema is another one than that the program was built for, the program did nothing,
     /// and the text is compiled anew. Behind the first row such a failure is the answer, since a row went out.
-    fn begin(&mut self, run: &mut Run) -> Result<Option<Vec<Value>>, Error> {
+    fn begin(&mut self, run: &mut Run, stack: Stack<'_>) -> Result<Option<Vec<Value>>, Error> {
         let values = mem::take(&mut run.values);
         run.source = RowSource::Ended;
-        run.compiled = self.renew(&run.compiled)?;
+        run.compiled = self.renew(&run.compiled, stack)?;
         let mut retries = 0;
         loop {
             let program = match &run.compiled.work {
                 Work::Nothing => return Ok(None),
                 Work::Task(task) => {
-                    let rows = task.carry_out(&mut self.machine, &self.compiler);
+                    let mut runner = OwnRunner { machine: &mut self.machine, stack };
+                    let rows = task.carry_out(&mut runner, &self.compiler);
                     self.follow_transaction(run.compiled.needs_schemas);
                     let mut rows = rows?.into_iter();
                     let first = rows.next();
@@ -125,13 +184,13 @@ impl Engine {
             let stepped = bound.and_then(|()| self.step_statement(statement));
             let is_old = matches!(stepped, Err(CallError { error: VmError::SchemaChanged, .. }));
             if !is_old || retries == MAX_SCHEMA_RETRIES {
-                return self.take_step(run, statement, stepped);
+                return self.take_step(run, statement, stepped, stack);
             }
             retries += 1;
             // It answers the failure again, which the new program takes the place of. A schema that could not be read
             // stays noted, and the compile reads it once more.
-            let _ = self.finish(statement, &run.compiled, stepped.map(|_| ()));
-            run.compiled = self.compile_anew(&run.compiled.text)?;
+            let _ = self.finish(statement, &run.compiled, stepped.map(|_| ()), stack);
+            run.compiled = self.compile_anew(&run.compiled.text, stack)?;
         }
     }
 
@@ -161,6 +220,7 @@ impl Engine {
         run: &mut Run,
         statement: StatementId,
         stepped: Result<Step, CallError>,
+        stack: Stack<'_>,
     ) -> Result<Option<Vec<Value>>, Error> {
         if let Ok(Step::Row) = stepped {
             run.source = RowSource::Stepping(statement);
@@ -169,7 +229,7 @@ impl Engine {
             return Ok(Some(row.to_values().into_iter().map(|value| into_utf8(value, encoding)).collect()));
         }
         run.source = RowSource::Ended;
-        self.finish(statement, &run.compiled, stepped.map(|_| ()))?;
+        self.finish(statement, &run.compiled, stepped.map(|_| ()), stack)?;
         Ok(None)
     }
 
@@ -179,16 +239,22 @@ impl Engine {
         statement: StatementId,
         compiled: &Compiled,
         answer: Result<(), CallError>,
+        stack: Stack<'_>,
     ) -> Result<(), Error> {
         let finalized = self.machine.finalize(statement).map_err(CallError::from);
-        self.settle(compiled.aftermath(), answer.and(finalized))
+        self.settle(compiled.aftermath(), answer.and(finalized), stack)
     }
 
     /// What is due behind every statement, also behind one that failed: the switch that goes back with the transaction,
     /// and the schemas that are other ones by now. The first failure is the answer.
     ///
     /// The lock of another connection leaves a schema old, and the next statement reads it.
-    pub(crate) fn settle(&mut self, aftermath: Aftermath, answer: Result<(), CallError>) -> Result<(), Error> {
+    pub(crate) fn settle(
+        &mut self,
+        aftermath: Aftermath,
+        answer: Result<(), CallError>,
+        stack: Stack<'_>,
+    ) -> Result<(), Error> {
         self.follow_transaction(aftermath.uses_databases);
         let is_open = self.machine.is_in_transaction();
         let is_whole = match &answer {
@@ -204,7 +270,7 @@ impl Engine {
             return Ok(answer?);
         }
         self.compiler.schemas().note_old(changed, reading);
-        let read = self.compiler.read_old(&mut self.machine);
+        let read = self.compiler.read_old(&mut OwnRunner { machine: &mut self.machine, stack });
         self.follow_transaction(false);
         answer?;
         match read {
