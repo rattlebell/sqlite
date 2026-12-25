@@ -123,8 +123,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     `Limit::ExpressionDepth` as in SQLite, as for `SELECT -a FROM t GROUP BY 1 COLLATE nocase` with a limit of 2.
   - `COLLATE ""` around a term of ORDER BY or GROUP BY that is the number of a result, or around its alias in ORDER BY,
     is taken and changes nothing, as in SQLite. It was refused with `no such collation sequence: `.
-  - ANALYZE has the tables of a database in the order in which SQLite counts them, that of its hash table, and asks the
-    authorizer in it. They came in the order of the schema.
+  - ANALYZE and REINDEX have the tables of a database in the order in which SQLite goes through them, that of its hash
+    table, and ask the authorizer in it. They came in the order of the schema.
 - complete what a planner asks of a statement (#32)
   - DROP TABLE deletes the rows first also where the only foreign key that names the table cannot be bound, so
     `ImplicitDelete::needs_open_violation` is false there.

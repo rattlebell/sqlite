@@ -339,9 +339,10 @@ limit. Beside them:
   A statement that changes rows ends with a fault in its names or against its rules first, then with a foreign key that
   cannot be bound, then with what SQLite finds only as it writes the statement, and last with a fault of the programs that
   its rows set off. SQLite decides by the order in which it writes code, so it can report the other one.
-- **The order of ANALYZE.** A database is counted table by table in the order that the hash table of SQLite has once it
-  has read the schema, which the rowids in `sqlite_stat1` and the questions to the authorizer follow. A connection of
-  SQLite that dropped a table since can have another order until it reads the schema again.
+- **The order of ANALYZE and REINDEX.** Both go through a database table by table in the order that the hash table of
+  SQLite has once it has read the schema. The rowids in `sqlite_stat1`, the questions to the authorizer, and the first
+  of several unique indexes that fail follow it. A connection of SQLite that dropped a table since can have another order
+  until it reads the schema again.
 - **The place of an error** is there for every fault that can have one. SQLite forgets it once it writes the program of a
   trigger or of a foreign key behind the fault. For an ALTER TABLE that adds a CHECK, it can give a place within a query
   of its own, which nobody wrote.
