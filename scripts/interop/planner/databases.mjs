@@ -6,8 +6,8 @@ import { encodeStatement } from '../syntax/questions.mjs';
 import { HEADER_LENGTH } from '../tree-pages.mjs';
 import { wordToText } from '../values.mjs';
 import {
-  askSqlite, compareStatement, findDamage, findDifferences, isInTransaction, openSession, PACKAGE_DATABASE,
-  toSessionPath, withoutPlans,
+  askSqlite, compareStatement, findDamage, findDifferences, isInTransaction, PACKAGE_DATABASE, toSessionPath,
+  withoutPlans,
 } from './sessions.mjs';
 
 // Whole databases of a session, that of sqlite3 beside that of the package: the schema with the root of each tree, the
@@ -121,12 +121,6 @@ export const compareSchemaStatement = (session, statement, { isPlanLeftOut = fal
   });
 };
 
-// inspector is a second sqlite3, which looks at the files while the session goes on.
-export const openInspectedSession = async (bench, commandSet) =>
-{
-  return { ...(await openSession(bench, commandSet)), inspector: bench.startSqlite({ databaseName: ':memory:' }) };
-};
-
 // The objects of the main and of the temporary database as sqlite3 has them, as parseObject gives them.
 export const loadObjects = async (session) =>
 {
@@ -135,14 +129,11 @@ export const loadObjects = async (session) =>
   return rows.map(parseObject);
 };
 
-const buildSchemaQuery = (database) =>
-  `SELECT rowid, type, name, tbl_name, rootpage, sql FROM ${database}.sqlite_schema`;
-
 // The queries that read a database whole: of the schema, and of every table, for which the sqlite3 of the session is
 // asked.
 export const loadDatabaseQueries = async (session, database) =>
 {
-  const query = buildSchemaQuery(database);
+  const query = `SELECT rowid, type, name, tbl_name, rootpage, sql FROM ${database}.sqlite_schema`;
   const { rows } = await askSqlite(session, query);
   const tables = rows.map(parseSchemaRow).filter(({ type, hasTree }) => type === 'table' && hasTree);
 

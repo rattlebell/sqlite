@@ -1,7 +1,6 @@
-import assert from 'node:assert/strict';
-import { stat } from 'node:fs/promises';
-
-import { expectAnswer, expectFilePages, expectPagesInTransaction, loadFilePages } from '../bench.mjs';
+import {
+  expectAnswer, expectFilePages, expectHalfWritten, expectPagesInTransaction, loadFilePages,
+} from '../bench.mjs';
 import {
   expectNotes,
   NEW_TEXT,
@@ -24,13 +23,6 @@ const createDatabase = async (bench) =>
   await sqlite.finish();
 };
 
-// The kill has to hit a transaction that is halfway into the file, else the recovery has nothing to do.
-const expectHalfWritten = async (bench, pagesBefore) =>
-{
-  assert.notDeepEqual(await loadFilePages(bench, PAGE_SIZE), pagesBefore, 'the pages of the file after the kill');
-  assert.notEqual((await stat(bench.journalPath)).size, 0, 'the bytes of the journal after the kill');
-};
-
 const checkRecoveryBySqlite = async (bench, journalMode) =>
 {
   await createDatabase(bench);
@@ -47,7 +39,7 @@ const checkRecoveryBySqlite = async (bench, journalMode) =>
   await expectAnswer(pager, 'append', `ok ${pagesBefore.length + 1}`);
   await replaceText({ pager: pager, oldText: NEW_TEXT, newText: 'cccc' });
   await pager.kill();
-  await expectHalfWritten(bench, pagesBefore);
+  await expectHalfWritten(bench, pagesBefore.join(''));
 
   const sqlite = bench.startSqlite();
   await expectNotes(sqlite, NEW_TEXT);
@@ -69,7 +61,7 @@ const checkRecoveryByPager = async (bench, journalMode) =>
   await replaceTextBySql(sqlite, NEW_TEXT);
   await expectAnswer(sqlite, 'INSERT INTO note(body) SELECT body FROM note;', '');
   await sqlite.kill();
-  await expectHalfWritten(bench, pagesBefore);
+  await expectHalfWritten(bench, pagesBefore.join(''));
 
   const pager = await bench.startPager({ journalMode: journalMode });
   await expectPagesInTransaction(pager, pagesBefore);

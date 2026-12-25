@@ -1,9 +1,10 @@
 import { readFile, writeFile } from 'node:fs/promises';
 
+import { findSessionDifferences } from '../../connection/sessions.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
-import { findSessionDifferences, reopenSession } from '../../connection/sessions.mjs';
-import { openInspectedSession } from '../../planner/databases.mjs';
-import { PACKAGE_DATABASE, startDatabase, toSessionPath } from '../../planner/sessions.mjs';
+import {
+  openSession, openSessionFiles, PACKAGE_DATABASE, startDatabase, toSessionPath,
+} from '../../planner/sessions.mjs';
 import { buildLongText, conflictActions, FAILING, MANY_ROWS } from '../../planner/sql-parts.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
@@ -421,7 +422,7 @@ const topics = [
 
 const compareTopic = async (bench, { statements, setup = [] }, { encoding }) =>
 {
-  const session = await openInspectedSession(bench, 'connection');
+  const session = await openSession(bench, 'connection');
   await startDatabase(session, { encoding: encoding, setup: setup });
   expectNoDifferences(await findSessionDifferences(session, statements));
 };
@@ -441,7 +442,7 @@ const readingStatements = [
 // Both files with the same fault, which spoil(bytes) makes in the bytes of the sound one.
 const compareOverFault = async (bench, spoil) =>
 {
-  const session = await openInspectedSession(bench, 'connection');
+  const session = await openSession(bench, 'connection');
   const setup = [
     'CREATE TABLE t(a INTEGER PRIMARY KEY, b)',
     `${MANY_ROWS} INSERT INTO t SELECT i, i FROM n`,
@@ -455,7 +456,7 @@ const compareOverFault = async (bench, spoil) =>
     await writeFile(path, bytes);
   }
 
-  await reopenSession(session);
+  await openSessionFiles(session);
   expectNoDifferences(await findSessionDifferences(session, readingStatements));
 };
 
