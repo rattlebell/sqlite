@@ -39,6 +39,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - The query of a `BoundView` holds the WHERE of the statement and so gives only the rows that this keeps. The `filter`
     of the `BoundUpdate` or the `BoundDelete` is asked once more over them. An UPDATE with a FROM clause has no query
     there.
+- build on `rattlebell__sqlite_btree` 0.2.0 (#52)
+  - `DatabaseSchema::read` takes a `Btree` of this version.
 - build on `rattlebell__sqlite_vm` 0.3.0 and `rattlebell__sqlite_functions` 0.3.0 (#24)
   - The functions and the virtual tables it takes in are those of these versions, whose `CallError` has an
     `Option<String>` as its `text`.
