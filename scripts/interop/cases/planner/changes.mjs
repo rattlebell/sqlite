@@ -369,6 +369,16 @@ const topics = [
     }),
   },
   {
+    // The test is gone from WHERE, but the column still counts for whether the entries of an index are enough.
+    name: 'a NOT NULL column that a NULL test alone names',
+    setup: [
+      'CREATE TABLE t(a, b NOT NULL, c, PRIMARY KEY (c)) WITHOUT ROWID', 'CREATE INDEX i ON t(a)',
+      'INSERT INTO t VALUES (3, 1, 1), (2, 2, 2), (1, 3, 3)',
+    ],
+    statements: ['+a > 1', '+a > 1 AND b IS NOT NULL', '+a > 2 OR b IS NULL'].flatMap((filter) =>
+      ['UPDATE t SET b = b + 1', 'DELETE FROM t'].map((change) => `${change} WHERE ${filter} RETURNING c`)),
+  },
+  {
     name: 'the rows of a query',
     setup: [
       "CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, c DEFAULT 'k')",

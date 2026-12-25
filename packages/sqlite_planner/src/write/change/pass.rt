@@ -5,12 +5,15 @@
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{BoundTable, IndexPosition};
-use rattlebell__sqlite_vm::{Instruction, Label};
+use rattlebell__sqlite_vm::{IndexSource, Instruction, Label, RegisterRange, TableSource, TreeCursor};
 
 use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::change::{ChangedRows, RowPass};
+use crate::plan::select::SelectPlan;
 use crate::write::change::target::{OpenedTable, PlacedTable};
 use crate::write::gathered_keys::GatheredKeys;
+use crate::write::key::key_of;
+use crate::write::record::register_of;
 use crate::write::routine::RoutineWriter;
 use crate::write::row_key::RowKeyValues;
 use crate::write::scope::TableRow;
@@ -19,6 +22,8 @@ use crate::write::scope::TableRow;
 pub(crate) struct FoundRow<'w> {
     pub(crate) target: &'w OpenedTable,
     pub(crate) key: RowKeyValues,
+    /// The values that an UPDATE with FROM has for it, one for each assignment.
+    pub(crate) joined: Option<RegisterRange>,
     /// Where the statement goes on with the next one.
     pub(crate) next_row: Label,
 }
@@ -45,7 +50,7 @@ impl RoutineWriter<'_> {
             RowPass::InPlace => self.write_loops(&rows.loops, |writer, labels| {
                 let target = open(writer)?;
                 let key = writer.read_row_key(table, target.rows)?;
-                change(writer, &FoundRow { target: &target, key, next_row: labels.next_row })
+                change(writer, &FoundRow { target: &target, key, joined: None, next_row: labels.next_row })
             }),
             RowPass::Gathered { .. } => {
                 let gathered = self.gather_nothing(table)?;
@@ -62,6 +67,51 @@ impl RoutineWriter<'_> {
         }
     }
 
+    /// Gathers the rows of the query of an UPDATE with FROM, and writes with `change` what becomes of each row of the
+    /// table that is still there, in the order of the keys. A key that comes again takes the place of the one before.
+    pub(crate) fn change_joined_rows(
+        &mut self,
+        table: &Arc<BoundTable>,
+        query: &SelectPlan,
+        is_opened: impl Fn(IndexPosition) -> bool,
+        change: impl FnOnce(&mut Self, &FoundRow<'_>) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        // The rowid is the key of the record that holds the values alone.
+        let (gathered, key_count, column_count): (TreeCursor, _, _) = match table.own_index() {
+            None => {
+                let column_count = query.column_count().saturating_sub(1);
+                let tree = self.code.ephemeral_table();
+                (self.code.table_cursor(TableSource::Ephemeral(tree), column_count).into(), 0, column_count)
+            }
+            Some(own) => {
+                let column_count = query.column_count();
+                let tree = self.code.ephemeral_index(key_of(own)?);
+                let cursor = self.code.index_cursor(IndexSource::Ephemeral(tree), column_count);
+                (cursor.into(), own.index.key.len(), column_count)
+            }
+        };
+        self.take_rows(query, |writer, row, next_row| {
+            // Aggregates give a row also over none, which has no key. `SRT_Upfrom` in `select.c`.
+            writer.jump_if_null(register_of(row, 0)?, next_row);
+            match gathered {
+                TreeCursor::Table(cursor) => {
+                    let values = row.part(1, column_count).ok_or(PlanErrorKind::Inconsistent)?;
+                    writer.put_record(cursor, register_of(row, 0)?, values, None);
+                }
+                TreeCursor::Index(cursor) => writer.put_entry(cursor, row, None),
+            }
+            Ok(())
+        })?;
+
+        let target = self.open_table(PlacedTable::defined(table), is_opened)?;
+        self.walk(gathered, |writer, labels| {
+            let key = writer.read_row_key(table, gathered)?;
+            writer.seek_row(target.rows, key, labels.next_row)?;
+            let joined = Some(writer.read_columns(gathered.into(), key_count..column_count)?);
+            change(writer, &FoundRow { target: &target, key, joined, next_row: labels.next_row })
+        })
+    }
+
     /// Goes to each gathered row that is still there, in the order of the keys.
     fn change_gathered(
         &mut self,
@@ -71,7 +121,7 @@ impl RoutineWriter<'_> {
     ) -> Result<(), PlanError> {
         let for_key = |writer: &mut Self, key: RowKeyValues, next_row: Label| {
             writer.seek_row(target.rows, key, next_row)?;
-            change(writer, &FoundRow { target, key, next_row })
+            change(writer, &FoundRow { target, key, joined: None, next_row })
         };
         match gathered {
             GatheredKeys::Rowids(row_set) => {

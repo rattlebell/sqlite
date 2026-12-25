@@ -4,27 +4,46 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::{
-    BoundExpression, BoundExpressionKind, BoundInsert, BoundTable, InsertedRows, InsertedValue, ValuePosition,
+    BoundExpression, BoundExpressionKind, BoundInsert, BoundTable, ChangeTarget, ColumnIndex, InsertedRows,
+    InsertedValue, ValuePosition,
 };
+use rattlebell__sqlite_syntax::ConflictAction;
+use rattlebell__sqlite_vm::Affinity;
 
-use crate::choose::change::checks::CheckedRow;
+use crate::choose::change::checks::{resolution_of, CheckedRow};
 use crate::choose::change::effects::RowChange;
 use crate::choose::change::target::stored_target;
 use crate::choose::table_copy::table_copy;
 use crate::choose::Chooser;
-use crate::error::{refuse_if, PlanError, PlanErrorKind};
+use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::change::{
-    InsertPlan, InsertWork, InsertedColumn, NewRowid, NewRows, NewValue, RowSource, SequenceTable,
+    ChangePlan, InsertPlan, InsertWork, InsertedColumn, NewRowid, NewRows, NewValue, RowReceiver, RowSource,
+    SequenceTable,
 };
 use crate::plan::loops::is_same_table;
+use crate::plan::select::SelectPlan;
 
 impl Chooser<'_> {
     /// `sqlite3Insert` in `insert.c`.
-    pub(crate) fn insert(&mut self, insert: &BoundInsert) -> Result<InsertPlan, PlanError> {
-        let target = stored_target(&insert.target)?;
-        refuse_if(insert.returning.is_some(), "RETURNING")?;
-        refuse_if(!insert.upserts.is_empty(), "ON CONFLICT")?;
+    pub(crate) fn insert(&mut self, insert: &BoundInsert) -> Result<ChangePlan, PlanError> {
+        match &insert.target {
+            ChangeTarget::Table(_) => self.insert_into_table(insert).map(ChangePlan::Insert),
+            ChangeTarget::View(view) => {
+                let columns = view.affinities.iter().enumerate();
+                let real_columns = columns.filter(|(_, affinity)| **affinity == Some(Affinity::Real));
+                let real_columns = real_columns.map(|(place, _)| ColumnIndex::new(place)).collect();
+                self.passing_insert(insert, RowReceiver::Triggers { real_columns }).map(ChangePlan::PassingInsert)
+            }
+            ChangeTarget::Virtual(table) => {
+                let resolution = resolution_of(insert.conflict.unwrap_or(ConflictAction::Abort));
+                let receiver = RowReceiver::VirtualTable { table: Arc::clone(table), resolution };
+                self.passing_insert(insert, receiver).map(ChangePlan::PassingInsert)
+            }
+        }
+    }
 
+    pub(crate) fn insert_into_table(&mut self, insert: &BoundInsert) -> Result<InsertPlan, PlanError> {
+        let target = stored_target(&insert.target)?;
         let sequences = self.sequences_of(target)?;
         let copy_of = |transfer| table_copy(transfer, &target.table, insert.conflict);
         let work = match &insert.transfer {
@@ -40,22 +59,15 @@ impl Chooser<'_> {
     /// Each row by itself.
     fn new_rows(&mut self, insert: &BoundInsert, target: &BoundTable) -> Result<NewRows, PlanError> {
         let is_alone = insert.is_alone;
-        let effects = self.effects(&insert.effects, target.columns.len(), RowChange::Insert { is_alone })?;
-        // The values of the only row, or `None` where a query gives them.
-        let (source, row) = match &insert.rows {
-            InsertedRows::Defaults => (RowSource::Single, Some(&[][..])),
-            InsertedRows::Row(row) => (RowSource::Single, Some(&row[..])),
-            InsertedRows::Query(query) => {
-                let query = self.select(query)?;
-                // A trigger could change what the query reads, and so could the row that goes in. SQLite asks for the
-                // latter by all that the program has opened so far, not by the query alone. `readsTable`.
-                let is_read = query.tables().any(|table| is_same_table(table, target))
-                    || self.program_notes.has_read(target);
-                let is_gathered = effects.has_triggers() || is_read;
-                let source = if is_gathered { RowSource::Gathered(query) } else { RowSource::Routine(query) };
-                (source, None)
-            }
-        };
+        let mut effects = self.effects(&insert.effects, target.columns.len(), RowChange::Insert { is_alone })?;
+        effects.returning = self.returned_values(insert.returning.as_ref())?;
+        // A trigger could change what the query reads, and so could the row that goes in. SQLite asks for the latter by
+        // all that the program has opened so far, not by the query alone. `readsTable`.
+        let (source, row) = self.row_source(&insert.rows, |chooser, query| {
+            effects.has_triggers()
+                || query.tables().any(|table| is_same_table(table, target))
+                || chooser.program_notes.has_read(target)
+        })?;
 
         let alias = target.table.rowid_alias();
         let mut columns = Vec::with_capacity(insert.values.len());
@@ -68,10 +80,7 @@ impl Chooser<'_> {
                     NewValue::Null
                 }
                 InsertedValue::Default if is_alias => NewValue::Null,
-                InsertedValue::Given(value) => match row {
-                    Some(row) => NewValue::Computed(self.expression(value_at(row, *value)?)?),
-                    None => NewValue::Own(InsertedColumn::Given(*value)),
-                },
+                InsertedValue::Given(value) => self.given_value(row, *value, InsertedColumn::Given)?,
                 InsertedValue::Default if column.value.is_none() => NewValue::Null,
                 InsertedValue::Default => NewValue::Own(InsertedColumn::Default),
                 InsertedValue::Generated => NewValue::Generated,
@@ -81,18 +90,52 @@ impl Chooser<'_> {
         // A NULL that is given counts too: no row is in the way of the rowid chosen for it, but SQLite writes the
         // search for one, with a line for each scan that the removal of such a row would set off.
         let has_new_key = rowid.is_none() || given_rowid.is_some();
-        let checks = self.row_checks(&CheckedRow {
+        let checked = CheckedRow {
             table: target,
             conflict: insert.conflict,
             has_new_key,
             changes: None,
             replaced: &insert.replaced,
-        })?;
+        };
+        let clauses = self.conflict_clauses(insert, target)?;
+        let mut checks = self.row_checks(&checked, clauses)?;
+        for upsert in &mut checks.upserts {
+            upsert.update.effects.returning = effects.returning.clone();
+        }
         Ok(NewRows { source, rowid, columns, checks, effects })
     }
 
+    /// Where the rows come from, and the values of the only one, or `None` where a query gives them. `is_gathered` is
+    /// whether the query has to end before the first row goes in.
+    pub(crate) fn row_source<'q>(
+        &mut self,
+        rows: &'q InsertedRows,
+        is_gathered: impl FnOnce(&Self, &SelectPlan) -> bool,
+    ) -> Result<(RowSource, Option<&'q [BoundExpression]>), PlanError> {
+        let query = match rows {
+            InsertedRows::Defaults => return Ok((RowSource::Single, Some(&[][..]))),
+            InsertedRows::Row(row) => return Ok((RowSource::Single, Some(&row[..]))),
+            InsertedRows::Query(query) => self.select(query)?,
+        };
+        let is_gathered = is_gathered(self, &query);
+        Ok((if is_gathered { RowSource::Gathered(query) } else { RowSource::Routine(query) }, None))
+    }
+
+    /// The value at a place of the only row, or `of_query` for that place where a query gives the rows.
+    pub(crate) fn given_value<Own>(
+        &mut self,
+        row: Option<&[BoundExpression]>,
+        place: ValuePosition,
+        of_query: impl FnOnce(ValuePosition) -> Own,
+    ) -> Result<NewValue<Own>, PlanError> {
+        Ok(match row {
+            Some(row) => NewValue::Computed(self.expression(value_at(row, place)?)?),
+            None => NewValue::Own(of_query(place)),
+        })
+    }
+
     /// `given` is the place of the rowid in the row, and `row` the only one.
-    fn new_rowid(
+    pub(crate) fn new_rowid(
         &mut self,
         given: Option<ValuePosition>,
         row: Option<&[BoundExpression]>,

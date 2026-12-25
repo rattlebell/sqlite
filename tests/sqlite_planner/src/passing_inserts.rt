@@ -1,0 +1,175 @@
+//! INSERT into a view and into a virtual table. `scripts/interop/cases/planner/view-inserts.mjs` holds the views against
+//! sqlite3. A module of its own shows here what reaches a virtual table, with what the R-tree of sqlite3 answers to
+//! the same statements.
+
+mod ledger;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_vm::{ConflictClause, ConflictResolution, Counters};
+use sqlite_test_support::pages::{in_encoding, ENCODINGS};
+use sqlite_vm_tests::support::{integer, text, NULL};
+
+use super::changes::{check_failure, check_rows};
+use super::support::{empty_connection,rows_in, FailureStage, PlannedConnection};
+use ledger::Ledger;
+
+const DATA_TYPE_MISMATCH: i32 = 20;
+const BROKEN_BY_TABLE: i32 = 2323;
+
+const ABORT: ConflictResolution = ConflictResolution::Fail(ConflictClause::Abort);
+
+pub fn run() {
+    for encoding in ENCODINGS {
+        check_view(PlannedConnection::in_memory(encoding));
+        check_rows_of_a_module(with_ledger(PlannedConnection::in_memory(encoding)));
+    }
+    check_rowids(with_ledger(empty_connection()));
+    check_resolutions(with_ledger(empty_connection()));
+    check_transactions(with_ledger(empty_connection()));
+    check_triggers_that_write_a_module(with_ledger(empty_connection()));
+    check_refusals(with_ledger(empty_connection()));
+}
+
+/// The connection with a table `ledger` of the module, and that.
+fn with_ledger(mut connection: PlannedConnection) -> (PlannedConnection, Ledger) {
+    let ledger = Ledger::default();
+    connection.schema.modules = Box::new(ledger.clone());
+    connection.rows("CREATE VIRTUAL TABLE ledger USING ledger");
+    (connection, ledger)
+}
+
+/// Neither the rows of the view nor their number changes, and a value keeps its type on its way to a trigger.
+fn check_view(mut connection: PlannedConnection) {
+    let encoding = connection.encoding();
+    connection.create(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)",
+        "CREATE VIEW v AS SELECT a, b FROM t",
+        "CREATE TRIGGER x INSTEAD OF INSERT ON v WHEN new.a > 0 \
+         BEGIN INSERT INTO t VALUES (new.a, new.b || typeof(new.b)); END",
+    ]);
+    let rows = connection.rows("INSERT INTO v VALUES ('0', 5), (2, 6) RETURNING typeof(a), typeof(b), b");
+    let expected = vec![
+        vec![text("text"), text("integer"), integer(5)],
+        vec![text("integer"), text("integer"), integer(6)],
+    ];
+    assert_eq!(rows, rows_in(expected, encoding));
+    assert_eq!(connection.counters(), Counters { changes: 0, total_changes: 2, last_insert_rowid: 0 });
+    let stored = vec![
+        vec![integer(0), text("5integer")],
+        vec![integer(2), text("6integer")],
+    ];
+    assert_eq!(connection.rows("SELECT * FROM t"), rows_in(stored, encoding));
+}
+
+/// The module gets the values as the statement has them. RETURNING gives them by the types of the columns, and it does
+/// not wait for the module to choose a rowid: `codeReturningTrigger` in `trigger.c` runs as a BEFORE trigger.
+fn check_rows_of_a_module((mut connection, ledger): (PlannedConnection, Ledger)) {
+    let encoding = connection.encoding();
+    let stored = |value: &str| in_encoding(text(value), encoding);
+    let returning = "RETURNING rowid, number, amount, note, secret";
+    for (statement, asked, returned) in [
+        (
+            "INSERT INTO ledger VALUES (NULL, 1, 5)",
+            (NULL, vec![NULL, integer(1), integer(5), NULL], ABORT),
+            vec![integer(-1), NULL, Value::Real(1.0), stored("5"), NULL],
+        ),
+        (
+            "INSERT INTO ledger(secret, number) VALUES (3, '8')",
+            (NULL, vec![stored("8"), NULL, NULL, integer(3)], ABORT),
+            vec![integer(-1), integer(8), NULL, NULL, integer(3)],
+        ),
+        (
+            "INSERT INTO ledger DEFAULT VALUES",
+            (NULL, vec![NULL, NULL, NULL, NULL], ABORT),
+            vec![integer(-1), NULL, NULL, NULL, NULL],
+        ),
+        (
+            "INSERT INTO ledger(number, rowid) VALUES (1, '30')",
+            (integer(30), vec![integer(1), NULL, NULL, NULL], ABORT),
+            vec![integer(30), integer(1), NULL, NULL, NULL],
+        ),
+    ] {
+        assert_eq!(connection.rows(&format!("{} {}", statement, returning)), [returned], "{}", statement);
+        assert_eq!(ledger.take_asked(), [asked], "{}", statement);
+    }
+    assert_eq!(connection.counters().last_insert_rowid, 30);
+    assert_eq!(connection.rows("INSERT INTO ledger(number) VALUES (40) RETURNING *"), [[integer(40), NULL, NULL]]);
+}
+
+/// The rowid of a virtual table is NULL or an integer.
+fn check_rowids((mut connection, ledger): (PlannedConnection, Ledger)) {
+    connection.create(&["CREATE TABLE s(a, b)"]);
+    connection.rows("INSERT INTO s VALUES (5, 1), (NULL, 2), ('7', 3), (8.0, 4)");
+    ledger.take_asked();
+    connection.rows("INSERT INTO ledger(rowid, number) SELECT a, b FROM s");
+    let rowids: Vec<Value> = ledger.take_asked().into_iter().map(|(rowid, _, _)| rowid).collect();
+    assert_eq!(rowids, [integer(5), NULL, integer(7), integer(8)]);
+    assert_eq!(connection.counters(), Counters { changes: 4, total_changes: 8, last_insert_rowid: 8 });
+    for rowid in ["'x'", "1.5"] {
+        let insert = format!("INSERT INTO ledger(rowid) VALUES ({})", rowid);
+        for returning in ["", " RETURNING rowid"] {
+            check_failure(&mut connection, &format!("{}{}", insert, returning), DATA_TYPE_MISMATCH, "datatype mismatch");
+        }
+    }
+    assert!(ledger.take_asked().is_empty());
+}
+
+fn check_resolutions((mut connection, ledger): (PlannedConnection, Ledger)) {
+    for (clause, resolution, numbers) in [
+        ("", ABORT, &[1][..]),
+        (" OR ABORT", ABORT, &[1]),
+        (" OR ROLLBACK", ConflictResolution::Fail(ConflictClause::Rollback), &[1]),
+        (" OR FAIL", ConflictResolution::Fail(ConflictClause::Fail), &[1, 2]),
+        (" OR IGNORE", ConflictResolution::Ignore, &[1, 2, 3]),
+        (" OR REPLACE", ConflictResolution::Replace, &[1, 2, 3]),
+    ] {
+        connection.rows("INSERT OR IGNORE INTO ledger(number) VALUES (1)");
+        ledger.take_asked();
+        let insert = format!("INSERT{} INTO ledger(number) VALUES (2), (1), (3) RETURNING number", clause);
+        match resolution {
+            ConflictResolution::Fail(_) => check_failure(&mut connection, &insert, BROKEN_BY_TABLE, "entry 1 is there"),
+            // The row that the module passes over is given out all the same.
+            ConflictResolution::Ignore | ConflictResolution::Replace => {
+                assert_eq!(connection.rows(&insert), [[integer(2)], [integer(1)], [integer(3)]], "{}", clause);
+            }
+        }
+        assert!(ledger.take_asked().iter().all(|asked| asked.2 == resolution), "{}", clause);
+        assert_eq!(ledger.numbers(), numbers, "{}", clause);
+    }
+}
+
+fn check_transactions((mut connection, ledger): (PlannedConnection, Ledger)) {
+    connection.rows("INSERT INTO ledger(number) VALUES (1); BEGIN; INSERT INTO ledger(number) VALUES (2)");
+    connection.rows("SAVEPOINT s; INSERT INTO ledger(number) VALUES (3); ROLLBACK TO s");
+    assert_eq!(ledger.numbers(), [1, 2]);
+    connection.rows("RELEASE s; SAVEPOINT s; INSERT INTO ledger(number) VALUES (4); RELEASE s");
+    assert_eq!(ledger.numbers(), [1, 2, 4]);
+    connection.failure("INSERT OR ROLLBACK INTO ledger(number) VALUES (5), (2)");
+    assert!(!connection.is_in_transaction());
+    assert_eq!(ledger.numbers(), [1]);
+}
+
+/// The clause of the statement goes before that of a step, and the rowid of a step is gone with its trigger.
+fn check_triggers_that_write_a_module((mut connection, ledger): (PlannedConnection, Ledger)) {
+    connection.create(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY)",
+        "CREATE TRIGGER x AFTER INSERT ON t BEGIN INSERT INTO ledger(number, note) VALUES (1, new.a); END",
+    ]);
+    connection.rows("INSERT INTO t VALUES (10)");
+    assert_eq!(connection.counters(), Counters { changes: 1, total_changes: 2, last_insert_rowid: 10 });
+    check_failure(&mut connection, "INSERT INTO t VALUES (11)", BROKEN_BY_TABLE, "entry 1 is there");
+    connection.rows("INSERT OR IGNORE INTO t VALUES (12); INSERT OR REPLACE INTO t VALUES (13)");
+    check_rows(&mut connection, "SELECT a FROM t", &[[10], [12], [13]]);
+    let resolutions: Vec<ConflictResolution> = ledger.take_asked().into_iter().map(|asked| asked.2).collect();
+    assert_eq!(resolutions, [ABORT, ABORT, ConflictResolution::Ignore, ConflictResolution::Replace]);
+}
+
+fn check_refusals((mut connection, _): (PlannedConnection, Ledger)) {
+    let upsert = connection.failure("INSERT INTO ledger(number) VALUES (1) ON CONFLICT DO NOTHING");
+    let message = "UPSERT not implemented for virtual table \"ledger\"";
+    assert_eq!(upsert, (FailureStage::Preparing, message.to_string()));
+    for statement in ["UPDATE ledger SET note = 1", "DELETE FROM ledger"] {
+        let message = "this version of the planner does not take a change of a virtual table";
+        assert_eq!(connection.failure(statement), (FailureStage::Unsupported, message.to_string()), "{}", statement);
+    }
+}
