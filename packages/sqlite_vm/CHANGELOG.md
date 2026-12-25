@@ -103,6 +103,14 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Instruction::ReadSchema` has the `SqlCompiler` read a schema as `OP_ParseSchema` does. One that cannot be read
     fails the statement, which undoes its change. `Machine::take_changed_schemas` does not name one that was read so.
   - `VmError::TooManySchemaObjects` is for a compiler that finds more objects in a schema than its limit.
+- open a machine to what a connection does beside programs (#0)
+  - `Machine::with_trees` lends the trees of a database that nobody uses, for its journal mode, a checkpoint, and the
+    form of a new database.
+  - `Machine::reader` gives the pages of a database as the new `DatabaseReader`, and `Machine::copy_pages` puts those of
+    another machine in place of its own, in steps, for a backup.
+  - `Machine::replace_with_copy` puts the pages that a `VACUUM` wrote in place of the old ones within the transaction.
+  - `Machine::pager_settings`, `change_pager_settings`, and `set_waiting` read and change how the pagers work, also while
+    statements run.
 
 ### Fixes
 
