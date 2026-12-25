@@ -207,9 +207,9 @@ parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it ha
   is not there.
 - **The programs of rows stand in the order SQLite writes them**, which decides whose fault is reported. An UPDATE and a
   DELETE write those of all triggers first, the newest trigger first whether it is BEFORE or AFTER, then those of a
-  replaced row, then the actions of the foreign keys. An INSERT writes each where it runs. A fault of the statement
-  itself goes before that of a program, but one in RETURNING or in the update of an upsert waits for the programs that
-  are written before it.
+  replaced row, then the actions of the foreign keys. An INSERT writes each where it runs. So of two programs with a
+  fault the first one counts, behind every fault of the statement itself. Only a fault in RETURNING or in the update of
+  an upsert waits for the programs that are written before it.
 - **A step of a trigger can be nothing.** `BoundStep::Nothing` is an INSERT that the authorizer leaves out. It writes no
   row, and `changes()` is 0 behind it, as behind any other statement of a trigger that changes nothing.
 - **Programs of rows can repeat.** A trigger that sets itself off is one entry of `PreparedStatement::row_programs`. The
@@ -313,8 +313,9 @@ limit. Beside them:
 - **Of two faults in one statement** the other one can be reported, and so can the other one of two constraints that the
   present rows violate. A syntax error always goes first, since the whole statement is parsed before a name is looked up.
   A fault in what SQLite computes away, such as behind `0 AND`, can count here and not there, or the other way round.
-  Between a fault of a statement and one of its triggers or foreign keys the choice is that of SQLite, but for a RAISE
-  that is a whole term of a WHERE, and for a subquery with too many columns deep within one.
+  A statement that changes rows ends with a fault in its names or against its rules first, then with a foreign key that
+  cannot be bound, then with what SQLite finds only as it writes the statement, and last with a fault of the programs that
+  its rows set off. SQLite decides by the order in which it writes code, so it can report the other one.
 - **The place of an error** is there for every fault that can have one. SQLite forgets it once it writes the program of a
   trigger or of a foreign key behind the fault. For an ALTER TABLE that adds a CHECK, it can give a place within a query
   of its own, which nobody wrote.
@@ -364,8 +365,9 @@ limit. Beside them:
 - **Five or more temporary triggers on tables of other databases** run in the order they were made. SQLite takes the
   order of its hash table.
 - **`PRAGMA table_list`** has its rows in the order of the catalog, where SQLite has that of its hash table.
-- **AUTOINCREMENT over a view named `sqlite_sequence`, and DROP TABLE beside a view named `sqlite_stat1`**, which only
-  `writable_schema` can make, take the view for no table of statistics; SQLite tries to write it and fails.
+- **A virtual table named `sqlite_sequence` or `sqlite_stat1` to `sqlite_stat4`**, which only `writable_schema` can make,
+  keeps its rows where DROP TABLE, DROP INDEX, a rename of a table, or ANALYZE of one table or index changes them in
+  SQLite.
 - **The index of a virtual table WITHOUT ROWID** has the name of the table in its own, as in `sqlite_butoindex_t_1`.
   SQLite puts the name there that the module gives the table in its declaration.
 - **A limit on columns that is lowered later** counts for every virtual table. SQLite goes on with one that it connected
