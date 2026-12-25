@@ -90,11 +90,13 @@ Trees:
 - `drop_tree(root, goes_on) -> Option<PageMove>`: with auto-vacuum the root of another tree may move into the gap, from
   `PageMove::from` to `PageMove::to`, and the caller has to rename it in its schema.
 - `incremental_vacuum(pages) -> u32`: gives back up to `pages` free pages and answers how many, 0 without auto-vacuum.
-- `check_integrity(roots, limit, goes_on) -> Vec<IntegrityFault>` reads the whole database and answers what is wrong
-  with it, at most `limit` faults, none for a sound one. `roots` names every tree, the first page among them, in the
-  order to check them in. `IntegrityFault { place: FaultPlace, kind: FaultKind }` says where and what, and its `Display`
-  is the line `PRAGMA integrity_check` of SQLite 3.55.0 prints for it. Damage is no `Err`, except where the header of
-  the file is no longer one.
+- `check_integrity(roots, scope: IntegrityScope, limit, goes_on) -> IntegrityReport` reads the trees at `roots`, in that
+  order, and answers in `faults` what is wrong with them, at most `limit` faults, none for sound ones, and in
+  `entry_counts` how many entries each has. With `IntegrityScope::Database` it checks the whole database, and `roots`
+  names every tree, the first page among them; with `TreesAndFreelist` it adds the freelist alone, and with `Trees`
+  nothing. `IntegrityFault { place: FaultPlace, kind: FaultKind }` says where and what, and its `Display` is the line
+  `PRAGMA integrity_check` of SQLite 3.55.0 prints for it. Damage is no `Err`, except where the header of the file is no
+  longer one.
 
 The four calls with `goes_on: &mut dyn FnMut() -> bool` can take as long as the database is large, so they ask it with
 every hundredth page, by the constant `PAGES_PER_QUESTION`. Where it answers `false` they end with

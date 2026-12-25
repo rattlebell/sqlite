@@ -285,10 +285,12 @@ export const findCycleBreaches = (packageName, modules) =>
   ];
 };
 
-// What a file of sqlite_planner outside of write may name of sqlite_vm: values, and nothing a program is made of.
+// What a file of sqlite_planner outside of write may name of sqlite_vm: values, a program as a whole, and nothing that one
+// is made of.
 const plannerVmNames = [
   ...['Affinity', 'BinaryOperator', 'BuildError', 'Comparison', 'ConflictClause', 'ConflictResolution', 'DatabaseId'],
-  ...['DatabaseUse', 'NumberExtent', 'TransactionAction', 'UnaryOperator', 'apply_affinity', 'cast', 'parse_real'],
+  ...['DatabaseUse', 'NumberExtent', 'Program', 'TransactionAction', 'UnaryOperator', 'apply_affinity', 'cast'],
+  'parse_real',
 ];
 
 // The name of sqlite_vm where no such name alone, or list of them, follows: another name, a glob, a path into a module,
