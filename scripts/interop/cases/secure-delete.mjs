@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
-import { expectAnswer, expectText, loadFilePages } from '../bench.mjs';
+import { expectAnswer, expectPages, loadFilePages } from '../bench.mjs';
 import { applyLayout, buildLayouts, formatLayout } from '../layouts.mjs';
+import { startSqliteOnCopy } from '../logs.mjs';
 import { createSqliteStore, createTreesStore } from '../stores.mjs';
+import { computeLeastLocalLength, PAGE_NUMBER_LENGTH } from '../tree-pages.mjs';
 import { createExtraTable, keyedTable } from '../trees.mjs';
 import { encodeText } from '../values.mjs';
 
 // sqlite3 fills a database, and the same deletions go into it through the trees and into a copy of it through sqlite3,
 // both with one setting of secure_delete. Both files then hold the same bytes, also where no cell stands and on the
 // free pages. With the setting on, nothing of what was deleted is left there.
-
-const COPY_NAME = 'reference.db';
 
 // What PRAGMA secure_delete answers for each setting.
 const settings = [
@@ -37,16 +37,14 @@ const isDeleted = (number) => number % 5 === 1;
 
 const CHAIN_LENGTH = 4;
 
-// The least that a payload with overflow pages leaves in its cell, as sqlite3BtreeOpen of btree.c has it.
-const computeLeastLocalLength = (pageSize) => Math.floor(((pageSize - 12) * 32) / 255) - 23;
-
 // Some entries have a chain of pages, among those that go and among those that stay. Of these too, little stands in
-// the cell, so that a page is not nearly empty without one of them.
+// the cell, so that a page is not nearly empty without one of them. No layout here reserves bytes, so a page is usable
+// as a whole.
 const createText = (number, pageSize) =>
 {
   const word = isDeleted(number) ? DELETED_TEXT : KEPT_TEXT;
   const length = number % 9 === 0
-    ? computeLeastLocalLength(pageSize) + CHAIN_LENGTH * (pageSize - 4)
+    ? computeLeastLocalLength(pageSize) + CHAIN_LENGTH * (pageSize - PAGE_NUMBER_LENGTH)
     : 48 + (number % 3);
 
   return word.repeat(Math.ceil(length / word.length)).slice(0, length);
@@ -121,8 +119,7 @@ const checkDeletions = async (bench, layout, setting, { batches, emptiesRoot }) 
   // Pages that split as they fill would leave copies of the text behind their cells.
   await expectAnswer(writer, 'PRAGMA secure_delete = on;', '1');
   await expectAnswer(writer, createFillingSql(layout), '');
-  const copy = await bench.copyDatabase(COPY_NAME);
-  const reference = bench.startSqlite({ databaseName: COPY_NAME });
+  const { copy, sqlite: reference } = await startSqliteOnCopy(bench);
   await expectAnswer(reference, `PRAGMA secure_delete = ${setting.name};`, setting.answer);
   const trees = await bench.startTrees('trees', layout);
   await expectAnswer(trees, `secure_delete ${setting.name}`, 'ok');
@@ -137,11 +134,15 @@ const checkDeletions = async (bench, layout, setting, { batches, emptiesRoot }) 
 
     const expected = await loadComparedPages(copy.databasePath, layout.pageSize);
     const pages = await loadComparedPages(bench.databasePath, layout.pageSize);
-    assert.equal(pages.length, expected.length, `the number of pages after batch ${i + 1}`);
+    const source = `the file after batch ${i + 1}`;
 
-    if (setting.name !== 'off' || !emptiesRoot)
+    if (setting.name === 'off' && emptiesRoot)
     {
-      pages.forEach((page, j) => expectText(page, expected[j], `page ${j + 1} after batch ${i + 1}`));
+      assert.equal(pages.length, expected.length, `the number of pages in ${source}`);
+    }
+    else
+    {
+      expectPages(pages, expected, source);
     }
   }
 
