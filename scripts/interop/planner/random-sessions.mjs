@@ -13,7 +13,6 @@ import { compareStatement, findDamage, openSession, startDatabase } from './sess
 //   of refusals.
 // - buildDatabase(random, encoding): a database, whose field setup holds the statements that fill it, and autoVacuum
 //   its mode, if it has one.
-// - openKindSession(bench, commandSet): the session, for a kind that needs more than openSession opens.
 // - openDatabase(session, { random, database, encoding }): prepares the session for a database that both sides have
 //   open, and gives compareNext(), which runs the next statement and gives { isTaken, differences, isLast }. isLast
 //   ends the statements over the database.
@@ -44,8 +43,7 @@ const compareUpToLast = async (compareNext, statementCount) =>
 const compareSessions = async (bench, kind, { commandSet, seed, random, encoding }) =>
 {
   const { unit, databaseCount, statementCount, fewestTaken, buildDatabase, openDatabase } = kind;
-  const { openKindSession = openSession } = kind;
-  const session = await openKindSession(bench, commandSet);
+  const session = await openSession(bench, commandSet);
   const differences = [];
   let takenCount = 0;
 

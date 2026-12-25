@@ -74,6 +74,6 @@ if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
   "$test_program"
 else
   docker run --rm --platform linux/amd64 --network none \
-    --volume "$(dirname "$test_program"):/build:ro" "$runner_image" /build/test_program
+    --volume "$(dirname "$test_program"):/build:ro" "$runner_image" "/build/$(basename "$test_program")"
 fi
 echo "check.sh: every package passed"
