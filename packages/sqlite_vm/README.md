@@ -106,7 +106,7 @@ Programs:
   instruction of a routine is one that nothing follows: `Jump`, `EndCoroutine`, `Ignore`, `Fail`, or `Halt`.
 - An `Instruction` has a field for each operand, and its comment names the opcode of SQLite it does the work of.
 - `Program::explain` gives an `ExplainLine` for each instruction, whose `Display` is a line for EXPLAIN.
-  `Program::explain_lines` makes them one by one, since all of them can take far more memory than the program.
+  It makes each when it is asked for, since all of them can take far more memory than the program.
 
 The machine:
 
@@ -171,8 +171,7 @@ a part of a module or what the machine lends to one.
   trigger reaches too: `ChooseRowid` and `RaiseTo` take it.
 - `build` does not always see a handle of another program. It holds numbers alone, so where its builder has the same
   number there and its place exists here, it names what stands at that place. So use a handle in its own program only.
-- The machine picks the record format, the oldest of the databases that the program writes: `MakeRecord` names none. A
-  program that writes a database of `attach_copy` takes the format of that one, since all its rows go there.
+- The machine picks the record format: `MakeRecord` names none.
 - Conflict clauses: `Abort`, `Fail`, and `Rollback` belong to a `Fail`. `IGNORE` and `REPLACE` are jumps and deletes the
   program writes out itself, as in SQLite.
 - `DeleteKey` finds the entry of a row also where a computed column has another value in it than the row gives now, by
@@ -207,6 +206,11 @@ a part of a module or what the machine lends to one.
   `VmError::SchemaChanged` before the first instruction, and the planner builds the statement anew.
 - `attach` takes a database of any text encoding. A program over one whose encoding is not its own is
   `VmError::EncodingDiffers`, as SQLite refuses to attach it.
+- No later `attach` gives an id again. A copy takes the id that its program names, which can be that of a database that
+  `detach` gave back. So while a copy is attached, step no statement but those of the `VACUUM`.
+- The transaction holds the source of a copy: a program that writes the source begins it, such as one of
+  `Instruction::Transaction` with `WriteIntent::Exclusive`. The program that copies only reads the source, so its
+  records have the format of the copy.
 - One transaction writes one durable database, and the temporary one beside it. A second durable one is
   `VmError::SeveralDatabasesWritten` before the first lock, because a commit of two needs a super-journal, which
   `sqlite_pager` does not write. A database of `attach_copy` does not count here, and is committed first: until the
