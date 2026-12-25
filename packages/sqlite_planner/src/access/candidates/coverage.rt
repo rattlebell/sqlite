@@ -55,19 +55,21 @@ fn read_columns(source: &StoredSource<'_>) -> ColumnSet {
     }
 }
 
-/// How far an index covers a source. `whereLoopAddBtree` in `where.c`.
+/// How far an index covers a source, by the terms of the whole statement. For the side of an OR the filter of a partial
+/// index spares no look at the row, since the terms around it are checked again. `whereLoopAddBtree` in `where.c`.
 pub(crate) fn coverage_of(
     tree: &SearchedTree<'_>,
     source: &StoredSource<'_>,
     terms: &Terms<'_>,
     purpose: &LoopPurpose<'_>,
+    is_for_side: bool,
 ) -> Coverage {
     let table = source.table;
     if holds_all_columns(tree, table) {
         return Coverage::Entries;
     }
     let mut missing = missing_columns(tree, source);
-    if let Some(filter) = tree.filter {
+    if let Some(filter) = tree.filter.filter(|_| !matches!(purpose, LoopPurpose::Side)) {
         // Those that the filter fixes are known without the row.
         let fixed = fixed_columns(table, filter).into_iter().map(|fixed| fixed.column);
         missing = missing.without(ColumnSet::of(fixed.filter(|column| column.position() < 63)));
@@ -79,7 +81,8 @@ pub(crate) fn coverage_of(
         return Coverage::Rows;
     }
     let holds_virtual = holds_virtual_column(tree, table);
-    let has_filter = applied_filter(tree, source).is_some();
+    let filter = applied_filter(tree, source).filter(|_| !is_for_side);
+    let has_filter = filter.is_some();
     let is_worth_a_look = missing.0 == LAST_BIT || tree.holds_expressions() && !holds_virtual || has_filter;
     // The bits say all there is about an index without expressions whose columns each have a bit of their own.
     let holds_late_column = tree
@@ -90,7 +93,7 @@ pub(crate) fn coverage_of(
     if !is_worth_a_look || !can_differ {
         return Coverage::Rows;
     }
-    coverage_by_expressions(tree, source, terms, purpose)
+    coverage_by_expressions(tree, filter, source, terms, purpose)
 }
 
 /// Whether nothing that the statement names is missing in the entries, for the shortcut to a single row.
@@ -134,34 +137,42 @@ fn holds_virtual_column(tree: &SearchedTree<'_>, table: &BoundTable) -> bool {
     columns.any(|column| !column.is_stored())
 }
 
-/// Looks at each expression of the query. `whereIsCoveringIndex` with its callback in `where.c`.
+/// Looks at each expression of the query but for what the filter of a partial index says, which needs no look at the
+/// row. `whereIsCoveringIndex` with its callback in `where.c`.
 fn coverage_by_expressions(
     tree: &SearchedTree<'_>,
+    filter: Option<&BoundExpression>,
     source: &StoredSource<'_>,
     terms: &Terms<'_>,
     purpose: &LoopPurpose<'_>,
 ) -> Coverage {
     let LoopPurpose::Query { results, order_by, limit, .. } = purpose else { return Coverage::Rows };
-    let mut open: Vec<TreePart<'_>> = results.iter().map(TreePart::Expression).collect();
-    open.extend(order_by.iter().map(|term| TreePart::Expression(term.value)));
+    // Each part with the one below it that is passed over.
+    let mut open: Vec<(TreePart<'_>, Option<&BoundExpression>)> = Vec::new();
+    open.extend(results.iter().map(|result| (TreePart::Expression(result), None)));
+    open.extend(order_by.iter().map(|term| (TreePart::Expression(term.value), None)));
     let limit = limit.iter().flat_map(|limit| std::iter::once(&limit.count).chain(&limit.offset));
-    open.extend(limit.map(TreePart::Expression));
-    // What the filter of a partial index says needs no look at the row.
-    let filter_parts = applied_filter(tree, source).map(filter_parts).unwrap_or_default();
-    let is_of_filter =
-        |term: &BoundExpression| filter_parts.iter().any(|part| is_defined_as(term, part, source.id));
-    let of_statement = terms.all.iter().filter(|term| term.parent.is_none());
-    let of_statement = of_statement.map(|term| term.whole.as_ref().unwrap_or(&term.expression));
-    open.extend(of_statement.filter(|term| !is_of_filter(term)).map(TreePart::Expression));
+    open.extend(limit.map(|value| (TreePart::Expression(value), None)));
+    let filter_parts = filter.map(filter_parts).unwrap_or_default();
+    open.extend(terms.own.iter().filter(|term| term.is_checked).map(|term| {
+        let (whole, part) = term.in_statement();
+        // The pairs of two rows stand here for the comparison of the rows, and the filter spares none of them.
+        let is_of_filter = !term.is_of_rows
+            && filter_parts.iter().any(|filter| is_defined_as(&term.expression, filter, source.id));
+        (TreePart::Expression(whole), is_of_filter.then_some(part))
+    }));
     let mut coverage = Coverage::Entries;
-    while let Some(part) = open.pop() {
+    while let Some((part, passed_over)) = open.pop() {
         let expression = match part {
             TreePart::Expression(expression) => expression,
             TreePart::Query(query) => {
-                open.extend(query.parts());
+                open.extend(query.parts().into_iter().map(|part| (part, passed_over)));
                 continue;
             }
         };
+        if passed_over.is_some_and(|part| std::ptr::eq(part, expression)) {
+            continue;
+        }
         if let BoundExpressionKind::Column(column) = &expression.kind {
             if column.row == RowReference::Source(source.id) && !tree.holds(column.field) {
                 return Coverage::Rows;
@@ -174,7 +185,7 @@ fn coverage_by_expressions(
         {
             coverage = Coverage::Expressions;
         } else {
-            open.extend(expression.parts());
+            open.extend(expression.parts().into_iter().map(|part| (part, passed_over)));
         }
     }
     coverage

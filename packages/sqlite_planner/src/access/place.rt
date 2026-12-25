@@ -4,7 +4,8 @@
 //! which loop. The decisions of `sqlite3WhereCodeOneLoopStart` in `wherecode.c`.
 
 mod key;
-mod settled;
+pub(crate) mod settled;
+mod sides;
 
 use rattlebell__sqlite_schema::{BoundExpression, BoundSelect, BoundTable, Numbering};
 
@@ -12,18 +13,17 @@ use crate::access::candidates::coverage::{applied_filter, is_covered, Coverage};
 use crate::access::candidates::partial::fixed_columns;
 use crate::access::candidates::tree::{SearchedSource, SearchedTree, TreeChoice};
 use crate::access::candidates::Candidate;
-use crate::access::entry::{computed_entry, read_entry};
+use crate::access::entry::{computed_entry, read_entry, OuterLoops};
 use crate::access::place::key::{PlacedKey, PlacedValues};
-use crate::access::place::settled::SettledTerms;
+use crate::access::place::settled::{SettledTerms, TakenCheck};
 use crate::access::solver::Solution;
-use crate::access::terms::Terms;
 use crate::access::{LoopPurpose, StoredSource};
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::computed_row::{ComputedRow, ExpressionPlace};
 use crate::expression::definition::holds_query;
 use crate::expression::sources::SourceSet;
 use crate::plan::loops::{
-    AccessPath, EntryCoverage, IndexPath, KeyValue, LeftJoin, LevelPlan, LoopOrder, LoopPlan,
+    AccessPath, EntryCoverage, IndexPath, KeyValue, LeftJoin, LevelPlan, LoopOrder, LoopPlan, RowCheck,
 };
 
 /// The ways that are taken to the rows of all sources.
@@ -31,51 +31,51 @@ pub(crate) struct ChosenLoops<'q> {
     pub(crate) sources: &'q [SearchedSource<'q>],
     pub(crate) solution: &'q Solution,
     pub(crate) purpose: &'q LoopPurpose<'q>,
+    /// As in `LoopQuestion`.
+    pub(crate) reverses_unordered_rows: bool,
+    /// The loops around them, if they are for the side of an OR.
+    pub(crate) around: Option<&'q OuterLoops<'q>>,
 }
 
 /// The one to the rows of a source.
 pub(crate) struct ChosenLoop<'q> {
-    pub(crate) source: &'q StoredSource<'q>,
-    pub(crate) tree: &'q SearchedTree<'q>,
+    chosen: &'q ChosenLoops<'q>,
+    searched: &'q SearchedSource<'q>,
     pub(crate) way: &'q Candidate,
-    purpose: &'q LoopPurpose<'q>,
-    is_backward: bool,
+    /// Its place among the loops, from the outside in.
+    level: usize,
     /// The loops around it.
-    pub(crate) outer: &'q LoopPlan<BoundSelect>,
+    pub(crate) outer: OuterLoops<'q>,
 }
 
 /// An index that a loop goes over, with what is left to check once the loop stands on a row.
 struct PlacedIndex {
     path: IndexPath<BoundSelect>,
-    checks: Vec<BoundExpression>,
+    checks: Vec<RowCheck<BoundSelect>>,
 }
 
-/// The loops for the ways that are taken, over all that the statement asks for.
+/// The loops for the ways that are taken, over all that the terms ask for. What is left of those then stands in
+/// `settled`, where no term is settled before.
 pub(crate) fn place_loops(
     chosen: &ChosenLoops<'_>,
-    terms: &Terms<'_>,
+    settled: &mut SettledTerms<'_>,
     numbering: &mut Numbering,
 ) -> Result<LoopPlan<BoundSelect>, PlanError> {
-    let ChosenLoops { sources, solution, purpose } = *chosen;
-    let mut settled = SettledTerms::of(terms, solution.unread);
-    let constant_checks = terms.all.iter().filter(|term| term.is_constant()).map(|term| term.expression.clone());
+    let ChosenLoops { sources, solution, around, .. } = *chosen;
+    let constant_checks = settled.constant_checks().map(|condition| match around {
+        Some(around) => around.read_entries_at(condition, ExpressionPlace::CONDITION),
+        None => Ok(condition.clone()),
+    });
     let mut loops = LoopPlan {
-        constant_checks: constant_checks.collect(),
+        constant_checks: constant_checks.collect::<Result<_, _>>()?,
         levels: Vec::with_capacity(solution.ways.len()),
         order: LoopOrder { term_count: solution.ordered_terms, begins_anew: solution.begins_anew },
     };
     for (level, way) in solution.ways.iter().enumerate() {
         let searched = sources.get(way.place).ok_or(PlanErrorKind::Inconsistent)?;
-        let placed = ChosenLoop {
-            source: searched.source,
-            tree: searched.tree(way.tree).ok_or(PlanErrorKind::Inconsistent)?,
-            way,
-            purpose,
-            is_backward: solution.backward.overlaps(SourceSet::of(way.place)),
-            outer: &loops,
-        };
-        let mut placed = placed.place(&mut settled, numbering)?;
-        placed.missed = chosen.loop_behind_miss(level, terms);
+        let outer = OuterLoops { loops: &loops, around };
+        let mut placed = ChosenLoop { chosen, searched, way, level, outer }.place(settled, numbering)?;
+        placed.missed = chosen.loop_behind_miss(level, settled);
         placed.ends_if_empty = ends_if_empty(&placed, &loops.levels);
         loops.levels.push(placed);
     }
@@ -93,16 +93,16 @@ fn ends_if_empty(level: &LevelPlan<BoundSelect>, outer: &[LevelPlan<BoundSelect>
 impl ChosenLoops<'_> {
     /// Which outer loop goes on where the key of a loop finds nothing: the innermost one that the key reads, since each
     /// one inside of that asks for the same key again. `findNoMatchContinuation`.
-    fn loop_behind_miss(&self, level: usize, terms: &Terms<'_>) -> Option<usize> {
+    fn loop_behind_miss(&self, level: usize, settled: &SettledTerms<'_>) -> Option<usize> {
         let ways = &self.solution.ways;
         let way = ways.get(level).filter(|_| level >= 2)?;
         let is_bounded = way.lower_columns.is_some() || way.upper_columns.is_some();
-        if way.equality_count == 0 || is_bounded || way.has_nulls_apart {
+        if way.equality_count == 0 || way.skipped_count > 0 || is_bounded || way.has_nulls_apart {
             return None;
         }
         let mut read = SourceSet::default();
         for place in &way.terms {
-            let term = terms.all.get(*place)?;
+            let term = settled.term(*place).ok()?;
             let is_equality = term.operator().is_some_and(|operator| operator.is_equality());
             if !is_equality || holds_query(&term.expression) {
                 return None;
@@ -125,27 +125,38 @@ impl ChosenLoop<'_> {
         settled: &mut SettledTerms<'_>,
         numbering: &mut Numbering,
     ) -> Result<LevelPlan<BoundSelect>, PlanError> {
-        let StoredSource { id, name, table, .. } = *self.source;
-        settled.enter(self.way.place, self.source.can_lack_row());
-        let key = self.place_key(settled)?;
-        let (path, mut checks) = match (self.tree.choice, key) {
-            (TreeChoice::Rowids, PlacedKey { mut values, lower, upper }) => {
+        let StoredSource { id, name, table, .. } = *self.searched.source;
+        let can_lack_row = self.searched.source.can_lack_row();
+        settled.enter(self.way.place, can_lack_row);
+        let (path, mut checks) = match self.way.tree {
+            TreeChoice::Rowids => {
+                // No rowid is a BLOB, so nothing is left to look for behind the bounds of a pattern.
+                let PlacedKey { mut values, lower, upper, .. } = self.place_key(self.tree()?, settled)?;
                 let path = match values.pop() {
                     Some(rowid) => AccessPath::Rowids(rowid),
                     None => AccessPath::RowidRange { lower, upper },
                 };
                 (path, self.read_checks(settled.take_checks(), None)?)
             }
-            (TreeChoice::Index(index), key) => {
-                let PlacedIndex { path, checks } = self.place_index(index, key, settled, numbering)?;
+            TreeChoice::Index(index) => {
+                let PlacedIndex { path, checks } = self.place_index(index, settled, numbering)?;
                 (AccessPath::Index(Box::new(path)), checks)
+            }
+            TreeChoice::Several => {
+                let path = self.place_sides(settled, numbering)?;
+                (AccessPath::Sides(path), self.read_checks(settled.take_checks(), None)?)
             }
         };
         let entry = path.index_path().and_then(|path| path.entry.as_ref());
         let transitive = settled.take_transitive(self.way.place)?;
-        checks.extend(self.read_checks(transitive.iter().collect(), entry)?);
-        let left_join = if self.source.can_lack_row() {
-            Some(LeftJoin { checks: self.read_checks(settled.take_behind_match(), entry)? })
+        for condition in &transitive {
+            checks.push(RowCheck { condition: self.read_condition(condition, entry)?, is_for_blobs: false });
+        }
+        // The loops for the sides of an OR find the matches alone, and that around them goes on without one.
+        let left_join = if can_lack_row && !self.is_for_side() {
+            let conditions = settled.take_behind_match();
+            let read = conditions.into_iter().map(|condition| self.read_condition(condition, entry));
+            Some(LeftJoin { checks: read.collect::<Result<_, _>>()? })
         } else {
             None
         };
@@ -154,7 +165,7 @@ impl ChosenLoop<'_> {
             name: name.clone(),
             table: table.clone(),
             path,
-            is_backward: self.is_backward,
+            is_backward: self.chosen.solution.backward.overlaps(SourceSet::of(self.way.place)),
             checks,
             left_join,
             missed: None,
@@ -162,32 +173,47 @@ impl ChosenLoop<'_> {
         })
     }
 
+    /// The one tree that the loop goes over.
+    fn tree(&self) -> Result<&SearchedTree<'_>, PlanError> {
+        Ok(self.searched.tree(self.way.tree).ok_or(PlanErrorKind::Inconsistent)?)
+    }
+
+    fn is_for_side(&self) -> bool {
+        matches!(self.chosen.purpose, LoopPurpose::Side)
+    }
+
     /// The way over an index, with what is left to check once the loop stands on a row.
     fn place_index(
         &self,
         index: usize,
-        PlacedKey { values: equalities, lower, upper }: PlacedKey,
         settled: &mut SettledTerms<'_>,
         numbering: &mut Numbering,
     ) -> Result<PlacedIndex, PlanError> {
-        let ChosenLoop { source, tree, way, .. } = *self;
+        let (source, tree, way) = (self.searched.source, self.tree()?, self.way);
+        let PlacedKey { values: equalities, lower, upper, is_of_pattern } = self.place_key(tree, settled)?;
         let table: &BoundTable = source.table;
-        if let Some(filter) = applied_filter(tree, source) {
+        let is_for_side = self.is_for_side();
+        let applied = if is_for_side { tree.filter } else { applied_filter(tree, source) };
+        if let Some(filter) = applied {
             settled.settle_filter(filter, source.id);
         }
         let changes_in_place = self.changes_in_place();
-        let is_change = matches!(self.purpose, LoopPurpose::Change { .. });
+        let is_change = matches!(self.chosen.purpose, LoopPurpose::Change { .. });
         let coverage = match way.coverage {
             Coverage::Entries if changes_in_place && table.table.has_rowid() => EntryCoverage::Rows,
             Coverage::Entries => EntryCoverage::Entries,
             Coverage::Expressions => EntryCoverage::Open,
             Coverage::Rows | Coverage::Condition => EntryCoverage::Rows,
         };
-        // An index that is changed at the same time gives its columns alone, as SQLite has it.
+        // An index that is changed at the same time gives its columns alone, as SQLite has it, and so does one for the
+        // side of an OR, which is another one for each side.
         let bound = table.indexes.get(index).ok_or(PlanErrorKind::Inconsistent)?;
-        let entry = if changes_in_place { None } else { computed_entry(bound, numbering)? };
-        let fixed_columns = tree.filter.filter(|_| !changes_in_place).map(|filter| fixed_columns(table, filter));
-        let has_entry_checks = coverage != EntryCoverage::Entries;
+        let gives_columns_alone = changes_in_place || is_for_side;
+        let entry = if gives_columns_alone { None } else { computed_entry(bound, numbering)? };
+        let fixed_columns = tree.filter.filter(|_| !gives_columns_alone).map(|filter| fixed_columns(table, filter));
+        // Who asks for the row of a side reads it in the table.
+        let reads_row_for_side = is_for_side && !table.table.is_own_tree(&bound.index);
+        let has_entry_checks = coverage != EntryCoverage::Entries || reads_row_for_side;
         let covered = settled.take_checks_of_entry(|term| has_entry_checks && is_covered(term, tree, source));
         let entry_checks = self.read_checks(covered, entry.as_ref())?;
         let checks = self.read_checks(settled.take_checks(), entry.as_ref())?;
@@ -199,39 +225,49 @@ impl ChosenLoop<'_> {
             is_one_row: way.is_one_row,
             is_one_entry,
             coverage,
-            reads_row: is_change || coverage != EntryCoverage::Entries,
+            reads_row: is_change || has_entry_checks,
             entry_checks,
             fixed_columns: fixed_columns.unwrap_or_default(),
             entry,
+            skipped_count: way.skipped_count,
             equalities,
             lower,
             upper,
+            is_of_pattern,
         };
         Ok(PlacedIndex { path, checks })
     }
 
     /// Whether a statement changes each row where the loop finds it. `eOnePass` in `whereInt.h`.
     fn changes_in_place(&self) -> bool {
-        match self.purpose {
-            LoopPurpose::Change { allows_many } => *allows_many || self.way.is_one_row,
-            LoopPurpose::Query { .. } | LoopPurpose::Count => false,
+        match self.chosen.purpose {
+            LoopPurpose::Change { allows_many, .. } => *allows_many || self.way.is_one_row,
+            LoopPurpose::Query { .. } | LoopPurpose::Side | LoopPurpose::Count => false,
         }
     }
 
-    /// The conditions as they are computed over the entries of the loops around this one and over its own one.
     fn read_checks(
         &self,
-        checks: Vec<&BoundExpression>,
+        checks: Vec<TakenCheck<'_>>,
         entry: Option<&ComputedRow>,
-    ) -> Result<Vec<BoundExpression>, PlanError> {
-        let read = |check: &BoundExpression| {
-            let read = self.outer.read_entries_at(check, ExpressionPlace::CONDITION)?;
-            match entry {
-                Some(entry) => read_entry(&read, ExpressionPlace::CONDITION, (self.source.id, entry)),
-                None => Ok(read),
-            }
+    ) -> Result<Vec<RowCheck<BoundSelect>>, PlanError> {
+        let read = |TakenCheck { condition, is_for_blobs }: TakenCheck<'_>| {
+            Ok(RowCheck { condition: self.read_condition(condition, entry)?, is_for_blobs })
         };
         checks.into_iter().map(read).collect()
+    }
+
+    /// A condition as it is computed over the entries of the loops around this one and over its own one.
+    fn read_condition(
+        &self,
+        condition: &BoundExpression,
+        entry: Option<&ComputedRow>,
+    ) -> Result<BoundExpression, PlanError> {
+        let read = self.outer.read_entries_at(condition, ExpressionPlace::CONDITION)?;
+        match entry {
+            Some(entry) => read_entry(&read, ExpressionPlace::CONDITION, (self.searched.source.id, entry)),
+            None => Ok(read),
+        }
     }
 }
 

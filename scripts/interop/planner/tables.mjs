@@ -223,7 +223,7 @@ const writeStatistics = (random, { name, values }) =>
     (known) => [...known, 1 + random.pickBelow(known.at(-1))],
     [random.pickFrom([1, 3, 20, 100, 2000, 1000000])],
   );
-  const words = random.pickFrom([[], [], [], ['unordered'], [`sz=${1 + random.pickBelow(400)}`]]);
+  const words = random.pickFrom([[], [], [], [], ['unordered'], ['noskipscan'], [`sz=${1 + random.pickBelow(400)}`]]);
 
   return `UPDATE sqlite_stat1 SET stat = '${[...counts, ...words].join(' ')}' WHERE idx = '${name}'`;
 };

@@ -74,6 +74,17 @@ const writeFilter = (random, scope) =>
   return scope.filters.length === 0 ? writeComparison(random, scope) : random.pickFrom(scope.filters);
 };
 
+// A pattern with a fixed beginning, as a rule, of which some fit the values of the tables.
+const writePatternSearch = (random, scope) =>
+{
+  const beginning = random.pickFrom(['a', 'A', 'b', 'aB', 'é', 'int', 'te', '1', '1x', '-', 'i', '@', '']);
+  const [operator, wildcards] = random.pickFrom([['LIKE', '%_'], ['LIKE', '%_'], ['GLOB', '*?'], ['NOT LIKE', '%_']]);
+  const [anyText, anyCharacter] = wildcards;
+  const end = random.pickFrom([anyText, anyText, anyText, `${anyCharacter}${anyText}`, `${anyText}a`, 'b']);
+
+  return `${writeSearched(random, scope)} ${operator} '${beginning}${end}'`;
+};
+
 const searches = [
   [6, writeComparison],
   [2, writeRange],
@@ -81,20 +92,45 @@ const searches = [
   [1, writeNullTest],
   [1, writeRowSearch],
   [2, writeFilter],
+  [2, writePatternSearch],
 ];
 
 const weightedSearches = repeatByWeight(searches);
 
-// Left out until the planner takes several loops for OR, and a range for LIKE and GLOB: behind a plus, SQLite does not
-// look into a term.
-const servesLaterLoops = (term) => / OR |LIKE|GLOB|like\(|glob\(/u.test(term);
+const writeSearch = (random, scope) => random.pickFrom(weightedSearches)(random, scope);
+
+// A side of an OR: a search as a rule, at times beside another term, which can hold an OR again.
+const writeSide = (random, scope) =>
+{
+  return random.pickFrom([
+    () => writeSearch(random, scope),
+    () => writeSearch(random, scope),
+    () => writeSearch(random, scope),
+    () => `(${writeSearch(random, scope)} AND ${writeTerm(random, scope)})`,
+  ])();
+};
+
+// Several comparisons of one value come together often, since SQLite makes one term of them where it can.
+const writeAlternatives = (random, scope) =>
+{
+  const count = 2 + random.pickBelow(2);
+  const value = writeSearched(random, scope);
+  const writeOfValue = () => `${value} ${random.pickFrom(comparisons)} ${writeSought(random, scope)}`;
+  const write = random.pickBelow(3) === 0 ? writeOfValue : () => writeSide(random, scope);
+
+  return Array.from({ length: count }, write).join(' OR ');
+};
 
 const writeTerm = (random, scope) =>
 {
-  const isSearch = scope.columns.length > 0 && random.pickBelow(2) === 0;
-  const term = isSearch ? random.pickFrom(weightedSearches)(random, scope) : writeExpression(random, scope);
+  if (scope.columns.length === 0 || random.pickBelow(2) === 0)
+  {
+    return `(${writeExpression(random, scope)})`;
+  }
 
-  return servesLaterLoops(term) ? `+(${term})` : `(${term})`;
+  const write = random.pickBelow(4) === 0 ? writeAlternatives : writeSearch;
+
+  return `(${write(random, scope)})`;
 };
 
 export const writeCondition = (random, { scope }) =>

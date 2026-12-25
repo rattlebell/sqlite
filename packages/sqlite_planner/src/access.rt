@@ -9,6 +9,7 @@ mod place;
 mod solver;
 mod terms;
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
@@ -18,11 +19,14 @@ use rattlebell__sqlite_schema::{
 use rattlebell__sqlite_syntax::JoinKind;
 
 use crate::access::candidates::tree::SearchedSource;
+use crate::access::place::settled::SettledTerms;
 use crate::access::place::{place_loops, ChosenLoops};
 use crate::access::solver::solve;
-use crate::access::terms::Terms;
+use crate::access::terms::analysis::{conditions_of, terms_of};
+use crate::access::terms::{TermContext, Terms};
 use crate::cost::table::Estimates;
 use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::parameters::BoundParameters;
 use crate::plan::loops::{is_same_table, LoopOrder, LoopPlan};
 
 /// How many terms of ORDER BY SQLite looks at to do without a sorter. It sorts by more of them also where there is one
@@ -31,6 +35,10 @@ const MOST_WEIGHED_TERMS: usize = 63;
 
 /// How many sources a join has at most. `BMS` in `sqliteInt.h`, which `sqlite3WhereBegin` in `where.c` checks.
 const MOST_SOURCES: usize = 64;
+
+/// How many terms are looked at for the sides of the ORs of one FROM. Each side is searched and written with every term
+/// around its OR, so that a long statement would fill the memory with the product of both. SQLite has no such limit.
+const MOST_TERMS_OF_SIDES: usize = 1_000_000;
 
 /// What the loops have to give.
 pub(crate) struct LoopQuestion<'q> {
@@ -42,6 +50,7 @@ pub(crate) struct LoopQuestion<'q> {
     pub(crate) estimates: Estimates<'q>,
     /// Whether rows that no ORDER BY puts in order come the other way round.
     pub(crate) reverses_unordered_rows: bool,
+    pub(crate) parameters: &'q BoundParameters<'q>,
 }
 
 /// What the rows are for.
@@ -57,7 +66,11 @@ pub(crate) enum LoopPurpose<'q> {
     Change {
         /// Whether each of many rows may change where the loops find it. `WHERE_ONEPASS_MULTIROW`.
         allows_many: bool,
+        /// Whether a row may come more than once. `WHERE_DUPLICATES_OK`.
+        takes_duplicates: bool,
     },
+    /// A loop goes over them for one side of an OR. `WHERE_OR_SUBCLAUSE` in `sqliteInt.h`.
+    Side,
     /// A foreign key counts them, and nobody reads anything of them. SQLite has no query for that, `pSelect` in
     /// `whereInt.h`, and is as careful with an index as for a change.
     Count,
@@ -70,6 +83,7 @@ pub(crate) struct WantedTerm<'q> {
 }
 
 /// A source with a tree of its own.
+#[derive(Clone, Copy)]
 pub(crate) struct StoredSource<'q> {
     pub(crate) id: SourceId,
     pub(crate) name: &'q SourceName,
@@ -104,7 +118,7 @@ impl<'q> LoopPurpose<'q> {
     fn order_by(&self) -> &[WantedTerm<'q>] {
         match self {
             LoopPurpose::Query { order_by, .. } if order_by.len() <= MOST_WEIGHED_TERMS => order_by,
-            LoopPurpose::Query { .. } | LoopPurpose::Change { .. } | LoopPurpose::Count => &[],
+            LoopPurpose::Query { .. } | LoopPurpose::Change { .. } | LoopPurpose::Side | LoopPurpose::Count => &[],
         }
     }
 }
@@ -119,17 +133,35 @@ pub(crate) fn plan_loops(
         return Err(PlanErrorKind::TooManyTables { maximum: MOST_SOURCES }.into());
     }
     let sources = question.sources.iter().map(stored_source).collect::<Result<Vec<_>, _>>()?;
-    let terms = Terms::of(question.filter, &sources);
+    let room_for_sides = Cell::new(MOST_TERMS_OF_SIDES);
+    let context = TermContext {
+        sources: &sources,
+        parameters: question.parameters,
+        room_for_sides: &room_for_sides,
+        side_depth: 0,
+    };
+    let terms = terms_of(conditions_of(question.filter, &sources), context);
+    let terms = Terms::new(context, &terms);
     if sources.is_empty() {
-        let checked = terms.all.iter().filter(|term| term.is_checked);
+        let checked = terms.own.iter().filter(|term| term.is_checked);
         let constant_checks = checked.map(|term| term.expression.clone()).collect();
         let order = LoopOrder { term_count: question.purpose.order_by().len(), begins_anew: false };
         return Ok(LoopPlan { constant_checks, levels: Vec::new(), order });
     }
     let estimated = |source| SearchedSource::new(source, question.estimates.of_table(source.table));
     let searched: Vec<_> = sources.iter().map(estimated).collect();
-    let solution = solve(question, &searched, &terms).ok_or(PlanErrorKind::NoQuerySolution)?;
-    place_loops(&ChosenLoops { sources: &searched, solution: &solution, purpose: &question.purpose }, &terms, numbering)
+    let LoopQuestion { purpose, reverses_unordered_rows, .. } = question;
+    let solution =
+        solve(&searched, &terms, purpose, *reverses_unordered_rows).ok_or(PlanErrorKind::NoQuerySolution)?;
+    let chosen = ChosenLoops {
+        sources: &searched,
+        solution: &solution,
+        purpose,
+        reverses_unordered_rows: *reverses_unordered_rows,
+        around: None,
+    };
+    let mut settled = SettledTerms::of(&terms, solution.unread);
+    place_loops(&chosen, &mut settled, numbering)
 }
 
 fn stored_source(source: &BoundSource) -> Result<StoredSource<'_>, PlanError> {

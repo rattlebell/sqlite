@@ -8,14 +8,15 @@ use std::sync::Arc;
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_functions::{Implementation, InlineFunction};
 use rattlebell__sqlite_schema::{
-    BoundBetween, BoundCollation, BoundColumn, BoundComparison, BoundExpression, BoundExpressionKind, BoundInSet,
-    ComparisonRule, RowReference, ValueType,
+    BoundBetween, BoundCall, BoundCollation, BoundColumn, BoundComparison, BoundExpression, BoundExpressionKind,
+    BoundInSet, ComparisonRule, RowReference, ValueType,
 };
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{Affinity, BinaryOperator, Comparison};
 
-use crate::access::terms::alternatives::reduced_or;
-use crate::access::terms::{Constraint, Operator, Target, Term, Terms};
+use crate::access::terms::alternatives::computed_part;
+use crate::access::terms::pattern::PatternRange;
+use crate::access::terms::{Constraint, Operator, Target, Term, TermContext};
 use crate::access::StoredSource;
 use crate::cost::estimate::LogEstimate;
 use crate::expression::constant::Constant;
@@ -26,68 +27,77 @@ use crate::expression::sources::SourceSet;
 const CERTAIN: f64 = 134_217_728.0;
 const LOG_OF_CERTAIN: i16 = 270;
 
-impl<'q> Terms<'q> {
-    /// The terms of WHERE and behind them those of each ON: the conditions that hold together in their order, and
-    /// behind them what follows from them, from the last one on. `sqlite3WhereSplit` and `sqlite3WhereExprAnalyze`.
-    pub(crate) fn of(filter: Option<&BoundExpression>, sources: &'q [StoredSource<'q>]) -> Terms<'q> {
-        let mut analysis = Analysis { terms: Terms { sources, all: Vec::new() } };
-        analysis.add_conditions(filter, None);
-        for (place, source) in sources.iter().enumerate() {
-            analysis.add_conditions(source.conditions, Some(place).filter(|_| source.can_lack_row()));
-        }
-        for place in (0..analysis.terms.all.len()).rev() {
-            analysis.analyze(place);
-        }
-        analysis.hold_behind_outer_joins();
-        analysis.terms
-    }
+/// The conditions that a statement asks of a row of its sources: that of WHERE and behind it those of each ON, each
+/// with the source that it joins where that is one of a LEFT JOIN.
+pub(crate) fn conditions_of<'q>(
+    filter: Option<&'q BoundExpression>,
+    sources: &'q [StoredSource<'q>],
+) -> impl Iterator<Item = (&'q BoundExpression, Option<usize>)> {
+    let of_joins = sources.iter().enumerate().flat_map(|(place, source)| {
+        let outer_join = Some(place).filter(|_| source.can_lack_row());
+        source.conditions.iter().map(move |condition| (condition, outer_join))
+    });
+    filter.into_iter().map(|filter| (filter, None)).chain(of_joins)
 }
 
-pub(crate) struct Analysis<'q> {
-    terms: Terms<'q>,
-}
-
-/// What no row fulfils. As a constant it is checked before all others.
-pub(crate) fn never() -> BoundExpression {
-    BoundExpression::plain(BoundExpressionKind::Literal(Value::Integer(0)))
-}
-
-impl Analysis<'_> {
-    /// Adds each of some conditions that hold together, those of an AND one by one.
-    fn add_conditions<'e>(
-        &mut self,
-        conditions: impl IntoIterator<Item = &'e BoundExpression>,
-        outer_join: Option<usize>,
-    ) {
-        for condition in conditions {
-            let mut open = vec![condition];
-            while let Some(condition) = open.pop() {
-                match &condition.without_marks().kind {
-                    BoundExpressionKind::Binary { operator: BinaryOperator::And, left, right } => {
-                        open.push(right);
-                        open.push(left);
-                    }
-                    _ => {
-                        self.add(condition, outer_join, true);
-                    }
+/// The terms of conditions that hold together, each with the LEFT JOIN that asks for it: those of an AND one by one in
+/// their order, and behind them what follows from them, from the last one on. `sqlite3WhereSplit` and
+/// `sqlite3WhereExprAnalyze`.
+pub(crate) fn terms_of<'e>(
+    conditions: impl IntoIterator<Item = (&'e BoundExpression, Option<usize>)>,
+    context: TermContext<'_>,
+) -> Vec<Term> {
+    let mut analysis = Analysis::new(context, false);
+    for (condition, outer_join) in conditions {
+        let mut open = vec![condition];
+        while let Some(condition) = open.pop() {
+            match &condition.without_marks().kind {
+                BoundExpressionKind::Binary { operator: BinaryOperator::And, left, right } => {
+                    open.push(right);
+                    open.push(left);
+                }
+                _ => {
+                    analysis.add(condition, outer_join, true);
                 }
             }
         }
     }
+    analysis.analyze_all();
+    analysis.all
+}
 
-    /// The sources of which a condition and what follows from it say something.
-    pub(crate) fn constrained_by(&self, condition: &BoundExpression) -> SourceSet {
-        let mut alone = Analysis { terms: Terms { sources: self.terms.sources, all: Vec::new() } };
-        let place = alone.add(condition, None, true);
-        alone.analyze(place);
-        let constraints = alone.terms.all.iter().filter_map(|term| term.constraint);
-        constraints.fold(SourceSet::default(), |sources, found| sources.with(SourceSet::of(found.place)))
+/// The way to the terms of one AND, or of one OR.
+pub(crate) struct Analysis<'q> {
+    pub(crate) context: TermContext<'q>,
+    /// Whether they are the sides of an OR, which are not taken apart any further. `WhereClause.op`.
+    is_of_or: bool,
+    pub(crate) all: Vec<Term>,
+    /// The places of those whose expression is no more what it was, since a part of it holds for no row.
+    pub(crate) settled: Vec<usize>,
+}
+
+/// What no row fulfils. As a constant it is checked before all others.
+fn never() -> BoundExpression {
+    BoundExpression::plain(BoundExpressionKind::Literal(Value::Integer(0)))
+}
+
+impl<'q> Analysis<'q> {
+    pub(crate) fn new(context: TermContext<'q>, is_of_or: bool) -> Analysis<'q> {
+        Analysis { context, is_of_or, all: Vec::new(), settled: Vec::new() }
+    }
+
+    /// Analyzes each term that is there, from the last one on.
+    pub(crate) fn analyze_all(&mut self) {
+        for place in (0..self.all.len()).rev() {
+            self.analyze(place);
+        }
+        self.hold_behind_outer_joins();
     }
 
     /// Lets no search rest on a condition of a LEFT JOIN before every source on its left has a row, since the match is
     /// asked for each row of all of them together. `extraRight` in `exprAnalyze`.
     fn hold_behind_outer_joins(&mut self) {
-        for term in &mut self.terms.all {
+        for term in &mut self.all {
             if let Some((place, constraint)) = term.outer_join.zip(term.constraint.as_mut()) {
                 constraint.needs = constraint.needs.with(SourceSet::before(place));
             }
@@ -95,13 +105,12 @@ impl Analysis<'_> {
     }
 
     /// Puts a term behind all others and gives its place. `whereClauseInsert`.
-    fn add(&mut self, condition: &BoundExpression, outer_join: Option<usize>, is_checked: bool) -> usize {
+    pub(crate) fn add(&mut self, condition: &BoundExpression, outer_join: Option<usize>, is_checked: bool) -> usize {
         let whole = condition.without_marks();
-        // In the ON of a LEFT JOIN no constant decides an OR.
-        let expression = if outer_join.is_some() { whole } else { reduced_or(whole) };
+        let expression = computed_part(whole, outer_join);
         let joined = outer_join.map(SourceSet::of).unwrap_or_default();
-        self.terms.all.push(Term {
-            reads: self.terms.read_by(expression).with(joined),
+        self.all.push(Term {
+            reads: self.context.read_by(expression).with(joined),
             outer_join,
             has_correlated_query: holds_correlated_query(expression),
             expression: expression.clone(),
@@ -110,59 +119,73 @@ impl Analysis<'_> {
             child_count: 0,
             is_checked,
             is_not_null: false,
+            is_pattern_bound: false,
+            is_open_for_blobs: false,
+            is_mirrored: false,
+            is_of_rows: false,
             probability: stated_probability(condition),
             constraint: None,
+            alternatives: None,
         });
-        self.terms.all.len() - 1
+        self.all.len() - 1
     }
 
-    /// Adds a term that nobody checks, since it follows from another one. `markTermAsChild`.
+    /// Adds a term that nobody checks, since it follows from another one, which holds once all that follow from it do.
     fn add_child(&mut self, parent: usize, expression: &BoundExpression) -> usize {
         let place = self.add(expression, self.outer_join_of(parent), false);
-        let Some(term) = self.terms.all.get_mut(parent) else { return place };
+        self.mark_as_child(place, parent);
+        place
+    }
+
+    /// `markTermAsChild`.
+    pub(crate) fn mark_as_child(&mut self, place: usize, parent: usize) {
+        let Some(term) = self.all.get_mut(parent) else { return };
         term.child_count += 1;
         let probability = term.probability;
         self.change(place, |child| {
             child.parent = Some(parent);
             child.probability = probability;
         });
-        place
     }
 
-    fn outer_join_of(&self, term: usize) -> Option<usize> {
-        self.terms.all.get(term).and_then(|term| term.outer_join)
+    pub(crate) fn outer_join_of(&self, term: usize) -> Option<usize> {
+        self.all.get(term).and_then(|term| term.outer_join)
     }
 
-    fn change(&mut self, place: usize, change: impl FnOnce(&mut Term)) {
-        if let Some(term) = self.terms.all.get_mut(place) {
+    pub(crate) fn change(&mut self, place: usize, change: impl FnOnce(&mut Term)) {
+        if let Some(term) = self.all.get_mut(place) {
             change(term);
         }
     }
 
+    /// Puts an expression in place of that of a term, of which a part holds for no row.
+    pub(crate) fn settle(&mut self, place: usize, expression: BoundExpression) {
+        self.settled.push(place);
+        self.change(place, |term| term.replace(expression));
+    }
+
     /// Finds out what a term says of a column, and adds what follows from it. That is a comparison of single values, or
-    /// one of rows for a BETWEEN, so this calls itself three times at most.
-    fn analyze(&mut self, place: usize) {
-        let Some(term) = self.terms.all.get(place) else { return };
+    /// one of rows for a BETWEEN, so this calls itself three times at most, and once more for each OR inside of another
+    /// one.
+    pub(crate) fn analyze(&mut self, place: usize) {
+        let Some(term) = self.all.get(place) else { return };
         let expression = term.expression.clone();
         let is_of_outer_join = term.outer_join.is_some();
         match &expression.kind {
             BoundExpressionKind::Comparison(comparison) => self.analyze_comparison(place, comparison),
             BoundExpressionKind::In(set) if !set.is_negated => {
                 let BoundInSet::List(values) = &set.set else { return };
-                let read = values.iter().map(|value| self.terms.read_by(value));
+                let read = values.iter().map(|value| self.context.read_by(value));
                 let needs = read.fold(SourceSet::default(), SourceSet::with);
                 self.constrain(place, &set.operand, Operator::In, needs);
             }
-            BoundExpressionKind::Binary { operator: BinaryOperator::Or, .. } if !is_of_outer_join => {
-                let mut settled = expression.clone();
-                self.settle_vain_null_tests(&mut settled);
-                self.change(place, |term| term.replace(settled));
+            // SQLite passes over an OR with a COLLATE in it.
+            BoundExpressionKind::Binary { operator: BinaryOperator::Or, .. } if !has_collate(&expression) => {
+                self.analyze_or(place, &expression);
             }
             BoundExpressionKind::NullTest { .. } if !is_of_outer_join && self.is_vain_null_test(&expression) => {
-                self.change(place, |term| {
-                    term.replace(never());
-                    term.reads = SourceSet::default();
-                });
+                self.settle(place, never());
+                self.change(place, |term| term.reads = SourceSet::default());
             }
             BoundExpressionKind::NullTest { operand, is_negated: false } => {
                 self.constrain(place, operand, Operator::IsNull, SourceSet::default());
@@ -170,13 +193,31 @@ impl Analysis<'_> {
             BoundExpressionKind::NullTest { operand, is_negated: true } if !is_of_outer_join => {
                 self.add_not_null(place, operand);
             }
-            BoundExpressionKind::Between(between) if !between.is_negated => {
+            BoundExpressionKind::Between(between) if !between.is_negated && !self.is_of_or => {
                 for bound in bounds_of(between) {
                     let bound = self.add_child(place, &bound);
                     self.analyze(bound);
                 }
             }
+            BoundExpressionKind::Call(call) if !self.is_of_or => self.add_pattern_bounds(place, call),
             _ => {}
+        }
+    }
+
+    /// What fits a pattern of LIKE or GLOB that begins with fixed characters stands between two texts.
+    fn add_pattern_bounds(&mut self, place: usize, call: &BoundCall) {
+        let Some(range) = PatternRange::of(call, self.context.parameters) else { return };
+        let (is_complete, is_case_sensitive) = (range.is_complete, range.is_case_sensitive);
+        let Some(bounds) = call.arguments.get(1).and_then(|value| range.bounds_of(value)) else { return };
+        self.change(place, |term| term.is_open_for_blobs = !is_case_sensitive);
+        let outer_join = self.outer_join_of(place);
+        let bounds = bounds.map(|bound| self.add(&bound, outer_join, false));
+        for bound in bounds {
+            self.change(bound, |term| term.is_pattern_bound = true);
+            self.analyze(bound);
+            if is_complete {
+                self.mark_as_child(bound, place);
+            }
         }
     }
 
@@ -193,13 +234,13 @@ impl Analysis<'_> {
             value = values.first().filter(|_| !operator.is_equality())?;
         }
         let (place, target) = self.target_of(value)?;
-        let operator = Some(operator).filter(|_| !self.terms.read_by(side).overlaps(needs));
+        let operator = Some(operator).filter(|_| !self.context.read_by(side).overlaps(needs));
         Some(Constraint { place, target, operator, needs, is_equivalence: false })
     }
 
     fn analyze_comparison(&mut self, place: usize, comparison: &BoundComparison) {
         let mirrored = mirrored(comparison);
-        let [left_reads, right_reads] = [&comparison.left, &comparison.right].map(|side| self.terms.read_by(side));
+        let [left_reads, right_reads] = [&comparison.left, &comparison.right].map(|side| self.context.read_by(side));
         let left = operator_of(comparison.operator)
             .and_then(|operator| self.constraint_on(&comparison.left, operator, right_reads));
         let right = operator_of(mirrored.operator)
@@ -209,16 +250,20 @@ impl Analysis<'_> {
             (Some(left), Some(right)) => {
                 let is_equivalence = self.outer_join_of(place).is_none() && is_equivalence(comparison);
                 let child = self.add_child(place, &mirrored);
-                self.change(child, |term| term.constraint = Some(Constraint { is_equivalence, ..right }));
+                self.change(child, |term| {
+                    term.is_mirrored = true;
+                    term.constraint = Some(Constraint { is_equivalence, ..right });
+                });
                 self.change(place, |term| term.constraint = Some(Constraint { is_equivalence, ..left }));
             }
             (None, Some(right)) => self.change(place, |term| {
                 term.expression = mirrored;
+                term.is_mirrored = true;
                 term.constraint = Some(right);
             }),
             (left, None) => self.change(place, |term| term.constraint = left),
         }
-        if matches!(comparison.operator, Comparison::Equal | Comparison::Is) {
+        if matches!(comparison.operator, Comparison::Equal | Comparison::Is) && !self.is_of_or {
             self.split_rows(place, comparison);
         }
     }
@@ -233,6 +278,7 @@ impl Analysis<'_> {
         let outer_join = self.outer_join_of(place);
         for ((left, right), rule) in left.iter().zip(right).zip(&comparison.rules) {
             let pair = self.add(&compared(comparison.operator, left, right, vec![rule.clone()]), outer_join, true);
+            self.change(pair, |term| term.is_of_rows = true);
             self.analyze(pair);
         }
         self.change(place, |term| term.is_checked = false);
@@ -240,7 +286,7 @@ impl Analysis<'_> {
 
     /// `x IS NOT NULL` finds in an index what `x > NULL` would.
     fn add_not_null(&mut self, place: usize, operand: &BoundExpression) {
-        let Some((source, target @ Target::Column(_))) = self.terms.column_of(operand) else { return };
+        let Some((source, target @ Target::Column(_))) = self.context.column_of(operand) else { return };
         let null = BoundExpression::plain(BoundExpressionKind::Literal(Value::Null));
         let rule = ComparisonRule::between(&ValueType::of(operand), &ValueType::default(), &BoundCollation::binary());
         let child = self.add_child(place, &compared(Comparison::Greater, operand, &null, vec![rule]));
@@ -258,10 +304,10 @@ impl Analysis<'_> {
 
     /// Whether a term asks for NULL what is never NULL in a row of a source, such as its rowid, a column that is NOT
     /// NULL, or a number. It holds for no row then, which SQLite knows before the first loop.
-    pub(crate) fn is_vain_null_test(&self, term: &BoundExpression) -> bool {
+    fn is_vain_null_test(&self, term: &BoundExpression) -> bool {
         let BoundExpressionKind::NullTest { operand, is_negated: false } = &term.kind else { return false };
         let is_nullable = |column: &BoundColumn| {
-            let source = self.terms.sources.iter().find(|source| column.row == RowReference::Source(source.id));
+            let source = self.context.sources.iter().find(|source| column.row == RowReference::Source(source.id));
             source.is_none_or(|source| source.can_lack_row() || source.table.table.can_be_null(column.field))
         };
         !without_collation(operand).can_be_null(is_nullable)
@@ -270,9 +316,9 @@ impl Analysis<'_> {
     /// The column that an expression is, or the source with an index that holds its value. `exprMightBeIndexed`.
     fn target_of(&self, expression: &BoundExpression) -> Option<(usize, Target)> {
         if matches!(expression.kind, BoundExpressionKind::Column(_)) {
-            return self.terms.column_of(expression);
+            return self.context.column_of(expression);
         }
-        let place = self.terms.sources.iter().position(|source| {
+        let place = self.context.sources.iter().position(|source| {
             let mut definitions = source.table.indexes.iter().flat_map(|index| &index.expressions).flatten();
             definitions.any(|definition| {
                 is_collated_as(expression, definition, source.id) && Constant::of(definition).is_none()
@@ -307,7 +353,7 @@ fn mirrored(comparison: &BoundComparison) -> BoundComparison {
     BoundComparison { operator, left, right, rules: comparison.rules.clone() }
 }
 
-fn compared(
+pub(crate) fn compared(
     operator: Comparison,
     left: &BoundExpression,
     right: &BoundExpression,

@@ -119,7 +119,7 @@ const plannerModules = [
 // What a file of sqlite_planner outside of write may name of sqlite_vm: values, and nothing a program is made of.
 const plannerVmNames = [
   ...['Affinity', 'BinaryOperator', 'BuildError', 'Comparison', 'ConflictClause', 'ConflictResolution', 'DatabaseId'],
-  ...['DatabaseUse', 'TransactionAction', 'UnaryOperator', 'apply_affinity', 'cast'],
+  ...['DatabaseUse', 'NumberExtent', 'TransactionAction', 'UnaryOperator', 'apply_affinity', 'cast', 'parse_real'],
 ];
 
 // The name of sqlite_vm where no such name alone, or list of them, follows: another name, a glob, a path into a module,

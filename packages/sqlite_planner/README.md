@@ -28,7 +28,8 @@ use rattlebell__sqlite_schema::prepare;
 let prepared = prepare(b"SELECT b FROM t WHERE a = ?", &catalog, &environment)?;
 let statement = prepared.statement.unwrap();
 let (statistics, settings) = (Statistics::default(), PlannerSettings::default());
-let chosen = plan(&statement, &PlanEnvironment { catalog: &catalog, statistics: &statistics, settings })?;
+let rests_on = PlanEnvironment { catalog: &catalog, statistics: &statistics, settings, parameters: &[] };
+let chosen = plan(&statement, &rests_on)?;
 
 let lines: Vec<String> = chosen.describe()?.iter().map(|line| line.detail.to_string()).collect();
 assert_eq!(lines, ["SEARCH t USING INTEGER PRIMARY KEY (rowid=?)"]);
@@ -47,9 +48,12 @@ assert_eq!(program.parameter_count(), 1);
 - `CompiledStatement::programs()` gives that program, or those of the task in the order they run.
 - `StatementPlan::explain_columns()` gives the names of the columns of an EXPLAIN, or `None` for a statement without
   one.
-- `PlanEnvironment { catalog, statistics, settings }` is what a plan rests on beside the statement: the schemas it was
-  prepared with, what ANALYZE found out about their rows, and the settings of the connection that only a plan reads. The
-  other settings come with the statement.
+- `StatementPlan::read_parameters()` gives the places of the parameters, counted from 0, whose values the plan rests on,
+  such as that of the pattern in `x LIKE ?`.
+- `PlanEnvironment { catalog, statistics, settings, parameters }` is what a plan rests on beside the statement: the
+  schemas it was prepared with, what ANALYZE found out about their rows, the settings of the connection that only a plan
+  reads, and the values that the parameters have right now, or fewer where the last ones have none yet. The other
+  settings come with the statement.
 - `Statistics` holds what ANALYZE found out, for each database. `DatabaseStatistics::queries(&schema)` gives the
   statements that read it, and `DatabaseStatistics::from_rows(&schema, &rows)` takes their rows.
   `Statistics::replace` puts that in the place of what was known of the database, and `Statistics::detach` forgets it.
@@ -109,6 +113,10 @@ schema of every database anew, and put it into the catalog with `replace`:
   prepare and plan the statement again, as `sqlite3_step` does.
 
 What was planned before that is void, so plan it again too. REINDEX changes no schema.
+
+A program also rests on the values of the parameters that `read_parameters` names. Where one of them has another value
+than in the `PlanEnvironment` of the plan, plan the statement again before you run it, else rows can be missing. The
+other parameters can take any value.
 
 A program that changes the schema writes no encoding, where the first CREATE of SQLite writes that of the connection
 beside the schema format. A program runs in one encoding, and every database has it from the start. So give a database
@@ -171,18 +179,25 @@ index, each step of a trigger, and each foreign key that sets it, or a long name
 plan for each table that is joined, has 250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`. The same
 bound holds for the lines of an EXPLAIN, whose instructions each name the whole key that they work with.
 
+Three more bounds end no statement. Past them the plan can be another one than that of SQLite. The answer stays right,
+but rows without ORDER BY can come in another order:
+
+- Each side of an OR that is searched by an index of its own is searched and written with every condition around the OR.
+  The ORs of one FROM look at 1,000,000 conditions at most for that, four times at each one around a side, and an OR
+  past that is not searched so.
+- ORs inside of each other are taken apart 100 levels deep.
+- From two sides that compare the same value, such as `(a = 1 AND b = 2) OR (a > 1 AND b = 3)`, SQLite takes what holds
+  for both. Here 1,000 pairs of comparisons are looked at for one OR.
+
 ## What differs from SQLite
 
-- **This version** searches by no index for OR, LIKE, or GLOB, takes no skip scan, builds no automatic index and no
-  Bloom filter, and turns no EXISTS into a join. SQLite can choose other loops by each of these, so rows without
-  ORDER BY can come in another order there, and with LIMIT other rows. An UPDATE in a trigger for which SQLite searches
-  by several indexes for OR reads its table there first, so a later INSERT from a query into the same table, in the same
-  trigger, gathers its rows, where this version does not. It shows where that query ends the trigger by
-  `RAISE(IGNORE)`.
+- **This version** builds no automatic index and no Bloom filter, and turns no EXISTS into a join. SQLite can choose
+  other loops by each of these, so rows without ORDER BY can come in another order there, and with LIMIT other rows.
 - **LEFT JOIN.** Where a LEFT JOIN is made an inner one, a constant call behind COLLATE in a list of its ON is computed
   before the loops, so it can fail where SQLite never reaches it.
 - **A virtual column of the type ANY.** SQLite ends some queries over an index with such a column of a STRICT table by
-  `internal query planner error`. This package answers them.
+  `internal query planner error`. This package answers them, and also those over a partial index whose filter compares
+  rows, such as `WHERE (a, b) = (1, 2)`, where SQLite fails in the same way if the index lacks one of the columns.
 - **A key that is taken again.** Where REPLACE makes an UPDATE of a table WITHOUT ROWID remove a row, and what that sets
   off puts another row under the same key, the statement fails with `UNIQUE constraint failed`, as every such change
   does. For a primary key of several columns SQLite 3.55.0 misses that row: it writes over it and leaves its entries in
@@ -190,11 +205,7 @@ bound holds for the lines of an EXPLAIN, whose instructions each name the whole 
 - **The terms of WHERE.** Where WHERE compares a column by equality with a constant, SQLite puts the constant in the
   place of the column in its other terms. So another way to the rows can be chosen, another error can come first, a
   function can be called more or less often, and one side can fail where the other gives an answer, as with
-  `rowid = 1 AND json_extract(+oid, 'bad')`. Below an OR, SQLite also knows that `c IS NULL` never holds for a column
-  that is NOT NULL, and passes over what stands beside it, as long as an index could serve the sides before it. Here a
-  LIKE or a GLOB with a fixed beginning is no such side, nor is an OR of comparisons that SQLite makes one IN or one
-  comparison of. So `d LIKE 'y%' OR (json(d) AND c IS NULL)` can fail here alone. To look a value of such a side up
-  among the expressions of the indexes, a statement compares 1,000,000 expressions at most, and past that it finds none.
+  `rowid = 1 AND json_extract(+oid, 'bad')`.
 - **ALTER TABLE** finds what is wrong with a new text of the schema, such as an index over the column that goes, before
   it runs, as `sqlite_schema` says. SQLite finds it while it runs. Where ADD COLUMN computes a CHECK or a generated
   column for the rows that are there, and that fails, the statement ends with the message of the failure, such as

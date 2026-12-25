@@ -1,55 +1,305 @@
 #![dialect(Rust)]
 
-//! What SQLite changes within an OR while it looks for terms there. `exprAnalyzeOrTerm` in `whereexpr.c`.
+//! What the sides of an OR offer to a search. `exprAnalyzeOrTerm` in `whereexpr.c`.
 
-use rattlebell__sqlite_schema::{BoundExpression, BoundExpressionKind, TreePartMut};
-use rattlebell__sqlite_vm::BinaryOperator;
+use std::sync::Arc;
 
-use crate::access::terms::analysis::{never, Analysis};
+use rattlebell__sqlite_schema::{
+    BoundCollation, BoundComparison, BoundExpression, BoundExpressionKind, BoundIn, BoundInSet, ComparisonRule,
+    ExpressionCollation, Likeness, TreePartMut, ValueType,
+};
+use rattlebell__sqlite_vm::{BinaryOperator, Comparison};
+
+use crate::access::terms::analysis::{compared, Analysis};
+use crate::access::terms::{Constraint, Operator, Target, Term, TermContext};
 use crate::expression::definition::has_collate;
 use crate::expression::sources::SourceSet;
 
+/// How many pairs of terms of the two sides of an OR are looked at for one comparison that holds for both. SQLite looks
+/// at all of them, but each can add a term, so that few long statements would fill the memory.
+const MOST_COMBINED_PAIRS: usize = 1_000;
+
+/// How many ORs inside of each other are taken apart. The search and the choice of the loops call themselves for each
+/// one, and SQLite would do so up to the 1000 levels that it allows an expression.
+const MOST_NESTED_ORS: usize = 100;
+
+/// What an OR is taken apart into. `WhereOrInfo` in `whereInt.h`.
+#[derive(Debug)]
+pub(crate) struct Alternatives {
+    /// The sides in their order, and behind them what follows from one of them alone, such as `y = x` from `x = y`.
+    /// EXPLAIN QUERY PLAN counts all of them. There are none where `searched` is empty.
+    pub(crate) sides: Vec<Side>,
+    /// The sources of which every side says something that an index could serve. `indexable`.
+    pub(crate) searched: SourceSet,
+}
+
+/// One side of an OR.
+#[derive(Debug)]
+pub(crate) struct Side {
+    /// The whole of it.
+    pub(crate) expression: BoundExpression,
+    /// The place of the source that it speaks of, or `None` for conditions that hold together, of which each can speak
+    /// of another one.
+    pub(crate) place: Option<usize>,
+    /// The one term that it is, or those conditions with what follows from them. `WhereAndInfo`.
+    pub(crate) terms: Vec<Term>,
+}
+
 impl Analysis<'_> {
-    /// Makes the vain NULL tests below an OR false, wherever SQLite comes to one while it looks for an index for each
-    /// side of the OR. So `computed_part` drops what stands beside such a test, and no fault of that counts.
-    pub(crate) fn settle_vain_null_tests(&self, term: &mut BoundExpression) {
-        let is_looked_at = is_binary(term, BinaryOperator::Or)
-            && !has_collate(term)
-            && term.expressions_outside_queries().any(|(part, _)| self.is_vain_null_test(part));
-        if !is_looked_at {
+    /// Takes an OR apart, and adds what follows from it as a whole: a comparison that holds for both of two sides, and
+    /// a list of IN for sides that each make the same column equal to something.
+    /// `exprAnalyzeOrTerm`.
+    pub(crate) fn analyze_or(&mut self, place: usize, expression: &BoundExpression) {
+        if self.context.side_depth >= MOST_NESTED_ORS {
             return;
         }
-        let mut alternatives = vec![term];
-        while let Some(whole) = alternatives.pop() {
-            // The sources that every side so far says something of. SQLite looks into no further side without one.
-            let mut shared = SourceSet::ALL;
-            for side in operands_of(whole, BinaryOperator::Or) {
-                if self.is_vain_null_test(side) {
-                    *side = never();
-                    shared = SourceSet::default();
-                }
-                if shared.is_empty() {
-                    continue;
-                }
-                let mut constrained = SourceSet::default();
-                for part in operands_of(side, BinaryOperator::And).into_iter().filter_map(reduce_or) {
-                    if self.is_vain_null_test(part) {
-                        *part = never();
-                    } else if is_binary(part, BinaryOperator::Or) {
-                        alternatives.push(part);
-                    } else {
-                        constrained = constrained.with(self.constrained_by(part));
-                    }
-                }
-                shared = shared.shared_with(constrained);
+        let context = TermContext { side_depth: self.context.side_depth + 1, ..self.context };
+        let outer_join = self.outer_join_of(place);
+        let mut whole = expression.clone();
+        let mut split = SplitOr::of(&mut whole, outer_join, context);
+        split.analyze_conditions(outer_join, context);
+        let SplitOr { terms, conditions, searched, listed, is_settled, operands } = split;
+        let membership = if listed.is_empty() { None } else { membership_of(&terms, listed) };
+        let mut expressions: Vec<BoundExpression> =
+            operands.into_iter().map(|operand| operand.without_marks().clone()).collect();
+        // What follows from a side stands for itself.
+        expressions.extend(terms.iter().skip(expressions.len()).map(|term| term.expression.clone()));
+        let sides = terms.into_iter().zip(conditions).zip(expressions).map(|((term, conditions), expression)| {
+            let place = term.constraint.map(|constraint| constraint.place);
+            match conditions {
+                Some(terms) => Side { expression, place: None, terms },
+                None => Side { expression: term.expression.clone(), place, terms: vec![term] },
             }
+        });
+        let sides: Vec<Side> = if searched.is_empty() { Vec::new() } else { sides.collect() };
+        if is_settled {
+            self.settle(place, whole);
+        }
+        let combined = combined_comparisons(&sides);
+        self.change(place, |term| term.alternatives = Some(Alternatives { sides, searched }));
+        for comparison in combined {
+            let combined = self.add(&comparison, outer_join, false);
+            self.analyze(combined);
+        }
+        if let Some(membership) = membership {
+            let membership = self.add(&membership, outer_join, false);
+            self.analyze(membership);
+            self.mark_as_child(membership, place);
         }
     }
 }
 
-/// What is left to compute of an OR that a constant decides, without its marks. `exprAnalyze`.
-pub(crate) fn reduced_or(mut expression: &BoundExpression) -> &BoundExpression {
-    while let Some(part) = decided_part(expression) {
+/// An OR on the way to its sides.
+struct SplitOr<'e> {
+    /// The sides where they stand in the expression, with their marks.
+    operands: Vec<&'e mut BoundExpression>,
+    /// Each side as one term, and behind them those that follow from one.
+    terms: Vec<Term>,
+    /// For each term the conditions that it is, where no search can rest on it as a whole.
+    conditions: Vec<Option<Vec<Term>>>,
+    /// As in `Alternatives`.
+    searched: SourceSet,
+    /// The sources of which one column can be equal to something in every side. `chngToIN`.
+    listed: SourceSet,
+    /// Whether a part of the expression was found to hold for no row, and says so now.
+    is_settled: bool,
+}
+
+impl<'e> SplitOr<'e> {
+    fn of(whole: &'e mut BoundExpression, outer_join: Option<usize>, context: TermContext<'_>) -> SplitOr<'e> {
+        let mut operands = operands_of(whole, BinaryOperator::Or);
+        let mut analysis = Analysis::new(context, true);
+        for operand in &operands {
+            analysis.add(operand, outer_join, true);
+        }
+        analysis.analyze_all();
+        let is_settled = settle_operands(&mut operands, &analysis);
+        let terms = analysis.all;
+        let conditions = terms.iter().map(|_| None).collect();
+        SplitOr { operands, terms, conditions, searched: SourceSet::ALL, listed: SourceSet::ALL, is_settled }
+    }
+
+    /// Finds out of which sources every side says something. SQLite looks into no further side once there is none.
+    fn analyze_conditions(&mut self, outer_join: Option<usize>, context: TermContext<'_>) {
+        for (place, term) in self.terms.iter().enumerate() {
+            if self.searched.is_empty() {
+                break;
+            }
+            let Some(operator) = term.operator() else {
+                let mut own = term.expression.clone();
+                let operand = self.operands.get_mut(place).map_or(&mut own, |operand| &mut **operand);
+                let mut parts = operands_of(operand, BinaryOperator::And);
+                let mut analysis = Analysis::new(context, false);
+                for part in &parts {
+                    analysis.add(part, outer_join, true);
+                }
+                analysis.analyze_all();
+                self.is_settled |= settle_operands(&mut parts, &analysis);
+                self.listed = SourceSet::default();
+                self.searched = self.searched.shared_with(constrained_by(&analysis.all));
+                if let Some(conditions) = self.conditions.get_mut(place) {
+                    *conditions = Some(analysis.all);
+                }
+                continue;
+            };
+            // The copy the other way round stands behind the sides and speaks for both.
+            if term.child_count > 0 {
+                continue;
+            }
+            let origin = term.parent.and_then(|parent| self.terms.get(parent));
+            let constrained = constrained_by(std::iter::once(term).chain(origin));
+            self.searched = self.searched.shared_with(constrained);
+            let is_equality = operator == Operator::Equal;
+            self.listed = if is_equality { self.listed.shared_with(constrained) } else { SourceSet::default() };
+        }
+    }
+}
+
+/// The sources that some terms say something of.
+fn constrained_by<'t>(terms: impl IntoIterator<Item = &'t Term>) -> SourceSet {
+    let constraints = terms.into_iter().filter_map(|term| term.constraint);
+    constraints.fold(SourceSet::default(), |sources, found| sources.with(SourceSet::of(found.place)))
+}
+
+/// Puts the expression of each term that holds for no row in a part of it where it comes from, as SQLite changes the
+/// one expression that both are. So `computed_part` drops what stands beside such a part, and no fault of that counts.
+/// Says whether there was one.
+fn settle_operands(operands: &mut [&mut BoundExpression], analysis: &Analysis<'_>) -> bool {
+    let mut is_settled = false;
+    for place in &analysis.settled {
+        let Some((operand, term)) = operands.get_mut(*place).zip(analysis.all.get(*place)) else { continue };
+        if let Some(part) = without_marks_mut(operand).and_then(reduce_or) {
+            *part = term.expression.clone();
+            is_settled = true;
+        }
+    }
+    is_settled
+}
+
+/// The comparisons that hold where one of two sides does: of `x > 1 OR (x = 1 AND y > 2)` that is `x >= 1`.
+fn combined_comparisons(sides: &[Side]) -> Vec<BoundExpression> {
+    let [one, two] = sides else { return Vec::new() };
+    let pairs = one.terms.iter().flat_map(|one| two.terms.iter().map(move |two| (one, two)));
+    pairs.take(MOST_COMBINED_PAIRS).filter_map(|(one, two)| combined_comparison(one, two)).collect()
+}
+
+/// `whereCombineDisjuncts`.
+fn combined_comparison(one: &Term, two: &Term) -> Option<BoundExpression> {
+    let is_generated = |term: &Term| term.is_not_null || term.is_pattern_bound;
+    if is_generated(one) || is_generated(two) {
+        return None;
+    }
+    let operator = combined_operator(one.operator()?, two.operator()?)?;
+    let (left, right) = (one.comparison()?, two.comparison()?);
+    let is_same = left.left.likeness(&right.left) == Likeness::Same
+        && left.right.likeness(&right.right) == Likeness::Same
+        && left.rules.iter().zip(&right.rules).all(|(left, right)| {
+            left.collation.name.eq_ignore_case(&right.collation.name)
+        });
+    // SQLite takes two rows for others once they stand the other way round. `EP_Commuted`.
+    let is_of_rows = [&left.left, &left.right].iter().any(|side| matches!(side.kind, BoundExpressionKind::Row(_)));
+    let stands_alike = !is_of_rows || one.is_mirrored == two.is_mirrored;
+    (is_same && stands_alike).then(|| compared(operator, &left.left, &left.right, left.rules.clone()))
+}
+
+/// The operator that holds where one of two does.
+fn combined_operator(one: Operator, two: Operator) -> Option<Comparison> {
+    let are_among = |operators: &[Operator]| operators.contains(&one) && operators.contains(&two);
+    if are_among(&[Operator::Equal]) {
+        Some(Comparison::Equal)
+    } else if are_among(&[Operator::Less]) {
+        Some(Comparison::Less)
+    } else if are_among(&[Operator::Greater]) {
+        Some(Comparison::Greater)
+    } else if are_among(&[Operator::Equal, Operator::Less, Operator::LessOrEqual]) {
+        Some(Comparison::LessOrEqual)
+    } else if are_among(&[Operator::Equal, Operator::Greater, Operator::GreaterOrEqual]) {
+        Some(Comparison::GreaterOrEqual)
+    } else {
+        None
+    }
+}
+
+/// `x IN (1, 2)` for `x = 1 OR x = 2`, where each side makes the same column of one of these sources equal to
+/// something. If all of them compare two columns there can be two such sources.
+fn membership_of(sides: &[Term], sources: SourceSet) -> Option<BoundExpression> {
+    let mut looked_at = None;
+    for _ in 0..2 {
+        let start = sides.iter().position(|term| {
+            term.constraint.is_some_and(|constraint| {
+                Some(constraint.place) != looked_at && SourceSet::of(constraint.place).overlaps(sources)
+            })
+        })?;
+        let sides = sides.get(start..)?;
+        let common = sides.first()?.constraint?;
+        looked_at = Some(common.place);
+        if let Some(equalities) = equalities_of(sides, common) {
+            return membership(&equalities);
+        }
+    }
+    None
+}
+
+/// The comparisons of the column that the first side speaks of, unless another side speaks of another column of that
+/// source or has its values converted.
+fn equalities_of(sides: &[Term], common: Constraint) -> Option<Vec<&BoundComparison>> {
+    let mut equalities: Vec<&BoundComparison> = Vec::with_capacity(sides.len());
+    for term in sides {
+        let constraint = term.constraint?;
+        if constraint.place != common.place {
+            continue;
+        }
+        let equality = term.comparison()?;
+        let is_same_expression = || {
+            equalities.first().is_none_or(|first| equality.left.likeness(&first.left) == Likeness::Same)
+        };
+        let is_same = constraint.target == common.target
+            && (constraint.target != Target::Expression || is_same_expression());
+        let keeps_values = equality.right.affinity.is_none_or(|affinity| Some(affinity) == equality.left.affinity);
+        if !is_same || !keeps_values {
+            return None;
+        }
+        equalities.push(equality);
+    }
+    Some(equalities)
+}
+
+/// The list of IN for some equalities of one value, unless they compare by different collations.
+fn membership(equalities: &[&BoundComparison]) -> Option<BoundExpression> {
+    let first = equalities.first()?;
+    // `sqlite3ExprCompareCollSeq` in `expr.c`, which is none where neither side brings one.
+    let collation_of = |equality: &BoundComparison| {
+        let has_collation = equality.left.collation.is_some() || equality.right.collation.is_some();
+        equality.rules.first().map(|rule| rule.collation.clone()).filter(|_| has_collation)
+    };
+    let is_same = |one: &Option<Arc<BoundCollation>>, two: &Option<Arc<BoundCollation>>| match (one, two) {
+        (Some(one), Some(two)) => one.name.eq_ignore_case(&two.name),
+        (one, two) => one.is_none() && two.is_none(),
+    };
+    let collation = collation_of(first);
+    if !equalities.iter().all(|equality| is_same(&collation_of(equality), &collation)) {
+        return None;
+    }
+    let own = first.left.collation.as_ref().map(|own| own.collation.clone());
+    let operand = match collation.filter(|collation| !is_same(&own, &Some(collation.clone()))) {
+        Some(collation) => BoundExpression {
+            affinity: first.left.affinity,
+            collation: Some(ExpressionCollation { collation, is_explicit: true }),
+            ..BoundExpression::plain(BoundExpressionKind::Collate(Arc::new(first.left.clone())))
+        },
+        None => first.left.clone(),
+    };
+    let rule =
+        ComparisonRule::between(&ValueType::of(&operand), &ValueType::default(), &BoundCollation::binary());
+    let set = BoundInSet::List(equalities.iter().map(|equality| equality.right.clone()).collect());
+    let membership = BoundIn { operand, set, is_negated: false, rules: vec![rule] };
+    Some(BoundExpression::plain(BoundExpressionKind::In(Arc::new(membership))))
+}
+
+/// What is left to compute of a condition where a constant decides an OR, without its marks. In the ON of a LEFT JOIN no
+/// constant does. `exprAnalyze`.
+pub(crate) fn computed_part(mut expression: &BoundExpression, outer_join: Option<usize>) -> &BoundExpression {
+    while let Some(part) = decided_part(expression).filter(|_| outer_join.is_none()) {
         expression = part.without_marks();
     }
     expression
@@ -78,17 +328,16 @@ fn is_binary(expression: &BoundExpression, wanted: BinaryOperator) -> bool {
     matches!(&expression.kind, BoundExpressionKind::Binary { operator, .. } if *operator == wanted)
 }
 
-/// What an operator joins in an expression, without the marks around each, in the order of the text and to be changed
+/// What an operator joins in an expression, each with the marks around it, in the order of the text and to be changed
 /// where it stands. `sqlite3WhereSplit`.
 fn operands_of(whole: &mut BoundExpression, operator: BinaryOperator) -> Vec<&mut BoundExpression> {
     let mut operands = Vec::new();
     let mut open = vec![whole];
     while let Some(expression) = open.pop() {
-        let Some(expression) = without_marks_mut(expression) else { continue };
-        if is_binary(expression, operator) {
-            open.extend(parts_below(expression).rev());
-        } else {
+        if !is_binary(expression.without_marks(), operator) {
             operands.push(expression);
+        } else if let Some(joined) = without_marks_mut(expression) {
+            open.extend(parts_below(joined).rev());
         }
     }
     operands
