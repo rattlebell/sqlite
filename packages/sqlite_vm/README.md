@@ -106,11 +106,13 @@ Programs:
   instruction of a routine is one that nothing follows: `Jump`, `EndCoroutine`, `Ignore`, `Fail`, or `Halt`.
 - An `Instruction` has a field for each operand, and its comment names the opcode of SQLite it does the work of.
 - `Program::explain` gives an `ExplainLine` for each instruction, whose `Display` is a line for EXPLAIN.
+  It makes each when it is asked for, since all of them can take far more memory than the program.
 
 The machine:
 
 - `Machine::new(vfs, main, MachineSettings)` is a connection to one database, given as a `Btree`. `attach` adds another
-  and gives its `DatabaseId`, and `detach` gives it back. `DatabaseId::TEMPORARY` is there from the start.
+  and gives its `DatabaseId`, `attach_copy` adds the one that `VACUUM` fills under an id that the caller names, and
+  `detach` gives either back. `DatabaseId::TEMPORARY` is there from the start.
 - `prepare` takes a program and gives a `StatementId`, for `bind`, `step`, and `row`: `Step::Row` for each row, then
   `Step::Done`, and the step after it begins anew. `reset` ends a run early, and `finalize` forgets the statement.
   Several statements can step in turns.
@@ -204,9 +206,15 @@ a part of a module or what the machine lends to one.
   `VmError::SchemaChanged` before the first instruction, and the planner builds the statement anew.
 - `attach` takes a database of any text encoding. A program over one whose encoding is not its own is
   `VmError::EncodingDiffers`, as SQLite refuses to attach it.
+- No later `attach` gives an id again. A copy takes the id that its program names, which can be that of a database that
+  `detach` gave back. So while a copy is attached, step no statement but those of the `VACUUM`.
+- The transaction holds the source of a copy: a program that writes the source begins it, such as one of
+  `Instruction::Transaction` with `WriteIntent::Exclusive`. The program that copies only reads the source, so its
+  records have the format of the copy.
 - One transaction writes one durable database, and the temporary one beside it. A second durable one is
   `VmError::SeveralDatabasesWritten` before the first lock, because a commit of two needs a super-journal, which
-  `sqlite_pager` does not write.
+  `sqlite_pager` does not write. A database of `attach_copy` does not count here, and is committed first: until the
+  commit of the one it was copied from, nobody misses it.
 - A commit writes the durable database before the temporary one. Where the temporary one fails after that, the answer is
   `VmError::TemporaryLost`: the durable changes stay, and those of the temporary database are gone.
 - A rollback of the whole transaction ends every other running statement that used what it undid. The next step of such
