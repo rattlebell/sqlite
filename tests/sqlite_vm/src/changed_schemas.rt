@@ -1,0 +1,177 @@
+//! Which schemas a connection has to read anew behind a statement. SQLite keeps the schemas itself, and resets them
+//! where these tests are told of a change: `DBFLAG_SchemaChange`, `sqlite3ResetAllSchemasOfConnection`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{PageNumber, TextEncoding};
+use rattlebell__sqlite_vm::core::schema_changes::SchemaChanges;
+use rattlebell__sqlite_vm::{
+    ConflictClause, ConstraintKind, DatabaseId, Instruction, Program, Root, RoutineBuilder, VmError,
+};
+
+use super::stored_table::{create_table, insert, insert_and_fail, inserting_into, schema_table, StoredTable};
+use super::support::{
+    begin, commit, connect, execute, expecting, open_machine, push_fail, push_next_cookie, roll_back, roll_back_to,
+    run_program, savepoint, BROKEN, MAIN, READING, TEMPORARY,
+};
+
+pub fn run() {
+    check_who_hears_of_a_change();
+    check_what_is_a_change();
+    check_changes_that_are_undone();
+    check_a_change_of_another_connection();
+}
+
+/// The compiler hears of a change once. The connection does too, and hands the compiler what it read.
+fn check_who_hears_of_a_change() {
+    let mut schema = SchemaChanges::default();
+    let hear = |schema: &mut SchemaChanges| {
+        [schema.take_for_compiler(), schema.take_for_compiler(), schema.take_for_connection()]
+    };
+    let nobody = [false; 3];
+    let both = [true, false, true];
+    assert_eq!(hear(&mut schema), nobody);
+
+    schema.outdate();
+    assert_eq!(hear(&mut schema), both);
+    assert_eq!(hear(&mut schema), nobody);
+    schema.outdate();
+    assert!(schema.take_for_connection());
+    assert_eq!(hear(&mut schema), nobody);
+
+    // As long as the transaction that changed it lasts, what undoes the last change is one too.
+    assert!(!schema.note_undoing(0));
+    schema.note_change(3);
+    schema.note_change(5);
+    assert_eq!(hear(&mut schema), nobody);
+    for before in [0, 4] {
+        assert!(schema.note_undoing(before));
+        assert_eq!(hear(&mut schema), both);
+    }
+    assert!(!schema.note_undoing(5));
+    schema.end_transaction();
+    assert!(!schema.note_undoing(0));
+    assert_eq!(hear(&mut schema), nobody);
+}
+
+/// A program that inserts a row into each of `tables` and goes on with what `finish` writes.
+fn changing(tables: &[StoredTable], rowid: i64, finish: impl FnOnce(&mut RoutineBuilder)) -> Arc<Program> {
+    let rowids = [rowid];
+    let rows: Vec<_> = tables.iter().map(|table| (*table, &rowids[..])).collect();
+    inserting_into(&rows, finish)
+}
+
+/// The rows of a schema are a change of it where the program writes a cookie too, in whichever database.
+fn check_what_is_a_change() {
+    let (_, mut machine) = open_machine();
+    let nothing: [DatabaseId; 0] = [];
+    let [table, temporary] = [MAIN, TEMPORARY].map(|database| create_table(&mut machine, database));
+    assert_eq!(machine.take_changed_schemas(), nothing);
+
+    let [schema, temporary_schema] = [MAIN, TEMPORARY].map(schema_table);
+    let both = [MAIN, TEMPORARY];
+    let cases: [(&[StoredTable], &[DatabaseId]); 4] = [
+        (&[table], &[MAIN]),
+        (&[schema], &[MAIN]),
+        (&[schema, temporary], &[MAIN]),
+        (&[schema, temporary_schema], &both),
+    ];
+    for (rowid, (tables, changed)) in (1..).zip(cases) {
+        execute(&mut machine, changing(tables, 10 * rowid, push_next_cookie)).unwrap();
+        assert_eq!(machine.take_changed_schemas(), changed, "case {}", rowid);
+        assert_eq!(machine.take_changed_schemas(), nothing);
+
+        // As an `UPDATE sqlite_schema`, which leaves the schemas that others read as they are.
+        execute(&mut machine, changing(tables, 10 * rowid + 1, |_| {})).unwrap();
+        assert_eq!(machine.take_changed_schemas(), nothing, "case {}", rowid);
+
+        // One that could have written its cookie, and came to its end before.
+        let halting = changing(tables, 10 * rowid + 2, |routine| {
+            let end = routine.label();
+            routine.push(Instruction::Jump { to: end });
+            push_next_cookie(routine);
+            routine.place(end);
+        });
+        execute(&mut machine, halting).unwrap();
+        let schemas = tables.iter().filter(|table| table.root == PageNumber::FIRST);
+        let changed: Vec<_> = schemas.map(|table| table.database).collect();
+        assert_eq!(machine.take_changed_schemas(), changed, "case {}", rowid);
+    }
+
+    // Without a cursor on the table.
+    let clearing = changing(&[table, temporary], 100, |routine| {
+        let root = Root::Page(PageNumber::FIRST);
+        routine.push(Instruction::ClearTree { database: TEMPORARY, root, is_counted: false });
+        push_next_cookie(routine);
+    });
+    execute(&mut machine, clearing).unwrap();
+    assert_eq!(machine.take_changed_schemas(), both);
+}
+
+fn check_changes_that_are_undone() {
+    let (_, mut machine) = open_machine();
+    let nothing: [DatabaseId; 0] = [];
+    let table = create_table(&mut machine, MAIN);
+    let schema = schema_table(MAIN);
+
+    // By the statement itself.
+    let failing = changing(&[schema], 1, |routine| {
+        push_next_cookie(routine);
+        push_fail(routine, ConflictClause::Abort, ConstraintKind::Check);
+    });
+    assert_eq!(run_program(&mut machine, failing), Err(BROKEN));
+    assert_eq!(machine.take_changed_schemas(), [MAIN]);
+
+    // By what ends the transaction or goes back to a savepoint, once the change was told.
+    begin(&mut machine);
+    execute(&mut machine, changing(&[schema], 2, push_next_cookie)).unwrap();
+    assert_eq!(machine.take_changed_schemas(), [MAIN]);
+    roll_back(&mut machine);
+    assert_eq!(machine.take_changed_schemas(), [MAIN]);
+    assert_eq!(machine.take_changed_schemas(), nothing);
+
+    begin(&mut machine);
+    savepoint(&mut machine, "a");
+    execute(&mut machine, changing(&[schema], 3, push_next_cookie)).unwrap();
+    assert_eq!(machine.take_changed_schemas(), [MAIN]);
+    execute(&mut machine, insert(table, &[1])).unwrap();
+    // A statement undoes what it did itself, and no change from before.
+    let failing = insert_and_fail(table, &[2], ConflictClause::Abort);
+    assert_eq!(run_program(&mut machine, failing), Err(BROKEN));
+    assert_eq!(machine.take_changed_schemas(), nothing);
+    roll_back_to(&mut machine, "a");
+    assert_eq!(machine.take_changed_schemas(), [MAIN]);
+    commit(&mut machine).unwrap();
+
+    // Without a cookie nobody is told of a change, but whoever read the schema since has to read it anew.
+    begin(&mut machine);
+    execute(&mut machine, changing(&[schema], 4, |_| {})).unwrap();
+    assert_eq!(machine.take_changed_schemas(), nothing);
+    roll_back(&mut machine);
+    assert_eq!(machine.take_changed_schemas(), [MAIN]);
+
+    // The next transaction changed nothing yet.
+    begin(&mut machine);
+    let failing = insert_and_fail(table, &[2], ConflictClause::Abort);
+    assert_eq!(run_program(&mut machine, failing), Err(BROKEN));
+    roll_back(&mut machine);
+    assert_eq!(machine.take_changed_schemas(), nothing);
+}
+
+/// The connection hears of it once a program that was built before is refused.
+fn check_a_change_of_another_connection() {
+    let (vfs, mut machine) = open_machine();
+    create_table(&mut machine, MAIN);
+    let mut other = connect(&vfs);
+    execute(&mut other, changing(&[schema_table(MAIN)], 1, push_next_cookie)).unwrap();
+    assert_eq!(other.take_changed_schemas(), [MAIN]);
+
+    let nothing: [DatabaseId; 0] = [];
+    assert_eq!(machine.take_changed_schemas(), nothing);
+    let outdated = expecting(READING, Some(0), TextEncoding::Utf8);
+    assert_eq!(run_program(&mut machine, outdated), Err(VmError::SchemaChanged));
+    assert_eq!(machine.take_changed_schemas(), [MAIN]);
+    let built_anew = expecting(READING, Some(1), TextEncoding::Utf8);
+    execute(&mut machine, built_anew).unwrap();
+    assert_eq!(machine.take_changed_schemas(), nothing);
+}
