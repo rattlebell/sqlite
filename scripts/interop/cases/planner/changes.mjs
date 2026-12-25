@@ -1,9 +1,7 @@
-import { createPlannerCases } from '../../planner/sessions.mjs';
+import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
 
 // INSERT, UPDATE, and DELETE over one table, on both sides, with the rows of the table behind each change. NOT INDEXED
 // stands where sqlite3 would go over an index, since the choice of one is not planned yet.
-
-const clauses = ['', ' OR ABORT', ' OR ROLLBACK', ' OR FAIL', ' OR IGNORE', ' OR REPLACE'];
 
 // A table with what fills it, the columns of an INSERT, sound rows, and rows that break one or two constraints each,
 // by the name of what they break. base holds the same rows, so that each statement finds the table as the one before.
@@ -734,20 +732,4 @@ const topics = [
   },
 ];
 
-const readTable = ({ columns = '*', shown = {} }, table) =>
-{
-  return `SELECT ${shown[table] ?? columns} FROM ${table} NOT INDEXED`;
-};
-
-// The statements of a topic, with the rows behind each change. A query shows its rows itself.
-export const showTables = (topic) =>
-{
-  const reads = (topic.tables ?? ['t']).map((table) => readTable(topic, table));
-
-  return topic.statements.flatMap((sql) => (sql.startsWith('SELECT') ? [sql] : [sql, ...reads]));
-};
-
-export const plannerChangeCases = createPlannerCases(
-  0,
-  topics.map((topic) => ({ name: topic.name, statements: showTables(topic), buildSetup: () => topic.setup })),
-);
+export const plannerChangeCases = createChangeCases(topics);

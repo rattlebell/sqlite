@@ -1,3 +1,4 @@
+import { isPicked } from '../random.mjs';
 import { columnTypes, constraintNames, listTokens, newNames, writeName, writeObject } from './writing.mjs';
 
 // CREATE statements over the tables of a schema, as lists of tokens, whose texts then hold the names that ALTER TABLE
@@ -7,7 +8,7 @@ const operators = ['=', '<', 'IS NOT', '+', '||', 'AND'];
 
 const maybe = (random, tokens) =>
 {
-  return random.pickBelow(3) === 0 ? tokens : [];
+  return isPicked(random, 3) ? tokens : [];
 };
 
 const pickColumn = (random, table) =>

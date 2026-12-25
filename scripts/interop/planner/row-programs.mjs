@@ -1,4 +1,4 @@
-import { repeatByWeight } from '../random.mjs';
+import { isPicked, maybe, repeatByWeight } from '../random.mjs';
 
 // Schemas made from a seed, whose tables have triggers and foreign keys between them, and statements that change their
 // rows. A schema is { tables, setup, showsChanges, pointsByRowid }. A table is { name, columns, isKeyless, hasAlias,
@@ -12,22 +12,12 @@ import { repeatByWeight } from '../random.mjs';
 // How many rows a connection changes before its triggers rest.
 const MOST_CHANGES = 2000;
 
-const columnNames =['a', 'b', 'c', 'd'];
+const columnNames = ['a', 'b', 'c', 'd'];
 const types = ['', '', 'INTEGER', 'INT', 'TEXT', 'REAL', 'NUMERIC'];
 const values = ['NULL', '0', '1', '1', '2', '2', '3', '3', '4', '5', "'1'", "'2'", "'a'", "'A'", '1.0', '1.5'];
 const actions = ['NO ACTION', 'RESTRICT', 'SET NULL', 'SET DEFAULT', 'CASCADE', 'CASCADE', 'CASCADE'];
 const conflictActions = ['ABORT', 'ROLLBACK', 'FAIL', 'IGNORE', 'IGNORE', 'REPLACE', 'REPLACE', 'REPLACE'];
 const events = ['INSERT', 'UPDATE', 'DELETE'];
-
-const isPicked = (random, outOf) =>
-{
-  return random.pickBelow(outOf) === 0;
-};
-
-const maybe = (random, outOf, text) =>
-{
-  return isPicked(random, outOf) ? text() : '';
-};
 
 // Some of a list, and never none.
 const pickSome = (random, list) =>
@@ -37,13 +27,16 @@ const pickSome = (random, list) =>
   return some.length === 0 ? [random.pickFrom(list)] : some;
 };
 
+const writeClause = (random, outOf) =>
+{
+  return maybe(random, outOf, () => ` ON CONFLICT ${random.pickFrom(conflictActions)}`);
+};
+
 const writeColumnEnd = (random, name) =>
 {
-  const clause = () => maybe(random, 3, () => ` ON CONFLICT ${random.pickFrom(conflictActions)}`);
-
   return [
     maybe(random, 3, () => ` DEFAULT ${random.pickFrom(['1', '2', '9'])}`),
-    maybe(random, 6, () => ` NOT NULL${clause()}`),
+    maybe(random, 6, () => ` NOT NULL${writeClause(random, 3)}`),
     maybe(random, 8, () => ` CHECK (${name} IS NOT 4)`),
     maybe(random, 8, () => ' COLLATE NOCASE'),
   ].join('');
@@ -52,7 +45,7 @@ const writeColumnEnd = (random, name) =>
 // The key of a table: how its columns end, what stands behind them, and which columns it finds.
 const buildKey = (random) =>
 {
-  const clause = maybe(random, 4, () => ` ON CONFLICT ${random.pickFrom(conflictActions)}`);
+  const clause = writeClause(random, 4);
 
   return random.pickFrom([
     () => ({ alias: ` PRIMARY KEY${clause}${maybe(random, 3, () => ' AUTOINCREMENT')}`, keys: [['a']] }),
@@ -69,7 +62,7 @@ const buildTable = (random, name) =>
   const key = buildKey(random);
   // Left out until the planner scans an index: a second one of a table WITHOUT ROWID, which SQLite scans in its place.
   const isUnique = key.options === undefined && !key.keys[0].includes('b') && isPicked(random, 2);
-  const clause = maybe(random, 4, () => ` ON CONFLICT ${random.pickFrom(conflictActions)}`);
+  const clause = writeClause(random, 4);
   const hasAlias = key.alias !== undefined;
   const keys = [...key.keys, ...(isUnique ? [['b']] : [])];
 
@@ -116,8 +109,8 @@ const writeForeignKey = (random, table, parent) =>
 
   return [
     `FOREIGN KEY (${child.join(', ')}) REFERENCES ${parent.name}(${parent.columns.join(', ')})`,
-    maybe(random, 1, () => ` ON DELETE ${random.pickFrom(actions)}`),
-    maybe(random, 1, () => ` ON UPDATE ${random.pickFrom(actions)}`),
+    maybe(random, 2, () => ` ON DELETE ${random.pickFrom(actions)}`),
+    maybe(random, 2, () => ` ON UPDATE ${random.pickFrom(actions)}`),
     random.pickFrom(['', '', ' DEFERRABLE INITIALLY DEFERRED', ' DEFERRABLE INITIALLY IMMEDIATE']),
   ].join('');
 };
@@ -152,7 +145,7 @@ const writeWhere = (random, table, given) =>
   return isPicked(random, 5) ? '' : ` WHERE ${writeCondition(random, table, given)}`;
 };
 
-const writeClause = (random) =>
+const writeAlternative = (random) =>
 {
   return maybe(random, 2, () => ` OR ${random.pickFrom(conflictActions)}`);
 };
@@ -167,7 +160,7 @@ const writeKeyValue = (random, table, column, given) =>
 
 const writeInsert = (random, { tables, table = random.pickFrom(tables), given }) =>
 {
-  const into = `INSERT${writeClause(random)} INTO ${table.name}`;
+  const into = `INSERT${writeAlternative(random)} INTO ${table.name}`;
   const columns = isPicked(random, 4) ? pickSome(random, columnNames) : columnNames;
   const names = `(${columns.join(', ')})`;
 
@@ -206,7 +199,7 @@ const writeUpdate = (random, { tables, table = random.pickFrom(tables), given })
   const assignments = Array.from({ length: 1 + random.pickBelow(2) }, () => writeAssignment(random, table, given));
   const where = writeWhere(random, table, given);
 
-  return `UPDATE${writeClause(random)} ${table.name} SET ${assignments.join(', ')}${where}`;
+  return `UPDATE${writeAlternative(random)} ${table.name} SET ${assignments.join(', ')}${where}`;
 };
 
 const writeDelete = (random, { tables, table = random.pickFrom(tables), given }) =>
@@ -263,7 +256,7 @@ const writeFirstRows = (random, table) =>
   return `INSERT OR IGNORE INTO ${table.name} VALUES ${rows.join(', ')}`;
 };
 
-export const buildProgramSchema =(random) =>
+export const buildProgramSchema = (random) =>
 {
   const tables = Array.from({ length: 2 + random.pickBelow(3) }, (_, i) => buildTable(random, `t${i}`));
   // EXPLAIN QUERY PLAN sets changes() back in sqlite3, so that a schema shows either the one or the other.
