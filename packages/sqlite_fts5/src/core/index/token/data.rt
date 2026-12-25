@@ -1,0 +1,206 @@
+#![dialect(Rust)]
+
+//! The rows of every term that equals a token up to its first NUL, for a table with the option `tokendata`.
+
+use crate::core::declaration::Detail;
+use crate::core::failure::{Corruption, Failure};
+use crate::core::index::entries::{ColumnFilter, EntryReader};
+use crate::core::index::keys::{key, MAIN_INDEX};
+use crate::core::index::merged::MergedReader;
+use crate::core::index::segment_reader::{Seek, SegmentReader};
+use crate::core::index::structure::Segment;
+use crate::core::index::token::map::TokenMap;
+use crate::core::index::tombstones::Tombstones;
+use crate::core::index::view::IndexView;
+use crate::core::position::{Position, PositionReader, PositionWriter};
+use crate::core::store::IndexStore;
+
+/// Stands on a row that holds one of the terms, or at the end, in ascending order. An `Fts5Iter` with an
+/// `Fts5TokenDataIter`.
+#[derive(Debug, Clone)]
+pub struct TokenDataReader {
+    detail: Detail,
+    /// Whether the readers stop at rows that have their term in other columns alone.
+    has_other_rows: bool,
+    /// A reader for each term, in the order of the terms.
+    readers: Vec<EntryReader>,
+    rowid: Option<i64>,
+    /// The places of all terms in the row.
+    list: Vec<u8>,
+    tokens: TokenMap,
+}
+
+impl TokenDataReader {
+    /// Finds the terms for `token` in the segments. It does not look at what waits in memory. Terms that take more
+    /// memory than a `TokenMap` gives them are `Failure::Full`. `fts5SetupTokendataIter`.
+    pub fn open(
+        store: &mut dyn IndexStore,
+        view: &IndexView<'_>,
+        token: &[u8],
+        filter: &ColumnFilter,
+        tombstones: &mut Tombstones,
+    ) -> Result<TokenDataReader, Failure> {
+        let mut tokens = TokenMap::default();
+        let mut readers = Vec::new();
+        for of_term in find_terms(store, view, &key(MAIN_INDEX, token), &mut tokens)? {
+            let merged = MergedReader::of_readers(store, of_term, true, tombstones)?;
+            // SQLite notes the term of a row before it passes over the row for its columns, and which of two terms at
+            // one place is found depends on all that is noted.
+            readers.push(EntryReader::new(store, merged, filter.keeping_other_rows(), tombstones)?);
+        }
+        let detail = view.definition.detail;
+        let has_other_rows = filter.is_on();
+        let mut reader = TokenDataReader { detail, has_other_rows, readers, rowid: None, list: Vec::new(), tokens };
+        reader.join_row();
+        reader.go_to_match(store, tombstones)?;
+        Ok(reader)
+    }
+
+    /// Goes to the next row, or to the first one at or behind `from`, but at least to the next one.
+    pub fn next(
+        &mut self,
+        store: &mut dyn IndexStore,
+        tombstones: &mut Tombstones,
+        from: Option<i64>,
+    ) -> Result<(), Failure> {
+        self.step(store, tombstones, from)?;
+        self.go_to_match(store, tombstones)
+    }
+
+    /// Goes on from a row that has the terms in other columns alone.
+    fn go_to_match(&mut self, store: &mut dyn IndexStore, tombstones: &mut Tombstones) -> Result<(), Failure> {
+        while self.has_other_rows && self.rowid.is_some() && self.list.is_empty() {
+            self.step(store, tombstones, None)?;
+        }
+        Ok(())
+    }
+
+    /// Moves the readers that stand on the row, and with `from` those before it. `fts5TokendataIterNext`.
+    fn step(
+        &mut self,
+        store: &mut dyn IndexStore,
+        tombstones: &mut Tombstones,
+        from: Option<i64>,
+    ) -> Result<(), Failure> {
+        let current = self.rowid;
+        for reader in &mut self.readers {
+            let is_on_row = reader.rowid() == current;
+            let is_before = reader.rowid().zip(from).is_some_and(|(rowid, from)| rowid < from);
+            if !is_on_row && !is_before {
+                continue;
+            }
+            if let Err(failure) = reader.next(store, tombstones, from) {
+                self.readers.clear();
+                self.join_row();
+                return Err(failure);
+            }
+        }
+        self.join_row();
+        Ok(())
+    }
+
+    /// The row, or `None` at the end and after a failure.
+    pub fn rowid(&self) -> Option<i64> {
+        self.rowid
+    }
+
+    /// The places of the terms in the row, or with `detail=column` its columns.
+    pub fn list(&self) -> &[u8] {
+        &self.list
+    }
+
+    /// The term at a place of a row that it came to since the places were forgotten.
+    pub fn token_at(&self, rowid: i64, place: Position) -> Option<&[u8]> {
+        self.tokens.token_at(rowid, place)
+    }
+
+    /// Notes that one of the terms stands at a place, and nothing for another token.
+    /// `sqlite3Fts5IndexIterWriteTokendata`.
+    pub fn note_token(&mut self, rowid: i64, place: Position, token: &[u8]) {
+        if let Some(number) = self.tokens.number_of(token) {
+            self.tokens.note(rowid, Some(place), number);
+        }
+    }
+
+    /// Forgets which term stands where in the rows it came to. `sqlite3Fts5IndexIterClearTokendata`.
+    pub fn forget_places(&mut self) {
+        self.tokens.clear_places();
+    }
+
+    /// Finds the first of the rows the readers stand on, and joins its lists. `fts5IterSetOutputsTokendata`.
+    fn join_row(&mut self) {
+        self.list.clear();
+        self.rowid = self.readers.iter().filter_map(EntryReader::rowid).min();
+        let Some(rowid) = self.rowid.filter(|_| self.detail != Detail::None) else { return };
+        let on_row = self.readers.iter().enumerate().filter(|(_, reader)| reader.rowid() == Some(rowid));
+        let on_row: Vec<(usize, &EntryReader)> = on_row.collect();
+        let is_full = self.detail == Detail::Full;
+        if let [(number, reader)] = on_row[..] {
+            self.list.extend_from_slice(reader.list());
+            if is_full {
+                self.tokens.note(rowid, None, number);
+            }
+            return;
+        }
+        let mut places: Vec<(Position, usize)> = Vec::new();
+        for (number, reader) in on_row {
+            places.extend(PositionReader::new(reader.list()).map(|position| (position, number)));
+        }
+        places.sort();
+        let mut writer = PositionWriter::new();
+        for (position, number) in places {
+            writer.append(position, &mut self.list);
+            if is_full {
+                self.tokens.note(rowid, Some(position), number);
+            }
+        }
+    }
+}
+
+/// Adds each term that equals `wanted` up to its first NUL to `tokens`, without the byte of the index, and gives for
+/// each the readers that stand on it, that of the newest segment first.
+///
+/// The term stands in `tokens` alone, where SQLite has it in each reader too, and gives it to one that is at its end
+/// already (`fts5TokendataSetTermIfEof`).
+fn find_terms(
+    store: &mut dyn IndexStore,
+    view: &IndexView<'_>,
+    wanted: &[u8],
+    tokens: &mut TokenMap,
+) -> Result<Vec<Vec<SegmentReader>>, Failure> {
+    let only_wanted = |reader: SegmentReader| {
+        Some(reader).filter(|reader| !reader.is_at_end() && is_wanted(reader.term(), wanted))
+    };
+    // The segments with the reader of each on its next term, if it has one.
+    let mut segments: Vec<(&Segment, Option<SegmentReader>)> = Vec::new();
+    for segment in view.structure.newest_first() {
+        let reader = SegmentReader::at_term(store, view, segment, wanted, Seek::OneFrom)?;
+        segments.push((segment, only_wanted(reader)));
+    }
+    let mut found = Vec::new();
+    while let Some(term) = segments.iter().filter_map(|(_, next)| next.as_ref()).map(SegmentReader::term).min() {
+        let token = &term[1..];
+        // In a damaged segment the way to the next term can lead back.
+        if tokens.last_token().is_some_and(|last| last >= token) {
+            return Err(Corruption::Index.into());
+        }
+        tokens.add_token(token)?;
+        let mut on_term = Vec::new();
+        for (segment, next) in &mut segments {
+            if next.as_ref().is_none_or(|reader| reader.term().get(1..) != tokens.last_token()) {
+                continue;
+            }
+            let Some(mut reader) = next.take() else { continue };
+            *next = only_wanted(reader.at_next_term(store, view, segment)?);
+            reader.drop_term();
+            on_term.push(reader);
+        }
+        found.push(on_term);
+    }
+    Ok(found)
+}
+
+/// Whether a term is `wanted` with nothing or a NUL behind it. `fts5IsTokendataPrefix`.
+fn is_wanted(term: &[u8], wanted: &[u8]) -> bool {
+    term.strip_prefix(wanted).is_some_and(|data| data.first().is_none_or(|byte| *byte == 0))
+}

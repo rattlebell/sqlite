@@ -1,0 +1,247 @@
+//! What a small file can ask for: the work and the memory of a walk, a merge, and a query stay near its size.
+
+use std::collections::BTreeMap;
+
+use rattlebell__sqlite_format::Varint;
+use rattlebell__sqlite_fts5::core::failure::{Corruption, Failure};
+use rattlebell__sqlite_fts5::core::index::keys::shared_length;
+use rattlebell__sqlite_fts5::core::index::leaf::{Leaf, HEADER_LENGTH};
+use rattlebell__sqlite_fts5::core::index::segment_reader::{Seek, SegmentReader};
+use rattlebell__sqlite_fts5::core::index::term::matches::TermQuery;
+use rattlebell__sqlite_fts5::core::position::Position;
+use rattlebell__sqlite_fts5::core::settings::Settings;
+use rattlebell__sqlite_fts5::core::store::IndexedLeaf;
+
+use crate::support::definitions::definition_of;
+use crate::support::index::{levels, TestIndex};
+use crate::support::store::{leaf, leaf_block, segment, MemoryStore};
+use crate::support::table::TestTable;
+
+pub fn run() {
+    check_overlapping_lists();
+    check_list_ends();
+    check_lists_over_terms();
+    check_terms_without_rows();
+    check_terms_in_the_footer();
+    check_ways_back();
+    check_shared_leaves();
+    check_long_terms();
+}
+
+/// A leaf with its key in `_idx`, or without one where no term begins on it.
+type KeyedLeaf = (Option<Vec<u8>>, Vec<u8>);
+
+/// A table whose index has so many segments, each with these leaves.
+fn table_of(arguments: &str, segment_count: u32, leaves: &[KeyedLeaf]) -> TestTable {
+    let segments: Vec<(u32, u32)> = (1..=segment_count).map(|id| (id, leaves.len() as u32)).collect();
+    let mut store = MemoryStore::default();
+    levels(&[(0, &segments)]).save(&mut store).unwrap();
+    for (id, _) in segments {
+        for (number, (key, block)) in (1..).zip(leaves) {
+            store.blocks.insert(leaf_block(id, number), block.clone());
+            if let Some(key) = key {
+                let indexed = IndexedLeaf { leaf: Some(leaf(number)), has_doclist_index: false };
+                store.leaves.insert((segment(id), key.clone()), indexed);
+            }
+        }
+    }
+    let index = TestIndex::new(definition_of(arguments)).with_store(store).unwrap();
+    TestTable::of_rows(index, BTreeMap::new())
+}
+
+/// A leaf that begins with the first of these terms. Behind each stands its doclist.
+fn leaf_of(terms: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) -> Vec<u8> {
+    let (mut content, mut offsets, mut last) = (Vec::new(), Vec::new(), Vec::new());
+    for (term, doclist) in terms {
+        let shared = shared_length(&last, &term);
+        offsets.push(HEADER_LENGTH + content.len());
+        if offsets.len() > 1 {
+            Varint::append(shared as u64, &mut content);
+        }
+        Varint::append((term.len() - shared) as u64, &mut content);
+        content.extend([&term[shared..], &doclist].concat());
+        last = term;
+    }
+    Leaf::assemble(None, &content, &offsets).unwrap()
+}
+
+/// The number of the damaged leaf that a call came to.
+fn damaged_leaf<T>(answer: Result<T, Failure>) -> u32 {
+    match answer {
+        Err(Failure::Corrupt(Corruption::Leaf { leaf, .. })) => leaf,
+        Err(failure) => panic!("another failure: {:?}", failure),
+        Ok(_) => panic!("no failure"),
+    }
+}
+
+/// The damaged leaves that a merge, the check, a reader that goes over the first list unread, and each of the queries
+/// come to.
+fn damaged_leaves(table: &mut TestTable, queries: &[TermQuery<'_>]) -> Vec<u32> {
+    let passed = table.index.read(|store, view| {
+        let first = &view.structure.levels[0].segments[0];
+        SegmentReader::at_start(store, first, view.definition.detail)?.next(store)
+    });
+    let merged = table.clone().optimize();
+    let mut found = vec![damaged_leaf(merged), damaged_leaf(table.check(None)), damaged_leaf(passed)];
+    found.extend(queries.iter().map(|query| damaged_leaf(table.index.rows(query))));
+    found
+}
+
+/// Leaves with the term `a`, of which each begins with a row, and each row has a position list up to the end of the
+/// last leaf. SQLite reads every leaf once for each row before it.
+fn check_overlapping_lists() {
+    const LEAF_COUNT: u32 = 50;
+    // The leaves have a header of 4 bytes, a rowid of 1, the header of the list with 2, and 40 bytes of the list.
+    let leaf_with_row = |number: u32| {
+        let mut row = vec![number as u8];
+        Varint::append(u64::from(40 + (LEAF_COUNT - number) * 43) * 2, &mut row);
+        row.extend([3; 40]);
+        match number {
+            1 => (Some(Vec::new()), leaf_of([(b"0a".to_vec(), row)])),
+            _ => (None, Leaf::assemble(Some(HEADER_LENGTH), &row, &[]).unwrap()),
+        }
+    };
+    let leaves: Vec<KeyedLeaf> = (1..=LEAF_COUNT).map(leaf_with_row).collect();
+    let mut table = table_of("a|prefix=2", 2, &leaves);
+    let query = TermQuery { token: b"a", ..TermQuery::default() };
+    // The list of the last row is sound, and that of the one before is not.
+    let descending = TermQuery { is_descending: true, ..query };
+    let found = damaged_leaves(&mut table, &[query, TermQuery { is_prefix: true, ..query }, descending]);
+    assert_eq!(found, [2, 2, 2, 2, 2, LEAF_COUNT]);
+    // The way to a later row.
+    let jumped = table.index.read(|store, view| {
+        let first = &view.structure.levels[0].segments[0];
+        SegmentReader::at_term(store, view, first, b"0a", Seek::Term)?.next_from(store, 9)
+    });
+    assert_eq!(damaged_leaf(jumped), 2);
+}
+
+/// A list ends right before the first row of a later leaf, or before its first term where no row stands before that.
+fn check_list_ends() {
+    // Two bytes of the list stand on the first leaf, and two on the second one.
+    let row = Leaf::assemble(Some(6), &[3, 3, 8, 2, 2], &[]).unwrap();
+    let term = Leaf::assemble(None, &[3, 3, 2, b'0', b'b', 8, 2, 2], &[6]).unwrap();
+    for (second, row_count) in [(row, 2), (term, 1)] {
+        for (length, is_sound) in [(4, true), (5, false)] {
+            let first = leaf_of([(b"0a".to_vec(), vec![1, length * 2, 3, 3])]);
+            let mut table = table_of("a", 1, &[(Some(Vec::new()), first), (None, second.clone())]);
+            let rows = table.index.rows(&TermQuery { token: b"a", ..TermQuery::default() });
+            if is_sound {
+                assert_eq!(rows.map(|rows| rows.len()), Ok(row_count));
+            } else {
+                assert_eq!(damaged_leaf(rows), 2);
+            }
+        }
+    }
+}
+
+/// Each of many terms on one leaf has a list over all the terms behind it and over the next leaf, so that each reader
+/// of a query with `tokendata` would keep a copy of both.
+fn check_lists_over_terms() {
+    const TERM_COUNT: u16 = 2000;
+    const LIST_LENGTH: usize = 40_000;
+    let mut doclist = vec![1];
+    Varint::append(LIST_LENGTH as u64 * 2, &mut doclist);
+    let term = |number: u16| [b"0a\0", &number.to_be_bytes()[..]].concat();
+    let first = leaf_of((0..TERM_COUNT).map(|number| (term(number), doclist.clone())));
+    let second = Leaf::assemble(None, &[3; LIST_LENGTH], &[]).unwrap();
+    let mut table = table_of("a|tokendata=1", 2, &[(Some(Vec::new()), first), (None, second)]);
+    let query = TermQuery { token: b"a", ..TermQuery::default() };
+    let one_term = TermQuery { token: b"a\0\0\0", ignores_token_data: true, ..query };
+    let queries = [
+        query,
+        TermQuery { is_prefix: true, ..query },
+        one_term,
+        TermQuery { is_descending: true, ..one_term },
+    ];
+    assert_eq!(damaged_leaves(&mut table, &queries), [1; 7]);
+    // The list of the last term goes on on the next leaf.
+    let last = term(TERM_COUNT - 1);
+    let rows = table.index.rows(&TermQuery { token: &last[1..], ..one_term }).unwrap();
+    assert_eq!(rows.iter().map(|(rowid, list)| (*rowid, list.len())).collect::<Vec<_>>(), [(1, LIST_LENGTH)]);
+}
+
+/// A term that ends with the content, although the next one begins within it, would have its rows on the next leaf. So
+/// many terms could share the rows of one leaf.
+fn check_terms_without_rows() {
+    // The first term is `0a`, a NUL, and all that stands behind it, which is the second one.
+    let first = Leaf::assemble(None, &[7, b'0', b'a', 0, 3, 2, b'x', b'y'], &[4, 8]).unwrap();
+    for detail in ["full", "column", "none"] {
+        let second = Leaf::assemble(Some(4), if detail == "none" { &[1] } else { &[1, 2, 3] }, &[]).unwrap();
+        let arguments = format!("a|tokendata=1|detail={}", detail);
+        let mut table = table_of(&arguments, 2, &[(Some(Vec::new()), first.clone()), (None, second)]);
+        let query = TermQuery { token: b"a", ..TermQuery::default() };
+        let queries = [query, TermQuery { is_prefix: true, ..query }];
+        assert_eq!(damaged_leaves(&mut table, &queries), [1; 5], "{}", detail);
+        let last = TermQuery { token: b"a\0xy", ignores_token_data: true, ..query };
+        assert_eq!(table.index.rows(&last).map(|rows| rows.len()), Ok(1));
+    }
+}
+
+/// The same for terms that stand in the footer, behind the content of their leaf.
+fn check_terms_in_the_footer() {
+    // The places of the terms behind the header, each but the first from the one before, and the last one of nothing.
+    let places = [9, 6, 4, 4, 5];
+    // Behind each term stands a byte more, which would be its doclist.
+    let terms = [&[4, b'0', b'a', 0, 1, 0][..], &[3, 1, 2, 0], &[3, 1, 3, 0], &[1, 1, b'b', 0, 0, 0]].concat();
+    let first = [&[0, 0, 0, 4][..], &places, &terms].concat();
+    let second = Leaf::assemble(Some(4), &[1, 2, 3, 2, b'0', b'c', 1, 2, 3], &[7]).unwrap();
+    let leaves = [(Some(Vec::new()), first), (Some(b"0c".to_vec()), second)];
+    let mut table = table_of("a|tokendata=1", 1, &leaves);
+    let query = TermQuery { token: b"a", ..TermQuery::default() };
+    for query in [query, TermQuery { token: b"a\0\x02", ignores_token_data: true, ..query }] {
+        assert_eq!(damaged_leaf(table.index.rows(&query)), 1, "{:?}", query);
+    }
+}
+
+/// Terms that stand on two leaves in turn, with a key for each that leads to the leaf of the next one. Each reader of a
+/// query with `tokendata` would keep a leaf of its own.
+fn check_ways_back() {
+    let term = |number: u8| vec![b'0', b'a', 0, number];
+    let leaf_from = |first: u8| leaf_of((first..=20).step_by(2).map(|number| (term(number), vec![1, 2, 3])));
+    let mut table = table_of("a|tokendata=1", 1, &[(Some(Vec::new()), leaf_from(1)), (None, leaf_from(2))]);
+    for number in 1..=20 {
+        let next = leaf(1 + u32::from(number) % 2);
+        let indexed = IndexedLeaf { leaf: Some(next), has_doclist_index: false };
+        table.index.store.leaves.insert((segment(1), term(number)), indexed);
+    }
+    assert_eq!(damaged_leaf(table.index.rows(&TermQuery { token: b"a", ..TermQuery::default() })), 1);
+}
+
+/// A query in a table with `tokendata` keeps a reader on each of its terms. Those on one leaf read it once.
+fn check_shared_leaves() {
+    const TERM_COUNT: u32 = 3000;
+    let mut table = TestTable::new(TestIndex::new(definition_of("a|tokendata=1")), Settings::default());
+    for number in 0..TERM_COUNT {
+        let token = [b"a\0", &number.to_be_bytes()[2..]].concat();
+        table.index.pending.add_token(&[], &token, i64::from(number), Some(Position::default()));
+    }
+    table.commit().unwrap();
+
+    let mut index = table.index.with_store(table.index.store.clone()).unwrap();
+    let leaf_count = index.structure.levels[0].segments[0].leaf_count();
+    assert!((4..20).contains(&leaf_count), "{}", leaf_count);
+    index.store.read_count = 0;
+    let rows = index.rows(&TermQuery { token: b"a", ..TermQuery::default() });
+    assert_eq!(rows.map(|rows| rows.len()), Ok(TERM_COUNT as usize));
+    // The last term of each leaf but the last one looks for more of its rows on the leaf behind.
+    assert_eq!(index.store.read_count, 2 * leaf_count - 1);
+}
+
+/// The terms of a leaf share a start of 32,000 bytes, which stands there once. In full they take 96 MB, so that those
+/// of three leaves are too many for a query that holds them, with `tokendata` or to say which token stands where.
+fn check_long_terms() {
+    const TERM_COUNT: u16 = 3000;
+    let start = |number: u8| [b"0a\0", &[number][..], &[b'x'; 32_000]].concat();
+    let long_leaf = |number: u8| {
+        let term = |last: u16| ([&start(number)[..], &last.to_be_bytes()].concat(), vec![1, 2, 2]);
+        let key = if number == 1 { Vec::new() } else { start(number)[..4].to_vec() };
+        (Some(key), leaf_of((0..TERM_COUNT).map(term)))
+    };
+    let leaves: Vec<KeyedLeaf> = (1..=3).map(long_leaf).collect();
+    let mut table = table_of("a|tokendata=1", 1, &leaves);
+    let query = TermQuery { token: b"a", ..TermQuery::default() };
+    assert_eq!(table.index.rows(&query), Err(Failure::Full));
+    let prefix = TermQuery { is_prefix: true, finds_instance_tokens: true, ..query };
+    assert_eq!(table.index.rows(&prefix), Err(Failure::Full));
+}

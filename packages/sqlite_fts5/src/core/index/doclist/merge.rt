@@ -1,0 +1,208 @@
+#![dialect(Rust)]
+
+//! One doclist out of the doclists of many terms, for a prefix that no index answers.
+
+use rattlebell__sqlite_format::Varint;
+
+use crate::core::declaration::Detail;
+use crate::core::failure::Corruption;
+use crate::core::index::entry::{Entries, EntryHeader};
+use crate::core::position::{Position, PositionReader, PositionWriter};
+
+/// How many doclists are merged into another one at once. With `detail=none` it is one. `FTS5_MERGE_NLIST` less one.
+const MERGE_WIDTH: usize = 15;
+
+/// Takes the rows of one term after the other and makes one doclist of them. `PrefixSetupCtx`.
+///
+/// It keeps finished doclists by their size, as the digits of a number: once as many of a size are there as are merged
+/// at once, they become one of the next size. So each row is copied as many times as there are sizes.
+#[derive(Debug, Clone)]
+pub struct DoclistMerger {
+    detail: Detail,
+    /// The doclist that still grows, and its last row.
+    doclist: Vec<u8>,
+    last_rowid: i64,
+    finished: Vec<Vec<Vec<u8>>>,
+}
+
+impl DoclistMerger {
+    /// One without a row.
+    pub fn new(detail: Detail) -> DoclistMerger {
+        DoclistMerger { detail, doclist: Vec::new(), last_rowid: 0, finished: Vec::new() }
+    }
+
+    /// Takes the next row of a term, or the first one of the next term. `prefixIterSetupCb`, `fts5AppendPoslist`,
+    /// `fts5AppendRowid`.
+    pub fn add(&mut self, rowid: i64, list: &[u8]) -> Result<(), Corruption> {
+        if rowid <= self.last_rowid && !self.doclist.is_empty() {
+            self.finish_doclist()?;
+            self.last_rowid = 0;
+        }
+        append_rowid(rowid, &mut self.last_rowid, &mut self.doclist);
+        if self.detail != Detail::None {
+            append_list(list, self.detail, &mut self.doclist);
+        }
+        Ok(())
+    }
+
+    /// The doclist of all rows. `fts5SetupPrefixIter`.
+    pub fn finish(mut self) -> Result<Vec<u8>, Corruption> {
+        for others in std::mem::take(&mut self.finished) {
+            self.merge(&others)?;
+        }
+        Ok(self.doclist)
+    }
+
+    /// Puts the doclist to the finished ones and begins a new one.
+    fn finish_doclist(&mut self) -> Result<(), Corruption> {
+        let width = if self.detail == Detail::None { 1 } else { MERGE_WIDTH };
+        let mut size = 0;
+        loop {
+            if self.finished.len() == size {
+                self.finished.push(Vec::new());
+            }
+            if self.finished[size].len() < width {
+                self.finished[size].push(std::mem::take(&mut self.doclist));
+                return Ok(());
+            }
+            let others = std::mem::take(&mut self.finished[size]);
+            self.merge(&others)?;
+            size += 1;
+        }
+    }
+
+    fn merge(&mut self, others: &[Vec<u8>]) -> Result<(), Corruption> {
+        if others.is_empty() {
+            return Ok(());
+        }
+        self.doclist = match self.detail {
+            Detail::None => merge_rowids(&self.doclist, &others[0]),
+            detail => merge_doclists(&self.doclist, others, detail)?,
+        };
+        Ok(())
+    }
+}
+
+/// `fts5MergeAppendDocid`.
+fn append_rowid(rowid: i64, last_rowid: &mut i64, doclist: &mut Vec<u8>) {
+    Varint::append((rowid as u64).wrapping_sub(*last_rowid as u64), doclist);
+    *last_rowid = rowid;
+}
+
+fn append_list(list: &[u8], detail: Detail, doclist: &mut Vec<u8>) {
+    EntryHeader::append(list.len(), false, detail, doclist);
+    doclist.extend_from_slice(list);
+}
+
+/// Merges two lists of rowids. `fts5MergeRowidLists`.
+fn merge_rowids(one: &[u8], other: &[u8]) -> Vec<u8> {
+    let rowids = |doclist| Entries::new(doclist, Detail::None).map(|entry| entry.rowid);
+    let (mut one, mut other) = (rowids(one), rowids(other));
+    let (mut left, mut right) = (one.next(), other.next());
+    let mut merged = Vec::new();
+    let mut last_rowid = 0;
+    while let Some(rowid) = left.into_iter().chain(right).min() {
+        append_rowid(rowid, &mut last_rowid, &mut merged);
+        if left == Some(rowid) {
+            left = one.next();
+        }
+        if right == Some(rowid) {
+            right = other.next();
+        }
+    }
+    merged
+}
+
+/// A row of a doclist that a `DoclistMerger` made, with what stands behind it. `Fts5DoclistIter`.
+struct MergedRow<'a> {
+    /// The place of the doclist among those that are merged.
+    doclist: usize,
+    rowid: i64,
+    list: &'a [u8],
+    rest: Entries<'a>,
+}
+
+impl<'a> MergedRow<'a> {
+    /// The next row of the doclist with this place. `fts5DoclistIterNext`.
+    fn next(doclist: usize, mut rest: Entries<'a>) -> Option<MergedRow<'a>> {
+        rest.next().map(|entry| MergedRow { doclist, rowid: entry.rowid, list: entry.list, rest })
+    }
+}
+
+/// Merges `others` into the doclist `first`. `fts5MergePrefixLists`.
+///
+/// Which of two rows, and of two places, goes first where they are equal is that of SQLite, since a place that a
+/// list holds twice, as a tokenizer with doubled synonyms makes it, stays doubled in the last of the lists alone.
+fn merge_doclists(first: &[u8], others: &[Vec<u8>], detail: Detail) -> Result<Vec<u8>, Corruption> {
+    let mut rows = Vec::new();
+    insert_row(MergedRow::next(others.len(), Entries::new(first, detail)), &mut rows);
+    for (number, doclist) in others.iter().enumerate() {
+        insert_row(MergedRow::next(number, Entries::new(doclist, detail)), &mut rows);
+    }
+    let mut merged = Vec::new();
+    let mut last_rowid = 0;
+    while let Some(row) = rows.first() {
+        let rowid = row.rowid;
+        append_rowid(rowid, &mut last_rowid, &mut merged);
+        let count = rows.iter().take_while(|row| row.rowid == rowid).count();
+        let mut done: Vec<MergedRow<'_>> = rows.drain(..count).collect();
+        if let [row] = &done[..] {
+            append_list(row.list, detail, &mut merged);
+        } else {
+            append_list(&merge_lists(&done)?, detail, &mut merged);
+        }
+        done.sort_by_key(|row| row.doclist);
+        for MergedRow { doclist, rest, .. } in done {
+            insert_row(MergedRow::next(doclist, rest), &mut rows);
+        }
+    }
+    Ok(merged)
+}
+
+/// `fts5PrefixMergerInsertByRowid`.
+fn insert_row<'a>(row: Option<MergedRow<'a>>, rows: &mut Vec<MergedRow<'a>>) {
+    if let Some(row) = row {
+        rows.insert(rows.partition_point(|other| other.rowid < row.rowid), row);
+    }
+}
+
+/// A place of a position list, with a reader of what stands behind it.
+type NextPlace<'a> = (Position, PositionReader<'a>);
+
+/// The places of at least two position lists of one row, each once.
+fn merge_lists(rows: &[MergedRow<'_>]) -> Result<Vec<u8>, Corruption> {
+    let mut places: Vec<NextPlace<'_>> = Vec::new();
+    for row in rows {
+        insert_place(PositionReader::new(row.list), &mut places);
+    }
+    // Every list begins with a place.
+    if places.len() < 2 {
+        return Err(Corruption::Index);
+    }
+    let mut merged = Vec::new();
+    let mut writer = PositionWriter::new();
+    let mut last = None;
+    while places.len() > 1 {
+        let (position, reader) = places.remove(0);
+        if last != Some(position) {
+            writer.append(position, &mut merged);
+            last = Some(position);
+        }
+        insert_place(reader, &mut places);
+    }
+    if let Some((position, reader)) = places.pop() {
+        if last != Some(position) {
+            writer.append(position, &mut merged);
+        }
+        // The rest counts from the last place, so it can stay as it is.
+        merged.extend_from_slice(reader.rest());
+    }
+    Ok(merged)
+}
+
+/// Reads the next place and puts it where it belongs. `fts5PrefixMergerInsertByPosition`.
+fn insert_place<'a>(mut reader: PositionReader<'a>, places: &mut Vec<NextPlace<'a>>) {
+    if let Some(position) = reader.next() {
+        places.insert(places.partition_point(|(other, _)| *other < position), (position, reader));
+    }
+}

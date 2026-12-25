@@ -1,0 +1,317 @@
+#![dialect(Rust)]
+
+//! Secure delete: the entry of a deleted row goes out of its segment at once, so that no block holds it any more.
+
+use rattlebell__sqlite_format::Varint;
+
+use crate::core::declaration::{Detail, TableDefinition};
+use crate::core::failure::{Corruption, Failure};
+use crate::core::index::entry::EntryHeader;
+use crate::core::index::leaf::{Leaf, HEADER_LENGTH};
+use crate::core::index::merged::{MergedReader, Terms};
+use crate::core::index::segment_reader::{SegmentReader, SourceSegment, TermPlace};
+use crate::core::index::structure::Structure;
+use crate::core::index::tombstones::Tombstones;
+use crate::core::index::view::IndexView;
+use crate::core::settings::FileVersion;
+use crate::core::store::{BlockId, IndexStore, LeafNumber};
+
+/// Takes the entry of a row out of the doclist of a term, in the blocks of the segment that has it. `key` is the term
+/// with the byte of its index in front. `fts5FlushSecureDelete`.
+///
+/// Where the newest segment with the row deletes it from older ones too, that stays, without the positions. The first
+/// call on a file of version 4 notes version 5 and counts the cookie up; the caller writes the structure.
+pub fn delete_entry(
+    store: &mut dyn IndexStore,
+    structure: &mut Structure,
+    definition: &TableDefinition,
+    version: &mut FileVersion,
+    key: &[u8],
+    rowid: i64,
+) -> Result<(), Failure> {
+    if *version != FileVersion::Five {
+        store.require_secure_delete()?;
+        structure.cookie = structure.cookie.wrapping_add(1);
+        *version = FileVersion::Five;
+    }
+    let view = IndexView { structure, pending: None, definition, version: *version };
+    let mut tombstones = Tombstones::new();
+    let terms = Terms::One { term: key, is_descending: false };
+    let mut merged = MergedReader::open(store, &view, terms, false, &mut tombstones)?;
+    if merged.current().is_some_and(|reader| reader.rowid() < rowid) {
+        merged.next(store, &mut tombstones, Some(rowid))?;
+    }
+    let Some(reader) = merged.current_mut().filter(|reader| reader.rowid() == rowid) else { return Ok(()) };
+    // Finds a position list that is shorter than its header says.
+    reader.for_each_chunk(store, &mut |_, _| Ok(()))?;
+    match Entry::of(reader) {
+        Some(entry) => entry.remove(store, definition.detail),
+        None => Ok(()),
+    }
+}
+
+/// The entry that a reader stands on, with the leaf it begins on and the place of its term.
+struct Entry<'a> {
+    reader: &'a SegmentReader,
+    segment: SourceSegment,
+    leaf: &'a Leaf,
+    number: LeafNumber,
+    term: TermPlace,
+}
+
+/// Where an entry stands on its leaf.
+struct Place {
+    /// Where the way from the rowid before begins, or on a new leaf the rowid itself.
+    start: usize,
+    /// That way.
+    distance: u64,
+    /// Where the next entry or the next term begins. Where the leaf has none, the end of its content.
+    end: usize,
+}
+
+/// A change of a leaf: what stands from `start` to `end` gives way to `replacement`.
+struct Cut {
+    start: usize,
+    replacement: Vec<u8>,
+    end: usize,
+    /// The offset that the footer loses.
+    dropped_term: Option<usize>,
+}
+
+impl<'a> Entry<'a> {
+    /// `None` for a reader over memory.
+    fn of(reader: &'a SegmentReader) -> Option<Entry<'a>> {
+        Some(Entry {
+            reader,
+            segment: reader.segment()?,
+            leaf: reader.leaf()?,
+            number: reader.leaf_number()?,
+            term: reader.term_place()?,
+        })
+    }
+
+    /// `fts5DoSecureDelete`.
+    fn remove(&self, store: &mut dyn IndexStore, detail: Detail) -> Result<(), Failure> {
+        let Place { start, distance, end } = self.find(detail).ok_or(Corruption::Index)?;
+        let has_next = end < self.leaf.content_end();
+        let is_last = if has_next {
+            self.leaf.term_offsets().any(|offset| offset == end)
+        } else {
+            self.cut_later_leaves(store, detail)?
+        };
+        let mut first_rowid = self.leaf.first_rowid_offset();
+        let cut = if self.reader.is_delete() {
+            // The row stays deleted in the older segments.
+            let mut replacement = Vec::new();
+            Varint::append(distance, &mut replacement);
+            EntryHeader::append(0, true, detail, &mut replacement);
+            Cut { start, replacement, end, dropped_term: None }
+        } else {
+            if first_rowid == Some(start) && (is_last || !has_next) {
+                first_rowid = None;
+            }
+            // The first entry of a term stands behind it on the same leaf.
+            if is_last && self.is_on_term_leaf() && self.term.offset == start {
+                self.cut_term(store, end)?
+            } else {
+                if is_last && start == HEADER_LENGTH {
+                    self.remove_bare_term(store)?;
+                }
+                self.cut_entry(distance, start, end, is_last)
+            }
+        };
+        let (content, terms) = cut.apply(self.leaf).ok_or(Corruption::Index)?;
+        self.rewrite(store, self.number, self.leaf, first_rowid, &content, &terms)
+    }
+
+    fn is_on_term_leaf(&self) -> bool {
+        self.term.leaf == self.number
+    }
+
+    /// Goes over the entries of the term on the leaf up to this one. `None` where they do not come to it.
+    fn find(&self, detail: Detail) -> Option<Place> {
+        let first = if self.is_on_term_leaf() { self.term.offset } else { self.leaf.first_rowid_offset()? };
+        let content_end = self.leaf.content_end();
+        if !(HEADER_LENGTH..content_end).contains(&first) || self.reader.list_offset() > content_end {
+            return None;
+        }
+        if detail == Detail::None { self.find_with_marks(first) } else { self.find_with_lists(first, detail) }
+    }
+
+    /// With `detail=none` the reader stands behind the marks of the entry, since there is no list.
+    fn find_with_marks(&self, first: usize) -> Option<Place> {
+        let content_end = self.leaf.content_end();
+        let marks_from = |offset, end| EntryHeader::read(self.leaf.bytes(), offset, end, Detail::None).length;
+        let own_marks = if self.reader.is_delete() { 1 + self.reader.list_length() } else { 0 };
+        let own_end = self.reader.list_offset().checked_sub(own_marks)?;
+        let mut start = first;
+        loop {
+            let distance = self.leaf.varint_at(start);
+            let offset = start + distance.length;
+            if offset >= own_end {
+                let end = offset + marks_from(offset, content_end.min(self.reader.doclist_end()));
+                return Some(Place { start, distance: distance.value, end: end.min(content_end) });
+            }
+            start = offset + marks_from(offset, content_end);
+        }
+    }
+
+    fn find_with_lists(&self, first: usize, detail: Detail) -> Option<Place> {
+        let content_end = self.leaf.content_end();
+        let mut start = first;
+        loop {
+            let distance = self.leaf.varint_at(start);
+            let header = EntryHeader::read(self.leaf.bytes(), start + distance.length, content_end, detail);
+            let list = start + distance.length + header.length;
+            if list >= self.reader.list_offset() {
+                let end = content_end.min(list + self.reader.list_length());
+                let place = Place { start, distance: distance.value, end };
+                return (list == self.reader.list_offset()).then_some(place);
+            }
+            start = list + header.list_length;
+        }
+    }
+
+    /// Takes the rest of the position list off the leaves behind the one it begins on. Answers whether the doclist ends
+    /// with it. `fts5SecureDeleteOverflow`.
+    fn cut_later_leaves(&self, store: &mut dyn IndexStore, detail: Detail) -> Result<bool, Failure> {
+        for number in self.number.up_to(self.segment.last_leaf) {
+            let leaf = Leaf::load(store, self.segment.id, number)?;
+            let first_rowid = leaf.first_rowid_offset();
+            let next = leaf.first_entry_offset();
+            if detail != Detail::None {
+                let damage = Corruption::Block(self.block(number));
+                let is_behind_term = |next| !leaf.is_termless() && next > leaf.first_term_offset();
+                if next.is_some_and(|next| next >= leaf.content_end() || is_behind_term(next)) {
+                    return Err(damage.into());
+                }
+                // A leaf that holds nothing but the list stays without content.
+                let end = next.unwrap_or(leaf.content_end());
+                let cut = Cut { start: HEADER_LENGTH, replacement: Vec::new(), end, dropped_term: None };
+                let (content, terms) = cut.apply(&leaf).ok_or(damage)?;
+                self.rewrite(store, number, &leaf, first_rowid.map(|_| HEADER_LENGTH), &content, &terms)?;
+            }
+            if next.is_some() {
+                return Ok(first_rowid.is_none());
+            }
+        }
+        Ok(true)
+    }
+
+    /// Takes the entry out. The way to the next rowid, where the term has one on this leaf, then begins at the rowid
+    /// before.
+    fn cut_entry(&self, distance: u64, start: usize, end: usize, is_last: bool) -> Cut {
+        let mut cut = Cut { start, replacement: Vec::new(), end, dropped_term: None };
+        if !is_last && end < self.leaf.content_end() {
+            let next = self.leaf.varint_at(end);
+            Varint::append(distance.wrapping_add(next.value), &mut cut.replacement);
+            cut.end += next.length;
+        }
+        cut
+    }
+
+    /// Takes the whole term out, whose only entry ends at `end`. The term behind it on the leaf leaves out what the two
+    /// have in common, so it gets back what the term before this one does not have.
+    fn cut_term(&self, store: &mut dyn IndexStore, end: usize) -> Result<Cut, Failure> {
+        let leaf = self.leaf;
+        let terms: Vec<usize> = leaf.term_offsets().take_while(|offset| *offset < self.term.offset).collect();
+        let start = *terms.last().ok_or(Corruption::Index)?;
+        if self.reader.has_doclist_index() {
+            // The next term that ends the leaf has none.
+            store.clear_doclist_index(self.segment.id, self.number)?;
+        }
+        if end >= leaf.content_end() {
+            return Ok(Cut { start, replacement: Vec::new(), end, dropped_term: Some(start) });
+        }
+
+        let term = self.reader.term();
+        // Unlike `Leaf::term_at`, SQLite holds all 64 bits of both numbers against the leaf here.
+        let shared = leaf.varint_at(end);
+        let length = leaf.varint_at(end + shared.length);
+        let rest = end + shared.length + length.length;
+        let rest_end = length.value.checked_add(rest as u64).filter(|rest_end| *rest_end <= leaf.content_end() as u64);
+        if rest_end.is_none() || shared.value > term.len() as u64 {
+            return Err(Corruption::Index.into());
+        }
+        let shared = shared.value as usize;
+        let is_first_of_leaf = terms.len() == 1;
+        // The first term of a leaf stands there whole.
+        let still_shared = if is_first_of_leaf { 0 } else { shared.min(leaf.term_at(start).shared) };
+        let mut replacement = Vec::new();
+        if !is_first_of_leaf {
+            Varint::append(still_shared as u64, &mut replacement);
+        }
+        Varint::append((shared - still_shared) as u64 + length.value, &mut replacement);
+        replacement.extend_from_slice(&term[still_shared..shared]);
+
+        if is_first_of_leaf && self.number != LeafNumber::FIRST && length.value > 0 {
+            // The key of the leaf is a start of the term that goes.
+            let key = [&term[..shared], &leaf.bytes()[rest..rest + 1]].concat();
+            store.change_leaf_key(self.segment.id, self.number, &key)?;
+        }
+        Ok(Cut { start, replacement, end: rest, dropped_term: Some(end) })
+    }
+
+    /// Takes the term out of its leaf, unless the doclist has an entry between it and the leaf of the reader, which
+    /// held the last one at its start.
+    fn remove_bare_term(&self, store: &mut dyn IndexStore) -> Result<(), Failure> {
+        for number in self.term.leaf.up_to(self.number).rev().skip(1) {
+            if !Leaf::load(store, self.segment.id, number)?.is_empty() {
+                return Ok(());
+            }
+        }
+        let leaf = Leaf::load(store, self.segment.id, self.term.leaf)?;
+        if leaf.content_end() != self.term.offset {
+            return Ok(());
+        }
+        let start = leaf.term_offsets().last().ok_or(Corruption::Index)?;
+        let cut = Cut { start, replacement: Vec::new(), end: self.term.offset, dropped_term: Some(start) };
+        let (content, terms) = cut.apply(&leaf).ok_or(Corruption::Index)?;
+        if self.reader.has_doclist_index() {
+            store.clear_doclist_index(self.segment.id, self.term.leaf)?;
+        }
+        self.rewrite(store, self.term.leaf, &leaf, leaf.first_rowid_offset(), &content, &terms)
+    }
+
+    /// Writes a leaf that takes the place of `old`. One that lost its last term loses its key, but for the first leaf,
+    /// whose key holds nothing of a term. `fts5SecureDeleteIdxEntry`.
+    fn rewrite(
+        &self,
+        store: &mut dyn IndexStore,
+        number: LeafNumber,
+        old: &Leaf,
+        first_rowid: Option<usize>,
+        content: &[u8],
+        terms: &[usize],
+    ) -> Result<(), Failure> {
+        let block = self.block(number);
+        let bytes = Leaf::assemble(first_rowid, content, terms).ok_or(Corruption::Block(block))?;
+        store.write_block(block, bytes)?;
+        if terms.is_empty() && !old.is_termless() && number != LeafNumber::FIRST {
+            store.delete_leaf(self.segment.id, number)?;
+        }
+        Ok(())
+    }
+
+    fn block(&self, number: LeafNumber) -> BlockId {
+        BlockId::leaf(self.segment.id, number)
+    }
+}
+
+impl Cut {
+    /// The content of the leaf after the change, and the offsets of its terms. `None` where the change would make it
+    /// longer, or takes out a term that it does not name.
+    fn apply(&self, leaf: &Leaf) -> Option<(Vec<u8>, Vec<usize>)> {
+        let shift = self.end.checked_sub(self.start + self.replacement.len())?;
+        let content = &leaf.bytes()[..leaf.content_end()];
+        let before = content.get(HEADER_LENGTH..self.start)?;
+        let content = [before, &self.replacement, content.get(self.end..)?].concat();
+        let kept = leaf.term_offsets().filter(|offset| Some(*offset) != self.dropped_term);
+        let moved = kept.map(|offset| match offset {
+            offset if offset <= self.start => Some(offset),
+            offset if offset >= self.end => Some(offset - shift),
+            _ => None,
+        });
+        Some((content, moved.collect::<Option<Vec<usize>>>()?))
+    }
+}

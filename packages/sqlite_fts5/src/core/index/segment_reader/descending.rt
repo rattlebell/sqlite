@@ -1,0 +1,125 @@
+#![dialect(Rust)]
+
+//! The way over one doclist from its last row to the first.
+
+use std::sync::Arc;
+
+use crate::core::declaration::Detail;
+use crate::core::failure::Failure;
+use crate::core::index::entry::EntryHeader;
+use crate::core::index::leaf::{leaf_number, Leaf, HEADER_LENGTH};
+use crate::core::index::segment_reader::SegmentReader;
+use crate::core::settings::FileVersion;
+use crate::core::store::{IndexStore, LeafNumber};
+
+impl SegmentReader {
+    /// Goes from the first row of the term to the last one, and from there on backwards. `fts5SegIterReverse`.
+    pub(crate) fn turn_around(&mut self, store: &mut dyn IndexStore, version: FileVersion) -> Result<(), Failure> {
+        let (Some(segment), Some(own_number)) = (self.segment(), self.leaf_number) else { return Ok(()) };
+        let (Some(leaf), Some(term_place)) = (&self.leaf, self.term_place) else { return Ok(()) };
+        self.is_descending = true;
+        let mut last = None;
+        match &self.doclist_index {
+            // A secure delete can take the last rowid off the leaf that the index names.
+            Some(index) if version == FileVersion::Four => {
+                let number = leaf_number(segment.id, index.leaf())?;
+                last = Some((number, Leaf::load(store, segment.id, number)?));
+            }
+            _ if self.doclist_end >= leaf.content_end() => {
+                for number in own_number.up_to(segment.last_leaf) {
+                    let later = Leaf::load(store, segment.id, number)?;
+                    let is_termless = later.is_termless();
+                    if later.first_rowid_offset().is_some() {
+                        last = Some((number, later));
+                    }
+                    if !is_termless {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let Some((number, leaf)) = last else {
+            // The last row is on the leaf of the first one.
+            let first_row = if term_place.leaf == own_number { term_place.offset } else { HEADER_LENGTH };
+            self.go_to_last_on_leaf(first_row);
+            return Ok(());
+        };
+        let first_row = leaf.first_rowid_offset().unwrap_or(0);
+        self.doclist_end = leaf.continued_doclist_end();
+        self.go_to_last_on(number, leaf, first_row)
+    }
+
+    /// Goes to the last row of the term on another leaf, where the first one stands at `first_row`.
+    fn go_to_last_on(&mut self, number: LeafNumber, leaf: Leaf, first_row: usize) -> Result<(), Failure> {
+        self.leaf_number = Some(number);
+        if first_row >= leaf.content_end() {
+            return Err(self.damage());
+        }
+        self.leaf = Some(Arc::new(leaf));
+        self.go_to_last_on_leaf(first_row);
+        Ok(())
+    }
+
+    /// Goes to the last row of the term on the leaf, where the first one stands whole at `first_row`, and notes the
+    /// others. `fts5SegIterReverseInitPage`.
+    pub(crate) fn go_to_last_on_leaf(&mut self, first_row: usize) {
+        self.earlier_lists.clear();
+        let Some(leaf) = &self.leaf else { return };
+        let end = leaf.content_end().min(self.doclist_end);
+        let rowid = leaf.varint_at(first_row);
+        self.rowid = rowid.value as i64;
+        self.list_offset = first_row + rowid.length;
+        let mut offset = self.list_offset;
+        while offset < end {
+            let header = EntryHeader::read(leaf.bytes(), offset, end, self.detail);
+            offset += header.length + header.list_length;
+            if offset >= end {
+                break;
+            }
+            let distance = leaf.varint_at(offset);
+            offset += distance.length;
+            self.rowid = self.rowid.wrapping_add(distance.value as i64);
+            self.earlier_lists.push(self.list_offset);
+            self.list_offset = offset;
+        }
+        self.read_header();
+    }
+
+    /// The row before. `fts5SegIterNext_Reverse`.
+    pub(crate) fn step_back(&mut self, store: &mut dyn IndexStore) -> Result<(), Failure> {
+        let Some(offset) = self.earlier_lists.pop() else {
+            let highest = self.leaf_number.map_or(0, |number| number.number() - 1);
+            return self.go_to_last_up_to(store, highest);
+        };
+        self.list_offset = offset;
+        self.read_header();
+        // The way between the two rows stands behind the list of the earlier one.
+        let list_end = self.list_offset + if self.detail == Detail::None { 0 } else { self.list_length };
+        let distance = self.leaf.as_ref().map_or(0, |leaf| leaf.varint_at(list_end).value);
+        self.rowid = self.rowid.wrapping_sub(distance as i64);
+        Ok(())
+    }
+
+    /// Goes to the last row of the term that begins on the leaf `highest` or on one before it, or to the end where none
+    /// does. `fts5SegIterReverseNewPage`.
+    pub(crate) fn go_to_last_up_to(&mut self, store: &mut dyn IndexStore, highest: u32) -> Result<(), Failure> {
+        self.leaf = None;
+        let (Some(segment), Some(term_place)) = (self.segment(), self.term_place) else { return Ok(()) };
+        for number in (term_place.leaf.number()..=highest).rev() {
+            let number = leaf_number(segment.id, number)?;
+            let leaf = Leaf::load(store, segment.id, number)?;
+            let first_row = if number == term_place.leaf {
+                // The first row can stand on the leaf behind the term.
+                Some(term_place.offset).filter(|offset| *offset < leaf.content_end())
+            } else {
+                leaf.first_rowid_offset()
+            };
+            if let Some(first_row) = first_row {
+                self.doclist_end = leaf.place_behind();
+                return self.go_to_last_on(number, leaf, first_row);
+            }
+        }
+        Ok(())
+    }
+}

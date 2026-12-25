@@ -1,0 +1,238 @@
+//! What the merges write, against the blocks that `sqlite3` wrote for the same statements: as they are where they are
+//! few, and else by the checksum of all states one behind the other.
+
+mod damage;
+
+use std::ops::RangeInclusive;
+
+use rattlebell__sqlite_fts5::core::declaration::{Detail, TableDefinition};
+use rattlebell__sqlite_fts5::core::index::structure::{Level, Structure};
+use rattlebell__sqlite_fts5::core::settings::Settings;
+use rattlebell__sqlite_fts5::core::store::BlockId;
+
+use crate::index::fixtures;
+use crate::support::definitions::definition_of;
+use crate::support::digest::checksum;
+use crate::support::index::{levels, TestIndex};
+use crate::support::store::segment;
+use crate::support::table::{text, TestTable};
+
+pub fn run() {
+    check_automerge();
+    check_crisismerge();
+    check_usermerge();
+    check_optimize();
+    check_open_merge();
+    check_deletemerge();
+    check_promotion();
+    check_what_to_optimize();
+    damage::run();
+}
+
+/// The settings that the tables here have in common.
+///
+/// ```sql
+/// INSERT INTO t(t, rank) VALUES('pgsz', 32), ('automerge', 0), ('usermerge', 2), ('crisismerge', 16);
+/// ```
+fn settings() -> Settings {
+    Settings { page_size: 32, automerge: 0, usermerge: 2, ..Settings::default() }
+}
+
+/// `CREATE VIRTUAL TABLE t USING fts5(arguments, detail=...)`, with four statements that change settings.
+fn table(arguments: &str, detail: Detail, settings: Settings) -> TestTable {
+    let definition = TableDefinition { detail, ..definition_of(arguments) };
+    let mut table = TestTable::new(TestIndex::new(definition), settings);
+    for _ in 0..4 {
+        table.set(|_| {});
+    }
+    table
+}
+
+/// Runs these statements for each number `n`, each a transaction, and gives back every state behind one. `text` is
+/// that of `support::table`.
+///
+/// ```sql
+/// WITH i(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM i WHERE i<9)
+/// INSERT INTO t(rowid, a, b) SELECT n*10+i, text(n*3+i), text(n+i*5) FROM i;
+/// DELETE FROM t WHERE rowid%7=n%7;              -- where n%3=0
+/// UPDATE t SET b='abc x' WHERE rowid%11=n%11;   -- where n%4=0
+/// ```
+fn write(table: &mut TestTable, numbers: RangeInclusive<usize>) -> String {
+    let mut states = String::new();
+    let mut commit = |table: &mut TestTable| {
+        table.commit().unwrap();
+        states.push_str(&table.index.store.to_rows());
+    };
+    for n in numbers {
+        for i in 0..10 {
+            table.put((n * 10 + i) as i64, &[text(n * 3 + i), text(n + i * 5)]).unwrap();
+        }
+        commit(table);
+        let rows = |table: &TestTable, divisor: usize| {
+            let rest = (n % divisor) as i64;
+            let rowids = table.rows.keys().copied();
+            rowids.filter(|rowid| rowid % divisor as i64 == rest).collect::<Vec<i64>>()
+        };
+        if n % 3 == 0 {
+            for rowid in rows(table, 7) {
+                table.delete(rowid).unwrap();
+            }
+            commit(table);
+        }
+        if n % 4 == 0 {
+            for rowid in rows(table, 11) {
+                let first = table.rows[&rowid][0].clone();
+                table.put(rowid, &[&first, "abc x"]).unwrap();
+            }
+            commit(table);
+        }
+    }
+    states
+}
+
+/// Runs `INSERT INTO t(t, rank) VALUES('merge', page_count)` so many times, and gives back the checksum of the states
+/// behind each, and how many of them merged anything.
+fn merge_often(table: &mut TestTable, times: usize, page_count: i32) -> (u64, usize) {
+    let (mut states, mut merge_count) = (String::new(), 0);
+    for _ in 0..times {
+        merge_count += usize::from(table.merge(page_count).unwrap());
+        states.push_str(&table.index.store.to_rows());
+    }
+    (checksum(&states), merge_count)
+}
+
+fn structure_of(table: &mut TestTable) -> Structure {
+    Structure::load(&mut table.index.store).unwrap()
+}
+
+fn is_in_merge(table: &mut TestTable) -> bool {
+    structure_of(table).levels.iter().any(|level| level.merging > 0)
+}
+
+/// 40 numbers with `automerge` 2 and `prefix='1 3'`. With `detail=full` a merge is open at the end.
+fn check_automerge() {
+    let expected = [
+        (Detail::Full, 0xba23_6a87_9455_b005),
+        (Detail::Columns, 0xdeac_7f97_85f1_8141),
+        (Detail::None, 0x1615_8d3e_6774_7b2f),
+    ];
+    for (detail, sum) in expected {
+        let mut table = table("a|b|prefix='1 3'", detail, Settings { automerge: 2, ..settings() });
+        assert_eq!(checksum(&write(&mut table, 1..=40)), sum, "{:?}", detail);
+        assert_eq!(is_in_merge(&mut table), detail == Detail::Full);
+    }
+}
+
+/// 30 numbers with `crisismerge` 3.
+fn check_crisismerge() {
+    let mut table = table("a|b", Detail::Full, Settings { crisismerge: 3, ..settings() });
+    assert_eq!(checksum(&write(&mut table, 1..=30)), 0x1043_fba1_5ee4_a045);
+    assert_eq!(structure_of(&mut table).levels.len(), 4);
+}
+
+/// 7 numbers, and then `INSERT INTO t(t, rank) VALUES('merge', 1)` for 150 times with `usermerge` 3. The segments have
+/// rows in common, so what one reader hides from the others decides where the inputs are cut.
+fn check_usermerge() {
+    let expected = [
+        (Detail::Full, 10, 0xf03b_dee9_e541_c8f2),
+        (Detail::Columns, 9, 0xfcdc_44b8_dc3c_42ac),
+        (Detail::None, 5, 0xa91f_4a05_c2e1_6abf),
+    ];
+    for (detail, merge_count, sum) in expected {
+        let mut table = table("a|b", detail, Settings { usermerge: 3, ..settings() });
+        write(&mut table, 1..=7);
+        assert_eq!(merge_often(&mut table, 150, 1), (sum, merge_count), "{:?}", detail);
+    }
+}
+
+fn check_optimize() {
+    // 12 numbers, and then `merge` of 3 pages and `optimize`.
+    let mut table = table("a|b", Detail::Full, settings());
+    write(&mut table, 1..=12);
+    let mut unmerged = table.clone();
+    assert_eq!(table.merge(3), Ok(true));
+    assert!(is_in_merge(&mut table));
+    let state = table.index.store.to_rows();
+    assert_eq!(table.optimize(), Ok(true));
+    assert_eq!(checksum(&(state + &table.index.store.to_rows())), 0xc6e1_bde7_aaf3_16d1);
+    let optimized = table.index.store.to_rows();
+    assert_eq!((table.optimize(), table.merge(-5), table.merge(0)), (Ok(false), Ok(false), Ok(false)));
+    assert_eq!(table.index.store.to_rows(), optimized);
+
+    // The same with `merge` of -2 pages for 80 times in their place.
+    assert_eq!(merge_often(&mut unmerged, 80, -2), (0x3691_32a9_c514_655c, 9));
+}
+
+/// Goes on with a merge that `sqlite3` has begun, by `INSERT INTO t(t, rank) VALUES('merge', 1)` for 40 times.
+fn check_open_merge() {
+    let mut table = TestTable { settings: settings(), ..fixtures::with_updates(Detail::Columns) };
+    assert_eq!(merge_often(&mut table, 40, 1).0, 0xe661_fce5_536d_456a);
+}
+
+/// Three segments are too few for `usermerge` 4, but half of the rows are deleted.
+fn check_deletemerge() {
+    let settings = Settings { usermerge: 4, ..settings() };
+    let mut table = TestTable { settings: settings.clone(), ..fixtures::with_tombstones() };
+    let begun = table.index.store.to_rows();
+    table.settings.deletemerge = 0;
+    assert_eq!((table.merge(100), table.index.store.to_rows()), (Ok(false), begun));
+    table.settings.deletemerge = 10;
+    assert_eq!(table.merge(100), Ok(true));
+    let expected = "\
+S 00000002ff00000102010000000001040103010300000c
+L 4 1 0000001f02306101020303020301020202020308020202020202020302020204
+L 4 2 0004001f17020202020302020202020202306201020203020203020208020310
+L 4 3 0004001f1302020202030402020202030230630502030c020306020306020310
+I 4 - 2
+I 4 3062 4
+I 4 3063 6
+";
+    assert_eq!(table.index.store.to_rows(), expected);
+    assert_eq!(table.merge(100), Ok(false));
+
+    // `merge` of 1 page for 6 times.
+    let mut table = TestTable { settings, ..fixtures::with_tombstones() };
+    assert_eq!(merge_often(&mut table, 6, 1).0, 0x5106_b5ab_22c6_ef52);
+    assert!(table.index.store.blocks.keys().all(|block| *block < BlockId::tombstones(segment(1), 0)));
+}
+
+fn check_promotion() {
+    let promoted = |mut structure: Structure, number: usize| {
+        structure.promote(number);
+        structure
+    };
+    // The new segment is no larger than one before it, over an empty level.
+    let below = levels(&[(0, &[(1, 5), (2, 1)]), (0, &[]), (0, &[(3, 5)])]);
+    assert_eq!(promoted(below, 2), levels(&[(0, &[(3, 5), (1, 5), (2, 1)]), (0, &[]), (0, &[])]));
+    // It is larger than those behind it, up to the first one that is not.
+    let behind = levels(&[(0, &[(1, 4)]), (0, &[(2, 5), (3, 4), (4, 1)]), (0, &[(5, 1)])]);
+    assert_eq!(promoted(behind, 0), levels(&[(0, &[(3, 4), (4, 1), (1, 4)]), (0, &[(2, 5)]), (0, &[(5, 1)])]));
+    // An open merge keeps its inputs and its output.
+    let behind = levels(&[(0, &[(1, 9)]), (1, &[(2, 1)]), (0, &[(3, 1)])]);
+    for merging in [behind, levels(&[(1, &[(1, 9)]), (0, &[(2, 1)])])] {
+        assert_eq!(promoted(merging.clone(), 0), merging);
+    }
+    let empty = levels(&[(0, &[(1, 9)]), (0, &[])]);
+    assert_eq!(promoted(empty.clone(), 1), empty);
+}
+
+fn check_what_to_optimize() {
+    assert_eq!(levels(&[]).to_optimize(), None);
+    assert_eq!(levels(&[(0, &[]), (0, &[(1, 9)])]).to_optimize(), None);
+    // One segment is written again for its tombstones alone.
+    let mut deleted = levels(&[(0, &[(1, 9)])]);
+    deleted.levels[0].segments[0].origins.tombstone_pages = 1;
+    assert_eq!(deleted.to_optimize(), Some(deleted));
+    // All on one level, or all but the output of their merge.
+    for gathered in [levels(&[(0, &[(1, 1), (2, 1)])]), levels(&[(2, &[(1, 1), (2, 1)]), (0, &[(3, 1)])])] {
+        assert_eq!(gathered.to_optimize(), Some(gathered));
+    }
+    let spread = levels(&[(0, &[(4, 1), (5, 1)]), (1, &[(2, 1), (3, 1)]), (0, &[(1, 1)])]);
+    let gathered = levels(&[(0, &[]), (0, &[]), (0, &[]), (0, &[(1, 1), (2, 1), (3, 1), (4, 1), (5, 1)])]);
+    assert_eq!(spread.to_optimize(), Some(gathered));
+    // No more than 64 levels.
+    let mut high = spread;
+    high.levels.resize(100, Level::default());
+    let gathered = high.to_optimize().unwrap();
+    assert_eq!((gathered.levels.len(), gathered.levels[63].segments.len()), (64, 5));
+}

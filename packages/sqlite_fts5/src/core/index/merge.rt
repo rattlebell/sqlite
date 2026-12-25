@@ -1,0 +1,177 @@
+#![dialect(Rust)]
+
+//! Which segments are merged, and when: beside a write, once there are too many, and where the program asks for it.
+
+mod level;
+mod trim;
+
+use crate::core::declaration::TableDefinition;
+use crate::core::failure::Failure;
+use crate::core::index::merge::level::merge_level;
+use crate::core::index::structure::Structure;
+use crate::core::settings::Settings;
+use crate::core::store::IndexStore;
+
+/// How many new leaves bring a step of the merges beside the writes, which writes as many for each level.
+/// `FTS5_WORK_UNIT`.
+const WORK_UNIT: u64 = 64;
+
+/// How many leaves a merge of everything writes before it cuts off what it has read. `FTS5_OPT_WORK_UNIT`.
+const OPTIMIZE_UNIT: i64 = 1000;
+
+/// Writes about `page_count` leaves in merges of levels with as many segments as `usermerge` asks for. With a negative
+/// count it brings all segments onto one level before, and merges whatever is there. It says whether it merged
+/// anything. What waits in memory has to be flushed before. `sqlite3Fts5IndexMerge`.
+pub fn merge(
+    store: &mut dyn IndexStore,
+    definition: &TableDefinition,
+    settings: &Settings,
+    page_count: i32,
+) -> Result<bool, Failure> {
+    let mut structure = Structure::load_to_change(store)?;
+    let mut least_inputs = settings.usermerge as usize;
+    if page_count < 0 {
+        let Some(gathered) = structure.to_optimize() else { return Ok(false) };
+        structure = gathered;
+        least_inputs = 1;
+    }
+    let page_count = i64::from(page_count).abs();
+    let has_merged = merge_levels(store, &mut structure, definition, settings, page_count, least_inputs)?;
+    if has_merged {
+        structure.save(store)?;
+    }
+    Ok(has_merged)
+}
+
+/// Merges every segment into one, and says whether there was anything to do. What waits in memory has to be flushed
+/// before. `sqlite3Fts5IndexOptimize`.
+pub fn optimize(
+    store: &mut dyn IndexStore,
+    definition: &TableDefinition,
+    settings: &Settings,
+) -> Result<bool, Failure> {
+    let Some(mut structure) = Structure::load_to_change(store)?.to_optimize() else { return Ok(false) };
+    let Some(number) = structure.levels.iter().position(|level| !level.segments.is_empty()) else { return Ok(false) };
+    while !structure.levels[number].segments.is_empty() {
+        merge_level(store, &mut structure, definition, settings, number, Some(OPTIMIZE_UNIT))?;
+    }
+    structure.save(store)?;
+    Ok(true)
+}
+
+/// Counts the leaves that were written, with the rows that got a tombstone, and merges a little for each unit of them.
+/// `fts5IndexAutomerge`.
+pub(crate) fn automerge(
+    store: &mut dyn IndexStore,
+    structure: &mut Structure,
+    definition: &TableDefinition,
+    settings: &Settings,
+    leaf_count: u64,
+) -> Result<(), Failure> {
+    if settings.automerge == 0 {
+        return Ok(());
+    }
+    let before = structure.written_leaves;
+    structure.written_leaves = before.wrapping_add(leaf_count);
+    let units = (structure.written_leaves / WORK_UNIT).saturating_sub(before / WORK_UNIT);
+    let page_count = units.saturating_mul(WORK_UNIT * structure.levels.len() as u64).min(i32::MAX as u64) as i64;
+    merge_levels(store, structure, definition, settings, page_count, settings.automerge as usize)?;
+    Ok(())
+}
+
+/// Merges each level that has too many segments, from the first one on, up to one that has not.
+/// `fts5IndexCrisismerge`.
+pub(crate) fn crisismerge(
+    store: &mut dyn IndexStore,
+    structure: &mut Structure,
+    definition: &TableDefinition,
+    settings: &Settings,
+) -> Result<(), Failure> {
+    // No setting is lower. With one segment as enough, each merge would call for the next one.
+    let most = settings.crisismerge.max(2) as usize;
+    let mut number = 0;
+    while structure.levels.get(number).is_some_and(|level| level.segments.len() >= most) {
+        merge_level(store, structure, definition, settings, number, None)?;
+        structure.promote(number + 1);
+        number += 1;
+    }
+    Ok(())
+}
+
+/// Merges levels with at least `least_inputs` segments, or with many deleted rows, until about `page_count` leaves are
+/// written or no such level is left. It says whether it merged anything. `fts5IndexMerge`.
+fn merge_levels(
+    store: &mut dyn IndexStore,
+    structure: &mut Structure,
+    definition: &TableDefinition,
+    settings: &Settings,
+    page_count: i64,
+    least_inputs: usize,
+) -> Result<bool, Failure> {
+    let mut left = page_count;
+    let mut least_inputs = least_inputs;
+    let mut has_merged = false;
+    while left > 0 {
+        let full_level = find_full_level(structure, least_inputs);
+        let Some(number) = full_level.or_else(|| find_level_with_deletes(structure, definition, settings)) else {
+            break;
+        };
+        left -= i64::from(merge_level(store, structure, definition, settings, number, Some(left))?);
+        if structure.levels[number].merging == 0 {
+            structure.promote(number + 1);
+        }
+        has_merged = true;
+        // A single segment is merged once, to leave its deleted rows behind.
+        least_inputs = least_inputs.max(2);
+    }
+    Ok(has_merged)
+}
+
+/// The level with the most segments, or the one whose merge is open, where that has no fewer inputs than a level before
+/// it has segments.
+fn find_full_level(structure: &Structure, least_inputs: usize) -> Option<usize> {
+    let mut fullest = None;
+    let mut most = 0;
+    for (number, level) in structure.levels.iter().enumerate() {
+        if level.merging > most {
+            return Some(number);
+        }
+        if level.merging > 0 {
+            break;
+        }
+        if level.segments.len() > most {
+            fullest = Some(number);
+            most = level.segments.len();
+        }
+    }
+    fullest.filter(|_| most >= least_inputs)
+}
+
+/// The level with the highest share of deleted rows, where the setting `deletemerge` calls for its merge.
+/// `fts5IndexFindDeleteMerge`.
+fn find_level_with_deletes(
+    structure: &Structure,
+    definition: &TableDefinition,
+    settings: &Settings,
+) -> Option<usize> {
+    if !definition.deletes_without_text() || settings.deletemerge == 0 {
+        return None;
+    }
+    let mut found = None;
+    let mut highest = 0;
+    for (number, level) in structure.levels.iter().enumerate() {
+        let rows: u128 = level.segments.iter().map(|segment| u128::from(segment.origins.row_count)).sum();
+        let deleted: u128 = level.segments.iter().map(|segment| u128::from(segment.origins.deleted_rows)).sum();
+        if let Some(percent) = (deleted * 100).checked_div(rows) {
+            if percent >= u128::from(settings.deletemerge) && percent > highest {
+                found = Some(number);
+                highest = percent;
+            }
+        }
+        // An open merge comes before those of later levels.
+        if level.merging > 0 {
+            break;
+        }
+    }
+    found
+}

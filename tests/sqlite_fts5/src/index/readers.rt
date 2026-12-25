@@ -1,0 +1,302 @@
+//! The readers below a query: of one segment, of a doclist index, of tombstones, and of many segments at once.
+
+use std::collections::VecDeque;
+
+use rattlebell__sqlite_fts5::core::declaration::Detail;
+use rattlebell__sqlite_fts5::core::failure::{Corruption, Failure};
+use rattlebell__sqlite_fts5::core::index::doclist::index::DoclistIndexReader;
+use rattlebell__sqlite_fts5::core::index::merged::{MergedReader, Terms};
+use rattlebell__sqlite_fts5::core::index::pending::PendingTerms;
+use rattlebell__sqlite_fts5::core::index::segment_reader::{Seek, SegmentReader};
+use rattlebell__sqlite_fts5::core::index::tombstones::{TombstonePage, Tombstones};
+use rattlebell__sqlite_fts5::core::numbers::read_varint;
+use rattlebell__sqlite_fts5::core::store::{BlockId, IndexStore, LeafNumber};
+use sqlite_test_support::pages::bytes_of;
+
+use crate::index::fixtures;
+use crate::support::store::{leaf, leaf_block, segment, MemoryStore};
+use crate::support::table::TestTable;
+
+pub fn run() {
+    fixtures::all().into_iter().for_each(check_whole_index);
+    check_jumps();
+    check_doclist_index();
+    check_term_places();
+    check_seeks();
+    check_merges();
+    check_tombstones();
+    check_damaged_blocks();
+}
+
+/// Every entry of every index: its key, its row, and its list.
+fn entries_of(merged: &mut MergedReader, store: &mut dyn IndexStore) -> Vec<(Vec<u8>, i64, Vec<u8>)> {
+    let mut tombstones = Tombstones::new();
+    let mut entries = Vec::new();
+    while let Some(reader) = merged.current_mut() {
+        let mut list = Vec::new();
+        reader.append_list(store, &mut list).unwrap();
+        entries.push((reader.term().to_vec(), reader.rowid(), list));
+        merged.next(store, &mut tombstones, None).unwrap();
+    }
+    entries
+}
+
+/// The segments together hold, byte for byte, what waits in memory after the same rows are added anew.
+fn check_whole_index(mut fixture: TestTable) {
+    let detail = fixture.index.definition.detail;
+    let mut pending = PendingTerms::new(detail);
+    for rowid in fixture.rows.keys() {
+        for (place, token) in fixture.tokens(*rowid) {
+            pending.add_token(&fixture.index.definition.prefixes, &token, *rowid, Some(place));
+        }
+    }
+    let terms = pending.doclists_from(&[]).map(|(key, doclist)| (key.to_vec(), doclist)).collect();
+    fixture.index.read(|store, view| {
+        let mut tombstones = Tombstones::new();
+        let readers = vec![SegmentReader::over_terms(terms, detail)];
+        let mut expected = MergedReader::of_readers(store, readers, false, &mut tombstones).unwrap();
+        let mut merged = MergedReader::open(store, view, Terms::All, true, &mut tombstones).unwrap();
+        assert_eq!(entries_of(&mut merged, store), entries_of(&mut expected, store));
+    });
+}
+
+/// With the doclist index a reader goes to a row over the leaves between, which can be gone here.
+fn check_jumps() {
+    let mut fixture = fixtures::with_long_doclist();
+    fixture.index.read(|store, view| {
+        store.delete_blocks(leaf_block(1, 3)..=leaf_block(1, 20)).unwrap();
+        store.delete_blocks(leaf_block(1, 24)..=leaf_block(1, 30)).unwrap();
+        let only = &view.structure.levels[0].segments[0];
+
+        let mut reader = SegmentReader::at_term(store, view, only, b"0all", Seek::Term).unwrap();
+        assert!(reader.has_doclist_index());
+        assert_eq!((reader.rowid(), reader.leaf_number()), (2, Some(leaf(1))));
+        let steps = [(4, 4, 1), (373, 374, 21), (374, 376, 21), (400, 400, 22), (570, 570, 32)];
+        for (target, rowid, leaf_number) in steps {
+            reader.next_from(store, target).unwrap();
+            assert_eq!((reader.rowid(), reader.leaf_number()), (rowid, LeafNumber::new(leaf_number)));
+        }
+        reader.next_from(store, 581).unwrap();
+        assert!(reader.is_at_end());
+
+        let mut reader = SegmentReader::at_term(store, view, only, b"0all", Seek::TermDescending).unwrap();
+        for (target, rowid, leaf_number) in [(579, 578, 32), (401, 400, 22), (400, 398, 22), (9, 8, 1), (0, 0, 0)] {
+            assert!(!reader.is_at_end());
+            reader.next_from(store, target).unwrap();
+            let found = (reader.rowid(), reader.leaf_number());
+            assert!(reader.is_at_end() && rowid == 0 || found == (rowid, LeafNumber::new(leaf_number)));
+        }
+        assert!(reader.is_at_end());
+
+        // Row by row it comes to the first leaf that is gone.
+        let mut reader = SegmentReader::at_term(store, view, only, b"0all", Seek::Term).unwrap();
+        let gone = loop {
+            if let Err(failure) = reader.next(store) {
+                break failure;
+            }
+        };
+        assert_eq!(gone, Corruption::Block(leaf_block(1, 3)).into());
+        assert!(reader.is_at_end());
+        assert_eq!(reader.next(store), Ok(()));
+    });
+}
+
+/// It names the first rowid of each leaf behind that of the term.
+fn check_doclist_index() {
+    let mut store = fixtures::with_long_doclist().index.store;
+    let mut expected: Vec<(u32, i64)> = Vec::new();
+    for number in 2..=32 {
+        let block = &store.blocks[&leaf_block(1, number)];
+        // The first byte of the content is the list of the last row on the leaf before.
+        expected.push((number, read_varint(block, 5).value as i64));
+    }
+    for is_descending in [false, true] {
+        let mut reader = DoclistIndexReader::open(&mut store, segment(1), leaf(1), is_descending).unwrap();
+        let mut found = Vec::new();
+        while !reader.is_at_end() {
+            found.push((reader.leaf(), reader.rowid()));
+            reader.next(&mut store).unwrap();
+        }
+        assert_eq!(found.len(), 31);
+        let last = found[30];
+        assert_eq!((reader.leaf(), reader.rowid()), last);
+        assert_eq!(found, expected);
+        expected.reverse();
+    }
+}
+
+/// What a merge needs to cut off what it has read: where the term, its doclist, and the entry stand.
+fn check_term_places() {
+    for detail in [Detail::Full, Detail::Columns, Detail::None] {
+        let mut fixture = fixtures::with_updates(detail);
+        fixture.index.read(|store, view| {
+            for of in view.structure.levels.iter().flat_map(|level| &level.segments) {
+                let mut reader = SegmentReader::at_start(store, of, detail).unwrap();
+                let mut term = Vec::new();
+                while !reader.is_at_end() {
+                    let place = reader.term_place().unwrap();
+                    assert!(Some(place.leaf) <= reader.leaf_number());
+                    let block = &store.blocks[&BlockId::leaf(of.id, place.leaf)];
+                    assert_eq!(block[..place.offset].last(), reader.term().last());
+                    let on = reader.leaf().unwrap();
+                    assert!(reader.list_offset() <= on.content_end() && reader.footer_offset() <= on.bytes().len());
+                    assert!(reader.doclist_end() >= reader.list_offset() || detail == Detail::None);
+                    // The terms come in order, those of the prefix indexes behind the others.
+                    assert!(reader.term() >= term.as_slice());
+                    term = reader.term().to_vec();
+                    let segment = reader.segment().unwrap();
+                    assert_eq!((segment.id, segment.tombstone_pages), (of.id, 0));
+                    reader.next(store).unwrap();
+                }
+                assert!(!term.is_empty());
+            }
+        });
+    }
+}
+
+fn check_seeks() {
+    let mut fixture = fixtures::with_updates(Detail::Full);
+    fixture.index.read(|store, view| {
+        let oldest = &view.structure.levels[0].segments[0];
+        let mut term_at = |term: &[u8], seek| {
+            let reader = SegmentReader::at_term(store, view, oldest, term, seek).unwrap();
+            (!reader.is_at_end()).then(|| reader.term().to_vec())
+        };
+        assert_eq!(term_at(b"0abd", Seek::Term), Some(b"0abd".to_vec()));
+        for seek in [Seek::Term, Seek::TermDescending] {
+            assert_eq!((term_at(b"0aba", seek), term_at(b"0zz", seek), term_at(b"3", seek)), (None, None, None));
+        }
+        for seek in [Seek::OneFrom, Seek::EachFrom] {
+            assert_eq!(term_at(b"0", seek), Some(b"0a".to_vec()));
+            assert_eq!(term_at(b"0aba", seek), Some(b"0abc".to_vec()));
+            assert_eq!(term_at(b"0zz", seek), Some(b"1a".to_vec()));
+            assert_eq!(term_at(b"3", seek), None);
+        }
+
+        // One reads the term it found, each goes on to the terms behind it.
+        for (seek, count) in [(Seek::OneFrom, 1), (Seek::EachFrom, 2)] {
+            let mut reader = SegmentReader::at_term(store, view, oldest, b"0b", seek).unwrap();
+            let mut terms = vec![reader.term().to_vec()];
+            while !reader.is_at_end() && terms.len() < 2 {
+                reader.next(store).unwrap();
+                if !reader.is_at_end() && terms[0] != reader.term() {
+                    terms.push(reader.term().to_vec());
+                }
+            }
+            assert_eq!(terms.len(), count, "{:?}", terms);
+        }
+
+        let reader = SegmentReader::behind_leaf_of(store, view, oldest, b"0a").unwrap();
+        assert!(reader.term() > b"0a".as_slice() && reader.leaf_number() > Some(leaf(1)));
+        let reader = SegmentReader::behind_leaf_of(store, view, oldest, b"zz").unwrap();
+        assert!(reader.is_at_end());
+    });
+}
+
+/// The entries of one term in the readers of three segments, the newest one first.
+fn merge(newest_first: [&str; 3], skips_deletes: bool) -> MergedReader {
+    let reader = |doclist: &str| {
+        SegmentReader::over_terms(VecDeque::from([(b"0a".to_vec(), bytes_of(doclist))]), Detail::Full)
+    };
+    let readers = newest_first.map(reader).to_vec();
+    MergedReader::of_readers(&mut MemoryStore::default(), readers, skips_deletes, &mut Tombstones::new()).unwrap()
+}
+
+/// The entry of the newest segment stands for its row, and it knows of a delete that it went over.
+fn check_merges() {
+    let entries = |mut merged: MergedReader| {
+        let mut entries = Vec::new();
+        while let Some(reader) = merged.current() {
+            entries.push((reader.rowid(), reader.list_length(), reader.is_delete(), reader.shadows_delete()));
+            merged.next(&mut MemoryStore::default(), &mut Tombstones::new(), None).unwrap();
+        }
+        entries
+    };
+    // Row 1 is new in the newest segment and deleted in the one before. Row 2 is deleted, and row 3 replaced. Row 4
+    // stands in the oldest segment alone.
+    let segments = ["010202010101050203", "0101020202", "010202010202010202010202"];
+    let whole = entries(merge(segments, false));
+    assert_eq!(whole, [(1, 1, false, true), (2, 0, true, false), (3, 2, true, false), (4, 1, false, false)]);
+    let kept = entries(merge(segments, true));
+    assert_eq!(kept, [(1, 1, false, true), (3, 2, true, false), (4, 1, false, false)]);
+
+    // The readers stay in their order, and the older ones have gone on from row 1 already.
+    let mut merged = merge(segments, false);
+    let rowids: Vec<i64> = merged.readers().iter().map(SegmentReader::rowid).collect();
+    assert_eq!(rowids, [1, 3, 2]);
+    merged.end();
+    assert!(merged.current().is_none());
+
+    // A segment without a leaf, as a merge leaves it, has no entry.
+    let fixture = fixtures::with_updates(Detail::Columns);
+    let mut trimmed = fixture.index.structure.levels[0].segments[0].clone();
+    trimmed.leaves = None;
+    let mut store = fixture.index.store.clone();
+    assert!(SegmentReader::at_start(&mut store, &trimmed, Detail::Columns).unwrap().is_at_end());
+
+    // The segments of a level hold their deletes, for the segments that are older than the merge.
+    for level in &fixture.index.structure.levels {
+        let mut tombstones = Tombstones::new();
+        let segments = &level.segments;
+        let mut merged = MergedReader::of_segments(&mut store, segments, Detail::Columns, &mut tombstones).unwrap();
+        assert!(!entries_of(&mut merged, &mut store).is_empty());
+    }
+}
+
+fn check_tombstones() {
+    // Two slots of eight bytes with the rows 5 and -1, and none that is free.
+    let full = TombstonePage::new(bytes_of("08010000000000020000000000000005ffffffffffffffff"));
+    assert_eq!((full.key_size(), full.slot_count(), full.key_count()), (8, 2, 2));
+    assert_eq!((full.slot(0), full.slot(1)), (5, u64::MAX));
+    for (rowid, is_deleted) in [(0, true), (5, true), (-1, true), (4, false), (7, false), (i64::MIN, false)] {
+        assert_eq!(full.contains(rowid, 1), is_deleted, "{}", rowid);
+    }
+    // Of a page that is cut off the rest counts as zeros.
+    let short = TombstonePage::new(bytes_of("0400"));
+    assert_eq!((short.slot_count(), short.key_count(), short.has_row_zero()), (1, 0, false));
+    assert!(!short.contains(5, 1) && !short.contains(0, 1));
+    assert!(!TombstonePage::default().contains(1, 0));
+
+    let mut fixture = fixtures::with_tombstones();
+    let store = &mut fixture.index.store;
+    let mut tombstones = Tombstones::new();
+    assert!(tombstones.contains(store, segment(1), 1, 0).unwrap());
+    assert!(!tombstones.contains(store, segment(1), 1, 5).unwrap());
+    assert!(!tombstones.contains(store, segment(3), 0, 4).unwrap());
+    // A page is read once, and one that is not there is damage.
+    store.blocks.clear();
+    assert!(tombstones.contains(store, segment(1), 1, 13).unwrap());
+    let gone = Corruption::Block(BlockId::tombstones(segment(2), 0));
+    assert_eq!(tombstones.contains(store, segment(2), 1, 20), Err(gone.into()));
+}
+
+/// The kinds of damage, each where SQLite names the same.
+fn check_damaged_blocks() {
+    let open = |block: BlockId, content: &str| -> Result<Vec<i64>, Failure> {
+        let mut fixture = fixtures::with_long_doclist();
+        fixture.index.store.blocks.insert(block, bytes_of(content));
+        fixture.index.read(|store, view| {
+            let only = &view.structure.levels[0].segments[0];
+            let mut reader = SegmentReader::at_term(store, view, only, b"0all", Seek::Term)?;
+            let mut rowids = Vec::new();
+            while !reader.is_at_end() {
+                rowids.push(reader.rowid());
+                reader.next(store)?;
+            }
+            Ok(rowids)
+        })
+    };
+    let in_leaf = |number| Err(Corruption::Leaf { segment: segment(1), leaf: number }.into());
+    // The footer names a term behind the leaf, and the term is longer than the leaf.
+    assert_eq!(open(leaf_block(1, 1), "000000090430616c6c7f"), in_leaf(1));
+    assert_eq!(open(leaf_block(1, 1), "000000097f30616c6c04"), in_leaf(1));
+    // The first rowid of a leaf stands behind its content.
+    assert_eq!(open(leaf_block(1, 2), "0009000802020202"), in_leaf(2));
+    // The content ends behind the block.
+    assert_eq!(open(leaf_block(1, 2), "0005000902020202"), Err(Corruption::Block(leaf_block(1, 2)).into()));
+
+    // A list that goes on where the doclist in memory ends.
+    let mut reader = SegmentReader::over_doclist(Vec::new(), bytes_of("010602"), Detail::Full, false);
+    let read = reader.append_list(&mut MemoryStore::default(), &mut Vec::new());
+    assert_eq!(read, Err(Corruption::Index.into()));
+}

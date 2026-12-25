@@ -1,0 +1,139 @@
+#![dialect(Rust)]
+
+//! The merge of the segments of a level into one of the next level.
+
+use crate::core::declaration::{Detail, TableDefinition};
+use crate::core::failure::{Corruption, Failure};
+use crate::core::index::merge::trim::trim_segments;
+use crate::core::index::merged::MergedReader;
+use crate::core::index::segment_reader::SegmentReader;
+use crate::core::index::structure::{LeafRange, Level, Origins, Segment, Structure};
+use crate::core::index::tombstones::Tombstones;
+use crate::core::index::writer::SegmentWriter;
+use crate::core::settings::Settings;
+use crate::core::store::{BlockId, IndexStore, LeafNumber};
+
+/// Merges the segments of a level, or goes on with a merge of them, and answers with the number of leaves it wrote.
+/// With a limit it stops at the first term behind more than that many leaves, and cuts off its inputs what it has
+/// read. `fts5IndexMergeLevel`.
+pub(crate) fn merge_level(
+    store: &mut dyn IndexStore,
+    structure: &mut Structure,
+    definition: &TableDefinition,
+    settings: &Settings,
+    number: usize,
+    most_leaves: Option<i64>,
+) -> Result<u32, Failure> {
+    let mut output = Output::begin(structure, definition, settings, number)?;
+    let input_count = structure.levels[number].merging;
+    let inputs = &mut structure.levels[number].segments;
+    let mut tombstones = Tombstones::new();
+    let mut merged = MergedReader::of_segments(store, &inputs[..input_count], definition.detail, &mut tombstones)?;
+    while let Some(entry) = merged.current_mut() {
+        let is_new_term = entry.term() != output.term;
+        if is_new_term && most_leaves.is_some_and(|most| i64::from(output.writer.written_leaves()) > most) {
+            break;
+        }
+        output.append(store, entry)?;
+        merged.next(store, &mut tombstones, None)?;
+    }
+
+    let (mut segment, written_leaves) = output.finish(store)?;
+    if merged.current().is_none() {
+        for input in inputs.drain(..input_count) {
+            let row_count = input.origins.row_count.wrapping_sub(input.origins.deleted_rows);
+            segment.origins.row_count = segment.origins.row_count.wrapping_add(row_count);
+            remove_segment(store, &input)?;
+        }
+        structure.levels[number].merging = 0;
+    } else {
+        trim_segments(store, &mut inputs[..input_count], merged.readers())?;
+    }
+    if segment.leaves.is_some() {
+        structure.levels[number + 1].segments.push(segment);
+    }
+    Ok(written_leaves)
+}
+
+/// The segment that a merge writes, outside of the structure until the merge ends or stops.
+struct Output {
+    segment: Segment,
+    writer: SegmentWriter,
+    detail: Detail,
+    /// Whether no segment is older, so that there is nothing to delete behind it.
+    is_oldest: bool,
+    /// The last term that the merge came to, of which the output can have no row.
+    term: Vec<u8>,
+    is_term_written: bool,
+}
+
+impl Output {
+    /// Notes in the level which segments the merge reads, and takes the segment that it writes out of the next level,
+    /// or begins one.
+    fn begin(
+        structure: &mut Structure,
+        definition: &TableDefinition,
+        settings: &Settings,
+        number: usize,
+    ) -> Result<Output, Failure> {
+        if number + 1 == structure.levels.len() {
+            structure.levels.push(Level::default());
+        }
+        let (segment, writer) = if structure.levels[number].merging > 0 {
+            let segment = structure.levels[number + 1].segments.pop().ok_or(Corruption::Structure)?;
+            let writer = SegmentWriter::behind(&segment, settings)?;
+            (segment, writer)
+        } else {
+            let id = structure.free_id()?;
+            let inputs = &mut structure.levels[number];
+            inputs.merging = inputs.segments.len();
+            let first = inputs.segments.first().map_or(0, |oldest| oldest.origins.first);
+            let last = inputs.segments.last().map_or(0, |newest| newest.origins.last);
+            let origins = Origins { first, last, ..Origins::default() };
+            (Segment { id, leaves: None, origins }, SegmentWriter::new(id, settings))
+        };
+        let is_oldest = structure.levels[number + 1].segments.is_empty() && structure.levels.len() == number + 2;
+        let detail = definition.detail;
+        Ok(Output { segment, writer, detail, is_oldest, term: Vec::new(), is_term_written: false })
+    }
+
+    /// Appends an entry with its term, unless it has nothing to say to the older segments.
+    fn append(&mut self, store: &mut dyn IndexStore, entry: &mut SegmentReader) -> Result<(), Failure> {
+        if entry.term() != self.term {
+            self.term = entry.term().to_vec();
+            self.is_term_written = false;
+        }
+        let is_delete = !self.is_oldest && (entry.is_delete() || entry.shadows_delete());
+        let list_length = entry.list_length();
+        if list_length == 0 && !is_delete {
+            return Ok(());
+        }
+        let writer = &mut self.writer;
+        if !self.is_term_written {
+            writer.append_term(store, &self.term)?;
+            self.is_term_written = true;
+        }
+        writer.end_full_leaf(store)?;
+        writer.append_rowid(store, entry.rowid())?;
+        writer.append_header(list_length, is_delete, self.detail);
+        entry.for_each_chunk(store, &mut |store, chunk| writer.append_merged_list(store, chunk))
+    }
+
+    /// Writes what is left and gives back the segment, which has no leaf where every entry fell away, with the number
+    /// of leaves that this merge wrote.
+    fn finish(mut self, store: &mut dyn IndexStore) -> Result<(Segment, u32), Failure> {
+        let first = self.segment.leaves.map_or(LeafNumber::FIRST, |leaves| leaves.first);
+        let leaves = self.writer.finish(store)?.map(|last| LeafRange { first, last });
+        Ok((Segment { leaves, ..self.segment }, self.writer.written_leaves()))
+    }
+}
+
+/// Takes the leaves, the doclist indexes, the tombstones, and the keys of a segment out of the store.
+/// `fts5DataRemoveSegment`.
+fn remove_segment(store: &mut dyn IndexStore, segment: &Segment) -> Result<(), Failure> {
+    store.delete_blocks(BlockId::all_of(segment.id))?;
+    if let Some(last_page) = segment.origins.tombstone_pages.checked_sub(1) {
+        store.delete_blocks(BlockId::tombstones(segment.id, 0)..=BlockId::tombstones(segment.id, last_page))?;
+    }
+    Ok(store.delete_leaves(segment.id)?)
+}
