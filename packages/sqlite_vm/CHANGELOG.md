@@ -14,6 +14,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     and with `is_computed` whether the column is an expression or a virtual column.
   - `Instruction::DeleteKey` has the new field `may_be_missing`. With `false` it does what it did.
   - `ConstraintKind` has the new variant `Unspecified`.
+- clear a stored tree without a cursor (#32)
+  - `Instruction::Clear` has the field `cursor` alone: `count` and `is_counted` are gone. `Instruction::Count` before it
+    gives the number of entries, and the new `Instruction::ClearTree` clears a stored tree whose rows count as changes.
 
 ### Features
 
@@ -30,7 +33,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `ConstraintKind::Unspecified` is the bare `SQLITE_CONSTRAINT`, with the message `constraint failed`.
   - `RoutineBuilder::filling_cursor` gives a cursor for entries that come in the order of their index, whose pages it
     leaves full.
-- clear a stored tree without a cursor (#31)
+- clear a stored tree without a cursor (#32)
   - `Instruction::ClearTree` takes every entry out of the tree at a `Root`, as `OP_Clear` does. `Instruction::Clear`
     stays for the tree of a cursor.
 
