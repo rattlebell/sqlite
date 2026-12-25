@@ -2,8 +2,9 @@
 
 The [query planner](https://sqlite.org/queryplanner.html) of SQLite 3 for Rattle. It takes a statement in which every
 name is bound, as `prepare` of `sqlite_schema` gives it, chooses how it is carried out, and writes the program that
-`sqlite_vm` runs. It does no IO: a plan is a value, and so is a program. A statement that SQLite refuses is an `Err`
-with the message of SQLite, never a panic.
+`sqlite_vm` runs. A plan is a value, and so is a program. It opens no file and no database: what reads a schema, or
+compiles the SQL that runs within a statement, runs its programs on the machine or the statement that you hand it. A
+statement that SQLite refuses is an `Err` with the message of SQLite, never a panic.
 
 **An error can hold names and text of the statement and of the schema**, exactly where the message of SQLite does, and
 so can the lines of a plan. Treat them as you treat the statement and the schema, which can hold personal data.
@@ -43,15 +44,23 @@ assert_eq!(program.parameter_count(), 1);
   each row.
 - `StatementPlan::compile()` gives a `CompiledStatement`: a `Program` for the machine, or a `ConnectionTask`.
 - `CompiledStatement::programs()` gives that program, or those of the task in the order they run.
-- `StatementPlan::explain_columns()` gives the names of the columns of an EXPLAIN, or `None` for a statement without
-  one.
+- `StatementPlan::fixed_columns()` gives the names of the columns of an EXPLAIN and of `PRAGMA page_size`, which stand
+  in no bound statement, or `None` for any other statement.
 - `PlanEnvironment { catalog }` is what a plan rests on beside the statement: the schemas it was prepared with. The
   settings of the connection come with the statement.
+- `read_schema(opened, encoding, &environment, run)` reads the `DatabaseSchema` of a database by a program, in the
+  transaction that is open or else in one of its own. `run` gets the program and a function that takes each of its rows,
+  and ends with the first `Err` of either.
+- `is_catalog_outdated(&catalog, run)` says whether a database has another schema cookie by now than its schema in the
+  catalog.
+- `NestedSqlCompiler` is the `SqlCompiler` of a connection, for `Machine::set_sql_compiler`: it compiles the SQL that
+  virtual tables run within a statement. `begin_statement(&catalog, &environment)` tells it by what.
 - `PlanError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte that
   `sqlite3_error_offset` gives.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `StatementPlan`, `CompiledStatement`,
-`ConnectionTask`, and `VacuumTask` hold functions and collations, and `PlanEnvironment` holds the catalog.
+`ConnectionTask`, `VacuumTask`, and `NestedSqlCompiler` hold functions and collations, and `PlanEnvironment` holds the
+catalog.
 
 ## What a connection does itself
 
@@ -62,7 +71,8 @@ A program changes databases. What changes the connection is a `ConnectionTask`:
 - `Detach { values }`: run the program, whose one row holds the name of the schema, then close that database and take it
   out of the `Catalog` with `detach`.
 - `Pragma { database, name, value }`: read or set what the PRAGMA names. `read_schema_pragma` of `sqlite_schema` answers
-  those that only read the schema.
+  those that only read the schema. `page_size` without a value is a program, since virtual tables ask for it within a
+  statement, where no task can run.
 - `Vacuum(VacuumTask { database, file, new_database, begin, copy })`: write the database anew, as below.
 
 A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it gives:
@@ -92,12 +102,14 @@ A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it
 BEGIN, COMMIT, and the statements of a savepoint are programs, and so are those that change the schema.
 
 A program rests on the schemas it was planned with, and the `Catalog` is a copy of what the databases hold. So read the
-schema of every database anew, and put it into the catalog with `replace`:
+schema of every database anew by `read_schema`, and put it into the catalog with `replace`:
 
 - behind each program of a CREATE, a DROP, or an ALTER TABLE that came to its end. It writes the next cookie, but one
   statement can change the temporary schema too, as ALTER TABLE does for a view there;
 - behind a ROLLBACK or a ROLLBACK TO, and behind a failure that ended the transaction, if such a program ran in that
-  transaction. The cookie does not show it: the next change writes the number that the lost one had;
+  transaction, or if a schema was read in it, since the SQL within a statement can have changed that. The cookie does
+  not show it: the next change writes the number that the lost one had;
+- where a statement fails to prepare and `is_catalog_outdated` says so. Then prepare it once more;
 - where a program answers `SchemaChanged` before it did anything, since another connection changed the schema. Then
   prepare and plan the statement again, as `sqlite3_step` does.
 
@@ -122,18 +134,35 @@ Every statement behind an EXPLAIN is a program too, also one that is a task with
 it does nothing of the statement, uses no database, and takes the parameters of the statement. Behind the EXPLAIN of an
 INSERT, UPDATE, or DELETE, or of a DROP TABLE that deletes the rows first, `changes()` answers 0, as in SQLite. A fault
 of the statement is that of its EXPLAIN.
-`explain_columns` gives the names of the columns:
+`fixed_columns` gives the names of the columns:
 
 - `EXPLAIN QUERY PLAN` gives a row for each line of `describe`: `id`, `parent`, `notused`, which is always 0, and
   `detail`. A task has none.
 - `EXPLAIN` gives a row for each line of `Program::explain`. `addr` is the address within the routine, `opcode` the name
   of the instruction, `p4` its operands, or NULL without any, and `comment` the name of the routine. `p1`, `p2`, `p3`,
   and `p5` are NULL. ATTACH and DETACH show the program of their values, VACUUM shows its programs in the order they
-  run, and a PRAGMA gives no row.
+  run, and a PRAGMA that is a task gives no row.
 
 A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
 ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
 `changes()`, `total_changes()`, and `last_insert_rowid()`.
+
+## SQL within a statement
+
+A virtual table can run SQL while a statement calls it. Hold one `NestedSqlCompiler` in an `Arc`, give it to the machine
+by `set_sql_compiler`, and call `begin_statement` before each statement with the catalog and the environment that it was
+prepared with. That costs nothing while both stay the same.
+
+- **It keeps the program of each text**, 1,000 at most, past which all of them go. Another schema, function, collation,
+  setting, or authorizer has every text compiled anew, and so has a change of a schema that the SQL within a statement
+  makes, that another connection makes, or that is undone. It then reads the schemas itself, within the statement.
+- **It goes by the settings of the module**, `TextSettings`, and by `is_within_statement`: in defensive mode the SQL can
+  write the shadow tables of a module, but not the schema table.
+- **What a connection does itself is an `Err`**, such as `cannot run VACUUM within another statement`, since no program
+  carries it out: ATTACH, DETACH, VACUUM, and every PRAGMA but `page_size` without a value. BEGIN, COMMIT, and the
+  statements of a savepoint are refused by the machine.
+- **ALTER TABLE … RENAME TO of a virtual table** runs in SQLite with `SchemaSettings::alters_tables_as_before` on while
+  the module renames its own tables. So hand over an environment with that setting on before such a statement.
 
 ## How it is built
 
@@ -205,6 +234,9 @@ the whole key that they work with.
   with `table vacuum_db92099c92c285b0.t has 1 columns but 2 values were supplied`. Here it works.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
   is the same. `notused` is 0, where SQLite shows the cost that it estimates for a loop.
+- **SQL within a statement** can run no PRAGMA but `page_size`, no ATTACH or DETACH, and no transaction. SQLite takes
+  most of these there. A schema that turns out damaged while it is read there can end the statement around it too, since
+  the program that reads it has given a row by then.
 - **EXPLAIN of a PRAGMA** does nothing. SQLite sets some of them already as it prepares them, so
   `EXPLAIN PRAGMA foreign_keys = ON` sets it there.
 - **A half-read EXPLAIN** stands in nobody's way, since it uses no database. In SQLite one of a statement that would use

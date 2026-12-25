@@ -1,0 +1,137 @@
+#![dialect(Rust)]
+
+//! The programs that read the header and the schema table of a database, and what their rows say. `sqlite3InitOne` in
+//! `prepare.c`.
+
+use rattlebell__sqlite_format::{SchemaFormat, TextEncoding, Value, ValueRef};
+use rattlebell__sqlite_schema::{SchemaErrorKind, SchemaHeader, SchemaRow, SchemaRows};
+use rattlebell__sqlite_syntax::Limits;
+use rattlebell__sqlite_vm::{DatabaseId, DatabaseUse, HeaderField, Instruction, Program, Row};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::row_program::RowPrograms;
+use crate::plan::statement::ProgramHeader;
+use crate::write::record::register_of;
+use crate::write::routine::RoutineWriter;
+use crate::write::upkeep::schema::COLUMN_COUNT;
+
+/// The cookie, the format, the number of pages, and the size of a page.
+const HEADER_WIDTH: usize = 4;
+
+/// Reads the schema of a database with texts in `encoding`, which a database without a page gets with its first change.
+#[derive(Debug)]
+pub(crate) struct DatabaseReader {
+    pub(crate) database: DatabaseId,
+    pub(crate) encoding: TextEncoding,
+}
+
+impl DatabaseReader {
+    /// The program whose one row `header` reads.
+    pub(crate) fn write_header_program(&self) -> Result<Program, PlanError> {
+        self.write_program(|writer| writer.emit_header(self.database))
+    }
+
+    /// The program that gives the rows a `StoredSchema` takes: that of the header, and behind it those of the schema
+    /// table in the order of their rowids.
+    pub(crate) fn write_schema_program(&self) -> Result<Program, PlanError> {
+        self.write_program(|writer| {
+            writer.emit_header(self.database)?;
+            writer.emit_schema_rows(self.database)
+        })
+    }
+
+    /// The header out of its row, and the size of a page.
+    pub(crate) fn header(&self, row: Row<'_>) -> Result<(SchemaHeader, u32), PlanError> {
+        let number = |place| match row.get(place) {
+            Some(ValueRef::Integer(number)) => Ok(number as u32),
+            _ => Err(malformed()),
+        };
+        let format = SchemaFormat::new(number(1)?).map_err(|_| malformed())?;
+        let header = SchemaHeader { cookie: number(0)?, format, encoding: self.encoding, page_count: number(2)? };
+        Ok((header, number(3)?))
+    }
+
+    /// The program reads whatever schema is there, so it names no cookie.
+    fn write_program(
+        &self,
+        write: impl FnOnce(&mut RoutineWriter<'_>) -> Result<(), PlanError>,
+    ) -> Result<Program, PlanError> {
+        let header = ProgramHeader {
+            encoding: self.encoding,
+            databases: vec![DatabaseUse { database: self.database, write: None, schema_cookie: None }],
+            parameter_count: 0,
+            limits: Limits::default(),
+            is_schema_writable: false,
+        };
+        Ok(header.write_program(&RowPrograms::default(), write)?.program)
+    }
+}
+
+/// The rows of the schema program as they come.
+#[derive(Debug)]
+pub(crate) struct StoredSchema {
+    reader: DatabaseReader,
+    /// `None` before the first row.
+    read: Option<(SchemaHeader, SchemaRows)>,
+}
+
+impl StoredSchema {
+    pub(crate) fn new(reader: DatabaseReader) -> StoredSchema {
+        StoredSchema { reader, read: None }
+    }
+
+    /// Takes the next row. Rows that are together larger than the database are an `Err`.
+    pub(crate) fn push(&mut self, row: Row<'_>) -> Result<(), PlanError> {
+        let Some((_, rows)) = &mut self.read else {
+            let (header, page_size) = self.reader.header(row)?;
+            self.read = Some((header, SchemaRows::new(&header, page_size)));
+            return Ok(());
+        };
+        let Some(ValueRef::Integer(rowid)) = row.get(0) else { return Err(malformed()) };
+        let mut values = [ValueRef::Null; COLUMN_COUNT];
+        for (column, value) in values.iter_mut().enumerate() {
+            *value = row.get(column + 1).ok_or_else(malformed)?;
+        }
+        Ok(rows.push(rowid, &values)?)
+    }
+
+    /// What `DatabaseSchema::from_rows` takes, once the program came to its end.
+    pub(crate) fn into_parts(self) -> Result<(SchemaHeader, Vec<SchemaRow>), PlanError> {
+        let (header, rows) = self.read.ok_or_else(malformed)?;
+        Ok((header, rows.into_rows()))
+    }
+}
+
+impl RoutineWriter<'_> {
+    fn emit_header(&mut self, database: DatabaseId) -> Result<(), PlanError> {
+        let values = self.code.registers(HEADER_WIDTH);
+        for (place, field) in [HeaderField::SchemaCookie, HeaderField::SchemaFormat].into_iter().enumerate() {
+            self.code.push(Instruction::ReadHeader { database, field, into: register_of(values, place)? });
+        }
+        self.code.push(Instruction::PageCount { database, into: register_of(values, 2)? });
+        self.code.push(Instruction::PageSize { database, into: register_of(values, 3)? });
+        self.code.push(Instruction::EmitRow { values });
+        Ok(())
+    }
+
+    /// Gives a row for each one of the schema table: its rowid and its columns.
+    fn emit_schema_rows(&mut self, database: DatabaseId) -> Result<(), PlanError> {
+        let cursor = self.cursor_on_schema(database);
+        self.walk(cursor.into(), |writer, _| {
+            let values = writer.code.registers(1 + COLUMN_COUNT);
+            writer.code.push(Instruction::Rowid { cursor, into: register_of(values, 0)? });
+            for column in 0..COLUMN_COUNT {
+                let into = register_of(values, 1 + column)?;
+                let missing = Value::Null;
+                writer.code.push(Instruction::Column { cursor: cursor.into(), column, missing, into });
+            }
+            writer.code.push(Instruction::EmitRow { values });
+            Ok(())
+        })
+    }
+}
+
+/// The fault of a row that no program here gives.
+fn malformed() -> PlanError {
+    PlanErrorKind::Schema(SchemaErrorKind::Malformed { name: None, detail: None }).into()
+}

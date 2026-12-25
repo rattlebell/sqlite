@@ -1,9 +1,10 @@
 //! A connection that prepares, plans, and runs statements over a file of Linux or a database in memory. The tests of
 //! the package and the commands of `interop/planner.rt` run every statement by it. `support/tasks.rt` and
 //! `support/vacuum.rt` have what a statement asks of the connection itself, and `support/created.rt` what a test finds
-//! in a database.
+//! in a database. `support/module_handles.rt` gives it virtual tables, also in the tests of the packages above.
 
 mod created;
+pub mod module_handles;
 mod tasks;
 mod vacuum;
 
@@ -13,22 +14,24 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_btree::{Btree, BtreeError};
 use rattlebell__sqlite_format::{AutoVacuum, DatabaseHeader, NewDatabase, SchemaFormat, TextEncoding, Value};
-use rattlebell__sqlite_planner::{plan, CompiledStatement, PlanEnvironment, PlanError, PlanErrorKind, PlanLine};
+use rattlebell__sqlite_planner::{
+    is_catalog_outdated, plan, read_schema, CompiledStatement, NestedSqlCompiler, PlanEnvironment, PlanError,
+    PlanErrorKind, PlanLine,
+};
 use rattlebell__sqlite_schema::{
-    BoundStatement, Catalog, DatabaseSchema, PreparedStatement, SchemaError, SchemaHeader, SchemaRow,
+    BoundStatement, Catalog, DatabaseSchema, ModuleRequest, ModuleWork, PreparedStatement, Relation, SchemaError,
+    SchemaHeader,
 };
 use rattlebell__sqlite_vfs::{LinuxVfs, MemoryVfs, SharedVfs};
 use rattlebell__sqlite_vm::{
-    CallError, Counters, DatabaseId, DatabaseUse, Direction, HeaderField, Instruction, Machine, MachineSettings,
-    Program, ProgramBuilder, RoutineBuilder, StatementId, Step, TransactionAction, VirtualTable, VmError,
+    CallError, Counters, DatabaseId, Machine, MachineSettings, Program, Row, StatementId, Step, TransactionAction,
+    VirtualTable, VmError,
 };
-use sqlite_schema_tests::support::{writable, TestConnection};
+use sqlite_schema_tests::support::{text, writable, TestConnection};
 use sqlite_test_support::databases::{new_database, try_open_btree};
-use sqlite_test_support::files::read_file;
-use sqlite_test_support::pages::{geometry, in_encoding, page, schema_format};
-use sqlite_vm_tests::support::{
-    connecting, define_main, push_emit, push_emit_entry, push_walk, register_at, step_to_end, table_in, Rows, READING,
-};
+use sqlite_test_support::files::{plant_file, read_file};
+use sqlite_test_support::pages::{geometry, in_encoding};
+use sqlite_vm_tests::support::{connecting, Rows};
 
 use vacuum::DatabaseFile;
 
@@ -37,9 +40,6 @@ pub const MAIN_PATH: &str = "/main";
 
 /// `abs` of it is an error, so it shows which values are computed.
 pub const FAILING: &str = "abs(-9223372036854775808)";
-
-/// The columns of a schema table.
-const SCHEMA_COLUMNS: [usize; 5] = [0, 1, 2, 3, 4];
 
 /// How often a statement is prepared anew because the schema changed. `SQLITE_MAX_SCHEMA_RETRY` in `sqliteInt.h`.
 const MOST_SCHEMA_RETRIES: usize = 50;
@@ -123,12 +123,15 @@ struct ReadyStatement {
     changes_schema: bool,
     /// Whether it is an ALTER TABLE of a table of the main database.
     alters_main: bool,
+    renames_virtual_table: bool,
     /// Whether it takes back changes of the transaction, which can be some of the schema.
     rolls_back: bool,
 }
 
 pub struct PlannedConnection {
     machine: Machine,
+    /// Makes the programs of the SQL that virtual tables run.
+    compiler: Arc<NestedSqlCompiler>,
     /// Where the files of the databases stand.
     vfs: SharedVfs,
     /// The file of each database but the temporary one.
@@ -172,13 +175,22 @@ impl PlannedConnection {
         read_file(&*self.vfs, path)
     }
 
+    /// Puts bytes in the place of that file.
+    pub fn plant(&self, path: &str, bytes: &[u8]) {
+        plant_file(&*self.vfs, path, bytes);
+    }
+
     /// `new_database` is what a file without a page becomes.
     fn over(vfs: SharedVfs, path: &str, new_database: NewDatabase) -> Result<PlannedConnection, Failure> {
         let mut main = open_trees(&vfs, path, new_database)?;
         let encoding = stored_encoding(&mut main).map_err(VmError::Btree)?.unwrap_or(new_database.encoding);
         let main_file = DatabaseFile { vfs: Arc::clone(&vfs), path: path.to_string() };
+        let mut machine = Machine::new(Arc::clone(&vfs), main, MachineSettings::default());
+        let compiler = Arc::new(NestedSqlCompiler::new());
+        machine.set_sql_compiler(compiler.clone());
         let mut connection = PlannedConnection {
-            machine: Machine::new(Arc::clone(&vfs), main, MachineSettings::default()),
+            machine,
+            compiler,
             vfs,
             files: BTreeMap::from([(DatabaseId::MAIN, main_file)]),
             reader_count: 0,
@@ -283,6 +295,7 @@ impl PlannedConnection {
         let CompiledStatement::Program(program) = self.make_ready(&prepared).unwrap().compiled else {
             panic!("no query: {}", query);
         };
+        self.compiler.begin_statement(&self.schema.catalog, &self.schema.environment);
         let statement = self.machine.prepare(Arc::new(program));
         assert_eq!(self.machine.step(statement), Ok(Step::Row), "{}", query);
         self.reader_count += 1;
@@ -291,9 +304,24 @@ impl PlannedConnection {
         self.machine.finalize(statement).unwrap();
     }
 
-    /// Connects a virtual table of the main database, as a connection does before a statement names it.
-    pub fn connect_table(&mut self, handle: &Arc<VirtualTable>) {
-        self.rows_of_program(connecting(handle)).unwrap();
+    /// The handle of a virtual table of the main database, which it connects where nothing did, as a connection does
+    /// before a statement names the table.
+    pub fn connect_table(&mut self, name: &str) -> Arc<VirtualTable> {
+        let schema = self.schema.catalog.schema(DatabaseId::MAIN).unwrap();
+        let Some(Relation::Virtual(table)) = schema.find_relation(&text(name)) else {
+            panic!("no virtual table: {}", name);
+        };
+        let request = ModuleRequest {
+            module: &table.module,
+            database: schema.name(),
+            table: &table.name,
+            arguments: &table.arguments,
+        };
+        let handle = self.schema.environment.modules.declare(&request).unwrap().unwrap().handle;
+        if handle.declaration().is_none() {
+            self.rows_of_program(connecting(&handle)).unwrap();
+        }
+        handle
     }
 
     /// Runs the first statement of a text and gives the length of what it took of it. A schema that is old is read
@@ -334,6 +362,11 @@ impl PlannedConnection {
                 .databases
                 .iter()
                 .any(|change| change.database == DatabaseId::MAIN && !change.changed_rows.is_empty())),
+            renames_virtual_table: matches!(&statement.kind, BoundStatement::Schema(plan) if plan
+                .databases
+                .iter()
+                .filter_map(|change| change.module_call.as_ref())
+                .any(|call| matches!(call.work, ModuleWork::Rename { .. }))),
             rolls_back: matches!(
                 statement.kind,
                 BoundStatement::Transaction(TransactionAction::Rollback | TransactionAction::RollbackTo(_))
@@ -351,7 +384,11 @@ impl PlannedConnection {
             CompiledStatement::Task(task) => return self.carry_out_task(task, parameters, rows),
         };
         let was_in_transaction = self.is_in_transaction();
+        let alters_as_before = self.schema.environment.settings.alters_tables_as_before;
+        // `OP_VRename` turns it on for the statements by which the module renames its own tables.
+        self.schema.environment.settings.alters_tables_as_before |= ready.renames_virtual_table;
         let done = self.run_program(program, parameters, rows);
+        self.schema.environment.settings.alters_tables_as_before = alters_as_before;
         // `sqlite3VdbeHalt` in `vdbeaux.c`, for a statement that opened a database or ended a transaction.
         if !self.is_in_transaction() && (was_in_transaction || ready.uses_databases) {
             self.schema.environment.settings.defers_foreign_keys = false;
@@ -384,43 +421,23 @@ impl PlannedConnection {
 
     /// Runs a program to its end. The rows it gave before a failure stay.
     fn run_program(&mut self, program: Arc<Program>, parameters: &[Value], rows: &mut Rows) -> Result<(), Failure> {
-        let parameter_count = program.parameter_count();
-        let statement = self.machine.prepare(program);
-        let bound = parameters
-            .iter()
-            .take(parameter_count)
-            .enumerate()
-            .try_for_each(|(parameter, value)| self.machine.bind(statement, parameter, value.clone()));
-        let done = match bound {
-            Ok(()) => self.step_to_end(statement, rows),
-            Err(error) => Err(error.into()),
-        };
-        // It says the failure of the run again, or that of a commit.
-        let ended = self.machine.finalize(statement);
-        done?;
-        Ok(ended?)
-    }
-
-    fn step_to_end(&mut self, statement: StatementId, rows: &mut Rows) -> Result<(), Failure> {
-        step_to_end(&mut self.machine, statement, rows).map_err(|error| {
-            let failure = Failure::from(error);
-            let message = self.machine.message(statement).map_or(failure.message, str::to_string);
-            Failure { message, ..failure }
+        self.compiler.begin_statement(&self.schema.catalog, &self.schema.environment);
+        run_to_end(&mut self.machine, program, parameters, &mut |row| {
+            rows.push(row.to_values());
+            Ok(())
         })
     }
 
-    /// The rows of a program of the connection's own.
-    fn rows_of_program(&mut self, program: Arc<Program>) -> Result<Rows, Failure> {
+    /// The rows of a program that no text has, such as one over a virtual table.
+    pub fn rows_of_program(&mut self, program: Arc<Program>) -> Result<Rows, Failure> {
         let mut rows = Vec::new();
         self.run_program(program, &[], &mut rows)?;
         Ok(rows)
     }
 
     fn is_schema_old(&mut self) -> bool {
-        self.database_ids().into_iter().any(|database| {
-            let cookie = self.read_header(database).map(|header| header.cookie);
-            let schema = self.schema.catalog.schema(database);
-            schema.zip(cookie.ok()).is_some_and(|(schema, cookie)| !schema.is_current(cookie))
+        is_catalog_outdated(&self.schema.catalog, |program, take_row| {
+            run_to_end(&mut self.machine, program, &[], take_row)
         })
     }
 
@@ -428,6 +445,8 @@ impl PlannedConnection {
     /// `sqlite3InitOne` in `prepare.c`.
     fn read_schemas(&mut self) -> Result<(), Failure> {
         self.read_own_change()?;
+        // What a virtual table changed in the transaction is in them, and goes with a rollback.
+        self.has_changed_schema |= self.is_in_transaction();
         if self.schema.catalog.schema(DatabaseId::MAIN).unwrap().header().format == SchemaFormat::NEWEST {
             self.schema.environment.settings.creates_legacy_format = false;
         }
@@ -445,29 +464,54 @@ impl PlannedConnection {
 
     /// Reads the schema of a database that the catalog has, in the transaction that is open or in one of its own.
     fn read_schema(&mut self, database: DatabaseId) -> Result<(), Failure> {
-        let known = self.schema.catalog.schema(database).unwrap();
-        let opened = known.opened().clone();
-        let program = define_main(ProgramBuilder::new(self.encoding), &[reading(database)], |routine| {
-            push_header(routine, database);
-            let cursor = table_in(routine, database, page(1), SCHEMA_COLUMNS.len());
-            push_walk(routine, cursor, Direction::Forwards, |routine| {
-                push_emit_entry(routine, cursor.into(), &SCHEMA_COLUMNS);
-            });
-        });
-        let mut rows = self.rows_of_program(program)?.into_iter();
-        let header = header_of(&rows.next().unwrap(), self.encoding);
-        let rows = rows.map(|row| schema_row_of(&row, self.encoding)).collect();
-        let schema = DatabaseSchema::from_rows(opened, rows, header, &self.schema.environment)?;
+        let opened = self.schema.catalog.schema(database).unwrap().opened().clone();
+        let schema = read_schema(opened, self.encoding, &self.schema.environment, |program, take_row| {
+            run_to_end(&mut self.machine, program, &[], take_row)
+        })?;
         self.schema.catalog.replace(Arc::new(schema));
         Ok(())
     }
+}
 
-    fn read_header(&mut self, database: DatabaseId) -> Result<SchemaHeader, Failure> {
-        let program = define_main(ProgramBuilder::new(self.encoding), &[reading(database)], |routine| {
-            push_header(routine, database);
-        });
-        let rows = self.rows_of_program(program)?;
-        Ok(header_of(&rows[0], self.encoding))
+/// Runs a program to its end and hands each row on. An `Err` for a row ends the run.
+fn run_to_end(
+    machine: &mut Machine,
+    program: Arc<Program>,
+    parameters: &[Value],
+    take_row: &mut dyn FnMut(Row<'_>) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    let parameter_count = program.parameter_count();
+    let statement = machine.prepare(program);
+    let bound = parameters
+        .iter()
+        .take(parameter_count)
+        .enumerate()
+        .try_for_each(|(parameter, value)| machine.bind(statement, parameter, value.clone()));
+    let done = match bound {
+        Ok(()) => hand_rows_on(machine, statement, take_row),
+        Err(error) => Err(error.into()),
+    };
+    // It says the failure of the run again, or that of a commit.
+    let ended = machine.finalize(statement);
+    done?;
+    Ok(ended?)
+}
+
+fn hand_rows_on(
+    machine: &mut Machine,
+    statement: StatementId,
+    take_row: &mut dyn FnMut(Row<'_>) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    loop {
+        match machine.step(statement) {
+            Ok(Step::Row) => machine.row(statement).map_or(Ok(()), &mut *take_row)?,
+            Ok(Step::Done) => return Ok(()),
+            Err(error) => {
+                let failure = Failure::from(error);
+                let message = machine.message(statement).map_or(failure.message, str::to_string);
+                return Err(Failure { message, ..failure });
+            }
+        }
     }
 }
 
@@ -507,36 +551,4 @@ fn stored_header(btree: &mut Btree) -> Result<Option<DatabaseHeader>, BtreeError
 
 fn stored_encoding(btree: &mut Btree) -> Result<Option<TextEncoding>, BtreeError> {
     Ok(stored_header(btree)?.map(|header| header.encoding))
-}
-
-fn reading(database: DatabaseId) -> DatabaseUse {
-    DatabaseUse { database, ..READING }
-}
-
-/// Gives out the row that `header_of` takes.
-fn push_header(routine: &mut RoutineBuilder, database: DatabaseId) {
-    let values = routine.registers(3);
-    let fields = [HeaderField::SchemaCookie, HeaderField::SchemaFormat];
-    for (place, field) in fields.into_iter().enumerate() {
-        routine.push(Instruction::ReadHeader { database, field, into: register_at(values, place) });
-    }
-    routine.push(Instruction::PageCount { database, into: register_at(values, 2) });
-    push_emit(routine, values);
-}
-
-fn header_of(row: &[Value], encoding: TextEncoding) -> SchemaHeader {
-    let [Value::Integer(cookie), Value::Integer(format), Value::Integer(page_count)] = *row else {
-        panic!("no header: {:?}", row);
-    };
-    let format = schema_format(format as u32);
-    SchemaHeader { cookie: cookie as u32, format, encoding, page_count: page_count as u32 }
-}
-
-/// The row of a schema table out of its rowid and its columns.
-fn schema_row_of(row: &[Value], encoding: TextEncoding) -> SchemaRow {
-    let [Value::Integer(rowid), kind, name, table_name, root, sql] = row else {
-        panic!("no row of a schema table: {:?}", row);
-    };
-    let values = [kind, name, table_name, root, sql].map(Value::as_value_ref);
-    SchemaRow::from_values(*rowid, &values, encoding)
 }
