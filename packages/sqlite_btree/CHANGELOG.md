@@ -10,8 +10,8 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
   - `Btree::open` takes a `Pager` of this version.
 - let the caller end a call that reads or frees a whole tree (#60)
   - `Btree::clear_tree`, `drop_tree`, `count_entries`, and `check_integrity` take `goes_on: &mut dyn FnMut() -> bool` as
-    their last argument and ask it with every hundredth page. Its `false` is `PagerError::Interrupted`. A caller that
-    never ends them passes `&mut || true`.
+    their last argument and ask it with every hundredth page. Its `false` is the new
+    `BtreeError::Interrupted`. A caller that never ends them passes `&mut || true`.
 
 ### Features
 

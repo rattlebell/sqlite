@@ -71,10 +71,13 @@ The whole database, past its trees. `FormatVersion` comes from `sqlite_format`, 
 - `set_waiting(waiting: Waiting)` says how long each later call tries for a lock of another program.
 - `copy_pages(copy: &mut PageCopy, source: &mut Btree, pages) -> CopyProgress` puts the next `pages` pages of `source`
   in place of those of this database, in a write transaction that the first call begins and the caller commits. Between
-  two calls the database holds a part of either, so until the copy `is_done` only a further call or a rollback is taken.
+  two calls the database holds a part of either. So until the copy `is_done` every change, a savepoint, a commit, and
+  the use as a source are `BtreeError::RollbackDue`, while a read is not refused and sees a part of either database. The
+  copy of an empty source has no schema, and gives an empty database its first page in the form of `new_database`.
 - `new_database()` and `change_new_database(change)` read and change what an empty database becomes. One with pages
   keeps its form: there the value is only a note for a caller that builds the database anew, such as a `VACUUM`.
 - `read_page(page) -> Vec<u8>`: the bytes of a page as the transaction sees them, zeros for the page of the lock bytes.
+  All of them make an image of the database, before a commit too: the header there states how many pages there are.
 - `secure_delete()` and `set_secure_delete(setting: SecureDelete)`: whether zeros take the place of what is deleted from
   then on. `Off` leaves the bytes in the file, `On` wipes them on every page, and `Fast` only on those that are written
   anyway, so a page that becomes free keeps them.
@@ -94,8 +97,9 @@ Trees:
   the file is no longer one.
 
 The four calls with `goes_on: &mut dyn FnMut() -> bool` can take as long as the database is large, so they ask it with
-every hundredth page. Where it answers `false` they end with `PagerError::Interrupted`. `clear_tree` and `drop_tree`
-have freed a part of the tree by then, so they leave a rollback due.
+every hundredth page. Where it answers `false` they end with `BtreeError::Interrupted`. `clear_tree` and `drop_tree`
+have freed a part of the tree by then, so they leave a rollback due. `PagerError::Interrupted` is another matter, a wait
+for a lock that ended, after which the call can be tried again.
 
 Cursors:
 
