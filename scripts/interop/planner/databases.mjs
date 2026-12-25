@@ -35,11 +35,18 @@ const loadHeader = async (path) =>
     `${name} ${header.length < HEADER_LENGTH ? 0 : header.readUInt32BE(place)}`);
 };
 
-const findHeaderDifferences = async ({ bench }) =>
+const loadHeaders = ({ bench }) =>
+  Promise.all([bench.databasePath, toSessionPath(bench, PACKAGE_DATABASE)].map(loadHeader));
+
+// The schema format that each side's file states, sqlite3 first, such as "schema format 4".
+export const loadSchemaFormats = async (session) =>
 {
-  const [sqliteHeader, packageHeader] = await Promise.all(
-    [bench.databasePath, toSessionPath(bench, PACKAGE_DATABASE)].map(loadHeader),
-  );
+  return (await loadHeaders(session)).map((header) => header.find((field) => field.startsWith('schema format ')));
+};
+
+const findHeaderDifferences = async (session) =>
+{
+  const [sqliteHeader, packageHeader] = await loadHeaders(session);
 
   return sqliteHeader.flatMap((field, i) =>
     field === packageHeader[i] ? [] : [`the header: sqlite3 ${field}, the package ${packageHeader[i]}`],
