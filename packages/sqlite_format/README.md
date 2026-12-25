@@ -81,7 +81,8 @@ Records and their order:
 
 - `Value<Bytes = Vec<u8>>`: `Null`, `Integer(i64)`, `Real(f64)`, `Text(Bytes)`, `Blob(Bytes)`; a text is the raw bytes
   in the encoding of the database, which may be damaged. `ValueRef<'a>` is `Value<&'a [u8]>`. `ValueRef::to_value()`
-  copies the bytes, and `Value::as_value_ref()` lends them.
+  copies the bytes, `Value::as_value_ref()` lends them, and `Value::nan_as_null()` makes a NaN NULL, as a record and a
+  comparison take it.
 - `encode_record(values, schema_format) -> Vec<u8>`: the record as SQLite writes it. The integers 0 and 1 take no
   content from schema format 4 on, and a NaN is written as NULL.
 - `RecordReader::new(record)`: an iterator of `Result<ValueRef<'_>, RecordError>` that reads each value when it is asked
@@ -91,10 +92,13 @@ Records and their order:
   - `compare_record(record, probe) -> Result<Ordering, RecordError>`: how a record orders against a `KeyProbe`, over the
     key columns alone. It allocates only to convert UTF-16.
   - `column_count()`: how many values a record needs, so that it compares with every probe.
+  - `columns()`: the columns of the key, the first one first.
 - `KeyProbe<'a> { values, on_prefix }`: the values to search for, and how a record that has all of them orders against
   them: `Less` finds the end of such records, `Greater` their start, and `Equal` any of them.
 - `Collation`: `Binary`, `NoCase`, `RTrim`, and `Custom(Arc<dyn CollatingFunction + Send + Sync>)`. `Binary` compares
-  the bytes in the encoding of the database, the others the text as UTF-8.
+  the bytes in the encoding of the database, the others the text as UTF-8. `Collation::compare_values(left, right,
+  encoding)` orders two values as a key column does: NULL before numbers, then texts by the collation, then blobs, with
+  a NaN as NULL.
 - `CollatingFunction`: the trait of a collation of the caller, `compare(&self, left: &[u8], right: &[u8]) -> Ordering`.
 
 Texts, which may be damaged, so that no function refuses one:
