@@ -1,0 +1,139 @@
+//! Every reader over blocks with damage: each comes to an end, with an error or without one, and stays there.
+
+use rattlebell__sqlite_fts5::core::declaration::Detail;
+use rattlebell__sqlite_fts5::core::failure::Failure;
+use rattlebell__sqlite_fts5::core::index::doclist_index::DoclistIndexReader;
+use rattlebell__sqlite_fts5::core::index::merged::MergedReader;
+use rattlebell__sqlite_fts5::core::index::structure::Segment;
+use rattlebell__sqlite_fts5::core::index::term_matches::{TermMatches, TermQuery};
+use rattlebell__sqlite_fts5::core::index::term_scan::TermScan;
+use rattlebell__sqlite_fts5::core::index::tombstones::Tombstones;
+use rattlebell__sqlite_fts5::core::index::view::IndexView;
+use rattlebell__sqlite_fts5::core::position::{ColumnSet, Position, PositionReader};
+use rattlebell__sqlite_fts5::core::store::IndexStore;
+
+use crate::index::fixtures::{self, Fixture};
+use crate::support::store::MemoryStore;
+
+/// More steps than any walk over a damaged fixture can take: it reads each byte of a block once at most, and no list
+/// is empty but with `detail=none`.
+const MOST_STEPS: usize = 20_000;
+
+pub fn run() {
+    sweep(&fixtures::with_long_doclist(), b"all", None);
+    sweep(&fixtures::with_updates(Detail::Full), b"ab", Some(1));
+    sweep(&fixtures::with_updates(Detail::Columns), b"abd", Some(0));
+    sweep(&fixtures::with_updates(Detail::None), b"abd", None);
+    sweep(&fixtures::with_tombstones(), b"a", None);
+    sweep(&fixtures::with_token_data(), b"ab", Some(0));
+}
+
+fn sweep(fixture: &Fixture, token: &[u8], column: Option<u32>) {
+    let columns = column.map(|column| ColumnSet::new([column]));
+    let whole = TermQuery { token, columns: columns.as_ref(), ..TermQuery::default() };
+    let descending = TermQuery { is_descending: true, ignores_token_data: true, ..whole };
+    let prefix = TermQuery { token: &token[..2.min(token.len())], is_prefix: true, ..whole };
+    // How many walks found the damage, and how many read over it.
+    let (mut found, mut unseen) = (0, 0);
+    let mut note = |read: Result<(), Failure>| match read {
+        Ok(()) => unseen += 1,
+        Err(Failure::Corrupt(_)) => found += 1,
+        Err(failure) => panic!("a store that never fails: {:?}", failure),
+    };
+    fixture.index.store.for_each_damage(|store| {
+        // The structure has a test of its own.
+        let Ok(mut index) = fixture.index.with_store(store) else { return };
+        index.read(|store, view| {
+            for query in [&whole, &descending, &prefix] {
+                note(walk(store, view, query));
+            }
+            note(jump(store, view, &whole, [40, 300, 500]));
+            note(jump(store, view, &descending, [400, 77, 3]));
+            note(scan(store, view));
+            for segment in view.structure.levels.iter().flat_map(|level| &level.segments) {
+                note(copy(store, view, segment));
+                note(walk_doclist_index(store, segment, false));
+                note(walk_doclist_index(store, segment, true));
+            }
+        });
+    });
+    assert!(found > 1000 && unseen > 1000, "{} {}", found, unseen);
+}
+
+fn walk(store: &mut MemoryStore, view: &IndexView<'_>, query: &TermQuery<'_>) -> Result<(), Failure> {
+    let mut matches = TermMatches::open(store, view, query)?;
+    for _ in 0..MOST_STEPS {
+        let Some(rowid) = matches.rowid() else { return Ok(()) };
+        for place in PositionReader::new(matches.list()).take(3).collect::<Vec<Position>>() {
+            if query.is_prefix {
+                matches.token_at(store, view, rowid, place)?;
+            }
+        }
+        if let Err(failure) = matches.next(store) {
+            assert_eq!((matches.rowid(), matches.next(store)), (None, Ok(())));
+            return Err(failure);
+        }
+    }
+    panic!("no end: {:?}", query);
+}
+
+fn jump(
+    store: &mut MemoryStore,
+    view: &IndexView<'_>,
+    query: &TermQuery<'_>,
+    targets: [i64; 3],
+) -> Result<(), Failure> {
+    let mut matches = TermMatches::open(store, view, query)?;
+    for target in targets {
+        let before = matches.rowid();
+        if let Err(failure) = matches.next_from(store, target) {
+            assert_eq!((matches.rowid(), matches.next_from(store, target)), (None, Ok(())));
+            return Err(failure);
+        }
+        assert!(matches.rowid().is_none() || before.is_some());
+    }
+    Ok(())
+}
+
+fn scan(store: &mut MemoryStore, view: &IndexView<'_>) -> Result<(), Failure> {
+    let mut scan = TermScan::open(store, view, b"ab")?;
+    for _ in 0..MOST_STEPS {
+        if scan.rowid().is_none() {
+            return Ok(());
+        }
+        if let Err(failure) = scan.next(store) {
+            assert_eq!((scan.rowid(), scan.next(store)), (None, Ok(())));
+            return Err(failure);
+        }
+    }
+    panic!("a scan has no end");
+}
+
+/// Reads a segment as a merge does.
+fn copy(store: &mut MemoryStore, view: &IndexView<'_>, segment: &Segment) -> Result<(), Failure> {
+    let mut tombstones = Tombstones::new();
+    let segments = std::slice::from_ref(segment);
+    let mut merged = MergedReader::of_segments(store, segments, view.definition.detail, &mut tombstones)?;
+    for _ in 0..MOST_STEPS {
+        let Some(reader) = merged.current_mut() else { return Ok(()) };
+        let mut length = 0;
+        reader.for_each_chunk(store, &mut |_, chunk| {
+            length += chunk.len();
+            Ok(())
+        })?;
+        merged.next(store, &mut tombstones)?;
+    }
+    panic!("a merge has no end");
+}
+
+fn walk_doclist_index(store: &mut dyn IndexStore, segment: &Segment, is_descending: bool) -> Result<(), Failure> {
+    let Some(leaves) = segment.leaves else { return Ok(()) };
+    let mut reader = DoclistIndexReader::open(store, segment.id, leaves.first.number(), is_descending)?;
+    for _ in 0..MOST_STEPS {
+        if reader.is_at_end() {
+            return Ok(());
+        }
+        reader.next(store)?;
+    }
+    panic!("a doclist index has no end");
+}

@@ -1,0 +1,198 @@
+//! The rows of a query and the walk over all terms, against a look at the text of every row.
+
+use rattlebell__sqlite_fts5::core::declaration::Detail;
+use rattlebell__sqlite_fts5::core::index::term_matches::{TermMatches, TermQuery};
+use rattlebell__sqlite_fts5::core::index::term_scan::TermScan;
+use rattlebell__sqlite_fts5::core::position::{ColumnSet, Position, PositionReader};
+use rattlebell__sqlite_fts5::core::store::IndexStore;
+
+use crate::index::fixtures::{self, Fixture};
+use crate::support::index::Row;
+
+pub fn run() {
+    let written = fixtures::all();
+    // What waits in memory has another part in the two tables whose deletes and queries go past it.
+    let waiting = written[..4].iter().map(Fixture::with_waiting);
+    for mut fixture in written.iter().cloned().chain(waiting) {
+        check_queries(&mut fixture);
+        check_scans(&mut fixture);
+    }
+    check_noted_tokens(Detail::Columns);
+    check_noted_tokens(Detail::None);
+    check_token_data();
+    check_unused_store();
+}
+
+/// Each term and each prefix of it, one more that no row has, under each set of columns and each flag.
+fn check_queries(fixture: &mut Fixture) {
+    let terms = fixture.terms();
+    let mut prefixes: Vec<&[u8]> = terms.iter().flat_map(|term| (1..=4).filter_map(|end| term.get(..end))).collect();
+    prefixes.push(b"zz");
+    prefixes.sort();
+    prefixes.dedup();
+    let columns = [None, Some(ColumnSet::new([0])), Some(ColumnSet::new([1])), Some(ColumnSet::default())];
+    let has_token_data = fixture.index.definition.has_token_data;
+    for columns in &columns {
+        let columns = columns.as_ref();
+        for token in terms.iter().map(Vec::as_slice).chain(prefixes.iter().copied()) {
+            let query = TermQuery { token, columns, ..TermQuery::default() };
+            check_query(fixture, &query);
+            check_query(fixture, &TermQuery { is_descending: true, ignores_token_data: true, ..query });
+            if has_token_data {
+                check_query(fixture, &TermQuery { ignores_token_data: true, ..query });
+            }
+        }
+        for token in &prefixes {
+            let query = TermQuery { token, columns, is_prefix: true, ..TermQuery::default() };
+            check_query(fixture, &query);
+            check_query(fixture, &TermQuery { is_descending: true, ..query });
+            check_query(fixture, &TermQuery { finds_instance_tokens: true, ..query });
+        }
+    }
+}
+
+fn check_query(fixture: &mut Fixture, query: &TermQuery<'_>) {
+    let expected = fixture.expected(query);
+    assert_eq!(fixture.index.rows(query).unwrap(), expected, "{:?}", query);
+    let rowids: Vec<i64> = expected.iter().map(|(rowid, _)| *rowid).collect();
+    let sample = rowids.len().div_ceil(12).max(1);
+    let around = |rowid: &i64| [rowid.saturating_sub(1), *rowid, rowid.saturating_add(1)];
+    for target in rowids.iter().step_by(sample).flat_map(around).chain([i64::MIN, i64::MAX]) {
+        check_jumps(fixture, query, &expected, target);
+    }
+    if query.is_prefix || fixture.index.definition.has_token_data && !query.ignores_token_data {
+        check_tokens(fixture, query, &expected);
+    }
+}
+
+/// Goes to `target` from the first row and from the second one, and on from there.
+fn check_jumps(fixture: &mut Fixture, query: &TermQuery<'_>, expected: &[Row], target: i64) {
+    let is_reached = |rowid: i64| if query.is_descending { rowid <= target } else { rowid >= target };
+    for start in 0..expected.len().min(2) {
+        let reached = expected.iter().skip(start + 1).position(|(rowid, _)| is_reached(*rowid));
+        let rest = reached.map_or(&[][..], |reached| &expected[start + 1 + reached..]);
+        fixture.index.read(|store, view| {
+            let mut matches = TermMatches::open(store, view, query).unwrap();
+            for _ in 0..start {
+                matches.next(store).unwrap();
+            }
+            matches.next_from(store, target).unwrap();
+            for (rowid, list) in rest.iter().take(3) {
+                let found = (matches.rowid(), matches.list());
+                assert_eq!(found, (Some(*rowid), list.as_slice()), "{:?} {}", query, target);
+                matches.next(store).unwrap();
+            }
+            assert!(rest.len() > 3 || matches.rowid().is_none());
+        });
+    }
+}
+
+/// Asks for the token at each place, and at one that has none.
+fn check_tokens(fixture: &mut Fixture, query: &TermQuery<'_>, expected: &[Row]) {
+    if fixture.index.definition.detail != Detail::Full {
+        return;
+    }
+    let tokens: Vec<(i64, Vec<(Position, Vec<u8>)>)> =
+        expected.iter().map(|(rowid, _)| (*rowid, fixture.tokens(*rowid))).collect();
+    fixture.index.read(|store, view| {
+        let mut matches = TermMatches::open(store, view, query).unwrap();
+        for (rowid, tokens) in tokens {
+            let list = matches.list().to_vec();
+            for place in PositionReader::new(&list) {
+                let found = matches.token_at(store, view, rowid, place).unwrap().unwrap().to_vec();
+                assert!(found.starts_with(query.token) && tokens.contains(&(place, found)), "{:?} {:?}", query, place);
+            }
+            if query.is_prefix {
+                let nowhere = Position { column: 7, offset: 7 };
+                assert_eq!(matches.token_at(store, view, rowid, nowhere).unwrap(), None);
+            }
+            matches.next(store).unwrap();
+        }
+    });
+}
+
+fn check_scans(fixture: &mut Fixture) {
+    let mut starts: Vec<Vec<u8>> = fixture.terms().into_iter().collect();
+    // Before every term, between two of them, and behind all but those of the prefix indexes.
+    starts.extend([Vec::new(), b"abcc".to_vec(), b"zz".to_vec()]);
+    for start in starts {
+        let expected = fixture.expected_scan(&start);
+        let found = fixture.index.read(|store, view| {
+            let mut scan = TermScan::open(store, view, &start).unwrap();
+            let mut found = Vec::new();
+            while let Some(rowid) = scan.rowid() {
+                found.push((scan.term().to_vec(), (rowid, scan.list().to_vec())));
+                scan.next(store).unwrap();
+            }
+            assert!(scan.term().is_empty() && scan.list().is_empty());
+            found
+        });
+        assert_eq!(found, expected);
+    }
+}
+
+/// Without offsets in the index the caller says which token stands where, and it is forgotten with the row.
+fn check_noted_tokens(detail: Detail) {
+    let mut fixture = fixtures::with_updates(detail);
+    fixture.index.read(|store, view| {
+        let query = TermQuery { token: b"ab", is_prefix: true, ..TermQuery::default() };
+        let mut matches = TermMatches::open(store, view, &query).unwrap();
+        let places = [Position { column: 0, offset: 2 }, Position { column: 1, offset: 0 }];
+        assert_eq!(matches.token_at(store, view, 3, places[0]).unwrap(), None);
+        matches.note_token(3, places[0], b"abd");
+        matches.note_token(3, places[1], b"abc");
+        assert_eq!(matches.token_at(store, view, 3, places[0]).unwrap(), Some(&b"abd"[..]));
+        assert_eq!(matches.token_at(store, view, 3, places[1]).unwrap(), Some(&b"abc"[..]));
+        assert_eq!(matches.token_at(store, view, 6, places[1]).unwrap(), None);
+        matches.forget_tokens();
+        assert_eq!(matches.token_at(store, view, 3, places[0]).unwrap(), None);
+    });
+}
+
+/// With `tokendata` only the terms that the query found can be noted, and forgetting leaves the walk as it is.
+fn check_token_data() {
+    let mut fixture = fixtures::with_token_data();
+    fixture.index.read(|store, view| {
+        let query = TermQuery { token: b"ab", ..TermQuery::default() };
+        let mut matches = TermMatches::open(store, view, &query).unwrap();
+        let place = Position { column: 0, offset: 1 };
+        assert_eq!(matches.token_at(store, view, 1, place).unwrap(), Some(&b"ab\0A"[..]));
+        matches.forget_tokens();
+        assert_eq!(matches.token_at(store, view, 1, place).unwrap(), None);
+        matches.note_token(1, place, b"abc");
+        assert_eq!(matches.token_at(store, view, 1, place).unwrap(), None);
+        matches.note_token(1, place, b"ab\0C");
+        assert_eq!(matches.token_at(store, view, 1, place).unwrap(), Some(&b"ab\0C"[..]));
+        matches.next(store).unwrap();
+        assert_eq!(matches.rowid(), Some(2));
+    });
+}
+
+/// Between two calls the store belongs to the caller: a doclist that is read already does not need its blocks, and a
+/// block that is gone is damage.
+fn check_unused_store() {
+    let mut fixture = fixtures::with_long_doclist();
+    fixture.index.read(|store, view| {
+        let query = TermQuery { token: b"all", ..TermQuery::default() };
+        let mut matches = TermMatches::open(store, view, &query).unwrap();
+        let mut prefixed = TermMatches::open(store, view, &TermQuery { is_prefix: true, ..query }).unwrap();
+        let first = view.structure.levels[0].segments[0].id;
+        store.delete_leaves(first).unwrap();
+        store.blocks.clear();
+        while matches.rowid().is_some_and(|rowid| rowid < 100) {
+            if matches.next(store).is_err() {
+                break;
+            }
+        }
+        assert_eq!(matches.rowid(), None);
+        matches.next(store).unwrap();
+        matches.next_from(store, 7).unwrap();
+        assert_eq!((matches.rowid(), matches.list()), (None, &[][..]));
+        let mut count = 0;
+        while prefixed.rowid().is_some() {
+            count += 1;
+            prefixed.next(store).unwrap();
+        }
+        assert_eq!(count, 290);
+    });
+}
