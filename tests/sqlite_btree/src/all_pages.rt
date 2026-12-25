@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use rattlebell__sqlite_btree::{Btree, BtreeError, SeekPosition, TreeFault, TreeKind};
+use rattlebell__sqlite_btree::{Btree, BtreeError, TreeFault, TreeKind};
 use rattlebell__sqlite_format::{
     AutoVacuum, DatabaseHeader, FormatVersion, NewDatabase, PageNumber, TextEncoding, WriteVersion,
 };
@@ -12,14 +12,16 @@ use rattlebell__sqlite_pager::{
     CheckpointMode, PageCopy, Pager, PagerError, PagerOptions, PagerSettings, Patience, TransactionState, Waiting,
     WriteIntent,
 };
-use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, Vfs};
+use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode};
 use sqlite_test_support::databases::{new_database, open_btree, FORMAT_VERSIONS};
-use sqlite_test_support::files::{crash_of_program, plant_file, read_file};
+use sqlite_test_support::files::{crash_of_program, extend_to_lock_bytes, plant_file, read_file};
 use sqlite_test_support::pages::{for_each_exchange, geometry, page};
 use sqlite_test_support::watched_vfs::{refuse_every_call, WatchedVfs};
 
 use super::tree_check::check_file;
-use super::{fill, new_btree, new_writer, open_file, open_writer, row, PATH};
+use super::{
+    cursor_on, file_with_table, fill, new_btree, new_writer, open_file, open_writer, row, table_with_rows, PATH,
+};
 
 pub fn run() {
     check_mode_of_an_empty_database();
@@ -28,11 +30,13 @@ pub fn run() {
     check_waiting();
     check_new_form();
     check_copy();
+    check_copy_of_an_empty_source();
     check_half_copy();
     check_copy_after_failures();
     check_refused_copy();
     check_damaged_source();
     check_pages();
+    check_images_within_a_transaction();
     check_page_of_the_lock_bytes();
 }
 
@@ -78,8 +82,7 @@ fn check_mode_and_log() {
     let is_open = BtreeError::Pager(PagerError::TransactionOpen);
     assert_eq!(btree.convert_to(FormatVersion::RollbackJournal), Err(is_open.clone()));
     assert_eq!(btree.checkpoint(CheckpointMode::Passive), Err(is_open));
-    let table = btree.create_tree(TreeKind::Table).unwrap();
-    fill(&mut btree, table, 0..40, 300);
+    let table = table_with_rows(&mut btree, 0..40, 300);
     btree.commit().unwrap();
     btree.end_read().unwrap();
 
@@ -163,8 +166,7 @@ fn check_new_form() {
     btree.change_new_database(set);
     assert_eq!(btree.geometry(), Ok(geometry(2048, 4)));
     btree.begin_write(WriteIntent::Reserved).unwrap();
-    let table = btree.create_tree(TreeKind::Table).unwrap();
-    fill(&mut btree, table, 0..5, 3000);
+    let table = table_with_rows(&mut btree, 0..5, 3000);
     btree.commit().unwrap();
     let header = btree.header().unwrap().unwrap();
     assert_eq!((header.geometry, header.encoding), (geometry(2048, 4), TextEncoding::Utf16Be));
@@ -183,15 +185,6 @@ fn check_new_form() {
     assert_eq!(check_file(&after, &[table])[0].len(), 5);
 }
 
-/// The file of a database with a table at page 2 of `count` rows, each of `length` bytes.
-fn file_with_rows(page_size: u32, count: i64, length: usize) -> Vec<u8> {
-    let (vfs, mut btree) = new_writer(new_database(geometry(page_size, 0), AutoVacuum::Off));
-    assert_eq!(btree.create_tree(TreeKind::Table), Ok(page(2)));
-    fill(&mut btree, page(2), 1..count + 1, length);
-    btree.commit().unwrap();
-    read_file(&*vfs, PATH)
-}
-
 /// The rows of the table at page 2, by their number and their length.
 fn shape_of(btree: &mut Btree) -> Result<(u64, u64), BtreeError> {
     let cursor = btree.open_row_cursor(page(2));
@@ -207,15 +200,14 @@ fn finish(copy: &mut PageCopy, target: &mut Btree, source: &mut Btree, pages: u3
 }
 
 fn check_copy() {
-    let source_file = file_with_rows(512, 30, 700);
-    for target_file in [Vec::new(), file_with_rows(512, 90, 40), file_with_rows(4096, 9, 40)] {
+    let source_file = file_with_table(512, 1..31, 700);
+    for target_file in [Vec::new(), file_with_table(512, 1..91, 40), file_with_table(4096, 1..10, 40)] {
         for version in FORMAT_VERSIONS {
             let (vfs, mut target) = open_file(&target_file);
             target.convert_to(version).unwrap();
             let (_, mut source) = open_file(&source_file);
             source.begin_read().unwrap();
-            let reader = source.open_row_cursor(page(2));
-            assert_eq!(source.seek_rowid(reader, 7), Ok(SeekPosition::Found));
+            let reader = cursor_on(&mut source, page(2), 7);
 
             let mut copy = PageCopy::default();
             let copied = finish(&mut copy, &mut target, &mut source, 10);
@@ -242,10 +234,34 @@ fn check_copy() {
     }
 }
 
+/// The copy of an empty source leaves a database that takes trees before its commit, in the form of the target. In WAL
+/// mode the target has a page already, whose copy has the encoding of a database without a schema.
+fn check_copy_of_an_empty_source() {
+    let form = NewDatabase { encoding: TextEncoding::Utf16Le, ..new_database(geometry(1024, 8), AutoVacuum::Full) };
+    for (version, encoding) in
+        [(FormatVersion::RollbackJournal, TextEncoding::Utf16Le), (FormatVersion::WriteAheadLog, TextEncoding::Utf8)]
+    {
+        let (vfs, mut target) = new_btree(form);
+        target.convert_to(version).unwrap();
+        let (_, mut source) = new_btree(new_database(geometry(512, 0), AutoVacuum::Off));
+        assert!(target.copy_pages(&mut PageCopy::default(), &mut source, 10).unwrap().is_done());
+        assert_eq!(table_with_rows(&mut target, 0..9, 700), page(3));
+        target.update_caller_fields(|fields| fields.user_version = 9).unwrap();
+        target.commit().unwrap();
+
+        let header = target.header().unwrap().unwrap();
+        assert_eq!((header.geometry, header.encoding), (geometry(1024, 8), encoding));
+        assert_eq!((header.fields.auto_vacuum(), header.fields.caller.user_version), (AutoVacuum::Full, 9));
+        target.end_read().unwrap();
+        target.checkpoint(CheckpointMode::Full).unwrap();
+        assert_eq!(check_file(&read_file(&*vfs, PATH), &[page(3)])[0].len(), 9);
+    }
+}
+
 /// Between two steps the target holds a part of either database, which nobody can commit or change.
 fn check_half_copy() {
-    let (_, mut source) = open_file(&file_with_rows(512, 30, 700));
-    let target_file = file_with_rows(512, 90, 40);
+    let (_, mut source) = open_file(&file_with_table(512, 1..31, 700));
+    let target_file = file_with_table(512, 1..91, 40);
     let (vfs, mut target) = open_file(&target_file);
     let mut copy = PageCopy::default();
     let due = Err(BtreeError::RollbackDue);
@@ -296,11 +312,11 @@ fn check_half_copy() {
 
 /// A rollback that is due holds a copy back on both sides, and a lock leaves the target as it was.
 fn check_copy_after_failures() {
-    let mut damaged = file_with_rows(512, 90, 40);
+    let mut damaged = file_with_table(512, 1..91, 40);
     // The header counts a free page, and there is none.
     damaged[39] += 1;
     let no_free_page = BtreeError::Corrupt { page: page(1), fault: TreeFault::ChainEnds };
-    let sound = file_with_rows(512, 30, 700);
+    let sound = file_with_table(512, 1..31, 700);
     let mut copy = PageCopy::default();
     let (_, mut source) = open_file(&sound);
     let (_, mut target) = open_file(&damaged);
@@ -329,7 +345,7 @@ fn check_copy_after_failures() {
 /// Each call of the file system of the target fails in turn. A copy that failed can only go on or be undone, and the
 /// target is the old database or the new one.
 fn check_refused_copy() {
-    let (source_file, target_file) = (file_with_rows(512, 20, 700), file_with_rows(512, 60, 40));
+    let (source_file, target_file) = (file_with_table(512, 1..21, 700), file_with_table(512, 1..61, 40));
     let mut due_count = 0;
     let calls = refuse_every_call(|refusal| {
         let files = MemoryVfs::new(1, 0);
@@ -368,7 +384,7 @@ fn check_refused_copy() {
 
 /// A copy takes pages, not trees, so a damaged source is copied as it is, and an error of its header is no panic.
 fn check_damaged_source() {
-    let sound = file_with_rows(512, 30, 700);
+    let sound = file_with_table(512, 1..31, 700);
     let mut answers = [0; 2];
     let mut copy_from = |file: &[u8]| {
         let (vfs, mut target) = open_file(&[]);
@@ -413,8 +429,7 @@ fn check_pages() {
     btree.begin_read().unwrap();
     assert_eq!(btree.read_page(page(1)), no_such_page(1));
     btree.begin_write(WriteIntent::Reserved).unwrap();
-    let table = btree.create_tree(TreeKind::Table).unwrap();
-    fill(&mut btree, table, 0..30, 900);
+    let table = table_with_rows(&mut btree, 0..30, 900);
     btree.commit().unwrap();
     btree.begin_write(WriteIntent::Reserved).unwrap();
     fill(&mut btree, table, 10..20, 40);
@@ -437,15 +452,30 @@ fn check_pages() {
     assert_eq!(btree.read_page(table), Ok(vec![0xff; 512]));
 }
 
-/// With pages of 65536 bytes the lock bytes lie on the page 16385. The file is sparse until the page before it.
+/// An image taken before the commit is a database with what the transaction sees: in the first one of a database, after
+/// it grew, and after it shrank.
+fn check_images_within_a_transaction() {
+    let (_, mut btree) = new_writer(new_database(geometry(512, 0), AutoVacuum::Incremental));
+    let table = btree.create_tree(TreeKind::Table).unwrap();
+    let mut page_counts = Vec::new();
+    for (rowids, length, row_count) in [(0..30, 900, 30), (30..60, 900, 60), (0..50, 40, 60)] {
+        fill(&mut btree, table, rowids, length);
+        btree.incremental_vacuum(u32::MAX).unwrap();
+        let image = image_of(&mut btree);
+        assert_eq!(check_file(&image, &[table])[0].len(), row_count);
+        page_counts.push(btree.pager().page_count());
+        btree.commit().unwrap();
+        btree.begin_write(WriteIntent::Reserved).unwrap();
+    }
+    assert!(page_counts[0] < page_counts[1] && page_counts[2] < page_counts[1], "{:?}", page_counts);
+}
+
+/// The page of the lock bytes is zeros in an image, and no page before the database reaches behind it.
 fn check_page_of_the_lock_bytes() {
     let (vfs, mut btree) = new_writer(new_database(geometry(65536, 0), AutoVacuum::Off));
     btree.commit().unwrap();
     drop(btree);
-    let mut file = vfs.open(PATH, OpenMode::ReadWrite).unwrap();
-    file.truncate(16384 * 65536).unwrap();
-    file.write_at(&16384_u32.to_be_bytes(), 28).unwrap();
-    drop(file);
+    extend_to_lock_bytes(&*vfs, PATH);
 
     let mut btree = open_btree(vfs, PATH, NewDatabase::default());
     btree.begin_write(WriteIntent::Reserved).unwrap();

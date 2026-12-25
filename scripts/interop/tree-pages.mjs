@@ -8,7 +8,7 @@ export const LEAF_INDEX = 10;
 export const LEAF_TABLE = 13;
 
 const SMALLEST_CELL = 4;
-const PAGE_NUMBER_LENGTH = 4;
+export const PAGE_NUMBER_LENGTH = 4;
 
 export const readPageSize = (file) =>
 {
@@ -67,6 +67,9 @@ export const readTreePage = (file, page) =>
   };
 };
 
+// The least that a payload with overflow pages leaves in its cell, as sqlite3BtreeOpen of btree.c has it.
+export const computeLeastLocalLength = (usableSize) => Math.floor(((usableSize - 12) * 32) / 255) - 23;
+
 // How many bytes of a payload stand in its cell, as btreePayloadToLocal of btree.c has it. The others stand on overflow
 // pages.
 const computeLocalLength = (payloadLength, kind, usableSize) =>
@@ -78,7 +81,7 @@ const computeLocalLength = (payloadLength, kind, usableSize) =>
     return payloadLength;
   }
 
-  const least = Math.floor(((usableSize - 12) * 32) / 255) - 23;
+  const least = computeLeastLocalLength(usableSize);
   const length = least + ((payloadLength - least) % (usableSize - PAGE_NUMBER_LENGTH));
 
   return length <= most ? length : least;
