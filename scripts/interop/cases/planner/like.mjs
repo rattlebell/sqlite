@@ -111,6 +111,16 @@ const further = [
   'SELECT s.a, t.a FROM t, t AS s WHERE s.y GLOB \'[a-c]*\' AND t.y GLOB \'*\'',
   'SELECT s.a, t.a FROM t, t AS s WHERE s.y GLOB \'[]a-c]*\' AND t.y GLOB \'?*\'',
   'SELECT s.a, t.a FROM t, t AS s WHERE s.y GLOB \'*[a\' AND t.y GLOB \'*\'',
+];
+
+// A pattern so long that the 16 bits of the estimate overflow. Each comparison reads it whole, so the rows are few.
+const longPatternSetup = [
+  'CREATE TABLE t(a INTEGER PRIMARY KEY, y, i INTEGER)',
+  'CREATE INDEX ty ON t(y, i)',
+  "INSERT INTO t VALUES (1, 'abc', 1), (2, 'aa', 2), (3, NULL, 3), (4, 12, 4), (5, x'6161', 5)",
+];
+
+const longPatternStatements = [
   `SELECT s.a, t.a FROM t, t AS s WHERE s.y LIKE '%${'a'.repeat(20000)}' AND t.y LIKE '%'`,
   `SELECT s.a, t.a FROM t AS s, t WHERE s.y LIKE '%${'a'.repeat(20000)}' AND t.y LIKE '%'`,
 ];
@@ -201,6 +211,7 @@ export const plannerLikeCases = createPlannerCases(89000, [
   { name: 'a LIKE with each beginning', setup: setUp(''), statements: encodeStatements(likes) },
   { name: 'a GLOB with each beginning', setup: setUp(''), statements: encodeStatements(globs) },
   { name: 'a LIKE beside other conditions', setup: setUp(''), statements: further },
+  { name: 'a LIKE with a pattern of 20000 characters', setup: longPatternSetup, statements: longPatternStatements },
   { name: 'a LEFT JOIN over entries in two passes', setup: twoPassSetup, statements: twoPassStatements },
   {
     name: 'a LIKE that counts the case',
