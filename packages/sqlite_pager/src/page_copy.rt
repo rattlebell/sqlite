@@ -1,0 +1,128 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__sqlite_format::PageNumber;
+
+use crate::core::database_state::DatabaseSize;
+use crate::core::page_cache::PageImage;
+use crate::core::page_copy_plan::{
+    first_page_of_copy, first_page_of_empty_copy, last_copied_page, next_page_to_copy, progress_of, CopyPosition,
+    CopyProgress,
+};
+use crate::error::PagerError;
+use crate::pager::{Pager, TransactionState, WriteIntent};
+
+/// The exchange of all pages of one database, the target, for those of another one, the source, in steps of any size.
+/// It is a plain value that holds neither: what it began lies in the write transaction of the target, so whoever ends
+/// that ends the copy, and one that is forgotten leaves nothing but that transaction.
+///
+/// It tells the two pagers from step to step by what they counted, not by their names, so give it the same two.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PageCopy {
+    /// `None` until a step got as far as the pages.
+    position: Option<CopyPosition>,
+}
+
+impl PageCopy {
+    /// Copies up to `pages` pages. Once the progress is done, a commit of the target brings the copy into force, and a
+    /// rollback at any time leaves the target as it was.
+    ///
+    /// Where no write transaction is open on the target, the step begins one that keeps every other program out, and
+    /// the copy with it. It also begins anew where a page of the source or of the target changed since the last step,
+    /// by a program or by a rollback. After an error of a lock or of the source it goes on with the next call, and
+    /// after `PagerError::Vfs` of the target only a rollback of that does.
+    ///
+    /// The source is read as its open transaction reads it, with changes that are not committed yet. Where none is
+    /// open, the step reads in one of its own, so other programs can write between two steps.
+    ///
+    /// The target takes the size of the pages from the source. Where it had another one, the first step puts its whole
+    /// file into the journal, whatever `pages` is, and it is refused with `PagerError::ReadOnly` in WAL mode and with
+    /// `PagerError::SavepointOpen` under a savepoint. The target keeps its mode, its change counter and its schema
+    /// cookie, which both go on, and its limit of pages, past which the copy is `PagerError::Full`.
+    ///
+    /// An empty source leaves an empty target as it is, and makes any other one a database without a schema.
+    pub fn step(&mut self, source: &mut Pager, target: &mut Pager, pages: u32) -> Result<CopyProgress, PagerError> {
+        let is_read_begun = source.transaction() == TransactionState::None;
+        source.begin_read()?;
+        let answer = self.step_in_read(source, target, pages);
+        let ended = if is_read_begun { source.end_read() } else { Ok(()) };
+        let progress = answer?;
+        ended?;
+        Ok(progress)
+    }
+
+    /// A step with a transaction open on the source.
+    fn step_in_read(
+        &mut self,
+        source: &mut Pager,
+        target: &mut Pager,
+        pages: u32,
+    ) -> Result<CopyProgress, PagerError> {
+        if target.transaction() != TransactionState::Write {
+            self.position = None;
+            target.begin_write(WriteIntent::Exclusive)?;
+        }
+        let source_mark = source.content_mark();
+        let mut last_copied = last_copied_page(self.position, source_mark, target.content_mark());
+        let source_size = source_mark
+            .geometry
+            .zip(PageNumber::new(source_mark.page_count))
+            .map(|(geometry, last_page)| DatabaseSize { geometry, last_page });
+        let answer = match source_size {
+            Some(size) => copy_pages(source, size, target, &mut last_copied, pages),
+            None => copy_nothing(target, &mut last_copied),
+        };
+        // An error may have come behind pages that the target has.
+        let position = CopyPosition { last_copied, source: source_mark, target: target.content_mark() };
+        self.position = Some(position);
+        answer
+    }
+}
+
+/// Copies up to `pages` pages of a source of the size `size` behind `last_copied`, which it counts up with each page.
+fn copy_pages(
+    source: &mut Pager,
+    size: DatabaseSize,
+    target: &mut Pager,
+    last_copied: &mut u32,
+    pages: u32,
+) -> Result<CopyProgress, PagerError> {
+    for _ in 0..pages {
+        let Some(page) = next_page_to_copy(size, *last_copied) else { break };
+        let image = source.read(page)?;
+        if page == PageNumber::FIRST {
+            let first_page = first_page_of_copy(&image, target.header()?).map_err(PagerError::NotADatabase)?;
+            target.replace_first_page(size.geometry, PageImage::new(first_page))?;
+        } else {
+            target.replace_page(page, image)?;
+        }
+        *last_copied = page.get();
+    }
+    let progress = progress_of(size, *last_copied);
+    if progress.is_done() {
+        cut_behind(target, *last_copied)?;
+    }
+    Ok(progress)
+}
+
+/// Copies an empty source, as one page that no database has.
+fn copy_nothing(target: &mut Pager, last_copied: &mut u32) -> Result<CopyProgress, PagerError> {
+    if *last_copied == 0 {
+        if let Some(header) = target.header()? {
+            let geometry = header.geometry;
+            target.replace_first_page(geometry, PageImage::new(first_page_of_empty_copy(header)))?;
+            *last_copied = PageNumber::FIRST.get();
+        }
+    }
+    cut_behind(target, *last_copied)?;
+    Ok(CopyProgress { pages_left: 0, page_count: 0 })
+}
+
+/// Drops the pages of the target behind the last one of the copy.
+fn cut_behind(target: &mut Pager, last_copied: u32) -> Result<(), PagerError> {
+    match PageNumber::new(last_copied) {
+        Some(last_page) => target.truncate_image(last_page),
+        None => Ok(()),
+    }
+}
