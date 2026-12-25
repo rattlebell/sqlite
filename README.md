@@ -27,7 +27,7 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 | `sqlite_wal`       | the write-ahead log, for a single process: frames, transactions, recovery, checkpoints    | vfs, format            | ready   |
 | `sqlite_fts5`      | full text search: FTS5 and `fts5vocab`, tokenizers, the query language, `bm25`, `snippet` | functions, vm, format  | ready   |
 | `sqlite_rtree`     | the R-tree                                                                                | planner                | planned |
-| `sqlite`           | the public package: connection, statement, rows                                           | all of the above       | planned |
+| `sqlite`           | the public package: connection, statement, rows                                           | format, functions, pager, planner, schema, syntax, vfs, vm | in work |
 
 A database in WAL mode belongs to one `Pager` at a time, as in SQLite under `PRAGMA locking_mode = EXCLUSIVE`: a program
 with the C library is refused as busy meanwhile.
@@ -58,7 +58,7 @@ Inside this repository every package reaches the build by path, so neither hold 
 | Path                              | What it holds                                                                             |
 | --------------------------------- | ----------------------------------------------------------------------------------------- |
 | `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`                       |
-| `tests`                           | `sqlite_tests`, the one private test program of every package                             |
+| `tests`                           | `test_program`, the one private test program of every package                             |
 | `tests/<name>`                    | the private crate with the checks of one package against known answers                    |
 | `tests/support`                   | the private crate with what the checks of several packages share                          |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
