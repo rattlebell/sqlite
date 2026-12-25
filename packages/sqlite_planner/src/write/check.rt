@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+//! The programs that hold the rows of a database against its schema. `PRAGMA integrity_check`, `PRAGMA quick_check`,
+//! and `PRAGMA foreign_key_check` in `pragma.c`.
+
+mod columns;
+mod entries;
+mod foreign_keys;
+mod messages;
+mod rows;
+
+use rattlebell__sqlite_vm::{Comparison, Instruction, IntegrityScope, Program, RegisterRange};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::check::{IntegrityPlan, PageScope, TableCheckPlan};
+use crate::plan::row_program::RowPrograms;
+use crate::write::check::messages::Messages;
+use crate::write::parts::{parts_of_entries, refuse_too_many_parts};
+use crate::write::record::register_of;
+use crate::write::routine::RoutineWriter;
+
+impl IntegrityPlan {
+    /// The program that carries it out.
+    pub(crate) fn compile(&self) -> Result<Program, PlanError> {
+        let written = self.header.write_program(&RowPrograms::default(), |writer| {
+            // A CHECK or an index that fails to compute does so for the row that it is computed for.
+            writer.without_constants(|writer| writer.write_integrity_check(self))
+        })?;
+        Ok(written.program)
+    }
+}
+
+impl RoutineWriter<'_> {
+    fn write_integrity_check(&mut self, plan: &IntegrityPlan) -> Result<(), PlanError> {
+        refuse_too_many_parts(parts_of_entries(plan.tables.iter().flat_map(|table| &table.table.indexes)))?;
+        let messages = self.begin_messages(plan.most_messages);
+        if !plan.roots.is_empty() {
+            let counts = self.check_trees(plan, &messages)?;
+            for table in &plan.tables {
+                self.compare_counts(table, counts, &messages)?;
+            }
+            for table in &plan.tables {
+                self.check_rows(table, counts, &messages)?;
+            }
+        }
+        for declared in &plan.modules {
+            let table = self.code.virtual_table(declared.handle().clone());
+            let (into, sound) = (self.code.register(), self.code.label());
+            self.code.push(Instruction::VirtualCheck { table, is_quick: plan.is_quick, into });
+            self.jump_if_null(into, sound);
+            self.report(into, &messages);
+            self.code.place(sound);
+        }
+        self.end_messages(&messages)
+    }
+
+    /// Checks the trees, all of whose faults are one message, and gives the registers with the counts of their entries.
+    fn check_trees(&mut self, plan: &IntegrityPlan, messages: &Messages) -> Result<RegisterRange, PlanError> {
+        let (counts, faults) = (self.code.registers(plan.roots.len()), self.code.register());
+        self.code.push(Instruction::CheckIntegrity {
+            database: plan.database,
+            roots: plan.roots.clone(),
+            scope: match plan.scope {
+                PageScope::Database => IntegrityScope::Database,
+                PageScope::Freelist => IntegrityScope::TreesAndFreelist,
+                PageScope::Trees => IntegrityScope::Trees,
+            },
+            budget: messages.remaining,
+            counts,
+            into: faults,
+        });
+        let sound = self.code.label();
+        self.jump_if_null(faults, sound);
+        let message = self.load_message(&[b"*** in database ", plan.name.as_bytes(), b" ***\n"])?;
+        self.append(message, faults);
+        // Its faults went off the budget one by one.
+        self.emit_message(message);
+        self.end_if_used_up(messages);
+        self.code.place(sound);
+        Ok(counts)
+    }
+
+    /// Holds the number of entries of each index that leaves out no row against the number of rows.
+    fn compare_counts(
+        &mut self,
+        plan: &TableCheckPlan,
+        counts: RegisterRange,
+        messages: &Messages,
+    ) -> Result<(), PlanError> {
+        let rows = register_of(counts, plan.tree)?;
+        for position in &plan.whole_indexes {
+            let entries = register_of(counts, plan.first_index_tree + position.position())?;
+            let index = plan.table.indexes.get(position.position()).ok_or(PlanErrorKind::Inconsistent)?;
+            let sound = self.code.label();
+            self.jump_by_registers(Comparison::Equal, entries, rows, false, sound);
+            let message = self.load_message(&[b"wrong # of entries in index ", index.index.name.as_bytes()])?;
+            self.report(message, messages);
+            self.code.place(sound);
+        }
+        Ok(())
+    }
+}
