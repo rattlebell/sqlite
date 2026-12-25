@@ -1,10 +1,11 @@
 //! A connection with the modules of the package that runs a text of SQL. The planner takes no virtual table in a query
 //! yet, and none as the target of a change. So the statements over one are done here by hand, over the traits of the
-//! table, and every other one by the connection itself. The tests of the package and the commands of `interop/rtree.rt`
-//! run every statement by `run`.
+//! table, be it one of `rtree`, `rtree_i32`, or `geopoly`, and every other one by the connection itself. The tests of
+//! the package and the commands of `interop/rtree.rt` run every statement by `run`.
 //!
 //! A statement by hand names one virtual table. Its WHERE is of terms joined by AND, each a column beside a constant or
-//! beside the call of a query function. A result is of columns, and an assigned value is a constant.
+//! beside the call of a query function, or the call of a function with columns and constants, such as
+//! `geopoly_overlap(_shape, constant)`. A result is of columns, and an assigned value is a constant.
 
 mod programs;
 
@@ -16,19 +17,19 @@ use rattlebell__sqlite_functions::{FunctionRegistry, FunctionSettings};
 use rattlebell__sqlite_rtree::{modules, register};
 use rattlebell__sqlite_schema::Relation;
 use rattlebell__sqlite_syntax::{
-    parse, BinaryOperator, ConflictAction, Expression, ExpressionKind, Insert, InsertSource, LikeOperator, Name,
-    ObjectName, Parameters, ParseSettings, Query, ResultColumnKind, Select, SelectCore, SourceKind, Span, Statement,
-    StatementKind, Update,
+    parse, BinaryOperator, ConflictAction, Expression, ExpressionKind, FunctionCall, Insert, InsertSource,
+    LikeOperator, Name, ObjectName, Parameters, ParseSettings, Query, ResultColumnKind, Select, SelectCore, SourceKind,
+    Span, Statement, StatementKind, Update,
 };
 use rattlebell__sqlite_vm::{
     Affinity, CheckedPlan, Comparison, ConflictClause, ConflictResolution, ConstraintOperator, DatabaseId,
-    IndexConstraint, IndexPlan, IndexQuestion, PlanAnswer, Program, RowsWanted, UsedColumns, ValueOrder,
+    IndexConstraint, IndexPlan, IndexQuestion, PlanAnswer, Program, RowsWanted, TableOverload, UsedColumns, ValueOrder,
 };
 use sqlite_planner_tests::support::{Answer, ConnectedModules, Failure, PlannedConnection};
 use sqlite_test_support::pages::in_encoding;
 use sqlite_vm_tests::support::{column_subject, integer, text, Rows};
 
-use programs::{Column, NewRow, RightSide, Target};
+use programs::{CallArgument, CalledFunction, Column, NewRow, RightSide, RowCall, Target};
 
 /// What a statement without a clause does with a broken constraint.
 const ABORT: ConflictResolution = ConflictResolution::Fail(ConflictClause::Abort);
@@ -102,8 +103,8 @@ pub fn plan_of(connection: &mut PlannedConnection, text: &str) -> IndexPlan {
     let statement = parse(text.as_bytes(), &ParseSettings::default()).unwrap().statement.unwrap();
     let query = query_of(&statement).unwrap();
     let target = target_of(connection, source_of(query).unwrap()).unwrap().unwrap();
-    let terms = terms_of(connection, &target, query.filter.as_ref(), text).unwrap();
-    plan_for(&target, &terms).unwrap().plan().clone()
+    let filter = filter_of(connection, &target, query.filter.as_ref(), text).unwrap();
+    plan_for(&target, &filter.terms).unwrap().plan().clone()
 }
 
 /// The program that gives the rows of a query over a virtual table, for a test that has it stand on one of them.
@@ -111,9 +112,9 @@ pub fn program_of(connection: &mut PlannedConnection, text: &str) -> Arc<Program
     let statement = parse(text.as_bytes(), &ParseSettings::default()).unwrap().statement.unwrap();
     let query = query_of(&statement).unwrap();
     let target = target_of(connection, source_of(query).unwrap()).unwrap().unwrap();
-    let terms = terms_of(connection, &target, query.filter.as_ref(), text).unwrap();
+    let Filter { terms, calls } = filter_of(connection, &target, query.filter.as_ref(), text).unwrap();
     let plan = plan_for(&target, &terms).unwrap();
-    programs::scan(&target, plan.plan(), right_sides(&plan, terms), &all_columns(&target))
+    programs::scan(&target, plan.plan(), right_sides(&plan, terms), &all_columns(&target), &calls)
 }
 
 /// What a table of the main database says to `PRAGMA integrity_check`, which the planner does not take yet, or NULL.
@@ -123,7 +124,15 @@ pub fn integrity_report(connection: &mut PlannedConnection, table: &str) -> Valu
     connection.run_by_hand(programs::check(&target)).unwrap().remove(0).remove(0)
 }
 
-/// A term of a WHERE clause.
+/// A WHERE clause.
+struct Filter {
+    /// What the table is asked about.
+    terms: Vec<Term>,
+    /// The calls that the statement makes for each row. One that is a term too no plan of the package checks.
+    calls: Vec<RowCall>,
+}
+
+/// A term of a WHERE clause that a table may take.
 struct Term {
     column: Column,
     operator: ConstraintOperator,
@@ -202,50 +211,63 @@ fn select(connection: &mut PlannedConnection, target: &Target, query: &Query, te
     let mut columns = Vec::new();
     for column in &query.columns {
         match &column.kind {
-            ResultColumnKind::All => columns.extend(all_columns(target).into_iter().skip(1)),
+            ResultColumnKind::All => columns.extend(shown_columns(target)),
             ResultColumnKind::Expression { expression, .. } => columns.push(column_of(target, expression, text)),
             ResultColumnKind::AllOf(_) => panic!("not by hand: {}", text),
         }
     }
-    let terms = terms_of(connection, target, query.filter.as_ref(), text)?;
-    let found = matching_rows(connection, target, terms)?;
+    let filter = filter_of(connection, target, query.filter.as_ref(), text)?;
+    let found = matching_rows(connection, target, filter)?;
     Ok(found.into_iter().map(|row| columns.iter().map(|column| row[place_of(*column)].clone()).collect()).collect())
 }
 
-/// The rowid and every column of each row that meets the terms, in the order of the scan.
-fn matching_rows(connection: &mut PlannedConnection, target: &Target, terms: Vec<Term>) -> Result<Rows, Failure> {
+/// The rowid and every column of each row that meets a WHERE clause, in the order of the scan.
+fn matching_rows(connection: &mut PlannedConnection, target: &Target, filter: Filter) -> Result<Rows, Failure> {
+    let Filter { terms, calls } = filter;
     let plan = plan_for(target, &terms)?;
     let is_checked =
         |place: usize| plan.plan().arguments.iter().any(|argument| argument.constraint == place && argument.is_checked);
     // What the plan does not check the statement does.
     let mut unchecked = Vec::new();
     for (_, term) in terms.iter().enumerate().filter(|(place, _)| !is_checked(*place)) {
-        let (ConstraintOperator::Compares(comparison), RightSide::Value(right)) = (term.operator, &term.right_side)
-        else {
-            panic!("nobody checks a term of {:?}", term.operator);
+        let (comparison, right) = match (term.operator, &term.right_side) {
+            (ConstraintOperator::Compares(comparison), RightSide::Value(right)) => (comparison, right.clone()),
+            // It is among the calls.
+            (ConstraintOperator::Function(_), _) => continue,
+            (operator, _) => panic!("nobody checks a term of {:?}", operator),
         };
-        unchecked.push((place_of(term.column), comparison, affinity_of(target, term.column), right.clone()));
+        let (affinity, collation) = comparison_by(target, term.column);
+        let order = ValueOrder::new(collation, target.encoding);
+        unchecked.push((place_of(term.column), comparison, affinity, order, right));
     }
-    let program = programs::scan(target, plan.plan(), right_sides(&plan, terms), &all_columns(target));
+    let columns = all_columns(target);
+    let program = programs::scan(target, plan.plan(), right_sides(&plan, terms), &columns, &calls);
     let mut rows = connection.run_by_hand(program)?;
-    let order = ValueOrder::new(Collation::Binary, target.encoding);
     rows.retain(|row| {
-        unchecked.iter().all(|(place, comparison, affinity, right)| {
+        let is_met = unchecked.iter().all(|(place, comparison, affinity, order, right)| {
             let (left, right) = (row[*place].as_value_ref(), right.as_value_ref());
             order.holds(*comparison, *affinity, left, right) == Some(true)
-        })
+        });
+        // The functions of the package answer with an integer or NULL.
+        is_met && row[columns.len()..].iter().all(|value| matches!(value, Value::Integer(number) if *number != 0))
     });
+    rows.iter_mut().for_each(|row| row.truncate(columns.len()));
     Ok(rows)
 }
 
-/// The affinity of a column, by the types that the tables of the package give theirs.
-fn affinity_of(target: &Target, column: Column) -> Affinity {
-    let Some(column) = column else { return Affinity::Integer };
-    match &*target.handle.declaration().unwrap().columns()[column].declared_type {
+/// The affinity and the collation of a column, by the types that the tables of the package and of its tests have.
+fn comparison_by(target: &Target, column: Column) -> (Affinity, Collation) {
+    let Some(column) = column else { return (Affinity::Integer, Collation::Binary) };
+    let declaration = target.handle.declaration().unwrap();
+    let column = &declaration.columns()[column];
+    let affinity = match &*column.declared_type.to_ascii_uppercase() {
         "INT" => Affinity::Integer,
         "REAL" => Affinity::Real,
+        "TEXT" => Affinity::Text,
         _ => Affinity::Blob,
-    }
+    };
+    let collation = if column.collation.eq_ignore_ascii_case("NOCASE") { Collation::NoCase } else { Collation::Binary };
+    (affinity, collation)
 }
 
 /// The rowid and every column of a table.
@@ -253,6 +275,13 @@ fn all_columns(target: &Target) -> Vec<Column> {
     let mut columns = vec![None];
     columns.extend((0..target.column_count()).map(Some));
     columns
+}
+
+/// The columns that `*` and an INSERT without names stand for.
+fn shown_columns(target: &Target) -> Vec<Column> {
+    let declaration = target.handle.declaration().unwrap();
+    let columns = declaration.columns().iter().enumerate();
+    columns.filter(|(_, column)| !column.is_hidden).map(|(place, _)| Some(place)).collect()
 }
 
 /// Where a column stands among `all_columns`.
@@ -270,13 +299,13 @@ fn change_rows(
     assigned: Option<&BTreeMap<Column, Value>>,
     resolution: ConflictResolution,
 ) -> Result<(), Failure> {
-    let terms = terms_of(connection, target, filter, text)?;
-    let plan = plan_for(target, &terms)?;
-    if plan.plan().has_one_row && terms.len() == 1 {
-        let right_sides = right_sides(&plan, terms);
+    let filter = filter_of(connection, target, filter, text)?;
+    let plan = plan_for(target, &filter.terms)?;
+    if plan.plan().has_one_row && filter.terms.len() == 1 && filter.calls.is_empty() {
+        let right_sides = right_sides(&plan, filter.terms);
         return programs::change_one(connection, target, plan.plan(), right_sides, assigned, resolution);
     }
-    let mut rows = matching_rows(connection, target, terms)?;
+    let mut rows = matching_rows(connection, target, filter)?;
     if assigned.is_none() {
         // SQLite keeps the rowids of a DELETE as a set, which has an order.
         rows.sort_by_key(|row| if let Value::Integer(rowid) = row[0] { rowid } else { panic!("no rowid: {:?}", row) });
@@ -299,7 +328,7 @@ fn new_rows(
         return Err(failure);
     }
     let named: Vec<Column> = match &*insert.target.columns {
-        [] => all_columns(target).into_iter().skip(1).collect(),
+        [] => shown_columns(target),
         names => names.iter().map(|name| column_named(target, name)).collect(),
     };
     let new_row = |values: Vec<Value>| {
@@ -331,35 +360,78 @@ fn assigned_values(
     Ok(assigned)
 }
 
-fn terms_of(
+fn filter_of(
     connection: &mut PlannedConnection,
     target: &Target,
     filter: Option<&Expression>,
     text: &str,
-) -> Result<Vec<Term>, Failure> {
-    let mut terms = Vec::new();
+) -> Result<Filter, Failure> {
+    // SQLite puts a MATCH and a call behind the comparisons, the last one first. `sqlite3WhereExprAnalyze`.
+    let (mut terms, mut asked, mut calls) = (Vec::new(), Vec::new(), Vec::new());
     let mut rest: Vec<&Expression> = filter.into_iter().collect();
     while let Some(expression) = rest.pop() {
-        let term = match &expression.kind {
+        match &expression.kind {
             ExpressionKind::Binary { operator: BinaryOperator::And, left, right } => {
                 rest.extend([&**right, &**left]);
-                continue;
             }
-            ExpressionKind::Binary { operator, left, right } => Term {
+            ExpressionKind::Binary { operator, left, right } => terms.push(Term {
                 column: column_of(target, left, text),
                 operator: ConstraintOperator::Compares(comparison_of(*operator, text)),
                 right_side: RightSide::Value(values_of(connection, &[right], text)?.remove(0)),
-            },
-            ExpressionKind::Like(like) if like.operator == LikeOperator::Match => Term {
+            }),
+            ExpressionKind::Like(like) if like.operator == LikeOperator::Match => asked.push(Term {
                 column: column_of(target, &like.operand, text),
                 operator: ConstraintOperator::Match,
                 right_side: asked_value(connection, &like.pattern, text)?,
-            },
+            }),
+            ExpressionKind::Function(call) => {
+                let (term, call) = called_term(connection, target, call, text)?;
+                asked.extend(term);
+                calls.push(call);
+            }
             _ => panic!("not by hand: {}", text),
-        };
-        terms.push(term);
+        }
     }
-    Ok(terms)
+    terms.extend(asked.into_iter().rev());
+    Ok(Filter { terms, calls })
+}
+
+/// A call that has to be true, and the term it is where the table has the function and gives it a constraint. The table
+/// is asked where the first argument is a column of it. `isAuxiliaryVtabOperator` in `whereexpr.c`.
+fn called_term(
+    connection: &mut PlannedConnection,
+    target: &Target,
+    call: &FunctionCall,
+    text: &str,
+) -> Result<(Option<Term>, RowCall), Failure> {
+    let name = call.name.text().to_string();
+    let mut arguments = Vec::new();
+    for argument in &call.arguments {
+        arguments.push(match &argument.kind {
+            ExpressionKind::Column(_) => CallArgument::Column(column_of(target, argument, text)),
+            _ => CallArgument::Value(values_of(connection, &[argument], text)?.remove(0)),
+        });
+    }
+    let overload = match &*arguments {
+        [CallArgument::Column(_), ..] => target.handle.find_function(&name, arguments.len()),
+        _ => None,
+    };
+    let term = match (&overload, &*arguments) {
+        (
+            Some(TableOverload { constraint: Some(constraint), .. }),
+            [CallArgument::Column(column), CallArgument::Value(value)],
+        ) => Some(Term {
+            column: *column,
+            operator: ConstraintOperator::Function(*constraint),
+            right_side: RightSide::Value(value.clone()),
+        }),
+        _ => None,
+    };
+    let function = match overload {
+        Some(overload) => CalledFunction::OfTable(overload.function),
+        None => CalledFunction::OfConnection(programs::scalar_function(connection, &name, arguments.len())),
+    };
+    Ok((term, RowCall { name, function, arguments }))
 }
 
 /// What stands behind MATCH: the call of a function, or a constant.
@@ -460,5 +532,5 @@ fn plan_nested(text: &str, modules: &ConnectedModules, encoding: TextEncoding) -
     let handle = modules.handle(&database, &name.name.text().to_string())?;
     let target = Target { handle, database: programs::database_named(&database)?, encoding };
     let plan = plan_for(&target, &[]).ok()?;
-    Some(programs::scan(&target, plan.plan(), Vec::new(), &all_columns(&target)[1..]))
+    Some(programs::scan(&target, plan.plan(), Vec::new(), &shown_columns(&target), &[]))
 }

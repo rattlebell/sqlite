@@ -2,35 +2,118 @@
 
 use std::collections::BTreeSet;
 
-use rattlebell__sqlite_syntax::{parse, ColumnDefinition, CreateTable, ParseSettings, StatementKind, TableBody};
-use rattlebell__sqlite_vm::{CallError, ColumnDeclaration, TableDeclaration, Trust, VmError};
+use rattlebell__sqlite_format::unquote;
+use rattlebell__sqlite_functions::quoted_name;
+use rattlebell__sqlite_syntax::{
+    parse, ColumnConstraintKind, ColumnDefinition, CreateTable, Direction, ParseSettings, StatementKind, TableBody,
+    TableConstraint, TableConstraintKind,
+};
+use rattlebell__sqlite_vm::{
+    CallError, ColumnDeclaration, HostStatement, TableDeclaration, TextSettings, Trust, VmError,
+};
+
+/// The word in the type of a column that hides it.
+const HIDDEN: &str = "hidden";
+
+/// The collation of a column that names none.
+const BINARY: &str = "BINARY";
+
+const COMPUTED_COLUMN: &str = "virtual tables cannot use computed columns";
+const SECOND_KEY: &str = "table \"x\" has more than one primary key";
+const WRONG_AUTOINCREMENT: &str = "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY";
 
 /// The table whose columns are written as in the brackets of a CREATE TABLE. A program can break its constraints, and a
 /// view can read it whatever the connection trusts. `sqlite3_declare_vtab`.
+///
+/// Of a column its name, its type, and its collation count, and no other constraint does anything. SQLite refuses two
+/// declarations more than this function: with a DEFAULT that is not constant, and with a PRIMARY KEY behind the columns
+/// that is AUTOINCREMENT or names what is no column.
 pub(crate) fn declare_table(columns: &str) -> Result<TableDeclaration, CallError> {
     let mut names = BTreeSet::new();
     let mut declared = Vec::new();
-    for ColumnDefinition { name, type_name, .. } in parse_columns(columns)? {
+    let mut has_key = false;
+    let (columns, constraints) = parse_columns(columns)?;
+    for ColumnDefinition { name, type_name, constraints, .. } in columns {
         let name = name.text().to_string();
         if !names.insert(name.to_ascii_lowercase()) {
             return Err(CallError::failed(format!("duplicate column name: {}", name)));
         }
-        let declared_type = type_name.map_or(String::new(), |words| words.text().to_string());
-        declared.push(ColumnDeclaration { declared_type, ..ColumnDeclaration::new(name) });
+        let written_type = type_name.map_or(String::new(), |words| words.text().to_string());
+        let mut column = ColumnDeclaration::new(name);
+        for constraint in constraints {
+            match constraint.kind {
+                ColumnConstraintKind::Generated { .. } => return Err(CallError::failed(COMPUTED_COLUMN)),
+                ColumnConstraintKind::Collate(collation) => column.collation = collation.text().to_string(),
+                ColumnConstraintKind::PrimaryKey { direction, is_autoincrement, .. } => {
+                    add_key(&mut has_key)?;
+                    let is_rowid = direction == Direction::Ascending
+                        && without_quotes(&written_type).eq_ignore_ascii_case("INTEGER");
+                    if is_autoincrement && !is_rowid {
+                        return Err(CallError::failed(WRONG_AUTOINCREMENT));
+                    }
+                }
+                _ => {}
+            }
+        }
+        match without_hidden(&without_quotes(&written_type)) {
+            Some(declared_type) => (column.declared_type, column.is_hidden) = (declared_type, true),
+            None => column.declared_type = written_type,
+        }
+        declared.push(column);
+    }
+    for constraint in constraints {
+        if let TableConstraintKind::PrimaryKey { .. } = constraint.kind {
+            add_key(&mut has_key)?;
+        }
     }
     Ok(TableDeclaration::new(declared)?.with_constraint_support().with_trust(Trust::Innocuous))
 }
 
-fn parse_columns(columns: &str) -> Result<Vec<ColumnDefinition>, CallError> {
+/// Fails where a column has a collation that the connection does not have. Only a statement knows them, so one is made
+/// for each, which never runs. `sqlite3AddCollateType` in `build.c`.
+pub(crate) fn check_collations(declaration: &TableDeclaration, host: &mut dyn HostStatement) -> Result<(), CallError> {
+    for column in declaration.columns().iter().filter(|column| column.collation != BINARY) {
+        let text = format!("SELECT ''='' COLLATE {}", quoted_name(&column.collation));
+        let statement = host.prepare_sql(&text, TextSettings::default(), Vec::new())?;
+        host.finalize(statement)?;
+    }
+    Ok(())
+}
+
+fn parse_columns(columns: &str) -> Result<(Vec<ColumnDefinition>, Vec<TableConstraint>), CallError> {
     let text = format!("CREATE TABLE x({});", columns);
     let parsed = parse(text.as_bytes(), &ParseSettings::default());
     let parsed = parsed.map_err(|error| CallError::failed(error.to_string()))?;
     match parsed.statement.map(|statement| statement.kind) {
         Some(StatementKind::CreateTable(CreateTable {
-            body: TableBody::Definition { columns, .. },
+            body: TableBody::Definition { columns, constraints, .. },
             ..
-        })) => Ok(columns),
+        })) => Ok((columns, constraints)),
         // A text that begins so is no other statement.
         _ => Err(VmError::Failed.into()),
     }
+}
+
+/// Takes in a PRIMARY KEY, of which a table has one at most.
+fn add_key(has_key: &mut bool) -> Result<(), CallError> {
+    if *has_key {
+        return Err(CallError::failed(SECOND_KEY));
+    }
+    *has_key = true;
+    Ok(())
+}
+
+/// A type without the quotes it stands in.
+fn without_quotes(written_type: &str) -> String {
+    let content = unquote(written_type.as_bytes()).map(|(content, _)| String::from_utf8_lossy(&content).into_owned());
+    content.unwrap_or_else(|| written_type.to_string())
+}
+
+/// A type without the first word HIDDEN in it, or `None` where it has none. Blanks alone part a word from the others
+/// here, not a line break. `vtabCallConstructor` in `vtab.c`.
+fn without_hidden(declared_type: &str) -> Option<String> {
+    let mut words: Vec<&str> = declared_type.split(' ').collect();
+    let place = words.iter().position(|word| word.eq_ignore_ascii_case(HIDDEN))?;
+    words.remove(place);
+    Some(words.join(" "))
 }
