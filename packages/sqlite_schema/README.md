@@ -113,6 +113,11 @@ What a planner does with a bound statement:
 - `try_rewrite` of either changes the whole tree where it stands, by one closure over each `TreePartMut`. `parts_mut`
   gives the parts of one step. A copy of a tree shares what no change reaches.
 - `Element` and `IfMatched` are kinds of expressions that a planner makes and `prepare` never gives.
+- `BoundExpression::compared`, `binary`, and `joined` make a comparison, two operands with an operator between them, and
+  a row of conditions as one tree that stays low. `RowField::of` says what holds a column of a table, which is the rowid
+  for another name of it, and `SourceName::of` is the name of a source that no statement wrote.
+- `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise, and
+  `BoundCall::overloading_argument` gives the argument whose virtual table SQLite asks for a function of its own.
 - `Numbering` gives new sources and queries their numbers, and `renew` copies a query so that it can stand beside the
   first one. `read_common_tables` says which common tables the copy reads once more.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
@@ -180,8 +185,9 @@ parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it ha
   `PreparedStatement::databases`; where the machine finds another one, the caller reads the schema again, puts it into
   the catalog with `replace`, and prepares the statement anew. `DatabaseSchema::is_current` compares.
 - **No name is left to look up.** A column is a `SourceId` with a place in the table, a star is written out, a view and
-  a common table are queries, and an operator that is a function, such as LIKE or `->`, is a call. `CommonTableId` and
-  `RowProgramId` are places in the lists of the statement.
+  a common table are queries, and an operator that is a function, such as LIKE or `->`, is a call. For LIKE and its kin
+  `BoundCall::is_infix` keeps which of the two was written, and `likeness` takes both for the same, as SQLite does.
+  `CommonTableId` and `RowProgramId` are places in the lists of the statement.
 - **No source stands twice.** Each source and each query of a statement has a number of its own, also where a view is
   read twice, the alias of a result stands for its expression, or several calls name one window. Whoever copies a part
   of a statement keeps it so with `Numbering::renew`.
@@ -199,6 +205,13 @@ parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it ha
   apart for a new or changed row, for the row an upsert updates, and in `replaced` for a row that a constraint of
   REPLACE removes. A foreign key without a parent to look in is there with `None`, and one that the change cannot break
   is not there.
+- **The programs of rows stand in the order SQLite writes them**, which decides whose fault is reported. An UPDATE and a
+  DELETE write those of all triggers first, the newest trigger first whether it is BEFORE or AFTER, then those of a
+  replaced row, then the actions of the foreign keys. An INSERT writes each where it runs. A fault of the statement
+  itself goes before that of a program, but one in RETURNING or in the update of an upsert waits for the programs that
+  are written before it.
+- **A step of a trigger can be nothing.** `BoundStep::Nothing` is an INSERT that the authorizer leaves out. It writes no
+  row, and `changes()` is 0 behind it, as behind any other statement of a trigger that changes nothing.
 - **Programs of rows can repeat.** A trigger that sets itself off is one entry of `PreparedStatement::row_programs`. The
   depth is counted when it runs, against `SchemaSettings::trigger_depth`. Only a chain of triggers that is too deep
   without any repeating is refused here.
@@ -220,13 +233,16 @@ What a connection has to bring:
 A `DatabaseChange` lists what has to happen in one database, in the order of its fields:
 
 1. the table that no other running statement may write to;
-2. the DELETE that DROP TABLE begins with under foreign keys;
-3. the changes of `sqlite_sequence` and `sqlite_stat1` to `sqlite_stat4`;
+2. the DELETE that DROP TABLE begins with under foreign keys, and whether it waits for an open violation, as it does
+   where no key names the table, not even one that cannot be bound;
+3. the changes of `sqlite_sequence` and `sqlite_stat1` to `sqlite_stat4`, with the foreign keys that name these tables as
+   for any other DELETE or UPDATE, so that `PreparedStatement::row_programs` can hold their actions;
 4. the format and the encoding of a new database, and the trees to make;
 5. the rows of the schema table that come, change, and go;
-6. the checks that every present row has to pass, each with its message, and the message for a foreign key that goes
-   while a deferred violation is open;
-7. the work on the data: an index to fill, a table to fill from a query, a column to take out of each record;
+6. the checks that every present row has to pass, each with its message, its `RowCheckCode`, and whether SQLite asks for
+   the row with a query, and the message for a foreign key that goes while a deferred violation is open;
+7. whether no other statement of the connection may run, which DROP COLUMN needs for a VIRTUAL column too, and the work
+   on the data: an index to fill, a table to fill from a query, a column to take out of each record;
 8. the trees to drop, the largest root first;
 9. what a module of a virtual table has to be told; for a rename it renames its own tables too;
 10. the next cookie.
@@ -297,6 +313,8 @@ limit. Beside them:
 - **Of two faults in one statement** the other one can be reported, and so can the other one of two constraints that the
   present rows violate. A syntax error always goes first, since the whole statement is parsed before a name is looked up.
   A fault in what SQLite computes away, such as behind `0 AND`, can count here and not there, or the other way round.
+  Between a fault of a statement and one of its triggers or foreign keys the choice is that of SQLite, but for a RAISE
+  that is a whole term of a WHERE, and for a subquery with too many columns deep within one.
 - **The place of an error** is there for every fault that can have one. SQLite forgets it once it writes the program of a
   trigger or of a foreign key behind the fault. For an ALTER TABLE that adds a CHECK, it can give a place within a query
   of its own, which nobody wrote.
@@ -306,6 +324,8 @@ limit. Beside them:
   column that an INSERT names twice. So is a comparison by a collation that is not there, even where the planner finds
   the rows by their INTEGER PRIMARY KEY, and a RAISE outside a trigger in a column of a view that the query does not
   read.
+- **A foreign key that names `sqlite_master`** hinders no change of the schema here. With `PRAGMA foreign_keys` on, SQLite
+  refuses with `foreign key mismatch` each one that removes a row there or writes a column of the key.
 - **A view with a column whose collation is not there** is refused by every statement and pragma that asks for its
   columns. SQLite remembers the columns, so it refuses only the first one and takes those behind it. Where the collation
   is in a later query of a UNION ALL behind FROM, nothing compares by it, and it is taken here. SQLite refuses it where

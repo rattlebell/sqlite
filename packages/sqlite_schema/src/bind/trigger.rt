@@ -6,6 +6,13 @@
 //! SQLite writes the program of a trigger where it comes to its first use, and so goes from one trigger into the next.
 //! Here a statement only notes what it sets off, and `Binder::bind_row_programs` binds that from a list, in the same
 //! order, so that triggers may nest as deep as the settings allow.
+//!
+//! The order decides which of several faults SQLite shows. A fault of a statement itself takes the place of any that came
+//! before it. One in a program counts only where nothing was wrong yet, so the first program with one wins, and a fault of
+//! the statement around it wins over that one, wherever SQLite comes to it. So a statement here looks at all of its own
+//! before it notes any program, the part first whose fault SQLite finds last. What SQLite does not even begin behind a
+//! fault comes behind the programs noted before it, and its own fault waits for theirs: the next step of a program, the
+//! update of an upsert, and RETURNING.
 
 use std::sync::Arc;
 
@@ -26,56 +33,50 @@ use crate::definition::trigger::Trigger;
 use crate::error::row_change::RowChangeFault;
 use crate::error::SchemaError;
 
-/// What a change of a row sets off, while its statement is bound.
-pub(crate) struct OpenEffects<'a> {
-    pub(crate) keys: AffectedKeys,
-    before: Vec<RowProgramId>,
-    /// Those of the triggers that run behind the change.
-    after: Vec<(DatabaseId, &'a Arc<Trigger>)>,
-    conflict: Option<ConflictAction>,
-}
+/// The change of a row that a constraint of `REPLACE` takes away.
+const REPLACED: KeyChange<'static> = KeyChange::Delete { is_dropping: false };
 
 impl<'a> Binder<'a> {
-    /// The first part of what a change of a row sets off: which keys it can break, and the triggers before it. SQLite
-    /// shows a key that means nothing in place of every other fault but one in a name.
-    pub(crate) fn begin_effects(
+    /// Notes the triggers of an UPDATE or a DELETE, all of them in the order of their list. SQLite asks each for the
+    /// columns it reads before it writes anything for the row, whether it runs before the change or behind it:
+    /// `sqlite3TriggerColmask`. What the `keys` do is noted by `request_actions`.
+    pub(crate) fn request_effects(
         &mut self,
         target: &Target<'a>,
         triggers: Vec<(DatabaseId, &'a Arc<Trigger>)>,
-        change: KeyChange<'_>,
+        keys: AffectedKeys,
         conflict: Option<ConflictAction>,
-    ) -> Result<OpenEffects<'a>, SchemaError> {
-        let keys = self.affected_keys(target, change)?;
-        self.end_late_faults()?;
-        let (before, after): (Vec<_>, Vec<_>) = triggers.into_iter().partition(|(_, trigger)| is_before(trigger));
-        let before = self.request_triggers(target, before, conflict)?;
-        Ok(OpenEffects { keys, before, after, conflict })
+    ) -> Result<RowEffects, SchemaError> {
+        let times: Vec<bool> = triggers.iter().map(|(_, trigger)| is_before(trigger)).collect();
+        let programs = self.request_triggers(target, triggers, conflict)?;
+        let mut effects = RowEffects { child_keys: keys.of_table, parent_keys: keys.to_table, ..RowEffects::default() };
+        for (program, is_before) in programs.into_iter().zip(times) {
+            let runs = if is_before { &mut effects.before } else { &mut effects.after };
+            runs.push(program);
+        }
+        Ok(effects)
     }
 
-    /// The last part: the triggers behind the change.
-    pub(crate) fn end_effects(
+    /// The foreign keys that can break where a row goes because a constraint of `REPLACE` puts another one in its place.
+    pub(crate) fn replaced_keys(&mut self, target: &Target<'a>) -> Result<AffectedKeys, SchemaError> {
+        self.affected_keys(target, REPLACED)
+    }
+
+    /// Notes what such a row sets off, with its keys. `sqlite3GenerateRowDelete` in `delete.c`.
+    pub(crate) fn request_replaced(
         &mut self,
         target: &Target<'a>,
-        effects: OpenEffects<'a>,
+        keys: AffectedKeys,
     ) -> Result<RowEffects, SchemaError> {
-        let OpenEffects { keys, before, after, conflict } = effects;
-        let after = self.request_triggers(target, after, conflict)?;
-        Ok(RowEffects { before, after, child_keys: keys.of_table, parent_keys: keys.to_table })
-    }
-
-    /// What a row sets off that goes because a constraint of `REPLACE` puts another one in its place.
-    /// `sqlite3GenerateRowDelete` in `delete.c`.
-    pub(crate) fn replaced_effects(&mut self, target: &Target<'a>) -> Result<RowEffects, SchemaError> {
         let runs_triggers = self.environment.settings.runs_triggers_recursively;
         let triggers = if runs_triggers { target.triggers_for(ChangeEvent::Delete) } else { Vec::new() };
-        let change = KeyChange::Delete { is_dropping: false };
-        let mut effects = self.begin_effects(target, triggers, change, Some(ConflictAction::Replace))?;
-        self.request_actions(target, &mut effects.keys.to_table, change)?;
-        self.end_effects(target, effects)
+        let mut effects = self.request_effects(target, triggers, keys, Some(ConflictAction::Replace))?;
+        self.request_actions(target, &mut effects.parent_keys, REPLACED)?;
+        Ok(effects)
     }
 
     /// Notes triggers of a target. `sqlite3CodeRowTrigger`.
-    fn request_triggers(
+    pub(crate) fn request_triggers(
         &mut self,
         target: &Target<'a>,
         triggers: Vec<(DatabaseId, &'a Arc<Trigger>)>,
@@ -169,7 +170,7 @@ impl<'a> Binder<'a> {
             RowTask::Step { program, step } => {
                 let conflict = program.conflict;
                 let step = self.within_program(&program, |binder| binder.bind_step(step, conflict));
-                self.keep_step(program.id, step)?;
+                self.keep_step(program.id, step.map(Some))?;
             }
             RowTask::Action { program, action } => {
                 if !self.begin_program(&program)? {
@@ -250,33 +251,26 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// A step of a trigger, or `None` for an INSERT that the authorizer leaves out. `outer` is what stands behind OR of
-    /// the statement that set the trigger off, which counts for every statement in it. `codeTriggerProgram`.
-    fn bind_step(
-        &mut self,
-        step: &'a TriggerStep,
-        outer: Option<ConflictAction>,
-    ) -> Result<Option<BoundStep>, SchemaError> {
+    /// A step of a trigger. `outer` is what stands behind OR of the statement that set the trigger off, which counts for
+    /// every statement in it. `codeTriggerProgram`.
+    fn bind_step(&mut self, step: &'a TriggerStep, outer: Option<ConflictAction>) -> Result<BoundStep, SchemaError> {
         Ok(match &step.kind {
             TriggerStepKind::Insert { target, query } => {
                 let parts =
                     InsertParts { target, query: Some(query), conflict: outer.or(target.conflict), returning: &[] };
                 let insert = self.within_change(&[], |binder| binder.bind_insert(parts))?;
-                insert.map(|insert| BoundStep::Insert(Box::new(insert)))
+                insert.map_or(BoundStep::Nothing, |insert| BoundStep::Insert(Box::new(insert)))
             }
             TriggerStepKind::Update(change) => {
                 let conflict = outer.or(change.conflict);
                 let update = self.within_change(&[], |binder| binder.bind_update(change, conflict, None, &[]))?;
-                Some(BoundStep::Update(Box::new(update)))
+                BoundStep::Update(Box::new(update))
             }
             TriggerStepKind::Delete(change) => {
                 let delete = self.within_change(&[], |binder| binder.bind_delete(change, None, &[]))?;
-                Some(BoundStep::Delete(Box::new(delete)))
+                BoundStep::Delete(Box::new(delete))
             }
-            TriggerStepKind::Select(select) => {
-                let select = self.prepare_unread_select(select)?;
-                Some(BoundStep::Select(Box::new(select)))
-            }
+            TriggerStepKind::Select(select) => BoundStep::Select(Box::new(self.prepare_unread_select(select)?)),
         })
     }
 }
