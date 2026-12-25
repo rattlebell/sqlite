@@ -25,13 +25,13 @@ use rattlebell__sqlite_schema::{
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::DatabaseId;
 
-let functions = FunctionRegistry::new(FunctionSettings::default());
 let environment = Environment {
-    functions: &functions,
-    collations: &BuiltInCollations,
-    modules: &NoModules,
+    functions: Arc::new(FunctionRegistry::new(FunctionSettings::default())),
+    collations: Arc::new(BuiltInCollations),
+    modules: Arc::new(NoModules),
     authorizer: None,
     settings: SchemaSettings::default(),
+    is_within_statement: false,
 };
 
 // What the schema table holds after `CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE)`.
@@ -77,6 +77,10 @@ The schema:
 - `DatabaseSchema::from_rows(database, rows, header, &environment)` makes the schema of one database from the rows of its
   schema table, and `read(&mut btree, database, &environment)` fetches them from the trees first. `empty` is that of a
   database nothing was put into yet. It holds each `Table`, `View`, `VirtualTable`, `Index`, and `Trigger`.
+- `SchemaRows::new(&header, page_size)` collects the rows for `from_rows` where a program reads them: `push` takes the
+  five values of each as they are stored, and `into_rows` gives them all. In a damaged file many rows can share a page,
+  so `push` refuses rows that are together larger than the database, before they fill the memory.
+  `SchemaHeader::empty(encoding)` is the header of a database without a page.
 - `OpenDatabase` says which database that is: its `DatabaseId`, its name, and its `DatabaseAccess`. Of one that can only
   be read, the triggers and the CHECK constraints are left out, as SQLite does.
 - `Catalog` holds the schemas of a connection, each under its own id: `new(main, temporary)`, `attach`, `detach`, and
@@ -157,7 +161,10 @@ What a planner does with a bound statement:
 - `BoundUpdate::from` holds the `BoundJoinedRows` of an UPDATE with a FROM clause, the query that SQLite makes of it. The
   target is its first source, a view with its query, and has its `named_columns` there.
 
-What the caller hands in, an `Environment`:
+What the caller hands in, an `Environment`. It owns its parts, each behind an `Arc`, so a clone of it is cheap, outlives
+the call, and can go to another thread. `is_same` tells whoever keeps what it prepared whether that still holds: the
+parts are the same ones behind the same `Arc`s, and the settings are equal. So a connection that changes its functions
+puts the changed registry behind a new `Arc`.
 
 - `Functions` finds the function of a call. The `FunctionRegistry` of `sqlite_functions` is one.
 - `Collations` finds a collation, the three of SQLite among them. `BuiltInCollations` finds these three alone.
@@ -176,6 +183,8 @@ What the caller hands in, an `Environment`:
   key of a table WITHOUT ROWID, and a table WITHOUT ROWID that takes writes with a key of several columns.
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
 - `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
+- `is_within_statement` says that the statement runs within another one, as the SQL of a virtual table does. "Protection"
+  says what that changes.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. A type has no comparison where it holds, at any
 depth, a function, a collation, or an `f64`: so no bound expression and no query has one, and nothing that holds one of
@@ -267,7 +276,8 @@ Its trees and rows stand in the order in which SQLite makes them, first the tabl
 
 - **Names.** A name that begins with `sqlite_` cannot be made, unless `PRAGMA writable_schema` is on.
 - **Defensive mode** takes back what `writable_schema` gives, and refuses a write to a shadow table and the CREATE of a
-  name that is one.
+  name that is one. Within another statement, `Environment::is_within_statement`, it keeps no shadow table, since a
+  module has to write its own, and still takes back what `writable_schema` gives.
 - **Trust.** Without `PRAGMA trusted_schema`, a view, a trigger, or another text of the schema can call only functions
   and name only virtual tables that are `Trust::Innocuous`; `Trust::DirectOnly` never stands there.
 - **The authorizer** is asked while a statement is prepared, for the same accesses with the same codes and arguments; the
@@ -312,8 +322,8 @@ limit. Beside them:
   with calls of its own has to keep to that room; the walks and `try_rewrite` need no stack. All that SQLite takes stays
   below, but for views that nest where it measures only in part, as said in "What differs from SQLite". Views and
   queries past its own limits can get this error in place of the one of SQLite.
-- **The size of a schema.** The rows of a schema table cannot be longer than its file. The copies of keys and names that
-  its indexes make take at most 100 MB, else `IndexesTooLarge`.
+- **The size of a schema.** `SchemaRows` refuses the rows of a schema table that are together longer than its file. The
+  copies of keys and names that its indexes make take at most 100 MB, else `IndexesTooLarge`.
 - Every map over names is an ordered one, so no choice of names makes a lookup slow.
 
 ## What differs from SQLite
