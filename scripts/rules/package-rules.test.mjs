@@ -241,7 +241,7 @@ describe('findRuleBreaches of a source file', () =>
     {
       name: 'the settings of the machine and one of its row in the public settings',
       path: publicSettingsPath,
-      text: 'use crate::core::uri::Uri;\nuse rattlebell__sqlite_vm::MachineSettings;',
+      text: 'use crate::uri::Uri;\nuse rattlebell__sqlite_vm::MachineSettings;',
     },
     { name: 'the modules of a core', path: searchCorePath, text: 'pub mod position;\npub mod query;' },
     { name: 'the one unconfined file', path: 'packages/sqlite_vfs/src/linux.rt', text: '#[unconfined]\nfn a() {}' },
