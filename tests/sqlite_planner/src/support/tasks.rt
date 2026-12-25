@@ -6,15 +6,16 @@ use std::sync::Arc;
 use rattlebell__sqlite_format::{until_nul, Value};
 use rattlebell__sqlite_functions::utf8_text_of;
 use rattlebell__sqlite_planner::{ConnectionTask, PlannerSettings};
-use rattlebell__sqlite_schema::{read_schema_pragma, DatabaseSchema, SchemaPragma, SchemaSettings};
+use rattlebell__sqlite_schema::{read_schema_pragma, SchemaPragma, SchemaSettings};
 use rattlebell__sqlite_syntax::{PragmaValue, Text};
 use rattlebell__sqlite_vfs::MemoryVfs;
 use rattlebell__sqlite_vm::{DatabaseId, Program, VmError};
-use sqlite_schema_tests::support::{text, writable};
+use sqlite_schema_tests::support::{text, TestConnection};
 use sqlite_vm_tests::support::Rows;
 
+use super::compiler::empty_schema;
 use super::vacuum::{cannot_open, DatabaseFile};
-use super::{empty_header, new_in, open_trees, rows_in, stored_encoding, Failure, PlannedConnection};
+use super::{new_in, open_trees, rows_in, running_on, stored_encoding, Failure, PlannedConnection};
 
 /// `SQLITE_MAX_ATTACHED` in `sqliteLimit.h`.
 const MOST_ATTACHED: usize = 10;
@@ -55,18 +56,18 @@ impl PlannedConnection {
     }
 
     pub(super) fn text_of_value(&self, value: &Value) -> Text {
-        let utf8 = utf8_text_of(value.as_value_ref(), self.encoding).unwrap_or_default();
+        let utf8 = utf8_text_of(value.as_value_ref(), self.encoding()).unwrap_or_default();
         Text::new(until_nul(&utf8)).unwrap()
     }
 
     /// `attachFunc` in `attach.c`.
     fn attach(&mut self, file: &Text, name: &Text) -> Result<(), Failure> {
         // The main and the temporary database are no attached ones.
-        if self.schema.catalog.databases().count() >= MOST_ATTACHED + 2 {
+        if self.schema().catalog.databases().count() >= MOST_ATTACHED + 2 {
             let message = format!("too many attached databases - max {}", MOST_ATTACHED);
             return Err(Failure::running(ERROR, message));
         }
-        if self.schema.catalog.databases().any(|(_, schema)| schema.name().eq_ignore_case(name)) {
+        if self.database_named(name).is_some() {
             return Err(Failure::running(ERROR, format!("database {} is already in use", name)));
         }
         let path = file.to_string();
@@ -76,18 +77,18 @@ impl PlannedConnection {
         } else {
             DatabaseFile { vfs: Arc::clone(&self.vfs), path: path.clone() }
         };
-        let mut btree = open_trees(&file.vfs, &file.path, new_in(self.encoding)).map_err(|_| cannot_open(&path))?;
-        if stored_encoding(&mut btree).map_err(VmError::Btree)?.is_some_and(|encoding| encoding != self.encoding) {
+        let own_encoding = self.encoding();
+        let mut btree = open_trees(&file.vfs, &file.path, new_in(own_encoding)).map_err(|_| cannot_open(&path))?;
+        if stored_encoding(&mut btree).map_err(VmError::Btree)?.is_some_and(|encoding| encoding != own_encoding) {
             let message = "attached databases must use the same text encoding as main database";
             return Err(Failure::running(ERROR, message));
         }
 
         let database = self.machine.attach(btree)?;
-        let empty = DatabaseSchema::empty(writable(database, &name.to_string()), empty_header(self.encoding));
-        self.schema.catalog.attach(Arc::new(empty));
+        self.schema().catalog.attach(empty_schema(database, &name.to_string(), own_encoding));
         // The statement runs by now, whatever is wrong with the schema.
         self.read_schema(database).map_err(|failure| {
-            self.schema.catalog.detach(database);
+            self.compiler.detach(database);
             // A transaction that is open keeps the trees, which nothing names any more.
             let _ = self.machine.detach(database);
             Failure::running(failure.code.unwrap_or(ERROR), failure.message)
@@ -99,16 +100,14 @@ impl PlannedConnection {
     /// `detachFunc` in `attach.c`. The machine gives no database back while any transaction is open, where SQLite asks
     /// for one of this database alone.
     fn detach(&mut self, name: &Text) -> Result<(), Failure> {
-        let found = self.schema.catalog.databases().find(|(_, schema)| schema.name().eq_ignore_case(name));
-        let message = match found.map(|(database, _)| database) {
+        let message = match self.database_named(name) {
             Some(DatabaseId::MAIN) => format!("cannot detach database {}", name),
             // Nothing makes the temporary database yet, and SQLite finds it once something did.
             None | Some(DatabaseId::TEMPORARY) => format!("no such database: {}", name),
             Some(database) => match self.machine.detach(database) {
                 Ok(_) => {
-                    self.schema.catalog.detach(database);
+                    self.compiler.detach(database);
                     self.files.remove(&database);
-                    self.statistics.detach(database);
                     return Ok(());
                 }
                 Err(VmError::DatabaseInUse) => format!("database {} is locked", name),
@@ -116,6 +115,12 @@ impl PlannedConnection {
             },
         };
         Err(Failure::running(ERROR, message))
+    }
+
+    fn database_named(&self, name: &Text) -> Option<DatabaseId> {
+        let schema = self.schema();
+        let found = schema.catalog.databases().find(|(_, schema)| schema.name().eq_ignore_case(name));
+        found.map(|(database, _)| database)
     }
 
     /// The rows of a pragma. `sqlite3Pragma` in `pragma.c`.
@@ -127,14 +132,32 @@ impl PlannedConnection {
     ) -> Result<Rows, Failure> {
         let value = value.map(text_of_pragma_value);
         if let Some(pragma) = SchemaPragma::from_name(name) {
-            let (catalog, environment) = (&self.schema.catalog, self.schema.environment());
-            let answer = read_schema_pragma(pragma, database, value.as_ref(), catalog, &environment)?;
-            return Ok(rows_in(answer.rows, self.encoding));
+            let encoding = self.encoding();
+            let mut run = running_on(&mut self.machine);
+            // No failure would show that the answer is about an old schema.
+            self.compiler.read_old_schemas(&mut run)?;
+            let ask = |schema: &TestConnection| {
+                read_schema_pragma(pragma, database, value.as_ref(), &schema.catalog, &schema.environment())
+            };
+            let answer = match pragma {
+                SchemaPragma::TableInfo | SchemaPragma::TableExtendedInfo => {
+                    self.compiler.ask_connected(&mut run, ask)
+                }
+                // What they say of a table that cannot be connected is no failure.
+                SchemaPragma::TableList
+                | SchemaPragma::IndexList
+                | SchemaPragma::IndexInfo
+                | SchemaPragma::IndexExtendedInfo
+                | SchemaPragma::ForeignKeyList => self.compiler.ask_connectable(&mut run, ask),
+            }?;
+            return Ok(rows_in(answer.rows, encoding));
         }
-        let word = name.to_string().to_ascii_lowercase();
         let is_in_transaction = self.is_in_transaction();
-        let is_defensive = self.schema.settings.is_defensive;
-        let Some(setting) = setting_named(&word, &mut self.schema.settings, &mut self.planner_settings) else {
+        let mut schema = self.compiler.schema();
+        let mut planner_settings = self.compiler.planner_settings();
+        let word = name.to_string().to_ascii_lowercase();
+        let is_defensive = schema.settings.is_defensive;
+        let Some(setting) = setting_named(&word, &mut schema.settings, &mut planner_settings) else {
             return Err(Failure::unsupported(format!("PRAGMA {}", name)));
         };
         let Some(value) = value else {

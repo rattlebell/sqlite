@@ -1,0 +1,213 @@
+//! A module that keeps the cards of a table, a rowid and a text each, in one shadow table, `<table>_rows`, and does
+//! everything by SQL.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_vm::{
+    CallError, ColumnDeclaration, ColumnUse, ConflictResolution, ConnectedTable, ConstructorCall, Creation, FilterCall,
+    HostStatement, IndexPlan, IndexQuestion, Module, StatementId, Step, SubtypedValue, Table, TableChange,
+    TableCreator, TableDeclaration, TableScan, TableWriter, TextSettings,
+};
+use sqlite_test_support::pages::in_encoding;
+use sqlite_vm_tests::journal::Journal;
+use sqlite_vm_tests::support::{integer, text, Rows};
+
+use crate::support::SharedModule;
+
+/// The argument with which a table is refused once its shadow table is there.
+pub const REFUSED: &str = "refused";
+
+/// The module. The arguments of a table are its first cards. A copy stands for the same one.
+#[derive(Clone, Default)]
+pub struct Cards {
+    /// Its lines are `<table> connect` for a table that was there already, and for a change of
+    /// a card `<table> change` before its SQL and `<table> changed` behind that.
+    pub journal: Journal,
+}
+
+impl Cards {
+    /// The module for a connection.
+    pub fn module(&self) -> SharedModule {
+        Arc::new(self.clone())
+    }
+
+    fn table_over(&self, rows: String, call: &ConstructorCall<'_>) -> Result<ConnectedTable, CallError> {
+        let declaration = TableDeclaration::new(vec![ColumnDeclaration::new("text")])?;
+        let (database, name) = (call.database.to_string(), call.table.to_string());
+        let table = CardsTable { journal: self.journal.clone(), database, name, rows };
+        Ok(ConnectedTable::new(Arc::new(table), declaration)?)
+    }
+}
+
+/// The settings of a text over the shadow tables, which names no virtual table.
+const OVER_STORED: TextSettings = TextSettings { is_from_schema: false, allows_virtual_tables: false };
+
+/// Runs a text that names no virtual table, as FTS5 runs its own.
+pub fn run_sql(host: &mut dyn HostStatement, text: &str, parameters: Vec<Value>) -> Result<Rows, CallError> {
+    let statement = host.prepare_sql(text, OVER_STORED, parameters)?;
+    host.run_to_end(statement)
+}
+
+/// The shadow table of a table, as a text names it.
+fn rows_of(database: &str, table: &str) -> String {
+    format!("\"{}\".\"{}_rows\"", database, table)
+}
+
+impl Module for Cards {
+    fn name(&self) -> &str {
+        "cards"
+    }
+
+    fn connect(
+        &self,
+        call: &ConstructorCall<'_>,
+        host: &mut dyn HostStatement,
+    ) -> Result<ConnectedTable, CallError> {
+        self.journal.enter(format!("{} connect", call.table), host)?;
+        let rows = rows_of(call.database, call.table);
+        run_sql(host, &format!("SELECT id FROM {}", rows), Vec::new())?;
+        self.table_over(rows, call)
+    }
+
+    fn creation(&self) -> Creation<'_> {
+        Creation::Creates(self)
+    }
+
+    fn is_shadow_name(&self, suffix: &str) -> bool {
+        suffix == "rows"
+    }
+}
+
+impl TableCreator for Cards {
+    /// The schema that the texts behind the CREATE TABLE need is that of this statement alone.
+    fn create(&self, call: &ConstructorCall<'_>, host: &mut dyn HostStatement) -> Result<ConnectedTable, CallError> {
+        let encoding = host.context().encoding;
+        let rows = rows_of(call.database, call.table);
+        run_sql(host, &format!("CREATE TABLE {}(id INTEGER PRIMARY KEY, text)", rows), Vec::new())?;
+        let query = format!("SELECT name FROM \"{}\".sqlite_schema WHERE type = 'table'", call.database);
+        let names = run_sql(host, &query, Vec::new())?;
+        assert!(names.contains(&vec![in_encoding(text(&format!("{}_rows", call.table)), encoding)]), "{:?}", names);
+        for argument in call.arguments {
+            let argument = in_encoding(text(argument), encoding);
+            run_sql(host, &format!("INSERT INTO {}(text) VALUES (?1)", rows), vec![argument])?;
+        }
+        if call.arguments.iter().any(|argument| argument == REFUSED) {
+            return Err(CallError::failed("the box of cards is closed"));
+        }
+        self.table_over(rows, call)
+    }
+}
+
+struct CardsTable {
+    journal: Journal,
+    database: String,
+    name: String,
+    /// The shadow table.
+    rows: String,
+}
+
+impl Table for CardsTable {
+    fn best_index(&self, _question: &IndexQuestion) -> Result<Option<IndexPlan>, CallError> {
+        Ok(Some(IndexPlan::default()))
+    }
+
+    fn open(&self, _host: &mut dyn HostStatement) -> Result<Box<dyn TableScan + Send>, CallError> {
+        Ok(Box::new(CardsScan { query: format!("SELECT id, text FROM {} ORDER BY id", self.rows), statement: None }))
+    }
+
+    fn writer(&self) -> Option<&(dyn TableWriter + Send + Sync)> {
+        Some(self)
+    }
+
+    fn rename(&self, name: &str, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        run_sql(host, &format!("ALTER TABLE {} RENAME TO \"{}_rows\"", self.rows, name), Vec::new())?;
+        // The shadow table is there under its new name at once.
+        run_sql(host, &format!("SELECT id FROM {}", rows_of(&self.database, name)), Vec::new()).map(drop)
+    }
+
+    fn destroy(&self, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        run_sql(host, &format!("DROP TABLE {}", self.rows), Vec::new())?;
+        let failure = run_sql(host, &format!("SELECT 1 FROM {}", self.rows), Vec::new()).unwrap_err();
+        assert_eq!(failure.message(), format!("no such table: {}.{}_rows", self.database, self.name));
+        Ok(())
+    }
+}
+
+impl TableWriter for CardsTable {
+    fn update(
+        &self,
+        change: &TableChange<'_>,
+        _resolution: ConflictResolution,
+        host: &mut dyn HostStatement,
+    ) -> Result<Option<i64>, CallError> {
+        self.journal.enter(format!("{} change", self.name), host)?;
+        let rowid = match change {
+            TableChange::Insert { rowid, columns } => {
+                let parameters = vec![(*rowid).clone(), columns[0].value.clone()];
+                run_sql(host, &format!("INSERT INTO {} VALUES (?1, ?2)", self.rows), parameters)?;
+                Some(host.context().counters.last_insert_rowid)
+            }
+            TableChange::Update { key, new_key, columns, .. } => {
+                let parameters = vec![(*new_key).clone(), columns[0].value.clone(), (*key).clone()];
+                let update = format!("UPDATE {} SET id = ?1, text = ?2 WHERE id = ?3", self.rows);
+                run_sql(host, &update, parameters)?;
+                None
+            }
+            TableChange::Delete { key } => {
+                let delete = format!("DELETE FROM {} WHERE id = ?1", self.rows);
+                run_sql(host, &delete, vec![(*key).clone()])?;
+                None
+            }
+        };
+        self.journal.enter(format!("{} changed", self.name), host)?;
+        Ok(rowid)
+    }
+}
+
+/// A walk over the rows of a statement that stays open from one row to the next.
+struct CardsScan {
+    query: String,
+    statement: Option<StatementId>,
+}
+
+impl CardsScan {
+    fn value(&self, column: usize, host: &dyn HostStatement) -> Value {
+        host.row(self.statement.unwrap()).unwrap().get(column).unwrap().to_value()
+    }
+}
+
+impl TableScan for CardsScan {
+    fn filter(&mut self, _call: &mut FilterCall<'_>, host: &mut dyn HostStatement) -> Result<bool, CallError> {
+        if let Some(statement) = self.statement.take() {
+            host.finalize(statement)?;
+        }
+        self.statement = Some(host.prepare_sql(&self.query, OVER_STORED, Vec::new())?);
+        self.next(host)
+    }
+
+    fn next(&mut self, host: &mut dyn HostStatement) -> Result<bool, CallError> {
+        Ok(host.step(self.statement.unwrap())? == Step::Row)
+    }
+
+    fn column(
+        &mut self,
+        _column: usize,
+        _column_use: ColumnUse,
+        host: &mut dyn HostStatement,
+    ) -> Result<SubtypedValue, CallError> {
+        Ok(self.value(1, host).into())
+    }
+
+    fn rowid(&mut self, host: &mut dyn HostStatement) -> Result<i64, CallError> {
+        match self.value(0, host) {
+            Value::Integer(rowid) => Ok(rowid),
+            other => panic!("{:?} is no rowid", other),
+        }
+    }
+}
+
+/// The card of a rowid as a scan gives it.
+pub fn card(rowid: i64, value: &str) -> Vec<Value> {
+    vec![integer(rowid), text(value)]
+}

@@ -297,8 +297,26 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   does neither keeps rows of a statement that was undone. So that a statement that only reads never takes the rows of
   one before it along, a table that holds some hears `savepoint` and `release` before the first call for such a
   statement.
+- **Sorting.** `sorter` gives a `Sorter` over the temporary files and the memory limit of the machine. It belongs to the
+  module, and no statement ends it.
 - **Bounds.** Nested statements go at most 100 deep, then `VmError::CallsTooDeep`. They count for the progress hook, and
   the limits of the machine hold for them.
+
+## What the compiler of a connection has to hold
+
+- **It keeps the handle of a table while the constructor of that runs.** A constructor whose SQL names its own table has
+  to meet the same handle, whose `VirtualConnect` fails with `vtable constructor called recursively: ` and the name, as
+  `VmError::Locked`. With a new handle the constructor would run again within itself. A handle that `has_ended` gives
+  way to a new one.
+- **It reads the schema again whatever the cookie says within a statement that changes one.** `rename` and `destroy` run
+  when the statement around has changed rows of the schema and not set the cookie yet, and `forget_schemas` is not
+  called for that.
+- **It compiles without the defensive setting**, whatever the connection has. SQLite keeps shadow tables from writes
+  only while no statement runs, `sqlite3ReadOnlyShadowTables` in `build.c`, and a module writes its own within one.
+- **It plans an ALTER TABLE as `PRAGMA legacy_alter_table` has it**, whatever the connection has. `OP_VRename` in
+  `vdbe.c` sets that around `xRename`, the one place where a module runs one.
+- **It alone holds a text to its `TextSettings`.** The machine does not look at what the program names. A compiler over
+  `sqlite_schema` passes both flags on as `Environment::text`.
 
 ## What the holder of a virtual table can rest on
 
@@ -310,7 +328,9 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
 - A handle belongs to the machine that connected it. On another one it is `VmError::ForeignVirtualTable`.
 - A handle ends as its table is dropped or renamed, and as the statement, the savepoint, or the transaction that
   connected or created it is undone. It never comes back, also where the drop is undone. A program over an ended handle
-  is `VmError::SchemaChanged`, and whoever builds it anew makes a new handle and connects that.
+  is `VmError::SchemaChanged`, and whoever builds it anew makes a new handle and connects that. `has_ended` says so.
+- A handle does not hear that its database is detached, or that another connection dropped its table. The connection
+  forgets it then, since a table that is created again under its name needs a new one.
 - A statement that runs keeps the connection it began with while another one renames the table. To drop a table another
   running statement names is `VmError::Locked`.
 - The subtype of an argument reaches `filter` and `update`. It takes the place of `sqlite3_value_pointer`: a function
