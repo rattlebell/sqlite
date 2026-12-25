@@ -1,7 +1,9 @@
-import { expectAnswer } from '../../bench.mjs';
+import { openInspectedSession } from '../../planner/databases.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { buildProgramSchema, buildProgramStatement } from '../../planner/row-programs.mjs';
-import { compareStatement, openPlannerSession, PACKAGE_DATABASE } from '../../planner/sessions.mjs';
+import {
+  compareStatement, isInTransaction, PACKAGE_DATABASE, SQLITE_DATABASE,
+} from '../../planner/sessions.mjs';
 
 // Sessions of random changes over tables with triggers and foreign keys. Behind each statement the rows of every table
 // are compared, the counters, and what PRAGMA foreign_key_check of sqlite3 finds in the file of either side.
@@ -15,28 +17,6 @@ const isKeyTakenAgain = (difference, { tables }) =>
   return failure !== null && tables.some((table) => table.isKeyless && table.name === failure[1]);
 };
 
-const isInTransaction = async ({ sqlite }) =>
-{
-  if ((await sqlite.ask('BEGIN;')) !== '')
-  {
-    return true;
-  }
-
-  await expectAnswer(sqlite, 'ROLLBACK;', '');
-
-  return false;
-};
-
-// checker is a sqlite3 of its own over the file of the package, which sees what is committed there.
-const openCheckedSession = async (bench) =>
-{
-  const session = await openPlannerSession(bench);
-  const checker = bench.startSqlite({ databaseName: PACKAGE_DATABASE });
-  await expectAnswer(checker, '.mode quote --limits off\n.headers off', '');
-
-  return { ...session, checker: checker };
-};
-
 const findKeyDifference = async (session) =>
 {
   if (await isInTransaction(session))
@@ -45,58 +25,44 @@ const findKeyDifference = async (session) =>
   }
 
   const check = 'PRAGMA foreign_key_check;';
+  const checkFile = (file) => session.inspector.ask(`.open ${file}\n.mode quote --limits off\n${check}`);
   // A failure of the check names the line of the input that it stands in.
-  const [found, packageFound] = [await session.sqlite.ask(check), await session.checker.ask(check)]
+  const [found, packageFound] = [await checkFile(SQLITE_DATABASE), await checkFile(PACKAGE_DATABASE)]
     .map((answer) => answer.replace(/ near line \d+/u, ''));
 
   return found === packageFound ? [] : [`${check}\nsqlite3 finds\n${found}\nand for the package\n${packageFound}`];
 };
 
-const compareChanges = async (session, { random, schema, statementCount }) =>
+const openSchema = async (session, { random, database: schema }) =>
 {
   const reads = [...schema.tables.map((table) => table.reads), 'SELECT * FROM log', 'SELECT * FROM sqlite_sequence'];
   const isPlanLeftOut = schema.showsChanges || schema.pointsByRowid;
   const settings = ['PRAGMA foreign_keys = 1', 'PRAGMA recursive_triggers = 1'].filter(() => random.pickBelow(3) > 0);
-  let takenCount = 0;
+  let place = -1;
 
   for (const setting of settings)
   {
     await compareStatement(session, setting);
   }
 
-  for (let i = 0; i < statementCount; i += 1)
+  return async () =>
   {
+    place += 1;
     const statement = buildProgramStatement(random, schema);
-    const { isTaken, difference } = await compareStatement(session, statement, { isPlanLeftOut: isPlanLeftOut });
+    const changed = await compareStatement(session, statement, { isPlanLeftOut: isPlanLeftOut });
 
-    if (difference !== null && isKeyTakenAgain(difference, schema))
+    if (changed.differences.some((difference) => isKeyTakenAgain(difference, schema)))
     {
-      break;
+      return { isTaken: false, differences: [], isLast: true };
     }
 
     const read = await compareStatement(session, reads.join('; '), { isPlanLeftOut: true });
-    const differences = [difference, read.difference].filter((text) => text !== null);
-    differences.push(...(await findKeyDifference(session)));
-    takenCount += isTaken ? 1 : 0;
+    const found = [...changed.differences, ...read.differences, ...(await findKeyDifference(session))];
+    const differences = found.length === 0 ? [] : [`statement ${place}: ${statement}\n${found.join('\n')}`];
 
     // Behind a difference the two sides are not the same any more.
-    if (differences.length > 0)
-    {
-      return { takenCount: takenCount, differences: [`statement ${i}: ${statement}\n${differences.join('\n')}`] };
-    }
-  }
-
-  return { takenCount: takenCount, differences: [] };
-};
-
-const compareOverSchema = async (session, { random, database: schema, statementCount }) =>
-{
-  await session.checker.ask(`.open ${PACKAGE_DATABASE}`);
-  const compared = await compareChanges(session, { random: random, schema: schema, statementCount: statementCount });
-  // What is open is taken back, so that the file of the package is whole.
-  await compareStatement(session, 'ROLLBACK');
-
-  return compared;
+    return { isTaken: changed.isTaken, differences: differences, isLast: differences.length > 0 };
+  };
 };
 
 export const plannerRowProgramSessionCases = createSessionCases([
@@ -107,7 +73,7 @@ export const plannerRowProgramSessionCases = createSessionCases([
     statementCount: 40,
     fewestTaken: 0.4,
     buildDatabase: buildProgramSchema,
-    openSession: openCheckedSession,
-    compareOver: compareOverSchema,
+    openSession: openInspectedSession,
+    openDatabase: openSchema,
   },
 ]);

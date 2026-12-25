@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { askForValue, expectAnswer, expectText } from '../bench.mjs';
 import { expectNoDifferences } from '../differences.mjs';
-import { applyLayout, encodings } from '../layouts.mjs';
+import { applyLayout, encodings, plainLayout } from '../layouts.mjs';
 import { createRandom } from '../random.mjs';
 import {
   buildEdgeValues, collations, pickOperand, pickRelative, takeBytesAs, toSqlLiteral, toWordSql,
@@ -52,7 +52,7 @@ const openOperands = async (bench, encoding, seed) =>
 {
   bench.steps.push(`seed ${seed}`);
   const pairs = buildPairs(createRandom(seed), encoding);
-  const layout = { pageSize: 4096, reserved: 0, encoding: encoding, autoVacuum: 'none' };
+  const layout = { ...plainLayout, encoding: encoding };
   const [sqlite, values] = [bench.startSqlite(), bench.startTestProgram('values')];
   await applyLayout(sqlite, layout);
   const rows = pairs.map(({ a, b }, i) => `(${i + 1}, ${toSqlLiteral(a)}, ${toSqlLiteral(b)})`);

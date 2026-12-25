@@ -1,6 +1,6 @@
 import { expectAnswer, shortenAroundDifference } from './bench.mjs';
 import { expectNoDifferences } from './differences.mjs';
-import { applyLayout } from './layouts.mjs';
+import { applyLayout, plainLayout } from './layouts.mjs';
 import { createTopicCases } from './topics.mjs';
 import { countBytes, takeBytesAs, toSqlLiteral, toWordSql, toWordsSql } from './values.mjs';
 
@@ -25,7 +25,7 @@ export const openFunctions = async (bench, settings) =>
   const { encoding, timeZone = 'utc', lengthLimit = DEFAULT_LENGTH_LIMIT } = settings;
   const sqlite = bench.startSqlite({ timeZone: timeZones[timeZone] });
   const functions = bench.startTestProgram('functions');
-  await applyLayout(sqlite, { pageSize: 4096, reserved: 0, encoding: encoding, autoVacuum: 'none' });
+  await applyLayout(sqlite, { ...plainLayout, encoding: encoding });
   await expectAnswer(sqlite, 'PRAGMA encoding;', encoding);
   await expectAnswer(sqlite, `.limit length ${lengthLimit}`, '');
   await expectAnswer(functions, `open ${encoding} ${timeZone} ${lengthLimit}`, 'ok');

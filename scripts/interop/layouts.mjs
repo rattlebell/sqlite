@@ -9,6 +9,15 @@ export const encodings = ['UTF-8', 'UTF-16le', 'UTF-16be'];
 // Each at the index PRAGMA auto_vacuum has for it.
 export const autoVacuumModes = ['none', 'full', 'incremental'];
 
+export const plainLayout = { pageSize: 4096, reserved: 0, encoding: 'UTF-8', autoVacuum: 'none' };
+
+// Each topic once in each auto-vacuum mode, which stands in its name and in its field autoVacuum.
+export const withAutoVacuumModes = (topics) =>
+{
+  return autoVacuumModes.flatMap((autoVacuum) =>
+    topics.map((topic) => ({ ...topic, name: `${topic.name}, auto_vacuum ${autoVacuum}`, autoVacuum: autoVacuum })));
+};
+
 // The most a page of 512 bytes can spare.
 export const MOST_RESERVED = 32;
 

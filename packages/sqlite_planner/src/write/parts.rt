@@ -5,21 +5,23 @@
 //! instructions than a machine has memory for. The parts are therefore counted from the plan before the first one is
 //! written. Each is about an instruction.
 
-use rattlebell__sqlite_schema::{BoundTable, RowProgramId, UniqueKey};
+use rattlebell__sqlite_schema::{BoundIndex, BoundTable, RowProgramId, UniqueKey};
 
 use crate::error::{PlanError, PlanErrorKind};
-use crate::plan::change::{ChangePlan, DeletePlan, InsertWork, RowChecks};
+use crate::plan::change::{ChangePlan, DeletePlan, InsertPlan, InsertWork, RowChecks};
 use crate::plan::loops::{AccessPath, LoopPlan};
 use crate::plan::row_program::{ChildKeyPlan, EffectsPlan, RowPrograms, StepPlan};
 use crate::plan::select::SelectPlan;
 use crate::plan::statement::PlannedExpression;
+use crate::plan::upkeep::CopiedTablePlan;
 use crate::write::record::entry_terms;
 
-/// How many parts the changes of a statement may write, as `parts_of_all` counts them, each about an instruction. Under
-/// REPLACE each unique index writes how a row goes, from all the other indexes and with all that this sets off, so the
-/// program grows with the square of their number and with the product of it and the number of keys and triggers. SQLite
-/// stops at 250,000,000 instructions (`growOpArray` in `vdbeaux.c`), for which a machine needs far more memory than it
-/// has.
+/// How many parts a statement may write, each about an instruction: for its changes of rows, as `parts_of_all` counts
+/// them, for the indexes that it fills, by `parts_of_entries`, and for the copies of VACUUM, by `parts_of_copies`.
+/// Under REPLACE each unique index writes how a row goes, from all the other indexes and with all that this sets off,
+/// so the program grows with the square of their number and with the product of it and the number of keys and triggers.
+/// SQLite stops at 250,000,000 instructions (`growOpArray` in `vdbeaux.c`), for which a machine needs far more memory
+/// than it has.
 const MAXIMUM_CHANGE_PARTS: u32 = 5_000_000;
 
 /// What a search in a table writes whatever its key is: the way to the row, the jumps around it, and the count of a
@@ -33,7 +35,7 @@ const KEY_COLUMN_PARTS: usize = 3;
 /// What the call of a program writes beside the columns of the old row that the program reads.
 const CALL_PARTS: usize = 2;
 
-/// Refuses a statement whose changes write too many parts.
+/// Refuses a statement that writes too many parts.
 pub(crate) fn refuse_too_many_parts(parts: usize) -> Result<(), PlanError> {
     if u32::try_from(parts).is_ok_and(|parts| parts <= MAXIMUM_CHANGE_PARTS) {
         return Ok(());
@@ -41,33 +43,25 @@ pub(crate) fn refuse_too_many_parts(parts: usize) -> Result<(), PlanError> {
     Err(PlanErrorKind::TooManyChangeParts { maximum: MAXIMUM_CHANGE_PARTS }.into())
 }
 
-/// The parts of a statement and of every step in the programs that it sets off.
-pub(crate) fn parts_of_all(change: &ChangePlan, row_programs: &RowPrograms) -> usize {
+/// The parts of the changes of a statement and of every step in the programs that they set off.
+pub(crate) fn parts_of_all<'p>(
+    changes: impl IntoIterator<Item = &'p ChangePlan>,
+    row_programs: &'p RowPrograms,
+) -> usize {
     let steps = row_programs.programs.iter().flatten().flat_map(|program| &program.steps);
-    let changes = steps.filter_map(|step| match step {
+    let set_off = steps.filter_map(|step| match step {
         StepPlan::Change(change) => Some(change),
         StepPlan::Query(_) | StepPlan::Nothing => None,
     });
-    sum(std::iter::once(change).chain(changes).map(|change| change_parts(change, row_programs)))
+    sum(changes.into_iter().chain(set_off).map(|change| change_parts(change, row_programs)))
 }
 
 /// The parts of one change, with what it writes for the sake of keys and programs. A program itself is written once,
 /// however many changes set it off.
 fn change_parts(change: &ChangePlan, row_programs: &RowPrograms) -> usize {
-    let target = &**change.target();
-    // As much as for a row with its entries is written for the cursors on them, which every change opens.
-    let row = row_parts(target);
-    // How often it is written for more than those cursors, and what the rows set off.
+    let row = row_parts(change.target());
     let (repeats, set_off) = match change {
-        ChangePlan::Insert(insert) => match &insert.work {
-            // The cursors on the source, whose trees are as many and of the same shape.
-            InsertWork::Copy(_) => (1, 0),
-            InsertWork::Rows { copy_if_empty, rows } => {
-                let copy = if copy_if_empty.is_some() { 2 } else { 0 };
-                let effects = effects_parts(&rows.effects, 1, row_programs);
-                (copy + 1, effects.saturating_add(replacing_parts(row, &rows.checks, row_programs)))
-            }
-        },
+        ChangePlan::Insert(insert) => return insert_parts(insert, row_programs),
         ChangePlan::Update(update) => {
             let effects = effects_parts(&update.effects, 2, row_programs);
             (2, effects.saturating_add(replacing_parts(row, &update.checks, row_programs)))
@@ -75,7 +69,34 @@ fn change_parts(change: &ChangePlan, row_programs: &RowPrograms) -> usize {
         ChangePlan::Delete(DeletePlan::Clear { .. }) => (0, 0),
         ChangePlan::Delete(DeletePlan::Rows { effects, .. }) => (1, effects_parts(effects, 1, row_programs)),
     };
-    row.saturating_mul(repeats + 1).saturating_add(set_off)
+    written_parts(row, repeats, set_off)
+}
+
+/// The parts of a change that writes a row with its entries `repeats` times, and `set_off` for what the rows set off.
+/// As much as for one row more is written for the cursors on the table and its indexes, which every change opens.
+fn written_parts(row: usize, repeats: usize, set_off: usize) -> usize {
+    row.saturating_mul(repeats.saturating_add(1)).saturating_add(set_off)
+}
+
+/// The parts of an INSERT, as `change_parts` counts them.
+fn insert_parts(insert: &InsertPlan, row_programs: &RowPrograms) -> usize {
+    let row = row_parts(&insert.target);
+    let (repeats, set_off) = match &insert.work {
+        // The cursors on the source, whose trees are as many and of the same shape.
+        InsertWork::Copy(_) => (1, 0),
+        InsertWork::Rows { copy_if_empty, rows } => {
+            let copy = if copy_if_empty.is_some() { 2 } else { 0 };
+            let effects = effects_parts(&rows.effects, 1, row_programs);
+            (copy + 1, effects.saturating_add(replacing_parts(row, &rows.checks, row_programs)))
+        }
+    };
+    written_parts(row, repeats, set_off)
+}
+
+/// The parts of the rows that VACUUM copies, which set off no program.
+pub(crate) fn parts_of_copies(tables: &[CopiedTablePlan]) -> usize {
+    let row_programs = RowPrograms::default();
+    sum(tables.iter().map(|table| insert_parts(&table.insert, &row_programs)))
 }
 
 /// The parts of every removal that REPLACE can ask for, each of a row with its entries.
@@ -101,8 +122,12 @@ fn call_parts(program: RowProgramId, row_programs: &RowPrograms) -> usize {
 
 /// The parts of a row and of its entries in all the indexes of its table.
 fn row_parts(table: &BoundTable) -> usize {
-    let entries = table.indexes.iter().map(|bound| entry_terms(&bound.index).count());
-    sum(entries).saturating_add(table.columns.len())
+    parts_of_entries(&table.indexes).saturating_add(table.columns.len())
+}
+
+/// The parts of one entry in each of these indexes, which is what the filling of them writes.
+pub(crate) fn parts_of_entries<'p>(indexes: impl IntoIterator<Item = &'p BoundIndex>) -> usize {
+    sum(indexes.into_iter().map(|bound| entry_terms(&bound.index).count()))
 }
 
 /// The parts of the search for a parent. `RoutineWriter::look_up_parent`.

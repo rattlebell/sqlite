@@ -1,5 +1,6 @@
 import { encodings } from '../../layouts.mjs';
 import { compareStatements, createPlannerCases } from '../../planner/sessions.mjs';
+import { FAILING } from '../../planner/sql-parts.mjs';
 import { encodeStatement } from '../../syntax/questions.mjs';
 import { buildEdgeValues, collations, toSqlLiteral } from '../../values.mjs';
 
@@ -48,52 +49,51 @@ const pairs = [
   'SELECT CAST(a AS INTEGER), CAST(a AS REAL), CAST(a AS NUMERIC), CAST(a AS TEXT), CAST(a AS BLOB) FROM pairs',
 ];
 
-const overflow = 'abs(-9223372036854775808)';
-const malformed = "json('bad')";
+const MALFORMED = "json('bad')";
 
 // Which fault comes first, and where none comes, since the value is not needed.
 const faults = [
-  `SELECT ${overflow} + ${malformed}`,
-  `SELECT ${malformed} + ${overflow}`,
-  `SELECT 0 AND ${overflow}, ${overflow} OR 1`,
-  `SELECT (1 = 2) AND ${overflow}`,
-  `SELECT 1 WHERE (1 = 2) AND ${overflow}`,
-  `SELECT CASE WHEN (1 = 1) OR ${overflow} THEN 1 END`,
-  `SELECT (1, ${overflow}) = (2, 1), (1, 2) < (2, ${overflow})`,
-  `SELECT (1, ${overflow}) = (NULL, 1)`,
-  `SELECT 2 BETWEEN 3 AND ${overflow}`,
-  `SELECT CASE WHEN 2 BETWEEN 3 AND ${overflow} THEN 1 ELSE 2 END`,
-  `SELECT ${malformed} IN (1, 2, ${overflow})`,
-  `SELECT ${malformed} IN (1, ${overflow})`,
-  `SELECT 1 IN (1, ${overflow}), 1 IN (2, 1, id, ${overflow}) FROM made`,
-  `SELECT coalesce(id, ${overflow}), iif(id, id, ${overflow}), ifnull(NULL, id) FROM made`,
-  `SELECT CASE WHEN id > 2 THEN ${overflow} ELSE id END FROM made`,
+  `SELECT ${FAILING} + ${MALFORMED}`,
+  `SELECT ${MALFORMED} + ${FAILING}`,
+  `SELECT 0 AND ${FAILING}, ${FAILING} OR 1`,
+  `SELECT (1 = 2) AND ${FAILING}`,
+  `SELECT 1 WHERE (1 = 2) AND ${FAILING}`,
+  `SELECT CASE WHEN (1 = 1) OR ${FAILING} THEN 1 END`,
+  `SELECT (1, ${FAILING}) = (2, 1), (1, 2) < (2, ${FAILING})`,
+  `SELECT (1, ${FAILING}) = (NULL, 1)`,
+  `SELECT 2 BETWEEN 3 AND ${FAILING}`,
+  `SELECT CASE WHEN 2 BETWEEN 3 AND ${FAILING} THEN 1 ELSE 2 END`,
+  `SELECT ${MALFORMED} IN (1, 2, ${FAILING})`,
+  `SELECT ${MALFORMED} IN (1, ${FAILING})`,
+  `SELECT 1 IN (1, ${FAILING}), 1 IN (2, 1, id, ${FAILING}) FROM made`,
+  `SELECT coalesce(id, ${FAILING}), iif(id, id, ${FAILING}), ifnull(NULL, id) FROM made`,
+  `SELECT CASE WHEN id > 2 THEN ${FAILING} ELSE id END FROM made`,
   `SELECT id, failing FROM made`,
   'SELECT id FROM made WHERE failing',
   'SELECT 0 AND failing, coalesce(id, failing) FROM made',
   // Behind a COLLATE a call is computed before all else.
   ...[
-    `${overflow} + 1`,
-    `(${overflow} COLLATE rtrim) + 1`,
-    `${overflow} COLLATE rtrim`,
-    `('a' COLLATE rtrim < 'b') + ${overflow}`,
-    `max(v, ${overflow})`,
-    `max(v, ${overflow} COLLATE rtrim)`,
-    `(1 BETWEEN 3 COLLATE rtrim AND ${overflow})`,
-    `(1 BETWEEN ${overflow} AND 3 COLLATE rtrim)`,
+    `${FAILING} + 1`,
+    `(${FAILING} COLLATE rtrim) + 1`,
+    `${FAILING} COLLATE rtrim`,
+    `('a' COLLATE rtrim < 'b') + ${FAILING}`,
+    `max(v, ${FAILING})`,
+    `max(v, ${FAILING} COLLATE rtrim)`,
+    `(1 BETWEEN 3 COLLATE rtrim AND ${FAILING})`,
+    `(1 BETWEEN ${FAILING} AND 3 COLLATE rtrim)`,
   ].map((value) => `SELECT id FROM made WHERE +id > 5 AND +id < ${value}`),
   ...[
-    `1 BETWEEN ${overflow} COLLATE rtrim AND 3`,
-    `1 NOT BETWEEN ${overflow} COLLATE rtrim AND 3`,
-    `1 IN (2, ${overflow} COLLATE rtrim)`,
-    `1 NOT IN (2, ${overflow} COLLATE rtrim)`,
-    `(${overflow} COLLATE rtrim) IS NOT NULL`,
-    `NOT ((${overflow} COLLATE rtrim) IS NULL)`,
+    `1 BETWEEN ${FAILING} COLLATE rtrim AND 3`,
+    `1 NOT BETWEEN ${FAILING} COLLATE rtrim AND 3`,
+    `1 IN (2, ${FAILING} COLLATE rtrim)`,
+    `1 NOT IN (2, ${FAILING} COLLATE rtrim)`,
+    `(${FAILING} COLLATE rtrim) IS NOT NULL`,
+    `NOT ((${FAILING} COLLATE rtrim) IS NULL)`,
   ].map((value) => `SELECT ${value} WHERE 0`),
   // It is computed before the first row, but below an OR.
-  `SELECT (+(${malformed} COLLATE binary)) = a FROM empty`,
-  `SELECT (-(${malformed} COLLATE nocase)) OR a FROM empty`,
-  `SELECT (-(${malformed} COLLATE nocase)) OR (-(${overflow} COLLATE nocase)) FROM made`,
+  `SELECT (+(${MALFORMED} COLLATE binary)) = a FROM empty`,
+  `SELECT (-(${MALFORMED} COLLATE nocase)) OR a FROM empty`,
+  `SELECT (-(${MALFORMED} COLLATE nocase)) OR (-(${FAILING} COLLATE nocase)) FROM made`,
   // A constant of a generated column stays one of it.
   'SELECT a FROM clocked',
   'SELECT b FROM clocked',

@@ -17,6 +17,9 @@ export const decodeText = (word, encoding) =>
   return (encoding === 'UTF-16be' ? bytes.swap16() : bytes).toString(encoding === 'UTF-8' ? 'utf8' : 'utf16le');
 };
 
+// The text of a word in UTF-8, which is empty for null.
+export const wordToText = (word) => (word === 'null' ? '' : decodeText(word, 'UTF-8'));
+
 // A row of words, parted by commas, as a reader wants to see it. Only a real and a blob keep their type.
 export const formatRow = (row, encoding) =>
 {

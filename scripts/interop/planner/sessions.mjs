@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 
 import { askForValue, expectAnswer, expectText } from '../bench.mjs';
 import { expectNoDifferences } from '../differences.mjs';
+import { applyLayout, plainLayout } from '../layouts.mjs';
 import { findRowDifferences } from '../schema/row-differences.mjs';
 import {
   buildRunQuestion, decodeHex, decodeStatement, formatErrorPlace, hexToStatement, joinLinesBehindSemicolon,
@@ -19,10 +20,13 @@ import { normalizeRow, parseQuotedRows } from './quoted-rows.mjs';
 // one for both.
 
 // The file that bench.copyDatabase copies.
-const SQLITE_DATABASE = 'test.db';
+export const SQLITE_DATABASE = 'test.db';
 export const PACKAGE_DATABASE = 'package.db';
 const OUTPUT_FILE = 'rows.txt';
 const LOG_FILE = 'log.txt';
+
+// Where a file stands that a session names, in the folder of the bench.
+export const toSessionPath = (bench, name) => join(dirname(bench.databasePath), name);
 
 export const openPlannerSession = async (bench) =>
 {
@@ -32,14 +36,22 @@ export const openPlannerSession = async (bench) =>
   return { bench: bench, sqlite: sqlite, planner: bench.startTestProgram('planner') };
 };
 
-// Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each.
-export const startDatabase = async (session, { encoding = 'UTF-8', setup = [] } = {}) =>
+// Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each. Beside
+// the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends.
+export const startDatabase = async (session, { isOldFormat = false, setup = [], ...layout } = {}) =>
 {
   const { bench, sqlite, planner } = session;
-  const pragmas = [`PRAGMA encoding = '${encoding}';`, 'PRAGMA synchronous = OFF;'];
+  await expectAnswer(sqlite, `.open --new ${SQLITE_DATABASE}`, '');
+  await applyLayout(sqlite, { ...plainLayout, ...layout });
+
+  if (isOldFormat)
+  {
+    await sqlite.ask('.dbconfig legacy_file_format on');
+  }
+
   // The empty table goes, but the file then has its encoding, also with an empty setup.
   const written = ['BEGIN;', 'CREATE TABLE made(a);', 'DROP TABLE made;', ...setup.map((sql) => `${sql};`), 'COMMIT;'];
-  const commands = [`.open --new ${SQLITE_DATABASE}`, ...pragmas, ...written, `.open ${SQLITE_DATABASE}`];
+  const commands = ['PRAGMA synchronous = OFF;', ...written, `.open ${SQLITE_DATABASE}`];
   await expectAnswer(sqlite, commands.join('\n'), '');
   await bench.copyDatabase(PACKAGE_DATABASE);
   await expectAnswer(planner, `open ${PACKAGE_DATABASE}`, 'ok');
@@ -57,13 +69,13 @@ const parseLoggedCode = (log, message) =>
 };
 
 // The rows go to a file, since the answer of a live program is read by lines and as UTF-8. Errors stay in the answer.
-const askSqlite = async ({ bench, sqlite }, statement) =>
+export const askSqlite = async ({ bench, sqlite }, statement) =>
 {
   const question = buildRunQuestion(statement);
   const commands = [`.log ${LOG_FILE}`, `.output ${OUTPUT_FILE}`, question.command, '.output', '.log off'];
   const shown = await sqlite.ask(commands.join('\n'));
   const [output, log] = await Promise.all(
-    [OUTPUT_FILE, LOG_FILE].map((file) => readFile(join(dirname(bench.databasePath), file), 'latin1')),
+    [OUTPUT_FILE, LOG_FILE].map((file) => readFile(toSessionPath(bench, file), 'latin1')),
   );
   const answer = question.parseAnswer(`${shown}\n`);
 
@@ -124,6 +136,39 @@ const askPackageForPlan = async ({ planner }, statement) =>
   });
 };
 
+// What the package says is missing in it for a statement, or an empty text where it can prepare it or refuses it.
+export const askForMissingPart = async ({ planner }, statement) =>
+{
+  const answer = await askForValue(planner, `plan ${statementToHex(statement)}`);
+  const [stage, , , , message] = answer.split(' ');
+
+  return stage === 'unsupported' ? decodeHex(message) : '';
+};
+
+// Whether sqlite3 has a transaction open.
+export const isInTransaction = async ({ sqlite }) =>
+{
+  if ((await sqlite.ask('BEGIN;')) !== '')
+  {
+    return true;
+  }
+
+  await expectAnswer(sqlite, 'ROLLBACK;', '');
+
+  return false;
+};
+
+// The plan that the rows of EXPLAIN QUERY PLAN hold.
+export const rowsToPlan = (rows) =>
+{
+  return rows.map((row) =>
+  {
+    const [id, parent, , detail] = row.split(',').map((word) => word.slice('i:'.length));
+
+    return { id: id, parent: parent, detail: hexToStatement(detail) };
+  });
+};
+
 const askSqliteForPlan = async (session, statement) =>
 {
   const { rows, failure } = await askSqlite(session, `EXPLAIN QUERY PLAN ${statement}`);
@@ -133,12 +178,7 @@ const askSqliteForPlan = async (session, statement) =>
     return [{ id: '1', parent: '0', detail: failure.message }];
   }
 
-  return rows.map((row) =>
-  {
-    const [id, parent, , detail] = row.split(',').map((word) => word.slice('i:'.length));
-
-    return { id: id, parent: parent, detail: hexToStatement(detail) };
-  });
+  return rowsToPlan(rows);
 };
 
 const formatFailure = (failure) =>
@@ -205,18 +245,32 @@ const findCounterDifference = async ({ sqlite, planner }) =>
     : [`changes(), total_changes(), last_insert_rowid(): sqlite3 ${counters}, the package ${packageCounters}`];
 };
 
-// Runs one statement on both sides: { isTaken, rows, difference }, where rows are those of sqlite3, each a text with a
-// word for each value, and difference is a text with the first thing that is not the same, or null. The plan is asked
-// for before the statement changes anything, unless isPlanLeftOut.
-export const compareStatement = async (session, statement, { isPlanLeftOut = false } = {}) =>
+// Runs one statement on both sides: { isTaken, rows, differences }, where rows are those of sqlite3, each a text with a
+// word for each value, and differences is a list of one text with the first thing that is not the same, or of none. The
+// plan is asked for before the statement changes anything, unless isPlanLeftOut. adaptFailure gets the failures of
+// sqlite3 and of the package, and gives what is expected of the package where the two are known to differ.
+// toComparedRows gives what of the rows is compared. packageStatement is what the package runs, where the two may not
+// write one file.
+export const compareStatement = async (
+  session,
+  statement,
+  {
+    isPlanLeftOut = false,
+    adaptFailure = (failure) => failure,
+    toComparedRows = (rows) => rows,
+    packageStatement = statement,
+  } = {},
+) =>
 {
   const joined = joinLinesBehindSemicolon(statement);
   const planDifference = isPlanLeftOut ? [] : await findPlanDifference(session, joined);
   const sqliteAnswer = await askSqlite(session, joined);
-  const packageAnswer = await askPackage(session, joined);
-  const [difference] = [
-    ...findFailureDifference(sqliteAnswer.failure, packageAnswer.failure),
-    ...findFirstRowDifference(sqliteAnswer.rows, packageAnswer.rows),
+  const packageAnswer = await askPackage(session, joinLinesBehindSemicolon(packageStatement));
+  const expectedFailure =
+    sqliteAnswer.failure === null ? null : adaptFailure(sqliteAnswer.failure, packageAnswer.failure);
+  const differences = [
+    ...findFailureDifference(expectedFailure, packageAnswer.failure),
+    ...findFirstRowDifference(toComparedRows(sqliteAnswer.rows), toComparedRows(packageAnswer.rows)),
     ...planDifference,
     ...(await findCounterDifference(session)),
   ];
@@ -224,7 +278,7 @@ export const compareStatement = async (session, statement, { isPlanLeftOut = fal
   return {
     isTaken: sqliteAnswer.failure === null,
     rows: sqliteAnswer.rows,
-    difference: difference === undefined ? null : `${decodeStatement(joined)}\n${difference}`,
+    differences: differences.slice(0, 1).map((difference) => `${decodeStatement(joined)}\n${difference}`),
   };
 };
 
@@ -242,23 +296,21 @@ export const findDamage = async ({ sqlite }) =>
     : [`the integrity check over the file of sqlite3: ${answer}\nand over that of the package: ${packageAnswer}`];
 };
 
-// Marks statements for which the package does not choose the plan of sqlite3 yet, with what it lacks.
-export const withOtherPlan = (reason, statements) =>
-{
-  return statements.map((sql) => ({ sql: sql, otherPlan: reason }));
-};
+// The statements for findDifferences, with their plans left out of the comparison. A call where the package does not
+// choose the plan of sqlite3 yet says in a comment what it lacks.
+export const withoutPlans = (statements) => statements.map((sql) => ({ sql: sql, isPlanLeftOut: true }));
 
 // The differences of statements that run one behind the other in an open session, as texts in their order. A statement
-// is a string, or one that withOtherPlan marks.
+// is a string, or { sql, ...options } with the options of compareStatement.
 export const findDifferences = async (session, statements) =>
 {
   const differences = [];
 
   for (const statement of statements)
   {
-    const { sql, otherPlan } = typeof statement === 'string' ? { sql: statement } : statement;
-    const { difference } = await compareStatement(session, sql, { isPlanLeftOut: otherPlan !== undefined });
-    differences.push(...(difference === null ? [] : [difference]));
+    const { sql, ...options } = typeof statement === 'string' ? { sql: statement } : statement;
+    const compared = await compareStatement(session, sql, options);
+    differences.push(...compared.differences);
   }
 
   return differences;

@@ -17,10 +17,12 @@ export const columnTypes = [
   [], ['INT'], ['INTEGER'], ['TEXT'], ['"odd type"', '(', '1', ',', '2', ')'], ['REAL'], ['ANY'],
 ];
 
+export const quoteName = (name) => `"${name.replaceAll('"', '""')}"`;
+
 const quotings = [
-  (name) => `"${name.replaceAll('"', '""')}"`,
+  quoteName,
   (name) => `\`${name.replaceAll('`', '``')}\``,
-  (name) => (name.includes(']') ? `"${name.replaceAll('"', '""')}"` : `[${name}]`),
+  (name) => (name.includes(']') ? quoteName(name) : `[${name}]`),
 ];
 
 export const writeName = (random, name) =>

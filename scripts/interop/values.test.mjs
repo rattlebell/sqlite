@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { encodings } from './layouts.mjs';
-import { buildEdgeValues, countBytes, damagedHexes, formatRow, takeBytesAs, toHex, toSqlLiteral } from './values.mjs';
+import {
+  buildEdgeValues, countBytes, damagedHexes, formatRow, takeBytesAs, toHex, toSqlLiteral, wordToText,
+} from './values.mjs';
 
 describe('the bytes of a word', () =>
 {
@@ -28,6 +30,14 @@ describe('toSqlLiteral', () =>
       "x'5b5d'",
       "json(CAST(x'5b5d' AS TEXT))",
     ]);
+  });
+});
+
+describe('wordToText', () =>
+{
+  it('gives the text, and an empty one for null', () =>
+  {
+    assert.deepEqual(['t:c3a9', 't:', 'null'].map(wordToText), ['é', '', '']);
   });
 });
 

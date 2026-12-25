@@ -1,4 +1,6 @@
-const HEADER_LENGTH = 100;
+import {
+  HEADER_LENGTH, INTERIOR_INDEX, INTERIOR_TABLE, LEAF_INDEX, LEAF_TABLE, readTreePage, readVarint,
+} from './tree-pages.mjs';
 
 // The fields of the database header that the check of the storage reads: the page size, the reserved bytes, the
 // fractions, the change counter, the page count, the freelist, the largest root, and the incremental vacuum.
@@ -12,11 +14,6 @@ const checkedHeaderRanges = [
 const headerOffsets = checkedHeaderRanges.flatMap(([start, end]) =>
   Array.from({ length: end - start }, (_, i) => start + i),
 );
-
-const INTERIOR_INDEX = 2;
-const INTERIOR_TABLE = 5;
-const LEAF_INDEX = 10;
-const LEAF_TABLE = 13;
 
 const hostileBytes = [0, 1, INTERIOR_INDEX, 3, 4, INTERIOR_TABLE, LEAF_INDEX, LEAF_TABLE, 0x7f, 0x80, 0x81, 0xff];
 
@@ -85,45 +82,11 @@ export const damageDatabase = (random, database) =>
   return damage(random, database);
 };
 
-// The first eight bytes hold seven bits each, and the ninth, which has no mark for more, all eight.
-const readVarint = (bytes, offset) =>
-{
-  let value = 0n;
-
-  for (const [i, byte] of bytes.subarray(offset, offset + 9).entries())
-  {
-    if (i === 8)
-    {
-      return (value << 8n) | BigInt(byte);
-    }
-
-    value = (value << 7n) | BigInt(byte & 0x7f);
-
-    if (byte < 0x80)
-    {
-      return value;
-    }
-  }
-
-  return value;
-};
-
 // Whether page is in one of the two forms that sqlite_btree reads in another way than SQLite, as "Assumptions and
 // limits" of its README says: a payload length above 32 bits, and cells that begin inside the list of their offsets.
 export const isPageReadDifferently = (file, page) =>
 {
-  const statedPageSize = file.readUInt16BE(16);
-  const pageSize = statedPageSize === 1 ? 65536 : statedPageSize;
-  // What a page lacks behind the end of the file reads as zeros.
-  const bytes = Buffer.alloc(pageSize);
-  bytes.set(file.subarray((page - 1) * pageSize, page * pageSize));
-
-  const headerStart = page === 1 ? HEADER_LENGTH : 0;
-  const kind = bytes[headerStart];
-  const isInterior = kind === INTERIOR_INDEX || kind === INTERIOR_TABLE;
-  const cellCount = bytes.readUInt16BE(headerStart + 3);
-  const contentStart = bytes.readUInt16BE(headerStart + 5) || 65536;
-  const pointersStart = headerStart + (isInterior ? 12 : 8);
+  const { bytes, kind, isInterior, cellCount, contentStart, pointersStart } = readTreePage(file, page);
 
   if (contentStart < pointersStart + 2 * cellCount)
   {
@@ -132,9 +95,9 @@ export const isPageReadDifferently = (file, page) =>
 
   // The payload length stands behind the number of the child, and a cell inside a table has none.
   return Array.from({ length: kind === INTERIOR_TABLE ? 0 : cellCount }, (_, i) => pointersStart + 2 * i)
-    .filter((pointer) => pointer + 2 <= pageSize)
+    .filter((pointer) => pointer + 2 <= bytes.length)
     .map((pointer) => bytes.readUInt16BE(pointer) + (isInterior ? 4 : 0))
-    .some((cell) => readVarint(bytes, cell) >= 2n ** 32n);
+    .some((cell) => readVarint(bytes, cell).value >= 2n ** 32n);
 };
 
 // Whether the first line in which the lists differ is about such a page. Every line behind it can differ in its wake.

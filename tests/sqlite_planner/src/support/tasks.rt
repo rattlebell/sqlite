@@ -1,5 +1,5 @@
 //! What a statement asks of the connection itself: ATTACH and DETACH, and the pragmas over `SchemaSettings` and over
-//! the schema. Every other pragma is `FailureStage::Unsupported`.
+//! the schema. Every other pragma is `FailureStage::Unsupported`. VACUUM stands in `vacuum.rt`.
 
 use std::sync::Arc;
 
@@ -8,20 +8,20 @@ use rattlebell__sqlite_functions::utf8_text_of;
 use rattlebell__sqlite_planner::ConnectionTask;
 use rattlebell__sqlite_schema::{read_schema_pragma, DatabaseSchema, SchemaPragma, SchemaSettings};
 use rattlebell__sqlite_syntax::{PragmaValue, Text};
-use rattlebell__sqlite_vfs::{MemoryVfs, SharedVfs};
+use rattlebell__sqlite_vfs::MemoryVfs;
 use rattlebell__sqlite_vm::{DatabaseId, Program, VmError};
 use sqlite_schema_tests::support::{text, writable};
-use sqlite_test_support::pages::in_encoding;
 use sqlite_vm_tests::support::Rows;
 
-use super::{empty_header, open_trees, stored_encoding, Failure, PlannedConnection};
+use super::vacuum::{cannot_open, DatabaseFile};
+use super::{empty_header, new_in, open_trees, rows_in, stored_encoding, Failure, PlannedConnection};
 
 /// `SQLITE_MAX_ATTACHED` in `sqliteLimit.h`.
 const MOST_ATTACHED: usize = 10;
 
 /// `SQLITE_ERROR` and `SQLITE_CANTOPEN`.
-const ERROR: i32 = 1;
-const CANNOT_OPEN: i32 = 14;
+pub(super) const ERROR: i32 = 1;
+pub(super) const CANNOT_OPEN: i32 = 14;
 
 impl PlannedConnection {
     pub(super) fn carry_out_task(
@@ -43,6 +43,7 @@ impl PlannedConnection {
                 rows.extend(self.answer_pragma(database, &name, value.as_ref())?);
                 Ok(())
             }
+            ConnectionTask::Vacuum(task) => self.vacuum(task, parameters),
         }
     }
 
@@ -50,11 +51,12 @@ impl PlannedConnection {
     fn texts_of_program(&mut self, program: Program, parameters: &[Value]) -> Result<Vec<Text>, Failure> {
         let mut rows = Vec::new();
         self.run_program(Arc::new(program), parameters, &mut rows)?;
-        let text_of_value = |value: &Value| {
-            let utf8 = utf8_text_of(value.as_value_ref(), self.encoding).unwrap_or_default();
-            Text::new(until_nul(&utf8)).unwrap()
-        };
-        Ok(rows[0].iter().map(text_of_value).collect())
+        Ok(rows[0].iter().map(|value| self.text_of_value(value)).collect())
+    }
+
+    pub(super) fn text_of_value(&self, value: &Value) -> Text {
+        let utf8 = utf8_text_of(value.as_value_ref(), self.encoding).unwrap_or_default();
+        Text::new(until_nul(&utf8)).unwrap()
     }
 
     /// `attachFunc` in `attach.c`.
@@ -69,11 +71,12 @@ impl PlannedConnection {
         }
         let path = file.to_string();
         let is_in_memory = path.is_empty() || path == ":memory:";
-        let vfs: SharedVfs =
-            if is_in_memory { Arc::new(MemoryVfs::new(1, 0)) } else { Arc::clone(&self.vfs) };
-        let cannot_open = |_| Failure::running(CANNOT_OPEN, format!("unable to open database: {}", path));
-        let mut btree =
-            open_trees(&vfs, if is_in_memory { "/attached" } else { &path }, self.encoding).map_err(cannot_open)?;
+        let file = if is_in_memory {
+            DatabaseFile { vfs: Arc::new(MemoryVfs::new(1, 0)), path: "/attached".to_string() }
+        } else {
+            DatabaseFile { vfs: Arc::clone(&self.vfs), path: path.clone() }
+        };
+        let mut btree = open_trees(&file.vfs, &file.path, new_in(self.encoding)).map_err(|_| cannot_open(&path))?;
         if stored_encoding(&mut btree).map_err(VmError::Btree)?.is_some_and(|encoding| encoding != self.encoding) {
             let message = "attached databases must use the same text encoding as main database";
             return Err(Failure::running(ERROR, message));
@@ -88,7 +91,9 @@ impl PlannedConnection {
             // A transaction that is open keeps the trees, which nothing names any more.
             let _ = self.machine.detach(database);
             Failure::running(failure.code.unwrap_or(ERROR), failure.message)
-        })
+        })?;
+        self.files.insert(database, file);
+        Ok(())
     }
 
     /// `detachFunc` in `attach.c`. The machine gives no database back while any transaction is open, where SQLite asks
@@ -102,6 +107,7 @@ impl PlannedConnection {
             Some(database) => match self.machine.detach(database) {
                 Ok(_) => {
                     self.schema.catalog.detach(database);
+                    self.files.remove(&database);
                     return Ok(());
                 }
                 Err(VmError::DatabaseInUse) => format!("database {} is locked", name),
@@ -122,8 +128,7 @@ impl PlannedConnection {
         if let Some(pragma) = SchemaPragma::from_name(name) {
             let (catalog, environment) = (&self.schema.catalog, self.schema.environment());
             let answer = read_schema_pragma(pragma, database, value.as_ref(), catalog, &environment)?;
-            let recode = |row: Vec<Value>| row.into_iter().map(|value| in_encoding(value, self.encoding)).collect();
-            return Ok(answer.rows.into_iter().map(recode).collect());
+            return Ok(rows_in(answer.rows, self.encoding));
         }
         let word = name.to_string().to_ascii_lowercase();
         let is_in_transaction = self.is_in_transaction();

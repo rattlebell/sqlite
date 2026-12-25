@@ -2,13 +2,16 @@
 
 use rattlebell__sqlite_format::TextEncoding;
 use rattlebell__sqlite_syntax::{PragmaValue, Text};
-use rattlebell__sqlite_vm::{DatabaseId, Instruction, Program, ProgramBuilder};
+use rattlebell__sqlite_vm::{
+    DatabaseId, DatabaseUse, Instruction, Program, ProgramBuilder, TransactionAction, WriteIntent,
+};
 
 use crate::error::PlanError;
 use crate::plan::line::PlanLine;
 use crate::plan::row_program::RowPrograms;
 use crate::plan::select::SelectPlan;
 use crate::plan::statement::{ProgramHeader, ProgramPlan, StatementBody, StatementPlan, TaskPlan};
+use crate::plan::upkeep::DatabaseCopyPlan;
 use crate::write::change::effects::programs::ProgramCalls;
 use crate::write::expression::Definitions;
 use crate::write::lines::PlanLines;
@@ -23,8 +26,8 @@ pub enum CompiledStatement {
     Task(ConnectionTask),
 }
 
-/// What a connection does for a statement. Each program gives one row with the values it needs. It holds functions, so
-/// it has no comparison.
+/// What a connection does for a statement. Each program gives one row with the values it needs, but for the two that
+/// say they give none. It holds functions, so it has no comparison.
 pub enum ConnectionTask {
     /// `ATTACH`: opens a database.
     Attach {
@@ -45,40 +48,97 @@ pub enum ConnectionTask {
         /// The value.
         value: Option<PragmaValue>,
     },
+    /// `VACUUM`: writes a database anew, without the pages that are free.
+    Vacuum(VacuumTask),
 }
 
-impl StatementPlan {
-    /// The program of the statement, or what the connection does in place of one.
-    pub fn compile(&self) -> Result<CompiledStatement, PlanError> {
-        Ok(match &self.body {
-            StatementBody::Program(plan) => CompiledStatement::Program(self.header.write(plan)?.program),
-            StatementBody::Task(task) => CompiledStatement::Task(match task {
-                TaskPlan::Attach { values } => {
-                    ConnectionTask::Attach { values: self.header.write_query(values)?.program }
-                }
-                TaskPlan::Detach { values } => {
-                    ConnectionTask::Detach { values: self.header.write_query(values)?.program }
-                }
-                TaskPlan::Pragma { database, name, value } => {
-                    ConnectionTask::Pragma { database: *database, name: name.clone(), value: value.clone() }
-                }
-            }),
-        })
-    }
+/// The parts of a VACUUM. It holds functions, so it has no comparison.
+pub struct VacuumTask {
+    /// The database.
+    pub database: DatabaseId,
+    /// Gives the name of the file behind INTO. `None` where the new pages take the place of the old ones.
+    pub file: Option<Program>,
+    /// The id that the new database gets, `Machine::attach_copy`.
+    pub new_database: DatabaseId,
+    /// Begins the transaction, which holds the database until the new pages are there. It gives no row.
+    pub begin: Program,
+    /// Fills the new database, and gives no row.
+    pub copy: Program,
+}
 
-    /// How the statement is carried out, as the rows of EXPLAIN QUERY PLAN say it. A statement that reads and changes
-    /// no table has none.
-    pub fn describe(&self) -> Result<Vec<PlanLine>, PlanError> {
-        match &self.body {
-            StatementBody::Program(plan) => Ok(self.header.write(plan)?.lines),
-            StatementBody::Task(_) => Ok(Vec::new()),
+impl CompiledStatement {
+    /// The program of the statement, or those of its task in the order they run. A PRAGMA has none.
+    pub fn programs(&self) -> Vec<&Program> {
+        match self {
+            CompiledStatement::Program(program) => vec![program],
+            CompiledStatement::Task(ConnectionTask::Attach { values } | ConnectionTask::Detach { values }) => {
+                vec![values]
+            }
+            CompiledStatement::Task(ConnectionTask::Pragma { .. }) => Vec::new(),
+            CompiledStatement::Task(ConnectionTask::Vacuum(VacuumTask { file, begin, copy, .. })) => {
+                file.iter().chain([begin, copy]).collect()
+            }
         }
     }
 }
 
+impl StatementPlan {
+    /// The program of the statement, or what the connection does in place of one. Behind an EXPLAIN it is always a
+    /// program, which gives the rows of the EXPLAIN and does nothing of the statement.
+    pub fn compile(&self) -> Result<CompiledStatement, PlanError> {
+        let statement = self.write()?;
+        match self.explain {
+            Some(explain) => Ok(CompiledStatement::Program(self.write_explain(explain, &statement)?)),
+            None => Ok(statement.compiled),
+        }
+    }
+
+    /// How the statement is carried out, as the rows of EXPLAIN QUERY PLAN say it. A statement that reads and changes
+    /// no table has none. An EXPLAIN before the statement makes no difference.
+    pub fn describe(&self) -> Result<Vec<PlanLine>, PlanError> {
+        Ok(self.write()?.lines)
+    }
+
+    /// The statement without its EXPLAIN.
+    fn write(&self) -> Result<WrittenStatement, PlanError> {
+        let task = match &self.body {
+            StatementBody::Program(plan) => {
+                let WrittenProgram { program, lines } = self.header.write(plan)?;
+                return Ok(WrittenStatement { compiled: CompiledStatement::Program(program), lines });
+            }
+            StatementBody::Task(TaskPlan::Attach { values }) => {
+                ConnectionTask::Attach { values: self.header.write_query(values)?.program }
+            }
+            StatementBody::Task(TaskPlan::Detach { values }) => {
+                ConnectionTask::Detach { values: self.header.write_query(values)?.program }
+            }
+            StatementBody::Task(TaskPlan::Pragma { database, name, value }) => {
+                ConnectionTask::Pragma { database: *database, name: name.clone(), value: value.clone() }
+            }
+            StatementBody::Task(TaskPlan::Vacuum { file, copy }) => {
+                let file = file.as_ref().map(|file| self.header.write_query(file)).transpose()?;
+                ConnectionTask::Vacuum(VacuumTask {
+                    database: copy.source,
+                    new_database: copy.schema.database,
+                    begin: self.header.write_begin_of_copy(copy, file.is_some())?,
+                    copy: self.header.write_copy(copy)?,
+                    file: file.map(|written| written.program),
+                })
+            }
+        };
+        Ok(WrittenStatement { compiled: CompiledStatement::Task(task), lines: Vec::new() })
+    }
+}
+
+/// A statement with what EXPLAIN QUERY PLAN says of it.
+pub(crate) struct WrittenStatement {
+    pub(crate) compiled: CompiledStatement,
+    pub(crate) lines: Vec<PlanLine>,
+}
+
 /// A program with what EXPLAIN QUERY PLAN says of it.
-struct WrittenProgram {
-    program: Program,
+pub(crate) struct WrittenProgram {
+    pub(crate) program: Program,
     lines: Vec<PlanLine>,
 }
 
@@ -90,10 +150,13 @@ impl ProgramHeader {
             ProgramPlan::Change { change, row_programs } => {
                 self.write_program(row_programs, |writer| writer.write_change(change, row_programs))
             }
-            ProgramPlan::Transaction(action) => self.write_program(&RowPrograms::default(), |writer| {
-                writer.code.push(Instruction::Transaction { action: action.clone() });
-                Ok(())
-            }),
+            ProgramPlan::SchemaChange { databases, row_programs } => {
+                self.write_program(row_programs, |writer| writer.write_schema_changes(databases, row_programs))
+            }
+            ProgramPlan::Reindex(tables) => {
+                self.write_program(&RowPrograms::default(), |writer| writer.refill_indexes(tables))
+            }
+            ProgramPlan::Transaction(action) => self.write_transaction(action.clone()),
             ProgramPlan::Nothing => self.write_program(&RowPrograms::default(), |_| Ok(())),
         }
     }
@@ -103,8 +166,35 @@ impl ProgramHeader {
         self.write_program(&RowPrograms::default(), |writer| writer.emit_rows(query, RowDestination::Caller))
     }
 
+    fn write_transaction(&self, action: TransactionAction) -> Result<WrittenProgram, PlanError> {
+        self.write_program(&RowPrograms::default(), |writer| {
+            writer.code.push(Instruction::Transaction { action });
+            Ok(())
+        })
+    }
+
+    /// The program that begins the transaction of a VACUUM. Without INTO it keeps everyone else from the old database,
+    /// whose pages go next.
+    fn write_begin_of_copy(&self, copy: &DatabaseCopyPlan, is_into: bool) -> Result<Program, PlanError> {
+        let write = (!is_into).then_some(WriteIntent::Exclusive);
+        let databases = vec![DatabaseUse { write, ..read_source(copy) }];
+        let header = ProgramHeader { databases, parameter_count: 0, ..self.clone() };
+        Ok(header.write_transaction(TransactionAction::Begin)?.program)
+    }
+
+    /// The program that copies a database for VACUUM. Nobody has read a schema of the new one, which has a cookie of its
+    /// own.
+    fn write_copy(&self, copy: &DatabaseCopyPlan) -> Result<Program, PlanError> {
+        let target =
+            DatabaseUse { database: copy.schema.database, write: Some(WriteIntent::Reserved), schema_cookie: None };
+        let databases = vec![read_source(copy), target];
+        let header = ProgramHeader { databases, parameter_count: 0, ..self.clone() };
+        let written = header.write_program(&RowPrograms::default(), |writer| writer.write_database_copy(copy))?;
+        Ok(written.program)
+    }
+
     /// The program whose main routine does what `write` writes, with a routine for each program that it sets off.
-    fn write_program(
+    pub(crate) fn write_program(
         &self,
         row_programs: &RowPrograms,
         write: impl FnOnce(&mut RoutineWriter<'_>) -> Result<(), PlanError>,
@@ -132,6 +222,11 @@ impl ProgramHeader {
         statement.definitions.finish()?;
         Ok(WrittenProgram { program: statement.program.build()?, lines })
     }
+}
+
+/// The database that a VACUUM copies, for a program that reads it.
+fn read_source(copy: &DatabaseCopyPlan) -> DatabaseUse {
+    DatabaseUse { database: copy.source, write: None, schema_cookie: Some(copy.schema_cookie) }
 }
 
 /// Writes the program of one statement.

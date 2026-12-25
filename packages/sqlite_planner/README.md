@@ -12,9 +12,10 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 
 This version plans a query over one table by its rowid or by a scan, and what needs no table. It plans INSERT, UPDATE,
 and DELETE over a stored table, with every index, constraint, and conflict clause, with its triggers, and with foreign
-keys and their actions where the connection enforces them. Everything else is an `Err` of the kind `Unsupported`, which
-names what is missing: of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a virtual table as its
-target.
+keys and their actions where the connection enforces them. It plans every CREATE, DROP, and ALTER TABLE, REINDEX,
+VACUUM, and EXPLAIN of all these. Everything else is an `Err` of the kind `Unsupported`, which names what is missing: of
+a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a virtual table as its target, and one whole
+statement, ANALYZE.
 
 ## Example
 
@@ -41,13 +42,16 @@ assert_eq!(program.parameter_count(), 1);
 - `StatementPlan::describe()` says the plan in the words of EXPLAIN QUERY PLAN, a `PlanLine { id, parent, detail }` for
   each row.
 - `StatementPlan::compile()` gives a `CompiledStatement`: a `Program` for the machine, or a `ConnectionTask`.
+- `CompiledStatement::programs()` gives that program, or those of the task in the order they run.
+- `StatementPlan::explain_columns()` gives the names of the columns of an EXPLAIN, or `None` for a statement without
+  one.
 - `PlanEnvironment { catalog }` is what a plan rests on beside the statement: the schemas it was prepared with. The
   settings of the connection come with the statement.
 - `PlanError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte that
   `sqlite3_error_offset` gives.
 
-Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `StatementPlan`, `CompiledStatement`, and
-`ConnectionTask` hold functions and collations, and `PlanEnvironment` holds the catalog.
+Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `StatementPlan`, `CompiledStatement`,
+`ConnectionTask`, and `VacuumTask` hold functions and collations, and `PlanEnvironment` holds the catalog.
 
 ## What a connection does itself
 
@@ -59,8 +63,67 @@ A program changes databases. What changes the connection is a `ConnectionTask`:
   out of the `Catalog` with `detach`.
 - `Pragma { database, name, value }`: read or set what the PRAGMA names. `read_schema_pragma` of `sqlite_schema` answers
   those that only read the schema.
+- `Vacuum(VacuumTask { database, file, new_database, begin, copy })`: write the database anew, as below.
 
-BEGIN, COMMIT, and the statements of a savepoint are programs.
+A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it gives:
+
+1. Run `file`, if there is one: its one row holds the value behind INTO.
+2. Refuse within a transaction, with `cannot VACUUM from within a transaction`, and while another statement of the
+   connection runs, with `cannot VACUUM - SQL statements in progress`. Refuse a value behind INTO that is no text, with
+   `non-text filename`. SQLite attaches the new database, so with as many attached ones as the connection may have,
+   refuse with `too many attached databases - max 10`, also without INTO.
+3. Open the new database: the file behind INTO, else a temporary one that nobody else sees. Refuse a file that does not
+   open, with `unable to open database: ` and its name, and then one that has bytes, with `output file already exists`.
+   The new database has the page size, the reserved bytes, the auto-vacuum mode, and the encoding of the old one, or
+   what a PRAGMA asked for since. The page size of a database in memory stays, with INTO and without, and that of one in
+   WAL mode stays without INTO. A database without a table has no encoding that binds it, so its copy takes the one of
+   the connection, which has to be decided here: the header of a new database always names one, where SQLite leaves the
+   field 0 that no table has set yet. Give the new database to the machine under the id `new_database`, by
+   `Machine::attach_copy`.
+4. Run `begin`. It begins the transaction and locks the old database for this connection alone, or only reads it with
+   INTO. Where the schema moved, it answers `SchemaChanged` before it did anything: then close the new database, and go
+   back to the first step with a new plan. Else run `copy`.
+5. Without INTO, put the pages of the new database in the place of the old ones and count the change counter up, before
+   the transaction ends and its lock with it. That is `sqlite3BtreeCopyFile`, which no package below offers yet. A
+   connection without it can carry out VACUUM INTO alone: a file that is exchanged behind the transaction leaves a gap
+   for another program.
+6. Commit, or roll back after a failure. Then close the new database and read every schema anew, also after a failure.
+
+BEGIN, COMMIT, and the statements of a savepoint are programs, and so are those that change the schema.
+
+A program rests on the schemas it was planned with, and the `Catalog` is a copy of what the databases hold. So read the
+schema of every database anew, and put it into the catalog with `replace`:
+
+- behind each program of a CREATE, a DROP, or an ALTER TABLE that came to its end. It writes the next cookie, but one
+  statement can change the temporary schema too, as ALTER TABLE does for a view there;
+- behind a ROLLBACK or a ROLLBACK TO, and behind a failure that ended the transaction, if such a program ran in that
+  transaction. The cookie does not show it: the next change writes the number that the lost one had;
+- where a program answers `SchemaChanged` before it did anything, since another connection changed the schema. Then
+  prepare and plan the statement again, as `sqlite3_step` does.
+
+What was planned before that is void, so plan it again too. REINDEX changes no schema.
+
+A program that changes the schema writes no encoding, where the first CREATE of SQLite writes that of the connection
+beside the schema format. A program runs in one encoding, and every database has it from the start. So give a database
+without a schema its encoding before you plan the statement: open a file without a page as a new database in it, and
+write it into the header of a file that has one without an encoding, such as behind `PRAGMA user_version`.
+
+The handle of a virtual table has to be connected before a program over the table is compiled, DROP TABLE and ALTER
+TABLE among them, else it is `Build`. Only CREATE VIRTUAL TABLE takes a new one and connects it. DROP TABLE and RENAME
+TO end the handle, and so does a rollback behind the CREATE, so the table then needs another one under its name.
+
+Every statement behind an EXPLAIN is a program too, also one that is a task without it. The program gives constant rows:
+it does nothing of the statement, uses no database, and takes the parameters of the statement. Behind the EXPLAIN of an
+INSERT, UPDATE, or DELETE, or of a DROP TABLE that deletes the rows first, `changes()` answers 0, as in SQLite. A fault
+of the statement is that of its EXPLAIN.
+`explain_columns` gives the names of the columns:
+
+- `EXPLAIN QUERY PLAN` gives a row for each line of `describe`: `id`, `parent`, `notused`, which is always 0, and
+  `detail`. A task has none.
+- `EXPLAIN` gives a row for each line of `Program::explain`. `addr` is the address within the routine, `opcode` the name
+  of the instruction, `p4` its operands, or NULL without any, and `comment` the name of the routine. `p1`, `p2`, `p3`,
+  and `p5` are NULL. ATTACH and DETACH show the program of their values, VACUUM shows its programs in the order they
+  run, and a PRAGMA gives no row.
 
 A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
 ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
@@ -90,11 +153,13 @@ bound. Under REPLACE every unique index writes how a row leaves the table: its e
 search for each parent, the scan for the children of each key, and the call of each trigger. So the program grows with
 the square of the number of indexes, and with the product of it and the number of keys and triggers. The changes of a
 statement and of all the triggers and actions that it sets off have 5,000,000 such parts at most, else
-`TooManyChangeParts`, which comes before any of them is written. A part is a column of a row, a term of an entry, or an
-old column that a trigger reads, and a search or a scan has some for each column of the key and of the table it reads.
-SQLite ends at 250,000,000 instructions. What a statement repeats of the texts and BLOBs of the schema, such as a long
-DEFAULT for each index, each step of a trigger, and each foreign key that sets it, or a long name in each message, has
-250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`.
+`TooManyChangeParts`, which comes before any of them is written. The indexes that a statement fills count too, and
+so do the tables that a VACUUM copies. A part is a column of a row, a term of an entry, or an old column that a trigger
+reads, and a search or a scan has some for each column of the key and of the table it reads. SQLite ends at 250,000,000
+instructions. What a statement repeats of the texts and BLOBs of the schema, such as a long DEFAULT for each index, each
+step of a trigger, and each foreign key that sets it, or a long name in each message, has 250,000,000 bytes at most, all
+together, else `TooManyRepeatedBytes`. The same bound holds for the lines of an EXPLAIN, whose instructions each name
+the whole key that they work with.
 
 ## What differs from SQLite
 
@@ -120,11 +185,25 @@ DEFAULT for each index, each step of a trigger, and each foreign key that sets i
   or one comparison of. So `d LIKE 'y%' OR (json(d) AND c IS NULL)` can fail here alone. To look a value of such a side
   up among the expressions of the indexes, a statement compares 1,000,000 expressions at most, and past that it finds
   none.
+- **ALTER TABLE** finds what is wrong with a new text of the schema, such as an index over the column that goes, before
+  it runs, as `sqlite_schema` says. SQLite finds it while it runs. Where ADD COLUMN computes a CHECK or a generated
+  column for the rows that are there, and that fails, the statement ends with the message of the failure, such as
+  `integer overflow`. SQLite loses it and says `SQL logic error`.
+- **ADD COLUMN with a CHECK or a generated column** judges the rows by the new column and by each CHECK. SQLite also
+  computes the VIRTUAL columns with a type that the table had before, so it says `SQL logic error` where one of them
+  fails for a row. Here such a column fails once it is read. In a STRICT table, a generated column whose value has
+  another type ends the statement with `cannot store TEXT value in INT column t.b`, where SQLite says
+  `constraint failed`.
+- **VACUUM of a database of the old schema format**, in which every index ascends, puts the rows of a table in anew
+  where one of its indexes descends by its text. With a generated column in the table SQLite fails there, such as
+  with `table vacuum_db92099c92c285b0.t has 1 columns but 2 values were supplied`. Here it works.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
-  is the same.
-- **The opcodes** are those of `sqlite_vm`, and so is their number and their order. Within one expression, how often a
-  function is called and which error comes first follow SQLite. Over the rows of a query both also depend on the first
-  two points here.
+  is the same. `notused` is 0, where SQLite shows the cost that it estimates for a loop.
+- **EXPLAIN of a PRAGMA** does nothing. SQLite sets some of them already as it prepares them, so
+  `EXPLAIN PRAGMA foreign_keys = ON` sets it there.
+- **The opcodes** are those of `sqlite_vm`, and so are their operands, their number, their order, and their addresses,
+  which begin anew with each routine. Within one expression, how often a function is called and which error comes first
+  follow SQLite. Over the rows of a query both also depend on the first and the third point here.
 - **`OP_SeekScan` and `OP_DeferredSeek`** have no counterpart. They save time in some searches and show neither in a
   plan nor in an answer.
 
