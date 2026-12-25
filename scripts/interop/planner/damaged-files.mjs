@@ -24,10 +24,10 @@ export const loadDamagedFile = async ({ bench, sqlite }, statements) =>
 
 // Has both programs begin anew on this file, and gives the answer of the package, ok or an error. It reads the schema
 // then, and sqlite3 with the first statement.
-export const openDamagedFile = async ({ bench, sqlite, planner }, file) =>
+export const openDamagedFile = async ({ bench, sqlite, packageProgram }, file) =>
 {
   await Promise.all([SQLITE_DATABASE, PACKAGE_DATABASE].map((name) => writeFile(toSessionPath(bench, name), file)));
   await expectAnswer(sqlite, `.open ${SQLITE_DATABASE}`, '');
 
-  return await planner.ask(`open ${PACKAGE_DATABASE}`);
+  return await packageProgram.ask(`open ${PACKAGE_DATABASE}`);
 };
