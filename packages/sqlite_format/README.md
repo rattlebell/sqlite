@@ -30,7 +30,7 @@ fn rowids(page: &[u8], number: PageNumber, geometry: &PageGeometry) -> Result<Ve
 let geometry = PageGeometry::new(PageSize::new(512).unwrap(), 0).unwrap();
 let number = PageNumber::new(2).unwrap();
 
-let row = encode_record(&[ValueRef::Integer(7), ValueRef::Text(b"seven")], SchemaFormat::new(4).unwrap());
+let row = encode_record(&[ValueRef::Integer(7), ValueRef::Text(b"seven")], SchemaFormat::NEWEST);
 let NewCell::Whole(cell) = NewCell::row(42, &row, &geometry) else {
     panic!("the row needs an overflow chain");
 };
@@ -70,7 +70,8 @@ The database header:
 
 - `DatabaseHeader`: `new(&NewDatabase)`, `parse(page)`, `write_to(page)`, `stated_page_count()`, which is `None` where
   the size of the file counts instead, and `record_commit(page_count)`.
-- `NewDatabase { geometry, encoding, auto_vacuum }`, `TextEncoding`, `AutoVacuum`, `SchemaFormat::new(number)`.
+- `NewDatabase { geometry, encoding, auto_vacuum }`, `TextEncoding`, `AutoVacuum`, `SchemaFormat::new(number)`, and
+  `SchemaFormat::NEWEST`, which a new database gets.
 - `FormatVersion`: `RollbackJournal` or `WriteAheadLog`, what a program has to know to read the file. `WriteVersion`,
   what it has to know to write it: `Known(FormatVersion)`, or `Unknown(u8)` from a later SQLite.
 - `HeaderFields { tree: TreeFields, caller: CallerFields }`: the fields above the pager, those the trees write and those
