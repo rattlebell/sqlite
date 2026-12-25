@@ -175,7 +175,10 @@ What the caller hands in, an `Environment`:
   or with a NUL in a text is `vtable constructor failed`, and so is a `row_key` that is no column or stands beside the
   key of a table WITHOUT ROWID, and a table WITHOUT ROWID that takes writes with a key of several columns.
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
-- `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
+- `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite. Two of them
+  belong to one text, and whoever prepares SQL for a virtual table sets them beside the others: `is_from_schema` holds
+  the text to the trust of a view, and without `allows_virtual_tables` a virtual table is `no such table`, also where a
+  view or a foreign key names it.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. A type has no comparison where it holds, at any
 depth, a function, a collation, or an `f64`: so no bound expression and no query has one, and nothing that holds one of
@@ -267,7 +270,8 @@ Its trees and rows stand in the order in which SQLite makes them, first the tabl
 - **Defensive mode** takes back what `writable_schema` gives, and refuses a write to a shadow table and the CREATE of a
   name that is one.
 - **Trust.** Without `PRAGMA trusted_schema`, a view, a trigger, or another text of the schema can call only functions
-  and name only virtual tables that are `Trust::Innocuous`; `Trust::DirectOnly` never stands there.
+  and name only virtual tables that are `Trust::Innocuous`; `Trust::DirectOnly` never stands there. A statement under
+  `SchemaSettings::is_from_schema` is held to the same.
 - **The authorizer** is asked while a statement is prepared, for the same accesses with the same codes and arguments; the
   end of this README names where it hears more, less, or another order. `Authorization::Ignore` for a part of a CREATE,
   a DROP, or an ALTER TABLE leaves the whole statement undone. SQLite can stop half way there, such as with a table
