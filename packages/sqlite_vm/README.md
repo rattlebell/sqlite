@@ -95,6 +95,9 @@ Programs:
   invokes, and the databases it uses, each with the `WriteIntent` of `sqlite_pager` if it writes it. `write_routine`
   gives a `RoutineBuilder`, which gives out registers, cursors, labels, and the rest a routine has, and takes each
   `Instruction`. `define` takes the routine back.
+- `index_cursor` takes the key of a stored index as an `IndexColumn` each: how it orders, and whether it is computed, an
+  expression or a virtual column. `filling_cursor` is one for entries that come in the order of the index, as out of a
+  sorter, whose pages it leaves full.
 - `value_order` and `key_order` of a `RoutineBuilder` declare how a comparison and a key in registers compare. Each
   order is in the encoding of the program.
 - `build` checks the whole program: `BuildError` names the routine, the instruction, and the `BuildFault`. No operand
@@ -152,11 +155,11 @@ Sorting: `Sorter::new(vfs, order: KeyOrder, SorterSettings)`, then `insert` for 
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `Number`, `RealText`, `SubtypedValue`,
 `Instruction`, `IndexQuestion`, `IndexConstraint`, `IndexPlan`, `CheckedPlan`, and `PlanAnswer` hold an `f64`, so they
-have the loose `PartialEq` alone. `ValueOrder`, `IndexSource`, `AccumulatorFunction`, `Program`, `ProgramBuilder`,
-`RoutineBuilder`, `StatementMemory`, `FunctionContext`, `FunctionCall`, `Sorter`, `Machine`, and `Row` hold a collation,
-a function, an open file, or values lent by the machine, so they have no comparison. Nor have `Creation`,
-`ConnectedTable`, `VirtualTable`, `TableChange`, `FilterCall`, `ValueList`, and `TableOverload`, which hold a part of a
-module or what the machine lends to one.
+have the loose `PartialEq` alone. `ValueOrder`, `IndexSource`, `IndexColumn`, `AccumulatorFunction`, `Program`,
+`ProgramBuilder`, `RoutineBuilder`, `StatementMemory`, `FunctionContext`, `FunctionCall`, `Sorter`, `Machine`, and `Row`
+hold a collation, a function, an open file, or values lent by the machine, so they have no comparison. Nor have
+`Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`, `FilterCall`, `ValueList`, and `TableOverload`, which hold
+a part of a module or what the machine lends to one.
 
 ## What a program can rest on
 
@@ -169,6 +172,23 @@ module or what the machine lends to one.
 - The machine picks the record format: `MakeRecord` names none.
 - Conflict clauses: `Abort`, `Fail`, and `Rollback` belong to a `Fail`. `IGNORE` and `REPLACE` are jumps and deletes the
   program writes out itself, as in SQLite.
+- `DeleteKey` finds the entry of a row also where a computed column has another value in it than the row gives now, by
+  the other columns and the rowid behind them. So its key has a value for each column of such an index, and `build`
+  refuses a shorter one. This ends after the first 64 columns of the key, as the mask of SQLite does: a computed column
+  behind them counts as a stored one, for `build` too. `build` does not see a computed column that is declared as a
+  stored one: there such an entry is `VmError::MissingKey`, as one that is not there.
+- A UNIQUE index whose key is known to be never NULL, `Uniqueness::has_no_nulls` of `sqlite_schema`, is declared without
+  a computed column, also over an expression or a virtual column, and its `DeleteKey` has the columns of the key without
+  the rowid. That gives the answers of SQLite, whose `OP_IdxDelete` has the same key there: an entry under another value
+  than the row gives now is `VmError::MissingKey`, and where another row has its entry under that value, that one goes.
+- `DeleteKey` with `may_be_missing` passes over a missing entry. A program sets it under `PRAGMA writable_schema`
+  without the defensive mode, by which SQLite takes out a row whose index is damaged. An entry that is damaged itself is
+  an error all the same.
+- `PinCursor` holds a cursor on its entry while triggers run, as an UPDATE does that replaces a row. A change of its
+  tree through another cursor, one of another statement among them, is `VmError::TreePinned` until `UnpinCursor`. A
+  cursor that closes, as each does once its statement ends or fails, lets go of its tree.
+- `Failure::Constraint` with `ConstraintKind::Unspecified` is the bare `SQLITE_CONSTRAINT`, with which `ALTER TABLE`
+  ends where a row breaks the constraint it adds.
 - A subroutine, a coroutine, a row set, a Bloom filter, an accumulator, and an ephemeral tree are declarations of a
   routine, not values in a register. Each call of the routine has its own.
 - A Bloom filter knows a text by its bytes. So a program puts one only before a search whose texts compare by the
