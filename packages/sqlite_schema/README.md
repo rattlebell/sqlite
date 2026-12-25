@@ -116,6 +116,8 @@ What a planner does with a bound statement:
 - `BoundExpression::compared`, `binary`, and `joined` make a comparison, two operands with an operator between them, and
   a row of conditions as one tree that stays low. `RowField::of` says what holds a column of a table, which is the rowid
   for another name of it, and `SourceName::of` is the name of a source that no statement wrote.
+- `GroupTerm::result` is the result that a term of GROUP BY stands for, whose value SQLite takes from the group.
+  `ResultOrder::is_collated` says that a COLLATE stands around the term, and `BoundExpression::collated` puts one there.
 - `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise. In `x NOT LIKE y` the call
   counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
   argument whose virtual table SQLite asks for a function of its own.
