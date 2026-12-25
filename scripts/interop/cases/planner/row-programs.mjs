@@ -490,6 +490,20 @@ const FOREIGN_KEYS_ON = 'PRAGMA foreign_keys = 1';
 
 const actions = ['NO ACTION', 'RESTRICT', 'SET NULL', 'SET DEFAULT', 'CASCADE'];
 
+// Children whose column x takes its DEFAULT each in another way.
+const defaultedChildren = [
+  { name: 'alias', column: 'INTEGER PRIMARY KEY DEFAULT 7' },
+  { name: 'alias_by_text', column: "INTEGER PRIMARY KEY DEFAULT '7'" },
+  { name: 'alias_by_word', column: "INTEGER PRIMARY KEY DEFAULT 'seven'" },
+  { name: 'bare_alias', column: 'INTEGER PRIMARY KEY' },
+  { name: 'bare', column: '' },
+  { name: 'bare_not_null', column: 'NOT NULL' },
+  { name: 'computed', column: 'DEFAULT (abs(-3) + 4)' },
+  { name: 'typed', column: "INT DEFAULT '7'" },
+  { name: 'as_text', column: 'TEXT DEFAULT 7' },
+  { name: 'checked_default', column: 'DEFAULT 7 CHECK (x < 5)' },
+];
+
 const keyTopics = [
   {
     name: 'a foreign key without an action',
@@ -840,6 +854,31 @@ const keyTopics = [
       'INSERT OR REPLACE INTO a VALUES (21, 5)',
       'DELETE FROM b',
       'DELETE FROM a',
+    ],
+  },
+  {
+    name: 'the DEFAULT that an action sets',
+    setup: [
+      'CREATE TABLE p(a INTEGER PRIMARY KEY, b INT UNIQUE)', LOG,
+      ...defaultedChildren.map(({ name, column }) =>
+        `CREATE TABLE ${name}(x ${column} REFERENCES p(b) ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, y)`),
+      ...defaultedChildren.map(({ name }) =>
+        noteBy(`${name}_set`, 'AFTER UPDATE', 'old.x, new.x, typeof(new.x)', name)),
+    ],
+    tables: ['p', 'log', ...defaultedChildren.map(({ name }) => name)],
+    statements: [
+      FOREIGN_KEYS_ON,
+      ...defaultedChildren.flatMap(({ name }) =>
+        ['DELETE FROM p WHERE a = 1', 'UPDATE p SET b = 20 WHERE a = 1'].flatMap((change) => [
+          'BEGIN',
+          'INSERT INTO p VALUES (1, 1), (2, 2)',
+          `INSERT INTO ${name} VALUES (1, 1)`,
+          // Without a parent for the DEFAULT.
+          change,
+          'INSERT INTO p VALUES (7, 7)',
+          change,
+          'ROLLBACK',
+        ])),
     ],
   },
   {
