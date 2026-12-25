@@ -3,8 +3,8 @@
 The schema of a [SQLite 3](https://sqlite.org/schematab.html) database in memory for Rattle: what its CREATE texts
 define, what each name of a statement means against it, and what a statement that changes it has to do. It opens no
 database: it is handed the rows of the schema table, and a change is a value that says which rows, trees, and records
-have to change, for the package that builds programs. A statement or a schema that SQLite refuses is an `Err` with the message of SQLite, never
-a panic.
+have to change, for the package that builds programs. A statement or a schema that SQLite refuses is an `Err` with the
+message of SQLite, never a panic.
 
 **An error can hold names and text of the statement and of the schema**, exactly where the message of SQLite does, such
 as in `no such column: x`. Treat it as you treat the statement and the schema, which can hold personal data.
