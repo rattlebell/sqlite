@@ -102,9 +102,6 @@ hold a closure and have neither a comparison nor a `Debug`.
   a shared one would not keep another program from a checkpoint under it.
 - A log with content opens WAL mode whatever the header of the database says, as in SQLite. One beside an empty database
   is deleted before the first page is written.
-- `rattlebell__sqlite_btree` does not pass `convert_to` and `checkpoint` on yet: the package that runs the pragmas adds
-  both to it. Until then a caller changes the mode before it gives the pager to the trees. The automatic checkpoint and
-  the one at the drop work through the trees as they are.
 - When the log opens, the end of a journal whose file is still there is made durable, or, where `Synchronous` is `Off`
   then, before the first write or checkpoint at a higher level. Nothing else touches that file in WAL mode, and a
   journal that a power loss brought back would be played over the newer pages of a checkpoint.
