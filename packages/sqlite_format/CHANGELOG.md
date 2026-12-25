@@ -7,7 +7,6 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
 ### Features
 
 - convert texts between the encodings of a database (#21)
-- name the newest format of a schema (#38)
 
 ## 0.1.0
 
