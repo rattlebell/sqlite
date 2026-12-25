@@ -1,12 +1,13 @@
 import { buildJoin } from '../../planner/joins.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
-import { compareStatement } from '../../planner/sessions.mjs';
+import { compareStatement, findDifferences, withoutPlans } from '../../planner/sessions.mjs';
 import { buildChange, buildStatement } from '../../planner/statements.mjs';
 import { buildConstrainedTable, buildIndexedTable, buildJoinedTables, buildTable } from '../../planner/tables.mjs';
 import { decodeStatement } from '../../syntax/questions.mjs';
 
 const HIGHEST_ROWID = 9223372036854775807n;
 const MOST_ROWS_OF_INSERT = 5n;
+const STATISTICS_QUERY = 'SELECT rowid, * FROM sqlite_stat1';
 
 // Whether an INSERT can come to the highest rowid and go on behind it, where the next one is random. word is a value of
 // a row as compareStatement gives it.
@@ -51,9 +52,23 @@ const compareChange = async (session, statement, table) =>
   return { isTaken: changed.isTaken, differences: differences, isLast: differences.length > 0 || canBeRandom };
 };
 
-// The openDatabase of a kind whose statements come from build, each held to sqlite3 by compare.
+// The openDatabase of a kind whose statements come from build, each held to sqlite3 by compare. The statistics that
+// each side writes itself come before the first one.
 const compareEach = (build, compare) => (session, { random, database, encoding }) =>
-  () => compare(session, build(random, database, encoding), database);
+{
+  let analysis = database.analysis.length === 0 ? [] : [...database.analysis, ...withoutPlans([STATISTICS_QUERY])];
+
+  return async () =>
+  {
+    const differences = await findDifferences(session, analysis);
+    analysis = [];
+
+    // Over other statistics the two sides plan otherwise.
+    return differences.length > 0
+      ? { isTaken: false, differences: differences, isLast: true }
+      : compare(session, build(random, database, encoding), database);
+  };
+};
 
 export const plannerStatementCases = createSessionCases([
   {

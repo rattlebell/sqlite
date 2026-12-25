@@ -236,6 +236,8 @@ export const buildConstrainedTable = (random, encoding) =>
   });
 };
 
+const noStatistics = { setup: [], analysis: [] };
+
 // The counts as ANALYZE writes them for an index, though of rows that nobody has: how many there are, and how many of
 // them are alike in the first columns of the key.
 const writeStatistics = (random, { name, values }) =>
@@ -249,14 +251,23 @@ const writeStatistics = (random, { name, values }) =>
   return `UPDATE sqlite_stat1 SET stat = '${[...counts, ...words].join(' ')}' WHERE idx = '${name}'`;
 };
 
+// What makes the statistics of a database: { setup, analysis }, where setup is for sqlite3 alone, and analysis for each
+// side over its own copy.
 const buildStatistics = (random, indexes) =>
 {
   const invented = indexes.filter(() => random.pickBelow(3) > 0).map((index) => writeStatistics(random, index));
+  const limit = `PRAGMA analysis_limit = ${random.pickFrom([1, 2, 5, 10])}`;
 
-  return random.pickFrom([[], ['ANALYZE'], ['ANALYZE', ...invented]]);
+  return random.pickFrom([
+    noStatistics,
+    { setup: ['ANALYZE', ...invented], analysis: [] },
+    { setup: [], analysis: ['ANALYZE'] },
+    // Without the invented ones, whose sz= the connection of sqlite3 would keep behind its own ANALYZE.
+    { setup: ['ANALYZE'], analysis: [limit, 'ANALYZE'] },
+  ]);
 };
 
-// The same with one to three indexes, more rows, and in two of three tables with statistics.
+// The same with one to three indexes, more rows, and in three of four tables with statistics.
 export const buildIndexedTable = (random, encoding) =>
 {
   return buildTable(random, encoding, {
@@ -289,7 +300,7 @@ const buildJoinedTable = (random, encoding, { name, sourceCount }) =>
   });
 };
 
-// Tables that are joined: { tables, sourceCount, setup }, with how many sources a join over them has at most.
+// Tables that are joined: { tables, sourceCount, setup, analysis }, with how many sources a join over them has at most.
 export const buildJoinedTables = (random, encoding) =>
 {
   const sourceCount = random.pickFrom([2, 2, 2, 3, 3, 3, 4, 4, 5, 6]);
@@ -300,7 +311,8 @@ export const buildJoinedTables = (random, encoding) =>
   return {
     tables: tables,
     sourceCount: sourceCount,
-    setup: [...tables.flatMap((table) => table.setup), ...statistics],
+    setup: [...tables.flatMap((table) => table.setup), ...statistics.setup],
+    analysis: statistics.analysis,
   };
 };
 
@@ -309,7 +321,7 @@ const plainParts = {
   mostRows: 12,
   constrain: (columns) => columns,
   buildIndexes: () => [],
-  buildStatistics: () => [],
+  buildStatistics: () => noStatistics,
 };
 
 export const buildTable = (random, encoding, parts = plainParts) =>
@@ -338,6 +350,7 @@ export const buildTable = (random, encoding, parts = plainParts) =>
     columns: addition.columns,
     indexes: indexes,
     isStrict: isStrict,
-    setup: [creation, ...indexes.map((index) => index.sql), ...inserts, ...addition.setup, ...statistics],
+    setup: [creation, ...indexes.map((index) => index.sql), ...inserts, ...addition.setup, ...statistics.setup],
+    analysis: statistics.analysis,
   };
 };
