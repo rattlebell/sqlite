@@ -103,7 +103,7 @@ once.
 - The index takes a few dozen bytes of memory for each frame, so the size of the file bounds it.
 - A log that gives the database many more pages than the file and the log hold is `WalFault::PageCount` at the
   checkpoint, as in SQLite, and also at `last_page`, before a caller takes the number as a bound for its memory.
-- A write of a frame is assumed to leave its neighbours whole on a power loss, as `sector_size` of `sqlite_vfs` says.
+- A write of a frame is assumed to leave its neighbours whole on a power loss, as the README of `sqlite_vfs` says.
 
 ## License
 
