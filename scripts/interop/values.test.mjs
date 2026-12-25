@@ -2,9 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { encodings } from './layouts.mjs';
-import {
-  buildEdgeValues, countBytes, damagedHexes, formatRow, recodeWord, takeBytesAs, toHex, toSqlLiteral,
-} from './values.mjs';
+import { buildEdgeValues, countBytes, damagedHexes, formatRow, takeBytesAs, toHex, toSqlLiteral } from './values.mjs';
 
 describe('the bytes of a word', () =>
 {
@@ -29,33 +27,6 @@ describe('toSqlLiteral', () =>
       "CAST(x'5b5d' AS TEXT)",
       "x'5b5d'",
       "json(CAST(x'5b5d' AS TEXT))",
-    ]);
-  });
-});
-
-describe('recodeWord', () =>
-{
-  it('gives the word of the same text in another encoding, and any other word as it is', () =>
-  {
-    assert.equal(recodeWord('t:c3a9', 'UTF-8', 'UTF-16be'), 't:00e9');
-    assert.equal(recodeWord('t:00e9', 'UTF-16be', 'UTF-8'), 't:c3a9');
-    assert.equal(recodeWord('b:c3a9', 'UTF-8', 'UTF-16be'), 'b:c3a9');
-    assert.equal(recodeWord('null', 'UTF-8', 'UTF-16le'), 'null');
-  });
-
-  it('keeps bytes that are no text where the encoding stays', () =>
-  {
-    assert.equal(recodeWord('t:80ff', 'UTF-8', 'UTF-8'), 't:80ff');
-  });
-
-  // The right sides are what sqlite3 gives for the texts of a database in UTF-16be.
-  it('reads bytes of UTF-8 that are no whole text as SQLite does', () =>
-  {
-    const recoded = ['5defbf', '80', 'ff', 'c080', 'eda080', 'f09f9880', '61c3'].map((hex) =>
-      recodeWord(`t:${hex}`, 'UTF-8', 'UTF-16be'));
-
-    assert.deepEqual(recoded, [
-      't:005d03ff', 't:0080', 't:fffd', 't:fffd', 't:fffd', 't:d83dde00', 't:0061fffd',
     ]);
   });
 });

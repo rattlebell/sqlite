@@ -240,9 +240,9 @@ A `DatabaseChange` lists what has to happen in one database, in the order of its
    for any other DELETE or UPDATE, so that `PreparedStatement::row_programs` can hold their actions;
 4. the format and the encoding of a new database, and the trees to make;
 5. the rows of the schema table that come, change, and go;
-6. the checks that every present row has to pass, each with the `RefusedRows`, which say how the statement fails and
-   whether SQLite judges one row after the other or looks for one with a query, and the message for a foreign key that
-   goes while a deferred violation is open;
+6. the checks that every present row has to pass, each with the `RefusedRows`, which say how the statement fails, with a
+   message or with the bare `constraint failed`, and whether SQLite judges one row after the other or looks for one with
+   a query, and the message for a foreign key that goes while a deferred violation is open;
 7. whether no other statement of the connection may run, which DROP COLUMN needs for a VIRTUAL column too, and the work
    on the data: an index to fill, a table to fill from a query, a column to take out of each record;
 8. the trees to drop, the largest root first;
@@ -329,6 +329,10 @@ limit. Beside them:
   read.
 - **A foreign key that names `sqlite_master`** hinders no change of the schema here. With `PRAGMA foreign_keys` on, SQLite
   refuses with `foreign key mismatch` each one that removes a row there or writes a column of the key.
+- **A fault that ADD COLUMN raises while it judges a row** keeps its message in a program that computes the check itself.
+  SQLite computes it in a `PRAGMA quick_check` within the statement and loses the message, so
+  `ALTER TABLE t ADD n AS (abs(a)) NOT NULL` over -9223372036854775808 ends there with `SQL logic error` in place of
+  `integer overflow`. The code is the same.
 - **A view with a column whose collation is not there** is refused by every statement and pragma that asks for its
   columns. SQLite remembers the columns, so it refuses only the first one and takes those behind it. Where the collation
   is in a later query of a UNION ALL behind FROM, nothing compares by it, and it is taken here. SQLite refuses it where

@@ -70,8 +70,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     the steps. `changes()` is 0 behind it.
   - `RowCheck` has the field `refused`, the `RefusedRows`, in place of `fault` and `message`: `Every` row, each that is
     `Judged` by a fault, or each that is `Searched` for with a query, whose constant parts are computed over an empty
-    table too. The last one fails with the bare `SQLITE_CONSTRAINT` and has no message, the others fail with
-    `SQLITE_ERROR` and their message.
+    table too. `Every` and `Judged` fail with `SQLITE_ERROR` and their message. `Searched` has no message and fails with
+    the bare `SQLITE_CONSTRAINT`, and so does `Judged` where its message is `None`, which it is for a generated column
+    of the wrong type in a STRICT table.
   - `DatabaseChange` has the field `is_only_statement`, whether no other statement of the connection may run. DROP COLUMN
     sets it also for a VIRTUAL column, for which `work` is empty.
   - `BoundCall` has the field `is_infix`, whether LIKE or its kin stands between the operands, and the method
