@@ -25,6 +25,9 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
   - `max_page_count` limits how far a database grows, and with `keeps_lock` the locks stay between two transactions.
   - `Pager::data_version`, `counters`, and `log_frame_count` tell whether somebody else changed the database, what the
     cache found, read, wrote, and holds, and how many frames the log has.
+- keep a large journal of a temporary database in a temporary file (#0)
+  - The journal of `Pager::open_temporary` and the pages its savepoints need leave memory past 64 KiB each, for files of
+    `Vfs::open_temporary`, so that the memory of a transaction stays bounded and the file system sees all it takes.
 
 ## 0.1.0
 

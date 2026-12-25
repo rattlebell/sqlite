@@ -14,6 +14,8 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
   - `Value::from` takes the integers that an `i64` always holds, a `bool`, an `f64`, texts, bytes, and an `Option` of any
     of these.
   - The `Default` of `NewDatabase` is what SQLite starts with: pages of 4096 bytes, UTF-8, and no auto-vacuum.
+- tell how long a value of a record is by its type (#0)
+  - `content_length` gives the bytes of content that a type in the header of a record stands for.
 
 ### Fixes
 

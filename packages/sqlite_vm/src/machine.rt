@@ -12,6 +12,7 @@ mod run;
 mod scratch;
 mod session;
 mod statement;
+mod temporary_files;
 mod transaction;
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
@@ -34,6 +35,7 @@ use crate::machine::nested::CallingStatement;
 use crate::machine::run::{run_to_next_row, RunContext};
 use crate::machine::session::Session;
 use crate::machine::statement::{Execution, StatementState, StatementStore};
+use crate::machine::temporary_files::TemporaryFiles;
 use crate::machine::transaction::EndingFailure;
 use crate::program::Program;
 use crate::sorter::SorterSettings;
@@ -43,13 +45,31 @@ use crate::virtual_table::handle::MachineIdentity;
 
 pub use crate::machine::databases::DatabaseReader;
 pub use crate::machine::hooks::RowChange;
+pub use crate::machine::temporary_files::TemporaryStorage;
 
-/// The bounds a machine keeps to.
+/// The bounds a machine keeps to, and where it keeps what is temporary. A database file, and the views and triggers in
+/// it, can come from anybody, so whatever they can make grow has a bound here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MachineSettings {
     /// How each sorter works.
     pub sorter: SorterSettings,
-    /// The most bytes of a text, a blob, or a record. `SQLITE_LIMIT_LENGTH`.
+    /// Where the temporary files of ephemeral trees, of the temporary database, and of sorters lie. A change holds for
+    /// each file that is opened from then on, and one that is open stays where it is: `Machine::drop_temporary` has the
+    /// temporary database begin anew. `PRAGMA temp_store`.
+    pub temporary_storage: TemporaryStorage,
+    /// The most bytes of all temporary files together, those in memory too: ephemeral trees, the temporary database
+    /// with its journal, and sorters. What would grow past it fails as on a full disk, `SQLITE_FULL`, before it is
+    /// written. A limit below what is there keeps the files from growing alone. SQLite has no such bound.
+    pub temporary_limit: u64,
+    /// The most rowids in each set of them, past which a statement ends with `VmError::OutOfMemory`. SQLite has no such
+    /// bound but its memory.
+    pub row_set_limit: usize,
+    /// The most bytes a Bloom filter takes. A larger one is left out, which makes a statement slower and changes none of
+    /// its rows.
+    pub bloom_filter_limit: usize,
+    /// The most bytes of a text, a blob, or a record. A stored record is held against it before it is read: of a longer
+    /// one a program still reads the values that are short enough, one by one, and nothing that needs it as a whole.
+    /// `SQLITE_LIMIT_LENGTH`.
     pub length_limit: usize,
     /// How deep calls of routines nest. `SQLITE_LIMIT_TRIGGER_DEPTH`.
     pub depth_limit: usize,
@@ -60,10 +80,20 @@ pub struct MachineSettings {
 }
 
 impl Default for MachineSettings {
-    /// What SQLite starts with: 1000000000 bytes, 1000 calls, and as many instructions as it takes.
+    /// What SQLite starts with: temporary files on disk, records of 1000000000 bytes, 1000 calls, and as many
+    /// instructions as it takes. The bounds that SQLite does not have are far above what a query needs that anybody
+    /// waits for, and keep one without an end from taking the whole machine:
+    ///
+    /// - 16 GiB of temporary files, room for the sort of a table of about that size.
+    /// - 100000000 rowids in a set, which take one to two gigabytes, about as much as the longest value.
+    /// - 10000000 bytes for a Bloom filter, the most that a program can ask for, so that none is left out.
     fn default() -> MachineSettings {
         MachineSettings {
             sorter: SorterSettings::default(),
+            temporary_storage: TemporaryStorage::File,
+            temporary_limit: 16 << 30,
+            row_set_limit: 100_000_000,
+            bloom_filter_limit: 10_000_000,
             length_limit: 1_000_000_000,
             depth_limit: 1000,
             instruction_limit: None,
@@ -78,6 +108,8 @@ impl Default for MachineSettings {
 pub struct Machine {
     /// What its connections of virtual tables name.
     identity: MachineIdentity,
+    temporary_files: TemporaryFiles,
+    /// `temporary_files` for whoever needs a file, the clock, or random bytes.
     vfs: SharedVfs,
     session: Session,
     /// The virtual tables in the transaction.
@@ -92,12 +124,15 @@ pub struct Machine {
 }
 
 impl Machine {
-    /// A connection to the database `main`. `vfs` gives the clock, the random bytes, and the unnamed files of the
-    /// temporary database, of ephemeral trees, and of sorters.
+    /// A connection to the database `main`. `vfs` gives the clock, the random bytes, and with `TemporaryStorage::File`
+    /// the unnamed files of the temporary database, of ephemeral trees, and of sorters.
     pub fn new(vfs: SharedVfs, main: Btree, settings: MachineSettings) -> Machine {
+        let temporary_files = TemporaryFiles::new(vfs, &settings);
+        let vfs: SharedVfs = Arc::new(temporary_files.clone());
         let session = Session::new(vfs.clone(), main);
         Machine {
             identity: MachineIdentity::new(),
+            temporary_files,
             vfs,
             session,
             tables: JoinedTables::default(),
@@ -201,9 +236,11 @@ impl Machine {
     }
 
     /// Changes the bounds from the next instruction on, also for a statement that stands on a row. A value that is
-    /// there stays, also one above the new `length_limit`, and a sorter that is open goes on as it was.
+    /// there stays, also one above the new `length_limit`, and a sorter that is open goes on as it was, but for the
+    /// bound of its file.
     pub fn change_settings(&mut self, change: impl FnOnce(&mut MachineSettings)) {
         change(&mut self.settings);
+        self.temporary_files.follow(&self.settings);
     }
 
     /// Has `compiler` make the programs of `HostStatement::prepare_sql`. Before that each such call fails.

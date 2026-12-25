@@ -36,6 +36,12 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     With `None` they do what they did.
   - `Instruction::Step` has the new field `is_full_scan`, which only a counter goes by.
   - `MachineSettings` has the new field `instruction_limit`. `None` sets no bound, as before.
+  - `MachineSettings` has the new fields `temporary_storage`, `temporary_limit`, `row_set_limit`, and
+    `bloom_filter_limit`. What a machine writes to temporary files has a bound now, 16 GiB unless the settings say
+    another one, and so has a set of rowids, 100000000 of them.
+  - A stored record that is longer than `length_limit` is `VmError::TooLong` where it is needed as a whole. A value of
+    it that is no longer than that is read as before.
+  - `VmError` has the new variant `OutOfMemory`.
   - `ConstraintKind` has the new variant `CommitHook`, and `SorterError` the new variant `Interrupted`.
   - A walk over a whole tree and the merge of a sorter ask the progress hook too, so it is asked more often than by the
     count of the instructions.
@@ -113,6 +119,12 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Machine::open_blob`, `blob_length`, `read_blob`, and `write_blob` read and write a text or a blob in parts, which
     `Instruction::LocateValue` finds.
   - `DatabaseReader::is_written` says whether a backup out of the database could take what is not committed.
+  - `MachineSettings::temporary_limit` bounds the temporary files of a machine together: ephemeral trees, the temporary
+    database with its journal, and sorters. Past it a statement fails as on a full disk.
+  - `MachineSettings::temporary_storage` keeps those files on disk or in memory, by the new `TemporaryStorage`, and
+    `Machine::drop_temporary` closes the temporary database, as a change of `PRAGMA temp_store` does.
+  - `MachineSettings::row_set_limit` bounds the memory of a set of rowids, past which a statement is
+    `VmError::OutOfMemory`, and `bloom_filter_limit` that of a Bloom filter, past which the filter is left out.
 
 ### Fixes
 

@@ -125,8 +125,10 @@ impl ConnectedDatabase {
 /// only the statement that steps and the ones around it.
 pub(crate) struct Session {
     vfs: SharedVfs,
-    /// The temporary one is there from its first use on, an attached one until `detach`.
+    /// The temporary one is there from its first use on, also behind a `drop_temporary`, an attached one until `detach`.
     databases: BTreeMap<DatabaseId, ConnectedDatabase>,
+    /// Who has to hear that the schema of a temporary database went with it, until the next one takes that over.
+    dropped_schema: Option<SchemaChanges>,
     /// The highest id so far, also after a `detach`, behind which `attach` goes on.
     highest_database: DatabaseId,
     /// How the databases wait for the locks of others, or `None` while each does as it came.
@@ -151,6 +153,7 @@ impl Session {
         Session {
             vfs,
             databases: BTreeMap::from([(DatabaseId::MAIN, ConnectedDatabase::new(DatabaseRole::Durable, main))]),
+            dropped_schema: None,
             highest_database: DatabaseId::TEMPORARY,
             waiting: None,
             is_autocommit: true,
@@ -213,7 +216,7 @@ impl Session {
 
     /// A database for a call that is no program, the temporary one opened where it is not there yet.
     pub(crate) fn opened_database(&mut self, database: DatabaseId) -> Result<&mut VersionedTrees, VmError> {
-        if database == DatabaseId::TEMPORARY && !self.databases.contains_key(&database) {
+        if database == DatabaseId::TEMPORARY && !self.has_temporary() {
             // The first program over it settles the encoding.
             self.add_temporary(TextEncoding::Utf8)?;
         }
@@ -728,7 +731,23 @@ impl Session {
     fn add_temporary(&mut self, encoding: TextEncoding) -> Result<(), VmError> {
         let trees = open_scratch(&self.vfs, encoding, JournalMode::Memory)?;
         self.add(DatabaseId::TEMPORARY, DatabaseRole::Temporary, trees);
+        if let Some(schema) = self.dropped_schema.take() {
+            self.connected(DatabaseId::TEMPORARY)?.schema = schema;
+        }
         Ok(())
+    }
+
+    pub(crate) fn has_temporary(&self) -> bool {
+        self.databases.contains_key(&DatabaseId::TEMPORARY)
+    }
+
+    /// Closes the temporary database, which nobody uses, with all that it holds, also a copy that stands there by half.
+    /// The next use opens an empty one, so its schema is another one from now on.
+    pub(crate) fn drop_temporary(&mut self) {
+        if let Some(ConnectedDatabase { mut schema, .. }) = self.databases.remove(&DatabaseId::TEMPORARY) {
+            schema.outdate();
+            self.dropped_schema = Some(schema);
+        }
     }
 
     /// Has the databases that a failed `begin` made write only read again. No virtual table was called since.
@@ -802,17 +821,18 @@ impl Session {
         self.writing().next().is_some()
     }
 
-    /// Takes the lock for the commit of each durable database that writes, and answers whether there is one. An error
-    /// is as for `commit`, before anything is committed. `sqlite3PagerExclusiveLock`.
-    pub(crate) fn lock_durable(&mut self) -> Result<bool, VmError> {
-        let mut has_durable = false;
+    /// Whether a database but for a copy writes, once the lock for the commit of each durable one is taken. Nobody else
+    /// can lock the temporary one. An error is as for `commit`, before anything is committed. `needXcommit` and
+    /// `sqlite3PagerExclusiveLock` in `vdbeCommit`, which never sees the new database of a `VACUUM`.
+    pub(crate) fn lock_for_commit(&mut self) -> Result<bool, VmError> {
+        let mut is_writing = false;
         for (_, role, trees) in self.writing() {
             if role == DatabaseRole::Durable {
                 trees.trees().begin_write(WriteIntent::Exclusive)?;
-                has_durable = true;
             }
+            is_writing |= role != DatabaseRole::Copy;
         }
-        Ok(has_durable)
+        Ok(is_writing)
     }
 
     /// Commits every database that writes, in the order of `DatabaseRole`, which ends the transaction. So the temporary
@@ -907,10 +927,9 @@ impl Session {
 
     /// Asks what is known of each schema by `ask`, and answers the databases of those that say yes.
     pub(crate) fn databases_where(&mut self, ask: impl Fn(&mut SchemaChanges) -> bool) -> Vec<DatabaseId> {
-        self.databases
-            .iter_mut()
-            .filter_map(|(database, connected)| ask(&mut connected.schema).then_some(*database))
-            .collect()
+        let dropped = self.dropped_schema.as_mut().map(|schema| (DatabaseId::TEMPORARY, schema));
+        let connected = self.databases.iter_mut().map(|(database, connected)| (*database, &mut connected.schema));
+        connected.chain(dropped).filter_map(|(database, schema)| ask(schema).then_some(database)).collect()
     }
 
     /// Ends each statement but those of `own` that `is_ended` names.
