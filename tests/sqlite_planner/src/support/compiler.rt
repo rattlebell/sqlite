@@ -79,8 +79,10 @@ impl From<CompileFailure> for CallError {
 pub struct Compiler {
     /// The schemas and the settings, under which each statement is prepared.
     schema: Mutex<TestConnection>,
-    /// What ANALYZE wrote into the databases, as it was when their schemas were read.
+    /// What ANALYZE wrote into the databases, as it was behind the last read of their schemas.
     statistics: Mutex<Statistics>,
+    /// The databases whose schema was read and whose statistics are still to be read.
+    unread_statistics: Mutex<BTreeSet<DatabaseId>>,
     planner_settings: Mutex<PlannerSettings>,
     /// The encoding of every database.
     encoding: TextEncoding,
@@ -140,6 +142,7 @@ impl Compiler {
         Compiler {
             schema: Mutex::new(schema),
             statistics: Mutex::default(),
+            unread_statistics: Mutex::default(),
             planner_settings: Mutex::default(),
             encoding,
             modules: ConnectedModules::default(),
@@ -422,7 +425,8 @@ impl Compiler {
         self.schema().catalog.databases().map(|(database, _)| database).collect()
     }
 
-    /// Reads the schema of a database that the catalog has, in the transaction that is open or in one of its own.
+    /// Reads the schema of a database that the catalog has, in the transaction that is open or in one of its own. The
+    /// database has no statistics from then on until `read_statistics`.
     pub fn read_schema(&self, database: DatabaseId, run: &mut Run<'_>) -> Result<(), CompileFailure> {
         let program = define_main(ProgramBuilder::new(self.encoding), &[reading(database)], |routine| {
             push_header(routine, database);
@@ -437,29 +441,32 @@ impl Compiler {
         let header = header_of(&rows.next().unwrap(), self.encoding);
         let rows = rows.map(|row| schema_row_of(&row, self.encoding)).collect();
 
-        let read = {
-            let mut schema = self.schema();
-            let name = schema.catalog.schema(database).unwrap().name().to_string();
-            let opened = writable(database, &name);
-            let read = Arc::new(DatabaseSchema::from_rows(opened, rows, header, &schema.environment())?);
-            schema.catalog.replace(Arc::clone(&read));
-            self.modules.forget_lost(&name, &schema.catalog);
-            read
-        };
-        self.read_statistics(database, &read, run);
+        let mut schema = self.schema();
+        let name = schema.catalog.schema(database).unwrap().name().to_string();
+        let opened = writable(database, &name);
+        let read = DatabaseSchema::from_rows(opened, rows, header, &schema.environment())?;
+        schema.catalog.replace(Arc::new(read));
+        self.modules.forget_lost(&name, &schema.catalog);
+        self.statistics().detach(database);
+        self.unread_statistics.lock().unwrap().insert(database);
         Ok(())
     }
 
-    /// Reads what ANALYZE wrote into a database, as far as that can be read. `sqlite3AnalysisLoad` in `analyze.c`.
-    fn read_statistics(&self, database: DatabaseId, schema: &Arc<DatabaseSchema>, run: &mut Run<'_>) {
-        self.statistics().detach(database);
-        let queries = DatabaseStatistics::queries(schema);
-        let rows: Vec<_> = queries.iter().map(|query| self.rows_before_failure(query.as_bytes(), run)).collect();
-        self.statistics().replace(DatabaseStatistics::from_rows(schema, &rows));
+    /// Reads what ANALYZE wrote into the databases whose schema was read since the last call, as far as that can be
+    /// read. `sqlite3AnalysisLoad` in `analyze.c`. The connection alone calls it, outside of a statement: a failure
+    /// behind a row would end the statement around, and a plan without statistics gives the same rows.
+    pub fn read_statistics(&self, run: &mut Run<'_>) {
+        let databases = mem::take(&mut *self.unread_statistics.lock().unwrap());
+        for database in databases {
+            let Some(schema) = self.schema().catalog.schema(database).cloned() else { continue };
+            let queries = DatabaseStatistics::queries(&schema);
+            let rows: Vec<_> = queries.iter().map(|query| self.rows_before_failure(query.as_bytes(), run)).collect();
+            self.statistics().replace(DatabaseStatistics::from_rows(&schema, &rows));
+        }
     }
 
-    /// The rows of a query of the connection's own up to where it fails, if it does. It is asked while the schemas are
-    /// read, so none of them is read again for it. `init.busy` in `sqlite3InitOne`.
+    /// The rows of a query of the connection's own up to where it fails, if it does. No schema is read again for it, as
+    /// `init.busy` has it in `sqlite3InitOne`.
     fn rows_before_failure(&self, query: &[u8], run: &mut Run<'_>) -> Rows {
         let statement = self.schema().prepare(query).ok().and_then(|prepared| prepared.statement);
         let compiled = statement.and_then(|statement| self.plan(&statement).and_then(|plan| plan.compile()).ok());
@@ -487,7 +494,8 @@ impl SqlCompiler for Compiler {
         settings: TextSettings,
         host: &mut dyn HostStatement,
     ) -> Result<Arc<Program>, CallError> {
-        // Where a program fails behind a row, the statement around it fails too, so nobody asks for those rows.
+        // A program that fails behind a row ends the statement around it, so its rows are lost. None may run here whose
+        // failure is passed over behind a row, such as one that reads statistics.
         let mut run = |program: Arc<Program>, rows: &mut Rows| {
             rows.extend(run_nested(host, program, Vec::new())?);
             Ok(())
