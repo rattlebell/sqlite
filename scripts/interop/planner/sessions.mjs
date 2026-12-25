@@ -20,7 +20,7 @@ import { normalizeRow, parseQuotedRows } from './quoted-rows.mjs';
 
 // The file that bench.copyDatabase copies.
 const SQLITE_DATABASE = 'test.db';
-const PACKAGE_DATABASE = 'package.db';
+export const PACKAGE_DATABASE = 'package.db';
 const OUTPUT_FILE = 'rows.txt';
 const LOG_FILE = 'log.txt';
 
@@ -45,10 +45,15 @@ export const startDatabase = async (session, { encoding = 'UTF-8', setup = [] } 
   await expectAnswer(planner, `open ${PACKAGE_DATABASE}`, 'ok');
 };
 
+const BROKEN_KEY = 'FOREIGN KEY constraint failed';
+
 // The extended result code of a statement that failed while it ran, or null. The shell shows the primary code alone.
-const parseLoggedCode = (log) =>
+const parseLoggedCode = (log, message) =>
 {
-  return /^\((\d+)\) statement aborts /mu.exec(log)?.[1] ?? null;
+  // A statement that ends by OR FAIL checks its foreign keys behind the entry of the log, and fails by those instead.
+  const isOfOtherFailure = message === BROKEN_KEY && !log.includes(BROKEN_KEY);
+
+  return isOfOtherFailure ? null : /^\((\d+)\) statement aborts /mu.exec(log)?.[1] ?? null;
 };
 
 // The rows go to a file, since the answer of a live program is read by lines and as UTF-8. Errors stay in the answer.
@@ -69,7 +74,9 @@ const askSqlite = async ({ bench, sqlite }, statement) =>
 
   const stage = /^Parse error/u.test(shown) ? 'preparing' : 'running';
 
-  return { rows: parseQuotedRows(output), failure: { ...answer, stage: stage, code: parseLoggedCode(log) } };
+  const code = parseLoggedCode(log, answer.message);
+
+  return { rows: parseQuotedRows(output), failure: { ...answer, stage: stage, code: code } };
 };
 
 const parsePackageFailure = (statement, [stage, start, offset, code, message]) =>
@@ -235,8 +242,14 @@ export const findDamage = async ({ sqlite }) =>
     : [`the integrity check over the file of sqlite3: ${answer}\nand over that of the package: ${packageAnswer}`];
 };
 
+// Marks statements for which the package does not choose the plan of sqlite3 yet, with what it lacks.
+export const withOtherPlan = (reason, statements) =>
+{
+  return statements.map((sql) => ({ sql: sql, otherPlan: reason }));
+};
+
 // The differences of statements that run one behind the other in an open session, as texts in their order. A statement
-// is a string, or { sql, otherPlan } where the package does not choose the plan of sqlite3 yet, with what it lacks.
+// is a string, or one that withOtherPlan marks.
 export const findDifferences = async (session, statements) =>
 {
   const differences = [];

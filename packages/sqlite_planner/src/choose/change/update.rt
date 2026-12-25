@@ -6,31 +6,45 @@ use rattlebell__sqlite_schema::{AssignedValue, BoundAssignment, BoundTable, Boun
 use rattlebell__sqlite_syntax::ConflictAction;
 
 use crate::choose::change::checks::CheckedRow;
-use crate::choose::change::effects::refuse_effects;
-use crate::choose::change::rows::ChangedSource;
+use crate::choose::change::effects::RowChange;
+use crate::choose::change::rows::LoopedTable;
 use crate::choose::change::target::stored_target;
 use crate::choose::Chooser;
 use crate::error::{refuse_if, PlanError, PlanErrorKind};
-use crate::plan::change::{KeptColumn, NewValue, UpdatePlan};
-use crate::plan::statement::PlannedExpression;
+use crate::plan::change::{NewValue, UpdatePlan, UpdatedColumn};
 
-/// The values that an UPDATE gives, by what they go to.
-struct AssignedValues {
-    rowid: Option<PlannedExpression>,
-    /// For each column of the table its value, if it has one.
-    columns: Vec<Option<PlannedExpression>>,
+/// The values that a row has behind an UPDATE, by what they go to.
+struct UpdatedValues {
+    rowid: NewValue<UpdatedColumn>,
+    /// For each column of the table. The one that is another name of the rowid has none of its own.
+    columns: Vec<NewValue<UpdatedColumn>>,
 }
 
-impl AssignedValues {
+impl UpdatedValues {
+    /// Those of a row that no assignment has changed yet.
+    fn kept(target: &BoundTable) -> UpdatedValues {
+        let alias = target.table.rowid_alias();
+        let columns = target.table.columns.iter().enumerate().map(|(place, column)| {
+            if alias == Some(ColumnIndex::new(place)) {
+                NewValue::Null
+            } else if column.is_generated() {
+                NewValue::Generated
+            } else {
+                NewValue::Own(UpdatedColumn::Kept)
+            }
+        });
+        UpdatedValues { rowid: NewValue::Own(UpdatedColumn::Kept), columns: columns.collect() }
+    }
+
     /// Puts a value in the place of what the field had before, since the last one counts.
-    fn put(&mut self, field: RowField, value: PlannedExpression) -> Result<(), PlanError> {
+    fn put(&mut self, field: RowField, value: NewValue<UpdatedColumn>) -> Result<(), PlanError> {
         let place = match field {
             RowField::Rowid => &mut self.rowid,
             RowField::Column(column) => {
                 self.columns.get_mut(column.position()).ok_or(PlanErrorKind::Inconsistent)?
             }
         };
-        *place = Some(value);
+        *place = value;
         Ok(())
     }
 }
@@ -41,68 +55,72 @@ impl Chooser<'_> {
         let target = stored_target(&update.target)?;
         refuse_if(update.from.is_some(), "UPDATE with FROM")?;
         refuse_if(update.returning.is_some(), "RETURNING")?;
-        refuse_effects(&update.effects)?;
-        refuse_effects(&update.replaced)?;
 
-        let assigned = self.assigned_values(&update.assignments, target)?;
+        let UpdatedValues { rowid, columns } = self.updated_values(&update.assignments, target)?;
+        let effects = self.effects(&update.effects, target.columns.len(), RowChange::Update)?;
         let changes_key = update.changed.moves_row();
         let checks = self.row_checks(&CheckedRow {
             table: target,
             conflict: update.conflict,
             has_new_key: changes_key,
             changes: Some(&update.changed),
+            replaced: &update.replaced,
         })?;
-        let source = ChangedSource {
+        let source = LoopedTable {
             id: update.source,
-            name: &update.name,
+            name: update.name.clone(),
             table: target,
-            index: &update.index,
+            index: update.index.clone(),
+            named_columns: Vec::new(),
             filter: update.filter.as_ref(),
         };
         // A row that is replaced could be the one that the loops stand on. The clause of the statement counts also
         // where it can replace none. `bReplace`.
         let replaces = update.conflict == Some(ConflictAction::Replace) || checks.replace_rows();
-        let rows = self.changed_rows(&source, !changes_key && !replaces)?;
+        let rows = self.changed_rows(&source, effects.is_empty() && !changes_key && !replaces)?;
         Ok(UpdatePlan {
             target: Arc::clone(target),
             rows,
-            rowid: assigned.rowid,
-            columns: new_columns(target, assigned.columns),
+            rowid,
+            columns,
             changes_key,
+            rewrites_for_keys: update.changed.rewrites_for_keys(),
             checks,
+            effects,
         })
     }
 
-    fn assigned_values(
+    fn updated_values(
         &mut self,
         assignments: &[BoundAssignment],
         target: &BoundTable,
-    ) -> Result<AssignedValues, PlanError> {
-        let mut assigned = AssignedValues { rowid: None, columns: vec![None; target.table.columns.len()] };
+    ) -> Result<UpdatedValues, PlanError> {
+        let mut updated = UpdatedValues::kept(target);
         for BoundAssignment { columns, value } in assignments {
-            // Only the action of a foreign key sets a DEFAULT.
-            let AssignedValue::Given(value) = value else {
-                return Err(PlanErrorKind::Unsupported("a foreign key").into());
+            let given = match value {
+                AssignedValue::Given(value) => Some(self.expression(value)?),
+                AssignedValue::Default => None,
             };
-            let value = self.expression(value)?;
             // Only a query has a value for more than one column.
             let [column] = columns[..] else { return Err(PlanErrorKind::Inconsistent.into()) };
             if let Some(field) = column {
-                assigned.put(field, value)?;
+                updated.put(field, given.map_or_else(|| default_of(target, field), NewValue::Computed))?;
             }
         }
-        Ok(assigned)
+        Ok(updated)
     }
 }
 
-fn new_columns(target: &BoundTable, assigned: Vec<Option<PlannedExpression>>) -> Vec<NewValue<KeptColumn>> {
-    let alias = target.table.rowid_alias();
-    let columns = target.table.columns.iter().zip(assigned).enumerate();
-    let columns = columns.map(|(place, (column, value))| match value {
-        _ if alias == Some(ColumnIndex::new(place)) => NewValue::Null,
-        _ if column.is_generated() => NewValue::Generated,
-        Some(value) => NewValue::Computed(value),
-        None => NewValue::Own(KeptColumn),
-    });
-    columns.collect()
+/// The DEFAULT of a field, which for the rowid is that of its other name, or NULL where it has none.
+fn default_of(target: &BoundTable, field: RowField) -> NewValue<UpdatedColumn> {
+    let column = match field {
+        RowField::Rowid => target.table.rowid_alias(),
+        RowField::Column(column) => Some(column),
+    };
+    let bound = column.and_then(|column| target.columns.get(column.position()));
+    if bound.is_some_and(|bound| bound.value.is_some()) {
+        NewValue::Own(UpdatedColumn::Default)
+    } else {
+        NewValue::Null
+    }
 }
