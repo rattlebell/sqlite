@@ -199,7 +199,8 @@ rows and runs none, and without `0x02` it does nothing. Without a mask it is `0x
 
 A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
 ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
-`changes()`, `total_changes()`, and `last_insert_rowid()`.
+`changes()`, `total_changes()`, and `last_insert_rowid()`. A program names the table and the kind of each change of a
+row that `sqlite3_update_hook` hears of, for the hook of `Machine::set_update_hook`.
 
 ## How it is built
 
