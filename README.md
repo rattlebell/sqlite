@@ -15,7 +15,7 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 | Package            | What it holds                                                                             | Builds on              | State   |
 | ------------------ | ----------------------------------------------------------------------------------------- | ---------------------- | ------- |
 | `sqlite_vfs`       | the file system trait, over the files of Linux and in memory: files, locks, clock, random | none                   | ready   |
-| `sqlite_format`    | the file format: header, varints, records, key order with collations, pages, cells        | none                   | ready   |
+| `sqlite_format`    | the file format: records, pages, cells; of texts white space, starts, name bytes, quotes  | none                   | ready   |
 | `sqlite_pager`     | page cache, transactions, savepoints, rollback journal, recovery, locks, WAL mode         | vfs, format, wal       | ready   |
 | `sqlite_btree`     | tables and indexes as trees: cursors, balancing, freelist, auto-vacuum, integrity check   | pager, format          | ready   |
 | `sqlite_syntax`    | tokenizer and parser of the SQL dialect, the syntax tree and its way back to SQL          | format                 | ready   |

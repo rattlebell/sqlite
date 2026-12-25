@@ -160,7 +160,7 @@ What a planner does with a bound statement:
 
 What the caller hands in, an `Environment`:
 
-- `Functions` finds the function of a call. The `FunctionRegistry` of `sqlite_functions` is one.
+- `functions` is the registry of the connection, a `FunctionRegistry` of `sqlite_functions`.
 - `Collations` finds a collation, the three of SQLite among them. `BuiltInCollations` finds these three alone.
 - `Modules` gives the virtual tables, each as a `ModuleTable`: the handle that programs name it by, a `VirtualTable` of
   `sqlite_vm`, its `TableDeclaration` and whether it takes writes, both as the connected handle has them, and `row_key`,
