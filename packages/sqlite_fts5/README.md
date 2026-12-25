@@ -22,14 +22,18 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 
 ## What differs from SQLite
 
-- **Damage in the index** is an error in a few places where SQLite reads on behind it: a position list that ends within a
-  number, a column that the table does not have, a segment that is named twice, pages of a doclist index out of order,
-  and a position list that goes on over a row or a term which begins on a later leaf. A step to a later row does not
-  read the lists between, so it can pass damage that the integrity check finds.
-- **Damage in the tombstones** of a table with `contentless_delete` is an error of a delete that reads it: a page shorter
-  than its header and 32 slots, and a rowid that stands there twice.
+- **Damage in the index** is an error in a few places where SQLite reads on behind it: a position list that ends within
+  a number, a column that the table does not have, a segment that is named twice, pages of a doclist index out of order,
+  a term without a row before the next term of its leaf, and a position list that goes on over the next term of its
+  leaf, or over a row or a term which begins on a later leaf. A step to a later row does not read the lists between, so
+  it can pass damage that the integrity check finds.
+- **Damage in the tombstones** of a table with `contentless_delete` is an error of a delete that reads it: a page
+  shorter than its header and 32 slots, and a rowid that stands there twice.
 - **The tombstones of a segment** grow to 256 MiB, or to 8 times what they took before where that is more. A delete that
   needs more is refused as full, where SQLite tries more pages without an end.
+- **The tokens that one query matches** take up to 256 MiB of memory where it holds them: in a table with `tokendata`,
+  and for a prefix when the caller asks which token stands where. A query that needs more is refused as full, where
+  SQLite has no limit.
 - **A page size above 65516** counts as 65516. SQLite writes leaves there whose size does not go into their header, and
   cannot read them again.
 
