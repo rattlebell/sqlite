@@ -67,7 +67,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Instruction::StoreAsInteger` lets a record without affinities hold a real as the integer it stands for, as SQLite
     does with a column of the type REAL in RETURNING.
   - `Failure::Damage` ends a statement that found the database damaged itself with the new `VmError::DamageFound`,
-    `SQLITE_CORRUPT`, and the message of the program. The transaction goes on behind it.
+    `SQLITE_CORRUPT`, and the message `corrupt database`. The transaction goes on behind it.
 
 ### Fixes
 
