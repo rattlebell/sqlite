@@ -6,7 +6,16 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
 
 ### Features
 
+- name the newest format of a schema (#40)
+  - `SchemaFormat::NEWEST` is the newest one, and `SchemaFormat::UNSET` that of a database without a table.
+  - `Collation::compare_values`, `KeyOrder::columns`, and `Value::nan_as_null` are public.
 - convert texts between the encodings of a database (#21)
+
+### Fixes
+
+- name the newest format of a schema (#40)
+  - `DatabaseHeader::new` leaves the schema format 0, as SQLite does, where it had 4 at once. Whoever makes the first
+    table writes the format.
 
 ## 0.1.0
 

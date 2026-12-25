@@ -68,10 +68,9 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    form to search for. `scripts/check.sh` holds these edges. `fundamentals` has no such rule, since none of its packages
    does IO.
 
-   In `sqlite_schema` nearly all is decided over values, so it has no core: `src/reading.rt` alone does IO, and no other
-   file of the package names `rattlebell__sqlite_btree`. `scripts/check.sh` holds that too.
+   `sqlite_schema` does no IO, so it has no core: whoever has a database hands it the rows of the schema table.
 
-   `sqlite_planner` does no IO at all, so what stands apart there is the choice of a plan from the program that carries
+   `sqlite_planner` does none either, so what stands apart there is the choice of a plan from the program that carries
    it out. `plannerModules` in `scripts/rules/package-rules.mjs` says for each module which others it may name, by paths
    from `crate::` alone. Only `write` names what a program of `sqlite_vm` is made of: the other modules name nothing of
    that package but the values that `plannerVmNames` lists there.
