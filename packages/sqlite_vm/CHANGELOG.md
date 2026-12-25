@@ -17,6 +17,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - clear a stored tree without a cursor (#31)
   - `Instruction::Clear` has the field `cursor` alone: `count` and `is_counted` are gone. `Instruction::Count` before it
     gives the number of entries, and the new `Instruction::ClearTree` clears a stored tree whose rows count as changes.
+- attach the new database of vacuum and list a program line by line (#34)
+  - `Program::explain` gives an iterator in place of a `Vec`, which makes each line when it is asked for, since all of
+    them together can take far more memory than the program.
 
 ### Features
 
@@ -38,9 +41,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     stays for the tree of a cursor.
 - attach the new database of vacuum and list a program line by line (#34)
   - `Machine::attach_copy` adds the database that a `VACUUM` fills, under an id that the caller names. A transaction may
-    write it beside a durable database, and the rows of a program that writes it have the record format of the copy.
-  - `Program::explain_lines` gives the lines of `Program::explain` one by one, since all of them together can take far
-    more memory than the program.
+    write it beside a durable database.
 
 ### Fixes
 
