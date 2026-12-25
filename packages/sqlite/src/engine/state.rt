@@ -1,0 +1,254 @@
+#![dialect(Rust)]
+
+//! What a text is compiled under, and why one is not.
+
+use std::lang::rust::native::sync::Mutex;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{SchemaFormat, TextEncoding};
+use rattlebell__sqlite_functions::{FunctionRegistry, FunctionSettings, LikeSettings, TimeZone};
+use rattlebell__sqlite_planner::{PlanEnvironment, PlanError, PlanErrorKind, PlannerSettings, Statistics};
+use rattlebell__sqlite_schema::{
+    BuiltInCollations, Catalog, DatabaseAccess, DatabaseSchema, Environment, Modules, OpenDatabase, SchemaErrorKind,
+    SchemaHeader, SchemaSettings, TextSettings,
+};
+use rattlebell__sqlite_syntax::Text;
+use rattlebell__sqlite_vm::{BuildError, CallError, DatabaseId, VmError};
+
+use crate::engine::modules::ModuleTables;
+use crate::error::Error;
+use crate::flags::Flags;
+use crate::limits::Limits;
+
+/// Everything beside its text that decides what a statement becomes. It is never changed in place: `SharedState`
+/// replaces it, so whoever took one goes on with that while a virtual table or a program changes the connection.
+#[derive(Clone)]
+pub(crate) struct CompilerState {
+    /// Another one with every replacement, so that a statement tells by it that it is old.
+    pub(crate) generation: u64,
+    /// The schemas of the databases.
+    pub(crate) catalog: Catalog,
+    /// What ANALYZE wrote into them.
+    pub(crate) statistics: Statistics,
+    /// The switches.
+    pub(crate) flags: Flags,
+    /// The limits.
+    pub(crate) limits: Limits,
+    /// The modules, with the handles of their tables.
+    pub(crate) modules: ModuleTables,
+    /// The encoding of every database.
+    pub(crate) encoding: TextEncoding,
+    functions: Arc<FunctionRegistry>,
+    collations: BuiltInCollations,
+    time_zone: Arc<dyn TimeZone + Send + Sync>,
+}
+
+/// Whose text is compiled.
+#[derive(Clone, Copy)]
+pub(crate) enum TextOrigin {
+    /// That of a statement of the program.
+    Connection,
+    /// That of a virtual table or a function, which runs it within a statement.
+    Nested(TextSettings),
+}
+
+/// Why a text has no program, or a question about the schemas no answer.
+pub(crate) enum CompileFailure {
+    /// The text is refused, or a schema is damaged.
+    Refused(PlanError),
+    /// What had to run first failed: the constructor of a virtual table, or the read of a schema.
+    NotRun(CallError),
+    /// This version lacks what the text asks for, which the name says.
+    Missing(String),
+    /// The system starts no thread for the stack that a compile needs.
+    NoStack,
+}
+
+/// The state that counts now. No one holds it locked while a compiler, a module, or a program runs.
+pub(crate) struct SharedState {
+    current: Mutex<Arc<CompilerState>>,
+}
+
+impl CompilerState {
+    /// For a connection that has read no schema yet: as long as nobody did, each database counts as an empty one.
+    pub(crate) fn new(
+        flags: Flags,
+        limits: Limits,
+        time_zone: Arc<dyn TimeZone + Send + Sync>,
+        encoding: TextEncoding,
+        main_access: DatabaseAccess,
+    ) -> CompilerState {
+        let main = empty_schema(DatabaseId::MAIN, "main", main_access, encoding);
+        let temporary = empty_schema(DatabaseId::TEMPORARY, "temp", DatabaseAccess::ReadWrite, encoding);
+        CompilerState {
+            generation: 0,
+            catalog: Catalog::new(main, temporary),
+            statistics: Statistics::default(),
+            flags,
+            limits,
+            modules: ModuleTables::new(rattlebell__sqlite_json::modules()),
+            encoding,
+            functions: Arc::new(functions_under(&limits, &time_zone)),
+            collations: BuiltInCollations,
+            time_zone,
+        }
+    }
+
+    /// Takes other limits, also into the functions that hold one of them.
+    pub(crate) fn take_limits(&mut self, limits: Limits) {
+        self.functions = Arc::new(functions_under(&limits, &self.time_zone));
+        self.limits = limits;
+    }
+
+    /// Takes the encoding that the main database turned out to have. A temporary database that nobody put something
+    /// in takes it too.
+    pub(crate) fn take_encoding(&mut self, encoding: TextEncoding) {
+        self.encoding = encoding;
+        let Some(temporary) = self.catalog.schema(DatabaseId::TEMPORARY) else { return };
+        if temporary.rows().is_empty() {
+            let empty = empty_schema(DatabaseId::TEMPORARY, "temp", temporary.access(), encoding);
+            self.catalog.replace(empty);
+        }
+    }
+
+    /// What a text of `origin` is prepared with. `modules` notes the tables that it names.
+    ///
+    /// SQLite keeps the shadow tables from writes only while no statement runs, `sqlite3ReadOnlyShadowTables` in
+    /// `build.c`. A module alters a table in its `rename` alone, around which `OP_VRename` in `vdbe.c` sets
+    /// `PRAGMA legacy_alter_table`.
+    pub(crate) fn environment<'a>(&'a self, origin: TextOrigin, modules: &'a dyn Modules) -> Environment<'a> {
+        let (mut settings, _) = self.settings();
+        let text = match origin {
+            TextOrigin::Connection => TextSettings::default(),
+            TextOrigin::Nested(text) => {
+                settings.is_defensive = false;
+                settings.alters_tables_as_before = true;
+                text
+            }
+        };
+        Environment {
+            functions: &*self.functions,
+            collations: &self.collations,
+            modules,
+            authorizer: None,
+            settings,
+            text,
+        }
+    }
+
+    /// What a statement is planned with.
+    pub(crate) fn plan_environment(&self) -> PlanEnvironment<'_> {
+        let (_, settings) = self.settings();
+        PlanEnvironment { catalog: &self.catalog, statistics: &self.statistics, settings }
+    }
+
+    fn settings(&self) -> (SchemaSettings, PlannerSettings) {
+        let (mut schema, mut planner) = (SchemaSettings::default(), PlannerSettings::default());
+        self.flags.write_into(&mut schema, &mut planner);
+        self.limits.write_into_schema(&mut schema);
+        (schema, planner)
+    }
+}
+
+impl SharedState {
+    /// Begins with `state`.
+    pub(crate) fn new(state: CompilerState) -> SharedState {
+        SharedState { current: Mutex::new(Arc::new(state)) }
+    }
+
+    /// The state as it is now.
+    pub(crate) fn get(&self) -> Arc<CompilerState> {
+        Arc::clone(&*self.current.lock())
+    }
+
+    /// Puts another state in its place, which `change` makes of a copy. It asks no module and runs no program.
+    pub(crate) fn replace(&self, change: impl FnOnce(&mut CompilerState)) {
+        let mut current = self.current.lock();
+        let mut state = CompilerState::clone(&**current);
+        change(&mut state);
+        state.generation += 1;
+        *current = Arc::new(state);
+    }
+}
+
+impl CompileFailure {
+    /// Whether the text breaks the grammar, which no schema changes.
+    pub(crate) fn is_of_grammar(&self) -> bool {
+        matches!(
+            self,
+            CompileFailure::Refused(PlanError { kind: PlanErrorKind::Schema(SchemaErrorKind::Statement(_)), .. })
+        )
+    }
+
+    /// Whether the lock of another connection was in the way.
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(self, CompileFailure::NotRun(error) if error.error.code().number() & 0xff == BUSY)
+    }
+}
+
+/// `SQLITE_BUSY`, the primary code of a failure for the lock of another connection.
+const BUSY: i32 = 5;
+
+impl From<PlanError> for CompileFailure {
+    fn from(error: PlanError) -> CompileFailure {
+        CompileFailure::Refused(error)
+    }
+}
+
+impl From<BuildError> for CompileFailure {
+    fn from(error: BuildError) -> CompileFailure {
+        CompileFailure::Refused(error.into())
+    }
+}
+
+/// What the program gets whose statement it was.
+impl From<CompileFailure> for Error {
+    fn from(failure: CompileFailure) -> Error {
+        match failure {
+            CompileFailure::Refused(error) => error.into(),
+            CompileFailure::NotRun(error) => Error::from(error).before_run(),
+            CompileFailure::Missing(what) => Error::unsupported(&what),
+            CompileFailure::NoStack => Error::without_stack(),
+        }
+    }
+}
+
+/// What the virtual table gets that ran the text, which hands it on to its statement. The error of a refused text says
+/// what a program can act on, as `sqlite3_errcode` does.
+impl From<CompileFailure> for CallError {
+    fn from(failure: CompileFailure) -> CallError {
+        let refused = match failure {
+            CompileFailure::NotRun(error) => return error,
+            failure => Error::from(failure),
+        };
+        let error = match refused.code().number() & 0xff {
+            11 => VmError::DamagedSchema,
+            18 => VmError::TooLong,
+            23 => VmError::Unauthorized,
+            _ => VmError::Failed,
+        };
+        CallError { error, text: Some(String::from(refused.message())) }
+    }
+}
+
+/// The built-in functions, with those of JSON.
+fn functions_under(limits: &Limits, time_zone: &Arc<dyn TimeZone + Send + Sync>) -> FunctionRegistry {
+    let mut like = LikeSettings::default();
+    limits.write_into_like(&mut like);
+    let settings = FunctionSettings { time_zone: Arc::clone(time_zone), like, ..FunctionSettings::default() };
+    let mut functions = FunctionRegistry::new(settings);
+    rattlebell__sqlite_json::register(&mut functions);
+    functions
+}
+
+/// The schema of a database without a page.
+fn empty_schema(
+    id: DatabaseId,
+    name: &str,
+    access: DatabaseAccess,
+    encoding: TextEncoding,
+) -> Arc<DatabaseSchema> {
+    let name = Text::new(name).unwrap_or_default();
+    let header = SchemaHeader { cookie: 0, format: SchemaFormat::UNSET, encoding, page_count: 0 };
+    Arc::new(DatabaseSchema::empty(OpenDatabase { id, name, access }, header))
+}
