@@ -1,0 +1,236 @@
+//! What is left in the file of bytes that were deleted, with each setting. `scripts/interop/cases/secure-delete.mjs`
+//! holds the pages against those of `sqlite3`.
+
+use std::cmp::Ordering;
+
+use rattlebell__sqlite_btree::{Btree, CursorId, SecureDelete, SeekPosition, TreeKind};
+use rattlebell__sqlite_format::{get_u32, AutoVacuum, DatabaseHeader, FreelistTrunk, KeyProbe, PageNumber, ValueRef};
+use rattlebell__sqlite_pager::WriteIntent;
+use rattlebell__sqlite_vfs::MemoryVfs;
+use sqlite_test_support::databases::new_database;
+use sqlite_test_support::files::read_file;
+use sqlite_test_support::pages::{geometry, page, record};
+use sqlite_test_support::random::below;
+
+use super::tree_check::check_file;
+use super::{commit_and_check, key_order, new_writer, PATH};
+
+const PAGE_SIZE: usize = 512;
+
+/// Bytes that only what is deleted holds, four of them in a row.
+const DELETED: [u8; 4] = [0xd7; 4];
+
+pub fn run() {
+    check_setting();
+    for auto_vacuum in [AutoVacuum::Off, AutoVacuum::Incremental, AutoVacuum::Full] {
+        for change in CHANGES {
+            check_change(auto_vacuum, change);
+        }
+    }
+    check_later_setting();
+    check_random_deletes();
+}
+
+/// Deletes everything that holds `DELETED` from the table and the index at these roots, and answers the roots that are
+/// still there.
+type Change = fn(&mut Btree, PageNumber, PageNumber) -> Vec<PageNumber>;
+
+const CHANGES: [Change; 4] = [
+    |btree, table, index| {
+        delete_marked(btree, table, index);
+        vec![table, index]
+    },
+    |btree, table, index| {
+        overwrite_marked(btree, table);
+        btree.clear_tree(index, &mut || true).unwrap();
+        vec![table, index]
+    },
+    |btree, table, index| {
+        btree.clear_tree(table, &mut || true).unwrap();
+        btree.clear_tree(index, &mut || true).unwrap();
+        vec![table, index]
+    },
+    |btree, table, index| {
+        assert_eq!(btree.drop_tree(index, &mut || true), Ok(None));
+        btree.clear_tree(table, &mut || true).unwrap();
+        vec![table]
+    },
+];
+
+fn check_setting() {
+    let (_, mut btree) = new_writer(new_database(geometry(512, 0), AutoVacuum::Off));
+    assert_eq!(btree.secure_delete(), SecureDelete::Off);
+    for setting in [SecureDelete::Fast, SecureDelete::On, SecureDelete::Off] {
+        btree.set_secure_delete(setting);
+        assert_eq!(btree.secure_delete(), setting);
+    }
+}
+
+/// Whether the row or the key `number` is to be deleted: runs of neighbours, so that whole pages go, and single ones.
+fn is_marked(number: i64) -> bool {
+    number % 40 < 20 || number % 3 == 0
+}
+
+/// `length` bytes for the entry `number`, those of `DELETED` where it is to go. It begins as a record does.
+fn content(number: i64, length: usize) -> Vec<u8> {
+    vec![if is_marked(number) { DELETED[0] } else { 0x4b }; length]
+}
+
+fn key_of(number: i64) -> Vec<u8> {
+    record(&[ValueRef::Integer(number), ValueRef::Blob(&content(number, if number % 11 == 0 { 1300 } else { 50 }))])
+}
+
+/// A table and an index with short and long entries, committed. The table comes behind the index, so that it stays
+/// where the index goes without auto-vacuum.
+fn fill_trees(btree: &mut Btree) -> (PageNumber, PageNumber) {
+    let table = btree.create_tree(TreeKind::Table).unwrap();
+    let index = btree.create_tree(TreeKind::Index).unwrap();
+    let (rows, keys) = (btree.open_row_cursor(table), btree.open_key_cursor(index, key_order()));
+    for number in 0..240 {
+        btree.insert_row(rows, number, &content(number, if number % 13 == 0 { 1700 } else { 70 })).unwrap();
+        btree.insert_key(keys, &key_of(number)).unwrap();
+    }
+    btree.close_cursor(rows).unwrap();
+    btree.close_cursor(keys).unwrap();
+    (table, index)
+}
+
+fn delete_marked(btree: &mut Btree, table: PageNumber, index: PageNumber) {
+    let (rows, keys) = (btree.open_row_cursor(table), btree.open_key_cursor(index, key_order()));
+    for number in (0..240).filter(|number| is_marked(*number)) {
+        assert_eq!(btree.seek_rowid(rows, number), Ok(SeekPosition::Found));
+        btree.delete(rows).unwrap();
+        let probe = KeyProbe { values: &[ValueRef::Integer(number)], on_prefix: Ordering::Equal };
+        assert_eq!(btree.seek_key(keys, &probe), Ok(SeekPosition::Found));
+        btree.delete(keys).unwrap();
+    }
+    for cursor in [CursorId::from(rows), CursorId::from(keys)] {
+        btree.close_cursor(cursor).unwrap();
+    }
+}
+
+/// Puts another row in place of each that is to go: shorter, longer, and of the same length.
+fn overwrite_marked(btree: &mut Btree, table: PageNumber) {
+    let rows = btree.open_row_cursor(table);
+    for number in (0..240).filter(|number| is_marked(*number)) {
+        let length = [20, 90, 700, 70][number as usize % 4];
+        btree.insert_row(rows, number, &vec![0x4b; length]).unwrap();
+    }
+    btree.close_cursor(rows).unwrap();
+}
+
+/// The pages of `file` that hold `DELETED`.
+fn pages_with_deleted(file: &[u8]) -> Vec<PageNumber> {
+    file.chunks(PAGE_SIZE)
+        .zip(1..)
+        .filter(|(bytes, _)| bytes.windows(4).any(|window| window == DELETED))
+        .map(|(_, number)| page(number))
+        .collect()
+}
+
+/// The leaves of the freelist of `file`, whose bytes nobody reads.
+fn free_leaves(file: &[u8]) -> Vec<PageNumber> {
+    let mut trunk = DatabaseHeader::parse(file).unwrap().fields.tree.first_trunk;
+    let mut leaves = Vec::new();
+    while let Some(number) = trunk {
+        let start = (number.get() as usize - 1) * PAGE_SIZE;
+        let leaf_count = get_u32(file, start + 4).unwrap() as usize;
+        assert!(leaf_count <= FreelistTrunk::fill_limit(&geometry(PAGE_SIZE as u32, 0)));
+        leaves.extend((0..leaf_count).map(|index| page(get_u32(file, start + 8 + 4 * index).unwrap())));
+        trunk = PageNumber::new(get_u32(file, start).unwrap());
+    }
+    leaves
+}
+
+fn check_change(auto_vacuum: AutoVacuum, change: Change) {
+    for setting in [SecureDelete::Off, SecureDelete::Fast, SecureDelete::On] {
+        let (vfs, mut btree) = new_writer(new_database(geometry(PAGE_SIZE as u32, 0), auto_vacuum));
+        btree.set_secure_delete(setting);
+        let (table, index) = fill_trees(&mut btree);
+        commit_and_check(&vfs, &mut btree, &[table, index]);
+        assert!(pages_with_deleted(&read_file(&*vfs, PATH)).len() > 50);
+
+        let roots = change(&mut btree, table, index);
+        commit_and_check(&vfs, &mut btree, &roots);
+        let file = read_file(&*vfs, PATH);
+        let found = pages_with_deleted(&file);
+        match setting {
+            // With a full auto-vacuum the free pages are gone, and what lay in cells can be too.
+            SecureDelete::Off => assert!(!found.is_empty() || auto_vacuum == AutoVacuum::Full),
+            SecureDelete::Fast => {
+                let trunks_and_leaves = free_pages_of(&file);
+                assert!(found.iter().all(|number| trunks_and_leaves.contains(number)), "{:?}", found);
+                // It costs no write more than the delete does, so a page that becomes free keeps what it held.
+                assert_eq!(found.is_empty(), auto_vacuum == AutoVacuum::Full);
+            }
+            SecureDelete::On => {
+                assert_eq!(found, []);
+                for number in free_leaves(&file) {
+                    let start = (number.get() as usize - 1) * PAGE_SIZE;
+                    assert!(file[start..start + PAGE_SIZE].iter().all(|byte| *byte == 0));
+                }
+            }
+        }
+    }
+}
+
+/// Every page of the freelist of `file`, the trunks among them, behind whose entries old bytes can stand too.
+fn free_pages_of(file: &[u8]) -> Vec<PageNumber> {
+    let mut pages = free_leaves(file);
+    let mut trunk = DatabaseHeader::parse(file).unwrap().fields.tree.first_trunk;
+    while let Some(number) = trunk {
+        pages.push(number);
+        trunk = PageNumber::new(get_u32(file, (number.get() as usize - 1) * PAGE_SIZE).unwrap());
+    }
+    pages
+}
+
+/// The setting holds from the call on: what was deleted before it stays in the file.
+fn check_later_setting() {
+    let (vfs, mut btree) = new_writer(new_database(geometry(PAGE_SIZE as u32, 0), AutoVacuum::Off));
+    let (table, index) = fill_trees(&mut btree);
+    btree.clear_tree(table, &mut || true).unwrap();
+    btree.commit().unwrap();
+    let before = pages_with_deleted(&read_file(&*vfs, PATH)).len();
+    btree.begin_write(WriteIntent::Reserved).unwrap();
+    btree.set_secure_delete(SecureDelete::On);
+    btree.clear_tree(index, &mut || true).unwrap();
+    commit_and_check(&vfs, &mut btree, &[table, index]);
+    let after = pages_with_deleted(&read_file(&*vfs, PATH)).len();
+    assert!(0 < after && after < before, "{} pages before, and {} after", before, after);
+}
+
+/// Rows come and go at random with the setting on, over pages that split, merge, and move. After each commit the file
+/// holds no byte of a row that is gone, and all of those that are left.
+fn check_random_deletes() {
+    for auto_vacuum in [AutoVacuum::Off, AutoVacuum::Incremental, AutoVacuum::Full] {
+        let random = MemoryVfs::new(23, 0);
+        let (vfs, mut btree) = new_writer(new_database(geometry(PAGE_SIZE as u32, 0), auto_vacuum));
+        btree.set_secure_delete(SecureDelete::On);
+        let table = btree.create_tree(TreeKind::Table).unwrap();
+        let rows = btree.open_row_cursor(table);
+        for round in 0..60 {
+            let number_of = |random: &MemoryVfs| below(random, 90) as i64;
+            for _ in 0..30 {
+                let length = [3, 60, 200, 460, 1500][below(&random, 5)];
+                btree.insert_row(rows, number_of(&random), &vec![0x4b; length]).unwrap();
+            }
+            let marked: Vec<i64> = (0..12).map(|_| number_of(&random)).collect();
+            for rowid in &marked {
+                btree.insert_row(rows, *rowid, &vec![DELETED[0]; 4 + below(&random, 900)]).unwrap();
+            }
+            for rowid in &marked {
+                if btree.seek_rowid(rows, *rowid) == Ok(SeekPosition::Found) {
+                    btree.delete(rows).unwrap();
+                }
+            }
+            if auto_vacuum == AutoVacuum::Incremental {
+                btree.incremental_vacuum(3).unwrap();
+            }
+            commit_and_check(&vfs, &mut btree, &[table]);
+            let file = read_file(&*vfs, PATH);
+            assert_eq!(pages_with_deleted(&file), [], "round {} with {:?}", round, auto_vacuum);
+            assert_eq!(check_file(&file, &[table])[0].len() as u64, btree.count_entries(table, &mut || true).unwrap());
+        }
+    }
+}
