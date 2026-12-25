@@ -3,7 +3,25 @@
 //! What `_config` holds: the settings that `INSERT INTO t(t, rank) VALUES (<name>, <value>)` changes, and the version
 //! of the file format.
 
+use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::ops::RangeInclusive;
+
+use rattlebell__sqlite_format::{until_nul, Value};
+
+use crate::core::quoting::{bareword_length, blanks_length, literal_length};
+
+/// `FTS5_DEFAULT_AUTOMERGE`.
+const DEFAULT_AUTOMERGE: u32 = 4;
+
+/// `FTS5_DEFAULT_CRISISMERGE`.
+const DEFAULT_CRISISMERGE: u32 = 16;
+
+/// `FTS5_DEFAULT_DELETE_AUTOMERGE`.
+const DEFAULT_DELETEMERGE: u32 = 10;
+
+/// One below the most segments an index can have. `FTS5_MAX_SEGMENT`.
+const MAX_CRISISMERGE: u32 = 1999;
 
 /// The settings of a table. `Fts5Config`, as `sqlite3Fts5ConfigLoad` fills it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -33,16 +51,165 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             page_size: 4050,
-            automerge: 4,
+            automerge: DEFAULT_AUTOMERGE,
             usermerge: 4,
-            crisismerge: 16,
+            crisismerge: DEFAULT_CRISISMERGE,
             hash_size: 1024 * 1024,
-            deletemerge: 10,
+            deletemerge: DEFAULT_DELETEMERGE,
             is_secure_delete: false,
             finds_instance_tokens: false,
             rank: Rank::default(),
         }
     }
+}
+
+impl Settings {
+    /// Changes the setting `name`, in any case of its letters, as a special INSERT does, and gives the value that
+    /// `_config` then holds under that name: SQLite writes the number of a text such as `'64'`, and a blob as a text.
+    /// Texts are UTF-8. `deletes_without_text` is that of the table. `sqlite3Fts5ConfigSetValue`.
+    ///
+    /// A `deletemerge` that is no whole number is refused and yet sets it back to 10, as in SQLite.
+    pub fn set(&mut self, name: &[u8], value: &Value, deletes_without_text: bool) -> Result<Value, SettingError> {
+        let number = whole_number(value);
+        let is_secure_delete = until_nul(name).eq_ignore_ascii_case(b"secure-delete");
+        if is_secure_delete && deletes_without_text && number.is_some_and(|number| number as i32 > 0) {
+            return Err(SettingError::SecureDelete);
+        }
+        self.take(name, value).ok_or(SettingError::Refused)?;
+        Ok(match (number, value) {
+            (Some(number), _) => Value::Integer(number),
+            (None, Value::Blob(text)) => Value::Text(text.clone()),
+            (None, _) => value.clone(),
+        })
+    }
+
+    /// The settings and the version that the rows of `_config` hold, each a name with its value. What is no setting or
+    /// no value for one is passed over, and the secure delete that `set` refuses is taken. `sqlite3Fts5ConfigLoad`.
+    pub fn load<'a>(
+        rows: impl IntoIterator<Item = (&'a Value, &'a Value)>,
+    ) -> Result<(Settings, FileVersion), UnknownVersion> {
+        let mut settings = Settings::default();
+        let mut found = 0;
+        for (name, value) in rows {
+            let Some(name) = text_of(name) else {
+                continue;
+            };
+            if until_nul(name).eq_ignore_ascii_case(b"version") {
+                found = to_integer(value) as i32;
+            } else {
+                // One that is refused stays as it was.
+                let _ = settings.take(name, value);
+            }
+        }
+        match found {
+            4 => Ok((settings, FileVersion::Four)),
+            5 => Ok((settings, FileVersion::Five)),
+            _ => Err(UnknownVersion { found }),
+        }
+    }
+
+    /// Changes a setting, or gives `None` for a name that is none and for a value it does not take.
+    fn take(&mut self, name: &[u8], value: &Value) -> Option<()> {
+        let number = whole_number(value).map(|number| number as i32);
+        let within = |range: RangeInclusive<i32>| {
+            number.filter(|number| range.contains(number)).and_then(|number| u32::try_from(number).ok())
+        };
+        match until_nul(name).to_ascii_lowercase().as_slice() {
+            b"pgsz" => self.page_size = within(32..=65536)?,
+            b"hashsize" => self.hash_size = within(1..=i32::MAX)?,
+            b"automerge" => {
+                self.automerge = match within(0..=64)? {
+                    1 => DEFAULT_AUTOMERGE,
+                    count => count,
+                };
+            }
+            b"usermerge" => self.usermerge = within(2..=16)?,
+            b"crisismerge" => {
+                self.crisismerge = match within(0..=i32::MAX)? {
+                    0 | 1 => DEFAULT_CRISISMERGE,
+                    count => count.min(MAX_CRISISMERGE),
+                };
+            }
+            b"deletemerge" => {
+                self.deletemerge = match within(0..=i32::MAX) {
+                    None => DEFAULT_DELETEMERGE,
+                    Some(share) if share > 100 => 0,
+                    Some(share) => share,
+                };
+                number?;
+            }
+            b"rank" => self.rank = Rank::parse(text_of(value)?)?,
+            b"secure-delete" => self.is_secure_delete = within(0..=i32::MAX)? > 0,
+            b"insttoken" => self.finds_instance_tokens = within(0..=i32::MAX)? > 0,
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+/// Why a special INSERT changes no setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SettingError {
+    /// There is no such setting, or it does not take the value. SQLite has no message for it but that of SQLITE_ERROR.
+    Refused,
+    /// A table with `contentless_delete=1` takes no secure delete.
+    SecureDelete,
+}
+
+impl fmt::Display for SettingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SettingError::Refused => "SQL logic error",
+            SettingError::SecureDelete => "'secure-delete' may not be used with a contentless_delete=1 table",
+        })
+    }
+}
+
+impl std::error::Error for SettingError {}
+
+/// The bytes of a text or a blob, as `sqlite3_value_text` gives them. A number has none here: its text names nothing.
+fn text_of(value: &Value) -> Option<&[u8]> {
+    match value {
+        Value::Text(text) | Value::Blob(text) => Some(text),
+        Value::Null | Value::Integer(_) | Value::Real(_) => None,
+    }
+}
+
+/// The integer that a value is, or a text that holds one between white space alone: SQLITE_INTEGER of
+/// `sqlite3_value_numeric_type`.
+fn whole_number(value: &Value) -> Option<i64> {
+    match value {
+        Value::Integer(number) => Some(*number),
+        Value::Text(text) => {
+            let text = until_nul(text);
+            let start = spaces_length(text.iter());
+            let end = text.len() - spaces_length(text[start..].iter().rev());
+            std::str::from_utf8(&text[start..end]).ok()?.parse().ok()
+        }
+        Value::Null | Value::Real(_) | Value::Blob(_) => None,
+    }
+}
+
+/// Any value as an integer, a text by the digits at its start: `sqlite3_value_int64`.
+fn to_integer(value: &Value) -> i64 {
+    let text = match value {
+        Value::Null => return 0,
+        Value::Integer(number) => return *number,
+        Value::Real(number) => return *number as i64,
+        Value::Text(text) | Value::Blob(text) => &text[spaces_length(text.iter())..],
+    };
+    let is_negative = text.first() == Some(&b'-');
+    let digits = text.strip_prefix(b"-").or_else(|| text.strip_prefix(b"+")).unwrap_or(text);
+    digits.iter().take_while(|byte| byte.is_ascii_digit()).fold(0, |number: i64, digit| {
+        let digit = i64::from(digit - b'0');
+        let shifted = number.saturating_mul(10);
+        if is_negative { shifted.saturating_sub(digit) } else { shifted.saturating_add(digit) }
+    })
+}
+
+/// How many bytes of white space come first. `sqlite3Isspace`, for which a vertical tab is one too.
+fn spaces_length<'a>(bytes: impl Iterator<Item = &'a u8>) -> usize {
+    bytes.take_while(|byte| byte.is_ascii_whitespace() || **byte == 0x0b).count()
 }
 
 /// The function behind the column `rank`.
@@ -61,6 +228,41 @@ impl Default for Rank {
     }
 }
 
+impl Rank {
+    /// Reads a call such as `bm25(10.0, 5.0)`, whose arguments are literals, or gives `None` where none stands at the
+    /// start of `text`. What comes behind it does not count. Text that is no UTF-8 is read with U+FFFD in its place.
+    /// `sqlite3Fts5ConfigParseRank`.
+    pub fn parse(text: &[u8]) -> Option<Rank> {
+        let text = skip_blanks(until_nul(text));
+        let (function, rest) = text.split_at(bareword_length(text));
+        if function.is_empty() {
+            return None;
+        }
+        let rest = skip_blanks(skip_blanks(rest).strip_prefix(b"(")?);
+        let to_text = |part: &[u8]| String::from_utf8_lossy(part).into_owned();
+        let arguments = if rest.starts_with(b")") { None } else { Some(to_text(&rest[..arguments_length(rest)?])) };
+        Some(Rank { function: to_text(function), arguments })
+    }
+}
+
+/// How many bytes stand before the bracket that closes a list of literals. `fts5ConfigSkipArgs`.
+fn arguments_length(text: &[u8]) -> Option<usize> {
+    let mut rest = text;
+    loop {
+        rest = skip_blanks(rest);
+        rest = skip_blanks(&rest[literal_length(rest)?..]);
+        match rest.first()? {
+            b')' => return Some(text.len() - rest.len()),
+            b',' => rest = &rest[1..],
+            _ => return None,
+        }
+    }
+}
+
+fn skip_blanks(text: &[u8]) -> &[u8] {
+    &text[blanks_length(text)..]
+}
+
 /// The version of the file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FileVersion {
@@ -69,3 +271,18 @@ pub enum FileVersion {
     /// That of a table where a secure delete changed a segment. `FTS5_CURRENT_VERSION_SECUREDELETE`.
     Five,
 }
+
+/// `_config` holds no version, or one that is neither 4 nor 5. `Display` is the message of SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UnknownVersion {
+    /// The version, 0 for none.
+    pub found: i32,
+}
+
+impl fmt::Display for UnknownVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid fts5 file format (found {}, expected 4 or 5) - run 'rebuild'", self.found)
+    }
+}
+
+impl std::error::Error for UnknownVersion {}
