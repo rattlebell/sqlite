@@ -1,0 +1,187 @@
+#![dialect(Rust)]
+
+//! `highlight`, and how a text gets marks around what a query matches in it, as `snippet` does for a part of one.
+
+use std::ops::{ControlFlow, Range};
+
+use rattlebell__sqlite_format::{until_nul, Value};
+use rattlebell__sqlite_functions::text_value;
+use rattlebell__sqlite_vm::{CallError, SubtypedValue};
+
+use crate::auxiliary::{column_argument, text_argument, wrong_argument_count, MatchContext};
+use crate::core::tokenizer::Token;
+
+/// `highlight(table, column, open, close)`: the text of a column with marks around what the query matches in it. A
+/// column that is not there has an empty text. `fts5HighlightFunction`.
+pub(crate) fn highlight(
+    context: &mut MatchContext<'_>,
+    arguments: &[SubtypedValue],
+) -> Result<SubtypedValue, CallError> {
+    let [column, open, close] = arguments else { return Err(wrong_argument_count("highlight")) };
+    let encoding = context.function_context().encoding;
+    let column = column_argument(column, encoding).filter(|column| *column < context.column_count());
+    let Some(column) = column else { return text_value((&[]).into(), &context.function_context()) };
+    let Some(text) = context.column_text(column)? else { return Ok(Value::Null.into()) };
+    let (open, close) = (text_argument(open, encoding), text_argument(close, encoding));
+
+    let mut highlighter = Highlighter::over(context, column, &text, Marks { open: &open, close: &close }, None)?;
+    highlighter.run(context)?;
+    highlighter.copy_rest();
+    text_value(highlighter.output.into(), &context.function_context())
+}
+
+/// What stands around a match. Each counts up to its first NUL.
+pub(crate) struct Marks<'a> {
+    pub(crate) open: &'a [u8],
+    pub(crate) close: &'a [u8],
+}
+
+/// The numbers of the first and of the last token of a match in its column.
+#[derive(Clone, Copy)]
+struct Span {
+    first: usize,
+    last: usize,
+}
+
+/// Copies the text of a column with marks around what the query matches. `HighlightContext`.
+pub(crate) struct Highlighter<'a> {
+    column: usize,
+    text: &'a [u8],
+    marks: Marks<'a>,
+    /// The tokens that are copied with what stands between them, or `None` for all of the text. `iRangeStart`,
+    /// `iRangeEnd`.
+    window: Option<Range<usize>>,
+    /// The match that the next token stands in or before.
+    span: Option<Span>,
+    later_spans: std::vec::IntoIter<Span>,
+    /// How many tokens came so far. `iPos`.
+    token_count: usize,
+    /// Up to where the text is copied. `iOff`.
+    copied: usize,
+    /// Whether `open` was written last, and not `close`.
+    is_open: bool,
+    /// Once it has a byte more than the limit it takes no other, and is no value of a function.
+    pub(crate) output: Vec<u8>,
+    length_limit: usize,
+}
+
+impl<'a> Highlighter<'a> {
+    /// Over `text`, which is that of `column`, for the matches that begin in the window or behind it.
+    pub(crate) fn over(
+        context: &mut MatchContext<'_>,
+        column: usize,
+        text: &'a [u8],
+        marks: Marks<'a>,
+        window: Option<Range<usize>>,
+    ) -> Result<Highlighter<'a>, CallError> {
+        let start = window.as_ref().map_or(0, |window| window.start);
+        let mut later_spans = matched_spans(context, column)?.into_iter();
+        Ok(Highlighter {
+            column,
+            text,
+            marks,
+            window,
+            span: later_spans.find(|span| span.first >= start),
+            later_spans,
+            token_count: 0,
+            copied: 0,
+            is_open: false,
+            output: Vec::new(),
+            length_limit: context.function_context().length_limit,
+        })
+    }
+
+    /// Copies up to the last match or up to the end of the window.
+    pub(crate) fn run(&mut self, context: &mut MatchContext<'_>) -> Result<(), CallError> {
+        let locale = context.column_locale(self.column)?;
+        context.tokenize(self.text, locale.as_deref(), &mut |token| self.take(token))?;
+        if self.is_open {
+            self.append_close();
+        }
+        Ok(())
+    }
+
+    /// `fts5HighlightCb`.
+    fn take(&mut self, token: Token<'_>) -> ControlFlow<()> {
+        if token.is_colocated {
+            return ControlFlow::Continue(());
+        }
+        let number = self.token_count;
+        self.token_count += 1;
+        if let Some(window) = &self.window {
+            if !window.contains(&number) {
+                return ControlFlow::Continue(());
+            }
+            if number == window.start && number > 0 {
+                self.copied = token.start;
+            }
+        }
+
+        // Tokens can overlap, as those of `trigram` do. The mark stays open then.
+        if self.is_open && self.span.is_none_or(|span| number <= span.first) && token.start > self.copied {
+            self.append_close();
+        }
+        if self.span.is_some_and(|span| number == span.first) && !self.is_open {
+            self.copy_to(token.start);
+            self.append_open();
+        }
+        if self.span.is_some_and(|span| number == span.last) {
+            self.copy_to(token.end);
+            self.span = self.later_spans.next();
+        }
+        if self.window.as_ref().is_some_and(|window| number + 1 == window.end) {
+            if self.is_open {
+                if self.span.is_some_and(|span| number >= span.first) {
+                    self.copy_to(token.end);
+                }
+                self.append_close();
+            }
+            self.copy_to(token.end);
+        }
+        if self.output.len() > self.length_limit { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    }
+
+    fn append_open(&mut self) {
+        self.append(self.marks.open);
+        self.is_open = true;
+    }
+
+    fn append_close(&mut self) {
+        self.append(self.marks.close);
+        self.is_open = false;
+    }
+
+    /// Copies the text up to the byte `end`. Behind a tokenizer that went back it is the rest of the text, as in
+    /// SQLite.
+    fn copy_to(&mut self, end: usize) {
+        let rest = self.text.get(self.copied..).unwrap_or_default();
+        self.append(self.text.get(self.copied..end).unwrap_or(rest));
+        self.copied = end;
+    }
+
+    /// Copies what is left of the text.
+    pub(crate) fn copy_rest(&mut self) {
+        self.copy_to(self.text.len());
+    }
+
+    /// Appends a text up to its first NUL. `fts5HighlightAppend`.
+    pub(crate) fn append(&mut self, text: &[u8]) {
+        let text = until_nul(text);
+        let room = self.length_limit.saturating_add(1).saturating_sub(self.output.len());
+        self.output.extend_from_slice(&text[..text.len().min(room)]);
+    }
+}
+
+/// Where the query matches the column, in the order of the text. Matches that share a token are one. `CInstIter`.
+fn matched_spans(context: &mut MatchContext<'_>, column: usize) -> Result<Vec<Span>, CallError> {
+    let mut spans: Vec<Span> = Vec::new();
+    for instance in context.instances()?.iter().filter(|instance| instance.column == column) {
+        let first = instance.offset;
+        let last = first + context.phrase_size(instance.phrase).saturating_sub(1);
+        match spans.last_mut() {
+            Some(span) if first <= span.last => span.last = span.last.max(last),
+            _ => spans.push(Span { first, last }),
+        }
+    }
+    Ok(spans)
+}
