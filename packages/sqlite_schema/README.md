@@ -119,14 +119,15 @@ What a planner does with a bound statement:
   for another name of it, and `SourceName::of` is the name of a source that no statement wrote.
 - `GroupTerm::result` is the result that a term of GROUP BY stands for, whose value SQLite takes from the group.
   `ResultOrder::is_collated` says that a COLLATE stands around the term, and `BoundExpression::collated` puts one there.
+- `BoundSelect::is_ordered_outside` says that SQLite reads a compound through a `SELECT * FROM (…)`, which orders it.
 - `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise. In `x NOT LIKE y` the call
   counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
   argument whose virtual table SQLite asks for a function of its own.
 - `Numbering` gives new sources and queries their numbers, and `renew` copies a query so that it can stand beside the
   first one. `read_common_tables` says which common tables the copy reads once more.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
-  decides an AND or an OR, `without_marks` what stands behind COLLATE and `likely` with its kin, and
-  `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
+  decides an AND or an OR, `without_collations` what stands behind COLLATE, `without_marks` what stands behind COLLATE
+  and `likely` with its kin, and `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
 - `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
   an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
 - `BoundUpdate::changed` and `BoundUpsertUpdate::changed` are the `ChangedColumns`: which columns get a new value, the
