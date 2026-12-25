@@ -1,0 +1,153 @@
+//! A table of FTS5 as far as it writes its index, with the statements of SQL that do so.
+
+use std::collections::BTreeMap;
+
+use rattlebell__sqlite_fts5::core::failure::Failure;
+use rattlebell__sqlite_fts5::core::index::flush::{flush, needs_flush_before, LastWrite, PendingWrites};
+use rattlebell__sqlite_fts5::core::index::merge::{merge, optimize};
+use rattlebell__sqlite_fts5::core::index::structure::{reinitialize, Structure};
+use rattlebell__sqlite_fts5::core::position::Position;
+use rattlebell__sqlite_fts5::core::settings::Settings;
+use rattlebell__sqlite_fts5::core::store::BlockId;
+use sqlite_test_support::pages::to_hex;
+
+use crate::support::index::TestIndex;
+
+/// The table, whose rows are text with blanks between the tokens. What a statement writes waits until `commit`, or
+/// until SQLite would flush it.
+#[derive(Debug, Clone)]
+pub struct TestTable {
+    /// The table and its store. Its other fields are not used.
+    pub index: TestIndex,
+    pub settings: Settings,
+    /// The text of each column of each row, as far as the table wrote it itself.
+    pub rows: BTreeMap<i64, Vec<String>>,
+    pub last: LastWrite,
+    pub row_count: u64,
+    /// How many tombstones another one has put into the store since the last commit.
+    pub tombstone_count: u32,
+}
+
+impl TestTable {
+    /// A new table.
+    pub fn new(index: TestIndex, settings: Settings) -> TestTable {
+        let mut table = TestTable::over(index, settings);
+        reinitialize(&mut table.index.store, &table.index.definition, 0).unwrap();
+        table
+    }
+
+    /// A table whose index is there.
+    pub fn over(index: TestIndex, settings: Settings) -> TestTable {
+        let last = LastWrite::default();
+        TestTable { index, settings, rows: BTreeMap::new(), last, row_count: 0, tombstone_count: 0 }
+    }
+
+    /// `INSERT`, or `UPDATE` for a row that is there.
+    pub fn put(&mut self, rowid: i64, row: &[&str]) -> Result<(), Failure> {
+        if self.rows.contains_key(&rowid) {
+            self.delete(rowid)?;
+        }
+        self.begin_write(rowid, false)?;
+        self.row_count += 1;
+        let row: Vec<String> = row.iter().map(|text| text.to_string()).collect();
+        self.add_tokens(rowid, &row, false);
+        self.rows.insert(rowid, row);
+        Ok(())
+    }
+
+    /// `DELETE` for a row that is there.
+    pub fn delete(&mut self, rowid: i64) -> Result<(), Failure> {
+        self.begin_write(rowid, true)?;
+        let row = self.rows.remove(&rowid).unwrap();
+        self.add_tokens(rowid, &row, true);
+        Ok(())
+    }
+
+    fn begin_write(&mut self, rowid: i64, is_delete: bool) -> Result<(), Failure> {
+        if needs_flush_before(rowid, self.last, &self.index.pending, &self.settings) {
+            self.commit()?;
+        }
+        self.last = LastWrite { rowid, is_delete };
+        Ok(())
+    }
+
+    fn add_tokens(&mut self, rowid: i64, row: &[String], is_delete: bool) {
+        for (column, text) in row.iter().enumerate() {
+            for (offset, token) in text.split(' ').filter(|token| !token.is_empty()).enumerate() {
+                let place = Position { column: column as u32, offset: offset as u32 };
+                let place = (!is_delete).then_some(place);
+                self.index.pending.add_token(&self.index.definition.prefixes, token.as_bytes(), rowid, place);
+            }
+        }
+    }
+
+    /// `COMMIT`.
+    pub fn commit(&mut self) -> Result<(), Failure> {
+        let TestIndex { store, definition, version, pending, .. } = &mut self.index;
+        let writes = PendingWrites { terms: pending, row_count: self.row_count, tombstone_count: self.tombstone_count };
+        if flush(store, definition, &self.settings, version, writes)? {
+            pending.clear();
+            self.row_count = 0;
+            self.tombstone_count = 0;
+        }
+        Ok(())
+    }
+
+    /// `INSERT INTO t(t, rank) VALUES('merge', page_count)`.
+    pub fn merge(&mut self, page_count: i32) -> Result<bool, Failure> {
+        merge(&mut self.index.store, &self.index.definition, &self.settings, page_count)
+    }
+
+    /// `INSERT INTO t(t) VALUES('optimize')`.
+    pub fn optimize(&mut self) -> Result<bool, Failure> {
+        optimize(&mut self.index.store, &self.index.definition, &self.settings)
+    }
+
+    /// Changes a setting, which raises the cookie.
+    pub fn set(&mut self, change: impl FnOnce(&mut Settings)) {
+        change(&mut self.settings);
+        let mut structure = Structure::load(&mut self.index.store).unwrap();
+        structure.cookie += 1;
+        structure.save(&mut self.index.store).unwrap();
+    }
+
+    /// The blocks but for the totals, and the rows of `_idx`, in the form of `MemoryStore::of_rows`.
+    pub fn to_rows(&self) -> String {
+        let store = &self.index.store;
+        let blocks = store.blocks.iter().filter(|(block, _)| **block != BlockId::AVERAGES);
+        let blocks = blocks.map(|(block, content)| format!("{} {}\n", name_of(*block), to_hex(content)));
+        let leaves = store.leaves.iter().map(|((segment, key), leaf)| {
+            let key = if key.is_empty() { "-".to_string() } else { to_hex(key) };
+            format!("I {} {} {}\n", segment.number(), key, leaf.to_stored())
+        });
+        blocks.chain(leaves).collect()
+    }
+}
+
+/// `substr('abc abd bcd ab abc xyz a', number*5%17+1, 9)`: some tokens, which can be cut.
+pub fn text(number: usize) -> &'static str {
+    let tokens = "abc abd bcd ab abc xyz a";
+    let start = number * 5 % 17;
+    &tokens[start..tokens.len().min(start + 9)]
+}
+
+/// The number that stands for a text where the text is too long for a test: FNV-1a in 64 bits.
+pub fn checksum(text: &str) -> u64 {
+    let start = 0xcbf2_9ce4_8422_2325_u64;
+    text.bytes().fold(start, |sum, byte| (sum ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// The kind of a block with its numbers.
+fn name_of(block: BlockId) -> String {
+    let rowid = block.rowid();
+    let (segment, page) = (rowid >> 37, rowid & 0x7fff_ffff);
+    if block == BlockId::STRUCTURE {
+        "S".to_string()
+    } else if segment > 0xffff {
+        format!("T {} {}", segment & 0xffff, page)
+    } else if rowid >> 36 & 1 == 1 {
+        format!("X {} {} {}", segment, rowid >> 31 & 31, page)
+    } else {
+        format!("L {} {}", segment, page)
+    }
+}

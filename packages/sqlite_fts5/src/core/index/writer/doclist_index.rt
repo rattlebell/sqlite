@@ -1,0 +1,114 @@
+#![dialect(Rust)]
+
+//! Writes the doclist index of a term whose doclist goes on over many leaves.
+
+use rattlebell__sqlite_format::Varint;
+
+use crate::core::failure::{Corruption, Failure};
+use crate::core::store::{BlockId, IndexStore, LeafNumber, SegmentId};
+
+/// How many leaves without a term a doclist has to go over at least, to get an index. `FTS5_MIN_DLIDX_SIZE`.
+const LEAST_LEAVES: usize = 4;
+
+/// Gathers the first rowid of each leaf behind that of a term, and writes the pages that are full.
+#[derive(Debug, Clone)]
+pub(crate) struct DoclistIndexWriter {
+    segment: SegmentId,
+    /// How many bytes a page has at least before the next one begins. `pgsz`.
+    page_size: usize,
+    /// The leaf of the term, by which the first page of each level is named.
+    term_leaf: LeafNumber,
+    /// How many leaves without a term came behind it. `nEmpty`.
+    leaf_count: usize,
+    /// The page that each level writes on, from the level that names leaves. No page is empty. `aDlidx`.
+    levels: Vec<Page>,
+}
+
+/// A page that still grows. `Fts5DlidxWriter`.
+#[derive(Debug, Clone)]
+struct Page {
+    number: LeafNumber,
+    content: Vec<u8>,
+    first_rowid: i64,
+    last_rowid: i64,
+}
+
+impl DoclistIndexWriter {
+    /// A writer for the doclist indexes of a segment.
+    pub(crate) fn new(segment: SegmentId, page_size: usize) -> DoclistIndexWriter {
+        DoclistIndexWriter { segment, page_size, term_leaf: LeafNumber::FIRST, leaf_count: 0, levels: Vec::new() }
+    }
+
+    /// Begins with a term that stands on this leaf.
+    pub(crate) fn begin(&mut self, term_leaf: LeafNumber) {
+        self.term_leaf = term_leaf;
+    }
+
+    /// Notes the first rowid on a leaf. `fts5WriteDlidxAppend`.
+    pub(crate) fn add_rowid(
+        &mut self,
+        store: &mut dyn IndexStore,
+        leaf: LeafNumber,
+        rowid: i64,
+    ) -> Result<(), Failure> {
+        let mut named = leaf;
+        for height in 0.. {
+            let Some(page) = self.levels.get_mut(height) else {
+                self.levels.push(Page::new(self.term_leaf, false, named, rowid));
+                return Ok(());
+            };
+            if page.content.len() < self.page_size {
+                page.add(rowid);
+                return Ok(());
+            }
+            // The next level gets the first rowid of the next page, and before it that of the first one where this
+            // was the page that held its whole level.
+            page.content[0] = 1;
+            let block = BlockId::doclist_index(self.segment, height as u32, page.number);
+            store.write_block(block, std::mem::take(&mut page.content))?;
+            let (number, first_rowid) = (page.number, page.first_rowid);
+            let next = number.next().ok_or(Corruption::Structure)?;
+            *page = Page::new(next, true, named, rowid);
+            if height + 1 == self.levels.len() {
+                self.levels.push(Page::new(self.term_leaf, false, number, first_rowid));
+            }
+            named = next;
+        }
+        Ok(())
+    }
+
+    /// Notes that a leaf without a term is done, which can be one without a rowid too. `fts5WriteBtreeNoTerm`.
+    pub(crate) fn end_leaf(&mut self, has_rowid: bool) {
+        if let Some(page) = self.levels.first_mut().filter(|_| !has_rowid) {
+            page.content.push(0);
+        }
+        self.leaf_count += 1;
+    }
+
+    /// Ends the doclist and says whether it got an index, which a short one does not. `fts5WriteFlushDlidx`.
+    pub(crate) fn finish(&mut self, store: &mut dyn IndexStore) -> Result<bool, Failure> {
+        let levels = std::mem::take(&mut self.levels);
+        let leaf_count = std::mem::take(&mut self.leaf_count);
+        let is_long = !levels.is_empty() && leaf_count >= LEAST_LEAVES;
+        for (height, page) in levels.into_iter().enumerate().filter(|_| is_long) {
+            store.write_block(BlockId::doclist_index(self.segment, height as u32, page.number), page.content)?;
+        }
+        Ok(is_long)
+    }
+}
+
+impl Page {
+    /// A page that begins with the page `named` of the level below, or with a leaf. A level has more than one page
+    /// where the flag says so.
+    fn new(number: LeafNumber, is_one_of_many: bool, named: LeafNumber, rowid: i64) -> Page {
+        let mut content = vec![u8::from(is_one_of_many)];
+        Varint::append(u64::from(named.number()), &mut content);
+        Varint::append(rowid as u64, &mut content);
+        Page { number, content, first_rowid: rowid, last_rowid: rowid }
+    }
+
+    fn add(&mut self, rowid: i64) {
+        Varint::append((rowid as u64).wrapping_sub(self.last_rowid as u64), &mut self.content);
+        self.last_rowid = rowid;
+    }
+}
