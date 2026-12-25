@@ -1,15 +1,13 @@
 import { expectNoDifferences } from '../../differences.mjs';
 import { compareDatabases, openInspectedSession } from '../../planner/databases.mjs';
 import { compareStatement, findDifferences, startDatabase, withoutPlans } from '../../planner/sessions.mjs';
-import { MANY_ROWS } from '../../planner/sql-parts.mjs';
+import { MANY_ROWS, statisticsOf } from '../../planner/sql-parts.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
 // ANALYZE on both sides, with the rows of sqlite_stat1 and their rowids behind each statement, and the whole database at
 // the end.
 
-const SHOWN_LENGTH = 200;
-
-const statisticsOf = (database) => `SELECT rowid, * FROM ${database}.sqlite_stat1`;
+const SHOWN_LENGTH = 800;
 
 // Behind an ANALYZE under each limit, and without one again.
 const limits = [1, 2, 3, 10, 100, 0];
@@ -223,7 +221,7 @@ const compareTopic = async (bench, { databases = ['main'], setup, statements }, 
   }
 
   const compared = await compareDatabases(session);
-  expectNoDifferences([...differences, ...compared.differences].map((text) => text.slice(0, SHOWN_LENGTH * 4)));
+  expectNoDifferences([...differences, ...compared.differences].map((text) => text.slice(0, SHOWN_LENGTH)));
 };
 
 export const plannerStatisticsCases = createTopicCases({

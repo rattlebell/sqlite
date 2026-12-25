@@ -1,6 +1,7 @@
 import { expectAnswer } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
 import { findDamage, findDifferences, openPlannerSession, startDatabase } from '../../planner/sessions.mjs';
+import { statisticsOf } from '../../planner/sql-parts.mjs';
 
 // Statements that meet the lock of another connection, and once more behind it. The other one is a sqlite3 that has
 // both databases open and holds the same lock on each.
@@ -35,11 +36,10 @@ const compareBehindLocks = async (bench) =>
   await compareAll(['COMMIT', 'SELECT * FROM t']);
 
   // Behind a reader ANALYZE writes its rows, but cannot commit them.
-  const statistics = 'SELECT rowid, * FROM sqlite_stat1';
   await expectAnswer(holder, 'BEGIN; SELECT count(*) FROM main.t; SELECT count(*) FROM package.t;', '3\n3');
-  await compareAll(['ANALYZE', statistics]);
+  await compareAll(['ANALYZE', statisticsOf()]);
   await expectAnswer(holder, 'COMMIT;', '');
-  await compareAll(['ANALYZE', statistics]);
+  await compareAll(['ANALYZE', statisticsOf()]);
 
   expectNoDifferences([...differences, ...(await findDamage(session))]);
 };
