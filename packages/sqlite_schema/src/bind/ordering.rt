@@ -17,16 +17,14 @@ use crate::bind::function::aggregate_over;
 use crate::bind::literal::number_value;
 use crate::bind::query::{BoundPart, ExpandedCoreKind, ExpandedSelect, Nested};
 use crate::bind::star::ExpandedColumn;
-use crate::binder::{Binder, NameTarget, NamedResult, Place, Scope};
+use crate::binder::{Binder, LateFault, NameTarget, NamedResult, Place, Scope};
 use crate::bound::comparison::ValueType;
-use crate::bound::descent::Descent;
 use crate::bound::expression::{
     is_small, BoundCollation, BoundColumn, BoundExpression, BoundExpressionKind, BoundWindowCall, ExpressionCollation,
     SortOrder,
 };
 use crate::bound::likeness::Likeness;
 use crate::bound::query::{GroupTerm, OrderedValue, ResultOrder};
-use crate::definition::names::known_text;
 use crate::definition::table::ColumnIndex;
 use crate::error::name::{FunctionClass, NameFault};
 use crate::error::query::{OrderedClause, QueryFault};
@@ -58,23 +56,37 @@ impl<'a> Binder<'a> {
         columns: &[ExpandedColumn<'a>],
         has_one_row: bool,
     ) -> Nested<Vec<ResultOrder>> {
-        let (bound, mut own_fault) = self.bind_apart(|binder| binder.bind_order_terms(terms, columns));
+        let (bound, fault) = self.bind_apart(|binder| binder.bind_order_terms(terms, columns));
         let bound = bound?;
         if self.is_renaming() {
             return Ok(Vec::new());
         }
+        self.note_fault_of_order(fault, has_one_row);
+        let order_by = self.order_results(terms, bound)?;
+        // SQLite knows all collations before it computes a term. It goes on behind one that it cannot compute, and so
+        // shows the fault of the last one.
+        let computed = order_by.iter().rev().filter_map(|term| match &term.value {
+            OrderedValue::Expression(expression) => Some(expression),
+            OrderedValue::Result { .. } => None,
+        });
+        let ((), fault) = self.bind_apart(|binder| binder.check_ungrouped(computed));
+        self.note_fault_of_order(fault, has_one_row);
+        Ok(order_by)
+    }
+
+    /// Notes what is wrong with the value of a term of ORDER BY, as far as SQLite computes the terms.
+    fn note_fault_of_order(&mut self, mut fault: Option<LateFault>, has_one_row: bool) {
         if self.scopes.last().is_some_and(|scope| scope.has_window) {
             // SQLite computes the terms behind the windows, for however few rows, from copies, which lost their place.
-            if let Some(fault) = &mut own_fault {
+            if let Some(fault) = &mut fault {
                 if matches!(fault.error.kind, SchemaErrorKind::Name(NameFault::MisusedAggregate { .. })) {
                     fault.error.offset = None;
                 }
             }
         } else if has_one_row {
-            own_fault = self.fault_of_unread(own_fault);
+            fault = self.fault_of_unread(fault);
         }
-        self.note_behind(own_fault);
-        self.order_results(terms, bound)
+        self.note_behind(fault);
     }
 
     fn bind_order_terms(
@@ -87,7 +99,7 @@ impl<'a> Binder<'a> {
         for (place, term) in terms.iter().enumerate() {
             let written = without_collations(&term.expression);
             let named = match bare_name(written) {
-                Some(name) => self.scopes.last().and_then(|scope| result_with_alias(scope, name)),
+                Some(name) => self.scopes.last().and_then(|scope| scope.result_with_alias(name.text())),
                 None => None,
             };
             if let (Some(result), Some(name)) = (named, bare_name(written)) {
@@ -250,7 +262,7 @@ impl<'a> Binder<'a> {
             };
             let copied = result.filter(|_| is_collated).and_then(|result| self.results().get(result.position()));
             highest_copy = highest_copy.max(copied.map_or(0, |copied| copied.collated_height()));
-            has_aggregate |= is_marked && self.own_aggregate(expression.descent()).is_some();
+            has_aggregate |= is_marked && self.holds_own_aggregate(&expression);
             group_by.push((expression, result));
         }
         if has_aggregate {
@@ -261,7 +273,10 @@ impl<'a> Binder<'a> {
             let term = self.sort_term(expression, Direction::Ascending, None);
             GroupTerm { term, result }
         });
-        Ok(terms.collect())
+        let terms: Vec<GroupTerm> = terms.collect();
+        // As in ORDER BY, the collations go first and of several terms the last one counts.
+        self.check_ungrouped(terms.iter().rev().map(|group| &group.term.expression));
+        Ok(terms)
     }
 
     /// The result that a term of GROUP BY names by its number, with the collation of the term.
@@ -275,28 +290,27 @@ impl<'a> Binder<'a> {
         let Some(result) = results.get(result) else {
             return Err(out_of_range(OrderedClause::GroupBy, place, results.len()).into());
         };
-        let (expression, offset) = (result.expression.clone(), result.last_call);
+        let expression = result.expression.clone();
         self.charge_copy(&expression)?;
         let expression = self.copy_expression(&expression)?;
         if let Some(call) = misused_window(&expression) {
             // SQLite finds it only once it computes the groups.
-            let function = known_text(call.function.name());
+            let function = call.written.text.clone();
             let kind = NameFault::MisusedFunction { class: FunctionClass::Window, function }.into();
-            self.note_late_fault(SchemaError { kind, offset: call.offset });
+            self.note_late_fault(SchemaError { kind, offset: call.written.offset });
         }
         let Some(name) = added_collation(written) else {
             return Ok(expression);
         };
-        // SQLite finds it only where it writes the program of the term.
-        if let Some(function) = self.own_aggregate(expression.computed_descent()) {
-            self.note_late_fault(SchemaError { kind: NameFault::MisusedAggregate { function }.into(), offset });
-        }
+        let has_aggregate = self.holds_own_aggregate(&expression);
+        self.change_scope(|scope| scope.has_ungrouped_aggregate |= has_aggregate);
         Ok(expression.collated(self.collation(name)))
     }
 
-    /// The name of an aggregate among the parts of an expression that goes over the rows of the innermost query.
-    fn own_aggregate(&self, parts: Descent<'_>) -> Option<Text> {
-        aggregate_over(parts, self.scopes.last().and_then(|scope| scope.query))
+    /// Whether an aggregate over the rows of the innermost query stands in an expression.
+    fn holds_own_aggregate(&self, expression: &BoundExpression) -> bool {
+        let query = self.scopes.last().and_then(|scope| scope.query);
+        aggregate_over(expression.descent(), query).is_some()
     }
 
     /// The ORDER BY of a compound, each term of which has to be a result of one of its queries. The leftmost query that
@@ -372,7 +386,7 @@ impl<'a> Binder<'a> {
         columns: Option<&[ExpandedColumn<'a>]>,
     ) -> Result<(Scope, Option<usize>), SchemaError> {
         if let Some(name) = bare_name(written) {
-            if let Some(result) = result_with_alias(&scope, name) {
+            if let Some(result) = scope.result_with_alias(name.text()) {
                 self.note_star_name(name, star_target(&scope, columns.unwrap_or_default(), result));
                 return Ok((scope, Some(result)));
             }
@@ -511,12 +525,6 @@ fn misused_window(expression: &BoundExpression) -> Option<&BoundWindowCall> {
         open.extend(expression.operands().into_iter().rev().map(|operand| (operand, outside)));
     }
     misused
-}
-
-/// The first result with this alias. `resolveAsName`.
-fn result_with_alias(scope: &Scope, name: &Name) -> Option<usize> {
-    let is_named = |result: &NamedResult| result.alias.as_ref().is_some_and(|alias| alias.eq_ignore_case(name.text()));
-    scope.results.iter().position(is_named)
 }
 
 /// The column of a table that a result is, where a star gives it.

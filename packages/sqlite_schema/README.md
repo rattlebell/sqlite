@@ -130,18 +130,24 @@ What a planner does with a bound statement:
   counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
   argument whose virtual table SQLite asks for a function of its own.
 - `Numbering` gives new sources and queries their numbers, and `renew` copies a query so that it can stand beside the
-  first one, whose number `BoundQuery::original` keeps. `read_common_tables` says which common tables the copy reads
-  once more.
+  first one. `read_common_tables` says which common tables the copy reads once more.
+- `BoundQuery::original` is the number that EXPLAIN QUERY PLAN shows for a query. It is that of another one where SQLite
+  makes a copy: of what stands behind an alias, of the lists of a window with a name, and of a common table for each
+  time that it is read, but not within a view. `Numbering::renew` keeps it.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
-  decides an AND or an OR, `without_collations` what stands behind COLLATE, `without_marks` what stands behind COLLATE
-  and `likely` with its kin, and `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
+  decides an AND or an OR, `conjuncts` what the ANDs of a condition join, each of which SQLite writes a program for,
+  `without_collations` what stands behind COLLATE, `without_marks` what stands behind COLLATE and `likely` with its kin,
+  and `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
+- `BoundAggregate::written` and `BoundWindowCall::written` are the name of the function as the statement has it, with
+  its place, for the messages that name it.
 - `likeness_by` compares as `likeness` does and asks a rule of the planner for each pair of parts first. A `Likeness` as
   the answer settles the pair, such as `Same` for a parameter whose value is the constant of a partial index.
 - `BoundExpression::is_folded` marks a 0 or a 1 that the parser of SQLite has in place of a condition, such as
   `x IN ()`. Behind a plus or a minus, SQLite takes it for no number where it guesses how many rows `y = +0` keeps.
 - `BoundExpression::decides_nothing` marks a number that `computed_part` lets decide no AND and no OR, so that both
-  sides are computed. `prepare` gives it to the 0 or the 1 of a test for NULL in a WHERE over a column that is never
-  NULL. A planner gives it to the numbers in the ON of a LEFT JOIN that it turns into an inner join.
+  sides are computed. `prepare` gives it to a number with separators, such as `1_0`, and to the 0 or the 1 of a test for
+  NULL in a WHERE over a column that is never NULL. A planner gives it to the numbers in the ON of a LEFT JOIN that it
+  turns into an inner join.
 - `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
   an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
 - `BoundUpdate::changed` and `BoundUpsertUpdate::changed` are the `ChangedColumns`: which columns get a new value, the
@@ -375,7 +381,9 @@ limit. Beside them:
   in `EXISTS (SELECT (1, 2))`, in the ORDER BY of a query behind EXISTS, in `WHERE ((1, 2), 3) = ((1, 2), 3)`, or for a
   column that an INSERT names twice. So is a comparison by a collation that is not there, even where the planner finds
   the rows by their INTEGER PRIMARY KEY, and a RAISE outside a trigger in a column of a view that the query does not
-  read.
+  read. Beside a constant that decides an AND or an OR they are taken as in SQLite, but for an aggregate over the rows
+  of an INSERT, an UPDATE, a DELETE, or a RETURNING, as in `UPDATE t SET b = 1 WHERE (SELECT 0 AND count(t.a) FROM u)`,
+  and for one within an argument of another aggregate.
 - **A foreign key that names `sqlite_master`** hinders no change of the schema here. With `PRAGMA foreign_keys` on, SQLite
   refuses with `foreign key mismatch` each one that removes a row there or writes a column of the key.
 - **A fault that ADD COLUMN raises while it judges a row** keeps its message in a program that computes the check itself.
@@ -398,14 +406,14 @@ limit. Beside them:
   column that SQLite asks for a table read no more can be missing here, or there. SQLite also asks so for a view or a
   common table of which nothing is read, where it computes the rows apart; here only its query is asked for. Nor does
   SQLite ask for the query of `a IN (SELECT …)` where the planner looks into the table itself, for one that never runs,
-  as in `1 OR (SELECT …)`, nor for the functions in a constant row of VALUES behind the first one. It also asks for the
-  functions in the DEFAULT of a column that a statement reads, which reading never calls; here they are asked for where a
-  statement computes the DEFAULT. ADD COLUMN asks for its `PRAGMA quick_check` with the rest, and SQLite only as the
-  statement runs. Where the UPDATE of an INTEGER PRIMARY KEY is ignored, no foreign key is looked at for it, since it
-  keeps its value. For a column that the USING of a FULL JOIN shares, each table is asked for in its own database, where
-  SQLite names the database of the last one for all of them, and asks for none where that is a query. An alias in WHERE
-  asks once more for the column of a table that it stands for, as in SQLite, but not for that of a query beside a table,
-  as in `SELECT s.x AS z FROM (SELECT …) AS s, t WHERE z`.
+  as in `1 OR (SELECT …)` and in the ORDER BY of a single row, nor for the functions in a constant row of VALUES behind
+  the first one. It also asks for the functions in the DEFAULT of a column that a statement reads, which reading never
+  calls; here they are asked for where a statement computes the DEFAULT. ADD COLUMN asks for its `PRAGMA quick_check`
+  with the rest, and SQLite only as the statement runs. Where the UPDATE of an INTEGER PRIMARY KEY is ignored, no
+  foreign key is looked at for it, since it keeps its value. For a column that the USING of a FULL JOIN shares, each
+  table is asked for in its own database, where SQLite names the database of the last one for all of them, and asks for
+  none where that is a query. An alias in WHERE asks once more for the column of a table that it stands for, as in
+  SQLite, but not for that of a query beside a table, as in `SELECT s.x AS z FROM (SELECT …) AS s, t WHERE z`.
 - **A column that RETURNING may not read** is NULL where the authorizer answers `Ignore`, as in any other query. SQLite
   asks as well, and gives the value all the same.
 - **The depth of nested queries.** SQLite measures only in part how high the expressions are in a row value, in a FILTER,
