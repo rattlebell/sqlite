@@ -39,8 +39,6 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - The query of a `BoundView` holds the WHERE of the statement and so gives only the rows that this keeps. The `filter`
     of the `BoundUpdate` or the `BoundDelete` is asked once more over them. An UPDATE with a FROM clause has no query
     there.
-- build on `rattlebell__sqlite_btree` 0.2.0 (#52)
-  - `DatabaseSchema::read` takes a `Btree` of this version.
 - build on `rattlebell__sqlite_vm` 0.3.0 and `rattlebell__sqlite_functions` 0.3.0 (#24)
   - The functions and the virtual tables it takes in are those of these versions, whose `CallError` has an
     `Option<String>` as its `text`.
@@ -113,6 +111,19 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     names the columns, also before a statement runs.
   - The `value` of `BoundStatement::Pragma` is one `Text`, without quotes and with its minus, in place of a
     `PragmaValue`.
+- prepare a statement that runs within another one (#49)
+  - `Environment` owns its parts, each behind an `Arc`, and has no lifetime. To move over, put the functions, the
+    collations, the modules, and the authorizer behind an `Arc`, which asks each to be `Send + Sync`, and write
+    `Environment` in place of `Environment<'_>`. A connection that changes its functions puts the changed registry
+    behind a new `Arc`.
+  - `Environment` has the field `is_within_statement`, `false` for a statement of the application. With `true`, as for
+    the SQL of a virtual table, defensive mode keeps no shadow table from the statement. The read of the schema behind
+    a plan that a statement carried out takes `true` too.
+  - `Environment` has the field `text`, the `TextSettings` of `sqlite_vm`: what the SQL of a virtual table may use, as
+    its module says. The default is what a statement of the application may.
+  - `DatabaseSchema::read` and `ReadError` are gone, and with them the dependency on `rattlebell__sqlite_btree`. To move
+    over, read the header and the rows of the schema table by a program of the machine, collect the rows in
+    `SchemaRows`, and hand both to `DatabaseSchema::from_rows`.
 
 ### Features
 
@@ -122,6 +133,11 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundExpression::likeness_by` compares two expressions as `likeness` does, by a rule of the caller that can answer
     for a pair of parts with a `Likeness`.
   - `BoundTable::column` gives a column of a table as an expression over a row, with its type and its collation.
+- prepare a statement that runs within another one (#49)
+  - `Environment::is_same` tells whether what was prepared under one environment still holds under another.
+  - `SchemaRows` collects the rows of a schema table that a program reads, and refuses more than the database can hold.
+    `SchemaHeader::empty` is the header of a database without a page.
+  - `DatabaseSchema::opened` gives the `OpenDatabase` that the schema is of.
 - complete what a planner asks of a statement (#32)
   - The statement VACUUM holds the trees and the rows that the new database gets, and the tables to copy, in the order of
     SQLite.
@@ -166,6 +182,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     is taken and changes nothing, as in SQLite. It was refused with `no such collation sequence: `.
   - ANALYZE and REINDEX have the tables of a database in the order in which SQLite goes through them, that of its hash
     table, and ask the authorizer in it. They came in the order of the schema.
+- prepare a statement that runs within another one (#49)
+  - VACUUM of a database in a format below 4 is taken where the row of a view or a trigger is damaged, which was read
+    past under `writable_schema`, also once that is off again. SQLite copies these rows unread.
+  - Such a VACUUM is taken in defensive mode too where a trigger of a shadow table is there from before the mode.
 - complete what a planner asks of a statement (#32)
   - DROP TABLE deletes the rows first also where the only foreign key that names the table cannot be bound, so
     `ImplicitDelete::needs_open_violation` is false there.
