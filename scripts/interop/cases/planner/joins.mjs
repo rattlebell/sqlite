@@ -398,8 +398,19 @@ const equivalences = {
     'CREATE TABLE f(p INT, q INT, r)',
     'CREATE INDEX fp ON f(p)',
     'INSERT INTO f VALUES (1, 1, 1), (2, 2, 2), (3, 2, 3), (NULL, 2, 4)',
+    'CREATE TABLE g(s TEXT, t TEXT COLLATE nocase)',
+    "INSERT INTO g VALUES ('x', 'x'), ('X', 'X'), ('q', 'Q')",
+    'CREATE TABLE h(s TEXT, t TEXT COLLATE nocase)',
+    "INSERT INTO h VALUES ('x', 'X'), ('X', 'x')",
   ],
   statements: [
+    // What follows compares by the collation of its own column, and by that of the value where the value came first.
+    ...["n = 'X'", "'X' = n", "n IS 'X'", "n IN ('X', 'q')", "(n = 'X' OR n = 'q')", "+n = 'X'"].map((condition) =>
+      `SELECT h.s COLLATE nocase AS n, g.s FROM g CROSS JOIN h WHERE g.s = h.s AND ${condition}`),
+    ...['h.s = a.t', 'a.t = h.s', 'h.s = a.s', 'h.s IN (a.t)', 'a.t IS h.s'].map((condition) =>
+      `SELECT * FROM h AS a CROSS JOIN g CROSS JOIN h WHERE g.s = h.s AND ${condition}`),
+    ...['h.t = a.s', 'a.s = h.t', 'h.t IN (a.s)'].map((condition) =>
+      `SELECT * FROM h AS a CROSS JOIN g CROSS JOIN h WHERE h.t = g.t AND ${condition}`),
     'SELECT * FROM e, f WHERE e.p = f.p AND f.p = 2',
     'SELECT * FROM e, f WHERE e.p = f.p AND e.p = 2',
     'SELECT * FROM e CROSS JOIN f WHERE e.p = f.p AND f.p = 2',
