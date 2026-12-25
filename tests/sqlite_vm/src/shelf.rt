@@ -1,6 +1,6 @@
-//! A module whose tables have their rows in memory and do in a call what a test has them do. It keeps nothing in the
-//! database, so a table of it needs no `CREATE`. Every test that needs a virtual table without shadow tables has one of
-//! it.
+//! A module whose tables have their rows in memory and do in a call what a test has them do. By itself it keeps nothing
+//! in the database, so a table of it needs no `CREATE`, unless a test gives it a job for the life of its tables. Every
+//! test that needs a virtual table without shadow tables of its own has one of it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -8,15 +8,34 @@ use std::sync::Arc;
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_vm::{
     CallError, ColumnDeclaration, ColumnUse, ConflictResolution, ConnectedTable, ConstructorCall, Creation,
-    FilterCall, HostStatement, IndexPlan, IndexQuestion, Module, SubtypedValue, Table, TableChange, TableDeclaration,
-    TableScan, TableWriter, VirtualTable,
+    FilterCall, HostStatement, IndexPlan, IndexQuestion, Module, SubtypedValue, Table, TableChange, TableCreator,
+    TableDeclaration, TableScan, TableWriter, VirtualTable,
 };
+
+/// What happens to a table that a `CREATE` made.
+pub enum Life<'a> {
+    /// It is made, before it is connected.
+    Create(&'a ConstructorCall<'a>),
+    /// It gets this name.
+    Rename(&'a str),
+    Destroy,
+}
 
 type OnConnect = dyn Fn(&ConstructorCall<'_>, &mut dyn HostStatement) -> Result<(), CallError> + Send + Sync;
 type OnPlan = dyn Fn(&IndexQuestion) -> Result<Option<IndexPlan>, CallError> + Send + Sync;
 type OnFilter = dyn Fn(&mut FilterCall<'_>, &mut dyn HostStatement) -> Result<(), CallError> + Send + Sync;
 type OnRow = dyn Fn(&str, usize) -> Result<(), CallError> + Send + Sync;
-type OnUpdate = dyn Fn(&TableChange<'_>) + Send + Sync;
+type OnUpdate = dyn Fn(&TableChange<'_>, &mut dyn HostStatement) -> Result<(), CallError> + Send + Sync;
+type OnLife = dyn Fn(Life<'_>, &mut dyn HostStatement) -> Result<(), CallError> + Send + Sync;
+
+/// What a `CREATE` does with the module, as `Creation` says it.
+#[derive(Clone)]
+enum ShelfCreation {
+    Never,
+    Connects,
+    /// It does this job, as a rename and the end of the table do.
+    Creates(Arc<OnLife>),
+}
 
 /// The module and its table in one. A copy stands for the same one.
 #[derive(Clone)]
@@ -25,7 +44,7 @@ pub struct Shelf {
     rows: Arc<Vec<Vec<SubtypedValue>>>,
     /// The columns of its primary key where it has no rowid.
     key: Option<Vec<usize>>,
-    creation: Creation<'static>,
+    creation: ShelfCreation,
     on_connect: Arc<OnConnect>,
     on_plan: Arc<OnPlan>,
     on_filter: Arc<OnFilter>,
@@ -43,12 +62,12 @@ impl Shelf {
             column_count,
             rows: Arc::new(rows),
             key: None,
-            creation: Creation::Connects,
+            creation: ShelfCreation::Connects,
             on_connect: Arc::new(|_, _| Ok(())),
             on_plan: Arc::new(|_| Ok(Some(IndexPlan::default()))),
             on_filter: Arc::new(|_, _| Ok(())),
             on_row: Arc::new(|_, _| Ok(())),
-            on_update: Arc::new(|_| {}),
+            on_update: Arc::new(|_, _| Ok(())),
             is_writable: Arc::new(AtomicBool::new(false)),
             faults: None,
         }
@@ -84,8 +103,19 @@ impl Shelf {
     }
 
     /// The same one, which can be written and hands each change to `job` alone.
-    pub fn on_update(self, job: impl Fn(&TableChange<'_>) + Send + Sync + 'static) -> Shelf {
+    pub fn on_update(
+        self,
+        job: impl Fn(&TableChange<'_>, &mut dyn HostStatement) -> Result<(), CallError> + Send + Sync + 'static,
+    ) -> Shelf {
         Shelf { on_update: Arc::new(job), is_writable: Arc::new(AtomicBool::new(true)), ..self }
+    }
+
+    /// The same one, whose tables come from a `CREATE` alone. It does `job` as one is made, renamed, and destroyed.
+    pub fn on_life(
+        self,
+        job: impl Fn(Life<'_>, &mut dyn HostStatement) -> Result<(), CallError> + Send + Sync + 'static,
+    ) -> Shelf {
+        Shelf { creation: ShelfCreation::Creates(Arc::new(job)), ..self }
     }
 
     /// The same one, whose check finds `faults`.
@@ -100,7 +130,7 @@ impl Shelf {
 
     /// The same one, which has its eponymous table alone.
     pub fn without_creation(self) -> Shelf {
-        Shelf { creation: Creation::Never, ..self }
+        Shelf { creation: ShelfCreation::Never, ..self }
     }
 
     /// The table it has without a `CREATE`.
@@ -111,6 +141,13 @@ impl Shelf {
     /// The table that a `CREATE` in `database` calls `name`.
     pub fn named(self, database: &str, name: &str) -> Arc<VirtualTable> {
         Arc::new(VirtualTable::new(Arc::new(self), database, name, Vec::new()))
+    }
+
+    fn live(&self, life: Life<'_>, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        match &self.creation {
+            ShelfCreation::Creates(job) => job(life, host),
+            ShelfCreation::Never | ShelfCreation::Connects => Ok(()),
+        }
     }
 }
 
@@ -135,7 +172,23 @@ impl Module for Shelf {
     }
 
     fn creation(&self) -> Creation<'_> {
-        self.creation
+        match self.creation {
+            ShelfCreation::Never => Creation::Never,
+            ShelfCreation::Connects => Creation::Connects,
+            ShelfCreation::Creates(_) => Creation::Creates(self),
+        }
+    }
+
+    /// It keeps no table by itself, but a test can make one that would be its own.
+    fn is_shadow_name(&self, suffix: &str) -> bool {
+        suffix.eq_ignore_ascii_case("kept")
+    }
+}
+
+impl TableCreator for Shelf {
+    fn create(&self, call: &ConstructorCall<'_>, host: &mut dyn HostStatement) -> Result<ConnectedTable, CallError> {
+        self.live(Life::Create(call), host)?;
+        self.connect(call, host)
     }
 }
 
@@ -152,6 +205,14 @@ impl Table for Shelf {
         if self.is_writable.load(Ordering::Relaxed) { Some(self) } else { None }
     }
 
+    fn rename(&self, name: &str, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        self.live(Life::Rename(name), host)
+    }
+
+    fn destroy(&self, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        self.live(Life::Destroy, host)
+    }
+
     fn check_integrity(&self, _is_quick: bool, _host: &mut dyn HostStatement) -> Result<Option<String>, CallError> {
         Ok(self.faults.map(str::to_string))
     }
@@ -162,10 +223,9 @@ impl TableWriter for Shelf {
         &self,
         change: &TableChange<'_>,
         _resolution: ConflictResolution,
-        _host: &mut dyn HostStatement,
+        host: &mut dyn HostStatement,
     ) -> Result<Option<i64>, CallError> {
-        (self.on_update)(change);
-        Ok(None)
+        (self.on_update)(change, host).map(|()| None)
     }
 }
 
