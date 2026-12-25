@@ -31,7 +31,7 @@ use sqlite_test_support::files::read_file;
 use sqlite_test_support::pages::in_encoding;
 use sqlite_vm_tests::support::{define_change, integers, run_on, Rows};
 
-use compiler::{changed_schemas, CompileFailure, Compiler, Effects, Run, SchemaReading};
+use compiler::{CompileFailure, Compiler, Run};
 pub use modules::{ConnectedModules, SharedModule};
 use vacuum::DatabaseFile;
 
@@ -75,6 +75,11 @@ impl Failure {
     fn unsupported(what: impl Display) -> Failure {
         let message = format!("this connection does not take {}", what);
         Failure { stage: FailureStage::Unsupported, offset: None, code: None, message }
+    }
+
+    /// Whether the statement did nothing, since it was prepared under another schema.
+    fn is_outdated(&self) -> bool {
+        self.code == Some(VmError::SchemaChanged.code().number())
     }
 }
 
@@ -130,6 +135,17 @@ pub struct Answer {
 struct ReadyStatement {
     compiled: CompiledStatement,
     effects: Effects,
+}
+
+/// What a statement does, as far as that matters behind it.
+#[derive(Debug, Clone, Default)]
+struct Effects {
+    /// Whether it reads or writes a database.
+    uses_databases: bool,
+    /// Whether it is an ALTER TABLE of a table of the main database.
+    alters_main: bool,
+    /// Whether it takes back changes of the transaction, which can be some of the schema.
+    rolls_back: bool,
 }
 
 pub struct PlannedConnection {
@@ -352,10 +368,7 @@ impl PlannedConnection {
             let Some(statement) = statement else { return Ok(tail) };
             let ready = self.make_ready(&statement)?;
             match self.carry_out(ready, parameters, rows) {
-                Err(failure) if failure.code == Some(VmError::SchemaChanged.code().number()) => {
-                    let named = statement.databases.iter().map(|used| used.database);
-                    self.with_compiler(|compiler, run| compiler.read_old_among(named, run))?;
-                }
+                Err(failure) if failure.is_outdated() => {}
                 Err(failure) => return Err(failure),
                 Ok(()) => return Ok(tail),
             }
@@ -372,7 +385,6 @@ impl PlannedConnection {
     fn make_ready(&self, statement: &PreparedStatement) -> Result<ReadyStatement, Failure> {
         let effects = Effects {
             uses_databases: !statement.databases.is_empty(),
-            changed_schemas: changed_schemas(&statement.kind),
             // Only ALTER TABLE changes a row of the schema table that is there.
             alters_main: matches!(&statement.kind, BoundStatement::Schema(plan) if plan
                 .databases
@@ -391,11 +403,14 @@ impl PlannedConnection {
             CompiledStatement::Program(program) => {
                 self.run_statement(Arc::new(program), ready.effects, parameters, rows)
             }
-            CompiledStatement::Task(task) => self.carry_out_task(task, parameters, rows),
+            CompiledStatement::Task(task) => {
+                let done = self.carry_out_task(task, parameters, rows);
+                self.read_changed_schemas(done, false)
+            }
         }
     }
 
-    /// Runs the program of a statement, and reads the schemas again where that needs it.
+    /// Runs the program of a statement, and reads the schemas that it changed.
     fn run_statement(
         &mut self,
         program: Arc<Program>,
@@ -404,18 +419,30 @@ impl PlannedConnection {
         rows: &mut Rows,
     ) -> Result<(), Failure> {
         let was_in_transaction = self.is_in_transaction();
-        self.compiler.begin_statement(&effects);
         let done = self.run_program(program, parameters, rows);
         // `sqlite3VdbeHalt` in `vdbeaux.c`, for a statement that opened a database or ended a transaction.
         if !self.is_in_transaction() && (was_in_transaction || effects.uses_databases) {
             self.schema().settings.defers_foreign_keys = false;
         }
-        let reading = self.compiler.end_statement(&effects, done.is_ok(), self.is_in_transaction());
-        let read = self.with_compiler(|compiler, run| match reading {
-            SchemaReading::OwnChange(databases) => compiler.read_own_change(databases, run),
-            SchemaReading::Whole(databases) => compiler.read_anew(databases, run),
-        });
-        done.and(read)
+        // A failure can end the transaction too.
+        let is_ended_by_failure = done.is_err() && was_in_transaction && !self.is_in_transaction();
+        let is_whole = effects.rolls_back || is_ended_by_failure || (done.is_ok() && effects.alters_main);
+        self.read_changed_schemas(done, is_whole)
+    }
+
+    /// Reads anew the schemas that the machine names behind a statement, and answers what came of the statement and of
+    /// that. It `is_whole` where SQLite reads the whole schema, and not the new rows alone as behind an own CREATE or
+    /// DROP.
+    fn read_changed_schemas(&mut self, done: Result<(), Failure>, is_whole: bool) -> Result<(), Failure> {
+        let changed = self.machine.take_changed_schemas();
+        // One that is outdated did nothing yet, so what is wrong with the schema counts.
+        let is_outdated = matches!(&done, Err(failure) if failure.is_outdated());
+        let reads_format = !changed.is_empty() && (is_whole || is_outdated);
+        let read = self.with_compiler(|compiler, run| compiler.read_each(changed, run));
+        if reads_format {
+            self.compiler.keep_newest_format();
+        }
+        if is_outdated { read.and(done) } else { done.and(read) }
     }
 
     /// Runs a program to its end. The rows it gave before a failure stay.
@@ -430,7 +457,9 @@ impl PlannedConnection {
         Ok(rows)
     }
 
+    /// Reads every schema anew, those that the machine would name among them.
     fn read_schemas(&mut self) -> Result<(), Failure> {
+        self.machine.take_changed_schemas();
         self.with_compiler(|compiler, run| compiler.read_schemas(run))
     }
 

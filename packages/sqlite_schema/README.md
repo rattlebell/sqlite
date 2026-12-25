@@ -213,9 +213,11 @@ parts of a tree. `Environment` holds traits.
 
 ## What the packages above can rest on
 
-- **When a schema is old.** A schema belongs to one cookie. A program names the cookie of each database in
-  `PreparedStatement::databases`; where the machine finds another one, the caller reads the schema again, puts it into
-  the catalog with `replace`, and prepares the statement anew. `DatabaseSchema::is_current` compares.
+- **When a schema is old.** A program names the cookie of each database in `PreparedStatement::databases`; where the
+  machine finds another one, the caller reads the schema again, puts it into the catalog with `replace`, and prepares
+  the statement anew. `DatabaseSchema::is_current` compares. The same cookie is no proof, since a change that is undone
+  takes it back: which schemas to read again behind a statement says `Machine::take_changed_schemas` of
+  [`rattlebell__sqlite_vm`](../sqlite_vm/README.md).
 - **No name is left to look up.** A column is a `SourceId` with a place in the table, a star is written out, a view and
   a common table are queries, and an operator that is a function, such as LIKE or `->`, is a call. `likeness` takes
   `x LIKE y` and `like(y, x)` for the same, as SQLite does. `CommonTableId` and `RowProgramId` are places in the lists
