@@ -1,17 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { stat } from 'node:fs/promises';
 
-import { askForValue, expectAnswer, expectText, loadFile } from '../bench.mjs';
+import { expectAnswer, expectHalfWritten, expectText, loadFile, loadFileSize } from '../bench.mjs';
 import { expectNoDifferences } from '../differences.mjs';
+import { findDatabaseDifferences, findFileDifferences, loadDatabaseQueries } from '../planner/databases.mjs';
 import {
-  findDatabaseDifferences, findFileDifferences, loadDatabaseQueries, openInspectedSession,
-} from '../planner/databases.mjs';
-import {
-  askSqlite, compareStatement, openSqliteFile, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
+  askPackage, askSqlite, compareStatement, openSession, openSessionFiles, openSqliteFile, PACKAGE_DATABASE,
+  SQLITE_DATABASE, startDatabase,
 } from '../planner/sessions.mjs';
-import { statementToHex } from '../syntax/questions.mjs';
-import { reopenSession } from './sessions.mjs';
+import { buildNumbers } from '../planner/sql-parts.mjs';
 
 // A program that is killed within a transaction, and what sqlite3 and the package find behind it, each in a copy of the
 // files as they were left.
@@ -19,14 +15,12 @@ import { reopenSession } from './sessions.mjs';
 // Small enough that a transaction writes pages before its commit.
 const CACHED_PAGES = 4;
 
-const ROWS = 'WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 400)';
-
 const setup = [
   'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)',
   'CREATE INDEX i ON t(b)',
   'CREATE TABLE keyed(a PRIMARY KEY, b) WITHOUT ROWID',
-  `${ROWS} INSERT INTO t SELECT i, i * 7919 % 401, 'text ' || i || hex(zeroblob(400)) FROM n`,
-  `${ROWS} INSERT INTO keyed SELECT 'key ' || i, i FROM n`,
+  `${buildNumbers(400)} INSERT INTO t SELECT i, i * 7919 % 401, 'text ' || i || hex(zeroblob(400)) FROM n`,
+  `${buildNumbers(400)} INSERT INTO keyed SELECT 'key ' || i, i FROM n`,
 ];
 
 // These stay, and each of the ones behind them goes with the program. They free pages, take new ones, and change the
@@ -61,7 +55,8 @@ const startPackageVictim = async (bench, { pageSize }) =>
     program: program,
     run: async (statement) =>
     {
-      assert.equal(await askForValue(program, `run ${statementToHex(statement)}`), 'rows ', statement);
+      const answer = await askPackage({ packageProgram: program }, statement);
+      assert.deepEqual(answer, { rows: [], failure: null }, statement);
     },
   };
 };
@@ -79,8 +74,6 @@ export const victims = [
   { name: 'sqlite3', start: startSqliteVictim },
 ];
 
-const measureFile = async (path) => (existsSync(path) ? (await stat(path)).size : 0);
-
 // The rows of every table, one line for each query, as sqlite3 reads them.
 const loadRows = async (session) =>
 {
@@ -96,23 +89,9 @@ const loadRows = async (session) =>
   return lines.join('\n');
 };
 
-// The kill has to hit a transaction that has written already, else there is nothing to undo.
-const expectHalfWritten = async (bench, { isWalMode, databaseBefore, logSizeBefore }) =>
-{
-  if (isWalMode)
-  {
-    assert.ok((await measureFile(bench.walPath)) > logSizeBefore, 'the log grew within the transaction');
-
-    return;
-  }
-
-  assert.notEqual(await loadFile(bench.databasePath), databaseBefore, 'the pages of the file after the kill');
-  assert.notEqual(await measureFile(bench.journalPath), 0, 'the bytes of the journal after the kill');
-};
-
 export const checkCrash = async (bench, { victim, isWalMode, layout }) =>
 {
-  const session = await openInspectedSession(bench, 'connection');
+  const session = await openSession(bench, 'connection');
   await startDatabase(session, { ...layout, isWalMode: isWalMode, setup: setup });
   // A file in WAL mode has to be free for the package.
   await openSqliteFile(session.sqlite, ':memory:');
@@ -130,11 +109,8 @@ export const checkCrash = async (bench, { victim, isWalMode, layout }) =>
   await openSqliteFile(session.sqlite, 'committed.db');
   const rowsBefore = await loadRows(session);
   await openSqliteFile(session.sqlite, ':memory:');
-  const before = {
-    isWalMode: isWalMode,
-    databaseBefore: await loadFile(bench.databasePath),
-    logSizeBefore: await measureFile(bench.walPath),
-  };
+  const fileBefore = await loadFile(bench.databasePath);
+  const logSizeBefore = await loadFileSize(bench.walPath);
 
   for (const statement of lost)
   {
@@ -142,18 +118,26 @@ export const checkCrash = async (bench, { victim, isWalMode, layout }) =>
   }
 
   await program.kill();
-  await expectHalfWritten(bench, before);
+
+  if (isWalMode)
+  {
+    // The file stays as it was here, so the log has to show that the transaction wrote.
+    assert.ok((await loadFileSize(bench.walPath)) > logSizeBefore, 'the log grew within the transaction');
+  }
+  else
+  {
+    await expectHalfWritten(bench, fileBefore);
+  }
 
   await expectAnswer(session.packageProgram, 'open -', 'ok');
   await bench.copyDatabase(PACKAGE_DATABASE);
-  await reopenSession(session);
+  await openSessionFiles(session);
   expectText(await loadRows(session), rowsBefore, 'the rows behind the kill');
   expectNoDifferences(await findDatabaseDifferences(session, 'main'));
 
   // Both go on with what they recovered, and leave whole files.
   const { differences } = await compareStatement(session, 'DELETE FROM t WHERE a > 100');
   expectNoDifferences([...differences, ...(await findDatabaseDifferences(session, 'main'))]);
-  await openSqliteFile(session.sqlite, ':memory:');
-  await expectAnswer(session.packageProgram, 'open -', 'ok');
+  await openSessionFiles(session, { sqliteFile: ':memory:', packageFile: '-' });
   expectNoDifferences(await findFileDifferences(session));
 };

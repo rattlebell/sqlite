@@ -1,6 +1,7 @@
 import { takeTurnsOverLogs, takeTurnsWhileOpen } from '../../connection/turns.mjs';
 import { buildLayouts, encodings, formatLayout, pageSizes } from '../../layouts.mjs';
 import { seedShift } from '../../planner/random-sessions.mjs';
+import { buildNumbers } from '../../planner/sql-parts.mjs';
 import { createSeedCases } from '../../topics.mjs';
 
 // The package and sqlite3 work in turns on one file, over a file of each page size, encoding, and auto-vacuum mode.
@@ -11,8 +12,7 @@ const STATEMENT_COUNT = 8;
 // More than one page of each size, so that the turns free pages and take them again.
 const setup = [
   'CREATE TABLE a(a INTEGER PRIMARY KEY, b, "c d" TEXT)',
-  "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 300) "
-    + "INSERT INTO a SELECT i, i * 7919 % 301, 'text ' || i || hex(zeroblob(150)) FROM n",
+  `${buildNumbers(300)} INSERT INTO a SELECT i, i * 7919 % 301, 'text ' || i || hex(zeroblob(150)) FROM n`,
   'CREATE INDEX i1 ON a(b, "c d")',
 ];
 

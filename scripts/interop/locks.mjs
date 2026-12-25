@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 
 import { isSqliteBusy } from './bench.mjs';
-import { expectNotes, OLD_TEXT } from './notes.mjs';
+import { createWalNotes } from './logs.mjs';
+import { createNotes, expectNotes, OLD_TEXT } from './notes.mjs';
 
 // Two parties over one file with notes, one of them sqlite3, and what each lock of the one lets the other do.
 //
@@ -13,6 +14,8 @@ import { expectNotes, OLD_TEXT } from './notes.mjs';
 export const BUSY = 'busy';
 export const DONE = 'done';
 
+const WAL_PAGE_SIZE = 1024;
+
 const begins = {
   // BEGIN alone takes no lock before the first read.
   shared: 'BEGIN; SELECT id FROM note WHERE id = 0;',
@@ -21,10 +24,10 @@ const begins = {
 };
 
 // A party that works by SQL. ask runs statements and gives BUSY, DONE, or their one value. The version is what the
-// query readsVersion gives and what the statement of writeVersion(version) changes.
-export const createSqlParty = ({ name, ask, finish, readsVersion, writeVersion }) =>
+// query versionQuery gives and what the statement of writeVersion(version) changes.
+export const createSqlParty = ({ name, ask, finish, versionQuery, writeVersion }) =>
 {
-  const read = () => ask(readsVersion);
+  const read = () => ask(versionQuery);
   const change = (version) => ask(writeVersion(version));
 
   return {
@@ -40,7 +43,7 @@ export const createSqlParty = ({ name, ask, finish, readsVersion, writeVersion }
   };
 };
 
-export const createSqliteParty = (bench, versionSql) =>
+const createSqliteParty =(bench, versionSql) =>
 {
   const sqlite = bench.startSqlite();
 
@@ -160,45 +163,33 @@ const checkWalLock = async (bench, holder, other) =>
   await expectNotes(bench.startSqlite(), OLD_TEXT);
 };
 
-// A case for each lock that either party holds. packageParty is how the names of the cases call the party of the
-// package. createParties(bench, isWalMode) makes the notes, in WAL mode or not, and gives the party of the package and
-// the one of sqlite3.
-export const createLockCases = ({ subject, packageParty, createParties }) =>
+// A case for each lock that either party holds, over notes. packageParty is how the names of the cases call the party
+// of the package, which createPackageParty(bench) starts once the notes are there. versionSql has the versionQuery and
+// the writeVersion of createSqlParty for sqlite3.
+export const createLockCases = ({ subject, packageParty, createPackageParty, versionSql }) =>
 {
+  const startParties = async (bench) => [await createPackageParty(bench), createSqliteParty(bench, versionSql)];
+  const sides = [
+    { holder: packageParty, other: 'sqlite3', toHolderFirst: (parties) => parties },
+    { holder: 'sqlite3', other: packageParty, toHolderFirst: (parties) => parties.toReversed() },
+  ];
+
   return [
-    ...Object.keys(lockChecks).flatMap((lock) => [
-      {
-        name: `${subject}: ${packageParty} holds ${lock} beside sqlite3`,
-        run: async (bench) =>
-        {
-          const [ofPackage, sqlite] = await createParties(bench, false);
-          await checkLock(lock, ofPackage, sqlite);
-        },
-      },
-      {
-        name: `${subject}: sqlite3 holds ${lock} beside ${packageParty}`,
-        run: async (bench) =>
-        {
-          const [ofPackage, sqlite] = await createParties(bench, false);
-          await checkLock(lock, sqlite, ofPackage);
-        },
-      },
-    ]),
-    {
-      name: `${subject}: ${packageParty} keeps sqlite3 out in WAL mode`,
+    ...Object.keys(lockChecks).flatMap((lock) => sides.map(({ holder, other, toHolderFirst }) => ({
+      name: `${subject}: ${holder} holds ${lock} beside ${other}`,
       run: async (bench) =>
       {
-        const [ofPackage, sqlite] = await createParties(bench, true);
-        await checkWalLock(bench, ofPackage, sqlite);
+        await createNotes(bench.startSqlite());
+        await checkLock(lock, ...toHolderFirst(await startParties(bench)));
       },
-    },
-    {
-      name: `${subject}: sqlite3 keeps ${packageParty} out in WAL mode`,
+    }))),
+    ...sides.map(({ holder, other, toHolderFirst }) => ({
+      name: `${subject}: ${holder} keeps ${other} out in WAL mode`,
       run: async (bench) =>
       {
-        const [ofPackage, sqlite] = await createParties(bench, true);
-        await checkWalLock(bench, sqlite, ofPackage);
+        await createWalNotes(bench, WAL_PAGE_SIZE);
+        await checkWalLock(bench, ...toHolderFirst(await startParties(bench)));
       },
-    },
+    })),
   ];
 };

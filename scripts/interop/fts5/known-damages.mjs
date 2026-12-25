@@ -1,3 +1,4 @@
+import { buildNumbers } from '../planner/sql-parts.mjs';
 import { createCommandWriter } from './commands.mjs';
 
 // Damaged databases after those that SQL writes in fts5corrupt*.test in the sources of SQLite, some of them smaller
@@ -22,8 +23,7 @@ const insertTexts = (...texts) => texts.map((text) => `INSERT INTO t VALUES('${t
 
 const insertRows = (count, text) =>
 {
-  return `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < ${count})
-    INSERT INTO t(rowid, x) SELECT i, ${text} FROM n`;
+  return `${buildNumbers(count)} INSERT INTO t(rowid, x) SELECT i, ${text} FROM n`;
 };
 
 const writeBlock = (block, where = `id = ${FIRST_LEAF}`) =>
@@ -81,7 +81,7 @@ const spreadWords = "printf('xa%d xb%d xa xb%d', i % 5, i * 7 % 5, i)";
 
 // The levels of the doclist index of leaf 1 above its lowest one, of which only the highest says that it is that.
 const writeIndexLevels = (count) => `INSERT INTO t_data(id, block)
-  WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < ${count})
+  ${buildNumbers(count)}
   SELECT 206158430209 + i * 2147483648, iif(i = ${count}, x'000101', x'010101') FROM n`;
 
 const structureWith = (hex) => writeBlock(`x'${hex}'`, 'id = 10');

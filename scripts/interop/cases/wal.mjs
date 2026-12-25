@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { stat } from 'node:fs/promises';
 
 import {
   expectAnswer,
@@ -9,6 +8,7 @@ import {
   expectText,
   loadFile,
   loadFilePages,
+  loadFileSize,
   loadPagerPages,
   NO_FILE,
 } from '../bench.mjs';
@@ -20,7 +20,6 @@ import {
   createWalNotes,
   expectWholeFile,
   FRAME_HEADER_LENGTH,
-  loadLogSize,
   LOG_HEADER_LENGTH,
   startSqliteOnCopy,
 } from '../logs.mjs';
@@ -166,7 +165,7 @@ const expectSameCheckpoint = async (params) =>
   const answer = await sqlite.ask(`PRAGMA wal_checkpoint(${mode});`);
   await expectAnswer(pager, `checkpoint ${mode}`, `ok ${answer}`);
   await expectFilePages(bench, PAGE_SIZE, await loadFilePages(copy, PAGE_SIZE));
-  assert.equal(await loadLogSize(bench), await loadLogSize(copy), 'the bytes of the log');
+  assert.equal(await loadFileSize(bench.walPath), await loadFileSize(copy.walPath),'the bytes of the log');
 };
 
 // Both begin with the same files, and give the same answers and leave the same pages: at first, at once again, and
@@ -195,12 +194,12 @@ const checkShrinkingCheckpoint = async (bench) =>
   const writer = await createSqliteWriter(bench);
   await expectAnswer(writer.program, 'DELETE FROM note WHERE id > 20; VACUUM;', '');
   await writer.program.kill();
-  const sizeBefore = (await stat(bench.databasePath)).size;
+  const sizeBefore = await loadFileSize(bench.databasePath);
 
   const { copy, sqlite } = await startSqliteOnCopy(bench);
   const pager = await bench.startPager();
   await expectSameCheckpoint({ bench: bench, copy: copy, pager: pager, sqlite: sqlite, mode: 'passive' });
-  assert.ok((await stat(bench.databasePath)).size < sizeBefore, 'the file is smaller');
+  assert.ok((await loadFileSize(bench.databasePath)) < sizeBefore, 'the file is smaller');
 };
 
 const checkAutoCheckpoint = async (bench) =>
@@ -211,7 +210,8 @@ const checkAutoCheckpoint = async (bench) =>
   await commitText(writer, NEW_TEXT);
   await expectFilePages(bench, PAGE_SIZE, pagesBefore);
 
-  const frameCount = ((await loadLogSize(bench)) - LOG_HEADER_LENGTH) / (FRAME_HEADER_LENGTH + PAGE_SIZE);
+  const logSize = await loadFileSize(bench.walPath);
+  const frameCount = (logSize - LOG_HEADER_LENGTH) / (FRAME_HEADER_LENGTH + PAGE_SIZE);
   await expectAnswer(writer.program, `change auto_checkpoint_frames ${frameCount + 2}`, 'ok');
   await writer.setVersionAlone(6);
   await expectFilePages(bench, PAGE_SIZE, pagesBefore);

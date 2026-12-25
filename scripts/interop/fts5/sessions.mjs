@@ -1,7 +1,6 @@
-import { expectAnswer } from '../bench.mjs';
 import { expectNoDifferences } from '../differences.mjs';
 import {
-  findDamage, findDifferences, openSession, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
+  findDamage, findDifferences, openSession, openSessionFiles, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
 } from '../planner/sessions.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 import { decodeReal } from '../values.mjs';
@@ -52,14 +51,7 @@ export const openSearchSession = async (bench, options) =>
   return session;
 };
 
-// Has each side go on in the file that the other one wrote, or back in its own.
-const exchangeFiles = async ({ sqlite, packageProgram }, isBack) =>
-{
-  const [sqliteFile, packageFile] =
-    isBack ? [SQLITE_DATABASE, PACKAGE_DATABASE] : [PACKAGE_DATABASE, SQLITE_DATABASE];
-  await expectAnswer(sqlite, `.open ${sqliteFile}`, '');
-  await expectAnswer(packageProgram, `open ${packageFile}`, 'ok');
-};
+const exchangedFiles = { sqliteFile: PACKAGE_DATABASE, packageFile: SQLITE_DATABASE };
 
 // The differences of parts, which are lists of statements, and behind each part those of what FTS5 keeps for tables.
 // From one part to the next the sides exchange their files, and at the end both files are checked for damage. No part
@@ -72,7 +64,7 @@ export const findPartsDifferences = async (session, { tables, parts, ...comparis
   {
     if (i > 0)
     {
-      await exchangeFiles(session, i % 2 === 0);
+      await openSessionFiles(session, i % 2 === 0 ? {} : exchangedFiles);
     }
 
     differences.push(...(await findSearchDifferences(session, statements, comparison)));

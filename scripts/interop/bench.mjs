@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -31,7 +31,8 @@ const readSqliteAnswer = async (readLine) =>
 // Whether sqlite3 answered that another connection holds the lock it needs.
 export const isSqliteBusy = (answer) => /\berror near line \d+: database is locked(?: \(5\))?$/iu.test(answer);
 
-const toDatabasePaths = (databasePath) =>
+// The files that SQLite keeps for a database, by the names that the bench has for those of its own.
+export const toDatabasePaths = (databasePath) =>
 {
   return {
     databasePath: databasePath,
@@ -259,4 +260,18 @@ export const expectPagesInTransaction = async (pager, expectedPages) =>
 export const loadFile = async (path) =>
 {
   return existsSync(path) ? (await readFile(path)).toString('hex') : NO_FILE;
+};
+
+// The number of bytes of the file, 0 where there is none.
+export const loadFileSize = async (path) =>
+{
+  return existsSync(path) ? (await stat(path)).size : 0;
+};
+
+// A kill has to hit a transaction that is halfway into the file, else the recovery has nothing to do. fileBefore is the
+// file before that transaction, as loadFile gives it.
+export const expectHalfWritten = async (bench, fileBefore) =>
+{
+  assert.notEqual(await loadFile(bench.databasePath), fileBefore, 'the pages of the file after the kill');
+  assert.notEqual(await loadFileSize(bench.journalPath), 0, 'the bytes of the journal after the kill');
 };
