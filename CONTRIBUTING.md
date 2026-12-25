@@ -110,6 +110,12 @@ each package has a set of its own and no command decides anything. That `sqlite3
 the cases about them open a second one with `openSamplingSession`, which `scripts/sampling-sqlite.sh` compiles from the
 same source and keeps in the cache.
 
+Its last step, `scripts/run-public-tests.sh`, runs the public tests of SQLite through the package `sqlite`. The records
+that fail stand in `scripts/public-tests/known-failures/`, in a file for each package. A run fails on a failure that is
+not there and on an entry that passes, so whoever mends one takes its line away; `--renew` writes the lists anew from a
+run, and `--sqlite3 <path>` holds the readers of the test files against the real program. A new entry goes into the list
+of the package it belongs to, which `--renew` only guesses.
+
 The grammar of `sqlite_syntax` is not written by hand: `scripts/write-grammar.sh` makes `src/grammar.rt` and
 `src/parser/rules.rt` of that package from the source of SQLite, and `scripts/check-against-sqlite.sh` refuses a file that
 is not what it writes.
