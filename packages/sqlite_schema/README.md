@@ -117,9 +117,14 @@ What a planner does with a bound statement:
 - `BoundExpression::compared`, `binary`, and `joined` make a comparison, two operands with an operator between them, and
   a row of conditions as one tree that stays low. `RowField::of` says what holds a column of a table, which is the rowid
   for another name of it, and `SourceName::of` is the name of a source that no statement wrote.
-- `GroupTerm::result` is the result that a term of GROUP BY stands for, whose value SQLite takes from the group.
-  `ResultOrder::is_collated` says that a COLLATE stands around the term, and `BoundExpression::collated` puts one there.
+- `GroupTerm::result` is the result that a term of GROUP BY stands for. SQLite takes the value of it from the group
+  where the result, behind COLLATE and `likely` with its kin, is no plain column of a source of the query. Such a column
+  it reads from a row of the group, like every other result.
+- `OrderedValue::Result` names the result that a term of ORDER BY stands for, and says in `is_collated` whether a
+  COLLATE stands around the term. `BoundExpression::is_collated` answers that for any expression, and `collated` puts
+  one there.
 - `BoundSelect::is_ordered_outside` says that SQLite reads a compound through a `SELECT * FROM (…)`, which orders it.
+  `BoundSelect::of_source` builds a query over one source with nothing but results and a filter, as a planner adds one.
 - `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise. In `x NOT LIKE y` the call
   counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
   argument whose virtual table SQLite asks for a function of its own.
@@ -380,7 +385,9 @@ limit. Beside them:
   more around them, some are `TreeTooDeep` that it takes. Its measure itself is matched for row values alone, so in the
   other places some are taken that it refuses. What SQLite computes while it parses, such as `x NOT IN ()`, counts as
   written, as in `sqlite_syntax`, and so do several constant rows of VALUES in a query, which SQLite writes the program
-  for while it parses. So it can take such expressions where the limit on their depth refuses them here.
+  for while it parses. So it can take such expressions where the limit on their depth refuses them here. The other way
+  round, the copies that SQLite makes behind the names count to no limit here: a COLLATE around each result of a
+  compound that it merges, and the longer condition of a chain of USING with a RIGHT JOIN, each one level at most.
 - **A subquery in the target of ON CONFLICT** has the authorizer asked for a SELECT. SQLite only compares the target.
 - **Damaged roots.** A table or an index with the root 0, or an index with the root 1, is `invalid rootpage`. SQLite
   takes it, and fails later or reads the wrong tree. Under `writable_schema` the object is there without a root.
