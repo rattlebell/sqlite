@@ -62,6 +62,7 @@ Transactions:
 - `open_savepoint() -> usize`, `release_savepoint(index)`, `rollback_to_savepoint(index)`.
 - `pager() -> &Pager` answers what the pager knows, such as its `transaction()`, `page_count()`, `savepoint_count()`,
   and `settings()`. A shared reference changes nothing past the trees.
+- `geometry() -> PageGeometry`: the size of the pages, while the database is empty the one of `new_database`.
 - `header()`, and `update_caller_fields(change)`, which writes the fields of the header the trees do not use, such as
   the schema cookie.
 
