@@ -18,9 +18,9 @@ use crate::auxiliary::NamedFunction;
 use crate::core::evaluation::RowScan;
 use crate::core::query::Query;
 use crate::core::settings::Settings;
-use crate::current_match::column_text::{can_hold_marks, decode_column};
+use crate::current_match::column_text::decode_column;
 use crate::current_match::search::Search;
-use crate::current_match::table_access::{keeps_no_text, TableAccess};
+use crate::current_match::table_access::TableAccess;
 use crate::current_match::CurrentMatch;
 use crate::cursor::rank::{RankColumn, RankedRows};
 use crate::cursor::request::{QueryReader, Request, RowRequest, SpecialQuery};
@@ -28,6 +28,7 @@ use crate::open_table::OpenTable;
 use crate::plan::{match_column, rank_column, OrderKey, Plan, ScanOrder};
 use crate::registry::{CursorEntry, Registry};
 use crate::shadow::content::{ContentRows, ContentWalk};
+use crate::storage::row::ColumnValue;
 
 /// A walk over the rows of a table that a plan names. `Fts5Cursor`.
 pub(crate) struct Cursor {
@@ -85,29 +86,17 @@ impl Cursor {
     }
 
     /// Begins a walk without a query. `FTS5_STMT_SCAN_ASC` and its siblings.
-    fn scan(
-        &mut self,
-        request: &RowRequest<'_>,
-        is_descending: bool,
-        mut access: TableAccess<'_>,
-    ) -> Result<bool, CallError> {
+    fn scan(&mut self, request: &RowRequest<'_>, mut access: TableAccess<'_>) -> Result<bool, CallError> {
         let definition = access.table.definition();
         if definition.content_table().is_none() {
             let text = format!("{}: table does not support scanning", definition.name);
             return Err(CallError::failed(text));
         }
+        let RowScan { lowest, highest, is_descending, .. } = request.scan;
         let rows = match (request.rowid, is_descending) {
             (Some(rowid), _) => ContentRows::WithRowid(rowid.clone()),
-            (None, false) => ContentRows::Between {
-                first: request.lowest,
-                last: request.highest,
-                direction: Direction::Forwards,
-            },
-            (None, true) => ContentRows::Between {
-                first: request.highest,
-                last: request.lowest,
-                direction: Direction::Backwards,
-            },
+            (None, false) => ContentRows::Between { first: lowest, last: highest, direction: Direction::Forwards },
+            (None, true) => ContentRows::Between { first: highest, last: lowest, direction: Direction::Backwards },
         };
         self.walk = Walk::Content(access.operate(|state, host| state.storage.walk(rows, host))?);
         self.next(access.host)
@@ -137,14 +126,11 @@ impl TableScan for Cursor {
     /// `fts5FilterMethod`.
     fn filter(&mut self, call: &mut FilterCall<'_>, host: &mut dyn HostStatement) -> Result<bool, CallError> {
         let table = Arc::clone(&self.entry.cursor.table);
-        let registry = Arc::clone(&self.registry);
-        let definition = table.definition();
         self.reset(host)?;
-        let plan = Plan::parse(definition, call.number, call.text);
-        let plan = plan.map_err(|error| CallError::failed(error.to_string()))?;
+        let plan = Plan::parse(call.number, call.text).map_err(|error| CallError::failed(error.to_string()))?;
 
-        let mut access = TableAccess { host, table: &table, mark: registry.locale_mark() };
-        let (mark, arguments) = (access.mark, call.arguments);
+        let mut access = TableAccess { host, table: &table };
+        let (definition, mark, arguments) = (table.definition(), table.mark(), call.arguments);
         let request = access.operate(|state, host| {
             state.storage.require_whole_rows()?;
             let (tokenizer, encoding) = (&mut *state.tokenizer, host.context().encoding);
@@ -163,22 +149,17 @@ impl TableScan for Cursor {
         let settings: Settings = access.operate(|state, host| state.storage.current_settings(host))?;
 
         let descends = |order: ScanOrder| order.key == OrderKey::Rowid && order.direction == SortDirection::Descending;
-        let is_descending = plan.order.is_some_and(descends);
-        let Some(query) = request.query.take() else { return self.scan(&request, is_descending, access) };
+        request.scan.is_descending = plan.order.is_some_and(descends);
+        request.scan.finds_instance_tokens |= settings.finds_instance_tokens;
+        let Some(query) = request.query.take() else { return self.scan(&request, access) };
         self.rank = Some(RankColumn::new(request.rank, settings.rank, access.host)?);
-        let scan = RowScan {
-            lowest: request.lowest,
-            highest: request.highest,
-            is_descending,
-            finds_instance_tokens: settings.finds_instance_tokens || request.wants_instance_tokens,
-        };
-        self.search(query, plan.order, scan, access)
+        self.search(query, plan.order, request.scan, access)
     }
 
     /// `fts5NextMethod`.
     fn next(&mut self, host: &mut dyn HostStatement) -> Result<bool, CallError> {
-        let Cursor { entry, registry, walk, .. } = self;
-        let mut access = TableAccess { host, table: &entry.cursor.table, mark: registry.locale_mark() };
+        let Cursor { entry, walk, .. } = self;
+        let mut access = TableAccess { host, table: &entry.cursor.table };
         entry.cursor.current.lend(|current| {
             let is_on_row = match walk {
                 Walk::Nothing | Walk::Special(_) => false,
@@ -228,25 +209,24 @@ impl TableScan for Cursor {
         if column == match_column(definition) {
             return Ok(Value::Integer(self.entry.number).into());
         }
-        let registry = Arc::clone(&self.registry);
-        let mut access = TableAccess { host, table: &table, mark: registry.locale_mark() };
+        let mut access = TableAccess { host, table: &table };
         if column == rank_column(definition) {
             let Some(mut rank) = self.rank.take() else { return Ok(Value::Null.into()) };
-            let value = self.with_current(|current| rank.of(current, &registry, &mut access));
+            let value = self.with_current(|current| rank.of(current, &self.registry, &mut access));
             self.rank = Some(rank);
             return value;
         }
-        if column_use == ColumnUse::Unassigned || keeps_no_text(definition) {
+        if column_use == ColumnUse::Unassigned || definition.keeps_no_text() {
             return Ok(Value::Null.into());
         }
         self.with_current(|current| {
             let row = current.content(&mut access)?;
-            let value = row.texts.get(column).unwrap_or(&Value::Null);
-            if !can_hold_marks(definition) || !access.mark.is_on(value) {
+            let value = ColumnValue::of(row, column).value;
+            if !definition.can_hold_marks() || !table.mark().is_on(value) {
                 return Ok(value.clone().into());
             }
             let context = access.host.context();
-            let decoded = decode_column(row, column, definition, access.mark, context.encoding)?;
+            let decoded = decode_column(row, column, definition, table.mark(), context.encoding)?;
             decoded.to_column_text().map_or(Ok(Value::Null.into()), |text| text_value(text.text.into(), &context))
         })
     }
@@ -269,7 +249,7 @@ pub(crate) fn overload_of(function: NamedFunction, registry: Arc<Registry>) -> T
         };
         let unknown = || CallError::failed(format!("no such cursor: {}", number));
         let cursor = registry.open_cursors().find(number).ok_or_else(unknown)?;
-        let mut access = TableAccess { host, table: &cursor.table, mark: registry.locale_mark() };
+        let mut access = TableAccess { host, table: &cursor.table };
         cursor.current.lend(|current| {
             let current = current.as_mut().ok_or_else(unknown)?;
             function.call(&mut access, current, arguments)

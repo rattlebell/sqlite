@@ -15,7 +15,7 @@ use std::sync::Arc;
 use rattlebell__sqlite_format::{until_nul, Value};
 use rattlebell__sqlite_vm::{CallError, HostStatement};
 
-use crate::core::declaration::TableDefinition;
+use crate::core::declaration::{ShadowTable, TableDefinition};
 use crate::core::failure::{Corruption, Failure};
 use crate::core::index::flush::flush;
 use crate::core::index::merge::{merge, optimize};
@@ -27,9 +27,8 @@ use crate::core::store::{BlockId, IndexStore};
 use crate::failure::damaged;
 use crate::locale::LocaleMark;
 use crate::shadow::content::{ContentRow, ContentRows, ContentWalk};
-use crate::shadow::sql::{self, keeps_content, ShadowTable};
 use crate::shadow::statement::{prepare, run, Refusal};
-use crate::shadow::{read_sizes, write_setting, write_version, ShadowIndex};
+use crate::shadow::{read_sizes, sql, with_index, write_setting, write_version};
 use crate::storage::settings::{to_setting_value, LoadedSettings};
 use crate::storage::waiting::WaitingWrites;
 
@@ -58,14 +57,11 @@ impl Storage {
         create_table(host, &definition, ShadowTable::Data)?;
         create_table(host, &definition, ShadowTable::Idx)?;
         start_index(host, &definition, 0)?;
-        if keeps_content(&definition) {
-            create_table(host, &definition, ShadowTable::Content)?;
-        }
-        if definition.keeps_sizes {
-            create_table(host, &definition, ShadowTable::Docsize)?;
+        for table in ShadowTable::of_rows(&definition).rev() {
+            create_table(host, &definition, table)?;
         }
         create_table(host, &definition, ShadowTable::Config)?;
-        write_version(host, &definition, 4)?;
+        write_version(host, &definition, FileVersion::Four)?;
         Storage::connect(definition, mark, host)
     }
 
@@ -102,6 +98,11 @@ impl Storage {
     /// What the table was declared as.
     pub fn definition(&self) -> &Arc<TableDefinition> {
         &self.definition
+    }
+
+    /// The mark by which the table knows a value of `fts5_locale()`.
+    pub(crate) fn mark(&self) -> &LocaleMark {
+        &self.mark
     }
 
     /// The settings as this connection knows them. Another one can have changed them since, which the next read of the
@@ -152,16 +153,14 @@ impl Storage {
 
     /// Notes in the structure that `_config` changed. `sqlite3Fts5IndexSetCookie`.
     fn write_cookie(&self, cookie: u32, host: &mut dyn HostStatement) -> Result<(), CallError> {
-        let mut index = self.index(host);
-        let written = index.read_block(BlockId::STRUCTURE).and_then(|record| {
-            let mut record = record.unwrap_or_default();
+        self.with_index(host, |index| {
+            let mut record = index.read_block(BlockId::STRUCTURE)?.unwrap_or_default();
             if let Some(start) = record.first_chunk_mut::<4>() {
                 *start = cookie.to_be_bytes();
                 index.write_block(BlockId::STRUCTURE, record)?;
             }
             Ok(())
-        });
-        index.conclude(written.map_err(Failure::from))
+        })
     }
 
     /// Writes the totals and the terms that wait. `last_insert_rowid()` stays what it was. After a flush of the terms
@@ -178,9 +177,7 @@ impl Storage {
 
     fn write_totals(&self, host: &mut dyn HostStatement) -> Result<(), CallError> {
         let Some(totals) = &self.totals else { return Ok(()) };
-        let mut index = self.index(host);
-        let written = index.write_block(BlockId::AVERAGES, totals.write());
-        index.conclude(written.map_err(Failure::from))
+        self.with_index(host, |index| Ok(index.write_block(BlockId::AVERAGES, totals.write())?))
     }
 
     /// Writes the terms that wait into a segment. `fts5IndexFlush`.
@@ -203,9 +200,9 @@ impl Storage {
         let (_, mut loaded) = self.load_structure(host)?;
         let version = loaded.version;
         let writes = self.waiting.as_pending();
-        let mut index = ShadowIndex::new(host, &self.definition).counting_reads(&self.blocks_read);
-        let written = flush(&mut index, &self.definition, &loaded.settings, &mut loaded.version, writes);
-        index.conclude(written)?;
+        self.with_index(host, |index| {
+            flush(index, &self.definition, &loaded.settings, &mut loaded.version, writes)
+        })?;
         if loaded.version != version {
             // The structure has another cookie since.
             loaded.cookie = None;
@@ -219,18 +216,14 @@ impl Storage {
     pub fn merge(&mut self, page_count: i32, host: &mut dyn HostStatement) -> Result<(), CallError> {
         self.flush_index(host)?;
         let (_, loaded) = self.load_structure(host)?;
-        let mut index = self.index(host);
-        let merged = merge(&mut index, &self.definition, &loaded.settings, page_count);
-        index.conclude(merged).map(drop)
+        self.with_index(host, |index| merge(index, &self.definition, &loaded.settings, page_count)).map(drop)
     }
 
     /// Merges all segments into one. `sqlite3Fts5StorageOptimize`.
     pub fn optimize(&mut self, host: &mut dyn HostStatement) -> Result<(), CallError> {
         self.flush_index(host)?;
         let (_, loaded) = self.load_structure(host)?;
-        let mut index = self.index(host);
-        let merged = optimize(&mut index, &self.definition, &loaded.settings);
-        index.conclude(merged).map(drop)
+        self.with_index(host, |index| optimize(index, &self.definition, &loaded.settings)).map(drop)
     }
 
     /// Forgets what is in memory and not written, for a savepoint that is undone: a savepoint is preceded by a flush.
@@ -272,16 +265,18 @@ impl Storage {
         }
     }
 
-    /// The store of the index for one operation of the core over `view`.
-    pub(crate) fn index<'a>(&'a self, host: &'a mut dyn HostStatement) -> ShadowIndex<'a> {
-        ShadowIndex::new(host, &self.definition).counting_reads(&self.blocks_read)
+    /// Runs one operation of the core over the index, whose reads count for `blocks_read`.
+    pub(crate) fn with_index<Answer>(
+        &self,
+        host: &mut dyn HostStatement,
+        operation: impl FnOnce(&mut dyn IndexStore) -> Result<Answer, Failure>,
+    ) -> Result<Answer, CallError> {
+        with_index(host, &self.definition, Some(&self.blocks_read), operation)
     }
 
     /// Reads the structure, and the settings again where they changed since. `fts5StructureRead`.
     fn load_structure(&mut self, host: &mut dyn HostStatement) -> Result<(Structure, LoadedSettings), CallError> {
-        let mut index = self.index(host);
-        let structure = Structure::load(&mut index);
-        let structure = index.conclude(structure)?;
+        let structure = self.with_index(host, |index| Structure::load(index))?;
         let cookie = Some(structure.cookie);
         let loaded = match self.loaded.take() {
             Some(loaded) if loaded.cookie == cookie => loaded,
@@ -311,10 +306,10 @@ impl Storage {
         if let Some(totals) = &self.totals {
             return Ok(totals.clone());
         }
-        let mut index = self.index(host);
-        let record = index.read_block(BlockId::AVERAGES).map_err(Failure::from);
-        let record = record.and_then(|record| Ok(record.ok_or(Corruption::Block(BlockId::AVERAGES))?));
-        Ok(Totals::read(&index.conclude(record)?, self.definition.columns.len()))
+        self.with_index(host, |index| {
+            let record = index.read_block(BlockId::AVERAGES)?.ok_or(Corruption::Block(BlockId::AVERAGES))?;
+            Ok(Totals::read(&record, self.definition.columns.len()))
+        })
     }
 }
 
@@ -324,7 +319,8 @@ fn create_table(
     definition: &TableDefinition,
     table: ShadowTable,
 ) -> Result<(), CallError> {
-    let created = prepare(host, &sql::create(definition, table), Refusal::Told, Vec::new())
+    let refusal = Refusal::Told { allows_virtual_tables: true };
+    let created = prepare(host, &sql::create(definition, table), refusal, Vec::new())
         .and_then(|statement| host.run_to_end(statement));
     created.map(drop).map_err(|error| CallError {
         error: error.error,
@@ -338,7 +334,5 @@ fn create_table(
 
 /// Writes the index of a table without rows. `sqlite3Fts5IndexReinit`.
 fn start_index(host: &mut dyn HostStatement, definition: &TableDefinition, cookie: u32) -> Result<(), CallError> {
-    let mut index = ShadowIndex::new(host, definition);
-    let started = reinitialize(&mut index, definition, cookie);
-    index.conclude(started)
+    with_index(host, definition, None, |index| reinitialize(index, definition, cookie))
 }
