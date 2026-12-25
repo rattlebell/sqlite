@@ -175,11 +175,21 @@ const conditions = [
   (column) => `${column} IS NOT NULL`,
 ];
 
+// A search could find the column in each of them, so SQLite looks at one the other way round where it stands so in a
+// statement: exchangeSides in conditions.mjs.
+const comparisons = [
+  (column) => `${column} = 1`,
+  (column) => `${column} > 1`,
+  (column) => `2 >= ${column}`,
+];
+
+const filterConditions = [...conditions, ...comparisons, (column) => `(${column} = 1 OR ${column} > 2)`];
+
 // One condition, or three of which two are nested to the left or to the right.
 const writeIndexFilter = (random, { columns }) =>
 {
   const [first, second, third] = Array.from({ length: 3 }, () =>
-    random.pickFrom(conditions)(random.pickFrom(columns).name));
+    random.pickFrom(filterConditions)(random.pickFrom(columns).name));
 
   return random.pickFrom([
     first,
@@ -192,6 +202,8 @@ const writeIndexFilter = (random, { columns }) =>
 // What an index holds beside them: what SQLite simplifies, what stands in a mark, a comparison of rows, and JSON.
 const indexExpressions = [
   ...generatedExpressions,
+  ...comparisons,
+  (column) => `${column} = 1 OR 2 < ${column}`,
   (column) => `${column} OR 1`,
   (column) => `0 OR likely(${column})`,
   (column) => `NOT (${column} AND 0)`,
@@ -246,7 +258,7 @@ const writeStatistics = (random, { name, values }) =>
     (known) => [...known, 1 + random.pickBelow(known.at(-1))],
     [random.pickFrom([1, 3, 20, 100, 2000, 1000000])],
   );
-  const words = random.pickFrom([[], [], [], ['unordered'], [`sz=${1 + random.pickBelow(400)}`]]);
+  const words = random.pickFrom([[], [], [], [], ['unordered'], ['noskipscan'], [`sz=${1 + random.pickBelow(400)}`]]);
 
   return `UPDATE sqlite_stat1 SET stat = '${[...counts, ...words].join(' ')}' WHERE idx = '${name}'`;
 };
