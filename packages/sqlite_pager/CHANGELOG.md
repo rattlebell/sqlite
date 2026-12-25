@@ -8,6 +8,23 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
 
 - build on `rattlebell__sqlite_vfs` 0.2.0 and `rattlebell__sqlite_wal` 0.2.0 (#52)
   - `Pager::open` takes a `SharedVfs` of this version.
+- exchange all pages, and tell what a connection asks of them (#59)
+  - `PagerSettings::busy_timeout_milliseconds` is gone. In its place `Pager::set_waiting` takes a `Waiting`, whose
+    `Patience::Timeout` is that number.
+  - `PagerSettings` has the new fields `max_page_count` and `keeps_lock`. Their defaults keep what it did.
+  - `PagerError` has the new variants `Interrupted`, `WalNeedsPath`, and `SavepointOpen`.
+
+### Features
+
+- exchange all pages, and tell what a connection asks of them (#59)
+  - `PageCopy` puts all pages of one database in place of those of another one, in steps, for VACUUM and an online
+    backup. Until the commit a rollback or a crash leaves the old database.
+  - `Pager::open_temporary` gives an empty database over a file that no path names and that goes with the pager.
+  - `Patience::Handler` waits for a lock by a closure of the caller, and a flag that any thread may set ends a wait with
+    `PagerError::Interrupted`.
+  - `max_page_count` limits how far a database grows, and with `keeps_lock` the locks stay between two transactions.
+  - `Pager::data_version`, `counters`, and `log_frame_count` tell whether somebody else changed the database, what the
+    cache found, read, wrote, and holds, and how many frames the log has.
 
 ## 0.1.0
 

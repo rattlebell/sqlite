@@ -80,6 +80,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     before the savepoint, as in SQLite.
   - `VmError::DamagedSchema` and `VmError::Unauthorized` are `SQLITE_CORRUPT` and `SQLITE_AUTH`, for a compiler that
     reads a damaged schema or asks an authorizer.
+- exchange all pages, and tell what a connection asks of them (#59)
+  - Where the flag of `Waiting` of the pager ends a wait for a lock, `VmError::code` is that of `VmError::Interrupted`,
+    and a `COMMIT` that waited is rolled back.
 
 ### Fixes
 
