@@ -9,6 +9,15 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
 - build on `rattlebell__sqlite_vm` 0.3.0 (#24)
   - The `text` of the `CallError` a function fails with is an `Option<String>`, and `CallError::message` gives what to
     show.
+- follow SQLite in calls with OVER and odd names (#55)
+  - `append_character`, `count_tail_bytes`, `decode_character`, and `until_nul` are gone from here. `sqlite_format` has
+    them.
+
+### Features
+
+- follow SQLite in calls with OVER and odd names (#55)
+  - `FunctionRegistry::find_any` gives the function of a name that SQLite comes to first, whatever numbers of arguments
+    it takes, by which SQLite words the message for a call that no function of the name fits.
 
 ## 0.2.0
 
