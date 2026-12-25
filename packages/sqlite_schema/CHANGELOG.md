@@ -93,6 +93,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - complete what a planner asks of a statement (#32)
   - The statement VACUUM holds the trees and the rows that the new database gets, and the tables to copy, in the order of
     SQLite.
+- tell the kind of a schema row (#37)
+  - `SchemaRow::is_kind` answers whether a row stands for a table, an index, a view, or a trigger, and `kind_word` gives
+    the word that the column `type` holds for each.
 
 ### Fixes
 
