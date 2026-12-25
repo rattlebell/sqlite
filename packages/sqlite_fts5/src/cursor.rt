@@ -2,56 +2,278 @@
 
 //! A scan over a table, and the call of an auxiliary function for the row it stands on.
 
+mod rank;
+mod request;
+
 use std::sync::Arc;
 
+use rattlebell__sqlite_format::{Collation, SortDirection, Value};
+use rattlebell__sqlite_functions::text_value;
 use rattlebell__sqlite_vm::{
-    CallError, ColumnUse, FilterCall, HostStatement, SubtypedValue, TableOverload, TableScan,
+    integer_of, CallError, ColumnUse, Direction, FilterCall, HostStatement, SubtypedValue, TableOverload, TableScan,
+    VmError,
 };
 
-use crate::auxiliary::AuxiliaryFunction;
+use crate::auxiliary::{call_function, AuxiliaryFunction};
+use crate::core::evaluation::RowScan;
+use crate::core::query::Query;
+use crate::core::settings::Settings;
+use crate::current_match::column_text::{can_hold_marks, decode_column};
+use crate::current_match::search::Search;
+use crate::current_match::table_access::{keeps_no_text, TableAccess};
+use crate::current_match::CurrentMatch;
+use crate::cursor::rank::{RankColumn, RankedRows};
+use crate::cursor::request::{QueryReader, Request, RowRequest, SpecialQuery};
 use crate::open_table::OpenTable;
+use crate::plan::{match_column, rank_column, OrderKey, Plan, ScanOrder};
 use crate::registry::{CursorEntry, Registry};
+use crate::shadow::content::{ContentRows, ContentWalk};
 
 /// A walk over the rows of a table that a plan names. `Fts5Cursor`.
 pub(crate) struct Cursor {
     entry: CursorEntry,
     registry: Arc<Registry>,
+    walk: Walk,
+    /// `None` for a walk without a query, whose rows have no rank.
+    rank: Option<RankColumn>,
+}
+
+/// Where the rows of a cursor come from. The row it stands on is the `current` of its `OpenCursor`.
+enum Walk {
+    /// Nowhere, before the first filter.
+    Nothing,
+    /// The one row of a special query, which holds this number. `FTS5_PLAN_SPECIAL`.
+    Special(i64),
+    /// The content table. `FTS5_PLAN_SCAN`, `FTS5_PLAN_ROWID`.
+    Content(ContentWalk),
+    /// The query in the current match itself. `FTS5_PLAN_MATCH`.
+    Search,
+    /// A query that ran to its end. `FTS5_PLAN_SORTED_MATCH`.
+    Ranked(RankedRows),
 }
 
 impl Cursor {
     /// `fts5OpenMethod`.
     pub(crate) fn open(table: Arc<OpenTable>, registry: Arc<Registry>) -> Cursor {
-        Cursor { entry: registry.open_cursors().open(table), registry }
+        Cursor { entry: registry.open_cursors().open(table), registry, walk: Walk::Nothing, rank: None }
+    }
+
+    /// Goes to no row and forgets the walk before. `fts5FreeCursorComponents`.
+    fn reset(&mut self, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        self.rank = None;
+        self.stand_on(None)?;
+        match std::mem::replace(&mut self.walk, Walk::Nothing) {
+            Walk::Content(walk) => walk.close(host),
+            Walk::Nothing | Walk::Special(_) | Walk::Search | Walk::Ranked(_) => Ok(()),
+        }
+    }
+
+    /// Takes the row that a walk begins with and answers whether there is one.
+    fn stand_on(&self, row: Option<CurrentMatch>) -> Result<bool, CallError> {
+        self.entry.cursor.current.lend(|current| {
+            *current = row;
+            Ok(current.is_some())
+        })
+    }
+
+    /// Runs `job` over the row the cursor stands on, which a function that is called has for itself.
+    fn with_current<Answer>(
+        &self,
+        job: impl FnOnce(&mut CurrentMatch) -> Result<Answer, CallError>,
+    ) -> Result<Answer, CallError> {
+        self.entry.cursor.current.lend(|current| job(current.as_mut().ok_or(VmError::Failed)?))
+    }
+
+    /// Begins a walk without a query. `FTS5_STMT_SCAN_ASC` and its siblings.
+    fn scan(
+        &mut self,
+        request: &RowRequest<'_>,
+        is_descending: bool,
+        mut access: TableAccess<'_>,
+    ) -> Result<bool, CallError> {
+        let definition = access.table.definition();
+        if definition.content_table().is_none() {
+            let text = format!("{}: table does not support scanning", definition.name);
+            return Err(CallError::failed(text));
+        }
+        let rows = match (request.rowid, is_descending) {
+            (Some(rowid), _) => ContentRows::WithRowid(rowid.clone()),
+            (None, false) => ContentRows::Between {
+                first: request.lowest,
+                last: request.highest,
+                direction: Direction::Forwards,
+            },
+            (None, true) => ContentRows::Between {
+                first: request.highest,
+                last: request.lowest,
+                direction: Direction::Backwards,
+            },
+        };
+        self.walk = Walk::Content(access.operate(|state, host| state.storage.walk(rows, host))?);
+        self.next(access.host)
+    }
+
+    /// Begins a walk over the rows of a query. `fts5CursorFirst`, `fts5CursorFirstSorted`.
+    fn search(
+        &mut self,
+        query: Query,
+        order: Option<ScanOrder>,
+        scan: RowScan,
+        mut access: TableAccess<'_>,
+    ) -> Result<bool, CallError> {
+        let by_rank = order.filter(|order| order.key == OrderKey::Rank);
+        let search = Search::begin(&mut access, &Arc::new(query), scan)?;
+        let (Some(order), Some(rank)) = (by_rank, &mut self.rank) else {
+            self.walk = Walk::Search;
+            return self.stand_on(CurrentMatch::of_search(search));
+        };
+        let (rows, first) = RankedRows::sort(search, rank, order.direction, &self.registry, access)?;
+        self.walk = Walk::Ranked(rows);
+        self.stand_on(first)
     }
 }
 
 impl TableScan for Cursor {
-    fn filter(&mut self, _call: &mut FilterCall<'_>, _host: &mut dyn HostStatement) -> Result<bool, CallError> {
-        Err(CallError::failed("a cursor is not built yet"))
+    /// `fts5FilterMethod`.
+    fn filter(&mut self, call: &mut FilterCall<'_>, host: &mut dyn HostStatement) -> Result<bool, CallError> {
+        let table = Arc::clone(&self.entry.cursor.table);
+        let registry = Arc::clone(&self.registry);
+        let definition = table.definition();
+        self.reset(host)?;
+        let plan = Plan::parse(definition, call.number, call.text);
+        let plan = plan.map_err(|error| CallError::failed(error.to_string()))?;
+
+        let mut access = TableAccess { host, table: &table, mark: registry.locale_mark() };
+        let (mark, arguments) = (access.mark, call.arguments);
+        let request = access.operate(|state, host| {
+            state.storage.require_whole_rows()?;
+            let (tokenizer, encoding) = (&mut *state.tokenizer, host.context().encoding);
+            Request::read(&plan, arguments, &mut QueryReader { definition, tokenizer, mark, encoding })
+        })?;
+        let mut request = match request {
+            Request::Special(special) => {
+                self.walk = Walk::Special(match special {
+                    SpecialQuery::BlocksRead => access.operate(|state, _| Ok(state.storage.blocks_read()))?,
+                    SpecialQuery::CursorNumber => self.entry.number,
+                });
+                return Ok(true);
+            }
+            Request::Rows(request) => request,
+        };
+        let settings: Settings = access.operate(|state, host| state.storage.current_settings(host))?;
+
+        let descends = |order: ScanOrder| order.key == OrderKey::Rowid && order.direction == SortDirection::Descending;
+        let is_descending = plan.order.is_some_and(descends);
+        let Some(query) = request.query.take() else { return self.scan(&request, is_descending, access) };
+        self.rank = Some(RankColumn::new(request.rank, settings.rank, access.host)?);
+        let scan = RowScan {
+            lowest: request.lowest,
+            highest: request.highest,
+            is_descending,
+            finds_instance_tokens: settings.finds_instance_tokens || request.wants_instance_tokens,
+        };
+        self.search(query, plan.order, scan, access)
     }
 
-    fn next(&mut self, _host: &mut dyn HostStatement) -> Result<bool, CallError> {
-        Err(CallError::failed("a cursor is not built yet"))
+    /// `fts5NextMethod`.
+    fn next(&mut self, host: &mut dyn HostStatement) -> Result<bool, CallError> {
+        let Cursor { entry, registry, walk, .. } = self;
+        let mut access = TableAccess { host, table: &entry.cursor.table, mark: registry.locale_mark() };
+        entry.cursor.current.lend(|current| {
+            let is_on_row = match walk {
+                Walk::Nothing | Walk::Special(_) => false,
+                Walk::Content(walk) => {
+                    let row = access.operate(|_, host| walk.next(host))?;
+                    let is_on_row = row.is_some();
+                    if let Some(row) = row {
+                        match current {
+                            Some(current) => current.go_to_content(row),
+                            None => *current = Some(CurrentMatch::of_content(row)),
+                        }
+                    }
+                    is_on_row
+                }
+                Walk::Search => match current {
+                    Some(current) => current.go_on(|search| search.next(&mut access))?,
+                    None => false,
+                },
+                Walk::Ranked(rows) => match (current.as_mut(), rows.next()?) {
+                    (Some(current), Some((rowid, lists))) => {
+                        current.go_to_ranked(rowid, lists);
+                        true
+                    }
+                    _ => false,
+                },
+            };
+            if !is_on_row {
+                *current = None;
+            }
+            Ok(is_on_row)
+        })
     }
 
+    /// `fts5ColumnMethod`.
     fn column(
         &mut self,
-        _column: usize,
-        _column_use: ColumnUse,
-        _host: &mut dyn HostStatement,
+        column: usize,
+        column_use: ColumnUse,
+        host: &mut dyn HostStatement,
     ) -> Result<SubtypedValue, CallError> {
-        Err(CallError::failed("a cursor is not built yet"))
+        let table = Arc::clone(&self.entry.cursor.table);
+        let definition = table.definition();
+        if let Walk::Special(number) = self.walk {
+            let is_number = column == match_column(definition);
+            return Ok(if is_number { Value::Integer(number) } else { Value::Null }.into());
+        }
+        if column == match_column(definition) {
+            return Ok(Value::Integer(self.entry.number).into());
+        }
+        let registry = Arc::clone(&self.registry);
+        let mut access = TableAccess { host, table: &table, mark: registry.locale_mark() };
+        if column == rank_column(definition) {
+            let Some(mut rank) = self.rank.take() else { return Ok(Value::Null.into()) };
+            let value = self.with_current(|current| rank.of(current, &registry, &mut access));
+            self.rank = Some(rank);
+            return value;
+        }
+        if column_use == ColumnUse::Unassigned || keeps_no_text(definition) {
+            return Ok(Value::Null.into());
+        }
+        self.with_current(|current| {
+            let row = current.content(&mut access)?;
+            let value = row.texts.get(column).unwrap_or(&Value::Null);
+            if !can_hold_marks(definition) || !access.mark.is_on(value) {
+                return Ok(value.clone().into());
+            }
+            let context = access.host.context();
+            let decoded = decode_column(row, column, definition, access.mark, context.encoding)?;
+            decoded.to_column_text().map_or(Ok(Value::Null.into()), |text| text_value(text.text.into(), &context))
+        })
     }
 
+    /// `fts5RowidMethod`.
     fn rowid(&mut self, _host: &mut dyn HostStatement) -> Result<i64, CallError> {
-        Err(CallError::failed("a cursor is not built yet"))
+        match self.walk {
+            Walk::Special(_) => Ok(0),
+            _ => self.with_current(|current| Ok(current.rowid())),
+        }
     }
 }
 
 /// `function` as SQL calls it: with the number of a cursor before its own arguments. `fts5ApiCallback`.
-pub(crate) fn overload_of(_function: Arc<AuxiliaryFunction>, _registry: Arc<Registry>) -> TableOverload {
-    let refuse = |_: &[SubtypedValue], _: &_, _: &mut dyn HostStatement| {
-        Err(CallError::failed("an auxiliary function is not built yet"))
+pub(crate) fn overload_of(function: Arc<AuxiliaryFunction>, registry: Arc<Registry>) -> TableOverload {
+    let call = move |arguments: &[SubtypedValue], _: &Collation, host: &mut dyn HostStatement| {
+        let (number, arguments) = match arguments {
+            [number, arguments @ ..] => (integer_of(number.value.as_value_ref(), host.context().encoding), arguments),
+            [] => (0, arguments),
+        };
+        let unknown = || CallError::failed(format!("no such cursor: {}", number));
+        let cursor = registry.open_cursors().find(number).ok_or_else(unknown)?;
+        let mut access = TableAccess { host, table: &cursor.table, mark: registry.locale_mark() };
+        cursor.current.lend(|current| {
+            let current = current.as_mut().ok_or_else(unknown)?;
+            call_function(&function, &mut access, current, arguments)
+        })
     };
-    TableOverload { function: Arc::new(refuse), constraint: None }
+    TableOverload { function: Arc::new(call), constraint: None }
 }
