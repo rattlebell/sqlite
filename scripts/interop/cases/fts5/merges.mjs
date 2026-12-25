@@ -1,6 +1,7 @@
 import { expectNoDifferences } from '../../differences.mjs';
 import { createCommandWriter } from '../../fts5/commands.mjs';
 import { findPartsDifferences, keepChanges, openSearchSession } from '../../fts5/sessions.mjs';
+import { buildNumbers } from '../../planner/sql-parts.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
 // Tables with so many rows that their segments have several levels, their terms lists over many leaves, and these an
@@ -13,7 +14,7 @@ const ROW_COUNT = 800;
 // Every row has the word common, one of 7 the word seventh, and each a word of its own.
 const buildSource = [
   'CREATE TABLE src(id INTEGER PRIMARY KEY, a, b)',
-  `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < ${ROW_COUNT})
+  `${buildNumbers(ROW_COUNT)}
    INSERT INTO src SELECT i, 'common ' || CASE i % 7 WHEN 0 THEN 'seventh common' ELSE 'other' END || ' word' || i,
      printf('%.*c', i % 40, 'y') || ' häuser number' || (i % 90) FROM n`,
 ];

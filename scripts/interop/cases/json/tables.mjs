@@ -2,10 +2,9 @@ import { expectAnswer } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
 import { DEFAULT_LENGTH_LIMIT, findAnswerDifferences, openFunctions } from '../../functions.mjs';
 import { elementTypes, firstBytes, labelA, nestJsonb, pickJsonbWord, pickJsonScalar, wrapJsonb } from '../../json.mjs';
+import { pickDamagedText, pickDamagedWord, pickJsonWord, pickPathWord } from '../../json/words.mjs';
 import { createTopicCases } from '../../topics.mjs';
 import { encodeBlob, encodeText, pickOperand, toHex, toSqlLiteral, toWordsSql } from '../../values.mjs';
-import { pickDamagedWord } from './damage.mjs';
-import { pickDamagedText, pickJsonWord, pickPathWord } from './reading.mjs';
 
 // Each row of a table-valued function in its order, as the words of its columns, with the subtypes of those that an
 // array or an object can be in.

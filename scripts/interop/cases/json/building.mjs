@@ -1,45 +1,8 @@
 import { buildCall, createFunctionCases, createLimitCases, toCall } from '../../functions.mjs';
 import { pickJsonbWord } from '../../json.mjs';
+import { pickFillingWord, pickPartWord, plainTexts } from '../../json/words.mjs';
 import { buildJsonTopic } from '../../random-calls.mjs';
-import { buildEdgeValues, encodeText, pickOperand, takeBytesAs } from '../../values.mjs';
-import { pickDamagedWord } from './damage.mjs';
-import { pickJsonWord } from './reading.mjs';
-
-const plainTexts = ['a', 'b', '', 'é', 'a"b', '\\', "it's", '\n\t\u{1}', '\0', 'x\0y', '@', ',', '}', '[1]', '{"a":1}'];
-
-// As json() writes them, since the word of a text with the subtype of JSON has to be one it gives.
-const jsonTexts = [
-  ...['null', 'true', '7', '-1.5', '1e999', '"a"', '"x\\ny"', '"@,"', '"a\\"},{"', '[]', '{}', '[1,[2]]', '[[],{}]'],
-  ...['{"a":[5]}', '{"a":1,"b":{"a":null}}', `["${'long '.repeat(24)}"]`],
-];
-
-// A value of SQL that becomes a part of JSON: of each type, and also a text of JSON with and without its subtype.
-export const pickPartWord = (random, encoding) =>
-{
-  const picks = [
-    () => 'null',
-    () => `i:${random.pickBelow(100)}`,
-    () => pickOperand(random, encoding),
-    () => encodeText(random.pickFrom(plainTexts), encoding),
-    () => takeBytesAs('j', encodeText(random.pickFrom(jsonTexts), encoding)),
-    () => pickJsonbWord(random),
-  ];
-
-  // Most blobs are an error, which would leave little of a call with many of them.
-  if (random.pickBelow(20) === 0)
-  {
-    return random.pickFrom([pickDamagedWord, pickJsonWord])(random, encoding);
-  }
-
-  const word = random.pickFrom(picks)();
-
-  return word.startsWith('b:') && random.pickBelow(4) > 0 ? pickJsonbWord(random) : word;
-};
-
-export const pickLabelWord = (random, encoding) =>
-{
-  return random.pickBelow(8) === 0 ? pickOperand(random, encoding) : encodeText(random.pickFrom(plainTexts), encoding);
-};
+import { buildEdgeValues, encodeText } from '../../values.mjs';
 
 const pickBuildingCall = (random, encoding) =>
 {
@@ -67,19 +30,6 @@ const buildEdgeQuestions = (_, encoding) =>
     { name: 'json_object', words: [word, word] },
     { name: 'jsonb_object', words: [encodeText('a', encoding), word] },
   ]).map(buildCall);
-};
-
-// Characters that take one byte of a string, two, and six.
-const fillings = ['a', '"', '\n', '\u{1}', 'é'];
-
-// A text that fills an answer about up to the limit.
-export const pickFillingWord = (random, encoding, limit) =>
-{
-  const unit = random.pickFrom(fillings);
-  const [content] = JSON.stringify(unit).match(/(?<=^").*(?="$)/u);
-  const most = Math.floor(limit / Buffer.byteLength(content));
-
-  return encodeText(unit.repeat(Math.max(0, most - random.pickBelow(random.pickFrom([15, most])))), encoding);
 };
 
 const pickLimitedCalls = (random, encoding, limit) =>

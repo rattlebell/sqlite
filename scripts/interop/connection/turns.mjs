@@ -1,21 +1,19 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { stat } from 'node:fs/promises';
 
-import { expectAnswer } from '../bench.mjs';
-import { buildTakenStatement } from '../cases/planner/schema-changes.mjs';
+import { expectAnswer, loadFileSize, toDatabasePaths } from '../bench.mjs';
 import { expectNoDifferences } from '../differences.mjs';
 import {
   compareDatabases, compareSchemaStatement, findDatabaseDifferences, findFileDifferences, loadDatabaseQueries,
-  loadObjects, openInspectedSession,
+  loadObjects,
 } from '../planner/databases.mjs';
+import { buildTakenStatement } from '../planner/schema-change-sessions.mjs';
 import { buildSessionStatement } from '../planner/schema-statements.mjs';
 import {
-  askSqlite, compareStatement, findAnswerDifferences, isInTransaction, openSqliteFile, PACKAGE_DATABASE,
-  SQLITE_DATABASE, startDatabase, startSessionSqlite, toSessionPath,
+  askSqlite, compareStatement, findAnswerDifferences, isInTransaction, openSession, openSessionFiles,
+  openSqliteFile, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase, startSessionSqlite, toSessionPath,
 } from '../planner/sessions.mjs';
+import { createStatementTrail, shortenStatement } from '../planner/shown-statements.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
-import { reopenSession } from './sessions.mjs';
 
 // One file on which the package and a sqlite3 work in turns, each going on with what the other one left. That sqlite3
 // is called the guest here.
@@ -27,17 +25,15 @@ import { reopenSession } from './sessions.mjs';
 //   package.db    the package              the guest
 //   test.db       its partner              its partner
 //
-// The session of the package is one of openInspectedSession, and that of the guest { bench, sqlite, guest }, where
-// sqlite is the partner in both.
+// The session of the package is one of openSession, and that of the guest { bench, sqlite, guest }, where sqlite is the
+// partner in both.
 
-const SHOWN_LENGTH = 200;
-
-const setForeignKeys = (isOn) => `PRAGMA foreign_keys = ${isOn};`;
+const buildForeignKeysPragma = (isOn) => `PRAGMA foreign_keys = ${isOn};`;
 
 const enterPackage = async (session, { enforcesKeys }) =>
 {
-  await reopenSession(session);
-  const { differences } = await compareStatement(session, setForeignKeys(enforcesKeys));
+  await openSessionFiles(session);
+  const { differences } = await compareStatement(session, buildForeignKeysPragma(enforcesKeys));
   expectNoDifferences(differences);
 };
 
@@ -45,7 +41,7 @@ const startGuestSqlite = async (bench, databaseName, { enforcesKeys }) =>
 {
   const sqlite = await startSessionSqlite(bench, databaseName);
   await openSqliteFile(sqlite, databaseName);
-  await expectAnswer(sqlite, setForeignKeys(enforcesKeys), '');
+  await expectAnswer(sqlite, buildForeignKeysPragma(enforcesKeys), '');
 
   return sqlite;
 };
@@ -65,7 +61,7 @@ const findGuestDifferences = async ({ bench, sqlite, guest }, statement) =>
   const guestAnswer = await askSqlite({ bench: bench, sqlite: guest }, statement);
 
   return findAnswerDifferences(answer, guestAnswer).map((text) =>
-    `${statement.slice(0, SHOWN_LENGTH)}, where the package is sqlite3 on the file of the package\n${text}`);
+    `${shortenStatement(statement)}, where the package is sqlite3 on the file of the package\n${text}`);
 };
 
 // What the guest finds in the file that the package left, with its log if there is one.
@@ -86,14 +82,12 @@ const findGuestDatabaseDifferences = async (session) =>
 // that the turn leaves a change also where everything before it was undone.
 const takeTurn = async (session, { tableName, statementCount, buildStatement, compare }) =>
 {
-  const run = [];
+  const noteStatement = createStatementTrail();
 
   const runStatement = async (statement) =>
   {
-    run.push(statement.slice(0, SHOWN_LENGTH));
-    const differences = await compare(encodeStatement(statement));
     // Behind a difference the two files are not the same any more.
-    expectNoDifferences(differences.length === 0 ? [] : [[...run, ...differences].join('\n')]);
+    expectNoDifferences(noteStatement(statement, await compare(encodeStatement(statement))));
   };
 
   for (let i = 0; i < statementCount; i += 1)
@@ -139,7 +133,7 @@ const takeGuestTurn = (session, { random, statementCount }, turn) =>
 // that it keeps in memory. settings are { layout, random, turnCount, statementCount, enforcesKeys }.
 export const takeTurnsWhileOpen = async (bench, settings) =>
 {
-  const packageSession = await openInspectedSession(bench, 'connection');
+  const packageSession = await openSession(bench, 'connection');
   await startDatabase(packageSession, settings.layout);
   await enterPackage(packageSession, settings);
   const guestSession = await openGuestSession(bench, settings);
@@ -158,9 +152,9 @@ const killWithLogs = async (bench, programs) =>
 {
   await Promise.all(programs.map((program) => program.kill()));
 
-  for (const path of [bench.walPath, `${toSessionPath(bench, PACKAGE_DATABASE)}-wal`])
+  for (const { walPath } of [bench, toDatabasePaths(toSessionPath(bench, PACKAGE_DATABASE))])
   {
-    assert.ok(existsSync(path) && (await stat(path)).size > 0, `the turn leaves a log with frames at ${path}`);
+    assert.ok((await loadFileSize(walPath)) > 0, `the turn leaves a log with frames at ${walPath}`);
   }
 };
 
@@ -168,7 +162,7 @@ const killWithLogs = async (bench, programs) =>
 // turn ends with a kill, so that the next one begins with the log of the other side.
 export const takeTurnsOverLogs = async (bench, settings) =>
 {
-  let packageSession = await openInspectedSession(bench, 'connection');
+  let packageSession = await openSession(bench, 'connection');
   await startDatabase(packageSession, { ...settings.layout, isWalMode: true });
   await enterPackage(packageSession, settings);
 
@@ -183,7 +177,7 @@ export const takeTurnsOverLogs = async (bench, settings) =>
     await takeGuestTurn(guestSession, settings, i);
     await killWithLogs(bench, [guestSession.sqlite, guestSession.guest]);
 
-    packageSession = await openInspectedSession(bench, 'connection');
+    packageSession = await openSession(bench, 'connection');
     await enterPackage(packageSession, settings);
     expectNoDifferences(await findDatabaseDifferences(packageSession, 'main'));
   }

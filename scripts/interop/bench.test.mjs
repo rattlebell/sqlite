@@ -5,7 +5,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { askForValue, expectText, loadFilePages, openBench, shortenAroundDifference } from './bench.mjs';
+import {
+  askForValue, expectHalfWritten, expectText, loadFile, loadFilePages, loadFileSize, openBench,
+  shortenAroundDifference,
+} from './bench.mjs';
 
 describe('askForValue', () =>
 {
@@ -95,6 +98,38 @@ describe('copyDatabase', () =>
     assert.equal(await readFile(copyOfAll.journalPath, 'utf8'), 'old pages');
     assert.equal(await readFile(copyOfAll.walPath, 'utf8'), 'frames');
     assert.equal(existsSync(copyOfAll.shmPath), false);
+  });
+});
+
+describe('loadFileSize', () =>
+{
+  it('gives the bytes of a file, and 0 where there is none', async (context) =>
+  {
+    const bench = await openBench({});
+    context.after(() => bench.close());
+    await writeFile(bench.walPath, 'frames');
+
+    assert.equal(await loadFileSize(bench.walPath), 6);
+    assert.equal(await loadFileSize(bench.journalPath), 0);
+  });
+});
+
+describe('expectHalfWritten', () =>
+{
+  it('takes a file that changed beside a journal alone', async (context) =>
+  {
+    const bench = await openBench({});
+    context.after(() => bench.close());
+    await writeFile(bench.databasePath, 'pages');
+    const fileBefore = await loadFile(bench.databasePath);
+    await writeFile(bench.journalPath, 'old pages');
+    await assert.rejects(expectHalfWritten(bench, fileBefore), /the pages of the file after the kill/u);
+
+    await writeFile(bench.databasePath, 'other');
+    await expectHalfWritten(bench, fileBefore);
+
+    await writeFile(bench.journalPath, '');
+    await assert.rejects(expectHalfWritten(bench, fileBefore), /the bytes of the journal after the kill/u);
   });
 });
 

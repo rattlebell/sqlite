@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 
-import { expectAnswer, expectPagesInTransaction, expectText, loadFile, NO_FILE } from '../bench.mjs';
+import { expectAnswer, expectPagesInTransaction, expectText, loadFile, loadFileSize, NO_FILE } from '../bench.mjs';
 import {
   commitHeaderField,
   commitText,
@@ -12,7 +12,6 @@ import {
   createWalNotes,
   expectWholeFile,
   FRAME_HEADER_LENGTH,
-  loadLogSize,
   LOG_HEADER_LENGTH,
   startSqliteOnCopy,
 } from '../logs.mjs';
@@ -110,10 +109,10 @@ const leftLogs = [
     leave: async ({ writer, bench }) =>
     {
       await commitText(writer, 'bbbb');
-      const sizeBefore = await loadLogSize(bench);
+      const sizeBefore = await loadFileSize(bench.walPath);
       await writer.begin();
       await writer.replace('cccc');
-      assert.ok((await loadLogSize(bench)) > sizeBefore, 'frames of the transaction are in the log');
+      assert.ok((await loadFileSize(bench.walPath)) > sizeBefore, 'frames of the transaction are in the log');
     },
   },
 ];
@@ -242,7 +241,7 @@ const checkTornLog = async (bench, createWriter, tornLog) =>
   await createWalNotes(bench, TORN_PAGE_SIZE);
   const writer = await createWriter(bench);
   await commitText(writer, 'bbbb');
-  const lastCommitStart = await loadLogSize(bench);
+  const lastCommitStart = await loadFileSize(bench.walPath);
   await commitText(writer, 'cccc');
   await writer.program.kill();
   await writeFile(bench.walPath, tornLog.change(await readFile(bench.walPath), lastCommitStart));

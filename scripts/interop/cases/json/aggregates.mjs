@@ -1,6 +1,6 @@
 import { buildAggregateCall, createFunctionCases, createLimitCases, pickWindowQuestion } from '../../functions.mjs';
+import { pickFillingWord, pickLabelWord, pickPartWord } from '../../json/words.mjs';
 import { encodeText } from '../../values.mjs';
-import { pickFillingWord, pickLabelWord, pickPartWord } from './building.mjs';
 
 const pickAggregate = (random) =>
 {
