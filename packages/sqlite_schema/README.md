@@ -293,7 +293,10 @@ Its trees and rows stand in the order in which SQLite makes them, first the tabl
 
 - **Names.** A name that begins with `sqlite_` cannot be made, unless `PRAGMA writable_schema` is on.
 - **Defensive mode** takes back what `writable_schema` gives, and refuses a write to a shadow table and the CREATE of a
-  name that is one.
+  name that is one. A suffix of a module may hold an underscore, such as `node_map`: SQLite finds the table `v_node_map`
+  of a virtual table `v` once it is there, but goes by the last underscore for the name of a new object and for the
+  table that a step of a trigger changes, and takes both of these. A view with such a name is kept like a shadow table
+  where it was made behind the virtual table.
 - **Trust.** Without `PRAGMA trusted_schema`, a view, a trigger, or another text of the schema can call only functions
   and name only virtual tables that are `Trust::Innocuous`; `Trust::DirectOnly` never stands there. A statement under
   `TextSettings::is_from_schema` is held to the same.
@@ -414,6 +417,8 @@ limit. Beside them:
   takes it, and fails later or reads the wrong tree. Under `writable_schema` the object is there without a root.
 - **A result column whose name is there three times already** gets the next number that is free. SQLite takes a random
   one.
+- **A shadow table whose suffix holds an underscore** is one from the start. SQLite takes it for any other table until
+  something connects its virtual table, unless the row of that one stands behind its own.
 - **A temporary trigger on a bare name of a table in another database** follows that name whenever a schema is read.
   SQLite keeps the table it had until it reads the temporary schema again.
 - **Five or more temporary triggers on tables of other databases** run in the order they were made. SQLite takes the
