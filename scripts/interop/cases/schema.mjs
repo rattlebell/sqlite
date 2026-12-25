@@ -27,9 +27,10 @@ const MOST_OTHER_FAULTS = 0.015;
 // The module of the test program does not look at the tables behind its own.
 const moduleFaultPattern = /vtable constructor failed: |invalid fts5 file format /u;
 const moduleStatement = 'CREATE VIRTUAL TABLE f USING fts5(a, b)';
-// A row that no statement writes, since sqlite3 creates no table of a module it does not have.
-const missingModuleInsert =
-  "INSERT INTO sqlite_schema VALUES('table', 'm', 'm', 0, 'CREATE VIRTUAL TABLE m USING nope(a, b)');";
+// A row that no statement writes, since sqlite3 creates no table of a module it does not have. Its name is none of the
+// corpus, from which a mutated statement takes the names of its own tables.
+const missingModuleInsert = `INSERT INTO sqlite_schema VALUES(
+  'table', 'of_missing_module', 'of_missing_module', 0, 'CREATE VIRTUAL TABLE of_missing_module USING nope(a, b)');`;
 
 const pragmaColumns = {
   table_list: ['schema', 'name', 'type', 'ncol', 'wr', 'strict'],
