@@ -14,8 +14,7 @@ use rattlebell__sqlite_schema::{
     BoundExpressionKind, BoundInSet, BoundInsert, BoundQuery, BoundSelect, BoundSourceKind, BoundStatement, BoundTable,
     BoundUpdate, BuiltInCollations, Catalog, ChangeTarget, DatabaseAccess, DatabaseChange, DatabaseSchema,
     DeclaredTable, Environment, ModuleCall, ModuleRequest, ModuleTable, ModuleWork, Modules, OpenDatabase, Prepared,
-    PreparedStatement, Relation, SchemaError, SchemaHeader, SchemaPlan, SchemaRow, SchemaSettings,
-    TextSettings,
+    PreparedStatement, Relation, SchemaError, SchemaHeader, SchemaPlan, SchemaRow, SchemaSettings, TextSettings,
 };
 use rattlebell__sqlite_syntax::{ObjectKind, Text};
 use rattlebell__sqlite_vm::{
@@ -95,17 +94,8 @@ const ATTACH: &str = "ATTACH ':memory:' AS ";
 /// A connection whose databases hold a schema.
 pub struct TestConnection {
     pub catalog: Catalog,
-    pub settings: SchemaSettings,
-    /// Those of each text that is prepared from here on.
-    pub text: TextSettings,
-    /// Who is asked for each access, if anybody is.
-    pub authorizer: Option<Arc<TestAuthorizer>>,
-    /// `TestModules`, unless a test has modules of its own.
-    pub modules: Arc<dyn Modules + Send + Sync>,
-    /// Whether its statements run within another one.
-    pub is_within_statement: bool,
-    functions: Arc<FunctionRegistry>,
-    collations: Arc<BuiltInCollations>,
+    /// What its statements are prepared with. `TestModules` are its modules, unless a test has some of its own.
+    pub environment: Environment,
 }
 
 /// An authorizer that allows every access but some, and writes each one down as the shell does under `.auth on`, such as
@@ -205,18 +195,21 @@ impl TestConnection {
                 Arc::new(empty_schema(DatabaseId::MAIN, "main")),
                 Arc::new(empty_schema(DatabaseId::TEMPORARY, "temp")),
             ),
-            settings: SchemaSettings { trusts_schema: false, ..SchemaSettings::default() },
-            text: TextSettings::default(),
-            authorizer: None,
-            modules: Arc::new(TestModules::new()),
-            is_within_statement: false,
-            functions: Arc::new(functions()),
-            collations: Arc::new(BuiltInCollations),
+            environment: Environment {
+                functions: Arc::new(functions()),
+                collations: Arc::new(BuiltInCollations),
+                modules: Arc::new(TestModules::new()),
+                authorizer: None,
+                settings: SchemaSettings { trusts_schema: false, ..SchemaSettings::default() },
+                text: TextSettings::default(),
+                is_within_statement: false,
+            },
         };
         for statement in statements {
+            let settings = &mut connection.environment.settings;
             match *statement {
-                "PRAGMA foreign_keys = ON" => connection.settings.enforces_foreign_keys = true,
-                "PRAGMA recursive_triggers = ON" => connection.settings.runs_triggers_recursively = true,
+                "PRAGMA foreign_keys = ON" => settings.enforces_foreign_keys = true,
+                "PRAGMA recursive_triggers = ON" => settings.runs_triggers_recursively = true,
                 _ => {
                     if let Some(name) = statement.strip_prefix(ATTACH) {
                         let count = connection.catalog.databases().count() - 2;
@@ -250,34 +243,37 @@ impl TestConnection {
 
     /// Puts a schema of the rows of these lines in the place of the one that a database has.
     pub fn take_rows<Line: AsRef<str>>(&mut self, database: OpenDatabase, lines: &[Line]) {
-        let schema = schema_of(database, lines, header(), &self.environment());
+        let schema = schema_of(database, lines, header(), &self.environment);
         self.catalog.replace(Arc::new(schema));
     }
 
     /// The same while the schema is trusted, which it no longer is behind that, as after `PRAGMA trusted_schema = OFF`.
     /// So its definitions can hold what the connection refuses.
     pub fn take_trusted_rows<Line: AsRef<str>>(&mut self, database: OpenDatabase, lines: &[Line]) {
-        self.settings.trusts_schema = true;
+        self.environment.settings.trusts_schema = true;
         self.take_rows(database, lines);
-        self.settings.trusts_schema = false;
+        self.environment.settings.trusts_schema = false;
     }
 
-    /// Adds a function to those that a statement can call. Whoever has the registry from before keeps it as it was.
-    pub fn register(&mut self, function: FunctionDefinition) {
-        let mut functions = (*self.functions).clone();
-        functions.register(Origin::BuiltIn, function);
-        self.functions = Arc::new(functions);
+    /// Makes the functions that a statement can call those of the shell and these, all of them at once. Whoever has the
+    /// registry from before keeps it as it was.
+    pub fn register(&mut self, added: impl IntoIterator<Item = FunctionDefinition>) {
+        let mut functions = functions();
+        for function in added {
+            functions.register(Origin::BuiltIn, function);
+        }
+        self.environment.functions = Arc::new(functions);
     }
 
     /// What comes of the first statement of a text.
     pub fn prepare(&self, text: &[u8]) -> Result<Prepared, SchemaError> {
-        prepare(text, &self.catalog, &self.environment())
+        prepare(text, &self.catalog, &self.environment)
     }
 
     /// What comes of a text where every access is allowed, and the accesses it asks for until then.
     pub fn prepare_allowed(&self, text: &[u8]) -> (Result<Prepared, SchemaError>, Vec<String>) {
         let authorizer = TestAuthorizer::new(&[]);
-        let environment = Environment { authorizer: Some(authorizer.clone()), ..self.environment() };
+        let environment = Environment { authorizer: Some(authorizer.clone()), ..self.environment.clone() };
         let answer = prepare(text, &self.catalog, &environment);
         (answer, authorizer.take_heard())
     }
@@ -370,17 +366,18 @@ impl TestConnection {
             encoding: change.encoding.unwrap_or(old.encoding),
             page_count: old.page_count.max(header().page_count),
         };
-        let database = OpenDatabase { id: change.database, name: schema.name().clone(), access: schema.access() };
-        DatabaseSchema::from_rows(database, rows, header, &self.environment())
+        // `OP_ParseSchema` reads the rows while the statement runs.
+        let environment = Environment { is_within_statement: true, ..self.environment.clone() };
+        DatabaseSchema::from_rows(schema.opened().clone(), rows, header, &environment)
     }
 
     /// What `fts5` does with the tables it keeps its index in.
     fn change_shadow_tables(&mut self, database: DatabaseId, call: &ModuleCall) -> Result<(), ChangeError> {
         // The module runs its statements within the one of the caller, and `OP_VRename` has it leave views and triggers
         // alone.
-        let (settings, was_within_statement) = (self.settings, self.is_within_statement);
-        self.is_within_statement = true;
-        self.settings.alters_tables_as_before = true;
+        let environment = self.environment.clone();
+        self.environment.is_within_statement = true;
+        self.environment.settings.alters_tables_as_before = true;
         let schema = self.catalog.schema(database).map(|schema| schema.name().clone());
         let schema = in_quotes(schema.as_ref().map_or(&[], Text::as_bytes), b'"');
         let table = &call.declared.table().name;
@@ -408,7 +405,7 @@ impl TestConnection {
             })?;
             self.apply(&plan)
         });
-        (self.settings, self.is_within_statement) = (settings, was_within_statement);
+        self.environment = environment;
         done
     }
 
@@ -420,19 +417,6 @@ impl TestConnection {
             other => panic!("no virtual table: {:?}", other),
         };
         (0..count).map(|place| format!(", c{}", place)).collect::<String>() + ")"
-    }
-
-    /// What its statements are prepared with, behind the handles of this connection.
-    pub fn environment(&self) -> Environment {
-        Environment {
-            functions: self.functions.clone(),
-            collations: self.collations.clone(),
-            modules: self.modules.clone(),
-            authorizer: self.authorizer.clone().map(|authorizer| authorizer as Arc<dyn Authorizer + Send + Sync>),
-            settings: self.settings,
-            text: self.text,
-            is_within_statement: self.is_within_statement,
-        }
     }
 
     /// A statement that is taken.
@@ -543,12 +527,12 @@ impl TestConnection {
     /// Holds a change of the schema to an access without which nothing of it is done: ignored it leaves an empty plan,
     /// and denied it refuses the statement. Nobody is asked afterwards.
     pub fn check_needed_access(&mut self, statement: &str, access: &'static str) {
-        self.authorizer = Some(TestAuthorizer::new(&[(access, Authorization::Ignore)]));
+        self.environment.authorizer =Some(TestAuthorizer::new(&[(access, Authorization::Ignore)]));
         assert!(self.plan(statement).databases.is_empty(), "{}: {}", statement, access);
-        self.authorizer = Some(TestAuthorizer::new(&[(access, Authorization::Deny)]));
+        self.environment.authorizer =Some(TestAuthorizer::new(&[(access, Authorization::Deny)]));
         let refusal = self.refusal(statement).map(|error| error.to_string());
         assert_eq!(refusal.as_deref(), Some("not authorized"), "{}: {}", statement, access);
-        self.authorizer = None;
+        self.environment.authorizer =None;
     }
 }
 
