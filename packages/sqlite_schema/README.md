@@ -130,15 +130,18 @@ What a planner does with a bound statement:
   counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
   argument whose virtual table SQLite asks for a function of its own.
 - `Numbering` gives new sources and queries their numbers, and `renew` copies a query so that it can stand beside the
-  first one. `read_common_tables` says which common tables the copy reads once more.
+  first one, whose number `BoundQuery::original` keeps. `read_common_tables` says which common tables the copy reads
+  once more.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
   decides an AND or an OR, `without_collations` what stands behind COLLATE, `without_marks` what stands behind COLLATE
   and `likely` with its kin, and `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
 - `likeness_by` compares as `likeness` does and asks a rule of the planner for each pair of parts first. A `Likeness` as
-  the answer settles the pair, such as `Same` for a parameter whose value is the constant of a partial index. Where the
-  planner wrapped something around a number, its rule answers with the `likeness` of the number.
+  the answer settles the pair, such as `Same` for a parameter whose value is the constant of a partial index.
 - `BoundExpression::is_folded` marks a 0 or a 1 that the parser of SQLite has in place of a condition, such as
   `x IN ()`. Behind a plus or a minus, SQLite takes it for no number where it guesses how many rows `y = +0` keeps.
+- `BoundExpression::decides_nothing` marks a number that `computed_part` lets decide no AND and no OR, so that both
+  sides are computed. `prepare` gives it to the 0 or the 1 of a test for NULL in a WHERE over a column that is never
+  NULL. A planner gives it to the numbers in the ON of a LEFT JOIN that it turns into an inner join.
 - `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
   an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
 - `BoundUpdate::changed` and `BoundUpsertUpdate::changed` are the `ChangedColumns`: which columns get a new value, the

@@ -106,6 +106,11 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     source has them.
   - `BoundView` has the field `affinities`, the type that each column of the view prefers. An UPDATE converts its new
     row by them.
+- mark a number that decides no AND and no OR (#55)
+  - `BoundExpression` has the field `decides_nothing`, whether it is such a number. `computed_part` keeps both sides of
+    an AND and an OR beside it, and `likeness` does not ask for it. `BoundExpression::plain` sets it to `false`.
+  - `BoundQuery` has the field `original`, the number of the query that it is a copy of, or its own. `Numbering::renew`
+    keeps it.
 - follow SQLite in calls with OVER and odd names (#55)
   - `Environment::functions` is the `FunctionRegistry` of `sqlite_functions` itself, and the trait `Functions` is gone.
 - list the pragmas that read the schema (#52)
@@ -188,7 +193,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     in SQLite.
 
 - fold tests for NULL and check rows of VALUES as SQLite does (#23)
-  - In a WHERE, `x IS NULL` of a column that is never NULL is the `Plus` of a 0, and reads no row of a query around it.
+  - In a WHERE, `x IS NULL` of a column that is never NULL is a 0 and reads no row of a query around it.
   - `VALUES (1), ((1, 1) = (1, 2, 3) OR 2)` is taken, since nothing needs the comparison that is wrong. Where the
     row itself needs it, the statement is refused even if nobody needs the row, as in
     `1 OR (VALUES (1), ((1, 1) = (1, 2, 3)))`.
