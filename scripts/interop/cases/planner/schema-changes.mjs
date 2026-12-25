@@ -679,6 +679,41 @@ const droppedTableTopics = [
     ],
   },
   {
+    // The rows that went in with the keys off were never counted, so the DROP TABLE and the new parent bring the count
+    // of the violations below 0.
+    name: 'constraints that go while violations wait',
+    setup: [
+      'CREATE TABLE p(a INTEGER PRIMARY KEY)',
+      'CREATE TABLE c(x CONSTRAINT k REFERENCES p DEFERRABLE INITIALLY DEFERRED)',
+      'CREATE TABLE d(y CONSTRAINT k REFERENCES p)',
+      'CREATE TABLE e(z REFERENCES missing DEFERRABLE INITIALLY DEFERRED)',
+      'INSERT INTO c VALUES (6), (6)',
+      'INSERT INTO e VALUES (1), (2)',
+    ],
+    statements: [
+      'PRAGMA foreign_keys = 1',
+      'BEGIN',
+      'INSERT INTO c VALUES (5)',
+      'ALTER TABLE d DROP CONSTRAINT k',
+      'INSERT INTO p VALUES (6)',
+      'ALTER TABLE d DROP CONSTRAINT k',
+      'ROLLBACK',
+      'BEGIN',
+      'INSERT INTO c VALUES (5)',
+      'DROP TABLE e',
+      'ALTER TABLE c DROP CONSTRAINT k',
+      'COMMIT',
+      'ROLLBACK',
+      'BEGIN',
+      'PRAGMA defer_foreign_keys = 1',
+      'INSERT INTO d VALUES (7)',
+      'ALTER TABLE d DROP CONSTRAINT k',
+      'DELETE FROM d',
+      'ALTER TABLE d DROP CONSTRAINT k',
+      'COMMIT',
+    ],
+  },
+  {
     name: 'a table that goes with the keys off',
     setup: [
       'CREATE TABLE p(a INTEGER PRIMARY KEY)',
