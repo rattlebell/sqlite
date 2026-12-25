@@ -1,10 +1,9 @@
 //! A connection for the tests: the functions and the collations of sqlite3, three of its modules, and schemas made of
 //! CREATE statements or of the rows of a schema table, with the questions a test asks of a statement over them.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rattlebell__sqlite_format::{SchemaFormat, TextEncoding, Value, ValueRef};
 use rattlebell__sqlite_functions::{
@@ -111,10 +110,13 @@ pub struct TestConnection {
     pub catalog: Catalog,
     pub settings: SchemaSettings,
     /// Who is asked for each access, if anybody is.
-    pub authorizer: Option<TestAuthorizer>,
+    pub authorizer: Option<Arc<TestAuthorizer>>,
     /// `TestModules`, unless a test has modules of its own.
-    pub modules: Box<dyn Modules>,
-    functions: FunctionRegistry,
+    pub modules: Arc<dyn Modules + Send + Sync>,
+    /// Whether its statements run within another one.
+    pub is_within_statement: bool,
+    functions: Arc<FunctionRegistry>,
+    collations: Arc<BuiltInCollations>,
 }
 
 /// An authorizer that allows every access but some, and writes each one down as the shell does under `.auth on`, such as
@@ -122,16 +124,17 @@ pub struct TestConnection {
 pub struct TestAuthorizer {
     /// The accesses that get another answer, in that form.
     answers: Vec<(&'static str, Authorization)>,
-    heard: RefCell<Vec<String>>,
+    heard: Mutex<Vec<String>>,
 }
 
 impl TestAuthorizer {
-    pub fn new(answers: &[(&'static str, Authorization)]) -> TestAuthorizer {
-        TestAuthorizer { answers: answers.to_vec(), heard: RefCell::new(Vec::new()) }
+    /// Behind an `Arc`, as an `Environment` takes it.
+    pub fn new(answers: &[(&'static str, Authorization)]) -> Arc<TestAuthorizer> {
+        Arc::new(TestAuthorizer { answers: answers.to_vec(), heard: Mutex::new(Vec::new()) })
     }
 
     fn take_heard(&self) -> Vec<String> {
-        self.heard.take()
+        std::mem::take(&mut self.heard.lock().unwrap())
     }
 }
 
@@ -151,7 +154,7 @@ impl Authorizer for TestAuthorizer {
             }
         }
         let answer = self.answers.iter().find(|(known, _)| line == *known).map(|(_, answer)| *answer);
-        self.heard.borrow_mut().push(line);
+        self.heard.lock().unwrap().push(line);
         answer.unwrap_or(Authorization::Allow)
     }
 }
@@ -215,8 +218,10 @@ impl TestConnection {
             ),
             settings: SchemaSettings { trusts_schema: false, ..SchemaSettings::default() },
             authorizer: None,
-            modules: Box::new(TestModules::new()),
-            functions: functions(),
+            modules: Arc::new(TestModules::new()),
+            is_within_statement: false,
+            functions: Arc::new(functions()),
+            collations: Arc::new(BuiltInCollations),
         };
         for statement in statements {
             match *statement {
@@ -267,9 +272,11 @@ impl TestConnection {
         self.settings.trusts_schema = false;
     }
 
-    /// Adds a function to those that a statement can call.
+    /// Adds a function to those that a statement can call. Whoever has the registry from before keeps it as it was.
     pub fn register(&mut self, function: FunctionDefinition) {
-        self.functions.register(Origin::BuiltIn, function);
+        let mut functions = (*self.functions).clone();
+        functions.register(Origin::BuiltIn, function);
+        self.functions = Arc::new(functions);
     }
 
     /// What comes of the first statement of a text.
@@ -280,7 +287,7 @@ impl TestConnection {
     /// What comes of a text where every access is allowed, and the accesses it asks for until then.
     pub fn prepare_allowed(&self, text: &[u8]) -> (Result<Prepared, SchemaError>, Vec<String>) {
         let authorizer = TestAuthorizer::new(&[]);
-        let environment = Environment { authorizer: Some(&authorizer), ..self.environment() };
+        let environment = Environment { authorizer: Some(authorizer.clone()), ..self.environment() };
         let answer = prepare(text, &self.catalog, &environment);
         (answer, authorizer.take_heard())
     }
@@ -379,9 +386,10 @@ impl TestConnection {
 
     /// What `fts5` does with the tables it keeps its index in.
     fn change_shadow_tables(&mut self, database: DatabaseId, call: &ModuleCall) -> Result<(), ChangeError> {
-        // The module may do so where nobody else may, and `OP_VRename` has it leave views and triggers alone.
-        let settings = self.settings;
-        self.settings.is_defensive = false;
+        // The module runs its statements within the one of the caller, and `OP_VRename` has it leave views and triggers
+        // alone.
+        let (settings, was_within_statement) = (self.settings, self.is_within_statement);
+        self.is_within_statement = true;
         self.settings.alters_tables_as_before = true;
         let schema = self.catalog.schema(database).map(|schema| schema.name().clone());
         let schema = quoted(schema.as_ref().map_or(&[], Text::as_bytes), b'"');
@@ -410,7 +418,7 @@ impl TestConnection {
             })?;
             self.apply(&plan)
         });
-        self.settings = settings;
+        (self.settings, self.is_within_statement) = (settings, was_within_statement);
         done
     }
 
@@ -424,13 +432,15 @@ impl TestConnection {
         (0..count).map(|place| format!(", c{}", place)).collect::<String>() + ")"
     }
 
-    pub fn environment(&self) -> Environment<'_> {
+    /// What its statements are prepared with, behind the handles of this connection.
+    pub fn environment(&self) -> Environment {
         Environment {
-            functions: &self.functions,
-            collations: &BuiltInCollations,
-            modules: &*self.modules,
-            authorizer: self.authorizer.as_ref().map(|authorizer| authorizer as &dyn Authorizer),
+            functions: self.functions.clone(),
+            collations: self.collations.clone(),
+            modules: self.modules.clone(),
+            authorizer: self.authorizer.clone().map(|authorizer| authorizer as Arc<dyn Authorizer + Send + Sync>),
             settings: self.settings,
+            is_within_statement: self.is_within_statement,
         }
     }
 
@@ -646,7 +656,7 @@ pub fn read_lines<Line: AsRef<str>>(
     database: OpenDatabase,
     lines: &[Line],
     header: SchemaHeader,
-    environment: &Environment<'_>,
+    environment: &Environment,
 ) -> Result<DatabaseSchema, SchemaError> {
     let rows = lines.iter().zip(1..).map(|(line, rowid)| row_of(line.as_ref(), rowid, header.encoding)).collect();
     DatabaseSchema::from_rows(database, rows, header, environment)
@@ -657,7 +667,7 @@ pub fn schema_of<Line: AsRef<str>>(
     database: OpenDatabase,
     lines: &[Line],
     header: SchemaHeader,
-    environment: &Environment<'_>,
+    environment: &Environment,
 ) -> DatabaseSchema {
     match read_lines(database, lines, header, environment) {
         Ok(schema) => schema,
@@ -709,7 +719,7 @@ struct TestModules {
     json_each: ModuleTable,
     fsdir: ModuleTable,
     /// The handles of the tables of `fts5`, by their database and their name.
-    made: RefCell<BTreeMap<(String, String), Arc<VirtualTable>>>,
+    made: Mutex<BTreeMap<(String, String), Arc<VirtualTable>>>,
 }
 
 impl TestModules {
@@ -724,7 +734,7 @@ impl TestModules {
         TestModules {
             json_each: table("json_each", &json_each, ["json", "root"], Trust::Innocuous),
             fsdir: table("fsdir", &fsdir, ["path", "dir"], Trust::DirectOnly),
-            made: RefCell::new(BTreeMap::new()),
+            made: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -787,7 +797,7 @@ impl Modules for TestModules {
         let declaration = TableDeclaration::new(columns).map_err(|_| refusal())?.with_trust(Trust::Innocuous);
         let (database, name) = (request.database.to_string(), request.table.to_string());
         let handle = handle_of(&database, &name);
-        let handle = Arc::clone(self.made.borrow_mut().entry((database, name)).or_insert(handle));
+        let handle = Arc::clone(self.made.lock().unwrap().entry((database, name)).or_insert(handle));
         Ok(Some(ModuleTable { handle, declaration: Arc::new(declaration), is_writable: true, row_key: None }))
     }
 
