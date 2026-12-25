@@ -6,14 +6,14 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
 
 ### Features
 
-- tell the page size of an empty database (#37)
+- tell the page size of an empty database (#39)
   - `Btree::geometry` gives the size of the pages, while a database is empty the one it gets with the first write.
 
 ### Fixes
 
-- keep the transaction that reads when the first page of an empty database cannot be made (#37)
-  - `Btree::begin_write` ended it after a failure of the file system, and answered a failure of the way back in place of
-    the first one.
+- tell the page size of an empty database (#39)
+  - `Btree::begin_write` keeps the transaction that reads where the first page of an empty database cannot be made. It
+    ended that after a failure of the file system, and answered a failure of the way back in place of the first one.
 - lay out pages as sqlite does when it replaces and fills (#27)
   - An entry that is replaced takes its overflow pages before those of the old one become free, or is written over it
     where both are equally long. No page is joined with its neighbours for a shorter entry before the next delete.
