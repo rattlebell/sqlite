@@ -93,6 +93,8 @@ one has the loose `PartialEq` alone, and the other two have no comparison.
 - A node of more than 65,472 bytes is refused, which is the size for the largest page. The module makes no larger one.
 - `CREATE VIRTUAL TABLE` looks at the form of each argument before it looks for a name that comes twice, so of two
   faults it can tell the other one.
+- A scan that stands on its last row keeps the table from a change like any other, where SQLite can have let go of the
+  tree already.
 - Behind a change that fails on a damaged tree, `total_changes()` and `last_insert_rowid()` can differ, because SQLite
   still writes the nodes it holds before it undoes them. The rows are the same.
 - Behind a row that `OR IGNORE` passed over, SQLite can give the message of that row for a later failure by damage.
