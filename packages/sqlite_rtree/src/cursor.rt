@@ -1,0 +1,117 @@
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::mem;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_vm::{
+    CallError, ColumnUse, FilterCall, HostStatement, SubtypedValue, TableScan, VmError,
+};
+
+use crate::connected_tree::{ConnectedTree, StandingScan};
+use crate::core::cell::Cell;
+use crate::core::search::{find_row, TreeSearch};
+use crate::query::TreeQuery;
+use crate::shadow::ShadowStore;
+use crate::tree_form::{ColumnPlace, ScanTarget};
+
+/// A scan over a table. `RtreeCursor` in `rtree.c`.
+pub(crate) struct TreeCursor {
+    tree: Arc<ConnectedTree>,
+    walk: Walk,
+    /// The row it stands on.
+    row: Option<StandingRow>,
+}
+
+/// How a scan goes on.
+enum Walk {
+    /// There is no row but the one it stands on, if any.
+    Done,
+    Search { search: TreeSearch, queries: BTreeMap<usize, Box<dyn TreeQuery + Send>> },
+}
+
+struct StandingRow {
+    cell: Cell,
+    /// The values of the auxiliary columns, once one was asked for.
+    auxiliary: Option<Vec<Value>>,
+    /// Keeps the table from a change.
+    _scan: StandingScan,
+}
+
+impl TreeCursor {
+    /// A scan that stands on no row.
+    pub(crate) fn new(tree: Arc<ConnectedTree>) -> TreeCursor {
+        TreeCursor { tree, walk: Walk::Done, row: None }
+    }
+
+    /// Stands on the row that `cell` is of, or on none, and answers which.
+    fn stand_on(&mut self, cell: Option<Cell>) -> bool {
+        self.row = cell.map(|cell| StandingRow { cell, auxiliary: None, _scan: StandingScan::begin(&self.tree) });
+        self.row.is_some()
+    }
+
+    /// The row it stands on. Nobody asks where there is none.
+    fn standing_row(&mut self) -> Result<&mut StandingRow, CallError> {
+        Ok(self.row.as_mut().ok_or(VmError::Failed)?)
+    }
+}
+
+impl TableScan for TreeCursor {
+    /// `rtreeFilter`.
+    fn filter(&mut self, call: &mut FilterCall<'_>, host: &mut dyn HostStatement) -> Result<bool, CallError> {
+        (self.walk, self.row) = (Walk::Done, None);
+        let layout = &self.tree.layout;
+        let cell = match self.tree.form.begin_scan(layout, call, host.context())? {
+            ScanTarget::Row(rowid) => {
+                find_row(&mut ShadowStore::new(&self.tree.tables, host), layout.shape, rowid)?
+            }
+            ScanTarget::Nothing => None,
+            ScanTarget::Search { constraints, queries } => {
+                self.walk = Walk::Search { search: TreeSearch::new(layout.shape, constraints), queries };
+                return self.next(host);
+            }
+        };
+        Ok(self.stand_on(cell))
+    }
+
+    /// `rtreeNext`.
+    fn next(&mut self, host: &mut dyn HostStatement) -> Result<bool, CallError> {
+        self.row = None;
+        let Walk::Search { search, queries } = &mut self.walk else {
+            return Ok(false);
+        };
+        search.next(&mut ShadowStore::new(&self.tree.tables, host), &mut |place, region| {
+            queries.get_mut(&place).ok_or(VmError::Failed)?.judge(region)
+        })?;
+        let cell = search.cell().copied();
+        Ok(self.stand_on(cell))
+    }
+
+    /// `rtreeColumn`. A value that an UPDATE leaves as it is comes too, since the change needs it.
+    fn column(
+        &mut self,
+        column: usize,
+        _: ColumnUse,
+        host: &mut dyn HostStatement,
+    ) -> Result<SubtypedValue, CallError> {
+        let tree = self.tree.clone();
+        let row = self.standing_row()?;
+        let place = match tree.form.column(&tree.layout, &row.cell, column) {
+            ColumnPlace::Cell(value) => return Ok(value.into()),
+            ColumnPlace::Auxiliary(place) => place,
+        };
+        let values = match row.auxiliary.take() {
+            Some(values) => values,
+            None => ShadowStore::new(&tree.tables, host).read_auxiliary(row.cell.id)?,
+        };
+        let value = values.get(place).cloned().unwrap_or(Value::Null);
+        row.auxiliary = Some(values);
+        Ok(value.into())
+    }
+
+    /// `rtreeRowid`.
+    fn rowid(&mut self, _: &mut dyn HostStatement) -> Result<i64, CallError> {
+        Ok(self.standing_row()?.cell.id)
+    }
+}

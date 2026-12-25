@@ -1,0 +1,221 @@
+//! The programs over one virtual table, as a planner writes them.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{Collation, TextEncoding, Value};
+use rattlebell__sqlite_functions::Implementation;
+use rattlebell__sqlite_vm::{
+    ColumnUse, ConflictResolution, DatabaseId, DatabaseUse, IndexPlan, Instruction, Label, Program, ProgramBuilder,
+    Register, RoutineBuilder, ScalarFunction, VirtualChange, VirtualCursor, VirtualTable, VirtualTableId,
+};
+use sqlite_planner_tests::support::{Failure, PlannedConnection};
+use sqlite_vm_tests::support::{
+    define_over_table, load, load_all, load_one, push_emit, register_at, READING, WRITING,
+};
+
+/// A column of a table, or `None` for its rowid.
+pub type Column = Option<usize>;
+
+/// The table of a statement.
+pub struct Target {
+    pub handle: Arc<VirtualTable>,
+    pub database: DatabaseId,
+    pub encoding: TextEncoding,
+}
+
+/// A row as an INSERT asks for it.
+pub struct NewRow {
+    /// NULL where the statement names none.
+    pub rowid: Value,
+    pub columns: Vec<Value>,
+}
+
+/// The right side of a term.
+pub enum RightSide {
+    Value(Value),
+    Call { name: String, function: Arc<ScalarFunction>, arguments: Vec<Value> },
+}
+
+impl Target {
+    pub fn column_count(&self) -> usize {
+        self.handle.declaration().unwrap().columns().len()
+    }
+}
+
+impl RightSide {
+    /// The call of a function of the connection.
+    pub fn call(connection: &PlannedConnection, name: &str, arguments: Vec<Value>) -> RightSide {
+        let schema = connection.schema();
+        let definition = schema.environment.functions.find(name, arguments.len()).unwrap();
+        let Implementation::Scalar { forms, .. } = definition.implementation() else {
+            panic!("no function of one row: {}", name);
+        };
+        RightSide::Call { name: name.to_string(), function: forms.in_statement().clone(), arguments }
+    }
+
+    fn push(self, routine: &mut RoutineBuilder, into: Register) {
+        match self {
+            RightSide::Value(value) => load(routine, value, into),
+            RightSide::Call { name, function, arguments } => {
+                let call = routine.scalar_call(&name, function, Collation::Binary);
+                let arguments = load_all(routine, &arguments);
+                routine.push(Instruction::CallScalar { call, arguments, into });
+            }
+        }
+    }
+}
+
+/// The main or the temporary database by its name.
+pub fn database_named(name: &str) -> Option<DatabaseId> {
+    match name.to_ascii_lowercase().as_str() {
+        "main" => Some(DatabaseId::MAIN),
+        "temp" => Some(DatabaseId::TEMPORARY),
+        _ => None,
+    }
+}
+
+/// The program that gives these columns of each row of a scan.
+pub fn scan(target: &Target, plan: &IndexPlan, right_sides: Vec<RightSide>, columns: &[Column]) -> Arc<Program> {
+    let reading = DatabaseUse { database: target.database, ..READING };
+    define_over_table(ProgramBuilder::new(target.encoding), &[reading], &target.handle, |routine, table| {
+        let cursor = routine.virtual_cursor(table);
+        let (each, end) = (routine.label(), routine.label());
+        push_filter(routine, cursor, plan, right_sides, end);
+        routine.place(each);
+        let values = routine.registers(columns.len());
+        for (place, column) in columns.iter().enumerate() {
+            push_column(routine, cursor, *column, ColumnUse::Read, register_at(values, place));
+        }
+        push_emit(routine, values);
+        routine.push(Instruction::VirtualNext { cursor, to: each });
+        routine.place(end);
+    })
+}
+
+pub fn insert(
+    connection: &mut PlannedConnection,
+    target: &Target,
+    resolution: ConflictResolution,
+    rows: &[NewRow],
+) -> Result<(), Failure> {
+    change(connection, target, |routine, table| {
+        for row in rows {
+            let rowid = load_one(routine, row.rowid.clone());
+            let change = VirtualChange::Insert { rowid, columns: load_all(routine, &row.columns) };
+            routine.push(Instruction::VirtualUpdate { table, change, resolution, is_last_rowid: true });
+        }
+    })
+}
+
+/// Changes the row that a plan for one row finds, by a scan that stands on it: gives it the `assigned` values, or takes
+/// it out without any.
+pub fn change_one(
+    connection: &mut PlannedConnection,
+    target: &Target,
+    plan: &IndexPlan,
+    right_sides: Vec<RightSide>,
+    assigned: Option<&BTreeMap<Column, Value>>,
+    resolution: ConflictResolution,
+) -> Result<(), Failure> {
+    change(connection, target, |routine, table| {
+        let cursor = routine.virtual_cursor(table);
+        let (passed, end) = (routine.label(), routine.label());
+        push_filter(routine, cursor, plan, right_sides, end);
+        let key = routine.register();
+        push_column(routine, cursor, None, ColumnUse::Read, key);
+        let change = push_change(routine, target, key, assigned, |routine, column, into| {
+            push_column(routine, cursor, Some(column), ColumnUse::Unassigned, into);
+        });
+        // SQLite closes its cursor here, so that the table is free for the change.
+        routine.push(Instruction::VirtualNext { cursor, to: passed });
+        routine.place(passed);
+        routine.push(Instruction::VirtualUpdate { table, change, resolution, is_last_rowid: false });
+        routine.place(end);
+    })
+}
+
+/// The same for rows that a scan gave before, each its rowid and all its columns.
+pub fn change_all(
+    connection: &mut PlannedConnection,
+    target: &Target,
+    rows: &[Vec<Value>],
+    assigned: Option<&BTreeMap<Column, Value>>,
+    resolution: ConflictResolution,
+) -> Result<(), Failure> {
+    change(connection, target, |routine, table| {
+        for row in rows {
+            let key = load_one(routine, row[0].clone());
+            let change = push_change(routine, target, key, assigned, |routine, column, into| {
+                load(routine, row[column + 1].clone(), into);
+            });
+            routine.push(Instruction::VirtualUpdate { table, change, resolution, is_last_rowid: false });
+        }
+    })
+}
+
+/// Loads what a change of the row `key` needs. `push_old` loads the value that a column has.
+fn push_change(
+    routine: &mut RoutineBuilder,
+    target: &Target,
+    key: Register,
+    assigned: Option<&BTreeMap<Column, Value>>,
+    push_old: impl Fn(&mut RoutineBuilder, usize, Register),
+) -> VirtualChange {
+    let Some(assigned) = assigned else { return VirtualChange::Delete { key } };
+    let new_key = assigned.get(&None).map_or(key, |rowid| load_one(routine, rowid.clone()));
+    let columns = routine.registers(target.column_count());
+    let mut unassigned = Vec::new();
+    for column in 0..target.column_count() {
+        let into = register_at(columns, column);
+        match assigned.get(&Some(column)) {
+            Some(value) => load(routine, value.clone(), into),
+            None => {
+                unassigned.push(column);
+                push_old(routine, column, into);
+            }
+        }
+    }
+    VirtualChange::Update { key, new_key, columns, unassigned }
+}
+
+/// Runs a statement that changes a table, by a program that counts its changes.
+fn change(
+    connection: &mut PlannedConnection,
+    target: &Target,
+    write: impl FnOnce(&mut RoutineBuilder, VirtualTableId),
+) -> Result<(), Failure> {
+    let mut program = ProgramBuilder::new(target.encoding);
+    program.count_changes();
+    let writing = DatabaseUse { database: target.database, ..WRITING };
+    connection.run_by_hand(define_over_table(program, &[writing], &target.handle, write)).map(drop)
+}
+
+/// Begins the scan of a plan and stands on its first row.
+fn push_filter(
+    routine: &mut RoutineBuilder,
+    cursor: VirtualCursor,
+    plan: &IndexPlan,
+    right_sides: Vec<RightSide>,
+    if_none: Label,
+) {
+    let arguments = routine.registers(right_sides.len());
+    for (place, right_side) in right_sides.into_iter().enumerate() {
+        right_side.push(routine, register_at(arguments, place));
+    }
+    let (number, text, lists) = (plan.number, plan.text.clone(), Vec::new());
+    routine.push(Instruction::VirtualFilter { cursor, number, text, arguments, lists, if_none });
+}
+
+fn push_column(
+    routine: &mut RoutineBuilder,
+    cursor: VirtualCursor,
+    column: Column,
+    column_use: ColumnUse,
+    into: Register,
+) {
+    routine.push(match column {
+        Some(column) => Instruction::VirtualColumn { cursor, column, column_use, into },
+        None => Instruction::VirtualRowid { cursor, into },
+    });
+}
