@@ -1,4 +1,5 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
+import { FAILING, writeStatistics } from '../../planner/sql-parts.mjs';
 
 // The ways to the rows of one table: which one the planner takes, and which rows it gives in which order.
 
@@ -429,9 +430,6 @@ const keyed = {
 
 const counted = Array.from({ length: 200 }, (_, i) => `(${i}, ${i % 2}, ${i % 10}, ${i % 50}, 'text ${i % 7}')`);
 
-const buildStatistics = (rows) => ['ANALYZE', 'DELETE FROM sqlite_stat1',
-  ...rows.map(([index, stat]) => `INSERT INTO sqlite_stat1 VALUES ('t', ${index}, '${stat}')`)];
-
 const statisticsQueries = [
   'SELECT * FROM t WHERE b = 1 AND c = 3',
   'SELECT * FROM t WHERE b = 1 AND d = 3',
@@ -459,20 +457,27 @@ const statisticsSetup = [
 ];
 
 const statistics = [
-  { name: 'statistics that ANALYZE wrote', rows: null },
-  { name: 'statistics of a small table', rows: [["'tbc'", '4 2 1'], ["'tc'", '4 2'], ["'td'", '4 4']] },
+  { name: 'statistics that ANALYZE wrote', analysis: ['ANALYZE'] },
+  {
+    name: 'statistics of a small table',
+    analysis: writeStatistics([['t', 'tbc', '4 2 1'], ['t', 'tc', '4 2'], ['t', 'td', '4 4']]),
+  },
   {
     name: 'statistics with words behind the numbers',
-    rows: [["'tbc'", '100000 50000 10 unordered'], ["'tc'", '100000 9 sz=20'], ["'td'", '100000 3 noskipscan']],
+    analysis: writeStatistics([
+      ['t', 'tbc', '100000 50000 10 unordered'], ['t', 'tc', '100000 9 sz=20'], ['t', 'td', '100000 3 noskipscan'],
+    ]),
   },
-  { name: 'statistics of a table alone', rows: [['NULL', '1000000 sz=400']] },
+  { name: 'statistics of a table alone', analysis: writeStatistics([['t', null, '1000000 sz=400']]) },
   {
     name: 'statistics that are damaged',
-    rows: [["'tbc'", 'x 7'], ["'tc'", ''], ["'td'", '99999999999999999999 1'], ["'no'", '1 1']],
+    analysis: writeStatistics([
+      ['t', 'tbc', 'x 7'], ['t', 'tc', ''], ['t', 'td', '99999999999999999999 1'], ['t', 'no', '1 1'],
+    ]),
   },
-].map(({ name, rows }) => ({
+].map(({ name, analysis }) => ({
   name: name,
-  setup: [...statisticsSetup, ...(rows === null ? ['ANALYZE'] : buildStatistics(rows))],
+  setup: [...statisticsSetup, ...analysis],
   statements: statisticsQueries,
 }));
 
@@ -494,8 +499,7 @@ const impossible = {
 
 // The values of a key that cannot be computed. A value is computed once the loop comes to it, but behind a COLLATE a
 // call counts as a constant, which can come before all rows.
-const overflow = 'abs(-9223372036854775808)';
-const failingValues = [overflow, `${overflow} + 1`, `(${overflow} COLLATE rtrim) + 1`, `+(${overflow} COLLATE rtrim)`];
+const failingValues = [FAILING, `${FAILING} + 1`, `(${FAILING} COLLATE rtrim) + 1`, `+(${FAILING} COLLATE rtrim)`];
 
 const failing = {
   name: 'values of a key that fail',
@@ -555,10 +559,136 @@ const convertedTwice = {
   ]),
 };
 
+// SQLite walks the left spine of a filter to find which terms it makes true, so what nests to the right stays a column
+// to read. whereTermImpliedByPartialIndex in where.c.
+const nestedFilters = {
+  name: 'filters of an index that nest',
+  setup: ['t', 'u', 'v'].flatMap((name) => [
+    `CREATE TABLE ${name}(a, b, c, d)`,
+    `INSERT INTO ${name} VALUES (2, 2, 2, 1), (2, 2, 3, 1), (1, 2, 2, 1), (2, 2, 2, 2)`,
+  ]).concat([
+    'CREATE INDEX ti ON t(d) WHERE a > 1 AND (b > 1 AND c > 1)',
+    'CREATE INDEX ui ON u(d) WHERE a > 1 AND b > 1 AND c > 1',
+    'CREATE INDEX vi ON v(d) WHERE (a > 1 AND b > 1) AND (c > 1)',
+  ]),
+  statements: ['t', 'u', 'v'].flatMap((name) => [
+    `SELECT d FROM ${name} INDEXED BY ${name}i WHERE a > 1 AND b > 1 AND c > 1 AND d = 1`,
+    `SELECT d FROM ${name} WHERE a > 1 AND b > 1 AND c > 1 AND d = 1`,
+    `SELECT d FROM ${name} WHERE a > 1 AND (b > 1 AND c > 1) ORDER BY d`,
+    `SELECT d, c FROM ${name} INDEXED BY ${name}i WHERE c > 1 AND (b > 1 AND a > 1)`,
+    `SELECT d FROM ${name} WHERE a > 1 AND b > 1 AND d = 1`,
+  ]),
+};
+
+// SQLite drops the side of an AND or OR that is constant as it computes it, and looks for what is left in the entry.
+const simplified = {
+  name: 'an AND or OR with a constant side in an index',
+  setup: [
+    'CREATE TABLE t(a, b)',
+    'CREATE INDEX ti ON t(b, (likely(a)))',
+    'CREATE INDEX tj ON t(a, (b OR 1))',
+    'CREATE INDEX tk ON t(a, (NOT (b OR 1)))',
+    'CREATE INDEX tl ON t(b, (0 AND a))',
+    'INSERT INTO t VALUES (1, 1), (0, 2), (NULL, 3), (2, NULL)',
+  ],
+  statements: [
+    ...['1 AND likely(a)', '0 OR likely(a)', 'likely(a) AND 1', 'likely(a) OR 0', '0 AND likely(a)', '1 OR likely(a)',
+      'b AND likely(a)', 'b OR likely(a)', 'NOT (1 AND likely(a))', '1 AND (0 OR likely(a))', '1 AND +a',
+      '(1 AND likely(a)) + 1'].flatMap((value) => [
+      `SELECT ${value} FROM t INDEXED BY ti`,
+      `SELECT b FROM t INDEXED BY ti WHERE ${value}`,
+    ]),
+    'SELECT b OR 1 FROM t INDEXED BY tj',
+    'SELECT a FROM t INDEXED BY tj WHERE b OR 1',
+    'SELECT a FROM t INDEXED BY tj WHERE NOT (b OR 1)',
+    'SELECT a FROM t INDEXED BY tk WHERE NOT (b OR 1)',
+    'SELECT NOT (b OR 1) FROM t INDEXED BY tk',
+    'SELECT 0 AND a FROM t INDEXED BY tl',
+    'SELECT b FROM t INDEXED BY tl WHERE 0 AND a',
+  ],
+};
+
+// A condition looks for a comparison of rows in the entry, and computes one of two values anew.
+const rowsInEntries = {
+  name: 'a comparison of rows in an index',
+  setup: [
+    'CREATE TABLE t(a, b, c)',
+    'CREATE INDEX ti ON t(b, ((a, c) < (1, 1)))',
+    'CREATE INDEX tj ON t(b, ((a, c) = (1, 1)))',
+    'CREATE INDEX tk ON t(b, ((a, c) IS (1, 1)))',
+    'CREATE INDEX tl ON t(b, (a < 1))',
+    'INSERT INTO t VALUES (1, 2, 1), (0, 2, 5), (NULL, 2, 1), (1, 2, 0), (0, 3, 0)',
+  ],
+  statements: [
+    'SELECT b FROM t WHERE b = 2 AND (a, c) < (1, 1)',
+    ...[['ti', '(a, c) < (1, 1)'], ['tj', '(a, c) = (1, 1)'], ['tk', '(a, c) IS (1, 1)'], ['tl', 'a < 1']]
+      .flatMap(([index, value]) => [
+        `SELECT ${value} FROM t INDEXED BY ${index}`,
+        ...[value, `NOT (${value})`, `iif(${value}, 1, 0)`, `CASE WHEN ${value} THEN 1 END`, `(${value}) OR b = 3`]
+          .map((condition) => `SELECT b FROM t INDEXED BY ${index} WHERE b = 2 AND (${condition})`),
+      ]),
+  ],
+};
+
+// An entry keeps no subtype, so a call that asks for one computes the JSON anew, also through what hands it on.
+// resolveSetOneExprSubtypeArg in resolve.c.
+const subtypes = {
+  name: 'the subtype of an expression of an index',
+  setup: [
+    'CREATE TABLE t(b, d)',
+    'CREATE INDEX ti ON t(b, (json(d)))',
+    "INSERT INTO t VALUES (1, '[2]'), (1, '{\"x\": 3}'), (0, '4')",
+  ],
+  statements: [
+    'json(d)', '+json(d)', '++json(d)', 'json(d) COLLATE NOCASE', 'CAST(json(d) AS TEXT)',
+    'CASE WHEN b THEN json(d) END', 'CASE WHEN b = 5 THEN 1 ELSE json(d) END',
+    'CASE json(d) WHEN 1 THEN 2 ELSE json(d) END', "json(d) || ''",
+    '-json(d)', 'iif(b, json(d), 1)', 'coalesce(json(d), 1)', 'likely(json(d))', 'max(json(d), 1)',
+  ].flatMap((value) => [
+    `SELECT json_array(${value}) FROM t WHERE b = 1`,
+    `SELECT json_object('k', ${value}) FROM t INDEXED BY ti`,
+    `SELECT ${value} FROM t INDEXED BY ti`,
+  ]),
+};
+
+const untrue = {
+  name: 'conditions that a row with NULL cannot pass',
+  setup: [
+    'CREATE TABLE t(a, b)',
+    'CREATE INDEX tj ON t(b) WHERE a IS NOT NULL',
+    'INSERT INTO t VALUES (1, 2), (2, 2), (NULL, 2), (3, 0)',
+  ],
+  statements: [
+    '0', '-0', '+0', '- -0', '0x0', '-1', 'NULL', '-NULL', '0.0', '-0.0', "'0'", 'FALSE', '(0)', 'b',
+  ].flatMap((value) => [
+    `SELECT * FROM t WHERE iif(a > 1, b, ${value}) AND b = 2`,
+    `SELECT * FROM t WHERE CASE WHEN a > 1 THEN b ELSE ${value} END AND b = 2`,
+  ]),
+};
+
+const rowidsBehindKeys = {
+  name: 'orders by the rowid behind a unique key',
+  setup: [
+    'CREATE TABLE t(a, b, c, PRIMARY KEY(a, b))',
+    'CREATE TABLE u(a, b, c, UNIQUE(a, b))',
+    'CREATE TABLE v(a, b, c, PRIMARY KEY(a, b)) WITHOUT ROWID',
+    ...['t', 'u', 'v'].map((name) => `INSERT INTO ${name} VALUES (1, 2, 3), (1, 3, 2), (2, 2, 1)`),
+    'INSERT INTO t VALUES (NULL, 2, 4), (NULL, 2, 5)',
+  ],
+  statements: [
+    ...['t', 'u'].flatMap((name) => nullsAndDirections.flatMap((order) => [
+      `SELECT * FROM ${name} WHERE a IS 1 AND b = 2 ORDER BY rowid${order}`,
+      `SELECT * FROM ${name} WHERE a = 1 AND b = 2 ORDER BY rowid${order}`,
+      `SELECT * FROM ${name} WHERE a IS NULL AND b = 2 ORDER BY rowid${order}`,
+      `SELECT * FROM ${name} WHERE a = 1 ORDER BY b, rowid${order}`,
+    ])),
+    ...nullsAndDirections.map((order) => `SELECT * FROM v WHERE a IS 1 ORDER BY b${order}`),
+  ],
+};
+
 const topics = [
   rowids, indexed, ranges, orders, coverings, expressions, marks, keyed, ...statistics, impossible, failing,
-  convertedTwice,
+  convertedTwice, nestedFilters, simplified, rowsInEntries, subtypes, untrue, rowidsBehindKeys,
 ];
 
-export const plannerOneTableCases = createPlannerCases(83600, topics.map(({ name, setup, statements }) =>
-  ({ name: name, statements: statements, buildSetup: () => setup })));
+export const plannerOneTableCases = createPlannerCases(83600, topics);

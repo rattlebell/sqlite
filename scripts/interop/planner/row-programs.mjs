@@ -1,4 +1,5 @@
 import { isPicked, maybe, repeatByWeight } from '../random.mjs';
+import { writeAlternative, writeConflictClause } from './sql-parts.mjs';
 
 // Schemas made from a seed, whose tables have triggers and foreign keys between them, and statements that change their
 // rows. A schema is { tables, setup, showsChanges }. A table is { name, isKeyless, hasAlias, keys, reads }: hasAlias
@@ -14,7 +15,6 @@ const columnNames = ['a', 'b', 'c', 'd'];
 const types = ['', '', 'INTEGER', 'INT', 'TEXT', 'REAL', 'NUMERIC'];
 const values = ['NULL', '0', '1', '1', '2', '2', '3', '3', '4', '5', "'1'", "'2'", "'a'", "'A'", '1.0', '1.5'];
 const actions = ['NO ACTION', 'RESTRICT', 'SET NULL', 'SET DEFAULT', 'CASCADE', 'CASCADE', 'CASCADE'];
-const conflictActions = ['ABORT', 'ROLLBACK', 'FAIL', 'IGNORE', 'IGNORE', 'REPLACE', 'REPLACE', 'REPLACE'];
 const events = ['INSERT', 'UPDATE', 'DELETE'];
 
 // Some of a list, and never none.
@@ -25,16 +25,11 @@ const pickSome = (random, list) =>
   return some.length === 0 ? [random.pickFrom(list)] : some;
 };
 
-const writeClause = (random, outOf) =>
-{
-  return maybe(random, outOf, () => ` ON CONFLICT ${random.pickFrom(conflictActions)}`);
-};
-
 const writeColumnEnd = (random, name) =>
 {
   return [
     maybe(random, 3, () => ` DEFAULT ${random.pickFrom(['1', '2', '9'])}`),
-    maybe(random, 6, () => ` NOT NULL${writeClause(random, 3)}`),
+    maybe(random, 6, () => ` NOT NULL${writeConflictClause(random, 3)}`),
     maybe(random, 8, () => ` CHECK (${name} IS NOT 4)`),
     maybe(random, 8, () => ' COLLATE NOCASE'),
   ].join('');
@@ -43,7 +38,7 @@ const writeColumnEnd = (random, name) =>
 // The key of a table: how its columns end, what stands behind them, and which columns it finds.
 const buildKey = (random) =>
 {
-  const clause = writeClause(random, 4);
+  const clause = writeConflictClause(random, 4);
 
   return random.pickFrom([
     () => ({ alias: ` PRIMARY KEY${clause}${maybe(random, 3, () => ' AUTOINCREMENT')}`, keys: [['a']] }),
@@ -59,7 +54,7 @@ const buildTable = (random, name) =>
 {
   const key = buildKey(random);
   const isUnique = isPicked(random, 2);
-  const clause = writeClause(random, 4);
+  const clause = writeConflictClause(random, 4);
   const hasAlias = key.alias !== undefined;
 
   return {
@@ -150,11 +145,6 @@ const buildSource = (random, { tables, given }) =>
   return { from: `${first.name} AS s${join}${second.name} AS o ON ${equality}${condition}`, names: names };
 };
 
-const writeAlternative = (random) =>
-{
-  return maybe(random, 2, () => ` OR ${random.pickFrom(conflictActions)}`);
-};
-
 const writeKeyValue = (random, table, column, given) =>
 {
   // The rowid takes nothing but an integer, which is what most of the values are not.
@@ -166,7 +156,7 @@ const writeKeyValue = (random, table, column, given) =>
 const writeInsert = (random, { tables, given }) =>
 {
   const table = random.pickFrom(tables);
-  const into = `INSERT${writeAlternative(random)} INTO ${table.name}`;
+  const into = `INSERT${writeAlternative(random, 2)} INTO ${table.name}`;
   const columns = isPicked(random, 4) ? pickSome(random, columnNames) : columnNames;
   const names = `(${columns.join(', ')})`;
 
@@ -206,7 +196,7 @@ const writeUpdate = (random, { tables, given }) =>
   const table = random.pickFrom(tables);
   const assignments = Array.from({ length: 1 + random.pickBelow(2) }, () => writeAssignment(random, table, given));
 
-  return `UPDATE${writeAlternative(random)} ${table.name} SET ${assignments.join(', ')}${writeWhere(random, given)}`;
+  return `UPDATE${writeAlternative(random, 2)} ${table.name} SET ${assignments.join(', ')}${writeWhere(random, given)}`;
 };
 
 const writeDelete = (random, { tables, given }) =>

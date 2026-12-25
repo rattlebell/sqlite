@@ -113,10 +113,9 @@ const adaptFailure = (statement, sqliteFailure, packageFailure) =>
 };
 
 // The differences behind a statement that may change the schema, as compareStatement finds them.
-export const compareSchemaStatement = (session, statement, options = {}) =>
+export const compareSchemaStatement = (session, statement) =>
 {
   return compareStatement(session, statement, {
-    ...options,
     adaptFailure: (sqliteFailure, packageFailure) => adaptFailure(statement, sqliteFailure, packageFailure),
   });
 };
