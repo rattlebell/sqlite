@@ -85,16 +85,16 @@ export const openBench = async (programs) =>
 
     ...paths,
 
-    // Copies the database, and its log where there is one, and gives the paths of the copy. A copy has no index of the
-    // log, so that sqlite3 reads the log itself.
+    // Copies the database, and its journal and its log where there is one, and gives the paths of the copy. A copy has no
+    // index of the log, so that sqlite3 reads the log itself.
     copyDatabase: async (name) =>
     {
       const copy = toDatabasePaths(join(folder, name));
       await copyFile(paths.databasePath, copy.databasePath);
 
-      if (existsSync(paths.walPath))
+      for (const companion of ['journalPath', 'walPath'].filter((path) => existsSync(paths[path])))
       {
-        await copyFile(paths.walPath, copy.walPath);
+        await copyFile(paths[companion], copy[companion]);
       }
 
       steps.push(`the database is copied to ${name}`);
