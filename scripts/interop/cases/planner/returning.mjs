@@ -1,17 +1,7 @@
-import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
+import { LOG, clauses, createChangeCases, noteBy, takeBack } from '../../planner/change-topics.mjs';
 import { FAILING } from '../../planner/sql-parts.mjs';
 
 // INSERT, UPDATE, and DELETE with RETURNING, on both sides: the rows that go out, and those of each table behind it.
-
-const LOG = 'CREATE TABLE log(id INTEGER PRIMARY KEY, what, a, b)';
-
-const noteBy = (name, event, values) =>
-{
-  return `CREATE TRIGGER ${name} ${event} ON t BEGIN INSERT INTO log(what, a, b) VALUES ('${name}', ${values}); END`;
-};
-
-// Each statement behind the others and taken back, so that it finds the rows of the setup.
-const takeBack = (statements) => statements.flatMap((sql) => ['BEGIN', sql, 'ROLLBACK']);
 
 const COUNTERS = 'changes(), total_changes(), last_insert_rowid()';
 
@@ -85,7 +75,7 @@ const topics = [
     isPlanLeftOut: true,
     setup: [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE)', 'INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)', LOG,
-      noteBy('note', 'AFTER INSERT', 'new.a, changes()'),
+      noteBy('note', 'AFTER INSERT', 'new.a, changes(), NULL'),
     ],
     tables: ['t', 'log'],
     statements: [
@@ -108,12 +98,12 @@ const topics = [
     setup: [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c DEFAULT 5)', LOG,
       'INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4)',
-      noteBy('bi', 'BEFORE INSERT', 'new.a, new.b'),
-      noteBy('ai', 'AFTER INSERT', 'new.a, new.b'),
-      noteBy('bu', 'BEFORE UPDATE OF b', "old.a || '-' || new.a, old.b || '-' || new.b"),
-      noteBy('au', 'AFTER UPDATE OF b', "old.a || '-' || new.a, old.b || '-' || new.b"),
-      noteBy('bd', 'BEFORE DELETE', 'old.a, old.b'),
-      noteBy('ad', 'AFTER DELETE', 'old.a, old.b'),
+      noteBy('bi', 'BEFORE INSERT', 'new.a, new.b, NULL'),
+      noteBy('ai', 'AFTER INSERT', 'new.a, new.b, NULL'),
+      noteBy('bu', 'BEFORE UPDATE OF b', "old.a || '-' || new.a, old.b || '-' || new.b, NULL"),
+      noteBy('au', 'AFTER UPDATE OF b', "old.a || '-' || new.a, old.b || '-' || new.b, NULL"),
+      noteBy('bd', 'BEFORE DELETE', 'old.a, old.b, NULL'),
+      noteBy('ad', 'AFTER DELETE', 'old.a, old.b, NULL'),
       'CREATE TRIGGER later AFTER INSERT ON t BEGIN UPDATE t SET c = c + 100 WHERE a = new.a; END',
       'CREATE TRIGGER earlier BEFORE UPDATE OF b ON t WHEN new.b = 50 BEGIN UPDATE t SET c = 60 WHERE a = new.a; END',
       'CREATE TRIGGER gone BEFORE UPDATE OF b ON t WHEN new.b = 51 BEGIN DELETE FROM t WHERE a = new.a; END',

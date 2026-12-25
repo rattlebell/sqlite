@@ -279,16 +279,18 @@ const findCounterDifference = async ({ sqlite, planner }, toComparedCounters) =>
 // word for each value, and differences is a list of one text with the first thing that is not the same, or of none. The
 // plan is asked for before the statement changes anything, unless isPlanLeftOut, since EXPLAIN QUERY PLAN sets changes()
 // back to 0 in sqlite3. adaptFailure gets the failures of sqlite3 and of the package, and gives what is expected of the
-// package where the two are known to differ. toComparedRows gives what of the rows is compared, and toComparedCounters
-// what of changes(), total_changes(), and last_insert_rowid(), which it gets in a list. packageStatement is what the
-// package runs, where the two may not write one file. parameters are the values of its parameters, each a literal. The
-// shell keeps them in a table, so changes() and its kin are then left out.
+// package where the two are known to differ, and adaptRows does the same with the rows. toComparedRows gives what of
+// the rows is compared, and toComparedCounters what of changes(), total_changes(), and last_insert_rowid(), which it
+// gets in a list. packageStatement is what the package runs, where the two may not write one file. parameters are the
+// values of its parameters, each a literal. The shell keeps them in a table, so changes() and its kin are then left
+// out.
 export const compareStatement = async (
   session,
   statement,
   {
     isPlanLeftOut = false,
     adaptFailure = (failure) => failure,
+    adaptRows = (rows) => rows,
     toComparedRows = (rows) => rows,
     toComparedCounters = (counters) => counters,
     packageStatement = statement,
@@ -309,9 +311,10 @@ export const compareStatement = async (
   const packageAnswer = await askPackage(session, joinLinesBehindSemicolon(packageStatement), parameters);
   const expectedFailure =
     sqliteAnswer.failure === null ? null : adaptFailure(sqliteAnswer.failure, packageAnswer.failure);
+  const expectedRows = adaptRows(sqliteAnswer.rows, packageAnswer.rows);
   const differences = [
     ...findFailureDifference(expectedFailure, packageAnswer.failure),
-    ...findFirstRowDifference(toComparedRows(sqliteAnswer.rows), toComparedRows(packageAnswer.rows)),
+    ...findFirstRowDifference(toComparedRows(expectedRows), toComparedRows(packageAnswer.rows)),
     ...planDifference,
     ...(hasParameters ? [] : await findCounterDifference(session, toComparedCounters)),
   ];

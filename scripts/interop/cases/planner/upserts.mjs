@@ -1,16 +1,7 @@
-import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
+import { LOG, clauses, createChangeCases, noteBy } from '../../planner/change-topics.mjs';
 import { FAILING } from '../../planner/sql-parts.mjs';
 
 // INSERT with ON CONFLICT, on both sides, with the rows of each table behind each change.
-
-const LOG = 'CREATE TABLE log(id INTEGER PRIMARY KEY, what, a, b, c)';
-
-// A trigger that notes its name and three values.
-const noteBy = (name, event, values, table = 't') =>
-{
-  return `CREATE TRIGGER ${name} ${event} ON ${table} BEGIN
-    INSERT INTO log(what, a, b, c) VALUES ('${name}', ${values}); END`;
-};
 
 // A table with what fills it, the columns of an INSERT, the target of each unique key, rows by the keys that they find
 // taken, and what an update can set. base holds the same rows, so that each statement finds the table as the one

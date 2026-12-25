@@ -1,17 +1,7 @@
-import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
+import { LOG, clauses, createChangeCases, noteBy, takeBack } from '../../planner/change-topics.mjs';
 
 // UPDATE with FROM, on both sides: the ways to the joined rows, and the rows of each table behind the change. Left out
 // until the planner plans a query behind FROM: more than one table there, which SQLite reads as such a query.
-
-const LOG = 'CREATE TABLE log(id INTEGER PRIMARY KEY, what, a, b)';
-
-const noteBy = (name, event, values) =>
-{
-  return `CREATE TRIGGER ${name} ${event} ON t BEGIN INSERT INTO log(what, a, b) VALUES ('${name}', ${values}); END`;
-};
-
-// Each statement behind the others and taken back, so that it finds the rows of the setup.
-const takeBack = (statements) => statements.flatMap((sql) => ['BEGIN', sql, 'ROLLBACK']);
 
 const topics = [
   {
@@ -148,8 +138,8 @@ const topics = [
     setup: [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)', 'INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)',
       'CREATE TABLE s(k, v)', 'INSERT INTO s VALUES (1, 10), (2, 20), (2, 21), (3, 30)', LOG,
-      noteBy('before_b', 'BEFORE UPDATE OF b', "old.b || '>' || new.b, new.c"),
-      noteBy('after_any', 'AFTER UPDATE', "old.a || '>' || new.a, new.b"),
+      noteBy('before_b', 'BEFORE UPDATE OF b', "old.b || '>' || new.b, new.c, NULL"),
+      noteBy('after_any', 'AFTER UPDATE', "old.a || '>' || new.a, new.b, NULL"),
       `CREATE TRIGGER skips BEFORE UPDATE ON t WHEN new.b = 30 BEGIN SELECT RAISE(IGNORE); END`,
       `CREATE TRIGGER changes_others AFTER UPDATE OF b ON t WHEN old.a = 1
         BEGIN UPDATE t SET c = 'other' WHERE a = 2; DELETE FROM t WHERE a = 3; UPDATE s SET v = 0; END`,

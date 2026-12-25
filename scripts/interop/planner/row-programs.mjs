@@ -293,27 +293,6 @@ const writeTrigger = (random, { table, time, event, tables, views, name, showsCh
     [...notes, ...body].map((step) => `${step}; `).join('')}END`;
 };
 
-const writeTableTrigger = (random, { tables, views, name, showsChanges }) => writeTrigger(random, {
-  table: random.pickFrom(tables),
-  time: random.pickFrom(['BEFORE', 'AFTER']),
-  event: random.pickFrom(events),
-  tables: tables,
-  views: views,
-  name: name,
-  showsChanges: showsChanges,
-});
-
-// Its steps change no view. A view that sets itself off changes no row, so that no count of them would end it.
-const writeViewTrigger = (random, { view, tables, name, showsChanges }) => writeTrigger(random, {
-  table: view,
-  time: 'INSTEAD OF',
-  event: 'INSERT',
-  tables: tables,
-  views: [],
-  name: name,
-  showsChanges: showsChanges,
-});
-
 // Rows that no value makes fail, since the rowid takes an integer alone. One that a constraint refuses is left out.
 const writeFirstRows = (random, table) =>
 {
@@ -354,10 +333,25 @@ export const buildProgramSchema = (random) =>
       // Made in any case, so that every schema has the table of the sequences.
       'CREATE TABLE numbered(a INTEGER PRIMARY KEY AUTOINCREMENT)',
       ...tables.map((table) => writeFirstRows(random, table)),
-      ...Array.from({ length: random.pickBelow(6) }, (_, i) =>
-        writeTableTrigger(random, { tables: tables, views: views, name: `r${i}`, showsChanges: showsChanges })),
-      ...views.flatMap((view) => Array.from({ length: 1 + random.pickBelow(3) }, (_, i) =>
-        writeViewTrigger(random, { view: view, tables: tables, name: `i${i}`, showsChanges: showsChanges }))),
+      ...Array.from({ length: random.pickBelow(6) }, (_, i) => writeTrigger(random, {
+        table: random.pickFrom(tables),
+        time: random.pickFrom(['BEFORE', 'AFTER']),
+        event: random.pickFrom(events),
+        tables: tables,
+        views: views,
+        name: `r${i}`,
+        showsChanges: showsChanges,
+      })),
+      // Their steps change no view. A view that sets itself off changes no row, so that no count of them would end it.
+      ...views.flatMap((view) => Array.from({ length: 1 + random.pickBelow(3) }, (_, i) => writeTrigger(random, {
+        table: view,
+        time: 'INSTEAD OF',
+        event: 'INSERT',
+        tables: tables,
+        views: [],
+        name: `i${i}`,
+        showsChanges: showsChanges,
+      }))),
     ],
   };
 };
