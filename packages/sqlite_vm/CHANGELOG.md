@@ -70,6 +70,14 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `SQLITE_CORRUPT`, and the message `corrupt database`. The transaction goes on behind it.
 - follow SQLite in calls with OVER and odd names (#55)
   - `shadow_suffix` gives what `Module::is_shadow_name` judges, for names in bytes that need not be UTF-8.
+- tell which schemas a statement changed (#49)
+  - `Machine::take_changed_schemas` names the databases whose schema has to be read anew, also after a change that was
+    undone, whose cookie the next one gives to another schema. `SqlCompiler::forget_schemas` names them to the compiler.
+  - `HostStatement::run_each` hands out the rows of a statement one by one.
+  - `ROLLBACK TO` ends every statement over a database whose schema the transaction changed, also where the change came
+    before the savepoint, as in SQLite.
+  - `VmError::DamagedSchema` and `VmError::Unauthorized` are `SQLITE_CORRUPT` and `SQLITE_AUTH`, for a compiler that
+    reads a damaged schema or asks an authorizer.
 
 ### Fixes
 
