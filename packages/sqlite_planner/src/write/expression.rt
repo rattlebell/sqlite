@@ -9,11 +9,13 @@ mod comparison;
 mod condition;
 mod constant;
 mod definition;
+mod in_query;
 mod membership;
+mod subquery;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::{BoundExpressionKind, BoundRaise, NameFault, SchemaErrorKind};
-use rattlebell__sqlite_syntax::RaiseAction;
+use rattlebell__sqlite_syntax::{RaiseAction, Text};
 use rattlebell__sqlite_vm::{
     Affinity, BinaryOperator, ConflictClause, Failure, Instruction, Register, RegisterRange, UnaryOperator,
 };
@@ -27,6 +29,8 @@ use crate::write::routine::RoutineWriter;
 pub(crate) use crate::write::expression::comparison::{Side, Sides};
 pub(crate) use crate::write::expression::condition::Jump;
 pub(crate) use crate::write::expression::definition::Definitions;
+pub(crate) use crate::write::expression::in_query::OpenSet;
+pub(crate) use crate::write::expression::subquery::WrittenQueries;
 
 impl RoutineWriter<'_> {
     /// Computes an expression of one value and gives the register that has it. That can be one that other instructions
@@ -36,6 +40,10 @@ impl RoutineWriter<'_> {
         let expression = expression.without_marks();
         if let Some(register) = self.constant_value(expression)? {
             return Ok(register);
+        }
+        if let BoundExpressionKind::Exists(_) | BoundExpressionKind::Subquery(_) = &expression.kind {
+            let values = self.within_levels(expression.levels(), |writer| writer.values_of_query(expression))?;
+            return register_of(values, 0);
         }
         let register = self.code.register();
         self.write_value(expression, register)?;
@@ -107,9 +115,11 @@ impl RoutineWriter<'_> {
             BoundExpressionKind::Raise(raise) => self.write_raise(raise),
             BoundExpressionKind::Element { row, place } => self.write_element(row, *place, into),
             BoundExpressionKind::IfMatched { source, value } => self.write_if_matched(*source, value, into),
-            BoundExpressionKind::Exists(_)
-            | BoundExpressionKind::Subquery(_)
-            | BoundExpressionKind::MissingFunction(_)
+            BoundExpressionKind::Exists(_) | BoundExpressionKind::Subquery(_) => {
+                let values = self.values_of_query(expression)?;
+                self.copy_value_of(values, 0, into)
+            }
+            BoundExpressionKind::MissingFunction(_)
             | BoundExpressionKind::Refused(_)
             | BoundExpressionKind::Aggregate(_)
             | BoundExpressionKind::Window(_)
@@ -161,15 +171,32 @@ impl RoutineWriter<'_> {
         right: &PlannedExpression,
         into: Register,
     ) -> Result<(), PlanError> {
-        let left = self.value_of(left)?;
-        let right = self.value_of(right)?;
-        self.code.push(Instruction::Binary { operator, left, right, into });
-        Ok(())
+        if !self.holds_query(left) && !self.holds_query(right) {
+            let left = self.value_of(left)?;
+            let right = self.value_of(right)?;
+            self.code.push(Instruction::Binary { operator, left, right, into });
+            return Ok(());
+        }
+        self.write_unless_null(into, |writer, if_null| {
+            let [left, right] = writer.operands_with_query(left, right, if_null)?;
+            writer.code.push(Instruction::Binary { operator, left, right, into });
+            Ok(())
+        })
     }
 
     #[inline(never)]
     fn write_element(&mut self, row: &PlannedExpression, place: usize, into: Register) -> Result<(), PlanError> {
-        self.write_value(element_of(row, place)?, into)
+        if row_values(row).is_some() {
+            return self.write_value(element_of(row, place)?, into);
+        }
+        let values = self.row_of_query(row)?;
+        self.copy_value_of(values, place, into)
+    }
+
+    fn copy_value_of(&mut self, values: RegisterRange, place: usize, into: Register) -> Result<(), PlanError> {
+        let from = register_of(values, place)?;
+        self.code.push(Instruction::Copy { from: from.into(), into: into.into() });
+        Ok(())
     }
 
     #[inline(never)]
@@ -230,6 +257,11 @@ fn fault_of(expression: &PlannedExpression) -> PlanError {
             PlanErrorKind::Schema(SchemaErrorKind::from(fault)).into()
         }
         BoundExpressionKind::Refused(refusal) => refusal.fault.clone().into(),
+        // `prepare` lets it pass where a constant decides an AND around it, which it does not in every place.
+        BoundExpressionKind::Aggregate(call) => {
+            let function = Text::new(call.function.name()).unwrap_or_default();
+            PlanErrorKind::Schema(NameFault::MisusedAggregate { function }.into()).into()
+        }
         // `prepare` lets it pass where a constant decides an OR around it, as none does in the ON of an outer join.
         BoundExpressionKind::Row(_) => PlanErrorKind::Schema(NameFault::RowValueMisused.into()).into(),
         _ => PlanErrorKind::Inconsistent.into(),

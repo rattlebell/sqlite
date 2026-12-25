@@ -2,47 +2,85 @@
 
 mod aggregate;
 mod calls;
-mod core;
+pub(crate) mod core;
 mod gathered;
 mod grouping;
 mod groups;
 mod having;
 
-use rattlebell__sqlite_schema::{BoundCore, BoundLimit, BoundQuery, BoundSelect, ResultOrder};
+use std::sync::Arc;
 
+use rattlebell__sqlite_schema::{BoundCore, BoundLimit, BoundSelect, RowForm};
+
+use crate::choose::select::core::CoreQuestion;
+use crate::choose::subquery::limit_to_one;
 use crate::choose::Chooser;
 use crate::error::{refuse_if, PlanError, PlanErrorKind};
-use crate::plan::select::{SelectBody, SelectPlan};
+use crate::expression::computed_row::ExpressionPlace;
+use crate::expression::inner_query::places_of_rows;
+use crate::plan::select::{QueryName, SelectBody, SelectPlan};
+
+/// Which rows of a query are asked for.
+#[derive(Clone, Copy, std::cmp::PartialEq)]
+pub(crate) enum WantedRows {
+    All,
+    /// The first one, whose values an expression has. A function around it can ask for their subtype. SQLite gives
+    /// that to nobody, but it computes the values as if it did.
+    First { needs_subtype: bool },
+    /// Whichever there is, since EXISTS only asks whether there is one.
+    Any,
+}
 
 impl Chooser<'_> {
-    /// How a query gives its rows.
-    pub(crate) fn select(&mut self, query: &BoundSelect) -> Result<SelectPlan, PlanError> {
+    /// How a query gives the rows that are asked for.
+    pub(crate) fn select(&mut self, query: &BoundSelect, wanted: WantedRows) -> Result<SelectPlan, PlanError> {
         refuse_if(!query.compounds.is_empty(), "a compound query")?;
+        let to_one = (wanted != WantedRows::All).then(|| limit_to_one(query.limit.as_ref()));
+        let limit = to_one.as_ref().or(query.limit.as_ref());
+        let is_for_existence = wanted == WantedRows::Any;
+        let needs_subtype = wanted == WantedRows::First { needs_subtype: true };
+        let place_of_results = ExpressionPlace { needs_subtype, ..ExpressionPlace::VALUE };
+
+        let own = self.numbering.next_query()?;
+        let mut name = QueryName { shown: own, own };
         let body = match &query.first {
-            BoundCore::Query(core) => self.select_body(core, &query.order_by, query.limit.as_ref())?,
-            BoundCore::Values { form, rows } => match rows.as_slice() {
-                [row] => SelectBody::of_row(self.expressions(row)?),
-                _ => {
-                    let planned = rows.iter().map(|row| self.expressions(row)).collect::<Result<_, _>>()?;
-                    SelectBody::Values { form: *form, rows: planned }
+            BoundCore::Query(core) => {
+                name.shown = core.original;
+                let mut core = Arc::clone(core);
+                // How often a row is there counts only where an OFFSET passes over some of them.
+                let passes_over = limit.is_some_and(|limit| limit.offset.is_some());
+                if is_for_existence && core.is_distinct && !passes_over {
+                    Arc::make_mut(&mut core).is_distinct = false;
                 }
-            },
+                let order_by = if is_for_existence { &[] } else { &query.order_by[..] };
+                self.select_body(CoreQuestion { query: &core, order_by, limit, is_for_existence, place_of_results })?
+            }
+            BoundCore::Values { form, rows } => {
+                let is_computed = !is_for_existence || (rows.len() > 1 && *form == RowForm::Routine);
+                let places = places_of_rows(*form, rows.len(), place_of_results);
+                let of_row = |(row, place): (&'_ Vec<_>, _)| {
+                    self.expressions_at(if is_computed { &row[..] } else { &[] }, place)
+                };
+                let mut planned = rows.iter().zip(places).map(of_row).collect::<Result<Vec<_>, _>>()?;
+                match planned.pop() {
+                    Some(row) if planned.is_empty() => SelectBody::of_row(row),
+                    last => {
+                        planned.extend(last);
+                        SelectBody::Values { form: *form, rows: planned }
+                    }
+                }
+            }
         };
-        let limit = query.limit.as_ref().map(|limit| self.limit(limit)).transpose()?;
-        Ok(SelectPlan { body, limit })
+        let limit = limit.map(|limit| self.limit(limit)).transpose()?;
+        Ok(SelectPlan { name, body, limit })
     }
 
     /// How one `SELECT …` gives its rows, or that nothing leads to them.
-    pub(crate) fn select_body(
-        &mut self,
-        query: &BoundQuery,
-        order_by: &[ResultOrder],
-        limit: Option<&BoundLimit>,
-    ) -> Result<SelectBody, PlanError> {
-        match self.core(query, order_by, limit) {
+    pub(crate) fn select_body(&mut self, question: CoreQuestion<'_>) -> Result<SelectBody, PlanError> {
+        match self.core(question) {
             Ok(core) => Ok(SelectBody::Core(core)),
             Err(PlanError { kind: PlanErrorKind::NoQuerySolution, .. }) => {
-                Ok(SelectBody::Unsolved { column_count: query.results.len() })
+                Ok(SelectBody::Unsolved { column_count: question.query.results.len() })
             }
             Err(other) => Err(other),
         }

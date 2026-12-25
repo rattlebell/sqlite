@@ -5,82 +5,110 @@
 use rattlebell__sqlite_functions::{AggregateShortcut, Implementation};
 use rattlebell__sqlite_schema::{
     may_lack_row, BoundAggregate, BoundColumn, BoundExpression, BoundExpressionKind, BoundQuery, BoundSelect,
-    BoundSourceKind, IndexChoice, ResultOrder, RowReference, SortOrder, SortTerm,
+    BoundSourceKind, ColumnIndex, IndexChoice, ResultOrder, RowField, RowReference, SortOrder, SortTerm,
 };
 use rattlebell__sqlite_syntax::{Direction, Limit, NullsPosition};
 
 use crate::access::entry::OpenLoops;
 use crate::access::{LoopPurpose, OrderUse};
-use crate::choose::select::calls::{distinct_argument, without_idle_order};
-use crate::choose::select::core::ordered_expressions;
+use crate::choose::select::calls::distinct_argument;
+use crate::choose::select::core::{ordered_expressions, CoreQuestion};
 use crate::choose::select::gathered::GatheredRow;
 use crate::choose::select::grouping::{distinct_plan, own_order, wanted_argument, wanted_term};
 use crate::choose::Chooser;
-use crate::error::PlanError;
+use crate::cost::estimate::LogEstimate;
+use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::computed_row::ExpressionPlace;
+use crate::expression::definition::has_query;
 use crate::plan::aggregate::{AggregatePlan, CountPlan, ValueRow};
 use crate::plan::loops::{LoopPlan, RowDistinction};
 use crate::plan::select::{CorePlan, RowsPlan};
 
 impl Chooser<'_> {
-    pub(crate) fn aggregate_core(
-        &mut self,
-        query: &BoundQuery,
-        order_by: &[ResultOrder],
-    ) -> Result<CorePlan, PlanError> {
-        let mut row = self.gathered_row()?;
-        let read = query.results.iter().map(|result| row.read(result, ExpressionPlace::VALUE));
-        let results = read.collect::<Result<Vec<_>, _>>()?;
+    pub(crate) fn aggregate_core(&mut self, question: CoreQuestion<'_>) -> Result<CorePlan, PlanError> {
+        let CoreQuestion { query, order_by, .. } = question;
+        let mut row = self.gathered_row(query)?;
+        let read = query.results.iter().map(|result| row.read(result, question.place_of_results));
+        let mut results = read.collect::<Result<Vec<_>, _>>()?;
         // There is one row to order, and still its terms take part in what is gathered.
-        for expression in ordered_expressions(order_by) {
-            row.read(expression, ExpressionPlace::VALUE)?;
-        }
+        row.read_order(question)?;
         let having = query.having.as_ref().map(|having| row.read(having, ExpressionPlace::CONDITION)).transpose()?;
-        row.check_arguments()?;
+        self.take_in_row(&row)?;
 
         let rows = match self.simple_count(query, &row)? {
             Some(count) => RowsPlan::Count(count),
             None => {
                 let loops = self.aggregate_loops(query, order_by, &row)?;
-                let read = row.calls.iter().map(|call| {
-                    let computed = without_idle_order(call.expression.clone());
-                    loops.read_entries_at(&computed, call.place())
-                });
+                let read =
+                    row.calls.iter().map(|call| call.computed(loops.read_entries_at(&call.expression, call.place())?));
                 let calls = read.collect::<Result<Vec<_>, _>>()?;
                 let loops = loops.settle(row.columns.values.iter().chain(&calls));
                 let bare_columns = std::mem::take(&mut row.columns.values);
-                RowsPlan::Aggregate(Box::new(self.gathered_plan(&loops, &row, (bare_columns, calls), having)?))
+                let (parts, row_count) = ((bare_columns, calls), loops.row_count);
+                RowsPlan::Aggregate(Box::new(self.gathered_plan(&loops, &row, parts, row_count, having)?))
             }
         };
-        let mut core = CorePlan::unsorted(rows, self.expressions(&results)?);
+        // No DISTINCT looks at the one row, so an EXISTS needs none of its values.
+        if question.is_for_existence {
+            results.clear();
+        }
+        let mut core = CorePlan::unsorted(rows, self.expressions_at(&results, question.place_of_results)?);
         // SQLite says that it looks for equal rows, though it has one alone.
         core.distinct = query.is_distinct.then(|| distinct_plan(&query.results, RowDistinction::Unknown));
         Ok(core)
     }
 
     /// The empty row of a query.
-    pub(crate) fn gathered_row(&mut self) -> Result<GatheredRow, PlanError> {
-        let (columns, functions) = (self.numbering.next_source()?, self.numbering.next_source()?);
-        Ok(GatheredRow::new(columns, functions, self.settings.limits.get(Limit::Columns) as usize))
+    pub(crate) fn gathered_row(&mut self, query: &BoundQuery) -> Result<GatheredRow, PlanError> {
+        let columns = self.numbering.next_source()?;
+        let (functions, first_calls) = (self.numbering.next_source()?, self.numbering.next_source()?);
+        self.inner_queries.first_calls.insert(first_calls, functions);
+        let maximum = self.settings.limits.get(Limit::Columns) as usize;
+        Ok(GatheredRow::new(query, columns, [functions, first_calls], maximum))
     }
 
-    /// The plan of `row`, whose columns and calls are computed as the given ones.
+    /// Checks how much there is in a row that everything of its query was read from, and remembers what the queries that
+    /// read it have to know of its functions.
+    pub(crate) fn take_in_row(&mut self, row: &GatheredRow) -> Result<(), PlanError> {
+        row.check_arguments()?;
+        for (place, call) in row.calls.iter().enumerate() {
+            let field = RowField::Column(ColumnIndex::new(place));
+            let column_of = |source| BoundColumn { row: RowReference::Source(source), field };
+            if has_query(&call.expression) {
+                self.inner_queries.first_calls_over_queries.insert(column_of(row.first_calls));
+            }
+            if self.computed_rows.holds_correlated_query(&call.expression) {
+                self.computed_rows.over_correlated_queries.extend([row.functions, row.first_calls].map(column_of));
+            }
+        }
+        Ok(())
+    }
+
+    /// The plan of `row`, whose columns and calls are computed as the given ones, within loops of `row_count` rows.
     pub(crate) fn gathered_plan(
         &mut self,
         loops: &LoopPlan<BoundSelect>,
         row: &GatheredRow,
         (columns, calls): (Vec<BoundExpression>, Vec<BoundExpression>),
+        row_count: LogEstimate,
         having: Option<BoundExpression>,
     ) -> Result<AggregatePlan, PlanError> {
         let distinction = loops.order.distinction;
-        let loops = loops.try_map(|expression| self.expression(expression))?;
-        let bare_columns = ValueRow { source: row.columns.source, values: self.expressions(&columns)? };
-        let mut functions = ValueRow { source: row.functions, values: Vec::with_capacity(calls.len()) };
-        for (call, computed) in row.calls.iter().zip(&calls) {
-            functions.values.push(self.aggregate_call(call, computed, distinction)?);
+        let loops = self.planned_loops(loops)?;
+        self.computed_rows.gathered.extend(row.columns.rows());
+        let (bare_columns, functions) = self.within_rows(row_count, |chooser| {
+            let calls = row.calls.iter().zip(&calls);
+            let planned = calls.map(|(call, computed)| chooser.aggregate_call(call, computed, distinction));
+            let functions = planned.collect::<Result<_, _>>()?;
+            Ok((chooser.expressions(&columns)?, functions))
+        })?;
+        for source in row.columns.rows() {
+            self.computed_rows.gathered.remove(&source);
         }
+        let bare_columns = ValueRow { source: row.columns.source, values: bare_columns };
+        let functions = ValueRow { source: row.functions, values: functions };
         let having = having.as_ref().map(|having| self.expression(having)).transpose()?;
-        Ok(AggregatePlan { loops, bare_columns, functions, having })
+        Ok(AggregatePlan { loops, bare_columns, functions, first_calls: row.first_calls, having })
     }
 
     fn aggregate_loops(

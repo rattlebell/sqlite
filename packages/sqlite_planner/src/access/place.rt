@@ -4,6 +4,7 @@
 //! which loop. The decisions of `sqlite3WhereCodeOneLoopStart` in `wherecode.c`.
 
 mod key;
+mod key_set;
 mod settled;
 mod sides;
 mod unmatched;
@@ -11,7 +12,9 @@ mod virtual_table;
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_schema::{keeps_left, BoundExpression, BoundSelect, BoundTable, IndexPosition, Numbering};
+use rattlebell__sqlite_schema::{
+    keeps_left, BoundExpression, BoundSelect, BoundTable, IndexPosition, Numbering, RowReference,
+};
 
 use crate::access::candidates::automatic::automatic_index;
 use crate::access::candidates::coverage::{applied_filter, is_covered, Coverage};
@@ -29,7 +32,7 @@ use crate::access::virtual_table::argument_conditions;
 use crate::access::{LoopPurpose, RowOrigin, StoredSource};
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::computed_row::{ComputedRow, ExpressionPlace};
-use crate::expression::definition::holds_query;
+use crate::expression::definition::{columns_within, has_query};
 use crate::expression::sources::SourceSet;
 use crate::plan::loops::{
     AccessPath, AutomaticIndex, EntryCoverage, FilterPlaces, IndexPath, KeyFilter, KeyValue, LevelPlan, LoopPlan,
@@ -102,7 +105,7 @@ fn place_loops(
     settled: &mut SettledTerms<'_>,
     numbering: &mut Numbering,
 ) -> Result<OpenLoops, PlanError> {
-    let ChosenLoops { search: LoopSearch { sources, .. }, solution, around } = chosen;
+    let ChosenLoops { search: LoopSearch { sources, terms, .. }, solution, around } = chosen;
     let around = *around;
     let constant_checks = settled.constant_checks().map(|condition| match around {
         Some(around) => around.read_entries_at(condition, ExpressionPlace::CONDITION),
@@ -112,6 +115,8 @@ fn place_loops(
         constant_checks: constant_checks.collect::<Result<_, _>>()?,
         levels: Vec::with_capacity(solution.ways.len()),
         order: solution.order,
+        row_count: solution.row_count,
+        copies: terms.copies.clone(),
     });
     for (level, way) in solution.ways.iter().enumerate() {
         let searched = sources.get(way.place).ok_or(PlanErrorKind::Inconsistent)?;
@@ -158,7 +163,7 @@ impl ChosenLoops<'_> {
         for place in way.terms() {
             let term = settled.term(place).ok()?;
             let is_equality = term.operator().is_some_and(|operator| operator.is_equality());
-            if !is_equality || holds_query(&term.expression) {
+            if !is_equality || has_query(&term.expression) {
                 return None;
             }
             read = read.with(term.needs());
@@ -185,7 +190,7 @@ impl ChosenLoop<'_> {
         let (path, mut checks) = match &self.way.approach {
             Approach::Tree(TreeChoice::Rowids) => {
                 // No rowid is a BLOB, so nothing is left to look for behind the bounds of a pattern.
-                let PlacedKey { mut values, lower, upper, .. } = self.place_key(self.tree()?, settled)?;
+                let PlacedKey { mut values, lower, upper, .. } = self.place_key(self.tree()?, settled, numbering)?;
                 let path = match values.pop() {
                     Some(rowid) => AccessPath::Rowids(rowid),
                     None => AccessPath::RowidRange { lower, upper },
@@ -201,11 +206,11 @@ impl ChosenLoop<'_> {
                 (AccessPath::Sides(path), self.read_checks(settled.take_checks(), None)?)
             }
             Approach::Virtual(way) => {
-                let path = self.place_virtual(way, settled)?;
+                let path = self.place_virtual(way, settled, numbering)?;
                 (AccessPath::Virtual(path), self.read_checks(settled.take_checks(), None)?)
             }
             Approach::Automatic => {
-                let PlacedIndex { path, checks } = self.place_automatic(settled)?;
+                let PlacedIndex { path, checks } = self.place_automatic(settled, numbering)?;
                 (AccessPath::Index(Box::new(path)), checks)
             }
         };
@@ -276,14 +281,14 @@ impl ChosenLoop<'_> {
         numbering: &mut Numbering,
     ) -> Result<(LoopPlan<BoundSelect>, bool), PlanError> {
         // Beside an OR those of the statement are terms already, and SQLite adds them once more.
-        let arguments = argument_conditions(context.sources)?;
+        let arguments = argument_conditions(context.sources, numbering)?;
         let arguments = arguments.iter().map(|(condition, origin)| (condition, *origin));
         let stated: Vec<StatedCondition<'_>> = stated.iter().copied().chain(arguments).collect();
-        let (terms, conditions) = terms_of(context, &stated)?;
+        let analyzed = terms_of(context, &stated, numbering)?;
         let ChosenLoops { search: outer_search, solution, .. } = self.chosen;
         let search = LoopSearch {
             sources: std::slice::from_ref(searched),
-            terms: &Terms::new(context, &conditions, &terms),
+            terms: &Terms::new(context, &analyzed),
             purpose,
             settings: outer_search.settings,
             rows_around: outer_search.rows_around.times(solution.row_count),
@@ -316,7 +321,8 @@ impl ChosenLoop<'_> {
         numbering: &mut Numbering,
     ) -> Result<PlacedIndex, PlanError> {
         let (source, tree, way) = (self.searched.source, self.tree()?, self.way);
-        let PlacedKey { values: equalities, lower, upper, is_of_pattern } = self.place_key(tree, settled)?;
+        let PlacedKey { values: equalities, lower, upper, is_of_pattern } =
+            self.place_key(tree, settled, numbering)?;
         let table: &BoundTable = source.table;
         // The last pass of a RIGHT JOIN goes on with rows of the table, so the loop before it does the same.
         let is_read_in_table = self.is_for_other_loop() || source.keeps_unmatched();
@@ -346,11 +352,19 @@ impl ChosenLoop<'_> {
         let entry = if gives_columns_alone { None } else { computed_entry(bound, numbering)? };
         let fixed_columns = tree.filter.filter(|_| !gives_columns_alone).map(|filter| fixed_columns(table, filter));
         let has_entry_checks = coverage != EntryCoverage::Entries || is_read_in_table;
-        let covered = settled.take_checks_of_entry(|term| has_entry_checks && is_covered(term, tree, source));
+        let mut covered = settled.take_checks_of_entry(|term| has_entry_checks && is_covered(term, tree, source));
+        // SQLite does not look into a query whether the entries cover it, and goes to the row once it reads a column of
+        // it. Here the loop goes there before the first such query.
+        let reads_row = |check: &RowCheck<BoundSelect>| {
+            let mut read = columns_within(&check.condition);
+            read.any(|column| column.row == RowReference::Source(source.id) && !tree.holds(column.field))
+        };
+        let mut of_row = covered.split_off(covered.iter().position(reads_row).unwrap_or(covered.len()));
+        of_row.extend(settled.take_checks());
         let covered = self.read_checks(covered, entry.as_ref())?;
         // Where the entry is the row, what reads no computed column still goes first.
         let (entry_checks, mut checks) = if is_own_tree { (Vec::new(), covered) } else { (covered, Vec::new()) };
-        checks.extend(self.read_checks(settled.take_checks(), entry.as_ref())?);
+        checks.extend(self.read_checks(of_row, entry.as_ref())?);
         let is_one_entry = way.is_one_row || is_one_entry(&equalities, tree) && !way.has_nulls_apart;
         let has_range = lower.is_some() || upper.is_some();
         let second_pass = if is_of_pattern {
@@ -378,13 +392,17 @@ impl ChosenLoop<'_> {
 
     /// The way over an automatic index, with what is left to check once the loop stands on an entry. A row that the
     /// terms over it alone leave out gets none. `constructAutomaticIndex` in `where.c`.
-    fn place_automatic(&self, settled: &mut SettledTerms<'_>) -> Result<PlacedIndex, PlanError> {
+    fn place_automatic(
+        &self,
+        settled: &mut SettledTerms<'_>,
+        numbering: &mut Numbering,
+    ) -> Result<PlacedIndex, PlanError> {
         let (source, way) = (self.searched.source, self.way);
         let key = way.equalities.iter().map(|place| settled.term(*place)).collect::<Result<Vec<_>, _>>()?;
         let bound = automatic_index(source, &key).ok_or(PlanErrorKind::Inconsistent)?;
         let columns: Vec<TreeColumn<'_>> =
             bound.index.key.iter().map(|term| TreeColumn::of(source.table, term, None)).collect();
-        let equalities = self.place_equalities(columns.iter(), settled)?;
+        let equalities = self.place_equalities(columns.iter(), settled, numbering)?;
         let RowConditions { conditions, has_any_term: is_partial } = self.conditions_of_row(settled);
         let checks = self.read_checks(settled.take_checks(), None)?;
         let filter_byte_count = can_filter_key(&bound.index, equalities.len()).then_some(FEWEST_FILTER_BYTES);
@@ -442,7 +460,7 @@ impl ChosenLoop<'_> {
 
 /// Whether one entry at most has the values of a key. `whereLoopIsOneRow`.
 fn is_one_entry(equalities: &PlacedValues, tree: &SearchedTree<'_>) -> bool {
-    let holds_list = equalities.iter().any(|value| matches!(value, KeyValue::Each { .. }));
+    let holds_list = equalities.iter().any(KeyValue::is_list);
     let can_be_null = equalities.iter().any(|value| matches!(value, KeyValue::Null | KeyValue::Is { .. }));
     holds_list && tree.is_unique && equalities.len() == tree.key_count && !can_be_null
 }

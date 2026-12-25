@@ -1,0 +1,139 @@
+#![dialect(Rust)]
+
+//! The plans of the queries that stand in loops. SQLite counts on about how often each of them begins.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{BoundExpression, BoundSelect, BoundSubquery, ComparisonRule};
+
+use crate::choose::expression::PlannedQueries;
+use crate::choose::select::WantedRows;
+use crate::choose::subquery::stored_set::{stored_set, SetPurpose};
+use crate::choose::Chooser;
+use crate::cost::estimate::LogEstimate;
+use crate::error::PlanError;
+use crate::expression::computed_row::ExpressionPlace;
+use crate::plan::loops::mapping::LoopMap;
+use crate::plan::loops::LoopPlan;
+use crate::plan::select::SelectPlan;
+use crate::plan::statement::PlannedExpression;
+
+/// Plans what some loops compute.
+struct LoopExpressions<'c, 'a> {
+    chooser: &'c mut Chooser<'a>,
+    /// About how many rows the loops give, for each of which a query within them begins.
+    row_count: LogEstimate,
+    /// The key of a loop and the condition behind it hold the same query, for which the program has one subroutine, and
+    /// so do the values of a row that a query gives.
+    planned: PlannedQueries,
+}
+
+impl Chooser<'_> {
+    /// The loops with a plan for each query in them.
+    pub(crate) fn planned_loops(
+        &mut self,
+        loops: &LoopPlan<BoundSelect>,
+    ) -> Result<LoopPlan<SelectPlan>, PlanError> {
+        let (row_count, planned) = (loops.row_count, PlannedQueries::default());
+        loops.try_map(&mut LoopExpressions { chooser: self, row_count, planned })
+    }
+}
+
+impl LoopExpressions<'_, '_> {
+    fn plan(&mut self, expression: &BoundExpression) -> Result<PlannedExpression, PlanError> {
+        let planned = self.chooser.expression_over((expression, ExpressionPlace::VALUE), &self.planned)?;
+        self.planned.take_in(expression, &planned);
+        Ok(planned)
+    }
+
+    /// Plans what is in a set that a loop goes through. SQLite takes it that such a set is there once.
+    /// `sqlite3FindInIndex` in `expr.c`.
+    fn within_set<T>(&mut self, choose: impl FnOnce(&mut Self) -> Result<T, PlanError>) -> Result<T, PlanError> {
+        let around = std::mem::replace(&mut self.chooser.rows_around, LogEstimate::ONE);
+        let planned = choose(self);
+        self.chooser.rows_around = around;
+        planned
+    }
+
+    /// Plans loops that begin for each row of these ones. The last pass of a RIGHT JOIN counts as such, since
+    /// `sqlite3WhereEnd` in `where.c` forgets the rows of the loops only behind it. SQLite takes their conditions apart
+    /// once it wrote what stands before them, so that a copy of a query that the program has by then is that one.
+    fn map_inside(&mut self, loops: &LoopPlan<BoundSelect>) -> Result<LoopPlan<SelectPlan>, PlanError> {
+        let mut planned = std::mem::take(&mut self.planned);
+        planned.take_in_copies(&loops.copies);
+        let (mapped, planned) = self.chooser.within_rows(self.row_count, |chooser| {
+            let mut expressions = LoopExpressions { chooser, row_count: loops.row_count, planned };
+            let mapped = loops.try_map(&mut expressions)?;
+            Ok((mapped, expressions.planned))
+        })?;
+        self.planned = planned;
+        Ok(mapped)
+    }
+}
+
+impl LoopMap<BoundSelect, SelectPlan> for LoopExpressions<'_, '_> {
+    type Stop = PlanError;
+
+    fn map_constant_check(&mut self, condition: &BoundExpression) -> Result<PlannedExpression, PlanError> {
+        self.plan(condition)
+    }
+
+    fn map_expression(&mut self, expression: &BoundExpression) -> Result<PlannedExpression, PlanError> {
+        let around = self.chooser.rows_around;
+        self.chooser.rows_around = around.times(self.row_count);
+        let planned = self.plan(expression);
+        self.chooser.rows_around = around;
+        planned
+    }
+
+    fn map_listed(&mut self, value: &BoundExpression) -> Result<PlannedExpression, PlanError> {
+        self.within_set(|expressions| expressions.plan(value))
+    }
+
+    fn map_key_set(
+        &mut self,
+        set: &BoundSubquery,
+        rules: &[ComparisonRule],
+    ) -> Result<Arc<BoundSubquery<SelectPlan>>, PlanError> {
+        if let Some(known) = self.planned.set(set) {
+            return Ok(Arc::clone(known));
+        }
+        let planned = self.within_set(|expressions| expressions.chooser.set(set, rules, SetPurpose::Loop))?;
+        let planned = Arc::new(planned);
+        self.planned.take_in_set(set, &planned);
+        Ok(planned)
+    }
+
+    /// SQLite gathers the rows for the table alone, also where they stand somewhere already. A check behind that looks
+    /// for them there. `sqlite3CodeRhsOfIN` in `expr.c`.
+    fn map_whole_set(
+        &mut self,
+        set: &BoundSubquery,
+        rule: &ComparisonRule,
+    ) -> Result<Arc<BoundSubquery<SelectPlan>>, PlanError> {
+        if let Some(known) = self.planned.set(set) {
+            return Ok(Arc::clone(known));
+        }
+        let planned = self.chooser.within_rows(self.row_count, |chooser| chooser.inner_query(set, WantedRows::All))?;
+        let planned = Arc::new(planned);
+        if stored_set(set, std::slice::from_ref(rule), SetPurpose::Membership).is_none() {
+            self.planned.take_in_set(set, &planned);
+        }
+        Ok(planned)
+    }
+
+    /// Each side searches by copies of the conditions around it, so that the program has those of their queries that it
+    /// had before, and each side writes the others for itself. Case 5 of `sqlite3WhereCodeOneLoopStart` in
+    /// `wherecode.c`.
+    fn map_side(&mut self, loops: &LoopPlan<BoundSelect>) -> Result<LoopPlan<SelectPlan>, PlanError> {
+        let known_count = self.planned.count();
+        let mapped = self.map_inside(loops)?;
+        self.planned.part_behind(known_count);
+        Ok(mapped)
+    }
+
+    /// What they ask of a row is what WHERE does, so the program has its queries already.
+    fn map_unmatched(&mut self, loops: &LoopPlan<BoundSelect>) -> Result<LoopPlan<SelectPlan>, PlanError> {
+        self.map_inside(loops)
+    }
+}

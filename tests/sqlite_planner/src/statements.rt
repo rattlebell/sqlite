@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rattlebell__sqlite_format::{AutoVacuum, TextEncoding, Value};
 use rattlebell__sqlite_schema::{
     BoundCore, BoundExpression, BoundExpressionKind, BoundSelect, BoundStatement, BoundSubquery, PartMap,
-    PreparedStatement,
+    PreparedStatement, TreePartMut, WalkStep,
 };
 use rattlebell__sqlite_vm::UnaryOperator;
 use sqlite_schema_tests::support::TestConnection;
@@ -19,8 +19,11 @@ use super::support::{empty_connection, FailureStage, PlannedConnection, MAIN_PAT
 /// `MAXIMUM_DEPTH` in `depth.rt` of the package.
 const MAXIMUM_DEPTH: u32 = 5_000;
 
+/// `QUERY_LEVELS` there.
+const QUERY_LEVELS: u32 = 12;
+
 /// What goes around another expression, which takes the place of the parameter.
-const WRAPPERS: [&str; 10] = [
+const WRAPPERS: [&str; 14] = [
     "NOT ?",
     "-?",
     "? + 1",
@@ -31,6 +34,10 @@ const WRAPPERS: [&str; 10] = [
     "coalesce(?, 1)",
     "CASE WHEN ? THEN 1 ELSE 2 END",
     "CAST(? AS TEXT)",
+    "(SELECT ?)",
+    "EXISTS (SELECT 1 WHERE ?)",
+    "1 IN (SELECT 1 WHERE ?)",
+    "(SELECT 1 FROM json_each(?))",
 ];
 
 pub fn run() {
@@ -229,16 +236,25 @@ fn check_schema_of_another_connection() {
 
 /// The deepest statement runs on the stack of this program, and one level more is refused.
 fn check_depth() {
-    let schema = TestConnection::with_schema(&[]);
     let mut connection = empty_connection();
+    connection.add_modules(rattlebell__sqlite_json::modules());
+    // The first statement over a virtual table connects it, which one that is put together does not do.
+    connection.rows("SELECT 1 FROM json_each('1')");
     for wrapper in WRAPPERS {
-        let wrapper = result_of(&schema.prepared(&format!("SELECT {}", wrapper)));
-        let rows = connection.run_prepared(&selecting(&schema, nested(&wrapper, MAXIMUM_DEPTH)));
-        assert_eq!(rows.map(|rows| rows.len()), Ok(1), "{:?}", wrapper);
-        let failure = connection.run_prepared(&selecting(&schema, nested(&wrapper, MAXIMUM_DEPTH + 1))).unwrap_err();
+        let [deepest, too_deep] = nested_in_each(&connection.schema(), wrapper, [MAXIMUM_DEPTH, MAXIMUM_DEPTH + 1]);
+        let rows = connection.run_prepared(&deepest);
+        assert_eq!(rows.map(|rows| rows.len()), Ok(1), "{}", wrapper);
+        let failure = connection.run_prepared(&too_deep).unwrap_err();
         let message = "statement nests too deep: the tree holds at most 5000 levels of expressions";
-        assert_eq!((failure.stage, failure.message.as_str()), (FailureStage::Preparing, message), "{:?}", wrapper);
+        assert_eq!((failure.stage, failure.message.as_str()), (FailureStage::Preparing, message), "{}", wrapper);
     }
+}
+
+/// The queries for a parameter within as many levels of `wrapper` each. Only the connection that they run on can
+/// prepare them, since a virtual table belongs to it.
+fn nested_in_each(schema: &TestConnection, wrapper: &str, levels: [u32; 2]) -> [PreparedStatement; 2] {
+    let wrapper = result_of(&schema.prepared(&format!("SELECT {}", wrapper)));
+    levels.map(|levels| selecting(schema, nested(&wrapper, levels)))
 }
 
 /// The only result of a query without a source.
@@ -265,9 +281,10 @@ fn selecting(schema: &TestConnection, result: BoundExpression) -> PreparedStatem
 fn nested(wrapper: &BoundExpression, levels: u32) -> BoundExpression {
     let mut expression = BoundExpression::plain(BoundExpressionKind::Parameter(1));
     let mut left = levels - expression.levels();
-    while left >= wrapper.levels() {
+    let added = wrapper.levels() + if wrapper.subquery().is_some() { QUERY_LEVELS } else { 0 };
+    while left >= added {
         expression = wrapper.try_map_parts(&mut Around(expression)).unwrap();
-        left -= wrapper.levels();
+        left -= added;
     }
     for _ in 0..left {
         let kind = BoundExpressionKind::Unary { operator: UnaryOperator::Not, operand: Arc::new(expression) };
@@ -276,7 +293,8 @@ fn nested(wrapper: &BoundExpression, levels: u32) -> BoundExpression {
     expression
 }
 
-/// Puts an expression in place of the parameter among the operands of another one.
+/// Puts an expression in place of the parameter among the operands of another one, or wherever that stands in its
+/// query.
 struct Around(BoundExpression);
 
 impl PartMap<BoundSelect, BoundSelect> for Around {
@@ -288,6 +306,14 @@ impl PartMap<BoundSelect, BoundSelect> for Around {
     }
 
     fn map_subquery(&mut self, subquery: &BoundSubquery) -> Result<BoundSubquery, ()> {
-        Ok(subquery.clone())
+        let mut around = subquery.clone();
+        around.query.try_rewrite(|part| match part {
+            TreePartMut::Expression(part) if matches!(part.kind, BoundExpressionKind::Parameter(_)) => {
+                *part = self.0.clone();
+                Ok(WalkStep::Past)
+            }
+            TreePartMut::Expression(_) | TreePartMut::Query(_) => Ok(WalkStep::Into),
+        })?;
+        Ok(around)
     }
 }

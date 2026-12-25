@@ -1,0 +1,198 @@
+#![dialect(Rust)]
+
+//! The queries within expressions. `sqlite3CodeSubselect` and `sqlite3CodeRhsOfIN` in `expr.c`.
+
+mod planned_loops;
+mod stored_set;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{
+    BoundCollation, BoundColumn, BoundExpression, BoundExpressionKind, BoundIn, BoundLimit, BoundSelect,
+    BoundSubquery, ComparisonRule, OrderedValue, ResultOrder, RowField, SchemaErrorKind, SourceId, TreePart,
+    ValueType, MAXIMUM_SIZE,
+};
+use rattlebell__sqlite_vm::{Affinity, Comparison};
+
+use crate::choose::select::WantedRows;
+use crate::choose::subquery::stored_set::{stored_set, SetPurpose};
+use crate::choose::Chooser;
+use crate::depth::check_depth;
+use crate::error::{refuse_if, PlanError, PlanErrorKind};
+use crate::expression::computed_row::{read_from, ExpressionPlace};
+use crate::expression::inner_query::{map_with_queries, read_source, QueryMap};
+use crate::expression::mapping::Mapped;
+use crate::plan::select::{QueryName, SelectBody, SelectPlan};
+
+/// How many parts below a query its plan goes past in the time that it takes to choose for one.
+const PASSED_PARTS: usize = 100;
+
+/// What is known of the queries within expressions while a statement is planned.
+#[derive(Default)]
+pub(crate) struct InnerQueries {
+    /// Whether the statement takes such queries. A change does not yet.
+    pub(crate) are_planned: bool,
+    /// Whether what is planned right now stands in one.
+    pub(crate) is_in_one: bool,
+    /// How many expressions were chosen for in them and right around them. A loop and the condition behind it each hold
+    /// a query of WHERE, and so does each side of an OR, so that queries in each other multiply.
+    chosen_count: usize,
+    /// How a query reads a function over the rows around it: for the number that stands where the function has its first
+    /// place, the one that stands in all others. See `AggregatePlan::first_calls`.
+    pub(crate) first_calls: BTreeMap<SourceId, SourceId>,
+    /// Those functions, where they stand first, whose arguments hold a query.
+    pub(crate) first_calls_over_queries: BTreeSet<BoundColumn>,
+}
+
+impl InnerQueries {
+    /// The expression that a term of ORDER BY or GROUP BY stands for which names this one. A copy is never the first
+    /// place of a function.
+    pub(crate) fn copy_of(&self, expression: &BoundExpression) -> Result<BoundExpression, PlanError> {
+        let mut later_calls = LaterCalls { first_calls: &self.first_calls, kept: None };
+        map_with_queries((expression, ExpressionPlace::VALUE), &mut later_calls)
+    }
+
+    /// The expression that is computed for a term of ORDER BY which names this result. A function over a query has its
+    /// first place in the copy again, since it is another one there.
+    pub(crate) fn copy_to_sort(&self, result: &BoundExpression) -> Result<BoundExpression, PlanError> {
+        let kept = Some(&self.first_calls_over_queries);
+        let mut later_calls = LaterCalls { first_calls: &self.first_calls, kept };
+        map_with_queries((result, ExpressionPlace::VALUE), &mut later_calls)
+    }
+
+    /// Puts the copy in the place of each result that a sorter orders by. SQLite computes what a term of ORDER BY
+    /// stands for and leaves out the result.
+    pub(crate) fn copy_sorted(
+        &self,
+        results: &mut [BoundExpression],
+        sorted_by: &[ResultOrder],
+    ) -> Result<(), PlanError> {
+        for term in sorted_by {
+            let OrderedValue::Result { column, .. } = term.value else { continue };
+            // An EXISTS computes no result.
+            if let Some(result) = results.get_mut(column.position()) {
+                *result = self.copy_to_sort(result)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Lets each part read a function over gathered rows as any place but the first one does.
+struct LaterCalls<'q> {
+    /// `InnerQueries::first_calls`.
+    first_calls: &'q BTreeMap<SourceId, SourceId>,
+    /// Those that stand first all the same.
+    kept: Option<&'q BTreeSet<BoundColumn>>,
+}
+
+impl LaterCalls<'_> {
+    /// What a part becomes, if it reads a function where that stands first.
+    fn later_place(&self, part: &BoundExpression) -> Option<BoundExpression> {
+        let functions = self.first_calls.get(&read_source(part)?)?;
+        let BoundExpressionKind::Column(column) = &part.kind else { return None };
+        let RowField::Column(place) = column.field else { return None };
+        let is_kept = self.kept.is_some_and(|kept| kept.contains(column));
+        (!is_kept).then(|| read_from(part, *functions, place))
+    }
+}
+
+impl QueryMap for LaterCalls<'_> {
+    fn map(&mut self, part: &BoundExpression, place: ExpressionPlace) -> Mapped<BoundSelect, ExpressionPlace> {
+        let later = self.later_place(part);
+        later.map_or_else(|| Mapped::Kept(vec![place; part.operands().len()]), Mapped::Replaced)
+    }
+
+    fn is_mapped(&self, query: &BoundSelect) -> bool {
+        query.descent().expressions().any(|(part, _)| self.later_place(part).is_some())
+    }
+}
+
+impl Chooser<'_> {
+    /// How the query of `part`, which gives its rows to that expression alone, gives them. A function around a value of
+    /// it can ask for the subtype of that.
+    pub(crate) fn subquery(
+        &mut self,
+        part: &BoundExpression,
+        subquery: &BoundSubquery,
+        needs_subtype: bool,
+    ) -> Result<BoundSubquery<SelectPlan>, PlanError> {
+        let wanted = match &part.kind {
+            BoundExpressionKind::Exists(_) => WantedRows::Any,
+            BoundExpressionKind::Subquery(_) => WantedRows::First { needs_subtype },
+            BoundExpressionKind::In(membership) => {
+                let BoundIn { rules, .. } = &**membership;
+                return self.set(subquery, rules, SetPurpose::Membership);
+            }
+            _ => return Err(PlanErrorKind::Inconsistent.into()),
+        };
+        self.inner_query(subquery, wanted)
+    }
+
+    /// How the rows of a set are there for its IN.
+    fn set(
+        &mut self,
+        set: &BoundSubquery,
+        rules: &[ComparisonRule],
+        purpose: SetPurpose,
+    ) -> Result<BoundSubquery<SelectPlan>, PlanError> {
+        let Some(stored) = stored_set(set, rules, purpose) else { return self.inner_query(set, WantedRows::All) };
+        refuse_if(!self.inner_queries.are_planned, "a query within an expression")?;
+        let name = QueryName { shown: self.numbering.next_query()?, own: self.numbering.next_query()? };
+        let query = SelectPlan { name, body: SelectBody::Stored(stored), limit: None };
+        Ok(BoundSubquery { query, is_correlated: false })
+    }
+
+    fn inner_query(
+        &mut self,
+        subquery: &BoundSubquery,
+        wanted: WantedRows,
+    ) -> Result<BoundSubquery<SelectPlan>, PlanError> {
+        let BoundSubquery { query, is_correlated } = subquery;
+        refuse_if(!self.inner_queries.are_planned, "a query within an expression")?;
+        self.count_parts(query)?;
+        let is_inside = std::mem::replace(&mut self.inner_queries.is_in_one, true);
+        if !is_inside {
+            check_depth(TreePart::Query(query))?;
+        }
+        let planned = self.select(query, wanted);
+        self.inner_queries.is_in_one = is_inside;
+        Ok(BoundSubquery { query: planned?, is_correlated: *is_correlated })
+    }
+
+    /// Counts what a query is chosen for with.
+    fn count_parts(&mut self, query: &BoundSelect) -> Result<(), PlanError> {
+        let own = query.parts().into_iter().map(|part| match part {
+            TreePart::Expression(expression) => expression.expressions_outside_queries().count(),
+            TreePart::Query(_) => 0,
+        });
+        self.charge(own.sum::<usize>().saturating_add(query.descent().count() / PASSED_PARTS).saturating_add(1))
+    }
+
+    /// Counts expressions that are chosen for, and refuses the statement once they are more than any of `sqlite_schema`
+    /// has.
+    pub(crate) fn charge(&mut self, count: usize) -> Result<(), PlanError> {
+        let chosen_count = self.inner_queries.chosen_count.saturating_add(count);
+        self.inner_queries.chosen_count = chosen_count;
+        if chosen_count > MAXIMUM_SIZE as usize {
+            return Err(PlanErrorKind::Schema(SchemaErrorKind::TooLarge).into());
+        }
+        Ok(())
+    }
+}
+
+/// The LIMIT of a query of which one row is enough: its own where that is 1 or 0, and else one that is 0 for 0 alone.
+pub(crate) fn limit_to_one(limit: Option<&BoundLimit>) -> BoundLimit {
+    let number = |number| BoundExpression::plain(BoundExpressionKind::Literal(Value::Integer(number)));
+    let Some(BoundLimit { count, offset }) = limit else { return BoundLimit { count: number(1), offset: None } };
+    let is_one_at_most =
+        count.token.is_none() && matches!(count.kind, BoundExpressionKind::Literal(Value::Integer(0 | 1)));
+    if is_one_at_most {
+        return BoundLimit { count: count.clone(), offset: offset.clone() };
+    }
+    let zero = BoundExpression { affinity: Some(Affinity::Numeric), ..number(0) };
+    let rule = ComparisonRule::between(&ValueType::of(count), &ValueType::of(&zero), &BoundCollation::binary());
+    let count = BoundExpression::compared(Comparison::NotEqual, count.clone(), zero, vec![rule]);
+    BoundLimit { count, offset: offset.clone() }
+}

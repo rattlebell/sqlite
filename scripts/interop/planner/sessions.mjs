@@ -41,8 +41,13 @@ export const openPlannerSession = async (bench, commandSet = 'planner') =>
 
 // Lines of the shell by which sqlite3 goes without what the package does not do yet, since each of them can take
 // another loop, show another line, or compute a call that fails: the constants of equalities in the other terms, and
-// EXISTS as a join.
-const settings = ['.testctrl optimizations -PropagateConst -ExistsToJoin'];
+// EXISTS as a join. The second line is about queries in each other: that one goes up into the query around it, that it
+// gets conditions from there, and that its ORDER BY goes where nobody sees the order. Each switch goes from here with
+// the rewrite of the package that does the same.
+const settings = [
+  '.testctrl optimizations -PropagateConst -ExistsToJoin',
+  '.testctrl optimizations -QueryFlattener -PushDown -OmitOrderBy',
+];
 
 // Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each. Beside
 // the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends, and
@@ -242,7 +247,7 @@ const findFirstRowDifference = (sqliteRows, packageRows) =>
   return findRowDifferences(subject, rows, 'UTF-8');
 };
 
-const findPlanDifference = async (session, statement, parameters) =>
+const findPlanDifference = async (session, statement, { parameters, toComparedPlan }) =>
 {
   // sqlite3 carries out some pragmas while it prepares them, also behind EXPLAIN QUERY PLAN.
   const isPragma = /^\s*pragma\b/iu.test(statement);
@@ -254,7 +259,7 @@ const findPlanDifference = async (session, statement, parameters) =>
   }
 
   const [sqliteLines, packageLines] = [await askSqliteForPlan(session, statement), packagePlan]
-    .map((plan) => formatPlan(plan).map(decodeStatement).join('\n'));
+    .map((plan) => formatPlan(toComparedPlan(plan)).map(decodeStatement).join('\n'));
 
   return sqliteLines === packageLines ? [] : [`sqlite3 plans\n${sqliteLines}\nthe package plans\n${packageLines}`];
 };
@@ -271,14 +276,15 @@ const findCounterDifference = async ({ sqlite, planner }, toComparedCounters) =>
     : [`changes(), total_changes(), last_insert_rowid(): sqlite3 ${counters}, the package ${packageCounters}`];
 };
 
-// Runs one statement on both sides: { isTaken, rows, differences }, where rows are those of sqlite3, each a text with a
-// word for each value, and differences is a list of one text with the first thing that is not the same, or of none. The
-// plan is asked for before the statement changes anything, unless isPlanLeftOut, since EXPLAIN QUERY PLAN sets changes()
-// back to 0 in sqlite3. adaptFailure gets the failures of sqlite3 and of the package, and gives what is expected of the
-// package where the two are known to differ. toComparedRows gives what of the rows is compared, and toComparedCounters
-// what of changes(), total_changes(), and last_insert_rowid(), which it gets in a list. packageStatement is what the
-// package runs, where the two may not write one file. parameters are the values of its parameters, each a literal. The
-// shell keeps them in a table, so changes() and its kin are then left out.
+// Runs one statement on both sides: { isTaken, rows, packageFailure, differences }, where rows are those of sqlite3,
+// each a text with a word for each value, and differences is a list of one text with the first thing that is not the
+// same, or of none. The plan is asked for before the statement changes anything, unless isPlanLeftOut, since EXPLAIN
+// QUERY PLAN sets changes() back to 0 in sqlite3. adaptFailure gets the failures of sqlite3 and of the package, and
+// gives what is expected of the package where the two are known to differ. toComparedRows gives what of the rows is
+// compared, toComparedPlan what of a plan, and toComparedCounters what of changes(), total_changes(), and
+// last_insert_rowid(), which it gets in a list. packageStatement is what the package runs, where the two may not write
+// one file. parameters are the values of its parameters, each a literal. The shell keeps them in a table, so changes()
+// and its kin are then left out.
 export const compareStatement = async (
   session,
   statement,
@@ -286,6 +292,7 @@ export const compareStatement = async (
     isPlanLeftOut = false,
     adaptFailure = (failure) => failure,
     toComparedRows = (rows) => rows,
+    toComparedPlan = (plan) => plan,
     toComparedCounters = (counters) => counters,
     packageStatement = statement,
     parameters = [],
@@ -300,7 +307,9 @@ export const compareStatement = async (
   }
 
   const joined = joinLinesBehindSemicolon(statement);
-  const planDifference = isPlanLeftOut ? [] : await findPlanDifference(session, joined, parameters);
+  const planDifference = isPlanLeftOut
+    ? []
+    : await findPlanDifference(session, joined, { parameters: parameters, toComparedPlan: toComparedPlan });
   const sqliteAnswer = await askSqlite(session, joined);
   const packageAnswer = await askPackage(session, joinLinesBehindSemicolon(packageStatement), parameters);
   const expectedFailure =
@@ -315,6 +324,7 @@ export const compareStatement = async (
   return {
     isTaken: sqliteAnswer.failure === null,
     rows: sqliteAnswer.rows,
+    packageFailure: packageAnswer.failure,
     differences: differences.slice(0, 1).map((difference) => `${decodeStatement(joined)}\n${difference}`),
   };
 };

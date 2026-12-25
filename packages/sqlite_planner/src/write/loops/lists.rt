@@ -1,21 +1,21 @@
 #![dialect(Rust)]
 
-//! The loops over the lists of IN that a key is looked for by. `codeINTerm` in `wherecode.c`.
+//! The loops over the sets of IN that a key is looked for by. `codeINTerm` in `wherecode.c`.
 
 use rattlebell__sqlite_format::Value;
-use rattlebell__sqlite_schema::ComparisonRule;
-use rattlebell__sqlite_vm::{Direction, IndexCursor, Instruction, Label, Register};
+use rattlebell__sqlite_schema::{BoundSubquery, ComparisonRule};
+use rattlebell__sqlite_vm::{Direction, Instruction, Label, Register, TreeCursor};
 
 use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::loops::KeyValue;
 use crate::plan::select::SelectPlan;
-use crate::plan::statement::PlannedExpression;
+use crate::write::expression::OpenSet;
 use crate::write::loops::scan::OpenLevel;
 use crate::write::routine::RoutineWriter;
 
-/// A loop over the values of a list.
+/// A loop over the values of a list or over the rows of a query.
 pub(crate) struct OpenList {
-    pub(crate) values: IndexCursor,
+    pub(crate) values: TreeCursor,
     direction: Direction,
     each_value: Label,
     /// In front of the step to the next value.
@@ -24,40 +24,49 @@ pub(crate) struct OpenList {
     done: Label,
 }
 
+/// The registers that the `position`th value of a search fills, each with the column of a row that it takes: its own
+/// one, and those of the values that a list gives with it. `register_at` has the register of each position.
+pub(crate) fn registers_of_value<'v>(
+    values: impl Iterator<Item = (usize, &'v KeyValue<SelectPlan>)>,
+    position: usize,
+    register_at: impl Fn(usize) -> Result<Register, PlanError>,
+) -> Result<Vec<(usize, Register)>, PlanError> {
+    let mut registers = vec![(0, register_at(position)?)];
+    for (further, value) in values {
+        match value {
+            KeyValue::OfRow { list, column } if *list == position => registers.push((*column, register_at(further)?)),
+            _ => {}
+        }
+    }
+    Ok(registers)
+}
+
 impl RoutineWriter<'_> {
     /// Computes what a column of a key is equal to. A list becomes a loop of the level, whose values come in
     /// `direction`. A value that stays the same is no constant of the routine: it cannot fail behind a NULL in front.
+    /// The registers stand with the column of a row that each one takes, and any value but a row has one alone.
     /// `codeEqualityTerm`.
     pub(crate) fn write_key_value(
         &mut self,
         value: &KeyValue<SelectPlan>,
         direction: Direction,
-        into: Register,
+        registers: &[(usize, Register)],
         level: &mut OpenLevel,
     ) -> Result<(), PlanError> {
-        let KeyValue::Each { values, rule, .. } = value else {
-            return self.write_single_value(value, into, level.done);
-        };
-        self.begin_list(values, rule, direction, into, level)
-    }
-
-    /// Begins a loop of the level over the values of a list but NULL, each of which it puts into `into`.
-    pub(crate) fn begin_list(
-        &mut self,
-        values: &[PlannedExpression],
-        rule: &ComparisonRule,
-        direction: Direction,
-        into: Register,
-        level: &mut OpenLevel,
-    ) -> Result<(), PlanError> {
-        let values = self.index_of_values(values, rule)?;
-        let (each_value, next_value, done) = (self.code.label(), self.code.label(), self.code.label());
-        self.code.push(Instruction::Rewind { cursor: values.into(), direction, if_empty: done });
-        self.code.place(each_value);
-        self.code.push(Instruction::Column { cursor: values.into(), column: 0, missing: Value::Null, into });
-        self.jump_if_null(into, next_value);
-        level.lists.push(OpenList { values, direction, each_value, next_value, done });
-        Ok(())
+        match value {
+            KeyValue::Each { values, rule, .. } => {
+                let cursor = self.index_of_values(values, rule)?.into();
+                let set = OpenSet { cursor, columns: vec![0], is_falling: false, filter: None };
+                self.go_through(set, direction, registers, level)
+            }
+            KeyValue::EachRow { set, rules } => self.go_through_rows(set, rules, direction, registers, level),
+            // It is read together with the rest of its row.
+            KeyValue::OfRow { .. } => Ok(()),
+            KeyValue::Equal { .. } | KeyValue::Is { .. } | KeyValue::Null => {
+                let (_, into) = *registers.first().ok_or(PlanErrorKind::Inconsistent)?;
+                self.write_single_value(value, into, level.done)
+            }
+        }
     }
 
     /// The same where that is no list. What equals nothing, since it is NULL, goes to `if_null`.
@@ -74,8 +83,48 @@ impl RoutineWriter<'_> {
             }
             KeyValue::Is { value, .. } => self.write_value(value, into)?,
             KeyValue::Null => self.code.push(Instruction::Load { value: Value::Null, into: into.into() }),
-            KeyValue::Each { .. } => return Err(PlanErrorKind::Inconsistent.into()),
+            KeyValue::Each { .. } | KeyValue::EachRow { .. } | KeyValue::OfRow { .. } => {
+                return Err(PlanErrorKind::Inconsistent.into());
+            }
         }
+        Ok(())
+    }
+
+    fn go_through_rows(
+        &mut self,
+        set: &BoundSubquery<SelectPlan>,
+        rules: &[ComparisonRule],
+        direction: Direction,
+        registers: &[(usize, Register)],
+        level: &mut OpenLevel,
+    ) -> Result<(), PlanError> {
+        let open = self.open_set(set, rules, false)?;
+        self.go_through(open, direction, registers, level)
+    }
+
+    /// Begins a loop of the level over the rows of a set. All of their values are read at once, so that a row with a
+    /// NULL is passed over before anything else is computed for it.
+    fn go_through(
+        &mut self,
+        set: OpenSet,
+        direction: Direction,
+        registers: &[(usize, Register)],
+        level: &mut OpenLevel,
+    ) -> Result<(), PlanError> {
+        let OpenSet { cursor: values, columns, is_falling, .. } = set;
+        let direction = match (direction, is_falling) {
+            (Direction::Forwards, false) | (Direction::Backwards, true) => Direction::Forwards,
+            (Direction::Backwards, false) | (Direction::Forwards, true) => Direction::Backwards,
+        };
+        let (each_value, next_value, done) = (self.code.label(), self.code.label(), self.code.label());
+        self.code.push(Instruction::Rewind { cursor: values, direction, if_empty: done });
+        self.code.place(each_value);
+        for (place, into) in registers {
+            let column = *columns.get(*place).ok_or(PlanErrorKind::Inconsistent)?;
+            self.read_of_set(values, column, *into);
+            self.jump_if_null(*into, next_value);
+        }
+        level.lists.push(OpenList { values, direction, each_value, next_value, done });
         Ok(())
     }
 
@@ -83,7 +132,7 @@ impl RoutineWriter<'_> {
     pub(crate) fn end_list(&mut self, list: OpenList) {
         let OpenList { values, direction, each_value, next_value, done } = list;
         self.code.place(next_value);
-        self.code.push(Instruction::Step { cursor: values.into(), direction, to: each_value });
+        self.code.push(Instruction::Step { cursor: values, direction, to: each_value });
         self.code.place(done);
     }
 }

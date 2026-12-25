@@ -2,14 +2,15 @@
 
 use rattlebell__sqlite_functions::{Implementation, InlineFunction};
 use rattlebell__sqlite_schema::{
-    BoundCall, BoundColumn, BoundExpression, BoundExpressionKind, ColumnIndex, Likeness, RowField, RowReference,
-    SourceId,
+    BoundCall, BoundColumn, BoundExpression, BoundExpressionKind, BoundSelect, ColumnIndex, Likeness, RowField,
+    RowReference, SourceId,
 };
 use rattlebell__sqlite_vm::{BinaryOperator, UnaryOperator};
 
 use crate::error::PlanError;
 use crate::expression::definition::{is_mark, is_same_place};
-use crate::expression::mapping::{map_parts, Mapped};
+use crate::expression::inner_query::{map_with_queries, reads_source, QueryMap};
+use crate::expression::mapping::Mapped;
 
 /// A row that holds values of expressions, so that nobody computes them again: the entry of an index, the row of a
 /// group, or the row that a window gives.
@@ -39,39 +40,56 @@ pub(crate) struct ExpressionPlace {
     /// Whether a COLLATE or a `likely` around the value is passed over, so that nobody looks for the value with it.
     /// `sqlite3ExprCodeTemp` does so, and `sqlite3ExprCodeTarget` does not.
     pub(crate) passes_marks: bool,
+    /// Whether it is an AND or an OR between one that a single side decides and that side. SQLite goes from the one
+    /// right to the other. `sqlite3ExprSimplifiedAndOr` in `expr.c`.
+    pub(crate) is_passed_over: bool,
 }
 
 impl ExpressionPlace {
     /// Where a value goes out, such as that of a result.
     pub(crate) const VALUE: ExpressionPlace =
-        ExpressionPlace { is_condition: false, needs_subtype: false, passes_marks: false };
+        ExpressionPlace { is_condition: false, needs_subtype: false, passes_marks: false, is_passed_over: false };
     /// Where an operator takes a value, such as one side of a comparison.
     pub(crate) const OPERAND: ExpressionPlace = ExpressionPlace { passes_marks: true, ..ExpressionPlace::VALUE };
     /// Where a condition stands, such as a term of WHERE.
     pub(crate) const CONDITION: ExpressionPlace = ExpressionPlace { is_condition: true, ..ExpressionPlace::OPERAND };
 }
 
-/// The same expression with a column of `rows` in place of each part whose value stands there, from the outermost one
-/// on, where `may_stand` allows it. It does not look into the queries of an expression yet, none of which has a plan.
+/// The same expression with a column of `row` in place of each part whose value stands there, from the outermost one on,
+/// where `may_stand` allows it. The row stands for one of `source`, and the queries of the expression read it too.
 pub(crate) fn replace_computed(
     expression: &BoundExpression,
     place: ExpressionPlace,
-    rows: &[&ComputedRow],
+    (source, row): (SourceId, &ComputedRow),
     may_stand: impl Fn(PlacedExpression<'_>) -> bool,
 ) -> Result<BoundExpression, PlanError> {
-    let map = |expression: &BoundExpression, place: ExpressionPlace| {
+    map_with_queries((expression, place), &mut ComputedReplacement { source, row, may_stand })
+}
+
+/// Puts the columns of `row` in place of what they hold.
+struct ComputedReplacement<'r, MayStand> {
+    source: SourceId,
+    row: &'r ComputedRow,
+    may_stand: MayStand,
+}
+
+impl<MayStand: Fn(PlacedExpression<'_>) -> bool> QueryMap for ComputedReplacement<'_, MayStand> {
+    fn map(&mut self, expression: &BoundExpression, place: ExpressionPlace) -> Mapped<BoundSelect, ExpressionPlace> {
         if place.passes_marks && is_mark(expression) {
             // Behind a mark SQLite tests the value of a condition, not the condition itself. `sqlite3ExprIfTrue`.
             let place = ExpressionPlace { is_condition: false, ..place };
             return Mapped::Kept(vec![place; expression.operands().len()]);
         }
-        let found = rows.iter().find_map(|row| row.reading_of(expression));
-        match found.filter(|_| may_stand(PlacedExpression { expression, place })) {
+        let reading = self.row.reading_of(expression);
+        match reading.filter(|_| !place.is_passed_over && (self.may_stand)(PlacedExpression { expression, place })) {
             Some(reading) => Mapped::Replaced(reading),
             None => Mapped::Kept(places_of_operands(expression, place)),
         }
-    };
-    map_parts((expression, place), map, |subquery| Ok(subquery.clone()))
+    }
+
+    fn is_mapped(&self, query: &BoundSelect) -> bool {
+        reads_source(query, self.source)
+    }
 }
 
 /// What stands in place of an expression whose value is a column of a computed row. It compares as the expression does.
@@ -101,8 +119,20 @@ pub(crate) fn places_of_operands(expression: &BoundExpression, place: Expression
     let mut places = vec![ExpressionPlace::VALUE; expression.operands().len()];
     match &expression.kind {
         BoundExpressionKind::Row(_) if place.passes_marks => places.fill(ExpressionPlace::OPERAND),
-        BoundExpressionKind::Binary { operator: BinaryOperator::And | BinaryOperator::Or, .. }
-        | BoundExpressionKind::Unary {
+        BoundExpressionKind::Binary { operator: BinaryOperator::And | BinaryOperator::Or, left, right } => {
+            let of_side = if place.is_condition { ExpressionPlace::CONDITION } else { ExpressionPlace::VALUE };
+            let computed = expression.computed_part();
+            if !is_same_place(expression, computed) {
+                let sides = [left, right].map(|side| !is_same_place(side, computed));
+                places = sides.map(|is_passed_over| ExpressionPlace { is_passed_over, ..of_side }).into();
+            } else if place.is_condition {
+                places.fill(of_side);
+            } else if let Some(right) = places.last_mut() {
+                // Of a value the left side is computed as it stands. `exprCodeTargetAndOr` in `expr.c`.
+                *right = ExpressionPlace::OPERAND;
+            }
+        }
+        BoundExpressionKind::Unary {
             operator:
                 UnaryOperator::Not
                 | UnaryOperator::IsTrue
@@ -111,14 +141,6 @@ pub(crate) fn places_of_operands(expression: &BoundExpression, place: Expression
                 | UnaryOperator::IsNotFalse,
             ..
         } if place.is_condition => places.fill(ExpressionPlace::CONDITION),
-        // Of a value the left side is computed as it stands, and so is the side that decides alone.
-        // `exprCodeTargetAndOr` in `expr.c`.
-        BoundExpressionKind::Binary { operator: BinaryOperator::And | BinaryOperator::Or, .. } => {
-            let is_whole = is_same_place(expression, expression.computed_part());
-            if let Some(right) = places.last_mut().filter(|_| is_whole) {
-                *right = ExpressionPlace::OPERAND;
-            }
-        }
         BoundExpressionKind::Binary { .. }
         | BoundExpressionKind::Unary { .. }
         | BoundExpressionKind::Negate(_)

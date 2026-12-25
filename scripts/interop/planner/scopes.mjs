@@ -12,6 +12,7 @@ export const buildScope = (table, encoding) =>
     filters: table.indexes.flatMap((index) => (index.filter === null ? [] : [index.filter])),
     encoding: encoding,
     statement: { hasFault: false },
+    writeInnerQuery: null,
   };
 };
 
@@ -32,16 +33,22 @@ const qualify = (expression, alias, columns) =>
 };
 
 // A table under an alias: { names, written, scope }, where names holds its columns, written is how a statement reads
-// it, and scope has the alias in front of each name. statement is what the sources of one statement share.
-export const buildSource = (random, { table, alias, encoding, statement }) =>
+// it, and scope has the alias in front of each name. statement is what the sources of one statement share, and
+// writeInnerQuery what gives them their queries, if they have any. canNameIndex is false where nobody may ask for an
+// index.
+export const buildSource = (
+  random,
+  { table, alias, encoding, statement, writeInnerQuery = null, canNameIndex = true },
+) =>
 {
   const scope = buildScope(table, encoding);
+  const indexes = canNameIndex ? scope.indexes : [];
   const known = [...scope.columns, ...table.keys];
   const qualifyAll = (expressions) => expressions.map((expression) => qualify(expression, alias, known));
 
   return {
     names: scope.columns,
-    written: writeSource(random, { table: `${table.name} AS ${alias}`, indexes: scope.indexes }),
+    written: writeSource(random, { table: `${table.name} AS ${alias}`, indexes: indexes }),
     scope: {
       ...scope,
       table: alias,
@@ -49,11 +56,19 @@ export const buildSource = (random, { table, alias, encoding, statement }) =>
       searched: qualifyAll(scope.searched),
       filters: qualifyAll(scope.filters),
       statement: statement,
+      writeInnerQuery: writeInnerQuery,
     },
   };
 };
 
-export const mergeScopes = (random, scopes) =>
+// A source of a query over one of these tables. Whoever has others gives a function of the same form, whose source also
+// holds earlier, a list of { scope } for the sources and the rows around that its text can name.
+export const pickTable = (random, { tables, ...source }) =>
+{
+  return buildSource(random, { ...source, table: random.pickFrom(tables) });
+};
+
+export const mergeScopes =(random, scopes) =>
 {
   const merge = (part) => scopes.flatMap((scope) => scope[part]);
 

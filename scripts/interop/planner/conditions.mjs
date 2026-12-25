@@ -1,6 +1,6 @@
 import { repeatByWeight } from '../random.mjs';
 import { collations } from '../values.mjs';
-import { writeExpression, writeLiteral, writeRow } from './expressions.mjs';
+import { writeExpression, writeLiteral, writeRow, writeSubquery } from './expressions.mjs';
 
 // The conditions of WHERE, made from a seed over a scope as statements.mjs builds it. A condition is one or more terms
 // that hold together. Half of the terms ask for a value that a tree of the table is ordered by: a new form of such a
@@ -33,6 +33,7 @@ const writeSought = (random, scope) =>
     () => random.pickFrom(["'a'", "'A'", "'b'", "'1'", "'1x'", "'integer'", "'text'", 'NULL', '1.5']),
     () => writeLiteral(random, scope),
     () => random.pickFrom(scope.columns),
+    ...(scope.writeInnerQuery === null ? [] : [() => writeSubquery(random, scope), () => writeSubquery(random, scope)]),
   ])();
 };
 
@@ -49,11 +50,22 @@ const writeRange = (random, scope, writeValue) =>
   return `${writeSearched(random, scope)} BETWEEN ${writeValue()} AND ${writeValue()}`;
 };
 
+const pickMembership = (random) => random.pickFrom(['IN', 'IN', 'IN', 'NOT IN']);
+
 const writeList = (random, scope, writeValue) =>
 {
   const values = Array.from({ length: random.pickBelow(5) }, () => writeValue());
 
-  return `${writeSearched(random, scope)} ${random.pickFrom(['IN', 'IN', 'IN', 'NOT IN'])} (${values.join(', ')})`;
+  return `${writeSearched(random, scope)} ${pickMembership(random)} (${values.join(', ')})`;
+};
+
+// The values of one column, or of several at once.
+const writeSetSearch = (random, scope) =>
+{
+  const count = random.pickFrom([1, 1, 1, 2, 3]);
+  const searched = count === 1 ? writeSearched(random, scope) : writeRow(count, () => writeSearched(random, scope));
+
+  return `${searched} ${pickMembership(random)} ${writeSubquery(random, scope, count)}`;
 };
 
 const writeNullTest = (random, scope) =>
@@ -143,11 +155,14 @@ const searches = [
 ];
 
 const weightedSearches = repeatByWeight(searches);
+const weightedSearchesWithQueries = repeatByWeight([...searches, [5, writeSetSearch]]);
 
 // A term that asks for a value of the scope, whose other side comes from writeValue.
 export const writeSearchTerm = (random, scope, writeValue) =>
 {
-  return random.pickFrom(weightedSearches)(random, scope, writeValue);
+  const possibleSearches = scope.writeInnerQuery === null ? weightedSearches : weightedSearchesWithQueries;
+
+  return random.pickFrom(possibleSearches)(random, scope, writeValue);
 };
 
 const writeSearch = (random, scope) => writeSearchTerm(random, scope, () => writeSought(random, scope));

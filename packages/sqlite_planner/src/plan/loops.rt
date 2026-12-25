@@ -1,19 +1,21 @@
 #![dialect(Rust)]
 
-mod mapping;
+pub(crate) mod mapping;
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::PageNumber;
 use rattlebell__sqlite_schema::{
-    BoundExpression, BoundIndex, BoundTable, BoundVirtualTable, ColumnIndex, ComparisonRule, Index, IndexPosition,
-    IndexValue, RowField, SourceId, SourceName, Table,
+    BoundExpression, BoundInSet, BoundIndex, BoundSubquery, BoundTable, BoundVirtualTable, ColumnIndex,
+    ComparisonRule, Index, IndexPosition, IndexValue, RowField, SourceId, SourceName, Table,
 };
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{Affinity, DatabaseId};
 
+use crate::cost::estimate::LogEstimate;
 use crate::expression::computed_row::ComputedRow;
+use crate::expression::inner_query::QueryCopies;
 
 /// The loops over the sources of one FROM. `access` gives one over bound queries, and `choose` one over planned ones,
 /// so that no subquery without a plan reaches the writer. `WhereInfo` in `whereInt.h`.
@@ -24,6 +26,12 @@ pub(crate) struct LoopPlan<Q> {
     /// The loops, from the outside in. Without one there is a single row.
     pub(crate) levels: Vec<LevelPlan<Q>>,
     pub(crate) order: LoopOrder,
+    /// About how many rows they give, over all that the loops around the query go round. A query within them rests its
+    /// own choice on it. `nRowOut` in `whereInt.h`.
+    pub(crate) row_count: LogEstimate,
+    /// The queries in them that are copies of others in the conditions they were chosen by. The program can have those
+    /// already where the loops begin inside of others.
+    pub(crate) copies: QueryCopies,
 }
 
 /// What the loops do for a wanted order.
@@ -162,12 +170,15 @@ pub(crate) struct VirtualPath<Q> {
 /// A value that a module gets once a loop begins.
 #[derive(Debug, Clone)]
 pub(crate) enum VirtualArgument<Q> {
+    /// One value.
     Value(BoundExpression<Q>),
-    /// Each value of a list but NULL, in a loop of its own around that over the rows. A row is held to the value where
-    /// `checked` has what is to be equal to it.
-    Each { values: Vec<BoundExpression<Q>>, rule: ComparisonRule, checked: Option<BoundExpression<Q>> },
-    /// All values of a list together. `sqlite3_vtab_in`.
-    List { values: Vec<BoundExpression<Q>>, rule: ComparisonRule },
+    /// The first value of the row that a query gives. `codeExprOrVector`.
+    FirstOfRow(BoundExpression<Q>),
+    /// Each value of an IN but NULL, in a loop of its own around that over the rows. The `list` of an `OfRow` counts
+    /// the arguments. A row is held to the value where `checked` has what is to be equal to it, and how.
+    Each { value: KeyValue<Q>, checked: Option<(BoundExpression<Q>, ComparisonRule)> },
+    /// All values of an IN together. `sqlite3_vtab_in`.
+    Whole { set: BoundInSet<Q>, rule: ComparisonRule },
     /// How many rows LIMIT leaves.
     Limit,
     /// How many rows OFFSET leaves out, and whether the module does so itself.
@@ -272,6 +283,12 @@ pub(crate) enum KeyValue<Q> {
     Null,
     /// Each value of a list but NULL, in their order and each once.
     Each { values: Vec<BoundExpression<Q>>, rule: ComparisonRule, affinity: Option<Affinity> },
+    /// The first value of each row that a query gives, in their order and each row once, but for those with a NULL. They
+    /// have the type that the rules convert them to, one for each value of a row.
+    EachRow { set: Arc<BoundSubquery<Q>>, rules: Vec<ComparisonRule> },
+    /// A value of the row at hand of an `EachRow`, or the one at hand of an `Each`, which is the `list`th one of the
+    /// equalities.
+    OfRow { list: usize, column: usize },
 }
 
 /// Where the rows begin or end, by the first columns that have a bound together.
@@ -324,13 +341,19 @@ pub(crate) fn is_same_table(left: &BoundTable, right: &BoundTable) -> bool {
 impl<Q> LoopPlan<Q> {
     /// No loop: a single row, without a FROM.
     pub(crate) fn of_one_row() -> LoopPlan<Q> {
-        LoopPlan { constant_checks: Vec::new(), levels: Vec::new(), order: LoopOrder::NONE }
+        LoopPlan {
+            constant_checks: Vec::new(),
+            levels: Vec::new(),
+            order: LoopOrder::NONE,
+            row_count: LogEstimate::ONE,
+            copies: QueryCopies::new(),
+        }
     }
 
     /// Whether the loops give one row at most. `WHERE_ONEROW` in `whereInt.h`.
     pub(crate) fn gives_one_row(&self) -> bool {
         self.levels.iter().all(|level| match &level.path {
-            AccessPath::Rowids(rowid) => !matches!(rowid, KeyValue::Each { .. }),
+            AccessPath::Rowids(rowid) => !rowid.is_list(),
             AccessPath::RowidRange { .. } | AccessPath::Sides(_) => false,
             AccessPath::Index(path) => path.is_one_row,
             AccessPath::Virtual(path) => path.is_one_row,
@@ -352,6 +375,11 @@ impl<Q> LoopPlan<Q> {
     /// Every expression that the loops compute for themselves.
     pub(crate) fn expressions(&self) -> impl Iterator<Item = &BoundExpression<Q>> {
         self.constant_checks.iter().chain(self.levels.iter().flat_map(LevelPlan::expressions))
+    }
+
+    /// The queries of `LevelPlan::sets` of all loops.
+    pub(crate) fn sets(&self) -> Vec<&BoundSubquery<Q>> {
+        self.levels.iter().flat_map(LevelPlan::sets).collect()
     }
 
     /// The tables that the loops read, by their rows or by the entries of an index alone, from the outside in.
@@ -394,32 +422,44 @@ impl<Q> LevelPlan<Q> {
         expressions
     }
 
-    /// Those that it computes once it runs, without the ones that fill its Bloom filter before.
+    /// Those that it computes once it runs, without the ones that fill its Bloom filter before. The queries of `sets`
+    /// stand in none of them.
     pub(crate) fn expressions_for_rows(&self) -> Vec<&BoundExpression<Q>> {
         let mut expressions: Vec<_> = self.checks.iter().map(|check| &check.condition).collect();
-        let (values, bounds): (Vec<&KeyValue<Q>>, _) = match &self.path {
-            AccessPath::Rowids(rowid) => (vec![rowid], [None, None]),
-            AccessPath::RowidRange { lower, upper } => (Vec::new(), [lower.as_ref(), upper.as_ref()]),
+        let bounds = match &self.path {
+            AccessPath::Rowids(_) => [None, None],
+            AccessPath::RowidRange { lower, upper } => [lower.as_ref(), upper.as_ref()],
             AccessPath::Index(path) => {
                 if let PathIndex::Automatic(automatic) = &path.index {
                     expressions.extend(&automatic.conditions);
                 }
                 expressions.extend(path.entry_checks.iter().map(|check| &check.condition));
-                (path.equalities.iter().collect(), [path.lower.as_ref(), path.upper.as_ref()])
+                [path.lower.as_ref(), path.upper.as_ref()]
             }
             AccessPath::Sides(path) => {
                 expressions.extend(path.sides.iter().flat_map(|side| side.loops.expressions()));
-                (Vec::new(), [None, None])
+                [None, None]
             }
             AccessPath::Virtual(path) => {
-                expressions.extend(path.arguments.iter().flat_map(VirtualArgument::expressions));
-                (Vec::new(), [None, None])
+                for argument in &path.arguments {
+                    match argument {
+                        VirtualArgument::Value(value) | VirtualArgument::FirstOfRow(value) => expressions.push(value),
+                        VirtualArgument::Each { checked, .. } => {
+                            expressions.extend(checked.iter().map(|(checked, _)| checked));
+                        }
+                        VirtualArgument::Whole { set: BoundInSet::List(values), .. } => expressions.extend(values),
+                        VirtualArgument::Whole { set: BoundInSet::Query(_), .. }
+                        | VirtualArgument::Limit
+                        | VirtualArgument::Offset { .. } => {}
+                    }
+                }
+                [None, None]
             }
         };
-        for value in values {
+        for value in self.path.key_values() {
             match value {
                 KeyValue::Equal { value, .. } | KeyValue::Is { value, .. } => expressions.push(value),
-                KeyValue::Null => {}
+                KeyValue::Null | KeyValue::EachRow { .. } | KeyValue::OfRow { .. } => {}
                 KeyValue::Each { values, .. } => expressions.extend(values),
             }
         }
@@ -429,6 +469,27 @@ impl<Q> LevelPlan<Q> {
             expressions.extend(join.unmatched.iter().flat_map(LoopPlan::expressions));
         }
         expressions
+    }
+
+    /// The queries behind an IN whose rows the way to the rows goes through or hands on, those of the sides of an OR
+    /// and of the last pass of a RIGHT JOIN among them.
+    pub(crate) fn sets(&self) -> Vec<&BoundSubquery<Q>> {
+        let own = self.path.key_values().into_iter().filter_map(|value| match value {
+            KeyValue::EachRow { set, .. } => Some(&**set),
+            _ => None,
+        });
+        let mut sets: Vec<_> = own.collect();
+        match &self.path {
+            AccessPath::Sides(path) => sets.extend(path.sides.iter().flat_map(|side| side.loops.sets())),
+            AccessPath::Virtual(path) => sets.extend(path.arguments.iter().filter_map(|argument| match argument {
+                VirtualArgument::Whole { set: BoundInSet::Query(set), .. } => Some(&**set),
+                _ => None,
+            })),
+            AccessPath::Rowids(_) | AccessPath::RowidRange { .. } | AccessPath::Index(_) => {}
+        }
+        let unmatched = self.outer_join.as_ref().and_then(|join| join.unmatched.as_ref());
+        sets.extend(unmatched.into_iter().flat_map(LoopPlan::sets));
+        sets
     }
 }
 
@@ -442,28 +503,38 @@ impl<Q> AccessPath<Q> {
             | AccessPath::Virtual(_) => None,
         }
     }
-}
 
-impl<Q> VirtualArgument<Q> {
-    /// Every expression that is computed for it.
-    fn expressions(&self) -> Vec<&BoundExpression<Q>> {
+    /// What the first columns of its key are equal to, or some columns of a virtual table.
+    fn key_values(&self) -> Vec<&KeyValue<Q>> {
         match self {
-            VirtualArgument::Value(value) => vec![value],
-            VirtualArgument::Each { values, checked, .. } => values.iter().chain(checked).collect(),
-            VirtualArgument::List { values, .. } => values.iter().collect(),
-            VirtualArgument::Limit | VirtualArgument::Offset { .. } => Vec::new(),
+            AccessPath::Rowids(rowid) => vec![rowid],
+            AccessPath::Index(path) => path.equalities.iter().collect(),
+            AccessPath::Virtual(path) => {
+                let values = path.arguments.iter().filter_map(|argument| match argument {
+                    VirtualArgument::Each { value, .. } => Some(value),
+                    _ => None,
+                });
+                values.collect()
+            }
+            AccessPath::RowidRange { .. } | AccessPath::Sides(_) => Vec::new(),
         }
     }
 }
 
 impl<Q> KeyValue<Q> {
+    /// Whether the key is looked for once for each of several values.
+    pub(crate) fn is_list(&self) -> bool {
+        matches!(self, KeyValue::Each { .. } | KeyValue::EachRow { .. })
+    }
+
     /// What its values are converted by before the search for them.
     pub(crate) fn affinity(&self) -> Option<Affinity> {
         match self {
             KeyValue::Equal { affinity, .. } | KeyValue::Is { affinity, .. } | KeyValue::Each { affinity, .. } => {
                 *affinity
             }
-            KeyValue::Null => None,
+            // The rows of a query have the type of the comparison already.
+            KeyValue::Null | KeyValue::EachRow { .. } | KeyValue::OfRow { .. } => None,
         }
     }
 }
