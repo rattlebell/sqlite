@@ -117,14 +117,22 @@ What a planner does with a bound statement:
 - `BoundExpression::compared`, `binary`, and `joined` make a comparison, two operands with an operator between them, and
   a row of conditions as one tree that stays low. `RowField::of` says what holds a column of a table, which is the rowid
   for another name of it, and `SourceName::of` is the name of a source that no statement wrote.
+- `GroupTerm::result` is the result that a term of GROUP BY stands for. SQLite takes the value of it from the group
+  where the result, behind COLLATE and `likely` with its kin, is no plain column of a source of the query. Such a column
+  it reads from a row of the group, like every other result.
+- `OrderedValue::Result` names the result that a term of ORDER BY stands for, and says in `is_collated` whether a
+  COLLATE stands around the term. `BoundExpression::is_collated` answers that for any expression, and `collated` puts
+  one there.
+- `BoundSelect::is_ordered_outside` says that SQLite reads a compound through a `SELECT * FROM (…)`, which orders it.
+  `BoundSelect::of_source` builds a query over one source with nothing but results and a filter, as a planner adds one.
 - `BoundCall::is_infix` tells `x LIKE y` from `like(y, x)`, which are one call otherwise. In `x NOT LIKE y` the call
   counts as not infix, since SQLite marks the NOT there. `BoundCall::overloading_argument` goes by it and gives the
   argument whose virtual table SQLite asks for a function of its own.
 - `Numbering` gives new sources and queries their numbers, and `renew` copies a query so that it can stand beside the
   first one. `read_common_tables` says which common tables the copy reads once more.
 - `likeness` tells whether two expressions are the same for SQLite, `computed_part` what is left where a constant
-  decides an AND or an OR, `without_marks` what stands behind COLLATE and `likely` with its kin, and
-  `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
+  decides an AND or an OR, `without_collations` what stands behind COLLATE, `without_marks` what stands behind COLLATE
+  and `likely` with its kin, and `ComparisonRule::between` how two values compare, each of which brings a `ValueType`.
 - `ComputedColumns` finds the faults of generated columns: `of` a stored row, and `of_new_row` for the one an INSERT or
   an UPDATE makes, whose generated columns are computed in the order of `order_in_new_row`.
 - `BoundUpdate::changed` and `BoundUpsertUpdate::changed` are the `ChangedColumns`: which columns get a new value, the
@@ -144,7 +152,9 @@ What a planner does with a bound statement:
 - `Table` answers what its CREATE declares: `is_own_tree`, `rowid_conflict`, `is_autoincrement`, and `can_be_null` for a
   field of a row that is there. `BoundTable::own_index` is the index that holds the rows of a table WITHOUT ROWID, and
   `BoundExpression::can_be_null` asks its caller about each column.
-- `DatabaseSchema::sequence_table` gives `sqlite_sequence` where AUTOINCREMENT can use it.
+- `DatabaseSchema::sequence_table` gives `sqlite_sequence` where AUTOINCREMENT can use it, and `statistics_query` the
+  statement that reads the rows ANALYZE left in `sqlite_stat1`.
+- `Index::entry_terms` gives what an entry of an index holds, the key and the payload behind it.
 - `KeyPair::condition` compares a column of a parent with that of a child as SQLite does, by an index of the child where
   one can serve.
 - `Uniqueness::has_no_nulls` tells whether SQLite takes a unique index for one whose key is never NULL, on which the
@@ -329,6 +339,10 @@ limit. Beside them:
   A statement that changes rows ends with a fault in its names or against its rules first, then with a foreign key that
   cannot be bound, then with what SQLite finds only as it writes the statement, and last with a fault of the programs that
   its rows set off. SQLite decides by the order in which it writes code, so it can report the other one.
+- **The order of ANALYZE and REINDEX.** Both go through a database table by table in the order that the hash table of
+  SQLite has once it has read the schema. The rowids in `sqlite_stat1`, the questions to the authorizer, and the first
+  of several unique indexes that fail follow it. A connection of SQLite that dropped a table since can have another order
+  until it reads the schema again.
 - **The place of an error** is there for every fault that can have one. SQLite forgets it once it writes the program of a
   trigger or of a foreign key behind the fault. For an ALTER TABLE that adds a CHECK, it can give a place within a query
   of its own, which nobody wrote.
@@ -375,7 +389,9 @@ limit. Beside them:
   more around them, some are `TreeTooDeep` that it takes. Its measure itself is matched for row values alone, so in the
   other places some are taken that it refuses. What SQLite computes while it parses, such as `x NOT IN ()`, counts as
   written, as in `sqlite_syntax`, and so do several constant rows of VALUES in a query, which SQLite writes the program
-  for while it parses. So it can take such expressions where the limit on their depth refuses them here.
+  for while it parses. So it can take such expressions where the limit on their depth refuses them here. The other way
+  round, the copies that SQLite makes behind the names count to no limit here: a COLLATE around each result of a
+  compound that it merges, and the longer condition of a chain of USING with a RIGHT JOIN, each one level at most.
 - **A subquery in the target of ON CONFLICT** has the authorizer asked for a SELECT. SQLite only compares the target.
 - **Damaged roots.** A table or an index with the root 0, or an index with the root 1, is `invalid rootpage`. SQLite
   takes it, and fails later or reads the wrong tree. Under `writable_schema` the object is there without a root.
