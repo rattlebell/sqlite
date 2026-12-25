@@ -2,8 +2,10 @@
 
 The [file format of SQLite 3](https://sqlite.org/fileformat2.html) for Rattle: the database header, varints, records
 with their key order and collations, the encodings of texts, and the pages of trees, overflow chains, the freelist, and
-the pointer map, as functions over bytes and values. It does no IO. Bytes that break the format are an `Err`, never a
-panic, and no error holds content of a database.
+the pointer map, as functions over bytes and values. It also holds what SQLite looks for in the bytes of a text, such as
+white space and quotes: a rule of this kind that more than one package needs stands here, since the core of each may
+name this package alone. It does no IO. Bytes that break the format are an `Err`, never a panic, and no error holds
+content of a database.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -119,7 +121,19 @@ Texts, which may be damaged, so that no function refuses one:
   `count_tail_bytes(utf8)` all of them, which is how many more bytes than characters a whole text has.
 - `first_characters_and_tails(content, count)`: the first characters, where every byte of a tail belongs to what stands
   before it, also at the start.
+- `split_at_character(text, count: u64) -> (&[u8], &[u8])`: the first characters and what stands behind them, as `substr`
+  cuts a text, and `count_characters(text)` is how many `length` counts. Of a damaged text that can be another number
+  than of `characters`, since a byte of a tail that no lead byte stands before takes every such byte behind it.
 - `until_nul(text)`: the text up to its first NUL, where a C string ends.
+- `is_space(byte)`: whether a byte is white space to SQLite, with the vertical tab. `without_leading_spaces(text)` is the
+  text behind it.
+- `without_start(text, start) -> Option<&[u8]>`: what stands behind the start of a text, whatever the case of A to Z.
+  `begins_with(text, start)` is whether it has that start.
+- `is_name_byte(byte)`: whether a name without quotes can hold a byte.
+- `unquote(text) -> Option<(Vec<u8>, usize)>`: what the quotes at the start of a text hold, and how many bytes they take
+  with it. `is_quote(byte)` tells the four that can open, `closing_quote(quote)` is the one that closes what such a one
+  opens, and one that nothing closes holds the rest. `in_quotes(text, quote)` puts a text between two of them, from
+  which `unquote` takes it out again.
 
 Pages:
 
