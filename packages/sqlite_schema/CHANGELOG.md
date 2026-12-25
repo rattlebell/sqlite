@@ -87,7 +87,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundAssignment::value` is an `AssignedValue`: `Given` with the expression that stood there, or `Default` where a
     foreign key sets the DEFAULT of its column, which stands in the `BoundTable` of the target and was copied for each
     key.
-- prepare a statement that runs within another one (#43)
+- prepare a statement that runs within another one (#44)
   - `Environment` owns its parts, each behind an `Arc`, and has no lifetime. To move over, put the functions, the
     collations, the modules, and the authorizer behind an `Arc`, which asks each to be `Send + Sync`, and write
     `Environment` in place of `Environment<'_>`. A connection that changes its functions puts the changed registry
@@ -100,7 +100,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Features
 
-- prepare a statement that runs within another one (#43)
+- prepare a statement that runs within another one (#44)
   - `Environment::is_same` tells whether what was prepared under one environment still holds under another.
   - `SchemaRows` collects the rows of a schema table that a program reads, and refuses more than the database can hold.
     `SchemaHeader::empty` is the header of a database without a page.
@@ -111,7 +111,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
-- prepare a statement that runs within another one (#43)
+- prepare a statement that runs within another one (#44)
   - VACUUM of a database in a format below 4 is taken where the row of a view or a trigger is damaged, which was read
     past under `writable_schema`, also once that is off again. SQLite copies these rows unread.
   - Such a VACUUM is taken in defensive mode too where a trigger of a shadow table is there from before the mode.
