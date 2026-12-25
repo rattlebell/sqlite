@@ -207,6 +207,26 @@ const triggerTopics = [
     ],
   },
   {
+    // The second row ends the program, so the first one stays only where no earlier step has read the target.
+    name: 'rows gathered behind a step that reads their target',
+    setup: [
+      'CREATE TABLE src(v)',
+      'INSERT INTO src VALUES (1), (2)',
+      'CREATE TABLE read(a)',
+      'CREATE TABLE unread(a)',
+      'CREATE TABLE log(x)',
+      `CREATE TRIGGER behind_read AFTER INSERT ON read BEGIN
+        SELECT x FROM log;
+        INSERT INTO log SELECT CASE WHEN v = 2 THEN RAISE(IGNORE) ELSE v END FROM src;
+      END`,
+      `CREATE TRIGGER alone AFTER INSERT ON unread BEGIN
+        INSERT INTO log SELECT CASE WHEN v = 2 THEN RAISE(IGNORE) ELSE v END FROM src;
+      END`,
+    ],
+    tables: ['log'],
+    statements: ['INSERT INTO read VALUES (1)', 'INSERT INTO unread VALUES (1)'],
+  },
+  {
     name: 'RAISE',
     setup: [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, c)',

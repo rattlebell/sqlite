@@ -85,11 +85,15 @@ nest at most 5,000 levels here, by the measure of `BoundExpression::levels`, els
 `std` starts has 2 MB unless told otherwise, and an overflow of the stack ends the process, so call both on a thread
 with 8 MB. SQLite takes 1,000 operations inside of each other, which are 3,000 levels at most. Generated columns that
 name each other are written anew wherever they are named, with 1,000,000 expressions a statement at most, else
-`TooLarge`; SQLite has no such bound. Under REPLACE every unique index writes how a row leaves all the other indexes, so
-the program grows with the square of their number. The entries of indexes that a statement writes have 5,000,000 terms
-at most, all together, else `TooManyEntryTerms`. SQLite ends at 250,000,000 instructions. What a statement repeats of
-the texts and BLOBs of the schema, such as a long DEFAULT for each index or a long name in each message, has 250,000,000
-bytes at most, all together, else `TooManyRepeatedBytes`.
+`TooLarge`; SQLite has no such bound. Under REPLACE every unique index writes how a row leaves the table: its entries in
+all the other indexes, the search for each parent, the scan for the children of each key, and the call of each trigger.
+So the program grows with the square of the number of indexes, and with the product of it and the number of keys and
+triggers. The changes of a statement and of all the triggers and actions that it sets off have 5,000,000 such parts at
+most, else `TooManyChangeParts`, which comes before any of them is written. A part is a column of a row, a term of an
+entry, or an old column that a trigger reads, and a search or a scan has some for each column of the key and of the
+table it reads. SQLite ends at 250,000,000 instructions. What a statement repeats of the texts and BLOBs of the schema,
+such as a long DEFAULT for each index or a long name in each message, has 250,000,000 bytes at most, all together, else
+`TooManyRepeatedBytes`.
 
 ## What differs from SQLite
 
@@ -98,7 +102,10 @@ bytes at most, all together, else `TooManyRepeatedBytes`.
   these. So rows without ORDER BY can come in another order, and with LIMIT other rows come: `SELECT b FROM ix LIMIT 1`
   over `ix(a, b UNIQUE, c)` reads the index in SQLite and the table here. It also sorts where the rowid or an equality
   in WHERE gives the order already. The rows that point to a changed row by a foreign key are found in the same way: by
-  their rowid where that holds the key and compares as an integer, else by a scan.
+  their rowid where that holds the key and compares as an integer, else by a scan. An UPDATE or a DELETE in a trigger
+  that SQLite finds its one row for by a unique index changes it there at once, where this version can gather the rows
+  first. A later INSERT from a query into the same table, in the same trigger, then gathers its rows too, which shows
+  where that query ends the trigger by `RAISE(IGNORE)`.
 - **A key that is taken again.** Where REPLACE makes an UPDATE of a table WITHOUT ROWID remove a row, and what that sets
   off puts another row under the same key, the statement fails with `UNIQUE constraint failed`, as every such change
   does. For a primary key of several columns SQLite 3.55.0 misses that row: it writes over it and leaves its entries in
