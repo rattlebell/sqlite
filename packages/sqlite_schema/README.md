@@ -238,8 +238,9 @@ parts of a tree. `Environment` holds traits.
   Whoever computes generated columns asks `ComputedColumns` first, which gives `DefinitionFault::GeneratedColumnLoop`.
 - **A change says what each row sets off.** `RowEffects` names the triggers and the foreign keys in the order of SQLite,
   apart for a new or changed row, for the row an upsert updates, and in `replaced` for a row that a constraint of
-  REPLACE removes. A foreign key without a parent to look in is there with `None`, and one that the change cannot break
-  is not there.
+  REPLACE removes. The triggers are one list whatever the time of each, since SQLite asks all those of an UPDATE and a
+  DELETE for the columns they read before it runs one. A foreign key without a parent to look in is there with `None`,
+  and one that the change cannot break is not there.
 - **The programs of rows stand in the order SQLite writes them**, which decides whose fault is reported. An UPDATE and a
   DELETE write those of all triggers first, the newest trigger first whether it is BEFORE or AFTER, then those of a
   replaced row, then the actions of the foreign keys. An INSERT writes each where it runs. So of two programs with a
