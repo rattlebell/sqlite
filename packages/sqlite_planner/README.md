@@ -43,8 +43,8 @@ assert_eq!(program.parameter_count(), 1);
   each row.
 - `StatementPlan::compile()` gives a `CompiledStatement`: a `Program` for the machine, or a `ConnectionTask`.
 - `CompiledStatement::programs()` gives that program, or those of the task in the order they run.
-- `StatementPlan::explain_columns()` gives the names of the columns of an EXPLAIN, or `None` for a statement without
-  one.
+- `StatementPlan::fixed_columns()` gives the names of the columns of an EXPLAIN and of `PRAGMA page_size`, which stand
+  in no bound statement, or `None` for any other statement.
 - `PlanEnvironment { catalog }` is what a plan rests on beside the statement: the schemas it was prepared with. The
   settings of the connection come with the statement.
 - `PlanError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte that
@@ -62,7 +62,8 @@ A program changes databases. What changes the connection is a `ConnectionTask`:
 - `Detach { values }`: run the program, whose one row holds the name of the schema, then close that database and take it
   out of the `Catalog` with `detach`.
 - `Pragma { database, name, value }`: read or set what the PRAGMA names. `read_schema_pragma` of `sqlite_schema` answers
-  those that only read the schema.
+  those that only read the schema. `page_size` without a value is a program, since virtual tables ask for it within a
+  statement, where no connection carries out a task.
 - `Vacuum(VacuumTask { database, file, new_database, begin, copy })`: write the database anew, as below.
 
 A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it gives:
@@ -116,14 +117,14 @@ Every statement behind an EXPLAIN is a program too, also one that is a task with
 it does nothing of the statement, uses no database, and takes the parameters of the statement. Behind the EXPLAIN of an
 INSERT, UPDATE, or DELETE, or of a DROP TABLE that deletes the rows first, `changes()` answers 0, as in SQLite. A fault
 of the statement is that of its EXPLAIN.
-`explain_columns` gives the names of the columns:
+`fixed_columns` gives the names of the columns:
 
 - `EXPLAIN QUERY PLAN` gives a row for each line of `describe`: `id`, `parent`, `notused`, which is always 0, and
   `detail`. A task has none.
 - `EXPLAIN` gives a row for each line of `Program::explain`. `addr` is the address within the routine, `opcode` the name
   of the instruction, `p4` its operands, or NULL without any, and `comment` the name of the routine. `p1`, `p2`, `p3`,
   and `p5` are NULL. ATTACH and DETACH show the program of their values, VACUUM shows its programs in the order they
-  run, and a PRAGMA gives no row.
+  run, and a PRAGMA that is a task gives no row.
 
 A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
 ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
@@ -199,6 +200,10 @@ the whole key that they work with.
   with `table vacuum_db92099c92c285b0.t has 1 columns but 2 values were supplied`. Here it works.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
   is the same. `notused` is 0, where SQLite shows the cost that it estimates for a loop.
+- **`PRAGMA page_size`** reads the database in a transaction, so it says what is true now, also where another connection
+  made the database meanwhile. SQLite answers what it last knew and touches no file. So beside an exclusive lock of
+  another connection it fails here with `database is locked`, it keeps a shared lock on the database behind a BEGIN, and
+  it counts as a reader while it stands on its row.
 - **EXPLAIN of a PRAGMA** does nothing. SQLite sets some of them already as it prepares them, so
   `EXPLAIN PRAGMA foreign_keys = ON` sets it there.
 - **A half-read EXPLAIN** stands in nobody's way, since it uses no database. In SQLite one of a statement that would use
