@@ -133,6 +133,10 @@ const packageModules = {
     { path: 'core::sizes', namedPaths: ['core::declaration', 'core::numbers'] },
     { path: 'core::store', namedPaths: [] },
     { path: 'core::tokenizer', namedPaths: [] },
+    { path: 'failure', namedPaths: ['core'] },
+    { path: 'locale', namedPaths: ['failure'] },
+    { path: 'shadow', namedPaths: ['core', 'failure'] },
+    { path: 'storage', namedPaths: ['core', 'failure', 'locale', 'shadow'] },
   ],
   sqlite_planner: [
     { path: 'access', namedPaths: ['error', 'plan'] },
