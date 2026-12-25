@@ -1,11 +1,12 @@
-import { LOG, clauses, createChangeCases, noteBy } from '../../planner/change-topics.mjs';
+import {
+  LOG, clauses, createChangeCases, noteBy, restore, setUp, takeBack,
+} from '../../planner/change-topics.mjs';
 import { FAILING } from '../../planner/sql-parts.mjs';
 
 // INSERT with ON CONFLICT, on both sides, with the rows of each table behind each change.
 
-// A table with what fills it, the columns of an INSERT, the target of each unique key, rows by the keys that they find
-// taken, and what an update can set. base holds the same rows, so that each statement finds the table as the one
-// before.
+// A shape of a table with the target of each unique key, rows by the keys that they find taken, what an update can set,
+// and a condition for it.
 const shapes = {
   rowid: {
     creation: [
@@ -89,20 +90,6 @@ const shapes = {
     updates: ['b = excluded.b, c = excluded.c, d = excluded.d', "b = 'x'", 'd = excluded.b', 'c = excluded.d'],
     filter: 'excluded.b > 1',
   },
-};
-
-const setUp = ({ creation, columns, filling }) =>
-{
-  return [
-    ...creation,
-    `INSERT INTO t(${columns}) VALUES ${filling.join(', ')}`,
-    `CREATE TABLE base AS SELECT ${columns} FROM t`,
-  ];
-};
-
-const restore = ({ columns }) =>
-{
-  return ['DELETE FROM t', `INSERT INTO t(${columns}) SELECT * FROM base`];
 };
 
 // Every row over each of the given lists of clauses.
@@ -290,18 +277,14 @@ const topics = [
     tables: ['t', 'log'],
     statements: ['PRAGMA recursive_triggers = 1', 'PRAGMA recursive_triggers = 0'].flatMap((setting) => [
       setting,
-      ...['(1, 9, 2, 9)', '(5, 9, 9, 9)', '(6, 9, 9, 9)', '(9, 9, 5, 9)', '(9, 9, 6, 9)', '(9, 1, 2, 9)', '(1, 2, 5, 9)']
-        .flatMap((row) => [
-          'ON CONFLICT(b) DO UPDATE SET d = excluded.d',
-          'ON CONFLICT(b) DO NOTHING ON CONFLICT(a) DO UPDATE SET d = excluded.d',
-          'ON CONFLICT(a) DO UPDATE SET d = excluded.d ON CONFLICT(b) DO UPDATE SET d = -1',
-          'ON CONFLICT(c) DO UPDATE SET d = excluded.d, c = 77',
-        ].flatMap((list) => ['', ' OR REPLACE'].flatMap((conflict) => [
-          'BEGIN',
-          `INSERT${conflict} INTO t VALUES ${row} ${list}`,
-          'SELECT * FROM t',
-          'ROLLBACK',
-        ]))),
+      ...takeBack([
+        '(1, 9, 2, 9)', '(5, 9, 9, 9)', '(6, 9, 9, 9)', '(9, 9, 5, 9)', '(9, 9, 6, 9)', '(9, 1, 2, 9)', '(1, 2, 5, 9)',
+      ].flatMap((row) => [
+        'ON CONFLICT(b) DO UPDATE SET d = excluded.d',
+        'ON CONFLICT(b) DO NOTHING ON CONFLICT(a) DO UPDATE SET d = excluded.d',
+        'ON CONFLICT(a) DO UPDATE SET d = excluded.d ON CONFLICT(b) DO UPDATE SET d = -1',
+        'ON CONFLICT(c) DO UPDATE SET d = excluded.d, c = 77',
+      ].flatMap((list) => ['', ' OR REPLACE'].map((conflict) => `INSERT${conflict} INTO t VALUES ${row} ${list}`)))),
     ]),
   },
   {

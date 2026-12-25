@@ -4,21 +4,18 @@
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_schema::{BoundRowProgram, BoundTable, RowProgramId, RowProgramOrigin};
+use rattlebell__sqlite_schema::RowProgramId;
 use rattlebell__sqlite_vm::ConflictResolution;
 
-use crate::choose::Chooser;
 use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::change::{ChangePlan, DeletePlan, InsertWork, KeyConflict, NewRows, RowUpdate};
 use crate::plan::loops::is_same_table;
-use crate::plan::row_program::{ChangeOrder, EffectsPlan, RowProgramPlan, SequencePlan, StepPlan};
+use crate::plan::row_program::{ChangeOrder, RowProgramPlan, SequencePlan, StepPlan};
 
 /// Goes from the changes of a statement to those in the programs that they set off, in the order in which SQLite writes
 /// them. It comes to each program once, as `getRowTrigger` in `trigger.c` does.
 struct ChangeWalk<'p> {
-    chooser: &'p Chooser<'p>,
     programs: &'p [Option<RowProgramPlan>],
-    bound: &'p [BoundRowProgram],
     is_seen: Vec<bool>,
     /// What is still to be looked at, the next one last.
     open: Vec<Open<'p>>,
@@ -36,7 +33,7 @@ impl<'p> Iterator for ChangeWalk<'p> {
         loop {
             match self.open.pop()? {
                 Open::Change(change) => {
-                    return Some(self.set_off_by(change).map(|set_off| {
+                    return Some(set_off_by(change).map(|set_off| {
                         self.open.extend(set_off.into_iter().rev().map(Open::Program));
                         change
                     }));
@@ -56,96 +53,66 @@ impl<'p> Iterator for ChangeWalk<'p> {
     }
 }
 
-impl ChangeWalk<'_> {
-    /// The programs of a change, in the order in which SQLite comes to them.
-    fn set_off_by(&self, change: &ChangePlan) -> Result<Vec<RowProgramId>, PlanError> {
-        Ok(match change {
-            ChangePlan::Insert(insert) => match &insert.work {
-                InsertWork::Copy(_) => Vec::new(),
-                InsertWork::Rows { rows, .. } => {
-                    let of_conflicts = self.set_off_by_conflicts(&insert.target, rows)?;
-                    [rows.effects.before.clone(), of_conflicts, rows.effects.after.clone()].concat()
-                }
-            },
-            ChangePlan::PassingInsert(insert) => insert.effects.programs().collect(),
-            ChangePlan::Update(update) => self.set_off_by_update(&update.target, &update.update),
-            ChangePlan::Delete(DeletePlan::Clear { .. }) => Vec::new(),
-            ChangePlan::Delete(DeletePlan::Rows { target, effects, .. }) => self.set_off_by_removal(target, effects),
-        })
-    }
-
-    fn set_off_by_update(&self, target: &BoundTable, update: &RowUpdate) -> Vec<RowProgramId> {
-        // SQLite asks which old columns the triggers read before anything else.
-        let mut set_off = self.triggers_in_order(target, &update.effects);
-        if update.checks.replace_rows() {
-            set_off.extend(self.set_off_by_removal(target, &update.checks.replaced));
-        }
-        set_off.extend(update.effects.actions());
-        set_off
-    }
-
-    /// The programs that an inserted row sets off for the sake of the rows that are in its way.
-    fn set_off_by_conflicts(&self, target: &BoundTable, rows: &NewRows) -> Result<Vec<RowProgramId>, PlanError> {
-        let mut set_off = Vec::new();
-        for conflict in rows.checks.conflicts() {
-            match conflict {
-                KeyConflict::Resolve(ConflictResolution::Replace) => {
-                    set_off.extend(self.set_off_by_removal(target, &rows.checks.replaced));
-                }
-                KeyConflict::Resolve(_) => {}
-                KeyConflict::Update(position) => {
-                    let upsert = rows.upsert(position).ok_or(PlanErrorKind::Inconsistent)?;
-                    set_off.extend(self.set_off_by_update(target, &upsert.update));
-                }
+/// The programs of a change, in the order in which SQLite comes to them.
+fn set_off_by(change: &ChangePlan) -> Result<Vec<RowProgramId>, PlanError> {
+    Ok(match change {
+        ChangePlan::Insert(insert) => match &insert.work {
+            InsertWork::Copy(_) => Vec::new(),
+            InsertWork::Rows { rows, .. } => {
+                rows.effects.before().chain(set_off_by_conflicts(rows)?).chain(rows.effects.after()).collect()
             }
-        }
-        Ok(set_off)
-    }
-
-    fn set_off_by_removal(&self, target: &BoundTable, effects: &EffectsPlan) -> Vec<RowProgramId> {
-        self.triggers_in_order(target, effects).into_iter().chain(effects.actions()).collect()
-    }
-
-    /// The triggers before and behind a change, in the one order that the table has them in. `sqlite3TriggerColmask`.
-    fn triggers_in_order(&self, target: &BoundTable, effects: &EffectsPlan) -> Vec<RowProgramId> {
-        let mut triggers = [&effects.before[..], &effects.after[..]].concat();
-        if !effects.before.is_empty() && !effects.after.is_empty() {
-            let of_table = self.chooser.environment.catalog.triggers_of(target.database, &target.table.name);
-            triggers.sort_by_cached_key(|id| {
-                let origin = self.bound.get(id.position()).map(|program| &program.origin);
-                of_table.iter().position(|(home, known)| {
-                    matches!(origin, Some(RowProgramOrigin::Trigger { database, trigger })
-                        if database == home && Arc::ptr_eq(trigger, known))
-                })
-            });
-        }
-        triggers
-    }
+        },
+        ChangePlan::PassingInsert(insert) => insert.effects.programs().collect(),
+        ChangePlan::Update(update) => set_off_by_update(&update.update),
+        ChangePlan::Delete(DeletePlan::Clear { .. }) => Vec::new(),
+        ChangePlan::Delete(DeletePlan::Rows { effects, .. }) => effects.programs().collect(),
+    })
 }
 
-impl Chooser<'_> {
-    /// The tables with AUTOINCREMENT that the statement puts rows into. SQLite writes their rows of `sqlite_sequence`
-    /// when its own change is done, so this order shows in the rowids there. `autoIncBegin` in `insert.c`.
-    pub(crate) fn sequences(
-        &self,
-        order: &ChangeOrder<'_>,
-        programs: &[Option<RowProgramPlan>],
-        bound: &[BoundRowProgram],
-    ) -> Result<Vec<SequencePlan>, PlanError> {
-        let mut found: Vec<SequencePlan> = Vec::new();
-        let is_seen = vec![false; programs.len()];
-        let mut walk = ChangeWalk { chooser: self, programs, bound, is_seen, open: Vec::new() };
-        for (place, change) in order.changes.iter().copied().enumerate() {
-            let is_written = order.own.is_some_and(|own| place <= own);
-            walk.open.push(Open::Change(change));
-            for change in walk.by_ref() {
-                let ChangePlan::Insert(insert) = change? else { continue };
-                let Some(sequences) = insert.sequences else { continue };
-                if !found.iter().any(|known| is_same_table(&known.target, &insert.target)) {
-                    found.push(SequencePlan { target: Arc::clone(&insert.target), sequences, is_written });
-                }
+fn set_off_by_update(update: &RowUpdate) -> Vec<RowProgramId> {
+    // SQLite asks which old columns the triggers read before anything else.
+    let mut set_off: Vec<RowProgramId> = update.effects.trigger_programs().collect();
+    if update.checks.replace_rows() {
+        set_off.extend(update.checks.replaced.programs());
+    }
+    set_off.extend(update.effects.actions());
+    set_off
+}
+
+/// The programs that an inserted row sets off for the sake of the rows that are in its way.
+fn set_off_by_conflicts(rows: &NewRows) -> Result<Vec<RowProgramId>, PlanError> {
+    let mut set_off = Vec::new();
+    for conflict in rows.checks.conflicts() {
+        match conflict {
+            KeyConflict::Resolve(ConflictResolution::Replace) => set_off.extend(rows.checks.replaced.programs()),
+            KeyConflict::Resolve(_) => {}
+            KeyConflict::Update(position) => {
+                let upsert = rows.upsert(position).ok_or(PlanErrorKind::Inconsistent)?;
+                set_off.extend(set_off_by_update(&upsert.update));
             }
         }
-        Ok(found)
     }
+    Ok(set_off)
+}
+
+/// The tables with AUTOINCREMENT that a statement puts rows into. SQLite writes their rows of `sqlite_sequence` when the
+/// own change of the statement is done, so this order shows in the rowids there. `autoIncBegin` in `insert.c`.
+pub(crate) fn begun_sequences(
+    order: &ChangeOrder<'_>,
+    programs: &[Option<RowProgramPlan>],
+) -> Result<Vec<SequencePlan>, PlanError> {
+    let mut found: Vec<SequencePlan> = Vec::new();
+    let mut walk = ChangeWalk { programs, is_seen: vec![false; programs.len()], open: Vec::new() };
+    for (place, change) in order.changes.iter().copied().enumerate() {
+        let is_written = order.own.is_some_and(|own| place <= own);
+        walk.open.push(Open::Change(change));
+        for change in walk.by_ref() {
+            let ChangePlan::Insert(insert) = change? else { continue };
+            let Some(sequences) = insert.sequences else { continue };
+            if !found.iter().any(|known| is_same_table(&known.target, &insert.target)) {
+                found.push(SequencePlan { target: Arc::clone(&insert.target), sequences, is_written });
+            }
+        }
+    }
+    Ok(found)
 }
