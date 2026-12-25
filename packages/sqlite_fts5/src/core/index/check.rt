@@ -1,0 +1,178 @@
+#![dialect(Rust)]
+
+//! The integrity check of the index: whether its parts agree with each other and with the text of the rows.
+
+use crate::core::declaration::Detail;
+use crate::core::failure::{Corruption, Failure};
+use crate::core::index::doclist_index::DoclistIndexReader;
+use crate::core::index::leaf::Leaf;
+use crate::core::index::merged::{MergedReader, Terms};
+use crate::core::index::segment_reader::load_leaf;
+use crate::core::index::structure::Segment;
+use crate::core::index::tombstones::Tombstones;
+use crate::core::index::view::IndexView;
+use crate::core::position::{Position, PositionReader};
+use crate::core::settings::FileVersion;
+use crate::core::store::{BlockId, IndexStore, LeafNumber, SegmentId};
+
+/// Checks each segment, then reads every entry of every index. Damage is an error. `sqlite3Fts5IndexIntegrityCheck`.
+///
+/// The answer is no where `checksum` is another one than that of the entries, of which SQLite says `fts5: checksum
+/// mismatch for table "…"`. The caller makes it out of the text of the rows, as the exclusive or of `entry_checksum`
+/// over all entries there have to be. Without one, as for a contentless table, the answer is yes.
+pub fn check(store: &mut dyn IndexStore, view: &IndexView<'_>, checksum: Option<u64>) -> Result<bool, Failure> {
+    for segment in view.structure.levels.iter().flat_map(|level| &level.segments) {
+        check_segment(store, view.version, segment)?;
+    }
+    let found = checksum_of_entries(store, view)?;
+    Ok(checksum.is_none_or(|checksum| checksum == found))
+}
+
+/// The checksum of one entry. `index` is the byte in front of the keys of the main index or of a prefix index. With
+/// `detail=column` the place is column 0 and the column as its offset, with `detail=none` the first one.
+/// `sqlite3Fts5IndexEntryCksum`.
+pub fn entry_checksum(rowid: i64, place: Position, index: u8, token: &[u8]) -> u64 {
+    let numbers = [u64::from(place.column), u64::from(place.offset), u64::from(index)];
+    let bytes = token.iter().map(|byte| u64::from(*byte));
+    numbers.into_iter().chain(bytes).fold(rowid as u64, |sum, number| sum.wrapping_mul(9).wrapping_add(number))
+}
+
+fn checksum_of_entries(store: &mut dyn IndexStore, view: &IndexView<'_>) -> Result<u64, Failure> {
+    let mut tombstones = Tombstones::new();
+    let mut merged = MergedReader::open(store, view, Terms::All, false, &mut tombstones)?;
+    let mut checksum = 0;
+    let mut list = Vec::new();
+    while let Some(reader) = merged.current_mut() {
+        list.clear();
+        reader.append_list(store, &mut list)?;
+        let (index, token) = reader.term().split_first().ok_or(Corruption::Index)?;
+        let bare_place = (view.definition.detail == Detail::None && reader.list_length() > 0).then(Position::default);
+        for place in PositionReader::new(&list).chain(bare_place) {
+            checksum ^= entry_checksum(reader.rowid(), place, *index, token);
+        }
+        merged.next(store, &mut tombstones)?;
+    }
+    Ok(checksum)
+}
+
+/// Holds the leaves of a segment against their keys in `_idx` and against the doclist indexes. A leaf without a term
+/// has no key. `fts5IndexIntegrityCheckSegment`.
+///
+/// Two things have to hold here of which SQLite says nothing: the leaves of ascending keys ascend, and a doclist index
+/// names ascending leaves behind that of its term, up to the one where the next term begins. Without them a damaged
+/// segment could have the check read each leaf as often as there are leaves.
+fn check_segment(store: &mut dyn IndexStore, version: FileVersion, segment: &Segment) -> Result<(), Failure> {
+    let Some(leaves) = segment.leaves else { return Ok(()) };
+    let mut last_with_key = leaves.first.number() - 1;
+    // The last leaf that can begin with a row of a term before it. Without a doclist index nothing tells which it is.
+    let mut last_with_row = leaves.last.number();
+    for (key, indexed) in store.read_leaves(segment.id)? {
+        // The key of a leaf that a merge has taken out stays until the merge is done.
+        let Some(number) = indexed.leaf.filter(|leaf| *leaf >= leaves.first) else { continue };
+        if number > leaves.last || number.number() <= last_with_key {
+            return Err(damage_of(segment.id, number.number()));
+        }
+        if !is_leaf_of_key(&Leaf::load(store, segment.id, number)?, &key, version) {
+            return Err(damage_of(segment.id, number.number()));
+        }
+        for between in last_with_key + 1..number.number() {
+            let leaf = load_leaf(store, segment.id, between)?;
+            if !leaf.is_termless() || between > last_with_row && leaf.first_rowid_offset().is_some() {
+                return Err(damage_of(segment.id, between));
+            }
+        }
+        last_with_key = number.number();
+        last_with_row = leaves.last.number();
+        if indexed.has_doclist_index {
+            last_with_row = check_doclist_index(store, version, segment.id, last_with_key)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the terms of a leaf are sound, and the first one is not before the key. The first leaf of a segment keeps
+/// its key, which is empty, when a secure delete took all it held.
+fn is_leaf_of_key(leaf: &Leaf, key: &[u8], version: FileVersion) -> bool {
+    if leaf.is_termless() {
+        return leaf.is_empty() && key.is_empty() && version == FileVersion::Five;
+    }
+    let is_row_before_terms = leaf.first_rowid_offset().unwrap_or(0) < leaf.first_term_offset();
+    is_row_before_terms && first_of_sound_terms(leaf).is_some_and(|term| term.as_slice() >= key)
+}
+
+/// The first term of a leaf, or `None` where one of its terms does not end within the content or does not come behind
+/// the one before. `fts5IntegrityCheckPgidx`.
+fn first_of_sound_terms(leaf: &Leaf) -> Option<Vec<u8>> {
+    let content = &leaf.bytes()[..leaf.content_end()];
+    let mut first = None;
+    let mut term = Vec::new();
+    for offset in leaf.term_offsets() {
+        let mut start = offset;
+        let mut shared = 0;
+        if first.is_some() {
+            let size = leaf.size_at(start);
+            shared = size.value as usize;
+            start += size.length;
+        }
+        let length = leaf.size_at(start);
+        start += length.length;
+        let rest = content.get(start..start + length.value as usize)?;
+        if first.is_some() && rest <= term.get(shared..)? {
+            return None;
+        }
+        term.truncate(shared);
+        term.extend_from_slice(rest);
+        if first.is_none() {
+            first = Some(term.clone());
+        }
+    }
+    first
+}
+
+/// Holds each leaf that the doclist index of a term names, and each one between them, against the index. Answers the
+/// last one that it names.
+fn check_doclist_index(
+    store: &mut dyn IndexStore,
+    version: FileVersion,
+    segment: SegmentId,
+    term_leaf: u32,
+) -> Result<u32, Failure> {
+    let mut index = DoclistIndexReader::open(store, segment, term_leaf, false)?;
+    let mut last = term_leaf;
+    let mut has_ended = false;
+    while !index.is_at_end() {
+        if index.leaf() <= last {
+            return Err(damage_of(segment, index.leaf()));
+        }
+        for number in last + 1..=index.leaf() {
+            let leaf = load_leaf(store, segment, number)?;
+            let named = (number == index.leaf()).then(|| index.rowid());
+            if has_ended || !begins_with_row(&leaf, named, version) {
+                return Err(damage_of(segment, number));
+            }
+            has_ended = !leaf.is_termless();
+        }
+        last = index.leaf();
+        index.next(store)?;
+    }
+    Ok(last)
+}
+
+/// Whether the first rowid of a leaf is the one that the doclist index has for it. A secure delete changes the leaf
+/// alone, so that it can begin with a later row or with none.
+fn begins_with_row(leaf: &Leaf, named: Option<i64>, version: FileVersion) -> bool {
+    let is_changed = version == FileVersion::Five;
+    match (named, leaf.first_rowid_offset()) {
+        (None, offset) => offset.is_none(),
+        (Some(_), None) => is_changed,
+        (Some(named), Some(offset)) => {
+            let rowid = leaf.varint_at(offset).value as i64;
+            offset < leaf.content_end() && (rowid == named || is_changed && rowid > named)
+        }
+    }
+}
+
+fn damage_of(segment: SegmentId, leaf: u32) -> Failure {
+    let number = LeafNumber::new(leaf);
+    number.map_or(Corruption::Leaf { segment, leaf }, |leaf| Corruption::Block(BlockId::leaf(segment, leaf))).into()
+}
