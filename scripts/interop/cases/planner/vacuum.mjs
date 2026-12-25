@@ -1,5 +1,4 @@
 import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
 
 import { expectAnswer } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
@@ -7,8 +6,9 @@ import { withAutoVacuumModes } from '../../layouts.mjs';
 import { openInspectedSession } from '../../planner/databases.mjs';
 import {
   compareStatement, findDamage, findDifferences, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
+  toSessionPath,
 } from '../../planner/sessions.mjs';
-import { buildLongText, manyRows } from '../../planner/sql-parts.mjs';
+import { buildLongText, MANY_ROWS } from '../../planner/sql-parts.mjs';
 import { createTopicCases } from '../../topics.mjs';
 import { describeTreePage, HEADER_LENGTH, readPageSize } from '../../tree-pages.mjs';
 
@@ -107,7 +107,7 @@ const topics = [
     name: 'pages that were free',
     setup: [
       'CREATE TABLE gone(a, b)',
-      `${manyRows} INSERT INTO gone SELECT i, 'text ' || i FROM n`,
+      `${MANY_ROWS} INSERT INTO gone SELECT i, 'text ' || i FROM n`,
       'CREATE TABLE t(a UNIQUE, b)',
       `INSERT INTO t VALUES (1, ${buildLongText(20_000)}), (2, 'x')`,
       'DROP TABLE gone',
@@ -122,10 +122,10 @@ const topics = [
     name: 'trees of many pages',
     setup: [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE, c)',
-      `${manyRows} INSERT INTO t SELECT i * 3, i * 7919 % 3001, 'text ' || (i % 100) FROM n`,
+      `${MANY_ROWS} INSERT INTO t SELECT i * 3, i * 7919 % 3001, 'text ' || (i % 100) FROM n`,
       'CREATE INDEX i ON t(c DESC, b) WHERE b > 1000',
       'CREATE TABLE keyed(a PRIMARY KEY, b, c) WITHOUT ROWID',
-      `${manyRows} INSERT INTO keyed SELECT 'key ' || (i * 7919 % 3001), i, NULL FROM n`,
+      `${MANY_ROWS} INSERT INTO keyed SELECT 'key ' || (i * 7919 % 3001), i, NULL FROM n`,
       'CREATE INDEX j ON keyed(b)',
       'DELETE FROM t WHERE b % 3 = 0',
     ],
@@ -146,7 +146,7 @@ const topics = [
     reserved: 16,
     setup: [
       'CREATE TABLE t(a, b UNIQUE)',
-      `${manyRows} INSERT INTO t SELECT i, 'text ' || (i * 7919 % 3001) FROM n`,
+      `${MANY_ROWS} INSERT INTO t SELECT i, 'text ' || (i * 7919 % 3001) FROM n`,
       `INSERT INTO t VALUES (1, ${buildLongText(9000)})`,
       'DELETE FROM t WHERE a % 5 = 1',
     ],
@@ -192,7 +192,7 @@ const loadPageUses = async ({ inspector }, name) =>
 // tree to the same cells, but each moves them within the page in its own way.
 const describePages = async (session, name) =>
 {
-  const file = await readFile(join(dirname(session.bench.databasePath), name));
+  const file = await readFile(toSessionPath(session.bench, name));
   const uses = await loadPageUses(session, name);
   const pageSize = readPageSize(file);
 

@@ -1,5 +1,5 @@
 import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
-import { manyRows } from '../../planner/sql-parts.mjs';
+import { MANY_ROWS } from '../../planner/sql-parts.mjs';
 
 // INSERT, UPDATE, and DELETE over one table, on both sides, with the rows of the table behind each change. NOT INDEXED
 // stands where sqlite3 would go over an index, since the choice of one is not planned yet.
@@ -586,7 +586,7 @@ const topics = [
     setup: [
       'CREATE TABLE misplaced(c INTEGER, f AS (typeof(c)))',
       'CREATE INDEX by_type ON misplaced(f)',
-      `${manyRows} INSERT INTO misplaced SELECT iif(i % 3, i, '-9223372036854775809') FROM n WHERE i <= 600`,
+      `${MANY_ROWS} INSERT INTO misplaced SELECT iif(i % 3, i, '-9223372036854775809') FROM n WHERE i <= 600`,
       "CREATE TABLE twice(a INTEGER UNIQUE, b, c AS (a || 'x') UNIQUE)",
       'INSERT INTO twice(a, b) VALUES (1, 1)',
       "CREATE TABLE told(a INTEGER, b AS (a || 'x') NOT NULL UNIQUE)",
@@ -661,7 +661,7 @@ const topics = [
     name: 'many rows',
     setup: [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c UNIQUE)',
-      `${manyRows} INSERT INTO t SELECT i, i % 10, 'text ' || (i * 7919 % 10007) FROM n`,
+      `${MANY_ROWS} INSERT INTO t SELECT i, i % 10, 'text ' || (i * 7919 % 10007) FROM n`,
       'CREATE INDEX i ON t(b)',
       'CREATE TABLE keyed(b, a, c, PRIMARY KEY (c, a)) WITHOUT ROWID',
       'CREATE INDEX j ON keyed(b, a)',

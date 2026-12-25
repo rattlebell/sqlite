@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 
 import { askForValue, expectAnswer, expectText } from '../bench.mjs';
 import { expectNoDifferences } from '../differences.mjs';
-import { applyLayout } from '../layouts.mjs';
+import { applyLayout, plainLayout } from '../layouts.mjs';
 import { findRowDifferences } from '../schema/row-differences.mjs';
 import {
   buildRunQuestion, decodeHex, decodeStatement, formatErrorPlace, hexToStatement, joinLinesBehindSemicolon,
@@ -25,6 +25,9 @@ export const PACKAGE_DATABASE = 'package.db';
 const OUTPUT_FILE = 'rows.txt';
 const LOG_FILE = 'log.txt';
 
+// Where a file stands that a session names, in the folder of the bench.
+export const toSessionPath = (bench, name) => join(dirname(bench.databasePath), name);
+
 export const openPlannerSession = async (bench) =>
 {
   const sqlite = bench.startSqlite();
@@ -32,8 +35,6 @@ export const openPlannerSession = async (bench) =>
 
   return { bench: bench, sqlite: sqlite, planner: bench.startTestProgram('planner') };
 };
-
-const plainLayout = { pageSize: 4096, reserved: 0, encoding: 'UTF-8', autoVacuum: 'none' };
 
 // Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each. Beside
 // the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends.
@@ -74,7 +75,7 @@ export const askSqlite = async ({ bench, sqlite }, statement) =>
   const commands = [`.log ${LOG_FILE}`, `.output ${OUTPUT_FILE}`, question.command, '.output', '.log off'];
   const shown = await sqlite.ask(commands.join('\n'));
   const [output, log] = await Promise.all(
-    [OUTPUT_FILE, LOG_FILE].map((file) => readFile(join(dirname(bench.databasePath), file), 'latin1')),
+    [OUTPUT_FILE, LOG_FILE].map((file) => readFile(toSessionPath(bench, file), 'latin1')),
   );
   const answer = question.parseAnswer(`${shown}\n`);
 
@@ -295,12 +296,9 @@ export const findDamage = async ({ sqlite }) =>
     : [`the integrity check over the file of sqlite3: ${answer}\nand over that of the package: ${packageAnswer}`];
 };
 
-// Marks statements for which the package does not choose the plan of sqlite3 yet. The first argument says what it
-// lacks, for the reader of the call alone.
-export const withOtherPlan = (_, statements) =>
-{
-  return statements.map((sql) => ({ sql: sql, isPlanLeftOut: true }));
-};
+// The statements for findDifferences, with their plans left out of the comparison. A call where the package does not
+// choose the plan of sqlite3 yet says in a comment what it lacks.
+export const withoutPlans = (statements) => statements.map((sql) => ({ sql: sql, isPlanLeftOut: true }));
 
 // The differences of statements that run one behind the other in an open session, as texts in their order. A statement
 // is a string, or { sql, ...options } with the options of compareStatement.

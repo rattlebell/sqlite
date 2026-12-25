@@ -49,12 +49,12 @@ const pairs = [
   'SELECT CAST(a AS INTEGER), CAST(a AS REAL), CAST(a AS NUMERIC), CAST(a AS TEXT), CAST(a AS BLOB) FROM pairs',
 ];
 
-const malformed = "json('bad')";
+const MALFORMED = "json('bad')";
 
 // Which fault comes first, and where none comes, since the value is not needed.
 const faults = [
-  `SELECT ${FAILING} + ${malformed}`,
-  `SELECT ${malformed} + ${FAILING}`,
+  `SELECT ${FAILING} + ${MALFORMED}`,
+  `SELECT ${MALFORMED} + ${FAILING}`,
   `SELECT 0 AND ${FAILING}, ${FAILING} OR 1`,
   `SELECT (1 = 2) AND ${FAILING}`,
   `SELECT 1 WHERE (1 = 2) AND ${FAILING}`,
@@ -63,8 +63,8 @@ const faults = [
   `SELECT (1, ${FAILING}) = (NULL, 1)`,
   `SELECT 2 BETWEEN 3 AND ${FAILING}`,
   `SELECT CASE WHEN 2 BETWEEN 3 AND ${FAILING} THEN 1 ELSE 2 END`,
-  `SELECT ${malformed} IN (1, 2, ${FAILING})`,
-  `SELECT ${malformed} IN (1, ${FAILING})`,
+  `SELECT ${MALFORMED} IN (1, 2, ${FAILING})`,
+  `SELECT ${MALFORMED} IN (1, ${FAILING})`,
   `SELECT 1 IN (1, ${FAILING}), 1 IN (2, 1, id, ${FAILING}) FROM made`,
   `SELECT coalesce(id, ${FAILING}), iif(id, id, ${FAILING}), ifnull(NULL, id) FROM made`,
   `SELECT CASE WHEN id > 2 THEN ${FAILING} ELSE id END FROM made`,
@@ -91,9 +91,9 @@ const faults = [
     `NOT ((${FAILING} COLLATE rtrim) IS NULL)`,
   ].map((value) => `SELECT ${value} WHERE 0`),
   // It is computed before the first row, but below an OR.
-  `SELECT (+(${malformed} COLLATE binary)) = a FROM empty`,
-  `SELECT (-(${malformed} COLLATE nocase)) OR a FROM empty`,
-  `SELECT (-(${malformed} COLLATE nocase)) OR (-(${FAILING} COLLATE nocase)) FROM made`,
+  `SELECT (+(${MALFORMED} COLLATE binary)) = a FROM empty`,
+  `SELECT (-(${MALFORMED} COLLATE nocase)) OR a FROM empty`,
+  `SELECT (-(${MALFORMED} COLLATE nocase)) OR (-(${FAILING} COLLATE nocase)) FROM made`,
   // A constant of a generated column stays one of it.
   'SELECT a FROM clocked',
   'SELECT b FROM clocked',

@@ -6,7 +6,7 @@ import {
 import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { buildSessionStatement } from '../../planner/schema-statements.mjs';
 import { askForMissingPart, compareStatement, startDatabase } from '../../planner/sessions.mjs';
-import { buildLongText, FAILING, manyRows } from '../../planner/sql-parts.mjs';
+import { buildLongText, FAILING, MANY_ROWS } from '../../planner/sql-parts.mjs';
 import { isPicked } from '../../random.mjs';
 import { encodeStatement } from '../../syntax/questions.mjs';
 import { createTopicCases } from '../../topics.mjs';
@@ -213,6 +213,8 @@ const topics = [
       'INSERT INTO keyed VALUES (1, 3, 4)',
       'CREATE TABLE typed(a INT) STRICT',
       'INSERT INTO typed VALUES (1)',
+      // Two faults: the rows forbid the column, and its type is unknown.
+      'ALTER TABLE typed ADD b "odd type"(1, 2) NOT NULL',
       "ALTER TABLE typed ADD COLUMN b INT DEFAULT 'x'",
       'ALTER TABLE typed ADD COLUMN b INT AS (a || 1)',
       'ALTER TABLE typed ADD COLUMN b TEXT AS (a || 1)',
@@ -448,9 +450,9 @@ const topics = [
     name: 'trees of many pages',
     setup: [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)',
-      `${manyRows} INSERT INTO t SELECT i, i * 7919 % 3001, 'text ' || (i % 100) FROM n`,
+      `${MANY_ROWS} INSERT INTO t SELECT i, i * 7919 % 3001, 'text ' || (i % 100) FROM n`,
       'CREATE TABLE keyed(a PRIMARY KEY, b, c) WITHOUT ROWID',
-      `${manyRows} INSERT INTO keyed SELECT 'key ' || (i * 7919 % 3001), i, NULL FROM n`,
+      `${MANY_ROWS} INSERT INTO keyed SELECT 'key ' || (i * 7919 % 3001), i, NULL FROM n`,
     ],
     statements: [
       'CREATE UNIQUE INDEX i ON t(b)',
@@ -496,7 +498,7 @@ const topics = [
 
 const keyActions = ['NO ACTION', 'RESTRICT', 'SET NULL', 'SET DEFAULT', 'CASCADE'];
 
-const notesTable = 'CREATE TABLE note(id INTEGER PRIMARY KEY AUTOINCREMENT, what)';
+const NOTES_TABLE = 'CREATE TABLE note(id INTEGER PRIMARY KEY AUTOINCREMENT, what)';
 
 const noteEach = (event, table) =>
 {
@@ -516,7 +518,7 @@ const droppedTableTopics = [
       `CREATE TABLE c(x DEFAULT 9 REFERENCES p ON DELETE ${action}, y)`,
       `CREATE TABLE d(x, y, FOREIGN KEY (y, x) REFERENCES keyed(b, a) ON DELETE ${action})`,
       `CREATE TABLE e(x REFERENCES named(a) ON DELETE ${action} DEFERRABLE INITIALLY DEFERRED)`,
-      notesTable,
+      NOTES_TABLE,
       noteEach('DELETE', 'c'),
       noteEach('UPDATE', 'c'),
       noteEach('DELETE', 'p'),
@@ -696,7 +698,7 @@ const droppedTableTopics = [
     setup: [
       'CREATE TABLE p(a INTEGER PRIMARY KEY AUTOINCREMENT, b UNIQUE)',
       'CREATE TABLE c(a INTEGER PRIMARY KEY AUTOINCREMENT, x REFERENCES p(b) ON DELETE SET NULL)',
-      notesTable,
+      NOTES_TABLE,
       noteEach('UPDATE', 'c'),
       noteEach('DELETE', 'p'),
       'INSERT INTO p(b) VALUES (10), (20)',

@@ -1,13 +1,9 @@
-import { expectNoDifferences } from '../../differences.mjs';
 import { formatPlan } from '../../planner/plan-lines.mjs';
-import {
-  findDamage, findDifferences, openPlannerSession, rowsToPlan, startDatabase,
-} from '../../planner/sessions.mjs';
+import { createPlannerCases, rowsToPlan } from '../../planner/sessions.mjs';
 import { statementToHex } from '../../syntax/questions.mjs';
-import { createTopicCases } from '../../topics.mjs';
 
-// EXPLAIN and EXPLAIN QUERY PLAN as statements of their own, on both sides. findDifferences compares the counters too,
-// and a table is read behind each statement that would change it.
+// EXPLAIN and EXPLAIN QUERY PLAN as statements of their own, on both sides. The cases compare the counters too, and
+// a table is read behind each statement that would change it.
 
 const setup = [
   'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c TEXT)',
@@ -71,15 +67,8 @@ const toProgramRows = (rows) =>
   return isListing ? rows.slice(0, 1).map((row) => row.split(',')[0]) : rows;
 };
 
-const topics = [
-  { name: 'explain query plan as a statement', prefix: 'EXPLAIN QUERY PLAN', toComparedRows: toPlanRows },
-  { name: 'explain as a statement', prefix: 'EXPLAIN', toComparedRows: toProgramRows },
-];
-
-const compareExplained = async (bench, { prefix, toComparedRows }, { encoding }) =>
+const buildStatements = (prefix, toComparedRows) =>
 {
-  const session = await openPlannerSession(bench);
-  await startDatabase(session, { encoding: encoding, setup: setup });
   const statements = [
     { sql: 'PRAGMA foreign_keys = ON' },
     ...explained.flatMap((statement) => [
@@ -89,16 +78,21 @@ const compareExplained = async (bench, { prefix, toComparedRows }, { encoding })
       { sql: 'SELECT * FROM t; SELECT * FROM log' },
     ]),
   ];
-  const differences = await findDifferences(
-    session, statements.map((statement) => ({ ...statement, isPlanLeftOut: true })),
-  );
 
-  expectNoDifferences([...differences, ...(await findDamage(session))]);
+  return statements.map((statement) => ({ ...statement, isPlanLeftOut: true }));
 };
 
-export const plannerExplainCases = createTopicCases({
-  subject: 'planner',
-  firstSeed: 83900,
-  topics: topics,
-  check: compareExplained,
-});
+const topics = [
+  {
+    name: 'explain query plan as a statement',
+    statements: buildStatements('EXPLAIN QUERY PLAN', toPlanRows),
+    buildSetup: () => setup,
+  },
+  {
+    name: 'explain as a statement',
+    statements: buildStatements('EXPLAIN', toProgramRows),
+    buildSetup: () => setup,
+  },
+];
+
+export const plannerExplainCases = createPlannerCases(83900, topics);

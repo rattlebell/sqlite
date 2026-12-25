@@ -310,9 +310,9 @@ const triggerTopics = [
     ]),
   },
   {
-    // EXPLAIN QUERY PLAN sets changes() back to 0 in sqlite3.
     name: 'the counters within triggers',
-    otherPlan: 'the counter that EXPLAIN sets back',
+    // EXPLAIN QUERY PLAN sets changes() back to 0 in sqlite3.
+    isPlanLeftOut: true,
     setup: [
       'CREATE TABLE t(a INTEGER PRIMARY KEY, b)', LOG,
       'CREATE TABLE u(a INTEGER PRIMARY KEY, b)',
@@ -770,7 +770,8 @@ const keyTopics = [
   },
   {
     name: 'a rowid that follows a text',
-    otherPlan: 'the search of a rowid by IN',
+    // The package lacks the search of a rowid by IN.
+    isPlanLeftOut: true,
     setup: [
       'CREATE TABLE d(x INTEGER PRIMARY KEY, y, FOREIGN KEY (x) REFERENCES e(a) ON UPDATE CASCADE ON DELETE CASCADE)',
       'CREATE TABLE e(a TEXT PRIMARY KEY, b)',
@@ -790,7 +791,8 @@ const keyTopics = [
   {
     // For the type of the child a parent of '03' would be 3. Nothing checks these rows while the setup fills them.
     name: 'a rowid that points to a text',
-    otherPlan: 'the search of a rowid by IN',
+    // The package lacks the search of a rowid by IN.
+    isPlanLeftOut: true,
     setup: ['TEXT', 'TEXT COLLATE NOCASE', ''].flatMap((type, i) => [
       `CREATE TABLE p${i}(a ${type} UNIQUE, b)`,
       `INSERT INTO p${i} VALUES ('03', 1), ('4', 2), (5, 3), (6.0, 4), (7, 5)`,

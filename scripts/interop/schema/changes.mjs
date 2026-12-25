@@ -1,4 +1,4 @@
-import { decodeText, toWordsSql } from '../values.mjs';
+import { toWordsSql, wordToText } from '../values.mjs';
 import { buildCreation } from './creations.mjs';
 import { columnTypes, constraintNames, newNames, writeName, writeObject, writeTokens } from './writing.mjs';
 
@@ -30,7 +30,7 @@ export const buildObjectsQuery = (databases) =>
 // The object of a row of words. One without columns gets a single column with an empty name.
 export const parseObject = (row) =>
 {
-  const [database, type, name, columns] = row.split(',').map((word) => (word === 'null' ? '' : decodeText(word, 'UTF-8')));
+  const [database, type, name, columns] = row.split(',').map(wordToText);
 
   return { database: database, type: type, name: name, columns: columns.split(COLUMN_SEPARATOR) };
 };

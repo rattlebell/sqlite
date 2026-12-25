@@ -1,12 +1,13 @@
 import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
 
 import { buildObjectsSelect, parseObject } from '../schema/changes.mjs';
+import { quoteName } from '../schema/writing.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 import { HEADER_LENGTH } from '../tree-pages.mjs';
-import { decodeText } from '../values.mjs';
+import { wordToText } from '../values.mjs';
 import {
   askSqlite, compareStatement, findDamage, findDifferences, isInTransaction, openPlannerSession, PACKAGE_DATABASE,
+  toSessionPath, withoutPlans,
 } from './sessions.mjs';
 
 // Whole databases of a session, that of sqlite3 beside that of the package: the schema with the root of each tree, the
@@ -37,7 +38,7 @@ const loadHeader = async (path) =>
 const findHeaderDifferences = async ({ bench }) =>
 {
   const [sqliteHeader, packageHeader] = await Promise.all(
-    [bench.databasePath, join(dirname(bench.databasePath), PACKAGE_DATABASE)].map(loadHeader),
+    [bench.databasePath, toSessionPath(bench, PACKAGE_DATABASE)].map(loadHeader),
   );
 
   return sqliteHeader.flatMap((field, i) =>
@@ -48,15 +49,14 @@ const findHeaderDifferences = async ({ bench }) =>
 const parseSchemaRow = (row) =>
 {
   const [, type, name, , root, sql] = row.split(',');
-  const read = (word) => (word === 'null' ? '' : decodeText(word, 'UTF-8'));
 
-  return { type: read(type), name: read(name), hasTree: root !== 'i:0', sql: read(sql) };
+  return { type: wordToText(type), name: wordToText(name), hasTree: root !== 'i:0', sql: wordToText(sql) };
 };
 
 // The rowid is read by itself, since a table WITHOUT ROWID has none.
 const buildTableQueries = (database, { name, sql }) =>
 {
-  const source = encodeStatement(`${database}."${name.replaceAll('"', '""')}"`);
+  const source = encodeStatement(`${database}.${quoteName(name)}`);
   const rowid = /without\s+rowid/iu.test(sql) ? [] : [`SELECT rowid FROM ${source} NOT INDEXED`];
 
   return [`SELECT * FROM ${source} NOT INDEXED`, ...rowid];
@@ -75,6 +75,14 @@ const adaptAlterationFailure = (statement, sqliteFailure, packageFailure) =>
   if (packageFailure?.stage !== 'preparing')
   {
     return sqliteFailure;
+  }
+
+  // SQLite looks for rows that forbid the new column before it reads the new text, in which the type is unknown.
+  const isFaultOfRows = sqliteFailure.stage === 'running' && /^cannot add a /iu.test(sqliteFailure.message);
+
+  if (isFaultOfRows && /\bunknown datatype for /u.test(packageFailure.message))
+  {
+    return packageFailure;
   }
 
   const place = /\bcheck\b/iu.test(statement) ? packageFailure.place : sqliteFailure.place;
@@ -127,7 +135,7 @@ const findDatabaseDifferences = async (session, database) =>
   const { rows, differences } = await compareStatement(session, query, { isPlanLeftOut: true });
   const tables = rows.map(parseSchemaRow).filter(({ type, hasTree }) => type === 'table' && hasTree);
   const queries = tables.flatMap((table) => buildTableQueries(database, table));
-  const rowDifferences = await findDifferences(session, queries.map((sql) => ({ sql: sql, isPlanLeftOut: true })));
+  const rowDifferences = await findDifferences(session, withoutPlans(queries));
 
   return [...differences, ...rowDifferences];
 };
