@@ -1,8 +1,11 @@
 #![dialect(Rust)]
 
-use rattlebell__sqlite_format::{FormatError, NewDatabase, PageNumber};
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{FormatError, FormatVersion, NewDatabase, PageNumber};
 use rattlebell__sqlite_pager::{
-    JournalMode, Pager, PagerError, PagerOptions, PagerSettings, Synchronous, TransactionState, WalFault, WriteIntent,
+    CacheCounters, JournalMode, Pager, PagerError, PagerOptions, PagerSettings, Synchronous, TransactionState,
+    WalFault, WriteIntent,
 };
 use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, Vfs, VfsError, VfsErrorKind, VfsOperation};
 use sqlite_test_support::files::{plant_file, read_file};
@@ -21,8 +24,8 @@ pub mod support;
 mod wal;
 
 use support::{
-    crash_of_program, fill, has_file, marks, new_database, numbered_database, open, open_with, settings, stored_marks,
-    write_early, DATABASE, JOURNAL, JOURNAL_MODES, WAL,
+    commit, crash_of_program, fill, has_file, marks, new_database, numbered_database, open, open_with, settings,
+    stored_marks, write_early, DATABASE, JOURNAL, JOURNAL_MODES, WAL,
 };
 
 pub fn run() {
@@ -38,6 +41,11 @@ pub fn run() {
     check_journal_of_the_next_database();
     check_log_of_the_next_database();
     check_settings();
+    check_page_limit();
+    check_page_limit_below_the_size();
+    check_temporary_database();
+    check_settings_of_a_temporary_database();
+    check_counters();
     journals::run();
     locks::run();
     wal::run();
@@ -310,9 +318,151 @@ fn check_settings() {
     assert!(has_file(&vfs, JOURNAL));
 
     let options = PagerOptions { access: OpenMode::ReadWrite, settings: PagerSettings::default() };
-    let missing = Pager::open(std::sync::Arc::new(vfs), "/missing", options).map(|_| ());
+    let missing = Pager::open(Arc::new(vfs), "/missing", options).map(|_| ());
     let not_found = VfsError { operation: VfsOperation::Open, kind: VfsErrorKind::NotFound, errno: None };
     assert_eq!(missing, Err(PagerError::Vfs(not_found)));
+}
+
+fn limit_pages(pager: &mut Pager, max_page_count: u32) {
+    pager.change_settings(|settings| settings.max_page_count = max_page_count);
+}
+
+fn check_page_limit() {
+    let vfs = numbered_database(512, 3);
+    let mut pager = open(&vfs);
+    assert_eq!(pager.settings().max_page_count, 0xffff_fffe);
+    limit_pages(&mut pager, 5);
+    pager.begin_write(WriteIntent::Reserved).unwrap();
+    assert_eq!((pager.append_page(), pager.append_page()), (Ok(page(4)), Ok(page(5))));
+    // The transaction goes on without the page.
+    assert_eq!((pager.append_page(), pager.page_count()), (Err(PagerError::Full), 5));
+    limit_pages(&mut pager, 6);
+    assert_eq!((pager.append_page(), pager.append_page()), (Ok(page(6)), Err(PagerError::Full)));
+    pager.commit().unwrap();
+    pager.end_read().unwrap();
+    assert_eq!(stored_marks(&vfs), vec![1, 2, 3, 0, 0, 0]);
+
+    // The first page counts too.
+    let mut empty = open(&MemoryVfs::new(1, 0));
+    limit_pages(&mut empty, 0);
+    empty.begin_write(WriteIntent::Reserved).unwrap();
+    assert_eq!(empty.create_database(&new_database(512)), Err(PagerError::Full));
+    limit_pages(&mut empty, 1);
+    empty.create_database(&new_database(512)).unwrap();
+    assert_eq!(empty.append_page(), Err(PagerError::Full));
+}
+
+/// `PRAGMA max_page_count` answers no less than the pages there are, and keeps that number once the database shrinks.
+fn check_page_limit_below_the_size() {
+    let vfs = numbered_database(512, 5);
+    let mut pager = open(&vfs);
+    let limit = |pager: &Pager| pager.settings().max_page_count;
+    limit_pages(&mut pager, 2);
+    pager.begin_write(WriteIntent::Reserved).unwrap();
+    assert_eq!((limit(&pager), pager.append_page()), (5, Err(PagerError::Full)));
+    assert_eq!(marks(&mut pager), vec![1, 2, 3, 4, 5]);
+    pager.truncate_image(page(3)).unwrap();
+    assert_eq!((pager.append_page(), pager.append_page()), (Ok(page(4)), Ok(page(5))));
+    assert_eq!(pager.append_page(), Err(PagerError::Full));
+
+    // Set within the transaction it follows the pages of that, and the rollback brings back more.
+    pager.truncate_image(page(3)).unwrap();
+    limit_pages(&mut pager, 1);
+    assert_eq!((limit(&pager), pager.append_page()), (3, Err(PagerError::Full)));
+    pager.rollback().unwrap();
+    assert_eq!((limit(&pager), pager.page_count()), (5, 5));
+}
+
+/// A database without a path, and the calls it makes of the file system.
+fn open_temporary(settings: PagerSettings) -> (WatchedVfs, Pager) {
+    let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let pager = Pager::open_temporary(Arc::new(vfs.clone()), settings).unwrap();
+    (vfs, pager)
+}
+
+/// It works as any other in every journal mode, touches nothing but its own file, and goes with its pager.
+fn check_temporary_database() {
+    for mode in JOURNAL_MODES {
+        for cache_limit in [1, 500] {
+            let (vfs, mut pager) = open_temporary(settings(mode, Synchronous::Extra, cache_limit));
+            pager.begin_read().unwrap();
+            assert_eq!(pager.page_count(), 0);
+            pager.begin_write(WriteIntent::Reserved).unwrap();
+            pager.create_database(&new_database(512)).unwrap();
+            for number in 2..=4 {
+                pager.append_page().unwrap();
+                fill(&mut pager, number, number as u8);
+            }
+            pager.commit().unwrap();
+            pager.end_read().unwrap();
+
+            pager.begin_write(WriteIntent::Exclusive).unwrap();
+            fill(&mut pager, 2, 20);
+            fill(&mut pager, 3, 30);
+            let undone = pager.rollback();
+            if mode == JournalMode::Off && cache_limit == 1 {
+                assert_eq!(undone, Err(PagerError::RollbackLost));
+            } else {
+                assert_eq!((undone, marks(&mut pager)), (Ok(()), vec![0, 2, 3, 4]), "{:?}", mode);
+            }
+            assert_eq!(vfs.open_files(), 1);
+            drop(pager);
+            assert_eq!(vfs.open_files(), 0);
+            let log = vfs.take_log();
+            assert!(log.iter().all(|entry| ["create temporary", "write temporary"].contains(&&entry[..])), "{:?}", log);
+        }
+    }
+}
+
+fn check_settings_of_a_temporary_database() {
+    let (_, mut pager) = open_temporary(PagerSettings::default());
+    let has_modes = |pager: &Pager, mode: JournalMode| {
+        (pager.settings().journal_mode, pager.settings().synchronous) == (mode, Synchronous::Off)
+    };
+    assert!(has_modes(&pager, JournalMode::Memory));
+    for mode in JOURNAL_MODES {
+        pager.change_settings(|settings| {
+            settings.journal_mode = mode;
+            settings.synchronous = Synchronous::Full;
+        });
+        let expected = if mode == JournalMode::Off { mode } else { JournalMode::Memory };
+        assert!(has_modes(&pager, expected), "{:?}", mode);
+    }
+
+    // It has no place for a log, and stays as it is.
+    pager.begin_write(WriteIntent::Reserved).unwrap();
+    pager.create_database(&new_database(512)).unwrap();
+    pager.commit().unwrap();
+    pager.end_read().unwrap();
+    assert_eq!(pager.convert_to(FormatVersion::WriteAheadLog), Err(PagerError::WalNeedsPath));
+    assert_eq!(pager.convert_to(FormatVersion::RollbackJournal), Ok(()));
+    pager.begin_read().unwrap();
+    assert_eq!((pager.page_count(), pager.log_frame_count()), (1, None));
+}
+
+fn check_counters() {
+    let vfs = numbered_database(512, 4);
+    let mut pager = open(&vfs);
+    assert_eq!(pager.counters(), CacheCounters::default());
+    pager.begin_read().unwrap();
+    marks(&mut pager);
+    let read = CacheCounters { pages_found: 0, pages_read: 4, pages_written: 0, pages_held: 4 };
+    assert_eq!(pager.counters(), read);
+    marks(&mut pager);
+    assert_eq!(pager.counters(), CacheCounters { pages_found: 4, ..read });
+    // Over a journal each commit writes page 1 too.
+    commit(&mut pager, &[(2, 20)]).unwrap();
+    assert_eq!((pager.counters().pages_read, pager.counters().pages_written), (4, 2));
+    pager.end_read().unwrap();
+    assert_eq!(pager.counters().pages_held, 4);
+
+    // A cache of one page writes each change before the next, and reads what it dropped again.
+    let mut pager = open_with(vfs, OpenMode::ReadWrite, PagerSettings { cache_limit: 1, ..PagerSettings::default() });
+    pager.begin_write(WriteIntent::Reserved).unwrap();
+    for number in [2, 3, 2] {
+        fill(&mut pager, number, 90);
+    }
+    assert_eq!((pager.counters().pages_written, pager.counters().pages_held), (2, 1));
 }
 
 fn check_errors() {
@@ -321,6 +471,8 @@ fn check_errors() {
     assert_eq!(format!("{}", PagerError::NoSuchPage { page: page(7) }), "the database has no page 7");
     let messages = [
         (PagerError::Busy, "the database is locked"),
+        (PagerError::Interrupted, "interrupted"),
+        (PagerError::WalNeedsPath, "a database without a path cannot be in WAL mode"),
         (PagerError::RollbackLost, "the changes of the transaction could not be undone"),
         (PagerError::UnknownSuperJournal, "the journal names a super-journal that is not UTF-8"),
         (PagerError::WalNeedsWrite, "the database is in WAL mode, which has to write also for a read"),
@@ -342,6 +494,8 @@ fn check_laws() {
     assert!(lawful::holds_laws(&Synchronous::Off, &Synchronous::Off, &Synchronous::Extra));
     assert!(lawful::holds_laws(&WriteIntent::Reserved, &WriteIntent::Reserved, &WriteIntent::Exclusive));
     assert!(lawful::holds_laws(&TransactionState::None, &TransactionState::None, &TransactionState::Write));
+    let counters = CacheCounters::default();
+    assert!(lawful::holds_laws(&counters, &counters, &CacheCounters { pages_held: 1, ..counters }));
     let settings = PagerSettings::default();
     let options = PagerOptions { access: OpenMode::ReadOnly, settings };
     let other_settings = PagerSettings { cache_limit: 501, ..settings };

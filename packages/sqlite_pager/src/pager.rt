@@ -8,15 +8,16 @@ use rattlebell__sqlite_format::{
 use rattlebell__sqlite_vfs::SharedVfs;
 use rattlebell__sqlite_wal::{CheckpointMode, CheckpointOutcome};
 
-use crate::core::busy_delay::BusyDelay;
 use crate::core::database_state::{is_converted, is_writable};
-use crate::core::page_cache::PageImage;
+use crate::core::page_cache::{CacheCounters, PageImage};
 use crate::database_file::DatabaseFile;
 use crate::error::PagerError;
+use crate::file_lock::LockLevel;
 use crate::journal_commit::JournalCommit;
 use crate::log_commit::LogCommit;
 use crate::options::{PagerOptions, PagerSettings};
 use crate::page_store::PageStore;
+use crate::waiting::{LockDelay, Waiting};
 use crate::write_transaction::{AtomicCommit, WriteTransaction};
 
 /// Which lock a write transaction takes at its begin.
@@ -31,7 +32,8 @@ pub enum WriteIntent {
 /// Which transaction is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TransactionState {
-    /// None, so the pager holds no lock, but for the exclusive one it keeps in WAL mode.
+    /// None, so the pager holds no lock, but for the exclusive one it keeps in WAL mode and those that stay with
+    /// `PagerSettings::keeps_lock`.
     None,
     /// One that reads: no other program changes the database until its end.
     Read,
@@ -58,14 +60,29 @@ enum Transaction {
 pub struct Pager {
     pages: PageStore,
     transaction: Transaction,
+    waiting: Waiting,
 }
 
 impl Pager {
     /// Opens the database at `path` without a look at its content, which the first `begin_read` checks. A missing file
     /// is created only with `OpenMode::ReadWriteCreate` and is an empty database.
     pub fn open(vfs: SharedVfs, path: &str, options: PagerOptions) -> Result<Pager, PagerError> {
-        let file = DatabaseFile::open(vfs, path, options.access)?;
-        Ok(Pager { pages: PageStore::new(file, options.settings), transaction: Transaction::None })
+        Ok(Pager::on(DatabaseFile::open(vfs, path, options.access)?, options.settings))
+    }
+
+    /// Opens an empty database over a new file of `Vfs::open_temporary`, which no path names and which goes with the
+    /// pager.
+    ///
+    /// Nothing can lie beside such a file, and nothing of it outlives a crash. So here and in `change_settings` every
+    /// journal mode but `JournalMode::Off` counts as `JournalMode::Memory` and every `synchronous` as
+    /// `Synchronous::Off`, which `settings` then tells, and it cannot be put into WAL mode.
+    pub fn open_temporary(vfs: SharedVfs, settings: PagerSettings) -> Result<Pager, PagerError> {
+        Ok(Pager::on(DatabaseFile::open_temporary(vfs)?, settings))
+    }
+
+    fn on(file: DatabaseFile, settings: PagerSettings) -> Pager {
+        let pages = PageStore::new(file, settings);
+        Pager { pages, transaction: Transaction::None, waiting: Waiting::default() }
     }
 
     /// The settings in force.
@@ -74,9 +91,34 @@ impl Pager {
     }
 
     /// Changes the settings. An open write transaction keeps its journal mode, its `synchronous`, and its
-    /// `auto_checkpoint_frames`, and the new ones hold from the next.
+    /// `auto_checkpoint_frames`, and the new ones hold from the next. The others hold at once.
     pub fn change_settings(&mut self, change: impl FnOnce(&mut PagerSettings)) {
-        change(&mut self.pages.settings);
+        self.pages.change_settings(change);
+    }
+
+    /// Sets how each later call waits for the locks of other programs. A new pager does not wait.
+    pub fn set_waiting(&mut self, waiting: Waiting) {
+        self.waiting = waiting;
+    }
+
+    /// A number that stays as long as nobody but this pager changes the database, also over its own commits, as
+    /// `PRAGMA data_version` has it. The begin of a transaction finds the changes of others and gives it another value.
+    ///
+    /// It also changes where nothing can tell: with the begin that opens the log, unless that is the first one of the
+    /// pager, and where a commit that failed stands all the same.
+    pub fn data_version(&self) -> u32 {
+        self.pages.data_version()
+    }
+
+    /// What the cache did since the open, and what it holds now.
+    pub fn counters(&self) -> CacheCounters {
+        self.pages.counters()
+    }
+
+    /// The committed frames of the write-ahead log, also those a checkpoint has copied, or `None` while no log is open:
+    /// outside of WAL mode, and in it before the first transaction.
+    pub fn log_frame_count(&self) -> Option<u32> {
+        self.pages.file.log_frame_count()
     }
 
     /// Which transaction is open.
@@ -122,9 +164,10 @@ impl Pager {
         match self.transaction {
             Transaction::None => self.begin(Some(intent)),
             Transaction::Read => {
+                let kept = self.pages.lock_to_keep();
                 let answer = self.try_begin_write(intent, &mut delay);
                 if answer.is_err() {
-                    self.pages.file.fall_to_shared()?;
+                    self.pages.fall_back_to_read(kept)?;
                 }
                 answer
             }
@@ -137,7 +180,7 @@ impl Pager {
 
     /// Makes the changes of the write transaction durable, as far as `synchronous` asks for it, and goes on with the
     /// transaction that reads. Its savepoints close. After an error the transaction is still open; a `PagerError::Busy`
-    /// leaves it whole for another try, and after any other only a rollback goes on.
+    /// or `PagerError::Interrupted` leaves it whole for another try, and after any other only a rollback goes on.
     ///
     /// The header counts every commit over the rollback journal, but in WAL mode only one that changed page 1 or the
     /// page count. With `Synchronous::Normal` a commit in WAL mode is durable from the next checkpoint on.
@@ -167,8 +210,8 @@ impl Pager {
         answer.and(left)
     }
 
-    /// Ends the transaction that reads, and gives up every lock outside of WAL mode. A write transaction is rolled back
-    /// first.
+    /// Ends the transaction that reads, and gives up every lock outside of WAL mode, unless the settings keep it. A
+    /// write transaction is rolled back first.
     pub fn end_read(&mut self) -> Result<(), PagerError> {
         let answer = self.rollback();
         match self.transaction {
@@ -251,8 +294,12 @@ impl Pager {
     /// Puts the database into WAL mode, or back to the rollback journal, for every program that opens it from now on.
     /// It waits for the locks of others as a transaction does. After an error the database is in one of the two modes,
     /// and whole. An empty database is `PagerError::Empty`, since it has no header to hold the mode: create it first.
+    /// WAL mode on one without a path is `PagerError::WalNeedsPath`.
     pub fn convert_to(&mut self, version: FormatVersion) -> Result<(), PagerError> {
         self.require_no_transaction()?;
+        if self.pages.file.is_temporary() && version == FormatVersion::WriteAheadLog {
+            return Err(PagerError::WalNeedsPath);
+        }
         self.begin_write(WriteIntent::Reserved)?;
         let answer = self.convert(version);
         answer.and(self.end_read())
@@ -300,22 +347,23 @@ impl Pager {
     }
 
     /// Begins from no transaction and no lock, and waits for the locks of others as `sqlite3BtreeBeginTrans` of
-    /// `btree.c` does: it gives up every lock before it sleeps, so that no two programs wait for each other.
+    /// `btree.c` does: it gives up every lock the try took before it sleeps, so that no two programs wait for each
+    /// other, unless each keeps one from an earlier transaction.
     fn begin(&mut self, intent: Option<WriteIntent>) -> Result<(), PagerError> {
         let mut delay = self.new_delay();
+        let kept = self.pages.lock_to_keep();
         loop {
             let Err(error) = self.try_begin(intent, &mut delay) else { return Ok(()) };
             // The first error counts; what stays locked is given up with the next try or with the file.
-            let _ = self.leave();
+            let _ = self.leave_with(kept);
             if error != PagerError::Busy {
                 return Err(error);
             }
-            let Some(milliseconds) = delay.next_delay_milliseconds() else { return Err(PagerError::Busy) };
-            self.pages.file.sleep(milliseconds);
+            self.pages.file.pause(&mut delay)?;
         }
     }
 
-    fn try_begin(&mut self, intent: Option<WriteIntent>, delay: &mut BusyDelay) -> Result<(), PagerError> {
+    fn try_begin(&mut self, intent: Option<WriteIntent>, delay: &mut LockDelay) -> Result<(), PagerError> {
         if !self.pages.file.try_share()? {
             return Err(PagerError::Busy);
         }
@@ -327,7 +375,7 @@ impl Pager {
         }
     }
 
-    fn try_begin_write(&mut self, intent: WriteIntent, delay: &mut BusyDelay) -> Result<(), PagerError> {
+    fn try_begin_write(&mut self, intent: WriteIntent, delay: &mut LockDelay) -> Result<(), PagerError> {
         if self.header()?.is_some_and(|header| !is_writable(&header)) {
             return Err(PagerError::ReadOnly);
         }
@@ -357,13 +405,18 @@ impl Pager {
     /// that, because the changes are committed or undone by now.
     fn finish_write(&mut self) {
         self.transaction = Transaction::Read;
-        let _ = self.pages.file.fall_to_shared();
+        let _ = self.pages.fall_back_to_read(self.pages.lock_to_keep());
     }
 
-    /// Leaves the transaction, whatever it was, with every lock but the one an open log needs.
+    /// Leaves the transaction, whatever it was, with every lock but one that an open log or the settings keep.
     fn leave(&mut self) -> Result<(), PagerError> {
+        self.leave_with(self.pages.lock_to_keep())
+    }
+
+    /// Leaves the transaction, whatever it was, and goes back to the lock `kept`, but for the one an open log needs.
+    fn leave_with(&mut self, kept: LockLevel) -> Result<(), PagerError> {
         self.transaction = Transaction::None;
-        self.pages.end()
+        self.pages.end(kept)
     }
 
     fn require_no_transaction(&self) -> Result<(), PagerError> {
@@ -373,8 +426,8 @@ impl Pager {
         }
     }
 
-    fn new_delay(&self) -> BusyDelay {
-        BusyDelay::new(self.pages.settings.busy_timeout_milliseconds)
+    fn new_delay(&self) -> LockDelay {
+        LockDelay::new(&self.waiting)
     }
 }
 
