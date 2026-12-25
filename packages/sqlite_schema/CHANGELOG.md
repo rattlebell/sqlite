@@ -84,6 +84,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `BoundExpression::compared`, `binary`, and `joined`, `RowField::of`, and `SourceName::of` are public.
   - `BoundStatement::Vacuum` has the field `copy`, the `DatabaseChange` of the new database, and `DataWork` has the
     variant `CopyTable`. VACUUM refuses a schema with a row that does not stand for the object of its name.
+  - `BoundAssignment::value` is an `AssignedValue`: `Given` with the expression that stood there, or `Default` where a
+    foreign key sets the DEFAULT of its column, which stands in the `BoundTable` of the target and was copied for each
+    key.
 
 ### Features
 

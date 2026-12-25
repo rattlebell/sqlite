@@ -131,6 +131,9 @@ What a planner does with a bound statement:
   place (`moves_row`), whether all of it is written again for a foreign key (`rewrites_for_keys`), whether an expression
   over the row names what changes, such as a CHECK constraint, also one that is `Refused` (`is_named_by`), and whether
   the entry in an index is written again (`touches`).
+- `BoundAssignment::value` is an `AssignedValue`: an expression that is `Given`, or `Default`, by which SET DEFAULT of a
+  foreign key names the DEFAULT of its column. That stands once, in the `BoundTable` of the target, however many keys
+  set it.
 - `BoundInsert::transfer` is a `RowTransfer` where `INSERT INTO … SELECT * FROM …` can copy the rows of a table as they
   are: the source, the `IndexPosition` of its index for each one of the target, and whether the target has to be empty
   for it. Where it has not, SQLite reads nothing else of the statement, so its HAVING and its ON CONFLICT clauses are
