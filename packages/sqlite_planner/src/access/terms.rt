@@ -2,26 +2,19 @@
 
 //! What the terms of WHERE offer. `whereexpr.c`.
 
+use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_functions::Stability;
-use rattlebell__sqlite_schema::{BoundColumn, BoundExpression, BoundExpressionKind, RowField, RowReference, SourceId};
+use rattlebell__sqlite_schema::{
+    BoundColumn, BoundExpression, BoundExpressionKind, BoundTable, Likeness, RowField, RowReference, SourceId,
+    TreePartMut, MAXIMUM_SIZE,
+};
 use rattlebell__sqlite_vm::{BinaryOperator, Comparison};
 
-/// The conditions that hold together where `filter` does, in their order. Of an OR that a constant decides, only the
-/// part that counts is left. `sqlite3WhereSplit`, and `exprAnalyze` with `sqlite3ExprSimplifiedAndOr`.
-pub(crate) fn split_conjuncts(filter: &BoundExpression) -> Vec<&BoundExpression> {
-    let mut terms = Vec::new();
-    let mut open = vec![filter];
-    while let Some(expression) = open.pop() {
-        let term = expression.without_marks();
-        match &term.kind {
-            BoundExpressionKind::Binary { operator: BinaryOperator::And, left, right } => {
-                open.push(right);
-                open.push(left);
-            }
-            _ => terms.push(term.computed_part().without_marks()),
-        }
-    }
-    terms
+/// The conditions that hold together where `filter` does, in their order and to be changed where they stand. Of an OR
+/// that a constant decides, only the part that counts is left. `sqlite3WhereSplit`, and `exprAnalyze` with
+/// `sqlite3ExprSimplifiedAndOr`.
+pub(crate) fn split_conjuncts(filter: &mut BoundExpression) -> Vec<&mut BoundExpression> {
+    operands_of(filter, BinaryOperator::And).into_iter().filter_map(reduce_or).collect()
 }
 
 /// Whether the value of an expression can differ between the rows of a source. `sqlite3WhereExprUsage`.
@@ -57,10 +50,201 @@ pub(crate) fn rowid_lookup(term: &BoundExpression, source: SourceId) -> Option<&
         .map(|(_, other)| other)
 }
 
-fn is_rowid(mut expression: &BoundExpression, source: SourceId) -> bool {
+/// Whether a term asks for NULL what is never NULL in a row of a table, such as its rowid, a column that is NOT NULL,
+/// or a number. It holds for no row then, which SQLite knows before the first loop. `exprAnalyze` with
+/// `sqlite3ExprCanBeNull`.
+pub(crate) fn is_vain_null_test(term: &BoundExpression, source: SourceId, table: &BoundTable) -> bool {
+    let BoundExpressionKind::NullTest { operand, is_negated: false } = &term.kind else { return false };
+    let is_nullable =
+        |column: &BoundColumn| column.row != RowReference::Source(source) || table.table.can_be_null(column.field);
+    !without_collation(operand).can_be_null(is_nullable)
+}
+
+/// What no row fulfils.
+pub(crate) fn never() -> BoundExpression {
+    BoundExpression::plain(BoundExpressionKind::Literal(Value::Integer(0)))
+}
+
+/// Makes the vain NULL tests below an OR false, wherever SQLite comes to one while it looks for an index for each side
+/// of the OR. So `computed_part` drops what stands beside such a test, and no fault of that counts.
+/// `exprAnalyzeOrTerm`.
+pub(crate) fn settle_vain_null_tests(
+    term: &mut BoundExpression,
+    source: SourceId,
+    table: &BoundTable,
+    indexed: &mut IndexedValues<'_>,
+) {
+    let is_looked_at = is_binary(term, BinaryOperator::Or)
+        && !has_collate(term)
+        && term.expressions_outside_queries().any(|(part, _)| is_vain_null_test(part, source, table));
+    if !is_looked_at {
+        return;
+    }
+    let mut alternatives = vec![term];
+    while let Some(whole) = alternatives.pop() {
+        // SQLite looks into no further side once an index can serve nothing of one.
+        let mut can_use_index = true;
+        for side in operands_of(whole, BinaryOperator::Or) {
+            if is_vain_null_test(side, source, table) {
+                *side = never();
+                can_use_index = false;
+            }
+            if !can_use_index {
+                continue;
+            }
+            can_use_index = false;
+            for part in split_conjuncts(side) {
+                if is_vain_null_test(part, source, table) {
+                    *part = never();
+                } else if is_binary(part, BinaryOperator::Or) {
+                    alternatives.push(part);
+                } else {
+                    can_use_index = can_use_index || indexed.can_serve(part);
+                }
+            }
+        }
+    }
+}
+
+/// The values of a table that SQLite looks for an index of: every column, and each expression that an index has.
+pub(crate) struct IndexedValues<'t> {
+    source: SourceId,
+    expressions: Vec<&'t BoundExpression>,
+    /// How many further expressions are compared with those of the indexes. Each term is compared with every index, so
+    /// that a long statement over many of them would take very long.
+    remaining: usize,
+}
+
+impl<'t> IndexedValues<'t> {
+    pub(crate) fn of(source: SourceId, table: &'t BoundTable) -> IndexedValues<'t> {
+        let expressions = table.indexes.iter().flat_map(|index| index.expressions.iter().flatten());
+        IndexedValues { source, expressions: expressions.collect(), remaining: MAXIMUM_SIZE as usize }
+    }
+
+    /// Whether a term has a form that an index can serve, by which SQLite goes before it asks which indexes there are.
+    /// `allowedOp` with `exprMightBeIndexed`.
+    fn can_serve(&mut self, term: &BoundExpression) -> bool {
+        match &term.kind {
+            BoundExpressionKind::Comparison(comparison) => {
+                let sides = [&comparison.left, &comparison.right];
+                match comparison.operator {
+                    Comparison::Equal | Comparison::Is => {
+                        sides.into_iter().any(|side| values_of(side).iter().any(|value| self.has(value)))
+                    }
+                    Comparison::NotEqual | Comparison::IsNot => false,
+                    Comparison::Less | Comparison::LessOrEqual | Comparison::Greater | Comparison::GreaterOrEqual => {
+                        sides.into_iter().any(|side| self.has_first(side))
+                    }
+                }
+            }
+            BoundExpressionKind::Between(between) if !between.is_negated => {
+                [&between.operand, &between.low, &between.high].into_iter().any(|side| self.has_first(side))
+            }
+            BoundExpressionKind::In(set) if !set.is_negated => {
+                values_of(&set.operand).iter().any(|value| self.has(value))
+            }
+            BoundExpressionKind::NullTest { operand, is_negated: false } => self.has(operand),
+            BoundExpressionKind::NullTest { operand, is_negated: true } => match &operand.kind {
+                BoundExpressionKind::Column(BoundColumn { row, field: RowField::Column(_) }) => {
+                    *row == RowReference::Source(self.source)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Rows are ordered by their first values above all.
+    fn has_first(&mut self, side: &BoundExpression) -> bool {
+        values_of(side).first().is_some_and(|value| self.has(value))
+    }
+
+    /// Past the bound no expression counts as that of an index, so that at worst a fault stays that SQLite passes over.
+    fn has(&mut self, value: &BoundExpression) -> bool {
+        if let BoundExpressionKind::Column(column) = &value.kind {
+            return column.row == RowReference::Source(self.source);
+        }
+        if self.expressions.is_empty() || !reads_source(value, self.source) {
+            return false;
+        }
+        let compared = value.expressions_outside_queries().count().saturating_mul(self.expressions.len());
+        let Some(remaining) = self.remaining.checked_sub(compared) else { return false };
+        self.remaining = remaining;
+        self.expressions.iter().any(|indexed| value.likeness(indexed) != Likeness::Different)
+    }
+}
+
+/// The values of a row value, or the one value that an expression is.
+fn values_of(expression: &BoundExpression) -> &[BoundExpression] {
+    match &expression.kind {
+        BoundExpressionKind::Row(values) => values,
+        _ => std::slice::from_ref(expression),
+    }
+}
+
+fn is_binary(expression: &BoundExpression, wanted: BinaryOperator) -> bool {
+    matches!(&expression.kind, BoundExpressionKind::Binary { operator, .. } if *operator == wanted)
+}
+
+/// `EP_Collate` in `sqliteInt.h`.
+fn has_collate(expression: &BoundExpression) -> bool {
+    let mut parts = expression.expressions_outside_queries();
+    parts.any(|(part, _)| matches!(part.kind, BoundExpressionKind::Collate(_)))
+}
+
+/// What an operator joins in an expression, without the marks around each, in the order of the text and to be changed
+/// where it stands. `sqlite3WhereSplit`.
+fn operands_of(whole: &mut BoundExpression, operator: BinaryOperator) -> Vec<&mut BoundExpression> {
+    let mut operands = Vec::new();
+    let mut open = vec![whole];
+    while let Some(expression) = open.pop() {
+        let Some(expression) = without_marks_mut(expression) else { continue };
+        if is_binary(expression, operator) {
+            open.extend(parts_below(expression).rev());
+        } else {
+            operands.push(expression);
+        }
+    }
+    operands
+}
+
+/// Leaves of an OR that a constant decides the part that counts, and gives what then stands there without its marks.
+/// SQLite passes over an OR with a COLLATE in it.
+fn reduce_or(mut expression: &mut BoundExpression) -> Option<&mut BoundExpression> {
+    if is_binary(expression, BinaryOperator::Or) && has_collate(expression) {
+        return Some(expression);
+    }
+    while is_binary(expression, BinaryOperator::Or) && !std::ptr::eq(&*expression, expression.computed_part()) {
+        *expression = expression.computed_part().clone();
+        expression = without_marks_mut(expression)?;
+    }
+    Some(expression)
+}
+
+/// `without_marks` of an expression, to be changed where it stands.
+fn without_marks_mut(mut expression: &mut BoundExpression) -> Option<&mut BoundExpression> {
+    while !std::ptr::eq(&*expression, expression.without_marks()) {
+        expression = parts_below(expression).next()?;
+    }
+    Some(expression)
+}
+
+fn parts_below(expression: &mut BoundExpression) -> impl DoubleEndedIterator<Item = &mut BoundExpression> {
+    expression.parts_mut().into_iter().filter_map(|part| match part {
+        TreePartMut::Expression(part) => Some(part),
+        TreePartMut::Query(_) => None,
+    })
+}
+
+fn is_rowid(expression: &BoundExpression, source: SourceId) -> bool {
+    let rowid = BoundColumn { row: RowReference::Source(source), field: RowField::Rowid };
+    matches!(&without_collation(expression).kind, BoundExpressionKind::Column(column) if *column == rowid)
+}
+
+/// `sqlite3ExprSkipCollate`.
+fn without_collation(mut expression: &BoundExpression) -> &BoundExpression {
     while let BoundExpressionKind::Collate(operand) = &expression.kind {
         expression = operand;
     }
-    let rowid = BoundColumn { row: RowReference::Source(source), field: RowField::Rowid };
-    matches!(&expression.kind, BoundExpressionKind::Column(column) if *column == rowid)
+    expression
 }

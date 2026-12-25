@@ -1,0 +1,42 @@
+import { expectAnswer } from '../../bench.mjs';
+import { expectNoDifferences } from '../../differences.mjs';
+import { findDamage, findDifferences, openPlannerSession, startDatabase } from '../../planner/sessions.mjs';
+
+// Statements that meet the lock of another connection, and once more behind it. The other one is a sqlite3 that has
+// both databases open and holds the same lock on each.
+
+const setup = ['CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE)', 'INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)'];
+
+const compareBehindLocks = async (bench) =>
+{
+  const session = await openPlannerSession(bench);
+  await startDatabase(session, { setup: setup });
+  const holder = bench.startSqlite();
+  await expectAnswer(holder, ".open test.db\nATTACH 'package.db' AS package;", '');
+  const differences = [];
+
+  const compareAll = async (statements) =>
+  {
+    differences.push(...(await findDifferences(session, statements)));
+  };
+
+  // BEGIN IMMEDIATE takes the lock of every database that is attached.
+  await expectAnswer(holder, 'BEGIN IMMEDIATE;', '');
+  const changes = ['INSERT INTO t VALUES (4, 4)', 'UPDATE t SET b = b + 10', 'DELETE FROM t'];
+  await compareAll([...changes, 'BEGIN IMMEDIATE', 'SELECT * FROM t', ...changes]);
+  await expectAnswer(holder, 'COMMIT;', '');
+  await compareAll(['INSERT INTO t VALUES (4, 4)', 'SELECT * FROM t']);
+
+  // A reader lets the others change pages in memory, but not commit them.
+  await compareAll(['BEGIN IMMEDIATE', 'DELETE FROM t NOT INDEXED WHERE b > 2']);
+  await expectAnswer(holder, 'BEGIN; SELECT count(*) FROM main.t; SELECT count(*) FROM package.t;', '4\n4');
+  await compareAll(['COMMIT', 'COMMIT', 'INSERT INTO t VALUES (5, 5)', 'SELECT * FROM t']);
+  await expectAnswer(holder, 'COMMIT;', '');
+  await compareAll(['COMMIT', 'SELECT * FROM t']);
+
+  expectNoDifferences([...differences, ...(await findDamage(session))]);
+};
+
+export const plannerLockCases = [
+  { name: 'planner: a lock of sqlite3 is busy until it is gone', run: compareBehindLocks },
+];
