@@ -4,8 +4,18 @@
 //! constraints.
 
 pub mod constraint;
+mod queue;
 
+use std::collections::BTreeSet;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::core::cell::Cell;
+use crate::core::damage::TreeDamage;
+use crate::core::node::{Node, ROOT};
+use crate::core::search::constraint::{judge_region, Constraint};
+use crate::core::search::queue::{OpenNode, Place, QueuedRegion, SearchQueue};
+use crate::core::shape::{TreeShape, MAX_CELLS, MAX_DIMENSIONS};
+use crate::core::store::{read_node, TreeStore};
 
 /// How much of a region a query asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -44,6 +54,142 @@ pub struct Judgement {
     /// How much of the region the query asks for.
     pub within: Within,
     /// The search goes on with the region that has the lowest score, and of two with the same one with the lower level.
-    /// A score below 0 counts as 0.
+    /// A score below 0 counts as 0. A NaN is neither lower nor higher than any score, so the level decides beside it.
     pub score: f64,
+}
+
+/// One search of a tree, from its begin to its end.
+///
+/// It holds the bytes of at most five nodes: of the region it goes on with, and of those next to it in the queue. Any
+/// other node is read again when its turn comes. Of a row that waits in the queue it holds the cell, and of each node
+/// it met the number, so that none is searched twice.
+///
+/// The tree can change between two rows, as a ROLLBACK TO has it. The search then goes on with the nodes it finds from
+/// there on, so it can still give a row that it met before, and can miss one that moved.
+pub struct TreeSearch {
+    shape: TreeShape,
+    constraints: Vec<Constraint>,
+    queue: SearchQueue,
+    /// The numbers of the nodes that were ever queued. Without one the search has not begun.
+    met: BTreeSet<i64>,
+}
+
+/// A cell of a node that meets the constraints.
+struct FoundCell {
+    cell: Cell,
+    index: usize,
+    judgement: Judgement,
+}
+
+impl TreeSearch {
+    /// Before the first row that meets every one of `constraints`. It reads nothing yet.
+    pub fn new(shape: TreeShape, constraints: Vec<Constraint>) -> TreeSearch {
+        TreeSearch { shape, constraints, queue: SearchQueue::new(), met: BTreeSet::new() }
+    }
+
+    /// The row it stands at: none before the first one, behind the last one, and after an error.
+    pub fn cell(&self) -> Option<&Cell> {
+        match self.queue.first() {
+            Some(QueuedRegion { place: Place::Row(cell), .. }) => Some(cell),
+            _ => None,
+        }
+    }
+
+    /// Goes on to the next row, and answers whether there is one. `judge` gets the place of a `Constraint::Judged` or a
+    /// `Constraint::Geometry` among the constraints and the region to judge. After an error it tries again where that
+    /// happened. `rtreeStepToLeaf` in `rtree.c`.
+    pub fn next<Store: TreeStore>(
+        &mut self,
+        store: &mut Store,
+        judge: &mut dyn FnMut(usize, &Region<'_>) -> Result<Judgement, Store::Error>,
+    ) -> Result<bool, Store::Error> {
+        if self.met.is_empty() {
+            self.begin(store)?;
+        } else if self.cell().is_some() {
+            self.queue.pop();
+        }
+        while let Some(QueuedRegion { level, judgement, place: Place::Node(open) }) = self.queue.first_mut() {
+            let (level, judgement, number, next_cell) = (*level, *judgement, open.number, open.next_cell);
+            let node = match open.held.take() {
+                Some(node) => node,
+                None => read_searched_node(store, self.shape, number)?,
+            };
+            let Some(found) = self.find_cell(&node, next_cell, level - 1, judgement, judge)? else {
+                self.queue.pop();
+                continue;
+            };
+            let place = if level == 1 {
+                Place::Row(found.cell)
+            } else if self.met.insert(found.cell.id) {
+                Place::Node(OpenNode { number: found.cell.id, next_cell: 0, held: None })
+            } else {
+                return Err(TreeDamage::SharedNode.into());
+            };
+            // A node leaves the queue before its last cell comes in, which decides the order of equal scores.
+            let next_cell = found.index + 1;
+            if next_cell >= node.cell_count() {
+                self.queue.pop();
+            } else if let Some(region) = self.queue.first_mut() {
+                region.place = Place::Node(OpenNode { number, next_cell, held: Some(node) });
+            }
+            self.queue.push(QueuedRegion { level: level - 1, judgement: found.judgement, place });
+        }
+        Ok(self.cell().is_some())
+    }
+
+    /// Queues the first node, which no constraint judges. `rtreeFilter`.
+    fn begin<Store: TreeStore>(&mut self, store: &mut Store) -> Result<(), Store::Error> {
+        let root = read_searched_node(store, self.shape, ROOT)?;
+        let level = root.depth()? + 1;
+        self.met.insert(ROOT);
+        self.queue.push(QueuedRegion {
+            level,
+            judgement: Judgement { within: Within::Partly, score: 0.0 },
+            place: Place::Node(OpenNode { number: ROOT, next_cell: 0, held: Some(root) }),
+        });
+        Ok(())
+    }
+
+    /// The first cell of `node` from `first_cell` on that meets the constraints. Its cells stand on `level`, and the
+    /// constraints made `parent` of the node.
+    fn find_cell<Error>(
+        &self,
+        node: &Node,
+        first_cell: usize,
+        level: usize,
+        parent: Judgement,
+        judge: &mut dyn FnMut(usize, &Region<'_>) -> Result<Judgement, Error>,
+    ) -> Result<Option<FoundCell>, Error> {
+        let mut coordinates = [0.0; 2 * MAX_DIMENSIONS];
+        let queued = self.queue.counts();
+        for index in first_cell..node.cell_count() {
+            let cell = node.cell(index);
+            for (place, coordinate) in coordinates.iter_mut().zip(cell.bounds.coordinates(&self.shape)) {
+                *place = coordinate.to_f64(self.shape.kind());
+            }
+            let region = Region {
+                coordinates: &coordinates[..self.shape.coordinate_count()],
+                level,
+                highest_level: queued.len() - 1,
+                rowid: (level == 0).then_some(cell.id),
+                parent_score: parent.score,
+                parent_within: parent.within,
+                queued,
+            };
+            if let Some(judgement) = judge_region(&self.constraints, &region, judge)? {
+                return Ok(Some(FoundCell { cell, index, judgement }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The node with this number, with what `rtreeStepToLeaf` asks of one.
+fn read_searched_node<Store: TreeStore>(
+    store: &mut Store,
+    shape: TreeShape,
+    number: i64,
+) -> Result<Node, Store::Error> {
+    let node = read_node(store, shape, number)?;
+    if node.cell_count() > MAX_CELLS { Err(TreeDamage::CellCount.into()) } else { Ok(node) }
 }
