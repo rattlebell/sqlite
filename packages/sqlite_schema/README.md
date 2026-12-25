@@ -226,8 +226,6 @@ parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it ha
 
 What a connection has to bring:
 
-- **`match`.** The registry of `sqlite_functions` does not have it. SQLite puts a function in its place that fails when
-  it runs, so the connection registers one, or `a MATCH b` is `no such function: match`.
 - **`SchemaSettings::defers_foreign_keys`** follows `PRAGMA defer_foreign_keys`, and each COMMIT and ROLLBACK turns it
   off.
 - **The encoding of an attached database** has to be that of the main one; `sqlite_vm` refuses the others.
@@ -387,7 +385,7 @@ limit. Beside them:
 - **VACUUM** runs no text of the schema anew. So it goes on where SQLite fails at a function or at the collation of a
   column that is gone, keeps each text as it is, and asks the authorizer for nothing. It refuses a schema that somebody
   wrote to where a row does not stand for the table or the index of its name, and SQLite can lose such a table.
-- **`match`, `regexp`, and the functions SQLite has for its own tests** are the affair of the registry.
+- **`regexp` and the functions SQLite has for its own tests** are the affair of the registry.
 
 ## License
 

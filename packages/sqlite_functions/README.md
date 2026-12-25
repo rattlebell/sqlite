@@ -39,15 +39,21 @@ assert!(registry.find("upper", 1).is_ok());
 
 ## API
 
-- `FunctionRegistry::new(FunctionSettings)` holds every built-in function. `find(name, argument_count)` is the function
-  a call means, else a `LookupError`. `register(Origin, FunctionDefinition)` adds one and gives back the one it takes
-  the place of, `remove` takes one of the application out, and `functions` lists all of them.
+- `FunctionRegistry::new(FunctionSettings)` holds every built-in function, and `match` as one of the application, as
+  SQLite has it on each connection. `find(name, argument_count)` is the function a call means, else a `LookupError`.
+  `register(Origin, FunctionDefinition)` adds one and gives back the one it takes the place of, `remove` takes one of
+  the application out, and `functions` lists all of them. `overload(name, ArgumentCount)` is for a name that only a
+  virtual table gives a meaning, as `sqlite3_overload_function` is: it adds a function of the application whose calls
+  fail with `unable to use function <name> in the requested context`. It leaves the registry alone where a function is
+  there already: for `Exactly` one that answers a call with that number of arguments, also one that takes any number,
+  and for `AtLeast` only one with the same `ArgumentCount`.
 - `FunctionSettings`: the `TimeZone` for `localtime` and `utc`, the `LikeSettings`, the most memory an accumulator may
   hold, and the options `sqlite_compileoption_get` lists.
 - `FunctionDefinition`: a name, an `ArgumentCount`, an `Implementation`, and `FunctionProperties`. `scalar` makes one
   from a closure, `aggregate` one from a closure that begins a `WindowAccumulator`, which serves a group and the frame
   of a window alike, and `new` one from any `Implementation`, whose functions are closures of the types of `sqlite_vm`.
-  None of them knows its name: the planner gives that of the definition to the builder of a program.
+  None of them knows its name: the planner gives that of the definition, which has it in lower case, to the builder of
+  a program.
 - `FunctionProperties`: the `Stability` (whether it is deterministic), the `Trust` (innocuous, or for direct use only),
   which is that of `sqlite_vm`, and whether it uses a collation and reads or gives a subtype. The default is what
   `sqlite3_create_function` gives a function without a flag.
@@ -60,6 +66,7 @@ assert!(registry.find("upper", 1).is_ok());
     and `lag`.
 - `like_functions` and `glob_function` make these functions again for other `LikeSettings`.
 - `TimeZone` is the trait of the local time, and `Utc` the zone without an offset.
+- `SOURCE_ID` is the check-in of SQLite this package follows, which `sqlite3_sourceid` gives.
 - For a package that adds functions SQLite has built in, such as those of JSON: `FunctionProperties::BUILT_IN` are the
   properties of most of them. `argument` gives an argument of a call, `utf8_text_of` reads a value as a text in UTF-8,
   and `c_text_argument` an argument so up to its first NUL, as `until_nul` cuts any text. `text_value` and `blob_value`
@@ -205,7 +212,7 @@ Hostile input is an error, never a panic:
 - `load_extension`, since an extension is a library of C.
 - `soundex` and `sqlite_offset`, which SQLite has only if it is built with an option, and `sqlite_log`, since there is
   no log.
-- The functions of SQLite for its own tests, and `match`, which only a virtual table gives a meaning.
+- The functions of SQLite for its own tests.
 - WITHIN GROUP, an option of the build that the parser of `sqlite_syntax` leaves out too.
 - The JSON functions, which come as `sqlite_json` over the same registry.
 

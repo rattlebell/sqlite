@@ -17,14 +17,17 @@ const DETERMINISTIC_FLAG = 0x800;
 // compared there.
 const dropGatheringStability = (description) =>
 {
-  const [name, kind, flags] = description.split(':');
+  const [name, kind, flags, builtin] = description.split(':');
 
-  return kind === 'w' ? `${name}:${kind}:${Number(flags) & ~DETERMINISTIC_FLAG}` : description;
+  return kind === 'w' ? `${name}:${kind}:${Number(flags) & ~DETERMINISTIC_FLAG}:${builtin}` : description;
 };
 
+// SQLite registers match on each connection, as an application would, so it is not marked as built in. The shell
+// registers functions of its own in the same way, which no package has.
 const loadSqliteFunctions = async (sqlite) =>
 {
-  const sql = "SELECT name || '/' || narg || ':' || type || ':' || flags FROM pragma_function_list WHERE builtin;";
+  const descriptionSql = "name || '/' || narg || ':' || type || ':' || flags || ':' || builtin";
+  const sql = `SELECT ${descriptionSql} FROM pragma_function_list WHERE builtin OR name = 'match';`;
 
   return (await sqlite.ask(sql)).split('\n').filter((description) => !isLeftOut(description));
 };
