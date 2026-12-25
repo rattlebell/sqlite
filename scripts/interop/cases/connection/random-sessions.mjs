@@ -1,7 +1,7 @@
 import { createSessionCases } from '../../planner/random-sessions.mjs';
-import { rowProgramSessionKind } from '../planner/row-program-sessions.mjs';
-import { schemaChangeSessionKind } from '../planner/schema-changes.mjs';
-import { statementSessionKinds } from '../planner/statements.mjs';
+import { rowProgramSessionKind } from '../../planner/row-program-sessions.mjs';
+import { schemaChangeSessionKind } from '../../planner/schema-change-sessions.mjs';
+import { statementSessionKinds } from '../../planner/statement-sessions.mjs';
 
 // The random sessions of the planner through the connection, over fewer databases and from seeds of their own. Whatever
 // the two do in another way stands between a statement and its program: which schema counts, what is kept of it, and

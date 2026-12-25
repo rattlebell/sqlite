@@ -1,15 +1,9 @@
 import { buildCall, createFunctionCases } from '../../functions.mjs';
-import { buildJsonb, damageJsonb, firstBytes, pickJsonbWord } from '../../json.mjs';
+import { firstBytes, pickJsonbWord } from '../../json.mjs';
+import { pickReadingCall } from '../../json/reading-calls.mjs';
+import { pickDamagedWord } from '../../json/words.mjs';
 import { buildJsonTopic, over } from '../../random-calls.mjs';
-import { encodeBlob, encodeText } from '../../values.mjs';
-import { pickReadingCall } from './reading.mjs';
-
-export const pickDamagedWord = (random) =>
-{
-  const damaged = damageJsonb(random, buildJsonb(random));
-
-  return encodeBlob(damaged.length > 0 && random.pickBelow(3) === 0 ? damageJsonb(random, damaged) : damaged);
-};
+import { encodeText } from '../../values.mjs';
 
 // Every blob of one byte, and each first byte with some bytes behind it that could be a payload.
 const buildShortQuestions = (_, encoding) =>

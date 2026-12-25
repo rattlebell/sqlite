@@ -1,4 +1,5 @@
 import { expectAnswer, loadPagerPages } from './bench.mjs';
+import { buildNumbers } from './planner/sql-parts.mjs';
 
 // The start of each body, which the pager can change in place, in the table and in its index alike. Every text that
 // takes its place is as long.
@@ -11,8 +12,7 @@ export const createNotes = async (sqlite) =>
   const sql = [
     'CREATE TABLE note(id INTEGER PRIMARY KEY, body);',
     'CREATE INDEX note_body ON note(body, id);',
-    'WITH RECURSIVE number(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM number WHERE i < 200)',
-    `INSERT INTO note SELECT i, '${OLD_TEXT}' || hex(zeroblob(200)) FROM number;`,
+    `${buildNumbers(200)} INSERT INTO note SELECT i, '${OLD_TEXT}' || hex(zeroblob(200)) FROM n;`,
     'DELETE FROM note WHERE id > 180;',
   ];
   await expectAnswer(sqlite, sql.join(' '), '');
