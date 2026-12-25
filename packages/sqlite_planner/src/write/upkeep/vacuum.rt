@@ -1,0 +1,77 @@
+#![dialect(Rust)]
+
+//! The program that fills the new database of VACUUM. `sqlite3RunVacuum` in `vacuum.c`.
+
+use rattlebell__sqlite_vm::{Affinity, Comparison, DatabaseId, HeaderField, Instruction};
+
+use crate::error::PlanError;
+use crate::plan::upkeep::DatabaseCopyPlan;
+use crate::write::key::TableRoots;
+use crate::write::routine::RoutineWriter;
+use crate::write::upkeep::schema::{column_in, COLUMN_COUNT, ROOT_COLUMN, TYPE_COLUMN};
+
+impl RoutineWriter<'_> {
+    /// Makes every object with a tree, then the rows in them, and then what has none.
+    pub(crate) fn write_database_copy(&mut self, copy: &DatabaseCopyPlan) -> Result<(), PlanError> {
+        let parts = self.parts_of_copies(&copy.tables);
+        self.statement.definitions.count_change_parts(parts)?;
+        let new_roots = self.write_schema_change(&copy.schema)?;
+        for table in &copy.tables {
+            let indexes = table.indexes.iter().map(|tree| new_roots.of(*tree)).collect::<Result<Vec<_>, _>>()?;
+            let roots = TableRoots::Made { rows: new_roots.of(table.tree)?, indexes: &indexes };
+            self.write_copied_rows(&table.insert, roots)?;
+        }
+        self.copy_treeless_rows(copy.source, copy.schema.database)?;
+        self.copy_header(copy.source, copy.schema.database);
+        Ok(())
+    }
+
+    /// Copies the rows of the schema table that stand for a view, a trigger, or a virtual table, as they are when the
+    /// program runs.
+    fn copy_treeless_rows(&mut self, from: DatabaseId, into: DatabaseId) -> Result<(), PlanError> {
+        let (from, into) = (self.cursor_on_schema(from), self.cursor_on_schema(into));
+        let words = self.code.registers(3);
+        let (view, trigger, table) = (column_in(words, 0)?, column_in(words, 1)?, column_in(words, 2)?);
+        for (word, register) in [("view", view), ("trigger", trigger), ("table", table)] {
+            self.write_text(Some(word.as_bytes()), register)?;
+        }
+        let no_root = self.load_integer(0);
+        self.walk(from.into(), |writer, labels| {
+            let values = writer.read_columns(from.into(), 0..COLUMN_COUNT)?;
+            // Those of the columns of the schema table. The comparisons ask for the same conversion as the new row.
+            let affinities = vec![Affinity::Text, Affinity::Text, Affinity::Text, Affinity::Integer, Affinity::Text];
+            writer.code.push(Instruction::ApplyAffinity { registers: values, affinities });
+            let (kind, root) = (column_in(values, TYPE_COLUMN)?, column_in(values, ROOT_COLUMN)?);
+            let is_copied = writer.code.label();
+            for word in [view, trigger] {
+                writer.jump_by_registers(Comparison::Equal, kind, word, false, is_copied);
+            }
+            writer.jump_by_registers(Comparison::NotEqual, kind, table, true, labels.next_row);
+            writer.jump_by_registers(Comparison::NotEqual, root, no_root, true, labels.next_row);
+            writer.code.place(is_copied);
+            let (rowid, record) = (writer.new_schema_rowid(into), writer.code.register());
+            writer.code.push(Instruction::MakeRecord { values, affinities: None, into: record });
+            // SQLite copies these rows by an INSERT, so `last_insert_rowid()` gives the last of them.
+            let (is_counted, is_last_rowid) = (false, true);
+            writer.code.push(Instruction::InsertRow { cursor: into, rowid, record, is_counted, is_last_rowid });
+            Ok(())
+        })
+    }
+
+    /// Copies what the header holds for the user. The schema cookie goes on, so that each connection reads the schema
+    /// anew: every root is another one. `aCopy` in `sqlite3RunVacuum`, whose text encoding is that of the new file
+    /// already.
+    fn copy_header(&mut self, from: DatabaseId, into: DatabaseId) {
+        for (field, amount) in [
+            (HeaderField::SchemaCookie, 1),
+            (HeaderField::DefaultCacheSize, 0),
+            (HeaderField::UserVersion, 0),
+            (HeaderField::ApplicationId, 0),
+        ] {
+            let value = self.code.register();
+            self.code.push(Instruction::ReadHeader { database: from, field, into: value });
+            self.code.push(Instruction::AddTo { register: value, amount });
+            self.code.push(Instruction::WriteHeader { database: into, field, value });
+        }
+    }
+}

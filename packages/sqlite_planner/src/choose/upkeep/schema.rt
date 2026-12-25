@@ -36,6 +36,19 @@ impl Chooser<'_> {
 
     /// The change of the schema of one database.
     pub(crate) fn database_change(&mut self, change: &DatabaseChange) -> Result<DatabaseChangePlan, PlanError> {
+        let mut steps = self.schema_steps(change)?;
+        let module_call = change.module_call.clone();
+        // `xCreate` finds the new schema, and `xRename` runs statements that write a cookie of their own.
+        let is_called_last = module_call.as_ref().is_some_and(|call| call.work == ModuleWork::Create);
+        let module_step = module_call.map(SchemaStep::CallModule);
+        let cookie_step = Some(SchemaStep::WriteCookie(change.cookie));
+        let ending = if is_called_last { [cookie_step, module_step] } else { [module_step, cookie_step] };
+        steps.extend(ending.into_iter().flatten());
+        Ok(DatabaseChangePlan { database: change.database, steps })
+    }
+
+    /// All of a change but what tells others of it: the module and the schema cookie.
+    pub(crate) fn schema_steps(&mut self, change: &DatabaseChange) -> Result<Vec<SchemaStep>, PlanError> {
         let mut steps = Vec::new();
         steps.extend(change.unwritten_table.map(SchemaStep::RequireNoWriter));
         if change.is_only_statement {
@@ -57,20 +70,12 @@ impl Chooser<'_> {
                 }
                 // `add_objects` has them, each behind its tree.
                 DataWork::FillIndex { .. } | DataWork::FillTable { .. } => {}
-                // VACUUM alone has it.
-                DataWork::CopyTable { .. } => return Err(PlanErrorKind::Inconsistent.into()),
+                // VACUUM alone has it, and `database_copy` puts the rows behind all of these steps.
+                DataWork::CopyTable { .. } => {}
             }
         }
         steps.extend(change.dropped_trees.iter().copied().map(SchemaStep::DropTree));
-
-        let module_call = change.module_call.clone();
-        // `xCreate` finds the new schema, and `xRename` runs statements that write a cookie of their own.
-        let is_called_last = module_call.as_ref().is_some_and(|call| call.work == ModuleWork::Create);
-        let module_step = module_call.map(SchemaStep::CallModule);
-        let cookie_step = Some(SchemaStep::WriteCookie(change.cookie));
-        let ending = if is_called_last { [cookie_step, module_step] } else { [module_step, cookie_step] };
-        steps.extend(ending.into_iter().flatten());
-        Ok(DatabaseChangePlan { database: change.database, steps })
+        Ok(steps)
     }
 
     /// How the rows that no row may be like are found. The queries over `sqlite_fail` in `alter.c`.
@@ -148,17 +153,21 @@ impl Chooser<'_> {
     }
 
     /// Each new object with its tree and what goes in there. The row of a table or a view holds its place from the
-    /// start, and is written once all that belongs to the object is there. `sqlite3StartTable`, `sqlite3EndTable`, and
-    /// `sqlite3CreateIndex` in `build.c`.
+    /// start, and is written once all that belongs to the object is there: the indexes of its constraints, which have
+    /// no text. `sqlite3StartTable`, `sqlite3EndTable`, and `sqlite3CreateIndex` in `build.c`.
     fn add_objects(&mut self, change: &DatabaseChange, steps: &mut Vec<SchemaStep>) -> Result<(), PlanError> {
+        let is_filling = |work: &&DataWork| matches!(work, DataWork::FillIndex { .. } | DataWork::FillTable { .. });
+        // Looked through for each tree, of which VACUUM makes as many as there are, and it has no such work.
+        let fillings: Vec<&DataWork> = change.work.iter().filter(is_filling).collect();
         let mut reserved: Option<&AddedRow> = None;
         for row in &change.added_rows {
             let has_place = matches!(row.object, ObjectKind::Table | ObjectKind::View);
-            if has_place {
+            let is_of_table = row.object == ObjectKind::Index && row.sql.is_none();
+            if !is_of_table {
                 steps.extend(reserved.take().cloned().map(SchemaStep::FillRow));
             }
             if let Some(id) = row.root {
-                let tree = change.new_trees.iter().find(|tree| tree.id == id);
+                let tree = change.new_trees.get(id.position()).filter(|tree| tree.id == id);
                 steps.push(SchemaStep::MakeTree(*tree.ok_or(PlanErrorKind::Inconsistent)?));
             }
             if has_place {
@@ -168,7 +177,7 @@ impl Chooser<'_> {
                 steps.push(SchemaStep::AddRow(row.clone()));
             }
             if let Some(id) = row.root {
-                self.fill_tree(change, id, steps)?;
+                self.fill_tree(&fillings, id, steps)?;
             }
         }
         steps.extend(reserved.cloned().map(SchemaStep::FillRow));
@@ -178,11 +187,11 @@ impl Chooser<'_> {
     /// The work that fills a new tree.
     fn fill_tree(
         &mut self,
-        change: &DatabaseChange,
+        fillings: &[&DataWork],
         id: NewTreeId,
         steps: &mut Vec<SchemaStep>,
     ) -> Result<(), PlanError> {
-        for work in &change.work {
+        for work in fillings {
             match work {
                 DataWork::FillIndex { table, index, tree } if *tree == id => {
                     steps.push(SchemaStep::FillIndex { table: Arc::clone(table), index: index.clone(), tree: id });
@@ -191,8 +200,10 @@ impl Chooser<'_> {
                     let query = Box::new(self.select(query)?);
                     steps.push(SchemaStep::FillTable { table: Arc::clone(table), query, tree: id });
                 }
-                DataWork::FillIndex { .. } | DataWork::FillTable { .. } | DataWork::RemoveColumn { .. } => {}
-                DataWork::CopyTable { .. } => return Err(PlanErrorKind::Inconsistent.into()),
+                DataWork::FillIndex { .. }
+                | DataWork::FillTable { .. }
+                | DataWork::RemoveColumn { .. }
+                | DataWork::CopyTable { .. } => {}
             }
         }
         Ok(())

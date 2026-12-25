@@ -12,10 +12,10 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 
 This version plans a query over one table by its rowid or by a scan, and what needs no table. It plans INSERT, UPDATE,
 and DELETE over a stored table, with every index, constraint, and conflict clause, with its triggers, and with foreign
-keys and their actions where the connection enforces them. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, and
-EXPLAIN of all these. Everything else is an `Err` of the kind `Unsupported`, which names what is missing: of a change,
-ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a virtual table as its target, and two whole statements, ANALYZE
-and VACUUM.
+keys and their actions where the connection enforces them. It plans every CREATE, DROP, and ALTER TABLE, REINDEX,
+VACUUM, and EXPLAIN of all these. Everything else is an `Err` of the kind `Unsupported`, which names what is missing: of
+a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a virtual table as its target, and one whole
+statement, ANALYZE.
 
 ## Example
 
@@ -62,6 +62,27 @@ A program changes databases. What changes the connection is a `ConnectionTask`:
   out of the `Catalog` with `detach`.
 - `Pragma { database, name, value }`: read or set what the PRAGMA names. `read_schema_pragma` of `sqlite_schema` answers
   those that only read the schema.
+- `Vacuum { database, file, new_database, copy }`: write the database anew, as below.
+
+A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it gives:
+
+1. Run `file`, if there is one: its one row holds the value behind INTO.
+2. Refuse within a transaction, with `cannot VACUUM from within a transaction`, and while another statement of the
+   connection runs, with `cannot VACUUM - SQL statements in progress`. Refuse a value behind INTO that is no text, with
+   `non-text filename`, and a file that has bytes, with `output file already exists`.
+3. Open the new database: the file behind INTO, else a temporary one that nobody else sees. It has the page size, the
+   reserved bytes, the auto-vacuum mode, and the encoding of the old one, or what a PRAGMA asked for since. In WAL mode
+   the page size stays without INTO. A database without a table has no encoding that binds it, so its copy takes the one
+   of the connection, which has to be decided here: the header of a new database always names one, where SQLite leaves
+   the field 0 that no table has set yet. Give the new database to the machine under the id `new_database`, by
+   `Machine::attach_copy`.
+4. Run `copy` within a BEGIN of your own. The program locks the old database for itself, or only reads it with INTO, and
+   answers `SchemaChanged` before it did anything where the schema moved. Then begin at the first step with a new plan.
+5. Without INTO, put the pages of the new database in the place of the old ones and count the change counter up, before
+   the transaction ends and its lock with it. That is `sqlite3BtreeCopyFile`, which no package below offers yet. A
+   connection without it can carry out VACUUM INTO alone: a file that is exchanged behind the transaction leaves a gap
+   for another program.
+6. Commit, or roll back after a failure. Then close the new database and read every schema anew, also after a failure.
 
 BEGIN, COMMIT, and the statements of a savepoint are programs, and so are those that change the schema.
 
@@ -91,7 +112,8 @@ of the statement is that of its EXPLAIN.
   `detail`. A task has none.
 - `EXPLAIN` gives a row for each line of `Program::explain`. `addr` is the address within the routine, `opcode` the name
   of the instruction, `p4` its operands, or NULL without any, and `comment` the name of the routine. `p1`, `p2`, `p3`,
-  and `p5` are NULL. ATTACH and DETACH show the program of their values, and a PRAGMA gives no row.
+  and `p5` are NULL. ATTACH and DETACH show the program of their values, VACUUM shows that of the name behind INTO and
+  then the one that copies, and a PRAGMA gives no row.
 
 A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
 ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
@@ -155,6 +177,9 @@ whose instructions each name the whole key that they work with.
   it runs, as `sqlite_schema` says. SQLite finds it while it runs. Where ADD COLUMN computes a CHECK or a generated
   column for the rows that are there, and that fails, the statement ends with the message of the failure, such as
   `integer overflow`. SQLite loses it and says `SQL logic error`.
+- **VACUUM of a database of the old schema format**, in which every index ascends, puts the rows of a table in anew
+  where one of its indexes descends by its text. With a generated column in the table SQLite fails there, such as
+  with `table vacuum_db92099c92c285b0.t has 1 columns but 2 values were supplied`. Here it works.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
   is the same. `notused` is 0, where SQLite shows the cost that it estimates for a loop.
 - **EXPLAIN of a PRAGMA** does nothing. SQLite sets some of them already as it prepares them, so
