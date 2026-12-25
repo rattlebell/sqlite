@@ -65,7 +65,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     The text stays as it is written.
   - `Uniqueness` has the field `has_no_nulls`, whether SQLite knows that the key of the index is never NULL.
   - An expression in the key of an index keeps its COLLATE, in the `Index` and in the `BoundIndex`.
-- complete what a planner asks of a statement (#31)
+- complete what a planner asks of a statement (#32)
   - `BoundStep` has the variant `Nothing` for an INSERT of a trigger that the authorizer leaves out, which was not among
     the steps. `changes()` is 0 behind it.
   - `RowCheck` has the field `refused`, the `RefusedRows`, in place of `fault` and `message`: `Every` row, each that is
@@ -82,10 +82,18 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     newest first whatever the time of each, then those of a replaced row, then the actions of foreign keys. The lists of
     `RowEffects` name them as before.
   - `BoundExpression::compared`, `binary`, and `joined`, `RowField::of`, and `SourceName::of` are public.
+  - `BoundStatement::Vacuum` has the field `copy`, the `DatabaseChange` of the new database, and `DataWork` has the
+    variant `CopyTable`. VACUUM refuses a schema with a row that does not stand for the object of its name.
+
+### Features
+
+- complete what a planner asks of a statement (#32)
+  - The statement VACUUM holds the trees and the rows that the new database gets, and the tables to copy, in the order of
+    SQLite.
 
 ### Fixes
 
-- complete what a planner asks of a statement (#31)
+- complete what a planner asks of a statement (#32)
   - DROP TABLE deletes the rows first also where the only foreign key that names the table cannot be bound, so
     `ImplicitDelete::needs_open_violation` is false there.
   - What DROP TABLE, DROP INDEX, a rename of a table, and ANALYZE change in `sqlite_sequence` and in the tables of the
