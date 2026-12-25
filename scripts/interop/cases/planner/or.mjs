@@ -286,6 +286,34 @@ const costSources = ['w', 'w CROSS JOIN q', 'q CROSS JOIN w', 'w CROSS JOIN q AS
 const costStatements = costSources.flatMap((sources) => ['', ' ORDER BY w.c'].map((order) =>
   `SELECT w.k FROM ${sources} WHERE (w.a = 0 AND w.c = 2) OR (w.b = 2 AND w.c > 0)${order}`));
 
+// An alias brings a condition of WHERE into an ON, also as one side of an OR, and an aggregate that nobody computes.
+const aliasSetup = [
+  'CREATE TABLE p(a INTEGER PRIMARY KEY, b)',
+  'CREATE INDEX pb ON p(b)',
+  'INSERT INTO p VALUES (1, 2), (2, 0), (3, NULL)',
+  'CREATE TABLE q(x, y)',
+  'CREATE INDEX qx ON q(x)',
+  'CREATE INDEX qy ON q(y)',
+  'INSERT INTO q VALUES (1, 1), (2, 5), (NULL, 2)',
+];
+
+const aliasStatements = [
+  'SELECT b, a = 2 AND 0 AND count(*) AS n FROM p WHERE n OR a = 1',
+  'SELECT b, 0 AND count(*) AS n FROM p WHERE b = 2 OR (a = 1 AND n)',
+  'SELECT b, 1 OR count(*) AS n FROM p WHERE b = 2 OR (a = 1 AND n)',
+  'SELECT q.x = 2 AS n, * FROM p LEFT JOIN q ON n OR q.y = 1',
+  'SELECT q.x = 2 AS n, * FROM p LEFT JOIN q ON n AND (q.y = 5 OR q.x = p.a)',
+  'SELECT q.x = p.a AS n, * FROM p LEFT JOIN q ON n OR q.y = p.b',
+  'SELECT q.x = p.a OR q.y = p.b AS n, * FROM p LEFT JOIN q ON n',
+  'SELECT q.x = p.a OR q.y = p.b AS n, * FROM p LEFT JOIN q ON n AND q.x',
+  'SELECT p.a = q.x AS n, * FROM p LEFT JOIN q ON (n AND q.y = 1) OR (q.x = 2 AND q.y = 5)',
+  'SELECT q.y IS NULL AS n, * FROM p LEFT JOIN q ON n OR q.x = p.a',
+  "SELECT q.x LIKE '2%' AS n, * FROM p LEFT JOIN q ON n",
+  'SELECT (p.a, p.b) = (q.x, q.y) AS n, * FROM p LEFT JOIN q ON n',
+  'SELECT * FROM p LEFT JOIN q ON (p.a, 1) = (q.x, q.y) OR q.y = p.b',
+  'SELECT * FROM p LEFT JOIN q ON p.a = q.x AND p.a = 1 OR q.y = p.b AND 1',
+];
+
 export const plannerOrCases = createPlannerCases(90000, [
   { name: 'an OR in a query', setup: setup, statements: [...queries, ...hints] },
   { name: 'an OR over a table WITHOUT ROWID', setup: setup, statements: withoutRowid },
@@ -303,4 +331,5 @@ export const plannerOrCases = createPlannerCases(90000, [
   { name: 'an OR in a step of a trigger', setup: stepSetup, statements: stepStatements },
   { name: 'an OR beside the filter of a partial index', setup: filterSetup, statements: filterStatements },
   { name: 'an OR of many sides', setup: setup, statements: manySides },
+  { name: 'an OR beside an alias', setup: aliasSetup, statements: aliasStatements },
 ]);
