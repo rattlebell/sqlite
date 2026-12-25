@@ -1,0 +1,128 @@
+//! The pragmas that hold the rows of the databases against their schemas, `integrity_check`, `quick_check`, and
+//! `foreign_key_check`.
+
+use std::collections::BTreeSet;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_planner::{plan_foreign_key_check, plan_integrity_check, IntegrityCheck, PlanError};
+use rattlebell__sqlite_schema::CheckedTables;
+use rattlebell__sqlite_syntax::Text;
+use rattlebell__sqlite_vm::{DatabaseId, Program};
+use sqlite_schema_tests::support::TestConnection;
+use sqlite_vm_tests::support::Rows;
+
+use super::{rows_in, Failure, PlannedConnection};
+
+/// `SQLITE_INTEGRITY_CHECK_ERROR_MAX` in `pragma.c`.
+const MOST_MESSAGES: NonZeroU32 = NonZeroU32::new(100).unwrap();
+
+/// What ends the check of every database.
+const DAMAGED: &str = "database disk image is malformed";
+
+impl PlannedConnection {
+    /// Gives the rows of a pragma that checks rows, also those before a failure, or answers false for another pragma.
+    pub(super) fn answer_check(
+        &mut self,
+        database: Option<DatabaseId>,
+        name: &Text,
+        value: Option<&Text>,
+        rows: &mut Rows,
+    ) -> Result<bool, Failure> {
+        let is_quick = match name.to_string().to_ascii_lowercase().as_str() {
+            "integrity_check" => false,
+            "quick_check" => true,
+            "foreign_key_check" => {
+                let tables = match value {
+                    Some(name) => CheckedTables::Named { database, name: name.clone() },
+                    None => CheckedTables::All(database.unwrap_or(DatabaseId::MAIN)),
+                };
+                let program = self.compile_check(|schema| {
+                    plan_foreign_key_check(&tables, &schema.catalog, &schema.environment)
+                })?;
+                self.run_program(program, &[], rows)?;
+                return Ok(true);
+            }
+            _ => return Ok(false),
+        };
+        let number = value.map(|value| leading_number(&value.to_string()));
+        let checked = match (value, number) {
+            (Some(name), Some(None)) => vec![CheckedTables::Named { database, name: name.clone() }],
+            _ => self.checked_databases(database).into_iter().map(CheckedTables::All).collect(),
+        };
+        let most = number.flatten().and_then(NonZeroU32::new);
+        self.check_databases(checked, is_quick, most.unwrap_or(MOST_MESSAGES), rows)?;
+        Ok(true)
+    }
+
+    /// The databases of a check in the order SQLite numbers them.
+    fn checked_databases(&self, database: Option<DatabaseId>) -> BTreeSet<DatabaseId> {
+        let every = || self.schema().catalog.databases().map(|(database, _)| database).collect();
+        database.map_or_else(every, |database| BTreeSet::from([database]))
+    }
+
+    /// Checks one database after the other within one budget of messages. Where SQLite writes one program for all of
+    /// them, there is one for each here.
+    fn check_databases(
+        &mut self,
+        checked: Vec<CheckedTables>,
+        is_quick: bool,
+        most_messages: NonZeroU32,
+        rows: &mut Rows,
+    ) -> Result<(), Failure> {
+        let mut remaining = most_messages.get();
+        let mut is_sound = true;
+        for tables in checked {
+            let Some(most_messages) = NonZeroU32::new(remaining) else { break };
+            let name = match &tables {
+                CheckedTables::All(database) => self.schema().catalog.schema(*database).unwrap().name().to_string(),
+                CheckedTables::Named { .. } => String::new(),
+            };
+            let check = IntegrityCheck { tables, is_quick, most_messages };
+            let program = self
+                .compile_check(|schema| plan_integrity_check(&check, &schema.catalog, &schema.environment))?;
+            let mut found = Vec::new();
+            let done = self.run_program(program, &[], &mut found);
+            let messages: Vec<String> = found.iter().map(|row| self.text_of_value(&row[0]).to_string()).collect();
+            if messages != ["ok"] {
+                is_sound &= messages.is_empty();
+                remaining = remaining.saturating_sub(messages.iter().map(|message| fault_count(message, &name)).sum());
+                rows.extend(found);
+            }
+            done?;
+            if messages.last().is_some_and(|message| message == DAMAGED) {
+                return Ok(());
+            }
+        }
+        if is_sound {
+            rows.extend(rows_in(vec![vec![Value::Text(b"ok".to_vec())]], self.encoding()));
+        }
+        Ok(())
+    }
+
+    /// The program of a check, once each virtual table that it names is connected.
+    fn compile_check(
+        &mut self,
+        plan: impl Fn(&TestConnection) -> Result<Program, PlanError>,
+    ) -> Result<Arc<Program>, Failure> {
+        let program = self.with_compiler(|compiler, run| {
+            compiler.read_old_schemas(run)?;
+            compiler.ask_connected(run, |schema| Ok(plan(schema)))
+        })?;
+        Ok(Arc::new(program?))
+    }
+}
+
+/// How many faults a message stands for: one, but as many as it has lines behind the first for that on the trees.
+fn fault_count(message: &str, database: &str) -> u32 {
+    let faults = message.strip_prefix(&format!("*** in database {} ***\n", database));
+    faults.map_or(1, |faults| faults.split('\n').count() as u32)
+}
+
+/// The number that a text begins with, behind a minus or a plus that SQLite leaves out. `sqlite3GetInt32` in `util.c`.
+fn leading_number(text: &str) -> Option<u32> {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let length = digits.bytes().take_while(u8::is_ascii_digit).count();
+    digits[..length].parse().ok().filter(|number| *number <= i32::MAX as u32)
+}

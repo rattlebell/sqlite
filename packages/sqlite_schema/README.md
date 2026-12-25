@@ -92,6 +92,10 @@ The schema:
   `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, and `foreign_key_list`.
   `SchemaPragma::from_name` finds the one a statement names, `ALL` lists them, and each has its `name` and the names of
   its `columns`.
+- `find_checked_relations(&tables, &catalog, &environment)` gives what `PRAGMA integrity_check` goes over, and
+  `find_checked_children` the tables whose foreign keys `PRAGMA foreign_key_check` follows, each with its keys and what
+  they find in their parents. `CheckedTables` says which: all of a database, or the one of a name. Both come in the
+  order in which SQLite goes through its schema.
 
 Statements:
 

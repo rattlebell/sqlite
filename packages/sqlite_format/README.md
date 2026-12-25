@@ -93,8 +93,13 @@ Records and their order:
   content from schema format 4 on, and a NaN is written as NULL.
 - `RecordReader::new(record)`: an iterator of `Result<ValueRef<'_>, RecordError>` that reads each value when it is asked
   for and ends after its first error.
-- `content_length(serial_type) -> u64`: how many bytes of content a value has by its type in the header of a record, by
-  which a reader finds one value without the others.
+- `content_length(serial_type) -> u64`: how many bytes of content a value has by its type in the header of a record.
+- `RecordLayout::new(start, record_length)`: an iterator of `Result<ValuePlace, RecordError>` over the header alone,
+  which is all that `start` has to hold. A `ValuePlace` has the `serial_type`, the `offset`, and the `length` of a
+  value, and `read(content)` gives the value from those bytes. `RecordLayout::header_length(start, record_length)` says
+  from the first nine bytes how long the header is.
+- `rowid_of_entry(entry) -> Result<i64, RecordError>`: the rowid at the end of the record of an index entry, also where
+  too much stands before it.
 - `KeyOrder::new(columns: Vec<KeyColumn>, encoding)`: the order of the keys of an index. `KeyColumn` is a `collation`
   and a `direction`, `SortDirection::Ascending` or `Descending`.
   - `compare_record(record, probe) -> Result<Ordering, RecordError>`: how a record orders against a `KeyProbe`, over the
@@ -179,7 +184,8 @@ Errors: `FormatError` for a page or a header, `RecordError` for a record, both w
 
 The types have the lawful `Eq`, `Ord`, and `Hash`, but for these: `Value` and `ValueRef` hold an `f64`, so they have the
 loose `PartialEq` alone, and `KeyProbe`, which borrows them, has no comparison. `Collation` may hold a function of the
-caller, so it, `KeyColumn`, and `KeyOrder` have none. The iterators `RecordReader` and `FreeBlocks` have none either.
+caller, so it, `KeyColumn`, and `KeyOrder` have none. The iterators `RecordReader`, `RecordLayout`, and `FreeBlocks`
+have none either.
 
 ## Assumptions and limits
 
