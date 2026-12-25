@@ -626,6 +626,37 @@ const wholeEntries = {
   ],
 };
 
+// In a list of the ON, an OR is computed as it stands even once the LEFT JOIN is an inner one, and is still the
+// expression of an index. Only a + of the statement makes another expression of it. unsetJoinExpr in select.c.
+const formerLists = {
+  name: 'an OR with a constant side in a list of a LEFT JOIN that WHERE makes inner',
+  setup: [
+    'CREATE TABLE p(a, b, c)',
+    'CREATE INDEX i ON p((b OR 1), a)',
+    'CREATE INDEX n ON p((b OR +1), a)',
+    'CREATE TABLE q(a, b, c)',
+    'CREATE INDEX j ON q((b OR 1), a)',
+    'CREATE INDEX k ON q((a NOT IN ((b OR 1), 7)), a)',
+    'CREATE INDEX l ON q((0 AND b), a)',
+    'INSERT INTO p VALUES (1, 2, 3), (0, NULL, 5), (1, 0, 1)',
+    'INSERT INTO q VALUES (1, 2, 3), (0, NULL, 5), (1, 0, 1)',
+  ],
+  statements: [
+    ...[
+      'q.a BETWEEN (p.b OR 1) AND q.c', 'q.a IN ((p.b OR 1), 7)', '(p.b OR 1, q.a) >= (1, p.a)',
+      'q.a = CASE WHEN (p.b OR 1) THEN 1 END', 'q.a BETWEEN (p.b OR +1) AND q.c', 'q.a IN ((p.b OR +1), 7)',
+    ].flatMap((condition) => ['LEFT JOIN', 'JOIN'].flatMap((join) => [
+      `SELECT p.b FROM p ${join} q ON ${condition} WHERE q.a = 1`,
+      ...['i', 'n'].map((index) => `SELECT p.a FROM p INDEXED BY ${index} ${join} q ON ${condition} WHERE q.a = 1`),
+    ])),
+    ...[
+      ['j', 'q.a IN ((q.b OR 1), 7)'], ['j', 'q.a BETWEEN (q.b OR 1) AND 7'], ['j', '(q.b OR 1, q.a) > (0, p.a)'],
+      ['j', 'q.a IN ((q.b OR 2), 7)'], ['k', 'q.a NOT IN ((q.b OR 1), 7)'], ['k', 'NOT q.a IN ((q.b OR 1), 7)'],
+      ['l', 'q.a IN ((0 AND q.b), 1)'],
+    ].map(([index, condition]) => `SELECT p.a FROM p LEFT JOIN q INDEXED BY ${index} ON ${condition} WHERE q.a = 1`),
+  ],
+};
+
 // Whether an index covers a table is asked of WHERE and each ON as the statement has them, joined by one AND, and not
 // of the terms that SQLite takes from them. whereIsCoveringIndex in where.c.
 const wholeConditions = {
@@ -707,7 +738,7 @@ const endedJoins = {
 const topics = [
   innerJoins, joinForms, leftJoins, madeInner, unread, chains, ...stars, orders, rowValues, selfJoins, keyed,
   specialIndexes, equivalences, equalInAll, failing, manyTables, ...counted, patterns, statedChances, simplifiedEntries,
-  wholeEntries, wholeConditions, settledTests, endedJoins,
+  wholeEntries, formerLists, wholeConditions, settledTests, endedJoins,
 ];
 
 export const plannerJoinCases = createPlannerCases(83700, topics);
