@@ -59,7 +59,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `Program::column_count` tell how many columns they have. `Row::to_values` copies one.
   - `Instruction::PageSize` gives the size of the pages of a database, of an empty one the size it gets.
   - `VmError::LockedVirtualTable` is `SQLITE_LOCKED_VTAB`, for a virtual table that takes no change under a scan.
-- tell which schemas a statement changed (#46)
+- tell which schemas a statement changed (#49)
   - `Machine::take_changed_schemas` names the databases whose schema has to be read anew, also after a change that was
     undone, whose cookie the next one gives to another schema. `SqlCompiler::forget_schemas` names them to the compiler.
   - `HostStatement::run_each` hands out the rows of a statement one by one.
