@@ -79,20 +79,27 @@ derives, since it holds the statement of the machine that calls the function, bo
 
 - `last_insert_rowid()` after a DELETE in a table with `contentless_delete=1` can be the id of another block of the
   index than in SQLite, as this package saves the structure of the index at once.
+- `total_changes()` can be higher than in SQLite: by 1 after each change of a setting, whose number a statement writes
+  here into the structure of the index, and by the rows that a read in the middle of a transaction writes out.
 - A blob of `fts5_locale()` that a table without `locale=1` meets while it takes a row out is read as its text. SQLite
   takes the random bytes of the blob for text there, and leaves the terms of the row in the index.
 - A table without a column whose shadow tables exist already is told that it has no column, and not that they exist.
-- **Damage in the index** is an error in a few places where SQLite reads on behind it: a position list that ends within
-  a number, a column that the table does not have where a query over some columns reads it with `detail=column`, a
-  segment that is named twice, one without a valid id or with a last leaf and no first one, pages of a doclist index out
-  of order, a leaf that names a place in its header or behind its content for its first term, a term that ends behind
-  the content of its leaf, one without a row before the next term of its leaf, a next term on an earlier leaf, and a
-  position list that goes on over the next term of its leaf, or over a row or a term which begins on a later leaf. A
-  step to a later row does not read the lists between, so it can pass damage that the integrity check finds.
+- **Damage in the index** is an error in a few places where SQLite reads on behind it: a column that the table does not
+  have where a query over some columns reads it with `detail=column`, a segment that is named twice, one without a valid
+  id or with a last leaf and no first one, pages of a doclist index out of order, a leaf that names a place in its
+  header or behind its content for its first term, a term that ends behind the content of its leaf, one without a row
+  before the next term of its leaf, a next term on an earlier leaf, and a position list that goes on over the next term
+  of its leaf, or over a row or a term which begins on a later leaf. A step to a later row does not read the lists
+  between, so it can pass damage that the integrity check finds, and it ends behind the last leaf that the structure
+  names, where SQLite can go on to the leaf that such a list made it read.
+- **A position list that ends within a number** ends before it, or is an error where a query over some columns, or one
+  for a prefix, reads it. SQLite takes the bytes behind the list for the rest of the number, which gives a place that
+  the row does not have, or an error.
 - **A column that the table does not have**, which only damage can name, is the last column of the table in
   `phrase_columns`, where SQLite gives the number from the index. With `detail=column` both give that number.
 - **Damage in the tombstones** of a table with `contentless_delete` is an error of a delete that reads it: a page
-  shorter than its header and 32 slots, and a rowid that stands there twice.
+  shorter than its header and 32 slots, and a rowid that stands there twice. More pages than memory has room for are
+  damage too, where SQLite is `out of memory`.
 - **The tombstones of a segment** grow to 256 MiB, or to 8 times what they took before where that is more. A delete that
   needs more is refused as full, where SQLite tries more pages without an end.
 - **The tokens that one query matches** take up to 256 MiB of memory where it holds them: in a table with `tokendata`,

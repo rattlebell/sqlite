@@ -10,6 +10,7 @@ import {
   normalizeShownText, statementToHex,
 } from '../syntax/questions.mjs';
 import { createTopicCases } from '../topics.mjs';
+import { parseLoggedCode } from './logged-codes.mjs';
 import { formatPlan } from './plan-lines.mjs';
 import { normalizeRow, parseQuotedRows } from './quoted-rows.mjs';
 
@@ -28,12 +29,13 @@ const LOG_FILE = 'log.txt';
 // Where a file stands that a session names, in the folder of the bench.
 export const toSessionPath = (bench, name) => join(dirname(bench.databasePath), name);
 
-export const openPlannerSession = async (bench) =>
+// commandSet is planner, or another set of the test program that has the commands of that one.
+export const openPlannerSession = async (bench, commandSet = 'planner') =>
 {
   const sqlite = bench.startSqlite();
   await expectAnswer(sqlite, '.mode quote --limits off\n.headers off\n.explain off', '');
 
-  return { bench: bench, sqlite: sqlite, planner: bench.startTestProgram('planner') };
+  return { bench: bench, sqlite: sqlite, planner: bench.startTestProgram(commandSet) };
 };
 
 // Lines of the shell by which sqlite3 goes without what the package does not do yet, since each of them can take
@@ -46,9 +48,11 @@ const settings = [
 ];
 
 // Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each. Beside
-// the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends.
-export const startDatabase = async (session, { isOldFormat = false, setup = [], ...layout } = {}) =>
+// the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends, and
+// writesShadowTables whether setup changes the tables that a virtual table keeps, as only damage does.
+export const startDatabase = async (session, options = {}) =>
 {
+  const { isOldFormat = false, writesShadowTables = false, setup = [], ...layout } = options;
   const { bench, sqlite, planner } = session;
   await expectAnswer(sqlite, `.open --new ${SQLITE_DATABASE}`, '');
   await applyLayout(sqlite, { ...plainLayout, ...layout });
@@ -56,6 +60,11 @@ export const startDatabase = async (session, { isOldFormat = false, setup = [], 
   if (isOldFormat)
   {
     await sqlite.ask('.dbconfig legacy_file_format on');
+  }
+
+  if (writesShadowTables)
+  {
+    await sqlite.ask('.dbconfig defensive off');
   }
 
   // The empty table goes, but the file then has its encoding, also with an empty setup.
@@ -67,17 +76,6 @@ export const startDatabase = async (session, { isOldFormat = false, setup = [], 
 
   await bench.copyDatabase(PACKAGE_DATABASE);
   await expectAnswer(planner, `open ${PACKAGE_DATABASE}`, 'ok');
-};
-
-const BROKEN_KEY = 'FOREIGN KEY constraint failed';
-
-// The extended result code of a statement that failed while it ran, or null. The shell shows the primary code alone.
-const parseLoggedCode = (log, message) =>
-{
-  // A statement that ends by OR FAIL checks its foreign keys behind the entry of the log, and fails by those instead.
-  const isOfOtherFailure = message === BROKEN_KEY && !log.includes(BROKEN_KEY);
-
-  return isOfOtherFailure ? null : /^\((\d+)\) statement aborts /mu.exec(log)?.[1] ?? null;
 };
 
 // The rows go to a file, since the answer of a live program is read by lines and as UTF-8. Errors stay in the answer.
@@ -247,10 +245,12 @@ const findPlanDifference = async (session, statement) =>
   return sqliteLines === packageLines ? [] : [`sqlite3 plans\n${sqliteLines}\nthe package plans\n${packageLines}`];
 };
 
-const findCounterDifference = async ({ sqlite, planner }) =>
+const findCounterDifference = async ({ sqlite, planner }, toComparedCounters) =>
 {
-  const counters = await sqlite.ask('SELECT changes(), total_changes(), last_insert_rowid();');
-  const packageCounters = (await askForValue(planner, 'counters')).replaceAll('|', ',');
+  const sqliteLine = await sqlite.ask('SELECT changes(), total_changes(), last_insert_rowid();');
+  const packageLine = await askForValue(planner, 'counters');
+  const [counters, packageCounters] = [sqliteLine.split(','), packageLine.split('|')]
+    .map((given) => toComparedCounters(given).join());
 
   return counters === packageCounters
     ? []
@@ -261,8 +261,9 @@ const findCounterDifference = async ({ sqlite, planner }) =>
 // word for each value, and differences is a list of one text with the first thing that is not the same, or of none. The
 // plan is asked for before the statement changes anything, unless isPlanLeftOut, since EXPLAIN QUERY PLAN sets changes()
 // back to 0 in sqlite3. adaptFailure gets the failures of sqlite3 and of the package, and gives what is expected of the
-// package where the two are known to differ. toComparedRows gives what of the rows is compared. packageStatement is what
-// the package runs, where the two may not write one file.
+// package where the two are known to differ. toComparedRows gives what of the rows is compared, and toComparedCounters
+// what of changes(), total_changes(), and last_insert_rowid(), which it gets in a list. packageStatement is what the
+// package runs, where the two may not write one file.
 export const compareStatement = async (
   session,
   statement,
@@ -270,6 +271,7 @@ export const compareStatement = async (
     isPlanLeftOut = false,
     adaptFailure = (failure) => failure,
     toComparedRows = (rows) => rows,
+    toComparedCounters = (counters) => counters,
     packageStatement = statement,
   } = {},
 ) =>
@@ -284,7 +286,7 @@ export const compareStatement = async (
     ...findFailureDifference(expectedFailure, packageAnswer.failure),
     ...findFirstRowDifference(toComparedRows(sqliteAnswer.rows), toComparedRows(packageAnswer.rows)),
     ...planDifference,
-    ...(await findCounterDifference(session)),
+    ...(await findCounterDifference(session, toComparedCounters)),
   ];
 
   return {
