@@ -12,9 +12,10 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 
 This version plans a query over one table by its rowid or by a scan, and what needs no table. It plans INSERT, UPDATE,
 and DELETE over a stored table, with every index, constraint, and conflict clause, with its triggers, and with foreign
-keys and their actions where the connection enforces them. It plans every CREATE, DROP, and ALTER TABLE, and REINDEX.
-Everything else is an `Err` of the kind `Unsupported`, which names what is missing: of a change, ON CONFLICT, RETURNING,
-UPDATE with FROM, and a view or a virtual table as its target, and whole statements, ANALYZE, VACUUM, and EXPLAIN.
+keys and their actions where the connection enforces them. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, and
+EXPLAIN of all these. Everything else is an `Err` of the kind `Unsupported`, which names what is missing: of a change,
+ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a virtual table as its target, and two whole statements, ANALYZE
+and VACUUM.
 
 ## Example
 
@@ -41,6 +42,8 @@ assert_eq!(program.parameter_count(), 1);
 - `StatementPlan::describe()` says the plan in the words of EXPLAIN QUERY PLAN, a `PlanLine { id, parent, detail }` for
   each row.
 - `StatementPlan::compile()` gives a `CompiledStatement`: a `Program` for the machine, or a `ConnectionTask`.
+- `StatementPlan::explain_columns()` gives the names of the columns of an EXPLAIN, or `None` for a statement without
+  one.
 - `PlanEnvironment { catalog }` is what a plan rests on beside the statement: the schemas it was prepared with. The
   settings of the connection come with the statement.
 - `PlanError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte that
@@ -78,6 +81,18 @@ The handle of a virtual table has to be connected before a program over the tabl
 TABLE among them, else it is `Build`. Only CREATE VIRTUAL TABLE takes a new one and connects it. DROP TABLE and RENAME
 TO end the handle, and so does a rollback behind the CREATE, so the table then needs another one under its name.
 
+Every statement behind an EXPLAIN is a program too, also one that is a task without it. The program gives constant rows:
+it does nothing of the statement, uses no database, and takes the parameters of the statement. Behind the EXPLAIN of an
+INSERT, UPDATE, or DELETE, or of a DROP TABLE that deletes the rows first, `changes()` answers 0, as in SQLite. A fault
+of the statement is that of its EXPLAIN.
+`explain_columns` gives the names of the columns:
+
+- `EXPLAIN QUERY PLAN` gives a row for each line of `describe`: `id`, `parent`, `notused`, which is always 0, and
+  `detail`. A task has none.
+- `EXPLAIN` gives a row for each line of `Program::explain`. `addr` is the address within the routine, `opcode` the name
+  of the instruction, `p4` its operands, or NULL without any, and `comment` the name of the routine. `p1`, `p2`, `p3`,
+  and `p5` are NULL. ATTACH and DETACH show the program of their values, and a PRAGMA gives no row.
+
 A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
 ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
 `changes()`, `total_changes()`, and `last_insert_rowid()`.
@@ -106,10 +121,11 @@ all the other indexes, the search for each parent, the scan for the children of 
 So the program grows with the square of the number of indexes, and with the product of it and the number of keys and
 triggers. The changes of a statement and of all the triggers and actions that it sets off have 5,000,000 such parts at
 most, else `TooManyChangeParts`, which comes before any of them is written. The indexes that a statement fills count
-too. A part is a column of a row, a term of an entry, or an old column that a trigger reads, and a search or a scan has some
-for each column of the key and of the table it reads. SQLite ends at 250,000,000 instructions. What a statement repeats
-of the texts and BLOBs of the schema, such as a long DEFAULT for each index or a long name in each message, has
-250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`.
+too. A part is a column of a row, a term of an entry, or an old column that a trigger reads, and a search or a scan has
+some for each column of the key and of the table it reads. SQLite ends at 250,000,000 instructions. What a statement
+repeats of the texts and BLOBs of the schema, such as a long DEFAULT for each index or a long name in each message, has
+250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`. The same bound holds for the lines of an EXPLAIN,
+whose instructions each name the whole key that they work with.
 
 ## What differs from SQLite
 
@@ -140,10 +156,12 @@ of the texts and BLOBs of the schema, such as a long DEFAULT for each index or a
   column for the rows that are there, and that fails, the statement ends with the message of the failure, such as
   `integer overflow`. SQLite loses it and says `SQL logic error`.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
-  is the same.
-- **The opcodes** are those of `sqlite_vm`, and so is their number and their order. Within one expression, how often a
-  function is called and which error comes first follow SQLite. Over the rows of a query both also depend on the first
-  two points here.
+  is the same. `notused` is 0, where SQLite shows the cost that it estimates for a loop.
+- **EXPLAIN of a PRAGMA** does nothing. SQLite sets some of them already as it prepares them, so
+  `EXPLAIN PRAGMA foreign_keys = ON` sets it there.
+- **The opcodes** are those of `sqlite_vm`, and so are their operands, their number, their order, and their addresses,
+  which begin anew with each routine. Within one expression, how often a function is called and which error comes first
+  follow SQLite. Over the rows of a query both also depend on the first and the third point here.
 - **`OP_SeekScan` and `OP_DeferredSeek`** have no counterpart. They save time in some searches and show neither in a
   plan nor in an answer.
 
