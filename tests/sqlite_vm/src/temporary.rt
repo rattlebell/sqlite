@@ -1,0 +1,550 @@
+//! What a machine keeps beside its databases, where that lies, and the bounds it has: temporary files, sets of rowids,
+//! Bloom filters, and the records of a file that nobody can trust.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_btree::BtreeError;
+use rattlebell__sqlite_format::{AutoVacuum, Collation, TreeKind, Value};
+use rattlebell__sqlite_pager::{PageCopy, PagerError};
+use rattlebell__sqlite_vfs::{MemoryVfs, VfsError, VfsErrorKind, VfsOperation};
+use rattlebell__sqlite_vm::core::temporary_space::TemporarySpace;
+use rattlebell__sqlite_vm::{
+    DatabaseUse, Direction, Instruction, KeySource, Machine, MachineSettings, Program, RoutineBuilder, SorterError,
+    SorterSettings, Step, TableCursor, TableSource, TemporaryStorage, VmError,
+};
+use sqlite_test_support::files::{plant_file, read_file};
+use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
+
+use super::ascending;
+use super::stored_table::{create_table, cursor_on, insert, rowids, select, StoredTable};
+use super::support::{
+    begin, blob, build_program, commit, connect, create_tree, execute, failure_of, index_at, integer, integers,
+    load_one, open_machine, open_machine_with, open_trees, push_emit, push_emit_entry, push_emit_value,
+    push_insert_key, push_insert_row, push_record, push_walk, remaining_rows, roll_back, run_on, run_program, start,
+    table_in, text, Rows, DATABASE, MAIN, NULL, READING, TEMPORARY, WRITING,
+};
+
+pub fn run() {
+    check_space();
+    check_places();
+    check_storage_of_an_open_file();
+    check_limit();
+    check_limit_over_all();
+    check_limit_under_a_statement();
+    check_limit_of_the_journal();
+    check_dropped_database();
+    check_dropped_schema();
+    check_refused_files();
+    check_row_sets();
+    check_bloom_filters();
+    check_long_records();
+    check_stated_lengths();
+}
+
+const MEGABYTE: u64 = 1 << 20;
+/// The rows of a program here, which take about 4 MB: more than the cache of a pager.
+const ROW_COUNT: i64 = 40;
+const ROW_LENGTH: usize = 100_000;
+
+fn check_space() {
+    let mut space = TemporarySpace::new(100);
+    assert!(space.resize(0, 60) && space.resize(0, 40));
+    // One more byte is refused and changes nothing.
+    assert!(!space.resize(40, 41));
+    assert_eq!(space.used(), 100);
+    assert!(space.resize(60, 50) && space.resize(40, 50));
+    // Below what is there a file can shrink, stay, and go.
+    space.set_limit(10);
+    assert!(!space.resize(50, 51));
+    assert!(space.resize(50, 50) && space.resize(50, 20) && space.resize(50, 0));
+    assert!(!space.resize(20, 21));
+    assert!(space.resize(20, 0) && space.resize(0, 10));
+    assert_eq!(space.used(), 10);
+    space.set_limit(u64::MAX);
+    assert!(space.resize(10, u64::MAX));
+    assert_eq!(space.used(), u64::MAX);
+}
+
+/// Who needs a temporary file.
+#[derive(Debug, Clone, Copy)]
+enum User {
+    EphemeralTable,
+    Sorter,
+    /// The table of a temporary database.
+    Table(StoredTable),
+}
+
+/// Puts `ROW_COUNT` rows full of `byte` in and gives their numbers out.
+fn filling(user: User, byte: u8) -> Arc<Program> {
+    let wide = [Value::Blob(vec![byte; ROW_LENGTH])];
+    let databases = match user {
+        User::Table(table) => vec![DatabaseUse { database: table.database, ..WRITING }],
+        User::EphemeralTable | User::Sorter => vec![],
+    };
+    build_program(&databases, |routine| match user {
+        User::EphemeralTable => {
+            let ephemeral = routine.ephemeral_table();
+            let cursor = routine.table_cursor(TableSource::Ephemeral(ephemeral), 1);
+            push_fill_table(routine, cursor, &wide);
+        }
+        User::Table(table) => {
+            let cursor = cursor_on(routine, table);
+            push_fill_table(routine, cursor, &wide);
+        }
+        User::Sorter => {
+            let sorter = routine.sorter(vec![ascending(Collation::Binary)], 2);
+            for number in (1..=ROW_COUNT).rev() {
+                let record = push_record(routine, &[integer(number), wide[0].clone()]);
+                routine.push(Instruction::SorterInsert { sorter, record });
+            }
+            let (into, each, end) = (routine.register(), routine.label(), routine.label());
+            routine.push(Instruction::Sort { sorter, if_empty: end });
+            routine.place(each);
+            routine.push(Instruction::Column { cursor: sorter.into(), column: 0, missing: NULL, into });
+            push_emit(routine, into);
+            routine.push(Instruction::NextSorted { sorter, to: each });
+            routine.place(end);
+        }
+    })
+}
+
+fn push_fill_table(routine: &mut RoutineBuilder, cursor: TableCursor, values: &[Value]) {
+    for number in 1..=ROW_COUNT {
+        push_insert_row(routine, cursor, number, values);
+    }
+    push_walk(routine, cursor, Direction::Forwards, |routine| push_emit_entry(routine, cursor.into(), &[]));
+}
+
+fn all_rows() -> Rows {
+    integers(1..=ROW_COUNT)
+}
+
+/// A sorter that soon goes to its file, with so few runs of the rows that one merge reads all of them.
+fn settings() -> MachineSettings {
+    MachineSettings { sorter: SorterSettings { memory_limit: 350_000 }, ..MachineSettings::default() }
+}
+
+/// A connection whose temporary files are those of the first answer, and whose database is in another file system.
+fn open_watched(settings: MachineSettings) -> (WatchedVfs, Machine) {
+    let watched = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let main = open_trees(&MemoryVfs::new(2, 0), DATABASE, AutoVacuum::Off);
+    (watched.clone(), Machine::new(Arc::new(watched), main, settings))
+}
+
+fn set_limit(machine: &mut Machine, limit: u64) {
+    machine.change_settings(|settings| settings.temporary_limit = limit);
+}
+
+fn users(machine: &mut Machine) -> [User; 3] {
+    [User::EphemeralTable, User::Sorter, User::Table(create_table(machine, TEMPORARY))]
+}
+
+fn full(operation: VfsOperation) -> VfsError {
+    VfsError { operation, kind: VfsErrorKind::NoSpace, errno: None }
+}
+
+/// The error of a write past the limit.
+fn is_full(error: &VmError) -> bool {
+    let full = full(VfsOperation::Write);
+    *error == VmError::Btree(BtreeError::Pager(PagerError::Vfs(full)))
+        || *error == VmError::Sorter(SorterError::Vfs(full))
+}
+
+/// Checks that a program needs more than the limit, and that it says so with the code and the text of SQLite.
+fn check_full(machine: &mut Machine, program: Arc<Program>) {
+    let failure = run_on(machine, program, &[], &mut Vec::new()).unwrap_err();
+    assert!(is_full(&failure.error), "{:?}", failure.error);
+    let answer = (failure.error.code().number(), failure.text.as_deref());
+    assert_eq!(answer, (13, Some("database or disk is full")));
+}
+
+/// Each of them does the same in either place, and in memory the file system hears of none.
+fn check_places() {
+    for storage in [TemporaryStorage::File, TemporaryStorage::Memory] {
+        let (watched, mut machine) = open_watched(MachineSettings { temporary_storage: storage, ..settings() });
+        for user in users(&mut machine) {
+            watched.take_log();
+            assert_eq!(run_program(&mut machine, filling(user, 7)), Ok(all_rows()), "{:?}", user);
+            let has_written = watched.take_log().contains(&"write temporary".to_string());
+            assert_eq!(has_written, storage == TemporaryStorage::File, "{:?}", user);
+        }
+        assert_eq!(watched.open_files(), usize::from(storage == TemporaryStorage::File));
+    }
+}
+
+/// A file that is open stays where it is, and the next one lies elsewhere.
+fn check_storage_of_an_open_file() {
+    let (watched, mut machine) = open_watched(settings());
+    let table = create_table(&mut machine, TEMPORARY);
+    machine.change_settings(|settings| settings.temporary_storage = TemporaryStorage::Memory);
+    assert_eq!(run_program(&mut machine, filling(User::Table(table), 7)), Ok(all_rows()));
+    assert!(watched.largest_size() > 3 * MEGABYTE);
+    watched.take_log();
+    assert_eq!(run_program(&mut machine, filling(User::Sorter, 7)), Ok(all_rows()));
+    assert_eq!(watched.take_log(), Vec::<String>::new());
+
+    machine.drop_temporary().unwrap();
+    assert_eq!(watched.open_files(), 0);
+    let table = create_table(&mut machine, TEMPORARY);
+    assert_eq!(run_program(&mut machine, filling(User::Table(table), 7)), Ok(all_rows()));
+    assert_eq!((watched.take_log(), watched.open_files()), (Vec::new(), 0));
+}
+
+/// What would grow past the limit is not written, and what a statement took comes back with its end.
+fn check_limit() {
+    for storage in [TemporaryStorage::File, TemporaryStorage::Memory] {
+        for index in 0..3 {
+            let (watched, mut machine) = open_watched(MachineSettings { temporary_storage: storage, ..settings() });
+            let user = users(&mut machine)[index];
+            // A pager writes only what its cache of 2 MB does not hold.
+            set_limit(&mut machine, MEGABYTE);
+            for _ in 0..2 {
+                check_full(&mut machine, filling(user, 7));
+                assert!(watched.largest_size() <= MEGABYTE, "{:?}", user);
+            }
+            // Twice what one run needs, since the table keeps the old rows until its commit.
+            set_limit(&mut machine, 9 * MEGABYTE);
+            for _ in 0..3 {
+                assert_eq!(run_program(&mut machine, filling(user, 7)), Ok(all_rows()), "{:?}", user);
+            }
+        }
+    }
+}
+
+/// The files of one count against those of the others.
+fn check_limit_over_all() {
+    let (_, mut machine) = open_watched(settings());
+    let table = create_table(&mut machine, TEMPORARY);
+    set_limit(&mut machine, 5 * MEGABYTE);
+    for user in [User::EphemeralTable, User::Sorter] {
+        assert_eq!(run_program(&mut machine, filling(user, 7)), Ok(all_rows()));
+    }
+    run_program(&mut machine, filling(User::Table(table), 7)).unwrap();
+    for user in [User::EphemeralTable, User::Sorter] {
+        check_full(&mut machine, filling(user, 7));
+    }
+    // The statement had nothing to undo, so what is there stays.
+    assert_eq!(rowids(&mut machine, table).len(), ROW_COUNT as usize);
+
+    // The files of a statement that stands on a row count too.
+    machine.drop_temporary().unwrap();
+    let standing = start(&mut machine, filling(User::EphemeralTable, 7));
+    check_full(&mut machine, filling(User::Sorter, 7));
+    machine.finalize(standing).unwrap();
+    assert_eq!(run_program(&mut machine, filling(User::Sorter, 7)), Ok(all_rows()));
+
+    // Each connection has a limit of its own.
+    let (_, mut other) = open_watched(MachineSettings { temporary_limit: 5 * MEGABYTE, ..settings() });
+    let standing = start(&mut machine, filling(User::EphemeralTable, 7));
+    assert_eq!(run_program(&mut other, filling(User::EphemeralTable, 7)), Ok(all_rows()));
+    machine.finalize(standing).unwrap();
+}
+
+/// A limit that is lowered holds for a file that is open: it grows no more, and is read as before.
+fn check_limit_under_a_statement() {
+    let (_, mut machine) = open_watched(settings());
+    let program = build_program(&[], |routine| {
+        let ephemeral = routine.ephemeral_table();
+        let cursor = routine.table_cursor(TableSource::Ephemeral(ephemeral), 1);
+        push_fill_table(routine, cursor, &[Value::Blob(vec![7; ROW_LENGTH])]);
+        for number in 1..=ROW_COUNT {
+            push_insert_row(routine, cursor, ROW_COUNT + number, &[Value::Blob(vec![7; ROW_LENGTH])]);
+        }
+        push_emit_value(routine, integer(0));
+    });
+    for (limit, is_enough) in [(0, false), (MEGABYTE, false), (20 * MEGABYTE, true)] {
+        set_limit(&mut machine, 20 * MEGABYTE);
+        let statement = start(&mut machine, program.clone());
+        set_limit(&mut machine, limit);
+        for _ in 1..ROW_COUNT {
+            assert_eq!(machine.step(statement), Ok(Step::Row));
+        }
+        match machine.step(statement) {
+            Ok(step) => assert!(is_enough && step == Step::Row),
+            Err(error) => assert!(!is_enough && is_full(&error), "{:?}", error),
+        }
+        machine.finalize(statement).unwrap();
+    }
+}
+
+/// The value of the column of the first row.
+fn first_byte(machine: &mut Machine, table: StoredTable) -> u8 {
+    let program = build_program(&[DatabaseUse { database: table.database, ..READING }], |routine| {
+        let cursor = cursor_on(routine, table);
+        let (end, direction) = (routine.label(), Direction::Forwards);
+        routine.push(Instruction::Rewind { cursor: cursor.into(), direction, if_empty: end });
+        push_emit_entry(routine, cursor.into(), &[0]);
+        routine.place(end);
+    });
+    match &run_program(machine, program).unwrap()[0][1] {
+        Value::Blob(bytes) => bytes[0],
+        other => panic!("{:?} is no blob", other),
+    }
+}
+
+/// A transaction that changes every page keeps the old ones, which count too. Past the limit it is rolled back.
+fn check_limit_of_the_journal() {
+    for storage in [TemporaryStorage::File, TemporaryStorage::Memory] {
+        let (_, mut machine) = open_watched(MachineSettings { temporary_storage: storage, ..settings() });
+        let table = create_table(&mut machine, TEMPORARY);
+        run_program(&mut machine, filling(User::Table(table), 7)).unwrap();
+        set_limit(&mut machine, 6 * MEGABYTE);
+        check_full(&mut machine, filling(User::Table(table), 8));
+        assert_eq!(first_byte(&mut machine, table), 7);
+
+        // Within a transaction by hand all of it goes, as after any fault of a file that a pager writes.
+        begin(&mut machine);
+        execute(&mut machine, insert(table, &[100])).unwrap();
+        check_full(&mut machine, filling(User::Table(table), 8));
+        assert!(!machine.is_in_transaction());
+        assert_eq!(rowids(&mut machine, table).len(), ROW_COUNT as usize);
+
+        set_limit(&mut machine, 10 * MEGABYTE);
+        run_program(&mut machine, filling(User::Table(table), 8)).unwrap();
+        assert_eq!(first_byte(&mut machine, table), 8);
+        // The journal went with its transaction.
+        set_limit(&mut machine, 9 * MEGABYTE);
+        run_program(&mut machine, filling(User::Table(table), 9)).unwrap();
+        assert_eq!(first_byte(&mut machine, table), 9);
+    }
+}
+
+fn check_dropped_database() {
+    let (_, mut machine) = open_machine();
+    // One that is not open is in nobody's way.
+    machine.drop_temporary().unwrap();
+    begin(&mut machine);
+    machine.drop_temporary().unwrap();
+    commit(&mut machine).unwrap();
+
+    let table = create_table(&mut machine, TEMPORARY);
+    execute(&mut machine, insert(table, &[1, 2])).unwrap();
+    machine.change_pager_settings(TEMPORARY, |settings| settings.cache_limit = 7).unwrap();
+    begin(&mut machine);
+    assert_eq!(machine.drop_temporary(), Err(VmError::DatabaseInUse));
+    roll_back(&mut machine);
+    let reader = start(&mut machine, select(table));
+    assert_eq!(machine.drop_temporary(), Err(VmError::DatabaseInUse));
+    assert_eq!(remaining_rows(&mut machine, reader), Ok(integers([2])));
+    assert_eq!(rowids(&mut machine, table), [1, 2]);
+
+    // A statement over another database is not in the way.
+    let main = create_table(&mut machine, MAIN);
+    execute(&mut machine, insert(main, &[1, 2])).unwrap();
+    let reader = start(&mut machine, select(main));
+    machine.drop_temporary().unwrap();
+    assert_eq!(remaining_rows(&mut machine, reader), Ok(integers([2])));
+    assert_eq!(machine.reader(TEMPORARY).unwrap().page_count(), 0);
+    assert_eq!(machine.pager_settings(TEMPORARY).unwrap().cache_limit, 500);
+
+    // Nor is a copy that stands there by half.
+    let (_, mut source) = open_machine();
+    let copied = create_table(&mut source, MAIN);
+    let many: Vec<i64> = (1..300).collect();
+    execute(&mut source, insert(copied, &many)).unwrap();
+    let mut copy = PageCopy::default();
+    let progress = machine.copy_pages(TEMPORARY, &mut copy, &mut source.reader(MAIN).unwrap(), 1).unwrap();
+    assert!(!progress.is_done());
+    machine.drop_temporary().unwrap();
+    assert_eq!(machine.reader(TEMPORARY).unwrap().page_count(), 0);
+}
+
+/// Whoever keeps the schema hears once that it went, whether or not the next database is there by then.
+fn check_dropped_schema() {
+    for is_opened_before in [false, true] {
+        let (_, mut machine) = open_machine();
+        create_table(&mut machine, TEMPORARY);
+        machine.take_changed_schemas();
+        machine.drop_temporary().unwrap();
+        if is_opened_before {
+            machine.pager_settings(TEMPORARY).unwrap();
+        }
+        assert_eq!(machine.take_changed_schemas(), [TEMPORARY]);
+        machine.pager_settings(TEMPORARY).unwrap();
+        assert_eq!(machine.take_changed_schemas(), []);
+    }
+}
+
+/// Each call of the file system fails in turn. The statement fails, and nothing of it still counts then.
+fn check_refused_files() {
+    // What one run needs, and not two.
+    let limit = 5 * MEGABYTE;
+    for user in [User::EphemeralTable, User::Sorter] {
+        let mut failures = 0;
+        let mut call = 0;
+        loop {
+            // The files take hundreds of calls, of which each one on its way at the begin and some later ones matter.
+            call += if call < 20 { 1 } else { 23 };
+            let mut is_through = true;
+            for refusal in [Refusal::Once(call), Refusal::Torn(call), Refusal::From(call)] {
+                let (watched, mut machine) = open_watched(MachineSettings { temporary_limit: limit, ..settings() });
+                watched.refuse(refusal);
+                let answer = run_program(&mut machine, filling(user, 7));
+                let is_refused = watched.lift_refusal();
+                assert_eq!(answer.is_err(), is_refused, "{:?} {:?}", user, refusal);
+                is_through &= !is_refused;
+                failures += usize::from(is_refused);
+                assert_eq!(watched.open_files(), 0);
+                assert_eq!(run_program(&mut machine, filling(user, 7)), Ok(all_rows()), "{:?}", refusal);
+            }
+            if is_through {
+                break;
+            }
+        }
+        assert!(failures > 20, "{} failures", failures);
+    }
+
+    // A temporary database as it is opened: nothing is there then, and the next use opens it.
+    refuse_every_call(|refusal| {
+        let (watched, mut machine) = open_watched(settings());
+        watched.refuse(refusal);
+        let answer = machine.pager_settings(TEMPORARY);
+        let is_refused = watched.lift_refusal();
+        assert_eq!(answer.is_err(), is_refused);
+        let table = create_table(&mut machine, TEMPORARY);
+        assert_eq!(rowids(&mut machine, table), []);
+        is_refused
+    });
+}
+
+/// Puts `rowids` into a set and gives the lowest out.
+fn collecting(rowids: &[i64]) -> Arc<Program> {
+    build_program(&[], |routine| {
+        let row_set = routine.row_set();
+        for rowid in rowids {
+            let rowid = load_one(routine, integer(*rowid));
+            routine.push(Instruction::AddToRowSet { row_set, rowid });
+        }
+        let (into, if_empty) = (routine.register(), routine.label());
+        routine.push(Instruction::NextOfRowSet { row_set, into, if_empty });
+        push_emit(routine, into);
+        routine.place(if_empty);
+    })
+}
+
+fn check_row_sets() {
+    let (_, mut machine) = open_machine_with(MachineSettings { row_set_limit: 3, ..MachineSettings::default() });
+    // One that is there already takes no room.
+    assert_eq!(run_program(&mut machine, collecting(&[5, 2, 5, 9, 2])), Ok(integers([2])));
+    let failure = failure_of(&mut machine, collecting(&[5, 2, 9, 1]));
+    assert_eq!(failure, (VmError::OutOfMemory, "out of memory".to_string()));
+    assert_eq!(VmError::OutOfMemory.code().number(), 7);
+    machine.change_settings(|settings| settings.row_set_limit = 4);
+    assert_eq!(run_program(&mut machine, collecting(&[5, 2, 9, 1])), Ok(integers([1])));
+
+    // A statement that wrote before is undone, and the transaction goes on where it has a savepoint.
+    machine.change_settings(|settings| settings.row_set_limit = 0);
+    let table = create_table(&mut machine, MAIN);
+    begin(&mut machine);
+    execute(&mut machine, insert(table, &[1])).unwrap();
+    let program = build_program(&[WRITING], |routine| {
+        let cursor = cursor_on(routine, table);
+        push_insert_row(routine, cursor, 2, &[NULL]);
+        let (row_set, rowid) = (routine.row_set(), load_one(routine, integer(1)));
+        routine.push(Instruction::AddToRowSet { row_set, rowid });
+    });
+    assert_eq!(execute(&mut machine, program), Err(VmError::OutOfMemory));
+    assert!(machine.is_in_transaction());
+    assert_eq!(rowids(&mut machine, table), [1]);
+}
+
+/// Without its memory a filter spares no search, and the rows are the same.
+fn check_bloom_filters() {
+    let program = build_program(&[], |routine| {
+        let (filter, key) = (routine.bloom_filter(1000, 1), load_one(routine, integer(1)));
+        routine.push(Instruction::AddToFilter { filter, key: key.into() });
+        for value in [1, 2] {
+            let (key, if_absent) = (load_one(routine, integer(value)), routine.label());
+            routine.push(Instruction::JumpIfNotInFilter { filter, key: key.into(), to: if_absent });
+            push_emit_value(routine, integer(value));
+            routine.place(if_absent);
+        }
+    });
+    let (_, mut machine) = open_machine_with(MachineSettings { bloom_filter_limit: 999, ..MachineSettings::default() });
+    assert_eq!(run_program(&mut machine, program.clone()), Ok(integers([1, 2])));
+    machine.change_settings(|settings| settings.bloom_filter_limit = 1000);
+    assert_eq!(run_program(&mut machine, program), Ok(integers([1])));
+}
+
+/// A record longer than the limit is not read as a whole, and a value of it where that is no longer.
+fn check_long_records() {
+    let (vfs, mut machine) = open_machine();
+    let table = create_table(&mut machine, MAIN);
+    let index = create_tree(&mut machine, TreeKind::Index);
+    let key = || vec![ascending(Collation::Binary)];
+    let program = build_program(&[WRITING], |routine| {
+        let rows = cursor_on(routine, table);
+        push_insert_row(routine, rows, 1, &[integer(1), blob(&[7; 5000])]);
+        let entries = index_at(routine, index, key(), 2);
+        push_insert_key(routine, entries, &[integer(1), blob(&[7; 5000])]);
+    });
+    execute(&mut machine, program).unwrap();
+
+    let read_columns = |columns: &[usize]| {
+        build_program(&[READING], |routine| {
+            let cursor = table_in(routine, table.database, table.root, 3);
+            push_walk(routine, cursor, Direction::Forwards, |routine| push_emit_entry(routine, cursor.into(), columns));
+        })
+    };
+    let compare = build_program(&[READING], |routine| {
+        let cursor = index_at(routine, index, key(), 2);
+        push_walk(routine, cursor, Direction::Forwards, |routine| {
+            let (left, right) = (KeySource::Entry(cursor), load_one(routine, integer(2)).into());
+            let end = routine.label();
+            let if_less = Some(end);
+            routine.push(Instruction::CompareKey { left, right, if_less, if_equal: None, if_greater: None });
+            push_emit_value(routine, text("not less"));
+            routine.place(end);
+        });
+    });
+    let mut machine = connect(&vfs);
+    machine.change_settings(|settings| settings.length_limit = 5000);
+    assert_eq!(run_program(&mut machine, compare.clone()), Err(VmError::TooLong));
+    // The record is longer, and none of its values is.
+    let values = vec![vec![integer(1), integer(1), blob(&[7; 5000]), NULL]];
+    assert_eq!(run_program(&mut machine, read_columns(&[0, 1, 2])), Ok(values));
+    machine.change_settings(|settings| settings.length_limit = 4999);
+    assert_eq!(run_program(&mut machine, read_columns(&[1])), Err(VmError::TooLong));
+    assert_eq!(run_program(&mut machine, read_columns(&[0])), Ok(vec![vec![integer(1), integer(1)]]));
+    machine.change_settings(|settings| settings.length_limit = 6000);
+    assert_eq!(run_program(&mut machine, compare), Ok(vec![]));
+}
+
+/// A small file whose record states gigabytes: as a whole it is too long past the limit. Below that, and for a value of
+/// it, the file has no such pages. None of these takes the memory.
+fn check_stated_lengths() {
+    let (vfs, mut machine) = open_machine();
+    let table = create_table(&mut machine, MAIN);
+    let program = build_program(&[WRITING], |routine| {
+        let cursor = cursor_on(routine, table);
+        push_insert_row(routine, cursor, 1, &[integer(1), blob(&[7; 5000])]);
+    });
+    execute(&mut machine, program).unwrap();
+    let sound = read_file(&*vfs, DATABASE);
+    let page = (table.root.get() as usize - 1) * 512;
+    let cell = page + usize::from(u16::from_be_bytes([sound[page + 5], sound[page + 6]]));
+
+    // The varints of 2^31 and of 2^28, with the rowid behind them.
+    for (stated, code) in [([0x88, 0x80, 0x80, 0x80, 0, 1], 18), ([0x81, 0x80, 0x80, 0x80, 0, 1], 11)] {
+        let mut damaged = sound.clone();
+        damaged[cell..cell + 6].copy_from_slice(&stated);
+        let files = MemoryVfs::new(1, 0);
+        plant_file(&files, DATABASE, &damaged);
+        let mut machine = connect(&files);
+        for (is_whole, code) in [(true, code), (false, 11)] {
+            let program = build_program(&[READING], |routine| {
+                let cursor = cursor_on(routine, table);
+                push_walk(routine, cursor, Direction::Forwards, |routine| {
+                    let (cursor, into) = (cursor.into(), routine.register());
+                    routine.push(match is_whole {
+                        true => Instruction::RowData { cursor, into },
+                        false => Instruction::Column { cursor, column: 0, missing: NULL, into },
+                    });
+                    push_emit(routine, into);
+                });
+            });
+            let answer = run_program(&mut machine, program).map_err(|error| error.code().number());
+            assert_eq!(answer, Err(code), "{}", is_whole);
+        }
+    }
+}

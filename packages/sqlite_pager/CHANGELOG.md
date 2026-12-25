@@ -31,6 +31,9 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
   - `CacheLimit::Bytes` allows as many pages as the bytes have room for, by the page size that the database has.
 - share one wait for locks among several transactions (#66)
   - `LockBudget` gives a `Patience::Handler` the pauses of `Patience::Timeout`, out of one time for all of them.
+- keep a large journal of a temporary database in a temporary file (#0)
+  - The journal of `Pager::open_temporary` and the pages its savepoints need leave memory past 64 KiB each, for files of
+    `Vfs::open_temporary`, so that the memory of a transaction stays bounded and the file system sees all it takes.
 
 ## 0.1.0
 

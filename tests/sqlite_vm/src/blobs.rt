@@ -11,8 +11,8 @@ use rattlebell__sqlite_vm::core::conversion::ValueType as PlacedType;
 use rattlebell__sqlite_vm::core::value_place::{header_length, place_of, ValuePlace, LENGTH_SIZE};
 use rattlebell__sqlite_vm::{
     ConflictClause, ConstraintKind, DatabaseUse, Direction, Instruction, Machine, MachineSettings, Program,
-    ProgramBuilder, RoutineBuilder, SeekBound, StatementId, TableCursor, TableSource, TransactionAction, ValueType,
-    VmError, WriteIntent,
+    ProgramBuilder, Root, RoutineBuilder, SeekBound, StatementId, TableCursor, TableSource, TransactionAction,
+    ValueType, VmError, WriteIntent,
 };
 use sqlite_test_support::databases::{new_database, open_btree};
 use sqlite_test_support::files::{crash_of_program, plant_file, read_file};
@@ -23,7 +23,7 @@ use super::stored_table::{create_table, cursor_on, inserting, rowids, schema_tab
 use super::support::{
     begin, blob, build_program, commit, connect, define_with_parameters, execute, integer, load_one, open_machine,
     open_trees, push_emit, push_fail, push_insert_row, push_record, remaining_rows, roll_back, roll_back_to,
-    run_program, savepoint, start, table_in, text, transact, DATABASE, MAIN, NULL, READING, WRITING,
+    run_program, savepoint, start, table_in, text, transact, DATABASE, MAIN, NULL, READING, TEMPORARY, WRITING,
 };
 
 pub fn run() {
@@ -76,6 +76,9 @@ fn check_places() {
                 Value::Blob(bytes) => (PlacedType::Blob, bytes),
             };
             assert_eq!((place.value_type, content.to_vec()), expected, "{}", column);
+            let alone = [&place.own_header(), content].concat();
+            let mut values = RecordReader::new(&alone).map(|value| value.unwrap().to_value());
+            assert_eq!((values.next(), values.next()), (Some(value.unwrap().to_value()), None), "{}", column);
         }
         assert_eq!(place_of(header, length, values.len()), Ok(None));
     }
@@ -88,13 +91,14 @@ fn check_damaged_places() {
     // The longest header that is none.
     assert_eq!(header_length(&[0x86, 0x80, 0x03], 1 << 40), Ok(98307));
 
+    let one_byte = ValuePlace { serial_type: 1, value_type: PlacedType::Integer, start: 3, length: 1 };
     for (header, length, column, expected) in [
         (&[3, 9, 0x81][..], 3, 1, Err(RecordError::CutType)),
         (&[3, 9, 10], 3, 1, Err(RecordError::ReservedType)),
         (&[3, 1, 6], 5, 1, Err(RecordError::ContentLength)),
         (&[3, 1, 6], 2, 0, Err(RecordError::ContentLength)),
         // What is behind the column stays unseen.
-        (&[3, 1, 10], 4, 0, Ok(Some(ValuePlace { value_type: PlacedType::Integer, start: 3, length: 1 }))),
+        (&[3, 1, 10], 4, 0, Ok(Some(one_byte))),
         // A length that only a hostile file states.
         (&[10, 255, 255, 255, 255, 255, 255, 255, 255, 255], 99, 0, Err(RecordError::ContentLength)),
     ] {
@@ -308,47 +312,102 @@ fn check_changes_beside() {
         put(&mut machine, table, rowid, &[blob(&[7; 100])]);
     }
     assert_eq!(read(&mut machine, statement, 0, 11), Ok(b"Hello world".to_vec()));
-    // Its own row, whose value before this one takes more bytes now, and another content of the same length.
-    put(&mut machine, table, 1, &[integer(1 << 50), text("HELLO WORLD")]);
-    machine.write_blob(statement, 6, b"w").unwrap();
-    assert_eq!(read(&mut machine, statement, 0, 11), Ok(b"HELLO wORLD".to_vec()));
-    // A second handle on the same value.
+    // The end of another handle, and a change of the row with the same rowid in another table.
+    let second = create_table(&mut machine, TEMPORARY);
+    put(&mut machine, second, 1, &[NULL]);
+    remove(&mut machine, table, 30);
+    // A second handle on the same value, and one on another value of the row.
     let other = open_to_write(&mut machine, table, (1, 1));
+    let beside = open_to_write(&mut machine, table, (1, 2));
     machine.write_blob(other, 0, b"J").unwrap();
-    assert_eq!(read(&mut machine, statement, 0, 5), Ok(b"JELLO".to_vec()));
-    machine.write_blob(statement, 4, b"Y").unwrap();
-    assert_eq!(read(&mut machine, other, 0, 5), Ok(b"JELLY".to_vec()));
+    machine.write_blob(beside, 0, b"J").unwrap();
+    assert_eq!(read(&mut machine, statement, 0, 5), Ok(b"Jello".to_vec()));
+    machine.write_blob(statement, 4, b"y").unwrap();
+    assert_eq!(read(&mut machine, other, 0, 5), Ok(b"Jelly".to_vec()));
     machine.finalize(other).unwrap();
+    machine.finalize(beside).unwrap();
+    assert_eq!(read(&mut machine, statement, 0, 5), Ok(b"Jelly".to_vec()));
     machine.finalize(statement).unwrap();
-    assert_eq!(value_of(&mut connect(&vfs), table, (1, 1)), b"JELLY wORLD");
+    assert_eq!(value_of(&mut connect(&vfs), table, (1, 1)), b"Jelly world");
 }
 
-/// A row that is gone and a value of another type or length end the handle, which keeps what it wrote.
+/// Takes a row out, by a cursor that stands on it.
+fn remove(machine: &mut Machine, table: StoredTable, rowid: i64) {
+    let program = build_program(&[DatabaseUse { database: table.database, ..WRITING }], |routine| {
+        let cursor = cursor_on(routine, table);
+        push_remove(routine, cursor, rowid);
+    });
+    execute(machine, program).unwrap();
+}
+
+fn push_remove(routine: &mut RoutineBuilder, cursor: TableCursor, rowid: i64) {
+    let (rowid, if_none) = (load_one(routine, integer(rowid)), routine.label());
+    routine.push(Instruction::SeekRow { cursor, bound: SeekBound::Equal, rowid, if_none });
+    routine.push(Instruction::Delete { cursor: cursor.into(), is_counted: false, reported: None });
+    routine.place(if_none);
+}
+
+/// The values of the row 1 of `open_with_values`.
+fn same_values() -> [Value; 6] {
+    [integer(5), text("hello world"), blob(&pattern(5000)), NULL, Value::Real(1.5), blob(&[])]
+}
+
+/// Every change of its row by a statement ends the handle, which keeps what it wrote. As `invalidateIncrblobCursors` in
+/// `btree.c`, which looks at the rowid alone.
 fn check_ends_by_a_change() {
-    let removing: fn(&mut Machine, StoredTable) = |machine, table| {
+    let empty: fn(&mut Machine, StoredTable) = |machine, table| {
         let program = build_program(&[WRITING], |routine| {
             let cursor = cursor_on(routine, table);
             routine.push(Instruction::Clear { cursor: cursor.into() });
         });
         execute(machine, program).unwrap();
-        put(machine, table, 2, &[integer(5), text("hello world")]);
+        put(machine, table, 9, &same_values());
     };
-    let changes: [fn(&mut Machine, StoredTable); 6] = [
-        removing,
+    let changes: [fn(&mut Machine, StoredTable); 11] = [
+        empty,
+        |machine, table| {
+            let program = build_program(&[WRITING], |routine| {
+                let StoredTable { database, root } = table;
+                routine.push(Instruction::ClearTree { database, root: Root::Page(root), is_counted: false });
+            });
+            execute(machine, program).unwrap();
+            put(machine, table, 9, &same_values());
+        },
+        |machine, table| remove(machine, table, 1),
+        |machine, table| {
+            remove(machine, table, 1);
+            put(machine, table, 1, &same_values());
+        },
+        // The same row again, and one with a change in another column alone.
+        |machine, table| put(machine, table, 1, &same_values()),
+        |machine, table| put(machine, table, 1, &[integer(6), text("hello world")]),
+        |machine, table| put(machine, table, 1, &[integer(5), text("HELLO WORLD")]),
         |machine, table| put(machine, table, 1, &[integer(5), text("hello worlds")]),
-        |machine, table| put(machine, table, 1, &[integer(5), blob(b"hello world")]),
         |machine, table| put(machine, table, 1, &[integer(5), NULL]),
-        |machine, table| put(machine, table, 1, &[integer(5), integer(6)]),
         |machine, table| put(machine, table, 1, &[integer(5)]),
+        // A statement that fails, and so undoes its change.
+        |machine, table| {
+            let program = inserting(table, &[1], |routine| {
+                push_fail(routine, ConflictClause::Abort, ConstraintKind::Check)
+            });
+            execute(machine, program).unwrap_err();
+        },
     ];
     for (number, change) in changes.iter().enumerate() {
         for is_writing in [false, true] {
             let (vfs, mut machine, table) = open_with_values();
-            let statement = open_to_write(&mut machine, table, (1, 1));
-            let kept = open_to_write(&mut machine, table, (1, 2));
-            machine.write_blob(kept, 0, b"kept").unwrap();
             put(&mut machine, table, 9, &[text("kept")]);
+            let statement = open_to_write(&mut machine, table, (1, 1));
+            let beside = open_to_write(&mut machine, table, (1, 2));
+            put(&mut machine, table, 8, &[text("kept")]);
+            let kept = open_to_write(&mut machine, table, (8, 0));
+            machine.write_blob(kept, 0, b"K").unwrap();
             change(&mut machine, table);
+            assert_eq!(read(&mut machine, beside, 0, 1), Err(VmError::Aborted), "change {}", number);
+            machine.finalize(beside).unwrap();
+            let is_emptied = number < 2;
+            let of_kept = read(&mut machine, kept, 0, 4);
+            assert_eq!(of_kept, if is_emptied { Err(VmError::Aborted) } else { Ok(b"Kept".to_vec()) });
             for _ in 0..2 {
                 let answer = if is_writing {
                     machine.write_blob(statement, 0, b"H")
@@ -361,8 +420,12 @@ fn check_ends_by_a_change() {
             }
             machine.finalize(statement).unwrap();
             machine.finalize(kept).unwrap();
-            let last = if number == 0 { 2 } else { 9 };
-            assert_eq!(rowids(&mut connect(&vfs), table).last(), Some(&last), "change {}", number);
+            let expected: &[i64] = match number {
+                0 | 1 => &[9],
+                2 => &[8, 9],
+                _ => &[1, 8, 9],
+            };
+            assert_eq!(rowids(&mut connect(&vfs), table), expected, "change {}", number);
         }
     }
     assert_eq!(VmError::Aborted.code().number(), 4);

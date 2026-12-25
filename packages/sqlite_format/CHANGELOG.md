@@ -23,6 +23,8 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
     samples, as SQLite does: each fault counts for something, and none is an error.
 - let a module declare its table by SQL (#69)
   - The `Default` of `SortDirection` is `Ascending`.
+- tell how long a value of a record is by its type (#0)
+  - `content_length` gives the bytes of content that a type in the header of a record stands for.
 
 ### Fixes
 
