@@ -1,0 +1,723 @@
+//! The copy of all pages of one database over those of another one: in steps of every size, over databases that change
+//! or are locked in between, and with a fault at every call. `crash.rt` stops the same copies at every step of the
+//! device.
+
+use rattlebell__sqlite_format::{
+    DatabaseHeader, FormatVersion, NewDatabase, PageHeader, PageKind, PageNumber, TextEncoding, WriteVersion,
+};
+use rattlebell__sqlite_pager::{
+    CheckpointMode, CopyProgress, JournalMode, PageCopy, PageImage, Pager, PagerError, PagerSettings, Synchronous,
+    TransactionState, WriteIntent,
+};
+use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, Vfs};
+use sqlite_test_support::files::read_file;
+use sqlite_test_support::lawful;
+use sqlite_test_support::pages::{geometry, page};
+use sqlite_test_support::random::below;
+use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
+
+use super::support::{
+    check_ended_journal, commit, commit_modes, crash_of_program, fill, marks, new_database, numbered_database, open,
+    open_with, pages_of, settings, stored_marks, stored_pages, try_fill, CommitMode, DATABASE,
+};
+
+/// The size of the pages of a database, and their number.
+type Shape = (u32, u32);
+
+const OVER_JOURNAL: CommitMode = CommitMode::Journal(JournalMode::Delete);
+
+pub fn run() {
+    let shapes: [(Shape, Shape); 9] = [
+        ((512, 9), (512, 3)),
+        ((512, 3), (512, 9)),
+        ((512, 5), (512, 5)),
+        ((512, 7), (512, 0)),
+        // The original file ends in the middle of the copy, and behind it.
+        ((1024, 7), (512, 9)),
+        ((4096, 1), (512, 9)),
+        ((512, 9), (4096, 2)),
+        ((512, 40), (1024, 3)),
+        ((65536, 2), (512, 9)),
+    ];
+    for mode in commit_modes() {
+        for source_mode in [OVER_JOURNAL, CommitMode::Log] {
+            for (source, target) in shapes {
+                for cache_limit in [0, 3, 500] {
+                    for pages in [1, 4, u32::MAX] {
+                        check_copy_of(mode, source_mode, source, target, cache_limit, pages);
+                    }
+                }
+            }
+        }
+        check_empty_source(mode);
+        check_random_steps(mode);
+    }
+    check_reserved_bytes();
+    check_savepoints();
+    check_changed_source();
+    check_changed_target();
+    check_locks();
+    check_page_of_the_lock_bytes();
+    check_faults();
+    check_types();
+}
+
+/// A database whose pages repeat the byte `first_byte` for page 1, the next one for page 2, and so on, with
+/// `user_version` and `schema_cookie` in its header.
+fn filled_database(mode: CommitMode, shape: Shape, first_byte: u8, user_version: i32, schema_cookie: u32) -> MemoryVfs {
+    let (page_size, page_count) = shape;
+    if page_count == 0 {
+        return MemoryVfs::new(1, 0);
+    }
+    let vfs = numbered_database(page_size, page_count);
+    let mut pager = open(&vfs);
+    pager.begin_write(WriteIntent::Reserved).unwrap();
+    for number in 1..=page_count {
+        fill(&mut pager, number, first_byte + number as u8 - 1);
+    }
+    pager
+        .update_header(|fields| {
+            fields.caller.user_version = user_version;
+            fields.caller.schema_cookie = schema_cookie;
+        })
+        .unwrap();
+    pager.commit().unwrap();
+    pager.end_read().unwrap();
+    if mode == CommitMode::Log {
+        pager.convert_to(FormatVersion::WriteAheadLog).unwrap();
+    }
+    vfs
+}
+
+fn source_in(mode: CommitMode, shape: Shape) -> MemoryVfs {
+    filled_database(mode, shape, 1, 5, 70)
+}
+
+fn target_in(mode: CommitMode, shape: Shape) -> MemoryVfs {
+    filled_database(mode, shape, 101, 6, 80)
+}
+
+fn open_target(files: &MemoryVfs, mode: CommitMode, cache_limit: usize) -> Pager {
+    open_with(files.clone(), OpenMode::ReadWriteCreate, mode.settings(Synchronous::Full, cache_limit))
+}
+
+fn header_of(pages: &[PageImage]) -> Option<DatabaseHeader> {
+    pages.first().map(|first_page| DatabaseHeader::parse(first_page).unwrap())
+}
+
+/// Whether both databases hold the same, but for what a header says of its file.
+fn is_same_content(left: &[PageImage], right: &[PageImage]) -> bool {
+    let content =
+        |pages: &[PageImage]| header_of(pages).map(|header| (header.geometry, header.encoding, header.fields));
+    let behind_header = |pages: &[PageImage]| pages.first().map(|first_page| first_page[100..].to_vec());
+    left.len() == right.len()
+        && content(left) == content(right)
+        && behind_header(left) == behind_header(right)
+        && left.iter().skip(1).eq(right.iter().skip(1))
+}
+
+/// Checks a committed copy of `source` over a database with the header `former`.
+fn check_copied(copied: &[PageImage], source: &[PageImage], former: Option<&DatabaseHeader>) {
+    assert!(is_same_content(copied, source));
+    let header = header_of(copied).unwrap();
+    let journal = FormatVersion::RollbackJournal;
+    let (change_counter, read_version, write_version) = match former {
+        Some(former) => (former.change_counter, former.read_version, former.write_version),
+        None => (0, journal, WriteVersion::Known(journal)),
+    };
+    assert_eq!(header.change_counter, change_counter + 1);
+    assert_eq!((header.read_version, header.write_version), (read_version, write_version));
+    assert_eq!(header.stated_page_count(), Some(copied.len() as u32));
+}
+
+/// Goes on with `copy` until it is done.
+fn finish(copy: &mut PageCopy, source: &mut Pager, target: &mut Pager, pages: u32) -> Result<(), PagerError> {
+    while !copy.step(source, target, pages)?.is_done() {}
+    Ok(())
+}
+
+fn left(pages_left: u32, page_count: u32) -> Result<CopyProgress, PagerError> {
+    Ok(CopyProgress { pages_left, page_count })
+}
+
+fn check_copy_of(
+    mode: CommitMode,
+    source_mode: CommitMode,
+    source_shape: Shape,
+    target_shape: Shape,
+    cache_limit: usize,
+    pages: u32,
+) {
+    let context = (mode, source_mode, source_shape, target_shape, cache_limit, pages);
+    let source_files = source_in(source_mode, source_shape);
+    let source_pages = stored_pages(&source_files);
+    let files = target_in(mode, target_shape);
+    let before = stored_pages(&files);
+    let mut source = open(&source_files);
+    let mut target = open_target(&files, mode, cache_limit);
+    let mut copy = PageCopy::default();
+
+    if mode == CommitMode::Log && target_shape.1 > 0 && source_shape.0 != target_shape.0 {
+        assert_eq!(copy.step(&mut source, &mut target, pages), Err(PagerError::ReadOnly), "{:?}", context);
+        // The transaction changed nothing, and works on.
+        assert_eq!(pages_of(&mut target), Ok(before.clone()));
+        target.commit().unwrap();
+        assert!(stored_pages(&crash_of_program(&files)) == before, "{:?}", context);
+        return;
+    }
+
+    // Without a journal a rollback may lose the database.
+    if mode != CommitMode::Journal(JournalMode::Off) {
+        copy.step(&mut source, &mut target, source_shape.1.div_ceil(2)).unwrap();
+        target.rollback().unwrap();
+        assert_eq!(target.transaction(), TransactionState::Read);
+        assert!(pages_of(&mut target).unwrap() == before, "{:?}", context);
+    }
+
+    let page_count = source_shape.1;
+    let mut pages_left = page_count;
+    while pages_left > 0 {
+        pages_left = pages_left.saturating_sub(pages);
+        assert_eq!(copy.step(&mut source, &mut target, pages), left(pages_left, page_count), "{:?}", context);
+        assert_eq!((source.transaction(), target.transaction()), (TransactionState::None, TransactionState::Write));
+        if mode.survives_crash() {
+            assert!(stored_pages(&crash_of_program(&files)) == before, "{:?}", context);
+        }
+    }
+    // Further steps change nothing.
+    assert_eq!(copy.step(&mut source, &mut target, pages), left(0, page_count));
+    target.commit().unwrap();
+    let former = header_of(&before);
+    check_copied(&pages_of(&mut target).unwrap(), &source_pages, former.as_ref());
+    target.end_read().unwrap();
+    check_copied(&stored_pages(&crash_of_program(&files)), &source_pages, former.as_ref());
+    drop(target);
+    check_copied(&stored_pages(&files), &source_pages, former.as_ref());
+    assert_eq!(read_file(&files, DATABASE).len() as u32, source_shape.0 * source_shape.1, "{:?}", context);
+    if let CommitMode::Journal(journal_mode) = mode {
+        check_ended_journal(&files, journal_mode);
+    }
+    drop(source);
+    assert!(stored_pages(&source_files) == source_pages, "{:?}", context);
+}
+
+/// As `sqlite3` 3.55.0 does it for `.restore` of an empty file, but for the encoding, which it leaves at 0. That reads
+/// as UTF-8.
+fn check_empty_source(mode: CommitMode) {
+    for (target_shape, cache_limit) in [((512, 9), 0), ((512, 9), 500), ((4096, 1), 500), ((512, 0), 500)] {
+        let files = target_in(mode, target_shape);
+        let former = header_of(&stored_pages(&files));
+        let mut source = open(&MemoryVfs::new(1, 0));
+        let mut target = open_target(&files, mode, cache_limit);
+        let mut copy = PageCopy::default();
+        for pages in [0, 1, 1] {
+            assert_eq!(copy.step(&mut source, &mut target, pages), left(0, 0));
+        }
+        target.commit().unwrap();
+        let pages = pages_of(&mut target).unwrap();
+        let Some(former) = former else {
+            assert!(pages.is_empty() && read_file(&files, DATABASE).is_empty());
+            continue;
+        };
+        let header = header_of(&pages).unwrap();
+        assert_eq!((pages.len(), header.geometry, header.encoding), (1, former.geometry, TextEncoding::Utf8));
+        assert_eq!((header.read_version, header.write_version), (former.read_version, former.write_version));
+        assert_eq!(header.change_counter, former.change_counter + 1);
+        assert_eq!((header.fields.caller.schema_cookie, header.fields.caller.user_version), (81, 0));
+        let root = PageHeader::parse(&pages[0], PageNumber::FIRST, &header.geometry).unwrap();
+        assert_eq!((root.kind(), root.cell_count, root.content_start), (PageKind::TableLeaf, 0, pages[0].len()));
+        assert!(pages[0][108..].iter().all(|byte| *byte == 0));
+        assert!(stored_pages(&crash_of_program(&files)) == pages);
+    }
+}
+
+/// The bytes at the end of a page that an extension keeps come from the source, in WAL mode too.
+fn check_reserved_bytes() {
+    let source_files = MemoryVfs::new(1, 0);
+    let mut source = open(&source_files);
+    source.begin_write(WriteIntent::Reserved).unwrap();
+    source.create_database(&NewDatabase { geometry: geometry(512, 32), ..new_database(512) }).unwrap();
+    source.append_page().unwrap();
+    source.commit().unwrap();
+    source.end_read().unwrap();
+    for mode in commit_modes() {
+        let files = target_in(mode, (512, 4));
+        let before = stored_pages(&files);
+        let mut target = open_target(&files, mode, 500);
+        let mut copy = PageCopy::default();
+        copy.step(&mut source, &mut target, 1).unwrap();
+        assert_eq!(target.geometry(), Some(geometry(512, 32)));
+        target.rollback().unwrap();
+        assert_eq!((target.geometry(), pages_of(&mut target)), (Some(geometry(512, 0)), Ok(before)));
+        finish(&mut copy, &mut source, &mut target, 1).unwrap();
+        target.commit().unwrap();
+        target.end_read().unwrap();
+        target.begin_read().unwrap();
+        assert_eq!((target.geometry(), marks(&mut target)), (Some(geometry(512, 32)), vec![0, 0]));
+    }
+}
+
+fn check_savepoints() {
+    for mode in commit_modes() {
+        for cache_limit in [0, 500] {
+            let files = target_in(mode, (512, 6));
+            let before = stored_pages(&files);
+            let mut target = open_target(&files, mode, cache_limit);
+            let mut copy = PageCopy::default();
+            let mut source = open(&source_in(OVER_JOURNAL, (512, 9)));
+            target.begin_write(WriteIntent::Reserved).unwrap();
+            target.open_savepoint().unwrap();
+            finish(&mut copy, &mut source, &mut target, 2).unwrap();
+            assert_eq!(marks(&mut target), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            target.rollback_to_savepoint(0).unwrap();
+            assert_eq!(pages_of(&mut target).unwrap(), before);
+            // The copy sees that its pages are gone.
+            assert_eq!(copy.step(&mut source, &mut target, 2), left(7, 9));
+            target.rollback_to_savepoint(0).unwrap();
+
+            // Pages of another form do not go together with those of the savepoint, not even an equal number of them.
+            let mut other = open(&source_in(OVER_JOURNAL, (1024, 6)));
+            let mut other_copy = PageCopy::default();
+            assert_eq!(other_copy.step(&mut other, &mut target, 1), Err(PagerError::SavepointOpen));
+            assert_eq!(pages_of(&mut target).unwrap(), before);
+            finish(&mut copy, &mut source, &mut target, 2).unwrap();
+            target.release_savepoint(0).unwrap();
+            if mode != CommitMode::Log {
+                finish(&mut other_copy, &mut other, &mut target, 2).unwrap();
+                // One in the new form works.
+                target.open_savepoint().unwrap();
+                fill(&mut target, 3, 33);
+                target.append_page().unwrap();
+                target.rollback_to_savepoint(0).unwrap();
+                assert_eq!(marks(&mut target), vec![1, 2, 3, 4, 5, 6]);
+            }
+            target.commit().unwrap();
+            let expected: u8 = if mode == CommitMode::Log { 9 } else { 6 };
+            assert_eq!(stored_marks(&crash_of_program(&files)), (1..=expected).collect::<Vec<u8>>());
+        }
+    }
+}
+
+/// What happens to a source of eight pages between two steps, with the pages it then has.
+type SourceChange = (fn(&mut Pager) -> Result<(), PagerError>, u32);
+
+/// What leaves the pages as they are, so that a copy goes on.
+const IDLE_CALLS: [fn(&mut Pager) -> Result<(), PagerError>; 4] = [
+    |source| {
+        source.begin_read()?;
+        source.read(page(8))?;
+        source.end_read()
+    },
+    |source| {
+        source.begin_write(WriteIntent::Exclusive)?;
+        source.commit()?;
+        source.end_read()
+    },
+    |source| {
+        source.begin_write(WriteIntent::Reserved)?;
+        source.end_read()
+    },
+    |source| source.checkpoint(CheckpointMode::Truncate).map(|_| ()),
+];
+
+const SOURCE_CHANGES: [SourceChange; 5] = [
+    // In WAL mode this leaves the header as it was.
+    (
+        |source| {
+            commit(source, &[(2, 22)])?;
+            source.end_read()
+        },
+        8,
+    ),
+    (
+        |source| {
+            source.begin_write(WriteIntent::Reserved)?;
+            source.truncate_image(page(5))?;
+            source.commit()?;
+            source.end_read()
+        },
+        5,
+    ),
+    (
+        |source| {
+            source.begin_write(WriteIntent::Reserved)?;
+            source.append_page()?;
+            source.commit()?;
+            source.end_read()
+        },
+        9,
+    ),
+    (
+        |source| {
+            source.begin_write(WriteIntent::Reserved)?;
+            source.truncate_image(page(7))?;
+            source.append_page()?;
+            source.commit()?;
+            source.end_read()
+        },
+        8,
+    ),
+    // The change is not committed when the next step reads it.
+    (
+        |source| {
+            source.begin_write(WriteIntent::Reserved)?;
+            try_fill(source, 1, 11)
+        },
+        8,
+    ),
+];
+
+fn check_changed_source() {
+    for source_mode in [OVER_JOURNAL, CommitMode::Log] {
+        for mode in [OVER_JOURNAL, CommitMode::Log] {
+            for (change, page_count) in SOURCE_CHANGES {
+                let mut source = open(&source_in(source_mode, (512, 8)));
+                let mut target = open_target(&target_in(mode, (512, 3)), mode, 2);
+                let mut copy = PageCopy::default();
+                assert_eq!(copy.step(&mut source, &mut target, 2), left(6, 8));
+                for (index, call) in IDLE_CALLS.into_iter().enumerate() {
+                    call(&mut source).unwrap();
+                    assert_eq!(copy.step(&mut source, &mut target, 1), left(5 - index as u32, 8));
+                }
+                change(&mut source).unwrap();
+                assert_eq!(copy.step(&mut source, &mut target, 1), left(page_count - 1, page_count));
+                finish(&mut copy, &mut source, &mut target, 3).unwrap();
+                source.begin_read().unwrap();
+                assert!(is_same_content(&pages_of(&mut target).unwrap(), &pages_of(&mut source).unwrap()));
+                if source.transaction() == TransactionState::Write {
+                    // What was read is undone, so it counts as another change.
+                    source.rollback().unwrap();
+                    assert_eq!(copy.step(&mut source, &mut target, 1), left(7, 8));
+                    assert_eq!(source.transaction(), TransactionState::Read);
+                    finish(&mut copy, &mut source, &mut target, 3).unwrap();
+                    assert_eq!(marks(&mut target), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+                }
+                target.commit().unwrap();
+            }
+        }
+    }
+    // Another program changes the source.
+    let source_files = source_in(OVER_JOURNAL, (512, 8));
+    let mut source = open(&source_files);
+    let mut target = open_target(&target_in(OVER_JOURNAL, (1024, 3)), OVER_JOURNAL, 500);
+    let mut copy = PageCopy::default();
+    assert_eq!(copy.step(&mut source, &mut target, 5), left(3, 8));
+    commit(&mut open(&source_files), &[(3, 33)]).unwrap();
+    assert_eq!(copy.step(&mut source, &mut target, 5), left(3, 8));
+    assert_eq!(copy.step(&mut source, &mut target, 5), left(0, 8));
+    assert_eq!(marks(&mut target), vec![1, 2, 33, 4, 5, 6, 7, 8]);
+    // It becomes one of other pages, and then an empty one.
+    let mut other = open(&source_in(OVER_JOURNAL, (4096, 3)));
+    let mut other_program = open(&source_files);
+    finish(&mut PageCopy::default(), &mut other, &mut other_program, 9).unwrap();
+    other_program.commit().unwrap();
+    drop(other_program);
+    assert_eq!(copy.step(&mut source, &mut target, 1), left(2, 3));
+    finish(&mut copy, &mut source, &mut target, 1).unwrap();
+    assert_eq!((target.geometry(), marks(&mut target)), (Some(geometry(4096, 0)), vec![1, 2, 3]));
+    source_files.open(DATABASE, OpenMode::ReadWrite).unwrap().truncate(0).unwrap();
+    assert_eq!(copy.step(&mut source, &mut target, 1), left(0, 0));
+    assert_eq!(target.page_count(), 1);
+    target.commit().unwrap();
+}
+
+/// A target that changes between two steps gets every page anew, also where another copy changed it.
+fn check_changed_target() {
+    for mode in [OVER_JOURNAL, CommitMode::Log] {
+        let mut source = open(&source_in(OVER_JOURNAL, (512, 8)));
+        let mut target = open_target(&target_in(mode, (512, 3)), mode, 2);
+        let mut copy = PageCopy::default();
+        copy.step(&mut source, &mut target, 6).unwrap();
+        fill(&mut target, 4, 44);
+        assert_eq!(copy.step(&mut source, &mut target, 6), left(2, 8));
+
+        let mut other_source = open(&target_in(OVER_JOURNAL, (512, 5)));
+        let mut other_copy = PageCopy::default();
+        assert_eq!(other_copy.step(&mut other_source, &mut target, 4), left(1, 5));
+        assert_eq!(copy.step(&mut source, &mut target, 6), left(2, 8));
+        assert_eq!(other_copy.step(&mut other_source, &mut target, 4), left(1, 5));
+        assert_eq!(other_copy.step(&mut other_source, &mut target, 4), left(0, 5));
+        assert_eq!(marks(&mut target), vec![101, 102, 103, 104, 105]);
+
+        // A half copy that somebody commits is no base for the rest.
+        copy.step(&mut source, &mut target, 6).unwrap();
+        target.commit().unwrap();
+        assert_eq!(copy.step(&mut source, &mut target, 7), left(1, 8));
+        finish(&mut copy, &mut source, &mut target, 7).unwrap();
+        target.commit().unwrap();
+        assert_eq!(marks(&mut target), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+}
+
+fn check_locks() {
+    let source_files = source_in(OVER_JOURNAL, (512, 8));
+    let files = target_in(OVER_JOURNAL, (1024, 3));
+    let mut source = open(&source_files);
+    let mut target = open_target(&files, OVER_JOURNAL, 2);
+    let mut copy = PageCopy::default();
+    let mut reader = open(&files);
+    reader.begin_read().unwrap();
+    assert_eq!(copy.step(&mut source, &mut target, 2), Err(PagerError::Busy));
+    assert_eq!((source.transaction(), target.transaction()), (TransactionState::None, TransactionState::None));
+
+    // In a transaction that lets others read until its commit, the pages stay in memory for as long.
+    target.begin_write(WriteIntent::Reserved).unwrap();
+    assert_eq!(copy.step(&mut source, &mut target, 2), left(6, 8));
+    let mut writer = open(&source_files);
+    writer.begin_write(WriteIntent::Exclusive).unwrap();
+    assert_eq!(copy.step(&mut source, &mut target, 2), Err(PagerError::Busy));
+    writer.end_read().unwrap();
+    assert_eq!(copy.step(&mut source, &mut target, 2), left(4, 8));
+    finish(&mut copy, &mut source, &mut target, 2).unwrap();
+    assert_eq!(target.commit(), Err(PagerError::Busy));
+    assert_eq!(marks(&mut reader), vec![101, 102, 103]);
+    reader.end_read().unwrap();
+    target.commit().unwrap();
+    target.end_read().unwrap();
+    reader.begin_read().unwrap();
+    assert_eq!(marks(&mut reader), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let mut read_only = open_with(files, OpenMode::ReadOnly, PagerSettings::default());
+    assert_eq!(copy.step(&mut source, &mut read_only, 2), Err(PagerError::ReadOnly));
+    assert_eq!(read_only.transaction(), TransactionState::None);
+}
+
+/// With pages of 65536 bytes the lock bytes lie on the page 16385, which both sides pass over.
+fn check_page_of_the_lock_bytes() {
+    let source_files = numbered_database(65536, 1);
+    let mut file = source_files.open(DATABASE, OpenMode::ReadWrite).unwrap();
+    file.truncate(16384 * 65536).unwrap();
+    file.write_at(&16384_u32.to_be_bytes(), 28).unwrap();
+    drop(file);
+    let options = settings(JournalMode::Off, Synchronous::Off, 2);
+    let mut source = open_with(source_files, OpenMode::ReadWrite, options);
+    source.begin_write(WriteIntent::Reserved).unwrap();
+    assert_eq!(source.append_page(), Ok(page(16386)));
+    fill(&mut source, 16386, 9);
+    source.commit().unwrap();
+    source.end_read().unwrap();
+
+    let mut target = open_with(numbered_database(512, 3), OpenMode::ReadWrite, options);
+    let mut copy = PageCopy::default();
+    assert_eq!(copy.step(&mut source, &mut target, 16383), left(3, 16386));
+    assert_eq!(copy.step(&mut source, &mut target, 1), left(2, 16386));
+    assert_eq!(copy.step(&mut source, &mut target, 1), left(0, 16386));
+    target.commit().unwrap();
+    target.end_read().unwrap();
+    target.begin_read().unwrap();
+    assert_eq!((target.page_count(), target.read(page(16386)).unwrap()[65535]), (16386, 9));
+    drop(source);
+
+    // In the new size another page has the number of the old one, which the journal does not hold.
+    let mut source = open(&numbered_database(512, 16387));
+    target.change_settings(|settings| settings.journal_mode = JournalMode::Memory);
+    finish(&mut copy, &mut source, &mut target, 1000).unwrap();
+    assert_eq!((target.page_count(), target.read(page(16385)).unwrap()[511]), (16387, 1));
+    target.rollback().unwrap();
+    assert_eq!((target.page_count(), target.read(page(16386)).unwrap()[65535]), (16386, 9));
+    assert_eq!(target.read(page(1)).unwrap()[65535], 1);
+}
+
+fn check_faults() {
+    // Whether a commit that no rollback could undo was found gone and found whole, over a journal and over the log.
+    let mut lost = [[false; 2]; 2];
+    let mut calls = 0;
+    for mode in commit_modes() {
+        for source_shape in [(512, 9), (512, 3), (1024, 5), (4096, 1)] {
+            if mode == CommitMode::Log && source_shape.0 != 512 {
+                continue;
+            }
+            for cache_limit in [2, 500] {
+                for synchronous in [Synchronous::Normal, Synchronous::Extra] {
+                    let settings = mode.settings(synchronous, cache_limit);
+                    calls += refuse_every_call(|refusal| {
+                        refuse_target(mode, settings, source_shape, refusal, &mut lost)
+                    });
+                }
+            }
+        }
+    }
+    assert!(calls > 1000, "{}", calls);
+    assert_eq!(lost, [[true; 2]; 2]);
+    for source_mode in [OVER_JOURNAL, CommitMode::Log] {
+        for mode in [OVER_JOURNAL, CommitMode::Log] {
+            assert!(refuse_every_call(|refusal| refuse_source(source_mode, mode, refusal)) > 20);
+        }
+    }
+}
+
+/// Copies in steps with `refusal` on the target, and checks that this is whole. Answers whether a call was refused.
+fn refuse_target(
+    mode: CommitMode,
+    settings: PagerSettings,
+    source_shape: Shape,
+    refusal: Refusal,
+    lost: &mut [[bool; 2]; 2],
+) -> bool {
+    let source_files = source_in(OVER_JOURNAL, source_shape);
+    let source_pages = stored_pages(&source_files);
+    let mut source = open(&source_files);
+    let files = target_in(mode, (512, 6));
+    let before = stored_pages(&files);
+    let vfs = WatchedVfs::new(files.clone());
+    let mut target = open_with(vfs.clone(), OpenMode::ReadWrite, settings);
+    let mut copy = PageCopy::default();
+    vfs.refuse(refusal);
+    let answer = finish(&mut copy, &mut source, &mut target, 2).and_then(|()| target.commit());
+    let context = (mode, settings, source_shape, refusal, answer);
+    if answer.is_ok() {
+        let is_refused = vfs.lift_refusal();
+        target.end_read().unwrap();
+        check_copied(&stored_pages(&crash_of_program(&files)), &source_pages, header_of(&before).as_ref());
+        return is_refused;
+    }
+    assert!(matches!(answer, Err(PagerError::Vfs(_))), "{:?}", context);
+    if target.transaction() == TransactionState::Write {
+        assert_eq!(copy.step(&mut source, &mut target, 2).map(|_| ()), answer);
+    }
+    let undone = target.rollback();
+    vfs.lift_refusal();
+    let is_lost = undone == Err(PagerError::RollbackLost);
+    if is_lost && !mode.survives_crash() {
+        let is_single_fault = !matches!(refusal, Refusal::From(_));
+        assert!(settings.journal_mode != JournalMode::Memory || !is_single_fault, "{:?}", context);
+        return true;
+    }
+    let left = stored_pages(&crash_of_program(&files));
+    if is_lost {
+        assert!(left == before || is_same_content(&left, &source_pages), "{:?}", context);
+        lost[usize::from(mode == CommitMode::Log)][usize::from(left != before)] = true;
+    } else {
+        assert!(left == before, "{:?}", context);
+    }
+    target.begin_read().unwrap();
+    assert!(pages_of(&mut target).unwrap() == left, "{:?}", context);
+    // The same copy begins anew.
+    finish(&mut copy, &mut source, &mut target, 2).unwrap();
+    target.commit().unwrap();
+    target.end_read().unwrap();
+    check_copied(&stored_pages(&crash_of_program(&files)), &source_pages, header_of(&left).as_ref());
+    true
+}
+
+/// Copies in steps with `refusal` on the source: the target is sound, and the copy goes on from where it stopped.
+fn refuse_source(source_mode: CommitMode, mode: CommitMode, refusal: Refusal) -> bool {
+    let source_files = source_in(source_mode, (512, 7));
+    let source_pages = stored_pages(&source_files);
+    let vfs = WatchedVfs::new(source_files);
+    let mut source = open_with(vfs.clone(), OpenMode::ReadWrite, settings(JournalMode::Delete, Synchronous::Full, 2));
+    let files = target_in(mode, (512, 3));
+    let former = header_of(&stored_pages(&files));
+    let mut target = open_target(&files, mode, 2);
+    let mut copy = PageCopy::default();
+    vfs.refuse(refusal);
+    let answer = finish(&mut copy, &mut source, &mut target, 3);
+    let is_refused = vfs.lift_refusal();
+    assert_eq!(answer.is_err(), is_refused, "{:?}", (source_mode, mode, refusal));
+    assert_eq!(source.transaction(), TransactionState::None);
+    finish(&mut copy, &mut source, &mut target, 3).unwrap();
+    target.commit().unwrap();
+    check_copied(&pages_of(&mut target).unwrap(), &source_pages, former.as_ref());
+    is_refused
+}
+
+/// Random steps while the source changes in every way and the target is rolled back or committed in between. A copy
+/// that says it is done has what the source has then, and a crash finds the last commit.
+fn check_random_steps(mode: CommitMode) {
+    for source_mode in [OVER_JOURNAL, CommitMode::Log] {
+        for cache_limit in [0, 3, 500] {
+            for seed in 0..4 {
+                run_random_steps(mode, source_mode, cache_limit, seed);
+            }
+        }
+    }
+}
+
+fn run_random_steps(mode: CommitMode, source_mode: CommitMode, cache_limit: usize, seed: u64) {
+    let random = MemoryVfs::new(seed, 0);
+    let source_files = source_in(source_mode, (512, 6));
+    let mut source = open(&source_files);
+    let files = target_in(mode, (512, 6));
+    let mut target = open_target(&files, mode, cache_limit);
+    let mut committed = stored_pages(&files);
+    let mut copy = PageCopy::default();
+    let mut done = 0;
+    for step in 0..300 {
+        let call = below(&random, 16);
+        let context = (mode, source_mode, cache_limit, seed, step, call);
+        let mut is_done = false;
+        match call {
+            0..=6 => match copy.step(&mut source, &mut target, below(&random, 5) as u32) {
+                Ok(progress) => is_done = progress.is_done(),
+                Err(error) => panic!("{:?}", (context, error)),
+            },
+            7 | 8 => {
+                let last_page = source_page_count(&mut source);
+                let number = 1 + below(&random, last_page as usize) as u32;
+                source.begin_write(WriteIntent::Reserved).unwrap();
+                fill(&mut source, number, below(&random, 256) as u8);
+                if call == 8 {
+                    source.commit().unwrap();
+                }
+            }
+            9 => {
+                source.begin_write(WriteIntent::Reserved).unwrap();
+                if source.page_count() < 12 {
+                    source.append_page().unwrap();
+                } else {
+                    source.truncate_image(page(2 + below(&random, 8) as u32)).unwrap();
+                }
+                source.commit().unwrap();
+            }
+            10 | 11 => source.end_read().unwrap(),
+            12 if source_mode != CommitMode::Log && source.transaction() == TransactionState::None => {
+                commit(&mut open(&source_files), &[(1, below(&random, 256) as u8)]).unwrap();
+            }
+            // The log of a target takes pages of one size alone.
+            13 if source_mode != CommitMode::Log && mode != CommitMode::Log => {
+                source.end_read().unwrap();
+                let shape = ([512, 1024, 4096][below(&random, 3)], 1 + below(&random, 9) as u32);
+                let mut other = open(&target_in(OVER_JOURNAL, shape));
+                finish(&mut PageCopy::default(), &mut other, &mut source, 9).unwrap();
+                source.commit().unwrap();
+            }
+            // Without a journal a rollback may lose the database.
+            14 if mode != CommitMode::Journal(JournalMode::Off) => target.end_read().unwrap(),
+            _ => {}
+        }
+        if is_done {
+            done += 1;
+            let is_read_open = source.transaction() != TransactionState::None;
+            source.begin_read().unwrap();
+            let pages = pages_of(&mut source).unwrap();
+            if !is_read_open {
+                source.end_read().unwrap();
+            }
+            assert!(is_same_content(&pages_of(&mut target).unwrap(), &pages), "{:?}", context);
+            if below(&random, 2) == 0 {
+                target.commit().unwrap();
+                committed = pages_of(&mut target).unwrap();
+                target.end_read().unwrap();
+            }
+        }
+        if mode.survives_crash() {
+            assert!(stored_pages(&crash_of_program(&files)) == committed, "{:?}", context);
+        }
+    }
+    assert!(done > 10, "{:?}", (mode, source_mode, cache_limit, seed, done));
+}
+
+/// The pages of `source`, whether a transaction is open there or not.
+fn source_page_count(source: &mut Pager) -> u32 {
+    source.begin_read().unwrap();
+    source.page_count()
+}
+
+fn check_types() {
+    let mut source = open(&numbered_database(512, 3));
+    let mut target = open(&MemoryVfs::new(1, 0));
+    let mut copy = PageCopy::default();
+    let progress = copy.step(&mut source, &mut target, 1).unwrap();
+    assert!(lawful::holds_laws(&PageCopy::default(), &PageCopy::default(), &copy));
+    assert!(lawful::holds_laws(&progress, &progress, &CopyProgress { pages_left: 3, page_count: 3 }));
+}

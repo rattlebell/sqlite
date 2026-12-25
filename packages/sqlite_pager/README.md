@@ -62,6 +62,11 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
     the database, with `None` for one that is not in WAL mode. Both need that no transaction is open.
   - `settings`, and `change_settings(change)`, whose journal mode, `synchronous`, and `auto_checkpoint_frames` hold from
     the next write transaction on.
+- `PageCopy`, the exchange of all pages of one database for those of another one, for VACUUM and an online backup.
+  `step(&mut self, source: &mut Pager, target: &mut Pager, pages) -> Result<CopyProgress, PagerError>` copies the next
+  `pages` pages. It begins the write transaction of the target where none is open, and the caller ends it: with
+  `commit` once `CopyProgress::is_done`, or at any time with `rollback`, which brings the old database back.
+  `CopyProgress { pages_left, page_count }` counts in pages of the source.
 - `PagerOptions { access, settings }` and `PagerSettings { journal_mode, synchronous, cache_limit,
   busy_timeout_milliseconds, auto_checkpoint_frames }`, whose `Default` is what SQLite starts with.
 - `JournalMode`: `Delete`, `Truncate`, `Persist`, `Memory`, `Off`. `Synchronous`: `Off`, `Normal`, `Full`, `Extra`.
@@ -124,6 +129,22 @@ Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
   `JournalMode::Memory` all of them stay in memory.
 - The page of the lock bytes, the one with the offset 2^30, is `PagerError::NoSuchPage`, and `append_page` passes over
   it.
+- A copy leaves the source free between two steps, so the source may change there: the next step then begins anew from
+  page 1, as it does where the target changed or its transaction ended. A source that changes more often than a copy
+  needs to finish keeps it from ever being done, unless a step takes all pages or the caller keeps a transaction open
+  on the source. SQLite hands the changes of the same connection on to the copy instead.
+- A copy reads what the source has not committed yet where that has a write transaction open. `sqlite3_backup_step`
+  answers SQLITE_BUSY there.
+- The target of a copy takes the page size of the source. Over the rollback journal its whole file goes into the journal
+  first, in one step, so the journal needs as much room as the database. In WAL mode another page size is
+  `PagerError::ReadOnly`, since the log has pages of one size.
+- After a copy the header of the target has everything from the source but the change counter, which goes on from its
+  own, and the mode, which stays. An empty target gets a rollback journal, also where the source is in WAL mode.
+- **The schema cookie of a copy is that of the source.** A program that has prepared statements for the old target tells
+  by the cookie that they are old, so whoever copies over a database that others use sets it with `update_header` to one
+  past the former cookie before the commit, as `sqlite3_backup_step` does.
+- A copy of an empty source over a database with pages makes that one of a single page without a schema, with the cookie
+  one past the former one.
 - A write of a page is assumed to leave its neighbours whole on a power loss, as the README of `sqlite_vfs` says.
   Where a sector is larger than a page, the neighbours are not journaled.
 - A pager is for one thread at a time. Two pagers on one file lock each other out, also in one process.
