@@ -83,6 +83,10 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    version may change it at will. So no other package names it, nor gives a sibling another name, below which a search
    would miss it; `scripts/check.sh` holds that too.
 
+   A module outside the core can be one that the tests drive by itself too, since it works over the types of a sibling,
+   as `plan` and `storage` in `sqlite_fts5` do over those of `sqlite_vm`. `testedModules` in the same file lists these,
+   and the root shows them as it shows the core.
+
 Every public item has a doc comment. A package that depends on a sibling takes it by path and by version, such as
 `{ "path": "../sqlite_format", "version": "^0.1.0" }`, since a publish needs the version.
 
