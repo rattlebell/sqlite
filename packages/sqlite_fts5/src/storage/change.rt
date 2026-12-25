@@ -1,0 +1,269 @@
+#![dialect(Rust)]
+
+//! What changes the rows of a table.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_vm::{whole_number_of, CallError, HostStatement, SubtypedValue};
+
+use crate::core::declaration::ContentKind;
+use crate::core::index::flush::{needs_flush_before, LastWrite};
+use crate::core::index::tombstones::delete_from_contentless;
+use crate::core::position::Position;
+use crate::core::sizes::{RowSizes, Totals};
+use crate::core::store::{BlockId, IndexStore};
+use crate::core::tokenizer::Tokenizer;
+use crate::failure::{mismatch, without_text, StorageError};
+use crate::shadow::content::{ContentRow, ContentRows, ContentWalk};
+use crate::shadow::sql::{self, keeps_content, ShadowTable};
+use crate::shadow::statement::{run, Refusal};
+use crate::shadow::{read_sizes, write_sizes, write_version, ShadowIndex};
+use crate::storage::row::{ColumnValue, NewRow};
+use crate::storage::{start_index, Storage};
+
+impl Storage {
+    /// Adds a row and answers its rowid.
+    pub fn insert(
+        &mut self,
+        row: &NewRow<'_>,
+        tokenizer: &mut dyn Tokenizer,
+        host: &mut dyn HostStatement,
+    ) -> Result<i64, StorageError> {
+        let rowid = self.insert_content(row, false, host)?;
+        self.insert_into_index(rowid, row, tokenizer, host)?;
+        Ok(rowid)
+    }
+
+    /// Writes the content of a row, in the place of one that is there where `replaces` says so, and answers its rowid.
+    /// A table that keeps no content only settles the rowid. `sqlite3Fts5StorageContentInsert`.
+    pub fn insert_content(
+        &mut self,
+        row: &NewRow<'_>,
+        replaces: bool,
+        host: &mut dyn HostStatement,
+    ) -> Result<i64, CallError> {
+        let encoding = host.context().encoding;
+        if !keeps_content(&self.definition) {
+            return match whole_number_of(row.rowid.as_value_ref(), encoding) {
+                Value::Integer(rowid) => Ok(rowid),
+                _ if self.definition.keeps_sizes => {
+                    // A row without sizes takes the next rowid. The sizes of the new row then replace it.
+                    write_sizes(host, &self.definition, Value::Null, Value::Null, Value::Null)?;
+                    Ok(host.context().counters.last_insert_rowid)
+                }
+                _ => Err(mismatch()),
+            };
+        }
+        let stored = row.columns.iter().map(|column| column.to_stored(&self.mark, encoding));
+        let (values, locales): (Vec<Value>, Vec<Value>) = stored.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+        let kept = self.definition.content_columns();
+        let columns = kept.iter().zip(values.into_iter().chain(locales));
+        let columns = columns.filter_map(|(name, value)| name.is_some().then_some(value));
+        let parameters: Vec<Value> = std::iter::once(row.rowid.clone()).chain(columns).collect();
+        let sql = sql::insert(&self.definition, ShadowTable::Content, parameters.len(), replaces);
+        run(host, &sql, Refusal::Damage, parameters)?;
+        Ok(host.context().counters.last_insert_rowid)
+    }
+
+    /// Adds a row whose content is written to the index. `sqlite3Fts5StorageIndexInsert`.
+    pub fn insert_into_index(
+        &mut self,
+        rowid: i64,
+        row: &NewRow<'_>,
+        tokenizer: &mut dyn Tokenizer,
+        host: &mut dyn HostStatement,
+    ) -> Result<(), StorageError> {
+        self.index_columns(rowid, &row.columns, tokenizer, host)
+    }
+
+    fn index_columns(
+        &mut self,
+        rowid: i64,
+        columns: &[ColumnValue<'_>],
+        tokenizer: &mut dyn Tokenizer,
+        host: &mut dyn HostStatement,
+    ) -> Result<(), StorageError> {
+        self.begin_write(LastWrite { rowid, is_delete: false }, host)?;
+        self.waiting.row_count += 1;
+        let sizes = self.write_tokens(columns, tokenizer, host)?;
+        self.held_totals(host)?.add_row(&sizes)?;
+        if self.definition.keeps_sizes {
+            let origin = match self.definition.deletes_without_text() {
+                // The segment that the row comes into with the next flush gets this origin.
+                true => Value::Integer(self.load_structure(host)?.0.next_origin as i64),
+                false => Value::Null,
+            };
+            write_sizes(host, &self.definition, Value::Integer(rowid), Value::Blob(sizes.write()), origin)?;
+        }
+        Ok(())
+    }
+
+    /// Takes out a row and answers its content, for a table that keeps some. One that is not there is no failure. The
+    /// text of the row has to be there, or the table made with `contentless_delete=1`. `sqlite3Fts5StorageDelete`.
+    pub fn delete(
+        &mut self,
+        rowid: i64,
+        tokenizer: &mut dyn Tokenizer,
+        host: &mut dyn HostStatement,
+    ) -> Result<Option<ContentRow>, StorageError> {
+        self.begin_write(LastWrite { rowid, is_delete: true }, host)?;
+        let deletes_without_text = self.definition.deletes_without_text();
+        if deletes_without_text {
+            self.delete_without_text(rowid, host)?;
+        }
+        let row = if !deletes_without_text || keeps_content(&self.definition) {
+            let walk = self.walk(ContentRows::WithRowid(Value::Integer(rowid)), host)?;
+            walk.into_first(host).map_err(without_text)?
+        } else {
+            None
+        };
+        if let Some(row) = row.as_ref().filter(|_| !deletes_without_text) {
+            self.remove_columns(&ColumnValue::all_of(row), tokenizer, host)?;
+        }
+        self.delete_from_tables(rowid, host)?;
+        Ok(row)
+    }
+
+    /// Takes out a row by the values it was added with, the special INSERT `'delete'`. `columns` holds a value for each
+    /// column of the table.
+    pub fn delete_values(
+        &mut self,
+        rowid: i64,
+        columns: &[SubtypedValue],
+        tokenizer: &mut dyn Tokenizer,
+        host: &mut dyn HostStatement,
+    ) -> Result<(), StorageError> {
+        self.begin_write(LastWrite { rowid, is_delete: true }, host)?;
+        let columns: Vec<_> = columns.iter().map(|given| ColumnValue { value: &given.value, locale: None }).collect();
+        self.remove_columns(&columns, tokenizer, host)?;
+        Ok(self.delete_from_tables(rowid, host)?)
+    }
+
+    /// Takes the tokens of a row out of the index and the totals. `fts5StorageDeleteFromIndex`.
+    fn remove_columns(
+        &mut self,
+        columns: &[ColumnValue<'_>],
+        tokenizer: &mut dyn Tokenizer,
+        host: &mut dyn HostStatement,
+    ) -> Result<(), StorageError> {
+        let sizes = self.write_tokens(columns, tokenizer, host)?;
+        self.held_totals(host)?;
+        if let Some(totals) = &mut self.totals {
+            totals.remove_row(&sizes, &self.definition.columns)?;
+        }
+        Ok(())
+    }
+
+    /// Notes a row as deleted in the segment that holds it. `fts5StorageContentlessDelete`.
+    fn delete_without_text(&mut self, rowid: i64, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        let Some(stored) = read_sizes(host, &self.definition, rowid)? else { return Ok(()) };
+        self.held_totals(host)?.remove_row_unchecked(&stored.sizes, stored.origin != 0);
+        if stored.origin == 0 {
+            return Ok(());
+        }
+        let (_, loaded) = self.load_structure(host)?;
+        let mut index = self.index(host);
+        let deleted = delete_from_contentless(&mut index, &loaded.settings, stored.origin as u64, rowid);
+        let tombstone_count = index.conclude(deleted)?;
+        self.waiting.tombstone_count = self.waiting.tombstone_count.saturating_add(tombstone_count);
+        Ok(())
+    }
+
+    fn delete_from_tables(&self, rowid: i64, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        let sizes = self.definition.keeps_sizes.then_some(ShadowTable::Docsize);
+        let content = keeps_content(&self.definition).then_some(ShadowTable::Content);
+        for table in sizes.into_iter().chain(content) {
+            run(host, &sql::delete_row(&self.definition, table), Refusal::Damage, vec![Value::Integer(rowid)])?;
+        }
+        Ok(())
+    }
+
+    /// Deletes every row of a table that does not keep its text. `sqlite3Fts5StorageDeleteAll`.
+    pub fn delete_all(&mut self, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        self.start_over(host)?;
+        self.load_structure(host).map(drop)
+    }
+
+    /// Makes the index anew out of the content table. `sqlite3Fts5StorageRebuild`.
+    pub fn rebuild(
+        &mut self,
+        tokenizer: &mut dyn Tokenizer,
+        host: &mut dyn HostStatement,
+    ) -> Result<(), StorageError> {
+        self.start_over(host)?;
+        let walk = ContentWalk::open(host, &self.definition, ContentRows::All)?;
+        walk.for_each(host, |host, row| self.index_columns(row.rowid, &ColumnValue::all_of(&row), tokenizer, host))?;
+        self.held_totals(host)?;
+        self.write_totals(host)?;
+        self.load_structure(host)?;
+        Ok(())
+    }
+
+    /// Empties the index. A new cookie tells every connection to read the settings again.
+    fn start_over(&mut self, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        self.totals = None;
+        let mut index = self.index(host);
+        let structure = index.read_block(BlockId::STRUCTURE).map_err(Into::into);
+        let structure = index.conclude(structure)?.unwrap_or_default();
+        let known = self.loaded.take().and_then(|loaded| loaded.cookie).unwrap_or(0);
+        let cookie = structure.first_chunk().map_or(known, |start| u32::from_be_bytes(*start));
+        let keeps_unindexed = matches!(self.definition.content, ContentKind::Contentless { keeps_unindexed: true, .. });
+        let sizes = self.definition.keeps_sizes.then_some(ShadowTable::Docsize);
+        let content = keeps_unindexed.then_some(ShadowTable::Content);
+        for table in [ShadowTable::Data, ShadowTable::Idx].into_iter().chain(sizes).chain(content) {
+            run(host, &sql::delete_all(&self.definition, table), Refusal::Untold, Vec::new())?;
+        }
+        self.waiting.clear();
+        start_index(host, &self.definition, cookie.wrapping_add(1))?;
+        write_version(host, &self.definition, 4)
+    }
+
+    /// Makes room for the tokens of a row: writes what waits where the row cannot come behind it.
+    /// `sqlite3Fts5IndexBeginWrite`.
+    fn begin_write(&mut self, write: LastWrite, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        self.settings(host)?;
+        self.held_totals(host)?;
+        let is_due = self.loaded.as_ref().is_none_or(|loaded| {
+            needs_flush_before(write.rowid, self.waiting.last, &self.waiting.terms, &loaded.settings)
+        });
+        if is_due {
+            self.flush_index(host)?;
+        }
+        self.waiting.last = write;
+        Ok(())
+    }
+
+    /// Notes the tokens of the row of the write that began, or their end, and answers how many each column has.
+    fn write_tokens(
+        &mut self,
+        columns: &[ColumnValue<'_>],
+        tokenizer: &mut dyn Tokenizer,
+        host: &mut dyn HostStatement,
+    ) -> Result<RowSizes, StorageError> {
+        let encoding = host.context().encoding;
+        let LastWrite { rowid, is_delete } = self.waiting.last;
+        let mut sizes = Vec::with_capacity(columns.len());
+        for ((number, declared), column) in self.definition.columns.iter().enumerate().zip(columns) {
+            if !declared.is_indexed {
+                sizes.push(0);
+                continue;
+            }
+            let text = column.decode(&self.mark, encoding)?;
+            let counted = text.for_each_token(tokenizer, |token, offset| {
+                let place = (!is_delete).then_some(Position { column: number as u32, offset });
+                self.waiting.terms.add_token(&self.definition.prefixes, token, rowid, place);
+            });
+            self.has_partial_row |= counted.is_err();
+            sizes.push(counted?);
+        }
+        Ok(RowSizes(sizes))
+    }
+
+    /// The totals to change, which the next flush writes.
+    fn held_totals(&mut self, host: &mut dyn HostStatement) -> Result<&mut Totals, CallError> {
+        let totals = match self.totals.take() {
+            Some(totals) => totals,
+            None => self.totals(host)?,
+        };
+        Ok(self.totals.insert(totals))
+    }
+}
