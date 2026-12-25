@@ -12,7 +12,6 @@ use crate::plan::select::SelectPlan;
 use crate::write::change::checks::NewRow;
 use crate::write::change::effects::{ChangeImages, ChangeSide};
 use crate::write::change::row::RowUse;
-use crate::write::change::sequence::Sequence;
 use crate::write::change::target::OpenedTable;
 use crate::write::routine::RoutineWriter;
 use crate::write::scope::RowRegisters;
@@ -30,35 +29,29 @@ struct GivenRow {
 impl RoutineWriter<'_> {
     /// `sqlite3Insert` in `insert.c`.
     pub(crate) fn write_insert(&mut self, insert: &InsertPlan) -> Result<(), PlanError> {
-        let sequence = insert.sequences.map(|_| self.sequence_of(&insert.target)).transpose()?;
         match &insert.work {
-            InsertWork::Copy(copy) => self.copy_table(&insert.target, copy, sequence)?,
+            InsertWork::Copy(copy) => self.copy_table(&insert.target, copy)?,
             InsertWork::Rows { copy_if_empty, rows } => {
                 if let Some(copy) = copy_if_empty {
-                    self.copy_into_empty_table(&insert.target, copy, sequence)?;
+                    self.copy_into_empty_table(&insert.target, copy)?;
                 }
-                self.insert_rows(&insert.target, rows, sequence)?;
+                self.insert_rows(&insert.target, rows)?;
             }
         }
         Ok(())
     }
 
-    fn insert_rows(
-        &mut self,
-        table: &Arc<BoundTable>,
-        rows: &NewRows,
-        sequence: Option<Sequence>,
-    ) -> Result<(), PlanError> {
+    fn insert_rows(&mut self, table: &Arc<BoundTable>, rows: &NewRows) -> Result<(), PlanError> {
         match &rows.source {
             RowSource::Single => {
                 let target = self.open_table(table, |_| true)?;
                 let next_row = self.code.label();
-                self.insert_row(&target, rows, GivenRow { values: None, next_row }, sequence)?;
+                self.insert_row(&target, rows, GivenRow { values: None, next_row })?;
                 self.code.place(next_row);
                 Ok(())
             }
-            RowSource::Routine(query) => self.insert_as_given(table, rows, query, sequence),
-            RowSource::Gathered(query) => self.insert_gathered(table, rows, query, sequence),
+            RowSource::Routine(query) => self.insert_as_given(table, rows, query),
+            RowSource::Gathered(query) => self.insert_gathered(table, rows, query),
         }
     }
 
@@ -68,7 +61,6 @@ impl RoutineWriter<'_> {
         table: &Arc<BoundTable>,
         rows: &NewRows,
         query: &SelectPlan,
-        sequence: Option<Sequence>,
     ) -> Result<(), PlanError> {
         let values = self.code.registers(query.column_count());
         let coroutine = self.code.coroutine();
@@ -83,7 +75,7 @@ impl RoutineWriter<'_> {
         let target = self.open_table(table, |_| true)?;
         self.code.place(next_row);
         self.code.push(Instruction::Resume { coroutine, if_ended: done });
-        self.insert_row(&target, rows, GivenRow { values: Some(values), next_row }, sequence)?;
+        self.insert_row(&target, rows, GivenRow { values: Some(values), next_row })?;
         self.code.push(Instruction::Jump { to: next_row });
         self.code.place(done);
         Ok(())
@@ -95,7 +87,6 @@ impl RoutineWriter<'_> {
         table: &Arc<BoundTable>,
         rows: &NewRows,
         query: &SelectPlan,
-        sequence: Option<Sequence>,
     ) -> Result<(), PlanError> {
         let gathered = self.code.ephemeral_table();
         let gathered = self.code.table_cursor(TableSource::Ephemeral(gathered), query.column_count());
@@ -106,17 +97,11 @@ impl RoutineWriter<'_> {
         self.walk(gathered.into(), |writer, labels| {
             let values = writer.read_columns(gathered.into(), 0..query.column_count())?;
             let given = GivenRow { values: Some(values), next_row: labels.next_row };
-            writer.insert_row(&target, rows, given, sequence)
+            writer.insert_row(&target, rows, given)
         })
     }
 
-    fn insert_row(
-        &mut self,
-        target: &OpenedTable,
-        rows: &NewRows,
-        given: GivenRow,
-        sequence: Option<Sequence>,
-    ) -> Result<(), PlanError> {
+    fn insert_row(&mut self, target: &OpenedTable, rows: &NewRows, given: GivenRow) -> Result<(), PlanError> {
         let registers = self.row_registers(&target.table)?;
         self.write_new_values(&rows.columns, &registers, |writer, value, _, into| match value {
             InsertedColumn::Given(place) => writer.copy_given(given, *place, into),
@@ -127,12 +112,12 @@ impl RoutineWriter<'_> {
         if let Some(images) = images.as_ref().filter(|_| !effects.before.is_empty()) {
             self.run_before_insert(target, rows, &registers, given, images)?;
         }
-        self.write_rowid(target, rows, &registers, given, sequence)?;
+        self.write_rowid(target, rows, &registers, given)?;
 
         let new = NewRow { target, registers: &registers, old: None, skipped: given.next_row };
         let records = self.check_row(&new, &rows.checks)?;
         if let Some(images) = &images {
-            self.copy_new_image(images, &target.table, &registers)?;
+            self.copy_new_image(images, &new)?;
             self.check_keys(effects, images, ChangeSide::New)?;
         }
         self.put_row(target, &registers, &records, RowUse::Insert)?;
@@ -153,31 +138,18 @@ impl RoutineWriter<'_> {
         images: &ChangeImages,
     ) -> Result<(), PlanError> {
         let shown = self.row_registers(&target.table)?;
-        if let Some(rowid) = shown.rowid {
-            let chosen = Instruction::Load { value: Value::Integer(-1), into: rowid.into() };
+        if let Some(into) = shown.rowid {
             // A value of the statement is computed twice, here and where the row goes in.
-            let is_given = match &rows.rowid {
-                Some(NewRowid::Computed(value)) => self.write_value(value, rowid).map(|()| true)?,
-                Some(NewRowid::Given(place)) => self.copy_given(given, *place, rowid).map(|()| true)?,
-                Some(NewRowid::Chosen) | None => false,
-            };
-            if is_given {
-                let has_value = self.code.label();
-                let condition = Condition::NoNull { registers: rowid.into() };
-                self.code.push(Instruction::JumpIf { condition, to: has_value });
-                self.code.push(chosen);
-                self.code.place(has_value);
-                self.code.push(Instruction::RequireInteger { register: rowid, otherwise: None });
-            } else {
-                self.code.push(chosen);
-            }
+            let rowid = rows.rowid.as_ref().ok_or(PlanErrorKind::Inconsistent)?;
+            let unknown = Instruction::Load { value: Value::Integer(-1), into: into.into() };
+            self.write_rowid_or(rowid, given, into, unknown)?;
         }
         for (from, into) in registers.columns.iter().zip(shown.columns.iter()) {
             self.code.push(Instruction::Copy { from: (*from).into(), into: (*into).into() });
         }
         let new = NewRow { target, registers: &shown, old: None, skipped: given.next_row };
         self.show_before_change(&new)?;
-        self.copy_new_image(images, &target.table, &shown)?;
+        self.copy_new_image(images, &new)?;
         self.run_programs(rows.effects.before.iter().copied(), images, given.next_row)
     }
 
@@ -188,15 +160,28 @@ impl RoutineWriter<'_> {
         rows: &NewRows,
         registers: &RowRegisters,
         given: GivenRow,
-        sequence: Option<Sequence>,
     ) -> Result<(), PlanError> {
         let (rowid, into, cursor) = match (&rows.rowid, registers.rowid, target.rows) {
             (Some(rowid), Some(into), TreeCursor::Table(cursor)) => (rowid, into, cursor),
             (None, None, TreeCursor::Index(_)) => return Ok(()),
             _ => return Err(PlanErrorKind::Inconsistent.into()),
         };
-        let highest = sequence.map(|sequence| sequence.highest);
-        let choice = Instruction::ChooseRowid { cursor, highest, into };
+        let highest = self.sequence_of(&target.table)?.map(|sequence| sequence.highest);
+        self.write_rowid_or(rowid, given, into, Instruction::ChooseRowid { cursor, highest, into })?;
+        if let Some(highest) = highest {
+            self.code.push(Instruction::RaiseTo { register: highest, at_least: into });
+        }
+        Ok(())
+    }
+
+    /// Writes the rowid that a new row is given, or `otherwise` in place of a missing one and of NULL.
+    fn write_rowid_or(
+        &mut self,
+        rowid: &NewRowid,
+        given: GivenRow,
+        into: Register,
+        otherwise: Instruction,
+    ) -> Result<(), PlanError> {
         let is_given = match rowid {
             NewRowid::Chosen => false,
             NewRowid::Computed(value) => {
@@ -212,14 +197,11 @@ impl RoutineWriter<'_> {
             let has_value = self.code.label();
             let condition = Condition::NoNull { registers: into.into() };
             self.code.push(Instruction::JumpIf { condition, to: has_value });
-            self.code.push(choice);
+            self.code.push(otherwise);
             self.code.place(has_value);
             self.code.push(Instruction::RequireInteger { register: into, otherwise: None });
         } else {
-            self.code.push(choice);
-        }
-        if let Some(highest) = highest {
-            self.code.push(Instruction::RaiseTo { register: highest, at_least: into });
+            self.code.push(otherwise);
         }
         Ok(())
     }
