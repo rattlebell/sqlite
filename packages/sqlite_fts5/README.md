@@ -1,13 +1,29 @@
 # @rattlebell/sqlite_fts5
 
-[FTS5](https://sqlite.org/fts5.html), the full text search of SQLite 3, for Rattle. The package grows part by part: so
-far it has the tokenizers, the options of a table, the query language, and the index, on the same bytes as SQLite, which
-the virtual table builds on.
+[FTS5](https://sqlite.org/fts5.html), the full text search of SQLite 3, for Rattle: the module `fts5` for the virtual
+tables of `sqlite_vm`, with the tokenizers of SQLite, and with the tokenizers and the auxiliary functions that a program
+adds. Its tables have the shadow tables of SQLite, so each of the two reads and writes what the other wrote. It parses
+no SQL of its own: what it does to its shadow tables runs as statements of the connection.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
+## Example
+
+The modules for one connection:
+
+```rust
+use rattlebell__sqlite_fts5::Fts5;
+
+let fts5 = Fts5::new();
+let names: Vec<String> = fts5.modules().iter().map(|module| module.name().to_string()).collect();
+assert_eq!(names, ["fts5"]);
+```
+
 ## API
 
+- `Fts5` is FTS5 for one connection. `modules` gives what the connection registers, `add_tokenizer` adds a tokenizer
+  that the option `tokenize` can name, and `add_function` an `AuxiliaryFunction`, which gets a `MatchContext`. Both also
+  reach the modules that were given out before. A name replaces the same one, whatever the case of A to Z.
 - `Tokenizer` is the trait of what makes tokens of a text: `tokenize` hands each `Token` to a `TokenSink`, which can
   break off, and `serves` says whether an index over its tokens answers `LIKE` or `GLOB`, a `PatternOperator`. A token
   with `is_colocated` stands at the place of the one before it, as a synonym. `TokenizeReason` says what the tokens are
@@ -18,10 +34,43 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
   that option. A `TokenizerCreationError` is a name that nothing has or arguments that the tokenizer refuses, in the
   words of SQLite, and a `TokenizerError` what a tokenizer says that cannot be made or cannot go on.
 
-`Tokenizers` holds functions, so it has no comparison and no hash.
+`Fts5` and `Tokenizers` hold functions, so they have no comparison and no hash.
 
-## What differs from SQLite
+## What a connection has to give
 
+- **Its machine needs an `SqlCompiler` before a table can be made or read**, by `Machine::set_sql_compiler`. What that
+  has to hold stands in the README of `sqlite_vm`, under "What the compiler of a connection has to hold".
+- **The statements of a table run without the defensive setting**, whatever the connection has, since they write the
+  shadow tables that this setting keeps from every other statement.
+- **One `Fts5` for each connection**, whose `modules` it registers. A blob of `fts5_locale()` is known by random bytes
+  that belong to one `Fts5`.
+
+## What a caller can rest on
+
+- **A table answers as that of SQLite 3.55.0**, with the same messages, and its shadow tables get the same bytes, but
+  for what the next point and the section "Where it differs" name.
+- **What a statement adds waits in memory** until a savepoint, a read, or the end of the transaction writes it out, and
+  a rollback drops it. A read in the middle of a transaction writes it out, so the file can then hold a segment more
+  than one of `sqlite3`. The answers are the same.
+- **The kind of the content decides which changes a table takes.** One without content takes no DELETE and no UPDATE of
+  what it indexes, and with `contentless_delete=1` an UPDATE of every indexed column alone. One with external content
+  reads the old texts from there, so the content table has to change after the index.
+- **A failed change can leave the terms of its row behind** where it has no savepoint of its own, as in SQLite. After a
+  tokenizer that failed in the middle of a row every change is `fts5 tokenizer error`, and so is the COMMIT, until a
+  rollback.
+- **A tokenizer that the connection lacks** fails a CREATE. A table that is there already connects all the same: it can
+  be dropped, renamed, and read without a query, and the tokenizer is made as soon as a statement needs it. Only
+  `trigram` with arguments that it refuses fails at the connect, as in SQLite, so such a table cannot be dropped either.
+- **Damage in the shadow tables** is an error of the statement that meets it, in the words of SQLite, or a line of
+  `PRAGMA integrity_check`. A message can hold the name of the table, but no text of a row.
+
+## Where it differs
+
+- `last_insert_rowid()` after a DELETE in a table with `contentless_delete=1` can be the id of another block of the
+  index than in SQLite, as this package saves the structure of the index at once.
+- A blob of `fts5_locale()` that a table without `locale=1` meets while it takes a row out is read as its text. SQLite
+  takes the random bytes of the blob for text there, and leaves the terms of the row in the index.
+- A table without a column whose shadow tables exist already is told that it has no column, and not that they exist.
 - **Damage in the index** is an error in a few places where SQLite reads on behind it: a position list that ends within
   a number, a column that the table does not have, a segment that is named twice, one without a valid id or with a last
   leaf and no first one, pages of a doclist index out of order, a leaf that names a place in its header or behind its
@@ -38,6 +87,11 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
   SQLite has no limit.
 - **A page size above 65516** counts as 65516. SQLite writes leaves there whose size does not go into their header, and
   cannot read them again.
+
+## What is left out so far
+
+The auxiliary functions `bm25`, `highlight`, `snippet`, and `fts5_get_locale`, the function `fts5_locale`, and the
+module `fts5vocab`.
 
 ## License
 
