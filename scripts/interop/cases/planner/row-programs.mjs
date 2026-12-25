@@ -385,7 +385,7 @@ const triggerTopics = [
 ];
 
 // What a DELETE trigger does to its own table, with the time of the trigger.
-const WRITING_STEPS = [
+const writingSteps = [
   ['BEFORE', (table) => `UPDATE ${table} SET c = 9`],
   ['AFTER', (table) => `UPDATE ${table} SET c = 9`],
   ['AFTER', (table) => `UPDATE OR IGNORE ${table} SET c = 9`],
@@ -469,14 +469,14 @@ const conflictTopics = [
       'CREATE TABLE keyed(a PRIMARY KEY, b UNIQUE, c) WITHOUT ROWID', LOG,
       ...['t', 'keyed'].flatMap((table) => [
         noteBy(`${table}_gone`, 'AFTER DELETE', "old.a, old.b, 'gone'", table),
-        ...WRITING_STEPS.map(([time, step], i) =>
+        ...writingSteps.map(([time, step], i) =>
           `CREATE TRIGGER ${table}_${i} ${time} DELETE ON ${table} WHEN old.c = ${i} BEGIN ${step(table)}; END`),
       ]),
     ],
     tables: ['t', 'keyed', 'log'],
     statements: ['1', '0'].flatMap((isOn) => [
       `PRAGMA recursive_triggers = ${isOn}`,
-      ...['t', 'keyed'].flatMap((table) => WRITING_STEPS.flatMap((_, i) => ['a', 'b'].flatMap((column) => [
+      ...['t', 'keyed'].flatMap((table) => writingSteps.flatMap((_, i) => ['a', 'b'].flatMap((column) => [
         'BEGIN',
         `INSERT INTO ${table} VALUES (1, 1, -1), (2, 2, ${i}), (3, 3, -1)`,
         `UPDATE OR REPLACE ${table} SET ${column} = 2 WHERE +a = 1`,

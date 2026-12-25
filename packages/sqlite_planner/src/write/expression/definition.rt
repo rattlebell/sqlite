@@ -12,19 +12,13 @@ use rattlebell__sqlite_schema::{
 use rattlebell__sqlite_syntax::{Limits, Text};
 use rattlebell__sqlite_vm::DatabaseId;
 
+use crate::depth::check_depth;
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::mapping::with_queries;
 use crate::plan::change::CheckPosition;
 use crate::plan::statement::PlannedExpression;
 use crate::write::routine::RoutineWriter;
 use crate::write::scope::{Definition, RowPlace, TableRow};
-
-/// How many parts the changes of a statement may write, as `RoutineWriter::parts_of_all` counts them, each about an
-/// instruction. Under REPLACE each unique index writes how a row goes, from all the other indexes and with all that
-/// this sets off, so the program grows with the square of their number and with the product of it and the number of
-/// keys and triggers. SQLite stops at 250,000,000 instructions (`growOpArray` in `vdbeaux.c`), for which a machine
-/// needs far more memory than it has.
-const MAXIMUM_CHANGE_PARTS: u32 = 5_000_000;
 
 /// How many bytes of texts and BLOBs of the schema a statement may write. A program holds its own copy of each, and
 /// one long DEFAULT or name can stand in millions of instructions. SQLite has no such limit.
@@ -37,8 +31,6 @@ pub(crate) struct Definitions {
     /// Of the expressions. A generated column is written anew wherever it is named, so a few that name each other twice
     /// would fill the memory. SQLite has no such limit.
     expressions: Allowance,
-    /// Of the parts of changes.
-    change_parts: Allowance,
     /// Of the bytes of texts and BLOBs.
     repeated_bytes: Allowance,
     /// Why values of a row are missing, for each table that was asked for: by its database and its name.
@@ -115,7 +107,6 @@ impl Definitions {
         Definitions {
             limits,
             expressions: Allowance { remaining: MAXIMUM_SIZE },
-            change_parts: Allowance { remaining: MAXIMUM_CHANGE_PARTS },
             repeated_bytes: Allowance { remaining: MAXIMUM_REPEATED_BYTES },
             faults: BTreeMap::new(),
             fault: None,
@@ -180,9 +171,15 @@ impl Definitions {
         Ok(false)
     }
 
-    /// Counts the parts of a change before they are written, and refuses a statement with too many.
-    pub(crate) fn count_change_parts(&mut self, count: usize) -> Result<(), PlanError> {
-        self.change_parts.take(count, PlanErrorKind::TooManyChangeParts { maximum: MAXIMUM_CHANGE_PARTS })
+    /// Counts an expression of a definition and its bytes before it is copied, and refuses a statement with too many.
+    fn count_expression(&mut self, expression: &BoundExpression) -> Result<(), PlanError> {
+        let (mut count, mut byte_count) = (0_usize, 0_usize);
+        for (part, _) in expression.expressions_outside_queries() {
+            count = count.saturating_add(1);
+            byte_count = byte_count.saturating_add(own_bytes(part));
+        }
+        self.expressions.take(count, PlanErrorKind::Schema(SchemaErrorKind::TooLarge))?;
+        self.count_bytes(byte_count)
     }
 
     /// Counts the bytes of a text or a BLOB of the schema before it is copied, and refuses a statement with too many.
@@ -200,18 +197,30 @@ impl RoutineWriter<'_> {
         definition: Definition,
         write: impl FnOnce(&mut Self, &PlannedExpression) -> Result<T, PlanError>,
     ) -> Result<T, PlanError> {
-        let (mut count, mut byte_count) = (0_usize, 0_usize);
-        for (part, _) in expression.expressions_outside_queries() {
-            count = count.saturating_add(1);
-            byte_count = byte_count.saturating_add(own_bytes(part));
-        }
-        let definitions = &mut self.statement.definitions;
-        definitions.expressions.take(count, PlanErrorKind::Schema(SchemaErrorKind::TooLarge))?;
-        definitions.count_bytes(byte_count)?;
-        // A definition holds no query, so that nothing has to be chosen for it.
-        let expression = with_queries(expression, |_| Err(PlanErrorKind::Inconsistent.into()))?;
+        self.statement.definitions.count_expression(expression)?;
+        let expression = without_queries(expression)?;
         self.within_definition(Some(definition), |writer| write(writer, &expression))
     }
+
+    /// Writes with `write` the DEFAULT of a column. It names no row, so it is computed as an expression of the
+    /// statement.
+    pub(crate) fn write_default(
+        &mut self,
+        table: &BoundTable,
+        column: ColumnIndex,
+        write: impl FnOnce(&mut Self, &PlannedExpression) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        let default = table.columns.get(column.position()).and_then(|bound| bound.value.as_ref());
+        let default = default.ok_or(PlanErrorKind::Inconsistent)?;
+        self.statement.definitions.count_expression(default)?;
+        check_depth(default)?;
+        write(self, &without_queries(default)?)
+    }
+}
+
+/// An expression of a definition as one of a plan. It holds no query, so nothing has to be chosen for it.
+fn without_queries(expression: &BoundExpression) -> Result<PlannedExpression, PlanError> {
+    with_queries(expression, |_| Err(PlanErrorKind::Inconsistent.into()))
 }
 
 /// The bytes of the texts and BLOBs that a copy of an expression has of its own, without those of its operands.
