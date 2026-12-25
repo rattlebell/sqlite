@@ -72,7 +72,8 @@ The database header:
 
 - `DatabaseHeader`: `new(&NewDatabase)`, `parse(page)`, `write_to(page)`, `stated_page_count()`, which is `None` where
   the size of the file counts instead, and `record_commit(page_count)`.
-- `NewDatabase { geometry, encoding, auto_vacuum }`, `TextEncoding`, and `AutoVacuum`.
+- `NewDatabase { geometry, encoding, auto_vacuum }`, `TextEncoding`, and `AutoVacuum`. The `Default` of `NewDatabase` is
+  what SQLite starts with: pages of 4096 bytes with none reserved, UTF-8, and no auto-vacuum.
 - `SchemaFormat`: `new(number)`, `UNSET`, which the header of a new database has, and `NEWEST`, which the first table
   gives it.
 - `FormatVersion`: `RollbackJournal` or `WriteAheadLog`, what a program has to know to read the file. `WriteVersion`,
@@ -85,7 +86,9 @@ Records and their order:
 - `Value<Bytes = Vec<u8>>`: `Null`, `Integer(i64)`, `Real(f64)`, `Text(Bytes)`, `Blob(Bytes)`; a text is the raw bytes
   in the encoding of the database, which may be damaged. `ValueRef<'a>` is `Value<&'a [u8]>`. `ValueRef::to_value()`
   copies the bytes, `Value::as_value_ref()` lends them, and `Value::nan_as_null()` makes a NaN NULL, as a record and a
-  comparison take it.
+  comparison take it. `Value::from` takes each integer that an `i64` always holds, so none of `u64` and `usize`, a
+  `bool` as 1 or 0, an `f64`, a `&str` or `String` as a text in UTF-8, a `&[u8]` or `Vec<u8>` as a blob, and an `Option`
+  of any of these with `None` as NULL.
 - `encode_record(values, schema_format) -> Vec<u8>`: the record as SQLite writes it. The integers 0 and 1 take no
   content from schema format 4 on, and a NaN is written as NULL.
 - `RecordReader::new(record)`: an iterator of `Result<ValueRef<'_>, RecordError>` that reads each value when it is asked

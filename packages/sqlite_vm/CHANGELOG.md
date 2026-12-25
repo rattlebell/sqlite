@@ -29,6 +29,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `SubtypedValue` has the new field `is_stored_as_integer`. `From<Value>` sets it to `false`, so write
     `SubtypedValue { subtype, ..value.into() }`. A function that hands on its argument hands on the field too.
   - `Failure` has the new variant `Damage`.
+- build on `rattlebell__sqlite_btree` 0.2.0 and `rattlebell__sqlite_vfs` 0.2.0 (#52)
+  - `Machine::new` takes a `SharedVfs` and a `Btree` of these versions.
 
 ### Features
 

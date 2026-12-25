@@ -20,17 +20,18 @@ use crate::define::{
 };
 use crate::definition::constraint_index::IndexCopies;
 use crate::definition::index::Index;
-use crate::definition::names::{known_text, written_name, NameKey, NamedList};
+use crate::definition::names::{joined_text, known_text, written_name, NameKey, NamedList};
 use crate::definition::schema::{
     schema_table_name, schema_table_names, DatabaseAccess, DatabaseSchema, OpenDatabase, SchemaHeader, SchemaRow,
 };
 use crate::definition::table::{Relation, RelationKind, Table};
 use crate::definition::trigger::Trigger;
+use crate::definition::virtual_table::VirtualTable;
 use crate::environment::Environment;
 use crate::error::definition::DefinitionFault;
 use crate::error::name::NameFault;
 use crate::error::{SchemaError, SchemaErrorKind};
-use crate::protection::is_kept_shadow;
+use crate::protection::{is_shadow_of, names_shadow};
 
 impl DatabaseSchema {
     /// The schema of a database from the rows of its schema table, in the order of their rowids, and from its header. A row
@@ -135,6 +136,10 @@ struct SchemaReader<'a> {
     /// The schema table first, then in the order of their rows.
     relations: Vec<StoredRelation>,
     relation_places: BTreeMap<NameKey, usize>,
+    /// The places in `relations` of what a module keeps, as far as SQLite knows while it reads. No virtual table is
+    /// connected by then, so one before a table or a view counts by the last underscore of the name alone, and one
+    /// behind a table by any.
+    shadows: BTreeSet<usize>,
     tables: Vec<StoredTable>,
     /// Those of constraints beside those of CREATE INDEX.
     indexes: Vec<StoredIndex>,
@@ -194,6 +199,7 @@ impl<'a> SchemaReader<'a> {
             moment,
             relations: vec![schema_table],
             relation_places: names.iter().map(|name| (NameKey::new(&known_text(name)), 0)).collect(),
+            shadows: BTreeSet::new(),
             tables,
             indexes: Vec::new(),
             index_places: BTreeMap::new(),
@@ -286,6 +292,7 @@ impl<'a> SchemaReader<'a> {
             self.index_copies.add_index(&table, index)?;
         }
 
+        self.mark_shadow(&table.name);
         let place = self.tables.len();
         let mut constraint_indexes = vec![0; table.indexes.len()];
         for position in table.constraint_index_order() {
@@ -307,9 +314,35 @@ impl<'a> SchemaReader<'a> {
             return Ok(());
         }
         // SQLite looks at no root here, though a virtual table has no tree.
-        let table = Relation::Virtual(Arc::new(define_virtual_table(create)));
-        self.add_relation(NameKey::new(table.name()), StoredRelation::Other(table));
+        let table = define_virtual_table(create);
+        self.mark_shadows_of(&table);
+        self.add_relation(NameKey::new(&table.name), StoredRelation::Other(Relation::Virtual(Arc::new(table))));
         Ok(())
+    }
+
+    /// Marks the table or the view that comes next where a virtual table read so far keeps something under its name.
+    /// `sqlite3EndTable` in `build.c`.
+    fn mark_shadow(&mut self, name: &Text) {
+        let is_shadow = names_shadow(self.environment, name, |owner| match self.find_relation(owner)? {
+            StoredRelation::Table(_) => None,
+            StoredRelation::Other(relation) => Some(relation),
+        });
+        if is_shadow {
+            self.shadows.insert(self.relations.len());
+        }
+    }
+
+    /// Marks each table read so far in which a virtual table keeps something. `sqlite3MarkAllShadowTablesOf` in `build.c`.
+    fn mark_shadows_of(&mut self, owner: &VirtualTable) {
+        let start = NameKey::new(&joined_text(&[owner.name.as_bytes(), b"_"]));
+        let named = self.relation_places.range(&start..).take_while(|(name, _)| name.begins_with(&start));
+        for (_, &relation) in named {
+            if let StoredRelation::Table(table) = self.relations[relation] {
+                if is_shadow_of(self.environment, owner, &self.tables[table].table.name) {
+                    self.shadows.insert(relation);
+                }
+            }
+        }
     }
 
     fn read_view(
@@ -326,6 +359,7 @@ impl<'a> SchemaReader<'a> {
         if root.is_some() {
             return Err(MISMATCH);
         }
+        self.mark_shadow(view.name());
         self.add_relation(NameKey::new(view.name()), StoredRelation::Other(view));
         Ok(())
     }
@@ -398,7 +432,8 @@ impl<'a> SchemaReader<'a> {
         let target = create.table.name.text();
         let database = named_database(create, context);
         let is_own = database.is_none_or(|database| database.eq_ignore_case(self.name));
-        let kind = self.find_relation(target).filter(|_| is_own).map(|relation| relation.kind());
+        let place = self.relation_places.get(&NameKey::new(target)).copied().filter(|_| is_own);
+        let kind = place.map(|place| self.relations[place].kind());
         if kind.is_none() && !context.is_temporary() {
             return Err(self.missing_table(target));
         }
@@ -414,12 +449,9 @@ impl<'a> SchemaReader<'a> {
         // forgets it where there is none, or where that table can have no such trigger, since another program may have
         // dropped the table. What is here it forgets likewise.
         if let Some(kind) = kind {
-            let find = |owner: &Text| match self.find_relation(owner)? {
-                StoredRelation::Table(_) => None,
-                StoredRelation::Other(relation) => Some(relation),
-            };
-            let is_kept = self.moment == ReadMoment::BeforeStatements && is_kept_shadow(self.environment, target, find);
-            match check_trigger_target(create, kind, is_kept, context) {
+            let is_shadow = place.is_some_and(|place| self.shadows.contains(&place));
+            let keeps_shadows = self.moment == ReadMoment::BeforeStatements && self.environment.settings.is_defensive;
+            match check_trigger_target(create, kind, keeps_shadows && is_shadow, context) {
                 Ok(()) => {}
                 Err(fault) if context.is_temporary() && fault != DefinitionFault::TriggerOnSystemTable => return Ok(()),
                 Err(fault) => return Err(fault.into()),

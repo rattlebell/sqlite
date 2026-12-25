@@ -14,7 +14,7 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 ```rust
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{AutoVacuum, NewDatabase, PageGeometry, PageNumber, PageSize, TextEncoding};
+use rattlebell__sqlite_format::{NewDatabase, PageNumber};
 use rattlebell__sqlite_pager::{Pager, PagerError, PagerOptions, PagerSettings, WriteIntent};
 use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode};
 
@@ -30,10 +30,8 @@ fn add_page(pager: &mut Pager, bytes: &[u8]) -> Result<PageNumber, PagerError> {
 let options = PagerOptions { access: OpenMode::ReadWriteCreate, settings: PagerSettings::default() };
 let mut pager = Pager::open(Arc::new(MemoryVfs::new(1, 0)), "notes", options).unwrap();
 
-let geometry = PageGeometry::new(PageSize::new(4096).unwrap(), 0).unwrap();
-let database = NewDatabase { geometry, encoding: TextEncoding::Utf8, auto_vacuum: AutoVacuum::Off };
 pager.begin_write(WriteIntent::Reserved).unwrap();
-pager.create_database(&database).unwrap();
+pager.create_database(&NewDatabase::default()).unwrap();
 pager.commit().unwrap();
 pager.end_read().unwrap();
 
@@ -124,7 +122,7 @@ Every public type but `Pager` has the lawful `Eq`, `Ord`, and `Hash`.
   `JournalMode::Memory` all of them stay in memory.
 - The page of the lock bytes, the one with the offset 2^30, is `PagerError::NoSuchPage`, and `append_page` passes over
   it.
-- A write of a page is assumed to leave its neighbours whole on a power loss, as `sector_size` of `sqlite_vfs` says.
+- A write of a page is assumed to leave its neighbours whole on a power loss, as the README of `sqlite_vfs` says.
   Where a sector is larger than a page, the neighbours are not journaled.
 - A pager is for one thread at a time. Two pagers on one file lock each other out, also in one process.
 

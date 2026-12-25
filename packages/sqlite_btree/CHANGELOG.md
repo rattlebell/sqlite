@@ -2,7 +2,12 @@
 
 What changed for a user of `rattlebell__sqlite_btree` in each release, the newest first.
 
-## 0.1.1
+## 0.2.0
+
+### Breaking changes
+
+- build on `rattlebell__sqlite_pager` 0.2.0 (#52)
+  - `Btree::open` takes a `Pager` of this version.
 
 ### Features
 

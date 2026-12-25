@@ -46,8 +46,10 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
     a missing one with the permissions of the file at `owner_path`, which must exist.
   - `open_temporary(&self) -> Result<OpenFile, VfsError>`: an empty file that no path names.
   - `delete`, `exists`, `sync_directory`: each takes a path; `sync_directory` syncs the folder that holds it.
-  - `fill_random(&self, buffer: &mut [u8])`, `now_milliseconds(&self) -> i64`, `sleep(&self, milliseconds: u64)`.
-- `VfsFile`, an open file: `read_at`, `write_at`, `truncate`, `size`, `sync(SyncMode)`, `sector_size`, `has_moved`,
+  - `fill_random(&self, buffer: &mut [u8])`, `sleep(&self, milliseconds: u64)`.
+  - `now_milliseconds(&self) -> i64`: the time of day, which somebody can set. `monotonic_nanoseconds(&self) -> u64`
+    never goes back and starts anywhere, so the difference of two answers is how long something took.
+- `VfsFile`, an open file: `read_at`, `write_at`, `truncate`, `size`, `sync(SyncMode)`, `has_moved`,
   `try_lock(ByteRange, LockKind)`, `unlock(ByteRange)`, `is_locked_elsewhere(ByteRange)`. A lock belongs to its handle,
   so two handles of one process lock each other out, and dropping a handle gives up its locks and no others.
 - `ByteRange::new(start: u64, length: u64) -> Result<ByteRange, InvalidByteRange>`: at least one byte, none past the
@@ -56,8 +58,8 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
 - `LinuxVfs`: a unit struct over the files of Linux, with `Clone`, `Copy`, and `Debug`.
 - `MemoryVfs`: files that its clones share, with `Clone` and a `Debug` that shows no content. It holds shared state, so
   it has no comparison.
-  - `MemoryVfs::new(seed: u64, now_milliseconds: i64) -> MemoryVfs`: the random bytes repeat for the same seed, and the
-    clock stands until `sleep` moves it on, without a wait.
+  - `MemoryVfs::new(seed: u64, now_milliseconds: i64) -> MemoryVfs`: the random bytes repeat for the same seed, and
+    both clocks stand until `sleep` moves them on, without a wait.
 - `VfsError { operation, kind, errno }`, `VfsOperation`, `VfsErrorKind`, `OpenMode`, `SyncMode`, `LockKind`,
   `ByteRange`, `InvalidByteRange`, a unit struct, and `LinuxVfs` have the lawful `Eq`, `Ord`, and `Hash`; the two errors
   have `Display`.
@@ -69,8 +71,8 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
   200 symbolic links.
 - `open` and `open_companion` refuse a symbolic link at the end of a path, as SQLite does, so give them what
   `full_path` gave.
-- `sector_size` is 512 on every device: SQLite assumes that a write of a page leaves its neighbours whole on a power
-  loss (`SQLITE_IOCAP_POWERSAFE_OVERWRITE`), and so does this package.
+- A write is assumed to leave the bytes beside it whole on a power loss, whatever sectors the device has, as SQLite
+  assumes it (`SQLITE_IOCAP_POWERSAFE_OVERWRITE`). No file tells the size of its sectors.
 - The locks of `LinuxVfs` are open file description locks. They work between processes and together with the locks
   a program with the C library of SQLite takes. Unlike those, they outlive the close of another handle of the same file
   in the same process.
