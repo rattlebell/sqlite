@@ -2,6 +2,8 @@
 
 //! What changes the rows of a table.
 
+use std::sync::Arc;
+
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_vm::{whole_number_of, CallError, HostStatement, SubtypedValue};
 
@@ -84,8 +86,10 @@ impl Storage {
     ) -> Result<(), StorageError> {
         self.begin_write(LastWrite { rowid, is_delete: false }, host)?;
         self.waiting.row_count += 1;
-        let sizes = self.write_tokens(columns, tokenizer, host)?;
-        self.held_totals(host)?.add_row(&sizes)?;
+        let sizes = self.write_tokens(columns, tokenizer, host);
+        // A row that broke off counts too, as long as nothing undoes it.
+        self.held_totals(host)?.add_row()?;
+        let sizes = sizes?;
         if self.definition.keeps_sizes {
             let origin = match self.definition.deletes_without_text() {
                 // The segment that the row comes into with the next flush gets this origin.
@@ -138,19 +142,24 @@ impl Storage {
         Ok(self.delete_from_tables(rowid, host)?)
     }
 
-    /// Takes the tokens of a row out of the index and the totals. `fts5StorageDeleteFromIndex`.
+    /// Takes the tokens of a row out of the index and the totals. A row that is not as the index has it can break off in
+    /// one of its columns, and what went until then stays gone where no savepoint undoes the statement.
+    /// `fts5StorageDeleteFromIndex`.
     fn remove_columns(
         &mut self,
         columns: &[ColumnValue<'_>],
         tokenizer: &mut dyn Tokenizer,
         host: &mut dyn HostStatement,
     ) -> Result<(), StorageError> {
-        let sizes = self.write_tokens(columns, tokenizer, host)?;
-        self.held_totals(host)?;
-        if let Some(totals) = &mut self.totals {
-            totals.remove_row(&sizes, &self.definition.columns)?;
+        let written = self.write_tokens(columns, tokenizer, host);
+        let totals = self.held_totals(host)?;
+        match written {
+            Ok(_) => Ok(totals.remove_row()?),
+            Err(failure) => {
+                totals.remove_broken_row();
+                Err(failure)
+            }
         }
-        Ok(())
     }
 
     /// Notes a row as deleted in the segment that holds it. `fts5StorageContentlessDelete`.
@@ -232,7 +241,8 @@ impl Storage {
         Ok(())
     }
 
-    /// Notes the tokens of the row of the write that began, or their end, and answers how many each column has.
+    /// Notes the tokens of the row of the write that began, or their end, in the index and the totals, column by column,
+    /// and answers how many each has. A failure leaves the columns before it noted.
     fn write_tokens(
         &mut self,
         columns: &[ColumnValue<'_>],
@@ -241,8 +251,9 @@ impl Storage {
     ) -> Result<RowSizes, StorageError> {
         let encoding = host.context().encoding;
         let LastWrite { rowid, is_delete } = self.waiting.last;
+        let definition = Arc::clone(&self.definition);
         let mut sizes = Vec::with_capacity(columns.len());
-        for ((number, declared), column) in self.definition.columns.iter().enumerate().zip(columns) {
+        for ((number, declared), column) in definition.columns.iter().enumerate().zip(columns) {
             if !declared.is_indexed {
                 sizes.push(0);
                 continue;
@@ -250,10 +261,13 @@ impl Storage {
             let text = column.decode(&self.mark, encoding)?;
             let counted = text.for_each_token(tokenizer, |token, offset| {
                 let place = (!is_delete).then_some(Position { column: number as u32, offset });
-                self.waiting.terms.add_token(&self.definition.prefixes, token, rowid, place);
+                self.waiting.terms.add_token(&definition.prefixes, token, rowid, place);
             });
             self.has_partial_row |= counted.is_err();
-            sizes.push(counted?);
+            let size = counted?;
+            let totals = self.held_totals(host)?;
+            if is_delete { totals.remove_tokens(number, size)? } else { totals.add_tokens(number, size)? }
+            sizes.push(size);
         }
         Ok(RowSizes(sizes))
     }
