@@ -73,12 +73,13 @@ assert!(registry.find("upper", 1).is_ok());
 - For a package that adds functions SQLite has built in, such as those of JSON: `FunctionProperties::BUILT_IN` are the
   properties of most of them. `argument` gives an argument of a call, `utf8_text_of` reads a value as a text in UTF-8,
   and `c_text_argument` an argument so up to its first NUL, as `until_nul` cuts any text. `text_value` and `blob_value`
-  make the value of a function under the limit, and `out_of_memory` is the failure of one that would keep more than
-  `LARGEST_ALLOCATION`. `append_character` writes a character in UTF-8 and `decode_character` reads one of at most 4
-  bytes, a surrogate too, and `count_tail_bytes` tells how many more bytes than characters a text has.
+  make the value of a function under the limit, `real_value` makes that of a real, where a NaN is NULL, and
+  `out_of_memory` is the failure of one that would keep more than `LARGEST_ALLOCATION`. `append_character` writes a
+  character in UTF-8 and `decode_character` reads one of at most 4 bytes, a surrogate too, and `count_tail_bytes` tells
+  how many more bytes than characters a text has.
 - For a module that writes SQL or shows reals: `quoted_name` is a name in double quotes for a statement, `"%w"` of
   `sqlite3_mprintf`, which ends before the first NUL of the name. `short_real_text` is a real with at most 6 significant
-  digits, `%g` there.
+  digits, `%g` there, and `exact_real_text` one with every digit it needs, `%!0.17g`.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `FunctionDefinition`, `Implementation`,
 `ScalarForms`, `FunctionSettings`, and `FunctionRegistry` hold functions or a time zone, so they have no comparison.

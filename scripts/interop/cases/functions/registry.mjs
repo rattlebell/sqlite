@@ -2,8 +2,8 @@ import { askForValue } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
 import { openFunctions } from '../../functions.mjs';
 
-// The README of sqlite_functions says why it leaves these out.
-const leftOutNames = ['load_extension', 'sqlite_log', 'sqlite_offset', 'unknown'];
+// The READMEs of sqlite_functions and of sqlite_rtree say why they leave these out.
+const leftOutNames = ['geopoly_debug', 'load_extension', 'sqlite_log', 'sqlite_offset', 'unknown'];
 
 const isLeftOut = (description) =>
 {
@@ -22,12 +22,14 @@ const dropGatheringStability = (description) =>
   return kind === 'w' ? `${name}:${kind}:${Number(flags) & ~DETERMINISTIC_FLAG}:${builtin}` : description;
 };
 
-// SQLite registers match on each connection, as an application would, so it is not marked as built in. The shell
-// registers functions of its own in the same way, which no package has.
+// SQLite registers match and the functions of Geopoly on each connection, as an application would, so they are not
+// marked as built in. For a registry those of Geopoly are functions of the database, as those of every package are. The
+// shell registers functions of its own in the same way, which no package has.
 const loadSqliteFunctions = async (sqlite) =>
 {
-  const descriptionSql = "name || '/' || narg || ':' || type || ':' || flags || ':' || builtin";
-  const sql = `SELECT ${descriptionSql} FROM pragma_function_list WHERE builtin OR name = 'match';`;
+  const isGeopolySql = "name GLOB 'geopoly_*'";
+  const descriptionSql = `name || '/' || narg || ':' || type || ':' || flags || ':' || (builtin OR ${isGeopolySql})`;
+  const sql = `SELECT ${descriptionSql} FROM pragma_function_list WHERE builtin OR name = 'match' OR ${isGeopolySql};`;
 
   return (await sqlite.ask(sql)).split('\n').filter((description) => !isLeftOut(description));
 };
