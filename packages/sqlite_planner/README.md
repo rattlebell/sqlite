@@ -69,8 +69,8 @@ A program changes databases. What changes the connection is a `ConnectionTask`:
   which is NULL without one. Then open the database, read its schema, and put it into the `Catalog` with `attach`.
 - `Detach { values }`: run the program, whose one row holds the name of the schema, then close that database and take it
   out of the `Catalog` with `detach`.
-- `Pragma { database, name, value }`: read or set what the PRAGMA names. `read_schema_pragma` of `sqlite_schema` answers
-  those that only read the schema.
+- `Pragma { database, name, value }`: read or set what the PRAGMA names. The value is one text, without quotes and with
+  its minus. `read_schema_pragma` of `sqlite_schema` answers those that only read the schema.
 - `Vacuum(VacuumTask { database, file, new_database, begin, copy })`: write the database anew, as below.
 
 A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it gives:
