@@ -1,16 +1,18 @@
 //! What becomes of open cursors while their trees change, and what each call answers without a place to stand.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use rattlebell__sqlite_btree::{Btree, BtreeError, RowCursorId, SeekPosition, TreeKind};
 use rattlebell__sqlite_format::{AutoVacuum, KeyProbe, PageNumber, RecordError, ValueRef};
 use rattlebell__sqlite_pager::{PagerError, TransactionState, WriteIntent};
-use rattlebell__sqlite_vfs::Vfs;
-use sqlite_test_support::databases::new_database;
+use rattlebell__sqlite_vfs::{MemoryVfs, SharedVfs, Vfs};
+use sqlite_test_support::databases::{new_database, open_btree};
 use sqlite_test_support::files::read_file;
 use sqlite_test_support::pages::{geometry, page, record};
+use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
 
-use super::{commit_and_check, fill, free_page_count, key_order, new_btree, new_writer, open_file, row, PATH};
+use super::{commit_and_check, fill, free_page_count, key_order, new_btree, new_writer, row, PATH};
 
 pub fn run() {
     check_empty_database();
@@ -67,26 +69,86 @@ fn check_empty_database() {
     assert_eq!(btree.payload(rows), Ok(b"first".to_vec()));
     btree.rollback().unwrap();
     assert_eq!((btree.pager().page_count(), btree.pager().transaction()), (0, TransactionState::Read));
-
-    // `open_file` names pages of another size for an empty database, which one with pages does not take.
-    let (vfs, mut btree) = new_writer(new_database(geometry(512, 0), AutoVacuum::Off));
-    btree.commit().unwrap();
-    let (_, mut reopened) = open_file(&read_file(&*vfs, PATH));
-    reopened.begin_read().unwrap();
-    assert_eq!(reopened.geometry(), Ok(geometry(512, 0)));
 }
 
 /// Where the first page of an empty database cannot be made, the transaction stays as it was before the write.
 fn check_failed_first_page() {
     let moved = BtreeError::Pager(PagerError::DatabaseMoved);
     for before in [TransactionState::None, TransactionState::Read] {
-        let (vfs, mut btree) = new_btree(new_database(geometry(512, 0), AutoVacuum::Off));
-        if before == TransactionState::Read {
-            btree.begin_read().unwrap();
-        }
-        vfs.delete(PATH).unwrap();
+        let files = MemoryVfs::new(1, 0);
+        let mut btree = open_empty(Arc::new(files.clone()), before);
+        files.delete(PATH).unwrap();
         assert_eq!(btree.begin_write(WriteIntent::Reserved), Err(moved.clone()));
         assert_eq!(btree.pager().transaction(), before);
+
+        check_refused_first_page(before);
+    }
+    check_first_page_of_another();
+}
+
+/// The trees of a new database in `vfs` with the transaction `state`, which does not write.
+fn open_empty(vfs: SharedVfs, state: TransactionState) -> Btree {
+    let mut btree = open_btree(vfs, PATH, new_database(geometry(512, 0), AutoVacuum::Off));
+    if state == TransactionState::Read {
+        btree.begin_read().unwrap();
+    }
+    btree
+}
+
+/// Each call of the file system in the begin of the write fails in turn. The first failure is the answer, whatever
+/// fails behind it. The transaction from `before` goes on, unless the file system never works again.
+fn check_refused_first_page(before: TransactionState) {
+    let mut first_failure = Ok(());
+    refuse_every_call(|refusal| {
+        let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+        let mut btree = open_empty(Arc::new(vfs.clone()), before);
+        vfs.refuse(refusal);
+        let answer = btree.begin_write(WriteIntent::Reserved);
+        let is_refused = vfs.lift_refusal();
+        let transaction = btree.pager().transaction();
+        if answer.is_ok() {
+            assert_eq!((transaction, btree.pager().page_count()), (TransactionState::Write, 1), "{:?}", refusal);
+            return is_refused;
+        }
+        if let Refusal::Once(_) = refusal {
+            first_failure = answer.clone();
+        }
+        assert_eq!(answer, first_failure, "{:?}", refusal);
+        assert!(transaction == before || matches!(refusal, Refusal::From(_)), "{:?}", refusal);
+        btree.begin_write(WriteIntent::Reserved).unwrap();
+        is_refused
+    });
+    assert!(first_failure.is_err());
+}
+
+/// Another program makes the first page, right before each call in turn that follows a refused one of the begin. A
+/// transaction that found an empty database never finds pages later, so it ends where that program had its turn.
+fn check_first_page_of_another() {
+    let mut ended_count = 0;
+    for refused in 1.. {
+        for interrupted in refused + 1.. {
+            let files = MemoryVfs::new(1, 0);
+            let vfs = WatchedVfs::new(files.clone());
+            let mut btree = open_empty(Arc::new(vfs.clone()), TransactionState::Read);
+            let of_another = files.clone();
+            let make_page = move || {
+                let mut other = open_empty(Arc::new(of_another), TransactionState::None);
+                let _ = other.begin_write(WriteIntent::Reserved).and_then(|_| other.commit());
+            };
+            vfs.interrupt(vec![(interrupted, Box::new(make_page))]);
+            vfs.refuse(Refusal::Once(refused));
+            if btree.begin_write(WriteIntent::Reserved).is_ok() {
+                assert!(ended_count > 0);
+                return;
+            }
+            vfs.lift_refusal();
+            if vfs.calls() < interrupted {
+                break;
+            }
+            let is_ended = btree.pager().transaction() == TransactionState::None;
+            assert_eq!((is_ended, btree.pager().page_count()), (!read_file(&files, PATH).is_empty(), 0));
+            ended_count += is_ended as usize;
+        }
     }
 }
 
