@@ -286,7 +286,8 @@ const costSources = ['w', 'w CROSS JOIN q', 'q CROSS JOIN w', 'w CROSS JOIN q AS
 const costStatements = costSources.flatMap((sources) => ['', ' ORDER BY w.c'].map((order) =>
   `SELECT w.k FROM ${sources} WHERE (w.a = 0 AND w.c = 2) OR (w.b = 2 AND w.c > 0)${order}`));
 
-// An alias brings a condition of WHERE into an ON, also as one side of an OR, and an aggregate that nobody computes.
+// An alias brings a condition of WHERE into an ON, also as one side of an OR, and an aggregate that nobody computes. The
+// COLLATE of an alias is none of the OR around it.
 const aliasSetup = [
   'CREATE TABLE p(a INTEGER PRIMARY KEY, b)',
   'CREATE INDEX pb ON p(b)',
@@ -295,9 +296,23 @@ const aliasSetup = [
   'CREATE INDEX qx ON q(x)',
   'CREATE INDEX qy ON q(y)',
   'INSERT INTO q VALUES (1, 1), (2, 5), (NULL, 2)',
+  'CREATE TABLE r(a, b, c)',
+  ...['a', 'b', 'c'].map((column) => `CREATE INDEX r${column} ON r(${column})`),
+  "INSERT INTO r VALUES (1, 5, 'x'), (2, 1, 'X'), (3, 2, 'x'), (1, 2, 'x'), (4, 9, 'X')",
 ];
 
 const aliasStatements = [
+  ...["c COLLATE nocase = 'x'", "c COLLATE nocase = 'zz'", "c = 'X' COLLATE nocase"].flatMap((value) => [
+    `SELECT ${value} AS n, a, b FROM r WHERE (b = 2 AND n) OR a = 1 LIMIT 1`,
+    `SELECT ${value} AS n, a, b FROM r WHERE (b = 2 AND ${value}) OR a = 1 LIMIT 1`,
+    `SELECT ${value} AS n, a, b FROM r WHERE n OR a = 1`,
+    `SELECT ${value} AS n, a, b FROM r WHERE n OR 0`,
+    `SELECT ${value} AS n, a, b FROM r WHERE NOT n OR 0`,
+    `SELECT ${value} AS n, p.a, r.rowid FROM p LEFT JOIN r ON (r.b = 2 AND n) OR r.a = 9`,
+  ]),
+  'SELECT r.a COLLATE nocase AS n, p.a, r.b FROM p, r WHERE n = p.a AND p.a IN (1, 3)',
+  'SELECT r.a COLLATE nocase AS n, p.a, r.b FROM r CROSS JOIN p WHERE p.a = n AND n = 1',
+  'SELECT r.a COLLATE nocase AS n, r.b FROM r WHERE (n, r.b) = (1, 2) OR (r.b = 9 AND n = 4)',
   'SELECT b, a = 2 AND 0 AND count(*) AS n FROM p WHERE n OR a = 1',
   'SELECT b, 0 AND count(*) AS n FROM p WHERE b = 2 OR (a = 1 AND n)',
   'SELECT b, 1 OR count(*) AS n FROM p WHERE b = 2 OR (a = 1 AND n)',

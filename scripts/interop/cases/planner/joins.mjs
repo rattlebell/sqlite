@@ -661,15 +661,18 @@ const overflow = 'abs(-9223372036854775808)';
 
 // The value that an alias brings into the ON of a LEFT JOIN is no part of that ON to SQLite. A condition that is one
 // alone holds the rows without a match too, as WHERE does, and can name a source to its right. Its numbers decide an
-// AND or an OR. resolveAlias in resolve.c.
+// AND or an OR. But no search of a source to the left rests on one that is left of an OR of the ON. resolveAlias in
+// resolve.c and exprAnalyze in whereexpr.c.
 const aliases = {
   name: 'an alias in the ON of a LEFT JOIN',
   setup: [
     'CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)',
+    'CREATE INDEX tb ON t(b)',
     'CREATE TABLE u(x, y)',
     'CREATE INDEX ux ON u(x)',
     'CREATE INDEX ue ON u((y + 1), x)',
     'CREATE INDEX uo ON u((x OR 1), y)',
+    'CREATE INDEX uf ON u(x) WHERE y > 10',
     'CREATE TABLE v(p INTEGER PRIMARY KEY, q NOT NULL)',
     'INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, NULL, 0)',
     'INSERT INTO u VALUES (1, 10), (2, 20), (0, 30)',
@@ -699,6 +702,14 @@ const aliases = {
     ...['n', 'v.p = n', 'v.p = t.a AND n'].flatMap((condition) => ['LEFT JOIN', 'JOIN'].map((join) => (
       `SELECT u.x AS n, u.x, v.q FROM t LEFT JOIN u ON u.x = t.a ${join} v ON ${condition}`))),
     'SELECT v.p AS n FROM t LEFT JOIN u ON n AND 1 LEFT JOIN v ON v.p = t.a',
+    ...['t.b > 1', 't.b = 2', '2 = t.b', 't.b BETWEEN 2 AND 3', 't.b IS NOT NULL', 't.b IN (2, 1)', 't.b = t.c'].flatMap(
+      (value) => ['n', 'likely(n)', 'n OR m', 'likely(n OR m)', 'n OR (m AND u.x)', '(m OR n) AND u.x'].map(
+        (condition) => `SELECT ${value} AS n, 0 AS m, t.a FROM t LEFT JOIN u ON ${condition} LIMIT 1`)),
+    ...['x', 'y'].map((column) => (
+      `SELECT v.p IS NOT NULL AND t.b LIKE '1%' AS n, t.a, u.${column} FROM t LEFT JOIN u ON 1 LEFT JOIN v ON 1 WHERE n`)),
+    "SELECT u.y > 10 AND t.b LIKE '1%' AS n, t.a FROM t LEFT JOIN u ON 1 WHERE n",
+    'SELECT t.b = u.x AS n, 0 AS m, t.a, u.x FROM t LEFT JOIN u ON n OR m',
+    'SELECT v.p = t.b AS n, 0 AS m, t.a, v.p FROM t LEFT JOIN u ON u.x = t.a LEFT JOIN v ON n OR m',
   ],
 };
 

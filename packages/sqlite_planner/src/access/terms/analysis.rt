@@ -13,13 +13,15 @@ use rattlebell__sqlite_vm::{BinaryOperator, Comparison};
 
 use crate::access::terms::pattern::PatternRange;
 use crate::access::terms::scan::is_numeric;
-use crate::access::terms::tree::{as_vain, conditions_in_tree, exchanged, mirrored, never, term_in};
+use crate::access::terms::tree::{
+    as_vain, conditions_in_tree, exchanged, mirrored, never, steps_to_term, term_in,
+};
 use crate::access::terms::{ConditionOrigin, Constraint, Operator, StatedCondition, Term, TermContext};
 use crate::access::StoredSource;
 use crate::cost::estimate::LogEstimate;
 use crate::error::PlanError;
 use crate::expression::constant::Constant;
-use crate::expression::definition::{column_of, has_collate, is_collated_as, own_collation};
+use crate::expression::definition::{column_of, has_collate, is_collated_as, own_collation, passed_collate};
 use crate::expression::sources::SourceSet;
 
 /// What a probability of 1 is where SQLite keeps it as an integer, and the logarithm of that.
@@ -79,26 +81,17 @@ impl<'q> Analysis<'q> {
         for place in (0..self.all.len()).rev() {
             self.analyze(place)?;
         }
-        self.hold_behind_outer_joins();
         Ok(())
-    }
-
-    /// Lets no search rest on a condition of a LEFT JOIN before every source on its left has a row, since the match is
-    /// asked for each row of all of them together. `extraRight` in `exprAnalyze`.
-    fn hold_behind_outer_joins(&mut self) {
-        for term in &mut self.all {
-            if let Some((place, constraint)) = term.outer_join().zip(term.constraint.as_mut()) {
-                constraint.needs = constraint.needs.with(SourceSet::before(place));
-            }
-        }
     }
 
     /// Puts a term behind all others and gives its place. `whereClauseInsert`.
     pub(crate) fn add(&mut self, condition: &BoundExpression, origin: ConditionOrigin, is_checked: bool) -> usize {
         let expression = term_in(condition);
         let joined = origin.outer_join_of(expression).map(SourceSet::of).unwrap_or_default();
+        let joining = steps_to_term(condition).find_map(|step| origin.outer_join_of(step));
         self.all.push(Term {
             reads: self.context.read_by(expression).with(joined),
+            extra_needs: joining.map(SourceSet::before).unwrap_or_default(),
             origin,
             has_correlated_query: holds_correlated_query(expression),
             expression: expression.clone(),
@@ -158,13 +151,13 @@ impl<'q> Analysis<'q> {
         let expression = term.expression.clone();
         let is_of_groups = term.origin.is_of_groups;
         match &expression.kind {
-            BoundExpressionKind::Comparison(comparison) => self.analyze_comparison(place, comparison)?,
+            BoundExpressionKind::Comparison(comparison) => self.analyze_comparison(place, &expression, comparison)?,
             BoundExpressionKind::In(set) if !set.is_negated => {
                 let BoundInSet::List(values) = &set.set else { return Ok(()) };
                 let needs = SourceSet::union(values.iter().map(|value| self.context.read_by(value)));
                 self.constrain(place, &set.operand, Operator::In, needs);
             }
-            // SQLite passes over an OR with a COLLATE in it.
+            // SQLite passes over an OR with a COLLATE written in it.
             BoundExpressionKind::Binary { operator: BinaryOperator::Or, .. } if !has_collate(&expression) => {
                 self.analyze_or(place, &expression)?;
             }
@@ -213,12 +206,18 @@ impl<'q> Analysis<'q> {
     }
 
     fn constrain(&mut self, place: usize, operand: &BoundExpression, operator: Operator, needs: SourceSet) {
-        let constraint = self.constraint_on(operand, operator, needs);
+        let constraint = self.constraint_on(place, operand, operator, needs);
         self.change(place, |term| term.constraint = constraint);
     }
 
-    /// What a comparison of `side` with something that reads `needs` says.
-    fn constraint_on(&self, side: &BoundExpression, operator: Operator, needs: SourceSet) -> Option<Constraint> {
+    /// What a term says that compares `side` with something that reads `needs`.
+    fn constraint_on(
+        &self,
+        place: usize,
+        side: &BoundExpression,
+        operator: Operator,
+        needs: SourceSet,
+    ) -> Option<Constraint> {
         let mut value = side.without_collations();
         // The first values of two rows decide which row comes first. Rows that have to be equal are taken apart.
         if let BoundExpressionKind::Row(values) = &value.kind {
@@ -226,26 +225,30 @@ impl<'q> Analysis<'q> {
         }
         let (source, target) = self.target_of(value)?;
         let operator = Some(operator).filter(|_| !self.context.read_by(side).overlaps(needs));
+        let needs = needs.with(self.all.get(place)?.extra_needs);
         Some(Constraint { source, target, operator, needs, is_equivalence: false })
     }
 
-    fn analyze_comparison(&mut self, place: usize, comparison: &BoundComparison) -> Result<(), PlanError> {
+    fn analyze_comparison(
+        &mut self,
+        place: usize,
+        whole: &BoundExpression,
+        comparison: &BoundComparison,
+    ) -> Result<(), PlanError> {
         let [left_reads, right_reads] = [&comparison.left, &comparison.right].map(|side| self.context.read_by(side));
         let left = operator_of(comparison.operator)
-            .and_then(|operator| self.constraint_on(&comparison.left, operator, right_reads));
+            .and_then(|operator| self.constraint_on(place, &comparison.left, operator, right_reads));
         let right = operator_of(mirrored(comparison.operator))
-            .and_then(|operator| self.constraint_on(&comparison.right, operator, left_reads));
+            .and_then(|operator| self.constraint_on(place, &comparison.right, operator, left_reads));
         match (left, right) {
             (Some(left), Some(right)) => {
-                let is_of_outer_join = |term: &Term| term.expression.is_of_outer_join();
-                let is_equivalence =
-                    !self.all.get(place).is_some_and(is_of_outer_join) && is_equivalence(comparison);
-                let child = self.add_child(place, exchanged(comparison));
+                let is_equivalence = is_equivalence(whole, comparison);
+                let child = self.add_child(place, exchanged(whole, comparison));
                 self.change(child, |term| term.constraint = Some(Constraint { is_equivalence, ..right }));
                 self.change(place, |term| term.constraint = Some(Constraint { is_equivalence, ..left }));
             }
             (None, Some(right)) => self.change(place, |term| {
-                term.expression = BoundExpression { on: term.expression.on, ..exchanged(comparison) };
+                term.expression = exchanged(whole, comparison);
                 term.in_tree = Some(term.expression.clone());
                 term.constraint = Some(right);
             }),
@@ -258,9 +261,10 @@ impl<'q> Analysis<'q> {
     fn split_rows(&mut self, place: usize, comparison: &BoundComparison) -> Result<(), PlanError> {
         let Some([left, right]) = equal_rows(comparison) else { return Ok(()) };
         for ((left, right), rule) in left.iter().zip(right).zip(&comparison.rules) {
+            let collation = passed_collate([left, right]);
             let pair =
                 BoundExpression::compared(comparison.operator, left.clone(), right.clone(), vec![rule.clone()]);
-            let pair = self.add_derived(place, pair, true);
+            let pair = self.add_derived(place, BoundExpression { collation, ..pair }, true);
             self.change(pair, |term| term.is_of_rows = true);
             self.analyze(pair)?;
         }
@@ -352,13 +356,14 @@ fn bounds_of(between: &BoundBetween) -> [BoundExpression; 2] {
     [compared(Comparison::GreaterOrEqual, low, low_rules), compared(Comparison::LessOrEqual, high, high_rules)]
 }
 
-/// Whether two columns that a comparison finds equal can stand in for each other everywhere. `termIsEquivalence`.
-fn is_equivalence(comparison: &BoundComparison) -> bool {
+/// Whether two columns that a comparison, which `whole` is, finds equal can stand in for each other everywhere.
+/// `termIsEquivalence`.
+fn is_equivalence(whole: &BoundExpression, comparison: &BoundComparison) -> bool {
     let (left, right) = (&comparison.left, &comparison.right);
     let are_numeric = || [left, right].iter().all(|side| side.affinity.is_some_and(is_numeric));
     matches!(comparison.operator, Comparison::Equal | Comparison::Is)
-        && !has_collate(left)
-        && !has_collate(right)
+        && !whole.is_of_outer_join()
+        && !has_collate(whole)
         && (left.affinity == right.affinity || are_numeric())
         && own_collation(left).name.eq_ignore_case(&own_collation(right).name)
 }

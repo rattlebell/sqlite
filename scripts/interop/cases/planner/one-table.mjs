@@ -281,6 +281,16 @@ const coverings = {
     'SELECT 1 FROM t',
     'SELECT a FROM t',
     'SELECT a FROM t WHERE c = 2 OR b = 3',
+    // What the filter of an index says spares the look at one term, but not at the copies of it that an alias brings.
+    ...['b = 2', 'b = 2 AND d', 'likely(b = 2)', 'b = 2 AND likely(d > 1)'].flatMap((value) => [
+      'n', 'n OR 0', 'likely(n)', 'NOT n AND n', 'n AND NOT n', 'n AND (d OR n)', 'b = 2 AND n', 'b = 2 AND (n OR d)',
+      'b = 2 AND d > 1 GROUP BY n', 'b = 2 AND d > 1 ORDER BY n', 'n LIMIT 1',
+    ].flatMap((where) => [
+      `SELECT ${value} AS n FROM t WHERE ${where}`,
+      `SELECT d, ${value} AS n FROM t INDEXED BY td WHERE ${where}`,
+    ])),
+    ...['b = 2 AND n', 'n AND b = 2', '(0 AND n) OR n', 'b = 2 AND ((0 AND n) OR n)', 'b = 2 OR (0 AND d)'].map(
+      (where) => `SELECT d, d > 1 AS n FROM t WHERE ${where}`),
     // The parser or the resolver answers each of these tests for NULL. That number is the one of the partial index.
     'SELECT c FROM never_null WHERE b = (b IS NOT NULL)',
     'SELECT c FROM never_null WHERE b = (b IS NOT NULL) AND c > 1',
