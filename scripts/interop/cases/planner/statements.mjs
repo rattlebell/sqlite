@@ -4,6 +4,7 @@ import { compareStatement, findDifferences, withoutPlans } from '../../planner/s
 import { statisticsOf } from '../../planner/sql-parts.mjs';
 import { buildChange, buildStatement, canGiveRandomRowid, readTable } from '../../planner/statements.mjs';
 import { buildConstrainedTable, buildIndexedTable, buildJoinedTables, buildTable } from '../../planner/tables.mjs';
+import { buildVirtualQuery } from '../../planner/virtual-sources.mjs';
 import { decodeStatement } from '../../syntax/questions.mjs';
 
 // Each comparison gives { isTaken, differences, isLast }, where isLast ends the statements over the database.
@@ -100,5 +101,14 @@ export const plannerStatementCases = createSessionCases([
     fewestTaken: 0.4,
     buildDatabase: buildJoinedTables,
     openDatabase: compareEach(buildJoin, compareQuery),
+  },
+  {
+    name: 'queries over virtual tables',
+    unit: 'database',
+    databaseCount: 75,
+    statementCount: 40,
+    fewestTaken: 0.4,
+    buildDatabase: buildJoinedTables,
+    openDatabase: compareEach(buildVirtualQuery, compareQuery),
   },
 ]);

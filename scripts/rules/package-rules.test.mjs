@@ -223,6 +223,11 @@ describe('findRuleBreaches of a source file', () =>
       text: 'use rattlebell__sqlite_vm::{\n  cast,\n  Affinity,\n};\nfn a(b: rattlebell__sqlite_vm::Comparison) {}',
     },
     {
+      name: 'the question to a virtual table in the choice of a way',
+      path: plannerAccessPath,
+      text: 'use rattlebell__sqlite_vm::{IndexConstraint, IndexQuestion, PlanAnswer, VirtualTable};',
+    },
+    {
       name: 'an instruction in the writer of the planner',
       path: plannerWritePath,
       text: 'use crate::plan::loops::A;\nuse rattlebell__sqlite_vm::{Instruction, Label};',

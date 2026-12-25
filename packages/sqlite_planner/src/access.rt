@@ -9,13 +9,15 @@ pub(crate) mod entry;
 mod place;
 mod solver;
 mod terms;
+mod virtual_table;
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
     keeps_left, keeps_right, last_right, may_lack_row, BoundExpression, BoundLimit, BoundSource, BoundSourceKind,
-    BoundTable, ColumnIndex, IndexChoice, Numbering, SortOrder, SourceId, SourceName,
+    BoundTable, BoundVirtualTable, ColumnIndex, IndexChoice, Numbering, SortOrder, SourceId, SourceName,
 };
 use rattlebell__sqlite_syntax::JoinKind;
 
@@ -25,6 +27,7 @@ use crate::access::place::choose_loops;
 use crate::access::solver::LoopSearch;
 use crate::access::terms::analysis::{conditions_of, terms_of};
 use crate::access::terms::{Term, TermContext, Terms};
+use crate::access::virtual_table::{argument_conditions, table_of};
 use crate::cost::estimate::LogEstimate;
 use crate::environment::PlanEnvironment;
 use crate::error::{PlanError, PlanErrorKind};
@@ -40,7 +43,8 @@ const MOST_WEIGHED_TERMS: usize = 63;
 const MOST_SOURCES: usize = 64;
 
 /// How many terms are looked at for the sides of the ORs of one FROM. Each side is searched and written with every term
-/// around its OR, so that a long statement would fill the memory with the product of both. SQLite has no such limit.
+/// around its OR, so that a long statement would fill the memory with the product of both. The questions to virtual
+/// tables share them, since each set of sources that a term reads makes one with every term. SQLite has no such limit.
 const MOST_TERMS_OF_SIDES: usize = 1_000_000;
 
 /// What the loops have to give.
@@ -118,13 +122,14 @@ pub(crate) struct WantedTerm<'q> {
     pub(crate) is_argument: bool,
 }
 
-/// A source with a tree of its own.
+/// A source whose rows are those of a table.
 #[derive(Clone, Copy)]
 pub(crate) struct StoredSource<'q> {
     pub(crate) id: SourceId,
     pub(crate) name: &'q SourceName,
+    /// The table, which `table_of` gives for a virtual one.
     pub(crate) table: &'q Arc<BoundTable>,
-    pub(crate) index: &'q IndexChoice,
+    pub(crate) origin: RowOrigin<'q>,
     /// The columns of it that the statement names.
     pub(crate) named_columns: &'q [ColumnIndex],
     /// How it is joined to the sources before it.
@@ -136,6 +141,15 @@ pub(crate) struct StoredSource<'q> {
     pub(crate) is_left_of_right: bool,
     /// Where SQLite takes each of its columns for one that can be NULL.
     pub(crate) optional: OptionalRow,
+}
+
+/// Where the rows of a table come from.
+#[derive(Clone, Copy)]
+pub(crate) enum RowOrigin<'q> {
+    /// From its tree and its indexes, of which the statement can ask for one.
+    Trees(&'q IndexChoice),
+    /// From the module of a virtual table, for the arguments that the statement has behind its name.
+    Virtual { table: &'q Arc<BoundVirtualTable>, arguments: &'q [BoundExpression] },
 }
 
 /// In which conditions the row of a source counts as one that can be missing. SQLite marks the names of its columns
@@ -184,7 +198,13 @@ impl StoredSource<'_> {
     }
 
     pub(crate) fn reads_same_table(&self, other: &StoredSource<'_>) -> bool {
-        is_same_table(self.table, other.table)
+        match (self.origin, other.origin) {
+            (RowOrigin::Trees(_), RowOrigin::Trees(_)) => is_same_table(self.table, other.table),
+            (RowOrigin::Virtual { table, .. }, RowOrigin::Virtual { table: other, .. }) => {
+                Arc::ptr_eq(table.declared.handle(), other.declared.handle())
+            }
+            _ => false,
+        }
     }
 }
 
@@ -248,9 +268,12 @@ pub(crate) fn plan_loops(question: &LoopQuestion<'_>, numbering: &mut Numbering)
     if question.sources.len() > MOST_SOURCES {
         return Err(PlanErrorKind::TooManyTables { maximum: MOST_SOURCES }.into());
     }
-    let sources = stored_sources(question.sources, question.written_sources)?;
+    let tables = question.sources.iter().map(table_of_source).collect::<Result<Vec<_>, _>>()?;
+    let sources = stored_sources(question.sources, &tables, question.written_sources);
+    let arguments = argument_conditions(&sources)?;
     let room_for_sides = Cell::new(MOST_TERMS_OF_SIDES);
-    let conditions = conditions_of(question.filter, &sources, question.group_conditions);
+    let mut conditions = conditions_of(question.filter, &sources, question.group_conditions);
+    conditions.extend(arguments.iter().map(|(condition, origin)| (condition, *origin)));
     let context = TermContext {
         sources: &sources,
         parameters: question.parameters,
@@ -280,36 +303,42 @@ pub(crate) fn plan_loops(question: &LoopQuestion<'_>, numbering: &mut Numbering)
     Ok(choose_loops(search, None, numbering)?.loops)
 }
 
+/// The table that has the rows of a source, with where they come from.
+fn table_of_source(source: &BoundSource) -> Result<(Cow<'_, Arc<BoundTable>>, RowOrigin<'_>), PlanError> {
+    let unsupported = match &source.kind {
+        BoundSourceKind::Table { table, index } => return Ok((Cow::Borrowed(table), RowOrigin::Trees(index))),
+        BoundSourceKind::Virtual { table, arguments } => {
+            return Ok((Cow::Owned(Arc::new(table_of(table))), RowOrigin::Virtual { table, arguments }));
+        }
+        BoundSourceKind::Query { .. } => "a query behind FROM",
+        BoundSourceKind::Recursive(_) => "a common table that reads itself",
+    };
+    Err(PlanErrorKind::Unsupported(unsupported).into())
+}
+
 /// The sources with what the joins around each of them mean for it, those that count and those that are written.
 fn stored_sources<'q>(
     sources: &'q [BoundSource],
+    tables: &'q [(Cow<'q, Arc<BoundTable>>, RowOrigin<'q>)],
     written: &'q [BoundSource],
-) -> Result<Vec<StoredSource<'q>>, PlanError> {
+) -> Vec<StoredSource<'q>> {
     let last_right = last_right(sources.iter().map(|source| source.join));
-    let stored = sources.iter().enumerate().map(|(place, source)| {
-        let BoundSource { id, name, kind, join, conditions, named_columns } = source;
-        let unsupported = match kind {
-            BoundSourceKind::Table { table, index } => {
-                let is_in_groups = may_lack_row(written.iter().map(|source| source.join), place);
-                let is_written_left = written.get(place).is_some_and(|source| keeps_left(source.join));
-                let is_made_inner = is_written_left && *join == JoinKind::Inner;
-                return Ok(StoredSource {
-                    id: *id,
-                    name,
-                    table,
-                    index,
-                    named_columns,
-                    join: *join,
-                    conditions,
-                    is_left_of_right: last_right.is_some_and(|right| place < right),
-                    optional: OptionalRow { is_in_filter: is_in_groups && !is_made_inner, is_in_groups },
-                });
-            }
-            BoundSourceKind::Virtual { .. } => "a virtual table",
-            BoundSourceKind::Query { .. } => "a query behind FROM",
-            BoundSourceKind::Recursive(_) => "a common table that reads itself",
-        };
-        Err(PlanErrorKind::Unsupported(unsupported).into())
+    let stored = sources.iter().zip(tables).enumerate().map(|(place, (source, (table, origin)))| {
+        let BoundSource { id, name, join, conditions, named_columns, .. } = source;
+        let is_in_groups = may_lack_row(written.iter().map(|source| source.join), place);
+        let is_written_left = written.get(place).is_some_and(|source| keeps_left(source.join));
+        let is_made_inner = is_written_left && *join == JoinKind::Inner;
+        StoredSource {
+            id: *id,
+            name,
+            table: &**table,
+            origin: *origin,
+            named_columns,
+            join: *join,
+            conditions,
+            is_left_of_right: last_right.is_some_and(|right| place < right),
+            optional: OptionalRow { is_in_filter: is_in_groups && !is_made_inner, is_in_groups },
+        }
     });
     stored.collect()
 }

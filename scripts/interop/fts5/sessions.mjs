@@ -7,7 +7,7 @@ import { encodeStatement } from '../syntax/questions.mjs';
 import { decodeReal } from '../values.mjs';
 
 // Sessions of scripts/interop/planner/sessions.mjs over tables of FTS5. Here a statement is a text of SQL as a reader
-// writes it. What the driver of the tests does not take yet, such as a join over such a table, fails as unsupported.
+// writes it. A change that the driver of the tests does not take yet, such as one with RETURNING, fails as unsupported.
 
 const shadowNames = ['data', 'idx', 'content', 'docsize', 'config'];
 
@@ -25,11 +25,13 @@ const leaveOutTotal = ([changes, , lastRowid]) => [changes, lastRowid];
 // differs behind a DELETE without the text.
 export const keepChanges = ([changes]) => [changes];
 
-// The differences of statements that run one behind the other. options are those of compareStatement for each of them.
+// The differences of statements that run one behind the other, with the plans of the queries among them. options are
+// those of compareStatement for each of them.
 export const findSearchDifferences = (session, statements, options = {}) =>
 {
   return findDifferences(session, statements.map((sql) => ({
-    isPlanLeftOut: true,
+    // The driver of the tests puts the changes of a table together, and gives no plan for them.
+    isPlanLeftOut: !/^\s*SELECT\b/iu.test(sql),
     toComparedRows: roundRows,
     toComparedCounters: leaveOutTotal,
     ...options,

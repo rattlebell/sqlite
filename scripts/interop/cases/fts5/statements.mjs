@@ -122,6 +122,45 @@ const topics = [
     tables: ['ft'],
   },
   {
+    name: 'joins, limits, and groups',
+    setup: [
+      ...plainTable,
+      'CREATE TABLE src(id INTEGER PRIMARY KEY, word TEXT, note)',
+      "INSERT INTO src VALUES (-3, 'one', 1), (1, 'two', 2), (2, 'nope', NULL), (7, 'one OR runs', 3), (8, NULL, 4)",
+      'CREATE VIRTUAL TABLE words USING fts5vocab(ft, row)',
+    ],
+    statements: [
+      ...['LIMIT 2', 'LIMIT 1 OFFSET 1', 'ORDER BY rowid DESC LIMIT 2', 'ORDER BY rank LIMIT 1', 'ORDER BY rank, rowid LIMIT 2']
+        .map((rest) => `SELECT rowid, rank FROM ft WHERE ft MATCH 'one OR two' ${rest}`),
+      ...["rowid IN (1, 2, 1, 9)", "ft MATCH 'one' AND rowid IN (-3, 1)", "ft MATCH 'one' AND rowid <> 1", 'rowid BETWEEN -3 AND 1']
+        .map((filter) => `SELECT rowid, a FROM ft WHERE ${filter} ORDER BY +rowid`),
+      ...["rowid = 1 OR rowid = 2", "ft MATCH 'one' OR rowid = 2", "a = 'last' OR c = 5"]
+        .map((filter) => `SELECT rowid, a FROM ft WHERE ${filter}`),
+      ...["DISTINCT c", 'count(*)', 'min(rowid), max(rowid)', 'max(length(a)), b', "c, count(*)"]
+        .map((outputs) => `SELECT ${outputs} FROM ft${outputs === 'c, count(*)' ? ' GROUP BY c' : ''}`),
+      "SELECT count(*), min(rowid) FROM ft WHERE ft MATCH 'one'",
+      "SELECT word, ft.rowid FROM src, ft WHERE ft MATCH 'one' AND id = ft.rowid",
+      'SELECT id, ft.rowid, a FROM src JOIN ft ON ft.rowid = id ORDER BY id',
+      'SELECT id, ft.rowid FROM src LEFT JOIN ft ON ft.rowid = id ORDER BY id',
+      'SELECT id, ft.rowid FROM src RIGHT JOIN ft ON ft.rowid = id ORDER BY ft.rowid',
+      'SELECT id, ft.rowid FROM src FULL JOIN ft ON ft.rowid = id ORDER BY id, ft.rowid',
+      'SELECT id, f.rowid, f.rank FROM src JOIN ft AS f ON f.ft MATCH src.word WHERE word NOTNULL ORDER BY id, f.rowid',
+      'SELECT id, f.rowid FROM src, ft(src.word) AS f WHERE word NOTNULL ORDER BY id, f.rowid',
+      "SELECT id, highlight(ft, 0, '[', ']'), bm25(ft) FROM ft, src WHERE ft MATCH 'one' AND id < 2 ORDER BY id, ft.rowid",
+      "SELECT x.rowid, y.rowid FROM ft AS x, ft AS y WHERE x.ft MATCH 'one' AND y.ft MATCH 'two' ORDER BY 1, 2",
+      'SELECT term, doc, id FROM words, src WHERE term = word ORDER BY term, id',
+      "SELECT term, ft.rowid FROM words, ft WHERE term < 'h' AND ft.ft MATCH term ORDER BY term, ft.rowid",
+      "SELECT highlight(ft, 0, '[', ']') || '!' FROM ft WHERE ft MATCH 'one' ORDER BY highlight(ft, 0, '(', ')')",
+      "SELECT rowid FROM ft WHERE a MATCH 'one' AND b MATCH 'two' AND length(a) > 3",
+      "SELECT rowid FROM ft WHERE NOT ft MATCH 'one'",
+      "SELECT rowid FROM ft WHERE ft MATCH 'one' IS NOT NULL",
+      "INSERT INTO src(word, note) SELECT a, rowid FROM ft WHERE ft MATCH 'two' ORDER BY rowid",
+      "UPDATE src SET note = ft.a FROM ft WHERE ft MATCH 'one' AND ft.rowid = id",
+      'SELECT * FROM src',
+    ],
+    tables: ['ft'],
+  },
+  {
     name: 'the vocabulary',
     setup: [
       ...['', ', detail=column', ', detail=none', ', tokendata=1'].flatMap((detail, i) => [
