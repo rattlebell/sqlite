@@ -9,17 +9,20 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_format::{TextEncoding, Value};
 use rattlebell__sqlite_planner::{plan, CompiledStatement, DatabaseStatistics, StatementPlan};
-use rattlebell__sqlite_schema::{prepare, BoundResultColumn, BoundStatement, Environment, PreparedStatement};
-use rattlebell__sqlite_syntax::Text;
+use rattlebell__sqlite_schema::{
+    prepare, BoundResultColumn, BoundStatement, Environment, PreparedStatement, SchemaError, SchemaErrorKind,
+};
+use rattlebell__sqlite_syntax::{tokens, ParseErrorKind, Text, TokenKind};
 use rattlebell__sqlite_vm::{
     CallError, DatabaseId, HostStatement, Instruction, Program, SqlCompiler, TextSettings, TransactionAction, VmError,
 };
 
 use crate::core::column::Column;
-use crate::engine::deep_stack::{on_deep_stack, DeepStack};
+use crate::core::row_budget::RowBudget;
+use crate::engine::deep_stack::DeepStack;
 use crate::engine::modules::{ModuleView, TableKey, UnconnectedTable};
 use crate::engine::own_programs::{connecting_program, NestedRunner, RunProgram};
-use crate::engine::schemas::{RowBudget, SchemaReading, Schemas};
+use crate::engine::schemas::{spend_schema_row, SchemaReading, Schemas};
 use crate::engine::state::{CompileFailure, CompilerState, TextOrigin};
 use crate::engine::tasks::Task;
 
@@ -37,12 +40,16 @@ pub struct Compiled {
     pub(crate) generation: u64,
     /// The statement without what stands behind it.
     pub(crate) text: String,
+    /// Where the next statement begins in the text that was given.
+    pub(crate) next: Option<usize>,
     pub(crate) work: Work,
     /// The encoding of the texts that its program takes and gives.
     pub(crate) encoding: TextEncoding,
     pub(crate) columns: Arc<Vec<Column>>,
     pub(crate) parameters: Vec<Option<String>>,
     pub(crate) is_read_only: bool,
+    /// Whether it is an INSERT, an UPDATE, or a DELETE that runs, behind which `Engine::changes` tells of it.
+    pub(crate) changes_rows: bool,
     /// Whether what it does rests on a schema, so that one that cannot be read is in its way.
     pub(crate) needs_schemas: bool,
     /// Whether it names a database. SQLite counts an EXPLAIN as its statement there too.
@@ -107,9 +114,20 @@ impl Compiled {
         matches!(self.work, Work::Nothing)
     }
 
-    /// Where the next statement begins in the text that was given, behind the semicolon.
+    /// The text of the statement, with the blanks before it and its semicolon. `sqlite3_sql`
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Where the statement ends in the text that was given, behind the semicolon.
     pub fn tail(&self) -> usize {
         self.text.len()
+    }
+
+    /// Where the next statement begins in the text that was given, or `None` where nothing but blanks, comments, and
+    /// semicolons is left. What is no statement counts as one here, since it is refused in its turn.
+    pub fn next(&self) -> Option<usize> {
+        self.next
     }
 
     /// About how many bytes it takes beside its text, for the bound of the cache.
@@ -202,8 +220,8 @@ impl Compiler {
         let mut readings = 0;
         loop {
             let state = self.state();
-            let asked = on_deep_stack(|deep| ask_once(&state, origin, &refused, &question, deep))
-                .ok_or(CompileFailure::NoStack)?;
+            let asked = runner.stack().run_deep(|deep| ask_once(&state, origin, &refused, &question, deep));
+            let asked = asked.ok_or(CompileFailure::NoStack)?;
             if asked.unconnected.is_empty() {
                 return asked.answer;
             }
@@ -232,7 +250,7 @@ impl Compiler {
     /// `sqlite3AnalysisLoad` in `analyze.c`.
     fn read_statistics(&self, runner: &mut dyn RunProgram) {
         for schema in self.schemas.take_without_statistics() {
-            let mut budget = RowBudget::of(&self.state());
+            let mut budget = RowBudget::new(self.state().limits.schema_bytes);
             let queries = DatabaseStatistics::queries(&schema);
             let rows: Vec<_> = queries.iter().map(|query| self.fetch_statistics(query, &mut budget, runner)).collect();
             self.schemas.take_statistics(DatabaseStatistics::from_rows(&schema, &rows));
@@ -251,12 +269,13 @@ impl Compiler {
         let question = |state: &CompilerState, environment: &Environment<'_>, deep: &DeepStack| {
             compile_text(&query, state, environment, deep)
         };
-        let asked = on_deep_stack(|deep| ask_once(&state, TextOrigin::Connection, &refused, &question, deep));
+        let origin = TextOrigin::Connection;
+        let asked = runner.stack().run_deep(|deep| ask_once(&state, origin, &refused, &question, deep));
         let compiled = asked.and_then(|asked| asked.answer.ok());
         let mut rows = Vec::new();
         if let Some(Compiled { work: Work::Program(program), .. }) = compiled {
             let _ = runner.run(program, &mut |row| {
-                budget.spend(row)?;
+                spend_schema_row(budget, row)?;
                 rows.push(row.to_values());
                 Ok(())
             });
@@ -327,19 +346,24 @@ fn compile_text(
 ) -> Result<Compiled, CompileFailure> {
     let prepared = prepare(text.as_bytes(), &state.catalog, environment)
         .map_err(|error| CompileFailure::Refused(error.into()))?;
+    let next = find_statement(text, prepared.tail);
     let empty = Compiled {
         generation: state.generation,
         text: String::from(text.get(..prepared.tail).unwrap_or(text)),
+        next,
         work: Work::Nothing,
         encoding: state.encoding,
         columns: Arc::new(Vec::new()),
         parameters: Vec::new(),
         is_read_only: true,
+        changes_rows: false,
         needs_schemas: false,
         uses_databases: false,
         outdates_whole_schemas: false,
     };
-    let Some(statement) = prepared.statement else { return Ok(empty) };
+    let Some(statement) = prepared.statement else {
+        return next.map_or(Ok(empty), |place| Err(refuse_nul(place)));
+    };
 
     let plan = plan(&statement, &state.plan_environment())?;
     let (work, columns, needs_schemas) = match plan.compile()? {
@@ -357,11 +381,32 @@ fn compile_text(
         columns: Arc::new(columns),
         parameters: parameters_of(&statement),
         is_read_only: is_read_only(&statement),
+        changes_rows: changes_rows(&statement),
         needs_schemas,
         uses_databases: !statement.databases.is_empty(),
         outdates_whole_schemas: outdates_whole_schemas(&statement.kind),
         ..empty
     })
+}
+
+/// Where the first statement at or behind `from` begins. A NUL ends the text for SQLite. Here it begins a statement,
+/// which is refused, so that what stands behind it is not lost in silence.
+pub(crate) fn find_statement(text: &str, from: usize) -> Option<usize> {
+    let rest = text.as_bytes().get(from..)?;
+    let mut end = 0;
+    for token in tokens(rest) {
+        if !matches!(token.kind, TokenKind::Space | TokenKind::Comment | TokenKind::Semi) {
+            return Some(from + token.span.start);
+        }
+        end = token.span.end;
+    }
+    (end < rest.len()).then_some(from + end)
+}
+
+/// The refusal of a NUL where a statement could begin.
+fn refuse_nul(place: usize) -> CompileFailure {
+    let kind = SchemaErrorKind::Statement(ParseErrorKind::UnrecognizedToken { token: Text::default() });
+    CompileFailure::Refused(SchemaError { kind, offset: Some(place) }.into())
 }
 
 fn columns_of(statement: &PreparedStatement, plan: &StatementPlan) -> Vec<Column> {
@@ -402,6 +447,12 @@ fn parameters_of(statement: &PreparedStatement) -> Vec<Option<String>> {
 fn is_read_only(statement: &PreparedStatement) -> bool {
     let is_writing = statement.databases.iter().any(|used| used.write.is_some());
     !is_writing && !matches!(statement.kind, BoundStatement::Schema(_))
+}
+
+fn changes_rows(statement: &PreparedStatement) -> bool {
+    let is_change =
+        matches!(statement.kind, BoundStatement::Insert(_) | BoundStatement::Update(_) | BoundStatement::Delete(_));
+    is_change && statement.explain.is_none()
 }
 
 fn rests_on_schemas(statement: &PreparedStatement) -> bool {

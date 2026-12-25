@@ -1,45 +1,337 @@
 # @rattlebell/sqlite
 
-SQLite 3 for a program in Rattle, with no C. **This package is not finished**: it has the values, the rows, the
-settings, and the errors of a connection, and no connection yet.
+[SQLite 3](https://sqlite.org) for a program in Rattle, with no C. It opens the files of SQLite, runs its SQL, and gives
+the rows as types of the program:
+
+```rust
+use rattlebell__sqlite::Connection;
+
+let connection = Connection::open("shop.db")?;
+connection.execute("INSERT INTO book (title, stock) VALUES (?, ?)", ("Emma", 2))?;
+for row in connection.query("SELECT title, stock FROM book WHERE stock > ?", (0,))? {
+    println!("{}: {}", row.get::<String>("title")?, row.get::<i64>("stock")?);
+}
+```
+
+- **SQL is not whole yet.** What this version cannot do is an error of the kind `ErrorKind::Unsupported`, never a wrong
+  answer. "What is not there yet" below says more.
+- **No call here yields.** An async program gives the connection a thread; "Threads and async" below shows how.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
-## API
+## Statements
 
-- `Settings` says where a database is and how a connection uses it. `Settings::default()` is a database in memory with
-  the defaults of the library of SQLite. `Settings::hardened()` is for a file or for SQL that nobody vouches for:
-  defensive mode, a schema that is not trusted, no string in double quotes, and `Limits::high_security()`.
-  `Settings::from_uri("file:shop.db?mode=ro")` takes a path or a URI.
-- `DatabasePlace` is a file, memory, or a temporary file, and `JournalMode` is how a database keeps its transactions
-  whole.
-- `Flags` says which `Flag` is on, one for each switch by which a PRAGMA or `sqlite3_db_config` changes what SQL means.
-- `Limits` says how large a statement, a schema, a value, and a result may be. A limit of SQLite counts at most as its
-  default, as for `sqlite3_limit`.
-- `Parameters` are the values that a call gives to its statement: `()`, a tuple of 1 to 16 values, `&[Value]`,
-  `Vec<Value>`, `[Value; N]`, or `Named`, whose values go by names such as `:title` or `?3`. Each parameter needs a
-  value and each value a parameter, where SQLite takes NULL for one that is missing.
-- `Row` gives the value of a column by `get(name)` or `get_at(number)` as any type that is `FromValue`, and `Column` its
-  name and its declared type. No read loses a part of a value: an integer beyond the type, a real for an integer, and a
-  text that is not UTF-8 for a `String` are each `ColumnFault::WrongType`.
-- `Error` has a `kind()` that a program acts on, the `code()` of SQLite, a `message()`, and an `offset()` into the
-  statement.
+`Connection` has a call for each number of rows. Each takes one statement and its values:
 
-The types of the packages below that these name are here too, such as `Value`, `ConstraintKind`, and `Vfs`.
+- `execute` runs a statement to its end and answers how many rows it changed itself: 0 for one that is no INSERT,
+  UPDATE, or DELETE.
+- `query` gives all rows as a `Vec<Row>`, up to `Limits::result_bytes`, 256 MB by default. More is
+  `ErrorKind::TooLarge`.
+- `query_first` gives the first row, or `None`, and ends the statement.
+- `stream` gives the rows one by one, however many there are, as the iterator `Rows`.
+- `run_script` takes a text of any number of statements without values, such as a migration, and stops at the first one
+  that fails. What ran before stays, unless a transaction is around it.
+
+A second statement in one of the first four is an error, so a text that somebody made longer does not run in part.
+A text without a statement does nothing.
+
+```rust
+fn total_stock(connection: &Connection) -> Result<i64, Error> {
+    let mut total = 0;
+    for row in connection.stream("SELECT stock FROM book", ())? {
+        total += row?.get::<i64>("stock")?;
+    }
+    Ok(total)
+}
+```
+
+`prepare` gives a `Statement` with the same calls, for one that runs often or whose `columns()`, `parameter_count()`,
+`parameter_name(number)`, or `is_read_only()` a program asks. It is hardly faster: the other calls keep what they
+compiled as well, `Settings::cached_statements` of them, by their exact text. So write a value as a parameter, not into
+the text, and the text stays the same.
+
+### Parameters
+
+**A value belongs into a parameter, never into the text**, since a text that holds one of a stranger runs what the
+stranger wrote. The values are `()`, a tuple of 1 to 16 of them, `&[Value]`, `Vec<Value>`, `[Value; N]`, or `Named`:
+
+```rust
+fn find_stock(connection: &Connection, title: &str) -> Result<Option<i64>, Error> {
+    let title = Named::new([(":title", Value::from(title))]);
+    let row = connection.query_first("SELECT stock FROM book WHERE title = :title", title)?;
+    row.map(|row| row.get("stock")).transpose()
+}
+```
+
+Each parameter needs a value and each value a parameter, else the call is `ErrorKind::Parameters`. SQLite takes NULL for
+one that is missing.
+
+### Rows
+
+`row.get(name)` and `row.get_at(number)` give a column as any type that is `FromValue`: the integers, `f64`, `bool`,
+`String`, `Vec<u8>`, `Value`, and an `Option` of each for a column that can be NULL. No read loses a part of a value: an
+integer beyond the type, a real for an integer, and a text that is not UTF-8 for a `String` are each
+`ColumnFault::WrongType`.
+
+Texts are UTF-8 at this surface, whatever the encoding of the file. A file can hold one that is not valid; `Value::Text`
+has its bytes.
+
+### Several statements at once
+
+Every statement borrows the connection shared, so a program can write while it reads:
+
+```rust
+fn mark_empty(connection: &Connection) -> Result<u64, Error> {
+    let rename = connection.prepare("UPDATE book SET title = ? WHERE title = ?")?;
+    let mut renamed = 0;
+    for row in connection.query("SELECT title FROM book WHERE stock = 0", ())? {
+        let title: String = row.get("title")?;
+        renamed += rename.execute((format!("{title} (sold out)"), title))?;
+    }
+    Ok(renamed)
+}
+```
+
+With `stream` in the place of `query` that works too, but the rows then meet what is written where they did not come by
+yet, as in SQLite. As long as a `Rows` is not at its end it holds a lock on the file, so no other connection commits,
+and no statement of this one drops the table. Take it to its end or drop it.
+
+A schema that changes, also by another connection, is no matter: a run compiles its statement anew. The columns of a
+`Rows` are those of its run.
+
+## Transactions
+
+`begin` borrows the connection exclusively and gives a `Transaction`, which stands for the connection until it ends:
+
+```rust
+/// Sells one book, or changes nothing.
+fn sell(connection: &mut Connection, title: &str) -> Result<bool, Error> {
+    let transaction = connection.begin_with(TransactionOptions { mode: TransactionMode::Immediate })?;
+    transaction.execute("INSERT INTO sale (title) VALUES (?)", (title,))?;
+    let sold = transaction.execute("UPDATE book SET stock = stock - 1 WHERE title = ? AND stock > 0", (title,))?;
+    if sold == 0 {
+        transaction.rollback()?;
+        return Ok(false);
+    }
+    // Where this or a call before it fails, the transaction is dropped, which rolls it back.
+    transaction.commit()?;
+    Ok(true)
+}
+```
+
+- **A dropped transaction rolls back and says nothing of a failure of that**, so end each one by `commit` or `rollback`.
+  What a rollback left undone is undone as the database is opened the next time.
+- **One that reads and then writes is better immediate.** `begin` alone takes its locks as it needs them, and its first
+  write is `ErrorKind::Busy` at once where another connection wrote since its first read.
+- **`commit` can fail and leave the transaction open**, such as with `ErrorKind::Busy` while another connection reads.
+  Its `CommitError` has the transaction then, to try again; with `?` it is dropped:
+
+  ```rust
+  /// Commits, and tries it again as long as another connection reads.
+  fn commit_with_patience(mut transaction: Transaction<'_>) -> Result<(), Error> {
+      for _ in 0..10 {
+          match transaction.commit() {
+              Err(CommitError { error, transaction: Some(open) }) if error.kind() == ErrorKind::Busy => {
+                  transaction = open;
+              }
+              ended => return Ok(ended?),
+          }
+      }
+      transaction.rollback()
+  }
+  ```
+
+- **`transaction.savepoint()` gives a `Transaction` within it**, which can be taken back alone, to any depth.
+- **What cannot work does not compile**: a second `begin` within a transaction, a statement from before the transaction
+  used in it, and a `commit` while rows of the transaction are still read.
+- **A transaction can end early**: by a `COMMIT` or a `ROLLBACK` as SQL, by an `OR ROLLBACK`, by a full disk, and by a
+  failure of the file system. Each further statement through the guard is an error then, since it would commit by
+  itself.
+- A rollback ends every `Rows` over what it undid, whose next row is `ErrorKind::Aborted`.
+
+## Errors
+
+`Error` has a `kind()` that a program acts on, the `code()` of SQLite, a `message()`, which is that of SQLite wherever
+SQLite has one, and an `offset()`, the byte of the text that it is about, where that is known.
 
 **The message of an error can hold what a row, an argument, or a path holds**, so mind where it goes. `Display` and
 `Debug` of `Error` show its kind and its code alone. `Debug` of `Row`, `ParameterList`, and `Named` shows no value, and
-that of `DatabasePlace` no path.
+that of `DatabasePlace` no path. `Debug` of `Statement` shows its text, which has no value of a parameter.
 
-Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `Row`, `ParameterList`, and `Named` hold
-values, which can be a real, and `Settings` holds a time zone and a file system.
+## Settings
 
-## URIs
+`Connection::open(path)` reads and writes a file, creates it where it is missing, and takes the defaults of everything.
+`:memory:` is a database in memory, as `open_in_memory` gives it, and the empty path a temporary file. `open_with` takes
+`Settings`, whose public fields a program sets:
+
+- `place`, a `DatabasePlace`: a file with its `OpenMode`, memory, or a temporary file. `Settings::from_uri` reads it
+  from a path or a URI.
+- `busy_timeout`, `journal_mode`, `synchronous`, `cache_bytes`, `cached_statements`, and `new_database`.
+- `limits`, how large a statement, a schema, a value, and a result may be. One of SQLite counts at most as its default.
+- `flags`, which `Flag` is on: one for each switch by which a PRAGMA or `sqlite3_db_config` changes what SQL means.
+- `time_zone`, `vfs`, and `attaches_uris`.
+
+An open connection has `limits`, `set_limits`, `flag`, `set_flag`, and `harden`.
+
+These differ from the library of SQLite:
+
+| What                                     | Here                              | SQLite                           |
+| ---------------------------------------- | --------------------------------- | -------------------------------- |
+| waiting for the lock of another program  | 5 seconds                         | not at all                       |
+| the rows of `query`                      | 256 MB, by `Limits::result_bytes` | no bound                         |
+| the rows of a schema                     | 256 MB, by `Limits::schema_bytes` | no bound                         |
+| a parameter without a value              | an error                          | NULL                             |
+| a second statement in a text             | an error, but for `run_script`    | the caller asks for it           |
+| a NUL in a text                          | an error                          | the end of the text              |
+| a PRAGMA                                 | acts when it runs                 | often when it is prepared        |
+| `execute` of what changes no rows        | 0                                 | the count of the one before      |
+| a rollback beside a statement that reads | ends it                           | only with a change of the schema |
+
+What SQL means has the defaults of the library, so foreign keys are not enforced until `Flag::ForeignKeys` is on.
+
+### URIs
 
 The form is that of [SQLite](https://sqlite.org/uri.html), with its messages. A parameter that this package cannot
 follow is refused, since a program would miss it in silence: `immutable=1`, `nolock=1`, `psow=0`, `modeof`, and `vfs`,
 in whose place `Settings::vfs` takes a file system. `cache=shared` changes nothing, since each connection has a cache of
 its own.
+
+## Files and SQL of strangers
+
+A file is input like any other. `Settings::hardened()` is for one that nobody vouches for, and for SQL that a stranger
+wrote; `connection.harden()` makes an open connection as strict:
+
+```rust
+fn open_untrusted(path: &str) -> Result<Connection, Error> {
+    let place = DatabasePlace::File { path: path.to_string(), access: OpenMode::ReadOnly };
+    Connection::open_with(Settings { place, ..Settings::hardened() })
+}
+```
+
+It sets the defensive mode, in which SQL cannot write the schema or the shadow tables by hand, does not trust the
+schema, takes no string in double quotes, and has the limits that SQLite advises for
+[security](https://sqlite.org/security.html), as `Limits::high_security()` lists them. They are narrow, such as 10
+parameters and expressions of a depth of 10, so set those that your own statements need.
+
+- **What a file cannot do:** end the program, reach memory that is not its own, run code of the machine, or open another
+  file. Damage is an error, such as `ErrorKind::Corrupt`, or a wrong row where only that row is damaged. The tests hold
+  this with files that are cut at every length, with bytes turned, with pages exchanged, and with schemas that lie.
+- **What a file can do, also with `hardened`:** give rows that no table definition allows, such as a text in an INTEGER
+  column or a NULL in a NOT NULL one, so the types of `get` are the check that counts. Its triggers and views run with
+  the statements of the program.
+- **What a text can do:** all that the connection may, so open the file read only where the text shall not write. It
+  opens no other file, since ATTACH is not there yet and `load_extension` never is.
+- **What `hardened` still lacks:** a bound on the instructions of a statement, one on temporary files, and a check of
+  the file before its first use. So a file or a text can keep a thread busy for long, or fill a disk. Until a later
+  version has these, run such work in a process that you can end.
+
+## Threads and async
+
+| Type                                                    | To another thread | Shared by threads |
+| ------------------------------------------------------- | ----------------- | ----------------- |
+| `Connection`                                            | yes               | no                |
+| `Statement`, `Rows`, `Transaction`                      | no                | no                |
+| `Row`, `Value`, `Column`, `Error`, `Settings`, `Limits` | yes               | yes               |
+
+A connection is `Send`, also in the middle of a transaction that SQL began, and not `Sync`: every call, also one that
+reads, changes the cache and the transaction, and a lock around each call would still let two threads mix their
+statements in one transaction. So give each thread a connection of its own, or put one behind a `Mutex` and hold that
+for a whole transaction.
+
+A call blocks its thread while it reads, writes, and waits for a lock. So an async program gives the connection a thread
+of its own, which takes jobs over a channel:
+
+```rust
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+
+/// A connection on a thread of its own, which ends once each clone of this is gone and each job is done.
+#[derive(Clone)]
+struct Database {
+    jobs: Sender<Job>,
+}
+
+impl Database {
+    fn open(settings: Settings) -> Result<Database, Error> {
+        let mut connection = Connection::open_with(settings)?;
+        let (jobs, queue) = channel::<Job>();
+        thread::spawn(move || {
+            for job in queue {
+                job(&mut connection);
+            }
+        });
+        Ok(Database { jobs })
+    }
+
+    /// Runs `work` on the thread and hands what it answers to `answer`, such as the sender of a oneshot channel.
+    fn call<Answer>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> Answer + Send + 'static,
+        answer: impl FnOnce(Answer) + Send + 'static,
+    ) {
+        // The thread takes jobs as long as this lives.
+        let _ = self.jobs.send(Box::new(move |connection| answer(work(connection))));
+    }
+}
+```
+
+`channel` and `Sender` are those of `std::sync::mpsc`. A task sends its job, with the sender of a oneshot channel of its
+runtime as `answer`, and awaits the receiver. **A job is whole**: it begins its transaction and ends it, so no other
+task runs a statement in between, and one whose task is dropped still runs to its end.
+
+- **A call from within another one** of the same connection is `ErrorKind::Misuse`, such as one from a file system of
+  the program that finds the connection in a thread-local.
+- **The stack.** A text is compiled on a thread with a stack of its own, so the deepest one that the limits take needs
+  none of the caller's. To drop it again needs 512 kB of stack, which a thread that runs statements has to have left.
+- **Memory.** A connection keeps its pages up to `Settings::cache_bytes`, and what it compiled up to 16 MB or
+  `Settings::cached_statements`.
+
+## Files that others use too
+
+A program with the C library, another process, or another connection can use a file at the same time, with the locks of
+SQLite. **A database in WAL mode is the exception: one connection has it alone**, and any other is refused as busy
+meanwhile. This version puts no database into WAL mode, nor out of it.
+
+## What is not there yet
+
+Each of these is `ErrorKind::Unsupported`, whose message names it:
+
+- ATTACH, DETACH, and VACUUM, and every PRAGMA but those that read the schema, such as `table_info`, and those that
+  read or set a `Flag`, such as `foreign_keys`. `Settings` has fields for some of the others. A PRAGMA that SQLite does
+  not know does nothing, as there.
+- What the planner refuses; the README of [`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list.
+
+A program cannot register functions of its own yet, nor end a statement from another thread. Many CREATE statements in a
+row take long in a database that has thousands of tables, since the whole schema is read behind each.
+
+## What will not come
+
+These calls of the C library have no sense here:
+
+| What                                                            | Why                                                     |
+| --------------------------------------------------------------- | ------------------------------------------------------- |
+| `sqlite3_malloc`, the memory hooks, destructors, pointer values | Rattle owns its memory, and a value drops by itself     |
+| `sqlite3_config`, mutexes, the threading modes                  | nothing is global, and the types say what threads share |
+| the UTF-16 variants of a call                                   | a text of Rattle is UTF-8                               |
+| `load_extension`, `enable_load_extension`                       | it loads code of C, and is a way in for a hostile text  |
+| `sqlite3_file_control`, `sqlite3_vfs_register`                  | `Settings::vfs` takes the file system itself            |
+| `sqlite3_get_table`, the callback of `sqlite3_exec`             | `query` and `stream` give typed rows                    |
+| the shared cache, `sqlite3_unlock_notify`                       | SQLite itself advises against it                        |
+| the scan status, sessions, snapshots                            | they are no part of the default build of SQLite         |
+
+## API
+
+- `Connection`, `Statement`, `Rows`, `Transaction`, `TransactionOptions`, and `CommitError` are what a program works
+  with. Beside the calls above, a connection has `changes`, `total_changes`, `last_insert_rowid`, `is_autocommit`, and
+  `is_read_only(database)`. All of them answer a `Result`, since each can be called from within another.
+- `Row`, `Column`, `FromValue`, `Parameters`, and `Named` carry the values.
+- `Settings`, `DatabasePlace`, `JournalMode`, `Flags`, `Flag`, and `Limits` say how a database is opened.
+- `Error`, `ErrorKind`, and `ColumnFault` say what went wrong.
+
+The types of the packages below that these name are here too, such as `Value`, `ConstraintKind`, and `Vfs`.
+
+Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `Row`, `ParameterList`, and `Named` hold
+values, which can be a real; `Settings` holds a time zone and a file system; and `Connection`, `Statement`, `Rows`,
+`Transaction`, and `CommitError` stand for an open database.
 
 ## License
 
