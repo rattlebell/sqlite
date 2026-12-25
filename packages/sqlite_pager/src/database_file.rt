@@ -1,21 +1,24 @@
 #![dialect(Rust)]
 
+use std::sync::Arc;
+
 use rattlebell__sqlite_format::{PageGeometry, PageNumber, DATABASE_HEADER_LENGTH};
 use rattlebell__sqlite_vfs::{OpenFile, OpenMode, SharedVfs, SyncMode, VfsError, VfsErrorKind, VfsOperation};
 use rattlebell__sqlite_wal::{CheckpointMode, CheckpointOutcome, WalSync};
 
 use crate::attached_log::AttachedLog;
-use crate::core::busy_delay::BusyDelay;
 use crate::core::database_state::{judge_database, should_open_log, DatabaseFacts, DatabaseVerdict, LogFacts};
 use crate::core::hot_journal::{judge_journal, JournalFacts, JournalVerdict, SuperJournal};
 use crate::core::journal_format::JournalLayout;
 use crate::core::page_cache::PageImage;
 use crate::core::sync_plan::SyncPlan;
 use crate::error::PagerError;
-use crate::file_lock::FileLock;
+use crate::file_lock::{FileLock, LockLevel};
 use crate::journal::{erase_journal, read_super_journal_name, sync_erased_journal, Journal};
 use crate::recovery::play_back;
 use crate::sub_journal::SubJournal;
+use crate::temporary::{ScratchVfs, SCRATCH_PATH};
+use crate::waiting::LockDelay;
 
 /// The file of a database with its lock and with what lies beside it: the journal and the log.
 ///
@@ -28,9 +31,13 @@ pub(crate) struct DatabaseFile {
     wal_path: String,
     file: OpenFile,
     access: OpenMode,
+    /// Whether no path names it, so that nothing can lie beside it.
+    is_temporary: bool,
     lock: FileLock,
     /// There from the first begin that finds the database in WAL mode.
     log: Option<AttachedLog>,
+    /// How many logs it opened, the last of which may be open.
+    opened_logs: u32,
     /// Whether no power loss brings back the last journal from before the open log. It says nothing without a log.
     is_journal_end_durable: bool,
 }
@@ -46,19 +53,36 @@ impl DatabaseFile {
             path,
             file,
             access,
+            is_temporary: false,
             lock: FileLock::new(),
             log: None,
+            opened_logs: 0,
             is_journal_end_durable: false,
         })
+    }
+
+    /// Opens a new file that no path names and that goes with this. It takes no journal on disk and no log.
+    pub(crate) fn open_temporary(vfs: SharedVfs) -> Result<DatabaseFile, VfsError> {
+        let file = DatabaseFile::open(Arc::new(ScratchVfs::new(vfs)), SCRATCH_PATH, OpenMode::ReadWriteCreate)?;
+        Ok(DatabaseFile { is_temporary: true, ..file })
     }
 
     pub(crate) fn is_read_only(&self) -> bool {
         self.access == OpenMode::ReadOnly
     }
 
-    /// Waits for `milliseconds` by the clock of the file system.
-    pub(crate) fn sleep(&self, milliseconds: u64) {
-        self.vfs.sleep(milliseconds);
+    pub(crate) fn is_temporary(&self) -> bool {
+        self.is_temporary
+    }
+
+    /// Waits after a try for a lock that failed, or says why the call of `delay` makes no other.
+    pub(crate) fn pause(&self, delay: &mut LockDelay) -> Result<(), PagerError> {
+        delay.pause(&self.vfs)
+    }
+
+    /// The lock it holds.
+    pub(crate) fn lock_level(&self) -> LockLevel {
+        self.lock.level()
     }
 
     /// Takes at least the shared lock, or gives `false`.
@@ -77,33 +101,42 @@ impl DatabaseFile {
     }
 
     /// Takes the exclusive lock, and waits for the readers of now with the locks held, so that none comes after them.
-    pub(crate) fn wait_for_exclusive(&mut self, delay: &mut BusyDelay) -> Result<(), PagerError> {
+    pub(crate) fn wait_for_exclusive(&mut self, delay: &mut LockDelay) -> Result<(), PagerError> {
         while !self.try_exclude()? {
-            let Some(milliseconds) = delay.next_delay_milliseconds() else { return Err(PagerError::Busy) };
-            self.sleep(milliseconds);
+            self.pause(delay)?;
         }
         Ok(())
     }
 
-    /// Goes back to the shared lock from a stronger one, unless the log is open.
-    pub(crate) fn fall_to_shared(&mut self) -> Result<(), VfsError> {
+    /// Goes back to the lock `level` as `FileLock::fall_back_to` does, unless the log is open.
+    pub(crate) fn fall_back_to(&mut self, level: LockLevel) -> Result<(), VfsError> {
         if self.has_log() {
             return Ok(());
         }
-        self.lock.fall_to_shared(&mut self.file)
+        self.lock.fall_back_to(&mut self.file, level)
     }
 
-    /// Ends the transaction on the log, where that is open, and else gives up every lock.
-    pub(crate) fn end(&mut self) -> Result<(), PagerError> {
+    /// Ends the transaction on the log, where that is open, and else goes back to the lock `level`.
+    pub(crate) fn end(&mut self, level: LockLevel) -> Result<(), PagerError> {
         match &mut self.log {
             Some(log) => log.end(),
-            None => Ok(self.lock.release(&mut self.file)?),
+            None => Ok(self.fall_back_to(level)?),
         }
     }
 
     /// Whether the log is open.
     pub(crate) fn has_log(&self) -> bool {
         self.log.is_some()
+    }
+
+    /// Which of the logs it opened is open, or `None` where none is.
+    pub(crate) fn log_number(&self) -> Option<u32> {
+        self.log.as_ref().map(|_| self.opened_logs)
+    }
+
+    /// The committed frames of the open log, or `None` where none is.
+    pub(crate) fn log_frame_count(&self) -> Option<u32> {
+        self.log.as_ref().map(AttachedLog::frame_count)
     }
 
     /// The open log.
@@ -130,6 +163,7 @@ impl DatabaseFile {
         self.is_journal_end_durable = false;
         self.sync_ended_journal(sync)?;
         self.log = Some(AttachedLog::open(self.vfs.clone(), &self.wal_path, &self.path)?);
+        self.opened_logs = self.opened_logs.wrapping_add(1);
         Ok(())
     }
 
@@ -192,9 +226,9 @@ impl DatabaseFile {
         self.log = None;
     }
 
-    /// Deals with the journal beside the database under the shared lock, which it holds again at the end: plays a hot
-    /// one back, as `sqlite3PagerSharedLock` of `pager.c` does. Answers whether that changed the file; after an error
-    /// it may have.
+    /// Deals with the journal beside the database under the shared lock: plays a hot one back, as
+    /// `sqlite3PagerSharedLock` of `pager.c` does. Answers whether that changed the file; after an error it may have.
+    /// It leaves the stronger lock it may have taken.
     pub(crate) fn recover(&mut self, plan: SyncPlan) -> Result<bool, PagerError> {
         let mut verdict = self.judge_journal()?;
         if verdict == JournalVerdict::Hot {
@@ -213,7 +247,6 @@ impl DatabaseFile {
             JournalVerdict::Hot => self.play_back_hot_journal(plan)?,
             JournalVerdict::Undecided => return Err(PagerError::UnknownSuperJournal),
         }
-        self.fall_to_shared()?;
         Ok(verdict == JournalVerdict::Hot)
     }
 

@@ -1,0 +1,96 @@
+#![dialect(Rust)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use rattlebell__sqlite_vfs::SharedVfs;
+
+use crate::core::busy_delay::BusyDelay;
+use crate::error::PagerError;
+
+/// How long a call goes on to try for a lock that another program holds. It may hold a closure, so it has no
+/// comparison.
+#[derive(Clone)]
+pub enum Patience {
+    /// So many milliseconds in all, by the clock of the file system, or 0 for a single try.
+    Timeout(u64),
+    /// As long as this answers `true`. It gets how often the call asked it before, as the callback of
+    /// `sqlite3_busy_handler` does, and does the waiting itself: the next try follows at once.
+    Handler(Arc<dyn Fn(u32) -> bool + Send + Sync>),
+}
+
+/// How a call waits for the lock of another program. Between two tries it asks `interrupt` first, then `patience`.
+#[derive(Clone)]
+pub struct Waiting {
+    /// What ends the wait with `PagerError::Busy`.
+    pub patience: Patience,
+    /// Ends the wait with `PagerError::Interrupted` while it is `true`, which any thread may set. The pager only reads
+    /// it, so it ends each further wait too until somebody sets it back.
+    pub interrupt: Option<Arc<AtomicBool>>,
+}
+
+impl Default for Waiting {
+    /// No wait at all, as SQLite starts with.
+    fn default() -> Waiting {
+        Waiting { patience: Patience::Timeout(0), interrupt: None }
+    }
+}
+
+/// What is left of the patience of a call.
+enum PatienceLeft {
+    Timeout(BusyDelay),
+    Handler { handler: Arc<dyn Fn(u32) -> bool + Send + Sync>, calls: u32 },
+    /// The handler gave up. It is not asked again, also where the call then meets another lock.
+    None,
+}
+
+/// The wait of one call, which it shares among all the locks it tries for.
+pub(crate) struct LockDelay {
+    left: PatienceLeft,
+    interrupt: Option<Arc<AtomicBool>>,
+}
+
+impl LockDelay {
+    pub(crate) fn new(waiting: &Waiting) -> LockDelay {
+        let left = match &waiting.patience {
+            Patience::Timeout(milliseconds) => PatienceLeft::Timeout(BusyDelay::new(*milliseconds)),
+            Patience::Handler(handler) => PatienceLeft::Handler { handler: handler.clone(), calls: 0 },
+        };
+        LockDelay { left, interrupt: waiting.interrupt.clone() }
+    }
+
+    /// Waits after a try that failed, by the clock of `vfs`, or says why no other try follows.
+    pub(crate) fn pause(&mut self, vfs: &SharedVfs) -> Result<(), PagerError> {
+        if self.is_interrupted() {
+            return Err(PagerError::Interrupted);
+        }
+        if self.try_wait(vfs) { Ok(()) } else { Err(PagerError::Busy) }
+    }
+
+    fn is_interrupted(&self) -> bool {
+        // The flag guards no other memory.
+        self.interrupt.as_ref().is_some_and(|interrupt| interrupt.load(Ordering::Relaxed))
+    }
+
+    /// Waits as long as the patience has it, or gives `false` once that is used up.
+    fn try_wait(&mut self, vfs: &SharedVfs) -> bool {
+        match &mut self.left {
+            PatienceLeft::Timeout(delay) => match delay.next_delay_milliseconds() {
+                Some(milliseconds) => {
+                    vfs.sleep(milliseconds);
+                    true
+                }
+                None => false,
+            },
+            PatienceLeft::Handler { handler, calls } => {
+                let goes_on = handler(*calls);
+                *calls = calls.saturating_add(1);
+                if !goes_on {
+                    self.left = PatienceLeft::None;
+                }
+                goes_on
+            }
+            PatienceLeft::None => false,
+        }
+    }
+}
