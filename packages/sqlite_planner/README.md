@@ -10,8 +10,10 @@ so can the lines of a plan. Treat them as you treat the statement and the schema
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
-This version plans a query over one table by its rowid or by a scan, and what needs no table. Everything else is an
-`Err` of the kind `Unsupported`, which names what is missing.
+This version plans a query over one table by its rowid or by a scan, and what needs no table. It plans INSERT, UPDATE,
+and DELETE over a stored table, with every index, constraint, and conflict clause. Everything else is an `Err` of the
+kind `Unsupported`, which names what is missing: of a change, triggers, foreign keys that are enforced, ON CONFLICT,
+RETURNING, UPDATE with FROM, and a view or a virtual table as its target.
 
 ## Example
 
@@ -59,6 +61,10 @@ A program changes databases. What changes the connection is a `ConnectionTask`:
 
 BEGIN, COMMIT, and the statements of a savepoint are programs.
 
+A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
+ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
+`changes()`, `total_changes()`, and `last_insert_rowid()`.
+
 ## How it is built
 
 1. `plan` turns the bound statement into a plan. Every choice that could change the order of rows or a line of EXPLAIN
@@ -78,7 +84,11 @@ nest at most 5,000 levels here, by the measure of `BoundExpression::levels`, els
 `std` starts has 2 MB unless told otherwise, and an overflow of the stack ends the process, so call both on a thread
 with 8 MB. SQLite takes 1,000 operations inside of each other, which are 3,000 levels at most. Generated columns that
 name each other are written anew wherever they are named, with 1,000,000 expressions a statement at most, else
-`TooLarge`; SQLite has no such bound.
+`TooLarge`; SQLite has no such bound. Under REPLACE every unique index writes how a row leaves all the other indexes, so
+the program grows with the square of their number. The entries of indexes that a statement writes have 5,000,000 terms
+at most, all together, else `TooManyEntryTerms`. SQLite ends at 250,000,000 instructions. What a statement repeats of
+the texts and BLOBs of the schema, such as a long DEFAULT for each index or a long name in each message, has 250,000,000
+bytes at most, all together, else `TooManyRepeatedBytes`.
 
 ## What differs from SQLite
 
@@ -90,7 +100,12 @@ name each other are written anew wherever they are named, with 1,000,000 express
 - **The terms of WHERE.** Where WHERE compares a column by equality with a constant, SQLite puts the constant in the
   place of the column in its other terms, and it asks for the terms of a row equality behind all others. So another
   error can come first, a function can be called more or less often, and one side can fail where the other gives an
-  answer, as with `rowid = 1 AND json_extract(+oid, 'bad')`.
+  answer, as with `rowid = 1 AND json_extract(+oid, 'bad')`. Below an OR, SQLite also knows that `c IS NULL` never holds
+  for a column that is NOT NULL, and passes over what stands beside it, as long as an index could serve the sides before
+  it. Here a LIKE or a GLOB with a fixed beginning is no such side, nor is an OR of comparisons that SQLite makes one IN
+  or one comparison of. So `d LIKE 'y%' OR (json(d) AND c IS NULL)` can fail here alone. To look a value of such a side
+  up among the expressions of the indexes, a statement compares 1,000,000 expressions at most, and past that it finds
+  none.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
   is the same.
 - **The opcodes** are those of `sqlite_vm`, and so is their number and their order. Within one expression, how often a
