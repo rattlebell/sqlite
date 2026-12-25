@@ -34,7 +34,8 @@ assert_eq!(names, ["fts5"]);
   that option. A `TokenizerCreationError` is a name that nothing has or arguments that the tokenizer refuses, in the
   words of SQLite, and a `TokenizerError` what a tokenizer says that cannot be made or cannot go on.
 
-`Fts5` and `Tokenizers` hold functions, so they have no comparison and no hash.
+`Fts5` and `Tokenizers` hold functions, so they have no comparison and no hash. `MatchContext` has none of the usual
+derives, since it holds the statement of the machine that calls the function, borrowed for that call.
 
 ## What a connection has to give
 
@@ -73,12 +74,14 @@ assert_eq!(names, ["fts5"]);
   takes the random bytes of the blob for text there, and leaves the terms of the row in the index.
 - A table without a column whose shadow tables exist already is told that it has no column, and not that they exist.
 - **Damage in the index** is an error in a few places where SQLite reads on behind it: a position list that ends within
-  a number, a column that the table does not have, a segment that is named twice, one without a valid id or with a last
-  leaf and no first one, pages of a doclist index out of order, a leaf that names a place in its header or behind its
-  content for its first term, a term that ends behind the content of its leaf, one without a row before the next term
-  of its leaf, a next term on an earlier leaf, and a position list that goes on over the next term of its leaf, or over
-  a row or a term which begins on a later leaf. A step to a later row does not read the lists between, so it can pass
-  damage that the integrity check finds.
+  a number, a column that the table does not have where a query over some columns reads it with `detail=column`, a
+  segment that is named twice, one without a valid id or with a last leaf and no first one, pages of a doclist index out
+  of order, a leaf that names a place in its header or behind its content for its first term, a term that ends behind
+  the content of its leaf, one without a row before the next term of its leaf, a next term on an earlier leaf, and a
+  position list that goes on over the next term of its leaf, or over a row or a term which begins on a later leaf. A
+  step to a later row does not read the lists between, so it can pass damage that the integrity check finds.
+- **A column that the table does not have**, which only damage can name, is the last column of the table in
+  `phrase_columns`, where SQLite gives the number from the index. With `detail=column` both give that number.
 - **Damage in the tombstones** of a table with `contentless_delete` is an error of a delete that reads it: a page
   shorter than its header and 32 slots, and a rowid that stands there twice.
 - **The tombstones of a segment** grow to 256 MiB, or to 8 times what they took before where that is more. A delete that
@@ -86,13 +89,19 @@ assert_eq!(names, ["fts5"]);
 - **The tokens that one query matches** take up to 256 MiB of memory where it holds them: in a table with `tokendata`,
   and for a prefix when the caller asks which token stands where. A query that needs more is refused as full, where
   SQLite has no limit.
+- **`instance_token` gives tokens that SQLite misses**: in a table with `tokendata` where the reader of one token is
+  ahead of the row, and for a prefix in descending order with `detail=none`.
+- **`ORDER BY rank` with a function of SQL alone**, such as `abs()`, fails with `no such function`, where SQLite sorts
+  by it. Such a function sees only the number of the cursor, so it ranks nothing.
+- **A scan without a query** does not see what the same connection changes while it runs, where SQLite gives a new row
+  that is still ahead and leaves out one that is gone.
 - **A page size above 65516** counts as 65516. SQLite writes leaves there whose size does not go into their header, and
   cannot read them again.
 
 ## What is left out so far
 
-The auxiliary functions `bm25`, `highlight`, `snippet`, and `fts5_get_locale`, the function `fts5_locale`, and the
-module `fts5vocab`.
+The auxiliary functions `bm25`, `highlight`, `snippet`, and `fts5_get_locale`, the functions `fts5_locale`
+and `fts5_insttoken`, and the module `fts5vocab`.
 
 ## License
 
