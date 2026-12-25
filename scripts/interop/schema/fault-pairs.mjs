@@ -30,28 +30,22 @@ const faults = [
 
 const soundClauses = { set: 'a = 2', from: 'u', index: '', where: 'a = 1', returning: 'a, *' };
 
+const keywords = { index: '', set: 'SET ', from: 'FROM ', where: 'WHERE ', returning: 'RETURNING ' };
+
+// Each with its clauses in the order of the text.
 const changes = [
-  {
-    clauses: ['set', 'from', 'index', 'where', 'returning'],
-    write: ({ index, set, from, where, returning }) =>
-      `UPDATE TARGET ${index} SET ${set} FROM ${from} WHERE ${where} RETURNING ${returning}`,
-  },
-  {
-    clauses: ['set', 'index', 'where', 'returning'],
-    write: ({ index, set, where, returning }) =>
-      `UPDATE TARGET ${index} SET ${set} WHERE ${where} RETURNING ${returning}`,
-  },
-  {
-    clauses: ['index', 'where', 'returning'],
-    write: ({ index, where, returning }) => `DELETE FROM TARGET ${index} WHERE ${where} RETURNING ${returning}`,
-  },
+  { start: 'UPDATE TARGET', clauses: ['index', 'set', 'from', 'where', 'returning'] },
+  { start: 'UPDATE TARGET', clauses: ['index', 'set', 'where', 'returning'] },
+  { start: 'UPDATE OR REPLACE TARGET', clauses: ['index', 'set', 'from', 'where', 'returning'] },
+  { start: 'UPDATE OR REPLACE TARGET', clauses: ['index', 'set', 'where', 'returning'] },
+  { start: 'DELETE FROM TARGET', clauses: ['index', 'where', 'returning'] },
 ];
 
 const createOther = 'CREATE TABLE u(x, y)';
 
 // What can change, each with a schema of its own: a table, a view, and tables whose change sets off a fault of its own
-// in a trigger or in a foreign key.
-export const faultyTargets = [
+// in a trigger or in a foreign key, the last one also where REPLACE takes a row away.
+const faultyTargets = [
   { target: 't', creations: [createOther, 'CREATE TABLE t(a, b, c)'] },
   {
     target: 'v',
@@ -84,19 +78,28 @@ export const faultyTargets = [
       'CREATE TABLE child(d REFERENCES parent(a))',
     ],
   },
+  {
+    target: 'replaced',
+    creations: [
+      'PRAGMA foreign_keys = ON',
+      createOther,
+      'CREATE TABLE replaced(a, b UNIQUE, c UNIQUE ON CONFLICT REPLACE)',
+      'CREATE TABLE child(d REFERENCES replaced(a))',
+    ],
+  },
 ];
 
-const writeFaults = ({ write }, target, written) =>
+const writeFaults = ({ start, clauses }, target, written) =>
 {
-  const clauses = { ...soundClauses };
+  const texts = { ...soundClauses };
 
   for (const { clause, text } of written)
   {
     // An assignment stands behind another one, and in every other clause a fault takes the whole of it.
-    clauses[clause] = clause === 'set' && clauses.set !== soundClauses.set ? `${clauses.set}, ${text}` : text;
+    texts[clause] = clause === 'set' && texts.set !== soundClauses.set ? `${texts.set}, ${text}` : text;
   }
 
-  return write(clauses).replaceAll('TARGET', target);
+  return [start, ...clauses.map((clause) => keywords[clause] + texts[clause])].join(' ').replaceAll('TARGET', target);
 };
 
 const canStandTogether = (first, second) => first.clause !== second.clause || first.clause === 'set';
@@ -117,3 +120,8 @@ export const buildFaultyStatements = (target) =>
     ]);
   });
 };
+
+export const faultySchemas = faultyTargets.map(({ target, creations }) => ({
+  creations: creations,
+  statements: buildFaultyStatements(target),
+}));

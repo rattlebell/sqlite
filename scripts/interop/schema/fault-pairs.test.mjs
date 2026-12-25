@@ -13,6 +13,7 @@ describe('buildFaultyStatements', () =>
       'UPDATE t  SET b = missing_value FROM u WHERE a = 1 RETURNING a, *',
       'UPDATE t  SET a = 2 FROM u, t WHERE a = 1 RETURNING t.*',
       'UPDATE t  SET missing_column = 1, (b, c) = (SELECT 1) WHERE a = 1 RETURNING a, *',
+      'UPDATE OR REPLACE t  SET b = missing_value FROM u WHERE a = 1 RETURNING t.*',
       'DELETE FROM t INDEXED BY missing_index WHERE sum(b) = 1 RETURNING a, *',
     ])
     {

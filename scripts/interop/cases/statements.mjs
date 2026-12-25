@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 
 import { expectAnswer } from '../bench.mjs';
 import { expectNoDifferences } from '../differences.mjs';
+import { faultySchemas } from '../schema/fault-pairs.mjs';
 import { askForSchemaCorpus, openSchemaSession, setSchema } from '../schema/sessions.mjs';
 import { judgeStatementAnswers } from '../schema/statement-differences.mjs';
 import { askPackage, askSqlite, expectSameVerdicts, formatAnswers, loadRows, pickTexts } from '../syntax/judging.mjs';
@@ -134,9 +135,10 @@ const askBoth = async (session, statement) =>
   return isRefusedByPackageAlone ? askInEarnest(session, answers.text.replace(explainPattern, '')) : answers;
 };
 
-const judgeStatement = async (session, schemaText, statement) =>
+// ask is askBoth or askInEarnest, here and in what calls this.
+const judgeStatement = async (session, schemaText, statement, ask) =>
 {
-  const { text, sqliteAnswer, packageAnswer } = await askBoth(session, statement);
+  const { text, sqliteAnswer, packageAnswer } = await ask(session, statement);
   const texts = { schemaText: schemaText, statement: decodeStatement(text) };
   const { verdict, reasons } = judgeStatementAnswers(session.plannerRefusals, texts, sqliteAnswer, packageAnswer);
   const shown = [schemaText, texts.statement, ...reasons, ...formatAnswers(sqliteAnswer, packageAnswer)];
@@ -144,7 +146,7 @@ const judgeStatement = async (session, schemaText, statement) =>
   return { verdict: verdict, text: shown.map((line) => line.slice(0, SHOWN_LENGTH)).join('\n') };
 };
 
-const judgeStatements = async (session, creations, statements) =>
+const judgeStatements = async (session, { creations, statements }, ask) =>
 {
   const judgements = [];
   const decodedCreations = creations.map(decodeStatement);
@@ -152,7 +154,20 @@ const judgeStatements = async (session, creations, statements) =>
   for (const statement of statements)
   {
     session.restartSteps(...decodedCreations);
-    judgements.push(await judgeStatement(session, decodedCreations.join('\n'), normalizeLineEnds(statement)));
+    judgements.push(await judgeStatement(session, decodedCreations.join('\n'), normalizeLineEnds(statement), ask));
+  }
+
+  return judgements;
+};
+
+const judgeOverSchemas = async (session, schemas, ask) =>
+{
+  const judgements = [];
+
+  for (const schema of schemas)
+  {
+    await setSchema(session, schema.creations);
+    judgements.push(...(await judgeStatements(session, schema, ask)));
   }
 
   return judgements;
@@ -171,15 +186,7 @@ const expectSoundJudgements = (judgements) =>
 const checkCorpus = async (bench) =>
 {
   const session = await openSchemaSession(bench);
-  const judgements = [];
-
-  for (const { creations, statements } of await askForSchemaCorpus(session))
-  {
-    await setSchema(session, creations);
-    judgements.push(...(await judgeStatements(session, creations, statements)));
-  }
-
-  expectSoundJudgements(judgements);
+  expectSoundJudgements(await judgeOverSchemas(session, await askForSchemaCorpus(session), askBoth));
 };
 
 const checkMutatedStatements = async (bench, { random }) =>
@@ -188,19 +195,17 @@ const checkMutatedStatements = async (bench, { random }) =>
   const corpus = await askForSchemaCorpus(session);
   const source = createMutationSource(corpus.flatMap(({ statements }) => statements));
   const statementCount = corpus.reduce((count, { statements }) => count + statements.length, 0);
-  const judgements = [];
-
-  for (const { creations, statements } of corpus)
+  const mutatedCorpus = corpus.map(({ creations, statements }) =>
   {
-    await setSchema(session, creations);
     const ownSource = narrowMutationSource(source, statements);
     const mutated = Array.from({ length: Math.ceil((MUTATED_COUNT * statements.length) / statementCount) }, () =>
       joinLinesBehindSemicolon(buildMutatedStatement(random, ownSource)),
     ).filter((statement) => /\w/u.test(statement) && !/\bpragma\b/iu.test(statement));
-    judgements.push(...(await judgeStatements(session, creations, mutated)));
-  }
 
-  expectSoundJudgements(judgements);
+    return { creations: creations, statements: mutated };
+  });
+
+  expectSoundJudgements(await judgeOverSchemas(session, mutatedCorpus, askBoth));
 };
 
 // What each program says of a key over many columns, which the corpus of the package does not hold: up to how many
@@ -208,17 +213,19 @@ const checkMutatedStatements = async (bench, { random }) =>
 const checkRowChanges = async (bench) =>
 {
   const session = await openSchemaSession(bench);
-  const judgements = [];
-
-  for (const { creations, statements } of wideKeys)
-  {
-    await setSchema(session, creations);
-    judgements.push(...(await judgeStatements(session, creations, statements)));
-  }
-
+  const judgements = await judgeOverSchemas(session, wideKeys, askBoth);
   expectSameVerdicts(judgements, 0);
   assert.ok(pickTexts(judgements, 'taken').length > 0, 'the changes that are taken');
   assert.ok(pickTexts(judgements, 'refused').length > 0, 'the changes that are refused');
+};
+
+// Which of two faults a statement that changes rows ends with, and where in the text.
+const checkFaultPairs = async (bench) =>
+{
+  const session = await openSchemaSession(bench);
+  const judgements = await judgeOverSchemas(session, faultySchemas, askInEarnest);
+  expectSameVerdicts(judgements, 0);
+  assert.equal(pickTexts(judgements, 'refused').length, judgements.length, 'the statements that both refuse');
 };
 
 // A row of defaults in each table, as far as its constraints let one in.
@@ -282,5 +289,6 @@ export const statementCases = [
   { name: 'statements: the corpus over its schemas', run: checkCorpus },
   { name: 'statements: the names of the result columns', run: checkResultNames },
   { name: 'statements: keys of many columns', run: checkRowChanges },
+  { name: 'statements: the fault of two in a statement that changes rows', run: checkFaultPairs },
   ...createSeedCases(`statements: ${MUTATED_COUNT} mutated statements`, [0, 1], checkMutatedStatements),
 ];
