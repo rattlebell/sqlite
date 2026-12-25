@@ -113,7 +113,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     names the columns, also before a statement runs.
   - The `value` of `BoundStatement::Pragma` is one `Text`, without quotes and with its minus, in place of a
     `PragmaValue`.
-- complete what a planner asks of constants and triggers (#60)
+- complete what a planner asks of constants and triggers (#61)
   - `BoundExpression` has the field `decides_nothing`, whether it is a number that decides no AND and no OR.
     `computed_part` keeps both sides beside it, and `likeness` does not ask for it. `BoundExpression::plain` sets it to
     `false`.
@@ -131,7 +131,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Features
 
-- complete what a planner asks of constants and triggers (#60)
+- complete what a planner asks of constants and triggers (#61)
   - `BoundExpression::conjuncts` gives what the ANDs of a condition join, and `is_of_outer_join` answers whether an
     expression is written in the ON of a LEFT, RIGHT, or FULL JOIN.
 - list the pragmas that read the schema (#52)
@@ -154,7 +154,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
-- complete what a planner asks of constants and triggers (#60)
+- complete what a planner asks of constants and triggers (#61)
   - An aggregate in a WHERE, in the ON of an inner join, in an ORDER BY beside no window, or behind an alias is taken
     where a constant decides the AND or the OR around it, as in SQLite, which never computes it there:
     `SELECT max(b) FROM t WHERE a OR (0 AND count(*))`. It was refused with `misuse of aggregate: count()`. Where it is
