@@ -26,7 +26,7 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 | `sqlite_json`      | the JSON functions, JSON5 and JSONB, `json_each` and `json_tree`                          | functions, vm, format  | ready   |
 | `sqlite_wal`       | the write-ahead log, for a single process: frames, transactions, recovery, checkpoints    | vfs, format            | ready   |
 | `sqlite_fts5`      | full text search                                                                          | planner                | planned |
-| `sqlite_rtree`     | the R-tree                                                                                | planner                | planned |
+| `sqlite_rtree`     | the R-tree                                                                                | functions, vm, format  | planned |
 | `sqlite`           | the public package: connection, statement, rows                                           | all of the above       | planned |
 
 A database in WAL mode belongs to one `Pager` at a time, as in SQLite under `PRAGMA locking_mode = EXCLUSIVE`: a program
