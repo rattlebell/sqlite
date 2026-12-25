@@ -1,14 +1,15 @@
 import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { compareStatement } from '../../planner/sessions.mjs';
 import { isPicked, repeatByWeight } from '../../random.mjs';
+import { buildBoxTable } from '../../rtree/box-tables.mjs';
 import {
-  buildFilledTree, buildTree, TREE_READS, treePageSizes, writeChange, writeQuery,
-} from '../../rtree/trees.mjs';
+  buildFilledTable, TABLE_READS, treePageSizes, writeChange, writeQuery,
+} from '../../rtree/table-statements.mjs';
 import { decodeStatement, encodeStatement } from '../../syntax/questions.mjs';
 
-// Sessions of random changes and queries over an R-tree that either sqlite3 or each side for itself has made. Behind
-// each change the rows of the table and the bytes of its shadow tables are compared, and the counters, which tell how
-// often each side wrote a node.
+// Sessions of random changes and queries over a table that either sqlite3 or each side for itself has made. Behind each
+// change the rows of the table and the bytes of its shadow tables are compared, and the counters, which tell how often
+// each side wrote a node.
 
 const MOST_ROWS = 300;
 
@@ -18,12 +19,12 @@ const transactionStatements = [
 
 const buildDatabase = (random) =>
 {
-  const tree = buildTree(random);
-  const creation = buildFilledTree(random, tree, MOST_ROWS).map(encodeStatement);
+  const table = buildBoxTable(random);
+  const creation = buildFilledTable(random, table, MOST_ROWS).map(encodeStatement);
   const isMadeBefore = isPicked(random, 2);
 
   return {
-    tree: tree,
+    table: table,
     options: { pageSize: random.pickFrom(treePageSizes) },
     setup: isMadeBefore ? creation : [],
     // What each side runs first.
@@ -34,7 +35,7 @@ const buildDatabase = (random) =>
 const compareChange = async (session, statement) =>
 {
   const { isTaken, differences } = await compareStatement(session, statement);
-  const read = await compareStatement(session, TREE_READS, { isPlanLeftOut: true });
+  const read = await compareStatement(session, TABLE_READS, { isPlanLeftOut: true });
   const readDifferences = read.differences.map((difference) => `${decodeStatement(statement)}\n${difference}`);
   const found = [...differences, ...readDifferences];
 
@@ -55,7 +56,7 @@ const steps = repeatByWeight([
   [1, { write: (random) => random.pickFrom(transactionStatements), compare: compareChange }],
 ]);
 
-const openDatabase = async (session, { random, database: { tree, firstStatements } }) =>
+const openDatabase = async (session, { random, database: { table, firstStatements } }) =>
 {
   const waiting = [...firstStatements];
 
@@ -68,7 +69,7 @@ const openDatabase = async (session, { random, database: { tree, firstStatements
 
     const { write, compare } = random.pickFrom(steps);
 
-    return compare(session, encodeStatement(write(random, tree)));
+    return compare(session, encodeStatement(write(random, table)));
   };
 };
 

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { createRandom } from '../random.mjs';
-import { buildFilledTree, buildTree, writeChange, writeQuery } from './trees.mjs';
+import { buildBoxTable } from './box-tables.mjs';
+import { buildFilledTable, writeChange, writeQuery } from './table-statements.mjs';
 
 const buildTexts = (seed) =>
 {
@@ -10,14 +11,14 @@ const buildTexts = (seed) =>
 
   return Array.from({ length: 50 }, () =>
   {
-    const tree = buildTree(random);
-    const statements = Array.from({ length: 10 }, () => [writeChange(random, tree), writeQuery(random, tree)]);
+    const table = buildBoxTable(random);
+    const statements = Array.from({ length: 10 }, () => [writeChange(random, table), writeQuery(random, table)]);
 
-    return [...buildFilledTree(random, tree, 20), ...statements.flat()];
+    return [...buildFilledTable(random, table, 20), ...statements.flat()];
   }).flat();
 };
 
-test('gives the same trees and statements for the same seed, and others for another one', () =>
+test('gives the same tables and statements for the same seed, and others for another one', () =>
 {
   assert.deepEqual(buildTexts(3), buildTexts(3));
   assert.notDeepEqual(buildTexts(3), buildTexts(4));

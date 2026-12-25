@@ -1,8 +1,9 @@
 import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { compareStatement } from '../../planner/sessions.mjs';
 import { isPicked, repeatByWeight } from '../../random.mjs';
+import { buildBoxTable } from '../../rtree/box-tables.mjs';
 import { withExtendedCode, withoutMessageOfOtherRow } from '../../rtree/failures.mjs';
-import { buildFilledTree,buildTree, TREE_READS, writeChange, writeQuery } from '../../rtree/trees.mjs';
+import { buildFilledTable, TABLE_READS, writeChange, writeQuery } from '../../rtree/table-statements.mjs';
 import { encodeStatement } from '../../syntax/questions.mjs';
 
 // R-trees whose shadow tables sqlite3 has damaged before both sides open them. The functions that look at a tree, the
@@ -64,22 +65,22 @@ const damageKinds = repeatByWeight([
 
 const buildDatabase = (random) =>
 {
-  const tree = buildTree(random);
-  const damaged = { cellSize: 8 + 4 * tree.coordinates.length };
+  const table = buildBoxTable(random);
+  const damaged = { cellSize: 8 + 8 * table.dimensionCount };
   const damages = Array.from({ length: 1 + random.pickBelow(3) }, () => random.pickFrom(damageKinds)(random, damaged));
 
   return {
-    tree: tree,
+    table: table,
     options: { pageSize: PAGE_SIZE, writesShadowTables: true },
-    setup: [...buildFilledTree(random, tree, MOST_ROWS), ...damages].map(encodeStatement),
+    setup: [...buildFilledTable(random, table, MOST_ROWS), ...damages].map(encodeStatement),
   };
 };
 
-const buildChecks = ({ coordinates }) =>
+const buildChecks = ({ dimensionCount }) =>
 {
   return [
     "SELECT rtreecheck('r')",
-    `SELECT nodeno, rtreenode(${coordinates.length / 2}, data) FROM r_node`,
+    `SELECT nodeno, rtreenode(${dimensionCount}, data) FROM r_node`,
     'SELECT rtreedepth(data) FROM r_node WHERE nodeno = 1',
     'SELECT * FROM r',
   ];
@@ -92,16 +93,16 @@ const adaptFailure = (sqliteFailure, packageFailure) =>
 
 const isOfCounters = (difference) => /^changes\(\), total_changes\(\)/mu.test(difference);
 
-const openDatabase = async (session, { random, database: { tree } }) =>
+const openDatabase = async (session, { random, database: { table } }) =>
 {
-  const waiting = buildChecks(tree);
+  const waiting = buildChecks(table);
 
   return async () =>
   {
     const isChange = waiting.length === 0 && !isPicked(random, 3);
-    const statement = waiting.shift() ?? (isChange ? writeChange(random, tree) : writeQuery(random, tree));
+    const statement = waiting.shift() ?? (isChange ? writeChange(random, table) : writeQuery(random, table));
     const compared = await compareStatement(session, encodeStatement(statement), { adaptFailure: adaptFailure });
-    const read = isChange ? await compareStatement(session, TREE_READS, { isPlanLeftOut: true }) : { differences: [] };
+    const read = isChange ? await compareStatement(session, TABLE_READS, { isPlanLeftOut: true }) : { differences: [] };
     const found = [...compared.differences, ...read.differences.map((difference) => `${statement}\n${difference}`)];
     // Where a change fails, sqlite3 still writes the nodes that it holds, and the package none of them. The statement
     // is undone on either side, but total_changes() and last_insert_rowid() tell of it from then on.
