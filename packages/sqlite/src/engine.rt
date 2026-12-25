@@ -7,13 +7,16 @@
 mod compiler;
 mod databases;
 mod deep_stack;
+mod lock_wait;
 mod modules;
 mod own_programs;
+mod questions;
 mod run;
 mod schemas;
 mod state;
 mod tasks;
 
+use std::mem;
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{DatabaseAccess, NameFault, SchemaError, SchemaErrorKind};
@@ -21,15 +24,15 @@ use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{CallError, Machine, MachineSettings, TransactionAction, VmError};
 
 use crate::core::statement_cache::StatementCache;
-use crate::core::transaction_end::{decide_ending, EndingWork, GuardEnding, TransactionLevel};
-use crate::engine::compiler::{judge, Compiler};
+use crate::core::transaction_end::{check_open, GuardEnding};
+use crate::engine::compiler::Compiler;
 use crate::engine::databases::open_database;
 use crate::engine::deep_stack::Stack;
+use crate::engine::lock_wait::LockWait;
 use crate::engine::own_programs::{transaction_program, OwnRunner, RunProgram};
 use crate::engine::run::Aftermath;
-use crate::engine::schemas::{SchemaReading, UnreadSchema};
-use crate::engine::state::{CompileFailure, CompilerState, TextOrigin};
-use crate::engine::tasks::set_flag;
+use crate::engine::schemas::SchemaReading;
+use crate::engine::state::{set_flag, CompileFailure, CompilerState, TextOrigin};
 use crate::error::Error;
 use crate::flags::{Flag, Flags};
 use crate::limits::Limits;
@@ -51,10 +54,14 @@ pub struct Engine {
     /// The machine has it too, for the SQL that runs within a statement.
     compiler: Arc<Compiler>,
     cache: StatementCache<Arc<Compiled>>,
+    /// The main database has it too.
+    lock_wait: LockWait,
     /// How many transactions were begun by hand, which is the number of the last one.
     transaction_count: u64,
     /// Whether that one was open when the engine looked last.
     has_open_transaction: bool,
+    /// The number of the transaction that a `Transaction` holds, until that is over.
+    guarded: Option<u64>,
 }
 
 /// Why a guard did not end. No part of the API, as the engine.
@@ -71,12 +78,14 @@ impl Engine {
     /// Opens the database of the settings. One that is damaged, or no database, opens too, as in SQLite: the first
     /// statement that reads it says so.
     pub fn open(settings: Settings) -> Result<Engine, Error> {
-        let main = open_database(&settings.place, &settings)?;
+        let lock_wait = LockWait::new(settings.busy_timeout, &settings.vfs);
+        let main = open_database(&settings, &lock_wait)?;
+        let limits = settings.limits.bounded();
         let mut machine_settings = MachineSettings::default();
-        settings.limits.write_into_machine(&mut machine_settings);
+        limits.write_into_machine(&mut machine_settings);
         let state = CompilerState::new(
             settings.flags,
-            settings.limits.bounded(),
+            limits,
             settings.time_zone,
             settings.new_database.encoding,
             main.access,
@@ -89,9 +98,17 @@ impl Engine {
             machine,
             compiler,
             cache: StatementCache::new(settings.cached_statements, CACHED_BYTES),
+            lock_wait,
             transaction_count: 0,
             has_open_transaction: false,
+            guarded: None,
         })
+    }
+
+    /// Takes note that the program makes another call. Whatever the engine does up to the next one waits for the locks
+    /// of other connections as long as `Settings::busy_timeout` in all.
+    pub fn begin_call(&mut self) {
+        self.lock_wait.renew();
     }
 
     /// Compiles the statement at the start of a text, or answers what was made of the same text before. Only a text
@@ -101,71 +118,88 @@ impl Engine {
     }
 
     fn prepare_on(&mut self, text: &str, stack: Stack<'_>) -> Result<Arc<Compiled>, Error> {
-        let read = self.read_old(stack);
-        let generation = self.compiler.state().generation;
-        let known = self.cache.find(text).filter(|compiled| compiled.generation == generation).cloned();
-        self.compile(text, read, known, stack)
+        self.note_changes();
+        let compiler = &self.compiler;
+        match self.cache.find(text).filter(|compiled| compiler.is_current(compiled)) {
+            Some(known) => Ok(Arc::clone(known)),
+            None => self.compile(text, stack),
+        }
     }
 
-    /// Compiles a text again whose program was refused, whatever the cache has.
+    /// Compiles a text again whose program was refused for a schema that is another one by now, whatever the cache has.
+    /// So that schema is read first, and a failure of that is the answer.
     fn compile_anew(&mut self, text: &str, stack: Stack<'_>) -> Result<Arc<Compiled>, Error> {
-        let read = self.read_old(stack);
-        self.compile(text, read, None, stack)
+        self.note_changes();
+        let read = self.compiler.read_old(&mut OwnRunner { machine: &mut self.machine, stack });
+        self.follow_transaction(false);
+        read.map_err(|unread| unread.failure)?;
+        self.compile(text, stack)
     }
 
     /// The statement as it is under the schemas and the settings of now.
     fn renew(&mut self, compiled: &Arc<Compiled>, stack: Stack<'_>) -> Result<Arc<Compiled>, Error> {
-        let is_current = compiled.generation == self.compiler.state().generation && !self.compiler.schemas().has_old();
-        if is_current { Ok(Arc::clone(compiled)) } else { self.prepare_on(&compiled.text, stack) }
-    }
-
-    /// Reads the schemas that can be other ones by now.
-    fn read_old(&mut self, stack: Stack<'_>) -> Result<(), UnreadSchema> {
-        // What the programs did that ran since the last statement, such as one that connected a virtual table.
-        self.compiler.schemas().note_old(self.machine.take_changed_schemas(), SchemaReading::Anew);
-        let read = self.compiler.read_old(&mut OwnRunner { machine: &mut self.machine, stack });
-        self.follow_transaction(false);
-        read
-    }
-
-    /// `known`, or else what the compiler makes of the text, where `read` does not count before it.
-    fn compile(
-        &mut self,
-        text: &str,
-        read: Result<(), UnreadSchema>,
-        known: Option<Arc<Compiled>>,
-        stack: Stack<'_>,
-    ) -> Result<Arc<Compiled>, Error> {
-        if let Some(known) = known {
-            return Ok(judge(read, Ok(known))?);
+        if self.compiler.is_current(compiled) {
+            Ok(Arc::clone(compiled))
+        } else {
+            self.prepare_on(&compiled.text, stack)
         }
+    }
+
+    /// Takes note of what the programs did that ran since the last statement, such as one that connected a virtual
+    /// table.
+    fn note_changes(&mut self) {
+        self.compiler.schemas().note_old(self.machine.take_changed_schemas(), SchemaReading::Anew);
+    }
+
+    fn compile(&mut self, text: &str, stack: Stack<'_>) -> Result<Arc<Compiled>, Error> {
         let mut runner = OwnRunner { machine: &mut self.machine, stack };
         let compiled = self.compiler.compile(text, TextOrigin::Connection, &mut runner);
         self.follow_transaction(false);
-        let compiled = judge(read, compiled)?;
+        let compiled = compiled?;
         if compiled.next().is_none() {
             self.cache.keep(text, Arc::clone(&compiled), compiled.weight());
         }
         Ok(compiled)
     }
 
-    /// Ends the transaction with the number `guarded`, or what of it came behind a savepoint. Where it ended before,
-    /// that is an error, but for `GuardEnding::Drop`.
+    /// Notes the transaction that a `Transaction` holds from now on, or that there is none, and answers the one before.
+    pub fn guard(&mut self, transaction: Option<u64>) -> Option<u64> {
+        mem::replace(&mut self.guarded, transaction)
+    }
+
+    /// Refuses a statement once the transaction of the `Transaction` that it came through has ended, since it would be
+    /// a transaction of its own then.
+    fn check_guard(&self) -> Result<(), Error> {
+        match self.guarded {
+            Some(guarded) => Ok(check_open(guarded, self.transaction())?),
+            None => Ok(()),
+        }
+    }
+
+    /// Ends the transaction with the number `guarded`, or what of it came behind the savepoint of a name. Where it
+    /// ended before, that is an error, but for `GuardEnding::Drop`.
     ///
     /// It runs no text, so no limit and no schema that cannot be read is in the way of a rollback.
     pub fn end_transaction(
         &mut self,
-        level: &TransactionLevel,
+        savepoint: Option<&str>,
         guarded: u64,
         ending: GuardEnding,
     ) -> Result<(), EndingFailure> {
-        let work = decide_ending(level, guarded, self.transaction(), ending);
-        let actions = match work.map_err(|ended| EndingFailure { error: ended.into(), is_open: false })? {
-            EndingWork::Nothing => vec![],
-            EndingWork::Commit => vec![TransactionAction::Commit],
-            EndingWork::Rollback => vec![TransactionAction::Rollback],
-            EndingWork::Release(name) => vec![TransactionAction::Release(String::from(name))],
-            EndingWork::RollbackAndRelease(name) => vec![
+        if let Err(ended) = check_open(guarded, self.transaction()) {
+            return match ending {
+                GuardEnding::Drop => Ok(()),
+                GuardEnding::Commit | GuardEnding::Rollback => {
+                    Err(EndingFailure { error: ended.into(), is_open: false })
+                }
+            };
+        }
+        let actions = match (savepoint, ending) {
+            (None, GuardEnding::Commit) => vec![TransactionAction::Commit],
+            (None, GuardEnding::Rollback | GuardEnding::Drop) => vec![TransactionAction::Rollback],
+            (Some(name), GuardEnding::Commit) => vec![TransactionAction::Release(String::from(name))],
+            // The first leaves the savepoint open.
+            (Some(name), GuardEnding::Rollback | GuardEnding::Drop) => vec![
                 TransactionAction::RollbackTo(String::from(name)),
                 TransactionAction::Release(String::from(name)),
             ],
@@ -251,7 +285,7 @@ impl Engine {
     /// Turns a switch on or off for every statement from now on, in a transaction too, as `sqlite3_db_config` does. A
     /// PRAGMA keeps to more rules.
     pub fn set_flag(&mut self, flag: Flag, is_on: bool) {
-        set_flag(&mut self.machine, &self.compiler, flag, is_on);
+        set_flag(&mut self.machine, self.compiler.schemas().state(), flag, is_on);
     }
 
     /// Takes the switches of `Settings::hardened`, and its limits where they are lower than those of now.
@@ -274,7 +308,8 @@ impl Engine {
 
     /// Sets the limits for every statement from now on. A run that goes on has the new `value_bytes` too.
     pub fn set_limits(&mut self, limits: Limits) {
-        self.compiler.schemas().state().replace(|state| state.take_limits(limits.bounded()));
+        let limits = limits.bounded();
+        self.compiler.schemas().state().replace(|state| state.take_limits(limits));
         self.machine.change_settings(|settings| limits.write_into_machine(settings));
     }
 }

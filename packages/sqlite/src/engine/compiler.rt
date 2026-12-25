@@ -3,7 +3,6 @@
 //! From a text to what the engine runs, for the program and for the SQL that a virtual table runs.
 
 use std::collections::BTreeSet;
-use std::lang::rust::native::{Eq, PartialEq};
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -14,20 +13,17 @@ use rattlebell__sqlite_schema::{
 };
 use rattlebell__sqlite_syntax::{tokens, ParseErrorKind, Text, TokenKind};
 use rattlebell__sqlite_vm::{
-    CallError, DatabaseId, HostStatement, Instruction, Program, SqlCompiler, TextSettings, VmError,
+    CallError, DatabaseId, HostStatement, Instruction, Program, SqlCompiler, TextSettings,
 };
 
 use crate::core::column::Column;
 use crate::core::row_budget::RowBudget;
 use crate::engine::deep_stack::DeepStack;
-use crate::engine::modules::{ModuleView, TableKey, UnconnectedTable};
-use crate::engine::own_programs::{connecting_program, NestedRunner, RunProgram};
+use crate::engine::own_programs::{NestedRunner, RunProgram};
+use crate::engine::questions::{ask_once, Refusal};
 use crate::engine::schemas::{spend_schema_row, SchemaReading, Schemas, UnreadSchema};
-use crate::engine::state::{CompileFailure, CompilerState, TextOrigin};
+use crate::engine::state::{CompileFailure, CompilerState, HeldState, TextOrigin};
 use crate::engine::tasks::Task;
-
-/// How often one question reads schemas anew before it gives up, as another connection can change them again and again.
-const MAX_READINGS: usize = 50;
 
 /// A text that was compiled: what the statement at its start does, and what a program asks of it before it runs. No
 /// part of the API: it is public for the tests.
@@ -70,28 +66,10 @@ pub(crate) enum Work {
     Task(Task),
 }
 
-/// What becomes of a question once a virtual table that it names cannot be connected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Refusal {
-    /// It has no answer.
-    Fails,
-    /// It is answered as if the module of the table refused it, as `PRAGMA table_list` has it.
-    Leaves,
-}
-
 /// The one compiler of a connection. The machine has it too, for the SQL within a statement, so no lock of it is held
 /// while a program runs: that can call a virtual table, whose SQL comes back here.
 pub(crate) struct Compiler {
     schemas: Schemas,
-}
-
-/// What came of a question on the deep stack.
-struct Asked<Answer> {
-    /// It counts only where every table that it names is connected.
-    answer: Result<Answer, CompileFailure>,
-    unconnected: Vec<UnconnectedTable>,
-    /// The databases of these tables.
-    databases: Vec<DatabaseId>,
 }
 
 impl Compiled {
@@ -111,25 +89,21 @@ impl Compiled {
         self.is_read_only
     }
 
-    /// Whether the text holds no statement, only blanks, comments, and semicolons.
-    pub fn is_empty(&self) -> bool {
-        matches!(self.work, Work::Nothing)
-    }
-
     /// The text of the statement, with the blanks before it and its semicolon. `sqlite3_sql`
     pub fn text(&self) -> &str {
         &self.text
-    }
-
-    /// Where the statement ends in the text that was given, behind the semicolon.
-    pub fn tail(&self) -> usize {
-        self.text.len()
     }
 
     /// Where the next statement begins in the text that was given, or `None` where nothing but blanks, comments, and
     /// semicolons is left. What is no statement counts as one here, since it is refused in its turn.
     pub fn next(&self) -> Option<usize> {
         self.next
+    }
+
+    /// Whether a schema has to be read before it counts. SQLite reads one for the encoding of its texts too, before a
+    /// query that names no table: `cmd ::= select` in `parse.y`.
+    fn rests_on_schemas(&self, is_encoding_known: bool) -> bool {
+        self.needs_schemas || (self.is_query && !is_encoding_known)
     }
 
     /// About how many bytes it takes beside its text, for the bound of the cache.
@@ -158,7 +132,7 @@ impl Compiler {
     }
 
     /// The state that a text is compiled under now.
-    pub(crate) fn state(&self) -> Arc<CompilerState> {
+    pub(crate) fn state(&self) -> HeldState {
         self.schemas.state().get()
     }
 
@@ -173,19 +147,28 @@ impl Compiler {
         read
     }
 
-    /// Compiles the statement at the start of `text`. A fault that an old schema can be the reason of is looked at
-    /// again under the new one, as `sqlite3LockAndPrepare` does. An old schema under which the text is taken shows as
-    /// its program begins.
+    /// Compiles the statement at the start of `text`. What comes of that says whether it rests on a schema, as SQLite
+    /// reads one only once a name asks for it. So no schema is read for a text without one, and no lock is waited for;
+    /// for any other the schemas that are noted as old are read then, and what came of it before does not count.
+    ///
+    /// A fault that an old schema can be the reason of is looked at again under the new one, as
+    /// `sqlite3LockAndPrepare` does. An old schema under which the text is taken shows as its program begins.
     pub(crate) fn compile(
         &self,
         text: &str,
         origin: TextOrigin,
         runner: &mut dyn RunProgram,
     ) -> Result<Arc<Compiled>, CompileFailure> {
-        let compiled = self.compile_once(text, origin, runner);
+        let mut compiled = self.compile_once(text, origin, runner);
+        if self.schemas.has_unread(runner.is_within_statement())
+            && does_rest_on_schemas(&compiled, self.schemas.is_encoding_known())
+        {
+            self.read_old(runner).map_err(|unread| unread.failure)?;
+            compiled = self.compile_once(text, origin, runner);
+        }
         match compiled {
-            Err(failure) if !failure.is_of_grammar() => {
-                if self.schemas.read_outdated(self.schemas.databases(), runner)? {
+            Err(failure) if !failure.is_of_text() => {
+                if self.schemas.read_outdated_in_reach(runner)? {
                     return self.compile_once(text, origin, runner);
                 }
                 Err(failure)
@@ -194,68 +177,35 @@ impl Compiler {
         }
     }
 
+    /// Whether a statement is still what its text means: neither the state it was made under changed since, nor has a
+    /// schema to be read before it counts.
+    pub(crate) fn is_current(&self, compiled: &Compiled) -> bool {
+        compiled.generation == self.state().generation
+            && !(self.schemas.has_unread(false) && compiled.rests_on_schemas(self.schemas.is_encoding_known()))
+    }
+
     fn compile_once(
         &self,
         text: &str,
         origin: TextOrigin,
         runner: &mut dyn RunProgram,
     ) -> Result<Arc<Compiled>, CompileFailure> {
-        self.ask(origin, Refusal::Fails, runner, |state, environment, deep| {
+        let compiled = self.schemas.ask(origin, Refusal::Fails, runner, |state, environment, deep| {
             compile_text(text, state, environment, deep)
-        })
-        .map(Arc::new)
-    }
-
-    /// What `question` answers under the state, once each virtual table that it names is connected. What it said of one
-    /// before that rests on a stand-in.
-    ///
-    /// Under an old schema no table is connected: it can be gone, and its constructor would fail for good over what is
-    /// there by now.
-    pub(crate) fn ask<Answer: Send>(
-        &self,
-        origin: TextOrigin,
-        refusal: Refusal,
-        runner: &mut dyn RunProgram,
-        question: impl Fn(&CompilerState, &Environment, &DeepStack) -> Result<Answer, CompileFailure> + Sync,
-    ) -> Result<Answer, CompileFailure> {
-        let (mut refused, mut connected) = (BTreeSet::new(), BTreeSet::new());
-        let mut readings = 0;
-        loop {
-            let state = self.state();
-            let asked = runner.stack().run_deep(|deep| ask_once(&state, origin, &refused, &question, deep));
-            let asked = asked.ok_or(CompileFailure::NoStack)?;
-            if asked.unconnected.is_empty() {
-                return asked.answer;
-            }
-            if readings < MAX_READINGS && self.schemas.read_outdated(asked.databases, runner)? {
-                readings += 1;
-                connected.clear();
-                continue;
-            }
-            for UnconnectedTable { key, handle } in asked.unconnected {
-                if !connected.insert(key.clone()) {
-                    return Err(CompileFailure::NotRun(VmError::SchemaChanged.into()));
-                }
-                let ran = runner.run(connecting_program(state.encoding, &handle)?, &mut |_| Ok(()));
-                match (ran, refusal) {
-                    (Ok(()), _) => (),
-                    (Err(error), Refusal::Fails) => return Err(CompileFailure::NotRun(error)),
-                    (Err(_), Refusal::Leaves) => {
-                        refused.insert(key);
-                    }
-                }
-            }
-        }
+        });
+        compiled.map(Arc::new)
     }
 
     /// Reads what ANALYZE wrote into the databases whose schema was read, as far as that can be read.
     /// `sqlite3AnalysisLoad` in `analyze.c`.
     fn read_statistics(&self, runner: &mut dyn RunProgram) {
-        for schema in self.schemas.take_without_statistics() {
-            let mut budget = RowBudget::new(self.state().limits.schema_bytes);
-            let queries = DatabaseStatistics::queries(&schema);
+        for database in self.schemas.take_without_statistics() {
+            let state = self.state();
+            let Some(schema) = state.catalog.schema(database) else { continue };
+            let mut budget = RowBudget::new(state.limits.schema_bytes);
+            let queries = DatabaseStatistics::queries(schema);
             let rows: Vec<_> = queries.iter().map(|query| self.fetch_statistics(query, &mut budget, runner)).collect();
-            self.schemas.take_statistics(DatabaseStatistics::from_rows(&schema, &rows));
+            self.schemas.take_statistics(DatabaseStatistics::from_rows(schema, &rows));
         }
     }
 
@@ -315,27 +265,18 @@ pub(crate) fn judge(
     read: Result<(), UnreadSchema>,
     compiled: Result<Arc<Compiled>, CompileFailure>,
 ) -> Result<Arc<Compiled>, CompileFailure> {
-    let Err(unread) = read else { return compiled };
-    let rests_on_schemas = match &compiled {
-        Ok(compiled) => compiled.needs_schemas || (compiled.is_query && unread.is_encoding_unknown),
-        Err(failure) => !failure.is_of_grammar(),
-    };
-    if rests_on_schemas { Err(unread.failure) } else { compiled }
+    match read {
+        Err(unread) if does_rest_on_schemas(&compiled, !unread.is_encoding_unknown) => Err(unread.failure),
+        _ => compiled,
+    }
 }
 
-fn ask_once<Answer>(
-    state: &CompilerState,
-    origin: TextOrigin,
-    refused: &BTreeSet<TableKey>,
-    question: &impl Fn(&CompilerState, &Environment, &DeepStack) -> Result<Answer, CompileFailure>,
-    deep: &DeepStack,
-) -> Asked<Answer> {
-    let modules = Arc::new(ModuleView::new(&state.modules, refused));
-    let answer = question(state, &state.environment(origin, Arc::clone(&modules)), deep);
-    let unconnected = modules.take_unconnected(&state.catalog);
-    let names = unconnected.iter().filter_map(|table| Text::new(table.handle.database()));
-    let databases = names.filter_map(|name| state.catalog.find_database(&name)).collect();
-    Asked { answer, unconnected, databases }
+/// Whether what came of a text could be another thing under another schema.
+fn does_rest_on_schemas(compiled: &Result<Arc<Compiled>, CompileFailure>, is_encoding_known: bool) -> bool {
+    match compiled {
+        Ok(compiled) => compiled.rests_on_schemas(is_encoding_known),
+        Err(failure) => !failure.is_of_text(),
+    }
 }
 
 fn compile_text(
@@ -344,8 +285,7 @@ fn compile_text(
     environment: &Environment,
     _: &DeepStack,
 ) -> Result<Compiled, CompileFailure> {
-    let prepared = prepare(text.as_bytes(), &state.catalog, environment)
-        .map_err(|error| CompileFailure::Refused(error.into()))?;
+    let prepared = prepare(text.as_bytes(), &state.catalog, environment)?;
     let next = find_statement(text, prepared.tail);
     let empty = Compiled {
         generation: state.generation,
@@ -369,6 +309,9 @@ fn compile_text(
     let plan = plan(&statement, &state.plan_environment())?;
     let (work, columns, needs_schemas) = match plan.compile()? {
         CompiledStatement::Program(program) => {
+            if program.instruction_count() > state.limits.program_instructions {
+                return Err(CompileFailure::ProgramTooLarge);
+            }
             (Work::Program(Arc::new(program)), columns_of(&statement, &plan), rests_on_schemas(&statement))
         }
         CompiledStatement::Task(task) => {
@@ -408,7 +351,7 @@ pub(crate) fn find_statement(text: &str, from: usize) -> Option<usize> {
 /// The refusal of a NUL where a statement could begin.
 fn refuse_nul(place: usize) -> CompileFailure {
     let kind = SchemaErrorKind::Statement(ParseErrorKind::UnrecognizedToken { token: Text::default() });
-    CompileFailure::Refused(SchemaError { kind, offset: Some(place) }.into())
+    SchemaError { kind, offset: Some(place) }.into()
 }
 
 fn columns_of(statement: &PreparedStatement, plan: &StatementPlan) -> Vec<Column> {

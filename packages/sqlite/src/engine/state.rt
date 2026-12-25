@@ -3,21 +3,25 @@
 //! What a text is compiled under, and why one is not.
 
 use std::lang::rust::native::sync::Mutex;
+use std::mem::{self, ManuallyDrop};
+use std::ops::Deref;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::TextEncoding;
+use rattlebell__sqlite_fts5::Fts5;
 use rattlebell__sqlite_functions::{FunctionRegistry, FunctionSettings, LikeSettings, TimeZone};
 use rattlebell__sqlite_planner::{PlanEnvironment, PlanError, PlanErrorKind, PlannerSettings, Statistics};
 use rattlebell__sqlite_schema::{
-    BuiltInCollations, Catalog, DatabaseAccess, DatabaseSchema, Environment, OpenDatabase, SchemaErrorKind,
-    SchemaHeader, SchemaSettings,
+    BuiltInCollations, Catalog, DatabaseAccess, DatabaseSchema, Environment, OpenDatabase, SchemaError,
+    SchemaErrorKind, SchemaHeader, SchemaSettings,
 };
 use rattlebell__sqlite_syntax::Text;
-use rattlebell__sqlite_vm::{BuildError, CallError, DatabaseId, TextSettings, VmError};
+use rattlebell__sqlite_vm::{BuildError, CallError, DatabaseId, Machine, TextSettings, VmError};
 
+use crate::engine::deep_stack::Stack;
 use crate::engine::modules::{ModuleTables, ModuleView};
 use crate::error::Error;
-use crate::flags::Flags;
+use crate::flags::{Flag, Flags};
 use crate::limits::Limits;
 
 /// Everything beside its text that decides what a statement becomes. It is never changed in place: `SharedState`
@@ -32,7 +36,7 @@ pub(crate) struct CompilerState {
     pub(crate) statistics: Statistics,
     /// The switches.
     pub(crate) flags: Flags,
-    /// The limits.
+    /// The limits as `Limits::bounded` gives them.
     pub(crate) limits: Limits,
     /// The modules, with the handles of their tables.
     pub(crate) modules: ModuleTables,
@@ -40,6 +44,8 @@ pub(crate) struct CompilerState {
     pub(crate) encoding: TextEncoding,
     functions: Arc<FunctionRegistry>,
     time_zone: Arc<dyn TimeZone + Send + Sync>,
+    /// One for the whole connection, since its functions tell by what they share with its tables which match is meant.
+    full_text: Arc<Fts5>,
 }
 
 /// Whose text is compiled.
@@ -64,13 +70,23 @@ pub(crate) enum CompileFailure {
     NotRun(CallError),
     /// This version lacks what the text asks for, which the name says.
     Missing(String),
+    /// The program has more instructions than `Limits::program_instructions`.
+    ProgramTooLarge,
     /// The system starts no thread for the stack that a compile needs.
     NoStack,
 }
 
+/// A state that someone goes by, also once it is not that of now any more. The schemas of one hold trees as deep as
+/// the limits allow, so its last holder does not drop them where it stands but on a deep stack.
+#[derive(Clone)]
+pub(crate) struct HeldState {
+    /// Always there up to the drop.
+    state: Option<Arc<CompilerState>>,
+}
+
 /// The state that counts now. No one holds it locked while a compiler, a module, or a program runs.
 pub(crate) struct SharedState {
-    current: Mutex<Arc<CompilerState>>,
+    current: Mutex<HeldState>,
 }
 
 impl CompilerState {
@@ -84,22 +100,24 @@ impl CompilerState {
     ) -> CompilerState {
         let main = empty_schema(DatabaseId::MAIN, "main", main_access, encoding);
         let temporary = empty_schema(DatabaseId::TEMPORARY, "temp", DatabaseAccess::ReadWrite, encoding);
+        let full_text = Arc::new(Fts5::new());
         CompilerState {
             generation: 0,
             catalog: Catalog::new(main, temporary),
             statistics: Statistics::default(),
             flags,
             limits,
-            modules: ModuleTables::new(rattlebell__sqlite_json::modules()),
+            modules: ModuleTables::new(rattlebell__sqlite_json::modules().into_iter().chain(full_text.modules())),
             encoding,
-            functions: Arc::new(functions_under(&limits, &time_zone)),
+            functions: Arc::new(functions_under(&limits, &time_zone, &full_text)),
             time_zone,
+            full_text,
         }
     }
 
     /// Takes other limits, also into the functions that hold one of them.
     pub(crate) fn take_limits(&mut self, limits: Limits) {
-        self.functions = Arc::new(functions_under(&limits, &self.time_zone));
+        self.functions = Arc::new(functions_under(&limits, &self.time_zone, &self.full_text));
         self.limits = limits;
     }
 
@@ -151,35 +169,92 @@ impl CompilerState {
         self.limits.write_into_schema(&mut schema);
         (schema, planner)
     }
+
+    /// Whether a schema goes with this state that has a text in it. Another state can hold it too, since most changes
+    /// leave the schemas as they are.
+    fn is_last_with_a_schema(&self) -> bool {
+        let mut schemas = self.catalog.databases().map(|(_, schema)| schema);
+        schemas.any(|schema| Arc::strong_count(schema) == 1 && !schema.rows().is_empty())
+    }
+}
+
+impl HeldState {
+    fn new(state: CompilerState) -> HeldState {
+        HeldState { state: Some(Arc::new(state)) }
+    }
+
+    /// Lets go of the state, for whoever knows more of the stack than a plain drop does.
+    pub(crate) fn release(mut self, stack: Stack<'_>) {
+        self.let_go(stack);
+    }
+
+    fn let_go(&mut self, stack: Stack<'_>) {
+        let Some(last) = self.state.take().and_then(Arc::into_inner) else { return };
+        if last.is_last_with_a_schema() {
+            // Where the system starts no thread it stays in memory, since the drop here could end the program.
+            let last = ManuallyDrop::new(last);
+            let _ = stack.run_deep(move |_| drop(ManuallyDrop::into_inner(last)));
+        }
+    }
+}
+
+impl Deref for HeldState {
+    type Target = CompilerState;
+
+    fn deref(&self) -> &CompilerState {
+        self.state.as_ref().expect("the drop alone takes the state out")
+    }
+}
+
+impl Drop for HeldState {
+    fn drop(&mut self) {
+        self.let_go(Stack::Unknown);
+    }
 }
 
 impl SharedState {
     /// Begins with `state`.
     pub(crate) fn new(state: CompilerState) -> SharedState {
-        SharedState { current: Mutex::new(Arc::new(state)) }
+        SharedState { current: Mutex::new(HeldState::new(state)) }
     }
 
     /// The state as it is now.
-    pub(crate) fn get(&self) -> Arc<CompilerState> {
-        Arc::clone(&*self.current.lock())
+    pub(crate) fn get(&self) -> HeldState {
+        self.current.lock().clone()
     }
 
-    /// Puts another state in its place, which `change` makes of a copy. It asks no module and runs no program.
-    pub(crate) fn replace(&self, change: impl FnOnce(&mut CompilerState)) {
+    /// Puts another state in its place, which `change` makes of a copy, and answers the one before. It asks no module
+    /// and runs no program.
+    pub(crate) fn replace(&self, change: impl FnOnce(&mut CompilerState)) -> HeldState {
         let mut current = self.current.lock();
-        let mut state = CompilerState::clone(&**current);
+        let mut state = CompilerState::clone(&current);
         change(&mut state);
         state.generation += 1;
-        *current = Arc::new(state);
+        mem::replace(&mut *current, HeldState::new(state))
+    }
+}
+
+/// Turns a switch on or off, for the statements that are compiled from now on and for the transaction that is open.
+pub(crate) fn set_flag(machine: &mut Machine, state: &SharedState, flag: Flag, is_on: bool) {
+    if state.get().flags.is_on(flag) != is_on {
+        state.replace(|state| state.flags.set(flag, is_on));
+    }
+    if flag == Flag::DeferredForeignKeys {
+        machine.set_defer_foreign_keys(is_on);
     }
 }
 
 impl CompileFailure {
-    /// Whether the text breaks the grammar, which no schema changes.
-    pub(crate) fn is_of_grammar(&self) -> bool {
+    /// Whether the text alone is the reason, which no schema changes: it breaks the grammar, or it asks for a command
+    /// that this version does not have.
+    pub(crate) fn is_of_text(&self) -> bool {
         matches!(
             self,
-            CompileFailure::Refused(PlanError { kind: PlanErrorKind::Schema(SchemaErrorKind::Statement(_)), .. })
+            CompileFailure::Missing(_)
+                | CompileFailure::Refused(PlanError {
+                    kind: PlanErrorKind::Schema(SchemaErrorKind::Statement(_)),
+                    ..
+                })
         )
     }
 
@@ -198,6 +273,12 @@ impl From<PlanError> for CompileFailure {
     }
 }
 
+impl From<SchemaError> for CompileFailure {
+    fn from(error: SchemaError) -> CompileFailure {
+        CompileFailure::Refused(error.into())
+    }
+}
+
 impl From<BuildError> for CompileFailure {
     fn from(error: BuildError) -> CompileFailure {
         CompileFailure::Refused(error.into())
@@ -211,6 +292,7 @@ impl From<CompileFailure> for Error {
             CompileFailure::Refused(error) => error.into(),
             CompileFailure::NotRun(error) => Error::from(error).before_run(),
             CompileFailure::Missing(what) => Error::unsupported(&what),
+            CompileFailure::ProgramTooLarge => Error::program_too_large(),
             CompileFailure::NoStack => Error::without_stack(),
         }
     }
@@ -234,13 +316,18 @@ impl From<CompileFailure> for CallError {
     }
 }
 
-/// The built-in functions, with those of JSON.
-fn functions_under(limits: &Limits, time_zone: &Arc<dyn TimeZone + Send + Sync>) -> FunctionRegistry {
+/// The built-in functions, with those of JSON and of the full text search.
+fn functions_under(
+    limits: &Limits,
+    time_zone: &Arc<dyn TimeZone + Send + Sync>,
+    full_text: &Fts5,
+) -> FunctionRegistry {
     let mut like = LikeSettings::default();
     limits.write_into_like(&mut like);
     let settings = FunctionSettings { time_zone: Arc::clone(time_zone), like, ..FunctionSettings::default() };
     let mut functions = FunctionRegistry::new(settings);
     rattlebell__sqlite_json::register(&mut functions);
+    full_text.register_functions(&mut functions);
     functions
 }
 
