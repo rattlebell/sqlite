@@ -1,0 +1,208 @@
+//! The SQL a virtual table runs within the statement that calls it: when the compiler of the machine is asked for a
+//! program, and what becomes of one whose schema changed.
+
+use std::mem;
+use std::sync::{Arc, Mutex};
+
+use rattlebell__sqlite_format::{TextEncoding, Value};
+use rattlebell__sqlite_vm::{
+    CallError, ConflictClause, ConstraintKind, DatabaseUse, HostStatement, Program, ProgramBuilder, SqlCompiler, Step,
+    VmError,
+};
+
+use super::bench::{insert, Bench, Variants};
+use super::notes::{push_next_cookie, read_cookie};
+use crate::support::{
+    build_program, define_with_parameters, integer, push_emit, push_emit_value, push_fail, run_nested, text, BROKEN,
+    NULL, READING, WRITING,
+};
+
+pub fn run(variants: &mut Variants) {
+    check_a_statement_of_a_text(variants);
+    check_a_machine_without_a_compiler(variants);
+    check_a_text_whose_schema_changed(variants);
+    check_a_text_that_stays_outdated(variants);
+    check_a_text_that_means_something_else(variants);
+    check_every_row_at_once(variants);
+}
+
+type Build = dyn Fn(&str, u32) -> Result<Arc<Program>, CallError> + Send + Sync;
+
+/// A compiler that reads the schema cookie through the host, has `build` make the program of a text for it, and keeps
+/// what it was asked.
+struct CookieCompiler {
+    build: Box<Build>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl CookieCompiler {
+    fn take_calls(&self) -> Vec<String> {
+        mem::take(&mut self.calls.lock().unwrap())
+    }
+}
+
+impl SqlCompiler for CookieCompiler {
+    fn compile(&self, sql: &str, host: &mut dyn HostStatement) -> Result<Arc<Program>, CallError> {
+        let rows = run_nested(host, read_cookie(), Vec::new())?;
+        let [Value::Integer(cookie)] = rows[0][..] else { panic!("{:?} is no cookie", rows) };
+        self.calls.lock().unwrap().push(format!("compile {} at {}", sql, cookie));
+        (self.build)(sql, cookie as u32)
+    }
+
+    fn schemas_changed(&self) {
+        self.calls.lock().unwrap().push("schemas changed".to_string());
+    }
+}
+
+/// Has a table run `job` within a statement, on a machine whose compiler builds by `build`, and answers what that was
+/// asked.
+fn calls_within(
+    variants: &mut Variants,
+    build: impl Fn(&str, u32) -> Result<Arc<Program>, CallError> + Send + Sync + 'static,
+    job: impl FnOnce(&mut dyn HostStatement) -> Result<(), CallError> + Send + 'static,
+) -> Vec<String> {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    let compiler = Arc::new(CookieCompiler { build: Box::new(build), calls: Mutex::default() });
+    bench.machine.set_sql_compiler(compiler.clone());
+    bench.journal.plan("a insert 1", job);
+    bench.execute(insert(&table, &[1]));
+    compiler.take_calls()
+}
+
+fn use_of(cookie: u32) -> DatabaseUse {
+    DatabaseUse { schema_cookie: Some(cookie), ..READING }
+}
+
+/// A program for the schema with `cookie` that gives that.
+fn telling_cookie(cookie: u32) -> Arc<Program> {
+    build_program(&[use_of(cookie)], |routine| push_emit_value(routine, integer(cookie.into())))
+}
+
+/// Gives the schema another cookie, as a change of it does.
+fn change_schema(host: &mut dyn HostStatement) {
+    assert_eq!(run_nested(host, build_program(&[WRITING], push_next_cookie), Vec::new()), Ok(Vec::new()));
+}
+
+fn check_a_statement_of_a_text(variants: &mut Variants) {
+    let build = |sql: &str, _: u32| match sql {
+        "pair" => {
+            let program = ProgramBuilder::new(TextEncoding::Utf8);
+            Ok(define_with_parameters(program, &[], 2, |routine, parameters| push_emit(routine, parameters)))
+        }
+        "nothing" => Ok(build_program(&[], |_| {})),
+        _ => Err(CallError::failed(format!("no such table: {}", sql))),
+    };
+    let calls = calls_within(variants, build, |host| {
+        let pair = host.prepare_sql("pair", vec![integer(1), text("b")])?;
+        assert_eq!(host.column_count(pair), 2);
+        // After its end it begins anew with the program it has.
+        for _ in 0..2 {
+            assert_eq!(host.step(pair), Ok(Step::Row));
+            assert_eq!(host.row(pair).unwrap().to_values(), [integer(1), text("b")]);
+            assert_eq!(host.step(pair), Ok(Step::Done));
+        }
+        host.finalize(pair)?;
+        assert_eq!(host.column_count(pair), 0);
+
+        let nothing = host.prepare_sql("nothing", Vec::new())?;
+        assert_eq!((host.column_count(nothing), host.rows(nothing)), (0, Ok(Vec::new())));
+        assert_eq!(host.prepare_sql("pair", vec![NULL]).unwrap_err().error, VmError::NoParameter);
+        let failure = host.prepare_sql("b", Vec::new()).unwrap_err();
+        assert_eq!((failure.error, &*failure.message()), (VmError::Failed, "no such table: b"));
+        Ok(())
+    });
+    assert_eq!(calls, ["compile pair at 1", "compile nothing at 1", "compile pair at 1", "compile b at 1"]);
+}
+
+fn check_a_machine_without_a_compiler(variants: &mut Variants) {
+    let mut bench = Bench::new(variants);
+    let table = bench.create("a");
+    bench.journal.plan("a insert 1", |host| host.prepare_sql("SELECT 1", Vec::new()).map(|_| ()));
+    let message = "the machine has no compiler for sql within a statement".to_string();
+    assert_eq!(bench.failure_of(insert(&table, &[1])), (VmError::NoSqlCompiler, message));
+}
+
+/// A step compiles a text anew where the program is of another schema, and only then.
+fn check_a_text_whose_schema_changed(variants: &mut Variants) {
+    let build = |_: &str, cookie| Ok(telling_cookie(cookie));
+    let calls = calls_within(variants, build, |host| {
+        let statement = host.prepare_sql("cookie", Vec::new())?;
+        change_schema(host);
+        for cookie in [2, 2, 3] {
+            if cookie == 3 {
+                change_schema(host);
+            }
+            assert_eq!(host.step(statement), Ok(Step::Row));
+            assert_eq!(host.row(statement).unwrap().to_values(), [integer(cookie)]);
+            // On a row it goes on, whatever the schema is by then.
+            assert_eq!(host.step(statement), Ok(Step::Done));
+        }
+
+        // A program that came without a text says so in place of that.
+        let program = host.prepare(telling_cookie(2), Vec::new())?;
+        assert_eq!(host.step(program).unwrap_err().error, VmError::SchemaChanged);
+        Ok(())
+    });
+    let anew = ["schemas changed", "compile cookie at 2", "schemas changed", "compile cookie at 3"];
+    assert_eq!(calls, [&["compile cookie at 1"][..], &anew].concat());
+}
+
+/// A compiler that never gives a program for the schema that is there is asked 50 times by a step, and the table may
+/// go on.
+fn check_a_text_that_stays_outdated(variants: &mut Variants) {
+    let calls = calls_within(variants, |_, cookie| Ok(telling_cookie(cookie + 1)), |host| {
+        let statement = host.prepare_sql("cookie", Vec::new())?;
+        let failure = host.step(statement).unwrap_err();
+        assert_eq!((failure.error, &*failure.message()), (VmError::SchemaChanged, "database schema has changed"));
+        Ok(())
+    });
+    assert_eq!(calls.len(), 1 + 2 * 50);
+}
+
+/// The new schema can give the text a program that takes other parameters, or none at all.
+fn check_a_text_that_means_something_else(variants: &mut Variants) {
+    let build = |_: &str, cookie| match cookie {
+        1 => Ok(telling_cookie(1)),
+        2 => {
+            let program = ProgramBuilder::new(TextEncoding::Utf8);
+            Ok(define_with_parameters(program, &[use_of(2)], 1, |_, _| {}))
+        }
+        3 => Err(CallError::failed("no such table: b")),
+        _ => Ok(telling_cookie(cookie)),
+    };
+    calls_within(variants, build, |host| {
+        let statement = host.prepare_sql("cookie", Vec::new())?;
+        change_schema(host);
+        assert_eq!(host.step(statement).unwrap_err().error, VmError::NoParameter);
+        change_schema(host);
+        assert_eq!(host.step(statement).unwrap_err().message(), "no such table: b");
+        change_schema(host);
+        assert_eq!(host.rows(statement), Ok(vec![vec![integer(4)]]));
+        Ok(())
+    });
+}
+
+/// `rows` forgets the statement, whether it comes to its end or fails.
+fn check_every_row_at_once(variants: &mut Variants) {
+    let build = |sql: &str, _: u32| {
+        let is_failing = sql == "failing";
+        Ok(build_program(&[], move |routine| {
+            if is_failing {
+                push_fail(routine, ConflictClause::Abort, ConstraintKind::Check);
+            }
+            push_emit_value(routine, integer(1));
+            push_emit_value(routine, integer(2));
+        }))
+    };
+    calls_within(variants, build, |host| {
+        let two = host.prepare_sql("two", Vec::new())?;
+        assert_eq!(host.rows(two), Ok(vec![vec![integer(1)], vec![integer(2)]]));
+        let failing = host.prepare_sql("failing", Vec::new())?;
+        assert_eq!(host.rows(failing).unwrap_err().error, BROKEN);
+        for forgotten in [two, failing] {
+            assert_eq!(host.finalize(forgotten).unwrap_err().error, VmError::NoStatement);
+        }
+        Ok(())
+    });
+}
