@@ -248,8 +248,8 @@ const formatFailure = (failure) =>
 const findFailureDifference = (sqliteFailure, packageFailure) =>
 {
   const failures = [sqliteFailure, packageFailure];
-  // sqlite3 logs no code for some failures, such as a lock of another connection, and the commands planner have none for
-  // a statement that is refused.
+  // sqlite3 logs no code for some failures, such as a lock of another connection, and the commands planner have none
+  // for a statement that is refused.
   const isCodeMissing = failures.some((failure) => failure?.code === null);
   const [sqliteText, packageText] = failures
     .map((failure) => (isCodeMissing && failure !== null ? { ...failure, code: null } : failure))
