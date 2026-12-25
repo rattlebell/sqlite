@@ -41,13 +41,17 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 4. **Tests live in the crate `tests/<name>/`**, outside the package folder, since a pack takes every allowed file below
    it, and in a crate for each package, since the verified build proves a crate as a whole and one crate with the tests
    of all needs more memory than a runner of CI has. Its `src/lib.rt` alone names the Rust dialect: a submodule is in
-   the dialect with it, unless it names another, as `lawful.rt` in `tests/support/` does. That crate,
-   `sqlite_test_support`, holds what the tests of several packages share. A `pub fn run()` checks known answers from the
-   file format or the grammar of SQLite, and calls `holds_laws` of `lawful.rt` with each public type the package defines
-   that derives every lawful trait and that no other checked type of the package holds, so the build refuses a type that
-   is only loose: a lawful derive takes no field that is. A type that derives fewer of them under rule 2, or has only
-   one value, takes the helper of each trait it derives instead; `holds_equality_laws` is that of `Eq` and `Hash` in
-   one.
+   the dialect with it, unless it names another, as `lawful.rt` in `tests/support/` does. A `pub fn run()` checks known
+   answers from the file format or the grammar of SQLite, and calls `holds_laws` of `lawful.rt` with each public type
+   the package defines that derives every lawful trait and that no other checked type of the package holds, so the build
+   refuses a type that is only loose: a lawful derive takes no field that is. A type that derives fewer of them under
+   rule 2, or has only one value, takes the helper of each trait it derives instead; `holds_equality_laws` is that of
+   `Eq` and `Hash` in one.
+
+   What the tests of several packages share has one of two homes. The crate in `tests/support/`, `sqlite_test_support`,
+   holds what belongs to no one package, such as a page number or a file system that fails. What builds on one package,
+   such as a program of `sqlite_vm` or a connection of `sqlite_schema`, stands in a public module of the test crate of
+   that package, which the tests of the packages above it take by path.
 5. **No `proof` key in a manifest.** The key declares what a package proves, and no function states a contract yet.
 
    One package has a proof file all the same: `packages/sqlite_vfs/proofs/Lib.antt` holds one line, which names the
@@ -156,8 +160,9 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
   package, so it is written by hand once the number is known: `scripts/write-changelog.mjs` reads merged pull requests
   alone.
 - `tests/<name>/`, the crate of its tests, with `src/lib.rt` and with `rattlebell.json` as its siblings write it: name
-  `<name>_tests`, `"private": true`, the root `src/lib.rt`, and the dependency
-  `"rattlebell__<name>": { "path": "../../packages/<name>" }`.
+  `<name>_tests`, `"private": true`, and the dependency `"rattlebell__<name>": { "path": "../../packages/<name>" }`.
+  Where its tests take a helper from those of a package below it, it also has the dependency
+  `"<other>_tests": { "path": "../<other>" }`, as rule 4 says.
 - In `tests/rattlebell.json`, the dependency `"<name>_tests": { "path": "./<name>" }`, then `bell install` in `tests/`
   to renew the lock.
 - In `tests/src/main.rt`, in `main`, the call `<name>_tests::run();` on a line of its own.
