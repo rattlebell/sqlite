@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+//! What writes a table, and what it hears of the transaction and of the savepoints around its changes. The terms of a
+//! change wait in memory: a savepoint and the end of the transaction write them out, and a rollback drops them.
+
+mod command;
+mod row_change;
+
+use std::lang::rust::native::sync::Mutex;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_vm::{CallError, ConflictResolution, HostStatement, TableChange, TableWriter};
+
+use crate::failure::without_text;
+use crate::locale::LocaleMark;
+use crate::open_table::{OpenTable, Undoing};
+use crate::writer::row_change::RowChange;
+
+/// Writes a table.
+pub(crate) struct Writer {
+    table: Arc<OpenTable>,
+    mark: LocaleMark,
+    /// How many savepoints were open as what waited was written out last, that one with them. It outlives the
+    /// transaction, as in SQLite. `iSavepoint`.
+    flushed_savepoints: Mutex<usize>,
+}
+
+impl Writer {
+    pub(crate) fn new(table: Arc<OpenTable>, mark: LocaleMark) -> Writer {
+        Writer { table, mark, flushed_savepoints: Mutex::new(0) }
+    }
+
+    /// `sqlite3Fts5FlushToDisk`.
+    fn flush(&self, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        self.table.note_change();
+        self.table.operate(|state| state.storage.flush(host))
+    }
+}
+
+impl TableWriter for Writer {
+    /// `fts5UpdateMethod`. A single change has no savepoint of its own, so what it did before a failure can stay: its
+    /// steps have the order of SQLite.
+    fn update(
+        &self,
+        change: &TableChange<'_>,
+        resolution: ConflictResolution,
+        host: &mut dyn HostStatement,
+    ) -> Result<Option<i64>, CallError> {
+        self.table.operate(|state| {
+            state.storage.require_whole_rows()?;
+            // A rollback forgot the settings. Their fault is told without its text here.
+            state.storage.settings(host).map_err(without_text)?;
+            self.table.note_change();
+
+            let definition = self.table.definition();
+            let column_count = definition.columns.len();
+            let mut row_change = RowChange {
+                definition,
+                mark: &self.mark,
+                storage: &mut state.storage,
+                tokenizer: &mut *state.tokenizer,
+                host,
+            };
+            match *change {
+                TableChange::Insert { rowid, columns } => {
+                    // Behind the declared columns stand the two hidden ones.
+                    let (columns, hidden) = columns.split_at(column_count);
+                    match hidden {
+                        [command, argument] if command.value != Value::Null => {
+                            row_change.run_command(&command.value, &argument.value, rowid, columns)?;
+                            Ok(Some(0))
+                        }
+                        _ => row_change.insert(rowid, columns, resolution).map(Some),
+                    }
+                }
+                TableChange::Update { key, new_key, columns, unassigned } => {
+                    row_change.update([key, new_key], &columns[..column_count], unassigned, resolution)?;
+                    Ok(None)
+                }
+                TableChange::Delete { key } => row_change.delete(key).map(|()| None),
+            }
+        })
+    }
+
+    /// `fts5SyncMethod`.
+    fn sync(&self, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        self.table.operate(|state| state.storage.require_whole_rows())?;
+        self.flush(host)
+    }
+
+    /// `fts5RollbackMethod`.
+    fn rollback(&self) {
+        self.table.note_undone(Undoing::Transaction);
+    }
+
+    /// `fts5SavepointMethod`. A savepoint that opens in the middle of an operation finds nothing to write, since that
+    /// operation is writing it.
+    fn savepoint(&self, savepoint: usize, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        if self.table.is_operating() {
+            return Ok(());
+        }
+        self.flush(host)?;
+        *self.flushed_savepoints.lock() = savepoint + 1;
+        Ok(())
+    }
+
+    /// `fts5ReleaseMethod`. What waits belongs to the youngest savepoint, so it is written where an older one goes.
+    fn release(&self, savepoint: usize, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        if self.table.is_operating() || savepoint + 1 >= *self.flushed_savepoints.lock() {
+            return Ok(());
+        }
+        self.flush(host)?;
+        *self.flushed_savepoints.lock() = savepoint;
+        Ok(())
+    }
+
+    /// `fts5RollbackToMethod`. A savepoint that the table never wrote out for is younger than what waits.
+    fn roll_back_to(&self, savepoint: usize) {
+        if savepoint + 1 <= *self.flushed_savepoints.lock() {
+            self.table.note_undone(Undoing::ToSavepoint);
+        } else {
+            self.table.note_change();
+        }
+    }
+}

@@ -1,0 +1,133 @@
+//! A stand-in for the module that lets a test call the storage of a table by itself, within a statement: what no
+//! statement reaches, such as a row of the content table or the structure that a query begins with. It has its own
+//! `Storage` over the shadow tables of `ft`, as another connection would, so it sees nothing that waits in the module.
+
+use std::sync::{Arc, Mutex};
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_fts5::core::declaration::TableDefinition;
+use rattlebell__sqlite_fts5::locale::LocaleMark;
+use rattlebell__sqlite_fts5::plan::declare_table;
+use rattlebell__sqlite_fts5::storage::row::NewRow;
+use rattlebell__sqlite_fts5::storage::Storage;
+use rattlebell__sqlite_fts5::{Tokenizer, Tokenizers};
+use rattlebell__sqlite_vm::{
+    CallError, ConflictResolution, ConnectedTable, ConstructorCall, Creation, HostStatement, IndexPlan, IndexQuestion,
+    Module, SubtypedValue, Table, TableChange, TableScan, TableWriter, VirtualTable,
+};
+
+/// A storage with its tokenizer.
+pub struct WorkingStorage {
+    pub storage: Storage,
+    pub tokenizer: Box<dyn Tokenizer + Send>,
+}
+
+pub type Job = Box<dyn FnOnce(&mut WorkingStorage, &mut dyn HostStatement) -> Result<(), CallError> + Send>;
+
+impl WorkingStorage {
+    /// Adds a row with these texts, which waits then.
+    pub fn insert(&mut self, texts: &[&str], host: &mut dyn HostStatement) -> Result<i64, CallError> {
+        let columns: Vec<SubtypedValue> =
+            texts.iter().map(|text| Value::Text(text.as_bytes().to_vec()).into()).collect();
+        let rowid = Value::Null;
+        let row = NewRow::new(&rowid, &columns, &[], None);
+        Ok(self.storage.insert(&row, &mut *self.tokenizer, host)?)
+    }
+}
+
+/// The module. A copy stands for the same one.
+#[derive(Clone, Default)]
+pub struct StorageBench {
+    /// What the next change of a row does in its place.
+    pub job: Arc<Mutex<Option<Job>>>,
+    /// The table it has, once there is one.
+    handle: Arc<Mutex<Option<Arc<VirtualTable>>>>,
+}
+
+impl StorageBench {
+    /// Its table over the shadow tables of `ft`, which was declared by `arguments`.
+    pub fn table(&self, arguments: Vec<String>) -> Arc<VirtualTable> {
+        let mut handle = self.handle.lock().unwrap();
+        let kept = handle.take().filter(|table| !table.has_ended());
+        let made = || Arc::new(VirtualTable::new(Arc::new(self.clone()), "main", "ft", arguments));
+        handle.insert(kept.unwrap_or_else(made)).clone()
+    }
+}
+
+impl Module for StorageBench {
+    fn name(&self) -> &str {
+        "storage_bench"
+    }
+
+    fn connect(
+        &self,
+        call: &ConstructorCall<'_>,
+        host: &mut dyn HostStatement,
+    ) -> Result<ConnectedTable, CallError> {
+        let definition = Arc::new(TableDefinition::parse(call.database, call.table, call.arguments).unwrap());
+        let declaration = declare_table(&definition)?;
+        let words: Vec<&str> = definition.tokenizer.iter().map(String::as_str).collect();
+        let tokenizer = Tokenizers::new().create(&words).unwrap();
+        let storage = Storage::connect(definition.clone(), LocaleMark::default(), host)?;
+        let working = Mutex::new(Some(WorkingStorage { storage, tokenizer }));
+        Ok(ConnectedTable::new(Arc::new(BenchTable { working, job: self.job.clone() }), declaration)?)
+    }
+
+    fn creation(&self) -> Creation<'_> {
+        Creation::Connects
+    }
+}
+
+struct BenchTable {
+    /// `None` while a call works with it.
+    working: Mutex<Option<WorkingStorage>>,
+    job: Arc<Mutex<Option<Job>>>,
+}
+
+impl BenchTable {
+    /// Works with the storage outside of its lock, since the statement below can come back.
+    fn work<T>(&self, work: impl FnOnce(&mut WorkingStorage) -> T) -> T {
+        let mut working = self.working.lock().unwrap().take().unwrap();
+        let answer = work(&mut working);
+        *self.working.lock().unwrap() = Some(working);
+        answer
+    }
+}
+
+impl Table for BenchTable {
+    fn best_index(&self, _question: &IndexQuestion) -> Result<Option<IndexPlan>, CallError> {
+        Ok(None)
+    }
+
+    fn open(&self, _host: &mut dyn HostStatement) -> Result<Box<dyn TableScan + Send>, CallError> {
+        unimplemented!("a scan of the bench")
+    }
+
+    fn writer(&self) -> Option<&(dyn TableWriter + Send + Sync)> {
+        Some(self)
+    }
+}
+
+impl TableWriter for BenchTable {
+    fn update(
+        &self,
+        _change: &TableChange<'_>,
+        _resolution: ConflictResolution,
+        host: &mut dyn HostStatement,
+    ) -> Result<Option<i64>, CallError> {
+        let job = self.job.lock().unwrap().take().unwrap();
+        self.work(|working| job(working, host)).map(|()| None)
+    }
+
+    fn sync(&self, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        self.work(|working| working.storage.flush(host))
+    }
+
+    fn rollback(&self) {
+        self.work(|working| working.storage.roll_back());
+    }
+
+    fn roll_back_to(&self, _savepoint: usize) {
+        self.work(|working| working.storage.forget());
+    }
+}
