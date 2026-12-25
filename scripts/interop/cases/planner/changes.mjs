@@ -1,10 +1,9 @@
-import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
+import { clauses, createChangeCases, restore, setUp } from '../../planner/change-topics.mjs';
 import { MANY_ROWS } from '../../planner/sql-parts.mjs';
 
 // INSERT, UPDATE, and DELETE over one table, on both sides, with the rows of the table behind each change.
 
-// A table with what fills it, the columns of an INSERT, sound rows, and rows that break one or two constraints each,
-// by the name of what they break. base holds the same rows, so that each statement finds the table as the one before.
+// A shape of a table with sound rows, and rows that break one or two constraints each, by the name of what they break.
 const shapes = {
   rowid: {
     creation: [
@@ -125,20 +124,6 @@ const shapes = {
       'a CHECK': '(6, 6, 6, 0, 6, 6, 6, 6)',
     },
   },
-};
-
-const setUp = ({ creation, columns, filling }) =>
-{
-  return [
-    ...creation,
-    `INSERT INTO t(${columns}) VALUES ${filling.join(', ')}`,
-    `CREATE TABLE base AS SELECT ${columns} FROM t`,
-  ];
-};
-
-const restore = ({ columns }) =>
-{
-  return ['DELETE FROM t', `INSERT INTO t(${columns}) SELECT * FROM base`];
 };
 
 // Each broken row alone, and behind a sound one and before another, under each clause.
