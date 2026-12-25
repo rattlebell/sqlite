@@ -401,16 +401,7 @@ const buildReturned = (random, scope) =>
   return isPicked(random, 3) ? [{ expression: '*', name: null }] : buildResults(random, scope);
 };
 
-// The places of the results that are more than a column. A * stands alone and gives columns only.
-const findComputedPlaces = ({ table, columns }, results) =>
-{
-  const plain = [...columns, '*', `${table}.*`];
-
-  return results.flatMap(({ expression }, i) => (plain.includes(expression) ? [] : [i]));
-};
-
-// A statement that changes the table: { statement, computedPlaces }, with the places in its rows of what RETURNING
-// computes, rather than reads from a column.
+// A statement that changes the table.
 export const buildChange = (random, table, encoding) =>
 {
   const scope = buildScope(table, encoding);
@@ -418,8 +409,5 @@ export const buildChange = (random, table, encoding) =>
   const returned = isPicked(random, 3) ? buildReturned(random, scope) : [];
   const returning = returned.length === 0 ? '' : ` RETURNING ${returned.map(writeResult).join(', ')}`;
 
-  return {
-    statement: encodeStatement(`${change}${returning}`),
-    computedPlaces: findComputedPlaces(scope, returned),
-  };
+  return encodeStatement(`${change}${returning}`);
 };
