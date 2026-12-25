@@ -45,8 +45,8 @@ assert_eq!(program.parameter_count(), 1);
   each row.
 - `StatementPlan::compile()` gives a `CompiledStatement`: a `Program` for the machine, or a `ConnectionTask`.
 - `CompiledStatement::programs()` gives that program, or those of the task in the order they run.
-- `StatementPlan::explain_columns()` gives the names of the columns of an EXPLAIN, or `None` for a statement without
-  one.
+- `StatementPlan::fixed_columns()` gives the names of the columns of an EXPLAIN and of `PRAGMA page_size`, which stand
+  in no bound statement, or `None` for any other statement.
 - `PlanEnvironment { catalog, statistics, settings }` is what a plan rests on beside the statement: the schemas it was
   prepared with, what ANALYZE found out about their rows, and the settings of the connection that only a plan reads. The
   other settings come with the statement.
@@ -70,7 +70,8 @@ A program changes databases. What changes the connection is a `ConnectionTask`:
 - `Detach { values }`: run the program, whose one row holds the name of the schema, then close that database and take it
   out of the `Catalog` with `detach`.
 - `Pragma { database, name, value }`: read or set what the PRAGMA names. The value is one text, without quotes and with
-  its minus. `read_schema_pragma` of `sqlite_schema` answers those that only read the schema.
+  its minus. `read_schema_pragma` of `sqlite_schema` answers those that only read the schema. `page_size` without a
+  value is a program, since virtual tables ask for it within a statement, where no connection carries out a task.
 - `Vacuum(VacuumTask { database, file, new_database, begin, copy })`: write the database anew, as below.
 
 A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it gives:
@@ -99,22 +100,16 @@ A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it
 
 BEGIN, COMMIT, and the statements of a savepoint are programs, and so are those that change the schema.
 
-A program rests on the schemas it was planned with, and the `Catalog` is a copy of what the databases hold. So read the
-schema of every database anew, and put it into the catalog with `replace`:
-
-- behind each program of a CREATE, a DROP, or an ALTER TABLE that came to its end. It writes the next cookie, but one
-  statement can change the temporary schema too, as ALTER TABLE does for a view there;
-- behind a ROLLBACK or a ROLLBACK TO, and behind a failure that ended the transaction, if such a program ran in that
-  transaction. The cookie does not show it: the next change writes the number that the lost one had;
-- where a program answers `SchemaChanged` before it did anything, since another connection changed the schema. Then
-  prepare and plan the statement again, as `sqlite3_step` does.
-
-What was planned before that is void, so plan it again too. REINDEX changes no schema.
+A program rests on the schemas it was planned with, and the `Catalog` is a copy of what the databases hold. So behind
+each program, also one that failed, read the schema of each database anew that `Machine::take_changed_schemas` names,
+and put it into the catalog with `replace`. The README of [`rattlebell__sqlite_vm`](../sqlite_vm/README.md) says which
+these are. What was planned before that is void, so plan it again. Where a program answers `SchemaChanged`, it did
+nothing yet: then prepare and plan the statement again, as `sqlite3_step` does.
 
 SQLite turns `SchemaSettings::creates_legacy_format` off whenever it reads the whole schema of the main database and
 finds the format 4, since a VACUUM under it gives the copy the format 1, in which no index descends. So turn it off with
-the first read, and with each one behind an ALTER TABLE of a table of the main database, a VACUUM, a ROLLBACK or a
-ROLLBACK TO that took back a change of a schema, and a change of another connection. Leave it as it is with the read
+the first read, and with each one behind an ALTER TABLE of a table of the main database, a VACUUM, a ROLLBACK, a
+ROLLBACK TO, a failure that ended the transaction, and a change of another connection. Leave it as it is with the read
 behind an own CREATE or DROP, for which SQLite reads the new rows alone.
 
 A program that changes the schema writes no encoding, where the first CREATE of SQLite writes that of the connection
@@ -130,14 +125,14 @@ Every statement behind an EXPLAIN is a program too, also one that is a task with
 it does nothing of the statement, uses no database, and takes the parameters of the statement. Behind the EXPLAIN of an
 INSERT, UPDATE, or DELETE, or of a DROP TABLE that deletes the rows first, `changes()` answers 0, as in SQLite. A fault
 of the statement is that of its EXPLAIN.
-`explain_columns` gives the names of the columns:
+`fixed_columns` gives the names of the columns:
 
 - `EXPLAIN QUERY PLAN` gives a row for each line of `describe`: `id`, `parent`, `notused`, which is always 0, and
   `detail`. A task has none.
 - `EXPLAIN` gives a row for each line of `Program::explain`. `addr` is the address within the routine, `opcode` the name
   of the instruction, `p4` its operands, or NULL without any, and `comment` the name of the routine. `p1`, `p2`, `p3`,
   and `p5` are NULL. ATTACH and DETACH show the program of their values, VACUUM shows its programs in the order they
-  run, and a PRAGMA gives no row.
+  run, and a PRAGMA that is a task gives no row.
 
 A connection reads the statistics with each schema it reads, and again behind ANALYZE, as SQLite does. Without them, or
 with those of an older schema, `plan` goes by the guesses of SQLite. A plan is right with any.
@@ -217,6 +212,10 @@ bound holds for the lines of an EXPLAIN, whose instructions each name the whole 
   with `table vacuum_db92099c92c285b0.t has 1 columns but 2 values were supplied`. Here it works.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
   is the same. `notused` is 0, where SQLite shows the cost that it estimates for a loop.
+- **`PRAGMA page_size`** reads the database in a transaction, so it says what is true now, also where another connection
+  made the database meanwhile. SQLite answers what it last knew and touches no file. So beside an exclusive lock of
+  another connection it fails here with `database is locked`, it keeps a shared lock on the database behind a BEGIN, and
+  it counts as a reader while it stands on its row.
 - **EXPLAIN of a PRAGMA** does nothing. SQLite sets some of them already as it prepares them, so
   `EXPLAIN PRAGMA foreign_keys = ON` sets it there.
 - **A half-read EXPLAIN** stands in nobody's way, since it uses no database. In SQLite one of a statement that would use

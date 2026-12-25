@@ -68,10 +68,9 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    form to search for. `scripts/check.sh` holds these edges. `fundamentals` has no such rule, since none of its packages
    does IO.
 
-   In `sqlite_schema` nearly all is decided over values, so it has no core: `src/reading.rt` alone does IO, and no other
-   file of the package names `rattlebell__sqlite_btree`. `scripts/check.sh` holds that too.
+   `sqlite_schema` does no IO, so it has no core: whoever has a database hands it the rows of the schema table.
 
-   `sqlite_planner` does no IO at all, so what stands apart there is the choice of a plan from the program that carries
+   `sqlite_planner` does none either, so what stands apart there is the choice of a plan from the program that carries
    it out. Only `write` names what a program of `sqlite_vm` is made of: the other modules name nothing of that package
    but the values that `plannerVmNames` in `scripts/rules/package-rules.mjs` lists.
 
@@ -161,7 +160,8 @@ request is merged with a merge commit, since the changelog reads the title from 
 - The scope is the name of the package, its folder under `packages/`, when a user of that package notices the change,
   wherever its code lies. Else it is the part the change works on, such as `ci`, `release`, or `tests`.
 - A change that the users of several packages notice gets a pull request of its own per package, since a title has one
-  scope.
+  scope. Changes that only make sense together come as one, with the scope `packages`. Its title gives no entry, so the
+  pull request writes its lines into the changelog of each package by hand, each with its number.
 
 ## Adding a package
 

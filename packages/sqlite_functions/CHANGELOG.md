@@ -12,12 +12,20 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
 - follow SQLite in calls with OVER and odd names (#55)
   - `append_character`, `count_tail_bytes`, `decode_character`, and `until_nul` are gone from here. `sqlite_format` has
     them.
+- let a function run statements (#49)
+  - `Implementation` has the new variant `Hosted`, for which a `match` over it needs an arm.
 
 ### Features
 
 - follow SQLite in calls with OVER and odd names (#55)
   - `FunctionRegistry::find_any` gives the function of a name that SQLite comes to first, whatever numbers of arguments
     it takes, by which SQLite words the message for a call that no function of the name fits.
+- let a function run statements (#49)
+  - `FunctionDefinition::hosted` makes a function that gets the statement around its call and can run programs within
+    it, as `rtreecheck` does. `FunctionDefinition::takes_one_row` tells a function that is called for each row from one
+    over a group or a window.
+  - `quoted_name` writes a name for a statement of SQL, `short_real_text` and `exact_real_text` a real with at most 6
+    significant digits or with all it has, and `ordinal_ending` the letters behind the number of a place.
 
 ## 0.2.0
 

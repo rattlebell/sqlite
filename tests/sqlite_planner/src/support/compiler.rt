@@ -9,30 +9,31 @@ use std::collections::BTreeSet;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rattlebell__sqlite_format::{SchemaFormat, TextEncoding, Value};
+use rattlebell__sqlite_format::{SchemaFormat, TextEncoding, ValueRef};
 use rattlebell__sqlite_planner::{
     plan, CompiledStatement, DatabaseStatistics, PlanEnvironment, PlanError, PlanErrorKind, PlannerSettings,
     StatementPlan, Statistics,
 };
 use rattlebell__sqlite_schema::{
-    prepare, BoundStatement, Catalog, DatabaseSchema, Environment, Prepared, PreparedStatement, SchemaError,
-    SchemaHeader, SchemaRow, SchemaSettings,
+    prepare, Catalog, DatabaseSchema, Environment, Prepared, PreparedStatement, SchemaError, SchemaHeader, SchemaRows,
+    SchemaSettings,
 };
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{
     CallError, DatabaseId, DatabaseUse, Direction, HeaderField, HostStatement, Instruction, Program, ProgramBuilder,
-    RoutineBuilder, SqlCompiler, TextSettings, VirtualTable,
+    RoutineBuilder, Row, SqlCompiler, TextSettings, VirtualTable, VmError,
 };
 use sqlite_schema_tests::support::{writable, TestConnection};
 use sqlite_test_support::pages::{page, schema_format};
 use sqlite_vm_tests::support::{
-    connecting_in, define_main, push_emit, push_emit_entry, push_walk, register_at, run_nested, table_in, Rows, READING,
+    connecting_in, define_main, push_emit, push_emit_entry, push_walk, put_behind, register_at, table_in, Rows,
+    TakeRow, READING,
 };
 
 use super::modules::ConnectedModules;
 
-/// Runs a program of the compiler to its end, and adds its rows to the ones given, also those before a failure.
-pub type Run<'r> = dyn FnMut(Arc<Program>, &mut Rows) -> Result<(), CallError> + 'r;
+/// Runs a program of the compiler to its end, and hands on each row as it comes, those before a failure too.
+pub type Run<'r> = dyn FnMut(Arc<Program>, &mut TakeRow<'_>) -> Result<(), CallError> + 'r;
 
 /// Gives a program for a text of a module that the planner does not take yet, or `None` for any other. It finds the
 /// tables that the text names among the modules, connected.
@@ -88,48 +89,8 @@ pub struct Compiler {
     encoding: TextEncoding,
     modules: ConnectedModules,
     fallback: Mutex<Option<Arc<Fallback>>>,
-    changes: Mutex<SchemaChanges>,
-}
-
-/// What the statements that run do to the schemas, as far as the catalog and the cookies do not show it.
-#[derive(Default)]
-struct SchemaChanges {
-    /// The databases whose schema the transaction that is open changed. A rollback gives back an old cookie, whose next
-    /// value names another schema than the one that was read under it.
-    in_transaction: BTreeSet<DatabaseId>,
-    /// Those that the statement of the connection which runs changes, by itself or by the SQL of a module. Until it
-    /// ends, the rows can be other ones under the same cookie, and what was read of them can be undone.
-    in_statement: BTreeSet<DatabaseId>,
-    /// Whether the machine had the compiler forget the schemas, and none was read for a text of a module since.
-    are_forgotten: bool,
-}
-
-/// What a statement of the connection does, as far as that matters behind it.
-#[derive(Debug, Clone, Default)]
-pub struct Effects {
-    /// Whether it reads or writes a database.
-    pub uses_databases: bool,
-    /// The databases whose schema it changes.
-    pub changed_schemas: BTreeSet<DatabaseId>,
-    /// Whether it is an ALTER TABLE of a table of the main database.
-    pub alters_main: bool,
-    /// Whether it takes back changes of the transaction, which can be some of the schema.
-    pub rolls_back: bool,
-}
-
-/// What a connection reads of its schemas behind a statement, by the databases whose schema can be another one than the
-/// catalog holds.
-pub enum SchemaReading {
-    /// What `Compiler::read_own_change` does for them, of which there can be none.
-    OwnChange(BTreeSet<DatabaseId>),
-    /// What `Compiler::read_anew` does.
-    Whole(BTreeSet<DatabaseId>),
-}
-
-/// The databases whose schema a statement changes.
-pub fn changed_schemas(statement: &BoundStatement) -> BTreeSet<DatabaseId> {
-    let BoundStatement::Schema(plan) = statement else { return BTreeSet::new() };
-    plan.databases.iter().map(|change| change.database).collect()
+    /// The databases whose schemas the machine had it forget and that nobody read since.
+    forgotten: Mutex<BTreeSet<DatabaseId>>,
 }
 
 impl Compiler {
@@ -147,7 +108,7 @@ impl Compiler {
             encoding,
             modules: ConnectedModules::default(),
             fallback: Mutex::default(),
-            changes: Mutex::default(),
+            forgotten: Mutex::default(),
         }
     }
 
@@ -245,7 +206,7 @@ impl Compiler {
                 continue;
             }
             for table in unconnected {
-                run(connecting_in(self.encoding, &table), &mut Vec::new()).or_else(|error| refused(&table, error))?;
+                run(connecting_in(self.encoding, &table), &mut |_| Ok(())).or_else(|error| refused(&table, error))?;
             }
         }
     }
@@ -263,31 +224,33 @@ impl Compiler {
         settings: TextSettings,
         run: &mut Run<'_>,
     ) -> Result<Arc<Program>, CompileFailure> {
-        let were_forgotten = self.read_changed_schemas(run)?;
-        self.retry_if_old(run, |run| {
-            let prepare = |run: &mut Run<'_>| self.ask_connected(run, |schema| prepare_nested(schema, sql, settings));
-            let mut prepared = prepare(run)?;
-            if were_forgotten {
-                // A program of the text was refused for the cookie of a database that it names.
-                let named = prepared.statement.iter().flat_map(|statement| &statement.databases);
-                if self.read_old_among(named.map(|used| used.database), run)? {
-                    prepared = prepare(run)?;
-                }
-            }
-            self.compile_prepared(sql, prepared)
+        self.within_statement(|| {
+            let forgotten = self.forgotten().clone();
+            self.read_each(forgotten, run)?;
+            self.retry_if_old(run, |run| {
+                let prepared = self.ask_connected(run, |schema| prepare_nested(schema, sql, settings))?;
+                self.compile_prepared(sql, prepared)
+            })
         })
+    }
+
+    /// Does `job` as while a statement runs. SQLite keeps the shadow tables from writes only while none does,
+    /// `sqlite3ReadOnlyShadowTables` in `build.c`.
+    pub fn within_statement<Answer>(&self, job: impl FnOnce() -> Answer) -> Answer {
+        let was_within = mem::replace(&mut self.schema().environment.is_within_statement, true);
+        let answer = job();
+        self.schema().environment.is_within_statement = was_within;
+        answer
     }
 
     fn compile_prepared(&self, sql: &str, prepared: Prepared) -> Result<Arc<Program>, CompileFailure> {
         let not_taken = |message: &str| Err(CompileFailure::NotTaken(CallError::failed(message)));
         let Some(statement) = prepared.statement else { return not_taken("the text of a module is empty") };
-        let program = match self.plan(&statement).and_then(|plan| plan.compile()) {
-            Ok(CompiledStatement::Program(program)) => Arc::new(program),
-            Ok(CompiledStatement::Task(_)) => return not_taken("no module asks something of the connection itself"),
-            Err(error) => self.fall_back(sql, error)?,
-        };
-        self.changes().in_statement.extend(changed_schemas(&statement.kind));
-        Ok(program)
+        match self.plan(&statement).and_then(|plan| plan.compile()) {
+            Ok(CompiledStatement::Program(program)) => Ok(Arc::new(program)),
+            Ok(CompiledStatement::Task(_)) => not_taken("no module asks something of the connection itself"),
+            Err(error) => Ok(self.fall_back(sql, error)?),
+        }
     }
 
     /// The program of the test for a text that the planner does not take, or else the error of that.
@@ -297,52 +260,8 @@ impl Compiler {
         fallback.and_then(|fallback| fallback(sql, &self.modules)).ok_or(error)
     }
 
-    /// Takes note that a statement of the connection is about to run.
-    pub fn begin_statement(&self, effects: &Effects) {
-        self.changes().in_statement = effects.changed_schemas.clone();
-    }
-
-    /// Takes note that it ended, and answers what has to be read again. A failure can end the transaction too. What was
-    /// read of a change that is undone is worth nothing any more, also where that was one of a module, which counts for
-    /// the transaction once it was read.
-    pub fn end_statement(&self, effects: &Effects, is_done: bool, is_in_transaction: bool) -> SchemaReading {
-        let mut changes = self.changes();
-        let in_statement = mem::take(&mut changes.in_statement);
-        let (databases, is_whole) = if effects.rolls_back || !is_done {
-            (changes.in_transaction.clone(), effects.rolls_back || !is_in_transaction)
-        } else {
-            (in_statement.clone(), effects.alters_main)
-        };
-        let reading = if is_whole && !databases.is_empty() {
-            SchemaReading::Whole(databases)
-        } else {
-            SchemaReading::OwnChange(databases)
-        };
-        if is_in_transaction {
-            changes.in_transaction.extend(in_statement);
-        } else {
-            changes.in_transaction.clear();
-        }
-        reading
-    }
-
-    fn changes(&self) -> MutexGuard<'_, SchemaChanges> {
-        self.changes.lock().unwrap()
-    }
-
-    /// Reads within a statement what that changed, and behind `forget_schemas` what the transaction did. Answers
-    /// whether the schemas were forgotten.
-    fn read_changed_schemas(&self, run: &mut Run<'_>) -> Result<bool, CompileFailure> {
-        let (changed, were_forgotten) = {
-            let mut changes = self.changes();
-            let in_statement = changes.in_statement.clone();
-            changes.in_transaction.extend(in_statement.iter().copied());
-            let changed = if changes.are_forgotten { changes.in_transaction.clone() } else { in_statement };
-            (changed, changes.are_forgotten)
-        };
-        self.read_own_change(changed, run)?;
-        self.changes().are_forgotten = false;
-        Ok(were_forgotten)
+    fn forgotten(&self) -> MutexGuard<'_, BTreeSet<DatabaseId>> {
+        self.forgotten.lock().unwrap()
     }
 
     /// Reads the schemas that another connection changed, and answers whether there was one. In a transaction begun by
@@ -360,7 +279,7 @@ impl Compiler {
         let old = databases.into_iter().filter(|database| self.is_schema_old(*database, run));
         let old: BTreeSet<_> = old.collect();
         let [is_any_old, is_main_old] = [!old.is_empty(), old.contains(&DatabaseId::MAIN)];
-        self.read_own_change(old, run)?;
+        self.read_each(old, run)?;
         if is_main_old {
             self.keep_newest_format();
         }
@@ -374,43 +293,34 @@ impl Compiler {
         let program = define_main(ProgramBuilder::new(self.encoding), &[reading(database)], |routine| {
             push_header(routine, database);
         });
-        let mut rows = Vec::new();
-        if run(program, &mut rows).is_err() {
-            return false;
-        }
-        let cookie = header_of(&rows[0], self.encoding).cookie;
-        self.schema().catalog.schema(database).is_some_and(|schema| !schema.is_current(cookie))
+        let mut header = None;
+        let done = run(program, &mut |row| {
+            header = Some(header_of(row, self.encoding).0);
+            Ok(())
+        });
+        let (Ok(()), Some(header)) = (done, header) else { return false };
+        self.schema().catalog.schema(database).is_some_and(|schema| !schema.is_current(header.cookie))
     }
 
     /// Reads every schema where SQLite does so too. The locks are as for `read_old_schemas`.
     pub fn read_schemas(&self, run: &mut Run<'_>) -> Result<(), CompileFailure> {
-        self.read_anew(self.databases(), run)
-    }
-
-    /// Reads schemas where SQLite reads the main one, and others with it, as a whole. Those that are not among
-    /// `databases` are as they were, so nothing looks at their files.
-    pub fn read_anew(
-        &self,
-        databases: impl IntoIterator<Item = DatabaseId>,
-        run: &mut Run<'_>,
-    ) -> Result<(), CompileFailure> {
-        self.read_own_change(databases, run)?;
+        self.read_each(self.databases(), run)?;
         self.keep_newest_format();
         Ok(())
     }
 
     /// What a read of the whole main schema does to the settings: VACUUM does not take the format 4 away behind it.
     /// `sqlite3InitOne` in `prepare.c`.
-    fn keep_newest_format(&self) {
+    pub fn keep_newest_format(&self) {
         let mut schema = self.schema();
         if schema.catalog.schema(DatabaseId::MAIN).unwrap().header().format == SchemaFormat::NEWEST {
-            schema.settings.creates_legacy_format = false;
+            schema.environment.settings.creates_legacy_format = false;
         }
     }
 
-    /// Reads the schemas that an own CREATE or DROP changed, for which SQLite reads the new rows alone. One behind the
-    /// lock of another connection stays as it is, for the reason that `is_schema_old` has.
-    pub fn read_own_change(
+    /// Reads the schemas of some databases, for whatever reason. One behind the lock of another connection stays as it
+    /// is, for the reason that `is_schema_old` has.
+    pub fn read_each(
         &self,
         databases: impl IntoIterator<Item = DatabaseId>,
         run: &mut Run<'_>,
@@ -425,8 +335,9 @@ impl Compiler {
         self.schema().catalog.databases().map(|(database, _)| database).collect()
     }
 
-    /// Reads the schema of a database that the catalog has, in the transaction that is open or in one of its own. The
-    /// database has no statistics from then on until `read_statistics`.
+    /// Reads the schema of a database that the catalog has, in the transaction that is open or in one of its own. It
+    /// takes each row as it comes, and ends with the first one that a sound database has no room for. The database has
+    /// no statistics from then on until `read_statistics`.
     pub fn read_schema(&self, database: DatabaseId, run: &mut Run<'_>) -> Result<(), CompileFailure> {
         let program = define_main(ProgramBuilder::new(self.encoding), &[reading(database)], |routine| {
             push_header(routine, database);
@@ -435,18 +346,33 @@ impl Compiler {
                 push_emit_entry(routine, cursor.into(), &SCHEMA_COLUMNS);
             });
         });
-        let mut rows = Vec::new();
-        run(program, &mut rows).map_err(CompileFailure::NotRead)?;
-        let mut rows = rows.into_iter();
-        let header = header_of(&rows.next().unwrap(), self.encoding);
-        let rows = rows.map(|row| schema_row_of(&row, self.encoding)).collect();
+        // The header comes first.
+        let mut read = None;
+        let mut refusal = None;
+        let done = run(program, &mut |row| {
+            let Some(rows) = &mut read else {
+                let (header, page_size) = header_of(row, self.encoding);
+                read = Some(SchemaRows::new(header, page_size));
+                return Ok(());
+            };
+            push_schema_row(rows, row).map_err(|error| {
+                refusal = Some(error);
+                VmError::DamagedSchema.into()
+            })
+        });
+        if let Some(error) = refusal {
+            return Err(error.into());
+        }
+        done.map_err(CompileFailure::NotRead)?;
+        let rows = read.unwrap();
 
         let mut schema = self.schema();
-        let name = schema.catalog.schema(database).unwrap().name().to_string();
-        let opened = writable(database, &name);
-        let read = DatabaseSchema::from_rows(opened, rows, header, &schema.environment())?;
+        let opened = schema.catalog.schema(database).unwrap().opened().clone();
+        let name = opened.name.to_string();
+        let read = DatabaseSchema::from_rows(opened, rows, &schema.environment)?;
         schema.catalog.replace(Arc::new(read));
         self.modules.forget_lost(&name, &schema.catalog);
+        self.forgotten().remove(&database);
         self.statistics().detach(database);
         self.unread_statistics.lock().unwrap().insert(database);
         Ok(())
@@ -472,7 +398,7 @@ impl Compiler {
         let compiled = statement.and_then(|statement| self.plan(&statement).and_then(|plan| plan.compile()).ok());
         let mut rows = Vec::new();
         if let Some(CompiledStatement::Program(program)) = compiled {
-            let _ = run(Arc::new(program), &mut rows);
+            let _ = run(Arc::new(program), &mut put_behind(&mut rows));
         }
         rows
     }
@@ -483,6 +409,7 @@ impl Compiler {
         let Some(name) = schema.catalog.schema(database).map(|schema| schema.name().to_string()) else { return };
         schema.catalog.detach(database);
         self.modules.forget_lost(&name, &schema.catalog);
+        self.forgotten().remove(&database);
         self.statistics().detach(database);
     }
 }
@@ -494,33 +421,31 @@ impl SqlCompiler for Compiler {
         settings: TextSettings,
         host: &mut dyn HostStatement,
     ) -> Result<Arc<Program>, CallError> {
-        // A program that fails behind a row ends the statement around it, so its rows are lost. None may run here whose
-        // failure is passed over behind a row, such as one that reads statistics.
-        let mut run = |program: Arc<Program>, rows: &mut Rows| {
-            rows.extend(run_nested(host, program, Vec::new())?);
-            Ok(())
+        // A program that fails behind a row ends the statement around it. None may run here whose failure is passed over
+        // behind a row, such as one that reads statistics.
+        let mut run = |program: Arc<Program>, take_row: &mut TakeRow<'_>| {
+            let statement = host.prepare(program, Vec::new())?;
+            host.run_each(statement, take_row)
         };
         Ok(self.compile_nested(sql, settings, &mut run)?)
     }
 
-    fn forget_schemas(&self) {
-        self.changes().are_forgotten = true;
+    fn forget_schemas(&self, databases: &[DatabaseId]) {
+        self.forgotten().extend(databases.iter().copied());
     }
 }
 
-/// The first statement of a text of a module. SQLite keeps the shadow tables from writes only while no statement runs,
-/// `sqlite3ReadOnlyShadowTables` in `build.c`. A module alters a table in its `rename` alone, around which `OP_VRename`
+/// The first statement of a text of a module. A module alters a table in its `rename` alone, around which `OP_VRename`
 /// in `vdbe.c` sets `PRAGMA legacy_alter_table`.
 fn prepare_nested(schema: &TestConnection, sql: &str, text: TextSettings) -> Result<Prepared, SchemaError> {
-    let connection = schema.environment();
-    let settings = SchemaSettings { is_defensive: false, alters_tables_as_before: true, ..connection.settings };
+    let connection = schema.environment.clone();
+    let settings = SchemaSettings { alters_tables_as_before: true, ..connection.settings };
     prepare(sql.as_bytes(), &schema.catalog, &Environment { settings, text, ..connection })
 }
 
 /// The schema of a database without a page.
 pub fn empty_schema(database: DatabaseId, name: &str, encoding: TextEncoding) -> Arc<DatabaseSchema> {
-    let header = SchemaHeader { cookie: 0, format: SchemaFormat::UNSET, encoding, page_count: 0 };
-    Arc::new(DatabaseSchema::empty(writable(database, name), header))
+    Arc::new(DatabaseSchema::empty(writable(database, name), SchemaHeader::empty(encoding)))
 }
 
 fn reading(database: DatabaseId) -> DatabaseUse {
@@ -529,28 +454,28 @@ fn reading(database: DatabaseId) -> DatabaseUse {
 
 /// Gives out the row that `header_of` takes.
 fn push_header(routine: &mut RoutineBuilder, database: DatabaseId) {
-    let values = routine.registers(3);
+    let values = routine.registers(4);
     let fields = [HeaderField::SchemaCookie, HeaderField::SchemaFormat];
     for (place, field) in fields.into_iter().enumerate() {
         routine.push(Instruction::ReadHeader { database, field, into: register_at(values, place) });
     }
     routine.push(Instruction::PageCount { database, into: register_at(values, 2) });
+    routine.push(Instruction::PageSize { database, into: register_at(values, 3) });
     push_emit(routine, values);
 }
 
-fn header_of(row: &[Value], encoding: TextEncoding) -> SchemaHeader {
-    let [Value::Integer(cookie), Value::Integer(format), Value::Integer(page_count)] = *row else {
-        panic!("no header: {:?}", row);
-    };
-    let format = schema_format(format as u32);
-    SchemaHeader { cookie: cookie as u32, format, encoding, page_count: page_count as u32 }
+/// The header of a database whose texts have this encoding, and the bytes of its pages.
+fn header_of(row: Row<'_>, encoding: TextEncoding) -> (SchemaHeader, u32) {
+    let [cookie, format, page_count, page_size] = [0, 1, 2, 3].map(|column| match row.get(column) {
+        Some(ValueRef::Integer(value)) => value as u32,
+        _ => panic!("no header: {:?}", row),
+    });
+    (SchemaHeader { cookie, format: schema_format(format), encoding, page_count }, page_size)
 }
 
-/// The row of a schema table out of its rowid and its columns.
-fn schema_row_of(row: &[Value], encoding: TextEncoding) -> SchemaRow {
-    let [Value::Integer(rowid), kind, name, table_name, root, sql] = row else {
-        panic!("no row of a schema table: {:?}", row);
-    };
-    let values = [kind, name, table_name, root, sql].map(Value::as_value_ref);
-    SchemaRow::from_values(*rowid, &values, encoding)
+/// Takes a row that `push_emit_entry` gives out of a schema table.
+fn push_schema_row(rows: &mut SchemaRows, row: Row<'_>) -> Result<(), SchemaError> {
+    let [rowid, values @ ..] = [0, 1, 2, 3, 4, 5].map(|column| row.get(column).unwrap());
+    let ValueRef::Integer(rowid) = rowid else { panic!("no rowid: {:?}", row) };
+    rows.push(rowid, &values)
 }

@@ -61,8 +61,6 @@ const modulePath = 'packages/sqlite_pager/src/pager.rt';
 const corePath = 'packages/sqlite_pager/src/core/journal.rt';
 const coreModulePath = 'packages/sqlite_pager/src/core.rt';
 const coreFolderModulePath = 'packages/sqlite_pager/src/core/mod.rt';
-const schemaPath = 'packages/sqlite_schema/src/stored.rt';
-const schemaReadingPath = 'packages/sqlite_schema/src/reading.rt';
 const plannerRootPath = 'packages/sqlite_planner/src/lib.rt';
 const plannerAccessPath = 'packages/sqlite_planner/src/access/terms.rt';
 const plannerPlanModulePath = 'packages/sqlite_planner/src/plan.rt';
@@ -141,7 +139,6 @@ describe('findRuleBreaches of a source file', () =>
     { name: 'every name of a sibling', path: modulePath, text: 'use rattlebell__a::*;', rule: 'rule 7', line: 1 },
     { name: 'every name in a list', path: modulePath, text: 'use rattlebell__a::{B, *};', rule: 'rule 7', line: 1 },
     { name: 'every name in a root', path: rootPath, text: 'pub use rattlebell__a::*;', rule: 'rule 7', line: 1 },
-    { name: 'the trees in the schema', path: schemaPath, text: 'use rattlebell__sqlite_btree::A;', rule: 'rule 7', line: 1 },
     { name: 'the writer in a plan', path: plannerPlanPath, text: '\nuse crate::write::A;', rule: 'rule 7', line: 2 },
     { name: 'the writer in plan.rt', path: plannerPlanModulePath, text: 'use crate::write::A;', rule: 'rule 7', line: 1 },
     { name: 'a list of the planner', path: plannerPlanPath, text: 'use crate::{error::A};', rule: 'rule 7', line: 1 },
@@ -214,7 +211,6 @@ describe('findRuleBreaches of a source file', () =>
       path: rootPath,
       text: '//! Files.\n\n#[doc(hidden)]\npub mod core;\nmod error;\n#[doc(hidden)]\npub mod plan;\n',
     },
-    { name: 'the trees where the schema is read', path: schemaReadingPath, text: 'use rattlebell__sqlite_btree::A;' },
     { name: 'the root of the planner', path: plannerRootPath, text: 'mod write;\npub use write::A;' },
     {
       name: 'a module of the planner that names itself and one of its row',
