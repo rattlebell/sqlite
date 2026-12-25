@@ -176,13 +176,32 @@ const partialStatements = boundValues.flatMap((value) => [
   ['SELECT k FROM u WHERE CASE a + 1 WHEN 2 THEN ? END AND b < 0', [value]],
 ]);
 
+// A full sorter ends the first pass over the entries for one row of `s`, and the next row of `s` has none.
+const twoPassSetup = [
+  'CREATE TABLE s(x INT)',
+  'INSERT INTO s VALUES (1), (NULL), (2), (3)',
+  'CREATE TABLE t(k INT, n TEXT COLLATE NOCASE)',
+  'CREATE INDEX tkn ON t(k, n)',
+  "INSERT INTO t VALUES (1, 'aba'), (1, 'abb'), (1, 'abc'), (NULL, x'616263'), (2, x'6162'), (2, 'ABD')",
+  'CREATE TABLE u(k INT, n INT)',
+  'CREATE INDEX ukn ON u(k, n)',
+  'INSERT INTO u VALUES (1, 1), (1, 2), (1, 3), (NULL, NULL), (2, NULL), (2, 5)',
+];
+
+const twoPassStatements = [1, 2, 3, 4, 9].flatMap((limit) => ['ASC', 'DESC'].flatMap((direction) => [
+  `SELECT s.rowid, t.rowid FROM s LEFT JOIN t ON t.k = s.x AND t.n LIKE 'ab%' ORDER BY t.k ${direction} LIMIT ${limit}`,
+  `SELECT s.rowid, u.rowid FROM s LEFT JOIN u ON u.k = s.x ORDER BY u.k, u.n ${direction} NULLS LAST LIMIT ${limit}`,
+  `SELECT s.rowid, u.rowid FROM s LEFT JOIN u ON u.k = s.x ORDER BY u.k, u.n ${direction} NULLS FIRST LIMIT ${limit}`,
+]));
+
 const withParameters = (statements) =>
   statements.map(([sql, parameters]) => ({ sql: encodeStatement(sql), parameters: encodeStatements(parameters) }));
 
 export const plannerLikeCases = createPlannerCases(89000, [
   { name: 'a LIKE with each beginning', setup: setUp(''), statements: encodeStatements(likes) },
   { name: 'a GLOB with each beginning', setup: setUp(''), statements: encodeStatements(globs) },
-  { name: 'a LIKE beside other conditions', setup: setUp(''), statements: encodeStatements(further) },
+  { name: 'a LIKE beside other conditions', setup: setUp(''), statements: further },
+  { name: 'a LEFT JOIN over entries in two passes', setup: twoPassSetup, statements: twoPassStatements },
   {
     name: 'a LIKE that counts the case',
     setup: setUp(''),
