@@ -55,6 +55,14 @@ export const writeLiteral = (random, { encoding }) =>
   return pick();
 };
 
+// What stands behind a term of an ORDER BY.
+export const writeDirection = (random) =>
+{
+  const direction = random.pickFrom(['', '', ' ASC', ' DESC', ' DESC']);
+
+  return `${direction}${random.pickFrom(['', '', ' NULLS FIRST', ' NULLS LAST'])}`;
+};
+
 // Without a table a literal takes the place of a column.
 const writeColumn = (random, scope) =>
 {

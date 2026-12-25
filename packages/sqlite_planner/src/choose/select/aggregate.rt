@@ -1,0 +1,173 @@
+#![dialect(Rust)]
+
+//! A query with an aggregate and without GROUP BY, which gives one row. `tag-select-0820` in `select.c`.
+
+use rattlebell__sqlite_functions::{AggregateShortcut, Implementation};
+use rattlebell__sqlite_schema::{
+    BoundAggregate, BoundColumn, BoundExpression, BoundExpressionKind, BoundQuery, BoundSelect, BoundSourceKind,
+    IndexChoice, ResultOrder, RowReference, SortOrder, SortTerm,
+};
+use rattlebell__sqlite_syntax::{Direction, JoinKind, Limit, NullsPosition};
+
+use crate::access::{LoopPurpose, OrderUse};
+use crate::choose::select::calls::{distinct_argument, without_idle_order};
+use crate::choose::select::core::ordered_expressions;
+use crate::choose::select::gathered::GatheredRow;
+use crate::choose::select::grouping::{distinct_plan, own_order, wanted_argument, wanted_term};
+use crate::choose::Chooser;
+use crate::error::PlanError;
+use crate::expression::computed_row::ExpressionPlace;
+use crate::plan::aggregate::{AggregatePlan, CountPlan, ValueRow};
+use crate::plan::loops::{LoopPlan, RowDistinction};
+use crate::plan::select::{CorePlan, RowsPlan};
+
+impl Chooser<'_> {
+    pub(crate) fn aggregate_core(
+        &mut self,
+        query: &BoundQuery,
+        order_by: &[ResultOrder],
+    ) -> Result<CorePlan, PlanError> {
+        let mut row = self.gathered_row()?;
+        let read = query.results.iter().map(|result| row.read(result, ExpressionPlace::VALUE));
+        let results = read.collect::<Result<Vec<_>, _>>()?;
+        // There is one row to order, and still its terms take part in what is gathered.
+        for expression in ordered_expressions(order_by) {
+            row.read(expression, ExpressionPlace::VALUE)?;
+        }
+        let having = query.having.as_ref().map(|having| row.read(having, ExpressionPlace::CONDITION)).transpose()?;
+        row.check_arguments()?;
+
+        let rows = match self.simple_count(query, &row)? {
+            Some(count) => RowsPlan::Count(count),
+            None => {
+                let mut loops = self.aggregate_loops(query, order_by, &row)?;
+                let read = row.calls.iter().map(|call| {
+                    let computed = without_idle_order(call.expression.clone());
+                    loops.read_entries_at(&computed, call.place())
+                });
+                let calls = read.collect::<Result<Vec<_>, _>>()?;
+                loops.settle_coverage(row.columns.values.iter().chain(&calls));
+                let bare_columns = std::mem::take(&mut row.columns.values);
+                RowsPlan::Aggregate(Box::new(self.gathered_plan(&loops, &row, (bare_columns, calls), having)?))
+            }
+        };
+        let mut core = CorePlan::unsorted(rows, self.expressions(&results)?);
+        // SQLite says that it looks for equal rows, though it has one alone.
+        core.distinct = query.is_distinct.then(|| distinct_plan(&query.results, RowDistinction::Unknown));
+        Ok(core)
+    }
+
+    /// The empty row of a query.
+    pub(crate) fn gathered_row(&mut self) -> Result<GatheredRow, PlanError> {
+        let (columns, functions) = (self.numbering.next_source()?, self.numbering.next_source()?);
+        Ok(GatheredRow::new(columns, functions, self.settings.limits.get(Limit::Columns) as usize))
+    }
+
+    /// The plan of `row`, whose columns and calls are computed as the given ones.
+    pub(crate) fn gathered_plan(
+        &mut self,
+        loops: &LoopPlan<BoundSelect>,
+        row: &GatheredRow,
+        (columns, calls): (Vec<BoundExpression>, Vec<BoundExpression>),
+        having: Option<BoundExpression>,
+    ) -> Result<AggregatePlan, PlanError> {
+        let distinction = loops.order.distinction;
+        let loops = loops.try_map(|expression| self.expression(expression))?;
+        let bare_columns = ValueRow { source: row.columns.source, values: self.expressions(&columns)? };
+        let mut functions = ValueRow { source: row.functions, values: Vec::with_capacity(calls.len()) };
+        for (call, computed) in row.calls.iter().zip(&calls) {
+            functions.values.push(self.aggregate_call(call, computed, distinction)?);
+        }
+        let having = having.as_ref().map(|having| self.expression(having)).transpose()?;
+        Ok(AggregatePlan { loops, bare_columns, functions, having })
+    }
+
+    fn aggregate_loops(
+        &mut self,
+        query: &BoundQuery,
+        order_by: &[ResultOrder],
+        row: &GatheredRow,
+    ) -> Result<LoopPlan<BoundSelect>, PlanError> {
+        let first_row = match &row.calls[..] {
+            [call] if query.having.is_none() => first_row_term(query, call.aggregate()?),
+            _ => None,
+        };
+        let is_alone = row.columns.values.is_empty();
+        let distinct = distinct_argument(&row.calls)?.filter(|_| is_alone);
+        let distinct = distinct.map(|value| SortTerm { expression: value.clone(), order: own_order(value) });
+        let purpose = LoopPurpose::Query {
+            results: &query.results,
+            order_by: first_row.iter().map(wanted_term).collect(),
+            order_use: if first_row.is_some() { OrderUse::FirstRow } else { OrderUse::Sorting },
+            wants_sorted: false,
+            distinct: distinct.as_ref().map(|term| vec![wanted_argument(term)]),
+            limit: None,
+            gathered: Some(query.having.iter().chain(ordered_expressions(order_by)).collect()),
+        };
+        self.query_loops(query, &[], purpose)
+    }
+
+    /// The count of a whole table, if that is all the query asks for. SQLite takes the tree with the shortest entries.
+    /// `isSimpleCount` in `select.c`.
+    fn simple_count(&self, query: &BoundQuery, row: &GatheredRow) -> Result<Option<CountPlan>, PlanError> {
+        let ([result], [source], [call]) = (&query.results[..], &query.sources[..], &row.calls[..]) else {
+            return Ok(None);
+        };
+        let BoundSourceKind::Table { table, index } = &source.kind else { return Ok(None) };
+        let aggregate = call.aggregate()?;
+        let is_count = shortcut_of(aggregate) == Some(AggregateShortcut::CountRows)
+            && matches!(result.kind, BoundExpressionKind::Aggregate(_))
+            && !aggregate.is_distinct
+            && aggregate.filter.is_none();
+        if !is_count || query.filter.is_some() || query.having.is_some() {
+            return Ok(None);
+        }
+        let estimate = self.estimates.of_table(table);
+        let own = table.indexes.iter().position(|bound| table.table.is_own_tree(&bound.index));
+        let mut best = own.and_then(|place| Some((place, estimate.indexes.get(place)?.entry_width)));
+        let searched = if matches!(index, IndexChoice::Never) { &[] } else { &table.indexes[..] };
+        for (place, (bound, figures)) in searched.iter().zip(&estimate.indexes).enumerate() {
+            let is_shorter = figures.entry_width < estimate.row_width
+                && best.is_none_or(|(_, entry_width)| figures.entry_width < entry_width);
+            if is_shorter && !figures.is_unordered && bound.filter.is_none() {
+                best = Some((place, figures.entry_width));
+            }
+        }
+        let index = best.map(|(place, _)| place);
+        Ok(Some(CountPlan { table: table.clone(), index, source: row.functions }))
+    }
+}
+
+fn shortcut_of(call: &BoundAggregate) -> Option<AggregateShortcut> {
+    match call.function.implementation() {
+        Implementation::Aggregate { shortcut, .. } => *shortcut,
+        _ => None,
+    }
+}
+
+/// The order whose first row tells the value of `min()` or `max()`. `minMaxQuery` in `select.c`.
+fn first_row_term(query: &BoundQuery, call: &BoundAggregate) -> Option<SortTerm> {
+    let [argument] = &call.arguments[..] else { return None };
+    if call.filter.is_some() {
+        return None;
+    }
+    let is_nullable = |column: &BoundColumn| {
+        let source = query.sources.iter().find(|source| column.row == RowReference::Source(source.id));
+        source.is_none_or(|source| match &source.kind {
+            BoundSourceKind::Table { table, .. } => {
+                source.join == JoinKind::Left || table.table.can_be_null(column.field)
+            }
+            _ => true,
+        })
+    };
+    let own = own_order(argument);
+    let order = match shortcut_of(call)? {
+        AggregateShortcut::CountRows => return None,
+        // The least value is the first one that is not NULL.
+        AggregateShortcut::Smallest => {
+            SortOrder { nulls: argument.can_be_null(is_nullable).then_some(NullsPosition::Last), ..own }
+        }
+        AggregateShortcut::Largest => SortOrder { direction: Direction::Descending, ..own },
+    };
+    Some(SortTerm { expression: argument.clone(), order })
+}

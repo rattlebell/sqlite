@@ -1,13 +1,16 @@
 #![dialect(Rust)]
 
 use rattlebell__sqlite_schema::{
-    BoundExpression, BoundExpressionKind, BoundLimit, BoundQuery, OrderedValue, ResultOrder,
+    BoundExpression, BoundExpressionKind, BoundLimit, BoundQuery, BoundSelect, OrderedValue, ResultOrder,
 };
 
-use crate::access::{plan_loops, LoopPurpose, LoopQuestion, WantedTerm};
+use crate::access::{plan_loops, GroupFilter, LoopPurpose, LoopQuestion, OrderUse, WantedTerm};
+use crate::choose::select::groups::with_expression;
+use crate::choose::select::grouping::{distinct_plan, Grouping};
 use crate::choose::Chooser;
 use crate::error::{refuse_if, PlanError, PlanErrorKind};
-use crate::plan::select::{CorePlan, SelectPlan};
+use crate::plan::loops::LoopPlan;
+use crate::plan::select::{CorePlan, RowsPlan, SelectPlan};
 use crate::rewrite::join_strength::strengthen_joins;
 
 impl Chooser<'_> {
@@ -18,12 +21,35 @@ impl Chooser<'_> {
         order_by: &[ResultOrder],
         limit: Option<&BoundLimit>,
     ) -> Result<CorePlan, PlanError> {
-        refuse_if(query.is_distinct, "DISTINCT")?;
-        refuse_if(!query.group_by.is_empty(), "GROUP BY")?;
-        refuse_if(query.having.is_some(), "HAVING")?;
-        refuse_if(query.is_aggregate, "an aggregate")?;
-        refuse_if(query.results.iter().chain(ordered_expressions(order_by)).any(holds_window), "a window")?;
+        let mut computed = query.results.iter().chain(&query.having).chain(ordered_expressions(order_by));
+        refuse_if(computed.any(holds_window), "a window")?;
 
+        if !query.group_by.is_empty() {
+            return self.grouped_core(query, &Grouping::of_groups(query, order_by)?, order_by);
+        }
+        if query.is_aggregate {
+            return self.aggregate_core(query, order_by);
+        }
+        if !query.is_distinct {
+            return self.plain_core(query, None, order_by, limit);
+        }
+        let grouping = Grouping::of_results(query, order_by)?;
+        if grouping.is_order {
+            // One sorter or one index then does for both. `tag-select-0500`.
+            return self.grouped_core(query, &grouping, order_by);
+        }
+        self.plain_core(query, Some(&grouping), order_by, limit)
+    }
+
+    /// The rows of the loops as they come, or as a sorter gives them back. Of those that are equal in the terms of
+    /// `distinct` the first one goes out alone. `tag-select-0700`.
+    fn plain_core(
+        &mut self,
+        query: &BoundQuery,
+        distinct: Option<&Grouping>,
+        order_by: &[ResultOrder],
+        limit: Option<&BoundLimit>,
+    ) -> Result<CorePlan, PlanError> {
         let mut wanted = Vec::with_capacity(order_by.len());
         for term in order_by {
             let value = match &term.value {
@@ -32,58 +58,68 @@ impl Chooser<'_> {
                     query.results.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?
                 }
             };
-            wanted.push(WantedTerm { value, order: &term.order });
+            wanted.push(WantedTerm { value, order: &term.order, is_argument: false });
         }
-        let sources = strengthen_joins(&query.sources, query.filter.as_ref())?;
-        let question = LoopQuestion {
-            sources: &sources,
-            filter: query.filter.as_ref(),
-            purpose: LoopPurpose::Query { results: &query.results, order_by: wanted, limit },
-            estimates: self.estimates,
-            reverses_unordered_rows: self.planner_settings.reverses_unordered_rows,
+        let purpose = LoopPurpose::Query {
+            results: &query.results,
+            order_by: wanted,
+            order_use: OrderUse::Sorting,
+            wants_sorted: false,
+            distinct: distinct.map(Grouping::wanted),
+            limit,
+            gathered: None,
         };
-        let mut loops = plan_loops(&question, &mut self.numbering)?;
+        let mut loops = self.query_loops(query, &[], purpose)?;
         let read = |expression: &BoundExpression| loops.read_entries(expression);
         let results = query.results.iter().map(read).collect::<Result<Vec<_>, _>>()?;
-        let mut order = Vec::with_capacity(order_by.len());
-        for term in order_by {
-            let value = match &term.value {
-                OrderedValue::Result(column) => OrderedValue::Result(*column),
-                OrderedValue::Expression(expression) => OrderedValue::Expression(read(expression)?),
-            };
-            order.push(ResultOrder { value, order: term.order.clone() });
-        }
+        let order = order_by.iter().map(|term| with_expression(term, read)).collect::<Result<Vec<_>, _>>()?;
         // What the loops see to alone is computed for no row, unless a sorter has to know where it changes.
         let is_sorted = loops.order.term_count < order.len();
         let compared: &[ResultOrder] = if is_sorted { &order } else { &[] };
         loops.settle_coverage(results.iter().chain(ordered_expressions(compared)));
 
-        let term_count = loops.order.term_count;
+        let distinct = distinct.map(|_| distinct_plan(&query.results, loops.order.distinction));
         let loops = loops.try_map(|expression| self.expression(expression))?;
         let results = self.expressions(&results)?;
-        if !is_sorted {
-            return Ok(CorePlan { loops, results, ordered_by: Vec::new(), sorted_by: Vec::new() });
-        }
-        let mut ordered_by = self.order(&order)?;
-        let sorted_by = ordered_by.split_off(term_count);
-        Ok(CorePlan { loops, results, ordered_by, sorted_by })
+        let mut ordered_by = self.order(compared)?;
+        let sorted_by = if is_sorted { ordered_by.split_off(loops.order.term_count) } else { Vec::new() };
+        Ok(CorePlan { rows: RowsPlan::Loops(loops), results, distinct, ordered_by, sorted_by })
+    }
+
+    /// The loops over the sources of a query. The conditions of its groups hold for the rows too.
+    pub(crate) fn query_loops(
+        &mut self,
+        query: &BoundQuery,
+        group_conditions: &[BoundExpression],
+        purpose: LoopPurpose<'_>,
+    ) -> Result<LoopPlan<BoundSelect>, PlanError> {
+        let sources = strengthen_joins(&query.sources, query.filter.as_ref())?;
+        let question = LoopQuestion {
+            sources: &sources,
+            filter: query.filter.as_ref(),
+            group_filter: GroupFilter { conditions: group_conditions, written_sources: &query.sources },
+            purpose,
+            estimates: self.estimates,
+            reverses_unordered_rows: self.planner_settings.reverses_unordered_rows,
+        };
+        plan_loops(&question, &mut self.numbering)
     }
 
     /// The terms a sorter orders by. SQLite keeps every one, also a constant and one that stands there twice.
-    fn order(&mut self, order_by: &[ResultOrder]) -> Result<Vec<ResultOrder<SelectPlan>>, PlanError> {
+    pub(crate) fn order(&mut self, order_by: &[ResultOrder]) -> Result<Vec<ResultOrder<SelectPlan>>, PlanError> {
         let mut planned = Vec::with_capacity(order_by.len());
         for term in order_by {
             let value = match &term.value {
                 OrderedValue::Result(column) => OrderedValue::Result(*column),
                 OrderedValue::Expression(expression) => OrderedValue::Expression(self.expression(expression)?),
             };
-            planned.push(ResultOrder { value, order: term.order.clone() });
+            planned.push(ResultOrder { value, order: term.order.clone(), is_collated: term.is_collated });
         }
         Ok(planned)
     }
 }
 
-fn ordered_expressions(order_by: &[ResultOrder]) -> impl Iterator<Item = &BoundExpression> + Clone {
+pub(crate) fn ordered_expressions(order_by: &[ResultOrder]) -> impl Iterator<Item = &BoundExpression> + Clone {
     order_by.iter().filter_map(|term| match &term.value {
         OrderedValue::Expression(expression) => Some(expression),
         OrderedValue::Result(_) => None,

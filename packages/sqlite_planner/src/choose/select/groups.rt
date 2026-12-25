@@ -1,0 +1,149 @@
+#![dialect(Rust)]
+
+//! A query with GROUP BY, or with a DISTINCT that is one. `tag-select-0810` in `select.c`.
+
+use rattlebell__sqlite_schema::{
+    BoundExpression, BoundExpressionKind, BoundQuery, ColumnIndex, OrderedValue, ResultOrder, SortTerm, SourceId,
+};
+
+use crate::access::{LoopPurpose, OrderUse};
+use crate::choose::select::calls::{distinct_argument, without_idle_order};
+use crate::choose::select::core::ordered_expressions;
+use crate::choose::select::gathered::GatheredColumns;
+use crate::choose::select::grouping::{distinct_plan, own_order, wanted_argument, Grouping};
+use crate::choose::select::having::GroupConditions;
+use crate::choose::Chooser;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::computed_row::{read_from, ExpressionPlace};
+use crate::plan::aggregate::{GroupsPlan, SortedRows};
+use crate::plan::loops::RowDistinction;
+use crate::plan::select::{CorePlan, RowsPlan};
+
+impl Chooser<'_> {
+    /// How the query gives a row for each group of `grouping`. Of a DISTINCT that is one, equal rows are a group.
+    pub(crate) fn grouped_core(
+        &mut self,
+        query: &BoundQuery,
+        grouping: &Grouping,
+        order_by: &[ResultOrder],
+    ) -> Result<CorePlan, PlanError> {
+        let is_for_distinct = query.group_by.is_empty();
+        let mut row = self.gathered_row()?;
+        let read = query.results.iter().map(|result| row.read(result, ExpressionPlace::VALUE));
+        let mut results = read.collect::<Result<Vec<_>, _>>()?;
+        let read = order_by.iter().map(|term| {
+            with_expression(term, |expression| row.read(expression, ExpressionPlace::VALUE))
+        });
+        let ordered = read.collect::<Result<Vec<_>, PlanError>>()?;
+        let conditions = GroupConditions::of(query, &grouping.terms)?;
+        let having = conditions.having.map(|having| row.read(&having, ExpressionPlace::CONDITION)).transpose()?;
+        row.check_arguments()?;
+
+        let argument = distinct_argument(&row.calls)?;
+        let argument = argument.map(|value| SortTerm { expression: value.clone(), order: own_order(value) });
+        let wanted = grouping.wanted();
+        let distinct = argument.as_ref().map(|term| wanted.iter().copied().chain([wanted_argument(term)]).collect());
+        let mut gathered: Vec<&BoundExpression> = grouping.terms.iter().map(|term| &term.term.expression).collect();
+        gathered.extend(query.having.iter().chain(ordered_expressions(order_by)));
+        let purpose = LoopPurpose::Query {
+            results: &query.results,
+            order_by: wanted,
+            order_use: if is_for_distinct { OrderUse::Distinction } else { OrderUse::Grouping },
+            wants_sorted: grouping.is_order,
+            distinct,
+            limit: None,
+            gathered: Some(gathered),
+        };
+        let mut loops = self.query_loops(query, &conditions.of_rows, purpose)?;
+
+        let of_terms = grouping.terms.iter().map(|term| loops.read_entries(&term.term.expression));
+        let terms = of_terms.collect::<Result<Vec<_>, _>>()?;
+        let of_calls = row.calls.iter().map(|call| loops.read_entries_for_group(&call.expression, call.place()));
+        let mut calls = of_calls.collect::<Result<Vec<_>, _>>()?;
+        let mut bare_columns = std::mem::take(&mut row.columns.values);
+        let is_sorted = loops.order.term_count < terms.len();
+        let sorted = if is_sorted {
+            // Whatever is computed from a row but the terms comes from what the sorter kept of it.
+            let mut sorted = GatheredColumns::behind(self.numbering.next_source()?, terms.clone());
+            bare_columns = bare_columns.iter().map(|column| sorted.read(column)).collect();
+            calls = calls.iter().map(|call| sorted.read_within(call)).collect::<Result<_, _>>()?;
+            loops.settle_coverage(sorted.values.iter());
+            let columns = self.expressions(sorted.values.get(terms.len()..).unwrap_or_default())?;
+            Some(SortedRows { source: sorted.source, columns, is_for_distinct })
+        } else {
+            let of_calls = calls.into_iter().zip(&row.calls);
+            let read = of_calls.map(|(read, call)| loops.read_entries_at(&without_idle_order(read), call.place()));
+            calls = read.collect::<Result<_, _>>()?;
+            loops.settle_coverage(terms.iter().chain(&bare_columns).chain(&calls));
+            None
+        };
+
+        let is_in_order = grouping.is_order && (is_sorted || loops.order.is_sorted);
+        let sorted_by = if is_in_order { Vec::new() } else { ordered };
+        let is_distinct = query.is_distinct && !is_for_distinct;
+        let keys = self.numbering.next_source()?;
+        let compared: &[ResultOrder] = if is_distinct { &[] } else { &sorted_by };
+        read_results_from_keys(query, grouping, compared, (keys, &mut results))?;
+
+        let group = self.gathered_plan(&loops, &row, (bare_columns, calls), having)?;
+        let mut planned_terms = Vec::with_capacity(terms.len());
+        for (term, expression) in grouping.terms.iter().zip(&terms) {
+            planned_terms.push(SortTerm { expression: self.expression(expression)?, order: term.term.order.clone() });
+        }
+        let rows = RowsPlan::Groups(Box::new(GroupsPlan { group, terms: planned_terms, keys, sorted }));
+        Ok(CorePlan {
+            rows,
+            results: self.expressions(&results)?,
+            distinct: is_distinct.then(|| distinct_plan(&query.results, RowDistinction::Unknown)),
+            ordered_by: Vec::new(),
+            sorted_by: self.order(&sorted_by)?,
+        })
+    }
+}
+
+/// The term with what `map` gives for the expression in it.
+pub(crate) fn with_expression(
+    term: &ResultOrder,
+    map: impl FnOnce(&BoundExpression) -> Result<BoundExpression, PlanError>,
+) -> Result<ResultOrder, PlanError> {
+    let value = match &term.value {
+        OrderedValue::Result(result) => OrderedValue::Result(*result),
+        OrderedValue::Expression(expression) => OrderedValue::Expression(map(expression)?),
+    };
+    Ok(ResultOrder { value, order: term.order.clone(), is_collated: term.is_collated })
+}
+
+/// Lets each result that is a term of GROUP BY read the value of the term in the row that began the group, which is not
+/// always the one that the bare columns are of. That does not go for a plain column, nor for a result that a sorter
+/// orders by, which SQLite computes on its own.
+fn read_results_from_keys(
+    query: &BoundQuery,
+    grouping: &Grouping,
+    sorted_by: &[ResultOrder],
+    (keys, results): (SourceId, &mut [BoundExpression]),
+) -> Result<(), PlanError> {
+    let mut open: Vec<bool> = query.results.iter().map(|result| !is_plain_column(result)).collect();
+    for term in sorted_by {
+        if let OrderedValue::Result(result) = term.value {
+            *open.get_mut(result.position()).ok_or(PlanErrorKind::Inconsistent)? = false;
+        }
+    }
+    for (place, term) in grouping.terms.iter().enumerate() {
+        let Some(result) = term.result.map(ColumnIndex::position) else { continue };
+        // Of two terms for one result the first one counts.
+        if std::mem::take(open.get_mut(result).ok_or(PlanErrorKind::Inconsistent)?) {
+            let read = results.get_mut(result).ok_or(PlanErrorKind::Inconsistent)?;
+            *read = read_from(read, keys, ColumnIndex::new(place));
+        }
+    }
+    Ok(())
+}
+
+/// Whether an expression is a column but for marks around it.
+fn is_plain_column(expression: &BoundExpression) -> bool {
+    let mut base = expression.without_marks();
+    while let BoundExpressionKind::IfMatched { value, .. } = &base.kind {
+        base = value.without_marks();
+    }
+    matches!(base.kind, BoundExpressionKind::Column(_))
+}

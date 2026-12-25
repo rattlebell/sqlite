@@ -1,0 +1,145 @@
+#![dialect(Rust)]
+
+//! What a query with an aggregate or with GROUP BY reads of the rows that it gathers.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rattlebell__sqlite_schema::{
+    BoundColumn, BoundExpression, BoundExpressionKind, ColumnIndex, Likeness, SourceId,
+};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::computed_row::{places_of_operands, read_from, ExpressionPlace};
+use crate::expression::definition::columns_of;
+use crate::expression::mapping::{map_parts, Mapped};
+
+/// Columns of the rows that stand in a row of their own, each of them once.
+pub(crate) struct GatheredColumns {
+    /// The number by which a column names that row.
+    pub(crate) source: SourceId,
+    /// What each column of it has the value of.
+    pub(crate) values: Vec<BoundExpression>,
+    /// Where each column of the rows stands in it.
+    places: BTreeMap<BoundColumn, ColumnIndex>,
+}
+
+/// The row that is left of gathered rows, while it becomes known what the query reads of it. `AggInfo` in
+/// `sqliteInt.h`.
+pub(crate) struct GatheredRow {
+    /// The columns that stand outside of a function.
+    pub(crate) columns: GatheredColumns,
+    /// The number by which a column names the row with the values of the functions.
+    pub(crate) functions: SourceId,
+    /// The calls of the functions, each of them once.
+    pub(crate) calls: Vec<GatheredCall>,
+    /// How many columns there may be, and how many calls, but for one more. `Limit::Columns`.
+    maximum: usize,
+}
+
+/// The call of a function over the rows.
+pub(crate) struct GatheredCall {
+    /// The call, an `Aggregate`.
+    pub(crate) expression: BoundExpression,
+    /// Whether a function around it asks for the subtype of its value. SQLite then takes it for another call.
+    pub(crate) needs_subtype: bool,
+}
+
+impl GatheredColumns {
+    /// A row that begins with these values.
+    pub(crate) fn behind(source: SourceId, values: Vec<BoundExpression>) -> GatheredColumns {
+        let mut places = BTreeMap::new();
+        for (place, value) in values.iter().enumerate() {
+            if let BoundExpressionKind::Column(column) = value.kind {
+                places.entry(column).or_insert(ColumnIndex::new(place));
+            }
+        }
+        GatheredColumns { source, values, places }
+    }
+
+    /// What reads a column of the rows here. `findOrCreateAggInfoColumn` in `expr.c`.
+    pub(crate) fn read(&mut self, column: &BoundExpression) -> BoundExpression {
+        let next = ColumnIndex::new(self.values.len());
+        let place = match column.kind {
+            BoundExpressionKind::Column(column) => *self.places.entry(column).or_insert(next),
+            // A value over a row that can be lacking stands here once for each place that reads it.
+            _ => next,
+        };
+        if place == next {
+            self.values.push(column.clone());
+        }
+        read_from(column, self.source, place)
+    }
+
+    /// The expression with each column of the rows read here.
+    pub(crate) fn read_within(&mut self, expression: &BoundExpression) -> Result<BoundExpression, PlanError> {
+        let map = |part: &BoundExpression, (): ()| {
+            if is_column(part) {
+                Mapped::Replaced(self.read(part))
+            } else {
+                Mapped::Kept(vec![(); part.operands().len()])
+            }
+        };
+        map_parts((expression, ()), map, |subquery| Ok(subquery.clone()))
+    }
+}
+
+impl GatheredRow {
+    pub(crate) fn new(columns: SourceId, functions: SourceId, maximum: usize) -> GatheredRow {
+        let columns = GatheredColumns::behind(columns, Vec::new());
+        GatheredRow { columns, functions, calls: Vec::new(), maximum }
+    }
+
+    /// The expression as it is computed from the row. `sqlite3ExprAnalyzeAggregates` in `expr.c`.
+    pub(crate) fn read(
+        &mut self,
+        expression: &BoundExpression,
+        place: ExpressionPlace,
+    ) -> Result<BoundExpression, PlanError> {
+        let map = |part: &BoundExpression, place: ExpressionPlace| {
+            if is_column(part) {
+                Mapped::Replaced(self.columns.read(part))
+            } else if matches!(part.kind, BoundExpressionKind::Aggregate(_)) {
+                Mapped::Replaced(self.read_call(part, place.needs_subtype))
+            } else {
+                Mapped::Kept(places_of_operands(part, place))
+            }
+        };
+        let read = map_parts((expression, place), map, |subquery| Ok(subquery.clone()))?;
+        self.check_count(self.columns.values.len())?;
+        self.check_count(self.calls.len())?;
+        Ok(read)
+    }
+
+    /// Checks how many columns there are with those that the functions read. `analyzeAggFuncArgs` in `select.c`.
+    pub(crate) fn check_arguments(&self) -> Result<(), PlanError> {
+        let of_calls = self.calls.iter().map(|call| &call.expression);
+        let columns: BTreeSet<_> = self.columns.values.iter().chain(of_calls).flat_map(columns_of).collect();
+        self.check_count(columns.len())
+    }
+
+    /// SQLite takes one more than it says.
+    fn check_count(&self, count: usize) -> Result<(), PlanError> {
+        if count > self.maximum.saturating_add(1) {
+            return Err(PlanErrorKind::TooManyAggregateTerms { maximum: self.maximum }.into());
+        }
+        Ok(())
+    }
+
+    fn read_call(&mut self, expression: &BoundExpression, needs_subtype: bool) -> BoundExpression {
+        let is_same = |call: &GatheredCall| {
+            call.needs_subtype == needs_subtype && call.expression.likeness(expression) == Likeness::Same
+        };
+        let found = self.calls.iter().position(is_same);
+        let place = found.unwrap_or(self.calls.len());
+        // Each one is compared with all others, so none comes behind the first one too many.
+        if found.is_none() && self.check_count(self.calls.len()).is_ok() {
+            self.calls.push(GatheredCall { expression: expression.clone(), needs_subtype });
+        }
+        read_from(expression, self.functions, ColumnIndex::new(place))
+    }
+}
+
+/// Whether an expression is a value of one row of the sources.
+fn is_column(expression: &BoundExpression) -> bool {
+    matches!(expression.kind, BoundExpressionKind::Column(_) | BoundExpressionKind::IfMatched { .. })
+}

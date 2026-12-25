@@ -1,31 +1,33 @@
 import { maybe, repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 import { collations } from '../values.mjs';
+import { writeAggregate } from './aggregates.mjs';
 import { writeCondition, writeSearched } from './conditions.mjs';
-import { takeFault, writeExpression, writeLiteral, writeRow } from './expressions.mjs';
+import { takeFault, writeDirection, writeExpression, writeLiteral, writeRow } from './expressions.mjs';
 import { collate, writeStoredValue } from './tables.mjs';
 
 // Statements made from a seed over a table of tables.mjs. A clause is a function that gets the random numbers and the
-// query so far, { scope, results }, and gives its text, or an empty one. A new clause is a function and its entry in
-// clauses, a new kind of statement one in statementKinds, or in changeKinds for one that changes the table.
+// query so far, and gives its text, or an empty one. A query is { scope, given, terms, results, isGathered }: scope is
+// that of the rows, given that of the results and of what stands behind them, and terms are those of GROUP BY. A new
+// clause is a function and its entry in clauses, a new kind of query one in queryKinds, a new kind of statement one in
+// statementKinds, or in changeKinds for one that changes the table.
 
 const MOST_RESULTS = 4;
 
-// { sql, name }: name is an alias, if it has one. Every third one can come from an index alone.
+// { expression, name }: name is an alias, if it has one. Every third one can come from an index alone.
 const buildResult = (random, scope, place) =>
 {
   const isSearched = random.pickBelow(3) === 0 && scope.columns.length > 0;
   const expression = isSearched ? writeSearched(random, scope) : writeExpression(random, scope);
-  const name = random.pickBelow(3) === 0 ? `r${place}` : null;
 
-  return { sql: name === null ? expression : `${expression} AS ${name}`, name: name };
+  return { expression: expression, name: random.pickBelow(3) === 0 ? `r${place}` : null };
 };
 
 const buildResults = (random, scope) =>
 {
-  if (scope.columns.length > 0 && random.pickBelow(6) === 0)
+  if (scope.table !== null && random.pickBelow(6) === 0)
   {
-    return [{ sql: random.pickFrom(['*', `${scope.table}.*`]), name: null }];
+    return [{ expression: random.pickFrom(['*', `${scope.table}.*`]), name: null }];
   }
 
   return Array.from({ length: 1 + random.pickBelow(MOST_RESULTS) }, (_, i) => buildResult(random, scope, i + 1));
@@ -49,7 +51,32 @@ const writeWhere = (random, query) =>
   return maybe(random, 2, () => ` WHERE ${writeCondition(random, query)}`);
 };
 
-const writeOrderTerm = (random, { scope, results }) =>
+// A term as it is, or by the number or the name of a result that is the same.
+const writeGroupTerm = (random, term, results) =>
+{
+  const place = results.findIndex((result) => result.expression === term);
+
+  if (place < 0)
+  {
+    return term;
+  }
+
+  return random.pickFrom([term, `${place + 1}`, results[place].name ?? term]);
+};
+
+const writeGroupBy = (random, { terms, results }) =>
+{
+  const written = terms.map((term) => writeGroupTerm(random, term, results));
+
+  return terms.length === 0 ? '' : ` GROUP BY ${written.join(', ')}`;
+};
+
+const writeHaving = (random, { isGathered, given }) =>
+{
+  return isGathered ? maybe(random, 3, () => ` HAVING ${writeCondition(random, { scope: given })}`) : '';
+};
+
+const writeOrderTerm = (random, { given: scope, results }) =>
 {
   const names = results.flatMap((result) => (result.name === null ? [] : [result.name]));
   const term = random.pickFrom([
@@ -60,12 +87,7 @@ const writeOrderTerm = (random, { scope, results }) =>
   ])();
   const collation = random.pickBelow(3) === 0 ? collate(random) : '';
 
-  return [
-    takeFault(random, scope, 30) ? '99' : term,
-    collation,
-    random.pickFrom(['', '', ' ASC', ' DESC', ' DESC']),
-    random.pickFrom(['', '', ' NULLS FIRST', ' NULLS LAST']),
-  ].join('');
+  return `${takeFault(random, scope, 30) ? '99' : term}${collation}${writeDirection(random)}`;
 };
 
 const writeOrderBy = (random, query) =>
@@ -104,16 +126,75 @@ const writeLimit = (random, { scope }) =>
   });
 };
 
-const clauses = [writeWhere, writeOrderBy, writeLimit];
+const clauses = [writeWhere, writeGroupBy, writeHaving, writeOrderBy, writeLimit];
+
+// What stands in several places of a query. It has no fault, since the package can name another place for that.
+const withoutFault = (scope) =>
+{
+  return { ...scope, statement: { hasFault: true } };
+};
+
+// The scope behind rows that are gathered, where a call stands as one more column. A few calls and terms are enough,
+// so that one stands in several places of the query.
+const gatherScope = (random, scope, terms) =>
+{
+  const calls = Array.from({ length: 1 + random.pickBelow(3) }, () => writeAggregate(random, withoutFault(scope)));
+
+  return { ...scope, columns: [...scope.columns, ...terms, ...calls], searched: [...terms, ...calls], calls: calls };
+};
+
+const buildPlainQuery = (random, scope) =>
+{
+  return { scope: scope, given: scope, terms: [], results: buildResults(random, scope), isGathered: false };
+};
+
+// The call that is always there makes the query one over all rows. Alone it can be read off one end of an index.
+const buildQueryOverAllRows = (random, scope) =>
+{
+  const given = gatherScope(random, scope, []);
+  const call = { expression: random.pickFrom(given.calls), name: null };
+  const others = random.pickBelow(2) === 0 ? [] : buildResults(random, given);
+
+  return { scope: scope, given: given, terms: [], results: [call, ...others], isGathered: true };
+};
+
+const writeGroupKey = (random, scope) =>
+{
+  const isSearched = scope.columns.length > 0 && random.pickBelow(4) > 0;
+
+  return isSearched ? writeSearched(random, scope) : writeExpression(random, scope, 1 + random.pickBelow(2));
+};
+
+const buildQueryOverGroups = (random, scope) =>
+{
+  const count = random.pickFrom([1, 1, 2, 2, 3]);
+  const terms = Array.from({ length: count }, () => writeGroupKey(random, withoutFault(scope)));
+  const given = gatherScope(random, scope, terms);
+
+  return { scope: scope, given: given, terms: terms, results: buildResults(random, given), isGathered: true };
+};
+
+// The kinds of queries with how often each is taken.
+const queryKinds = repeatByWeight([
+  [5, buildPlainQuery],
+  [2, buildQueryOverAllRows],
+  [3, buildQueryOverGroups],
+]);
+
+const writeResult = ({ expression, name }) =>
+{
+  return name === null ? expression : `${expression} AS ${name}`;
+};
 
 // A query over what from holds, whose columns are those of the scope.
 export const writeQuery = (random, scope, from) =>
 {
-  const query = { scope: scope, results: buildResults(random, scope) };
-  const results = query.results.map((result) => result.sql).join(', ');
+  const query = random.pickFrom(queryKinds)(random, scope);
+  const distinct = maybe(random, 4, () => 'DISTINCT ');
+  const results = query.results.map(writeResult).join(', ');
   const written = clauses.map((write) => write(random, query)).join('');
 
-  return `SELECT ${results}${from}${written}`;
+  return `SELECT ${distinct}${results}${from}${written}`;
 };
 
 const writeSelect = (random, scope) =>
@@ -123,7 +204,7 @@ const writeSelect = (random, scope) =>
 
 const withoutTable = (scope) =>
 {
-  return { ...scope, table: null, columns: [], keys: [] };
+  return { ...scope, table: null, columns: [], keys: [], searched: [], filters: [] };
 };
 
 // A constant without a collation, and by its || without the affinity of a CAST. No row with an IS is constant for

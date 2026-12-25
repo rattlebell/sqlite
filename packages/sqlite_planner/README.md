@@ -12,10 +12,11 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 
 This version plans a query over up to 64 stored tables, with every kind of join but RIGHT and FULL JOIN, by rowids, by
 indexes, and by the key of a table WITHOUT ROWID, as SQLite chooses, and what needs no table. More tables are the error
-`TooManyTables`. It plans INSERT, UPDATE, and DELETE over a stored table, with every index, constraint, and conflict
-clause, with its triggers, and with foreign keys and their actions where the connection enforces them. It plans every
-CREATE, DROP, and ALTER TABLE, REINDEX, VACUUM, and EXPLAIN of all these. Everything else is an `Err` of the kind
-`Unsupported`, which names what is missing: of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a
+`TooManyTables`. A query can gather its rows by aggregates, GROUP BY, HAVING, and DISTINCT. It plans INSERT, UPDATE, and
+DELETE over a stored table, with every index, constraint, and conflict clause, with its triggers, and with foreign keys
+and their actions where the connection enforces them. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, VACUUM, and
+EXPLAIN of all these. Everything else is an `Err` of the kind `Unsupported`, which names what is missing: of a query, a
+window, a compound, and a query within it, of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a
 virtual table as its target, and one whole statement, ANALYZE.
 
 ## Example
@@ -195,6 +196,9 @@ bound holds for the lines of an EXPLAIN, whose instructions each name the whole 
   LIKE or a GLOB with a fixed beginning is no such side, nor is an OR of comparisons that SQLite makes one IN or one
   comparison of. So `d LIKE 'y%' OR (json(d) AND c IS NULL)` can fail here alone. To look a value of such a side up
   among the expressions of the indexes, a statement compares 1,000,000 expressions at most, and past that it finds none.
+- **A constant that SQLite works out while it parses.** SQLite expects more rows where a column is equal to 0 or 1 than
+  for any other value, but not where that comes from `x IN ()` or `1 IS NULL` behind a plus or alone in a list, as in
+  `a IN ((x IN ()))`. Here it is a 0 or 1 like any other, so another way can be chosen over a small table.
 - **ALTER TABLE** finds what is wrong with a new text of the schema, such as an index over the column that goes, before
   it runs, as `sqlite_schema` says. SQLite finds it while it runs. Where ADD COLUMN computes a CHECK or a generated
   column for the rows that are there, and that fails, the statement ends with the message of the failure, such as
