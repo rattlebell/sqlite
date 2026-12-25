@@ -17,8 +17,8 @@ import {
 import { encodeStatement } from '../syntax/questions.mjs';
 import { reopenSession } from './sessions.mjs';
 
-// One file on which the package and a sqlite3 work in turns, each going on with what the other one left. That sqlite3 is
-// called the guest here.
+// One file on which the package and a sqlite3 work in turns, each going on with what the other one left. That sqlite3
+// is called the guest here.
 //
 // Beside the file stands a second one, on which two other sqlite3 take the same turns with the same statements, so it
 // shows what each turn has to leave:

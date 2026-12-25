@@ -150,7 +150,7 @@ const checkWalLock = async (bench, holder, other) =>
   await expectOutcome(holder.commit(), DONE, `the commit of ${holder.name}`);
   await expectKeptOut(holder, other, 'behind a commit');
 
-  // sqlite3 leaves the log where another program still holds a lock, so this also shows that a refused package has none.
+  // sqlite3 leaves the log where another program still holds a lock, so a refused package has none.
   await holder.finish();
   assert.ok(!existsSync(bench.walPath), `the log is gone behind ${holder.name}`);
   await expectOutcome(other.read(), '1', `what ${other.name} reads after the end`);
