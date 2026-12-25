@@ -14,9 +14,10 @@ This version plans a query over up to 64 stored tables, with every kind of join 
 indexes, and by the key of a table WITHOUT ROWID, as SQLite chooses, and what needs no table. More tables are the error
 `TooManyTables`. It plans INSERT, UPDATE, and DELETE over a stored table, with every index, constraint, and conflict
 clause, with its triggers, and with foreign keys and their actions where the connection enforces them. It plans every
-CREATE, DROP, and ALTER TABLE, REINDEX, VACUUM, and EXPLAIN of all these. Everything else is an `Err` of the kind
-`Unsupported`, which names what is missing: of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a
-virtual table as its target, and one whole statement, ANALYZE.
+CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE, VACUUM, and EXPLAIN of all these. ANALYZE writes `sqlite_stat1` alone,
+as a build of SQLite without `SQLITE_ENABLE_STAT4` does. Everything else is an `Err` of the kind `Unsupported`, which
+names what is missing: of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or a virtual table as its
+target.
 
 ## Example
 
@@ -54,7 +55,8 @@ assert_eq!(program.parameter_count(), 1);
   statements that read it, and `DatabaseStatistics::from_rows(&schema, &rows)` takes the rows of each of them, in the
   same order. `Statistics::replace` puts that in the place of what was known of the database, and `Statistics::detach`
   forgets it.
-- `PlannerSettings { reverses_unordered_rows }` is what `PRAGMA reverse_unordered_selects` sets.
+- `PlannerSettings { reverses_unordered_rows, analysis_limit }` is what `PRAGMA reverse_unordered_selects` and
+  `PRAGMA analysis_limit` set. An ANALYZE has the limit from the moment it is planned.
 - `PlanError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte that
   `sqlite3_error_offset` gives.
 
@@ -104,6 +106,7 @@ schema of every database anew, and put it into the catalog with `replace`:
 
 - behind each program of a CREATE, a DROP, or an ALTER TABLE that came to its end. It writes the next cookie, but one
   statement can change the temporary schema too, as ALTER TABLE does for a view there;
+- behind an ANALYZE that made `sqlite_stat1` in one of its databases, `StatisticsTable::New` in the bound statement;
 - behind a ROLLBACK or a ROLLBACK TO, and behind a failure that ended the transaction, if such a program ran in that
   transaction. The cookie does not show it: the next change writes the number that the lost one had;
 - where a program answers `SchemaChanged` before it did anything, since another connection changed the schema. Then
@@ -139,8 +142,21 @@ of the statement is that of its EXPLAIN.
   and `p5` are NULL. ATTACH and DETACH show the program of their values, VACUUM shows its programs in the order they
   run, and a PRAGMA gives no row.
 
-A connection reads the statistics with each schema it reads, and again behind ANALYZE, as SQLite does. Without them, or
-with those of an older schema, `plan` goes by the guesses of SQLite. A plan is right with any.
+A connection reads the statistics with each schema it reads, and again behind each ANALYZE, those of its databases, as
+SQLite does. Without them, or with those of an older schema, `plan` goes by the guesses of SQLite. A plan is right with
+any, so one that was made before an ANALYZE still runs. SQLite makes it anew, by `OP_Expire`, for the sake of a better
+way.
+
+`PRAGMA optimize` is a `Pragma` task, since it is a loop over statements of its own. Behind it SQLite goes through the
+tables of each database but the temporary one, or of the one that is named, and passes over those whose names begin with
+`sqlite_`. It runs `ANALYZE "database"."table"` for a table that has a row and an index without one in `sqlite_stat1`.
+It also does so for a table whose number of rows is 10 times as large as `sqlite_stat1` says, or a tenth of it, if a
+plan of the connection rested on its statistics, or if the mask has `0x10000`. A table that `sqlite_stat1` does not name
+counts as one of 1,048,576 rows there. No plan says here whether it did, so a
+connection can ask that of every table, as that mask does. Unless the mask lacks `0x10`, those statements run under an
+`analysis_limit` of 2000, or under that of the connection where it is from 1 to 1999. Over more than 100 trees the 2000
+become 200000 divided by their number, and at least 100. With `0x01` in the mask the PRAGMA gives the statements as its
+rows and runs none, and without `0x02` it does nothing. Without a mask it is `0xfffe`.
 
 A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
 ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
@@ -171,12 +187,17 @@ search for each parent and for the children of each key, and the call of each tr
 square of the number of indexes, and with the product of it and the number of keys and triggers. The changes of a
 statement and of all the triggers and actions that it sets off have 5,000,000 such parts at most, else
 `TooManyChangeParts`, which comes before any of them is written. The indexes that a statement fills count too, and so do
-the tables that a VACUUM copies. A part is a column of a row, a term of an entry, or an old column that a trigger reads,
-and a search or a scan has some for each column of the key, of the table, and of the index it reads. SQLite ends at
-250,000,000 instructions. What a statement repeats of the texts and BLOBs of the schema, such as a long DEFAULT for each
-index, each step of a trigger, and each foreign key that sets it, or a long name in each message and in the line of the
-plan for each table that is joined, has 250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`. The same
-bound holds for the lines of an EXPLAIN, whose instructions each name the whole key that they work with.
+the tables that a VACUUM copies, and the indexes that an ANALYZE counts, with 13 parts for each column of a key. A part
+is a column of a row, a term of an entry, or an old column that a trigger reads, and a search or a scan has some for
+each column of the key, of the table, and of the index it reads. SQLite ends at 250,000,000 instructions. What a
+statement repeats of the texts and BLOBs of the schema, such as a long DEFAULT for each index, each step of a trigger,
+and each foreign key that sets it, or a long name in each message and in the line of the plan for each table that is
+joined, has 250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`. The same bound holds for the lines of
+an EXPLAIN, whose instructions each name the whole key that they work with.
+
+An ANALYZE without a name writes every database but the temporary one, and a transaction of the machine writes one such
+database at most. So it fails with `a transaction cannot write several databases` while another one is attached. To name
+one, as in `ANALYZE main`, works.
 
 ## What differs from SQLite
 
@@ -217,6 +238,13 @@ bound holds for the lines of an EXPLAIN, whose instructions each name the whole 
 - **VACUUM of a database of the old schema format**, in which every index ascends, puts the rows of a table in anew
   where one of its indexes descends by its text. With a generated column in the table SQLite fails there, such as
   with `table vacuum_db92099c92c285b0.t has 1 columns but 2 values were supplied`. Here it works.
+- **ANALYZE** writes no `sqlite_stat4`, and where that table is there from another build, it deletes the rows as SQLite
+  without `SQLITE_ENABLE_STAT4` does. The order of its rows in `sqlite_stat1` can be another one where the connection
+  dropped a table before, as `sqlite_schema` says. Under `PRAGMA analysis_limit` SQLite can go round for ever in an
+  index whose entries are out of order. Here the statement then ends with `database disk image is malformed`.
+- **Statistics that go.** SQLite keeps the `sz=` of an index, and the number of rows of a table that has none in
+  `sqlite_stat1` any more, until it reads the schema again. Here both go as the statistics are read again, so behind a
+  second ANALYZE the two can choose other loops.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
   is the same. `notused` is 0, where SQLite shows the cost that it estimates for a loop.
 - **EXPLAIN of a PRAGMA** does nothing. SQLite sets some of them already as it prepares them, so

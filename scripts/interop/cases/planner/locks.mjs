@@ -22,7 +22,7 @@ const compareBehindLocks = async (bench) =>
 
   // BEGIN IMMEDIATE takes the lock of every database that is attached.
   await expectAnswer(holder, 'BEGIN IMMEDIATE;', '');
-  const changes = ['INSERT INTO t VALUES (4, 4)', 'UPDATE t SET b = b + 10', 'DELETE FROM t'];
+  const changes = ['INSERT INTO t VALUES (4, 4)', 'UPDATE t SET b = b + 10', 'DELETE FROM t', 'ANALYZE'];
   await compareAll([...changes, 'BEGIN IMMEDIATE', 'SELECT * FROM t', ...changes]);
   await expectAnswer(holder, 'COMMIT;', '');
   await compareAll(['INSERT INTO t VALUES (4, 4)', 'SELECT * FROM t']);
@@ -33,6 +33,13 @@ const compareBehindLocks = async (bench) =>
   await compareAll(['COMMIT', 'COMMIT', 'INSERT INTO t VALUES (5, 5)', 'SELECT * FROM t']);
   await expectAnswer(holder, 'COMMIT;', '');
   await compareAll(['COMMIT', 'SELECT * FROM t']);
+
+  // Behind a reader ANALYZE writes its rows, but cannot commit them.
+  const statistics = 'SELECT rowid, * FROM sqlite_stat1';
+  await expectAnswer(holder, 'BEGIN; SELECT count(*) FROM main.t; SELECT count(*) FROM package.t;', '3\n3');
+  await compareAll(['ANALYZE', statistics]);
+  await expectAnswer(holder, 'COMMIT;', '');
+  await compareAll(['ANALYZE', statistics]);
 
   expectNoDifferences([...differences, ...(await findDamage(session))]);
 };
