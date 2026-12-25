@@ -4,10 +4,12 @@
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::BoundTable;
-use rattlebell__sqlite_vm::{Direction, Instruction, JoinCursor, Label, Register, Root, TableSource, TreeCursor};
+use rattlebell__sqlite_vm::{
+    Condition, Direction, Instruction, JoinCursor, Label, Register, Root, SubroutineId, TableSource, TreeCursor,
+};
 
 use crate::error::{PlanError, PlanErrorKind};
-use crate::plan::loops::{AccessPath, LevelPlan};
+use crate::plan::loops::{AccessPath, LevelPlan, RowCheck};
 use crate::plan::select::SelectPlan;
 use crate::write::expression::Jump;
 use crate::write::key::{tree_of_index, TableRoots};
@@ -21,7 +23,8 @@ pub(crate) struct OpenLevel {
     pub(crate) next_row: Label,
     /// Behind the last row for the values that the lists of IN have right now.
     pub(crate) next_value: Label,
-    /// Behind the last value of the lists. A LEFT JOIN without a match goes on from there with a row of NULLs.
+    /// Behind the last value of the lists, where the next values of the skipped columns come, if there are any. A LEFT
+    /// JOIN without a match goes on from behind that with a row of NULLs.
     pub(crate) done: Label,
     /// Where the next row of an outer loop is, if the key finds nothing before that one has moved. `LevelPlan::missed`.
     pub(crate) outer_next_row: Option<Label>,
@@ -32,8 +35,34 @@ pub(crate) struct OpenLevel {
     pub(crate) direction: Direction,
     /// What goes on to the next row, or `None` where there is one at most.
     pub(crate) step: Option<LoopStep>,
+    pub(crate) second_pass: Option<SecondPass>,
     /// The lists of IN that the loop goes over, from the outside in.
     pub(crate) lists: Vec<OpenList>,
+    /// The way through the columns of the key that it skips, around those lists.
+    pub(crate) skip: Option<OpenSkip>,
+    /// The pass over BLOBs, if the loop goes between the bounds of a pattern.
+    pub(crate) blob_pass: Option<BlobPass>,
+    /// What the loop shares with that around it, if it is the one for the side of an OR.
+    pub(crate) shared: Option<SharedRow>,
+    /// What the work on a row is, if the loops for the sides of an OR call it.
+    pub(crate) work: Option<SubroutineId>,
+}
+
+/// What the loops for the sides of an OR share.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SharedRow {
+    /// The cursor on the rows of the table, which each of them moves.
+    pub(crate) rows: TreeCursor,
+    /// Whether a LEFT JOIN joins the source.
+    pub(crate) is_left_join: bool,
+}
+
+/// A loop over the values of the first columns of an index.
+pub(crate) struct OpenSkip {
+    /// In front of the step to the next values.
+    pub(crate) next_values: Label,
+    /// Behind the last ones.
+    pub(crate) done: Label,
 }
 
 /// What a LEFT JOIN needs to go on once with a row of NULLs where no row matches.
@@ -51,10 +80,10 @@ pub(crate) struct LoopStep {
     pub(crate) cursor: TreeCursor,
     /// The first instruction for a row.
     pub(crate) each_row: Label,
-    pub(crate) second_pass: Option<SecondPass>,
 }
 
-/// The way through the entries that the first pass has left out, since NULLs come at the other end.
+/// The way through the entries that the first pass has left out, since NULLs come at the other end, or since a pattern
+/// has its bounds once as texts and once as BLOBs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SecondPass {
     /// 1 in the first pass and 0 in the second one.
@@ -65,6 +94,27 @@ pub(crate) struct SecondPass {
     pub(crate) start: Label,
 }
 
+/// Which of the two passes between the bounds of a pattern goes over BLOBs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BlobPass {
+    /// `SecondPass::passes_left`.
+    pub(crate) passes_left: Register,
+    /// Whether it is the first one.
+    pub(crate) is_first: bool,
+}
+
+impl BlobPass {
+    /// What holds in the other pass.
+    pub(crate) fn is_over_texts(self) -> Condition {
+        let BlobPass { passes_left: register, is_first } = self;
+        if is_first {
+            Condition::IsFalse { register, if_null: false }
+        } else {
+            Condition::IsTrue { register, if_null: false }
+        }
+    }
+}
+
 impl RoutineWriter<'_> {
     /// Goes to the first row and checks what has to hold for it, inside of the loops of `outer`.
     /// `sqlite3WhereCodeOneLoopStart` in `wherecode.c`.
@@ -72,8 +122,12 @@ impl RoutineWriter<'_> {
         &mut self,
         level: &LevelPlan<SelectPlan>,
         outer: &[OpenLevel],
+        shared: Option<SharedRow>,
     ) -> Result<OpenLevel, PlanError> {
-        self.note_level(level)?;
+        // The line of a side comes behind those of the queries in its conditions.
+        if shared.is_none() {
+            self.note_level(level, level.left_join.is_some())?;
+        }
         let done = self.code.label();
         // A LEFT JOIN has its row of NULLs, whatever the loops in it find.
         let outer_done = outer.last().filter(|_| level.left_join.is_none()).map(|around| around.no_rows);
@@ -87,7 +141,12 @@ impl RoutineWriter<'_> {
             left_join,
             direction: if level.is_backward { Direction::Backwards } else { Direction::Forwards },
             step: None,
+            second_pass: None,
             lists: Vec::new(),
+            skip: None,
+            blob_pass: None,
+            shared,
+            work: None,
         };
         if level.left_join.is_some() {
             self.within_outer_join(|writer| writer.find_row(level, &mut open))?;
@@ -113,9 +172,20 @@ impl RoutineWriter<'_> {
                 self.begin_rowid_range(level, [lower.as_ref(), upper.as_ref()], open)?;
             }
             AccessPath::Index(path) => self.begin_entries(level, path, open)?,
+            AccessPath::Sides(path) => self.begin_sides(level, path, open)?,
         }
-        for check in &level.checks {
-            self.jump(check, Jump::unless_true(open.next_row))?;
+        self.hold_to(&level.checks, open)
+    }
+
+    /// Goes on with the next row where one of the conditions does not hold.
+    pub(crate) fn hold_to(&mut self, checks: &[RowCheck<SelectPlan>], open: &OpenLevel) -> Result<(), PlanError> {
+        for RowCheck { condition, is_for_blobs } in checks {
+            let checked = self.code.label();
+            if let Some(blob_pass) = open.blob_pass.filter(|_| *is_for_blobs) {
+                self.code.push(Instruction::JumpIf { condition: blob_pass.is_over_texts(), to: checked });
+            }
+            self.jump(condition, Jump::unless_true(open.next_row))?;
+            self.code.place(checked);
         }
         Ok(())
     }
@@ -129,12 +199,15 @@ impl RoutineWriter<'_> {
     /// Goes on with the next row, if there is one. `sqlite3WhereEnd` in `where.c`.
     pub(crate) fn end_level(&mut self, level: OpenLevel) {
         self.code.place(level.next_row);
-        if let Some(LoopStep { cursor, each_row, second_pass }) = level.step {
+        if let Some(subroutine) = level.work {
+            self.code.push(Instruction::Return { subroutine });
+        }
+        if let Some(LoopStep { cursor, each_row }) = level.step {
             self.code.push(Instruction::Step { cursor, direction: level.direction, to: each_row });
-            if let Some(SecondPass { passes_left, next_pass, start }) = second_pass {
-                self.code.place(next_pass);
-                self.code.push(Instruction::DecrementJumpIfZero { register: passes_left, to: start });
-            }
+        }
+        if let Some(SecondPass { passes_left, next_pass, start }) = level.second_pass {
+            self.code.place(next_pass);
+            self.code.push(Instruction::DecrementJumpIfZero { register: passes_left, to: start });
         }
         self.code.place(level.next_value);
         let list_cursors: Vec<JoinCursor> = level.lists.iter().map(|list| list.values.into()).collect();
@@ -142,21 +215,42 @@ impl RoutineWriter<'_> {
             self.end_list(list);
         }
         self.code.place(level.done);
+        if let Some(OpenSkip { next_values, done }) = level.skip {
+            self.code.push(Instruction::Jump { to: next_values });
+            self.code.place(done);
+        }
         if let Some(join) = level.left_join {
-            self.end_left_join(join, list_cursors);
+            self.end_left_join(join, list_cursors, level.work);
         }
     }
 
     /// Goes on with a row of NULLs if there was no row. No cursor has a further row then: the lists are left in the
     /// middle where a value behind them is NULL.
-    fn end_left_join(&mut self, OpenLeftJoin { has_row, with_row, cursors }: OpenLeftJoin, lists: Vec<JoinCursor>) {
+    fn end_left_join(
+        &mut self,
+        OpenLeftJoin { has_row, with_row, cursors }: OpenLeftJoin,
+        lists: Vec<JoinCursor>,
+        work: Option<SubroutineId>,
+    ) {
         let done = self.code.label();
         self.code.push(Instruction::JumpIfPositive { register: has_row, subtract: 0, to: done });
         for cursor in cursors.into_iter().chain(lists) {
             self.code.push(Instruction::SetNullRow { cursor });
         }
-        self.code.push(Instruction::Jump { to: with_row });
+        self.code.push(match work {
+            Some(subroutine) => Instruction::Gosub { subroutine, to: with_row },
+            None => Instruction::Jump { to: with_row },
+        });
         self.code.place(done);
+    }
+
+    /// The cursor on the rows of the table that a loop goes over.
+    pub(crate) fn rows_of(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        open: &OpenLevel,
+    ) -> Result<TreeCursor, PlanError> {
+        open.shared.map_or_else(|| self.cursor_on(&level.table), |shared| Ok(shared.rows))
     }
 
     /// A cursor on the tree of a table. `sqlite3OpenTable` in `insert.c`.

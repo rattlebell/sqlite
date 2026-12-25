@@ -69,29 +69,66 @@ const writeRowSearch = (random, scope, writeValue) =>
   return `${searched} ${random.pickFrom(rowComparisons)} ${writeRow(count, () => writeValue())}`;
 };
 
+const exchangedOperators = { '=': '=', '<': '>', '<=': '>=', '>': '<', '>=': '<=' };
+
+// The same with half of the comparisons of a column and a digit the other way round.
+const exchangeSides = (random, sql) =>
+{
+  const column = String.raw`(?:\w+\.)?(?:"d e"|[a-z]\w*)`;
+  const comparison = new RegExp(String.raw`(${column}|\b\d) ([<>]=?|=) (${column}|\d\b)`, 'gu');
+
+  return sql.replaceAll(comparison, (whole, left, operator, right) =>
+    (random.pickBelow(2) === 0 ? whole : `${right} ${exchangedOperators[operator]} ${left}`));
+};
+
 // What a partial index asks for, so that it can serve.
 const writeFilter = (random, scope, writeValue) =>
 {
-  return scope.filters.length === 0 ? writeComparison(random, scope, writeValue) : random.pickFrom(scope.filters);
+  return scope.filters.length === 0
+    ? writeComparison(random, scope, writeValue)
+    : exchangeSides(random, random.pickFrom(scope.filters));
 };
 
 // A value that is a condition by itself, such as one that an index holds.
 const writeTruthTest = (random, scope) =>
 {
-  return `${random.pickFrom(['', 'NOT '])}${writeSearched(random, scope)}`;
+  return `${random.pickFrom(['', 'NOT '])}${exchangeSides(random, writeSearched(random, scope))}`;
 };
 
-// They begin with a wildcard, so that no range of an index serves them, but their length counts.
-const likePatterns = ["'%'", "'%1%'", "'_a%'", "'%integer'", "'%abcdefgh'"];
-const globPatterns = ["'*'", "'*1*'", "'[a-c]*'", "'[^a][b][c][d][e]'", "'[]]*'", "'*abcdefgh'"];
+// Those of openPatterns begin with a wildcard, so that no range of an index serves them, but their length counts.
+const patternOperators = [
+  { name: 'like', anyText: '%', anyCharacter: '_', openPatterns: ['%', '%1%', '_a%', '%integer', '%abcdefgh'] },
+  {
+    name: 'glob',
+    anyText: '*',
+    anyCharacter: '?',
+    openPatterns: ['*', '*1*', '[a-c]*', '[^a][b][c][d][e]', '[]]*', '*abcdefgh'],
+  },
+];
+
+// Some of these beginnings fit the values of the tables.
+const writePatternWithBeginning = (random, { anyText, anyCharacter }) =>
+{
+  const beginning = random.pickFrom(['a', 'A', 'b', 'aB', 'é', 'int', 'te', '1', '1x', '-', 'i', '@', '']);
+  const end = random.pickFrom([anyText, anyText, anyText, `${anyCharacter}${anyText}`, `${anyText}a`, 'b']);
+
+  return `${beginning}${end}`;
+};
 
 const writePatternTest = (random, scope) =>
 {
   const value = writeSearched(random, scope);
-  const [name, patterns] = random.pickFrom([['like', likePatterns], ['glob', globPatterns]]);
-  const pattern = random.pickFrom(patterns);
+  const operator = random.pickFrom(patternOperators);
+  const isOpen = random.pickBelow(3) === 0;
+  const pattern = isOpen ? random.pickFrom(operator.openPatterns) : writePatternWithBeginning(random, operator);
+  const word = operator.name.toUpperCase();
 
-  return random.pickFrom([`${value} ${name.toUpperCase()} ${pattern}`, `${name}(${pattern}, ${value})`]);
+  return random.pickFrom([
+    `${value} ${word} '${pattern}'`,
+    `${value} ${word} '${pattern}'`,
+    `${value} NOT ${word} '${pattern}'`,
+    `${operator.name}('${pattern}', ${value})`,
+  ]);
 };
 
 const searches = [
@@ -102,7 +139,7 @@ const searches = [
   [1, writeRowSearch],
   [2, writeFilter],
   [1, writeTruthTest],
-  [1, writePatternTest],
+  [3, writePatternTest],
 ];
 
 const weightedSearches = repeatByWeight(searches);
@@ -113,20 +150,40 @@ export const writeSearchTerm = (random, scope, writeValue) =>
   return random.pickFrom(weightedSearches)(random, scope, writeValue);
 };
 
-// Left out until the planner takes several loops for OR, and a range for LIKE and GLOB: behind a plus, SQLite does not
-// look into a term.
-const servesLaterLoops = (term) => / OR |LIKE|GLOB|like\(|glob\(/u.test(term);
+const writeSearch = (random, scope) => writeSearchTerm(random, scope, () => writeSought(random, scope));
+
+// A side of an OR: a search as a rule, at times beside another term, which can hold an OR again.
+const writeSide = (random, scope) =>
+{
+  return random.pickFrom([
+    () => writeSearch(random, scope),
+    () => writeSearch(random, scope),
+    () => writeSearch(random, scope),
+    () => `(${writeSearch(random, scope)} AND ${writeTerm(random, scope)})`,
+  ])();
+};
+
+// Several comparisons of one value come together often, since SQLite makes one term of them where it can.
+const writeAlternatives = (random, scope) =>
+{
+  const count = 2 + random.pickBelow(2);
+  const value = writeSearched(random, scope);
+  const writeOfValue = () => `${value} ${random.pickFrom(comparisons)} ${writeSought(random, scope)}`;
+  const write = random.pickBelow(3) === 0 ? writeOfValue : () => writeSide(random, scope);
+
+  return Array.from({ length: count }, write).join(' OR ');
+};
 
 const writeTerm = (random, scope) =>
 {
-  if (scope.columns.length > 0 && random.pickBelow(2) === 0)
+  if (scope.columns.length === 0 || random.pickBelow(2) === 0)
   {
-    return `(${writeSearchTerm(random, scope, () => writeSought(random, scope))})`;
+    return `(${writeExpression(random, scope)})`;
   }
 
-  const term = writeExpression(random, scope);
+  const write = random.pickBelow(4) === 0 ? writeAlternatives : writeSearch;
 
-  return servesLaterLoops(term) ? `+(${term})` : `(${term})`;
+  return `(${write(random, scope)})`;
 };
 
 export const writeCondition = (random, { scope }) =>
