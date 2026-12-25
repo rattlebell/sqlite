@@ -1,0 +1,137 @@
+#![dialect(Rust)]
+
+//! What fills the new database of VACUUM. `sqlite3RunVacuum` in `vacuum.c`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::SchemaFormat;
+use rattlebell__sqlite_schema::{
+    BoundColumn, BoundCore, BoundExpression, BoundExpressionKind, BoundInsert, BoundQuery, BoundResultColumn,
+    BoundSelect, BoundSource, BoundSourceKind, BoundTable, ChangeTarget, ColumnIndex, DataWork, DatabaseChange,
+    IndexChoice, IndexPosition, InsertedRows, InsertedValue, RowEffects, RowField, RowReference, SourceName,
+    ValuePosition,
+};
+use rattlebell__sqlite_syntax::JoinKind;
+use rattlebell__sqlite_vm::DatabaseId;
+
+use crate::choose::Chooser;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::change::{CopiedRowids, InsertPlan, InsertWork, TableCopy};
+use crate::plan::upkeep::{CopiedTablePlan, DatabaseChangePlan, DatabaseCopyPlan, SchemaStep};
+
+impl Chooser<'_> {
+    /// `copy` is the change that makes the new database. `keeps_rowids` is said of VACUUM INTO.
+    pub(crate) fn database_copy(
+        &mut self,
+        source: DatabaseId,
+        copy: &DatabaseChange,
+        keeps_rowids: bool,
+    ) -> Result<DatabaseCopyPlan, PlanError> {
+        let schema_cookie = self.catalog.schema(source).ok_or(PlanErrorKind::Inconsistent)?.header().cookie;
+        let mut steps = self.schema_steps(copy)?;
+        if copy.format.is_none() {
+            // The first table chooses the format, also behind this. A new header has the newest one from the start.
+            let undecided = SchemaFormat::new(0).map_err(|_| PlanErrorKind::Inconsistent)?;
+            steps.push(SchemaStep::WriteFormat(undecided));
+        }
+        let schema = DatabaseChangePlan { database: copy.database, steps };
+        let mut tables = Vec::with_capacity(copy.work.len());
+        for work in &copy.work {
+            let DataWork::CopyTable { table, tree, indexes, reordered } = work else {
+                return Err(PlanErrorKind::Inconsistent.into());
+            };
+            let insert = match reordered {
+                Some(target) => self.reordering_insert(table, target)?,
+                None => copying_insert(table, copy.database, keeps_rowids),
+            };
+            tables.push(CopiedTablePlan { insert, tree: *tree, indexes: indexes.clone() });
+        }
+        Ok(DatabaseCopyPlan { source, schema_cookie, schema, tables })
+    }
+
+    /// `INSERT INTO target SELECT * FROM source`, row by row, since an index of the target has another order. A
+    /// generated column is computed anew, where the statement of SQLite gives it a value and fails.
+    fn reordering_insert(
+        &mut self,
+        source: &Arc<BoundTable>,
+        target: &Arc<BoundTable>,
+    ) -> Result<InsertPlan, PlanError> {
+        let id = self.numbering.next_source()?;
+        let mut results = Vec::with_capacity(source.columns.len());
+        let mut columns = Vec::with_capacity(source.columns.len());
+        let mut values = Vec::with_capacity(source.columns.len());
+        let mut named_columns = Vec::with_capacity(source.columns.len());
+        for (place, column) in source.table.columns.iter().enumerate() {
+            if column.is_generated() {
+                values.push(InsertedValue::Generated);
+                continue;
+            }
+            values.push(InsertedValue::Given(ValuePosition::new(results.len())));
+            let index = ColumnIndex::new(place);
+            let field = RowField::of(&source.table, index);
+            if field != RowField::Rowid {
+                named_columns.push(index);
+            }
+            let read = BoundColumn { row: RowReference::Source(id), field };
+            results.push(BoundExpression::plain(BoundExpressionKind::Column(read)));
+            let name = column.name.clone();
+            columns.push(BoundResultColumn { name, declared_type: None, affinity: None, collation: None });
+        }
+        let query = BoundQuery {
+            id: self.numbering.next_query()?,
+            is_distinct: false,
+            sources: vec![BoundSource {
+                id,
+                name: SourceName::of(&source.table.name),
+                kind: BoundSourceKind::Table { table: Arc::clone(source), index: IndexChoice::Any },
+                join: JoinKind::Inner,
+                conditions: Vec::new(),
+                named_columns,
+            }],
+            results,
+            filter: None,
+            group_by: Vec::new(),
+            having: None,
+            is_aggregate: false,
+        };
+        let select = BoundSelect {
+            columns,
+            first: BoundCore::Query(Arc::new(query)),
+            compounds: Vec::new(),
+            compound_collations: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            recursion: None,
+        };
+        let insert = BoundInsert {
+            target: ChangeTarget::Table(Arc::clone(target)),
+            source: self.numbering.next_source()?,
+            rows: InsertedRows::Query(Arc::new(select)),
+            transfer: None,
+            is_alone: false,
+            values,
+            rowid: None,
+            conflict: None,
+            upserts: Vec::new(),
+            effects: RowEffects::default(),
+            replaced: RowEffects::default(),
+            returning: None,
+        };
+        self.insert(&insert)
+    }
+}
+
+/// The copy of each entry of a table and of its indexes as it is. Without INTO the rows get new rowids where neither a
+/// column nor an index holds the old ones. `xferOptimization` in `insert.c`.
+fn copying_insert(table: &Arc<BoundTable>, database: DatabaseId, keeps_rowids: bool) -> InsertPlan {
+    let definition = &table.table;
+    let is_nameless = definition.rowid_alias().is_none() && definition.indexes.is_empty();
+    let rowids = if is_nameless && !keeps_rowids { CopiedRowids::Chosen } else { CopiedRowids::Kept };
+    let copy = TableCopy {
+        source: Arc::clone(table),
+        rowids: definition.has_rowid().then_some(rowids),
+        indexes: (0..table.indexes.len()).map(IndexPosition::new).collect(),
+    };
+    let target = Arc::new(BoundTable { database, ..BoundTable::clone(table) });
+    InsertPlan { target, sequences: None, work: InsertWork::Copy(copy) }
+}
