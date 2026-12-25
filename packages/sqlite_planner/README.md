@@ -62,7 +62,7 @@ A program changes databases. What changes the connection is a `ConnectionTask`:
   out of the `Catalog` with `detach`.
 - `Pragma { database, name, value }`: read or set what the PRAGMA names. `read_schema_pragma` of `sqlite_schema` answers
   those that only read the schema.
-- `Vacuum { database, file, new_database, copy }`: write the database anew, as below.
+- `Vacuum { database, file, new_database, begin, copy }`: write the database anew, as below.
 
 A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it gives:
 
@@ -76,8 +76,9 @@ A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it
    of the connection, which has to be decided here: the header of a new database always names one, where SQLite leaves
    the field 0 that no table has set yet. Give the new database to the machine under the id `new_database`, by
    `Machine::attach_copy`.
-4. Run `copy` within a BEGIN of your own. The program locks the old database for itself, or only reads it with INTO, and
-   answers `SchemaChanged` before it did anything where the schema moved. Then begin at the first step with a new plan.
+4. Run `begin`. It begins the transaction and locks the old database for this connection alone, or only reads it with
+   INTO. Where the schema moved, it answers `SchemaChanged` before it did anything: then close the new database, and go
+   back to the first step with a new plan. Else run `copy`.
 5. Without INTO, put the pages of the new database in the place of the old ones and count the change counter up, before
    the transaction ends and its lock with it. That is `sqlite3BtreeCopyFile`, which no package below offers yet. A
    connection without it can carry out VACUUM INTO alone: a file that is exchanged behind the transaction leaves a gap
@@ -112,8 +113,8 @@ of the statement is that of its EXPLAIN.
   `detail`. A task has none.
 - `EXPLAIN` gives a row for each line of `Program::explain`. `addr` is the address within the routine, `opcode` the name
   of the instruction, `p4` its operands, or NULL without any, and `comment` the name of the routine. `p1`, `p2`, `p3`,
-  and `p5` are NULL. ATTACH and DETACH show the program of their values, VACUUM shows that of the name behind INTO and
-  then the one that copies, and a PRAGMA gives no row.
+  and `p5` are NULL. ATTACH and DETACH show the program of their values, VACUUM shows its programs in the order they
+  run, and a PRAGMA gives no row.
 
 A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
 ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
