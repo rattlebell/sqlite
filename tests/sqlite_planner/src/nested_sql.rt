@@ -35,6 +35,7 @@ pub fn run() {
     check_a_table_that_reads_itself_as_it_is_connected();
     check_a_table_connected_by_a_module();
     check_a_lock_on_another_database();
+    check_a_commit_into_a_database_that_nobody_names();
     check_a_trigger_that_comes_back();
     check_an_undone_creation_within_a_statement();
     check_a_change_beside_a_text_on_a_row();
@@ -196,9 +197,14 @@ fn check_a_refused_creation() {
 
 /// The text of a module is compiled for the schema as it is by now, though the statement around names none of it.
 fn check_a_change_by_another_connection() {
-    let (mut connection, _) = connection_with_cards(TextEncoding::Utf8);
+    let (mut connection, cards) = connection_with_cards(TextEncoding::Utf8);
     connection.rows("CREATE VIRTUAL TABLE a USING cards(one)");
     let (mut other, _) = connection_beside(&connection);
+    // Under the old schema this text is refused, and those over `a_rows` below are taken.
+    other.rows("CREATE TABLE t(x)");
+    cards.journal.plan("a change", |host| run_sql(host, "INSERT INTO t VALUES (1)", Vec::new()).map(drop));
+    change(&mut connection, "a", |routine| VirtualChange::Delete { key: load_one(routine, integer(9)) }).unwrap();
+    assert_eq!(other.rows("SELECT * FROM t"), [[integer(1)]]);
     other.rows("CREATE UNIQUE INDEX i ON a_rows(text)");
     insert(&mut connection, "a", "two").unwrap();
     // The first text wrote its entry into the index, else the second one would find none.
@@ -214,7 +220,7 @@ fn check_a_table_that_another_connection_made() {
     assert_eq!(others_cards.journal.take_calls(), Vec::<String>::new());
     assert_eq!(scan(&mut other, "a"), [card(1, "one")]);
     insert(&mut other, "A", "three").unwrap();
-    assert_eq!(others_cards.journal.take_calls(), ["a connect", "a change"]);
+    assert_eq!(others_cards.journal.take_calls(), ["a connect", "a change", "a changed"]);
     other.rows("DROP TABLE b");
     assert_eq!(others_cards.journal.take_calls(), ["b connect"]);
 
@@ -360,7 +366,8 @@ fn check_a_table_connected_by_a_module() {
         });
         insert(&mut other, "a", value).unwrap();
     }
-    assert_eq!(cards.journal.take_calls(), ["a connect", "a change", "b connect", "a change"]);
+    let calls = ["a connect", "a change", "b connect", "a changed", "a change", "a changed"];
+    assert_eq!(cards.journal.take_calls(), calls);
     assert_eq!(scan(&mut other, "a"), [card(1, "two"), card(2, "three")]);
 }
 
@@ -387,10 +394,32 @@ fn check_a_lock_on_another_database() {
     // What was passed over is read once a statement names it.
     other.rows("CREATE TABLE s(x); COMMIT");
     assert!(connection.rows("SELECT * FROM side.s").is_empty());
-    // Only a lock is passed over. This connection reads every schema again, so it finds damage where SQLite, which
-    // reads that of the change alone, does not look.
+    // Only a lock is passed over. This connection reads the whole schema again that it changed, so it finds damage
+    // where SQLite, which reads the new rows alone, does not look.
     other.rows("PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = 'CREATE' WHERE name = 's'");
-    assert!(connection.failure("CREATE TABLE y(x)").1.starts_with("malformed database schema"));
+    connection.rows("CREATE TABLE y(x)");
+    assert!(connection.failure("CREATE TABLE side.y(x)").1.starts_with("malformed database schema"));
+}
+
+/// A transaction begun by hand holds no lock on a database that none of its statements names.
+fn check_a_commit_into_a_database_that_nobody_names() {
+    let (mut first, _) = connection_with_cards(TextEncoding::Utf8);
+    first.rows("CREATE VIRTUAL TABLE a USING cards; ATTACH '/side' AS side; CREATE TABLE side.t(x)");
+    let mut other = first.open_beside("/side", first.encoding());
+    // The second connection connects the table behind its BEGIN.
+    let (mut second, cards) = connection_beside(&first);
+    second.rows("ATTACH '/side' AS side");
+    for connection in [&mut first, &mut second] {
+        connection.rows("BEGIN");
+        insert(connection, "a", "one").unwrap();
+        other.rows("INSERT INTO t VALUES (1)");
+        connection.rows("COMMIT");
+    }
+    assert_eq!(cards.journal.take_calls(), ["a connect", "a change", "a changed"]);
+    first.rows("BEGIN; CREATE TABLE u(x)");
+    other.rows("INSERT INTO t VALUES (1)");
+    first.rows("COMMIT");
+    assert_eq!(first.rows("SELECT * FROM side.t"), [[integer(1)], [integer(1)], [integer(1)]]);
 }
 
 /// A trigger that a file has on a shadow table cannot reach the virtual table by it. `sqlite3LocateTableItem` in
@@ -425,25 +454,33 @@ fn within_a_statement(
 }
 
 /// A nested statement that fails gives the old cookie back too, and the next change gives the schema the number under
-/// which the module of the failed one read another one.
+/// which the module of the failed one read another one. The statement behind finds the new one too, also where no text
+/// of a module came in between.
 fn check_an_undone_creation_within_a_statement() {
-    let (mut connection, cards) = connection_with_cards(TextEncoding::Utf8);
-    connection.rows("CREATE VIRTUAL TABLE a USING cards; CREATE VIRTUAL TABLE b USING cards");
-    let table = connection.virtual_table("main", "b").unwrap();
-    let failing = inserting(connection.encoding(), &table, "one");
-    cards.journal.plan("b change", |host| {
-        run_sql(host, "CREATE TABLE undone(x)", Vec::new())?;
-        run_sql(host, "SELECT x FROM undone", Vec::new())?;
-        Err(CallError::failed("no more cards"))
-    });
-    within_a_statement(&mut connection, &cards, move |host| {
-        let creation = host.prepare_sql("CREATE TABLE t(x)", TextSettings::default(), Vec::new())?;
-        assert_eq!(run_nested(host, failing, Vec::new()).unwrap_err().message(), "no more cards");
-        host.run_to_end(creation)?;
-        assert_eq!(run_sql(host, "SELECT x FROM t", Vec::new()), Ok(Vec::new()));
-        assert_eq!(refusal_of(host, "SELECT x FROM undone", false).unwrap(), "no such table: undone");
-        Ok(())
-    });
+    for (line, has_text_behind) in [("a change", true), ("a changed", false)] {
+        let (mut connection, cards) = connection_with_cards(TextEncoding::Utf8);
+        connection.rows("CREATE VIRTUAL TABLE a USING cards; CREATE VIRTUAL TABLE b USING cards");
+        let table = connection.virtual_table("main", "b").unwrap();
+        let failing = inserting(connection.encoding(), &table, "one");
+        cards.journal.plan("b change", |host| {
+            run_sql(host, "CREATE TABLE undone(x)", Vec::new())?;
+            run_sql(host, "SELECT x FROM undone", Vec::new())?;
+            Err(CallError::failed("no more cards"))
+        });
+        cards.journal.plan(line, move |host| {
+            let creation = host.prepare_sql("CREATE TABLE t(x)", TextSettings::default(), Vec::new())?;
+            assert_eq!(run_nested(host, failing, Vec::new()).unwrap_err().message(), "no more cards");
+            host.run_to_end(creation)?;
+            if has_text_behind {
+                assert_eq!(run_sql(host, "SELECT x FROM t", Vec::new()), Ok(Vec::new()));
+                assert_eq!(refusal_of(host, "SELECT x FROM undone", false).unwrap(), "no such table: undone");
+            }
+            Ok(())
+        });
+        insert(&mut connection, "a", "one").unwrap();
+        assert!(connection.rows("SELECT x FROM t").is_empty());
+        assert_eq!(connection.failure("SELECT x FROM undone").1, "no such table: undone");
+    }
 }
 
 /// A text on a row goes on with its program whatever becomes of the schema, and begins anew with one for the new one.
