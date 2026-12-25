@@ -8,14 +8,14 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
 
 - build on `rattlebell__sqlite_pager` 0.2.0 (#52)
   - `Btree::open` takes a `Pager` of this version.
-- let the caller end a call that reads or frees a whole tree (#0)
+- let the caller end a call that reads or frees a whole tree (#60)
   - `Btree::clear_tree`, `drop_tree`, `count_entries`, and `check_integrity` take `goes_on: &mut dyn FnMut() -> bool` as
     their last argument and ask it with every hundredth page. Its `false` is `PagerError::Interrupted`. A caller that
     never ends them passes `&mut || true`.
 
 ### Features
 
-- give a connection the pages past the trees (#0)
+- give a connection the pages past the trees (#60)
   - `Btree::convert_to`, `checkpoint`, and `set_waiting` pass to the pager. `convert_to` also gives an empty database
     its first page where the mode needs it.
   - `Btree::copy_pages` puts the pages of another database in place of its own, in steps, for a backup.
