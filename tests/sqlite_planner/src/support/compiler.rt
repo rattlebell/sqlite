@@ -15,6 +15,7 @@ use rattlebell__sqlite_schema::{
     prepare, BoundStatement, Catalog, DatabaseSchema, Environment, Prepared, PreparedStatement, SchemaError,
     SchemaHeader, SchemaRow, SchemaSettings,
 };
+use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{
     CallError, DatabaseId, DatabaseUse, Direction, HeaderField, HostStatement, Instruction, Program, ProgramBuilder,
     RoutineBuilder, SqlCompiler, TextSettings, VirtualTable,
@@ -108,12 +109,13 @@ pub struct Effects {
     pub rolls_back: bool,
 }
 
-/// What a connection reads of its schemas behind a statement.
+/// What a connection reads of its schemas behind a statement, by the databases whose schema can be another one than the
+/// catalog holds.
 pub enum SchemaReading {
-    /// What `Compiler::read_own_change` does for these databases, of which there can be none.
+    /// What `Compiler::read_own_change` does for them, of which there can be none.
     OwnChange(BTreeSet<DatabaseId>),
-    /// What `Compiler::read_schemas` does.
-    Whole,
+    /// What `Compiler::read_anew` does.
+    Whole(BTreeSet<DatabaseId>),
 }
 
 /// The databases whose schema a statement changes.
@@ -212,12 +214,9 @@ impl Compiler {
                 let schema = self.schema();
                 let answer = ask(&schema);
                 let unconnected = self.modules.take_unconnected(&schema.catalog);
-                let has_unconnected = |schema: &DatabaseSchema| {
-                    let name = schema.name().to_string();
-                    unconnected.iter().any(|table| name.eq_ignore_ascii_case(table.database()))
-                };
-                let databases = schema.catalog.databases().filter(|(_, schema)| has_unconnected(schema));
-                let databases: Vec<_> = databases.map(|(database, _)| database).collect();
+                let names = unconnected.iter().filter_map(|table| Text::new(table.database()));
+                let databases = names.filter_map(|name| schema.catalog.find_database(&name));
+                let databases: BTreeSet<_> = databases.collect();
                 (answer, unconnected, databases)
             };
             if unconnected.is_empty() {
@@ -251,7 +250,7 @@ impl Compiler {
             if were_forgotten {
                 // A program of the text was refused for the cookie of a database that it names.
                 let named = prepared.statement.iter().flat_map(|statement| &statement.databases);
-                if self.read_old_among(named.map(|used| used.database).collect(), run)? {
+                if self.read_old_among(named.map(|used| used.database), run)? {
                     prepared = prepare(run)?;
                 }
             }
@@ -284,16 +283,20 @@ impl Compiler {
     }
 
     /// Takes note that it ended, and answers what has to be read again. A failure can end the transaction too. What was
-    /// read of a change that is undone is worth nothing any more, also where that was one of a module.
+    /// read of a change that is undone is worth nothing any more, also where that was one of a module, which counts for
+    /// the transaction once it was read.
     pub fn end_statement(&self, effects: &Effects, is_done: bool, is_in_transaction: bool) -> SchemaReading {
         let mut changes = self.changes();
         let in_statement = mem::take(&mut changes.in_statement);
-        let is_transaction_undone = effects.rolls_back || (!is_done && !is_in_transaction);
-        let has_changes = !changes.in_transaction.is_empty();
-        let reading = if (has_changes && is_transaction_undone) || (is_done && effects.alters_main) {
-            SchemaReading::Whole
+        let (databases, is_whole) = if effects.rolls_back || !is_done {
+            (changes.in_transaction.clone(), effects.rolls_back || !is_in_transaction)
         } else {
-            SchemaReading::OwnChange(if is_done { in_statement.clone() } else { changes.in_transaction.clone() })
+            (in_statement.clone(), effects.alters_main)
+        };
+        let reading = if is_whole && !databases.is_empty() {
+            SchemaReading::Whole(databases)
+        } else {
+            SchemaReading::OwnChange(databases)
         };
         if is_in_transaction {
             changes.in_transaction.extend(in_statement);
@@ -329,10 +332,18 @@ impl Compiler {
     }
 
     /// The same for some of the databases, without a look at the others.
-    fn read_old_among(&self, mut databases: Vec<DatabaseId>, run: &mut Run<'_>) -> Result<bool, CompileFailure> {
-        databases.retain(|database| self.is_schema_old(*database, run));
-        let is_any_old = !databases.is_empty();
-        self.read_anew(databases, run)?;
+    pub fn read_old_among(
+        &self,
+        databases: impl IntoIterator<Item = DatabaseId>,
+        run: &mut Run<'_>,
+    ) -> Result<bool, CompileFailure> {
+        let old = databases.into_iter().filter(|database| self.is_schema_old(*database, run));
+        let old: BTreeSet<_> = old.collect();
+        let [is_any_old, is_main_old] = [!old.is_empty(), old.contains(&DatabaseId::MAIN)];
+        self.read_own_change(old, run)?;
+        if is_main_old {
+            self.keep_newest_format();
+        }
         Ok(is_any_old)
     }
 
@@ -353,16 +364,25 @@ impl Compiler {
         self.read_anew(self.databases(), run)
     }
 
-    /// Reads schemas that SQLite forgets and reads as a whole, which for the main one then keeps VACUUM from taking the
-    /// format 4 away. `sqlite3InitOne` in `prepare.c`.
-    fn read_anew(&self, databases: Vec<DatabaseId>, run: &mut Run<'_>) -> Result<(), CompileFailure> {
-        let has_main = databases.contains(&DatabaseId::MAIN);
+    /// Reads schemas where SQLite reads the main one, and others with it, as a whole. Those that are not among
+    /// `databases` are as they were, so nothing looks at their files.
+    pub fn read_anew(
+        &self,
+        databases: impl IntoIterator<Item = DatabaseId>,
+        run: &mut Run<'_>,
+    ) -> Result<(), CompileFailure> {
         self.read_own_change(databases, run)?;
+        self.keep_newest_format();
+        Ok(())
+    }
+
+    /// What a read of the whole main schema does to the settings: VACUUM does not take the format 4 away behind it.
+    /// `sqlite3InitOne` in `prepare.c`.
+    fn keep_newest_format(&self) {
         let mut schema = self.schema();
-        if has_main && schema.catalog.schema(DatabaseId::MAIN).unwrap().header().format == SchemaFormat::NEWEST {
+        if schema.catalog.schema(DatabaseId::MAIN).unwrap().header().format == SchemaFormat::NEWEST {
             schema.settings.creates_legacy_format = false;
         }
-        Ok(())
     }
 
     /// Reads the schemas that an own CREATE or DROP changed, for which SQLite reads the new rows alone. One behind the
