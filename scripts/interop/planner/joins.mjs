@@ -1,7 +1,6 @@
 import { repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
-import { writeCondition, writeSearched } from './conditions.mjs';
-import { writeRow } from './expressions.mjs';
+import { writeCondition, writeSearched, writeSearchTerm } from './conditions.mjs';
 import { buildScope, writeQuery, writeSource } from './statements.mjs';
 
 // Queries made from a seed over several tables of tables.mjs. A source is { alias, scope }, where scope is that of
@@ -54,29 +53,9 @@ const mergeScopes = (random, scopes) =>
   };
 };
 
-const linkOperators = ['=', '=', '=', '=', '=', '=', 'IS', '<', '>=', '<>'];
-
 const writeLink = (random, joined, before) =>
 {
-  const sides = [writeSearched(random, joined), writeSearched(random, before)];
-
-  return `${sides[0]} ${random.pickFrom(linkOperators)} ${sides[1]}`;
-};
-
-const writeRowLink = (random, joined, before) =>
-{
-  const count = 2 + random.pickBelow(2);
-  const row = writeRow(count, () => writeSearched(random, joined));
-
-  return `${row} ${random.pickFrom(['=', '=', '>', '<='])} ${writeRow(count, () => writeSearched(random, before))}`;
-};
-
-const writeListLink = (random, joined, before) =>
-{
-  const values = Array.from({ length: 1 + random.pickBelow(3) }, () =>
-    random.pickFrom([() => writeSearched(random, before), () => `${random.pickBelow(5)}`])());
-
-  return `${writeSearched(random, joined)} IN (${values.join(', ')})`;
+  return writeSearchTerm(random, joined, () => writeSearched(random, before));
 };
 
 // A condition over the joined source with the values of all of them.
@@ -86,10 +65,7 @@ const writeSearch = (random, joined, before) =>
 };
 
 const terms = repeatByWeight([
-  [8, writeLink],
-  [1, (random, joined, before) => writeLink(random, before, joined)],
-  [1, writeRowLink],
-  [1, writeListLink],
+  [11, writeLink],
   [2, writeSearch],
   // It says nothing of the joined source.
   [1, (random, joined, before) => writeCondition(random, { scope: before })],

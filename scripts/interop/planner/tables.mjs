@@ -1,5 +1,6 @@
 import { buildEdgeValues, collations, encodeText, pickOperand } from '../values.mjs';
 import { writeWord } from './expressions.mjs';
+import { writeConflictClause } from './sql-parts.mjs';
 
 // A table made from a seed: { name, keys, columns, indexes, setup, isStrict }. keys holds each name by which a
 // statement reaches the rowid or the first column of the key, in the order of which the rows stand. setup holds the
@@ -146,18 +147,13 @@ const buildKey = (random, columns) =>
   return { columns: columns, keys: [name], constraints: [constraint], options: ['WITHOUT ROWID'] };
 };
 
-const writeClause = (random) =>
-{
-  const action = random.pickFrom(['ABORT', 'ROLLBACK', 'FAIL', 'IGNORE', 'REPLACE', 'REPLACE']);
-
-  return random.pickBelow(3) === 0 ? ` ON CONFLICT ${action}` : '';
-};
-
 const writeColumnConstraint = (random, column) =>
 {
+  const clause = writeConflictClause(random, 3);
+
   if (column.isRowid)
   {
-    return `${writeClause(random)}${random.pickFrom(['', ' AUTOINCREMENT'])}`;
+    return `${clause}${random.pickFrom(['', ' AUTOINCREMENT'])}`;
   }
 
   // A generated column takes no DEFAULT.
@@ -166,8 +162,8 @@ const writeColumnConstraint = (random, column) =>
   return random.pickFrom([
     () => '',
     () => '',
-    () => ` UNIQUE${writeClause(random)}`,
-    () => `${random.pickFrom(defaultTexts)} NOT NULL${writeClause(random)}`,
+    () => ` UNIQUE${clause}`,
+    () => `${random.pickFrom(defaultTexts)} NOT NULL${clause}`,
     () => ` CHECK (${random.pickFrom(conditions)(column.name)})`,
   ])();
 };
@@ -179,21 +175,46 @@ const conditions = [
   (column) => `${column} IS NOT NULL`,
 ];
 
+// One condition, or three of which two are nested to the left or to the right.
+const writeIndexFilter = (random, { columns }) =>
+{
+  const [first, second, third] = Array.from({ length: 3 }, () =>
+    random.pickFrom(conditions)(random.pickFrom(columns).name));
+
+  return random.pickFrom([
+    first,
+    first,
+    `${first} AND ${second} AND ${third}`,
+    `${first} AND (${second} AND ${third})`,
+  ]);
+};
+
+// What an index holds beside them: what SQLite simplifies, what stands in a mark, a comparison of rows, and JSON.
+const indexExpressions = [
+  ...generatedExpressions,
+  (column) => `${column} OR 1`,
+  (column) => `0 OR likely(${column})`,
+  (column) => `NOT (${column} AND 0)`,
+  (column) => `likely(${column})`,
+  (column) => `typeof(${column}) COLLATE nocase`,
+  (column) => `(${column}, 1) < (2, 3)`,
+  (column) => `json_quote(typeof(${column}))`,
+];
+
 // SQLite ends some queries over an index with a virtual column of the type ANY of a STRICT table by "internal query
 // planner error", as the README of sqlite_planner says, so no index here has a generated column of such a table.
 const writeIndexValue = (random, { columns, isStrict }) =>
 {
   const { name } = random.pickFrom(columns.filter((column) => !(isStrict && column.isGenerated)));
 
-  return random.pickBelow(3) === 0 ? `(${random.pickFrom(generatedExpressions)(name)})` : name;
+  return random.pickBelow(3) === 0 ? `(${random.pickFrom(indexExpressions)(name)})` : name;
 };
 
 const buildIndex = (random, table, name) =>
 {
   const values = Array.from({ length: 1 + random.pickBelow(3) }, () => writeIndexValue(random, table));
   const terms = values.map((value) => `${value}${collate(random)}${random.pickFrom(['', ' DESC'])}`);
-  const filtered = random.pickFrom(table.columns);
-  const filter = random.pickBelow(3) === 0 ? random.pickFrom(conditions)(filtered.name) : null;
+  const filter = random.pickBelow(3) === 0 ? writeIndexFilter(random, table) : null;
   const kind = random.pickBelow(3) === 0 ? 'UNIQUE ' : '';
   const written = `CREATE ${kind}INDEX ${name} ON ${table.name}(${terms.join(', ')})`;
 

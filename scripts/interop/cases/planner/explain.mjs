@@ -85,13 +85,13 @@ const buildStatements = (prefix, toComparedRows) =>
 const topics = [
   {
     name: 'explain query plan as a statement',
+    setup: setup,
     statements: buildStatements('EXPLAIN QUERY PLAN', toPlanRows),
-    buildSetup: () => setup,
   },
   {
     name: 'explain as a statement',
+    setup: setup,
     statements: buildStatements('EXPLAIN', toProgramRows),
-    buildSetup: () => setup,
   },
 ];
 
