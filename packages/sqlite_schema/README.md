@@ -88,7 +88,8 @@ The schema:
   `BoundTable` holds the bound one.
 - `read_schema_pragma(pragma, database, argument, &catalog, &environment)` gives the rows of `table_info`,
   `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, and `foreign_key_list`.
-  `SchemaPragma::from_name` finds the one a statement names.
+  `SchemaPragma::from_name` finds the one a statement names, `ALL` lists them, and each has its `name` and the names of
+  its `columns`.
 
 Statements:
 
