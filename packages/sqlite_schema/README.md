@@ -145,7 +145,9 @@ What a planner does with a bound statement:
 - `Table` answers what its CREATE declares: `is_own_tree`, `rowid_conflict`, `is_autoincrement`, and `can_be_null` for a
   field of a row that is there. `BoundTable::own_index` is the index that holds the rows of a table WITHOUT ROWID, and
   `BoundExpression::can_be_null` asks its caller about each column.
-- `DatabaseSchema::sequence_table` gives `sqlite_sequence` where AUTOINCREMENT can use it.
+- `DatabaseSchema::sequence_table` gives `sqlite_sequence` where AUTOINCREMENT can use it, and `statistics_query` the
+  statement that reads the rows ANALYZE left in `sqlite_stat1`.
+- `Index::entry_terms` gives what an entry of an index holds, the key and the payload behind it.
 - `KeyPair::condition` compares a column of a parent with that of a child as SQLite does, by an index of the child where
   one can serve.
 - `Uniqueness::has_no_nulls` tells whether SQLite takes a unique index for one whose key is never NULL, on which the
