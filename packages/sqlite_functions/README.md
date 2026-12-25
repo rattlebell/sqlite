@@ -59,14 +59,17 @@ assert!(registry.find("upper", 1).is_ok());
   `sqlite3_create_function` gives a function without a flag.
 - `Implementation` says what a program does for a call:
   - `Scalar`: it calls one of the `ScalarForms`. `like` has the `LikeShape` of `LIKE` and `GLOB`.
-  - `Hosted`: it calls a `TableFunction` of `sqlite_vm` with the statement around the call, for a function that a module
-    brings beside its tables, such as `rtreecheck`. What the function runs there follows "Tables that keep their data in
-    the database" in the README of [`rattlebell__sqlite_vm`](../sqlite_vm/README.md).
+  - `Hosted`: it calls a `HostedFunction` of `sqlite_vm` with the statement around the call, for a function that a
+    module brings beside its tables, such as `rtreecheck`. What the function runs there follows "Tables that keep their
+    data in the database" in the README of [`rattlebell__sqlite_vm`](../sqlite_vm/README.md).
   - `Inline`: it calls nothing, since the planner writes instructions for the `InlineFunction`.
   - `Aggregate`: it steps an accumulator over a group or over the frame of a window.
   - `Window`: it steps an accumulator over a frame, which can be a `FixedFrame` whatever the statement says.
   - `FrameRow` and `OffsetRow`: it reads the value of another row by a cursor, for `first_value`, `nth_value`, `lead`,
     and `lag`.
+
+  `FunctionDefinition::takes_one_row` tells the first three, which are called with the arguments of one row, from those
+  over a group or a window.
 - `like_functions` and `glob_function` make these functions again for other `LikeSettings`.
 - `TimeZone` is the trait of the local time, and `Utc` the zone without an offset.
 - `SOURCE_ID` is the check-in of SQLite this package follows, which `sqlite3_sourceid` gives.
@@ -76,9 +79,11 @@ assert!(registry.find("upper", 1).is_ok());
   make the value of a function under the limit, and `out_of_memory` is the failure of one that would keep more than
   `LARGEST_ALLOCATION`. `append_character` writes a character in UTF-8 and `decode_character` reads one of at most 4
   bytes, a surrogate too, and `count_tail_bytes` tells how many more bytes than characters a text has.
-- For a module that writes SQL or shows reals: `quoted_name` is a name in double quotes for a statement, `"%w"` of
-  `sqlite3_mprintf`, which ends before the first NUL of the name. `short_real_text` is a real with at most 6 significant
-  digits, `%g` there.
+- For whoever writes SQL, a value, or a message as SQLite does by `sqlite3_mprintf`: `in_quotes` puts bytes between two
+  quotes and doubles each quote in them. `quoted_name` is a name in double quotes for a statement, `"%w"` there, which
+  ends before the first NUL of the name. `short_real_text` is a real with at most 6 significant digits, `%g`, and
+  `exact_real_text` one from which it reads back as it was, `%!0.17g`. `ordinal_ending` has the `st` of `1st`, which
+  `%r` writes.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. `FunctionDefinition`, `Implementation`,
 `ScalarForms`, `FunctionSettings`, and `FunctionRegistry` hold functions or a time zone, so they have no comparison.
