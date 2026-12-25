@@ -177,11 +177,11 @@ What the caller hands in, an `Environment`:
   key of a table WITHOUT ROWID, and a table WITHOUT ROWID that takes writes with a key of several columns.
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
 - `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
-- `TextSettings` belongs to one text, with the default of a plain statement. Whoever prepares the SQL that a virtual
-  table runs sets it: `is_from_schema` holds the text to the trust of a view, and without `allows_virtual_tables` a
-  virtual table is `no such table`, also where a view or a foreign key names it. It counts for the text and for the
-  views and triggers that the text uses, and not for a text that SQLite reads for itself: one that ALTER TABLE rewrites,
-  the rows of a schema, and a view whose columns `table_list` counts.
+- `TextSettings` of `sqlite_vm` belongs to one text, with the default of a plain statement. For the SQL that a virtual
+  table runs it is what `SqlCompiler::compile` gets: `is_from_schema` holds the text to the trust of a view, and without
+  `allows_virtual_tables` a virtual table is `no such table`, also where a view or a foreign key names it. It counts for
+  the text and for the views and triggers that the text uses, and not for a text that SQLite reads for itself: one that
+  ALTER TABLE rewrites, the rows of a schema, and a view whose columns `table_list` counts.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. A type has no comparison where it holds, at any
 depth, a function, a collation, or an `f64`: so no bound expression and no query has one, and nothing that holds one of
