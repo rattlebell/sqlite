@@ -4,14 +4,19 @@ import { describe, it } from 'node:test';
 import { parseLoggedCode, parseRefusalCode } from './logged-codes.mjs';
 
 const ofTable = "(1555) statement aborts at 10: UNIQUE constraint failed: t_content.id; [INSERT INTO 't_content']\n";
+const warning = '(28) double-quoted string literal: "a"\n';
 
 describe('parseRefusalCode', () =>
 {
   const cases = [
     { name: 'the code of the refusal', log: '(1) no such table: a in "SELECT * FROM a"\n', code: '1' },
-    { name: 'the code behind a statement that failed', log: `${ofTable}(26) file is no\ndatabase in "SELECT 1"\n`, code: '26' },
-    { name: 'the code behind a warning', log: '(28) double-quoted string literal: "a"\n(1) b in "SELECT"\n', code: '1' },
-    { name: 'no code where a warning stands alone', log: '(28) double-quoted string literal: "a"\n', code: null },
+    {
+      name: 'the code behind a statement that failed',
+      log: `${ofTable}(26) file is no\ndatabase in "SELECT 1"\n`,
+      code: '26',
+    },
+    { name: 'the code behind a warning', log: `${warning}(1) b in "SELECT"\n`, code: '1' },
+    { name: 'no code where a warning stands alone', log: warning, code: null },
   ];
 
   for (const { name, log, code } of cases)

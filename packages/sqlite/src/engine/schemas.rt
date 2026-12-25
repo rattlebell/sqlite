@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_format::{SchemaFormat, TextEncoding, ValueRef};
 use rattlebell__sqlite_planner::DatabaseStatistics;
-use rattlebell__sqlite_schema::{DatabaseSchema, OpenDatabase, SchemaHeader, SchemaRow};
-use rattlebell__sqlite_vm::{CallError, DatabaseId, Row, VmError};
+use rattlebell__sqlite_schema::{DatabaseSchema, OpenDatabase, SchemaRows};
+use rattlebell__sqlite_vm::{CallError, DatabaseId, Row, TransactionAction, VmError};
 
 use crate::core::row_budget::RowBudget;
 use crate::engine::deep_stack::DeepStack;
@@ -21,14 +21,17 @@ use crate::flags::Flag;
 
 const ENCODINGS: [TextEncoding; 3] = [TextEncoding::Utf8, TextEncoding::Utf16Le, TextEncoding::Utf16Be];
 
-/// How much of a schema SQLite would read in the place of this package, which always reads all of it.
+/// What SQLite would read of a schema in the place of this package, which always reads all of it, and when. Of two that
+/// are due the later one counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SchemaReading {
-    /// The rows that an own CREATE or DROP made, `OP_ParseSchema` with a condition in `vdbe.c`.
+    /// The rows that an own CREATE made, while it runs. `OP_ParseSchema` with a condition in `vdbe.c`.
     NewRows,
-    /// All of it, `sqlite3InitOne` in `prepare.c`: with the first use, behind an ALTER TABLE, a rollback, and a change
-    /// of another connection.
-    Whole,
+    /// All of it, while an own ALTER TABLE runs. `OP_ParseSchema` without a condition.
+    AllRows,
+    /// All of it, before the next statement: with the first use, behind a rollback, and behind a change of another
+    /// connection. `sqlite3Init` in `prepare.c`.
+    Anew,
 }
 
 /// The schemas of a connection in its state, and which of them are old.
@@ -55,16 +58,20 @@ pub(crate) struct UnreadSchema {
     pub(crate) is_encoding_unknown: bool,
 }
 
-/// The rows of a schema as they are stored.
-struct StoredSchema {
-    header: SchemaHeader,
-    rows: Vec<SchemaRow>,
+impl SchemaReading {
+    /// How a schema is read that this did something to: a rollback undid a change of it.
+    pub(crate) fn behind(action: &TransactionAction) -> SchemaReading {
+        match action {
+            TransactionAction::Rollback | TransactionAction::RollbackTo(_) => SchemaReading::Anew,
+            _ => SchemaReading::NewRows,
+        }
+    }
 }
 
 impl Schemas {
     /// For a connection that has read none yet. The temporary database is empty, so there is nothing to read of it.
     pub(crate) fn new(state: CompilerState) -> Schemas {
-        let old = BTreeMap::from([(DatabaseId::MAIN, SchemaReading::Whole)]);
+        let old = BTreeMap::from([(DatabaseId::MAIN, SchemaReading::Anew)]);
         let known = KnownSchemas { old, without_statistics: BTreeSet::new(), is_encoding_known: false };
         Schemas { state: SharedState::new(state), known: Mutex::new(known) }
     }
@@ -85,7 +92,7 @@ impl Schemas {
 
     /// The same for every database.
     pub(crate) fn note_all_old(&self) {
-        self.note_old(self.databases(), SchemaReading::Whole);
+        self.note_old(self.databases(), SchemaReading::Anew);
     }
 
     /// Whether one of them has to be read before a text is compiled.
@@ -130,8 +137,8 @@ impl Schemas {
                 continue;
             }
             is_any_outdated = true;
-            self.note_old([database], SchemaReading::Whole);
-            match self.read(database, SchemaReading::Whole, runner) {
+            self.note_old([database], SchemaReading::Anew);
+            match self.read(database, SchemaReading::Anew, runner) {
                 Err(failure) if !failure.is_busy() => return Err(failure),
                 _ => (),
             }
@@ -164,14 +171,15 @@ impl Schemas {
             self.known.lock().old.remove(&database);
             return Ok(());
         };
-        let opened = OpenDatabase { id: database, name: known.name().clone(), access: known.access() };
-        let stored = fetch_schema(&state, database, runner)?;
+        let opened = known.opened().clone();
+        let rows = fetch_schema(&state, database, runner)?;
         // Also where a row is malformed.
-        self.known.lock().is_encoding_known |= !stored.rows.is_empty();
-        let header = stored.header;
-        let read = runner.stack().run_deep(|deep| parse_schema(&state, opened, stored, deep));
+        self.known.lock().is_encoding_known |= !rows.rows().is_empty();
+        let is_within_statement = runner.is_within_statement() || reading != SchemaReading::Anew;
+        let origin = TextOrigin::Stored { is_within_statement };
+        let read = runner.stack().run_deep(|deep| parse_schema(&state, opened, rows, origin, deep));
         let read = read.ok_or(CompileFailure::NoStack)??;
-        self.state.replace(|state| take_schema(state, read, header, reading));
+        self.state.replace(|state| take_schema(state, read, reading));
         let mut known = self.known.lock();
         known.old.remove(&database);
         known.without_statistics.insert(database);
@@ -200,7 +208,7 @@ fn is_outdated(
     let program = header_program(state.encoding, database)?;
     let mut cookie = None;
     let ran = runner.run(program, &mut |row| {
-        cookie = header_of(row, state.encoding).map(|header| header.cookie);
+        cookie = header_of(row, state.encoding).map(|(header, _)| header.cookie);
         Ok(())
     });
     let (Some(cookie), Some(schema)) = (cookie, state.catalog.schema(database)) else {
@@ -216,15 +224,15 @@ fn fetch_schema(
     state: &CompilerState,
     database: DatabaseId,
     runner: &mut dyn RunProgram,
-) -> Result<StoredSchema, CompileFailure> {
+) -> Result<SchemaRows, CompileFailure> {
     let fetched = fetch_schema_in(state.encoding, state, database, runner)?;
-    if let Some(stored) = fetched {
-        return Ok(stored);
+    if let Some(rows) = fetched {
+        return Ok(rows);
     }
     let others = ENCODINGS.into_iter().filter(|encoding| database == DatabaseId::MAIN && *encoding != state.encoding);
     for encoding in others {
-        if let Some(stored) = fetch_schema_in(encoding, state, database, runner)? {
-            return Ok(stored);
+        if let Some(rows) = fetch_schema_in(encoding, state, database, runner)? {
+            return Ok(rows);
         }
     }
     Err(CompileFailure::NotRun(VmError::EncodingDiffers.into()))
@@ -236,28 +244,33 @@ fn fetch_schema_in(
     state: &CompilerState,
     database: DatabaseId,
     runner: &mut dyn RunProgram,
-) -> Result<Option<StoredSchema>, CompileFailure> {
+) -> Result<Option<SchemaRows>, CompileFailure> {
     let is_within_statement = runner.is_within_statement();
-    let (mut header, mut rows, mut budget) = (None, Vec::new(), RowBudget::new(state.limits.schema_bytes));
+    let (mut rows, mut refusal, mut budget) = (None, None, RowBudget::new(state.limits.schema_bytes));
     let ran = runner.run(schema_program(encoding, database)?, &mut |row| {
-        if header.is_none() {
-            header = Some(header_of(row, encoding).ok_or(VmError::DamagedSchema)?);
+        let Some(rows) = &mut rows else {
+            let (header, page_size) = header_of(row, encoding).ok_or(VmError::DamagedSchema)?;
+            rows = Some(SchemaRows::new(header, page_size));
             return Ok(());
-        }
+        };
         spend_schema_row(&mut budget, row)?;
         // A `CREATE TABLE … AS SELECT` around the text has reserved the row of its table and not written it yet.
-        if !(is_within_statement && is_reserved(row)) {
-            rows.push(schema_row_of(row, encoding).ok_or(VmError::DamagedSchema)?);
+        if is_within_statement && is_reserved(row) {
+            return Ok(());
         }
-        Ok(())
+        let (rowid, values) = schema_row_of(row).ok_or(VmError::DamagedSchema)?;
+        rows.push(rowid, &values).map_err(|error| {
+            refusal = Some(error);
+            CallError::from(VmError::DamagedSchema)
+        })
     });
+    if let Some(refusal) = refusal {
+        return Err(CompileFailure::Refused(refusal.into()));
+    }
     match ran {
         Err(error) if error.error == VmError::EncodingDiffers => Ok(None),
         Err(error) => Err(CompileFailure::NotRun(error)),
-        Ok(()) => {
-            let header = header.ok_or(CompileFailure::NotRun(VmError::DamagedSchema.into()))?;
-            Ok(Some(StoredSchema { header, rows }))
-        }
+        Ok(()) => rows.map(Some).ok_or(CompileFailure::NotRun(VmError::DamagedSchema.into())),
     }
 }
 
@@ -270,25 +283,24 @@ fn is_reserved(row: Row<'_>) -> bool {
 fn parse_schema(
     state: &CompilerState,
     opened: OpenDatabase,
-    stored: StoredSchema,
+    rows: SchemaRows,
+    origin: TextOrigin,
     _: &DeepStack,
 ) -> Result<Arc<DatabaseSchema>, CompileFailure> {
-    let refused = BTreeSet::new();
-    let modules = ModuleView::new(&state.modules, &refused);
-    let environment = state.environment(TextOrigin::Connection, &modules);
-    let schema = DatabaseSchema::from_rows(opened, stored.rows, stored.header, &environment);
+    let modules = Arc::new(ModuleView::new(&state.modules, &BTreeSet::new()));
+    let schema = DatabaseSchema::from_rows(opened, rows, &state.environment(origin, modules));
     Ok(Arc::new(schema.map_err(|error| CompileFailure::Refused(error.into()))?))
 }
 
 /// Puts a schema that was read into the state, with what the read of the whole main one does to the settings.
-fn take_schema(state: &mut CompilerState, read: Arc<DatabaseSchema>, header: SchemaHeader, reading: SchemaReading) {
-    let (database, name) = (read.database(), read.name().clone());
+fn take_schema(state: &mut CompilerState, read: Arc<DatabaseSchema>, reading: SchemaReading) {
+    let (database, name, header) = (read.database(), read.name().clone(), read.header());
     let is_main = database == DatabaseId::MAIN;
     if is_main && header.encoding != state.encoding {
         state.take_encoding(header.encoding);
     }
     // `sqlite3InitOne` in `prepare.c`, so that VACUUM does not take the format 4 away.
-    if is_main && reading == SchemaReading::Whole && header.format == SchemaFormat::NEWEST {
+    if is_main && reading != SchemaReading::NewRows && header.format == SchemaFormat::NEWEST {
         state.flags.set(Flag::LegacyFileFormat, false);
     }
     state.catalog.replace(read);
