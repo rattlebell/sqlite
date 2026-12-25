@@ -9,30 +9,31 @@ use std::collections::BTreeSet;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rattlebell__sqlite_format::{SchemaFormat, TextEncoding, Value};
+use rattlebell__sqlite_format::{SchemaFormat, TextEncoding, ValueRef};
 use rattlebell__sqlite_planner::{
     plan, CompiledStatement, DatabaseStatistics, PlanEnvironment, PlanError, PlanErrorKind, PlannerSettings,
     StatementPlan, Statistics,
 };
 use rattlebell__sqlite_schema::{
-    prepare, Catalog, DatabaseSchema, Environment, Prepared, PreparedStatement, SchemaError, SchemaHeader, SchemaRow,
+    prepare, Catalog, DatabaseSchema, Environment, Prepared, PreparedStatement, SchemaError, SchemaHeader, SchemaRows,
     SchemaSettings,
 };
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{
     CallError, DatabaseId, DatabaseUse, Direction, HeaderField, HostStatement, Instruction, Program, ProgramBuilder,
-    RoutineBuilder, SqlCompiler, TextSettings, VirtualTable,
+    RoutineBuilder, Row, SqlCompiler, TextSettings, VirtualTable, VmError,
 };
 use sqlite_schema_tests::support::{writable, TestConnection};
 use sqlite_test_support::pages::{page, schema_format};
 use sqlite_vm_tests::support::{
-    connecting_in, define_main, push_emit, push_emit_entry, push_walk, register_at, run_nested, table_in, Rows, READING,
+    connecting_in, define_main, push_emit, push_emit_entry, push_walk, put_behind, register_at, table_in, Rows,
+    TakeRow, READING,
 };
 
 use super::modules::ConnectedModules;
 
-/// Runs a program of the compiler to its end, and adds its rows to the ones given, also those before a failure.
-pub type Run<'r> = dyn FnMut(Arc<Program>, &mut Rows) -> Result<(), CallError> + 'r;
+/// Runs a program of the compiler to its end, and hands on each row as it comes, those before a failure too.
+pub type Run<'r> = dyn FnMut(Arc<Program>, &mut TakeRow<'_>) -> Result<(), CallError> + 'r;
 
 /// Gives a program for a text of a module that the planner does not take yet, or `None` for any other. It finds the
 /// tables that the text names among the modules, connected.
@@ -205,7 +206,7 @@ impl Compiler {
                 continue;
             }
             for table in unconnected {
-                run(connecting_in(self.encoding, &table), &mut Vec::new()).or_else(|error| refused(&table, error))?;
+                run(connecting_in(self.encoding, &table), &mut |_| Ok(())).or_else(|error| refused(&table, error))?;
             }
         }
     }
@@ -292,12 +293,13 @@ impl Compiler {
         let program = define_main(ProgramBuilder::new(self.encoding), &[reading(database)], |routine| {
             push_header(routine, database);
         });
-        let mut rows = Vec::new();
-        if run(program, &mut rows).is_err() {
-            return false;
-        }
-        let cookie = header_of(&rows[0], self.encoding).cookie;
-        self.schema().catalog.schema(database).is_some_and(|schema| !schema.is_current(cookie))
+        let mut header = None;
+        let done = run(program, &mut |row| {
+            header = Some(header_of(row, self.encoding).0);
+            Ok(())
+        });
+        let (Ok(()), Some(header)) = (done, header) else { return false };
+        self.schema().catalog.schema(database).is_some_and(|schema| !schema.is_current(header.cookie))
     }
 
     /// Reads every schema where SQLite does so too. The locks are as for `read_old_schemas`.
@@ -333,8 +335,9 @@ impl Compiler {
         self.schema().catalog.databases().map(|(database, _)| database).collect()
     }
 
-    /// Reads the schema of a database that the catalog has, in the transaction that is open or in one of its own. The
-    /// database has no statistics from then on until `read_statistics`.
+    /// Reads the schema of a database that the catalog has, in the transaction that is open or in one of its own. It
+    /// takes each row as it comes, and ends with the first one that a sound database has no room for. The database has
+    /// no statistics from then on until `read_statistics`.
     pub fn read_schema(&self, database: DatabaseId, run: &mut Run<'_>) -> Result<(), CompileFailure> {
         let program = define_main(ProgramBuilder::new(self.encoding), &[reading(database)], |routine| {
             push_header(routine, database);
@@ -343,16 +346,30 @@ impl Compiler {
                 push_emit_entry(routine, cursor.into(), &SCHEMA_COLUMNS);
             });
         });
-        let mut rows = Vec::new();
-        run(program, &mut rows).map_err(CompileFailure::NotRead)?;
-        let mut rows = rows.into_iter();
-        let header = header_of(&rows.next().unwrap(), self.encoding);
-        let rows = rows.map(|row| schema_row_of(&row, self.encoding)).collect();
+        // The header comes first.
+        let mut read = None;
+        let mut refusal = None;
+        let done = run(program, &mut |row| {
+            let Some(rows) = &mut read else {
+                let (header, page_size) = header_of(row, self.encoding);
+                read = Some(SchemaRows::new(header, page_size));
+                return Ok(());
+            };
+            push_schema_row(rows, row).map_err(|error| {
+                refusal = Some(error);
+                VmError::DamagedSchema.into()
+            })
+        });
+        if let Some(error) = refusal {
+            return Err(error.into());
+        }
+        done.map_err(CompileFailure::NotRead)?;
+        let rows = read.unwrap();
 
         let mut schema = self.schema();
         let opened = schema.catalog.schema(database).unwrap().opened().clone();
         let name = opened.name.to_string();
-        let read = DatabaseSchema::from_rows(opened, rows, header, &schema.environment)?;
+        let read = DatabaseSchema::from_rows(opened, rows, &schema.environment)?;
         schema.catalog.replace(Arc::new(read));
         self.modules.forget_lost(&name, &schema.catalog);
         self.forgotten().remove(&database);
@@ -381,7 +398,7 @@ impl Compiler {
         let compiled = statement.and_then(|statement| self.plan(&statement).and_then(|plan| plan.compile()).ok());
         let mut rows = Vec::new();
         if let Some(CompiledStatement::Program(program)) = compiled {
-            let _ = run(Arc::new(program), &mut rows);
+            let _ = run(Arc::new(program), &mut put_behind(&mut rows));
         }
         rows
     }
@@ -404,11 +421,11 @@ impl SqlCompiler for Compiler {
         settings: TextSettings,
         host: &mut dyn HostStatement,
     ) -> Result<Arc<Program>, CallError> {
-        // A program that fails behind a row ends the statement around it, so its rows are lost. None may run here whose
-        // failure is passed over behind a row, such as one that reads statistics.
-        let mut run = |program: Arc<Program>, rows: &mut Rows| {
-            rows.extend(run_nested(host, program, Vec::new())?);
-            Ok(())
+        // A program that fails behind a row ends the statement around it. None may run here whose failure is passed over
+        // behind a row, such as one that reads statistics.
+        let mut run = |program: Arc<Program>, take_row: &mut TakeRow<'_>| {
+            let statement = host.prepare(program, Vec::new())?;
+            host.run_each(statement, take_row)
         };
         Ok(self.compile_nested(sql, settings, &mut run)?)
     }
@@ -437,28 +454,28 @@ fn reading(database: DatabaseId) -> DatabaseUse {
 
 /// Gives out the row that `header_of` takes.
 fn push_header(routine: &mut RoutineBuilder, database: DatabaseId) {
-    let values = routine.registers(3);
+    let values = routine.registers(4);
     let fields = [HeaderField::SchemaCookie, HeaderField::SchemaFormat];
     for (place, field) in fields.into_iter().enumerate() {
         routine.push(Instruction::ReadHeader { database, field, into: register_at(values, place) });
     }
     routine.push(Instruction::PageCount { database, into: register_at(values, 2) });
+    routine.push(Instruction::PageSize { database, into: register_at(values, 3) });
     push_emit(routine, values);
 }
 
-fn header_of(row: &[Value], encoding: TextEncoding) -> SchemaHeader {
-    let [Value::Integer(cookie), Value::Integer(format), Value::Integer(page_count)] = *row else {
-        panic!("no header: {:?}", row);
-    };
-    let format = schema_format(format as u32);
-    SchemaHeader { cookie: cookie as u32, format, encoding, page_count: page_count as u32 }
+/// The header of a database whose texts have this encoding, and the bytes of its pages.
+fn header_of(row: Row<'_>, encoding: TextEncoding) -> (SchemaHeader, u32) {
+    let [cookie, format, page_count, page_size] = [0, 1, 2, 3].map(|column| match row.get(column) {
+        Some(ValueRef::Integer(value)) => value as u32,
+        _ => panic!("no header: {:?}", row),
+    });
+    (SchemaHeader { cookie, format: schema_format(format), encoding, page_count }, page_size)
 }
 
-/// The row of a schema table out of its rowid and its columns.
-fn schema_row_of(row: &[Value], encoding: TextEncoding) -> SchemaRow {
-    let [Value::Integer(rowid), kind, name, table_name, root, sql] = row else {
-        panic!("no row of a schema table: {:?}", row);
-    };
-    let values = [kind, name, table_name, root, sql].map(Value::as_value_ref);
-    SchemaRow::from_values(*rowid, &values, encoding)
+/// Takes a row that `push_emit_entry` gives out of a schema table.
+fn push_schema_row(rows: &mut SchemaRows, row: Row<'_>) -> Result<(), SchemaError> {
+    let [rowid, values @ ..] = [0, 1, 2, 3, 4, 5].map(|column| row.get(column).unwrap());
+    let ValueRef::Integer(rowid) = rowid else { panic!("no rowid: {:?}", row) };
+    rows.push(rowid, &values)
 }
