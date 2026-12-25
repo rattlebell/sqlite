@@ -11,7 +11,7 @@ import {
 import { buildMutatedStatement, createMutationSource } from '../syntax/mutations.mjs';
 import { buildRunQuestion, formatHeredoc, hexToStatement, joinLinesBehindSemicolon } from '../syntax/questions.mjs';
 import { createSeedCases } from '../topics.mjs';
-import { decodeText, formatRow, recodeWord, toSqlLiteral, toWordsSql } from '../values.mjs';
+import { decodeText, formatRow, toSqlLiteral, toWordsSql } from '../values.mjs';
 
 const DATABASE_NAME = 'test.db';
 const SCHEMA_COUNT = 1000;
@@ -114,22 +114,16 @@ const askPackageForPragma = async (session, pragma, argument) =>
   return answer.isTaken ? { isTaken: true, rows: answer.words[0].split(';').filter((row) => row !== '') } : answer;
 };
 
-// The rows of a pragma from both programs. The argument is a word whose text is in the encoding of the database, 'null'
-// for none. The package gives and takes each text in UTF-8, and sqlite3 in the encoding of the database. In a database in
-// UTF-8 a name can hold bytes that are none.
-const askForPragma = async (session, pragma, argument, encoding) =>
+// The rows of a pragma from both programs. The argument is a word, 'null' for none.
+const askForPragma = async (session, pragma, argument) =>
 {
   const source =
     argument === 'null' ? `pragma_${pragma} WHERE schema = 'main'` : `pragma_${pragma}(${toSqlLiteral(argument)}, 'main')`;
   const query = `SELECT ${toWordsSql(pragmaColumns[pragma])} FROM ${source}`;
   const sqliteAnswer = await askSqlite(session, buildRunQuestion(query));
-  const packageAnswer = await askPackageForPragma(session, pragma, recodeWord(argument, encoding, 'UTF-8'));
-  const recodeRow = (row) => row.split(',').map((word) => recodeWord(word, 'UTF-8', encoding)).join(',');
+  const packageAnswer = await askPackageForPragma(session, pragma, argument);
 
-  return {
-    sqliteAnswer: sqliteAnswer,
-    packageAnswer: packageAnswer.isTaken ? { isTaken: true, rows: packageAnswer.rows.map(recodeRow) } : packageAnswer,
-  };
+  return { sqliteAnswer: sqliteAnswer, packageAnswer: packageAnswer };
 };
 
 const isModuleFault = (answer) =>
@@ -168,13 +162,13 @@ const findPragmaDifferences = async (session, encoding) =>
 
   const comparePragma = async (pragma, argument) =>
   {
-    const answers = await askForPragma(session, pragma, argument, encoding);
+    const answers = await askForPragma(session, pragma, argument);
     differences.push(...findAnswerDifferences(`${pragma} ${decodeText(argument, encoding)}`, answers, encoding));
 
     return answers.sqliteAnswer;
   };
 
-  const listed = await askForPragma(session, 'table_list', 'null', encoding);
+  const listed = await askForPragma(session, 'table_list', 'null');
 
   for (const table of pickColumn(listed.sqliteAnswer, 1))
   {
@@ -189,7 +183,7 @@ const findPragmaDifferences = async (session, encoding) =>
     }
   }
 
-  const { sqliteAnswer, packageAnswer } = await askForPragma(session, 'table_list', 'null', encoding);
+  const { sqliteAnswer, packageAnswer } = await askForPragma(session, 'table_list', 'null');
   const sorted = { sqliteAnswer: sortRows(sqliteAnswer), packageAnswer: sortRows(packageAnswer) };
 
   return [...differences, ...findAnswerDifferences('table_list', sorted, encoding)];
