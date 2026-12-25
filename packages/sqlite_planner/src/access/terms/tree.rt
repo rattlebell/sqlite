@@ -9,12 +9,15 @@
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::{
     BoundCollation, BoundComparison, BoundExpression, BoundExpressionKind, ComparisonRule, TreePartMut, ValueType,
+    WalkStep,
 };
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{BinaryOperator, Comparison};
 
 use crate::access::terms::{ConditionInTree, ConditionOrigin, StatedCondition, Term};
-use crate::expression::definition::{conjuncts, has_collate, is_mark, is_same_place, sides_of};
+use crate::error::PlanError;
+use crate::expression::definition::{conjuncts, has_collate, is_same_place, sides_of};
+use crate::expression::mapping::with_parts;
 
 /// The token of a comparison that is another one since its sides are exchanged. `EP_Commuted` in `sqliteInt.h`.
 const EXCHANGED: &str = "exchanged";
@@ -60,51 +63,49 @@ pub(crate) fn never() -> BoundExpression {
 
 /// What is computed of an expression of the tree: each vain NULL test in it is false. So `computed_part` drops what
 /// stands beside such a test, and no fault of that counts.
-pub(crate) fn computed_form(in_tree: &BoundExpression) -> BoundExpression {
-    let is_vain = |part: &BoundExpression| {
-        matches!(part.kind, BoundExpressionKind::NullTest { .. }) && part.token.is_some()
-    };
+pub(crate) fn computed_form(in_tree: &BoundExpression) -> Result<BoundExpression, PlanError> {
     let mut computed = in_tree.clone();
-    if in_tree.expressions_outside_queries().any(|(part, _)| is_vain(part)) {
-        let mut open = vec![&mut computed];
-        while let Some(part) = open.pop() {
-            if is_vain(part) {
-                *part = never();
-            } else {
-                open.extend(parts_below(part));
-            }
+    computed.try_rewrite(|part| {
+        let TreePartMut::Expression(part) = part else { return Ok(WalkStep::Past) };
+        let is_vain = matches!(part.kind, BoundExpressionKind::NullTest { .. }) && part.token.is_some();
+        if is_vain {
+            *part = never();
         }
-    }
-    computed
+        Ok::<WalkStep, PlanError>(WalkStep::Into)
+    })?;
+    Ok(computed)
 }
 
 /// The conditions with each term as it was changed. The terms of the statement come first among `terms`, in the order
 /// of the conditions.
-pub(crate) fn conditions_in_tree(conditions: &[StatedCondition<'_>], mut terms: &[Term]) -> Vec<ConditionInTree> {
+pub(crate) fn conditions_in_tree(
+    conditions: &[StatedCondition<'_>],
+    mut terms: &[Term],
+) -> Result<Vec<ConditionInTree>, PlanError> {
     let mut in_tree = Vec::with_capacity(conditions.len());
     for (stated, ConditionOrigin { outer_join, .. }) in conditions {
-        let mut condition = (*stated).clone();
-        let (own, others) = terms.split_at_checked(conjuncts(stated).len()).unwrap_or((terms, &[]));
-        if own.iter().any(|term| term.in_tree.is_some()) {
-            put_in_tree(&mut operands_of(&mut condition, BinaryOperator::And), own, outer_join.is_some());
-        }
-        in_tree.push((condition, *outer_join));
+        let parts = conjuncts(stated);
+        let (own, others) = terms.split_at_checked(parts.len()).unwrap_or((terms, &[]));
+        let changed = changed_form(stated, &parts, own, outer_join.is_some())?;
+        in_tree.push((changed.unwrap_or_else(|| (*stated).clone()), *outer_join));
         terms = others;
     }
-    in_tree
+    Ok(in_tree)
 }
 
-/// Puts each term that was changed in the place where it stands in its operand. Says whether there was one.
-pub(crate) fn put_in_tree(operands: &mut [&mut BoundExpression], terms: &[Term], is_of_outer_join: bool) -> bool {
-    let mut is_changed = false;
-    for (operand, term) in operands.iter_mut().zip(terms) {
-        let Some(changed) = &term.in_tree else { continue };
-        if let Some(place) = place_of_term(operand, is_of_outer_join) {
-            *place = changed.clone();
-            is_changed = true;
-        }
-    }
-    is_changed
+/// A condition with each term that was changed in the place where it stands in its operand, or `None` where none was.
+/// The terms are those of the operands, in their order.
+pub(crate) fn changed_form(
+    condition: &BoundExpression,
+    operands: &[&BoundExpression],
+    terms: &[Term],
+    is_of_outer_join: bool,
+) -> Result<Option<BoundExpression>, PlanError> {
+    let changed = operands.iter().zip(terms).filter_map(|(operand, term)| {
+        term.in_tree.clone().map(|in_tree| (term_in(operand, is_of_outer_join), in_tree))
+    });
+    let changed: Vec<(&BoundExpression, BoundExpression)> = changed.collect();
+    if changed.is_empty() { Ok(None) } else { with_parts(condition, changed).map(Some) }
 }
 
 /// The part of a condition that its term is, where it stands. `whereClauseInsert` and `exprAnalyze`.
@@ -117,21 +118,6 @@ pub(crate) fn term_in(condition: &BoundExpression, is_of_outer_join: bool) -> &B
     term
 }
 
-/// The same part, to be changed where it stands.
-pub(crate) fn place_of_term(
-    condition: &mut BoundExpression,
-    is_of_outer_join: bool,
-) -> Option<&mut BoundExpression> {
-    let mut place = without_marks_mut(condition)?;
-    while let Some(steps) = steps_to_decided_part(place).filter(|_| !is_of_outer_join) {
-        for step in steps {
-            place = parts_below(place).nth(step)?;
-        }
-        place = without_marks_mut(place)?;
-    }
-    Some(place)
-}
-
 /// The part of an OR that counts where a constant decides it. SQLite passes over an OR with a COLLATE in it.
 /// `sqlite3ExprSimplifiedAndOr` in `expr.c`.
 fn decided_part(expression: &BoundExpression) -> Option<&BoundExpression> {
@@ -139,48 +125,4 @@ fn decided_part(expression: &BoundExpression) -> Option<&BoundExpression> {
         return None;
     }
     Some(expression.computed_part()).filter(|part| !is_same_place(part, expression))
-}
-
-/// The way to that part: which operand it stands in, and which one of that.
-fn steps_to_decided_part(expression: &BoundExpression) -> Option<Vec<usize>> {
-    let decided = decided_part(expression)?;
-    let mut steps = Vec::new();
-    let mut part = expression;
-    while !is_same_place(part, decided) {
-        let operands = part.operands();
-        let step = operands.iter().position(|operand| is_same_place(operand.computed_part(), decided))?;
-        part = operands.get(step)?;
-        steps.push(step);
-    }
-    Some(steps)
-}
-
-/// What an operator joins in an expression, each with the marks around it, in the order of the text and to be changed
-/// where it stands. `sqlite3WhereSplit`.
-pub(crate) fn operands_of(whole: &mut BoundExpression, operator: BinaryOperator) -> Vec<&mut BoundExpression> {
-    let mut operands = Vec::new();
-    let mut open = vec![whole];
-    while let Some(expression) = open.pop() {
-        if sides_of(expression.without_marks(), operator).is_none() {
-            operands.push(expression);
-        } else if let Some(joined) = without_marks_mut(expression) {
-            open.extend(parts_below(joined).rev());
-        }
-    }
-    operands
-}
-
-/// `without_marks` of an expression, to be changed where it stands.
-fn without_marks_mut(mut expression: &mut BoundExpression) -> Option<&mut BoundExpression> {
-    while is_mark(expression) {
-        expression = parts_below(expression).next()?;
-    }
-    Some(expression)
-}
-
-fn parts_below(expression: &mut BoundExpression) -> impl DoubleEndedIterator<Item = &mut BoundExpression> {
-    expression.parts_mut().into_iter().filter_map(|part| match part {
-        TreePartMut::Expression(part) => Some(part),
-        TreePartMut::Query(_) => None,
-    })
 }

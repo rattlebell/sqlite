@@ -10,7 +10,7 @@ use rattlebell__sqlite_schema::IndexChoice;
 
 use crate::access::candidates::coverage::{covers_named_columns, Coverage};
 use crate::access::candidates::tree::{SearchedSource, TreeChoice};
-use crate::access::candidates::{Candidate, Candidates};
+use crate::access::candidates::{Approach, Candidate, Candidates};
 use crate::access::distinct::skipped_columns;
 use crate::access::solver::order::OrderQuestion;
 use crate::access::solver::paths::{Path, PathSearch};
@@ -33,10 +33,31 @@ const PATHS_OF_TWO: usize = 5;
 const PATHS_OF_MORE: usize = 12;
 const PATHS_OF_STAR: usize = 18;
 
+/// The logarithm of the most rows around a loop that its costs are reckoned with. `wherePathSolver` in `where.c`.
+const MOST_ROWS_AROUND_LOG: i16 = 48;
+
+/// How much the logarithm of the count of rows goes down by a DISTINCT. `sqlite3WhereBegin` in `where.c`.
+const ROWS_OF_DISTINCT: i16 = -30;
+
+/// What the loops are chosen for.
+#[derive(Clone, Copy)]
+pub(crate) struct LoopSearch<'q> {
+    /// The side of an OR has one source here, whatever its terms know.
+    pub(crate) sources: &'q [SearchedSource<'q>],
+    pub(crate) terms: &'q Terms<'q>,
+    pub(crate) purpose: &'q LoopPurpose<'q>,
+    /// As in `PlannerSettings`.
+    pub(crate) reverses_unordered_rows: bool,
+    /// About how often the loops around these begin them. `nQueryLoop` in `sqliteInt.h`.
+    pub(crate) rows_around: LogEstimate,
+}
+
 /// The ways that are taken.
 pub(crate) struct Solution {
     /// One for each source, from the outside in, without those of `unread`.
     pub(crate) ways: Vec<Candidate>,
+    /// About how many rows they give, which SQLite reckons with those around them in it. `nRowOut` in `whereInt.h`.
+    pub(crate) row_count: LogEstimate,
     /// The sources whose loops go from the last row to the first. `revMask` in `whereInt.h`.
     pub(crate) backward: SourceSet,
     /// What they do for the wanted order.
@@ -46,15 +67,11 @@ pub(crate) struct Solution {
 }
 
 /// The ways that cost least together, or `None` where the index that the statement asks for does not serve it.
-/// `reverses_unordered_rows` as in `PlannerSettings`. The side of an OR has one source here, whatever its terms know.
-pub(crate) fn solve(
-    sources: &[SearchedSource<'_>],
-    terms: &Terms<'_>,
-    purpose: &LoopPurpose<'_>,
-    reverses_unordered_rows: bool,
-) -> Option<Solution> {
+pub(crate) fn solve(search: &LoopSearch<'_>) -> Option<Solution> {
+    let LoopSearch { sources, terms, purpose, reverses_unordered_rows, rows_around } = *search;
     let (purpose, distinction) = purpose.with_distinct_settled(sources, terms);
     let purpose = &purpose;
+    let is_distinct = matches!(purpose, LoopPurpose::Query { distinct: Some(_), .. });
     let term_count = purpose.order_by().len();
     let reversed = if reverses_unordered_rows && term_count == 0 { SourceSet::ALL } else { SourceSet::default() };
     let shortcut = match sources {
@@ -62,15 +79,17 @@ pub(crate) fn solve(
         _ => None,
     };
     if let Some(way) = shortcut {
-        let is_distinct = matches!(purpose, LoopPurpose::Query { distinct: Some(_), .. });
         let distinction = if is_distinct { RowDistinction::Unique } else { RowDistinction::Unknown };
         let is_for_first_row = purpose.order_use() == OrderUse::FirstRow;
         let order = LoopOrder { term_count, is_for_first_row, distinction, ..LoopOrder::NONE };
-        return Some(Solution { ways: vec![way], backward: reversed, order, unread: SourceSet::default() });
+        let row_count = way.row_count;
+        let (ways, unread) = (vec![way], SourceSet::default());
+        return Some(Solution { ways, row_count, backward: reversed, order, unread });
     }
     let ways = Candidates::of(sources, terms, purpose).all;
     let limit = known_limit(purpose, terms.context.parameters);
-    let mut search = PathSearch { sources, terms, purpose, limit, ways, kept_paths: PATHS_OF_MORE };
+    let rows_around = rows_around.min(LogEstimate::from_log(MOST_ROWS_AROUND_LOG));
+    let mut search = PathSearch { sources, terms, purpose, limit, rows_around, ways, kept_paths: PATHS_OF_MORE };
     let is_star = search.raise_cost_of_dimensions();
     search.kept_paths = match sources.len() {
         0 | 1 => PATHS_OF_ONE,
@@ -86,6 +105,9 @@ pub(crate) fn solve(
         path = search.cheapest(Some(sorted_rows))?;
     }
     let mut solution = search.solution(path, distinction)?;
+    if is_distinct {
+        solution.row_count = solution.row_count.scaled(ROWS_OF_DISTINCT);
+    }
     solution.backward = solution.backward.with(reversed);
     solution.pass_over_unread_joins(sources, terms, purpose);
     solution.order.skipped_columns = skipped_columns(&solution, sources);
@@ -111,7 +133,7 @@ fn shortcut(searched: &SearchedSource<'_>, terms: &Terms<'_>) -> Option<Candidat
         let mut is_transitive = false;
         let mut found = Vec::with_capacity(tree.key_count);
         for column in 0..tree.key_count {
-            let scanned = terms.scan(&tree.scanned(column, 0)?, operators);
+            let scanned = terms.scan(&tree.scanned(column, source.id)?, operators);
             let is_ready = |term: usize| terms.get(term).is_some_and(|term| term.needs().is_empty());
             let first = scanned.into_iter().find(|found| is_ready(found.term))?;
             is_transitive = first.is_transitive;
@@ -120,7 +142,7 @@ fn shortcut(searched: &SearchedSource<'_>, terms: &Terms<'_>) -> Option<Candidat
         let covers = !is_over_rowids && covers_named_columns(tree, source);
         Some(Candidate {
             place: 0,
-            tree: tree.choice,
+            approach: Approach::Tree(tree.choice),
             sort_index: 0,
             needs: SourceSet::default(),
             run_cost: LogEstimate::from_log(if is_over_rowids { 33 } else { 39 }),
@@ -168,7 +190,8 @@ impl PathSearch<'_> {
         let ordered_terms = path.ordered_terms.unwrap_or(0);
         let term_count = question.order_by.len();
         let last = self.ways.get(*path.ways.last()?)?;
-        let is_rowid_list = last.tree == TreeChoice::Rowids && !last.equalities.is_empty();
+        let is_over_rowids = last.approach == Approach::Tree(TreeChoice::Rowids);
+        let is_rowid_list = is_over_rowids && !last.equalities.is_empty();
         let can_begin_anew = !is_distinction && term_count > 0 && !last.is_one_row && !is_rowid_list;
         let mut begins_anew = question.order_use == OrderUse::FirstRow && ordered_terms == 1;
         if ordered_terms == 0 && can_begin_anew {
@@ -196,7 +219,7 @@ impl PathSearch<'_> {
             // Which loop is the last one stands only once the joins that nobody reads are gone.
             skipped_columns: None,
         };
-        Some(Solution { ways, backward, order, unread: SourceSet::default() })
+        Some(Solution { ways, row_count: path.row_count, backward, order, unread: SourceSet::default() })
     }
 
     /// What the path does for a DISTINCT, from what was known before. Beside another order, the path is asked for its

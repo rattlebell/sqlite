@@ -10,11 +10,12 @@ use rattlebell__sqlite_vm::{
 };
 
 use crate::error::{PlanError, PlanErrorKind};
-use crate::plan::loops::{can_be_null, IndexPath, KeyBound, KeyValue, LevelPlan};
+use crate::plan::loops::{can_be_null, IndexPath, KeyBound, KeyValue, LevelPlan, SecondPassOver};
 use crate::plan::select::SelectPlan;
 use crate::write::key::tree_of_entries;
-use crate::write::loops::scan::{BlobPass, LoopStep, OpenLevel, OpenSkip, SecondPass};
+use crate::write::loops::scan::{LoopStep, OpenLevel, OpenSkip, SecondPass};
 use crate::write::loops::seek_bound;
+use crate::write::record::register_of;
 use crate::write::routine::RoutineWriter;
 use crate::write::row_key::RowKeyValues;
 use crate::write::scope::{ComputedEntry, ComputedPlace, EntryRow, RecordPlace, RowPlace, TableRow};
@@ -47,13 +48,9 @@ impl KeyRegisters {
         Ok(self.values.part(0, count.min(self.ordered_count)).ok_or(PlanErrorKind::Inconsistent)?)
     }
 
-    fn at(&self, place: usize) -> Result<Register, PlanError> {
-        Ok(self.values.get(place).ok_or(PlanErrorKind::Inconsistent)?)
-    }
-
     /// The register at a place behind those of the fixed values.
     fn of_bound(&self, place: usize) -> Result<Register, PlanError> {
-        self.at(self.fixed_count + place)
+        register_of(self.values, self.fixed_count + place)
     }
 }
 
@@ -70,7 +67,7 @@ impl<'p> EntryRange<'p> {
         let bounded = terms.get(path.fixed_count());
         let is_nullable = bounded.is_some_and(|term| can_be_null(table, &term.value));
         let has_open_start = path.lower.is_none() && path.upper.is_some() && is_nullable;
-        let begins_past_null = has_open_start || path.has_nulls_apart;
+        let begins_past_null = has_open_start || path.second_pass == Some(SecondPassOver::Nulls);
         let (lower, upper) = (path.lower.as_ref(), path.upper.as_ref());
         let is_falling = bounded.is_some_and(|term| (term.direction == KeyDirection::Ascending) == is_backward);
         if is_falling {
@@ -158,23 +155,25 @@ impl RoutineWriter<'_> {
         }
         self.write_equalities(path, terms, &key, open)?;
 
-        let second_pass = (path.has_nulls_apart || path.is_of_pattern).then(|| SecondPass {
+        let second_pass = path.second_pass.map(|over| SecondPass {
+            over,
+            is_falling: range.is_falling,
             passes_left: self.code.register(),
             next_pass: self.code.label(),
             start: self.code.label(),
         });
+        open.second_pass = second_pass;
         let missed = second_pass.map_or(open.next_value, |pass| pass.next_pass);
-        if let Some(SecondPass { passes_left, start, .. }) = second_pass.filter(|_| path.is_of_pattern) {
-            // The BLOBs stand behind all texts, so they come first where the loop goes down.
-            open.blob_pass = Some(BlobPass { passes_left, is_first: range.is_falling });
+        let second_pass_over = |over: SecondPassOver| second_pass.filter(|pass| pass.over == over);
+        if let Some(SecondPass { passes_left, start, .. }) = second_pass_over(SecondPassOver::Blobs) {
             self.code.push(Instruction::Load { value: Value::Integer(1), into: passes_left.into() });
             self.code.place(start);
         }
-        let second_pass_over_nulls = second_pass.filter(|_| path.has_nulls_apart);
+        let second_pass_over_nulls = second_pass_over(SecondPassOver::Nulls);
         let mut is_included = range.start.is_none_or(|bound| !bound.is_strict);
         let mut start_count = fixed_count;
         if let Some(bound) = range.start {
-            start_count += self.write_bound(bound, &key, missed, open.blob_pass)?;
+            start_count += self.write_bound(bound, &key, missed, second_pass)?;
         } else if range.begins_past_null || second_pass_over_nulls.is_some() {
             self.code.push(Instruction::Load { value: Value::Null, into: key.of_bound(0)?.into() });
             start_count += 1;
@@ -198,7 +197,7 @@ impl RoutineWriter<'_> {
 
         let mut last = LastKey { key: key.first(fixed_count)?, is_included: true };
         if let Some(bound) = range.end {
-            let count = fixed_count + self.write_bound(bound, &key, missed, open.blob_pass)?;
+            let count = fixed_count + self.write_bound(bound, &key, missed, second_pass)?;
             last = LastKey { key: key.first(count)?, is_included: !bound.is_strict };
         } else if range.ends_at_null {
             if second_pass_over_nulls.is_none() {
@@ -222,7 +221,6 @@ impl RoutineWriter<'_> {
         }
         self.code.place(body);
         open.step = Some(LoopStep { cursor: entry.into(), each_row });
-        open.second_pass = second_pass;
         Ok(())
     }
 
@@ -243,7 +241,7 @@ impl RoutineWriter<'_> {
         self.seek_first(entry, key.first(skipped_count)?, false, direction, done);
         self.code.place(each_values);
         for column in 0..skipped_count {
-            let into = key.at(column)?;
+            let into = register_of(key.values, column)?;
             self.code.push(Instruction::Column { cursor: entry.into(), column, missing: Value::Null, into });
         }
         Ok(OpenSkip { next_values, done })
@@ -259,7 +257,7 @@ impl RoutineWriter<'_> {
     ) -> Result<(), PlanError> {
         for (place, value) in (path.skipped_count..).zip(&path.equalities) {
             let term = terms.get(place).ok_or(PlanErrorKind::Inconsistent)?;
-            let into = key.at(place)?;
+            let into = register_of(key.values, place)?;
             let direction = match (term.direction, open.direction) {
                 (KeyDirection::Ascending, direction) => direction,
                 (KeyDirection::Descending, Direction::Forwards) => Direction::Backwards,
@@ -284,14 +282,14 @@ impl RoutineWriter<'_> {
         bound: &KeyBound<SelectPlan>,
         key: &KeyRegisters,
         if_null: Label,
-        blob_pass: Option<BlobPass>,
+        second_pass: Option<SecondPass>,
     ) -> Result<usize, PlanError> {
         for (place, (value, _)) in bound.values.iter().enumerate() {
             self.write_value(value, key.of_bound(place)?)?;
         }
-        if let Some(blob_pass) = blob_pass {
+        if let Some(is_over_texts) = second_pass.and_then(SecondPass::is_over_texts) {
             let bounded = self.code.label();
-            self.code.push(Instruction::JumpIf { condition: blob_pass.is_over_texts(), to: bounded });
+            self.code.push(Instruction::JumpIf { condition: is_over_texts, to: bounded });
             self.code.push(Instruction::Cast { register: key.of_bound(0)?, affinity: Affinity::Blob });
             self.code.place(bounded);
         }
