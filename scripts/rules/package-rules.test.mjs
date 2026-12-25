@@ -69,7 +69,7 @@ const plannerAccessPath = 'packages/sqlite_planner/src/access/terms.rt';
 const plannerPlanModulePath = 'packages/sqlite_planner/src/plan.rt';
 const plannerPlanPath = 'packages/sqlite_planner/src/plan/loops.rt';
 const plannerNestedPath = 'packages/sqlite_planner/src/nested.rt';
-const plannerWritePath ='packages/sqlite_planner/src/write/loops.rt';
+const plannerWritePath = 'packages/sqlite_planner/src/write/loops.rt';
 const plannerUnknownPath = 'packages/sqlite_planner/src/helpers/loops.rt';
 
 describe('blankCommentsAndLiterals', () =>
