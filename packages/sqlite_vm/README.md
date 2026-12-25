@@ -141,7 +141,7 @@ Virtual tables, with the traits of the [C interface](https://sqlite.org/vtab.htm
   `vtable constructor failed: ` with the name of the table, and one that hands on the failure of a program it ran keeps
   the text of that.
 - `Table` answers the plan for a question, opens a `TableScan` for each cursor, and gives its `TableWriter` and its own
-  form of a function, a `TableFunction`, as `match` of FTS5 is one, where it has them. `rename`, `destroy`, and
+  form of a function, a `HostedFunction`, as `match` of FTS5 is one, where it has them. `rename`, `destroy`, and
   `check_integrity` do nothing unless a table that keeps something in the database says what.
 - `TableWriter::update` is one change of a row under a `ConflictResolution`. The other methods are the points of the
   transaction and its savepoints, for a table that keeps rows in memory.
@@ -149,7 +149,7 @@ Virtual tables, with the traits of the [C interface](https://sqlite.org/vtab.htm
   of an eponymous one. The planner asks it for the `declaration`, for `find_function`, and for `best_index`, which holds
   the answer of the module against the `IndexQuestion` and gives a `CheckedPlan`. The machine never asks for a plan.
 - `RoutineBuilder::virtual_table` takes the handle into a program, `virtual_cursor` gives a cursor over it, and
-  `table_call` declares a call of its function, with the name that EXPLAIN shows. It also takes a function of SQL that
+  `hosted_call` declares a call of its function, with the name that EXPLAIN shows. It also takes a function of SQL that
   runs programs within the statement, as `rtreecheck` does. The instructions are those that begin with `Virtual`.
 
 Sorting: `Sorter::new(vfs, order: KeyOrder, SorterSettings)`, then `insert` for each record, `sort`, and `next` with
@@ -238,13 +238,19 @@ FTS5 and the R-tree keep what they hold in tables of the same database, their sh
 such tables by programs it runs within the statement that called it, through the `HostStatement` each call gets. That is
 what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the trees, and no second machine on them.
 
-- **A nested program is a statement like any other**, with `prepare`, `step`, `row`, and `finalize`, or `rows` for the
-  whole run at once. It sees the changes of the statement, and its own are undone and committed with that, never by
+- **A nested program is a statement like any other**, with `prepare`, `step`, `row`, and `finalize`, or `run_to_end` for
+  the whole run at once. It sees the changes of the statement, and its own are undone and committed with that, never by
   themselves.
 - **It comes from SQL or from a builder.** `prepare_sql` takes the text of a statement and has the `SqlCompiler` of the
   machine make the program, which the connection sets by `Machine::set_sql_compiler`. This package knows no SQL, so it
-  only declares that port, and without a compiler the call is `VmError::NoSqlCompiler`. The compiler gets the same
-  `HostStatement`, so it reads the schema as it stands within the statement. `prepare` takes a finished program.
+  only declares that port, and without a compiler the call is `VmError::NoSqlCompiler`. The compiler gets a
+  `HostStatement` of its own over the same statement, so it reads the schema as it stands within that. `prepare` takes a
+  finished program.
+- **A module says what its SQL may use**, by the `TextSettings` of `prepare_sql`. A file that somebody wrote to can have
+  a virtual table or a view under the name of a shadow table, and a statement over that would run another module, or the
+  same one without an end. So a module takes `allows_virtual_tables` back for its shadow tables, and has it for the
+  tables of others, such as the content table of FTS5. `is_from_schema` holds a text to the trust of a view, which it
+  needs where the arguments of a table go into it.
 - **It belongs to the call that prepared it** and ends with that call. One prepared by `Table::open` or by a call of the
   `TableScan` ends with the scan. The module holds a `StatementId` and the machine the run, so nothing the module keeps
   can hold a cursor over a rollback.
@@ -259,10 +265,13 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   `set_last_insert_rowid`.
 - **A schema that changes within the statement.** `create`, `rename`, and `destroy` change it by nested programs, which
   set the cookie. A nested program built before that is outdated as its next step begins it, before it did anything. The
-  machine tells the compiler by `SqlCompiler::schemas_changed` and has the text compiled anew, at most 50 times for a
-  step, as `sqlite3_step` does. A program from a builder is `VmError::SchemaChanged` there, for its builder to do the
-  same. A schema read so holds until this statement fails, or the transaction or a savepoint around it is undone: the
-  cookie goes back then, and its next value would name another schema. So forget the schemas read since.
+  machine has the compiler forget what it read by `SqlCompiler::forget_schemas` and the text compiled anew, at most 50
+  times for a step, as `sqlite3_step` does. A program from a builder is `VmError::SchemaChanged` there, for its builder
+  to do the same.
+- **A change of the schema that is undone** takes the cookie back, whether a nested statement failed or the transaction
+  or a savepoint was rolled back, and the next change gives the same number to another schema. The machine has the
+  compiler forget the schemas then too, before it asks for the next program. Whoever else keeps a schema read since,
+  such as the connection, forgets it itself.
 - **No transaction.** `Instruction::Transaction` in a nested program is `VmError::NestedTransaction`.
 - **No drop of a tree but in `destroy`.** A drop can move another tree to the root it frees, and a statement around it
   would go on with the old one. So `Instruction::DropTree` in a nested program is `VmError::Locked` unless every
