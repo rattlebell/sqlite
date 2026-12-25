@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+//! The programs that the connection writes by itself, how a program is run for its rows, and what the rows of these
+//! programs say.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{PageNumber, SchemaFormat, TextEncoding, Value, ValueRef};
+use rattlebell__sqlite_schema::{SchemaHeader, SchemaRow};
+use rattlebell__sqlite_vm::{
+    BuildError, CallError, DatabaseId, DatabaseUse, Direction, HeaderField, HostStatement, Instruction, Machine,
+    Program, ProgramBuilder, Register, RegisterRange, Root, RoutineBuilder, Row, Step, TableSource, TransactionAction,
+    VirtualTable,
+};
+
+/// The columns of a schema table: `type`, `name`, `tbl_name`, `rootpage`, and `sql`.
+const SCHEMA_COLUMN_COUNT: usize = 5;
+
+/// Gets each row of a program. A failure ends the program early.
+pub(crate) type TakeRow<'t> = dyn FnMut(Row<'_>) -> Result<(), CallError> + 't;
+
+/// Runs a program without parameters. For the connection that is the machine itself, and for a virtual table that runs
+/// SQL the statement around it.
+pub(crate) trait RunProgram {
+    /// Runs `program` to its end, and hands each row to `take_row`. The first failure counts, with its message as the
+    /// text.
+    fn run(&mut self, program: Arc<Program>, take_row: &mut TakeRow<'_>) -> Result<(), CallError>;
+
+    /// Whether a statement stands around the program, which can be in the middle of changing a schema, and which ends
+    /// with a failure of the program behind a row.
+    fn is_within_statement(&self) -> bool;
+}
+
+impl RunProgram for Machine {
+    fn run(&mut self, program: Arc<Program>, take_row: &mut TakeRow<'_>) -> Result<(), CallError> {
+        let statement = self.prepare(program);
+        let ran = loop {
+            let taken = match self.step(statement) {
+                Ok(Step::Row) => self.row(statement).map_or(Ok(()), &mut *take_row),
+                Ok(Step::Done) => break Ok(()),
+                Err(error) => Err(CallError { error, text: self.message(statement).map(String::from) }),
+            };
+            if taken.is_err() {
+                break taken;
+            }
+        };
+        let finalized = self.finalize(statement);
+        ran?;
+        Ok(finalized?)
+    }
+
+    fn is_within_statement(&self) -> bool {
+        false
+    }
+}
+
+/// Runs programs within the statement that a virtual table or a function serves.
+pub(crate) struct NestedRunner<'h> {
+    /// That statement.
+    pub(crate) host: &'h mut dyn HostStatement,
+}
+
+impl RunProgram for NestedRunner<'_> {
+    fn run(&mut self, program: Arc<Program>, take_row: &mut TakeRow<'_>) -> Result<(), CallError> {
+        let statement = self.host.prepare(program, Vec::new())?;
+        self.host.run_each(statement, take_row)
+    }
+
+    fn is_within_statement(&self) -> bool {
+        true
+    }
+}
+
+/// Gives the row that `header_of` reads.
+pub(crate) fn header_program(encoding: TextEncoding, database: DatabaseId) -> Result<Arc<Program>, BuildError> {
+    build(encoding, &[reading(database)], |routine| push_header(routine, database))
+}
+
+/// Gives that row, and then one that `schema_row_of` reads for each row of the schema table, in the order of the
+/// rowids.
+pub(crate) fn schema_program(encoding: TextEncoding, database: DatabaseId) -> Result<Arc<Program>, BuildError> {
+    build(encoding, &[reading(database)], |routine| {
+        push_header(routine, database);
+        let source = TableSource::Stored { database, root: Root::Page(PageNumber::FIRST) };
+        let cursor = routine.table_cursor(source, SCHEMA_COLUMN_COUNT);
+        let (each, end, direction) = (routine.label(), routine.label(), Direction::Forwards);
+        routine.push(Instruction::Rewind { cursor: cursor.into(), direction, if_empty: end });
+        routine.place(each);
+        let values = routine.registers(1 + SCHEMA_COLUMN_COUNT);
+        for (place, into) in registers_of(values).enumerate() {
+            routine.push(match place.checked_sub(1) {
+                None => Instruction::Rowid { cursor, into },
+                Some(column) => Instruction::Column { cursor: cursor.into(), column, missing: Value::Null, into },
+            });
+        }
+        routine.push(Instruction::EmitRow { values });
+        routine.push(Instruction::Step { cursor: cursor.into(), direction, to: each });
+        routine.place(end);
+    })
+}
+
+/// Connects a virtual table, and gives no row.
+pub(crate) fn connecting_program(
+    encoding: TextEncoding,
+    table: &Arc<VirtualTable>,
+) -> Result<Arc<Program>, BuildError> {
+    build(encoding, &[reading(DatabaseId::MAIN)], |routine| {
+        let table = routine.virtual_table(Arc::clone(table));
+        routine.push(Instruction::VirtualConnect { table });
+    })
+}
+
+/// Begins or ends a transaction or a savepoint, and gives no row.
+pub(crate) fn transaction_program(
+    encoding: TextEncoding,
+    action: TransactionAction,
+) -> Result<Arc<Program>, BuildError> {
+    build(encoding, &[], |routine| routine.push(Instruction::Transaction { action }))
+}
+
+/// What a row of the header says of a database whose texts are in `encoding`, or `None` for a row that is no such one.
+/// An empty database has the cookie 0, no format, and no page.
+pub(crate) fn header_of(row: Row<'_>, encoding: TextEncoding) -> Option<SchemaHeader> {
+    let number = |place| match row.get(place) {
+        Some(ValueRef::Integer(number)) => u32::try_from(number).ok(),
+        _ => None,
+    };
+    let format = SchemaFormat::new(number(1)?).ok()?;
+    Some(SchemaHeader { cookie: number(0)?, format, encoding, page_count: number(2)? })
+}
+
+/// The row of a schema table whose texts are in `encoding`, or `None` for a row that is no such one.
+pub(crate) fn schema_row_of(row: Row<'_>, encoding: TextEncoding) -> Option<SchemaRow> {
+    let Some(ValueRef::Integer(rowid)) = row.get(0) else { return None };
+    let values = [row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?];
+    Some(SchemaRow::from_values(rowid, &values, encoding))
+}
+
+/// A program of one routine, which `write` writes up to its last `Halt`.
+fn build(
+    encoding: TextEncoding,
+    databases: &[DatabaseUse],
+    write: impl FnOnce(&mut RoutineBuilder),
+) -> Result<Arc<Program>, BuildError> {
+    let mut program = ProgramBuilder::new(encoding);
+    for database in databases {
+        program.use_database(*database);
+    }
+    let main = program.routine("main", 0);
+    let mut routine = program.write_routine(main);
+    write(&mut routine);
+    routine.push(Instruction::Halt);
+    program.define(routine);
+    Ok(Arc::new(program.build()?))
+}
+
+/// Reads a database whatever its schema is.
+fn reading(database: DatabaseId) -> DatabaseUse {
+    DatabaseUse { database, write: None, schema_cookie: None }
+}
+
+fn push_header(routine: &mut RoutineBuilder, database: DatabaseId) {
+    let values = routine.registers(3);
+    for (place, into) in registers_of(values).enumerate() {
+        routine.push(match place {
+            0 => Instruction::ReadHeader { database, field: HeaderField::SchemaCookie, into },
+            1 => Instruction::ReadHeader { database, field: HeaderField::SchemaFormat, into },
+            _ => Instruction::PageCount { database, into },
+        });
+    }
+    routine.push(Instruction::EmitRow { values });
+}
+
+fn registers_of(values: RegisterRange) -> impl Iterator<Item = Register> {
+    (0..values.len()).filter_map(move |place| values.get(place))
+}
