@@ -1,6 +1,5 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
 import { MANY_ROWS } from '../../planner/sql-parts.mjs';
-import { encodeStatements } from '../../syntax/questions.mjs';
 
 // An OR of which each side finds its rows by a search of its own, and what SQLite makes of an OR as a whole: a list of
 // IN, or one comparison that holds for both sides.
@@ -288,32 +287,20 @@ const costStatements = costSources.flatMap((sources) => ['', ' ORDER BY w.c'].ma
   `SELECT w.k FROM ${sources} WHERE (w.a = 0 AND w.c = 2) OR (w.b = 2 AND w.c > 0)${order}`));
 
 export const plannerOrCases = createPlannerCases(90000, [
-  { name: 'an OR in a query', setup: setup, statements: encodeStatements([...queries, ...hints]) },
-  { name: 'an OR over a table WITHOUT ROWID', setup: setup, statements: encodeStatements(withoutRowid) },
+  { name: 'an OR in a query', setup: setup, statements: [...queries, ...hints] },
+  { name: 'an OR over a table WITHOUT ROWID', setup: setup, statements: withoutRowid },
   {
     name: 'an OR with rows in reverse',
     setup: setup,
-    statements: encodeStatements(['PRAGMA reverse_unordered_selects = ON', ...queries, ...withoutRowid, ...joins]),
+    statements: ['PRAGMA reverse_unordered_selects = ON', ...queries, ...withoutRowid, ...joins],
   },
-  { name: 'an OR in a join', setup: setup, statements: encodeStatements(joins) },
+  { name: 'an OR in a join', setup: setup, statements: joins },
   { name: 'an OR beside a column of an outer loop', setup: loopSetup, statements: loopStatements },
   { name: 'an OR whose sides cost nearly the same', setup: costSetup, statements: costStatements },
-  {
-    name: 'an OR with statistics',
-    setup: [...setup, 'ANALYZE'],
-    statements: encodeStatements([...queries, ...joins]),
-  },
-  { name: 'an OR in a change', setup: setup, statements: encodeStatements(changes) },
-  {
-    name: 'an OR in a change that sets off a trigger',
-    setup: [...setup, ...triggers],
-    statements: encodeStatements(changes),
-  },
+  { name: 'an OR with statistics', setup: [...setup, 'ANALYZE'], statements: [...queries, ...joins] },
+  { name: 'an OR in a change', setup: setup, statements: changes },
+  { name: 'an OR in a change that sets off a trigger', setup: [...setup, ...triggers], statements: changes },
   { name: 'an OR in a step of a trigger', setup: stepSetup, statements: stepStatements },
-  {
-    name: 'an OR beside the filter of a partial index',
-    setup: filterSetup,
-    statements: encodeStatements(filterStatements),
-  },
-  { name: 'an OR of many sides', setup: setup, statements: encodeStatements(manySides) },
+  { name: 'an OR beside the filter of a partial index', setup: filterSetup, statements: filterStatements },
+  { name: 'an OR of many sides', setup: setup, statements: manySides },
 ]);
