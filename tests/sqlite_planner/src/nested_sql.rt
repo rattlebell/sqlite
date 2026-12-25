@@ -1,0 +1,573 @@
+//! The SQL that a virtual table runs within a statement: what it does and what undoes it, when the compiler makes a
+//! program anew, and what it refuses.
+
+use std::mem;
+use std::sync::{Arc, Mutex};
+
+use rattlebell__sqlite_format::{DatabaseHeader, TextEncoding, Value};
+use rattlebell__sqlite_functions::{ArgumentCount, FunctionDefinition};
+use rattlebell__sqlite_planner::NestedSqlCompiler;
+use rattlebell__sqlite_schema::{Access, Action, Authorization, Authorizer};
+use rattlebell__sqlite_vm::{
+    CallError, ColumnDeclaration, ConflictClause, ConflictResolution, ConnectedTable, ConstructorCall, Creation,
+    HostStatement, IndexPlan, IndexQuestion, Instruction, Module, ProgramBuilder, SqlCompiler, Step, Table,
+    TableChange, TableCreator, TableDeclaration, TableScan, TableWriter, TextSettings, VirtualChange, VmError,
+};
+use sqlite_schema_tests::support::text as schema_text;
+use sqlite_test_support::pages::{in_encoding, ENCODINGS};
+use sqlite_vm_tests::support::{define_main, integer, integers, load_one, text, Rows, NULL, READING};
+
+use super::support::module_handles::ModuleHandles;
+use super::support::{Failure, FailureStage, PlannedConnection, MAIN_PATH};
+
+pub fn run() {
+    for encoding in ENCODINGS {
+        check_statements(encoding);
+    }
+    check_undone_statements();
+    check_drop_outside_of_an_end();
+    check_rename();
+    check_kept_programs();
+    check_programs_behind_changes();
+    check_programs_behind_undone_changes();
+    check_bound_of_kept_programs();
+    check_defensive_mode();
+    check_text_settings();
+    check_shared_page();
+    check_tasks();
+    check_page_size();
+    check_compiler_without_schemas();
+}
+
+/// What a table does within a call.
+type Job = Box<dyn FnOnce(&mut dyn HostStatement) -> Result<(), CallError> + Send>;
+
+/// The module and its table in one. A copy stands for the same one. The next creation, INSERT, rename, or end of a
+/// table does the job that a test gave it.
+#[derive(Clone, Default)]
+struct Script {
+    job: Arc<Mutex<Option<Job>>>,
+}
+
+impl Script {
+    fn plan(&self, job: impl FnOnce(&mut dyn HostStatement) -> Result<(), CallError> + Send + 'static) {
+        *self.job.lock().unwrap() = Some(Box::new(job));
+    }
+
+    fn do_job(&self, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        let job = self.job.lock().unwrap().take();
+        job.map_or(Ok(()), |job| job(host))
+    }
+}
+
+impl Module for Script {
+    fn name(&self) -> &str {
+        "script"
+    }
+
+    fn connect(
+        &self,
+        _call: &ConstructorCall<'_>,
+        _host: &mut dyn HostStatement,
+    ) -> Result<ConnectedTable, CallError> {
+        let declaration = TableDeclaration::new(vec![ColumnDeclaration::new("a")])?;
+        Ok(ConnectedTable::new(Arc::new(self.clone()), declaration)?)
+    }
+
+    fn creation(&self) -> Creation<'_> {
+        Creation::Creates(self)
+    }
+
+    fn is_shadow_name(&self, suffix: &str) -> bool {
+        suffix.eq_ignore_ascii_case("kept")
+    }
+}
+
+impl TableCreator for Script {
+    fn create(&self, call: &ConstructorCall<'_>, host: &mut dyn HostStatement) -> Result<ConnectedTable, CallError> {
+        self.do_job(host)?;
+        self.connect(call, host)
+    }
+}
+
+impl Table for Script {
+    fn best_index(&self, _question: &IndexQuestion) -> Result<Option<IndexPlan>, CallError> {
+        Ok(None)
+    }
+
+    fn open(&self, _host: &mut dyn HostStatement) -> Result<Box<dyn TableScan + Send>, CallError> {
+        panic!("no program reads a script")
+    }
+
+    fn writer(&self) -> Option<&(dyn TableWriter + Send + Sync)> {
+        Some(self)
+    }
+
+    fn rename(&self, _name: &str, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        self.do_job(host)
+    }
+
+    fn destroy(&self, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        self.do_job(host)
+    }
+}
+
+impl TableWriter for Script {
+    fn update(
+        &self,
+        _change: &TableChange<'_>,
+        _resolution: ConflictResolution,
+        host: &mut dyn HostStatement,
+    ) -> Result<Option<i64>, CallError> {
+        self.do_job(host).map(|()| None)
+    }
+}
+
+/// The rows of a text of one statement.
+fn rows_of(host: &mut dyn HostStatement, sql: &str) -> Result<Rows, CallError> {
+    rows_under(host, sql, TextSettings::default())
+}
+
+fn rows_under(host: &mut dyn HostStatement, sql: &str, settings: TextSettings) -> Result<Rows, CallError> {
+    let statement = host.prepare_sql(sql, settings, Vec::new())?;
+    host.run_to_end(statement)
+}
+
+/// Counts how often a statement is compiled that reads the table `t` once.
+#[derive(Default)]
+struct ReadCounter {
+    count: Mutex<usize>,
+}
+
+impl Authorizer for ReadCounter {
+    fn authorize(&self, access: &Access<'_>) -> Authorization {
+        if matches!(access.action, Action::Read { table, .. } if *table == schema_text("t")) {
+            *self.count.lock().unwrap() += 1;
+        }
+        Authorization::Allow
+    }
+}
+
+/// A connection with the table `v` of the script.
+struct Bench {
+    connection: PlannedConnection,
+    script: Script,
+}
+
+impl Bench {
+    fn new(encoding: TextEncoding) -> Bench {
+        Bench::over(PlannedConnection::in_memory(encoding))
+    }
+
+    fn over(mut connection: PlannedConnection) -> Bench {
+        let script = Script::default();
+        let modules = ModuleHandles::new(vec![Arc::new(script.clone())]);
+        connection.schema.environment.modules = Arc::new(modules);
+        connection.rows("CREATE VIRTUAL TABLE IF NOT EXISTS v USING script");
+        Bench { connection, script }
+    }
+
+    /// Does a job within an INSERT into `v`, which names no database that is written, so that the job may write any.
+    fn within(
+        &mut self,
+        job: impl FnOnce(&mut dyn HostStatement) -> Result<(), CallError> + Send + 'static,
+    ) -> Result<(), Failure> {
+        self.script.plan(job);
+        let table = self.connection.connect_table("v");
+        let program = define_main(ProgramBuilder::new(self.connection.encoding()), &[READING], |routine| {
+            let table = routine.virtual_table(table);
+            let (rowid, columns) = (load_one(routine, NULL), load_one(routine, NULL).into());
+            let change = VirtualChange::Insert { rowid, columns };
+            let resolution = ConflictResolution::Fail(ConflictClause::Abort);
+            routine.push(Instruction::VirtualUpdate { table, change, resolution, is_last_rowid: false });
+        });
+        self.connection.rows_of_program(program).map(|rows| assert!(rows.is_empty()))
+    }
+
+    /// The rows of texts that one INSERT runs, each of which has to be taken.
+    fn rows_within(&mut self, texts: &[&str]) -> Rows {
+        let answer: Arc<Mutex<Rows>> = Arc::default();
+        let rows = Arc::clone(&answer);
+        let texts: Vec<String> = texts.iter().map(|text| text.to_string()).collect();
+        let done = self.within(move |host| {
+            for text in texts {
+                let given = rows_of(host, &text);
+                let given = given.unwrap_or_else(|failure| panic!("{}: {}", failure.message(), text));
+                rows.lock().unwrap().extend(given);
+            }
+            Ok(())
+        });
+        assert_eq!(done, Ok(()));
+        let rows = mem::take(&mut *answer.lock().unwrap());
+        rows
+    }
+
+    /// The message with which a text has to fail within an INSERT, which goes on and comes to its end.
+    fn failure_within(&mut self, text: &str) -> String {
+        let answer: Arc<Mutex<Option<String>>> = Arc::default();
+        let (message, text) = (Arc::clone(&answer), text.to_string());
+        let done = self.within(move |host| {
+            match rows_of(host, &text) {
+                Ok(rows) => panic!("taken: {}: {:?}", text, rows),
+                Err(failure) => *message.lock().unwrap() = Some(failure.message().into_owned()),
+            }
+            assert_eq!(rows_of(host, "SELECT 7"), Ok(integers([7])));
+            Ok(())
+        });
+        assert_eq!(done, Ok(()));
+        let message = answer.lock().unwrap().take();
+        message.unwrap()
+    }
+
+    /// Has another authorizer count from now on.
+    fn count_reads(&mut self) -> Arc<ReadCounter> {
+        let counter = Arc::new(ReadCounter::default());
+        self.connection.schema.environment.authorizer = Some(counter.clone());
+        counter
+    }
+}
+
+/// Every kind of statement over each database, in one call. The outer statement and those behind it find what they did.
+fn check_statements(encoding: TextEncoding) {
+    let mut bench = Bench::new(encoding);
+    bench.connection.rows("ATTACH ':memory:' AS other");
+    let stored = |value: &str| in_encoding(text(value), encoding);
+    for schema in ["main", "temp", "other"] {
+        let texts = [
+            "CREATE TABLE #.t(a INTEGER PRIMARY KEY, b)",
+            "INSERT INTO #.t VALUES (1, 'é'), (2, 'x'), (3, 'y')",
+            "UPDATE #.t SET b = b || a WHERE a < 3",
+            "DELETE FROM #.t WHERE a = 2",
+            "SELECT * FROM #.t",
+            "ALTER TABLE #.t RENAME TO u",
+            "SELECT a FROM #.u",
+        ]
+        .map(|text| text.replace('#', schema));
+        let rows = bench.rows_within(&texts.each_ref().map(String::as_str));
+        let left = [vec![integer(1), stored("é1")], vec![integer(3), stored("y")]];
+        assert_eq!(rows, [&left[..], &integers([1, 3])].concat(), "{}", schema);
+        assert_eq!(bench.connection.rows(&format!("SELECT * FROM {}.u", schema)), left, "{}", schema);
+
+        // A tree goes only while a table is destroyed.
+        bench.connection.rows(&format!("CREATE VIRTUAL TABLE {}.w USING script", schema));
+        let drop_kept = format!("DROP TABLE {}.u", schema);
+        bench.script.plan(move |host| rows_of(host, &drop_kept).map(drop));
+        bench.connection.rows(&format!("DROP TABLE {}.w", schema));
+        let names = bench.connection.rows(&format!("SELECT name FROM {}.sqlite_schema", schema));
+        assert_eq!(names.len(), usize::from(schema == "main"), "{}", schema);
+    }
+}
+
+/// A failure of the table takes back what its statements wrote, and so does one of the creation.
+fn check_undone_statements() {
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    bench.connection.rows("CREATE TABLE t(a); INSERT INTO t VALUES (1)");
+    let write_and_fail = |host: &mut dyn HostStatement| {
+        rows_of(host, "INSERT INTO t VALUES (2)")?;
+        rows_of(host, "CREATE TABLE u(a)")?;
+        rows_of(host, "INSERT INTO u SELECT a FROM t")?;
+        assert_eq!(rows_of(host, "SELECT a FROM u"), Ok(integers([1, 2])));
+        Err(CallError::failed("no more"))
+    };
+    let failure = bench.within(write_and_fail).unwrap_err();
+    assert_eq!((failure.stage, failure.message.as_str()), (FailureStage::Running, "no more"));
+    bench.script.plan(write_and_fail);
+    assert_eq!(bench.connection.failure("CREATE VIRTUAL TABLE w USING script").1, "no more");
+    assert_eq!(bench.connection.rows("SELECT * FROM t"), integers([1]));
+    let names = bench.connection.rows("SELECT name FROM sqlite_schema");
+    assert_eq!(names, [[text("v")], [text("t")]]);
+
+    // A nested statement that fails undoes itself alone.
+    bench.connection.rows("CREATE UNIQUE INDEX i ON t(a)");
+    assert_eq!(bench.failure_within("INSERT INTO t VALUES (5), (1)"), "UNIQUE constraint failed: t.a");
+    assert_eq!(bench.connection.rows("SELECT * FROM t"), integers([1]));
+}
+
+fn check_drop_outside_of_an_end() {
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    bench.connection.rows("CREATE TABLE t(a)");
+    assert_eq!(bench.failure_within("DROP TABLE t"), "database table is locked");
+    assert!(bench.connection.rows("SELECT * FROM t").is_empty());
+}
+
+/// While a module renames its tables, SQLite leaves the texts of others as they are, as with fts5 a foreign key to
+/// `t_data`. Behind that it changes them again.
+fn check_rename() {
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    bench.connection.rows("CREATE TABLE v_kept(a); CREATE TABLE child(a REFERENCES v_kept)");
+    bench.script.plan(|host| rows_of(host, "ALTER TABLE v_kept RENAME TO w_kept").map(drop));
+    bench.connection.rows("ALTER TABLE v RENAME TO w");
+    let names = "SELECT name FROM sqlite_schema";
+    assert_eq!(bench.connection.rows(names), [[text("w")], [text("w_kept")], [text("child")]]);
+    let sql_of_child = "SELECT sql FROM sqlite_schema WHERE name = 'child'";
+    let sql = "CREATE TABLE child(a REFERENCES v_kept)";
+    assert_eq!(bench.connection.rows(sql_of_child), [[text(sql)]]);
+    bench.connection.rows("CREATE TABLE v_kept(a); ALTER TABLE v_kept RENAME TO x");
+    let sql = "CREATE TABLE child(a REFERENCES \"x\")";
+    assert_eq!(bench.connection.rows(sql_of_child), [[text(sql)]]);
+}
+
+const READ_OF_T: &str = "SELECT a FROM t";
+
+/// A bench with the table `t`, which holds a row, and with a counter.
+fn counting_bench() -> (Bench, Arc<ReadCounter>) {
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    bench.connection.rows("CREATE TABLE t(a); INSERT INTO t VALUES (1)");
+    let counter = bench.count_reads();
+    (bench, counter)
+}
+
+/// Runs `READ_OF_T` in two statements, twice in each, and holds the number of times it is compiled to `count`.
+fn check_count(bench: &mut Bench, counter: &ReadCounter, count: usize, what: &str) {
+    *counter.count.lock().unwrap() = 0;
+    for _ in 0..2 {
+        assert_eq!(bench.rows_within(&[READ_OF_T, READ_OF_T]), integers([1, 1]), "{}", what);
+    }
+    assert_eq!(*counter.count.lock().unwrap(), count, "{}", what);
+}
+
+fn check_kept_programs() {
+    let (mut bench, counter) = counting_bench();
+    check_count(&mut bench, &counter, 1, "the first time");
+    check_count(&mut bench, &counter, 0, "behind that");
+    bench.connection.rows("INSERT INTO t VALUES (2); DELETE FROM t WHERE a = 2");
+    check_count(&mut bench, &counter, 0, "behind a change of rows");
+
+    // Under other settings a text is another one.
+    *counter.count.lock().unwrap() = 0;
+    for _ in 0..2 {
+        let settings = TextSettings { allows_virtual_tables: false, ..TextSettings::default() };
+        assert_eq!(bench.within(move |host| rows_under(host, READ_OF_T, settings).map(drop)), Ok(()));
+    }
+    assert_eq!(*counter.count.lock().unwrap(), 1);
+}
+
+fn check_programs_behind_changes() {
+    let (mut bench, counter) = counting_bench();
+    check_count(&mut bench, &counter, 1, "the first time");
+    bench.connection.rows("CREATE TABLE u(a)");
+    check_count(&mut bench, &counter, 1, "a change of the schema");
+
+    // The connection has not read the schema since, so it hands over the old one.
+    bench.rows_within(&["CREATE TABLE w(a)"]);
+    check_count(&mut bench, &counter, 1, "a change by a nested statement");
+    assert!(bench.connection.rows("SELECT * FROM w").is_empty());
+    check_count(&mut bench, &counter, 1, "a schema that the connection read");
+
+    let mut other = bench.connection.open_beside(MAIN_PATH, TextEncoding::Utf8);
+    other.rows("CREATE TABLE late(a); INSERT INTO late VALUES (3)");
+    check_count(&mut bench, &counter, 1, "a change by another connection");
+    other.rows("CREATE TABLE later(a); INSERT INTO later VALUES (4)");
+    assert_eq!(bench.rows_within(&["SELECT a FROM later"]), integers([4]));
+    check_count(&mut bench, &counter, 1, "a text over what another connection made");
+    assert_eq!(bench.failure_within("SELECT a FROM never"), "no such table: never");
+    check_count(&mut bench, &counter, 0, "a text that fails under the newest schema");
+
+    // From here on the connection hands over the newest schema, so nothing but the environment changes.
+    assert_eq!(bench.connection.rows("SELECT a FROM later"), integers([4]));
+    for value in [1, 2] {
+        let function = FunctionDefinition::scalar("f", ArgumentCount::Exactly(0), move |_| Ok(integer(value).into()));
+        bench.connection.schema.register([function.unwrap()]);
+        check_count(&mut bench, &counter, 1, "a function");
+        assert_eq!(bench.rows_within(&["SELECT f()"]), integers([value]));
+    }
+
+    bench.connection.rows("PRAGMA recursive_triggers = 1");
+    check_count(&mut bench, &counter, 1, "a setting");
+    bench.connection.rows("PRAGMA recursive_triggers = 1");
+    check_count(&mut bench, &counter, 0, "a setting that was so already");
+
+    let another = bench.count_reads();
+    check_count(&mut bench, &another, 1, "another authorizer");
+    assert_eq!(*counter.count.lock().unwrap(), 0);
+}
+
+/// The cookie of a change that was undone comes again with the next change, for a table with other columns.
+fn check_programs_behind_undone_changes() {
+    let first = ["CREATE TABLE y(a)", "INSERT INTO y VALUES (1)", "SELECT * FROM y"];
+    let second = ["CREATE TABLE y(a, b)", "INSERT INTO y VALUES (2, 3)", "SELECT * FROM y"];
+    let mut bench = Bench::new(TextEncoding::Utf8);
+
+    bench.connection.rows("BEGIN");
+    assert_eq!(bench.rows_within(&first), integers([1]));
+    bench.connection.rows("ROLLBACK");
+    assert_eq!(bench.rows_within(&second), [[integer(2), integer(3)]]);
+
+    // The connection itself reads what the table made before the savepoint takes it back.
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    bench.connection.rows("BEGIN; SAVEPOINT s");
+    assert_eq!(bench.rows_within(&first), integers([1]));
+    assert_eq!(bench.connection.rows("SELECT * FROM y"), integers([1]));
+    bench.connection.rows("ROLLBACK TO s");
+    assert_eq!(bench.rows_within(&second), [[integer(2), integer(3)]]);
+    assert_eq!(bench.connection.rows("COMMIT; SELECT * FROM y"), [[integer(2), integer(3)]]);
+
+    // A statement that failed.
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    let done = bench.within(move |host| {
+        for text in first {
+            rows_of(host, text)?;
+        }
+        Err(CallError::failed("no more"))
+    });
+    assert_eq!(done.unwrap_err().message, "no more");
+    assert_eq!(bench.rows_within(&second), [[integer(2), integer(3)]]);
+}
+
+/// `MOST_PROGRAMS` in `nested.rt` of the package.
+fn check_bound_of_kept_programs() {
+    let (mut bench, counter) = counting_bench();
+    check_count(&mut bench, &counter, 1, "the first time");
+    let run_others = |bench: &mut Bench, numbers: std::ops::Range<usize>| {
+        let done = bench.within(move |host| {
+            for number in numbers {
+                assert_eq!(rows_of(host, &format!("SELECT {}", number)), Ok(integers([number as i64])));
+            }
+            Ok(())
+        });
+        assert_eq!(done, Ok(()));
+    };
+    run_others(&mut bench, 0..999);
+    check_count(&mut bench, &counter, 0, "as many programs as are kept");
+    run_others(&mut bench, 999..1000);
+    check_count(&mut bench, &counter, 1, "one program more");
+}
+
+/// Defensive mode keeps the tables of a module from the statements of the connection, and not from the module. The
+/// schema table it keeps from both.
+fn check_defensive_mode() {
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    bench.connection.rows(
+        "CREATE TABLE v_kept(a); CREATE TABLE t(a); CREATE TABLE u(a); \
+         CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO v_kept VALUES (new.a); END; \
+         CREATE TRIGGER s AFTER INSERT ON u BEGIN DELETE FROM sqlite_schema; END",
+    );
+    bench.connection.schema.environment.settings.is_defensive = true;
+    let kept = (FailureStage::Preparing, "table v_kept may not be modified".to_string());
+    for allows_schema_writes in [false, true] {
+        bench.connection.schema.environment.settings.allows_schema_writes = allows_schema_writes;
+        for statement in ["INSERT INTO v_kept VALUES (1)", "INSERT INTO t VALUES (1)"] {
+            assert_eq!(bench.connection.failure(statement), kept, "{}", statement);
+            bench.rows_within(&[statement]);
+        }
+        for statement in ["DELETE FROM sqlite_schema", "INSERT INTO u VALUES (1)"] {
+            let message = "table sqlite_master may not be modified";
+            assert_eq!(bench.failure_within(statement), message, "{}", statement);
+        }
+    }
+    assert_eq!(bench.connection.rows("SELECT * FROM v_kept"), integers([1, 1, 1, 1]));
+    assert_eq!(bench.connection.rows("SELECT name FROM sqlite_schema").len(), 6);
+}
+
+fn check_text_settings() {
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    for (sql, settings, message) in [
+        (
+            "SELECT * FROM v",
+            TextSettings { allows_virtual_tables: false, ..TextSettings::default() },
+            "no such table: v",
+        ),
+        (
+            "SELECT fts5(1)",
+            TextSettings { is_from_schema: true, ..TextSettings::default() },
+            "unsafe use of fts5()",
+        ),
+    ] {
+        let done = bench.within(move |host| {
+            assert_eq!(rows_under(host, sql, settings).unwrap_err().message(), message);
+            Ok(())
+        });
+        assert_eq!(done, Ok(()));
+    }
+}
+
+/// How long the text of the table is whose row fills the damaged schema.
+const LONG_TEXT: usize = 500_000;
+
+/// What the bound of the rows answers, and no check of the machine.
+const MALFORMED_SCHEMA: &str = "malformed database schema (?)";
+
+/// How many cells a page of 4096 bytes has at most, past which it is damaged by itself. `MX_CELL` in `btreeInt.h`.
+const MOST_CELLS: u16 = (4096 - 8) / 6;
+
+/// In a damaged file every cell of the schema table can be the same one. The rows of this one would have 340 MB.
+fn check_shared_page() {
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    bench.connection.rows(&format!("CREATE TABLE t(a /* {} */)", "x".repeat(LONG_TEXT)));
+    bench.connection.plant("/damaged", &with_shared_cell(bench.connection.file(MAIN_PATH)));
+    let failure = bench.connection.failure("ATTACH '/damaged' AS damaged");
+    assert_eq!(failure, (FailureStage::Running, MALFORMED_SCHEMA.to_string()));
+
+    bench.connection.plant(MAIN_PATH, &with_shared_cell(bench.connection.file(MAIN_PATH)));
+    let done = bench.within(|host| {
+        assert_eq!(rows_of(host, "SELECT * FROM u").unwrap_err().message(), MALFORMED_SCHEMA);
+        Ok(())
+    });
+    assert_eq!(done, Ok(()));
+}
+
+/// The database with the next cookie, in whose first page as many cells as fit are the newest one.
+fn with_shared_cell(mut file: Vec<u8>) -> Vec<u8> {
+    let mut header = DatabaseHeader::parse(&file).unwrap();
+    header.fields.caller.schema_cookie += 1;
+    header.change_counter += 1;
+    header.version_valid_for = header.change_counter;
+    header.write_to(&mut file);
+    // Behind the header of the database stands that of the page: the number of its cells at 103, where the first one
+    // begins at 105, and from 108 on where each one begins.
+    let content_start = [file[105], file[106]];
+    let count = MOST_CELLS.min((u16::from_be_bytes(content_start) - 108) / 2);
+    assert_eq!(count, MOST_CELLS);
+    file[103..105].copy_from_slice(&count.to_be_bytes());
+    for place in 0..usize::from(count) {
+        file[108 + 2 * place..110 + 2 * place].copy_from_slice(&content_start);
+    }
+    file
+}
+
+/// What the connection does itself is refused within a statement, which goes on. The machine refuses what a transaction
+/// does.
+fn check_tasks() {
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    bench.connection.rows("ATTACH ':memory:' AS other");
+    for (statement, message) in [
+        ("ATTACH ':memory:' AS x", "cannot run ATTACH within another statement"),
+        ("DETACH other", "cannot run DETACH within another statement"),
+        ("VACUUM", "cannot run VACUUM within another statement"),
+        ("VACUUM INTO '/copy'", "cannot run VACUUM within another statement"),
+        ("PRAGMA foreign_keys = 1", "cannot run PRAGMA foreign_keys within another statement"),
+        ("PRAGMA page_size = 512", "cannot run PRAGMA page_size within another statement"),
+        ("BEGIN", "a statement within another one cannot begin or end a transaction"),
+        ("COMMIT", "a statement within another one cannot begin or end a transaction"),
+        ("SAVEPOINT s", "a statement within another one cannot begin or end a transaction"),
+        ("", "the text holds no statement"),
+        (" -- nothing", "the text holds no statement"),
+        ("SELECT", "incomplete input"),
+        ("ANALYZE", "this version of the planner does not take ANALYZE"),
+    ] {
+        assert_eq!(bench.failure_within(statement), message, "{}", statement);
+    }
+    assert!(!bench.connection.is_in_transaction());
+    bench.connection.rows("DETACH other");
+    assert_eq!(bench.rows_within(&["SELECT 1; SELECT 2"]), integers([1]));
+}
+
+fn check_page_size() {
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    assert_eq!(bench.rows_within(&["PRAGMA page_size", "PRAGMA temp.page_size"]), integers([4096, 4096]));
+}
+
+/// A compiler that no connection told a schema says so.
+fn check_compiler_without_schemas() {
+    let mut bench = Bench::new(TextEncoding::Utf8);
+    let done = bench.within(|host| {
+        let compiler = NestedSqlCompiler::new();
+        let failure = compiler.compile("SELECT 1", TextSettings::default(), host).err().unwrap();
+        assert_eq!(failure.error, VmError::Failed);
+        assert_eq!(failure.message(), "no schema is known for sql within a statement");
+        let statement = host.prepare_sql("SELECT 1", TextSettings::default(), Vec::new())?;
+        assert_eq!(host.step(statement), Ok(Step::Row));
+        Ok(())
+    });
+    assert_eq!(done, Ok(()));
+}

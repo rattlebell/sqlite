@@ -99,7 +99,18 @@ const buildOtherModulePattern = (moduleNames) =>
   );
 };
 
-// The modules of sqlite_planner, each with the others it may name.
+// What most modules of sqlite_planner may name of sqlite_vm: values, and nothing a program is made of.
+const plannerValueNames = [
+  ...['Affinity', 'BinaryOperator', 'BuildError', 'Comparison', 'ConflictClause', 'ConflictResolution', 'DatabaseId'],
+  ...['DatabaseUse', 'TransactionAction', 'apply_affinity', 'cast'],
+];
+
+// What the one that runs programs may name of it: how a finished one is run, and nothing one is made of either.
+const plannerRunNames =
+  ['CallError', 'HostStatement', 'Program', 'Row', 'SqlCompiler', 'StatementId', 'Step', 'TextSettings'];
+
+// The modules of sqlite_planner, each with the others it may name, and with the names of sqlite_vm where these are not
+// plannerValueNames. Only write may name all of them, so that a program is made there alone.
 const plannerModules = [
   { name: 'access', namedModules: ['error', 'plan'] },
   { name: 'choose', namedModules: ['access', 'depth', 'environment', 'error', 'expression', 'plan'] },
@@ -107,21 +118,16 @@ const plannerModules = [
   { name: 'environment', namedModules: ['error'] },
   { name: 'error', namedModules: [] },
   { name: 'expression', namedModules: ['error'] },
+  { name: 'nested', namedModules: ['choose', 'environment', 'error', 'write'], vmNames: plannerRunNames },
   { name: 'plan', namedModules: [] },
   { name: 'write', namedModules: ['depth', 'error', 'expression', 'plan'] },
 ];
 
-// What a file of sqlite_planner outside of write may name of sqlite_vm: values, and nothing a program is made of.
-const plannerVmNames = [
-  ...['Affinity', 'BinaryOperator', 'BuildError', 'Comparison', 'ConflictClause', 'ConflictResolution', 'DatabaseId'],
-  ...['DatabaseUse', 'TransactionAction', 'apply_affinity', 'cast'],
-];
-
-// The name of sqlite_vm where no such name alone, or list of them, follows: another name, a glob, a path into a module,
-// or another name for the package.
-const buildOtherVmNamePattern = () =>
+// The name of sqlite_vm where none of vmNames alone, or list of them, follows: another name, a glob, a path into a
+// module, or another name for the package.
+const buildOtherVmNamePattern = (vmNames) =>
 {
-  const name = `(?:${plannerVmNames.join('|')})\\b`;
+  const name = `(?:${vmNames.join('|')})\\b`;
 
   return new RegExp(
     `\\brattlebell__sqlite_vm\\b(?!\\s*::\\s*(?:${name}|\\{\\s*${name}(?:\\s*,\\s*${name})*\\s*,?\\s*\\}))`,
@@ -149,6 +155,16 @@ const plannerEdgeSearches = plannerModules.map((plannerModule) =>
       `${plannerModule.name} of sqlite_planner names crate other than in a path to ${moduleNames.join(', ')}`,
   };
 });
+
+const plannerVmSearches = plannerModules
+  .filter((plannerModule) => plannerModule.name !== 'write')
+  .map(({ name, vmNames = plannerValueNames }) => ({
+    rule: 'rule 7',
+    isSearchedIn: (path) => findPlannerModuleName(path) === name,
+    pattern: buildOtherVmNamePattern(vmNames),
+    formatFault: (crateName) =>
+      `${name} of sqlite_planner names more of ${crateName} than ${vmNames.join(', ')}, each alone or in one list`,
+  }));
 
 // What no code of the files isSearchedIn takes may hold; formatFault takes the text the pattern found.
 const sourceSearches = [
@@ -214,13 +230,7 @@ const sourceSearches = [
     pattern: /\bsuper\b/gu,
     formatFault: () => 'a file of sqlite_planner writes super: write the path from crate::',
   },
-  {
-    rule: 'rule 7',
-    isSearchedIn: (path) => ![null, 'write'].includes(findPlannerModuleName(path)),
-    pattern: buildOtherVmNamePattern(),
-    formatFault: (crateName) =>
-      `a file outside of write names more of ${crateName} than ${plannerVmNames.join(', ')}, each alone or in one list`,
-  },
+  ...plannerVmSearches,
 ];
 
 // At most one breach, at the first place that is no mod line, no pub use line, and not the hidden public core.

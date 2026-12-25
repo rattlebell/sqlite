@@ -68,7 +68,8 @@ const plannerRootPath = 'packages/sqlite_planner/src/lib.rt';
 const plannerAccessPath = 'packages/sqlite_planner/src/access/terms.rt';
 const plannerPlanModulePath = 'packages/sqlite_planner/src/plan.rt';
 const plannerPlanPath = 'packages/sqlite_planner/src/plan/loops.rt';
-const plannerWritePath = 'packages/sqlite_planner/src/write/loops.rt';
+const plannerNestedPath = 'packages/sqlite_planner/src/nested.rt';
+const plannerWritePath ='packages/sqlite_planner/src/write/loops.rt';
 const plannerUnknownPath = 'packages/sqlite_planner/src/helpers/loops.rt';
 
 describe('blankCommentsAndLiterals', () =>
@@ -143,7 +144,15 @@ describe('findRuleBreaches of a source file', () =>
       { name: 'one by its full path', text: 'struct A(\nrattlebell__sqlite_vm::Program);', line: 2 },
       { name: 'a longer name than one allowed', text: 'use rattlebell__sqlite_vm::Comparisons;', line: 1 },
       { name: 'every name of the machine', text: 'use rattlebell__sqlite_vm::*;', line: 1 },
+      { name: 'the host of a nested statement in a plan', text: 'use rattlebell__sqlite_vm::HostStatement;', line: 1 },
+      { name: 'the nested statements in a plan', text: 'use crate::nested::A;', line: 1 },
     ].map((testCase) => ({ ...testCase, path: plannerPlanPath, rule: 'rule 7' })),
+    ...[
+      { name: 'an instruction beside a program', text: 'use rattlebell__sqlite_vm::{Program, Instruction};', line: 1 },
+      { name: 'the builder of programs', text: '\nuse rattlebell__sqlite_vm::ProgramBuilder;', line: 2 },
+      { name: 'a plan where nested statements run', text: 'use crate::plan::loops::A;', line: 1 },
+    ].map((testCase) => ({ ...testCase, path: plannerNestedPath, rule: 'rule 7' })),
+    { name: 'what runs in the writer', path: plannerWritePath, text: 'use crate::nested::A;', rule: 'rule 7', line: 1 },
     { name: 'an unknown module', path: plannerUnknownPath, text: 'use crate::error::A;', rule: 'rule 7', line: 1 },
   ];
 
@@ -194,6 +203,11 @@ describe('findRuleBreaches of a source file', () =>
       name: 'an instruction in the writer of the planner',
       path: plannerWritePath,
       text: 'use crate::plan::loops::A;\nuse rattlebell__sqlite_vm::{Instruction, Label};',
+    },
+    {
+      name: 'what runs a program where nested statements run',
+      path: plannerNestedPath,
+      text: 'use crate::choose::plan;\nuse crate::write::A;\nuse rattlebell__sqlite_vm::{HostStatement, Program, Step};',
     },
     { name: 'the one unconfined file', path: 'packages/sqlite_vfs/src/linux.rt', text: '#[unconfined]\nfn a() {}' },
     { name: 'the one proof file', path: 'packages/sqlite_vfs/proofs/Lib.antt', text: '' },
