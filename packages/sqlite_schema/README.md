@@ -20,7 +20,7 @@ use rattlebell__sqlite_format::{SchemaFormat, TextEncoding};
 use rattlebell__sqlite_functions::{FunctionRegistry, FunctionSettings};
 use rattlebell__sqlite_schema::{
     prepare, BoundStatement, BuiltInCollations, Catalog, DatabaseAccess, DatabaseSchema, Environment, NoModules,
-    OpenDatabase, SchemaHeader, SchemaRow, SchemaSettings,
+    OpenDatabase, SchemaHeader, SchemaRow, SchemaSettings, TextSettings,
 };
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::DatabaseId;
@@ -32,6 +32,7 @@ let environment = Environment {
     modules: &NoModules,
     authorizer: None,
     settings: SchemaSettings::default(),
+    text: TextSettings::default(),
 };
 
 // What the schema table holds after `CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE)`.
@@ -175,10 +176,12 @@ What the caller hands in, an `Environment`:
   or with a NUL in a text is `vtable constructor failed`, and so is a `row_key` that is no column or stands beside the
   key of a table WITHOUT ROWID, and a table WITHOUT ROWID that takes writes with a key of several columns.
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
-- `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite. Two of them
-  belong to one text, and whoever prepares SQL for a virtual table sets them beside the others: `is_from_schema` holds
-  the text to the trust of a view, and without `allows_virtual_tables` a virtual table is `no such table`, also where a
-  view or a foreign key names it.
+- `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
+- `TextSettings` belongs to one text, with the default of a plain statement. Whoever prepares the SQL that a virtual
+  table runs sets it: `is_from_schema` holds the text to the trust of a view, and without `allows_virtual_tables` a
+  virtual table is `no such table`, also where a view or a foreign key names it. It counts for the text and for the
+  views and triggers that the text uses, and not for a text that SQLite reads for itself: one that ALTER TABLE rewrites,
+  the rows of a schema, and a view whose columns `table_list` counts.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. A type has no comparison where it holds, at any
 depth, a function, a collation, or an `f64`: so no bound expression and no query has one, and nothing that holds one of
@@ -271,7 +274,7 @@ Its trees and rows stand in the order in which SQLite makes them, first the tabl
   name that is one.
 - **Trust.** Without `PRAGMA trusted_schema`, a view, a trigger, or another text of the schema can call only functions
   and name only virtual tables that are `Trust::Innocuous`; `Trust::DirectOnly` never stands there. A statement under
-  `SchemaSettings::is_from_schema` is held to the same.
+  `TextSettings::is_from_schema` is held to the same.
 - **The authorizer** is asked while a statement is prepared, for the same accesses with the same codes and arguments; the
   end of this README names where it hears more, less, or another order. `Authorization::Ignore` for a part of a CREATE,
   a DROP, or an ALTER TABLE leaves the whole statement undone. SQLite can stop half way there, such as with a table
@@ -341,6 +344,10 @@ limit. Beside them:
   SQLite computes it in a `PRAGMA quick_check` within the statement and loses the message, so
   `ALTER TABLE t ADD n AS (abs(a)) NOT NULL` over -9223372036854775808 ends there with `SQL logic error` in place of
   `integer overflow`. The code is the same.
+- **An ALTER TABLE under `TextSettings`** is taken where SQLite refuses the statements that it makes for it. Under
+  `is_from_schema` a rename is `unsafe use of sqlite_rename_table()` there, and so on for each other form that calls a
+  function of SQLite itself. Without `allows_virtual_tables`, ADD COLUMN with a CHECK is
+  `no such table: pragma_quick_check`.
 - **A view with a column whose collation is not there** is refused by every statement and pragma that asks for its
   columns. SQLite remembers the columns, so it refuses only the first one and takes those behind it. Where the collation
   is in a later query of a UNION ALL behind FROM, nothing compares by it, and it is taken here. SQLite refuses it where
