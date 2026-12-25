@@ -124,15 +124,6 @@ const askPackageForPlan = async ({ planner }, statement) =>
   });
 };
 
-// What the package says is missing in it for a statement, or an empty text where it can prepare it or refuses it.
-export const askForMissingPart = async ({ planner }, statement) =>
-{
-  const answer = await askForValue(planner, `plan ${statementToHex(statement)}`);
-  const [stage, , , , message] = answer.split(' ');
-
-  return stage === 'unsupported' ? decodeHex(message) : '';
-};
-
 const askSqliteForPlan = async (session, statement) =>
 {
   const { rows, failure } = await askSqlite(session, `EXPLAIN QUERY PLAN ${statement}`);
@@ -251,8 +242,14 @@ export const findDamage = async ({ sqlite }) =>
     : [`the integrity check over the file of sqlite3: ${answer}\nand over that of the package: ${packageAnswer}`];
 };
 
+// Marks statements for which the package does not choose the plan of sqlite3 yet, with what it lacks.
+export const withOtherPlan = (reason, statements) =>
+{
+  return statements.map((sql) => ({ sql: sql, otherPlan: reason }));
+};
+
 // The differences of statements that run one behind the other in an open session, as texts in their order. A statement
-// is a string, or { sql, otherPlan } where the package does not choose the plan of sqlite3 yet, with what it lacks.
+// is a string, or one that withOtherPlan marks.
 export const findDifferences = async (session, statements) =>
 {
   const differences = [];
