@@ -48,6 +48,13 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Condition::PendingViolations` holds while more violations of foreign keys came than went by the end of the
     transaction, which is what `ALTER TABLE … DROP CONSTRAINT` asks. `Condition::NoViolations` asks for a count of
     exactly 0, and a `DROP TABLE` can bring it below that.
+- run SQL within a statement (#38)
+  - `HostStatement::prepare_sql` takes the text of a statement and has the `SqlCompiler` make its program, which the
+    connection gives to `Machine::set_sql_compiler`. A step has it compiled anew where the schema changed.
+  - `HostStatement::rows` runs a statement to its end and answers its rows, and `HostStatement::column_count` and
+    `Program::column_count` tell how many columns they have. `Row::to_values` copies one.
+  - `Instruction::PageSize` gives the size of the pages of a database, of an empty one the size it gets.
+  - `VmError::LockedVirtualTable` is `SQLITE_LOCKED_VTAB`, for a virtual table that takes no change under a scan.
 
 ### Fixes
 
