@@ -135,12 +135,10 @@ const values = [
   'VALUES (1), (?)',
 ];
 
-const buildSetup = () => setup;
-
 export const plannerQueryCases = createPlannerCases(83100, [
-  { name: 'scans over one table', statements: scans, buildSetup: buildSetup },
-  { name: 'lookups over one table', statements: lookups, buildSetup: buildSetup },
-  { name: 'orders over one table', statements: orders, buildSetup: buildSetup },
-  { name: 'limits over one table', statements: limits, buildSetup: buildSetup },
-  { name: 'values over one table', statements: values, buildSetup: buildSetup },
+  { name: 'scans over one table', setup: setup, statements: scans },
+  { name: 'lookups over one table', setup: setup, statements: lookups },
+  { name: 'orders over one table', setup: setup, statements: orders },
+  { name: 'limits over one table', setup: setup, statements: limits },
+  { name: 'values over one table', setup: setup, statements: values },
 ]);

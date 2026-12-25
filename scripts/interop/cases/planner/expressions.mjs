@@ -157,10 +157,13 @@ const depths = [
 
 // The first count of a depth is one that SQLite takes, and the second one that it refuses, in any encoding alike.
 export const plannerExpressionCases = [
+  ...encodings.map((encoding) => ({
+    name: `planner: expressions over pairs of values, ${encoding}`,
+    run: (bench) => compareStatements(bench, pairs, { encoding: encoding, setup: buildPairs(encoding) }),
+  })),
   ...createPlannerCases(83000, [
-    { name: 'expressions over pairs of values', statements: pairs, buildSetup: buildPairs },
-    { name: 'faults in expressions', statements: faults, buildSetup: () => tables },
-    { name: 'stored and generated columns', statements: stored, buildSetup: () => tables },
+    { name: 'faults in expressions', setup: tables, statements: faults },
+    { name: 'stored and generated columns', setup: tables, statements: stored },
   ]),
   {
     name: 'planner: deep expressions, UTF-8',

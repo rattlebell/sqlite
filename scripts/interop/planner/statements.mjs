@@ -3,6 +3,7 @@ import { encodeStatement } from '../syntax/questions.mjs';
 import { collations } from '../values.mjs';
 import { writeCondition, writeSearched } from './conditions.mjs';
 import { takeFault, writeExpression, writeLiteral, writeRow } from './expressions.mjs';
+import { writeAlternative } from './sql-parts.mjs';
 import { collate, writeStoredValue } from './tables.mjs';
 
 // Statements made from a seed over a table of tables.mjs. A clause is a function that gets the random numbers and the
@@ -184,11 +185,6 @@ export const buildStatement = (random, table, encoding) =>
 
 const MOST_INSERTED_ROWS = 4;
 
-const writeConflictClause = (random) =>
-{
-  return random.pickFrom(['', '', ' OR ABORT', ' OR ROLLBACK', ' OR FAIL', ' OR IGNORE', ' OR REPLACE', ' OR REPLACE']);
-};
-
 const pickGivenColumns = (random, table) =>
 {
   const given = table.columns.filter((column) => !column.isGenerated);
@@ -233,7 +229,7 @@ const writeInsertedQuery = (random, { scope }, columns) =>
 const writeInsert = (random, target) =>
 {
   const { table } = target;
-  const into = `INSERT${writeConflictClause(random)} INTO ${table.name}`;
+  const into = `INSERT${writeAlternative(random, 2)} INTO ${table.name}`;
 
   if (random.pickBelow(12) === 0)
   {
@@ -271,7 +267,7 @@ const writeUpdate = (random, target) =>
   });
   const where = writeWhere(random, { scope: scope });
 
-  return `UPDATE${writeConflictClause(random)} ${writeSource(random, scope)} SET ${assignments.join(', ')}${where}`;
+  return `UPDATE${writeAlternative(random, 2)} ${writeSource(random, scope)} SET ${assignments.join(', ')}${where}`;
 };
 
 const writeDelete = (random, { scope }) =>
