@@ -803,7 +803,7 @@ const compareFirstTable = async (bench) =>
 // The objects come from the statements, which find an empty database.
 const buildDatabase = (random) =>
 {
-  return { setup: [], autoVacuum: random.pickFrom(autoVacuumModes), enforcesKeys: isPicked(random, 2) };
+  return { setup: [], options: { autoVacuum: random.pickFrom(autoVacuumModes) }, enforcesKeys: isPicked(random, 2) };
 };
 
 // The next statement that the planner takes. What it lacks is mostly in the steps of a trigger, such as a join.
@@ -819,7 +819,7 @@ const buildTakenStatement = async (session, random, state) =>
   return text;
 };
 
-const openDatabase = async (session, { random, database: { autoVacuum, enforcesKeys } }) =>
+const openDatabase = async (session, { random, database: { options: { autoVacuum }, enforcesKeys } }) =>
 {
   // The package takes a name in double quotes that nothing has for a string, which the shell does only if told to.
   await session.sqlite.ask('.dbconfig dqs_ddl on\n.dbconfig dqs_dml on');

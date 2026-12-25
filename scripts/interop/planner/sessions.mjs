@@ -324,7 +324,9 @@ export const compareStatement = async (
 // stands on the file of the package. No transaction may be open in the package.
 export const findDamage = async ({ sqlite }) =>
 {
-  const checkFile = (file) => sqlite.ask(`.open ${file}\nPRAGMA integrity_check;`);
+  // A failure of the check names the line of the input that it stands in.
+  const checkFile = async (file) =>
+    (await sqlite.ask(`.open ${file}\nPRAGMA integrity_check;`)).replace(/ near line \d+/u, '');
   const answer = await checkFile(SQLITE_DATABASE);
   const packageAnswer = await checkFile(PACKAGE_DATABASE);
 
@@ -352,18 +354,18 @@ export const findDifferences = async (session, statements) =>
   return differences;
 };
 
-// Holds the package to sqlite3 for statements that run one behind the other over one database. options holds the
-// encoding of the database, and setup, the statements by which sqlite3 fills it.
-export const compareStatements = async (bench, statements, options = {}) =>
+// Holds the package to sqlite3 for statements that run one behind the other over one database. commandSet is that of
+// openPlannerSession, and the other options are those of startDatabase, such as the encoding and the setup.
+export const compareStatements = async (bench, statements, { commandSet, ...options } = {}) =>
 {
-  const session = await openPlannerSession(bench);
+  const session = await openPlannerSession(bench, commandSet);
   await startDatabase(session, options);
   const differences = await findDifferences(session, statements);
 
   expectNoDifferences([...differences, ...(await findDamage(session))]);
 };
 
-const topicKeys = ['name', 'setup', 'statements'];
+const topicKeys = ['name', 'setup', 'statements', 'options'];
 
 // Without its setup a topic compares only what an empty database makes of the statements, which is the same on both
 // sides for most of them. So a key that nobody reads must not pass.
@@ -373,17 +375,24 @@ const expectKnownKeys = (topic) =>
   assert.deepEqual(others, [], `the keys of the topic "${topic.name}" that nothing reads`);
 };
 
-// Cases for topics, each { name, setup, statements }. Nothing is random in them, so firstSeed only tells the steps of
-// one from those of another.
-export const createPlannerCases = (firstSeed, topics) =>
+// Cases for topics, each { name, setup, statements, options }, where options, which a topic can lack, are further ones of
+// startDatabase. Nothing is random in them, so firstSeed only tells the steps of one from those of another.
+export const createStatementCases = (commandSet, firstSeed, topics) =>
 {
   topics.forEach(expectKnownKeys);
 
   return createTopicCases({
-    subject: 'planner',
+    subject: commandSet,
     firstSeed: firstSeed,
     topics: topics,
-    check: (bench, { setup, statements }, { encoding }) =>
-      compareStatements(bench, statements, { encoding: encoding, setup: setup }),
+    check: (bench, { setup, statements, options }, { encoding }) =>
+      compareStatements(bench, statements, {
+        ...options,
+        commandSet: commandSet,
+        encoding: encoding,
+        setup: setup,
+      }),
   });
 };
+
+export const createPlannerCases = (firstSeed, topics) => createStatementCases('planner', firstSeed, topics);

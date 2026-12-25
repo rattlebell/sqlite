@@ -12,19 +12,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::{Collation, TextEncoding, Value};
-use rattlebell__sqlite_functions::{FunctionRegistry, FunctionSettings};
+use rattlebell__sqlite_planner::PlanLine;
 use rattlebell__sqlite_rtree::{modules, register};
 use rattlebell__sqlite_schema::Relation;
 use rattlebell__sqlite_syntax::{
     parse, BinaryOperator, ConflictAction, Expression, ExpressionKind, Insert, InsertSource, LikeOperator, Name,
-    ObjectName, Parameters, ParseSettings, Query, ResultColumnKind, Select, SelectCore, SourceKind, Span, Statement,
-    StatementKind, Update,
+    ObjectName, Parameters, ParseSettings, Parsed, Query, ResultColumnKind, Select, SelectCore, SourceKind, Span,
+    Statement, StatementKind, Text, Update,
 };
 use rattlebell__sqlite_vm::{
     Affinity, CheckedPlan, Comparison, ConflictClause, ConflictResolution, ConstraintOperator, DatabaseId,
     IndexConstraint, IndexPlan, IndexQuestion, PlanAnswer, Program, RowsWanted, UsedColumns, ValueOrder,
 };
-use sqlite_planner_tests::support::{Answer, ConnectedModules, Failure, PlannedConnection};
+use sqlite_planner_tests::support::{
+    Answer, ConnectedModules, Description, Failure, FailureStage, PlannedConnection,
+};
 use sqlite_test_support::pages::in_encoding;
 use sqlite_vm_tests::support::{column_subject, integer, text, Rows};
 
@@ -42,9 +44,7 @@ pub fn tree_connection(encoding: TextEncoding) -> PlannedConnection {
 /// runs.
 pub fn with_modules(mut connection: PlannedConnection) -> PlannedConnection {
     connection.add_modules(modules());
-    let mut functions = FunctionRegistry::new(FunctionSettings::default());
-    register(&mut functions);
-    connection.schema().register(functions.functions().map(|(_, function)| function.clone()));
+    register(connection.schema().functions());
     let encoding = connection.encoding();
     connection.set_fallback(move |text, modules| plan_nested(text, modules, encoding));
     connection
@@ -61,7 +61,7 @@ pub fn run(connection: &mut PlannedConnection, text: &str) -> Answer {
             Err(_) => (None, rest.len()),
         };
         let one = match by_hand(connection, statement.as_ref(), rest) {
-            Ok(Some(rows)) => Answer { rows, failure: None },
+            Ok(Some(answer)) => answer,
             Ok(None) => connection.run(&rest[..tail]),
             Err(failure) => Answer { rows: Vec::new(), failure: Some((0, failure)) },
         };
@@ -97,13 +97,18 @@ pub fn failure(connection: &mut PlannedConnection, text: &str) -> (Option<i32>, 
     }
 }
 
-/// The plan of the table for a query over it.
+/// The plan of the table for a statement that scans it.
 pub fn plan_of(connection: &mut PlannedConnection, text: &str) -> IndexPlan {
-    let statement = parse(text.as_bytes(), &ParseSettings::default()).unwrap().statement.unwrap();
-    let query = query_of(&statement).unwrap();
-    let target = target_of(connection, source_of(query).unwrap()).unwrap().unwrap();
-    let terms = terms_of(connection, &target, query.filter.as_ref(), text).unwrap();
-    plan_for(&target, &terms).unwrap().plan().clone()
+    planned_scan(connection, text).unwrap().unwrap().plan
+}
+
+/// The same as `PlannedConnection::describe`, also for a statement that scans a virtual table.
+pub fn describe(connection: &mut PlannedConnection, text: &str) -> Description {
+    let Some(PlannedScan { table, plan, tail }) = planned_scan(connection, text)? else {
+        return connection.describe(text);
+    };
+    let detail = format!("SCAN {} VIRTUAL TABLE INDEX {}:{}", table, plan.number, plan.text.unwrap_or_default());
+    Ok((Some(vec![PlanLine { id: 1, parent: 0, detail: Text::new(detail).unwrap() }]), tail))
 }
 
 /// The program that gives the rows of a query over a virtual table, for a test that has it stand on one of them.
@@ -130,12 +135,48 @@ struct Term {
     right_side: RightSide,
 }
 
-/// The rows of a statement over a virtual table, or `None` for any other statement.
+/// How a statement scans a virtual table.
+struct PlannedScan {
+    /// The name as the statement has it.
+    table: String,
+    plan: IndexPlan,
+    /// Where the next statement begins.
+    tail: usize,
+}
+
+/// The scan of the first statement of a text, or `None` for one that scans no virtual table.
+fn planned_scan(connection: &mut PlannedConnection, text: &str) -> Result<Option<PlannedScan>, Failure> {
+    let Ok(Parsed { statement: Some(statement), tail, .. }) = parse(text.as_bytes(), &ParseSettings::default()) else {
+        return Ok(None);
+    };
+    let Some((name, filter)) = scanned_table(&statement) else { return Ok(None) };
+    let Some(target) = target_of(connection, name)? else { return Ok(None) };
+    let terms = terms_of(connection, &target, filter, text)?;
+    let plan = plan_for(&target, &terms)?.plan().clone();
+    let words: Vec<String> =
+        name.schema.iter().chain([&name.name]).map(|name| name.text().to_string()).collect();
+    Ok(Some(PlannedScan { table: words.join("."), plan, tail }))
+}
+
+/// The table whose rows a statement looks for, and its WHERE clause.
+fn scanned_table(statement: &Statement) -> Option<(&ObjectName, Option<&Expression>)> {
+    match &statement.kind {
+        StatementKind::Update(update) => Some((&update.change.table.name, update.change.filter.as_ref())),
+        StatementKind::Delete(delete) => Some((&delete.change.table.name, delete.change.filter.as_ref())),
+        _ => {
+            let query = query_of(statement)?;
+            Some((source_of(query)?, query.filter.as_ref()))
+        }
+    }
+}
+
+/// What came of a statement over a virtual table, or `None` for any other statement.
 fn by_hand(
     connection: &mut PlannedConnection,
     statement: Option<&Statement>,
     text: &str,
-) -> Result<Option<Rows>, Failure> {
+) -> Result<Option<Answer>, Failure> {
+    let changed = Ok(Some(Answer { rows: Vec::new(), failure: None }));
     let Some(statement) = statement else { return Ok(None) };
     match &statement.kind {
         StatementKind::Select(_) => {
@@ -148,19 +189,19 @@ fn by_hand(
             let Some(target) = target_of(connection, &insert.target.table.name)? else { return Ok(None) };
             let rows = new_rows(connection, &target, insert, text)?;
             programs::insert(connection, &target, resolution_of(insert.target.conflict), &rows)?;
-            Ok(Some(Vec::new()))
+            changed
         }
         StatementKind::Update(update) => {
             let Some(target) = target_of(connection, &update.change.table.name)? else { return Ok(None) };
             let assigned = assigned_values(connection, &target, update, text)?;
             let resolution = resolution_of(update.change.conflict);
             change_rows(connection, &target, update.change.filter.as_ref(), text, Some(&assigned), resolution)?;
-            Ok(Some(Vec::new()))
+            changed
         }
         StatementKind::Delete(delete) => {
             let Some(target) = target_of(connection, &delete.change.table.name)? else { return Ok(None) };
             change_rows(connection, &target, delete.change.filter.as_ref(), text, None, ABORT)?;
-            Ok(Some(Vec::new()))
+            changed
         }
         _ => Ok(None),
     }
@@ -198,7 +239,7 @@ fn target_of(connection: &mut PlannedConnection, name: &ObjectName) -> Result<Op
     Ok(Some(Target { handle, database, encoding: connection.encoding() }))
 }
 
-fn select(connection: &mut PlannedConnection, target: &Target, query: &Query, text: &str) -> Result<Rows, Failure> {
+fn select(connection: &mut PlannedConnection, target: &Target, query: &Query, text: &str) -> Result<Answer, Failure> {
     let mut columns = Vec::new();
     for column in &query.columns {
         match &column.kind {
@@ -208,26 +249,31 @@ fn select(connection: &mut PlannedConnection, target: &Target, query: &Query, te
         }
     }
     let terms = terms_of(connection, target, query.filter.as_ref(), text)?;
-    let found = matching_rows(connection, target, terms)?;
-    Ok(found.into_iter().map(|row| columns.iter().map(|column| row[place_of(*column)].clone()).collect()).collect())
+    let Answer { rows, failure } = matching_rows(connection, target, terms)?;
+    let result_of = |row: Vec<Value>| columns.iter().map(|column| row[place_of(*column)].clone()).collect();
+    Ok(Answer { rows: rows.into_iter().map(result_of).collect(), failure })
 }
 
 /// The rowid and every column of each row that meets the terms, in the order of the scan.
-fn matching_rows(connection: &mut PlannedConnection, target: &Target, terms: Vec<Term>) -> Result<Rows, Failure> {
+fn matching_rows(connection: &mut PlannedConnection, target: &Target, terms: Vec<Term>) -> Result<Answer, Failure> {
     let plan = plan_for(target, &terms)?;
     let is_checked =
         |place: usize| plan.plan().arguments.iter().any(|argument| argument.constraint == place && argument.is_checked);
     // What the plan does not check the statement does.
     let mut unchecked = Vec::new();
     for (_, term) in terms.iter().enumerate().filter(|(place, _)| !is_checked(*place)) {
-        let (ConstraintOperator::Compares(comparison), RightSide::Value(right)) = (term.operator, &term.right_side)
-        else {
-            panic!("nobody checks a term of {:?}", term.operator);
+        let comparison = match term.operator {
+            ConstraintOperator::Compares(comparison) => comparison,
+            ConstraintOperator::IsNull => Comparison::Is,
+            ConstraintOperator::IsNotNull => Comparison::IsNot,
+            operator => panic!("nobody checks a term of {:?}", operator),
         };
+        let RightSide::Value(right) = &term.right_side else { panic!("a call beside {:?}", comparison) };
         unchecked.push((place_of(term.column), comparison, affinity_of(target, term.column), right.clone()));
     }
     let program = programs::scan(target, plan.plan(), right_sides(&plan, terms), &all_columns(target));
-    let mut rows = connection.run_by_hand(program)?;
+    let mut rows = Vec::new();
+    let failure = connection.run_by_hand_into(program, &mut rows).err();
     let order = ValueOrder::new(Collation::Binary, target.encoding);
     rows.retain(|row| {
         unchecked.iter().all(|(place, comparison, affinity, right)| {
@@ -235,7 +281,7 @@ fn matching_rows(connection: &mut PlannedConnection, target: &Target, terms: Vec
             order.holds(*comparison, *affinity, left, right) == Some(true)
         })
     });
-    Ok(rows)
+    Ok(Answer { rows, failure: failure.map(|failure| (0, failure)) })
 }
 
 /// The affinity of a column, by the types that the tables of the package give theirs.
@@ -276,12 +322,22 @@ fn change_rows(
         let right_sides = right_sides(&plan, terms);
         return programs::change_one(connection, target, plan.plan(), right_sides, assigned, resolution);
     }
-    let mut rows = matching_rows(connection, target, terms)?;
+    let Answer { mut rows, failure } = matching_rows(connection, target, terms)?;
+    if let Some((_, failure)) = failure {
+        change_nothing(connection, target)?;
+        return Err(failure);
+    }
     if assigned.is_none() {
-        // SQLite keeps the rowids of a DELETE as a set, which has an order.
+        // SQLite keeps the rowids of a DELETE as a set, which has an order. A damaged tree can give one twice.
         rows.sort_by_key(|row| if let Value::Integer(rowid) = row[0] { rowid } else { panic!("no rowid: {:?}", row) });
+        rows.dedup_by(|next, row| next[0] == row[0]);
     }
     programs::change_all(connection, target, &rows, assigned, resolution)
+}
+
+/// Ends a change whose rows cannot be found. It has changed nothing, so `changes()` is 0 behind it.
+fn change_nothing(connection: &mut PlannedConnection, target: &Target) -> Result<(), Failure> {
+    programs::insert(connection, target, ABORT, &[])
 }
 
 /// The rows that an INSERT asks for. A column that it does not name is NULL.
@@ -296,6 +352,9 @@ fn new_rows(
     let source = Statement { explain: None, kind, parameters: Parameters::default(), span: Span::default() };
     let answer = run(connection, &source.to_sql().to_string());
     if let Some((_, failure)) = answer.failure {
+        if failure.stage == FailureStage::Running {
+            change_nothing(connection, target)?;
+        }
         return Err(failure);
     }
     let named: Vec<Column> = match &*insert.target.columns {
@@ -337,28 +396,31 @@ fn terms_of(
     filter: Option<&Expression>,
     text: &str,
 ) -> Result<Vec<Term>, Failure> {
-    let mut terms = Vec::new();
+    // SQLite puts each MATCH behind the comparisons, the last one first. `sqlite3WhereExprAnalyze` in `whereexpr.c`.
+    let (mut terms, mut asked) = (Vec::new(), Vec::new());
     let mut rest: Vec<&Expression> = filter.into_iter().collect();
     while let Some(expression) = rest.pop() {
-        let term = match &expression.kind {
-            ExpressionKind::Binary { operator: BinaryOperator::And, left, right } => {
-                rest.extend([&**right, &**left]);
-                continue;
-            }
-            ExpressionKind::Binary { operator, left, right } => Term {
+        match &expression.kind {
+            ExpressionKind::Binary { operator: BinaryOperator::And, left, right } => rest.extend([&**right, &**left]),
+            ExpressionKind::Binary { operator, left, right } => terms.push(Term {
                 column: column_of(target, left, text),
                 operator: ConstraintOperator::Compares(comparison_of(*operator, text)),
                 right_side: RightSide::Value(values_of(connection, &[right], text)?.remove(0)),
-            },
-            ExpressionKind::Like(like) if like.operator == LikeOperator::Match => Term {
+            }),
+            ExpressionKind::Like(like) if like.operator == LikeOperator::Match => asked.push(Term {
                 column: column_of(target, &like.operand, text),
                 operator: ConstraintOperator::Match,
                 right_side: asked_value(connection, &like.pattern, text)?,
-            },
+            }),
+            ExpressionKind::NullTest { operand, is_negated } => terms.push(Term {
+                column: column_of(target, operand, text),
+                operator: if *is_negated { ConstraintOperator::IsNotNull } else { ConstraintOperator::IsNull },
+                right_side: RightSide::Value(Value::Null),
+            }),
             _ => panic!("not by hand: {}", text),
-        };
-        terms.push(term);
+        }
     }
+    terms.extend(asked.into_iter().rev());
     Ok(terms)
 }
 

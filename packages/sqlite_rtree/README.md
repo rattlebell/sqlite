@@ -5,3 +5,100 @@ overlaps a box without a look at every row. The tables are modules of `sqlite_vm
 SQLite byte for byte, so each of the two reads and changes what the other wrote.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+
+## Example
+
+What a connection takes in, with a query of the application that SQL asks as
+`SELECT id FROM places WHERE id MATCH circle(45.3, 22.9, 5)`:
+
+```rust
+use rattlebell__sqlite_functions::{FunctionRegistry, FunctionSettings, Origin};
+use rattlebell__sqlite_rtree::{geometry, modules, query_function, register};
+use rattlebell__sqlite_vm::CallError;
+
+let names: Vec<String> = modules().iter().map(|module| module.name().to_string()).collect();
+assert_eq!(names, ["rtree", "rtree_i32"]);
+
+let mut functions = FunctionRegistry::new(FunctionSettings::default());
+register(&mut functions);
+assert!(functions.find("rtreecheck", 1).is_ok());
+
+let circle = geometry(|numbers, coordinates| {
+    let (&[x, y, radius], &[x0, x1, y0, y1]) = (numbers, coordinates) else {
+        return Err(CallError::failed("circle takes x, y, and a radius, in a table of two dimensions"));
+    };
+    Ok((x - x.min(x1).max(x0)).hypot(y - y.min(y1).max(y0)) <= radius)
+});
+functions.register(Origin::Application, query_function("circle", circle).unwrap());
+```
+
+## API
+
+- `modules()` gives the modules `rtree`, whose coordinates are floats of 32 bits, and `rtree_i32` with integers of 32
+  bits. `CREATE VIRTUAL TABLE places USING rtree(id, x0, x1, y0, y1, +name)` names the id, two columns for each
+  dimension, and behind a `+` up to 100 auxiliary columns.
+- `register(&mut FunctionRegistry)` adds the functions that look into a tree as those of `Origin::BuiltIn`.
+  `rtreenode(dimensions, node)` shows the cells of a node, `rtreedepth(node)` how deep the tree is, by its first node,
+  and `rtreecheck(table)` or `rtreecheck(database, table)` answers `ok` or what is wrong.
+- `query_function(name, function)` is the function of SQL for a query that stands behind MATCH.
+  - `geometry` makes one from a closure that answers yes or no for a box, `sqlite3_rtree_geometry_callback` in C.
+  - `QueryFunction` is `sqlite3_rtree_query_callback`: `begin` gets the arguments of the call, each a `QueryParameter`,
+    and gives the `TreeQuery` of one search.
+  - `TreeQuery::judge` gets each `Region`, the box of a node or of a row, with its level, the rowid of a row, what the
+    query said of the node around it, and how many regions still wait on each level. Its `Judgement` says with `Within`
+    how much of the region the query asks for, and with a score when its turn comes, the lowest one first. What the
+    query keeps from one region to the next are its own fields.
+
+`Within` has the lawful `Eq`, `Ord`, and `Hash`. `QueryParameter`, `Region`, and `Judgement` hold an `f64`, so the first
+one has the loose `PartialEq` alone, and the other two have no comparison.
+
+## What a caller can rest on
+
+- **The bytes are those of SQLite.** The same statements give the same nodes in the shadow tables `_node`, `_parent`,
+  and `_rowid`, and the same `changes()`, `total_changes()`, and `last_insert_rowid()`, which tell of the rows of the
+  shadow tables too. A coordinate that no float of 32 bits holds is rounded so that the box grows.
+- **It works on the shadow tables by SQL**, through `HostStatement::prepare_sql` of `sqlite_vm`, so the connection needs
+  a `SqlCompiler`. `rtreecheck` reads the table too, which takes a compiler that plans a query over a virtual table;
+  `PRAGMA integrity_check` asks the table for the same report without that.
+- **A table keeps no node from one change to the next.** So a transaction or a savepoint undoes a change in the shadow
+  tables alone, and the table asks to hear of neither.
+- **A plan is that of SQLite**, with its number, its text, and its cost: 1 is the search by the rowid, and 2 the one
+  through the tree, with a letter and a digit for each constraint, such as `D0B1`. Beside a MATCH it is always 2.
+- **What a row can break is looked at before the first write**: the order of the two ends of a box, whatever the
+  conflict clause says, and then the id, where REPLACE takes out the row that has it. A statement that changes one row
+  in a transaction begun by hand has no savepoint, as in SQLite, and only damage or a failing file stops it later.
+- **While a scan of the table stands on a row, the table takes no change**: `database table is locked`. So a statement
+  that changes the rows it finds gathers them first, as the planner of SQLite has it.
+- **Damaged shadow tables are an error and never a panic**, `database disk image is malformed`: a node that is missing,
+  is too small for its cells, or is reached twice, a tree of more than 40 levels, a row without its leaf. A search holds
+  at most five nodes and meets each one once, so it ends. `rtreecheck` ends too, where cells lead to the same nodes
+  again and again.
+- **A query function gets what the file has.** In a damaged tree the least coordinate can be above the greatest one, or
+  be no number. The coordinates of `rtree_i32` come as `f64` too, which holds each of them.
+- **The value of a query function** means something behind MATCH in the same statement alone. No text of SQL and no file
+  can forge one.
+- **The errors name tables and columns**, and hold no value of a row. The report of `rtreecheck` has rowids.
+
+## What differs from SQLite
+
+- A search that meets a node twice fails, where SQLite gives its rows twice. For the same reason `rtreecheck` can end
+  with `Several cells of the tree lead to the same nodes`, where SQLite goes on for longer than anybody waits.
+- `rtreecheck` says of a node that is NULL or empty that it is `too small (0 bytes)`, and SQLite that it is out of
+  memory. Where the table cannot be read at all, it fails with the extended code of that.
+- A table whose shadow table is missing or lacks a column is refused as it is connected. SQLite connects one that has
+  auxiliary columns, and fails later. A `sqlite_stat1` without the columns of ANALYZE counts as none here, and keeps
+  SQLite from connecting the table.
+- No statement of the module takes a shadow table that is a virtual table itself, whatever the settings of the
+  connection say.
+- A node of more than 65,472 bytes is refused, which is the size for the largest page. The module makes no larger one.
+- `CREATE VIRTUAL TABLE` looks at the form of each argument before it looks for a name that comes twice, so of two
+  faults it can tell the other one.
+- Behind a change that fails on a damaged tree, `total_changes()` and `last_insert_rowid()` can differ, because SQLite
+  still writes the nodes it holds before it undoes them. The rows are the same.
+- Behind a row that `OR IGNORE` passed over, SQLite can give the message of that row for a later failure by damage.
+- The value of a query function is a BLOB outside of MATCH, where SQLite shows NULL.
+- Geopoly, which SQLite builds from the same source, is not here yet.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).

@@ -6,14 +6,15 @@ import { createSeedCases } from '../topics.mjs';
 import { compareStatement, findDamage, openPlannerSession, startDatabase } from './sessions.mjs';
 
 // Sessions of random statements over random databases, on both sides. A kind of them is an entry:
+// - commandSet: that of openPlannerSession, which begins the name of the case; planner for a kind without one.
 // - name: what the statements are, in the name of the case.
 // - unit: what a database is called in the steps and in a difference, such as table.
 // - databaseCount and statementCount: how many databases, and how many statements over each.
 // - fewestTaken: the smallest share of the statements that sqlite3 takes, so that the comparison is one of rows and not
 //   of refusals.
-// - buildDatabase(random, encoding): a database, whose field setup holds the statements that fill it, and autoVacuum
-//   its mode, if it has one.
-// - openSession(bench): the session, for a kind that needs more than openPlannerSession opens.
+// - buildDatabase(random, encoding): a database, whose field setup holds the statements that fill it, and options, which
+//   it can lack, further ones of startDatabase.
+// - openSession(bench, commandSet): the session, for a kind that needs more than openPlannerSession opens.
 // - openDatabase(session, { random, database, encoding }): prepares the session for a database that both sides have
 //   open, and gives compareNext(), which runs the next statement and gives { isTaken, differences, isLast }. isLast
 //   ends the statements over the database.
@@ -44,8 +45,8 @@ const compareUpToLast = async (compareNext, statementCount) =>
 const compareSessions = async (bench, kind, { seed, random, encoding }) =>
 {
   const { unit, databaseCount, statementCount, fewestTaken, buildDatabase, openDatabase } = kind;
-  const { openSession = openPlannerSession } = kind;
-  const session = await openSession(bench);
+  const { commandSet, openSession = openPlannerSession } = kind;
+  const session = await openSession(bench, commandSet);
   const differences = [];
   let takenCount = 0;
 
@@ -53,8 +54,8 @@ const compareSessions = async (bench, kind, { seed, random, encoding }) =>
   {
     bench.restartSteps(`seed ${seed}`, `${unit} ${i}`);
     const database = buildDatabase(random, encoding);
-    const { autoVacuum, setup } = database;
-    await startDatabase(session, { encoding: encoding, autoVacuum: autoVacuum, setup: setup });
+    const { setup, options } = database;
+    await startDatabase(session, { ...options, encoding: encoding, setup: setup });
     const compareNext = await openDatabase(session, { random: random, database: database, encoding: encoding });
     const compared = await compareUpToLast(compareNext, statementCount);
     // What is open is taken back, so that the file of the package is whole. Without a transaction both sides refuse it.
@@ -73,10 +74,11 @@ const compareSessions = async (bench, kind, { seed, random, encoding }) =>
 // A case for each kind in each encoding.
 export const createSessionCases = (kinds) =>
 {
-  return kinds.flatMap((kind) => encodings.flatMap((encoding, i) =>
+  return kinds.flatMap(({ commandSet = 'planner', ...kind }) => encodings.flatMap((encoding, i) =>
     createSeedCases(
-      `planner: ${kind.databaseCount * kind.statementCount} ${kind.name}, ${encoding}`,
+      `${commandSet}: ${kind.databaseCount * kind.statementCount} ${kind.name}, ${encoding}`,
       [firstSeed + i],
-      (bench, { seed, random }) => compareSessions(bench, kind, { seed: seed, random: random, encoding: encoding }),
+      (bench, { seed, random }) =>
+        compareSessions(bench, { ...kind, commandSet: commandSet }, { seed: seed, random: random, encoding: encoding }),
     )));
 };
