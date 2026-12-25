@@ -1,0 +1,174 @@
+#![dialect(Rust)]
+
+//! The doclist index of a term whose doclist goes on over many leaves: the first rowid of each of them, below as many
+//! levels of the same kind as it takes until one page holds a whole level.
+
+use crate::core::failure::{Corruption, Failure};
+use crate::core::index::numbers::{read_size, read_varint};
+use crate::core::store::{BlockId, IndexStore, LeafNumber, SegmentId};
+
+/// The most levels there can be. `1<<FTS5_DATA_HEIGHT_B`.
+const MAX_LEVELS: u32 = 32;
+
+/// A leaf of a doclist, or on a higher level a page of the level below, with its first rowid.
+#[derive(Debug, Clone, Copy)]
+struct IndexedPage {
+    page: u32,
+    rowid: i64,
+}
+
+/// The page that a level stands on, with the entry it stands on. `Fts5DlidxLvl`.
+#[derive(Debug, Clone)]
+struct Level {
+    /// Never empty: a page begins with an entry, and a damaged one reads as if zeros stood behind it.
+    entries: Vec<IndexedPage>,
+    current: usize,
+    is_at_end: bool,
+}
+
+/// Walks over the leaves of a doclist that begin with a rowid, behind the leaf of the term, in one of both directions.
+/// `Fts5DlidxIter`.
+#[derive(Debug, Clone)]
+pub struct DoclistIndexReader {
+    segment: SegmentId,
+    is_descending: bool,
+    /// The levels, from the one that names leaves.
+    levels: Vec<Level>,
+}
+
+impl DoclistIndexReader {
+    /// The index of the last term on the leaf `term_leaf`, at the first or, descending, at the last leaf it names.
+    /// `fts5DlidxIterInit`.
+    pub fn open(
+        store: &mut dyn IndexStore,
+        segment: SegmentId,
+        term_leaf: u32,
+        is_descending: bool,
+    ) -> Result<DoclistIndexReader, Failure> {
+        let mut reader = DoclistIndexReader { segment, is_descending, levels: Vec::new() };
+        loop {
+            let height = reader.levels.len();
+            if height as u32 == MAX_LEVELS {
+                return Err(Corruption::Unnamed.into());
+            }
+            let page = reader.read_page(store, height, term_leaf)?;
+            reader.levels.push(Level::first_of(&page));
+            // The flag is not set on the page that holds its whole level.
+            if page.first().is_none_or(|flags| flags & 1 == 0) {
+                break;
+            }
+        }
+        if is_descending {
+            for height in (0..reader.levels.len()).rev() {
+                if let Some(above) = reader.levels.get(height + 1) {
+                    let page = reader.read_page(store, height, above.entry().page)?;
+                    reader.levels[height] = Level::first_of(&page);
+                }
+                reader.levels[height].go_to_last();
+            }
+        }
+        Ok(reader)
+    }
+
+    /// Goes to the next leaf in its direction. Behind the last one it stays there and is at its end.
+    /// `fts5DlidxIterNext`, `fts5DlidxIterPrev`.
+    pub fn next(&mut self, store: &mut dyn IndexStore) -> Result<(), Failure> {
+        self.next_on(store, 0)
+    }
+
+    /// `fts5DlidxIterNextR`, `fts5DlidxIterPrevR`.
+    fn next_on(&mut self, store: &mut dyn IndexStore, height: usize) -> Result<(), Failure> {
+        self.levels[height].step(self.is_descending);
+        if !self.levels[height].is_at_end || height + 1 == self.levels.len() {
+            return Ok(());
+        }
+        self.next_on(store, height + 1)?;
+        if self.levels[height + 1].is_at_end {
+            return Ok(());
+        }
+        let page = self.read_page(store, height, self.levels[height + 1].entry().page)?;
+        let mut level = Level::first_of(&page);
+        if self.is_descending {
+            level.go_to_last();
+        }
+        // The pages of a level go on where the page before ends. SQLite does not look, but where they do not, a few
+        // pages that name each other make a walk that takes 2 to the power of the levels.
+        let (from, to) = (self.levels[height].entry().page, level.entry().page);
+        if (from < to) == self.is_descending || from == to {
+            return Err(Corruption::Unnamed.into());
+        }
+        self.levels[height] = level;
+        Ok(())
+    }
+
+    /// Whether it has gone behind its last leaf. `fts5DlidxIterEof`.
+    pub fn is_at_end(&self) -> bool {
+        self.levels[0].is_at_end
+    }
+
+    /// The number of the leaf it stands on, which on a damaged page can be one that no leaf has. At the end it is the
+    /// last one that it came to. `fts5DlidxIterPgno`.
+    pub fn leaf(&self) -> u32 {
+        self.levels[0].entry().page
+    }
+
+    /// The first rowid on that leaf. `fts5DlidxIterRowid`.
+    pub fn rowid(&self) -> i64 {
+        self.levels[0].entry().rowid
+    }
+
+    fn read_page(&self, store: &mut dyn IndexStore, height: usize, page: u32) -> Result<Vec<u8>, Failure> {
+        let number = LeafNumber::new(page).ok_or(Corruption::Leaf { segment: self.segment, leaf: page })?;
+        let block = BlockId::doclist_index(self.segment, height as u32, number);
+        Ok(store.read_block(block)?.ok_or(Corruption::Block(block))?)
+    }
+}
+
+impl Level {
+    /// The entries of a page, at the first one. `fts5DlidxLvlNext`.
+    fn first_of(page: &[u8]) -> Level {
+        let number = read_size(page, 1);
+        let mut offset = 1 + number.length;
+        let rowid = read_varint(page, offset);
+        offset += rowid.length;
+        let mut entry = IndexedPage { page: number.value, rowid: rowid.value as i64 };
+        let mut entries = vec![entry];
+        // A leaf without a rowid is a zero.
+        while let Some(skipped) = page.get(offset..).and_then(|rest| rest.iter().position(|byte| *byte != 0)) {
+            offset += skipped;
+            let distance = read_varint(page, offset);
+            offset += distance.length;
+            entry = IndexedPage {
+                page: add_to_page(entry.page, skipped + 1),
+                rowid: entry.rowid.wrapping_add(distance.value as i64),
+            };
+            entries.push(entry);
+        }
+        Level { entries, current: 0, is_at_end: false }
+    }
+
+    fn go_to_last(&mut self) {
+        self.current = self.entries.len() - 1;
+    }
+
+    /// Goes to the next entry of the page, if it has one. `fts5DlidxLvlNext`, `fts5DlidxLvlPrev`.
+    fn step(&mut self, is_descending: bool) {
+        if is_descending && self.current > 0 {
+            self.current -= 1;
+        } else if !is_descending && self.current + 1 < self.entries.len() {
+            self.current += 1;
+        } else {
+            self.is_at_end = true;
+        }
+    }
+
+    fn entry(&self) -> IndexedPage {
+        self.entries[self.current]
+    }
+}
+
+/// The number `distance` behind that of a page, or the first one that no page can have where it is too high.
+/// `fts5AddPgno`.
+fn add_to_page(page: u32, distance: usize) -> u32 {
+    (page as usize).saturating_add(distance).min(LeafNumber::LAST.number() as usize + 1) as u32
+}
