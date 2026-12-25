@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 import { expectNoDifferences } from '../../differences.mjs';
 import { loadDamagedFile, openDamagedFile, rewrite } from '../../planner/damaged-files.mjs';
-import { findDifferences, openPlannerSession, startDatabase, withoutPlans } from '../../planner/sessions.mjs';
+import { findDifferences, openSession, startDatabase, withoutPlans } from '../../planner/sessions.mjs';
 import { createTopicCases } from '../../topics.mjs';
 import { randomCheckCases } from './random-checks.mjs';
 
@@ -290,7 +290,7 @@ const foreignKeyTopics = [
 const checkDamagedDatabase = async (bench, topic, { encoding }) =>
 {
   const { setup, damage = [], replacements = [], statements = checks } = topic;
-  const session = await openPlannerSession(bench);
+  const session = await openSession(bench, 'planner');
   await startDatabase(session, { encoding: encoding, setup: setup });
   const file = replaceBytes(await loadDamagedFile(session, damage), replacements);
   assert.equal(await openDamagedFile(session, file), 'ok');
