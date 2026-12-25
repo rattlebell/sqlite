@@ -105,6 +105,21 @@ const buildOtherModulePattern = (modulePaths) =>
 // The modules of each package whose edges are held one by one, by their paths from crate, each with the others it may
 // name.
 const packageModules = {
+  sqlite: [
+    { path: 'core::column', namedPaths: [] },
+    { path: 'core::parameter_slots', namedPaths: [] },
+    { path: 'core::pragma_values', namedPaths: [] },
+    { path: 'core::statement_cache', namedPaths: [] },
+    { path: 'core::transaction_end', namedPaths: [] },
+    { path: 'core::uri', namedPaths: ['core::pragma_values'] },
+    { path: 'error', namedPaths: ['core::parameter_slots', 'core::transaction_end', 'core::uri'] },
+    { path: 'flags', namedPaths: [] },
+    { path: 'from_value', namedPaths: [] },
+    { path: 'limits', namedPaths: [] },
+    { path: 'parameters', namedPaths: ['core::parameter_slots'] },
+    { path: 'row', namedPaths: ['core::column', 'error', 'from_value'] },
+    { path: 'settings', namedPaths: ['core::uri', 'error', 'flags', 'limits'] },
+  ],
   sqlite_fts5: [
     { path: 'core::declaration', namedPaths: ['core::quoting'] },
     { path: 'core::numbers', namedPaths: [] },
@@ -229,6 +244,12 @@ const sourceSearches = [
     isSearchedIn: (path) => path.startsWith('packages/sqlite_schema/src/') && path !== SCHEMA_READING_FILE_PATH,
     pattern: /\brattlebell__sqlite_btree\b/gu,
     formatFault: () => `a file of sqlite_schema beside ${SCHEMA_READING_FILE_PATH} names rattlebell__sqlite_btree`,
+  },
+  {
+    rule: 'rule 7',
+    isSearchedIn: (path) => /^packages\/sqlite\/src\/(?!engine(?:\.rt$|\/))/u.test(path),
+    pattern: /\b(?:Btree|Machine|Pager)\b/gu,
+    formatFault: (typeName) => `a file of sqlite outside of engine names ${typeName}, which the engine alone holds`,
   },
   ...moduleEdgeSearches,
   {

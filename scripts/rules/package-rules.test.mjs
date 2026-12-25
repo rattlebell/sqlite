@@ -70,6 +70,9 @@ const plannerPlanModulePath = 'packages/sqlite_planner/src/plan.rt';
 const plannerPlanPath = 'packages/sqlite_planner/src/plan/loops.rt';
 const plannerWritePath = 'packages/sqlite_planner/src/write/loops.rt';
 const plannerUnknownPath = 'packages/sqlite_planner/src/helpers/loops.rt';
+const publicRowPath = 'packages/sqlite/src/row.rt';
+const publicSettingsPath = 'packages/sqlite/src/settings.rt';
+const publicRootPath = 'packages/sqlite/src/lib.rt';
 const searchCorePath = 'packages/sqlite_fts5/src/core.rt';
 const searchSettingsPath = 'packages/sqlite_fts5/src/core/settings.rt';
 const searchQueryPath = 'packages/sqlite_fts5/src/core/query/parser.rt';
@@ -153,6 +156,9 @@ describe('findRuleBreaches of a source file', () =>
     { name: 'a list of core modules', path: searchQueryPath, text: 'use crate::core::{store::A};', rule: 'rule 7', line: 1 },
     { name: 'super below core', path: searchQueryPath, text: 'use super::A;', rule: 'rule 7', line: 1 },
     { name: 'an unknown core module', path: searchUnknownPath, text: 'fn a() {}', rule: 'rule 7', line: 1 },
+    { name: 'the settings in a row', path: publicRowPath, text: 'use crate::settings::A;', rule: 'rule 7', line: 1 },
+    { name: 'a machine in settings', path: publicSettingsPath, text: '\nstruct A(Machine);', rule: 'rule 7', line: 2 },
+    { name: 'a machine in the root', path: publicRootPath, text: 'pub use b::Machine;', rule: 'rule 7', line: 1 },
   ];
 
   for (const testCase of refusedCases)
@@ -207,6 +213,11 @@ describe('findRuleBreaches of a source file', () =>
       name: 'a module of a core that names itself and one of its row',
       path: searchQueryPath,
       text: 'use crate::core::position::A;\nuse crate::core::\n  query::B;',
+    },
+    {
+      name: 'the settings of the machine and one of its row in the public settings',
+      path: publicSettingsPath,
+      text: 'use crate::core::uri::Uri;\nuse rattlebell__sqlite_vm::MachineSettings;',
     },
     { name: 'the modules of a core', path: searchCorePath, text: 'pub mod position;\npub mod query;' },
     { name: 'the one unconfined file', path: 'packages/sqlite_vfs/src/linux.rt', text: '#[unconfined]\nfn a() {}' },
