@@ -68,6 +68,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     does with a column of the type REAL in RETURNING.
   - `Failure::Damage` ends a statement that found the database damaged itself with the new `VmError::DamageFound`,
     `SQLITE_CORRUPT`, and the message `corrupt database`. The transaction goes on behind it.
+- follow SQLite in calls with OVER and odd names (#55)
+  - `shadow_suffix` gives what `Module::is_shadow_name` judges, for names in bytes that need not be UTF-8.
 
 ### Fixes
 

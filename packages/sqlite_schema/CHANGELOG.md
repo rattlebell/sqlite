@@ -104,6 +104,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     source has them.
   - `BoundView` has the field `affinities`, the type that each column of the view prefers. An UPDATE converts its new
     row by them.
+- follow SQLite in calls with OVER and odd names (#55)
+  - `Environment::functions` is the `FunctionRegistry` of `sqlite_functions` itself, and the trait `Functions` is gone.
 
 ### Features
 
@@ -125,6 +127,12 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
+- follow SQLite in calls with OVER and odd names (#55)
+  - Where no function of the name fits a call with OVER, the message follows the one that SQLite comes to first.
+  - A CAST to a type in quotes takes its affinity from what stands in the quotes: `CAST(x AS "x" int)` is NUMERIC. It
+    was INTEGER.
+  - ALTER TABLE gives an index like `sqlite_autoindexfoo` its new name too, counts and cuts a damaged name as SQLite
+    does, and leaves a row of the schema without a type alone.
 - answer what a planner asks of a change and of a folded number (#50)
   - An UPDATE with a FROM clause reports `table.*` in RETURNING, a foreign key that cannot be bound, and a DEFAULT that
     REPLACE needs and that cannot be computed before a fault in FROM, in a value, or in WHERE, as SQLite does. It
