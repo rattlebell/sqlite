@@ -1,0 +1,270 @@
+//! `rtreecheck` and the check behind `PRAGMA integrity_check` over whole and damaged tables, and the functions that
+//! show a node. The answers are those of the shell of SQLite, but where a test says otherwise.
+
+use rattlebell__sqlite_format::{AutoVacuum, TextEncoding, Value};
+use rattlebell__sqlite_rtree::core::cell::{Bounds, Cell};
+use rattlebell__sqlite_rtree::core::check::{check_nodes, Report};
+use rattlebell__sqlite_rtree::core::coordinate::{Coordinate, CoordinateKind};
+use rattlebell__sqlite_rtree::core::node::{Node, MAX_DEPTH, ROOT};
+use rattlebell__sqlite_rtree::core::shape::TreeShape;
+use sqlite_planner_tests::support::PlannedConnection;
+use sqlite_test_support::databases::new_database;
+use sqlite_test_support::pages::geometry;
+use sqlite_vm_tests::support::text;
+
+use super::memory_store::MemoryStore;
+use crate::support::{check_rows, failure, integrity_report, rows, tree_connection, with_modules};
+
+/// What is left to say where the leaf 3 cannot be read.
+const LACKS_A_LEAF: &str = "Wrong number of entries in %_rowid table - expected 21, actual 30";
+
+/// Changes of the shadow tables of `small_tree` with what the check says of each.
+const DAMAGES: [(&str, &[&str]); 11] = [
+    ("DELETE FROM r_node WHERE nodeno = 3", &["Node 3 missing from database", LACKS_A_LEAF]),
+    ("DELETE FROM r_node WHERE nodeno = 1", &[
+        "Node 1 missing from database",
+        "Wrong number of entries in %_rowid table - expected 0, actual 30",
+        "Wrong number of entries in %_parent table - expected 0, actual 2",
+    ]),
+    ("UPDATE r_node SET data = x'0001' WHERE nodeno = 3", &["Node 3 is too small (2 bytes)", LACKS_A_LEAF]),
+    // SQLite says here that it is out of memory.
+    ("UPDATE r_node SET data = NULL WHERE nodeno = 3", &["Node 3 is too small (0 bytes)", LACKS_A_LEAF]),
+    ("UPDATE r_node SET data = 12345 WHERE nodeno = 3", &[
+        "Node 3 is too small for cell count of 13108 (5 bytes)",
+        LACKS_A_LEAF,
+    ]),
+    ("DELETE FROM r_rowid WHERE rowid = 5", &[
+        "Mapping (5 -> 3) missing from %_rowid table",
+        "Wrong number of entries in %_rowid table - expected 30, actual 29",
+    ]),
+    ("UPDATE r_rowid SET nodeno = 99 WHERE rowid = 5", &["Found (5 -> 99) in %_rowid table, expected (5 -> 3)"]),
+    ("UPDATE r_rowid SET nodeno = NULL WHERE rowid = 5", &["Found (5 -> 0) in %_rowid table, expected (5 -> 3)"]),
+    ("INSERT INTO r_rowid(rowid, nodeno) VALUES (77, 2)", &[
+        "Wrong number of entries in %_rowid table - expected 30, actual 31",
+    ]),
+    ("DELETE FROM r_parent WHERE nodeno = 3", &[
+        "Mapping (3 -> 1) missing from %_parent table",
+        "Wrong number of entries in %_parent table - expected 2, actual 1",
+    ]),
+    ("UPDATE r_parent SET parentnode = 3 WHERE nodeno = 3; INSERT INTO r_parent VALUES (8, 1)", &[
+        "Found (3 -> 3) in %_parent table, expected (3 -> 1)",
+        "Wrong number of entries in %_parent table - expected 2, actual 3",
+    ]),
+];
+
+/// The same for bytes of a node that change: its number, where they begin, and what they become.
+const CHANGED_BYTES: [(i64, usize, &str, &[&str]); 8] = [
+    // The tree says it is too deep, or that it is one leaf.
+    (1, 0, "0029", &[
+        "Rtree depth out of range (41)",
+        "Wrong number of entries in %_rowid table - expected 0, actual 30",
+        "Wrong number of entries in %_parent table - expected 0, actual 2",
+    ]),
+    (1, 0, "0000", &[
+        "Found (3 -> 3) in %_rowid table, expected (3 -> 1)",
+        "Found (2 -> 3) in %_rowid table, expected (2 -> 1)",
+        "Wrong number of entries in %_rowid table - expected 2, actual 30",
+        "Wrong number of entries in %_parent table - expected 0, actual 2",
+    ]),
+    (3, 2, "0030", &["Node 3 is too small for cell count of 48 (448 bytes)", LACKS_A_LEAF]),
+    // The row 10 begins at 12, behind its end.
+    (2, 12, "41400000", &["Dimension 0 of cell 0 on node 2 is corrupt"]),
+    // It begins at 0 or ends at 100, out of the box of its node.
+    (2, 12, "00000000", &["Dimension 0 of cell 0 on node 2 is corrupt relative to parent"]),
+    (2, 16, "42c80000", &["Dimension 0 of cell 0 on node 2 is corrupt relative to parent"]),
+    // Nothing is less than a NaN.
+    (2, 12, "7fc00000", &[]),
+    // It has the rowid 11 as the row behind it does, which nobody counts.
+    (2, 11, "0b", &[]),
+];
+
+pub fn run() {
+    for encoding in [TextEncoding::Utf8, TextEncoding::Utf16Le] {
+        check_whole_tables(encoding);
+    }
+    check_damages();
+    check_long_report();
+    check_tables_that_are_no_trees();
+    check_arguments();
+    check_nodes_as_texts();
+    check_shared_nodes();
+}
+
+fn check_whole_tables(encoding: TextEncoding) {
+    let mut connection = tree_connection(encoding);
+    for (module, columns) in [
+        ("rtree", "a0, a1"),
+        ("rtree_i32", "a0, a1, b0, b1, +c"),
+        ("rtree", "a0, a1, b0, b1, c0, c1, d0, d1, e0, e1, +f, +g"),
+    ] {
+        rows(&mut connection, &format!("CREATE VIRTUAL TABLE \"it's\" USING {}(id, {})", module, columns));
+        let everything = "SELECT rtreecheck('it''s'), rtreecheck('main', 'it''s'), rtreecheck('MAIN', 'IT''S')";
+        check_rows(&mut connection, everything, &["'ok', 'ok', 'ok'"]);
+        let names: Vec<&str> = columns.split(", ").filter(|column| !column.starts_with('+')).collect();
+        for row in 1..=200 {
+            // The boxes lie apart in each dimension, and on both sides of 0.
+            let coordinate = |place: i64| (row * 37 + place / 2 * 11) % 101 - 50 + place % 2;
+            let values: Vec<String> = (0..names.len()).map(|place| coordinate(place as i64).to_string()).collect();
+            let text = format!("INSERT INTO \"it's\"({}) VALUES ({})", names.join(", "), values.join(", "));
+            rows(&mut connection, &text);
+        }
+        check_rows(&mut connection, everything, &["'ok', 'ok', 'ok'"]);
+        assert_eq!(integrity_report(&mut connection, "it's"), Value::Null);
+        rows(&mut connection, "DROP TABLE \"it's\"");
+    }
+}
+
+/// A connection with a table `r`, where the row `i` goes from `i` to `i + 1`. Its first node has a cell for the node 3,
+/// where the rows from 1 to 9 are, and one for the node 2 with those from 10 to 30.
+fn small_tree() -> PlannedConnection {
+    let empty = new_database(geometry(512, 0), AutoVacuum::Off);
+    let mut connection = with_modules(PlannedConnection::in_memory_as(empty));
+    rows(&mut connection, "CREATE VIRTUAL TABLE r USING rtree(id, a, b, +c)");
+    let values: Vec<String> = (1..=30).map(|row| format!("({0}, {0}, {0} + 1, 'a')", row)).collect();
+    rows(&mut connection, &format!("INSERT INTO r VALUES {}", values.join(", ")));
+    let root = "SELECT rtreenode(1, data), rtreedepth(data) FROM r_node WHERE nodeno = 1";
+    check_rows(&mut connection, root, &["'{3 1 10} {2 10 31}', 1"]);
+    connection
+}
+
+fn check_damages() {
+    let mut connection = small_tree();
+    for (damage, lines) in DAMAGES {
+        check_damage(&mut connection, damage, lines);
+    }
+    for (node, start, bytes, lines) in CHANGED_BYTES {
+        let end = start + bytes.len() / 2 + 1;
+        let data = format!("CAST(substr(data, 1, {}) || x'{}' || substr(data, {}) AS BLOB)", start, bytes, end);
+        check_damage(&mut connection, &format!("UPDATE r_node SET data = {} WHERE nodeno = {}", data, node), lines);
+    }
+}
+
+/// Damages the table, checks what `rtreecheck` and `PRAGMA integrity_check` say, and undoes the damage.
+fn check_damage(connection: &mut PlannedConnection, damage: &str, lines: &[&str]) {
+    rows(connection, &format!("SAVEPOINT s; {}", damage));
+    let (report, integrity) = match lines {
+        [] => (text("ok"), Value::Null),
+        lines => (text(&lines.join("\n")), text(&format!("In RTree main.r:\n{}", lines.join("\n")))),
+    };
+    assert_eq!(rows(connection, "SELECT rtreecheck('r')"), [vec![report]], "{}", damage);
+    assert_eq!(integrity_report(connection, "r"), integrity, "{}", damage);
+    rows(connection, "ROLLBACK TO s; RELEASE s");
+}
+
+/// A report has 100 lines at most.
+fn check_long_report() {
+    let mut connection = small_tree();
+    let more: Vec<String> = (31..=200).map(|row| format!("({0}, {0}, {0}, 'a')", row)).collect();
+    rows(&mut connection, &format!("INSERT INTO r VALUES {}; UPDATE r_rowid SET nodeno = 99", more.join(", ")));
+    let report = rows(&mut connection, "SELECT rtreecheck('r')").remove(0).remove(0);
+    let Value::Text(report) = report else { panic!("no text: {:?}", report) };
+    let report = String::from_utf8(report).unwrap();
+    assert!(report.lines().all(|line| line.starts_with("Found (")), "{}", report);
+    assert_eq!(report.lines().count(), 100, "{}", report);
+}
+
+/// `rtreecheck` goes by the names of tables alone. An error comes with the message of its code.
+fn check_tables_that_are_no_trees() {
+    let mut connection = tree_connection(TextEncoding::Utf8);
+    // Changes with the report, or `None` for an error behind them.
+    for (changes, report) in [
+        ("SELECT 1", None),
+        ("CREATE TABLE p(a)", Some("Schema corrupt or not an rtree")),
+        ("DROP TABLE p; CREATE TABLE p(a, b, c); INSERT INTO p VALUES (1, 2, 3)", None),
+        ("CREATE TABLE p_node(nodeno INTEGER PRIMARY KEY, data)", None),
+        ("CREATE TABLE p_parent(nodeno INTEGER PRIMARY KEY, parentnode)", None),
+        ("CREATE TABLE p_rowid(a INTEGER PRIMARY KEY, nodeno)", Some("Node 1 missing from database")),
+        ("INSERT INTO p_node VALUES (1, x'00000000')", Some("ok")),
+        // More dimensions than a table of the module can have.
+        ("DROP TABLE p; CREATE TABLE p(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o)", Some("ok")),
+        (
+            "UPDATE p_node SET data = CAST(x'00000001' || zeroblob(64) AS BLOB)",
+            Some(
+                "Mapping (0 -> 1) missing from %_rowid table\n\
+                 Wrong number of entries in %_rowid table - expected 1, actual 0",
+            ),
+        ),
+        ("DROP TABLE p_node", None),
+    ] {
+        rows(&mut connection, changes);
+        let question = "SELECT rtreecheck('p')";
+        match report {
+            Some(report) => assert_eq!(rows(&mut connection, question), [vec![text(report)]], "{}", changes),
+            None => {
+                let found = failure(&mut connection, question);
+                assert_eq!(found, (Some(1), "SQL logic error".to_string()), "{}", changes);
+            }
+        }
+    }
+}
+
+fn check_arguments() {
+    let mut connection = small_tree();
+    let mut refuse = |call: &str, message: &str| {
+        let found = failure(&mut connection, &format!("SELECT {}", call));
+        assert_eq!(found, (Some(1), message.to_string()), "{}", call);
+    };
+    for call in ["rtreecheck()", "rtreecheck(1, 2, 3)"] {
+        refuse(call, "wrong number of arguments to function rtreecheck()");
+    }
+    for call in ["rtreecheck(NULL)", "rtreecheck('main', NULL)", "rtreecheck(NULL, 'r')", "rtreecheck('other', 'r')"] {
+        refuse(call, "SQL logic error");
+    }
+    for call in ["rtreedepth(x'01')", "rtreedepth('0102')", "rtreedepth(NULL)", "rtreedepth(12)"] {
+        refuse(call, "Invalid argument to rtreedepth()");
+    }
+    // A name ends at its first NUL.
+    check_rows(&mut connection, "SELECT rtreecheck('r' || char(0) || 'x')", &["'ok'"]);
+}
+
+fn check_nodes_as_texts() {
+    for encoding in [TextEncoding::Utf8, TextEncoding::Utf16Be] {
+        let mut connection = tree_connection(encoding);
+        for (call, expected) in [
+            ("rtreenode(1, zeroblob(4))", "''"),
+            ("rtreenode(0, zeroblob(4))", "NULL"),
+            ("rtreenode(6, zeroblob(4))", "NULL"),
+            ("rtreenode(257, zeroblob(4))", "NULL"),
+            ("rtreenode(NULL, zeroblob(4))", "NULL"),
+            ("rtreenode(1.9, zeroblob(4))", "''"),
+            ("rtreenode(1, x'000000')", "NULL"),
+            ("rtreenode(1, NULL)", "NULL"),
+            ("rtreenode(1, 1234)", "NULL"),
+            ("rtreenode(1, 'ab')", "NULL"),
+            ("rtreenode(1, x'0000000100000000000000010000000000')", "NULL"),
+            ("rtreenode(1, x'00000001000000000000000100000000c0490fdb')", "'{1 0 -3.14159}'"),
+            (
+                "rtreenode('2', x'000000010000000000000001800000007f80000000000001ff800000')",
+                "'{1 0 Inf 1.4013e-45 -Inf}'",
+            ),
+            ("rtreenode(1, x'000000010000000000000001800000007fc00000')", "'{1 0 NaN}'"),
+            ("rtreenode(1, x'0000000180000000000000003f80000042c80000')", "'{-9223372036854775808 1 100}'"),
+            ("rtreedepth(x'0102')", "258"),
+            ("rtreedepth(x'ffff00')", "65535"),
+        ] {
+            check_rows(&mut connection, &format!("SELECT {}", call), &[expected]);
+        }
+    }
+}
+
+/// Every cell of a node leads to the same node below it, for as many levels as a tree can have. SQLite would come to
+/// the last one more often than anybody can wait for.
+fn check_shared_nodes() {
+    let shape = TreeShape::for_page(1, CoordinateKind::Integer, 512).unwrap();
+    let mut store = MemoryStore::new(shape);
+    let last = MAX_DEPTH as i64 + 1;
+    for number in ROOT..=last {
+        let mut node = Node::empty(shape);
+        while node.push(&Cell { id: number + 1, bounds: Bounds::new([Coordinate::ZERO; 2]) }) {}
+        if number == ROOT {
+            node.set_depth(MAX_DEPTH);
+        }
+        store.nodes.insert(number, node.bytes().to_vec());
+        let mapping = if number == last { &mut store.leaves } else { &mut store.parents };
+        mapping.insert(number + 1, number);
+    }
+    let mut report = Report::default();
+    assert!(check_nodes(&mut store, 1, CoordinateKind::Integer, &mut report).unwrap().is_none());
+    assert_eq!(report.into_text().unwrap(), "Several cells of the tree lead to the same nodes");
+    assert!(store.read.len() <= 100 * last as usize, "{} nodes were read", store.read.len());
+}
