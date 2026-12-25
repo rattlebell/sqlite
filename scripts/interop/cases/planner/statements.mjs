@@ -8,6 +8,7 @@ import { buildChange, buildStatement, canGiveRandomRowid, readTable } from '../.
 import {
   buildConstrainedTable, buildIndexedTable, buildJoinedTables, buildSampledJoinedTables, buildSampledTable, buildTable,
 } from '../../planner/tables.mjs';
+import { buildVirtualQuery } from '../../planner/virtual-sources.mjs';
 
 // The database that compareEach hands over is no options of compareStatement.
 const compareQuery = (session, statement) => compareStatement(session, statement);
@@ -98,6 +99,15 @@ export const plannerStatementCases = createSessionCases([
     openDatabase: compareEach(buildJoin, compareQuery),
   },
   {
+    name: 'queries over virtual tables',
+    unit: 'database',
+    databaseCount: 75,
+    statementCount: 40,
+    fewestTaken: 0.4,
+    buildDatabase: buildJoinedTables,
+    openDatabase: compareEach(buildVirtualQuery, compareQuery),
+  },
+  {
     name: 'searches with samples',
     unit: 'table',
     databaseCount: 150,
@@ -116,5 +126,15 @@ export const plannerStatementCases = createSessionCases([
     buildDatabase: buildSampledJoinedTables,
     openSession: openSamplingSession,
     openDatabase: compareEach(buildJoin, compareQuery),
+  },
+  {
+    name: 'queries over virtual tables with samples',
+    unit: 'database',
+    databaseCount: 75,
+    statementCount: 40,
+    fewestTaken: 0.4,
+    buildDatabase: buildSampledJoinedTables,
+    openSession: openSamplingSession,
+    openDatabase: compareEach(buildVirtualQuery, compareQuery),
   },
 ]);

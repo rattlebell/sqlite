@@ -263,6 +263,17 @@ const joinSearches = ['0', '10', '96', '500'].flatMap((value) => [
   `SELECT x.a, y.a FROM t AS x, t AS y WHERE x.b = ${value} AND y.b = 5 AND x.c = y.c AND y.d > 100`,
 ]);
 
+// A virtual table has neither samples nor figures. Where the value 0 shows a guess about t to be wrong, its module is
+// asked a second time.
+const besideVirtualTables = ['0', '4', '40', '500'].flatMap((value) => [
+  `SELECT a, value FROM t, json_each('[0,3,40]') WHERE b = ${value} AND c = value`,
+  `SELECT a, value FROM json_each('[0,3,40]') CROSS JOIN t WHERE b = ${value} AND d = value`,
+  `SELECT a, value FROM t LEFT JOIN json_each(json_array(c, d)) ON value > 3 WHERE b = ${value} AND c = 4`,
+  `SELECT a, value FROM json_tree('[[0,3],40]') LEFT JOIN t ON b = ${value} AND d = value`,
+  `SELECT a, value FROM t, json_each WHERE json IN ('[3]', '[4]') AND b = ${value} AND c = value ORDER BY d`,
+  `SELECT a, value FROM t, json_each(json_array(b, c)) WHERE (b = ${value} OR d = value) AND c = 3 ORDER BY a, id`,
+]);
+
 const alternatives = ['0', '4', '40', '500', 'NULL'].flatMap((value) => [
   `SELECT a FROM t WHERE b = ${value} OR c = 3`,
   `SELECT a FROM t WHERE b = ${value} OR d = 9`,
@@ -382,6 +393,7 @@ const topics = [
   { name: 'samples: a table without rowids', setup: keySetup, statements: keySearches },
   { name: 'samples: bound parameters', setup: skewedSetup, statements: parameterStatements },
   { name: 'samples: joins', setup: joinSetup, statements: joinSearches },
+  { name: 'samples: joins with virtual tables', setup: skewedSetup, statements: besideVirtualTables },
   { name: 'samples: OR', setup: skewedSetup, statements: alternatives },
   { name: 'samples: changes', setup: skewedSetup, statements: changes },
   ...damages.map(({ name, sql }) => ({

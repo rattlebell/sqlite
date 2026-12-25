@@ -10,8 +10,7 @@ import { isPicked, repeatByWeight } from '../random.mjs';
 // - writeShapeChange(): some of these columns with new values, each as [name, value].
 // - writeShapeTerm(): a term of a WHERE clause over them, { column, operator, value }.
 //
-// A statement has the forms that tests/sqlite_planner/src/support/virtual_tables.rt runs over a virtual table: a WHERE of
-// terms joined by AND, results that are columns, and constants to assign.
+// A WHERE has terms joined by AND, the results are columns, and what is assigned is constant.
 
 const MOST_ROWS = 20;
 // The ids from 1 on that statements ask for.
@@ -72,7 +71,7 @@ const writeTerm = (random, table) =>
   return table.writeShapeTerm();
 };
 
-// SQLite puts the constant that a column equals into the other terms of that column, which the support does not. So no
+// SQLite puts the constant that a column equals into the other terms of that column, which the package does not. So no
 // column has a term beside its equality.
 const writeWhere = (random, table) =>
 {

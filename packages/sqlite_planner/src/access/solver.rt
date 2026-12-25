@@ -18,9 +18,10 @@ use crate::access::distinct::skipped_columns;
 use crate::access::solver::order::OrderQuestion;
 use crate::access::solver::paths::{Path, PathSearch};
 use crate::access::terms::{Operator, Terms};
-use crate::access::{LoopPurpose, OrderUse};
+use crate::access::{LoopPurpose, OrderUse, RowOrigin};
 use crate::cost::estimate::LogEstimate;
 use crate::environment::PlannerSettings;
+use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::parameters::BoundParameters;
 use crate::expression::sources::SourceSet;
 use crate::plan::loops::{FilterPlaces, LoopOrder, RowDistinction};
@@ -71,8 +72,9 @@ pub(crate) struct Solution {
     pub(crate) filters: Vec<Option<FilterPlaces>>,
 }
 
-/// The ways that cost least together, or `None` where the index that the statement asks for does not serve it.
-pub(crate) fn solve(search: &LoopSearch<'_>) -> Option<Solution> {
+/// The ways that cost least together. There are none where the index that the statement asks for does not serve it, or
+/// where a virtual table has no plan for what the loops around it leave.
+pub(crate) fn solve(search: &LoopSearch<'_>) -> Result<Solution, PlanError> {
     let LoopSearch { sources, terms, purpose, settings, rows_around } = *search;
     let (purpose, distinction) = purpose.with_distinct_settled(sources, terms);
     let purpose = &purpose;
@@ -90,12 +92,12 @@ pub(crate) fn solve(search: &LoopSearch<'_>) -> Option<Solution> {
         let order = LoopOrder { term_count, is_for_first_row, distinction, ..LoopOrder::NONE };
         let row_count = way.row_count;
         let (ways, unread) = (vec![way], SourceSet::default());
-        return Some(Solution { ways, row_count, backward: reversed, order, unread, filters: Vec::new() });
+        return Ok(Solution { ways, row_count, backward: reversed, order, unread, filters: Vec::new() });
     }
     // Whoever goes on with a row of these reads it in its table.
     let uses_automatic_indexes =
         settings.uses_automatic_indexes && !matches!(purpose, LoopPurpose::Side | LoopPurpose::Unmatched);
-    let ways = Candidates::of(sources, terms, purpose, uses_automatic_indexes).all;
+    let ways = Candidates::of(sources, terms, purpose, uses_automatic_indexes)?.all;
     let limit = known_limit(purpose, terms.context.parameters);
     let rows_around = rows_around.min(LogEstimate::from_log(MOST_ROWS_AROUND_LOG));
     let mut search = PathSearch { sources, terms, purpose, limit, rows_around, ways, kept_paths: PATHS_OF_MORE };
@@ -106,14 +108,14 @@ pub(crate) fn solve(search: &LoopSearch<'_>) -> Option<Solution> {
         _ if is_star => PATHS_OF_STAR,
         _ => PATHS_OF_MORE,
     };
-    let mut path = search.cheapest(None)?;
+    let mut path = search.cheapest(None).ok_or(PlanErrorKind::NoQuerySolution)?;
     if term_count > 0 {
         search.keep_to_equalities(&path);
         let row_count = path.row_count;
         let sorted_rows = if row_count.log() < 0 { LogEstimate::from_log(1) } else { row_count.scaled(1) };
-        path = search.cheapest(Some(sorted_rows))?;
+        path = search.cheapest(Some(sorted_rows)).ok_or(PlanErrorKind::NoQuerySolution)?;
     }
-    let mut solution = search.solution(path, distinction)?;
+    let mut solution = search.solution(path, distinction).ok_or(PlanErrorKind::NoQuerySolution)?;
     if is_distinct {
         solution.row_count = solution.row_count.scaled(ROWS_OF_DISTINCT);
     }
@@ -123,13 +125,13 @@ pub(crate) fn solve(search: &LoopSearch<'_>) -> Option<Solution> {
     solution.add_filters(sources, terms);
     solution.complete_automatic_keys(sources, terms);
     solution.order.skipped_columns = skipped_columns(&solution, sources);
-    Some(solution)
+    Ok(solution)
 }
 
 /// The way to a single row by a rowid or by a whole key, which needs no comparison with any other. `whereShortCut`.
 fn shortcut(searched: &SearchedSource<'_>, terms: &Terms<'_>) -> Option<Candidate> {
     let SearchedSource { source, trees, .. } = searched;
-    if !matches!(source.index, IndexChoice::Any) {
+    if !matches!(source.origin, RowOrigin::Trees(IndexChoice::Any)) {
         return None;
     }
     trees.iter().find_map(|tree| {
@@ -174,11 +176,17 @@ fn known_limit(purpose: &LoopPurpose<'_>, parameters: &BoundParameters<'_>) -> O
 
 impl PathSearch<'_> {
     /// A way to equal values is taken for better than the whole table, whatever the sort costs. That goes for each loop
-    /// of a path from the outside in, up to the first one without such a way over what is there already.
+    /// of a path from the outside in, up to the first one without such a way over what is there already. A plan of a
+    /// virtual table for some constraints is no such end, though the other plans of the table stay.
     /// `whereInterstageHeuristic`.
     fn keep_to_equalities(&mut self, path: &Path) {
         let taken = path.ways.iter().filter_map(|way| self.ways.get(*way));
-        let equal = taken.take_while(|way| !way.equalities.is_empty() && way.approach != Approach::Automatic);
+        let goes_on = |way: &&Candidate| match &way.approach {
+            Approach::Virtual(plan) => !plan.arguments.is_empty(),
+            Approach::Tree(_) | Approach::Sides(_) => !way.equalities.is_empty(),
+            Approach::Automatic => false,
+        };
+        let equal = taken.take_while(goes_on).filter(|way| !way.equalities.is_empty());
         let sources = SourceSet::union(equal.map(|way| SourceSet::of(way.place)));
         self.ways.retain(|way| way.is_constrained() || !SourceSet::of(way.place).overlaps(sources));
     }
@@ -239,7 +247,8 @@ impl PathSearch<'_> {
             }
             LoopPurpose::Query { distinct: Some(values), .. } if known == RowDistinction::Unknown => {
                 let order_use = OrderUse::Distinction;
-                let ordering = self.ordering_of(&path.ways, OrderQuestion { order_by: values, order_use, ..question });
+                let asked = OrderQuestion { order_by: values, order_use, is_of_search: false, ..question };
+                let ordering = self.ordering_of(&path.ways, asked);
                 ordering.term_count == Some(values.len())
             }
             _ => false,

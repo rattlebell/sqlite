@@ -18,14 +18,13 @@ use crate::access::candidates::coverage::{coverage_of, is_covered, Coverage};
 use crate::access::candidates::partial::serves;
 use crate::access::candidates::sampled::{EqualEntries, SampledTree};
 use crate::access::candidates::tree::{SearchedSource, SearchedTree, TreeChoice};
-use crate::access::candidates::{
-    Approach, Bound, Candidate, Candidates, SearchLimitReached, MORE_FOR_EACH_SOURCE,
-};
+use crate::access::candidates::{Approach, Bound, Candidate, Candidates, SearchEnd, MORE_FOR_EACH_SOURCE};
 use crate::access::terms::scan::FoundTerm;
 use crate::access::terms::{Operator, Term, TermContext, Terms};
-use crate::access::{LoopPurpose, StoredSource, WantedTerm};
+use crate::access::{LoopPurpose, RowOrigin, StoredSource, WantedTerm};
 use crate::cost::estimate::LogEstimate;
 use crate::cost::table::TableEstimate;
+use crate::error::PlanError;
 use crate::expression::definition::column_of;
 use crate::expression::sources::SourceSet;
 
@@ -58,8 +57,10 @@ pub(crate) struct SourceSearch<'q> {
     pub(crate) place: usize,
     /// The sources that every way to this one has to stand behind.
     pub(crate) needs: SourceSet,
+    /// Those that stand behind every way to this one.
+    pub(crate) kept_behind: SourceSet,
     pub(crate) terms: Terms<'q>,
-    purpose: &'q LoopPurpose<'q>,
+    pub(crate) purpose: &'q LoopPurpose<'q>,
     pub(crate) estimate: &'q TableEstimate,
     pub(crate) candidates: &'q mut Candidates,
     /// How many further ways are looked at. `iPlanLimit`.
@@ -87,15 +88,15 @@ struct OpenWay {
 }
 
 impl Candidates {
-    /// Adds the ways to a source, each behind the sources of `needs`. Those of a statement with very many terms are not
-    /// all looked at.
+    /// Adds the ways to a source, each behind the sources of `needs` and in front of those of `kept_behind`. Those of a
+    /// statement with very many terms are not all looked at.
     pub(crate) fn add_source<'q>(
         &'q mut self,
         (place, searched): (usize, &'q SearchedSource<'q>),
-        needs: SourceSet,
+        [needs, kept_behind]: [SourceSet; 2],
         terms: &'q Terms<'q>,
         purpose: &'q LoopPurpose<'q>,
-    ) {
+    ) -> Result<(), PlanError> {
         let SearchedSource { source, trees, estimate } = searched;
         let coverages_for = |is_for_side: bool| -> Vec<Coverage> {
             let coverages = trees.iter().map(|tree| match tree.choice {
@@ -105,13 +106,15 @@ impl Candidates {
             coverages.collect()
         };
         let room = self.room + MORE_FOR_EACH_SOURCE;
-        let is_automatic_allowed =
-            self.uses_automatic_indexes && matches!(source.index, IndexChoice::Any) && !source.keeps_unmatched();
+        let is_automatic_allowed = self.uses_automatic_indexes
+            && matches!(source.origin, RowOrigin::Trees(IndexChoice::Any))
+            && !source.keeps_unmatched();
         let mut search = SourceSearch {
             source,
             trees,
             place,
             needs,
+            kept_behind,
             terms: *terms,
             purpose,
             estimate,
@@ -119,14 +122,18 @@ impl Candidates {
             room,
             side_costs: None,
         };
-        // What the limit cuts off is left out without a word.
         let automatic = if is_automatic_allowed { search.add_automatic() } else { Ok(()) };
-        let added = automatic.and_then(|()| search.add_trees(&coverages_for(false)));
+        let mut added = automatic.and_then(|()| search.add_ways(&coverages_for(false)));
         if added.is_ok() && terms.own.iter().any(|term| term.alternatives.is_some()) {
-            let _is_cut_off = search.add_alternatives(&coverages_for(true)).is_err();
+            added = search.add_alternatives(&coverages_for(true));
         }
         let room = search.room;
         self.room = room;
+        match added {
+            // What the limit cuts off is left out without a word.
+            Ok(()) | Err(SearchEnd::LimitReached) => Ok(()),
+            Err(SearchEnd::Failed(error)) => Err(error),
+        }
     }
 }
 
@@ -137,10 +144,13 @@ impl StoredSource<'_> {
             TreeChoice::Index(place) => self.table.indexes.get(place.position()),
             TreeChoice::Rowids => None,
         };
-        match self.index {
-            IndexChoice::Any => true,
-            IndexChoice::Never => bound.is_none_or(|bound| self.table.table.is_own_tree(&bound.index)),
-            IndexChoice::Only(only) => bound.is_some_and(|bound| bound.index == *only),
+        match self.origin {
+            RowOrigin::Trees(IndexChoice::Any) => true,
+            RowOrigin::Trees(IndexChoice::Never) => {
+                bound.is_none_or(|bound| self.table.table.is_own_tree(&bound.index))
+            }
+            RowOrigin::Trees(IndexChoice::Only(only)) => bound.is_some_and(|bound| bound.index == *only),
+            RowOrigin::Virtual { .. } => false,
         }
     }
 }
@@ -153,6 +163,7 @@ impl SourceSearch<'_> {
             trees: self.trees,
             place: self.place,
             needs: self.needs,
+            kept_behind: self.kept_behind,
             terms: self.terms,
             purpose: self.purpose,
             estimate: self.estimate,
@@ -162,8 +173,16 @@ impl SourceSearch<'_> {
         }
     }
 
-    /// The ways over each tree of the source that the terms allow, with how far each one covers the source.
-    pub(crate) fn add_trees(&mut self, coverages: &[Coverage]) -> Result<(), SearchLimitReached> {
+    /// The ways that the terms allow: over each tree of the source, with how far each one covers the source, or by the
+    /// plans of a virtual table.
+    pub(crate) fn add_ways(&mut self, coverages: &[Coverage]) -> Result<(), SearchEnd> {
+        match self.source.origin {
+            RowOrigin::Trees(_) => self.add_trees(coverages),
+            RowOrigin::Virtual { table, .. } => self.add_virtual(table.declared.handle()),
+        }
+    }
+
+    fn add_trees(&mut self, coverages: &[Coverage]) -> Result<(), SearchEnd> {
         let (source, trees, terms) = (self.source, self.trees, self.terms);
         let usable = trees.iter().zip(coverages).filter(|(tree, _)| source.may_use(tree));
         for (sort_index, (tree, coverage)) in (1..).zip(usable) {
@@ -176,10 +195,10 @@ impl SourceSearch<'_> {
 
     /// Takes a way in, or its cost alone where it is one for the side of an OR and a term holds its rows.
     /// `whereLoopInsert`.
-    pub(crate) fn insert(&mut self, mut added: Candidate) -> Result<(), SearchLimitReached> {
+    pub(crate) fn insert(&mut self, mut added: Candidate) -> Result<(), SearchEnd> {
         let Some(room) = self.room.checked_sub(1) else {
             self.side_costs.iter_mut().for_each(CostSet::clear);
-            return Err(SearchLimitReached);
+            return Err(SearchEnd::LimitReached);
         };
         self.room = room;
         self.candidates.adjust_cost(&mut added);
@@ -197,7 +216,7 @@ impl SourceSearch<'_> {
         tree: &SearchedTree<'_>,
         sort_index: usize,
         coverage: Coverage,
-    ) -> Result<(), SearchLimitReached> {
+    ) -> Result<(), SearchEnd> {
         let rows = tree.estimate.rows_alike(0);
         let can_order = self.can_help_order(tree);
         let is_over_rowids = tree.choice == TreeChoice::Rowids;
@@ -217,7 +236,7 @@ impl SourceSearch<'_> {
             || can_order
             || !self.source.table.table.has_rowid()
             || tree.filter.is_some()
-            || matches!(self.source.index, IndexChoice::Only(_))
+            || matches!(self.source.origin, RowOrigin::Trees(IndexChoice::Only(_)))
             || is_narrower;
         if is_offered {
             if is_over_rowids {
@@ -266,7 +285,7 @@ impl SourceSearch<'_> {
     }
 
     /// Narrows a way over a whole tree by the terms on the first column of its key, then on the second one, and so on.
-    fn add_searches(&mut self, tree: &SearchedTree<'_>, whole: Candidate) -> Result<(), SearchLimitReached> {
+    fn add_searches(&mut self, tree: &SearchedTree<'_>, whole: Candidate) -> Result<(), SearchEnd> {
         let row_count = tree.estimate.rows_alike(0);
         let sampled = SampledTree::of(tree, self.source.table, self.terms);
         let whole = NarrowedWay { way: whole, list_length: LogEstimate::ONE, row_count, known: Vec::new() };

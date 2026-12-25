@@ -10,19 +10,21 @@ so can the lines of a plan. Treat them as you treat the statement and the schema
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
-This version plans a query over up to 64 stored tables, with every kind of join, by rowids, by indexes, and by the key
-of a table WITHOUT ROWID, as SQLite chooses, and what needs no table. More tables are the error `TooManyTables`. Where
-SQLite does, a join fills an [automatic index](https://sqlite.org/optoverview.html#autoindex) over a table that has no
-useful one, and a Bloom filter that spares it searches for keys that a table lacks. A query can gather its rows by
-aggregates, GROUP BY, HAVING, and DISTINCT. It plans INSERT, UPDATE, and DELETE over a stored table, with every index,
-constraint, and conflict clause, with ON CONFLICT and RETURNING, with its triggers, and with foreign keys and their
-actions where the connection enforces them. It plans an UPDATE with one stored table behind FROM, an INSERT into a view
-with INSTEAD OF triggers, and one into a virtual table. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE,
-VACUUM, and EXPLAIN of all these. Where a database has samples in `sqlite_stat4`, a plan goes by them as a SQLite built
-with `SQLITE_ENABLE_STAT4` does. ANALYZE writes `sqlite_stat1` alone, as a build without it does. Everything else is an
-`Err` of the kind `Unsupported`, which names what is missing: of a query, a window, a compound, and a query within it,
-of a change, UPDATE and DELETE of a view or of a virtual table, several tables or a query behind the FROM of an UPDATE,
-and any FROM of an UPDATE within a trigger.
+This version plans a query over up to 64 tables, with every kind of join, as SQLite chooses, and what needs no table. A
+stored table is read by rowids, by indexes, and by the key of a table WITHOUT ROWID, and a
+[virtual one](https://sqlite.org/vtab.html), or a table-valued function such as `json_each`, by the plans that its
+module offers. More tables are the error `TooManyTables`. Where SQLite does, a join fills an
+[automatic index](https://sqlite.org/optoverview.html#autoindex) over a table that has no useful one, and a Bloom filter
+that spares it searches for keys that a table lacks. A query can gather its rows by aggregates, GROUP BY, HAVING, and
+DISTINCT. It plans INSERT, UPDATE, and DELETE over a stored table, with every index, constraint, and conflict clause,
+with ON CONFLICT and RETURNING, with its triggers, and with foreign keys and their actions where the connection enforces
+them. It plans an UPDATE with one table behind FROM, stored or virtual, an INSERT into a view with INSTEAD OF triggers,
+and one into a virtual table. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE, VACUUM, and EXPLAIN of all
+these. Where a database has samples in `sqlite_stat4`, a plan goes by them as a SQLite built with
+`SQLITE_ENABLE_STAT4` does. ANALYZE writes `sqlite_stat1` alone, as a build without it does. Everything else is an `Err`
+of the kind `Unsupported`, which names what is missing: of a query, a window, a compound, and a query within it, of a
+change, UPDATE and DELETE of a view or of a virtual table, several tables or a query behind the FROM of an UPDATE, and
+any FROM of an UPDATE within a trigger.
 
 ## Example
 
@@ -47,7 +49,8 @@ assert_eq!(program.parameter_count(), 1);
 ## API
 
 - `plan(&statement, &environment)` chooses how a `PreparedStatement` is carried out and gives a `StatementPlan`. It
-  reads no database.
+  reads no database. It asks the module of each virtual table that a query reads for its plans, through `best_index` of
+  the handle, and a failure there ends the statement with the text of the module.
 - `StatementPlan::describe()` says the plan in the words of EXPLAIN QUERY PLAN, a `PlanLine { id, parent, detail }` for
   each row.
 - `StatementPlan::compile()` gives a `CompiledStatement`: a `Program` for the machine, or a `ConnectionTask`.
@@ -139,8 +142,9 @@ beside the schema format. A program runs in one encoding, and every database has
 without a schema its encoding before you plan the statement: open a file without a page as a new database in it, and
 write it into the header of a file that has one without an encoding, such as behind `PRAGMA user_version`.
 
-The handle of a virtual table has to be connected before a program over the table is compiled, DROP TABLE and ALTER
-TABLE among them, else it is `Build`. Only CREATE VIRTUAL TABLE takes a new one and connects it. DROP TABLE and RENAME
+The handle of a virtual table has to be connected before a query over the table is planned, else the plan is the error
+of the handle, and before any other program over it is compiled, DROP TABLE and ALTER TABLE among them, else it is
+`Build`. Only CREATE VIRTUAL TABLE takes a new one and connects it. DROP TABLE and RENAME
 TO end the handle, and so does a rollback behind the CREATE, so the table then needs another one under its name.
 
 Every statement behind an EXPLAIN is a program too, also one that is a task without it. The program gives constant rows:
@@ -244,8 +248,10 @@ but rows without ORDER BY can come in another order:
 
 - Each side of an OR that is searched by an index of its own is searched and written with every condition around the OR.
   The ORs of one FROM look at 1,000,000 conditions at most for that, four times at each one around a side, and an OR
-  past that is not searched so. Where samples show a guess to be wrong, all ways are weighed a second time, once, with
-  the whole bound again.
+  past that is not searched so. What a virtual table is asked counts among them, each constraint in each question and
+  the long values in it. Past the bound such a table is asked once more, for what needs neither a list nor LIMIT. Where
+  samples show a guess to be wrong, all ways are weighed a second time, once, with the whole bound again, and each
+  virtual table is asked anew.
 - ORs inside of each other are taken apart 100 levels deep.
 - From two sides that compare the same value, such as `(a = 1 AND b = 2) OR (a > 1 AND b = 3)`, SQLite takes what holds
   for both. Here 1,000 pairs of comparisons are looked at for one OR.
@@ -278,6 +284,11 @@ but rows without ORDER BY can come in another order:
   place of the column in its other terms. So another way to the rows can be chosen, another error can come first, a
   function can be called more or less often, and one side can fail where the other gives an answer, as with
   `rowid = 1 AND json_extract(+oid, 'bad')`.
+- **A list for a virtual table.** A module can take the whole list of any IN at once. SQLite lets it do so only for the
+  first 32 constraints of a question.
+- **`json` of a table-valued function behind a RIGHT JOIN.** Where the argument of `json_each` or `json_tree` is
+  computed, SQLite can read another text than that argument in the hidden column `json`, since the table keeps no copy
+  of it. Here it is the argument.
 - **ALTER TABLE** finds what is wrong with a new text of the schema, such as an index over the column that goes, before
   it runs, as `sqlite_schema` says. SQLite finds it while it runs. Where ADD COLUMN computes a CHECK or a generated
   column for the rows that are there, and that fails, the statement ends with the message of the failure, such as

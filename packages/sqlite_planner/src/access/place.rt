@@ -7,6 +7,7 @@ mod key;
 mod settled;
 mod sides;
 mod unmatched;
+mod virtual_table;
 
 use std::sync::Arc;
 
@@ -24,7 +25,8 @@ use crate::access::solver::filters::can_filter_key;
 use crate::access::solver::{solve, LoopSearch, Solution};
 use crate::access::terms::analysis::terms_of;
 use crate::access::terms::{StatedCondition, TermContext, Terms};
-use crate::access::{LoopPurpose, StoredSource};
+use crate::access::virtual_table::argument_conditions;
+use crate::access::{LoopPurpose, RowOrigin, StoredSource};
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::computed_row::{ComputedRow, ExpressionPlace};
 use crate::expression::definition::holds_query;
@@ -86,7 +88,7 @@ pub(crate) fn choose_loops(
     around: Option<&OuterLoops<'_>>,
     numbering: &mut Numbering,
 ) -> Result<PlacedLoops, PlanError> {
-    let solution = solve(&search).ok_or(PlanErrorKind::NoQuerySolution)?;
+    let solution = solve(&search)?;
     let mut settled = SettledTerms::of(search.terms, solution.unread);
     let chosen = ChosenLoops { search, solution, around };
     let loops = place_loops(&chosen, &mut settled, numbering)?;
@@ -131,6 +133,10 @@ fn place_loops(
 /// that gives rows without one of this table.
 fn ends_if_empty(level: &LevelPlan<BoundSelect>, outer: &[LevelPlan<BoundSelect>]) -> bool {
     let is_outer_join = |level: &LevelPlan<BoundSelect>| level.outer_join.is_some();
+    // Nobody knows whether a virtual table has a row before its module is asked for one.
+    if level.virtual_table.is_some() {
+        return false;
+    }
     let reads_rows = level.filter.is_some()
         || is_outer_join(level)
         || level.path.index_path().is_none_or(|path| {
@@ -174,9 +180,9 @@ impl ChosenLoop<'_> {
         numbering: &mut Numbering,
     ) -> Result<LevelPlan<BoundSelect>, PlanError> {
         let source = self.searched.source;
-        let StoredSource { id, name, table, .. } = *source;
+        let StoredSource { id, name, table, origin, .. } = *source;
         settled.enter(self.way.place)?;
-        let (path, mut checks) = match self.way.approach {
+        let (path, mut checks) = match &self.way.approach {
             Approach::Tree(TreeChoice::Rowids) => {
                 // No rowid is a BLOB, so nothing is left to look for behind the bounds of a pattern.
                 let PlacedKey { mut values, lower, upper, .. } = self.place_key(self.tree()?, settled)?;
@@ -187,12 +193,16 @@ impl ChosenLoop<'_> {
                 (path, self.read_checks(settled.take_checks(), None)?)
             }
             Approach::Tree(TreeChoice::Index(index)) => {
-                let PlacedIndex { path, checks } = self.place_index(index, settled, numbering)?;
+                let PlacedIndex { path, checks } = self.place_index(*index, settled, numbering)?;
                 (AccessPath::Index(Box::new(path)), checks)
             }
             Approach::Sides(term) => {
-                let path = self.place_sides(term, settled, numbering)?;
+                let path = self.place_sides(*term, settled, numbering)?;
                 (AccessPath::Sides(path), self.read_checks(settled.take_checks(), None)?)
+            }
+            Approach::Virtual(way) => {
+                let path = self.place_virtual(way, settled)?;
+                (AccessPath::Virtual(path), self.read_checks(settled.take_checks(), None)?)
             }
             Approach::Automatic => {
                 let PlacedIndex { path, checks } = self.place_automatic(settled)?;
@@ -212,10 +222,15 @@ impl ChosenLoop<'_> {
         } else {
             None
         };
+        let virtual_table = match origin {
+            RowOrigin::Virtual { table, .. } => Some(Arc::clone(table)),
+            RowOrigin::Trees(_) => None,
+        };
         Ok(LevelPlan {
             source: id,
             name: name.clone(),
             table: table.clone(),
+            virtual_table,
             path,
             is_backward: self.is_backward(),
             checks,
@@ -250,8 +265,8 @@ impl ChosenLoop<'_> {
     }
 
     /// Chooses the loop over the source alone that finds rows for this one, inside of the same loops. `context` and
-    /// `stated` are what it knows and what holds its rows. With it comes whether a term is left that reads a source of
-    /// a loop further inside.
+    /// `stated` are what it knows and what holds its rows, beside the arguments of the virtual tables that it knows.
+    /// With it comes whether a term is left that reads a source of a loop further inside.
     fn choose_inside(
         &self,
         searched: &SearchedSource<'_>,
@@ -260,7 +275,11 @@ impl ChosenLoop<'_> {
         purpose: &LoopPurpose<'_>,
         numbering: &mut Numbering,
     ) -> Result<(LoopPlan<BoundSelect>, bool), PlanError> {
-        let (terms, conditions) = terms_of(context, stated)?;
+        // Beside an OR those of the statement are terms already, and SQLite adds them once more.
+        let arguments = argument_conditions(context.sources)?;
+        let arguments = arguments.iter().map(|(condition, origin)| (condition, *origin));
+        let stated: Vec<StatedCondition<'_>> = stated.iter().copied().chain(arguments).collect();
+        let (terms, conditions) = terms_of(context, &stated)?;
         let ChosenLoops { search: outer_search, solution, .. } = self.chosen;
         let search = LoopSearch {
             sources: std::slice::from_ref(searched),

@@ -1,0 +1,128 @@
+//! Queries over virtual tables: what a module is asked and told, and what is left for the statement to do. The rows and
+//! the plans of `json_each` and of tables of FTS5 beside those of sqlite3 are topics of the comparison with that.
+
+mod corpus;
+mod shelf;
+
+use rattlebell__sqlite_format::{TextEncoding, Value};
+use rattlebell__sqlite_functions::{ArgumentCount, FunctionDefinition, Origin};
+use rattlebell__sqlite_vm::CallError;
+use sqlite_vm_tests::support::{integers, text, Rows};
+
+use super::support::{joined, FailureStage, PlannedConnection};
+use corpus::ANSWERS;
+use shelf::Shelf;
+
+pub fn run() {
+    check_answers();
+    check_failures();
+    check_bound_of_questions();
+}
+
+/// A connection with the tables that the corpus speaks of.
+fn connection_with_shelves() -> (PlannedConnection, Shelf) {
+    let (mut connection, shelf) = (PlannedConnection::in_memory(TextEncoding::Utf8), Shelf::default());
+    connection.add_modules([shelf.module()]);
+    let near = FunctionDefinition::scalar("near", ArgumentCount::Exactly(2), |_| Ok(text("plain").into())).unwrap();
+    connection.schema().functions().register(Origin::Application, near);
+    connection.rows(
+        "CREATE VIRTUAL TABLE plain USING shelf;
+        CREATE VIRTUAL TABLE eq USING shelf(take=eq is isnull, text=abc);
+        CREATE VIRTUAL TABLE omits USING shelf(
+            take=eq lt le gt ge ne like glob match isnot isnotnull near regexp is isnull, omit);
+        CREATE VIRTUAL TABLE lists USING shelf(take=eq, list);
+        CREATE VIRTUAL TABLE blind USING shelf(take=eq, list, omit);
+        CREATE VIRTUAL TABLE limited USING shelf(take=eq limit offset, omit, ordered);
+        CREATE VIRTUAL TABLE counted USING shelf(take=eq limit offset, ordered);
+        CREATE VIRTUAL TABLE sorted USING shelf(ordered);
+        CREATE VIRTUAL TABLE one USING shelf(take=eq, unique);
+        CREATE VIRTUAL TABLE keyed USING shelf(keyed, take=eq);
+        CREATE VIRTUAL TABLE needing USING shelf(take=eq, needs, omit);
+        CREATE VIRTUAL TABLE closed USING shelf(closed);
+        CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+        INSERT INTO t VALUES (1, 'a'), (2, 'b'), (9, NULL)",
+    );
+    shelf.journal.take_calls();
+    (connection, shelf)
+}
+
+/// Each block has a statement, and below it the questions that its plan asks, the lines of the plan, the scans, and
+/// behind `=` the rows or behind `!` the failure.
+fn check_answers() {
+    let (mut connection, shelf) = connection_with_shelves();
+    let mut differences = Vec::new();
+    for block in ANSWERS.trim().split("\n\n") {
+        let statement = block.lines().next().unwrap();
+        let answer = answer_to(&mut connection, &shelf, statement);
+        if answer != block {
+            differences.push(format!("{}\nin place of\n{}", answer, block));
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n\n"));
+}
+
+fn answer_to(connection: &mut PlannedConnection, shelf: &Shelf, statement: &str) -> String {
+    let mut lines = vec![statement.to_string()];
+    let plan = connection.plan_of(statement);
+    lines.extend(shelf.journal.take_calls());
+    lines.extend(plan);
+    let answer = connection.run(statement);
+    lines.extend(shelf.journal.take_calls().into_iter().filter(|line| !line.contains(" ask:")));
+    if !answer.rows.is_empty() {
+        lines.push(format!("= {}", words_of(&answer.rows)));
+    }
+    if let Some((_, failure)) = answer.failure {
+        lines.push(format!("! {}", failure.message));
+    }
+    lines.join("\n")
+}
+
+/// Statements without a plan, and a table that fails.
+fn check_failures() {
+    let (mut connection, shelf) = connection_with_shelves();
+    for (statement, message) in [
+        // Each of the two needs a row of the other.
+        ("SELECT 1 FROM needing AS x, needing AS y WHERE x.low = y.number AND y.low = x.number", "no query solution"),
+        ("SELECT 1 FROM t, closed", "the shelf is closed"),
+        ("SELECT number FROM plain INDEXED BY x", "no such index: x"),
+        ("SELECT number FROM plain(5, 6)", "too many arguments on plain() - max 1"),
+    ] {
+        let expected = (FailureStage::Preparing, message.to_string());
+        assert_eq!(connection.failure(statement), expected, "{}", statement);
+    }
+    shelf.journal.plan("eq filter 1:abc 2", |_| Err(CallError::failed("the shelf is empty")));
+    let answer = connection.run("SELECT a FROM t LEFT JOIN eq ON number = a");
+    assert_eq!(answer.rows, integers([1]));
+    assert_eq!(answer.failure.unwrap().1.message, "the shelf is empty");
+}
+
+/// Each set of sources that a condition reads makes a question with all the conditions in it. Once these are too many,
+/// a last question asks for the rows without any of them.
+fn check_bound_of_questions() {
+    let (connection, shelf) = connection_with_shelves();
+    let sources: Vec<String> = (0..20).map(|number| format!("t AS t{}", number)).collect();
+    let triples = (0..20).flat_map(|a| (0..a).flat_map(move |b| (0..b).map(move |c| [a, b, c])));
+    let conditions: Vec<String> =
+        triples.map(|[a, b, c]| format!("number < t{}.a + t{}.a + t{}.a", a, b, c)).collect();
+    // Without another table all can stand in front of, the first question and the last one come on top.
+    for (condition_count, question_count) in [(998, 1_000), (1_100, 1_000_000 / 1_101 + 1)] {
+        let filter = joined(condition_count, "AND", |number| conditions[number].clone());
+        let plan = connection.plan_of(&format!("SELECT 1 FROM {}, omits WHERE {}", sources.join(", "), filter));
+        assert_eq!(plan.len(), 21);
+        let questions = shelf.journal.take_calls();
+        assert_eq!(questions.len(), question_count);
+        assert_eq!(questions.last().unwrap().matches(" off").count(), condition_count);
+    }
+}
+
+/// Rows as the shell of SQLite shows them, one behind the other.
+fn words_of(rows: &Rows) -> String {
+    let word_of = |value: &Value| match value {
+        Value::Null => "NULL".to_string(),
+        Value::Integer(value) => value.to_string(),
+        Value::Real(value) => format!("{:.1}", value),
+        Value::Text(value) | Value::Blob(value) => String::from_utf8_lossy(value).into_owned(),
+    };
+    let rows = rows.iter().map(|row| row.iter().map(word_of).collect::<Vec<_>>().join("|"));
+    rows.collect::<Vec<_>>().join(", ")
+}

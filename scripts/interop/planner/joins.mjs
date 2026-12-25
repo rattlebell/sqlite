@@ -62,13 +62,24 @@ const joinSource = (random, source, before) =>
   return `${word}${source.written}${kind === 2 ? '' : writeOn(random, source.scope, before.scope)}`;
 };
 
-// A query over two or more of the tables, or over one of them several times.
-export const buildJoin = (random, { tables, sourceCount }, encoding) =>
+const pickTable = (random, { tables, ...source }) =>
 {
-  const shared = { encoding: encoding, statement: { hasFault: false } };
-  const count = 2 + random.pickBelow(sourceCount - 1);
-  const [first, ...others] = Array.from({ length: count }, (_, i) =>
-    buildSource(random, { ...shared, table: random.pickFrom(tables), alias: `s${i + 1}` }));
+  return buildSource(random, { ...source, table: random.pickFrom(tables) });
+};
+
+// A query over two or more of the tables, or over one of them several times. pickSource gets the random numbers and
+// { tables, alias, earlier, encoding, statement }, where earlier holds the sources in front, and gives a source.
+export const buildJoin = (random, { tables, sourceCount }, encoding, pickSource = pickTable) =>
+{
+  const shared = { tables: tables, encoding: encoding, statement: { hasFault: false } };
+  const sources = [];
+
+  for (let i = 2 + random.pickBelow(sourceCount - 1); i > 0; i -= 1)
+  {
+    sources.push(pickSource(random, { ...shared, alias: `s${sources.length + 1}`, earlier: [...sources] }));
+  }
+
+  const [first, ...others] = sources;
   let from = ` FROM ${first.written}`;
   let before = { names: first.names, scope: first.scope };
 
