@@ -3,6 +3,8 @@
 //! Expressions from the definition of a table within the program of a statement.
 
 use std::collections::BTreeMap;
+use std::fmt::Display;
+use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::{
@@ -18,6 +20,7 @@ use crate::expression::definition::columns_of;
 use crate::expression::mapping::with_queries;
 use crate::plan::change::CheckPosition;
 use crate::plan::statement::PlannedExpression;
+use crate::write::faults::FaultLog;
 use crate::write::routine::RoutineWriter;
 use crate::write::scope::{Definition, RowPlace, TableRow};
 
@@ -35,9 +38,9 @@ pub(crate) struct Definitions {
     /// Of the bytes of texts and BLOBs.
     repeated_bytes: Allowance,
     /// Why values of a row are missing, for each table that was asked for: by its database and its name.
-    faults: BTreeMap<(DatabaseId, RowOrigin), BTreeMap<Text, RowFaults>>,
-    /// Why the statement is refused, by the last value that it has to compute and that a definition does not give.
-    fault: Option<SchemaError>,
+    row_faults: BTreeMap<(DatabaseId, RowOrigin), BTreeMap<Text, RowFaults>>,
+    /// Why the statement is refused, such as by a value that it has to compute and that a definition does not give.
+    pub(crate) faults: FaultLog,
 }
 
 /// How much of something a statement may still write.
@@ -71,9 +74,9 @@ enum RowOrigin {
 /// is found at once, since a look at the generated columns costs as much as they are long, and a statement can ask for
 /// each index many times.
 struct RowFaults {
-    columns: Vec<Option<SchemaError>>,
-    entries: Vec<Option<SchemaError>>,
-    conditions: Vec<Option<SchemaError>>,
+    columns: Vec<Option<Arc<PlanError>>>,
+    entries: Vec<Option<Arc<PlanError>>>,
+    conditions: Vec<Option<Arc<PlanError>>>,
 }
 
 impl RowFaults {
@@ -88,10 +91,10 @@ impl RowFaults {
             RowOrigin::Stored => ComputedColumns::of(table),
             RowOrigin::New => ComputedColumns::of_new_row(table),
         };
-        let mut fault_in = |checked: Result<(), SchemaError>| -> Result<Option<SchemaError>, PlanError> {
-            let Err(fault) = checked else { return Ok(None) };
+        let mut fault_in = |checked: Result<(), SchemaError>| -> Result<Option<Arc<PlanError>>, PlanError> {
+            let Err(fault) = checked.map_err(PlanError::from) else { return Ok(None) };
             repeated_bytes.take_bytes(bytes_of_fault(&fault))?;
-            Ok(Some(fault))
+            Ok(Some(Arc::new(fault)))
         };
         let columns = (0..table.table.columns.len()).map(|place| own_column(ColumnIndex::new(place)));
         let columns = columns.map(|column| fault_in(computed.check(&column, limits))).collect::<Result<_, _>>()?;
@@ -109,15 +112,14 @@ impl Definitions {
             limits,
             expressions: Allowance { remaining: MAXIMUM_SIZE },
             repeated_bytes: Allowance { remaining: MAXIMUM_REPEATED_BYTES },
-            faults: BTreeMap::new(),
-            fault: None,
+            row_faults: BTreeMap::new(),
+            faults: FaultLog::default(),
         }
     }
 
-    /// Refuses the statement if it needs a value that a definition does not give. SQLite goes on behind such a fault
-    /// and writes the message of each further one over it, so nobody knows which one counts before all is written.
-    pub(crate) fn finish(&mut self) -> Result<(), PlanError> {
-        self.fault.take().map_or(Ok(()), |fault| Err(fault.into()))
+    /// Refuses the statement if it needs a value that a definition does not give, once all of it is written.
+    pub(crate) fn finish(&self) -> Result<(), PlanError> {
+        self.faults.fault_that_counts().map_or(Ok(()), |fault| Err(fault.clone()))
     }
 
     /// Whether SQLite has a value for a generated column of a row that is stored. Otherwise the statement is refused in
@@ -160,43 +162,48 @@ impl Definitions {
 
     /// The generated columns in the order in which a new row computes them, or none where the statement is refused in
     /// the end.
-    pub(crate) fn order_in_new_row(&mut self, table: &BoundTable) -> Vec<ColumnIndex> {
-        match ComputedColumns::order_in_new_row(table) {
-            Ok(order) => order,
+    pub(crate) fn order_in_new_row(&mut self, table: &BoundTable) -> Result<Vec<ColumnIndex>, PlanError> {
+        match ComputedColumns::order_in_new_row(table).map_err(PlanError::from) {
+            Ok(order) => Ok(order),
             Err(fault) => {
-                self.fault = Some(fault);
-                Vec::new()
+                self.count_bytes(bytes_of_fault(&fault))?;
+                self.faults.note(Arc::new(fault));
+                Ok(Vec::new())
             }
         }
     }
 
-    /// Whether a value of a row has no fault, and else keeps that as the last one.
+    /// Whether a value of a row has no fault, and else notes that.
     fn is_sound(
         &mut self,
         table: &BoundTable,
         origin: RowOrigin,
-        fault_in: impl FnOnce(&RowFaults) -> Option<&Option<SchemaError>>,
+        fault_in: impl FnOnce(&RowFaults) -> Option<&Option<Arc<PlanError>>>,
     ) -> Result<bool, PlanError> {
-        let tables = self.faults.entry((table.database, origin)).or_default();
+        let tables = self.row_faults.entry((table.database, origin)).or_default();
         let name = &table.table.name;
         if !tables.contains_key(name) {
             tables.insert(name.clone(), RowFaults::of(table, origin, &self.limits, &mut self.repeated_bytes)?);
         }
         let Some(Some(fault)) = tables.get(name).and_then(fault_in) else { return Ok(true) };
-        self.repeated_bytes.take_bytes(bytes_of_fault(fault))?;
-        self.fault = Some(fault.clone());
+        // Nothing is written for the value, so this alone bounds how often a statement can ask for one that is missing.
+        self.repeated_bytes.take_bytes(bytes_of_fault(&**fault))?;
+        self.faults.note(Arc::clone(fault));
         Ok(false)
     }
 
     /// Counts an expression of a definition and its bytes before it is copied, and refuses a statement with too many.
     pub(crate) fn count_expression<Q>(&mut self, expression: &BoundExpression<Q>) -> Result<(), PlanError> {
-        let (mut count, mut byte_count) = (0_usize, 0_usize);
-        for (part, _) in expression.expressions_outside_queries() {
-            count = count.saturating_add(1);
-            byte_count = byte_count.saturating_add(own_bytes(part));
-        }
+        let count = expression.expressions_outside_queries().count();
         self.expressions.take(count, PlanErrorKind::Schema(SchemaErrorKind::TooLarge))?;
-        self.count_bytes(byte_count)
+        self.count_bytes_of(expression)
+    }
+
+    /// Counts the bytes of an expression that the statement writes more than once, such as one of an upsert, which
+    /// stands wherever its clause applies.
+    pub(crate) fn count_bytes_of<Q>(&mut self, expression: &BoundExpression<Q>) -> Result<(), PlanError> {
+        let parts = expression.expressions_outside_queries();
+        self.count_bytes(parts.map(|(part, _)| own_bytes(part)).fold(0, usize::saturating_add))
     }
 
     /// Counts the bytes of a text or a BLOB of the schema before it is copied, and refuses a statement with too many.
@@ -253,7 +260,7 @@ pub(crate) fn own_bytes<Q>(expression: &BoundExpression<Q>) -> usize {
 }
 
 /// A fault holds the names that its message has.
-fn bytes_of_fault(fault: &SchemaError) -> usize {
+fn bytes_of_fault(fault: &impl Display) -> usize {
     fault.to_string().len()
 }
 
