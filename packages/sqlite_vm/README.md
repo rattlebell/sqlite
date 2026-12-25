@@ -212,10 +212,12 @@ a part of a module or what the machine lends to one.
   - each database whose schema table a program changed that writes a schema cookie, and each one whose cookie it wrote.
     An `ALTER TABLE` renames in the temporary schema too, whose cookie stays;
   - the same ones once more where a statement that fails, a savepoint, or a rollback may have undone such a change;
-  - one whose cookie another connection changed, as soon as a program for the old one is refused.
+  - each database of a program that ended as `VmError::SchemaChanged`: another connection changed the schema of one of
+    them, or the handle of a virtual table ended, as where the transaction in which it was connected was undone.
 
   A program that changes the rows of a schema and writes no cookie counts as little as an `UPDATE sqlite_schema` does in
-  SQLite, which goes on with the schema it read.
+  SQLite, which goes on with the schema it read. Only what undoes such a change counts, since the schema may have been
+  read in between.
 - `attach` takes a database of any text encoding. A program over one whose encoding is not its own is
   `VmError::EncodingDiffers`, as SQLite refuses to attach it.
 - No later `attach` gives an id again. A copy takes the id that its program names, which can be that of a database that
@@ -230,7 +232,8 @@ a part of a module or what the machine lends to one.
 - A commit writes the durable database before the temporary one. Where the temporary one fails after that, the answer is
   `VmError::TemporaryLost`: the durable changes stay, and those of the temporary database are gone.
 - A rollback of the whole transaction ends every other running statement that used what it undid. The next step of such
-  a statement is `VmError::AbortedByRollback`, once.
+  a statement is `VmError::AbortedByRollback`, once. `ROLLBACK TO` does so to each one that writes, and to those over a
+  database whose schema the transaction changed.
 - A transaction that met damage takes no change and no commit any more, only its rollback.
 - A statement that fails under autocommit as the last one that writes, while others read, is undone to its savepoint,
   and the rest of the transaction, which is empty then, is committed. SQLite rolls back there. `Btree::rollback` takes
@@ -250,8 +253,8 @@ such tables by programs it runs within the statement that called it, through the
 what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the trees, and no second machine on them.
 
 - **A nested program is a statement like any other**, with `prepare`, `step`, `row`, and `finalize`, or for the whole run
-  at once `run_each`, which hands out each row, and `run_to_end`, which gathers them. It sees the changes of the statement, and its own are undone and committed with that, never by
-  themselves.
+  at once `run_each`, which hands out each row, and `run_to_end`, which gathers them. It sees the changes of the
+  statement, and its own are undone and committed with that, never by themselves.
 - **It comes from SQL or from a builder.** `prepare_sql` takes the text of a statement and has the `SqlCompiler` of the
   machine make the program, which the connection sets by `Machine::set_sql_compiler`. This package knows no SQL, so it
   only declares that port, and without a compiler the call is `VmError::NoSqlCompiler`. The compiler gets a
@@ -275,14 +278,18 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
 - **The counters** move as in SQLite. A nested program shows its own `changes()` as it ends, adds them to
   `total_changes()`, and its inserts move `last_insert_rowid()`. A module puts the last back by
   `set_last_insert_rowid`.
-- **A schema that changes within the statement.** `create`, `rename`, and `destroy` change it by nested programs, which
-  set the cookie, and the statement around them may have changed rows of it whose cookie comes later. Before the machine
-  asks the compiler for the next program, it names it the databases whose schema changed since, or where a change was
-  undone, by `SqlCompiler::forget_schemas`. The others are as they were, so a program over one database needs no lock
-  on another one.
-- **A nested program that was built before the change** is outdated as its next step begins it, before it did anything.
-  That of a text is compiled anew, at most 50 times for a step, as `sqlite3_step` does. A program from a builder is
-  `VmError::SchemaChanged` there, for its builder to do the same.
+- **A schema that changes within the statement.** The statement changes it, and so do the nested programs of `create`,
+  `rename`, and `destroy`. Before the machine asks the compiler for the next program, it names it the databases whose
+  schema changed since, or where a change was undone, by `SqlCompiler::forget_schemas`. The others are as they were, so
+  a program over one database needs no lock on another one.
+- **A change of a schema counts once the statement is through with it**: as it writes a schema cookie, before a
+  `VirtualCreate`, a `VirtualRename`, or a `VirtualDestroy`, whose modules run statements over the new schema, and as it
+  ends. Until then the rows need not make a schema. `CREATE TABLE … AS SELECT` reserves the row of its table before it
+  runs the query, and `CREATE INDEX` writes the row of the index before its entries. A nested program in between goes by
+  the schema from before, as in SQLite. So a program writes the cookie behind the last row and the last entry.
+- **A nested program that was built before the change** is outdated as its next step begins it, before it did anything,
+  and so is one over a virtual table whose handle ended. That of a text is compiled anew, at most 50 times for a step,
+  as `sqlite3_step` does. A program from a builder is `VmError::SchemaChanged` there, for its builder to do the same.
 - **What the connection reads behind the statement** it hands the compiler itself: a change that
   `Machine::take_changed_schemas` named to it is none that the compiler still hears of.
 - **No transaction.** `Instruction::Transaction` in a nested program is `VmError::NestedTransaction`.
