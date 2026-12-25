@@ -122,8 +122,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `Environment` has the field `text`, the `TextSettings` of `sqlite_vm`: what the SQL of a virtual table may use, as
     its module says. The default is what a statement of the application may.
   - `DatabaseSchema::read` and `ReadError` are gone, and with them the dependency on `rattlebell__sqlite_btree`. To move
-    over, read the header and the rows of the schema table by a program of the machine, collect the rows in
-    `SchemaRows`, and hand both to `DatabaseSchema::from_rows`.
+    over, read the header and the rows of the schema table by a program of the machine, and collect them in
+    `SchemaRows`.
+  - `DatabaseSchema::from_rows` takes `SchemaRows` in place of a `Vec` of rows and a header, so that their memory is
+    bounded whoever reads them. `SchemaRows::push` stands in for `SchemaRow::from_values`.
 
 ### Features
 
@@ -134,9 +136,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     for a pair of parts with a `Likeness`.
   - `BoundTable::column` gives a column of a table as an expression over a row, with its type and its collation.
 - prepare a statement that runs within another one (#49)
-  - `Environment::is_same` tells whether what was prepared under one environment still holds under another.
   - `SchemaRows` collects the rows of a schema table that a program reads, and refuses more than the database can hold.
-    `SchemaHeader::empty` is the header of a database without a page.
+  - `SchemaHeader::empty` is the header of a database without a page.
   - `DatabaseSchema::opened` gives the `OpenDatabase` that the schema is of.
 - complete what a planner asks of a statement (#32)
   - The statement VACUUM holds the trees and the rows that the new database gets, and the tables to copy, in the order of

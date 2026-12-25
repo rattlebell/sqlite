@@ -341,8 +341,10 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   way to a new one.
 - **It reads the schemas again that `forget_schemas` names**, whatever their cookies say. `rename` and `destroy` run
   when the statement around has changed rows of the schema and not set the cookie yet.
-- **It compiles without the defensive setting**, whatever the connection has. SQLite keeps shadow tables from writes
-  only while no statement runs, `sqlite3ReadOnlyShadowTables` in `build.c`, and a module writes its own within one.
+- **It keeps no shadow table from the text**, though the connection is in defensive mode. SQLite does so only while no
+  statement runs, `sqlite3ReadOnlyShadowTables` in `build.c`, and a module writes its own within one. Whatever else
+  defensive mode refuses stays refused, such as a change of the schema table. A compiler over `sqlite_schema` sets
+  `Environment::is_within_statement` for it.
 - **It plans an ALTER TABLE as `PRAGMA legacy_alter_table` has it**, whatever the connection has. `OP_VRename` in
   `vdbe.c` sets that around `xRename`, the one place where a module runs one.
 - **It alone holds a text to its `TextSettings`.** The machine does not look at what the program names. A compiler over
