@@ -92,10 +92,10 @@ A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it
 4. Run `begin`. It begins the transaction and locks the old database for this connection alone, or only reads it with
    INTO. Where the schema moved, it answers `SchemaChanged` before it did anything: then close the new database, and go
    back to the first step with a new plan. Else run `copy`.
-5. Without INTO, put the pages of the new database in the place of the old ones and count the change counter up, before
-   the transaction ends and its lock with it. That is `sqlite3BtreeCopyFile`, which no package below offers yet. A
-   connection without it can carry out VACUUM INTO alone: a file that is exchanged behind the transaction leaves a gap
-   for another program.
+5. Without INTO, put the pages of the new database in the place of the old ones, before the transaction ends and its
+   lock with it: a file that is exchanged behind the transaction leaves a gap for another program. That is
+   `sqlite3BtreeCopyFile`, here `Btree::copy_pages` of `sqlite_btree`, which the machine does not pass on yet. The
+   commit counts the change counter up.
 6. Commit, or roll back after a failure. Then close the new database and read every schema anew, also after a failure.
 
 BEGIN, COMMIT, and the statements of a savepoint are programs, and so are those that change the schema.

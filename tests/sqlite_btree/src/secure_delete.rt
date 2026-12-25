@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 
 use rattlebell__sqlite_btree::{Btree, CursorId, SecureDelete, SeekPosition, TreeKind};
-use rattlebell__sqlite_format::{get_u32, AutoVacuum, DatabaseHeader, FreelistTrunk, KeyProbe, PageNumber, ValueRef};
+use rattlebell__sqlite_format::{AutoVacuum, DatabaseHeader, FreelistTrunk, KeyProbe, PageNumber, ValueRef};
 use rattlebell__sqlite_pager::WriteIntent;
 use rattlebell__sqlite_vfs::MemoryVfs;
 use sqlite_test_support::databases::new_database;
@@ -12,8 +12,8 @@ use sqlite_test_support::files::read_file;
 use sqlite_test_support::pages::{geometry, page, record};
 use sqlite_test_support::random::below;
 
-use super::tree_check::check_file;
-use super::{commit_and_check, key_order, new_writer, PATH};
+use super::tree_check::page_bytes;
+use super::{commit_and_check, key_order, new_writer, PATH, SECURE_DELETES};
 
 const PAGE_SIZE: usize = 512;
 
@@ -60,7 +60,7 @@ const CHANGES: [Change; 4] = [
 fn check_setting() {
     let (_, mut btree) = new_writer(new_database(geometry(512, 0), AutoVacuum::Off));
     assert_eq!(btree.secure_delete(), SecureDelete::Off);
-    for setting in [SecureDelete::Fast, SecureDelete::On, SecureDelete::Off] {
+    for setting in SECURE_DELETES {
         btree.set_secure_delete(setting);
         assert_eq!(btree.secure_delete(), setting);
     }
@@ -128,22 +128,31 @@ fn pages_with_deleted(file: &[u8]) -> Vec<PageNumber> {
         .collect()
 }
 
-/// The leaves of the freelist of `file`, whose bytes nobody reads.
-fn free_leaves(file: &[u8]) -> Vec<PageNumber> {
-    let mut trunk = DatabaseHeader::parse(file).unwrap().fields.tree.first_trunk;
-    let mut leaves = Vec::new();
-    while let Some(number) = trunk {
-        let start = (number.get() as usize - 1) * PAGE_SIZE;
-        let leaf_count = get_u32(file, start + 4).unwrap() as usize;
-        assert!(leaf_count <= FreelistTrunk::fill_limit(&geometry(PAGE_SIZE as u32, 0)));
-        leaves.extend((0..leaf_count).map(|index| page(get_u32(file, start + 8 + 4 * index).unwrap())));
-        trunk = PageNumber::new(get_u32(file, start).unwrap());
+/// The pages of the freelist of `file`.
+struct FreePages {
+    /// Behind the entries of a trunk old bytes can stand.
+    trunks: Vec<PageNumber>,
+    /// Nobody reads the bytes of a leaf.
+    leaves: Vec<PageNumber>,
+}
+
+fn free_pages_of(file: &[u8]) -> FreePages {
+    let DatabaseHeader { geometry, fields, .. } = DatabaseHeader::parse(file).unwrap();
+    let mut pages = FreePages { trunks: Vec::new(), leaves: Vec::new() };
+    let mut next = fields.tree.first_trunk;
+    while let Some(number) = next {
+        let bytes = page_bytes(file, number, &geometry);
+        let trunk = FreelistTrunk::parse(bytes, &geometry).unwrap();
+        assert!(trunk.leaf_count <= FreelistTrunk::fill_limit(&geometry));
+        pages.trunks.push(number);
+        pages.leaves.extend((0..trunk.leaf_count).map(|index| trunk.leaf(bytes, index).unwrap()));
+        next = trunk.next;
     }
-    leaves
+    pages
 }
 
 fn check_change(auto_vacuum: AutoVacuum, change: Change) {
-    for setting in [SecureDelete::Off, SecureDelete::Fast, SecureDelete::On] {
+    for setting in SECURE_DELETES {
         let (vfs, mut btree) = new_writer(new_database(geometry(PAGE_SIZE as u32, 0), auto_vacuum));
         btree.set_secure_delete(setting);
         let (table, index) = fill_trees(&mut btree);
@@ -154,35 +163,25 @@ fn check_change(auto_vacuum: AutoVacuum, change: Change) {
         commit_and_check(&vfs, &mut btree, &roots);
         let file = read_file(&*vfs, PATH);
         let found = pages_with_deleted(&file);
+        let FreePages { trunks, leaves } = free_pages_of(&file);
         match setting {
             // With a full auto-vacuum the free pages are gone, and what lay in cells can be too.
             SecureDelete::Off => assert!(!found.is_empty() || auto_vacuum == AutoVacuum::Full),
             SecureDelete::Fast => {
-                let trunks_and_leaves = free_pages_of(&file);
-                assert!(found.iter().all(|number| trunks_and_leaves.contains(number)), "{:?}", found);
+                let is_free = |number: &PageNumber| trunks.contains(number) || leaves.contains(number);
+                assert!(found.iter().all(is_free), "{:?}", found);
                 // It costs no write more than the delete does, so a page that becomes free keeps what it held.
                 assert_eq!(found.is_empty(), auto_vacuum == AutoVacuum::Full);
             }
             SecureDelete::On => {
                 assert_eq!(found, []);
-                for number in free_leaves(&file) {
-                    let start = (number.get() as usize - 1) * PAGE_SIZE;
-                    assert!(file[start..start + PAGE_SIZE].iter().all(|byte| *byte == 0));
+                let geometry = geometry(PAGE_SIZE as u32, 0);
+                for number in leaves {
+                    assert!(page_bytes(&file, number, &geometry).iter().all(|byte| *byte == 0));
                 }
             }
         }
     }
-}
-
-/// Every page of the freelist of `file`, the trunks among them, behind whose entries old bytes can stand too.
-fn free_pages_of(file: &[u8]) -> Vec<PageNumber> {
-    let mut pages = free_leaves(file);
-    let mut trunk = DatabaseHeader::parse(file).unwrap().fields.tree.first_trunk;
-    while let Some(number) = trunk {
-        pages.push(number);
-        trunk = PageNumber::new(get_u32(file, (number.get() as usize - 1) * PAGE_SIZE).unwrap());
-    }
-    pages
 }
 
 /// The setting holds from the call on: what was deleted before it stays in the file.
@@ -227,10 +226,10 @@ fn check_random_deletes() {
             if auto_vacuum == AutoVacuum::Incremental {
                 btree.incremental_vacuum(3).unwrap();
             }
-            commit_and_check(&vfs, &mut btree, &[table]);
+            let entries = commit_and_check(&vfs, &mut btree, &[table]).remove(0);
             let file = read_file(&*vfs, PATH);
             assert_eq!(pages_with_deleted(&file), [], "round {} with {:?}", round, auto_vacuum);
-            assert_eq!(check_file(&file, &[table])[0].len() as u64, btree.count_entries(table, &mut || true).unwrap());
+            assert_eq!(btree.count_entries(table, &mut || true), Ok(entries.len() as u64));
         }
     }
 }

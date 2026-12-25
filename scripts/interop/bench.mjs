@@ -211,7 +211,7 @@ export const loadFilePages = async (bench, pageSize) =>
   );
 };
 
-const expectPages = (pages, expectedPages, source) =>
+export const expectPages = (pages, expectedPages, source) =>
 {
   assert.equal(pages.length, expectedPages.length, `the number of pages in ${source}`);
 
