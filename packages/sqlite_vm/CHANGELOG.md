@@ -83,6 +83,11 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - exchange all pages, and tell what a connection asks of them (#59)
   - Where the flag of `Waiting` of the pager ends a wait for a lock, `VmError::code` is that of `VmError::Interrupted`,
     and a `COMMIT` that waited is rolled back.
+- let a connection change its bounds and make codes of its own (#62)
+  - `Machine::change_settings` changes the `MachineSettings` from the next instruction on.
+  - `Machine::defers_foreign_keys` tells whether immediate foreign keys wait, which the end of a transaction turns off.
+  - `Program::instruction_count` tells about how large a program is, for whoever keeps programs.
+  - `ResultCode::new` makes the code of a failure that no `VmError` stands for.
 
 ### Fixes
 
