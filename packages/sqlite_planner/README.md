@@ -41,6 +41,8 @@ assert_eq!(program.parameter_count(), 1);
 - `StatementPlan::describe()` says the plan in the words of EXPLAIN QUERY PLAN, a `PlanLine { id, parent, detail }` for
   each row.
 - `StatementPlan::compile()` gives a `CompiledStatement`: a `Program` for the machine, or a `ConnectionTask`.
+- `StatementPlan::explain_columns()` gives the names of the columns of an EXPLAIN, or `None` for a statement without
+  one.
 - `PlanEnvironment { catalog }` is what a plan rests on beside the statement: the schemas it was prepared with. The
   settings of the connection come with the statement.
 - `PlanError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte that
@@ -61,6 +63,17 @@ A program changes databases. What changes the connection is a `ConnectionTask`:
   those that only read the schema.
 
 BEGIN, COMMIT, and the statements of a savepoint are programs.
+
+Every statement behind an EXPLAIN is a program too, also one that is a task without it. The program gives constant rows:
+it does nothing of the statement, uses no database, and takes the parameters of the statement. Behind the EXPLAIN of an
+INSERT, UPDATE, or DELETE `changes()` answers 0, as in SQLite. A fault of the statement is that of its EXPLAIN.
+`explain_columns` gives the names of the columns:
+
+- `EXPLAIN QUERY PLAN` gives a row for each line of `describe`: `id`, `parent`, `notused`, which is always 0, and
+  `detail`. A task has none.
+- `EXPLAIN` gives a row for each line of `Program::explain`. `addr` is the address within the routine, `opcode` the name
+  of the instruction, `p4` its operands, or NULL without any, and `comment` the name of the routine. `p1`, `p2`, `p3`,
+  and `p5` are NULL. ATTACH and DETACH show the program of their values, and a PRAGMA gives no row.
 
 A program that breaks a constraint gives the error that the clause in force asks for, with the message of SQLite. What
 ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is the work of the machine, and so are
@@ -93,7 +106,8 @@ most, else `TooManyChangeParts`, which comes before any of them is written. A pa
 entry, or an old column that a trigger reads, and a search or a scan has some for each column of the key and of the
 table it reads. SQLite ends at 250,000,000 instructions. What a statement repeats of the texts and BLOBs of the schema,
 such as a long DEFAULT for each index or a long name in each message, has 250,000,000 bytes at most, all together, else
-`TooManyRepeatedBytes`.
+`TooManyRepeatedBytes`. The same bound holds for the lines of an EXPLAIN, whose instructions each name the whole key
+that they work with.
 
 ## What differs from SQLite
 
@@ -120,10 +134,12 @@ such as a long DEFAULT for each index or a long name in each message, has 250,00
   up among the expressions of the indexes, a statement compares 1,000,000 expressions at most, and past that it finds
   none.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
-  is the same.
-- **The opcodes** are those of `sqlite_vm`, and so is their number and their order. Within one expression, how often a
-  function is called and which error comes first follow SQLite. Over the rows of a query both also depend on the first
-  two points here.
+  is the same. `notused` is 0, where SQLite shows the cost that it estimates for a loop.
+- **EXPLAIN of a PRAGMA** does nothing. SQLite sets some of them already as it prepares them, so
+  `EXPLAIN PRAGMA foreign_keys = ON` sets it there.
+- **The opcodes** are those of `sqlite_vm`, and so are their operands, their number, their order, and their addresses,
+  which begin anew with each routine. Within one expression, how often a function is called and which error comes first
+  follow SQLite. Over the rows of a query both also depend on the first and the third point here.
 - **`OP_SeekScan` and `OP_DeferredSeek`** have no counterpart. They save time in some searches and show neither in a
   plan nor in an answer.
 

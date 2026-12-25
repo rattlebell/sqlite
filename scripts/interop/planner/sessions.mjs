@@ -124,6 +124,17 @@ const askPackageForPlan = async ({ planner }, statement) =>
   });
 };
 
+// The plan that the rows of EXPLAIN QUERY PLAN hold.
+export const rowsToPlan = (rows) =>
+{
+  return rows.map((row) =>
+  {
+    const [id, parent, , detail] = row.split(',').map((word) => word.slice('i:'.length));
+
+    return { id: id, parent: parent, detail: hexToStatement(detail) };
+  });
+};
+
 const askSqliteForPlan = async (session, statement) =>
 {
   const { rows, failure } = await askSqlite(session, `EXPLAIN QUERY PLAN ${statement}`);
@@ -133,12 +144,7 @@ const askSqliteForPlan = async (session, statement) =>
     return [{ id: '1', parent: '0', detail: failure.message }];
   }
 
-  return rows.map((row) =>
-  {
-    const [id, parent, , detail] = row.split(',').map((word) => word.slice('i:'.length));
-
-    return { id: id, parent: parent, detail: hexToStatement(detail) };
-  });
+  return rowsToPlan(rows);
 };
 
 const formatFailure = (failure) =>
@@ -207,8 +213,12 @@ const findCounterDifference = async ({ sqlite, planner }) =>
 
 // Runs one statement on both sides: { isTaken, rows, difference }, where rows are those of sqlite3, each a text with a
 // word for each value, and difference is a text with the first thing that is not the same, or null. The plan is asked
-// for before the statement changes anything, unless isPlanLeftOut.
-export const compareStatement = async (session, statement, { isPlanLeftOut = false } = {}) =>
+// for before the statement changes anything, unless isPlanLeftOut. toComparedRows gives what of the rows is compared.
+export const compareStatement = async (
+  session,
+  statement,
+  { isPlanLeftOut = false, toComparedRows = (rows) => rows } = {},
+) =>
 {
   const joined = joinLinesBehindSemicolon(statement);
   const planDifference = isPlanLeftOut ? [] : await findPlanDifference(session, joined);
@@ -216,7 +226,7 @@ export const compareStatement = async (session, statement, { isPlanLeftOut = fal
   const packageAnswer = await askPackage(session, joined);
   const [difference] = [
     ...findFailureDifference(sqliteAnswer.failure, packageAnswer.failure),
-    ...findFirstRowDifference(sqliteAnswer.rows, packageAnswer.rows),
+    ...findFirstRowDifference(toComparedRows(sqliteAnswer.rows), toComparedRows(packageAnswer.rows)),
     ...planDifference,
     ...(await findCounterDifference(session)),
   ];
