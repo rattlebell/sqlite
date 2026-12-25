@@ -135,7 +135,8 @@ export const loadObjects = async (session) =>
   return rows.map(parseObject);
 };
 
-const buildSchemaQuery = (database) => `SELECT rowid, type, name, tbl_name, rootpage, sql FROM ${database}.sqlite_schema`;
+const buildSchemaQuery = (database) =>
+  `SELECT rowid, type, name, tbl_name, rootpage, sql FROM ${database}.sqlite_schema`;
 
 // The queries that read a database whole: of the schema, and of every table, for which the sqlite3 of the session is
 // asked.

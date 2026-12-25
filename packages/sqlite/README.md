@@ -288,8 +288,9 @@ task runs a statement in between, and one whose task is dropped still runs to it
 ## Files that others use too
 
 A program with the C library, another process, or another connection can use a file at the same time, with the locks of
-SQLite. **A database in WAL mode is the exception: one connection has it alone**, from its first statement that reads the
-file to its end, and any other is refused as busy meanwhile. This version puts no database into WAL mode, nor out of it.
+SQLite. **A database in WAL mode is the exception: one connection has it alone**, from its first statement that reads
+the file to its end, and any other is refused as busy meanwhile. This version puts no database into WAL mode, nor out
+of it.
 
 ## How it is held against SQLite
 
@@ -303,9 +304,9 @@ and each refuses the other by the locks of SQLite. What this version refuses as 
 
 Each of these is `ErrorKind::Unsupported`, whose message names it:
 
-- ATTACH, DETACH, and VACUUM, and every PRAGMA but those that read the schema, such as `table_info`, and those that
-  read or set a `Flag`, such as `foreign_keys`. `Settings` has fields for some of the others. A PRAGMA that SQLite does
-  not know does nothing, as there.
+- ATTACH, DETACH, and VACUUM, and every PRAGMA but those that read the schema, such as `table_info`, those that read or
+  set a `Flag`, such as `foreign_keys`, and the read of `page_size`. `Settings` has fields for some of the others. A
+  PRAGMA that SQLite does not know does nothing, as there.
 - What the planner refuses; the README of [`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list.
 
 A program cannot register functions of its own yet, nor end a statement from another thread. Many CREATE statements in a
