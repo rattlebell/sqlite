@@ -5,6 +5,7 @@ import { encodings } from '../layouts.mjs';
 import { findRowDifferences } from '../schema/row-differences.mjs';
 import { openSchemaSession } from '../schema/sessions.mjs';
 import { buildRowDamage, parseStoredRow, storedRowsQuery } from '../schema/stored-rows.mjs';
+import { quoteName } from '../schema/writing.mjs';
 import {
   askPackage, askSqlite, compareAnswers, expectSameVerdicts, formatAnswers, loadRows, pickTexts,
 } from '../syntax/judging.mjs';
@@ -31,14 +32,6 @@ const moduleStatement = 'CREATE VIRTUAL TABLE f USING fts5(a, b)';
 // corpus, from which a mutated statement takes the names of its own tables.
 const missingModuleInsert = `INSERT INTO sqlite_schema VALUES(
   'table', 'of_missing_module', 'of_missing_module', 0, 'CREATE VIRTUAL TABLE of_missing_module USING nope(a, b)');`;
-
-const pragmaColumns = {
-  table_list: ['schema', 'name', 'type', 'ncol', 'wr', 'strict'],
-  table_xinfo: ['cid', 'name', 'type', '"notnull"', 'dflt_value', 'pk', 'hidden'],
-  index_list: ['seq', 'name', '"unique"', 'origin', 'partial'],
-  index_xinfo: ['seqno', 'cid', 'name', '"desc"', 'coll', 'key'],
-  foreign_key_list: ['id', 'seq', '"table"', '"from"', '"to"', 'on_update', 'on_delete', '"match"'],
-};
 
 const openSession = async (bench) =>
 {
@@ -120,7 +113,8 @@ const askForPragma = async (session, pragma, argument) =>
 {
   const source =
     argument === 'null' ? `pragma_${pragma} WHERE schema = 'main'` : `pragma_${pragma}(${toSqlLiteral(argument)}, 'main')`;
-  const query = `SELECT ${toWordsSql(pragmaColumns[pragma])} FROM ${source}`;
+  const columns = (await askForValue(session.schema, `columns ${pragma}`)).split(',').map(quoteName);
+  const query = `SELECT ${toWordsSql(columns)} FROM ${source}`;
   const sqliteAnswer = await askSqlite(session, buildRunQuestion(query));
   const packageAnswer = await askPackageForPragma(session, pragma, argument);
 

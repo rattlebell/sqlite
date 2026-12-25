@@ -209,7 +209,7 @@ Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. A type 
 depth, a function, a collation, or an `f64`: so no bound expression and no query has one, and nothing that holds one of
 them, up to `BoundTable`, the bound statements, `PreparedStatement`, and `SchemaPlan`. `ModuleTable`, `DeclaredTable`,
 and `ModuleCall` hold the handle of a virtual table, and so a module. `TreePart`, `TreePartMut`, and `Descent` hold
-parts of a tree. `Environment` holds traits. `PragmaRows` holds values, so it has the loose `PartialEq` alone.
+parts of a tree. `Environment` holds traits.
 
 ## What the packages above can rest on
 
