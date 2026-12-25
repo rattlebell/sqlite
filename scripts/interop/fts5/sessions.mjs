@@ -1,7 +1,7 @@
 import { expectAnswer } from '../bench.mjs';
 import { expectNoDifferences } from '../differences.mjs';
 import {
-  findDamage, findDifferences, openPlannerSession, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
+  findDamage, findDifferences, openSession, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
 } from '../planner/sessions.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 import { decodeReal } from '../values.mjs';
@@ -44,7 +44,7 @@ const findShadowDifferences = (session, table, options) =>
 
 export const openSearchSession = async (bench, options) =>
 {
-  const session = await openPlannerSession(bench, 'fts5');
+  const session = await openSession(bench, 'fts5');
   const setup = (options.setup ?? []).map(encodeStatement);
   await startDatabase(session, { ...options, setup: setup });
 
@@ -52,12 +52,12 @@ export const openSearchSession = async (bench, options) =>
 };
 
 // Has each side go on in the file that the other one wrote, or back in its own.
-const exchangeFiles = async ({ sqlite, planner }, isBack) =>
+const exchangeFiles = async ({ sqlite, packageProgram }, isBack) =>
 {
   const [sqliteFile, packageFile] =
     isBack ? [SQLITE_DATABASE, PACKAGE_DATABASE] : [PACKAGE_DATABASE, SQLITE_DATABASE];
   await expectAnswer(sqlite, `.open ${sqliteFile}`, '');
-  await expectAnswer(planner, `open ${packageFile}`, 'ok');
+  await expectAnswer(packageProgram, `open ${packageFile}`, 'ok');
 };
 
 // The differences of parts, which are lists of statements, and behind each part those of what FTS5 keeps for tables.

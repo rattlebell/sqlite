@@ -78,20 +78,23 @@ describe('startSqlite', () =>
 
 describe('copyDatabase', () =>
 {
-  it('copies the log where there is one, and no index of it', async (context) =>
+  it('copies the journal and the log where there is one, and no index of the log', async (context) =>
   {
     const bench = await openBench({});
     context.after(() => bench.close());
     await writeFile(bench.databasePath, 'pages');
-    const copyWithoutLog = await bench.copyDatabase('first.db');
+    const copyOfOneFile = await bench.copyDatabase('first.db');
+    await writeFile(bench.journalPath, 'old pages');
     await writeFile(bench.walPath, 'frames');
     await writeFile(bench.shmPath, 'index');
-    const copyWithLog = await bench.copyDatabase('second.db');
+    const copyOfAll = await bench.copyDatabase('second.db');
 
-    assert.equal(await readFile(copyWithoutLog.databasePath, 'utf8'), 'pages');
-    assert.equal(existsSync(copyWithoutLog.walPath), false);
-    assert.equal(await readFile(copyWithLog.walPath, 'utf8'), 'frames');
-    assert.equal(existsSync(copyWithLog.shmPath), false);
+    assert.equal(await readFile(copyOfOneFile.databasePath, 'utf8'), 'pages');
+    assert.equal(existsSync(copyOfOneFile.journalPath), false);
+    assert.equal(existsSync(copyOfOneFile.walPath), false);
+    assert.equal(await readFile(copyOfAll.journalPath, 'utf8'), 'old pages');
+    assert.equal(await readFile(copyOfAll.walPath, 'utf8'), 'frames');
+    assert.equal(existsSync(copyOfAll.shmPath), false);
   });
 });
 
