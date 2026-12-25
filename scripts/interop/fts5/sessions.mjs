@@ -29,7 +29,6 @@ export const keepChanges = ([changes]) => [changes];
 export const findSearchDifferences = (session, statements, options = {}) =>
 {
   return findDifferences(session, statements.map((sql) => ({
-    isPlanLeftOut: true,
     toComparedRows: roundRows,
     toComparedCounters: leaveOutTotal,
     ...options,
