@@ -128,8 +128,9 @@ Texts, which may be damaged, so that no function refuses one:
   `begins_with(text, start)` is whether it has that start.
 - `is_name_byte(byte)`: whether a name without quotes can hold a byte.
 - `unquote(text) -> Option<(Vec<u8>, usize)>`: what the quotes at the start of a text hold, and how many bytes they take
-  with it. `is_quote(byte)` tells the four that can open, and one that nothing closes holds the rest.
-  `in_quotes(text, quote)` puts a text between two of them, from which `unquote` takes it out again.
+  with it. `is_quote(byte)` tells the four that can open, `closing_quote(quote)` is the one that closes what such a one
+  opens, and one that nothing closes holds the rest. `in_quotes(text, quote)` puts a text between two of them, from
+  which `unquote` takes it out again.
 
 Pages:
 
