@@ -16,8 +16,8 @@ use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
 use super::locks::{free_bytes, hold};
 use super::support::{
     commit, crash_of_program, has_file, has_hot_journal, marks, marks_of_file, new_database, numbered_database,
-    numbered_database_in, open, open_with, settings, stored_marks, try_fill, write_early, CommitMode, DATABASE,
-    JOURNAL, JOURNAL_MODES, WAL,
+    numbered_database_in, open, open_with, set_timeout, settings, stored_marks, try_fill, write_early, CommitMode,
+    DATABASE, JOURNAL, JOURNAL_MODES, WAL,
 };
 
 pub fn run() {
@@ -34,6 +34,9 @@ pub fn run() {
     check_refused_changes_of_mode();
     check_checkpoints();
     check_calls_without_log();
+    check_frame_count();
+    check_data_version();
+    check_page_limit_of_the_log();
     check_log_beside_other_header();
     check_log_beside_empty_database();
     check_log_beside_no_database();
@@ -358,7 +361,7 @@ fn check_reader_while_the_log_opens() {
     // It keeps no lock, and has not touched the log.
     assert_eq!((free_bytes(&files), has_file(&files, WAL)), ([true, true, false, false, true], false));
 
-    pager.change_settings(|settings| settings.busy_timeout_milliseconds = 40);
+    set_timeout(&mut pager, 40);
     assert_eq!(pager.begin_write(WriteIntent::Reserved), Err(PagerError::Busy));
     assert_eq!((files.now_milliseconds(), free_bytes(&files)), (40, [true, true, false, false, true]));
 
@@ -446,7 +449,7 @@ fn check_refused_changes_of_mode() {
         let other = hold(&vfs, 2, 510, LockKind::Shared).unwrap();
         let mut pager = open(&vfs);
         assert_eq!((pager.convert_to(version), vfs.now_milliseconds()), (Err(PagerError::Busy), 0));
-        pager.change_settings(|settings| settings.busy_timeout_milliseconds = 40);
+        set_timeout(&mut pager, 40);
         assert_eq!((pager.convert_to(version), vfs.now_milliseconds()), (Err(PagerError::Busy), 40));
         assert_eq!(pager.transaction(), TransactionState::None);
         assert_eq!(free_bytes(&vfs), [true, true, false, false, true]);
@@ -525,6 +528,97 @@ fn check_calls_without_log() {
         assert!(read_file(&vfs, DATABASE) == before && !has_file(&vfs, WAL));
         assert_eq!(free_bytes(&vfs), [true; 5]);
     }
+}
+
+/// The number the hook of a commit gets, and the log column of `PRAGMA wal_checkpoint`.
+fn check_frame_count() {
+    let vfs = logged_database(3);
+    let mut pager = open_without_checkpoints(&vfs);
+    assert_eq!(pager.log_frame_count(), None);
+    pager.begin_read().unwrap();
+    assert_eq!(pager.log_frame_count(), Some(0));
+    commit(&mut pager, &[(2, 20), (3, 30)]).unwrap();
+    assert_eq!(pager.log_frame_count(), Some(2));
+    // Frames without a commit do not count.
+    pager.change_settings(|settings| settings.cache_limit = 1);
+    pager.begin_write(WriteIntent::Reserved).unwrap();
+    for number in [2, 3] {
+        try_fill(&mut pager, number, 90).unwrap();
+    }
+    pager.append_page().unwrap();
+    assert_eq!(frames(&vfs).len(), 4);
+    assert_eq!(pager.log_frame_count(), Some(2));
+    pager.end_read().unwrap();
+    for (mode, expected) in [(CheckpointMode::Passive, 2), (CheckpointMode::Truncate, 0)] {
+        let outcome = pager.checkpoint(mode).unwrap().unwrap();
+        assert_eq!((outcome.frame_count, pager.log_frame_count()), (expected, Some(expected)));
+    }
+    pager.convert_to(FormatVersion::RollbackJournal).unwrap();
+    pager.begin_read().unwrap();
+    assert_eq!(pager.log_frame_count(), None);
+}
+
+/// Reads the database once, and answers the data version that finds.
+fn found_version(pager: &mut Pager) -> u32 {
+    pager.begin_read().unwrap();
+    pager.end_read().unwrap();
+    pager.data_version()
+}
+
+/// The number follows the commits of others in both modes, and never an own one.
+fn check_data_version() {
+    let vfs = numbered_database(PAGE_SIZE as u32, 3);
+    let (mut pager, mut other) = (open(&vfs), open(&vfs));
+    // `PRAGMA data_version` starts with 1 too.
+    let first = found_version(&mut pager);
+    assert_eq!((first, found_version(&mut other)), (1, 1));
+    commit(&mut other, &[(2, 20)]).unwrap();
+    other.end_read().unwrap();
+    assert_eq!((pager.data_version(), found_version(&mut other)), (first, 1));
+    let second = found_version(&mut pager);
+    assert_ne!(second, first);
+    // Own commits, one that is rolled back, and a transaction without a change.
+    commit(&mut pager, &[(2, 21)]).unwrap();
+    commit(&mut pager, &[(1, 11)]).unwrap();
+    pager.begin_write(WriteIntent::Reserved).unwrap();
+    try_fill(&mut pager, 3, 90).unwrap();
+    pager.rollback().unwrap();
+    pager.end_read().unwrap();
+    assert_eq!((found_version(&mut pager), found_version(&mut pager)), (second, second));
+
+    // Another program puts the database into WAL mode and commits there.
+    other.convert_to(FormatVersion::WriteAheadLog).unwrap();
+    commit(&mut other, &[(2, 22)]).unwrap();
+    drop(other);
+    let third = found_version(&mut pager);
+    assert_ne!(third, second);
+    // As long as the log is open nobody else commits.
+    for pages in [&[(2, 23)][..], &[(1, 12), (3, 32)][..]] {
+        commit(&mut pager, pages).unwrap();
+        pager.end_read().unwrap();
+        assert_eq!(found_version(&mut pager), third);
+    }
+    pager.checkpoint(CheckpointMode::Truncate).unwrap();
+    assert_eq!(found_version(&mut pager), third);
+    pager.convert_to(FormatVersion::RollbackJournal).unwrap();
+    assert_eq!(found_version(&mut pager), third);
+
+    // A commit over the log may leave the header as this pager knows it, which its own change of the mode left.
+    pager.convert_to(FormatVersion::WriteAheadLog).unwrap();
+    let before = read_file(&vfs, DATABASE);
+    commit(&mut open(&vfs), &[(2, 24)]).unwrap();
+    assert!(read_file(&vfs, DATABASE)[..100] == before[..100]);
+    assert_ne!(found_version(&mut pager), third);
+}
+
+fn check_page_limit_of_the_log() {
+    let vfs = logged_database(3);
+    let options = PagerSettings { max_page_count: 4, ..settings_with(0) };
+    let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, options);
+    pager.begin_write(WriteIntent::Reserved).unwrap();
+    assert_eq!((pager.append_page(), pager.append_page()), (Ok(page(4)), Err(PagerError::Full)));
+    pager.commit().unwrap();
+    assert_eq!(stored_marks(&crash_of_program(&vfs)), vec![1, 2, 3, 0]);
 }
 
 /// What the commits of `crashed_database` make of the pages, from none on, each with the frames up to its end.
@@ -920,11 +1014,16 @@ fn refuse(row: &Row, has_transaction_before: bool, options: PagerSettings, refus
     // Where the lock is free another program comes in between. Its commit leaves page 1 as it is, so the header does
     // not tell the pager that its cache is old, and where the log is gone by then nothing else does either.
     pager.end_read().unwrap();
-    if commit(&mut open(&files), &[(2, 66)]).is_ok() {
+    let version = pager.data_version();
+    let is_changed = commit(&mut open(&files), &[(2, 66)]).is_ok();
+    if is_changed {
         expected[1] = 66;
     }
     pager.begin_read().unwrap();
     assert_eq!(marks(&mut pager), expected, "{}", context);
+    if is_changed && has_transaction_before && !matches!(row.work, Work::Drop) {
+        assert_ne!(pager.data_version(), version, "{}", context);
+    }
     commit(&mut pager, &[(2, 77)]).unwrap();
     expected[1] = 77;
     assert_eq!(marks(&mut pager), expected, "{}", context);

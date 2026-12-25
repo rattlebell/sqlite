@@ -248,7 +248,8 @@ a part of a module or what the machine lends to one.
   and the rest of the transaction, which is empty then, is committed. SQLite rolls back there. `Btree::rollback` takes
   the place of every cursor, so the statements that read would end.
 - `COMMIT` that finds another program in its way is `VmError::Btree` with `PagerError::Busy` and leaves the transaction
-  open. The next step tries again.
+  open. The next step tries again. Where the flag of `Waiting` ends that wait, it is `PagerError::Interrupted`, with the
+  code 9 of `VmError::Interrupted`, and the transaction is rolled back, as after any other interrupted write.
 - A commit that fails on the file system may stand all the same, as in SQLite: the answer is that fault, and the next
   statement finds all changes of the transaction or none.
 - A database in WAL mode runs every program as another one does, and belongs to this one connection, as the README of

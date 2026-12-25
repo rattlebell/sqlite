@@ -1,12 +1,16 @@
 #![dialect(Rust)]
 
 use rattlebell__sqlite_format::{DatabaseHeader, PageGeometry, PageNumber};
+use rattlebell__sqlite_vfs::VfsError;
 use rattlebell__sqlite_wal::WalFault;
 
+use crate::core::data_version::DataVersion;
 use crate::core::database_state::{DatabaseSize, DatabaseVerdict};
-use crate::core::page_cache::{PageCache, PageImage};
+use crate::core::page_cache::{CacheCounters, PageCache, PageImage};
+use crate::core::page_copy_plan::ContentMark;
 use crate::database_file::DatabaseFile;
 use crate::error::PagerError;
+use crate::file_lock::LockLevel;
 use crate::options::PagerSettings;
 
 /// The pages of a database: its file, the cache over it, and how many there are.
@@ -18,11 +22,59 @@ pub(crate) struct PageStore {
     cache: PageCache,
     /// `None` while the database is empty or no transaction is open.
     size: Option<DatabaseSize>,
+    data_version: DataVersion,
 }
 
 impl PageStore {
     pub(crate) fn new(file: DatabaseFile, settings: PagerSettings) -> PageStore {
-        PageStore { file, settings, cache: PageCache::default(), size: None }
+        let cache = PageCache::default();
+        let mut pages = PageStore { file, settings, cache, size: None, data_version: DataVersion::default() };
+        pages.fit_settings();
+        pages
+    }
+
+    /// Changes the settings, as far as the database can have them.
+    pub(crate) fn change_settings(&mut self, change: impl FnOnce(&mut PagerSettings)) {
+        change(&mut self.settings);
+        self.fit_settings();
+    }
+
+    /// Makes the settings those the database can have.
+    fn fit_settings(&mut self) {
+        if self.file.is_temporary() {
+            self.settings = self.settings.for_temporary();
+        }
+        self.raise_page_limit();
+    }
+
+    /// Holds the limit of pages to no less than the database has.
+    fn raise_page_limit(&mut self) {
+        self.settings.max_page_count = self.settings.max_page_count.max(self.page_count());
+    }
+
+    /// Refuses `page` as one the database gains where the limit of pages lies before it.
+    pub(crate) fn require_room_for(&self, page: PageNumber) -> Result<(), PagerError> {
+        if page.get() <= self.settings.max_page_count { Ok(()) } else { Err(PagerError::Full) }
+    }
+
+    /// Another number after each change of somebody else that a begin found.
+    pub(crate) fn data_version(&self) -> u32 {
+        self.data_version.number()
+    }
+
+    /// What the cache did so far.
+    pub(crate) fn counters(&self) -> CacheCounters {
+        self.cache.counters()
+    }
+
+    /// The lock that stays once a transaction or a try for one has ended: the one there is now, or none.
+    pub(crate) fn lock_to_keep(&self) -> LockLevel {
+        if self.settings.keeps_lock { self.file.lock_level() } else { LockLevel::Unlocked }
+    }
+
+    /// Goes back to the lock `kept`, but for the shared one that a transaction that reads needs.
+    pub(crate) fn fall_back_to_read(&mut self, kept: LockLevel) -> Result<(), VfsError> {
+        self.file.fall_back_to(kept.max(LockLevel::Shared))
     }
 
     /// Looks at the file at the begin of a transaction, under the shared lock, after the recovery it may need. In WAL
@@ -34,6 +86,7 @@ impl PageStore {
                 self.cache.clear();
             }
             recovered?;
+            self.fall_back_to_read(self.lock_to_keep())?;
             if self.file.should_open_log()? {
                 // The log may have newer pages than the header that vouches for the cache tells.
                 self.cache.clear();
@@ -62,10 +115,11 @@ impl PageStore {
         answer
     }
 
-    /// Ends the transaction, and gives up every lock but the one an open log needs. The cache stays for the next one.
-    pub(crate) fn end(&mut self) -> Result<(), PagerError> {
+    /// Ends the transaction, or a try for one, and goes back to the lock `kept`, but for the one an open log needs. The
+    /// cache stays for the next one.
+    pub(crate) fn end(&mut self, kept: LockLevel) -> Result<(), PagerError> {
         self.size = None;
-        self.file.end()
+        self.file.end(kept)
     }
 
     pub(crate) fn size(&self) -> Option<DatabaseSize> {
@@ -75,6 +129,11 @@ impl PageStore {
     /// The number of the last page, or 0 without one.
     pub(crate) fn page_count(&self) -> u32 {
         self.size.map_or(0, DatabaseSize::page_count)
+    }
+
+    /// What tells whether a page changes from here on. It needs a transaction, which has looked at the file.
+    pub(crate) fn content_mark(&self) -> ContentMark {
+        ContentMark { change_count: self.cache.change_count(), size: self.size }
     }
 
     /// Refuses a page the database does not have, and gives the size of those it has.
@@ -128,6 +187,7 @@ impl PageStore {
     /// Makes `size` that of the database, and drops the pages behind it.
     pub(crate) fn resize(&mut self, size: Option<DatabaseSize>) {
         self.size = size;
+        self.raise_page_limit();
         self.cache.drop_behind(self.page_count());
     }
 
@@ -136,9 +196,9 @@ impl PageStore {
         self.cache.dirty_pages()
     }
 
-    /// Notes that the file has every changed page, so that they may leave the cache.
+    /// Notes that the file has every changed page before the commit, so that they may leave the cache.
     pub(crate) fn note_write_back(&mut self) {
-        self.cache.mark_all_clean();
+        self.cache.mark_all_spilled();
     }
 
     /// Goes back to the pages of the file, which has none of the changes.
@@ -156,25 +216,24 @@ impl PageStore {
     pub(crate) fn note_commit(&mut self, header: Option<DatabaseHeader>) {
         self.cache.mark_all_clean();
         if let Some(header) = header {
-            self.cache.set_version(header);
+            self.data_version.note_commit(&header, self.file.log_number());
         }
     }
 
-    /// Takes the size of the database, and keeps the cache where it is still that of the file.
+    /// Takes the size of the database, and keeps the cache where nobody else changed that.
     fn judge(&mut self) -> Result<(), PagerError> {
-        self.size = match self.file.judge()? {
-            DatabaseVerdict::Empty => {
-                self.cache.clear();
-                None
-            }
-            DatabaseVerdict::Sound { header, size } => {
-                self.cache.keep_for(header);
-                Some(size)
-            }
+        let (header, size) = match self.file.judge()? {
+            DatabaseVerdict::Empty => (None, None),
+            DatabaseVerdict::Sound { header, size } => (Some(header), Some(size)),
             DatabaseVerdict::NotADatabase(error) => return Err(PagerError::NotADatabase(error)),
             DatabaseVerdict::TooShort => return Err(PagerError::FileTooShort),
             DatabaseVerdict::OtherPageSize => return Err(PagerError::Log(WalFault::PageSize)),
         };
+        if !self.data_version.note_begin(header.as_ref(), self.file.log_number()) {
+            self.cache.clear();
+        }
+        self.size = size;
+        self.raise_page_limit();
         Ok(())
     }
 }

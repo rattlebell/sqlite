@@ -5,17 +5,31 @@ use rattlebell__sqlite_vfs::{OpenFile, OpenMode, SharedVfs, SyncMode, VfsError, 
 use rattlebell__sqlite_wal::{CheckpointMode, CheckpointOutcome, WalSync};
 
 use crate::attached_log::AttachedLog;
-use crate::core::busy_delay::BusyDelay;
 use crate::core::database_state::{judge_database, should_open_log, DatabaseFacts, DatabaseVerdict, LogFacts};
 use crate::core::hot_journal::{judge_journal, JournalFacts, JournalVerdict, SuperJournal};
 use crate::core::journal_format::JournalLayout;
 use crate::core::page_cache::PageImage;
 use crate::core::sync_plan::SyncPlan;
 use crate::error::PagerError;
-use crate::file_lock::FileLock;
+use crate::file_lock::{FileLock, LockLevel};
 use crate::journal::{erase_journal, read_super_journal_name, sync_erased_journal, Journal};
 use crate::recovery::play_back;
 use crate::sub_journal::SubJournal;
+use crate::waiting::LockDelay;
+
+/// Where a database lies, and what may lie beside it.
+#[derive(Clone)]
+pub(crate) struct DatabasePaths {
+    pub(crate) database: String,
+    pub(crate) journal: String,
+    pub(crate) wal: String,
+}
+
+impl DatabasePaths {
+    fn new(database: String) -> DatabasePaths {
+        DatabasePaths { journal: format!("{}-journal", database), wal: format!("{}-wal", database), database }
+    }
+}
 
 /// The file of a database with its lock and with what lies beside it: the journal and the log.
 ///
@@ -23,14 +37,15 @@ use crate::sub_journal::SubJournal;
 /// alone, so no other program may read or write, as with `PRAGMA locking_mode = EXCLUSIVE` of SQLite.
 pub(crate) struct DatabaseFile {
     vfs: SharedVfs,
-    path: String,
-    journal_path: String,
-    wal_path: String,
+    /// `None` for a temporary file, which no path names, so that nothing can lie beside it.
+    paths: Option<DatabasePaths>,
     file: OpenFile,
     access: OpenMode,
     lock: FileLock,
     /// There from the first begin that finds the database in WAL mode.
     log: Option<AttachedLog>,
+    /// How many logs it opened, the last of which may be open.
+    opened_logs: u32,
     /// Whether no power loss brings back the last journal from before the open log. It says nothing without a log.
     is_journal_end_durable: bool,
 }
@@ -39,26 +54,44 @@ impl DatabaseFile {
     pub(crate) fn open(vfs: SharedVfs, path: &str, access: OpenMode) -> Result<DatabaseFile, VfsError> {
         let path = vfs.full_path(path)?;
         let file = vfs.open(&path, access)?;
-        Ok(DatabaseFile {
+        Ok(DatabaseFile::new(vfs, Some(DatabasePaths::new(path)), file, access))
+    }
+
+    /// Opens a new file that no path names and that goes with this. It takes no journal on disk and no log.
+    pub(crate) fn open_temporary(vfs: SharedVfs) -> Result<DatabaseFile, VfsError> {
+        let file = vfs.open_temporary()?;
+        Ok(DatabaseFile::new(vfs, None, file, OpenMode::ReadWriteCreate))
+    }
+
+    fn new(vfs: SharedVfs, paths: Option<DatabasePaths>, file: OpenFile, access: OpenMode) -> DatabaseFile {
+        DatabaseFile {
             vfs,
-            journal_path: format!("{}-journal", path),
-            wal_path: format!("{}-wal", path),
-            path,
+            paths,
             file,
             access,
             lock: FileLock::new(),
             log: None,
+            opened_logs: 0,
             is_journal_end_durable: false,
-        })
+        }
     }
 
     pub(crate) fn is_read_only(&self) -> bool {
         self.access == OpenMode::ReadOnly
     }
 
-    /// Waits for `milliseconds` by the clock of the file system.
-    pub(crate) fn sleep(&self, milliseconds: u64) {
-        self.vfs.sleep(milliseconds);
+    pub(crate) fn is_temporary(&self) -> bool {
+        self.paths.is_none()
+    }
+
+    /// Waits after a try for a lock that failed, or says why the call of `delay` makes no other.
+    pub(crate) fn pause(&self, delay: &mut LockDelay) -> Result<(), PagerError> {
+        delay.pause(&self.vfs)
+    }
+
+    /// The lock it holds.
+    pub(crate) fn lock_level(&self) -> LockLevel {
+        self.lock.level()
     }
 
     /// Takes at least the shared lock, or gives `false`.
@@ -77,33 +110,42 @@ impl DatabaseFile {
     }
 
     /// Takes the exclusive lock, and waits for the readers of now with the locks held, so that none comes after them.
-    pub(crate) fn wait_for_exclusive(&mut self, delay: &mut BusyDelay) -> Result<(), PagerError> {
+    pub(crate) fn wait_for_exclusive(&mut self, delay: &mut LockDelay) -> Result<(), PagerError> {
         while !self.try_exclude()? {
-            let Some(milliseconds) = delay.next_delay_milliseconds() else { return Err(PagerError::Busy) };
-            self.sleep(milliseconds);
+            self.pause(delay)?;
         }
         Ok(())
     }
 
-    /// Goes back to the shared lock from a stronger one, unless the log is open.
-    pub(crate) fn fall_to_shared(&mut self) -> Result<(), VfsError> {
+    /// Goes back to the lock `level` as `FileLock::fall_back_to` does, unless the log is open.
+    pub(crate) fn fall_back_to(&mut self, level: LockLevel) -> Result<(), VfsError> {
         if self.has_log() {
             return Ok(());
         }
-        self.lock.fall_to_shared(&mut self.file)
+        self.lock.fall_back_to(&mut self.file, level)
     }
 
-    /// Ends the transaction on the log, where that is open, and else gives up every lock.
-    pub(crate) fn end(&mut self) -> Result<(), PagerError> {
+    /// Ends the transaction on the log, where that is open, and else goes back to the lock `level`.
+    pub(crate) fn end(&mut self, level: LockLevel) -> Result<(), PagerError> {
         match &mut self.log {
             Some(log) => log.end(),
-            None => Ok(self.lock.release(&mut self.file)?),
+            None => Ok(self.fall_back_to(level)?),
         }
     }
 
     /// Whether the log is open.
     pub(crate) fn has_log(&self) -> bool {
         self.log.is_some()
+    }
+
+    /// Which of the logs it opened is open, or `None` where none is.
+    pub(crate) fn log_number(&self) -> Option<u32> {
+        self.log.as_ref().map(|_| self.opened_logs)
+    }
+
+    /// The committed frames of the open log, or `None` where none is.
+    pub(crate) fn log_frame_count(&self) -> Option<u32> {
+        self.log.as_ref().map(AttachedLog::frame_count)
     }
 
     /// The open log.
@@ -114,12 +156,17 @@ impl DatabaseFile {
     /// Whether the log has to be opened before anybody judges the file, asked under the shared lock where none is open.
     pub(crate) fn should_open_log(&mut self) -> Result<bool, VfsError> {
         let file_size = self.file.size()?;
-        let has_log = has_content(&self.vfs, &self.wal_path)?;
+        let has_log = match &self.paths {
+            Some(paths) => has_content(&self.vfs, &paths.wal)?,
+            None => false,
+        };
         Ok(should_open_log(file_size, &self.read_start()?, has_log))
     }
 
     /// Opens the log, or creates one, under the exclusive lock.
     pub(crate) fn open_log(&mut self, sync: WalSync) -> Result<(), PagerError> {
+        // A header that names WAL mode asks for a log here too, where none has a place.
+        let Some(paths) = self.paths.clone() else { return Err(PagerError::WalNeedsPath) };
         if self.is_read_only() {
             return Err(PagerError::WalNeedsWrite);
         }
@@ -129,7 +176,8 @@ impl DatabaseFile {
         self.require_unmoved()?;
         self.is_journal_end_durable = false;
         self.sync_ended_journal(sync)?;
-        self.log = Some(AttachedLog::open(self.vfs.clone(), &self.wal_path, &self.path)?);
+        self.log = Some(AttachedLog::open(self.vfs.clone(), &paths.wal, &paths.database)?);
+        self.opened_logs = self.opened_logs.wrapping_add(1);
         Ok(())
     }
 
@@ -144,8 +192,10 @@ impl DatabaseFile {
         if self.is_journal_end_durable || !sync.keeps_order() {
             return Ok(());
         }
-        if let Some(mut journal) = open_existing(&self.vfs, &self.journal_path)? {
-            journal.sync(SyncMode::Full)?;
+        if let Some(paths) = &self.paths {
+            if let Some(mut journal) = open_existing(&self.vfs, &paths.journal)? {
+                journal.sync(SyncMode::Full)?;
+            }
         }
         self.is_journal_end_durable = true;
         Ok(())
@@ -192,9 +242,9 @@ impl DatabaseFile {
         self.log = None;
     }
 
-    /// Deals with the journal beside the database under the shared lock, which it holds again at the end: plays a hot
-    /// one back, as `sqlite3PagerSharedLock` of `pager.c` does. Answers whether that changed the file; after an error
-    /// it may have.
+    /// Deals with the journal beside the database under the shared lock: plays a hot one back, as
+    /// `sqlite3PagerSharedLock` of `pager.c` does. Answers whether that changed the file; after an error it may have.
+    /// It leaves the stronger lock it may have taken.
     pub(crate) fn recover(&mut self, plan: SyncPlan) -> Result<bool, PagerError> {
         let mut verdict = self.judge_journal()?;
         if verdict == JournalVerdict::Hot {
@@ -213,7 +263,6 @@ impl DatabaseFile {
             JournalVerdict::Hot => self.play_back_hot_journal(plan)?,
             JournalVerdict::Undecided => return Err(PagerError::UnknownSuperJournal),
         }
-        self.fall_to_shared()?;
         Ok(verdict == JournalVerdict::Hot)
     }
 
@@ -237,7 +286,7 @@ impl DatabaseFile {
     }
 
     /// Starts the journal of a transaction that is about to change a database of `original_page_count` pages, or gives
-    /// `None` where `plan` has none. It needs the reserved lock.
+    /// `None` where `plan` has none. Without paths it stays in memory. It needs the reserved lock.
     pub(crate) fn start_journal(
         &mut self,
         plan: SyncPlan,
@@ -248,14 +297,14 @@ impl DatabaseFile {
             self.require_unmoved()?;
         } else {
             // One of a program that crashed before it changed the file would be played back over this transaction.
-            self.delete_stale(self.journal_path.clone(), plan)?;
+            self.delete_stale(|paths| &paths.journal, plan)?;
         }
         if !plan.has_journal() {
             return Ok(None);
         }
         let layout = JournalLayout::new(geometry);
-        let journal = Journal::create(&self.vfs, &self.journal_path, &self.path, plan, original_page_count, layout)?;
-        Ok(Some(journal))
+        let paths = self.paths.as_ref().filter(|_| plan.is_journal_on_disk());
+        Ok(Some(Journal::create(&self.vfs, paths, plan, original_page_count, layout)?))
     }
 
     /// Starts a journal for savepoints, as `SubJournal::new` does.
@@ -266,7 +315,7 @@ impl DatabaseFile {
     /// Deletes the log beside an empty database before its first page is written, since SQLite would take the log for
     /// the newest pages. It needs the reserved lock.
     pub(crate) fn delete_log(&mut self, plan: SyncPlan) -> Result<(), PagerError> {
-        self.delete_stale(self.wal_path.clone(), plan)
+        self.delete_stale(|paths| &paths.wal, plan)
     }
 
     /// Undoes the changes of the transaction that keeps `journal`. It needs the exclusive lock.
@@ -316,13 +365,14 @@ impl DatabaseFile {
     }
 
     fn judge_journal(&mut self) -> Result<JournalVerdict, PagerError> {
-        if !self.vfs.exists(&self.journal_path)? {
+        let Some(paths) = &self.paths else { return Ok(JournalVerdict::Cold) };
+        if !self.vfs.exists(&paths.journal)? {
             return Ok(JournalVerdict::Cold);
         }
         // Asked before a look into the journal: a transaction that ends in between leaves none that looks hot.
         let is_reserved_elsewhere = self.lock.is_reserved_elsewhere(&mut self.file)?;
         let is_database_empty = self.file.size()? == 0;
-        let Some(mut journal) = open_existing(&self.vfs, &self.journal_path)? else {
+        let Some(mut journal) = open_existing(&self.vfs, &paths.journal)? else {
             return Ok(JournalVerdict::Cold);
         };
         let mut first_byte = [0];
@@ -357,25 +407,30 @@ impl DatabaseFile {
     /// a transaction that writes takes its file over or deletes it.
     fn delete_leftover_journal(&mut self) -> Result<(), VfsError> {
         if !self.is_read_only() && self.try_reserve()? {
-            let _ = self.vfs.delete(&self.journal_path);
+            if let Some(paths) = &self.paths {
+                let _ = self.vfs.delete(&paths.journal);
+            }
         }
         Ok(())
     }
 
     fn play_back_hot_journal(&mut self, plan: SyncPlan) -> Result<(), VfsError> {
-        let mut journal = self.vfs.open(&self.journal_path, OpenMode::ReadWrite)?;
+        let Some(DatabasePaths { journal: path, .. }) = &self.paths else { return Ok(()) };
+        let mut journal = self.vfs.open(path, OpenMode::ReadWrite)?;
         // The program that crashed may not have synced it, and a crash during the playback needs it again.
         if plan.should_sync_database() {
             journal.sync(SyncMode::Full)?;
         }
         play_back(&mut self.file, &mut journal, plan)?;
         let has_super_journal = read_super_journal_name(&mut journal)?.is_some();
-        erase_journal(&self.vfs, &self.journal_path, &mut journal, plan, has_super_journal)?;
-        sync_erased_journal(&self.vfs, &self.journal_path, &mut journal, plan, has_super_journal)
+        erase_journal(&self.vfs, path, &mut journal, plan, has_super_journal)?;
+        sync_erased_journal(&self.vfs, path, &mut journal, plan, has_super_journal)
     }
 
-    /// Deletes the file at `path` beside the database, which would undo or hide what a transaction is about to write.
-    fn delete_stale(&mut self, path: String, plan: SyncPlan) -> Result<(), PagerError> {
+    /// Deletes the file beside the database that `choose` names, which would undo or hide what a transaction is about
+    /// to write.
+    fn delete_stale(&mut self, choose: fn(&DatabasePaths) -> &String, plan: SyncPlan) -> Result<(), PagerError> {
+        let Some(path) = self.paths.as_ref().map(|paths| choose(paths).clone()) else { return Ok(()) };
         if !has_content(&self.vfs, &path)? {
             return Ok(());
         }

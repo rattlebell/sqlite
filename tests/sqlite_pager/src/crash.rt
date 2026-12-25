@@ -6,16 +6,17 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_format::FormatVersion;
 use rattlebell__sqlite_pager::{
-    CheckpointMode, JournalMode, PageImage, Pager, PagerError, PagerOptions, PagerSettings, Synchronous, WriteIntent,
+    CheckpointMode, JournalMode, PageCopy, PageImage, Pager, PagerError, PagerOptions, PagerSettings, Synchronous,
+    WriteIntent,
 };
-use rattlebell__sqlite_vfs::{OpenMode, SyncMode, Vfs};
+use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, SyncMode, Vfs};
 use sqlite_test_support::crash_sweep::{states_of, sweep, sweep_recoveries, CrashChain};
 use sqlite_test_support::crash_vfs::{Crash, CrashVfs};
 use sqlite_test_support::files::{plant_file, read_file};
 use sqlite_test_support::pages::page;
 
 use super::support::{
-    new_database, open_with, settings, CommitMode, DATABASE, DISK_JOURNAL_MODES, SYNCHRONOUS_LEVELS,
+    create_filled, open, open_with, pages_of, settings, CommitMode, DATABASE, DISK_JOURNAL_MODES, SYNCHRONOUS_LEVELS,
 };
 
 /// Pages the cache holds, so few that every transaction writes into the file long before its commit.
@@ -30,8 +31,28 @@ const JOURNAL_CHAIN: [Step; 3] = [create, grow, cut];
 /// The chain over the log, whose first two steps and whose last one go over the rollback journal.
 const LOG_CHAIN: [Step; 5] = [create, convert_to_log, grow, cut, convert_back];
 
-/// How many steps of `LOG_CHAIN` come before the first commit in the log.
+/// `JOURNAL_CHAIN` with a database that comes as a copy in place of the changes, to pages of the same size.
+const JOURNAL_COPY_CHAIN: [Step; 3] = [create, copy_larger, copy_smaller];
+
+/// `JOURNAL_COPY_CHAIN` to pages of twice the size, and from there to those of a quarter.
+const JOURNAL_RESIZE_CHAIN: [Step; 3] = [create, copy_larger_pages, copy_smaller_pages];
+
+/// `LOG_CHAIN` with the copies of `JOURNAL_COPY_CHAIN`.
+const LOG_COPY_CHAIN: [Step; 5] = [create, convert_to_log, copy_larger, copy_smaller, convert_back];
+
+/// How many steps of `LOG_CHAIN` and `LOG_COPY_CHAIN` come before the first commit in the log.
 const STEPS_BEFORE_LOG: usize = 2;
+
+/// How a transaction of a chain brings the database to its next state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Work {
+    /// By changes of its pages.
+    Changes,
+    /// By a copy of another database with pages of its size.
+    Copies,
+    /// By a copy of another database with pages of another size, which only a journal takes.
+    CopiesInOtherSizes,
+}
 
 /// How the pager of a sweep works.
 #[derive(Debug, Clone, Copy)]
@@ -41,25 +62,30 @@ struct Setup {
     mode: CommitMode,
     settings: PagerSettings,
     page_size: u32,
+    work: Work,
 }
 
 impl Setup {
     fn over_journal(mode: JournalMode, synchronous: Synchronous, cache_limit: usize) -> Setup {
         let settings = settings(mode, synchronous, cache_limit);
-        Setup { mode: CommitMode::Journal(mode), settings, page_size: 1024 }
+        Setup { mode: CommitMode::Journal(mode), settings, page_size: 1024, work: Work::Changes }
     }
 
     /// Over the log, with a checkpoint from `auto_checkpoint_frames` frames on, beside a journal of `mode`.
     fn over_log(mode: JournalMode, synchronous: Synchronous, auto_checkpoint_frames: u32) -> Setup {
         let settings = settings(mode, synchronous, SMALL_CACHE);
         let settings = PagerSettings { auto_checkpoint_frames, ..settings };
-        Setup { mode: CommitMode::Log, settings, page_size: 1024 }
+        Setup { mode: CommitMode::Log, settings, page_size: 1024, work: Work::Changes }
     }
 
     fn chain(&self) -> &'static [Step] {
-        match self.mode {
-            CommitMode::Journal(_) => &JOURNAL_CHAIN,
-            CommitMode::Log => &LOG_CHAIN,
+        match (self.mode, self.work) {
+            (CommitMode::Journal(_), Work::Changes) => &JOURNAL_CHAIN,
+            (CommitMode::Journal(_), Work::Copies) => &JOURNAL_COPY_CHAIN,
+            (CommitMode::Journal(_), Work::CopiesInOtherSizes) => &JOURNAL_RESIZE_CHAIN,
+            (CommitMode::Log, Work::Changes) => &LOG_CHAIN,
+            (CommitMode::Log, Work::Copies) => &LOG_COPY_CHAIN,
+            (CommitMode::Log, Work::CopiesInOtherSizes) => panic!("a log has pages of one size"),
         }
     }
 }
@@ -68,7 +94,9 @@ pub fn run() {
     check_device();
     for mode in DISK_JOURNAL_MODES {
         for synchronous in SYNCHRONOUS_LEVELS {
-            check_file_mode(Setup::over_journal(mode, synchronous, SMALL_CACHE));
+            for work in [Work::Changes, Work::Copies, Work::CopiesInOtherSizes] {
+                check_file_mode(Setup { work, ..Setup::over_journal(mode, synchronous, SMALL_CACHE) });
+            }
         }
         check_file_mode(Setup { page_size: 4096, ..Setup::over_journal(mode, Synchronous::Full, SMALL_CACHE) });
         check_power_loss_after_stop(mode);
@@ -80,6 +108,13 @@ pub fn run() {
             for synchronous in SYNCHRONOUS_LEVELS {
                 check_log(Setup::over_log(mode, synchronous, auto_checkpoint_frames), is_in_file);
             }
+        }
+    }
+    // A copy writes more frames than there are pages, so a checkpoint ends every one or none.
+    for (auto_checkpoint_frames, is_in_file) in [(1, [true, true]), (0, [false, false])] {
+        for synchronous in SYNCHRONOUS_LEVELS {
+            let setup = Setup::over_log(JournalMode::Persist, synchronous, auto_checkpoint_frames);
+            check_log(Setup { work: Work::Copies, ..setup }, is_in_file);
         }
     }
     for mode in DISK_JOURNAL_MODES {
@@ -107,14 +142,35 @@ fn fill_unseen(pager: &mut Pager, number: u32, byte: u8) -> Result<(), PagerErro
 
 /// Makes a database of nine pages.
 fn create(pager: &mut Pager, page_size: u32) -> Result<(), PagerError> {
-    pager.begin_write(WriteIntent::Reserved)?;
-    pager.create_database(&new_database(page_size))?;
-    for number in 2..=9 {
-        pager.append_page()?;
-        fill_unseen(pager, number, number as u8)?;
-    }
-    fill_unseen(pager, 1, 1)?;
+    create_filled(pager, page_size, 9, 0, fill_unseen)
+}
+
+/// Takes the pages of a database that `create_filled` makes, in steps of two pages. Before that it undoes a copy of
+/// half of them, which the file has by then.
+fn copy_filled(pager: &mut Pager, page_size: u32, page_count: u32, last_byte: u8) -> Result<(), PagerError> {
+    let mut source = open(&MemoryVfs::new(1, 0));
+    create_filled(&mut source, page_size, page_count, last_byte, fill_unseen).unwrap();
+    let mut copy = PageCopy::default();
+    copy.step(&mut source, pager, page_count / 2)?;
+    pager.rollback()?;
+    while !copy.step(&mut source, pager, 2)?.is_done() {}
     pager.commit()
+}
+
+fn copy_larger(pager: &mut Pager, page_size: u32) -> Result<(), PagerError> {
+    copy_filled(pager, page_size, 12, 0x40)
+}
+
+fn copy_smaller(pager: &mut Pager, page_size: u32) -> Result<(), PagerError> {
+    copy_filled(pager, page_size, 6, 0x80)
+}
+
+fn copy_larger_pages(pager: &mut Pager, page_size: u32) -> Result<(), PagerError> {
+    copy_filled(pager, page_size * 2, 12, 0x40)
+}
+
+fn copy_smaller_pages(pager: &mut Pager, page_size: u32) -> Result<(), PagerError> {
+    copy_filled(pager, page_size / 2, 6, 0x80)
 }
 
 /// Undoes a transaction whose changes the file has, then changes six pages and adds three, with a savepoint in between
@@ -181,11 +237,6 @@ fn convert_to_log(pager: &mut Pager, _page_size: u32) -> Result<(), PagerError> 
 fn convert_back(pager: &mut Pager, _page_size: u32) -> Result<(), PagerError> {
     pager.end_read()?;
     pager.convert_to(FormatVersion::RollbackJournal)
-}
-
-/// Every page as the open transaction sees it.
-fn pages_of(pager: &mut Pager) -> Result<Vec<PageImage>, PagerError> {
-    (1..=pager.page_count()).map(|number| pager.read(page(number))).collect()
 }
 
 impl CrashChain for Setup {
@@ -263,8 +314,9 @@ fn check_file_mode(setup: Setup) {
 
     let crash = worst_crash(setup.settings.synchronous);
     if crash != Crash::PowerLoss {
-        // The device of the test does break what rests on a sync nobody asked for.
-        assert!(!sweep(&setup, &states, Crash::PowerLoss, 20).broken.is_empty(), "{:?}", setup);
+        // The device of the test does break what rests on a sync nobody asked for. A copy to pages of another size asks
+        // for few of them, since its journal is whole at once.
+        assert!(!sweep(&setup, &states, Crash::PowerLoss, 100).broken.is_empty(), "{:?}", setup);
     }
     if crash != Crash::Program {
         let findings = sweep(&setup, &states, crash, 20);

@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{DatabaseHeader, FormatError, FormatVersion, WriteVersion};
-use rattlebell__sqlite_pager::core::busy_delay::BusyDelay;
+use rattlebell__sqlite_format::{
+    AutoVacuum, DatabaseHeader, FormatError, FormatVersion, TextEncoding, WriteVersion,
+};
+use rattlebell__sqlite_pager::core::busy_delay::delay_milliseconds;
+use rattlebell__sqlite_pager::core::data_version::DataVersion;
 use rattlebell__sqlite_pager::core::database_state::{
     is_converted, is_count_due, is_writable, judge_database, should_open_log, DatabaseFacts, DatabaseSize,
     DatabaseVerdict, LogFacts,
@@ -16,9 +19,13 @@ use rattlebell__sqlite_pager::core::journal_format::{
     SuperJournalTrailer, JOURNAL_MAGIC,
 };
 use rattlebell__sqlite_pager::core::page_cache::PageCache;
+use rattlebell__sqlite_pager::core::page_copy_plan::{
+    first_page_of_copy, first_page_of_empty_copy, last_copied_page, next_page_to_copy, progress_of, ContentMark,
+    CopyPosition,
+};
 use rattlebell__sqlite_pager::core::savepoints::Savepoints;
 use rattlebell__sqlite_pager::core::sync_plan::{JournalEnding, SealStep, SyncPlan};
-use rattlebell__sqlite_pager::{JournalMode, Synchronous};
+use rattlebell__sqlite_pager::{CacheCounters, CopyProgress, JournalMode, Synchronous};
 use sqlite_test_support::pages::{for_each_damage, geometry, page};
 
 use super::support::{journal_of, new_database, sum_of, trailer_behind_name, DISK_JOURNAL_MODES, JOURNAL_MODES};
@@ -35,6 +42,11 @@ pub fn run() {
     check_next_begin();
     check_sync_plans();
     check_cache();
+    check_cache_counters();
+    check_counted_changes();
+    check_data_version();
+    check_copy_plan();
+    check_first_page_of_copy();
     check_savepoint_records();
     check_header();
     check_super_journal_names();
@@ -43,14 +55,11 @@ pub fn run() {
 }
 
 fn check_busy_delay() {
-    let mut delay = BusyDelay::new(500);
-    let mut waited = Vec::new();
-    while let Some(milliseconds) = delay.next_delay_milliseconds() {
-        waited.push(milliseconds);
-    }
+    let waited: Vec<u64> = (0..).map_while(|tries| delay_milliseconds(tries, 500)).collect();
     assert_eq!(waited, vec![1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100, 100, 72]);
     assert_eq!(waited.iter().sum::<u64>(), 500);
-    assert_eq!(BusyDelay::new(0).next_delay_milliseconds(), None);
+    assert_eq!((delay_milliseconds(0, 0), delay_milliseconds(u32::MAX, 500)), (None, None));
+    assert_eq!(delay_milliseconds(u32::MAX, u64::MAX), Some(100));
 }
 
 /// The header of a database with pages of 512 bytes that a commit left with `page_count` pages.
@@ -315,23 +324,180 @@ fn check_cache() {
     assert_eq!(cache.len(), 0);
     assert!(cache.change(page(3)).is_none());
 
-    // The pages stay for the version of the file they belong to alone.
-    let has_page = |cache: &mut PageCache| cache.get(page(1)).is_some();
     cache.insert_clean(page(1), image(1));
-    cache.keep_for(database_header(1));
-    assert!(!has_page(&mut cache));
-    cache.insert_clean(page(1), image(1));
-    cache.keep_for(database_header(1));
-    assert!(has_page(&mut cache));
-    cache.set_version(database_header(2));
-    cache.keep_for(database_header(2));
-    assert!(has_page(&mut cache));
-    cache.keep_for(database_header(1));
-    assert!(!has_page(&mut cache));
+    cache.insert_dirty(page(2), image(2));
     cache.clear();
-    cache.insert_clean(page(1), image(1));
-    cache.keep_for(database_header(1));
-    assert!(!has_page(&mut cache));
+    assert_eq!((cache.len(), cache.get(page(1)), cache.dirty_pages()), (0, None, Vec::new()));
+}
+
+fn check_cache_counters() {
+    let image = Arc::new(vec![0; 4]);
+    let mut cache = PageCache::default();
+    assert_eq!(cache.counters(), CacheCounters::default());
+    cache.insert_clean(page(1), image.clone());
+    cache.insert_clean(page(2), image.clone());
+    // A page that the caller made was not read, and one that is missing not found.
+    cache.insert_dirty(page(3), image);
+    assert!(cache.get(page(1)).is_some() && cache.get(page(3)).is_some() && cache.get(page(4)).is_none());
+    cache.change(page(2)).unwrap();
+    let before = CacheCounters { pages_found: 2, pages_read: 2, pages_written: 0, pages_spilled: 0, pages_held: 3 };
+    assert_eq!(cache.counters(), before);
+    // The pages 2 and 3 were dirty, and none is by the second time.
+    cache.mark_all_clean();
+    cache.mark_all_clean();
+    cache.mark_all_spilled();
+    assert_eq!(cache.counters(), CacheCounters { pages_written: 2, ..before });
+    // What is spilled is written too.
+    cache.change(page(1)).unwrap();
+    cache.mark_all_spilled();
+    let after = CacheCounters { pages_written: 3, pages_spilled: 1, ..before };
+    assert_eq!(cache.counters(), after);
+    cache.clear();
+    assert_eq!(cache.counters(), CacheCounters { pages_held: 0, ..after });
+}
+
+fn check_data_version() {
+    let (header, next) = (database_header(3), DatabaseHeader { change_counter: 2, ..database_header(3) });
+    // What a begin finds after another one, and whether somebody else may have changed the database in between.
+    type Found<'a> = (Option<&'a DatabaseHeader>, Option<u32>);
+    let cases: [(Found<'_>, Found<'_>, bool); 9] = [
+        ((None, None), (None, None), false),
+        ((None, None), (Some(&header), None), true),
+        ((Some(&header), None), (None, None), true),
+        ((Some(&header), None), (Some(&header), None), false),
+        ((Some(&header), None), (Some(&next), None), true),
+        ((Some(&header), Some(1)), (Some(&header), Some(1)), false),
+        // The log was opened, lost, and opened anew.
+        ((Some(&header), None), (Some(&header), Some(1)), true),
+        ((Some(&header), Some(1)), (Some(&header), None), true),
+        ((Some(&header), Some(1)), (Some(&header), Some(2)), true),
+    ];
+    for (first, second, expected) in cases {
+        let mut version = DataVersion::default();
+        let start = version.number();
+        // The first look knows nothing, which is no change of somebody else.
+        assert!(!version.note_begin(first.0, first.1));
+        assert_eq!(version.number(), start);
+        assert_eq!(version.note_begin(second.0, second.1), !expected, "{:?}", (first, second));
+        assert_eq!(version.number() != start, expected, "{:?}", (first, second));
+        let after = version.number();
+        assert!(version.note_begin(second.0, second.1));
+        assert_eq!(version.number(), after);
+    }
+
+    // An own commit is known at the next begin, also the one that ends an open log.
+    let mut version = DataVersion::default();
+    version.note_begin(Some(&header), Some(1));
+    let start = version.number();
+    version.note_commit(&next, None);
+    assert!(version.note_begin(Some(&next), None));
+    assert_eq!(version.number(), start);
+    assert!(!version.note_begin(Some(&header), None));
+    assert_ne!(version.number(), start);
+}
+
+/// The cache counts what may give a page other bytes, and not what only reads, writes back, or drops clean pages.
+fn check_counted_changes() {
+    let image = || Arc::new(vec![1; 4]);
+    let mut cache = PageCache::default();
+    let start = cache.change_count();
+    cache.insert_clean(page(1), image());
+    cache.get(page(1));
+    cache.mark_all_clean();
+    cache.mark_all_spilled();
+    cache.shrink_to(0);
+    assert!(cache.change(page(1)).is_none());
+    assert_eq!(cache.change_count(), start);
+    let changes: [fn(&mut PageCache); 4] = [
+        |cache| cache.insert_dirty(page(1), Arc::new(vec![2; 4])),
+        |cache| cache.change(page(1)).unwrap()[0] = 3,
+        |cache| cache.drop_dirty(),
+        |cache| cache.clear(),
+    ];
+    for change in changes {
+        let before = cache.change_count();
+        change(&mut cache);
+        assert!(cache.change_count() > before);
+    }
+}
+
+fn check_copy_plan() {
+    let source = ContentMark { change_count: 4, size: Some(size_of(3)) };
+    let target = ContentMark { change_count: 9, size: Some(size_of(2)) };
+    let position = Some(CopyPosition { last_copied: 2, source, target });
+    assert_eq!(last_copied_page(None, source, target), 0);
+    assert_eq!(last_copied_page(position, source, target), 2);
+    let changed = [
+        ContentMark { change_count: 5, ..source },
+        ContentMark { size: Some(size_of(4)), ..source },
+        ContentMark { size: Some(DatabaseSize { geometry: geometry(512, 8), ..size_of(3) }), ..source },
+        ContentMark { size: None, ..source },
+    ];
+    for changed in changed {
+        assert_eq!(last_copied_page(position, changed, target), 0, "{:?}", changed);
+    }
+    assert_eq!(last_copied_page(position, source, ContentMark { change_count: 10, ..target }), 0);
+
+    // The last page of the source, the last one the target has, the next one, and the pages that are left.
+    let lock_page = geometry(512, 0).lock_byte_page().get();
+    let cases = [
+        (3, 0, Some(1), 3),
+        (3, 2, Some(3), 1),
+        (3, 3, None, 0),
+        (lock_page + 1, lock_page - 1, Some(lock_page + 1), 2),
+        // Only a damaged database ends with the page of the lock bytes.
+        (lock_page, lock_page - 1, None, 0),
+        (lock_page, lock_page - 2, Some(lock_page - 1), 2),
+        (0xffff_ffff, 0xffff_fffe, None, 0),
+    ];
+    for (last_page, last_copied, next, pages_left) in cases {
+        let context = (last_page, last_copied);
+        assert_eq!(next_page_to_copy(size_of(last_page), last_copied), next.map(page), "{:?}", context);
+        let progress = progress_of(size_of(last_page), last_copied);
+        assert_eq!(progress, CopyProgress { pages_left, page_count: last_page }, "{:?}", context);
+        assert_eq!(progress.is_done(), next.is_none(), "{:?}", context);
+    }
+}
+
+/// The content of the header comes from the source, what it says of the file stays, and the schema cookie goes on.
+fn check_first_page_of_copy() {
+    let mut source = DatabaseHeader { geometry: geometry(1024, 4), ..header_in_wal_mode() };
+    source.encoding = TextEncoding::Utf16Be;
+    source.change_counter = 500;
+    source.write_version = WriteVersion::Unknown(9);
+    source.fields.caller.schema_cookie = 70;
+    source.fields.tree.free_page_count = 2;
+    let mut source_page = vec![7; 1024];
+    source.write_to(&mut source_page);
+    let mut target = database_header(8);
+    target.fields.caller.schema_cookie = u32::MAX;
+    target.fields.tree.largest_root = Some(page(3));
+
+    let copied = first_page_of_copy(&source_page, Some(target.clone())).unwrap();
+    let mut expected = DatabaseHeader {
+        geometry: source.geometry,
+        encoding: source.encoding,
+        fields: source.fields.clone(),
+        ..target.clone()
+    };
+    expected.fields.caller.schema_cookie = 0;
+    assert_eq!(DatabaseHeader::parse(&copied), Ok(expected));
+    // The bytes that the format reserves come along.
+    assert!(copied[72..92].iter().chain(&copied[100..]).all(|byte| *byte == 7) && copied.len() == 1024);
+
+    let copied = DatabaseHeader::parse(&first_page_of_copy(&source_page, None).unwrap()).unwrap();
+    source.fields.caller.schema_cookie = 1;
+    assert_eq!((copied.fields, copied.encoding, copied.geometry), (source.fields, source.encoding, source.geometry));
+    let journal = FormatVersion::RollbackJournal;
+    assert_eq!((copied.read_version, copied.write_version), (journal, WriteVersion::Known(journal)));
+    assert_eq!((copied.change_counter, copied.version_valid_for), (0, 0));
+    assert_eq!(first_page_of_copy(&[7; 1024], None), Err(FormatError::Magic));
+
+    let empty = first_page_of_empty_copy(target.clone()).unwrap();
+    let header = DatabaseHeader::parse(&empty).unwrap();
+    assert_eq!((header.change_counter, header.fields.caller.schema_cookie), (target.change_counter, 0));
+    assert_eq!((header.fields.auto_vacuum(), header.fields.tree.largest_root), (AutoVacuum::Full, Some(page(1))));
+    assert_eq!((empty.len(), &empty[100..108]), (512, &[13, 0, 0, 0, 0, 2, 0, 0][..]));
 }
 
 fn check_savepoint_records() {

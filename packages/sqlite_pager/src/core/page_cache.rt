@@ -1,12 +1,28 @@
 #![dialect(Rust)]
 
 use std::collections::BTreeMap;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{DatabaseHeader, PageNumber};
+use rattlebell__sqlite_format::PageNumber;
 
 /// The bytes of a page as they were when it was read. A later write does not change them.
 pub type PageImage = Arc<Vec<u8>>;
+
+/// What the cache of a pager did since its open, as `sqlite3_db_status` tells it, and what it holds now.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CacheCounters {
+    /// How often a page was asked for that was there. `SQLITE_DBSTATUS_CACHE_HIT`.
+    pub pages_found: u64,
+    /// The pages read from the database or its log, since they were not there. `SQLITE_DBSTATUS_CACHE_MISS`.
+    pub pages_read: u64,
+    /// The changed pages written there, at a commit or before it for want of room. `SQLITE_DBSTATUS_CACHE_WRITE`.
+    pub pages_written: u64,
+    /// Those of them written before the commit, for want of room. `SQLITE_DBSTATUS_CACHE_SPILL`.
+    pub pages_spilled: u64,
+    /// The pages it holds, which stay between two transactions.
+    pub pages_held: usize,
+}
 
 struct CachedPage {
     image: PageImage,
@@ -17,33 +33,24 @@ struct CachedPage {
 
 /// Pages in memory. A dirty one leaves only once the file has it, so a clean one can go at any time.
 ///
-/// They outlive a transaction as long as the file begins with the same header, whose change counter every commit over
-/// the rollback journal counts up. SQLite compares a part of it (`dbFileVers` of `pager.c`).
-///
-/// A commit over the write-ahead log may leave the header as it was, so the header vouches for the pages only while no
-/// other program can write there. Whoever opens a log, or loses one without a clean close, has to `clear` them.
+/// They outlive a transaction as long as `DataVersion` finds the database as it was. Whoever finds another one, or may
+/// have changed the file under them, has to `clear` them.
 #[derive(Default)]
 pub struct PageCache {
-    /// The header of the file the pages belong to, or `None` where no later transaction may rely on them.
-    version: Option<DatabaseHeader>,
     pages: BTreeMap<PageNumber, CachedPage>,
     /// The clean pages by their last use.
     clean_by_use: BTreeMap<u64, PageNumber>,
     use_count: u64,
+    change_count: u64,
+    /// What it counted. The pages it holds are asked for and not counted, so that field stays at 0 here.
+    counters: CacheCounters,
 }
 
 impl PageCache {
-    /// Keeps the pages for a file that begins with `header`, or drops them where they belong to another version of it.
-    pub fn keep_for(&mut self, header: DatabaseHeader) {
-        if self.version.as_ref() != Some(&header) {
-            self.clear();
-            self.version = Some(header);
-        }
-    }
-
-    /// Notes that the pages are those of a file that begins with `header` from now on.
-    pub fn set_version(&mut self, header: DatabaseHeader) {
-        self.version = Some(header);
+    /// Goes up whenever a page may have got other bytes than before, by this program or by another one. A page that is
+    /// only cut off, or comes back clean, does not count.
+    pub fn change_count(&self) -> u64 {
+        self.change_count
     }
 
     /// The number of pages it holds.
@@ -51,9 +58,15 @@ impl PageCache {
         self.pages.len()
     }
 
+    /// What it did so far. A `clear` takes nothing of it back.
+    pub fn counters(&self) -> CacheCounters {
+        CacheCounters { pages_held: self.len(), ..self.counters }
+    }
+
     /// The bytes of `page`, which counts as a use.
     pub fn get(&mut self, page: PageNumber) -> Option<PageImage> {
         let cached = self.pages.get_mut(&page)?;
+        self.counters.pages_found += 1;
         self.use_count += 1;
         if !cached.is_dirty {
             self.clean_by_use.remove(&cached.last_use);
@@ -63,9 +76,10 @@ impl PageCache {
         Some(cached.image.clone())
     }
 
-    /// Holds `image` as what the file has for `page`.
+    /// Holds `image` as what the file has for `page`, where it was read.
     pub fn insert_clean(&mut self, page: PageNumber, image: PageImage) {
         self.remove(page);
+        self.counters.pages_read += 1;
         self.use_count += 1;
         self.clean_by_use.insert(self.use_count, page);
         self.pages.insert(page, CachedPage { image, is_dirty: false, last_use: self.use_count });
@@ -75,12 +89,14 @@ impl PageCache {
     pub fn insert_dirty(&mut self, page: PageNumber, image: PageImage) {
         self.remove(page);
         self.use_count += 1;
+        self.change_count += 1;
         self.pages.insert(page, CachedPage { image, is_dirty: true, last_use: self.use_count });
     }
 
     /// The bytes of `page` to change, which makes it dirty. An image given before keeps its bytes.
     pub fn change(&mut self, page: PageNumber) -> Option<&mut [u8]> {
         let cached = self.pages.get_mut(&page)?;
+        self.change_count += 1;
         if !cached.is_dirty {
             self.clean_by_use.remove(&cached.last_use);
             cached.is_dirty = true;
@@ -94,14 +110,22 @@ impl PageCache {
         dirty.map(|(page, cached)| (*page, cached.image.clone())).collect()
     }
 
-    /// Notes that the file has every page as it is here.
+    /// Notes that the file has every page as it is here, since the dirty ones were written.
     pub fn mark_all_clean(&mut self) {
         for (page, cached) in &mut self.pages {
             if cached.is_dirty {
                 cached.is_dirty = false;
+                self.counters.pages_written += 1;
                 self.clean_by_use.insert(cached.last_use, *page);
             }
         }
+    }
+
+    /// Notes the same where that was before the commit, for want of room.
+    pub fn mark_all_spilled(&mut self) {
+        let written_before = self.counters.pages_written;
+        self.mark_all_clean();
+        self.counters.pages_spilled += self.counters.pages_written - written_before;
     }
 
     /// Drops clean pages, the ones used longest ago first, until at most `limit` pages are left or every page left is
@@ -120,12 +144,13 @@ impl PageCache {
 
     /// Drops the dirty pages, so that the next read takes what the file has.
     pub fn drop_dirty(&mut self) {
+        self.change_count += 1;
         self.drop_where(|_, cached| cached.is_dirty);
     }
 
     /// Drops every page, since the file may have changed under them.
     pub fn clear(&mut self) {
-        self.version = None;
+        self.change_count += 1;
         self.pages.clear();
         self.clean_by_use.clear();
     }
