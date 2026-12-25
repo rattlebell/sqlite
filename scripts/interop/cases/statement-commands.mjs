@@ -36,6 +36,7 @@ const checkPlan = async (bench, commandSet, { text, place }) =>
 // The package refuses a NUL, at which the planner ends the text as SQLite does.
 const textsWithNul = [
   { commandSet: 'planner', message: null },
+  { commandSet: 'fts5', message: null },
   { commandSet: 'connection', message: 'unrecognized token: ""' },
 ];
 
