@@ -16,6 +16,9 @@ import { createTopicCases } from '../../topics.mjs';
 
 const SHOWN_LENGTH = 200;
 
+// More trees than pages that the long rows of a topic leave.
+const createdTables = Array.from({ length: 16 }, (_, i) => `CREATE TABLE created_${i}(a)`);
+
 const topics = [
   {
     name: 'tables',
@@ -297,6 +300,84 @@ const topics = [
       "ALTER TABLE t ADD CHECK (date('now') > '2000')",
       'INSERT INTO t VALUES (4, 5, 6)',
       'SELECT * FROM t',
+    ],
+  },
+  {
+    // One walk judges each row by everything, and by the last CHECK first.
+    name: 'rows with several faults',
+    statements: [
+      'CREATE TABLE t(a)',
+      'INSERT INTO t VALUES (1), (NULL)',
+      'ALTER TABLE t ADD COLUMN g AS (a) NOT NULL CHECK (g <> 1)',
+      'ALTER TABLE t ADD COLUMN g AS (a) NOT NULL CHECK (g <> 2)',
+      'DELETE FROM t',
+      'INSERT INTO t VALUES (NULL), (1)',
+      'ALTER TABLE t ADD COLUMN g AS (a) NOT NULL CHECK (g <> 1)',
+      'DELETE FROM t',
+      'INSERT INTO t VALUES (1), (-9223372036854775807 - 1)',
+      'ALTER TABLE t ADD COLUMN g AS (abs(a)) NOT NULL CHECK (g <> 1)',
+      'ALTER TABLE t ADD COLUMN g AS (abs(a)) NOT NULL CHECK (g <> 2)',
+      'DELETE FROM t WHERE a = 1',
+      'ALTER TABLE t ADD COLUMN c CHECK (abs(a) > 0) CHECK (a > 0)',
+      'ALTER TABLE t ADD COLUMN c CHECK (a > 0) CHECK (abs(a) > 0)',
+      'ALTER TABLE t ADD COLUMN c CHECK (a > 0) CHECK (abs(a) > 0) CHECK (a IS NULL)',
+      'CREATE TABLE typed(a ANY) STRICT',
+      "INSERT INTO typed VALUES (1), ('x'), (NULL)",
+      'ALTER TABLE typed ADD COLUMN b INT AS (a) NOT NULL CHECK (b <> 1)',
+      "DELETE FROM typed WHERE a = 'x'",
+      'ALTER TABLE typed ADD COLUMN b INT AS (a) NOT NULL CHECK (b <> 2)',
+      'ALTER TABLE typed ADD COLUMN b INT AS (a) CHECK (b <> 2)',
+    ],
+  },
+  // The first page that a statement frees becomes the trunk of the freelist, so the roots of the trees that come behind
+  // it show in which order the pages went. A long row has pages of its own.
+  {
+    name: 'an index with a long name and statistics that goes',
+    setup: [
+      'CREATE TABLE t(a)',
+      'INSERT INTO t VALUES (1)',
+      `CREATE INDEX ${buildLongText(9000)} ON t(a)`,
+      'ANALYZE',
+    ],
+    statements: [
+      `DROP INDEX ${buildLongText(9000)}`,
+      ...createdTables,
+    ],
+  },
+  {
+    name: 'a table with a long name, a sequence, and long triggers that goes',
+    setup: [
+      `CREATE TABLE ${buildLongText(9000)}(a INTEGER PRIMARY KEY AUTOINCREMENT)`,
+      `INSERT INTO ${buildLongText(9000)} VALUES (1)`,
+      `CREATE TRIGGER r AFTER INSERT ON ${buildLongText(9000)} BEGIN SELECT ${buildLongText(9000)}; END`,
+      `CREATE TRIGGER s AFTER DELETE ON ${buildLongText(9000)} BEGIN SELECT 1; END`,
+    ],
+    statements: [
+      `DROP TABLE ${buildLongText(9000)}`,
+      ...createdTables,
+    ],
+  },
+  {
+    name: 'a table with a sequence that gets a long name and goes',
+    setup: [
+      'CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT)',
+      'INSERT INTO t VALUES (1)',
+    ],
+    statements: [
+      `ALTER TABLE t RENAME TO ${buildLongText(9000)}`,
+      `DROP TABLE ${buildLongText(9000)}`,
+      ...createdTables,
+    ],
+  },
+  {
+    name: 'a table with a sequence that loses a long name',
+    setup: [
+      `CREATE TABLE ${buildLongText(9000)}(a INTEGER PRIMARY KEY AUTOINCREMENT)`,
+      `INSERT INTO ${buildLongText(9000)} VALUES (1)`,
+    ],
+    statements: [
+      `ALTER TABLE ${buildLongText(9000)} RENAME TO t`,
+      ...createdTables,
     ],
   },
   {

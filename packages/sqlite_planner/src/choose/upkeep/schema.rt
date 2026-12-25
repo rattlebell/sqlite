@@ -3,6 +3,7 @@
 //! The order in which a change of the schema happens. A new tree gets the next free page, and so does each page that a
 //! long row of the schema table goes on with. So an order other than that of SQLite would give the trees other roots.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
@@ -10,15 +11,16 @@ use rattlebell__sqlite_schema::{
     DatabaseChange, IndexChoice, ModuleWork, NewTreeId, RefusedRows, RowCheck, RowReference, SchemaPlan, SourceName,
     TreePartMut, WalkStep,
 };
-use rattlebell__sqlite_syntax::ObjectKind;
+use rattlebell__sqlite_syntax::{ObjectKind, Text};
+use rattlebell__sqlite_vm::BinaryOperator;
 
 use crate::choose::change::rows::LoopedTable;
 use crate::choose::Chooser;
 use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::change::ChangePlan;
-use crate::plan::row_program::ChangeOrder;
+use crate::plan::row_program::{ChangeOrder, StepPlan};
 use crate::plan::statement::ProgramPlan;
-use crate::plan::upkeep::{DatabaseChangePlan, DroppedRows, JudgedRows, SchemaStep};
+use crate::plan::upkeep::{DatabaseChangePlan, DroppedRows, SchemaStep};
 
 impl Chooser<'_> {
     /// `row_programs` are those of the whole statement, which the rows of a dropped table set off and those that SQLite
@@ -28,7 +30,11 @@ impl Chooser<'_> {
         change: &SchemaPlan,
         row_programs: &[BoundRowProgram],
     ) -> Result<ProgramPlan, PlanError> {
-        let databases = change.databases.iter().map(|change| self.database_change(change));
+        // A module finds the rows of every database changed, and can change them further. So its database comes last,
+        // and the cookie of the other one is written before the call. `sqlite3AlterRenameTable` in `alter.c`.
+        let mut changes: Vec<&DatabaseChange> = change.databases.iter().collect();
+        changes.sort_by_key(|change| change.module_call.is_some());
+        let databases = changes.into_iter().map(|change| self.database_change(change));
         let databases = databases.collect::<Result<Vec<_>, _>>()?;
         let row_programs = self.row_programs(&ChangeOrder::of_databases(&databases), row_programs)?;
         Ok(ProgramPlan::SchemaChange { databases, row_programs })
@@ -50,19 +56,24 @@ impl Chooser<'_> {
     /// All of a change but what tells others of it: the module and the schema cookie.
     pub(crate) fn schema_steps(&mut self, change: &DatabaseChange) -> Result<Vec<SchemaStep>, PlanError> {
         let mut steps = Vec::new();
+        // ADD COLUMN asks for a row before it asks for a writer, and looks into the rows behind both.
+        // `sqlite3AlterFinishAddColumn` in `alter.c`.
+        for check in &change.checks {
+            if let RefusedRows::Every { message } = &check.refused {
+                steps.push(SchemaStep::RequireNoRow { table: Arc::clone(&check.table), message: message.clone() });
+            }
+        }
         steps.extend(change.unwritten_table.map(SchemaStep::RequireNoWriter));
         if change.is_only_statement {
             steps.push(SchemaStep::RequireNoOther);
         }
-        for check in &change.checks {
-            steps.push(self.row_check(check)?);
-        }
+        self.check_rows(&change.checks, &mut steps)?;
         steps.extend(change.open_violation_message.clone().map(SchemaStep::CheckViolations));
-        self.change_kept_rows(change, &mut steps)?;
+        self.change_present_rows(change, &mut steps)?;
+        // The encoding, which `sqlite3StartTable` in `build.c` writes beside the format, is passed over: a program runs
+        // in the encoding that its database has already, so the connection decides it before. The README says how.
         steps.extend(change.format.map(SchemaStep::WriteFormat));
         self.add_objects(change, &mut steps)?;
-        steps.extend(change.changed_rows.iter().cloned().map(SchemaStep::ChangeRow));
-        steps.extend(change.removed_rows.iter().copied().map(SchemaStep::RemoveRow));
         for work in &change.work {
             match work {
                 DataWork::RemoveColumn { table, column } => {
@@ -78,15 +89,30 @@ impl Chooser<'_> {
         Ok(steps)
     }
 
-    /// How the rows that no row may be like are found. The queries over `sqlite_fail` in `alter.c`.
-    fn row_check(&mut self, check: &RowCheck) -> Result<SchemaStep, PlanError> {
-        let (fault, message) = match &check.refused {
-            RefusedRows::Every { message } => (None, Some(message)),
-            RefusedRows::Judged { fault, message } => (Some(fault), message.as_ref()),
-            RefusedRows::Searched { fault } => return self.row_search(&check.table, fault),
-        };
-        let refused = JudgedRows { fault: fault.cloned(), message: message.cloned() };
-        Ok(SchemaStep::JudgeRows { table: Arc::clone(&check.table), refused })
+    /// How the rows with a fault are found. The queries over `sqlite_fail` in `alter.c`. The faults that are judged
+    /// share one walk, as in the one `PRAGMA quick_check` there: a row is judged by all of them before the next one is
+    /// read.
+    fn check_rows(&mut self, checks: &[RowCheck], steps: &mut Vec<SchemaStep>) -> Result<(), PlanError> {
+        for RowCheck { table, refused } in checks {
+            match refused {
+                // It is asked before all others.
+                RefusedRows::Every { .. } => {}
+                RefusedRows::Judged { fault, message } => {
+                    let judged = faults_in_order(fault).into_iter().map(|fault| (fault.clone(), message.clone()));
+                    match steps.last_mut() {
+                        Some(SchemaStep::JudgeRows { table: walked, faults }) if Arc::ptr_eq(walked, table) => {
+                            faults.extend(judged);
+                        }
+                        _ => {
+                            let faults = judged.collect();
+                            steps.push(SchemaStep::JudgeRows { table: Arc::clone(table), faults });
+                        }
+                    }
+                }
+                RefusedRows::Searched { fault } => steps.push(self.row_search(table, fault)?),
+            }
+        }
+        Ok(())
     }
 
     /// The query for the rows with a fault, which is thus an expression of a statement and not of a definition: a
@@ -114,41 +140,62 @@ impl Chooser<'_> {
         Ok(SchemaStep::SearchRows(loops))
     }
 
-    /// The changes of the tables beside the schema. The rows of a dropped table go between its statistics and its row
-    /// of `sqlite_sequence`. `sqlite3DropTable` and `sqlite3CodeDropTable` in `build.c`.
-    fn change_kept_rows(&mut self, change: &DatabaseChange, steps: &mut Vec<SchemaStep>) -> Result<(), PlanError> {
-        let kept = change.steps.iter().filter_map(|step| self.kept_change(step).transpose());
-        let kept = kept.collect::<Result<Vec<_>, _>>()?;
+    /// The rows of the schema table that change or go, among those of the tables that SQLite keeps beside it. Each
+    /// statement has some of these steps, and their order is that of
+    ///
+    /// - `sqlite3AlterRenameTable` in `alter.c`: the rows of the schema change, then that of `sqlite_sequence`;
+    /// - `sqlite3DropIndex` in `build.c`: the row of the index goes, then its statistics;
+    /// - `sqlite3DropTable` and `sqlite3CodeDropTable` there: the statistics go, the rows of the table itself, the rows
+    ///   of its triggers by `sqlite3DropTriggerPtr`, that of `sqlite_sequence`, and those of the table and its indexes.
+    fn change_present_rows(&mut self, change: &DatabaseChange, steps: &mut Vec<SchemaStep>) -> Result<(), PlanError> {
         let of_change = |change| SchemaStep::ChangeRows(Box::new(change));
-        let Some(implicit) = &change.implicit_delete else {
-            steps.extend(kept.into_iter().map(of_change));
-            return Ok(());
-        };
-        let schema = self.catalog.schema(change.database).ok_or(PlanErrorKind::Inconsistent)?;
-        let sequences = schema.sequence_table();
+        let schema = self.catalog.schema(change.database);
+        let sequences = schema.and_then(|schema| schema.sequence_table());
         let is_of_sequences =
             |change: &ChangePlan| sequences.is_some_and(|sequences| change.target().table.root == sequences.root);
+        let kept = self.kept_changes(&change.steps)?;
         let (of_sequences, of_statistics): (Vec<_>, Vec<_>) = kept.into_iter().partition(is_of_sequences);
+
+        let rows = schema.map_or(&[][..], |schema| schema.rows());
+        let rowids_of = |kind: &str| -> BTreeSet<i64> {
+            let is_kind = |word: &Text| word.as_bytes() == kind.as_bytes();
+            let rows = rows.iter().filter(|row| row.kind.as_ref().is_some_and(is_kind));
+            rows.map(|row| row.rowid).collect()
+        };
+        let (triggers, indexes) = (rowids_of("trigger"), rowids_of("index"));
+        let (of_triggers, of_object): (Vec<i64>, Vec<i64>) =
+            change.removed_rows.iter().copied().partition(|rowid| triggers.contains(rowid));
+        let is_index_alone = of_object.iter().all(|rowid| indexes.contains(rowid));
+        let (of_index, of_table) = if is_index_alone { (of_object, Vec::new()) } else { (Vec::new(), of_object) };
+
+        steps.extend(change.changed_rows.iter().cloned().map(SchemaStep::ChangeRow));
+        steps.extend(of_index.into_iter().map(SchemaStep::RemoveRow));
         steps.extend(of_statistics.into_iter().map(of_change));
-        steps.push(SchemaStep::DeleteRows(Box::new(DroppedRows {
-            delete: ChangePlan::Delete(self.delete_dropped_rows(&implicit.delete)?),
-            needs_open_violation: implicit.needs_open_violation,
-            is_judged_at_once: implicit.is_judged_at_once,
-        })));
+        if let Some(implicit) = &change.implicit_delete {
+            steps.push(SchemaStep::DeleteRows(Box::new(DroppedRows {
+                delete: ChangePlan::Delete(self.delete_dropped_rows(&implicit.delete)?),
+                needs_open_violation: implicit.needs_open_violation,
+                is_judged_at_once: implicit.is_judged_at_once,
+            })));
+        }
+        steps.extend(of_triggers.into_iter().map(SchemaStep::RemoveRow));
         steps.extend(of_sequences.into_iter().map(of_change));
+        steps.extend(of_table.into_iter().map(SchemaStep::RemoveRow));
         Ok(())
     }
 
-    /// The change of a table beside the schema, or `None` for one that the authorizer leaves out. As no such change
-    /// shows in a counter, nothing at all is left of that one.
-    fn kept_change(&mut self, step: &BoundStep) -> Result<Option<ChangePlan>, PlanError> {
-        Ok(Some(match step {
-            BoundStep::Insert(insert) => ChangePlan::Insert(self.insert(insert)?),
-            BoundStep::Update(update) => ChangePlan::Update(self.update(update)?),
-            BoundStep::Delete(delete) => ChangePlan::Delete(self.delete(delete)?),
-            BoundStep::Nothing => return Ok(None),
-            BoundStep::Select(_) => return Err(PlanErrorKind::Inconsistent.into()),
-        }))
+    /// The changes of the tables beside the schema. One that the authorizer leaves out shows in no counter, so nothing
+    /// at all is left of it.
+    fn kept_changes(&mut self, steps: &[BoundStep]) -> Result<Vec<ChangePlan>, PlanError> {
+        let mut kept = Vec::with_capacity(steps.len());
+        for step in steps {
+            match self.step(step)? {
+                StepPlan::Change(change) => kept.push(change),
+                StepPlan::Nothing => {}
+                StepPlan::Query(_) => return Err(PlanErrorKind::Inconsistent.into()),
+            }
+        }
+        Ok(kept)
     }
 
     /// Each new object with its tree and what goes in there. The row of a table or a view holds its place from the
@@ -209,3 +256,18 @@ impl Chooser<'_> {
     }
 }
 
+/// The faults that an OR joins, the last one first: `PRAGMA quick_check` judges a row by the CHECK constraints of its
+/// table in that order, and by none behind the first that is false.
+fn faults_in_order(fault: &BoundExpression) -> Vec<&BoundExpression> {
+    let mut faults = Vec::new();
+    let mut open = vec![fault];
+    while let Some(fault) = open.pop() {
+        match &fault.kind {
+            BoundExpressionKind::Binary { operator: BinaryOperator::Or, left, right } => {
+                open.extend([&**left, &**right]);
+            }
+            _ => faults.push(fault),
+        }
+    }
+    faults
+}

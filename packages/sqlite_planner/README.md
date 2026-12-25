@@ -103,6 +103,11 @@ schema of every database anew, and put it into the catalog with `replace`:
 
 What was planned before that is void, so plan it again too. REINDEX changes no schema.
 
+A program that changes the schema writes no encoding, where the first CREATE of SQLite writes that of the connection
+beside the schema format. A program runs in one encoding, and every database has it from the start. So give a database
+without a schema its encoding before you plan the statement: open a file without a page as a new database in it, and
+write it into the header of a file that has one without an encoding, such as behind `PRAGMA user_version`.
+
 The handle of a virtual table has to be connected before a program over the table is compiled, DROP TABLE and ALTER
 TABLE among them, else it is `Build`. Only CREATE VIRTUAL TABLE takes a new one and connects it. DROP TABLE and RENAME
 TO end the handle, and so does a rollback behind the CREATE, so the table then needs another one under its name.
@@ -184,6 +189,11 @@ the whole key that they work with.
   it runs, as `sqlite_schema` says. SQLite finds it while it runs. Where ADD COLUMN computes a CHECK or a generated
   column for the rows that are there, and that fails, the statement ends with the message of the failure, such as
   `integer overflow`. SQLite loses it and says `SQL logic error`.
+- **ADD COLUMN with a CHECK or a generated column** judges the rows by the new column and by each CHECK. SQLite also
+  computes the VIRTUAL columns with a type that the table had before, so it says `SQL logic error` where one of them
+  fails for a row. Here such a column fails once it is read. In a STRICT table, a generated column whose value has
+  another type ends the statement with `cannot store TEXT value in INT column t.b`, where SQLite says
+  `constraint failed`.
 - **VACUUM of a database of the old schema format**, in which every index ascends, puts the rows of a table in anew
   where one of its indexes descends by its text. With a generated column in the table SQLite fails there, such as
   with `table vacuum_db92099c92c285b0.t has 1 columns but 2 values were supplied`. Here it works.
