@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 
 import { askForValue, expectAnswer, expectText } from '../bench.mjs';
 import { expectNoDifferences } from '../differences.mjs';
+import { applyLayout } from '../layouts.mjs';
 import { findRowDifferences } from '../schema/row-differences.mjs';
 import {
   buildRunQuestion, decodeHex, decodeStatement, formatErrorPlace, hexToStatement, joinLinesBehindSemicolon,
@@ -19,7 +20,7 @@ import { normalizeRow, parseQuotedRows } from './quoted-rows.mjs';
 // one for both.
 
 // The file that bench.copyDatabase copies.
-const SQLITE_DATABASE = 'test.db';
+export const SQLITE_DATABASE = 'test.db';
 export const PACKAGE_DATABASE = 'package.db';
 const OUTPUT_FILE = 'rows.txt';
 const LOG_FILE = 'log.txt';
@@ -32,18 +33,24 @@ export const openPlannerSession = async (bench) =>
   return { bench: bench, sqlite: sqlite, planner: bench.startTestProgram('planner') };
 };
 
-// Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each.
-export const startDatabase = async (session, { encoding = 'UTF-8', autoVacuum = 'none', setup = [] } = {}) =>
+const plainLayout = { pageSize: 4096, reserved: 0, encoding: 'UTF-8', autoVacuum: 'none' };
+
+// Has sqlite3 write a new file with the statements of setup, and both programs begin anew on a copy of it each. Beside
+// the fields of a layout, isOldFormat is whether the file has the schema format 1, in which every index ascends.
+export const startDatabase = async (session, { isOldFormat = false, setup = [], ...layout } = {}) =>
 {
   const { bench, sqlite, planner } = session;
-  const pragmas = [
-    `PRAGMA encoding = '${encoding}';`,
-    `PRAGMA auto_vacuum = ${autoVacuum};`,
-    'PRAGMA synchronous = OFF;',
-  ];
+  await expectAnswer(sqlite, `.open --new ${SQLITE_DATABASE}`, '');
+  await applyLayout(sqlite, { ...plainLayout, ...layout });
+
+  if (isOldFormat)
+  {
+    await sqlite.ask('.dbconfig legacy_file_format on');
+  }
+
   // The empty table goes, but the file then has its encoding, also with an empty setup.
   const written = ['BEGIN;', 'CREATE TABLE made(a);', 'DROP TABLE made;', ...setup.map((sql) => `${sql};`), 'COMMIT;'];
-  const commands = [`.open --new ${SQLITE_DATABASE}`, ...pragmas, ...written, `.open ${SQLITE_DATABASE}`];
+  const commands = ['PRAGMA synchronous = OFF;', ...written, `.open ${SQLITE_DATABASE}`];
   await expectAnswer(sqlite, commands.join('\n'), '');
   await bench.copyDatabase(PACKAGE_DATABASE);
   await expectAnswer(planner, `open ${PACKAGE_DATABASE}`, 'ok');
@@ -241,17 +248,22 @@ const findCounterDifference = async ({ sqlite, planner }) =>
 // word for each value, and difference is a text with the first thing that is not the same, or null. The plan is asked
 // for before the statement changes anything, unless isPlanLeftOut. adaptFailure gets the failures of sqlite3 and of the
 // package, and gives what is expected of the package where the two are known to differ. toComparedRows gives what of the
-// rows is compared.
+// rows is compared. packageStatement is what the package runs, where the two may not write one file.
 export const compareStatement = async (
   session,
   statement,
-  { isPlanLeftOut = false, adaptFailure = (failure) => failure, toComparedRows = (rows) => rows } = {},
+  {
+    isPlanLeftOut = false,
+    adaptFailure = (failure) => failure,
+    toComparedRows = (rows) => rows,
+    packageStatement = statement,
+  } = {},
 ) =>
 {
   const joined = joinLinesBehindSemicolon(statement);
   const planDifference = isPlanLeftOut ? [] : await findPlanDifference(session, joined);
   const sqliteAnswer = await askSqlite(session, joined);
-  const packageAnswer = await askPackage(session, joined);
+  const packageAnswer = await askPackage(session, joinLinesBehindSemicolon(packageStatement));
   const expectedFailure =
     sqliteAnswer.failure === null ? null : adaptFailure(sqliteAnswer.failure, packageAnswer.failure);
   const [difference] = [

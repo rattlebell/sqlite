@@ -158,6 +158,7 @@ const statements = repeatByWeight([
   [3, (random) => buildTable(random)],
   [2, (random, { isInTransaction }) => buildTransactionStep(random, isInTransaction)],
   [1, (random, { objects }) => buildReindex(random, objects)],
+  [1, (random) => random.pickFrom(['VACUUM', 'VACUUM', 'VACUUM', 'VACUUM main', 'VACUUM temp'])],
   [8, (random, { objects }) => buildChange(random, objects)],
   [8, (random, { writtenTables }) => random.pickFrom(tableStatements)(random, random.pickFrom(writtenTables))],
 ]);
