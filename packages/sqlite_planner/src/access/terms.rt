@@ -27,15 +27,20 @@ use crate::expression::sources::SourceSet;
 pub(crate) struct ConditionOrigin {
     /// The place of the source that is joined by the ON which holds the condition. `iJoin` in `sqliteInt.h`.
     pub(crate) join: Option<usize>,
-    /// Whether HAVING holds it, where a column of a source that a LEFT JOIN joined can be NULL.
+    /// Whether HAVING holds it, where other columns can be NULL than in WHERE: `OptionalRow`.
     pub(crate) is_of_groups: bool,
 }
 
 impl ConditionOrigin {
-    /// The place of the source that a LEFT JOIN joins by a part of the condition. An alias in its ON brings a condition
-    /// of WHERE along, which is no such part.
+    /// The place of the source that is joined by a part of the condition. An alias in an ON brings a condition of WHERE
+    /// along, which is no such part.
+    fn join_of(self, part: &BoundExpression) -> Option<usize> {
+        self.join.filter(|_| part.on.is_some())
+    }
+
+    /// The same where that is an outer join.
     fn outer_join_of(self, part: &BoundExpression) -> Option<usize> {
-        self.join.filter(|_| part.is_of_outer_join())
+        self.join_of(part).filter(|_| part.is_of_outer_join())
     }
 }
 
@@ -71,6 +76,12 @@ impl TermContext<'_> {
     pub(crate) fn set_of(&self, source: SourceId) -> SourceSet {
         let place = self.sources.iter().position(|own| own.id == source);
         place.map(SourceSet::of).unwrap_or_default()
+    }
+
+    /// Whether a RIGHT or a FULL JOIN is among those of the sources, by whether one stands behind the first of them.
+    /// SQLite asks no more, though for the side of an OR its own source stands in front.
+    pub(crate) fn has_right_join(&self) -> bool {
+        self.sources.first().is_some_and(|first| first.is_left_of_right)
     }
 }
 
@@ -133,13 +144,15 @@ pub(crate) struct Term {
     /// What the search for terms put in its place in the tree of the statement, where it changed something there: it
     /// exchanged the sides of a comparison, or marked a vain NULL test, also in a side of an OR. See `form_in_tree`.
     in_tree: Option<BoundExpression>,
-    /// The sources it reads, and the one that a LEFT JOIN with this condition joins.
+    /// The sources it reads, and the one that an outer join with this condition joins.
     pub(crate) reads: SourceSet,
     /// The sources that have to have a row before a search can rest on it, whatever it compares with: those on the left
-    /// of a LEFT JOIN, since the match is asked for each row of all of them together. It is enough that an OR of the ON
-    /// stands around it that a constant decided, also where an alias brings the term itself along. `extraRight`.
+    /// of an outer join, since the match is asked for each row of all of them together. It is enough that an OR of the
+    /// ON stands around it that a constant decided, also where an alias brings the term itself along. `extraRight`.
     extra_needs: SourceSet,
     pub(crate) origin: ConditionOrigin,
+    /// Whether the statement has it as it stands, and it is no part of another one. `nBase` in `whereInt.h`.
+    pub(crate) is_stated: bool,
     /// Whether a query in it reads a row of the queries around it, so that it is checked behind all others.
     /// `TERM_VARSELECT`.
     pub(crate) has_correlated_query: bool,
@@ -209,8 +222,13 @@ impl Term {
         self.in_tree.as_ref().unwrap_or(&self.expression)
     }
 
-    /// The place of the source that a LEFT JOIN joins by this term. It decides only whether a row of that source
-    /// matches, and holds nothing of the row that has no match. `EP_OuterON` in `sqliteInt.h`.
+    /// The place of the source that is joined by this term, or `None` for a term of WHERE or of HAVING.
+    pub(crate) fn join(&self) -> Option<usize> {
+        self.origin.join_of(&self.expression)
+    }
+
+    /// The same where that is an outer join. The term decides only what a match is then, and holds nothing of a row
+    /// without one. `EP_OuterON` in `sqliteInt.h`, against `EP_InnerON`.
     pub(crate) fn outer_join(&self) -> Option<usize> {
         self.origin.outer_join_of(&self.expression)
     }
@@ -231,15 +249,31 @@ impl Term {
         self.constraint.map_or(self.reads, |constraint| constraint.needs)
     }
 
-    /// Whether it holds for every row or for none, so that it is checked once before the first loop.
-    pub(crate) fn is_constant(&self) -> bool {
-        self.is_checked && self.reads.is_empty() && is_deterministic(&self.expression)
+    /// Whether it holds for every row or for none, so that it is checked once before the first loop. The ON of an inner
+    /// join waits for its loop beside a RIGHT JOIN, which gives rows for which it need not hold.
+    pub(crate) fn is_constant(&self, context: &TermContext<'_>) -> bool {
+        self.is_checked
+            && self.reads.is_empty()
+            && !(self.join().is_some() && context.has_right_join())
+            && is_deterministic(&self.expression)
+    }
+
+    /// Whether a search for the rows of the source at a place can rest on it, as far as the outer joins go. Where one
+    /// has a part in the source, only the own ON of the source says which rows are a match, and SQLite forgets of an
+    /// `x > NULL` that it is of one. `constraintCompatibleWithOuterJoin` in `where.c`.
+    pub(crate) fn can_find_match(&self, (place, source): (usize, &StoredSource<'_>)) -> bool {
+        !source.finds_matches_alone() || (self.join() == Some(place) && !self.is_not_null)
     }
 
     /// Whether the row of the source at a place alone decides it, so that a row for which it does not hold can be left
     /// out before any other source has one. A term that no source has a part in is one too, but a vain NULL test still
     /// counts for what it asks. `sqlite3ExprIsSingleTableConstraint` in `expr.c`.
-    pub(crate) fn holds_row_alone(&self, (place, source): (usize, &StoredSource<'_>)) -> bool {
+    pub(crate) fn holds_row_alone(&self, place: usize, context: &TermContext<'_>) -> bool {
+        let sources = context.sources;
+        let Some(source) = sources.get(place).filter(|source| !source.is_left_of_right) else { return false };
+        // An ON on the left of a RIGHT JOIN says nothing of the rows that this one gives without a match.
+        let is_left_of_right =
+            |join: usize| join < place && sources.get(join).is_some_and(|source| source.is_left_of_right);
         let outer_join = Some(place).filter(|_| source.can_lack_row());
         let is_known = |(part, _): (&BoundExpression, _)| match &part.kind {
             BoundExpressionKind::Column(column) => match column.row {
@@ -253,7 +287,8 @@ impl Term {
         };
         let in_tree = self.form_in_tree();
         self.is_checked
-            && self.origin.outer_join == outer_join
+            && self.outer_join() == outer_join
+            && !self.join().is_some_and(is_left_of_right)
             && is_deterministic(in_tree)
             && in_tree.expressions_outside_queries().all(is_known)
     }

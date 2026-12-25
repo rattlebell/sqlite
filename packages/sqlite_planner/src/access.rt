@@ -14,8 +14,8 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    BoundExpression, BoundLimit, BoundSource, BoundSourceKind, BoundTable, ColumnIndex, IndexChoice, Numbering,
-    SortOrder, SourceId, SourceName,
+    keeps_left, keeps_right, last_right, may_lack_row, BoundExpression, BoundLimit, BoundSource, BoundSourceKind,
+    BoundTable, ColumnIndex, IndexChoice, Numbering, SortOrder, SourceId, SourceName,
 };
 use rattlebell__sqlite_syntax::JoinKind;
 
@@ -46,22 +46,16 @@ const MOST_TERMS_OF_SIDES: usize = 1_000_000;
 pub(crate) struct LoopQuestion<'q> {
     /// The sources, in the order of the statement.
     pub(crate) sources: &'q [BoundSource],
+    /// The same sources with the joins as they are written, before `strengthen_joins`.
+    pub(crate) written_sources: &'q [BoundSource],
     /// The condition of WHERE.
     pub(crate) filter: Option<&'q BoundExpression>,
-    /// What else has to hold for a row, which counts behind WHERE and each ON.
-    pub(crate) group_filter: GroupFilter<'q>,
+    /// The conditions of HAVING that are the same for all rows of a group, so that they hold for each of them. They
+    /// count behind WHERE and each ON.
+    pub(crate) group_conditions: &'q [BoundExpression],
     pub(crate) purpose: LoopPurpose<'q>,
     pub(crate) environment: PlanEnvironment<'q>,
     pub(crate) parameters: &'q BoundParameters<'q>,
-}
-
-/// The conditions of HAVING that are the same for all rows of a group, so that they hold for each of them.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct GroupFilter<'q> {
-    pub(crate) conditions: &'q [BoundExpression],
-    /// The sources with the joins as they are written. SQLite does not look into HAVING where it makes a LEFT JOIN an
-    /// inner one, so a column of its source can still be NULL there. `EP_CanBeNull` in `sqliteInt.h`.
-    pub(crate) written_sources: &'q [BoundSource],
 }
 
 /// What the rows are for.
@@ -95,6 +89,9 @@ pub(crate) enum LoopPurpose<'q> {
     /// A foreign key counts them, and nobody reads anything of them. SQLite has no query for that, `pSelect` in
     /// `whereInt.h`, and is as careful with an index as for a change.
     Count,
+    /// The last pass of a RIGHT JOIN looks for those without a match. Whoever goes on with one reads it in its table.
+    /// `WHERE_RIGHT_JOIN` in `sqliteInt.h`, without a query like `Count`.
+    Unmatched,
 }
 
 /// What an order is wanted for, which says how far the rows have to be in it.
@@ -131,22 +128,50 @@ pub(crate) struct StoredSource<'q> {
     pub(crate) named_columns: &'q [ColumnIndex],
     /// How it is joined to the sources before it.
     pub(crate) join: JoinKind,
-    /// Whether the statement joins it by a LEFT JOIN, of which `join` can have made an inner one. It counts for the
-    /// conditions of HAVING alone: `GroupFilter::written_sources`.
-    pub(crate) is_written_as_left_join: bool,
     /// The conditions of that join.
     pub(crate) conditions: &'q [BoundExpression],
+    /// Whether a RIGHT or a FULL JOIN stands behind it, whose rows without a match leave it without one. `JT_LTORJ` in
+    /// `sqliteInt.h`.
+    pub(crate) is_left_of_right: bool,
+    /// Where SQLite takes each of its columns for one that can be NULL.
+    pub(crate) optional: OptionalRow,
+}
+
+/// In which conditions the row of a source counts as one that can be missing. SQLite marks the names of its columns
+/// for that by the joins as they are written, and takes the marks back only where it makes a LEFT JOIN an inner one,
+/// and only from WHERE and from each ON. `EP_CanBeNull` in `sqliteInt.h`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OptionalRow {
+    pub(crate) is_in_filter: bool,
+    pub(crate) is_in_groups: bool,
 }
 
 impl StoredSource<'_> {
-    /// Whether a row on its left without a match goes on with NULL in each of its columns.
-    pub(crate) fn can_lack_row(&self) -> bool {
-        self.join == JoinKind::Left
+    /// Whether an outer join joins it, so that its ON decides only what a match is. `JT_OUTER`.
+    pub(crate) fn is_joined_outer(&self) -> bool {
+        keeps_left(self.join) || keeps_right(self.join)
     }
 
-    /// Whether its loop stays inside of those over all sources before it.
+    /// Whether the loops can go on with NULL in each of its columns: for a row on its left without a match, or for one
+    /// on its right. `JT_LEFT` and `JT_LTORJ`.
+    pub(crate) fn can_lack_row(&self) -> bool {
+        keeps_left(self.join) || self.is_left_of_right
+    }
+
+    /// Whether its rows that match none on its left come too, in a last pass over it.
+    pub(crate) fn keeps_unmatched(&self) -> bool {
+        keeps_right(self.join)
+    }
+
+    /// Whether its loop only finds what matches by the ON of the joins, so that what WHERE asks of a row waits until
+    /// the outer joins have settled which rows there are. `JT_LEFT`, `JT_LTORJ`, and `JT_RIGHT`.
+    pub(crate) fn finds_matches_alone(&self) -> bool {
+        self.is_joined_outer() || self.is_left_of_right
+    }
+
+    /// Whether its loop stays inside of those over all sources before it, however the others are ordered.
     pub(crate) fn keeps_place(&self) -> bool {
-        matches!(self.join, JoinKind::Left | JoinKind::Cross)
+        self.is_joined_outer() || self.join == JoinKind::Cross
     }
 
     pub(crate) fn reads_same_table(&self, other: &StoredSource<'_>) -> bool {
@@ -181,7 +206,7 @@ impl<'q> LoopPurpose<'q> {
         match self {
             LoopPurpose::Query { order_by, order_use: OrderUse::Distinction, distinct: Some(_), .. } => order_by,
             LoopPurpose::Query { order_by, .. } if self.weighs_order() => order_by,
-            LoopPurpose::Query { .. } | LoopPurpose::Change { .. } | LoopPurpose::Side | LoopPurpose::Count => &[],
+            _ => &[],
         }
     }
 
@@ -193,7 +218,7 @@ impl<'q> LoopPurpose<'q> {
     fn order_use(&self) -> OrderUse {
         match self {
             LoopPurpose::Query { order_use, .. } => *order_use,
-            LoopPurpose::Change { .. } | LoopPurpose::Side | LoopPurpose::Count => OrderUse::Sorting,
+            _ => OrderUse::Sorting,
         }
     }
 
@@ -208,12 +233,9 @@ pub(crate) fn plan_loops(question: &LoopQuestion<'_>, numbering: &mut Numbering)
     if question.sources.len() > MOST_SOURCES {
         return Err(PlanErrorKind::TooManyTables { maximum: MOST_SOURCES }.into());
     }
-    let written = question.group_filter.written_sources;
-    let is_left = |place: usize| written.get(place).is_some_and(|source| source.join == JoinKind::Left);
-    let sources = question.sources.iter().enumerate().map(|(place, source)| stored_source(source, is_left(place)));
-    let sources = sources.collect::<Result<Vec<_>, _>>()?;
+    let sources = stored_sources(question.sources, question.written_sources)?;
     let room_for_sides = Cell::new(MOST_TERMS_OF_SIDES);
-    let conditions = conditions_of(question.filter, &sources, question.group_filter.conditions);
+    let conditions = conditions_of(question.filter, &sources, question.group_conditions);
     let context = TermContext {
         sources: &sources,
         parameters: question.parameters,
@@ -243,27 +265,36 @@ pub(crate) fn plan_loops(question: &LoopQuestion<'_>, numbering: &mut Numbering)
     Ok(choose_loops(search, None, numbering)?.loops)
 }
 
-fn stored_source(source: &BoundSource, is_written_as_left_join: bool) -> Result<StoredSource<'_>, PlanError> {
-    let unsupported = match &source.kind {
-        _ if source.join == JoinKind::Right => "a RIGHT JOIN",
-        _ if source.join == JoinKind::Full => "a FULL JOIN",
-        BoundSourceKind::Table { table, index } => {
-            let BoundSource { id, name, named_columns, conditions, join, .. } = source;
-            let (id, join) = (*id, *join);
-            return Ok(StoredSource {
-                id,
-                name,
-                table,
-                index,
-                named_columns,
-                join,
-                is_written_as_left_join,
-                conditions,
-            });
-        }
-        BoundSourceKind::Virtual { .. } => "a virtual table",
-        BoundSourceKind::Query { .. } => "a query behind FROM",
-        BoundSourceKind::Recursive(_) => "a common table that reads itself",
-    };
-    Err(PlanErrorKind::Unsupported(unsupported).into())
+/// The sources with what the joins around each of them mean for it, those that count and those that are written.
+fn stored_sources<'q>(
+    sources: &'q [BoundSource],
+    written: &'q [BoundSource],
+) -> Result<Vec<StoredSource<'q>>, PlanError> {
+    let last_right = last_right(sources.iter().map(|source| source.join));
+    let stored = sources.iter().enumerate().map(|(place, source)| {
+        let BoundSource { id, name, kind, join, conditions, named_columns } = source;
+        let unsupported = match kind {
+            BoundSourceKind::Table { table, index } => {
+                let is_in_groups = may_lack_row(written.iter().map(|source| source.join), place);
+                let is_written_left = written.get(place).is_some_and(|source| keeps_left(source.join));
+                let is_made_inner = is_written_left && *join == JoinKind::Inner;
+                return Ok(StoredSource {
+                    id: *id,
+                    name,
+                    table,
+                    index,
+                    named_columns,
+                    join: *join,
+                    conditions,
+                    is_left_of_right: last_right.is_some_and(|right| place < right),
+                    optional: OptionalRow { is_in_filter: is_in_groups && !is_made_inner, is_in_groups },
+                });
+            }
+            BoundSourceKind::Virtual { .. } => "a virtual table",
+            BoundSourceKind::Query { .. } => "a query behind FROM",
+            BoundSourceKind::Recursive(_) => "a common table that reads itself",
+        };
+        Err(PlanErrorKind::Unsupported(unsupported).into())
+    });
+    stored.collect()
 }

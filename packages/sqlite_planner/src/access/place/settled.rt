@@ -6,13 +6,14 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    BoundComparison, BoundExpression, BoundExpressionKind, BoundIn, BoundInSet, BoundSelect, SourceId,
+    keeps_left, BoundComparison, BoundExpression, BoundExpressionKind, BoundIn, BoundInSet, BoundSelect, SourceId,
 };
 
 use crate::access::candidates::Candidate;
 use crate::access::terms::scan::ScannedColumn;
 use crate::access::terms::tree::is_exchanged;
 use crate::access::terms::{Operator, Term, TermContext, Terms};
+use crate::access::StoredSource;
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::definition::{filter_parts, has_collate, holds_query, is_defined_as, rule_between};
 use crate::expression::sources::SourceSet;
@@ -36,22 +37,33 @@ pub(crate) struct SettledTerms<'q> {
     children: Vec<usize>,
     /// The sources that have a row in the loop at hand, its own one among them.
     ready: SourceSet,
-    /// The place of the source at hand, if a LEFT JOIN joins it.
-    left_join: Option<usize>,
+    /// What the outer joins make of the source at hand.
+    part: JoinPart,
+}
+
+/// The part that a source has in the outer joins, as far as it says which terms its loop can settle.
+#[derive(Debug, Clone, Copy, Default)]
+struct JoinPart {
+    /// `StoredSource::finds_matches_alone`.
+    finds_matches_alone: bool,
+    /// Whether a row on its left goes on without a match. `JT_LEFT`.
+    keeps_left: bool,
+    /// `StoredSource::is_left_of_right`.
+    is_left_of_right: bool,
 }
 
 impl<'q> SettledTerms<'q> {
     /// Those that are checked before the first loop are settled already, and so are those of the joins nobody reads.
     pub(crate) fn of(terms: &'q Terms<'q>, unread: SourceSet) -> SettledTerms<'q> {
         let is_unread = |term: &Term| term.outer_join().is_some_and(|place| SourceSet::of(place).overlaps(unread));
-        let state_of =
-            |term: &Term| if term.is_constant() || is_unread(term) { TermState::Settled } else { TermState::Open };
+        let is_done = |term: &Term| term.is_constant(&terms.context) || is_unread(term);
+        let state_of = |term: &Term| if is_done(term) { TermState::Settled } else { TermState::Open };
         SettledTerms {
             terms,
             states: terms.own.iter().map(state_of).collect(),
             children: terms.own.iter().map(|term| term.child_count).collect(),
             ready: SourceSet::default(),
-            left_join: None,
+            part: JoinPart::default(),
         }
     }
 
@@ -61,23 +73,29 @@ impl<'q> SettledTerms<'q> {
 
     /// What is checked once before the first loop.
     pub(crate) fn constant_checks(&self) -> impl Iterator<Item = &'q BoundExpression> {
-        self.terms.own.iter().filter(|term| term.is_constant()).map(|term| &term.expression)
+        let context = self.context();
+        self.terms.own.iter().filter(move |term| term.is_constant(&context)).map(|term| &term.expression)
+    }
+
+    /// What the statement asks of the rows of the joins outside of any ON, as far as the loops up to the one at hand
+    /// can tell, whatever is left to do for it.
+    pub(crate) fn stated_filters(&self) -> impl Iterator<Item = &'q Term> {
+        let ready = self.ready;
+        let is_known = move |term: &&Term| term.join().is_none() && term.reads.is_within(ready);
+        self.terms.own.iter().filter(|term| term.is_stated).filter(is_known)
     }
 
     /// The terms that hold the source at hand beside an OR and can help the search for its sides. A pair of values of
     /// two rows does not, and neither does a condition with a query, since its rows would be those of one side alone.
     pub(crate) fn terms_beside(&self, place: usize) -> impl Iterator<Item = &'q Term> {
-        let (ready, is_left_join) = (self.ready, self.left_join.is_some());
+        let (ready, part) = (self.ready, self.part);
         let others = self.terms.own.iter().zip(&self.states).enumerate().filter(move |(other, _)| *other != place);
         others.map(|(_, (term, state))| (term, *state)).filter_map(move |(term, state)| {
             let says_something = term.alternatives.is_some()
                 || term.constraint.is_some_and(|found| found.operator.is_some() || found.is_equivalence);
-            // What WHERE asks for is no matter of the match of a LEFT JOIN.
-            let is_ripe =
-                !is_left_join || term.outer_join().is_some_and(|join| SourceSet::of(join).is_within(ready));
             let is_open = term.is_checked && state != TermState::Settled;
             let is_whole = !term.is_of_rows && !holds_query(&term.expression);
-            (is_open && says_something && is_ripe && is_whole).then_some(term)
+            (is_open && says_something && part.is_ripe(term, ready) && is_whole).then_some(term)
         })
     }
 
@@ -89,9 +107,13 @@ impl<'q> SettledTerms<'q> {
     }
 
     /// Goes on with the loop over a source inside of those before.
-    pub(crate) fn enter(&mut self, place: usize, is_left_join: bool) {
+    pub(crate) fn enter(&mut self, place: usize, source: &StoredSource<'_>) {
         self.ready = self.ready.with(SourceSet::of(place));
-        self.left_join = Some(place).filter(|_| is_left_join);
+        self.part = JoinPart {
+            finds_matches_alone: source.finds_matches_alone(),
+            keeps_left: keeps_left(source.join),
+            is_left_of_right: source.is_left_of_right,
+        };
     }
 
     /// All of them, whatever is left to do for each.
@@ -105,11 +127,11 @@ impl<'q> SettledTerms<'q> {
 
     /// Settles a term that the way sees to, and with the last one that follows from a term that one too, but for a
     /// LIKE, whose bounds say nothing of the case of a BLOB. A term of WHERE stays, though, where the way finds the
-    /// matches of a LEFT JOIN alone. `disableTerm`.
+    /// matches of a LEFT or a FULL JOIN alone. `disableTerm`.
     pub(crate) fn settle(&mut self, place: usize) {
-        let (ready, is_left_join) = (self.ready, self.left_join.is_some());
+        let (ready, keeps_left) = (self.ready, self.part.keeps_left);
         self.settle_while(place, |term| {
-            let is_held = !is_left_join || term.expression.is_of_outer_join();
+            let is_held = !keeps_left || term.expression.is_of_outer_join();
             is_held && term.reads.is_within(ready)
         });
     }
@@ -159,23 +181,27 @@ impl<'q> SettledTerms<'q> {
         &mut self,
         is_covered: impl Fn(&BoundExpression) -> bool,
     ) -> Vec<RowCheck<BoundSelect>> {
-        let left_join = self.left_join;
+        let (ready, part) = (self.ready, self.part);
         self.take(|term| {
-            is_checked_in(term, left_join) && !term.has_correlated_query && is_covered(term.form_in_tree())
+            part.is_ripe(term, ready) && !term.has_correlated_query && is_covered(term.form_in_tree())
         })
     }
 
     /// Takes the terms that the loop at hand checks, in the order it does: those with a query that reads a row around
     /// it come last.
     pub(crate) fn take_checks(&mut self) -> Vec<RowCheck<BoundSelect>> {
-        let left_join = self.left_join;
-        let mut checks = self.take(|term| is_checked_in(term, left_join) && !term.has_correlated_query);
-        checks.extend(self.take(|term| is_checked_in(term, left_join)));
+        let (ready, part) = (self.ready, self.part);
+        let mut checks = self.take(|term| part.is_ripe(term, ready) && !term.has_correlated_query);
+        checks.extend(self.take(|term| part.is_ripe(term, ready)));
         checks
     }
 
-    /// Takes the terms that hold a row of a LEFT JOIN whether it has a match or not, in the order of the statement.
+    /// Takes the terms that hold a row of an outer join whether it has a match or not, in the order of the statement.
+    /// On the left of a RIGHT JOIN all of them wait for that.
     pub(crate) fn take_behind_match(&mut self) -> Vec<BoundExpression> {
+        if self.part.is_left_of_right {
+            return Vec::new();
+        }
         self.take(|_| true).into_iter().map(|check| check.condition).collect()
     }
 
@@ -196,7 +222,7 @@ impl<'q> SettledTerms<'q> {
     /// one: of `a = b AND b IN (1, 2)` that is `a IN (1, 2)`, which then stands for the condition it comes from.
     pub(crate) fn take_transitive(&mut self, place: usize) -> Result<Vec<RowCheck<BoundSelect>>, PlanError> {
         let mut checks = Vec::new();
-        if self.left_join.is_some() {
+        if self.part.finds_matches_alone {
             return Ok(checks);
         }
         let source = self.terms.context.sources.get(place).ok_or(PlanErrorKind::Inconsistent)?.id;
@@ -230,9 +256,14 @@ impl<'q> SettledTerms<'q> {
     }
 }
 
-/// Whether a loop holds a row to a term before it takes the row: the one of a LEFT JOIN only to those of its ON.
-fn is_checked_in(term: &Term, left_join: Option<usize>) -> bool {
-    left_join.is_none() || term.outer_join() == left_join
+impl JoinPart {
+    /// Whether the loop of the source holds a row to a term before it takes the row, once the sources of `ready` have
+    /// one. Where that only finds the matches, those are the terms of each ON whose source has a row, and for a LEFT
+    /// JOIN no ON of an inner join. `whereExprIsReady` in `wherecode.c`.
+    fn is_ripe(self, term: &Term, ready: SourceSet) -> bool {
+        let join = if self.keeps_left { term.outer_join() } else { term.join() };
+        !self.finds_matches_alone || join.is_some_and(|join| SourceSet::of(join).is_within(ready))
+    }
 }
 
 /// The same comparison of another value, which brings its own collation to it. `sEAlt` in `wherecode.c`.

@@ -12,9 +12,11 @@ use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::loops::{AccessPath, LevelPlan, RowCheck, SecondPassOver};
 use crate::plan::select::SelectPlan;
 use crate::write::expression::Jump;
+use crate::write::gathered_keys::GatheredKeys;
 use crate::write::key::{tree_of_index, TableRoots};
 use crate::write::loops::filters::PreparedLevel;
 use crate::write::loops::lists::OpenList;
+use crate::write::loops::right_join::OpenRightJoin;
 use crate::write::record::recorded_columns;
 use crate::write::routine::RoutineWriter;
 
@@ -32,7 +34,10 @@ pub(crate) struct OpenLevel {
     /// Behind the outermost loop that has no row either where the table of this one is empty. `addrHalt` in
     /// `wherecode.c`.
     pub(crate) no_rows: Label,
+    /// What goes on with the rows on the left without a match, for a LEFT and a FULL JOIN.
     pub(crate) left_join: Option<OpenLeftJoin>,
+    /// What goes on with those of the source without one, for a RIGHT and a FULL JOIN.
+    pub(crate) right_join: Option<OpenRightJoin>,
     pub(crate) direction: Direction,
     /// What goes on to the next row, or `None` where there is one at most.
     pub(crate) step: Option<LoopStep>,
@@ -42,19 +47,21 @@ pub(crate) struct OpenLevel {
     pub(crate) lists: Vec<OpenList>,
     /// The way through the columns of the key that it skips, around those lists.
     pub(crate) skip: Option<OpenSkip>,
-    /// What the loop shares with that around it, if it is the one for the side of an OR.
+    /// What the loop shares with that which it finds rows for: `RoutineWriter::write_loops_over`.
     pub(crate) shared: Option<SharedRow>,
     /// What the work on a row is, if the loops for the sides of an OR call it.
     pub(crate) work: Option<SubroutineId>,
 }
 
-/// What the loops for the sides of an OR share.
+/// What the loops for the sides of an OR share, and the last pass of a RIGHT JOIN with the loop before it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SharedRow {
     /// The cursor on the rows of the table, which each of them moves.
     pub(crate) rows: TreeCursor,
-    /// Whether a LEFT JOIN joins the source.
+    /// Whether the loops find the matches for a LEFT or a FULL JOIN.
     pub(crate) is_left_join: bool,
+    /// Whether they are for a side of an OR.
+    pub(crate) is_of_side: bool,
 }
 
 /// A loop over the values of the first columns of an index.
@@ -65,7 +72,7 @@ pub(crate) struct OpenSkip {
     pub(crate) done: Label,
 }
 
-/// What a LEFT JOIN needs to go on once with a row of NULLs where no row matches.
+/// What a LEFT or a FULL JOIN needs to go on once with a row of NULLs where no row matches.
 pub(crate) struct OpenLeftJoin {
     /// 1 once there was a row, else 0. `iLeftJoin` in `whereInt.h`.
     has_row: Register,
@@ -122,9 +129,9 @@ impl RoutineWriter<'_> {
         prepared: &PreparedLevel<'_>,
     ) -> Result<OpenLevel, PlanError> {
         let done = self.code.label();
-        // A LEFT JOIN has its row of NULLs, whatever the loops in it find.
-        let outer_done = outer.last().filter(|_| level.left_join.is_none()).map(|around| around.no_rows);
-        let left_join = level.left_join.is_some().then(|| self.begin_left_join());
+        // A LEFT or a FULL JOIN has its row of NULLs, whatever the loops in it find.
+        let outer_done = outer.last().filter(|_| !level.keeps_left()).map(OpenLevel::no_rows_inside);
+        let left_join = level.keeps_left().then(|| self.begin_left_join());
         let mut open = OpenLevel {
             next_row: self.code.label(),
             next_value: self.code.label(),
@@ -132,6 +139,7 @@ impl RoutineWriter<'_> {
             outer_next_row: level.missed.and_then(|missed| outer.get(missed)).map(|around| around.next_row),
             no_rows: outer_done.unwrap_or(done),
             left_join,
+            right_join: None,
             direction: if level.is_backward { Direction::Backwards } else { Direction::Forwards },
             step: None,
             second_pass: None,
@@ -141,15 +149,32 @@ impl RoutineWriter<'_> {
             work: None,
         };
         self.find_row(level, prepared, &mut open)?;
-        if let (Some(plan), Some(join)) = (&level.left_join, &mut open.left_join) {
-            join.cursors = self.scope.source(level.source)?.cursors();
+        Ok(open)
+    }
+
+    /// Goes on with a match of an outer join as with each row without one, and holds both to what waits for them.
+    /// `matched` gathers the matches where a last pass has to know them.
+    pub(crate) fn begin_outer_join(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        matched: Option<GatheredKeys>,
+        open: &mut OpenLevel,
+    ) -> Result<(), PlanError> {
+        let Some(plan) = &level.outer_join else { return Ok(()) };
+        let cursors = self.scope.source(level.source)?.cursors();
+        open.right_join = matched.map(|matched| self.begin_right_join(level, matched)).transpose()?;
+        if let Some(join) = &mut open.left_join {
+            join.cursors = cursors;
             self.code.place(join.with_row);
             self.code.push(Instruction::Load { value: Value::Integer(1), into: join.has_row.into() });
-            for check in &plan.checks {
-                self.jump(check, Jump::unless_true(open.next_row))?;
-            }
         }
-        Ok(open)
+        if let Some(join) = &open.right_join {
+            self.code.place(join.start);
+        }
+        for check in &plan.checks {
+            self.jump(check, Jump::unless_true(open.next_row))?;
+        }
+        Ok(())
     }
 
     /// Goes to the first row and holds it to the checks of its loop.
@@ -193,7 +218,9 @@ impl RoutineWriter<'_> {
     /// Goes on with the next row, if there is one. `sqlite3WhereEnd` in `where.c`.
     pub(crate) fn end_level(&mut self, level: OpenLevel) {
         self.code.place(level.next_row);
-        if let Some(subroutine) = level.work {
+        // The last pass of a RIGHT JOIN goes on where it called the body, here and where the loops inside end this one.
+        let body = level.right_join.map(|join| join.body);
+        for subroutine in body.into_iter().chain(level.work) {
             self.code.push(Instruction::Return { subroutine });
         }
         if let Some(LoopStep { cursor, each_row }) = level.step {
@@ -209,6 +236,9 @@ impl RoutineWriter<'_> {
             self.end_list(list);
         }
         self.code.place(level.done);
+        if let Some(subroutine) = body {
+            self.code.push(Instruction::Return { subroutine });
+        }
         if let Some(OpenSkip { next_values, done }) = level.skip {
             self.code.push(Instruction::Jump { to: next_values });
             self.code.place(done);
