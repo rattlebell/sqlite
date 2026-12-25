@@ -3,6 +3,7 @@
 //! The ways to the rows of each source, with what they cost. The functions `whereLoop…` in `where.c`.
 
 mod alternatives;
+pub(crate) mod automatic;
 pub(crate) mod coverage;
 pub(crate) mod partial;
 mod search;
@@ -12,7 +13,7 @@ use rattlebell__sqlite_syntax::JoinKind;
 
 use crate::access::candidates::coverage::Coverage;
 use crate::access::candidates::tree::{SearchedSource, SearchedTree, TreeChoice};
-use crate::access::terms::Terms;
+use crate::access::terms::{Operator, Term, Terms};
 use crate::access::LoopPurpose;
 use crate::cost::estimate::LogEstimate;
 use crate::expression::sources::SourceSet;
@@ -28,6 +29,9 @@ pub(crate) enum Approach {
     Tree(TreeChoice),
     /// Over trees one after the other, one for each side of the OR that is the term at this place. `WHERE_MULTI_OR`.
     Sides(usize),
+    /// Over an index that the statement fills for itself. It is weighed by one term, and holds the columns of further
+    /// ones too once it is taken. `WHERE_AUTO_INDEX`.
+    Automatic,
 }
 
 /// One way to the rows of a source. `WhereLoop` in `whereInt.h`.
@@ -41,6 +45,8 @@ pub(crate) struct Candidate {
     pub(crate) sort_index: usize,
     /// The sources that have to have a row before it can begin.
     pub(crate) needs: SourceSet,
+    /// What it costs once, however often it begins, or `None` where it goes over what is there already. `rSetup`.
+    pub(crate) setup_cost: Option<LogEstimate>,
     pub(crate) run_cost: LogEstimate,
     pub(crate) row_count: LogEstimate,
     /// How many columns at the front of the key no term speaks of, so that it searches anew for each of their values.
@@ -61,6 +67,9 @@ pub(crate) struct Candidate {
     pub(crate) has_nulls_apart: bool,
     /// How many columns at the front of the entries hold values that a DISTINCT tells rows apart by. `nDistinctCol`.
     pub(crate) distinct_columns: usize,
+    /// Whether a term over the source alone that the way does not rest on leaves rows out, so that a search can find
+    /// an entry and no row all the same. `WHERE_SELFCULL`.
+    pub(crate) leaves_rows_out: bool,
 }
 
 /// Where the rows of a way begin or end.
@@ -86,6 +95,7 @@ impl Candidate {
             approach,
             sort_index: 0,
             needs,
+            setup_cost: None,
             run_cost,
             row_count,
             skipped_count: 0,
@@ -97,6 +107,7 @@ impl Candidate {
             coverage: Coverage::Rows,
             has_nulls_apart: false,
             distinct_columns: 0,
+            leaves_rows_out: false,
         }
     }
 
@@ -119,19 +130,26 @@ impl Candidate {
     /// The places of all the terms it rests on: those of its key, or the one OR.
     pub(crate) fn terms(&self) -> impl Iterator<Item = usize> {
         let alternatives = match self.approach {
-            Approach::Tree(_) => None,
+            Approach::Tree(_) | Approach::Automatic => None,
             Approach::Sides(term) => Some(term),
         };
         let bounds = self.lower.into_iter().chain(self.upper);
         self.equalities.iter().copied().chain(bounds.map(|bound| bound.term)).chain(alternatives)
     }
 
-    /// The one tree that it goes over, among those of its source, or `None` where it goes over several.
+    /// The one tree that it goes over, among those of its source, or `None` where it goes over several or over one that
+    /// is not there yet.
     pub(crate) fn tree_of<'s, 'q>(&self, searched: &'s SearchedSource<'q>) -> Option<&'s SearchedTree<'q>> {
         match self.approach {
             Approach::Tree(choice) => searched.tree(choice),
-            Approach::Sides(_) => None,
+            Approach::Sides(_) | Approach::Automatic => None,
         }
+    }
+
+    /// Whether nobody has to check a term of its key any more. One of another column holds this one only for as long as
+    /// the two are equal, which is checked.
+    pub(crate) fn sees_to(&self, term: &Term) -> bool {
+        !(self.is_transitive && term.constraint.is_some_and(|constraint| constraint.is_equivalence))
     }
 
     fn is_over_index(&self) -> bool {
@@ -158,9 +176,27 @@ impl Candidate {
     /// Whether nothing speaks for `other` beside this one.
     fn is_as_good_as(&self, other: &Candidate) -> bool {
         self.needs.is_within(other.needs)
+            && self.setup_cost <= other.setup_cost
             && self.run_cost <= other.run_cost
             && self.row_count <= other.row_count
     }
+
+    /// Whether it looks something up by equal values in an index that is there, without a search for each value of
+    /// another column.
+    fn is_plain_search(&self, terms: &Terms<'_>) -> bool {
+        let is_equality = |term: &usize| {
+            let operator = terms.get(*term).and_then(|term| term.operator());
+            operator.is_some_and(Operator::is_equality)
+        };
+        self.is_over_index() && self.skipped_count == 0 && self.equalities.iter().any(is_equality)
+    }
+}
+
+/// Which of two ways to one source makes the other one needless.
+#[derive(Clone, Copy, core::cmp::PartialEq, core::cmp::Eq)]
+enum BetterWay {
+    Known,
+    Added,
 }
 
 /// The ways that are worth to be weighed against each other.
@@ -168,6 +204,11 @@ pub(crate) struct Candidates {
     pub(crate) all: Vec<Candidate>,
     /// How many further ones are looked at.
     room: usize,
+    /// Whether a way may go over an index that the statement fills for itself.
+    uses_automatic_indexes: bool,
+    /// The `sort_index` of the last tree or OR that was looked at, of whatever source. SQLite reuses one `WhereLoop`
+    /// for them all and leaves it there for an index that it would fill for the next source.
+    last_sort_index: usize,
 }
 
 /// No further way is looked at.
@@ -175,8 +216,14 @@ pub(crate) struct SearchLimitReached;
 
 impl Candidates {
     /// The ways to all sources, those of the first one in front. `whereLoopAddAll`.
-    pub(crate) fn of(sources: &[SearchedSource<'_>], terms: &Terms<'_>, purpose: &LoopPurpose<'_>) -> Candidates {
-        let mut candidates = Candidates { all: Vec::new(), room: MOST_WEIGHED_WAYS };
+    pub(crate) fn of(
+        sources: &[SearchedSource<'_>],
+        terms: &Terms<'_>,
+        purpose: &LoopPurpose<'_>,
+        uses_automatic_indexes: bool,
+    ) -> Candidates {
+        let mut candidates =
+            Candidates { all: Vec::new(), room: MOST_WEIGHED_WAYS, uses_automatic_indexes, last_sort_index: 0 };
         // A LEFT JOIN and a CROSS JOIN keep their source behind all those before it. What follows a CROSS JOIN stays
         // there too.
         let mut needs = SourceSet::default();
@@ -194,26 +241,38 @@ impl Candidates {
     }
 
     /// Takes a way in whose cost is adjusted, unless another one is as good. `whereLoopInsert`.
-    fn insert(&mut self, added: Candidate) {
-        let is_rival = |known: &Candidate| known.place == added.place && known.sort_index == added.sort_index;
-        // The first one that either keeps the new one out or gives its place to it.
-        let met = self.all.iter().position(|known| {
-            is_rival(known) && (known.is_as_good_as(&added) || added.is_as_good_as(known))
-        });
-        let Some(met) = met else {
-            self.all.push(added);
-            return;
+    fn insert(&mut self, added: Candidate, terms: &Terms<'_>) {
+        let is_plain_search = added.is_plain_search(terms);
+        let better_than = |known: &Candidate| {
+            if known.place != added.place || known.sort_index != added.sort_index {
+                return None;
+            }
+            // Whatever the costs say, an index that is there goes before one that has to be filled.
+            let spares_filling =
+                known.approach == Approach::Automatic && is_plain_search && added.needs.is_within(known.needs);
+            if !spares_filling && known.is_as_good_as(&added) {
+                return Some(BetterWay::Known);
+            }
+            (spares_filling || added.is_as_good_as(known)).then_some(BetterWay::Added)
         };
-        if self.all.get(met).is_some_and(|known| known.is_as_good_as(&added)) {
-            return;
-        }
+        // The first one that either keeps the new one out or gives its place to it.
+        let met = self.all.iter().enumerate().find_map(|(place, known)| Some((place, better_than(known)?)));
+        let met = match met {
+            Some((met, BetterWay::Added)) => met,
+            Some((_, BetterWay::Known)) => return,
+            None => {
+                self.all.push(added);
+                return;
+            }
+        };
         let behind = self.all.split_off(met + 1);
         self.all.pop();
         // Those behind it are given up too, up to one that would have kept the new one out.
         let mut is_kept = false;
         let behind = behind.into_iter().filter(|known| {
-            is_kept = is_kept || is_rival(known) && known.is_as_good_as(&added);
-            is_kept || !(is_rival(known) && added.is_as_good_as(known))
+            let better = better_than(known);
+            is_kept = is_kept || better == Some(BetterWay::Known);
+            is_kept || better.is_none()
         });
         let behind: Vec<Candidate> = behind.collect();
         self.all.push(added);
