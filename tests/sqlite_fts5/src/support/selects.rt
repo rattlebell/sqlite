@@ -1,0 +1,306 @@
+//! Statements over tables of FTS5, which the planner does not take yet: each is put together by hand, by the plan that
+//! the table gives for it.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{to_utf8, Collation, SortDirection, TextEncoding, Value};
+use rattlebell__sqlite_fts5::{AuxiliaryFunction, Tokenizer};
+use rattlebell__sqlite_vm::{
+    CheckedPlan, ColumnUse, Comparison, ConstraintOperator, Instruction, PlanAnswer, Program, ProgramBuilder, Register,
+    RoutineBuilder, SubtypedValue, VirtualChange, VirtualTable,
+};
+use sqlite_planner_tests::support::Failure;
+use sqlite_test_support::pages::in_encoding;
+use sqlite_vm_tests::support::{
+    column_subject, define_main, integer, load, load_all, load_one, push_emit, push_scan, question_of, register_at,
+    text, usable, Rows, ABORT, WRITING,
+};
+
+use crate::support::stored::Tables;
+use crate::support::words::{factory_of, WordsWithData};
+
+pub const EQUAL: ConstraintOperator = ConstraintOperator::Compares(Comparison::Equal);
+pub const LESS: ConstraintOperator = ConstraintOperator::Compares(Comparison::Less);
+pub const AT_MOST: ConstraintOperator = ConstraintOperator::Compares(Comparison::LessOrEqual);
+pub const GREATER: ConstraintOperator = ConstraintOperator::Compares(Comparison::Greater);
+pub const AT_LEAST: ConstraintOperator = ConstraintOperator::Compares(Comparison::GreaterOrEqual);
+pub const MATCH: ConstraintOperator = ConstraintOperator::Match;
+pub const LIKE: ConstraintOperator = ConstraintOperator::Like;
+pub const GLOB: ConstraintOperator = ConstraintOperator::Glob;
+
+/// The rowid as a column of a constraint and of an order.
+pub const ROWID: Option<usize> = None;
+
+/// The tables of a connection that has the functions and the tokenizer of a test, with the `SELECT` over them.
+pub struct Searches {
+    pub tables: Tables,
+}
+
+/// What a `SELECT` gives for each row.
+#[derive(Debug, Clone)]
+pub enum Output {
+    Rowid,
+    Column(usize),
+    /// A call of a function with the table and these arguments.
+    Call(&'static str, Vec<Value>),
+}
+
+/// `SELECT … FROM table WHERE … ORDER BY …`. Its texts are in UTF-8.
+#[derive(Debug, Clone)]
+pub struct Select {
+    pub table: &'static str,
+    pub constraints: Vec<(Option<usize>, ConstraintOperator, SubtypedValue)>,
+    pub order: Option<(Option<usize>, SortDirection)>,
+    pub outputs: Vec<Output>,
+}
+
+impl Select {
+    pub fn from(table: &'static str, outputs: &[Output]) -> Select {
+        Select { table, constraints: Vec::new(), order: None, outputs: outputs.to_vec() }
+    }
+
+    pub fn with(
+        mut self,
+        column: Option<usize>,
+        operator: ConstraintOperator,
+        value: impl Into<SubtypedValue>,
+    ) -> Select {
+        self.constraints.push((column, operator, value.into()));
+        self
+    }
+
+    /// With the constraint `column MATCH query`.
+    pub fn matching(self, column: usize, query: &str) -> Select {
+        self.with(Some(column), MATCH, text(query))
+    }
+
+    pub fn ordered_by(self, column: Option<usize>, direction: SortDirection) -> Select {
+        Select { order: Some((column, direction)), ..self }
+    }
+
+    /// Its plan. The constraints come in the order in which a test gives them.
+    pub fn plan(&self, table: &VirtualTable) -> Result<CheckedPlan, String> {
+        let constraints = self.constraints.iter();
+        let constraints = constraints.map(|(column, operator, _)| usable(column_subject(*column, *operator, false)));
+        let question = question_of(constraints.collect(), self.order.as_slice());
+        match table.best_index(&question).map_err(|error| error.message().into_owned())? {
+            PlanAnswer::Plan(plan) => Ok(plan),
+            _ => Err("no query solution".to_string()),
+        }
+    }
+
+    /// Writes its loop, which runs `behind_row` once it gave a row. What the table does not check itself, such as a
+    /// `<` for a limit of the rowid, nothing checks here.
+    fn write(
+        &self,
+        routine: &mut RoutineBuilder,
+        table: &Arc<VirtualTable>,
+        encoding: TextEncoding,
+        behind_row: impl FnOnce(&mut RoutineBuilder),
+    ) {
+        let checked = self.plan(table).unwrap_or_else(|message| panic!("{}: {:?}", message, self));
+        let plan = checked.plan();
+        assert!(self.order.is_none() || plan.is_ordered, "nobody sorts the rows: {:?}", self);
+        let named = routine.virtual_table(Arc::clone(table));
+        let cursor = routine.virtual_cursor(named);
+        let arguments = routine.registers(plan.arguments.len());
+        for (place, argument) in plan.arguments.iter().enumerate() {
+            let (_, _, given) = &self.constraints[argument.constraint];
+            let register = register_at(arguments, place);
+            load(routine, in_encoding(given.value.clone(), encoding), register);
+            let subtype = load_one(routine, integer(given.subtype.into()));
+            routine.push(Instruction::WriteSubtype { subtype, register });
+        }
+
+        let column_count = table.declaration().unwrap().columns().len();
+        let read = |routine: &mut RoutineBuilder, column: usize, into: Register| {
+            routine.push(Instruction::VirtualColumn { cursor, column, column_use: ColumnUse::Read, into });
+        };
+        push_scan(routine, cursor, plan.number, plan.text.clone(), arguments, |routine| {
+            let values = routine.registers(self.outputs.len());
+            for (place, output) in self.outputs.iter().enumerate() {
+                let into = register_at(values, place);
+                match output {
+                    Output::Rowid => routine.push(Instruction::VirtualRowid { cursor, into }),
+                    Output::Column(column) => read(routine, *column, into),
+                    Output::Call(name, given) => {
+                        let overload = table.find_function(name, given.len() + 1);
+                        let function = overload.unwrap_or_else(|| panic!("no function {}", name)).function;
+                        let call = routine.hosted_call(name, function, Collation::Binary);
+                        let arguments = routine.registers(given.len() + 1);
+                        read(routine, column_count - 2, register_at(arguments, 0));
+                        for (place, value) in given.iter().enumerate() {
+                            load(routine, in_encoding(value.clone(), encoding), register_at(arguments, place + 1));
+                        }
+                        routine.push(Instruction::CallScalar { call, arguments, into });
+                    }
+                }
+            }
+            push_emit(routine, values);
+            behind_row(routine);
+        });
+    }
+}
+
+impl Searches {
+    /// With these functions, the tokenizer `words`, which is `WordsWithData`, and the tables that a script makes.
+    pub fn over(script: &str, functions: &[(&str, Arc<AuxiliaryFunction>)]) -> Searches {
+        Searches::over_in(TextEncoding::Utf8, script, functions)
+    }
+
+    /// The same with texts in `encoding`.
+    pub fn over_in(
+        encoding: TextEncoding,
+        script: &str,
+        functions: &[(&str, Arc<AuxiliaryFunction>)],
+    ) -> Searches {
+        let words = factory_of(|text, locale, reason, sink| WordsWithData.tokenize(text, locale, reason, sink));
+        let mut searches = Searches { tables: Tables::with_tokenizer(encoding, "words", words) };
+        for (name, function) in functions {
+            searches.tables.fts5.add_function(name, Arc::clone(function));
+        }
+        searches.run(script);
+        searches
+    }
+
+    /// Runs statements as `Tables::run` does, none of which may fail.
+    pub fn run(&mut self, script: &str) {
+        self.tables.run(script);
+    }
+
+    pub fn table(&mut self, name: &str) -> Arc<VirtualTable> {
+        self.tables.connection.virtual_table("main", name).unwrap()
+    }
+
+    fn encoding(&self) -> TextEncoding {
+        self.tables.connection.encoding()
+    }
+
+    /// `INSERT INTO table(rowid, …) VALUES (rowid, …)`.
+    pub fn insert(&mut self, table: &str, rowid: i64, columns: &[&str]) {
+        let columns: Vec<Value> = columns.iter().map(text).collect();
+        self.insert_values(table, rowid, &columns);
+    }
+
+    pub fn insert_values(&mut self, table: &str, rowid: i64, columns: &[Value]) {
+        let columns = columns.iter().cloned().chain([Value::Null, Value::Null]);
+        self.change(table, &Change::Insert(Value::Integer(rowid), columns.collect()));
+    }
+
+    /// `INSERT INTO table(table, rank) VALUES (setting, value)`.
+    pub fn set(&mut self, table: &str, setting: &str, value: Value) {
+        let column_count = self.table(table).declaration().unwrap().columns().len();
+        let mut columns = vec![Value::Null; column_count - 2];
+        columns.extend([text(setting), value]);
+        self.change(table, &Change::Insert(Value::Null, columns));
+    }
+
+    fn change(&mut self, table: &str, change: &Change) {
+        let encoding = self.encoding();
+        let changed = self.tables.connection.change(table, ABORT, true, |routine| change.load(routine, encoding));
+        changed.unwrap();
+    }
+
+    /// The rows of a `SELECT`, whose texts are in the encoding of the database.
+    pub fn outcome(&mut self, select: &Select) -> Result<Rows, Failure> {
+        let program = self.program(select, |_| {});
+        self.tables.connection.run_by_hand(program)
+    }
+
+    /// The rows of a `SELECT`, each as its values with a ` | ` between them, or the message with which it fails.
+    pub fn lines(&mut self, select: &Select) -> Result<Vec<String>, String> {
+        let outcome = self.outcome(select);
+        self.told(outcome)
+    }
+
+    /// The message with which a `SELECT` fails.
+    pub fn failure(&mut self, select: &Select) -> String {
+        match self.lines(select) {
+            Ok(lines) => panic!("{:?} gave {:?}", select, lines),
+            Err(message) => message,
+        }
+    }
+
+    /// The rowids of a `SELECT` that gives them first.
+    pub fn rowids(&mut self, select: &Select) -> Vec<i64> {
+        let lines = self.lines(select).unwrap_or_else(|message| panic!("{}: {:?}", message, select));
+        lines.iter().map(|line| line.split(' ').next().unwrap().parse().unwrap()).collect()
+    }
+
+    fn told(&self, outcome: Result<Rows, Failure>) -> Result<Vec<String>, String> {
+        let encoding = self.encoding();
+        let line_of = |row: Vec<Value>| -> String {
+            let values: Vec<String> = row.iter().map(|value| readable(value, encoding)).collect();
+            values.join(" | ")
+        };
+        outcome.map(|rows| rows.into_iter().map(line_of).collect()).map_err(|failure| failure.message)
+    }
+
+    /// Runs `inner` for each row of `outer`, behind which its own rows stand, as a join of two tables does.
+    pub fn nested(&mut self, outer: &Select, inner: &Select) -> Result<Vec<String>, String> {
+        let encoding = self.encoding();
+        let table = self.table(inner.table);
+        let program = self.program(outer, |routine| inner.write(routine, &table, encoding, |_| {}));
+        let outcome = self.tables.connection.run_by_hand(program);
+        self.told(outcome)
+    }
+
+    fn program(&mut self, select: &Select, behind_row: impl FnOnce(&mut RoutineBuilder)) -> Arc<Program> {
+        let encoding = self.encoding();
+        let table = self.table(select.table);
+        define_main(ProgramBuilder::new(encoding), &[WRITING], |routine| {
+            select.write(routine, &table, encoding, behind_row);
+        })
+    }
+
+    /// The rows of a `SELECT` where the table changes once it gave the first one, by a trigger as it were.
+    pub fn lines_with_changes(&mut self, select: &Select, changes: &[Change]) -> Result<Vec<String>, String> {
+        let encoding = self.encoding();
+        let changed = self.table(select.table);
+        let program = self.program(select, |routine| {
+            let behind = routine.label();
+            routine.push(Instruction::Once { to: behind });
+            let table = routine.virtual_table(changed);
+            for change in changes {
+                let change = change.load(routine, encoding);
+                routine.push(Instruction::VirtualUpdate { table, change, resolution: ABORT, is_last_rowid: true });
+            }
+            routine.place(behind);
+        });
+        let outcome = self.tables.connection.run_by_hand(program);
+        self.told(outcome)
+    }
+}
+
+/// A value as the shell shows it, but a NULL by its name and a real with six digits.
+fn readable(value: &Value, encoding: TextEncoding) -> String {
+    match value {
+        Value::Null => "NULL".to_string(),
+        Value::Integer(integer) => integer.to_string(),
+        Value::Real(real) => format!("{:.6e}", real),
+        Value::Text(text) => String::from_utf8_lossy(&to_utf8(text, encoding)).into_owned(),
+        Value::Blob(blob) => String::from_utf8_lossy(blob).into_owned(),
+    }
+}
+
+/// A change of one row.
+#[derive(Debug, Clone)]
+pub enum Change {
+    /// The rowid and the value of each column, with the two hidden ones.
+    Insert(Value, Vec<Value>),
+    Delete(i64),
+}
+
+impl Change {
+    /// Loads what the instruction of the change names, with the texts in `encoding`.
+    fn load(&self, routine: &mut RoutineBuilder, encoding: TextEncoding) -> VirtualChange {
+        match self {
+            Change::Insert(rowid, columns) => {
+                let columns: Vec<Value> = columns.iter().map(|value| in_encoding(value.clone(), encoding)).collect();
+                let rowid = load_one(routine, rowid.clone());
+                VirtualChange::Insert { rowid, columns: load_all(routine, &columns) }
+            }
+            Change::Delete(rowid) => VirtualChange::Delete { key: load_one(routine, Value::Integer(*rowid)) },
+        }
+    }
+}

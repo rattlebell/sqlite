@@ -1,0 +1,356 @@
+//! Tables of the module `fts5` on a connection that plans SQL, the statements that change them, and what these end
+//! with. The planner does not take a virtual table as the target of a change yet, so `Tables` reads such a statement
+//! itself.
+
+use std::fmt::Display;
+use std::sync::{Arc, Mutex};
+
+use rattlebell__sqlite_format::{to_utf8, Collation, TextEncoding, Value};
+use rattlebell__sqlite_fts5::core::declaration::TableDefinition;
+use rattlebell__sqlite_fts5::locale::LocaleMark;
+use rattlebell__sqlite_fts5::storage::row::NewRow;
+use rattlebell__sqlite_fts5::storage::Storage;
+use rattlebell__sqlite_fts5::{Fts5, Tokenizer, TokenizerFactory, Tokenizers};
+use rattlebell__sqlite_functions::{ArgumentCount, FunctionDefinition};
+use rattlebell__sqlite_vm::{
+    CallError, ConflictClause, ConflictResolution, HostStatement, HostedFunction, Instruction, ProgramBuilder,
+    SubtypedValue, VirtualChange,
+};
+use sqlite_planner_tests::support::{Failure, PlannedConnection, MAIN_PATH};
+use sqlite_test_support::pages::quoted;
+use sqlite_vm_tests::support::{
+    define_main, load_all, load_one, push_call, text, ABORT, MALFORMED, NULL, WRITING,
+};
+
+/// The integrity check of `ft`.
+pub const CHECK: &str = "INSERT INTO ft(ft) VALUES('integrity-check')";
+/// The same, which holds the texts of a content table of the user against the index too.
+pub const FULL_CHECK: &str = "INSERT INTO ft(ft, rank) VALUES('integrity-check', 1)";
+
+/// `SQLITE_ERROR`.
+pub const FAILED: i32 = 1;
+/// `SQLITE_MISMATCH`.
+pub const MISMATCH: i32 = 20;
+/// `SQLITE_CORRUPT`, where `_data` or `_idx` is not there for a statement. Any other damage is `DAMAGED`.
+pub const NO_INDEX: i32 = 11;
+/// `SQLITE_CORRUPT_VTAB`.
+pub const DAMAGED: i32 = 267;
+/// `SQLITE_CONSTRAINT_PRIMARYKEY`.
+pub const TAKEN: i32 = 1555;
+
+/// How a statement ends whose failure says nothing of itself: `FAILED` in the words of SQLite.
+pub const UNTOLD: (i32, &str) = (1, "SQL logic error");
+
+/// How a statement ends that met damage without a message of its own. A constant of other constants could leave the
+/// verified build undecided.
+pub fn malformed() -> (i32, &'static str) {
+    (DAMAGED, MALFORMED)
+}
+
+/// A code and a message in the form of `Tables::outcome`.
+pub fn told((code, message): (i32, &str)) -> (Option<i32>, String) {
+    (Some(code), message.to_string())
+}
+
+/// The names under which a statement of a test changes a table of FTS5.
+const TABLE_NAMES: [&str; 2] = ["ft", "moved"];
+
+/// A connection with FTS5.
+pub struct Tables {
+    pub connection: PlannedConnection,
+    pub fts5: Fts5,
+    /// What `work` works with, once it did.
+    working: Arc<Mutex<Option<WorkingStorage>>>,
+}
+
+/// A storage of `ft` with its tokenizer, for what no statement reaches, such as a row of the content table or the
+/// structure that a query begins with. It has the shadow tables in common with the module and nothing else, as another
+/// connection would, so it sees nothing that waits there.
+pub struct WorkingStorage {
+    pub storage: Storage,
+    pub tokenizer: Box<dyn Tokenizer + Send>,
+}
+
+impl WorkingStorage {
+    fn connect(
+        definition: &Arc<TableDefinition>,
+        host: &mut dyn HostStatement,
+    ) -> Result<WorkingStorage, CallError> {
+        let words: Vec<&str> = definition.tokenizer.iter().map(String::as_str).collect();
+        let tokenizer = Tokenizers::new().create(&words).unwrap();
+        let storage = Storage::connect(Arc::clone(definition), LocaleMark::default(), host)?;
+        Ok(WorkingStorage { storage, tokenizer })
+    }
+
+    /// Adds a row with these texts, which waits then.
+    pub fn insert(&mut self, texts: &[&str], host: &mut dyn HostStatement) -> Result<i64, CallError> {
+        let columns: Vec<SubtypedValue> = texts.iter().map(|column| text(column).into()).collect();
+        let rowid = NULL;
+        let row = NewRow::new(&rowid, &columns, &[], None);
+        Ok(self.storage.insert(&row, &mut *self.tokenizer, host)?)
+    }
+}
+
+impl Tables {
+    pub fn in_memory(encoding: TextEncoding) -> Tables {
+        Tables::over(PlannedConnection::in_memory(encoding))
+    }
+
+    /// In memory and in UTF-8, with the table `ft` that `arguments` declare.
+    pub fn with_table(arguments: &str) -> Tables {
+        Tables::with_table_in(TextEncoding::Utf8, arguments)
+    }
+
+    fn with_table_in(encoding: TextEncoding, arguments: &str) -> Tables {
+        let mut tables = Tables::in_memory(encoding);
+        tables.run(&format!("CREATE VIRTUAL TABLE ft USING fts5({})", arguments));
+        tables
+    }
+
+    /// In memory, with the table `ft` that `arguments` declare, and texts in its columns `a` and `b` in the rows 1 and
+    /// 2.
+    pub fn with_two_rows(encoding: TextEncoding, arguments: &str) -> Tables {
+        let mut tables = Tables::with_table_in(encoding, arguments);
+        tables.run("INSERT INTO ft(rowid, a, b) VALUES(1, 'one two', 'three')");
+        tables.run("INSERT INTO ft(rowid, a, b) VALUES(2, 'four', 'five')");
+        tables
+    }
+
+    /// Over a new database in memory, with a tokenizer of the test beside those of SQLite.
+    pub fn with_tokenizer(encoding: TextEncoding, name: &str, factory: Arc<TokenizerFactory>) -> Tables {
+        let tables = Tables::in_memory(encoding);
+        tables.fts5.add_tokenizer(name, factory);
+        tables
+    }
+
+    /// Another connection to the main database in memory.
+    pub fn beside(&self) -> Tables {
+        Tables::over(self.connection.open_beside(MAIN_PATH, self.connection.encoding()))
+    }
+
+    pub fn over(mut connection: PlannedConnection) -> Tables {
+        let fts5 = Fts5::new();
+        connection.add_modules(fts5.modules());
+        let mark = fts5.locale_mark();
+        let function = FunctionDefinition::scalar("fts5_locale", ArgumentCount::Exactly(2), move |call| {
+            let [locale, text] = call.arguments else { panic!("{} arguments", call.arguments.len()) };
+            mark.mark(locale.value.as_value_ref(), text.value.as_value_ref(), &call.context)
+        });
+        connection.schema().register(function.unwrap());
+        Tables { connection, fts5, working: Arc::default() }
+    }
+
+    /// Runs statements, none of which may fail.
+    pub fn run(&mut self, script: &str) {
+        for statement in script.split(';').map(str::trim) {
+            self.run_statement(statement).unwrap_or_else(|failure| panic!("{}: {:?}", statement, failure));
+        }
+    }
+
+    /// The result code and the message with which a statement fails, or `None` where it does not.
+    pub fn outcome(&mut self, statement: &str) -> Option<(Option<i32>, String)> {
+        self.run_statement(statement).err().map(|failure| (failure.code, failure.message))
+    }
+
+    /// The same for a statement that has to fail.
+    pub fn failure(&mut self, statement: &str) -> (Option<i32>, String) {
+        self.outcome(statement).unwrap_or_else(|| panic!("taken: {}", statement))
+    }
+
+    /// Holds what comes of a statement against the code and the message with which it has to fail, or no failure.
+    /// `context` says where that was.
+    #[track_caller]
+    pub fn expect(&mut self, statement: &str, expected: Option<(i32, &str)>, context: impl Display) {
+        assert_eq!(self.outcome(statement), expected.map(told), "{} {}", statement, context);
+    }
+
+    fn run_statement(&mut self, statement: &str) -> Result<(), Failure> {
+        match RowStatement::read(statement) {
+            Some(change) => self.change(&change),
+            None => self.connection.run(statement).failure.map_or(Ok(()), |(_, failure)| Err(failure)),
+        }
+    }
+
+    /// Runs a statement that changes a row of a table of FTS5, as SQLite compiles it.
+    fn change(&mut self, statement: &RowStatement<'_>) -> Result<(), Failure> {
+        let table = self.connection.virtual_table("main", statement.table)?;
+        let declaration = table.declaration().unwrap();
+        let names: Vec<&str> = declaration.columns().iter().map(|column| column.name.as_str()).collect();
+        let assigned = self.assigned_by(&statement.action, &names);
+        let value_of = |name: &str| {
+            let named = assigned.iter().find(|(assigned, _)| assigned == name);
+            named.map(|(_, value)| value.clone())
+        };
+        let columns: Vec<Value> = names.iter().map(|name| value_of(name).unwrap_or(Value::Null)).collect();
+        let key = match statement.action {
+            RowAction::Insert { .. } => Value::Null,
+            RowAction::Update { rowid, .. } | RowAction::Delete { rowid } => self.value(rowid),
+        };
+        let is_last_rowid = matches!(statement.action, RowAction::Insert { .. });
+        self.connection.change(statement.table, statement.resolution, is_last_rowid, |routine| match statement.action {
+            RowAction::Insert { .. } => {
+                let named = value_of("rowid").unwrap_or(Value::Null);
+                let is_given = named != Value::Null;
+                let rowid = load_one(routine, named);
+                if is_given {
+                    routine.push(Instruction::RequireInteger { register: rowid, otherwise: None });
+                }
+                VirtualChange::Insert { rowid, columns: load_all(routine, &columns) }
+            }
+            RowAction::Update { .. } => {
+                let new_key = load_one(routine, value_of("rowid").unwrap_or(key.clone()));
+                let unassigned = (0..names.len()).filter(|column| value_of(names[*column]).is_none()).collect();
+                let key = load_one(routine, key);
+                VirtualChange::Update { key, new_key, columns: load_all(routine, &columns), unassigned }
+            }
+            RowAction::Delete { .. } => VirtualChange::Delete { key: load_one(routine, key) },
+        })
+    }
+
+    /// The values that a statement gives by name.
+    fn assigned_by(&mut self, action: &RowAction<'_>, names: &[&str]) -> Vec<(String, Value)> {
+        match action {
+            RowAction::Insert { names: named, values } => {
+                let named = if named.is_empty() { names.to_vec() } else { named.split(", ").collect() };
+                let values = self.connection.rows(&format!("SELECT {}", values)).remove(0);
+                named.into_iter().map(str::to_string).zip(values).collect()
+            }
+            RowAction::Update { assignments, .. } => {
+                let assignments = assignments.split(", ").map(|assignment| assignment.split_once(" = ").unwrap());
+                assignments.map(|(name, value)| (name.to_string(), self.value(value))).collect()
+            }
+            RowAction::Delete { .. } => Vec::new(),
+        }
+    }
+
+    fn value(&mut self, expression: &str) -> Value {
+        self.connection.rows(&format!("SELECT {}", expression)).remove(0).remove(0)
+    }
+
+    /// Runs `job` over a storage of `ft` within a statement, which ends as it does. What waits behind the job is
+    /// written then, and forgotten where that failed. The storage stays from one job to the next.
+    pub fn work<T: Send + 'static>(
+        &mut self,
+        job: impl FnOnce(&mut WorkingStorage, &mut dyn HostStatement) -> Result<T, CallError> + Send + 'static,
+    ) -> Result<T, CallError> {
+        let definition = Arc::new(self.definition());
+        let (job, answer) = (Mutex::new(Some(job)), Arc::new(Mutex::new(None)));
+        let (working, into) = (Arc::clone(&self.working), Arc::clone(&answer));
+        let function: Arc<HostedFunction> = Arc::new(move |_, _, host| {
+            let job = job.lock().unwrap().take().unwrap();
+            let mut working = working.lock().unwrap();
+            let connected = match working.take() {
+                Some(connected) => connected,
+                None => WorkingStorage::connect(&definition, host)?,
+            };
+            let table = working.insert(connected);
+            let done = job(table, host).and_then(|answer| table.storage.flush(host).map(|()| answer));
+            if done.is_err() {
+                table.storage.roll_back();
+            }
+            let ended = done.as_ref().map(|_| NULL.into()).map_err(CallError::clone);
+            *into.lock().unwrap() = Some(done);
+            ended
+        });
+        let program = define_main(ProgramBuilder::new(self.connection.encoding()), &[WRITING], |routine| {
+            let call = routine.hosted_call("work", function, Collation::Binary);
+            let nothing = routine.registers(0);
+            push_call(routine, call, nothing);
+        });
+        let ended = self.connection.run_by_hand(program);
+        let answer = answer.lock().unwrap().take();
+        let answer = answer.unwrap_or_else(|| panic!("the job did not run: {:?}", ended));
+        assert_eq!(ended.is_ok(), answer.is_ok(), "{:?}", ended);
+        answer
+    }
+
+    /// What `ft` was declared as.
+    fn definition(&mut self) -> TableDefinition {
+        let sql = self.connection.rows("SELECT sql FROM sqlite_schema WHERE name = 'ft'").remove(0).remove(0);
+        let Value::Text(sql) = sql else { panic!("no table: {:?}", sql) };
+        let sql = String::from_utf8(to_utf8(&sql, self.connection.encoding()).into_owned()).unwrap();
+        let (_, arguments) = sql.split_once("USING fts5(").unwrap();
+        let arguments: Vec<String> =
+            arguments.strip_suffix(')').unwrap().split(", ").map(str::to_string).collect();
+        TableDefinition::parse("main", "ft", &arguments).unwrap()
+    }
+
+    /// The rows of each shadow table of `ft`, each a line in the form of `.mode quote` of the shell.
+    pub fn dump(&mut self) -> String {
+        let encoding = self.connection.encoding();
+        let mut lines = String::new();
+        for table in ["data", "idx", "content", "docsize", "config"] {
+            let answer = self.connection.run(format!("SELECT '{}', * FROM ft_{}", table, table));
+            for row in answer.rows {
+                let values: Vec<String> = row.iter().map(|value| quoted(value, encoding)).collect();
+                lines.push_str(&values.join(","));
+                lines.push('\n');
+            }
+        }
+        lines
+    }
+}
+
+/// A statement that changes one row of a table of FTS5.
+struct RowStatement<'a> {
+    table: &'a str,
+    resolution: ConflictResolution,
+    action: RowAction<'a>,
+}
+
+/// What it does. A `, ` parts names and assignments alone.
+enum RowAction<'a> {
+    /// `INSERT INTO <table>(<names>) VALUES(<values>)`, with or without the names.
+    Insert { names: &'a str, values: &'a str },
+    /// `UPDATE <table> SET <assignments> WHERE rowid = <rowid>`, of a row that is there.
+    Update { assignments: &'a str, rowid: &'a str },
+    /// `DELETE FROM <table> WHERE rowid = <rowid>`, of a row that is there.
+    Delete { rowid: &'a str },
+}
+
+impl<'a> RowStatement<'a> {
+    /// `None` for any other statement, which the connection runs.
+    fn read(statement: &'a str) -> Option<RowStatement<'a>> {
+        let (verb, rest) = statement.split_once(' ')?;
+        let (resolution, rest) = match rest.strip_prefix("OR ") {
+            Some(rest) => {
+                let (clause, rest) = rest.split_once(' ')?;
+                (resolution_of(clause), rest)
+            }
+            None => (ABORT, rest),
+        };
+        let rest = match verb {
+            "INSERT" => rest.strip_prefix("INTO ")?,
+            "DELETE" => rest.strip_prefix("FROM ")?,
+            "UPDATE" => rest,
+            _ => return None,
+        };
+        let (table, rest) = rest.split_at(rest.find([' ', '('])?);
+        if !TABLE_NAMES.contains(&table) {
+            return None;
+        }
+        let action = match verb {
+            "INSERT" => {
+                let (names, values) = rest.split_once(" VALUES(")?;
+                RowAction::Insert { names: names.trim_matches(['(', ')']), values: values.strip_suffix(')')? }
+            }
+            "DELETE" => RowAction::Delete { rowid: rest.strip_prefix(" WHERE rowid = ")? },
+            _ => {
+                let (assignments, rowid) = rest.strip_prefix(" SET ")?.split_once(" WHERE rowid = ")?;
+                RowAction::Update { assignments, rowid }
+            }
+        };
+        Some(RowStatement { table, resolution, action })
+    }
+}
+
+fn resolution_of(clause: &str) -> ConflictResolution {
+    match clause {
+        "ABORT" => ABORT,
+        "FAIL" => ConflictResolution::Fail(ConflictClause::Fail),
+        "ROLLBACK" => ConflictResolution::Fail(ConflictClause::Rollback),
+        "IGNORE" => ConflictResolution::Ignore,
+        "REPLACE" => ConflictResolution::Replace,
+        _ => panic!("no clause: {}", clause),
+    }
+}

@@ -1,0 +1,161 @@
+#![dialect(Rust)]
+
+//! What the arguments of a filter ask for.
+
+use rattlebell__sqlite_format::{until_nul, TextEncoding, Value};
+use rattlebell__sqlite_functions::utf8_text_of;
+use rattlebell__sqlite_vm::{CallError, SubtypedValue};
+
+use crate::core::declaration::TableDefinition;
+use crate::core::evaluation::RowScan;
+use crate::core::query::{Query, QueryError};
+use crate::core::quoting::skip_blanks;
+use crate::core::tokenizer::{PatternOperator, Tokenizer};
+use crate::locale::LocaleMark;
+use crate::plan::{match_column, Plan, PlanArgument};
+use crate::shadow::whole_integer_of;
+
+/// The mark that `fts5_insttoken()` leaves on a query. `FTS5_INSTTOKEN_SUBTYPE`.
+const INSTANCE_TOKEN_MARK: u8 = 73;
+
+/// What one filter asks for.
+pub(crate) enum Request<'a> {
+    /// A number about the table or the cursor, by a `MATCH` with a text that begins with `*`.
+    Special(SpecialQuery),
+    /// Rows of the table.
+    Rows(RowRequest<'a>),
+}
+
+/// `fts5SpecialMatch`.
+pub(crate) enum SpecialQuery {
+    /// How many blocks of the index the connection read so far.
+    BlocksRead,
+    /// The number of the cursor.
+    CursorNumber,
+}
+
+/// Which rows a filter asks for.
+pub(crate) struct RowRequest<'a> {
+    /// What they match, or `None` for a scan or a lookup.
+    pub(crate) query: Option<Query>,
+    /// What stands behind `rank MATCH`.
+    pub(crate) rank: Option<&'a Value>,
+    /// The rowid that a row has to have, as the statement gives it.
+    pub(crate) rowid: Option<&'a Value>,
+    /// The rowids that count, and whether a query came by `fts5_insttoken()`. The order is that of the plan, which the
+    /// arguments do not know.
+    pub(crate) scan: RowScan,
+}
+
+/// What a query is read with.
+pub(crate) struct QueryReader<'a> {
+    pub(crate) definition: &'a TableDefinition,
+    pub(crate) tokenizer: &'a mut dyn Tokenizer,
+    pub(crate) mark: &'a LocaleMark,
+    pub(crate) encoding: TextEncoding,
+}
+
+impl<'a> Request<'a> {
+    /// Reads the arguments for `plan` in their order, up to the first that is a special query or that is wrong. The
+    /// middle of `fts5FilterMethod`.
+    pub(crate) fn read(
+        plan: &Plan,
+        arguments: &'a [SubtypedValue],
+        reader: &mut QueryReader<'_>,
+    ) -> Result<Request<'a>, CallError> {
+        let mut request = RowRequest { query: None, rank: None, rowid: None, scan: RowScan::default() };
+        for (argument, given) in plan.arguments.iter().zip(arguments) {
+            let limit = whole_integer_of(&given.value, reader.encoding);
+            match *argument {
+                PlanArgument::Rank => request.rank = Some(&given.value),
+                PlanArgument::Query { column } => {
+                    request.scan.finds_instance_tokens |= given.subtype == INSTANCE_TOKEN_MARK;
+                    match reader.read_query(&given.value, column)? {
+                        ReadQuery::Special(special) => return Ok(Request::Special(special)),
+                        ReadQuery::Rows(query) => request.add(query)?,
+                    }
+                }
+                PlanArgument::Pattern { operator, column } => {
+                    request.add_pattern(reader.read_pattern(&given.value, operator, column)?)?;
+                }
+                PlanArgument::RowidEquals => {
+                    request.rowid = Some(&given.value);
+                    request.scan.lowest = limit.unwrap_or(i64::MIN);
+                    request.scan.highest = limit.unwrap_or(i64::MAX);
+                }
+                PlanArgument::RowidAtMost => request.scan.highest = limit.unwrap_or(i64::MAX),
+                PlanArgument::RowidAtLeast => request.scan.lowest = limit.unwrap_or(i64::MIN),
+            }
+        }
+        Ok(Request::Rows(request))
+    }
+}
+
+impl RowRequest<'_> {
+    fn add(&mut self, query: Query) -> Result<(), CallError> {
+        self.query = Some(match self.query.take() {
+            Some(before) => before.and(query).map_err(refused)?,
+            None => query,
+        });
+        Ok(())
+    }
+
+    /// A pattern that the index cannot help with leaves the rows to the statement, which looks at each itself.
+    fn add_pattern(&mut self, query: Option<Query>) -> Result<(), CallError> {
+        query.map_or(Ok(()), |query| self.add(query))
+    }
+}
+
+/// What stands behind one `MATCH`.
+enum ReadQuery {
+    Special(SpecialQuery),
+    Rows(Query),
+}
+
+impl QueryReader<'_> {
+    fn read_query(&mut self, value: &Value, column: usize) -> Result<ReadQuery, CallError> {
+        let plain;
+        let (locale, text) = match self.mark.parts(value)? {
+            Some((locale, text)) => (Some(locale), text),
+            None => {
+                plain = utf8_text_of(value.as_value_ref(), self.encoding).unwrap_or_default();
+                (None, &*plain)
+            }
+        };
+        if let Some(name) = until_nul(text).strip_prefix(b"*") {
+            return SpecialQuery::read(name).map(ReadQuery::Special);
+        }
+        let column = (column < match_column(self.definition)).then_some(column as u32);
+        let query = Query::parse(text, locale, column, self.definition, self.tokenizer).map_err(refused)?;
+        Ok(ReadQuery::Rows(query))
+    }
+
+    fn read_pattern(
+        &mut self,
+        value: &Value,
+        operator: PatternOperator,
+        column: usize,
+    ) -> Result<Option<Query>, CallError> {
+        let Some(pattern) = utf8_text_of(value.as_value_ref(), self.encoding) else { return Ok(None) };
+        let (pattern, column) = (until_nul(&pattern), Some(column as u32));
+        Query::of_pattern(operator, pattern, column, self.definition, self.tokenizer).map_err(refused)
+    }
+}
+
+impl SpecialQuery {
+    /// Reads what stands behind the `*`: a name up to a blank, in any case of its letters.
+    fn read(text: &[u8]) -> Result<SpecialQuery, CallError> {
+        let name = skip_blanks(text).split(|byte| *byte == b' ').next().unwrap_or_default();
+        if name.eq_ignore_ascii_case(b"reads") {
+            Ok(SpecialQuery::BlocksRead)
+        } else if name.eq_ignore_ascii_case(b"id") {
+            Ok(SpecialQuery::CursorNumber)
+        } else {
+            Err(CallError::failed(format!("unknown special query: {}", String::from_utf8_lossy(name))))
+        }
+    }
+}
+
+fn refused(error: QueryError) -> CallError {
+    CallError::failed(error.message())
+}

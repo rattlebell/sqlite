@@ -1,0 +1,206 @@
+//! Auxiliary functions of the tests.
+
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{to_utf8, TextEncoding, Value};
+use rattlebell__sqlite_fts5::{AuxiliaryFunction, MatchContext};
+use rattlebell__sqlite_functions::text_value;
+use rattlebell__sqlite_vm::{integer_of, real_of, CallError, SubtypedValue};
+
+use crate::support::instances::{tell_instance, tell_places, tell_token};
+
+/// A function whose value is the text that `tell` gives.
+pub fn telling(
+    tell: impl Fn(&mut MatchContext<'_>) -> Result<String, CallError> + Send + Sync + 'static,
+) -> Arc<AuxiliaryFunction> {
+    Arc::new(move |context: &mut MatchContext<'_>, _: &[SubtypedValue]| {
+        let told = tell(context)?.into_bytes();
+        text_value(told.into(), &context.function_context())
+    })
+}
+
+/// A function that gives an integer.
+pub fn counting(
+    count: impl Fn(&mut MatchContext<'_>) -> Result<i64, CallError> + Send + Sync + 'static,
+) -> Arc<AuxiliaryFunction> {
+    Arc::new(move |context: &mut MatchContext<'_>, _: &[SubtypedValue]| Ok(Value::Integer(count(context)?).into()))
+}
+
+/// How many instances a row has.
+pub fn instance_count() -> Arc<AuxiliaryFunction> {
+    counting(|context| Ok(context.instances()?.len() as i64))
+}
+
+/// How often it was called in its query, which it keeps itself.
+pub fn call_count() -> Arc<AuxiliaryFunction> {
+    counting(|context| {
+        let count = context.data::<i64>().map_or(1, |count| *count + 1);
+        context.set_data(count);
+        Ok(count)
+    })
+}
+
+/// Always fails.
+pub fn failing() -> Arc<AuxiliaryFunction> {
+    Arc::new(|_: &mut MatchContext<'_>, _: &[SubtypedValue]| Err(CallError::failed("it failed")))
+}
+
+/// Its arguments.
+pub fn echo() -> Arc<AuxiliaryFunction> {
+    Arc::new(|context: &mut MatchContext<'_>, arguments: &[SubtypedValue]| {
+        let encoding = context.function_context().encoding;
+        let told: Vec<String> = arguments.iter().map(|argument| readable_value(&argument.value, encoding)).collect();
+        text_value(told.join(",").into_bytes().into(), &context.function_context())
+    })
+}
+
+/// A value with the name of its type.
+fn readable_value(value: &Value, encoding: TextEncoding) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Integer(integer) => format!("integer {}", integer),
+        Value::Real(real) => format!("real {}", real),
+        Value::Text(text) => format!("text {}", String::from_utf8_lossy(&to_utf8(text, encoding))),
+        Value::Blob(blob) => format!("blob {:?}", blob),
+    }
+}
+
+/// The text of a column and its locale, each as an `Option`, or the code of its failure.
+pub fn column() -> Arc<AuxiliaryFunction> {
+    Arc::new(|context: &mut MatchContext<'_>, arguments: &[SubtypedValue]| {
+        let [argument] = arguments else { panic!("{} arguments", arguments.len()) };
+        let encoding = context.function_context().encoding;
+        let column = integer_of(argument.value.as_value_ref(), encoding) as usize;
+        let readable = |answer: Result<Option<Arc<[u8]>>, CallError>| match answer {
+            Ok(text) => format!("{:?}", text.map(|text| String::from_utf8_lossy(&text).into_owned())),
+            Err(error) => code_of(&error),
+        };
+        let (text, locale) = (readable(context.column_text(column)), readable(context.column_locale(column)));
+        text_value(format!("{} {}", text, locale).into_bytes().into(), &context.function_context())
+    })
+}
+
+/// Each function of this module, with the name by which the tests call it.
+pub fn all() -> Vec<(&'static str, Arc<AuxiliaryFunction>)> {
+    vec![
+        ("bm25", bm25()),
+        ("calls", call_count()),
+        ("column", column()),
+        ("count", instance_count()),
+        ("echo", echo()),
+        ("fail", failing()),
+        ("show", show()),
+    ]
+}
+
+/// What the API says of a match, but for the texts and the locales. A program over `sqlite3` tells the same.
+pub fn show() -> Arc<AuxiliaryFunction> {
+    telling(|context| {
+        let mut told = format!("rows={}", or_code(context.row_count()));
+        let columns: Vec<Option<usize>> = std::iter::once(None).chain((0..=context.column_count()).map(Some)).collect();
+        let totals: Vec<String> = columns.iter().map(|column| or_code(context.total_size(*column))).collect();
+        let sizes: Vec<String> = columns.iter().map(|column| or_code(context.column_size(*column))).collect();
+        told += &format!(" total={} size={}", totals.join(","), sizes.join(","));
+        for phrase in 0..=context.phrase_count() {
+            told += &format!(" {}", tell_phrase(context, phrase));
+        }
+        told += &tell_instances(context)?;
+        Ok(told)
+    })
+}
+
+/// The tokens of a phrase in the query, its places and its columns in the row, and how many rows have it, with the sum
+/// of their rowids and that of their instances.
+fn tell_phrase(context: &mut MatchContext<'_>, phrase: usize) -> String {
+    let size = context.phrase_size(phrase);
+    let tokens = (0..=size).map(|token| match context.query_token(phrase, token) {
+        Ok(token) => tell_token(token),
+        Err(error) => code_of(&error),
+    });
+    let tokens: Vec<String> = tokens.collect();
+    let places = context.phrase_positions(phrase).map(tell_places);
+    let columns = context.phrase_columns(phrase).map(|columns| {
+        let columns: Vec<String> = columns.iter().map(usize::to_string).collect();
+        columns.join(",")
+    });
+    let (mut row_count, mut rowids, mut instance_count) = (0, 0i64, 0);
+    let queried = context.query_phrase(phrase, |row| {
+        row_count += 1;
+        rowids = rowids.wrapping_add(row.rowid());
+        instance_count += row.instances()?.len();
+        Ok(ControlFlow::Continue(()))
+    });
+    let queried = queried.map(|()| format!("{}/{}/{}", row_count, rowids, instance_count));
+    let (tokens, places, columns) = (tokens.join("+"), or_code(places), or_code(columns));
+    format!("{}:{}[{}]{{{}}}({})", size, tokens, places, columns, or_code(queried))
+}
+
+/// Each instance as `tell_instance` writes it, behind a blank.
+fn tell_instances(context: &mut MatchContext<'_>) -> Result<String, CallError> {
+    let mut told = String::new();
+    for (number, instance) in context.instances()?.iter().enumerate() {
+        let tokens = (0..context.phrase_size(instance.phrase))
+            .map(|token| Ok(context.instance_token(number, token)?.map(<[u8]>::to_vec)));
+        let tokens: Vec<Option<Vec<u8>>> = tokens.collect::<Result<_, CallError>>()?;
+        told += &format!(" {}", tell_instance(*instance, &tokens));
+    }
+    Ok(told)
+}
+
+fn or_code(answer: Result<impl ToString, CallError>) -> String {
+    answer.map_or_else(|error| code_of(&error), |answer| answer.to_string())
+}
+
+/// `!25` for `SQLITE_RANGE`.
+pub fn code_of(error: &CallError) -> String {
+    format!("!{}", error.error.code().number())
+}
+
+/// What `bm25` keeps for a query.
+struct Bm25 {
+    average_size: f64,
+    /// How much an instance of each phrase tells, which is more for a rare one.
+    weights: Vec<f64>,
+}
+
+/// `bm25(…)`, with the weight of each column as its arguments. `fts5Bm25Function`.
+pub fn bm25() -> Arc<AuxiliaryFunction> {
+    Arc::new(|context: &mut MatchContext<'_>, arguments: &[SubtypedValue]| {
+        const K1: f64 = 1.2;
+        const B: f64 = 0.75;
+        if context.data::<Bm25>().is_none() {
+            let data = gather(context)?;
+            context.set_data(data);
+        }
+        let encoding = context.function_context().encoding;
+        let mut frequencies = vec![0.0; context.phrase_count()];
+        for instance in context.instances()?.iter() {
+            let weight = arguments.get(instance.column);
+            let weight = weight.map_or(1.0, |weight| real_of(weight.value.as_value_ref(), encoding));
+            frequencies[instance.phrase] += weight;
+        }
+        let size = context.column_size(None)? as f64;
+        let Some(data) = context.data::<Bm25>() else { return Ok(Value::Null.into()) };
+        let score: f64 = frequencies.iter().zip(&data.weights).fold(0.0, |score, (frequency, weight)| {
+            score + weight * ((frequency * (K1 + 1.0)) / (frequency + K1 * (1.0 - B + B * size / data.average_size)))
+        });
+        Ok(Value::Real(-1.0 * score).into())
+    })
+}
+
+fn gather(context: &mut MatchContext<'_>) -> Result<Bm25, CallError> {
+    let row_count = context.row_count()? as f64;
+    let average_size = context.total_size(None)? as f64 / row_count;
+    let mut weights = Vec::new();
+    for phrase in 0..context.phrase_count() {
+        let mut hits = 0.0;
+        context.query_phrase(phrase, |_| {
+            hits += 1.0;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        let weight = ((row_count - hits + 0.5) / (hits + 0.5)).ln();
+        weights.push(if weight <= 0.0 { 1e-6 } else { weight });
+    }
+    Ok(Bm25 { average_size, weights })
+}

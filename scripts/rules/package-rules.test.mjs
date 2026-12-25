@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 
 import {
   blankCommentsAndLiterals,
+  findCycleBreaches,
   findRuleBreaches,
   isWrittenByBell,
   parsePackageTable,
@@ -44,20 +45,18 @@ const findPagerBreaches = (params) =>
   });
 };
 
+const searchRoot = {
+  path: 'packages/sqlite_fts5/src/lib.rt',
+  text: '#[doc(hidden)]\npub mod core;\nmod cursor;\n#[doc(hidden)]\npub mod storage;\n',
+};
+
+// The breaches of one file beside sqlite_pager and the root of sqlite_fts5, which both keep every rule.
 const findSourceBreaches = (path, text) =>
 {
-  return findPagerBreaches({ files: [{ path: path, text: text }] });
+  return findPagerBreaches({ files: [searchRoot, { path: path, text: text }] });
 };
 
-const findRootBreaches = (text) =>
-{
-  return findRuleBreaches({
-    files: [{ path: 'packages/sqlite_vfs/src/lib.rt', text: text }],
-    manifests: [{ packageName: 'sqlite_vfs', manifest: {} }],
-    readme: readme,
-  });
-};
-
+const rootPath = 'packages/sqlite_vfs/src/lib.rt';
 const modulePath = 'packages/sqlite_pager/src/pager.rt';
 const corePath = 'packages/sqlite_pager/src/core/journal.rt';
 const coreModulePath = 'packages/sqlite_pager/src/core.rt';
@@ -132,8 +131,16 @@ describe('findRuleBreaches of a source file', () =>
     { name: 'another package', path: corePath, text: 'use rattlebell__sqlite_vfs::Vfs;', rule: 'rule 7', line: 1 },
     { name: 'the core of a sibling', path: modulePath, text: '\nuse rattlebell__a::core::b;', rule: 'rule 7', line: 2 },
     { name: 'that core in a list', path: modulePath, text: 'use rattlebell__a::{B,\n core::c};', rule: 'rule 7', line: 1 },
+    ...[
+      { name: 'a hidden module of a sibling', text: '\nuse rattlebell__sqlite_fts5::storage::A;', line: 2 },
+      { name: 'that module in a list', text: 'use rattlebell__sqlite_fts5::{Fts5, storage::A};', line: 1 },
+      { name: 'that module at the end of a path', text: 'use rattlebell__sqlite_fts5::storage;', line: 1 },
+    ].map((testCase) => ({ ...testCase, path: modulePath, rule: 'rule 7' })),
     { name: 'another name for a sibling', path: modulePath, text: 'use rattlebell__a as b;', rule: 'rule 7', line: 1 },
     { name: 'that name in a list', path: modulePath, text: 'use rattlebell__a::{self as b};', rule: 'rule 7', line: 1 },
+    { name: 'every name of a sibling', path: modulePath, text: 'use rattlebell__a::*;', rule: 'rule 7', line: 1 },
+    { name: 'every name in a list', path: modulePath, text: 'use rattlebell__a::{B, *};', rule: 'rule 7', line: 1 },
+    { name: 'every name in a root', path: rootPath, text: 'pub use rattlebell__a::*;', rule: 'rule 7', line: 1 },
     { name: 'the trees in the schema', path: schemaPath, text: 'use rattlebell__sqlite_btree::A;', rule: 'rule 7', line: 1 },
     { name: 'the writer in a plan', path: plannerPlanPath, text: '\nuse crate::write::A;', rule: 'rule 7', line: 2 },
     { name: 'the writer in plan.rt', path: plannerPlanModulePath, text: 'use crate::write::A;', rule: 'rule 7', line: 1 },
@@ -146,13 +153,19 @@ describe('findRuleBreaches of a source file', () =>
       { name: 'one in a list of its own', text: 'use rattlebell__sqlite_vm::{Affinity, {Condition}};', line: 1 },
       { name: 'one by its full path', text: 'struct A(\nrattlebell__sqlite_vm::Program);', line: 2 },
       { name: 'a longer name than one allowed', text: 'use rattlebell__sqlite_vm::Comparisons;', line: 1 },
-      { name: 'every name of the machine', text: 'use rattlebell__sqlite_vm::*;', line: 1 },
     ].map((testCase) => ({ ...testCase, path: plannerPlanPath, rule: 'rule 7' })),
     { name: 'an unknown module', path: plannerUnknownPath, text: 'use crate::error::A;', rule: 'rule 7', line: 1 },
     { name: 'a wrong edge in core', path: searchSettingsPath, text: 'use crate::core::query::A;', rule: 'rule 7', line: 1 },
     { name: 'a list of core modules', path: searchQueryPath, text: 'use crate::core::{store::A};', rule: 'rule 7', line: 1 },
     { name: 'super below core', path: searchQueryPath, text: 'use super::A;', rule: 'rule 7', line: 1 },
     { name: 'an unknown core module', path: searchUnknownPath, text: 'fn a() {}', rule: 'rule 7', line: 1 },
+    ...[
+      { name: 'a public module that the documents show', text: 'mod error;\npub mod core;', line: 2 },
+      { name: 'a dialect in a root', text: '//! Files.\n#![dialect(Rust)]\nmod error;', line: 2 },
+      { name: 'a function in a root', text: 'mod error;\n\npub fn a() {}', line: 3 },
+      { name: 'a private use in a root', text: 'mod error;\nuse error::A;', line: 2 },
+      { name: 'a module with a body in a root', text: 'mod error {}', line: 1 },
+    ].map((testCase) => ({ ...testCase, path: rootPath, rule: 'rule 1' })),
   ];
 
   for (const testCase of refusedCases)
@@ -186,6 +199,21 @@ describe('findRuleBreaches of a source file', () =>
     { name: 'super and crate outside core', path: modulePath, text: 'use super::a;\nuse crate::b;' },
     { name: 'the core of std beside a sibling', path: modulePath, text: 'use rattlebell__a::{B, Score};\nuse core::cmp;' },
     { name: 'the core of a package in the tests', path: 'tests/a/src/lib.rt', text: 'use rattlebell__a::core::b;' },
+    {
+      name: 'a hidden module of a package in the tests',
+      path: 'tests/a/src/lib.rt',
+      text: 'use rattlebell__sqlite_fts5::storage::A;\nuse rattlebell__sqlite_fts5::{Fts5, storage::B};',
+    },
+    {
+      name: 'doc comments, mod lines, and pub use lines in a root, one of them over lines',
+      path: rootPath,
+      text: '//! Files.\n\nmod error;\nmod traits;\n\npub use error::A;\npub use traits::{\n    B,\n    C,\n};\n',
+    },
+    {
+      name: 'public modules that the documents hide',
+      path: rootPath,
+      text: '//! Files.\n\n#[doc(hidden)]\npub mod core;\nmod error;\n#[doc(hidden)]\npub mod plan;\n',
+    },
     { name: 'the trees where the schema is read', path: schemaReadingPath, text: 'use rattlebell__sqlite_btree::A;' },
     { name: 'the root of the planner', path: plannerRootPath, text: 'mod write;\npub use write::A;' },
     {
@@ -248,40 +276,26 @@ describe('isWrittenByBell', () =>
   });
 });
 
-describe('findRuleBreaches of a package root', () =>
+describe('findCycleBreaches', () =>
 {
-  it('accepts doc comments, mod lines, and pub use lines, one of them over lines', () =>
+  it('refuses a cycle through the name core with its path', () =>
   {
-    const root = '//! Files.\n\nmod error;\nmod traits;\n\npub use error::A;\npub use traits::{\n    B,\n    C,\n};\n';
+    const modules = { table: ['core'], 'core::store': [], 'core::query': ['core::store', 'plan'], plan: ['core'] };
 
-    assert.deepEqual(findRootBreaches(root), []);
+    assert.deepEqual(findCycleBreaches('sqlite_a', modules), [
+      'rule 7: scripts/rules/package-rules.mjs: the rows of sqlite_a in packageModules form the cycle ' +
+        'core::query -> plan -> core::query',
+    ]);
   });
 
-  it('accepts a public core that the documents hide', () =>
+  it('accepts a module that several rows name', () =>
   {
-    assert.deepEqual(findRootBreaches('//! Files.\n\n#[doc(hidden)]\npub mod core;\nmod error;\n'), []);
+    assert.deepEqual(findCycleBreaches('sqlite_a', { table: ['plan', 'error'], plan: ['error'], error: [] }), []);
   });
+});
 
-  const refusedCases = [
-    { name: 'a public core that the documents show', text: 'mod error;\npub mod core;', line: 2 },
-    { name: 'another public module', text: 'mod error;\n#[doc(hidden)]\npub mod traits;', line: 2 },
-    { name: 'a dialect', text: '//! Files.\n#![dialect(Rust)]\nmod error;', line: 2 },
-    { name: 'a function', text: 'mod error;\n\npub fn a() {}', line: 3 },
-    { name: 'a private use', text: 'mod error;\nuse error::A;', line: 2 },
-    { name: 'a module with a body', text: 'mod error {}', line: 1 },
-  ];
-
-  for (const testCase of refusedCases)
-  {
-    it(`refuses ${testCase.name}`, () =>
-    {
-      const breaches = findRootBreaches(testCase.text);
-
-      assert.equal(breaches.length, 1);
-      assert.ok(breaches[0].startsWith(`rule 1: packages/sqlite_vfs/src/lib.rt:${testCase.line}: `), breaches[0]);
-    });
-  }
-
+describe('findRuleBreaches of a manifest', () =>
+{
   it('refuses a package without a root', () =>
   {
     const breaches = findRuleBreaches({
@@ -290,12 +304,9 @@ describe('findRuleBreaches of a package root', () =>
       readme: readme,
     });
 
-    assert.deepEqual(breaches, ['rule 1: packages/sqlite_vfs/src/lib.rt: the root of the package does not exist']);
+    assert.deepEqual(breaches, [`rule 1: ${rootPath}: the root of the package does not exist`]);
   });
-});
 
-describe('findRuleBreaches of a manifest', () =>
-{
   const refusedCases = [
     { name: 'root', manifestKeys: { root: 'src/main.rt' }, rule: 'rule 1' },
     { name: 'unsafeDependencies', manifestKeys: { unsafeDependencies: { rattlebell__hex: {} } }, rule: 'rule 3' },
