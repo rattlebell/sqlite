@@ -1,0 +1,175 @@
+#![dialect(Rust)]
+
+//! Which rows match a query, and where: a `Query` runs over the index. The second half of `fts5_expr.c`.
+
+mod group;
+mod order;
+mod phrase_positions;
+mod places;
+mod term;
+mod tree;
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
+
+use crate::core::declaration::Detail;
+use crate::core::evaluation::order::RowOrder;
+use crate::core::evaluation::tree::{Opening, Tree};
+use crate::core::failure::Failure;
+use crate::core::index::term::matches::TermMatches;
+use crate::core::index::view::IndexView;
+use crate::core::position::Position;
+use crate::core::query::Query;
+use crate::core::store::IndexStore;
+
+pub use crate::core::evaluation::phrase_positions::{ColumnText, PhrasePositions, PhrasePositionsError};
+
+/// Which rows of a table a query runs over, and how. The default is every row in ascending order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RowScan {
+    /// The lowest rowid that counts.
+    pub lowest: i64,
+    /// The highest one. Below `lowest` it leaves no row.
+    pub highest: i64,
+    /// Whether the rows come from the highest one down. `bDesc`.
+    pub is_descending: bool,
+    /// Whether the caller will ask for the token at many places, so that a prefix notes them on its way over the index,
+    /// where it can. `bInsttoken`, `bInsttokenQuery`.
+    pub finds_instance_tokens: bool,
+}
+
+impl Default for RowScan {
+    fn default() -> RowScan {
+        RowScan { lowest: i64::MIN, highest: i64::MAX, is_descending: false, finds_instance_tokens: false }
+    }
+}
+
+/// A query on a row that it matches, or at its end. `Fts5Expr` while it runs.
+///
+/// It keeps no borrow: the store can change between two calls, as long as the segments it was begun on stay. Once they
+/// do not, begin again from the row it stands on. After a failure it is at its end.
+#[derive(Debug, Clone)]
+pub struct Matches {
+    query: Arc<Query>,
+    tree: Tree,
+    detail: Detail,
+    /// The last rowid that counts, in the order of the rows.
+    last: i64,
+}
+
+impl Matches {
+    /// Goes to the first row that matches. `sqlite3Fts5ExprFirst`.
+    ///
+    /// In a table with `tokendata`, whoever has something in `PendingTerms` writes it first, and loads the structure
+    /// again: a token is looked for in the segments alone. The rows of such a table come in ascending order whatever
+    /// `scan` says, which is why the plan of a scan of it offers no other.
+    pub fn begin(
+        store: &mut dyn IndexStore,
+        view: &IndexView<'_>,
+        query: &Arc<Query>,
+        scan: &RowScan,
+    ) -> Result<Matches, Failure> {
+        let detail = view.definition.detail;
+        let order = RowOrder { is_descending: scan.is_descending && !view.definition.has_token_data };
+        let (first, last) = if order.is_descending { (scan.highest, scan.lowest) } else { (scan.lowest, scan.highest) };
+        let mut tree = Tree::new(query, detail, order);
+        tree.open(store, &Opening { view, order, finds_instance_tokens: scan.finds_instance_tokens }, query)?;
+        if tree.row().is_some_and(|row| order.is_before(row.rowid, first)) {
+            tree.next(store, Some(first))?;
+        }
+        let mut matches = Matches { query: Arc::clone(query), tree, detail, last };
+        matches.go_to_match(store)?;
+        Ok(matches)
+    }
+
+    /// Goes to the next row that matches, and does nothing at the end. `sqlite3Fts5ExprNext`.
+    pub fn next(&mut self, store: &mut dyn IndexStore) -> Result<(), Failure> {
+        if self.tree.row().is_none() {
+            return Ok(());
+        }
+        let moved = self.tree.next(store, None).and_then(|()| self.go_to_match(store));
+        if moved.is_err() {
+            self.tree.end();
+        }
+        moved
+    }
+
+    /// Goes on from a row that is no match, and ends behind the last row that counts.
+    fn go_to_match(&mut self, store: &mut dyn IndexStore) -> Result<(), Failure> {
+        while self.tree.row().is_some_and(|row| !row.is_match) {
+            self.tree.next(store, None)?;
+        }
+        if self.tree.row().is_some_and(|row| self.tree.order().is_before(self.last, row.rowid)) {
+            self.tree.end();
+        }
+        Ok(())
+    }
+
+    /// The query it runs.
+    pub fn query(&self) -> &Arc<Query> {
+        &self.query
+    }
+
+    /// The row, or `None` at the end. `sqlite3Fts5ExprRowid`, `sqlite3Fts5ExprEof`.
+    pub fn rowid(&self) -> Option<i64> {
+        self.tree.row().map(|row| row.rowid)
+    }
+
+    /// The places of a phrase in the row, as a list for a `PositionReader`. It is empty for a phrase that the row has
+    /// not, or has where it does not count, such as too far from another one. With another detail than `detail=full` it
+    /// is empty too: `PhrasePositions` finds the places in the texts of the row then. `sqlite3Fts5ExprPoslist`.
+    pub fn positions(&self, phrase: usize) -> &[u8] {
+        if self.detail == Detail::Full { self.list_of(phrase) } else { &[] }
+    }
+
+    /// With `detail=column` the columns of the row that have a phrase, as a list whose offsets they are, and nothing
+    /// with another detail. `sqlite3Fts5ExprPhraseCollist`.
+    pub fn columns(&self, phrase: usize) -> &[u8] {
+        if self.detail == Detail::Columns { self.list_of(phrase) } else { &[] }
+    }
+
+    fn list_of(&self, phrase: usize) -> &[u8] {
+        self.tree.phrase_in_row(phrase).map_or(&[], |phrase| phrase.list())
+    }
+
+    /// The token of a row at a term of a phrase, where the phrase stands at `place`. It is that of the query, but for a
+    /// prefix and in a table with `tokendata`, whose tokens differ in what the query does not name. `None` stands for a
+    /// phrase or a term that the query does not have, and for a place without the token. `sqlite3Fts5ExprInstToken`.
+    ///
+    /// `rowid` need not be the row it stands on: it knows the tokens of each row it came to, also at its end, until
+    /// `forget_tokens`. Of a term with synonyms it asks for the first form alone, as SQLite does. With another detail
+    /// than `detail=full` it knows what `PhrasePositions` found for one row.
+    pub fn instance_token(
+        &mut self,
+        store: &mut dyn IndexStore,
+        view: &IndexView<'_>,
+        rowid: i64,
+        (phrase, term): (usize, usize),
+        place: Position,
+    ) -> Result<Option<&[u8]>, Failure> {
+        let Some(wanted) = self.query.phrases.get(phrase).and_then(|phrase| phrase.terms.get(term)) else {
+            return Ok(None);
+        };
+        if !view.definition.has_token_data && !wanted.is_prefix {
+            return Ok(Some(&wanted.token.text));
+        }
+        let Some(reader) = self.tree.term_mut(phrase, term).and_then(|term| term.form_mut(0)) else {
+            return Ok(None);
+        };
+        let place = Position { offset: place.offset.saturating_add(term as u32), ..place };
+        reader.token_at(store, view, rowid, place)
+    }
+
+    /// Forgets the tokens of the rows up to the one it stands on, so that they do not grow with every row of a table
+    /// with `tokendata`. A caller that sorts the rows needs them to the end. `sqlite3Fts5ExprClearTokens`, which takes
+    /// them from a reader that is ahead of the row too, so that SQLite gives no token there later.
+    pub fn forget_tokens(&mut self) {
+        let (current, order) = (self.rowid(), self.tree.order());
+        let is_ahead = |form: &TermMatches| {
+            current.zip(form.rowid()).is_some_and(|(current, rowid)| order.is_before(current, rowid))
+        };
+        self.tree.for_each_term(&mut |term| {
+            term.forms_mut().iter_mut().filter(|form| !is_ahead(form)).for_each(TermMatches::forget_tokens);
+        });
+    }
+}
