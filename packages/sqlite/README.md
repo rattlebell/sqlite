@@ -719,6 +719,28 @@ are held against `.backup`, `.restore`, and `.open --deserialize`. Either one is
 within a transaction and within a VACUUM, and both then read the same rows; and each refuses the other by the locks of
 SQLite. What this version refuses as `Unsupported` is left out.
 
+### The public tests of SQLite
+
+`scripts/run-public-tests.sh` runs the tests that SQLite publishes through a `Connection`: the records of
+[sqllogictest](https://sqlite.org/sqllogictest/), and the blocks of the `test/*.test` files of the source of SQLite that
+need nothing but SQL. Each run of CI takes 49 of the 622 files of sqllogictest, with one of each kind that is generated,
+and all 1,211 files of SQLite; `--long` takes the rest too. The `sqlite3` of the same release passes every record that is
+not left out.
+
+|             | sqllogictest | the files of SQLite |
+| ----------- | ------------ | ------------------- |
+| passed      | 271,309      | 11,267              |
+| unsupported | 52,052       | 6,946               |
+| failed      | 0            | 38                  |
+| left out    | 0            | 30,542              |
+
+- **Failed:** 22 belong to this package, 15 to `sqlite_planner`, and 1 to `sqlite_functions`. The lists in
+  `scripts/public-tests/known-failures/` name each one, and a run fails on any other.
+- **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, 7,603 stand behind one of those that may
+  have changed the database, 3,688 behind a change that is unsupported, and 59 behind one that failed. The other 2,175
+  compare a plan, use a second connection or file, or need what only the test program of SQLite has. A loop counts as
+  the tests that are written in it.
+
 ## What is not there yet
 
 What the planner refuses is `ErrorKind::Unsupported`, whose message names it. The README of
