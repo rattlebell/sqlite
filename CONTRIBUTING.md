@@ -72,9 +72,11 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    file of the package names `rattlebell__sqlite_btree`. `scripts/check.sh` holds that too.
 
    `sqlite_planner` does no IO at all, so what stands apart there is the choice of a plan from the program that carries
-   it out. `plannerModules` in `scripts/rules/package-rules.mjs` says for each module which others it may name, by paths
-   from `crate::` alone. Only `write` names what a program of `sqlite_vm` is made of: the other modules name nothing of
-   that package but the values that `plannerVmNames` lists there.
+   it out. Only `write` names what a program of `sqlite_vm` is made of: the other modules name nothing of that package
+   but the values that `plannerVmNames` in `scripts/rules/package-rules.mjs` lists.
+
+   In `sqlite_planner` and in `sqlite_fts5` each module names only the others that `packageModules` in that file lists
+   for it, by paths from `crate::` alone, and a new module gets a row there.
 
    The tests of a package are a crate of their own, so a package whose decisions they test writes `#[doc(hidden)]` and
    `pub mod core;` in its root. That module is no part of the API: the README of the package does not list it, and a
