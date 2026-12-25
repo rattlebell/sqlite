@@ -1,0 +1,339 @@
+#![dialect(Rust)]
+
+//! The parts of a query while it runs, each with the row it stands on.
+
+use std::cmp::Ordering;
+use std::ops::Range;
+
+use crate::core::declaration::Detail;
+use crate::core::evaluation::group::{Group, PhraseMatches};
+use crate::core::evaluation::order::RowOrder;
+use crate::core::evaluation::term::TermForms;
+use crate::core::failure::Failure;
+use crate::core::index::view::IndexView;
+use crate::core::query::{Query, QueryNode};
+use crate::core::store::IndexStore;
+
+/// The node of the whole query.
+const ROOT: usize = 0;
+
+/// What it takes to open the readers of a query.
+pub(crate) struct Opening<'a> {
+    pub(crate) view: &'a IndexView<'a>,
+    pub(crate) order: RowOrder,
+    pub(crate) finds_instance_tokens: bool,
+}
+
+/// The row a part of a query stands on. `iRowid`, `bNomatch`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Row {
+    pub(crate) rowid: i64,
+    /// Whether the row is a match of the part. One that is none is no end: the part has to be moved on from it.
+    pub(crate) is_match: bool,
+}
+
+/// The tree of a query beside the query itself. The parts of a node stand one behind the other, so a node names them by
+/// a range.
+#[derive(Debug, Clone)]
+pub(crate) struct Tree {
+    nodes: Vec<Node>,
+    /// Where each phrase of the query stands: its node, and its place in the group there. A phrase that no row can
+    /// match has none.
+    homes: Vec<Option<(usize, usize)>>,
+    order: RowOrder,
+}
+
+/// `Fts5ExprNode`.
+#[derive(Debug, Clone)]
+struct Node {
+    kind: NodeKind,
+    parts: Range<usize>,
+    /// `None` is the end. `bEof`.
+    row: Option<Row>,
+}
+
+#[derive(Debug, Clone)]
+enum NodeKind {
+    And,
+    Or,
+    Not,
+    Group(Group),
+    Nothing,
+}
+
+impl Tree {
+    /// The tree for a query, at its end until it is opened.
+    pub(crate) fn new(query: &Query, detail: Detail, order: RowOrder) -> Tree {
+        let mut sources = vec![&query.root];
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut homes = vec![None; query.phrases.len()];
+        while let Some(source) = sources.get(nodes.len()).copied() {
+            let first = sources.len();
+            let kind = match source {
+                QueryNode::And(parts) => {
+                    sources.extend(parts);
+                    NodeKind::And
+                }
+                QueryNode::Or(parts) => {
+                    sources.extend(parts);
+                    NodeKind::Or
+                }
+                QueryNode::Not(left, right) => {
+                    sources.extend([&**left, &**right]);
+                    NodeKind::Not
+                }
+                QueryNode::Near(group) => {
+                    for (place, number) in group.phrases.iter().enumerate() {
+                        homes[*number] = Some((nodes.len(), place));
+                    }
+                    NodeKind::Group(Group::new(group, detail))
+                }
+                QueryNode::Nothing => NodeKind::Nothing,
+            };
+            nodes.push(Node { kind, parts: first..sources.len(), row: None });
+        }
+        Tree { nodes, homes, order }
+    }
+
+    /// The order of the rows.
+    pub(crate) fn order(&self) -> RowOrder {
+        self.order
+    }
+
+    /// The row of the whole query.
+    pub(crate) fn row(&self) -> Option<Row> {
+        self.nodes[ROOT].row
+    }
+
+    /// Goes to the first row of the query, which need not be a match.
+    pub(crate) fn open(
+        &mut self,
+        store: &mut dyn IndexStore,
+        opening: &Opening<'_>,
+        query: &Query,
+    ) -> Result<(), Failure> {
+        self.open_node(store, opening, query, ROOT)
+    }
+
+    /// Goes to the next row of the query, or to the first one at or behind `from`, but at least to the next one. It
+    /// need not be a match.
+    pub(crate) fn next(&mut self, store: &mut dyn IndexStore, from: Option<i64>) -> Result<(), Failure> {
+        self.next_of(store, ROOT, from)
+    }
+
+    /// Ends the query, so that no phrase has a place any more.
+    pub(crate) fn end(&mut self) {
+        self.end_node(ROOT);
+    }
+
+    /// A phrase, where the row of the query has it. One whose part stands on another row has its places there. The
+    /// condition of `sqlite3Fts5ExprPoslist`.
+    pub(crate) fn phrase_in_row(&self, number: usize) -> Option<&PhraseMatches> {
+        let (node, place) = (*self.homes.get(number)?)?;
+        let Node { kind: NodeKind::Group(group), row, .. } = &self.nodes[node] else { return None };
+        let is_in_row = row.zip(self.row()).is_some_and(|(row, of_query)| row.rowid == of_query.rowid);
+        group.phrases().get(place).filter(|phrase| is_in_row && phrase.is_found())
+    }
+
+    /// A term of a phrase, where it was opened.
+    pub(crate) fn term_mut(&mut self, phrase: usize, term: usize) -> Option<&mut TermForms> {
+        let (node, place) = (*self.homes.get(phrase)?)?;
+        let NodeKind::Group(group) = &mut self.nodes[node].kind else { return None };
+        group.phrases_mut().get_mut(place)?.terms_mut().get_mut(term)
+    }
+
+    /// Calls `visit` with each term that was opened.
+    pub(crate) fn for_each_term(&mut self, visit: &mut dyn FnMut(&mut TermForms)) {
+        for node in &mut self.nodes {
+            if let NodeKind::Group(group) = &mut node.kind {
+                group.phrases_mut().iter_mut().flat_map(PhraseMatches::terms_mut).for_each(&mut *visit);
+            }
+        }
+    }
+
+    fn parts(&self, node: usize) -> Range<usize> {
+        self.nodes[node].parts.clone()
+    }
+
+    fn rowid_of(&self, node: usize) -> Option<i64> {
+        self.nodes[node].row.map(|row| row.rowid)
+    }
+
+    fn is_before(&self, node: usize, rowid: i64) -> bool {
+        self.rowid_of(node).is_some_and(|current| self.order.is_before(current, rowid))
+    }
+
+    /// `fts5ExprNodeFirst`.
+    fn open_node(
+        &mut self,
+        store: &mut dyn IndexStore,
+        opening: &Opening<'_>,
+        query: &Query,
+        node: usize,
+    ) -> Result<(), Failure> {
+        if let NodeKind::Group(group) = &mut self.nodes[node].kind {
+            self.nodes[node].row = group.open(store, opening, query)?;
+            return Ok(());
+        }
+        for part in self.parts(node) {
+            self.open_node(store, opening, query, part)?;
+        }
+        match self.nodes[node].kind {
+            NodeKind::And => {
+                let first = self.rowid_of(self.parts(node).start);
+                match first {
+                    Some(first) if self.parts(node).all(|part| self.nodes[part].row.is_some()) => {
+                        self.settle_and(store, node, first)
+                    }
+                    _ => {
+                        self.end_node(node);
+                        Ok(())
+                    }
+                }
+            }
+            NodeKind::Or => {
+                self.settle_or(node);
+                Ok(())
+            }
+            NodeKind::Not => self.settle_not(store, node),
+            NodeKind::Group(_) | NodeKind::Nothing => Ok(()),
+        }
+    }
+
+    /// Moves a node that is not at its end. `fts5ExprNodeNext`.
+    fn next_of(&mut self, store: &mut dyn IndexStore, node: usize, from: Option<i64>) -> Result<(), Failure> {
+        let order = self.order;
+        let parts = self.parts(node);
+        match &mut self.nodes[node].kind {
+            NodeKind::Group(group) => {
+                self.nodes[node].row = group.next(store, order, from)?;
+                Ok(())
+            }
+            NodeKind::And => {
+                // `fts5ExprNodeNext_AND`. The row it leaves is where it goes on, so that damage leads it back no
+                // further than that.
+                let Some(rowid) = self.rowid_of(node) else { return Ok(()) };
+                self.next_of(store, parts.start, from)?;
+                self.settle_and(store, node, rowid)
+            }
+            NodeKind::Or => {
+                // `fts5ExprNodeNext_OR`.
+                let current = self.rowid_of(node);
+                for part in parts {
+                    let is_on_row = current.is_some() && self.rowid_of(part) == current;
+                    if is_on_row || from.is_some_and(|from| self.is_before(part, from)) {
+                        self.next_of(store, part, from)?;
+                    }
+                }
+                self.settle_or(node);
+                Ok(())
+            }
+            NodeKind::Not => {
+                // `fts5ExprNodeNext_NOT`.
+                self.next_of(store, parts.start, from)?;
+                self.settle_not(store, node)
+            }
+            NodeKind::Nothing => Ok(()),
+        }
+    }
+
+    /// Moves the parts until all stand on one row, at `rowid` or behind it. Where one is no match there, neither is
+    /// the row, and no phrase of it keeps places that an OR above would show. `fts5ExprNodeTest_AND`.
+    fn settle_and(&mut self, store: &mut dyn IndexStore, node: usize, mut rowid: i64) -> Result<(), Failure> {
+        let is_match = loop {
+            let (mut is_match, mut is_together) = (true, true);
+            for part in self.parts(node) {
+                if self.is_before(part, rowid) {
+                    self.next_of(store, part, Some(rowid))?;
+                }
+                let Some(row) = self.nodes[part].row else {
+                    self.end_node(node);
+                    return Ok(());
+                };
+                if row.rowid != rowid {
+                    is_together = false;
+                    rowid = row.rowid;
+                }
+                is_match &= row.is_match;
+            }
+            if is_together {
+                break is_match;
+            }
+        };
+        self.nodes[node].row = Some(Row { rowid, is_match });
+        if !is_match && node != ROOT {
+            self.clear_at(node, rowid);
+        }
+        Ok(())
+    }
+
+    /// Takes the first row of a part, and of several on one row a part that matches. `fts5ExprNodeTest_OR`,
+    /// `fts5NodeCompare`.
+    fn settle_or(&mut self, node: usize) {
+        let mut first: Option<Row> = None;
+        for row in self.parts(node).filter_map(|part| self.nodes[part].row) {
+            let is_better = first.is_none_or(|first| match self.order.compare(row.rowid, first.rowid) {
+                Ordering::Less => true,
+                Ordering::Equal => row.is_match,
+                Ordering::Greater => false,
+            });
+            if is_better {
+                first = Some(row);
+            }
+        }
+        self.nodes[node].row = first;
+    }
+
+    /// Moves the left part on while the right one matches the same row. At the end the right one keeps no places,
+    /// since nothing moves it any more. `fts5ExprNodeTest_NOT`.
+    fn settle_not(&mut self, store: &mut dyn IndexStore, node: usize) -> Result<(), Failure> {
+        let left = self.parts(node).start;
+        let right = left + 1;
+        while let Some(rowid) = self.rowid_of(left) {
+            if self.is_before(right, rowid) {
+                self.next_of(store, right, Some(rowid))?;
+            }
+            if self.nodes[right].row != Some(Row { rowid, is_match: true }) {
+                break;
+            }
+            self.next_of(store, left, None)?;
+        }
+        self.nodes[node].row = self.nodes[left].row;
+        if self.nodes[node].row.is_none() {
+            self.clear(right);
+        }
+        Ok(())
+    }
+
+    /// `fts5ExprSetEof`.
+    fn end_node(&mut self, node: usize) {
+        self.nodes[node].row = None;
+        for part in self.parts(node) {
+            self.end_node(part);
+        }
+    }
+
+    /// Empties the lists of every phrase below a node. `fts5ExprNodeZeroPoslist`.
+    fn clear(&mut self, node: usize) {
+        if let NodeKind::Group(group) = &mut self.nodes[node].kind {
+            group.clear();
+        }
+        for part in self.parts(node) {
+            self.clear(part);
+        }
+    }
+
+    /// The same for the parts that stand on a row: what the others hold belongs to rows that are still to come.
+    /// `fts5ExprNodeZeroPoslistAt`.
+    fn clear_at(&mut self, node: usize, rowid: i64) {
+        if self.rowid_of(node) != Some(rowid) {
+            return;
+        }
+        if let NodeKind::Group(group) = &mut self.nodes[node].kind {
+            group.clear();
+        }
+        for part in self.parts(node) {
+            self.clear_at(part, rowid);
+        }
+    }
+}

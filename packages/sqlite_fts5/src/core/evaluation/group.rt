@@ -1,0 +1,216 @@
+#![dialect(Rust)]
+
+//! The rows of phrases that stand near each other, and of one phrase alone.
+
+use std::borrow::Cow;
+
+use crate::core::declaration::Detail;
+use crate::core::evaluation::order::RowOrder;
+use crate::core::evaluation::places::{find_near, find_phrase, PhraseList};
+use crate::core::evaluation::term::TermForms;
+use crate::core::evaluation::tree::{Opening, Row};
+use crate::core::failure::Failure;
+use crate::core::query::{NearGroup, Phrase, Query};
+use crate::core::store::IndexStore;
+
+/// The phrases of a `NearGroup` while a query runs. A node of `FTS5_STRING` or `FTS5_TERM` with its `Fts5ExprNearset`.
+#[derive(Debug, Clone)]
+pub(crate) struct Group {
+    phrases: Vec<PhraseMatches>,
+    distance: u32,
+    detail: Detail,
+}
+
+/// A phrase with its places in the row of its group. `Fts5ExprPhrase`.
+#[derive(Debug, Clone)]
+pub(crate) struct PhraseMatches {
+    /// The number of the phrase in its query.
+    number: usize,
+    /// Its terms, as far as they were opened: a group ends at the first one that no row has.
+    terms: Vec<TermForms>,
+    /// Whether its first token has to be that of a column.
+    is_first: bool,
+    places: Places,
+    list: Vec<u8>,
+}
+
+/// Where the list of a phrase stands. `poslist`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Places {
+    /// The row does not have the phrase, or its list was emptied.
+    Nowhere,
+    /// The reader of its one term has the list.
+    OfReader,
+    /// It stands in `list`.
+    Found,
+}
+
+impl Group {
+    /// A group whose terms are not looked for yet.
+    pub(crate) fn new(group: &NearGroup, detail: Detail) -> Group {
+        let phrase = |number: &usize| PhraseMatches {
+            number: *number,
+            terms: Vec::new(),
+            is_first: false,
+            places: Places::Nowhere,
+            list: Vec::new(),
+        };
+        Group { phrases: group.phrases.iter().map(phrase).collect(), distance: group.distance, detail }
+    }
+
+    /// Opens the terms and goes to the first row that has them all. It opens none behind one that no row has.
+    /// `fts5ExprNearInitAll`.
+    pub(crate) fn open(
+        &mut self,
+        store: &mut dyn IndexStore,
+        opening: &Opening<'_>,
+        query: &Query,
+    ) -> Result<Option<Row>, Failure> {
+        for phrase in &mut self.phrases {
+            let Phrase { terms, columns } = &query.phrases[phrase.number];
+            phrase.is_first = terms.first().is_some_and(|term| term.is_first);
+            for term in terms {
+                let forms = TermForms::open(store, opening, term, columns.as_ref())?;
+                let has_row = forms.rowid(opening.order).is_some();
+                phrase.terms.push(forms);
+                if !has_row {
+                    return Ok(None);
+                }
+            }
+            if phrase.terms.is_empty() {
+                return Ok(None);
+            }
+        }
+        self.settle(store, opening.order)
+    }
+
+    /// Goes on from its row, or to the first one at or behind `from`, but at least to the next one.
+    /// `fts5ExprNodeNext_STRING`, `fts5ExprNodeNext_TERM`.
+    pub(crate) fn next(
+        &mut self,
+        store: &mut dyn IndexStore,
+        order: RowOrder,
+        from: Option<i64>,
+    ) -> Result<Option<Row>, Failure> {
+        if let Some(first) = self.phrases.first_mut().and_then(|phrase| phrase.terms.first_mut()) {
+            first.next(store, order, from)?;
+        }
+        self.settle(store, order)
+    }
+
+    /// Moves the terms until all stand on one row, and looks whether that has the phrases. `None` is the end.
+    /// `fts5ExprNodeTest_STRING`, `fts5ExprNodeTest_TERM`.
+    fn settle(&mut self, store: &mut dyn IndexStore, order: RowOrder) -> Result<Option<Row>, Failure> {
+        let first = self.phrases.first().and_then(|phrase| phrase.terms.first());
+        let Some(mut rowid) = first.and_then(|term| term.rowid(order)) else { return Ok(None) };
+        loop {
+            let mut is_together = true;
+            for term in self.phrases.iter_mut().flat_map(|phrase| &mut phrase.terms) {
+                if term.rowid(order) == Some(rowid) {
+                    continue;
+                }
+                is_together = false;
+                term.advance_to(store, order, rowid)?;
+                let Some(reached) = term.rowid(order) else { return Ok(None) };
+                rowid = reached;
+            }
+            if is_together {
+                break;
+            }
+        }
+        let is_match = self.find_places(rowid);
+        if !is_match {
+            self.clear();
+        }
+        Ok(Some(Row { rowid, is_match }))
+    }
+
+    /// Whether the row has every phrase, near enough to the others. `fts5ExprNearTest`.
+    fn find_places(&mut self, rowid: i64) -> bool {
+        let detail = self.detail;
+        if !self.phrases.iter_mut().all(|phrase| phrase.find_places(rowid, detail)) {
+            return false;
+        }
+        if self.phrases.len() == 1 {
+            return true;
+        }
+        let lists: Vec<PhraseList<'_>> = self
+            .phrases
+            .iter()
+            .map(|phrase| PhraseList { list: phrase.list(), length: phrase.terms.len() })
+            .collect();
+        let kept = find_near(&lists, self.distance);
+        let is_match = kept.first().is_some_and(|list| !list.is_empty());
+        for (phrase, list) in self.phrases.iter_mut().zip(kept) {
+            phrase.list = list;
+            phrase.places = Places::Found;
+        }
+        is_match
+    }
+
+    /// Empties the lists of its phrases. The leaf of `fts5ExprNodeZeroPoslist`.
+    pub(crate) fn clear(&mut self) {
+        self.phrases.iter_mut().for_each(|phrase| phrase.places = Places::Nowhere);
+    }
+
+    /// Its phrases.
+    pub(crate) fn phrases(&self) -> &[PhraseMatches] {
+        &self.phrases
+    }
+
+    /// The same, to come to the readers.
+    pub(crate) fn phrases_mut(&mut self) -> &mut [PhraseMatches] {
+        &mut self.phrases
+    }
+}
+
+impl PhraseMatches {
+    /// Looks for the phrase in the row that its terms stand on.
+    fn find_places(&mut self, rowid: i64, detail: Detail) -> bool {
+        let is_plain = matches!(self.terms.as_slice(), [term] if term.is_alone()) && !self.is_first;
+        self.places = Places::OfReader;
+        if !is_plain {
+            self.places = Places::Found;
+            self.list.clear();
+            let lists: Vec<Cow<'_, [u8]>> = self.terms.iter().map(|term| term.list(rowid)).collect();
+            match detail {
+                Detail::Full => find_phrase(lists.iter().map(|list| &list[..]), self.is_first, &mut self.list),
+                // A phrase is one term there.
+                Detail::Columns => lists.iter().for_each(|list| self.list.extend_from_slice(list)),
+                Detail::None => {}
+            }
+        }
+        let is_found = match detail {
+            Detail::None => self.terms.iter().any(|term| term.is_on(rowid)),
+            Detail::Full | Detail::Columns => !self.list().is_empty(),
+        };
+        if !is_found {
+            self.places = Places::Nowhere;
+        }
+        is_found
+    }
+
+    /// The number of the phrase in its query.
+    pub(crate) fn number(&self) -> usize {
+        self.number
+    }
+
+    /// Whether the row of the group has the phrase, as far as its list was not emptied.
+    pub(crate) fn is_found(&self) -> bool {
+        self.places != Places::Nowhere
+    }
+
+    /// Its places in the row of the group, with `detail=column` its columns, and nothing with `detail=none`.
+    pub(crate) fn list(&self) -> &[u8] {
+        match self.places {
+            Places::Nowhere => &[],
+            Places::OfReader => self.terms.first().and_then(|term| term.form(0)).map_or(&[], |form| form.list()),
+            Places::Found => &self.list,
+        }
+    }
+
+    /// Its terms that were opened.
+    pub(crate) fn terms_mut(&mut self) -> &mut [TermForms] {
+        &mut self.terms
+    }
+}
