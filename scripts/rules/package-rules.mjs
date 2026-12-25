@@ -343,11 +343,11 @@ const rootPathPattern = /^packages\/(?<packageName>[^/]+)\/src\/lib\.rt$/u;
 
 const hiddenModulePattern = /#\[doc\(hidden\)\]\s*pub\s+mod\s+(?<moduleName>\w+)\s*;/gu;
 
-// A path into a hidden public module, such a module in a list, and another name for the crate, below which the module
-// would not be found.
+// A path into a hidden public module, such a module in a list, and a glob or another name for the crate, behind which
+// the module would not be found.
 const buildHiddenModuleReachSource = (packageNameSource, moduleNames) =>
 {
-  const name = `(?:${moduleNames.join('|')})\\b`;
+  const name = `(?:\\*|(?:${moduleNames.join('|')})\\b)`;
 
   return `${packageNameSource}\\b\\s*(?:as\\b|::\\s*(?:${name}|\\{(?:[^;]*?[\\s,{])?(?:${name}|self\\s+as\\b)))`;
 };
