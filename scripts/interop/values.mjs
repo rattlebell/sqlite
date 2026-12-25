@@ -17,13 +17,64 @@ export const decodeText = (word, encoding) =>
   return (encoding === 'UTF-16be' ? bytes.swap16() : bytes).toString(encoding === 'UTF-8' ? 'utf8' : 'utf16le');
 };
 
+// The bits that the lead byte of a character of UTF-8 gives, as sqlite3Utf8Trans1 in utf.c has them.
+const readLeadBits = (lead) =>
+{
+  const mask = [[0xe0, 0x1f], [0xf0, 0x0f], [0xf8, 0x07], [0xfc, 0x03]].find(([end]) => lead < end)?.[1];
+
+  return mask === undefined ? Number(lead === 0xfd) : lead & mask;
+};
+
+// UTF-8 as sqlite3VdbeMemTranslate in utf.c reads it, which makes something else of a cut character than Node does: a lead
+// byte takes every byte behind it that goes on with a character, and such a byte alone is a character.
+const decodeUtf8AsSqlite = (bytes) =>
+{
+  const units = [];
+
+  for (let i = 0; i < bytes.length; )
+  {
+    const lead = bytes[i];
+    let code = lead < 0xc0 ? lead : readLeadBits(lead);
+    i += 1;
+
+    while (lead >= 0xc0 && i < bytes.length && (bytes[i] & 0xc0) === 0x80)
+    {
+      code = ((code << 6) | (bytes[i] & 0x3f)) >>> 0;
+      i += 1;
+    }
+
+    if (lead >= 0xc0 && (code < 0x80 || (code >= 0xd800 && code < 0xe000)))
+    {
+      code = 0xfffd;
+    }
+
+    if (code <= 0xffff)
+    {
+      units.push(code);
+    }
+    else
+    {
+      units.push(0xd800 | (((code - 0x10000) >>> 10) & 0x3ff), 0xdc00 | (code & 0x3ff));
+    }
+  }
+
+  return units.map((unit) => String.fromCharCode(unit)).join('');
+};
+
 // The word of a text in another encoding, or the word itself of any other value. Where the encodings are the same, the
 // bytes stay as they are, also those that are no whole text.
 export const recodeWord = (word, encoding, newEncoding) =>
 {
-  return encoding === newEncoding || !word.startsWith('t:')
-    ? word
-    : encodeText(decodeText(word, encoding), newEncoding);
+  if (encoding === newEncoding || !word.startsWith('t:'))
+  {
+    return word;
+  }
+
+  const text = encoding === 'UTF-8'
+    ? decodeUtf8AsSqlite(Buffer.from(toHex(word), 'hex'))
+    : decodeText(word, encoding);
+
+  return encodeText(text, newEncoding);
 };
 
 // A row of words, parted by commas, as a reader wants to see it. Only a real and a blob keep their type.
