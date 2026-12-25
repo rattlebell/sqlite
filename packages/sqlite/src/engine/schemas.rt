@@ -1,0 +1,300 @@
+#![dialect(Rust)]
+
+//! When the schema of a database is read anew, and the read.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::lang::rust::native::sync::Mutex;
+use std::lang::rust::native::{Eq, Ord, PartialEq, PartialOrd};
+use std::mem::size_of;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{SchemaFormat, TextEncoding, Value, ValueRef};
+use rattlebell__sqlite_planner::DatabaseStatistics;
+use rattlebell__sqlite_schema::{DatabaseSchema, OpenDatabase, SchemaHeader, SchemaRow};
+use rattlebell__sqlite_vm::{CallError, DatabaseId, Row, VmError};
+
+use crate::engine::deep_stack::{on_deep_stack, DeepStack};
+use crate::engine::modules::ModuleView;
+use crate::engine::own_programs::{header_of, header_program, schema_program, schema_row_of, RunProgram};
+use crate::engine::state::{CompileFailure, CompilerState, SharedState, TextOrigin};
+use crate::flags::Flag;
+
+const ENCODINGS: [TextEncoding; 3] = [TextEncoding::Utf8, TextEncoding::Utf16Le, TextEncoding::Utf16Be];
+
+/// How much of a schema SQLite would read in the place of this package, which always reads all of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SchemaReading {
+    /// The rows that an own CREATE or DROP made, `OP_ParseSchema` with a condition in `vdbe.c`.
+    NewRows,
+    /// All of it, `sqlite3InitOne` in `prepare.c`: with the first use, behind an ALTER TABLE, a rollback, and a change
+    /// of another connection.
+    Whole,
+}
+
+/// The schemas of a connection in its state, and which of them are old.
+pub(crate) struct Schemas {
+    state: SharedState,
+    known: Mutex<KnownSchemas>,
+}
+
+/// What the state does not say of the schemas in it.
+struct KnownSchemas {
+    /// Those that may be other ones by now, whatever their cookies say.
+    old: BTreeMap<DatabaseId, SchemaReading>,
+    /// Those that were read and whose statistics were not.
+    without_statistics: BTreeSet<DatabaseId>,
+}
+
+/// The rows of a schema as they are stored.
+struct StoredSchema {
+    header: SchemaHeader,
+    rows: Vec<SchemaRow>,
+}
+
+/// The bytes that the rows of one read may take.
+pub(crate) struct RowBudget {
+    left: usize,
+}
+
+impl Schemas {
+    /// For a connection that has read none yet. The temporary database is empty, so there is nothing to read of it.
+    pub(crate) fn new(state: CompilerState) -> Schemas {
+        let old = BTreeMap::from([(DatabaseId::MAIN, SchemaReading::Whole)]);
+        let known = KnownSchemas { old, without_statistics: BTreeSet::new() };
+        Schemas { state: SharedState::new(state), known: Mutex::new(known) }
+    }
+
+    /// The state that has them.
+    pub(crate) fn state(&self) -> &SharedState {
+        &self.state
+    }
+
+    /// Takes note that these have to be read before the next text is compiled.
+    pub(crate) fn note_old(&self, databases: impl IntoIterator<Item = DatabaseId>, reading: SchemaReading) {
+        let mut known = self.known.lock();
+        for database in databases {
+            let noted = known.old.get(&database).copied().unwrap_or(reading);
+            known.old.insert(database, noted.max(reading));
+        }
+    }
+
+    /// The same for every database.
+    pub(crate) fn note_all_old(&self) {
+        self.note_old(self.databases(), SchemaReading::Whole);
+    }
+
+    /// Whether one of them has to be read before a text is compiled.
+    pub(crate) fn has_old(&self) -> bool {
+        !self.known.lock().old.is_empty()
+    }
+
+    /// The databases that the state knows.
+    pub(crate) fn databases(&self) -> Vec<DatabaseId> {
+        self.state.get().catalog.databases().map(|(database, _)| database).collect()
+    }
+
+    /// Reads every schema that is noted as old. One that cannot be read stays as it is and stays noted, so the next
+    /// text tries again. The first failure is the answer.
+    pub(crate) fn read_old(&self, runner: &mut dyn RunProgram) -> Result<(), CompileFailure> {
+        let old: Vec<(DatabaseId, SchemaReading)> =
+            self.known.lock().old.iter().map(|(database, reading)| (*database, *reading)).collect();
+        let mut answer = Ok(());
+        for (database, reading) in old {
+            let read = self.read(database, reading, runner);
+            answer = answer.and(read);
+        }
+        answer
+    }
+
+    /// Reads those of `databases` whose cookie is not the one that the state has, and answers whether there was one. In
+    /// a transaction begun by hand every database stays locked for reading behind that, where SQLite gives the lock
+    /// back. One behind the lock of another connection stays noted: a statement that names it fails for that by itself.
+    pub(crate) fn read_outdated(
+        &self,
+        databases: impl IntoIterator<Item = DatabaseId>,
+        runner: &mut dyn RunProgram,
+    ) -> Result<bool, CompileFailure> {
+        let state = self.state.get();
+        let mut is_any_outdated = false;
+        for database in databases {
+            if !is_outdated(&state, database, runner)? {
+                continue;
+            }
+            is_any_outdated = true;
+            self.note_old([database], SchemaReading::Whole);
+            match self.read(database, SchemaReading::Whole, runner) {
+                Err(failure) if !failure.is_busy() => return Err(failure),
+                _ => (),
+            }
+        }
+        Ok(is_any_outdated)
+    }
+
+    /// The schemas whose statistics are still to be read. No later call names them again: a plan without statistics
+    /// gives the same rows, so a failure to read them is none.
+    pub(crate) fn take_without_statistics(&self) -> Vec<Arc<DatabaseSchema>> {
+        let databases = std::mem::take(&mut self.known.lock().without_statistics);
+        let state = self.state.get();
+        databases.into_iter().filter_map(|database| state.catalog.schema(database).cloned()).collect()
+    }
+
+    /// Puts what ANALYZE wrote into a database into the state.
+    pub(crate) fn take_statistics(&self, statistics: DatabaseStatistics) {
+        self.state.replace(|state| state.statistics.replace(statistics));
+    }
+
+    /// Reads the schema of one database, in the transaction that is open or in one of its own.
+    fn read(
+        &self,
+        database: DatabaseId,
+        reading: SchemaReading,
+        runner: &mut dyn RunProgram,
+    ) -> Result<(), CompileFailure> {
+        let state = self.state.get();
+        let Some(known) = state.catalog.schema(database) else {
+            self.known.lock().old.remove(&database);
+            return Ok(());
+        };
+        let opened = OpenDatabase { id: database, name: known.name().clone(), access: known.access() };
+        let stored = fetch_schema(&state, database, runner)?;
+        let header = stored.header;
+        let read = on_deep_stack(|deep| parse_schema(&state, opened, stored, deep)).ok_or(CompileFailure::NoStack)??;
+        self.state.replace(|state| take_schema(state, read, header, reading));
+        let mut known = self.known.lock();
+        known.old.remove(&database);
+        known.without_statistics.insert(database);
+        Ok(())
+    }
+}
+
+impl RowBudget {
+    /// What `Limits::schema_bytes` leaves to the rows of one database.
+    pub(crate) fn of(state: &CompilerState) -> RowBudget {
+        RowBudget { left: state.limits.schema_bytes }
+    }
+
+    /// Counts a row, with what each of its values takes beside its bytes.
+    pub(crate) fn spend(&mut self, row: Row<'_>) -> Result<(), CallError> {
+        let values = (0..row.column_count()).filter_map(|column| row.get(column));
+        let bytes = values.map(|value| size_of::<Value>().saturating_add(length_of(value)));
+        let taken = bytes.fold(0, usize::saturating_add);
+        self.left = self.left.checked_sub(taken).ok_or_else(|| CallError {
+            error: VmError::TooLong,
+            text: Some(String::from("the schema has more bytes than the limit")),
+        })?;
+        Ok(())
+    }
+}
+
+fn length_of(value: ValueRef<'_>) -> usize {
+    match value {
+        ValueRef::Null | ValueRef::Integer(_) | ValueRef::Real(_) => 0,
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.len(),
+    }
+}
+
+/// Whether a database has another cookie than its schema in the state. One that cannot be read counts as not outdated.
+/// This connection changed nothing there then, and a statement that names it fails for that by itself.
+fn is_outdated(
+    state: &CompilerState,
+    database: DatabaseId,
+    runner: &mut dyn RunProgram,
+) -> Result<bool, CompileFailure> {
+    let program = header_program(state.encoding, database)?;
+    let mut cookie = None;
+    let ran = runner.run(program, &mut |row| {
+        cookie = header_of(row, state.encoding).map(|header| header.cookie);
+        Ok(())
+    });
+    let (Some(cookie), Some(schema)) = (cookie, state.catalog.schema(database)) else {
+        // Another connection put a database of another encoding there.
+        let has_other_encoding = matches!(ran, Err(CallError { error: VmError::EncodingDiffers, .. }));
+        return Ok(has_other_encoding && database == DatabaseId::MAIN);
+    };
+    Ok(!schema.is_current(cookie))
+}
+
+/// The rows of the schema of a database. The main one says which encoding all of them have, so it is tried in each.
+fn fetch_schema(
+    state: &CompilerState,
+    database: DatabaseId,
+    runner: &mut dyn RunProgram,
+) -> Result<StoredSchema, CompileFailure> {
+    let fetched = fetch_schema_in(state.encoding, state, database, runner)?;
+    if let Some(stored) = fetched {
+        return Ok(stored);
+    }
+    let others = ENCODINGS.into_iter().filter(|encoding| database == DatabaseId::MAIN && *encoding != state.encoding);
+    for encoding in others {
+        if let Some(stored) = fetch_schema_in(encoding, state, database, runner)? {
+            return Ok(stored);
+        }
+    }
+    Err(CompileFailure::NotRun(VmError::EncodingDiffers.into()))
+}
+
+/// The same in one encoding, or `None` where the database has another one.
+fn fetch_schema_in(
+    encoding: TextEncoding,
+    state: &CompilerState,
+    database: DatabaseId,
+    runner: &mut dyn RunProgram,
+) -> Result<Option<StoredSchema>, CompileFailure> {
+    let is_within_statement = runner.is_within_statement();
+    let (mut header, mut rows, mut budget) = (None, Vec::new(), RowBudget::of(state));
+    let ran = runner.run(schema_program(encoding, database)?, &mut |row| {
+        if header.is_none() {
+            header = Some(header_of(row, encoding).ok_or(VmError::DamagedSchema)?);
+            return Ok(());
+        }
+        budget.spend(row)?;
+        // A `CREATE TABLE … AS SELECT` around the text has reserved the row of its table and not written it yet.
+        if !(is_within_statement && is_reserved(row)) {
+            rows.push(schema_row_of(row, encoding).ok_or(VmError::DamagedSchema)?);
+        }
+        Ok(())
+    });
+    match ran {
+        Err(error) if error.error == VmError::EncodingDiffers => Ok(None),
+        Err(error) => Err(CompileFailure::NotRun(error)),
+        Ok(()) => {
+            let header = header.ok_or(CompileFailure::NotRun(VmError::DamagedSchema.into()))?;
+            Ok(Some(StoredSchema { header, rows }))
+        }
+    }
+}
+
+/// Whether every column behind the rowid is NULL.
+fn is_reserved(row: Row<'_>) -> bool {
+    (1..row.column_count()).all(|column| matches!(row.get(column), Some(ValueRef::Null)))
+}
+
+/// The schema that the rows make. Each holds a text of SQL, which can be as deep as a statement.
+fn parse_schema(
+    state: &CompilerState,
+    opened: OpenDatabase,
+    stored: StoredSchema,
+    _: &DeepStack,
+) -> Result<Arc<DatabaseSchema>, CompileFailure> {
+    let refused = BTreeSet::new();
+    let modules = ModuleView::new(&state.modules, &refused);
+    let environment = state.environment(TextOrigin::Connection, &modules);
+    let schema = DatabaseSchema::from_rows(opened, stored.rows, stored.header, &environment);
+    Ok(Arc::new(schema.map_err(|error| CompileFailure::Refused(error.into()))?))
+}
+
+/// Puts a schema that was read into the state, with what the read of the whole main one does to the settings.
+fn take_schema(state: &mut CompilerState, read: Arc<DatabaseSchema>, header: SchemaHeader, reading: SchemaReading) {
+    let (database, name) = (read.database(), read.name().clone());
+    let is_main = database == DatabaseId::MAIN;
+    if is_main && header.encoding != state.encoding {
+        state.take_encoding(header.encoding);
+    }
+    // `sqlite3InitOne` in `prepare.c`, so that VACUUM does not take the format 4 away.
+    if is_main && reading == SchemaReading::Whole && header.format == SchemaFormat::NEWEST {
+        state.flags.set(Flag::LegacyFileFormat, false);
+    }
+    state.catalog.replace(read);
+    state.modules.forget_lost(&name, &state.catalog);
+    state.statistics.detach(database);
+}

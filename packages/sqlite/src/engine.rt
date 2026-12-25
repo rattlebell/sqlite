@@ -1,0 +1,236 @@
+#![dialect(Rust)]
+
+//! What stands behind a connection: the machine that runs programs, the compiler that makes them, and the statements
+//! that are kept for the next time. The one door to the packages below, of which no type of theirs that names a
+//! database, a statement, or a machine leaves it.
+
+mod compiler;
+mod databases;
+mod deep_stack;
+mod modules;
+mod own_programs;
+mod run;
+mod schemas;
+mod state;
+mod tasks;
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::DatabaseAccess;
+use rattlebell__sqlite_vm::{DatabaseId, Machine, MachineSettings, TransactionAction};
+
+use crate::core::statement_cache::StatementCache;
+use crate::core::transaction_end::{decide_ending, EndingWork, GuardEnding, TransactionLevel};
+use crate::engine::compiler::{judge, Compiler};
+use crate::engine::databases::open_database;
+use crate::engine::own_programs::{transaction_program, RunProgram};
+use crate::engine::run::Aftermath;
+use crate::engine::schemas::SchemaReading;
+use crate::engine::state::{CompileFailure, CompilerState, TextOrigin};
+use crate::engine::tasks::set_flag;
+use crate::error::Error;
+use crate::flags::{Flag, Flags};
+use crate::limits::Limits;
+use crate::settings::Settings;
+
+pub use crate::engine::compiler::Compiled;
+pub use crate::engine::run::Run;
+
+/// What the compiled statements that are kept may take in all, by the estimate of `Compiled::weight`. A hostile schema
+/// makes a short text a large program, so the number of them alone would not bound it.
+const CACHED_BYTES: usize = 16 * 1024 * 1024;
+
+/// A connection, for whoever holds the rules of borrowing: `Connection` and what hangs on it. Its runs step in turns,
+/// and each of them is ended by `end`. Dropping it rolls back what is open. No part of the API: it is public for the
+/// tests.
+#[doc(hidden)]
+pub struct Engine {
+    machine: Machine,
+    /// The machine has it too, for the SQL that runs within a statement.
+    compiler: Arc<Compiler>,
+    cache: StatementCache<Arc<Compiled>>,
+    /// How many transactions were begun by hand, which is the number of the last one.
+    transaction_count: u64,
+    /// Whether that one was open when the engine looked last.
+    has_open_transaction: bool,
+}
+
+impl Engine {
+    /// Opens the database of the settings. One that is damaged, or no database, opens too, as in SQLite: the first
+    /// statement that reads it says so.
+    pub fn open(settings: Settings) -> Result<Engine, Error> {
+        let main = open_database(&settings.place, &settings)?;
+        let mut machine_settings = MachineSettings::default();
+        settings.limits.write_into_machine(&mut machine_settings);
+        let state = CompilerState::new(
+            settings.flags,
+            settings.limits.bounded(),
+            settings.time_zone,
+            settings.new_database.encoding,
+            main.access,
+        );
+        let compiler = Arc::new(Compiler::new(state));
+        let mut machine = Machine::new(settings.vfs, main.trees, machine_settings);
+        machine.set_sql_compiler(compiler.clone());
+        machine.set_defer_foreign_keys(settings.flags.is_on(Flag::DeferredForeignKeys));
+        Ok(Engine {
+            machine,
+            compiler,
+            cache: StatementCache::new(settings.cached_statements, CACHED_BYTES),
+            transaction_count: 0,
+            has_open_transaction: false,
+        })
+    }
+
+    /// Compiles the statement at the start of a text, or answers what was made of the same text before. Only a text
+    /// with nothing but blanks behind its first statement is kept, so the rest of a script fills no cache.
+    pub fn prepare(&mut self, text: &str) -> Result<Arc<Compiled>, Error> {
+        let read = self.read_old();
+        let generation = self.compiler.state().generation;
+        let known = self.cache.find(text).filter(|compiled| compiled.generation == generation).cloned();
+        self.compile(text, read, known)
+    }
+
+    /// Compiles a text again whose program was refused, whatever the cache has.
+    fn compile_anew(&mut self, text: &str) -> Result<Arc<Compiled>, Error> {
+        let read = self.read_old();
+        self.compile(text, read, None)
+    }
+
+    /// The statement as it is under the schemas and the settings of now.
+    fn renew(&mut self, compiled: &Arc<Compiled>) -> Result<Arc<Compiled>, Error> {
+        let is_current = compiled.generation == self.compiler.state().generation && !self.compiler.schemas().has_old();
+        if is_current { Ok(Arc::clone(compiled)) } else { self.prepare(&compiled.text) }
+    }
+
+    /// Reads the schemas that can be other ones by now.
+    fn read_old(&mut self) -> Result<(), CompileFailure> {
+        // What the programs did that ran since the last statement, such as one that connected a virtual table.
+        self.compiler.schemas().note_old(self.machine.take_changed_schemas(), SchemaReading::Whole);
+        let read = self.compiler.read_old(&mut self.machine);
+        self.follow_transaction(false);
+        read
+    }
+
+    /// `known`, or else what the compiler makes of the text, where `read` does not count before it.
+    fn compile(
+        &mut self,
+        text: &str,
+        read: Result<(), CompileFailure>,
+        known: Option<Arc<Compiled>>,
+    ) -> Result<Arc<Compiled>, Error> {
+        if let Some(known) = known {
+            return Ok(judge(read, Ok(known))?);
+        }
+        let compiled = self.compiler.compile(text, TextOrigin::Connection, &mut self.machine);
+        self.follow_transaction(false);
+        let compiled = judge(read, compiled)?;
+        let is_alone = text.get(compiled.tail()..).is_some_and(|rest| rest.trim_ascii().is_empty());
+        if is_alone {
+            self.cache.keep(text, Arc::clone(&compiled), compiled.weight());
+        }
+        Ok(compiled)
+    }
+
+    /// Ends the transaction with the number `guarded`, or what of it came behind a savepoint. Where it ended before,
+    /// that is an error, but for `GuardEnding::Drop`. A failure can leave it open, which `transaction` answers.
+    ///
+    /// It runs no text, so no limit and no schema that cannot be read is in the way of a rollback.
+    pub fn end_transaction(
+        &mut self,
+        level: &TransactionLevel,
+        guarded: u64,
+        ending: GuardEnding,
+    ) -> Result<(), Error> {
+        let actions = match decide_ending(level, guarded, self.transaction(), ending)? {
+            EndingWork::Nothing => vec![],
+            EndingWork::Commit => vec![TransactionAction::Commit],
+            EndingWork::Rollback => vec![TransactionAction::Rollback],
+            EndingWork::Release(name) => vec![TransactionAction::Release(String::from(name))],
+            EndingWork::RollbackAndRelease(name) => vec![
+                TransactionAction::RollbackTo(String::from(name)),
+                TransactionAction::Release(String::from(name)),
+            ],
+        };
+        for action in actions {
+            let is_undoing = matches!(action, TransactionAction::Rollback | TransactionAction::RollbackTo(_));
+            let aftermath = Aftermath { uses_databases: false, outdates_whole_schemas: is_undoing };
+            let program =
+                transaction_program(self.compiler.state().encoding, action).map_err(CompileFailure::from)?;
+            let ran = self.machine.run(program, &mut |_| Ok(()));
+            self.settle(aftermath, ran)?;
+        }
+        Ok(())
+    }
+
+    /// The number of the transaction that was begun by hand and is open, by BEGIN or by a savepoint outside of one. No
+    /// other transaction of the connection has it.
+    pub fn transaction(&self) -> Option<u64> {
+        self.machine.is_in_transaction().then_some(self.transaction_count)
+    }
+
+    /// Whether each statement is a transaction of its own. `sqlite3_get_autocommit`
+    pub fn is_autocommit(&self) -> bool {
+        !self.machine.is_in_transaction()
+    }
+
+    /// Takes note of what the programs did to the transaction that ran since the last call. `uses_databases` says
+    /// whether a statement was among them that names a database and that is not of the engine itself.
+    ///
+    /// The machine turns `Flag::DeferredForeignKeys` off with each transaction, also with that of a `SELECT 1` or of a
+    /// read of the schema. SQLite keeps it there, by `bIsReader` in `sqlite3VdbeHalt`, so the machine gets it back.
+    fn follow_transaction(&mut self, uses_databases: bool) {
+        let was_open = self.has_open_transaction;
+        self.has_open_transaction = self.machine.is_in_transaction();
+        if self.has_open_transaction && !was_open {
+            self.transaction_count += 1;
+        }
+        if self.flags().is_on(Flag::DeferredForeignKeys) && !self.machine.defers_foreign_keys() {
+            let has_ended = uses_databases || (was_open && !self.has_open_transaction);
+            self.set_flag(Flag::DeferredForeignKeys, !has_ended);
+        }
+    }
+
+    /// The rows that the last INSERT, UPDATE, or DELETE changed, without those of its triggers. `sqlite3_changes64`
+    pub fn changes(&self) -> i64 {
+        self.machine.counters().changes
+    }
+
+    /// The rows that all of them changed since the open, with those of the triggers. `sqlite3_total_changes64`
+    pub fn total_changes(&self) -> i64 {
+        self.machine.counters().total_changes
+    }
+
+    /// The rowid of the last row that was inserted, or 0. `sqlite3_last_insert_rowid`
+    pub fn last_insert_rowid(&self) -> i64 {
+        self.machine.counters().last_insert_rowid
+    }
+
+    /// Whether the main database was opened to be read alone. `sqlite3_db_readonly`
+    pub fn is_read_only(&self) -> bool {
+        let state = self.compiler.state();
+        state.catalog.schema(DatabaseId::MAIN).is_some_and(|main| main.access() == DatabaseAccess::ReadOnly)
+    }
+
+    /// The switches as they are now, also as a PRAGMA set them.
+    pub fn flags(&self) -> Flags {
+        self.compiler.state().flags
+    }
+
+    /// Turns a switch on or off for every statement from now on, in a transaction too, as `sqlite3_db_config` does. A
+    /// PRAGMA keeps to more rules.
+    pub fn set_flag(&mut self, flag: Flag, is_on: bool) {
+        set_flag(&mut self.machine, &self.compiler, flag, is_on);
+    }
+
+    /// The limits that count now, each at most as its default.
+    pub fn limits(&self) -> Limits {
+        self.compiler.state().limits
+    }
+
+    /// Sets the limits for every statement from now on. A run that goes on has the new `value_bytes` too.
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.compiler.schemas().state().replace(|state| state.take_limits(limits.bounded()));
+        self.machine.change_settings(|settings| limits.write_into_machine(settings));
+    }
+}

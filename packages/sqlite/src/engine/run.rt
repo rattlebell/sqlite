@@ -1,0 +1,224 @@
+#![dialect(Rust)]
+
+//! One run of a statement: its values in, its steps, its rows out, and what is due behind it.
+
+use std::borrow::Cow;
+use std::mem;
+use std::sync::Arc;
+use std::vec::IntoIter;
+
+use rattlebell__sqlite_format::{from_utf8, to_utf8, TextEncoding, Value};
+use rattlebell__sqlite_vm::{CallError, StatementId, Step, VmError};
+
+use crate::core::column::Column;
+use crate::core::parameter_slots::{fill_slots, ParameterList};
+use crate::engine::compiler::{Compiled, Work};
+use crate::engine::schemas::SchemaReading;
+use crate::engine::Engine;
+use crate::error::Error;
+
+/// How often a statement is compiled anew because the schema changed before its first row. `SQLITE_MAX_SCHEMA_RETRY` in
+/// `vdbeInt.h`.
+const MAX_SCHEMA_RETRIES: usize = 50;
+
+/// A run of a statement, for the calls of the engine that began it. It holds a place in the machine from its first row
+/// on until it ended, so whoever drops it calls `Engine::end` first. No part of the API: it is public for the tests.
+#[doc(hidden)]
+pub struct Run {
+    /// What runs. The first step can put another one in its place that was compiled anew.
+    compiled: Arc<Compiled>,
+    /// The values of the parameters with their texts in UTF-8, until the first step.
+    values: Vec<Value>,
+    source: RowSource,
+}
+
+/// Where the next row comes from.
+enum RowSource {
+    /// The run did not begin.
+    Waiting,
+    /// The statement stands on a row.
+    Stepping(StatementId),
+    /// The engine had all rows at once.
+    Ready(IntoIter<Vec<Value>>),
+    /// There is none.
+    Ended,
+}
+
+/// What of a statement matters behind its run.
+#[derive(Clone, Copy)]
+pub(crate) struct Aftermath {
+    /// Whether it names a database.
+    pub(crate) uses_databases: bool,
+    /// Whether SQLite reads all of a schema that it changed.
+    pub(crate) outdates_whole_schemas: bool,
+}
+
+impl Run {
+    /// The columns of its rows. They can change with the first step, where another connection changed a table, and stay
+    /// from then on.
+    pub fn columns(&self) -> &Arc<Vec<Column>> {
+        self.compiled.columns()
+    }
+}
+
+impl Compiled {
+    fn aftermath(&self) -> Aftermath {
+        Aftermath { uses_databases: self.uses_databases, outdates_whole_schemas: self.outdates_whole_schemas }
+    }
+}
+
+impl Engine {
+    /// A run of a statement with these values, which begins with its first step. A statement that was compiled under an
+    /// old schema or an old setting is compiled anew.
+    pub fn start(&mut self, compiled: &Arc<Compiled>, parameters: ParameterList) -> Result<Run, Error> {
+        let compiled = self.renew(compiled)?;
+        let values = fill_slots(parameters, compiled.parameters())?;
+        Ok(Run { compiled, values, source: RowSource::Waiting })
+    }
+
+    /// The next row of a run, whose texts are in UTF-8, or `None` at its end and each time after that. An error ends it
+    /// too.
+    pub fn step(&mut self, run: &mut Run) -> Result<Option<Vec<Value>>, Error> {
+        match &mut run.source {
+            RowSource::Waiting => self.begin(run),
+            RowSource::Stepping(statement) => {
+                let statement = *statement;
+                let stepped = self.step_statement(statement);
+                self.take_step(run, statement, stepped)
+            }
+            RowSource::Ready(rows) => Ok(rows.next()),
+            RowSource::Ended => Ok(None),
+        }
+    }
+
+    /// Ends a run at any time, with its changes so far kept as at its end, so it can fail as a commit does. A run that
+    /// ended before is left as it is.
+    pub fn end(&mut self, run: &mut Run) -> Result<(), Error> {
+        run.values.clear();
+        let RowSource::Stepping(statement) = mem::replace(&mut run.source, RowSource::Ended) else { return Ok(()) };
+        let reset = self.machine.reset(statement).map_err(|error| self.describe_failure(statement, error));
+        self.finish(statement, &run.compiled, reset)
+    }
+
+    /// The first step. While the schema is another one than that the program was built for, the program did nothing,
+    /// and the text is compiled anew. Behind the first row such a failure is the answer, since a row went out.
+    fn begin(&mut self, run: &mut Run) -> Result<Option<Vec<Value>>, Error> {
+        let values = mem::take(&mut run.values);
+        run.source = RowSource::Ended;
+        run.compiled = self.renew(&run.compiled)?;
+        let mut retries = 0;
+        loop {
+            let program = match &run.compiled.work {
+                Work::Nothing => return Ok(None),
+                Work::Task(task) => {
+                    let rows = task.carry_out(&mut self.machine, &self.compiler);
+                    self.follow_transaction(run.compiled.needs_schemas);
+                    let mut rows = rows?.into_iter();
+                    let first = rows.next();
+                    run.source = RowSource::Ready(rows);
+                    return Ok(first);
+                }
+                Work::Program(program) => Arc::clone(program),
+            };
+            let statement = self.machine.prepare(program);
+            let bound = self.bind(statement, &values, run.compiled.encoding);
+            let stepped = bound.and_then(|()| self.step_statement(statement));
+            let is_old = matches!(stepped, Err(CallError { error: VmError::SchemaChanged, .. }));
+            if !is_old || retries == MAX_SCHEMA_RETRIES {
+                return self.take_step(run, statement, stepped);
+            }
+            retries += 1;
+            // It answers the failure again, which the new program takes the place of. A schema that could not be read
+            // stays noted, and the compile reads it once more.
+            let _ = self.finish(statement, &run.compiled, stepped.map(|_| ()));
+            run.compiled = self.compile_anew(&run.compiled.text)?;
+        }
+    }
+
+    fn bind(&mut self, statement: StatementId, values: &[Value], encoding: TextEncoding) -> Result<(), CallError> {
+        for (place, value) in values.iter().enumerate() {
+            let value = match value {
+                Value::Text(utf8) => Value::Text(from_utf8(Cow::Borrowed(utf8.as_slice()), encoding)),
+                value => value.clone(),
+            };
+            self.machine.bind(statement, place, value)?;
+        }
+        Ok(())
+    }
+
+    fn step_statement(&mut self, statement: StatementId) -> Result<Step, CallError> {
+        self.machine.step(statement).map_err(|error| self.describe_failure(statement, error))
+    }
+
+    /// A failure of a statement with its message, which goes with the statement.
+    fn describe_failure(&self, statement: StatementId, error: VmError) -> CallError {
+        CallError { error, text: self.machine.message(statement).map(String::from) }
+    }
+
+    /// Hands on what a step of `statement` gave.
+    fn take_step(
+        &mut self,
+        run: &mut Run,
+        statement: StatementId,
+        stepped: Result<Step, CallError>,
+    ) -> Result<Option<Vec<Value>>, Error> {
+        if let Ok(Step::Row) = stepped {
+            run.source = RowSource::Stepping(statement);
+            let encoding = run.compiled.encoding;
+            let row = self.machine.row(statement).ok_or(VmError::NoStatement)?;
+            return Ok(Some(row.to_values().into_iter().map(|value| into_utf8(value, encoding)).collect()));
+        }
+        run.source = RowSource::Ended;
+        self.finish(statement, &run.compiled, stepped.map(|_| ()))?;
+        Ok(None)
+    }
+
+    /// Forgets a statement that came to its end, and does what is due behind it.
+    fn finish(
+        &mut self,
+        statement: StatementId,
+        compiled: &Compiled,
+        answer: Result<(), CallError>,
+    ) -> Result<(), Error> {
+        let finalized = self.machine.finalize(statement).map_err(CallError::from);
+        self.settle(compiled.aftermath(), answer.and(finalized))
+    }
+
+    /// What is due behind every statement, also behind one that failed: the switch that goes back with the transaction,
+    /// and the schemas that are other ones by now. The first failure is the answer.
+    ///
+    /// The lock of another connection leaves a schema old, and the next statement reads it.
+    pub(crate) fn settle(&mut self, aftermath: Aftermath, answer: Result<(), CallError>) -> Result<(), Error> {
+        self.follow_transaction(aftermath.uses_databases);
+        let is_open = self.machine.is_in_transaction();
+        let is_whole = match &answer {
+            Ok(()) => aftermath.outdates_whole_schemas,
+            // What was read of a change that is undone is worth nothing any more.
+            Err(failure) => {
+                aftermath.outdates_whole_schemas || !is_open || failure.error == VmError::SchemaChanged
+            }
+        };
+        let reading = if is_whole { SchemaReading::Whole } else { SchemaReading::NewRows };
+        let changed = self.machine.take_changed_schemas();
+        if changed.is_empty() {
+            return Ok(answer?);
+        }
+        self.compiler.schemas().note_old(changed, reading);
+        let read = self.compiler.read_old(&mut self.machine);
+        self.follow_transaction(false);
+        answer?;
+        match read {
+            Err(failure) if !failure.is_busy() => Err(failure.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn into_utf8(value: Value, encoding: TextEncoding) -> Value {
+    match (value, encoding) {
+        (Value::Text(text), TextEncoding::Utf16Le | TextEncoding::Utf16Be) => {
+            Value::Text(to_utf8(&text, encoding).into_owned())
+        }
+        (value, _) => value,
+    }
+}
