@@ -55,9 +55,9 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 5. **No `proof` key in a manifest.** The key declares what a package proves, and no function states a contract yet.
 
    One package has a proof file all the same: `packages/sqlite_vfs/proofs/Lib.antt` holds one line, which names the
-   default tactic. The calls of `std::os::linux` for a lock and for random bytes state a `requires` on the length of a
-   buffer, and without a tactic the verified build leaves that goal open and refuses the package. `scripts/check.sh`
-   refuses the key, and a proof file anywhere else.
+   default tactic. The calls of `std::os::linux` for a lock, for random bytes, and for the monotonic clock state a
+   `requires` on the length of a buffer, and without a tactic the verified build leaves that goal open and refuses the
+   package. `scripts/check.sh` refuses the key, and a proof file anywhere else.
 6. **No `minimumReleaseAgeExclude` in any manifest.** bell reads it only in the root project of an install, so in a
    package it does nothing, and `scripts/check.sh` refuses it there. The README shows the line a project of a user adds.
 7. **Decisions stand apart from IO.** In a package that works on files or on pages, `src/core/` holds what is decided,
