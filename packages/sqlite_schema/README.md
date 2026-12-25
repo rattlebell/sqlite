@@ -16,11 +16,11 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 ```rust
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{SchemaFormat, TextEncoding};
+use rattlebell__sqlite_format::{SchemaFormat, TextEncoding, ValueRef};
 use rattlebell__sqlite_functions::{FunctionRegistry, FunctionSettings};
 use rattlebell__sqlite_schema::{
     prepare, BoundStatement, BuiltInCollations, Catalog, DatabaseAccess, DatabaseSchema, Environment, NoModules,
-    OpenDatabase, SchemaHeader, SchemaRow, SchemaSettings,
+    OpenDatabase, SchemaHeader, SchemaRows, SchemaSettings,
 };
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{DatabaseId, TextSettings};
@@ -35,24 +35,19 @@ let environment = Environment {
     is_within_statement: false,
 };
 
-// What the schema table holds after `CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE)`.
-let row = |rowid, kind, name, root, sql| SchemaRow {
-    rowid,
-    kind: Text::new(kind),
-    name: Text::new(name),
-    table_name: Text::new("t"),
-    root: Some(root),
-    sql,
-};
-let rows = vec![
-    row(1, "table", "t", 2, Text::new("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE)")),
-    row(2, "index", "sqlite_autoindex_t_1", 3, None),
-];
+// What the schema table holds after `CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE)`, in pages of 4096 bytes.
 let format = SchemaFormat::NEWEST;
 let header = SchemaHeader { cookie: 1, format, encoding: TextEncoding::Utf8, page_count: 3 };
+let mut rows = SchemaRows::new(header, 4096);
+let text = |text: &'static str| ValueRef::Text(text.as_bytes());
+let (name, sql) = (text("t"), text("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE)"));
+rows.push(1, &[text("table"), name, name, ValueRef::Integer(2), sql]).unwrap();
+let index = text("sqlite_autoindex_t_1");
+rows.push(2, &[text("index"), index, name, ValueRef::Integer(3), ValueRef::Null]).unwrap();
+
 let [main, temporary] = [(DatabaseId::MAIN, "main"), (DatabaseId::TEMPORARY, "temp")]
     .map(|(id, name)| OpenDatabase { id, name: Text::new(name).unwrap(), access: DatabaseAccess::ReadWrite });
-let main = DatabaseSchema::from_rows(main, rows, header, &environment).unwrap();
+let main = DatabaseSchema::from_rows(main, rows, &environment).unwrap();
 let temporary = DatabaseSchema::empty(temporary, header);
 let catalog = Catalog::new(Arc::new(main), Arc::new(temporary));
 
@@ -75,14 +70,15 @@ assert_eq!(plan.databases[0].cookie, 2);
 
 The schema:
 
-- `DatabaseSchema::from_rows(database, rows, header, &environment)` makes the schema of one database from the rows of its
+- `DatabaseSchema::from_rows(database, rows, &environment)` makes the schema of one database from the `SchemaRows` of its
   schema table. `empty` is the schema of a database nothing was put into yet. It holds each `Table`, `View`,
   `VirtualTable`, `Index`, and `Trigger`, and `opened` gives back the `OpenDatabase` it is of, for whoever reads the
   schema again.
-- `SchemaRows::new(&header, page_size)` collects the rows for `from_rows` as a program reads them: `push` takes the five
-  values of each as they are stored, and `into_rows` gives them all. In a damaged file many rows can share a page, so
-  `push` refuses rows that are together larger than the database, before they fill the memory.
-  `SchemaHeader::empty(encoding)` is the header of a database without a page. No header holds the encoding that it gets
+- `SchemaRows::new(header, page_size)` collects the rows for `from_rows` as a program reads them: `push` takes the five
+  values of each as they are stored. In a damaged file many rows can share a page, so `push` refuses rows that are
+  together larger than the database. Whoever hands it each row as it comes, and ends with the first one it refuses,
+  bounds the memory by that.
+- `SchemaHeader::empty(encoding)` is the header of a database without a page. No header holds the encoding that it gets
   with its first change, so the caller says it.
 - `OpenDatabase` says which database that is: its `DatabaseId`, its name, and its `DatabaseAccess`. Of one that can only
   be read, the triggers and the CHECK constraints are left out, as SQLite does.
@@ -203,9 +199,8 @@ What a planner does with a bound statement:
   INSERT converts nothing.
 
 What the caller hands in, an `Environment`. It owns its parts, each behind an `Arc`, so a clone of it is cheap, outlives
-the call, and can go to another thread. `is_same` tells whoever keeps what it prepared whether that still holds: the
-parts are the same ones behind the same `Arc`s, the settings are equal, and `is_within_statement` is the same. So a
-connection that changes its functions puts the changed registry behind a new `Arc`.
+the call, and can go to another thread. A connection that changes its functions puts the changed registry behind a new
+`Arc`, and whoever holds a clone keeps those from before.
 
 - `functions` is the registry of the connection, a `FunctionRegistry` of `sqlite_functions`.
 - `Collations` finds a collation, the three of SQLite among them. `BuiltInCollations` finds these three alone.
