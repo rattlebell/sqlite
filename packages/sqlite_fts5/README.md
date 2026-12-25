@@ -1,9 +1,10 @@
 # @rattlebell/sqlite_fts5
 
 [FTS5](https://sqlite.org/fts5.html), the full text search of SQLite 3, for Rattle: the module `fts5` for the virtual
-tables of `sqlite_vm`, with the tokenizers of SQLite, and with the tokenizers and the auxiliary functions that a program
-adds. Its tables have the shadow tables of SQLite, so each of the two reads and writes what the other wrote. It parses
-no SQL of its own: what it does to its shadow tables runs as statements of the connection.
+tables of `sqlite_vm`, with the tokenizers and the auxiliary functions of SQLite, `bm25`, `highlight`, `snippet`, and
+`fts5_get_locale`, and with those that a program adds. Its tables have the shadow tables of SQLite, so each of the two
+reads and writes what the other wrote. It parses no SQL of its own: what it does to its shadow tables runs as statements
+of the connection.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -23,7 +24,12 @@ assert_eq!(names, ["fts5"]);
 
 - `Fts5` is FTS5 for one connection. `modules` gives what the connection registers, `add_tokenizer` adds a tokenizer
   that the option `tokenize` can name, and `add_function` an `AuxiliaryFunction`, which gets a `MatchContext`. Both also
-  reach the modules that were given out before. A name replaces the same one, whatever the case of A to Z.
+  reach the modules that were given out before. A name replaces the same one, whatever the case of A to Z, also one of
+  SQLite: a `bm25` of the program is then the default of the column `rank` too.
+- `Fts5::register_functions` registers the functions of SQL in a `FunctionRegistry`: `fts5_locale`, `fts5_insttoken`,
+  `fts5_source_id`, and each auxiliary function by its name, so that a statement which names one compiles. Without a
+  table of FTS5 as its first argument such a one fails with `unable to use function … in the requested context`. A
+  function that the program registered under the name of an auxiliary one stays.
 - `Tokenizer` is the trait of what makes tokens of a text: `tokenize` hands each `Token` to a `TokenSink`, which can
   break off, and `serves` says whether an index over its tokens answers `LIKE` or `GLOB`, a `PatternOperator`. A token
   with `is_colocated` stands at the place of the one before it, as a synonym. `TokenizeReason` says what the tokens are
@@ -42,8 +48,10 @@ assert_eq!(names, ["fts5"]);
   has to hold stands in the README of `sqlite_vm`, under "What the compiler of a connection has to hold".
 - **The statements of a table run without the defensive setting**, whatever the connection has, since they write the
   shadow tables that this setting keeps from every other statement.
-- **One `Fts5` for each connection**, whose `modules` it registers. A blob of `fts5_locale()` is known by random bytes
-  that belong to one `Fts5`.
+- **One `Fts5` for each connection**, whose `modules` and functions it registers. A blob of `fts5_locale()` is known by
+  random bytes that belong to one `Fts5`.
+- **`register_functions` again after each `add_function`**, since the name of a new function is known to the registry
+  only then. A second call changes nothing else.
 
 ## What a caller can rest on
 
@@ -83,13 +91,15 @@ assert_eq!(names, ["fts5"]);
 - **The tokens that one query matches** take up to 256 MiB of memory where it holds them: in a table with `tokendata`,
   and for a prefix when the caller asks which token stands where. A query that needs more is refused as full, where
   SQLite has no limit.
+- **The last bits of `bm25`** can be others, since it takes the real nearest to each logarithm, and SQLite the one that
+  the C library gives. With glibc 2.39 about one weight of a phrase in 1600 differs.
+- `snippet` without a query is `out of memory` as in SQLite, but with the result code 1 and not 7.
 - **A page size above 65516** counts as 65516. SQLite writes leaves there whose size does not go into their header, and
   cannot read them again.
 
 ## What is left out so far
 
-The auxiliary functions `bm25`, `highlight`, `snippet`, and `fts5_get_locale`, the function `fts5_locale`, and the
-module `fts5vocab`.
+The module `fts5vocab`, and the function `fts5`, which hands the C interface to an extension.
 
 ## License
 

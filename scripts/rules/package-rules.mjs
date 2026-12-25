@@ -141,15 +141,17 @@ const packageModules = {
     {
       path: 'cursor',
       namedPaths: [
-        ...['auxiliary', 'core', 'current_match', 'failure', 'locale', 'open_table', 'plan', 'registry', 'shadow'],
+        ...['auxiliary', 'core', 'current_match', 'failure', 'functions', 'locale', 'open_table', 'plan', 'registry'],
+        'shadow',
       ],
     },
     { path: 'failure', namedPaths: ['core'] },
+    { path: 'functions', namedPaths: ['locale'] },
     { path: 'lent', namedPaths: [] },
     { path: 'locale', namedPaths: ['failure'] },
     {
       path: 'module',
-      namedPaths: ['auxiliary', 'core', 'locale', 'plan', 'registry', 'storage', 'table'],
+      namedPaths: ['auxiliary', 'core', 'functions', 'plan', 'registry', 'storage', 'table'],
     },
     { path: 'open_table', namedPaths: ['core', 'lent', 'storage'] },
     { path: 'plan', namedPaths: ['core::declaration', 'core::tokenizer'] },
