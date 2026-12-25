@@ -42,15 +42,18 @@ assert!(registry.find("upper", 1).is_ok());
 - `FunctionRegistry::new(FunctionSettings)` holds every built-in function, and `match` as one of the application, as
   SQLite has it on each connection. `find(name, argument_count)` is the function a call means, else a `LookupError`.
   `register(Origin, FunctionDefinition)` adds one and gives back the one it takes the place of, `remove` takes one of
-  the application out, and `functions` lists all of them.
+  the application out, and `functions` lists all of them. `overload(name, ArgumentCount)` is for a name that only a
+  virtual table gives a meaning, as `sqlite3_overload_function` is: it adds a function of the application whose calls
+  fail with `unable to use function <name> in the requested context`. It leaves the registry alone where a function is
+  there already: for `Exactly` one that answers a call with that number of arguments, also one that takes any number,
+  and for `AtLeast` only one with the same `ArgumentCount`.
 - `FunctionSettings`: the `TimeZone` for `localtime` and `utc`, the `LikeSettings`, the most memory an accumulator may
   hold, and the options `sqlite_compileoption_get` lists.
 - `FunctionDefinition`: a name, an `ArgumentCount`, an `Implementation`, and `FunctionProperties`. `scalar` makes one
   from a closure, `aggregate` one from a closure that begins a `WindowAccumulator`, which serves a group and the frame
   of a window alike, and `new` one from any `Implementation`, whose functions are closures of the types of `sqlite_vm`.
-  None of them knows its name: the planner gives that of the definition to the builder of a program. `overloaded` makes
-  a scalar function for a name that only a virtual table gives a meaning, as `sqlite3_overload_function` does: each call
-  that reaches it fails with `unable to use function <name> in the requested context`.
+  None of them knows its name: the planner gives that of the definition, which has it in lower case, to the builder of
+  a program.
 - `FunctionProperties`: the `Stability` (whether it is deterministic), the `Trust` (innocuous, or for direct use only),
   which is that of `sqlite_vm`, and whether it uses a collation and reads or gives a subtype. The default is what
   `sqlite3_create_function` gives a function without a flag.

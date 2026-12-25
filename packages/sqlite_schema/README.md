@@ -385,7 +385,7 @@ limit. Beside them:
 - **VACUUM** runs no text of the schema anew. So it goes on where SQLite fails at a function or at the collation of a
   column that is gone, keeps each text as it is, and asks the authorizer for nothing. It refuses a schema that somebody
   wrote to where a row does not stand for the table or the index of its name, and SQLite can lose such a table.
-- **`match`, `regexp`, and the functions SQLite has for its own tests** are the affair of the registry.
+- **`regexp` and the functions SQLite has for its own tests** are the affair of the registry.
 
 ## License
 

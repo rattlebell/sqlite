@@ -26,8 +26,8 @@ const dropGatheringStability = (description) =>
 // registers functions of its own in the same way, which no package has.
 const loadSqliteFunctions = async (sqlite) =>
 {
-  const description = "name || '/' || narg || ':' || type || ':' || flags || ':' || builtin";
-  const sql = `SELECT ${description} FROM pragma_function_list WHERE builtin OR name = 'match';`;
+  const descriptionSql = "name || '/' || narg || ':' || type || ':' || flags || ':' || builtin";
+  const sql = `SELECT ${descriptionSql} FROM pragma_function_list WHERE builtin OR name = 'match';`;
 
   return (await sqlite.ask(sql)).split('\n').filter((description) => !isLeftOut(description));
 };
