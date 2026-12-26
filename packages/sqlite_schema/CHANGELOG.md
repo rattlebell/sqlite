@@ -276,7 +276,13 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `row value misused` goes before a fault in a name on either side of a comparison, also where a star tells how many
     columns a query has, as in `SELECT (SELECT * FROM t) = x`.
   - Rows behind IN are a query in an UPDATE or a DELETE too, so that a missing table goes before a missing column there.
-    Of two missing tables the one in the last row is reported, and in `(x IN a) IN b` that is `a`.
+    Of two missing tables the one in the last row is reported. Within a query, `(x IN a) IN b` reports a missing `a`
+    before a missing `b`.
+  - What is wrong with the values in constant rows of VALUES, such as `row value misused`, goes before any other fault
+    of the statement, also in an UPDATE, a DELETE, an INSERT, and an ATTACH, since SQLite computes such rows while it
+    parses. So it is reported too where nothing needs the rows, as in
+    `SELECT 0 AND (VALUES (1), ((1, 1) = (1, 2, 3)))`, which was taken.
+  - In `(abs(x) IS b) + abs(y)`, where neither x nor y is there and b is a bare name, x is reported. It was y.
   - ALTER TABLE looks at the WHERE, each ON, and the ON CONFLICT of a step in a trigger as at expressions of their own.
     Only the values of an UPDATE stand in a query.
 - fold tests for NULL and check rows of VALUES as SQLite does (#23)

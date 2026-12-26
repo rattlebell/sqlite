@@ -6,17 +6,20 @@
 
 use rattlebell__sqlite_syntax::{
     ColumnConstraintKind, ColumnDefinition, CommonTable, CreateIndex, CreateTable, CreateTrigger, DefaultValue, Expression,
-    IndexedColumn, Limit, ParseErrorKind, Select, SelectCore, StatementKind, TableBody, TableConstraintKind, TriggerStep,
+    IndexedColumn, Limit, ParseErrorKind, Select, SelectCore, StatementKind, TableBody, TableChange, TableConstraintKind,
+    TriggerStep,
 };
 
 use crate::bind::common_table::duplicate_common_table;
+use crate::bind::query::BoundResults;
 use crate::bind::values::{place_of, ValueRows};
 use crate::binder::{Binder, NamedWindows};
 use crate::bound::query::RowForm;
 use crate::error::query::QueryFault;
 use crate::error::SchemaError;
 use crate::walk::{
-    core_at, walk_change, walk_expression, walk_select, walk_trigger_step, ChangeStatement, Node, Step, Visitor,
+    core_at, walk_change, walk_expression, walk_optional, walk_select, walk_trigger_step, ChangeStatement, Node, Step,
+    Visitor,
 };
 
 /// What a text puts into the schema, or a part of it, with the expressions and the queries in it.
@@ -45,8 +48,10 @@ struct WrittenFaults<'b, 'a> {
 
 struct RowLook<'b, 'a> {
     binder: &'b mut Binder<'a>,
-    /// Whether it computes the rows of routines for their faults, which is the work of binding them.
+    /// Whether it computes the rows of routines for their faults, which is the work of binding them. Those that were bound
+    /// already have none.
     computes: bool,
+    routine_count: usize,
 }
 
 /// The first fault so far with its place.
@@ -54,13 +59,19 @@ struct RowLook<'b, 'a> {
 struct FirstFault(Option<(usize, SchemaError)>);
 
 impl<'a> Definition<'a> {
-    /// The one of a CREATE statement. A virtual table has no expression, and no other statement defines anything.
+    /// The one of a CREATE statement, or of an ALTER TABLE that adds something. A virtual table has no expression, and no
+    /// other statement defines anything.
     pub(crate) fn of(statement: &'a StatementKind) -> Option<Definition<'a>> {
         match statement {
             StatementKind::CreateTable(create) => Some(Definition::Table(create)),
             StatementKind::CreateIndex(create) => Some(Definition::Index(create)),
             StatementKind::CreateView(create) => Some(Definition::View(&create.select)),
             StatementKind::CreateTrigger(create) => Some(Definition::Trigger(create)),
+            StatementKind::AlterTable(alter) => match &alter.change {
+                TableChange::AddColumn(column) => Some(Definition::Column(column)),
+                TableChange::AddCheck { condition, .. } => Some(Definition::Condition(&condition.expression)),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -112,6 +123,25 @@ fn walk_terms<'a, V: Visitor<'a>>(terms: &'a [IndexedColumn], visitor: &mut V) -
     terms.iter().try_for_each(|term| walk_expression(&term.expression, visitor))
 }
 
+/// Goes through every expression and every query of a statement.
+pub(crate) fn walk_statement<'a, V: Visitor<'a>>(
+    statement: &'a StatementKind,
+    visitor: &mut V,
+) -> Result<(), V::Stop> {
+    if let Some(change) = ChangeStatement::of(statement) {
+        return walk_change(change, visitor);
+    }
+    match statement {
+        StatementKind::Select(select) => walk_select(select, visitor),
+        StatementKind::Attach { file, schema, key } => {
+            [file, schema].into_iter().chain(key).try_for_each(|word| walk_expression(word, visitor))
+        }
+        StatementKind::Detach(schema) => walk_expression(schema, visitor),
+        StatementKind::Vacuum { into, .. } => walk_optional(into.as_ref(), visitor),
+        _ => Definition::of(statement).map_or(Ok(()), |definition| definition.walk(visitor)),
+    }
+}
+
 /// Refuses a text of the schema for what SQLite finds in it while it parses. Each row of VALUES is a query of its own
 /// there, so nothing is wrong with one yet.
 pub(crate) fn check_stored(statement: &StatementKind, text: &[u8]) -> Result<(), SchemaError> {
@@ -124,25 +154,58 @@ pub(crate) fn check_stored(statement: &StatementKind, text: &[u8]) -> Result<(),
 }
 
 impl<'a> Binder<'a> {
-    /// Refuses a query for the names in it, and for rows of a routine that have not the same length. What else is wrong
-    /// with such rows comes up where they are bound.
-    pub(crate) fn check_written(&mut self, select: &'a Select) -> Result<(), SchemaError> {
-        let mut faults = WrittenFaults::of(self, false);
-        walk_select(select, &mut faults)?;
-        faults.first.raise()
+    /// Binds a statement, unless SQLite finds a fault in it while it parses. What a statement defines is looked at where
+    /// that is planned, since SQLite finds some faults of it before it reads the rest.
+    pub(crate) fn bind_parsed_statement<T>(
+        &mut self,
+        statement: &'a StatementKind,
+        bind: impl FnOnce(&mut Binder<'a>) -> Result<T, SchemaError>,
+    ) -> Result<T, SchemaError> {
+        if Definition::of(statement).is_some() {
+            return bind(self);
+        }
+        let look = |faults: &mut WrittenFaults<'_, 'a>| {
+            faults.look_at_common_tables(ChangeStatement::of(statement).map_or(&[], ChangeStatement::common_tables));
+            walk_statement(statement, faults)
+        };
+        self.bind_parsed(look, bind)
     }
 
-    /// Refuses a statement that changes rows for what `check_written` refuses a query for.
-    pub(crate) fn check_written_change(&mut self, statement: ChangeStatement<'a>) -> Result<(), SchemaError> {
-        let mut faults = WrittenFaults::of(self, false);
-        faults.look_at_common_tables(statement.common_tables());
-        walk_change(statement, &mut faults)?;
-        faults.first.raise()
+    /// Binds the query that a new table is made of, unless SQLite finds a fault in it while it parses.
+    pub(crate) fn prepare_parsed_results(&mut self, select: &'a Select) -> Result<BoundResults, SchemaError> {
+        self.bind_parsed(|faults| walk_select(select, faults), |binder| binder.prepare_results(select))
     }
 
-    /// Refuses a query for all that SQLite finds in it while it parses.
-    pub(crate) fn check_parsed(&mut self, select: &'a Select) -> Result<(), SchemaError> {
-        self.check_parsed_definition(Definition::View(select))
+    /// Binds what `look` goes through, unless SQLite finds a fault in it while it parses, which goes before any other one.
+    /// What is wrong with the rows of a routine comes up where they are bound. So they are only computed here once there is
+    /// another fault, or where nothing bound them: SQLite computes them before it leaves out what nobody needs.
+    fn bind_parsed<T>(
+        &mut self,
+        look: impl Fn(&mut WrittenFaults<'_, 'a>) -> Result<(), SchemaError>,
+        bind: impl FnOnce(&mut Binder<'a>) -> Result<T, SchemaError>,
+    ) -> Result<T, SchemaError> {
+        let (written, routine_count) = self.first_written_fault(&look, false)?;
+        let bound = written.raise().and_then(|()| bind(self));
+        let has_bound_all = self.queries.bound_routines.len() == routine_count;
+        if has_bound_all || matches!(&bound, Err(fault) if fault.kind.is_own_limit()) {
+            return bound;
+        }
+        match self.first_written_fault(&look, true) {
+            Ok((parsed, _)) => parsed.raise().and(bound),
+            Err(limit) => bound.and(Err(limit)),
+        }
+    }
+
+    /// The first fault of what `look` goes through, with how many routines are there. `computes` is `RowLook::computes`.
+    fn first_written_fault(
+        &mut self,
+        look: impl Fn(&mut WrittenFaults<'_, 'a>) -> Result<(), SchemaError>,
+        computes: bool,
+    ) -> Result<(FirstFault, usize), SchemaError> {
+        let mut faults = WrittenFaults::of(self, computes);
+        look(&mut faults)?;
+        let routine_count = faults.rows.map_or(0, |look| look.routine_count);
+        Ok((faults.first, routine_count))
     }
 
     /// Refuses what a statement puts into the schema for all that SQLite finds in it while it parses.
@@ -150,9 +213,9 @@ impl<'a> Binder<'a> {
         self.first_parsed_fault(definition)?.raise()
     }
 
-    /// Refuses the query of a new view as `check_parsed` does, but gives a fault back that is in the last row of VALUES or
-    /// in the last window, where the statement ends with one. SQLite finds that one with the token that ends the
-    /// statement, so that what is wrong with the view itself takes its place.
+    /// Refuses the query of a new view so too, but gives a fault back that is in the last row of VALUES or in the last
+    /// window, where the statement ends with one. SQLite finds that one with the token that ends the statement, so that
+    /// what is wrong with the view itself takes its place.
     pub(crate) fn check_parsed_view(&mut self, select: &'a Select) -> Result<Option<SchemaError>, SchemaError> {
         let last_part = match core_at(select, select.compounds.len()) {
             SelectCore::Values(rows) => rows.last().map(|row| place_of(row)),
@@ -169,9 +232,7 @@ impl<'a> Binder<'a> {
     }
 
     fn first_parsed_fault(&mut self, definition: Definition<'a>) -> Result<FirstFault, SchemaError> {
-        let mut faults = WrittenFaults::of(self, true);
-        definition.walk(&mut faults)?;
-        Ok(faults.first)
+        self.first_written_fault(|faults| definition.walk(faults), true).map(|(first, _)| first)
     }
 
     /// The fault that SQLite finds in the rows of a routine as it writes the program for them.
@@ -197,7 +258,8 @@ impl<'b, 'a> WrittenFaults<'b, 'a> {
     /// Those of a text that `binder` binds.
     fn of(binder: &'b mut Binder<'a>, computes: bool) -> WrittenFaults<'b, 'a> {
         let text = binder.text.bytes;
-        WrittenFaults { text, rows: Some(RowLook { binder, computes }), first: FirstFault::default() }
+        let rows = RowLook { binder, computes, routine_count: 0 };
+        WrittenFaults { text, rows: Some(rows), first: FirstFault::default() }
     }
 
     fn look_at_common_tables(&mut self, with: &[CommonTable]) {
@@ -243,9 +305,10 @@ impl<'a> RowLook<'_, 'a> {
             if rows.form == RowForm::Queries {
                 continue;
             }
+            self.routine_count += 1;
             if let Some(row) = rows.find_unequal() {
                 first.note(place_of(row), QueryFault::UnequalValues.into());
-            } else if self.computes {
+            } else if self.computes && !self.binder.queries.bound_routines.contains(&rows.place()) {
                 match self.binder.fault_of_routine(rows) {
                     Some(fault) if fault.kind.is_own_limit() => return Err(fault),
                     // SQLite begins the routine once it has read the second row.
