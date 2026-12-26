@@ -72,7 +72,9 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 
    `sqlite_planner` does none either, so what stands apart there is the choice of a plan from the program that carries
    it out. Only `write` names what a program of `sqlite_vm` is made of: the other modules name nothing of that package
-   but the values that `plannerVmNames` in `scripts/rules/package-rules.mjs` lists.
+   but what `plannerVmNames` in `scripts/rules/package-rules.mjs` lists, which are values, what a virtual table is asked
+   for a plan and answers, and its handle. `access` asks a virtual table through `best_index` and `find_function` of
+   that handle, so its module runs while a plan is chosen, which is the one call out of the choice.
 
    In `sqlite_planner`, `sqlite_fts5`, and `sqlite_rtree` each module names only the others that `packageModules` in
    that file lists for it, by paths from `crate::` alone, and a new module gets a row there. The rows of a package form

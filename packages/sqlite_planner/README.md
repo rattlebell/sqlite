@@ -6,7 +6,8 @@ name is bound, as `prepare` of `sqlite_schema` gives it, chooses how it is carri
 with the message of SQLite, never a panic.
 
 **An error can hold names and text of the statement and of the schema**, exactly where the message of SQLite does, and
-so can the lines of a plan. Treat them as you treat the statement and the schema, which can hold personal data.
+so can the lines of a plan. Treat them as you treat the statement and the schema, which can hold personal data. The text
+of a module that fails can hold what its arguments do. `PlanError::message` alone gives that, so do not log it.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -71,8 +72,9 @@ assert_eq!(program.parameter_count(), 1);
 - `PlannerSettings { uses_automatic_indexes, reverses_unordered_rows, analysis_limit }` is what
   `PRAGMA automatic_index`, `PRAGMA reverse_unordered_selects`, and `PRAGMA analysis_limit` set. The first one is on in
   a new connection. An ANALYZE has the limit from the moment it is planned.
-- `PlanError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte that
-  `sqlite3_error_offset` gives.
+- `PlanError { kind, offset }`: `message()` gives the message of SQLite, and `offset` is the byte that
+  `sqlite3_error_offset` gives. `Display` prints the same message, but for the failure of a module, the kind `Module`:
+  of that `Display` and `Debug` print the `VmError` alone, since the text can name what the arguments hold.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `StatementPlan`, `CompiledStatement`,
 `ConnectionTask`, and `VacuumTask` hold functions and collations, `PlanEnvironment` holds the catalog, and
@@ -249,9 +251,11 @@ but rows without ORDER BY can come in another order:
 - Each side of an OR that is searched by an index of its own is searched and written with every condition around the OR.
   The ORs of one FROM look at 1,000,000 conditions at most for that, four times at each one around a side, and an OR
   past that is not searched so. What a virtual table is asked counts among them, each constraint in each question and
-  the long values in it. Past the bound such a table is asked once more, for what needs neither a list nor LIMIT. Where
-  samples show a guess to be wrong, all ways are weighed a second time, once, with the whole bound again, and each
-  virtual table is asked anew.
+  the long values in it. Past the bound such a table is asked once more for what needs neither another source, nor a
+  list, nor LIMIT. Where it has not answered yet for all sources together, it is asked for that before, also without
+  lists and LIMIT, since a table-valued function such as `json_each` may give no row without the value of another one.
+  Where samples show a guess to be wrong, all ways are weighed a second time, once, with the whole bound again, and
+  each virtual table is asked anew.
 - ORs inside of each other are taken apart 100 levels deep.
 - From two sides that compare the same value, such as `(a = 1 AND b = 2) OR (a > 1 AND b = 3)`, SQLite takes what holds
   for both. Here 1,000 pairs of comparisons are looked at for one OR.
@@ -313,6 +317,9 @@ but rows without ORDER BY can come in another order:
   second ANALYZE the two can choose other loops.
 - **The numbers of the lines** count from 1. SQLite takes the address of an instruction for each. What belongs to what
   is the same. `notused` is 0, where SQLite shows the cost that it estimates for a loop.
+- **The number of the plan of a virtual table** stands in its line as a decimal one, as in `VIRTUAL TABLE INDEX 3:`.
+  SQLite shows it as `0x3` where the module asks for that by `SQLITE_INDEX_SCAN_HEX`, as `dbstat` and `generate_series`
+  do. A plan of `sqlite_vm` has no such flag yet.
 - **`PRAGMA page_size`** reads the database in a transaction, so it says what is true now, also where another connection
   made the database meanwhile. SQLite answers what it last knew and touches no file. So beside an exclusive lock of
   another connection it fails here with `database is locked`, it keeps a shared lock on the database behind a BEGIN, and

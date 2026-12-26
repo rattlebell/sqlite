@@ -252,6 +252,65 @@ const topics = [
     ],
     tables: ['t0', 't1', 't2', 't3'],
   },
+  {
+    // What stands in ON keeps no row of the left side from coming out, so it is not for a module there.
+    name: 'conditions of outer joins',
+    setup: [
+      ...['CREATE VIRTUAL TABLE tri USING fts5(a, tokenize=trigram)', "INSERT INTO tri VALUES('xabcx'), ('zzzz')"],
+      ...['CREATE VIRTUAL TABLE ft USING fts5(a)', "INSERT INTO ft VALUES('one'), ('two')"],
+      ...['CREATE TABLE src(id INTEGER PRIMARY KEY)', 'INSERT INTO src VALUES (1), (2)'],
+    ],
+    statements: ['LEFT', 'RIGHT', 'FULL'].flatMap((join) => [
+      ...[
+        ...["a LIKE '%abc%'", "a GLOB '*abc*'", "a MATCH 'abc'", "tri MATCH 'abc'", 'tri.rowid <> 1'],
+        ...['tri.rowid IS NOT 1', 'a IS NOT NULL', "a LIKE '%abc%' AND id = 1", 'tri.rowid = 1', "a = 'xabcx'"],
+      ].flatMap((condition) => [
+        `SELECT tri.rowid, id FROM tri ${join} JOIN src ON ${condition} ORDER BY 1, 2`,
+        `SELECT tri.rowid, id FROM src ${join} JOIN tri ON ${condition} ORDER BY 1, 2`,
+      ]),
+      `SELECT ft.rowid, id FROM ft ${join} JOIN src ON ft MATCH 'one' ORDER BY 1, 2`,
+      `SELECT ft.rowid, id FROM src ${join} JOIN ft ON ft MATCH 'one' ORDER BY 1, 2`,
+      `SELECT ft.rowid, id FROM ft ${join} JOIN src ON id = ft.rowid WHERE ft MATCH 'one' ORDER BY 1, 2`,
+    ]),
+    tables: ['tri', 'ft'],
+  },
+  {
+    name: 'functions of a table beside aggregates',
+    setup: [...plainTable, 'CREATE TABLE src(id INTEGER PRIMARY KEY)', 'INSERT INTO src VALUES (1), (2)'],
+    statements: [
+      ...[
+        ...['max(bm25(ft))', "group_concat(highlight(ft, 0, '[', ']'))", 'count(*) FILTER (WHERE bm25(ft) < 0)'],
+        ...["count(DISTINCT highlight(ft, 0, '[', ']'))", "group_concat(a, ',' ORDER BY bm25(ft))", 'max(a), bm25(ft)'],
+        ...["max(a LIKE 'o%')", "count(*), highlight(ft, 0, '[', ']')", 'DISTINCT bm25(ft) < 0'],
+      ].flatMap((outputs) => ['', ' GROUP BY rowid', ' GROUP BY a'].map(
+        (rest) => `SELECT ${outputs} FROM ft WHERE ft MATCH 'one'${rest}`,
+      )),
+      ...[
+        ...['GROUP BY rowid, bm25(ft) < 0', 'GROUP BY rowid ORDER BY bm25(ft)', 'HAVING bm25(ft) < 0'],
+        ...["AND highlight(ft, 0, '[', ']') > 'a'", "GROUP BY highlight(ft, 0, '[', ']')"],
+        "GROUP BY highlight(ft, 0, '[', ']') HAVING highlight(ft, 0, '[', ']') > 'a'",
+      ].map((rest) => `SELECT count(*) FROM ft WHERE ft MATCH 'one' ${rest}`),
+      ...['bm25(ft)', "highlight(ft, 0, '[', ']')"].map(
+        (value) => `SELECT max(${value}) FROM ft WHERE ft MATCH 'one' GROUP BY highlight(ft, 0, '[', ']')`,
+      ),
+      "SELECT id, max(bm25(ft)) FROM src, ft WHERE ft MATCH 'one' GROUP BY id",
+    ],
+    tables: ['ft'],
+  },
+  {
+    name: 'the vocabulary without equal rows',
+    setup: [
+      ...plainTable,
+      ...['row', 'col', 'instance'].map((kind) => `CREATE VIRTUAL TABLE of_${kind} USING fts5vocab(ft, ${kind})`),
+    ],
+    statements: [
+      ...['term FROM of_row', 'term, doc FROM of_row', 'doc FROM of_row', "term FROM of_col WHERE col = 'a'"],
+      ...['term FROM of_col', 'term, col FROM of_col', 'doc, term FROM of_instance'],
+      ...['term, doc, col, offset FROM of_instance', 'term FROM of_row ORDER BY term DESC'],
+      'x.term FROM of_row AS x, of_row AS y WHERE y.term = x.term',
+    ].map((rest) => `SELECT DISTINCT ${rest}`),
+    tables: ['ft'],
+  },
 ];
 
 export const fts5StatementCases = createTopicCases({

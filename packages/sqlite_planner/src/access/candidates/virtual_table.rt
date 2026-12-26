@@ -6,11 +6,10 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
-use rattlebell__sqlite_format::{SortDirection, Value};
+use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::{
     BoundCollation, BoundColumn, BoundExpression, BoundExpressionKind, IndexValue, RowField, RowReference,
 };
-use rattlebell__sqlite_syntax::Direction;
 use rattlebell__sqlite_vm::{
     Affinity, Comparison, ConstraintOperator, ConstraintSubject, IndexConstraint, IndexQuestion, OrderTerm,
     PlanAnswer, RowsWanted, UsedColumns, VirtualTable,
@@ -29,6 +28,7 @@ use crate::error::PlanErrorKind;
 use crate::expression::constant::Constant;
 use crate::expression::default::default_value;
 use crate::expression::definition::{column_of, own_collation};
+use crate::expression::direction::sort_direction;
 use crate::expression::sources::SourceSet;
 
 /// How many constraints, and how many arguments, SQLite can note as ones that nobody has to check any more. `omitMask`
@@ -79,6 +79,27 @@ struct AskedConstraint {
     is_weaker: bool,
 }
 
+/// What a virtual table is asked, over and over with other constraints that it may use.
+struct Inquiry<'t> {
+    table: &'t VirtualTable,
+    question: IndexQuestion,
+    /// What the search knows of each constraint of the question.
+    asked: Vec<AskedConstraint>,
+    /// What it counts to ask once.
+    size: usize,
+}
+
+impl Inquiry<'_> {
+    fn new(table: &VirtualTable, question: IndexQuestion, asked: Vec<AskedConstraint>) -> Inquiry<'_> {
+        let bytes = question.constraints.iter().map(|constraint| match &constraint.right_side {
+            Some(Value::Text(bytes) | Value::Blob(bytes)) => bytes.len(),
+            _ => 0,
+        });
+        let size = 1 + asked.len() + bytes.sum::<usize>() / BYTES_OF_ONE_TERM;
+        Inquiry { table, question, asked, size }
+    }
+}
+
 /// Which constraints a module may use for one plan.
 #[derive(Debug, Clone, Copy)]
 struct Pass {
@@ -124,46 +145,43 @@ impl AskedCondition {
 impl SourceSearch<'_> {
     /// The ways by the plans of the table.
     pub(crate) fn add_virtual(&mut self, table: &VirtualTable) -> Result<(), SearchEnd> {
-        let (mut question, asked) = self.question();
-        match self.add_plans(table, &mut question, &asked) {
-            // It has no scan to fall back on, unlike a stored table, so one more question sees to its rows.
+        let (question, asked) = self.question();
+        let mut inquiry = Inquiry::new(table, question, asked);
+        let best = self.add_best_plan(&mut inquiry);
+        let has_best = best.is_ok();
+        match best.and_then(|best| self.add_plans_beside(best, &mut inquiry)) {
+            // It has no scan to fall back on, unlike a stored table, so further questions see to its rows: one that a
+            // table which cannot do without the row of another source has a plan for, and one for every other table.
             Err(SearchEnd::LimitReached) if self.side_costs.is_none() => {
-                let alone = Pass { usable: self.needs, allows_lists: false, allows_limit: false };
-                self.add_plan(table, &mut question, &asked, alone).map(|_| ())
+                let alone = Pass { usable: self.limits.needs, allows_lists: false, allows_limit: false };
+                if !has_best {
+                    self.add_plan(&mut inquiry, Pass { usable: SourceSet::ALL, ..alone })?;
+                }
+                self.add_plan(&mut inquiry, alone).map(|_| ())
             }
             added => added,
         }
     }
 
-    /// Asks for a plan with each set of constraints that can make a difference. Without one that needs no other source
-    /// the table could not stand outside of all others.
-    fn add_plans(
-        &mut self,
-        table: &VirtualTable,
-        question: &mut IndexQuestion,
-        asked: &[AskedConstraint],
-    ) -> Result<(), SearchEnd> {
-        let bytes = question.constraints.iter().map(|constraint| match &constraint.right_side {
-            Some(Value::Text(bytes) | Value::Blob(bytes)) => bytes.len(),
-            _ => 0,
-        });
-        let size = 1 + asked.len() + bytes.sum::<usize>() / BYTES_OF_ONE_TERM;
-        let own_needs = self.needs;
-        let mut ask = |pass: Pass| {
-            if !self.terms.context.take_room(size) {
-                return Err(SearchEnd::LimitReached);
-            }
-            self.add_plan(table, question, asked, pass)
-        };
+    /// Asks for a plan with every constraint, whatever sources it needs.
+    fn add_best_plan(&mut self, inquiry: &mut Inquiry<'_>) -> Result<PassOutcome, SearchEnd> {
         let all = Pass { usable: SourceSet::ALL, allows_lists: true, allows_limit: true };
-        let mut best = ask(all)?;
-        let all = Pass { allows_limit: false, ..all };
-        if best.asks_without_limit {
-            best = ask(all)?;
-        }
+        let best = self.ask(inquiry, all)?;
+        if best.asks_without_limit { self.ask(inquiry, Pass { allows_limit: false, ..all }) } else { Ok(best) }
+    }
+
+    /// Asks for a plan with each smaller set of constraints that can make a difference beside the best plan. Without a
+    /// plan that needs no other source the table could not stand outside of all others.
+    fn add_plans_beside(&mut self, best: PassOutcome, inquiry: &mut Inquiry<'_>) -> Result<(), SearchEnd> {
         if best.is_free_and_plain() {
             return Ok(());
         }
+        let own_needs = self.limits.needs;
+        let mut each_needs: Vec<SourceSet> = inquiry.asked.iter().map(|asked| asked.needs.without(own_needs)).collect();
+        each_needs.sort();
+        each_needs.dedup();
+        let mut ask = |pass: Pass| self.ask(inquiry, pass);
+        let all = Pass { usable: SourceSet::ALL, allows_lists: true, allows_limit: false };
         let (mut is_free, mut is_free_and_plain) = (false, false);
         let mut without_lists = PassOutcome::default();
         if best.takes_single_values {
@@ -171,9 +189,6 @@ impl SourceSearch<'_> {
             is_free = without_lists.is_free();
             is_free_and_plain = is_free;
         }
-        let mut each_needs: Vec<SourceSet> = asked.iter().map(|asked| asked.needs.without(own_needs)).collect();
-        each_needs.sort();
-        each_needs.dedup();
         for needs in each_needs {
             if needs.is_empty() || needs == best.needs || needs == without_lists.needs {
                 continue;
@@ -192,15 +207,18 @@ impl SourceSearch<'_> {
         Ok(())
     }
 
+    /// Asks for one plan as `add_plan` does, unless too much was asked for the statement before.
+    fn ask(&mut self, inquiry: &mut Inquiry<'_>, pass: Pass) -> Result<PassOutcome, SearchEnd> {
+        if !self.terms.context.take_room(inquiry.size) {
+            return Err(SearchEnd::LimitReached);
+        }
+        self.add_plan(inquiry, pass)
+    }
+
     /// Asks for one plan and takes the way in that it is.
-    fn add_plan(
-        &mut self,
-        table: &VirtualTable,
-        question: &mut IndexQuestion,
-        asked: &[AskedConstraint],
-        pass: Pass,
-    ) -> Result<PassOutcome, SearchEnd> {
-        for (constraint, asked) in question.constraints.iter_mut().zip(asked) {
+    fn add_plan(&mut self, inquiry: &mut Inquiry<'_>, pass: Pass) -> Result<PassOutcome, SearchEnd> {
+        let Inquiry { table, question, asked, .. } = inquiry;
+        for (constraint, asked) in question.constraints.iter_mut().zip(&*asked) {
             constraint.is_usable = asked.needs.is_within(pass.usable)
                 && (pass.allows_lists || !asked.is_list)
                 && (pass.allows_limit || asked.condition.term().is_some());
@@ -235,7 +253,7 @@ impl SourceSearch<'_> {
             text: plan.text.clone(),
             is_ordered: plan.is_ordered && !question.order.is_empty(),
         };
-        let needs = self.needs.with(outcome.needs);
+        let needs = self.limits.needs.with(outcome.needs);
         let (run_cost, row_count) = (LogEstimate::of_real(plan.cost), LogEstimate::of(plan.rows as u64));
         let approach = Approach::Virtual(Arc::new(way));
         self.insert(Candidate {
@@ -243,7 +261,7 @@ impl SourceSearch<'_> {
             is_one_row: plan.has_one_row,
             ..Candidate::whole(self.place, approach, needs, run_cost, row_count)
         })?;
-        outcome.needs = needs.without(self.needs);
+        outcome.needs = needs.without(self.limits.needs);
         Ok(outcome)
     }
 
@@ -270,7 +288,7 @@ impl SourceSearch<'_> {
     fn constraint_of(&self, place: usize, term: &Term) -> Option<(IndexConstraint, AskedConstraint)> {
         let found = term.constraint.filter(|found| found.source == self.source.id)?;
         let (operator, field) = (found.operator?, found.target?);
-        let is_out_of_reach = found.needs.overlaps(self.kept_behind) || term.is_not_null;
+        let is_out_of_reach = found.needs.overlaps(self.limits.kept_behind) || term.is_not_null;
         if is_out_of_reach || !term.can_find_match((self.place, self.source)) {
             return None;
         }
@@ -388,11 +406,7 @@ impl SourceSearch<'_> {
                 return None;
             }
         }
-        let direction = match wanted.order.direction {
-            Direction::Ascending => SortDirection::Ascending,
-            Direction::Descending => SortDirection::Descending,
-        };
-        Some(OrderTerm { column: place_of(field), direction })
+        Some(OrderTerm { column: place_of(field), direction: sort_direction(wanted.order.direction) })
     }
 
     /// Whether the statement names the rowid of the table. `rowidUsed` in `sqliteInt.h`.

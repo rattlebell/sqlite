@@ -62,7 +62,8 @@ const joinSource = (random, source, before) =>
   return `${word}${source.written}${kind === 2 ? '' : writeOn(random, source.scope, before.scope)}`;
 };
 
-const pickTable = (random, { tables, ...source }) =>
+// A source over one of the tables. It gets what buildJoin gives a pickSource.
+export const pickTable = (random, { tables, ...source }) =>
 {
   return buildSource(random, { ...source, table: random.pickFrom(tables) });
 };

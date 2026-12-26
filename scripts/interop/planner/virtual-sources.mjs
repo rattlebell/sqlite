@@ -1,7 +1,6 @@
 import { isPicked, maybe, repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
-import { buildJoin } from './joins.mjs';
-import { buildSource } from './scopes.mjs';
+import { buildJoin, pickTable } from './joins.mjs';
 import { writeQuery } from './statements.mjs';
 
 // Queries made from a seed that read json_each and json_tree, alone, beside each other, and beside the tables of
@@ -65,11 +64,9 @@ const buildCall = (random, { alias, earlier, encoding, statement }) =>
   };
 };
 
-const pickSource = (random, { tables, ...source }) =>
+const pickSource = (random, source) =>
 {
-  return isPicked(random, 3)
-    ? buildSource(random, { ...source, table: random.pickFrom(tables) })
-    : buildCall(random, source);
+  return isPicked(random, 3) ? pickTable(random, source) : buildCall(random, source);
 };
 
 const buildQueryOverCall = (random, database, encoding) =>
