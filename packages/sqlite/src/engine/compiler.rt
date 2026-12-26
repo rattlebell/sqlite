@@ -3,11 +3,14 @@
 //! From a text to what the engine runs, for the program and for the SQL that a virtual table runs.
 
 use std::collections::BTreeSet;
+use std::lang::rust::native::{Eq, PartialEq};
 use std::mem::size_of;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::{TextEncoding, Value};
-use rattlebell__sqlite_planner::{plan, CompiledStatement, DatabaseStatistics, PlannedParameters, StatementPlan};
+use rattlebell__sqlite_planner::{
+    plan, CompiledStatement, ConnectionTask, DatabaseStatistics, PlannedParameters, StatementPlan,
+};
 use rattlebell__sqlite_schema::{
     prepare, BoundResultColumn, BoundStatement, Environment, PreparedStatement, SchemaError, SchemaErrorKind,
 };
@@ -49,12 +52,23 @@ pub(crate) struct Compiled {
     pub(crate) is_query: bool,
     /// Whether what it does rests on a schema, so that one that cannot be read is in its way.
     pub(crate) needs_schemas: bool,
-    /// Whether it names a database. SQLite counts an EXPLAIN as its statement there too.
-    pub(crate) uses_databases: bool,
+    /// What it reaches. SQLite counts an EXPLAIN as its statement there too. A task says it in its answer.
+    pub(crate) reach: Reach,
     /// The databases whose statistics are other ones behind it.
     pub(crate) analyzed_databases: Vec<DatabaseId>,
     /// What its program rests on of the values of its parameters, or `None` without a program.
     planned_parameters: Option<PlannedParameters>,
+}
+
+/// What a statement reaches beside its own rows. `bIsReader` in `vdbeInt.h` is whether it reaches anything.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Nothing.
+    Nothing,
+    /// The transaction alone, which it begins or ends, or a savepoint.
+    Transaction,
+    /// A database.
+    Databases,
 }
 
 /// What a statement does.
@@ -323,7 +337,7 @@ fn compile_text(
         changes_rows: false,
         is_query: false,
         needs_schemas: false,
-        uses_databases: false,
+        reach: Reach::Nothing,
         analyzed_databases: Vec::new(),
         planned_parameters: None,
     };
@@ -332,17 +346,24 @@ fn compile_text(
     };
 
     let plan = plan(&statement, &state.plan_environment(&encode_slots(values, state.encoding)))?;
-    let (work, columns, needs_schemas) = match plan.compile()? {
+    let (work, columns, needs_schemas, reach) = match plan.compile()? {
         CompiledStatement::Program(program) => {
             if program.instruction_count() > state.limits.program_instructions {
                 return Err(CompileFailure::ProgramTooLarge);
             }
-            (Work::Program(Arc::new(program)), columns_of(&statement, &plan), rests_on_schemas(&statement))
+            let explained = explained_pragma(&statement);
+            let needs_schemas = rests_on_schemas(&statement) || explained.as_ref().is_some_and(Task::needs_schemas);
+            let opens_database = match &explained {
+                Some(task) => task.would_open_database(state, environment)?,
+                None => false,
+            };
+            let reach = if opens_database { Reach::Databases } else { reach_of(&statement) };
+            (Work::Program(Arc::new(program)), columns_of(&statement, &plan), needs_schemas, reach)
         }
         CompiledStatement::Task(task) => {
             let task = Task::new(task)?;
             let (columns, needs_schemas) = (task.columns(), task.needs_schemas());
-            (Work::Task(task), columns, needs_schemas)
+            (Work::Task(task), columns, needs_schemas, Reach::Nothing)
         }
     };
     Ok(Compiled {
@@ -353,11 +374,28 @@ fn compile_text(
         changes_rows: changes_rows(&statement),
         is_query: matches!(statement.kind, BoundStatement::Select(_)),
         needs_schemas,
-        uses_databases: !statement.databases.is_empty(),
+        reach,
         analyzed_databases: analyzed_databases(&statement),
         planned_parameters: Some(plan.read_parameters().clone()),
         ..empty
     })
+}
+
+/// The PRAGMA behind an EXPLAIN, which is not carried out, where this version has it.
+fn explained_pragma(statement: &PreparedStatement) -> Option<Task> {
+    statement.explain?;
+    let BoundStatement::Pragma { database, name, value } = &statement.kind else { return None };
+    Task::new(ConnectionTask::Pragma { database: *database, name: name.clone(), value: value.clone() }).ok()
+}
+
+fn reach_of(statement: &PreparedStatement) -> Reach {
+    if !statement.databases.is_empty() {
+        Reach::Databases
+    } else if matches!(statement.kind, BoundStatement::Transaction(_)) {
+        Reach::Transaction
+    } else {
+        Reach::Nothing
+    }
 }
 
 /// Where the first statement at or behind `from` begins. A NUL ends the text for SQLite. Here it begins a statement,
