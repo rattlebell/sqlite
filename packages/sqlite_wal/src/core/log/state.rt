@@ -5,11 +5,12 @@ use rattlebell__sqlite_format::{PageGeometry, PageNumber};
 use crate::core::checkpoint_plan::{believable_size, CheckpointMode, CheckpointOutcome, CheckpointPlan};
 use crate::core::checksum::Checksum;
 use crate::core::fault::WalFault;
-use crate::core::log::format::{FrameHeader, LogHeader};
-use crate::core::log::index::LogIndex;
+use crate::core::index::header::IndexHeader;
+use crate::core::log::format::{FrameFormat, FrameHeader, LogHeader, LogPlace};
+use crate::core::log::page_frames::PageFrames;
 use crate::core::read_marks::ReadMarks;
 use crate::core::sync::WalSync;
-use crate::core::transaction::{LogPlace, LogWriter, WalTransaction, WriteRefusal, WriterStage};
+use crate::core::transaction::{LogWriter, WalTransaction, WriteRefusal, WriterStage};
 
 /// Where a page of a transaction goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +55,7 @@ pub struct LogState {
     /// at which level the last program wrote, so a log that was just opened is not settled.
     is_settled: bool,
     /// The committed frames, and behind them those of the transaction that writes.
-    index: LogIndex,
+    frames: PageFrames,
     /// Behind the last frame that commits.
     committed: LogPlace,
     /// How many commits there were since the log was opened.
@@ -68,10 +69,10 @@ pub struct LogState {
 }
 
 impl LogState {
-    /// A log whose file has `header` and the frames of `index`, all of them committed, with whatever behind them.
+    /// A log whose file has `header` and `frames`, all of them committed, with whatever behind them.
     pub fn new(
         header: Option<LogHeader>,
-        index: LogIndex,
+        frames: PageFrames,
         committed: LogPlace,
         last_page: Option<PageNumber>,
     ) -> LogState {
@@ -79,7 +80,7 @@ impl LogState {
             preparation: if header.is_some() { Preparation::Cut } else { Preparation::Header },
             is_settled: false,
             header,
-            index,
+            frames,
             committed,
             commit_count: 0,
             last_page,
@@ -91,7 +92,7 @@ impl LogState {
 
     /// A log without a header.
     pub fn empty() -> LogState {
-        LogState::new(None, LogIndex::default(), LogPlace { frame: 0, checksum: Checksum::empty() }, None)
+        LogState::new(None, PageFrames::default(), LogPlace { frame: 0, checksum: Checksum::empty() }, None)
     }
 
     /// The header of the log, or `None` where no log has begun yet.
@@ -146,7 +147,7 @@ impl LogState {
 
     /// The pages of the frames behind the first `frame_count`.
     pub fn pages_behind(&self, frame_count: u32) -> &[PageNumber] {
-        self.index.pages_behind(frame_count)
+        self.frames.pages_behind(frame_count)
     }
 
     /// Begins a transaction that sees the last commit, whatever comes after it.
@@ -163,7 +164,7 @@ impl LogState {
 
     /// The frame that holds `page` for `transaction`, or `None` where the database file has it.
     pub fn find_frame(&self, transaction: &WalTransaction, page: PageNumber) -> Option<u32> {
-        self.index.newest_frame(page, transaction.end())
+        self.frames.newest_frame(page, transaction.end())
     }
 
     /// The last page of the database as `transaction` sees it, beside a database file of `database_size` bytes, or
@@ -175,7 +176,7 @@ impl LogState {
         database_size: u64,
     ) -> Result<Option<PageNumber>, WalFault> {
         let (Some(header), Some(last_page)) = (&self.header, transaction.last_page) else { return Ok(None) };
-        believable_size(last_page, header.geometry, database_size, self.committed.frame)?;
+        believable_size(last_page, header.format.geometry, database_size, self.committed.frame)?;
         Ok(Some(last_page))
     }
 
@@ -200,10 +201,15 @@ impl LogState {
         self.marks.remove(transaction.mark);
         if self.is_backfilled() && !self.marks.has_log_reader() {
             transaction.mark = 0;
-            self.start_anew(LogHeader::next(self.header.as_ref(), geometry, random));
+            let (sequence, salts) = match &self.header {
+                Some(previous) => (previous.sequence.wrapping_add(1), previous.format.salts),
+                None => (0, [0, 0]),
+            };
+            let restarted = IndexHeader { salts, ..IndexHeader::empty() }.restarted(random);
+            self.start_anew(LogHeader { sequence, format: FrameFormat::of_new_log(geometry, restarted.salts) });
         }
         self.marks.add(transaction.mark);
-        if self.header.as_ref().is_some_and(|header| header.geometry.page_size() != geometry.page_size()) {
+        if self.header.as_ref().is_some_and(|header| header.format.geometry.page_size() != geometry.page_size()) {
             return Err(WriteRefusal::Fault(WalFault::PageSize));
         }
         self.has_writer = true;
@@ -273,7 +279,7 @@ impl LogState {
         if writer.stage == WriterStage::WritingPage {
             return Err(WriteRefusal::NotWriting);
         }
-        if image_length != header.geometry.page_size() {
+        if image_length != header.format.geometry.page_size() {
             return Err(WriteRefusal::Fault(WalFault::PageSize));
         }
         let place = match (written, writer.place.frame.checked_add(1)) {
@@ -304,8 +310,8 @@ impl LogState {
     /// Notes that the next frame of `transaction` is whole, with `frame` in its header and `checksum` behind it.
     pub fn note_frame(&mut self, transaction: &mut WalTransaction, frame: FrameHeader, checksum: Checksum) {
         let Some(writer) = &mut transaction.writer else { return };
-        self.index.push(frame.page);
-        writer.place = LogPlace { frame: self.index.frame_count(), checksum };
+        self.frames.push(frame.page);
+        writer.place = LogPlace { frame: self.frames.frame_count(), checksum };
         writer.has_commit_mark = frame.last_page.is_some();
         writer.note_page();
     }
@@ -323,7 +329,7 @@ impl LogState {
         };
         let before = first - 1;
         let frames = (first..=last)
-            .zip(self.index.pages_behind(before))
+            .zip(self.frames.pages_behind(before))
             .map(|(frame, page)| (frame, FrameHeader { page: *page, last_page: (frame == last).then_some(last_page) }))
             .collect();
         Some(SealPlan { before, frames })
@@ -390,7 +396,7 @@ impl LogState {
     /// Ends the writing of `transaction` and forgets the frames it wrote.
     fn take_writer(&mut self, transaction: &mut WalTransaction) -> Option<LogWriter> {
         let writer = transaction.writer.take()?;
-        self.index.truncate(self.committed.frame);
+        self.frames.truncate(self.committed.frame);
         self.has_writer = false;
         Some(writer)
     }
@@ -403,8 +409,8 @@ impl LogState {
         if backfilled <= self.backfilled {
             return Ok(None);
         }
-        let size = believable_size(last_page, header.geometry, database_size, self.committed.frame)?;
-        let mut copies = self.index.newest_frames(self.backfilled, backfilled);
+        let size = believable_size(last_page, header.format.geometry, database_size, self.committed.frame)?;
+        let mut copies = self.frames.newest_frames(self.backfilled, backfilled);
         // A transaction may write pages that it cuts off before its commit.
         copies.retain(|(page, _)| *page <= last_page);
         let database_size = (backfilled == self.committed.frame).then_some(size);
@@ -437,7 +443,7 @@ impl LogState {
     /// Notes that no frame counts any more, since nothing needed them and the file was cut to no bytes or gets another
     /// header.
     pub fn note_truncation(&mut self) {
-        self.index.truncate(0);
+        self.frames.truncate(0);
         self.committed.frame = 0;
         self.backfilled = 0;
         self.preparation = Preparation::Header;
