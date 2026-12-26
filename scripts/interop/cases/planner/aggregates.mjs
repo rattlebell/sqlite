@@ -101,6 +101,33 @@ const orderedFunctions = [
   'SELECT group_concat(a ORDER BY b) FROM empty',
 ];
 
+// In an order by the argument alone SQLite computes the term and not the argument, so it reads JSON from the entry of an
+// index and loses its subtype. bOBPayload in sqliteInt.h.
+const argumentOrderSetup = [
+  'CREATE TABLE q(a INTEGER PRIMARY KEY, b, c)',
+  "INSERT INTO q VALUES (1, 2, 3), (2, 1, 'x'), (3, 5, NULL), (4, 1, 3)",
+  'CREATE INDEX q_e ON q(json_quote(typeof(c)))',
+  'CREATE INDEX q_be ON q(b, json_quote(typeof(c)))',
+];
+
+const argumentOrders = ['json_quote(typeof(c))', '+json_quote(typeof(c))', 'json_quote(json_quote(typeof(c)))'].flatMap(
+  (value) => [
+    ...[
+      `json_group_array(${value} ORDER BY ${value})`,
+      `json_group_array(${value} ORDER BY ${value} DESC)`,
+      `json_group_array(DISTINCT ${value} ORDER BY ${value})`,
+      `json_group_array(${value} ORDER BY ${value}) FILTER (WHERE a > 1)`,
+      `json_group_array(${value} ORDER BY ${value}, a)`,
+      `json_array(group_concat(${value} ORDER BY ${value}))`,
+      `json_array(min(${value} ORDER BY ${value}))`,
+    ].flatMap((call) => [
+      `SELECT ${call} FROM q INDEXED BY q_e`,
+      `SELECT ${call} FROM q INDEXED BY q_be GROUP BY b`,
+      `SELECT ${call} FROM q INDEXED BY q_be GROUP BY b + 1`,
+    ]),
+    `SELECT json_group_array(${value} ORDER BY ${value}), json_group_array(${value}) FROM q INDEXED BY q_e`,
+  ]);
+
 const bareColumns = [
   'SELECT a, b, count(*) FROM t',
   'SELECT a, max(d) FROM t',
@@ -497,6 +524,7 @@ const waysToGroups = wayConditions.flatMap((condition) => [
 export const plannerAggregateCases = createPlannerCases([
   { name: 'functions over all rows', statements: functions, setup: setup },
   { name: 'functions that take the rows in an order', statements: orderedFunctions, setup: setup },
+  { name: 'functions in an order by their argument', statements: argumentOrders, setup: argumentOrderSetup },
   { name: 'columns beside functions', statements: bareColumns, setup: setup },
   { name: 'counts of a table', statements: simpleCounts, setup: setup },
   { name: 'the least and the greatest value', statements: extremes, setup: setup },
