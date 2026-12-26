@@ -5,7 +5,8 @@ import { createPlannerCases } from '../../planner/sessions.mjs';
 // or a part of it among what the index holds, but not for every type, in every loop, or for a change.
 // sqlite3IndexedExprLookup in expr.c. JSON shows which of them it was, because an entry keeps no subtype.
 
-const rows = "VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 3, 'z'), (4, 1, NULL)";
+// The last one has no match in a join.
+const rows = "VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 3, 'z'), (4, 1, NULL), (5, 5, 'x')";
 
 const buildTable = ({ name, columns, key = null, filter = '', option = '' }) => [
   `CREATE TABLE ${name}(k INT PRIMARY KEY, b, c, ${columns}) ${option}`,
@@ -93,6 +94,29 @@ const changes = tables.flatMap(({ name }) => conditions.flatMap((condition) => [
   `REPLACE INTO ${name} ${rows}; SELECT * FROM ${name}`,
 ]));
 
+// From the third loop on SQLite looks first if the table has a row, but not where the index covers it, as one with a
+// virtual column does to it. An error in the loops around the empty table shows which of the two it is.
+const emptyTables = {
+  name: 'virtual columns of an index over an empty table',
+  setup: [
+    'CREATE TABLE a(x)',
+    'INSERT INTO a VALUES (-9223372036854775808)',
+    'CREATE TABLE b(y)',
+    'INSERT INTO b VALUES (1)',
+    'CREATE TABLE t(b, c, g AS (json_quote(c)))',
+    'CREATE INDEX t_g ON t(b, g)',
+    'CREATE INDEX t_gc ON t(b, g, c)',
+    'CREATE INDEX t_e ON t(b, json_quote(c))',
+  ],
+  statements: ['t_g', 't_gc', 't_e'].flatMap((index) => [
+    'g', 'json_array(g)', 'json_quote(c)', 'json_array(json_quote(c))', 'c', 'count(g)', 't.rowid', 'y',
+  ].flatMap((read) => [
+    `SELECT ${read} FROM a CROSS JOIN b CROSS JOIN t INDEXED BY ${index} WHERE t.b = y AND abs(x) > 0`,
+    `SELECT ${read} FROM a CROSS JOIN b CROSS JOIN t INDEXED BY ${index} WHERE t.b = y AND abs(x) > 0 AND g > 1`,
+    `SELECT ${read} FROM a CROSS JOIN b LEFT JOIN t INDEXED BY ${index} ON t.b = y WHERE abs(x) > 0`,
+  ])),
+};
+
 const typedColumns = [
   'INT AS (c)', 'AS (c)', 'TEXT AS (+c)', 'REAL AS (c + 1)', 'INT AS (c + 1)', 'AS (c + 1)',
   'NUMERIC AS (CAST(c AS NUMERIC))', 'REAL AS (CAST(c AS REAL))', 'INT AS (CAST(c AS REAL))',
@@ -151,6 +175,7 @@ export const plannerVirtualColumnCases = createPlannerCases([
   { name: 'virtual columns of an index in a query', setup: setup, statements: queries },
   { name: 'virtual columns of an index in a join', setup: setup, statements: joins },
   { name: 'virtual columns of an index in a change', setup: setup, statements: changes },
+  emptyTables,
   types,
   convertedTwice,
 ]);
