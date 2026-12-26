@@ -1,6 +1,12 @@
-import { findSessionDifferences } from '../../connection/sessions.mjs';
+import { writeFile } from 'node:fs/promises';
+
+import { expectAnswer } from '../../bench.mjs';
+import { compareConnectionTopic, findSessionDifferences } from '../../connection/sessions.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
-import { openSession, startDatabase } from '../../planner/sessions.mjs';
+import { buildLayouts, encodings, formatLayout } from '../../layouts.mjs';
+import {
+  openSession, openSessionFiles, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase, toSessionPath,
+} from '../../planner/sessions.mjs';
 import { MANY_ROWS } from '../../planner/sql-parts.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
@@ -62,7 +68,9 @@ const topics = [
     setup: table,
     statements: [
       ...setAndRead('cache_size', NUMBERS),
+      'PRAGMA cache_spill',
       ...setAndRead('main.cache_size', ['-100', '50']),
+      ...setAndRead('cache_spill', ['20', '200', '-90', '1']),
       'PRAGMA cache_spill = 0',
       'PRAGMA cache_spill',
       'PRAGMA cache_spill = off',
@@ -181,6 +189,13 @@ const topics = [
       'PRAGMA journal_mode',
       'PRAGMA journal_mode = truncate',
       'COMMIT',
+      'BEGIN IMMEDIATE',
+      'PRAGMA journal_mode = persist',
+      'INSERT INTO t VALUES (30, 30)',
+      'PRAGMA journal_mode = delete',
+      'ROLLBACK',
+      'PRAGMA journal_mode',
+      'SELECT count(*) FROM t',
       'CREATE TEMP TABLE x(a)',
       'PRAGMA temp.journal_mode',
       'PRAGMA temp.journal_mode = wal',
@@ -196,6 +211,13 @@ const topics = [
       'PRAGMA wal_checkpoint(truncate)',
       'PRAGMA journal_mode = wal',
       'PRAGMA wal_checkpoint',
+      // A transaction that has not used the database is in the way of no checkpoint.
+      'INSERT INTO t VALUES (9, 9)',
+      'BEGIN',
+      'PRAGMA wal_checkpoint',
+      'SELECT count(*) FROM t',
+      'PRAGMA wal_checkpoint',
+      'COMMIT',
       ...['passive', 'FULL', 'restart', 'truncate', 'noop', 'nonsense'].flatMap((mode, i) => [
         `INSERT INTO t VALUES (${i + 10}, ${i + 10})`,
         `PRAGMA wal_checkpoint(${mode})`,
@@ -250,10 +272,22 @@ const topics = [
   {
     name: 'pages that go back',
     autoVacuum: 'incremental',
-    setup: [...table, `${MANY_ROWS} INSERT INTO t SELECT i + 10, hex(zeroblob(200)) || i FROM n`],
+    setup: [...table, numbers, 'INSERT INTO t SELECT i + 10, hex(zeroblob(200)) || i FROM n'],
     statements: [
       'PRAGMA auto_vacuum',
+      'PRAGMA incremental_vacuum',
       'DELETE FROM t',
+      ...['(3)', '(-1)', '(0)', '', '(5)'].flatMap((count) => [
+        'PRAGMA freelist_count',
+        'PRAGMA page_count',
+        `PRAGMA incremental_vacuum${count}`,
+        'INSERT INTO t SELECT i + 10, hex(zeroblob(50)) || i FROM n WHERE i < 200',
+        'DELETE FROM t',
+      ]),
+      'BEGIN',
+      'PRAGMA main.incremental_vacuum(2)',
+      'PRAGMA freelist_count',
+      'ROLLBACK',
       'PRAGMA freelist_count',
       'PRAGMA auto_vacuum = full',
       'PRAGMA auto_vacuum',
@@ -345,16 +379,61 @@ const topics = [
   },
 ];
 
-const compareTopic = async (bench, { statements, setup = [], autoVacuum = 'none' }, { encoding }) =>
+const newLayouts = buildLayouts({ pageSizes: [512, 65536], encodings: encodings });
+
+// auto_vacuum comes last, since it writes the first page in sqlite3 and not in the package, which settles the others.
+const compareNewLayout = async (bench, { pageSize, autoVacuum, encoding }) =>
 {
   const session = await openSession(bench, 'connection');
-  await startDatabase(session, { encoding: encoding, setup: setup, autoVacuum: autoVacuum });
-  expectNoDifferences(await findSessionDifferences(session, statements));
+  const names = ['page_size', 'encoding', 'auto_vacuum'];
+  const readings = names.map((name) => `PRAGMA ${name}`);
+  await Promise.all([SQLITE_DATABASE, PACKAGE_DATABASE].map((name) => writeFile(toSessionPath(bench, name), '')));
+  await openSessionFiles(session);
+
+  expectNoDifferences(await findSessionDifferences(session, [
+    ...readings,
+    'PRAGMA page_count',
+    'PRAGMA page_size = 1000',
+    `PRAGMA page_size = ${pageSize}`,
+    `PRAGMA encoding = '${encoding}'`,
+    'PRAGMA page_size',
+    'PRAGMA encoding',
+    'PRAGMA page_count',
+    `PRAGMA auto_vacuum = ${autoVacuum}`,
+    'PRAGMA auto_vacuum',
+    ...table,
+    ...readings,
+    'PRAGMA page_count',
+    'PRAGMA page_size = 2048',
+    "PRAGMA encoding = 'UTF-8'",
+    'PRAGMA auto_vacuum = 0',
+    ...readings,
+    'SELECT * FROM t',
+  ]));
 };
 
-export const connectionPragmaCases = createTopicCases({
-  subject: 'pragmas',
-  firstSeed: 0,
-  topics: topics,
-  check: compareTopic,
-});
+// What data_version tells of the changes of the connection itself, and of those of another one.
+const compareDataVersion = async (bench) =>
+{
+  const session = await openSession(bench, 'connection');
+  await startDatabase(session, { setup: table });
+  const ownChange = ['PRAGMA data_version', 'INSERT INTO t VALUES (4, 4)', 'PRAGMA data_version'];
+  const readings = ['PRAGMA data_version', 'SELECT * FROM t', 'PRAGMA main.data_version', 'PRAGMA temp.data_version'];
+  expectNoDifferences(await findSessionDifferences(session, ownChange));
+
+  for (const name of [SQLITE_DATABASE, PACKAGE_DATABASE])
+  {
+    await expectAnswer(session.inspector, `.open ${name}\nINSERT INTO t VALUES (5, 5);\n.open :memory:`, '');
+  }
+
+  expectNoDifferences(await findSessionDifferences(session, readings));
+};
+
+export const connectionPragmaCases = [
+  ...createTopicCases({ subject: 'pragmas', firstSeed: 0, topics: topics, check: compareConnectionTopic }),
+  ...newLayouts.map((layout) => ({
+    name: `pragmas: the layout of an empty file, ${formatLayout(layout)}`,
+    run: (bench) => compareNewLayout(bench, layout),
+  })),
+  { name: 'pragmas: data_version', run: compareDataVersion },
+];

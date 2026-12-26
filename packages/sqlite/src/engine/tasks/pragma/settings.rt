@@ -4,36 +4,58 @@
 //! `pragma.c`, whose silence over a value without a sense it keeps.
 
 use rattlebell__sqlite_btree::SecureDelete;
-use rattlebell__sqlite_format::{leading_integer, AutoVacuum, DatabaseHeader, PageGeometry, PageSize, TextEncoding};
-use rattlebell__sqlite_pager::CacheLimit;
-use rattlebell__sqlite_vm::{CallError, DatabaseId, HeaderField, VmError};
+use rattlebell__sqlite_format::{leading_integer, AutoVacuum, PageGeometry, PageSize, TextEncoding};
+use rattlebell__sqlite_pager::{CacheLimit, PagerSettings};
+use rattlebell__sqlite_vm::{parse_integer, CallError, DatabaseId, IntegerExtent, VmError};
 
 use crate::core::pragma_values::{
     parse_auto_vacuum, parse_boolean, parse_encoding, parse_locking_mode, parse_synchronous, parse_temporary_store,
-    parse_wide_integer,
 };
 use crate::engine::connected::temporary_storage_of;
-use crate::engine::own_programs::field_change_program;
+use crate::engine::own_programs::vacuum_mode_program;
 use crate::engine::schemas::SchemaReading;
 use crate::engine::state::CompileFailure;
 use crate::engine::tasks::pragma::{one, PragmaCall};
 use crate::engine::tasks::{Rows, TaskContext};
-use crate::settings::{DatabasePlace, LARGEST_PAGE_COUNT};
+use crate::settings::DatabasePlace;
 
 /// The bytes that a page takes in the cache of SQLite beside its own: `szExtra` of `sqlite3PcacheOpen` in `pcache.c`,
 /// which the answer of `PRAGMA cache_spill` shows.
 const BYTES_BESIDE_PAGE: usize = 136;
 
+/// What a text says as an integer of 64 bits.
+struct WideInteger {
+    /// The number that it begins with, 0 without one, and the closest one where 64 bits do not hold it.
+    number: i64,
+    /// Whether the whole text is that number.
+    is_whole: bool,
+}
+
+/// The integer of 64 bits that a text says, to the base 10 or, behind `0x`, to the base 16. `sqlite3DecOrHexToI64` in
+/// `util.c`.
+fn parse_wide_integer(text: &str) -> WideInteger {
+    let [b'0', b'x' | b'X', digits @ ..] = text.as_bytes() else {
+        let read = parse_integer(text.as_bytes(), TextEncoding::Utf8);
+        return WideInteger { number: read.value, is_whole: read.extent == IntegerExtent::Whole };
+    };
+    let zeros = digits.iter().take_while(|digit| **digit == b'0').count();
+    let digits = &digits[zeros..];
+    let count = digits.iter().take_while(|digit| digit.is_ascii_hexdigit()).count();
+    let number = digits[..count].iter().filter_map(|digit| char::from(*digit).to_digit(16));
+    let number = number.fold(0_u64, |number, digit| (number << 4) | u64::from(digit));
+    WideInteger { number: number as i64, is_whole: count == digits.len() && count <= 16 }
+}
+
 /// `PRAGMA cache_size`
 pub(crate) fn cache_size(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
     let Some(value) = call.text() else {
-        return Ok(one(match context.settings_of(call.database())?.cache_limit {
+        return Ok(one(match context.settings_of(call.database())?.pager.cache_limit {
             CacheLimit::Pages(pages) => pages as i64,
             CacheLimit::Bytes(bytes) => -(bytes.div_ceil(1024) as i64),
         }));
     };
     let limit = cache_limit_of(leading_integer(value.as_bytes()).unwrap_or(0));
-    context.change_settings(call.database(), |settings| settings.cache_limit = limit)?;
+    context.change_settings(call.database(), |settings| settings.pager.cache_limit = limit)?;
     Ok(Vec::new())
 }
 
@@ -51,16 +73,12 @@ pub(crate) fn cache_spill(call: &PragmaCall, context: &mut TaskContext<'_>) -> R
         if !settings.spills {
             return Ok(one(0));
         }
-        let page_size = context.runner.machine.reader(database)?.header()?.map(|header| header.geometry);
-        let geometry = match page_size {
-            Some(geometry) => geometry,
-            None => context.runner.machine.new_database(database)?.geometry,
-        };
+        let page_bytes = context.runner.machine.known_geometry(database)?.page_size();
         let pages = |limit| match limit {
             CacheLimit::Pages(pages) => pages,
-            CacheLimit::Bytes(bytes) => bytes / (geometry.page_size() + BYTES_BESIDE_PAGE),
+            CacheLimit::Bytes(bytes) => bytes / (page_bytes + BYTES_BESIDE_PAGE),
         };
-        return Ok(one(pages(settings.cache_limit).max(pages(settings.spill_limit)) as i64));
+        return Ok(one(pages(settings.pager.cache_limit).max(pages(settings.spill_limit)) as i64));
     };
     let size = leading_integer(value.as_bytes());
     // The number 0 leaves the size as it is.
@@ -97,10 +115,7 @@ pub(crate) fn secure_delete(call: &PragmaCall, context: &mut TaskContext<'_>) ->
         } else {
             SecureDelete::Off
         };
-        match call.database {
-            Some(database) => context.change_settings(database, |settings| settings.secure_delete = secure_delete)?,
-            None => context.change_all_settings(|settings| settings.secure_delete = secure_delete)?,
-        }
+        context.change_named_settings(call.database, |settings| settings.secure_delete = secure_delete)?;
     }
     Ok(one(match context.settings_of(call.database())?.secure_delete {
         SecureDelete::Off => 0,
@@ -114,12 +129,13 @@ pub(crate) fn max_page_count(call: &PragmaCall, context: &mut TaskContext<'_>) -
     let database = call.database();
     context.hold(database)?;
     let number = call.text().map(|value| parse_wide_integer(&value)).filter(|value| value.is_whole);
-    let count = number.map_or(0, |value| value.number.clamp(0, i64::from(LARGEST_PAGE_COUNT)) as u32);
+    let largest = PagerSettings::default().max_page_count;
+    let count = number.map_or(0, |value| value.number.clamp(0, i64::from(largest)) as u32);
     if count > 0 {
         let page_count = context.runner.machine.reader(database)?.page_count();
-        context.change_settings(database, |settings| settings.max_page_count = count.max(page_count))?;
+        context.change_settings(database, |settings| settings.pager.max_page_count = count.max(page_count))?;
     }
-    Ok(one(context.settings_of(database)?.max_page_count))
+    Ok(one(context.runner.machine.pager_settings(database)?.max_page_count))
 }
 
 /// `PRAGMA journal_size_limit`, of which a value without a number says 0.
@@ -127,27 +143,23 @@ pub(crate) fn journal_size_limit(call: &PragmaCall, context: &mut TaskContext<'_
     let database = call.database();
     if let Some(value) = call.text() {
         let limit = u64::try_from(parse_wide_integer(&value).number).ok();
-        context.change_settings(database, |settings| settings.journal_size_limit = limit)?;
+        context.change_settings(database, |settings| settings.pager.journal_size_limit = limit)?;
     }
-    let limit = context.settings_of(database)?.journal_size_limit;
+    let limit = context.settings_of(database)?.pager.journal_size_limit;
     Ok(one(limit.map_or(-1, |limit| i64::try_from(limit).unwrap_or(i64::MAX))))
 }
 
 /// `PRAGMA locking_mode`. A database that nobody else can open is always locked.
 pub(crate) fn locking_mode(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
     let keeps_lock = call.text().and_then(|value| parse_locking_mode(&value));
-    let is_kept = match (call.database, keeps_lock) {
-        (None, None) => context.databases.defaults.keeps_lock,
-        (named, keeps_lock) => {
-            if let Some(keeps_lock) = keeps_lock {
-                match named {
-                    Some(database) => context.change_settings(database, |settings| settings.keeps_lock = keeps_lock)?,
-                    None => context.change_all_settings(|settings| settings.keeps_lock = keeps_lock)?,
-                }
-            }
-            let connected = context.databases.get(call.database()).ok_or(VmError::UnknownDatabase)?;
-            connected.settings.keeps_lock || !matches!(connected.place, DatabasePlace::File { .. })
-        }
+    if let Some(keeps_lock) = keeps_lock {
+        context.change_named_settings(call.database, |settings| settings.pager.keeps_lock = keeps_lock)?;
+    }
+    let is_kept = if call.database.is_none() && keeps_lock.is_none() {
+        context.databases.defaults.pager.keeps_lock
+    } else {
+        let connected = context.databases.get(call.database()).ok_or(VmError::UnknownDatabase)?;
+        connected.settings.pager.keeps_lock || !matches!(connected.place, DatabasePlace::File { .. })
     };
     Ok(one(if is_kept { "exclusive" } else { "normal" }))
 }
@@ -166,16 +178,12 @@ pub(crate) fn page_size(call: &PragmaCall, context: &mut TaskContext<'_>) -> Res
     Ok(Vec::new())
 }
 
-/// `PRAGMA auto_vacuum`. A database with pages changes between the two modes that have a pointer map alone.
+/// `PRAGMA auto_vacuum`. A database with pages changes between the two modes that have a pointer map alone, and one
+/// without pages gets the mode with its first one.
 pub(crate) fn auto_vacuum(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
     let database = call.database();
-    let header = context.runner.machine.reader(database)?.header()?;
     let Some(value) = call.text() else {
-        let mode = match &header {
-            Some(header) => auto_vacuum_of(header),
-            None => context.runner.machine.new_database(database)?.auto_vacuum,
-        };
-        return Ok(one(match mode {
+        return Ok(one(match context.runner.machine.reader(database)?.form()?.auto_vacuum {
             AutoVacuum::Off => 0,
             AutoVacuum::Full => 1,
             AutoVacuum::Incremental => 2,
@@ -183,22 +191,13 @@ pub(crate) fn auto_vacuum(call: &PragmaCall, context: &mut TaskContext<'_>) -> R
     };
     let mode = parse_auto_vacuum(&value);
     context.runner.machine.change_new_database(database, |new| new.auto_vacuum = mode)?;
-    // One without pages gets the mode with its first page, which a write now would give an encoding too.
-    let has_map = header.is_some_and(|header| auto_vacuum_of(&header) != AutoVacuum::Off);
-    if mode != AutoVacuum::Off && has_map {
-        let is_incremental = i32::from(mode == AutoVacuum::Incremental);
-        let field = HeaderField::IncrementalVacuum;
-        context.run_program(|encoding| field_change_program(encoding, database, field, is_incremental))?;
+    // To write one without pages would make its first one, and settle the encoding with that.
+    let has_pages = context.runner.machine.reader(database)?.page_count() > 0;
+    if mode != AutoVacuum::Off && has_pages {
+        let is_incremental = mode == AutoVacuum::Incremental;
+        context.run_program(|encoding| vacuum_mode_program(encoding, database, is_incremental))?;
     }
     Ok(Vec::new())
-}
-
-fn auto_vacuum_of(header: &DatabaseHeader) -> AutoVacuum {
-    match (header.fields.tree.largest_root, header.fields.caller.is_incremental_vacuum) {
-        (None, _) => AutoVacuum::Off,
-        (Some(_), false) => AutoVacuum::Full,
-        (Some(_), true) => AutoVacuum::Incremental,
-    }
 }
 
 /// Knows the encoding of the main database before a task writes the temporary one, whose first page takes it.
@@ -233,9 +232,9 @@ pub(crate) fn encoding(call: &PragmaCall, context: &mut TaskContext<'_>) -> Resu
 pub(crate) fn wal_autocheckpoint(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
     if let Some(value) = call.text() {
         let frames = u32::try_from(leading_integer(value.as_bytes()).unwrap_or(0)).unwrap_or(0);
-        context.change_all_settings(|settings| settings.auto_checkpoint_frames = frames)?;
+        context.change_all_settings(|settings| settings.pager.auto_checkpoint_frames = frames)?;
     }
-    Ok(one(context.databases.defaults.auto_checkpoint_frames))
+    Ok(one(context.databases.defaults.pager.auto_checkpoint_frames))
 }
 
 /// `PRAGMA busy_timeout`

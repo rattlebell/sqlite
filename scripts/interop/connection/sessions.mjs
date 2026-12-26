@@ -1,6 +1,7 @@
 import { askForValue } from '../bench.mjs';
+import { expectNoDifferences } from '../differences.mjs';
 import { compareDatabases, compareSchemaStatement } from '../planner/databases.mjs';
-import { isInTransaction } from '../planner/sessions.mjs';
+import { isInTransaction, openSession, startDatabase } from '../planner/sessions.mjs';
 import { findDifferencesBehind } from '../planner/shown-statements.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 
@@ -28,4 +29,17 @@ export const findSessionDifferences = async (session, statements) =>
   });
 
   return [...differences, ...(await compareDatabases(session)).differences];
+};
+
+// The check of createTopicCases for a topic of { statements, setup, autoVacuum }: the statements over a file with the
+// last two.
+export const compareConnectionTopic = async (
+  bench,
+  { statements, setup = [], autoVacuum = 'none' },
+  { encoding },
+) =>
+{
+  const session = await openSession(bench, 'connection');
+  await startDatabase(session, { encoding: encoding, setup: setup, autoVacuum: autoVacuum });
+  expectNoDifferences(await findSessionDifferences(session, statements));
 };
