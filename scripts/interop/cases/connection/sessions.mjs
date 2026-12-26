@@ -416,7 +416,23 @@ const topics = [
       'PRAGMA recursive_triggers',
       'PRAGMA ignore_check_constraints',
       'PRAGMA defer_foreign_keys',
+      'PRAGMA automatic_index',
+      'PRAGMA automatic_index = OFF',
+      'PRAGMA automatic_index',
     ],
+  },
+  {
+    name: 'outer joins with and without automatic indexes',
+    setup: [
+      'CREATE TABLE l(a, b)',
+      'CREATE TABLE r(n, z)',
+      `${MANY_ROWS} INSERT INTO l SELECT i % 50, i FROM n WHERE i <= 200`,
+      `${MANY_ROWS} INSERT INTO r SELECT i % 60, -i FROM n WHERE i <= 200`,
+    ],
+    statements: ['PRAGMA automatic_index = OFF', 'PRAGMA automatic_index = ON'].flatMap((setting) => [
+      setting,
+      ...['LEFT', 'RIGHT', 'FULL'].map((side) => `SELECT * FROM l ${side} JOIN r ON r.n = l.a AND r.z < -9`),
+    ]),
   },
 ];
 
