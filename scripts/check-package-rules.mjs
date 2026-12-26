@@ -18,15 +18,18 @@ const findManifest = (files, packageName) =>
 
 const checkPackageRules = async () =>
 {
-  const entries = await readdir(packagesFolder, { recursive: true, withFileTypes: true });
-  const paths = entries
+  const packageEntries = await readdir(packagesFolder, { recursive: true, withFileTypes: true });
+  const testEntries = await readdir(join(rootFolder, 'tests'), { recursive: true, withFileTypes: true });
+  const paths = [...packageEntries, ...testEntries]
     .filter((entry) => !entry.isDirectory())
     .map((entry) => relative(rootFolder, join(entry.parentPath, entry.name)))
     .filter((path) => !isWrittenByBell(path));
   const files = await Promise.all(
     paths.map(async (path) => ({ path: path, text: await readFile(join(rootFolder, path), 'utf8') })),
   );
-  const packageFolders = entries.filter((entry) => entry.isDirectory() && entry.parentPath === packagesFolder);
+  const packageFolders = packageEntries.filter(
+    (entry) => entry.isDirectory() && entry.parentPath === packagesFolder,
+  );
   const breaches = findRuleBreaches({
     files: files,
     manifests: packageFolders.map((folder) => ({
