@@ -5,8 +5,8 @@ import { join } from 'node:path';
 const sourceListArguments = ['ls-files', '-z', '--cached', '--others', '--exclude-standard', 'packages', 'tests'];
 
 // The files below packages/ and tests/ that git tracks and the new ones it does not ignore, so none that bell writes.
-// git lists a deleted file until its deletion is staged, and lists nothing in a copy without a repository of its own that
-// lies in an ignored folder of another one, which no check may take for a pass.
+// git lists a deleted file until its deletion is staged. In a copy without a repository of its own that lies in an
+// ignored folder of another one it lists nothing, which no check may take for a pass.
 export const loadSourcePaths = (rootFolder) =>
 {
   const paths = execFileSync('git', sourceListArguments, { cwd: rootFolder, encoding: 'utf8' })
