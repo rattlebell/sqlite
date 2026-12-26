@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { buildSeries, createRandom, isPicked, maybe, repeatByWeight } from './random.mjs';
+import { buildSeries, createRandom, damageText, isPicked, maybe, repeatByWeight } from './random.mjs';
 
 // Gives the numbers of a list one after the other.
 const createFixedRandom = (numbers) =>
 {
   const left = [...numbers];
+  const pickBelow = (limit) => left.shift() % limit;
 
-  return { pickBelow: (limit) => left.shift() % limit };
+  return { pickBelow: pickBelow, pickFrom: (choices) => choices[pickBelow(choices.length)] };
 };
 
 describe('isPicked', () =>
@@ -37,6 +38,27 @@ describe('repeatByWeight', () =>
   it('gives each value as often as its weight says, in the order of the entries', () =>
   {
     assert.deepEqual(repeatByWeight([[2, 'a'], [1, 'b'], [0, 'c'], [3, 'd']]), ['a', 'a', 'b', 'd', 'd', 'd']);
+  });
+});
+
+describe('damageText', () =>
+{
+  it('takes a character out, puts a piece in, or does both in one place', () =>
+  {
+    // How many changes, and for each the place, whether a piece comes in, which one, and how many characters go out.
+    const damage = (...numbers) => damageText(createFixedRandom([0, ...numbers]), 'aéb', ['xy', 'z']);
+
+    assert.equal(damage(1, 0, 1), 'ab');
+    assert.equal(damage(1, 1, 0, 0), 'axyéb');
+    assert.equal(damage(3, 1, 1, 0), 'aébz');
+    assert.equal(damage(0, 2, 1, 1), 'zéb');
+  });
+
+  it('makes up to three changes, the later ones in what the earlier ones left', () =>
+  {
+    const random = createFixedRandom([3, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0]);
+
+    assert.equal(damageText(random, 'abcd', ['x']), 'cxd');
   });
 });
 

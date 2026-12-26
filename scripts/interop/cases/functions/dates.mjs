@@ -1,4 +1,5 @@
 import { buildCall, createFunctionCases, createLimitCases } from '../../functions.mjs';
+import { damageText } from '../../random.mjs';
 import { buildEdgeValues, encodeReal, encodeText, pickOperand, takeBytesAs } from '../../values.mjs';
 
 const RANDOM_TIMES = 12_000;
@@ -165,15 +166,7 @@ const pickTimeText = (random) =>
   return random.pickFrom([date, `${date} ${time}`, `${date}T${time}`, `${date} ${time}`, time]);
 };
 
-// A text with one character taken out, doubled, or put in the place of another.
-const damageText = (random, text) =>
-{
-  const place = random.pickBelow(text.length);
-  const other = random.pickFrom([...'0123456789-+:. TZze', '\t', '\0', 'é']);
-  const middle = random.pickFrom(['', other, text[place] + other]);
-
-  return text.slice(0, place) + middle + text.slice(place + 1);
-};
+const intruders = [...'0123456789-+:. TZze', '\t', '\0', 'é'];
 
 const pickNumberWord = (random) =>
 {
@@ -192,7 +185,7 @@ const pickTimeWord = (random, encoding) =>
 {
   const pickWords = [
     ...Array.from({ length: 5 }, () => () => encodeText(pickTimeText(random), encoding)),
-    () => encodeText(damageText(random, pickTimeText(random)), encoding),
+    () => encodeText(damageText(random, pickTimeText(random), intruders), encoding),
     () => encodeText(random.pickFrom(timeTexts), encoding),
     () => pickNumberWord(random),
     () => pickNumberWord(random),
