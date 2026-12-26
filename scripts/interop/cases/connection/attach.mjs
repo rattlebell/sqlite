@@ -187,6 +187,24 @@ const topics = [
     ],
   },
   {
+    // One is empty at first, and the other one has a page.
+    name: 'files whose encoding is open',
+    files: { 'side_empty.db': { text: '' }, 'side_open.db': { encoding: 'UTF-8', setup: ['PRAGMA user_version = 5'] } },
+    statements: ['side_empty.db', 'side_open.db'].flatMap((file) => [
+      `ATTACH '${file}' AS side`,
+      'PRAGMA side.user_version',
+      'PRAGMA side.user_version = 7',
+      'PRAGMA side.encoding',
+      'SELECT * FROM side.sqlite_schema',
+      'DETACH side',
+      `ATTACH '${file}' AS side`,
+      'CREATE TABLE side.x(a)',
+      "INSERT INTO x VALUES ('größe')",
+      'SELECT a, hex(CAST(a AS BLOB)) FROM x',
+      'DETACH side',
+    ]),
+  },
+  {
     name: 'what refers to a database that goes',
     files: { 'side.db': side },
     statements: [
