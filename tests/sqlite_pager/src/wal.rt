@@ -1,12 +1,17 @@
 //! WAL mode as a caller of the pager sees it: what a commit writes into the log, when a checkpoint comes, who is locked
 //! out, how the mode changes, and what the pager makes of a log that somebody else left.
 
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+
 use rattlebell__sqlite_format::{get_u32, FormatVersion};
 use rattlebell__sqlite_pager::{
-    CacheLimit, CheckpointMode, CheckpointOutcome, JournalMode, Pager, PagerError, PagerSettings, Synchronous,
-    TransactionState, WalFault, WriteIntent,
+    CacheLimit, CheckpointMode, CheckpointOutcome, JournalMode, Pager, PagerError, PagerSettings, Patience,
+    Synchronous, TransactionState, Waiting, WalFault, WriteIntent,
 };
-use rattlebell__sqlite_vfs::{LockKind, MemoryVfs, OpenMode, Vfs, VfsOperation};
+use rattlebell__sqlite_vfs::{
+    Attendance, LockKind, MemoryVfs, OpenMode, SharedMemory, SharedVfs, Vfs, VfsOperation,
+};
 use sqlite_test_support::databases::FORMAT_VERSIONS;
 use sqlite_test_support::files::{plant_file, read_file};
 use sqlite_test_support::logs::{intact_frames, log_of, CHECKPOINT_MODES, FRAME_LENGTH, LOG_HEADER_LENGTH, PAGE_SIZE};
@@ -15,9 +20,9 @@ use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
 
 use super::locks::{free_bytes, hold, BESIDE_SHARED};
 use super::support::{
-    commit, crash_of_program, has_file, has_hot_journal, logged_database, marks, marks_of_file, new_database,
-    numbered_database, numbered_database_in, open, open_with, set_timeout, settings, stored_marks, try_fill, versions,
-    write_early, CommitMode, DATABASE, JOURNAL, JOURNAL_MODES, SHM, WAL,
+    commit, commit_and_end, crash_of_program, has_file, has_hot_journal, logged_database, marks, marks_of_file,
+    new_database, numbered_database, numbered_database_in, open, open_with, read_once, set_timeout, settings,
+    stored_marks, try_fill, versions, write_early, CommitMode, DATABASE, JOURNAL, JOURNAL_MODES, SHM, WAL,
 };
 
 pub fn run() {
@@ -31,6 +36,7 @@ pub fn run() {
     check_shared_lock();
     check_exclusive_lock();
     check_reader_while_the_log_opens();
+    check_reader_while_the_log_opens_alone();
     check_changes_of_mode();
     check_refused_changes_of_mode();
     check_checkpoints();
@@ -43,6 +49,7 @@ pub fn run() {
     check_log_beside_no_database();
     check_logs_of_no_use();
     check_refused_judgements();
+    check_delayed_judgements();
     check_log_beside_hot_journal();
     check_read_only();
     check_moved_database();
@@ -119,8 +126,7 @@ fn check_start_of_checkpoints() {
         let vfs = WatchedVfs::new(logged_database(6));
         let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, settings_with(4));
         let pages: Vec<(u32, u8)> = (2..2 + page_count).map(|number| (number, 90)).collect();
-        commit(&mut pager, &pages).unwrap();
-        pager.end_read().unwrap();
+        commit_and_end(&mut pager, &pages);
         assert_eq!(has_checkpoint(&vfs), expected, "{}", page_count);
     }
 }
@@ -132,8 +138,7 @@ fn check_default_checkpoint() {
         let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, settings);
         let mut checkpoints: Vec<u32> = Vec::new();
         for count in 1..=1100_u32 {
-            commit(&mut pager, &[(2, count as u8)]).unwrap();
-            pager.end_read().unwrap();
+            commit_and_end(&mut pager, &[(2, count as u8)]);
             if has_checkpoint(&vfs) {
                 checkpoints.push(count);
             }
@@ -406,8 +411,7 @@ fn check_exclusive_lock() {
     drop(holder);
     assert_eq!((has_file(&vfs, WAL), free_bytes(&vfs)), (false, [true; 5]));
     let mut holder = open_alone();
-    commit(&mut holder, &[(3, 30)]).unwrap();
-    holder.end_read().unwrap();
+    commit_and_end(&mut holder, &[(3, 30)]);
     holder.convert_to(FormatVersion::RollbackJournal).unwrap();
     assert_eq!(free_bytes(&vfs)[2..], [false; 3]);
     holder.change_settings(|settings| settings.keeps_lock = false);
@@ -421,19 +425,19 @@ fn check_exclusive_lock() {
     }
 }
 
-/// Another program reads while the log is to be opened, which takes the exclusive lock with the setting that keeps the
-/// locks, and no more than the shared one without it.
+/// Another program reads while the log is to be opened, which takes no more than the shared lock.
 fn check_reader_while_the_log_opens() {
     let files = logged_database(3);
-    let other = hold(&files, 2, 510, LockKind::Shared).unwrap();
+    let _other = hold(&files, 2, 510, LockKind::Shared).unwrap();
     assert_eq!(stored_marks(&files), vec![1, 2, 3]);
     // The other one is there still, so nobody took the log away.
     assert!(has_file(&files, WAL));
+}
 
+/// The same with the setting that keeps the locks, where the log takes the exclusive one.
+fn check_reader_while_the_log_opens_alone() {
     let files = logged_database(3);
-    let other_file = hold(&files, 2, 510, LockKind::Shared).unwrap();
-    drop(other);
-    let other = other_file;
+    let other = hold(&files, 2, 510, LockKind::Shared).unwrap();
     let vfs = WatchedVfs::new(files.clone());
     let options = PagerSettings { keeps_lock: true, ..PagerSettings::default() };
     let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, options);
@@ -442,11 +446,11 @@ fn check_reader_while_the_log_opens() {
     let calls_of_a_try = vfs.calls();
     assert_eq!((pager.transaction(), files.now_milliseconds()), (TransactionState::None, 0));
     // It keeps no lock, and has not touched the log.
-    assert_eq!((free_bytes(&files), has_file(&files, WAL)), ([true, true, false, false, true], false));
+    assert_eq!((free_bytes(&files), has_file(&files, WAL)), (BESIDE_SHARED, false));
 
     set_timeout(&mut pager, 40);
     assert_eq!(pager.begin_write(WriteIntent::Reserved), Err(PagerError::Busy));
-    assert_eq!((files.now_milliseconds(), free_bytes(&files)), (40, [true, true, false, false, true]));
+    assert_eq!((files.now_milliseconds(), free_bytes(&files)), (40, BESIDE_SHARED));
 
     // The other one ends after the first try, so the second one goes through.
     vfs.interrupt(vec![(calls_of_a_try + 1, Box::new(move || drop(other)))]);
@@ -475,8 +479,7 @@ fn check_changes_of_mode() {
         pager.begin_read().unwrap();
         assert_eq!((marks(&mut pager), change_counter(&mut pager)), (vec![1, 2, 3], counter + 1));
         assert!(has_file(&vfs, WAL));
-        commit(&mut pager, &[(2, 20)]).unwrap();
-        pager.end_read().unwrap();
+        commit_and_end(&mut pager, &[(2, 20)]);
         let files = (read_file(&vfs, DATABASE), read_file(&vfs, WAL));
         pager.convert_to(FormatVersion::WriteAheadLog).unwrap();
         assert!((read_file(&vfs, DATABASE), read_file(&vfs, WAL)) == files, "{:?}", mode);
@@ -488,8 +491,7 @@ fn check_changes_of_mode() {
         assert_eq!(marks_of_file(&vfs), vec![1, 20, 3], "{:?}", mode);
         pager.begin_read().unwrap();
         assert_eq!((marks(&mut pager), change_counter(&mut pager)), (vec![1, 20, 3], counter + 2));
-        commit(&mut pager, &[(3, 30)]).unwrap();
-        pager.end_read().unwrap();
+        commit_and_end(&mut pager, &[(3, 30)]);
         assert!(!has_file(&vfs, WAL));
 
         // Without a commit in between, and the end of the program with one.
@@ -572,8 +574,7 @@ fn check_checkpoints() {
         assert_eq!(pager.checkpoint(mode), Err(PagerError::TransactionOpen));
         assert_eq!(pager.transaction(), TransactionState::Write);
         pager.end_read().unwrap();
-        commit(&mut pager, &[(3, 31)]).unwrap();
-        pager.end_read().unwrap();
+        commit_and_end(&mut pager, &[(3, 31)]);
         assert_eq!(marks_of_file(&files), vec![1, 2, 3, 4]);
 
         // A program that finds the log of one that crashed copies it as well.
@@ -658,8 +659,7 @@ fn check_data_version() {
     // `PRAGMA data_version` starts with 1 too.
     let first = found_version(&mut pager);
     assert_eq!((first, found_version(&mut other)), (1, 1));
-    commit(&mut other, &[(2, 20)]).unwrap();
-    other.end_read().unwrap();
+    commit_and_end(&mut other, &[(2, 20)]);
     assert_eq!((pager.data_version(), found_version(&mut other)), (first, 1));
     let second = found_version(&mut pager);
     assert_ne!(second, first);
@@ -680,8 +680,7 @@ fn check_data_version() {
     assert_ne!(third, second);
     // Own commits, checkpoints, and changes of the mode over an open log.
     for pages in [&[(2, 23)][..], &[(1, 12), (3, 32)][..]] {
-        commit(&mut pager, pages).unwrap();
-        pager.end_read().unwrap();
+        commit_and_end(&mut pager, pages);
         assert_eq!(found_version(&mut pager), third);
     }
     pager.checkpoint(CheckpointMode::Truncate).unwrap();
@@ -895,6 +894,71 @@ fn check_refused_judgements() {
     }
 }
 
+/// The locks of the index of a log for a write and for a recovery, by their numbers in `wal.c`.
+const WRITE_LOCK: Range<u32> = 0..1;
+const RECOVER_LOCK: Range<u32> = 2..3;
+
+/// Another program in the middle of a recovery of the log, whose index is not whole yet. It holds its locks until the
+/// drop.
+fn hold_recovery(vfs: &MemoryVfs) -> SharedMemory {
+    let shared: SharedVfs = Arc::new(vfs.clone());
+    let mut memory = SharedMemory::open(&shared, SHM, DATABASE).unwrap();
+    assert_eq!(memory.attach(), Ok(Attendance::Attached));
+    for lock in [WRITE_LOCK, RECOVER_LOCK] {
+        assert_eq!(memory.try_lock(lock, LockKind::Exclusive), Ok(true));
+    }
+    memory.grow_to(1).unwrap();
+    memory.write_at(&[0; 48], 0).unwrap();
+    memory
+}
+
+/// A recovery of another program keeps a pager from the judgement of the log. Once that is over, no drop of the pager
+/// may copy the log into a file that it does not belong to.
+fn check_delayed_judgements() {
+    let calls: [fn(&mut Pager) -> Result<(), PagerError>; 4] = [
+        Pager::begin_read,
+        |pager| pager.begin_write(WriteIntent::Exclusive),
+        |pager| pager.checkpoint(CheckpointMode::Full).map(|_| ()),
+        |pager| pager.convert_to(FormatVersion::RollbackJournal),
+    ];
+    let of_no_use = logs_of_no_use().into_iter().map(|(vfs, _)| vfs);
+    for (i, start) in of_no_use.chain([log_beside_no_database()]).enumerate() {
+        for (j, call) in calls.into_iter().enumerate() {
+            let vfs = crash_of_program(&start);
+            let recovery = hold_recovery(&vfs);
+            let mut pager = open(&vfs);
+            assert_eq!(call(&mut pager), Err(PagerError::Recovering), "{:?}", (i, j));
+            drop(recovery);
+            drop(pager);
+            for path in [DATABASE, WAL] {
+                assert!(read_file(&vfs, path) == read_file(&start, path), "{:?}", (i, j, path));
+            }
+        }
+    }
+
+    // One that waits finds the commits of a sound log behind the recovery.
+    let vfs = crashed_database();
+    let recovery = Mutex::new(Some(hold_recovery(&vfs)));
+    let handler = move |count: u32| {
+        if count == 1 {
+            recovery.lock().unwrap().take();
+        }
+        assert!(count < 5);
+        true
+    };
+    let mut pager = open(&vfs);
+    pager.set_waiting(Waiting { patience: Patience::Handler(Arc::new(handler)), interrupt: None });
+    assert_eq!(read_once(&mut pager), marks_after(3));
+
+    // The log is judged by now, so it stays open behind a recovery that is in the way of a later begin.
+    pager.set_waiting(Waiting::default());
+    let recovery = hold_recovery(&vfs);
+    assert_eq!((pager.begin_read(), pager.log_frame_count()), (Err(PagerError::Recovering), Some(5)));
+    drop(recovery);
+    drop(pager);
+    assert_eq!((marks_of_file(&vfs), has_file(&vfs, WAL)), (marks_after(3), false));
+}
+
 /// The journal brings the file back to where the log goes on from, so it is played back first.
 fn check_log_beside_hot_journal() {
     let log = read_file(&crashed_database(), WAL);
@@ -955,8 +1019,7 @@ fn check_moved_database() {
     let vfs = logged_database(3);
     let mut late = open(&vfs);
     let mut pager = open_without_checkpoints(&vfs);
-    commit(&mut pager, &[(2, 20)]).unwrap();
-    pager.end_read().unwrap();
+    commit_and_end(&mut pager, &[(2, 20)]);
     let next = crashed_database();
     for path in [DATABASE, WAL] {
         vfs.delete(path).unwrap();
