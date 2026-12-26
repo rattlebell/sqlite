@@ -205,6 +205,82 @@ const convertedTwice = {
   ]),
 };
 
+const columnPairs = [
+  { name: 'JSON', columns: 'v AS (a + b), w AS (json_quote(c))' },
+  { name: 'JSON with a type', columns: 'v INT AS (a + b), w TEXT AS (json_quote(c))' },
+  { name: 'reals', columns: 'v REAL AS (a), w REAL AS (CAST(c AS REAL))' },
+  { name: 'a collation', columns: 'v TEXT AS (a), w AS (c COLLATE nocase)' },
+];
+
+const indexesOfPairs = [
+  { name: 'no index', indexes: [] },
+  { name: 'an index of the column', indexes: ['CREATE INDEX tv ON t(v)', 'CREATE INDEX tw ON t(w, a)'] },
+  {
+    name: 'an index of its expression',
+    indexes: [
+      'CREATE INDEX tab ON t(a + b, a)',
+      'CREATE INDEX tj ON t(json_quote(c))',
+      'CREATE INDEX tr ON t(CAST(c AS REAL))',
+    ],
+  },
+  { name: 'an index of what it reads', indexes: ['CREATE INDEX tabc ON t(a, b, c)', 'CREATE INDEX tc ON t(c, a, b)'] },
+];
+
+const queriesOnPairs = ['v', 'w'].flatMap((column) => [
+  // A query reads the column of the row around.
+  ...[`t.${column}`, 't.a'].flatMap((order) => [
+    `SELECT ${order}, (SELECT t.${column}), (SELECT max(p) FROM u WHERE p <= t.${column}) FROM t ORDER BY ${order}`,
+    `SELECT ${order}, (SELECT count(*) FROM t AS s WHERE s.${column} = t.${column}) FROM t ORDER BY ${order}`,
+    `SELECT ${order} FROM t WHERE ${order} > 1 AND EXISTS (SELECT 1 FROM u WHERE q = t.${column}) ORDER BY ${order}`,
+  ]),
+  `SELECT s.k, t.k, (SELECT t.${column}), (SELECT q FROM u WHERE q = t.${column}) FROM t AS s LEFT JOIN t ON t.a = s.b`,
+  `SELECT s.k, t.k FROM t AS s LEFT JOIN t ON t.${column} IN (SELECT q FROM u WHERE p = s.${column}) WHERE s.a > 0`,
+  // The table of the query has it.
+  `SELECT p, (SELECT ${column} FROM t WHERE a = p), (SELECT ${column} FROM t WHERE ${column} > p ORDER BY 1) FROM u`,
+  `SELECT t.k, (SELECT group_concat(s.${column}) FROM t AS s WHERE s.a = t.${column} OR s.${column} = t.a) FROM t`,
+  // It stands to the left of IN.
+  ...['IN', 'NOT IN'].flatMap((word) => [
+    `SELECT k FROM t WHERE ${column} ${word} (SELECT p FROM u WHERE p IS NOT NULL)`,
+    `SELECT k, ${column} ${word} (SELECT q FROM u) FROM t`,
+    `SELECT k FROM t WHERE a > 0 AND ${column} ${word} (SELECT q FROM u WHERE p > t.a)`,
+    `SELECT k FROM t WHERE (${column}, a) ${word} (SELECT q, p FROM u)`,
+    // The query gives it.
+    `SELECT p FROM u WHERE p ${word} (SELECT ${column} FROM t)`,
+    `SELECT p FROM u WHERE q ${word} (SELECT ${column} FROM t WHERE ${column} IS NOT NULL)`,
+    `SELECT p FROM u WHERE (q, p) ${word} (SELECT ${column}, a FROM t)`,
+  ]),
+  // The value of a query keeps the subtype that SQLite does not expect a column to have.
+  ...[
+    `SELECT t.${column}`, `SELECT +t.${column}`, 'SELECT json_quote(t.c)', `SELECT coalesce(t.${column}, 1)`,
+    `SELECT iif(t.a > 1, t.${column}, json_quote(t.c))`, `SELECT (SELECT t.${column})`,
+    'SELECT (SELECT json_quote(t.c))',
+    `VALUES (t.${column})`, `VALUES (t.${column}), (t.a)`, `SELECT max(s.${column}) FROM t AS s WHERE s.a >= t.a`,
+    'SELECT max(json_quote(s.c)) FROM t AS s WHERE s.a >= t.a', `SELECT s.${column} FROM t AS s GROUP BY s.${column}`,
+    'SELECT json_quote(s.c) FROM t AS s GROUP BY json_quote(s.c)',
+    'SELECT json_quote(s.c) FROM t AS s WHERE s.k = t.k GROUP BY json_quote(s.c)',
+    'SELECT coalesce(json_quote(s.c), 1) FROM t AS s WHERE s.k = t.k GROUP BY json_quote(s.c)',
+    'SELECT DISTINCT json_quote(s.c) FROM t AS s ORDER BY json_quote(s.c)', `SELECT DISTINCT s.${column} FROM t AS s`,
+    `SELECT s.${column} FROM t AS s ORDER BY s.${column} DESC`, `SELECT s.${column} FROM t AS s LIMIT 1 OFFSET 1`,
+  ].map((query) => `SELECT k, json_array((${query})) FROM t`),
+  `SELECT json_array((SELECT max(t.${column}))), json_array((SELECT max(json_quote(t.c)))) FROM t`,
+  `SELECT json_array((SELECT t.${column})), json_array((SELECT max(t.${column}))) FROM t GROUP BY t.${column}`,
+  `SELECT json_group_array((SELECT t.${column})), json_group_array((SELECT t.${column}) ORDER BY t.k) FROM t`,
+]);
+
+const besideQueries = columnPairs.flatMap(({ name, columns }) => indexesOfPairs.map((held) => ({
+  name: `virtual columns of ${name} beside a query over ${held.name}`,
+  setup: [
+    `CREATE TABLE t(k INTEGER PRIMARY KEY, a, b, c, ${columns})`,
+    'INSERT INTO t '
+      + "VALUES (1, 1, 2, 'p'), (2, 3, 4, 'q'), (3, 5, 6, NULL), (4, 2, 2, '7'), (5, NULL, 1, 'Q'), (6, 1, 2, 7)",
+    'CREATE TABLE u(p, q)',
+    "INSERT INTO u VALUES (1, 'p'), (3, 'q'), (7, '\"q\"'), (8, '1'), (11, 7), (NULL, 'P')",
+    'CREATE INDEX uq ON u(q)',
+    ...held.indexes,
+  ],
+  statements: queriesOnPairs,
+})));
+
 export const plannerVirtualColumnCases = createPlannerCases([
   { name: 'virtual columns of an index in a query', setup: setup, statements: queries },
   { name: 'virtual columns of an index in a join', setup: setup, statements: joins },
@@ -213,4 +289,5 @@ export const plannerVirtualColumnCases = createPlannerCases([
   types,
   writtenReals,
   convertedTwice,
+  ...besideQueries,
 ]);

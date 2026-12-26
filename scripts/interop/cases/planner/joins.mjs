@@ -334,6 +334,31 @@ const keyed = {
   ]),
 };
 
+// Behind the key of an index of a UNIQUE constraint stands the primary key, of one column or of two. How many rows
+// sqlite3 takes to have the same values up to there decides between ways that cost the same.
+const keysBehindUnique = {
+  name: 'primary keys behind the column of a unique index',
+  setup: [
+    'CREATE TABLE around(a INTEGER, b TEXT, c NUMERIC, x TEXT)',
+    'CREATE INDEX ax ON around((x OR 1) DESC)',
+    'CREATE TABLE one(a INT UNIQUE, b INT UNIQUE, c VARCHAR(10), PRIMARY KEY (a DESC)) WITHOUT ROWID',
+    'CREATE TABLE two(a INT UNIQUE, b INT UNIQUE, c VARCHAR(10), PRIMARY KEY (a DESC, c)) WITHOUT ROWID',
+    "INSERT INTO one VALUES (2, NULL, ''), ('NaN', NULL, 3), ('A', 'a ', 4), (4, NULL, 5)",
+    'INSERT INTO two SELECT * FROM one',
+    'CREATE TABLE numbers(value)',
+    fillByPlace('numbers', 25, (i) => [i]),
+    'ANALYZE',
+  ],
+  statements: ['one', 'two'].flatMap((table) => ['LEFT', 'FULL'].flatMap((join) => [
+    `SELECT s.a FROM around AS s ${join} JOIN ${table} AS t USING (a, b)`,
+    `SELECT s.a FROM around AS s ${join} JOIN ${table} AS t USING (a, b) GROUP BY s.a`,
+    `SELECT s.a FROM numbers AS e, around AS s ${join} JOIN ${table} AS t USING (a, b) GROUP BY s.a`,
+    ...['(a, b) GROUP BY s.a', '(a, b, c) GROUP BY s.a', '(a, b) ORDER BY s.c'].map((rest) =>
+      `SELECT s.a FROM numbers AS d, numbers AS e, around AS s ON (s.x OR 1) IN (e.value, d.value) `
+        + `${join} JOIN ${table} AS t USING ${rest}`),
+  ])),
+};
+
 // The conditions of two tables by which an index over an expression, or one that lacks rows, can serve.
 const specialIndexes = {
   name: 'partial and expression indexes of a joined table',
@@ -842,9 +867,9 @@ const markedBounds = {
 
 const topics = [
   innerJoins, joinForms, leftJoins, madeInner, unread, chains, ...stars, starOfSides, orders, rowValues, selfJoins,
-  keyed, specialIndexes, equivalences, equalInAll, failing, manyTables, ...counted, patterns, statedChances,
-  simplifiedEntries, wholeEntries, formerLists, aliases, constantsOfJoins, wholeConditions, settledTests, endedJoins,
-  markedBounds,
+  keyed, keysBehindUnique, specialIndexes, equivalences, equalInAll, failing, manyTables, ...counted, patterns,
+  statedChances, simplifiedEntries, wholeEntries, formerLists, aliases, constantsOfJoins, wholeConditions, settledTests,
+  endedJoins, markedBounds,
 ];
 
 export const plannerJoinCases = createPlannerCases(topics);

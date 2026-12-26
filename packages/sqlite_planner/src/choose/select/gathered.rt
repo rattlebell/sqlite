@@ -2,21 +2,28 @@
 
 //! What a query with an aggregate or with GROUP BY reads of the rows that it gathers.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
-    BoundColumn, BoundExpression, BoundExpressionKind, ColumnIndex, Likeness, SourceId,
+    BoundColumn, BoundExpression, BoundExpressionKind, BoundQuery, BoundSelect, ColumnIndex, Likeness, OrderedValue,
+    QueryId, ResultOrder, RowReference, SourceId,
 };
 
+use crate::choose::select::core::CoreQuestion;
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::computed_row::{places_of_operands, read_from, ExpressionPlace};
-use crate::expression::definition::columns_of;
-use crate::expression::mapping::{map_parts, Mapped};
+use crate::expression::definition::{columns_within, has_query};
+use crate::expression::inner_query::{map_with_queries, read_source, QueryMap};
+use crate::expression::mapping::Mapped;
 
 /// Columns of the rows that stand in a row of their own, each of them once.
 pub(crate) struct GatheredColumns {
     /// The number by which a column names that row.
     pub(crate) source: SourceId,
+    /// What the rows consist of. A query within an expression also reads others, which stay where they are.
+    rows: Arc<BTreeSet<SourceId>>,
     /// What each column of it has the value of.
     pub(crate) values: Vec<BoundExpression>,
     /// Where each column of the rows stands in it.
@@ -26,17 +33,24 @@ pub(crate) struct GatheredColumns {
 /// The row that is left of gathered rows, while it becomes known what the query reads of it. `AggInfo` in
 /// `sqliteInt.h`.
 pub(crate) struct GatheredRow {
+    /// The query that gathers the rows. A function in it can be one of a query around it.
+    query: QueryId,
     /// The columns that stand outside of a function.
     pub(crate) columns: GatheredColumns,
     /// The number by which a column names the row with the values of the functions.
     pub(crate) functions: SourceId,
+    /// Another number of it, for the place where a call over a column stands first.
+    pub(crate) first_calls: SourceId,
     /// The calls of the functions, each of them once.
     pub(crate) calls: Vec<GatheredCall>,
+    /// The calls that another term of ORDER BY adds when it names a result of this query or of one within it.
+    repeated_calls: BTreeMap<(QueryId, ColumnIndex), Vec<GatheredCall>>,
     /// How many columns there may be, and how many calls, but for one more. `Limit::Columns`.
     maximum: usize,
 }
 
 /// The call of a function over the rows.
+#[derive(Clone)]
 pub(crate) struct GatheredCall {
     /// The call, an `Aggregate`.
     pub(crate) expression: BoundExpression,
@@ -45,15 +59,19 @@ pub(crate) struct GatheredCall {
 }
 
 impl GatheredColumns {
-    /// A row that begins with these values.
-    pub(crate) fn behind(source: SourceId, values: Vec<BoundExpression>) -> GatheredColumns {
+    /// A row that begins with these values, over rows that consist of those of `rows`.
+    pub(crate) fn behind(
+        source: SourceId,
+        rows: impl Iterator<Item = SourceId>,
+        values: Vec<BoundExpression>,
+    ) -> GatheredColumns {
         let mut places = BTreeMap::new();
         for (place, value) in values.iter().enumerate() {
             if let BoundExpressionKind::Column(column) = value.kind {
                 places.entry(column).or_insert(ColumnIndex::new(place));
             }
         }
-        GatheredColumns { source, values, places }
+        GatheredColumns { source, rows: Arc::new(rows.collect()), values, places }
     }
 
     /// What reads a column of the rows here. `findOrCreateAggInfoColumn` in `expr.c`.
@@ -70,59 +88,121 @@ impl GatheredColumns {
         read_from(column, self.source, place)
     }
 
-    /// The expression with each column of the rows read here.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = SourceId> + '_ {
+        self.rows.iter().copied()
+    }
+
+    /// Whether a column is one of the rows.
+    fn is_of_rows(&self, column: BoundColumn) -> bool {
+        matches!(column.row, RowReference::Source(source) if self.rows.contains(&source))
+    }
+
+    /// Whether an expression is a value of one of the rows.
+    fn holds(&self, expression: &BoundExpression) -> bool {
+        read_source(expression).is_some_and(|source| self.rows.contains(&source))
+    }
+
+    /// The expression with each column of the rows read here, also in its queries.
     pub(crate) fn read_within(&mut self, expression: &BoundExpression) -> Result<BoundExpression, PlanError> {
-        let map = |part: &BoundExpression, (): ()| {
-            if is_column(part) {
-                Mapped::Replaced(self.read(part))
-            } else {
-                Mapped::Kept(vec![(); part.operands().len()])
-            }
-        };
-        map_parts((expression, ()), map, |subquery| Ok(subquery.clone()))
+        map_with_queries((expression, ExpressionPlace::VALUE), self)
+    }
+}
+
+impl QueryMap for GatheredColumns {
+    fn map(&mut self, part: &BoundExpression, place: ExpressionPlace) -> Mapped<BoundSelect, ExpressionPlace> {
+        if self.holds(part) {
+            Mapped::Replaced(self.read(part))
+        } else {
+            Mapped::Kept(vec![place; part.operands().len()])
+        }
+    }
+
+    fn is_mapped(&self, query: &BoundSelect) -> bool {
+        query.descent().expressions().any(|(part, _)| self.holds(part))
     }
 }
 
 impl GatheredRow {
-    pub(crate) fn new(columns: SourceId, functions: SourceId, maximum: usize) -> GatheredRow {
-        let columns = GatheredColumns::behind(columns, Vec::new());
-        GatheredRow { columns, functions, calls: Vec::new(), maximum }
+    /// The empty row of `query`, whose two parts have these numbers.
+    pub(crate) fn new(
+        query: &BoundQuery,
+        columns: SourceId,
+        [functions, first_calls]: [SourceId; 2],
+        maximum: usize,
+    ) -> GatheredRow {
+        let rows = query.sources.iter().map(|source| source.id);
+        let columns = GatheredColumns::behind(columns, rows, Vec::new());
+        let (calls, repeated_calls) = (Vec::new(), BTreeMap::new());
+        GatheredRow { query: query.id, columns, functions, first_calls, calls, repeated_calls, maximum }
     }
 
-    /// The expression as it is computed from the row. `sqlite3ExprAnalyzeAggregates` in `expr.c`.
+    /// The expression as it is computed from the row, with what its queries read of that.
+    /// `sqlite3ExprAnalyzeAggregates` in `expr.c`.
     pub(crate) fn read(
         &mut self,
         expression: &BoundExpression,
         place: ExpressionPlace,
     ) -> Result<BoundExpression, PlanError> {
-        let map = |part: &BoundExpression, place: ExpressionPlace| {
-            if is_column(part) {
-                Mapped::Replaced(self.columns.read(part))
-            } else if matches!(part.kind, BoundExpressionKind::Aggregate(_)) {
-                Mapped::Replaced(self.read_call(part, place.needs_subtype))
-            } else {
-                Mapped::Kept(places_of_operands(part, place))
-            }
-        };
-        let read = map_parts((expression, place), map, |subquery| Ok(subquery.clone()))?;
+        let read = map_with_queries((expression, place), self)?;
         self.check_count(self.columns.values.len())?;
         self.check_count(self.calls.len())?;
         Ok(read)
     }
 
+    /// ORDER BY as it is computed from the row.
+    pub(crate) fn read_order(&mut self, question: CoreQuestion<'_>) -> Result<Vec<ResultOrder>, PlanError> {
+        let CoreQuestion { query, order_by, place_of_results, .. } = question;
+        let mut ordered = Vec::with_capacity(order_by.len());
+        for term in order_by {
+            let value = match &term.value {
+                OrderedValue::Expression(expression) => {
+                    OrderedValue::Expression(self.read(expression, ExpressionPlace::VALUE)?)
+                }
+                OrderedValue::Result { column, is_collated } => {
+                    self.read_again(query, *column, place_of_results)?;
+                    OrderedValue::Result { column: *column, is_collated: *is_collated }
+                }
+            };
+            ordered.push(ResultOrder { value, order: term.order.clone() });
+        }
+        Ok(ordered)
+    }
+
+    /// Takes in what a term of ORDER BY adds when it names a result of `query`, which is this one or one within it. The
+    /// term is a copy, in which each call over a query is another one, since SQLite takes no two queries for the same.
+    /// Nobody reads the values of those.
+    fn read_again(
+        &mut self,
+        query: &BoundQuery,
+        result: ColumnIndex,
+        place: ExpressionPlace,
+    ) -> Result<(), PlanError> {
+        let calls = match self.repeated_calls.entry((query.id, result)) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(unknown) => {
+                let result = query.results.get(result.position()).ok_or(PlanErrorKind::Inconsistent)?;
+                let mut found = CallsOverQueries { query: self.query, calls: Vec::new(), maximum: self.maximum };
+                map_with_queries((result, place), &mut found)?;
+                unknown.insert(found.calls)
+            }
+        };
+        for call in calls.iter() {
+            self.calls.push(call.clone());
+            check_count(self.calls.len(), self.maximum)?;
+        }
+        Ok(())
+    }
+
     /// Checks how many columns there are with those that the functions read. `analyzeAggFuncArgs` in `select.c`.
     pub(crate) fn check_arguments(&self) -> Result<(), PlanError> {
         let of_calls = self.calls.iter().map(|call| &call.expression);
-        let columns: BTreeSet<_> = self.columns.values.iter().chain(of_calls).flat_map(columns_of).collect();
-        self.check_count(columns.len())
+        let columns = self.columns.values.iter().chain(of_calls).flat_map(columns_within);
+        let of_rows = columns.filter(|column| self.columns.is_of_rows(*column));
+        self.check_count(of_rows.collect::<BTreeSet<_>>().len())
     }
 
-    /// SQLite takes one more than it says.
     fn check_count(&self, count: usize) -> Result<(), PlanError> {
-        if count > self.maximum.saturating_add(1) {
-            return Err(PlanErrorKind::TooManyAggregateTerms { maximum: self.maximum }.into());
-        }
-        Ok(())
+        check_count(count, self.maximum)
     }
 
     fn read_call(&mut self, expression: &BoundExpression, needs_subtype: bool) -> BoundExpression {
@@ -135,11 +215,90 @@ impl GatheredRow {
         if found.is_none() && self.check_count(self.calls.len()).is_ok() {
             self.calls.push(GatheredCall { expression: expression.clone(), needs_subtype });
         }
-        read_from(expression, self.functions, ColumnIndex::new(place))
+        // `analyzeAggFuncArgs` turns the columns of the call that it finds here into those of the gathered row, and
+        // leaves all calls alike as they are, so that `sqlite3ExprCompare` tells them apart from then on.
+        let is_first = found.is_none() && columns_within(expression).any(|column| self.columns.is_of_rows(column));
+        let source = if is_first { self.first_calls } else { self.functions };
+        read_from(expression, source, ColumnIndex::new(place))
     }
 }
 
-/// Whether an expression is a value of one row of the sources.
-fn is_column(expression: &BoundExpression) -> bool {
-    matches!(expression.kind, BoundExpressionKind::Column(_) | BoundExpressionKind::IfMatched { .. })
+impl QueryMap for GatheredRow {
+    fn map(&mut self, part: &BoundExpression, place: ExpressionPlace) -> Mapped<BoundSelect, ExpressionPlace> {
+        if self.columns.holds(part) {
+            Mapped::Replaced(self.columns.read(part))
+        } else if is_call_of(part, self.query) {
+            Mapped::Replaced(self.read_call(part, place.needs_subtype))
+        } else {
+            Mapped::Kept(places_of_operands(part, place))
+        }
+    }
+
+    fn is_mapped(&self, query: &BoundSelect) -> bool {
+        let mut parts = query.descent().expressions();
+        parts.any(|(part, _)| self.columns.holds(part) || is_call_of(part, self.query))
+    }
+
+    fn pass_named_result(
+        &mut self,
+        query: &BoundQuery,
+        result: ColumnIndex,
+        place: ExpressionPlace,
+    ) -> Result<(), PlanError> {
+        self.read_again(query, result, place)
+    }
+}
+
+/// Finds the calls over the rows of `query` whose arguments hold a query.
+struct CallsOverQueries {
+    query: QueryId,
+    calls: Vec<GatheredCall>,
+    /// `GatheredRow::maximum`. Each level of queries can double the calls.
+    maximum: usize,
+}
+
+impl CallsOverQueries {
+    fn is_found(&self, part: &BoundExpression) -> bool {
+        is_call_of(part, self.query) && has_query(part)
+    }
+}
+
+impl QueryMap for CallsOverQueries {
+    fn map(&mut self, part: &BoundExpression, place: ExpressionPlace) -> Mapped<BoundSelect, ExpressionPlace> {
+        if self.is_found(part) {
+            self.calls.push(GatheredCall { expression: part.clone(), needs_subtype: place.needs_subtype });
+            return Mapped::Replaced(part.clone());
+        }
+        Mapped::Kept(places_of_operands(part, place))
+    }
+
+    /// A query without such a call is passed over, so that the count of the calls bounds the work too.
+    fn is_mapped(&self, query: &BoundSelect) -> bool {
+        query.descent().expressions().any(|(part, _)| self.is_found(part))
+    }
+
+    fn pass_named_result(
+        &mut self,
+        query: &BoundQuery,
+        result: ColumnIndex,
+        place: ExpressionPlace,
+    ) -> Result<(), PlanError> {
+        check_count(self.calls.len(), self.maximum)?;
+        let result = query.results.get(result.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        map_with_queries((result, place), self)?;
+        Ok(())
+    }
+}
+
+/// SQLite takes one more than it says.
+fn check_count(count: usize, maximum: usize) -> Result<(), PlanError> {
+    if count > maximum.saturating_add(1) {
+        return Err(PlanErrorKind::TooManyAggregateTerms { maximum }.into());
+    }
+    Ok(())
+}
+
+/// Whether an expression is a function over the rows that `query` gathers.
+fn is_call_of(expression: &BoundExpression, query: QueryId) -> bool {
+    matches!(&expression.kind, BoundExpressionKind::Aggregate(call) if call.owner == query)
 }

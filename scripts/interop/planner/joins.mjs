@@ -1,8 +1,8 @@
-import { repeatByWeight } from '../random.mjs';
+import { isPicked, repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 import { writeCondition, writeSearched, writeSearchTerm } from './conditions.mjs';
 import { buildSource, mergeScopes } from './scopes.mjs';
-import { writeQuery } from './statements.mjs';
+import { innerQueriesOver, writeQuery } from './statements.mjs';
 
 // Queries made from a seed over several tables of tables.mjs, each a source of scopes.mjs. A new form of an ON is a
 // function that gets the random numbers, the scope of the source it joins, and that of the sources before it, and its
@@ -65,7 +65,8 @@ const joinSource = (random, source, before) =>
 // A query over two or more of the tables, or over one of them several times.
 export const buildJoin = (random, { tables, sourceCount }, encoding) =>
 {
-  const shared = { encoding: encoding, statement: { hasFault: false } };
+  const writeInnerQuery = isPicked(random, 3) ? innerQueriesOver(tables) : null;
+  const shared = { encoding: encoding, statement: { hasFault: false }, writeInnerQuery: writeInnerQuery };
   const count = 2 + random.pickBelow(sourceCount - 1);
   const [first, ...others] = Array.from({ length: count }, (_, i) =>
     buildSource(random, { ...shared, table: random.pickFrom(tables), alias: `s${i + 1}` }));

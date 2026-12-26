@@ -1,9 +1,10 @@
 import { repeatByWeight } from '../random.mjs';
 import { buildEdgeValues, collations, decodeReal, decodeText, pickOperand, toSqlLiteral } from '../values.mjs';
 
-// Expressions made from a seed over a scope: { columns, searched, encoding, statement, hasSamples }, the names of the
-// columns, what the trees of the table are ordered by, the encoding of the database, { hasFault } of the statement so
-// far, and whether the statistics hold samples. Each kind of expression is a function in a list, which gets the random
+// Expressions made from a seed over a scope: { columns, searched, encoding, statement, hasSamples, writeInnerQuery },
+// the names of the columns, what the trees of the table are ordered by, the encoding of the database, { hasFault } of
+// the statement so far, whether the statistics hold samples, and what gives a query of so many results for within an
+// expression, or null where none may stand. Each kind of expression is a function in a list, which gets the random
 // numbers, the scope, write, which gives an operand, and writeCalled, which gives the first argument of a function.
 
 const comparisons = [
@@ -192,7 +193,30 @@ const kinds = [
   [1, writeRowComparison],
 ];
 
+// A query of so many results in parentheses. The scope takes queries.
+export const writeSubquery = (random, scope, resultCount = 1) =>
+  `(${scope.writeInnerQuery(random, scope, resultCount)})`;
+
+const writeRowOverQuery = (random, scope, write) =>
+{
+  const count = 2 + random.pickBelow(2);
+  const row = writeRow(count, write);
+  const operator = random.pickFrom(['IN', 'IN', 'NOT IN', ...comparisons]);
+
+  return `${row} ${operator} ${writeSubquery(random, scope, count)}`;
+};
+
+// Those that hold a query, beside the others.
+const kindsWithQueries = [
+  ...kinds,
+  [4, (random, scope) => writeSubquery(random, scope)],
+  [2, (random, scope) => `${random.pickFrom(['', 'NOT '])}EXISTS ${writeSubquery(random, scope)}`],
+  [3, (random, scope, write) => `${write()} ${random.pickFrom(['', 'NOT '])}IN ${writeSubquery(random, scope)}`],
+  [1, writeRowOverQuery],
+];
+
 const weightedKinds = repeatByWeight(kinds);
+const weightedKindsWithQueries = repeatByWeight(kindsWithQueries);
 const leafKinds = [writeLiteral, writeColumn, writeColumn];
 
 // One expression in FAULT_SHARE has a fault, wherever in a statement it stands.
@@ -218,7 +242,8 @@ export const writeExpression = (random, scope, depth = 3) =>
     return random.pickFrom(leafKinds)(random, scope);
   }
 
-  const kind = takeFault(random, scope, FAULT_SHARE) ? writeFault : random.pickFrom(weightedKinds);
+  const possibleKinds = scope.writeInnerQuery === null ? weightedKinds : weightedKindsWithQueries;
+  const kind = takeFault(random, scope, FAULT_SHARE) ? writeFault : random.pickFrom(possibleKinds);
 
   return kind(random, scope, writeOperand, writeCalled);
 };
