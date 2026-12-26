@@ -175,6 +175,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - plan by the samples of sqlite_stat4 (#68)
   - `DatabaseSchema::statistics_queries` gives the statements that read what ANALYZE left, one for each of
     `sqlite_stat1` and `sqlite_stat4` that is there.
+- let a module declare its table by SQL (#68)
+  - `Environment::read_declaration` reads the CREATE TABLE by which a module declares its table, with the messages of
+    SQLite, for the method of that name of a `SqlCompiler` of `sqlite_vm`.
+  - A column that a module declares NOT NULL is one in its `Table`, so `table_info` shows it, and `IS NULL` of it is 0.
 
 ### Fixes
 

@@ -50,7 +50,8 @@ assert_eq!(error.to_string(), "Expression tree is too large (maximum depth 2)");
 - `Limits::set(limit, value)` and `get(limit)` are those of `sqlite3_limit` that count while SQLite parses, each with
   the default of SQLite, above which none goes: `StatementLength`, `Columns`, `ExpressionDepth`, `ParserDepth`,
   `CompoundTerms`, `FunctionArguments`, and `ParameterNumber`.
-- `TextSource::StoredSchema` is for the texts of a schema table, in which SQLite takes what it refuses from a caller.
+- `TextSource::StoredSchema` is for the texts of a schema table, in which SQLite takes what it refuses from a caller, and
+  `TextSource::ModuleDeclaration` for the `CREATE TABLE` by which a module declares its virtual table.
 
 `ParseError { kind: ParseErrorKind, offset: Option<usize> }`: its `Display` is the message of SQLite, and `offset` is
 the byte `sqlite3_error_offset` gives, `None` where that gives -1.
