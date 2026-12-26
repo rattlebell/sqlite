@@ -50,11 +50,26 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
   - `now_milliseconds(&self) -> i64`: the time of day, which somebody can set. `monotonic_nanoseconds(&self) -> u64`
     never goes back and starts anywhere, so the difference of two answers is how long something took.
 - `VfsFile`, an open file: `read_at`, `write_at`, `truncate`, `size`, `sync(SyncMode)`, `has_moved`,
-  `try_lock(ByteRange, LockKind)`, `unlock(ByteRange)`, `is_locked_elsewhere(ByteRange)`. A lock belongs to its handle,
-  so two handles of one process lock each other out, and dropping a handle gives up its locks and no others.
+  `try_lock(ByteRange, LockKind)`, `unlock(ByteRange)`, `find_lock_elsewhere(ByteRange) -> Result<Option<LockKind>, _>`,
+  the kind of a lock of another handle there. A lock belongs to its handle, so two handles of one process lock each other
+  out, and dropping a handle gives up its locks and no others.
 - `ByteRange::new(start: u64, length: u64) -> Result<ByteRange, InvalidByteRange>`: at least one byte, none past the
   largest offset of Linux, 2^63 - 1. `start`, `length`, and `end`, the offset after the last byte, read it.
 - `OpenFile` is `Box<dyn VfsFile + Send>`, `SharedVfs` is `Arc<dyn Vfs + Send + Sync>`.
+- `open_companion_or_read(vfs: &SharedVfs, path, owner_path) -> Result<CompanionFile, VfsError>`: as `open_companion`,
+  and a file that is there and that the user may not write is opened for reading alone. `CompanionFile` has the `file` and
+  `is_writable`.
+- `SharedMemory`, what the connections to one database share, such as `<database>-shm`:
+  - `open(vfs: &SharedVfs, path, owner_path) -> Result<SharedMemory, VfsError>`, over a file, or `open_private()`, memory
+    of its own without a file.
+  - `attach(&mut self) -> Result<Attendance, VfsError>`: `Attached` once this one counts among those who use the memory,
+    `Busy` while somebody empties it, `Unattended` where nobody uses it and this one cannot write. Whoever comes first
+    empties it. Until it answered `Attached`, what the memory holds says nothing.
+  - `region_count`, `grow_to(region_count: u32)`: the memory has regions of `REGION_LENGTH`, 32768 bytes.
+  - `read_at(buffer, offset)`, `write_at(bytes, offset)`: every access takes effect in the order of the calls, for this
+    connection and for all others. One of several bytes is no single step.
+  - `try_lock(locks: Range<u32>, LockKind) -> Result<bool, VfsError>`, `unlock(Range<u32>)`: the eight locks, 0 to 7.
+  - `is_writable`, and `delete(self)`, which takes the file away with the last use of it.
 - `LinuxVfs`: a unit struct over the files of Linux, with `Clone`, `Copy`, and `Debug`.
 - `MemoryVfs`: files that its clones share, with `Clone` and a `Debug` that shows no content. It holds shared state, so
   it has no comparison.
@@ -62,8 +77,36 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
     both clocks stand until `sleep` moves them on, without a wait.
   - `MemoryVfs::open_unnamed() -> OpenFile`: an empty file in memory that no path names and no other handle shares.
 - `VfsError { operation, kind, errno }`, `VfsOperation`, `VfsErrorKind`, `OpenMode`, `SyncMode`, `LockKind`,
-  `ByteRange`, `InvalidByteRange`, a unit struct, and `LinuxVfs` have the lawful `Eq`, `Ord`, and `Hash`; the two errors
-  have `Display`.
+  `Attendance`, `ByteRange`, `InvalidByteRange`, a unit struct, and `LinuxVfs` have the lawful `Eq`, `Ord`, and `Hash`;
+  the two errors have `Display`.
+
+## Memory that processes share
+
+SQLite maps the file `<database>-shm` into each process and reads and writes it by plain loads and stores with memory
+barriers. A package of Rattle cannot do that. Checked with the toolchain this repository pins:
+
+- An own system call or intrinsic, such as `mmap`, is refused: "only `core`, `alloc`, `os` and `std` can declare this".
+  `std` has no call that maps a file.
+- `extern "C"` is refused without a foreign image, and the language has no volatile access.
+- The atomics and `fence` of `std::sync::atomic` work.
+
+`SharedMemory` therefore reads and writes the file by position, with a fence around each access. On a local file system of
+Linux these calls and a shared mapping of the same file reach the same pages of the page cache, so both sides see each
+other's writes at once. That was tried with a program in C on a mapping of the file beside one in Rattle on this way, both
+at full speed, on ext4 and on tmpfs with Linux 6.18 on x86-64:
+
+- The header of a WAL index, written as two copies with a checksum: no copy with a wrong checksum passed for a whole one,
+  and no change count went back, in either direction.
+- Words of 4 bytes: none was seen half written in 250 million reads by the program in C and 5 million by the one in
+  Rattle.
+- A store on each side followed by a load of what the other one stored: never did both miss the store of the other, in
+  about 2 million rounds that overlapped.
+
+A read of 136 bytes takes about 0.2 microseconds, and so does a write, where a mapping needs a few nanoseconds.
+
+What the kernel promises for an access of several bytes is less than what was seen: another access can come between any
+two bytes. Whoever writes a value that a program with the C library reads without a checksum has to write it so that each
+state between is harmless.
 
 ## Assumptions and limits
 
@@ -77,8 +120,12 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
 - The locks of `LinuxVfs` are open file description locks. They work between processes and together with the locks
   a program with the C library of SQLite takes. Unlike those, they outlive the close of another handle of the same file
   in the same process.
+- One process must not open one database both by this package and by the C library of SQLite. The locks of the C library
+  belong to the process, and Linux drops all of them on a file as soon as the process closes any descriptor of it, also
+  one of this package. Different processes may use the two on one database at the same time.
 - A network file system may keep locks on one machine alone, lose them with its connection, or show a write late.
-  Nothing here notices that, so a database that more than one process opens belongs on a local disk.
+  Nothing here notices that, so a database that more than one process opens belongs on a local disk. The same holds for
+  `SharedMemory`, which needs a file system whose files and mappings share the page cache.
 - An empty file exists for `exists`, while `unixAccess` of SQLite takes it as missing; a caller that needs that asks for
   the size. A name too long for the file system gives `Ok(false)`, since no file can have it.
 - `sync_directory` of `LinuxVfs` passes over a folder the user may not open for reading with `Ok(())`, as SQLite does:
