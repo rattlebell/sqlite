@@ -36,6 +36,12 @@ describe('parseQuotedRows', () =>
     assert.throws(() => parseQuotedRows('1\nnonsense\n'), /no value of the mode quote: nonsense/u);
     assert.throws(() => parseQuotedRows('1'), /no value of the mode quote/u);
   });
+
+  it('leaves out a row without a column, and takes no value for one that is missing', () =>
+  {
+    assert.deepEqual(parseQuotedRows('\n\n1,2\n\n'), ['i:1,i:2']);
+    assert.throws(() => parseQuotedRows('1,\n'), /no value of the mode quote/u);
+  });
 });
 
 describe('normalizeRow', () =>

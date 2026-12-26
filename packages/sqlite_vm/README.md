@@ -116,7 +116,8 @@ The machine:
 
 - `Machine::new(vfs, main, MachineSettings)` is a connection to one database, given as a `Btree`. `attach` adds another
   and gives its `DatabaseId`, `attach_copy` adds the one that `VACUUM` fills under an id that the caller names, and
-  `detach` gives either back. `DatabaseId::TEMPORARY` is there from the start.
+  `detach` gives either back, also beside a statement or a transaction that does not reach it.
+  `DatabaseId::TEMPORARY` is there from the start.
 - `prepare` takes a program and gives a `StatementId`, for `bind`, `step`, and `row`: `Step::Row` for each row, then
   `Step::Done`, and the step after it begins anew. `reset` ends a run early, and `finalize` forgets the statement.
   Several statements can step in turns. `run_each` runs one to its end at once, hands out each row, and forgets it.
@@ -125,9 +126,10 @@ The machine:
 - `set_update_hook` tells of each change of a row as a `RowChange` with its `DatabaseId`, `set_commit_hook` asks before
   a commit, and `set_rollback_hook` tells of a rollback. These three and `set_progress_hook` take their closure boxed in
   an `Option`, and `None` takes the hook away.
-- `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`, and `statement_counters` what the runs of
-  one statement did, as `StatementCounters`. `is_in_transaction` answers whether a transaction begun by hand is open,
-  and `set_defer_foreign_keys` is the pragma of that name, which `defers_foreign_keys` reads.
+- `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`, of which `set_last_insert_rowid` sets the
+  last one, and `statement_counters` what the runs of one statement did, as `StatementCounters`. `is_in_transaction`
+  answers whether a transaction begun by hand is open, and `is_statement_running` whether a statement stands on a row.
+  `set_defer_foreign_keys` is the pragma of that name, which `defers_foreign_keys` reads.
 - `open_blob` holds a text or a blob of a row open as a statement, for `blob_length`, `read_blob`, `write_blob`, and
   `finalize`. Its program finds the value by `Instruction::LocateValue`.
 - `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas.
@@ -135,18 +137,22 @@ The machine:
 - `MachineSettings` holds the bounds of the machine: `temporary_limit_bytes`, `row_set_limit`, and
   `bloom_filter_limit_bytes` for what a statement keeps aside, `length_limit`, `depth_limit`, and `instruction_limit`.
   `temporary_storage`, a `TemporaryStorage`, says whether temporary files lie in files or in memory, and
-  `drop_temporary` closes the temporary database, so that the next one follows a change of it.
+  `drop_temporary` closes the temporary database, so that the next one follows a change of it. `has_temporary` tells
+  whether it is open. With `is_query_only` each statement that would write fails.
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`, and `ResultCode::primary` the one
   of its whole family, 19 there. The error itself says what the machine met and names nothing of the database: the text
   of SQLite for the person who wrote the statement is `message`.
 
 A database as a whole, for what no program can say:
 
-- `with_trees(database, job)` lends the `Btree` of a database that nobody uses to a closure, for the change of the
-  journal mode, a checkpoint, and the form of a new database.
+- `with_trees(database, job)` lends the `Btree` of a database that nobody uses to a closure, for a change of the journal
+  mode into or out of a log.
+- `checkpoint(database, mode)` copies the log of a database into it, which no open transaction may have used.
 - `reader(database)` gives a `DatabaseReader` with `page_count` and `read_page`, also while statements run and within a
   transaction. All pages in their order are the database as a file. `is_written` says whether the machine writes the
-  database at the moment.
+  database at the moment, and `has_changes` whether the open transaction has changed a page. `header` and
+  `data_version` are those of the trees and the pager, and `form` is the `NewDatabase` that would make another database
+  of the same form.
 - `read_apart(job)` lets a closure run programs that read for the connection itself, such as the ones that fetch a
   schema. A database that was in no transaction before is in none behind it, also within one begun by hand.
 - `copy_pages(database, copy, source, pages)` is a step of a backup into a database that nobody uses, out of the
@@ -154,7 +160,9 @@ A database as a whole, for what no program can say:
 - `replace_with_copy(database, copy)` puts the pages of the database that `attach_copy` added in place of the old ones,
   within the transaction, for a `VACUUM` without INTO.
 - `pager_settings` and `change_pager_settings` read and change the `PagerSettings` of a database at any time, and
-  `set_waiting` says how each database waits for a lock, also one that is attached later.
+  `set_waiting` says how each database waits for a lock, also one that is attached later. `set_secure_delete` and
+  `change_new_database` are those of the `Btree`, at any time too. `known_geometry` tells the size of the pages without
+  a look at the file, and `release_memory` gives the memory of every cache back.
 
 Functions, which are closures that the caller hands to the builder with their name in SQL, by `scalar_call` and
 `accumulator`: a `ScalarFunction` gives a value, an `AggregateFunction` an `Accumulator`, and a `WindowFunction` a

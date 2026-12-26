@@ -1,0 +1,458 @@
+//! VACUUM: what the new pages are, what a program sees of it on its connection, and what a failure or a crash leaves.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite::{
+    Connection, DatabasePlace, Error, ErrorKind, JournalMode, Limits, MemoryVfs, OpenMode, Settings, Synchronous,
+    TextEncoding, Value, Vfs,
+};
+use sqlite_test_support::crash_sweep::{states_of, sweep, sweep_recoveries, CrashChain};
+use sqlite_test_support::crash_vfs::{Crash, CrashVfs};
+use sqlite_test_support::files::{crash_of_program, plant_file, read_file};
+use sqlite_test_support::watched_vfs::{refuse_every_call, WatchedVfs};
+
+use crate::support::{
+    connect, connect_in_encoding, connect_to, connect_to_file, failure, message, rows, settings_over, shown, PATH,
+};
+
+pub fn run() {
+    free_pages_go();
+    a_new_form_comes_with_the_next_vacuum();
+    a_log_keeps_the_size_of_its_pages();
+    the_cache_fits_the_new_pages();
+    the_counters_stay();
+    a_statement_from_before_runs_behind_it();
+    the_schema_of_now_counts();
+    into_writes_a_file_of_its_own();
+    into_takes_a_text_alone();
+    the_words_are_those_of_sqlite();
+    a_connection_that_reads_copies_alone();
+    a_lock_of_another_connection_is_in_the_way();
+    each_database_has_its_own();
+    every_refused_call_leaves_the_file_whole();
+    a_refused_copy_leaves_its_source();
+    a_crash_leaves_the_old_file_or_the_new_one();
+}
+
+/// Tables with an index, a view, a trigger, a blob over several pages, and pages that are free.
+const SCRIPT: &str = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c); CREATE INDEX i ON t(b); \
+    CREATE VIEW v AS SELECT b FROM t; CREATE TABLE log(a); \
+    CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.a); END; \
+    INSERT INTO t VALUES(1, 'row 1', zeroblob(3000)), (2, 'row 2', zeroblob(3000)), (3, 'row 3', zeroblob(3000)); \
+    INSERT INTO t SELECT a + 3, 'row ' || (a + 3), c FROM t; INSERT INTO t SELECT a + 6, 'row ' || (a + 6), c FROM t; \
+    INSERT INTO t SELECT a + 12, 'more', c FROM t; INSERT INTO t SELECT a + 24, 'more', c FROM t; \
+    DELETE FROM t WHERE a > 5; DELETE FROM log";
+
+const READ: &str = "SELECT a, b, length(c) FROM t ORDER BY b DESC";
+
+fn filled(files: &MemoryVfs) -> Connection {
+    let connection = connect(files);
+    connection.run_script(SCRIPT).unwrap();
+    connection
+}
+
+fn number(connection: &Connection, sql: &str) -> i64 {
+    rows(connection, sql)[0].parse().unwrap()
+}
+
+fn open_with(files: &MemoryVfs, change: impl FnOnce(&mut Settings)) -> Connection {
+    let mut settings = settings_over(Arc::new(files.clone()));
+    change(&mut settings);
+    Connection::open_with(settings).unwrap()
+}
+
+/// The file is whole and has these rows for a program that opens it now.
+#[track_caller]
+fn check_file(files: &MemoryVfs, expected: &[String]) {
+    let connection = connect(files);
+    assert_eq!(rows(&connection, READ), expected);
+    assert_eq!(rows(&connection, "PRAGMA integrity_check"), ["ok"]);
+}
+
+fn free_pages_go() {
+    for encoding in [TextEncoding::Utf8, TextEncoding::Utf16Le] {
+        let files = MemoryVfs::new(1, 0);
+        let connection = connect_in_encoding(&files, encoding);
+        connection.run_script(SCRIPT).unwrap();
+        connection.run_script("PRAGMA user_version = 7; PRAGMA application_id = 9").unwrap();
+        let (expected, version) = (rows(&connection, READ), number(&connection, "PRAGMA schema_version"));
+        let before = read_file(&files, PATH).len();
+        assert!(number(&connection, "PRAGMA freelist_count") > 30);
+        connection.execute("VACUUM", ()).unwrap();
+        assert!(read_file(&files, PATH).len() < before / 3);
+        for connection in [&connection, &connect(&files)] {
+            assert_eq!(number(connection, "PRAGMA freelist_count"), 0);
+            assert_eq!(number(connection, "PRAGMA schema_version"), version + 1);
+            assert_eq!(rows(connection, "PRAGMA user_version"), ["7"]);
+            assert_eq!(rows(connection, "PRAGMA application_id"), ["9"]);
+        }
+        check_file(&files, &expected);
+        // The trigger and the index are there too.
+        connection.execute("INSERT INTO t VALUES(100, 'new', x'')", ()).unwrap();
+        assert_eq!(rows(&connection, "SELECT a FROM log"), ["100"]);
+        assert_eq!(rows(&connection, "SELECT a FROM t INDEXED BY i WHERE b = 'new'"), ["100"]);
+    }
+}
+
+fn a_new_form_comes_with_the_next_vacuum() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = filled(&files);
+    let expected = rows(&connection, READ);
+    connection.run_script("PRAGMA page_size = 1024; PRAGMA auto_vacuum = incremental").unwrap();
+    assert_eq!(rows(&connection, "PRAGMA page_size"), ["4096"]);
+    assert_eq!(rows(&connection, "PRAGMA auto_vacuum"), ["0"]);
+    connection.execute("VACUUM", ()).unwrap();
+    for connection in [&connection, &connect(&files)] {
+        assert_eq!(rows(connection, "PRAGMA page_size"), ["1024"]);
+        assert_eq!(rows(connection, "PRAGMA auto_vacuum"), ["2"]);
+    }
+    check_file(&files, &expected);
+
+    // A number that is no size takes back what was asked for before.
+    connection.run_script("PRAGMA page_size = 8192; PRAGMA page_size = 1000; PRAGMA auto_vacuum = 0; VACUUM").unwrap();
+    assert_eq!(rows(&connection, "PRAGMA page_size"), ["1024"]);
+    assert_eq!(rows(&connection, "PRAGMA auto_vacuum"), ["0"]);
+    check_file(&files, &expected);
+
+    // A database in memory keeps its pages, but not the mode.
+    let in_memory = connect_to(SCRIPT);
+    in_memory.run_script("PRAGMA page_size = 1024; PRAGMA auto_vacuum = 1; VACUUM; VACUUM").unwrap();
+    assert_eq!(rows(&in_memory, "PRAGMA page_size"), ["4096"]);
+    assert_eq!(rows(&in_memory, "PRAGMA auto_vacuum"), ["1"]);
+    assert_eq!(rows(&in_memory, READ), expected);
+}
+
+fn a_log_keeps_the_size_of_its_pages() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = open_with(&files, |settings| settings.journal_mode = Some(JournalMode::Wal));
+    connection.run_script(SCRIPT).unwrap();
+    let expected = rows(&connection, READ);
+    connection.run_script("PRAGMA page_size = 1024; VACUUM INTO 'copy.db'; VACUUM").unwrap();
+    assert_eq!(rows(&connection, "PRAGMA page_size"), ["4096"]);
+    assert_eq!(rows(&connection, "PRAGMA journal_mode"), ["wal"]);
+    assert_eq!(rows(&connection, READ), expected);
+    // It asks for the other size no more.
+    connection.run_script("PRAGMA journal_mode = delete; VACUUM").unwrap();
+    assert_eq!(rows(&connection, "PRAGMA page_size"), ["4096"]);
+    drop(connection);
+    check_file(&files, &expected);
+
+    let copy = connect_to_file(&files, "copy.db");
+    assert_eq!(rows(&copy, "PRAGMA page_size"), ["1024"]);
+    assert_eq!(rows(&copy, "PRAGMA journal_mode"), ["delete"]);
+    assert_eq!(rows(&copy, READ), expected);
+}
+
+/// With the old number of pages the cache would hold the whole database, whose pages are sixteen times as large now.
+fn the_cache_fits_the_new_pages() {
+    let watched = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let settings = Settings { cache_bytes: 1024 * 1024, ..settings_over(Arc::new(watched.clone())) };
+    let connection = Connection::open_with(settings).unwrap();
+    connection.run_script("CREATE TABLE t(a); INSERT INTO t VALUES(zeroblob(1000))").unwrap();
+    for _ in 0..12 {
+        connection.execute("INSERT INTO t SELECT a FROM t", ()).unwrap();
+    }
+    connection.run_script("PRAGMA page_size = 65536; VACUUM").unwrap();
+    assert_eq!(rows(&connection, "PRAGMA page_size"), ["65536"]);
+    let sum = "SELECT sum(length(a)) FROM t";
+    connection.query(sum, ()).unwrap();
+    let before = watched.calls();
+    assert_eq!(rows(&connection, sum), ["4096000"]);
+    assert!(watched.calls() - before > 30, "{}", watched.calls() - before);
+}
+
+fn the_counters_stay() {
+    let connection = filled(&MemoryVfs::new(1, 0));
+    connection.run_script("INSERT INTO t VALUES(50, 'x', 'y'); UPDATE t SET b = b WHERE a < 4").unwrap();
+    let counters = || {
+        let numbers = "SELECT changes(), total_changes(), last_insert_rowid()";
+        (connection.changes(), connection.total_changes(), connection.last_insert_rowid(), rows(&connection, numbers))
+    };
+    let before = counters();
+    assert_eq!((&before.0, &before.2), (&Ok(3), &Ok(50)));
+    for sql in ["VACUUM", "VACUUM INTO 'copy.db'"] {
+        assert_eq!(connection.execute(sql, ()), Ok(0));
+        assert_eq!(counters(), before, "{sql}");
+    }
+    assert!(connection.execute("VACUUM INTO 'copy.db'", ()).is_err());
+    assert_eq!(counters(), before);
+}
+
+fn a_statement_from_before_runs_behind_it() {
+    let connection = filled(&MemoryVfs::new(1, 0));
+    let read = connection.prepare(READ).unwrap();
+    let write = connection.prepare("INSERT INTO t VALUES(?, ?, ?)").unwrap();
+    let vacuum = connection.prepare("VACUUM").unwrap();
+    assert!(!vacuum.is_read_only());
+    let expected = rows(&connection, READ);
+    for page_size in [512, 4096, 65536] {
+        connection.execute(&format!("PRAGMA page_size = {page_size}"), ()).unwrap();
+        vacuum.execute(()).unwrap();
+        assert_eq!(rows(&connection, READ), expected);
+        assert_eq!(read.query(()).unwrap().len(), expected.len());
+        write.execute((70, "new", 1)).unwrap();
+        assert_eq!(read.query(()).unwrap().len(), expected.len() + 1);
+        connection.execute("DELETE FROM t WHERE a = 70", ()).unwrap();
+    }
+    // The tables of a module too.
+    connection.run_script("CREATE VIRTUAL TABLE f USING fts5(a); INSERT INTO f VALUES('some words')").unwrap();
+    connection.execute("VACUUM", ()).unwrap();
+    connection.execute("INSERT INTO f VALUES('more words')", ()).unwrap();
+    assert_eq!(rows(&connection, "SELECT id, c0 FROM f_content"), ["1|some words", "2|more words"]);
+}
+
+/// Another connection changes the schema between the compile and the run.
+fn the_schema_of_now_counts() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = filled(&files);
+    let vacuums = [connection.prepare("VACUUM").unwrap(), connection.prepare("VACUUM INTO ?1").unwrap()];
+    connect(&files).run_script("DROP TABLE log; DROP TRIGGER r; CREATE TABLE u(a); INSERT INTO u VALUES(1)").unwrap();
+    vacuums[1].execute(("copy.db",)).unwrap();
+    connect(&files).run_script("CREATE TABLE w(a); INSERT INTO w VALUES(2)").unwrap();
+    vacuums[0].execute(()).unwrap();
+    assert_eq!(rows(&connection, "SELECT u.a, w.a FROM u, w"), ["1|2"]);
+    assert_eq!(rows(&connect_to_file(&files, "copy.db"), "SELECT a FROM u"), ["1"]);
+}
+
+fn into_writes_a_file_of_its_own() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = filled(&files);
+    let (expected, before) = (rows(&connection, READ), read_file(&files, PATH));
+    connection.execute("PRAGMA page_size = 8192", ()).unwrap();
+    connection.execute("VACUUM main INTO 'co' || ?1", ("py.db",)).unwrap();
+    assert_eq!(read_file(&files, PATH), before);
+    let copy = connect_to_file(&files, "copy.db");
+    assert_eq!(rows(&copy, READ), expected);
+    assert_eq!(rows(&copy, "PRAGMA page_size"), ["8192"]);
+    assert_eq!(rows(&copy, "PRAGMA integrity_check"), ["ok"]);
+    let exists = (1, String::from("output file already exists"));
+    assert_eq!(message(&connection, "VACUUM INTO 'copy.db'"), exists);
+    assert_eq!(message(&connection, &format!("VACUUM INTO '{PATH}'")), exists);
+    // One without bytes is as good as none, and one without a name goes.
+    plant_file(&files, "/empty.db", b"");
+    connection.run_script("VACUUM INTO 'empty.db'; VACUUM INTO ''; VACUUM INTO ':memory:'").unwrap();
+    assert_eq!(rows(&connect_to_file(&files, "empty.db"), READ), expected);
+    // Nor does it take part in a transaction of the connection.
+    connection.run_script("BEGIN; INSERT INTO t VALUES(9, 9, 9); COMMIT").unwrap();
+}
+
+fn into_takes_a_text_alone() {
+    let connection = filled(&MemoryVfs::new(1, 0));
+    for value in [Value::Null, Value::Integer(5), Value::Blob(b"copy.db".to_vec())] {
+        let refused = failure(connection.execute("VACUUM INTO ?1", [value]));
+        assert_eq!(refused, (ErrorKind::Failed, 1, String::from("non-text filename")));
+    }
+    let junk = failure(connection.execute("VACUUM INTO abs('x', 'y')", ()));
+    assert_eq!(junk.2, "wrong number of arguments to function abs()");
+}
+
+fn the_words_are_those_of_sqlite() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = filled(&files);
+    connection.execute("BEGIN", ()).unwrap();
+    for sql in ["VACUUM", "VACUUM INTO 'copy.db'", "VACUUM INTO 5"] {
+        assert_eq!(message(&connection, sql), (1, String::from("cannot VACUUM from within a transaction")), "{sql}");
+    }
+    assert_eq!(connection.is_autocommit(), Ok(false));
+    connection.execute("COMMIT", ()).unwrap();
+    let mut stream = connection.stream("SELECT a FROM t", ()).unwrap();
+    assert!(stream.next().unwrap().is_ok());
+    let running = (1, String::from("cannot VACUUM - SQL statements in progress"));
+    assert_eq!(message(&connection, "VACUUM"), running);
+    assert_eq!(stream.count(), 4);
+    connection.execute("VACUUM", ()).unwrap();
+    assert_eq!(message(&connection, "VACUUM missing"), (1, String::from("unknown database missing")));
+    assert!(!files.exists("/copy.db").unwrap());
+}
+
+fn a_connection_that_reads_copies_alone() {
+    let files = MemoryVfs::new(1, 0);
+    let expected = rows(&filled(&files), READ);
+    let before = read_file(&files, PATH);
+    let place = DatabasePlace::File { path: String::from(PATH), access: OpenMode::ReadOnly };
+    let connection = open_with(&files, |settings| settings.place = place);
+    let refused = (8, String::from("attempt to write a readonly database"));
+    assert_eq!(message(&connection, "VACUUM"), refused);
+    connection.execute("VACUUM INTO 'copy.db'", ()).unwrap();
+    assert_eq!(rows(&connect_to_file(&files, "copy.db"), READ), expected);
+    assert_eq!(read_file(&files, PATH), before);
+}
+
+fn a_lock_of_another_connection_is_in_the_way() {
+    let files = MemoryVfs::new(1, 0);
+    let (connection, mut other) = (filled(&files), connect(&files));
+    let expected = rows(&connection, READ);
+    let before = read_file(&files, PATH);
+    let reader = other.begin().unwrap();
+    reader.query("SELECT a FROM t", ()).unwrap();
+    assert_eq!(message(&connection, "VACUUM"), (5, String::from("database is locked")));
+    assert_eq!(connection.is_autocommit(), Ok(true));
+    assert_eq!(read_file(&files, PATH), before);
+    connection.execute("VACUUM INTO 'copy.db'", ()).unwrap();
+    reader.commit().unwrap();
+    connection.execute("VACUUM", ()).unwrap();
+    assert_eq!(rows(&other, READ), expected);
+}
+
+fn each_database_has_its_own() {
+    let files = MemoryVfs::new(1, 0);
+    connect_to_file(&files, "other.db").run_script(SCRIPT).unwrap();
+    let connection = connect(&files);
+    connection.run_script("CREATE TABLE m(a); ATTACH 'other.db' AS x; ATTACH ':memory:' AS y").unwrap();
+    let (expected, before) = (rows(&connection, READ), read_file(&files, PATH));
+    connection.run_script("PRAGMA x.page_size = 512; VACUUM; VACUUM x; VACUUM y").unwrap();
+    assert_eq!(rows(&connection, READ), expected);
+    assert_eq!(rows(&connection, "PRAGMA x.page_size"), ["512"]);
+    assert_eq!(rows(&connection, "PRAGMA main.page_size"), ["4096"]);
+    assert_eq!(read_file(&files, PATH).len(), before.len());
+    // SQLite does nothing for the temporary one, but for a copy of it.
+    connection.run_script("VACUUM temp; CREATE TEMP TABLE u(a); INSERT INTO u VALUES(3); VACUUM temp").unwrap();
+    connection.execute("VACUUM temp INTO 'copy.db'", ()).unwrap();
+    assert_eq!(rows(&connect_to_file(&files, "copy.db"), "SELECT a FROM u"), ["3"]);
+    assert_eq!(rows(&connection, "SELECT a FROM temp.u"), ["3"]);
+    // The limit on what is attached does not count for the copy of a plain VACUUM.
+    connection.set_limits(Limits { attached: 0, ..Limits::default() }).unwrap();
+    connection.execute("VACUUM", ()).unwrap();
+}
+
+/// The two ways to keep a database whole. `Truncate` and `Persist` differ from `Delete` in the end of the journal
+/// alone, and `Memory` and `Off` keep nothing when the program ends in the middle of a commit.
+const MODES: [JournalMode; 2] = [JournalMode::Delete, JournalMode::Wal];
+
+/// Few pages, so that every call can be refused, and small ones that free pages are among.
+const SMALL: &str = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c); CREATE INDEX i ON t(b); \
+    CREATE VIEW v AS SELECT b FROM t; INSERT INTO t VALUES(1, 'one', zeroblob(9000)), (2, 'two', 2); \
+    UPDATE t SET c = zeroblob(3000) WHERE a = 1";
+
+/// Each call of the file system fails in turn. The file has the same rows behind it, for the connection and for a
+/// program that opens it after a crash of this one, and the connection can go on.
+fn every_refused_call_leaves_the_file_whole() {
+    for journal_mode in MODES {
+        let calls = refuse_every_call(|refusal| {
+            let watched = WatchedVfs::new(MemoryVfs::new(1, 0));
+            let journal_mode = Some(journal_mode);
+            let settings = Settings { cache_bytes: 0, journal_mode, ..settings_over(Arc::new(watched.clone())) };
+            let connection = Connection::open_with(settings).unwrap();
+            connection.run_script(SMALL).unwrap();
+            connection.run_script("PRAGMA page_size = 1024; PRAGMA auto_vacuum = 1").unwrap();
+            let expected = rows(&connection, READ);
+            let open_files = watched.open_files();
+            watched.refuse(refusal);
+            let answer = connection.execute("VACUUM", ());
+            let is_autocommit = connection.is_autocommit();
+            let was_refused = watched.lift_refusal();
+            let context = (journal_mode, refusal);
+            assert_eq!(is_autocommit, Ok(true), "{context:?}");
+            let stored = connect(&crash_of_program(&watched.files, PATH)).query(READ, ()).map(shown);
+            assert_eq!(stored.as_ref(), Ok(&expected), "{context:?}");
+            check_file(&crash_of_program(&watched.files, PATH), &expected);
+            assert_eq!(rows(&connection, READ), expected, "{context:?}");
+            assert_eq!(rows(&connection, "PRAGMA integrity_check"), ["ok"], "{context:?}");
+            let is_new = rows(&connection, "PRAGMA auto_vacuum") == ["1"];
+            assert!(is_new || answer.is_err(), "{context:?}");
+            connection.execute("VACUUM", ()).unwrap();
+            assert_eq!(rows(&connection, "PRAGMA auto_vacuum"), ["1"], "{context:?}");
+            // The file of the copy is closed, and a journal that stays is no other one than before.
+            assert!(watched.open_files() <= open_files + 1, "{context:?}: {}", watched.open_files());
+            was_refused
+        });
+        assert!(calls > 40, "{journal_mode:?}: {calls}");
+    }
+}
+
+fn a_refused_copy_leaves_its_source() {
+    for journal_mode in MODES {
+        let calls = refuse_every_call(|refusal| {
+            let watched = WatchedVfs::new(MemoryVfs::new(1, 0));
+            let settings =
+                Settings { journal_mode: Some(journal_mode), ..settings_over(Arc::new(watched.clone())) };
+            let connection = Connection::open_with(settings).unwrap();
+            connection.run_script(SMALL).unwrap();
+            let (expected, before) = (rows(&connection, READ), read_file(&watched.files, PATH));
+            watched.refuse(refusal);
+            let answer = connection.execute("VACUUM INTO 'copy.db'", ());
+            let was_refused = watched.lift_refusal();
+            assert_eq!(read_file(&watched.files, PATH), before, "{refusal:?}");
+            if answer.is_ok() {
+                let copy = connect_to_file(&crash_of_program(&watched.files, "copy.db"), "copy.db");
+                assert_eq!(rows(&copy, READ), expected, "{refusal:?}");
+            }
+            assert_eq!(rows(&connection, READ), expected, "{refusal:?}");
+            connection.execute("VACUUM INTO 'second.db'", ()).unwrap();
+            was_refused
+        });
+        assert!(calls > 20, "{calls}");
+    }
+}
+
+/// A database that is filled, vacuumed into pages of another size, changed, and vacuumed again.
+#[derive(Debug, Clone, Copy)]
+struct VacuumChain {
+    journal_mode: JournalMode,
+}
+
+/// What follows on `SMALL`, which is the first step of the chain.
+const LATER_STEPS: [&str; 4] = [
+    "PRAGMA page_size = 1024; PRAGMA auto_vacuum = 1; VACUUM",
+    "DELETE FROM t WHERE a = 1",
+    "PRAGMA page_size = 512; PRAGMA auto_vacuum = 0; VACUUM",
+    "INSERT INTO t VALUES(3, 'three', zeroblob(2000))",
+];
+
+impl CrashChain for VacuumChain {
+    /// The rows, or none before the first step, and whether the file is whole.
+    type State = (Vec<String>, Vec<String>);
+    type Database = Connection;
+    type Error = Error;
+
+    fn step_count(&self) -> usize {
+        1 + LATER_STEPS.len()
+    }
+
+    fn open(&self, vfs: &CrashVfs) -> Result<Connection, Error> {
+        // Without `Extra` a power loss can bring a deleted journal back, which undoes the last transaction.
+        let (journal_mode, synchronous) = (Some(self.journal_mode), Synchronous::Extra);
+        Connection::open_with(Settings { journal_mode, synchronous, ..settings_over(Arc::new(vfs.clone())) })
+    }
+
+    fn run_step(&self, index: usize, database: Connection, _: &CrashVfs) -> Result<Connection, Error> {
+        // The first script is one step only as one transaction.
+        let script = match index.checked_sub(1) {
+            None => format!("BEGIN; {SMALL}; COMMIT"),
+            Some(later) => String::from(LATER_STEPS[later]),
+        };
+        database.run_script(&script)?;
+        Ok(database)
+    }
+
+    fn read_state(&self, vfs: &CrashVfs) -> Result<Self::State, Error> {
+        let database = Connection::open_with(settings_over(Arc::new(vfs.clone())))?;
+        let is_empty = database.query("SELECT 1 FROM sqlite_schema", ())?.is_empty();
+        let stored = if is_empty { Vec::new() } else { shown(database.query(READ, ())?) };
+        Ok((stored, shown(database.query("PRAGMA integrity_check", ())?)))
+    }
+
+    fn is_device_fault(error: &Error) -> bool {
+        matches!(error.kind(), ErrorKind::Io | ErrorKind::CannotOpen)
+    }
+
+    fn is_durable_at_once(&self) -> bool {
+        true
+    }
+}
+
+fn a_crash_leaves_the_old_file_or_the_new_one() {
+    for journal_mode in MODES {
+        let chain = VacuumChain { journal_mode };
+        let states = states_of(&chain);
+        // A VACUUM changes no row.
+        assert!(states[1] == states[2] && states[3] == states[4] && states[2] != states[3], "{chain:?}");
+        assert!(states.iter().all(|(_, check)| *check == ["ok"]), "{chain:?}");
+        for (crash, seeds) in [(Crash::Program, 1), (Crash::PowerLoss, 4)] {
+            let findings = sweep(&chain, &states, crash, seeds);
+            assert!(findings.steps > 60, "{chain:?}: {}", findings.steps);
+            assert_eq!((findings.broken, findings.forgotten), (vec![], vec![]), "{chain:?}, {crash:?}");
+        }
+        assert!(sweep_recoveries(&chain, &states, Crash::PowerLoss) > 0, "{chain:?}");
+    }
+}

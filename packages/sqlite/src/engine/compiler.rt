@@ -29,6 +29,7 @@ use crate::engine::questions::{ask_once, Refusal};
 use crate::engine::schemas::{spend_schema_row, SchemaReading, Schemas};
 use crate::engine::state::{CompileFailure, CompilerState, HeldState, TextOrigin};
 use crate::engine::tasks::Task;
+use crate::flags::Flag;
 
 /// A text that was compiled: what the statement at its start does, and what a program asks of it before it runs.
 ///
@@ -55,6 +56,11 @@ pub(crate) struct Compiled {
     pub(crate) needs_schemas: bool,
     /// What it reaches. SQLite counts an EXPLAIN as its statement there too. A task says it in its answer.
     pub(crate) reach: Reach,
+    /// Whether it reads or writes a database, so that `Settings::checks_database` holds before it runs. The checks that
+    /// a program asks for do not count.
+    pub(crate) uses_database: bool,
+    /// Whether the number of the rows that it changed is a row of its own. `PRAGMA count_changes`
+    pub(crate) tells_changes: bool,
     /// The databases whose statistics are other ones behind it.
     pub(crate) analyzed_databases: Vec<DatabaseId>,
     /// What its program rests on of the values of its parameters, or `None` without a program.
@@ -133,7 +139,8 @@ impl Compiled {
     pub(crate) fn weight(&self) -> usize {
         let program = match &self.work {
             Work::Program(program) => program.byte_count(),
-            Work::Nothing | Work::Task(_) => 0,
+            Work::Task(task) => task.byte_count(),
+            Work::Nothing => 0,
         };
         let columns = self.columns.iter().map(|column| {
             size_of::<Column>() + column.name.len() + column.declared_type.as_ref().map_or(0, String::len)
@@ -210,6 +217,19 @@ impl Compiler {
                 Err(failure)
             }
             compiled => compiled,
+        }
+    }
+
+    /// Takes note of what a statement of this reach left behind it, also one that failed: the schemas that are `changed`
+    /// ones by now, and the databases whose statistics are other ones. A CREATE and an ALTER TABLE had theirs read
+    /// themselves, so the schemas are those that a DROP, a rollback, or a failure left. The next text reads them, so
+    /// that no read which fails is taken for a failure of this statement.
+    pub(crate) fn note_ran(&self, reach: Reach, analyzed: &[DatabaseId], changed: Vec<DatabaseId>, is_done: bool) {
+        // SQLite reads nothing behind a DROP, so no setting may change by that.
+        let is_own_change = is_done && reach == Reach::Databases;
+        self.schemas.note_old(changed, if is_own_change { SchemaReading::NewRows } else { SchemaReading::Anew });
+        if is_done {
+            self.schemas.note_analyzed(analyzed);
         }
     }
 
@@ -351,6 +371,8 @@ fn compile_text(
         is_query: false,
         needs_schemas: false,
         reach: Reach::Nothing,
+        uses_database: false,
+        tells_changes: false,
         analyzed_databases: Vec::new(),
         planned_parameters: None,
     };
@@ -359,46 +381,67 @@ fn compile_text(
     };
 
     let plan = plan(&statement, &state.plan_environment(&encode_slots(values, state.encoding)))?;
+    let bounded = |program: Program| {
+        if program.instruction_count() > state.limits.program_instructions {
+            return Err(CompileFailure::ProgramTooLarge);
+        }
+        Ok(Work::Program(Arc::new(program)))
+    };
+    let explained = explained_pragma(&statement);
+    let mut is_read_only = is_read_only(&statement) && explained.as_ref().is_none_or(Task::is_read_only);
+    let changes_column = find_changes_column(&statement, state);
+    let mut uses_database = !statement.databases.is_empty();
     let (work, columns, needs_schemas, reach) = match plan.compile()? {
         CompiledStatement::Program(program) => {
-            if program.instruction_count() > state.limits.program_instructions {
-                return Err(CompileFailure::ProgramTooLarge);
-            }
-            let explained = explained_pragma(&statement);
             let needs_schemas = rests_on_schemas(&statement) || explained.as_ref().is_some_and(Task::needs_schemas);
             let opens_database = match &explained {
                 Some(task) => task.would_open_database(state, environment)?,
                 None => false,
             };
             let reach = if opens_database { Reach::Databases } else { reach_of(&statement) };
-            (Work::Program(Arc::new(program)), columns_of(&statement, &plan), needs_schemas, reach)
+            let columns = match changes_column {
+                Some(name) => vec![Column { name: String::from(name), declared_type: None }],
+                None => columns_of(&statement, &plan),
+            };
+            (bounded(program)?, columns, needs_schemas, reach)
         }
         CompiledStatement::Task(task) => {
-            let task = Task::new(task)?;
+            let task = Task::new(task, uses_database);
+            if task.programs().any(|program| program.instruction_count() > state.limits.program_instructions) {
+                return Err(CompileFailure::ProgramTooLarge);
+            }
+            is_read_only = task.is_read_only();
+            uses_database = task.uses_database();
             let (columns, needs_schemas) = (task.columns(), task.needs_schemas());
-            (Work::Task(task), columns, needs_schemas, Reach::Nothing)
+            match task.plan_program(state, environment)? {
+                Some(program) => (bounded(program)?, columns, needs_schemas, Reach::Databases),
+                None => (Work::Task(task), columns, needs_schemas, Reach::Nothing),
+            }
         }
     };
     Ok(Compiled {
         work,
         columns: Arc::new(columns),
         parameters: parameters_of(&statement),
-        is_read_only: is_read_only(&statement),
+        is_read_only,
         changes_rows: changes_rows(&statement),
         is_query: matches!(statement.kind, BoundStatement::Select(_)),
         needs_schemas,
         reach,
+        uses_database,
+        tells_changes: changes_column.is_some(),
         analyzed_databases: analyzed_databases(&statement),
         planned_parameters: Some(plan.read_parameters().clone()),
         ..empty
     })
 }
 
-/// The PRAGMA behind an EXPLAIN, which is not carried out, where this version has it.
+/// The PRAGMA behind an EXPLAIN, which is not carried out.
 fn explained_pragma(statement: &PreparedStatement) -> Option<Task> {
     statement.explain?;
     let BoundStatement::Pragma { database, name, value } = &statement.kind else { return None };
-    Task::new(ConnectionTask::Pragma { database: *database, name: name.clone(), value: value.clone() }).ok()
+    let pragma = ConnectionTask::Pragma { database: *database, name: name.clone(), value: value.clone() };
+    Some(Task::new(pragma, false))
 }
 
 fn reach_of(statement: &PreparedStatement) -> Reach {
@@ -475,6 +518,20 @@ fn changes_rows(statement: &PreparedStatement) -> bool {
     let is_change =
         matches!(statement.kind, BoundStatement::Insert(_) | BoundStatement::Update(_) | BoundStatement::Delete(_));
     is_change && statement.explain.is_none()
+}
+
+/// The column of the row that tells how many rows a statement changed, where `PRAGMA count_changes` asks for one. A
+/// RETURNING takes its place. `sqlite3Insert`, `sqlite3Update`, and `sqlite3DeleteFrom`
+fn find_changes_column(statement: &PreparedStatement, state: &CompilerState) -> Option<&'static str> {
+    if !state.flags.is_on(Flag::CountChanges) || statement.explain.is_some() {
+        return None;
+    }
+    match &statement.kind {
+        BoundStatement::Insert(insert) if insert.returning.is_none() => Some("rows inserted"),
+        BoundStatement::Update(update) if update.returning.is_none() => Some("rows updated"),
+        BoundStatement::Delete(delete) if delete.returning.is_none() => Some("rows deleted"),
+        _ => None,
+    }
 }
 
 fn analyzed_databases(statement: &PreparedStatement) -> Vec<DatabaseId> {

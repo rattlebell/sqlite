@@ -1,0 +1,154 @@
+#![dialect(Rust)]
+
+//! What a task has of the connection: the one way from a statement that is no program to the settings, the machine, and
+//! the databases.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{TextEncoding, Value};
+use rattlebell__sqlite_vm::{BuildError, CallError, DatabaseId, Program, VmError};
+
+use crate::engine::compiler::{Compiler, Work};
+use crate::engine::connected::ConnectedDatabases;
+use crate::engine::databases::DatabaseSettings;
+use crate::engine::lock_wait::LockWait;
+use crate::engine::own_programs::{holding_program, OwnRunner};
+use crate::engine::schemas::{try_encodings, Schemas};
+use crate::engine::state::{HeldState, TextOrigin};
+use crate::engine::tasks::failure::fail_at_start;
+use crate::engine::tasks::{Rows, TaskFailure};
+use crate::flags::Flag;
+
+/// A connection while it carries out a task.
+pub(crate) struct TaskContext<'e> {
+    /// Runs programs on the machine of the connection.
+    pub(crate) runner: OwnRunner<'e>,
+    /// The compiler, with the schemas and the state that has the settings of SQL.
+    pub(crate) compiler: &'e Compiler,
+    /// Where each database is and how it is used.
+    pub(crate) databases: &'e mut ConnectedDatabases,
+    /// How a call waits for the locks of others.
+    pub(crate) lock_wait: &'e LockWait,
+    /// The values of the parameters of the statement.
+    pub(crate) parameters: &'e [Value],
+    /// The encoding of their texts and of the programs that the task holds.
+    pub(crate) encoding: TextEncoding,
+}
+
+impl TaskContext<'_> {
+    /// The schemas of the connection.
+    pub(crate) fn schemas(&self) -> &Schemas {
+        self.compiler.schemas()
+    }
+
+    /// The state as it is now.
+    pub(crate) fn state(&self) -> HeldState {
+        self.compiler.state()
+    }
+
+    /// Whether a switch is on.
+    pub(crate) fn is_on(&self, flag: Flag) -> bool {
+        self.state().flags.is_on(flag)
+    }
+
+    /// Has the temporary database open, as SQLite does for each PRAGMA that names it.
+    pub(crate) fn open_temporary(&mut self) -> Result<(), TaskFailure> {
+        self.runner.machine.pager_settings(DatabaseId::TEMPORARY)?;
+        self.databases.follow_temporary(self.runner.machine);
+        Ok(())
+    }
+
+    /// How a database is used, which has to be open.
+    pub(crate) fn settings_of(&self, database: DatabaseId) -> Result<DatabaseSettings, TaskFailure> {
+        let connected = self.databases.get(database).ok_or(VmError::UnknownDatabase)?;
+        Ok(connected.settings)
+    }
+
+    /// Changes that.
+    pub(crate) fn change_settings(
+        &mut self,
+        database: DatabaseId,
+        change: impl FnOnce(&mut DatabaseSettings),
+    ) -> Result<(), TaskFailure> {
+        Ok(self.databases.change(self.runner.machine, database, change)?)
+    }
+
+    /// Changes it for every database, those that are opened later too.
+    pub(crate) fn change_all_settings(
+        &mut self,
+        change: impl Fn(&mut DatabaseSettings),
+    ) -> Result<(), TaskFailure> {
+        Ok(self.databases.change_all(self.runner.machine, change)?)
+    }
+
+    /// Changes it for the database that a PRAGMA names, and for every one where it names none.
+    pub(crate) fn change_named_settings(
+        &mut self,
+        named: Option<DatabaseId>,
+        change: impl Fn(&mut DatabaseSettings),
+    ) -> Result<(), TaskFailure> {
+        match named {
+            Some(database) => self.change_settings(database, change),
+            None => self.change_all_settings(change),
+        }
+    }
+
+    /// Opens a database to read it, as the program of a statement would: a transaction begun by hand keeps it.
+    pub(crate) fn hold(&mut self, database: DatabaseId) -> Result<(), TaskFailure> {
+        self.run_program(|encoding| holding_program(encoding, database)).map(drop)
+    }
+
+    /// Runs a program for the statement of the task, and answers its rows. It rests on no schema, so it may be the first
+    /// that meets the encoding of the main database and is written in each until one is right.
+    pub(crate) fn run_program(
+        &mut self,
+        write: impl Fn(TextEncoding) -> Result<Arc<Program>, BuildError>,
+    ) -> Result<Rows, TaskFailure> {
+        let known = self.state().encoding;
+        Ok(try_encodings(known, |encoding| Ok(self.runner.run_as_statement(write(encoding)?, encoding)?))?)
+    }
+
+    /// Runs the program that a task begins with for its values, with the parameters of the statement, and answers its
+    /// one row, whose texts are in `encoding`.
+    pub(crate) fn run_values(&mut self, program: &Arc<Program>) -> Result<Vec<Value>, TaskFailure> {
+        let rows = self.runner.run_with_values(Arc::clone(program), self.parameters).map_err(fail_at_start)?;
+        Ok(rows.into_iter().next().unwrap_or_default())
+    }
+
+    /// Runs a statement of the connection itself to its end, and answers its rows.
+    pub(crate) fn run_statement(&mut self, text: &str) -> Result<Rows, TaskFailure> {
+        let (schemas, databases) = (self.compiler.schemas(), self.schemas().databases());
+        let compiler = self.compiler;
+        let ran = schemas.try_under_new(&databases, &mut self.runner, |runner| {
+            let compiled = compiler.compile(text, &[], TextOrigin::Connection, runner)?;
+            let Work::Program(program) = &compiled.work else {
+                return Err(CallError::failed("the connection runs a program for itself alone").into());
+            };
+            let ran = runner.run_as_statement(Arc::clone(program), compiled.encoding);
+            let changed = runner.machine.take_changed_schemas();
+            compiler.note_ran(compiled.reach, &compiled.analyzed_databases, changed, ran.is_ok());
+            Ok(ran?)
+        });
+        Ok(ran?)
+    }
+
+    /// Runs statements of the connection itself, such as an ANALYZE, under a limit of `PRAGMA analysis_limit` that goes
+    /// with them. Another limit makes every kept statement old, as each ANALYZE does.
+    pub(crate) fn run_under_analysis_limit(
+        &mut self,
+        statements: &[String],
+        limit: u32,
+    ) -> Result<(), TaskFailure> {
+        let state = self.compiler.schemas().state();
+        let own_limit = state.get().analysis_limit;
+        let is_other = !statements.is_empty() && limit != own_limit;
+        if is_other {
+            state.replace(|state| state.analysis_limit = limit);
+        }
+        let ran = statements.iter().try_for_each(|statement| self.run_statement(statement).map(drop));
+        if is_other {
+            state.replace(|state| state.analysis_limit = own_limit);
+        }
+        ran
+    }
+}

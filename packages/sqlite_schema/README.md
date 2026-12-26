@@ -210,7 +210,8 @@ the call, and can go to another thread. A connection that changes its functions 
 `Arc`, and whoever holds a clone keeps those from before.
 
 - `functions` is the registry of the connection, a `FunctionRegistry` of `sqlite_functions`.
-- `Collations` finds a collation, the three of SQLite among them. `BuiltInCollations` finds these three alone.
+- `Collations` finds a collation, the three of SQLite among them. `BuiltInCollations` finds these three alone, and
+  `BuiltInCollations::ALL` lists them with their names, in the order of `PRAGMA collation_list`.
 - `Modules` gives the virtual tables, each as a `ModuleTable`: the handle that programs name it by, a `VirtualTable` of
   `sqlite_vm`, its `TableDeclaration`, and whether it takes writes, both as the connected handle has them. The pragmas
   show the key that the module declares. A `KeyDeclaration::Integer`, as `sqlite_dbpage` has one in `pgno`, is no name of
@@ -328,7 +329,8 @@ Its trees and rows stand in the order in which SQLite makes them, first the tabl
 
 ## Protection
 
-- **Names.** A name that begins with `sqlite_` cannot be made, unless `PRAGMA writable_schema` is on.
+- **Names.** A name that begins with `sqlite_` cannot be made, unless `PRAGMA writable_schema` is on. `is_internal_name`
+  says of any name whether it is one of these.
 - **Defensive mode** takes back what `writable_schema` gives, and refuses a write to a shadow table and the CREATE of a
   name that is one. Within another statement, `Environment::is_within_statement`, it keeps no shadow table, since a
   module has to write its own, and still takes back what `writable_schema` gives. A suffix of a module may hold an

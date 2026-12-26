@@ -8,9 +8,9 @@ use std::sync::Arc;
 use rattlebell__sqlite_format::{PageNumber, SchemaFormat, TextEncoding, Value, ValueRef};
 use rattlebell__sqlite_schema::{DatabaseSchema, SchemaHeader};
 use rattlebell__sqlite_vm::{
-    BuildError, CallError, CountedStep, DatabaseId, DatabaseUse, Direction, HeaderField, HostStatement, Instruction,
-    Machine, Program, ProgramBuilder, Register, RegisterRange, Root, RoutineBuilder, Row, TableSource,
-    TransactionAction, VirtualTable,
+    BuildError, CallError, Condition, CountedStep, DatabaseId, DatabaseUse, Direction, HeaderField, HostStatement,
+    Instruction, Machine, Program, ProgramBuilder, Register, RegisterRange, Root, RoutineBuilder, Row, TableSource,
+    TransactionAction, VirtualTable, WriteIntent,
 };
 
 use crate::engine::deep_stack::Stack;
@@ -50,11 +50,40 @@ pub(crate) struct OwnRunner<'e> {
 }
 
 impl OwnRunner<'_> {
-    /// Runs a program of `opening_program` for a statement of the program that has none of its own. So a transaction
-    /// begun by hand keeps the databases, as behind any other statement.
-    pub(crate) fn open_databases(&mut self, opening: Arc<Program>) -> Result<(), CallError> {
-        let statement = self.machine.prepare(opening);
-        self.machine.run_each(statement, &mut |_| Ok(()))
+    /// Runs a program, whose texts are in `encoding`, for a statement of the program that has none of its own, and
+    /// answers its rows. So a transaction begun by hand keeps the databases that it opens and what it writes, as behind
+    /// any other statement.
+    pub(crate) fn run_as_statement(
+        &mut self,
+        program: Arc<Program>,
+        encoding: TextEncoding,
+    ) -> Result<Vec<Vec<Value>>, CallError> {
+        let rows = self.run_with_values(program, &[])?;
+        let in_utf8 = |row: Vec<Value>| row.into_iter().map(|value| value.into_utf8(encoding)).collect();
+        Ok(rows.into_iter().map(in_utf8).collect())
+    }
+
+    /// The same with the values of the parameters, whose texts are in the encoding of the program, as those of the
+    /// rows are.
+    pub(crate) fn run_with_values(
+        &mut self,
+        program: Arc<Program>,
+        values: &[Value],
+    ) -> Result<Vec<Vec<Value>>, CallError> {
+        let mut rows = Vec::new();
+        let statement = self.machine.prepare(program);
+        for (place, value) in values.iter().enumerate() {
+            if let Err(error) = self.machine.bind(statement, place, value.clone()) {
+                // The value counts, not the end of a statement that never ran.
+                let _ = self.machine.finalize(statement);
+                return Err(error.into());
+            }
+        }
+        self.machine.run_each(statement, &mut |row| {
+            rows.push(row.to_values());
+            Ok(())
+        })?;
+        Ok(rows)
     }
 }
 
@@ -140,6 +169,86 @@ pub(crate) fn opening_program(
     build(encoding, &schemas.iter().map(under_schema).collect::<Vec<_>>(), |_| ())
 }
 
+/// Opens a database to read it whatever its schema is, and gives no row.
+pub(crate) fn holding_program(encoding: TextEncoding, database: DatabaseId) -> Result<Arc<Program>, BuildError> {
+    build(encoding, &[reading(database)], |_| ())
+}
+
+/// Gives a field of the header of a database.
+pub(crate) fn field_program(
+    encoding: TextEncoding,
+    database: DatabaseId,
+    field: HeaderField,
+) -> Result<Arc<Program>, BuildError> {
+    build(encoding, &[reading(database)], |routine| {
+        let values = routine.registers(1);
+        for into in registers_of(values) {
+            routine.push(Instruction::ReadHeader { database, field, into });
+        }
+        routine.push(Instruction::EmitRow { values });
+    })
+}
+
+/// Writes a field of the header of a database, which gets its first page where it is empty, and gives no row.
+pub(crate) fn field_change_program(
+    encoding: TextEncoding,
+    database: DatabaseId,
+    field: HeaderField,
+    number: i32,
+) -> Result<Arc<Program>, BuildError> {
+    build(encoding, &[writing(database)], |routine| {
+        let values = routine.registers(1);
+        routine.push(Instruction::Load { value: Value::Integer(i64::from(number)), into: values });
+        for value in registers_of(values) {
+            routine.push(Instruction::WriteHeader { database, field, value });
+        }
+    })
+}
+
+/// Has a database with auto-vacuum give its free pages back on request, or with each commit, and gives no row. One
+/// without auto-vacuum stays as it is. `setMeta6` of `sqlite3Pragma` in `pragma.c`.
+pub(crate) fn vacuum_mode_program(
+    encoding: TextEncoding,
+    database: DatabaseId,
+    is_incremental: bool,
+) -> Result<Arc<Program>, BuildError> {
+    build(encoding, &[writing(database)], |routine| {
+        let (value, end) = (routine.register(), routine.label());
+        routine.push(Instruction::LargestRoot { database, into: value });
+        let has_no_map = Condition::IsFalse { register: value, if_null: false };
+        routine.push(Instruction::JumpIf { condition: has_no_map, to: end });
+        routine.push(Instruction::Load { value: Value::Integer(is_incremental.into()), into: value.into() });
+        routine.push(Instruction::WriteHeader { database, field: HeaderField::IncrementalVacuum, value });
+        routine.place(end);
+    })
+}
+
+/// Begins a transaction that writes a database, changes nothing, and gives no row.
+pub(crate) fn writing_program(encoding: TextEncoding, database: DatabaseId) -> Result<Arc<Program>, BuildError> {
+    build(encoding, &[writing(database)], |_| ())
+}
+
+/// Gives up to `pages` free pages of a database back, and gives no row. The branch `PragTyp_INCREMENTAL_VACUUM` of
+/// `sqlite3Pragma` in `pragma.c`.
+pub(crate) fn vacuuming_program(
+    encoding: TextEncoding,
+    database: DatabaseId,
+    pages: i32,
+) -> Result<Arc<Program>, BuildError> {
+    build(encoding, &[writing(database)], |routine| {
+        let left = routine.registers(1);
+        routine.push(Instruction::Load { value: Value::Integer(i64::from(pages)), into: left });
+        let (each, end) = (routine.label(), routine.label());
+        routine.place(each);
+        routine.push(Instruction::IncrementalVacuum { database, if_done: end });
+        for register in registers_of(left) {
+            routine.push(Instruction::DecrementJumpIfZero { register, to: end });
+        }
+        routine.push(Instruction::Jump { to: each });
+        routine.place(end);
+    })
+}
+
 /// Connects a virtual table, and gives no row.
 pub(crate) fn connecting_program(
     encoding: TextEncoding,
@@ -200,6 +309,11 @@ fn build(
 /// Reads a database whatever its schema is.
 fn reading(database: DatabaseId) -> DatabaseUse {
     DatabaseUse { database, write: None, schema_cookie: None }
+}
+
+/// Writes it whatever its schema is.
+fn writing(database: DatabaseId) -> DatabaseUse {
+    DatabaseUse { write: Some(WriteIntent::Reserved), ..reading(database) }
 }
 
 fn push_header(routine: &mut RoutineBuilder, database: DatabaseId) {

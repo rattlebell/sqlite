@@ -14,12 +14,13 @@ use rattlebell__sqlite_schema::{DatabaseSchema, OpenDatabase, SchemaRows};
 use rattlebell__sqlite_vm::{CallError, DatabaseId, Row, VmError};
 
 use crate::core::row_budget::RowBudget;
-use crate::engine::deep_stack::DeepStack;
+use crate::engine::deep_stack::{DeepStack, Stack};
 use crate::engine::modules::ModuleView;
 use crate::engine::own_programs::{header_of, header_program, schema_program, schema_row_of, RunProgram};
 use crate::engine::state::{CompileFailure, CompilerState, SharedState, TextOrigin};
 use crate::flags::Flag;
 
+/// Every encoding that a database can have.
 const ENCODINGS: [TextEncoding; 3] = [TextEncoding::Utf8, TextEncoding::Utf16Le, TextEncoding::Utf16Be];
 
 /// What SQLite would read of a schema in the place of this package, which always reads all of it, and when. Of two that
@@ -95,6 +96,18 @@ impl Schemas {
     /// `vdbe.c`. A rollback leaves them as they are.
     pub(crate) fn note_analyzed(&self, databases: &[DatabaseId]) {
         self.known.lock().without_statistics.extend(databases.iter().copied());
+    }
+
+    /// Forgets a database that was detached, with its connected virtual tables and what is known of its schema.
+    pub(crate) fn forget(&self, database: DatabaseId, stack: Stack<'_>) {
+        self.known.lock().forget(database);
+        let before = self.state.replace(|state| {
+            let Some(name) = state.catalog.schema(database).map(|schema| schema.name().clone()) else { return };
+            state.modules.forget(&name, &state.catalog, |_| false);
+            state.catalog.detach(database);
+            state.statistics.detach(database);
+        });
+        before.release(stack);
     }
 
     /// Whether `Compiler::read_old` has something to do before what rests on the schemas counts. Within a statement the
@@ -185,6 +198,9 @@ impl Schemas {
         if self.known.lock().old.contains_key(&database) {
             return Ok(true);
         }
+        if is_unopened(database, runner) {
+            return Ok(false);
+        }
         let state = self.state.get();
         let mut cookie = None;
         let ran = runner.run(header_program(state.encoding, database)?, &mut |row| {
@@ -225,16 +241,20 @@ impl Schemas {
             self.known.lock().old.remove(&database);
             return Ok(());
         };
-        let opened = known.opened().clone();
-        let rows = fetch_schema(&state, database, runner)?;
-        // Also where a row is malformed.
-        self.known.lock().is_encoding_known |= !rows.rows().is_empty();
-        let is_within_statement =
-            runner.is_within_statement() || matches!(reading, SchemaReading::NewRows | SchemaReading::AllRows);
-        let origin = TextOrigin::Stored { is_within_statement };
-        let read = runner.stack().run_deep(|deep| parse_schema(&state, opened, rows, origin, deep));
-        let read = read.ok_or(CompileFailure::NoStack)??;
-        let before = self.state.replace(|state| take_schema(state, read, reading));
+        let before = if is_unopened(database, runner) {
+            self.state.replace(CompilerState::empty_temporary)
+        } else {
+            let opened = known.opened().clone();
+            let rows = fetch_schema(&state, database, runner)?;
+            // Also where a row is malformed.
+            self.known.lock().is_encoding_known |= !rows.rows().is_empty();
+            let is_within_statement =
+                runner.is_within_statement() || matches!(reading, SchemaReading::NewRows | SchemaReading::AllRows);
+            let origin = TextOrigin::Stored { is_within_statement };
+            let read = runner.stack().run_deep(|deep| parse_schema(&state, opened, rows, origin, deep));
+            let read = read.ok_or(CompileFailure::NoStack)??;
+            self.state.replace(|state| take_schema(state, read, reading))
+        };
         // The two are one state, so the second is the last holder of the schema before.
         drop(state);
         before.release(runner.stack());
@@ -270,6 +290,13 @@ impl KnownSchemas {
         self.old.insert(database, noted.max(reading));
     }
 
+    /// Drops every note of a database.
+    fn forget(&mut self, database: DatabaseId) {
+        self.old.remove(&database);
+        self.with_old_tables.remove(&database);
+        self.without_statistics.remove(&database);
+    }
+
     /// The databases whose connected tables are to be forgotten now, which no later call names again.
     fn take_old_tables(&mut self) -> BTreeSet<DatabaseId> {
         let noted = mem::take(&mut self.with_old_tables);
@@ -277,6 +304,12 @@ impl KnownSchemas {
         self.with_old_tables = waiting;
         due
     }
+}
+
+/// Whether a database is the temporary one before its first use, which is empty. A program that looks at it would open
+/// it, and SQLite has none then.
+fn is_unopened(database: DatabaseId, runner: &dyn RunProgram) -> bool {
+    database == DatabaseId::TEMPORARY && runner.idle_machine().is_some_and(|machine| !machine.has_temporary())
 }
 
 /// Counts a row that is read of a schema against `Limits::schema_bytes`.
@@ -290,32 +323,40 @@ pub(crate) fn spend_schema_row(budget: &mut RowBudget, row: Row<'_>) -> Result<(
     })
 }
 
+/// What `attempt` gives in the encoding that a database turns out to have. The one that is known is tried first.
+pub(crate) fn try_encodings<Answer>(
+    known: TextEncoding,
+    mut attempt: impl FnMut(TextEncoding) -> Result<Answer, CompileFailure>,
+) -> Result<Answer, CompileFailure> {
+    let mut answer = attempt(known);
+    for encoding in ENCODINGS.into_iter().filter(|encoding| *encoding != known) {
+        let error = answer.as_ref().err().and_then(CompileFailure::machine_error);
+        if !matches!(error, Some(VmError::EncodingDiffers)) {
+            break;
+        }
+        answer = attempt(encoding);
+    }
+    answer
+}
+
 /// The rows of the schema of a database. The main one says which encoding all of them have, so it is tried in each.
 fn fetch_schema(
     state: &CompilerState,
     database: DatabaseId,
     runner: &mut dyn RunProgram,
 ) -> Result<SchemaRows, CompileFailure> {
-    let fetched = fetch_schema_in(state.encoding, state, database, runner)?;
-    if let Some(rows) = fetched {
-        return Ok(rows);
+    if database != DatabaseId::MAIN {
+        return fetch_schema_in(state.encoding, state, database, runner);
     }
-    let others = ENCODINGS.into_iter().filter(|encoding| database == DatabaseId::MAIN && *encoding != state.encoding);
-    for encoding in others {
-        if let Some(rows) = fetch_schema_in(encoding, state, database, runner)? {
-            return Ok(rows);
-        }
-    }
-    Err(CompileFailure::NotRun(VmError::EncodingDiffers.into()))
+    try_encodings(state.encoding, |encoding| fetch_schema_in(encoding, state, database, runner))
 }
 
-/// The same in one encoding, or `None` where the database has another one.
 fn fetch_schema_in(
     encoding: TextEncoding,
     state: &CompilerState,
     database: DatabaseId,
     runner: &mut dyn RunProgram,
-) -> Result<Option<SchemaRows>, CompileFailure> {
+) -> Result<SchemaRows, CompileFailure> {
     let is_within_statement = runner.is_within_statement();
     let (mut rows, mut refusal, mut budget) = (None, None, RowBudget::new(state.limits.schema_bytes));
     let ran = runner.run(schema_program(encoding, database)?, &mut |row| {
@@ -338,11 +379,8 @@ fn fetch_schema_in(
     if let Some(refusal) = refusal {
         return Err(refusal.into());
     }
-    match ran {
-        Err(error) if error.error == VmError::EncodingDiffers => Ok(None),
-        Err(error) => Err(CompileFailure::NotRun(error)),
-        Ok(()) => rows.map(Some).ok_or(CompileFailure::NotRun(VmError::DamagedSchema.into())),
-    }
+    ran?;
+    Ok(rows.ok_or(VmError::DamagedSchema)?)
 }
 
 /// Whether every column behind the rowid is NULL.

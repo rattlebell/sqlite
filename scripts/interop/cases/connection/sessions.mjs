@@ -1,6 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 
-import { findSessionDifferences } from '../../connection/sessions.mjs';
+import { compareConnectionTopic, findSessionDifferences } from '../../connection/sessions.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
 import {
   openSession, openSessionFiles, PACKAGE_DATABASE, startDatabase, toSessionPath,
@@ -436,13 +436,6 @@ const topics = [
   },
 ];
 
-const compareTopic = async (bench, { statements, setup = [] }, { encoding }) =>
-{
-  const session = await openSession(bench, 'connection');
-  await startDatabase(session, { encoding: encoding, setup: setup });
-  expectNoDifferences(await findSessionDifferences(session, statements));
-};
-
 const readingStatements = [
   'SELECT 1',
   'SELECT * FROM t',
@@ -487,7 +480,7 @@ const faults = [
 ];
 
 export const connectionSessionCases = [
-  ...createTopicCases({ subject: 'connection', firstSeed: 0, topics: topics, check: compareTopic }),
+  ...createTopicCases({ subject: 'connection', firstSeed: 0, topics: topics, check: compareConnectionTopic }),
   ...faults.map(({ name, spoil }) => ({
     name: `connection: ${name}`,
     run: (bench) => compareOverFault(bench, spoil),

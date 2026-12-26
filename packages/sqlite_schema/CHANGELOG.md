@@ -190,6 +190,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - A key that a module declares beside the rowid has an index in its `Table`, and `table_info` and `index_list` show it.
     One in place of the rowid keeps its collations and its directions. INDEXED BY takes the index of either.
   - `IndexValue::column` gives the column that a term of an index is.
+- tell the collations and the names that SQLite has itself (#74)
+  - `BuiltInCollations::ALL` lists the collations of SQLite, each with its name.
+  - `is_internal_name` answers whether a name is one that SQLite keeps for itself.
 
 ### Fixes
 

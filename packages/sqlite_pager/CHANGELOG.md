@@ -15,6 +15,8 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
   - `PagerError` has the new variants `Interrupted`, `WalNeedsPath`, and `SavepointOpen`.
 - bound the cache by bytes (#66)
   - `PagerSettings::cache_limit` is a `CacheLimit`. `CacheLimit::Pages` is the number that it was before.
+- set what a PRAGMA sets of a cache and a journal (#74)
+  - `PagerSettings` has the new fields `spill_limit` and `journal_size_limit`. Their defaults keep what it did.
 
 ### Features
 
@@ -36,6 +38,13 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
     `Vfs::open_temporary`, so that the memory of a transaction stays bounded and the file system sees all it takes.
 - compare and copy a budget for locks (#71)
   - `LockBudget` has `Debug`, `Clone`, and the lawful `Eq`, `Ord`, and `Hash`.
+- set what a PRAGMA sets of a cache and a journal (#74)
+  - `PagerSettings::spill_limit` says from how many pages on changed ones go into the file before the commit, or that
+    none does, and `journal_size_limit` how long a journal stays that `JournalMode::Persist` leaves behind.
+  - `Pager::release_cache` gives the memory of the unchanged pages back, and `Pager::has_changes` tells whether the open
+    transaction has changed a page. Until it has, `Pager::change_settings` changes its journal mode, its `synchronous`,
+    and its `auto_checkpoint_frames` too.
+  - `Pager::last_geometry` tells the size of the pages outside of a transaction, without a look at the file.
 
 ## 0.1.0
 

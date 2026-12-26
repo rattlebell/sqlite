@@ -15,7 +15,7 @@ use crate::engine::compiler::{find_statement, Compiled, Reach, Work};
 use crate::engine::deep_stack::Stack;
 use crate::engine::own_programs::OwnRunner;
 use crate::engine::schemas::SchemaReading;
-use crate::engine::state::CompileFailure;
+use crate::engine::tasks::{TaskContext, TaskFailure};
 use crate::engine::Engine;
 use crate::error::Error;
 
@@ -136,18 +136,33 @@ impl Engine {
                 encoded = encode_slots(&values, compiled.encoding);
             }
             self.check_guard()?;
+            if compiled.uses_database {
+                self.check_databases(stack)?;
+            }
             let program = match &compiled.work {
                 Work::Nothing => return Ok((None, Run { compiled, source: RowSource::Ended })),
                 Work::Task(task) => {
-                    let mut runner = OwnRunner { machine: &mut self.machine, stack };
-                    let answer = task.carry_out(&mut runner, self.compiler.schemas());
+                    let answer = task.carry_out(&mut TaskContext {
+                        runner: OwnRunner { machine: &mut self.machine, stack },
+                        compiler: &self.compiler,
+                        databases: &mut self.databases,
+                        lock_wait: &self.lock_wait,
+                        parameters: &encoded,
+                        encoding: compiled.encoding,
+                    });
+                    self.note_changes();
                     let opens_database = match &answer {
                         Ok(answer) => answer.opens_database,
-                        // SQLite refuses the text before it opens anything, and meets a lock or a fault of the file
-                        // as it does.
-                        Err(failure) => matches!(failure, CompileFailure::NotRun(_)),
+                        Err(failure) => task.has_opened_before(failure),
                     };
                     self.follow_transaction(if opens_database { Reach::Databases } else { Reach::Nothing });
+                    if matches!(&answer, Err(TaskFailure::Outdated(_))) && retries < MAX_SCHEMA_RETRIES {
+                        retries += 1;
+                        // The machine tells nothing of a database of another encoding that somebody put there.
+                        self.compiler.schemas().note_old([DatabaseId::MAIN], SchemaReading::Anew);
+                        compiled = self.compile_anew(&compiled.text, &values, stack)?;
+                        continue;
+                    }
                     let mut rows = answer?.rows.into_iter();
                     let first = rows.next();
                     return Ok((first, Run { compiled, source: RowSource::Ready(rows) }));
@@ -231,7 +246,8 @@ impl Engine {
         }
         run.source = RowSource::Ended;
         self.finish(statement, &run.compiled, stepped.map(|_| ()))?;
-        Ok(None)
+        let changes = i64::try_from(self.changes()).unwrap_or(i64::MAX);
+        Ok(run.compiled.tells_changes.then(|| vec![Value::Integer(changes)]))
     }
 
     /// Forgets a statement that came to its end, and does what is due behind it.
@@ -242,23 +258,19 @@ impl Engine {
         answer: Result<(), CallError>,
     ) -> Result<(), Error> {
         let finalized = self.machine.finalize(statement).map_err(CallError::from);
-        let answer = answer.and(finalized);
-        if answer.is_ok() {
-            self.compiler.schemas().note_analyzed(&compiled.analyzed_databases);
-        }
-        self.settle(compiled.reach, answer)
+        self.settle(compiled.reach, &compiled.analyzed_databases, answer.and(finalized))
     }
 
     /// What is due behind every statement, also behind one that failed: the switch that goes back with the transaction,
-    /// and a note of the schemas that are other ones by now. A CREATE and an ALTER TABLE had theirs read themselves, so
-    /// these are the ones that a DROP, a rollback, or a failure left. The next text reads them, so that no read which
-    /// fails is taken for a failure of this statement. `reach` is that of the statement.
-    pub(crate) fn settle(&mut self, reach: Reach, answer: Result<(), CallError>) -> Result<(), Error> {
+    /// and the notes of `Compiler::note_ran`. `reach` and `analyzed` are those of the statement.
+    pub(crate) fn settle(
+        &mut self,
+        reach: Reach,
+        analyzed: &[DatabaseId],
+        answer: Result<(), CallError>,
+    ) -> Result<(), Error> {
         self.follow_transaction(reach);
-        // SQLite reads nothing behind a DROP, so no setting may change by that.
-        let is_own_change = reach == Reach::Databases && answer.is_ok();
-        let reading = if is_own_change { SchemaReading::NewRows } else { SchemaReading::Anew };
-        self.compiler.schemas().note_old(self.machine.take_changed_schemas(), reading);
+        self.compiler.note_ran(reach, analyzed, self.machine.take_changed_schemas(), answer.is_ok());
         Ok(answer?)
     }
 }

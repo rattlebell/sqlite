@@ -1,0 +1,157 @@
+#![dialect(Rust)]
+
+//! `VACUUM`, as `sqlite3RunVacuum` in `vacuum.c`: it fills a new database with what stands in the old one, and without
+//! INTO its pages take the place of the old ones, within the transaction that holds these.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{NewDatabase, PageGeometry, Value};
+use rattlebell__sqlite_pager::PagerSettings;
+use rattlebell__sqlite_planner::VacuumTask;
+use rattlebell__sqlite_vfs::OpenMode;
+use rattlebell__sqlite_vm::{DatabaseId, Program, TransactionAction};
+
+use crate::engine::databases::{has_log, DatabaseSettings, OpenedDatabase};
+use crate::engine::own_programs::transaction_program;
+use crate::engine::schemas::SchemaReading;
+use crate::engine::state::CompileFailure;
+use crate::engine::tasks::attach::{c_text, place_of, require_room};
+use crate::engine::tasks::failure::{fail_at_start, refuse};
+use crate::engine::tasks::{TaskContext, TaskFailure};
+use crate::settings::DatabasePlace;
+
+/// The number of `PRAGMA synchronous` for a file that nobody opens again.
+const SYNCHRONOUS_OFF: u8 = 0;
+
+/// A `VACUUM` with its programs.
+pub(crate) struct Vacuum {
+    /// The database that is written anew.
+    database: DatabaseId,
+    /// The id that the new one has meanwhile.
+    copy: DatabaseId,
+    /// Gives the name of the file behind INTO, if there is one.
+    file: Option<Arc<Program>>,
+    /// Begins the transaction.
+    begin: Arc<Program>,
+    /// Fills the new database.
+    fill: Arc<Program>,
+}
+
+impl Vacuum {
+    /// What the planner made of the statement.
+    pub(crate) fn new(task: VacuumTask) -> Vacuum {
+        Vacuum {
+            database: task.database,
+            copy: task.new_database,
+            file: task.file.map(Arc::new),
+            begin: Arc::new(task.begin),
+            fill: Arc::new(task.copy),
+        }
+    }
+
+    /// Its programs in the order they run.
+    pub(crate) fn programs(&self) -> Vec<&Arc<Program>> {
+        self.file.iter().chain([&self.begin, &self.fill]).collect()
+    }
+
+    /// Does it. Whatever fails leaves the database as it was, and with INTO the file that was created. The switches of
+    /// ATTACH do not count for it.
+    pub(crate) fn carry_out(&self, context: &mut TaskContext<'_>) -> Result<(), TaskFailure> {
+        let file = match &self.file {
+            Some(program) => Some(context.run_values(program)?.into_iter().next().unwrap_or(Value::Null)),
+            None => None,
+        };
+        if context.runner.machine.is_in_transaction() {
+            return Err(refuse("cannot VACUUM from within a transaction"));
+        }
+        if context.runner.machine.is_statement_running() {
+            return Err(refuse("cannot VACUUM - SQL statements in progress"));
+        }
+        if self.database == DatabaseId::TEMPORARY {
+            context.open_temporary()?;
+        }
+        let opened = self.open_copy(file.as_ref(), context)?;
+
+        let last_insert_rowid = context.runner.machine.counters().last_insert_rowid;
+        context.runner.machine.attach_copy(opened.trees, self.copy)?;
+        let answer = self.write_copy(context);
+        if answer.is_err() && context.runner.machine.is_in_transaction() {
+            // The failure that led here counts, not one of the rollback, which the next statement finishes.
+            let _ = end_transaction(TransactionAction::Rollback, context);
+        }
+        let detached = context.runner.machine.detach(self.copy);
+        // A row of a schema counts as an inserted one for the machine, but no program asked for it.
+        context.runner.machine.set_last_insert_rowid(last_insert_rowid);
+        context.schemas().note_old(context.databases.ids(), SchemaReading::Anew);
+        answer?;
+        Ok(detached.map(drop)?)
+    }
+
+    /// Opens the new database: the file of that name, which has to be empty, or a temporary one without a name.
+    fn open_copy(&self, file: Option<&Value>, context: &mut TaskContext<'_>) -> Result<OpenedDatabase, TaskFailure> {
+        let source = context.settings_of(self.database)?;
+        let default = DatabaseSettings::default();
+        let settings = DatabaseSettings {
+            pager: PagerSettings { cache_limit: source.pager.cache_limit, ..default.pager },
+            synchronous: if file.is_some() { source.synchronous } else { SYNCHRONOUS_OFF },
+            spill_limit: source.spill_limit,
+            ..default
+        };
+        let (name, place) = match file {
+            None => (Vec::new(), DatabasePlace::Temporary),
+            Some(value @ Value::Text(_)) => {
+                require_room(context)?;
+                let name = c_text(Some(value), context.encoding);
+                // Also for a connection that only reads: it writes a file that was none before.
+                let place = place_of(&name, OpenMode::ReadWriteCreate, context)?;
+                (name, place)
+            }
+            Some(_) => return Err(refuse("non-text filename")),
+        };
+        let opened = context.databases.open_copy(&place, &settings);
+        opened.map_err(|error| TaskFailure::NotOpened(error.of_file(&String::from_utf8_lossy(&name))))
+    }
+
+    /// Fills the new database within a transaction, puts its pages where they belong, and commits.
+    fn write_copy(&self, context: &mut TaskContext<'_>) -> Result<(), TaskFailure> {
+        if self.file.is_some() && context.runner.machine.reader(self.copy)?.page_count() > 0 {
+            return Err(refuse("output file already exists"));
+        }
+        context.runner.run_with_values(Arc::clone(&self.begin), &[]).map_err(fail_at_start)?;
+        // Behind the begin, since nobody else changes the database from there on.
+        let form = self.form_of_copy(context)?;
+        context.runner.machine.change_new_database(self.copy, |new| *new = form)?;
+        context.runner.run_with_values(Arc::clone(&self.fill), &[])?;
+        if self.file.is_none() {
+            context.runner.machine.replace_with_copy(self.database, self.copy)?;
+        }
+        end_transaction(TransactionAction::Commit, context)
+    }
+
+    /// What the new database is made of: the same as the old one, but for what a PRAGMA asked for since.
+    fn form_of_copy(&self, context: &mut TaskContext<'_>) -> Result<NewDatabase, TaskFailure> {
+        let encoding = context.state().encoding;
+        let mut source = context.runner.machine.reader(self.database)?;
+        let (header, form) = (source.header()?, source.form()?);
+        if has_log(header.as_ref()) && self.file.is_none() {
+            // A log holds pages of one size, and SQLite asks for no other one later either.
+            context.databases.note_asked(self.database, |asked| asked.page_size = None);
+        }
+        let old = NewDatabase { encoding, ..form };
+        let asked = context.databases.get(self.database).map(|connected| connected.asked).unwrap_or_default();
+        let page_size = asked.page_size.filter(|_| !context.databases.is_in_memory(self.database));
+        // The bytes that an extension reserved stay. A page that is too small for them stays as it was too.
+        let geometry = page_size.and_then(|size| PageGeometry::new(size, old.geometry.reserved()).ok());
+        Ok(NewDatabase {
+            geometry: geometry.unwrap_or(old.geometry),
+            auto_vacuum: asked.auto_vacuum.unwrap_or(old.auto_vacuum),
+            ..old
+        })
+    }
+}
+
+fn end_transaction(action: TransactionAction, context: &mut TaskContext<'_>) -> Result<(), TaskFailure> {
+    let program = transaction_program(context.encoding, action).map_err(CompileFailure::from)?;
+    context.runner.run_with_values(program, &[])?;
+    Ok(())
+}

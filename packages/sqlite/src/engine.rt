@@ -4,7 +4,9 @@
 //! that are kept for the next time. The one door to the packages below, of which no type of theirs that names a
 //! database, a statement, or a machine leaves it.
 
+mod checks;
 mod compiler;
+mod connected;
 mod databases;
 mod deep_stack;
 mod lock_wait;
@@ -22,22 +24,25 @@ use std::sync::Arc;
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::{DatabaseAccess, NameFault, SchemaError, SchemaErrorKind};
 use rattlebell__sqlite_syntax::Text;
-use rattlebell__sqlite_vm::{CallError, Machine, MachineSettings, TransactionAction, VmError};
+use rattlebell__sqlite_vm::{CallError, DatabaseId, Machine, MachineSettings, TransactionAction, VmError};
 
 use crate::core::parameter_slots::encode_slots;
 use crate::core::statement_cache::StatementCache;
 use crate::core::transaction_end::{check_open, GuardEnding};
+use crate::engine::checks::is_whole;
 use crate::engine::compiler::{Compiler, Reach};
-use crate::engine::databases::open_database;
+use crate::engine::connected::ConnectedDatabases;
+use crate::engine::databases::access_of;
 use crate::engine::deep_stack::Stack;
 use crate::engine::lock_wait::LockWait;
 use crate::engine::own_programs::{transaction_program, OwnRunner, RunProgram};
 use crate::engine::schemas::SchemaReading;
-use crate::engine::state::{set_flag, CompileFailure, CompilerState, TextOrigin};
+use crate::engine::state::{set_flag, tell_machine, CompileFailure, CompilerState, TextOrigin};
+use crate::engine::tasks::{change_journal_mode, TaskContext};
 use crate::error::Error;
 use crate::flags::{Flag, Flags};
 use crate::limits::Limits;
-use crate::settings::Settings;
+use crate::settings::{JournalMode, Settings};
 
 pub(crate) use crate::engine::compiler::Compiled;
 pub(crate) use crate::engine::run::Run;
@@ -52,8 +57,10 @@ pub(crate) struct Engine {
     machine: Machine,
     /// The machine has it too, for the SQL that runs within a statement.
     compiler: Arc<Compiler>,
+    /// Where each database is and how it is used.
+    databases: ConnectedDatabases,
     cache: StatementCache<Arc<Compiled>>,
-    /// The main database has it too.
+    /// Every database waits by it.
     lock_wait: LockWait,
     /// How many transactions were begun by hand, which is the number of the last one.
     transaction_count: u64,
@@ -77,30 +84,53 @@ impl Engine {
     /// statement that reads it says so.
     pub fn open(settings: Settings) -> Result<Engine, Error> {
         let lock_wait = LockWait::new(settings.busy_timeout, &settings.vfs);
-        let main = open_database(&settings, &lock_wait)?;
-        let limits = settings.limits.bounded();
-        let mut machine_settings = MachineSettings::default();
-        limits.write_into_machine(&mut machine_settings);
-        let state = CompilerState::new(
-            settings.flags,
-            limits,
-            settings.time_zone,
-            settings.new_database.encoding,
-            main.access,
-        );
+        let mut databases = ConnectedDatabases::new(&settings);
+        let main = databases.open(&settings.place, settings.new_database)?;
+        let state = CompilerState::new(&settings, access_of(&main.place));
+        let mut machine_settings =
+            MachineSettings { temporary_storage: settings.temporary_storage, ..MachineSettings::default() };
+        state.limits.write_into_machine(&mut machine_settings);
         let compiler = Arc::new(Compiler::new(state));
         let mut machine = Machine::new(settings.vfs, main.trees, machine_settings);
+        databases.add(DatabaseId::MAIN, main.place);
+        machine.set_waiting(lock_wait.waiting());
         machine.set_sql_compiler(compiler.clone());
-        machine.set_defer_foreign_keys(settings.flags.is_on(Flag::DeferredForeignKeys));
-        Ok(Engine {
+        for flag in Flag::ALL {
+            tell_machine(&mut machine, flag, settings.flags.is_on(flag));
+        }
+        let mut engine = Engine {
             machine,
             compiler,
+            databases,
             cache: StatementCache::new(settings.cached_statements, CACHED_BYTES),
             lock_wait,
             transaction_count: 0,
             has_open_transaction: false,
             guarded: None,
-        })
+        };
+        if let Some(journal_mode) = settings.journal_mode {
+            engine.take_journal_mode(journal_mode)?;
+        }
+        Ok(engine)
+    }
+
+    /// Gives the main database the journal mode of the settings, which reads the header of its file, so a fault of that
+    /// shows with the open.
+    fn take_journal_mode(&mut self, asked: JournalMode) -> Result<(), Error> {
+        let encoding = self.compiler.state().encoding;
+        let mut context = TaskContext {
+            runner: OwnRunner { machine: &mut self.machine, stack: Stack::Unknown },
+            compiler: &self.compiler,
+            databases: &mut self.databases,
+            lock_wait: &self.lock_wait,
+            parameters: &[],
+            encoding,
+        };
+        let taken = change_journal_mode(DatabaseId::MAIN, Some(asked), &mut context)?;
+        if asked == JournalMode::Wal && taken != asked {
+            return Err(Error::unsupported("the journal mode WAL for a database without a file"));
+        }
+        Ok(())
     }
 
     /// Takes note that the program makes another call. Whatever the engine does up to the next one waits for the locks
@@ -164,6 +194,21 @@ impl Engine {
         self.compiler.schemas().note_old(self.machine.take_changed_schemas(), SchemaReading::Anew);
     }
 
+    /// Looks through each database that was not looked through yet, right before the first statement that uses one.
+    /// `Settings::checks_database`. One with a fault is refused, and is looked at again before the next statement.
+    fn check_databases(&mut self, stack: Stack<'_>) -> Result<(), Error> {
+        for database in self.databases.unchecked() {
+            let mut runner = OwnRunner { machine: &mut self.machine, stack };
+            let is_whole = is_whole(database, self.compiler.schemas(), &mut runner);
+            self.follow_transaction(Reach::Nothing);
+            if !is_whole? {
+                return Err(VmError::DamagedSchema.into());
+            }
+            self.databases.note_checked(database);
+        }
+        Ok(())
+    }
+
     fn compile(&mut self, text: &str, values: &[Value], stack: Stack<'_>) -> Result<Arc<Compiled>, Error> {
         let mut runner = OwnRunner { machine: &mut self.machine, stack };
         let compiled = self.compiler.compile(text, values, TextOrigin::Connection, &mut runner);
@@ -221,7 +266,7 @@ impl Engine {
             let ran = self.run_action(action);
             // A statement released it, or rolled back to one before it.
             let is_gone = matches!(&ran, Err(CallError { error: VmError::NoSavepoint, .. }));
-            self.settle(Reach::Transaction, ran).map_err(|error| {
+            self.settle(Reach::Transaction, &[], ran).map_err(|error| {
                 let is_open = !is_gone && self.transaction() == Some(guarded);
                 EndingFailure { error, is_open }
             })?;
@@ -245,13 +290,15 @@ impl Engine {
         !self.machine.is_in_transaction()
     }
 
-    /// Takes note of what the programs did to the transaction that ran since the last call. `reach` is that of the
-    /// statement among them that is not of the engine itself, and `Reach::Nothing` without one.
+    /// Takes note of what the programs did that ran since the last call: to the transaction, and whether one opened the
+    /// temporary database. `reach` is that of the statement among them that is not of the engine itself, and
+    /// `Reach::Nothing` without one.
     ///
     /// The machine turns `Flag::DeferredForeignKeys` off with each transaction, also with that of a `SELECT 1` or of a
     /// program of the engine. For SQLite it goes behind a statement that reaches something and leaves no transaction
     /// open, also a COMMIT that is refused for that: `bIsReader` in `sqlite3VdbeHalt`. Else the machine gets it back.
     fn follow_transaction(&mut self, reach: Reach) {
+        self.databases.follow_temporary(&mut self.machine);
         let was_open = self.has_open_transaction;
         self.has_open_transaction = self.machine.is_in_transaction();
         if self.has_open_transaction && !was_open {
@@ -304,9 +351,12 @@ impl Engine {
         set_flag(&mut self.machine, self.compiler.schemas().state(), flag, is_on);
     }
 
-    /// Takes the switches of `Settings::hardened`, and its limits where they are lower than those of now. Behind it the
-    /// connection is as one that was opened so.
+    /// Takes the switches of `Settings::hardened`, its limits where they are lower than those of now, and the look
+    /// through each database that had none. Behind it the connection is as one that was opened so, but that it keeps
+    /// the databases that are attached.
     pub fn harden(&mut self) {
+        self.databases.checks_databases = true;
+        self.databases.attaches_uris = false;
         let old = self.flags();
         let mut flags = old;
         flags.harden();
@@ -318,7 +368,7 @@ impl Engine {
         self.set_limits(self.limits().hardened());
     }
 
-    /// The limits that count now, each at most as its default.
+    /// The limits that count now, as `Limits::bounded` gives them.
     pub fn limits(&self) -> Limits {
         self.compiler.state().limits
     }

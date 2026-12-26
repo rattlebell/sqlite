@@ -23,12 +23,12 @@ const begins = {
   exclusive: 'BEGIN EXCLUSIVE;',
 };
 
-// A party that works by SQL. ask runs statements and gives BUSY, DONE, or their one value. The version is what the
-// query versionQuery gives and what the statement of writeVersion(version) changes.
-export const createSqlParty = ({ name, ask, finish, versionQuery, writeVersion }) =>
+// A party that works by SQL. ask runs statements and gives BUSY, DONE, or their one value. The version is the
+// user_version of the header.
+export const createSqlParty = ({ name, ask, finish }) =>
 {
-  const read = () => ask(versionQuery);
-  const change = (version) => ask(writeVersion(version));
+  const read = () => ask('PRAGMA user_version;');
+  const change = (version) => ask(`PRAGMA user_version = ${version};`);
 
   return {
     name: name,
@@ -43,7 +43,7 @@ export const createSqlParty = ({ name, ask, finish, versionQuery, writeVersion }
   };
 };
 
-const createSqliteParty = async (bench, versionSql) =>
+const createSqliteParty = async (bench) =>
 {
   const sqlite = bench.startSqlite();
   // sqlite3 reads the file as it starts, under a shared lock that would refuse the other party an exclusive one.
@@ -66,7 +66,7 @@ const createSqliteParty = async (bench, versionSql) =>
     return answer === '' ? DONE : answer;
   };
 
-  return createSqlParty({ ...versionSql, name: 'sqlite3', ask: ask, finish: () => sqlite.finish() });
+  return createSqlParty({ name: 'sqlite3', ask: ask, finish: () => sqlite.finish() });
 };
 
 const expectOutcome = async (outcome, expected, what) =>
@@ -166,14 +166,10 @@ const checkWalLock = async (bench, holder, other) =>
 };
 
 // A case for each lock that either party holds, over notes. packageParty is how the names of the cases call the party
-// of the package, which createPackageParty(bench) starts once the notes are there. versionSql has the versionQuery and
-// the writeVersion of createSqlParty for sqlite3.
-export const createLockCases = ({ subject, packageParty, createPackageParty, versionSql }) =>
+// of the package, which createPackageParty(bench) starts once the notes are there.
+export const createLockCases = ({ subject, packageParty, createPackageParty }) =>
 {
-  const startParties = async (bench) => [
-    await createPackageParty(bench),
-    await createSqliteParty(bench, versionSql),
-  ];
+  const startParties = async (bench) => [await createPackageParty(bench), await createSqliteParty(bench)];
   const sides = [
     { holder: packageParty, other: 'sqlite3', toHolderFirst: (parties) => parties },
     { holder: 'sqlite3', other: packageParty, toHolderFirst: (parties) => parties.toReversed() },

@@ -50,7 +50,9 @@ const toWord = ({ null: isNull, blob, escaped, text, number }) =>
   return `t:${statementToHex(bytes)}`;
 };
 
-// The rows of an output with one character for each of its bytes, each as words parted by commas.
+// The rows of an output with one character for each of its bytes, each as words parted by commas. A row without a
+// column, which shows as an empty line, is left out: PRAGMA incremental_vacuum has one for each page in sqlite3, and
+// none in the package.
 export const parseQuotedRows = (output) =>
 {
   const rows = [];
@@ -59,6 +61,12 @@ export const parseQuotedRows = (output) =>
 
   while (place < output.length)
   {
+    if (words.length === 0 && output[place] === '\n')
+    {
+      place += 1;
+      continue;
+    }
+
     valuePattern.lastIndex = place;
     const match = valuePattern.exec(output);
     const end = output[valuePattern.lastIndex];
