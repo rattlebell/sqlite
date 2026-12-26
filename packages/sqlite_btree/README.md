@@ -59,9 +59,9 @@ Transactions:
   and `settings()`. A shared reference changes nothing past the trees.
 - `geometry() -> PageGeometry`: the size of the pages, while the database is empty the one of `new_database`.
 - `header()`, and `update_caller_fields(change)`, which writes the fields of the header the trees do not use, such as
-  the schema cookie, and the schema format, which a new database leaves at 0 until its first table is made.
-- `encoding() -> TextEncoding`: that of the texts, while the header names none the one of `new_database`. Whoever makes
-  the first table settles it by `set_encoding(encoding)` beside the schema format.
+  the schema cookie, and the schema format and the encoding, which a new database leaves open until whoever makes its
+  first table settles both.
+- `encoding() -> TextEncoding`: that of the texts, while the header names none the one of `new_database`.
 
 The whole database, past its trees. `FormatVersion` comes from `sqlite_format`, and `CheckpointMode`, `Waiting`,
 `PageCopy`, and `CopyProgress` from `sqlite_pager`:

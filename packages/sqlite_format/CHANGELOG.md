@@ -11,10 +11,11 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
     `Collation::Custom` holds an `Arc<CollatingFunction>`. A struct that had the trait becomes a closure that owns what
     it held.
 - leave the encoding open until the first table (#NN)
-  - `DatabaseHeader::encoding` is an `Option<TextEncoding>`, `None` for the 0 of a database in which no table was made,
-    which was read as UTF-8. `write_to` writes it back as 0, and `DatabaseHeader::new` begins with it whatever
-    `NewDatabase::encoding` says, as SQLite does. Whoever makes the first table writes the encoding with the format, and
-    whoever reads a file with `None` takes the encoding that he would give a new one.
+  - `DatabaseHeader::encoding` is gone. In its place `CallerFields` has the new field `encoding` beside `schema_format`,
+    an `Option<TextEncoding>`: `None` for the 0 of a database in which no table was made, which was read as UTF-8.
+    `write_to` writes it back as 0, and `DatabaseHeader::new` begins with it whatever `NewDatabase::encoding` says, as
+    SQLite does. Whoever makes the first table writes the encoding with the format, and whoever reads a file with `None`
+    takes the encoding that he would give a new one.
 
 ### Features
 

@@ -297,7 +297,8 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   leaves a schema behind that its connection cannot read. In a machine without a compiler the instruction does nothing,
   and `take_changed_schemas` names the database.
 - `attach` takes a database of any text encoding. A program over one whose encoding is not its own is
-  `VmError::EncodingDiffers`, as SQLite refuses to attach it.
+  `VmError::EncodingDiffers`, as SQLite refuses to attach it, whatever its schema cookie is. The main database gives a
+  connection its encoding, so there another cookie counts first.
 - No later `attach` gives an id again. A copy takes the id that its program names, which can be that of a database that
   `detach` gave back. So while a copy is attached, step no statement but those of the `VACUUM`.
 - The transaction holds the source of a copy: a program that writes the source begins it, such as one of

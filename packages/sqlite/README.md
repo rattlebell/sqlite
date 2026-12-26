@@ -223,9 +223,11 @@ fn take_over(connection: &Connection, path: &str) -> Result<u64, Error> {
   they fail with it too.
 - **What the connection may, the file may**: the one of a connection that only reads is attached to be read. It comes
   through `Settings::vfs`, a new one gets the encoding of the main one, and one with another encoding is refused, as in
-  SQLite. One that gets another encoding later, from another connection, is in the way of the statements that name it,
-  where SQLite then refuses every statement over a schema. Without `Flag::AttachCreate` no file is created, and without
-  `Flag::AttachWrite` none is written.
+  SQLite. One that gets another encoding later, from another connection, is in the way of the statements that name it
+  and of each PRAGMA that looks through the schemas, such as `table_info`, until it is detached. It is in the way of
+  every statement where `Settings::checks_database` has yet to look through it. SQLite refuses every statement over a
+  schema beside such a file. Without `Flag::AttachCreate` no file is created, and without `Flag::AttachWrite` none is
+  written.
 - **A name is a path**, also one that begins with `file:`, until `Settings::attaches_uris` is on.
 - Where the program sets `cache_bytes`, `synchronous`, and what else holds for each database, it holds for one that is
   attached later too. The journal mode is that of the file.
