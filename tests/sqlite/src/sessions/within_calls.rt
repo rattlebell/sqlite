@@ -3,7 +3,8 @@
 //! Code of the program that a call runs and that reaches the same connection again. A thread-local gives it the
 //! connection, which no borrow keeps it from, and a file system that is called for each statement runs it.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rattlebell__sqlite::{Connection, ErrorKind, Flag, Limits, MemoryVfs, Rows};
@@ -11,11 +12,18 @@ use sqlite_test_support::watched_vfs::WatchedVfs;
 
 use crate::support::{connect, failure, rows, settings_over, shown_row};
 
-thread_local! {
-    static CONNECTION: Cell<Option<&'static Connection>> = const { Cell::new(None) };
-    static STREAM: RefCell<Option<Rows<'static>>> = const { RefCell::new(None) };
-    static ENTERED: Cell<usize> = const { Cell::new(0) };
+/// What the closures of a thread find. It lives as long as the program, as nobody could say what its drop does behind the
+/// end of the thread.
+struct Shared {
+    connection: Connection,
+    stream: Cell<Option<Rows<'static>>>,
 }
+
+// The slot that `thread_local!` declares its key over, since the key itself is a constant that the verified build does
+// not take. `access` stores a value, or `None`, and gives the one before.
+std::thread::local_key::slot!(mod shared_slot: &'static Shared, uses [std::alloc::Global]);
+
+type SharedSlot = shared_slot::__LocalKey;
 
 pub fn run() {
     every_call_is_refused();
@@ -25,36 +33,43 @@ pub fn run() {
 }
 
 /// A connection that the closures of this thread find, with its file system and its files.
-fn shared_connection() -> (&'static Connection, WatchedVfs, MemoryVfs) {
+fn shared_connection() -> (&'static Shared, WatchedVfs, MemoryVfs) {
     let files = MemoryVfs::new(1, 0);
     connect(&files).run_script("CREATE TABLE t(a); INSERT INTO t VALUES(1), (2), (3)").unwrap();
     let watched = WatchedVfs::new(files.clone());
     let connection = Connection::open_with(settings_over(Arc::new(watched.clone()))).unwrap();
     rows(&connection, "SELECT a FROM t");
-    // It lives as long as the thread, as one of a program that keeps it in a thread-local does.
-    let connection: &'static Connection = Box::leak(Box::new(connection));
-    CONNECTION.set(Some(connection));
-    (connection, watched, files)
+    let shared: &'static Shared = Box::leak(Box::new(Shared { connection, stream: Cell::new(None) }));
+    SharedSlot::access(Some(shared));
+    (shared, watched, files)
+}
+
+/// What this thread shares, or `None` in one that shares nothing.
+fn find_shared() -> Option<&'static Shared> {
+    let shared = SharedSlot::access(None);
+    SharedSlot::access(shared);
+    shared
 }
 
 /// Runs a query in whose middle `job` runs.
 fn run_within_a_query(connection: &Connection, watched: &WatchedVfs, job: impl FnOnce() + Send + 'static) {
-    let before = ENTERED.get();
+    let has_run = Arc::new(AtomicBool::new(false));
+    let runs = Arc::clone(&has_run);
     watched.interrupt(vec![(
         1,
         Box::new(move || {
-            ENTERED.set(ENTERED.get() + 1);
             job();
+            runs.store(true, Ordering::Relaxed);
         }),
     )]);
     assert_eq!(rows(connection, "SELECT a FROM t"), ["1", "2", "3"]);
-    assert_eq!(ENTERED.get(), before + 1);
+    assert!(has_run.load(Ordering::Relaxed));
 }
 
 fn every_call_is_refused() {
-    let (connection, watched, _) = shared_connection();
+    let (Shared { connection, .. }, watched, _) = shared_connection();
     run_within_a_query(connection, &watched, || {
-        let connection = CONNECTION.get().unwrap();
+        let connection = &find_shared().unwrap().connection;
         let answers = [
             connection.execute("DELETE FROM t", ()).err(),
             connection.query("SELECT 1", ()).err(),
@@ -85,18 +100,18 @@ fn every_call_is_refused() {
 }
 
 fn a_stream_that_is_dropped_there_ends_with_the_next_call() {
-    let (connection, watched, files) = shared_connection();
+    let (Shared { connection, stream: held }, watched, files) = shared_connection();
     let other = connect(&files);
     // The query has to call the file system in the middle, and a stream of the same database would keep its lock.
     connection.execute("CREATE TEMP TABLE held(a)", ()).unwrap();
     let mut stream = connection.stream("SELECT a FROM t", ()).unwrap();
     assert_eq!(shown_row(stream.next().unwrap().unwrap()), "1");
-    STREAM.set(Some(stream));
-    watched.interrupt(vec![(1, Box::new(|| drop(STREAM.take().unwrap())))]);
+    held.set(Some(stream));
+    watched.interrupt(vec![(1, Box::new(|| drop(find_shared().unwrap().stream.take().unwrap())))]);
     // The first use of the file `held` is in.
     let large = connection.execute("INSERT INTO held VALUES(zeroblob(5000000))", ());
     assert_eq!(large, Ok(1));
-    assert!(STREAM.take().is_none());
+    assert!(held.take().is_none());
 
     // The run stands on its row until the engine is free.
     assert_eq!(failure(other.execute("DELETE FROM t", ())).0, ErrorKind::Busy);
@@ -105,29 +120,30 @@ fn a_stream_that_is_dropped_there_ends_with_the_next_call() {
 }
 
 fn a_stream_that_goes_on_there_ends() {
-    let (connection, watched, _) = shared_connection();
+    let (Shared { connection, stream: held }, watched, _) = shared_connection();
     connection.execute("CREATE TEMP TABLE held(a)", ()).unwrap();
-    STREAM.set(Some(connection.stream("SELECT a FROM t", ()).unwrap()));
+    held.set(Some(connection.stream("SELECT a FROM t", ()).unwrap()));
     watched.interrupt(vec![(
         1,
         Box::new(|| {
-            let mut stream = STREAM.take().unwrap();
+            let held = &find_shared().unwrap().stream;
+            let mut stream = held.take().unwrap();
             // The first row was there before.
             assert_eq!(shown_row(stream.next().unwrap().unwrap()), "1");
             assert_eq!(failure(stream.next().unwrap()).0, ErrorKind::Misuse);
             assert!(stream.next().is_none());
-            STREAM.set(Some(stream));
+            held.set(Some(stream));
         }),
     )]);
     connection.execute("INSERT INTO held VALUES(zeroblob(5000000))", ()).unwrap();
     // It does not go on behind the error, now that it could.
-    let mut stream = STREAM.take().unwrap();
+    let mut stream = held.take().unwrap();
     assert!(stream.next().is_none());
 }
 
 fn a_script_runs_where_no_thread_local_is_set() {
-    let (connection, watched, _) = shared_connection();
-    watched.interrupt(vec![(1, Box::new(|| assert!(CONNECTION.get().is_none())))]);
+    let (Shared { connection, .. }, watched, _) = shared_connection();
+    watched.interrupt(vec![(1, Box::new(|| assert!(find_shared().is_none())))]);
     connection.run_script("SELECT a FROM t").unwrap();
     assert!(watched.calls() > 0);
 }

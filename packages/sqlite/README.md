@@ -17,7 +17,9 @@ for row in connection.query("SELECT title, stock FROM book WHERE stock > ?", (0,
   answer. "What is not there yet" below says more.
 - **No call here yields.** An async program gives the connection a thread; "Threads and async" below shows how.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet. What takes the
+default settings is `#[unconfined]`, since they name the file system of Linux. So a confined program sets every field of
+`Settings` itself, with a `Vfs` of its own, and calls `Connection::open_with`.
 
 ## Statements
 
