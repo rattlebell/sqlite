@@ -34,7 +34,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - show functions and virtual tables by their names (#67)
   - `VirtualTable::has_shadow` is gone. `Module::is_shadow_name` judges what stands behind the name of the table and an
     underscore.
-- let a module declare its table by SQL (#68)
+- let a module declare its table by SQL (#69)
   - `SqlCompiler` has the new method `read_declaration`, and so has `HostStatement`.
   - `ColumnDeclaration` has the new fields `affinity` and `is_not_null`, which `ColumnDeclaration::new` sets to `None` and
     `false`.
@@ -95,7 +95,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - show functions and virtual tables by their names (#67)
   - `VirtualTable` has a `Debug`, which prints its module, its database, and its name, but not its arguments, since these
     can hold what does not belong into a log.
-- let a module declare its table by SQL (#68)
+- let a module declare its table by SQL (#69)
   - `HostStatement::read_declaration` has the `SqlCompiler` read a CREATE TABLE and gives the `TableDeclaration` of it,
     as `sqlite3_declare_vtab` does, for a module whose columns come of the arguments of the table.
   - `ColumnDeclaration::is_not_null` is a column that the module declares NOT NULL. Whoever plans a query may rest on

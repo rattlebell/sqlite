@@ -6,7 +6,7 @@ What changed for a user of `rattlebell__sqlite_syntax` in each release, the newe
 
 ### Breaking changes
 
-- let a module declare its table by SQL (#68)
+- let a module declare its table by SQL (#69)
   - `TextSource` has the new variant `ModuleDeclaration`, and `ParseErrorKind` has `GeneratedModuleColumn`.
 
 ### Features
@@ -15,7 +15,7 @@ What changed for a user of `rattlebell__sqlite_syntax` in each release, the newe
   - `spelling` gives the words of SQL for a `ReferenceAction`, a `TriggerTime`, a `CompoundOperator`, and an
     `ObjectKind`.
   - `PragmaValue::to_text` gives the value of a pragma as one text, without quotes and with its minus.
-- let a module declare its table by SQL (#68)
+- let a module declare its table by SQL (#69)
   - `TextSource::ModuleDeclaration` reads the `CREATE TABLE` by which a module declares a virtual table. It refuses
     generated columns, and the tree holds no UNIQUE, no CHECK, and no foreign key, which do nothing there.
   - `TokenKind::is_blank_or_comment` tells the tokens that say nothing to the grammar.

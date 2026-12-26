@@ -144,10 +144,10 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - show functions and virtual tables by their names (#67)
   - `BoundFunction` is gone. The `function` of a `BoundCall`, a `BoundAggregate`, and a `BoundWindowCall` is an
     `Arc<FunctionDefinition>`, which reads the same and whose `Debug` prints the name too.
-- let a module declare its table by SQL (#68)
+- let a module declare its table by SQL (#69)
   - `ModuleTable` and `DeclaredTable` have no `row_key` any more. The `TableDeclaration` says it, as
     `KeyDeclaration::Integer`.
-- build on `rattlebell__sqlite_syntax` 0.2.0 (#68)
+- build on `rattlebell__sqlite_syntax` 0.2.0 (#69)
   - The `Text` and the `Limits` it takes are those of this version.
 
 ### Features
@@ -180,7 +180,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - plan by the samples of sqlite_stat4 (#68)
   - `DatabaseSchema::statistics_queries` gives the statements that read what ANALYZE left, one for each of
     `sqlite_stat1` and `sqlite_stat4` that is there.
-- let a module declare its table by SQL (#68)
+- let a module declare its table by SQL (#69)
   - `Environment::read_declaration` reads the CREATE TABLE by which a module declares its table, with the messages of
     SQLite, for the method of that name of a `SqlCompiler` of `sqlite_vm`.
   - A column that a module declares NOT NULL is one in its `Table`, so `table_info` shows it, and `IS NULL` of it is 0.
