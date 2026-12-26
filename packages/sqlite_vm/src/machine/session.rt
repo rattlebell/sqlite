@@ -16,10 +16,10 @@ use crate::core::savepoint_names::SavepointNames;
 use crate::core::schema_changes::SchemaChanges;
 use crate::core::transaction::{
     access_of, access_with_nested_writer, begins_to_write_with_nested, decide_commit, end_failed_begin, end_statement,
-    may_write, CommitDecision, CommitRequest, DatabaseRole, DeferredViolations, Ending, FailedBegin, FailedBeginFate,
-    Outcome, StatementAccess,
+    may_write, stays_open_after_copy_step, CommitDecision, CommitRequest, DatabaseRole, DeferredViolations, Ending,
+    FailedBegin, FailedBeginFate, Outcome, StatementAccess,
 };
-use crate::core::whole_database::{fate_of_copy, CopyFate, CopyStep, DatabaseUsers};
+use crate::core::whole_database::{decide_exchange, DatabaseUsers, ExchangeDecision};
 use crate::error::{CallError, StatementFailure, VmError};
 use crate::function::Counters;
 use crate::machine::cursor::VersionedTrees;
@@ -200,9 +200,8 @@ impl Session {
         self.waiting = Some(waiting);
     }
 
-    pub(crate) fn detach(&mut self, database: DatabaseId) -> Result<Btree, VmError> {
-        let is_attached = database != DatabaseId::MAIN && database != DatabaseId::TEMPORARY;
-        if !is_attached || !self.is_autocommit || !self.running.is_empty() {
+    pub(crate) fn detach(&mut self, database: DatabaseId, has_joined_table: bool) -> Result<Btree, VmError> {
+        if !self.users_of(database, has_joined_table).is_detachable(database) {
             return Err(VmError::DatabaseInUse);
         }
         self.end_leftover(database)?;
@@ -227,10 +226,19 @@ impl Session {
     /// there by half is no use of it.
     pub(crate) fn require_unused(&mut self, database: DatabaseId, has_joined_table: bool) -> Result<(), VmError> {
         self.role_of(database)?;
-        let is_written = self.databases.get_mut(&database).is_some_and(ConnectedDatabase::is_written);
-        let is_named = self.running.values().any(|running| running.uses(database));
-        let users = DatabaseUsers { is_autocommit: self.is_autocommit, is_named, is_written, has_joined_table };
-        if users.is_unused() { Ok(()) } else { Err(VmError::DatabaseInUse) }
+        if self.users_of(database, has_joined_table).is_unused() { Ok(()) } else { Err(VmError::DatabaseInUse) }
+    }
+
+    /// Who uses a database, also one that is not there. The session does not know the virtual tables.
+    fn users_of(&mut self, database: DatabaseId, has_joined_table: bool) -> DatabaseUsers {
+        DatabaseUsers {
+            is_autocommit: self.is_autocommit,
+            is_statement_running: !self.running.is_empty(),
+            is_named: self.running.values().any(|running| running.uses(database)),
+            is_written: self.databases.get_mut(&database).is_some_and(ConnectedDatabase::is_written),
+            has_savepoint: self.savepoint_count() > 0,
+            has_joined_table,
+        }
     }
 
     /// Ends what is open in a database that nobody uses: a copy that stands there by half, or a transaction that reads
@@ -266,48 +274,46 @@ impl Session {
     ) -> Result<CopyProgress, VmError> {
         let connected = self.connected(database)?;
         let trees = connected.trees.trees_to_change();
-        let (step, answer) = match trees.copy_pages(copy, source, pages) {
-            Ok(progress) if progress.is_done() => match trees.commit() {
-                Ok(()) => (CopyStep::Committed, Ok(progress)),
-                Err(error) => {
-                    let is_lock_in_the_way =
-                        matches!(error, BtreeError::Pager(PagerError::Busy | PagerError::Interrupted));
-                    (CopyStep::CommitFailed { is_lock_in_the_way }, Err(error))
-                }
-            },
-            Ok(progress) => (CopyStep::Unfinished, Ok(progress)),
-            Err(error) if trees.pager().transaction() != TransactionState::Write => (CopyStep::NotBegun, Err(error)),
-            // With a transaction open this begins none, and only answers whether it can go on.
-            Err(error) => (CopyStep::Failed { is_rollback_due: trees.begin_read().is_err() }, Err(error)),
-        };
+        let copied = trees.copy_pages(copy, source, pages);
+        let is_complete = copied.as_ref().is_ok_and(|progress| progress.is_done());
+        let committed = if is_complete { trees.commit() } else { Ok(()) };
+        let is_lock_in_the_way =
+            matches!(committed, Err(BtreeError::Pager(PagerError::Busy | PagerError::Interrupted)));
+        // With a transaction open `begin_read` begins none, and only answers whether it can go on.
+        let is_sound = trees.pager().transaction() == TransactionState::Write && trees.begin_read().is_ok();
 
-        match fate_of_copy(step) {
-            CopyFate::StaysOpen => connected.open_copy = Some(copy.clone()),
+        if stays_open_after_copy_step(is_sound, is_complete, is_lock_in_the_way) {
+            connected.open_copy = Some(copy.clone());
+        } else {
             // Behind a commit nothing is left to undo, and a lock that stays goes with the next begin or with the file.
             // Behind a failure that one counts, not one of the rollback, which the next begin finishes.
-            CopyFate::Ended | CopyFate::RollsBack => {
-                let _ = connected.end_transaction();
-            }
+            let _ = connected.end_transaction();
         }
-        if step == CopyStep::Committed {
+        let progress = copied?;
+        committed?;
+        if is_complete {
             connected.schema.outdate();
         }
-        Ok(answer?)
+        Ok(progress)
     }
 
-    /// Checks that all pages of a database can be exchanged for those of `copy` in the transaction that is open: that
-    /// it writes the database, and that neither a statement nor a savepoint holds on to the pages of before.
-    pub(crate) fn require_replaceable(&mut self, database: DatabaseId, copy: DatabaseId) -> Result<(), VmError> {
+    /// Checks that all pages of a database can be exchanged for those of `copy` in the transaction that is open.
+    pub(crate) fn require_replaceable(
+        &mut self,
+        database: DatabaseId,
+        copy: DatabaseId,
+        has_joined_table: bool,
+    ) -> Result<(), VmError> {
         if self.role_of(database)? == DatabaseRole::Copy || self.role_of(copy)? != DatabaseRole::Copy {
             return Err(VmError::UnknownDatabase);
         }
-        let is_written = self.databases.get_mut(&database).is_some_and(ConnectedDatabase::is_written);
-        if self.is_autocommit || !is_written {
-            return Err(VmError::NoTransaction);
+        let (target, copy) = (self.users_of(database, has_joined_table), self.users_of(copy, has_joined_table));
+        match decide_exchange(target, copy) {
+            ExchangeDecision::NoTransaction => Err(VmError::NoTransaction),
+            // Damage counts first, since it outlives whoever uses the database.
+            ExchangeDecision::InUse if !self.is_damaged() => Err(VmError::DatabaseInUse),
+            ExchangeDecision::InUse | ExchangeDecision::Allowed => self.require_sound(),
         }
-        self.require_sound()?;
-        let is_named = self.running.values().any(|running| running.uses(database) || running.uses(copy));
-        if is_named || self.savepoint_count() > 0 { Err(VmError::DatabaseInUse) } else { Ok(()) }
     }
 
     /// Puts up to `count` further pages of the database `copy` in place of those of `database`, within the transaction.
@@ -987,10 +993,12 @@ impl Session {
     }
 
     /// Goes back to the savepoint of SQL at `place`, and ends each statement but `own` that this takes something from.
-    /// An error is as for `release_named`.
+    /// In each database that writes it also ends the open values of the statements that go on, which would else read
+    /// the rest of a value out of an older row. An error is as for `release_named`.
     pub(crate) fn roll_back_to_named(&mut self, own: &[StatementId], place: usize) -> Result<(), VmError> {
         // A change from before the savepoint counts too, since SQLite knows only whether the transaction has one.
         let with_other_schema = self.roll_back_to_place(place, 0)?;
+        self.writing().for_each(|(_, _, trees)| trees.end_open_values());
         self.abort_others(own, |other| {
             other.is_writing() || with_other_schema.iter().any(|database| other.uses(*database))
         });
