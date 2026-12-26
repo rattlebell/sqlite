@@ -332,6 +332,10 @@ const havings = [
   'SELECT i.n, count(*) FROM j LEFT JOIN i ON j.k = i.k WHERE i.y = 1 GROUP BY i.n HAVING i.n IS NULL',
   'SELECT t.a, count(*) FROM j LEFT JOIN t ON j.k = t.a WHERE t.d > 0 GROUP BY t.a HAVING t.a IS NULL',
   'SELECT i.n, count(*) FROM j JOIN i ON j.k = i.k WHERE i.y = 1 GROUP BY i.n HAVING i.n IS NULL',
+  // The word behind IS is an operand, so a term of GROUP BY that is the same word keeps the condition with the groups.
+  ...['TRUE', 'FALSE', 'false', '0', '1', 'FALSE COLLATE nocase', 'FALSE COLLATE binary', '+FALSE'].flatMap((term) =>
+    ['IS FALSE', 'IS NOT FALSE', 'IS TRUE', 'IS NOT TRUE', 'IS FALSE COLLATE nocase', 'IS 0', '= FALSE'].map((test) =>
+      `SELECT k, count(*) FROM i WHERE n > 1000 GROUP BY k, ${term} HAVING abs(-9223372036854775807 - 1) ${test}`)),
   'SELECT max(a) FROM t HAVING max(a) > 100',
   'SELECT max(a), b FROM t HAVING b = 2',
   'SELECT sum(a) FROM t HAVING 0',
