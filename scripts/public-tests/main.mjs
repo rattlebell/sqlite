@@ -6,6 +6,8 @@ import { parseArgs } from 'node:util';
 import { startPackage, startSqlite } from './engines.mjs';
 import { findFailingPackage } from './failing-package.mjs';
 import { compareWithKnown, formatKnownFailures, parseKnownFailures, renewKnownFailures } from './known-failures.mjs';
+import { findOptionFault } from './option-faults.mjs';
+import { comparePassedCounts, formatPassedCounts, parsePassedCounts, renewPassedCounts } from './passed-counts.mjs';
 import { formatOutcome, formatTotals } from './report.mjs';
 import { mapAtOnce, runFile } from './runner.mjs';
 import { findSelectedFiles } from './selections.mjs';
@@ -16,7 +18,10 @@ const LIST_END = '.txt';
 const SHOWN_FAILURES = 40;
 const MOST_PROGRAMS = 4;
 
+const PASSED_LIST_NAME = 'passed.txt';
+
 const listFolder = new URL('known-failures/', import.meta.url);
+const passedList = new URL(PASSED_LIST_NAME, import.meta.url);
 
 const loadKnownFailures = async () =>
 {
@@ -70,9 +75,17 @@ const files = (await findSelectedFiles({
   sqliteTestFolder: options['sqlite-tests'],
   isLong: options.long,
 })).filter(({ name }) => name.includes(options.only));
+const optionFault = findOptionFault(options, files.map(({ name }) => name));
 
-// sqlite3 is what the tests were written for, so no failure of it is known.
+if (optionFault !== null)
+{
+  console.error(`main.mjs: ${optionFault}`);
+  process.exit(1);
+}
+
+// sqlite3 is what the tests were written for, so no failure of it is known, and the numbers are those of the package.
 const known = isAgainstSqlite ? [] : await loadKnownFailures();
+const passedCounts = isAgainstSqlite ? null : parsePassedCounts(await readFile(passedList, 'utf8'));
 
 const outcomes = await mapAtOnce(files, Number(options.programs), async (file) =>
 {
@@ -84,20 +97,27 @@ const outcomes = await mapAtOnce(files, Number(options.programs), async (file) =
   return outcome;
 });
 
-const failures = outcomes.flatMap((outcome) => outcome.failures);
-const names = new Set(files.map((file) => file.name));
-
 console.log(`\n${formatTotals(outcomes, known)}`);
 
 if (options.renew)
 {
-  await saveKnownFailures(known, renewKnownFailures(known, failures, names, findFailingPackage));
+  await saveKnownFailures(known, renewKnownFailures(known, outcomes, findFailingPackage));
+  await writeFile(passedList, formatPassedCounts(renewPassedCounts(passedCounts, outcomes)));
 }
 else
 {
-  const { unknown, mended } = compareWithKnown(known, failures, names);
+  const { unknown, mended } = compareWithKnown(known, outcomes);
+  const { fallen, risen } = isAgainstSqlite ? { fallen: [], risen: [] } : comparePassedCounts(passedCounts, outcomes);
   const formatUnknown = ({ place, fault, sql }) => `${place} ${fault}\n  ${sql.trim()}`;
+  const formatFallen = ({ name, passed, expected }) => `${name} passes ${passed}, and ${expected} on the list`;
   printFailures('failures are not on the list', unknown, formatUnknown);
   printFailures('entries of the list no longer fail, so take them off', mended, ({ place }) => place);
-  process.exitCode = unknown.length + mended.length === 0 ? 0 : 1;
+  printFailures(`files pass fewer records than ${PASSED_LIST_NAME} says`, fallen, formatFallen);
+
+  if (risen.length > 0)
+  {
+    console.log(`\n${risen.length} files pass more records than ${PASSED_LIST_NAME} says, and --renew raises that`);
+  }
+
+  process.exitCode = unknown.length + mended.length + fallen.length === 0 ? 0 : 1;
 }

@@ -94,10 +94,18 @@ describe('readTclTests', () =>
 
   it('follows ifcapable by what the port has', () =>
   {
-    const script = 'ifcapable (!vtab||stat4)&&view {execsql {SELECT 1}} else {execsql {SELECT 2}}\n' +
-      'ifcapable !windowfunc { finish_test; return }\nexecsql {SELECT 3}';
+    const script = 'ifcapable {!vtab || stat4 && view} {execsql {SELECT 1}} else {execsql {SELECT 2}}\n' +
+      'ifcapable !stat4&view {execsql {SELECT 3}}\n' +
+      'ifcapable !windowfunc { finish_test; return }\nexecsql {SELECT 4}';
 
-    assert.deepEqual(summarize(script), [[1, 'taken', 'SELECT 2', ''], [3, 'taken', 'SELECT 3', '']]);
+    assert.deepEqual(summarize(script), [
+      [1, 'taken', 'SELECT 2', ''], [2, 'taken', 'SELECT 3', ''], [4, 'taken', 'SELECT 4', ''],
+    ]);
+  });
+
+  it('refuses a condition with parentheses, which no file has', () =>
+  {
+    assert.throws(() => readTclTests('ifcapable (vtab||view)&&stat4 {}'), /that this runner does not read: \(vtab/u);
   });
 
   it('gives each record the text for NULL that holds at its place', () =>
