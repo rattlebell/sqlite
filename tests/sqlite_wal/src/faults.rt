@@ -3,13 +3,13 @@
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_vfs::{MemoryVfs, SharedVfs, Vfs};
+use rattlebell__sqlite_vfs::{LockKind, MemoryVfs, SharedVfs, Vfs};
 use rattlebell__sqlite_wal::{CheckpointMode, WalError, WalSync};
-use sqlite_test_support::logs::CHECKPOINT_MODES;
+use sqlite_test_support::logs::{join_index, CHECKPOINT_MODES, DATABASE_LOCK, MARK_LOCKS, WRITE_LOCK};
 use sqlite_test_support::pages::page;
 use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
 
-use super::support::{marks, open_reader, LoggedDatabase, INDEX, LOG, SYNC_LEVELS};
+use super::support::{marks, open_reader, LoggedDatabase, DATABASE, INDEX, LOG, SYNC_LEVELS};
 
 /// What the database holds before `change`, after it, and after `go_on` that follows either of them.
 const BEFORE: [u8; 4] = [1, 12, 3, 14];
@@ -39,7 +39,12 @@ pub fn run() {
         calls += refuse_every_call(|refusal| refuse_settling(sync, refusal));
     }
     calls += refuse_every_call(refuse_recovery);
-    assert!(calls > 600, "{}", calls);
+    calls += refuse_every_call(refuse_begin_write);
+    let mut stale_count = 0;
+    for (starts_anew, is_repeated) in [(false, false), (false, true), (true, false), (true, true)] {
+        calls += refuse_every_call(|refusal| refuse_preparation(starts_anew, is_repeated, &mut stale_count, refusal));
+    }
+    assert!(calls > 600 && stale_count > 0, "{:?}", (calls, stale_count));
     check_end_of_failed_commit();
     check_torn_pages();
     check_repeated_preparation();
@@ -137,6 +142,87 @@ fn refuse_change(sync: WalSync, starts_anew: bool, refusal: Refusal) -> bool {
     drop(other);
     check_undone(&vfs, database, undone, sync);
     true
+}
+
+/// Holds that nobody holds a lock of the index, but for a transaction that `is_reading` the database file alone.
+fn check_free_locks(vfs: &WatchedVfs, is_reading: bool, context: &dyn std::fmt::Debug) {
+    let mut index = join_index(&files_of_others(vfs), DATABASE);
+    for lock in 0..MARK_LOCKS.end {
+        let is_free = index.try_lock(lock..lock + 1, LockKind::Exclusive).unwrap();
+        assert_eq!(is_free, !(is_reading && DATABASE_LOCK.contains(&lock)), "{:?}", (context, lock));
+    }
+}
+
+/// Refuses a call of `begin_write` in a transaction that reads the database file alone: that reads on, keeps no other
+/// lock, and may write by the same call once nothing is refused. Answers whether a call was refused.
+fn refuse_begin_write(refusal: Refusal) -> bool {
+    let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let mut database = new_database(&vfs, true);
+    database.wal.begin_read().unwrap();
+    vfs.refuse(refusal);
+    let answer = database.wal.begin_write();
+    let is_refused = vfs.lift_refusal();
+    assert_eq!(has_failed(&answer), is_refused, "{:?}", refusal);
+    assert_eq!(database.marks_seen(), BEFORE.to_vec(), "{:?}", refusal);
+    // Where the end of the call is refused too, a lock stays until the next one.
+    if is_refused && !matches!(refusal, Refusal::From(_)) {
+        check_free_locks(&vfs, true, &refusal);
+    }
+    database.go_on_writing(WalSync::Commits).unwrap();
+    change(&mut database).unwrap();
+    database.wal.end_read().unwrap();
+    check_free_locks(&vfs, false, &refusal);
+    assert_eq!(crashed_marks(&vfs), AFTER.to_vec(), "{:?}", refusal);
+    go_on(&vfs, &mut database, WalSync::Commits);
+    is_refused
+}
+
+/// Refuses a call of `prepare_pages`: the transaction sees what it saw. It goes on by the same call where `is_repeated`
+/// says so, unless the index tells of a new log by then, and gives every lock up with its end. Answers whether a call
+/// was refused, and notes in `stale_count` how often the second call could not go on.
+fn refuse_preparation(starts_anew: bool, is_repeated: bool, stale_count: &mut usize, refusal: Refusal) -> bool {
+    let context = (starts_anew, is_repeated, refusal);
+    let vfs = WatchedVfs::new(MemoryVfs::new(1, 0));
+    let mut database = new_database(&vfs, starts_anew);
+    database.wal.begin_read().unwrap();
+    database.wal.begin_write().unwrap();
+    vfs.refuse(refusal);
+    let answer = database.go_on_writing(WalSync::Commits);
+    let is_refused = vfs.lift_refusal();
+    assert_eq!(has_failed(&answer), is_refused, "{:?}", context);
+    assert_eq!(database.marks_seen(), BEFORE.to_vec(), "{:?}", context);
+    let mut index = join_index(&files_of_others(&vfs), DATABASE);
+    for lock in [WRITE_LOCK, MARK_LOCKS] {
+        assert_eq!(index.try_lock(lock.clone(), LockKind::Exclusive), Ok(false), "{:?}", (context, lock));
+    }
+    drop(index);
+
+    if is_repeated && is_refused {
+        match database.go_on_writing(WalSync::Commits) {
+            Ok(()) => {
+                change(&mut database).unwrap();
+                database.wal.end_read().unwrap();
+                check_free_locks(&vfs, false, &context);
+                assert_eq!(crashed_marks(&vfs), AFTER.to_vec(), "{:?}", context);
+                go_on(&vfs, &mut database, WalSync::Commits);
+                return true;
+            }
+            answer => assert_eq!(answer, Err(WalError::Stale), "{:?}", context),
+        }
+        *stale_count += 1;
+    }
+    assert_eq!(database.wal.roll_back(), Ok(()), "{:?}", context);
+    if is_refused && starts_anew {
+        check_free_locks(&vfs, true, &context);
+    }
+    assert_eq!(database.marks_seen(), BEFORE.to_vec(), "{:?}", context);
+    database.wal.end_read().unwrap();
+    check_free_locks(&vfs, false, &context);
+    let mut other = LoggedDatabase::open(&files_of_others(&vfs)).unwrap();
+    assert_eq!(marks(&other.pages().unwrap()), BEFORE.to_vec(), "{:?}", context);
+    assert_eq!(crashed_marks(&vfs), BEFORE.to_vec(), "{:?}", context);
+    go_on(&vfs, &mut database, WalSync::Commits);
+    is_refused
 }
 
 /// Checks what a rollback of `change` that answered `undone` left.
