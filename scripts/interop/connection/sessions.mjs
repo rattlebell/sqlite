@@ -25,18 +25,27 @@ export const openVacuumingSession = async (bench, commandSet) =>
   return { ...(await openSession(bench, commandSet)), toComparedCounters: leaveOutLastRowid };
 };
 
-// The differences of the statements, and those of the two databases behind the last one. Each statement is a text of
-// any characters. findOptions gets one as compareStatement does, and gives further options of that for it.
-export const findSessionDifferences = async (session, statements, { findOptions = () => ({}) } = {}) =>
+// The differences of one statement, a text of any characters. findOptions gets it as compareStatement does, and gives
+// further options of that for it.
+export const findStatementDifferences = async (session, statement, findOptions = () => ({})) =>
+{
+  const encoded = encodeStatement(statement);
+  // A plan asked for before a statement that calls changes() would set that back to 0 in sqlite3.
+  const compared = await compareSchemaStatement(session, encoded, { isPlanLeftOut: true, ...findOptions(encoded) });
+
+  return compared.differences;
+};
+
+// The differences of the statements, and those of the two databases behind the last one. findStepDifferences gives
+// those of one statement.
+export const findSessionDifferences = async (
+  session,
+  statements,
+  { findStepDifferences = findStatementDifferences } = {},
+) =>
 {
   const differences = await findDifferencesBehind(statements, async (statement) =>
-  {
-    const encoded = encodeStatement(statement);
-    // A plan asked for before a statement that calls changes() would set that back to 0 in sqlite3.
-    const compared = await compareSchemaStatement(session, encoded, { isPlanLeftOut: true, ...findOptions(encoded) });
-
-    return [...compared.differences, ...(await findTransactionDifference(session))];
-  });
+    [...(await findStepDifferences(session, statement)), ...(await findTransactionDifference(session))]);
 
   return [...differences, ...(await compareDatabases(session)).differences];
 };

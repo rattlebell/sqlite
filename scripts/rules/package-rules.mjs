@@ -111,6 +111,7 @@ const packageModules = {
   sqlite: {
     'core::additions': [],
     'core::analysis_limit': [],
+    'core::blob_place': [],
     'core::column': [],
     'core::journal_mode': [],
     'core::parameter_slots': [],
@@ -118,6 +119,8 @@ const packageModules = {
     'core::row_budget': [],
     'core::statement_cache': [],
     'core::transaction_end': [],
+    backup: ['connection', 'engine', 'error'],
+    blob: ['connection', 'core::blob_place', 'engine', 'error'],
     connection: ['engine', 'error', 'flags', 'limits', 'settings'],
     definitions: ['connection', 'error'],
     engine: ['core', 'error', 'events', 'flags', 'limits', 'settings', 'utf8_calls'],

@@ -5,7 +5,8 @@ import { expectAnswer } from '../bench.mjs';
 import { expectNoDifferences } from '../differences.mjs';
 import { applyLayout, plainLayout } from '../layouts.mjs';
 import { openSession, openSessionFiles, startDatabase, toSessionPath } from '../planner/sessions.mjs';
-import { findSessionDifferences } from './sessions.mjs';
+import { findCopyDifferences } from './copies.mjs';
+import { findSessionDifferences, findStatementDifferences } from './sessions.mjs';
 
 // Sessions of statements that name files beside the main one, as ATTACH and VACUUM INTO do. Where sqlite3 has side.db,
 // the package has package-side.db, so that each works on a file of its own. A name stands for a pair of such files where
@@ -98,10 +99,17 @@ const findSideDifferences = async (session, names) =>
   return differences;
 };
 
-// Holds the package to sqlite3 for statements that run one behind the other, and then for every file they left. files
-// has a field for each file that is there before, whose value says what writeSideFile makes of it, in the encoding of
-// the main one where it names none. open opens the session, as openSession does, and the other options are those of
-// startDatabase.
+const findStepDifferences = (session, step) =>
+{
+  return step.startsWith('.')
+    ? findCopyDifferences(session, { command: step, packageCommand: toPackageStatement(step) })
+    : findStatementDifferences(session, step, findSideOptions);
+};
+
+// Holds the package to sqlite3 for statements that run one behind the other, and then for every file they left. In
+// place of a statement can stand one of the commands of copies.mjs. files has a field for each file that is there
+// before, whose value says what writeSideFile makes of it, in the encoding of the main one where it names none. open
+// opens the session, as openSession does, and the other options are those of startDatabase.
 export const compareSideStatements = async (
   bench,
   statements,
@@ -116,7 +124,7 @@ export const compareSideStatements = async (
   }
 
   await startDatabase(session, { encoding: encoding, ...options });
-  const differences = await findSessionDifferences(session, statements, { findOptions: findSideOptions });
+  const differences = await findSessionDifferences(session, statements, { findStepDifferences: findStepDifferences });
   // Both leave their files, some of which would be locked otherwise.
   await openSessionFiles(session, { sqliteFile: ':memory:', packageFile: '-' });
   const names = new Set([...Object.keys(files), ...statements.flatMap((sql) => sql.match(SIDE_FILE) ?? [])]);
