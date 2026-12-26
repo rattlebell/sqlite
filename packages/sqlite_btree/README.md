@@ -60,6 +60,8 @@ Transactions:
 - `geometry() -> PageGeometry`: the size of the pages, while the database is empty the one of `new_database`.
 - `header()`, and `update_caller_fields(change)`, which writes the fields of the header the trees do not use, such as
   the schema cookie, and the schema format, which a new database leaves at 0 until its first table is made.
+- `encoding() -> TextEncoding`: that of the texts, while the header names none the one of `new_database`. Whoever makes
+  the first table settles it by `set_encoding(encoding)` beside the schema format.
 
 The whole database, past its trees. `FormatVersion` comes from `sqlite_format`, and `CheckpointMode`, `Waiting`,
 `PageCopy`, and `CopyProgress` from `sqlite_pager`:
@@ -76,7 +78,8 @@ The whole database, past its trees. `FormatVersion` comes from `sqlite_format`, 
   the use as a source are `BtreeError::RollbackDue`, while a read is not refused and sees a part of either database. The
   copy of an empty source has no schema, and gives an empty database its first page in the form of `new_database`.
 - `new_database()` and `change_new_database(change)` read and change what an empty database becomes. One with pages
-  keeps its form: there the value is only a note for a caller that builds the database anew, such as a `VACUUM`.
+  keeps its form, but for an encoding that is open: there the value is only a note for a caller that builds the database
+  anew, such as a `VACUUM`.
 - `read_page(page) -> Vec<u8>`: the bytes of a page as the transaction sees them, zeros for the page of the lock bytes.
   All of them make an image of the database, before a commit too: the header there states how many pages there are.
 - `secure_delete()` and `set_secure_delete(setting: SecureDelete)`: whether zeros take the place of what is deleted from

@@ -10,6 +10,11 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
   - `CollatingFunction` is the type of a closure over the two texts in place of a trait with the method `compare`, and
     `Collation::Custom` holds an `Arc<CollatingFunction>`. A struct that had the trait becomes a closure that owns what
     it held.
+- leave the encoding open until the first table (#NN)
+  - `DatabaseHeader::encoding` is an `Option<TextEncoding>`, `None` for the 0 of a database in which no table was made,
+    which was read as UTF-8. `write_to` writes it back as 0, and `DatabaseHeader::new` begins with it whatever
+    `NewDatabase::encoding` says, as SQLite does. Whoever makes the first table writes the encoding with the format, and
+    whoever reads a file with `None` takes the encoding that he would give a new one.
 
 ### Features
 
@@ -38,6 +43,8 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
 - change the versions of a database in place (#NN)
   - `DatabaseHeader::write_versions_to` writes the version to write and the one to read, and leaves every other byte of
     the header as it is.
+- leave the encoding open until the first table (#NN)
+  - `TextEncoding::number` is public: the number of the encoding in the header.
 
 ### Fixes
 
