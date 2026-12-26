@@ -106,7 +106,6 @@ const buildOtherModulePattern = (modulePaths) =>
 const packageModules = {
   sqlite: {
     'core::column': [],
-    'core::lock_budget': [],
     'core::parameter_slots': [],
     'core::pragma_values': [],
     'core::row_budget': [],
