@@ -214,14 +214,17 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
 
 ## What a program can rest on
 
-- A program is built for one text encoding, that of every database it names.
+- A program is built for one text encoding, that of every database it names. While no table was made in one, its encoding
+  is open and stands in no header: there it is the one of `Btree::new_database`, which `Machine::change_new_database`
+  changes. A database that is open too gets the encoding of the main one with the first program over that.
 - A handle belongs to the `RoutineBuilder` that gave it out, and `build` refuses it in what another one of the program
   wrote, also for the same routine. The highest rowid of `AUTOINCREMENT` alone is a register of the main routine that a
   trigger reaches too: `ChooseRowid` and `RaiseTo` take it.
 - `build` does not always see a handle of another program. It holds numbers alone, so where its builder has the same
   number there and its place exists here, it names what stands at that place. So use a handle in its own program only.
 - The machine picks the record format: `MakeRecord` names none. A new database has the schema format 0, so the program
-  of its first table writes `HeaderField::SchemaFormat` before it makes a record.
+  of its first table writes `HeaderField::SchemaFormat` before it makes a record. That settles the encoding of the
+  database too, for which SQLite has a second instruction.
 - Conflict clauses: `Abort`, `Fail`, and `Rollback` belong to a `Fail`. `IGNORE` and `REPLACE` are jumps and deletes the
   program writes out itself, as in SQLite.
 - `DeleteKey` finds the entry of a row also where a computed column has another value in it than the row gives now, by
@@ -399,8 +402,8 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   `replace_with_copy`, and once more where the transaction of the latter is undone. The copy brings the header of its
   source along, but the schema cookie goes on from the one the database had, by which other programs notice.
 - **The temporary database** is opened by the first of these calls that names it. It takes the encoding of the main
-  database, or that of the first program while it is empty, and keeps the settings and the form that a call gave it
-  until `drop_temporary`.
+  database, or that of each program over it until the first table settles that, and keeps the settings and the form that
+  a call gave it until `drop_temporary`.
 
 ## What is temporary
 

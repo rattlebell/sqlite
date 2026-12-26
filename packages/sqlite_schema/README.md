@@ -78,8 +78,8 @@ The schema:
   values of each as they are stored. In a damaged file many rows can share a page, so `push` refuses rows that are
   together larger than the database. Whoever hands it each row as it comes, and ends with the first one it refuses,
   bounds the memory by that.
-- `SchemaHeader::empty(encoding)` is the header of a database without a page. No header holds the encoding that it gets
-  with its first change, so the caller says it.
+- `SchemaHeader::empty(encoding)` is the header of a database without a page. No header names the encoding that it gets
+  with its first table, so the caller says it.
 - `OpenDatabase` says which database that is: its `DatabaseId`, its name, and its `DatabaseAccess`. Of one that can only
   be read, the triggers and the CHECK constraints are left out, as SQLite does.
 - `Catalog` holds the schemas of a connection, each under its own id: `new(main, temporary)`, `attach`, `detach`, and

@@ -116,10 +116,9 @@ A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it
    open, with `unable to open database: ` and its name, and then one that has bytes, with `output file already exists`.
    The new database has the page size, the reserved bytes, the auto-vacuum mode, and the encoding of the old one, or
    what a PRAGMA asked for since. The page size of a database in memory stays, with INTO and without, and that of one in
-   WAL mode stays without INTO. A database without a table has no encoding that binds it, so its copy takes the one of
-   the connection, which has to be decided here: the header of a new database always names one, where SQLite leaves the
-   field 0 that no table has set yet. Give the new database to the machine under the id `new_database`, by
-   `Machine::attach_copy`.
+   WAL mode stays without INTO. While no table was ever made in the old one, its encoding is open, and so give the new
+   database that of the connection: `copy` leaves it open there too, and else writes the one of the old header. Give the
+   new database to the machine under the id `new_database`, by `Machine::attach_copy`.
 4. Run `begin`. It begins the transaction and locks the old database for this connection alone, or only reads it with
    INTO. Where the schema moved, it answers `SchemaChanged` before it did anything: then close the new database, and go
    back to the first step with a new plan. Else run `copy`.
@@ -165,10 +164,10 @@ whether that is 0 or 1, so a change from 5 to 6 needs no new plan, and one from 
 over `x` it rests on the whole value there too, since a frequent value can ask for another way than a rare one. Every
 other parameter can take any value. `PlannedParameters` holds the values themselves, so treat it as you treat them.
 
-A program that changes the schema writes no encoding, where the first CREATE of SQLite writes that of the connection
-beside the schema format. A program runs in one encoding, and every database has it from the start. So give a database
-without a schema its encoding before you plan the statement: open a file without a page as a new database in it, and
-write it into the header of a file that has one without an encoding, such as behind `PRAGMA user_version`.
+The first CREATE in a database settles its encoding as that of the program, with the schema format, as in SQLite. Until
+then the header names none, and the encoding is the one of `Btree::new_database`, in which the program has to be planned
+too: give each database that is open the encoding of the connection by `Machine::change_new_database`, and plan every
+statement again where that changes.
 
 The handle of a virtual table has to be connected before a program over the table is compiled, DROP TABLE and ALTER
 TABLE among them, else it is `Build`. Only CREATE VIRTUAL TABLE takes a new one and connects it. DROP TABLE and RENAME

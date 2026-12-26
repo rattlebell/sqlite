@@ -72,8 +72,10 @@ The database header:
 
 - `DatabaseHeader`: `new(&NewDatabase)`, `parse(page)`, `write_to(page)`, `stated_page_count()`, which is `None` where
   the size of the file counts instead, and `record_commit(page_count)`.
-- `NewDatabase { geometry, encoding, auto_vacuum }`, `TextEncoding`, and `AutoVacuum`. The `Default` of `NewDatabase` is
-  what SQLite starts with: pages of 4096 bytes with none reserved, UTF-8, and no auto-vacuum.
+  Its `encoding` is `None` while that is open, up to the first table: `new` leaves it so, and the file holds a 0.
+- `NewDatabase { geometry, encoding, auto_vacuum }`, `TextEncoding`, whose `number()` is the one in a header, and
+  `AutoVacuum`. The `Default` of `NewDatabase` is what SQLite starts with: pages of 4096 bytes with none reserved, UTF-8,
+  and no auto-vacuum.
 - `SchemaFormat`: `new(number)`, `UNSET`, which the header of a new database has, and `NEWEST`, which the first table
   gives it.
 - `FormatVersion`: `RollbackJournal` or `WriteAheadLog`, what a program has to know to read the file. `WriteVersion`,

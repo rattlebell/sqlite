@@ -4,7 +4,18 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
 
 ## 0.1.1
 
+### Breaking changes
+
+- leave the encoding open until the first table (#NN)
+  - `DatabaseHeader::encoding` is an `Option<TextEncoding>`, `None` for the 0 of a database in which no table was made,
+    which was read as UTF-8. `write_to` writes it back as 0, and `DatabaseHeader::new` begins with it whatever
+    `NewDatabase::encoding` says, as SQLite does. Whoever makes the first table writes the encoding with the format, and
+    whoever reads a file with `None` takes the encoding that he would give a new one.
+
 ### Features
+
+- leave the encoding open until the first table (#NN)
+  - `TextEncoding::number` is public: the number of the encoding in the header.
 
 - name the newest format of a schema (#40)
   - `SchemaFormat::NEWEST` is the newest one, and `SchemaFormat::UNSET` that of a database without a table.
