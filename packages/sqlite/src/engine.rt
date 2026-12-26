@@ -27,7 +27,7 @@ use rattlebell__sqlite_vm::{CallError, Machine, MachineSettings, TransactionActi
 use crate::core::parameter_slots::encode_slots;
 use crate::core::statement_cache::StatementCache;
 use crate::core::transaction_end::{check_open, GuardEnding};
-use crate::engine::compiler::Compiler;
+use crate::engine::compiler::{Compiler, Reach};
 use crate::engine::databases::open_database;
 use crate::engine::deep_stack::Stack;
 use crate::engine::lock_wait::LockWait;
@@ -144,7 +144,7 @@ impl Engine {
     fn compile_anew(&mut self, text: &str, values: &[Value], stack: Stack<'_>) -> Result<Arc<Compiled>, Error> {
         self.note_changes();
         let read = self.compiler.read_old(&mut OwnRunner { machine: &mut self.machine, stack });
-        self.follow_transaction(false);
+        self.follow_transaction(Reach::Nothing);
         read?;
         self.compile(text, values, stack)
     }
@@ -167,7 +167,7 @@ impl Engine {
     fn compile(&mut self, text: &str, values: &[Value], stack: Stack<'_>) -> Result<Arc<Compiled>, Error> {
         let mut runner = OwnRunner { machine: &mut self.machine, stack };
         let compiled = self.compiler.compile(text, values, TextOrigin::Connection, &mut runner);
-        self.follow_transaction(false);
+        self.follow_transaction(Reach::Nothing);
         let compiled = compiled?;
         if compiled.next().is_none() {
             self.cache.keep(text, Arc::clone(&compiled), compiled.weight());
@@ -221,7 +221,7 @@ impl Engine {
             let ran = self.run_action(action);
             // A statement released it, or rolled back to one before it.
             let is_gone = matches!(&ran, Err(CallError { error: VmError::NoSavepoint, .. }));
-            self.settle(false, ran).map_err(|error| {
+            self.settle(Reach::Transaction, ran).map_err(|error| {
                 let is_open = !is_gone && self.transaction() == Some(guarded);
                 EndingFailure { error, is_open }
             })?;
@@ -245,19 +245,20 @@ impl Engine {
         !self.machine.is_in_transaction()
     }
 
-    /// Takes note of what the programs did to the transaction that ran since the last call. `uses_databases` says
-    /// whether a statement was among them that names a database and that is not of the engine itself.
+    /// Takes note of what the programs did to the transaction that ran since the last call. `reach` is that of the
+    /// statement among them that is not of the engine itself, and `Reach::Nothing` without one.
     ///
     /// The machine turns `Flag::DeferredForeignKeys` off with each transaction, also with that of a `SELECT 1` or of a
-    /// read of the schema. SQLite keeps it there, by `bIsReader` in `sqlite3VdbeHalt`, so the machine gets it back.
-    fn follow_transaction(&mut self, uses_databases: bool) {
+    /// program of the engine. For SQLite it goes behind a statement that reaches something and leaves no transaction
+    /// open, also a COMMIT that is refused for that: `bIsReader` in `sqlite3VdbeHalt`. Else the machine gets it back.
+    fn follow_transaction(&mut self, reach: Reach) {
         let was_open = self.has_open_transaction;
         self.has_open_transaction = self.machine.is_in_transaction();
         if self.has_open_transaction && !was_open {
             self.transaction_count += 1;
         }
         if self.flags().is_on(Flag::DeferredForeignKeys) && !self.machine.defers_foreign_keys() {
-            let has_ended = uses_databases || (was_open && !self.has_open_transaction);
+            let has_ended = !self.has_open_transaction && (was_open || reach != Reach::Nothing);
             self.set_flag(Flag::DeferredForeignKeys, !has_ended);
         }
     }
@@ -295,12 +296,16 @@ impl Engine {
     }
 
     /// Turns a switch on or off for every statement from now on, in a transaction too, as `sqlite3_db_config` does. A
-    /// PRAGMA keeps to more rules.
+    /// PRAGMA keeps to more rules, and has no schema read again but where SQLite does.
     pub fn set_flag(&mut self, flag: Flag, is_on: bool) {
+        if flag.can_refuse_schema(is_on) && self.flags().is_on(flag) != is_on {
+            self.compiler.schemas().note_all_old(SchemaReading::Stricter);
+        }
         set_flag(&mut self.machine, self.compiler.schemas().state(), flag, is_on);
     }
 
-    /// Takes the switches of `Settings::hardened`, and its limits where they are lower than those of now.
+    /// Takes the switches of `Settings::hardened`, and its limits where they are lower than those of now. Behind it the
+    /// connection is as one that was opened so.
     pub fn harden(&mut self) {
         let old = self.flags();
         let mut flags = old;
@@ -319,8 +324,14 @@ impl Engine {
     }
 
     /// Sets the limits for every statement from now on. A run that goes on has the new `value_bytes` too.
+    ///
+    /// The state holds no schema that the limits of now would refuse. Else a statement behind which the schema is read
+    /// again, such as a DROP of somebody else, would shut the program out of its database.
     pub fn set_limits(&mut self, limits: Limits) {
         let limits = limits.bounded();
+        if limits != self.limits() {
+            self.compiler.schemas().note_all_old(SchemaReading::Stricter);
+        }
         self.compiler.schemas().state().replace(|state| state.take_limits(limits));
         self.machine.change_settings(|settings| limits.write_into_machine(settings));
     }
