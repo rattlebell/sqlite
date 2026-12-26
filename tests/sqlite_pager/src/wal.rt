@@ -6,18 +6,18 @@ use rattlebell__sqlite_pager::{
     CacheLimit, CheckpointMode, CheckpointOutcome, JournalMode, Pager, PagerError, PagerSettings, Synchronous,
     TransactionState, WalFault, WriteIntent,
 };
-use rattlebell__sqlite_vfs::{LockKind, MemoryVfs, OpenMode, Vfs};
+use rattlebell__sqlite_vfs::{LockKind, MemoryVfs, OpenMode, Vfs, VfsOperation};
 use sqlite_test_support::databases::FORMAT_VERSIONS;
 use sqlite_test_support::files::{plant_file, read_file};
 use sqlite_test_support::logs::{intact_frames, log_of, CHECKPOINT_MODES, FRAME_LENGTH, LOG_HEADER_LENGTH, PAGE_SIZE};
 use sqlite_test_support::pages::{for_each_damage_and_cut, page, HOSTILE_BYTES};
 use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
 
-use super::locks::{free_bytes, hold};
+use super::locks::{free_bytes, hold, BESIDE_SHARED};
 use super::support::{
     commit, crash_of_program, has_file, has_hot_journal, marks, marks_of_file, new_database, numbered_database,
     numbered_database_in, open, open_with, set_timeout, settings, stored_marks, try_fill, write_early, CommitMode,
-    DATABASE, JOURNAL, JOURNAL_MODES, WAL,
+    DATABASE, JOURNAL, JOURNAL_MODES, SHM, WAL,
 };
 
 pub fn run() {
@@ -28,6 +28,7 @@ pub fn run() {
     check_savepoint_over_written_pages();
     check_transactions_without_change();
     check_first_page();
+    check_shared_lock();
     check_exclusive_lock();
     check_reader_while_the_log_opens();
     check_changes_of_mode();
@@ -168,16 +169,23 @@ fn check_refused_checkpoint_of_a_commit() {
             return true;
         }
         assert_eq!(pager.transaction(), TransactionState::Read);
-        assert_eq!(pager.end_read(), Ok(()), "{:?}", refusal);
+        // The end tells of a lock that it could not give up, and of nothing else.
+        let ended = pager.end_read();
+        let is_told = matches!(ended, Err(PagerError::Vfs(error)) if error.operation == VfsOperation::Lock);
+        assert!(ended.is_ok() || is_told, "{:?}: {:?}", refusal, ended);
         let is_refused = vfs.lift_refusal();
         assert_eq!(pager.transaction(), TransactionState::None);
         pager.begin_read().unwrap();
         assert_eq!(marks(&mut pager), vec![1, 20, 30, 4], "{:?}", refusal);
         assert_eq!(stored_marks(&crash_of_program(&vfs.files)), vec![1, 20, 30, 4], "{:?}", refusal);
         if is_refused {
-            passed_over += 1;
             vfs.take_log();
             commit(&mut pager, &[(4, 40)]).unwrap();
+            // One that came to its end lets the log start anew: the refused call only gave up a lock.
+            if pager.log_frame_count() == Some(1) {
+                return true;
+            }
+            passed_over += 1;
             pager.end_read().unwrap();
             assert!(has_checkpoint(&vfs), "{:?}", refusal);
             assert_eq!(marks_of_file(&vfs.files), vec![1, 20, 30, 40], "{:?}", refusal);
@@ -316,6 +324,54 @@ fn check_first_page() {
     }
 }
 
+/// Holds that `holder`, whose log is open for others too, is in `state`, and that others see `expected` beside it and
+/// may do all but change the mode, and write as long as it does not.
+fn check_others_welcome(vfs: &MemoryVfs, holder: &Pager, state: TransactionState, expected: &[u8]) {
+    assert_eq!((holder.transaction(), free_bytes(vfs)), (state, BESIDE_SHARED));
+    for access in [OpenMode::ReadOnly, OpenMode::ReadWrite] {
+        let mut reader = open_with(vfs.clone(), access, PagerSettings::default());
+        reader.begin_read().unwrap();
+        assert_eq!(marks(&mut reader), expected);
+    }
+    let mut other = open(vfs);
+    let answer = if state == TransactionState::Write { Err(PagerError::Busy) } else { Ok(()) };
+    for intent in [WriteIntent::Reserved, WriteIntent::Exclusive] {
+        assert_eq!(other.begin_write(intent), answer);
+        other.end_read().unwrap();
+    }
+    other.checkpoint(CheckpointMode::Passive).unwrap();
+    assert_eq!(other.convert_to(FormatVersion::RollbackJournal), Err(PagerError::Busy));
+    assert_eq!(other.transaction(), TransactionState::None);
+    drop(other);
+    assert_eq!((has_file(vfs, WAL), has_file(vfs, SHM), free_bytes(vfs)), (true, true, BESIDE_SHARED));
+}
+
+/// The shared lock alone stays on the file from the first transaction on, whatever the pager does.
+fn check_shared_lock() {
+    let vfs = logged_database(3);
+    let mut holder = open(&vfs);
+    assert_eq!(free_bytes(&vfs), [true; 5]);
+    holder.begin_read().unwrap();
+    check_others_welcome(&vfs, &holder, TransactionState::Read, &[1, 2, 3]);
+    holder.end_read().unwrap();
+    check_others_welcome(&vfs, &holder, TransactionState::None, &[1, 2, 3]);
+    commit(&mut holder, &[(2, 20)]).unwrap();
+    check_others_welcome(&vfs, &holder, TransactionState::Read, &[1, 20, 3]);
+    for intent in [WriteIntent::Reserved, WriteIntent::Exclusive] {
+        holder.begin_write(intent).unwrap();
+        check_others_welcome(&vfs, &holder, TransactionState::Write, &[1, 20, 3]);
+    }
+    try_fill(&mut holder, 3, 90).unwrap();
+    check_others_welcome(&vfs, &holder, TransactionState::Write, &[1, 20, 3]);
+    holder.rollback().unwrap();
+    check_others_welcome(&vfs, &holder, TransactionState::Read, &[1, 20, 3]);
+    holder.end_read().unwrap();
+    holder.checkpoint(CheckpointMode::Truncate).unwrap();
+    check_others_welcome(&vfs, &holder, TransactionState::None, &[1, 20, 3]);
+    drop(holder);
+    assert_eq!((has_file(&vfs, WAL), has_file(&vfs, SHM), free_bytes(&vfs)), (false, false, [true; 5]));
+}
+
 /// Holds that `holder` is in `state` and that no other program can do anything beside it.
 fn check_others_refused(vfs: &MemoryVfs, holder: &Pager, state: TransactionState) {
     assert_eq!((holder.transaction(), &free_bytes(vfs)[2..]), (state, &[false; 3][..]));
@@ -329,10 +385,16 @@ fn check_others_refused(vfs: &MemoryVfs, holder: &Pager, state: TransactionState
     assert_eq!(other.transaction(), TransactionState::None);
 }
 
-/// The index of the log is in the memory of its pager, so nobody else may read or write as long as it is open.
+/// With the setting that keeps the locks the index of the log is in the memory of its pager, so nobody else may read or
+/// write as long as it is open.
 fn check_exclusive_lock() {
     let vfs = logged_database(3);
-    let mut holder = open(&vfs);
+    let open_alone = || {
+        let mut pager = open(&vfs);
+        pager.change_settings(|settings| settings.keeps_lock = true);
+        pager
+    };
+    let mut holder = open_alone();
     assert_eq!(free_bytes(&vfs), [true; 5]);
     holder.begin_read().unwrap();
     check_others_refused(&vfs, &holder, TransactionState::Read);
@@ -348,14 +410,20 @@ fn check_exclusive_lock() {
     holder.end_read().unwrap();
     holder.checkpoint(CheckpointMode::Truncate).unwrap();
     check_others_refused(&vfs, &holder, TransactionState::None);
+    assert!(!has_file(&vfs, SHM));
 
-    // The drop gives it up, and so does the way back to the rollback journal.
+    // The drop gives it up, and so does the first transaction without the setting behind the way back to the rollback
+    // journal.
     drop(holder);
-    assert_eq!(free_bytes(&vfs), [true; 5]);
-    let mut holder = open(&vfs);
+    assert_eq!((has_file(&vfs, WAL), free_bytes(&vfs)), (false, [true; 5]));
+    let mut holder = open_alone();
     commit(&mut holder, &[(3, 30)]).unwrap();
     holder.end_read().unwrap();
     holder.convert_to(FormatVersion::RollbackJournal).unwrap();
+    assert_eq!(free_bytes(&vfs)[2..], [false; 3]);
+    holder.change_settings(|settings| settings.keeps_lock = false);
+    holder.begin_read().unwrap();
+    holder.end_read().unwrap();
     assert_eq!(free_bytes(&vfs), [true; 5]);
     let mut other = open(&vfs);
     for pager in [&mut holder, &mut other] {
@@ -364,12 +432,22 @@ fn check_exclusive_lock() {
     }
 }
 
-/// Another program reads while the log is to be opened, which takes the exclusive lock.
+/// Another program reads while the log is to be opened, which takes the exclusive lock with the setting that keeps the
+/// locks, and no more than the shared one without it.
 fn check_reader_while_the_log_opens() {
     let files = logged_database(3);
     let other = hold(&files, 2, 510, LockKind::Shared).unwrap();
+    assert_eq!(stored_marks(&files), vec![1, 2, 3]);
+    // The other one is there still, so nobody took the log away.
+    assert!(has_file(&files, WAL));
+
+    let files = logged_database(3);
+    let other_file = hold(&files, 2, 510, LockKind::Shared).unwrap();
+    drop(other);
+    let other = other_file;
     let vfs = WatchedVfs::new(files.clone());
-    let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, PagerSettings::default());
+    let options = PagerSettings { keeps_lock: true, ..PagerSettings::default() };
+    let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, options);
     vfs.refuse(Refusal::Nothing);
     assert_eq!(pager.begin_read(), Err(PagerError::Busy));
     let calls_of_a_try = vfs.calls();
@@ -437,11 +515,12 @@ fn check_changes_of_mode() {
 }
 
 fn check_refused_changes_of_mode() {
+    // Out of WAL mode nobody waits, since the others may have the database open for as long as they like.
     let cases = [
-        (CommitMode::Journal(JournalMode::Delete), FormatVersion::WriteAheadLog),
-        (CommitMode::Log, FormatVersion::RollbackJournal),
+        (CommitMode::Journal(JournalMode::Delete), FormatVersion::WriteAheadLog, 40),
+        (CommitMode::Log, FormatVersion::RollbackJournal, 0),
     ];
-    for (start, version) in cases {
+    for (start, version, milliseconds) in cases {
         let vfs = numbered_database_in(start, PAGE_SIZE as u32, 3);
         let before = read_file(&vfs, DATABASE);
         let mut pager = open(&vfs);
@@ -466,10 +545,12 @@ fn check_refused_changes_of_mode() {
         let mut pager = open(&vfs);
         assert_eq!((pager.convert_to(version), vfs.now_milliseconds()), (Err(PagerError::Busy), 0));
         set_timeout(&mut pager, 40);
-        assert_eq!((pager.convert_to(version), vfs.now_milliseconds()), (Err(PagerError::Busy), 40));
+        assert_eq!((pager.convert_to(version), vfs.now_milliseconds()), (Err(PagerError::Busy), milliseconds));
         assert_eq!(pager.transaction(), TransactionState::None);
-        assert_eq!(free_bytes(&vfs), [true, true, false, false, true]);
-        assert!(read_file(&vfs, DATABASE) == before && !has_file(&vfs, WAL) && !has_file(&vfs, JOURNAL));
+        assert_eq!(free_bytes(&vfs), BESIDE_SHARED);
+        assert!(read_file(&vfs, DATABASE) == before && !has_file(&vfs, JOURNAL));
+        // The log it had to open for that stays open.
+        assert_eq!(has_file(&vfs, WAL), start == CommitMode::Log);
         drop(other);
         pager.convert_to(version).unwrap();
         assert!(read_file(&vfs, DATABASE) != before);
@@ -608,7 +689,7 @@ fn check_data_version() {
     drop(other);
     let third = found_version(&mut pager);
     assert_ne!(third, second);
-    // As long as the log is open nobody else commits.
+    // Own commits, checkpoints, and changes of the mode over an open log.
     for pages in [&[(2, 23)][..], &[(1, 12), (3, 32)][..]] {
         commit(&mut pager, pages).unwrap();
         pager.end_read().unwrap();
@@ -846,25 +927,37 @@ fn check_log_beside_hot_journal() {
     }
 }
 
-/// A read takes the exclusive lock and creates the log, which a pager that may not write cannot do.
+/// A pager that may not write the database reads it through the log, and leaves the log to those who may.
 fn check_read_only() {
     for vfs in [logged_database(3), crashed_database(), crashed_database_of_other_mode()] {
         let before = crash_of_program(&vfs);
+        let expected = stored_marks(&crash_of_program(&vfs));
         let mut reader = open_with(vfs.clone(), OpenMode::ReadOnly, PagerSettings::default());
         for _ in 0..2 {
-            assert_eq!(reader.begin_read(), Err(PagerError::WalNeedsWrite));
-            assert_eq!(reader.checkpoint(CheckpointMode::Full), Err(PagerError::WalNeedsWrite));
+            reader.begin_read().unwrap();
+            assert_eq!(marks(&mut reader), expected);
             assert_eq!(reader.begin_write(WriteIntent::Reserved), Err(PagerError::ReadOnly));
-            assert_eq!((reader.transaction(), free_bytes(&vfs)), (TransactionState::None, [true; 5]));
+            reader.end_read().unwrap();
+            for mode in [CheckpointMode::Passive, CheckpointMode::Full, CheckpointMode::Truncate] {
+                assert_eq!(reader.checkpoint(mode), Err(PagerError::ReadOnly));
+            }
+            assert_eq!(reader.convert_to(FormatVersion::RollbackJournal), Err(PagerError::ReadOnly));
+            assert_eq!((reader.transaction(), free_bytes(&vfs)), (TransactionState::None, BESIDE_SHARED));
         }
+        // Nothing of the log is copied, also where it ends as the last one.
+        drop(reader);
+        assert_eq!(free_bytes(&vfs), [true; 5]);
         assert!(read_file(&vfs, DATABASE) == read_file(&before, DATABASE));
-        assert_eq!(has_file(&vfs, WAL), has_file(&before, WAL));
+        assert!(has_file(&vfs, WAL));
+        if has_file(&before, WAL) {
+            assert!(read_file(&vfs, WAL) == read_file(&before, WAL));
+        }
 
-        // Once the database is back at the rollback journal it reads.
-        let expected = stored_marks(&before);
+        // Back at the rollback journal it reads the file.
         open(&vfs).convert_to(FormatVersion::RollbackJournal).unwrap();
+        let mut reader = open_with(vfs.clone(), OpenMode::ReadOnly, PagerSettings::default());
         reader.begin_read().unwrap();
-        assert_eq!(marks(&mut reader), expected);
+        assert_eq!((marks(&mut reader), has_file(&vfs, WAL)), (expected, false));
     }
 }
 
@@ -1027,8 +1120,8 @@ fn refuse(row: &Row, has_transaction_before: bool, options: PagerSettings, refus
     assert_eq!(stored_marks(&left), expected, "{}", context);
     assert!([[1, 1], [2, 2]].contains(&versions(&left)), "{}", context);
 
-    // Where the lock is free another program comes in between. Its commit leaves page 1 as it is, so the header does
-    // not tell the pager that its cache is old, and where the log is gone by then nothing else does either.
+    // Where no lock is in the way another program comes in between. Its commit leaves page 1 as it is, so the header
+    // does not tell the pager that its cache is old. The log does where it is open still.
     pager.end_read().unwrap();
     let version = pager.data_version();
     let is_changed = commit(&mut open(&files), &[(2, 66)]).is_ok();
@@ -1048,6 +1141,6 @@ fn refuse(row: &Row, has_transaction_before: bool, options: PagerSettings, refus
     assert_eq!(stored_marks(&files), expected, "{}", context);
     // A journal whose header never counted may stay in WAL mode, where no transaction takes its file over. Nobody plays
     // it back (`hasHotJournal` of `pager.c`).
-    assert!(!has_file(&files, WAL) && !has_hot_journal(&files), "{}", context);
+    assert!(!has_file(&files, WAL) && !has_file(&files, SHM) && !has_hot_journal(&files), "{}", context);
     is_refused
 }
