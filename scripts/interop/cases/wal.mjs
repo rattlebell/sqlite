@@ -14,11 +14,13 @@ import {
   NO_FILE,
 } from '../bench.mjs';
 import {
+  checkpointModes,
   commitHeaderField,
   commitText,
   createPagerWriter,
   createSqliteWriter,
   createWalNotes,
+  expectLogFiles,
   expectWholeFile,
   FRAME_HEADER_LENGTH,
   LOG_HEADER_LENGTH,
@@ -29,13 +31,6 @@ import { expectNotes, NEW_TEXT, replaceTextBySql, startSqliteWithNotes } from '.
 const PAGE_SIZE = 1024;
 
 const synchronousNames = ['off', 'normal', 'full', 'extra'];
-const checkpointModes = ['passive', 'full', 'restart', 'truncate'];
-
-const expectNoLog = async (files, when) =>
-{
-  expectText(await loadFile(files.walPath), NO_FILE, `the log ${when}`);
-  expectText(await loadFile(files.shmPath), NO_FILE, `the index of the log ${when}`);
-};
 
 // The journal mode as a sqlite3 that starts now sees it, beside sound notes that start with text.
 const expectModeAndNotes = async (bench, mode, text) =>
@@ -52,12 +47,12 @@ const checkConversionToWal = async (bench) =>
   const writer = await createPagerWriter(bench);
   await expectAnswer(writer.program, 'checkpoint passive', 'ok none');
   await expectAnswer(writer.program, 'convert_to writeAheadLog', 'ok');
-  await expectNoLog(bench, 'before the first transaction in WAL mode');
+  expectLogFiles(bench, false, 'before the first transaction in WAL mode');
   expectText(await loadFile(bench.journalPath), NO_FILE, 'the journal of the conversion');
   await commitText(writer, NEW_TEXT);
   assert.notEqual(await loadFile(bench.walPath), NO_FILE, 'the log of the commit');
   await writer.program.finish();
-  await expectNoLog(bench, 'behind the pager');
+  expectLogFiles(bench, false, 'behind the pager');
 
   // This sqlite3 has pages of the time before in its cache.
   await expectNotes(sqlite, NEW_TEXT);
@@ -92,7 +87,7 @@ const checkConversionToRollback = async (bench, openLog) =>
 {
   const pager = await openLog(bench);
   await expectAnswer(pager, 'convert_to rollbackJournal', 'ok');
-  await expectNoLog(bench, 'behind the conversion');
+  expectLogFiles(bench, false, 'behind the conversion');
   await expectAnswer(pager, 'checkpoint passive', 'ok none');
 
   // The pager is still there, and follows the rollback journal beside others.
@@ -119,7 +114,7 @@ const checkConversionsBySqlite = async (bench) =>
   await expectAnswer(sqlite, 'PRAGMA journal_mode = wal;', 'wal');
   await replaceTextBySql(sqlite, 'cccc');
   await sqlite.finish();
-  await expectNoLog(bench, 'behind sqlite3');
+  expectLogFiles(bench, false, 'behind sqlite3');
   await expectPagesInTransaction(pager, await loadFilePages(bench, PAGE_SIZE));
   await expectAnswer(pager, 'checkpoint passive', 'ok 0|0|0');
   await pager.finish();
@@ -135,7 +130,7 @@ const checkCleanEnd = async (bench, synchronous) =>
   await commitText(writer, NEW_TEXT);
   await writer.setVersionAlone(7);
   await writer.program.finish();
-  await expectNoLog(bench, 'behind the pager');
+  expectLogFiles(bench, false, 'behind the pager');
 
   const { copy, sqlite } = await startSqliteOnCopy(bench);
   await expectNotes(sqlite, NEW_TEXT);
@@ -151,13 +146,13 @@ const checkStaleIndex = async (bench) =>
   const staleIndex = await readFile(bench.shmPath);
   await commitHeaderField(pager, 'user_version', 7);
   await pager.finish();
-  await expectNoLog(bench, 'behind the pager');
+  expectLogFiles(bench, false, 'behind the pager');
 
   await writeFile(bench.shmPath, staleIndex);
   const nextPager = await bench.startPager();
   await expectPagesInTransaction(nextPager, await loadFilePages(bench, PAGE_SIZE));
   await nextPager.finish();
-  await expectNoLog(bench, 'behind the next pager');
+  expectLogFiles(bench, false, 'behind the next pager');
 
   await writeFile(bench.shmPath, staleIndex);
   const sqlite = bench.startSqlite();
