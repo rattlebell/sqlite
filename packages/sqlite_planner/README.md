@@ -55,7 +55,8 @@ assert_eq!(program.parameter_count(), 1);
 - `StatementPlan::fixed_columns()` gives the names of the columns of an EXPLAIN and of `PRAGMA page_size`, which stand
   in no bound statement, or `None` for any other statement.
 - `StatementPlan::read_parameters()` gives the `PlannedParameters`: what the plan rests on of the values that the
-  parameters had. `PlannedParameters::fit(&values)` says whether the plan is right with other values too.
+  parameters had. `PlannedParameters::fit(&values)` says whether the plan is right with other values too, and
+  `PlannedParameters::byte_count()` how much memory the values in it take.
 - `PlanEnvironment { catalog, statistics, settings, parameters }` is what a plan rests on beside the statement: the
   schemas it was prepared with, what ANALYZE found out about their rows, the settings of the connection that only a plan
   reads, and the values that the parameters have right now, or fewer where the last ones have none yet. The other
@@ -114,17 +115,22 @@ A VACUUM goes these steps, in the order of `sqlite3RunVacuum`, whose messages it
 
 BEGIN, COMMIT, and the statements of a savepoint are programs, and so are those that change the schema.
 
-A program rests on the schemas it was planned with, and the `Catalog` is a copy of what the databases hold. So behind
-each program, also one that failed, read the schema of each database anew that `Machine::take_changed_schemas` names,
-and put it into the catalog with `replace`. The README of [`rattlebell__sqlite_vm`](../sqlite_vm/README.md) says which
-these are. What was planned before that is void, so plan it again. Where a program answers `SchemaChanged`, it did
-nothing yet: then prepare and plan the statement again, as `sqlite3_step` does.
+A program rests on the schemas it was planned with, and the `Catalog` is a copy of what the databases hold. A CREATE and
+an ALTER TABLE have the schema read themselves: behind the cookie stands `Instruction::ReadSchema`, for which the
+`SqlCompiler` of the machine puts what it read into the catalog. A schema that cannot be read fails the statement, which
+undoes the change. A DROP has none, as in SQLite, and neither has a VACUUM, whose copy is no database of the catalog. So
+behind each program, also one that failed, read the schema of each database anew that `Machine::take_changed_schemas`
+names, and put it into the catalog with `replace`: what a DROP, a rollback, or another connection changed. The README of
+[`rattlebell__sqlite_vm`](../sqlite_vm/README.md) says which these are. What was planned before a schema changed is
+void, so plan it again. Where a program answers `SchemaChanged`, it did nothing yet: then prepare and plan the statement
+again, as `sqlite3_step` does.
 
 SQLite turns `SchemaSettings::creates_legacy_format` off whenever it reads the whole schema of the main database and
 finds the format 4, since a VACUUM under it gives the copy the format 1, in which no index descends. So turn it off with
-the first read, and with each one behind an ALTER TABLE of a table of the main database, a VACUUM, a ROLLBACK, a
-ROLLBACK TO, a failure that ended the transaction, and a change of another connection. Leave it as it is with the read
-behind an own CREATE or DROP, for which SQLite reads the new rows alone.
+the first read, with a `ReadSchema` of the main database for `SchemaRowUse::All`, which an ALTER TABLE has, and with
+each read behind a VACUUM, a ROLLBACK, a ROLLBACK TO, a failure that undid a change, and a change of another connection.
+Leave it as it is with a `ReadSchema` for `SchemaRowUse::New`, which a CREATE has, and with the read behind an own DROP,
+where SQLite reads nothing.
 
 A program also rests on some values of its parameters. So keep a copy of `read_parameters` beside it, and ask that by
 `fit` before each run with other values. Where they do not fit, plan the statement again first, else rows can be

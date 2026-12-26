@@ -1,0 +1,451 @@
+#![dialect(Rust)]
+
+//! Transactions and savepoints of the public API: what stays of them however they end.
+//!
+//! What does not compile, checked by hand, each beside what does:
+//!
+//! - `transaction.begin()`: a guard gives its connection shared alone. `transaction.savepoint()` is the way.
+//! - A statement or the rows of `connection` that are used while a transaction of it is open: `begin` borrows the
+//!   connection exclusively. Prepare it from the transaction, whose statements end with it.
+//! - `transaction.commit()` while a statement or the rows of it still live, and `transaction.savepoint()` meanwhile.
+//! - The transaction while a savepoint of it is open: the inner one is the one to run statements on.
+
+use std::mem;
+use std::sync::Arc;
+
+use rattlebell__sqlite::{
+    CommitError, Connection, ConstraintKind, Error, ErrorKind, MemoryVfs, Settings, Transaction, TransactionMode,
+    TransactionOptions,
+};
+use sqlite_test_support::files::{crash_of_program, plant_file, read_file};
+use sqlite_test_support::watched_vfs::{refuse_every_call, WatchedVfs};
+
+use crate::support::{connect, connect_to, failure, rows, settings_over, shown_row, told, PATH};
+
+pub fn run() {
+    a_commit_keeps_and_all_else_takes_back();
+    each_mode_takes_its_locks();
+    a_transaction_reads_and_then_writes();
+    a_busy_commit_works_on_the_second_try();
+    a_commit_waits_for_a_missing_row();
+    a_commit_error_becomes_an_error();
+    a_statement_can_end_a_transaction();
+    a_failure_can_end_a_transaction();
+    savepoints_stand_in_savepoints();
+    a_program_has_savepoints_of_its_own();
+    a_savepoint_can_be_gone();
+    a_savepoint_outside_of_a_transaction_begins_one();
+    a_rollback_needs_no_schema();
+    a_transaction_needs_that_none_is_open();
+    a_leaked_transaction_ends_with_the_next();
+    every_refused_call_leaves_all_or_nothing();
+    no_statement_outlives_its_transaction_as_it_is_compiled();
+}
+
+const EMPTY: &str = "CREATE TABLE t(a)";
+
+fn insert(connection: &Connection, number: i64) {
+    assert_eq!(connection.execute("INSERT INTO t VALUES(?)", (number,)), Ok(1));
+}
+
+/// What a call answers once the transaction of its guard has ended.
+fn ended() -> (ErrorKind, i32, String) {
+    (ErrorKind::Failed, 1, String::from("the transaction has ended before, by a statement or by a failure"))
+}
+
+/// The error of a commit, and whether it gives its transaction back.
+fn refusal(committed: Result<(), CommitError<'_>>) -> ((ErrorKind, i32, String), bool) {
+    let CommitError { error, transaction } = committed.err().unwrap();
+    (told(error), transaction.is_some())
+}
+
+fn a_commit_keeps_and_all_else_takes_back() {
+    let mut connection = connect_to(EMPTY);
+    let transaction = connection.begin().unwrap();
+    insert(&transaction, 1);
+    assert_eq!(transaction.is_autocommit(), Ok(false));
+    transaction.commit().unwrap();
+    assert_eq!(connection.is_autocommit(), Ok(true));
+
+    let transaction = connection.begin().unwrap();
+    insert(&transaction, 2);
+    transaction.rollback().unwrap();
+    assert_eq!(connection.is_autocommit(), Ok(true));
+
+    let dropped = |connection: &mut Connection| -> Result<(), Error> {
+        let transaction = connection.begin()?;
+        insert(&transaction, 3);
+        transaction.execute("INSERT INTO nope VALUES(1)", ())?;
+        Ok(transaction.commit()?)
+    };
+    assert_eq!(failure(dropped(&mut connection)).2, "no such table: nope");
+    assert_eq!(connection.is_autocommit(), Ok(true));
+    assert_eq!(rows(&connection, "SELECT a FROM t"), ["1"]);
+}
+
+/// As SQLite.
+fn each_mode_takes_its_locks() {
+    let files = MemoryVfs::new(1, 0);
+    let (mut one, other) = (connect(&files), connect(&files));
+    one.run_script(EMPTY).unwrap();
+    for (mode, reads, writes) in [
+        (TransactionMode::Deferred, true, true),
+        (TransactionMode::Immediate, true, false),
+        (TransactionMode::Exclusive, false, false),
+    ] {
+        let transaction = one.begin_with(TransactionOptions { mode }).unwrap();
+        assert_eq!(other.query("SELECT * FROM t", ()).is_ok(), reads, "{mode:?}");
+        assert_eq!(other.execute("DELETE FROM t", ()).is_ok(), writes, "{mode:?}");
+        transaction.commit().unwrap();
+    }
+    // Its locks are the same whoever asks for them, and one that is refused leaves none open.
+    let holding = one.begin_with(TransactionOptions { mode: TransactionMode::Immediate }).unwrap();
+    let mut other = other;
+    let refused = other.begin_with(TransactionOptions { mode: TransactionMode::Immediate });
+    assert_eq!(refused.err().unwrap().kind(), ErrorKind::Busy);
+    assert_eq!(other.is_autocommit(), Ok(true));
+    drop(holding);
+    other.begin_with(TransactionOptions { mode: TransactionMode::Immediate }).unwrap().commit().unwrap();
+}
+
+/// As SQLite: the write is refused, and the transaction stays open.
+fn a_transaction_reads_and_then_writes() {
+    let files = MemoryVfs::new(1, 0);
+    let (mut one, mut other) = (connect(&files), connect(&files));
+    one.run_script(EMPTY).unwrap();
+    let reading = one.begin().unwrap();
+    assert!(rows(&reading, "SELECT a FROM t").is_empty());
+    let writing = other.begin_with(TransactionOptions { mode: TransactionMode::Immediate }).unwrap();
+    assert_eq!(failure(reading.execute("INSERT INTO t VALUES(1)", ())).0, ErrorKind::Busy);
+    assert_eq!(reading.is_autocommit(), Ok(false));
+    reading.commit().unwrap();
+    insert(&writing, 2);
+    writing.commit().unwrap();
+    assert_eq!(rows(&one, "SELECT a FROM t"), ["2"]);
+}
+
+fn a_busy_commit_works_on_the_second_try() {
+    let files = MemoryVfs::new(1, 0);
+    let (mut one, other) = (connect(&files), connect(&files));
+    one.run_script("CREATE TABLE t(a); INSERT INTO t VALUES(1), (2)").unwrap();
+    let mut reader = other.stream("SELECT a FROM t", ()).unwrap();
+    assert_eq!(shown_row(reader.next().unwrap().unwrap()), "1");
+
+    let transaction = one.begin().unwrap();
+    insert(&transaction, 3);
+    let refused = transaction.commit().err().unwrap();
+    assert_eq!(format!("{refused:?}"), format!("CommitError {{ error: {:?}, is_open: true }}", refused.error));
+    assert_eq!(refused.to_string(), refused.error.to_string());
+    assert_eq!(told(refused.error), (ErrorKind::Busy, 5, String::from("database is locked")));
+    // It goes on until then.
+    let transaction = refused.transaction.unwrap();
+    insert(&transaction, 4);
+    drop(reader);
+    transaction.commit().unwrap();
+    assert_eq!(rows(&other, "SELECT a FROM t"), ["1", "2", "3", "4"]);
+
+    // One that is given up instead goes back.
+    let mut reader = other.stream("SELECT a FROM t", ()).unwrap();
+    reader.next();
+    let transaction = one.begin().unwrap();
+    insert(&transaction, 5);
+    drop(transaction.commit());
+    assert_eq!(one.is_autocommit(), Ok(true));
+    assert!(rows(&one, "SELECT a FROM t WHERE a > 4").is_empty());
+}
+
+/// As SQLite.
+fn a_commit_waits_for_a_missing_row() {
+    let mut connection = connect_to(
+        "PRAGMA foreign_keys = ON; CREATE TABLE p(a INTEGER PRIMARY KEY); \
+         CREATE TABLE c(a REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+    );
+    let transaction = connection.begin().unwrap();
+    transaction.execute("INSERT INTO c VALUES(7)", ()).unwrap();
+    let CommitError { error, transaction } = transaction.commit().err().unwrap();
+    let violated = (ErrorKind::Constraint(ConstraintKind::ForeignKey), 787);
+    assert_eq!((error.kind(), error.code().number()), violated);
+    let transaction = transaction.unwrap();
+    transaction.execute("INSERT INTO p VALUES(7)", ()).unwrap();
+    transaction.commit().unwrap();
+    assert_eq!(rows(&connection, "SELECT a FROM c"), ["7"]);
+
+    // A savepoint may end with a key that the transaction around it has yet to give its row.
+    let mut transaction = connection.begin().unwrap();
+    let savepoint = transaction.savepoint().unwrap();
+    savepoint.execute("INSERT INTO c VALUES(8)", ()).unwrap();
+    savepoint.commit().unwrap();
+    assert_eq!(told(transaction.commit().err().unwrap().error).0, violated.0);
+    assert_eq!(rows(&connection, "SELECT a FROM c"), ["7"]);
+}
+
+fn a_commit_error_becomes_an_error() {
+    let files = MemoryVfs::new(1, 0);
+    let (mut one, other) = (connect(&files), connect(&files));
+    one.run_script("CREATE TABLE t(a); INSERT INTO t VALUES(1)").unwrap();
+    let reader = other.stream("SELECT a FROM t", ()).unwrap();
+    let write = |connection: &mut Connection| -> Result<(), Error> {
+        let transaction = connection.begin()?;
+        insert(&transaction, 2);
+        transaction.commit()?;
+        Ok(())
+    };
+    assert_eq!(failure(write(&mut one)).0, ErrorKind::Busy);
+    // The transaction went with the conversion.
+    assert_eq!(one.is_autocommit(), Ok(true));
+    drop(reader);
+    write(&mut one).unwrap();
+    assert_eq!(rows(&other, "SELECT a FROM t"), ["1", "2"]);
+}
+
+/// What runs behind it would be a transaction of its own, whose changes no rollback takes back.
+fn a_statement_can_end_a_transaction() {
+    let mut connection = connect_to(EMPTY);
+    for (number, sql) in [(1, "COMMIT"), (2, "ROLLBACK"), (3, "COMMIT; BEGIN")] {
+        let transaction = connection.begin().unwrap();
+        insert(&transaction, number);
+        let kept = transaction.prepare("INSERT INTO t VALUES(100)").unwrap();
+        let ran = transaction.run_script(sql);
+        // The BEGIN behind the end does not run, so nothing is left open that nobody ends.
+        assert_eq!(ran.err().map(told), sql.ends_with("BEGIN").then(ended), "{sql}");
+        assert_eq!(failure(kept.execute(())), ended(), "{sql}");
+        assert_eq!(failure(kept.stream(())), ended());
+        assert_eq!(failure(transaction.query("SELECT 1", ())), ended());
+        assert_eq!(failure(transaction.query_first("SELECT 1", ())), ended());
+        assert_eq!(failure(transaction.run_script("INSERT INTO t VALUES(100)")), ended());
+        // What runs nothing answers.
+        assert_eq!(transaction.is_autocommit(), Ok(true));
+        drop(kept);
+        if number == 1 {
+            assert_eq!(failure(transaction.rollback()), ended());
+        } else {
+            assert_eq!(refusal(transaction.commit()), (ended(), false));
+        }
+        // The connection itself goes on.
+        assert_eq!(connection.execute("DELETE FROM t WHERE a = 100", ()), Ok(0));
+    }
+    assert_eq!(rows(&connection, "SELECT a FROM t"), ["1", "3"]);
+}
+
+fn a_failure_can_end_a_transaction() {
+    let mut connection = connect_to("CREATE TABLE t(a UNIQUE)");
+    let mut transaction = connection.begin().unwrap();
+    insert(&transaction, 1);
+    // One that aborts a statement alone leaves it open.
+    assert_eq!(failure(transaction.execute("INSERT INTO t VALUES(2), (1)", ())).1, 2067);
+    insert(&transaction, 3);
+    let savepoint = transaction.savepoint().unwrap();
+    assert_eq!(failure(savepoint.execute("INSERT OR ROLLBACK INTO t VALUES(1)", ())).1, 2067);
+    assert_eq!(savepoint.is_autocommit(), Ok(true));
+    assert_eq!(failure(savepoint.execute("INSERT INTO t VALUES(4)", ())), ended());
+    assert_eq!(refusal(savepoint.commit()), (ended(), false));
+    assert_eq!(failure(transaction.savepoint()), ended());
+    assert_eq!(told(Error::from(transaction.commit().err().unwrap())), ended());
+    assert!(rows(&connection, "SELECT a FROM t").is_empty());
+    insert(&connection, 5);
+}
+
+fn savepoints_stand_in_savepoints() {
+    let mut connection = connect_to(EMPTY);
+    let mut transaction = connection.begin().unwrap();
+    insert(&transaction, 1);
+    {
+        let mut outer = transaction.savepoint().unwrap();
+        insert(&outer, 2);
+        let inner = outer.savepoint().unwrap();
+        insert(&inner, 3);
+        inner.rollback().unwrap();
+        let inner = outer.savepoint().unwrap();
+        insert(&inner, 4);
+        inner.commit().unwrap();
+        drop(outer.savepoint().unwrap());
+        assert_eq!(rows(&outer, "SELECT a FROM t"), ["1", "2", "4"]);
+        outer.commit().unwrap();
+    }
+    {
+        let mut outer = transaction.savepoint().unwrap();
+        insert(&outer, 5);
+        let inner = outer.savepoint().unwrap();
+        insert(&inner, 6);
+        // What the inner one keeps goes with the outer one.
+        inner.commit().unwrap();
+    }
+    assert_eq!(rows(&transaction, "SELECT a FROM t"), ["1", "2", "4"]);
+    let last = transaction.savepoint().unwrap();
+    insert(&last, 7);
+    last.commit().unwrap();
+    transaction.commit().unwrap();
+    assert_eq!(rows(&connection, "SELECT a FROM t"), ["1", "2", "4", "7"]);
+}
+
+fn a_program_has_savepoints_of_its_own() {
+    let mut connection = connect_to(EMPTY);
+    let mut transaction = connection.begin().unwrap();
+    transaction.run_script("SAVEPOINT s; INSERT INTO t VALUES(1)").unwrap();
+    let savepoint = transaction.savepoint().unwrap();
+    savepoint.run_script("SAVEPOINT s; INSERT INTO t VALUES(2); ROLLBACK TO s; INSERT INTO t VALUES(3)").unwrap();
+    // It ends those that were set in it.
+    savepoint.commit().unwrap();
+    transaction.run_script("INSERT INTO t VALUES(4)").unwrap();
+    transaction.commit().unwrap();
+    assert_eq!(rows(&connection, "SELECT a FROM t"), ["1", "3", "4"]);
+}
+
+fn a_savepoint_can_be_gone() {
+    let mut connection = connect_to(EMPTY);
+    let mut transaction = connection.begin().unwrap();
+    transaction.execute("SAVEPOINT s", ()).unwrap();
+    for ends_by_commit in [true, false] {
+        let savepoint = transaction.savepoint().unwrap();
+        insert(&savepoint, 1);
+        savepoint.run_script("ROLLBACK TO s").unwrap();
+        // The transaction is still open, so it goes on.
+        insert(&savepoint, 2);
+        if ends_by_commit {
+            let ((_, _, message), is_open) = refusal(savepoint.commit());
+            assert_eq!((message.as_str(), is_open), ("no such savepoint: rattlebell_savepoint_1", false));
+        } else {
+            drop(savepoint);
+        }
+    }
+    transaction.commit().unwrap();
+    // The second ROLLBACK TO took the first 2 back.
+    assert_eq!(rows(&connection, "SELECT a FROM t"), ["2"]);
+}
+
+/// As SQLite, where its RELEASE is the commit then.
+fn a_savepoint_outside_of_a_transaction_begins_one() {
+    let connection = connect_to(EMPTY);
+    connection.run_script("SAVEPOINT s; INSERT INTO t VALUES(1)").unwrap();
+    assert_eq!(connection.is_autocommit(), Ok(false));
+    connection.execute("RELEASE s", ()).unwrap();
+    assert_eq!(connection.is_autocommit(), Ok(true));
+    assert_eq!(rows(&connection, "SELECT a FROM t"), ["1"]);
+}
+
+fn a_rollback_needs_no_schema() {
+    let files = MemoryVfs::new(1, 0);
+    plant_file(&files, PATH, &[b'x'; 600]);
+    let mut connection = connect(&files);
+    connection.begin().unwrap().rollback().unwrap();
+    assert_eq!(connection.is_autocommit(), Ok(true));
+    assert_eq!(read_file(&files, PATH), [b'x'; 600]);
+}
+
+/// As SQLite.
+fn a_transaction_needs_that_none_is_open() {
+    let mut connection = connect_to(EMPTY);
+    connection.run_script("BEGIN; INSERT INTO t VALUES(1)").unwrap();
+    let refused = (ErrorKind::Failed, 1, String::from("cannot start a transaction within a transaction"));
+    assert_eq!(failure(connection.begin()), refused);
+    // That of the program is as it was.
+    connection.run_script("INSERT INTO t VALUES(2); COMMIT").unwrap();
+    let transaction = connection.begin().unwrap();
+    assert_eq!(failure(transaction.execute("BEGIN", ())), refused);
+    insert(&transaction, 3);
+    transaction.commit().unwrap();
+    assert_eq!(rows(&connection, "SELECT a FROM t"), ["1", "2", "3"]);
+}
+
+fn a_leaked_transaction_ends_with_the_next() {
+    let mut connection = connect_to(EMPTY);
+    let transaction = connection.begin().unwrap();
+    insert(&transaction, 1);
+    mem::forget(transaction);
+    assert_eq!(connection.is_autocommit(), Ok(false));
+    let transaction = connection.begin().unwrap();
+    insert(&transaction, 2);
+    transaction.commit().unwrap();
+    assert_eq!(rows(&connection, "SELECT a FROM t"), ["2"]);
+
+    // A savepoint that leaked goes with its transaction.
+    let mut transaction = connection.begin().unwrap();
+    let savepoint = transaction.savepoint().unwrap();
+    insert(&savepoint, 3);
+    mem::forget(savepoint);
+    let savepoint = transaction.savepoint().unwrap();
+    insert(&savepoint, 4);
+    drop(savepoint);
+    transaction.commit().unwrap();
+    assert_eq!(rows(&connection, "SELECT a FROM t"), ["2", "3"]);
+
+    let transaction = connection.begin().unwrap();
+    insert(&transaction, 5);
+    mem::forget(transaction);
+    // Without a further `begin` its statements are refused once it ended, and it ends with the connection.
+    connection.execute("ROLLBACK", ()).unwrap();
+    assert_eq!(failure(connection.execute("INSERT INTO t VALUES(6)", ())), ended());
+    connection.begin().unwrap().commit().unwrap();
+    insert(&connection, 7);
+}
+
+/// Each call of the file system fails in turn. Whatever ends the transaction then, the file has all of it or nothing,
+/// and all of it where `commit` said so. That holds for the savepoint that is dropped too, whose failure nobody hears
+/// of: its pages do not fit the cache, so they are in the file by then.
+fn every_refused_call_leaves_all_or_nothing() {
+    let work = |transaction: &mut Transaction<'_>| -> Result<(), Error> {
+        transaction.execute("INSERT INTO t VALUES(1)", ())?;
+        let savepoint = transaction.savepoint()?;
+        savepoint.execute("INSERT INTO t VALUES(zeroblob(60000))", ())?;
+        drop(savepoint);
+        transaction.execute("INSERT INTO t VALUES(3)", ())?;
+        Ok(())
+    };
+    let calls = refuse_every_call(|refusal| {
+        let watched = WatchedVfs::new(MemoryVfs::new(1, 0));
+        let settings = Settings { cache_bytes: 0, ..settings_over(Arc::new(watched.clone())) };
+        let mut connection = Connection::open_with(settings).unwrap();
+        connection.run_script("CREATE TABLE t(a); INSERT INTO t VALUES(0)").unwrap();
+        watched.refuse(refusal);
+        let committed = connection.begin().and_then(|mut transaction| {
+            work(&mut transaction)?;
+            Ok(transaction.commit()?)
+        });
+        let is_autocommit = connection.is_autocommit();
+        let was_refused = watched.lift_refusal();
+        assert_eq!(is_autocommit, Ok(true), "{refusal:?}");
+        let stored = rows(&connect(&crash_of_program(&watched.files, PATH)), "SELECT a FROM t");
+        let has_all = stored == ["0", "1", "3"];
+        assert!(has_all || stored == ["0"], "{refusal:?}: {stored:?}");
+        assert!(has_all || committed.is_err(), "{refusal:?}");
+        // The connection can be used again.
+        assert_eq!(rows(&connection, "SELECT a FROM t"), stored, "{refusal:?}");
+        connection.begin().unwrap().commit().unwrap();
+        was_refused
+    });
+    assert!(calls > 60, "{calls}");
+}
+
+/// A statement whose schema is another one by now reads it, with the statistics, before it runs. A refused call there
+/// ends the transaction and need not be the answer, and the statement must not run as one of its own then.
+fn no_statement_outlives_its_transaction_as_it_is_compiled() {
+    type Work = fn(&Transaction<'_>) -> Result<u64, Error>;
+    let insert_one = "INSERT INTO t VALUES(1)";
+    let works: [(&str, Work); 3] = [
+        ("a statement from the cache", |transaction| transaction.execute("INSERT INTO t VALUES(1)", ())),
+        ("a script", |transaction| transaction.run_script("INSERT INTO t VALUES(1)").map(|()| 1)),
+        ("a prepared statement", |transaction| {
+            let kept = transaction.prepare("INSERT INTO t VALUES(1)")?;
+            transaction.execute("CREATE TABLE v(a)", ())?;
+            kept.execute(())
+        }),
+    ];
+    for (name, work) in works {
+        let calls = refuse_every_call(|refusal| {
+            let watched = WatchedVfs::new(MemoryVfs::new(1, 0));
+            let settings = Settings { cache_bytes: 0, ..settings_over(Arc::new(watched.clone())) };
+            let mut connection = Connection::open_with(settings).unwrap();
+            connection.run_script("CREATE TABLE t(a); INSERT INTO t VALUES(0); ANALYZE; DELETE FROM t").unwrap();
+            assert_eq!(connection.execute(insert_one, ()), Ok(1));
+            connect(&watched.files).execute("CREATE TABLE u(a)", ()).unwrap();
+
+            watched.refuse(refusal);
+            let _ = connection.begin().and_then(|transaction| work(&transaction));
+            let was_refused = watched.lift_refusal();
+            let stored = rows(&connect(&crash_of_program(&watched.files, PATH)), "SELECT a FROM t");
+            assert_eq!(stored, ["1"], "{name}, {refusal:?}");
+            was_refused
+        });
+        assert!(calls > 10, "{name}: {calls}");
+    }
+}

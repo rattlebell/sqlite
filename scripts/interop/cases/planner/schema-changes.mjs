@@ -2,24 +2,19 @@ import assert from 'node:assert/strict';
 
 import { expectAnswer } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
-import { autoVacuumModes, withAutoVacuumModes } from '../../layouts.mjs';
-import {
-  compareDatabases, compareSchemaStatement, loadObjects, loadSchemaFormats, openInspectedSession,
-} from '../../planner/databases.mjs';
+import { withAutoVacuumModes } from '../../layouts.mjs';
+import { loadSchemaFormats } from '../../planner/databases.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
-import { buildSessionStatement } from '../../planner/schema-statements.mjs';
+import { compareBehindStatement, schemaChangeSessionKind } from '../../planner/schema-change-sessions.mjs';
 import {
-  askForMissingPart, compareStatement, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
+  compareStatement, openSession, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
 } from '../../planner/sessions.mjs';
+import { findDifferencesBehind } from '../../planner/shown-statements.mjs';
 import { buildLongText, FAILING, MANY_ROWS } from '../../planner/sql-parts.mjs';
-import { isPicked } from '../../random.mjs';
-import { encodeStatement } from '../../syntax/questions.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
 // CREATE, DROP, ALTER TABLE, and REINDEX on both sides, with the whole database behind each statement, down to the root
 // of each tree and the count of the pages. The sessions at the end have their statements from a seed.
-
-const SHOWN_LENGTH = 200;
 
 // More trees than pages that the long rows of a topic leave.
 const createdTables = Array.from({ length: 16 }, (_, i) => `CREATE TABLE created_${i}(a)`);
@@ -757,95 +752,28 @@ const droppedTableTopics = [
   },
 ];
 
-// Runs one statement on both sides and compares the databases behind it: { isTaken, isInTransaction, differences }.
-const compareBehindStatement = async (session, statement) =>
-{
-  const { isTaken, differences } = await compareSchemaStatement(session, statement);
-  const databases = await compareDatabases(session);
-
-  return {
-    isTaken: isTaken,
-    isInTransaction: databases.isInTransaction,
-    differences: [...differences, ...databases.differences],
-  };
-};
-
 const compareTopic = async (bench, { statements, setup = [] }, options) =>
 {
-  const session = await openInspectedSession(bench);
+  const session = await openSession(bench, 'planner');
   await startDatabase(session, { ...options, setup: setup });
-  const differences = [];
+  const compare = async (statement) => (await compareBehindStatement(session, statement)).differences;
 
-  for (const statement of statements)
-  {
-    const compared = await compareBehindStatement(session, statement);
-    differences.push(...compared.differences.map((text) => `behind ${statement.slice(0, SHOWN_LENGTH)}\n${text}`));
-  }
-
-  expectNoDifferences(differences);
+  expectNoDifferences(await findDifferencesBehind(statements, compare));
 };
 
 // The first table gives a file its format, also one whose header a transaction without a table wrote. The encoding is
 // compared only behind that table, since the package writes it with the header.
 const compareFirstTable = async (bench) =>
 {
-  const session = await openInspectedSession(bench);
+  const session = await openSession(bench, 'planner');
   await expectAnswer(session.sqlite, `.open --new ${SQLITE_DATABASE}`, '');
-  await expectAnswer(session.planner, `open ${PACKAGE_DATABASE}`, 'ok');
+  await expectAnswer(session.packageProgram, `open ${PACKAGE_DATABASE}`, 'ok');
   const written = await compareStatement(session, 'BEGIN IMMEDIATE; COMMIT');
   expectNoDifferences(written.differences);
   assert.deepEqual(await loadSchemaFormats(session), ['schema format 0', 'schema format 0']);
 
   const { differences } = await compareBehindStatement(session, 'CREATE TABLE t(a)');
   expectNoDifferences(differences);
-};
-
-// The objects come from the statements, which find an empty database.
-const buildDatabase = (random) =>
-{
-  return { setup: [], options: { autoVacuum: random.pickFrom(autoVacuumModes) }, enforcesKeys: isPicked(random, 2) };
-};
-
-// The next statement that the planner takes. What it lacks is mostly in the steps of a trigger, such as a join.
-const buildTakenStatement = async (session, random, state) =>
-{
-  let text = buildSessionStatement(random, state);
-
-  while ((await askForMissingPart(session, encodeStatement(text))) !== '')
-  {
-    text = buildSessionStatement(random, state);
-  }
-
-  return text;
-};
-
-const openDatabase = async (session, { random, database: { options: { autoVacuum }, enforcesKeys } }) =>
-{
-  // The package takes a name in double quotes that nothing has for a string, which the shell does only if told to.
-  await session.sqlite.ask('.dbconfig dqs_ddl on\n.dbconfig dqs_dml on');
-  await compareStatement(session, `PRAGMA foreign_keys = ${enforcesKeys}`);
-  const settings = `auto_vacuum ${autoVacuum}, foreign keys ${enforcesKeys ? 'on' : 'off'}`;
-  const run = [];
-  let state = { objects: [], isInTransaction: false };
-
-  return async () =>
-  {
-    const text = await buildTakenStatement(session, random, state);
-    const { isTaken, isInTransaction, differences } = await compareBehindStatement(session, encodeStatement(text));
-    run.push(text.slice(0, SHOWN_LENGTH));
-
-    // Behind a difference the two sides are not the same any more.
-    if (differences.length > 0)
-    {
-      const shown = [settings, run.join(';\n'), ...differences].join('\n');
-
-      return { isTaken: isTaken, differences: [shown], isLast: true };
-    }
-
-    state = { objects: await loadObjects(session), isInTransaction: isInTransaction };
-
-    return { isTaken: isTaken, differences: [], isLast: false };
-  };
 };
 
 export const plannerSchemaChangeCases = [
@@ -857,16 +785,5 @@ export const plannerSchemaChangeCases = [
     check: (bench, topic, { encoding }) =>
       compareTopic(bench, topic, { encoding: encoding, autoVacuum: topic.autoVacuum }),
   }),
-  ...createSessionCases([
-    {
-      name: 'changes of the schema',
-      unit: 'database',
-      databaseCount: 17,
-      statementCount: 40,
-      fewestTaken: 0.4,
-      buildDatabase: buildDatabase,
-      openSession: openInspectedSession,
-      openDatabase: openDatabase,
-    },
-  ]),
+  ...createSessionCases({ commandSet: 'planner', firstSeed: 0, kinds: [schemaChangeSessionKind] }),
 ];

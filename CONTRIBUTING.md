@@ -15,9 +15,11 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 
    A database reads and writes files, so one file differs from `fundamentals`: `packages/sqlite_vfs/src/linux.rt`, the
    implementation of the file system trait over Linux, marks its functions `#[unconfined]`. Everything above the trait
-   stays confined and takes its files, its clock, and its random bytes from there. `scripts/check.sh` refuses the word
-   `unconfined` in the code of any other file, anything else in `src/lib.rt`, and a `root` key in a manifest, which
-   would name another root.
+   stays confined and takes its files, its clock, and its random bytes from there. Only `sqlite` says which
+   implementation that is where a program names none, so what gives or takes these settings is marked too, in
+   `settings.rt` and `connection.rt`; `Connection::open_with` over another file system is not. `scripts/check.sh`
+   refuses the word `unconfined` in the code of any other file, anything else in `src/lib.rt`, and a `root` key in a
+   manifest, which would name another root.
 2. **Lawful traits on every public type.** In the dialect, the names `PartialEq`, `Eq`, `PartialOrd`, `Ord`, and
    `Hash` stand for the loose traits, which meet no lawful bound. `std::lang::rust::native` holds the lawful traits of
    the same names: import them from there, so that a derive gives the lawful ones, and write no impl of them by hand,
@@ -74,9 +76,12 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    it out. Only `write` names what a program of `sqlite_vm` is made of: the other modules name nothing of that package
    but the values that `plannerVmNames` in `scripts/rules/package-rules.mjs` lists.
 
-   In `sqlite_planner`, `sqlite_fts5`, and `sqlite_rtree` each module names only the others that `packageModules` in
-   that file lists for it, by paths from `crate::` alone, and a new module gets a row there. The rows of a package form
-   no cycle.
+   In `sqlite`, only `src/engine.rt` and the files below `src/engine/` name `Machine`, `Btree`, or `Pager`: they alone
+   run statements and open files.
+
+   In `sqlite`, `sqlite_planner`, `sqlite_fts5`, and `sqlite_rtree` each module names only the others that
+   `packageModules` in that file lists for it, by paths from `crate::` alone, and a new module gets a row there. The
+   rows of a package form no cycle.
 
    The tests of a package are a crate of their own, so a package whose decisions they test writes `#[doc(hidden)]` and
    `pub mod core;` in its root. That module is no part of the API: the README of the package does not list it, and a
@@ -129,6 +134,10 @@ enum. The log of the build shows the fault as "the codegen interfaces don't desc
 of date, or a constant needs it and the crate's rule lacks `const_eval = True`". So write such a value out and hold it
 by a test, or compute it in a function. It leaves a crate undecided too at a text of more than 65,536 bytes in one
 `const`: split such a text into two.
+
+A `thread_local!` declares its key as such a constant. `tests/sqlite/src/sessions/within_calls.rt` shows the way around
+it: `std::thread::local_key::slot!`, over which the library builds the key. Give the slot a type without a drop, such as
+a reference: for any other one the library wants a proof that the drop ends and does not panic as the thread exits.
 
 The log shows the same fault for a closure that names no type for its parameter and gets a constant slice in more than
 one call, such as `asked(&[(TERM, LESS)])` beside `asked(&[(TERM, EQUAL)])`. So write the type of the parameter, as in

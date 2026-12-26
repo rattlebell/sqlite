@@ -3,7 +3,11 @@
 import { findNestedBlockEnd } from '../text/nested-block.mjs';
 import { parseMarkdownTable } from './markdown-table.mjs';
 
-const UNCONFINED_FILE_PATH = 'packages/sqlite_vfs/src/linux.rt';
+const unconfinedFilePaths = [
+  'packages/sqlite/src/connection.rt',
+  'packages/sqlite/src/settings.rt',
+  'packages/sqlite_vfs/src/linux.rt',
+];
 const PROOF_FILE_PATH = 'packages/sqlite_vfs/proofs/Lib.antt';
 const CRATE_NAME_PREFIX = 'rattlebell__';
 const TABLE_NAME_PREFIX = 'sqlite_';
@@ -104,6 +108,27 @@ const buildOtherModulePattern = (modulePaths) =>
 // The modules of each package whose edges are held one by one, by their paths from crate, each with the others it may
 // name. The name core stands for every module below it.
 const packageModules = {
+  sqlite: {
+    'core::column': [],
+    'core::parameter_slots': [],
+    'core::pragma_values': [],
+    'core::row_budget': [],
+    'core::statement_cache': [],
+    'core::transaction_end': [],
+    connection: ['engine', 'error', 'flags', 'limits', 'settings'],
+    engine: ['core', 'error', 'flags', 'limits', 'settings'],
+    error: ['core::parameter_slots', 'core::transaction_end', 'uri'],
+    flags: [],
+    from_value: [],
+    limits: [],
+    parameters: ['core::parameter_slots'],
+    row: ['core::column', 'error', 'from_value'],
+    rows: ['connection', 'core::column', 'core::parameter_slots', 'engine', 'error', 'row'],
+    settings: ['error', 'flags', 'limits', 'uri'],
+    statement: ['connection', 'core::column', 'core::row_budget', 'engine', 'error', 'parameters', 'row', 'rows'],
+    transaction: ['connection', 'core::parameter_slots', 'core::transaction_end', 'engine', 'error'],
+    uri: ['core::pragma_values'],
+  },
   sqlite_fts5: {
     'core::declaration': ['core::quoting'],
     'core::evaluation': [
@@ -324,9 +349,9 @@ const findModuleEdgeBreaches = (path, code) =>
 const sourceSearches = [
   {
     rule: 'rule 1',
-    isSearchedIn: (path) => path !== UNCONFINED_FILE_PATH,
+    isSearchedIn: (path) => !unconfinedFilePaths.includes(path),
     pattern: /\bunconfined\b/gu,
-    formatFault: () => `code outside ${UNCONFINED_FILE_PATH} names unconfined`,
+    formatFault: () => `code outside ${unconfinedFilePaths.join(', ')} names unconfined`,
   },
   {
     rule: 'rule 3',
@@ -351,6 +376,12 @@ const sourceSearches = [
     isSearchedIn: isCoreFile,
     pattern: /\brattlebell__(?!sqlite_format\b)\w+/gu,
     formatFault: (crateName) => `a core file names the package ${crateName}, not rattlebell__sqlite_format alone`,
+  },
+  {
+    rule: 'rule 7',
+    isSearchedIn: (path) => /^packages\/sqlite\/src\/(?!engine(?:\.rt$|\/))/u.test(path),
+    pattern: /\b(?:Btree|Machine|Pager)\b/gu,
+    formatFault: (typeName) => `a file of sqlite outside of engine names ${typeName}, which the engine alone holds`,
   },
   {
     rule: 'rule 7',

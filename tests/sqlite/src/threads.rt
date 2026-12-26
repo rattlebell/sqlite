@@ -1,0 +1,255 @@
+#![dialect(Rust)]
+
+//! What moves to another thread and what several of them share.
+//!
+//! What does not compile, checked by hand: `is_shared::<Connection>()`, since its engine stands in a cell, and with it
+//! `is_sent` of a `Statement`, of `Rows`, and of a `Transaction`, which hold a reference to it.
+
+use std::sync::mpsc::{channel, Sender};
+use std::thread;
+use std::time::Duration;
+
+use rattlebell__sqlite::{
+    Column, Connection, Error, ErrorKind, Flag, Limits, MemoryVfs, Row, Settings, Synchronous, TransactionMode,
+    TransactionOptions, Value,
+};
+use sqlite_test_support::files::with_folder;
+
+use crate::support::{connect, connect_to, failure, rows};
+
+pub fn run() {
+    is_sent::<Connection>();
+    is_shared::<Row>();
+    is_shared::<Value>();
+    is_shared::<Column>();
+    is_shared::<Error>();
+    is_shared::<Settings>();
+    a_connection_moves_within_a_transaction();
+    a_small_stack_is_enough();
+    deep_json_needs_no_deep_stack();
+    a_deep_schema_needs_no_deep_stack();
+    connections_wait_for_each_other();
+    a_thread_answers_for_a_connection();
+}
+
+fn is_sent<T: Send>() {}
+
+fn is_shared<T: Send + Sync>() {}
+
+fn a_connection_moves_within_a_transaction() {
+    let mut connection = connect_to("CREATE TABLE t(a); CREATE TEMP TABLE u(a); BEGIN; INSERT INTO t VALUES(1)");
+    for number in 2..5 {
+        let moved = thread::spawn(move || {
+            connection.execute("INSERT INTO t VALUES(?)", (number,)).unwrap();
+            connection.execute("INSERT INTO u VALUES(?)", (number,)).unwrap();
+            connection
+        });
+        connection = moved.join().unwrap();
+    }
+    assert_eq!(connection.is_autocommit(), Ok(false));
+    let ended = thread::spawn(move || {
+        connection.execute("COMMIT", ()).unwrap();
+        let transaction = connection.begin().unwrap();
+        transaction.execute("DELETE FROM u WHERE a = 3", ()).unwrap();
+        transaction.commit().unwrap();
+        connection
+    });
+    let connection = ended.join().unwrap();
+    assert_eq!(rows(&connection, "SELECT a FROM t"), ["1", "2", "3", "4"]);
+    assert_eq!(rows(&connection, "SELECT a FROM u"), ["2", "4"]);
+}
+
+/// The bytes of a stack that takes no deep tree.
+const SMALL_STACK: usize = 64 * 1024;
+
+/// A statement and a schema as deep as the limits allow are read, walked down, and dropped on a stack of their own.
+fn a_small_stack_is_enough() {
+    let small = thread::Builder::new().stack_size(SMALL_STACK).spawn(|| {
+        // This version does not run the last two, and has them in a view all the same.
+        let deepest = [
+            (format!("SELECT {}a{} FROM t", "(".repeat(900), ")".repeat(900)), true),
+            (format!("SELECT a{} FROM t", " + 1".repeat(900)), true),
+            (format!("SELECT {}a FROM t", "- ".repeat(990)), true),
+            (format!("SELECT a{} FROM t", " COLLATE nocase".repeat(990)), true),
+            (format!("SELECT a FROM t{}", " UNION ALL SELECT a FROM t".repeat(400)), false),
+            (format!("SELECT {}a{} FROM t", "(SELECT ".repeat(40), ")".repeat(40)), false),
+        ];
+        for (select, runs) in &deepest {
+            let connection = connect_to("CREATE TABLE t(a); INSERT INTO t VALUES(1)");
+            if *runs {
+                assert_eq!(rows(&connection, select).len(), 1);
+                connection.run_script(select).unwrap();
+            }
+            connection.execute(&format!("CREATE VIEW v AS {select}"), ()).unwrap();
+            assert_eq!(rows(&connection, "PRAGMA table_info(v)").len(), 1);
+            // The schema with the view is dropped for one without it, and the last one with the connection.
+            connection.execute("DROP VIEW v", ()).unwrap();
+            connection.run_script(&format!("CREATE VIEW v AS {select}; CREATE TABLE u(a)")).unwrap();
+            connection.set_flag(Flag::ReverseUnorderedSelects, true).unwrap();
+            assert_eq!(rows(&connection, "PRAGMA table_info(v)").len(), 1);
+        }
+    });
+    small.unwrap().join().unwrap();
+}
+
+/// The functions of JSON take values of 1000 levels from a row, as a text and as JSONB, and refuse what nests deeper.
+fn deep_json_needs_no_deep_stack() {
+    let small = thread::Builder::new().stack_size(SMALL_STACK).spawn(|| {
+        // The path leads to the element that holds all but one of the levels.
+        for (open, close, path) in [("[", "]", "$[0]"), ("{\"a\":", "}", "$.a")] {
+            let nested = |depth: usize| format!("{}1{}", open.repeat(depth), close.repeat(depth));
+            let connection = connect_to("CREATE TABLE t(json, inner, path, jsonb)");
+            let values = (nested(1000), nested(999), path);
+            connection.execute("INSERT INTO t VALUES(?1, ?2, ?3, jsonb(?1))", values).unwrap();
+            for given in ["json", "jsonb"] {
+                for holds in [
+                    format!("json({given}) = json"),
+                    format!("jsonb({given}) = jsonb"),
+                    // The check of JSONB counts what the innermost container holds as a level too.
+                    format!("json_valid(jsonb_extract({given}, path), 8)"),
+                    format!("json_error_position(jsonb_extract({given}, path)) = 0"),
+                    format!("json_extract({given}, path) = inner"),
+                    format!("json({given} -> path) = inner"),
+                    format!("json(json_pretty({given} -> path)) = inner"),
+                    format!("json_insert({given}, path, 2) = json"),
+                    format!("json_replace({given}, path, json(inner)) = json"),
+                    format!("json_patch({given}, {given}) = json"),
+                    format!("json_patch('{{}}', {given}) = json"),
+                    format!("json_array(json({given})) = '[' || json || ']'"),
+                ] {
+                    assert_eq!(rows(&connection, &format!("SELECT {holds} FROM t")), ["1"], "{holds}");
+                }
+                let pretty = failure(connection.query(&format!("SELECT json_pretty({given}) FROM t"), ()));
+                assert_eq!(pretty.2, "JSON nested too deep");
+            }
+            // A text with a level more, and one that opens containers where a label has to stand.
+            for text in [nested(1001), nested(100_000), "{".repeat(100_000), "[".repeat(100_000)] {
+                assert_eq!(connection.execute("UPDATE t SET json = ?", (text,)), Ok(1));
+                assert_eq!(rows(&connection, "SELECT json_valid(json, 2) FROM t"), ["0"]);
+                assert_eq!(failure(connection.query("SELECT json(json) FROM t", ())).2, "malformed JSON");
+            }
+        }
+    });
+    small.unwrap().join().unwrap();
+}
+
+/// The depth is near the limit of 1000, and a stack of 1 MB does not take it. It stands in the schema, so the read of
+/// that needs the stack too, and a short statement over it.
+fn a_deep_schema_needs_no_deep_stack() {
+    let mut expression = String::from("a");
+    for level in 1..990 {
+        if level % 490 == 0 {
+            expression = format!("(({expression},1) = (1, 2))");
+        } else {
+            expression.push_str(" BETWEEN 1 AND 2");
+        }
+    }
+    let small = thread::Builder::new().stack_size(512 * 1024).spawn(move || {
+        let files = MemoryVfs::new(1, 0);
+        let script = format!("CREATE TABLE t(a, b AS ({expression})); INSERT INTO t VALUES(3)");
+        connect(&files).run_script(&script).unwrap();
+        assert_eq!(rows(&connect(&files), "SELECT b FROM t"), ["0"]);
+        // Outside of a script each statement needs the stack by itself.
+        connect(&files).execute(&format!("CREATE TABLE u(a, b AS ({expression}))"), ()).unwrap();
+    });
+    small.unwrap().join().unwrap();
+}
+
+/// Each of them writes in turn, since a lock is waited for. The file is one of the machine, whose clock goes on while
+/// they wait.
+fn connections_wait_for_each_other() {
+    const EACH: i64 = 10;
+    with_folder(|folder| {
+        let path = format!("{folder}/count.db");
+        let settings = || Settings {
+            busy_timeout: Duration::from_secs(60),
+            // Nobody cuts the power here.
+            synchronous: Synchronous::Off,
+            ..Settings::from_uri(&path).unwrap()
+        };
+        let connection = Connection::open_with(settings()).unwrap();
+        connection.run_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES(0)").unwrap();
+        let writers = [0, 1, 2].map(|_| {
+            let settings = settings();
+            thread::spawn(move || {
+                let mut connection = Connection::open_with(settings).unwrap();
+                for _ in 0..EACH {
+                    let immediate = TransactionOptions { mode: TransactionMode::Immediate };
+                    let transaction = connection.begin_with(immediate).unwrap();
+                    let row = transaction.query_first("SELECT a FROM t", ()).unwrap().unwrap();
+                    let number: i64 = row.get("a").unwrap();
+                    assert_eq!(transaction.execute("UPDATE t SET a = ?", (number + 1,)), Ok(1));
+                    transaction.commit().unwrap();
+                }
+            })
+        });
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(rows(&connection, "SELECT a FROM t"), [(3 * EACH).to_string()]);
+    });
+}
+
+// The example of the README for a program that is async, as it stands there.
+
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+
+/// A connection on a thread of its own, which ends once each clone of this is gone and each job is done.
+#[derive(Clone)]
+struct Database {
+    jobs: Sender<Job>,
+}
+
+impl Database {
+    fn open(settings: Settings) -> Result<Database, Error> {
+        let mut connection = Connection::open_with(settings)?;
+        let (jobs, queue) = channel::<Job>();
+        thread::spawn(move || {
+            for job in queue {
+                job(&mut connection);
+            }
+        });
+        Ok(Database { jobs })
+    }
+
+    /// Runs `work` on the thread and hands what it answers to `answer`, such as the sender of a oneshot channel.
+    fn call<Answer>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> Answer + Send + 'static,
+        answer: impl FnOnce(Answer) + Send + 'static,
+    ) {
+        // The thread takes jobs as long as this lives.
+        let _ = self.jobs.send(Box::new(move |connection| answer(work(connection))));
+    }
+}
+
+fn a_thread_answers_for_a_connection() {
+    let database = Database::open(Settings::default()).unwrap();
+    let (sender, answers) = channel();
+    let tell = |sender: &Sender<Result<Vec<Row>, Error>>| {
+        let sender = sender.clone();
+        move |answer| drop(sender.send(answer))
+    };
+    database.call(|connection| connection.run_script("CREATE TABLE t(a)"), |created| assert_eq!(created, Ok(())));
+    let other = database.clone();
+    for number in 0..3 {
+        let work = move |connection: &mut Connection| {
+            let transaction = connection.begin()?;
+            transaction.execute("INSERT INTO t VALUES(?)", (number,))?;
+            transaction.commit()?;
+            connection.query("SELECT a FROM t", ())
+        };
+        other.call(work, tell(&sender));
+        assert_eq!(answers.recv().unwrap().unwrap().len(), number as usize + 1);
+    }
+    // Nobody waits for this one.
+    let (gone, _) = channel();
+    database.call(|connection| connection.query("SELECT 1", ()), tell(&gone));
+    database.call(|connection| connection.query("nonsense", ()), tell(&sender));
+    assert_eq!(answers.recv().unwrap().err().unwrap().kind(), ErrorKind::Statement);
+    // The limits are the connection's, and so stay from one job to the next.
+    let limits = Limits { columns: 1, ..Limits::default() };
+    database.call(move |connection| connection.set_limits(limits), drop);
+    database.call(|connection| connection.query("SELECT 1, 2", ()), tell(&sender));
+    assert_eq!(answers.recv().unwrap().err().unwrap().message(), "too many columns in result set");
+}

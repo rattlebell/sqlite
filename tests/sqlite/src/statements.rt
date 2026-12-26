@@ -1,0 +1,220 @@
+#![dialect(Rust)]
+
+//! What a connection makes of a text: when it compiles one, what it refuses, and in which encoding texts go in and
+//! come out.
+
+use rattlebell__sqlite::{Connection, ErrorKind, Flag, Limits, MemoryVfs, NewDatabase, Settings, TextEncoding, Value};
+use sqlite_test_support::pages::ENCODINGS;
+
+use crate::support::{connect, connect_in_encoding, connect_to, failure, names, rows, shown};
+
+pub fn run() {
+    a_script_starts_one_thread();
+    a_statement_is_compiled_once();
+    a_schema_cannot_make_the_kept_statements_large();
+    a_statement_finds_every_row_with_any_value();
+    a_statement_is_compiled_for_its_values();
+    a_setting_makes_a_statement_old();
+    values_come_out_as_they_went_in();
+    texts_are_utf8_whatever_the_database_has();
+    limits_change_on_an_open_connection();
+    a_refusal_says_what_sqlite_says();
+}
+
+/// How many threads `job` starts. A compile starts one, so a statement that was kept starts none. The standard library
+/// counts its threads, and `Debug` shows the number of one.
+fn threads_started_by(job: impl FnOnce()) -> usize {
+    let number_of_a_new_one = || {
+        let id = std::thread::spawn(|| format!("{:?}", std::thread::current().id())).join().unwrap();
+        id.chars().filter(char::is_ascii_digit).collect::<String>().parse::<usize>().unwrap()
+    };
+    let before = number_of_a_new_one();
+    job();
+    number_of_a_new_one() - before - 1
+}
+
+/// Each statement alone starts one for its compile and more for the schemas that it changes. A script is one job on the
+/// deep stack, whatever it compiles and reads.
+fn a_script_starts_one_thread() {
+    let connection = Connection::open_in_memory().unwrap();
+    let statements = [
+        "CREATE TABLE t(a)",
+        "INSERT INTO t VALUES(1)",
+        "PRAGMA table_info(t)",
+        "PRAGMA table_list",
+        "ALTER TABLE t ADD COLUMN b",
+        "SELECT b FROM t",
+        "DROP TABLE t",
+    ];
+    assert_eq!(threads_started_by(|| connection.run_script(&statements.join("; ")).unwrap()), 1);
+    let started = threads_started_by(|| {
+        for statement in statements {
+            connection.execute(statement, ()).unwrap();
+        }
+    });
+    assert!(started > statements.len(), "{started}");
+}
+
+fn a_statement_is_compiled_once() {
+    let connection = Connection::open_in_memory().unwrap();
+    // The first statement of a connection reads the schema too.
+    rows(&connection, "SELECT 0");
+    for text in ["SELECT 1", "SELECT 1; -- the first"] {
+        assert_eq!(threads_started_by(|| drop(connection.prepare(text).unwrap())), 1, "{text}");
+        let kept = connection.prepare(text).unwrap();
+        assert_eq!(threads_started_by(|| drop(connection.prepare(text).unwrap())), 0, "{text}");
+        assert_eq!(threads_started_by(|| drop(kept.query(()).unwrap())), 0, "{text}");
+    }
+    // What stands before another statement is not kept.
+    for _ in 0..2 {
+        assert_eq!(threads_started_by(|| drop(connection.prepare("SELECT 2; SELECT 3").err().unwrap())), 1);
+    }
+
+    let without = Connection::open_with(Settings { cached_statements: 0, ..Settings::default() }).unwrap();
+    rows(&without, "SELECT 0");
+    for _ in 0..2 {
+        assert_eq!(threads_started_by(|| drop(without.prepare("SELECT 1").unwrap())), 1);
+    }
+}
+
+/// A short INSERT holds the text of a long DEFAULT. The 16 MB of the cache have no room for twenty of a megabyte each,
+/// so the first ones make way, though the number of statements would let all of them stay.
+fn a_schema_cannot_make_the_kept_statements_large() {
+    let connection = Connection::open_in_memory().unwrap();
+    let started_by = |text: &str| threads_started_by(|| drop(connection.prepare(text).unwrap()));
+    for (table, default, expected) in [("short", String::from("x"), 0), ("long", "x".repeat(1024 * 1024), 1)] {
+        connection.run_script(&format!("CREATE TABLE {table}(a, b DEFAULT '{default}')")).unwrap();
+        let inserts: Vec<String> = (0..20).map(|value| format!("INSERT INTO {table}(a) VALUES({value})")).collect();
+        for insert in &inserts {
+            connection.prepare(insert).unwrap();
+        }
+        assert_eq!(started_by(&inserts[19]), 0, "{table}");
+        assert_eq!(started_by(&inserts[0]), expected, "{table}");
+    }
+}
+
+/// Entries of an index that a search passes over for one value, and that another value asks for.
+const PATTERNS: &str = "CREATE TABLE t(a INTEGER PRIMARY KEY, d TEXT COLLATE NOCASE); CREATE INDEX td ON t(d); \
+     INSERT INTO t VALUES(1, 'ab'), (2, 'Abc'), (3, 'b'), (4, 'ac')";
+const PATTERN: &str = "SELECT a FROM t WHERE d LIKE ?";
+
+/// The statement that a program holds, and the one that the connection keeps. A text that is compiled again behind a
+/// change of another connection gets a plan for the values of that run, which passes over rows of the next one.
+fn a_statement_finds_every_row_with_any_value() {
+    let turns = [("ab%", "%c", &["2", "4"][..]), ("ab%", "AC%", &["4"]), ("%c", "ab%", &["1", "2"])];
+    for encoding in ENCODINGS {
+        let files = MemoryVfs::new(1, 0);
+        let connection = connect_in_encoding(&files, encoding);
+        connection.run_script(PATTERNS).unwrap();
+        let other = connect(&files);
+        let statement = connection.prepare(PATTERN).unwrap();
+        for (number, (first, second, expected)) in turns.into_iter().enumerate() {
+            other.execute(&format!("CREATE TABLE other{number}(a)"), ()).unwrap();
+            assert_eq!(statement.query((first,)).unwrap().len(), 2, "{first}");
+            assert_eq!(shown(statement.query((second,)).unwrap()), expected, "{second}");
+            assert_eq!(shown(connection.query(PATTERN, (second,)).unwrap()), expected, "{second}");
+        }
+        assert!(statement.query((None::<String>,)).unwrap().is_empty());
+    }
+}
+
+/// Only a value on which the plan rests has the text compiled anew, and the last plan stays. One that holds a value of
+/// 17 MB is too large for the cache.
+fn a_statement_is_compiled_for_its_values() {
+    let connection = connect_to(&format!(
+        "{PATTERNS}; CREATE TABLE p(a INTEGER PRIMARY KEY, b, c); CREATE INDEX pc ON p(c) WHERE b = 5"
+    ));
+    let started_by = |text: &str, value: Value| {
+        let statement = connection.prepare(text).unwrap();
+        threads_started_by(|| drop(statement.query((value,)).unwrap()))
+    };
+    let by_rowid = "SELECT d FROM t WHERE a = ?";
+    connection.prepare(by_rowid).unwrap();
+    for value in [2, 3, 4] {
+        assert_eq!(started_by(by_rowid, Value::from(value)), 0, "{value}");
+    }
+    for (pattern, expected) in [("ab%", 1), ("ab%", 0), ("%c", 1), ("%c", 0)] {
+        assert_eq!(started_by(PATTERN, Value::from(pattern)), expected, "{pattern}");
+    }
+    let filtered = "SELECT a FROM p WHERE b = ? AND c = 1";
+    let long = Value::from("x".repeat(17 * 1024 * 1024));
+    for (value, expected) in [(Value::from("x"), [1, 0]), (long, [1, 1])] {
+        assert_eq!([started_by(filtered, value.clone()), started_by(filtered, value)], expected);
+    }
+}
+
+fn a_setting_makes_a_statement_old() {
+    let connection = connect_to("CREATE TABLE t(a); INSERT INTO t VALUES(1)");
+    let statement = connection.prepare("SELECT t.a FROM t").unwrap();
+    assert_eq!(names(statement.columns()), ["a"]);
+    // As SQLite: a column has the name of its table with `full_column_names` on and `short_column_names` off.
+    connection.set_flag(Flag::ShortColumnNames, false).unwrap();
+    connection.set_flag(Flag::FullColumnNames, true).unwrap();
+    assert_eq!(names(statement.stream(()).unwrap().columns()), ["t.a"]);
+    // The same setting again changes nothing.
+    connection.prepare("SELECT t.a FROM t").unwrap();
+    connection.set_flag(Flag::FullColumnNames, true).unwrap();
+    assert_eq!(threads_started_by(|| drop(connection.prepare("SELECT t.a FROM t").unwrap())), 0);
+}
+
+fn values_come_out_as_they_went_in() {
+    let connection = Connection::open_in_memory().unwrap();
+    let values = vec![
+        Value::Null,
+        Value::Integer(i64::MIN),
+        Value::Real(0.5),
+        Value::from("Grüße"),
+        Value::Blob(vec![0, 255]),
+    ];
+    let row = connection.query_first("SELECT ?1, ?2, ?3, ?4, ?5", &values).unwrap().unwrap();
+    assert_eq!(row.into_values(), values);
+}
+
+fn texts_are_utf8_whatever_the_database_has() {
+    for encoding in ENCODINGS {
+        let new_database = NewDatabase { encoding, ..NewDatabase::default() };
+        let connection = Connection::open_with(Settings { new_database, ..Settings::default() }).unwrap();
+        connection.execute("CREATE TABLE \"tür\"(größe TEXT DEFAULT 'ß')", ()).unwrap();
+        connection.execute("INSERT INTO \"tür\" VALUES(?1)", ("ä",)).unwrap();
+        let bytes = match encoding {
+            TextEncoding::Utf8 => "C3A4",
+            TextEncoding::Utf16Le => "E400",
+            TextEncoding::Utf16Be => "00E4",
+        };
+        let stored = "SELECT größe, hex(CAST(größe AS BLOB)) FROM \"tür\" WHERE größe = 'ä'";
+        assert_eq!(rows(&connection, stored), [format!("ä|{bytes}")]);
+        // The rows that no program of the machine makes are in UTF-8 too.
+        assert_eq!(rows(&connection, "PRAGMA table_info(\"tür\")"), ["0|größe|TEXT|0|'ß'|0"]);
+    }
+}
+
+fn limits_change_on_an_open_connection() {
+    let connection = Connection::open_in_memory().unwrap();
+    assert_eq!(rows(&connection, "SELECT length(zeroblob(1000)), 'abc' LIKE 'a_c'"), ["1000|1"]);
+    let limits = Limits { value_bytes: 100, columns: 2, pattern_bytes: 2, ..Limits::default() };
+    connection.set_limits(limits).unwrap();
+    assert_eq!(connection.limits(), Ok(limits));
+    assert_eq!(failure(connection.query("SELECT length(zeroblob(1000))", ())).0, ErrorKind::TooLarge);
+    // As SQLite says it under the same limits.
+    assert_eq!(failure(connection.query("SELECT 1, 2, 3", ())).2, "too many columns in result set");
+    assert_eq!(failure(connection.query("SELECT 'abc' LIKE 'a_c'", ())).2, "LIKE or GLOB pattern too complex");
+    // A limit counts at most as its default.
+    connection.set_limits(Limits { columns: u32::MAX, ..Limits::default() }).unwrap();
+    assert_eq!(connection.limits(), Ok(Limits::default()));
+}
+
+fn a_refusal_says_what_sqlite_says() {
+    let connection = Connection::open_in_memory().unwrap();
+    for (text, message) in [
+        ("SELECT 1 +;", "near \";\": syntax error"),
+        ("SELECT", "incomplete input"),
+        ("SELECT 'abc  ", "unrecognized token: \"'abc  \""),
+        ("SELECT * FROM missing", "no such table: missing"),
+        ("COMMIT", "cannot commit - no transaction is active"),
+    ] {
+        assert_eq!(failure(connection.query(text, ())).2, message, "{text}");
+    }
+    for text in ["ATTACH 'x' AS y", "DETACH y", "VACUUM"] {
+        assert_eq!(failure(connection.query(text, ())).0, ErrorKind::Unsupported, "{text}");
+    }
+}

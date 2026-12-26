@@ -22,7 +22,7 @@ use rattlebell__sqlite_vfs::SharedVfs;
 
 use crate::core::database::DatabaseId;
 use crate::core::schema_changes::SchemaChanges;
-use crate::error::{StatementFailure, VmError};
+use crate::error::{CallError, StatementFailure, VmError};
 use crate::function::{Counters, FunctionContext};
 use crate::machine::frame::admit;
 use crate::machine::joined_tables::JoinedTables;
@@ -35,7 +35,7 @@ use crate::program::Program;
 use crate::sorter::SorterSettings;
 use crate::sql_compiler::SqlCompiler;
 use crate::step::{Row, StatementId, Step};
-use crate::virtual_table::handle::MachineIdentity;
+use crate::virtual_table::handle::{MachineIdentity, VirtualTable};
 
 /// The bounds a machine keeps to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -189,6 +189,29 @@ impl Machine {
         self.finalize_statement(statement).map_err(|failure| failure.error)
     }
 
+    /// Runs the statement to its end, hands each row to `take_row`, and forgets the statement. A failure of `take_row`
+    /// ends it early. The first failure counts, with its message as the text, and the statement is gone then too.
+    /// `HostStatement::run_each` does it for a virtual table.
+    pub fn run_each(
+        &mut self,
+        statement: StatementId,
+        take_row: &mut dyn FnMut(Row<'_>) -> Result<(), CallError>,
+    ) -> Result<(), CallError> {
+        let ran = loop {
+            let taken = match self.step(statement) {
+                Ok(Step::Row) => self.row(statement).map_or(Ok(()), &mut *take_row),
+                Ok(Step::Done) => break Ok(()),
+                Err(error) => Err(CallError { error, text: self.message(statement).map(String::from) }),
+            };
+            if taken.is_err() {
+                break taken;
+            }
+        };
+        let finalized = self.finalize(statement);
+        ran?;
+        Ok(finalized?)
+    }
+
     /// The text of the last failure of the statement for the person who wrote it, which may name what the schema or the
     /// values hold. It stays until the next step or `reset`.
     pub fn message(&self, statement: StatementId) -> Option<&str> {
@@ -210,6 +233,12 @@ impl Machine {
         self.progress = None;
     }
 
+    /// Changes the bounds from the next instruction on, also for a statement that stands on a row. A value that is
+    /// there stays, also one above the new `length_limit`.
+    pub fn change_settings(&mut self, change: impl FnOnce(&mut MachineSettings)) {
+        change(&mut self.settings);
+    }
+
     /// Has `compiler` make the programs of `HostStatement::prepare_sql`. Before that each such call fails.
     pub fn set_sql_compiler(&mut self, compiler: Arc<dyn SqlCompiler + Send + Sync>) {
         self.sql_compiler = Some(compiler);
@@ -221,16 +250,30 @@ impl Machine {
         self.session.set_deferring(is_deferring);
     }
 
+    /// Whether immediate foreign keys wait, which the end of a transaction turns off by itself. A program is built for
+    /// one of the two, so whoever builds programs asks this behind each statement.
+    pub fn defers_foreign_keys(&self) -> bool {
+        self.session.is_deferring()
+    }
+
     /// The databases whose schema may be another one than at the last call: a statement changed it, also a nested one, or
     /// a rollback undid that or the connection of a virtual table, or a program was refused since another connection
     /// changed it. Whoever keeps the schemas for the planner asks behind each statement, also one that failed, reads
     /// these anew before it plans the next one, and has the `SqlCompiler` go by what it read, which hears of these
     /// changes no more.
     ///
+    /// A change that `SqlCompiler::read_schema` read within the statement is not among them, but what undoes it is.
+    ///
     /// The cookies do not tell this: a change that is undone takes its cookie back, and the next one gives the same
     /// number to another schema.
     pub fn take_changed_schemas(&mut self) -> Vec<DatabaseId> {
         self.session.databases_where(SchemaChanges::take_for_connection)
+    }
+
+    /// Whether a virtual table takes part in the transaction, so that it can hold something for the end of that. Whoever
+    /// keeps the handles and makes them anew behind the read of a schema leaves such a one.
+    pub fn has_joined(&self, table: &Arc<VirtualTable>) -> bool {
+        self.tables.has_joined(table)
     }
 
     /// What `changes()`, `total_changes()`, and `last_insert_rowid()` answer.

@@ -3,9 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { expectAnswer } from '../../bench.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
 import { withAutoVacuumModes } from '../../layouts.mjs';
-import { openInspectedSession } from '../../planner/databases.mjs';
 import {
-  compareStatement, findDamage, findDifferences, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
+  compareStatement, findDamage, findDifferences, openSession, PACKAGE_DATABASE, SQLITE_DATABASE, startDatabase,
   toSessionPath,
 } from '../../planner/sessions.mjs';
 import { buildLongText, MANY_ROWS } from '../../planner/sql-parts.mjs';
@@ -231,7 +230,7 @@ const findFileDifferences = async (session, sqliteFile, packageFile) =>
 
 const compareCopies = async (bench, { statements = [], ...database }, options) =>
 {
-  const session = await openInspectedSession(bench);
+  const session = await openSession(bench, 'planner');
   await startDatabase(session, { ...options, ...database });
   // Without it sqlite3 leaves what a page held before between its cells, where the package writes zeros.
   await expectAnswer(session.sqlite, 'PRAGMA secure_delete = ON;', '1');

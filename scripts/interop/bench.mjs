@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -31,7 +31,8 @@ const readSqliteAnswer = async (readLine) =>
 // Whether sqlite3 answered that another connection holds the lock it needs.
 export const isSqliteBusy = (answer) => /\berror near line \d+: database is locked(?: \(5\))?$/iu.test(answer);
 
-const toDatabasePaths = (databasePath) =>
+// The files that SQLite keeps for a database, by the names that the bench has for those of its own.
+export const toDatabasePaths = (databasePath) =>
 {
   return {
     databasePath: databasePath,
@@ -98,16 +99,16 @@ export const openBench = async (programs) =>
 
     ...paths,
 
-    // Copies the database, and its log where there is one, and gives the paths of the copy. A copy has no index of the
-    // log, so that sqlite3 reads the log itself.
+    // Copies the database, and its journal and its log where there is one, and gives the paths of the copy. A copy has
+    // no index of the log, so that sqlite3 reads the log itself.
     copyDatabase: async (name) =>
     {
       const copy = toDatabasePaths(join(folder, name));
       await copyFile(paths.databasePath, copy.databasePath);
 
-      if (existsSync(paths.walPath))
+      for (const companion of ['journalPath', 'walPath'].filter((path) => existsSync(paths[path])))
       {
-        await copyFile(paths.walPath, copy.walPath);
+        await copyFile(paths[companion], copy[companion]);
       }
 
       steps.push(`the database is copied to ${name}`);
@@ -267,4 +268,18 @@ export const expectPagesInTransaction = async (pager, expectedPages) =>
 export const loadFile = async (path) =>
 {
   return existsSync(path) ? (await readFile(path)).toString('hex') : NO_FILE;
+};
+
+// The number of bytes of the file, 0 where there is none.
+export const loadFileSize = async (path) =>
+{
+  return existsSync(path) ? (await stat(path)).size : 0;
+};
+
+// A kill has to hit a transaction that is halfway into the file, else the recovery has nothing to do. fileBefore is the
+// file before that transaction, as loadFile gives it.
+export const expectHalfWritten = async (bench, fileBefore) =>
+{
+  assert.notEqual(await loadFile(bench.databasePath), fileBefore, 'the pages of the file after the kill');
+  assert.notEqual(await loadFileSize(bench.journalPath), 0, 'the bytes of the journal after the kill');
 };
