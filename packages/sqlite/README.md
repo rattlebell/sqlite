@@ -742,18 +742,18 @@ SQLite. What this version refuses as `Unsupported` is left out.
 [sqllogictest](https://sqlite.org/sqllogictest/), and the blocks of the `test/*.test` files of the source of SQLite that
 need nothing but SQL. Each run of CI takes 49 of the 622 files of sqllogictest, with one of each kind that is generated,
 and all 1,211 files of SQLite; `--long` takes the rest too. The `sqlite3` of the same release passes every record that is
-not left out.
+not left out. The counts here are those of a run at version 0.1.0:
 
 |             | sqllogictest | the files of SQLite |
 | ----------- | ------------ | ------------------- |
 | passed      | 271,309      | 12,667              |
 | unsupported | 52,052       | 6,295               |
-| failed      | 0            | 19                  |
 | left out    | 0            | 29,796              |
 
-- **Failed:** 15 need the table-valued function of a PRAGMA, such as `pragma_table_info`, which this package does not
-  have yet, 3 belong to `sqlite_planner`, and 1 to `sqlite_functions`. The lists in
-  `scripts/public-tests/known-failures/` name each one, and a run fails on any other.
+- **Failed:** a few records, most of which need the table-valued function of a PRAGMA, such as `pragma_table_info`,
+  which this package does not have yet. The lists in `scripts/public-tests/known-failures/` name each one with the
+  package it belongs to, and a run fails on any other.
+- **Passed:** `scripts/public-tests/passed.txt` has the number of each file, and a run fails where a file passes fewer.
 - **Left out**, since nothing of Tcl runs here: 17,017 tests need a run of Tcl, 7,944 stand behind one of those that may
   have changed the database, 2,641 behind a change that is unsupported, and 19 behind one that failed. The other 2,175
   compare a plan, use a second connection or file, or need what only the test program of SQLite has. A loop counts as

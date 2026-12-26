@@ -1,61 +1,47 @@
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { rm } from 'node:fs/promises';
 
-import { askForValue, expectAnswer, openBench } from '../interop/bench.mjs';
-import { startLiveProgram } from '../interop/live-program.mjs';
-import { askSqlite, startSessionSqlite } from '../interop/planner/sessions.mjs';
-import { decodeHex, encodeStatement, statementToHex } from '../interop/syntax/questions.mjs';
-import { joinSqlLines } from './sql-text.mjs';
+import { expectAnswer, openBench, toDatabasePaths } from '../interop/bench.mjs';
+import {
+  askPackageForRawAnswer, askSqlite, startSessionSqlite, toSessionPath,
+} from '../interop/planner/sessions.mjs';
+import { decodeStatement, encodeStatement, joinLinesBehindSemicolon } from '../interop/syntax/questions.mjs';
 
 // The two programs a record can run on, each behind the same calls: open begins an empty database, in a file unless
 // isInMemory says otherwise, reopen takes the same file by a new connection, run answers { rows, failure }, and close
 // ends the program, also one that hangs. The rows are lists of words as tests/src/interop/words.rt has them. A failure
-// is { isUnsupported, isRunning, message, rest }, where isRunning is false for a statement that was refused before it
-// ran, and rest is the part of the text that did not run whole. A call that throws leaves a program that can only be
-// closed.
+// is { stage, message, rest }, where stage is preparing for a statement that was refused before it ran, running, or
+// unsupported, which the package alone knows, and rest is the part of the text that did not run whole, which is all of
+// it where the program does not say. A call that throws leaves a program that can only be closed.
 
-export const RECORD_TIMEOUT_MS = 20_000;
+const RECORD_TIMEOUT_MS = 20_000;
 
-const splitRow = (row) => row.split(',');
+const toFailure = (statement, { stage, message, start = 0 }) =>
+{
+  return { stage: stage, message: message, rest: decodeStatement(statement.slice(start)) };
+};
 
-const parseFailure = (statement, [stage, start, , , message]) =>
+const toAnswer = (statement, { rows, failure }) =>
 {
   return {
-    isUnsupported: stage === 'unsupported',
-    isRunning: stage === 'running',
-    message: decodeHex(message),
-    rest: Buffer.from(statement, 'latin1').subarray(Number(start)).toString(),
+    rows: rows.map((row) => row.split(',')),
+    failure: failure === null ? null : toFailure(statement, failure),
   };
 };
 
 // testProgram is the path of the test program of this repository, whose set of commands connection runs the package.
 export const startPackage = async (testProgram) =>
 {
-  const folder = await mkdtemp(join(tmpdir(), 'sqlite-public-tests-'));
+  const bench = await openBench({ testProgram: testProgram }, { timeoutMs: RECORD_TIMEOUT_MS });
+  const program = bench.startTestProgram('connection');
   let fileCount = 0;
-  const program = startLiveProgram({
-    name: 'the package',
-    file: testProgram,
-    arguments: ['interop'],
-    folder: folder,
-    timeoutMs: RECORD_TIMEOUT_MS,
-    formatCommand: (command) => `connection ${command}`,
-    readAnswer: (readLine) => readLine(),
-    note: () =>
-    {},
-  });
 
   const run = async (sql) =>
   {
     const statement = encodeStatement(sql);
-    const [, rows, ...failure] = (await askForValue(program, `run ${statementToHex(statement)}`)).split(' ');
+    const answer = await askPackageForRawAnswer({ packageProgram: program }, statement);
+    bench.restartSteps();
 
-    return {
-      // A row of no values does not exist, so an empty text is none.
-      rows: rows === '' ? [] : rows.split(';').map(splitRow),
-      failure: failure.length === 0 ? null : parseFailure(statement, failure),
-    };
+    return toAnswer(statement, answer);
   };
 
   const openPath = async (path) =>
@@ -74,15 +60,11 @@ export const startPackage = async (testProgram) =>
       const last = `${fileCount}.db`;
       fileCount += 1;
       await openPath(isInMemory ? '-' : `${fileCount}.db`);
-      const lastFiles = ['', '-journal', '-wal', '-shm'].map((end) => join(folder, `${last}${end}`));
-      await Promise.all(lastFiles.map((path) => rm(path, { force: true })));
+      const lastPaths = Object.values(toDatabasePaths(toSessionPath(bench, last)));
+      await Promise.all(lastPaths.map((path) => rm(path, { force: true })));
     },
 
-    close: async () =>
-    {
-      await program.kill();
-      await rm(folder, { recursive: true, force: true });
-    },
+    close: bench.close,
   };
 };
 
@@ -102,17 +84,11 @@ export const startSqlite = async (sqlite3) =>
 
     run: async (sql) =>
     {
-      const { rows, failure } = await askSqlite({ bench: bench, sqlite: sqlite }, encodeStatement(joinSqlLines(sql)));
+      const statement = joinLinesBehindSemicolon(encodeStatement(sql));
+      const answer = await askSqlite({ bench: bench, sqlite: sqlite }, statement);
+      bench.restartSteps();
 
-      return {
-        rows: rows.map(splitRow),
-        failure: failure === null ? null : {
-          isUnsupported: false,
-          isRunning: failure.stage === 'running',
-          message: failure.message,
-          rest: sql,
-        },
-      };
+      return toAnswer(statement, answer);
     },
 
     close: bench.close,

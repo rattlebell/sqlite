@@ -70,7 +70,7 @@ step="build the test program"
 build_test_program
 
 step="run the test program"
-if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+if is_test_platform; then
   "$test_program"
 else
   docker run --rm --platform linux/amd64 --network none \

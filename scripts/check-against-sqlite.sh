@@ -20,7 +20,7 @@ set -eu
 . "$root/scripts/sqlite-archive.sh"
 . "$root/scripts/sampling-sqlite.sh"
 
-[ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] ||
+is_test_platform ||
   fail "this check needs x86-64 Linux; the run of CI on your pull request gives the verdict"
 
 [ "$#" -eq 0 ] || [ "$*" = --long ] || fail "no such argument: $*"

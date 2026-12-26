@@ -12,7 +12,7 @@ set -eu
 
 . "$(dirname "$0")/script-base.sh"
 
-[ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || fail "the benchmark needs x86-64 Linux"
+is_test_platform || fail "the benchmark needs x86-64 Linux"
 [ "$#" -le 1 ] || fail "at most one argument, the name of a case"
 
 . "$root/scripts/test-program.sh"
