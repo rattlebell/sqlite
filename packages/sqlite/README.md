@@ -176,7 +176,9 @@ that of `DatabasePlace` no path. `Debug` of `Statement` shows its text, which ha
 - `flags`, which `Flag` is on: one for each switch by which a PRAGMA or `sqlite3_db_config` changes what SQL means.
 - `time_zone` and `vfs`.
 
-An open connection has `limits`, `set_limits`, `flag`, `set_flag`, and `harden`.
+An open connection has `limits`, `set_limits`, `flag`, `set_flag`, and `harden`. A schema that new limits or switches do
+not take is refused from the next statement on that needs it, as if the connection was opened with them, and setting them
+back makes the connection usable again.
 
 These differ from the library of SQLite:
 
@@ -185,6 +187,7 @@ These differ from the library of SQLite:
 | waiting for the lock of another program  | 5 seconds                         | not at all                       |
 | the rows of `query`                      | 256 MB, by `Limits::result_bytes` | no bound                         |
 | the rows of a schema                     | 256 MB, by `Limits::schema_bytes` | no bound                         |
+| a schema past a limit that is set later  | refused at once                   | refused once it is read again    |
 | a parameter without a value              | an error                          | NULL                             |
 | a second statement in a text             | an error, but for `run_script`    | the caller asks for it           |
 | a NUL in a text                          | an error                          | the end of the text              |

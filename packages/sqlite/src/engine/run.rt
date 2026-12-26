@@ -11,10 +11,11 @@ use rattlebell__sqlite_vm::{CallError, DatabaseId, StatementId, Step, VmError};
 
 use crate::core::column::Column;
 use crate::core::parameter_slots::{fill_slots, ParameterList};
-use crate::engine::compiler::{find_statement, Compiled, Work};
+use crate::engine::compiler::{find_statement, Compiled, Reach, Work};
 use crate::engine::deep_stack::Stack;
 use crate::engine::own_programs::OwnRunner;
 use crate::engine::schemas::SchemaReading;
+use crate::engine::state::CompileFailure;
 use crate::engine::Engine;
 use crate::error::Error;
 
@@ -115,24 +116,33 @@ impl Engine {
 
     /// While the schema is another one than that the program was built for, the program did nothing, and the text is
     /// compiled anew. Behind the first row such a failure is the answer, since a row went out.
+    ///
+    /// A compile reads the file, and a failure there can end the transaction without being the answer. So the guard is
+    /// asked behind each one, right before the statement does anything.
     fn start_on(
         &mut self,
         compiled: &Arc<Compiled>,
         parameters: ParameterList,
         stack: Stack<'_>,
     ) -> Result<(Option<Vec<Value>>, Run), Error> {
-        self.check_guard()?;
         let mut compiled = self.renew(compiled, stack)?;
         let values = fill_slots(parameters, compiled.parameters())?;
         let mut retries = 0;
         loop {
+            self.check_guard()?;
             let program = match &compiled.work {
                 Work::Nothing => return Ok((None, Run { compiled, source: RowSource::Ended })),
                 Work::Task(task) => {
                     let mut runner = OwnRunner { machine: &mut self.machine, stack };
-                    let rows = task.carry_out(&mut runner, self.compiler.schemas());
-                    self.follow_transaction(compiled.needs_schemas);
-                    let mut rows = rows?.into_iter();
+                    let answer = task.carry_out(&mut runner, self.compiler.schemas());
+                    let opens_database = match &answer {
+                        Ok(answer) => answer.opens_database,
+                        // SQLite refuses the text before it opens anything, and meets a lock or a fault of the file
+                        // as it does.
+                        Err(failure) => matches!(failure, CompileFailure::NotRun(_)),
+                    };
+                    self.follow_transaction(if opens_database { Reach::Databases } else { Reach::Nothing });
+                    let mut rows = answer?.rows.into_iter();
                     let first = rows.next();
                     return Ok((first, Run { compiled, source: RowSource::Ready(rows) }));
                 }
@@ -225,17 +235,17 @@ impl Engine {
         answer: Result<(), CallError>,
     ) -> Result<(), Error> {
         let finalized = self.machine.finalize(statement).map_err(CallError::from);
-        self.settle(compiled.uses_databases, answer.and(finalized))
+        self.settle(compiled.reach, answer.and(finalized))
     }
 
     /// What is due behind every statement, also behind one that failed: the switch that goes back with the transaction,
     /// and a note of the schemas that are other ones by now. A CREATE and an ALTER TABLE had theirs read themselves, so
     /// these are the ones that a DROP, a rollback, or a failure left. The next text reads them, so that no read which
-    /// fails is taken for a failure of this statement. `uses_databases` says whether it names a database.
-    pub(crate) fn settle(&mut self, uses_databases: bool, answer: Result<(), CallError>) -> Result<(), Error> {
-        self.follow_transaction(uses_databases);
+    /// fails is taken for a failure of this statement. `reach` is that of the statement.
+    pub(crate) fn settle(&mut self, reach: Reach, answer: Result<(), CallError>) -> Result<(), Error> {
+        self.follow_transaction(reach);
         // SQLite reads nothing behind a DROP, so no setting may change by that.
-        let is_own_change = uses_databases && answer.is_ok();
+        let is_own_change = reach == Reach::Databases && answer.is_ok();
         let reading = if is_own_change { SchemaReading::NewRows } else { SchemaReading::Anew };
         self.compiler.schemas().note_old(self.machine.take_changed_schemas(), reading);
         Ok(answer?)
