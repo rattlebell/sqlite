@@ -3,68 +3,100 @@
 //! How a connection waits for the locks of others.
 
 use std::lang::rust::native::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rattlebell__sqlite_pager::{LockBudget, Patience, Waiting};
 use rattlebell__sqlite_vfs::SharedVfs;
 
+/// A closure of the program that gets how often it was asked before for this call, and answers whether to try again.
+pub(crate) type BusyHandler = Box<dyn FnMut(u32) -> bool + Send>;
+
 /// The wait of a connection. A clone shares it.
 ///
 /// The pager counts a timeout anew with each transaction, and one call of the program can take several: that of the
-/// read of a schema, and that of its statement. So the time is counted here, over all of them.
+/// read of a schema, and that of its statement. So the time and the questions are counted here, over all of them.
 #[derive(Clone)]
 pub(crate) struct LockWait {
     /// Its clock is the one that the wait goes by.
     vfs: SharedVfs,
-    time: Arc<Mutex<WaitingTime>>,
+    rule: Arc<Mutex<WaitingRule>>,
 }
 
-/// How long the calls wait.
-struct WaitingTime {
+/// How long the calls wait, and how far this one is.
+struct WaitingRule {
     /// What each of them has in all.
     timeout_milliseconds: u64,
     /// What is left of that for this one.
     budget: LockBudget,
+    /// Who is asked in the place of the timeout.
+    handler: Option<BusyHandler>,
+    /// How often the handler was asked for this call, or `None` once it said no, which holds for the whole call.
+    question_count: Option<u32>,
 }
 
-impl WaitingTime {
-    fn new(timeout_milliseconds: u64) -> WaitingTime {
-        WaitingTime { timeout_milliseconds, budget: LockBudget::new(timeout_milliseconds) }
+impl WaitingRule {
+    /// Begins the next call.
+    fn renew(&mut self) {
+        self.budget = LockBudget::new(self.timeout_milliseconds);
+        self.question_count = Some(0);
     }
 }
 
 impl LockWait {
     /// For a connection of which each call may wait for `timeout` in all. The first one begins here.
     pub(crate) fn new(timeout: Duration, vfs: &SharedVfs) -> LockWait {
-        let time = WaitingTime::new(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
-        LockWait { vfs: Arc::clone(vfs), time: Arc::new(Mutex::new(time)) }
+        let timeout_milliseconds = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let budget = LockBudget::new(timeout_milliseconds);
+        let rule = WaitingRule { timeout_milliseconds, budget, handler: None, question_count: Some(0) };
+        LockWait { vfs: Arc::clone(vfs), rule: Arc::new(Mutex::new(rule)) }
     }
 
-    /// How long each call may wait in all.
+    /// How long each call may wait in all, which is 0 where a handler says that.
     pub(crate) fn timeout_milliseconds(&self) -> u64 {
-        self.time.lock().timeout_milliseconds
+        let rule = self.rule.lock();
+        if rule.handler.is_some() { 0 } else { rule.timeout_milliseconds }
     }
 
-    /// Sets that, also for what is left of this call. `PRAGMA busy_timeout`
+    /// Sets that, also for what is left of this call, and asks no handler any more. `PRAGMA busy_timeout`
     pub(crate) fn set_timeout(&self, milliseconds: u64) {
-        *self.time.lock() = WaitingTime::new(milliseconds);
+        let mut rule = self.rule.lock();
+        rule.timeout_milliseconds = milliseconds;
+        rule.handler = None;
+        rule.renew();
+    }
+
+    /// Has a closure asked in the place of the timeout, or goes by the timeout again.
+    pub(crate) fn set_handler(&self, handler: Option<BusyHandler>) {
+        self.rule.lock().handler = handler;
     }
 
     /// Gives the next call the whole time again.
     pub(crate) fn renew(&self) {
-        self.set_timeout(self.timeout_milliseconds());
+        self.rule.lock().renew();
     }
 
-    /// What the pager waits by.
-    pub(crate) fn waiting(&self) -> Waiting {
+    /// What the pager waits by. Whoever sets `interrupt` ends the wait.
+    pub(crate) fn waiting(&self, interrupt: Arc<AtomicBool>) -> Waiting {
         let wait = self.clone();
-        Waiting { patience: Patience::Handler(Arc::new(move |pauses| wait.pause(pauses))), interrupt: None }
+        let patience = Patience::Handler(Arc::new(move |pauses| wait.pause(pauses)));
+        Waiting { patience, interrupt: Some(interrupt) }
     }
 
-    /// Waits before the next try for a lock, or answers that the time is used up.
+    /// Waits before the next try for a lock, or answers that there is none.
     fn pause(&self, pauses: u32) -> bool {
-        let pause = self.time.lock().budget.take_pause(pauses);
+        let pause = {
+            let mut rule = self.rule.lock();
+            let rule = &mut *rule;
+            if let Some(handler) = &mut rule.handler {
+                let Some(count) = rule.question_count else { return false };
+                let is_trying = handler(count);
+                rule.question_count = is_trying.then(|| count.saturating_add(1));
+                return is_trying;
+            }
+            rule.budget.take_pause(pauses)
+        };
         pause.is_some_and(|milliseconds| {
             self.vfs.sleep(milliseconds);
             true

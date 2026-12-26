@@ -7,15 +7,17 @@ use std::sync::Arc;
 use std::vec::IntoIter;
 
 use rattlebell__sqlite_format::Value;
-use rattlebell__sqlite_vm::{CallError, DatabaseId, StatementId, Step, VmError};
+use rattlebell__sqlite_vm::{CallError, DatabaseId, StatementCounters, StatementId, Step, VmError};
 
 use crate::core::column::Column;
 use crate::core::parameter_slots::{encode_slots, fill_slots, ParameterList};
 use crate::engine::compiler::{find_statement, Compiled, Reach, Work};
 use crate::engine::deep_stack::Stack;
 use crate::engine::own_programs::OwnRunner;
+use crate::engine::prepared::Prepared;
 use crate::engine::schemas::SchemaReading;
 use crate::engine::tasks::TaskContext;
+use crate::engine::trace::RunNotes;
 use crate::engine::Engine;
 use crate::error::Error;
 
@@ -26,9 +28,13 @@ const MAX_SCHEMA_RETRIES: usize = 50;
 /// A run of a statement, for the calls of the engine that began it. It holds a place in the machine until it ended, so
 /// whoever drops it calls `Engine::end` first.
 pub(crate) struct Run {
+    /// Counts what it does.
+    prepared: Arc<Prepared>,
     /// What runs, under the schema that it began under.
     compiled: Arc<Compiled>,
     source: RowSource,
+    /// What the trace hears of it at its end, where it hears of it.
+    notes: Option<RunNotes>,
 }
 
 /// Where the next row comes from.
@@ -47,6 +53,12 @@ impl Run {
     pub fn columns(&self) -> &Arc<Vec<Column>> {
         self.compiled.columns()
     }
+
+    /// Goes by another program of its text.
+    fn take_compiled(&mut self, compiled: Arc<Compiled>) {
+        self.prepared.note_compiled(&compiled);
+        self.compiled = compiled;
+    }
 }
 
 impl Engine {
@@ -55,10 +67,10 @@ impl Engine {
     /// transaction of a guard has ended.
     pub fn start(
         &mut self,
-        compiled: &Arc<Compiled>,
+        prepared: &Arc<Prepared>,
         parameters: ParameterList,
     ) -> Result<(Option<Vec<Value>>, Run), Error> {
-        self.start_on(compiled, parameters, Stack::Unknown)
+        self.start_on(prepared, parameters, Stack::Unknown)
     }
 
     /// The next row of a run, whose texts are in UTF-8, or `None` at its end and each time after that. An error ends it
@@ -69,8 +81,8 @@ impl Engine {
 
     /// Runs a statement to its end, passes over its rows, and answers how many rows it changed, without those of its
     /// triggers. That is 0 for one that is no INSERT, UPDATE, or DELETE, where `changes` still tells of the last one.
-    pub fn execute(&mut self, compiled: &Arc<Compiled>, parameters: ParameterList) -> Result<u64, Error> {
-        self.execute_on(compiled, parameters, Stack::Unknown)
+    pub fn execute(&mut self, prepared: &Arc<Prepared>, parameters: ParameterList) -> Result<u64, Error> {
+        self.execute_on(prepared, parameters, Stack::Unknown)
     }
 
     /// Runs every statement of a text to its end, one after the other, and passes over their rows. It stops at the
@@ -96,52 +108,74 @@ impl Engine {
     fn run_first(&mut self, text: &str, stack: Stack<'_>) -> Result<Option<usize>, Error> {
         // The statement before it can have ended the transaction. What is wrong is then that this one is there.
         self.check_guard().map_err(|error| error.at(0))?;
-        let compiled = self.prepare_on(text, stack)?;
-        self.execute_on(&compiled, ParameterList::Positional(Vec::new()), stack)?;
-        Ok(compiled.next())
+        let prepared = self.prepare_on(text, stack)?;
+        self.execute_on(&prepared, ParameterList::Positional(Vec::new()), stack)?;
+        Ok(prepared.compiled().next())
     }
 
     fn execute_on(
         &mut self,
-        compiled: &Arc<Compiled>,
+        prepared: &Arc<Prepared>,
         parameters: ParameterList,
         stack: Stack<'_>,
     ) -> Result<u64, Error> {
-        let (mut row, mut run) = self.start_on(compiled, parameters, stack)?;
+        let (mut row, mut run) = self.start_on(prepared, parameters, stack)?;
         while row.is_some() {
             row = self.step_on(&mut run, stack)?;
         }
         Ok(if run.compiled.changes_rows { self.changes() } else { 0 })
     }
 
+    /// The trace hears of a run from here on, whatever becomes of it.
+    fn start_on(
+        &mut self,
+        prepared: &Arc<Prepared>,
+        parameters: ParameterList,
+        stack: Stack<'_>,
+    ) -> Result<(Option<Vec<Value>>, Run), Error> {
+        let compiled = self.renew(prepared, stack)?;
+        let values = fill_slots(parameters, compiled.parameters())?;
+        let notes = self.tracer.begin().filter(|_| !matches!(compiled.work, Work::Nothing));
+        let mut run = Run { prepared: Arc::clone(prepared), compiled, source: RowSource::Ended, notes };
+        let first = self.begin_run(&mut run, &values, stack);
+        self.note_step(&mut run, first.as_ref().map(Option::is_some));
+        Ok((first?, run))
+    }
+
+    /// Runs up to the first row, which it answers.
+    ///
     /// A program that was made for other values is made anew first. While the schema is another one than that the
     /// program was built for, the program did nothing, and the text is compiled anew. Behind the first row such a
     /// failure is the answer, since a row went out.
     ///
     /// A compile reads the file, and a failure there can end the transaction without being the answer. So the guard is
-    /// asked behind each one, right before the statement does anything.
-    fn start_on(
+    /// asked behind each one, right before the statement does anything. An interrupt that came by then is looked for
+    /// there too, since a short statement asks nobody. One that ends a transaction goes through.
+    fn begin_run(
         &mut self,
-        compiled: &Arc<Compiled>,
-        parameters: ParameterList,
+        run: &mut Run,
+        values: &[Value],
         stack: Stack<'_>,
-    ) -> Result<(Option<Vec<Value>>, Run), Error> {
-        let mut compiled = self.renew(compiled, stack)?;
-        let values = fill_slots(parameters, compiled.parameters())?;
+    ) -> Result<Option<Vec<Value>>, Error> {
         let mut retries = 0;
         loop {
-            let mut encoded = encode_slots(&values, compiled.encoding);
-            if !compiled.fits(&encoded) {
-                compiled = self.find_or_compile(&compiled.text, Some(&values), stack)?;
-                encoded = encode_slots(&values, compiled.encoding);
+            let mut encoded = encode_slots(values, run.compiled.encoding);
+            if !run.compiled.fits(&encoded) {
+                run.take_compiled(self.find_or_compile(&run.compiled.text, Some(values), stack)?);
+                encoded = encode_slots(values, run.compiled.encoding);
             }
+            let compiled = Arc::clone(&run.compiled);
             self.check_guard()?;
+            if self.is_interrupted() && compiled.reach != Reach::Transaction {
+                return Err(VmError::Interrupted.into());
+            }
             if compiled.uses_database {
                 self.check_databases(stack)?;
             }
             let program = match &compiled.work {
-                Work::Nothing => return Ok((None, Run { compiled, source: RowSource::Ended })),
+                Work::Nothing => return Ok(None),
                 Work::Task(task) => {
+                    run.prepared.count(StatementCounters { runs: 1, ..StatementCounters::default() });
                     let answer = task.carry_out(&mut TaskContext {
                         runner: OwnRunner { machine: &mut self.machine, stack },
                         compiler: &self.compiler,
@@ -161,18 +195,19 @@ impl Engine {
                         retries += 1;
                         // The machine tells nothing of a database of another encoding that somebody put there.
                         self.compiler.schemas().note_old([DatabaseId::MAIN], SchemaReading::Anew);
-                        compiled = self.compile_anew(&compiled.text, &values, stack)?;
+                        run.take_compiled(self.compile_anew(&compiled.text, values, stack)?);
                         continue;
                     }
                     let mut rows = answer?.rows.into_iter();
                     let first = rows.next();
-                    return Ok((first, Run { compiled, source: RowSource::Ready(rows) }));
+                    run.source = RowSource::Ready(rows);
+                    return Ok(first);
                 }
                 Work::Program(program) => Arc::clone(program),
             };
             let statement = self.machine.prepare(program);
             let bound = self.bind(statement, encoded.into_owned());
-            let stepped = bound.and_then(|()| self.step_statement(statement, stack));
+            let stepped = bound.and_then(|()| self.step_statement(&run.prepared, statement, stack));
             let is_old = match &stepped {
                 Err(CallError { error: VmError::SchemaChanged, .. }) => true,
                 Err(CallError { error: VmError::EncodingDiffers, .. }) => {
@@ -183,14 +218,12 @@ impl Engine {
                 _ => false,
             };
             if !is_old || retries == MAX_SCHEMA_RETRIES {
-                let mut run = Run { compiled, source: RowSource::Ended };
-                let first = self.take_step(&mut run, statement, stepped)?;
-                return Ok((first, run));
+                return self.take_step(run, statement, stepped);
             }
             retries += 1;
             // It answers the failure again, which the new program takes the place of.
             let _ = self.finish(statement, &compiled, stepped.map(|_| ()));
-            compiled = self.compile_anew(&compiled.text, &values, stack)?;
+            run.take_compiled(self.compile_anew(&compiled.text, values, stack)?);
         }
     }
 
@@ -198,8 +231,14 @@ impl Engine {
         match &mut run.source {
             RowSource::Stepping(statement) => {
                 let statement = *statement;
-                let stepped = self.step_statement(statement, stack);
-                self.take_step(run, statement, stepped)
+                self.tracer.resume(&mut run.notes);
+                if self.is_interrupted() {
+                    self.machine.hasten_progress_hook();
+                }
+                let stepped = self.step_statement(&run.prepared, statement, stack);
+                let row = self.take_step(run, statement, stepped);
+                self.note_step(run, row.as_ref().map(Option::is_some));
+                row
             }
             RowSource::Ready(rows) => Ok(rows.next()),
             RowSource::Ended => Ok(None),
@@ -210,8 +249,24 @@ impl Engine {
     /// ended before is left as it is.
     pub fn end(&mut self, run: &mut Run) -> Result<(), Error> {
         let RowSource::Stepping(statement) = mem::replace(&mut run.source, RowSource::Ended) else { return Ok(()) };
+        self.tracer.resume(&mut run.notes);
         let reset = self.machine.reset(statement).map_err(|error| self.describe_failure(statement, error));
-        self.finish(statement, &run.compiled, reset)
+        let ended = self.finish(statement, &run.compiled, reset);
+        self.note_step(run, ended.as_ref().map(|()| false));
+        ended
+    }
+
+    /// Notes for the trace what a call for a run gave, a row or none, and tells of the run once nothing of it is left
+    /// to do. The rows that the engine has at once count at once.
+    fn note_step(&mut self, run: &mut Run, gave_row: Result<bool, &Error>) {
+        let waiting = match &run.source {
+            RowSource::Ready(rows) => rows.len(),
+            RowSource::Stepping(_) | RowSource::Ended => 0,
+        };
+        self.tracer.pause(&mut run.notes, waiting + usize::from(matches!(gave_row, Ok(true))));
+        if !matches!(run.source, RowSource::Stepping(_)) {
+            self.tracer.tell(run.compiled.text(), &mut run.notes, gave_row.err().map(Error::code));
+        }
     }
 
     /// Gives a statement the values of its parameters, whose texts are in the encoding of its program.
@@ -222,8 +277,15 @@ impl Engine {
         Ok(())
     }
 
-    fn step_statement(&mut self, statement: StatementId, stack: Stack<'_>) -> Result<Step, CallError> {
+    /// Takes the next step of a statement of the machine, which `prepared` counts.
+    fn step_statement(
+        &mut self,
+        prepared: &Prepared,
+        statement: StatementId,
+        stack: Stack<'_>,
+    ) -> Result<Step, CallError> {
         let stepped = self.compiler.stepped_stack().during(stack, || self.machine.step(statement));
+        prepared.count(self.machine.take_statement_counters(statement).unwrap_or_default());
         stepped.map_err(|error| self.describe_failure(statement, error))
     }
 

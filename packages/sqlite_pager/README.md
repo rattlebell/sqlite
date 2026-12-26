@@ -89,7 +89,7 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
   The pauses are those of `Patience::Timeout`.
 - `CacheCounters { pages_found, pages_read, pages_written, pages_spilled, pages_held }`: the first four count from the
   open on, as hit, miss, write, and spill of `sqlite3_db_status` do. The spilled pages are those of the written ones
-  that went out before the commit, for want of room in the cache.
+  that went out before the commit, for want of room in the cache. `+=` adds those of another pager.
 - `JournalMode`: `Delete`, `Truncate`, `Persist`, `Memory`, `Off`. `Synchronous`: `Off`, `Normal`, `Full`, `Extra`.
 - `WriteIntent`: `Reserved` lets others read until the commit, `Exclusive` keeps them out.
 - `CheckpointMode`, `CheckpointOutcome`, and `WalFault` are those of `rattlebell__sqlite_wal`.

@@ -1,0 +1,168 @@
+//! What the trace tells of a run: its text, its time, its rows, and its result. The clock of the files in memory goes
+//! on by what is slept alone, so each time is known.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rattlebell__sqlite::{
+    ArgumentCount, Connection, ErrorKind, FunctionDefinition, MemoryVfs, Settings, TraceEvent, Value, Vfs,
+};
+
+use super::notes::{line_of_event, Notes};
+use crate::support::{connect, connect_to, failure, settings_over};
+
+pub fn run() {
+    each_run_is_told_once();
+    a_text_is_that_of_the_program();
+    what_does_not_run_is_not_told();
+    the_time_is_that_of_the_calls();
+    a_wait_is_part_of_the_time();
+    a_stream_is_told_at_its_end();
+}
+
+fn trace(connection: &Connection) -> Notes {
+    let notes = Notes::default();
+    let heard = notes.clone();
+    connection.set_trace(Some(Box::new(move |event| heard.add(line_of_event(event))))).unwrap();
+    notes
+}
+
+fn each_run_is_told_once() {
+    let connection = connect_to("CREATE TABLE t(a UNIQUE); INSERT INTO t VALUES(1), (2), (3)");
+    let notes = trace(&connection);
+    let statement = connection.prepare("SELECT a FROM t").unwrap();
+    assert!(notes.take().is_empty());
+    statement.query(()).unwrap();
+    statement.execute(()).unwrap();
+    statement.query_first(()).unwrap();
+    connection.query("SELECT a FROM t WHERE a > ?", (1,)).unwrap();
+    connection.query("PRAGMA table_info(t)", ()).unwrap();
+    connection.query_first("PRAGMA foreign_keys", ()).unwrap();
+    let _ = connection.execute("INSERT INTO t VALUES(?)", (3,));
+    let _ = connection.query("SELECT abs(-9223372036854775807 - 1)", ());
+    connection.execute("PRAGMA count_changes = 1", ()).unwrap();
+    connection.query("DELETE FROM t", ()).unwrap();
+    let told = [
+        "[SELECT a FROM t] rows=3",
+        "[SELECT a FROM t] rows=3",
+        // Its end came behind the first row.
+        "[SELECT a FROM t] rows=1",
+        "[SELECT a FROM t WHERE a > ?] rows=2",
+        "[PRAGMA table_info(t)] rows=1",
+        "[PRAGMA foreign_keys] rows=1",
+        "[INSERT INTO t VALUES(?)] rows=0 code=2067",
+        "[SELECT abs(-9223372036854775807 - 1)] rows=0 code=1",
+        "[PRAGMA count_changes = 1] rows=0",
+        "[DELETE FROM t] rows=1",
+    ];
+    assert_eq!(notes.take(), told);
+}
+
+fn a_text_is_that_of_the_program() {
+    let connection = connect_to("CREATE TABLE t(a)");
+    let notes = trace(&connection);
+    connection.query("  /* x */ SELECT 1; -- c", ()).unwrap();
+    assert_eq!(notes.take(), ["[  /* x */ SELECT 1;] rows=1"]);
+    // SQLite has the blanks and the comments before each statement of a script in the text too.
+    connection.run_script("  /* x */ SELECT 1; ; SELECT 2;-- c").unwrap();
+    assert_eq!(notes.take(), ["[SELECT 1;] rows=1", "[SELECT 2;] rows=1"]);
+    // A schema that another statement changed has the text compiled again, which is one run.
+    let statement = connection.prepare("SELECT * FROM t").unwrap();
+    connection.execute("ALTER TABLE t ADD COLUMN b", ()).unwrap();
+    notes.take();
+    statement.query(()).unwrap();
+    assert_eq!(notes.take(), ["[SELECT * FROM t] rows=0"]);
+}
+
+fn what_does_not_run_is_not_told() {
+    let connection = connect_to("CREATE TABLE t(a)");
+    let notes = trace(&connection);
+    assert_eq!(failure(connection.query("SELECT nope", ())).0, ErrorKind::Statement);
+    assert_eq!(failure(connection.query("SELECT ?", ())).0, ErrorKind::Parameters);
+    connection.execute("-- nothing", ()).unwrap();
+    assert!(notes.take().is_empty());
+}
+
+/// A connection whose function `rest(n)` sleeps for `n` milliseconds.
+fn resting(files: &MemoryVfs, busy_timeout: Duration) -> Connection {
+    let settings = Settings { busy_timeout, ..settings_over(Arc::new(files.clone())) };
+    let connection = Connection::open_with(settings).unwrap();
+    let clock = files.clone();
+    let definition = FunctionDefinition::scalar("rest", ArgumentCount::Exactly(1), move |call| {
+        if let Value::Integer(milliseconds) = &call.arguments[0].value {
+            clock.sleep(*milliseconds as u64);
+        }
+        Ok(Value::Null.into())
+    });
+    connection.add_function(definition.unwrap()).unwrap();
+    connection
+}
+
+/// The milliseconds that the trace tells of each run.
+fn trace_times(connection: &Connection) -> Arc<Mutex<Vec<u128>>> {
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&times);
+    let on_end = move |event: &TraceEvent<'_>| {
+        heard.lock().unwrap().push(event.duration.as_millis());
+    };
+    connection.set_trace(Some(Box::new(on_end))).unwrap();
+    times
+}
+
+/// What the program does between two rows is no time of the statement.
+fn the_time_is_that_of_the_calls() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = resting(&files, Duration::ZERO);
+    let times = trace_times(&connection);
+    let taken = || std::mem::take(&mut *times.lock().unwrap());
+    connection.run_script("CREATE TABLE t(a); INSERT INTO t VALUES(1), (2), (3)").unwrap();
+    taken();
+    connection.query("SELECT rest(20) FROM t", ()).unwrap();
+    assert_eq!(taken(), [60]);
+    let mut stream = connection.stream("SELECT rest(20) FROM t", ()).unwrap();
+    while let Some(row) = stream.next() {
+        row.unwrap();
+        files.sleep(5000);
+    }
+    assert_eq!(taken(), [60]);
+    // A run that fails took its time too.
+    let _ = connection.query("SELECT rest(7), abs(-9223372036854775807 - rest(1) IS NULL)", ());
+    assert_eq!(taken(), [8]);
+}
+
+/// A lock that a commit waits for.
+fn a_wait_is_part_of_the_time() {
+    let files = MemoryVfs::new(1, 0);
+    let one = connect(&files);
+    one.run_script("CREATE TABLE t(a); INSERT INTO t VALUES(1)").unwrap();
+    let mut patient = resting(&files, Duration::from_millis(1000));
+    patient.query("SELECT a FROM t", ()).unwrap();
+    let reader = one.stream("SELECT a FROM t", ()).unwrap();
+    let times = trace_times(&patient);
+    let transaction = patient.begin().unwrap();
+    transaction.execute("INSERT INTO t VALUES(rest(3))", ()).unwrap();
+    let busy = transaction.commit().unwrap_err();
+    assert_eq!(busy.error.kind(), ErrorKind::Busy);
+    drop(reader);
+    busy.transaction.unwrap().commit().unwrap();
+    assert_eq!(*times.lock().unwrap(), [0, 3, 1000, 0]);
+}
+
+fn a_stream_is_told_at_its_end() {
+    let connection = connect_to("CREATE TABLE t(a); INSERT INTO t VALUES(1), (2), (3)");
+    let mut before = connection.stream("SELECT a FROM t", ()).unwrap();
+    let notes = trace(&connection);
+    let mut stream = connection.stream("SELECT a FROM t -- one", ()).unwrap();
+    stream.next().unwrap().unwrap();
+    stream.next().unwrap().unwrap();
+    assert!(notes.take().is_empty());
+    drop(stream);
+    assert_eq!(notes.take(), ["[SELECT a FROM t -- one] rows=2"]);
+    // One that began before the trace is not told.
+    while before.next().is_some() {}
+    assert!(notes.take().is_empty());
+    let stream = connection.stream("SELECT a FROM t", ()).unwrap();
+    connection.set_trace(None).unwrap();
+    drop(stream);
+    assert!(notes.take().is_empty());
+}

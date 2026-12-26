@@ -31,3 +31,12 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     out again. They get and give UTF-8, whatever the encoding of the database is.
   - `Connection::set_authorizer` has a closure asked for each access of a statement as it is prepared.
   - The types that these name are exported, such as `FunctionDefinition`, `Module`, `HostStatement`, and `Access`.
+- tell a program of its statements, let it end them, and count what they do (#NN)
+  - `Connection::set_update_hook`, `set_commit_hook`, and `set_rollback_hook` take closures that hear of each changed
+    row, refuse a commit, and hear of a rollback. `set_progress_handler` is asked as a statement runs, and
+    `set_busy_handler` takes the place of `Settings::busy_timeout`.
+  - `Connection::set_trace` tells the text, the time, the rows, and the result of each run as a `TraceEvent`.
+  - `Connection::interrupt_handle` gives an `InterruptHandle`, by which any thread ends what runs, also a wait for a
+    lock, as `ErrorKind::Interrupted`.
+  - `Statement::counters`, `Statement::reprepare_count`, and `Connection::cache_counters` say what a statement and the
+    page caches did.

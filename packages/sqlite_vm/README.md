@@ -123,13 +123,15 @@ The machine:
   Several statements can step in turns. `run_each` runs one to its end at once, hands out each row, and forgets it.
 - A program that never ends is stopped by `set_progress_hook`, which asks after each so many instructions whether to go
   on, or by `MachineSettings::instruction_limit`, past which a run is `VmError::TooManyInstructions`.
+  `hasten_progress_hook` has the hook asked before the next instruction.
 - `set_update_hook` tells of each change of a row as a `RowChange` with its `DatabaseId`, `set_commit_hook` asks before
   a commit, and `set_rollback_hook` tells of a rollback. These three and `set_progress_hook` take their closure boxed in
   an `Option`, and `None` takes the hook away.
 - `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`, of which `set_last_insert_rowid` sets the
-  last one, and `statement_counters` what the runs of one statement did, as `StatementCounters`. `is_in_transaction`
-  answers whether a transaction begun by hand is open, and `is_statement_running` whether a statement stands between its
-  beginning and its end. `set_defer_foreign_keys` is the pragma of that name, which `defers_foreign_keys` reads.
+  last one, and `statement_counters` what the runs of one statement did, as `StatementCounters`, which
+  `take_statement_counters` begins anew. `is_in_transaction` answers whether a transaction begun by hand is open, and
+  `is_statement_running` whether a statement stands between its beginning and its end. `set_defer_foreign_keys` is the
+  pragma of that name, which `defers_foreign_keys` reads.
 - `open_blob` holds a text or a blob of a row open as a statement, for `blob_length`, `read_blob`, `write_blob`, and
   `finalize`. Its program finds the value by `Instruction::LocateValue`.
 - `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas.
@@ -162,7 +164,8 @@ A database as a whole, for what no program can say:
 - `pager_settings` and `change_pager_settings` read and change the `PagerSettings` of a database at any time, and
   `set_waiting` says how each database waits for a lock, also one that is attached later. `set_secure_delete` and
   `change_new_database` are those of the `Btree`, at any time too. `known_geometry` tells the size of the pages without
-  a look at the file, and `release_memory` gives the memory of every cache back.
+  a look at the file, `release_memory` gives the memory of every cache back, and `cache_counters` tells what all of them
+  did and hold, as the `CacheCounters` of `sqlite_pager`.
 
 Functions, which are closures that the caller hands to the builder with their name in SQL, by `scalar_call` and
 `accumulator`: a `ScalarFunction` gives a value, an `AggregateFunction` an `Accumulator`, and a `WindowFunction` a
@@ -323,7 +326,7 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
 - **The update hook** hears of a change right behind it, before anybody knows whether the statement ends well. What is
   undone later was told all the same. A row that another cursor had taken out before is told to nobody.
 - **The commit hook** is asked once for each transaction that writes a database, also the temporary one alone and also
-  one that changed nothing in the end, but not for one that writes nothing but the copy of a `VACUUM`. Everything else
+  one that changed nothing in the end, but not for that of a `VACUUM`, which has a copy attached. Everything else
   that could keep the commit back comes before: violated keys, the `sync` of virtual tables, and the lock of another
   program, which is taken before the question. So with a hook a commit that has nothing to write can meet
   `PagerError::Busy`. A yes rolls the transaction back, and the statement is `VmError::Constraint` with
@@ -336,7 +339,8 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   goes past the interval the hook is asked and the count begins anew. A walk over a whole tree, by `Count`, `ClearTree`,
   `Clear`, `DropTree`, `CheckIntegrity`, and the end of a call with ephemeral trees, counts each hundred pages as a
   hundred instructions, `replace_with_copy` each thousand as a thousand, and the merge of a sorter that has more runs
-  than one merge takes each record as one. A `Sorter` that a virtual table sorts by itself asks nobody.
+  than one merge takes each record as one. A `Sorter` that a virtual table sorts by itself asks nobody, and neither does
+  a program that begins or ends a transaction or a savepoint, so that a yes keeps no transaction from its end.
 - **An interrupt**, which is a yes of that hook, the flag of `Waiting` that ends the wait for a lock, or
   `TooManyInstructions`, undoes the statement where it only reads, and otherwise the whole transaction, also one begun
   by hand and also where the statement had not begun yet. All of them have the code 9 of SQLite.
