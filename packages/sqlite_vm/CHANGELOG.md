@@ -189,8 +189,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - detach a database beside others that are in use (#74)
   - `Machine::detach` gives a database back while a statement runs over another one, and within a transaction that has
     not reached it, as `DETACH` of SQLite does. Both were `VmError::DatabaseInUse`.
-  - `Machine::is_statement_running` tells whether a statement stands on a row, which a `VACUUM` refuses, and
-    `Machine::set_last_insert_rowid` sets what `last_insert_rowid()` answers.
+  - `Machine::is_statement_running` tells whether a statement stands between its beginning and its end, which a `VACUUM`
+    refuses, and `Machine::set_last_insert_rowid` sets what `last_insert_rowid()` answers.
 - let a module stand around another one (#NN)
   - `ConnectedTable::into_parts`, `Row::new`, and `FilterCall::lists` with the new trait `ListSource` let a module change
     what passes between another one and the machine, such as the encoding of the texts.

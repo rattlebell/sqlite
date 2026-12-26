@@ -241,7 +241,9 @@ fn add_definitions(connection: &Connection) -> Result<(), Error> {
   its rows were written. Behind a change of the order run `REINDEX title`.
 - **A module** is any `Module`, whose tables `CREATE VIRTUAL TABLE` makes. The README of
   [`rattlebell__sqlite_vm`](../sqlite_vm/README.md) says what its parts are asked for. It declares the columns of a
-  table itself, or by the text of a CREATE TABLE through `HostStatement::read_declaration`.
+  table itself, or by the text of a CREATE TABLE through `HostStatement::read_declaration`, and runs SQL by
+  `HostStatement::prepare_sql`. `prepare` and `sorter` beside them take a program of the machine and records of a file.
+  Those are for the packages below, so their types `Program`, `Sorter`, and `KeyOrder` are not exported here.
 - **Every text is UTF-8**, whatever the encoding of the database is: that of an argument, of an answer, of a row of a
   virtual table, and of the SQL that a module runs.
 - **`remove_function`, `remove_collation`, and `remove_module`** take one out again. What a schema still names is an
