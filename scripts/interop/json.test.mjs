@@ -5,14 +5,9 @@ import {
   buildJsonb, damageJsonb, elementTypes, labelA, nestJsonb, pickAbbreviation, pickJsonScalar, pickJsonText, pickPath,
   wrapJsonb,
 } from './json.mjs';
-import { createRandom } from './random.mjs';
+import { buildSeries, createRandom } from './random.mjs';
 
-const pickMany = (pick) =>
-{
-  const random = createRandom(1);
-
-  return Array.from({ length: 2000 }, () => pick(random));
-};
+const buildMany = (build) => buildSeries(1, 2000, build);
 
 const isJson = (text) =>
 {
@@ -56,7 +51,7 @@ describe('the texts of JSON', () =>
 {
   it('hold JSON and what is none', () =>
   {
-    for (const texts of [pickMany(pickJsonText), pickMany(pickJsonScalar)])
+    for (const texts of [buildMany(pickJsonText), buildMany(pickJsonScalar)])
     {
       const count = texts.filter(isJson).length;
 
@@ -66,7 +61,7 @@ describe('the texts of JSON', () =>
 
   it('come again with their seed', () =>
   {
-    assert.deepEqual(pickMany(pickJsonText), pickMany(pickJsonText));
+    assert.deepEqual(buildMany(pickJsonText), buildMany(pickJsonText));
   });
 });
 
@@ -74,14 +69,14 @@ describe('the paths', () =>
 {
   it('begin with $ but for a few', () =>
   {
-    const count = pickMany(pickPath).filter((path) => path.startsWith('$')).length;
+    const count = buildMany(pickPath).filter((path) => path.startsWith('$')).length;
 
     assert.ok(count > 1800 && count < 2000, `${count}`);
   });
 
   it('end no line, since an error holds its path', () =>
   {
-    const texts = [...pickMany(pickPath), ...pickMany(pickAbbreviation)];
+    const texts = [...buildMany(pickPath), ...buildMany(pickAbbreviation)];
 
     assert.deepEqual(texts.filter((text) => /[\n\r\u{2028}\u{2029}]/u.test(text)), []);
   });
@@ -128,7 +123,7 @@ describe('buildJsonb', () =>
 {
   it('gives one element, whose children fill it, with headers of each length', () =>
   {
-    const blobs = pickMany(buildJsonb);
+    const blobs = buildMany(buildJsonb);
 
     for (const jsonb of blobs)
     {
@@ -147,7 +142,7 @@ describe('damageJsonb', () =>
   it('changes most blobs, and leaves the one it takes as it was', () =>
   {
     const random = createRandom(2);
-    const blobs = pickMany(buildJsonb);
+    const blobs = buildMany(buildJsonb);
     const copies = blobs.map((jsonb) => jsonb.toString('hex'));
     const damaged = blobs.map((jsonb) => damageJsonb(random, jsonb).toString('hex'));
 

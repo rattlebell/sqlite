@@ -4,14 +4,9 @@ import { describe, it } from 'node:test';
 import {
   pickDamagedBlobWord, pickPolygon, pickPolygonBlobWord, pickPolygonPair, pickPolygonText, polygonToBlob, polygonToText,
 } from './polygons.mjs';
-import { createRandom } from './random.mjs';
+import { buildSeries } from './random.mjs';
 
-const pickMany = (pick) =>
-{
-  const random = createRandom(1);
-
-  return Array.from({ length: 2000 }, () => pick(random));
-};
+const buildMany = (build) => buildSeries(1, 2000, build);
 
 const triangle = [[0, 0], [1.5, 0], [0, -2]];
 
@@ -32,7 +27,7 @@ describe('pickPolygon', () =>
 {
   it('gives at least three vertices of two numbers each', () =>
   {
-    const polygons = pickMany(pickPolygon);
+    const polygons = buildMany(pickPolygon);
 
     assert.ok(polygons.every((polygon) => polygon.length >= 3));
     assert.ok(polygons.flat(2).every((coordinate) => typeof coordinate === 'number'));
@@ -41,7 +36,7 @@ describe('pickPolygon', () =>
 
   it('gives upright edges, equal vertices, coordinates that are no numbers, and long polygons', () =>
   {
-    const polygons = pickMany(pickPolygon);
+    const polygons = buildMany(pickPolygon);
 
     assert.ok(polygons.some((polygon) => polygon[0][0] === polygon[1][0] && polygon[0][1] !== polygon[1][1]));
     assert.ok(polygons.some((polygon) => `${polygon[0]}` === `${polygon[1]}`));
@@ -54,7 +49,7 @@ describe('pickPolygonPair', () =>
 {
   it('gives two polygons, some of them the same and some of them different', () =>
   {
-    const pairs = pickMany(pickPolygonPair);
+    const pairs = buildMany(pickPolygonPair);
     const equalPairs = pairs.filter(([first, second]) => JSON.stringify(first) === JSON.stringify(second));
 
     assert.ok(pairs.flat().every((polygon) => polygon.length >= 3));
@@ -66,7 +61,7 @@ describe('the texts of a polygon', () =>
 {
   it('are JSON that closes, with the numbers in some form of JSON', () =>
   {
-    const texts = pickMany((random) => polygonToText(random, triangle)).filter((text) => !/[[,]\s*-?\./u.test(text));
+    const texts = buildMany((random) => polygonToText(random, triangle)).filter((text) => !/[[,]\s*-?\./u.test(text));
     const polygons = texts.map((text) => JSON.parse(text));
 
     assert.ok(texts.length > 1900);
@@ -87,7 +82,7 @@ describe('the texts of a polygon', () =>
         return false;
       }
     };
-    const soundCount = pickMany((random) => pickPolygonText(random, triangle)).filter(isJson).length;
+    const soundCount = buildMany((random) => pickPolygonText(random, triangle)).filter(isJson).length;
 
     assert.ok(soundCount > 800 && soundCount < 1700);
   });
@@ -97,14 +92,14 @@ describe('the words of a polygon', () =>
 {
   it('are its blob in either order', () =>
   {
-    const words = new Set(pickMany((random) => pickPolygonBlobWord(random, triangle)));
+    const words = new Set(buildMany((random) => pickPolygonBlobWord(random, triangle)));
 
     assert.deepEqual([...words].map((word) => word.slice(0, 10)).toSorted(), ['b:00000003', 'b:01000003']);
   });
 
   it('are damaged in many ways', () =>
   {
-    const words = new Set(pickMany((random) => pickDamagedBlobWord(random, pickPolygon(random))));
+    const words = new Set(buildMany((random) => pickDamagedBlobWord(random, pickPolygon(random))));
 
     assert.ok(words.size > 1000);
     assert.ok([...words].every((word) => /^b:(?:[0-9a-f]{2})*$/u.test(word)));
