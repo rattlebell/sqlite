@@ -102,11 +102,10 @@ hold a closure and have neither a comparison nor a `Debug`.
 
 ## Assumptions and limits
 
-- **A database in WAL mode belongs to one pager.** The index of its log is in memory, as in SQLite under
-  `PRAGMA locking_mode = EXCLUSIVE`. So the pager holds the exclusive lock from its first transaction on, also between
-  transactions, until it is dropped or the database leaves WAL mode. Every other pager and every program with the C
-  library is refused as busy meanwhile, and never reads a state that this log alone knows. What several connections in
-  one process need is in the README of `rattlebell__sqlite_wal`.
+- **A database in WAL mode belongs to one pager.** It keeps the index of its log in memory of its own, as SQLite does
+  under `PRAGMA locking_mode = EXCLUSIVE`. So the pager holds the exclusive lock from its first transaction on, also
+  between transactions, until it is dropped or the database leaves WAL mode. Every other pager and every program with
+  the C library is refused as busy meanwhile, and never reads a state that this log alone knows.
 - **A pager that only reads refuses WAL mode** with `PagerError::WalNeedsWrite`. It cannot take the exclusive lock, and
   a shared one would not keep another program from a checkpoint under it.
 - A log with content opens WAL mode whatever the header of the database says, as in SQLite. One beside an empty database
@@ -121,8 +120,9 @@ hold a closure and have neither a comparison nor a `Debug`.
   `WalFault::PageCount` at the begin. No begin that fails leaves the log open, so nothing copies it into the database.
 - An empty database has no header to hold its mode, so `convert_to` answers `PagerError::Empty`: create it first.
 - In WAL mode a commit writes page 1, and counts in it, only where the transaction changed page 1 or the page count.
-- The automatic checkpoint is the last step of a commit, and the drop of the pager copies the log too. A fault of either
-  is passed over: the log stays with every commit, and the next checkpoint or the next pager goes on from there.
+- The automatic checkpoint comes at the end of the transaction whose commit made it due, so one that reads on after its
+  commits lets the log grow. The drop of the pager copies the log too. A fault of either is passed over: the log stays
+  with every commit, and the next checkpoint or the next pager goes on from there.
 - With `Synchronous::Normal` a power loss may take back the newest commits in WAL mode, each as a whole, back to the
   last checkpoint. A change of the mode goes over the rollback journal with one sync for its records and their count, so
   there it relies on a device that writes in order, as every transaction over a journal does at that level.

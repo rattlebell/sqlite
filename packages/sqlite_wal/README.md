@@ -3,8 +3,9 @@
 The write-ahead log under the port of [SQLite](https://sqlite.org) to Rattle: a file beside the database that takes the
 pages of each transaction, so that the database file itself changes only at a checkpoint. It reads and writes the
 [format of SQLite](https://sqlite.org/walformat.html), recovers what a crash left, and gives each transaction the
-database as it was when the transaction began. A single process uses the log at a time. Every fault is an `Err`, never a
-panic, and no error holds a path or content.
+database as it was when the transaction began. Several connections share one log and its index `<database>-shm`, also
+those of other processes and of programs with the C library: they read while one of them writes. Every fault is an `Err`,
+never a panic, and no error holds a path or content.
 
 Most callers want `rattlebell__sqlite_pager`, which drives this package for a database in WAL mode.
 
@@ -16,92 +17,121 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::{PageGeometry, PageNumber, PageSize};
-use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, SharedVfs};
+use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, SharedMemory, SharedVfs};
 use rattlebell__sqlite_wal::{CheckpointMode, Wal, WalSync};
 
 let vfs: SharedVfs = Arc::new(MemoryVfs::new(1, 0));
-// The one who opens the log holds the exclusive lock on this file by now.
 let mut database = vfs.open("/notes", OpenMode::ReadWriteCreate).unwrap();
-let mut wal = Wal::open(vfs.clone(), "/notes-wal", "/notes").unwrap();
+// Each connection holds the shared lock on the database file by now.
+let open = || {
+    let memory = SharedMemory::open(&vfs, "/notes-shm", "/notes").unwrap();
+    Wal::open(vfs.clone(), "/notes-wal", "/notes", memory).unwrap()
+};
+let (mut writer, mut reader) = (open(), open());
 
 let geometry = PageGeometry::new(PageSize::new(512).unwrap(), 0).unwrap();
 let page = PageNumber::new(1).unwrap();
-let mut writer = wal.begin_read();
-let reader = wal.begin_read();
-wal.begin_write(&mut writer, &mut database, geometry, WalSync::Commits).unwrap();
-wal.commit(&mut writer, &[(page, &[7; 512])], page).unwrap();
+reader.begin_read().unwrap();
+writer.begin_read().unwrap();
+writer.begin_write().unwrap();
+writer.prepare_pages(&mut database, geometry, WalSync::Commits).unwrap();
+writer.commit(&[(page, &[7; 512])], page).unwrap();
 
 // Each transaction sees the last commit before its begin, and its own.
-assert_eq!(wal.read_page(&writer, page).unwrap(), Some(vec![7; 512]));
-assert_eq!(wal.read_page(&reader, page).unwrap(), None);
-wal.end(writer).unwrap();
-wal.end(reader).unwrap();
+assert_eq!(writer.read_page(page).unwrap(), Some(vec![7; 512]));
+assert_eq!(reader.read_page(page).unwrap(), None);
+writer.end_read().unwrap();
+reader.end_read().unwrap();
+assert!(reader.begin_read().unwrap());
+assert_eq!(reader.read_page(page).unwrap(), Some(vec![7; 512]));
+drop(reader);
 
-let outcome = wal.checkpoint(&mut database, CheckpointMode::Truncate, WalSync::Commits).unwrap();
+let outcome =
+    writer.checkpoint(&mut database, CheckpointMode::Truncate, WalSync::Commits, &mut || false).unwrap();
 assert!(!outcome.is_busy);
 assert_eq!(database.size(), Ok(512));
-wal.close(&mut database, WalSync::Commits).unwrap();
+// The last one holds the exclusive lock on the database file by now.
+writer.close(&mut database, WalSync::Commits).unwrap();
 ```
 
 With `Arc::new(LinuxVfs)` in place of the memory, the same code works on files of Linux.
 
 ## API
 
-- `Wal`, the open log of one database. `Wal::open(vfs: SharedVfs, path, database_path)` recovers what is there or
-  creates an empty file. It holds an open file, so it has no comparison and no `Debug`. Dropping it leaves the file as a
-  crash would, which loses no commit; `close(database, sync)` copies everything into the database file and deletes the
-  log.
-  - Reading: `begin_read` gives a `WalTransaction`, which sees the last commit until `end(transaction)`.
-    `read_page(&transaction, page) -> Result<Option<Vec<u8>>, WalError>` gives `None` where the database file has the
-    page. `last_page(&transaction, database_size) -> Result<Option<PageNumber>, WalError>` gives the last page of the
-    database, or `None` where the size of its file counts, which has `database_size` bytes.
-  - Writing: `begin_write(&mut transaction, database, geometry, sync)`, then `append` for pages before the commit, which
-    the transaction may write again, and `commit(&mut transaction, pages, last_page)` or `roll_back(&mut transaction)`.
-    The transaction reads on after both.
-  - Checkpoints: `checkpoint(database, mode, sync)` gives a `CheckpointOutcome { is_busy, frame_count, backfilled }`.
-  - `frame_count` and `page_size` tell of the committed frames.
+- `Wal`, the log of a database as one connection has it, with one transaction at most.
+  `Wal::open(vfs: SharedVfs, path, database_path, memory: SharedMemory)` creates an empty file where none is, and looks
+  at no content yet. It holds open files, so it has no comparison and no `Debug`. Dropping it gives up its locks and
+  leaves the files as a crash would, which loses no commit; `close(database, sync)` copies everything into the database
+  file and deletes the log and its index.
+  - Reading: `begin_read() -> Result<bool, WalError>` begins a transaction that sees the last commit until `end_read()`,
+    and tells whether somebody else changed the log since the last begin, so that no page read before counts any more.
+    `read_page(page) -> Result<Option<Vec<u8>>, WalError>` gives `None` where the database file has the page.
+    `last_page(database_size) -> Result<Option<PageNumber>, WalError>` gives the last page of the database, or `None`
+    where the size of its file counts, which has `database_size` bytes.
+  - Writing: `begin_write()` takes the right to write, which one connection has at a time, and
+    `prepare_pages(database, geometry, sync)` makes the log ready. Then `append` writes pages before the commit, which
+    the transaction may write again, and `commit(pages, last_page)` or `roll_back()` ends the writing. The transaction
+    reads on after both, and may write again from `begin_write` on.
+  - Checkpoints: `checkpoint(database, mode, sync, wait)` gives a `CheckpointOutcome { is_busy, frame_count,
+    backfilled }`. Above `Passive` it calls `wait` while a transaction is in its way, and goes on without that lock from
+    the first `false` on.
+  - `frame_count` and `page_size` tell of the committed frames as the connection last saw them.
 - `WalSync`: `Never`, `Checkpoints`, `Commits`, which are `PRAGMA synchronous` `OFF`, `NORMAL`, and `FULL` with `EXTRA`.
 - `CheckpointMode`: `Passive`, `Full`, `Restart`, `Truncate`, and `Noop`, which copies nothing, as `PRAGMA
   wal_checkpoint` names them.
-- `WalError`, with `Display`: `Vfs`, `Busy`, `Stale`, `NotWriting`, and `Fault(WalFault)`.
+- `WalError`, with `Display`:
+  - `Vfs`, a fault of the file system, and `Fault(WalFault)`, a log or an index that nobody can use.
+  - `Busy`: another writer or checkpoint is in the way, or for `checkpoint` and `close` a transaction of this
+    connection. `Recovering`: another connection recovers the log. `Protocol`: a begin found no moment without a change
+    in 100 tries, about 10 seconds. Each can be tried again.
+  - `Stale`: somebody committed since the transaction began, so it has to end and begin again before it writes.
+  - `ReadOnly`: the log or its index can only be read. `NeedsWrite`: the index has to be repaired by somebody who can
+    write it.
+  - `NoTransaction`: the call needs a transaction that is not open, or one that still can write.
 - `WalFault`: `UnknownVersion`, `PageSize`, `PageCount`, `TooManyFrames`, `DamagedIndex`.
 
-Every public type but `Wal` has the lawful `Eq`, `Ord`, and `Hash`. A `WalTransaction` cannot be cloned, since it ends
-once.
+Every public type but `Wal` has the lawful `Eq`, `Ord`, and `Hash`.
 
 ## Assumptions and limits
 
-- **One process, one `Wal`.** SQLite finds the frame of a page through an index in shared memory. Here that index is in
-  the memory of the `Wal`, which is what SQLite does under `PRAGMA locking_mode = EXCLUSIVE`. So the caller takes the
-  exclusive lock on the database file before `open`, keeps it until after `close` or the drop, and thereby keeps out
-  every program with the C library. This package takes no lock itself.
-- **Several connections in one process** can share a log: they share one `Wal` behind one lock, such as a mutex, one of
-  them or a common owner holds the exclusive lock on the file, and each has a `WalTransaction` of its own. Readers do
-  not wait for the writer. `Busy` tells the second one that wants to write to wait, and `Stale` tells a transaction that
-  began before the last commit to begin again before it writes. No package here does so yet.
+- **The caller locks the database file.** It holds the shared lock from before `open` until after the drop. Whoever gets
+  the exclusive lock knows that nobody else has the log, and may `close` it. This package takes the locks of the index
+  alone, and `close` does not ask for the one on the file.
+- **A connection that has the database for itself** gives `SharedMemory::open_private()` and holds the exclusive lock
+  from before `open` until after the drop. There is no `<database>-shm` then, as in SQLite under `PRAGMA locking_mode =
+  EXCLUSIVE`.
+- **What programs may share a log** is what the README of `sqlite_vfs` says of `SharedMemory`: a local file system of
+  Linux, and never this package and the C library in one process.
+- **A reader holds checkpoints back.** Nothing it may still ask the database file for is copied over, and the log
+  starts anew only once nobody reads it, so a transaction that never ends lets the log grow. A writer counts as a reader
+  from its begin on, until `end_read`.
+- **Files that can only be read.** With an index that somebody else keeps, such a connection reads like any other. Where
+  nobody keeps it, it reads the log from its start by itself. Its lock then keeps every checkpoint back.
 - **What a crash leaves.** A commit counts once its last frame is in the file whole. A torn frame, a wrong checksum, and
-  a frame of an older log end the log there, as in SQLite. A crash of the program loses no commit. A power loss loses
-  none with `WalSync::Commits`; with `Checkpoints` it may take back the newest ones, each as a whole; with `Never` it
-  may damage the database.
-- **The level may change from one call to the next.** The first `begin_write`, `checkpoint`, or `close` above `Never`,
+  a frame of an older log end the log there, as in SQLite. A crash of a program loses no commit, and the others go on:
+  the next one that needs it takes out what the program left. A power loss loses none with `WalSync::Commits`; with
+  `Checkpoints` it may take back the newest ones, each as a whole; with `Never` it may damage the database.
+- **The level may change from one call to the next.** The first `prepare_pages`, `checkpoint`, or `close` above `Never`,
   also behind an `open`, makes the log and then the database file durable. So from its `Ok` on, no power loss takes back
-  or damages what was written before it, whatever level wrote that, until something is written with `Never` again.
+  or damages what was written before it, whatever level wrote that, until something is written with `Never` again. A
+  connection knows its own level alone: what another one writes with `Never` beside it can damage the database of both.
 - **A write that failed ends the writing.** The log may then hold a part of a page, which a commit would make valid. So
-  once an `append` failed to write a page, `append` and `commit` answer `NotWriting` until `roll_back` or `end`, as
-  after a `commit` that failed.
+  once an `append` failed to write a page, `append` and `commit` answer `NoTransaction` until `roll_back` or `end_read`,
+  as after a `commit` that failed.
 - **A commit that failed can be undone.** `roll_back` cuts its frames out of the file, where SQLite leaves them, because
   a crash would else bring back a transaction the caller was told is undone. Where that fails too, drop the `Wal`: the
-  next `open` tells whether the commit counts.
-- **What a crash took back stays gone.** Before the first frame after an `open`, the file is cut behind the last commit.
-  SQLite leaves what is there, and a transaction that writes the same bytes as the first lost frame then makes the lost
-  ones behind it valid again.
+  next begin tells whether the commit counts.
+- **What a crash took back stays gone.** Before the first frame of a transaction the file is cut behind the last commit
+  where a frame of this log stands there, and where anything does the first time a connection writes. SQLite leaves what
+  is there, and a transaction that writes the same bytes as the first lost frame then makes the lost ones behind it valid
+  again.
 - **`close` makes the deletion of the log durable**, unless `sync` is `Never`. SQLite does not. An old log that comes
   back after a power loss would be played over newer pages.
 - No savepoints: the caller keeps the older images and appends them again. A page a transaction wrote twice is in the
   log once.
-- The automatic checkpoint is up to the caller, who knows when a commit is over: `frame_count` against 1000 is the rule
-  of SQLite.
-- The index takes a few dozen bytes of memory for each frame, so the size of the file bounds it.
+- The automatic checkpoint is up to the caller, who knows when a transaction is over: `frame_count` against 1000 is the
+  rule of SQLite.
+- Each connection keeps the page of each frame in memory, a few dozen bytes for each, so the size of the file bounds it.
 - A log that gives the database many more pages than the file and the log hold is `WalFault::PageCount` at the
   checkpoint, as in SQLite, and also at `last_page`, before a caller takes the number as a bound for its memory.
 - A write of a frame is assumed to leave its neighbours whole on a power loss, as the README of `sqlite_vfs` says.
