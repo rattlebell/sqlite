@@ -1,0 +1,142 @@
+//! Queries over virtual tables: what a module is asked and told, and what is left for the statement to do. The rows and
+//! the plans of `json_each` and of tables of FTS5 beside those of sqlite3 are topics of the comparison with that.
+
+mod corpus;
+mod shelf;
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::TextEncoding;
+use rattlebell__sqlite_functions::{ArgumentCount, FunctionDefinition, Origin};
+use rattlebell__sqlite_vm::CallError;
+use sqlite_test_support::corpus::{answers_of, shown_rows};
+use sqlite_vm_tests::journal::Journal;
+use sqlite_vm_tests::support::{integers, text};
+
+use super::support::{empty_connection, joined, FailureStage, PlannedConnection, SharedModule};
+use corpus::ANSWERS;
+use shelf::shelf_with;
+
+pub fn run() {
+    check_answers();
+    check_failures();
+    check_bound_of_questions();
+    finds_a_way_that_needs_another_source();
+}
+
+/// A connection with the tables that the corpus speaks of, and the journal that they write.
+fn connection_with_shelves() -> (PlannedConnection, Journal) {
+    let (mut connection, journal) = (PlannedConnection::in_memory(TextEncoding::Utf8), Journal::default());
+    let shelf: SharedModule = Arc::new(shelf_with(&journal));
+    connection.add_modules([shelf]);
+    let near = FunctionDefinition::scalar("near", ArgumentCount::Exactly(2), |_| Ok(text("plain").into())).unwrap();
+    connection.schema().functions().register(Origin::Application, near);
+    connection.rows(
+        "CREATE VIRTUAL TABLE plain USING shelf;
+        CREATE VIRTUAL TABLE eq USING shelf(take=eq is isnull, text=abc);
+        CREATE VIRTUAL TABLE omits USING shelf(
+            take=eq lt le gt ge ne like glob match isnot isnotnull near regexp is isnull, omit);
+        CREATE VIRTUAL TABLE lists USING shelf(take=eq, list);
+        CREATE VIRTUAL TABLE blind USING shelf(take=eq, list, omit);
+        CREATE VIRTUAL TABLE limited USING shelf(take=eq limit offset, omit, ordered);
+        CREATE VIRTUAL TABLE counted USING shelf(take=eq limit offset, ordered);
+        CREATE VIRTUAL TABLE sorted USING shelf(ordered);
+        CREATE VIRTUAL TABLE one USING shelf(take=eq, unique);
+        CREATE VIRTUAL TABLE keyed USING shelf(keyed, take=eq);
+        CREATE VIRTUAL TABLE needing USING shelf(take=eq, needs, omit);
+        CREATE VIRTUAL TABLE dear USING shelf(take=eq limit offset, list, dear);
+        CREATE VIRTUAL TABLE closed USING shelf(closed);
+        CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+        INSERT INTO t VALUES (1, 'a'), (2, 'b'), (9, NULL)",
+    );
+    journal.take_calls();
+    (connection, journal)
+}
+
+/// Each block has a statement, and below it the questions that its plan asks, the lines of the plan, the scans, and
+/// behind `=` the rows or behind `!` the failure.
+fn check_answers() {
+    let (mut connection, journal) = connection_with_shelves();
+    let mut differences = Vec::new();
+    for (statement, expected) in answers_of(ANSWERS) {
+        let answer = answer_to(&mut connection, &journal, statement);
+        if answer != expected {
+            differences.push(format!("{}\n{}\nin place of\n{}", statement, answer.join("\n"), expected.join("\n")));
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n\n"));
+}
+
+fn answer_to(connection: &mut PlannedConnection, journal: &Journal, statement: &str) -> Vec<String> {
+    let plan = connection.plan_of(statement);
+    let mut lines = journal.take_calls();
+    lines.extend(plan);
+    let answer = connection.run(statement);
+    lines.extend(journal.take_calls().into_iter().filter(|line| !line.contains(" ask:")));
+    if !answer.rows.is_empty() {
+        lines.push(format!("= {}", shown_rows(&answer.rows).join(", ")));
+    }
+    if let Some((_, failure)) = answer.failure {
+        lines.push(format!("! {}", failure.message));
+    }
+    lines
+}
+
+/// Statements without a plan, and a table that fails.
+fn check_failures() {
+    let (mut connection, journal) = connection_with_shelves();
+    for (statement, message) in [
+        // Each of the two needs a row of the other.
+        ("SELECT 1 FROM needing AS x, needing AS y WHERE x.low = y.number AND y.low = x.number", "no query solution"),
+        ("SELECT 1 FROM t, closed", "the shelf is closed"),
+        ("SELECT number FROM plain INDEXED BY x", "no such index: x"),
+        ("SELECT number FROM plain(5, 6)", "too many arguments on plain() - max 1"),
+    ] {
+        let expected = (FailureStage::Preparing, message.to_string());
+        assert_eq!(connection.failure(statement), expected, "{}", statement);
+    }
+    journal.plan("eq filter 1:abc 2", |_| Err(CallError::failed("the shelf is empty")));
+    let answer = connection.run("SELECT a FROM t LEFT JOIN eq ON number = a");
+    assert_eq!(answer.rows, integers([1]));
+    assert_eq!(answer.failure.unwrap().1.message, "the shelf is empty");
+}
+
+/// Each set of sources that a condition reads makes a question with all the conditions in it. Once these are too many,
+/// a last question asks for the rows without any of them.
+fn check_bound_of_questions() {
+    let (connection, journal) = connection_with_shelves();
+    // Without another table all can stand in front of, the first question and the last one come on top.
+    for (condition_count, question_count) in [(998, 1_000), (1_100, 1_000_000 / 1_101 + 1)] {
+        let (sources, filter) =
+            over_twenty_sources(condition_count, |[a, b, c]| format!("number < t{}.a + t{}.a + t{}.a", a, b, c));
+        let plan = connection.plan_of(&format!("SELECT 1 FROM {}, omits WHERE {}", sources, filter));
+        assert_eq!(plan.len(), 21);
+        let questions = journal.take_calls();
+        assert_eq!(questions.len(), question_count);
+        assert_eq!(questions.last().unwrap().matches(" off").count(), condition_count);
+    }
+}
+
+/// The conditions over `i` use up the questions that both have together. The rows of `j` need a value of another
+/// source all the same, so the one plan without any source is not enough for it.
+fn finds_a_way_that_needs_another_source() {
+    let mut connection = empty_connection();
+    connection.add_modules(rattlebell__sqlite_json::modules());
+    connection.create(&["CREATE TABLE t(a)"]);
+    connection.rows("INSERT INTO t VALUES ('[1]')");
+    let (sources, filter) =
+        over_twenty_sources(1_100, |[a, b, c]| format!("i.key < t{}.a || t{}.a || t{}.a", a, b, c));
+    let query = format!(
+        "SELECT i.value + j.value FROM {}, json_each(t19.a) AS i, json_each(t0.a) AS j WHERE {}",
+        sources, filter,
+    );
+    assert_eq!(connection.rows(&query), integers([2]));
+}
+
+/// Twenty sources over t, and this many conditions, each over three of them.
+fn over_twenty_sources(condition_count: usize, condition: impl Fn([usize; 3]) -> String) -> (String, String) {
+    let sources: Vec<String> = (0..20).map(|number| format!("t AS t{}", number)).collect();
+    let triples = (0..20).flat_map(|a| (0..a).flat_map(move |b| (0..b).map(move |c| [a, b, c])));
+    let conditions: Vec<String> = triples.map(condition).collect();
+    (sources.join(", "), joined(condition_count, "AND", |number| conditions[number].clone()))
+}

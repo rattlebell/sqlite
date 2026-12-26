@@ -63,6 +63,7 @@ const coreModulePath = 'packages/sqlite_pager/src/core.rt';
 const coreFolderModulePath = 'packages/sqlite_pager/src/core/mod.rt';
 const plannerRootPath = 'packages/sqlite_planner/src/lib.rt';
 const plannerAccessPath = 'packages/sqlite_planner/src/access/terms.rt';
+const plannerChoosePath = 'packages/sqlite_planner/src/choose/select.rt';
 const plannerPlanModulePath = 'packages/sqlite_planner/src/plan.rt';
 const plannerPlanPath = 'packages/sqlite_planner/src/plan/loops.rt';
 const plannerWritePath = 'packages/sqlite_planner/src/write/loops.rt';
@@ -154,6 +155,10 @@ describe('findRuleBreaches of a source file', () =>
       { name: 'one by its full path', text: 'struct A(\nrattlebell__sqlite_vm::Program);', line: 2 },
       { name: 'a longer name than one allowed', text: 'use rattlebell__sqlite_vm::Comparisons;', line: 1 },
     ].map((testCase) => ({ ...testCase, path: plannerPlanPath, rule: 'rule 7' })),
+    ...[
+      { name: 'the question to a virtual table outside of access', text: 'use rattlebell__sqlite_vm::IndexQuestion;' },
+      { name: 'its handle in a choice', text: 'use rattlebell__sqlite_vm::{Affinity, VirtualTable};' },
+    ].map((testCase) => ({ ...testCase, path: plannerChoosePath, rule: 'rule 7', line: 1 })),
     { name: 'an unknown module', path: plannerUnknownPath, text: 'use crate::error::A;', rule: 'rule 7', line: 1 },
     { name: 'a wrong edge in core', path: searchSettingsPath, text: 'use crate::core::query::A;', rule: 'rule 7', line: 1 },
     { name: 'a list of core modules', path: searchQueryPath, text: 'use crate::core::{store::A};', rule: 'rule 7', line: 1 },
@@ -234,6 +239,11 @@ describe('findRuleBreaches of a source file', () =>
       name: 'the values of the machine in a plan',
       path: plannerPlanPath,
       text: 'use rattlebell__sqlite_vm::{\n  cast,\n  Affinity,\n};\nfn a(b: rattlebell__sqlite_vm::Comparison) {}',
+    },
+    {
+      name: 'the question to a virtual table in the choice of a way',
+      path: plannerAccessPath,
+      text: 'use rattlebell__sqlite_vm::{IndexConstraint, IndexQuestion, PlanAnswer, VirtualTable};',
     },
     {
       name: 'an instruction in the writer of the planner',

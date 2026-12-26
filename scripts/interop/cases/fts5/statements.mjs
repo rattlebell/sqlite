@@ -161,6 +161,75 @@ const topics = [
     tables: ['ft'],
   },
   {
+    name: 'changes by the columns of a row',
+    setup: plainTable,
+    statements: [
+      ...['UPDATE ft SET a = b', 'UPDATE ft SET a = b, b = a || rowid WHERE rowid < 3'],
+      'UPDATE ft SET rowid = rowid + 20, c = "a" WHERE rowid IN (1, 2)',
+      ...["DELETE FROM ft WHERE a = 'TWO TWO' COLLATE NOCASE", "DELETE FROM ft WHERE a = 'TWO ' || ('TWO' COLLATE NOCASE)"],
+      ...["DELETE FROM ft WHERE c = CAST('5' AS INTEGER)", 'DELETE FROM ft WHERE a = "b"', 'DELETE FROM ft WHERE b IS NOT TRUE'],
+    ],
+    tables: ['ft'],
+  },
+  {
+    // FTS5 writes out what waits at a savepoint, which a change of one row by its rowid goes without. changes() behind
+    // the COMMIT tells which of the two it was where the change finds no row. The runner of the package takes a savepoint
+    // also for a condition beside the rowid, unlike SQLite, so an INSERT stands behind each of those, which hides it.
+    name: 'changes with and without a savepoint within a transaction',
+    setup: plainTable,
+    statements: [
+      ...['rowid = 99', "rowid = '99'", 'rowid IN (98, 99)', 'rowid = b', "a = 'nothing'"].flatMap((condition, i) => [
+        ...['BEGIN', `INSERT INTO ft(rowid, a) VALUES(${50 + i}, 'waits')`, `DELETE FROM ft WHERE ${condition}`, 'COMMIT'],
+        ...['BEGIN', `INSERT INTO ft(rowid, a) VALUES(${60 + i}, 'waits')`, `UPDATE ft SET b = 'new' WHERE ${condition}`, 'COMMIT'],
+      ]),
+      ...['rowid = 1', "rowid = 1 AND a = 'one two three'", 'rowid = b', 'rowid = 1 AND rowid IN (1, 2)', 'rowid IN (1, 9)', "ft MATCH 'one' AND rowid = 1"]
+        .flatMap((condition, i) => [
+          ...['BEGIN', `INSERT INTO ft(rowid, a) VALUES(${30 + i}, 'waits')`, `UPDATE ft SET b = 'changed ${i}' WHERE ${condition}`],
+          ...[`INSERT INTO ft(rowid, a) VALUES(${40 + i}, 'waits too')`, 'COMMIT'],
+        ]),
+    ],
+    tables: ['ft'],
+  },
+  {
+    name: 'joins, limits, and groups',
+    setup: [
+      ...plainTable,
+      'CREATE TABLE src(id INTEGER PRIMARY KEY, word TEXT, note)',
+      "INSERT INTO src VALUES (-3, 'one', 1), (1, 'two', 2), (2, 'nope', NULL), (7, 'one OR runs', 3), (8, NULL, 4)",
+      'CREATE VIRTUAL TABLE words USING fts5vocab(ft, row)',
+    ],
+    statements: [
+      ...['LIMIT 2', 'LIMIT 1 OFFSET 1', 'ORDER BY rowid DESC LIMIT 2', 'ORDER BY rank LIMIT 1', 'ORDER BY rank, rowid LIMIT 2']
+        .map((rest) => `SELECT rowid, rank FROM ft WHERE ft MATCH 'one OR two' ${rest}`),
+      ...["rowid IN (1, 2, 1, 9)", "ft MATCH 'one' AND rowid IN (-3, 1)", "ft MATCH 'one' AND rowid <> 1", 'rowid BETWEEN -3 AND 1']
+        .map((filter) => `SELECT rowid, a FROM ft WHERE ${filter} ORDER BY +rowid`),
+      ...["rowid = 1 OR rowid = 2", "ft MATCH 'one' OR rowid = 2", "a = 'last' OR c = 5"]
+        .map((filter) => `SELECT rowid, a FROM ft WHERE ${filter}`),
+      ...["DISTINCT c", 'count(*)', 'min(rowid), max(rowid)', 'max(length(a)), b', "c, count(*)"]
+        .map((outputs) => `SELECT ${outputs} FROM ft${outputs === 'c, count(*)' ? ' GROUP BY c' : ''}`),
+      "SELECT count(*), min(rowid) FROM ft WHERE ft MATCH 'one'",
+      "SELECT word, ft.rowid FROM src, ft WHERE ft MATCH 'one' AND id = ft.rowid",
+      'SELECT id, ft.rowid, a FROM src JOIN ft ON ft.rowid = id ORDER BY id',
+      'SELECT id, ft.rowid FROM src LEFT JOIN ft ON ft.rowid = id ORDER BY id',
+      'SELECT id, ft.rowid FROM src RIGHT JOIN ft ON ft.rowid = id ORDER BY ft.rowid',
+      'SELECT id, ft.rowid FROM src FULL JOIN ft ON ft.rowid = id ORDER BY id, ft.rowid',
+      'SELECT id, f.rowid, f.rank FROM src JOIN ft AS f ON f.ft MATCH src.word WHERE word NOTNULL ORDER BY id, f.rowid',
+      'SELECT id, f.rowid FROM src, ft(src.word) AS f WHERE word NOTNULL ORDER BY id, f.rowid',
+      "SELECT id, highlight(ft, 0, '[', ']'), bm25(ft) FROM ft, src WHERE ft MATCH 'one' AND id < 2 ORDER BY id, ft.rowid",
+      "SELECT x.rowid, y.rowid FROM ft AS x, ft AS y WHERE x.ft MATCH 'one' AND y.ft MATCH 'two' ORDER BY 1, 2",
+      'SELECT term, doc, id FROM words, src WHERE term = word ORDER BY term, id',
+      "SELECT term, ft.rowid FROM words, ft WHERE term < 'h' AND ft.ft MATCH term ORDER BY term, ft.rowid",
+      "SELECT highlight(ft, 0, '[', ']') || '!' FROM ft WHERE ft MATCH 'one' ORDER BY highlight(ft, 0, '(', ')')",
+      "SELECT rowid FROM ft WHERE a MATCH 'one' AND b MATCH 'two' AND length(a) > 3",
+      "SELECT rowid FROM ft WHERE NOT ft MATCH 'one'",
+      "SELECT rowid FROM ft WHERE ft MATCH 'one' IS NOT NULL",
+      "INSERT INTO src(word, note) SELECT a, rowid FROM ft WHERE ft MATCH 'two' ORDER BY rowid",
+      "UPDATE src SET note = ft.a FROM ft WHERE ft MATCH 'one' AND ft.rowid = id",
+      'SELECT * FROM src',
+    ],
+    tables: ['ft'],
+  },
+  {
     name: 'the vocabulary',
     setup: [
       ...['', ', detail=column', ', detail=none', ', tokendata=1'].flatMap((detail, i) => [
@@ -182,6 +251,65 @@ const topics = [
       ...['CREATE VIRTUAL TABLE v USING fts5vocab(main, t0, row)', 'DROP TABLE v0_row'],
     ],
     tables: ['t0', 't1', 't2', 't3'],
+  },
+  {
+    // What stands in ON keeps no row of the left side from coming out, so it is not for a module there.
+    name: 'conditions of outer joins',
+    setup: [
+      ...['CREATE VIRTUAL TABLE tri USING fts5(a, tokenize=trigram)', "INSERT INTO tri VALUES('xabcx'), ('zzzz')"],
+      ...['CREATE VIRTUAL TABLE ft USING fts5(a)', "INSERT INTO ft VALUES('one'), ('two')"],
+      ...['CREATE TABLE src(id INTEGER PRIMARY KEY)', 'INSERT INTO src VALUES (1), (2)'],
+    ],
+    statements: ['LEFT', 'RIGHT', 'FULL'].flatMap((join) => [
+      ...[
+        ...["a LIKE '%abc%'", "a GLOB '*abc*'", "a MATCH 'abc'", "tri MATCH 'abc'", 'tri.rowid <> 1'],
+        ...['tri.rowid IS NOT 1', 'a IS NOT NULL', "a LIKE '%abc%' AND id = 1", 'tri.rowid = 1', "a = 'xabcx'"],
+      ].flatMap((condition) => [
+        `SELECT tri.rowid, id FROM tri ${join} JOIN src ON ${condition} ORDER BY 1, 2`,
+        `SELECT tri.rowid, id FROM src ${join} JOIN tri ON ${condition} ORDER BY 1, 2`,
+      ]),
+      `SELECT ft.rowid, id FROM ft ${join} JOIN src ON ft MATCH 'one' ORDER BY 1, 2`,
+      `SELECT ft.rowid, id FROM src ${join} JOIN ft ON ft MATCH 'one' ORDER BY 1, 2`,
+      `SELECT ft.rowid, id FROM ft ${join} JOIN src ON id = ft.rowid WHERE ft MATCH 'one' ORDER BY 1, 2`,
+    ]),
+    tables: ['tri', 'ft'],
+  },
+  {
+    name: 'functions of a table beside aggregates',
+    setup: [...plainTable, 'CREATE TABLE src(id INTEGER PRIMARY KEY)', 'INSERT INTO src VALUES (1), (2)'],
+    statements: [
+      ...[
+        ...['max(bm25(ft))', "group_concat(highlight(ft, 0, '[', ']'))", 'count(*) FILTER (WHERE bm25(ft) < 0)'],
+        ...["count(DISTINCT highlight(ft, 0, '[', ']'))", "group_concat(a, ',' ORDER BY bm25(ft))", 'max(a), bm25(ft)'],
+        ...["max(a LIKE 'o%')", "count(*), highlight(ft, 0, '[', ']')", 'DISTINCT bm25(ft) < 0'],
+      ].flatMap((outputs) => ['', ' GROUP BY rowid', ' GROUP BY a'].map(
+        (rest) => `SELECT ${outputs} FROM ft WHERE ft MATCH 'one'${rest}`,
+      )),
+      ...[
+        ...['GROUP BY rowid, bm25(ft) < 0', 'GROUP BY rowid ORDER BY bm25(ft)', 'HAVING bm25(ft) < 0'],
+        ...["AND highlight(ft, 0, '[', ']') > 'a'", "GROUP BY highlight(ft, 0, '[', ']')"],
+        "GROUP BY highlight(ft, 0, '[', ']') HAVING highlight(ft, 0, '[', ']') > 'a'",
+      ].map((rest) => `SELECT count(*) FROM ft WHERE ft MATCH 'one' ${rest}`),
+      ...['bm25(ft)', "highlight(ft, 0, '[', ']')"].map(
+        (value) => `SELECT max(${value}) FROM ft WHERE ft MATCH 'one' GROUP BY highlight(ft, 0, '[', ']')`,
+      ),
+      "SELECT id, max(bm25(ft)) FROM src, ft WHERE ft MATCH 'one' GROUP BY id",
+    ],
+    tables: ['ft'],
+  },
+  {
+    name: 'the vocabulary without equal rows',
+    setup: [
+      ...plainTable,
+      ...['row', 'col', 'instance'].map((kind) => `CREATE VIRTUAL TABLE of_${kind} USING fts5vocab(ft, ${kind})`),
+    ],
+    statements: [
+      ...['term FROM of_row', 'term, doc FROM of_row', 'doc FROM of_row', "term FROM of_col WHERE col = 'a'"],
+      ...['term FROM of_col', 'term, col FROM of_col', 'doc, term FROM of_instance'],
+      ...['term, doc, col, offset FROM of_instance', 'term FROM of_row ORDER BY term DESC'],
+      'x.term FROM of_row AS x, of_row AS y WHERE y.term = x.term',
+    ].map((rest) => `SELECT DISTINCT ${rest}`),
+    tables: ['ft'],
   },
 ];
 

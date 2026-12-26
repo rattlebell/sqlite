@@ -1,0 +1,461 @@
+#![dialect(Rust)]
+
+//! The ways to the rows of a virtual table, whose module is asked what each set of constraints is worth to it.
+//! `whereLoopAddVirtual` with `allocateIndexInfo` and `whereLoopAddVirtualOne` in `where.c`.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{
+    BoundCollation, BoundColumn, BoundExpression, BoundExpressionKind, IndexValue, RowField, RowReference,
+};
+use rattlebell__sqlite_vm::{
+    Affinity, Comparison, ConstraintOperator, ConstraintSubject, IndexConstraint, IndexQuestion, OrderTerm,
+    PlanAnswer, RowsWanted, UsedColumns, VirtualTable,
+};
+
+use crate::access::candidates::coverage::read_columns;
+use crate::access::candidates::search::SourceSearch;
+use crate::access::candidates::{Approach, Candidate, SearchEnd};
+use crate::access::terms::analysis::asks_for_equal_rows;
+use crate::access::terms::scan::rule_of;
+use crate::access::terms::{Operator, Term};
+use crate::access::virtual_table::argument_columns;
+use crate::access::{LoopPurpose, OrderUse, WantedTerm};
+use crate::cost::estimate::LogEstimate;
+use crate::error::PlanErrorKind;
+use crate::expression::constant::Constant;
+use crate::expression::default::default_value;
+use crate::expression::definition::{column_of, own_collation};
+use crate::expression::sources::SourceSet;
+
+/// How many constraints, and how many arguments, SQLite can note as ones that nobody has to check any more. `omitMask`
+/// in `whereInt.h`.
+const MOST_UNCHECKED: usize = 16;
+
+/// How many bytes of the values in a question count as much as one constraint.
+const BYTES_OF_ONE_TERM: usize = 1_024;
+
+/// The plan of a module that a way goes by. `u.vtab` of `WhereLoop` in `whereInt.h`.
+#[derive(Debug, core::cmp::PartialEq, core::cmp::Eq)]
+pub(crate) struct VirtualWay {
+    pub(crate) arguments: Vec<WayArgument>,
+    /// `idxNum` and `idxStr`.
+    pub(crate) number: i32,
+    pub(crate) text: Option<String>,
+    /// Whether the rows come in the whole order that is wanted. `isOrdered`.
+    pub(crate) is_ordered: bool,
+}
+
+/// A value that the module gets once the loop begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct WayArgument {
+    pub(crate) condition: AskedCondition,
+    /// Whether the module sees to the condition, so that nobody checks a row for it or counts an OFFSET down. `omit`.
+    pub(crate) is_seen_to: bool,
+    /// Whether the module gets the whole list of an IN at once.
+    pub(crate) takes_list: bool,
+}
+
+/// What a module is told of its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum AskedCondition {
+    /// The term at this place.
+    Term(usize),
+    Limit,
+    Offset,
+}
+
+/// A condition of a question, with what the search has to know of it.
+#[derive(Debug, Clone, Copy)]
+struct AskedConstraint {
+    condition: AskedCondition,
+    /// The sources that its other side reads.
+    needs: SourceSet,
+    is_list: bool,
+    /// Whether it says less than its term, which is checked all the same.
+    is_weaker: bool,
+}
+
+/// What a virtual table is asked, over and over with other constraints that it may use.
+struct Inquiry<'t> {
+    table: &'t VirtualTable,
+    question: IndexQuestion,
+    /// What the search knows of each constraint of the question.
+    asked: Vec<AskedConstraint>,
+    /// What it counts to ask once.
+    size: usize,
+}
+
+impl Inquiry<'_> {
+    fn new(table: &VirtualTable, question: IndexQuestion, asked: Vec<AskedConstraint>) -> Inquiry<'_> {
+        let bytes = question.constraints.iter().map(|constraint| match &constraint.right_side {
+            Some(Value::Text(bytes) | Value::Blob(bytes)) => bytes.len(),
+            _ => 0,
+        });
+        let size = 1 + asked.len() + bytes.sum::<usize>() / BYTES_OF_ONE_TERM;
+        Inquiry { table, question, asked, size }
+    }
+}
+
+/// Which constraints a module may use for one plan.
+#[derive(Debug, Clone, Copy)]
+struct Pass {
+    /// The sources that have a row.
+    usable: SourceSet,
+    allows_lists: bool,
+    allows_limit: bool,
+}
+
+/// What a plan rests on.
+#[derive(Debug, Clone, Copy, Default)]
+struct PassOutcome {
+    /// The sources that it needs beside those of every way.
+    needs: SourceSet,
+    /// Whether it goes through a list of IN value by value.
+    takes_single_values: bool,
+    /// Whether the module has to be asked again without LIMIT.
+    asks_without_limit: bool,
+}
+
+impl PassOutcome {
+    /// Whether the plan can begin whatever stands around it. `seenZero`.
+    fn is_free(self) -> bool {
+        self.needs.is_empty()
+    }
+
+    /// The same for one that goes through no list. `seenZeroNoIN`.
+    fn is_free_and_plain(self) -> bool {
+        self.is_free() && !self.takes_single_values
+    }
+}
+
+impl AskedCondition {
+    /// The place of the term.
+    pub(crate) fn term(self) -> Option<usize> {
+        match self {
+            AskedCondition::Term(place) => Some(place),
+            AskedCondition::Limit | AskedCondition::Offset => None,
+        }
+    }
+}
+
+impl SourceSearch<'_> {
+    /// The ways by the plans of the table.
+    pub(crate) fn add_virtual(&mut self, table: &VirtualTable) -> Result<(), SearchEnd> {
+        let (question, asked) = self.question();
+        let mut inquiry = Inquiry::new(table, question, asked);
+        let best = self.add_best_plan(&mut inquiry);
+        let has_best = best.is_ok();
+        match best.and_then(|best| self.add_plans_beside(best, &mut inquiry)) {
+            // It has no scan to fall back on, unlike a stored table, so further questions see to its rows: one that a
+            // table which cannot do without the row of another source has a plan for, and one for every other table.
+            Err(SearchEnd::LimitReached) if self.side_costs.is_none() => {
+                let alone = Pass { usable: self.limits.needs, allows_lists: false, allows_limit: false };
+                if !has_best {
+                    self.add_plan(&mut inquiry, Pass { usable: SourceSet::ALL, ..alone })?;
+                }
+                self.add_plan(&mut inquiry, alone).map(|_| ())
+            }
+            added => added,
+        }
+    }
+
+    /// Asks for a plan with every constraint, whatever sources it needs.
+    fn add_best_plan(&mut self, inquiry: &mut Inquiry<'_>) -> Result<PassOutcome, SearchEnd> {
+        let all = Pass { usable: SourceSet::ALL, allows_lists: true, allows_limit: true };
+        let best = self.ask(inquiry, all)?;
+        if best.asks_without_limit { self.ask(inquiry, Pass { allows_limit: false, ..all }) } else { Ok(best) }
+    }
+
+    /// Asks for a plan with each smaller set of constraints that can make a difference beside the best plan. Without a
+    /// plan that needs no other source the table could not stand outside of all others.
+    fn add_plans_beside(&mut self, best: PassOutcome, inquiry: &mut Inquiry<'_>) -> Result<(), SearchEnd> {
+        if best.is_free_and_plain() {
+            return Ok(());
+        }
+        let own_needs = self.limits.needs;
+        let mut each_needs: Vec<SourceSet> = inquiry.asked.iter().map(|asked| asked.needs.without(own_needs)).collect();
+        each_needs.sort();
+        each_needs.dedup();
+        let mut ask = |pass: Pass| self.ask(inquiry, pass);
+        let all = Pass { usable: SourceSet::ALL, allows_lists: true, allows_limit: false };
+        let (mut is_free, mut is_free_and_plain) = (false, false);
+        let mut without_lists = PassOutcome::default();
+        if best.takes_single_values {
+            without_lists = ask(Pass { allows_lists: false, ..all })?;
+            is_free = without_lists.is_free();
+            is_free_and_plain = is_free;
+        }
+        for needs in each_needs {
+            if needs.is_empty() || needs == best.needs || needs == without_lists.needs {
+                continue;
+            }
+            let outcome = ask(Pass { usable: needs.with(own_needs), ..all })?;
+            is_free |= outcome.is_free();
+            is_free_and_plain |= outcome.is_free_and_plain();
+        }
+        if !is_free {
+            let outcome = ask(Pass { usable: own_needs, ..all })?;
+            is_free_and_plain |= !outcome.takes_single_values;
+        }
+        if !is_free_and_plain {
+            ask(Pass { usable: own_needs, allows_lists: false, ..all })?;
+        }
+        Ok(())
+    }
+
+    /// Asks for one plan as `add_plan` does, unless too much was asked for the statement before.
+    fn ask(&mut self, inquiry: &mut Inquiry<'_>, pass: Pass) -> Result<PassOutcome, SearchEnd> {
+        if !self.terms.context.take_room(inquiry.size) {
+            return Err(SearchEnd::LimitReached);
+        }
+        self.add_plan(inquiry, pass)
+    }
+
+    /// Asks for one plan and takes the way in that it is.
+    fn add_plan(&mut self, inquiry: &mut Inquiry<'_>, pass: Pass) -> Result<PassOutcome, SearchEnd> {
+        let Inquiry { table, question, asked, .. } = inquiry;
+        for (constraint, asked) in question.constraints.iter_mut().zip(&*asked) {
+            constraint.is_usable = asked.needs.is_within(pass.usable)
+                && (pass.allows_lists || !asked.is_list)
+                && (pass.allows_limit || asked.condition.term().is_some());
+        }
+        let answer = table.best_index(question);
+        let plan = match answer.map_err(|error| SearchEnd::Failed(PlanErrorKind::Module(error).into()))? {
+            PlanAnswer::Plan(plan) => plan,
+            PlanAnswer::Unusable => return Ok(PassOutcome::default()),
+            PlanAnswer::AskWithoutLimit => {
+                return Ok(PassOutcome { asks_without_limit: true, ..PassOutcome::default() });
+            }
+        };
+        let plan = plan.plan();
+        let mut outcome = PassOutcome::default();
+        let mut arguments = Vec::with_capacity(plan.arguments.len());
+        for (place, argument) in plan.arguments.iter().enumerate() {
+            let used = asked.get(argument.constraint).ok_or(SearchEnd::Failed(PlanErrorKind::Inconsistent.into()))?;
+            outcome.needs = outcome.needs.with(used.needs);
+            outcome.takes_single_values |= used.is_list && !argument.takes_list;
+            // The OFFSET is no term, and SQLite notes it elsewhere.
+            let can_be_noted = place < MOST_UNCHECKED && argument.constraint < MOST_UNCHECKED && !used.is_weaker
+                || used.condition == AskedCondition::Offset;
+            arguments.push(WayArgument {
+                condition: used.condition,
+                is_seen_to: argument.is_checked && can_be_noted,
+                takes_list: argument.takes_list,
+            });
+        }
+        // The module knows nothing of an IN over rows, whose loop is around its rows all the same. That of any other IN
+        // `check_plan` of `sqlite_vm` has seen to.
+        let asks_for_part = arguments.iter().any(|argument| argument.condition.term().is_none());
+        if outcome.takes_single_values && asks_for_part {
+            return Ok(PassOutcome { asks_without_limit: true, ..PassOutcome::default() });
+        }
+        let way = VirtualWay {
+            arguments,
+            number: plan.number,
+            text: plan.text.clone(),
+            is_ordered: plan.is_ordered && !question.order.is_empty() && !outcome.takes_single_values,
+        };
+        let needs = self.limits.needs.with(outcome.needs);
+        let (run_cost, row_count) = (LogEstimate::of_real(plan.cost), LogEstimate::of(plan.rows as u64));
+        let approach = Approach::Virtual(Arc::new(way));
+        self.insert(Candidate {
+            sort_index: self.candidates.last_sort_index,
+            is_one_row: plan.has_one_row && !outcome.takes_single_values,
+            ..Candidate::whole(self.place, approach, needs, run_cost, row_count)
+        })?;
+        outcome.needs = needs.without(self.limits.needs);
+        Ok(outcome)
+    }
+
+    /// The question for the table, in which every constraint is still to be marked, with what the search knows of each.
+    /// `allocateIndexInfo`.
+    fn question(&self) -> (IndexQuestion, Vec<AskedConstraint>) {
+        let mut constraints = Vec::new();
+        let mut asked = Vec::new();
+        for (place, term) in self.terms.all_places() {
+            if let Some((constraint, known)) = self.constraint_of(place, term) {
+                constraints.push(constraint);
+                asked.push(known);
+            }
+        }
+        for (constraint, known) in self.limit_constraints() {
+            constraints.push(constraint);
+            asked.push(known);
+        }
+        let (order, rows_wanted) = self.order().unwrap_or((Vec::new(), RowsWanted::Ordered));
+        (IndexQuestion { constraints, order, used_columns: self.used_columns(), rows_wanted }, asked)
+    }
+
+    /// What a term says of a column of the table, if a loop over the table can go by it.
+    fn constraint_of(&self, place: usize, term: &Term) -> Option<(IndexConstraint, AskedConstraint)> {
+        let found = term.constraint.filter(|found| found.source == self.source.id)?;
+        let (operator, field) = (found.operator?, found.target?);
+        let is_out_of_reach = found.needs.overlaps(self.limits.kept_behind) || term.is_not_null;
+        if is_out_of_reach || !term.can_find_match((self.place, self.source)) {
+            return None;
+        }
+        let right = term.other_side();
+        // The first values of two rows can be the same where one row comes first.
+        let is_row = right.is_some_and(|right| right.value_count() > 1);
+        let operator_there = match operator {
+            Operator::Equal | Operator::In => ConstraintOperator::Compares(Comparison::Equal),
+            Operator::Is => ConstraintOperator::Compares(Comparison::Is),
+            Operator::IsNull => ConstraintOperator::IsNull,
+            Operator::Less if !is_row => ConstraintOperator::Compares(Comparison::Less),
+            Operator::Less | Operator::LessOrEqual => ConstraintOperator::Compares(Comparison::LessOrEqual),
+            Operator::Greater if !is_row => ConstraintOperator::Compares(Comparison::Greater),
+            Operator::Greater | Operator::GreaterOrEqual => ConstraintOperator::Compares(Comparison::GreaterOrEqual),
+            Operator::ForVirtual(operator) => operator,
+        };
+        let is_list = operator == Operator::In;
+        let subject = ConstraintSubject::Column {
+            column: place_of(field),
+            operator: operator_there,
+            collation: collation_of(term),
+            // One value of a row never comes with all others at once.
+            is_list: is_list && term.place_in_row.is_none(),
+        };
+        let encoding = self.terms.context.parameters.encoding;
+        let right_side = right.and_then(|right| default_value(right, Affinity::Blob, encoding));
+        let condition = AskedCondition::Term(place);
+        let known = AskedConstraint { condition, needs: found.needs, is_list, is_weaker: is_row };
+        Some((IndexConstraint { subject, is_usable: false, right_side }, known))
+    }
+
+    /// OFFSET and LIMIT, where each row of the table is one of the query once every constraint holds for it. SQLite adds
+    /// them to the terms of the statement, so that a question for the side of an OR has them too. There they only tell
+    /// what the side costs: the loop that is chosen for it in the end is for no query and has none.
+    /// `sqlite3WhereAddLimit` in `whereexpr.c`, and `allocateIndexInfo`.
+    fn limit_constraints(&self) -> Vec<(IndexConstraint, AskedConstraint)> {
+        let LoopPurpose::Query { limit: Some(limit), distinct: None, gathered: None, order_by, .. } = self.purpose
+        else {
+            return Vec::new();
+        };
+        let terms = self.terms.outermost().own;
+        let is_passed_on = |term: &Term| {
+            term.constraint.is_some_and(|found| found.source == self.source.id && found.needs.is_empty())
+        };
+        // A term that others stand for is not looked at itself.
+        let is_known = |term: &Term| {
+            let parent = || term.parent.and_then(|parent| terms.get(parent));
+            let is_split_row = !term.is_checked && term.comparison().is_some_and(asks_for_equal_rows);
+            term.child_count > 0
+                || is_split_row
+                || is_passed_on(term)
+                || parent().is_some_and(|parent| parent.child_count == 1 && is_passed_on(parent))
+        };
+        let is_plain = |wanted: &WantedTerm<'_>| {
+            column_of(wanted.value).is_some_and(|(source, _)| source == self.source.id)
+                && !wanted.order.has_nulls_apart()
+        };
+        // The module is not told of an order of too many terms, so it could stop at the wrong rows. SQLite passes the
+        // LIMIT on beside such an order all the same.
+        let is_alone = self.terms.context.sources.len() == 1 && self.purpose.weighs_order();
+        if !is_alone || !terms.iter().all(is_known) || !order_by.iter().all(is_plain) {
+            return Vec::new();
+        }
+        let parameters = self.terms.context.parameters;
+        let constraint = |subject, condition, value: &BoundExpression| {
+            let known = parameters.integer(value).filter(|value| *value >= 0);
+            let right_side = known.map(|value| Value::Integer(value.into()));
+            let asked = AskedConstraint { condition, needs: SourceSet::default(), is_list: false, is_weaker: false };
+            (IndexConstraint { subject, is_usable: false, right_side }, asked)
+        };
+        let offset = limit.offset.as_ref();
+        let offset = offset.map(|offset| constraint(ConstraintSubject::Offset, AskedCondition::Offset, offset));
+        let count = constraint(ConstraintSubject::Limit, AskedCondition::Limit, &limit.count);
+        offset.into_iter().chain([count]).collect()
+    }
+
+    /// The order that is asked of the table, with what it is for, or `None` where that is none of the table alone.
+    fn order(&self) -> Option<(Vec<OrderTerm>, RowsWanted)> {
+        let order_by = self.purpose.order_by();
+        if order_by.is_empty() {
+            return None;
+        }
+        let wanted = order_by.iter().filter(|wanted| Constant::of(wanted.value).is_none());
+        let order = wanted.map(|wanted| self.order_term(wanted)).collect::<Option<Vec<_>>>()?;
+        let is_distinct = matches!(self.purpose, LoopPurpose::Query { distinct: Some(_), .. });
+        let wants_sorted = self.purpose.wants_sorted();
+        let rows_wanted = match self.purpose.order_use() {
+            // A statement that reads the rowid gets to see which of the equal rows it has.
+            OrderUse::Distinction if !self.reads_rowid() => {
+                if wants_sorted { RowsWanted::DistinctInOrder } else { RowsWanted::Distinct }
+            }
+            OrderUse::Grouping if !wants_sorted => RowsWanted::Grouped,
+            OrderUse::Grouping => RowsWanted::Ordered,
+            _ if is_distinct => RowsWanted::DistinctInOrder,
+            _ => RowsWanted::Ordered,
+        };
+        Some((order, rows_wanted))
+    }
+
+    /// A column that rows are ordered by as the table has it.
+    fn order_term(&self, wanted: &WantedTerm<'_>) -> Option<OrderTerm> {
+        if wanted.order.has_nulls_apart() || wanted.is_argument {
+            return None;
+        }
+        let (value, is_collated) = match &wanted.value.kind {
+            BoundExpressionKind::Collate(value) => (&**value, true),
+            _ => (wanted.value, false),
+        };
+        let (_, field) = column_of(value).filter(|(source, _)| *source == self.source.id)?;
+        if let RowField::Column(column) = field {
+            let own = &self.source.table.columns.get(column.position())?.collation.name;
+            if is_collated && !own.eq_ignore_case(&wanted.order.collation.name) {
+                return None;
+            }
+        }
+        Some(OrderTerm { column: place_of(field), direction: wanted.order.direction })
+    }
+
+    /// Whether the statement names the rowid of the table. `rowidUsed` in `sqliteInt.h`.
+    fn reads_rowid(&self) -> bool {
+        let LoopPurpose::Query { results, order_by, .. } = self.purpose else { return false };
+        let rowid = BoundColumn { row: RowReference::Source(self.source.id), field: RowField::Rowid };
+        let expressions = results.iter().chain(order_by.iter().map(|wanted| wanted.value)).chain(self.terms.conditions);
+        let mut parts = expressions.flat_map(|expression| expression.descent().expressions());
+        parts.any(|(part, _)| matches!(&part.kind, BoundExpressionKind::Column(column) if *column == rowid))
+    }
+
+    /// The columns that the statement reads, with those of the key, which finds a row again.
+    fn used_columns(&self) -> UsedColumns {
+        let mut used = UsedColumns::default();
+        for column in read_columns(self.source).into_iter().chain(argument_columns(self.source)) {
+            used.insert(column.position());
+        }
+        let key = self.source.table.own_index().map(|own| &own.index.key);
+        for term in key.into_iter().flatten() {
+            if let IndexValue::Column(column) = &term.value {
+                used.insert(column.position());
+            }
+        }
+        used
+    }
+}
+
+fn place_of(field: RowField) -> Option<usize> {
+    match field {
+        RowField::Rowid => None,
+        RowField::Column(column) => Some(column.position()),
+    }
+}
+
+/// The name of what texts compare by in a term. `sqlite3_vtab_collation` in `where.c`.
+fn collation_of(term: &Term) -> String {
+    let own = match (term.operator(), &term.expression.kind) {
+        // SQLite has no left side there to take one from, not even for `<>`.
+        (Some(Operator::ForVirtual(_)), _) => BoundCollation::binary(),
+        (_, BoundExpressionKind::NullTest { operand, .. }) => own_collation(operand),
+        // Neither the query of an IN nor the values of its row but the first one count.
+        (_, BoundExpressionKind::In(membership)) => match &membership.operand.kind {
+            BoundExpressionKind::Row(values) => values.first().map_or_else(BoundCollation::binary, own_collation),
+            _ => own_collation(&membership.operand),
+        },
+        _ => rule_of(term).map_or_else(BoundCollation::binary, |rule| Arc::clone(&rule.collation)),
+    };
+    own.name.to_string()
+}

@@ -296,18 +296,29 @@ export const findCycleBreaches = (packageName, modules) =>
   ];
 };
 
-// What a file of sqlite_planner outside of write may name of sqlite_vm: values, and nothing a program is made of.
+// What each file of sqlite_planner outside of write may name of sqlite_vm: values, and nothing a program is made of.
 const plannerVmNames = [
   ...['Affinity', 'BinaryOperator', 'BuildError', 'Comparison', 'ConflictClause', 'ConflictResolution', 'DatabaseId'],
   ...['DatabaseUse', 'IntegrityScope', 'NumberExtent', 'StrictType', 'TransactionAction', 'UnaryOperator'],
   ...['apply_affinity', 'cast', 'parse_real'],
 ];
 
-// The name of sqlite_vm where no such name alone, or list of them, follows: another name, a glob, a path into a module,
-// or another name for the package.
-const buildOtherVmNamePattern = () =>
+// What one module may name beside them: access the question to a virtual table with its answer and its handle, error the
+// failure of a module, and plan the handle that a program gets.
+const plannerModuleVmNames = {
+  access: [
+    ...['ConstraintOperator', 'ConstraintSubject', 'IndexConstraint', 'IndexQuestion', 'OrderTerm', 'PlanAnswer'],
+    ...['RowsWanted', 'UsedColumns', 'VirtualTable'],
+  ],
+  error: ['CallError'],
+  plan: ['VirtualTable'],
+};
+
+// The name of sqlite_vm where none of these names alone, or a list of them, follows: another name, a glob, a path into
+// a module, or another name for the package.
+const buildOtherVmNamePattern = (vmNames) =>
 {
-  const name = `(?:${plannerVmNames.join('|')})\\b`;
+  const name = `(?:${vmNames.join('|')})\\b`;
 
   return new RegExp(
     `\\brattlebell__sqlite_vm\\b(?!\\s*::\\s*(?:${name}|\\{\\s*${name}(?:\\s*,\\s*${name})*\\s*,?\\s*\\}))`,
@@ -407,18 +418,23 @@ const sourceSearches = [
     pattern: /\b(?:Btree|Machine|Pager)\b/gu,
     formatFault: (typeName) => `a file of sqlite outside of engine names ${typeName}, which the engine alone holds`,
   },
+  ...Object.keys(packageModules.sqlite_planner).filter((modulePath) => modulePath !== 'write').map((modulePath) =>
   {
-    rule: 'rule 7',
-    isSearchedIn: (path) =>
-    {
-      const fileModule = findFileModule(path);
+    const vmNames = [...plannerVmNames, ...(plannerModuleVmNames[modulePath] ?? [])];
 
-      return fileModule?.packageName === 'sqlite_planner' && fileModule.path !== 'write';
-    },
-    pattern: buildOtherVmNamePattern(),
-    formatFault: (crateName) =>
-      `a file outside of write names more of ${crateName} than ${plannerVmNames.join(', ')}, each alone or in one list`,
-  },
+    return {
+      rule: 'rule 7',
+      isSearchedIn: (path) =>
+      {
+        const fileModule = findFileModule(path);
+
+        return fileModule?.packageName === 'sqlite_planner' && fileModule.path === modulePath;
+      },
+      pattern: buildOtherVmNamePattern(vmNames),
+      formatFault: (crateName) =>
+        `a file of ${modulePath} names more of ${crateName} than ${vmNames.join(', ')}, each alone or in one list`,
+    };
+  }),
 ];
 
 const rootPathPattern = /^packages\/(?<packageName>[^/]+)\/src\/lib\.rt$/u;

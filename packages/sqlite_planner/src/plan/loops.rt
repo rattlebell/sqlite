@@ -1,15 +1,16 @@
 #![dialect(Rust)]
 
 use std::fmt::Debug;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::PageNumber;
 use rattlebell__sqlite_schema::{
-    BoundExpression, BoundIndex, BoundSubquery, BoundTable, ColumnIndex, ComparisonRule, Index, IndexPosition,
-    IndexValue, RowField, SourceId, SourceName, Table,
+    BoundExpression, BoundInSet, BoundIndex, BoundSubquery, BoundTable, ColumnIndex, ComparisonRule, Index,
+    IndexPosition, IndexValue, RowField, SourceId, SourceName, Table,
 };
 use rattlebell__sqlite_syntax::Text;
-use rattlebell__sqlite_vm::{Affinity, DatabaseId};
+use rattlebell__sqlite_vm::{Affinity, DatabaseId, VirtualTable};
 
 use crate::expression::computed_row::ComputedRow;
 
@@ -77,6 +78,8 @@ pub(crate) struct LevelPlan<Q: QueryStage> {
     /// What the statement calls the source, or nothing for one that it does not name itself.
     pub(crate) name: SourceName,
     pub(crate) table: Arc<BoundTable>,
+    /// The virtual table that gives the rows, or `None` for a table with a tree.
+    pub(crate) virtual_table: Option<Arc<VirtualTable>>,
     pub(crate) path: AccessPath<Q>,
     /// Whether the loop goes from the last row to the first.
     pub(crate) is_backward: bool,
@@ -151,6 +154,37 @@ pub(crate) enum AccessPath<Q: QueryStage> {
     Index(Box<IndexPath<Q>>),
     /// The rows for each side of an OR one after the other, each row once. `WHERE_MULTI_OR`.
     Sides(SidesPath<Q>),
+    /// The rows that the module of a virtual table gives. `WHERE_VIRTUALTABLE`.
+    Virtual(VirtualPath<Q>),
+}
+
+/// The way to the rows of a virtual table, as its module has planned it.
+#[derive(Debug, Clone)]
+pub(crate) struct VirtualPath<Q> {
+    /// What the module gets back of its plan: `idxNum` and `idxStr`.
+    pub(crate) number: i32,
+    pub(crate) text: Option<String>,
+    /// The values that it asked for, in its order.
+    pub(crate) arguments: Vec<VirtualArgument<Q>>,
+    /// Whether it gives one row at most.
+    pub(crate) is_one_row: bool,
+}
+
+/// A value that a module gets once a loop begins.
+#[derive(Debug, Clone)]
+pub(crate) enum VirtualArgument<Q> {
+    Value(BoundExpression<Q>),
+    /// The first value of the row that a query gives. `codeExprOrVector`.
+    FirstOfRow(BoundExpression<Q>),
+    /// Each value of an IN but NULL, in a loop of its own around that over the rows. The `list` of an `OfRow` counts
+    /// the arguments. A row is held to the value where `checked` has what is to be equal to it, and how.
+    Each { value: KeyValue<Q>, checked: Option<(BoundExpression<Q>, ComparisonRule)> },
+    /// All values of an IN together. `sqlite3_vtab_in`.
+    Whole { set: BoundInSet<Q>, rule: ComparisonRule },
+    /// How many rows LIMIT leaves.
+    Limit,
+    /// How many rows OFFSET leaves out, and whether the module does so itself.
+    Offset { is_seen_to: bool },
 }
 
 /// The way to the rows of a source for which one side of an OR holds.
@@ -279,17 +313,32 @@ pub(crate) struct FixedColumn<Q> {
     pub(crate) affinity: Affinity,
 }
 
-/// Where the tree of a table stands, which tells the tables of a statement apart.
-pub(crate) type TableTree = (DatabaseId, Option<PageNumber>);
-
-/// The tree of a table.
-pub(crate) fn tree_of(table: &BoundTable) -> TableTree {
-    (table.database, table.table.root)
+/// What tells the tables of a statement apart.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum TableIdentity {
+    /// Where the tree of the table stands.
+    Tree(DatabaseId, PageNumber),
+    /// The name of a table without a tree, such as a virtual one, with A to Z in lower case. An eponymous table has the
+    /// name that the statement calls it by, in whatever case.
+    Name(DatabaseId, Vec<u8>),
 }
 
-/// Whether two tables are one: they have one tree.
+impl TableIdentity {
+    pub(crate) fn of(database: DatabaseId, table: &Table) -> TableIdentity {
+        match table.root {
+            Some(root) => TableIdentity::Tree(database, root),
+            None => TableIdentity::Name(database, table.name.as_bytes().to_ascii_lowercase()),
+        }
+    }
+
+    pub(crate) fn of_bound(table: &BoundTable) -> TableIdentity {
+        TableIdentity::of(table.database, &table.table)
+    }
+}
+
+/// Whether two tables are one.
 pub(crate) fn is_same_table(left: &BoundTable, right: &BoundTable) -> bool {
-    tree_of(left) == tree_of(right)
+    TableIdentity::of_bound(left) == TableIdentity::of_bound(right)
 }
 
 impl<Q: QueryStage> LoopPlan<Q> {
@@ -299,6 +348,7 @@ impl<Q: QueryStage> LoopPlan<Q> {
             AccessPath::Rowids(rowid) => !rowid.is_list(),
             AccessPath::RowidRange { .. } | AccessPath::Sides(_) => false,
             AccessPath::Index(path) => path.is_one_row,
+            AccessPath::Virtual(path) => path.is_one_row,
         })
     }
 
@@ -398,6 +448,21 @@ impl<Q: QueryStage> LevelPlan<Q> {
                 expressions.extend(path.sides.iter().flat_map(|side| side.loops.expressions()));
                 [None, None]
             }
+            AccessPath::Virtual(path) => {
+                for argument in &path.arguments {
+                    match argument {
+                        VirtualArgument::Value(value) | VirtualArgument::FirstOfRow(value) => expressions.push(value),
+                        VirtualArgument::Each { checked, .. } => {
+                            expressions.extend(checked.iter().map(|(checked, _)| checked));
+                        }
+                        VirtualArgument::Whole { set: BoundInSet::List(values), .. } => expressions.extend(values),
+                        VirtualArgument::Whole { set: BoundInSet::Query(_), .. }
+                        | VirtualArgument::Limit
+                        | VirtualArgument::Offset { .. } => {}
+                    }
+                }
+                [None, None]
+            }
         };
         for value in self.path.key_values() {
             match value {
@@ -414,16 +479,21 @@ impl<Q: QueryStage> LevelPlan<Q> {
         expressions
     }
 
-    /// The queries behind an IN whose rows the way to the rows goes through, those of the sides of an OR and of the last
-    /// pass of a RIGHT JOIN among them.
+    /// The queries behind an IN whose rows the way to the rows goes through or hands on, those of the sides of an OR
+    /// and of the last pass of a RIGHT JOIN among them.
     pub(crate) fn sets(&self) -> Vec<&BoundSubquery<Q>> {
-        let own = self.path.key_values().iter().filter_map(|value| match value {
+        let own = self.path.key_values().into_iter().filter_map(|value| match value {
             KeyValue::EachRow { set, .. } => Some(&**set),
             _ => None,
         });
         let mut sets: Vec<_> = own.collect();
-        if let AccessPath::Sides(path) = &self.path {
-            sets.extend(path.sides.iter().flat_map(|side| side.loops.sets()));
+        match &self.path {
+            AccessPath::Sides(path) => sets.extend(path.sides.iter().flat_map(|side| side.loops.sets())),
+            AccessPath::Virtual(path) => sets.extend(path.arguments.iter().filter_map(|argument| match argument {
+                VirtualArgument::Whole { set: BoundInSet::Query(set), .. } => Some(&**set),
+                _ => None,
+            })),
+            AccessPath::Rowids(_) | AccessPath::RowidRange { .. } | AccessPath::Index(_) => {}
         }
         sets.extend(self.unmatched().into_iter().flat_map(LoopPlan::sets));
         sets
@@ -434,27 +504,38 @@ impl<Q: QueryStage> AccessPath<Q> {
     pub(crate) fn index_path(&self) -> Option<&IndexPath<Q>> {
         match self {
             AccessPath::Index(path) => Some(path),
-            AccessPath::Rowids(_) | AccessPath::RowidRange { .. } | AccessPath::Sides(_) => None,
+            AccessPath::Rowids(_)
+            | AccessPath::RowidRange { .. }
+            | AccessPath::Sides(_)
+            | AccessPath::Virtual(_) => None,
         }
     }
 
-    /// Whether a condition narrows the rows, so that the loop over them is no full scan. `WHERE_CONSTRAINT` in
-    /// `whereInt.h`.
+    /// Whether a condition narrows the rows, so that the loop over them is no full scan. What a virtual table makes of
+    /// the conditions is not known. `WHERE_CONSTRAINT` in `whereInt.h`.
     pub(crate) fn is_constrained(&self) -> bool {
         match self {
             AccessPath::Rowids(_) => true,
             AccessPath::RowidRange { lower, upper } => lower.is_some() || upper.is_some(),
             AccessPath::Index(path) => !path.equalities.is_empty() || path.lower.is_some() || path.upper.is_some(),
             AccessPath::Sides(_) => true,
+            AccessPath::Virtual(_) => false,
         }
     }
 
-    /// What the first columns of its key are equal to.
-    fn key_values(&self) -> &[KeyValue<Q>] {
+    /// What the first columns of its key are equal to, or some columns of a virtual table.
+    fn key_values(&self) -> Vec<&KeyValue<Q>> {
         match self {
-            AccessPath::Rowids(rowid) => std::slice::from_ref(rowid),
-            AccessPath::Index(path) => &path.equalities,
-            AccessPath::RowidRange { .. } | AccessPath::Sides(_) => &[],
+            AccessPath::Rowids(rowid) => vec![rowid],
+            AccessPath::Index(path) => path.equalities.iter().collect(),
+            AccessPath::Virtual(path) => {
+                let values = path.arguments.iter().filter_map(|argument| match argument {
+                    VirtualArgument::Each { value, .. } => Some(value),
+                    _ => None,
+                });
+                values.collect()
+            }
+            AccessPath::RowidRange { .. } | AccessPath::Sides(_) => Vec::new(),
         }
     }
 }

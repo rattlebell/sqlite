@@ -1,6 +1,6 @@
 import { repeatByWeight } from '../random.mjs';
 import { collations } from '../values.mjs';
-import { writeExpression, writeLiteral, writeRow, writeSubquery } from './expressions.mjs';
+import { pickCalled, writeExpression, writeLiteral, writeRow, writeSubquery } from './expressions.mjs';
 
 // The conditions of WHERE, made from a seed over a scope as statements.mjs builds it. A condition is one or more terms
 // that hold together. Half of the terms ask for a value that a tree of the table is ordered by: a new form of such a
@@ -11,15 +11,16 @@ const comparisons = ['=', '=', '==', 'IS', 'IS NOT DISTINCT FROM', '<', '<=', '>
 const rowComparisons = ['=', 'IS', '<', '<=', '>', '>=', '<>'];
 
 // A value that a tree is ordered by, or one of the columns, at times with marks that a search looks through.
-export const writeSearched = (random, { searched, columns }) =>
+export const writeSearched = (random, scope) =>
 {
+  const { searched, columns } = scope;
   const isAnyColumn = random.pickBelow(5) === 0 || searched.length === 0;
   const value = random.pickFrom(isAnyColumn ? columns : searched);
 
   return random.pickFrom([
     ...Array.from({ length: 12 }, () => value),
     `${value} COLLATE ${random.pickFrom(collations)}`,
-    `likely(${value})`,
+    `likely(${pickCalled(scope, value)})`,
     `+${value}`,
   ]);
 };

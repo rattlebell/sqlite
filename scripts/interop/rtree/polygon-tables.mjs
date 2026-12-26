@@ -70,6 +70,6 @@ export const buildPolygonTable = (random) =>
 
       return [[SHAPE, shape]];
     },
-    writeShapeTerm: () => ({ call: writeSearch(random) }),
+    writeShapeTerm: () => writeSearch(random),
   };
 };

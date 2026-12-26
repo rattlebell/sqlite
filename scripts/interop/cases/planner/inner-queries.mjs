@@ -1,4 +1,4 @@
-import { createPlannerCases } from '../../planner/sessions.mjs';
+import { createPlannerCases, withoutPlans } from '../../planner/sessions.mjs';
 import { FAILING, writeStatistics } from '../../planner/sql-parts.mjs';
 
 // What a query within an expression changes for the parts of the statement around it, and what those change for it:
@@ -147,6 +147,24 @@ const namedResults = [
     `SELECT (SELECT (SELECT sum(s.a + (SELECT 1)) AS w ORDER BY w, w) AS x ORDER BY x) AS y FROM t AS s ${rest}`,
   ]),
 ];
+
+// An expression names a result with a function whose subtype json_array asks for. The package computes that function
+// twice, as the README of sqlite_planner says, so that a plan can have its line twice, but the rows are the same.
+const namedFunctions = withoutPlans([
+  ...[
+    'count(DISTINCT s.b)', 'sum(DISTINCT s.b)', 'group_concat(DISTINCT s.c)', 'max(s.a)', 'json_group_array(s.b)',
+    'json_group_array(DISTINCT s.c ORDER BY s.c)', 'json_group_object(s.a, s.b)', "count(DISTINCT s.b) -> '$'",
+    'min(s.b, max(s.a))', '(SELECT count(DISTINCT s.b))',
+  ].flatMap((value) => [
+    'HAVING r', 'HAVING r > 1', "HAVING r LIKE '%1%'", 'GROUP BY s.c HAVING r', 'GROUP BY s.c HAVING r > 1',
+    'GROUP BY s.c ORDER BY r + 0, s.c', "GROUP BY s.c ORDER BY r || 'x' DESC, s.c",
+    'GROUP BY s.c HAVING r IS NOT 1 ORDER BY abs(r) DESC, r, s.c',
+  ].flatMap((rest) => [0, 1, 2].map((offset) =>
+    `SELECT json_array((SELECT ${value} AS r FROM t AS s ${rest} LIMIT 1 OFFSET ${offset}))`))),
+  // Computed twice, the two could differ.
+  `SELECT count(*) FROM t AS p JOIN t AS q JOIN t AS o WHERE json_array(
+    (SELECT count(DISTINCT random() % 2) AS r FROM t WHERE p.a + q.a + o.a > 0 HAVING r > 1)) = '[1]'`,
+]);
 
 // SQLite tells the first place of a function over the rows around a query from all others.
 const likeFunctions = [
@@ -305,11 +323,94 @@ const countedSearches = [
   ...writeStatistics([['l', null, '1000000'], ['r', 'rk', '1000 2']]),
 ];
 
+// A module gets the value of a query like any other one, the rows behind an IN as a whole or one by one, and a value of
+// a row on its own. The arguments of a call are a query of their own in each of the loops that make it.
+const calls = [
+  "SELECT value FROM json_each((SELECT '[1,2]'))",
+  "SELECT value, json, root FROM json_tree((SELECT '[1,[2]]'), (SELECT '$[1]'))",
+  'SELECT value FROM json_each((SELECT json_group_array(k) FROM u))',
+  'SELECT a, value FROM t, json_each((SELECT t.b))',
+  'SELECT a, value FROM t, json_each((SELECT json_group_array(k + t.a) FROM u)) AS j WHERE j.value > (SELECT 2)',
+  "SELECT a, value FROM t, json_each(CASE WHEN EXISTS (SELECT 1 FROM u WHERE k = t.a) THEN b ELSE '[0]' END)",
+  "SELECT i.value, j.value FROM json_each((SELECT '[[1],[2,3]]')) AS i, json_each((SELECT i.value)) AS j",
+  "SELECT value FROM json_each((SELECT '{'))",
+  `SELECT value FROM json_each((SELECT ${FAILING}))`,
+  "SELECT value FROM json_each((SELECT '[1]' WHERE 0))",
+  ...['LEFT', 'RIGHT', 'FULL'].flatMap((join) => [
+    `SELECT a, value FROM t ${join} JOIN json_each((SELECT '[1,2,9]')) ON value = a`,
+    `SELECT a, value FROM t ${join} JOIN json_each((SELECT json_group_array(k) FROM u)) ON value = (SELECT a)`,
+    `SELECT a, value FROM t ${join} JOIN json_each('[1,2,9]') ON value = a WHERE value > (SELECT 1)`,
+    `SELECT a, value FROM t ${join} JOIN json_each('[1,2,9]') ON value IN (SELECT a) WHERE value IN (SELECT k FROM u)`,
+    `SELECT a, value FROM json_each((SELECT '[1,2,9]')) ${join} JOIN t ON a = value`,
+    `SELECT a, value FROM json_each('[1,2,9]') ${join} JOIN t ON a = (SELECT value) WHERE a IS NOT (SELECT 2)`,
+    `SELECT a, value FROM t ${join} JOIN json_each ON json = (SELECT b)`,
+    `SELECT a, value FROM t ${join} JOIN json_each ON json IN (SELECT b FROM t AS q) AND value = a`,
+    `SELECT a, value FROM t ${join} JOIN json_each ON json IN (SELECT t.b)`,
+    `SELECT a, value, k FROM t ${join} JOIN json_each((SELECT '[1,2,9]')) ON value = a ${join} JOIN u ON k = (SELECT a)`,
+  ]),
+];
+
+const argumentsOfQueries = [
+  "json = (SELECT '[1,2]')", "json IS (SELECT '[1,2]')", 'json = (SELECT NULL)', "(SELECT '[1,2]') = json",
+  'json IN (SELECT b FROM t)', 'json IN (SELECT b FROM t WHERE a > 3)', 'json IN (SELECT b FROM t ORDER BY a DESC)',
+  'json IN (SELECT b FROM t WHERE 0)', "json IN (VALUES ('[1,2]'), ('[3]'))", "json IN ((SELECT '[1,2]'), '[3]')",
+  "json IN (SELECT b FROM t) AND root IN (SELECT '$')", "json = '[1,2]' AND root IN (SELECT p FROM u)",
+  "json = '[1,[2,3]]' AND root IN (SELECT p FROM u) AND value > 1",
+  'json IN (SELECT b FROM t) AND value IN (SELECT k FROM u)',
+  "(json, root) IN (SELECT b, '$' FROM t)", "(root, json) IN (SELECT p, '[1,[2,3]]' FROM u)",
+  "(json, value) IN (SELECT b, 2 FROM t)", "(json, root) = (SELECT '[1,2]', '$')", "(json, value) = (SELECT '[1,2]', 2)",
+  "(json, value) IS (SELECT '[1,2]', 2)", "(json, value) > (SELECT '[1,2]', 1)", "(json, root) >= ('[1]', (SELECT '$'))",
+  "json = '[1,2,3]' AND value > (SELECT 1)", "json = '[1,2,3]' AND value IN (SELECT 1)",
+  "json = '[1,2,3]' AND (value, key) > (SELECT 1, 1)", "json = '[1,2,3]' AND (value, key) IN (SELECT 1, 0)",
+  "json = '[1,2,3]' AND value <> (SELECT 2)", "json = '[1,2,3]' AND value IS NOT (SELECT 2)",
+  "json = '[1,2,3]' AND value LIKE (SELECT '2')", "json = '[1,2,3]' AND EXISTS (SELECT 1 FROM u WHERE k = value)",
+  "json = (SELECT '[1]') OR json = (SELECT '[2,3]')",
+  'json = (SELECT b FROM t WHERE a = 1) OR json IN (SELECT b FROM t)',
+  "json = '[1,2,3]' AND rowid IN (SELECT k FROM u)", "json IN (SELECT '[' || k || ']' FROM u WHERE k = value)",
+].flatMap((condition) => [
+  `SELECT value FROM json_each WHERE ${condition}`,
+  `SELECT value FROM json_each WHERE ${condition} ORDER BY rowid`,
+  `SELECT value FROM json_each WHERE ${condition} LIMIT 2 OFFSET 1`,
+  `SELECT value FROM json_each WHERE ${condition} LIMIT (SELECT 2) OFFSET (SELECT 1)`,
+  `SELECT DISTINCT value FROM json_each WHERE ${condition}`,
+  `SELECT a, value FROM t CROSS JOIN json_each ON ${condition}`,
+  `SELECT a, value FROM t LEFT JOIN json_each ON ${condition} WHERE a < 3`,
+]);
+
+const queriesOverCalls = [
+  'SELECT a, (SELECT count(*) FROM json_each(t.b)) FROM t',
+  'SELECT a, (SELECT value FROM json_each(t.b) LIMIT 1 OFFSET 1) FROM t',
+  'SELECT a, (SELECT value FROM json_each(t.b) ORDER BY rowid DESC) FROM t',
+  'SELECT a FROM t WHERE EXISTS (SELECT 1 FROM json_each(t.b) WHERE value = t.a)',
+  "SELECT a FROM t WHERE a IN (SELECT value FROM json_each('[1,3,\"2\"]'))",
+  'SELECT a FROM t WHERE a IN (SELECT value FROM json_each(t.b))',
+  'SELECT a FROM t WHERE a IN (SELECT value FROM t AS q, json_each(q.b))',
+  "SELECT k FROM u WHERE k IN (SELECT value FROM json_each('[1,2]'))",
+  "SELECT k FROM u WHERE (k, p) IN (SELECT value, '$' FROM json_each('[1,2]'))",
+  'SELECT a, (SELECT sum((SELECT max(k) FROM u WHERE k <= j.value)) FROM json_each(t.b) AS j) FROM t',
+  'SELECT a, (SELECT group_concat(value) FROM json_each((SELECT t.b))) FROM t',
+  "SELECT value, (SELECT p FROM u WHERE k = j.value) FROM json_each('[1,2,5]') AS j",
+  "SELECT value, (SELECT value + 1) FROM json_each('[1,2,5]') GROUP BY value HAVING value IN (SELECT k FROM u)",
+  // A value of a query has the subtype that the last function gave it.
+  "SELECT json_array((SELECT value FROM json_each('[[1],2]')), (SELECT json(value) FROM json_each('[[1],2]')))",
+  "SELECT json_object('a', (SELECT json_group_array(value) FROM json_each('[[1],2]') WHERE type = 'integer'))",
+  'SELECT a, json_array((SELECT json_group_array(value) FROM json_each(t.b)), t.b) FROM t',
+  "SELECT json_quote((SELECT json FROM json_each('[1]'))), json_quote((SELECT jsonb(value) FROM json_each('[[1]]')))",
+];
+
+const documents = [
+  'CREATE TABLE t(a INTEGER PRIMARY KEY, b)',
+  "INSERT INTO t VALUES (1, '[1,2]'), (2, '[3,1,2]'), (3, NULL), (4, '[]'), (5, '7')",
+  'CREATE TABLE u(k, p)',
+  "INSERT INTO u VALUES (1, '$'), (2, '$[1]'), (2, '$'), (NULL, '$'), (0, NULL)",
+];
+
 export const plannerInnerQueryCases = createPlannerCases([
   { name: 'columns that a query reads through an index', statements: readThroughIndexes, setup: tables },
   { name: 'rows of values beside a query', statements: rowsOfValues, setup: tables },
   { name: 'results with a query that a term names', statements: namedResults, setup: tables },
-  { name: 'like functions around a query', statements: [...likeFunctions, ...functionsOverQueries], setup: tables },
+  { name: 'functions behind the name of a result', statements: namedFunctions, setup: tables },
+  { name: 'like functions around a query',statements: [...likeFunctions, ...functionsOverQueries], setup: tables },
   { name: 'ordered rows of a function over a query', statements: orderedFunctions, setup: tables },
   { name: 'columns around a query', statements: columnsAround, setup: tables },
   { name: 'lists and sets that are needed twice', statements: listedValues, setup: tables },
@@ -317,4 +418,7 @@ export const plannerInnerQueryCases = createPlannerCases([
   { name: 'queries over counted tables', statements: countedQueries, setup: countedTables },
   { name: 'queries beside an automatic index', statements: keysOfQueries, setup: searchedTables },
   { name: 'queries beside a Bloom filter', statements: keysOfQueries, setup: countedSearches },
+  { name: 'queries within the arguments of a call', statements: calls, setup: documents },
+  { name: 'queries within the conditions of a call', statements: argumentsOfQueries, setup: documents },
+  { name: 'calls within a query', statements: queriesOverCalls, setup: documents },
 ]);

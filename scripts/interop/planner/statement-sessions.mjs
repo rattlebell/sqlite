@@ -8,6 +8,7 @@ import { buildChange, buildStatement, canGiveRandomRowid, readTable } from './st
 import {
   buildConstrainedTable, buildIndexedTable, buildJoinedTables, buildSampledJoinedTables, buildSampledTable, buildTable,
 } from './tables.mjs';
+import { buildVirtualQuery } from './virtual-sources.mjs';
 
 // Sessions of random queries and changes over tables that stay as they were made.
 
@@ -131,6 +132,15 @@ export const statementSessionKinds = [
     openDatabase: compareEach(buildJoin, compareQuery),
   },
   {
+    name: 'queries over virtual tables',
+    unit: 'database',
+    databaseCount: 75,
+    statementCount: 40,
+    fewestTaken: 0.4,
+    buildDatabase: buildJoinedTables,
+    openDatabase: compareEach(buildVirtualQuery, compareQuery),
+  },
+  {
     name: 'searches with samples',
     unit: 'table',
     databaseCount: 150,
@@ -149,5 +159,15 @@ export const statementSessionKinds = [
     buildDatabase: buildSampledJoinedTables,
     openKindSession: openSamplingSession,
     openDatabase: compareEach(buildJoin, compareQuery),
+  },
+  {
+    name: 'queries over virtual tables with samples',
+    unit: 'database',
+    databaseCount: 75,
+    statementCount: 40,
+    fewestTaken: 0.4,
+    buildDatabase: buildSampledJoinedTables,
+    openKindSession: openSamplingSession,
+    openDatabase: compareEach(buildVirtualQuery, compareQuery),
   },
 ];

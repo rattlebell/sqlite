@@ -633,12 +633,12 @@ SQLite. What this version refuses as `Unsupported` is left out.
 ## What is not there yet
 
 What the planner refuses is `ErrorKind::Unsupported`, whose message names it. The README of
-[`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list. Among it is every query over a virtual table,
-and every UPDATE and DELETE of one. So the full text search of [`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) and
-the R-tree and Geopoly of [`rattlebell__sqlite_rtree`](../sqlite_rtree/README.md) are there on each connection, with
-their functions, with CREATE, ALTER, and DROP of their tables, and with INSERT, but no row is found yet, also by
-`rtreecheck`, which fails. `json_each` gives none either. A query within an expression is on the list too, so the file
-behind ATTACH and `VACUUM INTO` cannot come from one.
+[`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list. Among it is every UPDATE and DELETE of a
+virtual table. So a row that stands in a table of the full text search of
+[`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) or in an R-tree or a Geopoly table of
+[`rattlebell__sqlite_rtree`](../sqlite_rtree/README.md) stays as it is until the table goes, but for `INSERT OR
+REPLACE`. A query within an expression of any statement but a SELECT is on the list too, so the file behind ATTACH and
+`VACUUM INTO` cannot come from one.
 
 A PRAGMA that SQLite does not know does nothing, as there.
 

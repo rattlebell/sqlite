@@ -21,7 +21,8 @@ use crate::access::terms::tree::{
 use crate::access::terms::{
     AnalyzedConditions, ConditionOrigin, Constraint, Operator, StatedCondition, Term, TermContext,
 };
-use crate::access::{OptionalRow, StoredSource};
+use crate::access::virtual_table::argument_conditions;
+use crate::access::{OptionalRow, TableSource};
 use crate::cost::estimate::LogEstimate;
 use crate::error::PlanError;
 use crate::expression::affinity::is_numeric;
@@ -43,7 +44,7 @@ const MOST_VALUES_OF_ROW: usize = 255;
 /// those of HAVING that hold for each row of a group.
 pub(crate) fn conditions_of<'q>(
     filter: Option<&'q BoundExpression>,
-    sources: &'q [StoredSource<'q>],
+    sources: &'q [TableSource<'q>],
     of_groups: &'q [BoundExpression],
 ) -> Vec<StatedCondition<'q>> {
     let mut conditions: Vec<_> = filter.into_iter().map(|filter| (filter, ConditionOrigin::default())).collect();
@@ -56,23 +57,28 @@ pub(crate) fn conditions_of<'q>(
     conditions
 }
 
-/// The terms of the conditions that hold together: those of an AND one by one in their order, and behind them what
-/// follows from them, from the last one on. The queries of a copy get their numbers from `numbering`.
-/// `sqlite3WhereSplit` and `sqlite3WhereExprAnalyze`.
+/// The terms of the conditions that hold together, with what the arguments of the virtual tables in the context ask
+/// behind them: those of an AND one by one in their order, and behind them what follows from them, from the last one on.
+/// The loop for a side of an OR has those of the arguments around the OR among its conditions, and SQLite adds them once
+/// more all the same. The queries of a copy get their numbers from `numbering`. `sqlite3WhereSplit`,
+/// `sqlite3WhereTabFuncArgs`, and `sqlite3WhereExprAnalyze`.
 pub(crate) fn terms_of(
     context: TermContext<'_>,
     conditions: &[StatedCondition<'_>],
     numbering: &mut Numbering,
 ) -> Result<AnalyzedConditions, PlanError> {
+    let arguments = argument_conditions(context.sources, numbering)?;
+    let of_arguments = arguments.iter().map(|(condition, origin)| (condition, *origin));
+    let conditions: Vec<StatedCondition<'_>> = conditions.iter().copied().chain(of_arguments).collect();
     let mut analysis = Analysis::new(context, false);
-    for (condition, origin) in conditions {
+    for (condition, origin) in &conditions {
         for part in condition.conjuncts() {
             let stated = analysis.add(part, *origin, true);
             analysis.change(stated, |term| term.is_stated = true);
         }
     }
     analysis.analyze_all()?;
-    let in_tree = conditions_in_tree(conditions, &analysis.all)?;
+    let in_tree = conditions_in_tree(&conditions, &analysis.all)?;
     let mut copies = QueryCopies::new();
     number_copies(&mut analysis.all, &mut copies, numbering)?;
     Ok(AnalyzedConditions { terms: analysis.all, in_tree, copies })
@@ -121,6 +127,7 @@ impl<'q> Analysis<'q> {
             is_open_for_blobs: false,
             is_of_rows: false,
             place_in_row: None,
+            held_against: None,
             probability: stated_probability(condition),
             holds_often: Cell::new(false),
             is_guessed_rare: Cell::new(false),
@@ -137,7 +144,7 @@ impl<'q> Analysis<'q> {
     }
 
     /// Adds a term that nobody checks, since it follows from another one, which holds once all that follow from it do.
-    fn add_child(&mut self, parent: usize, expression: BoundExpression) -> usize {
+    pub(crate) fn add_child(&mut self, parent: usize, expression: BoundExpression) -> usize {
         let place = self.add_derived(parent, expression, false);
         self.mark_as_child(place, parent);
         place
@@ -214,12 +221,15 @@ impl<'q> Analysis<'q> {
             BoundExpressionKind::Call(call) if !self.is_of_or => self.add_pattern_bounds(place, call)?,
             _ => {}
         }
+        if !self.is_of_or {
+            self.add_for_virtual(place, &expression);
+        }
         Ok(())
     }
 
     /// What fits a pattern of LIKE or GLOB that begins with fixed characters stands between two texts.
     fn add_pattern_bounds(&mut self, place: usize, call: &BoundCall) -> Result<(), PlanError> {
-        let Some(range) = PatternRange::of(call, self.context.parameters) else { return Ok(()) };
+        let Some(range) = PatternRange::of(call, &self.context) else { return Ok(()) };
         let (is_complete, is_case_sensitive) = (range.is_complete, range.is_case_sensitive);
         let Some(bounds) = call.arguments.get(1).and_then(|value| range.bounds_of(value)) else { return Ok(()) };
         self.change(place, |term| term.is_open_for_blobs = !is_case_sensitive);

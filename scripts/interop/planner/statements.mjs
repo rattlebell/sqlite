@@ -4,7 +4,7 @@ import { collations } from '../values.mjs';
 import { writeAggregate } from './aggregates.mjs';
 import { writeCondition, writeSearched } from './conditions.mjs';
 import { takeFault, writeDirection, writeExpression, writeLiteral, writeRow } from './expressions.mjs';
-import { buildScope, buildSource, mergeScopes, writeSource } from './scopes.mjs';
+import { buildScope, buildSource, mergeScopes, pickTable, writeSource } from './scopes.mjs';
 import { writeAlternative } from './sql-parts.mjs';
 import { collate, writeStoredValue } from './tables.mjs';
 import { writeUpserts } from './upserts.mjs';
@@ -216,11 +216,11 @@ const withoutTable = (scope) =>
 // How many queries stand in each other below a statement.
 const MOST_LEVELS = 2;
 
-// The writeInnerQuery of a scope whose queries are over one of the tables each. Half of the queries also read a few
-// columns of the rows around them, whose names have an alias in front.
-export const innerQueriesOver = (tables, levels = MOST_LEVELS) =>
+// The writeInnerQuery of a scope whose queries are over a source of pickSource each, which is as pickTable of
+// scopes.mjs. Half of the queries also read a few columns of the rows around them, whose names have an alias in front.
+export const innerQueriesOver = (tables, pickSource = pickTable, levels = MOST_LEVELS) =>
 {
-  const writeInnerQuery = levels === 1 ? null : innerQueriesOver(tables, levels - 1);
+  const writeInnerQuery = levels === 1 ? null : innerQueriesOver(tables, pickSource, levels - 1);
 
   return (random, outer, resultCount) =>
   {
@@ -239,8 +239,9 @@ export const innerQueriesOver = (tables, levels = MOST_LEVELS) =>
     // INDEXED BY in it that does not serve, for which the package refuses the statement.
     const { encoding, statement } = outer;
     const inner = { encoding: encoding, statement: statement, writeInnerQuery: writeInnerQuery, canNameIndex: false };
-    const source = { ...inner, table: random.pickFrom(tables), alias: `q${levels}` };
-    const { scope, written } = buildSource(random, source);
+    const around = read.length === 0 ? [] : [{ scope: { columns: read } }];
+    const source = { ...inner, tables: tables, alias: `q${levels}`, earlier: around };
+    const { scope, written } = pickSource(random, source);
 
     return writeQuery(random, { ...scope, columns: [...scope.columns, ...read] }, ` FROM ${written}`, resultCount);
   };

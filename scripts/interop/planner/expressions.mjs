@@ -80,6 +80,14 @@ const writeColumn = (random, scope) =>
   return random.pickFrom([...columns, ...columns, ...searched]);
 };
 
+// The value that a call gets where a column could stand. To compare a value with the samples sqlite3 calls a function
+// of constants while it plans. The package does not, as its README says, so there each call gets a column. What an
+// index holds will not do, since SQLite makes a constant of `a OR 1`, and of `a IS NOT NULL` where a is never NULL.
+export const pickCalled = ({ hasSamples, columns }, value) =>
+{
+  return !hasSamples || columns.length === 0 || columns.includes(value) ? value : columns[0];
+};
+
 const writeList = (random, write) =>
 {
   return Array.from({ length: random.pickBelow(4) }, write).join(', ');
@@ -233,9 +241,7 @@ export const writeExpression = (random, scope, depth = 3) =>
     return /^[\w.]+$/u.test(operand) || random.pickBelow(8) === 0 ? operand : `(${operand})`;
   };
 
-  // To compare a value with the samples sqlite3 calls a function of constants while it plans. The package does not, as
-  // its README says, so there each call gets a column.
-  const writeCalled = scope.hasSamples ? () => `(${writeColumn(random, scope)})` : writeOperand;
+  const writeCalled = scope.hasSamples ? () => `(${pickCalled(scope, writeColumn(random, scope))})` : writeOperand;
 
   if (depth <= 0)
   {
