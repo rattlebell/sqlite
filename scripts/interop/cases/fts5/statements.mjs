@@ -99,7 +99,8 @@ const topics = [
       ...['CREATE VIRTUAL TABLE plain USING fts5(a, b)', "INSERT INTO plain VALUES('one', 'two')"],
     ],
     statements: [
-      "INSERT INTO ft VALUES(fts5_locale('en_US', 'one two'), 'two'), ('three', fts5_locale('', 'one')), (NULL, NULL)",
+      ...["(fts5_locale('en_US', 'one two'), 'two')", "('three', fts5_locale('', 'one'))", '(NULL, NULL)']
+        .map((row) => `INSERT INTO ft VALUES${row}`),
       "SELECT rowid, fts5_get_locale(ft, 0), fts5_get_locale(ft, 1), a, b FROM ft WHERE ft MATCH 'one'",
       ...["SELECT fts5_get_locale(ft, 2) FROM ft('one')", 'SELECT fts5_get_locale(ft) FROM ft'],
       "SELECT rowid, highlight(ft, 0, '[', ']') FROM ft WHERE ft MATCH fts5_locale('en_US', 'two')",
@@ -137,6 +138,7 @@ const topics = [
       ...["UPDATE ft AS f SET b = 'x' WHERE rowid = 10", 'DELETE FROM ft AS f WHERE rowid = 10'],
       ...[`UPDATE ft SET c = 'none' WHERE "nosuch" = 1`, 'DELETE FROM ft WHERE "nosuch" = 1'],
       ...["UPDATE ft SET c = 'all' WHERE true = 1", 'BEGIN', 'DELETE FROM ft WHERE true = 1', 'SELECT rowid FROM ft', 'ROLLBACK'],
+      ...['BEGIN', "WITH ft(rowid, a) AS (SELECT 2, 'x') DELETE FROM ft", 'SELECT rowid FROM ft', 'ROLLBACK'],
       ...["WITH ft(rowid, a) AS (SELECT 2, 'x') UPDATE ft SET b = 'each'", "WITH ft(a) AS (SELECT 'x') DELETE FROM ft WHERE rowid > 10"],
       ...['SELECT nope FROM ft', 'SELECT f.a FROM ft', "INSERT INTO ft(nope) VALUES('x')", 'UPDATE ft SET nope = 1'],
       ...['SELECT rowid FROM v', 'DELETE FROM v', "INSERT INTO v VALUES('a', 1, 2)", 'UPDATE v SET doc = 1'],
@@ -181,6 +183,7 @@ const topics = [
       'UPDATE ft SET rowid = rowid + 20, c = "a" WHERE rowid IN (1, 2)',
       ...["DELETE FROM ft WHERE a = 'TWO TWO' COLLATE NOCASE", "DELETE FROM ft WHERE a = 'TWO ' || ('TWO' COLLATE NOCASE)"],
       ...["DELETE FROM ft WHERE c = CAST('5' AS INTEGER)", 'DELETE FROM ft WHERE a = "b"', 'DELETE FROM ft WHERE b IS NOT TRUE'],
+      ...["INSERT INTO ft(rowid, a, b) VALUES(30, 'four', 'five')", "UPDATE ft SET (a, b) = ('x', a) WHERE rowid = 30"],
     ],
     tables: ['ft'],
   },
@@ -234,6 +237,11 @@ const topics = [
       ...['UPDATE ft SET rowid = ft.rowid + 10, c = max(word) FROM src WHERE target = ft.rowid', 'SELECT rowid, * FROM ft'],
       "UPDATE ft SET c = x FROM other WHERE other MATCH 'river' AND other.rowid = ft.rowid",
       ...["UPDATE ft SET a = 'a' FROM src WHERE id = 99", "UPDATE ft SET a = 'a' FROM src", 'SELECT rowid, * FROM ft'],
+      // An aggregate function in a value that a later one replaces.
+      ...['target = ft.rowid', 'target = ft.rowid AND id = 99'].map(
+        (condition) => `UPDATE ft SET a = max(word), a = 'x' || id FROM src WHERE ${condition}`,
+      ),
+      'SELECT rowid, * FROM ft',
       "UPDATE src SET word = ft.b, target = ft.rowid FROM ft WHERE id = ft.rowid RETURNING id, word",
       'UPDATE OR REPLACE ft SET rowid = id FROM src WHERE ft.rowid = target AND id = 3',
       ...['SELECT rowid, * FROM ft', 'SELECT * FROM src', command('integrity-check')],
