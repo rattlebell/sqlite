@@ -185,7 +185,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     SQLite, for the method of that name of a `SqlCompiler` of `sqlite_vm`.
   - A column that a module declares NOT NULL is one in its `Table`, so `table_info` shows it, and `IS NULL` of it is 0.
   - A key that a module declares beside the rowid has an index in its `Table`, and `table_info` and `index_list` show it.
-    One in place of the rowid keeps its collations and its directions.
+    One in place of the rowid keeps its collations and its directions. INDEXED BY takes the index of either.
   - `IndexValue::column` gives the column that a term of an index is.
 
 ### Fixes
