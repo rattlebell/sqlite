@@ -3,12 +3,13 @@
 //! What is filled in front of a loop, and the Bloom filters that spare it a search: `sqlite3ConstructBloomFilter` in
 //! `where.c` with `filterPullDown` in `wherecode.c`.
 
-use rattlebell__sqlite_schema::{IndexPosition, RowField};
+use rattlebell__sqlite_schema::RowField;
 use rattlebell__sqlite_vm::{BloomFilterId, IndexCursor, Instruction, Label, RegisterRange};
 
 use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::loops::{AccessPath, IndexPath, KeyFilter, LevelPlan, PathIndex};
 use crate::plan::select::SelectPlan;
+use crate::plan::statement::PlannedExpression;
 use crate::write::expression::Jump;
 use crate::write::record::register_of;
 use crate::write::routine::RoutineWriter;
@@ -18,18 +19,17 @@ use crate::write::scope::TableRow;
 /// database can ask for the largest filter each time, whatever its tables hold.
 const MOST_FILTER_MEMORY: usize = 1_000_000_000;
 
-/// How many runs of one trigger there can be at the same time, each with filters of its own.
-/// `SQLITE_MAX_TRIGGER_DEPTH` in `sqliteLimit.h`.
-const MOST_RUNS: usize = 1_000;
-
 /// How much memory the further Bloom filters of a statement may take.
 pub(crate) struct FilterMemory {
     remaining: usize,
+    /// How many runs of one trigger there can be at the same time, each with filters of its own.
+    most_runs: usize,
 }
 
-impl Default for FilterMemory {
-    fn default() -> FilterMemory {
-        FilterMemory { remaining: MOST_FILTER_MEMORY }
+impl FilterMemory {
+    /// For a statement whose triggers may set each other off `trigger_depth` deep.
+    pub(crate) fn new(trigger_depth: u32) -> FilterMemory {
+        FilterMemory { remaining: MOST_FILTER_MEMORY, most_runs: trigger_depth.max(1) as usize }
     }
 }
 
@@ -64,12 +64,9 @@ impl RoutineWriter<'_> {
             }
         }
         let mut inner = Vec::new();
-        if filter.is_some() {
-            for (level, filter) in levels.iter().zip(filters).skip(place + 1) {
-                // The values of the columns that it skips are not known yet.
-                if level.path.index_path().is_none_or(|path| path.skipped_count == 0) {
-                    inner.extend(filter.take().map(|filter| (level, filter)));
-                }
+        for (level, slot) in levels.iter().zip(filters).skip(place + 1) {
+            if level.filter.as_ref().is_some_and(|filter| filter.places.asked_at == place) {
+                inner.extend(slot.take().map(|filter| (level, filter)));
             }
         }
         Ok(PreparedLevel { index, filter, inner })
@@ -82,16 +79,18 @@ impl RoutineWriter<'_> {
         place: usize,
         filters: &mut [Option<BloomFilterId>],
     ) -> Result<(), PlanError> {
-        let filter_of = |level: &LevelPlan<SelectPlan>| level.filter.as_ref().map(|filter| filter.filled_at);
-        if !levels.iter().any(|level| filter_of(level) == Some(place)) {
+        let filled_here = levels.iter().zip(filters).filter_map(|(level, slot)| {
+            let filter = level.filter.as_ref().filter(|filter| filter.places.filled_at == place)?;
+            Some((level, filter, slot))
+        });
+        let mut filled_here = filled_here.peekable();
+        if filled_here.peek().is_none() {
             return Ok(());
         }
         let filled = self.code.label();
         self.code.push(Instruction::Once { to: filled });
-        for (level, slot) in levels.iter().zip(filters) {
-            if let Some(filter) = level.filter.as_ref().filter(|filter| filter.filled_at == place) {
-                *slot = Some(self.fill_filter(level, filter)?);
-            }
+        for (level, filter, slot) in filled_here {
+            *slot = Some(self.fill_filter(level, filter)?);
         }
         self.code.place(filled);
         Ok(())
@@ -105,17 +104,31 @@ impl RoutineWriter<'_> {
     ) -> Result<BloomFilterId, PlanError> {
         self.note_filter(level)?;
         let filter = self.new_filter(*byte_count, level.path.index_path().map_or(1, IndexPath::fixed_count));
-        let cursor = self.cursor_on(&level.table)?;
-        let row = TableRow::at(&level.table, cursor)?;
-        self.scope.put_source(level.source, row.clone());
-        self.walk(cursor, |writer, labels| {
-            conditions.iter().try_for_each(|condition| writer.jump(condition, Jump::unless_true(labels.next_row)))?;
-            if let Some(key) = writer.write_key_of_row(level, &row)? {
+        self.walk_source(level, conditions, None, |writer, row| {
+            if let Some(key) = writer.write_key_of_row(level, row)? {
                 writer.code.push(Instruction::AddToFilter { filter, key });
             }
             Ok(())
         })?;
         Ok(filter)
+    }
+
+    /// Writes a loop over the rows of the table of `level` around `for_row`, but for those that a condition leaves out.
+    /// An empty table goes to `if_empty`, or behind the loop without such a label.
+    pub(crate) fn walk_source(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        conditions: &[PlannedExpression],
+        if_empty: Option<Label>,
+        for_row: impl FnOnce(&mut Self, &TableRow) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        let cursor = self.cursor_on(&level.table)?;
+        let row = TableRow::at(&level.table, cursor)?;
+        self.scope.put_source(level.source, row.clone());
+        self.walk_or_jump(cursor, if_empty, |writer, labels| {
+            conditions.iter().try_for_each(|condition| writer.jump(condition, Jump::unless_true(labels.next_row)))?;
+            for_row(writer, &row)
+        })
     }
 
     /// Computes what a row has as the key of a loop, or `None` where the definition of its table has no such value, so
@@ -131,18 +144,18 @@ impl RoutineWriter<'_> {
             return Ok(Some(rowid.into()));
         };
         let PathIndex::Stored(place) = path.index else { return Err(PlanErrorKind::Inconsistent.into()) };
-        if !self.statement.definitions.has_entry(row, IndexPosition::new(place))? {
+        if !self.statement.definitions.has_entry(row, place)? {
             return Ok(None);
         }
-        let bound = row.table.indexes.get(place).ok_or(PlanErrorKind::Inconsistent)?;
+        let bound = row.table.indexes.get(place.position()).ok_or(PlanErrorKind::Inconsistent)?;
         self.write_values_of_entry(row, bound, path.fixed_count()).map(Some)
     }
 
     /// A Bloom filter of `byte_count` bytes, or of fewer where that is more than half of the memory that is left, so
     /// that some stays for the next one. A smaller one spares fewer searches and changes nothing else.
     pub(crate) fn new_filter(&mut self, byte_count: usize, key_length: usize) -> BloomFilterId {
-        let run_count = if self.is_row_program { MOST_RUNS } else { 1 };
-        let remaining = &mut self.statement.filter_memory.remaining;
+        let FilterMemory { remaining, most_runs } = &mut self.statement.filter_memory;
+        let run_count = if self.is_row_program { *most_runs } else { 1 };
         let byte_count = byte_count.min(*remaining / 2 / run_count).max(1);
         *remaining = remaining.saturating_sub(byte_count.saturating_mul(run_count));
         self.code.bloom_filter(byte_count, key_length)

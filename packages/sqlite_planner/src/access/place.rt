@@ -10,7 +10,7 @@ mod unmatched;
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_schema::{keeps_left, BoundExpression, BoundSelect, BoundTable, Numbering};
+use rattlebell__sqlite_schema::{keeps_left, BoundExpression, BoundSelect, BoundTable, IndexPosition, Numbering};
 
 use crate::access::candidates::automatic::automatic_index;
 use crate::access::candidates::coverage::{applied_filter, is_covered, Coverage};
@@ -22,18 +22,20 @@ use crate::access::place::key::{PlacedKey, PlacedValues};
 use crate::access::place::settled::SettledTerms;
 use crate::access::solver::filters::can_filter_key;
 use crate::access::solver::{solve, LoopSearch, Solution};
+use crate::access::terms::analysis::terms_of;
+use crate::access::terms::{StatedCondition, TermContext, Terms};
 use crate::access::{LoopPurpose, StoredSource};
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::computed_row::{ComputedRow, ExpressionPlace};
 use crate::expression::definition::holds_query;
 use crate::expression::sources::SourceSet;
 use crate::plan::loops::{
-    AccessPath, AutomaticIndex, EntryCoverage, IndexPath, KeyFilter, KeyValue, LevelPlan, LoopPlan, OuterJoin,
-    PathIndex, RowCheck, SecondPassOver,
+    AccessPath, AutomaticIndex, EntryCoverage, FilterPlaces, IndexPath, KeyFilter, KeyValue, LevelPlan, LoopPlan,
+    OuterJoin, PathIndex, RowCheck, SecondPassOver,
 };
 
-/// How many bytes a Bloom filter has, by the count of rows that is expected in its table.
-/// `sqlite3ConstructBloomFilter` in `where.c`.
+/// How many bytes a Bloom filter has, by the count of rows that is expected in its table. That of an automatic index
+/// has the fewest, whatever is expected. `sqlite3ConstructBloomFilter` and `constructAutomaticIndex` in `where.c`.
 const FEWEST_FILTER_BYTES: usize = 10_000;
 const MOST_FILTER_BYTES: usize = 10_000_000;
 
@@ -74,7 +76,7 @@ struct RowConditions {
     /// What is left to compute for each row.
     conditions: Vec<BoundExpression>,
     /// Whether there is any such term, also one that is computed before the first loop.
-    are_there: bool,
+    has_any_term: bool,
 }
 
 /// The loops that cost least for all that the terms of a search ask for. `around` are the loops around them, if they
@@ -112,9 +114,8 @@ fn place_loops(
     for (level, way) in solution.ways.iter().enumerate() {
         let searched = sources.get(way.place).ok_or(PlanErrorKind::Inconsistent)?;
         let outer = OuterLoops { loops: &loops, around };
-        // One that skips columns is asked by its own loop alone.
         let inner = solution.ways.iter().zip(&solution.filters).skip(level + 1);
-        for (inner, _) in inner.filter(|(inner, filter)| **filter == Some(level) && inner.skipped_count == 0) {
+        for (inner, _) in inner.filter(|(_, filter)| filter.is_some_and(|places| places.asked_at == level)) {
             settled.settle_key_ahead(inner);
         }
         let mut placed = ChosenLoop { chosen, searched, way, level, outer }.place(settled, numbering)?;
@@ -174,7 +175,7 @@ impl ChosenLoop<'_> {
     ) -> Result<LevelPlan<BoundSelect>, PlanError> {
         let source = self.searched.source;
         let StoredSource { id, name, table, .. } = *source;
-        settled.enter(self.way.place, source);
+        settled.enter(self.way.place)?;
         let (path, mut checks) = match self.way.approach {
             Approach::Tree(TreeChoice::Rowids) => {
                 // No rowid is a BLOB, so nothing is left to look for behind the bounds of a pattern.
@@ -228,14 +229,14 @@ impl ChosenLoop<'_> {
 
     /// The Bloom filter of the loop, if it has one.
     fn place_filter(&self, settled: &SettledTerms<'_>) -> Option<KeyFilter<BoundSelect>> {
-        let filled_at = self.filled_at()?;
+        let places = self.filter_places()?;
         let conditions = self.conditions_of_row(settled).conditions;
         let row_count = self.searched.estimate.row_count.number().min(MOST_FILTER_BYTES as u64) as usize;
-        Some(KeyFilter { filled_at, conditions, byte_count: row_count.max(FEWEST_FILTER_BYTES) })
+        Some(KeyFilter { places, conditions, byte_count: row_count.max(FEWEST_FILTER_BYTES) })
     }
 
-    /// The place of the loop in front of which the Bloom filter of this one is filled, if it has one.
-    fn filled_at(&self) -> Option<usize> {
+    /// Which loops fill and ask the Bloom filter of this one, if it has one.
+    fn filter_places(&self) -> Option<FilterPlaces> {
         *self.chosen.solution.filters.get(self.level)?
     }
 
@@ -245,7 +246,32 @@ impl ChosenLoop<'_> {
         let (place, context) = (self.way.place, settled.context());
         let terms: Vec<_> = settled.terms().filter(|term| term.holds_row_alone(place, &context)).collect();
         let conditions = terms.iter().filter(|term| !term.is_constant(&context)).map(|term| term.expression.clone());
-        RowConditions { conditions: conditions.collect(), are_there: !terms.is_empty() }
+        RowConditions { conditions: conditions.collect(), has_any_term: !terms.is_empty() }
+    }
+
+    /// Chooses the loop over the source alone that finds rows for this one, inside of the same loops. `context` and
+    /// `stated` are what it knows and what holds its rows. With it comes whether a term is left that reads a source of
+    /// a loop further inside.
+    fn choose_inside(
+        &self,
+        searched: &SearchedSource<'_>,
+        context: TermContext<'_>,
+        stated: &[StatedCondition<'_>],
+        purpose: &LoopPurpose<'_>,
+        numbering: &mut Numbering,
+    ) -> Result<(LoopPlan<BoundSelect>, bool), PlanError> {
+        let (terms, conditions) = terms_of(context, stated)?;
+        let ChosenLoops { search: outer_search, solution, .. } = self.chosen;
+        let search = LoopSearch {
+            sources: std::slice::from_ref(searched),
+            terms: &Terms::new(context, &conditions, &terms),
+            purpose,
+            settings: outer_search.settings,
+            rows_around: outer_search.rows_around.times(solution.row_count),
+        };
+        let PlacedLoops { loops, waits_for_sources } = choose_loops(search, Some(&self.outer), numbering)?;
+        // The loop is not open: its index gives its columns alone.
+        Ok((loops.settle(std::iter::empty()), waits_for_sources))
     }
 
     /// The one tree that the loop goes over.
@@ -266,7 +292,7 @@ impl ChosenLoop<'_> {
     /// The way over an index, with what is left to check once the loop stands on a row.
     fn place_index(
         &self,
-        index: usize,
+        index: IndexPosition,
         settled: &mut SettledTerms<'_>,
         numbering: &mut Numbering,
     ) -> Result<PlacedIndex, PlanError> {
@@ -282,12 +308,12 @@ impl ChosenLoop<'_> {
         }
         let changes_in_place = self.changes_in_place();
         let is_change = matches!(self.chosen.search.purpose, LoopPurpose::Change { .. });
-        let bound = table.indexes.get(index).ok_or(PlanErrorKind::Inconsistent)?;
+        let bound = table.indexes.get(index.position()).ok_or(PlanErrorKind::Inconsistent)?;
         let is_own_tree = table.table.is_own_tree(&bound.index);
         let coverage = match way.coverage {
             Coverage::Entries if changes_in_place && table.table.has_rowid() => EntryCoverage::Rows,
             // Beside a Bloom filter SQLite goes to the row whatever the entry holds, and for a RIGHT JOIN too.
-            Coverage::Entries if self.filled_at().is_some() && !is_own_tree => EntryCoverage::Rows,
+            Coverage::Entries if self.filter_places().is_some() && !is_own_tree => EntryCoverage::Rows,
             Coverage::Entries if source.keeps_unmatched() && !is_own_tree => EntryCoverage::Rows,
             Coverage::Entries => EntryCoverage::Entries,
             // It says so for a RIGHT JOIN all the same.
@@ -340,11 +366,12 @@ impl ChosenLoop<'_> {
         let columns: Vec<TreeColumn<'_>> =
             bound.index.key.iter().map(|term| TreeColumn::of(source.table, term, None)).collect();
         let equalities = self.place_equalities(columns.iter(), settled)?;
-        let RowConditions { conditions, are_there: is_partial } = self.conditions_of_row(settled);
+        let RowConditions { conditions, has_any_term: is_partial } = self.conditions_of_row(settled);
         let checks = self.read_checks(settled.take_checks(), None)?;
-        let has_filter = can_filter_key(&bound.index, equalities.len());
+        let filter_byte_count = can_filter_key(&bound.index, equalities.len()).then_some(FEWEST_FILTER_BYTES);
+        let automatic = AutomaticIndex { bound: Arc::new(bound), conditions, is_partial, filter_byte_count };
         let path = IndexPath {
-            index: PathIndex::Automatic(AutomaticIndex { bound: Arc::new(bound), conditions, is_partial, has_filter }),
+            index: PathIndex::Automatic(automatic),
             second_pass: None,
             is_one_row: false,
             is_one_entry: false,
@@ -365,7 +392,7 @@ impl ChosenLoop<'_> {
     fn changes_in_place(&self) -> bool {
         match self.chosen.search.purpose {
             LoopPurpose::Change { allows_many, .. } => *allows_many || self.way.is_one_row,
-            _ => false,
+            LoopPurpose::Query { .. } | LoopPurpose::Side | LoopPurpose::Count | LoopPurpose::Unmatched => false,
         }
     }
 
