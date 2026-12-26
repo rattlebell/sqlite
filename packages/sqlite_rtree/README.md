@@ -58,8 +58,9 @@ one has the loose `PartialEq` alone, and the other two have no comparison.
   and `_rowid`, and the same `changes()`, `total_changes()`, and `last_insert_rowid()`, which tell of the rows of the
   shadow tables too. A coordinate that no float of 32 bits holds is rounded so that the box grows.
 - **It works on the shadow tables by SQL**, through `HostStatement::prepare_sql` of `sqlite_vm`, so the connection needs
-  a `SqlCompiler`. `rtreecheck` reads the table too, which takes a compiler that plans a query over a virtual table;
-  `PRAGMA integrity_check` asks the table for the same report without that.
+  a `SqlCompiler`, which also reads the declaration of each table. `rtreecheck` reads the table too, which takes a
+  compiler that plans a query over a virtual table; `PRAGMA integrity_check` asks the table for the same report without
+  that.
 - **A table keeps no node from one change to the next.** So a transaction or a savepoint undoes a change in the shadow
   tables alone, and the table asks to hear of neither.
 - **A plan is that of SQLite**, with its number, its text, and its cost: 1 is the search by the rowid, and 2 the one
@@ -91,8 +92,8 @@ one has the loose `PartialEq` alone, and the other two have no comparison.
 - No statement of the module takes a shadow table that is a virtual table itself, whatever the settings of the
   connection say.
 - A node of more than 65,472 bytes is refused, which is the size for the largest page. The module makes no larger one.
-- `CREATE VIRTUAL TABLE` looks at the form of each argument before it looks for a name that comes twice, so of two
-  faults it can tell the other one.
+- `CREATE VIRTUAL TABLE` reads every argument before it looks at the names in them, so a syntax error goes before a name
+  that comes twice further ahead.
 - A scan that stands on its last row keeps the table from a change like any other, where SQLite can have let go of the
   tree already.
 - Behind a change that fails on a damaged tree, `total_changes()` and `last_insert_rowid()` can differ, because SQLite

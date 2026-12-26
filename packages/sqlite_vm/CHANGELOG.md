@@ -34,6 +34,14 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - show functions and virtual tables by their names (#67)
   - `VirtualTable::has_shadow` is gone. `Module::is_shadow_name` judges what stands behind the name of the table and an
     underscore.
+- let a module declare its table by SQL (#69)
+  - `SqlCompiler` has the new method `read_declaration`, and so has `HostStatement`.
+  - `ColumnDeclaration` has the new fields `affinity` and `is_not_null`, which `ColumnDeclaration::new` sets to `None` and
+    `false`.
+  - `TableDeclaration::key` gives a `KeyDeclaration`, and `TableDeclaration::with_key` takes one in place of
+    `without_rowid`. For the columns at some places write
+    `with_key(KeyDeclaration::InsteadOfRowid(places.map(KeyTerm::new).collect()))`, and `key_instead_of_rowid` gives them
+    back.
 
 ### Features
 
@@ -87,6 +95,14 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - show functions and virtual tables by their names (#67)
   - `VirtualTable` has a `Debug`, which prints its module, its database, and its name, but not its arguments, since these
     can hold what does not belong into a log.
+- let a module declare its table by SQL (#69)
+  - `HostStatement::read_declaration` has the `SqlCompiler` read a CREATE TABLE and gives the `TableDeclaration` of it,
+    as `sqlite3_declare_vtab` does, for a module whose columns come of the arguments of the table.
+  - `ColumnDeclaration::is_not_null` is a column that the module declares NOT NULL. Whoever plans a query may rest on
+    it, and nobody checks what the module gives.
+  - `ColumnDeclaration::affinity` is the affinity of a column that its type does not tell, as that of an `ANY` in a
+    `STRICT` table.
+  - `KeyDeclaration` is the key of a table with a rowid too, and each `KeyTerm` in it has a collation and a direction.
 
 ### Fixes
 

@@ -4,6 +4,8 @@ import { effectSymbols, functionNames, symbolsWithoutAction, valueTypes } from '
 const treeModules = ['change', 'definition', 'expression', 'name', 'select', 'statement'];
 
 const imports = [
+  'use rattlebell__sqlite_format::SortDirection;',
+  '',
   'use crate::parser::context::Context;',
   'use crate::parser::drafts::*;',
   'use crate::parser::engine::Entry;',

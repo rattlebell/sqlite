@@ -206,18 +206,19 @@ the call, and can go to another thread. A connection that changes its functions 
 - `functions` is the registry of the connection, a `FunctionRegistry` of `sqlite_functions`.
 - `Collations` finds a collation, the three of SQLite among them. `BuiltInCollations` finds these three alone.
 - `Modules` gives the virtual tables, each as a `ModuleTable`: the handle that programs name it by, a `VirtualTable` of
-  `sqlite_vm`, its `TableDeclaration` and whether it takes writes, both as the connected handle has them, and `row_key`,
-  the column of a table with a rowid that the module declares INTEGER PRIMARY KEY, as `sqlite_dbpage` does with `pgno`.
-  `table_info` and `table_xinfo` show that one as the key, and it is no name of the rowid. `ModuleRequest` names a table
-  by the texts of the schema, which need not be UTF-8, and the connection finds the table by them. `NoModules` is for a
+  `sqlite_vm`, its `TableDeclaration`, and whether it takes writes, both as the connected handle has them. The pragmas
+  show the key that the module declares. A `KeyDeclaration::Integer`, as `sqlite_dbpage` has one in `pgno`, is no name of
+  the rowid, and any other key has an index in `Table::indexes`, also beside a rowid. `ModuleRequest` names a table by the
+  texts of the schema, which need not be UTF-8, and the connection finds the table by them. `NoModules` is for a
   connection without any. A bound statement holds the `DeclaredTable` made of it, with the handle and the declaration in
   it: `has_constraint_support` is no matter of this package, and the planner reads it there. A `ModuleCall` of a
   `SchemaPlan` has the `DeclaredTable` too, and its `ModuleWork` says what becomes of the handle. For CREATE VIRTUAL
   TABLE it is a new one, which `Instruction::VirtualCreate` connects and the connection keeps. DROP TABLE and a rename
   ask for the table as every statement over it does, so without its module they are `no such module`, as in SQLite. A
-  declaration with more columns than `SchemaSettings::limits` allows
-  or with a NUL in a text is `vtable constructor failed`, and so is a `row_key` that is no column or stands beside the
-  key of a table WITHOUT ROWID, and a table WITHOUT ROWID that takes writes with a key of several columns.
+  declaration with more columns than `SchemaSettings::limits` allows or with a NUL in a text is
+  `vtable constructor failed`, and so is a table WITHOUT ROWID that takes writes with a key of several columns.
+- `Environment::read_declaration` reads the CREATE TABLE by which a module declares its table, with the messages of
+  `sqlite3_declare_vtab`. A `SqlCompiler` of `sqlite_vm` answers a call of that name by it.
 - `Authorizer`, if there is one, is asked for each `Access` of a statement, as `sqlite3_set_authorizer` sets it.
 - `SchemaSettings` holds the limits and the switches of the connection, each with the default of SQLite.
 - `TextSettings` of `sqlite_vm` belongs to one text, with the default of a plain statement. For the SQL that a virtual
@@ -467,7 +468,9 @@ limit. Beside them:
 - **A virtual table named `sqlite_sequence` or `sqlite_stat1` to `sqlite_stat4`**, which only `writable_schema` can make,
   keeps its rows where DROP TABLE, DROP INDEX, a rename of a table, or ANALYZE of one table or index changes them in
   SQLite.
-- **The index of a virtual table WITHOUT ROWID** has the name of the table in its own, as in `sqlite_butoindex_t_1`.
+- **The CREATE TABLE by which a module declares its table** can have any name for the table. SQLite refuses one in a
+  database that is not there and one that begins with `sqlite_`.
+- **The index of the key that a module declares** has the name of the table in its own, as in `sqlite_butoindex_t_1`.
   SQLite puts the name there that the module gives the table in its declaration.
 - **A limit on columns that is lowered later** counts for every virtual table. SQLite goes on with one that it connected
   before.

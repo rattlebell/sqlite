@@ -50,7 +50,9 @@ assert_eq!(error.to_string(), "Expression tree is too large (maximum depth 2)");
 - `Limits::set(limit, value)` and `get(limit)` are those of `sqlite3_limit` that count while SQLite parses, each with
   the default of SQLite, above which none goes: `StatementLength`, `Columns`, `ExpressionDepth`, `ParserDepth`,
   `CompoundTerms`, `FunctionArguments`, and `ParameterNumber`.
-- `TextSource::StoredSchema` is for the texts of a schema table, in which SQLite takes what it refuses from a caller.
+- `TextSource::StoredSchema` is for the texts of a schema table, in which SQLite takes what it refuses from a caller, and
+  `TextSource::ModuleDeclaration` for the `CREATE TABLE` by which a module declares its virtual table. A UNIQUE, a CHECK,
+  and a foreign key do nothing there, so the tree holds none of them.
 
 `ParseError { kind: ParseErrorKind, offset: Option<usize> }`: its `Display` is the message of SQLite, and `offset` is
 the byte `sqlite3_error_offset` gives, `None` where that gives -1.
@@ -132,6 +134,9 @@ One message is not of SQLite: `statement nests too deep: the tree holds at most 
 `TreeTooDeep`. SQLite takes such a statement, which stacks thousands of expressions through clauses that reset the
 height it holds to its limit. The bound keeps the tree from overflowing the stack of whoever walks it, and no setting
 changes it.
+
+Another message comes under `TextSource::ModuleDeclaration` alone: `virtual tables cannot use computed columns`, the kind
+`GeneratedModuleColumn`.
 
 SQLite gives the messages below too while it prepares a statement, and `parse` takes each such statement. So they are due
 in `sqlite_schema` and the packages above it. The check fails at a message of SQLite that stands in neither table. Left

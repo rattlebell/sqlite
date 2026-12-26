@@ -144,6 +144,12 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - show functions and virtual tables by their names (#67)
   - `BoundFunction` is gone. The `function` of a `BoundCall`, a `BoundAggregate`, and a `BoundWindowCall` is an
     `Arc<FunctionDefinition>`, which reads the same and whose `Debug` prints the name too.
+- let a module declare its table by SQL (#69)
+  - `ModuleTable` and `DeclaredTable` have no `row_key` any more. The `TableDeclaration` says it, as
+    `KeyDeclaration::Integer`.
+- build on `rattlebell__sqlite_syntax` 0.2.0 (#69)
+  - The `Text` and the `Limits` it takes are those of this version.
+  - The `direction` of an `IndexTerm` and of a `SortOrder` is a `SortDirection` of `sqlite_format`.
 
 ### Features
 
@@ -175,6 +181,13 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - plan by the samples of sqlite_stat4 (#68)
   - `DatabaseSchema::statistics_queries` gives the statements that read what ANALYZE left, one for each of
     `sqlite_stat1` and `sqlite_stat4` that is there.
+- let a module declare its table by SQL (#69)
+  - `Environment::read_declaration` reads the CREATE TABLE by which a module declares its table, with the messages of
+    SQLite, for the method of that name of a `SqlCompiler` of `sqlite_vm`.
+  - A column that a module declares NOT NULL is one in its `Table`, so `table_info` shows it, and `IS NULL` of it is 0.
+  - A key that a module declares beside the rowid has an index in its `Table`, and `table_info` and `index_list` show it.
+    One in place of the rowid keeps its collations and its directions. INDEXED BY takes the index of either.
+  - `IndexValue::column` gives the column that a term of an index is.
 
 ### Fixes
 

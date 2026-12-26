@@ -85,7 +85,7 @@ export const valueTypes = {
   seltablist: 'FromClause',
   setlist: 'Vec<Assignment>',
   sortlist: 'Vec<OrderingTerm>',
-  sortorder: 'Option<Direction>',
+  sortorder: 'Option<SortDirection>',
   stl_prefix: 'Option<(FromClause, JoinOperator)>',
   table_option: 'TableOptions',
   table_option_set: 'TableOptions',
