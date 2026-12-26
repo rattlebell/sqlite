@@ -65,6 +65,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - check the rows of a database against its schema (#72)
   - `Instruction::CheckIntegrity` has the new field `scope`, the `IntegrityScope` of `sqlite_btree`, and the new field
     `counts`, the registers that take how many entries each tree has.
+- let a connection set what a PRAGMA sets (#70)
+  - `MachineSettings` has the new field `is_query_only`. `false` keeps what it did.
 
 ### Features
 
@@ -175,6 +177,13 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `Instruction::EntryRowid` reads the rowid of an entry.
   - `StrictType::stored_types` gives the types of the values that a record holds for a column of a STRICT table, and
     `ValueType::name` what `typeof` answers.
+- let a connection set what a PRAGMA sets (#70)
+  - `MachineSettings::is_query_only` has each statement fail that would write, as `PRAGMA query_only` does.
+  - `Machine::secure_delete`, `set_secure_delete`, `new_database`, and `change_new_database` read and change these of a
+    database at any time, `Machine::release_memory` gives the memory of all caches back, and `Machine::has_temporary`
+    tells whether the temporary database is open.
+  - `DatabaseReader::header`, `data_version`, `has_changes`, and `is_within_transaction` tell of a database and the
+    transaction over it.
 
 ### Fixes
 

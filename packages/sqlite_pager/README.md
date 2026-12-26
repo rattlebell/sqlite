@@ -64,18 +64,21 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
     the next write transaction on.
   - `set_waiting(Waiting)`: how each later call waits for the lock of another program. A new pager does not wait.
   - What a connection asks beside the pages: `data_version() -> u32`, the number of `PRAGMA data_version`, which changes
-    once a transaction finds a change of somebody else, `counters() -> CacheCounters`, and
-    `log_frame_count() -> Option<u32>`, the committed frames of the open log.
+    once a transaction finds a change of somebody else, `counters() -> CacheCounters`,
+    `log_frame_count() -> Option<u32>`, the committed frames of the open log, and `has_changes() -> bool`, whether the
+    open transaction has changed a page. `release_cache` gives the memory of every page back that the file has as it is.
 - `PageCopy`, the exchange of all pages of one database for those of another one, for VACUUM and an online backup.
   `step(&mut self, source: &mut Pager, target: &mut Pager, pages) -> Result<CopyProgress, PagerError>` copies the next
   `pages` pages. It begins the write transaction of the target where none is open, and the caller ends it: with
   `commit` once `CopyProgress::is_done`, or at any time with `rollback`, which brings the old database back.
   `CopyProgress { pages_left, page_count }` counts in pages of the source.
-- `PagerOptions { access, settings }` and `PagerSettings { journal_mode, synchronous, cache_limit,
-  auto_checkpoint_frames, max_page_count, keeps_lock }`, whose `Default` is what SQLite starts with. Past
-  `max_page_count` a new page is `PagerError::Full`. `keeps_lock` is `PRAGMA locking_mode = EXCLUSIVE`. `cache_limit` is
-  a `CacheLimit`, either a number of `Pages` or the `Bytes` that they may take, for whoever does not know how large the
-  pages of a database are before it opens it.
+- `PagerOptions { access, settings }` and `PagerSettings { journal_mode, synchronous, cache_limit, spill_limit,
+  auto_checkpoint_frames, max_page_count, keeps_lock, journal_size_limit }`, whose `Default` is what SQLite starts with.
+  Past `max_page_count` a new page is `PagerError::Full`. `keeps_lock` is `PRAGMA locking_mode = EXCLUSIVE`.
+  `cache_limit` is a `CacheLimit`, either a number of `Pages` or the `Bytes` that they may take, for whoever does not
+  know how large the pages of a database are before it opens it. Past `spill_limit` too, a full cache writes changed
+  pages before the commit, and with `None` it grows. `journal_size_limit` is how many bytes stay of a journal that
+  `JournalMode::Persist` leaves behind.
 - `Waiting { patience, interrupt }`: `Patience::Timeout(milliseconds)` sleeps between the tries by the clock of the file
   system, a little longer each time. `Patience::Handler(closure)` gets how often the call asked it before and answers
   whether to try again, as the callback of `sqlite3_busy_handler`, and does the waiting itself. `interrupt` is a flag

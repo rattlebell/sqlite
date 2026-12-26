@@ -23,6 +23,12 @@ use crate::engine::modules::{ModuleTables, ModuleView};
 use crate::error::Error;
 use crate::flags::{Flag, Flags};
 use crate::limits::Limits;
+use crate::settings::Settings;
+
+/// The options of a build of SQLite that has what this package has, each without `SQLITE_`: `PRAGMA compile_options`
+/// and `sqlite_compileoption_get`.
+pub(crate) const COMPILE_OPTIONS: [&str; 4] =
+    ["ENABLE_FTS5", "ENABLE_MATH_FUNCTIONS", "ENABLE_PERCENTILE", "ENABLE_RTREE"];
 
 /// Everything beside its text that decides what a statement becomes. It is never changed in place: `SharedState`
 /// replaces it, so whoever took one goes on with that while a virtual table or a program changes the connection.
@@ -38,10 +44,13 @@ pub(crate) struct CompilerState {
     pub(crate) flags: Flags,
     /// The limits as `Limits::bounded` gives them.
     pub(crate) limits: Limits,
+    /// `PRAGMA analysis_limit`
+    pub(crate) analysis_limit: u32,
     /// The modules, with the handles of their tables.
     pub(crate) modules: ModuleTables,
     /// The encoding of every database.
     pub(crate) encoding: TextEncoding,
+    is_like_case_sensitive: bool,
     functions: Arc<FunctionRegistry>,
     time_zone: Arc<dyn TimeZone + Send + Sync>,
     /// One for the whole connection, since its functions tell by what they share with its tables which match is meant.
@@ -74,6 +83,8 @@ pub(crate) enum CompileFailure {
     ProgramTooLarge,
     /// The system starts no thread for the stack that a compile needs.
     NoStack,
+    /// A task of the engine ran and refused what it was asked for. SQLite says some of these before it runs.
+    TaskFailed(CallError),
 }
 
 /// A state that someone goes by, also once it is not that of now any more. The schemas of one hold trees as deep as
@@ -91,13 +102,9 @@ pub(crate) struct SharedState {
 
 impl CompilerState {
     /// For a connection that has read no schema yet: as long as nobody did, each database counts as an empty one.
-    pub(crate) fn new(
-        flags: Flags,
-        limits: Limits,
-        time_zone: Arc<dyn TimeZone + Send + Sync>,
-        encoding: TextEncoding,
-        main_access: DatabaseAccess,
-    ) -> CompilerState {
+    pub(crate) fn new(settings: &Settings, main_access: DatabaseAccess) -> CompilerState {
+        let (encoding, limits) = (settings.new_database.encoding, settings.limits.bounded());
+        let (time_zone, is_like_case_sensitive) = (Arc::clone(&settings.time_zone), settings.is_like_case_sensitive);
         let main = empty_schema(DatabaseId::MAIN, "main", main_access, encoding);
         let temporary = empty_schema(DatabaseId::TEMPORARY, "temp", DatabaseAccess::ReadWrite, encoding);
         let full_text = Arc::new(Fts5::new());
@@ -106,11 +113,13 @@ impl CompilerState {
             generation: 0,
             catalog: Catalog::new(main, temporary),
             statistics: Statistics::default(),
-            flags,
+            flags: settings.flags,
             limits,
+            analysis_limit: settings.analysis_limit,
             modules: ModuleTables::new(of_packages.into_iter().flatten()),
             encoding,
-            functions: Arc::new(functions_under(&limits, &time_zone, &full_text)),
+            is_like_case_sensitive,
+            functions: Arc::new(functions_under(&limits, is_like_case_sensitive, &time_zone, &full_text)),
             time_zone,
             full_text,
         }
@@ -118,8 +127,25 @@ impl CompilerState {
 
     /// Takes other limits, also into the functions that hold one of them.
     pub(crate) fn take_limits(&mut self, limits: Limits) {
-        self.functions = Arc::new(functions_under(&limits, &self.time_zone, &self.full_text));
         self.limits = limits;
+        self.renew_functions();
+    }
+
+    /// Sets whether a and A differ to LIKE. `PRAGMA case_sensitive_like`
+    pub(crate) fn take_like_case(&mut self, is_case_sensitive: bool) {
+        self.is_like_case_sensitive = is_case_sensitive;
+        self.renew_functions();
+    }
+
+    fn renew_functions(&mut self) {
+        let is_like_case_sensitive = self.is_like_case_sensitive;
+        let functions = functions_under(&self.limits, is_like_case_sensitive, &self.time_zone, &self.full_text);
+        self.functions = Arc::new(functions);
+    }
+
+    /// The functions that a statement can call.
+    pub(crate) fn functions(&self) -> &FunctionRegistry {
+        &self.functions
     }
 
     /// Takes the encoding that the main database turned out to have. A temporary database that nobody put something
@@ -168,6 +194,7 @@ impl CompilerState {
         let (mut schema, mut planner) = (SchemaSettings::default(), PlannerSettings::default());
         self.flags.write_into(&mut schema, &mut planner);
         self.limits.write_into_schema(&mut schema);
+        planner.analysis_limit = self.analysis_limit;
         (schema, planner)
     }
 
@@ -240,8 +267,15 @@ pub(crate) fn set_flag(machine: &mut Machine, state: &SharedState, flag: Flag, i
     if state.get().flags.is_on(flag) != is_on {
         state.replace(|state| state.flags.set(flag, is_on));
     }
-    if flag == Flag::DeferredForeignKeys {
-        machine.set_defer_foreign_keys(is_on);
+    tell_machine(machine, flag, is_on);
+}
+
+/// Sets a switch that the machine goes by there too.
+pub(crate) fn tell_machine(machine: &mut Machine, flag: Flag, is_on: bool) {
+    match flag {
+        Flag::DeferredForeignKeys => machine.set_defer_foreign_keys(is_on),
+        Flag::QueryOnly => machine.change_settings(|settings| settings.is_query_only = is_on),
+        _ => (),
     }
 }
 
@@ -283,6 +317,20 @@ impl From<BuildError> for CompileFailure {
     }
 }
 
+/// What a task or a question ran for itself, and how that failed.
+impl From<CallError> for CompileFailure {
+    fn from(error: CallError) -> CompileFailure {
+        CompileFailure::NotRun(error)
+    }
+}
+
+/// The same for a call of the machine.
+impl From<VmError> for CompileFailure {
+    fn from(error: VmError) -> CompileFailure {
+        CompileFailure::NotRun(error.into())
+    }
+}
+
 /// What the program gets whose statement it was.
 impl From<CompileFailure> for Error {
     fn from(failure: CompileFailure) -> Error {
@@ -292,6 +340,7 @@ impl From<CompileFailure> for Error {
             CompileFailure::Missing(what) => Error::unsupported(&what),
             CompileFailure::ProgramTooLarge => Error::program_too_large(),
             CompileFailure::NoStack => Error::without_stack(),
+            CompileFailure::TaskFailed(error) => error.into(),
         }
     }
 }
@@ -301,7 +350,7 @@ impl From<CompileFailure> for Error {
 impl From<CompileFailure> for CallError {
     fn from(failure: CompileFailure) -> CallError {
         let (error, told) = match failure {
-            CompileFailure::NotRun(error) => return error,
+            CompileFailure::NotRun(error) | CompileFailure::TaskFailed(error) => return error,
             CompileFailure::Refused(refusal) => {
                 let told = Error::from(refusal);
                 (find_refusal_error(told.code()), told)
@@ -329,12 +378,15 @@ fn find_refusal_error(code: ResultCode) -> VmError {
 /// The built-in functions, with those of JSON, of the full text search, and of the R-tree.
 fn functions_under(
     limits: &Limits,
+    is_like_case_sensitive: bool,
     time_zone: &Arc<dyn TimeZone + Send + Sync>,
     full_text: &Fts5,
 ) -> FunctionRegistry {
-    let mut like = LikeSettings::default();
+    let mut like = LikeSettings { is_case_sensitive: is_like_case_sensitive, ..LikeSettings::default() };
     limits.write_into_like(&mut like);
-    let settings = FunctionSettings { time_zone: Arc::clone(time_zone), like, ..FunctionSettings::default() };
+    let compile_options = COMPILE_OPTIONS.into_iter().map(String::from).collect();
+    let time_zone = Arc::clone(time_zone);
+    let settings = FunctionSettings { time_zone, like, compile_options, ..FunctionSettings::default() };
     let mut functions = FunctionRegistry::new(settings);
     rattlebell__sqlite_json::register(&mut functions);
     full_text.register_functions(&mut functions);
