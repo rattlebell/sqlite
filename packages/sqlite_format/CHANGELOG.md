@@ -6,7 +6,7 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
 
 ### Breaking changes
 
-- take a collation of the caller as a closure (#NN)
+- take a collation of the caller as a closure (#76)
   - `CollatingFunction` is the type of a closure over the two texts in place of a trait with the method `compare`, and
     `Collation::Custom` holds an `Arc<CollatingFunction>`. A struct that had the trait becomes a closure that owns what
     it held.
