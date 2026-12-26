@@ -1,29 +1,30 @@
 //! PRAGMA integrity_check, quick_check, and foreign_key_check: the messages for each kind of fault, as SQLite 3.55.0
 //! gives them, and files that are damaged in every place. The comparison with sqlite3 has many more schemas and rows.
 
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::{AutoVacuum, TextEncoding, Value};
 use rattlebell__sqlite_planner::{plan_foreign_key_check, plan_integrity_check, IntegrityCheck};
-use rattlebell__sqlite_schema::CheckedTables;
+use rattlebell__sqlite_vm::DatabaseId;
 use sqlite_schema_tests::support::text as name_text;
 use sqlite_test_support::databases::new_database;
 use sqlite_test_support::pages::{for_each_damage, for_each_exchange, geometry, in_encoding, put_pieces, ENCODINGS};
 use sqlite_vm_tests::shelf::Shelf;
-use sqlite_vm_tests::support::{integer, text, Rows, NULL};
+use sqlite_vm_tests::support::{integer, text, Rows, MALFORMED, NULL};
 
 use super::support::{empty_connection, FailureStage, PlannedConnection, SharedModule, MAIN_PATH};
 
 const PAGE_SIZE: usize = 512;
-
-const DAMAGED: &str = "database disk image is malformed";
 
 pub fn run() {
     for encoding in ENCODINGS {
         check_messages(encoding);
     }
     check_budget(empty_connection());
+    check_unreadable_record(empty_connection());
+    check_values(empty_connection());
+    check_free_pages();
+    check_collations(empty_connection());
     check_named_tables(empty_connection());
     check_modules(empty_connection());
     check_records();
@@ -124,22 +125,115 @@ fn check_budget(mut connection: PlannedConnection) {
     check_answer(&mut connection, "PRAGMA temp.integrity_check", &["ok"]);
     // The check of one table does not look for pages that nothing uses.
     check_answer(&mut connection, "PRAGMA integrity_check(t)", &[null, null]);
+
+    // The first database ends the check with its three messages, and a further one begins behind them.
+    let file = connection.file(MAIN_PATH);
+    connection.plant("/second", &file);
+    connection.rows("ATTACH '/second' AS second");
+    let of_main = [pages, null, null];
+    let of_second = ["*** in database second ***\nPage 3: never used", null, null];
+    for most in 1..=7 {
+        let messages: Vec<&str> = of_main.into_iter().chain(of_second).take(most).collect();
+        check_answer(&mut connection, &format!("PRAGMA integrity_check({})", most), &messages);
+    }
+    check_answer(&mut connection, "PRAGMA second.integrity_check(2)", &of_second[..2]);
+}
+
+/// A record that cannot be read ends the check of every database.
+fn check_unreadable_record(mut connection: PlannedConnection) {
+    connection.rows("CREATE TABLE t(a); INSERT INTO t VALUES (NULL), (x'deadbeef'), (NULL)");
+    let mut file = reopened(connection, &[("t", "CREATE TABLE t(a NOT NULL)")]).file(MAIN_PATH);
+    let sound = [2, 20, 0xde, 0xad, 0xbe, 0xef];
+    let place = file.windows(sound.len()).position(|bytes| bytes == sound).unwrap();
+    // The header says that it is longer than the record.
+    file[place] = 0x7f;
+    let mut connection = PlannedConnection::over_bytes(&file).unwrap();
+    connection.plant("/second", &file);
+    connection.rows("ATTACH '/second' AS second");
+    for check in ["PRAGMA integrity_check", "PRAGMA integrity_check(2)", "PRAGMA second.quick_check"] {
+        check_answer(&mut connection, check, &["NULL value in t.a", MALFORMED]);
+    }
+}
+
+/// What stands behind the name of the pragma is a number of messages or a table. `sqlite3GetInt32` in `util.c` reads
+/// the token as it is written, but for a minus.
+fn check_values(mut connection: PlannedConnection) {
+    connection.rows("CREATE TABLE t(a); CREATE TABLE \"2024\"(a); INSERT INTO t VALUES (NULL), (NULL), (NULL)");
+    let mut connection = reopened(connection, &[("t", "CREATE TABLE t(a NOT NULL)")]);
+    let nulls = ["NULL value in t.a"; 3];
+    for (value, count) in [
+        ("2", 2), ("+2", 2), ("-2", 2), ("2.9", 2), ("1e1", 1), ("0x1", 1), ("-0X2", 2), ("0002", 2), ("0x0002", 2),
+        ("0", 3), ("0x0", 3), ("2147483647", 3), ("0x7fffffff", 3), ("t", 3),
+    ] {
+        check_answer(&mut connection, &format!("PRAGMA integrity_check({})", value), &nulls[..count]);
+        check_answer(&mut connection, &format!("PRAGMA quick_check = {}", value), &nulls[..count]);
+    }
+    for value in ["\"2024\"", "'2024'"] {
+        check_answer(&mut connection, &format!("PRAGMA integrity_check({})", value), &["ok"]);
+    }
+    for (value, name) in [
+        ("'1'", "1"), ("\"0x1\"", "0x1"), ("''", ""), (".5", ".5"), ("2147483648", "2147483648"),
+        ("-2147483648", "-2147483648"), ("99999999999", "99999999999"), ("0x80000000", "0x80000000"),
+        ("0x100000001", "0x100000001"), ("on", "on"),
+    ] {
+        let failure = (FailureStage::Preparing, format!("no such table: {}", name));
+        assert_eq!(connection.failure(&format!("PRAGMA integrity_check({})", value)), failure);
+    }
+}
+
+/// `sqlite3BtreeIntegrityCheck` takes the freelist for a part of the schema table where that one stands second. Each
+/// view is a tree without a root, and those of these names come before the schema table.
+fn check_free_pages() {
+    let faults = "*** in database main ***\nFreelist: size is 1 but should be 99";
+    for (views, message) in [(&[][..], faults), (&["v1"], faults), (&["v1", "v2"], "ok"), (&["v1", "v2", "v3"], "ok")] {
+        let mut connection = small_pages();
+        connection.rows("CREATE TABLE u(a); DROP TABLE u");
+        for view in views {
+            connection.rows(&format!("CREATE VIEW {} AS SELECT 1", view));
+        }
+        let mut file = connection.file(MAIN_PATH);
+        put_pieces(&mut file, PAGE_SIZE, &[(1, 36, "00000063")]);
+        let mut connection = PlannedConnection::over_bytes(&file).unwrap();
+        check_answer(&mut connection, "PRAGMA integrity_check", &[message]);
+        check_answer(&mut connection, "PRAGMA integrity_check(sqlite_schema)", &[faults]);
+    }
+}
+
+/// Both checks open every index, so they need its collations.
+fn check_collations(mut connection: PlannedConnection) {
+    connection.rows("CREATE TABLE t(a); CREATE INDEX i ON t(a); INSERT INTO t VALUES (1)");
+    let mut connection = reopened(connection, &[("i", "CREATE INDEX i ON t(a COLLATE mine)")]);
+    let failure = (FailureStage::Preparing, "no such collation sequence: mine".to_string());
+    for check in ["PRAGMA integrity_check", "PRAGMA quick_check", "PRAGMA quick_check(t)"] {
+        assert_eq!(connection.failure(check), failure, "{}", check);
+    }
 }
 
 fn check_named_tables(mut connection: PlannedConnection) {
     connection.create(&["CREATE TABLE t(a)", "CREATE VIEW v AS SELECT a FROM t"]);
     let schema = connection.schema();
     let (catalog, environment) = (&schema.catalog, &schema.environment);
-    let named = |name: &str| CheckedTables::Named { database: None, name: name_text(name) };
-    let most_messages = NonZeroU32::new(1).unwrap();
+    let of_table = |database, name: &str| {
+        IntegrityCheck { database, table: Some(name_text(name)), is_quick: false, most_messages: None }
+    };
     for name in ["T", "v", "sqlite_schema"] {
-        let check = IntegrityCheck { tables: named(name), is_quick: false, most_messages };
+        let check = of_table(None, name);
         assert!(plan_integrity_check(&check, catalog, environment).is_ok(), "{}", name);
-        assert!(plan_foreign_key_check(&check.tables, catalog, environment).is_ok(), "{}", name);
+        let children = plan_foreign_key_check(None, check.table.as_ref(), catalog, environment);
+        assert!(children.is_ok(), "{}", name);
     }
-    let check = IntegrityCheck { tables: named("gone"), is_quick: true, most_messages };
-    let failure = plan_integrity_check(&check, catalog, environment).err().unwrap();
-    assert_eq!(failure.to_string(), "no such table: gone");
+    for (database, message) in
+        [(None, "no such table: gone"), (Some(DatabaseId::MAIN), "no such table: main.gone")]
+    {
+        let check = of_table(database, "gone");
+        let failure = plan_integrity_check(&check, catalog, environment).err().unwrap();
+        assert_eq!(failure.to_string(), message);
+        let failure = plan_foreign_key_check(database, check.table.as_ref(), catalog, environment).err().unwrap();
+        assert_eq!(failure.to_string(), message);
+    }
+    // No `ok` stands for a database that is not there.
+    let check = IntegrityCheck::of_pragma(Some(DatabaseId::attached(1)), None, true);
+    assert!(plan_integrity_check(&check, catalog, environment).is_err());
 }
 
 /// The module of a virtual table says itself what is wrong with it, behind everything else.
@@ -212,7 +306,7 @@ fn check_overflow_chain(mut connection: PlannedConnection) {
         let expected: Rows = messages.iter().map(|message| vec![text(message)]).collect();
         assert_eq!(answer.rows, expected, "{}", definition);
         let failure = answer.failure.map(|(_, failure)| failure.message);
-        assert_eq!(failure.as_deref(), definition.contains("CHECK").then_some(DAMAGED), "{}", definition);
+        assert_eq!(failure.as_deref(), definition.contains("CHECK").then_some(MALFORMED), "{}", definition);
     }
 }
 
@@ -231,7 +325,7 @@ fn check_damaged_files(mut connection: PlannedConnection) {
             assert!(answer.rows.len() <= 100, "{}", check);
             messages += answer.rows.len();
             if let Some((_, failure)) = answer.failure {
-                assert_eq!(failure.message, DAMAGED, "{}", check);
+                assert_eq!(failure.message, MALFORMED, "{}", check);
             }
         }
     };

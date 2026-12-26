@@ -73,6 +73,14 @@ const cutFile = (random, database) =>
   return { step: `the file is cut to ${length} bytes${isPageCountOld ? ', its page count is old' : ''}`, file: file };
 };
 
+// The pages of the tree of the schema, for damageDatabase.
+export const askForSchemaPages = async (sqlite) =>
+{
+  const pages = await sqlite.ask("SELECT group_concat(pageno) FROM dbstat WHERE name = 'sqlite_schema';");
+
+  return pages.split(',').map(Number);
+};
+
 // A damaged copy of the file of database, which is { file, pageSize, schemaPages }, and the step that says what is
 // another.
 export const damageDatabase = (random, database) =>

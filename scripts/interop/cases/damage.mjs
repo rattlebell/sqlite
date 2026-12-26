@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 
 import { buildBatches } from '../batches.mjs';
 import { expectAnswer, expectText, openSqlite, openTrees } from '../bench.mjs';
-import { damageDatabase, isDifferenceStated } from '../damage.mjs';
+import { askForSchemaPages, damageDatabase, isDifferenceStated } from '../damage.mjs';
 import { applyLayout, formatLayout } from '../layouts.mjs';
 import { createRandom } from '../random.mjs';
 import { createSqliteStore } from '../stores.mjs';
@@ -31,12 +31,10 @@ const writeDatabase = async (bench, sqlite, layout, random) =>
     await store.applyBatch(batch);
   }
 
-  const schemaPages = await sqlite.ask("SELECT pageno FROM dbstat WHERE name = 'sqlite_schema';");
-
   return {
     file: await readFile(bench.databasePath),
     pageSize: layout.pageSize,
-    schemaPages: schemaPages.split('\n').map(Number),
+    schemaPages: await askForSchemaPages(sqlite),
   };
 };
 

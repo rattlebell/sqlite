@@ -109,8 +109,6 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - list the pragmas that read the schema (#52)
   - `read_schema_pragma` gives the rows alone, a `Vec<Vec<Value>>`, and `PragmaRows` is gone. `SchemaPragma::columns`
     names the columns, also before a statement runs.
-  - The `value` of `BoundStatement::Pragma` is one `Text`, without quotes and with its minus, in place of a
-    `PragmaValue`.
 - complete what a planner asks of constants and triggers (#61)
   - `BoundExpression` has the field `decides_nothing`, whether it is a number that decides no AND and no OR.
     `computed_part` keeps both sides beside it, and `likeness` does not ask for it. `BoundExpression::plain` sets it to
@@ -170,7 +168,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `DatabaseSchema::opened` gives the `OpenDatabase` that the schema is of.
 - check the rows of a database against its schema (#64)
   - `find_checked_relations` and `find_checked_children` give the tables, with their constraints, that
-    `PRAGMA integrity_check` and `PRAGMA foreign_key_check` go over, by a `CheckedTables`.
+    `PRAGMA integrity_check` and `PRAGMA foreign_key_check` go over, by the database and the table that these name.
+  - `child_fields` says where the columns of a foreign key stand in a row of the child.
 - complete what a planner asks of a statement (#32)
   - The statement VACUUM holds the trees and the rows that the new database gets, and the tables to copy, in the order of
     SQLite.
