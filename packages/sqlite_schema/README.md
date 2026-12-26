@@ -309,7 +309,8 @@ A `DatabaseChange` lists what has to happen in one database, in the order of its
    where no key names the table, not even one that cannot be bound;
 3. the changes of `sqlite_sequence` and `sqlite_stat1` to `sqlite_stat4`, with the foreign keys that name these tables as
    for any other DELETE or UPDATE, so that `PreparedStatement::row_programs` can hold their actions;
-4. the format and the encoding of a new database, and the trees to make;
+4. the format of a new database, its encoding, which a first temporary trigger settles without a format, and the trees
+   to make;
 5. the rows of the schema table that come, change, and go;
 6. the checks that every present row has to pass, each with the `RefusedRows`, which say how the statement fails, with a
    message or with the bare `constraint failed`, and whether SQLite judges one row after the other or looks for one with
