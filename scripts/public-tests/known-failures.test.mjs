@@ -28,16 +28,31 @@ describe('parseKnownFailures', () =>
   });
 });
 
+const buildOutcome = (failures, passedOverPlaces = []) =>
+{
+  return { name: 'a.test', failures: failures, passedOverPlaces: passedOverPlaces };
+};
+
 describe('compareWithKnown', () =>
 {
   it('finds new failures and entries that pass, and says nothing of a file that did not run', () =>
   {
     const known = ['a.test:1', 'a.test:2', 'long.test:1'].map((place) => buildEntry(place));
-    const failures = [{ place: 'a.test:1' }, { place: 'a.test:3' }];
+    const outcome = buildOutcome([{ place: 'a.test:1' }, { place: 'a.test:3' }]);
 
-    assert.deepEqual(compareWithKnown(known, failures, new Set(['a.test'])), {
+    assert.deepEqual(compareWithKnown(known, [outcome]), {
       unknown: [{ place: 'a.test:3' }],
       mended: [buildEntry('a.test:2')],
+    });
+  });
+
+  it('says nothing of an entry whose record was passed over, and finds one whose record is gone', () =>
+  {
+    const known = ['a.test:5', 'a.test:900'].map((place) => buildEntry(place));
+
+    assert.deepEqual(compareWithKnown(known, [buildOutcome([], ['a.test:5', 'a.test:6'])]), {
+      unknown: [],
+      mended: [buildEntry('a.test:900')],
     });
   });
 });
@@ -52,10 +67,21 @@ describe('renewKnownFailures', () =>
       { place: 'a.test:3', fault: 'x'.repeat(200), sql: 'SELECT 1' },
     ];
 
-    assert.deepEqual(renewKnownFailures(known, failures, new Set(['a.test']), () => 'sqlite_planner'), [
+    assert.deepEqual(renewKnownFailures(known, [buildOutcome(failures)], () => 'sqlite_planner'), [
       buildEntry('long.test:1'),
       { place: 'a.test:1', packageName: 'sqlite_btree', fault: 'fails: a b' },
       { place: 'a.test:3', packageName: 'sqlite_planner', fault: `${'x'.repeat(100)}...` },
+    ]);
+  });
+
+  it('keeps an entry whose record was passed over, and drops one whose record is gone', () =>
+  {
+    const known = ['a.test:5', 'a.test:7', 'a.test:900'].map((place) => buildEntry(place));
+    const outcome = buildOutcome([{ place: 'a.test:5', fault: 'fails: a' }], ['a.test:5', 'a.test:7']);
+
+    assert.deepEqual(renewKnownFailures(known, [outcome], () => 'sqlite_planner'), [
+      { ...buildEntry('a.test:5'), fault: 'fails: a' },
+      buildEntry('a.test:7'),
     ]);
   });
 });
@@ -67,6 +93,8 @@ describe('findFailingPackage', () =>
     const find = (fault, sql) => findFailingPackage({ fault: fault, sql: sql });
 
     assert.equal(find('fails: no such module: fts5', 'CREATE VIRTUAL TABLE t USING fts5(a)'), 'sqlite');
+    assert.equal(find('connection gave no answer in 20 seconds', 'SELECT 1'), 'sqlite');
+    assert.equal(find('connection ended before its answer', 'SELECT json_array(1)'), 'sqlite');
     assert.equal(find('gives other rows', 'SELECT json_array(1)'), 'sqlite_json');
     assert.equal(find('gives other rows', 'SELECT 1'), 'sqlite_planner');
   });

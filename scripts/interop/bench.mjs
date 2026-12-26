@@ -44,7 +44,8 @@ export const toDatabasePaths = (databasePath) =>
 
 // What one case works with: a folder of its own with one database, the programs it starts on that, and the steps it
 // took. programs holds the paths sqlite3, samplingSqlite3, which scripts/sampling-sqlite.sh builds, and testProgram.
-export const openBench = async (programs) =>
+// timeoutMs is how long each program may take for an answer, where the time of startLiveProgram is not meant.
+export const openBench = async (programs, { timeoutMs } = {}) =>
 {
   const folder = await mkdtemp(join(tmpdir(), 'sqlite-interop-'));
   const paths = toDatabasePaths(join(folder, DATABASE_NAME));
@@ -56,6 +57,7 @@ export const openBench = async (programs) =>
     const program = startLiveProgram({
       ...params,
       folder: folder,
+      timeoutMs: timeoutMs,
       note: (step) => steps.push(step),
     });
     started.push(program);
@@ -91,7 +93,8 @@ export const openBench = async (programs) =>
   return {
     steps: steps,
 
-    // For work the steps before did not lead to, such as that on another file.
+    // For work the steps before did not lead to, such as that on another file, and for a caller that shows no steps,
+    // which would keep each command and each answer until the bench closes.
     restartSteps: (...firstSteps) =>
     {
       steps.splice(0, steps.length, ...firstSteps);

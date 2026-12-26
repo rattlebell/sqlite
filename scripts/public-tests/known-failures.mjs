@@ -47,15 +47,30 @@ export const formatKnownFailures = (entries) =>
   return entries.toSorted(comparePlaces).map(({ place, fault }) => `${place} ${fault}\n`).join('');
 };
 
-// What a run of files says against the list: the failures that are not on it, and its entries that did not fail. An
-// entry of a file that did not run says nothing.
-export const compareWithKnown = (known, failures, files) =>
+const findFailures = (outcomes) => outcomes.flatMap((outcome) => outcome.failures);
+
+const toPlaces = (entries) => new Set(entries.map((entry) => entry.place));
+
+// The entries of which the outcomes of a run say nothing: those of a file that did not run, and those whose record
+// stands behind a gap. An entry whose record is not in its file any more is none of them, so it does not stay for ever.
+const findUnjudgedEntries = (known, outcomes) =>
 {
-  const [knownPlaces, failedPlaces] = [known, failures].map((entries) => new Set(entries.map((entry) => entry.place)));
+  const files = new Set(outcomes.map((outcome) => outcome.name));
+  const passedOverPlaces = new Set(outcomes.flatMap((outcome) => outcome.passedOverPlaces));
+
+  return known.filter(({ place }) => !files.has(splitPlace(place).file) || passedOverPlaces.has(place));
+};
+
+// What the outcomes of a run say against the list: the failures that are not on it, and its entries that did not fail.
+export const compareWithKnown = (known, outcomes) =>
+{
+  const failures = findFailures(outcomes);
+  const knownPlaces = toPlaces(known);
+  const stayingPlaces = toPlaces([...findUnjudgedEntries(known, outcomes), ...failures]);
 
   return {
     unknown: failures.filter(({ place }) => !knownPlaces.has(place)),
-    mended: known.filter(({ place }) => files.has(splitPlace(place).file) && !failedPlaces.has(place)),
+    mended: known.filter(({ place }) => !stayingPlaces.has(place)),
   };
 };
 
@@ -66,12 +81,12 @@ const shortenFault = (fault) =>
   return line.length > FAULT_MAX_LENGTH ? `${line.slice(0, FAULT_MAX_LENGTH)}...` : line;
 };
 
-// The list after a run of files. An entry that stays keeps its package, which a person may have changed, and a new one
-// belongs to the package that findPackage names for its failure.
-export const renewKnownFailures = (known, failures, files, findPackage) =>
+// The list after a run. An entry that stays keeps its package, which a person may have changed, and a new one belongs
+// to the package that findPackage names for its failure.
+export const renewKnownFailures = (known, outcomes, findPackage) =>
 {
   const packageNames = new Map(known.map(({ place, packageName }) => [place, packageName]));
-  const renewed = failures.map((failure) =>
+  const failed = findFailures(outcomes).map((failure) =>
   {
     return {
       place: failure.place,
@@ -79,7 +94,8 @@ export const renewKnownFailures = (known, failures, files, findPackage) =>
       fault: shortenFault(failure.fault),
     };
   });
-  const byPlace = new Map(renewed.map((entry) => [entry.place, entry]));
+  // Several records can stand on one line, of which one can fail and one be passed over.
+  const byPlace = new Map([...findUnjudgedEntries(known, outcomes), ...failed].map((entry) => [entry.place, entry]));
 
-  return [...known.filter(({ place }) => !files.has(splitPlace(place).file)), ...byPlace.values()];
+  return Array.from(byPlace.values());
 };

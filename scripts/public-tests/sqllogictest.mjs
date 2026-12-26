@@ -264,7 +264,7 @@ export const judgeSqllogictest = ({ expectation }, { rows, failure }, labels) =>
   }
 
   // sqliteQuery in slt_sqlite.c takes a fault of the run for the end of the rows.
-  if (failure !== null && !failure.isRunning)
+  if (failure !== null && failure.stage !== 'running')
   {
     return `fails: ${failure.message}`;
   }

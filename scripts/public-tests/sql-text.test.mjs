@@ -1,18 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { callsFunction, hasNamedParameter, isChangingSql, joinSqlLines } from './sql-text.mjs';
-
-describe('joinSqlLines', () =>
-{
-  it('keeps the first statement as it is, and joins the lines behind it but within quotes', () =>
-  {
-    assert.equal(
-      joinSqlLines("SELECT 1 -- one;\n;\nSELECT 2 -- two\n, 'a\nb' /* c\nd */;\n"),
-      "SELECT 1 -- one;\n; SELECT 2   , 'a\nb' /* c d */; ",
-    );
-  });
-});
+import { hasFunctionCall, hasNamedParameter, isChangingSql } from './sql-text.mjs';
 
 describe('hasNamedParameter', () =>
 {
@@ -25,12 +14,12 @@ describe('hasNamedParameter', () =>
   });
 });
 
-describe('callsFunction', () =>
+describe('hasFunctionCall', () =>
 {
   it('finds a call by its whole name', () =>
   {
-    assert.equal(callsFunction('SELECT Randstr (1, 2)', ['randstr']), true);
-    assert.equal(callsFunction("SELECT my_randstr(1), 'randstr('", ['randstr']), false);
+    assert.equal(hasFunctionCall('SELECT Randstr (1, 2)', ['randstr']), true);
+    assert.equal(hasFunctionCall("SELECT my_randstr(1), 'randstr('", ['randstr']), false);
   });
 });
 

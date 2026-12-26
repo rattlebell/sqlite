@@ -1,5 +1,6 @@
 # The mirror of sqllogictest, whose test files scripts/run-public-tests.sh runs. A script sources this behind
-# script-base.sh. It defines fetch_sqllogictest_mirror.
+# script-base.sh and sqlite-archive.sh. It sets sqllogictest_folder, the folder of the mirror, and defines
+# fetch_sqllogictest_mirror.
 #
 # Its folder stands beside the archives of SQLite in the cache of the user. Nothing of it is copied into this
 # repository. git holds each file to the hash of the commit: it takes the commit by its hash, and a file that changed
@@ -10,10 +11,10 @@
 
 sqllogictest_address=https://github.com/gregrahn/sqllogictest
 sqllogictest_commit=c93ac416f05635ff5cc490009add936d9753d01d
+sqllogictest_folder="$sqlite_cache/sqllogictest"
 
 # fetch_sqllogictest_mirror short|long: puts the files of the selection below $sqllogictest_folder/test.
 fetch_sqllogictest_mirror() {
-  sqllogictest_folder="${XDG_CACHE_HOME:-$HOME/.cache}/rattlebell-sqlite/sqllogictest"
   if [ ! -d "$sqllogictest_folder/.git" ]; then
     git init --quiet "$sqllogictest_folder"
     git -C "$sqllogictest_folder" remote add origin "$sqllogictest_address"
