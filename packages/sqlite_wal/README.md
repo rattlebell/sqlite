@@ -64,7 +64,7 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on files o
 - `CheckpointMode`: `Passive`, `Full`, `Restart`, `Truncate`, and `Noop`, which copies nothing, as `PRAGMA
   wal_checkpoint` names them.
 - `WalError`, with `Display`: `Vfs`, `Busy`, `Stale`, `NotWriting`, and `Fault(WalFault)`.
-- `WalFault`: `UnknownVersion`, `PageSize`, `PageCount`, `TooManyFrames`.
+- `WalFault`: `UnknownVersion`, `PageSize`, `PageCount`, `TooManyFrames`, `DamagedIndex`.
 
 Every public type but `Wal` has the lawful `Eq`, `Ord`, and `Hash`. A `WalTransaction` cannot be cloned, since it ends
 once.

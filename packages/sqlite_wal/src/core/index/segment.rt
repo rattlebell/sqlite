@@ -1,0 +1,196 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::ops::RangeInclusive;
+
+use rattlebell__sqlite_format::PageNumber;
+
+use crate::core::fault::WalFault;
+use crate::core::index::layout::{
+    get_native_u32, put_native_u32, FIRST_PAGE_NUMBERS_OFFSET, PAGE_NUMBER_LENGTH, REGION_LENGTH, SLOTS_LENGTH,
+    SLOTS_OFFSET_IN_REGION,
+};
+
+/// The frames of a region, and of the first one, where the headers take the place of 34 of them (`HASHTABLE_NPAGE` and
+/// `HASHTABLE_NPAGE_ONE` of `wal.c`).
+const REGION_FRAMES: u32 = 4096;
+const FIRST_REGION_FRAMES: u32 = 4062;
+
+/// The hash slots of a region, of two bytes each: twice as many as frames, so there is always an empty one.
+const SLOT_COUNT: usize = 8192;
+
+/// The factor that spreads the pages over the slots (`walHash` of `wal.c`).
+const HASH_FACTOR: u32 = 383;
+
+/// The high byte of a slot on its way to another value. Whatever the low byte is, such a slot names an entry above
+/// every one a region has, so a reader passes over it as over a frame that came after its begin.
+const PASSED_OVER: u8 = 0xff;
+
+/// A part of the index that tells of a run of frames: their page numbers, and a hash table by which a page is found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Region(u32);
+
+impl Region {
+    /// The region that tells of `frame` (`walFramePage` of `wal.c`). It is the first one for 0, so that there is one
+    /// also for a log without a frame.
+    pub fn of_frame(frame: u32) -> Region {
+        // In 64 bits, since the sum passes 32 for the last frames there can be.
+        let shifted = u64::from(frame) + u64::from(REGION_FRAMES - FIRST_REGION_FRAMES) - 1;
+        Region((shifted / u64::from(REGION_FRAMES)) as u32)
+    }
+
+    /// How many regions an index with `frame_count` frames has: at least one, which has the headers. Hold it against
+    /// the size of the file before memory is taken for a count that stands there.
+    pub fn count_for(frame_count: u32) -> u32 {
+        Region::of_frame(frame_count).0 + 1
+    }
+
+    /// The regions that tell of `frames`, in their order.
+    pub fn all_of(frames: RangeInclusive<u32>) -> impl Iterator<Item = Region> {
+        let numbers = if frames.is_empty() {
+            0..0
+        } else {
+            Region::of_frame(*frames.start()).0..Region::of_frame(*frames.end()).0 + 1
+        };
+        numbers.map(Region)
+    }
+
+    /// The number of the region, from 0.
+    pub fn number(self) -> u32 {
+        self.0
+    }
+
+    /// The first frame it tells of.
+    pub fn first_frame(self) -> u32 {
+        if self.0 == 0 { 1 } else { FIRST_REGION_FRAMES + (self.0 - 1) * REGION_FRAMES + 1 }
+    }
+
+    /// How many frames it can tell of.
+    pub fn capacity(self) -> usize {
+        (if self.0 == 0 { FIRST_REGION_FRAMES } else { REGION_FRAMES }) as usize
+    }
+
+    /// Which of its entries is that of `frame`, from 0, or `None` for a frame of another region.
+    pub fn entry_of(self, frame: u32) -> Option<usize> {
+        frame.checked_sub(self.first_frame()).map(|entry| entry as usize).filter(|entry| *entry < self.capacity())
+    }
+
+    /// Where its page numbers begin in the index. They reach to the slots.
+    pub fn page_numbers_offset(self) -> u64 {
+        if self.0 == 0 { FIRST_PAGE_NUMBERS_OFFSET } else { u64::from(self.0) * REGION_LENGTH }
+    }
+
+    /// Where its hash slots begin in the index.
+    pub fn slots_offset(self) -> u64 {
+        u64::from(self.0) * REGION_LENGTH + SLOTS_OFFSET_IN_REGION
+    }
+}
+
+/// What a region says of its frames, as bytes. The slots follow the page numbers in the index.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Segment {
+    /// The number of the page in each frame, in the order of the frames, and zeros behind the last one.
+    pub page_numbers: Vec<u8>,
+    /// The hash slots: 0, or the entry of a frame counted from 1. A page is looked up from its own slot on, up to the
+    /// first that is 0.
+    pub slots: Vec<u8>,
+}
+
+/// What `region` says where `pages` are the pages of the frames from its first one on. Those past its last frame belong
+/// to the next region and are left out.
+///
+/// The C library comes to the same table one frame at a time (`walIndexAppend` of `wal.c`): it only ever fills an empty
+/// slot, in the order of the frames, and takes out the later ones alone (`walCleanupHash`). So a table built anew has
+/// every older frame in the slot where a reader finds it now.
+pub fn build_segment(region: Region, pages: &[PageNumber]) -> Segment {
+    let mut page_numbers = vec![0; region.capacity() * PAGE_NUMBER_LENGTH];
+    let mut slots = vec![0; SLOTS_LENGTH];
+    let mut empty_slots = EmptySlots::new();
+    for (entry, page) in pages.iter().take(region.capacity()).enumerate() {
+        put_native_u32(&mut page_numbers, entry * PAGE_NUMBER_LENGTH, page.get());
+        let slot = empty_slots.take_from(first_slot(*page));
+        slots[slot * 2..slot * 2 + 2].copy_from_slice(&(entry as u16 + 1).to_le_bytes());
+    }
+    Segment { page_numbers, slots }
+}
+
+/// The slot from which `page` is looked up.
+fn first_slot(page: PageNumber) -> usize {
+    page.get().wrapping_mul(HASH_FACTOR) as usize % SLOT_COUNT
+}
+
+/// The slots that are empty yet, found without a step over each full one: a log often has one page in thousands of its
+/// frames, all of which begin at the same slot.
+struct EmptySlots {
+    /// For an empty slot itself, for a full one a later slot before which none is empty.
+    next: Vec<u16>,
+}
+
+impl EmptySlots {
+    fn new() -> EmptySlots {
+        EmptySlots { next: (0..SLOT_COUNT as u16).collect() }
+    }
+
+    /// The first empty slot from `slot` on, which is full from now on.
+    fn take_from(&mut self, mut slot: usize) -> usize {
+        while usize::from(self.next[slot]) != slot {
+            // Lets the next search skip what this one walked over.
+            let next = usize::from(self.next[slot]);
+            self.next[slot] = self.next[next];
+            slot = next;
+        }
+        self.next[slot] = ((slot + 1) % SLOT_COUNT) as u16;
+        slot
+    }
+}
+
+/// The pages in `bytes`, the page numbers of frames that are committed. A frame without a page is
+/// `WalFault::DamagedIndex`, and so is a number that is cut off.
+pub fn parse_page_numbers(bytes: &[u8]) -> Result<Vec<PageNumber>, WalFault> {
+    if bytes.len() % PAGE_NUMBER_LENGTH != 0 {
+        return Err(WalFault::DamagedIndex);
+    }
+    bytes
+        .chunks_exact(PAGE_NUMBER_LENGTH)
+        .map(|number| PageNumber::new(get_native_u32(number, 0)).ok_or(WalFault::DamagedIndex))
+        .collect()
+}
+
+/// Three writes over the same span of hash slots, in their order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SlotPasses {
+    /// Where the span begins, counted from the first slot of the region.
+    pub start: u64,
+    /// The bytes of each write.
+    pub passes: [Vec<u8>; 3],
+}
+
+/// The writes that turn the slots `before` of a region into `after`, or `None` where they are the same.
+///
+/// A program with the C library looks pages up in them meanwhile, and may see any of the bytes of a write before any
+/// other. A slot half written could name an older frame, or be 0 and end the search. So the first pass puts 0xff into
+/// the high byte of each slot that changes, which readers pass over; the second one writes the low bytes and the third
+/// one the high bytes. The slots of the frames that readers rely on do not change (`build_segment`).
+///
+/// What a writer that crashed left goes the same way. Until the third pass is through, a slot is full where it was
+/// or will be. Where many were left, turn `before` first into the slots of the committed frames and those then into
+/// `after`: else a region could have no empty slot for a while, which the C library takes for damage.
+pub fn slot_passes(before: &[u8], after: &[u8]) -> Option<SlotPasses> {
+    let changed: Vec<usize> = before
+        .chunks_exact(2)
+        .zip(after.chunks_exact(2))
+        .enumerate()
+        .filter(|(_, (before, after))| before != after)
+        .map(|(slot, _)| slot * 2)
+        .collect();
+    let (start, end) = (*changed.first()?, *changed.last()? + 2);
+    let mut marked = before[start..end].to_vec();
+    for low in &changed {
+        marked[low - start + 1] = PASSED_OVER;
+    }
+    let mut with_low_bytes = marked.clone();
+    for low in &changed {
+        with_low_bytes[low - start] = after[*low];
+    }
+    Some(SlotPasses { start: start as u64, passes: [marked, with_low_bytes, after[start..end].to_vec()] })
+}
