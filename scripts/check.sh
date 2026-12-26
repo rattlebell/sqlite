@@ -30,10 +30,11 @@ node --test "$root/scripts/**/*.test.mjs"
 step="find bell"
 . "$root/scripts/test-program.sh"
 
+step="list the packages"
+package_names=$(node "$root/scripts/print-package-names.mjs")
+
 step="wire every package into the test program"
-for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
-  name=$(basename "$dir")
+for name in $package_names; do
   [ -f "$root/tests/$name/rattlebell.json" ] ||
     fail "packages/$name: tests/$name/rattlebell.json, the manifest of its tests, is missing"
   node -e '
@@ -49,10 +50,9 @@ for dir in "$root"/packages/*/; do
 done
 
 step="compare each package LICENSE with the root LICENSE"
-for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
-  cmp -s "$root/LICENSE" "$dir/LICENSE" ||
-    fail "packages/$(basename "$dir")/LICENSE is missing or differs from the root LICENSE"
+for name in $package_names; do
+  cmp -s "$root/LICENSE" "$root/packages/$name/LICENSE" ||
+    fail "packages/$name/LICENSE is missing or differs from the root LICENSE"
 done
 
 step="keep the packages to the rules of CONTRIBUTING.md and the table of the README"
@@ -60,9 +60,8 @@ node "$root/scripts/check-package-rules.mjs"
 
 # Packs each package in memory and checks it by the rules of a publish, with no login, no request, and no file.
 step="check each package as a publish would"
-for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
-  (cd "$dir" && "$bell" publish --dry-run)
+for name in $package_names; do
+  (cd "$root/packages/$name" && "$bell" publish --dry-run)
 done
 
 step="build the test program"

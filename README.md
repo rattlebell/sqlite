@@ -117,8 +117,9 @@ scripts/check-verified-build.sh
 ```
 
 The header of the script says what it runs. It needs what a build needs, and the proof kit of the compiler, which bell
-fetches with the first proof: the two take 3.3 GB of disk. CI gives the proof 13 GB of memory.
-[Checking](https://rattlebell.com/docs/checking) says how bell answers.
+fetches with the first proof: the two take 3.3 GB of disk. On 4 cores the proof takes up to 40 minutes and 10 GB of
+memory, and as long as it runs 27 GB more of disk. [Checking](https://rattlebell.com/docs/checking) says how bell
+answers.
 
 ## Releasing a package
 
@@ -137,6 +138,10 @@ A package publishes after the siblings it depends on, since a publish refuses a 
 its range: after each one its row in the table above builds on, whatever the order of the rows. Push one release tag at
 a time and wait for its run to end: of the runs that wait behind a running publish, GitHub keeps only the newest and
 cancels the others.
+
+rattlebell.com then proves the version and everything below it from nothing. It stops a first attempt after 30 minutes
+and the last one after 60. On 4 cores that proof takes 15 minutes for `sqlite`, 11 for `sqlite_planner`, and less for
+each other package.
 
 ## What the owner sets up
 

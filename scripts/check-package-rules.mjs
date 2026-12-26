@@ -1,12 +1,11 @@
-import { readdir, readFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
 import { parseOptionalJson } from './release/checkout.mjs';
-import { findRuleBreaches, isWrittenByBell } from './rules/package-rules.mjs';
+import { findRuleBreaches } from './rules/package-rules.mjs';
+import { findPackageNames, loadSourcePaths } from './rules/source-paths.mjs';
 
 const rootFolder = join(import.meta.dirname, '..');
-
-const packagesFolder = join(rootFolder, 'packages');
 
 const findManifest = (files, packageName) =>
 {
@@ -18,23 +17,15 @@ const findManifest = (files, packageName) =>
 
 const checkPackageRules = async () =>
 {
-  const packageEntries = await readdir(packagesFolder, { recursive: true, withFileTypes: true });
-  const testEntries = await readdir(join(rootFolder, 'tests'), { recursive: true, withFileTypes: true });
-  const paths = [...packageEntries, ...testEntries]
-    .filter((entry) => !entry.isDirectory())
-    .map((entry) => relative(rootFolder, join(entry.parentPath, entry.name)))
-    .filter((path) => !isWrittenByBell(path));
+  const paths = loadSourcePaths(rootFolder);
   const files = await Promise.all(
     paths.map(async (path) => ({ path: path, text: await readFile(join(rootFolder, path), 'utf8') })),
   );
-  const packageFolders = packageEntries.filter(
-    (entry) => entry.isDirectory() && entry.parentPath === packagesFolder,
-  );
   const breaches = findRuleBreaches({
     files: files,
-    manifests: packageFolders.map((folder) => ({
-      packageName: folder.name,
-      manifest: findManifest(files, folder.name),
+    manifests: findPackageNames(paths).map((packageName) => ({
+      packageName: packageName,
+      manifest: findManifest(files, packageName),
     })),
     readme: await readFile(join(rootFolder, 'README.md'), 'utf8'),
   });

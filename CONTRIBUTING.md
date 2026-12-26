@@ -41,15 +41,16 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    README of its package says so, and whoever takes such an error treats it as it treats the source of that text, which
    can hold personal data.
 4. **Tests live in the crate `tests/<name>/`**, outside the package folder, since a pack takes every allowed file below
-   it, and in a crate for each package, since the verified build proves a crate as a whole and one crate with the tests
-   of all needs more memory than a runner of CI has. Its `src/lib.rt` alone names the Rust dialect: a submodule is in
-   the dialect with it, unless it names another, as `lawful.rt` in `tests/support/` does. A `pub fn run()` checks known
-   answers from the file format or the grammar of SQLite, and calls `holds_laws` of `lawful.rt` with each public type
-   the package defines that derives every lawful trait and that no other checked type of the package holds, so the build
-   refuses a type that is only loose: a lawful derive takes no field that is. A type that derives fewer of them under
-   rule 2, or has only one value, takes the helper of each trait it derives instead; `holds_equality_laws` is that of
-   `Eq` and `Hash` in one. `scripts/check.sh` refuses the Rust dialect in a submodule, and an example in the README of
-   `sqlite` that stands in no file of `tests/sqlite/`, so that the build compiles what the README shows.
+   it, and in a crate for each package, since the verified build proves a crate as a whole, and its memory grows with the
+   crate, by about 5 GB for each MB of source: the tests of all, about 5 MB, would take more in one crate than
+   `.github/workflows/ci.yml` gives a proof. Its `src/lib.rt` alone names the Rust dialect: a submodule is in the dialect
+   with it, unless it names another, as `lawful.rt` in `tests/support/` does. A `pub fn run()` checks known answers from
+   the file format or the grammar of SQLite, and calls `holds_laws` of `lawful.rt` with each public type the package
+   defines that derives every lawful trait and that no other checked type of the package holds, so the build refuses a
+   type that is only loose: a lawful derive takes no field that is. A type that derives fewer of them under rule 2, or
+   has only one value, takes the helper of each trait it derives instead; `holds_equality_laws` is that of `Eq` and
+   `Hash` in one. `scripts/check.sh` refuses the Rust dialect in a submodule, and an example in the README of `sqlite`
+   that stands in no file of `tests/sqlite/`, so that the build compiles what the README shows.
 
    What the tests of several packages share has one of two homes. The crate in `tests/support/`, `sqlite_test_support`,
    holds what belongs to no one package, such as a page number or a file system that fails. What builds on one package,
@@ -58,9 +59,10 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 5. **No `proof` key in a manifest.** The key declares what a package proves, and no function states a contract yet.
 
    One package has a proof file all the same: `packages/sqlite_vfs/proofs/Lib.antt` holds one line, which names the
-   default tactic. The calls of `std::os::linux` for a lock, for random bytes, and for the monotonic clock state a
-   `requires` on the length of a buffer, and without a tactic the verified build leaves that goal open and refuses the
-   package. `scripts/check.sh` refuses the key, and a proof file anywhere else.
+   default tactic. The calls of `std::os::linux` for a descriptor, for a lock, for random bytes, and for the monotonic
+   clock state a `requires`: on the length of the buffer, on the numbers that may pass, or on both. Without a tactic the
+   verified build leaves these goals open and refuses the package. `scripts/check.sh` refuses the key, and a proof file
+   anywhere else.
 6. **No `minimumReleaseAgeExclude` in any manifest.** bell reads it only in the root project of an install, so in a
    package it does nothing, and `scripts/check.sh` refuses it there. The README shows the line a project of a user adds.
 7. **Decisions stand apart from IO.** In a package that works on files or on pages, `src/core/` holds what is decided,
