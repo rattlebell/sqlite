@@ -1,0 +1,134 @@
+#![dialect(Rust)]
+
+//! The rows on the right of a RIGHT JOIN that match none on its left. `sqlite3WhereRightJoinLoop` in `wherecode.c`.
+
+use rattlebell__sqlite_vm::{Instruction, Label, SubroutineId, TreeCursor};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::loops::LevelPlan;
+use crate::plan::select::SelectPlan;
+use crate::write::gathered_keys::GatheredKeys;
+use crate::write::loops::scan::{OpenLevel, SharedRow};
+use crate::write::loops::{LoopLabels, INNER_LOOP_LEVELS};
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::TableRow;
+
+/// How many RIGHT JOINs can be around the last pass of one, by their bodies or by their last passes. All those of the
+/// query itself count too. `sqlite3WhereRightJoinLoop`.
+const MOST_RIGHT_JOINS_AROUND: usize = 100;
+
+/// What the last pass of a RIGHT JOIN needs of its loop. `WhereRightJoin` in `whereInt.h`.
+#[derive(Clone, Copy)]
+pub(crate) struct OpenRightJoin {
+    /// The keys of the rows that were a match.
+    matched: GatheredKeys,
+    /// The cursor on the rows of the source.
+    rows: TreeCursor,
+    /// What is done with a row, up to the end of the loop. The loop runs into it, and the last pass calls it.
+    pub(crate) body: SubroutineId,
+    /// Where that begins.
+    pub(crate) start: Label,
+}
+
+impl RoutineWriter<'_> {
+    /// Somewhere to gather the matches of each loop over the source of a RIGHT JOIN, with none so far. It stands in
+    /// front of all loops, since the keys last until the pass behind them.
+    pub(crate) fn gather_no_matches(
+        &mut self,
+        levels: &[LevelPlan<SelectPlan>],
+    ) -> Result<Vec<Option<GatheredKeys>>, PlanError> {
+        let mut matches = Vec::with_capacity(levels.len());
+        for level in levels {
+            let has_last_pass = level.outer_join.as_ref().is_some_and(|join| join.unmatched.is_some());
+            let matched = if has_last_pass { Some(self.gather_nothing(&level.table)?) } else { None };
+            if let Some(matched) = matched {
+                self.forget_gathered(matched);
+            }
+            matches.push(matched);
+        }
+        Ok(matches)
+    }
+
+    /// Notes that the row of a loop is a match. From here on the row is read in its table alone, where the last pass
+    /// finds one too.
+    pub(crate) fn begin_right_join(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        matched: GatheredKeys,
+    ) -> Result<OpenRightJoin, PlanError> {
+        let table = &level.table;
+        let rows = self.scope.source(level.source)?.cursor()?;
+        self.scope.put_source(level.source, TableRow::at(table, rows)?);
+        let is_known = self.code.label();
+        let key = self.read_row_key(table, rows)?;
+        self.jump_if_gathered(matched, key, is_known)?;
+        self.gather(matched, key)?;
+        self.code.place(is_known);
+        self.statement.right_joins_around += 1;
+        Ok(OpenRightJoin { matched, rows, body: self.code.subroutine(), start: self.code.label() })
+    }
+
+    /// Goes over the rows of each RIGHT JOIN that were no match, from the outside in, once all loops have ended.
+    pub(crate) fn pass_over_unmatched(
+        &mut self,
+        levels: &[LevelPlan<SelectPlan>],
+        open: &[Option<OpenRightJoin>],
+    ) -> Result<(), PlanError> {
+        let count_around = self.statement.right_joins_around;
+        for (place, join) in open.iter().enumerate() {
+            let Some(join) = join else { continue };
+            if count_around >= MOST_RIGHT_JOINS_AROUND {
+                return Err(PlanErrorKind::TooManyRightJoins.into());
+            }
+            let around = levels.get(..place).ok_or(PlanErrorKind::Inconsistent)?;
+            let level = levels.get(place).ok_or(PlanErrorKind::Inconsistent)?;
+            self.statement.right_joins_around = count_around + 1;
+            self.within_levels(INNER_LOOP_LEVELS, |writer| writer.write_last_pass(level, around, *join))?;
+            self.statement.right_joins_around = count_around;
+        }
+        // Those of these loops are no longer around what follows. `sqlite3WhereEnd` in `where.c`.
+        self.statement.right_joins_around = count_around.saturating_sub(open.iter().flatten().count());
+        Ok(())
+    }
+
+    /// The last pass over the source of one RIGHT JOIN, with a row of NULLs in each source of the loops around it.
+    fn write_last_pass(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        around: &[LevelPlan<SelectPlan>],
+        OpenRightJoin { matched, rows, body, start }: OpenRightJoin,
+    ) -> Result<(), PlanError> {
+        let unmatched = level.outer_join.as_ref().and_then(|join| join.unmatched.as_ref());
+        let unmatched = unmatched.ok_or(PlanErrorKind::Inconsistent)?;
+        let (table, name) = (&level.table, level.table.table.name.as_bytes());
+        // The statement can have a short alias for it.
+        self.statement.definitions.count_bytes(name.len())?;
+        self.statement.lines.begin_group(&[b"RIGHT-JOIN ", name])?;
+        for outer in around {
+            for cursor in self.scope.source(outer.source)?.cursors() {
+                self.code.push(Instruction::SetNullRow { cursor });
+            }
+        }
+        let row = self.scope.source(level.source)?.clone();
+        let shared = SharedRow { rows, is_left_join: false, is_of_side: false };
+        let for_row = |writer: &mut Self, labels: LoopLabels| {
+            let key = writer.read_row_key(table, rows)?;
+            writer.jump_if_gathered(matched, key, labels.next_row)?;
+            writer.code.push(Instruction::Gosub { subroutine: body, to: start });
+            Ok(())
+        };
+        self.within_part(|writer| writer.write_loops_over(unmatched, Some(shared), for_row))?;
+        // The next pass reads the rows around it where their cursors stand.
+        self.scope.put_source(level.source, row);
+        self.statement.lines.end_group();
+        Ok(())
+    }
+}
+
+impl OpenLevel {
+    /// Where a loop right inside of this one goes on if its table is empty. The last pass calls the loops inside of a
+    /// RIGHT JOIN, so none of them ends more than itself.
+    pub(crate) fn no_rows_inside(&self) -> Label {
+        if self.right_join.is_some() { self.done } else { self.no_rows }
+    }
+}

@@ -2,6 +2,8 @@
 
 //! The rows that the entries of an index name, and those of a table WITHOUT ROWID by its key.
 
+use std::sync::Arc;
+
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::{IndexTerm, Table};
 use rattlebell__sqlite_syntax::Direction as KeyDirection;
@@ -10,9 +12,10 @@ use rattlebell__sqlite_vm::{
 };
 
 use crate::error::{PlanError, PlanErrorKind};
-use crate::plan::loops::{can_be_null, IndexPath, KeyBound, KeyValue, LevelPlan, SecondPassOver};
+use crate::plan::loops::{can_be_null, IndexPath, KeyBound, LevelPlan, PathIndex, SecondPassOver};
 use crate::plan::select::SelectPlan;
 use crate::write::key::tree_of_entries;
+use crate::write::loops::filters::PreparedLevel;
 use crate::write::loops::scan::{LoopStep, OpenLevel, OpenSkip, SecondPass};
 use crate::write::loops::seek_bound;
 use crate::write::record::register_of;
@@ -85,17 +88,19 @@ impl RoutineWriter<'_> {
         &mut self,
         level: &LevelPlan<SelectPlan>,
         path: &IndexPath<SelectPlan>,
+        prepared: &PreparedLevel<'_>,
         open: &mut OpenLevel,
     ) -> Result<(), PlanError> {
         let table = &level.table;
-        let bound = table.indexes.get(path.index).ok_or(PlanErrorKind::Inconsistent)?;
+        let bound = path.index.of(table).ok_or(PlanErrorKind::Inconsistent)?;
         let side_index = level.side_index();
-        let entry = match side_index {
-            Some(_) => {
+        let entry = match (&path.index, side_index) {
+            (PathIndex::Automatic(_), _) => prepared.index.ok_or(PlanErrorKind::Inconsistent)?,
+            (PathIndex::Stored(_), Some(_)) => {
                 let (source, column_count) = tree_of_entries(table, bound)?;
                 self.code.index_cursor(source, column_count)
             }
-            None => match self.rows_of(level, open)? {
+            (PathIndex::Stored(_), None) => match self.rows_of(level, open)? {
                 TreeCursor::Index(rows) => rows,
                 TreeCursor::Table(_) => return Err(PlanErrorKind::Inconsistent.into()),
             },
@@ -106,7 +111,7 @@ impl RoutineWriter<'_> {
             None => bound.index.key.iter().collect(),
         };
         let range = EntryRange::of(path, &table.table, &terms, level.is_backward);
-        self.seek_entries(path, &terms, &range, entry, open)?;
+        self.seek_entries(path, &terms, &range, entry, prepared, open)?;
         if path.is_one_entry {
             open.step = None;
         }
@@ -117,11 +122,16 @@ impl RoutineWriter<'_> {
         let rows = if path.reads_row { Some(self.rows_of(level, open)?) } else { None };
         let fixed_columns = path.fixed_columns.clone();
         let row = rows.map(|cursor| RecordPlace::at(table, cursor)).transpose()?;
-        let can_lack_row = level.left_join.is_some();
-        let place = RowPlace::Entry(EntryRow { entry, index: path.index, row, fixed_columns, can_lack_row }.into());
+        let can_lack_row = level.can_lack_row;
+        let index = Arc::clone(&bound.index);
+        let position = match path.index {
+            PathIndex::Stored(place) => Some(place),
+            PathIndex::Automatic(_) => None,
+        };
+        let place = RowPlace::Entry(EntryRow { entry, index, position, row, fixed_columns, can_lack_row }.into());
         self.scope.put_source(level.source, TableRow { table: table.clone(), place });
-        if let Some(computed) = &path.entry {
-            let entry = ComputedEntry { cursor: entry, source: level.source };
+        if let (Some(computed), Some(index)) = (&path.entry, position) {
+            let entry = ComputedEntry { cursor: entry, index, source: level.source };
             self.scope.put_computed(computed.source, ComputedPlace::Entry(entry));
         }
         self.hold_to(&path.entry_checks, open)?;
@@ -144,6 +154,7 @@ impl RoutineWriter<'_> {
         terms: &[&IndexTerm],
         range: &EntryRange<'_>,
         entry: IndexCursor,
+        prepared: &PreparedLevel<'_>,
         open: &mut OpenLevel,
     ) -> Result<(), PlanError> {
         let count_of = |bound: Option<&KeyBound<SelectPlan>>| bound.map_or(1, |bound| bound.values.len());
@@ -183,6 +194,7 @@ impl RoutineWriter<'_> {
             self.code.push(Instruction::Load { value: Value::Integer(1), into: passes_left.into() });
         }
         let if_none = open.outer_next_row.unwrap_or(missed);
+        self.ask_filters(prepared, key.first(fixed_count)?, [if_none, missed])?;
         self.seek_first(entry, key.first(start_count)?, is_included, open.direction, if_none);
         let (each_row, body) = (self.code.label(), self.code.label());
         if let Some(SecondPass { start, .. }) = second_pass_over_nulls {
@@ -261,13 +273,7 @@ impl RoutineWriter<'_> {
                 (KeyDirection::Descending, Direction::Backwards) => Direction::Forwards,
             };
             self.write_key_value(value, direction, into, open)?;
-            let affinity = match value {
-                KeyValue::Equal { affinity, .. }
-                | KeyValue::Is { affinity, .. }
-                | KeyValue::Each { affinity, .. } => *affinity,
-                KeyValue::Null => None,
-            };
-            self.apply_key_affinity(into, affinity);
+            self.apply_key_affinity(into, value.affinity());
         }
         Ok(())
     }
@@ -299,7 +305,7 @@ impl RoutineWriter<'_> {
         Ok(bound.values.len())
     }
 
-    fn apply_key_affinity(&mut self, register: Register, affinity: Option<Affinity>) {
+    pub(crate) fn apply_key_affinity(&mut self, register: Register, affinity: Option<Affinity>) {
         if let Some(affinity) = affinity {
             let affinities = vec![affinity];
             self.code.push(Instruction::ApplyAffinity { registers: register.into(), affinities });

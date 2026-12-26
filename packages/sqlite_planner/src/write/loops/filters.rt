@@ -1,0 +1,205 @@
+#![dialect(Rust)]
+
+//! What is filled in front of a loop, and the Bloom filters that spare it a search: `sqlite3ConstructBloomFilter` in
+//! `where.c` with `filterPullDown` in `wherecode.c`.
+
+use rattlebell__sqlite_schema::RowField;
+use rattlebell__sqlite_vm::{BloomFilterId, IndexCursor, Instruction, Label, RegisterRange};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::loops::{AccessPath, IndexPath, KeyFilter, LevelPlan, PathIndex};
+use crate::plan::select::SelectPlan;
+use crate::plan::statement::PlannedExpression;
+use crate::write::expression::Jump;
+use crate::write::record::register_of;
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::TableRow;
+
+/// How many bytes the Bloom filters of a statement have together. SQLite has no such limit, but the statistics of a
+/// database can ask for the largest filter each time, whatever its tables hold.
+const MOST_FILTER_MEMORY: usize = 1_000_000_000;
+
+/// How much memory the further Bloom filters of a statement may take.
+pub(crate) struct FilterMemory {
+    remaining: usize,
+    /// How many runs of one trigger there can be at the same time, each with filters of its own.
+    most_runs: usize,
+}
+
+impl FilterMemory {
+    /// For a statement whose triggers may set each other off `trigger_depth` deep.
+    pub(crate) fn new(trigger_depth: u32) -> FilterMemory {
+        FilterMemory { remaining: MOST_FILTER_MEMORY, most_runs: trigger_depth.max(1) as usize }
+    }
+}
+
+/// What stands ready for a loop as it begins.
+pub(crate) struct PreparedLevel<'p> {
+    /// The automatic index that it goes over.
+    pub(crate) index: Option<IndexCursor>,
+    /// The Bloom filter that it asks for its key.
+    pub(crate) filter: Option<BloomFilterId>,
+    /// The loops inside of it with a filter that it asks too. They do not ask it again.
+    inner: Vec<(&'p LevelPlan<SelectPlan>, BloomFilterId)>,
+}
+
+impl RoutineWriter<'_> {
+    /// Fills what the loop at a place goes by, the first time that it begins in each run of the routine. `filters` has
+    /// the filters that are filled and that no loop asks yet, by the places of their loops.
+    pub(crate) fn prepare_level<'p>(
+        &mut self,
+        levels: &'p [LevelPlan<SelectPlan>],
+        place: usize,
+        no_rows: Label,
+        filters: &mut [Option<BloomFilterId>],
+    ) -> Result<PreparedLevel<'p>, PlanError> {
+        let level = levels.get(place).ok_or(PlanErrorKind::Inconsistent)?;
+        self.fill_filters(levels, place, filters)?;
+        let mut filter = filters.get_mut(place).and_then(Option::take);
+        let mut index = None;
+        if let Some(path) = level.path.index_path() {
+            if let PathIndex::Automatic(automatic) = &path.index {
+                let (filled, filter_of_index) = self.fill_automatic_index(level, (path, automatic), no_rows)?;
+                (index, filter) = (Some(filled), filter_of_index);
+            }
+        }
+        let mut inner = Vec::new();
+        for (level, slot) in levels.iter().zip(filters).skip(place + 1) {
+            if level.filter.as_ref().is_some_and(|filter| filter.places.asked_at == place) {
+                inner.extend(slot.take().map(|filter| (level, filter)));
+            }
+        }
+        Ok(PreparedLevel { index, filter, inner })
+    }
+
+    /// Fills the Bloom filters that are to be filled in front of the loop at a place.
+    fn fill_filters(
+        &mut self,
+        levels: &[LevelPlan<SelectPlan>],
+        place: usize,
+        filters: &mut [Option<BloomFilterId>],
+    ) -> Result<(), PlanError> {
+        let filled_here = levels.iter().zip(filters).filter_map(|(level, slot)| {
+            let filter = level.filter.as_ref().filter(|filter| filter.places.filled_at == place)?;
+            Some((level, filter, slot))
+        });
+        let mut filled_here = filled_here.peekable();
+        if filled_here.peek().is_none() {
+            return Ok(());
+        }
+        let filled = self.code.label();
+        self.code.push(Instruction::Once { to: filled });
+        for (level, filter, slot) in filled_here {
+            *slot = Some(self.fill_filter(level, filter)?);
+        }
+        self.code.place(filled);
+        Ok(())
+    }
+
+    /// Puts the key of each row into a new Bloom filter, but for the rows that a condition leaves out.
+    fn fill_filter(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        KeyFilter { conditions, byte_count, .. }: &KeyFilter<SelectPlan>,
+    ) -> Result<BloomFilterId, PlanError> {
+        self.note_filter(level)?;
+        let filter = self.new_filter(*byte_count, level.path.index_path().map_or(1, IndexPath::fixed_count));
+        self.walk_source(level, conditions, None, |writer, row| {
+            if let Some(key) = writer.write_key_of_row(level, row)? {
+                writer.code.push(Instruction::AddToFilter { filter, key });
+            }
+            Ok(())
+        })?;
+        Ok(filter)
+    }
+
+    /// Writes a loop over the rows of the table of `level` around `for_row`, but for those that a condition leaves out.
+    /// An empty table goes to `if_empty`, or behind the loop without such a label.
+    pub(crate) fn walk_source(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        conditions: &[PlannedExpression],
+        if_empty: Option<Label>,
+        for_row: impl FnOnce(&mut Self, &TableRow) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        let cursor = self.cursor_on(&level.table)?;
+        let row = TableRow::at(&level.table, cursor)?;
+        self.scope.put_source(level.source, row.clone());
+        self.walk_or_jump(cursor, if_empty, |writer, labels| {
+            conditions.iter().try_for_each(|condition| writer.jump(condition, Jump::unless_true(labels.next_row)))?;
+            for_row(writer, &row)
+        })
+    }
+
+    /// Computes what a row has as the key of a loop, or `None` where the definition of its table has no such value, so
+    /// that the statement is refused.
+    fn write_key_of_row(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        row: &TableRow,
+    ) -> Result<Option<RegisterRange>, PlanError> {
+        let Some(path) = level.path.index_path() else {
+            let rowid = self.code.register();
+            self.write_field(row, RowField::Rowid, rowid)?;
+            return Ok(Some(rowid.into()));
+        };
+        let PathIndex::Stored(place) = path.index else { return Err(PlanErrorKind::Inconsistent.into()) };
+        if !self.statement.definitions.has_entry(row, place)? {
+            return Ok(None);
+        }
+        let bound = row.table.indexes.get(place.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        self.write_values_of_entry(row, bound, path.fixed_count()).map(Some)
+    }
+
+    /// A Bloom filter of `byte_count` bytes, or of fewer where that is more than half of the memory that is left, so
+    /// that some stays for the next one. A smaller one spares fewer searches and changes nothing else.
+    pub(crate) fn new_filter(&mut self, byte_count: usize, key_length: usize) -> BloomFilterId {
+        let FilterMemory { remaining, most_runs } = &mut self.statement.filter_memory;
+        let run_count = if self.is_row_program { *most_runs } else { 1 };
+        let byte_count = byte_count.min(*remaining / 2 / run_count).max(1);
+        *remaining = remaining.saturating_sub(byte_count.saturating_mul(run_count));
+        self.code.bloom_filter(byte_count, key_length)
+    }
+
+    /// Asks the Bloom filters that a loop goes by, once it has its key, and goes to the first of the labels where no
+    /// row has that key, or to the second one where a loop inside of it would find nothing.
+    pub(crate) fn ask_filters(
+        &mut self,
+        prepared: &PreparedLevel<'_>,
+        key: RegisterRange,
+        [missed, missed_inside]: [Label; 2],
+    ) -> Result<(), PlanError> {
+        let Some(filter) = prepared.filter else { return Ok(()) };
+        self.code.push(Instruction::JumpIfNotInFilter { filter, key, to: missed });
+        prepared.inner.iter().try_for_each(|(level, filter)| self.ask_ahead(level, *filter, missed_inside))
+    }
+
+    /// Computes the key of a loop further inside, and goes to `missed` where no row has it.
+    fn ask_ahead(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        filter: BloomFilterId,
+        missed: Label,
+    ) -> Result<(), PlanError> {
+        let key = match &level.path {
+            AccessPath::Rowids(rowid) => {
+                let register = self.code.register();
+                self.write_single_value(rowid, register, missed)?;
+                self.code.push(Instruction::RequireInteger { register, otherwise: Some(missed) });
+                register.into()
+            }
+            AccessPath::Index(path) => {
+                let key = self.code.registers(path.equalities.len());
+                for (place, value) in path.equalities.iter().enumerate() {
+                    let into = register_of(key, place)?;
+                    self.write_single_value(value, into, missed)?;
+                    self.apply_key_affinity(into, value.affinity());
+                }
+                key
+            }
+            AccessPath::RowidRange { .. } | AccessPath::Sides(_) => return Err(PlanErrorKind::Inconsistent.into()),
+        };
+        self.code.push(Instruction::JumpIfNotInFilter { filter, key, to: missed });
+        Ok(())
+    }
+}

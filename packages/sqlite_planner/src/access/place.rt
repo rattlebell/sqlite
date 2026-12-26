@@ -6,31 +6,44 @@
 mod key;
 mod settled;
 mod sides;
+mod unmatched;
 
-use rattlebell__sqlite_schema::{BoundExpression, BoundSelect, BoundTable, Numbering};
+use std::sync::Arc;
 
+use rattlebell__sqlite_schema::{keeps_left, BoundExpression, BoundSelect, BoundTable, IndexPosition, Numbering};
+
+use crate::access::candidates::automatic::automatic_index;
 use crate::access::candidates::coverage::{applied_filter, is_covered, Coverage};
 use crate::access::candidates::partial::fixed_columns;
-use crate::access::candidates::tree::{SearchedSource, SearchedTree, TreeChoice};
+use crate::access::candidates::tree::{SearchedSource, SearchedTree, TreeChoice, TreeColumn};
 use crate::access::candidates::{Approach, Candidate};
 use crate::access::entry::{computed_entry, read_entry, OpenLoops, OuterLoops};
 use crate::access::place::key::{PlacedKey, PlacedValues};
 use crate::access::place::settled::SettledTerms;
+use crate::access::solver::filters::can_filter_key;
 use crate::access::solver::{solve, LoopSearch, Solution};
+use crate::access::terms::analysis::terms_of;
+use crate::access::terms::{StatedCondition, TermContext, Terms};
 use crate::access::{LoopPurpose, StoredSource};
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::computed_row::{ComputedRow, ExpressionPlace};
 use crate::expression::definition::holds_query;
 use crate::expression::sources::SourceSet;
 use crate::plan::loops::{
-    AccessPath, EntryCoverage, IndexPath, KeyValue, LeftJoin, LevelPlan, LoopPlan, RowCheck, SecondPassOver,
+    AccessPath, AutomaticIndex, EntryCoverage, FilterPlaces, IndexPath, KeyFilter, KeyValue, LevelPlan, LoopPlan,
+    OuterJoin, PathIndex, RowCheck, SecondPassOver,
 };
+
+/// How many bytes a Bloom filter has, by the count of rows that is expected in its table. That of an automatic index
+/// has the fewest, whatever is expected. `sqlite3ConstructBloomFilter` and `constructAutomaticIndex` in `where.c`.
+const FEWEST_FILTER_BYTES: usize = 10_000;
+const MOST_FILTER_BYTES: usize = 10_000_000;
 
 /// The ways that are taken to the rows of all sources.
 struct ChosenLoops<'q> {
     search: LoopSearch<'q>,
     solution: Solution,
-    /// The loops around them, if they are for the side of an OR.
+    /// The loops around them, if they are for the side of an OR or for the last pass of a RIGHT JOIN.
     around: Option<&'q OuterLoops<'q>>,
 }
 
@@ -58,8 +71,16 @@ struct PlacedIndex {
     checks: Vec<RowCheck<BoundSelect>>,
 }
 
+/// What has to hold for a row of a source alone.
+struct RowConditions {
+    /// What is left to compute for each row.
+    conditions: Vec<BoundExpression>,
+    /// Whether there is any such term, also one that is computed before the first loop.
+    has_any_term: bool,
+}
+
 /// The loops that cost least for all that the terms of a search ask for. `around` are the loops around them, if they
-/// are for the side of an OR.
+/// are for the side of an OR or for the last pass of a RIGHT JOIN.
 pub(crate) fn choose_loops(
     search: LoopSearch<'_>,
     around: Option<&OuterLoops<'_>>,
@@ -93,20 +114,29 @@ fn place_loops(
     for (level, way) in solution.ways.iter().enumerate() {
         let searched = sources.get(way.place).ok_or(PlanErrorKind::Inconsistent)?;
         let outer = OuterLoops { loops: &loops, around };
+        let inner = solution.ways.iter().zip(&solution.filters).skip(level + 1);
+        for (inner, _) in inner.filter(|(_, filter)| filter.is_some_and(|places| places.asked_at == level)) {
+            settled.settle_key_ahead(inner);
+        }
         let mut placed = ChosenLoop { chosen, searched, way, level, outer }.place(settled, numbering)?;
         placed.missed = chosen.loop_behind_miss(level, settled);
         placed.ends_if_empty = ends_if_empty(&placed, loops.levels());
-        loops.push(placed, way.coverage == Coverage::Expressions);
+        loops.push(placed, way.coverage == Coverage::Expressions && !searched.source.keeps_unmatched());
     }
     Ok(loops)
 }
 
 /// Whether SQLite looks first if the table of a loop has a row at all: from the third loop on, where the loop goes to
-/// the rows of the table and no LEFT JOIN stands in between.
+/// the rows of the table, if only to fill an index or a Bloom filter from them, and no outer join stands in between
+/// that gives rows without one of this table.
 fn ends_if_empty(level: &LevelPlan<BoundSelect>, outer: &[LevelPlan<BoundSelect>]) -> bool {
-    let reads_rows = level.path.index_path().is_none_or(|path| path.coverage != EntryCoverage::Entries);
-    let is_outer_join = |level: &LevelPlan<BoundSelect>| level.left_join.is_some();
-    outer.len() >= 2 && reads_rows && !is_outer_join(level) && !outer.iter().any(is_outer_join)
+    let is_outer_join = |level: &LevelPlan<BoundSelect>| level.outer_join.is_some();
+    let reads_rows = level.filter.is_some()
+        || is_outer_join(level)
+        || level.path.index_path().is_none_or(|path| {
+            path.coverage != EntryCoverage::Entries || matches!(path.index, PathIndex::Automatic(_))
+        });
+    outer.len() >= 2 && reads_rows && !level.can_lack_row && !outer.iter().any(is_outer_join)
 }
 
 impl ChosenLoops<'_> {
@@ -130,7 +160,7 @@ impl ChosenLoops<'_> {
         let is_read = |outer: &usize| ways.get(*outer).is_some_and(|way| SourceSet::of(way.place).overlaps(read));
         let innermost = (1..level).rev().find(is_read).unwrap_or(0);
         let is_inner_join = |way: &Candidate| {
-            self.search.sources.get(way.place).is_some_and(|searched| !searched.source.can_lack_row())
+            self.search.sources.get(way.place).is_some_and(|searched| !searched.source.is_joined_outer())
         };
         ways.get(innermost..=level)?.iter().all(is_inner_join).then_some(innermost)
     }
@@ -143,9 +173,9 @@ impl ChosenLoop<'_> {
         settled: &mut SettledTerms<'_>,
         numbering: &mut Numbering,
     ) -> Result<LevelPlan<BoundSelect>, PlanError> {
-        let StoredSource { id, name, table, .. } = *self.searched.source;
-        let can_lack_row = self.searched.source.can_lack_row();
-        settled.enter(self.way.place, can_lack_row);
+        let source = self.searched.source;
+        let StoredSource { id, name, table, .. } = *source;
+        settled.enter(self.way.place)?;
         let (path, mut checks) = match self.way.approach {
             Approach::Tree(TreeChoice::Rowids) => {
                 // No rowid is a BLOB, so nothing is left to look for behind the bounds of a pattern.
@@ -164,14 +194,21 @@ impl ChosenLoop<'_> {
                 let path = self.place_sides(term, settled, numbering)?;
                 (AccessPath::Sides(path), self.read_checks(settled.take_checks(), None)?)
             }
+            Approach::Automatic => {
+                let PlacedIndex { path, checks } = self.place_automatic(settled)?;
+                (AccessPath::Index(Box::new(path)), checks)
+            }
         };
         let entry = path.index_path().and_then(|path| path.entry.as_ref());
         checks.extend(self.read_checks(settled.take_transitive(self.way.place)?, entry)?);
         // The loops for the sides of an OR find the matches alone, and that around them goes on without one.
-        let left_join = if can_lack_row && !self.is_for_side() {
+        let is_for_side = matches!(self.chosen.search.purpose, LoopPurpose::Side);
+        let outer_join = if source.is_joined_outer() && !is_for_side {
+            let unmatched = self.place_unmatched(settled, numbering)?;
             let conditions = settled.take_behind_match();
             let read = conditions.iter().map(|condition| self.read_condition(condition, entry));
-            Some(LeftJoin { checks: read.collect::<Result<_, _>>()? })
+            let checks = read.collect::<Result<_, _>>()?;
+            Some(OuterJoin { keeps_left: keeps_left(source.join), unmatched, checks })
         } else {
             None
         };
@@ -182,10 +219,59 @@ impl ChosenLoop<'_> {
             path,
             is_backward: self.is_backward(),
             checks,
-            left_join,
+            outer_join,
+            can_lack_row: source.can_lack_row() && !is_for_side,
             missed: None,
             ends_if_empty: false,
+            filter: self.place_filter(settled),
         })
+    }
+
+    /// The Bloom filter of the loop, if it has one.
+    fn place_filter(&self, settled: &SettledTerms<'_>) -> Option<KeyFilter<BoundSelect>> {
+        let places = self.filter_places()?;
+        let conditions = self.conditions_of_row(settled).conditions;
+        let row_count = self.searched.estimate.row_count.number().min(MOST_FILTER_BYTES as u64) as usize;
+        Some(KeyFilter { places, conditions, byte_count: row_count.max(FEWEST_FILTER_BYTES) })
+    }
+
+    /// Which loops fill and ask the Bloom filter of this one, if it has one.
+    fn filter_places(&self) -> Option<FilterPlaces> {
+        *self.chosen.solution.filters.get(self.level)?
+    }
+
+    /// What the terms say of a row of the source before any other source has one, whatever is left to do for them. What
+    /// is checked before the first loop is not computed again for each row.
+    fn conditions_of_row(&self, settled: &SettledTerms<'_>) -> RowConditions {
+        let (place, context) = (self.way.place, settled.context());
+        let terms: Vec<_> = settled.terms().filter(|term| term.holds_row_alone(place, &context)).collect();
+        let conditions = terms.iter().filter(|term| !term.is_constant(&context)).map(|term| term.expression.clone());
+        RowConditions { conditions: conditions.collect(), has_any_term: !terms.is_empty() }
+    }
+
+    /// Chooses the loop over the source alone that finds rows for this one, inside of the same loops. `context` and
+    /// `stated` are what it knows and what holds its rows. With it comes whether a term is left that reads a source of
+    /// a loop further inside.
+    fn choose_inside(
+        &self,
+        searched: &SearchedSource<'_>,
+        context: TermContext<'_>,
+        stated: &[StatedCondition<'_>],
+        purpose: &LoopPurpose<'_>,
+        numbering: &mut Numbering,
+    ) -> Result<(LoopPlan<BoundSelect>, bool), PlanError> {
+        let (terms, conditions) = terms_of(context, stated)?;
+        let ChosenLoops { search: outer_search, solution, .. } = self.chosen;
+        let search = LoopSearch {
+            sources: std::slice::from_ref(searched),
+            terms: &Terms::new(context, &conditions, &terms),
+            purpose,
+            settings: outer_search.settings,
+            rows_around: outer_search.rows_around.times(solution.row_count),
+        };
+        let PlacedLoops { loops, waits_for_sources } = choose_loops(search, Some(&self.outer), numbering)?;
+        // The loop is not open: its index gives its columns alone.
+        Ok((loops.settle(std::iter::empty()), waits_for_sources))
     }
 
     /// The one tree that the loop goes over.
@@ -197,45 +283,55 @@ impl ChosenLoop<'_> {
         self.chosen.solution.backward.overlaps(SourceSet::of(self.way.place))
     }
 
-    fn is_for_side(&self) -> bool {
-        matches!(self.chosen.search.purpose, LoopPurpose::Side)
+    /// Whether the loop finds rows for a loop over the same source, which then reads them in the table.
+    /// `WHERE_OR_SUBCLAUSE` and `WHERE_RIGHT_JOIN` in `sqliteInt.h`.
+    fn is_for_other_loop(&self) -> bool {
+        matches!(self.chosen.search.purpose, LoopPurpose::Side | LoopPurpose::Unmatched)
     }
 
     /// The way over an index, with what is left to check once the loop stands on a row.
     fn place_index(
         &self,
-        index: usize,
+        index: IndexPosition,
         settled: &mut SettledTerms<'_>,
         numbering: &mut Numbering,
     ) -> Result<PlacedIndex, PlanError> {
         let (source, tree, way) = (self.searched.source, self.tree()?, self.way);
         let PlacedKey { values: equalities, lower, upper, is_of_pattern } = self.place_key(tree, settled)?;
         let table: &BoundTable = source.table;
-        let is_for_side = self.is_for_side();
+        // The last pass of a RIGHT JOIN goes on with rows of the table, so the loop before it does the same.
+        let is_read_in_table = self.is_for_other_loop() || source.keeps_unmatched();
+        let is_for_side = matches!(self.chosen.search.purpose, LoopPurpose::Side);
         let applied = if is_for_side { tree.filter } else { applied_filter(tree, source) };
         if let Some(filter) = applied {
             settled.settle_filter(filter, source.id);
         }
         let changes_in_place = self.changes_in_place();
         let is_change = matches!(self.chosen.search.purpose, LoopPurpose::Change { .. });
+        let bound = table.indexes.get(index.position()).ok_or(PlanErrorKind::Inconsistent)?;
+        let is_own_tree = table.table.is_own_tree(&bound.index);
         let coverage = match way.coverage {
             Coverage::Entries if changes_in_place && table.table.has_rowid() => EntryCoverage::Rows,
+            // Beside a Bloom filter SQLite goes to the row whatever the entry holds, and for a RIGHT JOIN too.
+            Coverage::Entries if self.filter_places().is_some() && !is_own_tree => EntryCoverage::Rows,
+            Coverage::Entries if source.keeps_unmatched() && !is_own_tree => EntryCoverage::Rows,
             Coverage::Entries => EntryCoverage::Entries,
+            // It says so for a RIGHT JOIN all the same.
+            Coverage::Expressions if source.keeps_unmatched() => EntryCoverage::Entries,
             // `OpenLoops::settle` may still find that nothing is read of the rows.
             Coverage::Rows | Coverage::Condition | Coverage::Expressions => EntryCoverage::Rows,
         };
-        // An index that is changed at the same time gives its columns alone, as SQLite has it, and so does one for the
-        // side of an OR, which is another one for each side.
-        let bound = table.indexes.get(index).ok_or(PlanErrorKind::Inconsistent)?;
-        let gives_columns_alone = changes_in_place || is_for_side;
+        // An index that is changed at the same time gives its columns alone, as SQLite has it, and so does one whose
+        // rows are found by another one too: each side of an OR and the last pass of a RIGHT JOIN have their own.
+        let gives_columns_alone = changes_in_place || is_read_in_table;
         let entry = if gives_columns_alone { None } else { computed_entry(bound, numbering)? };
         let fixed_columns = tree.filter.filter(|_| !gives_columns_alone).map(|filter| fixed_columns(table, filter));
-        // Who asks for the row of a side reads it in the table.
-        let reads_row_for_side = is_for_side && !table.table.is_own_tree(&bound.index);
-        let has_entry_checks = coverage != EntryCoverage::Entries || reads_row_for_side;
+        let has_entry_checks = coverage != EntryCoverage::Entries || is_read_in_table;
         let covered = settled.take_checks_of_entry(|term| has_entry_checks && is_covered(term, tree, source));
-        let entry_checks = self.read_checks(covered, entry.as_ref())?;
-        let checks = self.read_checks(settled.take_checks(), entry.as_ref())?;
+        let covered = self.read_checks(covered, entry.as_ref())?;
+        // Where the entry is the row, what reads no computed column still goes first.
+        let (entry_checks, mut checks) = if is_own_tree { (Vec::new(), covered) } else { (covered, Vec::new()) };
+        checks.extend(self.read_checks(settled.take_checks(), entry.as_ref())?);
         let is_one_entry = way.is_one_row || is_one_entry(&equalities, tree) && !way.has_nulls_apart;
         let has_range = lower.is_some() || upper.is_some();
         let second_pass = if is_of_pattern {
@@ -244,12 +340,12 @@ impl ChosenLoop<'_> {
             Some(SecondPassOver::Nulls).filter(|_| way.has_nulls_apart && !has_range)
         };
         let path = IndexPath {
-            index,
+            index: PathIndex::Stored(index),
             second_pass,
             is_one_row: way.is_one_row,
             is_one_entry,
             coverage,
-            reads_row: is_change || has_entry_checks,
+            reads_row: is_change || has_entry_checks && !is_own_tree,
             entry_checks,
             fixed_columns: fixed_columns.unwrap_or_default(),
             entry,
@@ -261,11 +357,42 @@ impl ChosenLoop<'_> {
         Ok(PlacedIndex { path, checks })
     }
 
+    /// The way over an automatic index, with what is left to check once the loop stands on an entry. A row that the
+    /// terms over it alone leave out gets none. `constructAutomaticIndex` in `where.c`.
+    fn place_automatic(&self, settled: &mut SettledTerms<'_>) -> Result<PlacedIndex, PlanError> {
+        let (source, way) = (self.searched.source, self.way);
+        let key = way.equalities.iter().map(|place| settled.term(*place)).collect::<Result<Vec<_>, _>>()?;
+        let bound = automatic_index(source, &key).ok_or(PlanErrorKind::Inconsistent)?;
+        let columns: Vec<TreeColumn<'_>> =
+            bound.index.key.iter().map(|term| TreeColumn::of(source.table, term, None)).collect();
+        let equalities = self.place_equalities(columns.iter(), settled)?;
+        let RowConditions { conditions, has_any_term: is_partial } = self.conditions_of_row(settled);
+        let checks = self.read_checks(settled.take_checks(), None)?;
+        let filter_byte_count = can_filter_key(&bound.index, equalities.len()).then_some(FEWEST_FILTER_BYTES);
+        let automatic = AutomaticIndex { bound: Arc::new(bound), conditions, is_partial, filter_byte_count };
+        let path = IndexPath {
+            index: PathIndex::Automatic(automatic),
+            second_pass: None,
+            is_one_row: false,
+            is_one_entry: false,
+            coverage: EntryCoverage::Entries,
+            reads_row: false,
+            entry_checks: Vec::new(),
+            fixed_columns: Vec::new(),
+            entry: None,
+            skipped_count: 0,
+            equalities,
+            lower: None,
+            upper: None,
+        };
+        Ok(PlacedIndex { path, checks })
+    }
+
     /// Whether a statement changes each row where the loop finds it. `eOnePass` in `whereInt.h`.
     fn changes_in_place(&self) -> bool {
         match self.chosen.search.purpose {
             LoopPurpose::Change { allows_many, .. } => *allows_many || self.way.is_one_row,
-            LoopPurpose::Query { .. } | LoopPurpose::Side | LoopPurpose::Count => false,
+            LoopPurpose::Query { .. } | LoopPurpose::Side | LoopPurpose::Count | LoopPurpose::Unmatched => false,
         }
     }
 

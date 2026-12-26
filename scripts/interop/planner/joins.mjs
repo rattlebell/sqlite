@@ -37,6 +37,7 @@ const writeOn = (random, joined, before) =>
 const joinWords = [
   ...[', ', ' JOIN ', ' JOIN ', ' JOIN ', ' INNER JOIN ', ' CROSS JOIN '],
   ...[' LEFT JOIN ', ' LEFT JOIN ', ' LEFT JOIN ', ' LEFT JOIN ', ' LEFT OUTER JOIN '],
+  ...[' RIGHT JOIN ', ' RIGHT JOIN ', ' RIGHT OUTER JOIN ', ' FULL JOIN ', ' FULL OUTER JOIN '],
 ];
 
 // The source behind the ones before it: { sql, names }, with the columns that it shares with them by USING or NATURAL.

@@ -1,5 +1,5 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { FAILING, writeStatistics } from '../../planner/sql-parts.mjs';
+import { FAILING, fillByPlace, writeStatistics } from '../../planner/sql-parts.mjs';
 
 // The ways to the rows of one table: which one the planner takes, and which rows it gives in which order.
 
@@ -449,8 +449,6 @@ const keyed = {
   ],
 };
 
-const counted = Array.from({ length: 200 }, (_, i) => `(${i}, ${i % 2}, ${i % 10}, ${i % 50}, 'text ${i % 7}')`);
-
 const statisticsQueries = [
   'SELECT * FROM t WHERE b = 1 AND c = 3',
   'SELECT * FROM t WHERE b = 1 AND d = 3',
@@ -474,7 +472,7 @@ const statisticsSetup = [
   'CREATE INDEX tbc ON t(b, c)',
   'CREATE INDEX tc ON t(c)',
   'CREATE INDEX td ON t(d)',
-  `INSERT INTO t VALUES ${counted.join(', ')}`,
+  fillByPlace('t', 200, (i) => [i, i % 2, i % 10, i % 50, `'text ${i % 7}'`]),
 ];
 
 const statistics = [

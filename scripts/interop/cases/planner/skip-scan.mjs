@@ -1,11 +1,8 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { FAILING, writeStatistics } from '../../planner/sql-parts.mjs';
+import { FAILING, fillByPlace, writeStatistics } from '../../planner/sql-parts.mjs';
 
 // Searches in an index behind a first column that no condition speaks of: once for each value of that column, where the
 // statistics say that they are few.
-
-const rows = Array.from({ length: 400 }, (_, i) =>
-  `(${i}, ${[1, 2, 'NULL', "'x'"][i % 4]}, ${i % 3}, ${i % 7 === 0 ? 'NULL' : i % 50}, ${i % 5})`);
 
 const queries = [
   'SELECT a, b, c FROM t WHERE c = 7',
@@ -69,7 +66,7 @@ const statistics = [
 const setUp = ({ tbdce, ubc, key = '10000 18 18 1' }) => [
   'CREATE TABLE t(a INTEGER PRIMARY KEY, b, d, c, e)',
   'CREATE INDEX tbdce ON t(b, d DESC, c, e)',
-  `INSERT INTO t VALUES ${rows.join(', ')}`,
+  fillByPlace('t', 400, (i) => [i, [1, 2, 'NULL', "'x'"][i % 4], i % 3, i % 7 === 0 ? 'NULL' : i % 50, i % 5]),
   'CREATE TABLE u(a INTEGER PRIMARY KEY, b, c NOT NULL)',
   'CREATE UNIQUE INDEX ubc ON u(b DESC, c)',
   'INSERT INTO u SELECT a, a / 50, a % 50 FROM t',

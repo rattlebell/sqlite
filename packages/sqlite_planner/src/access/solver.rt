@@ -2,12 +2,15 @@
 
 //! The choice among the ways to the rows. `sqlite3WhereBegin` with `whereShortCut` in `where.c`.
 
+pub(crate) mod filters;
 mod order;
 mod paths;
 mod star;
 
 use rattlebell__sqlite_schema::IndexChoice;
+use rattlebell__sqlite_syntax::JoinKind;
 
+use crate::access::candidates::automatic::key_of_automatic;
 use crate::access::candidates::coverage::{covers_named_columns, Coverage};
 use crate::access::candidates::tree::{SearchedSource, TreeChoice};
 use crate::access::candidates::{Approach, Candidate, Candidates};
@@ -17,9 +20,10 @@ use crate::access::solver::paths::{Path, PathSearch};
 use crate::access::terms::{Operator, Terms};
 use crate::access::{LoopPurpose, OrderUse};
 use crate::cost::estimate::LogEstimate;
+use crate::environment::PlannerSettings;
 use crate::expression::parameters::BoundParameters;
 use crate::expression::sources::SourceSet;
-use crate::plan::loops::{LoopOrder, RowDistinction};
+use crate::plan::loops::{FilterPlaces, LoopOrder, RowDistinction};
 
 /// The most columns that the key of an index has for the shortcut. `aLTermSpace` in `whereInt.h`.
 const MOST_SHORTCUT_COLUMNS: usize = 3;
@@ -46,8 +50,7 @@ pub(crate) struct LoopSearch<'q> {
     pub(crate) sources: &'q [SearchedSource<'q>],
     pub(crate) terms: &'q Terms<'q>,
     pub(crate) purpose: &'q LoopPurpose<'q>,
-    /// As in `PlannerSettings`.
-    pub(crate) reverses_unordered_rows: bool,
+    pub(crate) settings: PlannerSettings,
     /// About how often the loops around these begin them. `nQueryLoop` in `sqliteInt.h`.
     pub(crate) rows_around: LogEstimate,
 }
@@ -64,16 +67,19 @@ pub(crate) struct Solution {
     pub(crate) order: LoopOrder,
     /// The sources of a LEFT JOIN that need no loop: each gives one row for a row on its left, and nobody reads it.
     pub(crate) unread: SourceSet,
+    /// For each of the ways that has a Bloom filter over its key, which ways see to that.
+    pub(crate) filters: Vec<Option<FilterPlaces>>,
 }
 
 /// The ways that cost least together, or `None` where the index that the statement asks for does not serve it.
 pub(crate) fn solve(search: &LoopSearch<'_>) -> Option<Solution> {
-    let LoopSearch { sources, terms, purpose, reverses_unordered_rows, rows_around } = *search;
+    let LoopSearch { sources, terms, purpose, settings, rows_around } = *search;
     let (purpose, distinction) = purpose.with_distinct_settled(sources, terms);
     let purpose = &purpose;
     let is_distinct = matches!(purpose, LoopPurpose::Query { distinct: Some(_), .. });
     let term_count = purpose.order_by().len();
-    let reversed = if reverses_unordered_rows && term_count == 0 { SourceSet::ALL } else { SourceSet::default() };
+    let is_reversed = settings.reverses_unordered_rows && term_count == 0;
+    let reversed = if is_reversed { SourceSet::ALL } else { SourceSet::default() };
     let shortcut = match sources {
         [source] if !matches!(purpose, LoopPurpose::Side) => shortcut(source, terms),
         _ => None,
@@ -84,9 +90,12 @@ pub(crate) fn solve(search: &LoopSearch<'_>) -> Option<Solution> {
         let order = LoopOrder { term_count, is_for_first_row, distinction, ..LoopOrder::NONE };
         let row_count = way.row_count;
         let (ways, unread) = (vec![way], SourceSet::default());
-        return Some(Solution { ways, row_count, backward: reversed, order, unread });
+        return Some(Solution { ways, row_count, backward: reversed, order, unread, filters: Vec::new() });
     }
-    let ways = Candidates::of(sources, terms, purpose).all;
+    // Whoever goes on with a row of these reads it in its table.
+    let uses_automatic_indexes =
+        settings.uses_automatic_indexes && !matches!(purpose, LoopPurpose::Side | LoopPurpose::Unmatched);
+    let ways = Candidates::of(sources, terms, purpose, uses_automatic_indexes).all;
     let limit = known_limit(purpose, terms.context.parameters);
     let rows_around = rows_around.min(LogEstimate::from_log(MOST_ROWS_AROUND_LOG));
     let mut search = PathSearch { sources, terms, purpose, limit, rows_around, ways, kept_paths: PATHS_OF_MORE };
@@ -110,6 +119,9 @@ pub(crate) fn solve(search: &LoopSearch<'_>) -> Option<Solution> {
     }
     solution.backward = solution.backward.with(reversed);
     solution.pass_over_unread_joins(sources, terms, purpose);
+    solution.give_up_order_of_right_joins(sources);
+    solution.add_filters(sources, terms);
+    solution.complete_automatic_keys(sources, terms);
     solution.order.skipped_columns = skipped_columns(&solution, sources);
     Some(solution)
 }
@@ -162,10 +174,11 @@ fn known_limit(purpose: &LoopPurpose<'_>, parameters: &BoundParameters<'_>) -> O
 
 impl PathSearch<'_> {
     /// A way to equal values is taken for better than the whole table, whatever the sort costs. That goes for each loop
-    /// of a path from the outside in, up to the first one without such a way. `whereInterstageHeuristic`.
+    /// of a path from the outside in, up to the first one without such a way over what is there already.
+    /// `whereInterstageHeuristic`.
     fn keep_to_equalities(&mut self, path: &Path) {
         let taken = path.ways.iter().filter_map(|way| self.ways.get(*way));
-        let equal = taken.take_while(|way| !way.equalities.is_empty());
+        let equal = taken.take_while(|way| !way.equalities.is_empty() && way.approach != Approach::Automatic);
         let sources = SourceSet::union(equal.map(|way| SourceSet::of(way.place)));
         self.ways.retain(|way| way.is_constrained() || !SourceSet::of(way.place).overlaps(sources));
     }
@@ -211,7 +224,8 @@ impl PathSearch<'_> {
             // Which loop is the last one stands only once the joins that nobody reads are gone.
             skipped_columns: None,
         };
-        Some(Solution { ways, row_count: path.row_count, backward, order, unread: SourceSet::default() })
+        let unread = SourceSet::default();
+        Some(Solution { ways, row_count: path.row_count, backward, order, unread, filters: Vec::new() })
     }
 
     /// What the path does for a DISTINCT, from what was known before. Beside another order, the path is asked for its
@@ -235,6 +249,19 @@ impl PathSearch<'_> {
 }
 
 impl Solution {
+    /// Gives the key of each automatic index every term that can serve it inside of the loops around it, and not only
+    /// the one that the way was weighed by. `constructAutomaticIndex`.
+    fn complete_automatic_keys(&mut self, sources: &[SearchedSource<'_>], terms: &Terms<'_>) {
+        // A term can need a join that nobody reads, but does not read it itself.
+        let mut ready = self.unread;
+        for way in &mut self.ways {
+            if let Some(searched) = sources.get(way.place).filter(|_| way.approach == Approach::Automatic) {
+                way.equalities = key_of_automatic(terms, (way.place, searched), ready);
+            }
+            ready = ready.with(SourceSet::of(way.place));
+        }
+    }
+
     /// Gives up each loop over a source of a LEFT JOIN that gives no row more and that nothing but its own ON reads.
     /// `whereOmitNoopJoin`.
     fn pass_over_unread_joins(
@@ -252,7 +279,7 @@ impl Solution {
         for level in (1..self.ways.len()).rev() {
             let Some(way) = self.ways.get(level) else { continue };
             let own = SourceSet::of(way.place);
-            let is_joined = sources.get(way.place).is_some_and(|searched| searched.source.can_lack_row());
+            let is_joined = sources.get(way.place).is_some_and(|searched| searched.source.join == JoinKind::Left);
             let is_read = read.overlaps(own)
                 || terms.own.iter().any(|term| {
                     let outer_join = term.outer_join();
@@ -264,6 +291,20 @@ impl Solution {
                 self.ways.remove(level);
                 self.unread = self.unread.with(own);
             }
+        }
+    }
+
+    /// Promises no order where a RIGHT JOIN is among the loops, since its rows without a match come behind all others.
+    /// `sqlite3WhereBegin` with `sqlite3WhereOrderByLimitOptLabel` in `where.c`.
+    fn give_up_order_of_right_joins(&mut self, sources: &[SearchedSource<'_>]) {
+        let mut keep_unmatched = self.ways.iter().map(|way| {
+            sources.get(way.place).is_some_and(|searched| searched.source.keeps_unmatched())
+        });
+        let is_innermost_one = keep_unmatched.next_back() == Some(true);
+        if is_innermost_one || keep_unmatched.any(|keeps_unmatched| keeps_unmatched) {
+            self.order.term_count = 0;
+            self.order.distinction = RowDistinction::Unknown;
+            self.order.begins_anew &= !is_innermost_one;
         }
     }
 }
