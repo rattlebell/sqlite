@@ -178,6 +178,8 @@ const functionsOverQueries = [
   ...['(SELECT max(DISTINCT s.a))', '(SELECT max(DISTINCT s.a) ORDER BY 1)', '1 IN (SELECT max(DISTINCT s.a))',
     '(SELECT 1 WHERE max(DISTINCT s.a))', '(SELECT (SELECT +max(DISTINCT s.a)))'].map((value) =>
     `SELECT json_array(${value}), max(DISTINCT s.a), json_array(max(DISTINCT s.a)) FROM t AS s`),
+  ...['r', '1', 'r, 1', 'r COLLATE nocase, 1'].flatMap((order) => ['', 'GROUP BY s.b'].map((groups) =>
+    `SELECT json_array((SELECT max(DISTINCT s.a) -> (SELECT '$') AS r FROM t AS s ${groups} ORDER BY ${order}))`)),
   'SELECT (SELECT group_concat(DISTINCT q.b) FROM t AS q HAVING group_concat(DISTINCT q.b))',
   'SELECT sum((SELECT group_concat(DISTINCT q.b) FROM t AS q HAVING group_concat(DISTINCT q.b))) FROM t',
   `SELECT (SELECT json_group_object(1, 2) FROM t ORDER BY json_group_object(
