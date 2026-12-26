@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 
 import { DATABASE_NAME, loadFileSize } from './bench.mjs';
-import { createWalNotes } from './logs.mjs';
+import { createWalNotes, expectLogFiles } from './logs.mjs';
 import { expectNotes, OLD_TEXT } from './notes.mjs';
 import { buildSides, BUSY, createHeldParty, createSqliteParty, DONE, expectOutcome } from './parties.mjs';
 
@@ -12,11 +12,6 @@ import { buildSides, BUSY, createHeldParty, createSqliteParty, DONE, expectOutco
 
 const PAGE_SIZE = 1024;
 const PARTNER_DATABASE = 'partner.db';
-
-const expectLogFiles = (bench, areThere, when) =>
-{
-  assert.deepEqual([bench.walPath, bench.shmPath].map(existsSync), [areThere, areThere], `the log and its index ${when}`);
-};
 
 const checkReader = async (holder, other) =>
 {
