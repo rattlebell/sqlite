@@ -37,7 +37,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - open a machine to what a connection does beside programs (#0)
   - `Instruction::InsertRow` and `Instruction::Delete` have the new field `reported`, a `RowReport` for the update hook.
     With `None` they do what they did.
-  - `Instruction::Step` has the new field `is_full_scan`, which only a counter goes by.
+  - `Instruction::Step` has the new field `counted_as`, a `CountedStep`, which only the counters go by. With `None` they
+    count nothing.
   - `MachineSettings` has the new field `instruction_limit`. `None` sets no bound, as before.
   - `MachineSettings` has the new fields `temporary_storage`, `temporary_limit_bytes`, `row_set_limit`, and
     `bloom_filter_limit_bytes`. What a machine writes to temporary files has a bound now, 16 GiB unless the settings say
@@ -124,8 +125,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     statements run.
   - `Machine::set_update_hook`, `set_commit_hook`, and `set_rollback_hook` tell an application of changes, commits, and
     rollbacks, and let it refuse a commit. Each takes its boxed closure in an `Option`, and `None` takes the hook away.
-  - `Machine::statement_counters` says what the runs of a statement did: full scans, sorts, instructions, and what its
-    Bloom filters spared.
+  - `Machine::statement_counters` says what the runs of a statement did: full scans, the filling of automatic indexes,
+    sorts, instructions, and what its Bloom filters spared.
   - `MachineSettings::instruction_limit` bounds the instructions of a run, past which it is
     `VmError::TooManyInstructions`.
   - `Machine::open_blob`, `blob_length`, `read_blob`, and `write_blob` read and write a text or a blob in parts, which
