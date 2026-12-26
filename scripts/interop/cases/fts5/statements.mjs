@@ -133,6 +133,7 @@ const topics = [
       ...["SELECT rowid FROM ft AS f WHERE ft MATCH 'one'", "SELECT a FROM ft('two') AS b", 'SELECT rowid AS b FROM ft ORDER BY b DESC'],
       ...["INSERT INTO ft(rowid, a, a) VALUES(10, 'first', 'second')", 'SELECT a FROM ft WHERE rowid = 10'],
       ...["INSERT INTO ft(rowid, oid, a) VALUES(11, 12, 'third')", 'SELECT rowid, a FROM ft'],
+      ...['INSERT INTO ft(rowid, oid, a, a) SELECT rowid, c, a, b FROM ft WHERE rowid = 2', 'SELECT rowid, a FROM ft'],
       ...["UPDATE ft AS f SET b = 'x' WHERE rowid = 10", 'DELETE FROM ft AS f WHERE rowid = 10'],
       ...['SELECT nope FROM ft', 'SELECT f.a FROM ft', "INSERT INTO ft(nope) VALUES('x')", 'UPDATE ft SET nope = 1'],
       ...['SELECT rowid FROM v', 'DELETE FROM v', "INSERT INTO v VALUES('a', 1, 2)", 'UPDATE v SET doc = 1'],
