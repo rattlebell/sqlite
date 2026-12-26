@@ -1,16 +1,17 @@
-//! A small bank behind its log: a page for each account, commits that move amounts between them, and a ledger of what
-//! was committed, against which each connection holds every snapshot it sees.
+//! A small bank behind its log: a page for each account, commits that move amounts between them, and connections that
+//! hold every snapshot they see against a ledger of what was committed.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use rattlebell__sqlite_format::{PageNumber, LOCK_BYTES_OFFSET};
 use rattlebell__sqlite_vfs::{ByteRange, LockKind, MemoryVfs, OpenFile, OpenMode, SharedMemory, SharedVfs, Vfs};
 use rattlebell__sqlite_wal::{CheckpointMode, CheckpointOutcome, Wal, WalError, WalSync};
 use sqlite_test_support::files::{crash_of_program, plant_file, read_file};
+use sqlite_test_support::ledger::{lock, Ledger, SharedLedger};
 use sqlite_test_support::logs::PAGE_SIZE;
 use sqlite_test_support::pages::page;
 
-use super::support::{join_index, LoggedDatabase, DATABASE, INDEX, LOG};
+use super::support::{borrowed, join_index, LoggedDatabase, DATABASE, INDEX, LOG};
 
 /// The accounts that are always there. Others come and go behind them, without an amount.
 pub const LEAST_ACCOUNTS: usize = 4;
@@ -32,88 +33,19 @@ pub fn number_of(state: &State) -> usize {
     state[0].commit as usize
 }
 
-/// The commits of a bank, each with what it left, whoever made it.
-#[derive(Clone)]
-pub struct Ledger {
-    /// What the commit of each number left that stands for sure, since it was acknowledged or somebody saw it.
-    states: Vec<State>,
-    /// What those behind them would leave that were tried and that nobody has seen, each with the number of its
-    /// attempt: one that is on its way, and some whose connection died in it. The next one that stands is one of them,
-    /// since the log has the frames of one that died until the next writer cuts them off.
-    tried: Vec<(usize, State)>,
-    /// How many commits were tried.
-    attempts: usize,
-    /// The attempt that stands last, or 0 where nobody knows it.
-    last_attempt: usize,
-}
+/// How durable the connections of the tests make what they commit, where nothing asks for another level.
+pub const SYNC: WalSync = WalSync::Commits;
 
-pub type SharedLedger = Arc<Mutex<Ledger>>;
-
-impl Ledger {
-    /// That of a database with `state`, which nobody committed.
-    fn beginning_with(state: State) -> Ledger {
-        Ledger { states: vec![state], tried: Vec::new(), attempts: 0, last_attempt: 0 }
-    }
-
-    /// The newest commit that stands for sure.
-    pub fn standing(&self) -> usize {
-        self.states.len() - 1
-    }
-
-    /// Notes that a connection, which alone may write, begins to commit `state`. Gives the number of the attempt.
-    fn note_attempt(&mut self, state: &State) -> usize {
-        assert_eq!(number_of(state), self.states.len(), "a commit is lost, or one was made of a newer snapshot");
-        self.attempts += 1;
-        self.tried.push((self.attempts, state.clone()));
-        self.attempts
-    }
-
-    /// Notes that the commit of `state` stands.
-    fn note_commit(&mut self, state: &State) {
-        if number_of(state) < self.states.len() {
-            return;
-        }
-        let mut attempts = self.tried.iter().filter(|(_, tried)| tried == state).map(|(attempt, _)| *attempt);
-        // Two may have tried the same.
-        self.last_attempt = attempts.next().filter(|_| attempts.next().is_none()).unwrap_or(0);
-        self.states.push(state.clone());
-        self.tried.clear();
-    }
-
-    /// Notes that the commit of `attempt` was undone.
-    fn note_rollback(&mut self, attempt: usize) {
-        assert!(attempt != self.last_attempt, "commit {} was seen before it was undone", self.standing());
-        self.tried.retain(|(number, _)| *number != attempt);
-    }
-
-    /// Holds that `seen` is what one of the commits left, and none before `oldest`.
-    pub fn check(&self, oldest: usize, seen: &State) {
-        let number = number_of(seen);
-        assert!(number >= oldest, "commit {} is seen where {} stands", number, oldest);
-        let is_known = match self.states.get(number) {
-            Some(state) => state == seen,
-            None => self.tried.iter().any(|(_, state)| state == seen),
-        };
-        assert!(is_known, "commit {}: {:?}, {:?}, {:?}", number, seen, self.states.get(number), self.tried);
-    }
-
-    /// As `check`, for what a transaction sees that others go on behind. From now on nobody sees an older commit.
-    pub fn check_seen(&mut self, oldest: usize, seen: &State) {
-        self.check(oldest, seen);
-        self.note_commit(seen);
-    }
-}
-
-pub fn lock(ledger: &SharedLedger) -> MutexGuard<'_, Ledger> {
-    ledger.lock().unwrap()
-}
+/// How many frames a log can have that ends shortly before the border of the first two regions of the index, of which
+/// the first one has 4062.
+pub const FRAMES_BEFORE_BORDER: u32 = 4056;
 
 /// The files of a bank and its ledger as they were once, for a test that begins there many times.
 #[derive(Clone)]
 pub struct Moment {
     /// Each file by its name.
     files: Vec<(&'static str, Vec<u8>)>,
-    ledger: Ledger,
+    ledger: Ledger<State>,
 }
 
 impl Moment {
@@ -160,7 +92,7 @@ pub struct Site {
     pub vfs: SharedVfs,
     /// What stands before the paths of the files.
     pub folder: String,
-    pub ledger: SharedLedger,
+    pub ledger: SharedLedger<State>,
 }
 
 impl Site {
@@ -187,11 +119,11 @@ impl Site {
 }
 
 /// Holds that the next program behind a crash of all that are there finds a commit that stands or the one on its way.
-pub fn check_files(files: &MemoryVfs, ledger: &SharedLedger) {
+pub fn check_files(files: &MemoryVfs, ledger: &SharedLedger<State>) {
     let copy: SharedVfs = Arc::new(crash_of_program(files, DATABASE));
     let pages = LoggedDatabase::open_alone(&copy).unwrap().pages().unwrap();
     let ledger = lock(ledger);
-    ledger.check(ledger.standing(), &state_of(&pages));
+    ledger.check(ledger.last().0, &state_of(&pages));
 }
 
 fn image_of(account: &Account) -> Vec<u8> {
@@ -267,14 +199,10 @@ pub fn is_in_the_way(error: WalError) -> bool {
 /// Pages with their images, as a transaction writes them.
 type Images = Vec<(PageNumber, Vec<u8>)>;
 
-fn borrowed(images: &Images) -> Vec<(PageNumber, &[u8])> {
-    images.iter().map(|(number, image)| (*number, image.as_slice())).collect()
-}
-
 /// A connection to the bank, which holds what it sees against the ledger.
 pub struct Teller {
     pub database: LoggedDatabase,
-    pub ledger: SharedLedger,
+    pub ledger: SharedLedger<State>,
     sync: WalSync,
     /// What the open transaction sees.
     snapshot: Option<State>,
@@ -298,10 +226,20 @@ impl Teller {
         Ok(Teller { database, ledger, sync, snapshot: None, cached: None, attempt: None })
     }
 
+    /// Opens a connection, which waits for one that closes the log.
+    pub fn open_in_time(site: &Site, sync: WalSync) -> Teller {
+        loop {
+            match Teller::open(site, sync) {
+                Ok(teller) => return teller,
+                Err(error) => assert!(is_in_the_way(error), "{:?}", error),
+            }
+        }
+    }
+
     /// Begins a transaction and holds what it sees: a commit no older than the last one that stood before, and where
     /// the begin says that nothing changed the one that was seen last.
     pub fn begin_read(&mut self) -> Result<(), WalError> {
-        let oldest = lock(&self.ledger).standing();
+        let oldest = lock(&self.ledger).last().0;
         let has_changed = self.database.wal.begin_read()?;
         let seen = state_of(&self.database.pages_seen()?);
         lock(&self.ledger).check_seen(oldest, &seen);
@@ -352,13 +290,22 @@ impl Teller {
         let (state, written) = change.apply(self.snapshot.as_ref().unwrap());
         let images: Images =
             written.iter().map(|index| (page(*index as u32 + 1), image_of(&state[*index]))).collect();
-        self.attempt = Some(lock(&self.ledger).note_attempt(&state));
+        let attempt = self.note_attempt(&state);
+        self.attempt = Some(attempt);
         self.database.wal.commit(&borrowed(&images), page(state.len() as u32))?;
         self.attempt = None;
-        lock(&self.ledger).note_commit(&state);
+        lock(&self.ledger).note_commit(attempt);
         self.cached = Some(state.clone());
         self.snapshot = Some(state);
         Ok(())
+    }
+
+    /// Notes the attempt to commit `state`, and holds that it builds on the last commit.
+    fn note_attempt(&self, state: &State) -> usize {
+        let mut ledger = lock(&self.ledger);
+        let next = ledger.last().0 + 1;
+        assert_eq!(number_of(state), next, "a commit is lost, or one was made of a newer snapshot");
+        ledger.note_attempt(state)
     }
 
     /// Undoes what the transaction wrote.
