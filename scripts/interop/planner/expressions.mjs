@@ -231,14 +231,17 @@ const leafKinds = [writeLiteral, writeColumn, writeColumn];
 const FAULT_SHARE = 60;
 
 // An expression of depth operations inside of each other at most. An operand that is more than a name or a number
-// stands in parentheses, but for a few, so that the order in which the operators bind counts too.
+// stands in parentheses, but for a few, so that the order in which the operators bind counts too. In a text of the
+// schema, isInSchema of the statement, each of them does, since some expressions without are none for the grammar.
 export const writeExpression = (random, scope, depth = 3) =>
 {
   const writeOperand = () =>
   {
     const operand = writeExpression(random, scope, depth - 1 - random.pickBelow(2));
 
-    return /^[\w.]+$/u.test(operand) || random.pickBelow(8) === 0 ? operand : `(${operand})`;
+    const isBare = /^[\w.]+$/u.test(operand) || (random.pickBelow(8) === 0 && !scope.statement.isInSchema);
+
+    return isBare ? operand : `(${operand})`;
   };
 
   const writeCalled = scope.hasSamples ? () => `(${pickCalled(scope, writeColumn(random, scope))})` : writeOperand;

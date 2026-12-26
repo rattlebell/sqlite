@@ -181,7 +181,7 @@ const packageModules = {
     access: ['cost', 'environment', 'error', 'expression', 'plan'],
     choose: ['access', 'cost', 'depth', 'environment', 'error', 'expression', 'plan', 'rewrite'],
     cost: [],
-    depth: ['error'],
+    depth: ['error', 'expression'],
     environment: ['cost', 'error'],
     error: [],
     expression: ['error'],

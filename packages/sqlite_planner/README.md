@@ -18,17 +18,19 @@ module offers. More tables are the error `TooManyTables`. Where SQLite does, a j
 [automatic index](https://sqlite.org/optoverview.html#autoindex) over a table that has no useful one, and a Bloom filter
 that spares it searches for keys that a table lacks. A query can gather its rows by aggregates, GROUP BY, HAVING, and
 DISTINCT. Its expressions can hold further queries: for a value or a row of values, in EXISTS, and behind IN, inside of
-each other and with columns and aggregates of the queries around them. It plans INSERT, UPDATE, and DELETE over a stored
-table, with every index, constraint, and conflict clause, with ON CONFLICT and RETURNING, with its triggers, and with
-foreign keys and their actions where the connection enforces them. It plans the same three over a virtual table, also
-within the triggers of a stored one, an UPDATE with one table behind FROM, stored or virtual, and an INSERT into a view
-with INSTEAD OF triggers. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE, VACUUM, and EXPLAIN of all
-these, and the checks of PRAGMA integrity_check, quick_check, and foreign_key_check. Where a database has samples in
-`sqlite_stat4`, a plan goes by them as a SQLite built with `SQLITE_ENABLE_STAT4` does. ANALYZE writes `sqlite_stat1`
-alone, as a build without it does. Everything else is an `Err` of the kind `Unsupported`, which names what is missing:
-of a query, a window, a compound, and a query, a view, or a common table behind FROM, of every other statement, a query
-within an expression, and of a change, UPDATE and DELETE of a view, several tables or a query behind the FROM of an
-UPDATE, and any FROM of an UPDATE within a trigger.
+each other and with columns and aggregates of the queries around them. Behind FROM it takes queries, views, and common
+tables, whose rows come one at a time where SQLite does so, and else stand in a table for every read of them. UNION ALL,
+UNION, EXCEPT, and INTERSECT run one query behind the other or merge them in one order. It plans INSERT, UPDATE, and
+DELETE over a stored table, with every index, constraint, and conflict clause, with ON CONFLICT and RETURNING, with its
+triggers, and with foreign keys and their actions where the connection enforces them. It plans the same three over a
+virtual table, also within the triggers of a stored one, an UPDATE with one table behind FROM, stored or virtual, and an
+INSERT into a view with INSTEAD OF triggers. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE, VACUUM, and
+EXPLAIN of all these, and the checks of PRAGMA integrity_check, quick_check, and foreign_key_check. Where a database has
+samples in `sqlite_stat4`, a plan goes by them as a SQLite built with `SQLITE_ENABLE_STAT4` does. ANALYZE writes
+`sqlite_stat1` alone, as a build without it does. Everything else is an `Err` of the kind `Unsupported`, which names
+what is missing: a window, a common table that reads itself, and in a change and its triggers every query within an
+expression and every query, view, or common table behind FROM, then UPDATE and DELETE of a view, several tables or a
+query behind the FROM of an UPDATE, and any FROM of an UPDATE within a trigger.
 
 ## Example
 
@@ -235,16 +237,22 @@ with `no query solution`.
 ## Limits
 
 Hostile input is an error, never a panic. The bounds of `sqlite_schema` hold for the statement. Beside them, expressions
-nest at most 5,000 levels here, by the measure of `BoundExpression::levels`, else `TreeTooDeep`, so that `compile` and
-`describe`, which go down the tree, overflow no stack of 8 MB. The deepest statement needs most of it. A thread that
-`std` starts has 2 MB unless told otherwise, and an overflow of the stack ends the process, so call both on a thread
-with 8 MB. SQLite takes 1,000 operations inside of each other, which are 3,000 levels at most. A query within an
-expression counts for 12 levels beside those of its own expressions. It is planned anew for each place where its value
-is computed, and what stands inside of it with it, such as for each term of ORDER BY that names a result with a query.
-Any other result is computed anew too for each such term behind the first one, but not with DISTINCT. The expressions of
-all these plans and terms are 1,000,000 at most, else `TooLarge`. Generated columns that name each other are
-written anew wherever they are named, and a DEFAULT for each INSERT that leaves its column out and each foreign key that
-sets it, with 1,000,000 expressions a statement at most, else `TooLarge`; SQLite has no such bound. Under REPLACE
+nest at most 5,010 levels here, by the measure of `BoundExpression::levels`, else `TreeTooDeep`, so that `plan`,
+`compile`, and `describe`, which go down the tree, overflow no stack of 8 MB. The deepest statement needs most of it. A
+thread that `std` starts has 2 MB unless told otherwise, and an overflow of the stack ends the process, so call them on
+a thread with 8 MB. SQLite takes 1,000 operations inside of each other, which are 3,000 levels at most. A query within
+an expression counts for 12 levels beside those of its own expressions, and one behind FROM, a view, or a common table
+for 4, so that the 999 views inside of each other that SQLite takes are planned here too. A compound counts for one
+level more where its queries run one behind the other, and else for one with each merge around another one. A query is
+planned anew for each place where its value or its rows are computed, and what stands inside of it with it, such as for
+each term of ORDER BY that names a result with a query, and for each read of a view. Any other result is computed anew
+too for each such term behind the first one, but not with DISTINCT. The expressions of all these plans and terms are
+1,000,000 at most, else `TooLarge`. A compound of many queries with EXCEPT, INTERSECT, or different operators merges as
+many times inside of each other, and one that is ordered by a COLLATE counts for 4 levels more, as a query around it. So
+views that each hold such a compound can nest less deep here than in SQLite. The rows that a statement keeps of a query
+behind FROM, in an ephemeral tree of `sqlite_vm`, have no bound, as in SQLite. Generated columns that name each other
+are written anew wherever they are named, and a DEFAULT for each INSERT that leaves its column out and each foreign key
+that sets it, with 1,000,000 expressions a statement at most, else `TooLarge`; SQLite has no such bound. Under REPLACE
 every unique index writes how a row leaves the table: its entries in all the other indexes, the search for each parent
 and for the children of each key, and the call of each trigger. So the program grows with the square of the number of
 indexes, and with the product of it and the number of keys and triggers. An ON CONFLICT clause with DO UPDATE is written
@@ -309,8 +317,11 @@ page many times, which is damage, a walk can take very long, as in SQLite.
 
 ## What differs from SQLite
 
-- **This version** turns no EXISTS into a join. SQLite can choose other loops by that, so rows without ORDER BY can come
-  in another order there, and with LIMIT other rows.
+- **This version** turns no EXISTS into a join, and plans a query behind FROM, a view, or a common table as it is
+  written. SQLite takes many of them up into the query around them, or passes them conditions from there. It drops an
+  ORDER BY that nobody sees and results that nobody reads, and counts the rows of a view over UNION ALL by those of its
+  tables. So a condition on a view can search an index there and is held to each row of the view here. The rows are the
+  same, but without ORDER BY they can come in another order, and with LIMIT they can be other ones.
 - **The samples of `sqlite_stat4`** decide here wherever they are there. The `sqlite3` of sqlite.org does not read them,
   so over such a database this package plans as a build with `SQLITE_ENABLE_STAT4` does. That build also calls a
   function of constants while it plans, as in `x = abs(-5)`, to look for its value among the samples, and ends the
@@ -336,6 +347,13 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   NULL here. With DISTINCT and an ORDER BY that sorts, SQLite 3.55.0 sets only the first one to NULL and keeps the
   others of the last row, if DISTINCT dropped that one. So over a table with two rows
   `(1, 3) != (SELECT DISTINCT 2, 2 FROM t ORDER BY b LIMIT 1 OFFSET 9)` is 1 there and NULL here.
+- **A row in front of IN and a compound that ends in VALUES.** Over `(a, b) IN (SELECT … EXCEPT VALUES (1, 4))` SQLite
+  3.55.0 searches by some of the values with fewer results of the queries, by which EXCEPT and INTERSECT compare other
+  rows, and loses rows such as `(1, 2)` once an index has `a`. Here the queries behind such an IN keep all results, so
+  no such search is chosen, also for UNION, where SQLite still gives the right rows.
+- **COLLATE in the ORDER BY of a compound within ON.** As in `ON b IN (SELECT 'a' UNION SELECT 'A' ORDER BY 1 COLLATE
+  NOCASE)`, SQLite 3.55.0 merges the two queries by NOCASE there and takes `a` and `A` for the same row, so it loses
+  rows. Here UNION, EXCEPT, and INTERSECT compare as they do anywhere else, and the order comes behind them.
 - **A key that is taken again.** Where REPLACE makes an UPDATE of a table WITHOUT ROWID remove a row, and what that sets
   off puts another row under the same key, the statement fails with `UNIQUE constraint failed`, as every such change
   does. For a primary key of several columns SQLite 3.55.0 misses that row: it writes over it and leaves its entries in
@@ -346,6 +364,9 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   place of the column in its other terms. So another way to the rows can be chosen, another error can come first, a
   function can be called more or less often, and one side can fail where the other gives an answer, as with
   `rowid = 1 AND json_extract(+oid, 'bad')`.
+- **COLLATE in an aggregate.** Where a query with GROUP BY reads a value such as `typeof(a) COLLATE NOCASE` from an
+  index over it, as in `sum(typeof(a) COLLATE NOCASE = 'REAL')`, SQLite 3.55.0 loses the collation and compares by
+  BINARY, so that the index changes the answer. Here the comparison goes by the collation that the statement names.
 - **A list for a virtual table.** A module can take the whole list of any IN at once. SQLite lets it do so only for the
   first 32 constraints of a question.
 - **LIMIT for a virtual table beside a long ORDER BY.** Neither side tells a module of an ORDER BY of more than 63 terms.

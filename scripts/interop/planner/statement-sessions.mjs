@@ -1,4 +1,7 @@
 import { isOfUnneededValue } from '../schema/statement-differences.mjs';
+import {
+  buildCompoundQuery, buildCompoundViews, buildDerivedQuery, buildNamedQuery, buildViewedTables,
+} from './derived-sources.mjs';
 import { buildJoin } from './joins.mjs';
 import { withReusedSets } from './plan-lines.mjs';
 import {
@@ -25,19 +28,22 @@ const isFoundLate = (failure, statement) =>
     (message.startsWith('sub-select returns') && statement.includes('EXISTS'));
 };
 
-// sqlite3 plans a query before it looks at the clauses behind it or at the queries within it, and the package plans
-// nothing before every name of the statement is bound. So of an INDEXED BY that does not serve and a faulty clause it
-// reports the other one. So it does of two faults that sqlite3 finds as it writes the program, which it does in the
-// order of its plan.
+// The failure that the package has to give. sqlite3 plans a query before it looks at the clauses behind it or at the
+// queries within it, and the package plans nothing before every name of the statement is bound. So of an INDEXED BY
+// that does not serve and a faulty clause it reports the other one. So it does of two faults that sqlite3 finds as it
+// writes the program, which it does in the order of its plan. And where a statement has another fault beside too many
+// sources, either side can report the one or the other, as the README of sqlite_schema says under "Of two faults in one
+// statement".
 const adaptFailure = (sqliteFailure, packageFailure) =>
 {
-  if (packageFailure?.stage !== 'preparing')
+  if (sqliteFailure.stage !== 'preparing' || packageFailure?.stage !== 'preparing')
   {
     return sqliteFailure;
   }
 
-  const isOtherFault = sqliteFailure.message === 'no query solution' ||
-    [sqliteFailure, packageFailure].every(({ message }) => isOfUnneededValue(message));
+  const messages = [sqliteFailure.message, packageFailure.message];
+  const isOtherFault = sqliteFailure.message === 'no query solution' || messages.every(isOfUnneededValue) ||
+    messages.includes('too many CTEs');
 
   return isOtherFault ? packageFailure : sqliteFailure;
 };
@@ -53,15 +59,25 @@ const canConfuseSets = (statement) =>
   return countOf(/\b(?:SELECT|VALUES)\b/gu) + 2 * countOf(/\) IN \(SELECT\b/gu) > 8;
 };
 
-const compareQuery = async (session, statement) =>
+// Views and copies of queries within each other can multiply past the bound of the package, which SQLite lacks. Its
+// README tells of it under "Limits".
+const isTooLarge = (failure) => (failure?.message ?? '').startsWith('statement is too large');
+
+const compareQueryWith = (canHaveOtherSets) => async (session, statement) =>
 {
   const answer = await compareStatement(session, statement, {
     adaptFailure: adaptFailure,
-    toComparedPlan: canConfuseSets(statement) ? withReusedSets : undefined,
+    toComparedPlan: canHaveOtherSets(statement) ? withReusedSets : undefined,
   });
+  const { failure } = answer.packageAnswer;
 
-  return isFoundLate(answer.packageAnswer.failure, statement) ? { isTaken: false, differences: [] } : answer;
+  return isFoundLate(failure, statement) || isTooLarge(failure) ? { isTaken: false, differences: [] } : answer;
 };
+
+const compareQuery = compareQueryWith(canConfuseSets);
+
+// The text of a query over views does not show how many queries there are.
+const compareQueryOfViews = compareQueryWith(() => true);
 
 // The rows of the table are compared behind the change.
 const compareChange = async (session, statement, table) =>
@@ -136,6 +152,27 @@ export const statementSessionKinds = [
     name: 'queries over virtual tables',
     buildDatabase: buildJoinedTables,
     openDatabase: compareEach(buildVirtualQuery, compareQuery),
+  },
+  {
+    ...overDatabases,
+    name: 'queries over queries',
+    buildDatabase: buildJoinedTables,
+    openDatabase: compareEach(buildDerivedQuery, compareQuery),
+  },
+  {
+    ...overDatabases,
+    name: 'queries over views and common tables',
+    buildDatabase: buildViewedTables,
+    openDatabase: compareEach(buildNamedQuery, compareQueryOfViews),
+  },
+  {
+    ...overDatabases,
+    name: 'compounds of queries',
+    databaseCount: 40,
+    // A view that fails takes each statement over it along.
+    fewestTaken: 0.2,
+    buildDatabase: buildCompoundViews,
+    openDatabase: compareEach(buildCompoundQuery, compareQueryOfViews),
   },
   {
     ...overTables,
