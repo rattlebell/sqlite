@@ -25,7 +25,7 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
   - `Btree::set_secure_delete` has zeros take the place of what is deleted, with the new `SecureDelete`.
 - tell the page size of an empty database (#39)
   - `Btree::geometry` gives the size of the pages, while a database is empty the one it gets with the first write.
-- tell how much work a question of a long walk stands for (#67)
+- tell how much work a question of a long walk stands for (#70)
   - `PAGES_PER_QUESTION` is the number of pages between two calls of `goes_on`.
 
 ### Fixes

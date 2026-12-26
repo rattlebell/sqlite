@@ -14,7 +14,7 @@ What changed for a user of `rattlebell__sqlite_vfs` in each release, the newest 
 
 ### Features
 
-- open a file in memory that no path names (#67)
+- open a file in memory that no path names (#70)
   - `MemoryVfs::open_unnamed` gives one without a file system beside it, for who keeps in memory what others put into
     `Vfs::open_temporary`.
 

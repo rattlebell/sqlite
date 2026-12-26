@@ -45,7 +45,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - read a changed schema within the statement that changed it (#66)
   - `SqlCompiler` has the new method `read_schema`, which `Instruction::ReadSchema` calls. One that does nothing and
     answers `Ok` leaves the schema as it knew it, and nobody else tells it of the change.
-- open a machine to what a connection does beside programs (#67)
+- open a machine to what a connection does beside programs (#70)
   - `Instruction::InsertRow` and `Instruction::Delete` have the new field `reported`, a `RowReport` for the update hook.
     With `None` they do what they did.
   - `Instruction::Step` has the new field `counted_as`, a `CountedStep`, which only the counters go by. With `None` they
@@ -136,7 +136,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Instruction::ReadSchema` has the `SqlCompiler` read a schema as `OP_ParseSchema` does. One that cannot be read
     fails the statement, which undoes its change. `Machine::take_changed_schemas` does not name one that was read so.
   - `VmError::TooManySchemaObjects` is for a compiler that finds more objects in a schema than its limit.
-- open a machine to what a connection does beside programs (#67)
+- open a machine to what a connection does beside programs (#70)
   - `Machine::with_trees` lends the trees of a database that nobody uses, for its journal mode, a checkpoint, and the
     form of a new database.
   - `Machine::reader` gives the pages of a database as the new `DatabaseReader`, and `Machine::copy_pages` puts those of
@@ -163,7 +163,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `Machine::drop_temporary` closes the temporary database, as a change of `PRAGMA temp_store` does.
   - `MachineSettings::row_set_limit` bounds the memory of a set of rowids, past which a statement is
     `VmError::OutOfMemory`, and `bloom_filter_limit_bytes` that of a Bloom filter, past which the filter is left out.
-- name the primary result codes (#67)
+- name the primary result codes (#70)
   - `ResultCode` has a constant for each of them, such as `ResultCode::BUSY` for `SQLITE_BUSY`.
 
 ### Fixes
