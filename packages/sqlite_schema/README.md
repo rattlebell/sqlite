@@ -108,7 +108,8 @@ Statements:
   `sqlite3_prepare_v2` does. It changes nothing.
 - `PreparedStatement` holds a `BoundStatement`, the parameters, the databases it uses with the cookie of each, what its
   parts share: the common tables and the programs of triggers and foreign keys, and for its planner the `Numbering` and
-  the `SchemaSettings` it was bound under.
+  the `SchemaSettings` it was bound under. A database counts as read too where only a trigger of it runs, which SQLite
+  leaves out.
 - `BoundSelect`, `BoundInsert`, `BoundUpdate`, and `BoundDelete` are trees in which every name is bound. `SchemaPlan`
   says what CREATE, DROP, and ALTER TABLE have to do, database by database.
 - `SchemaError { kind, offset }`: its `Display` is the message of SQLite, and `offset` the byte

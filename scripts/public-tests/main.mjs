@@ -85,7 +85,7 @@ if (optionFault !== null)
 
 // sqlite3 is what the tests were written for, so no failure of it is known, and the numbers are those of the package.
 const known = isAgainstSqlite ? [] : await loadKnownFailures();
-const passedCounts = isAgainstSqlite ? new Map() :parsePassedCounts(await readFile(passedList, 'utf8'));
+const passedCounts = isAgainstSqlite ? new Map() : parsePassedCounts(await readFile(passedList, 'utf8'));
 
 const outcomes = await mapAtOnce(files, Number(options.programs), async (file) =>
 {
