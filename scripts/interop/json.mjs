@@ -1,3 +1,4 @@
+import { damageText } from './random.mjs';
 import { encodeBlob } from './values.mjs';
 
 // JSON for the cases over the functions of JSON: random texts and paths, and JSONB, built by hand and random, whole and
@@ -157,21 +158,20 @@ const createWriter = (random, rareness) =>
   return { pickBlank: pickBlank, writeNumber: writeNumber, writeString: writeString, writeValue: writeValue };
 };
 
-// The text with one character left out, put in, or doubled, or without its end.
+const intruders = [...'{}[]",:\'\\/*+-.0eExuntf \n', '\0', 'é', '\u{a0}'];
+
+// The text with other characters in some places, without its end, or with up to three characters twice.
 const breakText = (random, text) =>
 {
   const characters = [...text];
   const place = random.pickBelow(characters.length + 1);
-  const intruder = random.pickFrom([...'{}[]",:\'\\/*+-.0eExuntf \n', '\0', 'é', '\u{a0}']);
-  const changes = [
-    () => characters.toSpliced(place, 1),
-    () => characters.toSpliced(place, 0, intruder),
-    () => characters.toSpliced(place, 1, intruder),
-    () => characters.slice(0, place),
-    () => characters.toSpliced(place, 0, ...characters.slice(place, place + 3)),
-  ];
+  const damage = () => damageText(random, text, intruders);
 
-  return random.pickFrom(changes)().join('');
+  return random.pickFrom([
+    ...[damage, damage, damage],
+    () => characters.slice(0, place).join(''),
+    () => characters.toSpliced(place, 0, ...characters.slice(place, place + 3)).join(''),
+  ])();
 };
 
 // A text that is JSON, JSON5, or nearly one of them.

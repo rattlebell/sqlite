@@ -1,4 +1,4 @@
-import { buildCall } from './functions.mjs';
+import { buildCall, pickMany } from './functions.mjs';
 
 // The topics of random calls over JSON. pickCall gets random numbers and the encoding, and gives a call as buildCall
 // takes it.
@@ -22,10 +22,7 @@ export const buildJsonTopic = (name, count, pickCall) =>
 {
   return {
     name: `JSON, ${name}`,
-    buildQuestions: (random, encoding) =>
-    {
-      return Array.from({ length: count }, () => pickQuestionOver(random, pickCall(random, encoding)));
-    },
+    buildQuestions: pickMany(count, (random, encoding) => pickQuestionOver(random, pickCall(random, encoding))),
   };
 };
 

@@ -36,6 +36,23 @@ export const repeatByWeight = (entries) =>
   return entries.flatMap(([weight, value]) => Array.from({ length: weight }, () => value));
 };
 
+const changeText = (random, text, pieces) =>
+{
+  const characters = [...text];
+  const place = random.pickBelow(characters.length + 1);
+  const added = isPicked(random, 3) ? '' : random.pickFrom(pieces);
+
+  return characters.toSpliced(place, random.pickBelow(2), added).join('');
+};
+
+// The text with up to three changes, each of which takes a character out, puts one of the pieces in, or does both.
+export const damageText = (random, text, pieces) =>
+{
+  const changes = Array.from({ length: random.pickFrom([1, 1, 2, 3]) });
+
+  return changes.reduce((damaged) => changeText(random, damaged, pieces), text);
+};
+
 // What build makes one after the other of the numbers of one seed.
 export const buildSeries = (seed, count, build) =>
 {
