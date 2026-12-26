@@ -1,0 +1,201 @@
+#![dialect(Rust)]
+
+use rattlebell__sqlite_vfs::{Attendance, LockKind};
+
+use crate::core::index::lock::{IndexLock, ReadSlot};
+use crate::core::index::marks::{MarkSlot, ReadMarks};
+use crate::core::index::segment::Region;
+use crate::core::retry::pause_before;
+use crate::error::WalError;
+use crate::shared_index::{IndexStart, Progress};
+use crate::wal::Wal;
+
+impl Wal {
+    /// Begins a transaction that sees the last commit, whatever others commit until it ends. Gives whether somebody else
+    /// changed the log since the last begin, or whether there was none, so that nothing read before counts any more.
+    /// What a crash left in the log counts up to the last commit before the first frame that is torn, damaged, or of an
+    /// older log.
+    ///
+    /// With a transaction already open nothing happens, and nothing has changed for it.
+    pub fn begin_read(&mut self) -> Result<bool, WalError> {
+        if self.state.has_transaction() {
+            return Ok(false);
+        }
+        let slot = self.try_often(Wal::try_begin_read)?;
+        Ok(self.state.begin_read(slot))
+    }
+
+    /// Runs `attempt` until it has something, with the pauses of SQLite between.
+    pub(crate) fn try_often<T>(
+        &mut self,
+        attempt: impl Fn(&mut Wal) -> Result<Option<T>, WalError>,
+    ) -> Result<T, WalError> {
+        let mut number = 0;
+        loop {
+            number += 1;
+            match pause_before(number) {
+                None => return Err(WalError::Protocol),
+                Some(0) => {}
+                Some(milliseconds) => self.vfs.sleep(milliseconds),
+            }
+            if let Some(outcome) = attempt(self)? {
+                return Ok(outcome);
+            }
+        }
+    }
+
+    /// Looks for the last commit and takes the lock of a slot that keeps it in its place, or gives `None` where another
+    /// connection came in between (`walTryBeginRead` of `wal.c`).
+    fn try_begin_read(&mut self) -> Result<Option<ReadSlot>, WalError> {
+        match self.index.attach()? {
+            Attendance::Attached => {}
+            Attendance::Busy => return Ok(None),
+            Attendance::Unattended => return self.try_begin_unattended(),
+        }
+        let Some(IndexStart { header, progress }) = self.find_start()? else { return self.explain_repair() };
+        self.state.note_header(header);
+        if progress.backfilled == header.committed.frame
+            && self.index.try_lock(IndexLock::Database, LockKind::Shared)?
+        {
+            // The count is asked again, since the one before may have been of another log.
+            let progress = self.index.read_progress(&header);
+            let is_unchanged =
+                progress.map(|progress| progress.is_some_and(|now| now.backfilled == header.committed.frame));
+            return self.keep_lock(IndexLock::Database, is_unchanged, ReadSlot::Database);
+        }
+        let Some(slot) = self.try_take_mark(&progress.marks)? else { return Ok(None) };
+        let loaded = self.load_pages().map(|()| true);
+        self.keep_lock(IndexLock::Mark(slot), loaded, ReadSlot::Mark(slot))
+    }
+
+    /// Gives `kept`, whose `lock` this connection just took, or gives that up again unless `answer` is `true`.
+    fn keep_lock<T>(
+        &mut self,
+        lock: IndexLock,
+        answer: Result<bool, WalError>,
+        kept: T,
+    ) -> Result<Option<T>, WalError> {
+        if answer == Ok(true) {
+            return Ok(Some(kept));
+        }
+        self.index.unlock_after(lock, answer)?;
+        Ok(None)
+    }
+
+    /// The start of the index. Where that is not whole nobody writes it any more once `IndexLock::Write` is to be had,
+    /// so this connection repairs it then. `None` means that another one is in the way (`walIndexReadHdr` of `wal.c`).
+    pub(crate) fn find_start(&mut self) -> Result<Option<IndexStart>, WalError> {
+        if let Some(start) = self.index.read_start()? {
+            return Ok(Some(start));
+        }
+        if self.index.holds(IndexLock::Write) {
+            return self.repair_start();
+        }
+        let kind = if self.index.is_writable() { LockKind::Exclusive } else { LockKind::Shared };
+        if !self.index.try_lock(IndexLock::Write, kind)? {
+            return Ok(None);
+        }
+        let answer = self.repair_start();
+        self.index.unlock_after(IndexLock::Write, answer)
+    }
+
+    fn repair_start(&mut self) -> Result<Option<IndexStart>, WalError> {
+        if let Some(start) = self.index.read_start()? {
+            return Ok(Some(start));
+        }
+        if !self.index.is_writable() {
+            return Err(WalError::NeedsWrite);
+        }
+        if !self.recover()? {
+            return Ok(None);
+        }
+        self.index.read_start()
+    }
+
+    /// What a begin answers where somebody else has the locks for a repair: an error during a recovery, which takes as
+    /// long as the log is, and another try behind a commit.
+    fn explain_repair<T>(&mut self) -> Result<Option<T>, WalError> {
+        if !self.index.has_regions(1)? {
+            return Ok(None);
+        }
+        if !self.index.try_lock(IndexLock::Recover, LockKind::Shared)? {
+            return Err(WalError::Recovering);
+        }
+        self.index.unlock(IndexLock::Recover)?;
+        Ok(None)
+    }
+
+    /// Takes the shared lock of a mark that keeps the last commit in its place, or gives `None` where another connection
+    /// came in between. The `marks` are those of the last look.
+    pub(crate) fn try_take_mark(&mut self, marks: &ReadMarks) -> Result<Option<MarkSlot>, WalError> {
+        let header = *self.state.header();
+        let end = header.committed.frame;
+        let (slot, mark) = if let Some(slot) = marks.at_end(end) {
+            (slot, end)
+        } else if let Some(slot) = self.set_mark(end)? {
+            (slot, end)
+        } else if let Some(slot) = marks.greatest(end) {
+            // An older mark serves too, and only holds the checkpoints back for longer.
+            (slot, marks.mark(slot))
+        } else if !self.index.is_writable() && self.index.is_current(&header)? {
+            return Err(WalError::NeedsWrite);
+        } else {
+            return Ok(None);
+        };
+        let lock = IndexLock::Mark(slot);
+        if !self.index.try_lock(lock, LockKind::Shared)? {
+            return Ok(None);
+        }
+        // Until the lock was taken another connection could set the mark anew, and a checkpoint could pass it.
+        let progress = self.index.read_progress(&header);
+        let is_unchanged = progress.map(|progress| progress.is_some_and(|now| now.marks.mark(slot) == mark));
+        self.keep_lock(lock, is_unchanged, slot)
+    }
+
+    /// Sets the first mark that nobody uses to `frame`, or gives `None` where all are in use or none can be written.
+    fn set_mark(&mut self, frame: u32) -> Result<Option<MarkSlot>, WalError> {
+        if !self.index.is_writable() {
+            return Ok(None);
+        }
+        for slot in MarkSlot::all() {
+            let lock = IndexLock::Mark(slot);
+            if self.index.try_lock(lock, LockKind::Exclusive)? {
+                let answer = self.index.write_mark(slot, frame).map_err(WalError::from);
+                self.index.unlock_after(lock, answer)?;
+                return Ok(Some(slot));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Learns the pages of the committed frames that this connection does not know yet. The caller holds a lock that
+    /// keeps the log in its place.
+    pub(crate) fn load_pages(&mut self) -> Result<(), WalError> {
+        let missing = self.state.missing_frames();
+        for region in Region::all_of(missing.clone()) {
+            let pages = self.index.read_pages(region, &missing)?;
+            self.state.note_pages(pages);
+        }
+        Ok(())
+    }
+
+    /// Begins on what this connection finds in the log by itself, where nobody keeps the index whole and this one
+    /// cannot write it (`walBeginShmUnreliable` of `wal.c`).
+    fn try_begin_unattended(&mut self) -> Result<Option<ReadSlot>, WalError> {
+        if !self.index.try_lock(IndexLock::Database, LockKind::Shared)? {
+            return Ok(None);
+        }
+        let answer = self.read_unattended_log();
+        self.keep_lock(IndexLock::Database, answer, ReadSlot::Unattended)
+    }
+
+    /// Reads the log, or gives `false` where somebody came who keeps the index. Whoever comes later finds the lock of
+    /// this transaction, and copies nothing into the database file under it.
+    fn read_unattended_log(&mut self) -> Result<bool, WalError> {
+        if self.index.attach()? != Attendance::Unattended {
+            return Ok(false);
+        }
+        self.read_log_alone()?;
+        Ok(true)
+    }
+}

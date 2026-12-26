@@ -1,20 +1,22 @@
 //! A small database behind its log, whose pages each repeat one byte, so that a page torn between two images shows.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::PageNumber;
-use rattlebell__sqlite_vfs::{MemoryVfs, OpenFile, OpenMode, SharedVfs};
-use rattlebell__sqlite_wal::{Wal, WalError, WalSync, WalTransaction};
+use rattlebell__sqlite_vfs::{Attendance, MemoryVfs, OpenFile, OpenMode, SharedMemory, SharedVfs, VfsError};
+use rattlebell__sqlite_wal::{CheckpointMode, CheckpointOutcome, Wal, WalError, WalSync};
 use sqlite_test_support::files::{content, plant_file};
 use sqlite_test_support::logs::PAGE_SIZE;
 use sqlite_test_support::pages::{geometry, page};
 
 pub const DATABASE: &str = "/test.db";
 pub const LOG: &str = "/test.db-wal";
+pub const INDEX: &str = "/test.db-shm";
 
 pub const SYNC_LEVELS: [WalSync; 3] = [WalSync::Never, WalSync::Checkpoints, WalSync::Commits];
 
-/// A database file with its open log.
+/// One connection to a database: its file with its open log. Several share a file system.
 pub struct LoggedDatabase {
     pub wal: Wal,
     pub file: OpenFile,
@@ -39,70 +41,94 @@ fn with_images<T>(pages: &[(u32, u8)], write: impl FnOnce(&[(PageNumber, &[u8])]
 }
 
 impl LoggedDatabase {
-    /// Opens the database and its log, and creates what is missing.
+    /// Opens one more connection to the database, and creates what is missing.
     pub fn open(vfs: &SharedVfs) -> Result<LoggedDatabase, WalError> {
-        let file = vfs.open(DATABASE, OpenMode::ReadWriteCreate)?;
-        Ok(LoggedDatabase { wal: Wal::open(vfs.clone(), LOG, DATABASE)?, file })
+        LoggedDatabase::open_with(vfs, || SharedMemory::open(vfs, INDEX, DATABASE))
     }
 
-    /// Begins a transaction that writes.
-    pub fn begin_write(&mut self, sync: WalSync) -> Result<WalTransaction, WalError> {
-        let mut transaction = self.wal.begin_read();
-        let geometry = geometry(PAGE_SIZE as u32, 0);
-        match self.wal.begin_write(&mut transaction, &mut self.file, geometry, sync) {
-            Ok(()) => Ok(transaction),
-            Err(error) => {
-                self.wal.end(transaction)?;
-                Err(error)
-            }
+    /// Opens a connection that has the index of its own, as the next program after a crash finds the files now.
+    pub fn open_alone(vfs: &SharedVfs) -> Result<LoggedDatabase, WalError> {
+        LoggedDatabase::open_with(vfs, || Ok(SharedMemory::open_private()))
+    }
+
+    /// The database file comes first, since the others take its permissions.
+    fn open_with(
+        vfs: &SharedVfs,
+        open_memory: impl FnOnce() -> Result<SharedMemory, VfsError>,
+    ) -> Result<LoggedDatabase, WalError> {
+        let file = vfs.open(DATABASE, OpenMode::ReadWriteCreate)?;
+        Ok(LoggedDatabase { wal: Wal::open(vfs.clone(), LOG, DATABASE, open_memory()?)?, file })
+    }
+
+    /// Lets the open transaction write pages.
+    pub fn go_on_writing(&mut self, sync: WalSync) -> Result<(), WalError> {
+        self.wal.begin_write()?;
+        self.wal.prepare_pages(&mut self.file, geometry(PAGE_SIZE as u32, 0), sync)
+    }
+
+    /// Begins a transaction that writes. Where that fails none is open.
+    pub fn begin_write(&mut self, sync: WalSync) -> Result<(), WalError> {
+        self.wal.begin_read()?;
+        let answer = self.go_on_writing(sync);
+        if answer.is_err() {
+            // The first error counts.
+            let _ = self.wal.end_read();
         }
+        answer
     }
 
     /// Commits `pages` in one transaction. One that fails is rolled back.
     pub fn commit(&mut self, pages: &[(u32, u8)], last_page: u32, sync: WalSync) -> Result<(), WalError> {
-        let mut transaction = self.begin_write(sync)?;
-        let answer = self.commit_in(&mut transaction, pages, last_page);
-        let ended = self.wal.end(transaction);
+        self.begin_write(sync)?;
+        let answer = self.commit_in(pages, last_page);
+        let ended = self.wal.end_read();
         answer.and(ended)
     }
 
     /// `Wal::append` with pages that each repeat one byte.
-    pub fn append(&mut self, transaction: &mut WalTransaction, pages: &[(u32, u8)]) -> Result<(), WalError> {
-        with_images(pages, |images| self.wal.append(transaction, images))
+    pub fn append(&mut self, pages: &[(u32, u8)]) -> Result<(), WalError> {
+        with_images(pages, |images| self.wal.append(images))
     }
 
-    /// `Wal::commit` with pages that each repeat one byte, in a `transaction` that stays open.
-    pub fn commit_in(
-        &mut self,
-        transaction: &mut WalTransaction,
-        pages: &[(u32, u8)],
-        last_page: u32,
-    ) -> Result<(), WalError> {
-        with_images(pages, |images| self.wal.commit(transaction, images, page(last_page)))
+    /// `Wal::commit` with pages that each repeat one byte, in a transaction that stays open.
+    pub fn commit_in(&mut self, pages: &[(u32, u8)], last_page: u32) -> Result<(), WalError> {
+        with_images(pages, |images| self.wal.commit(images, page(last_page)))
+    }
+
+    /// A checkpoint that waits for nobody.
+    pub fn checkpoint(&mut self, mode: CheckpointMode, sync: WalSync) -> Result<CheckpointOutcome, WalError> {
+        self.wal.checkpoint(&mut self.file, mode, sync, &mut || false)
+    }
+
+    /// Closes the log, and gives the file on.
+    pub fn close(self, sync: WalSync) -> (OpenFile, Result<(), WalError>) {
+        let LoggedDatabase { wal, mut file } = self;
+        let answer = wal.close(&mut file, sync);
+        (file, answer)
     }
 
     /// Every page as a transaction that begins now sees it.
     pub fn pages(&mut self) -> Result<Vec<Vec<u8>>, WalError> {
-        let transaction = self.wal.begin_read();
-        let pages = self.pages_of(&transaction);
-        self.wal.end(transaction)?;
+        self.wal.begin_read()?;
+        let pages = self.pages_seen();
+        self.wal.end_read()?;
         pages
     }
 
     /// `Wal::last_page` beside the file as it is now.
-    pub fn last_page_of(&mut self, transaction: &WalTransaction) -> Result<Option<PageNumber>, WalError> {
-        self.wal.last_page(transaction, self.file.size()?)
+    pub fn last_page(&mut self) -> Result<Option<PageNumber>, WalError> {
+        self.wal.last_page(self.file.size()?)
     }
 
-    /// Every page as `transaction` sees it. A page the file ends before is as long as what is left of it.
-    pub fn pages_of(&mut self, transaction: &WalTransaction) -> Result<Vec<Vec<u8>>, WalError> {
-        let last_page = match self.last_page_of(transaction)? {
+    /// Every page as the open transaction sees it. A page the file ends before is as long as what is left of it.
+    pub fn pages_seen(&mut self) -> Result<Vec<Vec<u8>>, WalError> {
+        let last_page = match self.last_page()? {
             Some(last_page) => last_page.get(),
             None => (self.file.size()? / PAGE_SIZE as u64) as u32,
         };
         let mut pages = Vec::new();
         for number in 1..=last_page {
-            pages.push(match self.wal.read_page(transaction, page(number))? {
+            pages.push(match self.wal.read_page(page(number))? {
                 Some(image) => image,
                 None => {
                     let mut image = vec![0; PAGE_SIZE];
@@ -115,15 +141,51 @@ impl LoggedDatabase {
         Ok(pages)
     }
 
-    /// The `marks` of the pages as `transaction` sees them.
-    pub fn marks_seen(&mut self, transaction: &WalTransaction) -> Vec<u8> {
-        marks(&self.pages_of(transaction).unwrap())
+    /// The `marks` of the pages as the open transaction sees them.
+    pub fn marks_seen(&mut self) -> Vec<u8> {
+        marks(&self.pages_seen().unwrap())
     }
 
     /// The `marks` of the pages the database file itself holds, whatever the log has.
     pub fn stored_marks(&mut self) -> Vec<u8> {
         marks(&content(&mut self.file).chunks(PAGE_SIZE).map(|image| image.to_vec()).collect::<Vec<_>>())
     }
+}
+
+/// One more connection to the database in `vfs`, with a transaction that sees the last commit.
+pub fn open_reader(vfs: &SharedVfs) -> LoggedDatabase {
+    let mut reader = LoggedDatabase::open(vfs).unwrap();
+    reader.wal.begin_read().unwrap();
+    reader
+}
+
+/// Where the index has the count of the frames that the database file has, and the first of its five read marks, by
+/// `wal.c`.
+pub const BACKFILL_COUNT_AT: u64 = 96;
+pub const READ_MARKS_AT: u64 = 100;
+
+/// The locks of the index by their numbers in `wal.c`.
+pub const WRITE_LOCK: Range<u32> = 0..1;
+pub const CHECKPOINT_LOCK: Range<u32> = 1..2;
+pub const RECOVER_LOCK: Range<u32> = 2..3;
+
+/// The index as another program has it, which is among those who use it and does with it what the test says.
+pub fn join_index(vfs: &SharedVfs) -> SharedMemory {
+    let mut memory = SharedMemory::open(vfs, INDEX, DATABASE).unwrap();
+    assert_eq!(memory.attach(), Ok(Attendance::Attached));
+    memory
+}
+
+/// The number that the index has at `offset`.
+pub fn read_number(memory: &mut SharedMemory, offset: u64) -> u32 {
+    let mut bytes = [0; 4];
+    memory.read_at(&mut bytes, offset).unwrap();
+    u32::from_ne_bytes(bytes)
+}
+
+/// Writes `number` into the index at `offset`.
+pub fn write_number(memory: &mut SharedMemory, offset: u64, number: u32) {
+    memory.write_at(&number.to_ne_bytes(), offset).unwrap();
 }
 
 /// The byte each of `pages` repeats; it panics at a page that is torn or cut off.
