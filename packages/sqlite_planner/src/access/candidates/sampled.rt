@@ -12,26 +12,18 @@ use rattlebell__sqlite_syntax::Direction;
 use rattlebell__sqlite_vm::Affinity;
 
 use crate::access::candidates::tree::{SearchedTree, TreeChoice};
-use crate::access::terms::{Operator, Term};
+use crate::access::candidates::Bound;
+use crate::access::terms::{Operator, Term, Terms};
 use crate::cost::estimate::LogEstimate;
 use crate::cost::samples::{GapShare, IndexSamples, KeyPlace};
 use crate::expression::key_order::{columns_of_entry, key_of};
-use crate::expression::parameters::BoundParameters;
 
 /// A tree with samples, and what it takes to find values among them.
 pub(crate) struct SampledTree<'q> {
     tree: &'q SearchedTree<'q>,
     samples: &'q IndexSamples,
     order: KeyOrder,
-    parameters: &'q BoundParameters<'q>,
-}
-
-/// A term that a range begins or ends at.
-#[derive(Clone, Copy)]
-pub(crate) struct RangeBound<'q> {
-    pub(crate) term: &'q Term,
-    /// How many columns of the key it bounds together.
-    pub(crate) columns: usize,
+    terms: Terms<'q>,
 }
 
 /// What the samples say of the entries that have one value more.
@@ -42,28 +34,17 @@ pub(crate) struct EqualEntries {
     pub(crate) known: Vec<Arc<Value>>,
 }
 
-/// Where a bound stands among the entries.
-struct BoundPlace {
-    /// How many entries are on its left.
-    before: u64,
-    sample: usize,
-}
-
 impl<'q> SampledTree<'q> {
     /// `None` for a tree without samples, and for one with a collation that the connection lacks.
-    pub(crate) fn of(
-        tree: &'q SearchedTree<'q>,
-        table: &BoundTable,
-        parameters: &'q BoundParameters<'q>,
-    ) -> Option<SampledTree<'q>> {
+    pub(crate) fn of(tree: &'q SearchedTree<'q>, table: &BoundTable, terms: Terms<'q>) -> Option<SampledTree<'q>> {
         let samples = Some(&*tree.estimate.samples).filter(|samples| !samples.is_empty())?;
         let TreeChoice::Index(place) = tree.choice else { return None };
         let bound = table.indexes.get(place.position())?;
         // The samples of the tree of a table count for its key alone.
         let is_table = table.table.is_own_tree(&bound.index);
         let columns = if is_table { key_of(bound) } else { columns_of_entry(table, bound) };
-        let order = KeyOrder::new(columns.ok()?, parameters.encoding);
-        Some(SampledTree { tree, samples, order, parameters })
+        let order = KeyOrder::new(columns.ok()?, terms.context.parameters.encoding);
+        Some(SampledTree { tree, samples, order, terms })
     }
 
     /// The entries whose column behind the known ones is held by a term that compares for equality, where every column
@@ -115,18 +96,13 @@ impl<'q> SampledTree<'q> {
         known: &[Arc<Value>],
         column: usize,
         rows: LogEstimate,
-        bounds: [Option<RangeBound<'q>>; 2],
-    ) -> (LogEstimate, [Option<RangeBound<'q>>; 2]) {
+        bounds: [Option<Bound>; 2],
+    ) -> (LogEstimate, [Option<Bound>; 2]) {
         if known.len() != column {
             return self.rows_in_later_range(column, rows, bounds);
         }
-        let (mut from, mut to) = match known {
-            [] => (0, self.samples.entry_count),
-            _ => {
-                let KeyPlace { before, alike, .. } = self.place_of(known, GapShare::Third);
-                (before, before.wrapping_add(alike))
-            }
-        };
+        let KeyPlace { before, alike, .. } = self.place_of(known, GapShare::Third);
+        let (mut from, mut to) = (before, before.wrapping_add(alike));
         // In an index that descends the upper bound comes first.
         let direction = self.tree.columns.get(column).map(|column| column.direction);
         let is_descending = direction == Some(Direction::Descending);
@@ -159,16 +135,17 @@ impl<'q> SampledTree<'q> {
         &self,
         column: usize,
         rows: LogEstimate,
-        bounds: [Option<RangeBound<'q>>; 2],
-    ) -> (LogEstimate, [Option<RangeBound<'q>>; 2]) {
-        let values = bounds.map(|bound| self.value_in_column(&bound?.term.comparison()?.right, column));
+        bounds: [Option<Bound>; 2],
+    ) -> (LogEstimate, [Option<Bound>; 2]) {
+        let value_of = |bound: Bound| self.value_in_column(&self.terms.get(bound.term)?.comparison()?.right, column);
+        let values = bounds.map(|bound| value_of(bound?));
         let Some(order) = self.order.columns().get(column).filter(|_| values.iter().any(Option::is_some)) else {
             return (rows, bounds);
         };
         let sample_count = self.samples.len() as i64;
         let count_up_to = |value: &Value| {
             let value = value.as_value_ref();
-            let compare = |found| order.collation.compare_values(found, value, self.parameters.encoding);
+            let compare = |found| order.collation.compare_values(found, value, self.terms.context.parameters.encoding);
             self.samples.column(column).filter(|found| compare(*found) != Ordering::Greater).count() as i64
         };
         let [lower, upper] = &values;
@@ -189,16 +166,17 @@ impl<'q> SampledTree<'q> {
         (rows.over(share), [None, None])
     }
 
-    /// Where a bound of the column behind the known ones stands, or `None` where its value is not known.
-    fn place_of_bound(&self, known: &[Arc<Value>], bound: RangeBound<'_>, share: GapShare) -> Option<BoundPlace> {
-        let RangeBound { term, columns } = bound;
+    /// Where a bound of the column behind the known ones stands, with how many entries are on its left, or `None` where
+    /// its value is not known.
+    fn place_of_bound(&self, known: &[Arc<Value>], bound: Bound, share: GapShare) -> Option<KeyPlace> {
+        let term = self.terms.get(bound.term)?;
         let right = &term.comparison()?.right;
         let parts = match &right.kind {
             BoundExpressionKind::Row(parts) => &parts[..],
             _ => std::slice::from_ref(right),
         };
         let mut values = known.to_vec();
-        let known_parts = (known.len()..).zip(parts).take(columns);
+        let known_parts = (known.len()..).zip(parts).take(bound.columns);
         values.extend(known_parts.map_while(|(column, part)| self.value_in_column(part, column).map(Arc::new)));
         let found_count = values.len() - known.len();
         if found_count == 0 {
@@ -214,7 +192,7 @@ impl<'q> SampledTree<'q> {
             _ => false,
         };
         let before = if holds_alike { place.before.wrapping_add(place.alike) } else { place.before };
-        Some(BoundPlace { before, sample: place.sample })
+        Some(KeyPlace { before, ..place })
     }
 
     fn place_of(&self, values: &[Arc<Value>], share: GapShare) -> KeyPlace {
@@ -224,15 +202,7 @@ impl<'q> SampledTree<'q> {
 
     /// The value of an expression as a column of the entries holds it, where it is known.
     fn value_in_column(&self, expression: &BoundExpression, column: usize) -> Option<Value> {
-        // To an index all numbers are of one kind. `sqlite3IndexAffinityStr` in `insert.c`.
-        let affinity = match self.tree.columns.get(column)?.order {
-            Some(order) => match order.affinity {
-                None | Some(Affinity::Blob) => Affinity::Blob,
-                Some(Affinity::Text) => Affinity::Text,
-                Some(_) => Affinity::Numeric,
-            },
-            None => Affinity::Numeric,
-        };
-        self.parameters.compared_value(expression, affinity)
+        let affinity = self.tree.columns.get(column)?.seek_affinity().unwrap_or(Affinity::Blob);
+        self.terms.context.parameters.compared_value(expression, affinity)
     }
 }

@@ -408,16 +408,15 @@ const expectKnownKeys = (topic) =>
   assert.deepEqual(others, [], `the keys of the topic "${topic.name}" that nothing reads`);
 };
 
-// Cases for topics, each { name, setup, statements, options }, where options, which a topic can lack, are further ones of
-// startDatabase. Nothing is random in them, so firstSeed only tells the steps of one from those of another. open opens
-// the session of each.
-export const createStatementCases = (commandSet, firstSeed, topics, open = openPlannerSession) =>
+// Cases for topics, each { name, setup, statements, options }, in which nothing is random. options, which a topic can
+// lack, are further ones of startDatabase. open opens the session of each.
+export const createStatementCases = (commandSet, topics, open = openPlannerSession) =>
 {
   topics.forEach(expectKnownKeys);
 
   return createTopicCases({
     subject: commandSet,
-    firstSeed: firstSeed,
+    firstSeed: 0,
     topics: topics,
     check: (bench, { setup, statements, options }, { encoding }) =>
       compareStatements(bench, statements, {
@@ -430,4 +429,4 @@ export const createStatementCases = (commandSet, firstSeed, topics, open = openP
   });
 };
 
-export const createPlannerCases = (firstSeed, topics, open) => createStatementCases('planner', firstSeed, topics, open);
+export const createPlannerCases = (topics, open) => createStatementCases('planner', topics, open);

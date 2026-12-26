@@ -379,7 +379,7 @@ const changes = {
   ]),
 };
 
-export const plannerOuterJoinCases = createPlannerCases(94000, [
+export const plannerOuterJoinCases = createPlannerCases([
   matches, strengths, ...chains, sharedColumns, emptySides, lastPasses, keyed, checkOrders, specialIndexes,
   alternatives, orders, leftOfRight, ...filled, changes,
 ]);

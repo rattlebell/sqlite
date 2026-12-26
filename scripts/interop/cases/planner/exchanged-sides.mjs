@@ -108,4 +108,4 @@ const topics = [
   },
 ];
 
-export const plannerExchangedSidesCases = createPlannerCases(91000, topics);
+export const plannerExchangedSidesCases = createPlannerCases(topics);

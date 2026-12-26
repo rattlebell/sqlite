@@ -52,7 +52,7 @@ const showTables = (topic) =>
 
 export const createChangeCases = (topics) =>
 {
-  return createPlannerCases(0, topics.map((topic) => ({
+  return createPlannerCases(topics.map((topic) => ({
     name: topic.name,
     setup: topic.setup,
     statements: topic.isPlanLeftOut ? withoutPlans(showTables(topic)) : showTables(topic),

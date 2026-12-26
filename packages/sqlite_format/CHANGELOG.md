@@ -15,7 +15,8 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
     of these.
   - The `Default` of `NewDatabase` is what SQLite starts with: pages of 4096 bytes, UTF-8, and no auto-vacuum.
 - plan by the samples of sqlite_stat4 (#66)
-  - `read_content` is public: it reads one value of a record, also of a record that is damaged behind it.
+  - `KeyOrder::compare_damaged_record` and `read_damaged_value` read a record that can be damaged, such as one of these
+    samples, as SQLite does: each fault counts for something, and none is an error.
 
 ### Fixes
 

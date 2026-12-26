@@ -191,4 +191,4 @@ const topics = [
   },
 ];
 
-export const rtreeStatementCases = createStatementCases('rtree', 86000, topics);
+export const rtreeStatementCases = createStatementCases('rtree', topics);
