@@ -202,14 +202,14 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
-- keep a temporary trigger behind the DETACH of the database of its table (#NN)
+- keep a temporary trigger behind the DETACH of the database of its table (#81)
   - It keeps its name, never runs, and goes with DROP TRIGGER, as in SQLite. The name was free before, DROP TRIGGER said
     `no such trigger`, and a database attached again under the old name set the trigger off.
   - `Catalog::replace` has such a trigger look for its table again. Behind an own CREATE or DROP, and for the first read
     of an attached database, call the new `Catalog::replace_after_own_change`, which leaves it as it is.
   - `PreparedStatement::databases` names the temporary database too where the statement sets off a trigger of it, so that
     no program runs a trigger from a schema that is out of date.
-- take a RETURNING in a trigger that IF NOT EXISTS finds there (#NN)
+- take a RETURNING in a trigger that IF NOT EXISTS finds there (#81)
   - `CREATE TRIGGER IF NOT EXISTS` over a trigger that exists does nothing, whatever RETURNING its statements have, as in
     SQLite. For a new trigger it is refused as before, with `cannot use RETURNING in a trigger`.
 - complete what a planner asks of constants and triggers (#61)
