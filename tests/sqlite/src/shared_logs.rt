@@ -1,19 +1,19 @@
 //! A database in WAL mode that several connections use at once. The answers and the waits are those of two processes
 //! of `sqlite3` 3.55.0.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use rattlebell__sqlite::{
-    Connection, DatabasePlace, Error, ErrorKind, JournalMode, LinuxVfs, MemoryVfs, OpenMode, Settings, Synchronous,
+    ByteRange, Connection, Error, ErrorKind, JournalMode, LockKind, MemoryVfs, OpenMode, Settings, Synchronous,
     TransactionMode, TransactionOptions, Vfs,
 };
-use sqlite_test_support::files::with_folder;
-use sqlite_test_support::transfers::{Bank, Busy, Transfers};
-use sqlite_test_support::watched_vfs::{Interlude, WatchedVfs};
+use sqlite_test_support::files::{companions, with_folder};
+use sqlite_test_support::transfers::{Bank, Transfers};
+use sqlite_test_support::watched_vfs::Interlude;
 
 use crate::support::{
-    connect, connect_to_file, failure, patient_settings, rows, settings_over, shown_row, timed, PATH, TIMEOUT,
+    be_patient, connect, connect_to_file, failure, locked, open_watched, open_with_access, patient_settings, read_only,
+    rows, shown_row, stale, timed, PATH, TIMEOUT,
 };
 
 pub fn run() {
@@ -27,6 +27,7 @@ pub fn run() {
     an_attached_database_is_shared();
     a_reader_keeps_its_schema();
     a_pool_loses_nothing();
+    a_transaction_outlives_a_write_without_a_mark();
 }
 
 const IMMEDIATE: TransactionOptions = TransactionOptions { mode: TransactionMode::Immediate };
@@ -36,20 +37,15 @@ const INSERT: &str = "INSERT INTO t VALUES(3)";
 /// A file whose log has three frames, and two patient connections to it that have used it.
 fn two_over_a_log() -> (MemoryVfs, Connection, Connection) {
     let files = MemoryVfs::new(1, 0);
-    let [one, other] = [0, 1].map(|_| Connection::open_with(patient_settings(&files, TIMEOUT)).unwrap());
+    let [one, other] = [0, 1].map(|_| Connection::open_with(patient_settings(&files)).unwrap());
     assert_eq!(rows(&one, "PRAGMA journal_mode = WAL"), ["wal"]);
     one.run_script("CREATE TABLE t(a); INSERT INTO t VALUES(1), (2)").unwrap();
     assert_eq!(rows(&other, READ), ["1", "2"]);
     (files, one, other)
 }
 
-fn locked(code: i32) -> (ErrorKind, i32, String) {
-    (ErrorKind::Busy, code, String::from("database is locked"))
-}
-
-fn has_log(files: &MemoryVfs) -> [bool; 2] {
-    ["-wal", "-shm"].map(|ending| files.exists(&format!("{PATH}{ending}")).unwrap())
-}
+/// What lies beside a database whose log is there.
+const LOG_FILES: [&str; 2] = ["-wal", "-shm"];
 
 fn a_reader_keeps_its_snapshot() {
     let (files, one, mut other) = two_over_a_log();
@@ -68,9 +64,9 @@ fn a_reader_keeps_its_snapshot() {
 
     // The last one copies the log and deletes it.
     drop(one);
-    assert_eq!(has_log(&files), [true; 2]);
+    assert_eq!(companions(&files, PATH), LOG_FILES);
     drop(other);
-    assert_eq!(has_log(&files), [false; 2]);
+    assert!(companions(&files, PATH).is_empty());
     assert!(rows(&connect(&files), READ).is_empty());
 }
 
@@ -81,14 +77,14 @@ fn a_write_behind_a_newer_commit_begins_anew() {
     one.execute(INSERT, ()).unwrap();
     for _ in 0..2 {
         let (refused, waited) = timed(&files, || transaction.execute(INSERT, ()));
-        assert_eq!((failure(refused), waited), (locked(517), 0));
+        assert_eq!((failure(refused), waited), (stale(), 0));
         assert_eq!(rows(&transaction, READ), ["1", "2"]);
     }
     transaction.rollback().unwrap();
 
     let transaction = other.begin_with(IMMEDIATE).unwrap();
     assert_eq!(rows(&transaction, READ).len(), 3);
-    assert_eq!(failure(one.execute(INSERT, ())), locked(5));
+    assert_eq!(failure(one.execute(INSERT, ())), locked());
     assert_eq!(transaction.execute(INSERT, ()), Ok(1));
     transaction.commit().unwrap();
     assert_eq!(rows(&one, READ).len(), 4);
@@ -98,13 +94,11 @@ fn a_writer_waits_for_the_other_one() {
     let (files, one, other) = two_over_a_log();
     one.run_script("BEGIN IMMEDIATE; INSERT INTO t VALUES(4)").unwrap();
     let (refused, waited) = timed(&files, || other.execute(INSERT, ()));
-    assert_eq!((failure(refused), waited), (locked(5), TIMEOUT));
+    assert_eq!((failure(refused), waited), (locked(), TIMEOUT));
     assert_eq!(timed(&files, || rows(&other, READ).len()), (2, 0));
 
     // The first one commits in the middle of the wait.
-    let watched = WatchedVfs::new(files.clone());
-    let settings = Settings { vfs: Arc::new(watched.clone()), ..patient_settings(&files, TIMEOUT) };
-    let waiting = Connection::open_with(settings).unwrap();
+    let (watched, waiting) = open_watched(&files, be_patient);
     assert_eq!(rows(&waiting, READ).len(), 2);
     let commit: Interlude = Box::new(move || drop(one.execute("COMMIT", ()).unwrap()));
     watched.interrupt(vec![(30, commit)]);
@@ -119,19 +113,20 @@ fn the_mode_stays_beside_another_connection() {
     let (files, one, other) = two_over_a_log();
     for mode in ["DELETE", "TRUNCATE", "PERSIST", "MEMORY"] {
         let (refused, waited) = timed(&files, || one.query(&format!("PRAGMA journal_mode = {mode}"), ()));
-        assert_eq!((failure(refused), waited), (locked(5), 0), "{mode}");
+        assert_eq!((failure(refused), waited), (locked(), 0), "{mode}");
         assert_eq!(rows(&one, "PRAGMA journal_mode"), ["wal"], "{mode}");
     }
-    let settings = Settings { journal_mode: Some(JournalMode::Delete), ..patient_settings(&files, TIMEOUT) };
+    let settings = Settings { journal_mode: Some(JournalMode::Delete), ..patient_settings(&files) };
     let (refused, waited) = timed(&files, || Connection::open_with(settings.clone()));
-    assert_eq!((failure(refused), waited), (locked(5), 0));
+    assert_eq!((failure(refused), waited), (locked(), 0));
     one.execute(INSERT, ()).unwrap();
     assert_eq!(rows(&other, READ).len(), 3);
 
     drop((one, other));
     let alone = Connection::open_with(settings).unwrap();
     assert_eq!(rows(&alone, "PRAGMA journal_mode"), ["delete"]);
-    assert_eq!((rows(&alone, READ).len(), has_log(&files)), (3, [false; 2]));
+    assert_eq!(rows(&alone, READ).len(), 3);
+    assert!(companions(&files, PATH).is_empty());
 }
 
 /// Each row has whether something was in the way, the frames of the log, and how many of them the database has.
@@ -163,16 +158,16 @@ fn an_exclusive_connection_keeps_the_others_out() {
     let (files, one, other) = two_over_a_log();
     assert_eq!(rows(&one, "PRAGMA locking_mode = EXCLUSIVE"), ["exclusive"]);
     let (refused, waited) = timed(&files, || one.execute(INSERT, ()));
-    assert_eq!((failure(refused), waited), (locked(5), TIMEOUT));
+    assert_eq!((failure(refused), waited), (locked(), TIMEOUT));
     assert_eq!(rows(&other, READ).len(), 2);
     drop(other);
 
     let other = connect(&files);
     one.execute(INSERT, ()).unwrap();
-    assert_eq!(failure(other.query(READ, ())), locked(5));
+    assert_eq!(failure(other.query(READ, ())), locked());
     // The setting alone gives up no lock, which the end of the next transaction does.
     assert_eq!(rows(&one, "PRAGMA locking_mode = NORMAL"), ["normal"]);
-    assert_eq!(failure(other.query(READ, ())), locked(5));
+    assert_eq!(failure(other.query(READ, ())), locked());
     assert_eq!(rows(&one, READ).len(), 3);
     assert_eq!(rows(&other, READ).len(), 3);
     other.execute(INSERT, ()).unwrap();
@@ -182,24 +177,22 @@ fn an_exclusive_connection_keeps_the_others_out() {
 fn a_connection_that_only_reads_follows() {
     let (files, one, other) = two_over_a_log();
     drop(other);
-    let place = DatabasePlace::File { path: String::from(PATH), access: OpenMode::ReadOnly };
-    let mut reader = Connection::open_with(Settings { place, ..settings_over(Arc::new(files.clone())) }).unwrap();
+    let mut reader = open_with_access(&files, PATH, OpenMode::ReadOnly).unwrap();
     let transaction = reader.begin().unwrap();
     assert_eq!(rows(&transaction, READ).len(), 2);
     one.execute(INSERT, ()).unwrap();
     assert_eq!(rows(&transaction, READ).len(), 2);
     transaction.commit().unwrap();
     assert_eq!(rows(&reader, READ).len(), 3);
-    let refused = failure(reader.execute(INSERT, ()));
-    assert_eq!(refused, (ErrorKind::ReadOnly, 8, String::from("attempt to write a readonly database")));
+    assert_eq!(failure(reader.execute(INSERT, ())), read_only());
 
     // It cannot copy the log, so that stays behind it for the next one that writes.
     drop(one);
     assert_eq!(rows(&reader, READ).len(), 3);
     drop(reader);
-    assert_eq!(has_log(&files), [true; 2]);
+    assert_eq!(companions(&files, PATH), LOG_FILES);
     assert_eq!(rows(&connect(&files), READ).len(), 3);
-    assert_eq!(has_log(&files), [false; 2]);
+    assert!(companions(&files, PATH).is_empty());
 }
 
 fn an_attached_database_is_shared() {
@@ -215,7 +208,7 @@ fn an_attached_database_is_shared() {
     assert_eq!(rows(&transaction, "SELECT a FROM shop.t").len(), 2);
     assert_eq!(second.execute("INSERT INTO shop.t VALUES(3)", ()), Ok(1));
     assert_eq!(rows(&transaction, "SELECT a FROM shop.t").len(), 2);
-    assert_eq!(failure(transaction.execute("INSERT INTO shop.t VALUES(4)", ())), locked(517));
+    assert_eq!(failure(transaction.execute("INSERT INTO shop.t VALUES(4)", ())), stale());
     transaction.rollback().unwrap();
     assert_eq!(first.execute("INSERT INTO shop.t VALUES(4)", ()), Ok(1));
     for connection in [&*first, &*second] {
@@ -251,8 +244,14 @@ struct Teller {
     moves: usize,
 }
 
-impl Teller {
-    fn try_move(&mut self, from: usize, to: usize, amount: i64) -> Result<(), Error> {
+impl Bank for Teller {
+    type Error = Error;
+
+    fn is_in_the_way(error: &Error) -> bool {
+        matches!(error.kind(), ErrorKind::Busy | ErrorKind::Stale)
+    }
+
+    fn move_amount(&mut self, from: usize, to: usize, amount: i64) -> Result<(), Error> {
         self.moves += 1;
         let options = if self.moves % 2 == 0 { IMMEDIATE } else { TransactionOptions::default() };
         let transaction = self.connection.begin_with(options)?;
@@ -263,7 +262,7 @@ impl Teller {
         Ok(transaction.commit()?)
     }
 
-    fn try_sum(&mut self) -> Result<i64, Error> {
+    fn read_sum(&mut self) -> Result<i64, Error> {
         let transaction = self.connection.begin()?;
         let sum = (0..ACCOUNTS as i64).map(|id| amount_of(&transaction, id)).sum::<Result<i64, Error>>()?;
         transaction.commit()?;
@@ -274,21 +273,6 @@ impl Teller {
 fn amount_of(connection: &Connection, id: i64) -> Result<i64, Error> {
     let row = connection.query_first("SELECT amount FROM account WHERE id = ?", (id,))?;
     row.expect("no account goes").get("amount")
-}
-
-fn busy_of(error: Error) -> Busy {
-    assert_eq!(error.kind(), ErrorKind::Busy, "{}", error.message());
-    Busy
-}
-
-impl Bank for Teller {
-    fn move_amount(&mut self, from: usize, to: usize, amount: i64) -> Result<(), Busy> {
-        self.try_move(from, to, amount).map_err(busy_of)
-    }
-
-    fn read_sum(&mut self) -> Result<i64, Busy> {
-        self.try_sum().map_err(busy_of)
-    }
 }
 
 fn a_pool_loses_nothing() {
@@ -314,10 +298,28 @@ fn a_pool_loses_nothing() {
         let sum = ACCOUNTS as i64 * FIRST_AMOUNT;
         let transfers =
             Transfers { rows: ACCOUNTS, sum, writers: 3, readers: 2, moves: 1000, calls_per_connection: 25 };
-        assert_eq!(transfers.run(open), 3000);
-        assert_eq!(open().try_sum(), Ok(sum));
-        for ending in ["-wal", "-shm", "-journal"] {
-            assert_eq!(LinuxVfs.exists(&format!("{path}{ending}")), Ok(false), "{ending}");
-        }
+        transfers.run_over_file(&path, open);
     });
+}
+
+/// While the database has the whole log a transaction reads without a mark in the index. Its first write needs one, and
+/// where others hold them all, it can be tried again in the same transaction.
+fn a_transaction_outlives_a_write_without_a_mark() {
+    let (files, one, mut other) = two_over_a_log();
+    assert_eq!(rows(&one, "PRAGMA wal_checkpoint"), ["0|3|3"]);
+    let transaction = other.begin().unwrap();
+    assert_eq!(rows(&transaction, READ), ["1", "2"]);
+
+    let mut index = files.open(&format!("{PATH}-shm"), OpenMode::ReadWrite).unwrap();
+    let marks = ByteRange::new(124, 4).unwrap();
+    assert_eq!(index.try_lock(marks, LockKind::Exclusive), Ok(true));
+    let refused = failure(transaction.execute(INSERT, ()));
+    assert_eq!(refused, (ErrorKind::Busy, 15, String::from("locking protocol")));
+    assert_eq!(transaction.is_autocommit(), Ok(false));
+    assert_eq!(rows(&transaction, READ), ["1", "2"]);
+
+    drop(index);
+    assert_eq!(transaction.execute(INSERT, ()), Ok(1));
+    transaction.commit().unwrap();
+    assert_eq!(rows(&one, READ), ["1", "2", "3"]);
 }
