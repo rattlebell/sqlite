@@ -108,6 +108,50 @@ and no statement of this one drops the table. Take it to its end or drop it.
 A schema that changes, also by another connection, is no matter: a run compiles its statement anew. The columns of a
 `Rows` are those of its run.
 
+### Large values in parts
+
+`open_blob` opens one text or blob of a table, and a `Blob` reads and writes parts of it without the whole in memory.
+Its length stays, so make a new value as long as it shall be with `zeroblob`, and then write it:
+
+```rust
+/// Stores the cover of a book, of `length` bytes in all, piece by piece.
+fn store_cover(
+    connection: &Connection,
+    title: &str,
+    length: i64,
+    pieces: impl Iterator<Item = Vec<u8>>,
+) -> Result<(), Error> {
+    connection.execute("INSERT INTO cover (title, image) VALUES (?, zeroblob(?))", (title, length))?;
+    let rowid = connection.last_insert_rowid()?;
+    let place = BlobPlace { database: "main", table: "cover", column: "image", rowid };
+    let mut image = connection.open_blob(place, BlobAccess::ReadWrite)?;
+    let mut offset = 0;
+    for piece in pieces {
+        image.write_at(offset, &piece)?;
+        offset += piece.len() as u64;
+    }
+    image.close()
+}
+```
+
+- **The bytes are those of the file**, so a text is in the encoding of the database, and nobody looks whether a write
+  leaves a valid one.
+- **A part costs its own pages.** The first way to a part goes along the pages before it, since each names the next, and
+  the blob knows these from then on. A write goes in place. Bytes past the end are an error and change nothing.
+- **It is a stream too**, by `Read`, `Write`, and `Seek` of `std::io`, which ends where the value does.
+- **What it opens:** a table with rowids and without a generated column, and to be written only a column that no index
+  uses, and no foreign key while `Flag::ForeignKeys` is on. No CHECK, no trigger, no counter, and no authorizer hears of
+  it, so keep the names of the place from a stranger.
+- **A change of its row ends it**, whichever column that writes, and so do a DELETE of the row and a rollback. Each call
+  is `ErrorKind::Aborted` from then on. Other rows and other blobs may change, and `move_to` goes on to another row.
+- **It holds a transaction open** as a `Rows` does. While one that writes is there, `COMMIT`, `SAVEPOINT`, and `RELEASE`
+  are `ErrorKind::Busy`; one that reads leaves them alone. Beside either, `DETACH` of its database, `VACUUM`, and `DROP
+  TABLE` are refused, and on a table that is written also `CREATE INDEX`, `ADD COLUMN`, and `DROP COLUMN`. Other changes
+  of the schema leave it open, unless they write its row anew.
+- **Outside of a transaction `close` commits the writes**, which the commit hook is asked for, and tells where that
+  fails. Behind a rollback, also that of an `INSERT OR ROLLBACK` beside the blob, it is `ErrorKind::Aborted`, since the
+  writes are gone. A drop does the same as `close`, and a failure is lost.
+
 ## Transactions
 
 `begin` borrows the connection exclusively and gives a `Transaction`, which stands for the connection until it ends:
@@ -195,6 +239,62 @@ Meanwhile it takes about as much room again for a temporary file, which `Limits:
 much for the journal or the log. SQLite attaches the new database, so it refuses a VACUUM where as many are attached as
 may be. Here only `VACUUM INTO` is, since that names a file.
 
+## Copies of a whole database
+
+`Backup` copies a database of one connection into a database of another one while others go on to use the first, the
+source. Each end has the name of its database: `main`, `temp`, or the one that ATTACH gave it.
+
+```rust
+/// Copies the database of the shop a few pages at a time, so that no sale waits for long.
+fn back_up(shop: &Connection, copy: &mut Connection) -> Result<(), Error> {
+    let mut backup = Backup::begin(shop, "main", copy, "main")?;
+    while !backup.step(100)?.is_done() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+```
+
+- **What arrives is the source as it is at the last step.** Between two steps nothing of it is locked. Where anybody
+  changed it since the last step, the next one begins the copy anew, so a source that is written all the time needs one
+  step for all pages, which is `run`. `progress` tells how far the last step came.
+- **The destination is the old database until the last step**, which commits the new one as a whole. From the first step
+  on nobody else reads or writes it. A drop of the backup, a failure, and the end of the program leave the old one. It
+  keeps its journal mode and its limit of pages, and takes the size of the pages and the encoding from the source.
+- **After an error a step can be tried again**, such as after `ErrorKind::Busy`, which a step also answers while the
+  connection of the source has a transaction open that writes it.
+- A destination within a transaction that SQL began is refused, and so is one in WAL mode whose pages have another size.
+  Behind a DETACH of the source each step fails, where SQLite refuses the DETACH.
+
+`serialize` gives the bytes that the file of a database would have, also of one in memory, and `Settings::image` opens
+such bytes as a database in memory:
+
+```rust
+/// The shop as it is now in a database of its own, to try a change on.
+fn rehearsal_of(shop: &Connection) -> Result<Connection, Error> {
+    Connection::open_with(Settings::image(shop.serialize("main")?))
+}
+```
+
+- The bytes have what the connection has not committed yet, and what stands in the write-ahead log alone. All of them
+  are in memory at once, and no limit bounds them.
+- An image comes from anywhere, so it is as hostile as a file, and a hardened connection looks through it: put it as the
+  `DatabasePlace::Image` of `place` into `Settings::hardened()`. It can have up to 2 GiB. One in WAL mode has a rollback
+  journal here, and the log that lay beside its file is no part of it.
+
+These differ from SQLite:
+
+- A change of the source by its own connection begins the copy anew, as one of another connection does. SQLite writes
+  the changed pages into the destination.
+- A destination with a rollback journal keeps it, also a new file. In SQLite it goes into WAL mode with a source in it.
+- A destination in memory takes another size of the pages, and one that was read before another encoding.
+- `max_page_count` of the destination holds for the copy too.
+- An empty database gives no bytes. SQLite writes its first page for that. A copy of an empty one is in UTF-8, where
+  SQLite leaves the encoding open.
+- SQLite opens an image in WAL mode, and then no statement can read it.
+- The bytes of an open transaction have the words of the rows that a table of `fts5` took in there. SQLite leaves them
+  out, and the index of the image is damaged.
+
 ## Errors
 
 `Error` has a `kind()` that a program acts on, the `code()` of SQLite, and a `message()`, which is that of SQLite
@@ -204,7 +304,7 @@ says beside it where the statement begins that failed, and both count in the who
 
 **The message of an error can hold what a row, an argument, or a path holds**, so mind where it goes. `Display` and
 `Debug` of `Error` show its kind and its code alone. `Debug` of `Row`, `ParameterList`, and `Named` shows no value, and
-that of `DatabasePlace` no path. `Debug` of `Statement` shows its text, which has no value of a parameter.
+that of `DatabasePlace` no path and no byte. `Debug` of `Statement` shows its text, which has no value of a parameter.
 
 ## Functions, collations, and modules of the program
 
@@ -374,7 +474,8 @@ fn count_within(connection: &Connection, sql: &str, limit: Duration) -> Result<O
 - **It ends within thousands of instructions**, or within a tenth of a second where it waits for a lock. A function, a
   module, a file system, and a busy handler of the program go on until they return, and a text is compiled to its end.
 - **Nothing is ended where nothing runs**, and the next statement runs as ever. A `Rows` that stands on a row runs: its
-  next step fails, and until it is ended or dropped so does each other statement.
+  next step fails, and until it is ended or dropped so does each other statement. An open `Blob` runs too: it is still
+  read and written, and `move_to` fails.
 - **A commit, a rollback, and a checkpoint of the log that began go through**, since each ends by itself, also where a
   table of `fts5` or of a module still writes what it kept. But a `COMMIT` that waits for the lock of another connection
   is ended, and its transaction is rolled back.
@@ -413,8 +514,8 @@ These differ from SQLite:
 `:memory:` is a database in memory, as `open_in_memory` gives it, and the empty path a temporary file. `open_with` takes
 `Settings`, whose public fields a program sets:
 
-- `place`, a `DatabasePlace`: a file with its `OpenMode`, memory, or a temporary file. `Settings::from_uri` reads it
-  from a path or a URI.
+- `place`, a `DatabasePlace`: a file with its `OpenMode`, memory, memory that begins as the bytes of a file, or a
+  temporary file. `Settings::from_uri` reads it from a path or a URI, and `Settings::image` takes the bytes.
 - `busy_timeout`, how long one call waits for the locks of others: in all, whatever it reads and writes, a whole script
   too. With `Rows` each row is a call. `set_busy_handler` puts a closure of the program in its place.
 - `journal_mode`, which the open gives the file, also into WAL mode and out of it, or `None` for the one that it has.
@@ -477,7 +578,10 @@ These differ from the library of SQLite:
 | a NUL in a text                          | an error                          | the end of the text              |
 | a PRAGMA                                 | acts when it runs                 | often when it is prepared        |
 | `execute` of what changes no rows        | 0                                 | the count of the one before      |
-| a rollback beside a statement that reads | ends it                           | only with a change of the schema |
+| a rollback beside a statement that reads | ends it, also a `Blob`            | only with a change of the schema |
+| `move_to` of a `Blob` in a new schema    | looks its names up again          | keeps the place of the column    |
+| a length asked of a `Blob` that ended    | 0 behind a rollback at once       | 0 once `move_to` failed          |
+| `close` of a `Blob` behind a rollback    | an error                          | only where a call met it before  |
 | a transaction that writes two databases  | an error                          | commits both                     |
 | a URI behind ATTACH                      | a path, until a setting is on     | as the open of the main one says |
 | `last_insert_rowid()` behind a VACUUM    | stays                             | counts views and triggers in     |
@@ -513,9 +617,9 @@ statement names another file, neither by ATTACH nor by `VACUUM INTO`. Where you 
 `VACUUM INTO` creates one all the same. Three things more bound what a file and a text can take:
 
 - **A check before the first statement.** Each file is looked through as by `PRAGMA quick_check` before the first
-  statement that uses it. One with a fault is refused with `ErrorKind::Corrupt`, and `PRAGMA integrity_check` still says
-  where the fault is. It reads the whole file once, which took 11 seconds of a processor for 317 MB. `checks_database`
-  turns it off.
+  statement that uses it, and so are an image and what a backup copied into the connection. One with a fault is
+  refused with `ErrorKind::Corrupt`, and `PRAGMA integrity_check` still says where the fault is. It reads the whole
+  file once, which took 11 seconds of a processor for 317 MB. `checks_database` turns it off.
 - **500,000,000 instructions for each statement**, `Limits::run_instructions`, then `ErrorKind::Interrupted`. Over a
   file of 317 MB with 2.7 million rows, the check took 36 million, `PRAGMA integrity_check` 71 million, and a join of
   all rows with a GROUP BY 44 million. The most that was found is 160 million, for `PRAGMA integrity_check` over 400 MB
@@ -553,7 +657,7 @@ fewer instructions, or have another thread end the statement by an `InterruptHan
 | Type                                                    | To another thread | Shared by threads |
 | ------------------------------------------------------- | ----------------- | ----------------- |
 | `Connection`                                            | yes               | no                |
-| `Statement`, `Rows`, `Transaction`                      | no                | no                |
+| `Statement`, `Rows`, `Transaction`, `Backup`, `Blob`    | no                | no                |
 | `InterruptHandle`                                       | yes               | yes               |
 | `Row`, `Value`, `Column`, `Error`, `Settings`, `Limits` | yes               | yes               |
 
@@ -626,7 +730,8 @@ behind its DETACH.
 `scripts/check-against-sqlite.sh` sends the same statements to a `Connection` and to the `sqlite3` of the release the
 port follows, and compares the rows, the messages, the codes, and the counters behind each one. Both also work in turns
 on one file, over every page size, encoding, and auto-vacuum mode, with a rollback journal and with a log that the other
-left, and `sqlite3` finds each file whole, also those that a statement attaches or copies into. Either one is killed
+left, and `sqlite3` finds each file whole, also those that a statement attaches or copies into. A backup and an image
+are held against `.backup`, `.restore`, and `.open --deserialize`. Either one is killed
 within a transaction and within a VACUUM, and both then read the same rows; and each refuses the other by the locks of
 SQLite. What this version refuses as `Unsupported` is left out.
 
@@ -671,6 +776,10 @@ These calls of the C library have no sense here:
   `set_progress_handler`, `set_busy_handler`, and `set_trace`, with `RowChange`, `RowChangeKind`, and `TraceEvent`.
   `interrupt_handle` gives the `InterruptHandle`, and answers no `Result`.
 - `StatementCounters` and `CacheCounters` say what was done, by `Statement::counters` and `Connection::cache_counters`.
+- `Backup` copies a whole database in steps, whose `CopyProgress` has the `pages_left` and the `page_count` of the
+  source, and `Connection::serialize(database)` gives its bytes.
+- `Connection::open_blob` gives the `Blob` of a `BlobPlace` with a `BlobAccess`, which has `length`, `read_at`,
+  `write_at`, `move_to`, and `close`.
 - `Row`, `Column`, `FromValue`, `Parameters`, and `Named` carry the values.
 - `Settings`, `DatabasePlace`, `JournalMode`, `Flags`, `Flag`, and `Limits` say how a database is opened.
 - `Error`, `ErrorKind`, and `ColumnFault` say what went wrong.
@@ -680,7 +789,7 @@ The types of the packages below that these name are here too, such as `Value`, `
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `Row`, `ParameterList`, and `Named` hold
 values, which can be a real; `Settings` holds a time zone and a file system; and `Connection`, `Statement`, `Rows`,
-`Transaction`, `CommitError`, and `InterruptHandle` stand for an open database.
+`Transaction`, `Backup`, `Blob`, `CommitError`, and `InterruptHandle` stand for an open database.
 
 ## License
 

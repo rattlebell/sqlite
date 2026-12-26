@@ -11,7 +11,7 @@ use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, SharedVfs, Vfs};
 use rattlebell__sqlite_vm::{DatabaseId, Machine, TemporaryStorage, VmError};
 
 use crate::core::pragma_values::TemporaryStore;
-use crate::engine::databases::{open_database, DatabaseSettings, OpenedDatabase};
+use crate::engine::databases::{open_database, DatabaseSettings, OpenPlace, OpenedDatabase};
 use crate::error::Error;
 use crate::settings::{DatabasePlace, Settings};
 
@@ -19,6 +19,8 @@ use crate::settings::{DatabasePlace, Settings};
 pub(crate) struct ConnectedDatabases {
     /// The temporary one stands here only while the machine has it open.
     databases: BTreeMap<DatabaseId, ConnectedDatabase>,
+    /// How many were opened, which is the number of the last one.
+    opened_databases: u64,
     /// How a database is used that is opened from now on. A PRAGMA without a name changes it with those there are,
     /// where SQLite has it so.
     pub(crate) defaults: DatabaseSettings,
@@ -35,14 +37,16 @@ pub(crate) struct ConnectedDatabases {
 
 /// One of them.
 pub(crate) struct ConnectedDatabase {
-    /// Where it is, with the full path of a file.
-    pub(crate) place: DatabasePlace,
+    /// Where it lies.
+    pub(crate) place: OpenPlace,
     /// How it is used.
     pub(crate) settings: DatabaseSettings,
     /// What a PRAGMA asked of its next VACUUM.
     pub(crate) asked: AskedForm,
-    /// Whether it needs no look any more, since it was looked through or lies in no file.
+    /// Whether it needs no look any more, since it was looked through or this connection alone wrote what is in it.
     is_checked: bool,
+    /// Its number among all that were opened. The temporary one has a new one each time that it begins anew.
+    opening: u64,
 }
 
 /// What a PRAGMA asked for a database that a VACUUM alone can give it once it has pages. SQLite has one for all of
@@ -68,6 +72,7 @@ impl ConnectedDatabases {
     pub(crate) fn new(settings: &Settings) -> ConnectedDatabases {
         ConnectedDatabases {
             databases: BTreeMap::new(),
+            opened_databases: 0,
             defaults: DatabaseSettings::of(settings),
             temporary_store: match settings.temporary_storage {
                 TemporaryStorage::File => TemporaryStore::Default,
@@ -104,7 +109,11 @@ impl ConnectedDatabases {
         vfs.open(path, OpenMode::ReadWriteCreate).map_err(VmError::Vfs)?;
         let empty = DatabasePlace::File { path: String::from(path), access };
         let opened = open_database(&vfs, &empty, new_database, &self.settings_of_new())?;
-        Ok(OpenedDatabase { trees: opened.trees, place })
+        let place = match place {
+            DatabasePlace::Temporary => OpenPlace::Unnamed,
+            _ => OpenPlace::Memory,
+        };
+        Ok(OpenedDatabase { trees: opened.trees, place, is_from_outside: false })
     }
 
     /// Opens the database that a VACUUM fills, with settings of its own.
@@ -117,31 +126,44 @@ impl ConnectedDatabases {
     }
 
     /// Where a database without a name lies, which goes by `PRAGMA temp_store`. `sqlite3BtreeOpen` in `btree.c`
+    fn place_without_name(&self) -> OpenPlace {
+        match temporary_storage_of(self.temporary_store) {
+            TemporaryStorage::File => OpenPlace::Unnamed,
+            TemporaryStorage::Memory => OpenPlace::Memory,
+        }
+    }
+
+    /// What is to be opened for a place that a statement names or a VACUUM takes.
     fn settle_place(&self, place: &DatabasePlace) -> DatabasePlace {
-        match (place, temporary_storage_of(self.temporary_store)) {
-            (DatabasePlace::Temporary, TemporaryStorage::Memory) => DatabasePlace::Memory,
+        match (place, self.place_without_name()) {
+            (DatabasePlace::Temporary, OpenPlace::Memory) => DatabasePlace::Memory,
             (place, _) => place.clone(),
         }
     }
 
     /// Whether a database lies in memory, where it keeps the size of its pages.
     pub(crate) fn is_in_memory(&self, database: DatabaseId) -> bool {
-        matches!(self.databases.get(&database), Some(ConnectedDatabase { place: DatabasePlace::Memory, .. }))
+        matches!(self.databases.get(&database), Some(ConnectedDatabase { place: OpenPlace::Memory, .. }))
     }
 
     /// What the connection may do with a file, which is what the program allowed for the main database.
     pub(crate) fn access(&self) -> OpenMode {
         match self.databases.get(&DatabaseId::MAIN).map(|main| &main.place) {
-            Some(DatabasePlace::File { access, .. }) => *access,
+            Some(OpenPlace::File { access, .. }) => *access,
             _ => OpenMode::ReadWriteCreate,
         }
     }
 
-    /// Takes note of a database that `open` or `open_attached` gave and that the machine has by now.
-    pub(crate) fn add(&mut self, database: DatabaseId, place: DatabasePlace) {
-        let is_checked = !matches!(place, DatabasePlace::File { .. });
-        let (settings, asked) = (self.settings_of_new(), AskedForm::default());
-        self.databases.insert(database, ConnectedDatabase { place, settings, asked, is_checked });
+    /// Takes note of a database that `open` or `open_attached` gave and that the machine has by now, with what the
+    /// `OpenedDatabase` says of it. One from outside is to be looked through.
+    pub(crate) fn add(&mut self, database: DatabaseId, place: OpenPlace, is_from_outside: bool) {
+        self.insert(database, place, self.settings_of_new(), !is_from_outside);
+    }
+
+    fn insert(&mut self, database: DatabaseId, place: OpenPlace, settings: DatabaseSettings, is_checked: bool) {
+        self.opened_databases += 1;
+        let (asked, opening) = (AskedForm::default(), self.opened_databases);
+        self.databases.insert(database, ConnectedDatabase { place, settings, asked, is_checked, opening });
     }
 
     /// Forgets a database that the machine has no more.
@@ -188,6 +210,20 @@ impl ConnectedDatabases {
         }
     }
 
+    /// Takes note that a database has or may have content that somebody else wrote, since a backup was copied into it.
+    /// It is to be looked through then, wherever it lies.
+    pub(crate) fn note_replaced(&mut self, database: DatabaseId) {
+        if let Some(database) = self.databases.get_mut(&database) {
+            database.is_checked = false;
+        }
+    }
+
+    /// The number of the open database of an id among all that were opened, by which it is told from an earlier one of
+    /// the same id.
+    pub(crate) fn opening_of(&self, database: DatabaseId) -> Option<u64> {
+        self.databases.get(&database).map(|connected| connected.opening)
+    }
+
     /// Changes how an open database is used, for `Settings` and for each PRAGMA alike.
     pub(crate) fn change(
         &mut self,
@@ -229,9 +265,7 @@ impl ConnectedDatabases {
         let mut settings = DatabaseSettings { spills: self.defaults.spills, ..DatabaseSettings::default() };
         settings.pager.auto_checkpoint_frames = self.defaults.pager.auto_checkpoint_frames;
         if settings.apply(machine, DatabaseId::TEMPORARY).is_ok() {
-            let (place, asked) = (self.settle_place(&DatabasePlace::Temporary), AskedForm::default());
-            let temporary = ConnectedDatabase { place, settings, asked, is_checked: true };
-            self.databases.insert(DatabaseId::TEMPORARY, temporary);
+            self.insert(DatabaseId::TEMPORARY, self.place_without_name(), settings, true);
         }
     }
 }

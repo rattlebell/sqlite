@@ -196,6 +196,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - tell the collations and the names that SQLite has itself (#74)
   - `BuiltInCollations::ALL` lists the collations of SQLite, each with its name.
   - `is_internal_name` answers whether a name is one that SQLite keeps for itself.
+- tell which columns an index rests on (#77)
+  - `Table::is_indexed` answers whether the key or the WHERE of an index would be wrong behind a write over a value of a
+    column in place, as SQLite decides it for a blob that is opened to be written.
 
 ### Fixes
 

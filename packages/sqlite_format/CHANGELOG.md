@@ -35,6 +35,9 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
   - `rowid_of_entry` reads the rowid at the end of an entry of an index.
   - `leading_integer` reads the number of 32 bits at the start of a text.
   - `Varint::MAX_LENGTH` is the number of bytes of the longest varint.
+- change the versions of a database in place (#77)
+  - `DatabaseHeader::write_versions_to` writes the version to write and the one to read, and leaves every other byte of
+    the header as it is.
 
 ### Fixes
 
