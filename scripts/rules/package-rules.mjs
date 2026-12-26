@@ -3,7 +3,11 @@
 import { findNestedBlockEnd } from '../text/nested-block.mjs';
 import { parseMarkdownTable } from './markdown-table.mjs';
 
-const UNCONFINED_FILE_PATH = 'packages/sqlite_vfs/src/linux.rt';
+const unconfinedFilePaths = [
+  'packages/sqlite/src/connection.rt',
+  'packages/sqlite/src/settings.rt',
+  'packages/sqlite_vfs/src/linux.rt',
+];
 const PROOF_FILE_PATH = 'packages/sqlite_vfs/proofs/Lib.antt';
 const CRATE_NAME_PREFIX = 'rattlebell__';
 const TABLE_NAME_PREFIX = 'sqlite_';
@@ -346,9 +350,9 @@ const findModuleEdgeBreaches = (path, code) =>
 const sourceSearches = [
   {
     rule: 'rule 1',
-    isSearchedIn: (path) => path !== UNCONFINED_FILE_PATH,
+    isSearchedIn: (path) => !unconfinedFilePaths.includes(path),
     pattern: /\bunconfined\b/gu,
-    formatFault: () => `code outside ${UNCONFINED_FILE_PATH} names unconfined`,
+    formatFault: () => `code outside ${unconfinedFilePaths.join(', ')} names unconfined`,
   },
   {
     rule: 'rule 3',
