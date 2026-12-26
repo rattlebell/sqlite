@@ -138,8 +138,9 @@ its range: after each one its row in the table above builds on, whatever the ord
 a time and wait for its run to end: of the runs that wait behind a running publish, GitHub keeps only the newest and
 cancels the others.
 
-rattlebell.com then proves the version and everything below it from nothing, and stops after 60 minutes. On 4 cores that
-proof takes 15 minutes for `sqlite`, 11 for `sqlite_planner`, and less for each other package.
+rattlebell.com then proves the version and everything below it from nothing. It stops a first attempt after 30 minutes
+and the last one after 60. On 4 cores that proof takes 15 minutes for `sqlite`, 11 for `sqlite_planner`, and less for
+each other package.
 
 ## What the owner sets up
 

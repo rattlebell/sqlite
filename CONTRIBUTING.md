@@ -42,15 +42,15 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    can hold personal data.
 4. **Tests live in the crate `tests/<name>/`**, outside the package folder, since a pack takes every allowed file below
    it, and in a crate for each package, since the verified build proves a crate as a whole, and its memory grows with the
-   crate, by about 5 GB for each MB of source: the tests of all hold 4.5 MB, and CI gives a proof 13 GB. Its
-   `src/lib.rt` alone names the Rust dialect: a submodule is in the dialect with it, unless it names another, as
-   `lawful.rt` in `tests/support/` does. A `pub fn run()` checks known answers from the file format or the grammar of
-   SQLite, and calls `holds_laws` of `lawful.rt` with each public type the package defines that derives every lawful
-   trait and that no other checked type of the package holds, so the build refuses a type that is only loose: a lawful
-   derive takes no field that is. A type that derives fewer of them under rule 2, or has only one value, takes the
-   helper of each trait it derives instead; `holds_equality_laws` is that of `Eq` and `Hash` in one. `scripts/check.sh`
-   refuses the Rust dialect in a submodule, and an example in the README of `sqlite` that stands in no file of
-   `tests/sqlite/`, so that the build compiles what the README shows.
+   crate, by about 5 GB for each MB of source: the tests of all, about 5 MB, would take more in one crate than
+   `.github/workflows/ci.yml` gives a proof. Its `src/lib.rt` alone names the Rust dialect: a submodule is in the dialect
+   with it, unless it names another, as `lawful.rt` in `tests/support/` does. A `pub fn run()` checks known answers from
+   the file format or the grammar of SQLite, and calls `holds_laws` of `lawful.rt` with each public type the package
+   defines that derives every lawful trait and that no other checked type of the package holds, so the build refuses a
+   type that is only loose: a lawful derive takes no field that is. A type that derives fewer of them under rule 2, or
+   has only one value, takes the helper of each trait it derives instead; `holds_equality_laws` is that of `Eq` and
+   `Hash` in one. `scripts/check.sh` refuses the Rust dialect in a submodule, and an example in the README of `sqlite`
+   that stands in no file of `tests/sqlite/`, so that the build compiles what the README shows.
 
    What the tests of several packages share has one of two homes. The crate in `tests/support/`, `sqlite_test_support`,
    holds what belongs to no one package, such as a page number or a file system that fails. What builds on one package,
