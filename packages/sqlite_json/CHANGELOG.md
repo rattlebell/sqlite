@@ -12,7 +12,7 @@ What changed for a user of `rattlebell__sqlite_json` in each release, the newest
 
 ### Fixes
 
-- take the deepest JSON on a small stack (#65)
+- take the deepest JSON on a small stack (#66)
   - No function calls itself for each level of a value, which took up to 512 kB of stack for the 1000 levels a value can
     have. Less than 32 kB are enough now.
 
