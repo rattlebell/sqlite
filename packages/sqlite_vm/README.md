@@ -122,7 +122,8 @@ The machine:
 - A program that never ends is stopped by `set_progress_hook`, which asks after each so many instructions whether to go
   on, or by `MachineSettings::instruction_limit`, past which a run is `VmError::TooManyInstructions`.
 - `set_update_hook` tells of each change of a row as a `RowChange` with its `DatabaseId`, `set_commit_hook` asks before
-  a commit, and `set_rollback_hook` tells of a rollback. A `clear_` call takes each hook away.
+  a commit, and `set_rollback_hook` tells of a rollback. These three and `set_progress_hook` take their closure boxed in
+  an `Option`, and `None` takes the hook away.
 - `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`, and `statement_counters` what the runs of
   one statement did, as `StatementCounters`. `is_in_transaction` answers whether a transaction begun by hand is open,
   and `set_defer_foreign_keys` is the pragma of that name, which `defers_foreign_keys` reads.
@@ -130,10 +131,10 @@ The machine:
   `finalize`. Its program finds the value by `Instruction::LocateValue`.
 - `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas.
 - `change_settings` changes the `MachineSettings` from the next instruction on. A sorter that is open keeps its own.
-- `MachineSettings` holds the bounds of the machine: `temporary_limit`, `row_set_limit`, and `bloom_filter_limit` for
-  what a statement keeps aside, `length_limit`, `depth_limit`, and `instruction_limit`. `temporary_storage`, a
-  `TemporaryStorage`, says whether temporary files lie in files or in memory, and `drop_temporary` closes the temporary
-  database, so that the next one follows a change of it.
+- `MachineSettings` holds the bounds of the machine: `temporary_limit_bytes`, `row_set_limit`, and
+  `bloom_filter_limit_bytes` for what a statement keeps aside, `length_limit`, `depth_limit`, and `instruction_limit`.
+  `temporary_storage`, a `TemporaryStorage`, says whether temporary files lie in files or in memory, and
+  `drop_temporary` closes the temporary database, so that the next one follows a change of it.
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`, and `ResultCode::primary` the one
   of its whole family, 19 there. The error itself says what the machine met and names nothing of the database: the text
   of SQLite for the person who wrote the statement is `message`.
@@ -341,7 +342,10 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
 - **Other statements may change the table.** A change of the row itself ends the value, and the next call is
   `VmError::Aborted`, code 4: a row put in its place, whichever column is another one, a `DELETE`, or a table that is
   emptied, also where the statement undoes that again. A change of other rows does not, nor does a write through another
-  open value. What was written before stays with the transaction. A rollback, also a `ROLLBACK TO`, ends it too.
+  open value. What was written before stays with the transaction.
+- **A rollback ends the value**, and so does a `ROLLBACK TO` in every database that the transaction writes, also where
+  the value was opened to read alone. SQLite lets a handle that only reads go on behind a `ROLLBACK TO`, over the row as
+  it was before. Where a statement alone is undone, only its own changes of the row end the value.
 - **Bytes that the value does not have** are `VmError::PastValue`, and the value stays open. After a fault it is closed,
   and what becomes of the transaction is that of a step that fails with it.
 
@@ -380,12 +384,14 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
 Ephemeral trees, the temporary database with its journal, and sorters write to unnamed files, which nobody else sees.
 A database file from anybody can hold a view or a trigger that fills them without an end, so they have one bound.
 
-- **The bound** is `MachineSettings::temporary_limit`, for all these files of a machine together, on disk or in memory.
-  A write that would grow a file past it fails before it is made, as on a full disk: the code is 13 and the message
-  `database or disk is full`. A file that closes gives its bytes back, and so does one that is cut.
-- **What a full bound undoes** is the statement, where only ephemeral trees and sorters met it. The temporary database
-  loses its whole transaction, since its pager takes nothing but a rollback after a failed write. Where it is met at the
-  commit, behind that of a durable database, the answer is `VmError::TemporaryLost`.
+- **The bound** is `MachineSettings::temporary_limit_bytes`, for all these files of a machine together, on disk or in
+  memory. A write that would grow a file past it fails before it is made, as on a full disk: the code is 13 and the
+  message `database or disk is full`. A file that closes gives its bytes back, and so does one that is cut.
+- **What a full bound undoes** is the statement alone where that writes under a savepoint of its own and an ephemeral
+  tree or a sorter met the bound. In every other case it is the whole transaction, also one begun by hand, and also
+  where the statement only reads, such as a `SELECT` with a large `ORDER BY`. The temporary database always loses its
+  whole transaction, since its pager takes nothing but a rollback after a failed write. Where it is met at the commit,
+  behind that of a durable database, the answer is `VmError::TemporaryLost`.
 - **What does not count** is what never reaches a file: the pages in the cache of an ephemeral tree and of the
   temporary database, the first 64 KiB of each of its journals, and the records of a sorter below its memory limit.
 - **`TemporaryStorage`** holds for each file that is opened after its change. In `Memory` one file holds at most 2 GiB,
@@ -393,8 +399,9 @@ A database file from anybody can hold a view or a trigger that fills them withou
 - **`drop_temporary`** needs the temporary database unused, as `with_trees` does, and is nothing where none is open. The
   schema counts as changed for `take_changed_schemas`. Finalize each statement over the old database: the schema cookie
   begins anew, so the machine cannot tell that such a statement is out of date.
-- **A set of rowids** past `row_set_limit` ends its statement with `VmError::OutOfMemory`, the code 7. A Bloom filter
-  past `bloom_filter_limit` is left out, which costs time alone. Each bound is for one set and one filter.
+- **A set of rowids** past `row_set_limit` ends its statement with `VmError::OutOfMemory`, the code 7, which undoes what
+  a full bound of a sorter does. A Bloom filter past `bloom_filter_limit_bytes` is left out, which costs time alone.
+  Each bound is for one set and one filter.
 
 ## Tables that keep their data in the database
 
