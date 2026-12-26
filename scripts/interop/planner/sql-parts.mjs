@@ -11,6 +11,10 @@ export const MANY_ROWS = 'WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i +
 // A literal of length characters, a multiple of 5.
 export const buildLongText = (length) => `'${'long '.repeat(length / 5)}'`;
 
+// The conditions that writeSide gives for the places from 0, joined by AND or OR.
+export const createChain = (count, writeSide, operator) =>
+  Array.from({ length: count }, (_, i) => writeSide(i)).join(` ${operator} `);
+
 // An INSERT of rowCount rows. buildRow gives the values of the row at a place, which counts from 0.
 export const fillByPlace = (table, rowCount, buildRow) =>
   `INSERT INTO ${table} VALUES ${Array.from({ length: rowCount }, (_, i) => `(${buildRow(i).join(', ')})`).join(', ')}`;

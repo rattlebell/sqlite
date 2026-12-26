@@ -1,5 +1,5 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { MANY_ROWS } from '../../planner/sql-parts.mjs';
+import { createChain, MANY_ROWS } from '../../planner/sql-parts.mjs';
 
 // An OR of which each side finds its rows by a search of its own, and what SQLite makes of an OR as a whole: a list of
 // IN, or one comparison that holds for both sides.
@@ -238,9 +238,6 @@ const filterStatements = filters.flatMap((filter, i) => [
   `((${filter}) OR 0) AND b < 7`,
   '(b, a) = (1, 1)',
 ].flatMap((where) => [`SELECT c FROM t${i} WHERE ${where}`, `SELECT c FROM t${i} WHERE (${where}) AND a > 0`]));
-
-const createChain = (count, writeSide, operator) =>
-  Array.from({ length: count }, (_, i) => writeSide(i)).join(` ${operator} `);
 
 const manySides = [
   `SELECT a FROM t WHERE ${createChain(200, (i) => (i % 2 === 0 ? `b = ${i}` : `c = ${i}`), 'OR')}`,

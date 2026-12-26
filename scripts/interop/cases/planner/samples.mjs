@@ -1,5 +1,5 @@
 import { createPlannerCases, openSamplingSession } from '../../planner/sessions.mjs';
-import { fillByPlace } from '../../planner/sql-parts.mjs';
+import { createChain, fillByPlace } from '../../planner/sql-parts.mjs';
 
 // The plans that go by the samples of sqlite_stat4, held to the sqlite3 whose ANALYZE writes them. As a rule two trees
 // can serve a statement, and which one does depends on how often the values stand in the sampled one.
@@ -363,11 +363,9 @@ const wideSetup = [
   'ANALYZE',
 ];
 
-const joinNumbered = (count, separator, write) => Array.from({ length: count }, (_, i) => write(i)).join(separator);
-
 const wideAlternatives = [[300, 600], [180, 802]].map(([sideCount, termCount]) => {
-  const sides = joinNumbered(sideCount, ' OR ', (i) => `${i % 2 === 0 ? 'f' : 'e'} = ${i + 1}`);
-  const others = joinNumbered(termCount, ' AND ', (i) => `c <> -${i + 1}`);
+  const sides = createChain(sideCount, (i) => `${i % 2 === 0 ? 'f' : 'e'} = ${i + 1}`, 'OR');
+  const others = createChain(termCount, (i) => `c <> -${i + 1}`, 'AND');
 
   return `SELECT a FROM t WHERE (${sides}) AND b = 0 AND ${others} ORDER BY d`;
 });
