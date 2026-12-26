@@ -67,6 +67,21 @@ export const startLiveProgram = (params) =>
       return answer;
     },
 
+    // Gives the program all of its input at once, and yields each line it writes until it ends, also by a kill. Each has
+    // to come in the time of an answer.
+    runThrough: async function* (input)
+    {
+      params.note(`${params.name} runs through its input`);
+      child.stdin.end(input, 'latin1');
+
+      for (let line = await waitFor(lines.next(), 'line'); !line.done; line = await waitFor(lines.next(), 'line'))
+      {
+        yield line.value;
+      }
+
+      await waitFor(closed, 'end');
+    },
+
     // Ends its input, so it leaves as a program does that has finished.
     finish: async () =>
     {
