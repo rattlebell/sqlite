@@ -164,10 +164,10 @@ whether that is 0 or 1, so a change from 5 to 6 needs no new plan, and one from 
 over `x` it rests on the whole value there too, since a frequent value can ask for another way than a rare one. Every
 other parameter can take any value. `PlannedParameters` holds the values themselves, so treat it as you treat them.
 
-The first CREATE in a database settles its encoding as that of the program, with the schema format, as in SQLite. Until
-then the header names none, and the encoding is the one of `Btree::new_database`, in which the program has to be planned
-too: give each database that is open the encoding of the connection by `Machine::change_new_database`, and plan every
-statement again where that changes.
+The first CREATE in a database settles its encoding as that of the program, as in SQLite, also a CREATE TEMP TRIGGER for
+the temporary one. Until then the header names none, and the encoding is the one of `Btree::new_database`, in which the
+program has to be planned too: `Machine::set_open_encodings` gives every database that is open the encoding of the
+connection. Plan every statement again where that changes.
 
 The handle of a virtual table has to be connected before a program over the table is compiled, DROP TABLE and ALTER
 TABLE among them, else it is `Build`. Only CREATE VIRTUAL TABLE takes a new one and connects it. DROP TABLE and RENAME
