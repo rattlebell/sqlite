@@ -82,6 +82,11 @@ derives, since it holds the statement of the machine that calls the function, bo
   index than in SQLite, as this package saves the structure of the index at once.
 - `total_changes()` can be higher than in SQLite: by 1 after each change of a setting, whose number a statement writes
   here into the structure of the index, and by the rows that a read in the middle of a transaction writes out.
+- **`changes()` behind a read in the middle of a transaction** stays that of the last change, also once the next
+  statement ends. SQLite writes the rows that wait out later, at a COMMIT, a SAVEPOINT, or a change of the schema, or as
+  the read begins, for a scan of `fts5vocab` and for a MATCH on a table with `tokendata=1`, and `changes()` counts the
+  last of these writes there. Behind that MATCH its `last_insert_rowid()` is the id of a block of the index too, where
+  it stays that of the last INSERT here.
 - A blob of `fts5_locale()` that a table without `locale=1` meets while it takes a row out is read as its text. SQLite
   takes the random bytes of the blob for text there, and leaves the terms of the row in the index.
 - A table without a column whose shadow tables exist already is told that it has no column, and not that they exist.
