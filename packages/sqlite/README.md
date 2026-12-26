@@ -263,8 +263,9 @@ fn back_up(shop: &Connection, copy: &mut Connection) -> Result<(), Error> {
   changed it since the last step, the next one begins the copy anew, so a source that is written all the time needs one
   step for all pages, which is `run`. `progress` tells how far the last step came.
 - **The destination is the old database until the last step**, which commits the new one as a whole. From the first step
-  on nobody else reads or writes it. A drop of the backup, a failure, and the end of the program leave the old one. It
-  keeps its journal mode and its limit of pages, and takes the size of the pages and the encoding from the source.
+  on nobody else writes it, and others read it in WAL mode alone. A drop of the backup, a failure, and the end of the
+  program leave the old one. It keeps its journal mode and its limit of pages, and takes the size of the pages and the
+  encoding from the source.
 - **After an error a step can be tried again**, such as after `ErrorKind::Busy`, which a step also answers while the
   connection of the source has a transaction open that writes it.
 - A destination within a transaction that SQL began is refused, and so is one in WAL mode whose pages have another size.
