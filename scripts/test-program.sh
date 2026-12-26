@@ -1,5 +1,6 @@
 # The test program, for the scripts that run or prove it. A script sources this behind script-base.sh. It sets bell,
-# test_program, and optimized_test_program and defines build_test_program and build_optimized_test_program.
+# test_program, and optimized_test_program and defines build_test_program, build_optimized_test_program, and
+# print_compiler_folder.
 
 bell="$root/node_modules/.bin/bell"
 test_program="$root/tests/.rattlebell/build/test_program"
@@ -16,19 +17,20 @@ build_test_program() (
 
 # bell has no option for it, so this hands the tests/Rattle.json that bell install writes to cargo-rattle, the tool of
 # the compiler itself, whose --release is -O3. That takes less than a minute. What the compiler notes is shown where it
-# fails.
+# fails. The old file goes first: bell keeps one that an editor changed, and then the old copies of the sources too.
 build_optimized_test_program() (
   cd "$root/tests"
+  rm -f Rattle.json
   "$bell" install
   "$bell" toolchain install
-  compiler=$(installed_compiler)
-  notes=$("$compiler/cargo-rattle" build --release --offline --bin test_program --compiler "$compiler" \
-    --target-dir .rattlebell/optimized 2>&1) || fail "$notes"
+  compiler_folder=$(print_compiler_folder)
+  notes=$("$compiler_folder/cargo-rattle" build --release --offline --bin test_program \
+    --compiler "$compiler_folder" --target-dir .rattlebell/optimized 2>&1) || fail "$notes"
 )
 
 # Prints the folder in which bell keeps the compiler that tests/rattlebell.lock names. No command of bell tells it:
 # docs/toolchains.md of rattlebell/rattlebell says how the store is laid out.
-installed_compiler() {
+print_compiler_folder() {
   node -e '
     const { readFileSync } = require("node:fs");
     const [store, lock] = process.argv.slice(1);
