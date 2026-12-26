@@ -1,3 +1,4 @@
+import { isOfUnneededValue } from '../schema/statement-differences.mjs';
 import { buildJoin } from './joins.mjs';
 import { withReusedSets } from './plan-lines.mjs';
 import {
@@ -26,10 +27,17 @@ const isFoundLate = (failure, statement) =>
 
 // sqlite3 plans a query before it looks at the clauses behind it or at the queries within it, and the package plans
 // nothing before every name of the statement is bound. So of an INDEXED BY that does not serve and a faulty clause it
-// reports the other one.
+// reports the other one. So it does of two faults that sqlite3 finds as it writes the program, which it does in the
+// order of its plan.
 const adaptFailure = (sqliteFailure, packageFailure) =>
 {
-  const isOtherFault = sqliteFailure.message === 'no query solution' && packageFailure?.stage === 'preparing';
+  if (packageFailure?.stage !== 'preparing')
+  {
+    return sqliteFailure;
+  }
+
+  const isOtherFault = sqliteFailure.message === 'no query solution' ||
+    [sqliteFailure, packageFailure].every(({ message }) => isOfUnneededValue(message));
 
   return isOtherFault ? packageFailure : sqliteFailure;
 };
