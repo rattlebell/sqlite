@@ -10,17 +10,8 @@ import { askPackage, SQLITE_DATABASE } from '../../planner/sessions.mjs';
 
 const SQLITE_BUSY = '5';
 
-// The version of the parties is the one row of a table, since the package has no PRAGMA user_version yet.
-const versionSql = {
-  versionQuery: 'SELECT value FROM version;',
-  writeVersion: (version) => `UPDATE version SET value = ${version};`,
-};
-
 const createConnectionParty = async (bench) =>
 {
-  const sqlite = bench.startSqlite();
-  await expectAnswer(sqlite, 'CREATE TABLE version(value); INSERT INTO version VALUES (0);', '');
-  await sqlite.finish();
   const connection = bench.startTestProgram('connection');
   await expectAnswer(connection, `open ${SQLITE_DATABASE}`, 'ok');
 
@@ -39,7 +30,7 @@ const createConnectionParty = async (bench) =>
     return rows.length === 0 ? DONE : rows[0].slice('i:'.length);
   };
 
-  return createSqlParty({ ...versionSql, name: 'the package', ask: ask, finish: () => connection.finish() });
+  return createSqlParty({ name: 'the package', ask: ask, finish: () => connection.finish() });
 };
 
 export const connectionLockCases = [
@@ -47,7 +38,6 @@ export const connectionLockCases = [
     subject: 'connection',
     packageParty: 'the package',
     createPackageParty: createConnectionParty,
-    versionSql: versionSql,
   }),
   {
     name: 'connection: a lock of sqlite3 is busy until it is gone',
