@@ -137,47 +137,24 @@ grammar that has no code yet.
 CI holds every package and the test program to `bell check`, the verified build of bell. "Checking it on your machine"
 in the README says how to run it.
 
-With the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.3.0, the verified build
-leaves a crate undecided, and so fails, at a constant in six forms that `bell build` takes: a `const` whose value calls
-a `const fn`, a `const` table whose rows name another `const`, a `const` of tuples that computes, such as
-`(1, 24 + 40)`, a `const` table that a function walks through `iter()` and whose rows hold slices or a type of another
-crate, an array whose length asks a `const` for its `len()`, such as `[0; MAGIC.len()]`, and a reference to a `const`
-whose rows hold an enum of another package. It accepts an associated constant that names another constant, a `concat!`
-in a `const`, and the walk `for growth in &GROWTHS` of `tests/src/interop/syntax.rt`, although those rows hold such an
-enum. The log of the build shows the fault as "the codegen interfaces don't describe" a generated name, "so one is out
-of date, or a constant needs it and the crate's rule lacks `const_eval = True`". So write such a value out and hold it
-by a test, or compute it in a function. It leaves a crate undecided too at a text of more than 65,536 bytes in one
-`const`: split such a text into two.
+With the bell and the compiler this repository pins, the verified build fails at forms that `bell build` takes. It calls
+the crate refused where Rattle names a place in it, undecided where Rattle names none, and uncheckable where the proofs
+do not cover what the crate uses. The packages below that crate can stay undecided then, which says nothing about them.
+Whoever raises one of the two pins probes these forms again:
 
-A `thread_local!` declares its key as such a constant. `tests/sqlite/src/sessions/within_calls.rt` shows the way around
-it: `std::thread::local_key::slot!`, over which the library builds the key. Give the slot a type without a drop, such as
-a reference: for any other one the library wants a proof that the drop ends and does not panic as the thread exits.
-
-The log shows the same fault for a closure that names no type for its parameter and gets a constant slice in more than
-one call, such as `asked(&[(TERM, LESS)])` beside `asked(&[(TERM, EQUAL)])`. So write the type of the parameter, as in
-`|constraints: &[Constraint]|`.
-
-A program that reaches `downcast` on a `Box<dyn Any>` gets no verdict either, because the library of Rattle holds that
-method unproved. The log names it as `alloc::object::unproved`. `downcast_ref` and `downcast_mut` are proved, so borrow
-the value through one of them. The value is no `Arc`, for which the log says "no proof can be generated yet for `Any`":
-keep a value of its own type, such as a `String` or a struct.
-
-Nor does it prove that another crate reads a public field of a struct that recurs, such as a node of a tree, and has a
-private field beside it. The log names "a field of another crate's struct that has private ones". So the fields of such
-a struct are all public, or all private behind methods.
-
-It proves the address of a reference in a function, such as `std::ptr::eq` over its parameters, but refuses it in a
-closure. The log names it as "this makes or follows a raw pointer". So a closure calls a function for it, as those of
-`sqlite_planner` call `is_same_place`.
-
-In a generic function it refuses a closure that asks an `Option` over a type which holds an associated type of the
-parameter, such as `is_some()` of an `Option<LoopPlan<Q>>` with a field of the type `Q::LoopNotes`. The log names it as
-"a call at a type that isn't known to be live". The function itself may ask, as `LevelPlan::unmatched` of
-`sqlite_planner` does.
-
-A method that takes `self: Box<Self>`, calls such a method of a `Box<dyn …>` in one of its fields, and works on with the
-answer gets no verdict. The log names it as "the proof generated for" the method "doesn't check". So let that call be
-the last thing in its function or closure, as in the `finish` of `packages/sqlite/src/utf8_calls.rt`.
+- **A text of more than 65,536 bytes in one `const`.** The log says "no proof can be generated yet for so long a
+  string". Split it into two, as `tests/sqlite_syntax/src/corpus.rt` does.
+- **`downcast` on a `Box<dyn Any>`.** The library of Rattle holds that method unproved, so the crate is uncheckable, and
+  the log names `alloc::object::unproved`. `downcast_ref` and `downcast_mut` are proved, so borrow the value through one
+  of them.
+- **A public field of a struct that recurs, read by another crate**, such as a node of a tree, where the struct has a
+  private field beside it. The log names "a field of another crate's struct that has private ones". So the fields of
+  such a struct are all public, or all private behind methods.
+- **The address of a reference in a closure**, such as `std::ptr::eq`. The log says "this makes or follows a raw
+  pointer". A function may ask for it, so a closure calls one, as those of `sqlite_planner` call `is_same_place`.
+- **A closure of a generic function that asks an `Option` over a type which holds an associated type of the parameter**,
+  such as `is_some()` of an `Option<LoopPlan<Q>>` with a field of the type `Q::LoopNotes`. The log names "a call at a
+  type that isn't known to be live". The function itself may ask, as `LevelPlan::unmatched` of `sqlite_planner` does.
 
 ## The title of a pull request
 
