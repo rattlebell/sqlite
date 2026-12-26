@@ -141,6 +141,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     `SchemaRows`.
   - `DatabaseSchema::from_rows` takes `SchemaRows` in place of a `Vec` of rows and a header, so that their memory is
     bounded whoever reads them. `SchemaRows::push` stands in for `SchemaRow::from_values`.
+- show functions and virtual tables by their names (#67)
+  - `BoundFunction` is gone. The `function` of a `BoundCall`, a `BoundAggregate`, and a `BoundWindowCall` is an
+    `Arc<FunctionDefinition>`, which reads the same and whose `Debug` prints the name too.
 
 ### Features
 

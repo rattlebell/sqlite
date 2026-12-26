@@ -31,6 +31,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Failure` has the new variant `Damage`.
 - build on `rattlebell__sqlite_btree` 0.2.0 and `rattlebell__sqlite_vfs` 0.2.0 (#52)
   - `Machine::new` takes a `SharedVfs` and a `Btree` of these versions.
+- show functions and virtual tables by their names (#67)
+  - `VirtualTable::has_shadow` is gone. `Module::is_shadow_name` judges what stands behind the name of the table and an
+    underscore.
 
 ### Features
 
@@ -70,8 +73,6 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     does with a column of the type REAL in RETURNING.
   - `Failure::Damage` ends a statement that found the database damaged itself with the new `VmError::DamageFound`,
     `SQLITE_CORRUPT`, and the message `corrupt database`. The transaction goes on behind it.
-- follow SQLite in calls with OVER and odd names (#55)
-  - `shadow_suffix` gives what `Module::is_shadow_name` judges, for names in bytes that need not be UTF-8.
 - tell which schemas a statement changed (#49)
   - `Machine::take_changed_schemas` names the databases whose schema has to be read anew, also after a change that was
     undone, whose cookie the next one gives to another schema. `SqlCompiler::forget_schemas` names them to the compiler.
@@ -83,6 +84,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - exchange all pages, and tell what a connection asks of them (#59)
   - Where the flag of `Waiting` of the pager ends a wait for a lock, `VmError::code` is that of `VmError::Interrupted`,
     and a `COMMIT` that waited is rolled back.
+- show functions and virtual tables by their names (#67)
+  - `VirtualTable` has a `Debug`, which prints its module, its database, and its name, but not its arguments, since these
+    can hold what does not belong into a log.
 
 ### Fixes
 

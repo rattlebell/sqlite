@@ -26,6 +26,8 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
     over a group or a window.
   - `quoted_name` writes a name for a statement of SQL, `short_real_text` and `exact_real_text` a real with at most 6
     significant digits or with all it has, and `ordinal_ending` the letters behind the number of a place.
+- show functions and virtual tables by their names (#67)
+  - `FunctionDefinition` has a `Debug`, which prints its name.
 
 ## 0.2.0
 
