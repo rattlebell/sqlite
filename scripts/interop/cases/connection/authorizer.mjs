@@ -1,7 +1,5 @@
 import { askForValue } from '../../bench.mjs';
-import { expectNoDifferences } from '../../differences.mjs';
-import { openSession, startDatabase } from '../../planner/sessions.mjs';
-import { findDifferencesBehind } from '../../planner/shown-statements.mjs';
+import { createStatementCheck } from '../../connection/sessions.mjs';
 import { addAccesses, buildRunQuestion, encodeStatement, parseAccesses, statementToHex } from '../../syntax/questions.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
@@ -174,7 +172,7 @@ const sortAccesses = (accesses, unasked) =>
 
 // The package can ask more for the tables that a module keeps for itself: SQLite prepares the statements over them once
 // for a connection, and reads the node of an R*Tree without one.
-const compareAccesses = async ({ sqlite, packageProgram }, { statement, unasked }) =>
+const compareAccesses = async ({ sqlite, packageProgram }, statement, { unasked }) =>
 {
   const { command, parseAnswer } = addAccesses(buildRunQuestion(encodeStatement(statement)));
   const sqliteAnswer = parseAnswer(`${await sqlite.ask(command)}\n`);
@@ -196,20 +194,9 @@ const compareAccesses = async ({ sqlite, packageProgram }, { statement, unasked 
   return sqliteLines === packageLines ? [] : [`sqlite3 hears\n${sqliteLines}\nthe package hears\n${packageLines}`];
 };
 
-const compareTopic = async (bench, { statements, setup, unasked }, { encoding }) =>
-{
-  const session = await openSession(bench, 'connection');
-  await startDatabase(session, { encoding: encoding, setup: setup });
-  expectNoDifferences(
-    await findDifferencesBehind(statements, (statement) =>
-      compareAccesses(session, { statement: statement, unasked: unasked }),
-    ),
-  );
-};
-
 export const connectionAuthorizerCases = createTopicCases({
   subject: 'the authorizer of a connection',
   firstSeed: 0,
   topics: topics,
-  check: compareTopic,
+  check: createStatementCheck(compareAccesses),
 });

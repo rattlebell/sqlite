@@ -195,8 +195,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `ConnectedTable::into_parts`, `Row::new`, and `FilterCall::lists` with the new trait `ListSource` let a module change
     what passes between another one and the machine, such as the encoding of the texts.
 - end a transaction whatever the progress hook says, and give the counters away (#NN)
-  - A program with an `Instruction::Transaction` does not ask the progress hook, so a yes that is there keeps no
-    transaction from its commit or its rollback.
+  - A statement with an `Instruction::Transaction` does not ask the progress hook, nor does what virtual tables run
+    within it, so a yes that is there keeps no transaction from its commit or its rollback.
   - `Machine::hasten_progress_hook` has the hook asked before the next instruction, for an interrupt between two steps.
   - `Machine::take_statement_counters` answers the counters of a statement and begins them anew, and `StatementCounters`
     has `+=`, for whoever sums them over several programs. `Machine::cache_counters` gives the `CacheCounters` of all
