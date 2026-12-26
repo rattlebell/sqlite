@@ -210,6 +210,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - keep a temporary trigger behind the DETACH of the database of its table (#NN)
   - It keeps its name, never runs, and goes with DROP TRIGGER, as in SQLite. The name was free before, DROP TRIGGER said
     `no such trigger`, and a database attached again under the old name set the trigger off.
+- take a RETURNING in a trigger that IF NOT EXISTS finds there (#NN)
+  - `CREATE TRIGGER IF NOT EXISTS` over a trigger that exists does nothing, whatever RETURNING its statements have, as in
+    SQLite. For a new trigger it is refused as before, with `cannot use RETURNING in a trigger`.
 - complete what a planner asks of constants and triggers (#61)
   - An aggregate in a WHERE, in the ON of an inner join, in an ORDER BY beside no window, or behind an alias is taken
     where a constant decides the AND or the OR around it, as in SQLite, which never computes it there:
