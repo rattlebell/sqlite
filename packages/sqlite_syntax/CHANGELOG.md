@@ -8,6 +8,7 @@ What changed for a user of `rattlebell__sqlite_syntax` in each release, the newe
 
 - let a module declare its table by SQL (#69)
   - `TextSource` has the new variant `ModuleDeclaration`, and `ParseErrorKind` has `GeneratedModuleColumn`.
+  - `Direction` is gone. An order goes by the `SortDirection` of `sqlite_format`, which has the same variants.
 
 ### Features
 
@@ -19,7 +20,6 @@ What changed for a user of `rattlebell__sqlite_syntax` in each release, the newe
   - `TextSource::ModuleDeclaration` reads the `CREATE TABLE` by which a module declares a virtual table. It refuses
     generated columns, and the tree holds no UNIQUE, no CHECK, and no foreign key, which do nothing there.
   - `TokenKind::is_blank_or_comment` tells the tokens that say nothing to the grammar.
-  - `Direction` and the `SortDirection` of `sqlite_format` turn into each other by `From`.
 
 ### Performance
 

@@ -149,6 +149,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     `KeyDeclaration::Integer`.
 - build on `rattlebell__sqlite_syntax` 0.2.0 (#69)
   - The `Text` and the `Limits` it takes are those of this version.
+  - The `direction` of an `IndexTerm` and of a `SortOrder` is a `SortDirection` of `sqlite_format`.
 
 ### Features
 

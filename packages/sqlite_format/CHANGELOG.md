@@ -17,6 +17,8 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
 - plan by the samples of sqlite_stat4 (#68)
   - `KeyOrder::compare_damaged_record` and `read_damaged_value` read a record that can be damaged, such as one of these
     samples, as SQLite does: each fault counts for something, and none is an error.
+- let a module declare its table by SQL (#69)
+  - The `Default` of `SortDirection` is `Ascending`.
 
 ### Fixes
 
