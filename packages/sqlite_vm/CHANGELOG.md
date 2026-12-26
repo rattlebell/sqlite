@@ -70,6 +70,12 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 
 ### Features
 
+- let readers go on while a writer commits (#77)
+  - Several machines use a database in WAL mode at the same time. A statement that would write after another one
+    committed since the transaction began fails with the code 517, `SQLITE_BUSY_SNAPSHOT`.
+  - `ResultCode::PROTOCOL` is `SQLITE_PROTOCOL`, and a log that another program recovers is 261,
+    `SQLITE_BUSY_RECOVERY`. A log whose index needs a program that can write it is 1288, `SQLITE_READONLY_CANTINIT`,
+    where it was `SQLITE_CANTOPEN`.
 - add Bloom filters (#20)
 - find misplaced index entries, pin cursors, and fail by a constraint of no kind (#29)
   - `Instruction::DeleteKey` finds the entry of a row also where a computed column of the index has another value in it

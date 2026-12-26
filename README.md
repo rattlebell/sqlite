@@ -29,8 +29,8 @@ direct dependencies of a package, without the prefix `sqlite_`, and `scripts/che
 | `sqlite_rtree`     | the R-tree with queries by a program, and the polygons of Geopoly with their functions    | functions, vm, syntax, format | ready   |
 | `sqlite`           | the package a program uses: connections, statements, typed rows, transactions, settings   | btree, format, fts5, functions, json, pager, planner, rtree, schema, syntax, vfs, vm | in work |
 
-A database in WAL mode belongs to one `Pager` at a time, as in SQLite under `PRAGMA locking_mode = EXCLUSIVE`: a program
-with the C library is refused as busy meanwhile.
+A database in WAL mode is shared as in SQLite: any number of `Pager`s and of programs with the C library read it while
+one of them writes.
 
 - **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
   where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of

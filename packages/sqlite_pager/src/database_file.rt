@@ -24,17 +24,27 @@ pub(crate) struct DatabasePaths {
     pub(crate) database: String,
     pub(crate) journal: String,
     pub(crate) wal: String,
+    /// The index of the log, which those who have the database in WAL mode share.
+    pub(crate) shm: String,
 }
 
 impl DatabasePaths {
     fn new(database: String) -> DatabasePaths {
-        DatabasePaths { journal: format!("{}-journal", database), wal: format!("{}-wal", database), database }
+        DatabasePaths {
+            journal: format!("{}-journal", database),
+            wal: format!("{}-wal", database),
+            shm: format!("{}-shm", database),
+            database,
+        }
     }
 }
 
 /// The write-ahead log while it is open.
 struct OpenLog {
     wal: Wal,
+    /// The lock on the database file that stays as long as the log is open: the shared one, by which others see that
+    /// they are not the last to have it, or the exclusive one where its index is in private memory.
+    needed_lock: LockLevel,
     /// Whether no power loss brings back the last journal from before the log.
     is_journal_end_durable: bool,
     /// The level of a checkpoint that follows the end of the transaction.
@@ -43,8 +53,9 @@ struct OpenLog {
 
 /// The file of a database with its lock and with what lies beside it: the journal and the log.
 ///
-/// While the log is open it holds the exclusive lock, also between transactions: the index of the log is in private
-/// memory, so no other program may read or write, as with `PRAGMA locking_mode = EXCLUSIVE` of SQLite.
+/// While the log is open it holds a lock also between transactions, the shared one, so that nobody takes the log away or
+/// changes the mode of the database. Under that the locks of the log alone say who reads and who writes. Whoever has the
+/// database for itself holds the exclusive lock, and keeps the index of the log in private memory.
 pub(crate) struct DatabaseFile {
     vfs: SharedVfs,
     /// `None` for a temporary file, which no path names, so that nothing can lie beside it.
@@ -91,9 +102,9 @@ impl DatabaseFile {
         self.paths.is_none()
     }
 
-    /// Waits after a try for a lock that failed, or says why the call of `delay` makes no other.
-    pub(crate) fn pause(&self, delay: &mut LockDelay) -> Result<(), PagerError> {
-        delay.pause(&self.vfs)
+    /// Waits after a try for a lock that failed with `error`, or gives why the call of `delay` makes no other.
+    pub(crate) fn pause(&self, delay: &mut LockDelay, error: PagerError) -> Result<(), PagerError> {
+        delay.pause(&self.vfs, error)
     }
 
     /// The lock it holds.
@@ -106,8 +117,24 @@ impl DatabaseFile {
         self.lock.try_share(&mut self.file)
     }
 
+    /// Lets the transaction alone write, on top of the shared lock, or is `PagerError::Busy` or `PagerError::Stale` at
+    /// once: with an open log by the lock of that, else by the reserved lock on the file.
+    ///
+    /// Where the caller `keeps_lock`, an open log takes the exclusive lock too, which then stays between transactions
+    /// (`sqlite3PagerBegin` of `pager.c`).
+    pub(crate) fn try_begin_write(&mut self, keeps_lock: bool) -> Result<(), PagerError> {
+        let is_file_locked = if self.has_log() { !keeps_lock || self.try_exclude()? } else { self.try_reserve()? };
+        if !is_file_locked {
+            return Err(PagerError::Busy);
+        }
+        match &mut self.log {
+            Some(log) => Ok(log.wal.begin_write()?),
+            None => Ok(()),
+        }
+    }
+
     /// Takes at least the reserved lock on top of a shared one, or gives `false`.
-    pub(crate) fn try_reserve(&mut self) -> Result<bool, VfsError> {
+    fn try_reserve(&mut self) -> Result<bool, VfsError> {
         self.lock.try_reserve(&mut self.file)
     }
 
@@ -119,27 +146,37 @@ impl DatabaseFile {
     /// Takes the exclusive lock, and waits for the readers of now with the locks held, so that none comes after them.
     pub(crate) fn wait_for_exclusive(&mut self, delay: &mut LockDelay) -> Result<(), PagerError> {
         while !self.try_exclude()? {
-            self.pause(delay)?;
+            self.pause(delay, PagerError::Busy)?;
         }
         Ok(())
     }
 
-    /// Goes back to the lock `level` as `FileLock::fall_back_to` does, unless the log is open.
+    /// Goes back to the lock `level` as `FileLock::fall_back_to` does, but not below the one that an open log needs.
     pub(crate) fn fall_back_to(&mut self, level: LockLevel) -> Result<(), VfsError> {
-        if self.has_log() {
-            return Ok(());
-        }
-        self.lock.fall_back_to(&mut self.file, level)
+        let needed = self.log.as_ref().map_or(LockLevel::Unlocked, |log| log.needed_lock);
+        self.lock.fall_back_to(&mut self.file, level.max(needed))
     }
 
-    /// Ends the transaction on the log, where that is open, with the checkpoint that is due then, and else goes back to
-    /// the lock `level`.
-    pub(crate) fn end(&mut self, level: LockLevel) -> Result<(), PagerError> {
-        let Some(log) = &mut self.log else { return Ok(self.fall_back_to(level)?) };
+    /// Ends the transaction on the log, where that is open, with the checkpoint that is due then, and goes back to the
+    /// lock `kept`, but not below the one that the log needs. A log in private memory goes where `kept` is below the
+    /// exclusive lock, as a crash would leave it: the next begin opens one that others can share.
+    pub(crate) fn end(&mut self, kept: LockLevel) -> Result<(), PagerError> {
+        let ended = self.end_log();
+        if self.log.as_ref().is_some_and(|log| log.needed_lock == LockLevel::Exclusive) && kept < LockLevel::Exclusive {
+            self.drop_log();
+        }
+        let fallen = self.fall_back_to(kept);
+        ended?;
+        Ok(fallen?)
+    }
+
+    fn end_log(&mut self) -> Result<(), PagerError> {
+        let Some(log) = &mut self.log else { return Ok(()) };
+        let due_checkpoint = log.due_checkpoint.take();
         log.wal.end_read()?;
-        if let Some(sync) = log.due_checkpoint.take() {
+        if let Some(sync) = due_checkpoint {
             // The commits stand whatever becomes of it, and the next one makes another due.
-            let _ = self.checkpoint(CheckpointMode::Passive, sync);
+            let _ = self.run_checkpoint(CheckpointMode::Passive, sync, &mut || false);
         }
         Ok(())
     }
@@ -182,20 +219,26 @@ impl DatabaseFile {
         Ok(should_open_log(file_size, &self.read_start()?, has_log))
     }
 
-    /// Opens the log, or creates one, under the exclusive lock.
-    pub(crate) fn open_log(&mut self, sync: WalSync) -> Result<(), PagerError> {
+    /// Opens the log, or creates one, under the shared lock, beside others who have it. Where the caller `keeps_lock` it
+    /// takes the exclusive lock and has the log for itself, but for a file that can only be read, which cannot take that
+    /// lock.
+    pub(crate) fn open_log(&mut self, sync: WalSync, keeps_lock: bool) -> Result<(), PagerError> {
         // A header that names WAL mode asks for a log here too, where none has a place.
         let Some(paths) = self.paths.clone() else { return Err(PagerError::WalNeedsPath) };
-        if self.is_read_only() {
-            return Err(PagerError::WalNeedsWrite);
-        }
-        if !self.try_exclude()? {
+        let needed_lock = if keeps_lock && !self.is_read_only() { LockLevel::Exclusive } else { LockLevel::Shared };
+        if needed_lock == LockLevel::Exclusive && !self.try_exclude()? {
             return Err(PagerError::Busy);
         }
         self.require_unmoved()?;
         self.sync_ended_journal(sync)?;
-        let wal = Wal::open(self.vfs.clone(), &paths.wal, &paths.database, SharedMemory::open_private())?;
-        self.log = Some(OpenLog { wal, is_journal_end_durable: sync.keeps_order(), due_checkpoint: None });
+        let memory = if needed_lock == LockLevel::Exclusive {
+            SharedMemory::open_private()
+        } else {
+            SharedMemory::open(&self.vfs, &paths.shm, &paths.database)?
+        };
+        let wal = Wal::open(self.vfs.clone(), &paths.wal, &paths.database, memory)?;
+        let is_journal_end_durable = sync.keeps_order();
+        self.log = Some(OpenLog { wal, needed_lock, is_journal_end_durable, due_checkpoint: None });
         Ok(())
     }
 
@@ -213,9 +256,11 @@ impl DatabaseFile {
     /// pages of a checkpoint. Both files under the log are the matter of `Wal` alone.
     ///
     /// A deletion needs nothing here. It always comes before the log opens, and the first write, checkpoint, or close
-    /// at such a level syncs the folder of both, also a checkpoint that finds everything copied.
+    /// at such a level syncs the folder of both, also a checkpoint that finds everything copied. Nor does whoever only
+    /// reads: no page gets into the file through it, and the others who have the log see to their own.
     fn sync_ended_journal(&mut self, sync: WalSync) -> Result<(), VfsError> {
-        if !sync.keeps_order() || self.log.as_ref().is_some_and(|log| log.is_journal_end_durable) {
+        let is_durable = self.log.as_ref().is_some_and(|log| log.is_journal_end_durable);
+        if !sync.keeps_order() || is_durable || self.is_read_only() {
             return Ok(());
         }
         if let Some(paths) = &self.paths {
@@ -229,32 +274,64 @@ impl DatabaseFile {
         Ok(())
     }
 
-    /// Lets the transaction on the log write pages of `geometry`.
+    /// Lets the transaction that alone writes to the log write pages of `geometry`.
     pub(crate) fn begin_log_write(&mut self, geometry: PageGeometry, sync: WalSync) -> Result<(), PagerError> {
         // The log may have opened under a level that waits for nothing.
         self.sync_ended_journal(sync)?;
         let Some(log) = &mut self.log else { return Err(PagerError::NoTransaction) };
-        log.wal.begin_write()?;
         Ok(log.wal.prepare_pages(&mut self.file, geometry, sync)?)
     }
 
-    /// Copies the committed pages of the log into the file, or gives `None` where no log is open.
+    /// Copies the committed pages of the log into the file, or gives `None` where no log is open. It ends the
+    /// transaction on the log first, which would keep that from starting anew. Above `CheckpointMode::Passive` it waits
+    /// by `delay` for the transactions of others.
     pub(crate) fn checkpoint(
         &mut self,
         mode: CheckpointMode,
         sync: WalSync,
+        delay: &mut LockDelay,
     ) -> Result<Option<CheckpointOutcome>, PagerError> {
-        if !self.has_log() {
-            return Ok(None);
+        let Some(log) = &mut self.log else { return Ok(None) };
+        // The files of the log may be there to write all the same.
+        if self.access == OpenMode::ReadOnly && mode != CheckpointMode::Noop {
+            return Err(PagerError::ReadOnly);
         }
+        log.wal.end_read()?;
+        let vfs = self.vfs.clone();
+        let mut is_interrupted = false;
+        let outcome = self.run_checkpoint(mode, sync, &mut || {
+            let answer = delay.pause(&vfs, PagerError::Busy);
+            is_interrupted = answer == Err(PagerError::Interrupted);
+            answer.is_ok()
+        })?;
+        if is_interrupted { Err(PagerError::Interrupted) } else { Ok(outcome) }
+    }
+
+    fn run_checkpoint(
+        &mut self,
+        mode: CheckpointMode,
+        sync: WalSync,
+        wait: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<CheckpointOutcome>, PagerError> {
         self.sync_ended_journal(sync)?;
         let Some(log) = &mut self.log else { return Ok(None) };
-        // Nobody else has the log, so there is nobody to wait for.
-        Ok(Some(log.wal.checkpoint(&mut self.file, mode, sync, &mut || false)?))
+        Ok(Some(log.wal.checkpoint(&mut self.file, mode, sync, wait)?))
+    }
+
+    /// Lets go of the log for good, where one is open. The last one that has it closes it as `close_log` does. Any
+    /// other leaves both files as they are, as does one that only reads or whose file has moved. No fault loses a
+    /// commit: the next begin of anybody finds what the files hold.
+    pub(crate) fn leave_log(&mut self, sync: WalSync) {
+        if self.has_log() && !self.is_read_only() && self.try_exclude() == Ok(true) {
+            let _ = self.close_log(sync);
+        }
+        self.drop_log();
+        // Whoever comes later relies on this lock while the log is open, so it goes after that.
+        let _ = self.fall_back_to(LockLevel::Unlocked);
     }
 
     /// Ends the transaction on the log, copies every committed page of it into the file, and deletes the log, where one
-    /// is open. The lock stays as it is. After an error the log is not open any more, unless that is
+    /// is open. It needs the exclusive lock, which stays. After an error the log is not open any more, unless that is
     /// `PagerError::DatabaseMoved`, and no commit is lost.
     pub(crate) fn close_log(&mut self, sync: WalSync) -> Result<(), PagerError> {
         if !self.has_log() {

@@ -6,6 +6,16 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
 
 ### Breaking changes
 
+- let readers go on while a writer commits (#77)
+  - A database in WAL mode does not belong to one pager any more. Others read and write it meanwhile, unless
+    `PagerSettings::keeps_lock` is on, and the index of its log is the file `-shm` beside it.
+  - `PagerError` has the new variants `Recovering`, `Stale`, and `Protocol`. `Stale` answers `Pager::begin_write` in a
+    transaction that reads, where another one committed since that began: end it and begin again.
+  - `Pager::convert_to` out of WAL mode is `PagerError::Busy` at once while another one has the database open in that
+    mode, also without a transaction. On a pager that only reads it is `PagerError::ReadOnly` for each mode.
+  - `PagerError::WalNeedsWrite` is only for a pager that may not write the index of the log, where nobody has finished
+    that.
+  - The drop of a pager leaves the log where another one still has it.
 - share the log between connections (#76)
   - `WalFault` has the new variant `DamagedIndex`.
   - The automatic checkpoint of `PagerSettings::auto_checkpoint_frames` runs at the end of the transaction that
@@ -24,6 +34,13 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
 
 ### Features
 
+- let readers go on while a writer commits (#77)
+  - Any number of pagers and of programs with the C library use a database in WAL mode at the same time. Each
+    transaction reads what was committed at its begin.
+  - A pager of `OpenMode::ReadOnly` reads a database in WAL mode.
+  - `Pager::checkpoint` waits for the transactions of others by the `Waiting` of the pager in the modes above
+    `CheckpointMode::Passive`.
+  - `PagerError::is_busy` tells whether a transaction that begins anew may succeed.
 - exchange all pages, and tell what a connection asks of them (#59)
   - `PageCopy` puts all pages of one database in place of those of another one, in steps, for VACUUM and an online
     backup. Until the commit a rollback or a crash leaves the old database.

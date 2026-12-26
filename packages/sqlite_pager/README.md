@@ -3,9 +3,9 @@
 The pager under the port of [SQLite](https://sqlite.org) to Rattle: a database file as numbered pages, read through a
 cache and changed in transactions with savepoints. It writes the rollback journal of SQLite, recovers from the one a
 crash left, and takes the locks of SQLite, so a program with the C library can use the file at the same time. A database
-in WAL mode goes through the write-ahead log of [`rattlebell__sqlite_wal`](../sqlite_wal/README.md), and belongs to the
-pager alone meanwhile. What a page holds is up to the layers above, but for the database header. Every fault is an
-`Err`, never a panic, and no error holds a path or content.
+in WAL mode goes through the write-ahead log of [`rattlebell__sqlite_wal`](../sqlite_wal/README.md), which all who use
+the database share: they read on while one of them writes. What a page holds is up to the layers above, but for the
+database header. Every fault is an `Err`, never a panic, and no error holds a path or content.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 
@@ -45,8 +45,8 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
 ## API
 
 - `Pager`, one open database. `Pager::open(vfs: SharedVfs, path, options: PagerOptions)` looks at no content yet. It
-  holds an open file, so it has no comparison and no `Debug`. Dropping it rolls back what is open, and in WAL mode
-  copies the log into the database and deletes it.
+  holds an open file, so it has no comparison and no `Debug`. Dropping it rolls back what is open. In WAL mode the last
+  pager or program that lets go of the database also copies the log into it, and deletes the log with its index.
   - `Pager::open_temporary(vfs, settings: PagerSettings)` gives an empty database over `Vfs::open_temporary`, a file
     that no path names and that goes with the pager.
   - Transactions: `begin_read`, `begin_write(WriteIntent)`, `commit`, `rollback`, `end_read`, and `transaction`, which
@@ -59,8 +59,9 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
   - The database header: `create_database(&NewDatabase)`, `header`, and `update_header(change)` for the fields that
     belong to the layers above. The pager keeps the change counter and the page count.
   - WAL mode: `convert_to(FormatVersion)` puts the database into it with `WriteAheadLog`, or back with
-    `RollbackJournal`. `checkpoint(CheckpointMode) -> Result<Option<CheckpointOutcome>, PagerError>` copies the log into
-    the database, with `None` for one that is not in WAL mode. Both need that no transaction is open.
+    `RollbackJournal`, for which nobody else may have it open. `checkpoint(CheckpointMode) ->
+    Result<Option<CheckpointOutcome>, PagerError>` copies the log into the database, as far as the transactions of
+    others let it, with `None` for a database that is not in WAL mode. Both need that no transaction is open.
   - `settings`, and `change_settings(change)`, whose journal mode, `synchronous`, and `auto_checkpoint_frames` hold from
     the next write transaction on where the open one has changed a page.
   - `set_waiting(Waiting)`: how each later call waits for the lock of another program. A new pager does not wait.
@@ -91,10 +92,14 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
   open on, as hit, miss, write, and spill of `sqlite3_db_status` do. The spilled pages are those of the written ones
   that went out before the commit, for want of room in the cache.
 - `JournalMode`: `Delete`, `Truncate`, `Persist`, `Memory`, `Off`. `Synchronous`: `Off`, `Normal`, `Full`, `Extra`.
-- `WriteIntent`: `Reserved` lets others read until the commit, `Exclusive` keeps them out.
+- `WriteIntent`: `Reserved` lets others read until the commit, `Exclusive` keeps them out. In WAL mode both let them read
+  all along.
 - `CheckpointMode`, `CheckpointOutcome`, and `WalFault` are those of `rattlebell__sqlite_wal`.
-- `PagerError`, with `Display`. After `Busy` or `Interrupted` a call can be tried again. After `Vfs` or `Log` in a
-  transaction that writes, only a rollback goes on.
+- `PagerError`, with `Display`. After `Busy` or `Interrupted` a call can be tried again. After `Vfs`, `Log`, or
+  `Protocol` in a transaction that writes, only a rollback goes on. Three come of others in WAL mode: `Recovering` where
+  one recovers the log for longer than the wait, `Stale` where one committed since the transaction that reads began,
+  which then cannot write, and `Protocol` where they left no moment to begin in many tries. `is_busy` tells whether a
+  transaction that begins anew may succeed, which holds for `Busy`, `Recovering`, and `Stale`.
 - `PageImage` is `Arc<Vec<u8>>`, so a page that was read stays as it was when the page changes.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for `Pager` and for `Patience` and `Waiting`, which may
@@ -102,12 +107,18 @@ hold a closure and have neither a comparison nor a `Debug`.
 
 ## Assumptions and limits
 
-- **A database in WAL mode belongs to one pager.** It keeps the index of its log in memory of its own, as SQLite does
-  under `PRAGMA locking_mode = EXCLUSIVE`. So the pager holds the exclusive lock from its first transaction on, also
-  between transactions, until it is dropped or the database leaves WAL mode. Every other pager and every program with
-  the C library is refused as busy meanwhile, and never reads a state that this log alone knows.
-- **A pager that only reads refuses WAL mode** with `PagerError::WalNeedsWrite`. It cannot take the exclusive lock, and
-  a shared one would not keep another program from a checkpoint under it.
+- **In WAL mode one writes at a time, and all others read on.** Pagers and programs with the C library share the log
+  through its index, the file `-shm` beside the database. A transaction reads what was committed at its begin until it
+  ends. One that would write after another one committed is `PagerError::Stale`: end it and begin again.
+- **A long transaction that reads lets the log grow.** No checkpoint copies a commit that came after its begin, and the
+  log starts anew only once nobody reads from it.
+- **From its first transaction on, a pager keeps a shared lock on a database in WAL mode**, until it is dropped. So
+  nobody can take the database out of WAL mode meanwhile, and `convert_to` answers `PagerError::Busy` at once where
+  another one has it.
+- A pager that only reads can use WAL mode. Where it may write the files of the log, it creates them and recovers the
+  log as any other. Where it may not, it needs that both are there, and is `PagerError::WalNeedsWrite` where somebody
+  has begun the index of the log, but not finished it. It copies nothing and deletes nothing, so the log stays behind
+  it.
 - A log with content opens WAL mode whatever the header of the database says, as in SQLite. One beside an empty database
   is deleted before the first page is written.
 - When the log opens, the end of a journal whose file is still there is made durable, or, where `Synchronous` is `Off`
@@ -121,8 +132,9 @@ hold a closure and have neither a comparison nor a `Debug`.
 - An empty database has no header to hold its mode, so `convert_to` answers `PagerError::Empty`: create it first.
 - In WAL mode a commit writes page 1, and counts in it, only where the transaction changed page 1 or the page count.
 - The automatic checkpoint comes at the end of the transaction whose commit made it due, so one that reads on after its
-  commits lets the log grow. The drop of the pager copies the log too. A fault of either is passed over: the log stays
-  with every commit, and the next checkpoint or the next pager goes on from there.
+  commits lets the log grow. The drop of the last pager copies the log too. A fault of either is passed over: the log
+  stays with every commit, and the next checkpoint or the next pager goes on from there. Where the last two are dropped
+  at the same moment, each may take the other for one that stays, and then the log is left too, as in SQLite.
 - With `Synchronous::Normal` a power loss may take back the newest commits in WAL mode, each as a whole, back to the
   last checkpoint. A change of the mode goes over the rollback journal with one sync for its records and their count, so
   there it relies on a device that writes in order, as every transaction over a journal does at that level.
@@ -132,6 +144,11 @@ hold a closure and have neither a comparison nor a `Debug`.
   reserved one, which lets others read. A begin that fails gives back what it took, but not what an earlier transaction
   left: two pagers that each keep a shared lock both read, and neither commits a change. The journal ends as its mode
   says, where SQLite only clears its header in this mode.
+- With `keeps_lock` a database in WAL mode belongs to the pager alone. Its first transaction takes the exclusive lock,
+  and the index of the log stays in memory, with no file `-shm`. A pager that has shared the log until then takes that
+  lock with its next transaction that writes, and is `PagerError::Busy` while another one has the database. Once the
+  setting is off, the end of the next transaction lets others in. A pager that only reads cannot take the lock, and
+  shares the log all the same.
 - The limit of pages is raised to the pages the database has, at each begin and where it is set within a transaction,
   and stays there once the database shrinks. So `settings` tells the number that `PRAGMA max_page_count` answers.
 - A database without a path has nothing beside its file and nothing that outlives a crash: every journal mode but `Off`
@@ -181,7 +198,7 @@ hold a closure and have neither a comparison nor a `Debug`.
 - `max_page_count` of the target holds for a copy too: a source with more pages is `PagerError::Full`.
 - A write of a page is assumed to leave its neighbours whole on a power loss, as the README of `sqlite_vfs` says.
   Where a sector is larger than a page, the neighbours are not journaled.
-- A pager is for one thread at a time. Two pagers on one file lock each other out, also in one process.
+- A pager is for one thread at a time. Two pagers on one file see each other as two programs do, also in one process.
 
 ## License
 

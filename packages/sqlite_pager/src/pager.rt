@@ -21,7 +21,8 @@ use crate::page_store::PageStore;
 use crate::waiting::{LockDelay, Waiting};
 use crate::write_transaction::{AtomicCommit, WriteTransaction};
 
-/// Which lock a write transaction takes at its begin.
+/// Which lock a write transaction takes at its begin. In WAL mode both are the same: other writers are kept out, and
+/// others read on, also during the commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WriteIntent {
     /// Keeps other writers out and lets others read until the commit.
@@ -33,10 +34,11 @@ pub enum WriteIntent {
 /// Which transaction is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TransactionState {
-    /// None, so the pager holds no lock, but for the exclusive one it keeps in WAL mode and those that stay with
-    /// `PagerSettings::keeps_lock`.
+    /// None, so the pager holds no lock, but for the shared one it keeps in WAL mode, which is in the way of no
+    /// transaction, and those that stay with `PagerSettings::keeps_lock`.
     None,
-    /// One that reads: no other program changes the database until its end.
+    /// One that reads: the database stays for it what it was at the begin. In WAL mode others commit meanwhile, else
+    /// nobody does until its end.
     Read,
     /// One that writes, which also reads its own changes.
     Write,
@@ -52,9 +54,11 @@ enum Transaction {
 /// A database file as numbered pages, read and changed in transactions. It holds an open file, so it has no comparison.
 /// Dropping it rolls back a transaction that is open.
 ///
-/// In WAL mode it holds the exclusive lock from the first transaction on until it is dropped or leaves that mode, so
-/// every other program is refused meanwhile. The drop copies the log into the database and deletes it; where that
-/// fails, the log stays for the next program, with every commit.
+/// In WAL mode any number of pagers and of programs with the C library share a database: each transaction reads what was
+/// committed at its begin, while one at a time writes. From its first transaction on a pager keeps the log open and holds
+/// a shared lock on the database, until it is dropped, so nobody can take the database out of WAL mode meanwhile. The
+/// last one that is dropped copies the log into the database and deletes it with its index. Any other, or one where that
+/// fails, leaves both files, with every commit.
 ///
 /// The first 100 bytes of page 1, the database header, belong to the pager: a caller changes them through
 /// `create_database` and `update_header` alone.
@@ -136,8 +140,9 @@ impl Pager {
         }
     }
 
-    /// The committed frames of the write-ahead log, also those a checkpoint has copied, or `None` while no log is open:
-    /// outside of WAL mode, and in it before the first transaction.
+    /// The committed frames of the write-ahead log as the last transaction or checkpoint of this pager saw it, also those
+    /// a checkpoint has copied, or `None` while no log is open: outside of WAL mode, and in it before the first
+    /// transaction.
     pub fn log_frame_count(&self) -> Option<u32> {
         self.pages.file.log_frame_count()
     }
@@ -170,8 +175,10 @@ impl Pager {
     /// Begins a transaction that reads, after the recovery from a journal a crash left. It checks the header of the
     /// database. With a transaction open it changes nothing; after an error none is open.
     ///
-    /// The first one on a database in WAL mode takes the exclusive lock and opens the log, with the recovery it needs,
-    /// so it is `PagerError::WalNeedsWrite` for a pager that only reads.
+    /// The first one on a database in WAL mode opens the log, with the recovery it needs. No writer is in the way of one
+    /// that reads there, but a recovery of another program is, as `PagerError::Recovering`. A pager that only reads may
+    /// do so too. It is `PagerError::WalNeedsWrite` only where it may not write the index of the log either and nobody
+    /// who may has prepared that. With `PagerSettings::keeps_lock` the first one takes the exclusive lock.
     pub fn begin_read(&mut self) -> Result<(), PagerError> {
         match &self.transaction {
             Transaction::None => self.begin(None),
@@ -182,7 +189,9 @@ impl Pager {
 
     /// Begins a transaction that writes, and one that reads where none is open. With one that writes open, it changes
     /// at most the lock. An error leaves the transaction as it was; while one that reads is open, a lock of another
-    /// writer is `PagerError::Busy` at once, since that writer may wait for this reader.
+    /// writer is `PagerError::Busy` at once, since that writer may wait for this reader. In WAL mode it is
+    /// `PagerError::Stale` where another one committed since that began: no wait helps then, only `end_read` and another
+    /// begin.
     pub fn begin_write(&mut self, intent: WriteIntent) -> Result<(), PagerError> {
         if self.pages.file.is_read_only() {
             return Err(PagerError::ReadOnly);
@@ -200,6 +209,8 @@ impl Pager {
             }
             Transaction::Write(_) => self.write_with(|_, pages| match intent {
                 WriteIntent::Reserved => Ok(()),
+                // Whoever writes to the log lets others read all along.
+                WriteIntent::Exclusive if pages.file.has_log() => Ok(()),
                 WriteIntent::Exclusive => pages.file.wait_for_exclusive(&mut delay),
             }),
         }
@@ -237,8 +248,9 @@ impl Pager {
         answer.and(left)
     }
 
-    /// Ends the transaction that reads, and gives up every lock outside of WAL mode, unless the settings keep it. A
-    /// write transaction is rolled back first.
+    /// Ends the transaction that reads, and gives up its locks, unless the settings keep them. A write transaction is
+    /// rolled back first. In WAL mode it runs the automatic checkpoint where a commit of the transaction made that due,
+    /// as far as the others who read let it.
     pub fn end_read(&mut self) -> Result<(), PagerError> {
         let answer = self.rollback();
         match self.transaction {
@@ -319,38 +331,59 @@ impl Pager {
     }
 
     /// Puts the database into WAL mode, or back to the rollback journal, for every program that opens it from now on.
-    /// It waits for the locks of others as a transaction does. After an error the database is in one of the two modes,
-    /// and whole. An empty database is `PagerError::Empty`, since it has no header to hold the mode: create it first.
-    /// WAL mode on one without a path is `PagerError::WalNeedsPath`.
+    /// After an error the database is in one of the two modes, and whole. An empty database is `PagerError::Empty`, since
+    /// it has no header to hold the mode: create it first. WAL mode on one without a path is `PagerError::WalNeedsPath`.
+    ///
+    /// Into WAL mode it waits for the locks of others as a transaction does. Out of it nobody else may have the database
+    /// open in WAL mode, also without a transaction, which no wait of a moment ends: that is `PagerError::Busy` at once.
     pub fn convert_to(&mut self, version: FormatVersion) -> Result<(), PagerError> {
         self.require_no_transaction()?;
         if self.pages.file.is_temporary() && version == FormatVersion::WriteAheadLog {
             return Err(PagerError::WalNeedsPath);
         }
-        self.begin_write(WriteIntent::Reserved)?;
+        if self.pages.file.is_read_only() {
+            return Err(PagerError::ReadOnly);
+        }
         let answer = self.convert(version);
         answer.and(self.end_read())
     }
 
     /// Copies the pages of the write-ahead log into the database, or gives `None` where that is not in WAL mode. It
     /// needs that no transaction is open.
+    ///
+    /// `CheckpointMode::Passive` copies what the transactions of others allow. The modes above it wait for those, and
+    /// where the wait is over `CheckpointOutcome::is_busy` says so. `PagerError::Busy` means that another program runs a
+    /// checkpoint. A pager that only reads can ask with `CheckpointMode::Noop` alone.
     pub fn checkpoint(&mut self, mode: CheckpointMode) -> Result<Option<CheckpointOutcome>, PagerError> {
         self.require_no_transaction()?;
-        // The begin opens the log, and a transaction on it would keep the log from starting anew.
+        // The begin opens the log, and judges whether it is that of the database.
         self.begin_read()?;
-        self.end_read()?;
         let sync = self.pages.settings.log_sync();
-        self.pages.file.checkpoint(mode, sync)
+        let answer = self.pages.file.checkpoint(mode, sync, &mut self.new_delay());
+        let left = self.end_read();
+        let outcome = answer?;
+        left?;
+        Ok(outcome)
     }
 
-    /// Changes the mode in the transaction that is open and has changed nothing yet. The change itself always goes over
-    /// the rollback journal, as `OP_JournalMode` of `vdbe.c` has it, so that a crash leaves one of the two modes.
+    /// Changes the mode from no transaction, and leaves one open. The change itself always goes over the rollback
+    /// journal, as `OP_JournalMode` of `vdbe.c` has it, so that a crash leaves one of the two modes.
     fn convert(&mut self, version: FormatVersion) -> Result<(), PagerError> {
-        let Some(header) = self.header()? else { return Err(PagerError::Empty) };
-        if is_converted(&header, self.pages.file.has_log(), version) {
+        self.begin_read()?;
+        if self.is_converted(version)? {
             return Ok(());
         }
-        self.pages.close_log()?;
+        if !self.pages.file.has_log() {
+            // The wait for the lock needs a begin from no lock, and another program may change the mode in between.
+            self.end_read()?;
+            self.begin_write(WriteIntent::Reserved)?;
+            if self.is_converted(version)? {
+                return Ok(());
+            }
+        }
+        if self.pages.file.has_log() {
+            self.close_log_alone()?;
+        }
         self.transaction = Transaction::Write(self.new_writer()?);
         self.write_with(|writer, pages| {
             writer.change_header(pages, |header| {
@@ -359,6 +392,24 @@ impl Pager {
             })
         })?;
         self.commit()
+    }
+
+    /// Whether the database is in the mode of `version` in full, asked in a transaction.
+    fn is_converted(&mut self, version: FormatVersion) -> Result<bool, PagerError> {
+        let Some(header) = self.header()? else { return Err(PagerError::Empty) };
+        Ok(is_converted(&header, self.pages.file.has_log(), version))
+    }
+
+    /// Closes the log in the transaction that is open, which goes on over the file, or gives `PagerError::Busy` at once
+    /// where another program has the log. The right to write comes first and holds until the exclusive lock is there, so
+    /// that nobody commits to the log in between.
+    fn close_log_alone(&mut self) -> Result<(), PagerError> {
+        self.begin_write(WriteIntent::Reserved).map_err(PagerError::of_new_transaction)?;
+        if !self.pages.file.try_exclude()? {
+            return Err(PagerError::Busy);
+        }
+        self.transaction = Transaction::Read;
+        self.pages.close_log()
     }
 
     /// What tells whether a page changes from here on, as long as a transaction is open.
@@ -388,9 +439,9 @@ impl Pager {
         answer
     }
 
-    /// Begins from no transaction and no lock, and waits for the locks of others as `sqlite3BtreeBeginTrans` of
-    /// `btree.c` does: it gives up every lock the try took before it sleeps, so that no two programs wait for each
-    /// other, unless each keeps one from an earlier transaction.
+    /// Begins from no transaction, and waits for the locks of others as `sqlite3BtreeBeginTrans` of `btree.c` does: it
+    /// gives up every lock the try took before it sleeps, but for the shared one of an open log, so that no two programs
+    /// wait for each other, unless each keeps one from an earlier transaction.
     fn begin(&mut self, intent: Option<WriteIntent>) -> Result<(), PagerError> {
         let mut delay = self.new_delay();
         let kept = self.pages.lock_to_keep();
@@ -398,10 +449,10 @@ impl Pager {
             let Err(error) = self.try_begin(intent, &mut delay) else { return Ok(()) };
             // The first error counts; what stays locked is given up with the next try or with the file.
             let _ = self.leave_with(kept);
-            if error != PagerError::Busy {
+            if !error.is_busy() {
                 return Err(error);
             }
-            self.pages.file.pause(&mut delay)?;
+            self.pages.file.pause(&mut delay, error.of_new_transaction())?;
         }
     }
 
@@ -421,14 +472,14 @@ impl Pager {
         if self.header()?.is_some_and(|header| !is_writable(&header)) {
             return Err(PagerError::ReadOnly);
         }
-        if !self.pages.file.try_reserve()? {
-            return Err(PagerError::Busy);
+        // It comes before the locks, so that no fault of it leaves the right to write with a transaction that reads.
+        let writer = self.new_writer()?;
+        let PageStore { file, settings, .. } = &mut self.pages;
+        file.try_begin_write(settings.keeps_lock)?;
+        if intent == WriteIntent::Exclusive && !file.has_log() {
+            file.wait_for_exclusive(delay)?;
         }
-        match intent {
-            WriteIntent::Reserved => {}
-            WriteIntent::Exclusive => self.pages.file.wait_for_exclusive(delay)?,
-        }
-        self.transaction = Transaction::Write(self.new_writer()?);
+        self.transaction = Transaction::Write(writer);
         Ok(())
     }
 
@@ -480,6 +531,6 @@ impl Pager {
 impl Drop for Pager {
     fn drop(&mut self) {
         let _ = self.end_read();
-        let _ = self.pages.close_log();
+        self.pages.file.leave_log(self.pages.settings.log_sync());
     }
 }

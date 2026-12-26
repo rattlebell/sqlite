@@ -309,9 +309,11 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   transaction is rolled back, as after any other interrupted write.
 - A commit that fails on the file system may stand all the same, as in SQLite: the answer is that fault, and the next
   statement finds all changes of the transaction or none.
-- A database in WAL mode runs every program as another one does, and belongs to this one connection, as the README of
-  [`rattlebell__sqlite_pager`](../sqlite_pager/README.md) says. No instruction changes the mode or copies the log:
-  `Btree::convert_to` and `Btree::checkpoint` do, in a job of `Machine::with_trees`.
+- A database in WAL mode runs every program as another one does, and others use it meanwhile, as the README of
+  [`rattlebell__sqlite_pager`](../sqlite_pager/README.md) says. A statement that would write in a transaction that began
+  before the last commit of another one is `VmError::Btree` with `PagerError::Stale`, and no wait helps: end the
+  transaction and begin again. No instruction changes the mode or copies the log: `Btree::convert_to` and
+  `Btree::checkpoint` do, in a job of `Machine::with_trees`.
 
 ## Hooks, counters, and what stops a run
 

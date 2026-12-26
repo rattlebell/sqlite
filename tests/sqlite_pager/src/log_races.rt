@@ -1,0 +1,563 @@
+//! Pagers that come in each other's way over one write-ahead log: another one between any two calls of a transaction, a
+//! checkpoint, a close, and a change of the mode; pagers that take turns call by call; and threads over a real file.
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
+use rattlebell__sqlite_format::FormatVersion;
+use rattlebell__sqlite_pager::{
+    CacheLimit, CheckpointMode, Pager, PagerError, PagerOptions, PagerSettings, Synchronous, WriteIntent,
+};
+use rattlebell__sqlite_vfs::{LinuxVfs, MemoryVfs, OpenMode, SharedVfs, Vfs};
+use sqlite_test_support::files::with_folder;
+use sqlite_test_support::logs::CHECKPOINT_MODES;
+use sqlite_test_support::pages::page;
+use sqlite_test_support::transfers::{Bank, Busy, Transfers};
+use sqlite_test_support::turns::{take_turns, Part, Player};
+use sqlite_test_support::watched_vfs::{interrupt_every_call, WatchedVfs};
+
+use super::support::{
+    crash_of_program, has_file, marks, new_database, numbered_database_in, open_with, stored_marks, try_fill,
+    CommitMode, DATABASE, SHM, WAL,
+};
+
+pub fn run() {
+    check_every_interlude();
+    check_turns();
+    check_threads();
+}
+
+/// What was committed, from the first state on, each as the marks of its pages.
+#[derive(Clone)]
+struct History(Arc<Mutex<States>>);
+
+struct States {
+    committed: Vec<Vec<u8>>,
+    /// The state of a commit that has not answered yet. It counts as committed from the moment somebody reads it.
+    pending: Option<Vec<u8>>,
+}
+
+impl States {
+    fn note_read(&mut self, found: &[u8]) {
+        if self.pending.as_deref() == Some(found) {
+            self.committed.extend(self.pending.take());
+        }
+    }
+}
+
+impl History {
+    fn new(first: Vec<u8>) -> History {
+        History(Arc::new(Mutex::new(States { committed: vec![first], pending: None })))
+    }
+
+    fn last(&self) -> Vec<u8> {
+        self.0.lock().unwrap().committed.last().unwrap().clone()
+    }
+
+    fn len(&self) -> usize {
+        self.0.lock().unwrap().committed.len()
+    }
+
+    /// Holds that `found` is one of the states from the index `first` on, and gives which.
+    fn find(&self, first: usize, found: &[u8]) -> usize {
+        let mut states = self.0.lock().unwrap();
+        states.note_read(found);
+        let states = &states.committed[first..];
+        let place = states.iter().position(|state| state == found);
+        first + place.unwrap_or_else(|| panic!("{:?} is none of {:?}", found, states))
+    }
+
+    fn commit(&self, pager: &mut Pager, state: Vec<u8>) -> Result<(), PagerError> {
+        let before = self.0.lock().unwrap().pending.replace(state.clone());
+        assert_eq!(before, None, "one commits at a time");
+        let answer = pager.commit();
+        let mut states = self.0.lock().unwrap();
+        if answer.is_ok() {
+            states.note_read(&state);
+        } else {
+            assert_eq!(states.pending.take(), Some(state), "nobody reads a commit that fails");
+        }
+        answer
+    }
+
+    /// Commits the next state on the last one, which the transaction has to see: one more on the pages 2 to 4, and
+    /// `page_count` pages in all, those behind the fourth with the count of the commit too.
+    fn commit_next(&self, pager: &mut Pager, page_count: usize) -> Result<(), PagerError> {
+        pager.begin_write(WriteIntent::Reserved)?;
+        self.commit_begun(pager, page_count)
+    }
+
+    fn commit_begun(&self, pager: &mut Pager, page_count: usize) -> Result<(), PagerError> {
+        let mut state = marks(pager);
+        self.0.lock().unwrap().note_read(&state);
+        assert_eq!(state, self.last(), "a transaction that writes sees the last commit");
+        let count = state[1] + 1;
+        while state.len() < page_count {
+            pager.append_page()?;
+            state.push(0);
+        }
+        if state.len() > page_count {
+            pager.truncate_image(page(page_count as u32))?;
+            state.truncate(page_count);
+        }
+        for number in 2..=page_count {
+            try_fill(pager, number as u32, count)?;
+            state[number - 1] = count;
+        }
+        self.commit(pager, state)
+    }
+}
+
+/// What the pager does that another one interrupts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Work {
+    Read,
+    Write,
+    /// From a transaction that reads.
+    ReadThenWrite,
+    Checkpoint(CheckpointMode),
+    ConvertTo(FormatVersion),
+    Drop,
+}
+
+/// What another program does in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Interlude {
+    /// It opens the database, commits, and drops, as the last one where the other has no log open.
+    Commit,
+    /// One that has the log open commits a larger database, copies it, and cuts the log.
+    CommitAndCopy,
+    /// The same once more, with a smaller database that starts the log anew.
+    StartAnew,
+    /// It changes the mode, commits in the new one, and leaves the database there.
+    ChangeMode,
+    /// It opens the database and drops, as the last one where the other has no log open.
+    ComeAndGo,
+}
+
+const WORKS: [Work; 9] = [
+    Work::Read,
+    Work::Write,
+    Work::ReadThenWrite,
+    Work::Checkpoint(CheckpointMode::Passive),
+    Work::Checkpoint(CheckpointMode::Full),
+    Work::Checkpoint(CheckpointMode::Truncate),
+    Work::ConvertTo(FormatVersion::RollbackJournal),
+    Work::ConvertTo(FormatVersion::WriteAheadLog),
+    Work::Drop,
+];
+
+const INTERLUDES: [Interlude; 5] = [
+    Interlude::Commit,
+    Interlude::CommitAndCopy,
+    Interlude::StartAnew,
+    Interlude::ChangeMode,
+    Interlude::ComeAndGo,
+];
+
+/// Whether `answer` is one SQLite gives beside another program that does its work at once. Only somebody who stands
+/// still in the middle of a call keeps another one from any begin for as long as `PagerError::Protocol` takes, as each
+/// of the interludes finds it.
+fn is_answer(answer: Result<(), PagerError>, is_interlude: bool) -> bool {
+    match answer {
+        Ok(()) | Err(PagerError::Busy) => true,
+        Err(PagerError::Recovering | PagerError::Protocol) => is_interlude,
+        Err(_) => false,
+    }
+}
+
+/// What the interlude answered, one after the other.
+type Answers = Arc<Mutex<Vec<Result<(), PagerError>>>>;
+
+/// Makes what `interlude` does over `files`. The pager it stands with, where it has one, is there already.
+fn make_interlude(
+    interlude: Interlude,
+    files: &MemoryVfs,
+    settings: PagerSettings,
+    history: &History,
+    answers: &Answers,
+) -> Box<dyn FnOnce() + Send> {
+    let open = {
+        let files = files.clone();
+        move || open_with(files.clone(), OpenMode::ReadWrite, settings)
+    };
+    let (history, answers) = (history.clone(), answers.clone());
+    let note = move |answer: Result<(), PagerError>| {
+        answers.lock().unwrap().push(answer);
+        answer.is_ok()
+    };
+    match interlude {
+        Interlude::Commit => Box::new(move || {
+            note(history.commit_next(&mut open(), 4));
+        }),
+        Interlude::CommitAndCopy | Interlude::StartAnew => {
+            let mut standing = open();
+            standing.begin_read().unwrap();
+            standing.end_read().unwrap();
+            Box::new(move || {
+                let page_counts: &[usize] = if interlude == Interlude::StartAnew { &[7, 3] } else { &[7] };
+                for page_count in page_counts {
+                    // A commit over the journal that a reader refuses stays open until this end.
+                    let answer = history.commit_next(&mut standing, *page_count);
+                    standing.end_read().unwrap();
+                    if note(answer) {
+                        note(standing.checkpoint(CheckpointMode::Truncate).map(|_| ()));
+                    }
+                }
+            })
+        }
+        Interlude::ChangeMode => Box::new(move || {
+            let mut pager = open();
+            let wants_log = !has_log(&mut pager);
+            let version = if wants_log { FormatVersion::WriteAheadLog } else { FormatVersion::RollbackJournal };
+            if note(pager.convert_to(version)) {
+                note(history.commit_next(&mut pager, 5));
+            }
+        }),
+        Interlude::ComeAndGo => Box::new(move || {
+            let mut pager = open();
+            if note(pager.begin_read()) {
+                history.find(0, &marks(&mut pager));
+            }
+        }),
+    }
+}
+
+/// Whether the database is in WAL mode, as a transaction finds it. One that cannot begin says yes.
+fn has_log(pager: &mut Pager) -> bool {
+    let answer = pager.begin_read();
+    let has_log = answer.is_err() || pager.log_frame_count().is_some();
+    pager.end_read().unwrap();
+    has_log
+}
+
+/// The files the runs start on: a log that a crash left, no log, and a database over the journal.
+fn starts() -> [MemoryVfs; 3] {
+    let crashed = numbered_database_in(CommitMode::Log, 512, 4);
+    let mut pager = open_with(crashed.clone(), OpenMode::ReadWrite, PagerSettings::default());
+    pager.begin_write(WriteIntent::Reserved).unwrap();
+    try_fill(&mut pager, 2, 2).unwrap();
+    try_fill(&mut pager, 3, 2).unwrap();
+    try_fill(&mut pager, 4, 2).unwrap();
+    pager.commit().unwrap();
+    let journaled = numbered_database_in(CommitMode::Journal(PagerSettings::default().journal_mode), 512, 4);
+    [crash_of_program(&crashed), numbered_database_in(CommitMode::Log, 512, 4), journaled]
+}
+
+/// Another program right before each call of the file system in turn. Each answer is one that SQLite could give, each
+/// snapshot is a commit that was the last one at some time of its begin, no commit is lost, and what comes behind finds
+/// the last one, whatever the pager kept in its cache.
+fn check_every_interlude() {
+    let mut answered = BTreeSet::new();
+    let mut calls = 0;
+    for (start, files) in starts().into_iter().enumerate() {
+        for work in WORKS {
+            for interlude in INTERLUDES {
+                for is_warm in [false, true] {
+                    // Without a checkpoint the pages come from the log, and with a cache of one page from the files.
+                    let frames = if is_warm { 2 } else { 0 };
+                    let settings = PagerSettings {
+                        cache_limit: CacheLimit::Pages(if start == 0 { 500 } else { 1 }),
+                        auto_checkpoint_frames: frames,
+                        ..PagerSettings::default()
+                    };
+                    calls += interrupt_every_call(|call| {
+                        let run = Run { start, files: &files, settings, work, interlude, is_warm };
+                        run.interrupt_at(call, &mut answered)
+                    });
+                }
+            }
+        }
+    }
+    assert!(calls > 5000, "{}", calls);
+    // The races that a pager has to tell its caller of, and those that it settles.
+    for (work, answer) in [
+        (Work::Read, Ok(())),
+        (Work::Write, Err(PagerError::Busy)),
+        (Work::Write, Ok(())),
+        (Work::ReadThenWrite, Err(PagerError::Stale)),
+        (Work::ReadThenWrite, Ok(())),
+        (Work::ConvertTo(FormatVersion::RollbackJournal), Err(PagerError::Busy)),
+        (Work::ConvertTo(FormatVersion::RollbackJournal), Ok(())),
+        (Work::ConvertTo(FormatVersion::WriteAheadLog), Ok(())),
+    ] {
+        assert!(answered.contains(&(format!("{:?}", work), answer)), "{:?}", (work, answer));
+    }
+}
+
+struct Run<'a> {
+    /// The number of `files` among the starts.
+    start: usize,
+    files: &'a MemoryVfs,
+    settings: PagerSettings,
+    work: Work,
+    interlude: Interlude,
+    /// Whether the pager did a transaction before, so that it has the log open and pages in its cache.
+    is_warm: bool,
+}
+
+impl Run<'_> {
+    /// Runs the work with the interlude before the call of the number `call`, notes its answer, and says whether the
+    /// call was reached.
+    fn interrupt_at(&self, call: usize, answered: &mut BTreeSet<(String, Result<(), PagerError>)>) -> bool {
+        let files = crash_of_program(self.files);
+        let history = History::new(stored_marks(&crash_of_program(self.files)));
+        // All pages but the first one get the same mark, which counts the commits.
+        let mut opener = open_with(files.clone(), OpenMode::ReadWrite, self.settings);
+        history.commit_next(&mut opener, 4).unwrap();
+        opener.end_read().unwrap();
+
+        let vfs = WatchedVfs::new(files.clone());
+        let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, self.settings);
+        if self.is_warm {
+            history.commit_next(&mut pager, 4).unwrap();
+            pager.end_read().unwrap();
+        }
+        let answers = Answers::default();
+        let act = make_interlude(self.interlude, &files, self.settings, &history, &answers);
+        drop(opener);
+        vfs.interrupt(vec![(call, act)]);
+
+        let context = format!("{:?}", (self.start, self.work, self.interlude, self.is_warm, call));
+        let mut kept = Some(pager);
+        let answer = self.work(&mut kept, &history, &context);
+        answered.insert((format!("{:?}", self.work), answer));
+        let answers = std::mem::take(&mut *answers.lock().unwrap());
+        assert!(answers.iter().all(|answer| is_answer(*answer, true)), "{}: {:?}", context, answers);
+
+        // The pager itself, or the next one, finds the last commit, commits another one, and closes the log.
+        vfs.interrupt(Vec::new());
+        let mut pager =
+            kept.unwrap_or_else(|| open_with(files.clone(), OpenMode::ReadWrite, self.settings));
+        pager.begin_read().unwrap();
+        assert_eq!(marks(&mut pager), history.last(), "{}", context);
+        pager.end_read().unwrap();
+        history.commit_next(&mut pager, 4).unwrap();
+        pager.end_read().unwrap();
+        assert_eq!(stored_marks(&files), history.last(), "{}", context);
+        assert_eq!(stored_marks(&crash_of_program(&files)), history.last(), "{}", context);
+        drop(pager);
+        assert_eq!(stored_marks(&files), history.last(), "{}", context);
+        assert!(!has_file(&files, WAL) && !has_file(&files, SHM), "{}", context);
+        !answers.is_empty()
+    }
+
+    fn work(&self, kept: &mut Option<Pager>, history: &History, context: &str) -> Result<(), PagerError> {
+        let Some(pager) = kept else { return Ok(()) };
+        let first = history.len() - 1;
+        let answer = match self.work {
+            Work::Read => pager.begin_read().map(|()| {
+                let found = marks(pager);
+                history.find(first, &found);
+                assert_eq!(marks(pager), found, "{}", context);
+            }),
+            Work::Write => history.commit_next(pager, 4),
+            Work::ReadThenWrite => pager.begin_read().and_then(|()| {
+                let place = history.find(first, &marks(pager));
+                let answer = pager.begin_write(WriteIntent::Reserved);
+                if answer == Err(PagerError::Stale) {
+                    assert!(place + 1 < history.len(), "{}", context);
+                    assert_eq!(history.find(place, &marks(pager)), place, "{}", context);
+                    return answer;
+                }
+                answer.and_then(|()| history.commit_begun(pager, 4))
+            }),
+            Work::Checkpoint(mode) => pager.checkpoint(mode).map(|_| ()),
+            Work::ConvertTo(version) => pager.convert_to(version),
+            Work::Drop => {
+                *kept = None;
+                return Ok(());
+            }
+        };
+        let is_stale = self.work == Work::ReadThenWrite && answer == Err(PagerError::Stale);
+        assert!(is_answer(answer, false) || is_stale, "{}: {:?}", context, answer);
+        pager.end_read().unwrap();
+        answer
+    }
+}
+
+const PAGE_SIZE: usize = 512;
+/// How many amounts stand in each page behind the first one.
+const AMOUNTS_IN_PAGE: usize = 4;
+const FIRST_AMOUNT: i64 = 100;
+
+/// Amounts of 8 bytes, a few in each page, so that a snapshot has many pages and a move changes one or two of them.
+struct PagedBank {
+    pager: Pager,
+    row_count: usize,
+    calls: usize,
+}
+
+fn place_of(row: usize) -> (u32, usize) {
+    (2 + (row / AMOUNTS_IN_PAGE) as u32, PAGE_SIZE / AMOUNTS_IN_PAGE * (row % AMOUNTS_IN_PAGE))
+}
+
+/// Whether `error` is one that a connection gets for what others do, after which it can try again.
+fn busy_of(error: PagerError) -> Busy {
+    assert!(error == PagerError::Busy || error == PagerError::Recovering, "{}", error);
+    Busy
+}
+
+impl PagedBank {
+    fn open(vfs: SharedVfs, path: &str, row_count: usize, settings: PagerSettings) -> PagedBank {
+        let pager = Pager::open(vfs, path, PagerOptions { access: OpenMode::ReadWriteCreate, settings }).unwrap();
+        PagedBank { pager, row_count, calls: 0 }
+    }
+
+    /// Makes the database, in WAL mode, with `FIRST_AMOUNT` in every row.
+    fn create(&mut self) -> Result<(), PagerError> {
+        self.pager.begin_write(WriteIntent::Reserved)?;
+        self.pager.create_database(&new_database(PAGE_SIZE as u32))?;
+        for _ in 2..=place_of(self.row_count - 1).0 {
+            self.pager.append_page()?;
+        }
+        for row in 0..self.row_count {
+            self.add(row, FIRST_AMOUNT)?;
+        }
+        self.pager.commit()?;
+        self.pager.end_read()?;
+        self.pager.convert_to(FormatVersion::WriteAheadLog)
+    }
+
+    fn amount(&mut self, row: usize) -> Result<i64, PagerError> {
+        let (number, offset) = place_of(row);
+        let image = self.pager.read(page(number))?;
+        Ok(i64::from_be_bytes(image[offset..offset + 8].try_into().unwrap()))
+    }
+
+    fn add(&mut self, row: usize, amount: i64) -> Result<(), PagerError> {
+        let sum = self.amount(row)? + amount;
+        let (number, offset) = place_of(row);
+        self.pager.write(page(number))?[offset..offset + 8].copy_from_slice(&sum.to_be_bytes());
+        Ok(())
+    }
+
+    fn try_move(&mut self, from: usize, to: usize, amount: i64) -> Result<(), PagerError> {
+        self.pager.begin_write(WriteIntent::Reserved)?;
+        self.add(from, -amount)?;
+        self.add(to, amount)?;
+        self.pager.commit()
+    }
+
+    fn try_sum(&mut self) -> Result<i64, PagerError> {
+        self.pager.begin_read()?;
+        (0..self.row_count).map(|row| self.amount(row)).sum()
+    }
+
+    /// Ends what is open, and runs a checkpoint after some of the calls, of one mode after the other.
+    fn end(&mut self) {
+        self.pager.end_read().unwrap();
+        self.calls += 1;
+        if self.calls % 7 == 0 {
+            let mode = CHECKPOINT_MODES[self.calls / 7 % CHECKPOINT_MODES.len()];
+            if let Err(error) = self.pager.checkpoint(mode) {
+                busy_of(error);
+            }
+        }
+    }
+}
+
+impl Bank for PagedBank {
+    fn move_amount(&mut self, from: usize, to: usize, amount: i64) -> Result<(), Busy> {
+        let answer = self.try_move(from, to, amount);
+        self.end();
+        answer.map_err(busy_of)
+    }
+
+    fn read_sum(&mut self) -> Result<i64, Busy> {
+        let answer = self.try_sum();
+        self.end();
+        answer.map_err(busy_of)
+    }
+}
+
+/// Pagers that take turns call by call: they move amounts, add them up, copy the log, come and go, and one asks for the
+/// other mode now and then. The seed of a run decides all of it.
+fn check_turns() {
+    const ROWS: usize = 12;
+    const SUM: i64 = ROWS as i64 * FIRST_AMOUNT;
+    let mut moves = 0;
+    let mut changes_of_mode = 0;
+    for seed in 0..60 {
+        let files = MemoryVfs::new(seed, 0);
+        let settings = PagerSettings {
+            cache_limit: CacheLimit::Pages([1, 500][seed as usize % 2]),
+            auto_checkpoint_frames: [0, 3][seed as usize / 2 % 2],
+            synchronous: Synchronous::Off,
+            ..PagerSettings::default()
+        };
+        PagedBank::open(Arc::new(files.clone()), DATABASE, ROWS, settings).create().unwrap();
+        let counts = Mutex::new((0, 0));
+        let play = |player: Player, changes_mode: bool| {
+            let vfs: SharedVfs = Arc::new(player.clone());
+            let mut bank = PagedBank::open(vfs.clone(), DATABASE, ROWS, settings);
+            for _ in 0..12 {
+                match player.below(8) {
+                    0..=3 => {
+                        let from = player.below(ROWS);
+                        let to = (from + 1 + player.below(ROWS - 1)) % ROWS;
+                        if bank.move_amount(from, to, 7).is_ok() {
+                            counts.lock().unwrap().0 += 1;
+                        }
+                    }
+                    4 | 5 => {
+                        if let Ok(sum) = bank.read_sum() {
+                            assert_eq!(sum, SUM);
+                        }
+                    }
+                    6 if changes_mode => {
+                        let versions = [FormatVersion::RollbackJournal, FormatVersion::WriteAheadLog];
+                        match bank.pager.convert_to(versions[player.below(2)]) {
+                            Ok(()) => counts.lock().unwrap().1 += 1,
+                            Err(error) => drop(busy_of(error)),
+                        }
+                    }
+                    _ => {
+                        drop(bank);
+                        bank = PagedBank::open(vfs.clone(), DATABASE, ROWS, settings);
+                    }
+                }
+            }
+        };
+        let play = &play;
+        let parts: Vec<Part<'_>> =
+            (0..3).map(|number| Box::new(move |player: Player| play(player, number == 0)) as Part<'_>).collect();
+        take_turns(&files, seed, parts);
+        let (moved, changed) = *counts.lock().unwrap();
+        moves += moved;
+        changes_of_mode += changed;
+
+        let mut bank = PagedBank::open(Arc::new(files.clone()), DATABASE, ROWS, settings);
+        assert_eq!(bank.try_sum(), Ok(SUM), "{}", seed);
+        drop(bank);
+        assert!(!has_file(&files, WAL) && !has_file(&files, SHM), "{}", seed);
+        let mut alone = PagedBank::open(Arc::new(crash_of_program(&files)), DATABASE, ROWS, settings);
+        assert_eq!(alone.try_sum(), Ok(SUM), "{}", seed);
+    }
+    assert!(moves > 200 && changes_of_mode > 10, "{:?}", (moves, changes_of_mode));
+}
+
+/// Threads with pagers of their own over a file of the machine, whose locks are those of the kernel.
+fn check_threads() {
+    for (auto_checkpoint_frames, calls_per_connection) in [(20, 25), (0, 3)] {
+        with_folder(|folder| {
+            let path = format!("{}/database", folder);
+            let settings = PagerSettings {
+                auto_checkpoint_frames,
+                synchronous: Synchronous::Off,
+                cache_limit: CacheLimit::Pages(4),
+                ..PagerSettings::default()
+            };
+            let rows = 60;
+            let open = || PagedBank::open(Arc::new(LinuxVfs), &path, rows, settings);
+            open().create().unwrap();
+            let sum = rows as i64 * FIRST_AMOUNT;
+            let transfers = Transfers { rows, sum, writers: 3, readers: 2, moves: 250, calls_per_connection };
+            assert_eq!(transfers.run(open), 750);
+            assert_eq!(open().try_sum(), Ok(sum));
+            for ending in ["-wal", "-shm", "-journal"] {
+                assert_eq!(LinuxVfs.exists(&format!("{}{}", path, ending)), Ok(false), "{}", ending);
+            }
+        });
+    }
+}
