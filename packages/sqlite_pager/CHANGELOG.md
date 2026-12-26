@@ -6,7 +6,7 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
 
 ### Breaking changes
 
-- let readers go on while a writer commits (#82)
+- let readers go on while a writer commits (#83)
   - A database in WAL mode does not belong to one pager any more. Others read and write it meanwhile, unless
     `PagerSettings::keeps_lock` is on, and the index of its log is the file `-shm` beside it.
   - `PagerError` has the new variants `Recovering`, `Stale`, and `Protocol`. `Stale` answers `Pager::begin_write` in a
@@ -34,7 +34,7 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
 
 ### Features
 
-- let readers go on while a writer commits (#82)
+- let readers go on while a writer commits (#83)
   - Any number of pagers and of programs with the C library use a database in WAL mode at the same time. Each
     transaction reads what was committed at its begin.
   - A pager of `OpenMode::ReadOnly` reads a database in WAL mode.
