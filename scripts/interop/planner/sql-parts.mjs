@@ -11,6 +11,20 @@ export const MANY_ROWS = 'WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i +
 // A literal of length characters, a multiple of 5.
 export const buildLongText = (length) => `'${'long '.repeat(length / 5)}'`;
 
+// An INSERT of rowCount rows. buildRow gives the values of the row at a place, which counts from 0.
+export const fillByPlace = (table, rowCount, buildRow) =>
+  `INSERT INTO ${table} VALUES ${Array.from({ length: rowCount }, (_, i) => `(${buildRow(i).join(', ')})`).join(', ')}`;
+
+// Literals of each type, many of which equal another one only by an affinity or a collation.
+export const typedValues = [
+  'NULL', '1', '2', '2.0', '3', "'1'", "'2'", "'a'", "'A'", "'a '", "x'61'", "'10'", '10', "''", '-1',
+  '9007199254740993',
+];
+
+// An INSERT of as many rows as there are values. Each column goes through the values by a step of its own.
+export const fillFrom = (values, table, steps) =>
+  fillByPlace(table, values.length, (i) => steps.map((step) => values[(i * step + step) % values.length]));
+
 // Reads the figures of ANALYZE with their rowids.
 export const statisticsOf = (database = 'main') => `SELECT rowid, * FROM ${database}.sqlite_stat1`;
 

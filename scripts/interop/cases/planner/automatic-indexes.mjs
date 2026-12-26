@@ -1,24 +1,15 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { FAILING, writeStatistics } from '../../planner/sql-parts.mjs';
+import { joinWords } from '../../planner/joined-tables.mjs';
+import { FAILING, fillByPlace, fillFrom, typedValues, writeStatistics } from '../../planner/sql-parts.mjs';
 
 // Joins over columns without an index, for which SQLite fills one as the statement runs. The order of the rows shows
 // what its entries hold behind the key.
 
-const joinWords = ['JOIN', 'LEFT JOIN', 'CROSS JOIN'];
-
-const values = [
-  'NULL', '1', '2', '2.0', '3', "'1'", "'2'", "'a'", "'A'", "'a '", "x'61'", "'10'", '10', "''", '-1',
-  '9007199254740993',
-];
-
-const fill = (table, columns) => `INSERT INTO ${table} VALUES ${
-  values.map((_, i) => `(${columns.map((step) => values[(i * step + step) % values.length]).join(', ')})`).join(', ')}`;
-
 const typedSetup = [
   'CREATE TABLE l(a, b, c)',
   'CREATE TABLE r(n, i INT, t TEXT, f REAL, o TEXT COLLATE nocase, s COLLATE rtrim, z)',
-  fill('l', [1, 3, 5]),
-  fill('r', [1, 3, 5, 7, 9, 11, 13]),
+  fillFrom(typedValues, 'l', [1, 3, 5]),
+  fillFrom(typedValues, 'r', [1, 3, 5, 7, 9, 11, 13]),
 ];
 
 const typedColumns = ['r.n', 'r.i', 'r.t', 'r.f', 'r.o', 'r.s'];
@@ -115,8 +106,8 @@ const heldSetup = [
   'CREATE INDEX qab ON q(a, b)',
   'CREATE INDEX qc ON q(c) WHERE d > 1',
   'CREATE INDEX qd ON q(d COLLATE nocase)',
-  `INSERT INTO p VALUES ${Array.from({ length: 12 }, (_, i) => `(${i}, ${i % 5}, ${i % 3})`).join(', ')}`,
-  `INSERT INTO q VALUES ${Array.from({ length: 24 }, (_, i) => `(${i % 7}, ${i % 6}, ${i % 4}, ${i % 5})`).join(', ')}`,
+  fillByPlace('p', 12, (i) => [i, i % 5, i % 3]),
+  fillByPlace('q', 24, (i) => [i % 7, i % 6, i % 4, i % 5]),
 ];
 
 const held = [
@@ -287,8 +278,8 @@ const leftover = {
     'CREATE INDEX tb ON t(b)',
     'CREATE TABLE u(a, b, c)',
     'CREATE INDEX ub ON u(b)',
-    `INSERT INTO t VALUES ${Array.from({ length: 9 }, (_, i) => `(${i % 4}, ${i % 5})`).join(', ')}`,
-    `INSERT INTO u VALUES ${Array.from({ length: 9 }, (_, i) => `(${i % 3}, ${i % 4}, ${i % 5})`).join(', ')}`,
+    fillByPlace('t', 9, (i) => [i % 4, i % 5]),
+    fillByPlace('u', 9, (i) => [i % 3, i % 4, i % 5]),
   ],
   statements: ['t, u', 'u, t', 't CROSS JOIN u', 't LEFT JOIN u'].flatMap((tables) => [
     'u.a = t.a', 'u.a = t.b', 'u.c = t.a', 'u.c = t.b AND t.a = 1', 'u.c = t.b AND u.b = 2', 'u.a = t.a AND u.c = t.b',

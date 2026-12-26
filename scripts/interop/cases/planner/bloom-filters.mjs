@@ -1,22 +1,11 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { FAILING, writeStatistics } from '../../planner/sql-parts.mjs';
+import { joinWords } from '../../planner/joined-tables.mjs';
+import { FAILING, fillByPlace, fillFrom, typedValues, writeStatistics } from '../../planner/sql-parts.mjs';
 
 // Joins whose inner loop asks a Bloom filter before it looks for a key. SQLite takes one where the statistics give the
 // loops around it more rows than the inner table has, and where a condition over that table alone leaves rows out.
 
-const joinWords = ['JOIN', 'LEFT JOIN', 'CROSS JOIN'];
-
-const values = [
-  'NULL', '1', '2', '2.0', '3', "'1'", "'2'", "'a'", "'A'", "'a '", "x'61'", "'10'", '10', "''", '-1',
-  '9007199254740993', "'x'", '2.5', '-0.0', "'3.0'",
-];
-
-const fill = (table, columns) => `INSERT INTO ${table} VALUES ${
-  values.map((_, i) => `(${columns.map((step) => values[(i * step + step) % values.length]).join(', ')})`).join(', ')}`;
-
-// The rows of a table, each from its place.
-const fillByPlace = (table, rowCount, buildRow) =>
-  `INSERT INTO ${table} VALUES ${Array.from({ length: rowCount }, (_, i) => `(${buildRow(i).join(', ')})`).join(', ')}`;
+const values = [...typedValues, "'x'", '2.5', '-0.0', "'3.0'"];
 
 const typedColumns = ['n', 'i', 't', 'f', 'o', 's'];
 
@@ -26,8 +15,8 @@ const typedSetup = [
   'CREATE TABLE r(n, i INT, t TEXT, f REAL, o TEXT COLLATE nocase, s COLLATE rtrim, z)',
   ...typedColumns.map((column) => `CREATE INDEX r${column} ON r(${column})`),
   'CREATE INDEX lost ON r(n, i, t)',
-  fill('l', [1, 3, 7]),
-  fill('r', [1, 3, 7, 9, 11, 13, 17]),
+  fillFrom(values, 'l', [1, 3, 7]),
+  fillFrom(values, 'r', [1, 3, 7, 9, 11, 13, 17]),
   ...writeStatistics([
     ['l', null, '1000000'], ...typedColumns.map((column) => ['r', `r${column}`, '1000 2']), ['r', 'lost', '1000 2 2 1'],
   ]),
@@ -60,7 +49,7 @@ const rowids = {
     'CREATE INDEX rx ON r(x)',
     'CREATE TABLE plain(x, y)',
     'CREATE INDEX px ON plain(x)',
-    fill('l', [1, 3]),
+    fillFrom(values, 'l', [1, 3]),
     fillByPlace('r', 12, (i) => [i - 1, i % 5, i % 3]),
     'INSERT INTO plain SELECT x, y FROM r',
     ...writeStatistics([['l', null, '1000000'], ['r', 'rx', '100 20'], ['plain', 'px', '100 20']]),
