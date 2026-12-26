@@ -1,13 +1,14 @@
 //! A `SELECT` over one virtual table, put together by hand by the plan that the table gives for it.
 
 use std::fmt::{self, Debug, Formatter};
+use std::iter;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::{Collation, SortDirection, TextEncoding, Value};
 use rattlebell__sqlite_vm::{
     CheckedPlan, ColumnUse, Comparison, ConstraintOperator, DatabaseId, DatabaseUse, IndexQuestion, Instruction,
-    PlanAnswer, Program, ProgramBuilder, Register, RegisterRange, RoutineBuilder, ScalarFunction, SubtypedValue,
-    VirtualCursor, VirtualTable,
+    PlanAnswer, Program, ProgramBuilder, Register, RegisterRange, RoutineBuilder, ScalarCall, ScalarFunction,
+    SubtypedValue, VirtualCursor, VirtualTable,
 };
 use sqlite_test_support::pages::in_encoding;
 use sqlite_vm_tests::support::{
@@ -46,15 +47,41 @@ pub enum Output {
     Column(usize),
     /// The column for an UPDATE that assigns nothing to it.
     Unassigned(usize),
-    /// A call of a function of the table with these arguments behind the first hidden column, which stands for the
-    /// table as `t` does in `bm25(t)`.
-    Call(String, Vec<Value>),
+    Call(RowCall),
 }
 
 impl Output {
+    /// The call of a function of the table with these arguments behind the one that stands for the table.
     pub fn call(name: &str, arguments: Vec<Value>) -> Output {
-        Output::Call(name.to_string(), arguments)
+        let arguments = arguments.into_iter().map(|argument| Operand::Value(argument.into()));
+        let arguments = iter::once(Operand::Table).chain(arguments).collect();
+        Output::Call(RowCall { name: name.to_string(), function: None, arguments })
     }
+}
+
+/// The call of a function for a row.
+#[derive(Clone)]
+pub struct RowCall {
+    pub name: String,
+    /// The function, or `None` where it is the one that the table has under this name.
+    pub function: Option<Arc<ScalarFunction>>,
+    pub arguments: Vec<Operand>,
+}
+
+impl Debug for RowCall {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}{:?}", self.name, self.arguments)
+    }
+}
+
+/// An argument of the call of a function for a row.
+#[derive(Debug, Clone)]
+pub enum Operand {
+    /// The first hidden column, which stands for the table as `t` does in `bm25(t)`.
+    Table,
+    /// A column, or the rowid as `None`.
+    Column(Option<usize>),
+    Value(SubtypedValue),
 }
 
 /// The right side of a constraint.
@@ -87,11 +114,7 @@ impl RightSide {
             RightSide::Value(value) => push_value(routine, value, into),
             RightSide::Call { name, function, arguments } => {
                 let call = routine.scalar_call(name, Arc::clone(function), Collation::Binary);
-                let registers = routine.registers(arguments.len());
-                for (place, argument) in arguments.iter().enumerate() {
-                    push_value(routine, argument, register_at(registers, place));
-                }
-                routine.push(Instruction::CallScalar { call, arguments: registers, into });
+                push_call(routine, call, arguments, into, push_value);
             }
         }
     }
@@ -104,13 +127,16 @@ pub struct Select {
     pub table: String,
     /// In the order in which they are written.
     pub constraints: Vec<(Option<usize>, ConstraintOperator, RightSide)>,
+    /// The calls that have to be true. One that the table can search for stands among the constraints too.
+    pub calls: Vec<RowCall>,
     pub order: Option<(Option<usize>, SortDirection)>,
     pub outputs: Vec<Output>,
 }
 
 impl Select {
     pub fn from(table: &str, outputs: &[Output]) -> Select {
-        Select { table: table.to_string(), constraints: Vec::new(), order: None, outputs: outputs.to_vec() }
+        let (table, outputs) = (table.to_string(), outputs.to_vec());
+        Select { table, constraints: Vec::new(), calls: Vec::new(), order: None, outputs }
     }
 
     pub fn with(
@@ -133,18 +159,20 @@ impl Select {
     }
 
     pub fn in_encoding(mut self, encoding: TextEncoding) -> Stored<Select> {
-        let convert = |value: &mut Value| *value = in_encoding(value.clone(), encoding);
+        let convert = |given: &mut SubtypedValue| given.value = in_encoding(given.value.clone(), encoding);
         for (_, _, right_side) in &mut self.constraints {
             match right_side {
-                RightSide::Value(given) => convert(&mut given.value),
-                RightSide::Call { arguments, .. } => {
-                    arguments.iter_mut().for_each(|argument| convert(&mut argument.value));
-                }
+                RightSide::Value(given) => convert(given),
+                RightSide::Call { arguments, .. } => arguments.iter_mut().for_each(convert),
             }
         }
-        for output in &mut self.outputs {
-            if let Output::Call(_, arguments) = output {
-                arguments.iter_mut().for_each(convert);
+        let calls = self.outputs.iter_mut().filter_map(|output| match output {
+            Output::Call(call) => Some(call),
+            _ => None,
+        });
+        for argument in calls.chain(&mut self.calls).flat_map(|call| &mut call.arguments) {
+            if let Operand::Value(given) = argument {
+                convert(given);
             }
         }
         Stored(self)
@@ -174,9 +202,18 @@ impl Select {
         });
         let constraints: Vec<Constraint> = constraints.collect();
         let mut question = question(&constraints, self.order.as_slice());
-        let given = self.outputs.iter().filter_map(|output| match output {
-            Output::Column(column) | Output::Unassigned(column) => Some(*column),
-            Output::Rowid | Output::Call(..) => None,
+        let mut calls: Vec<&RowCall> = self.calls.iter().collect();
+        for output in &self.outputs {
+            match output {
+                Output::Column(column) | Output::Unassigned(column) => question.used_columns.insert(*column),
+                Output::Call(call) => calls.push(call),
+                Output::Rowid => {}
+            }
+        }
+        let given = calls.into_iter().flat_map(|call| &call.arguments).filter_map(|argument| match argument {
+            Operand::Table => Some(column_for_table(table)),
+            Operand::Column(column) => *column,
+            Operand::Value(_) => None,
         });
         let compared = self.constraints.iter().filter_map(|(column, ..)| *column);
         let ordering = self.order.and_then(|(column, _)| column);
@@ -232,18 +269,21 @@ impl Stored<Select> {
                     Output::Rowid => routine.push(Instruction::VirtualRowid { cursor, into }),
                     Output::Column(column) => read(routine, *column, ColumnUse::Read, into),
                     Output::Unassigned(column) => read(routine, *column, ColumnUse::Unassigned, into),
-                    Output::Call(name, given) => {
-                        let overload = table.find_function(name, given.len() + 1);
-                        let function = overload.unwrap_or_else(|| panic!("no function {}", name)).function;
-                        let call = routine.hosted_call(name, function, Collation::Binary);
-                        let arguments = routine.registers(given.len() + 1);
-                        let declaration = table.declaration().unwrap();
-                        let first = declaration.columns().iter().position(|column| column.is_hidden).unwrap();
-                        read(routine, first, ColumnUse::Read, register_at(arguments, 0));
-                        for (place, value) in given.iter().enumerate() {
-                            load(routine, value.clone(), register_at(arguments, place + 1));
-                        }
-                        routine.push(Instruction::CallScalar { call, arguments, into });
+                    Output::Call(RowCall { name, function, arguments }) => {
+                        let call = match function {
+                            Some(function) => routine.scalar_call(name, Arc::clone(function), Collation::Binary),
+                            None => {
+                                let overload = table.find_function(name, arguments.len());
+                                let function = overload.unwrap_or_else(|| panic!("no function {}", name)).function;
+                                routine.hosted_call(name, function, Collation::Binary)
+                            }
+                        };
+                        push_call(routine, call, arguments, into, |routine, argument, into| match argument {
+                            Operand::Table => read(routine, column_for_table(table), ColumnUse::Read, into),
+                            Operand::Column(Some(column)) => read(routine, *column, ColumnUse::Read, into),
+                            Operand::Column(None) => routine.push(Instruction::VirtualRowid { cursor, into }),
+                            Operand::Value(value) => push_value(routine, value, into),
+                        });
                     }
                 }
             }
@@ -259,6 +299,26 @@ impl Stored<Select> {
         write_row(routine);
         routine.place(if_none);
     }
+}
+
+/// The first hidden column of a table, whose value a function of the table takes for the table itself.
+fn column_for_table(table: &VirtualTable) -> usize {
+    table.declaration().unwrap().columns().iter().position(|column| column.is_hidden).unwrap()
+}
+
+/// Pushes a call, each argument of which `push_argument` puts into its register.
+fn push_call<Argument>(
+    routine: &mut RoutineBuilder,
+    call: ScalarCall,
+    arguments: &[Argument],
+    into: Register,
+    push_argument: impl Fn(&mut RoutineBuilder, &Argument, Register),
+) {
+    let registers = routine.registers(arguments.len());
+    for (place, argument) in arguments.iter().enumerate() {
+        push_argument(routine, argument, register_at(registers, place));
+    }
+    routine.push(Instruction::CallScalar { call, arguments: registers, into });
 }
 
 fn push_value(routine: &mut RoutineBuilder, given: &SubtypedValue, register: Register) {
