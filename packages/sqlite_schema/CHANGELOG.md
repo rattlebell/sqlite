@@ -166,7 +166,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - `SchemaRows` collects the rows of a schema table that a program reads, and refuses more than the database can hold.
   - `SchemaHeader::empty` is the header of a database without a page.
   - `DatabaseSchema::opened` gives the `OpenDatabase` that the schema is of.
-- check the rows of a database against its schema (#64)
+- check the rows of a database against its schema (#72)
   - `find_checked_relations` and `find_checked_children` give the tables, with their constraints, that
     `PRAGMA integrity_check` and `PRAGMA foreign_key_check` go over, by the database and the table that these name.
   - `child_fields` says where the columns of a foreign key stand in a row of the child.
