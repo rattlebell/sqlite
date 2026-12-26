@@ -48,7 +48,8 @@ fn total_stock(connection: &Connection) -> Result<i64, Error> {
 `prepare` gives a `Statement` with the same calls, for one that runs often or whose `columns()`, `parameter_count()`,
 `parameter_name(number)`, or `is_read_only()` a program asks. It is hardly faster: the other calls keep what they
 compiled as well, `Settings::cached_statements` of them, by their exact text. So write a value as a parameter, not into
-the text, and the text stays the same.
+the text, and the text stays the same. A few values decide the way to the rows, such as the pattern of a LIKE over an
+index, and a run with another one of these compiles the text again.
 
 ### Parameters
 
@@ -293,7 +294,7 @@ task runs a statement in between, and one whose task is dropped still runs to it
   of JSON need much of it, by how deep a value nests: 512 kB for one of the 1000 levels that they take. So leave a
   thread 1 MB where a stranger gives such values; one that `std` starts has 2 MB.
 - **Memory.** A connection keeps its pages up to `Settings::cache_bytes`, and what it compiled up to 16 MB or
-  `Settings::cached_statements`.
+  `Settings::cached_statements`. With that it keeps the values of parameters that decided the way to the rows.
 
 ## Files that others use too
 
@@ -318,9 +319,9 @@ Each of these is `ErrorKind::Unsupported`, whose message names it:
   set a `Flag`, such as `foreign_keys`, and the read of `page_size`. `Settings` has fields for some of the others. A
   PRAGMA that SQLite does not know does nothing, as there.
 - What the planner refuses; the README of [`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list.
-  Among it is every query over a virtual table and every change of one. So the full text search of
-  [`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) is there on each connection, with its functions and with
-  CREATE, ALTER, and DROP of its tables, but no row goes into one yet and none is found. The same holds for `json_each`.
+  Among it is every query over a virtual table, and every UPDATE and DELETE of one. So the full text search of
+  [`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) is there on each connection, with its functions, with CREATE,
+  ALTER, and DROP of its tables, and with INSERT, but no row is found yet. `json_each` gives none either.
 
 A program cannot register functions of its own yet, nor end a statement from another thread. Many CREATE statements in a
 row take long in a database that has thousands of tables, since each of them reads the whole schema.
