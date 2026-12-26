@@ -117,8 +117,9 @@ scripts/check-verified-build.sh
 ```
 
 The header of the script says what it runs. It needs what a build needs, and the proof kit of the compiler, which bell
-fetches with the first proof: the two take 3.3 GB of disk. On 4 cores the proof takes 40 minutes and 10 GB of memory.
-[Checking](https://rattlebell.com/docs/checking) says how bell answers.
+fetches with the first proof: the two take 3.3 GB of disk. On 4 cores the proof takes up to 40 minutes and 10 GB of
+memory, and as long as it runs 27 GB more of disk. [Checking](https://rattlebell.com/docs/checking) says how bell
+answers.
 
 ## Releasing a package
 
