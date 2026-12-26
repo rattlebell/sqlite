@@ -12,13 +12,14 @@ use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{DatabaseId, VmError};
 
 use crate::engine::authorizer::{GivenAnswers, PassAuthorizer};
-use crate::engine::deep_stack::DeepStack;
+use crate::engine::deep_stack::{DeepStack, Stack};
 use crate::engine::modules::{ModuleView, TableKey, UnconnectedTable};
 use crate::engine::own_programs::{connecting_program, OwnRunner, RunProgram};
 use crate::engine::schemas::Schemas;
 use crate::engine::state::{CompileFailure, CompilerState, TextOrigin};
 
-/// How often one question reads schemas anew before it gives up, as another connection can change them again and again.
+/// How often one question begins again under another state before it gives up, as another connection can change the
+/// schemas again and again.
 const MAX_READINGS: usize = 50;
 
 /// What becomes of a question once a virtual table that it names cannot be connected.
@@ -26,25 +27,14 @@ const MAX_READINGS: usize = 50;
 pub(crate) enum Refusal {
     /// It has no answer.
     Fails,
-    /// No table is connected for it. It fails as under an old schema, for whoever asks it again under the one of now.
-    Waits,
     /// It is answered as if the module of the table refused it, as `PRAGMA table_list` has it.
     Leaves,
 }
 
-/// Who hears of the accesses of a text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Audience {
-    /// The authorizer of the program, where it set one.
-    Authorizer,
-    /// Nobody: the connection asks for itself, or what comes of the text does not count yet.
-    Nobody,
-}
-
 /// What came of a question on the deep stack.
-pub(crate) struct Asked<Answer> {
+struct Asked<Answer> {
     /// It counts only where every table that it names is connected.
-    pub(crate) answer: Result<Answer, CompileFailure>,
+    answer: Result<Answer, CompileFailure>,
     unconnected: Vec<UnconnectedTable>,
     /// The databases of these tables.
     databases: Vec<DatabaseId>,
@@ -54,9 +44,6 @@ impl Schemas {
     /// What `question` answers under the state, once each virtual table that it names is connected. What it said of one
     /// before that rests on a stand-in.
     ///
-    /// Under an old schema no table is connected: it can be gone, and its constructor would fail for good over what is
-    /// there by now. So a failure to look for the schema of now is the answer.
-    ///
     /// It is a question of the connection itself, of which no authorizer hears.
     pub(crate) fn ask<Answer: Send>(
         &self,
@@ -65,46 +52,75 @@ impl Schemas {
         runner: &mut dyn RunProgram,
         question: impl Fn(&CompilerState, &Environment, &DeepStack) -> Result<Answer, CompileFailure> + Sync,
     ) -> Result<Answer, CompileFailure> {
-        self.ask_before(Audience::Nobody, origin, refusal, runner, question)
+        self.ask_until_connected(origin, refusal, None, runner, question)
     }
 
-    /// The same for a text of somebody else, whose accesses the `audience` hears of.
-    pub(crate) fn ask_before<Answer: Send>(
+    /// The same for a text of somebody else, whose accesses the authorizer of the program hears of, where it set one.
+    /// It has no answer where a table cannot be connected.
+    pub(crate) fn ask_heard<Answer: Send>(
         &self,
-        audience: Audience,
+        origin: TextOrigin,
+        runner: &mut dyn RunProgram,
+        question: impl Fn(&CompilerState, &Environment, &DeepStack) -> Result<Answer, CompileFailure> + Sync,
+    ) -> Result<Answer, CompileFailure> {
+        self.ask_until_connected(origin, Refusal::Fails, Some(&GivenAnswers::default()), runner, question)
+    }
+
+    /// What `question` answers under the state as it is, without a program that runs for it. So no table is connected,
+    /// and one that would have to be is a failure as under an old schema. No authorizer hears of it.
+    pub(crate) fn look<Answer: Send>(
+        &self,
+        origin: TextOrigin,
+        stack: Stack<'_>,
+        question: impl Fn(&CompilerState, &Environment, &DeepStack) -> Result<Answer, CompileFailure> + Sync,
+    ) -> Result<Answer, CompileFailure> {
+        let (state, refused) = (self.state().get(), BTreeSet::new());
+        let asked = stack.run_deep(|deep| ask_once(&state, origin, &refused, None, &question, deep));
+        let asked = asked.ok_or(CompileFailure::NoStack)?;
+        if asked.unconnected.is_empty() { asked.answer } else { Err(VmError::SchemaChanged.into()) }
+    }
+
+    /// Under an old schema no table is connected: it can be gone, and its constructor would fail for good over what is
+    /// there by now. So a failure to look for the schema of now is the answer.
+    ///
+    /// A constructor can run SQL whose compile reads a schema that another connection changed. The question begins anew
+    /// then, as behind a schema that is read here.
+    fn ask_until_connected<Answer: Send>(
+        &self,
         origin: TextOrigin,
         refusal: Refusal,
+        heard: Option<&GivenAnswers>,
         runner: &mut dyn RunProgram,
         question: impl Fn(&CompilerState, &Environment, &DeepStack) -> Result<Answer, CompileFailure> + Sync,
     ) -> Result<Answer, CompileFailure> {
         let (mut refused, mut connected) = (BTreeSet::new(), BTreeSet::new());
-        let given = GivenAnswers::default();
-        let heard = (audience == Audience::Authorizer).then_some(&given);
-        let mut readings = 0;
+        let (mut generation, mut readings) = (self.state().get().generation, 0);
         loop {
             let state = self.state().get();
+            if state.generation != generation {
+                if readings == MAX_READINGS {
+                    return Err(VmError::SchemaChanged.into());
+                }
+                readings += 1;
+                generation = state.generation;
+                connected.clear();
+            }
             let asked = runner.stack().run_deep(|deep| ask_once(&state, origin, &refused, heard, &question, deep));
             let asked = asked.ok_or(CompileFailure::NoStack)?;
             if asked.unconnected.is_empty() {
                 return asked.answer;
             }
-            if refusal == Refusal::Waits {
-                return Err(CompileFailure::NotRun(VmError::SchemaChanged.into()));
-            }
-            if readings < MAX_READINGS && self.read_outdated(asked.databases, runner)? {
-                readings += 1;
-                connected.clear();
-                given.forget();
+            if self.read_outdated(asked.databases, runner)? {
                 continue;
             }
             for UnconnectedTable { key, handle } in asked.unconnected {
                 if !connected.insert(key.clone()) {
-                    return Err(CompileFailure::NotRun(VmError::SchemaChanged.into()));
+                    return Err(VmError::SchemaChanged.into());
                 }
                 let ran = runner.run(connecting_program(state.encoding, &handle)?, &mut |_| Ok(()));
                 match (ran, refusal) {
                     (Ok(()), _) => (),
-                    (Err(error), Refusal::Fails | Refusal::Waits) => return Err(CompileFailure::NotConnected(error)),
+                    (Err(error), Refusal::Fails) => return Err(CompileFailure::NotConnected(error)),
                     (Err(_), Refusal::Leaves) => {
                         refused.insert(key);
                     }
@@ -136,7 +152,7 @@ impl Schemas {
 
 /// What `question` answers under a state, with a stand-in for each table that nobody connected. The authorizer hears of
 /// it where `heard` is there, which has what it said to the same question before.
-pub(crate) fn ask_once<Answer>(
+fn ask_once<Answer>(
     state: &CompilerState,
     origin: TextOrigin,
     refused: &BTreeSet<TableKey>,
@@ -147,8 +163,8 @@ pub(crate) fn ask_once<Answer>(
     let modules = Arc::new(ModuleView::new(&state.modules, refused));
     let mut environment = state.environment(origin, Arc::clone(&modules));
     if let (Some(given), Some(program)) = (heard, &state.authorizer) {
-        let (program, catalog) = (Arc::clone(program), state.catalog.clone());
-        let pass = PassAuthorizer::new(program, given.clone(), Arc::clone(&modules), catalog);
+        let (program, given, catalog) = (Arc::clone(program), given.clone(), state.catalog.clone());
+        let pass = PassAuthorizer::new(program, given, state.generation, Arc::clone(&modules), catalog);
         environment.authorizer = Some(Arc::new(pass));
     }
     let answer = question(state, &environment, deep);
