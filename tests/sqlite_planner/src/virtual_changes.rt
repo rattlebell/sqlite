@@ -5,15 +5,15 @@
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
-use rattlebell__sqlite_vm::{Counters, TableChange};
+use rattlebell__sqlite_vm::Counters;
 use sqlite_schema_tests::support::{declaration_of, typed};
-use sqlite_test_support::pages::{quoted, ENCODINGS};
+use sqlite_test_support::pages::ENCODINGS;
 use sqlite_vm_tests::journal::Journal;
 use sqlite_vm_tests::shelf::Shelf;
-use sqlite_vm_tests::support::{instead_of_rowid, integer, integers, text, Rows, NULL};
+use sqlite_vm_tests::support::{instead_of_rowid, integer, integers, text, Rows, ABORT, NULL};
 
 use super::changes::check_failure;
-use super::ledger::{with_ledger, Ledger, BROKEN_BY_TABLE};
+use super::ledger::{with_ledger, words_of, Ledger, BROKEN_BY_TABLE};
 use super::support::{check_missing, empty_connection, FailureStage, PlannedConnection};
 
 const INTEGER_OVERFLOW: i32 = 1;
@@ -25,6 +25,7 @@ pub fn run() {
     }
     check_which_rows_are_found(with_entries(empty_connection()));
     check_assignments(with_entries(empty_connection()));
+    check_parameters(with_entries(empty_connection()));
     check_resolutions(with_entries(empty_connection()));
     check_savepoints(with_entries(empty_connection()));
     check_counters(with_entries(empty_connection()));
@@ -127,6 +128,24 @@ fn check_assignments((mut connection, ledger): (PlannedConnection, Ledger)) {
         let update = format!("UPDATE ledger SET {} WHERE rowid = 2", assignments);
         assert_eq!(changes_of(&mut connection, &ledger, &update), [change], "{}", update);
         connection.rows("ROLLBACK; BEGIN");
+    }
+}
+
+/// The values of parameters reach the module, and a condition compares with them.
+fn check_parameters((mut connection, ledger): (PlannedConnection, Ledger)) {
+    let parameters = [integer(4), text("d")];
+    let insert = "INSERT INTO ledger(rowid, note) VALUES (?1, ?2) RETURNING note";
+    let answer = connection.run_with(insert, &parameters);
+    assert_eq!((answer.rows, answer.failure), (vec![vec![text("d")]], None));
+    ledger.journal.take_calls();
+    for (statement, change) in [
+        ("UPDATE ledger SET note = ?2 || '!', number = ?1 WHERE rowid = ?1", "update 4 to 4(4, -, 'd!', -)"),
+        ("DELETE FROM ledger WHERE note = ?2 || '!'", "delete 4"),
+    ] {
+        assert_eq!(connection.run_with(statement, &parameters).failure, None, "{}", statement);
+        let mut calls = ledger.journal.take_calls();
+        calls.retain(|call| call.starts_with("update") || call.starts_with("delete"));
+        assert_eq!(calls, [change], "{}", statement);
     }
 }
 
@@ -235,7 +254,8 @@ fn check_joined_rows((mut connection, ledger): (PlannedConnection, Ledger)) {
     assert!(!calls.iter().any(|call| call.starts_with("column")), "{:?}", calls);
 }
 
-/// Over no row they still have one, which has no key. The module takes it for a new one.
+/// Over no row they still have one, which has no key. The module takes it for a new one. One in a value that a later
+/// assignment replaces gathers nothing, so there each joined row is told.
 fn check_aggregates_behind_from((mut connection, ledger): (PlannedConnection, Ledger)) {
     connection.create(&["CREATE TABLE s(k, v)"]);
     connection.rows("INSERT INTO s VALUES (2, 'x'), (2, 'y')");
@@ -249,6 +269,18 @@ fn check_aggregates_behind_from((mut connection, ledger): (PlannedConnection, Le
     // It counts as a change, and the rowid is still that of the last INSERT.
     assert_eq!(connection.counters(), Counters { changes: 1, total_changes: 7, last_insert_rowid: 2 });
     assert_eq!(ledger.numbers(), [1, 2, 3, 4]);
+    // A column that keeps its value has it for the others too.
+    let update = "UPDATE ledger SET note = amount || max(v) FROM s WHERE k = ledger.rowid";
+    assert_eq!(changes_of(&mut connection, &ledger, update), ["update 2 to 2(-, -, '2.5y', -)"]);
+
+    let update = "UPDATE ledger SET note = max(v), note = 'z' FROM s WHERE k = ledger.rowid";
+    assert_eq!(changes_of(&mut connection, &ledger, update), ["update 2 to 2(-, -, 'z', -)"; 2]);
+    let update = "UPDATE ledger SET note = max(v), note = 'z' FROM s WHERE k = 7 AND k = ledger.rowid";
+    assert_eq!(changes_of(&mut connection, &ledger, update), Vec::<String>::new());
+    assert_eq!(connection.counters().changes, 0);
+    assert_eq!(ledger.take_asked(), []);
+    let update = "UPDATE ledger SET note = max(v), note = 'z', amount = count(v) FROM s WHERE k = ledger.rowid";
+    assert_eq!(changes_of(&mut connection, &ledger, update), ["update 2 to 2(-, 2, 'z', -)"]);
 }
 
 /// The other way round, the rows of a stored table change by those of a virtual one.
@@ -307,26 +339,16 @@ fn check_keys_without_rowid() {
     let shelf = Shelf::new(2, rows.to_vec())
         .with_declaration(declaration_of(vec![typed("key", "INTEGER"), typed("value", "")]))
         .with_key(instead_of_rowid(&[0]))
-        .on_update(move |change| {
-            let show = |value: &Value| quoted(value, encoding);
-            told.note(match change {
-                TableChange::Insert { .. } => "insert".to_string(),
-                TableChange::Update { key, new_key, columns, unassigned } => {
-                    let columns: Vec<String> = columns.iter().map(|column| show(&column.value)).collect();
-                    format!("{} to {}({}) but {:?}", show(key), show(new_key), columns.join(", "), unassigned)
-                }
-                TableChange::Delete { key } => show(key),
-            });
-        });
+        .on_update(move |change| told.note(words_of(change, ABORT, encoding)));
     connection.add_modules([Arc::new(shelf) as _]);
     connection.create(&["CREATE VIRTUAL TABLE keyed USING shelf", "CREATE TABLE s(k, v)"]);
     connection.rows("INSERT INTO s VALUES ('b', 'x')");
     for (statement, changes) in [
-        ("UPDATE keyed SET value = 'x'", &["'7' to NULL(NULL, 'x') but [0]", "'5' to NULL(NULL, 'x') but [0]"][..]),
-        ("UPDATE keyed SET key = value WHERE value = 'b'", &["'5' to 'b'('b', NULL) but [1]"]),
-        ("UPDATE keyed SET value = v FROM s WHERE k = value", &["'5' to '5'(NULL, 'x') but [0]"]),
-        ("UPDATE keyed SET key = v FROM s WHERE k = value", &["'5' to 'x'('x', NULL) but [1]"]),
-        ("DELETE FROM keyed", &["5", "7"]),
+        ("UPDATE keyed SET value = 'x'", &["update '7' to NULL(-, 'x')", "update '5' to NULL(-, 'x')"][..]),
+        ("UPDATE keyed SET key = value WHERE value = 'b'", &["update '5' to 'b'('b', -)"]),
+        ("UPDATE keyed SET value = v FROM s WHERE k = value", &["update '5' to '5'(-, 'x')"]),
+        ("UPDATE keyed SET key = v FROM s WHERE k = value", &["update '5' to 'x'('x', -)"]),
+        ("DELETE FROM keyed", &["delete 5", "delete 7"]),
     ] {
         connection.rows(statement);
         assert_eq!(journal.take_calls(), changes, "{}", statement);
@@ -344,8 +366,12 @@ fn check_refusals((mut connection, ledger): (PlannedConnection, Ledger)) {
     }
     for (statement, what) in [
         ("UPDATE ledger SET note = (SELECT 1)", "a query within an expression"),
+        ("UPDATE ledger SET (note, amount) = (SELECT 1, 2)", "a query within an expression"),
+        ("UPDATE ledger SET (note, amount) = (SELECT 1, 2) FROM s", "a query within an expression"),
         ("DELETE FROM ledger WHERE rowid = (SELECT max(rowid) FROM ledger)", "a query within an expression"),
         ("UPDATE ledger SET note = w FROM s, o WHERE s.k = o.k", "a query behind FROM"),
+        ("UPDATE ledger SET note = 'x' FROM (SELECT 1)", "a query behind FROM"),
+        ("INSERT INTO ledger(note) VALUES ('x') UNION ALL SELECT 'y'", "a compound query"),
     ] {
         check_missing(&mut connection, statement, what);
     }

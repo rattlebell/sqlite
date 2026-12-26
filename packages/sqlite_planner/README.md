@@ -353,6 +353,10 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   it gets neither.
 - **An UPDATE with FROM of a virtual table that fails.** Within a transaction SQLite takes no savepoint for it, so the
   rows before the one that failed stay changed under ABORT. Here none of them does, as in any other statement.
+- **A column beside an aggregate function in an UPDATE with FROM of a virtual table.** SQLite gathers a column once, by
+  the first value that names it. For a column that gets no value and stands before the one that does, that is the
+  reading for which a module such as FTS5 leaves the value out. So `UPDATE ft SET b = a || max(w) FROM s WHERE
+  k = ft.rowid` sets `b` to NULL there, and to the text of `a` with the greatest `w` behind it here.
 - **An aggregate function behind the name of a result.** In a query whose value a function such as `json_array` takes
   with its subtype, SQLite asks for the subtype too where an expression names the result, as with `r` in
   `HAVING r > 1`. A bound expression does not say that a name stood there, so the function counts as another one and is
