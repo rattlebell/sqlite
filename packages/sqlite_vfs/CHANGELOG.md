@@ -6,6 +6,12 @@ What changed for a user of `rattlebell__sqlite_vfs` in each release, the newest 
 
 ### Breaking changes
 
+- share the log between connections (#76)
+  - `VfsFile::find_lock_elsewhere` is in the place of `is_locked_elsewhere` and answers the kind of the lock. A file of a
+    program has to change with it.
+  - `SharedMemory` is the memory that several connections and processes share over a file such as `<database>-shm`, with
+    its eight locks, together with programs that use the C library of SQLite.
+  - `open_companion_or_read` opens a file beside a database for reading alone where the user may not write it.
 - tell a time that never goes back (#52)
   - `Vfs` has the new method `monotonic_nanoseconds`, the time since a start of its own, for how long something takes. A
     file system of a program has to add it. `MemoryVfs` moves both of its clocks by `sleep` alone.
