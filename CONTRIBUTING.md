@@ -75,7 +75,10 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
 
    `sqlite_planner` does none either, so what stands apart there is the choice of a plan from the program that carries
    it out. Only `write` names what a program of `sqlite_vm` is made of: the other modules name nothing of that package
-   but the values that `plannerVmNames` in `scripts/rules/package-rules.mjs` lists.
+   but the values that `plannerVmNames` in `scripts/rules/package-rules.mjs` lists, and what `plannerModuleVmNames` there
+   adds for one of them, such as the question to a virtual table for `access`. `access` asks a virtual table through
+   `best_index` and `find_function` of its handle, so its module runs while a plan is chosen, which is the one call out
+   of the choice.
 
    In `sqlite`, only `src/engine.rt` and the files below `src/engine/` name `Machine`, `Btree`, or `Pager`: they alone
    run statements and open files.

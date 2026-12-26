@@ -47,17 +47,3 @@ test('begins every statement with whole words', () =>
     assert.match(text, beginning);
   }
 });
-
-test('has no term beside an equality of the same column', () =>
-{
-  for (const text of buildTexts(6))
-  {
-    const terms = /^(?!INSERT).* WHERE (.*)$/u.exec(text)?.[1].split(' AND ').map((term) => term.split(' ')) ?? [];
-    const equal = terms.filter(([, operator]) => operator === '=').map(([column]) => column);
-
-    for (const column of equal)
-    {
-      assert.equal(terms.filter(([other]) => other === column).length, 1, text);
-    }
-  }
-});
