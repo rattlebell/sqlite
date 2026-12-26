@@ -64,7 +64,9 @@ Inside this repository every package reaches the build by path, so neither hold 
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
 | `scripts/check-against-sqlite.sh` | the check against the `sqlite3` of SQLite, the same on a machine and in CI                |
 | `scripts/check-verified-build.sh` | the verified build of every package and the test program, the same on a machine and in CI |
+| `scripts/benchmark.sh`            | measures `sqlite` against the C library, for the table in its README; no check runs it    |
 | `scripts/write-grammar.sh`        | writes the grammar of `sqlite_syntax` from the source of SQLite                           |
+| `scripts/benchmark`               | the cases of `scripts/benchmark.sh` and what runs them, with its tests                    |
 | `scripts/grammar`                 | what `scripts/write-grammar.sh` makes of the tables of Lemon                              |
 | `scripts/interop`                 | the cases of `scripts/check-against-sqlite.sh` and what runs them, with its tests         |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
