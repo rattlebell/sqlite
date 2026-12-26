@@ -243,6 +243,8 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   `build` refuses a report on the row of an ephemeral table or on an index.
 - `Step` says by `counted_as` that no condition narrows its loop, or that it fills an index for this statement alone.
   Only the `StatementCounters` go by it.
+- `RewindSorted` is a `Rewind` forwards that the `StatementCounters` take for a sort, as they do a `Sort`. A program
+  reads with it what it put into an ephemeral index to have rows in order, such as the first ones for a `LIMIT`.
 - A Bloom filter knows a text by its bytes. So a program puts one only before a search whose texts compare by the
   collation `BINARY`: under another one, `JumpIfNotInFilter` would lose rows. `build` does not see this.
 
@@ -261,16 +263,16 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   - each database of the program that connected a virtual table, where that is undone: the schema holds a handle then
     that has ended;
   - the database for whose cookie a program was refused, since another connection changed its schema.
+
+  A program that changes the rows of a schema and writes no cookie counts as little as an `UPDATE sqlite_schema` does in
+  SQLite, which goes on with the schema it read. Only what undoes such a change counts, since the schema may have been
+  read in between.
 - A schema that the `SqlCompiler` read within the statement, by `Instruction::ReadSchema`, is not among them: the
   compiler has it already. It is once a later change follows, or the change that was read is undone.
 - `ReadSchema` stands behind the last row and the cookie of a change. A schema that the compiler cannot read, or that is
   past its limits, is the failure of the statement, which undoes the change as after any other failure. So no statement
   leaves a schema behind that its connection cannot read. In a machine without a compiler the instruction does nothing,
   and `take_changed_schemas` names the database.
-
-  A program that changes the rows of a schema and writes no cookie counts as little as an `UPDATE sqlite_schema` does in
-  SQLite, which goes on with the schema it read. Only what undoes such a change counts, since the schema may have been
-  read in between.
 - `attach` takes a database of any text encoding. A program over one whose encoding is not its own is
   `VmError::EncodingDiffers`, as SQLite refuses to attach it.
 - No later `attach` gives an id again. A copy takes the id that its program names, which can be that of a database that
