@@ -1,9 +1,13 @@
 import { buildJoin } from '../../planner/joins.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
-import { compareReadBehind, compareStatement, findDifferences, withoutPlans } from '../../planner/sessions.mjs';
+import {
+  compareReadBehind, compareStatement, findDifferences, openSamplingSession, withoutPlans,
+} from '../../planner/sessions.mjs';
 import { statisticsOf } from '../../planner/sql-parts.mjs';
 import { buildChange, buildStatement, canGiveRandomRowid, readTable } from '../../planner/statements.mjs';
-import { buildConstrainedTable, buildIndexedTable, buildJoinedTables, buildTable } from '../../planner/tables.mjs';
+import {
+  buildConstrainedTable, buildIndexedTable, buildJoinedTables, buildSampledJoinedTables, buildSampledTable, buildTable,
+} from '../../planner/tables.mjs';
 
 // The database that compareEach hands over is no options of compareStatement.
 const compareQuery = (session, statement) => compareStatement(session, statement);
@@ -91,6 +95,26 @@ export const plannerStatementCases = createSessionCases([
     statementCount: 40,
     fewestTaken: 0.4,
     buildDatabase: buildJoinedTables,
+    openDatabase: compareEach(buildJoin, compareQuery),
+  },
+  {
+    name: 'searches with samples',
+    unit: 'table',
+    databaseCount: 150,
+    statementCount: 40,
+    fewestTaken: 0.5,
+    buildDatabase: buildSampledTable,
+    openSession: openSamplingSession,
+    openDatabase: compareEach(buildStatement, compareQuery),
+  },
+  {
+    name: 'joins with samples',
+    unit: 'database',
+    databaseCount: 75,
+    statementCount: 40,
+    fewestTaken: 0.4,
+    buildDatabase: buildSampledJoinedTables,
+    openSession: openSamplingSession,
     openDatabase: compareEach(buildJoin, compareQuery),
   },
 ]);

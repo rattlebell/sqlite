@@ -12,6 +12,7 @@ export const buildScope = (table, encoding) =>
     filters: table.indexes.flatMap((index) => (index.filter === null ? [] : [index.filter])),
     encoding: encoding,
     statement: { hasFault: false },
+    hasSamples: table.hasSamples,
   };
 };
 

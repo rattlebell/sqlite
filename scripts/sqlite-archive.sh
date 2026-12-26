@@ -1,13 +1,15 @@
 # The archives of the SQLite the port follows, which the scripts take from sqlite.org. A script sources this behind
 # script-base.sh. It sets sqlite_version, the name and the hash of each archive, and sqlite_source_folder, the folder
-# all members of the source archive stand in, and defines unpack_sqlite_archive.
+# all members of the source archive stand in, and sqlite_cache, the folder of the cache of the user that keeps what the
+# scripts take or build of SQLite, and defines unpack_sqlite_archive.
 #
-# An archive comes from the site once and stays in the cache of the user.
+# An archive comes from the site once and stays in that cache.
 
 sqlite_version=3.55.0
 sqlite_archive_number=3550000
 sqlite_archive_address=https://sqlite.org/2026
 sqlite_source_folder="sqlite-src-$sqlite_archive_number"
+sqlite_cache="${XDG_CACHE_HOME:-$HOME/.cache}/rattlebell-sqlite"
 
 # Each archive with the SHA3-256 https://sqlite.org/download.html prints for it.
 sqlite_tools_archive="sqlite-tools-linux-x64-$sqlite_archive_number.zip"
@@ -32,14 +34,13 @@ unpack_sqlite_archive() {
   archive_folder=$3
   shift 3
   archive_url="$sqlite_archive_address/$archive_name"
-  archive_cache="${XDG_CACHE_HOME:-$HOME/.cache}/rattlebell-sqlite"
-  archive="$archive_cache/$archive_name"
+  archive="$sqlite_cache/$archive_name"
   if [ ! -f "$archive" ]; then
     curl --fail --silent --show-error --location --retry 3 --max-time 120 --output "$archive_folder/$archive_name" \
       "$archive_url" || fail "sqlite.org gave no $archive_url: try again later"
     has_sqlite_archive_hash "$archive_folder/$archive_name" "$archive_hash" ||
       fail "the SHA3-256 of $archive_url is not $archive_hash"
-    mkdir -p "$archive_cache"
+    mkdir -p "$sqlite_cache"
     mv "$archive_folder/$archive_name" "$archive"
   fi
   # A copy that is damaged or was changed since fails too.

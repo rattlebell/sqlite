@@ -99,8 +99,9 @@ the same statements with the same messages.
 scripts/check-against-sqlite.sh
 ```
 
-It runs on x86-64 Linux alone, and fetches `sqlite3` from sqlite.org on its first run; the header of the script says how
-to name one that is there already. On another machine, the run of CI on your pull request gives the verdict.
+It runs on x86-64 Linux alone, and fetches `sqlite3` and the source of SQLite from sqlite.org on its first run, of which
+it compiles a second one with a C compiler and `make`; the header of the script says how to name a `sqlite3` that is
+there already. On another machine, the run of CI on your pull request gives the verdict.
 
 The verified build is a third check:
 

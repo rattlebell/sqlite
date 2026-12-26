@@ -18,10 +18,11 @@ aggregates, GROUP BY, HAVING, and DISTINCT. It plans INSERT, UPDATE, and DELETE 
 constraint, and conflict clause, with ON CONFLICT and RETURNING, with its triggers, and with foreign keys and their
 actions where the connection enforces them. It plans an UPDATE with one stored table behind FROM, an INSERT into a view
 with INSTEAD OF triggers, and one into a virtual table. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE,
-VACUUM, and EXPLAIN of all these. ANALYZE writes `sqlite_stat1` alone, as a build of SQLite without
-`SQLITE_ENABLE_STAT4` does. Everything else is an `Err` of the kind `Unsupported`, which names what is missing: of a
-query, a window, a compound, and a query within it, of a change, UPDATE and DELETE of a view or of a virtual table,
-several tables or a query behind the FROM of an UPDATE, and any FROM of an UPDATE within a trigger.
+VACUUM, and EXPLAIN of all these. Where a database has samples in `sqlite_stat4`, a plan goes by them as a SQLite built
+with `SQLITE_ENABLE_STAT4` does. ANALYZE writes `sqlite_stat1` alone, as a build without it does. Everything else is an
+`Err` of the kind `Unsupported`, which names what is missing: of a query, a window, a compound, and a query within it,
+of a change, UPDATE and DELETE of a view or of a virtual table, several tables or a query behind the FROM of an UPDATE,
+and any FROM of an UPDATE within a trigger.
 
 ## Example
 
@@ -60,9 +61,10 @@ assert_eq!(program.parameter_count(), 1);
   reads, and the values that the parameters have right now, or fewer where the last ones have none yet. The other
   settings come with the statement.
 - `Statistics` holds what ANALYZE found out, for each database. `DatabaseStatistics::queries(&schema)` gives the
-  statements that read it, and `DatabaseStatistics::from_rows(&schema, &rows)` takes the rows of each of them, in the
-  same order. `Statistics::replace` puts that in the place of what was known of the database, and `Statistics::detach`
-  forgets it.
+  statements that read it, one for each of `sqlite_stat1` and `sqlite_stat4` that is there, and
+  `DatabaseStatistics::from_rows(&schema, &rows)` takes the rows of each of them, in the same order. The samples are
+  values of the indexed columns, which can be personal data. `Statistics::replace` puts that in the place of what was
+  known of the database, and `Statistics::detach` forgets it.
 - `PlannerSettings { uses_automatic_indexes, reverses_unordered_rows, analysis_limit }` is what
   `PRAGMA automatic_index`, `PRAGMA reverse_unordered_selects`, and `PRAGMA analysis_limit` set. The first one is on in
   a new connection. An ANALYZE has the limit from the moment it is planned.
@@ -128,8 +130,9 @@ A program also rests on some values of its parameters. So keep a copy of `read_p
 `fit` before each run with other values. Where they do not fit, plan the statement again first, else rows can be
 missing. The plan rests on the whole value where it decides which rows an index has to give, such as the pattern in
 `x LIKE ?`, and on a LIMIT. Where a value only tells how many rows to expect, as in `x = ? ORDER BY y`, it rests on
-whether that is 0 or 1, so a change from 5 to 6 needs no new plan, and one from 5 to 1 does. Every other parameter can
-take any value. `PlannedParameters` holds the values themselves, so treat it as you treat them.
+whether that is 0 or 1, so a change from 5 to 6 needs no new plan, and one from 5 to 1 does. With samples of an index
+over `x` it rests on the whole value there too, since a frequent value can ask for another way than a rare one. Every
+other parameter can take any value. `PlannedParameters` holds the values themselves, so treat it as you treat them.
 
 A program that changes the schema writes no encoding, where the first CREATE of SQLite writes that of the connection
 beside the schema format. A program runs in one encoding, and every database has it from the start. So give a database
@@ -236,7 +239,7 @@ statement with few filters has them as large here. A trigger can run inside of i
 that the setting has by default it has 500,000 bytes at most. A smaller filter spares fewer searches. It changes neither
 a plan nor an answer.
 
-Three more bounds end no statement. Past them the plan can be another one than that of SQLite. The answer stays right,
+Four more bounds end no statement. Past them the plan can be another one than that of SQLite. The answer stays right,
 but rows without ORDER BY can come in another order:
 
 - Each side of an OR that is searched by an index of its own is searched and written with every condition around the OR.
@@ -245,12 +248,19 @@ but rows without ORDER BY can come in another order:
 - ORs inside of each other are taken apart 100 levels deep.
 - From two sides that compare the same value, such as `(a = 1 AND b = 2) OR (a > 1 AND b = 3)`, SQLite takes what holds
   for both. Here 1,000 pairs of comparisons are looked at for one OR.
+- An index has 1,000 samples at most, with 4,194,304 bytes together. One with more counts as an index without samples.
+  ANALYZE writes 24. What a broken sample holds is read as SQLite reads it, and never past its end.
 
 ## What differs from SQLite
 
 - **This version** turns no EXISTS into a join. SQLite can choose other loops by that, so rows without ORDER BY can come
-  in another order there, and with LIMIT other rows. The samples of `sqlite_stat4`, which a SQLite built with
-  `SQLITE_ENABLE_STAT4` writes and goes by, are not read.
+  in another order there, and with LIMIT other rows.
+- **The samples of `sqlite_stat4`** decide here wherever they are there. The `sqlite3` of sqlite.org does not read them,
+  so over such a database this package plans as a build with `SQLITE_ENABLE_STAT4` does. That build also calls a
+  function of constants while it plans, as in `x = abs(-5)`, to look for its value among the samples, and ends the
+  statement there if the call fails. Here such a value counts as one that is not known, so another way to the rows can
+  be chosen. An index whose samples stand under two names, its own and that of its table WITHOUT ROWID, has all of them
+  here, and in SQLite as many as the first name has. No ANALYZE writes such rows.
 - **A virtual column of the type ANY.** SQLite ends some queries over an index with such a column of a STRICT table by
   `internal query planner error`. This package answers them, and also those over a partial index whose filter compares
   rows, such as `WHERE (a, b) = (1, 2)`, where SQLite fails in the same way if the index lacks one of the columns.
@@ -279,9 +289,10 @@ but rows without ORDER BY can come in another order:
   table whose generated columns read each other, which only `PRAGMA writable_schema` can make, where SQLite says
   `generated column loop on "d"`.
 - **ANALYZE** writes no `sqlite_stat4`, and where that table is there from another build, it deletes the rows as SQLite
-  without `SQLITE_ENABLE_STAT4` does. The order of its rows in `sqlite_stat1` can be another one where the connection
-  dropped a table before, as `sqlite_schema` says. Under `PRAGMA analysis_limit` SQLite can go round for ever in an
-  index whose entries are out of order. Here the statement then ends with `database disk image is malformed`.
+  without `SQLITE_ENABLE_STAT4`, such as the `sqlite3` of sqlite.org, does. So behind it a plan goes by `sqlite_stat1`
+  alone. The order of its rows in `sqlite_stat1` can be another one where the connection dropped a table before, as
+  `sqlite_schema` says. Under `PRAGMA analysis_limit` SQLite can go round for ever in an index whose entries are out of
+  order. Here the statement then ends with `database disk image is malformed`.
 - **Statistics that go.** SQLite keeps the `sz=` of an index, and the number of rows of a table that has none in
   `sqlite_stat1` any more, until it reads the schema again. Here both go as the statistics are read again, so behind a
   second ANALYZE the two can choose other loops.
