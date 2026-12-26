@@ -12,6 +12,8 @@ What changed for a user of `rattlebell__sqlite_vfs` in each release, the newest 
   - `SharedMemory` is the memory that several connections and processes share over a file such as `<database>-shm`, with
     its eight locks, together with programs that use the C library of SQLite.
   - `open_companion_or_read` opens a file beside a database for reading alone where the user may not write it.
+  - `Vfs::delete_if_there` takes a missing file as deleted, and `VfsFile::read_whole_at` a file that ends too early as an
+    error. A file system of a program has both without a change.
 - tell a time that never goes back (#52)
   - `Vfs` has the new method `monotonic_nanoseconds`, the time since a start of its own, for how long something takes. A
     file system of a program has to add it. `MemoryVfs` moves both of its clocks by `sleep` alone.
