@@ -192,6 +192,8 @@ What a planner does with a bound statement:
 - `Uniqueness::has_no_nulls` tells whether SQLite takes a unique index for one whose key is never NULL, on which the
   weight of the index, the entries it compares, and what ANALYZE counts depend. An expression in `Index::key` stands
   there with its COLLATE, which counts where another one is compared with it.
+- `Uniqueness::is_before_value` tells of the index of `x UNIQUE AS (…)` that SQLite never looks in it for the expression
+  of the column, as it does in that of `x AS (…) UNIQUE` and in one of CREATE INDEX.
 - `SourceName` is how EXPLAIN QUERY PLAN calls a source or a target.
 - `BoundSource::named_columns` is what SQLite asks whether an index covers a source: `colUsed`. It can hold more than
   the expressions read, since a test for NULL that is answered leaves no column behind. A generated column in it means

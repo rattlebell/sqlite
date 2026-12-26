@@ -148,6 +148,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - build on `rattlebell__sqlite_syntax` 0.2.0 (#69)
   - The `Text` and the `Limits` it takes are those of this version.
   - The `direction` of an `IndexTerm` and of a `SortOrder` is a `SortDirection` of `sqlite_format`.
+- tell which unique index was made before the value of its column (#74)
+  - `Uniqueness` has the field `is_before_value`, whether it is the UNIQUE of a generated column in front of its
+    `AS (…)`. SQLite does not look for the expression of the column in the entries of such an index.
 
 ### Features
 
