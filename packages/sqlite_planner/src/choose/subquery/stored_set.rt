@@ -1,0 +1,111 @@
+#![dialect(Rust)]
+
+//! The queries behind an IN whose rows stand in a table or in an index already. `isCandidateForInOpt` and
+//! `sqlite3FindInIndex` in `expr.c`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{
+    BoundCore, BoundExpressionKind, BoundIndex, BoundSelect, BoundSourceKind, BoundSubquery, BoundTable,
+    ComparisonRule, IndexTerm, IndexValue, RowField,
+};
+use rattlebell__sqlite_vm::Affinity;
+
+use crate::plan::select::StoredSet;
+
+/// The entries of an index with as many columns do not serve. `BMS` in `sqliteInt.h`.
+const TOO_MANY_COLUMNS: usize = 63;
+
+/// What the rows of a set are for.
+#[derive(Clone, Copy, core::cmp::PartialEq)]
+pub(crate) enum SetPurpose {
+    /// A value is looked for among them.
+    Membership,
+    /// A loop goes through them, each one once.
+    Loop,
+}
+
+/// What of the stored rows serves as `set`, whose results compare with the values on the left side by `rules`.
+pub(crate) fn stored_set(
+    set: &BoundSubquery,
+    rules: &[ComparisonRule],
+    purpose: SetPurpose,
+) -> Option<StoredSet> {
+    let (table, fields) = plain_columns(set)?;
+    if fields[..] == [RowField::Rowid] {
+        return Some(StoredSet { table: Arc::clone(table), index: None, columns: vec![0] });
+    }
+    if fields.len() != rules.len() || !fields.iter().zip(rules).all(|(field, rule)| keeps_values(table, *field, rule)) {
+        return None;
+    }
+    let mut indexes = table.indexes.iter().enumerate();
+    indexes.find_map(|(place, bound)| {
+        let columns = places_in_entries(bound, &fields, rules, purpose)?;
+        Some(StoredSet { table: Arc::clone(table), index: Some(place), columns })
+    })
+}
+
+/// The table and its columns that a query gives, each as it stands there, for each row of the table.
+fn plain_columns(set: &BoundSubquery) -> Option<(&Arc<BoundTable>, Vec<RowField>)> {
+    let BoundSubquery { query: BoundSelect { first, compounds, limit, .. }, is_correlated } = set;
+    let BoundCore::Query(query) = first else { return None };
+    if *is_correlated || !compounds.is_empty() || limit.is_some() || query.is_aggregate || query.filter.is_some() {
+        return None;
+    }
+    let [source] = &query.sources[..] else { return None };
+    let BoundSourceKind::Table { table, .. } = &source.kind else { return None };
+    let fields = query.results.iter().map(|result| match &result.kind {
+        BoundExpressionKind::Column(column) => Some(column.field),
+        _ => None,
+    });
+    Some((table, fields.collect::<Option<_>>()?))
+}
+
+/// Whether the values of a column compare by a rule as they stand.
+fn keeps_values(table: &BoundTable, field: RowField, rule: &ComparisonRule) -> bool {
+    match rule.affinity {
+        None | Some(Affinity::Blob | Affinity::Text) => true,
+        Some(_) => match field {
+            RowField::Rowid => true,
+            RowField::Column(column) => {
+                let affinity = table.table.columns.get(column.position()).map(|column| column.affinity);
+                !matches!(affinity, None | Some(Affinity::Blob | Affinity::Text))
+            }
+        },
+    }
+}
+
+/// For each of the fields its place in the entries of an index, if those begin with all of them in some order.
+fn places_in_entries(
+    bound: &BoundIndex,
+    fields: &[RowField],
+    rules: &[ComparisonRule],
+    purpose: SetPurpose,
+) -> Option<Vec<usize>> {
+    let index = &*bound.index;
+    let terms: Vec<&IndexTerm> = index.entry_terms().take(TOO_MANY_COLUMNS).collect();
+    if terms.len() < fields.len() || terms.len() >= TOO_MANY_COLUMNS || bound.filter.is_some() {
+        return None;
+    }
+    let gives_twice = index.key.len() > fields.len() || (terms.len() > fields.len() && index.uniqueness.is_none());
+    if purpose == SetPurpose::Loop && gives_twice {
+        return None;
+    }
+    let first_terms = terms.get(..fields.len())?;
+    let mut places: Vec<usize> = Vec::with_capacity(fields.len());
+    for (field, rule) in fields.iter().zip(rules) {
+        // Under another name of the rowid SQLite does not find it here.
+        let is_field = |term: &&IndexTerm| match &term.value {
+            IndexValue::Rowid => *field == RowField::Rowid,
+            IndexValue::Column(column) => *field == RowField::Column(*column),
+            IndexValue::Expression(_) => false,
+        };
+        let is_same = |term: &&IndexTerm| is_field(term) && rule.collation.name.eq_ignore_case(&term.collation);
+        let place = first_terms.iter().position(is_same)?;
+        if places.contains(&place) {
+            return None;
+        }
+        places.push(place);
+    }
+    Some(places)
+}

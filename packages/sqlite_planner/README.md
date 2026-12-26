@@ -14,16 +14,18 @@ This version plans a query over up to 64 stored tables, with every kind of join,
 of a table WITHOUT ROWID, as SQLite chooses, and what needs no table. More tables are the error `TooManyTables`. Where
 SQLite does, a join fills an [automatic index](https://sqlite.org/optoverview.html#autoindex) over a table that has no
 useful one, and a Bloom filter that spares it searches for keys that a table lacks. A query can gather its rows by
-aggregates, GROUP BY, HAVING, and DISTINCT. It plans INSERT, UPDATE, and DELETE over a stored table, with every index,
-constraint, and conflict clause, with ON CONFLICT and RETURNING, with its triggers, and with foreign keys and their
-actions where the connection enforces them. It plans an UPDATE with one stored table behind FROM, an INSERT into a view
-with INSTEAD OF triggers, and one into a virtual table. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE,
-VACUUM, and EXPLAIN of all these, and the checks of PRAGMA integrity_check, quick_check, and foreign_key_check. Where a
-database has samples in `sqlite_stat4`, a plan goes by them as a SQLite built with `SQLITE_ENABLE_STAT4` does. ANALYZE
-writes `sqlite_stat1` alone, as a build without it does. Everything else is an `Err` of the kind `Unsupported`, which
-names what is missing: of a query, a window, a compound, and a query within it, of a change, UPDATE and DELETE of a view
-or of a virtual table, several tables or a query behind the FROM of an UPDATE, and any FROM of an UPDATE within a
-trigger.
+aggregates, GROUP BY, HAVING, and DISTINCT. Its expressions can hold further queries: for a value or a row of values, in
+EXISTS, and behind IN, inside of each other and with columns and aggregates of the queries around them. It plans INSERT,
+UPDATE, and DELETE over a stored table, with every index, constraint, and conflict clause, with ON CONFLICT and
+RETURNING, with its triggers, and with foreign keys and their actions where the connection enforces them. It plans an
+UPDATE with one stored table behind FROM, an INSERT into a view with INSTEAD OF triggers, and one into a virtual table.
+It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE, VACUUM, and EXPLAIN of all these, and the checks of
+PRAGMA integrity_check, quick_check, and foreign_key_check. Where a database has samples in `sqlite_stat4`, a plan goes
+by them as a SQLite built with `SQLITE_ENABLE_STAT4` does. ANALYZE writes `sqlite_stat1` alone, as a build without it
+does. Everything else is an `Err` of the kind `Unsupported`, which names what is missing: of a query, a window, a
+compound, and a query, a view, a common table, or a virtual table behind FROM, of every other statement, a query within
+an expression, and of a change, UPDATE and DELETE of a view or of a virtual table, several tables or a query behind the
+FROM of an UPDATE, and any FROM of an UPDATE within a trigger.
 
 ## Example
 
@@ -230,24 +232,26 @@ Hostile input is an error, never a panic. The bounds of `sqlite_schema` hold for
 nest at most 5,000 levels here, by the measure of `BoundExpression::levels`, else `TreeTooDeep`, so that `compile` and
 `describe`, which go down the tree, overflow no stack of 8 MB. The deepest statement needs most of it. A thread that
 `std` starts has 2 MB unless told otherwise, and an overflow of the stack ends the process, so call both on a thread
-with 8 MB. SQLite takes 1,000 operations inside of each other, which are 3,000 levels at most. Generated columns that
-name each other are written anew wherever they are named, and a DEFAULT for each INSERT that leaves its column out and
-each foreign key that sets it, with 1,000,000 expressions a statement at most, else `TooLarge`; SQLite has no such
-bound. Under REPLACE every unique index writes how a row leaves the table: its entries in all the other indexes, the
-search for each parent and for the children of each key, and the call of each trigger. So the program grows with the
-square of the number of indexes, and with the product of it and the number of keys and triggers. An ON CONFLICT clause
-with DO UPDATE is written once for each unique key that it answers for: the whole update of the other row, with all that
-this sets off and with each expression of RETURNING. The changes of a statement and of all the triggers and actions that
-it sets off have 5,000,000 such parts at most, else `TooManyChangeParts`, which comes before any of them is written. The
-indexes that a statement fills count too, and so do the tables that a VACUUM copies, and the indexes that an ANALYZE
-counts, with 13 parts for each column of a key. A part
-is a column of a row, a term of an entry, or an old column that a trigger reads, and a search or a scan has some for
-each column of the key, of the table, and of the index it reads. SQLite ends at 250,000,000 instructions. What a
-statement repeats of the texts and BLOBs of the schema, such as a long DEFAULT for each index, each step of a trigger,
-and each foreign key that sets it, or a long name in each message and in the line of the plan for each table that is
-joined, and of its own in an ON CONFLICT clause, has 250,000,000 bytes at most, all together, else
-`TooManyRepeatedBytes`. The same bound holds for the lines of an EXPLAIN, whose instructions each name the whole key
-that they work with.
+with 8 MB. SQLite takes 1,000 operations inside of each other, which are 3,000 levels at most. A query within an
+expression counts for 12 levels beside those of its own expressions. It is planned anew for each place where its value
+is computed, and what stands inside of it with it, such as for each term of ORDER BY that names a result with a query.
+The expressions of all these plans are 1,000,000 at most, else `TooLarge`. Generated columns that name each other are
+written anew wherever they are named, and a DEFAULT for each INSERT that leaves its column out and each foreign key that
+sets it, with 1,000,000 expressions a statement at most, else `TooLarge`; SQLite has no such bound. Under REPLACE
+every unique index writes how a row leaves the table: its entries in all the other indexes, the search for each parent
+and for the children of each key, and the call of each trigger. So the program grows with the square of the number of
+indexes, and with the product of it and the number of keys and triggers. An ON CONFLICT clause with DO UPDATE is written
+once for each unique key that it answers for: the whole update of the other row, with all that this sets off and with
+each expression of RETURNING. The changes of a statement and of all the triggers and actions that it sets off have
+5,000,000 such parts at most, else `TooManyChangeParts`, which comes before any of them is written. The indexes that a
+statement fills count too, and so do the tables that a VACUUM copies, and the indexes that an ANALYZE counts, with 13
+parts for each column of a key. A part is a column of a row, a term of an entry, or an old column that a trigger reads,
+and a search or a scan has some for each column of the key, of the table, and of the index it reads. SQLite ends
+at 250,000,000 instructions. What a statement repeats of the texts and BLOBs of the schema, such as a long DEFAULT for
+each index, each step of a trigger, and each foreign key that sets it, or a long name in each message and in the line of
+the plan for each table that is joined, and of its own in an ON CONFLICT clause, has 250,000,000 bytes at most, all
+together, else `TooManyRepeatedBytes`. The same bound holds for the lines of an EXPLAIN, whose instructions each name
+the whole key that they work with.
 
 An ANALYZE without a name writes every database but the temporary one, and a transaction of the machine writes one such
 database at most. So it fails with `a transaction cannot write several databases` while another one is attached. To name
@@ -265,11 +269,11 @@ What is done with a row stands in the program once, and both passes call it. Of 
 searches by WHERE in its second pass, so a program holds WHERE twice at most for that.
 
 The Bloom filters of a statement have 1,000,000,000 bytes at most, all together, and one has no more than half of what
-the others left. SQLite gives each a byte for a row that the statistics speak of, from 10,000 to 10,000,000, so a
-statement with few filters has them as large here. A trigger can run inside of itself as often as
-`SchemaSettings::trigger_depth` of `sqlite_schema` allows, so one of its filters counts as that many. With the 1,000
-that the setting has by default it has 500,000 bytes at most. A smaller filter spares fewer searches. It changes neither
-a plan nor an answer.
+the others left. SQLite gives each a byte for a row that the statistics speak of, from 10,000 to 10,000,000, and one
+over the rows behind an IN 10,000, so a statement with few filters has them as large here. A trigger can run inside of
+itself as often as `SchemaSettings::trigger_depth` of `sqlite_schema` allows, so one of its filters counts as that many.
+With the 1,000 that the setting has by default it has 500,000 bytes at most. A smaller filter spares fewer searches. It
+changes neither a plan nor an answer.
 
 Four more bounds end no statement. Past them the plan can be another one than that of SQLite. The answer stays right,
 but rows without ORDER BY can come in another order:
@@ -307,6 +311,12 @@ page many times, which is damage, a walk can take very long, as in SQLite.
   same, so if that lacks what the column is computed from, SQLite ends the query by `internal query planner error`.
   This package goes to the row and answers. So it does for a partial index whose filter compares rows, such as
   `WHERE (a, b) = (1, 2)`, where SQLite fails in the same way if the index lacks one of the columns.
+- **The set of an IN once more.** A copy of a query behind an IN, such as that in a result which ORDER BY names, takes
+  the rows that the query itself gave, but only if no other set was written since. SQLite tells the last set by its
+  number modulo 8, so in a statement with more than eight queries it can take another one for that set and still find
+  the rows. A search by some values of a row in front of an IN counts as a query more. Its plan then says
+  `REUSE LIST SUBQUERY` where that of this package has the lines of the query again. The rows of VALUES are gathered
+  again where two loops, or a loop and a condition behind it, ask for the same ones. The answer is the same.
 - **A key that is taken again.** Where REPLACE makes an UPDATE of a table WITHOUT ROWID remove a row, and what that sets
   off puts another row under the same key, the statement fails with `UNIQUE constraint failed`, as every such change
   does. For a primary key of several columns SQLite 3.55.0 misses that row: it writes over it and leaves its entries in

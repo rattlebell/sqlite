@@ -3,16 +3,18 @@
 //! A query with GROUP BY, or with a DISTINCT that is one. `tag-select-0810` in `select.c`.
 
 use rattlebell__sqlite_schema::{
-    BoundExpression, BoundExpressionKind, BoundQuery, ColumnIndex, OrderedValue, ResultOrder, SortTerm, SourceId,
+    BoundExpression, BoundExpressionKind, BoundQuery, ColumnIndex, GroupTerm, OrderedValue, ResultOrder, SortTerm,
+    SourceId,
 };
 
 use crate::access::{LoopPurpose, OrderUse};
 use crate::choose::select::calls::distinct_argument;
-use crate::choose::select::core::ordered_expressions;
+use crate::choose::select::core::{ordered_expressions, CoreQuestion};
 use crate::choose::select::gathered::GatheredColumns;
 use crate::choose::select::grouping::{distinct_plan, wanted_argument, Grouping};
 use crate::choose::select::having::GroupConditions;
 use crate::choose::Chooser;
+use crate::cost::estimate::LogEstimate;
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::computed_row::{read_from, ExpressionPlace};
 use crate::plan::aggregate::{GroupsPlan, SortedRows};
@@ -23,19 +25,19 @@ impl Chooser<'_> {
     /// How the query gives a row for each group of `grouping`. Of a DISTINCT that is one, equal rows are a group.
     pub(crate) fn grouped_core(
         &mut self,
-        query: &BoundQuery,
+        question: CoreQuestion<'_>,
         grouping: &Grouping,
-        order_by: &[ResultOrder],
     ) -> Result<CorePlan, PlanError> {
+        let CoreQuestion { query, order_by, .. } = question;
         let is_for_distinct = query.group_by.is_empty();
-        let mut row = self.gathered_row()?;
-        let read = query.results.iter().map(|result| row.read(result, ExpressionPlace::VALUE));
+        let mut row = self.gathered_row(query)?;
+        let read = query.results.iter().map(|result| row.read(result, question.place_of_results));
         let mut results = read.collect::<Result<Vec<_>, _>>()?;
-        let ordered = map_order(order_by, |expression| row.read(expression, ExpressionPlace::VALUE))?;
+        let ordered = row.read_order(question)?;
         let conditions = GroupConditions::of(query, &grouping.terms)?;
         let left = conditions.having.as_ref();
         let having = left.map(|having| row.read(having, ExpressionPlace::CONDITION)).transpose()?;
-        row.check_arguments()?;
+        self.take_in_row(&row)?;
 
         let argument = distinct_argument(&row.calls)?;
         let wanted = grouping.wanted();
@@ -54,7 +56,9 @@ impl Chooser<'_> {
         };
         let loops = self.query_loops(query, &conditions.of_rows, purpose)?;
 
-        let of_terms = grouping.terms.iter().map(|term| loops.read_entries(&term.term.expression));
+        // A term that is a result is a copy of it, down to who asks for its subtype.
+        let place_of = |term: &GroupTerm| term.result.map_or(ExpressionPlace::VALUE, |_| question.place_of_results);
+        let of_terms = grouping.terms.iter().map(|term| loops.read_entries_at(&term.term.expression, place_of(term)));
         let terms = of_terms.collect::<Result<Vec<_>, _>>()?;
         let of_calls = row.calls.iter().map(|call| loops.read_entries_for_group(&call.expression, call.place()));
         let mut calls = of_calls.collect::<Result<Vec<_>, _>>()?;
@@ -62,12 +66,14 @@ impl Chooser<'_> {
         let is_sorted = loops.order().term_count < terms.len();
         let (loops, sorted) = if is_sorted {
             // Whatever is computed from a row but the terms comes from what the sorter kept of it.
-            let mut sorted = GatheredColumns::behind(self.numbering.next_source()?, terms.clone());
+            let source = self.numbering.next_source()?;
+            let mut sorted = GatheredColumns::behind(source, loops.rows().into_iter(), terms.clone());
             bare_columns = bare_columns.iter().map(|column| sorted.read(column)).collect();
             calls = calls.iter().map(|call| sorted.read_within(call)).collect::<Result<_, _>>()?;
-            let columns = self.expressions(sorted.values.get(terms.len()..).unwrap_or_default())?;
-            let rows = SortedRows { source: sorted.source, columns, is_for_distinct };
-            (loops.settle(sorted.values.iter())?, Some(rows))
+            let loops = loops.settle(sorted.values.iter())?;
+            let columns = sorted.values.get(terms.len()..).unwrap_or_default();
+            let columns = self.within_rows(loops.row_count, |chooser| chooser.expressions(columns))?;
+            (loops, Some(SortedRows { source, columns, is_for_distinct }))
         } else {
             let of_calls = calls.into_iter().zip(&row.calls);
             let read = of_calls.map(|(read, call)| loops.read_entries_at(&call.computed_parts(read)?, call.place()));
@@ -81,16 +87,20 @@ impl Chooser<'_> {
         let keys = self.numbering.next_source()?;
         let compared: &[ResultOrder] = if is_distinct { &[] } else { &sorted_by };
         read_results_from_keys(query, grouping, compared, (keys, &mut results))?;
+        self.inner_queries.copy_sorted(&mut results, compared)?;
 
-        let group = self.gathered_plan(&loops, &row, (bare_columns, calls), having)?;
-        let mut planned_terms = Vec::with_capacity(terms.len());
-        for (term, expression) in grouping.terms.iter().zip(&terms) {
-            planned_terms.push(SortTerm { expression: self.expression(expression)?, order: term.term.order.clone() });
-        }
+        // Behind a sorter the loops have come to their end.
+        let row_count = if is_sorted { LogEstimate::ONE } else { loops.row_count };
+        let group = self.gathered_plan(&loops, &row, (bare_columns, calls), row_count, having)?;
+        let planned_terms = self.within_rows(loops.row_count, |chooser| chooser.expressions(&terms))?;
+        let of_terms = planned_terms.into_iter().zip(&grouping.terms);
+        let planned_terms =
+            of_terms.map(|(expression, term)| SortTerm { expression, order: term.term.order.clone() }).collect();
+        results.truncate(question.computed_results().len());
         let rows = RowsPlan::Groups(Box::new(GroupsPlan { group, terms: planned_terms, keys, sorted }));
         Ok(CorePlan {
             rows,
-            results: self.expressions(&results)?,
+            results: self.expressions_at(&results, question.place_of_results)?,
             distinct: is_distinct.then(|| distinct_plan(&query.results, RowDistinction::Unknown)),
             ordered_by: Vec::new(),
             sorted_by: map_order(&sorted_by, |expression| self.expression(expression))?,

@@ -8,9 +8,12 @@ mod change;
 pub(crate) mod check;
 mod expression;
 mod select;
+mod subquery;
 mod table_copy;
 mod table_loops;
 mod upkeep;
+
+use std::collections::BTreeSet;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_schema::{
@@ -21,12 +24,16 @@ use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::DatabaseId;
 
 use crate::choose::change::effects::programs::ProgramNotes;
+use crate::choose::select::WantedRows;
+use crate::choose::subquery::InnerQueries;
+use crate::cost::estimate::LogEstimate;
 use crate::environment::{encoding_of, PlanEnvironment};
 use crate::error::PlanError;
+use crate::expression::inner_query::ComputedRows;
 use crate::expression::parameters::BoundParameters;
 use crate::plan::change::ChangePlan;
 use crate::plan::row_program::ChangeOrder;
-use crate::plan::select::{SelectBody, SelectPlan};
+use crate::plan::select::{QueryName, SelectBody, SelectPlan};
 use crate::plan::statement::{ProgramHeader, ProgramPlan, StatementBody, StatementPlan, TaskPlan};
 
 /// Chooses how `statement` is carried out. It reads no database: all it rests on stands in the statement and in
@@ -35,12 +42,21 @@ pub fn plan(statement: &PreparedStatement, environment: &PlanEnvironment<'_>) ->
     let encoding = encoding_of(environment.catalog)?;
     let parameter_count = statement.parameters.count as usize;
     let header = ProgramHeader::new(encoding, statement.databases.clone(), parameter_count, &statement.settings);
+    let mut numbering = statement.numbering.clone();
     let mut chooser = Chooser {
         environment: *environment,
         settings: &statement.settings,
         parameters: BoundParameters::new(environment.parameters, encoding),
-        numbering: statement.numbering.clone(),
+        computed_rows: ComputedRows {
+            first_added: numbering.next_source()?,
+            gathered: BTreeSet::new(),
+            over_correlated_queries: BTreeSet::new(),
+            with_subtypes: BTreeSet::new(),
+        },
+        numbering,
         program_notes: ProgramNotes::default(),
+        rows_around: LogEstimate::ONE,
+        inner_queries: InnerQueries::default(),
     };
     let body = chooser.statement(&statement.kind, &statement.row_programs)?;
     let read_parameters = chooser.parameters.into_planned();
@@ -55,10 +71,28 @@ pub(crate) struct Chooser<'a> {
     pub(crate) parameters: BoundParameters<'a>,
     /// Goes on with the numbers of the statement for what the plan adds to it.
     pub(crate) numbering: Numbering,
+    pub(crate) computed_rows: ComputedRows,
     pub(crate) program_notes: ProgramNotes,
+    /// About how often what is planned right now is carried out, for the rows of the loops around it. `nQueryLoop` of
+    /// `Parse` in `sqliteInt.h`.
+    pub(crate) rows_around: LogEstimate,
+    pub(crate) inner_queries: InnerQueries,
 }
 
 impl Chooser<'_> {
+    /// Plans what is carried out for each row of some loops, of which there are about `row_count`.
+    pub(crate) fn within_rows<T>(
+        &mut self,
+        row_count: LogEstimate,
+        choose: impl FnOnce(&mut Self) -> Result<T, PlanError>,
+    ) -> Result<T, PlanError> {
+        let around = self.rows_around;
+        self.rows_around = around.times(row_count);
+        let chosen = choose(self);
+        self.rows_around = around;
+        chosen
+    }
+
     /// `row_programs` are those of the whole statement.
     fn statement(
         &mut self,
@@ -66,7 +100,10 @@ impl Chooser<'_> {
         row_programs: &[BoundRowProgram],
     ) -> Result<StatementBody, PlanError> {
         let program = match statement {
-            BoundStatement::Select(query) => ProgramPlan::Query(self.select(query)?),
+            BoundStatement::Select(query) => {
+                self.inner_queries.are_planned = true;
+                ProgramPlan::Query(self.select(query, WantedRows::All)?)
+            }
             BoundStatement::Insert(insert) => {
                 let insert = self.insert(insert)?;
                 self.with_row_programs(insert, row_programs)?
@@ -123,7 +160,9 @@ impl Chooser<'_> {
         &mut self,
         expressions: impl IntoIterator<Item = &'e BoundExpression>,
     ) -> Result<SelectPlan, PlanError> {
-        Ok(SelectPlan { body: SelectBody::of_row(self.expressions(expressions)?), limit: None })
+        let id = self.numbering.next_query()?;
+        let body = SelectBody::of_row(self.expressions(expressions)?);
+        Ok(SelectPlan { name: QueryName { shown: id, own: id }, body, limit: None, clears_subtype: false })
     }
 }
 

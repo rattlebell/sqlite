@@ -13,6 +13,7 @@ export const buildScope = (table, encoding) =>
     encoding: encoding,
     statement: { hasFault: false },
     hasSamples: table.hasSamples,
+    writeInnerQuery: null,
   };
 };
 
@@ -33,16 +34,22 @@ const qualify = (expression, alias, columns) =>
 };
 
 // A table under an alias: { names, written, scope }, where names holds its columns, written is how a statement reads
-// it, and scope has the alias in front of each name. statement is what the sources of one statement share.
-export const buildSource = (random, { table, alias, encoding, statement }) =>
+// it, and scope has the alias in front of each name. statement is what the sources of one statement share, and
+// writeInnerQuery what gives them their queries, if they have any. canNameIndex is false where nobody may ask for an
+// index.
+export const buildSource = (
+  random,
+  { table, alias, encoding, statement, writeInnerQuery = null, canNameIndex = true },
+) =>
 {
   const scope = buildScope(table, encoding);
+  const indexes = canNameIndex ? scope.indexes : [];
   const known = [...scope.columns, ...table.keys];
   const qualifyAll = (expressions) => expressions.map((expression) => qualify(expression, alias, known));
 
   return {
     names: scope.columns,
-    written: writeSource(random, { table: `${table.name} AS ${alias}`, indexes: scope.indexes }),
+    written: writeSource(random, { table: `${table.name} AS ${alias}`, indexes: indexes }),
     scope: {
       ...scope,
       table: alias,
@@ -50,6 +57,7 @@ export const buildSource = (random, { table, alias, encoding, statement }) =>
       searched: qualifyAll(scope.searched),
       filters: qualifyAll(scope.filters),
       statement: statement,
+      writeInnerQuery: writeInnerQuery,
     },
   };
 };
