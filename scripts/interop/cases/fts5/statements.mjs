@@ -161,6 +161,16 @@ const topics = [
     tables: ['ft'],
   },
   {
+    // The README of sqlite_fts5 says why changes() differs behind a COMMIT.
+    name: 'a read of rows that wait in a transaction',
+    setup: plainTable,
+    statements: [
+      ...['BEGIN', "INSERT INTO ft(a) VALUES('one'), ('two'), ('three')", "SELECT rowid FROM ft WHERE ft MATCH 'one'"],
+      ...["INSERT INTO ft(a) VALUES('four'), ('one')", 'SELECT rowid, a FROM ft', 'ROLLBACK'],
+    ],
+    tables: ['ft'],
+  },
+  {
     name: 'the vocabulary',
     setup: [
       ...['', ', detail=column', ', detail=none', ', tokendata=1'].flatMap((detail, i) => [
