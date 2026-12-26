@@ -190,4 +190,12 @@ describe('joinLinesBehindSemicolon', () =>
     assert.equal(joinLinesBehindSemicolon('a\nb;\nc\n;'), 'a\nb; c ;');
     assert.equal(joinLinesBehindSemicolon('a\nb'), 'a\nb');
   });
+
+  it('keeps a line end within quotes, and makes a blank of a comment up to the end of its line', () =>
+  {
+    assert.equal(
+      joinLinesBehindSemicolon("SELECT 1 -- one;\n;\nSELECT 2 -- two\n, 'a\nb' /* c\nd */;\n"),
+      "SELECT 1 -- one;\n; SELECT 2   , 'a\nb' /* c d */; ",
+    );
+  });
 });

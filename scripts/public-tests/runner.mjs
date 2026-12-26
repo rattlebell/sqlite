@@ -1,4 +1,5 @@
 import { toHex } from '../interop/values.mjs';
+import { addCount } from './counts.mjs';
 import { isChangingSql } from './sql-text.mjs';
 import { judgeSqllogictest, readSqllogictest } from './sqllogictest.mjs';
 import { judgeTclTest, readTclTests } from './tcl-tests.mjs';
@@ -18,32 +19,42 @@ const afterGap = {
   ended: 'stands behind one at which the program ended or hung',
 };
 
-const addCount = (counts, reason, count) =>
-{
-  if (count > 0)
-  {
-    counts.set(reason, (counts.get(reason) ?? 0) + count);
-  }
-};
-
 // The setup of a test is no test of its own, so only a fault of it counts.
 const countTests = ({ expectation }) => (expectation.type === 'taken' || expectation.type === 'any' ? 0 : 1);
 
 // file is { name, format, text }, with a key of formats. startEngine starts one of engines.mjs. The outcome is
-// { name, passed, unsupported, leftOut, failures }, where leftOut counts by reason and a failure is
-// { place, fault, sql }.
+// { name, passed, unsupported, leftOut, failures, passedOverPlaces }, where leftOut counts by reason, a failure is
+// { place, fault, sql }, and passedOverPlaces are the places of the records that did not run, since they stand behind
+// another one.
 export const runFile = async ({ name, format, text }, startEngine) =>
 {
   const { read, judge } = formats[format];
   const steps = read(text);
   const labels = new Map();
-  const outcome = { name: name, passed: 0, unsupported: 0, leftOut: new Map(), failures: [] };
+  const outcome = {
+    name: name, passed: 0, unsupported: 0, leftOut: new Map(), failures: [], passedOverPlaces: [],
+  };
   let engine = await startEngine();
   let gap = null;
 
+  const toPlace = (record) => `${name}:${record.line}`;
+
   const fail = (record, fault) =>
   {
-    outcome.failures.push({ place: `${name}:${record.line}`, fault: fault, sql: record.sql });
+    outcome.failures.push({ place: toPlace(record), fault: fault, sql: record.sql });
+  };
+
+  // A value that the judge cannot spell is a fault of the record too.
+  const findFault = (record, answer) =>
+  {
+    try
+    {
+      return judge(record, answer, labels);
+    }
+    catch (error)
+    {
+      return error.message;
+    }
   };
 
   const runRecord = async (record) =>
@@ -60,11 +71,13 @@ export const runFile = async ({ name, format, text }, startEngine) =>
       gap = afterGap.ended;
       await engine.close();
       engine = await startEngine();
+      // A clear asks the program for a setting before it opens a database.
+      await engine.open();
 
       return;
     }
 
-    if (answer.failure?.isUnsupported)
+    if (answer.failure?.stage === 'unsupported')
     {
       outcome.unsupported += 1;
       gap = isChangingSql(answer.failure.rest) ? afterGap.unsupported : null;
@@ -72,7 +85,7 @@ export const runFile = async ({ name, format, text }, startEngine) =>
       return;
     }
 
-    const fault = judge(record, answer, labels);
+    const fault = findFault(record, answer);
 
     if (fault === null)
     {
@@ -108,13 +121,18 @@ export const runFile = async ({ name, format, text }, startEngine) =>
         addCount(outcome.leftOut, step.reason, step.count);
         gap ??= step.isChanging ? afterGap.leftOut : null;
       }
-      else if (gap !== null)
-      {
-        addCount(outcome.leftOut, gap, step.type === 'record' ? countTests(step) : 0);
-      }
       else if (step.type === 'reopen')
       {
-        await engine.reopen();
+        // Behind a gap nothing runs on this database any more.
+        if (gap === null)
+        {
+          await engine.reopen();
+        }
+      }
+      else if (gap !== null)
+      {
+        addCount(outcome.leftOut, gap, countTests(step));
+        outcome.passedOverPlaces.push(toPlace(step));
       }
       else
       {

@@ -3,7 +3,7 @@
 // Blanks and comments are tokens too, so that the tokens joined are the statement.
 const tokenPattern = new RegExp(
   [
-    /\s+|--[^\n]*|\/\*[^]*?\*\//u,
+    /\s+|--[^\n]*|\/\*[^]*?(?:\*\/|$)/u,
     /'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]/u,
     /[\w$\u0080-\u00ff]+/u,
     /->>|->|<<|>>|<=|>=|<>|!=|==|\|\||[^]/u,
@@ -12,18 +12,22 @@ const tokenPattern = new RegExp(
     .join('|'),
   'gu',
 );
-const blankPattern = /^(?:\s|--|\/\*)/u;
 
 export const cutTokens = (statement) =>
 {
   return statement.match(tokenPattern) ?? [];
 };
 
+export const isComment = (token) => /^(?:--|\/\*)/u.test(token);
+
+// Whether a token is a string or a name in one of the four quotes. One that nothing closes is a mark alone.
+export const isQuoted = (token) => /^['"`[][^]/u.test(token);
+
 // The tokens without blanks and comments, in lower case, for a rule that asks what stands where.
 export const cutPlainTokens = (statement) =>
 {
   return cutTokens(statement)
-    .filter((token) => !blankPattern.test(token))
+    .filter((token) => !isComment(token) && !/^\s/u.test(token))
     .map((token) => token.toLowerCase());
 };
 

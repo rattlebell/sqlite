@@ -3,16 +3,24 @@ import { describe, it } from 'node:test';
 
 import { mapAtOnce, runFile } from './runner.mjs';
 
-// An engine that takes every statement but for those that answers names, by a failure or by an error to throw.
+// An engine that takes every statement but for those that answers names, by a failure or by an error to throw. As the
+// test program, it takes none before the first open.
 const startScriptedEngine = (answers, calls) => async () =>
 {
+  let isOpen = false;
+
   return {
-    open: async () => calls.push('open'),
+    open: async () =>
+    {
+      calls.push('open');
+      isOpen = true;
+    },
     reopen: async () => calls.push('reopen'),
     close: async () => calls.push('close'),
 
     run: async (sql) =>
     {
+      assert.ok(isOpen, `no database is open for ${sql}`);
       calls.push(sql);
       const answer = answers[sql];
 
@@ -26,10 +34,10 @@ const startScriptedEngine = (answers, calls) => async () =>
   };
 };
 
-const run = async (lines, answers) =>
+const run = async (lines, answers, format = 'sqlite') =>
 {
   const calls = [];
-  const file = { name: 'a.test', format: 'sqlite', text: lines.join('\n') };
+  const file = { name: 'a.test', format: format, text: lines.join('\n') };
   const outcome = await runFile(file, startScriptedEngine(answers, calls));
 
   return { ...outcome, leftOut: Object.fromEntries(outcome.leftOut), calls: calls };
@@ -51,16 +59,29 @@ describe('runFile', () =>
   it('leaves out what stands behind a change that failed, until the next database', async () =>
   {
     const answers = { 'CREATE TABLE t(a)': { failure: { message: 'no' } } };
-    const outcome = await run(['execsql {CREATE TABLE t(a)}', select, select, 'reset_db', select], answers);
+    const lines = ['execsql {CREATE TABLE t(a)}', select, select, 'execsql {SELECT 2}', 'reset_db', select];
+    const outcome = await run(lines, answers);
 
     assert.equal(outcome.passed, 1);
     assert.equal(outcome.failures.length, 1);
     assert.deepEqual(outcome.leftOut, { 'stands behind a change that failed': 2 });
+    assert.deepEqual(outcome.passedOverPlaces, ['a.test:2', 'a.test:3', 'a.test:4']);
+  });
+
+  it('takes an answer that the judge cannot spell for a fault of its record, and goes on', async () =>
+  {
+    const lines = ['query T nosort', 'SELECT 1.0', '----', '1.0', '', 'query I nosort', 'SELECT 1', '----', '1'];
+    const outcome = await run(lines, { 'SELECT 1.0': { rows: [['r:3ff0000000000000']] } }, 'sqllogictest');
+
+    assert.equal(outcome.passed, 1);
+    assert.deepEqual(outcome.failures.map(({ place }) => place), ['a.test:1']);
+    assert.match(outcome.failures[0].fault, /a real in a column of texts/u);
+    assert.deepEqual(outcome.calls, ['open', 'SELECT 1.0', 'SELECT 1', 'close']);
   });
 
   it('counts what is unsupported, and leaves out what stands behind it where it would change something', async () =>
   {
-    const refuse = (rest) => ({ failure: { isUnsupported: true, message: 'no', rest: rest } });
+    const refuse = (rest) => ({ failure: { stage: 'unsupported', message: 'no', rest: rest } });
     const query = await run([select, select], { 'SELECT 1': refuse('SELECT 1') });
     const change = await run([select, select], { 'SELECT 1': refuse('DELETE FROM t') });
 
@@ -85,7 +106,18 @@ describe('runFile', () =>
 
     assert.deepEqual(outcome.failures.map(({ place, fault }) => [place, fault]), [['a.test:1', 'it hung']]);
     assert.deepEqual(outcome.leftOut, { 'stands behind one at which the program ended or hung': 1 });
-    assert.deepEqual(outcome.calls, ['open', 'SELECT 1', 'close', 'open', 'SELECT 3', 'close']);
+    assert.deepEqual(outcome.calls, ['open', 'SELECT 1', 'close', 'open', 'open', 'SELECT 3', 'close']);
+  });
+
+  it('opens a database in the new program before a clear asks it for a setting', async () =>
+  {
+    const outcome = await run([select, 'drop_all_tables', select], { 'SELECT 1': new Error('it ended') });
+
+    assert.deepEqual(outcome.failures.map(({ place }) => place), ['a.test:1', 'a.test:3']);
+    assert.deepEqual(outcome.calls, [
+      'open', 'SELECT 1', 'close', 'open', 'PRAGMA foreign_keys', 'open', 'PRAGMA foreign_keys = 1', 'SELECT 1',
+      'close', 'open', 'close',
+    ]);
   });
 
   it('keeps whether foreign keys count over a clear', async () =>

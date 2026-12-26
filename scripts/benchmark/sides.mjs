@@ -34,39 +34,32 @@ const prepareStatement = (database, text) =>
   return statement;
 };
 
-const runPrepared = (database, { texts, rows }) =>
+// toRun takes a text and gives the function that runs it with a row of values and answers how many rows came.
+const runEach = ({ texts, rows }, toRun) =>
 {
   let rowCount = 0;
 
   for (const text of texts)
   {
-    const statement = prepareStatement(database, text);
+    const run = toRun(text);
 
     for (const row of rows)
     {
-      rowCount += statement.all(...row).length;
+      rowCount += run(row);
     }
   }
 
   return rowCount;
 };
 
-const runEach = ({ texts, rows }, runText) =>
+const prepareRun = (database, text) =>
 {
-  let rowCount = 0;
+  const statement = prepareStatement(database, text);
 
-  for (const text of texts)
-  {
-    for (const row of rows)
-    {
-      rowCount += runText(text, row);
-    }
-  }
-
-  return rowCount;
+  return (row) => statement.all(...row).length;
 };
 
-const runText = (database, text, row) => prepareStatement(database, text).all(...row).length;
+const runText = (database, text, row) => prepareRun(database, text)(row);
 
 const runOpening = (databasePath, text, row) =>
 {
@@ -92,23 +85,24 @@ export const runWithSqlite = (databasePath, { way, texts, rows }) =>
 
   if (way === 'opening')
   {
-    const measured = measureWork(() => runEach(work, (text, row) => runOpening(databasePath, text, row)));
+    const measured = measureWork(() => runEach(work, (text) => (row) => runOpening(databasePath, text, row)));
 
     return { ...measured, changeCount: 0 };
   }
 
   const database = new DatabaseSync(databasePath);
+  const runPrepared = () => runEach(work, (text) => prepareRun(database, text));
   const ways = {
-    prepared: () => runPrepared(database, work),
+    prepared: runPrepared,
     transaction: () =>
     {
       database.exec('BEGIN');
-      const rowCount = runPrepared(database, work);
+      const rowCount = runPrepared();
       database.exec('COMMIT');
 
       return rowCount;
     },
-    text: () => runEach(work, (text, row) => runText(database, text, row)),
+    text: () => runEach(work, (text) => (row) => runText(database, text, row)),
   };
 
   try

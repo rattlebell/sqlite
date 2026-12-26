@@ -1,3 +1,5 @@
+import { sumCounts } from './counts.mjs';
+
 // What a run of the public tests prints.
 
 const sumLeftOut = (leftOut) => Array.from(leftOut.values()).reduce((sum, count) => sum + count, 0);
@@ -14,18 +16,6 @@ export const formatOutcome = ({ name, passed, unsupported, leftOut, failures }, 
   return `${name}: ${counts.join(', ')} (${(durationMs / 1000).toFixed(1)} s)`;
 };
 
-const countBy = (items, toKey) =>
-{
-  const counts = new Map();
-
-  for (const item of items)
-  {
-    counts.set(toKey(item), (counts.get(toKey(item)) ?? 0) + 1);
-  }
-
-  return counts;
-};
-
 const formatCounts = (counts) =>
 {
   return Array.from(counts)
@@ -37,19 +27,15 @@ const formatFormatTotals = (format, outcomes, packageNames) =>
 {
   const sum = (toCount) => outcomes.reduce((total, outcome) => total + toCount(outcome), 0);
   const failures = outcomes.flatMap((outcome) => outcome.failures);
-  const leftOut = new Map();
-
-  for (const [reason, count] of outcomes.flatMap((outcome) => Array.from(outcome.leftOut)))
-  {
-    leftOut.set(reason, (leftOut.get(reason) ?? 0) + count);
-  }
+  const failuresByPackage = sumCounts(failures.map(({ place }) => [packageNames.get(place) ?? 'not on the list', 1]));
+  const leftOut = sumCounts(outcomes.flatMap((outcome) => Array.from(outcome.leftOut)));
 
   return [
     `${format}, ${outcomes.length} files:`,
     `  ${sum((outcome) => outcome.passed)} passed`,
     `  ${sum((outcome) => outcome.unsupported)} unsupported`,
     `  ${failures.length} failed`,
-    ...formatCounts(countBy(failures, ({ place }) => packageNames.get(place) ?? 'not on the list')),
+    ...formatCounts(failuresByPackage),
     `  ${sumLeftOut(leftOut)} left out`,
     ...formatCounts(leftOut),
   ];

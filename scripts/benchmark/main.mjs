@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { copyFile, mkdtemp, open, readFile, rm } from 'node:fs/promises';
-import { cpus, loadavg, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { copyFile, open, readFile } from 'node:fs/promises';
+import { cpus, loadavg } from 'node:os';
 
-import { startLiveProgram } from '../interop/live-program.mjs';
+import { openBench } from '../interop/bench.mjs';
+import { toSessionPath } from '../interop/planner/sessions.mjs';
 import { cases } from './cases.mjs';
 import { formatMachine, formatTable } from './report.mjs';
 import { createDatabase, formatCommand, loadSqliteVersion, parseAnswer, runWithSqlite } from './sides.mjs';
@@ -33,9 +33,9 @@ const copyDatabase = async (sourcePath, targetPath) =>
 
 // Each run has a copy of the database of its own, and the sides take turns, so that a busy minute of the machine meets
 // both.
-const measureCase = async ({ testCase, preparedPath, folder, program }) =>
+const measureCase = async ({ testCase, preparedPath, bench, program }) =>
 {
-  const runPath = join(folder, 'run.db');
+  const runPath = toSessionPath(bench, 'run.db');
   const portTimes = [];
   const sqliteTimes = [];
 
@@ -43,6 +43,8 @@ const measureCase = async ({ testCase, preparedPath, folder, program }) =>
   {
     await copyDatabase(preparedPath, runPath);
     const port = parseAnswer(await program.ask(formatCommand(runPath, testCase)));
+    // The command can hold megabytes.
+    bench.restartSteps();
     await copyDatabase(preparedPath, runPath);
     const sqlite = runWithSqlite(runPath, testCase);
 
@@ -58,18 +60,8 @@ const measureCase = async ({ testCase, preparedPath, folder, program }) =>
 
 const measureCases = async (chosenCases) =>
 {
-  const folder = await mkdtemp(join(tmpdir(), 'sqlite-benchmark-'));
-  const program = startLiveProgram({
-    name: 'benchmark',
-    file: testProgram,
-    arguments: ['interop'],
-    folder: folder,
-    timeoutMs: ANSWER_TIMEOUT_MS,
-    note: () =>
-    {},
-    formatCommand: (command) => `benchmark ${command}`,
-    readAnswer: (readLine) => readLine(),
-  });
+  const bench = await openBench({ testProgram: testProgram }, { timeoutMs: ANSWER_TIMEOUT_MS });
+  const program = bench.startTestProgram('benchmark');
   const preparedPaths = new Map();
   const results = [];
 
@@ -79,21 +71,20 @@ const measureCases = async (chosenCases) =>
     {
       if (!preparedPaths.has(testCase.database))
       {
-        const path = join(folder, `prepared-${preparedPaths.size}.db`);
+        const path = toSessionPath(bench, `prepared-${preparedPaths.size}.db`);
         createDatabase(path, testCase.database);
         preparedPaths.set(testCase.database, path);
       }
 
       const preparedPath = preparedPaths.get(testCase.database);
-      const result = await measureCase({ testCase, preparedPath, folder, program });
+      const result = await measureCase({ testCase, preparedPath, bench, program });
       console.error(`${testCase.name}: ${result.portTimes.length} runs of each side`);
       results.push(result);
     }
   }
   finally
   {
-    await program.kill();
-    await rm(folder, { recursive: true, force: true });
+    await bench.close();
   }
 
   return results;

@@ -108,7 +108,7 @@ describe('rowsToValues', () =>
 
 describe('judgeSqllogictest', () =>
 {
-  const failure = { isRunning: false, message: 'no such table: t' };
+  const failure = { stage: 'preparing', message: 'no such table: t' };
   const taken = { rows: [], failure: null };
 
   it('holds a statement to whether it is taken', () =>
@@ -136,7 +136,7 @@ describe('judgeSqllogictest', () =>
 
   it('takes a fault of the run for the end of the rows, and one before it for a failure', () =>
   {
-    const running = { rows: [['i:1']], failure: { ...failure, isRunning: true } };
+    const running = { rows: [['i:1']], failure: { ...failure, stage: 'running' } };
 
     assert.equal(judgeSqllogictest(buildQuery({ values: ['1'] }), running, new Map()), null);
     assert.equal(
