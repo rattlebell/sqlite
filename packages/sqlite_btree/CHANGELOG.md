@@ -15,6 +15,10 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
 - check the rows of a database against its schema (#72)
   - `Btree::check_integrity` takes an `IntegrityScope`, what it checks beside the trees, and gives an `IntegrityReport`:
     the faults, and how many entries each tree has. `IntegrityScope::Database` checks what it did before.
+- leave the encoding open until the first table (#NN)
+  - The first page of a database names no encoding any more. Whoever makes the first table calls the new
+    `Btree::set_encoding`, and `Btree::encoding` gives that of the texts: the one that the header names, and until then
+    the one of `new_database`.
 
 ### Features
 

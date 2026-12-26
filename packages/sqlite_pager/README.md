@@ -59,7 +59,8 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
     `truncate_image(last_page)`, `page_count`, and `geometry`. `last_geometry` tells the size of the pages outside of a
     transaction too, as the last one left it.
   - The database header: `create_database(&NewDatabase)`, `header`, and `update_header(change)` for the fields that
-    belong to the layers above. The pager keeps the change counter and the page count.
+    belong to the layers above, and `set_encoding(encoding)`, which a new database leaves open. The pager keeps the
+    change counter and the page count.
   - WAL mode: `convert_to(FormatVersion)` puts the database into it with `WriteAheadLog`, or back with
     `RollbackJournal`. `checkpoint(CheckpointMode) -> Result<Option<CheckpointOutcome>, PagerError>` copies the log into
     the database, with `None` for one that is not in WAL mode. Both need that no transaction is open.
