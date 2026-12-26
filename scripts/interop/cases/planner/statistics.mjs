@@ -1,6 +1,6 @@
 import { expectNoDifferences } from '../../differences.mjs';
-import { compareDatabases, openInspectedSession } from '../../planner/databases.mjs';
-import { compareStatement, findDifferences, startDatabase, withoutPlans } from '../../planner/sessions.mjs';
+import { compareDatabases } from '../../planner/databases.mjs';
+import { compareStatement, findDifferences, openSession, startDatabase, withoutPlans } from '../../planner/sessions.mjs';
 import { MANY_ROWS, statisticsOf } from '../../planner/sql-parts.mjs';
 import { createTopicCases } from '../../topics.mjs';
 
@@ -209,7 +209,7 @@ const topics = [
 
 const compareTopic = async (bench, { databases = ['main'], setup, statements }, options) =>
 {
-  const session = await openInspectedSession(bench);
+  const session = await openSession(bench, 'planner');
   await startDatabase(session, { ...options, setup: setup });
   const differences = [];
 
