@@ -29,6 +29,8 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
     cache found, read, wrote, and holds, and how many frames the log has.
 - bound the cache by bytes (#63)
   - `CacheLimit::Bytes` allows as many pages as the bytes have room for, by the page size that the database has.
+- share one wait for locks among several transactions (#0)
+  - `LockBudget` gives a `Patience::Handler` the pauses of `Patience::Timeout`, out of one time for all of them.
 
 ## 0.1.0
 
