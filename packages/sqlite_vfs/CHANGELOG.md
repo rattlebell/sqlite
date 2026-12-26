@@ -6,7 +6,7 @@ What changed for a user of `rattlebell__sqlite_vfs` in each release, the newest 
 
 ### Breaking changes
 
-- share the log between connections (#76)
+- share the log between connections (#79)
   - `VfsFile::find_lock_elsewhere` is in the place of `is_locked_elsewhere` and answers the kind of the lock. A file of a
     program has to change with it.
   - `SharedMemory` is the memory that several connections and processes share over a file such as `<database>-shm`, with
