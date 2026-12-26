@@ -1,0 +1,240 @@
+#![dialect(Rust)]
+
+//! Which of several faults SQLite shows. It goes on behind some of them, and each message takes the place of the one
+//! before. So whoever is refused asks here for the last fault behind that. Nothing is bound on the way.
+//! `resolveExprStep` and `resolveSelectStep` in `resolve.c`.
+
+use rattlebell__sqlite_syntax::{BinaryOperator as WrittenOperator, Expression, ExpressionKind, InSet, Select};
+
+use crate::bind::expression::{behind_collation, is_bare_name, is_comparison, levels_of};
+use crate::bind::from::{ExpandedSourceKind, StoredKind};
+use crate::bind::function::WrittenCall;
+use crate::bind::parse_time::is_query_set;
+use crate::bind::query::{ExpandedCoreKind, ExpandedQuery, ExpandedSelect, Nested};
+use crate::bind::star::ExpandedColumn;
+use crate::bind::values::ValueRows;
+use crate::binder::{Binder, Scope};
+use crate::bound::query::RowForm;
+use crate::error::SchemaError;
+
+impl<'a> Binder<'a> {
+    /// The fault that SQLite shows where an operand was refused and others stand behind it. Where it goes on to those,
+    /// that is the last one it comes by before something ends its walk.
+    pub(crate) fn last_fault(&mut self, fault: Box<SchemaError>, behind: &[&'a Expression]) -> Box<SchemaError> {
+        if self.looks_past_fault { self.last_fault_in(fault, &[behind]) } else { fault }
+    }
+
+    /// The same where SQLite looks at the lists of operands behind one whatever is wrong with that. A limit of this
+    /// package stands as it is.
+    pub(crate) fn last_fault_in(
+        &mut self,
+        fault: Box<SchemaError>,
+        behind: &[&[&'a Expression]],
+    ) -> Box<SchemaError> {
+        if fault.kind.is_own_limit() { fault } else { self.last_fault_of_lists(behind).unwrap_or(fault) }
+    }
+
+    /// The last fault in lists of operands that are looked at behind another one. SQLite walks through each list on its
+    /// own, so that what ends the walk through one does not keep it from the next.
+    pub(crate) fn last_fault_of_lists(&mut self, lists: &[&[&'a Expression]]) -> Option<Box<SchemaError>> {
+        let mut last = None;
+        for operands in lists {
+            last = self.last_fault_of(operands).or(last);
+            if is_own_limit(&last) {
+                break;
+            }
+        }
+        last
+    }
+
+    /// The last fault in such operands. `looks_past_fault` says whether the walk goes on behind them. A limit of this
+    /// package ends the search.
+    pub(crate) fn last_fault_of(&mut self, operands: &[&'a Expression]) -> Option<Box<SchemaError>> {
+        let mut last = None;
+        self.looks_past_fault = true;
+        for operand in operands {
+            last = self.next_fault_of(operand).or(last);
+            if !self.looks_past_fault || is_own_limit(&last) {
+                break;
+            }
+        }
+        last
+    }
+
+    /// The fault of one such operand, which takes as many levels as where it is bound.
+    fn next_fault_of(&mut self, expression: &'a Expression) -> Option<Box<SchemaError>> {
+        let found = self.within_levels(levels_of(expression), |binder| Ok(binder.fault_within(expression)));
+        found.unwrap_or_else(Some)
+    }
+
+    fn fault_within(&mut self, expression: &'a Expression) -> Option<Box<SchemaError>> {
+        // NOT is an expression of its own for SQLite, which ends the walk.
+        let is_negated = matches!(&expression.kind, ExpressionKind::Like(like) if like.is_negated);
+        if let Some(call) = WrittenCall::of_expression(expression).filter(|_| !is_negated) {
+            return self.fault_of_call(&call);
+        }
+        match &expression.kind {
+            ExpressionKind::NullTest { operand, .. } => match self.at_parse_time(|parser| parser.is_value(operand)) {
+                Ok(is_value) => {
+                    let fault = if is_value { None } else { self.next_fault_of(operand) };
+                    self.looks_past_fault = !is_value;
+                    fault
+                }
+                Err(fault) => Some(fault),
+            },
+            ExpressionKind::Binary { operator: WrittenOperator::Is | WrittenOperator::IsNot, left, right } => {
+                let fault = self.fault_of_is(expression, left, right);
+                self.looks_past_fault = false;
+                fault
+            }
+            ExpressionKind::Column(reference) => {
+                let fault = self.bind_name(reference, expression.span).err();
+                self.looks_past_fault = fault.is_none();
+                fault
+            }
+            _ => {
+                let fault = self.own_fault_of(expression);
+                self.looks_past_fault = false;
+                fault
+            }
+        }
+    }
+
+    /// The fault of `x IS y` behind another one. SQLite looks at a bare name behind IS first, and goes on into x where that
+    /// is `true` or `false`.
+    fn fault_of_is(
+        &mut self,
+        expression: &'a Expression,
+        left: &'a Expression,
+        right: &'a Expression,
+    ) -> Option<Box<SchemaError>> {
+        if is_bare_name(right) {
+            match self.bind(right) {
+                Ok(bound) if behind_collation(&bound, right).as_truth().is_some() => return self.next_fault_of(left),
+                Ok(_) => {}
+                Err(fault) => return Some(fault),
+            }
+        }
+        self.own_fault_of(expression)
+    }
+
+    /// The fault of an expression itself, behind which SQLite does not go on into its operands. A query is still looked
+    /// at.
+    fn own_fault_of(&mut self, expression: &'a Expression) -> Option<Box<SchemaError>> {
+        let is_misused = match &expression.kind {
+            ExpressionKind::Exists(select) | ExpressionKind::Subquery(select) => {
+                return self.fault_of_inner_query(select);
+            }
+            ExpressionKind::In { operand, set, is_negated: false } if is_query_set(operand, set) => {
+                return self.fault_of_set(operand, set);
+            }
+            ExpressionKind::In { operand, set: InSet::List(values), is_negated: false } => {
+                self.is_row_in_constant(operand, values)
+            }
+            ExpressionKind::Parameter(parameter) => return self.bind_parameter(parameter, expression.span).err(),
+            ExpressionKind::Between { operand, low, high, is_negated: false } => {
+                self.has_other_size(operand, &[low, high])
+            }
+            ExpressionKind::Binary { operator, left, right } if is_comparison(*operator) => {
+                self.has_other_size(left, &[right])
+            }
+            _ => Ok(false),
+        };
+        match is_misused {
+            Ok(true) => Some(self.refuse_row(expression)),
+            Ok(false) => None,
+            Err(fault) => Some(fault),
+        }
+    }
+
+    /// The fault of the query behind EXISTS, or in parentheses. Outside of a query SQLite looks for its tables only now,
+    /// and at nothing else behind a fault. `sqlite3SelectPrep` in `select.c`.
+    #[inline(never)]
+    fn fault_of_inner_query(&mut self, select: &'a Select) -> Option<Box<SchemaError>> {
+        let is_in_query = self.queries.is_in_query;
+        let found = self.within_inner_query(select, |binder, expanded| {
+            if is_in_query { binder.check_first_part(expanded) } else { Ok(binder.check_parsed(select)?) }
+        });
+        found.err()
+    }
+
+    /// The fault of the query of a set.
+    #[inline(never)]
+    fn fault_of_set(&mut self, operand: &'a Expression, set: &'a InSet) -> Option<Box<SchemaError>> {
+        let is_in_query = self.queries.is_in_query;
+        let found = self.within_set(operand, set, |binder, expanded| match set {
+            _ if is_in_query => binder.check_first_part(expanded),
+            InSet::Select(select) => Ok(binder.check_parsed(select)?),
+            InSet::List(_) | InSet::Table { .. } => Ok(()),
+        });
+        found.err()
+    }
+
+    /// Refuses a query for the one part of it that SQLite comes to behind a fault, which ends its walk: LIMIT, in which it
+    /// then finds nothing, else the first query behind FROM, else the first result. Of a compound it takes the last query.
+    fn check_first_part(&mut self, expanded: &ExpandedSelect<'a>) -> Nested<()> {
+        let Some(last) = expanded.cores.last().filter(|_| expanded.limit.is_none()) else {
+            return Ok(());
+        };
+        self.scopes.push(Scope::around_query());
+        let found = self.within_reach(last.reach.clone(), |binder| match &last.kind {
+            ExpandedCoreKind::Query(query) => binder.check_first_part_of_query(query),
+            ExpandedCoreKind::Rows(rows) => binder.check_first_value(rows),
+        });
+        drop(self.close_scope());
+        found
+    }
+
+    fn check_first_part_of_query(&mut self, query: &ExpandedQuery<'a>) -> Nested<()> {
+        for source in &query.sources {
+            match &source.kind {
+                // The names in it were looked at for its columns.
+                ExpandedSourceKind::Stored(StoredKind::View { .. }) => return Ok(()),
+                ExpandedSourceKind::Query { select, cause, .. } => {
+                    return self.within_source_query(select, *cause, |binder| binder.check_first_part(select));
+                }
+                ExpandedSourceKind::Stored(_) | ExpandedSourceKind::Recursive(_) => {}
+            }
+        }
+        self.check_first_result(query)
+    }
+
+    /// Refuses a query without another one behind FROM for its first result.
+    #[inline(never)]
+    fn check_first_result(&mut self, query: &ExpandedQuery<'a>) -> Nested<()> {
+        let Some(first) = query.columns.first() else {
+            return Ok(());
+        };
+        let id = self.numbering.next_query()?;
+        let (_, sources) = self.bind_sources(&query.sources)?;
+        self.scopes.push(Scope::of_results(Some(id), sources));
+        let found = match first {
+            ExpandedColumn::Written { expression, .. } => self.check_clause(expression),
+            ExpandedColumn::Star(_) => self.bind_result(first).map(drop),
+        };
+        drop(self.close_scope());
+        found
+    }
+
+    /// Refuses rows of VALUES for the first value of the last one. Those of a routine SQLite looked at while it parsed.
+    fn check_first_value(&mut self, rows: &ValueRows<'a>) -> Nested<()> {
+        let last = rows.rows.last().filter(|_| rows.form == RowForm::Queries);
+        let Some(value) = last.and_then(|row| row.first()) else {
+            return Ok(());
+        };
+        self.scopes.push(Scope::of_results(None, Vec::new()));
+        let found = self.check_clause(value);
+        drop(self.close_scope());
+        found
+    }
+
+    /// Refuses what a clause of a query holds for the last fault in it. `bind_clause` binds it.
+    fn check_clause(&mut self, expression: &'a Expression) -> Nested<()> {
+        let height = self.clause_height(expression)?;
+        self.within_height(height, |binder| binder.last_fault_of(&[expression]).map_or(Ok(()), Err))
+    }
+}
+
+fn is_own_limit(fault: &Option<Box<SchemaError>>) -> bool {
+    fault.as_ref().is_some_and(|fault| fault.kind.is_own_limit())
+}

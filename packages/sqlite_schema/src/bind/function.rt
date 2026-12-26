@@ -18,6 +18,7 @@ use rattlebell__sqlite_vm::AccumulatorFunction;
 use crate::bind::access::Permission;
 use crate::bind::expression::{clock_function, first_explicit_collation, without_affinity, Bound};
 use crate::bind::literal::number_value;
+use crate::bind::ordering::ordered_expressions;
 use crate::bind::parse_time::ParseTime;
 use crate::binder::{Binder, Place, Scope};
 use crate::bound::descent::Descent;
@@ -27,7 +28,7 @@ use crate::bound::expression::{
 };
 use crate::bound::QueryId;
 use crate::definition::names::known_text;
-use crate::depth::{AGGREGATE_LEVELS, OPERATION_LEVELS, WINDOW_LEVELS};
+use crate::depth::{AGGREGATE_LEVELS, WINDOW_LEVELS};
 use crate::error::name::{DefinitionPlace, FunctionClass, NameFault, ProhibitedPart};
 use crate::error::{SchemaError, SchemaErrorKind};
 use crate::protection::may_use;
@@ -55,25 +56,10 @@ enum CallName<'a> {
 /// What a call reaches.
 enum Callee {
     Function(Arc<FunctionDefinition>),
-    /// Nothing, which is no fault yet.
+    /// Nothing, or a function over rows that is misused, which SQLite takes for one of a single row from there on.
     Missing,
-    /// A function the authorizer makes NULL.
+    /// A function that the authorizer makes NULL or refuses. SQLite looks at nothing more of such a call.
     Ignored,
-}
-
-/// Why a call reaches nothing.
-struct CallFault {
-    error: Box<SchemaError>,
-    /// What SQLite still looks at, whose faults then go before this one.
-    looked_at: LookedAt,
-}
-
-/// Which operands of a call SQLite comes to.
-enum LookedAt {
-    Nothing,
-    Arguments,
-    /// The arguments, and the ORDER BY and the FILTER behind them. `is_agg` in `resolveExprStep`.
-    ArgumentsAndClauses,
 }
 
 /// What a function over several rows is called with.
@@ -149,11 +135,6 @@ impl<'a> WrittenCall<'a> {
 
     pub(crate) fn into_arguments(self) -> Vec<&'a Expression> {
         self.arguments
-    }
-
-    /// The terms of its ORDER BY.
-    fn ordered(&self) -> Vec<&'a Expression> {
-        self.order_by.iter().map(|term| &term.expression).collect()
     }
 
     /// Whether FILTER or OVER stands behind it, which SQLite holds as one for any function. `sqlite3WindowAttach` in
@@ -253,11 +234,13 @@ impl<'a> Binder<'a> {
     /// The call of a function.
     pub(crate) fn bind_call(&mut self, call: &WrittenCall<'a>) -> Bound {
         let bound = match self.find_callee(call) {
-            Ok(Callee::Function(function)) if function.takes_one_row() => self.bind_call_of_row(call, Some(function)),
-            Ok(Callee::Function(function)) => self.bind_aggregate(call, function),
-            Ok(Callee::Missing) => self.bind_call_of_row(call, None),
-            Ok(Callee::Ignored) => Ok(without_affinity(BoundExpressionKind::Literal(Value::Null), None)),
-            Err(CallFault { error, looked_at }) => Err(self.fault_of_operands(call, looked_at).unwrap_or(error)),
+            (callee, Some(fault)) => Err(self.fault_of_operands(call, &callee).unwrap_or(fault)),
+            (Callee::Function(function), None) if function.takes_one_row() => {
+                self.bind_call_of_row(call, Some(function))
+            }
+            (Callee::Function(function), None) => self.bind_aggregate(call, function),
+            (Callee::Missing, None) => self.bind_call_of_row(call, None),
+            (Callee::Ignored, None) => Ok(without_affinity(BoundExpressionKind::Literal(Value::Null), None)),
         };
         if bound.is_err() {
             // A call never ends the walk of SQLite: `WRC_Prune`.
@@ -268,38 +251,32 @@ impl<'a> Binder<'a> {
 
     /// The fault that SQLite shows for a call where it only looks for faults, behind one that it found before.
     pub(crate) fn fault_of_call(&mut self, call: &WrittenCall<'a>) -> Option<Box<SchemaError>> {
-        let (own_fault, looked_at) = match self.find_callee(call) {
-            Ok(Callee::Function(function)) => (None, self.looked_at(Some(&function))),
-            Ok(Callee::Missing) => (None, self.looked_at(None)),
-            Ok(Callee::Ignored) => (None, LookedAt::Nothing),
-            Err(CallFault { error, looked_at }) => (Some(error), looked_at),
-        };
-        let fault = self.fault_of_operands(call, looked_at);
+        let (callee, own_fault) = self.find_callee(call);
+        let fault = self.fault_of_operands(call, &callee);
         self.looks_past_fault = true;
         fault.or(own_fault)
     }
 
-    /// What SQLite looks at of a call that reaches `function`, or none that is there.
-    fn looked_at(&self, function: Option<&FunctionDefinition>) -> LookedAt {
-        let is_over_rows = function.is_some_and(|function| !function.takes_one_row());
-        if is_over_rows || self.is_renaming() { LookedAt::ArgumentsAndClauses } else { LookedAt::Arguments }
-    }
-
-    /// The last fault in the operands of a call that are looked at behind another one.
-    fn fault_of_operands(&mut self, call: &WrittenCall<'a>, looked_at: LookedAt) -> Option<Box<SchemaError>> {
-        match looked_at {
-            LookedAt::Nothing => None,
-            LookedAt::Arguments => self.last_fault_of(&call.arguments),
-            LookedAt::ArgumentsAndClauses => self.fault_of_clauses(call),
+    /// The last fault in what SQLite looks at of a call behind another fault: the arguments, and those clauses behind them
+    /// that a function over rows has. `is_agg` in `resolveExprStep`.
+    fn fault_of_operands(&mut self, call: &WrittenCall<'a>, callee: &Callee) -> Option<Box<SchemaError>> {
+        let is_over_rows = match callee {
+            Callee::Function(function) => !function.takes_one_row(),
+            Callee::Missing => false,
+            Callee::Ignored => return None,
+        };
+        if is_over_rows || self.is_renaming() {
+            self.fault_of_arguments_and_clauses(call)
+        } else {
+            self.last_fault_of(&call.arguments)
         }
     }
 
-    /// The last fault in the arguments of a call and the clauses behind them. It stands apart, as `bind_every_operand`.
+    /// The last fault in the arguments of a call, its ORDER BY, and its FILTER. It stands apart, as `bind_every_operand`.
     #[inline(never)]
-    fn fault_of_clauses(&mut self, call: &WrittenCall<'a>) -> Option<Box<SchemaError>> {
-        let lists = [&call.arguments[..], &call.ordered(), call.filter.as_slice()];
-        // The search for a fault counts no levels on its way down, so those of the call are counted here too.
-        let found = self.within_levels(OPERATION_LEVELS + AGGREGATE_LEVELS, |binder| {
+    fn fault_of_arguments_and_clauses(&mut self, call: &WrittenCall<'a>) -> Option<Box<SchemaError>> {
+        let lists = [&call.arguments[..], &ordered_expressions(call.order_by), call.filter.as_slice()];
+        let found = self.within_levels(AGGREGATE_LEVELS, |binder| {
             Ok(binder.within_function_over_rows(call, |binder| binder.last_fault_of_lists(&lists)))
         });
         found.unwrap_or_else(Some)
@@ -339,12 +316,12 @@ impl<'a> Binder<'a> {
         without_affinity(BoundExpressionKind::Call(Arc::new(bound)), own_collation)
     }
 
-    /// The function of a call with every rule for where it may stand. Of several faults the last one counts, as each
-    /// message of SQLite takes the place of the one before.
-    fn find_callee(&mut self, call: &WrittenCall<'a>) -> Result<Callee, CallFault> {
+    /// The function of a call, and what is wrong with it by the rules for where it may stand. Of several faults the last
+    /// one counts, as each message of SQLite takes the place of the one before.
+    fn find_callee(&mut self, call: &WrittenCall<'a>) -> (Callee, Option<Box<SchemaError>>) {
         let place = self.place();
         if place == Place::DefaultValue {
-            return Ok(self.find_callee_of_default(call));
+            return (self.find_callee_of_default(call), None);
         }
         let found = call.find_function(&self.environment.functions);
         let has_other_arguments = found.err() == Some(LookupError::WrongArgumentCount);
@@ -357,14 +334,11 @@ impl<'a> Binder<'a> {
             let (written, _) = call.written_name(self.text.bytes);
             match self.authorize_call(&known_text(found.name()), &written) {
                 Ok(Permission::Granted) => {}
-                Ok(Permission::Ignored) => {
-                    // The call is NULL from here on, and what is wrong with its probability stays.
-                    let kept = fault.map(|error| CallFault { error, looked_at: LookedAt::Nothing });
-                    return kept.map_or(Ok(Callee::Ignored), Err);
-                }
+                // The call is NULL from here on, and what is wrong with its probability stays.
+                Ok(Permission::Ignored) => return (Callee::Ignored, fault),
                 Err(_) => {
-                    let error = self.call_fault(call, |function| NameFault::FunctionNotAuthorized { function });
-                    return Err(CallFault { error, looked_at: LookedAt::Nothing });
+                    let refused = self.call_fault(call, |function| NameFault::FunctionNotAuthorized { function });
+                    return (Callee::Ignored, Some(refused));
                 }
             }
             let is_constant = found.properties().stability == Stability::Constant;
@@ -383,16 +357,11 @@ impl<'a> Binder<'a> {
             let is_deferred = is_missing && self.is_stored_text() && place != Place::Statement;
             fault = self.find_misuse(call, function, is_missing && !is_deferred, has_other_arguments).or(fault);
         }
-        match (fault, function) {
-            (Some(error), _) => {
-                // SQLite takes a function over rows that is misused for one of a single row from there on.
-                let is_misused = matches!(error.kind, SchemaErrorKind::Name(NameFault::MisusedFunction { .. }));
-                let looked_at = self.looked_at(function.filter(|_| !is_misused));
-                Err(CallFault { error, looked_at })
-            }
-            (None, Some(function)) => Ok(Callee::Function(Arc::new(function.clone()))),
-            (None, None) => Ok(Callee::Missing),
-        }
+        let is_misused = |fault: &SchemaError| {
+            matches!(fault.kind, SchemaErrorKind::Name(NameFault::MisusedFunction { .. }))
+        };
+        let reached = function.filter(|_| !fault.as_deref().is_some_and(is_misused));
+        (reached.map_or(Callee::Missing, |function| Callee::Function(Arc::new(function.clone()))), fault)
     }
 
     /// The function of a call in a DEFAULT, where SQLite looks for a plain one and finds nothing wrong before it needs the
@@ -565,15 +534,15 @@ impl<'a> Binder<'a> {
         call: &WrittenCall<'a>,
         function: Option<&FunctionDefinition>,
     ) -> Result<Box<AggregateOperands>, Box<SchemaError>> {
-        let (ordered, filter) = (call.ordered(), call.filter.as_slice());
+        let (ordered, filter) = (ordered_expressions(call.order_by), call.filter.as_slice());
         // Whatever is wrong with one of them, SQLite looks at those behind it.
         let arguments = match self.bind_values(&call.arguments) {
             Ok(arguments) => arguments,
-            Err(error) => return Err(self.last_fault_of_lists(&[&ordered, filter]).unwrap_or(error)),
+            Err(fault) => return Err(self.last_fault_in(fault, &[&ordered, filter])),
         };
         let ordered = match self.bind_values(&ordered) {
             Ok(ordered) => ordered,
-            Err(error) => return Err(self.last_fault_of(filter).unwrap_or(error)),
+            Err(fault) => return Err(self.last_fault_in(fault, &[filter])),
         };
         let ordered = call.order_by.iter().zip(ordered);
         let order_by =
@@ -581,7 +550,7 @@ impl<'a> Binder<'a> {
         let window = match call.over {
             Some(over) => match self.bind_window(over, function, call.filter.is_some()) {
                 Ok(window) => Some(window),
-                Err(error) => return Err(self.last_fault_of(filter).unwrap_or(Box::new(error))),
+                Err(fault) => return Err(self.last_fault_in(Box::new(fault), &[filter])),
             },
             None => None,
         };
