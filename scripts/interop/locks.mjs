@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 
-import { isSqliteBusy } from './bench.mjs';
+import { expectAnswer, isSqliteBusy } from './bench.mjs';
 import { createWalNotes } from './logs.mjs';
 import { createNotes, expectNotes, OLD_TEXT } from './notes.mjs';
 
@@ -43,9 +43,11 @@ export const createSqlParty = ({ name, ask, finish, versionQuery, writeVersion }
   };
 };
 
-const createSqliteParty =(bench, versionSql) =>
+const createSqliteParty = async (bench, versionSql) =>
 {
   const sqlite = bench.startSqlite();
+  // sqlite3 reads the file as it starts, under a shared lock that would refuse the other party an exclusive one.
+  await expectAnswer(sqlite, '', '');
 
   const ask = async (sql) =>
   {
@@ -168,7 +170,10 @@ const checkWalLock = async (bench, holder, other) =>
 // the writeVersion of createSqlParty for sqlite3.
 export const createLockCases = ({ subject, packageParty, createPackageParty, versionSql }) =>
 {
-  const startParties = async (bench) => [await createPackageParty(bench), createSqliteParty(bench, versionSql)];
+  const startParties = async (bench) => [
+    await createPackageParty(bench),
+    await createSqliteParty(bench, versionSql),
+  ];
   const sides = [
     { holder: packageParty, other: 'sqlite3', toHolderFirst: (parties) => parties },
     { holder: 'sqlite3', other: packageParty, toHolderFirst: (parties) => parties.toReversed() },
