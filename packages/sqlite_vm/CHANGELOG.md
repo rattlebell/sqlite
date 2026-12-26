@@ -83,6 +83,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - exchange all pages, and tell what a connection asks of them (#59)
   - Where the flag of `Waiting` of the pager ends a wait for a lock, `VmError::code` is that of `VmError::Interrupted`,
     and a `COMMIT` that waited is rolled back.
+- show a virtual table by its names (#66)
+  - `VirtualTable` has a `Debug`, which prints its module, its database, and its name, but not its arguments, since these
+    can hold what does not belong into a log.
 
 ### Fixes
 
