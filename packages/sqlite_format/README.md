@@ -88,7 +88,9 @@ Records and their order:
   copies the bytes, `Value::as_value_ref()` lends them, and `Value::nan_as_null()` makes a NaN NULL, as a record and a
   comparison take it. `Value::from` takes each integer that an `i64` always holds, so none of `u64` and `usize`, a
   `bool` as 1 or 0, an `f64`, a `&str` or `String` as a text in UTF-8, a `&[u8]` or `Vec<u8>` as a blob, and an `Option`
-  of any of these with `None` as NULL.
+  of any of these with `None` as NULL. `into_encoding(encoding)` brings a text of UTF-8 into the encoding of a database
+  as `from_utf8` does, `into_utf8(encoding)` one of a database into UTF-8 as `to_utf8` does, and both leave any other
+  value as it is. `byte_count()` is the length of a text or a blob, and 0 for any other value.
 - `encode_record(values, schema_format) -> Vec<u8>`: the record as SQLite writes it. The integers 0 and 1 take no
   content from schema format 4 on, and a NaN is written as NULL.
 - `RecordReader::new(record)`: an iterator of `Result<ValueRef<'_>, RecordError>` that reads each value when it is asked
