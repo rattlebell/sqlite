@@ -179,13 +179,19 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `ValueType::name` what `typeof` answers.
 - let a connection set what a PRAGMA sets (#70)
   - `MachineSettings::is_query_only` has each statement fail that would write, as `PRAGMA query_only` does.
-  - `Machine::set_secure_delete`, `new_database`, and `change_new_database` read and change these of a database at any
-    time, `Machine::known_geometry` tells the size of its pages without a look at the file, `Machine::release_memory`
-    gives the memory of all caches back, and `Machine::has_temporary` tells whether the temporary database is open.
+  - `Machine::set_secure_delete` and `change_new_database` change what becomes of deleted bytes and what an empty
+    database is made of, at any time, `Machine::known_geometry` tells the size of the pages without a look at the file,
+    `Machine::release_memory` gives the memory of all caches back, and `Machine::has_temporary` tells whether the
+    temporary database is open.
   - `Instruction::LargestRoot` reads the page of the largest root, which is 0 for a database without auto-vacuum.
   - `Machine::checkpoint` copies the log of a database into it, also within a transaction that has not used it.
   - `DatabaseReader::header`, `form`, `data_version`, `has_changes`, and `is_within_transaction` tell of a database and
     the transaction over it.
+- detach a database beside others that are in use (#70)
+  - `Machine::detach` gives a database back while a statement runs over another one, and within a transaction that has
+    not reached it, as `DETACH` of SQLite does. Both were `VmError::DatabaseInUse`.
+  - `Machine::is_statement_running` tells whether a statement stands on a row, which a `VACUUM` refuses, and
+    `Machine::set_last_insert_rowid` sets what `last_insert_rowid()` answers.
 
 ### Fixes
 
