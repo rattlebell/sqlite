@@ -4,9 +4,10 @@
 
 use std::sync::Arc;
 
+use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_vm::{
     integer_of, CallError, ConflictResolution, ConnectedTable, ConstructorCall, Creation, HostStatement, IndexPlan,
-    IndexQuestion, Module, Table, TableChange, TableCreator, TableScan, TableWriter, Trust, VmError,
+    IndexQuestion, Module, Table, TableChange, TableCreator, TableOverload, TableScan, TableWriter, Trust, VmError,
 };
 
 use crate::check::check_tables;
@@ -17,7 +18,7 @@ use crate::core::tree::insertion::insert_row;
 use crate::core::tree::removal::remove_row;
 use crate::cursor::TreeCursor;
 use crate::shadow::{is_shadow_name, ShadowStore, ShadowTables};
-use crate::tree_form::{broken_constraint, DeclaredTree, NewRow, RequestedRow, TreeForm, TreeLayout};
+use crate::tree_form::{broken_constraint, DeclaredTree, NewRow, PlacedRow, RequestedRow, TreeForm, TreeLayout};
 
 /// The module of the tables of one form.
 pub(crate) struct TreeModule {
@@ -36,11 +37,10 @@ impl TreeModule {
         is_new: bool,
         host: &mut dyn HostStatement,
     ) -> Result<ConnectedTable, CallError> {
-        let DeclaredTree { declaration, dimensions, kind, auxiliary_count } =
-            self.form.declare(call.arguments, host)?;
+        let DeclaredTree { declaration, dimensions, kind, auxiliary } = self.form.declare(call.arguments, host)?;
         // A program can break the constraints of a row, and a view can read the table whatever the connection trusts.
         let declaration = declaration.with_constraint_support().with_trust(Trust::Innocuous);
-        let tables = ShadowTables::new(call.database, call.table, auxiliary_count);
+        let tables = ShadowTables::new(call.database, call.table, auxiliary);
         let shape = if is_new {
             tables.create(dimensions, kind, host)?
         } else {
@@ -53,7 +53,7 @@ impl TreeModule {
             table: call.table.to_string(),
             declaration: declaration.clone(),
             shape,
-            auxiliary_count,
+            auxiliary_count: auxiliary.count,
             row_estimate,
         };
         let table = TreeTable(Arc::new(ConnectedTree::new(self.form.clone(), layout, tables)));
@@ -115,17 +115,25 @@ impl Table for TreeTable {
         self.0.tables.drop_tables(host)
     }
 
+    /// `geopolyFindFunction` in `geopoly.c`.
+    fn find_function(&self, name: &str, argument_count: usize) -> Option<TableOverload> {
+        self.0.form.find_function(name, argument_count)
+    }
+
     /// `rtreeIntegrity`.
     fn check_integrity(&self, _: bool, host: &mut dyn HostStatement) -> Result<Option<String>, CallError> {
-        let ConnectedTree { layout, tables, .. } = &*self.0;
+        let ConnectedTree { form, layout, tables, .. } = &*self.0;
+        if !form.is_checked() {
+            return Ok(None);
+        }
         let report = check_tables(tables, layout.shape.dimensions(), layout.shape.kind(), host)?;
         Ok(report.map(|report| format!("In RTree {}.{}:\n{}", layout.database, layout.table, report)))
     }
 }
 
 impl TableWriter for TreeTable {
-    /// `rtreeUpdate`. What a row can break is looked at before the first write, since what follows is not undone where
-    /// a statement that changes one row stands in a transaction begun by hand.
+    /// `rtreeUpdate`, and `geopolyUpdate` in `geopoly.c`. What a row can break is looked at before the first write,
+    /// since what follows is not undone where a statement that changes one row stands in a transaction begun by hand.
     fn update(
         &self,
         change: &TableChange<'_>,
@@ -137,20 +145,30 @@ impl TableWriter for TreeTable {
             return Err(VmError::LockedVirtualTable.into());
         }
         let encoding = host.context().encoding;
-        let (key, requested) = match *change {
+        let rowid_of = |key: &Value| Some(integer_of(key.as_value_ref(), encoding));
+        let (old_rowid, requested) = match *change {
             TableChange::Insert { rowid, columns } => {
-                (None, Some(RequestedRow { rowid, columns, unassigned: &[], is_new: true }))
+                (None, Some(RequestedRow { rowid, columns, unassigned: &[], old_rowid: None }))
             }
             TableChange::Update { key, new_key, columns, unassigned } => {
-                (Some(key), Some(RequestedRow { rowid: new_key, columns, unassigned, is_new: false }))
+                let old_rowid = rowid_of(key);
+                (old_rowid, Some(RequestedRow { rowid: new_key, columns, unassigned, old_rowid }))
             }
-            TableChange::Delete { key } => (Some(key), None),
+            TableChange::Delete { key } => (rowid_of(key), None),
         };
-        let old_rowid = key.map(|key| integer_of(key.as_value_ref(), encoding));
-        let new_row = requested.map(|row| form.read_row(layout, &row, encoding)).transpose()?;
-
         let mut store = ShadowStore::new(tables, host);
-        let named_rowid = new_row.as_ref().and_then(|row| row.rowid);
+        let placed = match requested.map(|row| form.read_row(layout, &row, &mut store, encoding)).transpose()? {
+            Some(NewRow::Kept { rowid, auxiliary }) => {
+                if let Some(values) = auxiliary {
+                    store.write_auxiliary(rowid, values)?;
+                }
+                return Ok(None);
+            }
+            Some(NewRow::Placed(row)) => Some(row),
+            None => None,
+        };
+
+        let named_rowid = placed.as_ref().and_then(|row| row.rowid);
         if let Some(rowid) = named_rowid.filter(|rowid| old_rowid != Some(*rowid)) {
             if store.read_mapping(Mapping::LeafOfRow(rowid))?.is_some() {
                 if resolution != ConflictResolution::Replace {
@@ -163,9 +181,7 @@ impl TableWriter for TreeTable {
         if let Some(rowid) = old_rowid {
             remove_row(&mut store, layout.shape, rowid)?;
         }
-        let Some(NewRow { bounds, auxiliary, .. }) = new_row else {
-            return Ok(None);
-        };
+        let Some(PlacedRow { bounds, auxiliary, .. }) = placed else { return Ok(None) };
         let rowid = match named_rowid {
             Some(rowid) => rowid,
             None => store.add_rowid()?,

@@ -1,0 +1,183 @@
+#![dialect(Rust)]
+
+//! The functions of SQL over polygons. Each of them is NULL where an argument that has to be a polygon is none.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{TextEncoding, Value};
+use rattlebell__sqlite_functions::ArgumentCount::{self, AtLeast, Exactly};
+use rattlebell__sqlite_functions::{
+    argument, blob_value, c_text_argument, integer_argument, out_of_memory, real_argument, real_value, require_length,
+    short_real_text, text_value, FunctionDefinition, FunctionProperties, Implementation, LARGEST_ALLOCATION,
+};
+use rattlebell__sqlite_vm::{
+    Accumulator, AccumulatorFunction, CallError, FunctionCall, FunctionContext, RowUse, SubtypedValue,
+};
+
+use crate::core::polygon::overlap::{relation, Relation};
+use crate::core::polygon::{PointPlace, Polygon, Rectangle};
+use crate::geopoly::{bounds_of, json, polygon_of};
+
+/// How much memory `geopolyOverlap` takes for a vertex of either polygon: a `GeoSegment` and two of `GeoEvent`.
+const BYTES_PER_COMPARED_VERTEX: usize = 112;
+
+/// How much it takes besides: a `GeoOverlap` and the room for two vertices more.
+const BYTES_PER_COMPARISON: usize = 248;
+
+/// The functions `sqlite3_geopoly_init` registers, but for `geopoly_debug`, which does nothing in a usual build.
+pub(crate) fn polygon_functions() -> Vec<FunctionDefinition> {
+    let define = |name, arguments: ArgumentCount, body: PolygonFunction| {
+        FunctionDefinition::scalar(name, arguments, move |call| match polygon_argument(call) {
+            Some(polygon) => body(polygon, call),
+            None => Ok(Value::Null.into()),
+        })
+    };
+    let define_relation = |name, body: RelationFunction| {
+        FunctionDefinition::scalar(name, Exactly(2), move |call| body(call.arguments, call.context.encoding))
+    };
+    let definitions = [
+        define("geopoly_area", Exactly(1), |polygon, _| Ok(real_value(polygon.area()))),
+        define("geopoly_blob", Exactly(1), polygon_value),
+        define("geopoly_json", Exactly(1), |polygon, call| {
+            text_value(Cow::Owned(json::text_of(&polygon).into_bytes()), &call.context)
+        }),
+        define("geopoly_svg", AtLeast(0), svg),
+        define_relation("geopoly_within", within),
+        define("geopoly_contains_point", Exactly(3), contains_point),
+        define_relation("geopoly_overlap", overlap),
+        define("geopoly_bbox", Exactly(1), |polygon, call| polygon_value(polygon.bounds().to_polygon(), call)),
+        define("geopoly_xform", Exactly(7), |polygon, call| {
+            let numbers = [1, 2, 3, 4, 5, 6].map(|index| real_argument(call, index));
+            polygon_value(polygon.transformed(numbers), call)
+        }),
+        FunctionDefinition::scalar("geopoly_regular", Exactly(4), regular),
+        define("geopoly_ccw", Exactly(1), |polygon, call| polygon_value(polygon.counterclockwise(), call)),
+        FunctionDefinition::new("geopoly_group_bbox", Exactly(1), group_bounds()),
+    ];
+    let define_built_in = |definition| FunctionDefinition::of_sqlite(definition, FunctionProperties::BUILT_IN);
+    definitions.into_iter().map(define_built_in).collect()
+}
+
+/// What a function makes of the polygon its first argument is.
+type PolygonFunction = fn(Polygon, &FunctionCall<'_>) -> Result<SubtypedValue, CallError>;
+
+/// What a function makes of its two arguments, whose texts are in an encoding.
+pub(crate) type RelationFunction = fn(&[SubtypedValue], TextEncoding) -> Result<SubtypedValue, CallError>;
+
+/// The number `geopoly_overlap` has for how the first two arguments lie to each other, of which there have to be as
+/// many: 0 where they share no area, 1 where they share a part, 2 where the first lies within the second, 3 where the
+/// second lies within the first, and 4 where they are the same. `geopolyOverlapFunc` in `geopoly.c`.
+pub(crate) fn overlap(arguments: &[SubtypedValue], encoding: TextEncoding) -> Result<SubtypedValue, CallError> {
+    relation_value(arguments, encoding, |relation| match relation {
+        Relation::Disjoint => 0,
+        Relation::Overlapping => 1,
+        Relation::Within => 2,
+        Relation::Around => 3,
+        Relation::Same => 4,
+    })
+}
+
+/// The number `geopoly_within` has for them: 1 where the first lies within the second, 2 where they are the same, else
+/// 0. `geopolyWithinFunc`, whose comment has the two the other way round.
+pub(crate) fn within(arguments: &[SubtypedValue], encoding: TextEncoding) -> Result<SubtypedValue, CallError> {
+    relation_value(arguments, encoding, |relation| match relation {
+        Relation::Within => 1,
+        Relation::Same => 2,
+        Relation::Disjoint | Relation::Overlapping | Relation::Around => 0,
+    })
+}
+
+fn relation_value(
+    arguments: &[SubtypedValue],
+    encoding: TextEncoding,
+    number_of: impl Fn(Relation) -> i64,
+) -> Result<SubtypedValue, CallError> {
+    let polygon = |index: usize| polygon_of(arguments[index].value.as_value_ref(), encoding);
+    let (Some(first), Some(second)) = (polygon(0), polygon(1)) else { return Ok(Value::Null.into()) };
+    // SQLite takes the memory for both in one piece.
+    let vertex_count = first.vertices().len() + second.vertices().len();
+    if vertex_count * BYTES_PER_COMPARED_VERTEX + BYTES_PER_COMPARISON > LARGEST_ALLOCATION {
+        return Err(out_of_memory());
+    }
+    Ok(Value::Integer(number_of(relation(&first, &second))).into())
+}
+
+/// The polygon the first argument is, which `geopoly_svg` can be called without.
+fn polygon_argument(call: &FunctionCall<'_>) -> Option<Polygon> {
+    polygon_of(call.arguments.first()?.value.as_value_ref(), call.context.encoding)
+}
+
+fn polygon_value(polygon: Polygon, call: &FunctionCall<'_>) -> Result<SubtypedValue, CallError> {
+    blob_value(polygon.to_blob(), &call.context)
+}
+
+/// The polygon as an element of SVG, with the texts of the other arguments as they are for its attributes.
+/// `geopolySvgFunc`.
+fn svg(polygon: Polygon, call: &FunctionCall<'_>) -> Result<SubtypedValue, CallError> {
+    let points = polygon.closed_vertices().map(|vertex| {
+        format!("{},{}", short_real_text(f64::from(vertex.x())), short_real_text(f64::from(vertex.y())))
+    });
+    let mut text = format!("<polyline points='{}'", points.collect::<Vec<_>>().join(" ")).into_bytes();
+    for index in 1..call.arguments.len() {
+        if let Some(attribute) = c_text_argument(call, index).filter(|attribute| !attribute.is_empty()) {
+            text.push(b' ');
+            text.extend_from_slice(&attribute);
+        }
+        // Each attribute is within the limit, but all of them together can be far over it.
+        require_length(text.len(), &call.context)?;
+    }
+    text.extend_from_slice(b"></polyline>");
+    text_value(Cow::Owned(text), &call.context)
+}
+
+/// 0 for a point outside of the polygon, 1 for one on its boundary, and 2 for one inside. `geopolyContainsPointFunc`.
+fn contains_point(polygon: Polygon, call: &FunctionCall<'_>) -> Result<SubtypedValue, CallError> {
+    let number = match polygon.place_of(real_argument(call, 1), real_argument(call, 2)) {
+        PointPlace::Outside => 0,
+        PointPlace::OnBoundary => 1,
+        PointPlace::Inside => 2,
+    };
+    Ok(Value::Integer(number).into())
+}
+
+fn regular(call: &FunctionCall<'_>) -> Result<SubtypedValue, CallError> {
+    let [x, y, radius] = [0, 1, 2].map(|index| real_argument(call, index));
+    match Polygon::regular(x, y, radius, integer_argument(call, 3)) {
+        Some(polygon) => polygon_value(polygon, call),
+        None => Ok(Value::Null.into()),
+    }
+}
+
+/// `geopoly_group_bbox`, which SQLite has for a group alone and not for a window.
+fn group_bounds() -> Implementation {
+    Implementation::Aggregate {
+        function: AccumulatorFunction::Aggregate(Arc::new(|| -> Box<dyn Accumulator + Send> {
+            Box::new(GroupBounds(None))
+        })),
+        moving: None,
+        ignores_order: false,
+        shortcut: None,
+    }
+}
+
+/// The rectangle around the polygons of a group, or `None` before the first one. `GeoBBox`.
+struct GroupBounds(Option<Rectangle>);
+
+impl Accumulator for GroupBounds {
+    /// Passes over a value that is no polygon. `geopolyBBoxStep`.
+    fn step(&mut self, call: &FunctionCall<'_>) -> Result<RowUse, CallError> {
+        if let Some(bounds) = bounds_of(argument(call, 0), call.context.encoding) {
+            self.0 = Some(self.0.map_or(bounds, |gathered| gathered.widened(bounds)));
+        }
+        Ok(RowUse::Kept)
+    }
+
+    /// The rectangle around them, or NULL without a polygon. `geopolyBBoxFinal`.
+    fn finish(self: Box<Self>, context: &FunctionContext<'_>) -> Result<SubtypedValue, CallError> {
+        match self.0 {
+            Some(bounds) => blob_value(bounds.to_polygon().to_blob(), context),
+            None => Ok(Value::Null.into()),
+        }
+    }
+}
