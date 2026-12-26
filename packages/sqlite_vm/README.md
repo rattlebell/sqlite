@@ -381,7 +381,9 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   then `Machine::take_changed_schemas` has named the schema that held the handle: a program that drops or renames a
   virtual table writes the cookie of its schema.
 - A handle does not hear that its database is detached, or that another connection dropped its table. The connection
-  forgets it then, since a table that is created again under its name needs a new one.
+  forgets it then, since a table that is created again under its name needs a new one. No name and no argument tells
+  such a table from the one before, so a connection that reads a schema outside of a statement forgets every handle of
+  it but those that `Machine::has_joined` names: these can hold something for the end of the transaction.
 - A statement that runs keeps the connection it began with while another one renames the table. To drop a table another
   running statement names is `VmError::Locked`.
 - The subtype of an argument reaches `filter` and `update`. It takes the place of `sqlite3_value_pointer`: a function
