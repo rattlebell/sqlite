@@ -119,8 +119,9 @@ The machine:
   `detach` gives either back, also beside a statement or a transaction that does not reach it.
   `DatabaseId::TEMPORARY` is there from the start.
 - `prepare` takes a program and gives a `StatementId`, for `bind`, `step`, and `row`: `Step::Row` for each row, then
-  `Step::Done`, and the step after it begins anew. `reset` ends a run early, and `finalize` forgets the statement.
-  Several statements can step in turns. `run_each` runs one to its end at once, hands out each row, and forgets it.
+  `Step::Done`, and the step after it begins anew. `bind_all` gives the parameters their values in one call. `reset`
+  ends a run early, and `finalize` forgets the statement. Several statements can step in turns. `run_each` runs one to
+  its end at once, hands out each row, and forgets it.
 - A program that never ends is stopped by `set_progress_hook`, which asks after each so many instructions whether to go
   on, or by `MachineSettings::instruction_limit`, past which a run is `VmError::TooManyInstructions`.
   `hasten_progress_hook` has the hook asked before the next instruction.

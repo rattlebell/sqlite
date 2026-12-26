@@ -201,6 +201,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Machine::take_statement_counters` answers the counters of a statement and begins them anew, and `StatementCounters`
     has `+=`, for whoever sums them over several programs. `Machine::cache_counters` gives the `CacheCounters` of all
     databases together.
+- give a statement all of its values in one call (#NN)
+  - `Machine::bind_all` gives the parameters their values in their order, from the first one on, each as
+    `Machine::bind` does, and ends at the first that is refused.
 
 ### Fixes
 
