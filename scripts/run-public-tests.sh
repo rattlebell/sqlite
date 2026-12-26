@@ -10,7 +10,8 @@
 #   not run, since it stands behind another one, says nothing.
 # - scripts/public-tests/passed.txt has how many records of each file pass, as the line of the file in the output says
 #   it. What the package refuses as unsupported is no failure, and what stands behind it is left out, so a file that
-#   passes fewer than its number fails the run. Where one passes more, or has no number yet, the run says so and passes.
+#   passes fewer than its number fails the run. So does one without a number, but for a run with --long, and the run
+#   prints the lines that the list needs. Where a file passes more, the run says so and passes.
 #
 #   scripts/run-public-tests.sh            the selection of each run, a few minutes
 #   scripts/run-public-tests.sh --long     every file of sqllogictest, hours; the first time it fetches 1 GB
