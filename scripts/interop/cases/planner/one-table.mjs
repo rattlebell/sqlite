@@ -755,4 +755,4 @@ const topics = [
   markedConditions,
 ];
 
-export const plannerOneTableCases = createPlannerCases(83600, topics);
+export const plannerOneTableCases = createPlannerCases(topics);

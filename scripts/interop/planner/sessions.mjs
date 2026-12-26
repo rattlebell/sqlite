@@ -30,14 +30,20 @@ const LOG_FILE = 'log.txt';
 // Where a file stands that a session names, in the folder of the bench.
 export const toSessionPath = (bench, name) => join(dirname(bench.databasePath), name);
 
-// commandSet is planner, or another set of the test program that has the commands of that one.
-export const openPlannerSession = async (bench, commandSet = 'planner') =>
+const openSession = async (bench, sqlite, commandSet) =>
 {
-  const sqlite = bench.startSqlite();
   await expectAnswer(sqlite, '.mode quote --limits off\n.headers off\n.explain off', '');
 
   return { bench: bench, sqlite: sqlite, planner: bench.startTestProgram(commandSet) };
 };
+
+// commandSet is planner, or another set of the test program that has the commands of that one.
+export const openPlannerSession = (bench, commandSet = 'planner') =>
+  openSession(bench, bench.startSqlite(), commandSet);
+
+// The same beside the sqlite3 whose ANALYZE writes samples, and which plans by them.
+export const openSamplingSession = (bench, commandSet = 'planner') =>
+  openSession(bench, bench.startSamplingSqlite(), commandSet);
 
 // Lines of the shell by which sqlite3 goes without what the package does not do yet, since each of them can take
 // another loop, show another line, or compute a call that fails: the constants of equalities in the other terms, and
@@ -376,11 +382,16 @@ export const findDifferences = async (session, statements) =>
   return differences;
 };
 
-// Holds the package to sqlite3 for statements that run one behind the other over one database. commandSet is that of
-// openPlannerSession, and the other options are those of startDatabase, such as the encoding and the setup.
-export const compareStatements = async (bench, statements, { commandSet, ...options } = {}) =>
+// Holds the package to sqlite3 for statements that run one behind the other over one database. open opens the session
+// with commandSet, that of openPlannerSession, and the other options are those of startDatabase, such as the encoding
+// and the setup.
+export const compareStatements = async (
+  bench,
+  statements,
+  { open = openPlannerSession, commandSet, ...options } = {},
+) =>
 {
-  const session = await openPlannerSession(bench, commandSet);
+  const session = await open(bench, commandSet);
   await startDatabase(session, options);
   const differences = await findDifferences(session, statements);
 
@@ -397,19 +408,20 @@ const expectKnownKeys = (topic) =>
   assert.deepEqual(others, [], `the keys of the topic "${topic.name}" that nothing reads`);
 };
 
-// Cases for topics, each { name, setup, statements, options }, where options, which a topic can lack, are further ones of
-// startDatabase. Nothing is random in them, so firstSeed only tells the steps of one from those of another.
-export const createStatementCases = (commandSet, firstSeed, topics) =>
+// Cases for topics, each { name, setup, statements, options }, in which nothing is random. options, which a topic can
+// lack, are further ones of startDatabase. open opens the session of each.
+export const createStatementCases = (commandSet, topics, open = openPlannerSession) =>
 {
   topics.forEach(expectKnownKeys);
 
   return createTopicCases({
     subject: commandSet,
-    firstSeed: firstSeed,
+    firstSeed: 0,
     topics: topics,
     check: (bench, { setup, statements, options }, { encoding }) =>
       compareStatements(bench, statements, {
         ...options,
+        open: open,
         commandSet: commandSet,
         encoding: encoding,
         setup: setup,
@@ -417,4 +429,4 @@ export const createStatementCases = (commandSet, firstSeed, topics) =>
   });
 };
 
-export const createPlannerCases = (firstSeed, topics) => createStatementCases('planner', firstSeed, topics);
+export const createPlannerCases = (topics, open) => createStatementCases('planner', topics, open);

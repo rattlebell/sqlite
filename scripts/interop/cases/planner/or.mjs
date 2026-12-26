@@ -1,5 +1,5 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { MANY_ROWS } from '../../planner/sql-parts.mjs';
+import { createChain, MANY_ROWS } from '../../planner/sql-parts.mjs';
 
 // An OR of which each side finds its rows by a search of its own, and what SQLite makes of an OR as a whole: a list of
 // IN, or one comparison that holds for both sides.
@@ -239,9 +239,6 @@ const filterStatements = filters.flatMap((filter, i) => [
   '(b, a) = (1, 1)',
 ].flatMap((where) => [`SELECT c FROM t${i} WHERE ${where}`, `SELECT c FROM t${i} WHERE (${where}) AND a > 0`]));
 
-const createChain = (count, writeSide, operator) =>
-  Array.from({ length: count }, (_, i) => writeSide(i)).join(` ${operator} `);
-
 const manySides = [
   `SELECT a FROM t WHERE ${createChain(200, (i) => (i % 2 === 0 ? `b = ${i}` : `c = ${i}`), 'OR')}`,
   `SELECT a FROM t WHERE ${createChain(300, (i) => `b = ${i % 40}`, 'OR')}`,
@@ -329,7 +326,7 @@ const aliasStatements = [
   'SELECT * FROM p LEFT JOIN q ON p.a = q.x AND p.a = 1 OR q.y = p.b AND 1',
 ];
 
-export const plannerOrCases = createPlannerCases(90000, [
+export const plannerOrCases = createPlannerCases([
   { name: 'an OR in a query', setup: setup, statements: [...queries, ...hints] },
   { name: 'an OR over a table WITHOUT ROWID', setup: setup, statements: withoutRowid },
   {

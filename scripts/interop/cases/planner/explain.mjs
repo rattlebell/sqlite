@@ -95,4 +95,4 @@ const topics = [
   },
 ];
 
-export const plannerExplainCases = createPlannerCases(83900, topics);
+export const plannerExplainCases = createPlannerCases(topics);

@@ -1,6 +1,8 @@
 #![dialect(Rust)]
 
+use std::borrow::Cow;
 use std::lang::rust::native::{BTreeMap, Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
 
 use rattlebell__sqlite_format::{until_nul, TextEncoding, Value};
 use rattlebell__sqlite_functions::utf8_text_of;
@@ -9,6 +11,7 @@ use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::DatabaseId;
 
 use crate::cost::figures::Figures;
+use crate::cost::samples::{FoundSamples, IndexSamples};
 
 /// What ANALYZE found out about the rows of each database, which decides between the ways to them. Without it SQLite
 /// assumes the same of every table.
@@ -28,6 +31,8 @@ pub struct DatabaseStatistics {
     tables: BTreeMap<Text, Figures>,
     /// By the names of the indexes.
     indexes: BTreeMap<Text, Figures>,
+    /// By the names of the indexes that have some.
+    samples: BTreeMap<Text, Arc<IndexSamples>>,
 }
 
 impl Statistics {
@@ -48,9 +53,11 @@ impl Statistics {
 }
 
 impl DatabaseStatistics {
-    /// The statements that read what `from_rows` takes, or none in a database without statistics.
+    /// The statements that read what `from_rows` takes, or none in a database without statistics: one for the figures
+    /// of `sqlite_stat1`, and one for the samples that another SQLite left in `sqlite_stat4`. `sqlite3AnalysisLoad`
+    /// with `loadStat4` in `analyze.c`.
     pub fn queries(schema: &DatabaseSchema) -> Vec<Text> {
-        schema.statistics_query().into_iter().collect()
+        schema.statistics_queries()
     }
 
     /// Reads the rows of each query of `queries`, in the order of those, with their texts in the encoding of the
@@ -62,13 +69,34 @@ impl DatabaseStatistics {
             cookie: schema.header().cookie,
             tables: BTreeMap::new(),
             indexes: BTreeMap::new(),
+            samples: BTreeMap::new(),
         };
-        let text = |value: &Value| text_of(value, schema.header().encoding);
+        let encoding = schema.header().encoding;
+        let text = |value: &Value| text_of(value, encoding);
+        let mut found_samples: BTreeMap<&Text, (SampledIndex<'_>, FoundSamples)> = BTreeMap::new();
         for row in rows.iter().flatten() {
-            let [table, index, figures] = &row[..] else { continue };
-            if let (Some(table), Some(figures)) = (text(table), text(figures)) {
-                statistics.read_row(schema, &table, text(index).as_ref(), &figures);
+            match &row[..] {
+                [table, index, figures] => {
+                    if let (Some(table), Some(figures)) = (text(table), text(figures)) {
+                        statistics.read_row(schema, &table, text(index).as_ref(), &figures);
+                    }
+                }
+                [name, alike, before, distinct_before, record] => {
+                    let Some(sampled) = text(name).and_then(|name| SampledIndex::find(schema, &name)) else { continue };
+                    let texts = [alike, before, distinct_before].map(text);
+                    let counts = texts.each_ref().map(|text| text.as_ref().map_or(&b""[..], Text::as_bytes));
+                    let (sampled, found) = found_samples
+                        .entry(&sampled.index.name)
+                        .or_insert_with(|| (sampled, FoundSamples::default()));
+                    found.add(&record_of(record, encoding), counts, sampled.column_count);
+                }
+                _ => {}
             }
+        }
+        for (name, (SampledIndex { index, column_count }, found)) in found_samples {
+            let row_counts = statistics.indexes.get(name).map(|figures| &figures.rows[..]).unwrap_or_default();
+            let samples = IndexSamples::of(found, row_counts, index.key.len(), column_count);
+            statistics.samples.insert(name.clone(), Arc::new(samples));
         }
         statistics
     }
@@ -79,6 +107,11 @@ impl DatabaseStatistics {
 
     pub(crate) fn of_index(&self, index: &Index) -> Option<&Figures> {
         self.indexes.get(&index.name)
+    }
+
+    /// The samples of an index, or an empty list of them.
+    pub(crate) fn samples_of(&self, index: &Index) -> Arc<IndexSamples> {
+        self.samples.get(&index.name).cloned().unwrap_or_default()
     }
 
     fn read_row(&mut self, schema: &DatabaseSchema, table: &Text, index: Option<&Text>, figures: &Text) {
@@ -98,6 +131,33 @@ impl DatabaseStatistics {
             let of_table = self.tables.entry(table.name.clone()).or_default();
             of_table.rows = of_index.rows.first().copied().into_iter().collect();
         }
+    }
+}
+
+/// An index that a row of `sqlite_stat4` names.
+struct SampledIndex<'s> {
+    index: &'s Index,
+    /// How many of the columns of an entry the samples count for. `nSampleCol` in `sqliteInt.h`.
+    column_count: usize,
+}
+
+impl<'s> SampledIndex<'s> {
+    /// The index of a name, or that of the primary key of a table WITHOUT ROWID. `findIndexOrPrimaryKey` with
+    /// `loadStatTbl` in `analyze.c`.
+    fn find(schema: &'s DatabaseSchema, name: &Text) -> Option<SampledIndex<'s>> {
+        let of_table = || schema.find_table(name).filter(|table| !table.has_rowid()).and_then(|table| key_index(table));
+        let index = schema.find_index(name).map(|index| &**index).or_else(of_table)?;
+        let is_table = schema.find_table(&index.table)?.is_own_tree(index);
+        let column_count = if is_table { index.key.len() } else { index.entry_terms().count() };
+        Some(SampledIndex { index, column_count })
+    }
+}
+
+/// The record of a sample. SQLite takes the bytes of whatever value stands there, those of a text in UTF-8.
+fn record_of(value: &Value, encoding: TextEncoding) -> Cow<'_, [u8]> {
+    match value {
+        Value::Blob(record) => Cow::Borrowed(record),
+        other => utf8_text_of(other.as_value_ref(), encoding).unwrap_or_default(),
     }
 }
 

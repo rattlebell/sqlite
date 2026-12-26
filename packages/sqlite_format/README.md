@@ -93,10 +93,16 @@ Records and their order:
   content from schema format 4 on, and a NaN is written as NULL.
 - `RecordReader::new(record)`: an iterator of `Result<ValueRef<'_>, RecordError>` that reads each value when it is asked
   for and ends after its first error.
+- `read_damaged_value(record, column) -> Option<ValueRef<'_>>`: one value of a record that can be damaged, such as a
+  sample in `sqlite_stat4`, where the reserved types 10 and 11 are NULL, as in SQLite. It is `None` where the record
+  ends or a fault stands before the end of the value.
 - `KeyOrder::new(columns: Vec<KeyColumn>, encoding)`: the order of the keys of an index. `KeyColumn` is a `collation`
   and a `direction`, `SortDirection::Ascending` or `Descending`.
   - `compare_record(record, probe) -> Result<Ordering, RecordError>`: how a record orders against a `KeyProbe`, over the
     key columns alone. It allocates only to convert UTF-16.
+  - `compare_damaged_record(record, values) -> Ordering`: how a record that can be damaged orders against the first
+    values of a key. Each fault counts for what SQLite makes of it, and what it cannot tell is `Equal`, as is a record
+    that has all the values. For a record of a tree use `compare_record`, which tells the fault.
   - `column_count()`: how many values a record needs, so that it compares with every probe.
   - `columns()`: the columns of the key, the first one first.
 - `KeyProbe<'a> { values, on_prefix }`: the values to search for, and how a record that has all of them orders against
@@ -191,7 +197,9 @@ caller, so it, `KeyColumn`, and `KeyOrder` have none. The iterators `RecordReade
   the cell pointers, a fault in a value whose storage class alone would decide a comparison, a record whose header
   states a length of 0, an entry of the pointer map that names a parent for a root or a free page, and a text encoding
   above 3, of which SQLite takes the lowest two bits.
-- A varint longer than it has to be is read, as SQLite reads it. `Varint::length` is the length it took.
+- A varint longer than it has to be is read, as SQLite reads it. `Varint::length` is the length it took. Where SQLite
+  compares a record with a number or NULL, it takes the first byte of a type for the whole one, which
+  `compare_damaged_record` follows and `compare_record` does not.
 - A text of a damaged UTF-16 database converts as SQLite converts it, so `NOCASE` and `RTRIM` keep its order.
 - The write-ahead log is not here; `DatabaseHeader::read_version` says whether a database uses one.
 

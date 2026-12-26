@@ -88,4 +88,4 @@ const topics = statistics.map(({ name, counts }) => ({
   statements: queries,
 }));
 
-export const plannerSkipScanCases = createPlannerCases(88000, topics);
+export const plannerSkipScanCases = createPlannerCases(topics);

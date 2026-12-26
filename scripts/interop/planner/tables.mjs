@@ -2,11 +2,12 @@ import { buildEdgeValues, collations, encodeText, pickOperand } from '../values.
 import { writeWord } from './expressions.mjs';
 import { writeConflictClause } from './sql-parts.mjs';
 
-// A table made from a seed: { name, keys, conflictTargets, columns, indexes, setup, isStrict }. keys holds each name by
-// which a statement reaches the rowid or the first column of the key, in the order of which the rows stand.
-// conflictTargets holds what ON CONFLICT names each unique key by. setup holds the statements by which sqlite3 makes and
-// fills it. A column is { name, type, isRowid, isGenerated }, and an index of CREATE INDEX { name, values, filter,
-// isUnique }, with what its key holds and which rows it has, or null for all.
+// A table made from a seed: { name, keys, conflictTargets, columns, indexes, setup, isStrict, hasSamples }. keys holds
+// each name by which a statement reaches the rowid or the first column of the key, in the order of which the rows
+// stand. conflictTargets holds what ON CONFLICT names each unique key by. setup holds the statements by which sqlite3
+// makes and fills it. hasSamples is whether plans over it go by the samples of its indexes. A column is { name, type,
+// isRowid, isGenerated }, and an index of CREATE INDEX { name, values, filter, isUnique }, with what its key holds and
+// which rows it has, or null for all.
 
 const columnNames = ['a', 'b', 'c', '"d e"', 'f'];
 const types = ['', '', 'INTEGER', 'INT', 'TEXT', 'VARCHAR(10)', 'REAL', 'NUMERIC', 'BLOB', 'ANY'];
@@ -290,8 +291,9 @@ const writeStatistics = (random, { name, values }) =>
 
 // What makes the statistics of a database: { setup, analysis }, where setup is for sqlite3 alone, and analysis for each
 // side over its own copy.
-const buildStatistics = (random, indexes) =>
+const buildStatistics = (random, tables) =>
 {
+  const indexes = tables.flatMap((table) => table.indexes);
   const invented = indexes.filter(() => random.pickBelow(3) > 0).map((index) => writeStatistics(random, index));
   const limit = `PRAGMA analysis_limit = ${random.pickFrom([1, 2, 5, 10])}`;
 
@@ -304,15 +306,67 @@ const buildStatistics = (random, indexes) =>
   ]);
 };
 
-// The same with one to three indexes, more rows, and in three of four tables with statistics.
-export const buildIndexedTable = (random, encoding) =>
+// Writes one of the rows many times, as far as the constraints allow, so that some values are frequent.
+const repeatRow = (random, { name, columns }) =>
+{
+  const written = columns.filter((column) => !column.isRowid && !column.isGenerated).map((column) => column.name);
+
+  if (written.length === 0)
+  {
+    return [];
+  }
+
+  const count = random.pickFrom([2, 5, 20, 100]);
+  const row = `(SELECT * FROM ${name} LIMIT 1 OFFSET ${random.pickBelow(10)})`;
+
+  return [
+    `WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < ${count}) ` +
+      `INSERT OR IGNORE INTO ${name}(${written.join(', ')}) SELECT ${written.join(', ')} FROM n, ${row}`,
+  ];
+};
+
+// What nobody but a damaged file or another program leaves in the table of the samples.
+const sampleDamages = [
+  (random) => `UPDATE sqlite_stat4 SET sample = substr(sample, 1, ${random.pickBelow(12)}) WHERE rowid % 3 = 0`,
+  (random) => `UPDATE sqlite_stat4 SET neq = '${random.pickBelow(500)}'`,
+  () => 'UPDATE sqlite_stat4 SET nlt = ndlt, neq = nlt WHERE rowid % 2 = 0',
+  () => "UPDATE sqlite_stat4 SET ndlt = '18446744073709551615 ' || ndlt WHERE rowid % 4 = 0",
+  () => 'DELETE FROM sqlite_stat4 WHERE rowid % 2 = 0',
+  () => 'DELETE FROM sqlite_stat1',
+];
+
+// What makes the samples of a database: { setup, analysis } as of buildStatistics. An ANALYZE of the sampling sqlite3
+// writes them, which the package never does, so analysis is empty. Up to repeatedCount rows of each table stand there
+// many times.
+const buildSamples = (random, tables, repeatedCount = 2) =>
+{
+  const repeated = tables.flatMap((table) =>
+    Array.from({ length: random.pickBelow(repeatedCount + 1) }, () => repeatRow(random, table)).flat());
+  const indexes = tables.flatMap((table) => table.indexes).filter(() => random.pickBelow(3) === 0);
+  const invented = indexes.map((index) => writeStatistics(random, index));
+  const kind = random.pickBelow(8);
+  const changed = kind === 0 ? [random.pickFrom(sampleDamages)(random)] : [];
+
+  return { setup: [...repeated, 'ANALYZE', ...(kind === 1 ? invented : changed)], analysis: [] };
+};
+
+const buildSearchedTable = (random, encoding, buildStatisticsOf) =>
 {
   return buildTable(random, encoding, {
     ...plainParts,
     mostRows: 40,
     buildIndexes: (table) => buildIndexes(random, table, 1 + random.pickBelow(3)),
-    buildStatistics: (indexes) => buildStatistics(random, indexes),
+    buildStatistics: (table) => buildStatisticsOf(random, [table]),
   });
+};
+
+// The same with one to three indexes, more rows, and in three of four tables with statistics.
+export const buildIndexedTable = (random, encoding) => buildSearchedTable(random, encoding, buildStatistics);
+
+// The same with samples in every table.
+export const buildSampledTable = (random, encoding) =>
+{
+  return { ...buildSearchedTable(random, encoding, buildSamples), hasSamples: true };
 };
 
 const constrainColumns = (random, columns) =>
@@ -337,13 +391,12 @@ const buildJoinedTable = (random, encoding, { name, sourceCount }) =>
   });
 };
 
-// Tables that are joined: { tables, sourceCount, setup, analysis }, with how many sources a join over them has at most.
-export const buildJoinedTables = (random, encoding) =>
+const buildTablesOfJoin = (random, encoding, buildStatisticsOf) =>
 {
   const sourceCount = random.pickFrom([2, 2, 2, 3, 3, 3, 4, 4, 5, 6]);
   const tables = Array.from({ length: Math.min(sourceCount, 2 + random.pickBelow(3)) }, (_, i) =>
     buildJoinedTable(random, encoding, { name: `t${i + 1}`, sourceCount: sourceCount }));
-  const statistics = buildStatistics(random, tables.flatMap((table) => table.indexes));
+  const statistics = buildStatisticsOf(random, tables);
 
   return {
     tables: tables,
@@ -351,6 +404,17 @@ export const buildJoinedTables = (random, encoding) =>
     setup: [...tables.flatMap((table) => table.setup), ...statistics.setup],
     analysis: statistics.analysis,
   };
+};
+
+// Tables that are joined: { tables, sourceCount, setup, analysis }, with how many sources a join over them has at most.
+export const buildJoinedTables = (random, encoding) => buildTablesOfJoin(random, encoding, buildStatistics);
+
+// The same with samples in every table, and no row more, so that the joins stay small.
+export const buildSampledJoinedTables = (random, encoding) =>
+{
+  const joined = buildTablesOfJoin(random, encoding, (_, tables) => buildSamples(random, tables, 0));
+
+  return { ...joined, tables: joined.tables.map((table) => ({ ...table, hasSamples: true })) };
 };
 
 const plainParts = {
@@ -379,7 +443,7 @@ export const buildTable = (random, encoding, parts = plainParts) =>
   const indexes = parts.buildIndexes(table);
   const inserts = buildInserts(random, table, encoding);
   const addition = buildAddition(random, table, encoding);
-  const statistics = parts.buildStatistics(indexes);
+  const statistics = parts.buildStatistics({ name: table.name, columns: addition.columns, indexes: indexes });
 
   return {
     name: table.name,
@@ -388,6 +452,7 @@ export const buildTable = (random, encoding, parts = plainParts) =>
     columns: addition.columns,
     indexes: indexes,
     isStrict: isStrict,
+    hasSamples: false,
     setup: [creation, ...indexes.map((index) => index.sql), ...inserts, ...addition.setup, ...statistics.setup],
     analysis: statistics.analysis,
   };

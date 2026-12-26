@@ -3,6 +3,7 @@
 //! Every way to the rows of one source: over each of its trees as a whole, and to each part of it that the terms
 //! single out. `whereLoopAddBtree` with `whereLoopAddBtreeIndex` in `where.c`.
 
+use std::sync::Arc;
 use std::vec;
 
 use rattlebell__sqlite_format::Value;
@@ -15,6 +16,7 @@ use rattlebell__sqlite_vm::Affinity;
 use crate::access::candidates::alternatives::CostSet;
 use crate::access::candidates::coverage::{coverage_of, is_covered, Coverage};
 use crate::access::candidates::partial::serves;
+use crate::access::candidates::sampled::{EqualEntries, SampledTree};
 use crate::access::candidates::tree::{SearchedSource, SearchedTree, TreeChoice};
 use crate::access::candidates::{
     Approach, Bound, Candidate, Candidates, SearchLimitReached, MORE_FOR_EACH_SOURCE,
@@ -34,6 +36,13 @@ const RANGES: [Operator; 4] =
 /// What the logarithm of the cost to go to a row of the table from an entry of an index is above that to go on in a
 /// tree.
 const LOOKUP: i16 = 16;
+
+/// What the logarithm of the cost to go through a table as a whole goes down by where its entries were sampled, so that
+/// a term which holds for half of the rows is no reason for a search.
+const TRUST_IN_SAMPLES: i16 = 2;
+
+/// How far the logarithm of a count may be below that of all rows for a term to hold often.
+const OFTEN: i16 = 10;
 
 /// The logarithm of how many entries have to have the same value before a search passes over them: 18.
 const FEWEST_SKIPPED_ROWS: i16 = 42;
@@ -59,13 +68,21 @@ pub(crate) struct SourceSearch<'q> {
     pub(crate) side_costs: Option<CostSet>,
 }
 
-/// A way that further columns of the key can narrow, with the terms for the next one.
-struct OpenWay {
+/// A way with what the next term goes by. `row_count` in `way` counts all of its searches and what other terms say too.
+struct NarrowedWay {
     way: Candidate,
     /// How many searches it takes: how many values the lists of IN in it have together, and the columns that it skips.
     list_length: LogEstimate,
     /// About how many rows it gives as far as its terms tell.
     row_count: LogEstimate,
+    /// The values of the first columns of the key, up to the first one that is not known. They are asked for only where
+    /// the tree has samples. `pRec` with `nRecValid` in `whereInt.h`.
+    known: Vec<Arc<Value>>,
+}
+
+/// A way that further columns of the key can narrow, with the terms for the next one.
+struct OpenWay {
+    narrowed: NarrowedWay,
     found: vec::IntoIter<FoundTerm>,
 }
 
@@ -203,6 +220,9 @@ impl SourceSearch<'_> {
             || matches!(self.source.index, IndexChoice::Only(_))
             || is_narrower;
         if is_offered {
+            if is_over_rowids {
+                whole.run_cost = rows.scaled(LOOKUP - if self.estimate.has_samples() { TRUST_IN_SAMPLES } else { 0 });
+            }
             // For the side of an OR such a way only counts against the limit.
             if !is_over_rowids && self.side_costs.is_none() {
                 whole.run_cost = self.cost_of_all_entries(tree, rows, coverage);
@@ -248,33 +268,30 @@ impl SourceSearch<'_> {
     /// Narrows a way over a whole tree by the terms on the first column of its key, then on the second one, and so on.
     fn add_searches(&mut self, tree: &SearchedTree<'_>, whole: Candidate) -> Result<(), SearchLimitReached> {
         let row_count = tree.estimate.rows_alike(0);
-        let mut open = vec![self.open_way(tree, whole, LogEstimate::ONE, row_count)];
+        let sampled = SampledTree::of(tree, self.source.table, self.terms);
+        let whole = NarrowedWay { way: whole, list_length: LogEstimate::ONE, row_count, known: Vec::new() };
+        let mut open = vec![self.open_way(tree, whole)];
         while let Some(around) = open.last_mut() {
             let Some(found) = around.found.next() else {
-                let behind_skip = open.pop().and_then(|around| self.skip_column(tree, around));
+                let behind_skip = open.pop().and_then(|around| self.skip_column(tree, around.narrowed));
                 open.extend(behind_skip);
                 continue;
             };
-            let narrowed = self.narrow(tree, around, found);
-            let Some(NarrowedWay { way, list_length, row_count }) = narrowed else { continue };
+            let Some(narrowed) = self.narrow(tree, sampled.as_ref(), &around.narrowed, found) else { continue };
+            let way = narrowed.way.clone();
             let fixed_count = way.fixed_count();
             let can_go_on = way.upper.is_none()
                 && fixed_count < tree.columns.len()
                 && (fixed_count < tree.key_count || !tree.is_primary_key());
-            let further = can_go_on.then(|| self.open_way(tree, way.clone(), list_length, row_count));
+            let further = can_go_on.then(|| self.open_way(tree, narrowed));
             self.insert(way)?;
             open.extend(further);
         }
         Ok(())
     }
 
-    fn open_way(
-        &self,
-        tree: &SearchedTree<'_>,
-        way: Candidate,
-        list_length: LogEstimate,
-        row_count: LogEstimate,
-    ) -> OpenWay {
+    fn open_way(&self, tree: &SearchedTree<'_>, narrowed: NarrowedWay) -> OpenWay {
+        let way = &narrowed.way;
         let mut operators: Vec<Operator> = Vec::with_capacity(EQUALITIES.len() + RANGES.len());
         if way.lower.is_none() {
             operators.extend(EQUALITIES);
@@ -285,29 +302,35 @@ impl SourceSearch<'_> {
         }
         let column = tree.scanned(way.fixed_count(), self.source.id);
         let found = column.map(|column| self.terms.scan(&column, &operators)).unwrap_or_default();
-        OpenWay { way, list_length, row_count, found: found.into_iter() }
+        OpenWay { narrowed, found: found.into_iter() }
     }
 
     /// The way that searches anew for each value of the next column, or `None` where a term holds a column before it or
     /// too few entries have the same value.
-    fn skip_column(&self, tree: &SearchedTree<'_>, around: OpenWay) -> Option<OpenWay> {
-        let OpenWay { mut way, list_length, row_count, .. } = around;
-        let column = way.fixed_count();
+    fn skip_column(&self, tree: &SearchedTree<'_>, mut around: NarrowedWay) -> Option<OpenWay> {
+        let column = around.way.fixed_count();
         let estimate = &tree.estimate;
         let rows_alike = estimate.rows_alike(column + 1);
         let is_worth_it =
             estimate.allows_skip && column + 1 < tree.key_count && rows_alike.log() >= FEWEST_SKIPPED_ROWS;
-        if way.is_constrained() || !is_worth_it {
+        if around.way.is_constrained() || !is_worth_it {
             return None;
         }
-        way.skipped_count += 1;
         let value_count = estimate.rows_alike(column).over(rows_alike);
-        let searches = value_count.scaled(COST_OF_SKIP);
-        Some(self.open_way(tree, way, list_length.times(searches), row_count.over(value_count)))
+        around.way.skipped_count += 1;
+        around.list_length = around.list_length.times(value_count.scaled(COST_OF_SKIP));
+        around.row_count = around.row_count.over(value_count);
+        Some(self.open_way(tree, around))
     }
 
     /// The way with one term more, or `None` where that is of no use.
-    fn narrow(&self, tree: &SearchedTree<'_>, around: &OpenWay, found: FoundTerm) -> Option<NarrowedWay> {
+    fn narrow(
+        &mut self,
+        tree: &SearchedTree<'_>,
+        sampled: Option<&SampledTree<'_>>,
+        around: &NarrowedWay,
+        found: FoundTerm,
+    ) -> Option<NarrowedWay> {
         let term = self.terms.get(found.term)?;
         let operator = term.operator()?;
         let own = SourceSet::of(self.place);
@@ -322,7 +345,6 @@ impl SourceSearch<'_> {
         }
         let mut way = around.way.clone();
         way.needs = way.needs.with(term.needs());
-        let mut row_count = around.row_count;
         let mut list_length = LogEstimate::ONE;
         if operator == Operator::In {
             list_length = length_of_list(term)?;
@@ -330,7 +352,7 @@ impl SourceSearch<'_> {
                 return None;
             }
         }
-        if RANGES.contains(&operator) {
+        let (row_count, known) = if RANGES.contains(&operator) {
             let bound = Bound { term: found.term, columns: self.compared_columns(tree, position, term) };
             if is_lower_bound(operator) {
                 way.lower = Some(bound);
@@ -339,8 +361,14 @@ impl SourceSearch<'_> {
             } else {
                 way.upper = Some(bound);
             }
-            let bounds = [way.lower, way.upper].map(|bound| self.terms.get(bound?.term));
-            row_count = rows_in_range(row_count, bounds);
+            let bounds = [way.lower, way.upper];
+            // The bounds of which the samples say nothing are still to be guessed.
+            let (row_count, bounds) = match sampled {
+                Some(sampled) => sampled.rows_in_range(&around.known, position, around.row_count, bounds),
+                None => (around.row_count, bounds),
+            };
+            let row_count = rows_in_range(row_count, bounds.map(|bound| self.terms.get(bound?.term)));
+            (row_count, around.known.clone())
         } else {
             way.equalities.push(found.term);
             if operator.is_equality() {
@@ -355,22 +383,50 @@ impl SourceSearch<'_> {
                             || tree.key_count == 1 && tree.is_unique && operator == Operator::Equal)
                 };
             }
-            row_count = match term.probability {
-                Some(probability) if column.column.is_some() => row_count.times(probability).over(list_length),
-                _ => {
-                    let estimate = &tree.estimate;
-                    let rows = row_count.times(estimate.rows_alike(position + 1)).over(estimate.rows_alike(position));
-                    if operator == Operator::IsNull { rows.scaled(10) } else { rows }
-                }
-            };
-        }
+            self.rows_with_equality(tree, sampled, around, term, list_length)
+        };
         let list_length = around.list_length.times(list_length);
         way.run_cost = self.cost_of_search(tree, row_count, way.coverage).times(list_length);
         way.row_count = row_count.times(list_length);
         self.adjust_row_count(&mut way, tree.estimate.rows_alike(0));
         // A further bound of the same column counts anew from the rows before it.
         let row_count = if way.is_range() { around.row_count } else { row_count };
-        Some(NarrowedWay { way, list_length, row_count })
+        Some(NarrowedWay { way, list_length, row_count, known })
+    }
+
+    /// About how many rows of a way are left once a term makes the next column equal to one value, or to one of a list
+    /// of `list_length`, and the values of the first columns that are known by then.
+    fn rows_with_equality(
+        &mut self,
+        tree: &SearchedTree<'_>,
+        sampled: Option<&SampledTree<'_>>,
+        around: &NarrowedWay,
+        term: &Term,
+        list_length: LogEstimate,
+    ) -> (LogEstimate, Vec<Arc<Value>>) {
+        let NarrowedWay { row_count, known, .. } = around;
+        let position = around.way.fixed_count();
+        let is_over_column = tree.columns.get(position).is_some_and(|column| column.column.is_some());
+        if let Some(probability) = term.probability.filter(|_| is_over_column) {
+            return (row_count.times(probability).over(list_length), known.clone());
+        }
+        let EqualEntries { count, known } = match sampled.filter(|_| around.list_length == LogEstimate::ONE) {
+            Some(sampled) => sampled.equal_entries(known, position, term),
+            None => EqualEntries { count: None, known: known.clone() },
+        };
+        let estimate = &tree.estimate;
+        let Some(count) = count.filter(|count| *count > 0) else {
+            let ratio = estimate.rows_alike(position + 1).over(estimate.rows_alike(position));
+            let share_of_nulls = if term.operator() == Some(Operator::IsNull) { 10 } else { 0 };
+            return (row_count.times(ratio).scaled(share_of_nulls), known);
+        };
+        let rows = LogEstimate::of(count);
+        if position == 0 && rows.scaled(OFTEN) > estimate.rows_alike(0) {
+            term.holds_often.set(true);
+            // SQLite forgets what the search for the side of an OR finds out of that.
+            self.candidates.has_wrong_guess |= self.side_costs.is_none() && term.is_guessed_rare.get();
+        }
+        (rows.min(*row_count).over(list_length), known)
     }
 
     /// The cost of one search that gives as many rows.
@@ -389,7 +445,7 @@ impl SourceSearch<'_> {
 
     /// Whether the entries of each value of a list are few enough for a search each. Else the list is only checked. For
     /// the first list SQLite searches all the same, since it then may go on through the entries in between.
-    fn is_list_worth_it(&self, tree: &SearchedTree<'_>, around: &OpenWay, list_length: LogEstimate) -> bool {
+    fn is_list_worth_it(&self, tree: &SearchedTree<'_>, around: &NarrowedWay, list_length: LogEstimate) -> bool {
         let steps = tree.estimate.rows_alike(0).search_steps();
         if !tree.estimate.has_statistics || steps.log() < 10 {
             return true;
@@ -462,10 +518,15 @@ impl SourceSearch<'_> {
                 continue;
             }
             way.row_count = way.row_count.scaled(-1);
-            if term.operator().is_some_and(Operator::is_equality) {
+            // One that holds often leaves few rows out, as the samples say.
+            if term.operator().is_some_and(Operator::is_equality) && !term.holds_often.get() {
                 let comparison = term.comparison();
                 let is_common = comparison.is_some_and(|comparison| parameters.is_common_number(&comparison.right));
-                reduction = reduction.max(if is_common { 10 } else { 20 });
+                let guessed = if is_common { 10 } else { 20 };
+                if guessed > reduction {
+                    term.is_guessed_rare.set(true);
+                    reduction = guessed;
+                }
             } else {
                 // A pattern of many thousands of bytes goes round the 16 bits of an estimate, as in SQLite.
                 let log = i64::from(way.row_count.log()) - 2 * length_of_pattern(&term.expression);
@@ -474,14 +535,6 @@ impl SourceSearch<'_> {
         }
         way.row_count = way.row_count.min(rows.scaled(-reduction));
     }
-}
-
-/// A way with one term more.
-struct NarrowedWay {
-    way: Candidate,
-    list_length: LogEstimate,
-    /// As in `OpenWay`, for the next term.
-    row_count: LogEstimate,
 }
 
 fn is_lower_bound(operator: Operator) -> bool {
