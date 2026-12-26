@@ -41,6 +41,17 @@ export const findSessionDifferences = async (session, statements, { findOptions 
   return [...differences, ...(await compareDatabases(session)).differences];
 };
 
+// A check of createTopicCases for a topic of { statements, setup }, which looks at each statement by itself:
+// findDifferences gets the session, the statement, and the topic.
+export const createStatementCheck = (findDifferences) => async (bench, topic, { encoding }) =>
+{
+  const session = await openSession(bench, 'connection');
+  await startDatabase(session, { encoding: encoding, setup: topic.setup });
+  expectNoDifferences(
+    await findDifferencesBehind(topic.statements, (statement) => findDifferences(session, statement, topic)),
+  );
+};
+
 // The check of createTopicCases for a topic of { statements, setup, autoVacuum }: the statements over a file with the
 // last two.
 export const compareConnectionTopic = async (

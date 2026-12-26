@@ -339,8 +339,9 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   goes past the interval the hook is asked and the count begins anew. A walk over a whole tree, by `Count`, `ClearTree`,
   `Clear`, `DropTree`, `CheckIntegrity`, and the end of a call with ephemeral trees, counts each hundred pages as a
   hundred instructions, `replace_with_copy` each thousand as a thousand, and the merge of a sorter that has more runs
-  than one merge takes each record as one. A `Sorter` that a virtual table sorts by itself asks nobody, and neither does
-  a program that begins or ends a transaction or a savepoint, so that a yes keeps no transaction from its end.
+  than one merge takes each record as one. A `Sorter` that a virtual table sorts by itself asks nobody. Neither does a
+  statement that begins or ends a transaction or a savepoint, nor what virtual tables run within it, such as to write
+  what they kept until then, so that a yes keeps no transaction from its end.
 - **An interrupt**, which is a yes of that hook, the flag of `Waiting` that ends the wait for a lock, or
   `TooManyInstructions`, undoes the statement where it only reads, and otherwise the whole transaction, also one begun
   by hand and also where the statement had not begun yet. All of them have the code 9 of SQLite.
@@ -499,8 +500,9 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   `savepoint` and `release` before the first call for such a statement.
 - **Sorting.** `sorter` gives a `Sorter` over the temporary files and the memory limit of the machine. It belongs to the
   module, and no statement ends it.
-- **Bounds.** Nested statements go at most 100 deep, then `VmError::CallsTooDeep`. They count for the progress hook and
-  for the instruction limit of the statement around them, and the other limits of the machine hold for each.
+- **Bounds.** Nested statements go at most 100 deep, then `VmError::CallsTooDeep`. They count for the instruction limit
+  of the statement around them and, where that asks the progress hook, for this too. The other limits of the machine
+  hold for each. So a `sync` that never ends is stopped by the instruction limit alone.
 
 ## What the compiler of a connection has to hold
 
