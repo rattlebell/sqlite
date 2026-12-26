@@ -102,8 +102,9 @@ fn mark_empty(connection: &Connection) -> Result<u64, Error> {
 ```
 
 With `stream` in the place of `query` that works too, but the rows then meet what is written where they did not come by
-yet, as in SQLite. As long as a `Rows` is not at its end it holds a lock on the file, so no other connection commits,
-and no statement of this one drops the table. Take it to its end or drop it.
+yet, as in SQLite. As long as a `Rows` is not at its end it holds a lock on the file, so no statement of this connection
+drops the table. With a rollback journal no other connection commits meanwhile, and in WAL mode others do, while the log
+grows. Take it to its end or drop it.
 
 A schema that changes, also by another connection, is no matter: a run compiles its statement anew. The columns of a
 `Rows` are those of its run.
@@ -175,9 +176,11 @@ fn sell(connection: &mut Connection, title: &str) -> Result<bool, Error> {
 - **A dropped transaction rolls back and says nothing of a failure of that**, so end each one by `commit` or `rollback`.
   What a rollback left undone is undone as the database is opened the next time.
 - **One that reads and then writes is better immediate.** `begin` alone takes its locks as it needs them, and its first
-  write is `ErrorKind::Busy` at once where another connection wrote since its first read.
-- **`commit` can fail and leave the transaction open**, such as with `ErrorKind::Busy` while another connection reads.
-  Its `CommitError` has the transaction then, to try again; with `?` it is dropped:
+  write behind a read waits for nobody. It is `ErrorKind::Busy` at once while another connection writes, which may wait
+  for this one to end. In WAL mode it is `ErrorKind::Stale` where another one committed since the read, and no other try
+  helps then: roll it back and begin it anew.
+- **`commit` can fail and leave the transaction open**, such as with `ErrorKind::Busy` while another connection reads a
+  file with a rollback journal. Its `CommitError` has the transaction then, to try again; with `?` it is dropped:
 
   ```rust
   /// Commits, and tries it again as long as another connection reads.
@@ -551,7 +554,7 @@ Each changes the same setting as the field of `Settings` for it. These have an a
   each page is looked at as it is read. `fullfsync`, `checkpoint_fullfsync`, and `empty_result_callbacks` do so too, as
   they do in SQLite on Linux.
 - `journal_size_limit` holds for a rollback journal alone. A write-ahead log keeps its size until a checkpoint in the
-  mode `truncate` or the end of the connection.
+  mode `truncate` or the end of the last connection.
 - `default_cache_size` sizes the cache of this connection and writes the number into the file, but no later open goes by
   that. A file does not decide how much memory a program takes; `Settings::cache_bytes` does.
 - `compile_options`, `function_list`, `module_list`, and `collation_list` tell what this package has.
@@ -724,10 +727,27 @@ task runs a statement in between, and one whose task is dropped still runs to it
 ## Files that others use too
 
 A program with the C library, another process, or another connection can use a file at the same time, with the locks of
-SQLite. **A database in WAL mode is the exception: one connection has it alone**, from its first statement that reads
-the file to its end, and any other is refused as busy meanwhile. `PRAGMA journal_mode` and `Settings::journal_mode` put a
-database into WAL mode and out of it. An attached file is locked like the main one, and one in WAL mode is free again
-behind its DETACH.
+SQLite. An attached file is locked like the main one, until its DETACH.
+
+**For a pool of connections put the database into WAL mode**, by `PRAGMA journal_mode = WAL` or by
+`Settings::journal_mode`. The file remembers it, and any number of connections, processes, and programs with the C
+library share it then:
+
+- **Readers go on while one writes**, each on the snapshot of its first read, and wait for no commit. One writes at a
+  time, and the next one waits for it by `busy_timeout`. One that reads before it writes can come too late, as
+  [Transactions](#transactions) says, so begin it with `TransactionMode::Immediate`.
+- **A transaction or a `Rows` that stays open lets the log grow**, since no checkpoint copies what was committed behind
+  its snapshot. The last connection copies the log into the database and deletes it, with the file `-shm` beside it.
+- **The way out of WAL mode needs that no other connection is open that has used the database**, also an idle one of the
+  pool. It is `ErrorKind::Busy` at once otherwise, and the mode stays. `PRAGMA locking_mode = EXCLUSIVE` needs the same
+  for the next write, and keeps all others out then.
+- **A connection that only reads can take part.** Where the user may not write the files `-wal` and `-shm`, both have to
+  be there already. It copies nothing and deletes nothing, so the log stays behind it.
+- **All of them have to run on one machine**, since they share the index of the log in `-shm`. A file system of the
+  network does not do.
+- **One process must not open a database both by this package and by the C library**, such as through another dependency:
+  the C library can lose its locks there, which damages the database without an error.
+  [`rattlebell__sqlite_vfs`](../sqlite_vfs/README.md) says why.
 
 ## How it is held against SQLite
 
