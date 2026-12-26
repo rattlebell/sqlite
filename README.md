@@ -62,13 +62,15 @@ Inside this repository every package reaches the build by path, so neither hold 
 | `tests/<name>`                    | the private crate with the checks of one package against known answers                    |
 | `tests/support`                   | the private crate with what the checks of several packages share                          |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
-| `scripts/check-against-sqlite.sh` | the check against the `sqlite3` of SQLite, the same on a machine and in CI                |
+| `scripts/check-against-sqlite.sh` | the check against the `sqlite3` of SQLite and by its public tests, on a machine and in CI |
+| `scripts/run-public-tests.sh`     | runs the public tests of SQLite through `sqlite`, as the last step of the check above     |
 | `scripts/check-verified-build.sh` | the verified build of every package and the test program, the same on a machine and in CI |
 | `scripts/benchmark.sh`            | measures `sqlite` against the C library, for the table in its README; no check runs it    |
 | `scripts/write-grammar.sh`        | writes the grammar of `sqlite_syntax` from the source of SQLite                           |
 | `scripts/benchmark`               | the cases of `scripts/benchmark.sh` and what runs them, with its tests                    |
 | `scripts/grammar`                 | what `scripts/write-grammar.sh` makes of the tables of Lemon                              |
 | `scripts/interop`                 | the cases of `scripts/check-against-sqlite.sh` and what runs them, with its tests         |
+| `scripts/public-tests`            | the readers of the public tests, what runs them, and the lists of what fails and passes   |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `scripts/rules`                   | the rules of CONTRIBUTING.md that `scripts/check.sh` holds, with their tests              |
 | `scripts/text`                    | the search for a nested block that `rules` and `grammar` share, with its tests            |

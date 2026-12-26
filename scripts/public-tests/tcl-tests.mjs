@@ -1,6 +1,6 @@
 import { decodeReal, toHex, wordToText } from '../interop/values.mjs';
 import { formatTclReal, isSameButForLastDigits } from './numbers.mjs';
-import { callsFunction, hasNamedParameter, isChangingSql } from './sql-text.mjs';
+import { hasFunctionCall, hasNamedParameter } from './sql-text.mjs';
 import { formatTclList, parseTclList, parseTclScript } from './tcl-text.mjs';
 
 // The blocks of the test/*.test files of SQLite that need nothing but SQL, as tester.tcl reads them. Nothing of Tcl
@@ -49,7 +49,7 @@ const buildPattern = new RegExp(`\\b(?:${buildPragmas})\\b`, 'iu');
 // plan, which is no part of what SQLite promises, and the cases of scripts/interop compare plans.
 const sqlNeeds = [
   [reasons.variable, hasNamedParameter],
-  [reasons.testFunction, (sql) => callsFunction(sql, testFunctions)],
+  [reasons.testFunction, (sql) => hasFunctionCall(sql, testFunctions)],
   [reasons.plan, (sql) => /(?:^|;)\s*explain\b/iu.test(sql)],
   [reasons.defense, (sql) => /\bwritable_schema\b|\b(?:journal_mode\s*=\s*off\b|schema_version\s*=)/iu.test(sql)],
   [reasons.build, (sql) => buildPattern.test(sql)],
@@ -84,61 +84,20 @@ const isTestCall = (name) => /^(?:do_\w*test\w*|test_\w+|\w+test)$/u.test(name);
 
 const isOtherDatabase = (name) => name !== undefined && name !== 'db';
 
-const splitFacts = (expression) => expression.match(/[A-Za-z_0-9]+|&&|\|\||[!()]/gu) ?? [];
-
-// The value of an expression of ifcapable, such as "!vtab || (view && trigger)".
-const isCapable = (expression) =>
+const isFactMet = (fact) =>
 {
-  const parts = splitFacts(expression);
+  const [, negation, name] = /^\s*(!?)\s*(\w+)\s*$/u.exec(fact) ?? [];
 
-  const readFactor = () =>
+  if (name === undefined)
   {
-    const part = parts.shift();
+    throw new Error(`a condition of ifcapable that this runner does not read: ${fact}`);
+  }
 
-    if (part === '!')
-    {
-      return !readFactor();
-    }
-
-    if (part === '(')
-    {
-      const value = readAlternative();
-      parts.shift();
-
-      return value;
-    }
-
-    return part !== undefined && !missingCapabilities.has(part);
-  };
-
-  const readTerm = () =>
-  {
-    let value = readFactor();
-
-    while (parts[0] === '&&')
-    {
-      parts.shift();
-      value = readFactor() && value;
-    }
-
-    return value;
-  };
-
-  const readAlternative = () =>
-  {
-    let value = readTerm();
-
-    while (parts[0] === '||')
-    {
-      parts.shift();
-      value = readTerm() || value;
-    }
-
-    return value;
-  };
-
-  return readAlternative();
+  return missingCapabilities.has(name) === (negation === '!');
 };
+
+// The value of an expression of ifcapable, such as "!vtab || view && trigger". One place has a single &.
+const isCapable = (expression) => expression.split('||').some((term) => term.split(/&+/u).every(isFactMet));
 
 const findSqlReason = (sql) => sqlNeeds.find(([, isNeeded]) => isNeeded(sql))?.[0] ?? null;
 
@@ -367,11 +326,7 @@ const createReader = () =>
       return leaveOut(command, read.find((given) => given?.reason !== undefined)?.reason ?? reasons.tcl);
     }
 
-    return addRecord(command.line, last.sql, {
-      type: last.isCaught ? 'caught' : 'rows',
-      isTest: true,
-      text: expected,
-    });
+    return addRecord(command.line, last.sql, { type: last.isCaught ? 'caught' : 'rows', text: expected });
   };
 
   const readSqlTest = (command, type) =>
@@ -395,7 +350,7 @@ const createReader = () =>
 
     const text = type === 'rows' ? normalizeList(expected) : expected;
 
-    return addRecord(command.line, sqlWord.value, { type: type, isTest: true, text: text });
+    return addRecord(command.line, sqlWord.value, { type: type, text: text });
   };
 
   const testCommands = {
@@ -411,7 +366,7 @@ const createReader = () =>
 
       return isOther
         ? leaveOut(command, reasons.connection)
-        : addRecord(command.line, 'PRAGMA integrity_check', { type: 'rows', isTest: true, text: 'ok' });
+        : addRecord(command.line, 'PRAGMA integrity_check', { type: 'rows', text: 'ok' });
     },
 
     ifcapable: (command) =>

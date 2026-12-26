@@ -153,17 +153,29 @@ export const askSqlite = async ({ bench, sqlite }, statement) =>
   return { rows: parseQuotedRows(output), failure: { ...answer, ...failed } };
 };
 
-const parsePackageFailure = (statement, [stage, start, offset, code, message]) =>
+const parsePackageFailure = ([stage, start, offset, code, message]) =>
+{
+  return {
+    stage: stage,
+    start: Number(start),
+    offset: offset === '-' ? null : Number(offset),
+    code: code === '-' ? null : code,
+    message: decodeHex(message),
+  };
+};
+
+// The failure as askSqlite gives that of sqlite3.
+const toShownFailure = (statement, { stage, start, offset, code, message }) =>
 {
   // The shell skips the blanks behind a statement before it takes the next one.
-  const rest = statement.slice(Number(start));
-  const failed = Number(start) === 0 ? rest : rest.trimStart();
-  const place = offset === '-' ? null : Number(offset) - (rest.length - failed.length);
+  const rest = statement.slice(start);
+  const failed = start === 0 ? rest : rest.trimStart();
+  const place = offset === null ? null : offset - (rest.length - failed.length);
 
   return {
     stage: stage,
-    code: code === '-' ? null : code,
-    message: normalizeShownText(decodeHex(message)),
+    code: code,
+    message: normalizeShownText(message),
     place: formatErrorPlace(failed, place),
   };
 };
@@ -183,15 +195,29 @@ const bindParameters = async ({ sqlite }, parameters) =>
   await expectAnswer(sqlite, ['.parameter clear', '.parameter init', ...commands].join('\n'), '');
 };
 
-// The answer of a set of commands to a text: { rows, failure }, as askSqlite gives it.
-export const askPackage = async ({ packageProgram }, statement, parameters = []) =>
+// The answer of a set of commands to a text as it stands there: { rows, failure }, where a row is a text with a word
+// for each value, and failure is null or { stage, start, offset, code, message }: where in the text the statement
+// begins that failed, and where in that the fault is, or null.
+export const askPackageForRawAnswer = async ({ packageProgram }, statement, parameters = []) =>
 {
   const answer = await askForValue(packageProgram, `run ${formatOperands(statement, parameters)}`);
   const [, rows, ...failure] = answer.split(' ');
 
   return {
-    rows: rows.split(';').filter((row) => row !== '').map(normalizeRow),
-    failure: failure.length === 0 ? null : parsePackageFailure(statement, failure),
+    // A row of no values does not exist, so an empty text is none.
+    rows: rows.split(';').filter((row) => row !== ''),
+    failure: failure.length === 0 ? null : parsePackageFailure(failure),
+  };
+};
+
+// The same answer as askSqlite gives that of sqlite3.
+export const askPackage = async (session, statement, parameters = []) =>
+{
+  const { rows, failure } = await askPackageForRawAnswer(session, statement, parameters);
+
+  return {
+    rows: rows.map(normalizeRow),
+    failure: failure === null ? null : toShownFailure(statement, failure),
   };
 };
 

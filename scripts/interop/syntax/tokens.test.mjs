@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { cutGroup, cutPlainTokens, cutTokens } from './tokens.mjs';
+import { cutGroup, cutPlainTokens, cutTokens, isQuoted } from './tokens.mjs';
 
 describe('cutTokens', () =>
 {
@@ -12,6 +12,20 @@ describe('cutTokens', () =>
     assert.equal(cutTokens(statement).join(''), statement);
     assert.ok(cutTokens(statement).includes(`"a ""b"""`));
     assert.deepEqual(cutTokens(''), []);
+  });
+
+  it('takes a comment without an end up to the end of the text', () =>
+  {
+    assert.deepEqual(cutTokens(`a /* b\n 'c`), ['a', ' ', `/* b\n 'c`]);
+  });
+});
+
+describe('isQuoted', () =>
+{
+  it('finds each of the four quotes, but not one that nothing closes', () =>
+  {
+    assert.deepEqual(cutTokens('\'a\'"b"`c`[d]').map(isQuoted), [true, true, true, true]);
+    assert.deepEqual(cutTokens(`'a b`).filter(isQuoted), []);
   });
 });
 

@@ -1,39 +1,25 @@
+import { cutTokens, isComment, isQuoted } from '../interop/syntax/tokens.mjs';
+
 // What the runner has to know of a text of SQL without running it.
 
-// A comment, or a part whose characters stand for themselves: a string or a name in one of the four quotes.
-const partPattern = /--[^\n]*|\/\*[^]*?(?:\*\/|$)|'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]/gu;
-
-const partOrLineEndPattern = new RegExp(`${partPattern.source}|;|\\n`, 'gu');
-
-// The same statements with no line end behind the first semicolon but within quotes. The shell of SQLite runs what
-// stands before a line end behind a semicolon by itself, and would go on behind a statement that fails.
-export const joinSqlLines = (sql) =>
+const blankToken = (token) =>
 {
-  let isFirst = true;
-
-  return sql.replaceAll(partOrLineEndPattern, (part) =>
+  if (isComment(token))
   {
-    if (part === ';')
-    {
-      isFirst = false;
-    }
+    return ' ';
+  }
 
-    if (isFirst || /^['"`[;]/u.test(part))
-    {
-      return part;
-    }
-
-    return part.startsWith('--') ? ' ' : part.replaceAll('\n', ' ');
-  });
+  return isQuoted(token) ? "''" : token;
 };
 
-// Each comment becomes a blank, and each quoted part an empty string.
-const blankParts = (sql) => sql.replaceAll(partPattern, (part) => (/^(?:--|\/\*)/u.test(part) ? ' ' : "''"));
+// Each comment becomes a blank, and each string and each name in quotes an empty string. The text is no string of
+// bytes, so cutTokens cuts a name in other letters into several tokens, which join to the same name again.
+const blankParts = (sql) => cutTokens(sql).map(blankToken).join('');
 
 // Whether the text has a parameter that the Tcl interface of SQLite would fill from a variable.
 export const hasNamedParameter = (sql) => /[$:@][A-Za-z_]/u.test(blankParts(sql));
 
-export const callsFunction = (sql, names) =>
+export const hasFunctionCall =(sql, names) =>
 {
   return new RegExp(`\\b(?:${names.join('|')})\\s*\\(`, 'iu').test(blankParts(sql));
 };
