@@ -33,7 +33,7 @@ describe('formatMachine', () =>
       processor: 'A Processor',
       coreCount: 8,
       packageVersion: '0.1.0',
-      rattle: '0123456789abcdef',
+      rattle: 'rattle-foundation@0.1.0-preview.3',
       sqliteVersion: '3.55.0',
       nodeVersion: '24.15.0',
     };
@@ -41,7 +41,7 @@ describe('formatMachine', () =>
     assert.equal(
       formatMachine(machine),
       'Measured on 2026-03-04 on A Processor, 8 cores:\n' +
-        'version 0.1.0 of this package, built by Rattle 0123456789ab with `-O3`,\n' +
+        'version 0.1.0 of this package, built by `rattle-foundation@0.1.0-preview.3` with `-O3`,\n' +
         'against SQLite 3.55.0 in Node 24.15.0.',
     );
   });
