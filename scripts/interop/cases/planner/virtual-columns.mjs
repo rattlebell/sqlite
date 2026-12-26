@@ -117,6 +117,45 @@ const emptyTables = {
   ])),
 };
 
+// SQLite makes the index of a UNIQUE in front of AS before it learns that the column is a virtual one, so it never looks
+// for the expression of the column there.
+const uniqueColumns = [
+  'g UNIQUE AS (json_quote(c))', 'g AS (json_quote(c)) UNIQUE', 'g TEXT UNIQUE AS (json_quote(c)) UNIQUE',
+  'g UNIQUE COLLATE nocase AS (json_quote(c))', 'g AS (json_quote(c)), UNIQUE (g)',
+  'g UNIQUE AS (json_quote(c)), UNIQUE (b, g)', 'g UNIQUE AS (json_quote(c)) STORED', 'g INT UNIQUE AS (b + 1)',
+];
+
+const unique = {
+  name: 'virtual columns with UNIQUE in front of AS and behind it',
+  setup: [
+    'CREATE TABLE o(n)',
+    `INSERT INTO o VALUES (1), ('"x"'), (2), (NULL)`,
+    ...uniqueColumns.flatMap((column, place) => ['', 'WITHOUT ROWID'].flatMap((option, form) => [
+      `CREATE TABLE t${place}${form}(b INT PRIMARY KEY, c, ${column}) ${option}`,
+      `INSERT INTO t${place}${form} VALUES (1, 'x'), (2, 'y'), (3, NULL), (4, 7)`,
+    ])),
+  ],
+  statements: uniqueColumns.flatMap((_, place) => [0, 1].flatMap((form) => {
+    const name = `t${place}${form}`;
+
+    return [
+      ...["g = '\"x\"'", "g > '\"'", 'g = 2', "b = 1 AND g = '\"x\"'"].flatMap((condition) => [
+        `SELECT json_array(g) FROM ${name} WHERE ${condition}`,
+        `SELECT json_array(json_quote(c)), g FROM ${name} WHERE ${condition}`,
+        `SELECT g FROM ${name} WHERE ${condition}`,
+        `SELECT count(*) FROM ${name} WHERE ${condition}`,
+        `SELECT b FROM ${name} WHERE ${condition} AND json_array(g) = '["x"]'`,
+        `SELECT b FROM ${name} WHERE ${condition} AND json_array(g) = '["\\"x\\""]'`,
+      ]),
+      `SELECT json_array(g) FROM ${name} ORDER BY g`,
+      `SELECT json_group_array(g ORDER BY g) FROM ${name}`,
+      `SELECT json_array(g), n FROM o LEFT JOIN ${name} ON g = n`,
+      `SELECT json_array(g), n FROM o FULL JOIN ${name} ON g = n WHERE json_array(g) <> '["x"]'`,
+      `SELECT g, max(b) FROM ${name} GROUP BY g`,
+    ];
+  })),
+};
+
 const typedColumns = [
   'INT AS (c)', 'AS (c)', 'TEXT AS (+c)', 'REAL AS (c + 1)', 'INT AS (c + 1)', 'AS (c + 1)',
   'NUMERIC AS (CAST(c AS NUMERIC))', 'REAL AS (CAST(c AS REAL))', 'INT AS (CAST(c AS REAL))',
@@ -286,6 +325,7 @@ export const plannerVirtualColumnCases = createPlannerCases([
   { name: 'virtual columns of an index in a join', setup: setup, statements: joins },
   { name: 'virtual columns of an index in a change', setup: setup, statements: changes },
   emptyTables,
+  unique,
   types,
   writtenReals,
   convertedTwice,
