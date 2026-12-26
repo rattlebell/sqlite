@@ -73,6 +73,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - Until then the new `Machine::set_open_encodings` changes the encoding of every database that has none in its header.
   - A program over an empty database fails with `VmError::EncodingDiffers` where its encoding is not the one that the
     database would get. It ran in any.
+  - A program over an attached database of another encoding fails with `VmError::EncodingDiffers` also where the schema
+    cookie is another one too, which was `VmError::SchemaChanged`, though no new program helps there.
 
 ### Features
 
