@@ -1,4 +1,4 @@
-import { buildCall, createFunctionCases, createLimitCases, toCall } from '../../functions.mjs';
+import { buildCall, createFunctionCases, createLimitCases, pickMany, toCall } from '../../functions.mjs';
 import {
   buildEdgeValues, collations, damagedHexes, encodeText, pickOperand, pickRelative, takeBytesAs, toHex,
 } from '../../values.mjs';
@@ -193,11 +193,6 @@ const buildLongPatternCalls = (_, encoding) =>
   ]);
 };
 
-const pickCalls = (count, pick) =>
-{
-  return (random, encoding) => Array.from({ length: count }, () => pick(random, encoding));
-};
-
 const buildConnectionCalls = (_, encoding) =>
 {
   const options = [
@@ -258,10 +253,10 @@ const buildLimitedCalls = (_, encoding) =>
 export const scalarCases = [
   ...createFunctionCases(100, [
     createTopic('edge values', buildEdgeCalls),
-    createTopic('texts', pickCalls(12000, pickTextCall)),
-    createTopic('codes of characters and bytes', pickCalls(6000, pickCodedCall)),
-    createTopic('numbers', pickCalls(10000, pickNumberCall)),
-    createTopic('patterns', pickCalls(20000, pickPatternCall)),
+    createTopic('texts', pickMany(12000, pickTextCall)),
+    createTopic('codes of characters and bytes', pickMany(6000, pickCodedCall)),
+    createTopic('numbers', pickMany(10000, pickNumberCall)),
+    createTopic('patterns', pickMany(20000, pickPatternCall)),
     createTopic('the connection', buildConnectionCalls),
     createTopic('the limit on a pattern', buildLongPatternCalls),
   ]),

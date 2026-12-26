@@ -7,3 +7,5 @@ What changed for a user of `rattlebell__sqlite_rtree` in each release, the newes
 ### Features
 
 - add the package rattlebell__sqlite_rtree (#65)
+- add geopoly (#70)
+  - `modules` gives the module `geopoly`, and `register` adds the functions over polygons.

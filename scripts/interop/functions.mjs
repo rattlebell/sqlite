@@ -315,6 +315,12 @@ export const findLimitedDifferences = async (bench, { encoding, lengthLimit }, a
   return differences.map((difference) => `under the limit ${lengthLimit}: ${difference}`);
 };
 
+// The buildQuestions of a topic that asks what pick makes of random numbers and the encoding, count times.
+export const pickMany = (count, pick) =>
+{
+  return (random, encoding) => Array.from({ length: count }, () => pick(random, encoding));
+};
+
 // A case for each topic { name, buildQuestions, timeZone, lengthLimit, isSame } in each encoding. buildQuestions gets
 // random numbers and the encoding, timeZone and lengthLimit are settings of openFunctions, and isSame is that of
 // findAnswerDifferences; the last three can be left out.

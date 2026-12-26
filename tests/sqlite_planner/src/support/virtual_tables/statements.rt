@@ -16,13 +16,13 @@ use rattlebell__sqlite_syntax::{
 };
 use rattlebell__sqlite_vm::{
     Affinity, CallError, Comparison, ConflictClause, ConflictResolution, ConstraintOperator, DatabaseId, DatabaseUse,
-    IndexPlan, Instruction, Program, ProgramBuilder, RoutineBuilder, SubtypedValue, ValueOrder, VirtualTable,
-    VirtualTableId,
+    IndexPlan, Instruction, Program, ProgramBuilder, RoutineBuilder, ScalarFunction, SubtypedValue, ValueOrder,
+    VirtualTable, VirtualTableId,
 };
 use sqlite_vm_tests::support::{define_over_table, integer, load_all, load_one, Rows, ABORT, WRITING};
 
 use super::change::{Change, RowChange};
-use super::select::{Output, RightSide, Select, AT_LEAST, EQUAL, GLOB, LESS, LIKE, MATCH};
+use super::select::{Operand, Output, RightSide, RowCall, Select, AT_LEAST, EQUAL, GLOB, LESS, LIKE, MATCH};
 use super::Stored;
 use crate::support::{Answer, Description, Failure, FailureStage, PlannedConnection};
 
@@ -285,7 +285,7 @@ impl<'c> OverTable<'c> {
         change: &RowChange,
         resolution: ConflictResolution,
     ) -> Result<(), Failure> {
-        if self.plan(&select)?.has_one_row && select.constraints.len() == 1 {
+        if self.plan(&select)?.has_one_row && select.constraints.len() == 1 && select.calls.is_empty() {
             let scanned = Arc::clone(self.table());
             return self.change(|routine, table| {
                 Stored(select).write(routine, &scanned, |routine, cursor, row| {
@@ -452,9 +452,37 @@ impl<'c> OverTable<'c> {
                 };
                 (&like.operand, operator, right)
             }
+            ExpressionKind::Function(call) => return self.add_call(select, call),
             _ => return Err(unsupported("such a condition")),
         };
         select.constraints.push((self.place_named(left)?, operator, right));
+        Ok(())
+    }
+
+    /// Adds a condition that is the call of a function by which the table can search. It does so where the function
+    /// stands over a column and a value. Where the first argument is no column, the function is the one of the
+    /// connection.
+    fn add_call(&mut self, select: &mut Select, call: &FunctionCall) -> Result<(), Failure> {
+        let name = call.name.text().to_string();
+        let overload = self.table().find_function(&name, call.arguments.len());
+        let Some(constraint) = overload.and_then(|overload| overload.constraint) else {
+            return Err(unsupported("a condition that calls another function"));
+        };
+        let mut arguments = Vec::new();
+        for argument in &call.arguments {
+            arguments.push(match argument.kind {
+                ExpressionKind::Column(_) => Operand::Column(self.place_named(argument)?),
+                _ => Operand::Value(self.value_of(argument)?),
+            });
+        }
+        if let [Operand::Column(column), Operand::Value(value)] = arguments.as_slice() {
+            select.constraints.push((*column, ConstraintOperator::Function(constraint), value.clone().into()));
+        }
+        let function = match arguments.first() {
+            Some(Operand::Column(_)) => None,
+            _ => Some(self.scalar_function(call).unwrap()),
+        };
+        select.calls.push(RowCall { name, function, arguments });
         Ok(())
     }
 
@@ -473,17 +501,19 @@ impl<'c> OverTable<'c> {
     /// What stands behind MATCH. A function there can leave more to the table than its value, so the program calls it.
     fn asked_value(&mut self, value: &Expression) -> Result<RightSide, Failure> {
         let ExpressionKind::Function(call) = &value.kind else { return Ok(self.value_of(value)?.into()) };
-        let name = call.name.text().to_string();
-        let function = {
-            let functions = Arc::clone(&self.connection.schema().environment.functions);
-            match functions.find(&name, call.arguments.len()).map(|definition| definition.implementation()) {
-                Ok(Implementation::Scalar { forms, .. }) => Arc::clone(forms.in_statement()),
-                // One that is hosted or an aggregate leaves its value alone.
-                _ => return Ok(self.value_of(value)?.into()),
-            }
-        };
+        // One that is hosted or an aggregate leaves its value alone.
+        let Some(function) = self.scalar_function(call) else { return Ok(self.value_of(value)?.into()) };
         let arguments = call.arguments.iter().map(|argument| self.value_of(argument)).collect::<Result<_, _>>()?;
-        Ok(RightSide::Call { name, function, arguments })
+        Ok(RightSide::Call { name: call.name.text().to_string(), function, arguments })
+    }
+
+    /// The function of the connection that a call names, where it is one of a single row that runs no statements.
+    fn scalar_function(&self, call: &FunctionCall) -> Option<Arc<ScalarFunction>> {
+        let functions = Arc::clone(&self.connection.schema().environment.functions);
+        match functions.find(&call.name.text().to_string(), call.arguments.len()).ok()?.implementation() {
+            Implementation::Scalar { forms, .. } => Some(Arc::clone(forms.in_statement())),
+            _ => None,
+        }
     }
 
     fn plan(&self, select: &Select) -> Result<IndexPlan, Failure> {
@@ -517,19 +547,28 @@ impl<'c> OverTable<'c> {
         let constraints = select.order_for_table();
         let checked = plan.arguments.iter().filter(|argument| argument.is_checked);
         let checked: Vec<usize> = checked.map(|argument| constraints[argument.constraint]).collect();
-        // In the order in which they are written, so that one that fails does so only where SQLite comes to it.
-        let open: Vec<usize> = (0..constraints.len()).filter(|place| !checked.contains(place)).collect();
+        // In the order in which they are written, so that one that fails does so only where SQLite comes to it. The call
+        // of a function stands among the calls too, none of which fails.
+        let is_open = |place: &usize| {
+            !checked.contains(place) && !matches!(select.constraints[*place].1, ConstraintOperator::Function(_))
+        };
+        let open: Vec<usize> = (0..constraints.len()).filter(is_open).collect();
         let output_count = select.outputs.len();
         let compared = open.iter().map(|place| select.constraints[*place].0.map_or(Output::Rowid, Output::Column));
         let compared: Vec<Output> = compared.collect();
         select.outputs.extend(compared);
+        select.outputs.extend(mem::take(&mut select.calls).into_iter().map(Output::Call));
         let select = Stored(select);
         let mut scanned = Vec::new();
         let program = select.program(self.table(), self.target.database, self.connection.encoding());
         let mut done = self.connection.run_by_hand_into(program, &mut scanned);
         let mut found = Vec::new();
         for mut row in scanned {
-            let compared = row.split_off(output_count);
+            let mut compared = row.split_off(output_count);
+            let called = compared.split_off(open.len());
+            if !called.iter().all(|answer| matches!(answer, Value::Integer(truth) if *truth != 0)) {
+                continue;
+            }
             let mut conditions = open.iter().map(|place| &select.0.constraints[*place]).zip(compared);
             match conditions.try_fold(true, |holds, (condition, left)| Ok(holds && self.holds(left, condition)?)) {
                 Ok(true) => found.push(row),

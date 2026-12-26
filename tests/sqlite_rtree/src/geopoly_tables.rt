@@ -1,0 +1,366 @@
+//! The tables of `geopoly`: their declarations, plans, changes, and queries, what they do with polygons that are none,
+//! and damage. The answers are those of the shell of SQLite, but where a test says otherwise.
+
+use rattlebell__sqlite_format::{TextEncoding, Value};
+use rattlebell__sqlite_vm::IndexPlan;
+use sqlite_planner_tests::support::virtual_tables::{plan_of, program_of};
+use sqlite_planner_tests::support::PlannedConnection;
+use sqlite_test_support::pages::ENCODINGS;
+
+use crate::support::{
+    check_creations, check_failure, check_rows, counters, integrity_report, rows, tree_connection, DAMAGED, LOCKED,
+    LOGIC_ERROR, NAMES,
+};
+
+/// The codes and the messages of a change without a polygon, and of one to a rowid that is taken.
+const NO_POLYGON: (Option<i32>, &str) = (Some(1), "_shape does not contain a valid polygon");
+const TAKEN_ROWID: (Option<i32>, &str) = (Some(19), "UNIQUE constraint failed: g._shape");
+
+const ROWIDS: &str = "SELECT rowid FROM g";
+const ROWS: &str = "SELECT rowid, _shape, a, b FROM g";
+const ROWS_IN_SHADOW: &str = "SELECT * FROM g_rowid";
+
+/// Polygons as SQL has them, beside the BLOBs that the table makes of them.
+const CORNER: &str = "'[[0,0],[2,0],[2,2],[0,0]]'";
+const CORNER_BLOB: &str = "x'01000003000000000000000000000040000000000000004000000040'";
+const SQUARE: &str = "'[[10,10],[12,10],[12,12],[10,12],[10,10]]'";
+const SQUARE_BLOB: &str = "x'010000040000204100002041000040410000204100004041000040410000204100004041'";
+const MOVED: &str = "'[[5,5],[6,5],[6,6],[5,5]]'";
+const MOVED_BLOB: &str = "x'010000030000a0400000a0400000c0400000a0400000c0400000c040'";
+
+/// A BLOB of the other byte order, which stays as it is.
+const BIG_ENDIAN: &str = "x'000000030000000000000000408000000000000040800000c0800000'";
+
+/// What SQLite says of a table, and of which arguments it says so. Each argument is a definition as in a CREATE TABLE,
+/// so the tests of `sqlite_schema` have the others.
+const REFUSED: [(&str, &[&str]); 9] = [
+    ("duplicate column name: _SHAPE", &["geopoly(_SHAPE)"]),
+    ("duplicate column name: A", &["geopoly(a, b, A)"]),
+    ("near \"1\": syntax error", &["geopoly(1)"]),
+    ("near \"b\": syntax error", &["geopoly(a, check(a), b)"]),
+    ("virtual tables cannot use computed columns", &["geopoly(a as (1))", "geopoly(a as (1) nonsense)"]),
+    ("table \"x\" has more than one primary key", &["geopoly(a primary key, primary key(a))"]),
+    ("no such column: zz", &["geopoly(a, primary key(zz))"]),
+    ("no such collation sequence: other", &["geopoly(a collate other)"]),
+    ("default value of column [b] is not constant", &["geopoly(a, b default (a))"]),
+];
+
+const TAKEN: [(&str, &[&str]); 7] = [
+    ("geopoly", &["'_shape', '', 0"]),
+    ("geopoly()", &["'_shape', '', 0"]),
+    ("geopoly(a,,b,)", &["'_shape', '', 0", "'a', '', 0", "'b', '', 0"]),
+    ("geopoly(a text, \"b c\" [int])", &["'_shape', '', 0", "'a', 'TEXT', 0", "'b c', 'INT', 0"]),
+    ("geopoly(a hidden, b int hidden)", &["'_shape', '', 0", "'a', '', 1", "'b', 'int', 1"]),
+    // Constraints do nothing.
+    ("geopoly(a integer primary key autoincrement, b unique)", &[
+        "'_shape', '', 0",
+        "'a', 'INTEGER', 0",
+        "'b', '', 0",
+    ]),
+    ("geopoly(a, check(a), foreign key(a) references b(c, d))", &["'_shape', '', 0", "'a', '', 0"]),
+];
+
+/// A WHERE clause, the number and the text of the plan, and the rowids that come of it over the rows that
+/// `check_queries` has.
+type Query = (&'static str, &'static str, &'static [i64]);
+
+const QUERIES: [Query; 18] = [
+    ("rowid = 2", "1:rowid", &[2]),
+    ("rowid = '2'", "1:rowid", &[2]),
+    ("rowid = 2.5", "1:rowid", &[]),
+    ("rowid = 1 AND rowid = 2", "1:rowid", &[]),
+    ("rowid = NULL", "1:rowid", &[]),
+    // The box of row 3 meets that of the argument, but the polygon does not.
+    ("geopoly_overlap(_shape, '[[1,1],[4,1],[4,4],[1,4],[1,1]]')", "2:rtree", &[1, 2]),
+    ("GEOPOLY_OVERLAP(_shape, '[[1,1],[4,1],[4,4],[1,4],[1,1]]')", "2:rtree", &[1, 2]),
+    ("geopoly_within(_shape, '[[1,1],[4,1],[4,4],[1,4],[1,1]]')", "3:rtree", &[2]),
+    ("geopoly_within(_shape, '[[0,0],[9,0],[9,9],[0,9],[0,0]]')", "3:rtree", &[1, 2, 3]),
+    ("geopoly_overlap('[[1,1],[4,1],[4,4],[1,4],[1,1]]', _shape)", "4:fullscan", &[1, 2]),
+    ("geopoly_within('[[2,2],[3,2],[3,3],[2,2]]', _shape)", "4:fullscan", &[2]),
+    ("geopoly_overlap(a, '[[1,1],[4,1],[4,4],[1,4],[1,1]]')", "4:fullscan", &[]),
+    ("geopoly_overlap('x', _shape)", "4:fullscan", &[]),
+    ("geopoly_overlap(NULL, _shape)", "4:fullscan", &[]),
+    ("rowid = 1 AND geopoly_overlap(_shape, 'x')", "1:rowid", &[]),
+    ("rowid > 1", "4:fullscan", &[2, 3, 4]),
+    ("rowid IS 2", "4:fullscan", &[2]),
+    // The column has a collation of its own.
+    ("a = 'ONE'", "4:fullscan", &[1]),
+];
+
+pub fn run() {
+    check_creations(REFUSED, TAKEN);
+    check_hidden_column();
+    check_many_columns();
+    check_constraint_among_columns();
+    for encoding in ENCODINGS {
+        check_changes(encoding);
+        check_conflicts(encoding);
+        check_queries(encoding);
+    }
+    check_first_of_two_functions();
+    check_costs();
+    check_rows_without_other_columns();
+    check_transactions();
+    check_standing_scan();
+    check_damage();
+}
+
+/// `*` and an INSERT without names pass over it.
+fn check_hidden_column() {
+    let mut connection = tree_connection(TextEncoding::Utf8);
+    rows(&mut connection, "CREATE VIRTUAL TABLE g USING geopoly(a HIDDEN, b)");
+    rows(&mut connection, &format!("INSERT INTO g VALUES ({}, 'shown')", CORNER));
+    check_rows(&mut connection, "SELECT * FROM g", &[&format!("{}, 'shown'", CORNER_BLOB)]);
+    check_rows(&mut connection, ROWS, &[&format!("1, {}, NULL, 'shown'", CORNER_BLOB)]);
+}
+
+/// A table has at most 100 columns beside that of the polygon.
+fn check_many_columns() {
+    let create = |count: usize| {
+        let columns: Vec<String> = (0..count).map(|column| format!("c{}", column)).collect();
+        format!("CREATE VIRTUAL TABLE g USING geopoly({})", columns.join(", "))
+    };
+    let mut connection = tree_connection(TextEncoding::Utf8);
+    check_failure(&mut connection, &create(101), (Some(1), "Too many columns for a geopoly table"));
+    rows(&mut connection, &create(100));
+    rows(&mut connection, &format!("INSERT INTO g(_shape, c0, c99) VALUES ({}, 'first', 'last')", CORNER));
+    rows(&mut connection, "UPDATE g SET c98 = 'behind' WHERE rowid = 1");
+    check_rows(&mut connection, "SELECT c0, c1, c98, c99 FROM g", &["'first', NULL, 'behind', 'last'"]);
+}
+
+/// A constraint among the arguments has a column in `_rowid` too, which stays NULL.
+fn check_constraint_among_columns() {
+    let mut connection = tree_connection(TextEncoding::Utf8);
+    rows(&mut connection, "CREATE VIRTUAL TABLE g USING geopoly(a, primary key(a))");
+    check_rows(&mut connection, "SELECT sql FROM sqlite_schema WHERE name = 'g_rowid'", &[
+        "'CREATE TABLE \"g_rowid\"(rowid INTEGER PRIMARY KEY,nodeno,a0,a1,a2)'",
+    ]);
+    rows(&mut connection, &format!("INSERT INTO g VALUES ({}, 'x'); UPDATE g SET a = 'y'", CORNER));
+    check_rows(&mut connection, ROWS_IN_SHADOW, &[&format!("1, 1, {}, 'y', NULL", CORNER_BLOB)]);
+}
+
+fn check_changes(encoding: TextEncoding) {
+    let mut connection = tree_connection(encoding);
+    let connection = &mut connection;
+    rows(connection, "CREATE VIRTUAL TABLE g USING geopoly(a, b)");
+    rows(connection, &format!("INSERT INTO g VALUES ({}, 'a', 1)", CORNER));
+    assert_eq!(counters(connection), [1, 1, 6]);
+    let two_rows = format!("(7, {}, 'be'), ('9', {}, NULL)", BIG_ENDIAN, SQUARE);
+    rows(connection, &format!("INSERT INTO g(rowid, _shape, a) VALUES {}", two_rows));
+    assert_eq!(counters(connection), [9, 2, 14]);
+    let first = format!("1, {}, 'a', 1", CORNER_BLOB);
+    let last = format!("9, {}, NULL, NULL", SQUARE_BLOB);
+    check_rows(connection, ROWS, &[&first, &format!("7, {}, 'be', NULL", BIG_ENDIAN), &last]);
+
+    // A row that keeps its polygon and its rowid stays where it is in the tree.
+    rows(connection, "UPDATE g SET a = 'x' WHERE rowid = 7");
+    assert_eq!(counters(connection), [9, 1, 16]);
+    rows(connection, "UPDATE g SET rowid = 8 WHERE rowid = 7");
+    assert_eq!(counters(connection), [1, 1, 22]);
+    check_rows(connection, "SELECT _shape, a FROM g WHERE rowid = 8", &[&format!("{}, 'x'", BIG_ENDIAN)]);
+    rows(connection, "UPDATE g SET rowid = 8 WHERE rowid = 8");
+    assert_eq!(counters(connection), [1, 1, 24]);
+    rows(connection, &format!("UPDATE g SET _shape = {} WHERE rowid = 8", MOVED));
+    assert_eq!(counters(connection), [1, 1, 30]);
+    // For NULL the table chooses a rowid.
+    rows(connection, "UPDATE g SET rowid = NULL WHERE rowid = 8");
+    assert_eq!(counters(connection), [1, 1, 37]);
+    check_rows(connection, ROWS, &[&first, &last, &format!("10, {}, 'x', NULL", MOVED_BLOB)]);
+    check_rows(connection, ROWS_IN_SHADOW, &[
+        &format!("1, 1, {}, 'a', 1", CORNER_BLOB),
+        &format!("9, 1, {}, NULL, NULL", SQUARE_BLOB),
+        &format!("10, 1, {}, 'x', NULL", MOVED_BLOB),
+    ]);
+    check_rows(connection, "SELECT * FROM g_parent", &[]);
+    let cells = "00000003\
+        000000000000000100000000400000000000000040000000\
+        000000000000000941200000414000004120000041400000\
+        000000000000000A40A0000040C0000040A0000040C00000";
+    check_rows(connection, "SELECT nodeno, length(data), hex(substr(data, 1, 76)) FROM g_node", &[
+        &format!("1, 1228, '{}'", cells),
+    ]);
+
+    rows(connection, &format!("UPDATE g SET b = 2 WHERE geopoly_overlap(_shape, {})", MOVED));
+    check_rows(connection, "SELECT rowid, b FROM g", &["1, 1", "9, NULL", "10, 2"]);
+    rows(connection, &format!("DELETE FROM g WHERE geopoly_within(_shape, {})", SQUARE));
+    check_rows(connection, ROWIDS, &["1", "10"]);
+}
+
+/// Which clause passes over a rowid that is taken, and that none passes over what is no polygon.
+fn check_conflicts(encoding: TextEncoding) {
+    let mut connection = tree_connection(encoding);
+    let connection = &mut connection;
+    rows(connection, "CREATE VIRTUAL TABLE g USING geopoly(a, b)");
+    rows(connection, &format!("INSERT INTO g(rowid, _shape, a) VALUES (1, {0}, 'a'), (9, {0}, 'b')", CORNER));
+    let insert = |clause: &str, rowid: i64, shape: &str| {
+        format!("INSERT {} INTO g(rowid, _shape, a) VALUES ({}, {}, 'new')", clause, rowid, shape)
+    };
+    for clause in ["", "OR ABORT", "OR FAIL", "OR ROLLBACK"] {
+        check_failure(connection, &insert(clause, 1, SQUARE), TAKEN_ROWID);
+        check_failure(connection, &format!("UPDATE {} g SET rowid = 9 WHERE rowid = 1", clause), TAKEN_ROWID);
+    }
+    for clause in ["", "OR ABORT", "OR FAIL", "OR ROLLBACK", "OR IGNORE", "OR REPLACE"] {
+        for shape in ["NULL", "5", "1.5", "''", "'junk'", "'[[0,0],[1,1],[0,0]]'", "x'01000003'"] {
+            // The polygon is looked at before the rowid.
+            check_failure(connection, &insert(clause, 1, shape), NO_POLYGON);
+            let update = format!("UPDATE {} g SET _shape = {} WHERE rowid = 1", clause, shape);
+            check_failure(connection, &update, NO_POLYGON);
+        }
+    }
+    check_failure(connection, "INSERT INTO g(a) VALUES (1)", NO_POLYGON);
+    rows(connection, &insert("OR IGNORE", 1, SQUARE));
+    rows(connection, "UPDATE OR IGNORE g SET rowid = 9 WHERE rowid = 1");
+    let [first, second] = [(1, "a"), (9, "b")].map(|(rowid, a)| format!("{}, {}, '{}', NULL", rowid, CORNER_BLOB, a));
+    check_rows(connection, ROWS, &[&first, &second]);
+
+    rows(connection, &insert("OR REPLACE", 1, SQUARE));
+    check_rows(connection, ROWS, &[&second, &format!("1, {}, 'new', NULL", SQUARE_BLOB)]);
+    rows(connection, "UPDATE OR REPLACE g SET rowid = 9 WHERE rowid = 1");
+    let only = format!("9, {}, 'new', NULL", SQUARE_BLOB);
+    check_rows(connection, ROWS, &[&only]);
+
+    // What a clause undoes of the rows before the one that fails.
+    let three_rows = format!("(20, {0}), (21, {0}), (9, {0})", CORNER);
+    check_failure(connection, &format!("INSERT INTO g(rowid, _shape) VALUES {}", three_rows), TAKEN_ROWID);
+    check_rows(connection, ROWS, &[&only]);
+    check_failure(connection, &format!("INSERT OR FAIL INTO g(rowid, _shape) VALUES {}", three_rows), TAKEN_ROWID);
+    check_rows(connection, ROWIDS, &["9", "20", "21"]);
+    rows(connection, "BEGIN; DELETE FROM g WHERE rowid = 20");
+    check_failure(connection, &insert("OR ROLLBACK", 9, CORNER), TAKEN_ROWID);
+    assert!(!connection.is_in_transaction());
+    check_rows(connection, ROWIDS, &["9", "20", "21"]);
+}
+
+fn check_queries(encoding: TextEncoding) {
+    let mut connection = tree_connection(encoding);
+    let connection = &mut connection;
+    rows(connection, "CREATE VIRTUAL TABLE g USING geopoly(a TEXT COLLATE NOCASE, b)");
+    rows(connection, "INSERT INTO g(_shape, a) VALUES \
+        ('[[0,0],[2,0],[2,2],[0,2],[0,0]]', 'one'), ('[[2,2],[3,2],[3,3],[2,3],[2,2]]', 'two'), \
+        ('[[3,0],[7,0],[7,4],[3,0]]', 'three'), ('[[20,20],[22,20],[22,22],[20,20]]', NULL)");
+    for (filter, expected_plan, rowids) in QUERIES {
+        let query = format!("SELECT rowid FROM g WHERE {}", filter);
+        let IndexPlan { number, text, .. } = plan_of(connection, &query);
+        assert_eq!(format!("{}:{}", number, text.unwrap_or_default()), expected_plan, "{}", filter);
+        let expected: Vec<Vec<Value>> = rowids.iter().map(|rowid| vec![Value::Integer(*rowid)]).collect();
+        assert_eq!(rows(connection, &query), expected, "{}", filter);
+    }
+    // A search for what is no polygon fails, also over a table without a row.
+    let check_no_polygons = |connection: &mut PlannedConnection| {
+        for name in ["geopoly_overlap", "geopoly_within"] {
+            for argument in ["NULL", "5", "'x'", "x'0100'"] {
+                let query = format!("SELECT rowid FROM g WHERE {}(_shape, {})", name, argument);
+                check_failure(connection, &query, LOGIC_ERROR);
+            }
+        }
+    };
+    check_no_polygons(connection);
+    rows(connection, "DELETE FROM g");
+    check_no_polygons(connection);
+}
+
+/// SQLite hands the calls to the table with the last one first, and the table takes the last it gets.
+fn check_first_of_two_functions() {
+    let mut connection = tree_connection(TextEncoding::Utf8);
+    rows(&mut connection, "CREATE VIRTUAL TABLE g USING geopoly(a, b)");
+    let number_of = |connection: &mut PlannedConnection, filter: &str| {
+        plan_of(connection, &format!("SELECT * FROM g WHERE {}", filter)).number
+    };
+    assert_eq!(number_of(&mut connection, "geopoly_overlap(_shape, 'x') AND geopoly_within(_shape, 'y')"), 2);
+    assert_eq!(number_of(&mut connection, "geopoly_within(_shape, 'y') AND geopoly_overlap(_shape, 'x')"), 3);
+}
+
+/// The costs that `geopolyBestIndex` writes, which the shell does not show.
+fn check_costs() {
+    let mut connection = tree_connection(TextEncoding::Utf8);
+    rows(&mut connection, "CREATE VIRTUAL TABLE g USING geopoly(a, b)");
+    for (filter, cost, row_count, is_checked) in [
+        ("rowid = 1", 30.0, 1, Some(true)),
+        ("geopoly_overlap(_shape, 'x')", 300.0, 10, Some(false)),
+        ("geopoly_within(_shape, 'x')", 300.0, 10, Some(false)),
+        ("rowid > 1", 3_000_000.0, 100_000, None),
+    ] {
+        let plan = plan_of(&mut connection, &format!("SELECT * FROM g WHERE {}", filter));
+        assert_eq!((plan.cost, plan.rows, plan.has_one_row), (cost, row_count, row_count == 1), "{}", filter);
+        assert_eq!(plan.arguments.first().map(|argument| argument.is_checked), is_checked, "{}", filter);
+    }
+}
+
+/// Where a table has the polygon alone, an UPDATE that changes nothing writes nothing.
+fn check_rows_without_other_columns() {
+    let mut connection = tree_connection(TextEncoding::Utf8);
+    rows(&mut connection, "CREATE VIRTUAL TABLE g USING geopoly");
+    rows(&mut connection, &format!("INSERT INTO g(rowid, _shape) VALUES (0, {0}), (3, {0})", CORNER));
+    let [last_insert_rowid, _, total_changes] = counters(&connection);
+    rows(&mut connection, "UPDATE g SET rowid = 3 WHERE rowid = 3");
+    assert_eq!(counters(&connection), [last_insert_rowid, 1, total_changes + 1]);
+    // NULL is 0 to the table where it asks whether the rowid changes.
+    rows(&mut connection, "UPDATE g SET rowid = NULL WHERE rowid = 0");
+    assert_eq!(counters(&connection), [last_insert_rowid, 1, total_changes + 2]);
+    check_rows(&mut connection, ROWIDS, &["0", "3"]);
+}
+
+fn check_transactions() {
+    let mut connection = tree_connection(TextEncoding::Utf8);
+    let connection = &mut connection;
+    rows(connection, &format!("CREATE VIRTUAL TABLE g USING geopoly(a, b); INSERT INTO g VALUES ({}, 'a', 1)", CORNER));
+    let first = format!("1, {}, 'a', 1", CORNER_BLOB);
+    rows(connection, &format!("BEGIN; INSERT INTO g VALUES ({}, 'b', 2); SAVEPOINT s", SQUARE));
+    rows(connection, &format!("UPDATE g SET _shape = {} WHERE rowid = 1; DELETE FROM g WHERE rowid = 2", MOVED));
+    check_rows(connection, ROWS, &[&format!("1, {}, 'a', 1", MOVED_BLOB)]);
+    rows(connection, "ROLLBACK TO s");
+    check_rows(connection, ROWS, &[&first, &format!("2, {}, 'b', 2", SQUARE_BLOB)]);
+    rows(connection, "RELEASE s; ROLLBACK");
+    check_rows(connection, ROWS, &[&first]);
+
+    rows(connection, "ALTER TABLE g RENAME TO h");
+    check_rows(connection, NAMES, &["'h'", "'h_rowid'", "'h_node'", "'h_parent'"]);
+    check_rows(connection, "SELECT a FROM h", &["'a'"]);
+    rows(connection, "BEGIN; DROP TABLE h; ROLLBACK");
+    check_rows(connection, &format!("SELECT a FROM h WHERE geopoly_overlap(_shape, {})", CORNER), &["'a'"]);
+    rows(connection, "DROP TABLE h");
+    check_rows(connection, NAMES, &[]);
+}
+
+fn check_standing_scan() {
+    let mut connection = tree_connection(TextEncoding::Utf8);
+    rows(&mut connection, "CREATE VIRTUAL TABLE g USING geopoly(a, b)");
+    rows(&mut connection, &format!("INSERT INTO g VALUES ({}, 'a', 1)", CORNER));
+    let program = program_of(&mut connection, &format!("SELECT * FROM g WHERE geopoly_overlap(_shape, {})", CORNER));
+    connection.while_running(program, |connection| {
+        check_failure(connection, "UPDATE g SET a = 'b' WHERE rowid = 1", LOCKED);
+    });
+}
+
+fn check_damage() {
+    let mut connection = tree_connection(TextEncoding::Utf8);
+    let connection = &mut connection;
+    rows(connection, "CREATE VIRTUAL TABLE g USING geopoly(a, b)");
+    rows(connection, &format!("INSERT INTO g(rowid, _shape) VALUES (0, {0}), (3, {0})", CORNER));
+    rows(connection, "UPDATE g_rowid SET a0 = 'junk' WHERE rowid = 3");
+    check_rows(connection, ROWS, &[&format!("0, {}, NULL, NULL", CORNER_BLOB), "3, 'junk', NULL, NULL"]);
+    // The function that the statement calls again passes over it, though its box is in the search.
+    check_rows(connection, &format!("SELECT rowid FROM g WHERE geopoly_overlap(_shape, {})", CORNER), &["0"]);
+    // Only a new rowid asks for the polygon that is there.
+    check_failure(connection, "UPDATE g SET rowid = 4 WHERE rowid = 3", NO_POLYGON);
+    rows(connection, "UPDATE g SET a = 'x' WHERE rowid = 3");
+    check_rows(connection, "SELECT _shape, a FROM g WHERE rowid = 3", &["'junk', 'x'"]);
+
+    rows(connection, "DELETE FROM g_rowid WHERE rowid = 3");
+    check_rows(connection, "SELECT rowid, _shape FROM g", &[&format!("0, {}", CORNER_BLOB), "3, NULL"]);
+    check_rows(connection, "SELECT rowid FROM g WHERE rowid = 3", &[]);
+    // SQLite looks for no damage in a table of polygons.
+    assert_eq!(integrity_report(connection, "g"), Value::Null);
+
+    rows(connection, "DELETE FROM g_node");
+    for text in [
+        "SELECT * FROM g".to_string(),
+        "SELECT * FROM g WHERE rowid = 0".to_string(),
+        format!("SELECT * FROM g WHERE geopoly_overlap(_shape, {})", CORNER),
+        format!("INSERT INTO g VALUES ({}, 1, 2)", CORNER),
+    ] {
+        check_failure(connection, &text, DAMAGED);
+    }
+    check_failure(connection, "INSERT INTO g VALUES ('x', 1, 2)", NO_POLYGON);
+    assert_eq!(integrity_report(connection, "g"), Value::Null);
+}

@@ -325,7 +325,7 @@ Each of these is `ErrorKind::Unsupported`, whose message names it:
   PRAGMA that SQLite does not know does nothing, as there.
 - What the planner refuses; the README of [`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list.
   Among it is every query over a virtual table, and every UPDATE and DELETE of one. So the full text search of
-  [`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) and the R-tree of
+  [`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) and the R-tree and Geopoly of
   [`rattlebell__sqlite_rtree`](../sqlite_rtree/README.md) are there on each connection, with their functions, with
   CREATE, ALTER, and DROP of their tables, and with INSERT, but no row is found yet, also by `rtreecheck`, which fails.
   `json_each` gives none either.

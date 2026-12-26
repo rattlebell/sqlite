@@ -1,4 +1,4 @@
-import { isPicked, maybe, repeatByWeight } from '../random.mjs';
+import { damageText, isPicked, maybe, repeatByWeight } from '../random.mjs';
 import { pickWord } from './changes.mjs';
 
 // Queries over the table ft(a, b, c), made from a seed: the right side of MATCH, and the statements around it.
@@ -62,21 +62,12 @@ const writeExpression = (random, depth) =>
 
 const marks = ['(', ')', '"', '+', '*', '^', ':', '-', '{', '}', ',', ' ', 'AND', 'NOT', 'NEAR', 'NEAR(', 'd :', '.', '\\'];
 
-// Puts a mark into a query, or takes a piece out, which most of the time leaves none that can be read.
-const damageQuery = (random, query) =>
-{
-  const start = random.pickBelow(query.length + 1);
-  const end = Math.min(query.length, start + random.pickBelow(4));
-
-  return `${query.slice(0, start)}${maybe(random, 2, () => random.pickFrom(marks))}${query.slice(end)}`;
-};
-
-// The text of a query, one of 6 with a fault.
+// The text of a query, one of 6 damaged, which most of the time leaves none that can be read.
 export const buildQuery = (random) =>
 {
   const query = writeExpression(random, random.pickFrom([0, 1, 1, 2, 3]));
 
-  return isPicked(random, 6) ? damageQuery(random, query) : query;
+  return isPicked(random, 6) ? damageText(random, query, marks) : query;
 };
 
 const outputs = [
