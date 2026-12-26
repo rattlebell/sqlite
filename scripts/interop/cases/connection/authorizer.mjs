@@ -151,6 +151,20 @@ const topics = [
     ],
     unasked: copiedByVacuumPattern,
   },
+  {
+    name: 'a trigger of a database that goes',
+    setup: ['CREATE TABLE t(a)'],
+    statements: [
+      "ATTACH ':memory:' AS side",
+      'CREATE TABLE side.u(a)',
+      'CREATE TEMP TRIGGER r AFTER INSERT ON side.u BEGIN SELECT 1; END',
+      'CREATE TEMP TRIGGER s AFTER INSERT ON side.u BEGIN SELECT 1; END',
+      'DETACH side',
+      'DROP TRIGGER r',
+      'CREATE TEMP TABLE U(a)',
+      'DROP TRIGGER s',
+    ],
+  },
 ];
 
 // The second one is how FTS5 of SQLite sees that another connection wrote, which the one of the package asks its host.
