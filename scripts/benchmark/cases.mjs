@@ -53,8 +53,8 @@ const buildCodes = (count) => buildList(count, (i) => [formatCode(shuffleNumber(
 // the table. The database is a list of { sql, rows }, each a statement and the values of its runs. What is timed is
 // every text with every row of values, by one of the ways that tests/src/interop/benchmark.rt describes.
 //
-// A query within an expression, a compound such as UNION, a window, and a recursive query are common too, but the
-// planner of the package refuses them so far.
+// A compound such as UNION, a window, and a recursive query are common too, but the planner of the package refuses them
+// so far.
 export const cases = [
   {
     name: 'open',
@@ -106,6 +106,11 @@ export const cases = [
     'join',
     'Join 100,000 rows with another table by its index',
     'SELECT sum(sale.amount * item.price) FROM sale JOIN item ON item.code = sale.code',
+  ),
+  buildQueryCase(
+    'inner-query',
+    'Filter 100,000 rows by a query within an expression',
+    'SELECT count(*) FROM sale WHERE amount < (SELECT price FROM item WHERE item.code = sale.code)',
   ),
   {
     name: 'update',
