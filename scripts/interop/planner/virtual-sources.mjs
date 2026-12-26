@@ -91,7 +91,7 @@ const buildQueryOverCall = (random, { tables }, encoding) =>
 
 const queryKinds = repeatByWeight([
   [1, buildQueryOverCall],
-  [2, (random, database, encoding) => buildJoin(random, database, encoding, pickSource)],
+  [2, (random, database, encoding) => buildJoin(random, database, encoding, { pickSource: pickSource })],
 ]);
 
 // A query over the tables of buildJoinedTables and over calls.

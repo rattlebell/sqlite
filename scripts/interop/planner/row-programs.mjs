@@ -7,7 +7,7 @@ import { writeUpserts } from './upserts.mjs';
 // hasAlias tells whether a is the rowid, keys holds each list of columns that a foreign key can point to, and reads the
 // query of all of its rows. A view has the same but reads: only an INSERT goes into it.
 //
-// Left out until the planner plans them: queries within an expression, compound queries, and whatever reads a view.
+// Queries within an expression, and what reads a view, are left to the statements of statements.mjs.
 
 // How many rows a connection changes before its triggers rest.
 const MOST_CHANGES = 2000;
@@ -145,12 +145,12 @@ const writeWhere = (random, given, names = columnNames) =>
   return isPicked(random, 5) ? '' : ` WHERE ${writeCondition(random, given, names)}`;
 };
 
-// What a query reads: { from, names }, one table, or two that are joined.
-const buildSource = (random, { tables, given }) =>
+// What a query reads: { from, names }, one table, or where canJoin two that are joined.
+const buildSource = (random, { tables, given, canJoin }) =>
 {
   const [first, second] = [random.pickFrom(tables), random.pickFrom(tables)];
 
-  if (isPicked(random, 2))
+  if (!canJoin || isPicked(random, 2))
   {
     return { from: first.name, names: columnNames };
   }
@@ -181,18 +181,24 @@ const writeInsert = (random, { tables, views, given }) =>
 
   if (isPicked(random, 5))
   {
-    const source = buildSource(random, { tables: tables, given: given });
-    const results = columns.map((column) => (isPicked(random, 3)
-      ? writeGiven(random, given)
-      : random.pickFrom(source.names.filter((name) => name.endsWith(column)))));
-    const where = writeWhere(random, given, source.names);
+    const operator = maybe(random, 3, () => random.pickFrom(['UNION ALL', 'UNION', 'EXCEPT', 'INTERSECT']));
+    // The others read all rows before the LIMIT, which takes sqlite3 too long for a join on each run of a trigger.
+    const canJoin = given.length === 0 || ['', 'UNION ALL'].includes(operator);
+    const writeRead = () =>
+    {
+      const source = buildSource(random, { tables: tables, given: given, canJoin: canJoin });
+      const results = columns.map((column) => (isPicked(random, 3)
+        ? writeGiven(random, given)
+        : random.pickFrom(source.names.filter((name) => name.endsWith(column)))));
 
-    return `${into}${names} SELECT ${results.join(', ')} FROM ${source.from}${where} LIMIT 3${upserts}`;
+      return `SELECT ${results.join(', ')} FROM ${source.from}${writeWhere(random, given, source.names)}`;
+    };
+    const more = operator === '' ? '' : ` ${operator} ${writeRead()}`;
+
+    return `${into}${names} ${writeRead()}${more} LIMIT 3${upserts}`;
   }
 
-  // Rows that are not constant are a compound query.
-  const isConstant = given.length === 0;
-  const rows = Array.from({ length: isConstant ? 1 + random.pickBelow(3) : 1 }, () =>
+  const rows = Array.from({ length: 1 + random.pickBelow(3) }, () =>
     `(${columns.map((column) => writeKeyValue(random, table, column, given)).join(', ')})`);
 
   return `${into}${names} VALUES ${rows.join(', ')}${upserts}`;

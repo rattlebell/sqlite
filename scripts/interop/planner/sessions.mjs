@@ -75,6 +75,9 @@ const settings = [
   // Of queries in each other: that one goes up into the query around it, that it gets conditions from there, and that
   // its ORDER BY goes where nobody sees the order.
   '.testctrl optimizations -QueryFlattener -PushDown -OmitOrderBy',
+  // Of a query behind FROM: that it computes no result that nobody reads, and that the count of its rows is one of a
+  // table.
+  '.testctrl optimizations -NullUnusedCols -CountOfView',
   // A name in double quotes that nothing has is a string for the library and the package, and not for the shell.
   '.dbconfig dqs_ddl on',
   '.dbconfig dqs_dml on',

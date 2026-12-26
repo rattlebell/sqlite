@@ -3,6 +3,8 @@
 //! The instructions of queries. `sqlite3Select` in `select.c` and what it calls.
 
 mod aggregate;
+mod compound;
+mod derived;
 mod distinct;
 mod groups;
 pub(crate) mod limit;
@@ -17,10 +19,13 @@ use rattlebell__sqlite_vm::{
 };
 
 use crate::error::{PlanError, PlanErrorKind};
-use crate::plan::loops::{LoopPlan, RowDistinction};
-use crate::plan::select::{CorePlan, RowsPlan, SelectBody, SelectPlan};
+use crate::expression::constant::is_true;
+use crate::plan::derived::RowPassage;
+use crate::plan::loops::{AccessPath, LoopPlan, RowDistinction};
+use crate::plan::select::{CorePlan, DistinctPlan, RowsPlan, SelectBody, SelectPlan};
 use crate::write::loops::LoopLabels;
 use crate::write::routine::RoutineWriter;
+use crate::write::scope::DerivedPlace;
 use crate::write::select::limit::RowLimit;
 
 /// Where the rows of a query go. `SelectDest` in `sqliteInt.h`.
@@ -51,12 +56,28 @@ pub(crate) enum RowDestination<'d> {
 impl RoutineWriter<'_> {
     /// Writes a query whose rows go to `destination`.
     pub(crate) fn emit_rows(&mut self, query: &SelectPlan, destination: RowDestination<'_>) -> Result<(), PlanError> {
+        self.emit_limited_rows(query, None, destination).map(|_| ())
+    }
+
+    /// The same for a query of a compound, whose rows `around` counts where something does. The answer is what counts
+    /// them.
+    fn emit_limited_rows(
+        &mut self,
+        query: &SelectPlan,
+        around: Option<RowLimit>,
+        destination: RowDestination<'_>,
+    ) -> Result<Option<RowLimit>, PlanError> {
         self.within_part(|writer| {
+            if let SelectBody::Core(core) = &query.body {
+                core.derived.iter().try_for_each(|derived| writer.write_derived(derived))?;
+            }
             let end = writer.code.label();
-            let limit = query.limit.as_ref().map(|limit| writer.write_limit(limit, end)).transpose()?;
+            let own = query.limit.as_ref().map(|limit| writer.write_limit(limit, end)).transpose()?;
+            let limit = around.or(own);
             match &query.body {
                 SelectBody::Core(core) => writer.emit_core(core, limit, destination)?,
                 SelectBody::Values { form, rows } => writer.emit_constant_rows(*form, rows, limit, end, destination)?,
+                SelectBody::Compound(compound) => writer.emit_compound(compound, limit, end, destination)?,
                 SelectBody::Unsolved { .. } => {
                     writer.statement.definitions.faults.note(Arc::new(PlanErrorKind::NoQuerySolution.into()));
                 }
@@ -64,7 +85,7 @@ impl RoutineWriter<'_> {
                 SelectBody::Stored(_) => return Err(PlanErrorKind::Inconsistent.into()),
             }
             writer.code.place(end);
-            Ok(())
+            Ok(limit)
         })
     }
 
@@ -85,6 +106,11 @@ impl RoutineWriter<'_> {
         }
         let give_row = |writer: &mut Self, labels: LoopLabels| match (distinct, &sorting) {
             (None, None) => writer.emit_row(&core.results, limit, labels, destination),
+            (None, Some(sorting)) if core.fills_table => {
+                let values = writer.code.registers(core.results.len());
+                writer.write_values(&core.results, values)?;
+                writer.sort_row(core, sorting, Some(values), labels)
+            }
             (None, Some(sorting)) => writer.sort_row(core, sorting, None, labels),
             (Some(filter), _) => {
                 let values = writer.code.registers(core.results.len());
@@ -101,10 +127,11 @@ impl RoutineWriter<'_> {
         };
         match &core.rows {
             RowsPlan::Loops(loops) => {
-                // SQLite takes the line back together with the set of a DISTINCT that turns out to need none.
-                if !core.distinct.as_ref().is_some_and(|plan| plan.distinction == RowDistinction::Unique) {
-                    self.note_constant_row(loops)?;
+                let needs_set = |plan: &DistinctPlan| plan.distinction == RowDistinction::Unknown;
+                if !core.distinct.as_ref().is_none_or(needs_set) && self.begins_with_line(core, loops)? {
+                    self.statement.lines.leave_out_next();
                 }
+                self.note_constant_row(loops)?;
                 let around = self.scope.replace_limit(limit);
                 self.write_loops(loops, give_row)?;
                 self.scope.replace_limit(around);
@@ -120,6 +147,26 @@ impl RoutineWriter<'_> {
             self.emit_sorted_rows(core, sorting, limit, destination)?;
         }
         Ok(())
+    }
+
+    /// Whether SQLite writes the line of the first loop before any instruction for the loops: that of the one row
+    /// without FROM, or that over a coroutine or a table with its rows, if no source has a cursor. With the set of a
+    /// DISTINCT that turns out to need none it takes back the line right behind that. `fixDistinctOpenEph` in
+    /// `select.c`.
+    fn begins_with_line(&self, core: &CorePlan, loops: &LoopPlan<SelectPlan>) -> Result<bool, PlanError> {
+        let Some(first) = loops.levels.first() else { return Ok(true) };
+        let is_over_all = matches!(first.path, AccessPath::RowidRange { .. });
+        let has_cursor = loops.levels.iter().any(|level| !level.is_derived);
+        if !is_over_all || has_cursor || !loops.constant_checks.iter().all(is_true) {
+            return Ok(false);
+        }
+        // SQLite fills a table in the loop of the source that it was made for, also where another one did so before.
+        let is_read_twice =
+            core.derived.iter().any(|derived| matches!(derived.passage, RowPassage::TableOf(id) if id == first.source));
+        Ok(match self.scope.derived(first.source)? {
+            DerivedPlace::Coroutine(_) => true,
+            DerivedPlace::Table(table) => table.filled_by.is_none() && !is_read_twice,
+        })
     }
 
     /// Notes for EXPLAIN QUERY PLAN that a query without FROM has one row.
