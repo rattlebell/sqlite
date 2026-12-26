@@ -149,7 +149,8 @@ fn store_cover(
   TABLE` are refused, and on a table that is written also `CREATE INDEX`, `ADD COLUMN`, and `DROP COLUMN`. Other changes
   of the schema leave it open, unless they write its row anew.
 - **Outside of a transaction `close` commits the writes**, which the commit hook is asked for, and tells where that
-  fails. A drop does the same, and a failure is lost.
+  fails. Behind a rollback, also that of an `INSERT OR ROLLBACK` beside the blob, it is `ErrorKind::Aborted`, since the
+  writes are gone. A drop does the same as `close`, and a failure is lost.
 
 ## Transactions
 
@@ -291,6 +292,8 @@ These differ from SQLite:
 - An empty database gives no bytes. SQLite writes its first page for that. A copy of an empty one is in UTF-8, where
   SQLite leaves the encoding open.
 - SQLite opens an image in WAL mode, and then no statement can read it.
+- The bytes of an open transaction have the words of the rows that a table of `fts5` took in there. SQLite leaves them
+  out, and the index of the image is damaged.
 
 ## Errors
 
@@ -578,6 +581,7 @@ These differ from the library of SQLite:
 | a rollback beside a statement that reads | ends it, also a `Blob`            | only with a change of the schema |
 | `move_to` of a `Blob` in a new schema    | looks its names up again          | keeps the place of the column    |
 | a length asked of a `Blob` that ended    | 0 behind a rollback at once       | 0 once `move_to` failed          |
+| `close` of a `Blob` behind a rollback    | an error                          | only where a call met it before  |
 | a transaction that writes two databases  | an error                          | commits both                     |
 | a URI behind ATTACH                      | a path, until a setting is on     | as the open of the main one says |
 | `last_insert_rowid()` behind a VACUUM    | stays                             | counts views and triggers in     |
