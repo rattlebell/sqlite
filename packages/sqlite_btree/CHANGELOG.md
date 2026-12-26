@@ -30,6 +30,8 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
   - `Btree::geometry` gives the size of the pages, while a database is empty the one it gets with the first write.
 - tell how much work a question of a long walk stands for (#70)
   - `PAGES_PER_QUESTION` is the number of pages between two calls of `goes_on`.
+- give the memory of a cache back (#70)
+  - `Btree::release_cache` drops every page that the file has as it is.
 
 ### Fixes
 

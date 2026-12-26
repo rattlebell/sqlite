@@ -1,0 +1,151 @@
+#![dialect(Rust)]
+
+//! The databases of a connection beside their schemas: where each one is, how it is used, and whether it was looked
+//! through. The one way in which a setting of an open database changes.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::NewDatabase;
+use rattlebell__sqlite_vfs::SharedVfs;
+use rattlebell__sqlite_vm::{DatabaseId, Machine, VmError};
+
+use crate::engine::databases::{open_database, DatabaseSettings, OpenedDatabase};
+use crate::engine::lock_wait::LockWait;
+use crate::error::Error;
+use crate::settings::{DatabasePlace, JournalMode, Settings};
+
+/// What the connection knows of its databases, by their ids. The machine has their trees and the state their schemas.
+pub(crate) struct ConnectedDatabases {
+    /// The temporary one stands here only while the machine has it open.
+    databases: BTreeMap<DatabaseId, ConnectedDatabase>,
+    /// How a database is used that is opened from now on. A PRAGMA without a name changes it with those there are,
+    /// where SQLite has it so.
+    pub(crate) defaults: DatabaseSettings,
+    /// The number of `PRAGMA temp_store`.
+    pub(crate) temporary_store: u8,
+    /// Whether each database is looked through before the first statement that uses it.
+    pub(crate) checks_databases: bool,
+    vfs: SharedVfs,
+}
+
+/// One of them.
+pub(crate) struct ConnectedDatabase {
+    /// Where it is, with the full path of a file.
+    pub(crate) place: DatabasePlace,
+    /// How it is used.
+    pub(crate) settings: DatabaseSettings,
+    /// Whether nobody else can have written what is wrong with it.
+    is_checked: bool,
+}
+
+impl ConnectedDatabases {
+    /// For a connection with these settings, which has no database yet.
+    pub(crate) fn new(settings: &Settings, temporary_store: u8) -> ConnectedDatabases {
+        ConnectedDatabases {
+            databases: BTreeMap::new(),
+            defaults: DatabaseSettings::of(settings),
+            temporary_store,
+            checks_databases: settings.checks_database,
+            vfs: Arc::clone(&settings.vfs),
+        }
+    }
+
+    /// Opens the database at a place as each one is used that is opened now. Its trees go to the machine, and then it
+    /// is told to `add` under the id that the machine has for it.
+    pub(crate) fn open(
+        &self,
+        place: &DatabasePlace,
+        new_database: NewDatabase,
+        journal_mode: Option<JournalMode>,
+        lock_wait: &LockWait,
+    ) -> Result<OpenedDatabase, Error> {
+        open_database(&self.vfs, place, new_database, &self.settings_of_new(), journal_mode, lock_wait)
+    }
+
+    /// Takes note of a database that `open` gave and that the machine has by now.
+    pub(crate) fn add(&mut self, database: DatabaseId, place: DatabasePlace) {
+        let is_checked = !matches!(place, DatabasePlace::File { .. });
+        let settings = self.settings_of_new();
+        self.databases.insert(database, ConnectedDatabase { place, settings, is_checked });
+    }
+
+    /// The defaults, with what becomes of deleted bytes as in the main database, as `attachFunc` in `attach.c` has it.
+    fn settings_of_new(&self) -> DatabaseSettings {
+        let main = self.databases.get(&DatabaseId::MAIN);
+        let secure_delete = main.map_or(self.defaults.secure_delete, |main| main.settings.secure_delete);
+        DatabaseSettings { secure_delete, ..self.defaults }
+    }
+
+    /// The database of an id, or `None` where none is open, such as the temporary one before its first use.
+    pub(crate) fn get(&self, database: DatabaseId) -> Option<&ConnectedDatabase> {
+        self.databases.get(&database)
+    }
+
+    /// The ids of the databases that are open.
+    pub(crate) fn ids(&self) -> Vec<DatabaseId> {
+        self.databases.keys().copied().collect()
+    }
+
+    /// Those that are still to be looked through.
+    pub(crate) fn unchecked(&self) -> Vec<DatabaseId> {
+        if !self.checks_databases {
+            return Vec::new();
+        }
+        self.databases.iter().filter(|(_, database)| !database.is_checked).map(|(id, _)| *id).collect()
+    }
+
+    /// Takes note that a database was looked through and is whole.
+    pub(crate) fn note_checked(&mut self, database: DatabaseId) {
+        if let Some(database) = self.databases.get_mut(&database) {
+            database.is_checked = true;
+        }
+    }
+
+    /// Changes how an open database is used, for `Settings` and for each PRAGMA alike.
+    pub(crate) fn change(
+        &mut self,
+        machine: &mut Machine,
+        database: DatabaseId,
+        change: impl FnOnce(&mut DatabaseSettings),
+    ) -> Result<(), VmError> {
+        let connected = self.databases.get_mut(&database).ok_or(VmError::UnknownDatabase)?;
+        change(&mut connected.settings);
+        connected.settings.apply(machine, database)
+    }
+
+    /// The same for every open database, and for each one that is opened from now on.
+    pub(crate) fn change_all(
+        &mut self,
+        machine: &mut Machine,
+        change: impl Fn(&mut DatabaseSettings),
+    ) -> Result<(), VmError> {
+        change(&mut self.defaults);
+        for database in self.ids() {
+            self.change(machine, database, &change)?;
+        }
+        Ok(())
+    }
+
+    /// Takes note whether the machine has a temporary database by now, which statements open and `PRAGMA temp_store`
+    /// closes. A new one begins with the settings that SQLite gives it. The next call tries again where the machine does
+    /// not take them.
+    pub(crate) fn follow_temporary(&mut self, machine: &mut Machine) {
+        let is_noted = self.databases.contains_key(&DatabaseId::TEMPORARY);
+        if !machine.has_temporary() {
+            self.databases.remove(&DatabaseId::TEMPORARY);
+        }
+        if is_noted || !machine.has_temporary() {
+            return;
+        }
+        let mut settings = DatabaseSettings {
+            spills: self.defaults.spills,
+            auto_checkpoint_frames: self.defaults.auto_checkpoint_frames,
+            ..DatabaseSettings::default()
+        };
+        if settings.apply(machine, DatabaseId::TEMPORARY).is_ok() {
+            let temporary = ConnectedDatabase { place: DatabasePlace::Temporary, settings, is_checked: true };
+            self.databases.insert(DatabaseId::TEMPORARY, temporary);
+        }
+    }
+}

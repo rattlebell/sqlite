@@ -179,15 +179,38 @@ that of `DatabasePlace` no path. `Debug` of `Statement` shows its text, which ha
   from a path or a URI.
 - `busy_timeout`, how long one call waits for the locks of others: in all, whatever it reads and writes, a whole script
   too. With `Rows` each row is a call.
-- `journal_mode`, `synchronous`, `cache_bytes`, `cached_statements`, and `new_database`.
-- `limits`, how large a statement, its program, a schema, a value, and a result may be. One of SQLite counts at most as
-  its default.
-- `flags`, which `Flag` is on: one for each switch by which a PRAGMA or `sqlite3_db_config` changes what SQL means.
+- `journal_mode`, which the open gives the file, also into WAL mode and out of it, or `None` for the one that it has.
+- `synchronous`, `cache_bytes`, `cached_statements`, `new_database`, `locking_mode`, `secure_delete`,
+  `auto_checkpoint_frames`, `max_page_count`, `temporary_storage`, `analysis_limit`, and `is_like_case_sensitive`.
+- `limits`, how large a statement, its program, a schema, a value, and a result may be, how many instructions one
+  statement runs, and how many bytes the temporary files take. One of SQLite counts at most as its default.
+- `checks_database`, whether each file is looked through before the first statement that uses it.
+- `flags`, which `Flag` is on: one for each switch by which a PRAGMA or `sqlite3_db_config` changes what the connection
+  does.
 - `time_zone` and `vfs`.
 
 An open connection has `limits`, `set_limits`, `flag`, `set_flag`, and `harden`. A schema that new limits or switches do
 not take is refused from the next statement on that needs it, as if the connection was opened with them, and setting them
 back makes the connection usable again.
+
+### PRAGMAs
+
+Every PRAGMA of the default build of SQLite is there, with its columns, its rows, and its silence over a bad value.
+Each changes the same setting as the field of `Settings` for it. These have an answer that is not that of SQLite:
+
+- One acts and fails when it runs. `prepare` alone changes nothing.
+- `mmap_size`, `threads`, `soft_heap_limit`, and `hard_heap_limit` are always 0: no file is mapped, no thread helps a
+  sort, and there is no heap of the package's own.
+- `temp_store_directory` takes no folder, which is `ErrorKind::Unsupported`.
+- `compile_options`, `function_list`, `module_list`, and `collation_list` tell what this package has.
+- `optimize` looks at each table that ANALYZE has not seen whole, whatever the queries before were, and runs each ANALYZE
+  as a statement of its own.
+- `count_changes` gives the number that `changes()` has, also for an upsert that updates and for a view with INSTEAD OF
+  triggers, where SQLite counts otherwise.
+- `page_size` and `auto_vacuum` hold for the database that is named, where SQLite has one such setting for all.
+- `encoding` cannot change that of a file that has a page.
+
+There is no table-valued function of a PRAGMA, such as `pragma_table_info`.
 
 These differ from the library of SQLite:
 
@@ -229,7 +252,24 @@ fn open_untrusted(path: &str) -> Result<Connection, Error> {
 It sets the defensive mode, in which SQL cannot write the schema or the shadow tables by hand, does not trust the
 schema, takes no string in double quotes, and has the limits that SQLite advises for
 [security](https://sqlite.org/security.html), as `Limits::high_security()` lists them. They are narrow, such as 10
-parameters and expressions of a depth of 10, so set those that your own statements need.
+parameters and expressions of a depth of 10, so set those that your own statements need. Three things more bound what a
+file and a text can take:
+
+- **A check before the first statement.** Each file is looked through as by `PRAGMA quick_check` before the first
+  statement that uses it. One with a fault is refused with `ErrorKind::Corrupt`, and `PRAGMA integrity_check` still says
+  where the fault is. It reads the whole file once, which took 11 seconds of a processor for 317 MB. `checks_database`
+  turns it off.
+- **500,000,000 instructions for each statement**, `Limits::run_instructions`, then `ErrorKind::Interrupted`. Over a
+  file of 317 MB with 2.7 million rows, the check took 36 million, `PRAGMA integrity_check` 71 million, and a join of
+  all rows with a GROUP BY 44 million. The most that was found is 160 million, for `PRAGMA integrity_check` over 400 MB
+  of the smallest rows. A text that means to take long, such as a join of a large table with itself, ran 6 to 9 million
+  in a second, so it ends after about a minute. A file of more than about 4 GB needs a higher bound for the check. A
+  commit, a rollback, and a checkpoint of the log are not cut short, since they end by themselves.
+- **1,000,000,000 bytes of temporary files**, `Limits::temporary_bytes`, then `ErrorKind::Full`. A sort of all rows of
+  that file took 273 MB, and an index over its longest column 328 MB. A sort of large blobs writes 1 GB in a second.
+
+So a file or a text can still keep a thread busy for about a minute with each statement. Where that is too long, set
+fewer instructions, or run such work in a process that you can end.
 
 - **What a file cannot do:** end the program, reach memory that is not its own, run code of the machine, or open another
   file. Damage is an error, such as `ErrorKind::Corrupt`, or a wrong row where only that row is damaged. The tests hold
@@ -241,11 +281,8 @@ parameters and expressions of a depth of 10, so set those that your own statemen
   opens no other file, since ATTACH is not there yet and `load_extension` never is. It cannot shut the connection out of
   its own database either: a CREATE or an ALTER TABLE reads the schema that it makes, and where that cannot be read or
   is past a limit, the statement fails and nothing of it stays.
-- **What `hardened` still lacks:** a bound on how many instructions a statement runs, since
-  `Limits::program_instructions` bounds only how many it has, a bound on temporary files that is narrower than the
-  16 GiB of every connection, and a check of the file before its first use. So a file or a text can keep a thread busy
-  for long, or fill a disk that has less room than that. Until a later version has these, run such work in a process
-  that you can end.
+  With a PRAGMA it changes how the connection works, such as `busy_timeout`, `cache_size`, `synchronous`, `locking_mode`,
+  and `journal_mode`, but none of the limits, not the defensive mode, and not the check of the file.
 
 ## Threads and async
 
@@ -313,8 +350,8 @@ task runs a statement in between, and one whose task is dropped still runs to it
 
 A program with the C library, another process, or another connection can use a file at the same time, with the locks of
 SQLite. **A database in WAL mode is the exception: one connection has it alone**, from its first statement that reads
-the file to its end, and any other is refused as busy meanwhile. This version puts no database into WAL mode, nor out
-of it.
+the file to its end, and any other is refused as busy meanwhile. `PRAGMA journal_mode` and `Settings::journal_mode` put a
+database into WAL mode and out of it.
 
 ## How it is held against SQLite
 
@@ -328,9 +365,7 @@ and each refuses the other by the locks of SQLite. What this version refuses as 
 
 Each of these is `ErrorKind::Unsupported`, whose message names it:
 
-- ATTACH, DETACH, and VACUUM, and every PRAGMA but those that read the schema, such as `table_info`, those that read or
-  set a `Flag`, such as `foreign_keys`, and the read of `page_size`. `Settings` has fields for some of the others. A
-  PRAGMA that SQLite does not know does nothing, as there.
+- ATTACH, DETACH, and VACUUM. A PRAGMA that SQLite does not know does nothing, as there.
 - What the planner refuses; the README of [`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list.
   Among it is every query over a virtual table, and every UPDATE and DELETE of one. So the full text search of
   [`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) and the R-tree of

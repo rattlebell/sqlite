@@ -1,0 +1,124 @@
+#![dialect(Rust)]
+
+//! What a task has of the connection: the one way from a statement that is no program to the settings, the machine, and
+//! the databases.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::TextEncoding;
+use rattlebell__sqlite_vm::{BuildError, CallError, DatabaseId, Program, VmError};
+
+use crate::engine::compiler::{Compiler, Work};
+use crate::engine::connected::ConnectedDatabases;
+use crate::engine::databases::DatabaseSettings;
+use crate::engine::lock_wait::LockWait;
+use crate::engine::own_programs::{holding_program, OwnRunner};
+use crate::engine::schemas::{SchemaReading, Schemas, ENCODINGS};
+use crate::engine::state::{CompileFailure, HeldState, TextOrigin};
+use crate::engine::tasks::Rows;
+use crate::flags::Flag;
+
+/// A connection while it carries out a task.
+pub(crate) struct TaskContext<'e> {
+    /// Runs programs on the machine of the connection.
+    pub(crate) runner: OwnRunner<'e>,
+    /// The compiler, with the schemas and the state that has the settings of SQL.
+    pub(crate) compiler: &'e Compiler,
+    /// Where each database is and how it is used.
+    pub(crate) databases: &'e mut ConnectedDatabases,
+    /// How a call waits for the locks of others.
+    pub(crate) lock_wait: &'e LockWait,
+}
+
+impl TaskContext<'_> {
+    /// The schemas of the connection.
+    pub(crate) fn schemas(&self) -> &Schemas {
+        self.compiler.schemas()
+    }
+
+    /// The state as it is now.
+    pub(crate) fn state(&self) -> HeldState {
+        self.compiler.state()
+    }
+
+    /// Whether a switch is on.
+    pub(crate) fn is_on(&self, flag: Flag) -> bool {
+        self.state().flags.is_on(flag)
+    }
+
+    /// Has the temporary database open, as SQLite does for each PRAGMA that names it.
+    pub(crate) fn open_temporary(&mut self) -> Result<(), CompileFailure> {
+        self.runner.machine.pager_settings(DatabaseId::TEMPORARY)?;
+        self.databases.follow_temporary(self.runner.machine);
+        Ok(())
+    }
+
+    /// How a database is used, which has to be open.
+    pub(crate) fn settings_of(&self, database: DatabaseId) -> Result<DatabaseSettings, CompileFailure> {
+        let connected = self.databases.get(database).ok_or(VmError::UnknownDatabase)?;
+        Ok(connected.settings)
+    }
+
+    /// Changes that.
+    pub(crate) fn change_settings(
+        &mut self,
+        database: DatabaseId,
+        change: impl FnOnce(&mut DatabaseSettings),
+    ) -> Result<(), CompileFailure> {
+        Ok(self.databases.change(self.runner.machine, database, change)?)
+    }
+
+    /// Changes it for every database, those that are opened later too.
+    pub(crate) fn change_all_settings(
+        &mut self,
+        change: impl Fn(&mut DatabaseSettings),
+    ) -> Result<(), CompileFailure> {
+        Ok(self.databases.change_all(self.runner.machine, change)?)
+    }
+
+    /// Opens a database to read it, as the program of a statement would: a transaction begun by hand keeps it.
+    pub(crate) fn hold(&mut self, database: DatabaseId) -> Result<(), CompileFailure> {
+        self.run_program(|encoding| holding_program(encoding, database)).map(drop)
+    }
+
+    /// Runs a program for the statement of the task, and answers its rows. It rests on no schema, so it may be the first
+    /// that meets the encoding of the main database and is written in each until one is right.
+    pub(crate) fn run_program(
+        &mut self,
+        write: impl Fn(TextEncoding) -> Result<Arc<Program>, BuildError>,
+    ) -> Result<Rows, CompileFailure> {
+        let known = self.state().encoding;
+        let others = ENCODINGS.into_iter().filter(|encoding| *encoding != known);
+        let mut answer = self.run_in(known, &write);
+        for encoding in others {
+            if !matches!(&answer, Err(CompileFailure::NotRun(CallError { error: VmError::EncodingDiffers, .. }))) {
+                break;
+            }
+            answer = self.run_in(encoding, &write);
+        }
+        answer
+    }
+
+    fn run_in(
+        &mut self,
+        encoding: TextEncoding,
+        write: &impl Fn(TextEncoding) -> Result<Arc<Program>, BuildError>,
+    ) -> Result<Rows, CompileFailure> {
+        Ok(self.runner.run_as_statement(write(encoding)?, encoding)?)
+    }
+
+    /// Runs a statement of the connection itself to its end, and answers its rows.
+    pub(crate) fn run_statement(&mut self, text: &str) -> Result<Rows, CompileFailure> {
+        let (schemas, databases) = (self.compiler.schemas(), self.schemas().databases());
+        let compiler = self.compiler;
+        schemas.try_under_new(&databases, &mut self.runner, |runner| {
+            let compiled = compiler.compile(text, &[], TextOrigin::Connection, runner)?;
+            let Work::Program(program) = &compiled.work else { return Ok(Vec::new()) };
+            let ran = runner.run_as_statement(Arc::clone(program), compiled.encoding);
+            schemas.note_old(runner.machine.take_changed_schemas(), SchemaReading::NewRows);
+            let rows = ran?;
+            schemas.note_analyzed(&compiled.analyzed_databases);
+            Ok(rows)
+        })
+    }
+}
