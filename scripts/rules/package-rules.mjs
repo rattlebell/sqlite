@@ -110,6 +110,7 @@ const buildOtherModulePattern = (modulePaths) =>
 const packageModules = {
   sqlite: {
     'core::column': [],
+    'core::journal_mode': [],
     'core::parameter_slots': [],
     'core::pragma_values': [],
     'core::row_budget': [],
@@ -124,7 +125,7 @@ const packageModules = {
     parameters: ['core::parameter_slots'],
     row: ['core::column', 'error', 'from_value'],
     rows: ['connection', 'core::column', 'engine', 'error', 'row'],
-    settings: ['error', 'flags', 'limits', 'uri'],
+    settings: ['core::journal_mode', 'error', 'flags', 'limits', 'uri'],
     statement: [
       ...['connection', 'core::column', 'core::parameter_slots', 'core::row_budget', 'engine', 'error', 'parameters'],
       ...['row', 'rows'],

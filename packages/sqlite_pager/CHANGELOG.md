@@ -42,7 +42,9 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
   - `PagerSettings::spill_limit` says from how many pages on changed ones go into the file before the commit, or that
     none does, and `journal_size_limit` how long a journal stays that `JournalMode::Persist` leaves behind.
   - `Pager::release_cache` gives the memory of the unchanged pages back, and `Pager::has_changes` tells whether the open
-    transaction has changed a page.
+    transaction has changed a page. Until it has, `Pager::change_settings` changes its journal mode, its `synchronous`,
+    and its `auto_checkpoint_frames` too.
+  - `Pager::last_geometry` tells the size of the pages outside of a transaction, without a look at the file.
 
 ## 0.1.0
 

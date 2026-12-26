@@ -1,13 +1,16 @@
 #![dialect(Rust)]
 
-//! The PRAGMAs over the journal of a database: which one it has, and the copy of the write-ahead log into it.
+//! The journal of a database: which one it has, for the open and for `PRAGMA journal_mode`, and the copy of the
+//! write-ahead log into it.
 
 use rattlebell__sqlite_format::{FormatVersion, Value};
 use rattlebell__sqlite_pager::{CheckpointMode, JournalMode as RollbackMode};
 use rattlebell__sqlite_vm::{DatabaseId, ResultCode, VmError};
 
-use crate::core::pragma_values::{find_journal_mode, JOURNAL_MODES};
-use crate::engine::databases::has_log;
+use crate::core::journal_mode::{
+    choose_journal_mode, find_journal_mode, mode_in_force, name_of_mode, JournalMode, JournalPlace,
+};
+use crate::engine::databases::{has_log, journal_mode_of, rollback_mode_of};
 use crate::engine::state::CompileFailure;
 use crate::engine::tasks::pragma::settings::refuse;
 use crate::engine::tasks::pragma::{one, PragmaCall};
@@ -15,14 +18,11 @@ use crate::engine::tasks::{Rows, TaskContext};
 use crate::flags::Flag;
 use crate::settings::DatabasePlace;
 
-/// The place of `wal` in `JOURNAL_MODES`.
-const LOG: usize = 5;
-
 /// `PRAGMA journal_mode`. Without a name every open database takes the mode, and the row is that of the main one.
 pub(crate) fn journal_mode(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
     let asked = call.text().and_then(|value| find_journal_mode(&value));
     // Without a journal ordinary SQL can damage a database, which the defensive mode keeps it from.
-    let asked = asked.filter(|mode| JOURNAL_MODES[*mode] != "off" || !context.is_on(Flag::Defensive));
+    let asked = asked.filter(|mode| *mode != JournalMode::Off || !context.is_on(Flag::Defensive));
     let others = match (call.database, asked) {
         (None, Some(_)) => context.databases.ids().into_iter().rev().filter(|id| *id != DatabaseId::MAIN).collect(),
         _ => Vec::new(),
@@ -30,42 +30,37 @@ pub(crate) fn journal_mode(call: &PragmaCall, context: &mut TaskContext<'_>) -> 
     for database in others {
         change_journal_mode(database, asked, context)?;
     }
-    let mode = change_journal_mode(call.database(), asked, context)?;
-    Ok(one(JOURNAL_MODES[mode]))
+    Ok(one(name_of_mode(change_journal_mode(call.database(), asked, context)?)))
 }
 
-/// Gives a database the mode that is asked for where it can have that, and answers the one that it has then, both by
-/// their places in `JOURNAL_MODES`. `OP_JournalMode` in `vdbe.c`.
-fn change_journal_mode(
+/// Gives a database the mode that is asked for where it can have that, and answers the one that it has then.
+/// `OP_JournalMode` in `vdbe.c`.
+pub(crate) fn change_journal_mode(
     database: DatabaseId,
-    asked: Option<usize>,
+    asked: Option<JournalMode>,
     context: &mut TaskContext<'_>,
-) -> Result<usize, CompileFailure> {
-    let (is_logged, has_changes) = {
+) -> Result<JournalMode, CompileFailure> {
+    let (has_log, has_changes) = {
         let mut reader = context.runner.machine.reader(database)?;
         (has_log(reader.header()?.as_ref()), reader.has_changes())
     };
     let connected = context.databases.get(database).ok_or(VmError::UnknownDatabase)?;
-    let of_memory = [place_of(RollbackMode::Memory), place_of(RollbackMode::Off)];
-    let rollback = place_of(connected.settings.journal_mode);
-    let (old, can_change) = match &connected.place {
-        _ if is_logged => (LOG, true),
-        DatabasePlace::Memory => (
-            if of_memory.contains(&rollback) { rollback } else { of_memory[0] },
-            asked.is_some_and(|mode| of_memory.contains(&mode)),
-        ),
-        DatabasePlace::Temporary => (rollback, asked != Some(LOG)),
-        DatabasePlace::File { .. } => (rollback, true),
+    let place = match &connected.place {
+        DatabasePlace::File { .. } => JournalPlace::NamedFile,
+        DatabasePlace::Temporary => JournalPlace::UnnamedFile,
+        DatabasePlace::Memory => JournalPlace::Memory,
     };
-    let new = asked.filter(|_| can_change && !has_changes).unwrap_or(old);
+    let old = mode_in_force(place, has_log, journal_mode_of(connected.settings.pager.journal_mode));
+    let new = choose_journal_mode(place, old, has_changes, asked);
     if new == old {
         return Ok(old);
     }
-    if new == LOG || old == LOG {
-        let (version, way) = match new {
-            LOG => (FormatVersion::WriteAheadLog, "into"),
-            _ => (FormatVersion::RollbackJournal, "out of"),
-        };
+    let conversion = match (old, new) {
+        (_, JournalMode::Wal) => Some((FormatVersion::WriteAheadLog, "into")),
+        (JournalMode::Wal, _) => Some((FormatVersion::RollbackJournal, "out of")),
+        _ => None,
+    };
+    if let Some((version, way)) = conversion {
         match context.runner.machine.with_trees(database, |trees| trees.convert_to(version)) {
             Err(VmError::DatabaseInUse) => {
                 return Err(refuse(&format!("cannot change {} wal mode from within a transaction", way)));
@@ -73,27 +68,10 @@ fn change_journal_mode(
             converted => converted?,
         }
     }
-    let rollback = match JOURNAL_MODES[new] {
-        "persist" => RollbackMode::Persist,
-        "off" => RollbackMode::Off,
-        "truncate" => RollbackMode::Truncate,
-        "memory" => RollbackMode::Memory,
-        // Also beside a log, for the time when that is left.
-        _ => RollbackMode::Delete,
-    };
-    context.change_settings(database, |settings| settings.journal_mode = rollback)?;
+    // Also beside a log, for the time when that is left.
+    let rollback = rollback_mode_of(new).unwrap_or(RollbackMode::Delete);
+    context.change_settings(database, |settings| settings.pager.journal_mode = rollback)?;
     Ok(new)
-}
-
-/// The place of a mode in `JOURNAL_MODES`.
-fn place_of(mode: RollbackMode) -> usize {
-    match mode {
-        RollbackMode::Delete => 0,
-        RollbackMode::Persist => 1,
-        RollbackMode::Off => 2,
-        RollbackMode::Truncate => 3,
-        RollbackMode::Memory => 4,
-    }
 }
 
 /// `PRAGMA wal_checkpoint`: whether something was in the way, the frames of the log, and how many of them the database
@@ -125,16 +103,11 @@ fn checkpoint(
     mode: CheckpointMode,
     context: &mut TaskContext<'_>,
 ) -> Result<(bool, i64, i64), CompileFailure> {
-    match context.runner.machine.with_trees(database, |trees| trees.checkpoint(mode)) {
+    match context.runner.machine.checkpoint(database, mode) {
         Ok(Some(outcome)) => {
             Ok((outcome.is_busy, i64::from(outcome.frame_count), i64::from(outcome.backfilled)))
         }
         Ok(None) => Ok((false, -1, -1)),
-        Err(VmError::DatabaseInUse) => {
-            let mut reader = context.runner.machine.reader(database)?;
-            let is_in_the_way = reader.is_within_transaction() || has_log(reader.header()?.as_ref());
-            if is_in_the_way { Err(VmError::Locked.into()) } else { Ok((false, -1, -1)) }
-        }
         Err(error) if error.code().primary() == ResultCode::BUSY => Ok((true, -1, -1)),
         Err(error) => Err(error.into()),
     }
