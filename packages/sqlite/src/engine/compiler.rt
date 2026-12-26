@@ -13,15 +13,15 @@ use rattlebell__sqlite_schema::{
 };
 use rattlebell__sqlite_syntax::{tokens, ParseErrorKind, Text, TokenKind};
 use rattlebell__sqlite_vm::{
-    CallError, DatabaseId, HostStatement, Instruction, Program, SqlCompiler, TextSettings,
+    CallError, DatabaseId, HostStatement, Program, SchemaRead, SchemaRowUse, SqlCompiler, TextSettings,
 };
 
 use crate::core::column::Column;
 use crate::core::row_budget::RowBudget;
-use crate::engine::deep_stack::DeepStack;
+use crate::engine::deep_stack::{DeepStack, Stack, SteppedStack};
 use crate::engine::own_programs::{NestedRunner, RunProgram};
 use crate::engine::questions::{ask_once, Refusal};
-use crate::engine::schemas::{spend_schema_row, SchemaReading, Schemas, UnreadSchema};
+use crate::engine::schemas::{spend_schema_row, SchemaReading, Schemas};
 use crate::engine::state::{CompileFailure, CompilerState, HeldState, TextOrigin};
 use crate::engine::tasks::Task;
 
@@ -50,8 +50,6 @@ pub(crate) struct Compiled {
     pub(crate) needs_schemas: bool,
     /// Whether it names a database. SQLite counts an EXPLAIN as its statement there too.
     pub(crate) uses_databases: bool,
-    /// How a schema is read that it changed.
-    pub(crate) schema_reading: SchemaReading,
 }
 
 /// What a statement does.
@@ -68,6 +66,7 @@ pub(crate) enum Work {
 /// while a program runs: that can call a virtual table, whose SQL comes back here.
 pub(crate) struct Compiler {
     schemas: Schemas,
+    stepped_stack: SteppedStack,
 }
 
 impl Compiled {
@@ -106,22 +105,29 @@ impl Compiled {
 
     /// About how many bytes it takes beside its text, for the bound of the cache.
     pub(crate) fn weight(&self) -> usize {
-        let instructions = match &self.work {
-            Work::Program(program) => program.instruction_count(),
+        let program = match &self.work {
+            Work::Program(program) => program.byte_count(),
             Work::Nothing | Work::Task(_) => 0,
         };
-        let strings = self.columns.len().saturating_add(self.parameters.len());
-        let parts = size_of::<Instruction>()
-            .saturating_mul(instructions)
-            .saturating_add(size_of::<Column>().saturating_mul(strings));
-        size_of::<Compiled>().saturating_add(parts)
+        let columns = self.columns.iter().map(|column| {
+            size_of::<Column>() + column.name.len() + column.declared_type.as_ref().map_or(0, String::len)
+        });
+        let parameters = self.parameters.iter().map(|name| {
+            size_of::<Option<String>>() + name.as_ref().map_or(0, String::len)
+        });
+        columns.chain(parameters).fold(size_of::<Compiled>().saturating_add(program), usize::saturating_add)
     }
 }
 
 impl Compiler {
     /// For a connection that begins with `state`.
     pub(crate) fn new(state: CompilerState) -> Compiler {
-        Compiler { schemas: Schemas::new(state) }
+        Compiler { schemas: Schemas::new(state), stepped_stack: SteppedStack::default() }
+    }
+
+    /// What the machine is stepped on, for the schemas that a statement has read as it changes them.
+    pub(crate) fn stepped_stack(&self) -> &SteppedStack {
+        &self.stepped_stack
     }
 
     /// The schemas, with the state that they are in.
@@ -136,7 +142,7 @@ impl Compiler {
 
     /// Reads every schema that is noted as old, and the statistics of those that were read. The first failure to read
     /// a schema is the answer.
-    pub(crate) fn read_old(&self, runner: &mut dyn RunProgram) -> Result<(), UnreadSchema> {
+    pub(crate) fn read_old(&self, runner: &mut dyn RunProgram) -> Result<(), CompileFailure> {
         let read = self.schemas.read_old(runner);
         if !runner.is_within_statement() {
             // A failure behind a row would end the statement around.
@@ -161,7 +167,7 @@ impl Compiler {
         if self.schemas.has_unread(runner.is_within_statement())
             && does_rest_on_schemas(&compiled, self.schemas.is_encoding_known())
         {
-            self.read_old(runner).map_err(|unread| unread.failure)?;
+            self.read_old(runner)?;
             compiled = self.compile_once(text, origin, runner);
         }
         match compiled {
@@ -241,31 +247,31 @@ impl SqlCompiler for Compiler {
         settings: TextSettings,
         host: &mut dyn HostStatement,
     ) -> Result<Arc<Program>, CallError> {
-        let mut runner = NestedRunner { host };
-        let unread = self.read_old(&mut runner);
-        let compiled = Compiler::compile(self, sql, TextOrigin::Nested(settings), &mut runner);
-        match &judge(unread, compiled)?.work {
+        let mut runner = NestedRunner { host, stack: Stack::Unknown };
+        match &Compiler::compile(self, sql, TextOrigin::Nested(settings), &mut runner)?.work {
             Work::Program(program) => Ok(Arc::clone(program)),
             Work::Task(_) => Err(CallError::failed("a statement about the connection runs in no other statement")),
             Work::Nothing => Err(CallError::failed("the text that runs in a statement holds none")),
         }
     }
 
+    /// The whole schema is read also for the new rows alone. Where that fails, it stays noted as old.
+    fn read_schema(&self, read: SchemaRead, host: &mut dyn HostStatement) -> Result<(), CallError> {
+        let reading = match read.rows {
+            SchemaRowUse::New => SchemaReading::NewRows,
+            SchemaRowUse::All => SchemaReading::AllRows,
+        };
+        let mut read_on = |stack: Stack<'_>| {
+            let mut runner = NestedRunner { host, stack };
+            self.schemas.read_changed(read.database, reading, &mut runner)
+        };
+        let done = if read.is_nested { read_on(Stack::Unknown) } else { self.stepped_stack.run(read_on) };
+        Ok(done?)
+    }
+
     /// It keeps no program. The connection hears of the same changes behind the statement.
     fn forget_schemas(&self, databases: &[DatabaseId]) {
         self.schemas.note_old(databases.iter().copied(), SchemaReading::NewRows);
-    }
-}
-
-/// What counts of a text where a schema could not be read before it was compiled. What needs no schema goes on, and so
-/// does what breaks the grammar with its own fault.
-pub(crate) fn judge(
-    read: Result<(), UnreadSchema>,
-    compiled: Result<Arc<Compiled>, CompileFailure>,
-) -> Result<Arc<Compiled>, CompileFailure> {
-    match read {
-        Err(unread) if does_rest_on_schemas(&compiled, !unread.is_encoding_unknown) => Err(unread.failure),
-        _ => compiled,
     }
 }
 
@@ -298,7 +304,6 @@ fn compile_text(
         is_query: false,
         needs_schemas: false,
         uses_databases: false,
-        schema_reading: SchemaReading::NewRows,
     };
     let Some(statement) = prepared.statement else {
         return next.map_or(Ok(empty), |place| Err(refuse_nul(place)));
@@ -327,7 +332,6 @@ fn compile_text(
         is_query: matches!(statement.kind, BoundStatement::Select(_)),
         needs_schemas,
         uses_databases: !statement.databases.is_empty(),
-        schema_reading: schema_reading_of(&statement.kind),
         ..empty
     })
 }
@@ -400,16 +404,4 @@ fn changes_rows(statement: &PreparedStatement) -> bool {
 
 fn rests_on_schemas(statement: &PreparedStatement) -> bool {
     !statement.databases.is_empty() || matches!(statement.kind, BoundStatement::Schema(_))
-}
-
-/// How SQLite reads a schema that the statement changed. An ALTER TABLE is the one that changes a row of the schema
-/// table which is there.
-fn schema_reading_of(statement: &BoundStatement) -> SchemaReading {
-    match statement {
-        BoundStatement::Schema(plan) if plan.databases.iter().any(|change| !change.changed_rows.is_empty()) => {
-            SchemaReading::AllRows
-        }
-        BoundStatement::Transaction(action) => SchemaReading::behind(action),
-        _ => SchemaReading::NewRows,
-    }
 }
