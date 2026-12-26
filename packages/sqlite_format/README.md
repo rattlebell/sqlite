@@ -115,11 +115,11 @@ Records and their order:
   - `columns()`: the columns of the key, the first one first.
 - `KeyProbe<'a> { values, on_prefix }`: the values to search for, and how a record that has all of them orders against
   them: `Less` finds the end of such records, `Greater` their start, and `Equal` any of them.
-- `Collation`: `Binary`, `NoCase`, `RTrim`, and `Custom(Arc<dyn CollatingFunction + Send + Sync>)`. `Binary` compares
-  the bytes in the encoding of the database, the others the text as UTF-8. `Collation::compare_values(left, right,
-  encoding)` orders two values as a key column does: NULL before numbers, then texts by the collation, then blobs, with
-  a NaN as NULL.
-- `CollatingFunction`: the trait of a collation of the caller, `compare(&self, left: &[u8], right: &[u8]) -> Ordering`.
+- `Collation`: `Binary`, `NoCase`, `RTrim`, and `Custom(Arc<CollatingFunction>)`. `Binary` compares the bytes in the
+  encoding of the database, the others the text as UTF-8. `Collation::compare_values(left, right, encoding)` orders two
+  values as a key column does: NULL before numbers, then texts by the collation, then blobs, with a NaN as NULL.
+- `CollatingFunction`: a collation of the caller, `dyn Fn(&[u8], &[u8]) -> Ordering + Send + Sync`, which says how the
+  first text orders against the second.
 
 Texts, which may be damaged, so that no function refuses one:
 

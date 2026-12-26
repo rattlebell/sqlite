@@ -34,6 +34,8 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
   - `FunctionDefinition::of_sqlite` is the function of a definition that is written in the code, with its properties.
 - let a caller put its own function around a scalar one (#NN)
   - `ScalarForms::by_place` makes the form of a scalar function for each place of a schema and for a statement.
+  - `FunctionRegistry::take_built_in` takes the built-in functions for other settings and leaves those of the
+    application with their places.
 
 ## 0.2.0
 

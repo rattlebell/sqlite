@@ -29,7 +29,8 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
   - `Connection::add_function` takes a function of a row, of a group, or of a window, `add_collation` an order of texts,
     and `add_module` a module of virtual tables. `remove_function`, `remove_collation`, and `remove_module` take them
     out again. They get and give UTF-8, whatever the encoding of the database is.
-  - `Connection::set_authorizer` has a closure asked for each access of a statement as it is prepared.
+  - `Connection::set_authorizer` has a closure asked for each access of a statement as it is prepared, and for the
+    ATTACH of a VACUUM as that runs.
   - The types that these name are exported, such as `FunctionDefinition`, `Module`, `HostStatement`, and `Access`.
 - tell a program of its statements, let it end them, and count what they do (#NN)
   - `Connection::set_update_hook`, `set_commit_hook`, and `set_rollback_hook` take closures that hear of each changed

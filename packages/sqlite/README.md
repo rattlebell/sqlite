@@ -253,7 +253,8 @@ fn add_definitions(connection: &Connection) -> Result<(), Error> {
 
 These differ from SQLite:
 
-- Behind `remove_function` a built-in function of the name answers again. In SQLite it stays hidden.
+- Behind `remove_function` a built-in function of the name answers again. In SQLite it stays hidden. `match` and the
+  functions of FTS5 are none of these, and are gone then as in SQLite.
 - `BINARY` cannot be replaced, `ErrorKind::Misuse`. For a LIKE over an index of `NOCASE` the planner goes by the order
   of SQLite, so a replaced `NOCASE` has to give the letters A to Z the same places.
 - `PRAGMA collation_list` leaves out a collation that was taken out.
@@ -282,15 +283,25 @@ fn allow_reading_books(connection: &Connection) -> Result<(), Error> {
 the access, with NULL for a column that it reads. `None` asks nobody any more. What was prepared before is asked for
 again at its next run, and so is a statement whose schema changed.
 
-It is not asked about the ends of a `Transaction`, nor about what the connection reads for itself, such as a schema. The
-README of [`rattlebell__sqlite_schema`](../sqlite_schema/README.md) has the accesses that SQLite asks for otherwise.
-Three more differences are of this package:
+VACUUM asks as it runs, since it attaches a database then: for an `Action::Attach` with the name of the file behind
+`INTO`, or with an empty one.
 
+It is not asked about the ends of a `Transaction`, nor about what the connection reads for itself, such as a schema, the
+size of a table for `PRAGMA optimize`, or a whole file for the check of `Settings::checks_database`. The README of
+[`rattlebell__sqlite_schema`](../sqlite_schema/README.md) has the accesses that SQLite asks for otherwise. More
+differences are of this package:
+
+- `begin` and `savepoint` are an error too where the start of the transaction is ignored, since there is none then that
+  a guard could hold: `ErrorKind::Unauthorized` with the code 23, `SQLITE_AUTH`, and the message
+  `the authorizer left out the start of the transaction`. A `BEGIN` as SQL does nothing, as in SQLite.
+- Of a VACUUM it hears the ATTACH alone, and SQLite asks for the statements too by which it copies the database. An
+  ATTACH that is ignored refuses the VACUUM as one that is denied, where SQLite crashes.
 - What a table of `fts5` or `rtree` runs over its own tables can be asked for with each statement. SQLite prepares it
   once for a connection, and reads a node of an R-tree without a statement.
 - SQLite asks for `PRAGMA data_version` too, by which FTS5 sees that another connection wrote, and for the reads of
   `sqlite_stat1` behind an ANALYZE. Here nobody is asked for either.
-- Under an authorizer a statement that is prepared by its text is compiled each time, also where it was kept.
+- Under an authorizer no statement is taken from those that the connection keeps, so each one is compiled and heard for
+  itself, also where several have the same text.
 
 ## Hearing of a statement, and ending it
 
