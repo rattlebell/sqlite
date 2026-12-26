@@ -32,6 +32,8 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
   - `integer_argument` and `real_argument` read an argument as a number, `real_value` makes the value of a function of a
     real, and `require_length` holds a length to the limit.
   - `FunctionDefinition::of_sqlite` is the function of a definition that is written in the code, with its properties.
+- let a caller put its own function around a scalar one (#NN)
+  - `ScalarForms::by_place` makes the form of a scalar function for each place of a schema and for a statement.
 
 ## 0.2.0
 
