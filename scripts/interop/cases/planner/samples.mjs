@@ -321,9 +321,58 @@ const damagedStatements = [
   ...listSearches.slice(0, 20),
 ];
 
-const createSampleCases = (firstSeed, topics) => createPlannerCases(firstSeed, topics, openSamplingSession);
+// Records that SQLite can take for another value than the one that a reader of sound records finds in them. Every
+// sample of tb gets the same one and stands for 900 rows, so what it counts for decides between tb and tc.
+const misleadingRecords = [
+  { name: 'the type of 0 in two bytes', record: '0480080105' },
+  { name: 'the type of 1 in two bytes', record: '0480090105' },
+  { name: 'the type of NULL in two bytes', record: '0480000105' },
+  { name: 'the type of a text in two bytes', record: '04800f017805' },
+  { name: 'the reserved type 10', record: '030a0109' },
+  { name: 'the reserved type 11', record: '030b0109' },
+];
 
-export const plannerSampleCases = createSampleCases(91000, [
+const misledSearches = ['0', '1', 'NULL', "''", "'x'", "x''", '0.5'].flatMap((value) => [
+  `SELECT a FROM t WHERE b IS ${value} AND c = 1`,
+  `SELECT a FROM t WHERE b < ${value} AND c = 1`,
+  `SELECT a FROM t WHERE b >= ${value} AND c = 1`,
+]);
+
+// The same behind a first column: of a sample of tpqr where the search knows no value of p, and of one of trq where it
+// knows that of r.
+const laterDamages = [
+  { name: 'the reserved type 10', sql: ["UPDATE sqlite_stat4 SET sample = x'05080a000109' WHERE idx = 'tpqr'"] },
+  { name: 'the reserved type 11', sql: ["UPDATE sqlite_stat4 SET sample = x'05080b000109' WHERE idx = 'tpqr'"] },
+  { name: 'a reserved type before it', sql: [
+    "UPDATE sqlite_stat4 SET sample = x'050a0100010709' WHERE idx = 'tpqr' AND rowid % 2",
+    "UPDATE sqlite_stat4 SET sample = x'050b0100016409' WHERE idx = 'tpqr' AND rowid % 3 = 0",
+  ] },
+  { name: 'the type of a text in two bytes before it', sql: [
+    "UPDATE sqlite_stat4 SET sample = x'05800f0101780705', neq = '1200 1100 1', nlt = '0 0 0' WHERE idx = 'trq'",
+  ] },
+];
+
+// Nine in ten rows have the value 0 in b, so the samples show a guess about it to be wrong and all ways are weighed
+// twice. Each time the OR needs more than half of what a FROM may look at for the sides of its ORs.
+const wideSetup = [
+  'CREATE TABLE t(a INTEGER PRIMARY KEY, b INT, c INT, d INT, e INT, f INT)',
+  fillByPlace('t', 20000, (i) => [i, i % 10 === 0 ? i % 97 : 0, i % 7, i * 7 % 50, i % 1000, i % 900]),
+  'CREATE INDEX tb ON t(b)',
+  'CREATE INDEX te ON t(e)',
+  'CREATE INDEX tf ON t(f)',
+  'ANALYZE',
+];
+
+const joinNumbered = (count, separator, write) => Array.from({ length: count }, (_, i) => write(i)).join(separator);
+
+const wideAlternatives = [[300, 600], [180, 802]].map(([sideCount, termCount]) => {
+  const sides = joinNumbered(sideCount, ' OR ', (i) => `${i % 2 === 0 ? 'f' : 'e'} = ${i + 1}`);
+  const others = joinNumbered(termCount, ' AND ', (i) => `c <> -${i + 1}`);
+
+  return `SELECT a FROM t WHERE (${sides}) AND b = 0 AND ${others} ORDER BY d`;
+});
+
+const topics = [
   { name: 'samples: frequent and rare values', setup: skewedSetup, statements: equalities },
   { name: 'samples: IN with frequent and rare values', setup: skewedSetup, statements: listSearches },
   { name: 'samples: ranges', setup: skewedSetup, statements: ranges },
@@ -342,4 +391,20 @@ export const plannerSampleCases = createSampleCases(91000, [
     setup: [...skewedSetup, ...sql],
     statements: damagedStatements,
   })),
-]);
+  ...misleadingRecords.map(({ name, record }) => ({
+    name: `samples: a broken one with ${name}`,
+    setup: [
+      ...skewedSetup,
+      `UPDATE sqlite_stat4 SET sample = x'${record}', neq = '900 1', nlt = '0 0', ndlt = '0 0' WHERE idx = 'tb'`,
+    ],
+    statements: misledSearches,
+  })),
+  ...laterDamages.map(({ name, sql }) => ({
+    name: `samples: broken ones of a later column with ${name}`,
+    setup: [...laterSetup, ...sql],
+    statements: laterSearches,
+  })),
+  { name: 'samples: an OR of many sides that is weighed twice', setup: wideSetup, statements: wideAlternatives },
+];
+
+export const plannerSampleCases = createPlannerCases(topics, openSamplingSession);

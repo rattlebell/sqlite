@@ -2,11 +2,12 @@ import { buildEdgeValues, collations, encodeText, pickOperand } from '../values.
 import { writeWord } from './expressions.mjs';
 import { writeConflictClause } from './sql-parts.mjs';
 
-// A table made from a seed: { name, keys, conflictTargets, columns, indexes, setup, isStrict }. keys holds each name by
-// which a statement reaches the rowid or the first column of the key, in the order of which the rows stand.
-// conflictTargets holds what ON CONFLICT names each unique key by. setup holds the statements by which sqlite3 makes and
-// fills it. A column is { name, type, isRowid, isGenerated }, and an index of CREATE INDEX { name, values, filter,
-// isUnique }, with what its key holds and which rows it has, or null for all.
+// A table made from a seed: { name, keys, conflictTargets, columns, indexes, setup, isStrict, hasSamples }. keys holds
+// each name by which a statement reaches the rowid or the first column of the key, in the order of which the rows
+// stand. conflictTargets holds what ON CONFLICT names each unique key by. setup holds the statements by which sqlite3
+// makes and fills it. hasSamples is whether plans over it go by the samples of its indexes. A column is { name, type,
+// isRowid, isGenerated }, and an index of CREATE INDEX { name, values, filter, isUnique }, with what its key holds and
+// which rows it has, or null for all.
 
 const columnNames = ['a', 'b', 'c', '"d e"', 'f'];
 const types = ['', '', 'INTEGER', 'INT', 'TEXT', 'VARCHAR(10)', 'REAL', 'NUMERIC', 'BLOB', 'ANY'];
@@ -334,7 +335,9 @@ const sampleDamages = [
   () => 'DELETE FROM sqlite_stat1',
 ];
 
-// The same with the samples that an ANALYZE of the sampling sqlite3 writes, which the package does not write.
+// What makes the samples of a database: { setup, analysis } as of buildStatistics. An ANALYZE of the sampling sqlite3
+// writes them, which the package never does, so analysis is empty. Up to repeatedCount rows of each table stand there
+// many times.
 const buildSamples = (random, tables, repeatedCount = 2) =>
 {
   const repeated = tables.flatMap((table) =>

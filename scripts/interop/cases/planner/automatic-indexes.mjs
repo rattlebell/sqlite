@@ -294,4 +294,4 @@ const topics = [
   keys, conditions, forms, ...held, keyed, wide, programs, failing, settings, leftover,
 ];
 
-export const plannerAutomaticIndexCases = createPlannerCases(92000, topics);
+export const plannerAutomaticIndexCases = createPlannerCases(topics);

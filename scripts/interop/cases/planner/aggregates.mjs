@@ -494,7 +494,7 @@ const waysToGroups = wayConditions.flatMap((condition) => [
   `SELECT q, r, v, count(*) FROM s GROUP BY q, r, v HAVING ${condition}`,
 ]);
 
-export const plannerAggregateCases = createPlannerCases(84100, [
+export const plannerAggregateCases = createPlannerCases([
   { name: 'functions over all rows', statements: functions, setup: setup },
   { name: 'functions that take the rows in an order', statements: orderedFunctions, setup: setup },
   { name: 'columns beside functions', statements: bareColumns, setup: setup },

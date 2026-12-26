@@ -161,7 +161,7 @@ export const plannerExpressionCases = [
     name: `planner: expressions over pairs of values, ${encoding}`,
     run: (bench) => compareStatements(bench, pairs, { encoding: encoding, setup: buildPairs(encoding) }),
   })),
-  ...createPlannerCases(83000, [
+  ...createPlannerCases([
     { name: 'faults in expressions', setup: tables, statements: faults },
     { name: 'stored and generated columns', setup: tables, statements: stored },
   ]),

@@ -6,11 +6,8 @@
 
 use std::cmp::Ordering;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
-use std::mem::discriminant;
 
-use rattlebell__sqlite_format::{
-    encode_record, read_content, KeyOrder, KeyProbe, RecordReader, SchemaFormat, ValueRef, Varint,
-};
+use rattlebell__sqlite_format::{read_damaged_value, KeyOrder, ValueRef};
 
 use crate::cost::figures::read_counts;
 
@@ -20,17 +17,11 @@ const MOST_SAMPLES: usize = 1_000;
 /// The most bytes that the samples of one index take.
 const MOST_BYTES: usize = 4 << 20;
 
-/// The zeros behind a record, from which SQLite reads the rest of a number that the end of the record cuts.
-const PADDING: [u8; 8] = [0; 8];
-
-/// The record that SQLite takes an empty sample for: one NULL.
-const RECORD_OF_NULL: [u8; 2] = [2, 0];
-
 /// One entry of an index. The counts are those of the first column, of the first two together, and so on, and stand for
 /// 0 where the table has none. `IndexSample` in `sqliteInt.h`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Sample {
-    /// With `PADDING` behind it.
+    /// Whatever stands in the table, which can be no record at all.
     record: Vec<u8>,
     /// How many entries are the same, `neq`.
     alike: Vec<u64>,
@@ -46,7 +37,7 @@ pub(crate) struct Sample {
 pub(crate) struct IndexSamples {
     all: Vec<Sample>,
     /// How many entries the index has. `nRowEst0` in `sqliteInt.h`.
-    pub(crate) entry_count: u64,
+    entry_count: u64,
     /// About how many entries are the same in the first column, in the first two, and so on, where no sample is. There
     /// is one for each column that the samples count for. `aAvgEq` in `sqliteInt.h`.
     average_alike: Vec<u64>,
@@ -74,75 +65,12 @@ impl Sample {
     /// That of a row of `sqlite_stat4`: its record, and the texts `neq`, `nlt`, and `ndlt`, which count for the first
     /// `column_count` columns.
     pub(crate) fn read(record: &[u8], counts: [&[u8]; 3], column_count: usize) -> Sample {
-        let record = if record.is_empty() { &RECORD_OF_NULL } else { record };
         let [alike, before, distinct_before] = counts.map(|text| read_counts(text, column_count).0);
-        Sample { record: [record, &PADDING].concat(), alike, before, distinct_before }
-    }
-
-    fn record(&self) -> &[u8] {
-        let length = self.record.len().saturating_sub(PADDING.len());
-        self.record.get(..length).unwrap_or_default()
+        Sample { record: record.to_vec(), alike, before, distinct_before }
     }
 
     fn byte_count(&self) -> usize {
         self.record.len() + 8 * (self.alike.len() + self.before.len() + self.distinct_before.len())
-    }
-
-    /// How the first columns of the sample order against as many values. `sqlite3VdbeRecordCompareWithSkip` in
-    /// `vdbeaux.c`.
-    fn compare(&self, order: &KeyOrder, values: &[ValueRef<'_>]) -> Ordering {
-        let compare = |record: &[u8], values: &[ValueRef<'_>]| {
-            order.compare_record(record, &KeyProbe { values, on_prefix: Ordering::Equal })
-        };
-        compare(self.record(), values).unwrap_or_else(|_| {
-            // From a fault on it counts as equal.
-            let readable = self.readable_values(values);
-            let record = encode_record(&readable, SchemaFormat::NEWEST);
-            compare(&record, values.get(..readable.len()).unwrap_or(values)).unwrap_or(Ordering::Equal)
-        })
-    }
-
-    /// What SQLite reads of a broken record to compare it with `values`, up to a fault that ends that: a type can go on
-    /// in the content, a number that is cut goes on with zeros, and of a text or a blob that is cut only the type
-    /// counts, so that it ends the comparison with a value of the same type.
-    fn readable_values(&self, values: &[ValueRef<'_>]) -> Vec<ValueRef<'_>> {
-        let mut readable = Vec::new();
-        let Some(header) = Varint::read(&self.record) else { return readable };
-        let Ok(header_length) = usize::try_from(header.value) else { return readable };
-        let mut type_start = header.length;
-        let mut content = self.record().get(header_length..);
-        for wanted in values {
-            // SQLite looks at the first type also where the header ends before it.
-            let is_past_header = type_start >= header_length && !readable.is_empty();
-            let Some(left) = content.filter(|_| !is_past_header) else { break };
-            let Some(serial_type) = self.record.get(type_start..).and_then(Varint::read) else { break };
-            type_start += serial_type.length;
-            // SQLite keeps 32 bits of a type, and of a larger one the largest that they hold.
-            let kind = serial_type.value.min(u64::from(u32::MAX));
-            let cut_text = if kind % 2 == 0 { ValueRef::Blob(&[]) } else { ValueRef::Text(&[]) };
-            let value = match (read_content(kind, left), kind) {
-                (Ok((value, rest)), _) => {
-                    content = Some(rest);
-                    value
-                }
-                // SQLite takes the first reserved type for a NULL, and the second one for more than each number.
-                (Err(_), 10) => ValueRef::Null,
-                (Err(_), 11) => ValueRef::Text(&[]),
-                (Err(_), 12..) if discriminant(&cut_text) == discriminant(wanted) => break,
-                (Err(_), 12..) => {
-                    content = None;
-                    cut_text
-                }
-                (Err(_), _) => {
-                    content = None;
-                    let padded = self.record.get(self.record().len() - left.len()..).unwrap_or_default();
-                    let Ok((number, _)) = read_content(kind, padded) else { break };
-                    number
-                }
-            };
-            readable.push(value);
-        }
-        readable
     }
 }
 
@@ -188,9 +116,10 @@ impl IndexSamples {
             let (sampled, sampled_rows) = different.fold((0_i64, 0_u64), |(values, rows), (sample, _)| {
                 (values + 100, rows.wrapping_add(count_of(&sample.alike, column)))
             });
-            let others = (distinct as i64).saturating_sub(sampled);
-            let has_others = others > 0 && sampled_rows < rows;
-            let average = if has_others { (rows - sampled_rows).wrapping_mul(100) / others as u64 } else { 0 };
+            let unsampled_values = (distinct as i64).saturating_sub(sampled);
+            let unsampled_rows = rows.saturating_sub(sampled_rows);
+            let has_unsampled = unsampled_values > 0 && unsampled_rows > 0;
+            let average = if has_unsampled { unsampled_rows.wrapping_mul(100) / unsampled_values as u64 } else { 0 };
             average_alike.push(average.max(1));
             entry_count = rows;
         }
@@ -209,15 +138,15 @@ impl IndexSamples {
         self.all.len()
     }
 
-    /// What the samples hold in one column, up to the first one whose record is at fault. `sqlite3Stat4Column` in
-    /// `vdbemem.c`.
+    /// What the samples hold in one column, up to the first one whose record does not tell. `whereRangeSkipScanEst` in
+    /// `where.c`.
     pub(crate) fn column(&self, column: usize) -> impl Iterator<Item = ValueRef<'_>> {
-        self.all.iter().map_while(move |sample| RecordReader::new(sample.record()).nth(column)?.ok())
+        self.all.iter().map_while(move |sample| read_damaged_value(&sample.record, column))
     }
 
-    /// Where the entries stand that begin with some values, at least one, in the order that the index has. SQLite looks
-    /// among the samples and among their beginnings, for it knows how many entries each of them has too.
-    /// `whereKeyStats` in `where.c`.
+    /// Where the entries stand that begin with some values, in the order that the index has. No values mean all of
+    /// them. SQLite looks among the samples and among their beginnings, for it knows how many entries each of them has
+    /// too. `whereKeyStats` in `where.c`.
     pub(crate) fn place_of(&self, order: &KeyOrder, values: &[ValueRef<'_>], share: GapShare) -> KeyPlace {
         let column_count = values.len().min(self.average_alike.len());
         let Some(last_column) = column_count.checked_sub(1) else {
@@ -234,7 +163,7 @@ impl IndexSamples {
             let column = self.last_compared(place, tested % column_count, last_column);
             let before = count_of(&sample.before, column);
             let alike = count_of(&sample.alike, column);
-            match sample.compare(order, values.get(..=column).unwrap_or(values)) {
+            match order.compare_damaged_record(&sample.record, values.get(..=column).unwrap_or(values)) {
                 Ordering::Less => {
                     entries_below = before.wrapping_add(alike);
                     low = tested + 1;

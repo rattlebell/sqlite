@@ -168,11 +168,13 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - answer what a planner asks of groups, entries, and statistics (#44)
   - `SchemaRow::is_kind` answers whether a row stands for a table, an index, a view, or a trigger, and `kind_word` gives
     the word that the column `type` holds for each.
-  - `Index::entry_terms` gives what an entry holds, `SortOrder::has_nulls_apart` says whether the nulls stand on the
-    other side than the direction puts them on, and `DatabaseSchema::statistics_query` is the statement that reads what
-    ANALYZE left in `sqlite_stat1`.
+  - `Index::entry_terms` gives what an entry holds, and `SortOrder::has_nulls_apart` says whether the nulls stand on the
+    other side than the direction puts them on.
   - `BoundExpression::collated`, which puts a COLLATE around an expression, and `is_collated`, whether one stands there,
     are public, and `without_collations` gives what stands behind every COLLATE around one.
+- plan by the samples of sqlite_stat4 (#66)
+  - `DatabaseSchema::statistics_queries` gives the statements that read what ANALYZE left, one for each of
+    `sqlite_stat1` and `sqlite_stat4` that is there.
 
 ### Fixes
 

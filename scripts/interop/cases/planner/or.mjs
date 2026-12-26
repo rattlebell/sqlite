@@ -329,7 +329,7 @@ const aliasStatements = [
   'SELECT * FROM p LEFT JOIN q ON p.a = q.x AND p.a = 1 OR q.y = p.b AND 1',
 ];
 
-export const plannerOrCases = createPlannerCases(90000, [
+export const plannerOrCases = createPlannerCases([
   { name: 'an OR in a query', setup: setup, statements: [...queries, ...hints] },
   { name: 'an OR over a table WITHOUT ROWID', setup: setup, statements: withoutRowid },
   {

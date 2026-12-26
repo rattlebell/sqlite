@@ -847,4 +847,4 @@ const topics = [
   markedBounds,
 ];
 
-export const plannerJoinCases = createPlannerCases(83700, topics);
+export const plannerJoinCases = createPlannerCases(topics);

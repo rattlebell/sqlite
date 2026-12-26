@@ -207,7 +207,7 @@ const twoPassStatements = [1, 2, 3, 4, 9].flatMap((limit) => ['ASC', 'DESC'].fla
 const withParameters = (statements) =>
   statements.map(([sql, parameters]) => ({ sql: encodeStatement(sql), parameters: encodeStatements(parameters) }));
 
-export const plannerLikeCases = createPlannerCases(89000, [
+export const plannerLikeCases = createPlannerCases([
   { name: 'a LIKE with each beginning', setup: setUp(''), statements: encodeStatements(likes) },
   { name: 'a GLOB with each beginning', setup: setUp(''), statements: encodeStatements(globs) },
   { name: 'a LIKE beside other conditions', setup: setUp(''), statements: further },

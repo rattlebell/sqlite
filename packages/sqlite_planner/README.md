@@ -244,7 +244,8 @@ but rows without ORDER BY can come in another order:
 
 - Each side of an OR that is searched by an index of its own is searched and written with every condition around the OR.
   The ORs of one FROM look at 1,000,000 conditions at most for that, four times at each one around a side, and an OR
-  past that is not searched so.
+  past that is not searched so. Where samples show a guess to be wrong, all ways are weighed a second time, once, with
+  the whole bound again.
 - ORs inside of each other are taken apart 100 levels deep.
 - From two sides that compare the same value, such as `(a = 1 AND b = 2) OR (a > 1 AND b = 3)`, SQLite takes what holds
   for both. Here 1,000 pairs of comparisons are looked at for one OR.
@@ -258,9 +259,12 @@ but rows without ORDER BY can come in another order:
 - **The samples of `sqlite_stat4`** decide here wherever they are there. The `sqlite3` of sqlite.org does not read them,
   so over such a database this package plans as a build with `SQLITE_ENABLE_STAT4` does. That build also calls a
   function of constants while it plans, as in `x = abs(-5)`, to look for its value among the samples, and ends the
-  statement there if the call fails. Here such a value counts as one that is not known, so another way to the rows can
-  be chosen. An index whose samples stand under two names, its own and that of its table WITHOUT ROWID, has all of them
-  here, and in SQLite as many as the first name has. No ANALYZE writes such rows.
+  statement there if the call fails. This package calls no function while it plans, on purpose: a call can fail, take
+  long, and have effects, and it needs the connection and the `FunctionContext`, which only a running program has. So a
+  plan rests on the statement, the schema, the statistics, and the bound values alone. What a function would give
+  counts as a value that is not known, so another way to the rows can be chosen. An index whose samples stand under two
+  names, its own and that of its table WITHOUT ROWID, has all of them here, and in SQLite as many as the first name has.
+  No ANALYZE writes such rows.
 - **A virtual column of the type ANY.** SQLite ends some queries over an index with such a column of a STRICT table by
   `internal query planner error`. This package answers them, and also those over a partial index whose filter compares
   rows, such as `WHERE (a, b) = (1, 2)`, where SQLite fails in the same way if the index lacks one of the columns.

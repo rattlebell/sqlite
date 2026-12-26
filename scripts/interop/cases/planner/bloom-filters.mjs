@@ -335,4 +335,4 @@ const topics = [
   keys, rowids, ...counted, ...stars, mixed, special, skipping, failing, programs,
 ];
 
-export const plannerBloomFilterCases = createPlannerCases(93000, topics);
+export const plannerBloomFilterCases = createPlannerCases(topics);
