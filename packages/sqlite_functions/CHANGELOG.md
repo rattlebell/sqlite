@@ -14,6 +14,10 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
     them.
 - let a function run statements (#49)
   - `Implementation` has the new variant `Hosted`, for which a `match` over it needs an arm.
+- know the functions that SQLite has for itself alone (#87)
+  - `LookupError` has the new variant `Internal`, for which a `match` over it needs an arm: `FunctionRegistry::find`
+    answers it for a call such as `sqlite_fail(a, b)`, which was `Unknown`. With another number of arguments such a call
+    is `WrongArgumentCount`.
 
 ### Features
 
