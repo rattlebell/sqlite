@@ -108,6 +108,49 @@ and no statement of this one drops the table. Take it to its end or drop it.
 A schema that changes, also by another connection, is no matter: a run compiles its statement anew. The columns of a
 `Rows` are those of its run.
 
+### Large values in parts
+
+`open_blob` opens one text or blob of a table, and a `Blob` reads and writes parts of it without the whole in memory.
+Its length stays, so make a new value as long as it shall be with `zeroblob`, and then write it:
+
+```rust
+/// Stores the cover of a book, of `length` bytes in all, piece by piece.
+fn store_cover(
+    connection: &Connection,
+    title: &str,
+    length: i64,
+    pieces: impl Iterator<Item = Vec<u8>>,
+) -> Result<(), Error> {
+    connection.execute("INSERT INTO cover (title, image) VALUES (?, zeroblob(?))", (title, length))?;
+    let rowid = connection.last_insert_rowid()?;
+    let place = BlobPlace { database: "main", table: "cover", column: "image", rowid };
+    let mut image = connection.open_blob(place, BlobAccess::ReadWrite)?;
+    let mut offset = 0;
+    for piece in pieces {
+        image.write_at(offset, &piece)?;
+        offset += piece.len() as u64;
+    }
+    image.close()
+}
+```
+
+- **The bytes are those of the file**, so a text is in the encoding of the database, and nobody looks whether a write
+  leaves a valid one.
+- **A part costs its own pages.** The first way to a part goes along the pages before it, since each names the next, and
+  the blob knows these from then on. A write goes in place. Bytes past the end are an error and change nothing.
+- **It is a stream too**, by `Read`, `Write`, and `Seek` of `std::io`, which ends where the value does.
+- **What it opens:** a table with rowids and without a generated column, and to be written only a column that no index
+  uses, and no foreign key while `Flag::ForeignKeys` is on. No CHECK, no trigger, no counter, and no authorizer hears of
+  it, so keep the names of the place from a stranger.
+- **A change of its row ends it**, whichever column that writes, and so do a DELETE of the row and a rollback. Each call
+  is `ErrorKind::Aborted` from then on. Other rows and other blobs may change, and `move_to` goes on to another row.
+- **It holds a transaction open** as a `Rows` does. While one that writes is there, `COMMIT`, `SAVEPOINT`, and `RELEASE`
+  are `ErrorKind::Busy`; one that reads leaves them alone. Beside either, `DETACH` of its database, `VACUUM`, and `DROP
+  TABLE` are refused, and on a table that is written also `CREATE INDEX`, `ADD COLUMN`, and `DROP COLUMN`. Other changes
+  of the schema leave it open, unless they write its row anew.
+- **Outside of a transaction `close` commits the writes** and tells where that fails. A drop does the same, and a
+  failure is lost.
+
 ## Transactions
 
 `begin` borrows the connection exclusively and gives a `Transaction`, which stands for the connection until it ends:
@@ -360,7 +403,9 @@ These differ from the library of SQLite:
 | a NUL in a text                          | an error                          | the end of the text              |
 | a PRAGMA                                 | acts when it runs                 | often when it is prepared        |
 | `execute` of what changes no rows        | 0                                 | the count of the one before      |
-| a rollback beside a statement that reads | ends it                           | only with a change of the schema |
+| a rollback beside a statement that reads | ends it, also a `Blob`            | only with a change of the schema |
+| `move_to` of a `Blob` in a new schema    | looks its names up again          | keeps the place of the column    |
+| a length asked of a `Blob` that ended    | 0 behind a rollback at once       | 0 once `move_to` failed          |
 | a transaction that writes two databases  | an error                          | commits both                     |
 | a URI behind ATTACH                      | a path, until a setting is on     | as the open of the main one says |
 | `last_insert_rowid()` behind a VACUUM    | stays                             | counts views and triggers in     |
@@ -435,7 +480,7 @@ fewer instructions, or run such work in a process that you can end.
 | Type                                                    | To another thread | Shared by threads |
 | ------------------------------------------------------- | ----------------- | ----------------- |
 | `Connection`                                            | yes               | no                |
-| `Statement`, `Rows`, `Transaction`                      | no                | no                |
+| `Statement`, `Rows`, `Transaction`, `Blob`              | no                | no                |
 | `Row`, `Value`, `Column`, `Error`, `Settings`, `Limits` | yes               | yes               |
 
 A connection is `Send`, also in the middle of a transaction that SQL began, and not `Sync`: every call, also one that
@@ -547,6 +592,8 @@ These calls of the C library have no sense here:
   `is_read_only(database)`. All of them answer a `Result`, since each can be called from within another.
 - `Connection` takes what a program adds by `add_function`, `add_collation`, `add_module`, a `remove_…` for each, and
   `set_authorizer`. `FunctionDefinition`, `Module`, `Access`, and what they name come from the packages below.
+- `Connection::open_blob` gives the `Blob` of a `BlobPlace` with a `BlobAccess`, which has `length`, `read_at`,
+  `write_at`, `move_to`, and `close`.
 - `Row`, `Column`, `FromValue`, `Parameters`, and `Named` carry the values.
 - `Settings`, `DatabasePlace`, `JournalMode`, `Flags`, `Flag`, and `Limits` say how a database is opened.
 - `Error`, `ErrorKind`, and `ColumnFault` say what went wrong.
@@ -556,7 +603,7 @@ The types of the packages below that these name are here too, such as `Value`, `
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `Row`, `ParameterList`, and `Named` hold
 values, which can be a real; `Settings` holds a time zone and a file system; and `Connection`, `Statement`, `Rows`,
-`Transaction`, and `CommitError` stand for an open database.
+`Blob`, `Transaction`, and `CommitError` stand for an open database.
 
 ## License
 

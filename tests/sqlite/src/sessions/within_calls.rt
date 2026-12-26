@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rattlebell__sqlite::{
-    ArgumentCount, Authorization, Connection, ErrorKind, Flag, FunctionDefinition, Limits, MemoryVfs, Rows, Value,
+    ArgumentCount, Authorization, Blob, BlobAccess, BlobPlace, Connection, ErrorKind, Flag, FunctionDefinition, Limits,
+    MemoryVfs, Rows, Value,
 };
 use sqlite_test_support::watched_vfs::WatchedVfs;
 use sqlite_vm_tests::shelf::Shelf;
@@ -18,6 +19,12 @@ use crate::support::{connect, failure, rows, settings_over, shown_row};
 struct Shared {
     connection: Connection,
     stream: Cell<Option<Rows<'static>>>,
+    blob: Cell<Option<Blob<'static>>>,
+}
+
+/// The first row of the table that is there.
+fn first_row() -> BlobPlace<'static> {
+    BlobPlace { database: "main", table: "t", column: "a", rowid: 1 }
 }
 
 // The slot that `thread_local!` declares its key over, since the key itself is a constant that the verified build does
@@ -31,6 +38,7 @@ pub fn run() {
     a_function_reaches_no_connection();
     a_stream_that_is_dropped_there_ends_with_the_next_call();
     a_stream_that_goes_on_there_ends();
+    a_blob_is_out_of_reach_there();
     a_script_runs_where_no_thread_local_is_set();
 }
 
@@ -41,7 +49,8 @@ fn shared_connection() -> (&'static Shared, WatchedVfs, MemoryVfs) {
     let watched = WatchedVfs::new(files.clone());
     let connection = Connection::open_with(settings_over(Arc::new(watched.clone()))).unwrap();
     rows(&connection, "SELECT a FROM t");
-    let shared: &'static Shared = Box::leak(Box::new(Shared { connection, stream: Cell::new(None) }));
+    let (stream, blob) = (Cell::new(None), Cell::new(None));
+    let shared: &'static Shared = Box::leak(Box::new(Shared { connection, stream, blob }));
     SharedSlot::access(Some(shared));
     (shared, watched, files)
 }
@@ -96,6 +105,7 @@ fn every_call_is_refused() {
             connection.add_module(Shelf::new(1, Vec::new())).err(),
             connection.remove_module("shelf").err(),
             connection.set_authorizer(Some(Box::new(|_| Authorization::Deny))).err(),
+            connection.open_blob(first_row(),BlobAccess::Read).err(),
         ];
         for error in answers {
             let error = error.unwrap();
@@ -124,7 +134,7 @@ fn a_function_reaches_no_connection() {
 }
 
 fn a_stream_that_is_dropped_there_ends_with_the_next_call() {
-    let (Shared { connection, stream: held }, watched, files) = shared_connection();
+    let (Shared { connection, stream: held, .. }, watched, files) = shared_connection();
     let other = connect(&files);
     // The query has to call the file system in the middle, and a stream of the same database would keep its lock.
     connection.execute("CREATE TEMP TABLE held(a)", ()).unwrap();
@@ -144,7 +154,7 @@ fn a_stream_that_is_dropped_there_ends_with_the_next_call() {
 }
 
 fn a_stream_that_goes_on_there_ends() {
-    let (Shared { connection, stream: held }, watched, _) = shared_connection();
+    let (Shared { connection, stream: held, .. }, watched, _) = shared_connection();
     connection.execute("CREATE TEMP TABLE held(a)", ()).unwrap();
     held.set(Some(connection.stream("SELECT a FROM t", ()).unwrap()));
     watched.interrupt(vec![(
@@ -163,6 +173,60 @@ fn a_stream_that_goes_on_there_ends() {
     // It does not go on behind the error, now that it could.
     let mut stream = held.take().unwrap();
     assert!(stream.next().is_none());
+}
+
+/// Every call on it is refused and leaves it as it was, and one that is dropped there is closed by the next call.
+fn a_blob_is_out_of_reach_there() {
+    let (Shared { connection, blob: held, .. }, watched, files) = shared_connection();
+    connection.run_script("CREATE TEMP TABLE held(a); UPDATE t SET a = 'first' WHERE a = 1").unwrap();
+    let mut blob = connection.open_blob(first_row(),BlobAccess::ReadWrite).unwrap();
+    blob.write_at(0, b"F").unwrap();
+    held.set(Some(blob));
+    watched.interrupt(vec![(
+        1,
+        Box::new(|| {
+            let held = &find_shared().unwrap().blob;
+            let mut blob = held.take().unwrap();
+            let answers = [
+                blob.length().err(),
+                blob.read_at(0, &mut [0]).err(),
+                blob.write_at(0, b"x").err(),
+                blob.move_to(2).err(),
+            ];
+            assert!(answers.into_iter().all(|error| error.unwrap().kind() == ErrorKind::Misuse));
+            held.set(Some(blob));
+        }),
+    )]);
+    connection.execute("INSERT INTO held VALUES(zeroblob(5000000))", ()).unwrap();
+    let blob = held.take().unwrap();
+    let mut bytes = [0; 5];
+    blob.read_at(0, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"First");
+
+    held.set(Some(blob));
+    let other = connect(&files);
+    for closes in [false, true] {
+        watched.interrupt(vec![(
+            1,
+            Box::new(move || {
+                let blob = find_shared().unwrap().blob.take().unwrap();
+                if closes {
+                    assert_eq!(failure(blob.close()).0, ErrorKind::Misuse);
+                } else {
+                    drop(blob);
+                }
+            }),
+        )]);
+        connection.execute("INSERT INTO held VALUES(zeroblob(5000000))", ()).unwrap();
+        // It stands on its row until the engine is free.
+        assert!(held.take().is_none());
+        assert_eq!(failure(other.execute("DELETE FROM t", ())).0, ErrorKind::Busy);
+        connection.changes().unwrap();
+        assert_eq!(rows(&other, "SELECT a FROM t WHERE rowid = 1"), ["First"]);
+        assert_eq!(other.execute("UPDATE t SET a = 'First'", ()), Ok(3));
+        held.set(Some(connection.open_blob(first_row(),BlobAccess::ReadWrite).unwrap()));
+    }
+    held.set(None);
 }
 
 fn a_script_runs_where_no_thread_local_is_set() {
