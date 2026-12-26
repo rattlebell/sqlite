@@ -3,15 +3,17 @@
 //! The PRAGMAs that this version does and what each of them does, and the names of the others. `sqlite3Pragma` in
 //! `pragma.c`.
 
+use std::sync::Arc;
+
 use rattlebell__sqlite_format::Value;
-use rattlebell__sqlite_schema::{read_schema_pragma, Catalog, Environment, SchemaPragma};
+use rattlebell__sqlite_schema::{read_schema_pragma, Catalog, DatabaseSchema, Environment, SchemaPragma};
 use rattlebell__sqlite_syntax::Text;
-use rattlebell__sqlite_vm::{DatabaseId, Machine};
+use rattlebell__sqlite_vm::{CallError, DatabaseId, Machine, VmError};
 
 use crate::core::column::Column;
 use crate::core::pragma_values::parse_boolean;
-use crate::engine::own_programs::OwnRunner;
-use crate::engine::questions::Refusal;
+use crate::engine::own_programs::{opening_program, OwnRunner};
+use crate::engine::questions::{Refusal, MAX_READINGS};
 use crate::engine::schemas::{SchemaReading, Schemas};
 use crate::engine::state::{set_flag, CompileFailure, CompilerState, TextOrigin};
 use crate::engine::tasks::TaskAnswer;
@@ -154,50 +156,71 @@ impl PragmaCall {
         environment: &Environment,
     ) -> Result<bool, CompileFailure> {
         let Some(Pragma { work: PragmaWork::Schema(pragma), .. }) = self.pragma else { return Ok(false) };
-        self.opens_database(pragma, &state.catalog, || {
-            Ok(!read_schema_pragma(pragma, self.database, self.value.as_ref(), &state.catalog, environment)?.is_empty())
-        })
+        let rows = read_schema_pragma(pragma, self.database, self.value.as_ref(), &state.catalog, environment)?;
+        Ok(!self.opened_databases(pragma, &state.catalog, !rows.is_empty()).is_empty())
     }
 
-    /// Whether SQLite opens a database for a PRAGMA of the schema: at once, or once it found what the PRAGMA asks for,
-    /// which `has_rows` tells of some. The calls of `sqlite3CodeVerifySchema` in `pragma.c`.
-    fn opens_database(
+    /// The schemas of the databases that SQLite opens for a PRAGMA of the schema: at once, or once it found what the
+    /// PRAGMA asks for, which it did of some where they have rows. The calls of `sqlite3CodeVerifySchema` in `pragma.c`.
+    fn opened_databases<'c>(
         &self,
         pragma: SchemaPragma,
-        catalog: &Catalog,
-        has_rows: impl FnOnce() -> Result<bool, CompileFailure>,
-    ) -> Result<bool, CompileFailure> {
-        match (pragma, &self.value) {
-            (SchemaPragma::TableList, _) => Ok(true),
-            (_, None) => Ok(false),
-            (SchemaPragma::TableInfo | SchemaPragma::TableExtendedInfo, Some(_)) => Ok(true),
-            // A table without an index has no row and counts.
-            (SchemaPragma::IndexList, Some(name)) => {
-                let asked = self.database.and_then(|database| catalog.schema(database));
-                Ok(catalog.find_relation(asked.map(|schema| schema.name()), name).is_some())
+        catalog: &'c Catalog,
+        has_rows: bool,
+    ) -> Vec<&'c Arc<DatabaseSchema>> {
+        let asked = self.database.and_then(|database| catalog.schema(database));
+        let asked_name = asked.map(|schema| schema.name());
+        let table_in = |name| catalog.find_relation(asked_name, name).map(|(database, _)| database);
+        let found = match (pragma, &self.value) {
+            (SchemaPragma::TableList, _) | (SchemaPragma::TableInfo | SchemaPragma::TableExtendedInfo, Some(_)) => {
+                return match asked {
+                    Some(schema) => vec![schema],
+                    None => catalog.databases().map(|(_, schema)| schema).collect(),
+                };
             }
-            (
-                SchemaPragma::IndexInfo | SchemaPragma::IndexExtendedInfo | SchemaPragma::ForeignKeyList,
-                Some(_),
-            ) => has_rows(),
-        }
+            // A table without an index has no row and counts.
+            (SchemaPragma::IndexList, Some(name)) => table_in(name),
+            (SchemaPragma::ForeignKeyList, Some(name)) if has_rows => table_in(name),
+            // The name of a table WITHOUT ROWID stands for its primary key.
+            (SchemaPragma::IndexInfo | SchemaPragma::IndexExtendedInfo, Some(name)) if has_rows => {
+                catalog.find_index(asked_name, name).map(|(database, _)| database).or_else(|| table_in(name))
+            }
+            _ => None,
+        };
+        found.and_then(|database| catalog.schema(database)).into_iter().collect()
     }
 
+    /// The answer counts once the databases are open under the schemas that it rests on, which stay from then on up to
+    /// the end of a transaction begun by hand. Another connection can change one of them right before.
     fn read_schema(
         &self,
         pragma: SchemaPragma,
         runner: &mut OwnRunner<'_>,
         schemas: &Schemas,
     ) -> Result<TaskAnswer, CompileFailure> {
-        // No failure would show that the answer is about an old schema.
-        schemas.read_outdated(schemas.databases(), runner)?;
         let refusal = if pragma == SchemaPragma::TableList { Refusal::Leaves } else { Refusal::Fails };
-        schemas.ask(TextOrigin::Connection, refusal, runner, |state, environment, _| {
-            let catalog = &state.catalog;
-            let rows = read_schema_pragma(pragma, self.database, self.value.as_ref(), catalog, environment)?;
-            let opens_database = self.opens_database(pragma, catalog, || Ok(!rows.is_empty()))?;
-            Ok(TaskAnswer { rows, opens_database })
-        })
+        let mut readings = 0;
+        loop {
+            // Where no database is opened, no failure would show that the answer is about an old schema.
+            schemas.read_outdated(schemas.databases(), runner)?;
+            let asked = schemas.ask(TextOrigin::Connection, refusal, runner, |state, environment, _| {
+                let catalog = &state.catalog;
+                let rows = read_schema_pragma(pragma, self.database, self.value.as_ref(), catalog, environment)?;
+                let opened = self.opened_databases(pragma, catalog, !rows.is_empty());
+                let opening = opening_program(state.encoding, &opened)?;
+                Ok((TaskAnswer { rows, opens_database: !opened.is_empty() }, opening))
+            });
+            let (answer, opening) = asked?;
+            match runner.open_databases(opening) {
+                Ok(()) => return Ok(answer),
+                Err(CallError { error: VmError::SchemaChanged | VmError::EncodingDiffers, .. })
+                    if readings < MAX_READINGS =>
+                {
+                    readings += 1;
+                }
+                Err(error) => return Err(CompileFailure::NotRun(error)),
+            }
+        }
     }
 }
 
