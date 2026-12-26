@@ -1,5 +1,5 @@
 import { createPlannerCases } from '../../planner/sessions.mjs';
-import { createChain, MANY_ROWS } from '../../planner/sql-parts.mjs';
+import { buildNumbers, createChain, MANY_ROWS } from '../../planner/sql-parts.mjs';
 
 // An OR of which each side finds its rows by a search of its own, and what SQLite makes of an OR as a whole: a list of
 // IN, or one comparison that holds for both sides.
@@ -17,7 +17,7 @@ const setup = [
   'CREATE TABLE u(x INTEGER PRIMARY KEY, y, z)',
   'CREATE INDEX uy ON u(y)',
   'CREATE INDEX uz ON u(z)',
-  `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 120)
+  `${buildNumbers(120)}
     INSERT INTO t SELECT i, i % 13, i % 7, char(65 + i % 40), i % 5, i % 11 FROM n`,
   'INSERT INTO t(b, c, d, e, f) VALUES (NULL, 1, NULL, 1, 1), (1, NULL, NULL, 4, NULL), (NULL, NULL, 2, 5, 3)',
   'INSERT INTO k SELECT a, b, c, e FROM t WHERE b IS NOT NULL AND a < 90',

@@ -148,6 +148,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     rollbacks, and let it refuse a commit. Each takes its boxed closure in an `Option`, and `None` takes the hook away.
   - `Machine::statement_counters` says what the runs of a statement did: full scans, the filling of automatic indexes,
     sorts, instructions, and what its Bloom filters spared.
+  - `Instruction::RewindSorted` begins to read an ephemeral index that holds rows in order, and counts as a sort, as
+    `OP_Sort` does.
   - `MachineSettings::instruction_limit` bounds the instructions of a run, past which it is
     `VmError::TooManyInstructions`.
   - `Machine::open_blob`, `blob_length`, `read_blob`, and `write_blob` read and write a text or a blob in parts, which
