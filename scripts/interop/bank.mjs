@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 
-import { DATABASE_NAME, expectAnswer } from './bench.mjs';
+import { DATABASE_NAME, expectAnswer, isSqliteBusy } from './bench.mjs';
+import { checkpointModes, expectLogFiles } from './logs.mjs';
 import { buildNumbers } from './planner/sql-parts.mjs';
 import { createRandom, isPicked, maybe } from './random.mjs';
 
@@ -21,9 +21,16 @@ import { createRandom, isPicked, maybe } from './random.mjs';
 //   end                                the last line before the program leaves
 
 const ROW_COUNT = 24;
-const START_AMOUNT = 1000;
+export const START_AMOUNT = 1000;
 
-const checkpointModes = ['passive', 'full', 'restart', 'truncate'];
+// The layout of a bank, as tests/src/interop/transfers.rt states it for the pager and deaths.mjs reads it. Each row is a
+// page of its own, and each amount is the label and then its digits.
+export const PAGE_SIZE = 1024;
+export const AMOUNT_LABEL = 'AMT:';
+export const AMOUNT_DIGITS = 8;
+
+export const amountDigitsSql = `substr(amount, ${AMOUNT_LABEL.length + 1})`;
+const printfAmount = (numberSql) => `printf('${AMOUNT_LABEL}%0${AMOUNT_DIGITS}d', ${numberSql})`;
 
 // A sync makes a commit or a checkpoint so long that a kill hits it, and the others many transactions fast.
 const synchronousNames = ['off', 'off', 'normal', 'full'];
@@ -31,7 +38,7 @@ const synchronousNames = ['off', 'off', 'normal', 'full'];
 // How long a program waits for the lock of another one. It is less than the time each line has to come in.
 const LOCK_TIMEOUT_MS = 5000;
 
-const readAmounts = (label) => `SELECT '${label}', group_concat(substr(amount, 5) + 0) FROM bank;`;
+const readAmounts = (label) => `SELECT '${label}', group_concat(${amountDigitsSql} + 0) FROM bank;`;
 
 const readCount = (program) => `SELECT 'count', substr(commits, 8) + 0 FROM tally WHERE id = ${program};`;
 
@@ -40,12 +47,12 @@ const readCount = (program) => `SELECT 'count', substr(commits, 8) + 0 FROM tall
 export const createBank = async (bench, programCount) =>
 {
   const sqlite = bench.startSqlite();
-  const layout = 'PRAGMA page_size = 1024; PRAGMA auto_vacuum = full; PRAGMA journal_mode = wal;';
+  const layout = `PRAGMA page_size = ${PAGE_SIZE}; PRAGMA auto_vacuum = full; PRAGMA journal_mode = wal;`;
   await expectAnswer(sqlite, layout, 'wal');
   const sql = [
     'CREATE TABLE bank(id INTEGER PRIMARY KEY, amount TEXT, pad BLOB);',
     `${buildNumbers(ROW_COUNT)} INSERT INTO bank`,
-    `SELECT i, printf('AMT:%08d', ${START_AMOUNT}), zeroblob(900) FROM n;`,
+    `SELECT i, ${printfAmount(START_AMOUNT)}, zeroblob(900) FROM n;`,
     'CREATE TABLE tally(id INTEGER PRIMARY KEY, commits TEXT, pad BLOB);',
     `${buildNumbers(programCount)} INSERT INTO tally SELECT i, printf('OWN:%02d:%08d', i, 0), zeroblob(900) FROM n;`,
     'CREATE TABLE history(id INTEGER PRIMARY KEY, note BLOB);',
@@ -59,12 +66,13 @@ const buildMove = (random) =>
 {
   const [source, target] = [random.pickBelow(ROW_COUNT) + 1, random.pickBelow(ROW_COUNT) + 1];
   const moved = random.pickBelow(100);
+  const newAmountSql = `${amountDigitsSql} + iif(id = ${source}, -${moved}, ${moved})`;
 
   // One statement, so that a BEGIN that was refused leaves no half of it.
   return [
-    `UPDATE bank SET amount = printf('AMT:%08d', substr(amount, 5) + iif(id = ${source}, -${moved}, ${moved}))`,
+    `UPDATE bank SET amount = ${printfAmount(newAmountSql)}`,
     `WHERE id IN (${source}, ${target}) AND ${source} <> ${target}`,
-    `AND (SELECT substr(amount, 5) + 0 FROM bank WHERE id = ${source}) >= ${moved};`,
+    `AND (SELECT ${amountDigitsSql} + 0 FROM bank WHERE id = ${source}) >= ${moved};`,
   ].join(' ');
 };
 
@@ -140,7 +148,6 @@ const knownLines = [
   // The values of the pragmas, and the rows of the checkpoints.
   /^\d+(?:\|-?\d+\|-?\d+)?$/u,
   /^refused\|/u,
-  /^Error near line \d+: database is locked(?: \(5\))?$/u,
   /^Error near line \d+: cannot (?:commit|rollback) - no transaction is active$/u,
 ];
 
@@ -188,7 +195,7 @@ export const judgeLines = (lines, { counts, isKilled }) =>
       least = value;
       most = value + 1;
     }
-    else if (!knownLines.some((known) => known.test(line)))
+    else if (!isSqliteBusy(line) && !knownLines.some((known) => known.test(line)))
     {
       faults.push(line);
     }
@@ -376,7 +383,7 @@ const expectWholeBank = async (bench, states) =>
   }
 
   await sqlite.finish();
-  assert.deepEqual([bench.walPath, bench.shmPath].map(existsSync), [false, false], 'the last one leaves no log');
+  expectLogFiles(bench, false, 'behind the last one');
 };
 
 // options are { programsPerKind, lifeCount, transactionCount } for how much is done, and killing: none, some, where one
