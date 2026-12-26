@@ -2,6 +2,7 @@
 
 //! What the queries of a compound have in common: how many columns, of which type, and by what they compare.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
@@ -103,7 +104,7 @@ impl Binder<'_> {
 /// `select.c`.
 pub(crate) fn compound_collation(parts: &[BoundPart], column: usize) -> Option<&ExpressionCollation> {
     parts.iter().find_map(|part| match &part.core {
-        BoundCore::Query(query) => query.results.get(column).and_then(|result| result.collation.as_ref()),
+        BoundCore::Query(query) => query.results.get(column).and_then(BoundExpression::collation_for_compound),
         // In a compound these are the rows of a routine, whose columns have no collation.
         BoundCore::Values { .. } => None,
     })
@@ -111,8 +112,13 @@ pub(crate) fn compound_collation(parts: &[BoundPart], column: usize) -> Option<&
 
 /// The types of the columns of a compound, which the leftmost query that has one gives. Where another query gives values
 /// that do not fit it, the column takes everything. `own` is the common table whose query it is: SQLite looks for the
-/// types from the first column on, and each reads there what is known so far. `sqlite3SubqueryColumnTypes` in `select.c`.
-pub(crate) fn column_types(parts: &[BoundPart], own: Option<CommonTableId>) -> Vec<ValueType> {
+/// types from the first column on, and each reads there what is known so far. `untyped` is `QueryStack::untyped_sources`.
+/// `sqlite3SubqueryColumnTypes` in `select.c`.
+pub(crate) fn column_types(
+    parts: &[BoundPart],
+    own: Option<CommonTableId>,
+    untyped: &BTreeSet<SourceId>,
+) -> Vec<ValueType> {
     let queries: Vec<TypedQuery<'_>> = parts.iter().flat_map(|part| typed_queries(&part.core, own)).collect();
     let count = parts.first().map_or(0, |part| part.descriptions.len());
     let mut types = Vec::with_capacity(count);
@@ -124,13 +130,13 @@ pub(crate) fn column_types(parts: &[BoundPart], own: Option<CommonTableId>) -> V
         for query in &queries {
             let result = query.result(column);
             if known[column].is_none() {
-                known[column] = result.and_then(|result| affinity_of_result(result, query.own_columns(&known)));
+                known[column] = result.and_then(|result| query.known_types(&known, untyped).affinity_of(result));
                 if known[column].is_some() {
                     // The values of the query that gives the type are the only ones that need not fit it.
                     continue;
                 }
             }
-            kinds |= result.map_or(ANYTHING, |result| kinds_of(result, query.own_columns(&known)));
+            kinds |= result.map_or(ANYTHING, |result| kinds_of(result, query.known_types(&known, untyped)));
         }
         let first = queries.first().and_then(|query| query.result(column));
         if queries.len() > 1 {
@@ -139,7 +145,9 @@ pub(crate) fn column_types(parts: &[BoundPart], own: Option<CommonTableId>) -> V
         }
         types.push(ValueType {
             affinity: known[column],
-            collation: first.and_then(|first| first.collation.clone()),
+            collation: first.filter(|first| !takes_untyped_collation(first, untyped)).and_then(|first| {
+                first.collation.clone()
+            }),
         });
     }
     types
@@ -154,11 +162,13 @@ struct TypedQuery<'q> {
     own_source: Option<SourceId>,
 }
 
-/// The columns of the common table a query stands in, as far as their affinities are known.
+/// What is known of the types of the sources while those of the columns of a query are looked for.
 #[derive(Clone, Copy)]
-struct OwnColumns<'k> {
-    source: SourceId,
-    affinities: &'k [Option<Affinity>],
+struct KnownTypes<'k> {
+    /// The source that is the common table the query stands in, with the affinities of its columns that are known.
+    own: Option<(SourceId, &'k [Option<Affinity>])>,
+    /// `QueryStack::untyped_sources`.
+    untyped: &'k BTreeSet<SourceId>,
 }
 
 impl<'q> TypedQuery<'q> {
@@ -166,20 +176,59 @@ impl<'q> TypedQuery<'q> {
         self.results.and_then(|results| results.get(column))
     }
 
-    fn own_columns<'k>(&self, affinities: &'k [Option<Affinity>]) -> Option<OwnColumns<'k>> {
-        self.own_source.map(|source| OwnColumns { source, affinities })
+    fn known_types<'k>(
+        &self,
+        affinities: &'k [Option<Affinity>],
+        untyped: &'k BTreeSet<SourceId>,
+    ) -> KnownTypes<'k> {
+        KnownTypes { own: self.own_source.map(|source| (source, affinities)), untyped }
     }
 }
 
-impl OwnColumns<'_> {
-    /// The affinity of what a column names, or `None` where that is no column of the table.
-    fn affinity(&self, column: &BoundColumn) -> Option<Option<Affinity>> {
-        match (column.row, column.field) {
-            (RowReference::Source(source), RowField::Column(index)) if source == self.source => {
-                Some(self.affinities.get(index.position()).copied().flatten())
-            }
-            _ => None,
+impl KnownTypes<'_> {
+    /// The affinity of a result. `sqlite3ExprAffinity`.
+    fn affinity_of(self, mut result: &BoundExpression) -> Option<Affinity> {
+        if self.own.is_none() && self.untyped.is_empty() {
+            return result.affinity;
         }
+        loop {
+            result = match &result.kind {
+                BoundExpressionKind::Column(column) => return self.affinity_of_column(column, result.affinity),
+                BoundExpressionKind::Collate(operand) => operand,
+                BoundExpressionKind::Subquery(subquery) => match subquery.query.last_result(0) {
+                    Some(inner) if !subquery.query.is_ordered_outside => inner,
+                    _ => return result.affinity,
+                },
+                _ => return result.affinity,
+            };
+        }
+    }
+
+    /// The affinity of a column that has this one once all types are known.
+    fn affinity_of_column(self, column: &BoundColumn, settled: Option<Affinity>) -> Option<Affinity> {
+        let RowReference::Source(source) = column.row else { return settled };
+        match (self.own, column.field) {
+            (Some((own, affinities)), RowField::Column(index)) if own == source => {
+                affinities.get(index.position()).copied().flatten()
+            }
+            _ => settled.filter(|_| !self.untyped.contains(&source)),
+        }
+    }
+}
+
+/// Whether the collation of a result is that of a column whose source has none yet. `sqlite3ExprCollSeq` in `expr.c`.
+fn takes_untyped_collation(mut result: &BoundExpression, untyped: &BTreeSet<SourceId>) -> bool {
+    if untyped.is_empty() || result.collation.as_ref().is_none_or(|collation| collation.is_explicit) {
+        return false;
+    }
+    loop {
+        result = match &result.kind {
+            BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), .. }) => {
+                return untyped.contains(source);
+            }
+            BoundExpressionKind::Plus(operand) | BoundExpressionKind::Cast { operand, .. } => operand,
+            _ => return false,
+        };
     }
 }
 
@@ -216,24 +265,6 @@ fn own_source(query: &BoundQuery, own: Option<CommonTableId>) -> Option<SourceId
     query.sources.iter().find(|source| is_own(&source.kind)).map(|source| source.id)
 }
 
-/// The affinity of a result while the columns of its common table have those known so far. `sqlite3ExprAffinity`.
-fn affinity_of_result(mut result: &BoundExpression, own: Option<OwnColumns<'_>>) -> Option<Affinity> {
-    let Some(own) = own else {
-        return result.affinity;
-    };
-    loop {
-        result = match &result.kind {
-            BoundExpressionKind::Column(column) => return own.affinity(column).unwrap_or(result.affinity),
-            BoundExpressionKind::Collate(operand) => operand,
-            BoundExpressionKind::Subquery(subquery) => match subquery.query.last_result(0) {
-                Some(inner) => inner,
-                None => return result.affinity,
-            },
-            _ => return result.affinity,
-        };
-    }
-}
-
 fn kinds_of_affinity(affinity: Option<Affinity>) -> u8 {
     match affinity {
         None | Some(Affinity::Blob) => ANYTHING,
@@ -243,7 +274,7 @@ fn kinds_of_affinity(affinity: Option<Affinity>) -> u8 {
 }
 
 /// The kinds of values an expression can give. `sqlite3ExprDataType` in `expr.c`.
-fn kinds_of(expression: &BoundExpression, own: Option<OwnColumns<'_>>) -> u8 {
+fn kinds_of(expression: &BoundExpression, known: KnownTypes<'_>) -> u8 {
     let mut open = vec![expression];
     let mut kinds = 0;
     while let Some(expression) = open.pop() {
@@ -275,7 +306,7 @@ fn kinds_of(expression: &BoundExpression, own: Option<OwnColumns<'_>>) -> u8 {
             | BoundExpressionKind::Subquery(_)
             | BoundExpressionKind::Element { .. }
             | BoundExpressionKind::Cast { .. }
-            | BoundExpressionKind::Row(_) => kinds_of_affinity(affinity_of_result(expression, own)),
+            | BoundExpressionKind::Row(_) => kinds_of_affinity(known.affinity_of(expression)),
             BoundExpressionKind::Case(case) => {
                 open.extend(case.branches.iter().map(|branch| &branch.then));
                 open.extend(&case.otherwise);
