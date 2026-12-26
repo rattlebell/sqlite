@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use rattlebell__sqlite_btree::{Btree, BtreeError, SecureDelete};
+use rattlebell__sqlite_btree::{Btree, SecureDelete};
 use rattlebell__sqlite_format::{DatabaseHeader, FormatVersion, NewDatabase};
 use rattlebell__sqlite_pager::{
     CacheLimit, JournalMode as RollbackMode, Pager, PagerError, PagerOptions, PagerSettings, Synchronous,
@@ -13,34 +13,23 @@ use rattlebell__sqlite_schema::DatabaseAccess;
 use rattlebell__sqlite_vfs::{MemoryVfs, OpenMode, SharedVfs};
 use rattlebell__sqlite_vm::{DatabaseId, Machine, VmError};
 
-use crate::engine::lock_wait::LockWait;
+use crate::core::journal_mode::{JournalMode, JOURNAL_MODES};
 use crate::error::Error;
-use crate::settings::{DatabasePlace, JournalMode, LockingMode, Settings, LARGEST_PAGE_COUNT};
+use crate::settings::{DatabasePlace, LockingMode, Settings, DEFAULT_CACHE_BYTES};
 
 /// How a database is used, by the words of `Settings` and of the PRAGMAs, which can say more than the pager keeps: that
 /// of a database without a file counts another journal mode than the one that was asked for.
-///
-/// `write_into` is the one place that turns them into settings of the packages below.
 #[derive(Clone, Copy)]
 pub(crate) struct DatabaseSettings {
-    /// What becomes of the rollback journal, also while the database has a log.
-    pub(crate) journal_mode: RollbackMode,
+    /// Those that are said as the pager takes them, which are all but its `synchronous` and its `spill_limit`. The
+    /// journal mode is that of the time without a log.
+    pub(crate) pager: PagerSettings,
     /// The number of `PRAGMA synchronous`, from 0 to 6.
     pub(crate) synchronous: u8,
-    /// `PRAGMA cache_size`
-    pub(crate) cache_limit: CacheLimit,
     /// The size of `PRAGMA cache_spill`, which counts where `spills` is set.
     pub(crate) spill_limit: CacheLimit,
     /// Whether a transaction writes pages before its commit once the cache is full.
     pub(crate) spills: bool,
-    /// `PRAGMA wal_autocheckpoint`
-    pub(crate) auto_checkpoint_frames: u32,
-    /// `PRAGMA max_page_count`
-    pub(crate) max_page_count: u32,
-    /// Whether the locking mode is `exclusive`.
-    pub(crate) keeps_lock: bool,
-    /// `PRAGMA journal_size_limit`, or `None` for its -1.
-    pub(crate) journal_size_limit: Option<u64>,
     /// `PRAGMA secure_delete`
     pub(crate) secure_delete: SecureDelete,
 }
@@ -56,54 +45,44 @@ pub(crate) struct OpenedDatabase {
 impl Default for DatabaseSettings {
     /// What SQLite gives a database that nobody said anything of.
     fn default() -> DatabaseSettings {
+        let pager = PagerSettings { cache_limit: CacheLimit::Bytes(DEFAULT_CACHE_BYTES), ..PagerSettings::default() };
         DatabaseSettings {
-            journal_mode: RollbackMode::Delete,
-            synchronous: 2,
-            cache_limit: CacheLimit::Bytes(2000 * 1024),
+            pager,
+            synchronous: number_of_synchronous(pager.synchronous),
             spill_limit: CacheLimit::Pages(1),
             spills: true,
-            auto_checkpoint_frames: 1000,
-            max_page_count: LARGEST_PAGE_COUNT,
-            keeps_lock: false,
-            journal_size_limit: None,
             secure_delete: SecureDelete::Off,
         }
     }
 }
 
 impl DatabaseSettings {
-    /// What the settings of a connection say of each of its databases.
+    /// What the settings of a connection say of each of its databases. Their journal mode is for the main one alone.
     pub(crate) fn of(settings: &Settings) -> DatabaseSettings {
+        let default = DatabaseSettings::default();
         DatabaseSettings {
-            journal_mode: settings.journal_mode.and_then(rollback_mode_of).unwrap_or(RollbackMode::Delete),
-            synchronous: match settings.synchronous {
-                Synchronous::Off => 0,
-                Synchronous::Normal => 1,
-                Synchronous::Full => 2,
-                Synchronous::Extra => 3,
+            pager: PagerSettings {
+                cache_limit: CacheLimit::Bytes(settings.cache_bytes),
+                auto_checkpoint_frames: settings.auto_checkpoint_frames,
+                max_page_count: settings.max_page_count.clamp(1, default.pager.max_page_count),
+                keeps_lock: settings.locking_mode == LockingMode::Exclusive,
+                ..default.pager
             },
-            cache_limit: CacheLimit::Bytes(settings.cache_bytes),
-            auto_checkpoint_frames: settings.auto_checkpoint_frames,
-            max_page_count: settings.max_page_count.clamp(1, LARGEST_PAGE_COUNT),
-            keeps_lock: settings.locking_mode == LockingMode::Exclusive,
+            synchronous: number_of_synchronous(settings.synchronous),
             secure_delete: settings.secure_delete,
-            ..DatabaseSettings::default()
+            ..default
         }
     }
 
     /// Has an open database work by them.
-    pub(crate) fn apply(&mut self, machine: &mut Machine, database: DatabaseId) -> Result<(), VmError> {
-        machine.change_pager_settings(database, |settings| self.write_into(settings))?;
-        machine.set_secure_delete(database, self.secure_delete)?;
-        // The pager keeps it above the pages that are there.
-        self.max_page_count = machine.pager_settings(database)?.max_page_count;
-        Ok(())
+    pub(crate) fn apply(&self, machine: &mut Machine, database: DatabaseId) -> Result<(), VmError> {
+        machine.change_pager_settings(database, |settings| *settings = self.pager_settings())?;
+        machine.set_secure_delete(database, self.secure_delete)
     }
 
-    /// Writes them into the settings of a pager.
-    fn write_into(&self, settings: &mut PagerSettings) {
-        *settings = PagerSettings {
-            journal_mode: self.journal_mode,
+    /// What they say to a pager.
+    fn pager_settings(&self) -> PagerSettings {
+        PagerSettings {
             synchronous: match self.synchronous {
                 0 => Synchronous::Off,
                 1 => Synchronous::Normal,
@@ -111,35 +90,34 @@ impl DatabaseSettings {
                 // The numbers above have no name, and `sqlite3PagerSetFlags` in `pager.c` tells them from none.
                 _ => Synchronous::Full,
             },
-            cache_limit: self.cache_limit,
             spill_limit: self.spills.then_some(self.spill_limit),
-            journal_size_limit: self.journal_size_limit,
-            auto_checkpoint_frames: self.auto_checkpoint_frames,
-            max_page_count: self.max_page_count,
-            keeps_lock: self.keeps_lock,
-        };
+            ..self.pager
+        }
     }
 }
 
-/// Opens the database at `place`, with the journal mode that `journal_mode` names, where it names one. A file that is
-/// no database opens too, as in SQLite: the first statement that reads it says so. Only a journal mode needs an answer
-/// of the file, so there its fault shows here.
+/// The number of `PRAGMA synchronous` for each word of it.
+fn number_of_synchronous(synchronous: Synchronous) -> u8 {
+    match synchronous {
+        Synchronous::Off => 0,
+        Synchronous::Normal => 1,
+        Synchronous::Full => 2,
+        Synchronous::Extra => 3,
+    }
+}
+
+/// Opens the database at `place`. A file that is no database opens too, as in SQLite: the first statement that reads it
+/// says so.
 pub(crate) fn open_database(
     vfs: &SharedVfs,
     place: &DatabasePlace,
     new_database: NewDatabase,
     settings: &DatabaseSettings,
-    journal_mode: Option<JournalMode>,
-    lock_wait: &LockWait,
 ) -> Result<OpenedDatabase, Error> {
     let place = resolve_place(vfs, place).map_err(refuse)?;
-    let mut pager = open_pager(vfs, &place, settings).map_err(refuse)?;
-    pager.set_waiting(lock_wait.waiting());
+    let pager = open_pager(vfs, &place, settings.pager_settings()).map_err(refuse)?;
     let mut trees = Btree::open(pager, new_database);
     trees.set_secure_delete(settings.secure_delete);
-    if let Some(journal_mode) = journal_mode {
-        take_journal_mode(&mut trees, &place, journal_mode)?;
-    }
     Ok(OpenedDatabase { trees, place })
 }
 
@@ -156,8 +134,8 @@ pub(crate) fn has_log(header: Option<&DatabaseHeader>) -> bool {
     header.is_some_and(|header| header.read_version == FormatVersion::WriteAheadLog)
 }
 
-/// What keeps the transactions whole beside the database, or `None` for the log, which the file itself says.
-fn rollback_mode_of(mode: JournalMode) -> Option<RollbackMode> {
+/// The mode of a pager that keeps a transaction whole as `mode` does, or `None` for the log, which the file itself says.
+pub(crate) fn rollback_mode_of(mode: JournalMode) -> Option<RollbackMode> {
     match mode {
         JournalMode::Delete => Some(RollbackMode::Delete),
         JournalMode::Truncate => Some(RollbackMode::Truncate),
@@ -166,6 +144,12 @@ fn rollback_mode_of(mode: JournalMode) -> Option<RollbackMode> {
         JournalMode::Off => Some(RollbackMode::Off),
         JournalMode::Wal => None,
     }
+}
+
+/// The mode whose `rollback_mode_of` is that of a pager.
+pub(crate) fn journal_mode_of(rollback: RollbackMode) -> JournalMode {
+    let found = JOURNAL_MODES.into_iter().find(|mode| rollback_mode_of(*mode) == Some(rollback));
+    found.expect("each mode of a pager is that of a journal mode")
 }
 
 /// The place with the path that every name of the file leads to.
@@ -179,42 +163,14 @@ fn resolve_place(vfs: &SharedVfs, place: &DatabasePlace) -> Result<DatabasePlace
 
 /// The files of a database in memory are its own. The clock and the random bytes of its statements still come from the
 /// file system of the settings, since the clock of a `MemoryVfs` stands still and its random bytes repeat.
-fn open_pager(vfs: &SharedVfs, place: &DatabasePlace, settings: &DatabaseSettings) -> Result<Pager, PagerError> {
-    let mut pager_settings = PagerSettings::default();
-    settings.write_into(&mut pager_settings);
+fn open_pager(vfs: &SharedVfs, place: &DatabasePlace, settings: PagerSettings) -> Result<Pager, PagerError> {
     match place {
         DatabasePlace::File { path, access } => {
-            let options = PagerOptions { access: *access, settings: pager_settings };
-            Pager::open(Arc::clone(vfs), path, options)
+            Pager::open(Arc::clone(vfs), path, PagerOptions { access: *access, settings })
         }
-        DatabasePlace::Memory => Pager::open_temporary(Arc::new(MemoryVfs::new(0, 0)), pager_settings),
-        DatabasePlace::Temporary => Pager::open_temporary(Arc::clone(vfs), pager_settings),
+        DatabasePlace::Memory => Pager::open_temporary(Arc::new(MemoryVfs::new(0, 0)), settings),
+        DatabasePlace::Temporary => Pager::open_temporary(Arc::clone(vfs), settings),
     }
-}
-
-/// Puts the database into WAL mode or out of it, where its file does not say already what the mode asks for. No other
-/// mode is in the file.
-fn take_journal_mode(trees: &mut Btree, place: &DatabasePlace, mode: JournalMode) -> Result<(), Error> {
-    let version = match mode {
-        JournalMode::Wal => FormatVersion::WriteAheadLog,
-        _ => FormatVersion::RollbackJournal,
-    };
-    if version == FormatVersion::WriteAheadLog && !matches!(place, DatabasePlace::File { .. }) {
-        return Err(Error::unsupported("the journal mode WAL for a database without a file"));
-    }
-    let header = read_header(trees).map_err(VmError::Btree)?;
-    if has_log(header.as_ref()) != (version == FormatVersion::WriteAheadLog) {
-        trees.convert_to(version).map_err(VmError::Btree)?;
-    }
-    Ok(())
-}
-
-/// The header of the database, or `None` for an empty one.
-fn read_header(trees: &mut Btree) -> Result<Option<DatabaseHeader>, BtreeError> {
-    trees.begin_read()?;
-    let header = trees.header();
-    trees.end_read()?;
-    header
 }
 
 fn refuse(error: PagerError) -> Error {

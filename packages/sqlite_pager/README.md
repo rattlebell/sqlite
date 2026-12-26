@@ -54,14 +54,15 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
   - Savepoints: `open_savepoint` gives the index, `release_savepoint(index)`, `rollback_to_savepoint(index)`, and
     `savepoint_count`.
   - Pages: `read(page) -> Result<PageImage, PagerError>`, `write(page) -> Result<&mut [u8], PagerError>`, `append_page`,
-    `truncate_image(last_page)`, `page_count`, and `geometry`.
+    `truncate_image(last_page)`, `page_count`, and `geometry`. `last_geometry` tells the size of the pages outside of a
+    transaction too, as the last one left it.
   - The database header: `create_database(&NewDatabase)`, `header`, and `update_header(change)` for the fields that
     belong to the layers above. The pager keeps the change counter and the page count.
   - WAL mode: `convert_to(FormatVersion)` puts the database into it with `WriteAheadLog`, or back with
     `RollbackJournal`. `checkpoint(CheckpointMode) -> Result<Option<CheckpointOutcome>, PagerError>` copies the log into
     the database, with `None` for one that is not in WAL mode. Both need that no transaction is open.
   - `settings`, and `change_settings(change)`, whose journal mode, `synchronous`, and `auto_checkpoint_frames` hold from
-    the next write transaction on.
+    the next write transaction on where the open one has changed a page.
   - `set_waiting(Waiting)`: how each later call waits for the lock of another program. A new pager does not wait.
   - What a connection asks beside the pages: `data_version() -> u32`, the number of `PRAGMA data_version`, which changes
     once a transaction finds a change of somebody else, `counters() -> CacheCounters`,

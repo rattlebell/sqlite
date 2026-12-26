@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use rattlebell__sqlite::{
     Connection, ErrorKind, Flag, JournalMode, LockingMode, MemoryVfs, SecureDelete, Settings, Synchronous,
-    TemporaryStorage,
+    TemporaryStorage, Vfs,
 };
-use sqlite_test_support::files::read_file;
+use sqlite_test_support::files::{plant_file, read_file};
 
 use crate::support::{connect, connect_to, failure, names, rows, settings_over, shown, PATH};
 
@@ -29,11 +29,19 @@ pub fn run() {
     a_new_file_has_the_layout_that_was_asked_for();
     a_transaction_forbids_some_changes();
     the_settings_of_the_open_are_told();
+    wide_numbers_read_as_in_sqlite();
     a_file_stays_within_its_pages();
+    a_file_with_more_pages_raises_its_bound();
+    the_spill_of_the_cache_is_told_without_the_file();
+    a_journal_mode_holds_from_the_next_change_on();
+    a_checkpoint_works_within_a_transaction_that_reads_nothing();
+    auto_vacuum_waits_for_the_file_that_it_writes();
     an_exclusive_connection_keeps_the_others_out();
     a_foreign_write_shows_in_the_data_version();
     incremental_vacuum_gives_pages_back();
     the_databases_and_their_files_are_told();
+    a_look_at_the_schemas_opens_no_temporary_database();
+    a_temporary_database_lies_where_temp_store_says();
     functions_are_told_as_sqlite_tells_them();
     a_connection_can_refuse_every_write();
     like_heeds_the_case_from_then_on();
@@ -166,6 +174,95 @@ fn the_settings_of_the_open_are_told() {
     assert_eq!(rows(&connection, "SELECT 'a' LIKE 'A'"), ["0"]);
 }
 
+/// The answers of SQLite. The size limit takes the number that a text begins with, and the limit of ANALYZE, which was 5
+/// before, only a text that is a number.
+fn wide_numbers_read_as_in_sqlite() {
+    let connection = Connection::open_in_memory().unwrap();
+    for (text, size_limit, analysis_limit) in [
+        ("12", "12", "12"),
+        (" 12 ", "12", "12"),
+        ("12x", "12", "5"),
+        ("-7", "-1", "5"),
+        ("+3", "3", "3"),
+        ("abc", "0", "5"),
+        ("", "0", "5"),
+        ("0x10", "16", "16"),
+        ("0x10z", "16", "5"),
+        ("0xffffffffffffffff", "-1", "5"),
+        ("0x1ffffffffffffffff", "-1", "5"),
+        ("9223372036854775807", "9223372036854775807", "2147483647"),
+        ("9223372036854775808", "9223372036854775807", "5"),
+        ("-9223372036854775808", "-1", "5"),
+    ] {
+        connection.execute("PRAGMA analysis_limit = 5", ()).unwrap();
+        assert_eq!(rows(&connection, &format!("PRAGMA journal_size_limit = '{text}'")), [size_limit], "{text}");
+        assert_eq!(rows(&connection, &format!("PRAGMA analysis_limit = '{text}'")), [analysis_limit], "{text}");
+    }
+}
+
+/// As SQLite, whose bound rises with the pages that a transaction finds and stays there.
+fn a_file_with_more_pages_raises_its_bound() {
+    let files = MemoryVfs::new(1, 0);
+    connect(&files).run_script("CREATE TABLE t(a); INSERT INTO t VALUES(zeroblob(100000))").unwrap();
+    let settings = Settings { max_page_count: 10, ..settings_over(Arc::new(files.clone())) };
+    let connection = Connection::open_with(settings).unwrap();
+    let page_count = rows(&connection, "PRAGMA page_count");
+    assert!(page_count[0].parse::<u32>().unwrap() > 20);
+    assert_eq!(rows(&connection, "PRAGMA max_page_count"), page_count);
+    // Another setting leaves it there, also once the file is smaller.
+    connection.run_script("DROP TABLE t; PRAGMA synchronous = OFF").unwrap();
+    assert_eq!(rows(&connection, "PRAGMA max_page_count"), page_count);
+    assert_eq!(rows(&connection, "PRAGMA max_page_count = 3"), page_count);
+}
+
+/// As SQLite, which tells it by the size of the pages as far as that is known.
+fn the_spill_of_the_cache_is_told_without_the_file() {
+    let files = MemoryVfs::new(1, 0);
+    plant_file(&files, PATH, &b"a text and no database".repeat(100));
+    let connection = connect(&files);
+    assert_eq!(rows(&connection, "PRAGMA cache_spill"), ["483"]);
+    assert_eq!(failure(connection.query("PRAGMA page_count", ())).0, ErrorKind::NotADatabase);
+
+    let connection = connect(&MemoryVfs::new(1, 0));
+    connection.run_script("PRAGMA page_size = 1024; CREATE TABLE t(a)").unwrap();
+    assert_eq!(rows(&connection, "PRAGMA cache_spill"), ["1765"]);
+}
+
+/// As SQLite: a transaction that has changed no page yet takes the new journal, and one that has keeps its own.
+fn a_journal_mode_holds_from_the_next_change_on() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.run_script("CREATE TABLE t(a); BEGIN IMMEDIATE").unwrap();
+    assert_eq!(rows(&connection, "PRAGMA journal_mode = PERSIST"), ["persist"]);
+    connection.execute("INSERT INTO t VALUES(1)", ()).unwrap();
+    assert_eq!(rows(&connection, "PRAGMA journal_mode = DELETE"), ["persist"]);
+    connection.execute("COMMIT", ()).unwrap();
+    assert!(files.exists("shop.db-journal").unwrap());
+}
+
+/// As SQLite.
+fn a_checkpoint_works_within_a_transaction_that_reads_nothing() {
+    let connection = connect(&MemoryVfs::new(1, 0));
+    connection.run_script("PRAGMA journal_mode = WAL; CREATE TABLE t(a); BEGIN").unwrap();
+    assert_eq!(rows(&connection, "PRAGMA wal_checkpoint"), ["0|2|2"]);
+    assert!(rows(&connection, "SELECT * FROM t").is_empty());
+    let refused = failure(connection.query("PRAGMA wal_checkpoint", ()));
+    assert_eq!(refused, (ErrorKind::Locked, 6, String::from("database table is locked")));
+}
+
+/// `setMeta6` in `pragma.c`, whose transaction writes before it looks whether the file has auto-vacuum.
+fn auto_vacuum_waits_for_the_file_that_it_writes() {
+    for mode in ["none", "full"] {
+        let files = MemoryVfs::new(1, 0);
+        let (one, other) = (connect(&files), connect(&files));
+        one.run_script(&format!("PRAGMA auto_vacuum = {mode}; CREATE TABLE t(a); BEGIN IMMEDIATE")).unwrap();
+        assert_eq!(failure(other.query("PRAGMA auto_vacuum = incremental", ())).0, ErrorKind::Busy, "{mode}");
+        one.execute("COMMIT", ()).unwrap();
+        other.execute("PRAGMA auto_vacuum = incremental", ()).unwrap();
+        assert_eq!(rows(&one, "PRAGMA auto_vacuum"), [if mode == "full" { "2" } else { "0" }]);
+    }
+}
+
 /// The bound of `PRAGMA max_page_count`, and what a write beyond it says.
 fn a_file_stays_within_its_pages() {
     let connection = connect_to("CREATE TABLE t(a); PRAGMA max_page_count = 4");
@@ -223,6 +320,31 @@ fn the_databases_and_their_files_are_told() {
     connection.execute("CREATE TEMP TABLE x(a)", ()).unwrap();
     assert_eq!(rows(&connection, "PRAGMA database_list"), [main[0].as_str(), "1|temp|"]);
     assert_eq!(rows(&Connection::open_in_memory().unwrap(), "PRAGMA database_list"), ["0|main|"]);
+}
+
+/// As SQLite.
+fn a_look_at_the_schemas_opens_no_temporary_database() {
+    let connection = connect_to("CREATE TABLE t(a)");
+    let is_told = || rows(&connection, "PRAGMA database_list").iter().any(|row| row.starts_with("1|temp"));
+    assert_eq!(failure(connection.query("SELECT * FROM missing", ())).2, "no such table: missing");
+    for sql in ["PRAGMA table_list", "PRAGMA table_info(t)", "PRAGMA wal_checkpoint", "ANALYZE", "PRAGMA optimize"] {
+        connection.query(sql, ()).unwrap();
+        assert!(!is_told(), "{sql}");
+    }
+    // Behind a change of its place it is not there again before its next use.
+    connection.run_script("CREATE TEMP TABLE x(a); PRAGMA temp_store = MEMORY").unwrap();
+    assert_eq!(failure(connection.query("SELECT * FROM x", ())).2, "no such table: x");
+    assert!(!is_told());
+    assert!(rows(&connection, "SELECT * FROM sqlite_temp_schema").is_empty());
+    assert!(is_told());
+}
+
+/// As SQLite, whose journal of a database in memory lies there too.
+fn a_temporary_database_lies_where_temp_store_says() {
+    for (store, journal_mode) in [("MEMORY", "memory"), ("FILE", "delete")] {
+        let connection = connect_to(&format!("PRAGMA temp_store = {store}; CREATE TEMP TABLE x(a)"));
+        assert_eq!(rows(&connection, "PRAGMA temp.journal_mode"), [journal_mode], "{store}");
+    }
 }
 
 /// The answers of the library 3.55.0 for functions that it has too. `PRAGMA function_list` in `pragma.c`

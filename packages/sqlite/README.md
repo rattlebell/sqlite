@@ -202,12 +202,22 @@ Each changes the same setting as the field of `Settings` for it. These have an a
 - `mmap_size`, `threads`, `soft_heap_limit`, and `hard_heap_limit` are always 0: no file is mapped, no thread helps a
   sort, and there is no heap of the package's own.
 - `temp_store_directory` takes no folder, which is `ErrorKind::Unsupported`.
+- `read_uncommitted` and `cell_size_check` keep their value and change nothing: no two connections share a cache, and
+  each page is looked at as it is read. `fullfsync`, `checkpoint_fullfsync`, and `empty_result_callbacks` do so too, as
+  they do in SQLite on Linux.
+- `journal_size_limit` holds for a rollback journal alone. A write-ahead log keeps its size until a checkpoint in the
+  mode `truncate` or the end of the connection.
+- `default_cache_size` sizes the cache of this connection and writes the number into the file, but no later open goes by
+  that. A file does not decide how much memory a program takes; `Settings::cache_bytes` does.
 - `compile_options`, `function_list`, `module_list`, and `collation_list` tell what this package has.
 - `optimize` looks at each table that ANALYZE has not seen whole, whatever the queries before were, and runs each ANALYZE
   as a statement of its own.
 - `count_changes` gives the number that `changes()` has, also for an upsert that updates and for a view with INSTEAD OF
   triggers, where SQLite counts otherwise.
 - `page_size` and `auto_vacuum` hold for the database that is named, where SQLite has one such setting for all.
+- `auto_vacuum` leaves a file without a page as it is until something is written, so a later `page_size` or `encoding`
+  still counts. SQLite writes the first page at once, which settles both.
+- `incremental_vacuum` gives no rows, where SQLite has one without a column for each page that goes back.
 - `encoding` cannot change that of a file that has a page.
 
 There is no table-valued function of a PRAGMA, such as `pragma_table_info`.
@@ -274,9 +284,11 @@ fewer instructions, or run such work in a process that you can end.
 - **What a file cannot do:** end the program, reach memory that is not its own, run code of the machine, or open another
   file. Damage is an error, such as `ErrorKind::Corrupt`, or a wrong row where only that row is damaged. The tests hold
   this with files that are cut at every length, with bytes turned, with pages exchanged, and with schemas that lie.
-- **What a file can do, also with `hardened`:** give rows that no table definition allows, such as a text in an INTEGER
-  column or a NULL in a NOT NULL one, so the types of `get` are the check that counts. Its triggers and views run with
-  the statements of the program.
+- **What a file can do, also with `hardened`:** give a text in an INTEGER column, which SQL allows but in a STRICT table,
+  so the types of `get` are the check that counts. Its triggers and views run with the statements of the program. And its
+  indexes can lie: `quick_check` finds a NULL in a NOT NULL column and a row that a CHECK forbids, and the file is
+  refused, but it does not hold the entries of an index against the rows, so a query can miss a row, and a UNIQUE column
+  can have a value twice. `PRAGMA integrity_check` finds these two. Without the check, a file can give any such row.
 - **What a text can do:** all that the connection may, so open the file read only where the text shall not write. It
   opens no other file, since ATTACH is not there yet and `load_extension` never is. It cannot shut the connection out of
   its own database either: a CREATE or an ALTER TABLE reads the schema that it makes, and where that cannot be read or
