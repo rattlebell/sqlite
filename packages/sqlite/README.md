@@ -769,7 +769,7 @@ not left out. The counts here are those of a run at version 0.1.0:
 
 |             | sqllogictest | the files of SQLite |
 | ----------- | ------------ | ------------------- |
-| passed      | 313,919      | 13,723              |
+| passed      | 313,919      | 13,724              |
 | unsupported | 9,442        | 5,240               |
 | left out    | 0            | 29,796              |
 
