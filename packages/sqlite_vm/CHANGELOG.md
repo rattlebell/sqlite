@@ -31,7 +31,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Failure` has the new variant `Damage`.
 - build on `rattlebell__sqlite_btree` 0.2.0 and `rattlebell__sqlite_vfs` 0.2.0 (#52)
   - `Machine::new` takes a `SharedVfs` and a `Btree` of these versions.
-- read a changed schema within the statement that changed it (#62)
+- read a changed schema within the statement that changed it (#63)
   - `SqlCompiler` has the new method `read_schema`, which `Instruction::ReadSchema` calls. One that does nothing and
     answers `Ok` leaves the schema as it knew it, and nobody else tells it of the change.
 
@@ -86,7 +86,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - exchange all pages, and tell what a connection asks of them (#59)
   - Where the flag of `Waiting` of the pager ends a wait for a lock, `VmError::code` is that of `VmError::Interrupted`,
     and a `COMMIT` that waited is rolled back.
-- let a connection change its bounds and make codes of its own (#62)
+- let a connection change its bounds and make codes of its own (#63)
   - `Machine::change_settings` changes the `MachineSettings` from the next instruction on.
   - `Machine::defers_foreign_keys` tells whether immediate foreign keys wait, which the end of a transaction turns off.
   - `Program::instruction_count` tells how many instructions a program has, and `Program::byte_count` about how many
@@ -94,7 +94,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `ResultCode::new` makes the code of a failure that no `VmError` stands for, and `ResultCode::primary` gives the one
     of its whole family.
   - `Machine::run_each` runs a statement to its end, hands out its rows one by one, and forgets it.
-- read a changed schema within the statement that changed it (#62)
+- read a changed schema within the statement that changed it (#63)
   - `Instruction::ReadSchema` has the `SqlCompiler` read a schema as `OP_ParseSchema` does. One that cannot be read
     fails the statement, which undoes its change. `Machine::take_changed_schemas` does not name one that was read so.
   - `VmError::TooManySchemaObjects` is for a compiler that finds more objects in a schema than its limit.

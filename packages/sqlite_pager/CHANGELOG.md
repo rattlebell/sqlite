@@ -13,7 +13,7 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
     `Patience::Timeout` is that number.
   - `PagerSettings` has the new fields `max_page_count` and `keeps_lock`. Their defaults keep what it did.
   - `PagerError` has the new variants `Interrupted`, `WalNeedsPath`, and `SavepointOpen`.
-- bound the cache by bytes (#62)
+- bound the cache by bytes (#63)
   - `PagerSettings::cache_limit` is a `CacheLimit`. `CacheLimit::Pages` is the number that it was before.
 
 ### Features
@@ -27,7 +27,7 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
   - `max_page_count` limits how far a database grows, and with `keeps_lock` the locks stay between two transactions.
   - `Pager::data_version`, `counters`, and `log_frame_count` tell whether somebody else changed the database, what the
     cache found, read, wrote, and holds, and how many frames the log has.
-- bound the cache by bytes (#62)
+- bound the cache by bytes (#63)
   - `CacheLimit::Bytes` allows as many pages as the bytes have room for, by the page size that the database has.
 
 ## 0.1.0
