@@ -55,7 +55,8 @@ assert_eq!(program.parameter_count(), 1);
 - `StatementPlan::fixed_columns()` gives the names of the columns of an EXPLAIN and of `PRAGMA page_size`, which stand
   in no bound statement, or `None` for any other statement.
 - `StatementPlan::read_parameters()` gives the `PlannedParameters`: what the plan rests on of the values that the
-  parameters had. `PlannedParameters::fit(&values)` says whether the plan is right with other values too.
+  parameters had. `PlannedParameters::fit(&values)` says whether the plan is right with other values too, and
+  `PlannedParameters::byte_count()` how much memory the values in it take.
 - `PlanEnvironment { catalog, statistics, settings, parameters }` is what a plan rests on beside the statement: the
   schemas it was prepared with, what ANALYZE found out about their rows, the settings of the connection that only a plan
   reads, and the values that the parameters have right now, or fewer where the last ones have none yet. The other

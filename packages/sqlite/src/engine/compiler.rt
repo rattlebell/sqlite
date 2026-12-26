@@ -7,7 +7,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::{TextEncoding, Value};
-use rattlebell__sqlite_planner::{plan, CompiledStatement, DatabaseStatistics, StatementPlan};
+use rattlebell__sqlite_planner::{plan, CompiledStatement, DatabaseStatistics, PlannedParameters, StatementPlan};
 use rattlebell__sqlite_schema::{
     prepare, BoundResultColumn, BoundStatement, Environment, PreparedStatement, SchemaError, SchemaErrorKind,
 };
@@ -17,6 +17,7 @@ use rattlebell__sqlite_vm::{
 };
 
 use crate::core::column::Column;
+use crate::core::parameter_slots::encode_slots;
 use crate::core::row_budget::RowBudget;
 use crate::engine::deep_stack::{DeepStack, Stack, SteppedStack};
 use crate::engine::own_programs::{NestedRunner, RunProgram};
@@ -27,8 +28,8 @@ use crate::engine::tasks::Task;
 
 /// A text that was compiled: what the statement at its start does, and what a program asks of it before it runs.
 ///
-/// It is good until the schemas or a setting change, and the engine compiles its text anew then. So one that a program
-/// holds stays of use, and several runs share it.
+/// It is good until the schemas or a setting change, and for the runs whose values it fits. For any other the engine
+/// compiles its text anew. So one that a program holds stays of use, and several runs share it.
 pub(crate) struct Compiled {
     /// That of the state it was made under.
     pub(crate) generation: u64,
@@ -50,6 +51,10 @@ pub(crate) struct Compiled {
     pub(crate) needs_schemas: bool,
     /// Whether it names a database. SQLite counts an EXPLAIN as its statement there too.
     pub(crate) uses_databases: bool,
+    /// The databases whose statistics are other ones behind it.
+    pub(crate) analyzed_databases: Vec<DatabaseId>,
+    /// What its program rests on of the values of its parameters, or `None` without a program.
+    planned_parameters: Option<PlannedParameters>,
 }
 
 /// What a statement does.
@@ -97,6 +102,12 @@ impl Compiled {
         self.next
     }
 
+    /// Whether its program finds every row with these values of its parameters, whose texts are in `encoding`. The plan
+    /// for one pattern of a LIKE looks only at a part of an index, which can lack the rows of another one.
+    pub(crate) fn fits(&self, values: &[Value]) -> bool {
+        self.planned_parameters.as_ref().is_none_or(|planned| planned.fit(values))
+    }
+
     /// Whether a schema has to be read before it counts. SQLite reads one for the encoding of its texts too, before a
     /// query that names no table: `cmd ::= select` in `parse.y`.
     fn rests_on_schemas(&self, is_encoding_known: bool) -> bool {
@@ -115,7 +126,9 @@ impl Compiled {
         let parameters = self.parameters.iter().map(|name| {
             size_of::<Option<String>>() + name.as_ref().map_or(0, String::len)
         });
-        columns.chain(parameters).fold(size_of::<Compiled>().saturating_add(program), usize::saturating_add)
+        let values = self.planned_parameters.as_ref().map_or(0, PlannedParameters::byte_count);
+        let own = size_of::<Compiled>().saturating_add(program).saturating_add(values);
+        columns.chain(parameters).fold(own, usize::saturating_add)
     }
 }
 
@@ -157,23 +170,27 @@ impl Compiler {
     ///
     /// A fault that an old schema can be the reason of is looked at again under the new one, as
     /// `sqlite3LockAndPrepare` does. An old schema under which the text is taken shows as its program begins.
+    ///
+    /// `values` are those that its parameters have in the next run, with their texts in UTF-8, or none where nobody
+    /// knows them yet.
     pub(crate) fn compile(
         &self,
         text: &str,
+        values: &[Value],
         origin: TextOrigin,
         runner: &mut dyn RunProgram,
     ) -> Result<Arc<Compiled>, CompileFailure> {
-        let mut compiled = self.compile_once(text, origin, runner);
+        let mut compiled = self.compile_once(text, values, origin, runner);
         if self.schemas.has_unread(runner.is_within_statement())
             && does_rest_on_schemas(&compiled, self.schemas.is_encoding_known())
         {
             self.read_old(runner)?;
-            compiled = self.compile_once(text, origin, runner);
+            compiled = self.compile_once(text, values, origin, runner);
         }
         match compiled {
             Err(failure) if !failure.is_of_text() => {
                 if self.schemas.read_outdated_in_reach(runner)? {
-                    return self.compile_once(text, origin, runner);
+                    return self.compile_once(text, values, origin, runner);
                 }
                 Err(failure)
             }
@@ -191,11 +208,12 @@ impl Compiler {
     fn compile_once(
         &self,
         text: &str,
+        values: &[Value],
         origin: TextOrigin,
         runner: &mut dyn RunProgram,
     ) -> Result<Arc<Compiled>, CompileFailure> {
         let compiled = self.schemas.ask(origin, Refusal::Fails, runner, |state, environment, deep| {
-            compile_text(text, state, environment, deep)
+            compile_text(text, values, state, environment, deep)
         });
         compiled.map(Arc::new)
     }
@@ -223,7 +241,7 @@ impl Compiler {
     ) -> Vec<Vec<Value>> {
         let (state, query, refused) = (self.state(), query.to_string(), BTreeSet::new());
         let question = |state: &CompilerState, environment: &Environment, deep: &DeepStack| {
-            compile_text(&query, state, environment, deep)
+            compile_text(&query, &[], state, environment, deep)
         };
         let origin = TextOrigin::Connection;
         let asked = runner.stack().run_deep(|deep| ask_once(&state, origin, &refused, &question, deep));
@@ -248,7 +266,8 @@ impl SqlCompiler for Compiler {
         host: &mut dyn HostStatement,
     ) -> Result<Arc<Program>, CallError> {
         let mut runner = NestedRunner { host, stack: Stack::Unknown };
-        match &Compiler::compile(self, sql, TextOrigin::Nested(settings), &mut runner)?.work {
+        // The table gives the values later and keeps the program for others, and one made without any is right for all.
+        match &Compiler::compile(self, sql, &[], TextOrigin::Nested(settings), &mut runner)?.work {
             Work::Program(program) => Ok(Arc::clone(program)),
             Work::Task(_) => Err(CallError::failed("a statement about the connection runs in no other statement")),
             Work::Nothing => Err(CallError::failed("the text that runs in a statement holds none")),
@@ -285,6 +304,7 @@ fn does_rest_on_schemas(compiled: &Result<Arc<Compiled>, CompileFailure>, is_enc
 
 fn compile_text(
     text: &str,
+    values: &[Value],
     state: &CompilerState,
     environment: &Environment,
     _: &DeepStack,
@@ -304,12 +324,14 @@ fn compile_text(
         is_query: false,
         needs_schemas: false,
         uses_databases: false,
+        analyzed_databases: Vec::new(),
+        planned_parameters: None,
     };
     let Some(statement) = prepared.statement else {
         return next.map_or(Ok(empty), |place| Err(refuse_nul(place)));
     };
 
-    let plan = plan(&statement, &state.plan_environment())?;
+    let plan = plan(&statement, &state.plan_environment(&encode_slots(values, state.encoding)))?;
     let (work, columns, needs_schemas) = match plan.compile()? {
         CompiledStatement::Program(program) => {
             if program.instruction_count() > state.limits.program_instructions {
@@ -332,6 +354,8 @@ fn compile_text(
         is_query: matches!(statement.kind, BoundStatement::Select(_)),
         needs_schemas,
         uses_databases: !statement.databases.is_empty(),
+        analyzed_databases: analyzed_databases(&statement),
+        planned_parameters: Some(plan.read_parameters().clone()),
         ..empty
     })
 }
@@ -400,6 +424,15 @@ fn changes_rows(statement: &PreparedStatement) -> bool {
     let is_change =
         matches!(statement.kind, BoundStatement::Insert(_) | BoundStatement::Update(_) | BoundStatement::Delete(_));
     is_change && statement.explain.is_none()
+}
+
+fn analyzed_databases(statement: &PreparedStatement) -> Vec<DatabaseId> {
+    match &statement.kind {
+        BoundStatement::Analyze(analyze) if statement.explain.is_none() => {
+            analyze.databases.iter().map(|analyzed| analyzed.database).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn rests_on_schemas(statement: &PreparedStatement) -> bool {
