@@ -219,7 +219,8 @@ const writeIndexFilter = (random, { columns }) =>
   ]);
 };
 
-// What an index holds beside them: what SQLite simplifies, what stands in a mark, a comparison of rows, and JSON.
+// What an index holds beside them: what SQLite simplifies, what stands in a mark, a comparison of rows, and JSON. In
+// GROUP BY sqlite3 loses the collation that such a value names, as the README of sqlite_planner says, so it is BINARY.
 const indexExpressions = [
   ...generatedExpressions,
   ...comparisons,
@@ -228,7 +229,7 @@ const indexExpressions = [
   (column) => `0 OR likely(${column})`,
   (column) => `NOT (${column} AND 0)`,
   (column) => `likely(${column})`,
-  (column) => `typeof(${column}) COLLATE nocase`,
+  (column) => `typeof(${column}) COLLATE binary`,
   (column) => `(${column}, 1) < (2, 3)`,
   (column) => `json_quote(typeof(${column}))`,
 ];

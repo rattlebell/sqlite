@@ -5,8 +5,8 @@
 use rattlebell__sqlite_format::SortDirection;
 use rattlebell__sqlite_functions::{AggregateShortcut, Implementation};
 use rattlebell__sqlite_schema::{
-    BoundAggregate, BoundColumn, BoundExpression, BoundExpressionKind, BoundQuery, BoundSelect, BoundSourceKind,
-    ColumnIndex, IndexChoice, ResultOrder, RowField, RowReference, SortOrder, SortTerm,
+    BoundAggregate, BoundColumn, BoundExpression, BoundExpressionKind, BoundQuery, BoundSourceKind, ColumnIndex,
+    IndexChoice, ResultOrder, RowField, RowReference, SortOrder, SortTerm,
 };
 use rattlebell__sqlite_syntax::{Limit, NullsPosition};
 
@@ -14,8 +14,10 @@ use crate::access::entry::OpenLoops;
 use crate::access::{LoopPurpose, OrderUse};
 use crate::choose::select::calls::distinct_argument;
 use crate::choose::select::core::{ordered_expressions, CoreQuestion};
+use crate::choose::select::derived::JoinedSources;
 use crate::choose::select::gathered::GatheredRow;
 use crate::choose::select::grouping::{distinct_plan, own_order, wanted_argument, wanted_term};
+use crate::choose::select::WantedRows;
 use crate::choose::Chooser;
 use crate::cost::estimate::LogEstimate;
 use crate::error::PlanError;
@@ -23,13 +25,18 @@ use crate::expression::computed_row::ExpressionPlace;
 use crate::expression::known_rows::KnownRows;
 use crate::plan::aggregate::{AggregatePlan, CountPlan, ValueRow};
 use crate::plan::loops::{LoopPlan, RowDistinction};
-use crate::plan::select::{CorePlan, RowsPlan};
+use crate::plan::select::{CorePlan, RowsPlan, SelectPlan};
 
 impl Chooser<'_> {
-    pub(crate) fn aggregate_core(&mut self, question: CoreQuestion<'_>) -> Result<CorePlan, PlanError> {
+    pub(crate) fn aggregate_core(
+        &mut self,
+        question: CoreQuestion<'_>,
+        joined: &JoinedSources<'_>,
+    ) -> Result<(CorePlan, LogEstimate), PlanError> {
         let CoreQuestion { query, order_by, .. } = question;
         let mut row = self.gathered_row(query)?;
-        let read = query.results.iter().map(|result| row.read(result, question.place_of_results));
+        let place = question.wanted.place_of_results();
+        let read = query.results.iter().map(|result| row.read(result, place));
         let mut results = read.collect::<Result<Vec<_>, _>>()?;
         // There is one row to order, and still its terms take part in what is gathered.
         row.read_order(question)?;
@@ -39,7 +46,7 @@ impl Chooser<'_> {
         let rows = match self.simple_count(query, &row)? {
             Some(count) => RowsPlan::Count(count),
             None => {
-                let loops = self.aggregate_loops(query, order_by, &row)?;
+                let loops = self.aggregate_loops((query, joined), order_by, &row)?;
                 let read = row.calls.iter().map(|call| {
                     let computed = call.computed_parts(call.expression.clone())?;
                     loops.read_entries_at(&computed, call.place())
@@ -48,17 +55,18 @@ impl Chooser<'_> {
                 let loops = loops.settle(row.columns.values.iter().chain(&calls))?;
                 let bare_columns = std::mem::take(&mut row.columns.values);
                 let (parts, row_count) = ((bare_columns, calls), loops.notes.row_count);
-                RowsPlan::Aggregate(Box::new(self.gathered_plan(&loops, &row, parts, row_count, having)?))
+                let loops = self.planned_loops(&loops)?;
+                RowsPlan::Aggregate(Box::new(self.gathered_plan(loops, &row, parts, row_count, having)?))
             }
         };
         // No DISTINCT looks at the one row, so an EXISTS needs none of its values.
-        if question.is_for_existence {
+        if question.wanted == WantedRows::Any {
             results.clear();
         }
-        let mut core = CorePlan::unsorted(rows, self.expressions_at(&results, question.place_of_results)?);
+        let mut core = CorePlan::unsorted(rows, self.expressions_at(&results, place)?);
         // SQLite says that it looks for equal rows, though it has one alone.
         core.distinct = query.is_distinct.then(|| distinct_plan(&query.results, RowDistinction::Unknown));
-        Ok(core)
+        Ok((core, LogEstimate::ONE))
     }
 
     /// The empty row of a query.
@@ -74,6 +82,7 @@ impl Chooser<'_> {
     pub(crate) fn take_in_row(&mut self, row: &GatheredRow) -> Result<(), PlanError> {
         row.check_arguments()?;
         self.first_calls.take_in(row);
+        self.known_rows.functions.extend([row.functions, row.first_calls]);
         for (place, call) in row.calls.iter().enumerate() {
             let field = RowField::Column(ColumnIndex::new(place));
             let column_of = |source| BoundColumn { row: RowReference::Source(source), field };
@@ -83,6 +92,9 @@ impl Chooser<'_> {
             if self.known_rows.can_give_subtype(&call.expression) {
                 self.known_rows.with_subtypes.extend([row.functions, row.first_calls].map(column_of));
             }
+            if !self.known_rows.is_deterministic(&call.expression) {
+                self.known_rows.over_changing_values.extend([row.functions, row.first_calls].map(column_of));
+            }
         }
         Ok(())
     }
@@ -90,14 +102,13 @@ impl Chooser<'_> {
     /// The plan of `row`, whose columns and calls are computed as the given ones, within loops of `row_count` rows.
     pub(crate) fn gathered_plan(
         &mut self,
-        loops: &LoopPlan<BoundSelect>,
+        loops: LoopPlan<SelectPlan>,
         row: &GatheredRow,
         (columns, calls): (Vec<BoundExpression>, Vec<BoundExpression>),
         row_count: LogEstimate,
         having: Option<BoundExpression>,
     ) -> Result<AggregatePlan, PlanError> {
         let distinction = loops.order.distinction;
-        let loops = self.planned_loops(loops)?;
         self.known_rows.gathered.extend(row.columns.rows());
         let (bare_columns, functions) = self.within_rows(row_count, |chooser| {
             let calls = row.calls.iter().zip(&calls);
@@ -116,7 +127,7 @@ impl Chooser<'_> {
 
     fn aggregate_loops(
         &mut self,
-        query: &BoundQuery,
+        (query, joined): (&BoundQuery, &JoinedSources<'_>),
         order_by: &[ResultOrder],
         row: &GatheredRow,
     ) -> Result<OpenLoops, PlanError> {
@@ -124,10 +135,13 @@ impl Chooser<'_> {
             [call] if query.having.is_none() => first_row_term(call.aggregate()?, &self.known_rows),
             _ => None,
         };
+        // It is a copy of the argument.
+        self.shared_reads.count_in(first_row.iter().map(|term| &term.expression));
         let is_alone = row.columns.values.is_empty();
         let distinct = distinct_argument(&row.calls)?.filter(|_| is_alone);
         let purpose = LoopPurpose::Query {
             results: &query.results,
+            sources: &query.sources,
             order_by: first_row.iter().map(wanted_term).collect(),
             order_use: if first_row.is_some() { OrderUse::FirstRow } else { OrderUse::Sorting },
             wants_sorted: false,
@@ -135,7 +149,7 @@ impl Chooser<'_> {
             limit: None,
             gathered: Some(query.having.iter().chain(ordered_expressions(order_by)).collect()),
         };
-        self.query_loops(query, &[], purpose)
+        self.query_loops(query, joined, &[], purpose)
     }
 
     /// The count of a whole table, if that is all the query asks for. SQLite takes the tree with the shortest entries.

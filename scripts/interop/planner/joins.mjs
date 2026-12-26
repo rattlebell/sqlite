@@ -30,8 +30,14 @@ const terms = repeatByWeight([
 const writeOn = (random, joined, before) =>
 {
   const count = random.pickFrom([1, 1, 1, 2, 2, 3]);
+  const { statement } = joined;
+  const { isInOn = false } = statement;
+  // What is written in between looks at it.
+  statement.isInOn = true;
+  const conditions = Array.from({ length: count }, () => random.pickFrom(terms)(random, joined, before));
+  statement.isInOn = isInOn;
 
-  return ` ON ${Array.from({ length: count }, () => random.pickFrom(terms)(random, joined, before)).join(' AND ')}`;
+  return ` ON ${conditions.join(' AND ')}`;
 };
 
 const joinWords = [
@@ -62,32 +68,35 @@ const joinSource = (random, source, before) =>
   return `${word}${source.written}${kind === 2 ? '' : writeOn(random, source.scope, before.scope)}`;
 };
 
-// A query over two or more of the tables, or over one of them several times. pickSource is as pickTable of scopes.mjs.
-export const buildJoin = (random, { tables, sourceCount }, encoding, pickSource = pickTable) =>
+// Two to sourceCount sources as one of scopes.mjs, each under the alias with its number. pickSource is as pickTable of
+// scopes.mjs, and shared what it gets for each.
+export const joinSources = (random, { sourceCount, alias, ...shared }, pickSource) =>
 {
-  const writeInnerQuery = isPicked(random, 3) ? innerQueriesOver(tables, pickSource) : null;
-  const shared = {
-    tables: tables, encoding: encoding, statement: { hasFault: false }, writeInnerQuery: writeInnerQuery,
-  };
   const sources = [];
 
   for (let i = 2 + random.pickBelow(sourceCount - 1); i > 0; i -= 1)
   {
-    sources.push(pickSource(random, { ...shared, alias: `s${sources.length + 1}`, earlier: [...sources] }));
+    sources.push(pickSource(random, { ...shared, alias: `${alias}${sources.length + 1}`, earlier: [...sources] }));
   }
 
-  const [first, ...others] = sources;
-  let from = ` FROM ${first.written}`;
-  let before = { names: first.names, scope: first.scope };
+  return sources.reduce((before, source) => ({
+    names: [...before.names, ...source.names],
+    written: `${before.written}${joinSource(random, source, before)}`,
+    scope: mergeScopes(random, [before.scope, source.scope]),
+  }));
+};
 
-  for (const source of others)
-  {
-    from += joinSource(random, source, before);
-    before = {
-      names: [...before.names, ...source.names],
-      scope: mergeScopes(random, [before.scope, source.scope]),
-    };
-  }
+// A query over two or more of the tables, or over one of them several times. statement is as in a scope.
+export const buildJoin = (
+  random,
+  { tables, sourceCount },
+  encoding,
+  { pickSource = pickTable, statement = { hasFault: false } } = {},
+) =>
+{
+  const writeInnerQuery = isPicked(random, 3) ? innerQueriesOver(tables, pickSource) : null;
+  const shared = { tables: tables, encoding: encoding, statement: statement, writeInnerQuery: writeInnerQuery };
+  const { scope, written } = joinSources(random, { ...shared, sourceCount: sourceCount, alias: 's' }, pickSource);
 
-  return encodeStatement(writeQuery(random, before.scope, from));
+  return encodeStatement(writeQuery(random, scope, ` FROM ${written}`));
 };

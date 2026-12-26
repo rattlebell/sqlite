@@ -4,15 +4,17 @@
 //! condition is checked. `where.c` with the decisions of `wherecode.c`.
 
 mod candidates;
+pub(crate) mod derived;
 mod distinct;
 pub(crate) mod entry;
 mod place;
-mod solver;
+pub(crate) mod solver;
 mod terms;
 mod virtual_table;
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
@@ -23,6 +25,7 @@ use rattlebell__sqlite_syntax::JoinKind;
 use rattlebell__sqlite_vm::VirtualTable;
 
 use crate::access::candidates::tree::SearchedSource;
+use crate::access::derived::DerivedRows;
 use crate::access::entry::OpenLoops;
 use crate::access::place::choose_loops;
 use crate::access::solver::{distinct_rows, rows_before_loops, LoopSearch};
@@ -36,7 +39,7 @@ use crate::expression::inner_query::QueryCopies;
 use crate::expression::known_rows::KnownRows;
 use crate::expression::parameters::BoundParameters;
 use crate::expression::sources::SourceSet;
-use crate::plan::loops::{LoopOrder, LoopPlan, QueryStage, RowDistinction};
+use crate::plan::loops::{is_same_table, LoopOrder, LoopPlan, QueryStage, RowDistinction};
 
 /// How many terms of ORDER BY SQLite looks at to do without a sorter. It sorts by more of them also where there is one
 /// row at most. `BMS` in `sqliteInt.h`.
@@ -56,6 +59,8 @@ pub(crate) struct LoopQuestion<'q> {
     pub(crate) sources: &'q [BoundSource],
     /// The same sources with the joins as they are written, before `strengthen_joins`.
     pub(crate) written_sources: &'q [BoundSource],
+    /// What the queries among the sources give, each by its source.
+    pub(crate) derived: &'q BTreeMap<SourceId, DerivedRows>,
     /// The condition of WHERE.
     pub(crate) filter: Option<&'q BoundExpression>,
     /// The conditions of HAVING that are the same for all rows of a group, so that they hold for each of them. They
@@ -75,6 +80,8 @@ pub(crate) enum LoopPurpose<'q> {
     /// A query reads them.
     Query {
         results: &'q [BoundExpression],
+        /// What it reads, as it is written.
+        sources: &'q [BoundSource],
         /// The order that is wanted.
         order_by: Vec<WantedTerm<'q>>,
         order_use: OrderUse,
@@ -84,7 +91,7 @@ pub(crate) enum LoopPurpose<'q> {
         /// The values of which equal ones count once. `WHERE_WANT_DISTINCT`.
         distinct: Option<Vec<WantedTerm<'q>>>,
         /// LIMIT, where each row of the loops is one of the query.
-        limit: Option<&'q BoundLimit>,
+        limit: Option<QueryLimit<'q>>,
         /// What a query that gathers the rows in groups reads beside its results, or `None` for any other one.
         gathered: Option<Vec<&'q BoundExpression>>,
     },
@@ -103,6 +110,24 @@ pub(crate) enum LoopPurpose<'q> {
     /// The last pass of a RIGHT JOIN looks for those without a match. Whoever goes on with one reads it in its table.
     /// `WHERE_RIGHT_JOIN` in `sqliteInt.h`, without a query like `Count`.
     Unmatched,
+}
+
+/// A LIMIT with the rows that it counts.
+#[derive(Clone, Copy)]
+pub(crate) struct QueryLimit<'q> {
+    pub(crate) written: &'q BoundLimit,
+    pub(crate) reach: LimitReach,
+}
+
+/// Whose rows a LIMIT counts.
+#[derive(Debug, Clone, Copy, core::cmp::PartialEq, core::cmp::Eq)]
+pub(crate) enum LimitReach {
+    /// Those of the query alone.
+    Query,
+    /// Those of a compound whose queries run one behind the other, and this is the first one. `SF_Compound`.
+    CompoundFromFirst,
+    /// The same for a query behind the first. Nobody knows ahead how many rows are left for it.
+    CompoundFromLater,
 }
 
 /// What an order is wanted for, which says how far the rows have to be in it.
@@ -148,7 +173,7 @@ pub(crate) struct WantedTerm<'q> {
 pub(crate) struct TableSource<'q> {
     pub(crate) id: SourceId,
     pub(crate) name: &'q SourceName,
-    /// The table, which `table_of` gives for a virtual one.
+    /// The table, which is made up for a virtual one and for a query.
     pub(crate) table: &'q Arc<BoundTable>,
     pub(crate) provider: RowProvider<'q>,
     /// The columns of it that the statement names.
@@ -171,6 +196,8 @@ pub(crate) enum RowProvider<'q> {
     Trees(&'q IndexChoice),
     /// The module of a virtual table, for the arguments that the statement has behind its name.
     Virtual { handle: &'q Arc<VirtualTable>, arguments: &'q [BoundExpression] },
+    /// A query behind FROM.
+    Derived(&'q DerivedRows),
 }
 
 /// In which conditions the row of a source counts as one that can be missing. SQLite marks the names of its columns
@@ -217,6 +244,15 @@ impl TableSource<'_> {
     pub(crate) fn keeps_place(&self) -> bool {
         self.is_joined_outer() || self.join == JoinKind::Cross
     }
+
+    /// Whether it reads the same table as another source. SQLite has one table for all uses of a view, but its own for
+    /// each other query behind FROM, whatever that is called.
+    pub(crate) fn reads_same_table(&self, other: &TableSource<'_>) -> bool {
+        match (self.provider, other.provider) {
+            (RowProvider::Derived(_), RowProvider::Derived(_)) => Arc::ptr_eq(self.table, other.table),
+            _ => is_same_table(self.table, other.table),
+        }
+    }
 }
 
 impl OrderUse {
@@ -231,6 +267,7 @@ impl<'q> LoopPurpose<'q> {
     pub(crate) fn of_bare_rows() -> LoopPurpose<'q> {
         LoopPurpose::Query {
             results: &[],
+            sources: &[],
             order_by: Vec::new(),
             order_use: OrderUse::Sorting,
             wants_sorted: false,
@@ -279,7 +316,8 @@ pub(crate) fn plan_loops(question: &LoopQuestion<'_>, numbering: &mut Numbering)
     if question.sources.len() > MOST_SOURCES {
         return Err(PlanErrorKind::TooManyTables { maximum: MOST_SOURCES }.into());
     }
-    let tables = question.sources.iter().map(table_of_source).collect::<Result<Vec<_>, _>>()?;
+    let tables = question.sources.iter().map(|source| table_of_source(source, question.derived));
+    let tables = tables.collect::<Result<Vec<_>, _>>()?;
     let sources = table_sources(question.sources, &tables, question.written_sources);
     let room_for_terms = Cell::new(MOST_LOOKED_AT_TERMS);
     let conditions = conditions_of(question.filter, &sources, question.group_conditions);
@@ -304,8 +342,14 @@ pub(crate) fn plan_loops(question: &LoopQuestion<'_>, numbering: &mut Numbering)
         let notes = LoopNotes { row_count, copies: terms.copies.clone() };
         return Ok(OpenLoops::of(LoopPlan { constant_checks, levels: Vec::new(), order, notes }));
     }
-    let estimated = |source| SearchedSource::new(source, question.environment.estimate(source.table));
-    let searched: Vec<_> = sources.iter().map(estimated).collect();
+    let searched = sources.iter().map(|source| {
+        let estimate = match source.provider {
+            RowProvider::Derived(rows) => rows.estimate(),
+            RowProvider::Trees(_) | RowProvider::Virtual { .. } => question.environment.estimate(source.table),
+        };
+        SearchedSource::new(source, estimate)
+    });
+    let searched: Vec<_> = searched.collect();
     let search = LoopSearch {
         sources: &searched,
         terms: &terms,
@@ -317,17 +361,24 @@ pub(crate) fn plan_loops(question: &LoopQuestion<'_>, numbering: &mut Numbering)
 }
 
 /// The table that has the rows of a source, with what gives them.
-fn table_of_source(source: &BoundSource) -> Result<(Cow<'_, Arc<BoundTable>>, RowProvider<'_>), PlanError> {
-    let unsupported = match &source.kind {
-        BoundSourceKind::Table { table, index } => return Ok((Cow::Borrowed(table), RowProvider::Trees(index))),
+fn table_of_source<'q>(
+    source: &'q BoundSource,
+    derived: &'q BTreeMap<SourceId, DerivedRows>,
+) -> Result<(Cow<'q, Arc<BoundTable>>, RowProvider<'q>), PlanError> {
+    match &source.kind {
+        BoundSourceKind::Table { table, index } => Ok((Cow::Borrowed(table), RowProvider::Trees(index))),
         BoundSourceKind::Virtual { table, arguments } => {
             let provider = RowProvider::Virtual { handle: table.declared.handle(), arguments };
-            return Ok((Cow::Owned(Arc::new(table_of(table))), provider));
+            Ok((Cow::Owned(Arc::new(table_of(table))), provider))
         }
-        BoundSourceKind::Query { .. } => "a query behind FROM",
-        BoundSourceKind::Recursive(_) => "a common table that reads itself",
-    };
-    Err(PlanErrorKind::Unsupported(unsupported).into())
+        BoundSourceKind::Query { .. } => {
+            let rows = derived.get(&source.id).ok_or(PlanErrorKind::Inconsistent)?;
+            Ok((Cow::Borrowed(&rows.table), RowProvider::Derived(rows)))
+        }
+        BoundSourceKind::Recursive(_) => {
+            Err(PlanErrorKind::Unsupported("a common table that reads itself").into())
+        }
+    }
 }
 
 /// The sources with what the joins around each of them mean for it, those that count and those that are written.
