@@ -49,6 +49,8 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
   copies the log into the database and deletes it.
   - `Pager::open_temporary(vfs, settings: PagerSettings)` gives an empty database over `Vfs::open_temporary`, a file
     that no path names and that goes with the pager.
+  - `Pager::open_image(vfs, image: &[u8], settings)` gives a database over such a file that begins as the bytes of a
+    database file. One in WAL mode has a rollback journal here.
   - Transactions: `begin_read`, `begin_write(WriteIntent)`, `commit`, `rollback`, `end_read`, and `transaction`, which
     gives the `TransactionState`. A commit or a rollback goes on with the transaction that reads, until `end_read`.
   - Savepoints: `open_savepoint` gives the index, `release_savepoint(index)`, `rollback_to_savepoint(index)`, and

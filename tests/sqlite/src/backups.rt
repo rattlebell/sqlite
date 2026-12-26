@@ -1,0 +1,715 @@
+//! The online backup: what arrives, what others see of it between two steps, and what a failure or a crash leaves.
+
+use std::mem;
+use std::sync::Arc;
+
+use rattlebell__sqlite::{
+    Authorization, Backup, Connection, CopyProgress, DatabasePlace, Error, ErrorKind, JournalMode, MemoryVfs, OpenMode,
+    Settings, Synchronous, TextEncoding,
+};
+use sqlite_test_support::crash_sweep::{states_of, sweep, sweep_recoveries, CrashChain};
+use sqlite_test_support::crash_vfs::{Crash, CrashVfs};
+use sqlite_test_support::files::{crash_of_program, read_file};
+use sqlite_test_support::watched_vfs::{refuse_every_call, WatchedVfs};
+
+use crate::support::{
+    connect, connect_in_encoding, connect_to, connect_to_file, failure, rows, settings_over, shown, PATH,
+};
+
+pub fn run() {
+    steps_end_with_the_whole_database();
+    an_empty_database_is_copied_too();
+    both_connections_go_on_between_and_behind();
+    a_change_of_the_source_arrives();
+    a_write_of_the_source_is_in_the_way();
+    each_name_is_a_database();
+    a_destination_in_use_is_refused();
+    a_destination_that_is_only_read_is_refused();
+    a_lock_of_another_connection_is_in_the_way();
+    a_file_is_not_copied_into_itself();
+    the_destination_keeps_its_journal_mode();
+    the_pages_take_the_size_of_the_source();
+    the_encoding_comes_with_the_pages();
+    a_temporary_database_that_begins_anew_is_another_one();
+    a_source_that_is_detached_is_gone();
+    a_copy_that_is_given_up_leaves_the_old_database();
+    a_limit_of_pages_holds();
+    a_hardened_destination_is_looked_through_again();
+    what_was_known_of_the_old_schema_is_forgotten();
+    no_authorizer_is_asked();
+    every_refused_call_leaves_a_whole_database();
+    a_crash_leaves_the_old_database_or_the_new_one();
+}
+
+/// The file of the source, beside that of the destination at `PATH`.
+const SOURCE: &str = "source.db";
+
+/// A table over some twenty pages, with an index, a view, and a trigger.
+const SCRIPT: &str = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c); CREATE INDEX i ON t(b); \
+    CREATE VIEW v AS SELECT b FROM t; CREATE TABLE log(a); \
+    CREATE TRIGGER r AFTER INSERT ON t WHEN new.a > 100 BEGIN INSERT INTO log VALUES(new.a); END; \
+    INSERT INTO t VALUES(1, 'row 1', zeroblob(3000)), (2, 'row 2', zeroblob(3000)); \
+    INSERT INTO t SELECT a + 2, 'row ' || (a + 2), c FROM t; INSERT INTO t SELECT a + 4, 'row ' || (a + 4), c FROM t; \
+    INSERT INTO t SELECT a + 8, 'row ' || (a + 8), c FROM t; INSERT INTO t SELECT a + 16, 'more', c FROM t WHERE a < 3";
+
+const OLD_SCRIPT: &str = "CREATE TABLE old(a); INSERT INTO old VALUES('as before')";
+
+const READ: &str = "SELECT a, b, length(c) FROM t ORDER BY b DESC";
+
+const READ_OLD: &str = "SELECT a FROM old";
+
+/// The two ways to keep a database whole. The other modes of a rollback journal differ from `Delete` in its end alone.
+const MODES: [JournalMode; 2] = [JournalMode::Delete, JournalMode::Wal];
+
+fn main_to_main<'c>(source: &'c Connection, destination: &'c mut Connection) -> Backup<'c> {
+    Backup::begin(source, "main", destination, "main").unwrap()
+}
+
+/// Both connections over files of their own in one file system, with what `SCRIPT` and `OLD_SCRIPT` make in them.
+fn source_and_destination(files: &MemoryVfs) -> (Connection, Connection) {
+    let (source, destination) = (connect_to_file(files, SOURCE), connect(files));
+    source.run_script(SCRIPT).unwrap();
+    destination.run_script(OLD_SCRIPT).unwrap();
+    (source, destination)
+}
+
+fn open_with(files: &MemoryVfs, path: &str, change: impl FnOnce(&mut Settings)) -> Connection {
+    let place = DatabasePlace::File { path: String::from(path), access: OpenMode::ReadWriteCreate };
+    let mut settings = Settings { place, ..settings_over(Arc::new(files.clone())) };
+    change(&mut settings);
+    Connection::open_with(settings).unwrap()
+}
+
+fn page_count(connection: &Connection) -> u32 {
+    rows(connection, "PRAGMA page_count")[0].parse().unwrap()
+}
+
+/// The error of a step, or of a begin without its backup.
+#[track_caller]
+fn refusal<Answer>(answer: Result<Answer, Error>) -> (ErrorKind, i32, String) {
+    failure(answer)
+}
+
+fn locked() -> (ErrorKind, i32, String) {
+    (ErrorKind::Busy, 5, String::from("database is locked"))
+}
+
+/// The connection has the database that `SCRIPT` makes, and it is whole.
+#[track_caller]
+fn check_copied(connection: &Connection) {
+    assert_eq!(rows(connection, READ), rows(&connect_to(SCRIPT), READ));
+    assert_eq!(rows(connection, "PRAGMA integrity_check"), ["ok"]);
+}
+
+fn steps_end_with_the_whole_database() {
+    let files = MemoryVfs::new(1, 0);
+    let (source, mut destination) = source_and_destination(&files);
+    let pages = page_count(&source);
+    let mut backup = main_to_main(&source, &mut destination);
+    assert_eq!(backup.progress(), None);
+    // A step without pages tells what there is to do.
+    assert_eq!(backup.step(0), Ok(CopyProgress { pages_left: pages, page_count: pages }));
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        let progress = backup.step(4).unwrap();
+        assert_eq!(progress, CopyProgress { pages_left: pages.saturating_sub(4 * steps), page_count: pages });
+        assert_eq!(backup.progress(), Some(progress));
+        if progress.is_done() {
+            break;
+        }
+        // Nobody else sees the half of it.
+        assert_eq!(refusal(connect(&files).query(READ_OLD, ())), locked());
+    }
+    assert_eq!(steps, pages.div_ceil(4));
+    // From here on a step does nothing, also where the source goes on, and locks nothing.
+    source.execute("DELETE FROM t", ()).unwrap();
+    assert_eq!(backup.step(1), Ok(CopyProgress { pages_left: 0, page_count: pages }));
+    assert_eq!(backup.run(), Ok(()));
+    check_copied(&connect(&files));
+    drop(backup);
+    check_copied(&destination);
+    // The trigger came too.
+    destination.execute("INSERT INTO t VALUES(200, 'new', NULL)", ()).unwrap();
+    assert_eq!(rows(&destination, "SELECT a FROM log"), ["200"]);
+}
+
+fn an_empty_database_is_copied_too() {
+    let (source, mut destination) = (connect_to(SCRIPT), connect_to(""));
+    main_to_main(&source, &mut destination).run().unwrap();
+    check_copied(&destination);
+
+    let empty = connect_to("");
+    let mut backup = main_to_main(&empty, &mut destination);
+    assert_eq!(backup.step(1), Ok(CopyProgress { pages_left: 0, page_count: 0 }));
+    drop(backup);
+    assert_eq!(rows(&destination, "SELECT count(*) FROM sqlite_schema"), ["0"]);
+    assert_eq!(rows(&destination, "PRAGMA integrity_check"), ["ok"]);
+    destination.run_script(OLD_SCRIPT).unwrap();
+
+    // As in SQLite the first page comes with it.
+    let mut second = connect_to("");
+    main_to_main(&empty, &mut second).run().unwrap();
+    assert_eq!((page_count(&empty), page_count(&second)), (0, 1));
+}
+
+/// Rows that stream on the source go on over the steps, and others read and write it between two of them.
+fn both_connections_go_on_between_and_behind() {
+    let files = MemoryVfs::new(1, 0);
+    let (source, mut destination) = source_and_destination(&files);
+    let mut stream = source.stream("SELECT a FROM t ORDER BY a", ()).unwrap();
+    assert!(stream.next().unwrap().is_ok());
+    let mut backup = main_to_main(&source, &mut destination);
+    backup.step(3).unwrap();
+    assert!(stream.next().unwrap().is_ok());
+    assert_eq!(rows(&connect_to_file(&files, SOURCE), "SELECT count(*) FROM t"), ["18"]);
+    backup.run().unwrap();
+    assert_eq!(stream.count(), 16);
+    drop(backup);
+    check_copied(&destination);
+
+    // Nor does a transaction of the source that only reads keep it from a backup.
+    let mut source = source;
+    let transaction = source.begin().unwrap();
+    rows(&transaction, READ);
+    main_to_main(&transaction, &mut destination).run().unwrap();
+    transaction.commit().unwrap();
+    check_copied(&destination);
+}
+
+fn a_change_of_the_source_arrives() {
+    for journal_mode in MODES {
+        for by_another in [false, true] {
+            // In WAL mode a database belongs to one connection.
+            if by_another && journal_mode == JournalMode::Wal {
+                continue;
+            }
+            let files = MemoryVfs::new(1, 0);
+            connect(&files).run_script(OLD_SCRIPT).unwrap();
+            let mut destination = connect(&files);
+            let source = open_with(&files, SOURCE, |settings| settings.journal_mode = Some(journal_mode));
+            source.run_script(SCRIPT).unwrap();
+            let pages = page_count(&source);
+
+            let mut backup = main_to_main(&source, &mut destination);
+            assert_eq!(backup.step(pages - 1).unwrap().pages_left, 1);
+            let other = by_another.then(|| connect_to_file(&files, SOURCE));
+            let writer = other.as_ref().unwrap_or(&source);
+            // One change of a page that was copied, and one that adds pages.
+            writer.run_script("UPDATE t SET b = 'changed' WHERE a = 1; CREATE TABLE late(a)").unwrap();
+            let progress = backup.step(1).unwrap();
+            // The copy began anew, with one page out of one more than before.
+            assert_eq!(progress, CopyProgress { pages_left: pages, page_count: pages + 1 });
+            backup.run().unwrap();
+            drop(backup);
+            let context = (journal_mode, by_another);
+            assert_eq!(rows(&destination, READ), rows(&source, READ), "{context:?}");
+            assert_eq!(rows(&destination, "SELECT b FROM t WHERE a = 1"), ["changed"], "{context:?}");
+            assert_eq!(rows(&destination, "SELECT count(*) FROM late"), ["0"], "{context:?}");
+            assert_eq!(rows(&destination, "PRAGMA integrity_check"), ["ok"], "{context:?}");
+        }
+    }
+}
+
+/// What the connection of the source has not committed goes nowhere.
+fn a_write_of_the_source_is_in_the_way() {
+    let files = MemoryVfs::new(1, 0);
+    let (source, mut destination) = source_and_destination(&files);
+    let mut backup = main_to_main(&source, &mut destination);
+    let progress = backup.step(2).unwrap();
+    source.run_script("BEGIN; UPDATE t SET b = 'open'").unwrap();
+    for _ in 0..2 {
+        assert_eq!(refusal(backup.step(2)), locked());
+    }
+    assert_eq!(backup.progress(), Some(progress));
+    source.execute("ROLLBACK", ()).unwrap();
+
+    // The same while a statement that writes stands on a row, which is a transaction of its own.
+    let mut stream = source.stream("UPDATE t SET c = c RETURNING a", ()).unwrap();
+    assert!(stream.next().unwrap().is_ok());
+    assert_eq!(refusal(backup.run()), locked());
+    drop(stream);
+    backup.run().unwrap();
+    drop(backup);
+    check_copied(&destination);
+}
+
+fn each_name_is_a_database() {
+    let files = MemoryVfs::new(1, 0);
+    let source = connect_to("CREATE TEMP TABLE t(a); INSERT INTO t VALUES('of temp')");
+    source.run_script("ATTACH ':memory:' AS X; CREATE TABLE x.t(a); INSERT INTO x.t VALUES('of x')").unwrap();
+    let mut destination = connect(&files);
+    destination.run_script("ATTACH 'other.db' AS y").unwrap();
+    for (from, to, expected) in [
+        ("temp", "Y", "of temp"),
+        ("x", "temp", "of x"),
+        ("TEMP", "main", "of temp"),
+        ("x", "main", "of x"),
+        ("main", "y", ""),
+    ] {
+        Backup::begin(&source, from, &mut destination, to).unwrap().run().unwrap();
+        let count = rows(&destination, &format!("SELECT count(*) FROM {to}.sqlite_schema"));
+        assert_eq!(count, [if expected.is_empty() { "0" } else { "1" }], "{from} to {to}");
+        if !expected.is_empty() {
+            assert_eq!(rows(&destination, &format!("SELECT a FROM {to}.t")), [expected], "{from} to {to}");
+        }
+    }
+    assert_eq!(rows(&connect(&files), "SELECT a FROM t"), ["of x"]);
+
+    // The name of the source counts first, and one with a NUL is that of no database.
+    for (from, to, unknown) in [("z", "zz", "z"), ("main", "zz", "zz"), ("", "main", "")] {
+        let expected = (ErrorKind::Statement, 1, format!("unknown database {unknown}"));
+        assert_eq!(refusal(Backup::begin(&source, from, &mut destination, to)), expected);
+    }
+    assert!(Backup::begin(&source, "main\0", &mut destination, "main").is_err());
+
+    // A temporary database that nobody used yet is an empty one.
+    let fresh = connect_to("");
+    Backup::begin(&fresh, "temp", &mut destination, "main").unwrap().run().unwrap();
+    assert_eq!(rows(&destination, "SELECT count(*) FROM main.sqlite_schema"), ["0"]);
+}
+
+fn a_destination_in_use_is_refused() {
+    let (source, mut destination) = (connect_to(SCRIPT), connect_to(OLD_SCRIPT));
+    let in_use = (ErrorKind::Failed, 1, String::from("destination database is in use"));
+    for begin in ["BEGIN", "BEGIN; INSERT INTO old VALUES(1)", "SAVEPOINT s; SELECT a FROM old"] {
+        destination.run_script(begin).unwrap();
+        assert_eq!(refusal(Backup::begin(&source, "main", &mut destination, "main")), in_use, "{begin}");
+        destination.execute("ROLLBACK", ()).unwrap();
+    }
+    main_to_main(&source, &mut destination).run().unwrap();
+    check_copied(&destination);
+
+    // Rows whose drop nobody ran still stand on the database.
+    mem::forget(destination.stream(READ, ()).unwrap());
+    assert_eq!(refusal(Backup::begin(&source, "main", &mut destination, "main")), in_use);
+}
+
+fn a_destination_that_is_only_read_is_refused() {
+    let files = MemoryVfs::new(1, 0);
+    let (source, destination) = source_and_destination(&files);
+    drop(destination);
+    let before = read_file(&files, PATH);
+    let place = DatabasePlace::File { path: String::from(PATH), access: OpenMode::ReadOnly };
+    let mut destination = open_with(&files, PATH, |settings| settings.place = place);
+    let expected = (ErrorKind::ReadOnly, 8, String::from("attempt to write a readonly database"));
+    let mut backup = main_to_main(&source, &mut destination);
+    assert_eq!(refusal(backup.step(1)), expected);
+    assert_eq!(refusal(backup.run()), expected);
+    drop(backup);
+    assert_eq!(rows(&destination, READ_OLD), ["as before"]);
+    assert_eq!(read_file(&files, PATH), before);
+
+    // It is source enough.
+    let mut copy = connect_to("");
+    main_to_main(&destination, &mut copy).run().unwrap();
+    assert_eq!(rows(&copy, READ_OLD), ["as before"]);
+    // `PRAGMA query_only` is for statements alone, as in SQLite.
+    copy.execute("PRAGMA query_only = 1", ()).unwrap();
+    main_to_main(&source, &mut copy).run().unwrap();
+    check_copied(&copy);
+}
+
+fn a_lock_of_another_connection_is_in_the_way() {
+    let files = MemoryVfs::new(1, 0);
+    let (source, mut destination) = source_and_destination(&files);
+    let mut backup = main_to_main(&source, &mut destination);
+
+    // Somebody reads the destination before the first step.
+    let mut reader = connect(&files);
+    let reading = reader.begin().unwrap();
+    rows(&reading, READ_OLD);
+    assert_eq!(refusal(backup.step(5)), locked());
+    reading.commit().unwrap();
+    let progress = backup.step(5).unwrap();
+
+    // Somebody writes the source between two steps.
+    let mut writer = connect_to_file(&files, SOURCE);
+    writer.execute("PRAGMA cache_size = 1", ()).unwrap();
+    let writing = writer.begin().unwrap();
+    writing.execute("UPDATE t SET c = zeroblob(3001)", ()).unwrap();
+    assert_eq!(refusal(backup.step(5)), locked());
+    writing.rollback().unwrap();
+    assert_eq!(backup.progress(), Some(progress));
+    backup.run().unwrap();
+    drop(backup);
+    check_copied(&destination);
+}
+
+fn a_file_is_not_copied_into_itself() {
+    for journal_mode in MODES {
+        let files = MemoryVfs::new(1, 0);
+        let source = open_with(&files, PATH, |settings| settings.journal_mode = Some(journal_mode));
+        source.run_script(SCRIPT).unwrap();
+        let mut destination = connect(&files);
+        let mut backup = main_to_main(&source, &mut destination);
+        assert_eq!(refusal(backup.run()), locked(), "{journal_mode:?}");
+        drop(backup);
+        check_copied(&source);
+    }
+}
+
+fn the_destination_keeps_its_journal_mode() {
+    for source_mode in MODES {
+        for destination_mode in MODES {
+            let files = MemoryVfs::new(1, 0);
+            let source = open_with(&files, SOURCE, |settings| settings.journal_mode = Some(source_mode));
+            source.run_script(SCRIPT).unwrap();
+            let mut destination = open_with(&files, PATH, |settings| settings.journal_mode = Some(destination_mode));
+            destination.run_script(OLD_SCRIPT).unwrap();
+            let mut backup = main_to_main(&source, &mut destination);
+            while !backup.step(7).unwrap().is_done() {}
+            drop(backup);
+            let expected = if destination_mode == JournalMode::Wal { "wal" } else { "delete" };
+            let context = (source_mode, destination_mode);
+            assert_eq!(rows(&destination, "PRAGMA journal_mode"), [expected], "{context:?}");
+            check_copied(&destination);
+            // The log has the new pages until a checkpoint, for whoever comes behind a crash.
+            check_copied(&connect(&crash_of_program(&files, PATH)));
+            drop(destination);
+            check_copied(&connect(&files));
+        }
+    }
+}
+
+fn the_pages_take_the_size_of_the_source() {
+    let of_size = |files: &MemoryVfs, size: u32| {
+        let connection = connect(files);
+        connection.run_script(&format!("PRAGMA page_size = {size}; {OLD_SCRIPT}")).unwrap();
+        connection
+    };
+    let source = connect_to(SCRIPT);
+    for size in [512, 65536] {
+        let files = MemoryVfs::new(1, 0);
+        let mut destination = of_size(&files, size);
+        main_to_main(&source, &mut destination).run().unwrap();
+        assert_eq!(rows(&destination, "PRAGMA page_size"), ["4096"]);
+        check_copied(&destination);
+        check_copied(&connect(&files));
+    }
+    // One in memory takes another size too.
+    let mut in_memory = connect_to(&format!("PRAGMA page_size = 1024; {OLD_SCRIPT}"));
+    main_to_main(&source, &mut in_memory).run().unwrap();
+    assert_eq!(rows(&in_memory, "PRAGMA page_size"), ["4096"]);
+    check_copied(&in_memory);
+
+    // One in WAL mode cannot.
+    let files = MemoryVfs::new(1, 0);
+    let mut destination = of_size(&files, 1024);
+    assert_eq!(rows(&destination, "PRAGMA journal_mode = wal"), ["wal"]);
+    let mut backup = main_to_main(&source, &mut destination);
+    assert_eq!(refusal(backup.run()).0, ErrorKind::ReadOnly);
+    drop(backup);
+    assert_eq!(rows(&destination, READ_OLD), ["as before"]);
+}
+
+fn the_encoding_comes_with_the_pages() {
+    let files = MemoryVfs::new(1, 0);
+    let source = connect_in_encoding(&files, TextEncoding::Utf16Le);
+    source.run_script(SCRIPT).unwrap();
+    let mut destination = connect_to(OLD_SCRIPT);
+    assert_eq!(rows(&destination, READ_OLD), ["as before"]);
+    main_to_main(&source, &mut destination).run().unwrap();
+    assert_eq!(rows(&destination, "PRAGMA encoding"), ["UTF-16le"]);
+    check_copied(&destination);
+
+    // The databases beside the main one have to be in its encoding.
+    let mut destination = connect_to(OLD_SCRIPT);
+    destination.execute("ATTACH ':memory:' AS x", ()).unwrap();
+    Backup::begin(&source, "main", &mut destination, "x").unwrap().run().unwrap();
+    let refused = (1, String::from("the database has another text encoding than the statement"));
+    for _ in 0..2 {
+        let (_, code, message) = refusal(destination.query("SELECT a FROM x.t", ()));
+        assert_eq!((code, message), refused);
+    }
+    Backup::begin(&connect_to(SCRIPT), "main", &mut destination, "x").unwrap().run().unwrap();
+    assert_eq!(rows(&destination, "SELECT count(*) FROM x.t, old"), ["18"]);
+}
+
+/// `PRAGMA temp_store` puts a new database in place of the temporary one, which can have as many pages and as many
+/// changes behind it as the one before.
+fn a_temporary_database_that_begins_anew_is_another_one() {
+    let source = connect_to("");
+    let fill = |letter: &str| {
+        let script = format!(
+            "CREATE TEMP TABLE t(a INTEGER PRIMARY KEY, b TEXT); \
+             INSERT INTO t(b) VALUES(replace(hex(zeroblob(1000)), '0', '{letter}')); \
+             INSERT INTO t(b) SELECT b FROM t; INSERT INTO t(b) SELECT b FROM t; INSERT INTO t(b) SELECT b FROM t; \
+             INSERT INTO t(b) SELECT b FROM t; INSERT INTO t(b) SELECT b FROM t"
+        );
+        source.run_script(&script).unwrap();
+    };
+    fill("x");
+    let mut destination = connect_to("");
+    let mut backup = Backup::begin(&source, "temp", &mut destination, "main").unwrap();
+    let progress = backup.step(10).unwrap();
+    assert!(progress.pages_left > 5, "{progress:?}");
+    source.execute("PRAGMA temp_store = memory", ()).unwrap();
+    fill("y");
+    backup.run().unwrap();
+    assert_eq!(backup.progress().map(|done| done.page_count), Some(progress.page_count));
+    drop(backup);
+    assert_eq!(rows(&destination, "SELECT substr(b, 1, 1), count(*) FROM t GROUP BY 1"), ["y|32"]);
+    assert_eq!(rows(&destination, "PRAGMA integrity_check"), ["ok"]);
+}
+
+fn a_source_that_is_detached_is_gone() {
+    let (source, mut destination) = (connect_to("ATTACH ':memory:' AS x; CREATE TABLE x.t(a)"), connect_to(OLD_SCRIPT));
+    let mut backup = Backup::begin(&source, "x", &mut destination, "main").unwrap();
+    backup.step(1).unwrap();
+    source.run_script("DETACH x; ATTACH ':memory:' AS x; CREATE TABLE x.t(a, b)").unwrap();
+    for _ in 0..2 {
+        assert_eq!(refusal(backup.run()), (ErrorKind::Failed, 1, String::from("no such database")));
+    }
+    drop(backup);
+    assert_eq!(rows(&destination, READ_OLD), ["as before"]);
+}
+
+fn a_copy_that_is_given_up_leaves_the_old_database() {
+    for journal_mode in MODES {
+        let files = MemoryVfs::new(1, 0);
+        let source = connect_to(SCRIPT);
+        let mut destination = open_with(&files, PATH, |settings| settings.journal_mode = Some(journal_mode));
+        destination.run_script(OLD_SCRIPT).unwrap();
+        for pages in [0, 1, 9] {
+            let mut backup = main_to_main(&source, &mut destination);
+            backup.step(pages).unwrap();
+            drop(backup);
+            assert_eq!(rows(&destination, READ_OLD), ["as before"], "{journal_mode:?}, {pages}");
+
+            // One whose drop nobody ran ends with the next use of the destination.
+            let mut backup = main_to_main(&source, &mut destination);
+            backup.step(pages).unwrap();
+            mem::forget(backup);
+            assert_eq!(rows(&destination, READ_OLD), ["as before"], "{journal_mode:?}, {pages}");
+            assert_eq!(rows(&destination, "PRAGMA integrity_check"), ["ok"], "{journal_mode:?}, {pages}");
+        }
+        // Another backup does not go on with what it left either.
+        let mut forgotten = main_to_main(&source, &mut destination);
+        forgotten.step(9).unwrap();
+        mem::forget(forgotten);
+        let second = connect_to("CREATE TABLE second(a); INSERT INTO second VALUES(2)");
+        main_to_main(&second, &mut destination).run().unwrap();
+        assert_eq!(rows(&destination, "SELECT a FROM second"), ["2"]);
+        assert_eq!(rows(&destination, "PRAGMA integrity_check"), ["ok"]);
+    }
+}
+
+fn a_limit_of_pages_holds() {
+    let source = connect_to(SCRIPT);
+    let mut destination = connect_to(&format!("{OLD_SCRIPT}; PRAGMA max_page_count = 5"));
+    let mut backup = main_to_main(&source, &mut destination);
+    backup.step(5).unwrap();
+    for _ in 0..2 {
+        assert_eq!(refusal(backup.run()), (ErrorKind::Full, 13, String::from("database or disk is full")));
+    }
+    drop(backup);
+    assert_eq!(rows(&destination, READ_OLD), ["as before"]);
+}
+
+/// A damaged database of somebody else comes with a backup as well as with a file.
+fn a_hardened_destination_is_looked_through_again() {
+    let mut image = connect_to(SCRIPT).serialize("main").unwrap();
+    // The kind of the page that the table `t` begins with.
+    image[4096] = 0xff;
+    let place = DatabasePlace::Image(image);
+    let damaged = Connection::open_with(Settings { place, ..Settings::default() }).unwrap();
+    let files = MemoryVfs::new(1, 0);
+    connect(&files).run_script(OLD_SCRIPT).unwrap();
+    for place in [settings_over(Arc::new(files.clone())).place, DatabasePlace::Memory] {
+        let settings = Settings { place, vfs: Arc::new(files.clone()), ..Settings::hardened() };
+        let mut destination = Connection::open_with(settings).unwrap();
+        rows(&destination, "SELECT count(*) FROM sqlite_schema");
+        main_to_main(&damaged, &mut destination).run().unwrap();
+        for _ in 0..2 {
+            let refused = refusal(destination.query("SELECT count(*) FROM sqlite_schema", ()));
+            assert_eq!(refused.0, ErrorKind::Corrupt);
+        }
+        main_to_main(&connect_to(SCRIPT), &mut destination).run().unwrap();
+        assert_eq!(rows(&destination, "SELECT count(*) FROM t"), ["18"]);
+    }
+}
+
+/// The compiled statements, the statistics, and the virtual tables are those of the new schema at once.
+fn what_was_known_of_the_old_schema_is_forgotten() {
+    let words = |text: &str| format!("CREATE VIRTUAL TABLE f USING fts5(a); INSERT INTO f VALUES('{text}')");
+    let source = connect_to(&format!("CREATE TABLE t(b, a); INSERT INTO t VALUES(1, 2); {}", words("new words")));
+    let mut destination = connect_to(&format!("CREATE TABLE t(a, b); INSERT INTO t VALUES(3, 4); {}", words("old")));
+    let (read, read_words) = ("SELECT * FROM t", "SELECT id, c0 FROM f_content");
+    let (add_words, check_words) = ("INSERT INTO f VALUES('more words')", "INSERT INTO f(f) VALUES('integrity-check')");
+    for _ in 0..3 {
+        destination.execute(add_words, ()).unwrap();
+    }
+    assert_eq!((rows(&destination, read), rows(&destination, read_words).len()), (vec![String::from("3|4")], 4));
+    main_to_main(&source, &mut destination).run().unwrap();
+    assert_eq!(rows(&destination, read), ["1|2"]);
+    destination.execute(add_words, ()).unwrap();
+    assert_eq!(rows(&destination, read_words), ["1|new words", "2|more words"]);
+    destination.execute(check_words, ()).unwrap();
+    assert_eq!(rows(&destination, "SELECT * FROM t WHERE a = 2"), ["1|2"]);
+}
+
+fn no_authorizer_is_asked() {
+    let (source, mut destination) = (connect_to(SCRIPT), connect_to(""));
+    for connection in [&source, &destination] {
+        connection.set_authorizer(Some(Box::new(|_| Authorization::Deny))).unwrap();
+    }
+    main_to_main(&source, &mut destination).run().unwrap();
+    destination.set_authorizer(None).unwrap();
+    check_copied(&destination);
+}
+
+/// Few pages, so that every call can be refused.
+const SMALL: &str = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c); CREATE INDEX i ON t(b); \
+    INSERT INTO t VALUES(1, 'one', zeroblob(9000)), (2, 'two', 2)";
+
+/// An older database of more pages, so that the copy cuts it.
+const SMALL_OLD: &str = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c); \
+    INSERT INTO t VALUES(1, 'before', zeroblob(20000))";
+
+/// Each call of the file system fails in turn, of the source or of the destination. The destination is the old database
+/// or the new one behind it, for whoever goes on, gives up, or comes behind a crash, and the source is as it was.
+fn every_refused_call_leaves_a_whole_database() {
+    for journal_mode in MODES {
+        for does_go_on in [true, false] {
+            let calls = refuse_every_call(|refusal| {
+                let watched = WatchedVfs::new(MemoryVfs::new(1, 0));
+                let open = |path: &str, script: &str| {
+                    let place = DatabasePlace::File { path: String::from(path), access: OpenMode::ReadWriteCreate };
+                    let settings = settings_over(Arc::new(watched.clone()));
+                    let journal_mode = Some(journal_mode);
+                    let connection =
+                        Connection::open_with(Settings { place, cache_bytes: 0, journal_mode, ..settings }).unwrap();
+                    connection.run_script(script).unwrap();
+                    connection
+                };
+                let (source, mut destination) = (open(SOURCE, SMALL), open(PATH, SMALL_OLD));
+                let (new, old) = (rows(&source, READ), rows(&destination, READ));
+                let context = (journal_mode, does_go_on, refusal);
+
+                let mut backup = main_to_main(&source, &mut destination);
+                watched.refuse(refusal);
+                let answer = backup.step(2).and_then(|_| backup.run());
+                let was_refused = watched.lift_refusal();
+                let left = rows(&connect(&crash_of_program(&watched.files, PATH)), READ);
+                assert!(left == new || (left == old && answer.is_err()), "{context:?}: {left:?}");
+                if does_go_on {
+                    backup.run().unwrap();
+                }
+                drop(backup);
+
+                let left = rows(&destination, READ);
+                assert!(left == new || (left == old && answer.is_err() && !does_go_on), "{context:?}: {left:?}");
+                assert_eq!(rows(&destination, "PRAGMA integrity_check"), ["ok"], "{context:?}");
+                assert_eq!(rows(&source, READ), new, "{context:?}");
+                main_to_main(&source, &mut destination).run().unwrap();
+                assert_eq!(rows(&destination, READ), new, "{context:?}");
+                assert_eq!(rows(&connect(&crash_of_program(&watched.files, PATH)), READ), new, "{context:?}");
+                was_refused
+            });
+            assert!(calls > 20, "{journal_mode:?}: {calls}");
+        }
+    }
+}
+
+/// Two databases, of which the first is copied into the second twice.
+#[derive(Debug, Clone, Copy)]
+struct BackupChain {
+    journal_mode: JournalMode,
+}
+
+/// A script on one of the two, or a backup.
+enum ChainStep {
+    OnSource(&'static str),
+    OnDestination(&'static str),
+    BackUp,
+}
+
+fn chain_steps() -> Vec<ChainStep> {
+    vec![
+        ChainStep::OnSource(SMALL),
+        ChainStep::OnDestination(SMALL_OLD),
+        ChainStep::BackUp,
+        ChainStep::OnSource("DELETE FROM t WHERE a = 1"),
+        ChainStep::BackUp,
+        ChainStep::OnDestination("INSERT INTO t VALUES(3, 'three', zeroblob(2000))"),
+    ]
+}
+
+impl BackupChain {
+    fn connect(&self, vfs: &CrashVfs, path: &str) -> Result<Connection, Error> {
+        let place = DatabasePlace::File { path: String::from(path), access: OpenMode::ReadWriteCreate };
+        // Without `Extra` a power loss can bring a deleted journal back, which undoes the last transaction.
+        let (journal_mode, synchronous) = (Some(self.journal_mode), Synchronous::Extra);
+        let settings = settings_over(Arc::new(vfs.clone()));
+        Connection::open_with(Settings { place, journal_mode, synchronous, ..settings })
+    }
+}
+
+impl CrashChain for BackupChain {
+    /// The rows of the source and of the destination, or none before the first step, and whether each is whole.
+    type State = Vec<String>;
+    type Database = (Connection, Connection);
+    type Error = Error;
+
+    fn step_count(&self) -> usize {
+        chain_steps().len()
+    }
+
+    fn open(&self, vfs: &CrashVfs) -> Result<(Connection, Connection), Error> {
+        Ok((self.connect(vfs, SOURCE)?, self.connect(vfs, PATH)?))
+    }
+
+    fn run_step(
+        &self,
+        index: usize,
+        databases: (Connection, Connection),
+        _: &CrashVfs,
+    ) -> Result<(Connection, Connection), Error> {
+        let (source, mut destination) = databases;
+        match chain_steps()[index] {
+            ChainStep::BackUp => {
+                let mut backup = Backup::begin(&source, "main", &mut destination, "main")?;
+                while !backup.step(2)?.is_done() {}
+            }
+            ChainStep::OnSource(script) => source.run_script(&format!("BEGIN; {script}; COMMIT"))?,
+            ChainStep::OnDestination(script) => destination.run_script(&format!("BEGIN; {script}; COMMIT"))?,
+        }
+        Ok((source, destination))
+    }
+
+    fn read_state(&self, vfs: &CrashVfs) -> Result<Vec<String>, Error> {
+        let mut state = Vec::new();
+        for path in [SOURCE, PATH] {
+            let place = DatabasePlace::File { path: String::from(path), access: OpenMode::ReadWriteCreate };
+            let database = Connection::open_with(Settings { place, ..settings_over(Arc::new(vfs.clone())) })?;
+            if !database.query("SELECT 1 FROM sqlite_schema", ())?.is_empty() {
+                state.extend(shown(database.query(READ, ())?));
+            }
+            state.extend(shown(database.query("PRAGMA integrity_check", ())?));
+        }
+        Ok(state)
+    }
+
+    fn is_device_fault(error: &Error) -> bool {
+        matches!(error.kind(), ErrorKind::Io | ErrorKind::CannotOpen)
+    }
+
+    fn is_durable_at_once(&self) -> bool {
+        true
+    }
+}
+
+fn a_crash_leaves_the_old_database_or_the_new_one() {
+    for journal_mode in MODES {
+        let chain = BackupChain { journal_mode };
+        let states = states_of(&chain);
+        assert!(states.windows(2).all(|pair| pair[0] != pair[1]), "{chain:?}");
+        for (crash, seeds) in [(Crash::Program, 1), (Crash::PowerLoss, 4)] {
+            let findings = sweep(&chain, &states, crash, seeds);
+            assert!(findings.steps > 60, "{chain:?}: {}", findings.steps);
+            assert_eq!((findings.broken, findings.forgotten), (vec![], vec![]), "{chain:?}, {crash:?}");
+        }
+        assert!(sweep_recoveries(&chain, &states, Crash::PowerLoss) > 0, "{chain:?}");
+    }
+}
