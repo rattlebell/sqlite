@@ -146,7 +146,7 @@ const orders = [
       `SELECT DISTINCT atom${own} AS r FROM json_each('["b","A"]') ORDER BY rowid, ${order}`,
       `SELECT rowid${own} AS r FROM json_each('["b","A"]') ORDER BY ${order} LIMIT 1`,
     ])),
-  ...['type', 'value', 'rowid','rowid, type', 'json', 'type, value', 'type COLLATE NOCASE', 'key % 2'].flatMap((key) => [
+  ...['type', 'value', 'rowid', 'rowid, type', 'json', 'type, value', 'type COLLATE NOCASE', 'key % 2'].flatMap((key) => [
     `SELECT DISTINCT ${key.replace(' COLLATE NOCASE', '')} FROM json_each('[3,1,"b",3,null,1]')`,
     `SELECT DISTINCT ${key} FROM json_each('[3,1,"b",3,null,1]') ORDER BY 1`,
     `SELECT ${key}, count(*), sum(value) FROM json_each('[3,1,"b",3,null,1]') GROUP BY ${key}`,
@@ -293,6 +293,46 @@ const besideIndexes = [
   "SELECT p.b FROM partly AS p JOIN json_tree('[1]') AS j ON p.b <> j.atom",
 ];
 
+const joinedSetup = [
+  'CREATE TABLE a(x)',
+  'INSERT INTO a VALUES (1), (2), (3)',
+  'CREATE TABLE b(x, y)',
+  'CREATE INDEX by_y ON b(y)',
+  'INSERT INTO b VALUES (3, 1), (2, 1), (1, 1)',
+  'CREATE TABLE stored(value, key)',
+  'INSERT INTO stored VALUES (1, 0)',
+];
+
+// Beside a column of a virtual table no condition proves the row of an outer join, so that the join stays one. That
+// holds for a column around the query too, but not once its row is gathered.
+const joinAround = '(SELECT group_concat(a.x) FROM a LEFT JOIN b ON b.x = a.x WHERE b.y = j.value)';
+const besideColumnsAround = ["json_each('[1]')", 'stored'].flatMap((around) => [
+  `SELECT ${joinAround} FROM ${around} AS j`,
+  `SELECT DISTINCT ${joinAround} FROM ${around} AS j`,
+  `SELECT DISTINCT ${joinAround} AS v FROM ${around} AS j ORDER BY v`,
+  `SELECT DISTINCT j.value, ${joinAround} FROM ${around} AS j ORDER BY 1`,
+  `SELECT j.value FROM ${around} AS j ORDER BY ${joinAround}`,
+  `SELECT j.value FROM ${around} AS j WHERE ${joinAround} = '1,2,3'`,
+  `SELECT count(*) FROM ${around} AS j WHERE ${joinAround} = '1,2,3' GROUP BY j.value`,
+  `SELECT ${joinAround} FROM ${around} AS j GROUP BY j.value`,
+  `SELECT ${joinAround}, group_concat(j.key) FROM ${around} AS j GROUP BY j.value ORDER BY 1`,
+  `SELECT count(*), ${joinAround} FROM ${around} AS j`,
+  `SELECT min(j.key), ${joinAround} FROM ${around} AS j`,
+  `SELECT max(${joinAround}) FROM ${around} AS j`,
+  `SELECT DISTINCT count(*), ${joinAround} FROM ${around} AS j GROUP BY j.value ORDER BY 2`,
+  `SELECT count(*) FROM ${around} AS j GROUP BY ${joinAround}`,
+  `SELECT count(*) FROM ${around} AS j GROUP BY j.value HAVING ${joinAround} = '1,2,3'`,
+  `SELECT count(*) FROM ${around} AS j GROUP BY j.value ORDER BY ${joinAround}`,
+  `SELECT (SELECT ${joinAround} FROM b LIMIT 1) FROM ${around} AS j`,
+  `SELECT (SELECT ${joinAround} FROM b GROUP BY y) FROM ${around} AS j`,
+  `SELECT (SELECT ${joinAround} FROM b GROUP BY y) FROM ${around} AS j GROUP BY j.value`,
+  `SELECT (SELECT group_concat(a.x) FROM b RIGHT JOIN a ON b.x = a.x WHERE b.y = j.value) FROM ${around} AS j`,
+  `SELECT (SELECT group_concat(a.x) FROM a FULL JOIN b ON b.x = a.x WHERE b.y = j.value) FROM ${around} AS j`,
+  `SELECT j.value IN (SELECT a.x FROM a LEFT JOIN b ON b.x = a.x WHERE b.y = j.value) FROM ${around} AS j`,
+  `SELECT EXISTS (SELECT 1 FROM a LEFT JOIN b ON b.x = a.x WHERE b.y = j.value) FROM ${around} AS j GROUP BY j.value`,
+  `SELECT value, ${joinAround} FROM a LEFT JOIN ${around} AS j ON j.value = a.x`,
+]);
+
 export const plannerVirtualTableCases = createPlannerCases([
   { name: 'scans of json_each and json_tree', setup: setup, statements: scans },
   { name: 'arguments of json_each and json_tree', setup: setup, statements: calls },
@@ -304,4 +344,5 @@ export const plannerVirtualTableCases = createPlannerCases([
   { name: 'outer joins with virtual tables', setup: setup, statements: outerJoins },
   { name: 'changes out of virtual tables', setup: setup, statements: changes },
   { name: 'indexes beside virtual tables', setup: indexedSetup, statements: besideIndexes },
+  { name: 'outer joins beside a virtual table around', setup: joinedSetup, statements: besideColumnsAround },
 ]);

@@ -410,7 +410,7 @@ export const plannerInnerQueryCases = createPlannerCases([
   { name: 'rows of values beside a query', statements: rowsOfValues, setup: tables },
   { name: 'results with a query that a term names', statements: namedResults, setup: tables },
   { name: 'functions behind the name of a result', statements: namedFunctions, setup: tables },
-  { name: 'like functions around a query',statements: [...likeFunctions, ...functionsOverQueries], setup: tables },
+  { name: 'like functions around a query', statements: [...likeFunctions, ...functionsOverQueries], setup: tables },
   { name: 'ordered rows of a function over a query', statements: orderedFunctions, setup: tables },
   { name: 'columns around a query', statements: columnsAround, setup: tables },
   { name: 'lists and sets that are needed twice', statements: listedValues, setup: tables },
