@@ -36,7 +36,7 @@ functions.register(Origin::Application, query_function("circle", circle).unwrap(
 
 - `modules()` gives the modules `rtree`, whose coordinates are floats of 32 bits, and `rtree_i32` with integers of 32
   bits. `CREATE VIRTUAL TABLE places USING rtree(id, x0, x1, y0, y1, +name)` names the id, two columns for each
-  dimension, and behind a `+` up to 100 auxiliary columns.
+  dimension, and auxiliary columns behind a `+`, at most 100 columns in all.
 - `register(&mut FunctionRegistry)` adds the functions that look into a tree as those of `Origin::BuiltIn`.
   `rtreenode(dimensions, node)` shows the cells of a node, `rtreedepth(node)` how deep the tree is, by its first node,
   and `rtreecheck(table)` or `rtreecheck(database, table)` answers `ok` or what is wrong.
@@ -99,6 +99,8 @@ one has the loose `PartialEq` alone, and the other two have no comparison.
   still writes the nodes it holds before it undoes them. The rows are the same.
 - Behind a row that `OR IGNORE` passed over, SQLite can give the message of that row for a later failure by damage.
 - The value of a query function is a BLOB outside of MATCH, where SQLite shows NULL.
+- A score that is no number stays one where the MATCH of a `geometry` follows, and SQLite makes it 0 there. So the rows
+  of a statement with both can come in another order.
 - Geopoly, which SQLite builds from the same source, is not here yet.
 
 ## License
