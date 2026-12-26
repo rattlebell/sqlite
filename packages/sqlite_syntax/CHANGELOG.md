@@ -9,6 +9,11 @@ What changed for a user of `rattlebell__sqlite_syntax` in each release, the newe
 - let a module declare its table by SQL (#69)
   - `TextSource` has the new variant `ModuleDeclaration`, and `ParseErrorKind` has `GeneratedModuleColumn`.
   - `Direction` is gone. An order goes by the `SortDirection` of `sqlite_format`, which has the same variants.
+- leave a RETURNING in a trigger with IF NOT EXISTS to the schema (#NN)
+  - `TriggerStepKind::Insert` has the field `returning`. `parse` takes a RETURNING in a statement of a `CREATE TRIGGER IF
+    NOT EXISTS`, since SQLite refuses it only where the trigger is not there yet. Whoever knows the schema refuses it
+    then, with `ParseErrorKind::ReturningInTrigger`. Without IF NOT EXISTS, and in a stored text, `parse` refuses it as
+    before.
 
 ### Features
 
