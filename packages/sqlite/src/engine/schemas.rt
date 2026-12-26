@@ -49,6 +49,9 @@ pub(crate) struct Schemas {
 struct KnownSchemas {
     /// Those that may be other ones by now, whatever their cookies say.
     old: BTreeMap<DatabaseId, SchemaReading>,
+    /// Those whose connected virtual tables may be other ones by now. A read within a statement leaves them noted, since
+    /// that can be in the middle of a call of one.
+    with_old_tables: BTreeSet<DatabaseId>,
     /// Those whose statistics are still to be read: the schema was read, or ANALYZE wrote new ones.
     without_statistics: BTreeSet<DatabaseId>,
     /// Whether a row of one was read once, behind which the encoding stays. `DBFLAG_EncodingFixed` of SQLite
@@ -59,7 +62,12 @@ impl Schemas {
     /// For a connection that has read none yet. The temporary database is empty, so there is nothing to read of it.
     pub(crate) fn new(state: CompilerState) -> Schemas {
         let old = BTreeMap::from([(DatabaseId::MAIN, SchemaReading::Anew)]);
-        let known = KnownSchemas { old, without_statistics: BTreeSet::new(), is_encoding_known: false };
+        let known = KnownSchemas {
+            old,
+            with_old_tables: BTreeSet::new(),
+            without_statistics: BTreeSet::new(),
+            is_encoding_known: false,
+        };
         Schemas { state: SharedState::new(state), known: Mutex::new(known) }
     }
 
@@ -68,12 +76,13 @@ impl Schemas {
         &self.state
     }
 
-    /// Takes note that these have to be read before anything counts that rests on them.
+    /// Takes note that these have to be read before anything counts that rests on them, and that their connected virtual
+    /// tables may be other ones too.
     pub(crate) fn note_old(&self, databases: impl IntoIterator<Item = DatabaseId>, reading: SchemaReading) {
         let mut known = self.known.lock();
         for database in databases {
-            let noted = known.old.get(&database).copied().unwrap_or(reading);
-            known.old.insert(database, noted.max(reading));
+            known.note_old(database, reading);
+            known.with_old_tables.insert(database);
         }
     }
 
@@ -88,11 +97,12 @@ impl Schemas {
         self.known.lock().without_statistics.extend(databases.iter().copied());
     }
 
-    /// Whether one of them, or its statistics, has to be read before what rests on the schemas counts. Within a
-    /// statement the statistics wait.
+    /// Whether `Compiler::read_old` has something to do before what rests on the schemas counts. Within a statement the
+    /// handles of the virtual tables and the statistics wait.
     pub(crate) fn has_unread(&self, is_within_statement: bool) -> bool {
         let known = self.known.lock();
-        !known.old.is_empty() || (!is_within_statement && !known.without_statistics.is_empty())
+        let is_one_waiting = !known.with_old_tables.is_empty() || !known.without_statistics.is_empty();
+        !known.old.is_empty() || (!is_within_statement && is_one_waiting)
     }
 
     /// Whether a row of one was read before, so that the encoding of the texts is settled.
@@ -115,18 +125,21 @@ impl Schemas {
             let read = self.read(database, reading, runner);
             answer = answer.and(read);
         }
+        // Those of a schema that a statement read stand in no `old`.
+        self.forget_old_tables(runner);
         answer
     }
 
     /// Reads a schema that a statement is changing, within that statement. It stays noted as old where it cannot be
-    /// read, since the failure undoes the change.
+    /// read, since the failure undoes the change. The handles of its virtual tables stay, since the machine ends that
+    /// of each table which the statement drops or renames.
     pub(crate) fn read_changed(
         &self,
         database: DatabaseId,
         reading: SchemaReading,
         runner: &mut dyn RunProgram,
     ) -> Result<(), CompileFailure> {
-        self.note_old([database], reading);
+        self.known.lock().note_old(database, reading);
         self.read(database, reading, runner)
     }
 
@@ -141,6 +154,7 @@ impl Schemas {
         let mut is_any_outdated = false;
         for database in databases {
             if self.is_outdated(database, runner)? {
+                self.known.lock().with_old_tables.insert(database);
                 self.read(database, SchemaReading::Anew, runner)?;
                 is_any_outdated = true;
             }
@@ -221,14 +235,48 @@ impl Schemas {
         let origin = TextOrigin::Stored { is_within_statement };
         let read = runner.stack().run_deep(|deep| parse_schema(&state, opened, rows, origin, deep));
         let read = read.ok_or(CompileFailure::NoStack)??;
-        let before = self.state.replace(|state| take_schema(state, read, reading, runner));
+        let before = self.state.replace(|state| take_schema(state, read, reading));
         // The two are one state, so the second is the last holder of the schema before.
         drop(state);
         before.release(runner.stack());
-        let mut known = self.known.lock();
-        known.old.remove(&database);
-        known.without_statistics.insert(database);
+        {
+            let mut known = self.known.lock();
+            known.old.remove(&database);
+            known.without_statistics.insert(database);
+        }
+        self.forget_old_tables(runner);
         Ok(())
+    }
+
+    /// Forgets the connected virtual tables that may be other ones by now, but for those of a schema that is still to
+    /// be read. Within a statement all of them stay noted.
+    fn forget_old_tables(&self, runner: &dyn RunProgram) {
+        let Some(machine) = runner.idle_machine() else { return };
+        let databases = self.known.lock().take_old_tables();
+        if databases.is_empty() {
+            return;
+        }
+        self.state.replace(|state| {
+            for schema in databases.into_iter().filter_map(|database| state.catalog.schema(database)) {
+                state.modules.forget(schema.name(), &state.catalog, |table| machine.has_joined(table));
+            }
+        });
+    }
+}
+
+impl KnownSchemas {
+    /// Takes note that a schema has to be read. An earlier note of it can ask for more.
+    fn note_old(&mut self, database: DatabaseId, reading: SchemaReading) {
+        let noted = self.old.get(&database).copied().unwrap_or(reading);
+        self.old.insert(database, noted.max(reading));
+    }
+
+    /// The databases whose connected tables are to be forgotten now, which no later call names again.
+    fn take_old_tables(&mut self) -> BTreeSet<DatabaseId> {
+        let noted = mem::take(&mut self.with_old_tables);
+        let (waiting, due) = noted.into_iter().partition(|database| self.old.contains_key(database));
+        self.with_old_tables = waiting;
+        due
     }
 }
 
@@ -316,13 +364,8 @@ fn parse_schema(
 }
 
 /// Puts a schema that was read into the state, with what the read of the whole main one does to the settings.
-fn take_schema(
-    state: &mut CompilerState,
-    read: Arc<DatabaseSchema>,
-    reading: SchemaReading,
-    runner: &dyn RunProgram,
-) {
-    let (database, name, header) = (read.database(), read.name().clone(), read.header());
+fn take_schema(state: &mut CompilerState, read: Arc<DatabaseSchema>, reading: SchemaReading) {
+    let (database, header) = (read.database(), read.header());
     let is_main = database == DatabaseId::MAIN;
     if is_main && header.encoding != state.encoding {
         state.take_encoding(header.encoding);
@@ -333,6 +376,5 @@ fn take_schema(
         state.flags.set(Flag::LegacyFileFormat, false);
     }
     state.catalog.replace(read);
-    state.modules.forget(&name, &state.catalog, |table| runner.needs_table(table));
     state.statistics.detach(database);
 }
