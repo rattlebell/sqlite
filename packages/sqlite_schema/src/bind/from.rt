@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use rattlebell__sqlite_syntax::{
-    Expression, FromClause, IndexHint, Name, ObjectKind, ObjectName, Source, SourceKind, Text,
+    Expression, FromClause, IndexHint, Name, ObjectKind, ObjectName, Select, Source, SourceKind, Text,
 };
 use rattlebell__sqlite_vm::DatabaseId;
 
@@ -18,7 +18,7 @@ use crate::binder::{
     Binder, FoundTable, Located, NameTarget, Scope, SourceText, TableIdentity, TableKey, TextOwner, ViewDescription,
     VisibleColumn, VisibleColumns, VisibleSource,
 };
-use crate::bound::expression::{BoundCollation, BoundSubquery, RowReference};
+use crate::bound::expression::{BoundCollation, RowReference};
 use crate::bound::query::{
     BoundCore, BoundResultColumn, BoundSelect, BoundSource, BoundSourceKind, IndexChoice, QueryOrigin, SourceName,
 };
@@ -28,7 +28,6 @@ use crate::definition::names::binary_collation;
 use crate::definition::table::{Relation, Table};
 use crate::definition::view::View;
 use crate::definition::virtual_table::{DeclaredTable, VirtualTable};
-use crate::depth::INNER_QUERY_LEVELS;
 use crate::environment::{Action, ModuleRequest};
 use crate::error::query::QueryFault;
 use crate::error::SchemaError;
@@ -116,6 +115,13 @@ pub(crate) struct WrittenTable<'a> {
     pub(crate) alias: Option<&'a Name>,
 }
 
+/// What stands in a FROM clause between the commas and the joins.
+pub(crate) enum WrittenSource<'a> {
+    Named(WrittenTable<'a>),
+    Select(&'a Select),
+    Joined(&'a FromClause),
+}
+
 impl<'a> Binder<'a> {
     /// The sources of a FROM clause with how they are joined.
     pub(crate) fn expand_from(
@@ -172,18 +178,14 @@ impl<'a> Binder<'a> {
         fault: &mut Option<QueryFault>,
     ) -> Nested<Box<ExpandedSource<'a>>> {
         let alias = source.alias.as_ref();
-        let (name, arguments, index) = match &source.kind {
-            SourceKind::Table { name, index } => (name, None, index.as_ref()),
-            SourceKind::Function { name, arguments } => (name, Some(&arguments[..]), None),
-            SourceKind::Select(select) => {
+        match WrittenSource::of(source) {
+            WrittenSource::Named(written) => self.expand_named(&written, own, fault),
+            WrittenSource::Select(select) => {
                 let select = self.within_nested_query(|binder| binder.expand_select(select))?;
-                return self.query_source(select, alias);
+                self.query_source(select, alias)
             }
-            SourceKind::Joined(from) => {
-                return self.within_nested_query(|binder| binder.expand_joined(from, alias));
-            }
-        };
-        self.expand_named(&WrittenTable { name, arguments, index, alias }, own, fault)
+            WrittenSource::Joined(from) => self.within_nested_query(|binder| binder.expand_joined(from, alias)),
+        }
     }
 
     /// `(SELECT …)`
@@ -262,6 +264,11 @@ impl<'a> Binder<'a> {
                 return Ok(NamedSource::CommonTable(found));
             }
         }
+        Ok(NamedSource::Stored(self.look_up_relation(written)?))
+    }
+
+    /// Something of the schema, or a module, that a query reads under this name.
+    pub(crate) fn look_up_relation(&mut self, written: &WrittenTable<'a>) -> Nested<NamedRelation<'a>> {
         let located = self.locate_relation(written.name)?;
         if let Located::Stored { database, relation } = &located {
             self.count_reference(*database, relation.name())?;
@@ -269,7 +276,7 @@ impl<'a> Binder<'a> {
                 NameTarget::Table(TableIdentity { database: *database, name: relation.name().clone() })
             });
         }
-        Ok(NamedSource::Stored(self.name_relation(&located, name)?))
+        Ok(self.name_relation(&located, written.name.name.text())?)
     }
 
     /// What was located under a name that is written, with what the module of a virtual table makes of it.
@@ -294,7 +301,8 @@ impl<'a> Binder<'a> {
         Ok(NamedRelation::Virtual(Box::new(NamedVirtualTable { database, name, module, declared })))
     }
 
-    fn expand_relation(
+    /// `fault` takes why no statement may read it.
+    pub(crate) fn expand_relation(
         &mut self,
         relation: NamedRelation<'a>,
         written: &WrittenTable<'a>,
@@ -342,13 +350,19 @@ impl<'a> Binder<'a> {
         fault: &mut Option<QueryFault>,
     ) -> Nested<StoredSource<'a>> {
         let columns = self.describe_view(database, view)?.read_columns;
-        if !self.environment.settings.reads_views && database != DatabaseId::TEMPORARY {
-            *fault = Some(QueryFault::ViewProhibited { view: view.name.clone() });
+        if let Some(prohibited) = self.find_prohibited_view(database, view) {
+            *fault = Some(prohibited);
         }
         self.charge(1 + columns.len())?;
         let id = self.numbering.next_source()?;
         let visible = VisibleSource::of_view(RowReference::Source(id), database, &view.name, columns);
         Ok(StoredSource { id, kind: StoredKind::View { database, view }, visible })
+    }
+
+    /// Why no statement may read a view, where the settings of the connection say so.
+    pub(crate) fn find_prohibited_view(&self, database: DatabaseId, view: &View) -> Option<QueryFault> {
+        let is_allowed = self.environment.settings.reads_views || database == DatabaseId::TEMPORARY;
+        (!is_allowed).then(|| QueryFault::ViewProhibited { view: view.name.clone() })
     }
 
     /// A virtual table with the columns its module declared. A statement can name the index of its key, which has no
@@ -453,22 +467,32 @@ impl<'a> Binder<'a> {
                 let cause = source.written.map_or(&view.name, |written| written.name.name.text());
                 self.bind_view(*database, *view, cause)
             }
-            ExpandedSourceKind::Query { select, cause, .. } => {
-                self.within_nested_query(|binder| {
-                    let outer_cause = binder.text.cause;
-                    binder.text.cause = cause.or(outer_cause);
-                    binder.queries.is_unnamed = cause.is_none();
-                    let bound = match select.common_table_at {
-                        Some(start) => binder.within_common_table(start, |binder| binder.bind_nested(select)),
-                        None => binder.bind_nested(select),
-                    };
-                    binder.text.cause = outer_cause;
-                    bound
-                })
-            }
+            ExpandedSourceKind::Query { select, cause, .. } => self.within_source_query(select, *cause, |binder| {
+                binder.queries.is_unnamed = cause.is_none();
+                binder.bind_nested(select)
+            }),
             ExpandedSourceKind::Stored(_) | ExpandedSourceKind::Recursive(_) => return Ok(None),
         };
         bound.map(Some)
+    }
+
+    /// Goes on in the query that a source is. `cause` is what the authorizer hears the source called.
+    pub(crate) fn within_source_query<T>(
+        &mut self,
+        select: &ExpandedSelect<'a>,
+        cause: Option<&'a Text>,
+        go_on: impl FnOnce(&mut Binder<'a>) -> Nested<T>,
+    ) -> Nested<T> {
+        self.within_nested_query(|binder| {
+            let outer_cause = binder.text.cause;
+            binder.text.cause = cause.or(outer_cause);
+            let found = match select.common_table_at {
+                Some(start) => binder.within_common_table(start, go_on),
+                None => go_on(binder),
+            };
+            binder.text.cause = outer_cause;
+            found
+        })
     }
 
     /// A source, with its bound query where it is one.
@@ -530,14 +554,24 @@ impl<'a> Binder<'a> {
         self.text.file_owner().is_none()
     }
 
-    /// The query of a view within its own text, where it sees no common table of the statement. `cause` is what the
-    /// authorizer hears the view called: its name as the statement writes it.
     fn bind_view(&mut self, database: DatabaseId, view: &'a View, cause: &'a Text) -> Nested<NestedQuery> {
-        let text = self.view_text(database, view, cause);
-        let bound =
-            self.within_nested_query(|binder| binder.within_text(text, |binder| binder.bind_view_query(view)))?;
+        let bound = self.within_view(database, view, cause, |binder| binder.bind_view_query(view))?;
         self.check_view_columns(view, bound.results.select.columns.len());
         Ok(bound)
+    }
+
+    /// Goes on in the query of a view within its own text, where it sees no common table of the statement. `cause` is
+    /// what the authorizer hears the view called: its name as the statement writes it.
+    pub(crate) fn within_view<T>(
+        &mut self,
+        database: DatabaseId,
+        view: &'a View,
+        cause: &'a Text,
+        go_on: impl FnOnce(&mut Binder<'a>) -> Nested<T>,
+    ) -> Nested<T> {
+        let owner = TextOwner { object: ObjectKind::View, name: &view.name, database };
+        let text = SourceText::of_stored_query(view.sql.as_bytes(), owner, Some(cause), &self.environment);
+        self.within_nested_query(|binder| binder.within_text(text, go_on))
     }
 
     fn bind_view_query(&mut self, view: &'a View) -> Nested<NestedQuery> {
@@ -550,11 +584,6 @@ impl<'a> Binder<'a> {
         if expected != 0 && expected != actual {
             self.note_late_fault(QueryFault::ViewColumns { view: view.name.clone(), expected, actual }.into());
         }
-    }
-
-    fn view_text(&self, database: DatabaseId, view: &'a View, cause: &'a Text) -> SourceText<'a> {
-        let owner = TextOwner { object: ObjectKind::View, name: &view.name, database };
-        SourceText::of_stored_query(view.sql.as_bytes(), owner, Some(cause), &self.environment)
     }
 
     /// The columns of a view, for which nobody asks the authorizer. Where it names more or fewer than its query has, its
@@ -572,9 +601,7 @@ impl<'a> Binder<'a> {
         if let Some(known) = self.known.views.get(&key) {
             return Ok(known.clone());
         }
-        if self.queries.open_views.contains(&key) {
-            return Err(Box::new(QueryFault::CircularView { view: view.name.clone() }.into()));
-        }
+        self.refuse_open_view(&key, view)?;
         if let Some(fault) = self.queries.view_faults.get(&key) {
             return Err(Box::new(fault.clone()));
         }
@@ -584,6 +611,14 @@ impl<'a> Binder<'a> {
         self.end_description(outer);
         self.keep_description(&described);
         described
+    }
+
+    /// Refuses a view that reads itself.
+    pub(crate) fn refuse_open_view(&self, key: &TableKey, view: &View) -> Nested<()> {
+        if self.queries.open_views.contains(key) {
+            return Err(Box::new(QueryFault::CircularView { view: view.name.clone() }.into()));
+        }
+        Ok(())
     }
 
     fn begin_description(&mut self) -> OuterDescription {
@@ -618,11 +653,8 @@ impl<'a> Binder<'a> {
     }
 
     fn describe_new_view(&mut self, database: DatabaseId, view: &'a View) -> Nested<ViewDescription> {
-        let text = self.view_text(database, view, &view.name);
-        self.within_nested_query(|binder| {
-            binder.within_text(text, |binder| {
-                binder.with_first_fault(&view.select, |binder| binder.find_view_columns(view))
-            })
+        self.within_view(database, view, &view.name, |binder| {
+            binder.with_first_fault(&view.select, |binder| binder.find_view_columns(view))
         })
     }
 
@@ -657,26 +689,14 @@ impl<'a> Binder<'a> {
     }
 
     /// `SELECT * FROM table`, which `x IN table` stands for.
-    pub(crate) fn table_as_query(
-        &mut self,
-        name: &'a ObjectName,
-        arguments: &'a [Expression],
-    ) -> Nested<Box<BoundSubquery>> {
-        self.within_levels(INNER_QUERY_LEVELS, |binder| {
-            let expanded = binder.expand_table_as_query(name, arguments)?;
-            binder.bind_nested(&expanded).map(NestedQuery::into_subquery)
-        })
-    }
-
     pub(crate) fn expand_table_as_query(
         &mut self,
         name: &'a ObjectName,
         arguments: &'a [Expression],
     ) -> Nested<ExpandedSelect<'a>> {
-        let arguments = Some(arguments).filter(|arguments| !arguments.is_empty());
         let mut fault = None;
         self.count_sources(1);
-        let source = self.expand_named(&WrittenTable { name, arguments, index: None, alias: None }, None, &mut fault)?;
+        let source = self.expand_named(&WrittenTable::behind_in(name, arguments), None, &mut fault)?;
         if let Some(fault) = fault {
             return Err(Box::new(fault.into()));
         }
@@ -789,7 +809,25 @@ impl<'a> ExpandedSource<'a> {
     }
 }
 
+impl<'a> WrittenSource<'a> {
+    pub(crate) fn of(source: &'a Source) -> WrittenSource<'a> {
+        let (name, arguments, index) = match &source.kind {
+            SourceKind::Table { name, index } => (name, None, index.as_ref()),
+            SourceKind::Function { name, arguments } => (name, Some(&arguments[..]), None),
+            SourceKind::Select(select) => return WrittenSource::Select(select),
+            SourceKind::Joined(from) => return WrittenSource::Joined(from),
+        };
+        WrittenSource::Named(WrittenTable { name, arguments, index, alias: source.alias.as_ref() })
+    }
+}
+
 impl<'a> WrittenTable<'a> {
+    /// The table of `x IN table`, where empty parentheses behind the name are none.
+    pub(crate) fn behind_in(name: &'a ObjectName, arguments: &'a [Expression]) -> WrittenTable<'a> {
+        let arguments = Some(arguments).filter(|arguments| !arguments.is_empty());
+        WrittenTable { name, arguments, index: None, alias: None }
+    }
+
     /// How the text calls it.
     pub(crate) fn source_name(&self, shows_database: bool) -> SourceName {
         SourceName {
@@ -808,7 +846,7 @@ impl<'a> WrittenTable<'a> {
     }
 
     /// `cannotBeFunction` in `select.c`.
-    fn refuse_arguments(&self) -> Result<(), SchemaError> {
+    pub(crate) fn refuse_arguments(&self) -> Result<(), SchemaError> {
         match self.arguments {
             Some(_) => Err(QueryFault::NotAFunction { name: self.name.name.text().clone() }.into()),
             None => Ok(()),

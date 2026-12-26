@@ -192,6 +192,8 @@ What a planner does with a bound statement:
 - `Uniqueness::has_no_nulls` tells whether SQLite takes a unique index for one whose key is never NULL, on which the
   weight of the index, the entries it compares, and what ANALYZE counts depend. An expression in `Index::key` stands
   there with its COLLATE, which counts where another one is compared with it.
+- `Uniqueness::is_before_value` tells of the index of `x UNIQUE AS (…)` that SQLite never looks in it for the expression
+  of the column, as it does in that of `x AS (…) UNIQUE` and in one of CREATE INDEX.
 - `SourceName` is how EXPLAIN QUERY PLAN calls a source or a target.
 - `BoundSource::named_columns` is what SQLite asks whether an index covers a source: `colUsed`. It can hold more than
   the expressions read, since a test for NULL that is answered leaves no column behind. A generated column in it means
@@ -398,7 +400,10 @@ limit. Beside them:
   DEFAULT that REPLACE needs and that cannot be computed. SQLite decides by the order in which it writes code, so it can
   report the other one: it writes a constant row value last, as in `WHERE (1, 2)`, and of two faults that it finds as it
   writes the query of an UPDATE with a FROM clause it reports the last one. Behind a fault in that query it also reports
-  what a CHECK, an index, or a generated column of the target gets wrong, which is left to the planner here.
+  what a CHECK, an index, or a generated column of the target gets wrong, which is left to the planner here. In constant
+  rows of VALUES the first wrong row goes before any other fault here, and in SQLite too where a value or a call in it is
+  wrong. A constant operand SQLite writes last there as well: `INSERT INTO absent VALUES (1), (1 + (1, 2))` is
+  `row value misused` here and `no such table: absent` there.
 - **The order of ANALYZE and REINDEX.** Both go through a database table by table in the order that the hash table of
   SQLite has once it has read the schema. The rowids in `sqlite_stat1`, the questions to the authorizer, and the first
   of several unique indexes that fail follow it. A connection of SQLite that dropped a table since can have another order
