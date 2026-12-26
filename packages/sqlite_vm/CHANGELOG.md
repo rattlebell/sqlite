@@ -235,6 +235,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - let a `VACUUM` commit without the commit hook (#76)
   - While a copy of `Machine::attach_copy` is there, no commit asks the hook of `Machine::set_commit_hook`, as in
     SQLite. It was asked for the database that the `VACUUM` puts the copy into.
+- keep the count of changes behind a read that settles tables (#79)
+  - Where a virtual table writes out what it holds back before a statement that only reads, `changes()` stays that of
+    the statement before. It was that of the last program of the table.
 
 ## 0.2.0
 
