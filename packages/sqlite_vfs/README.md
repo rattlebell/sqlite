@@ -45,21 +45,24 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
   - `open_companion(&self, path, owner_path) -> Result<OpenFile, VfsError>`: opens a file such as a journal, and creates
     a missing one with the permissions of the file at `owner_path`, which must exist.
   - `open_temporary(&self) -> Result<OpenFile, VfsError>`: an empty file that no path names.
-  - `delete`, `exists`, `sync_directory`: each takes a path; `sync_directory` syncs the folder that holds it.
+  - `delete`, `delete_if_there`, `exists`, `sync_directory`: each takes a path. For `delete_if_there` a missing file
+    counts as deleted; `sync_directory` syncs the folder that holds the path.
   - `fill_random(&self, buffer: &mut [u8])`, `sleep(&self, milliseconds: u64)`.
   - `now_milliseconds(&self) -> i64`: the time of day, which somebody can set. `monotonic_nanoseconds(&self) -> u64`
     never goes back and starts anywhere, so the difference of two answers is how long something took.
-- `VfsFile`, an open file: `read_at`, `write_at`, `truncate`, `size`, `sync(SyncMode)`, `has_moved`,
-  `try_lock(ByteRange, LockKind)`, `unlock(ByteRange)`, `find_lock_elsewhere(ByteRange) -> Result<Option<LockKind>, _>`,
-  the kind of a lock of another handle there. A lock belongs to its handle, so two handles of one process lock each other
-  out, and dropping a handle gives up its locks and no others.
+- `VfsFile`, an open file: `read_at`, `read_whole_at`, for which a file that ends before the buffer is full is an error,
+  `write_at`, `truncate`, `size`, `sync(SyncMode)`, `has_moved`, `try_lock(ByteRange, LockKind)`, `unlock(ByteRange)`,
+  `find_lock_elsewhere(ByteRange) -> Result<Option<LockKind>, _>`, the kind of a lock of another handle there. A lock
+  belongs to its handle, so two handles of one process lock each other out, and dropping a handle gives up its locks and
+  no others.
 - `ByteRange::new(start: u64, length: u64) -> Result<ByteRange, InvalidByteRange>`: at least one byte, none past the
   largest offset of Linux, 2^63 - 1. `start`, `length`, and `end`, the offset after the last byte, read it.
 - `OpenFile` is `Box<dyn VfsFile + Send>`, `SharedVfs` is `Arc<dyn Vfs + Send + Sync>`.
 - `open_companion_or_read(vfs: &SharedVfs, path, owner_path) -> Result<CompanionFile, VfsError>`: as `open_companion`,
   and a file that is there and that the user may not write is opened for reading alone. `CompanionFile` has the `file` and
-  `is_writable`.
-- `SharedMemory`, what the connections to one database share, such as `<database>-shm`:
+  `is_writable`. It holds an open file, so it has no comparison and no `Debug`.
+- `SharedMemory`, what the connections to one database share, such as `<database>-shm`. It holds an open file, so it has
+  no comparison and no `Debug`.
   - `open(vfs: &SharedVfs, path, owner_path) -> Result<SharedMemory, VfsError>`, over a file, or `open_private()`, memory
     of its own without a file.
   - `attach(&mut self) -> Result<Attendance, VfsError>`: `Attached` once this one counts among those who use the memory,
