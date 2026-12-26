@@ -2,6 +2,8 @@ import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { compareReadBehind, compareStatement } from '../../planner/sessions.mjs';
 import { isPicked, repeatByWeight } from '../../random.mjs';
 import { buildBoxTable } from '../../rtree/box-tables.mjs';
+import { withoutMessageOfOtherRow } from '../../rtree/failures.mjs';
+import { buildPolygonTable } from '../../rtree/polygon-tables.mjs';
 import {
   buildFilledTable, TABLE_READS, treePageSizes, writeChange, writeQuery,
 } from '../../rtree/table-statements.mjs';
@@ -17,9 +19,9 @@ const transactionStatements = [
   'BEGIN', 'COMMIT', 'ROLLBACK', 'SAVEPOINT s', 'SAVEPOINT s', 'ROLLBACK TO s', 'ROLLBACK TO s', 'RELEASE s',
 ];
 
-const buildDatabase = (random) =>
+const buildDatabase = (random, buildTable) =>
 {
-  const table = buildBoxTable(random);
+  const table = buildTable(random);
   const creation = buildFilledTable(random, table, MOST_ROWS).map(encodeStatement);
   const isMadeBefore = isPicked(random, 2);
 
@@ -34,7 +36,7 @@ const buildDatabase = (random) =>
 
 const compareChange = async (session, statement) =>
 {
-  const compared = await compareStatement(session, statement);
+  const compared = await compareStatement(session, statement, { adaptFailure: withoutMessageOfOtherRow });
 
   return compareReadBehind(session, {
     statement: statement,
@@ -67,18 +69,21 @@ const openDatabase = async (session, { random, database: { table, firstStatement
   };
 };
 
+const createKind = (name, buildTable) => ({
+  name: name,
+  unit: 'tree',
+  databaseCount: 60,
+  statementCount: 40,
+  fewestTaken: 0.6,
+  buildDatabase: (random) => buildDatabase(random, buildTable),
+  openDatabase: openDatabase,
+});
+
 export const rtreeChangeCases = createSessionCases({
   commandSet: 'rtree',
   firstSeed: 0,
   kinds: [
-    {
-      name: 'changes and queries',
-      unit: 'tree',
-      databaseCount: 60,
-      statementCount: 40,
-      fewestTaken: 0.6,
-      buildDatabase: buildDatabase,
-      openDatabase: openDatabase,
-    },
+    createKind('changes and queries', buildBoxTable),
+    createKind('changes and queries of polygons', buildPolygonTable),
   ],
 });

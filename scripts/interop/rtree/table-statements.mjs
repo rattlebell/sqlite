@@ -2,13 +2,14 @@ import { writeAlternative } from '../planner/sql-parts.mjs';
 import { isPicked, repeatByWeight } from '../random.mjs';
 
 // The statements that fill, change, and read a table over a tree, whatever stands in its rows. The table is r, and
-// box-tables.mjs builds one from the numbers of a seed:
+// box-tables.mjs and polygon-tables.mjs build one from the numbers of a seed:
 // - creation: the statement that makes it.
 // - dimensionCount: how many dimensions a box of its tree has.
 // - idColumn, shapeColumns, and auxiliary: the names of its columns, where shapeColumns are those of what a row covers.
 // - writeShape(): the values of shapeColumns for a row, as a list.
 // - writeShapeChange(): some of these columns with new values, each as [name, value].
-// - writeShapeTerm(): a term of a WHERE clause over them, { column, operator, value }.
+// - writeShapeTerm(): a term of a WHERE clause over them, { column, operator, value }, or { call } with the text of a
+//   call of a function.
 //
 // A statement has the forms that tests/sqlite_planner/src/support/virtual_tables.rt runs over a virtual table: a WHERE of
 // terms joined by AND, results that are columns, and constants to assign.
@@ -20,21 +21,23 @@ const ID_LIMIT = 150;
 // The smaller a page is, the earlier a node is full.
 export const treePageSizes = repeatByWeight([[6, 512], [2, 1024], [1, 4096]]);
 
-const auxiliaryValues = ['NULL', '7', '-1.5', "'some text'", "'é€😀'", "''", "x'0102'", '9223372036854775807'];
+const auxiliaryValues = [
+  'NULL', '7', "'7'", '-1.5', "'some text'", "'Some Text'", "'é€😀'", "''", "x'0102'", '9223372036854775807',
+];
+
+const writePlainId = (random) => `${1 + random.pickBelow(ID_LIMIT)}`;
 
 const writeId = (random) =>
 {
-  return isPicked(random, 20)
-    ? random.pickFrom(["'abc'", '3.7', "'12x'", '-5', '0'])
-    : `${1 + random.pickBelow(ID_LIMIT)}`;
+  return isPicked(random, 20) ? random.pickFrom(["'abc'", '3.7', "'12x'", '-5', '0']) : writePlainId(random);
 };
 
 const pickAuxiliaryValue = (random) => random.pickFrom(auxiliaryValues);
 
-const writeInsertOfRows = (random, table, { clause, count }) =>
+const writeInsertOfRows = (random, table, { clause, count, writeNamedId }) =>
 {
   const columns = [table.idColumn, ...table.shapeColumns, ...table.auxiliary];
-  const writeRowId = isPicked(random, 3) ? writeId : () => 'NULL';
+  const writeRowId = isPicked(random, 3) ? writeNamedId : () => 'NULL';
   const rows = Array.from({ length: count }, () =>
   {
     const auxiliaryValuesOfRow = table.auxiliary.map(() => pickAuxiliaryValue(random));
@@ -45,12 +48,14 @@ const writeInsertOfRows = (random, table, { clause, count }) =>
   return `INSERT${clause} INTO r(${columns.join(', ')}) VALUES ${rows.join(', ')}`;
 };
 
-// The statements that make the table and give it up to mostRows rows. One that the table refuses is left out.
+// The statements that make the table and give it up to mostRows rows. One that breaks a constraint is left out. Every
+// id is plain, since one that is no integer fails the whole statement where it is the rowid.
 export const buildFilledTable = (random, table, mostRows) =>
 {
   const count = 1 + random.pickBelow(mostRows);
+  const rows = { clause: ' OR IGNORE', count: count, writeNamedId: writePlainId };
 
-  return [table.creation, writeInsertOfRows(random, table, { clause: ' OR IGNORE', count: count })];
+  return [table.creation, writeInsertOfRows(random, table, rows)];
 };
 
 const writeTerm = (random, table) =>
@@ -77,18 +82,21 @@ const writeTerm = (random, table) =>
 const writeWhere = (random, table) =>
 {
   const terms = Array.from({ length: 1 + random.pickBelow(3) }, () => writeTerm(random, table));
+  // A call has neither a column nor an operator, so it always stays.
   const isAlone = ({ column, operator }, place) => !terms.some((other, i) =>
     i < place && other.column === column && [other.operator, operator].includes('='));
-  const kept = terms.filter(isAlone).map(({ column, operator, value }) => `${column} ${operator} ${value}`);
+  const writeText = ({ call, column, operator, value }) => call ?? `${column} ${operator} ${value}`;
 
-  return ` WHERE ${kept.join(' AND ')}`;
+  return ` WHERE ${terms.filter(isAlone).map(writeText).join(' AND ')}`;
 };
 
 const writeInsert = (random, table) =>
 {
-  const count = random.pickFrom([1, 1, 1, 2, MOST_ROWS]);
-
-  return writeInsertOfRows(random, table, { clause: writeAlternative(random, 2), count: count });
+  return writeInsertOfRows(random, table, {
+    clause: writeAlternative(random, 2),
+    count: random.pickFrom([1, 1, 1, 2, MOST_ROWS]),
+    writeNamedId: writeId,
+  });
 };
 
 // The id is left out, or the rowid stands for it, and not every other column has a value.
