@@ -26,14 +26,17 @@ const buildResult = (random, scope, place) =>
   return { expression: expression, name: random.pickBelow(3) === 0 ? `r${place}` : null };
 };
 
-const buildResults = (random, scope) =>
+// As many as wanted, or as the random numbers say for null.
+const buildResults = (random, scope, count) =>
 {
-  if (scope.table !== null && random.pickBelow(6) === 0)
+  if (count === null && scope.table !== null && random.pickBelow(6) === 0)
   {
     return [{ expression: random.pickFrom(['*', `${scope.table}.*`]), name: null }];
   }
 
-  return Array.from({ length: 1 + random.pickBelow(MOST_RESULTS) }, (_, i) => buildResult(random, scope, i + 1));
+  const length = count ?? 1 + random.pickBelow(MOST_RESULTS);
+
+  return Array.from({ length: length }, (_, i) => buildResult(random, scope, i + 1));
 };
 
 const writeFrom = (random, scope) =>
@@ -110,14 +113,17 @@ const writeCount = (random, scope) =>
   ])();
 };
 
-const writeLimit = (random, { scope }) =>
+const writeLimit = (random, { scope, isDistinctRow }) =>
 {
   return maybe(random, 2, () =>
   {
     const count = writeCount(random, scope);
     const offset = writeCount(random, scope);
+    // Where OFFSET leaves no row of a distinct row of values, sqlite3 can keep some of another one, as the README of
+    // sqlite_planner says.
+    const limits = isDistinctRow ? [count] : [count, `${count} OFFSET ${offset}`, `${offset}, ${count}`];
 
-    return ` LIMIT ${random.pickFrom([count, `${count} OFFSET ${offset}`, `${offset}, ${count}`])}`;
+    return ` LIMIT ${random.pickFrom(limits)}`;
   });
 };
 
@@ -138,17 +144,20 @@ const gatherScope = (random, scope, terms) =>
   return { ...scope, columns: [...scope.columns, ...terms, ...calls], searched: [...terms, ...calls], calls: calls };
 };
 
-const buildPlainQuery = (random, scope) =>
+const buildPlainQuery = (random, scope, resultCount) =>
 {
-  return { scope: scope, given: scope, terms: [], results: buildResults(random, scope), isGathered: false };
+  const results = buildResults(random, scope, resultCount);
+
+  return { scope: scope, given: scope, terms: [], results: results, isGathered: false };
 };
 
 // The call that is always there makes the query one over all rows. Alone it can be read off one end of an index.
-const buildQueryOverAllRows = (random, scope) =>
+const buildQueryOverAllRows = (random, scope, resultCount) =>
 {
   const given = gatherScope(random, scope, []);
   const call = { expression: random.pickFrom(given.calls), name: null };
-  const others = random.pickBelow(2) === 0 ? [] : buildResults(random, given);
+  const isAlone = resultCount === null ? random.pickBelow(2) === 0 : resultCount === 1;
+  const others = isAlone ? [] : buildResults(random, given, resultCount === null ? null : resultCount - 1);
 
   return { scope: scope, given: given, terms: [], results: [call, ...others], isGathered: true };
 };
@@ -160,13 +169,14 @@ const writeGroupKey = (random, scope) =>
   return isSearched ? writeSearched(random, scope) : writeExpression(random, scope, 1 + random.pickBelow(2));
 };
 
-const buildQueryOverGroups = (random, scope) =>
+const buildQueryOverGroups = (random, scope, resultCount) =>
 {
   const count = random.pickFrom([1, 1, 2, 2, 3]);
   const terms = Array.from({ length: count }, () => writeGroupKey(random, withoutFault(scope)));
   const given = gatherScope(random, scope, terms);
+  const results = buildResults(random, given, resultCount);
 
-  return { scope: scope, given: given, terms: terms, results: buildResults(random, given), isGathered: true };
+  return { scope: scope, given: given, terms: terms, results: results, isGathered: true };
 };
 
 // The kinds of queries with how often each is taken.
@@ -181,13 +191,14 @@ const writeResult = ({ expression, name }) =>
   return name === null ? expression : `${expression} AS ${name}`;
 };
 
-// A query over what from holds, whose columns are those of the scope.
-export const writeQuery = (random, scope, from) =>
+// A query over what from holds, whose columns are those of the scope, with as many results as wanted.
+export const writeQuery = (random, scope, from, resultCount = null) =>
 {
-  const query = random.pickFrom(queryKinds)(random, scope);
+  const query = random.pickFrom(queryKinds)(random, scope, resultCount);
   const distinct = maybe(random, 4, () => 'DISTINCT ');
   const results = query.results.map(writeResult).join(', ');
-  const written = clauses.map((write) => write(random, query)).join('');
+  const isDistinctRow = distinct !== '' && resultCount > 1;
+  const written = clauses.map((write) => write(random, { ...query, isDistinctRow: isDistinctRow })).join('');
 
   return `SELECT ${distinct}${results}${from}${written}`;
 };
@@ -200,6 +211,50 @@ const writeSelect = (random, scope) =>
 const withoutTable = (scope) =>
 {
   return { ...scope, table: null, columns: [], searched: [], filters: [] };
+};
+
+// How many queries stand in each other below a statement.
+const MOST_LEVELS = 2;
+
+// The writeInnerQuery of a scope whose queries are over one of the tables each. Half of the queries also read a few
+// columns of the rows around them, whose names have an alias in front.
+export const innerQueriesOver = (tables, levels = MOST_LEVELS) =>
+{
+  const writeInnerQuery = levels === 1 ? null : innerQueriesOver(tables, levels - 1);
+
+  return (random, outer, resultCount) =>
+  {
+    const isCorrelated = outer.columns.length > 0 && random.pickBelow(2) === 0;
+    const read = Array.from({ length: isCorrelated ? 1 + random.pickBelow(3) : 0 }, () =>
+      random.pickFrom(outer.columns));
+
+    if (random.pickBelow(10) === 0)
+    {
+      const scope = { ...withoutTable(outer), columns: read, writeInnerQuery: writeInnerQuery };
+
+      return writeQuery(random, scope, '', resultCount);
+    }
+
+    // sqlite3 never plans a query whose value a constant decides without it, as in 0 AND (SELECT …), so it takes an
+    // INDEXED BY in it that does not serve, for which the package refuses the statement.
+    const { encoding, statement } = outer;
+    const inner = { encoding: encoding, statement: statement, writeInnerQuery: writeInnerQuery, canNameIndex: false };
+    const source = { ...inner, table: random.pickFrom(tables), alias: `q${levels}` };
+    const { scope, written } = buildSource(random, source);
+
+    return writeQuery(random, { ...scope, columns: [...scope.columns, ...read] }, ` FROM ${written}`, resultCount);
+  };
+};
+
+// The table under an alias, by which the queries within the statement can tell it from their own.
+const writeSelectWithQueries = (random, { encoding, statement }, table) =>
+{
+  const inner = { encoding: encoding, statement: statement, writeInnerQuery: innerQueriesOver([table]) };
+  const { scope, written } = buildSource(random, { ...inner, table: table, alias: 's1' });
+
+  return random.pickBelow(8) === 0
+    ? writeSelect(random, withoutTable(scope))
+    : writeQuery(random, scope, ` FROM ${written}`);
 };
 
 // A constant without a collation, and by its || without the affinity of a CAST. No row with an IS is constant for
@@ -227,9 +282,10 @@ const writeValues = (random, scope) =>
   return `VALUES ${(scope.statement.hasFault ? rows.slice(0, 1) : rows).join(', ')}`;
 };
 
-// The kinds of statements with how often each is taken.
+// The kinds of statements with how often each is taken. Each gets the random numbers, the scope, and the table.
 const statementKinds = [
   [8, writeSelect],
+  [5, writeSelectWithQueries],
   [1, (random, scope) => writeSelect(random, withoutTable(scope))],
   [1, writeValues],
 ];
@@ -239,7 +295,7 @@ const weightedKinds = repeatByWeight(statementKinds);
 // A statement over the table, with one character for each of its bytes.
 export const buildStatement = (random, table, encoding) =>
 {
-  return encodeStatement(random.pickFrom(weightedKinds)(random, buildScope(table, encoding)));
+  return encodeStatement(random.pickFrom(weightedKinds)(random, buildScope(table, encoding), table));
 };
 
 // How many rows one INSERT writes.
@@ -398,7 +454,7 @@ const changeKinds = [writeInsert, writeInsert, writeInsert, writeUpdate, writeUp
 
 const buildReturned = (random, scope) =>
 {
-  return isPicked(random, 3) ? [{ expression: '*', name: null }] : buildResults(random, scope);
+  return isPicked(random, 3) ? [{ expression: '*', name: null }] : buildResults(random, scope, null);
 };
 
 // A statement that changes the table.

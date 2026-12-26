@@ -1,0 +1,216 @@
+#![dialect(Rust)]
+
+//! Queries that stand for a value or for a row of them, and EXISTS. `sqlite3CodeSubselect` in `expr.c`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{
+    BoundColumn, BoundExpressionKind, BoundSubquery, ColumnIndex, QueryId, RowField, RowReference, SourceId,
+};
+use rattlebell__sqlite_vm::{Instruction, Label, Register, RegisterRange, SubroutineId};
+
+use crate::depth::QUERY_LEVELS;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::expression::definition::counts_as_query_or;
+use crate::plan::select::SelectPlan;
+use crate::plan::statement::PlannedExpression;
+use crate::write::expression::in_query::WrittenSet;
+use crate::write::record::register_of;
+use crate::write::routine::RoutineWriter;
+use crate::write::select::RowDestination;
+
+/// The queries within the expressions of a routine that are written already. Each is a subroutine that stands where its
+/// rows were needed first, and is called wherever they are needed again.
+#[derive(Default)]
+pub(crate) struct WrittenQueries {
+    /// Those that stand for values, by the number that no other one has: `QueryName::own`.
+    values: BTreeMap<QueryId, WrittenValues>,
+    /// The numbers of those, in the order they were begun.
+    order_of_values: Vec<QueryId>,
+    /// Those behind an IN, in the order they were begun.
+    pub(crate) sets: Vec<WrittenSet>,
+    /// The values of functions over gathered rows whose arguments hold a query. SQLite takes them for queries where it
+    /// asks which of two operands comes first. `EP_Subquery` in `sqliteInt.h`.
+    values_over_queries: BTreeSet<BoundColumn>,
+}
+
+/// A query that stands for values.
+#[derive(Debug, Clone, Copy)]
+struct WrittenValues {
+    subroutine: SubroutineId,
+    start: Label,
+    /// The first row, or NULLs without one. For EXISTS 1 or 0.
+    registers: RegisterRange,
+    /// How many RIGHT JOINs were around the last read of one value of the row that ran the query. `op2` of `Expr` in
+    /// `sqliteInt.h`.
+    right_joins_around: usize,
+}
+
+/// How many queries were written at some time.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WrittenMark {
+    value_count: usize,
+    set_count: usize,
+}
+
+impl WrittenQueries {
+    /// Remembers that a function in this column of a computed row took in what a query gives.
+    pub(crate) fn note_value_over_query(&mut self, row: SourceId, column: ColumnIndex) {
+        let field = RowField::Column(column);
+        self.values_over_queries.insert(BoundColumn { row: RowReference::Source(row), field });
+    }
+
+    pub(crate) fn mark(&self) -> WrittenMark {
+        WrittenMark { value_count: self.order_of_values.len(), set_count: self.sets.len() }
+    }
+
+    /// Parts with the queries written since then, all of them within the set of an IN. SQLite writes a copy of that set
+    /// each time, whose queries are none of those here, though a set among them can still be one with the same rows.
+    /// `sqlite3CodeRhsOfIN` in `expr.c`.
+    pub(crate) fn part_from(&mut self, mark: WrittenMark) {
+        for number in self.order_of_values.drain(mark.value_count..) {
+            self.values.remove(&number);
+        }
+        for set in self.sets.iter_mut().skip(mark.set_count) {
+            set.own = None;
+        }
+    }
+}
+
+impl RoutineWriter<'_> {
+    /// `counts_as_query`, where a function over gathered rows counts too if its arguments do.
+    pub(crate) fn counts_as_query(&self, expression: &PlannedExpression) -> bool {
+        counts_as_query_or(expression, |column| self.queries.values_over_queries.contains(column))
+    }
+
+    /// Whether the right one of two operands is computed first, since only the left one counts as a query.
+    /// `exprEvalRhsFirst` in `expr.c`.
+    fn is_right_first(&self, left: &PlannedExpression, right: &PlannedExpression) -> bool {
+        self.counts_as_query(left) && !self.counts_as_query(right)
+    }
+
+    /// Two operands in the order in which they are computed.
+    pub(crate) fn as_computed<'e>(
+        &self,
+        left: &'e PlannedExpression,
+        right: &'e PlannedExpression,
+    ) -> [&'e PlannedExpression; 2] {
+        if self.is_right_first(left, right) { [right, left] } else { [left, right] }
+    }
+
+    /// Runs the query of a `Subquery` or an `Exists`, unless its rows are the same as before, and gives the registers
+    /// that have its values. The next run writes them anew, and nobody else changes them.
+    pub(crate) fn values_of_query(&mut self, expression: &PlannedExpression) -> Result<RegisterRange, PlanError> {
+        let (subquery, is_for_existence) = match &expression.kind {
+            BoundExpressionKind::Exists(subquery) => (subquery, true),
+            BoundExpressionKind::Subquery(subquery) => (subquery, false),
+            _ => return Err(PlanErrorKind::Inconsistent.into()),
+        };
+        let name = subquery.query.name;
+        if let Some(&WrittenValues { subroutine, start, registers, .. }) = self.queries.values.get(&name.own) {
+            self.statement.lines.note(&[b"REUSE SUBQUERY ", name.shown.number().to_string().as_bytes()])?;
+            self.code.push(Instruction::Gosub { subroutine, to: start });
+            return Ok(registers);
+        }
+        let count = if is_for_existence { 1 } else { subquery.query.column_count() };
+        let registers = self.code.registers(count);
+        let (subroutine, start, computed) = (self.code.subroutine(), self.code.label(), self.code.label());
+        let written = WrittenValues { subroutine, start, registers, right_joins_around: 0 };
+        self.queries.values.insert(name.own, written);
+        self.queries.order_of_values.push(name.own);
+
+        self.code.place(start);
+        if !subquery.is_correlated {
+            self.code.push(Instruction::Once { to: computed });
+        }
+        let first = register_of(registers, 0)?;
+        let destination = if is_for_existence {
+            self.push_truth(false, first);
+            RowDestination::Exists(first)
+        } else {
+            self.code.push(Instruction::Load { value: Value::Null, into: registers });
+            RowDestination::Values(registers)
+        };
+        self.write_inner_query(subquery, destination)?;
+        self.code.place(computed);
+        if !is_for_existence && subquery.query.clears_subtype {
+            // Only a query of one value stands where a function asks for a subtype.
+            let subtype = self.code.register();
+            self.code.push(Instruction::Load { value: Value::Null, into: subtype.into() });
+            self.code.push(Instruction::WriteSubtype { subtype, register: first });
+        }
+        self.code.push(Instruction::Return { subroutine });
+        Ok(registers)
+    }
+
+    /// The registers of the row that `Element`s are taken from. The query runs for whichever of them is computed first,
+    /// and the others only read what is there. It runs once more where more RIGHT JOINs are around, since the last pass
+    /// of one comes to such a place without the way there. `TK_SELECT_COLUMN` in `sqlite3ExprCodeTarget`.
+    pub(crate) fn row_of_query(&mut self, row: &PlannedExpression) -> Result<RegisterRange, PlanError> {
+        let number = row.subquery().ok_or(PlanErrorKind::Inconsistent)?.name.own;
+        let right_joins_around = self.statement.right_joins_around;
+        let written = self.queries.values.get(&number);
+        if let Some(written) = written.filter(|written| right_joins_around <= written.right_joins_around) {
+            return Ok(written.registers);
+        }
+        let registers = self.values_of_query(row)?;
+        if let Some(written) = self.queries.values.get_mut(&number) {
+            written.right_joins_around = right_joins_around;
+        }
+        Ok(registers)
+    }
+
+    /// Computes the operands of an operator, of which at least one holds a query, and goes to `if_null` where the one
+    /// that is computed first is NULL, since a query can take long. The one without a query comes first.
+    /// `exprComputeOperands` in `expr.c`.
+    #[inline(never)]
+    pub(crate) fn operands_with_query(
+        &mut self,
+        left: &PlannedExpression,
+        right: &PlannedExpression,
+        if_null: Label,
+    ) -> Result<[Register; 2], PlanError> {
+        if self.is_right_first(left, right) {
+            let right = self.value_of(right)?;
+            self.jump_if_null(right, if_null);
+            return Ok([self.value_of(left)?, right]);
+        }
+        let left = self.value_of(left)?;
+        if self.counts_as_query(right) {
+            self.jump_if_null(left, if_null);
+        }
+        Ok([left, self.value_of(right)?])
+    }
+
+    /// Writes a value with `write`, which gets the place to go to where the value is NULL.
+    pub(crate) fn write_unless_null(
+        &mut self,
+        into: Register,
+        write: impl FnOnce(&mut Self, Label) -> Result<(), PlanError>,
+    ) -> Result<(), PlanError> {
+        let (if_null, done) = (self.code.label(), self.code.label());
+        write(self, if_null)?;
+        self.code.push(Instruction::Jump { to: done });
+        self.code.place(if_null);
+        self.code.push(Instruction::Load { value: Value::Null, into: into.into() });
+        self.code.place(done);
+        Ok(())
+    }
+
+    /// Writes a query within an expression. EXPLAIN QUERY PLAN shows its lines below one of its own.
+    pub(crate) fn write_inner_query(
+        &mut self,
+        BoundSubquery { query, is_correlated }: &BoundSubquery<SelectPlan>,
+        destination: RowDestination<'_>,
+    ) -> Result<(), PlanError> {
+        let correlated: &[u8] = if *is_correlated { b"CORRELATED " } else { b"" };
+        let is_set = matches!(destination, RowDestination::Set { .. });
+        let kind: &[u8] = if is_set { b"LIST SUBQUERY " } else { b"SCALAR SUBQUERY " };
+        let number = query.name.shown.number().to_string();
+        self.statement.lines.begin_group(&[correlated, kind, number.as_bytes()])?;
+        self.within_levels(QUERY_LEVELS, |writer| writer.emit_rows(query, destination))?;
+        self.statement.lines.end_group();
+        Ok(())
+    }
+}

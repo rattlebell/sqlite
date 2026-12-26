@@ -185,7 +185,7 @@ const packageModules = {
   },
   sqlite_planner: {
     access: ['cost', 'environment', 'error', 'expression', 'plan'],
-    choose: ['access', 'depth', 'environment', 'error', 'expression', 'plan', 'rewrite'],
+    choose: ['access', 'cost', 'depth', 'environment', 'error', 'expression', 'plan', 'rewrite'],
     cost: [],
     depth: ['error'],
     environment: ['cost', 'error'],

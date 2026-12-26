@@ -67,10 +67,14 @@ export const openSamplingSession = (bench, commandSet) =>
   openSessionBeside(bench, bench.startSamplingSqlite(), commandSet);
 
 // Lines of the shell by which sqlite3 answers as the package does. It goes without the optimizations that the package
-// does not have yet, since each of them can take another loop, show another line, or compute a call that fails.
+// does not have yet, since each of them can take another loop, show another line, or compute a call that fails. Each
+// switch goes from here with the rewrite of the package that does the same.
 const settings = [
   // The constants of equalities in the other terms, and EXISTS as a join.
   '.testctrl optimizations -PropagateConst -ExistsToJoin',
+  // Of queries in each other: that one goes up into the query around it, that it gets conditions from there, and that
+  // its ORDER BY goes where nobody sees the order.
+  '.testctrl optimizations -QueryFlattener -PushDown -OmitOrderBy',
   // A name in double quotes that nothing has is a string for the library and the package, and not for the shell.
   '.dbconfig dqs_ddl on',
   '.dbconfig dqs_dml on',
@@ -310,7 +314,7 @@ export const findAnswerDifferences = (sqliteAnswer, otherAnswer) =>
   ];
 };
 
-const findPlanDifference = async (session, statement, parameters) =>
+const findPlanDifference = async (session, statement, { parameters, toComparedPlan }) =>
 {
   // sqlite3 carries out some pragmas while it prepares them, also behind EXPLAIN QUERY PLAN.
   const isPragma = /^\s*pragma\b/iu.test(statement);
@@ -322,7 +326,7 @@ const findPlanDifference = async (session, statement, parameters) =>
   }
 
   const [sqliteLines, packageLines] = [await askSqliteForPlan(session, statement), packagePlan]
-    .map((plan) => formatPlan(plan).map(decodeStatement).join('\n'));
+    .map((plan) => formatPlan(toComparedPlan(plan)).map(decodeStatement).join('\n'));
 
   return sqliteLines === packageLines ? [] : [`sqlite3 plans\n${sqliteLines}\nthe package plans\n${packageLines}`];
 };
@@ -351,10 +355,10 @@ const findCounterDifference = async ({ sqlite, packageProgram }, toComparedCount
 // text with the first thing that is not the same, or of none. The plan is asked for before the statement changes
 // anything, unless isPlanLeftOut, since EXPLAIN QUERY PLAN sets changes() back to 0 in sqlite3. adaptFailure gets the
 // failures of sqlite3 and of the package, and gives what is expected of the package where the two are known to differ.
-// toComparedRows gives what of the rows is compared, and toComparedCounters what of changes(), total_changes(), and
-// last_insert_rowid(), which it gets in a list. packageStatement is what the package runs, where the two may not write
-// one file. parameters are the values of its parameters, each a literal. The shell keeps them in a table, so changes()
-// and its kin are then left out.
+// toComparedRows gives what of the rows is compared, toComparedPlan what of a plan, and toComparedCounters what of
+// changes(), total_changes(), and last_insert_rowid(), which it gets in a list. packageStatement is what the package
+// runs, where the two may not write one file. parameters are the values of its parameters, each a literal. The shell
+// keeps them in a table, so changes() and its kin are then left out.
 export const compareStatement = async (
   session,
   statement,
@@ -362,6 +366,7 @@ export const compareStatement = async (
     isPlanLeftOut = false,
     adaptFailure = (failure) => failure,
     toComparedRows = (rows) => rows,
+    toComparedPlan = (plan) => plan,
     toComparedCounters = session.toComparedCounters,
     packageStatement = statement,
     parameters = [],
@@ -376,7 +381,9 @@ export const compareStatement = async (
   }
 
   const joined = joinLinesBehindSemicolon(statement);
-  const planDifference = isPlanLeftOut ? [] : await findPlanDifference(session, joined, parameters);
+  const planDifference = isPlanLeftOut
+    ? []
+    : await findPlanDifference(session, joined, { parameters: parameters, toComparedPlan: toComparedPlan });
   const sqliteAnswer = await askSqlite(session, joined);
   const packageAnswer = await askPackage(session, joinLinesBehindSemicolon(packageStatement), parameters);
   const expectedFailure =

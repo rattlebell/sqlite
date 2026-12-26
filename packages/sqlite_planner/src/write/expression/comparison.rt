@@ -2,7 +2,7 @@
 
 //! Comparisons of two values or of two rows, and BETWEEN, which is two of them.
 
-use rattlebell__sqlite_schema::{BoundBetween, BoundComparison, ComparisonRule};
+use rattlebell__sqlite_schema::{BoundBetween, BoundComparison, BoundExpressionKind, ComparisonRule};
 use rattlebell__sqlite_vm::{
     Affinity, BinaryOperator, Comparison, Condition, Instruction, Register, RegisterComparison, RegisterRange,
     UnaryOperator,
@@ -44,15 +44,35 @@ impl<'e> Sides<'e> {
             rules: &comparison.rules,
         }
     }
+
+    /// The same where both values are there already.
+    fn computed(self, left: Register, right: Register) -> Sides<'e> {
+        Sides { left: Side::Computed(left.into()), right: Side::Computed(right.into()), ..self }
+    }
 }
 
 impl RoutineWriter<'_> {
+    /// Whether NULL on one side spares the other one: one of two values counts as a query, and NULL decides the
+    /// comparison.
+    fn skips_a_side(&self, comparison: &BoundComparison<SelectPlan>) -> bool {
+        let BoundComparison { operator, left, right, rules } = comparison;
+        let is_of_values = rules.len() == 1 && !matches!(operator, Comparison::Is | Comparison::IsNot);
+        is_of_values && (self.counts_as_query(left) || self.counts_as_query(right))
+    }
+
     pub(crate) fn write_comparison(
         &mut self,
         comparison: &BoundComparison<SelectPlan>,
         into: Register,
     ) -> Result<(), PlanError> {
-        self.write_compared(&Sides::of(comparison), into)
+        let sides = Sides::of(comparison);
+        if !self.skips_a_side(comparison) {
+            return self.write_compared(&sides, into);
+        }
+        self.write_unless_null(into, |writer, if_null| {
+            let [left, right] = writer.operands_with_query(&comparison.left, &comparison.right, if_null)?;
+            writer.write_compared(&sides.computed(left, right), into)
+        })
     }
 
     #[inline(never)]
@@ -61,7 +81,16 @@ impl RoutineWriter<'_> {
         comparison: &BoundComparison<SelectPlan>,
         jump: Jump,
     ) -> Result<(), PlanError> {
-        self.jump_by_compared(&Sides::of(comparison), jump)
+        let sides = Sides::of(comparison);
+        if !self.skips_a_side(comparison) {
+            return self.jump_by_compared(&sides, jump);
+        }
+        let past = self.code.label();
+        let if_null = if jump.if_null { jump.to } else { past };
+        let [left, right] = self.operands_with_query(&comparison.left, &comparison.right, if_null)?;
+        self.jump_by_compared(&sides.computed(left, right), jump)?;
+        self.code.place(past);
+        Ok(())
     }
 
     pub(crate) fn write_between(
@@ -104,10 +133,22 @@ impl RoutineWriter<'_> {
 
     /// Computes the side that several comparisons share, all of a row. `exprCodeVector`.
     pub(crate) fn computed_side<'e>(&mut self, operand: &PlannedExpression) -> Result<Side<'e>, PlanError> {
-        Ok(Side::Computed(match row_values(operand) {
-            Some(values) => self.values_in_a_row(values)?,
-            None => self.value_of(operand)?.into(),
+        Ok(Side::Computed(match (row_values(operand), &operand.kind) {
+            (Some(values), _) => self.values_in_a_row(values)?,
+            (None, BoundExpressionKind::Subquery(rows)) if rows.query.column_count() > 1 => {
+                self.values_of_query(operand)?
+            }
+            (None, _) => self.value_of(operand)?.into(),
         }))
+    }
+
+    /// The side of a comparison of rows. Unlike the values of a row, those of a query are all there before the first
+    /// pair is compared.
+    fn side_of_rows<'e>(&mut self, side: Side<'e>) -> Result<Side<'e>, PlanError> {
+        match side {
+            Side::Written(row) if row_values(row).is_none() => Ok(Side::Computed(self.values_of_query(row)?)),
+            _ => Ok(side),
+        }
     }
 
     /// Writes 1, 0, or NULL.
@@ -117,6 +158,8 @@ impl RoutineWriter<'_> {
             self.code.push(Instruction::Compare { compared, into });
             return Ok(());
         }
+        let (left, right) = (self.side_of_rows(sides.left)?, self.side_of_rows(sides.right)?);
+        let sides = &Sides { left, right, ..*sides };
         match sides.operator {
             Comparison::Equal | Comparison::Is => self.write_equal_rows(sides, sides.operator, into),
             Comparison::NotEqual | Comparison::IsNot => {

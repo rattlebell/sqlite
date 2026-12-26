@@ -1,4 +1,5 @@
 import { buildJoin } from './joins.mjs';
+import { withReusedSets } from './plan-lines.mjs';
 import {
   compareReadBehind, compareStatement, findDifferences, openSamplingSession, withoutPlans,
 } from './sessions.mjs';
@@ -10,17 +11,47 @@ import {
 
 // Sessions of random queries and changes over tables that stay as they were made.
 
-// The database that compareEach hands over is no options of compareStatement.
-const compareQuery = (session, statement) => compareStatement(session, statement);
+// sqlite3 finds an aggregate of a query around where that has none, and a query of several columns in the place of one
+// value, only once it writes the program for it: never where nobody needs the value, such as behind EXISTS, and else
+// behind any fault it met before. The package finds it as it binds the statement. The README of sqlite_schema tells of
+// it as "A fault in a value nobody needs".
+const isFoundLate = (failure, statement) =>
+{
+  const message = failure?.message ?? '';
 
-// sqlite3 plans the query of an INSERT before it looks at the clauses behind it, and the package plans nothing before
-// every name of the statement is bound. So of an INDEXED BY that does not serve and a faulty clause it reports the other
-// one.
+  return message.startsWith('misuse of aggregate') ||
+    (message.startsWith('sub-select returns') && statement.includes('EXISTS'));
+};
+
+// sqlite3 plans a query before it looks at the clauses behind it or at the queries within it, and the package plans
+// nothing before every name of the statement is bound. So of an INDEXED BY that does not serve and a faulty clause it
+// reports the other one.
 const adaptFailure = (sqliteFailure, packageFailure) =>
 {
   const isOtherFault = sqliteFailure.message === 'no query solution' && packageFailure?.stage === 'preparing';
 
   return isOtherFault ? packageFailure : sqliteFailure;
+};
+
+// sqlite3 looks for a set that it has written already only if the last one that it wrote can be the same, of which it
+// keeps the number modulo 8. The package tells all sets apart, so that it writes some of them once more. The README of
+// the planner says so under "The set of an IN once more". A search by some values of a row in front of an IN makes a
+// query with a number of its own, and so does each copy of it, so such an IN counts for two more here.
+const canConfuseSets = (statement) =>
+{
+  const countOf = (pattern) => statement.match(pattern)?.length ?? 0;
+
+  return countOf(/\b(?:SELECT|VALUES)\b/gu) + 2 * countOf(/\) IN \(SELECT\b/gu) > 8;
+};
+
+const compareQuery = async (session, statement) =>
+{
+  const answer = await compareStatement(session, statement, {
+    adaptFailure: adaptFailure,
+    toComparedPlan: canConfuseSets(statement) ? withReusedSets : undefined,
+  });
+
+  return isFoundLate(answer.packageAnswer.failure, statement) ? { isTaken: false, differences: [] } : answer;
 };
 
 // The rows of the table are compared behind the change.

@@ -158,6 +158,44 @@ const lastPasses = {
   ]),
 };
 
+// The last pass asks WHERE of the entry of its index, and then the body of the loops asks it once more of the row. The
+// loops before wrote its queries, which both of them reuse.
+const queriesOfLastPasses = [
+  { name: 'columns', indexes: ['CREATE INDEX ra ON r(a)', 'CREATE INDEX rv ON r(v, w)'] },
+  { name: 'expressions', indexes: ['CREATE INDEX re ON r(a + b)', 'CREATE INDEX rj ON r(json_quote(c), a)'] },
+  { name: 'some rows', indexes: ['CREATE INDEX rp ON r(a, v) WHERE b > 0', 'CREATE INDEX rq ON r(v) WHERE a > 1'] },
+].flatMap(({ name, indexes }) => ['', ' WITHOUT ROWID'].map((option) => ({
+  name: `queries in the last pass of a RIGHT JOIN by an index of ${name}${option}`,
+  setup: [
+    'CREATE TABLE l(x, y)',
+    'INSERT INTO l VALUES (1, 2), (3, 4), (NULL, 5), (2, 2)',
+    `CREATE TABLE r(k INTEGER PRIMARY KEY, a, b, c, v AS (a + b), w AS (json_quote(c)))${option}`,
+    'INSERT INTO r '
+      + "VALUES (1, 1, 2, 'p'), (2, 3, 4, 'q'), (3, 5, 6, NULL), (4, 2, 2, '7'), (5, NULL, 1, 'q'), (6, 7, 1, 'p')",
+    'CREATE TABLE u(p PRIMARY KEY, q)',
+    "INSERT INTO u VALUES (1, 'p'), (3, 'q'), (7, '\"q\"'), (8, 1), (11, 2)",
+    ...indexes,
+  ],
+  statements: [
+    'r.a > (SELECT 1)', 'r.v = (SELECT 11)', 'r.a + r.b > (SELECT 4)', 'r.a IN (SELECT p FROM u)',
+    'r.v IN (SELECT p FROM u)', 'r.a + r.b IN (SELECT p FROM u)', 'r.v NOT IN (SELECT p FROM u)',
+    'r.v > 4 AND r.w IN (SELECT q FROM u)', '(r.a, r.v) IN (SELECT p, p + 6 FROM u)', '(r.a, r.v) > (SELECT 2, 5)',
+    'r.a > 1 AND EXISTS (SELECT 1 FROM u WHERE p = r.v ORDER BY q)',
+    'r.v > 4 AND EXISTS (SELECT 1 FROM u WHERE q = r.w)',
+    'r.a > 1 AND (SELECT q FROM u WHERE p = r.a + r.b) IS NOT NULL', 'r.v = 11 OR r.a = (SELECT 3)',
+    'r.a > 1 AND r.v IN (SELECT q FROM u WHERE p >= r.b)', 'coalesce(l.x, (SELECT r.v)) > 1',
+    "r.a > 1 AND json_array((SELECT r.w)) <> '[\"q\"]'", '(SELECT l.x IS NULL) AND r.v > 3',
+  ].flatMap((condition) => [
+    ...rightWords.map((join) => `SELECT l.x, r.k, r.v FROM l ${join} r ON l.x = r.a WHERE ${condition}`),
+    `SELECT l.x, r.k FROM l RIGHT JOIN r ON l.x = r.a AND ${condition}`,
+    `SELECT l.x, r.k, r.w FROM l FULL JOIN r ON l.x = r.v AND ${condition} WHERE r.a > 1`,
+    `SELECT l.x, r.k FROM l RIGHT JOIN r ON l.x = r.a AND ${condition} WHERE ${condition}`,
+    `SELECT l.x, r.k, m.p FROM l RIGHT JOIN r ON l.x = r.a FULL JOIN u AS m ON m.p = r.v WHERE ${condition}`,
+    `SELECT count(*), json_group_array(r.w) FROM l RIGHT JOIN r ON l.x = r.a WHERE ${condition}`,
+    `SELECT s.x, (SELECT sum(r.v) FROM l RIGHT JOIN r ON l.x = r.a AND r.v <> s.x WHERE ${condition}) FROM l AS s`,
+  ]),
+})));
+
 const keyed = {
   name: 'RIGHT and FULL JOIN of tables WITHOUT ROWID',
   setup: [
@@ -380,6 +418,6 @@ const changes = {
 };
 
 export const plannerOuterJoinCases = createPlannerCases([
-  matches, strengths, ...chains, sharedColumns, emptySides, lastPasses, keyed, checkOrders, specialIndexes,
-  alternatives, orders, leftOfRight, ...filled, changes,
+  matches, strengths, ...chains, sharedColumns, emptySides, lastPasses, ...queriesOfLastPasses, keyed, checkOrders,
+  specialIndexes, alternatives, orders, leftOfRight, ...filled, changes,
 ]);

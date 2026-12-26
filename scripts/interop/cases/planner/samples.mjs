@@ -272,6 +272,45 @@ const alternatives = ['0', '4', '40', '500', 'NULL'].flatMap((value) => [
   `SELECT a FROM t WHERE d < 40 AND (c = 3 OR b > ${value})`,
 ]);
 
+// No sample tells how often the value of a query stands in an index, nor which rows a set has. What stands beside it in
+// the condition, or in the query itself, is looked for among the samples all the same.
+const searchesByQueries = ['0', '5', '40', '500', 'NULL'].flatMap((value) => [
+  ...['=', 'IS', '<', '<=', '>', '>='].flatMap((operator) => [
+    `SELECT a FROM t WHERE b ${operator} (SELECT ${value}) AND c = 3`,
+    `SELECT a FROM t WHERE d ${operator} (SELECT ${value}) AND b = ${value}`,
+  ]),
+  `SELECT a FROM t WHERE b IN (SELECT ${value}) AND c = 3`,
+  `SELECT a FROM t WHERE b IN (SELECT f FROM t WHERE b = ${value}) AND c = 3`,
+  `SELECT a FROM t WHERE b IN (${value}, (SELECT 5)) AND c = 3`,
+  `SELECT a FROM t WHERE c IN (SELECT 3) AND b = ${value}`,
+  `SELECT a FROM t WHERE d BETWEEN (SELECT 5) AND ${value} AND c = 5`,
+  `SELECT a FROM t WHERE d > ${value} AND d < (SELECT 60) AND c = 5`,
+  `SELECT a FROM t WHERE (b, c) > (SELECT ${value}, 4) AND d > 600`,
+  `SELECT a FROM t WHERE (b, c) = (SELECT ${value}, 4) AND d > 600`,
+  `SELECT a FROM t WHERE (b, c) > (${value}, (SELECT 4)) AND d > 600`,
+  `SELECT a FROM t WHERE (b, c) IN (SELECT ${value}, 4) AND d > 600`,
+  `SELECT a FROM t WHERE (b = ${value} OR b = (SELECT 5)) AND c = 3`,
+  `SELECT a FROM t WHERE b = ${value} AND c = 3 AND EXISTS (SELECT 1 FROM t AS q WHERE q.b = t.d AND q.c = 1)`,
+  `SELECT (SELECT count(*) FROM t WHERE b = ${value} AND c = 3), (SELECT max(d) FROM t WHERE b > ${value} AND c = 3)`,
+  `SELECT a, (SELECT q.a FROM t AS q WHERE q.b = ${value} AND q.c = t.f) FROM t WHERE d < 9`,
+  `SELECT a FROM t WHERE d < 90 AND c IN (SELECT q.c FROM t AS q WHERE q.b = ${value} AND q.d > t.a)`,
+]);
+
+const laterSearchesByQueries = ['7', '10', '200', 'NULL'].flatMap((value) => [
+  `SELECT a FROM t WHERE p = (SELECT 1) AND q = ${value} AND s = 3`,
+  `SELECT a FROM t WHERE p = 1 AND q = (SELECT ${value}) AND s = 3`,
+  `SELECT a FROM t WHERE p = 1 AND q > (SELECT ${value}) AND s = 3`,
+  `SELECT a FROM t WHERE p IN (SELECT 1) AND q = ${value} AND s = 3`,
+  `SELECT a FROM t WHERE p IN (SELECT 1) AND q > ${value} AND s = 3`,
+  `SELECT a FROM t WHERE p = 1 AND q IN (SELECT ${value}) AND r = 'x' AND s = 3`,
+  `SELECT a FROM t WHERE p = 1 AND (q, r) IN (SELECT ${value}, 'x') AND s = 3`,
+  `SELECT a FROM t WHERE (p, q) IN (SELECT 1, ${value}) AND r = 'x' AND s = 3`,
+  `SELECT a FROM t WHERE (p, q) = (SELECT 1, ${value}) AND r > 'r7' AND s = 3`,
+  `SELECT a FROM t WHERE p = 1 AND (q, r) < (SELECT ${value}, 'x') AND s = 3`,
+  `SELECT a FROM t WHERE r = (SELECT 'x') AND q = ${value} AND s = 3`,
+  `SELECT a FROM t WHERE q > (SELECT ${value}) AND s = 3`,
+]);
+
 const changes = [
   'DELETE FROM t WHERE b = 0 AND c = 3',
   'DELETE FROM t WHERE b = 4 AND c = 5',
@@ -383,6 +422,8 @@ const topics = [
   { name: 'samples: bound parameters', setup: skewedSetup, statements: parameterStatements },
   { name: 'samples: joins', setup: joinSetup, statements: joinSearches },
   { name: 'samples: OR', setup: skewedSetup, statements: alternatives },
+  { name: 'samples: queries within expressions', setup: skewedSetup, statements: searchesByQueries },
+  { name: 'samples: columns beside a query', setup: laterSetup, statements: laterSearchesByQueries },
   { name: 'samples: changes', setup: skewedSetup, statements: changes },
   ...damages.map(({ name, sql }) => ({
     name: `samples: broken ones with ${name}`,

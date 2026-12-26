@@ -1,5 +1,7 @@
 #![dialect(Rust)]
 
+use std::collections::BTreeSet;
+
 use rattlebell__sqlite_schema::{
     BoundExpression, BoundExpressionKind, BoundLimit, BoundQuery, OrderedValue, ResultOrder,
 };
@@ -9,46 +11,88 @@ use crate::access::{plan_loops, LoopPurpose, LoopQuestion, OrderUse, WantedTerm}
 use crate::choose::select::grouping::{distinct_plan, Grouping};
 use crate::choose::Chooser;
 use crate::error::{refuse_if, PlanError, PlanErrorKind};
-use crate::plan::select::{map_order, value_of_term, CorePlan, RowsPlan};
+use crate::expression::computed_row::ExpressionPlace;
+use crate::expression::definition::has_query;
+use crate::plan::select::{map_order, result_in_term, value_of_term, CorePlan, RowsPlan};
 use crate::rewrite::join_strength::strengthen_joins;
 
+/// One `SELECT …` with what stands around it and says which of its rows are wanted.
+#[derive(Clone, Copy)]
+pub(crate) struct CoreQuestion<'q> {
+    pub(crate) query: &'q BoundQuery,
+    pub(crate) order_by: &'q [ResultOrder],
+    /// ORDER BY as the statement has it, where `order_by` can have the copy of a result that a term names.
+    pub(crate) written_order: &'q [ResultOrder],
+    pub(crate) limit: Option<&'q BoundLimit>,
+    /// Whether it is behind an EXISTS, which asks whether there is a row and not what stands in it.
+    pub(crate) is_for_existence: bool,
+    /// What is asked of the results.
+    pub(crate) place_of_results: ExpressionPlace,
+}
+
+impl<'q> CoreQuestion<'q> {
+    /// The results that are computed for a row. DISTINCT looks at those of an EXISTS too. `selectInnerLoop` in
+    /// `select.c`.
+    pub(crate) fn computed_results(&self) -> &'q [BoundExpression] {
+        if self.is_for_existence && !self.query.is_distinct { &[] } else { &self.query.results }
+    }
+}
+
 impl Chooser<'_> {
-    /// How one `SELECT …` gives its rows, in the order of `order_by`. `sqlite3Select` in `select.c`.
-    pub(crate) fn core(
-        &mut self,
-        query: &BoundQuery,
-        order_by: &[ResultOrder],
-        limit: Option<&BoundLimit>,
-    ) -> Result<CorePlan, PlanError> {
+    /// How one `SELECT …` gives its rows. `sqlite3Select` in `select.c`.
+    pub(crate) fn core(&mut self, question: CoreQuestion<'_>) -> Result<CorePlan, PlanError> {
+        let CoreQuestion { query, order_by, .. } = question;
         let mut computed = query.results.iter().chain(&query.having).chain(ordered_expressions(order_by));
         refuse_if(computed.any(holds_window), "a window")?;
+        self.charge_repeated_results(query, order_by)?;
 
-        if !query.group_by.is_empty() {
-            return self.grouped_core(query, &Grouping::of_groups(query, order_by)?, order_by);
-        }
-        if query.is_aggregate {
-            return self.aggregate_core(query, order_by);
+        if !query.group_by.is_empty() || query.is_aggregate {
+            let separate = self.separate_terms(query, order_by, 0)?;
+            let order_by = separate.as_deref().unwrap_or(order_by);
+            let question = CoreQuestion { order_by, ..question };
+            if query.group_by.is_empty() {
+                return self.aggregate_core(question);
+            }
+            let grouping = Grouping::of_groups(query, order_by, &self.first_calls)?;
+            return self.grouped_core(question, &grouping);
         }
         if !query.is_distinct {
-            return self.plain_core(query, None, order_by, limit);
+            return self.plain_core(question, None);
         }
-        let grouping = Grouping::of_results(query, order_by)?;
+        let grouping = Grouping::of_results(query, order_by, &self.first_calls)?;
         if grouping.is_order {
             // One sorter or one index then does for both. `tag-select-0500`.
-            return self.grouped_core(query, &grouping, order_by);
+            return self.grouped_core(question, &grouping);
         }
-        self.plain_core(query, Some(&grouping), order_by, limit)
+        self.plain_core(question, Some(&grouping))
+    }
+
+    /// Counts the results that a term of ORDER BY computes anew, since a term before it names them too. Such a term is
+    /// two bytes of the statement, so this comes before there is a copy of any. With DISTINCT the results are there
+    /// before the terms, which then read them.
+    fn charge_repeated_results(&mut self, query: &BoundQuery, order_by: &[ResultOrder]) -> Result<(), PlanError> {
+        if query.is_distinct {
+            return Ok(());
+        }
+        let mut named = BTreeSet::new();
+        for term in order_by {
+            let OrderedValue::Result { column, .. } = term.value else { continue };
+            let result = query.results.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?;
+            if !named.insert(column) {
+                self.charge(result.descent().expressions().count())?;
+            }
+        }
+        Ok(())
     }
 
     /// The rows of the loops as they come, or as a sorter gives them back. Of those that are equal in the terms of
     /// `distinct` the first one goes out alone. `tag-select-0700`.
     fn plain_core(
         &mut self,
-        query: &BoundQuery,
+        question: CoreQuestion<'_>,
         distinct: Option<&Grouping>,
-        order_by: &[ResultOrder],
-        limit: Option<&BoundLimit>,
     ) -> Result<CorePlan, PlanError> {
+        let CoreQuestion { query, order_by, limit, .. } = question;
         let mut wanted = Vec::with_capacity(order_by.len());
         for term in order_by {
             let value = value_of_term(term, &query.results).ok_or(PlanErrorKind::Inconsistent)?;
@@ -64,22 +108,30 @@ impl Chooser<'_> {
             gathered: None,
         };
         let loops = self.query_loops(query, &[], purpose)?;
-        let read = |expression: &BoundExpression| loops.read_entries(expression);
-        let results = query.results.iter().map(read).collect::<Result<Vec<_>, _>>()?;
-        let order = map_order(order_by, read)?;
+        let place = question.place_of_results;
+        let read = question.computed_results().iter().map(|result| loops.read_entries_at(result, place));
+        let mut results = read.collect::<Result<Vec<_>, _>>()?;
         // What the loops see to alone is computed for no row, unless a sorter has to know where it changes.
         let term_count = loops.order().term_count;
-        let is_sorted = term_count < order.len();
+        let is_sorted = term_count < order_by.len();
+        let separate = if is_sorted { self.separate_terms(query, order_by, term_count)? } else { None };
+        let order_by = separate.as_deref().unwrap_or(order_by);
+        let order = map_order(order_by, |expression| loops.read_entries(expression))?;
         let compared: &[ResultOrder] = if is_sorted { &order } else { &[] };
+        if distinct.is_none() {
+            self.first_calls.copy_sorted(&mut results, compared.get(term_count..).unwrap_or_default())?;
+        }
         let loops = loops.settle(results.iter().chain(ordered_expressions(compared)))?;
 
         let distinct = distinct.map(|_| distinct_plan(&query.results, loops.order.distinction));
-        let rows = RowsPlan::Loops(loops.try_map(|expression| self.expression(expression))?);
-        let results = self.expressions(&results)?;
-        // SQLite keeps every term, also a constant and one that stands there twice.
-        let mut ordered_by = map_order(compared, |expression| self.expression(expression))?;
-        let sorted_by = if is_sorted { ordered_by.split_off(term_count) } else { Vec::new() };
-        Ok(CorePlan { rows, results, distinct, ordered_by, sorted_by })
+        let rows = RowsPlan::Loops(self.planned_loops(&loops)?);
+        self.within_rows(loops.notes.row_count, |chooser| {
+            let results = chooser.expressions_at(&results, place)?;
+            // SQLite keeps every term, also a constant and one that stands there twice.
+            let mut ordered_by = map_order(compared, |expression| chooser.expression(expression))?;
+            let sorted_by = if is_sorted { ordered_by.split_off(term_count) } else { Vec::new() };
+            Ok(CorePlan { rows, results, distinct, ordered_by, sorted_by })
+        })
     }
 
     /// The loops over the sources of a query. The conditions of its groups hold for the rows too.
@@ -98,8 +150,39 @@ impl Chooser<'_> {
             purpose,
             environment: self.environment,
             parameters: &self.parameters,
+            rows_around: self.rows_around,
+            computed_rows: &self.computed_rows,
         };
         plan_loops(&question, &mut self.numbering)
+    }
+
+    /// The terms of ORDER BY with a copy of the result in each one that names a result with a query, but for the first
+    /// such term of those that a sorter sees to, which are those from the place `sorted_from` on. It is `None` where
+    /// there is no copy. SQLite has one in every term, runs the query of each, and only leaves out the results that the
+    /// sorter has in a term. With DISTINCT the results are there before the terms, which then read them. `resolveAlias`
+    /// in `resolve.c`, `selectInnerLoop` in `select.c`.
+    fn separate_terms(
+        &self,
+        query: &BoundQuery,
+        order_by: &[ResultOrder],
+        sorted_from: usize,
+    ) -> Result<Option<Vec<ResultOrder>>, PlanError> {
+        if query.is_distinct {
+            return Ok(None);
+        }
+        let mut named = BTreeSet::new();
+        let mut separate = None;
+        for (place, term) in order_by.iter().enumerate() {
+            let OrderedValue::Result { column, is_collated } = term.value else { continue };
+            let result = query.results.get(column.position()).ok_or(PlanErrorKind::Inconsistent)?;
+            if (place >= sorted_from && named.insert(column)) || !has_query(result) {
+                continue;
+            }
+            let copy = result_in_term(self.first_calls.copy_to_sort(result)?, is_collated, &term.order);
+            let terms = separate.get_or_insert_with(|| order_by.to_vec());
+            terms.get_mut(place).ok_or(PlanErrorKind::Inconsistent)?.value = OrderedValue::Expression(copy);
+        }
+        Ok(separate)
     }
 }
 

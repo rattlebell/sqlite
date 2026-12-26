@@ -117,6 +117,45 @@ const emptyTables = {
   ])),
 };
 
+// SQLite makes the index of a UNIQUE in front of AS before it learns that the column is a virtual one, so it never looks
+// for the expression of the column there.
+const uniqueColumns = [
+  'g UNIQUE AS (json_quote(c))', 'g AS (json_quote(c)) UNIQUE', 'g TEXT UNIQUE AS (json_quote(c)) UNIQUE',
+  'g UNIQUE COLLATE nocase AS (json_quote(c))', 'g AS (json_quote(c)), UNIQUE (g)',
+  'g UNIQUE AS (json_quote(c)), UNIQUE (b, g)', 'g UNIQUE AS (json_quote(c)) STORED', 'g INT UNIQUE AS (b + 1)',
+];
+
+const unique = {
+  name: 'virtual columns with UNIQUE in front of AS and behind it',
+  setup: [
+    'CREATE TABLE o(n)',
+    `INSERT INTO o VALUES (1), ('"x"'), (2), (NULL)`,
+    ...uniqueColumns.flatMap((column, place) => ['', 'WITHOUT ROWID'].flatMap((option, form) => [
+      `CREATE TABLE t${place}${form}(b INT PRIMARY KEY, c, ${column}) ${option}`,
+      `INSERT INTO t${place}${form} VALUES (1, 'x'), (2, 'y'), (3, NULL), (4, 7)`,
+    ])),
+  ],
+  statements: uniqueColumns.flatMap((_, place) => [0, 1].flatMap((form) => {
+    const name = `t${place}${form}`;
+
+    return [
+      ...["g = '\"x\"'", "g > '\"'", 'g = 2', "b = 1 AND g = '\"x\"'"].flatMap((condition) => [
+        `SELECT json_array(g) FROM ${name} WHERE ${condition}`,
+        `SELECT json_array(json_quote(c)), g FROM ${name} WHERE ${condition}`,
+        `SELECT g FROM ${name} WHERE ${condition}`,
+        `SELECT count(*) FROM ${name} WHERE ${condition}`,
+        `SELECT b FROM ${name} WHERE ${condition} AND json_array(g) = '["x"]'`,
+        `SELECT b FROM ${name} WHERE ${condition} AND json_array(g) = '["\\"x\\""]'`,
+      ]),
+      `SELECT json_array(g) FROM ${name} ORDER BY g`,
+      `SELECT json_group_array(g ORDER BY g) FROM ${name}`,
+      `SELECT json_array(g), n FROM o LEFT JOIN ${name} ON g = n`,
+      `SELECT json_array(g), n FROM o FULL JOIN ${name} ON g = n WHERE json_array(g) <> '["x"]'`,
+      `SELECT g, max(b) FROM ${name} GROUP BY g`,
+    ];
+  })),
+};
+
 const typedColumns = [
   'INT AS (c)', 'AS (c)', 'TEXT AS (+c)', 'REAL AS (c + 1)', 'INT AS (c + 1)', 'AS (c + 1)',
   'NUMERIC AS (CAST(c AS NUMERIC))', 'REAL AS (CAST(c AS REAL))', 'INT AS (CAST(c AS REAL))',
@@ -205,12 +244,90 @@ const convertedTwice = {
   ]),
 };
 
+const columnPairs = [
+  { name: 'JSON', columns: 'v AS (a + b), w AS (json_quote(c))' },
+  { name: 'JSON with a type', columns: 'v INT AS (a + b), w TEXT AS (json_quote(c))' },
+  { name: 'reals', columns: 'v REAL AS (a), w REAL AS (CAST(c AS REAL))' },
+  { name: 'a collation', columns: 'v TEXT AS (a), w AS (c COLLATE nocase)' },
+];
+
+const indexesOfPairs = [
+  { name: 'no index', indexes: [] },
+  { name: 'an index of the column', indexes: ['CREATE INDEX tv ON t(v)', 'CREATE INDEX tw ON t(w, a)'] },
+  {
+    name: 'an index of its expression',
+    indexes: [
+      'CREATE INDEX tab ON t(a + b, a)',
+      'CREATE INDEX tj ON t(json_quote(c))',
+      'CREATE INDEX tr ON t(CAST(c AS REAL))',
+    ],
+  },
+  { name: 'an index of what it reads', indexes: ['CREATE INDEX tabc ON t(a, b, c)', 'CREATE INDEX tc ON t(c, a, b)'] },
+];
+
+const queriesOnPairs = ['v', 'w'].flatMap((column) => [
+  // A query reads the column of the row around.
+  ...[`t.${column}`, 't.a'].flatMap((order) => [
+    `SELECT ${order}, (SELECT t.${column}), (SELECT max(p) FROM u WHERE p <= t.${column}) FROM t ORDER BY ${order}`,
+    `SELECT ${order}, (SELECT count(*) FROM t AS s WHERE s.${column} = t.${column}) FROM t ORDER BY ${order}`,
+    `SELECT ${order} FROM t WHERE ${order} > 1 AND EXISTS (SELECT 1 FROM u WHERE q = t.${column}) ORDER BY ${order}`,
+  ]),
+  `SELECT s.k, t.k, (SELECT t.${column}), (SELECT q FROM u WHERE q = t.${column}) FROM t AS s LEFT JOIN t ON t.a = s.b`,
+  `SELECT s.k, t.k FROM t AS s LEFT JOIN t ON t.${column} IN (SELECT q FROM u WHERE p = s.${column}) WHERE s.a > 0`,
+  // The table of the query has it.
+  `SELECT p, (SELECT ${column} FROM t WHERE a = p), (SELECT ${column} FROM t WHERE ${column} > p ORDER BY 1) FROM u`,
+  `SELECT t.k, (SELECT group_concat(s.${column}) FROM t AS s WHERE s.a = t.${column} OR s.${column} = t.a) FROM t`,
+  // It stands to the left of IN.
+  ...['IN', 'NOT IN'].flatMap((word) => [
+    `SELECT k FROM t WHERE ${column} ${word} (SELECT p FROM u WHERE p IS NOT NULL)`,
+    `SELECT k, ${column} ${word} (SELECT q FROM u) FROM t`,
+    `SELECT k FROM t WHERE a > 0 AND ${column} ${word} (SELECT q FROM u WHERE p > t.a)`,
+    `SELECT k FROM t WHERE (${column}, a) ${word} (SELECT q, p FROM u)`,
+    // The query gives it.
+    `SELECT p FROM u WHERE p ${word} (SELECT ${column} FROM t)`,
+    `SELECT p FROM u WHERE q ${word} (SELECT ${column} FROM t WHERE ${column} IS NOT NULL)`,
+    `SELECT p FROM u WHERE (q, p) ${word} (SELECT ${column}, a FROM t)`,
+  ]),
+  // The value of a query keeps the subtype that SQLite does not expect a column to have.
+  ...[
+    `SELECT t.${column}`, `SELECT +t.${column}`, 'SELECT json_quote(t.c)', `SELECT coalesce(t.${column}, 1)`,
+    `SELECT iif(t.a > 1, t.${column}, json_quote(t.c))`, `SELECT (SELECT t.${column})`,
+    'SELECT (SELECT json_quote(t.c))',
+    `VALUES (t.${column})`, `VALUES (t.${column}), (t.a)`, `SELECT max(s.${column}) FROM t AS s WHERE s.a >= t.a`,
+    'SELECT max(json_quote(s.c)) FROM t AS s WHERE s.a >= t.a', `SELECT s.${column} FROM t AS s GROUP BY s.${column}`,
+    'SELECT json_quote(s.c) FROM t AS s GROUP BY json_quote(s.c)',
+    'SELECT json_quote(s.c) FROM t AS s WHERE s.k = t.k GROUP BY json_quote(s.c)',
+    'SELECT coalesce(json_quote(s.c), 1) FROM t AS s WHERE s.k = t.k GROUP BY json_quote(s.c)',
+    'SELECT DISTINCT json_quote(s.c) FROM t AS s ORDER BY json_quote(s.c)', `SELECT DISTINCT s.${column} FROM t AS s`,
+    `SELECT s.${column} FROM t AS s ORDER BY s.${column} DESC`, `SELECT s.${column} FROM t AS s LIMIT 1 OFFSET 1`,
+  ].map((query) => `SELECT k, json_array((${query})) FROM t`),
+  `SELECT json_array((SELECT max(t.${column}))), json_array((SELECT max(json_quote(t.c)))) FROM t`,
+  `SELECT json_array((SELECT t.${column})), json_array((SELECT max(t.${column}))) FROM t GROUP BY t.${column}`,
+  `SELECT json_group_array((SELECT t.${column})), json_group_array((SELECT t.${column}) ORDER BY t.k) FROM t`,
+]);
+
+const besideQueries = columnPairs.flatMap(({ name, columns }) => indexesOfPairs.map((held) => ({
+  name: `virtual columns of ${name} beside a query over ${held.name}`,
+  setup: [
+    `CREATE TABLE t(k INTEGER PRIMARY KEY, a, b, c, ${columns})`,
+    'INSERT INTO t '
+      + "VALUES (1, 1, 2, 'p'), (2, 3, 4, 'q'), (3, 5, 6, NULL), (4, 2, 2, '7'), (5, NULL, 1, 'Q'), (6, 1, 2, 7)",
+    'CREATE TABLE u(p, q)',
+    "INSERT INTO u VALUES (1, 'p'), (3, 'q'), (7, '\"q\"'), (8, '1'), (11, 7), (NULL, 'P')",
+    'CREATE INDEX uq ON u(q)',
+    ...held.indexes,
+  ],
+  statements: queriesOnPairs,
+})));
+
 export const plannerVirtualColumnCases = createPlannerCases([
   { name: 'virtual columns of an index in a query', setup: setup, statements: queries },
   { name: 'virtual columns of an index in a join', setup: setup, statements: joins },
   { name: 'virtual columns of an index in a change', setup: setup, statements: changes },
   emptyTables,
+  unique,
   types,
   writtenReals,
   convertedTwice,
+  ...besideQueries,
 ]);

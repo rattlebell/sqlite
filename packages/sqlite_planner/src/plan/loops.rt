@@ -1,28 +1,39 @@
 #![dialect(Rust)]
 
-mod mapping;
-
+use std::fmt::Debug;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::PageNumber;
 use rattlebell__sqlite_schema::{
-    BoundExpression, BoundIndex, BoundTable, ColumnIndex, ComparisonRule, Index, IndexPosition, IndexValue, RowField,
-    SourceId, SourceName, Table,
+    BoundExpression, BoundIndex, BoundSubquery, BoundTable, ColumnIndex, ComparisonRule, Index, IndexPosition,
+    IndexValue, RowField, SourceId, SourceName, Table,
 };
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{Affinity, DatabaseId};
 
 use crate::expression::computed_row::ComputedRow;
 
-/// The loops over the sources of one FROM. `access` gives one over bound queries, and `choose` one over planned ones,
-/// so that no subquery without a plan reaches the writer. `WhereInfo` in `whereInt.h`.
+/// How many bytes a Bloom filter has at least. That of an automatic index and that of the set of an IN have as many,
+/// whatever is expected. `sqlite3ConstructBloomFilter` and `constructAutomaticIndex` in `where.c`, `sqlite3CodeRhsOfIN`
+/// in `expr.c`.
+pub(crate) const FEWEST_FILTER_BYTES: usize = 10_000;
+
+/// What a query within the expressions of loops is. `access` gives loops over bound queries, and `choose` the same ones
+/// over planned queries, so that no query without a plan reaches the writer.
+pub(crate) trait QueryStage {
+    /// What else `access` says of loops over such queries.
+    type LoopNotes: Debug + Clone;
+}
+
+/// The loops over the sources of one FROM. `WhereInfo` in `whereInt.h`.
 #[derive(Debug, Clone)]
-pub(crate) struct LoopPlan<Q> {
+pub(crate) struct LoopPlan<Q: QueryStage> {
     /// The conditions that hold for every row or for none. They are checked in this order before the first loop begins.
     pub(crate) constant_checks: Vec<BoundExpression<Q>>,
     /// The loops, from the outside in. Without one there is a single row.
     pub(crate) levels: Vec<LevelPlan<Q>>,
     pub(crate) order: LoopOrder,
+    pub(crate) notes: Q::LoopNotes,
 }
 
 /// What the loops do for a wanted order.
@@ -61,7 +72,7 @@ pub(crate) enum RowDistinction {
 
 /// The loop over one source. `WhereLevel` in `whereInt.h`.
 #[derive(Debug, Clone)]
-pub(crate) struct LevelPlan<Q> {
+pub(crate) struct LevelPlan<Q: QueryStage> {
     pub(crate) source: SourceId,
     /// What the statement calls the source, or nothing for one that it does not name itself.
     pub(crate) name: SourceName,
@@ -119,7 +130,7 @@ pub(crate) struct RowCheck<Q> {
 
 /// What an outer join does beside the matches that its loop finds.
 #[derive(Debug, Clone)]
-pub(crate) struct OuterJoin<Q> {
+pub(crate) struct OuterJoin<Q: QueryStage> {
     /// Whether the loop goes on once with a row of NULLs where no row matches, for a LEFT and a FULL JOIN.
     pub(crate) keeps_left: bool,
     /// The last pass of a RIGHT and a FULL JOIN, behind all loops: a loop over the same source, which goes on with each
@@ -131,7 +142,7 @@ pub(crate) struct OuterJoin<Q> {
 
 /// The way to the rows of a source.
 #[derive(Debug, Clone)]
-pub(crate) enum AccessPath<Q> {
+pub(crate) enum AccessPath<Q: QueryStage> {
     /// The row of a table with this rowid, or with each of a list.
     Rowids(KeyValue<Q>),
     /// The rows of a table with a rowid between two bounds, or all of them, in the order of the rowids.
@@ -144,14 +155,14 @@ pub(crate) enum AccessPath<Q> {
 
 /// The way to the rows of a source for which one side of an OR holds.
 #[derive(Debug, Clone)]
-pub(crate) struct SidesPath<Q> {
+pub(crate) struct SidesPath<Q: QueryStage> {
     /// Whether a row for which several sides hold may come once for each of them.
     pub(crate) takes_duplicates: bool,
     pub(crate) sides: Vec<SidePlan<Q>>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct SidePlan<Q> {
+pub(crate) struct SidePlan<Q: QueryStage> {
     /// What EXPLAIN QUERY PLAN counts the side as.
     pub(crate) number: usize,
     /// The loop over the source alone, with what holds the row beside the side itself as far as that helps the search.
@@ -240,6 +251,12 @@ pub(crate) enum KeyValue<Q> {
     Null,
     /// Each value of a list but NULL, in their order and each once.
     Each { values: Vec<BoundExpression<Q>>, rule: ComparisonRule, affinity: Option<Affinity> },
+    /// The first value of each row that a query gives, in their order and each row once, but for those with a NULL. They
+    /// have the type that the rules convert them to, one for each value of a row.
+    EachRow { set: Arc<BoundSubquery<Q>>, rules: Vec<ComparisonRule> },
+    /// A value of the row at hand of an `EachRow`, or the one at hand of an `Each`, which is the `list`th one of the
+    /// equalities.
+    OfRow { list: usize, column: usize },
 }
 
 /// Where the rows begin or end, by the first columns that have a bound together.
@@ -275,16 +292,11 @@ pub(crate) fn is_same_table(left: &BoundTable, right: &BoundTable) -> bool {
     tree_of(left) == tree_of(right)
 }
 
-impl<Q> LoopPlan<Q> {
-    /// No loop: a single row, without a FROM.
-    pub(crate) fn of_one_row() -> LoopPlan<Q> {
-        LoopPlan { constant_checks: Vec::new(), levels: Vec::new(), order: LoopOrder::NONE }
-    }
-
+impl<Q: QueryStage> LoopPlan<Q> {
     /// Whether the loops give one row at most. `WHERE_ONEROW` in `whereInt.h`.
     pub(crate) fn gives_one_row(&self) -> bool {
         self.levels.iter().all(|level| match &level.path {
-            AccessPath::Rowids(rowid) => !matches!(rowid, KeyValue::Each { .. }),
+            AccessPath::Rowids(rowid) => !rowid.is_list(),
             AccessPath::RowidRange { .. } | AccessPath::Sides(_) => false,
             AccessPath::Index(path) => path.is_one_row,
         })
@@ -307,6 +319,11 @@ impl<Q> LoopPlan<Q> {
         self.constant_checks.iter().chain(self.levels.iter().flat_map(LevelPlan::expressions))
     }
 
+    /// The queries of `LevelPlan::sets` of all loops.
+    pub(crate) fn sets(&self) -> Vec<&BoundSubquery<Q>> {
+        self.levels.iter().flat_map(LevelPlan::sets).collect()
+    }
+
     /// The tables that the loops read, by their rows or by the entries of an index alone, from the outside in.
     pub(crate) fn tables(&self) -> impl Iterator<Item = &BoundTable> {
         self.levels.iter().map(|level| &*level.table)
@@ -324,7 +341,7 @@ impl LoopOrder {
     };
 }
 
-impl<Q> LevelPlan<Q> {
+impl<Q: QueryStage> LevelPlan<Q> {
     /// What EXPLAIN QUERY PLAN calls the source.
     pub(crate) fn shown_name(&self) -> Text {
         self.name.shown().unwrap_or_else(|| self.table.table.name.clone())
@@ -358,28 +375,29 @@ impl<Q> LevelPlan<Q> {
         expressions
     }
 
-    /// Those that it computes once it runs, without the ones that fill its Bloom filter before.
+    /// Those that it computes once it runs, without the ones that fill its Bloom filter before. The queries of `sets`
+    /// stand in none of them.
     pub(crate) fn expressions_for_rows(&self) -> Vec<&BoundExpression<Q>> {
         let mut expressions: Vec<_> = self.checks.iter().map(|check| &check.condition).collect();
-        let (values, bounds): (Vec<&KeyValue<Q>>, _) = match &self.path {
-            AccessPath::Rowids(rowid) => (vec![rowid], [None, None]),
-            AccessPath::RowidRange { lower, upper } => (Vec::new(), [lower.as_ref(), upper.as_ref()]),
+        let bounds = match &self.path {
+            AccessPath::Rowids(_) => [None, None],
+            AccessPath::RowidRange { lower, upper } => [lower.as_ref(), upper.as_ref()],
             AccessPath::Index(path) => {
                 if let PathIndex::Automatic(automatic) = &path.index {
                     expressions.extend(&automatic.conditions);
                 }
                 expressions.extend(path.entry_checks.iter().map(|check| &check.condition));
-                (path.equalities.iter().collect(), [path.lower.as_ref(), path.upper.as_ref()])
+                [path.lower.as_ref(), path.upper.as_ref()]
             }
             AccessPath::Sides(path) => {
                 expressions.extend(path.sides.iter().flat_map(|side| side.loops.expressions()));
-                (Vec::new(), [None, None])
+                [None, None]
             }
         };
-        for value in values {
+        for value in self.path.key_values() {
             match value {
                 KeyValue::Equal { value, .. } | KeyValue::Is { value, .. } => expressions.push(value),
-                KeyValue::Null => {}
+                KeyValue::Null | KeyValue::EachRow { .. } | KeyValue::OfRow { .. } => {}
                 KeyValue::Each { values, .. } => expressions.extend(values),
             }
         }
@@ -390,9 +408,25 @@ impl<Q> LevelPlan<Q> {
         }
         expressions
     }
+
+    /// The queries behind an IN whose rows the way to the rows goes through, those of the sides of an OR and of the last
+    /// pass of a RIGHT JOIN among them.
+    pub(crate) fn sets(&self) -> Vec<&BoundSubquery<Q>> {
+        let own = self.path.key_values().iter().filter_map(|value| match value {
+            KeyValue::EachRow { set, .. } => Some(&**set),
+            _ => None,
+        });
+        let mut sets: Vec<_> = own.collect();
+        if let AccessPath::Sides(path) = &self.path {
+            sets.extend(path.sides.iter().flat_map(|side| side.loops.sets()));
+        }
+        let unmatched = self.outer_join.as_ref().and_then(|join| join.unmatched.as_ref());
+        sets.extend(unmatched.into_iter().flat_map(LoopPlan::sets));
+        sets
+    }
 }
 
-impl<Q> AccessPath<Q> {
+impl<Q: QueryStage> AccessPath<Q> {
     pub(crate) fn index_path(&self) -> Option<&IndexPath<Q>> {
         match self {
             AccessPath::Index(path) => Some(path),
@@ -410,16 +444,31 @@ impl<Q> AccessPath<Q> {
             AccessPath::Sides(_) => true,
         }
     }
+
+    /// What the first columns of its key are equal to.
+    fn key_values(&self) -> &[KeyValue<Q>] {
+        match self {
+            AccessPath::Rowids(rowid) => std::slice::from_ref(rowid),
+            AccessPath::Index(path) => &path.equalities,
+            AccessPath::RowidRange { .. } | AccessPath::Sides(_) => &[],
+        }
+    }
 }
 
 impl<Q> KeyValue<Q> {
+    /// Whether the key is looked for once for each of several values.
+    pub(crate) fn is_list(&self) -> bool {
+        matches!(self, KeyValue::Each { .. } | KeyValue::EachRow { .. })
+    }
+
     /// What its values are converted by before the search for them.
     pub(crate) fn affinity(&self) -> Option<Affinity> {
         match self {
             KeyValue::Equal { affinity, .. } | KeyValue::Is { affinity, .. } | KeyValue::Each { affinity, .. } => {
                 *affinity
             }
-            KeyValue::Null => None,
+            // The rows of a query have the type of the comparison already.
+            KeyValue::Null | KeyValue::EachRow { .. } | KeyValue::OfRow { .. } => None,
         }
     }
 }
