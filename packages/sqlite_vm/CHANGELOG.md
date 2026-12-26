@@ -125,6 +125,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     form of a new database.
   - `Machine::reader` gives the pages of a database as the new `DatabaseReader`, and `Machine::copy_pages` puts those of
     another machine in place of its own, in steps, for a backup.
+  - `Machine::read_apart` runs programs that read for the connection itself, such as the ones that fetch a schema, and
+    leaves no lock behind them within a transaction. What a `SqlCompiler` reads for a statement leaves none there either.
   - `Machine::replace_with_copy` puts the pages that a `VACUUM` wrote in place of the old ones within the transaction.
   - `Machine::pager_settings`, `change_pager_settings`, and `set_waiting` read and change how the pagers work, also while
     statements run.
@@ -145,6 +147,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     `Machine::drop_temporary` closes the temporary database, as a change of `PRAGMA temp_store` does.
   - `MachineSettings::row_set_limit` bounds the memory of a set of rowids, past which a statement is
     `VmError::OutOfMemory`, and `bloom_filter_limit_bytes` that of a Bloom filter, past which the filter is left out.
+- name the primary result codes (#67)
+  - `ResultCode` has a constant for each of them, such as `ResultCode::BUSY` for `SQLITE_BUSY`.
 
 ### Fixes
 
