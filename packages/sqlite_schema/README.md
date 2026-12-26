@@ -489,8 +489,9 @@ limit. Beside them:
 - **A limit on columns that is lowered later** counts for every virtual table. SQLite goes on with one that it connected
   before.
 - **VACUUM** runs no text of the schema anew. So it goes on where SQLite fails at a function or at the collation of a
-  column that is gone, keeps each text as it is, and asks the authorizer for nothing. It refuses a schema that somebody
-  wrote to where a row does not stand for the table or the index of its name, and SQLite can lose such a table.
+  column that is gone, and keeps each text as it is. It asks the authorizer for nothing: the ATTACH that SQLite asks for
+  is the affair of the connection that runs the VACUUM. It refuses a schema that somebody wrote to where a row does not
+  stand for the table or the index of its name, and SQLite can lose such a table.
 - **`regexp` and the functions SQLite has for its own tests** are the affair of the registry.
 
 ## License

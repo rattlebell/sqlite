@@ -206,6 +206,207 @@ says beside it where the statement begins that failed, and both count in the who
 `Debug` of `Error` show its kind and its code alone. `Debug` of `Row`, `ParameterList`, and `Named` shows no value, and
 that of `DatabasePlace` no path. `Debug` of `Statement` shows its text, which has no value of a parameter.
 
+## Functions, collations, and modules of the program
+
+The functions of the default build of SQLite are there from the start, with those of JSON, and so are `fts5`,
+`fts5vocab`, and `rtree`; "What is not there yet" says what of them does not run. A program adds its own to a
+connection:
+
+```rust
+/// Adds the function `initials(name)`, and the collation `TITLE`, which passes over the article of a title.
+fn add_definitions(connection: &Connection) -> Result<(), Error> {
+    let initials = FunctionDefinition::scalar("initials", ArgumentCount::Exactly(1), |call| {
+        let Some(name) = c_text_argument(call, 0) else { return Ok(Value::Null.into()) };
+        let name = String::from_utf8_lossy(&name);
+        let initials: String = name.split_whitespace().filter_map(|word| word.chars().next()).collect();
+        text_value(Cow::Owned(initials.into_bytes()), &call.context)
+    })?;
+    connection.add_function(initials)?;
+    connection.add_collation("title", |left, right| {
+        let [left, right] = [left, right].map(|title| title.strip_prefix(b"The ").unwrap_or(title));
+        left.cmp(right)
+    })
+}
+```
+
+- **A function** is a `FunctionDefinition`: `scalar` for one of a row, `aggregate` for one over a group or a window, and
+  `hosted` for one that runs SQL within its statement. The README of
+  [`rattlebell__sqlite_functions`](../sqlite_functions/README.md) says how each is written. The same name with another
+  number of arguments is another function, and one of the program goes before a built-in one.
+- **What a schema may call.** An index and a generated column take a function only with `Stability::Constant`. And the
+  schema of a file, its triggers, views, and constraints, calls one only where `Flag::TrustedSchema` is on or the
+  function is `Trust::Innocuous`. `Trust::DirectOnly` keeps one that has an effect out of a schema in any case, so that
+  no file runs it. `FunctionDefinition::with_properties` sets both.
+- **A collation** has to be a total order, and always the same one, since an index stands in the order that it had as
+  its rows were written. Behind a change of the order run `REINDEX title`.
+- **A module** is any `Module`, whose tables `CREATE VIRTUAL TABLE` makes. The README of
+  [`rattlebell__sqlite_vm`](../sqlite_vm/README.md) says what its parts are asked for. It declares the columns of a
+  table itself, or by the text of a CREATE TABLE through `HostStatement::read_declaration`, and runs SQL by
+  `HostStatement::prepare_sql`. `prepare` and `sorter` beside them take a program of the machine and records of a file.
+  Those are for the packages below, so their types `Program`, `Sorter`, and `KeyOrder` are not exported here.
+- **Every text is UTF-8**, whatever the encoding of the database is: that of an argument, of an answer, of a row of a
+  virtual table, and of the SQL that a module runs.
+- **`remove_function`, `remove_collation`, and `remove_module`** take one out again. What a schema still names is an
+  error then, as the statement is prepared that needs it.
+- **While a statement runs**, such as a `Rows` that is not at its end, no function and no collation is replaced or taken
+  out, `ErrorKind::Busy`. A new one can come, and a module can change at any time.
+
+These differ from SQLite:
+
+- Behind `remove_function` a built-in function of the name answers again. In SQLite it stays hidden. `match` and the
+  functions of FTS5 are none of these, and are gone then as in SQLite.
+- `BINARY` cannot be replaced, `ErrorKind::Misuse`. For a LIKE over an index of `NOCASE` the planner goes by the order
+  of SQLite, so a replaced `NOCASE` has to give the letters A to Z the same places.
+- `PRAGMA collation_list` leaves out a collation that was taken out.
+- A module that replaces another one gets the tables of that connected anew, but for those that take part in the
+  transaction. In SQLite each table keeps the module that it was connected with, until the schema is read again.
+- A statement over a virtual table with a column whose collation is not there fails each time. SQLite looks for the
+  collation only as it connects the table.
+
+### Who may do what
+
+`set_authorizer` has a closure asked for each access of a statement as it is prepared, in the order in which SQLite
+asks. An `Action` says what it is, and `Access` beside it in which database, and for which view or trigger:
+
+```rust
+/// Has each statement from now on read the books, and do nothing else.
+fn allow_reading_books(connection: &Connection) -> Result<(), Error> {
+    connection.set_authorizer(Some(Box::new(|access| match access.action {
+        Action::Select => Authorization::Allow,
+        Action::Read { table, .. } if table.as_bytes() == b"book" => Authorization::Allow,
+        _ => Authorization::Deny,
+    })))
+}
+```
+
+`Authorization::Deny` refuses the statement, `ErrorKind::Unauthorized`. `Authorization::Ignore` lets it go on without
+the access, with NULL for a column that it reads. `None` asks nobody any more. What was prepared before is asked for
+again at its next run, and so is a statement whose schema changed.
+
+VACUUM asks as it runs, since it attaches a database then: for an `Action::Attach` with the name of the file behind
+`INTO`, or with an empty one.
+
+It is not asked about the ends of a `Transaction`, nor about what the connection reads for itself, such as a schema, the
+size of a table for `PRAGMA optimize`, or a whole file for the check of `Settings::checks_database`. The README of
+[`rattlebell__sqlite_schema`](../sqlite_schema/README.md) has the accesses that SQLite asks for otherwise. More
+differences are of this package:
+
+- `begin` and `savepoint` are an error too where the start of the transaction is ignored, since there is none then that
+  a guard could hold: `ErrorKind::Unauthorized` with the code 23, `SQLITE_AUTH`, and the message
+  `the authorizer left out the start of the transaction`. A `BEGIN` as SQL does nothing, as in SQLite.
+- Of a VACUUM it hears the ATTACH alone, and SQLite asks for the statements too by which it copies the database. An
+  ATTACH that is ignored refuses the VACUUM as one that is denied, where SQLite crashes.
+- What a table of `fts5` or `rtree` runs over its own tables can be asked for with each statement. SQLite prepares it
+  once for a connection, and reads a node of an R-tree without a statement.
+- SQLite asks for `PRAGMA data_version` too, by which FTS5 sees that another connection wrote, and for the reads of
+  `sqlite_stat1` behind an ANALYZE. Here nobody is asked for either.
+- Under an authorizer no statement is taken from those that the connection keeps, so each one is compiled and heard for
+  itself, also where several have the same text.
+
+## Hearing of a statement, and ending it
+
+A program sets a closure on the connection for each of these. Another one takes its place, and `None` ends it:
+
+| Call                   | The closure                                                                    |
+| ---------------------- | ------------------------------------------------------------------------------ |
+| `set_update_hook`      | hears of each row that is inserted, updated, or deleted, as a `RowChange`      |
+| `set_commit_hook`      | is asked before each commit of what was written; `true` rolls it back          |
+| `set_rollback_hook`    | hears of each rollback of a whole transaction                                  |
+| `set_progress_handler` | is asked each time that so many instructions ran; `true` ends the statement    |
+| `set_busy_handler`     | is asked whether to wait for a lock again, not going by the timeout any more   |
+| `set_trace`            | hears of the end of each run of a statement, as a `TraceEvent`                 |
+
+```rust
+/// Notes from now on what a statement ran for longer than `limit`, with what became of it.
+fn note_slow_statements(connection: &Connection, limit: Duration, notes: Sender<String>) -> Result<(), Error> {
+    connection.set_trace(Some(Box::new(move |event| {
+        if event.duration > limit {
+            // Nobody may read the notes any more.
+            let _ = notes.send(format!("{:?} for {} rows: {}", event.duration, event.rows, event.sql));
+        }
+    })))
+}
+```
+
+- **Each closure is `Send` and gets no connection.** It runs within the call of the statement, where a call of the
+  connection is `ErrorKind::Misuse`. So have it note what it hears, and act on that behind the call.
+- **The update hook hears of a change before that is sure to stay.** A failure or a rollback can still undo it, so keep
+  what it says until the commit. It hears nothing of a table WITHOUT ROWID, of a row that `REPLACE` took out for another
+  one, and of a DELETE without WHERE that empties a table at once, as in SQLite.
+- **A commit that the hook refuses** is `ErrorKind::Constraint` of `ConstraintKind::CommitHook`, and its transaction is
+  gone. The hook is asked once nothing but a fault of the file system is in the way any more, and for a VACUUM not at
+  all.
+- **In the order of SQLite** a statement asks the authorizer as it is prepared, tells its changes, asks for the commit,
+  tells the rollback, and then its end.
+- **A `TraceEvent` has the text of the statement**, its time, how many rows it gave, and the code of its failure. The
+  values of the parameters are not in the text, but a value that the program wrote into the text itself is, so mind
+  where it goes. The time is that within the calls of the connection, also waiting for a lock, by
+  `Vfs::monotonic_nanoseconds`.
+
+### Ending a statement from another thread
+
+`interrupt_handle` gives an `InterruptHandle`, which any thread can keep, clone, and share. Its `interrupt()` returns at
+once and ends every statement that runs on the connection, also one that waits for a lock:
+
+```rust
+/// Answers how many rows `sql` gives, or `None` where that takes longer than `limit`.
+fn count_within(connection: &Connection, sql: &str, limit: Duration) -> Result<Option<usize>, Error> {
+    let handle = connection.interrupt_handle();
+    let (done, is_done) = channel::<()>();
+    let watch = thread::spawn(move || {
+        if is_done.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+            handle.interrupt();
+        }
+    });
+    let counted = connection.query(sql, ()).map(|rows| rows.len());
+    drop(done);
+    // Behind this no interrupt can meet the next statement.
+    let _ = watch.join();
+    match counted {
+        Err(error) if error.kind() == ErrorKind::Interrupted => Ok(None),
+        counted => counted.map(Some),
+    }
+}
+```
+
+- **What is ended is `ErrorKind::Interrupted`**, with the code 9. One that only read leaves the transaction open, and
+  one that wrote rolls the whole of it back, also one that `begin` began. A yes of the progress handler does the same.
+- **It ends within thousands of instructions**, or within a tenth of a second where it waits for a lock. A function, a
+  module, a file system, and a busy handler of the program go on until they return, and a text is compiled to its end.
+- **Nothing is ended where nothing runs**, and the next statement runs as ever. A `Rows` that stands on a row runs: its
+  next step fails, and until it is ended or dropped so does each other statement.
+- **A commit, a rollback, and a checkpoint of the log that began go through**, since each ends by itself, also where a
+  table of `fts5` or of a module still writes what it kept. But a `COMMIT` that waits for the lock of another connection
+  is ended, and its transaction is rolled back.
+- **A script stops**, also where the interrupt comes between two of its statements. SQLite would run the next one.
+
+### Counting what was done
+
+`Statement::counters` tells what the runs of a statement did, and `Statement::reprepare_count` how often its text was
+compiled again:
+
+```rust
+/// Whether a query goes over whole tables or sorts, which an index may spare it.
+fn may_need_index(connection: &Connection, sql: &str) -> Result<bool, Error> {
+    let statement = connection.prepare(sql)?;
+    statement.execute(())?;
+    let counters = statement.counters();
+    Ok(counters.full_scan_steps > 0 || counters.sorts > 0 || counters.automatic_index_steps > 0)
+}
+```
+
+`Connection::cache_counters` tells how many pages the caches of all databases found, read, wrote, and hold, all of them
+together. The numbers of a database go with its DETACH.
+
+These differ from SQLite:
+
+- A `PRAGMA`, an `ATTACH`, a `VACUUM`, and an `EXPLAIN` count their runs alone, and SQLite counts no run of an
+  `EXPLAIN`. The number of instructions is that of this package. A change of the schema steps over other rows.
+- `BEGIN`, `COMMIT`, `ROLLBACK`, and the statements of a savepoint are ended by no interrupt and by no progress handler.
+- `None` in the place of a busy handler has the timeout hold again. In SQLite nothing waits then.
+- The trace tells the statements of the program alone, not those that a table of `fts5` or `rtree` runs over its own.
+  Of a statement in a script it has the text without the blanks and the comments before it.
+
 ## Settings
 
 `Connection::open(path)` reads and writes a file, creates it where it is missing, and takes the defaults of everything.
@@ -215,7 +416,7 @@ that of `DatabasePlace` no path. `Debug` of `Statement` shows its text, which ha
 - `place`, a `DatabasePlace`: a file with its `OpenMode`, memory, or a temporary file. `Settings::from_uri` reads it
   from a path or a URI.
 - `busy_timeout`, how long one call waits for the locks of others: in all, whatever it reads and writes, a whole script
-  too. With `Rows` each row is a call.
+  too. With `Rows` each row is a call. `set_busy_handler` puts a closure of the program in its place.
 - `journal_mode`, which the open gives the file, also into WAL mode and out of it, or `None` for the one that it has.
 - `synchronous`, `cache_bytes`, `cached_statements`, `new_database`, `locking_mode`, `secure_delete`,
   `auto_checkpoint_frames`, `max_page_count`, `temporary_storage`, `analysis_limit`, and `is_like_case_sensitive`.
@@ -320,12 +521,13 @@ statement names another file, neither by ATTACH nor by `VACUUM INTO`. Where you 
   all rows with a GROUP BY 44 million. The most that was found is 160 million, for `PRAGMA integrity_check` over 400 MB
   of the smallest rows. A text that means to take long, such as a join of a large table with itself, ran 6 to 9 million
   in a second, so it ends after about a minute. A file of more than about 4 GB needs a higher bound for the check. A
-  commit, a rollback, and a checkpoint of the log are not cut short, since they end by themselves.
+  commit, a rollback, and a checkpoint of the log copy their pages whatever the bound is. Only what a table of `fts5` or
+  of a module still writes at the commit counts for it.
 - **1,000,000,000 bytes of temporary files**, `Limits::temporary_bytes`, then `ErrorKind::Full`. A sort of all rows of
   that file took 273 MB, and an index over its longest column 328 MB. A sort of large blobs writes 1 GB in a second.
 
 So a file or a text can still keep a thread busy for about a minute with each statement. Where that is too long, set
-fewer instructions, or run such work in a process that you can end.
+fewer instructions, or have another thread end the statement by an `InterruptHandle`.
 
 - **What a file cannot do:** end the program, reach memory that is not its own, run code of the machine, or open another
   file. Damage is an error, such as `ErrorKind::Corrupt`, or a wrong row where only that row is damaged. The tests hold
@@ -343,7 +545,8 @@ fewer instructions, or run such work in a process that you can end.
   either: a CREATE or an ALTER TABLE reads the schema that it makes, and where that cannot be read or is past a limit,
   the statement fails and nothing of it stays.
   With a PRAGMA it changes how the connection works, such as `busy_timeout`, `cache_size`, `synchronous`, `locking_mode`,
-  and `journal_mode`, but none of the limits, not the defensive mode, and not the check of the file.
+  and `journal_mode`, but none of the limits, not the defensive mode, and not the check of the file. An authorizer
+  bounds a text further; "Who may do what" above shows how.
 
 ## Threads and async
 
@@ -351,6 +554,7 @@ fewer instructions, or run such work in a process that you can end.
 | ------------------------------------------------------- | ----------------- | ----------------- |
 | `Connection`                                            | yes               | no                |
 | `Statement`, `Rows`, `Transaction`                      | no                | no                |
+| `InterruptHandle`                                       | yes               | yes               |
 | `Row`, `Value`, `Column`, `Error`, `Settings`, `Limits` | yes               | yes               |
 
 A connection is `Send`, also in the middle of a transaction that SQL began, and not `Sync`: every call, also one that
@@ -398,8 +602,10 @@ impl Database {
 runtime as `answer`, and awaits the receiver. **A job is whole**: it begins its transaction and ends it, so no other
 task runs a statement in between, and one whose task is dropped still runs to its end.
 
-- **A call from within another one** of the same connection is `ErrorKind::Misuse`, such as one from a file system of
-  the program that finds the connection in a thread-local.
+- **A call from within another one** of the same connection is `ErrorKind::Misuse`, such as one from a function, an
+  authorizer, a hook, or a file system of the program that finds the connection in a thread-local. Some of these run on
+  another thread than the call, where a thread-local of the program is another one. Only `interrupt_handle` and its
+  `interrupt` work there.
 - **The stack.** A text and a schema are read, compiled, and dropped on a thread with a stack of its own, so the deepest
   ones that the limits take need none of the caller's. A statement runs on the stack of its caller and needs little of
   it, however deep a value nests: 41 kB is the most that was measured. So leave a call 64 kB; a thread that `std` starts
@@ -436,8 +642,8 @@ behind ATTACH and `VACUUM INTO` cannot come from one.
 
 A PRAGMA that SQLite does not know does nothing, as there.
 
-A program cannot register functions of its own yet, nor end a statement from another thread. Many CREATE statements in a
-row take long in a database that has thousands of tables, since each of them reads the whole schema.
+Many CREATE statements in a row take long in a database that has thousands of tables, since each of them reads the whole
+schema.
 
 ## What will not come
 
@@ -459,15 +665,22 @@ These calls of the C library have no sense here:
 - `Connection`, `Statement`, `Rows`, `Transaction`, `TransactionOptions`, and `CommitError` are what a program works
   with. Beside the calls above, a connection has `changes`, `total_changes`, `last_insert_rowid`, `is_autocommit`, and
   `is_read_only(database)`. All of them answer a `Result`, since each can be called from within another.
+- `Connection` takes what a program adds by `add_function`, `add_collation`, `add_module`, a `remove_…` for each, and
+  `set_authorizer`. `FunctionDefinition`, `Module`, `Access`, and what they name come from the packages below.
+- `Connection` tells a program of its statements by `set_update_hook`, `set_commit_hook`, `set_rollback_hook`,
+  `set_progress_handler`, `set_busy_handler`, and `set_trace`, with `RowChange`, `RowChangeKind`, and `TraceEvent`.
+  `interrupt_handle` gives the `InterruptHandle`, and answers no `Result`.
+- `StatementCounters` and `CacheCounters` say what was done, by `Statement::counters` and `Connection::cache_counters`.
 - `Row`, `Column`, `FromValue`, `Parameters`, and `Named` carry the values.
 - `Settings`, `DatabasePlace`, `JournalMode`, `Flags`, `Flag`, and `Limits` say how a database is opened.
 - `Error`, `ErrorKind`, and `ColumnFault` say what went wrong.
 
-The types of the packages below that these name are here too, such as `Value`, `ConstraintKind`, and `Vfs`.
+The types of the packages below that these name are here too, such as `Value`, `ConstraintKind`, and `Vfs`. The `Row` of
+`rattlebell__sqlite_vm`, which a statement of a module or of a function gives, is `StatementRow` here.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these: `Row`, `ParameterList`, and `Named` hold
 values, which can be a real; `Settings` holds a time zone and a file system; and `Connection`, `Statement`, `Rows`,
-`Transaction`, and `CommitError` stand for an open database.
+`Transaction`, `CommitError`, and `InterruptHandle` stand for an open database.
 
 ## License
 

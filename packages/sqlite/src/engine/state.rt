@@ -9,18 +9,22 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_format::{TextEncoding, Value};
 use rattlebell__sqlite_fts5::Fts5;
-use rattlebell__sqlite_functions::{FunctionRegistry, FunctionSettings, LikeSettings, TimeZone};
+use rattlebell__sqlite_functions::{
+    ArgumentCount, FunctionDefinition, FunctionRegistry, FunctionSettings, LikeSettings, Origin, TimeZone,
+};
 use rattlebell__sqlite_planner::{PlanEnvironment, PlanError, PlanErrorKind, PlannerSettings, Statistics};
 use rattlebell__sqlite_schema::{
-    BuiltInCollations, Catalog, DatabaseAccess, DatabaseSchema, Environment, OpenDatabase, SchemaError,
-    SchemaErrorKind, SchemaHeader, SchemaSettings,
+    Catalog, Collations, DatabaseAccess, DatabaseSchema, Environment, OpenDatabase, SchemaError, SchemaErrorKind,
+    SchemaHeader, SchemaSettings,
 };
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{BuildError, CallError, DatabaseId, Machine, ResultCode, TextSettings, VmError};
 
+use crate::engine::authorizer::ProgramAuthorizer;
+use crate::engine::collations::ProgramCollations;
 use crate::engine::deep_stack::Stack;
 use crate::engine::modules::{ModuleTables, ModuleView};
-use crate::error::Error;
+use crate::error::{find_refusal_kind, Error, ErrorKind};
 use crate::flags::{Flag, Flags};
 use crate::limits::Limits;
 use crate::settings::Settings;
@@ -50,8 +54,13 @@ pub(crate) struct CompilerState {
     pub(crate) modules: ModuleTables,
     /// The encoding of every database.
     pub(crate) encoding: TextEncoding,
+    /// Who is asked for each access of a text that the program or a virtual table has compiled.
+    pub(crate) authorizer: Option<Arc<ProgramAuthorizer>>,
+    /// The collations of the program and of SQLite.
+    pub(crate) collations: Arc<ProgramCollations>,
     is_like_case_sensitive: bool,
-    functions: Arc<FunctionRegistry>,
+    /// The built-in functions for the settings here, and those that the program added.
+    functions:Arc<FunctionRegistry>,
     time_zone: Arc<dyn TimeZone + Send + Sync>,
     /// One for the whole connection, since its functions tell by what they share with its tables which match is meant.
     full_text: Arc<Fts5>,
@@ -118,6 +127,8 @@ impl CompilerState {
             analysis_limit: settings.analysis_limit,
             modules: ModuleTables::new(of_packages.into_iter().flatten()),
             encoding,
+            authorizer: None,
+            collations: Arc::new(ProgramCollations::default()),
             is_like_case_sensitive,
             functions: Arc::new(functions_under(&limits, is_like_case_sensitive, &time_zone, &full_text)),
             time_zone,
@@ -131,16 +142,39 @@ impl CompilerState {
         self.renew_functions();
     }
 
-    /// Sets whether a and A differ to LIKE. `PRAGMA case_sensitive_like`
+    /// Sets whether a and A differ to LIKE. `PRAGMA case_sensitive_like`, which puts the LIKE of SQLite in the place of
+    /// that of the program too: `sqlite3RegisterLikeFunctions` in `func.c`.
     pub(crate) fn take_like_case(&mut self, is_case_sensitive: bool) {
         self.is_like_case_sensitive = is_case_sensitive;
+        for count in [2, 3] {
+            self.remove_function("like", ArgumentCount::Exactly(count));
+        }
         self.renew_functions();
     }
 
+    /// Adds a function of the program, or puts it in the place of the one of its name with the same number of
+    /// arguments. It goes before every built-in one.
+    pub(crate) fn add_function(&mut self, function: FunctionDefinition) {
+        Arc::make_mut(&mut self.functions).register(Origin::Application, function);
+    }
+
+    /// Takes a function of the program out, so that a built-in one answers again. Those that SQLite registers as a
+    /// program would, which are `match` and the functions of the full text search, go by it too.
+    pub(crate) fn remove_function(&mut self, name: &str, arguments: ArgumentCount) {
+        Arc::make_mut(&mut self.functions).remove(name, arguments);
+    }
+
+    /// Whether there is a function of just this name and these numbers of arguments, whoever has it from.
+    pub(crate) fn has_function(&self, name: &str, arguments: ArgumentCount) -> bool {
+        let mut functions = self.functions.functions().map(|(_, function)| function);
+        functions.any(|function| function.arguments() == arguments && function.name().eq_ignore_ascii_case(name))
+    }
+
+    /// Makes the built-in functions anew, which hold some of the settings.
     fn renew_functions(&mut self) {
-        let is_like_case_sensitive = self.is_like_case_sensitive;
-        let functions = functions_under(&self.limits, is_like_case_sensitive, &self.time_zone, &self.full_text);
-        self.functions = Arc::new(functions);
+        let functions =
+            functions_under(&self.limits, self.is_like_case_sensitive, &self.time_zone, &self.full_text);
+        Arc::make_mut(&mut self.functions).take_built_in(functions);
     }
 
     /// The functions that a statement can call.
@@ -152,6 +186,8 @@ impl CompilerState {
     /// in takes it too.
     pub(crate) fn take_encoding(&mut self, encoding: TextEncoding) {
         self.encoding = encoding;
+        // A table of the program stands behind a layer for the encoding it was connected under.
+        self.modules.forget_eponymous();
         let temporary = self.catalog.schema(DatabaseId::TEMPORARY);
         if temporary.is_some_and(|temporary| temporary.rows().is_empty()) {
             self.empty_temporary();
@@ -164,7 +200,8 @@ impl CompilerState {
         self.statistics.detach(DatabaseId::TEMPORARY);
     }
 
-    /// What a text of `origin` is prepared with. `modules` notes the tables that it names.
+    /// What a text of `origin` is prepared with. `modules` notes the tables that it names. It has no authorizer: whoever
+    /// prepares a text that one hears of adds it, since the connection asks nobody for what it reads itself.
     ///
     /// A module alters a table in its `rename` alone, around which `OP_VRename` in `vdbe.c` sets
     /// `PRAGMA legacy_alter_table`.
@@ -180,7 +217,7 @@ impl CompilerState {
         };
         Environment {
             functions: Arc::clone(&self.functions),
-            collations: Arc::new(BuiltInCollations),
+            collations: Arc::clone(&self.collations) as Arc<dyn Collations + Send + Sync>,
             modules,
             authorizer: None,
             settings,
@@ -296,6 +333,11 @@ impl CompileFailure {
                     ..
                 })
         )
+    }
+
+    /// Whether the authorizer of the program refused the text.
+    pub(crate) fn is_of_authorizer(&self) -> bool {
+        matches!(self, CompileFailure::Refused(error) if find_refusal_kind(&error.kind) == ErrorKind::Unauthorized)
     }
 
     /// How the machine failed, where a program that had to run first is the reason.

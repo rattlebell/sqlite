@@ -1,0 +1,331 @@
+//! Functions of a program, against `sqlite3_create_function_v2` and `sqlite3_create_window_function`.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use rattlebell__sqlite::{
+    argument, c_text_argument, integer_argument, text_value, Accumulator, AccumulatorFunction, ArgumentCount,
+    CallError, Connection, DefinitionError, ErrorKind, Flag, FunctionCall, FunctionContext, FunctionDefinition,
+    FunctionProperties, HostStatement, Implementation, Limits, MemoryVfs, RowUse, Stability, SubtypedValue,
+    TextEncoding, TextSettings, Trust, Value, ValueRef,
+};
+use sqlite_test_support::pages::ENCODINGS;
+use sqlite_vm_tests::functions::Texts;
+
+use super::while_a_statement_runs;
+use crate::support::{connect, connect_in_encoding, connect_to, failure, rows, shown};
+
+const ONE: ArgumentCount = ArgumentCount::Exactly(1);
+const TWO: ArgumentCount = ArgumentCount::Exactly(2);
+
+pub fn run() {
+    for encoding in ENCODINGS {
+        a_function_of_a_row_gets_its_texts_in_utf8(encoding);
+        an_aggregate_gathers_a_group(encoding);
+        an_aggregate_can_be_for_groups_alone(encoding);
+        a_function_runs_sql_within_its_statement(encoding);
+    }
+    another_count_of_arguments_is_another_function();
+    a_function_that_comes_back_has_its_old_place();
+    a_function_goes_before_a_built_in_one();
+    the_operator_like_calls_the_function_of_the_program();
+    a_change_of_the_settings_leaves_the_functions();
+    a_function_of_a_running_statement_stays();
+    a_statement_goes_by_the_newest_function();
+    the_schema_calls_what_the_properties_allow();
+    a_failure_has_the_message_of_the_function();
+    a_fault_of_a_definition_is_a_misuse();
+    the_list_tells_the_functions_of_the_program_last();
+}
+
+/// A function that gives `answer`, whatever it is called with.
+fn answering(name: &str, arguments: ArgumentCount, answer: &'static str) -> FunctionDefinition {
+    let definition = FunctionDefinition::scalar(name, arguments, move |call: &FunctionCall<'_>| {
+        text_value(Cow::Borrowed(answer.as_bytes()), &call.context)
+    });
+    definition.unwrap()
+}
+
+/// `shout(text)`, which notes what it got: the length of the text in bytes, and the encoding.
+fn shout() -> FunctionDefinition {
+    let definition = FunctionDefinition::scalar("Shout", ONE, |call| {
+        assert_eq!(call.context.encoding, TextEncoding::Utf8);
+        let Some(text) = c_text_argument(call, 0) else { return Ok(Value::Null.into()) };
+        let shouted = format!("{}!{}", str::from_utf8(&text).unwrap().to_uppercase(), text.len());
+        text_value(Cow::Owned(shouted.into_bytes()), &call.context)
+    });
+    definition.unwrap()
+}
+
+fn connection_in(encoding: TextEncoding) -> Connection {
+    let connection = connect_in_encoding(&MemoryVfs::new(1, 0), encoding);
+    connection.run_script("CREATE TABLE t(a); INSERT INTO t VALUES('é'), ('𝄞b'), (NULL), ('c')").unwrap();
+    connection
+}
+
+fn a_function_of_a_row_gets_its_texts_in_utf8(encoding: TextEncoding) {
+    let connection = connection_in(encoding);
+    connection.add_function(shout()).unwrap();
+    assert_eq!(rows(&connection, "SELECT shout(a) FROM t"), ["É!2", "𝄞B!5", "NULL", "C!1"]);
+    assert_eq!(rows(&connection, "SELECT a FROM t WHERE SHOUT(a) = 'C!1'"), ["c"]);
+
+    // A blob is no text, so its bytes stay.
+    let first_byte = FunctionDefinition::scalar("first_byte", ONE, |call| {
+        Ok(match argument(call, 0) {
+            ValueRef::Blob(bytes) => Value::Blob(bytes[..1].to_vec()),
+            ValueRef::Text(text) => Value::Integer(i64::from(text[0])),
+            _ => Value::Null,
+        }
+        .into())
+    });
+    connection.add_function(first_byte.unwrap()).unwrap();
+    assert_eq!(rows(&connection, "SELECT first_byte(x'e9aa'), first_byte('é'), first_byte(1)"), ["x'e9'|195|NULL"]);
+}
+
+fn an_aggregate_gathers_a_group(encoding: TextEncoding) {
+    let connection = connection_in(encoding);
+    connection.add_function(FunctionDefinition::aggregate("joined", ONE, Texts::default).unwrap()).unwrap();
+    assert_eq!(rows(&connection, "SELECT joined(a) FROM t"), ["é-𝄞b-c"]);
+    assert_eq!(rows(&connection, "SELECT joined(a) FROM t GROUP BY a IS NULL"), ["é-𝄞b-c", "NULL"]);
+    // The planner takes no window yet.
+    let sliding = connection.query("SELECT joined(a) OVER (ORDER BY rowid ROWS 1 PRECEDING) FROM t", ());
+    assert_eq!(failure(sliding).0, ErrorKind::Unsupported);
+}
+
+/// The longest text it saw, which nothing takes out again.
+#[derive(Default)]
+struct Longest(Vec<u8>);
+
+impl Accumulator for Longest {
+    fn step(&mut self, call: &FunctionCall<'_>) -> Result<RowUse, CallError> {
+        let text = c_text_argument(call, 0).unwrap_or_default();
+        if text.len() <= self.0.len() {
+            return Ok(RowUse::PassedOver);
+        }
+        self.0 = text.into_owned();
+        Ok(RowUse::Kept)
+    }
+
+    fn finish(self: Box<Self>, context: &FunctionContext<'_>) -> Result<SubtypedValue, CallError> {
+        text_value(Cow::Owned(self.0), context)
+    }
+}
+
+fn an_aggregate_can_be_for_groups_alone(encoding: TextEncoding) {
+    let connection = connection_in(encoding);
+    let implementation = Implementation::Aggregate {
+        function: AccumulatorFunction::Aggregate(Arc::new(|| Box::new(Longest::default()))),
+        moving: None,
+        ignores_order: false,
+        shortcut: None,
+    };
+    connection.add_function(FunctionDefinition::new("longest", ONE, implementation).unwrap()).unwrap();
+    // é has two bytes in UTF-8, and the text behind it five.
+    assert_eq!(rows(&connection, "SELECT longest(a) FROM t WHERE a <> '𝄞b'"), ["é"]);
+    let (kind, code, message) = failure(connection.query("SELECT longest(a) OVER () FROM t", ()));
+    assert_eq!((kind, code), (ErrorKind::Statement, 1));
+    assert_eq!(message, "longest() may not be used as a window function");
+}
+
+fn a_function_runs_sql_within_its_statement(encoding: TextEncoding) {
+    let connection = connection_in(encoding);
+    let others = FunctionDefinition::hosted("others", ONE, |arguments, _, host: &mut dyn HostStatement| {
+        let text = arguments[0].value.clone();
+        let sql = "SELECT a || ?1 FROM t WHERE a <> ?1 ORDER BY rowid";
+        let statement = host.prepare_sql(sql, TextSettings::default(), vec![text])?;
+        let mut found = Vec::new();
+        for row in host.run_to_end(statement)? {
+            let [Value::Text(text)] = &*row else { panic!("a text") };
+            found.extend_from_slice(text);
+            found.push(b';');
+        }
+        text_value(Cow::Owned(found), &host.context())
+    });
+    connection.add_function(others.unwrap()).unwrap();
+    assert_eq!(rows(&connection, "SELECT others('c')"), ["éc;𝄞bc;"]);
+    assert_eq!(rows(&connection, "SELECT others('é')"), ["𝄞bé;cé;"]);
+}
+
+fn another_count_of_arguments_is_another_function() {
+    let connection = Connection::open_in_memory().unwrap();
+    connection.add_function(answering("f", ONE, "one")).unwrap();
+    connection.add_function(answering("f", TWO, "two")).unwrap();
+    connection.add_function(answering("f", ArgumentCount::AtLeast(0), "any")).unwrap();
+    assert_eq!(rows(&connection, "SELECT f(), f(1), f(1, 2), f(1, 2, 3)"), ["any|one|two|any"]);
+    connection.remove_function("F", ONE).unwrap();
+    assert_eq!(rows(&connection, "SELECT f(), f(1), f(1, 2)"), ["any|any|two"]);
+    connection.remove_function("f", ArgumentCount::AtLeast(0)).unwrap();
+    let message = String::from("wrong number of arguments to function f()");
+    assert_eq!(failure(connection.query("SELECT f(1)", ())), (ErrorKind::Statement, 1, message));
+    connection.remove_function("f", TWO).unwrap();
+    assert_eq!(failure(connection.query("SELECT f(1)", ())).2, "no such function: f");
+    // One that is not there is no error.
+    connection.remove_function("f", TWO).unwrap();
+}
+
+/// Where no function of a name takes the arguments of a call, the message goes by the one that came last, and SQLite
+/// keeps the place of one that was taken out: `sqlite3FindFunction` in `callback.c`.
+fn a_function_that_comes_back_has_its_old_place() {
+    let connection = Connection::open_in_memory().unwrap();
+    let query = "SELECT f() OVER ()";
+    connection.add_function(answering("f", ONE, "one")).unwrap();
+    assert_eq!(failure(connection.query(query, ())).2, "f() may not be used as a window function");
+    connection.add_function(FunctionDefinition::aggregate("f", TWO, Texts::default).unwrap()).unwrap();
+    let message = "wrong number of arguments to function f()";
+    assert_eq!(failure(connection.query(query, ())).2, message);
+    connection.remove_function("f", ONE).unwrap();
+    connection.add_function(answering("f", ONE, "one")).unwrap();
+    assert_eq!(failure(connection.query(query, ())).2, message);
+    // Other limits bring other built-in functions alone.
+    connection.set_limits(Limits::high_security()).unwrap();
+    assert_eq!(failure(connection.query(query, ())).2, message);
+}
+
+/// Those among them for which the planner writes instructions of its own.
+fn a_function_goes_before_a_built_in_one() {
+    let connection = connect_to("CREATE TABLE t(a); INSERT INTO t VALUES(1), (2)");
+    let calls = [("upper", "upper('a')", "A"), ("coalesce", "coalesce('a', 1)", "a"), ("count", "count(a)", "2")];
+    for (name, call, built_in) in calls {
+        let query = format!("SELECT {call} FROM t LIMIT 1");
+        let arguments = if name == "coalesce" { TWO } else { ONE };
+        connection.add_function(answering(name, arguments, "mine")).unwrap();
+        assert_eq!(rows(&connection, &query), ["mine"]);
+        connection.remove_function(name, arguments).unwrap();
+        assert_eq!(rows(&connection, &query), [built_in]);
+        // The built-in one itself stays.
+        connection.remove_function(name, arguments).unwrap();
+        assert_eq!(rows(&connection, &query), [built_in]);
+    }
+}
+
+/// `case_sensitive_like` in `pragma.c` puts its own functions there, whoever had the place.
+fn the_operator_like_calls_the_function_of_the_program() {
+    let connection = Connection::open_in_memory().unwrap();
+    connection.add_function(answering("like", TWO, "0")).unwrap();
+    assert_eq!(rows(&connection, "SELECT 'a' LIKE 'a', 'a' LIKE 'a' ESCAPE '%'"), ["0|1"]);
+    connection.execute("PRAGMA case_sensitive_like = OFF", ()).unwrap();
+    assert_eq!(rows(&connection, "SELECT 'a' LIKE 'a'"), ["1"]);
+}
+
+fn a_change_of_the_settings_leaves_the_functions() {
+    let connection = connect_to("CREATE TABLE t(a)");
+    connection.add_function(shout()).unwrap();
+    connection.set_limits(Limits::high_security()).unwrap();
+    assert_eq!(rows(&connection, "SELECT shout('a')"), ["A!1"]);
+    connection.execute("PRAGMA case_sensitive_like = ON", ()).unwrap();
+    assert_eq!(rows(&connection, "SELECT shout('a')"), ["A!1"]);
+
+    // The limit of a length counts for the function too.
+    connection.set_limits(Limits { value_bytes: 50, ..Limits::default() }).unwrap();
+    let query = format!("SELECT shout('{}')", "a".repeat(48));
+    assert_eq!(failure(connection.query(&query, ())).2, "string or blob too big");
+}
+
+fn a_function_of_a_running_statement_stays() {
+    let connection = Connection::open_in_memory().unwrap();
+    connection.add_function(answering("f", ONE, "old")).unwrap();
+    let message = String::from("unable to delete/modify user-function due to active statements");
+    let busy = (ErrorKind::Busy, 5, message);
+    while_a_statement_runs(&connection, || {
+        assert_eq!(failure(connection.add_function(answering("f", ONE, "new"))), busy);
+        assert_eq!(failure(connection.remove_function("f", ONE)), busy);
+        // A built-in one counts too.
+        assert_eq!(failure(connection.add_function(answering("upper", ONE, "new"))), busy);
+        // A new one takes nothing from the statement, and neither does another number of arguments.
+        connection.add_function(answering("f", TWO, "two")).unwrap();
+        connection.add_function(answering("g", ONE, "g")).unwrap();
+        connection.remove_function("h", ONE).unwrap();
+        assert_eq!(rows(&connection, "SELECT f(1), f(1, 2), g(1)"), ["old|two|g"]);
+    });
+    connection.add_function(answering("f", ONE, "new")).unwrap();
+    assert_eq!(rows(&connection, "SELECT f(1)"), ["new"]);
+}
+
+fn a_statement_goes_by_the_newest_function() {
+    let connection = Connection::open_in_memory().unwrap();
+    connection.add_function(answering("f", ONE, "old")).unwrap();
+    let statement = connection.prepare("SELECT f(1)").unwrap();
+    let answer = || shown(statement.query(()).unwrap());
+    assert_eq!(answer(), ["old"]);
+    connection.add_function(answering("f", ONE, "new")).unwrap();
+    assert_eq!(answer(), ["new"]);
+    connection.remove_function("f", ONE).unwrap();
+    assert_eq!(failure(statement.query(())).2, "no such function: f");
+}
+
+fn the_schema_calls_what_the_properties_allow() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.execute("CREATE TABLE t(a)", ()).unwrap();
+    let with = |properties: FunctionProperties| shout().with_properties(properties);
+    connection.add_function(shout()).unwrap();
+    let refused = failure(connection.execute("CREATE INDEX i ON t(shout(a))", ())).2;
+    assert_eq!(refused, "non-deterministic functions prohibited in index expressions");
+
+    connection.add_function(with(FunctionProperties::BUILT_IN)).unwrap();
+    connection.run_script("CREATE INDEX i ON t(shout(a)); INSERT INTO t VALUES('b'), ('a')").unwrap();
+    assert_eq!(rows(&connection, "SELECT shout(a) FROM t ORDER BY shout(a)"), ["A!1", "B!1"]);
+    // Another connection reads the schema, and fails where it needs the function, as `sqlite3ExprCodeTarget` does.
+    let other = connect(&files);
+    assert_eq!(rows(&other, "SELECT a FROM t"), ["b", "a"]);
+    assert_eq!(failure(other.execute("INSERT INTO t VALUES('c')", ())).2, "unknown function: shout()");
+    other.add_function(with(FunctionProperties::BUILT_IN)).unwrap();
+    assert_eq!(rows(&other, "SELECT a FROM t WHERE shout(a) = 'A!1'"), ["a"]);
+
+    // A trigger calls a function that nobody marked only where the schema is trusted.
+    let unmarked = FunctionProperties { stability: Stability::Constant, ..FunctionProperties::default() };
+    let direct = FunctionProperties { trust: Trust::DirectOnly, ..unmarked };
+    let script = "DROP INDEX i; CREATE TABLE log(a); \
+        CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log VALUES(shout(new.a)); END";
+    connection.run_script(script).unwrap();
+    let insert = || connection.execute("INSERT INTO t VALUES('c')", ());
+    let unsafe_use = "unsafe use of shout()";
+    connection.add_function(with(unmarked)).unwrap();
+    connection.set_flag(Flag::TrustedSchema, true).unwrap();
+    insert().unwrap();
+    assert_eq!(rows(&connection, "SELECT a FROM log"), ["C!1"]);
+    connection.set_flag(Flag::TrustedSchema, false).unwrap();
+    assert_eq!(failure(insert()).2, unsafe_use);
+    connection.set_flag(Flag::TrustedSchema, true).unwrap();
+    connection.add_function(with(direct)).unwrap();
+    assert_eq!(failure(insert()).2, unsafe_use);
+    assert_eq!(rows(&connection, "SELECT shout('a')"), ["A!1"]);
+}
+
+fn a_failure_has_the_message_of_the_function() {
+    let connection = connect_to("CREATE TABLE t(a)");
+    let choosy = FunctionDefinition::scalar("choosy", ONE, |call| match integer_argument(call, 0) {
+        2 => Err(CallError::failed("nobody wants 2")),
+        number => Ok(Value::Integer(number).into()),
+    });
+    connection.add_function(choosy.unwrap()).unwrap();
+    let insert = connection.execute("INSERT INTO t SELECT choosy(value) FROM json_each('[1, 2, 3]')", ());
+    // A query over a virtual table waits for the planner.
+    assert_eq!(failure(insert).0, ErrorKind::Unsupported);
+    let insert = connection.execute("INSERT INTO t VALUES(choosy(1)), (choosy(2))", ());
+    assert_eq!(failure(insert), (ErrorKind::Failed, 1, String::from("nobody wants 2")));
+    assert_eq!(rows(&connection, "SELECT count(*) FROM t"), ["0"]);
+}
+
+/// `SQLITE_MISUSE` in `sqlite3CreateFunc`.
+fn a_fault_of_a_definition_is_a_misuse() {
+    let add = || -> Result<(), rattlebell__sqlite::Error> {
+        let connection = Connection::open_in_memory()?;
+        connection.add_function(FunctionDefinition::scalar("", ONE, |_| Ok(Value::Null.into()))?)
+    };
+    let message = DefinitionError::NameLength.to_string();
+    assert_eq!(failure(add()), (ErrorKind::Misuse, 21, message));
+}
+
+/// `PRAGMA function_list` in `pragma.c` goes over the built-in ones before those of the connection.
+fn the_list_tells_the_functions_of_the_program_last() {
+    let connection = Connection::open_in_memory().unwrap();
+    let before = rows(&connection, "PRAGMA function_list");
+    connection.add_function(shout()).unwrap();
+    connection.add_function(FunctionDefinition::aggregate("joined", ONE, Texts::default).unwrap()).unwrap();
+    let after = rows(&connection, "PRAGMA function_list");
+    let added: Vec<&String> = after.iter().filter(|row| !before.contains(row)).collect();
+    assert_eq!(added, ["joined|0|w|utf8|1|0", "shout|0|s|utf8|1|0"]);
+    let last_built_in = after.iter().rposition(|row| row.contains("|1|s|") || row.contains("|1|w|")).unwrap();
+    assert!(after.iter().position(|row| row == added[0]).unwrap() > last_built_in);
+}

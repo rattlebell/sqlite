@@ -1,11 +1,18 @@
 //! The examples of the README of the package, as they stand there, with what they do. `scripts/check.sh` refuses a
 //! README that differs. The example for an async program is in `threads.rt`.
 
+use std::borrow::Cow;
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::Duration;
+
 use rattlebell__sqlite::{
-    CommitError, DatabasePlace, ErrorKind, MemoryVfs, Named, OpenMode, Settings, Transaction, TransactionMode,
-    TransactionOptions, Value,
+    c_text_argument, text_value, Action, ArgumentCount, Authorization, CommitError, DatabasePlace, ErrorKind,
+    FunctionDefinition, MemoryVfs, Named, OpenMode, Settings, Transaction, TransactionMode, TransactionOptions,
+    Value,
 };
 
+use crate::hooks::numbers::{add_numbers, joined};
 use crate::support::{connect, connect_to, connect_to_file, rows};
 
 pub fn run() {
@@ -40,6 +47,36 @@ pub fn run() {
     assert_eq!(take_over(&shop, "other.db"), Ok(1));
 
     assert!(open_untrusted("/no such folder/upload.db").is_err());
+
+    add_definitions(&connection).unwrap();
+    assert_eq!(rows(&connection, "SELECT initials('Jane Austen')"), ["JA"]);
+    connection.execute("INSERT INTO book VALUES('The Dead', 1), ('Dubliners', 1)", ()).unwrap();
+    let titles = rows(&connection, "SELECT title FROM book WHERE stock ORDER BY title COLLATE title");
+    assert_eq!(titles, ["The Dead", "Dubliners", "Emma"]);
+
+    let (notes, slow) = channel();
+    note_slow_statements(&shop, Duration::ZERO, notes).unwrap();
+    // The clock of the files in memory goes on by what is slept alone.
+    assert_eq!(rows(&shop, "SELECT 1"), ["1"]);
+    assert!(slow.try_recv().is_err());
+    let (notes, slow) = channel();
+    note_slow_statements(&connection, Duration::ZERO, notes).unwrap();
+    assert_eq!(rows(&connection, "SELECT 1"), ["1"]);
+    assert!(slow.try_recv().is_ok_and(|note| note.ends_with(" for 1 rows: SELECT 1")));
+    connection.set_trace(None).unwrap();
+
+    add_numbers(&connection);
+    let endless = format!("SELECT sum(n1.x) FROM {}", joined(7));
+    assert_eq!(count_within(&connection, &endless, Duration::from_millis(20)), Ok(None));
+    assert_eq!(count_within(&connection, "SELECT x FROM n", Duration::from_secs(600)), Ok(Some(100)));
+    assert_eq!(may_need_index(&connection, "SELECT title FROM book WHERE stock = 1"), Ok(true));
+    assert_eq!(may_need_index(&connection, "SELECT stock FROM book WHERE title = 'Emma'"), Ok(false));
+
+    allow_reading_books(&connection).unwrap();
+    assert_eq!(rows(&connection, "SELECT stock FROM book WHERE title = 'Dubliners'"), ["1"]);
+    for refused in ["SELECT title FROM sale", "DELETE FROM book", "SELECT initials('Jane Austen')"] {
+        assert_eq!(connection.query(refused, ()).unwrap_err().kind(), ErrorKind::Unauthorized);
+    }
 }
 
 // The first example has its imports with it.
@@ -115,6 +152,67 @@ fn take_over(connection: &Connection, path: &str) -> Result<u64, Error> {
     let taken = connection.execute("INSERT INTO main.book SELECT * FROM other.book", ());
     connection.execute("DETACH other", ())?;
     taken
+}
+
+/// Adds the function `initials(name)`, and the collation `TITLE`, which passes over the article of a title.
+fn add_definitions(connection: &Connection) -> Result<(), Error> {
+    let initials = FunctionDefinition::scalar("initials", ArgumentCount::Exactly(1), |call| {
+        let Some(name) = c_text_argument(call, 0) else { return Ok(Value::Null.into()) };
+        let name = String::from_utf8_lossy(&name);
+        let initials: String = name.split_whitespace().filter_map(|word| word.chars().next()).collect();
+        text_value(Cow::Owned(initials.into_bytes()), &call.context)
+    })?;
+    connection.add_function(initials)?;
+    connection.add_collation("title", |left, right| {
+        let [left, right] = [left, right].map(|title| title.strip_prefix(b"The ").unwrap_or(title));
+        left.cmp(right)
+    })
+}
+
+/// Has each statement from now on read the books, and do nothing else.
+fn allow_reading_books(connection: &Connection) -> Result<(), Error> {
+    connection.set_authorizer(Some(Box::new(|access| match access.action {
+        Action::Select => Authorization::Allow,
+        Action::Read { table, .. } if table.as_bytes() == b"book" => Authorization::Allow,
+        _ => Authorization::Deny,
+    })))
+}
+
+/// Notes from now on what a statement ran for longer than `limit`, with what became of it.
+fn note_slow_statements(connection: &Connection, limit: Duration, notes: Sender<String>) -> Result<(), Error> {
+    connection.set_trace(Some(Box::new(move |event| {
+        if event.duration > limit {
+            // Nobody may read the notes any more.
+            let _ = notes.send(format!("{:?} for {} rows: {}", event.duration, event.rows, event.sql));
+        }
+    })))
+}
+
+/// Answers how many rows `sql` gives, or `None` where that takes longer than `limit`.
+fn count_within(connection: &Connection, sql: &str, limit: Duration) -> Result<Option<usize>, Error> {
+    let handle = connection.interrupt_handle();
+    let (done, is_done) = channel::<()>();
+    let watch = thread::spawn(move || {
+        if is_done.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+            handle.interrupt();
+        }
+    });
+    let counted = connection.query(sql, ()).map(|rows| rows.len());
+    drop(done);
+    // Behind this no interrupt can meet the next statement.
+    let _ = watch.join();
+    match counted {
+        Err(error) if error.kind() == ErrorKind::Interrupted => Ok(None),
+        counted => counted.map(Some),
+    }
+}
+
+/// Whether a query goes over whole tables or sorts, which an index may spare it.
+fn may_need_index(connection: &Connection, sql: &str) -> Result<bool, Error> {
+    let statement = connection.prepare(sql)?;
+    statement.execute(())?;
+    let counters = statement.counters();
+    Ok(counters.full_scan_steps > 0 || counters.sorts > 0 || counters.automatic_index_steps > 0)
 }
 
 fn open_untrusted(path: &str) -> Result<Connection, Error> {

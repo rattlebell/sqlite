@@ -4,24 +4,32 @@
 //! that are kept for the next time. The one door to the packages below, of which no type of theirs that names a
 //! database, a statement, or a machine leaves it.
 
+mod authorizer;
 mod checks;
+mod collations;
 mod compiler;
 mod connected;
 mod databases;
 mod deep_stack;
+mod definitions;
+mod hooks;
 mod lock_wait;
 mod modules;
 mod own_programs;
+mod prepared;
 mod questions;
 mod run;
 mod schemas;
 mod state;
 mod tasks;
+mod trace;
 
 use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_pager::CacheCounters;
 use rattlebell__sqlite_schema::{DatabaseAccess, NameFault, SchemaError, SchemaErrorKind};
 use rattlebell__sqlite_syntax::Text;
 use rattlebell__sqlite_vm::{CallError, DatabaseId, Machine, MachineSettings, TransactionAction, VmError};
@@ -30,21 +38,23 @@ use crate::core::parameter_slots::encode_slots;
 use crate::core::statement_cache::StatementCache;
 use crate::core::transaction_end::{check_open, GuardEnding};
 use crate::engine::checks::is_whole;
-use crate::engine::compiler::{Compiler, Reach};
+use crate::engine::compiler::{Compiled, Compiler, Reach};
 use crate::engine::connected::ConnectedDatabases;
 use crate::engine::databases::access_of;
 use crate::engine::deep_stack::Stack;
+use crate::engine::hooks::progress_hook;
 use crate::engine::lock_wait::LockWait;
 use crate::engine::own_programs::{transaction_program, OwnRunner, RunProgram};
 use crate::engine::schemas::SchemaReading;
 use crate::engine::state::{set_flag, tell_machine, CompileFailure, CompilerState, TextOrigin};
 use crate::engine::tasks::{change_journal_mode, TaskContext};
+use crate::engine::trace::{text_of, Tracer};
 use crate::error::Error;
 use crate::flags::{Flag, Flags};
 use crate::limits::Limits;
 use crate::settings::{JournalMode, Settings};
 
-pub(crate) use crate::engine::compiler::Compiled;
+pub(crate) use crate::engine::prepared::Prepared;
 pub(crate) use crate::engine::run::Run;
 
 /// What the compiled statements that are kept may take in all, by the estimate of `Compiled::weight`. A hostile schema
@@ -62,6 +72,9 @@ pub(crate) struct Engine {
     cache: StatementCache<Arc<Compiled>>,
     /// Every database waits by it.
     lock_wait: LockWait,
+    /// Whether what runs is to end. Any thread can set it. It goes back as a call begins while no statement runs.
+    interrupt: Arc<AtomicBool>,
+    tracer: Tracer,
     /// How many transactions were begun by hand, which is the number of the last one.
     transaction_count: u64,
     /// Whether that one was open when the engine looked last.
@@ -81,9 +94,10 @@ pub(crate) struct EndingFailure {
 
 impl Engine {
     /// Opens the database of the settings. One that is damaged, or no database, opens too, as in SQLite: the first
-    /// statement that reads it says so.
-    pub fn open(settings: Settings) -> Result<Engine, Error> {
+    /// statement that reads it says so. Whoever sets `interrupt` ends what runs.
+    pub fn open(settings: Settings, interrupt: Arc<AtomicBool>) -> Result<Engine, Error> {
         let lock_wait = LockWait::new(settings.busy_timeout, &settings.vfs);
+        let tracer = Tracer::new(Arc::clone(&settings.vfs));
         let mut databases = ConnectedDatabases::new(&settings);
         let main = databases.open(&settings.place, settings.new_database)?;
         let state = CompilerState::new(&settings, access_of(&main.place));
@@ -93,7 +107,8 @@ impl Engine {
         let compiler = Arc::new(Compiler::new(state));
         let mut machine = Machine::new(settings.vfs, main.trees, machine_settings);
         databases.add(DatabaseId::MAIN, main.place);
-        machine.set_waiting(lock_wait.waiting());
+        machine.set_waiting(lock_wait.waiting(Arc::clone(&interrupt)));
+        machine.set_progress_hook(Some(progress_hook(Arc::clone(&interrupt), None)));
         machine.set_sql_compiler(compiler.clone());
         for flag in Flag::ALL {
             tell_machine(&mut machine, flag, settings.flags.is_on(flag));
@@ -104,6 +119,8 @@ impl Engine {
             databases,
             cache: StatementCache::new(settings.cached_statements, CACHED_BYTES),
             lock_wait,
+            interrupt,
+            tracer,
             transaction_count: 0,
             has_open_transaction: false,
             guarded: None,
@@ -133,24 +150,43 @@ impl Engine {
         Ok(())
     }
 
-    /// Takes note that the program makes another call. Whatever the engine does up to the next one waits for the locks
-    /// of other connections as long as `Settings::busy_timeout` in all.
-    pub fn begin_call(&mut self) {
+    /// Takes note that the program makes another call, and ends the runs `left` that nobody asks for rows any more.
+    /// Whatever the engine does up to the next call waits for the locks of other connections as long as
+    /// `Settings::busy_timeout` in all.
+    ///
+    /// An interrupt that finds no statement ends nothing, so one that came since the last call goes here. While a run
+    /// stands on a row it stays, for that run and for each statement beside it.
+    pub fn begin_call(&mut self, left: Vec<Run>) {
         self.lock_wait.renew();
+        for mut run in left {
+            // Its failure has nowhere to go: whoever wants it takes the rows to their end.
+            let _ = self.end(&mut run);
+        }
+        if !self.machine.is_statement_running() {
+            self.interrupt.store(false, Ordering::Relaxed);
+        }
     }
 
-    /// Compiles the statement at the start of a text, or answers what was made of the same text before. Only a text
+    /// Whether what runs is to end, since the program said so from another thread or between two rows.
+    fn is_interrupted(&self) -> bool {
+        self.interrupt.load(Ordering::Relaxed)
+    }
+
+    /// Compiles the statement at the start of a text, or takes what was made of the same text before. Only a text
     /// with nothing but blanks behind its first statement is kept, so the rest of a script fills no cache.
-    pub fn prepare(&mut self, text: &str) -> Result<Arc<Compiled>, Error> {
+    pub fn prepare(&mut self, text: &str) -> Result<Arc<Prepared>, Error> {
         self.prepare_on(text, Stack::Unknown)
     }
 
-    fn prepare_on(&mut self, text: &str, stack: Stack<'_>) -> Result<Arc<Compiled>, Error> {
-        self.find_or_compile(text, None, stack)
+    fn prepare_on(&mut self, text: &str, stack: Stack<'_>) -> Result<Arc<Prepared>, Error> {
+        Ok(Arc::new(Prepared::new(self.find_or_compile(text, None, stack)?)))
     }
 
     /// What was made of a text before and is right for `values`, or else what comes of it now. `None` stands for values
     /// that nobody knows yet: a run that has them asks again where they do not fit.
+    ///
+    /// An authorizer hears of each statement that is prepared or that became old, also of one with the text of another,
+    /// so nothing that is kept is right under one.
     fn find_or_compile(
         &mut self,
         text: &str,
@@ -160,7 +196,8 @@ impl Engine {
         self.note_changes();
         let compiler = &self.compiler;
         let is_right = |known: &Compiled| {
-            compiler.is_current(known)
+            !compiler.has_authorizer()
+                && compiler.is_current(known)
                 && values.is_none_or(|values| known.fits(&encode_slots(values, known.encoding)))
         };
         match self.cache.find(text).filter(|known| is_right(known)) {
@@ -180,12 +217,14 @@ impl Engine {
     }
 
     /// The statement as it is under the schemas and the settings of now.
-    fn renew(&mut self, compiled: &Arc<Compiled>, stack: Stack<'_>) -> Result<Arc<Compiled>, Error> {
-        if self.compiler.is_current(compiled) {
-            Ok(Arc::clone(compiled))
-        } else {
-            self.prepare_on(&compiled.text, stack)
+    fn renew(&mut self, prepared: &Prepared, stack: Stack<'_>) -> Result<Arc<Compiled>, Error> {
+        let current = prepared.current();
+        if self.compiler.is_current(&current) {
+            return Ok(current);
         }
+        let compiled = self.find_or_compile(&current.text, None, stack)?;
+        prepared.note_compiled(&compiled);
+        Ok(compiled)
     }
 
     /// Takes note of what the programs did that ran since the last statement, such as one that connected a virtual
@@ -196,10 +235,14 @@ impl Engine {
 
     /// Looks through each database that was not looked through yet, right before the first statement that uses one.
     /// `Settings::checks_database`. One with a fault is refused, and is looked at again before the next statement.
+    ///
+    /// The authorizer hears nothing of it, also not of what the modules run for it: its answers are for the statements,
+    /// and one that ignores a read would make a whole file look damaged.
     fn check_databases(&mut self, stack: Stack<'_>) -> Result<(), Error> {
         for database in self.databases.unchecked() {
             let mut runner = OwnRunner { machine: &mut self.machine, stack };
-            let is_whole = is_whole(database, self.compiler.schemas(), &mut runner);
+            let compiler = &self.compiler;
+            let is_whole = compiler.unheard(|| is_whole(database, compiler.schemas(), &mut runner));
             self.follow_transaction(Reach::Nothing);
             if !is_whole? {
                 return Err(VmError::DamagedSchema.into());
@@ -237,7 +280,8 @@ impl Engine {
     /// Ends the transaction with the number `guarded`, or what of it came behind the savepoint of a name. Where it
     /// ended before, that is an error, but for `GuardEnding::Drop`.
     ///
-    /// It runs no text, so no limit and no schema that cannot be read is in the way of a rollback.
+    /// It runs no text, so no limit and no schema that cannot be read is in the way of a rollback. The trace hears of
+    /// the statements that would do the same.
     pub fn end_transaction(
         &mut self,
         savepoint: Option<&str>,
@@ -263,10 +307,14 @@ impl Engine {
             ],
         };
         for action in actions {
+            let (sql, mut notes) = (text_of(&action), self.tracer.begin());
             let ran = self.run_action(action);
             // A statement released it, or rolled back to one before it.
             let is_gone = matches!(&ran, Err(CallError { error: VmError::NoSavepoint, .. }));
-            self.settle(Reach::Transaction, &[], ran).map_err(|error| {
+            let ended = self.settle(Reach::Transaction, &[], ran);
+            self.tracer.pause(&mut notes, 0);
+            self.tracer.tell(&sql, &mut notes, ended.as_ref().err().map(Error::code));
+            ended.map_err(|error| {
                 let is_open = !is_gone && self.transaction() == Some(guarded);
                 EndingFailure { error, is_open }
             })?;
@@ -323,6 +371,11 @@ impl Engine {
     /// The rowid of the last row that was inserted, or 0. `sqlite3_last_insert_rowid`
     pub fn last_insert_rowid(&self) -> i64 {
         self.machine.counters().last_insert_rowid
+    }
+
+    /// What the page caches of every database did and hold, all of them together. `sqlite3_db_status`
+    pub fn cache_counters(&mut self) -> CacheCounters {
+        self.machine.cache_counters()
     }
 
     /// Whether the database of a name, such as `main` or `temp`, was opened to be read alone. `sqlite3_db_readonly`

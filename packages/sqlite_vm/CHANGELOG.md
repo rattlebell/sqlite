@@ -189,8 +189,18 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - detach a database beside others that are in use (#74)
   - `Machine::detach` gives a database back while a statement runs over another one, and within a transaction that has
     not reached it, as `DETACH` of SQLite does. Both were `VmError::DatabaseInUse`.
-  - `Machine::is_statement_running` tells whether a statement stands on a row, which a `VACUUM` refuses, and
-    `Machine::set_last_insert_rowid` sets what `last_insert_rowid()` answers.
+  - `Machine::is_statement_running` tells whether a statement stands between its beginning and its end, which a `VACUUM`
+    refuses, and `Machine::set_last_insert_rowid` sets what `last_insert_rowid()` answers.
+- let a module stand around another one (#76)
+  - `ConnectedTable::into_parts`, `Row::new`, and `FilterCall::lists` with the new trait `ListSource` let a module change
+    what passes between another one and the machine, such as the encoding of the texts.
+- end a transaction whatever the progress hook says, and give the counters away (#76)
+  - A statement with an `Instruction::Transaction` does not ask the progress hook, nor does what virtual tables run
+    within it, so a yes that is there keeps no transaction from its commit or its rollback.
+  - `Machine::hasten_progress_hook` has the hook asked before the next instruction, for an interrupt between two steps.
+  - `Machine::take_statement_counters` answers the counters of a statement and begins them anew, and `StatementCounters`
+    has `+=`, for whoever sums them over several programs. `Machine::cache_counters` gives the `CacheCounters` of all
+    databases together.
 
 ### Fixes
 
@@ -212,6 +222,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - check the rows of a database against its schema (#72)
   - `Instruction::Column` reads a value that stands before a damaged overflow page. It was an error of the code
     `SQLITE_CORRUPT`.
+- let a `VACUUM` commit without the commit hook (#76)
+  - While a copy of `Machine::attach_copy` is there, no commit asks the hook of `Machine::set_commit_hook`, as in
+    SQLite. It was asked for the database that the `VACUUM` puts the copy into.
 
 ## 0.2.0
 

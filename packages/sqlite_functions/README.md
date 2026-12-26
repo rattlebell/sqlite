@@ -44,6 +44,8 @@ assert!(registry.find("upper", 1).is_ok());
   `find_any(name)` is the one SQLite comes to first whatever numbers of arguments it takes, by which it words the
   message for a call that no function of the name fits. `register(Origin, FunctionDefinition)` adds one and gives back
   the one it takes the place of, `remove` takes one of the application out, and `functions` lists all of them.
+  `take_built_in` takes the built-in functions of another registry, such as one for other settings, and leaves those of
+  the application with their places.
   `overload(name, ArgumentCount)` is for a name that only a virtual table gives a meaning, as
   `sqlite3_overload_function` is: it adds a function of the application whose calls fail with
   `unable to use function <name> in the requested context`. It leaves the registry alone where a function is there
@@ -60,7 +62,8 @@ assert!(registry.find("upper", 1).is_ok());
   which is that of `sqlite_vm`, and whether it uses a collation and reads or gives a subtype. The default is what
   `sqlite3_create_function` gives a function without a flag.
 - `Implementation` says what a program does for a call:
-  - `Scalar`: it calls one of the `ScalarForms`. `like` has the `LikeShape` of `LIKE` and `GLOB`.
+  - `Scalar`: it calls one of the `ScalarForms`. `like` has the `LikeShape` of `LIKE` and `GLOB`. A caller that puts a
+    function of its own around another one does so for each form by `ScalarForms::by_place`.
   - `Hosted`: it calls a `HostedFunction` of `sqlite_vm` with the statement around the call, for a function that a
     module brings beside its tables, such as `rtreecheck`. What the function runs there follows "Tables that keep their
     data in the database" in the README of [`rattlebell__sqlite_vm`](../sqlite_vm/README.md).

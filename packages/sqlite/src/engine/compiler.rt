@@ -2,9 +2,9 @@
 
 //! From a text to what the engine runs, for the program and for the SQL that a virtual table runs.
 
-use std::collections::BTreeSet;
 use std::lang::rust::native::{Eq, PartialEq};
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::{TextEncoding, Value};
@@ -25,7 +25,7 @@ use crate::core::parameter_slots::encode_slots;
 use crate::core::row_budget::RowBudget;
 use crate::engine::deep_stack::{DeepStack, Stack, SteppedStack};
 use crate::engine::own_programs::{NestedRunner, RunProgram};
-use crate::engine::questions::{ask_once, Refusal};
+use crate::engine::questions::Refusal;
 use crate::engine::schemas::{spend_schema_row, SchemaReading, Schemas};
 use crate::engine::state::{CompileFailure, CompilerState, HeldState, TextOrigin};
 use crate::engine::tasks::Task;
@@ -93,6 +93,26 @@ pub(crate) enum Work {
 pub(crate) struct Compiler {
     schemas: Schemas,
     stepped_stack: SteppedStack,
+    /// Whether the connection runs something for itself, whose texts no authorizer hears of.
+    is_unheard: AtomicBool,
+}
+
+/// Keeps a switch on up to its drop, which sets it back also behind a panic.
+struct Silence<'s> {
+    is_on: &'s AtomicBool,
+    was_on: bool,
+}
+
+impl Silence<'_> {
+    fn over(is_on: &AtomicBool) -> Silence<'_> {
+        Silence { is_on, was_on: is_on.swap(true, Ordering::Relaxed) }
+    }
+}
+
+impl Drop for Silence<'_> {
+    fn drop(&mut self) {
+        self.is_on.store(self.was_on, Ordering::Relaxed);
+    }
 }
 
 impl Compiled {
@@ -121,6 +141,12 @@ impl Compiled {
     /// semicolons is left. What is no statement counts as one here, since it is refused in its turn.
     pub fn next(&self) -> Option<usize> {
         self.next
+    }
+
+    /// Whether it reaches the transaction or a database. A BEGIN always does, but for one that the authorizer had left
+    /// out.
+    pub fn reaches_anything(&self) -> bool {
+        self.reach != Reach::Nothing
     }
 
     /// Whether its program finds every row with these values of its parameters, whose texts are in `encoding`. The plan
@@ -157,7 +183,8 @@ impl Compiled {
 impl Compiler {
     /// For a connection that begins with `state`.
     pub(crate) fn new(state: CompilerState) -> Compiler {
-        Compiler { schemas: Schemas::new(state), stepped_stack: SteppedStack::default() }
+        let (schemas, stepped_stack) = (Schemas::new(state), SteppedStack::default());
+        Compiler { schemas, stepped_stack, is_unheard: AtomicBool::new(false) }
     }
 
     /// What the machine is stepped on, for the schemas that a statement has read as it changes them.
@@ -179,10 +206,7 @@ impl Compiler {
     /// a schema is the answer.
     pub(crate) fn read_old(&self, runner: &mut dyn RunProgram) -> Result<(), CompileFailure> {
         let read = self.schemas.read_old(runner);
-        if !runner.is_within_statement() {
-            // A failure behind a row would end the statement around.
-            self.read_statistics(runner);
-        }
+        self.read_statistics(runner);
         read
     }
 
@@ -195,6 +219,9 @@ impl Compiler {
     ///
     /// `values` are those that its parameters have in the next run, with their texts in UTF-8, or none where nobody
     /// knows them yet.
+    ///
+    /// The authorizer hears of what counts alone: while a schema is still to be read, of nothing. What it refuses stays
+    /// refused, whatever the schema of now is, since it can answer the same access another way the next time.
     pub(crate) fn compile(
         &self,
         text: &str,
@@ -202,22 +229,46 @@ impl Compiler {
         origin: TextOrigin,
         runner: &mut dyn RunProgram,
     ) -> Result<Arc<Compiled>, CompileFailure> {
-        let mut compiled = self.compile_once(text, values, origin, runner);
-        if self.schemas.has_unread(runner.is_within_statement())
-            && does_rest_on_schemas(&compiled, self.schemas.is_encoding_known())
-        {
-            self.read_old(runner)?;
-            compiled = self.compile_once(text, values, origin, runner);
-        }
-        match compiled {
-            Err(failure) if !failure.is_of_text() => {
-                if self.schemas.read_outdated_in_reach(runner)? {
-                    return self.compile_once(text, values, origin, runner);
-                }
-                Err(failure)
+        let question = |state: &CompilerState, environment: &Environment, deep: &DeepStack| {
+            compile_text(text, values, state, environment, deep)
+        };
+        if self.schemas.has_unread(runner.is_within_statement()) {
+            let looked = self.schemas.look(origin, runner.stack(), question);
+            if does_rest_on_schemas(&looked, self.schemas.is_encoding_known()) {
+                self.read_old(runner)?;
+            } else if !self.has_authorizer() {
+                return looked.map(Arc::new);
             }
-            compiled => compiled,
         }
+        let compiled = self.ask_for_text(origin, runner, question);
+        let is_final = |failure: &CompileFailure| failure.is_of_text() || failure.is_of_authorizer();
+        if compiled.as_ref().err().is_none_or(is_final) || !self.schemas.read_outdated_in_reach(runner)? {
+            return compiled.map(Arc::new);
+        }
+        // Else the first run would compile the text once more for them.
+        self.read_statistics(runner);
+        self.ask_for_text(origin, runner, question).map(Arc::new)
+    }
+
+    /// What `question` answers about a text, whose accesses the authorizer hears of.
+    fn ask_for_text<Answer: Send>(
+        &self,
+        origin: TextOrigin,
+        runner: &mut dyn RunProgram,
+        question: impl Fn(&CompilerState, &Environment, &DeepStack) -> Result<Answer, CompileFailure> + Sync,
+    ) -> Result<Answer, CompileFailure> {
+        if self.has_authorizer() {
+            self.schemas.ask_heard(origin, runner, question)
+        } else {
+            self.schemas.ask(origin, Refusal::Fails, runner, question)
+        }
+    }
+
+    /// What `job` gives, during which no authorizer hears of a text that is compiled: neither of one that the
+    /// connection writes for itself, nor of those that the virtual tables run for that.
+    pub(crate) fn unheard<Answer>(&self, job: impl FnOnce() -> Answer) -> Answer {
+        let _silence = Silence::over(&self.is_unheard);
+        job()
     }
 
     /// Takes note of what a statement of this reach left behind it, also one that failed: the schemas that are `changed`
@@ -233,6 +284,11 @@ impl Compiler {
         }
     }
 
+    /// Whether an authorizer hears of each text that is compiled now.
+    pub(crate) fn has_authorizer(&self) -> bool {
+        !self.is_unheard.load(Ordering::Relaxed) && self.state().authorizer.is_some()
+    }
+
     /// Whether a statement is still what its text means: neither the state it was made under changed since, nor has a
     /// schema to be read before it counts.
     pub(crate) fn is_current(&self, compiled: &Compiled) -> bool {
@@ -240,22 +296,12 @@ impl Compiler {
             && !(self.schemas.has_unread(false) && compiled.rests_on_schemas(self.schemas.is_encoding_known()))
     }
 
-    fn compile_once(
-        &self,
-        text: &str,
-        values: &[Value],
-        origin: TextOrigin,
-        runner: &mut dyn RunProgram,
-    ) -> Result<Arc<Compiled>, CompileFailure> {
-        let compiled = self.schemas.ask(origin, Refusal::Fails, runner, |state, environment, deep| {
-            compile_text(text, values, state, environment, deep)
-        });
-        compiled.map(Arc::new)
-    }
-
-    /// Reads what ANALYZE wrote into the databases whose schema was read, as far as that can be read.
-    /// `sqlite3AnalysisLoad` in `analyze.c`.
+    /// Reads what ANALYZE wrote into the databases whose schema was read, as far as that can be read. Within a statement
+    /// they wait, since a failure behind a row would end the statement around. `sqlite3AnalysisLoad` in `analyze.c`.
     fn read_statistics(&self, runner: &mut dyn RunProgram) {
+        if runner.is_within_statement() {
+            return;
+        }
         for database in self.schemas.take_without_statistics() {
             let state = self.state();
             let Some(schema) = state.catalog.schema(database) else { continue };
@@ -266,23 +312,20 @@ impl Compiler {
         }
     }
 
-    /// The rows of a query over the statistics up to where it fails, if it does. No schema is read again for it, as
-    /// `init.busy` has it in `sqlite3InitOne`.
+    /// The rows of a query over the statistics up to where it fails, if it does. No schema is read again for it, and no
+    /// authorizer hears of it, as `init.busy` has it in `sqlite3InitOne`.
     fn fetch_statistics(
         &self,
         query: &Text,
         budget: &mut RowBudget,
         runner: &mut dyn RunProgram,
     ) -> Vec<Vec<Value>> {
-        let (state, query, refused) = (self.state(), query.to_string(), BTreeSet::new());
-        let question = |state: &CompilerState, environment: &Environment, deep: &DeepStack| {
+        let query = query.to_string();
+        let compiled = self.schemas.look(TextOrigin::Connection, runner.stack(), |state, environment, deep| {
             compile_text(&query, &[], state, environment, deep)
-        };
-        let origin = TextOrigin::Connection;
-        let asked = runner.stack().run_deep(|deep| ask_once(&state, origin, &refused, &question, deep));
-        let compiled = asked.and_then(|asked| asked.answer.ok());
+        });
         let mut rows = Vec::new();
-        if let Some(Compiled { work: Work::Program(program), .. }) = compiled {
+        if let Ok(Compiled { work: Work::Program(program), .. }) = compiled {
             let _ = runner.run(program, &mut |row| {
                 spend_schema_row(budget, row)?;
                 rows.push(row.to_values());
@@ -312,13 +355,11 @@ impl SqlCompiler for Compiler {
     /// A module asks for it while it connects its table, within a statement that has used a part of the stack that nobody
     /// knows.
     fn read_declaration(&self, create_table: &str) -> Result<TableDeclaration, CallError> {
-        let (state, refused) = (self.state(), BTreeSet::new());
-        let question = |_: &CompilerState, environment: &Environment, _: &DeepStack| {
-            environment.read_declaration(create_table).map_err(CompileFailure::NotRun)
-        };
         let origin = TextOrigin::Nested(TextSettings::default());
-        let asked = Stack::Unknown.run_deep(|deep| ask_once(&state, origin, &refused, &question, deep));
-        Ok(asked.ok_or(CompileFailure::NoStack)?.answer?)
+        let declaration = self.schemas.look(origin, Stack::Unknown, |_, environment, _| {
+            environment.read_declaration(create_table).map_err(CompileFailure::NotRun)
+        });
+        Ok(declaration?)
     }
 
     /// The whole schema is read also for the new rows alone. Where that fails, it stays noted as old.
@@ -342,7 +383,7 @@ impl SqlCompiler for Compiler {
 }
 
 /// Whether what came of a text could be another thing under another schema.
-fn does_rest_on_schemas(compiled: &Result<Arc<Compiled>, CompileFailure>, is_encoding_known: bool) -> bool {
+fn does_rest_on_schemas(compiled: &Result<Compiled, CompileFailure>, is_encoding_known: bool) -> bool {
     match compiled {
         Ok(compiled) => compiled.rests_on_schemas(is_encoding_known),
         Err(failure) => !failure.is_of_text(),
@@ -379,6 +420,8 @@ fn compile_text(
     let Some(statement) = prepared.statement else {
         return next.map_or(Ok(empty), |place| Err(refuse_nul(place)));
     };
+    // The authorizer heard of the text. What a PRAGMA looks at to carry itself out is no access to SQLite.
+    let environment = &Environment { authorizer: None, ..environment.clone() };
 
     let plan = plan(&statement, &state.plan_environment(&encode_slots(values, state.encoding)))?;
     let bounded = |program: Program| {
