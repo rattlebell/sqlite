@@ -1,0 +1,438 @@
+//! Several connections, each on a thread of its own, that take turns call by call in an order that a seed decides, so that
+//! a race which fails once fails again under the same seed.
+
+use std::ops::Range;
+use std::panic::{set_hook, take_hook};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+
+use rattlebell__sqlite_vfs::{
+    ByteRange, LockKind, MemoryVfs, OpenFile, OpenMode, SyncMode, Vfs, VfsError, VfsErrorKind, VfsFile, VfsOperation,
+};
+
+use crate::random::below;
+use crate::watched_vfs::Refusal;
+
+/// What a call did to a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Read,
+    Write,
+    Truncate,
+    Sync,
+    /// Took a lock. One that another handle kept from it is no step.
+    Lock(LockKind),
+    Unlock,
+    /// Closed the file, and gave up its locks.
+    Close,
+}
+
+/// A call that was not refused.
+#[derive(Debug, Clone)]
+pub struct Step {
+    /// Who made it, by the place among the parts.
+    pub player: usize,
+    /// The number of the open file.
+    pub handle: usize,
+    pub path: Arc<str>,
+    pub act: Act,
+    /// The bytes it was about.
+    pub bytes: Range<u64>,
+}
+
+/// Those who play, and whose turn it is.
+struct Round {
+    /// Where every choice comes from.
+    choices: MemoryVfs,
+    at_turn: usize,
+    /// How many turns there were.
+    turns: usize,
+    /// The turn before which nobody hands the next one to each player, or `None` once it has left.
+    rests: Vec<Option<usize>>,
+    /// One in how many calls hands the turn on.
+    steadiness: usize,
+    /// How many calls each player made since `Player::refuse`, and which of them fail.
+    refusals: Vec<(usize, Refusal)>,
+    last_handle: usize,
+    steps: Vec<Step>,
+}
+
+struct Table {
+    round: Mutex<Round>,
+    /// Tells each player that it has the turn.
+    bells: Vec<Condvar>,
+}
+
+/// The file system as one of the players has it. All of them share the files.
+#[derive(Clone)]
+pub struct Player {
+    files: MemoryVfs,
+    number: usize,
+    table: Arc<Table>,
+    /// Whether what it reads and writes in a file whose name ends in `-shm` goes piece by piece.
+    is_piecemeal: bool,
+}
+
+struct PlayedFile {
+    file: OpenFile,
+    path: Arc<str>,
+    handle: usize,
+    player: Player,
+}
+
+/// What one player does with its file system.
+pub type Part<'a> = Box<dyn FnOnce(Player) + Send + 'a>;
+
+/// Runs each of `parts` on a thread of its own over `files`, one at a time: before each call the one that runs hands the
+/// turn to one that `seed` chooses. Whoever reads or writes a file whose name ends in `-shm` does so piece by piece,
+/// down to single bytes and in any order, with a turn between two of them, since the kernel promises no order for the
+/// bytes of a write. Gives what was done, in its order. A panic names the seed.
+pub fn take_turns(files: &MemoryVfs, seed: u64, parts: Vec<Part<'_>>) -> Vec<Step> {
+    let choices = MemoryVfs::new(seed, 0);
+    let round = Round {
+        at_turn: below(&choices, parts.len()),
+        turns: 0,
+        rests: vec![Some(0); parts.len()],
+        steadiness: [1, 4, 16][below(&choices, 3)],
+        refusals: vec![(0, Refusal::Nothing); parts.len()],
+        last_handle: 0,
+        steps: Vec::new(),
+        choices,
+    };
+    let bells = parts.iter().map(|_| Condvar::new()).collect();
+    let table = Arc::new(Table { round: Mutex::new(round), bells });
+    let shown = table.clone();
+    set_hook(Box::new(move |panic| {
+        let round = shown.lock();
+        let from = round.steps.len().saturating_sub(4000);
+        for step in &round.steps[from..] {
+            eprintln!("{} {} {} {:?} {:?}", step.player, step.handle, step.path, step.act, step.bytes);
+        }
+        eprintln!("turn of {}", round.at_turn);
+        eprintln!("with the seed {}: {}", seed, panic)
+    }));
+    thread::scope(|scope| {
+        for (number, part) in parts.into_iter().enumerate() {
+            let player = Player { files: files.clone(), number, table: table.clone(), is_piecemeal: true };
+            scope.spawn(move || {
+                let table = player.table.clone();
+                drop(table.wait_for_turn(number, table.lock()));
+                part(player);
+                table.leave(number);
+            });
+        }
+    });
+    drop(take_hook());
+    let mut round = table.lock();
+    std::mem::take(&mut round.steps)
+}
+
+impl Round {
+    /// Lets the player `from` rest for up to `longest` turns.
+    fn rest(&mut self, from: usize, longest: usize) {
+        self.rests[from] = Some(self.turns + 1 + below(&self.choices, longest));
+    }
+
+    /// Chooses whose turn comes behind that of `from`, among those who do not rest.
+    fn choose_next(&mut self, from: usize) {
+        self.turns += 1;
+        let is_awake = self.rests[from].is_some_and(|until| until <= self.turns);
+        if is_awake && below(&self.choices, self.steadiness) != 0 {
+            return;
+        }
+        // Now and then one stays where it is for as long as others need for whole transactions.
+        if is_awake && below(&self.choices, 8) == 0 {
+            let longest = 1 << below(&self.choices, 12);
+            self.rest(from, longest);
+        }
+        let there: Vec<(usize, usize)> =
+            self.rests.iter().enumerate().filter_map(|(player, until)| Some((player, (*until)?))).collect();
+        let awake: Vec<usize> =
+            there.iter().filter(|(_, until)| *until <= self.turns).map(|(player, _)| *player).collect();
+        self.at_turn = if awake.is_empty() {
+            there.iter().min_by_key(|(_, until)| *until).map_or(from, |(player, _)| *player)
+        } else {
+            awake[below(&self.choices, awake.len())]
+        };
+    }
+
+    /// The places of `length` bytes in the pieces in which they are read or written, in their order. Few bytes often go
+    /// one by one.
+    fn pieces(&mut self, length: usize) -> Vec<Range<usize>> {
+        let mut cuts: Vec<usize> = if length <= 64 && below(&self.choices, 2) == 0 {
+            (0..length).collect()
+        } else {
+            (0..below(&self.choices, 6)).map(|_| below(&self.choices, length.max(1))).collect()
+        };
+        cuts.extend([0, length]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut pieces: Vec<Range<usize>> = cuts.windows(2).map(|ends| ends[0]..ends[1]).collect();
+        for i in (1..pieces.len()).rev() {
+            pieces.swap(i, below(&self.choices, i + 1));
+        }
+        pieces
+    }
+}
+
+impl Table {
+    fn lock(&self) -> MutexGuard<'_, Round> {
+        self.round.lock().unwrap()
+    }
+
+    fn wait_for_turn<'a>(&'a self, player: usize, mut round: MutexGuard<'a, Round>) -> MutexGuard<'a, Round> {
+        while round.at_turn != player {
+            round = self.bells[player].wait(round).unwrap();
+        }
+        round
+    }
+
+    /// Hands the turn on, and returns once `player` has it again.
+    fn hand_on<'a>(&'a self, player: usize, mut round: MutexGuard<'a, Round>) -> MutexGuard<'a, Round> {
+        round.choose_next(player);
+        if round.at_turn != player {
+            self.bells[round.at_turn].notify_one();
+        }
+        self.wait_for_turn(player, round)
+    }
+
+    /// Hands the turn on for good.
+    fn leave(&self, player: usize) {
+        let mut round = self.lock();
+        round.rests[player] = None;
+        round.choose_next(player);
+        self.bells[round.at_turn].notify_one();
+    }
+}
+
+impl Player {
+    /// A number below `limit` that the seed decides.
+    pub fn below(&self, limit: usize) -> usize {
+        below(&self.table.lock().choices, limit)
+    }
+
+    /// The same player as a program that maps its files: each of its reads and writes is one load or store.
+    pub fn with_whole_loads(self) -> Player {
+        Player { is_piecemeal: false, ..self }
+    }
+
+    /// Counts the calls of this player from 0 again and refuses those that `refusal` says. From the call of a
+    /// `Refusal::From` on it is as dead: a write that dies has done any part of its pieces.
+    pub fn refuse(&self, refusal: Refusal) {
+        self.table.lock().refusals[self.number] = (0, refusal);
+    }
+
+    /// Refuses nothing any more, and answers whether a call was refused since `refuse`.
+    pub fn lift_refusal(&self) -> bool {
+        let (calls, refusal) = std::mem::replace(&mut self.table.lock().refusals[self.number], (0, Refusal::Nothing));
+        refusal.is_reached(calls)
+    }
+
+    /// Lets others act before a call, and refuses it where it has to.
+    fn enter(&self, operation: VfsOperation) -> Result<(), VfsError> {
+        let mut round = self.table.hand_on(self.number, self.table.lock());
+        let (calls, refusal) = &mut round.refusals[self.number];
+        *calls += 1;
+        if refusal.refuses(*calls) {
+            return Err(VfsError { operation, kind: VfsErrorKind::Other, errno: None });
+        }
+        Ok(())
+    }
+
+    /// Whether the call that was refused last is the first one.
+    fn is_first_refusal(&self) -> bool {
+        let (calls, refusal) = self.table.lock().refusals[self.number];
+        refusal.is_reached(calls) && !refusal.is_reached(calls - 1)
+    }
+
+    fn wrap(&self, file: OpenFile, path: &str) -> OpenFile {
+        let mut round = self.table.lock();
+        round.last_handle += 1;
+        Box::new(PlayedFile { file, path: path.into(), handle: round.last_handle, player: self.clone() })
+    }
+}
+
+impl Vfs for Player {
+    fn full_path(&self, path: &str) -> Result<String, VfsError> {
+        self.files.full_path(path)
+    }
+
+    fn open(&self, path: &str, mode: OpenMode) -> Result<OpenFile, VfsError> {
+        self.enter(VfsOperation::Open)?;
+        Ok(self.wrap(self.files.open(path, mode)?, path))
+    }
+
+    fn open_companion(&self, path: &str, owner_path: &str) -> Result<OpenFile, VfsError> {
+        self.enter(VfsOperation::Open)?;
+        Ok(self.wrap(self.files.open_companion(path, owner_path)?, path))
+    }
+
+    fn open_temporary(&self) -> Result<OpenFile, VfsError> {
+        self.enter(VfsOperation::Open)?;
+        Ok(self.wrap(self.files.open_temporary()?, "temporary"))
+    }
+
+    fn delete(&self, path: &str) -> Result<(), VfsError> {
+        self.enter(VfsOperation::Delete)?;
+        self.files.delete(path)
+    }
+
+    fn exists(&self, path: &str) -> Result<bool, VfsError> {
+        self.enter(VfsOperation::Exists)?;
+        self.files.exists(path)
+    }
+
+    fn sync_directory(&self, path: &str) -> Result<(), VfsError> {
+        self.enter(VfsOperation::SyncDirectory)?;
+        self.files.sync_directory(path)
+    }
+
+    fn fill_random(&self, buffer: &mut [u8]) -> Result<(), VfsError> {
+        self.enter(VfsOperation::Random)?;
+        self.files.fill_random(buffer)
+    }
+
+    fn now_milliseconds(&self) -> i64 {
+        self.files.now_milliseconds()
+    }
+
+    fn monotonic_nanoseconds(&self) -> u64 {
+        self.files.monotonic_nanoseconds()
+    }
+
+    /// Lets the others play for a while.
+    fn sleep(&self, milliseconds: u64) {
+        self.files.sleep(milliseconds);
+        let mut round = self.table.lock();
+        round.rest(self.number, 64);
+        drop(self.table.hand_on(self.number, round));
+    }
+}
+
+impl PlayedFile {
+    fn note(&self, act: Act, start: u64, length: u64) {
+        let step = Step {
+            player: self.player.number,
+            handle: self.handle,
+            path: self.path.clone(),
+            act,
+            bytes: start..start.saturating_add(length),
+        };
+        self.player.table.lock().steps.push(step);
+    }
+
+    /// The pieces in which `length` bytes of this file go.
+    fn pieces(&self, length: usize) -> Vec<Range<usize>> {
+        if self.player.is_piecemeal && self.path.ends_with("-shm") {
+            self.player.table.lock().pieces(length)
+        } else {
+            vec![0..length]
+        }
+    }
+
+    /// Lets others act between two pieces.
+    fn pause(&self) {
+        drop(self.player.table.hand_on(self.player.number, self.player.table.lock()));
+    }
+
+    /// Leaves in the file what a write of `bytes` does that fails.
+    fn write_part(&mut self, bytes: &[u8], offset: u64) -> Result<(), VfsError> {
+        let (_, refusal) = self.player.table.lock().refusals[self.player.number];
+        match refusal {
+            Refusal::Torn(_) => self.file.write_at(&bytes[..bytes.len() / 2], offset),
+            Refusal::From(_) => {
+                let pieces = self.pieces(bytes.len());
+                let count = self.player.below(pieces.len() + 1);
+                self.write_pieces(bytes, offset, &pieces[..count])
+            }
+            Refusal::Nothing | Refusal::Once(_) => Ok(()),
+        }
+    }
+
+    fn write_pieces(&mut self, bytes: &[u8], offset: u64, pieces: &[Range<usize>]) -> Result<(), VfsError> {
+        for (i, piece) in pieces.iter().enumerate() {
+            if i > 0 {
+                self.pause();
+            }
+            self.file.write_at(&bytes[piece.clone()], offset + piece.start as u64)?;
+        }
+        Ok(())
+    }
+}
+
+impl VfsFile for PlayedFile {
+    fn read_at(&mut self, buffer: &mut [u8], offset: u64) -> Result<usize, VfsError> {
+        self.player.enter(VfsOperation::Read)?;
+        self.note(Act::Read, offset, buffer.len() as u64);
+        let mut count = 0;
+        for (i, piece) in self.pieces(buffer.len()).into_iter().enumerate() {
+            if i > 0 {
+                self.pause();
+            }
+            let start = offset + piece.start as u64;
+            count += self.file.read_at(&mut buffer[piece], start)?;
+        }
+        Ok(count)
+    }
+
+    fn write_at(&mut self, bytes: &[u8], offset: u64) -> Result<(), VfsError> {
+        if let Err(error) = self.player.enter(VfsOperation::Write) {
+            // A file system that refuses once and for all does no part of the next write either.
+            if self.player.is_first_refusal() {
+                self.write_part(bytes, offset)?;
+            }
+            return Err(error);
+        }
+        self.note(Act::Write, offset, bytes.len() as u64);
+        let pieces = self.pieces(bytes.len());
+        self.write_pieces(bytes, offset, &pieces)
+    }
+
+    fn truncate(&mut self, size: u64) -> Result<(), VfsError> {
+        self.player.enter(VfsOperation::Truncate)?;
+        self.note(Act::Truncate, size, 0);
+        self.file.truncate(size)
+    }
+
+    fn size(&mut self) -> Result<u64, VfsError> {
+        self.player.enter(VfsOperation::Size)?;
+        self.file.size()
+    }
+
+    fn sync(&mut self, mode: SyncMode) -> Result<(), VfsError> {
+        self.player.enter(VfsOperation::Sync)?;
+        self.note(Act::Sync, 0, 0);
+        self.file.sync(mode)
+    }
+
+    fn has_moved(&mut self) -> Result<bool, VfsError> {
+        self.player.enter(VfsOperation::HasMoved)?;
+        self.file.has_moved()
+    }
+
+    fn try_lock(&mut self, range: ByteRange, kind: LockKind) -> Result<bool, VfsError> {
+        self.player.enter(VfsOperation::Lock)?;
+        let is_taken = self.file.try_lock(range, kind)?;
+        if is_taken {
+            self.note(Act::Lock(kind), range.start(), range.length());
+        }
+        Ok(is_taken)
+    }
+
+    fn unlock(&mut self, range: ByteRange) -> Result<(), VfsError> {
+        self.player.enter(VfsOperation::Lock)?;
+        self.note(Act::Unlock, range.start(), range.length());
+        self.file.unlock(range)
+    }
+
+    fn find_lock_elsewhere(&mut self, range: ByteRange) -> Result<Option<LockKind>, VfsError> {
+        self.player.enter(VfsOperation::Lock)?;
+        self.file.find_lock_elsewhere(range)
+    }
+}
+
+impl Drop for PlayedFile {
+    fn drop(&mut self) {
+        self.note(Act::Close, 0, u64::MAX);
+    }
+}
