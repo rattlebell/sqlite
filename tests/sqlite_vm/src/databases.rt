@@ -11,8 +11,9 @@ use rattlebell__sqlite_format::{AutoVacuum, DatabaseHeader, FormatVersion, NewDa
 use rattlebell__sqlite_pager::{
     CheckpointMode, JournalMode, PageCopy, PagerError, Patience, TransactionState, Waiting, WriteIntent,
 };
-use rattlebell__sqlite_vfs::{MemoryVfs, SharedVfs};
-use rattlebell__sqlite_vm::core::whole_database::{fate_of_copy, CopyFate, CopyStep, DatabaseUsers};
+use rattlebell__sqlite_vfs::MemoryVfs;
+use rattlebell__sqlite_vm::core::transaction::stays_open_after_copy_step;
+use rattlebell__sqlite_vm::core::whole_database::{decide_exchange, DatabaseUsers, ExchangeDecision};
 use rattlebell__sqlite_vm::{
     ConflictClause, ConflictResolution, DatabaseId, DatabaseUse, Instruction, Machine, MachineSettings, Program,
     ProgramBuilder, SubtypedValue, TransactionAction, VirtualChange, VmError,
@@ -20,14 +21,14 @@ use rattlebell__sqlite_vm::{
 use sqlite_test_support::databases::{new_database, open_btree};
 use sqlite_test_support::files::{crash_of_program, plant_file, read_file};
 use sqlite_test_support::pages::{geometry, page};
-use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
+use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal};
 
 use super::shelf::Shelf;
 use super::stored_table::{create_table, insert, inserting, inserting_into, rowids, select, StoredTable};
 use super::support::{
-    begin, build_program, build_transaction, commit, connect, connecting, define_main, execute, integer, load_one,
-    open_machine, open_trees, over_table, push_emit_value, push_insert_counted_row, release, remaining_rows,
-    roll_back, savepoint, start, table_in, BUSY, DATABASE, MAIN, READING, TEMPORARY, WRITING,
+    begin, build_program, build_transaction, commit, connect, connecting, count_questions, define_main, execute,
+    integer, load_one, open_machine, open_planted, open_trees, over_table, push_emit_value, push_insert_counted_row,
+    release, remaining_rows, roll_back, savepoint, start, table_in, BUSY, DATABASE, MAIN, READING, TEMPORARY, WRITING,
 };
 
 pub fn run() {
@@ -55,27 +56,54 @@ const IN_USE: VmError = VmError::DatabaseInUse;
 const NOTHING: [DatabaseId; 0] = [];
 
 fn check_decisions() {
-    let unused = DatabaseUsers { is_autocommit: true, is_named: false, is_written: false, has_joined_table: false };
-    assert!(unused.is_unused());
+    let unused = DatabaseUsers {
+        is_autocommit: true,
+        is_statement_running: false,
+        is_named: false,
+        is_written: false,
+        has_savepoint: false,
+        has_joined_table: false,
+    };
+    let attached = DatabaseId::attached(3);
+    assert!(unused.is_unused() && unused.is_detachable(attached));
+    assert!(!unused.is_detachable(MAIN) && !unused.is_detachable(TEMPORARY));
     for used in [
         DatabaseUsers { is_autocommit: false, ..unused },
         DatabaseUsers { is_named: true, ..unused },
         DatabaseUsers { is_written: true, ..unused },
         DatabaseUsers { has_joined_table: true, ..unused },
     ] {
-        assert!(!used.is_unused(), "{:?}", used);
+        assert!(!used.is_unused() && !used.is_detachable(attached), "{:?}", used);
+    }
+    let running_elsewhere = DatabaseUsers { is_statement_running: true, ..unused };
+    assert!(running_elsewhere.is_unused() && !running_elsewhere.is_detachable(attached));
+
+    let written = DatabaseUsers { is_autocommit: false, is_written: true, ..unused };
+    for (target, copy, expected) in [
+        (written, written, ExchangeDecision::Allowed),
+        (DatabaseUsers { is_statement_running: true, ..written }, written, ExchangeDecision::Allowed),
+        (DatabaseUsers { is_autocommit: true, ..written }, written, ExchangeDecision::NoTransaction),
+        (DatabaseUsers { is_written: false, is_named: true, ..written }, written, ExchangeDecision::NoTransaction),
+        (DatabaseUsers { is_named: true, ..written }, written, ExchangeDecision::InUse),
+        (written, DatabaseUsers { is_named: true, ..written }, ExchangeDecision::InUse),
+        (DatabaseUsers { has_savepoint: true, ..written }, written, ExchangeDecision::InUse),
+        (DatabaseUsers { has_joined_table: true, ..written }, written, ExchangeDecision::InUse),
+    ] {
+        assert_eq!(decide_exchange(target, copy), expected, "{:?}", (target, copy));
     }
 
-    for (step, fate) in [
-        (CopyStep::NotBegun, CopyFate::Ended),
-        (CopyStep::Unfinished, CopyFate::StaysOpen),
-        (CopyStep::Committed, CopyFate::Ended),
-        (CopyStep::Failed { is_rollback_due: false }, CopyFate::StaysOpen),
-        (CopyStep::Failed { is_rollback_due: true }, CopyFate::RollsBack),
-        (CopyStep::CommitFailed { is_lock_in_the_way: true }, CopyFate::StaysOpen),
-        (CopyStep::CommitFailed { is_lock_in_the_way: false }, CopyFate::RollsBack),
+    // A step before the last one, one behind which only a rollback goes on, a commit that met a lock, one that met a
+    // fault but left the transaction sound, and two that left none.
+    for (is_sound, is_complete, is_lock_in_the_way, expected) in [
+        (true, false, false, true),
+        (false, false, false, false),
+        (true, true, true, true),
+        (true, true, false, false),
+        (false, true, true, false),
+        (false, true, false, false),
     ] {
-        assert_eq!(fate_of_copy(step), fate, "{:?}", step);
+        let stays_open = stays_open_after_copy_step(is_sound, is_complete, is_lock_in_the_way);
+        assert_eq!(stays_open, expected, "{:?}", (is_sound, is_complete, is_lock_in_the_way));
     }
 }
 
@@ -457,15 +485,6 @@ fn check_copy_past_a_lock() {
     assert_eq!(rowids(&mut other, table), [40]);
 }
 
-/// A connection over `vfs` whose cache is so small that a copy writes into the file before its commit.
-fn connect_watched(vfs: &WatchedVfs) -> Machine {
-    let vfs: SharedVfs = Arc::new(vfs.clone());
-    let form = new_database(geometry(512, 0), AutoVacuum::Off);
-    let mut machine = Machine::new(vfs.clone(), open_btree(vfs, DATABASE, form), MachineSettings::default());
-    machine.change_pager_settings(MAIN, |settings| settings.cache_limit = 3).unwrap();
-    machine
-}
-
 /// Each call of the file system fails in turn. The database is the old one or the copy, no half of either, and the copy
 /// comes to its end once the file system works again.
 fn check_refused_copy() {
@@ -474,10 +493,7 @@ fn check_refused_copy() {
     let old = read_file(&*old, DATABASE);
     let mut failures = 0;
     let calls = refuse_every_call(|refusal: Refusal| {
-        let files = MemoryVfs::new(1, 0);
-        plant_file(&files, DATABASE, &old);
-        let vfs = WatchedVfs::new(files.clone());
-        let mut machine = connect_watched(&vfs);
+        let (files, vfs, mut machine) = open_planted(&old);
         let mut copy = PageCopy::default();
         vfs.refuse(refusal);
         let copied = finish(&mut machine, MAIN, &mut copy, &mut source, 2);
@@ -582,9 +598,9 @@ fn begin_vacuum(machine: &mut Machine, length: usize) -> Result<StoredTable, VmE
     Ok(copied)
 }
 
-/// Has the machine ask `is_interrupted` for each thousand of the pages that an exchange counts, but for the first.
-fn watch_exchange(machine: &mut Machine, is_interrupted: impl FnMut() -> bool + Send + 'static) {
-    machine.set_progress_hook(NonZeroU32::new(1000).unwrap(), is_interrupted);
+/// The interval of a hook that is asked for each thousand of the pages that an exchange counts, but for the first.
+fn pages_of_a_step() -> NonZeroU32 {
+    NonZeroU32::new(1000).unwrap()
 }
 
 fn check_exchange() {
@@ -593,15 +609,10 @@ fn check_exchange() {
         let before = read_file(&*vfs, DATABASE);
         machine.take_changed_schemas();
         let copied = begin_vacuum(&mut machine, 2_300_000).unwrap();
-        let asks = Arc::new(AtomicU32::new(0));
-        let counted = Arc::clone(&asks);
-        watch_exchange(&mut machine, move || {
-            counted.fetch_add(1, Ordering::Relaxed);
-            false
-        });
+        let asked = count_questions(&mut machine, pages_of_a_step());
         machine.replace_with_copy(MAIN, copy_id()).unwrap();
         // More than 2000 pages, and so three steps with a question between each two.
-        assert_eq!(asks.load(Ordering::Relaxed), 2);
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
         assert_eq!(machine.take_changed_schemas(), [MAIN]);
         assert!(machine.is_in_transaction());
         let replaced = StoredTable { database: MAIN, ..copied };
@@ -657,9 +668,9 @@ fn check_interrupted_exchange() {
     let before = read_file(&*vfs, DATABASE);
     begin_vacuum(&mut machine, 2_300_000).unwrap();
     machine.take_changed_schemas();
-    watch_exchange(&mut machine, || true);
+    machine.set_progress_hook(Some((pages_of_a_step(), Box::new(|| true))));
     assert_eq!(machine.replace_with_copy(MAIN, copy_id()), Err(VmError::Interrupted));
-    machine.clear_progress_hook();
+    machine.set_progress_hook(None);
     assert!(!machine.is_in_transaction());
     assert_eq!(rowids(&mut machine, table), [1, 2]);
     assert!(read_file(&*vfs, DATABASE) == before);
@@ -672,10 +683,7 @@ fn check_refused_exchange() {
     let (old, _, table) = open_with_rows(&[1, 2]);
     let old = read_file(&*old, DATABASE);
     let calls = refuse_every_call(|refusal: Refusal| {
-        let files = MemoryVfs::new(1, 0);
-        plant_file(&files, DATABASE, &old);
-        let vfs = WatchedVfs::new(files.clone());
-        let mut machine = connect_watched(&vfs);
+        let (files, vfs, mut machine) = open_planted(&old);
         begin_vacuum(&mut machine, 3000).unwrap();
         vfs.refuse(refusal);
         let replaced = machine.replace_with_copy(MAIN, copy_id());

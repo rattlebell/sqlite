@@ -42,9 +42,11 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     With `None` they do what they did.
   - `Instruction::Step` has the new field `is_full_scan`, which only a counter goes by.
   - `MachineSettings` has the new field `instruction_limit`. `None` sets no bound, as before.
-  - `MachineSettings` has the new fields `temporary_storage`, `temporary_limit`, `row_set_limit`, and
-    `bloom_filter_limit`. What a machine writes to temporary files has a bound now, 16 GiB unless the settings say
+  - `MachineSettings` has the new fields `temporary_storage`, `temporary_limit_bytes`, `row_set_limit`, and
+    `bloom_filter_limit_bytes`. What a machine writes to temporary files has a bound now, 16 GiB unless the settings say
     another one, and so has a set of rowids, 100000000 of them.
+  - `Machine::set_progress_hook` takes an `Option` of the interval and the boxed closure, and `None` in place of
+    `Machine::clear_progress_hook`, which is gone.
   - A stored record that is longer than `length_limit` is `VmError::TooLong` where it is needed as a whole. A value of
     it that is no longer than that is read as before.
   - `VmError` has the new variant `OutOfMemory`.
@@ -126,7 +128,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Machine::pager_settings`, `change_pager_settings`, and `set_waiting` read and change how the pagers work, also while
     statements run.
   - `Machine::set_update_hook`, `set_commit_hook`, and `set_rollback_hook` tell an application of changes, commits, and
-    rollbacks, and let it refuse a commit.
+    rollbacks, and let it refuse a commit. Each takes its boxed closure in an `Option`, and `None` takes the hook away.
   - `Machine::statement_counters` says what the runs of a statement did: full scans, sorts, instructions, and what its
     Bloom filters spared.
   - `MachineSettings::instruction_limit` bounds the instructions of a run, past which it is
@@ -134,12 +136,12 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Machine::open_blob`, `blob_length`, `read_blob`, and `write_blob` read and write a text or a blob in parts, which
     `Instruction::LocateValue` finds.
   - `DatabaseReader::is_written` says whether a backup out of the database could take what is not committed.
-  - `MachineSettings::temporary_limit` bounds the temporary files of a machine together: ephemeral trees, the temporary
-    database with its journal, and sorters. Past it a statement fails as on a full disk.
+  - `MachineSettings::temporary_limit_bytes` bounds the temporary files of a machine together: ephemeral trees, the
+    temporary database with its journal, and sorters. Past it a statement fails as on a full disk.
   - `MachineSettings::temporary_storage` keeps those files on disk or in memory, by the new `TemporaryStorage`, and
     `Machine::drop_temporary` closes the temporary database, as a change of `PRAGMA temp_store` does.
   - `MachineSettings::row_set_limit` bounds the memory of a set of rowids, past which a statement is
-    `VmError::OutOfMemory`, and `bloom_filter_limit` that of a Bloom filter, past which the filter is left out.
+    `VmError::OutOfMemory`, and `bloom_filter_limit_bytes` that of a Bloom filter, past which the filter is left out.
 
 ### Fixes
 
