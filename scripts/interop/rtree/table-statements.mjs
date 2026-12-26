@@ -8,11 +8,9 @@ import { isPicked, repeatByWeight } from '../random.mjs';
 // - idColumn, shapeColumns, and auxiliary: the names of its columns, where shapeColumns are those of what a row covers.
 // - writeShape(): the values of shapeColumns for a row, as a list.
 // - writeShapeChange(): some of these columns with new values, each as [name, value].
-// - writeShapeTerm(): a term of a WHERE clause over them, { column, operator, value }, or { call } with the text of a
-//   call of a function.
+// - writeShapeTerm(): a term of a WHERE clause over them.
 //
-// A statement has the forms that tests/sqlite_planner/src/support/virtual_tables.rt runs over a virtual table: a WHERE of
-// terms joined by AND, results that are columns, and constants to assign.
+// A WHERE has terms joined by AND, the results are columns, and what is assigned is constant.
 
 const MOST_ROWS = 20;
 // The ids from 1 on that statements ask for.
@@ -66,28 +64,22 @@ const writeTerm = (random, table) =>
   {
     const operator = random.pickFrom(['=', '>', 'IS']);
 
-    return { column: random.pickFrom(table.auxiliary), operator: operator, value: pickAuxiliaryValue(random) };
+    return `${random.pickFrom(table.auxiliary)} ${operator} ${pickAuxiliaryValue(random)}`;
   }
 
   if (pick < 4)
   {
-    return { column: table.idColumn, operator: random.pickFrom(['=', '=', '<', '>=']), value: writeId(random) };
+    return `${table.idColumn} ${random.pickFrom(['=', '=', '<', '>='])} ${writeId(random)}`;
   }
 
   return table.writeShapeTerm();
 };
 
-// SQLite puts the constant that a column equals into the other terms of that column, which the support does not. So no
-// column has a term beside its equality.
 const writeWhere = (random, table) =>
 {
   const terms = Array.from({ length: 1 + random.pickBelow(3) }, () => writeTerm(random, table));
-  // A call has neither a column nor an operator, so it always stays.
-  const isAlone = ({ column, operator }, place) => !terms.some((other, i) =>
-    i < place && other.column === column && [other.operator, operator].includes('='));
-  const writeText = ({ call, column, operator, value }) => call ?? `${column} ${operator} ${value}`;
 
-  return ` WHERE ${terms.filter(isAlone).map(writeText).join(' AND ')}`;
+  return ` WHERE ${terms.join(' AND ')}`;
 };
 
 const writeInsert = (random, table) =>

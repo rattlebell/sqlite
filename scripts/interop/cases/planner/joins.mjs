@@ -345,16 +345,14 @@ const keysBehindUnique = {
     'CREATE TABLE two(a INT UNIQUE, b INT UNIQUE, c VARCHAR(10), PRIMARY KEY (a DESC, c)) WITHOUT ROWID',
     "INSERT INTO one VALUES (2, NULL, ''), ('NaN', NULL, 3), ('A', 'a ', 4), (4, NULL, 5)",
     'INSERT INTO two SELECT * FROM one',
-    'CREATE TABLE numbers(value)',
-    fillByPlace('numbers', 25, (i) => [i]),
     'ANALYZE',
   ],
   statements: ['one', 'two'].flatMap((table) => ['LEFT', 'FULL'].flatMap((join) => [
     `SELECT s.a FROM around AS s ${join} JOIN ${table} AS t USING (a, b)`,
     `SELECT s.a FROM around AS s ${join} JOIN ${table} AS t USING (a, b) GROUP BY s.a`,
-    `SELECT s.a FROM numbers AS e, around AS s ${join} JOIN ${table} AS t USING (a, b) GROUP BY s.a`,
+    `SELECT s.a FROM json_each('[1]') AS e, around AS s ${join} JOIN ${table} AS t USING (a, b) GROUP BY s.a`,
     ...['(a, b) GROUP BY s.a', '(a, b, c) GROUP BY s.a', '(a, b) ORDER BY s.c'].map((rest) =>
-      `SELECT s.a FROM numbers AS d, numbers AS e, around AS s ON (s.x OR 1) IN (e.value, d.value) `
+      `SELECT s.a FROM json_tree('[1]') AS d, json_each('[1]') AS e, around AS s ON (s.x OR 1) IN (e.value, d.value) `
         + `${join} JOIN ${table} AS t USING ${rest}`),
   ])),
 };
