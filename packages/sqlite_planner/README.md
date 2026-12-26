@@ -13,12 +13,13 @@ Built without proofs so far: its functions are partial, so a `#[total]` caller c
 This version plans a query over up to 64 stored tables, with every kind of join but RIGHT and FULL JOIN, by rowids, by
 indexes, and by the key of a table WITHOUT ROWID, as SQLite chooses, and what needs no table. More tables are the error
 `TooManyTables`. A query can gather its rows by aggregates, GROUP BY, HAVING, and DISTINCT. It plans INSERT, UPDATE, and
-DELETE over a stored table, with every index, constraint, and conflict clause, with its triggers, and with foreign keys
-and their actions where the connection enforces them. It plans every CREATE, DROP, and ALTER TABLE, REINDEX, ANALYZE,
-VACUUM, and EXPLAIN of all these. ANALYZE writes `sqlite_stat1` alone, as a build of SQLite without
-`SQLITE_ENABLE_STAT4` does. Everything else is an `Err` of the kind `Unsupported`, which names what is missing: of a
-query, a window, a compound, and a query within it, of a change, ON CONFLICT, RETURNING, UPDATE with FROM, and a view or
-a virtual table as its target.
+DELETE over a stored table, with every index, constraint, and conflict clause, with ON CONFLICT and RETURNING, with its
+triggers, and with foreign keys and their actions where the connection enforces them. It plans an UPDATE with one stored
+table behind FROM, an INSERT into a view with INSTEAD OF triggers, and one into a virtual table. It plans every CREATE,
+DROP, and ALTER TABLE, REINDEX, ANALYZE, VACUUM, and EXPLAIN of all these. ANALYZE writes `sqlite_stat1` alone, as a
+build of SQLite without `SQLITE_ENABLE_STAT4` does. Everything else is an `Err` of the kind `Unsupported`, which names
+what is missing: of a query, a window, a compound, and a query within it, of a change, UPDATE and DELETE of a view or of
+a virtual table, several tables or a query behind the FROM of an UPDATE, and any FROM of an UPDATE within a trigger.
 
 ## Example
 
@@ -180,6 +181,11 @@ ABORT, FAIL, and ROLLBACK then leave of the statement and of the transaction is 
 An expression of a plan is the `BoundExpression` of `sqlite_schema`, with the plan of a query in the place of each bound
 one. So a query that nobody planned cannot get into a program.
 
+A statement over a damaged schema can have several faults, such as generated columns that name each other. SQLite goes
+on behind some of them, and the last one that it comes to counts. `compile` therefore writes the whole statement, and a
+log of its faults says in the end which one that is. So `compile` and `describe` can refuse what `plan` has taken, also
+with `no query solution`.
+
 ## Limits
 
 Hostile input is an error, never a panic. The bounds of `sqlite_schema` hold for the statement. Beside them, expressions
@@ -191,16 +197,19 @@ name each other are written anew wherever they are named, and a DEFAULT for each
 each foreign key that sets it, with 1,000,000 expressions a statement at most, else `TooLarge`; SQLite has no such
 bound. Under REPLACE every unique index writes how a row leaves the table: its entries in all the other indexes, the
 search for each parent and for the children of each key, and the call of each trigger. So the program grows with the
-square of the number of indexes, and with the product of it and the number of keys and triggers. The changes of a
-statement and of all the triggers and actions that it sets off have 5,000,000 such parts at most, else
-`TooManyChangeParts`, which comes before any of them is written. The indexes that a statement fills count too, and so do
-the tables that a VACUUM copies, and the indexes that an ANALYZE counts, with 13 parts for each column of a key. A part
+square of the number of indexes, and with the product of it and the number of keys and triggers. An ON CONFLICT clause
+with DO UPDATE is written once for each unique key that it answers for: the whole update of the other row, with all that
+this sets off and with each expression of RETURNING. The changes of a statement and of all the triggers and actions that
+it sets off have 5,000,000 such parts at most, else `TooManyChangeParts`, which comes before any of them is written. The
+indexes that a statement fills count too, and so do the tables that a VACUUM copies, and the indexes that an ANALYZE
+counts, with 13 parts for each column of a key. A part
 is a column of a row, a term of an entry, or an old column that a trigger reads, and a search or a scan has some for
 each column of the key, of the table, and of the index it reads. SQLite ends at 250,000,000 instructions. What a
 statement repeats of the texts and BLOBs of the schema, such as a long DEFAULT for each index, each step of a trigger,
 and each foreign key that sets it, or a long name in each message and in the line of the plan for each table that is
-joined, has 250,000,000 bytes at most, all together, else `TooManyRepeatedBytes`. The same bound holds for the lines of
-an EXPLAIN, whose instructions each name the whole key that they work with.
+joined, and of its own in an ON CONFLICT clause, has 250,000,000 bytes at most, all together, else
+`TooManyRepeatedBytes`. The same bound holds for the lines of an EXPLAIN, whose instructions each name the whole key
+that they work with.
 
 An ANALYZE without a name writes every database but the temporary one, and a transaction of the machine writes one such
 database at most. So it fails with `a transaction cannot write several databases` while another one is attached. To name
@@ -228,6 +237,8 @@ but rows without ORDER BY can come in another order:
   off puts another row under the same key, the statement fails with `UNIQUE constraint failed`, as every such change
   does. For a primary key of several columns SQLite 3.55.0 misses that row: it writes over it and leaves its entries in
   the other indexes, which `PRAGMA integrity_check` reports.
+- **Faults of an upsert.** Where the query of an INSERT has no solution for its INDEXED BY, and an ON CONFLICT clause is
+  wrong too, the clause is named first, and SQLite names the query first.
 - **The terms of WHERE.** Where WHERE compares a column by equality with a constant, SQLite puts the constant in the
   place of the column in its other terms. So another way to the rows can be chosen, another error can come first, a
   function can be called more or less often, and one side can fail where the other gives an answer, as with
@@ -243,7 +254,9 @@ but rows without ORDER BY can come in another order:
   `constraint failed`.
 - **VACUUM of a database of the old schema format**, in which every index ascends, puts the rows of a table in anew
   where one of its indexes descends by its text. With a generated column in the table SQLite fails there, such as
-  with `table vacuum_db92099c92c285b0.t has 1 columns but 2 values were supplied`. Here it works.
+  with `table vacuum_db92099c92c285b0.t has 1 columns but 2 values were supplied`. Here it works. It works too for a
+  table whose generated columns read each other, which only `PRAGMA writable_schema` can make, where SQLite says
+  `generated column loop on "d"`.
 - **ANALYZE** writes no `sqlite_stat4`, and where that table is there from another build, it deletes the rows as SQLite
   without `SQLITE_ENABLE_STAT4` does. The order of its rows in `sqlite_stat1` can be another one where the connection
   dropped a table before, as `sqlite_schema` says. Under `PRAGMA analysis_limit` SQLite can go round for ever in an

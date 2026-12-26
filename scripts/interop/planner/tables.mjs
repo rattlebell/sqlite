@@ -2,10 +2,11 @@ import { buildEdgeValues, collations, encodeText, pickOperand } from '../values.
 import { writeWord } from './expressions.mjs';
 import { writeConflictClause } from './sql-parts.mjs';
 
-// A table made from a seed: { name, keys, columns, indexes, setup, isStrict }. keys holds each name by which a
-// statement reaches the rowid or the first column of the key, in the order of which the rows stand. setup holds the
-// statements by which sqlite3 makes and fills it. A column is { name, type, isRowid, isGenerated }, and an index of
-// CREATE INDEX { name, values, filter }, with what its key holds and which rows it has, or null for all.
+// A table made from a seed: { name, keys, conflictTargets, columns, indexes, setup, isStrict }. keys holds each name by
+// which a statement reaches the rowid or the first column of the key, in the order of which the rows stand.
+// conflictTargets holds what ON CONFLICT names each unique key by. setup holds the statements by which sqlite3 makes and
+// fills it. A column is { name, type, isRowid, isGenerated }, and an index of CREATE INDEX { name, values, filter,
+// isUnique }, with what its key holds and which rows it has, or null for all.
 
 const columnNames = ['a', 'b', 'c', '"d e"', 'f'];
 const types = ['', '', 'INTEGER', 'INT', 'TEXT', 'VARCHAR(10)', 'REAL', 'NUMERIC', 'BLOB', 'ANY'];
@@ -124,7 +125,7 @@ const buildKey = (random, columns) =>
 
   if (kind === 'rowid')
   {
-    return { columns: columns, keys: rowidNames, constraints: [], options: [] };
+    return { columns: columns, keys: rowidNames, unique: ['rowid'], constraints: [], options: [] };
   }
 
   const place = random.pickBelow(columns.length);
@@ -134,17 +135,35 @@ const buildKey = (random, columns) =>
   {
     const alias = { ...columns[place], type: 'INTEGER', isRowid: true, end: ' PRIMARY KEY' };
 
-    return { columns: columns.with(place, alias), keys: [name, ...rowidNames], constraints: [], options: [] };
+    return {
+      columns: columns.with(place, alias),
+      keys: [name, ...rowidNames],
+      unique: [name],
+      constraints: [],
+      options: [],
+    };
   }
 
   const others = columns.filter((column) => column.name !== name && random.pickBelow(2) === 0);
-  const terms = [name, ...others.map((column) => column.name)].map(
-    (term) => `${term}${collate(random)}${random.pickFrom(['', ' DESC'])}`,
-  );
+  const unique = [name, ...others.map((column) => column.name)];
+  const terms = unique.map((term) => `${term}${collate(random)}${random.pickFrom(['', ' DESC'])}`);
 
   const constraint = `PRIMARY KEY(${terms.join(', ')})`;
 
-  return { columns: columns, keys: [name], constraints: [constraint], options: ['WITHOUT ROWID'] };
+  return { columns: columns, keys: [name], unique: unique, constraints: [constraint], options: ['WITHOUT ROWID'] };
+};
+
+const listConflictTargets = (key, columns, indexes) =>
+{
+  const uniqueColumns = columns.filter((column) => / UNIQUE\b/u.test(column.end));
+  const uniqueIndexes = indexes.filter((index) => index.isUnique);
+
+  return [
+    `(${key.unique.join(', ')})`,
+    ...uniqueColumns.map((column) => `(${column.name})`),
+    ...uniqueIndexes.map(({ values, filter }) =>
+      `(${values.toReversed().join(', ')})${filter === null ? '' : ` WHERE ${filter}`}`),
+  ];
 };
 
 const writeColumnConstraint = (random, column) =>
@@ -227,10 +246,16 @@ const buildIndex = (random, table, name) =>
   const values = Array.from({ length: 1 + random.pickBelow(3) }, () => writeIndexValue(random, table));
   const terms = values.map((value) => `${value}${collate(random)}${random.pickFrom(['', ' DESC'])}`);
   const filter = random.pickBelow(3) === 0 ? writeIndexFilter(random, table) : null;
-  const kind = random.pickBelow(3) === 0 ? 'UNIQUE ' : '';
-  const written = `CREATE ${kind}INDEX ${name} ON ${table.name}(${terms.join(', ')})`;
+  const isUnique = random.pickBelow(3) === 0;
+  const written = `CREATE ${isUnique ? 'UNIQUE ' : ''}INDEX ${name} ON ${table.name}(${terms.join(', ')})`;
 
-  return { name: name, values: values, filter: filter, sql: filter === null ? written : `${written} WHERE ${filter}` };
+  return {
+    name: name,
+    values: values,
+    filter: filter,
+    isUnique: isUnique,
+    sql: filter === null ? written : `${written} WHERE ${filter}`,
+  };
 };
 
 const buildIndexes = (random, table, count, prefix = 'i') =>
@@ -359,6 +384,7 @@ export const buildTable = (random, encoding, parts = plainParts) =>
   return {
     name: table.name,
     keys: key.keys,
+    conflictTargets: listConflictTargets(key, columns, indexes),
     columns: addition.columns,
     indexes: indexes,
     isStrict: isStrict,

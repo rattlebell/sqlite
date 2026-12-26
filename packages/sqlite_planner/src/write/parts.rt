@@ -1,14 +1,16 @@
 #![dialect(Rust)]
 
 //! How much a change writes, as far as that grows with what the schema holds. A step of a trigger names a table in a
-//! few bytes, and REPLACE writes the removal of a row for each unique index, so a small file can ask for more
-//! instructions than a machine has memory for. The parts are therefore counted from the plan before the first one is
-//! written. Each is about an instruction.
+//! few bytes, and for each unique index REPLACE writes the removal of a row and an upsert the update of one, so a small
+//! file can ask for more instructions than a machine has memory for. The parts are therefore counted from the plan
+//! before the first one is written. Each is about an instruction.
 
 use rattlebell__sqlite_schema::{BoundIndex, BoundTable, RowProgramId, UniqueKey};
 
 use crate::error::{PlanError, PlanErrorKind};
-use crate::plan::change::{ChangePlan, DeletePlan, InsertPlan, InsertWork, RowChecks};
+use crate::plan::change::{
+    ChangePlan, DeletePlan, InsertPlan, InsertWork, KeyConflict, RowChecks, RowUpdate, UpsertPlan,
+};
 use crate::plan::loops::LoopPlan;
 use crate::plan::row_program::{ChildKeyPlan, EffectsPlan, RowPrograms, StepPlan};
 use crate::plan::select::SelectPlan;
@@ -52,29 +54,29 @@ pub(crate) fn refuse_too_many_parts(parts: usize) -> Result<(), PlanError> {
 pub(crate) fn parts_of_all<'p>(
     changes: impl IntoIterator<Item = &'p ChangePlan>,
     row_programs: &'p RowPrograms,
-) -> usize {
+) -> Result<usize, PlanError> {
     let steps = row_programs.programs.iter().flatten().flat_map(|program| &program.steps);
     let set_off = steps.filter_map(|step| match step {
         StepPlan::Change(change) => Some(change),
         StepPlan::Query(_) | StepPlan::Nothing => None,
     });
-    sum(changes.into_iter().chain(set_off).map(|change| change_parts(change, row_programs)))
+    try_sum(changes.into_iter().chain(set_off).map(|change| change_parts(change, row_programs)))
 }
 
 /// The parts of one change, with what it writes for the sake of keys and programs. A program itself is written once,
 /// however many changes set it off.
-fn change_parts(change: &ChangePlan, row_programs: &RowPrograms) -> usize {
-    let row = row_parts(change.target());
+fn change_parts(change: &ChangePlan, row_programs: &RowPrograms) -> Result<usize, PlanError> {
+    let row = change.target().map_or(0, |table| row_parts(table));
     let (repeats, set_off) = match change {
         ChangePlan::Insert(insert) => return insert_parts(insert, row_programs),
-        ChangePlan::Update(update) => {
-            let effects = effects_parts(&update.effects, 2, row_programs);
-            (2, effects.saturating_add(replacing_parts(row, &update.checks, row_programs)))
+        ChangePlan::PassingInsert(insert) => {
+            return Ok(insert.columns.len().saturating_add(effects_parts(&insert.effects, 1, row_programs)));
         }
+        ChangePlan::Update(update) => (0, update_parts(row, &update.update, row_programs)),
         ChangePlan::Delete(DeletePlan::Clear { .. }) => (0, 0),
         ChangePlan::Delete(DeletePlan::Rows { effects, .. }) => (1, effects_parts(effects, 1, row_programs)),
     };
-    written_parts(row, repeats, set_off)
+    Ok(written_parts(row, repeats, set_off))
 }
 
 /// The parts of a change that writes a row with its entries `repeats` times, and `set_off` for what the rows set off.
@@ -84,7 +86,7 @@ fn written_parts(row: usize, repeats: usize, set_off: usize) -> usize {
 }
 
 /// The parts of an INSERT, as `change_parts` counts them.
-fn insert_parts(insert: &InsertPlan, row_programs: &RowPrograms) -> usize {
+fn insert_parts(insert: &InsertPlan, row_programs: &RowPrograms) -> Result<usize, PlanError> {
     let row = row_parts(&insert.target);
     let (repeats, set_off) = match &insert.work {
         // The cursors on the source, whose trees are as many and of the same shape.
@@ -92,20 +94,43 @@ fn insert_parts(insert: &InsertPlan, row_programs: &RowPrograms) -> usize {
         InsertWork::Rows { copy_if_empty, rows } => {
             let copy = if copy_if_empty.is_some() { 2 } else { 0 };
             let effects = effects_parts(&rows.effects, 1, row_programs);
-            (copy + 1, effects.saturating_add(replacing_parts(row, &rows.checks, row_programs)))
+            let replacing = replacing_parts(row, &rows.checks, row_programs);
+            let upserts = try_sum(rows.updating_steps().map(|position| {
+                let upsert = rows.upsert(position).ok_or(PlanErrorKind::Inconsistent)?;
+                Ok(upsert_parts(row, upsert, row_programs))
+            }))?;
+            (copy + 1, effects.saturating_add(replacing).saturating_add(upserts))
         }
     };
-    written_parts(row, repeats, set_off)
+    Ok(written_parts(row, repeats, set_off))
+}
+
+/// The parts of an update of a row, whose old and new entries it writes, without the cursors that it needs.
+fn update_parts(row: usize, update: &RowUpdate, row_programs: &RowPrograms) -> usize {
+    let effects = effects_parts(&update.effects, 2, row_programs);
+    let replacing = replacing_parts(row, &update.checks, row_programs);
+    row.saturating_mul(2).saturating_add(effects).saturating_add(replacing)
+}
+
+/// The parts of the update of an upsert, which stands wherever its clause applies, with the expressions of the
+/// statement in it.
+fn upsert_parts(row: usize, upsert: &UpsertPlan, row_programs: &RowPrograms) -> usize {
+    let computed = sum(upsert.expressions().map(expression_parts));
+    update_parts(row, &upsert.update, row_programs).saturating_add(computed)
 }
 
 /// The parts of the rows that VACUUM copies, which set off no program.
-pub(crate) fn parts_of_copies(tables: &[CopiedTablePlan]) -> usize {
+pub(crate) fn parts_of_copies(tables: &[CopiedTablePlan]) -> Result<usize, PlanError> {
     let row_programs = RowPrograms::default();
-    sum(tables.iter().map(|table| insert_parts(&table.insert, &row_programs)))
+    try_sum(tables.iter().map(|table| insert_parts(&table.insert, &row_programs)))
 }
 
 /// The parts of every removal that REPLACE can ask for, each of a row with its entries.
-fn replacing_parts(row: usize, checks: &RowChecks, row_programs: &RowPrograms) -> usize {
+fn replacing_parts<Conflict: Copy + Into<KeyConflict>>(
+    row: usize,
+    checks: &RowChecks<Conflict>,
+    row_programs: &RowPrograms,
+) -> usize {
     let removal = row.saturating_add(effects_parts(&checks.replaced, 1, row_programs));
     checks.replacing_steps().count().saturating_mul(removal)
 }
@@ -170,4 +195,9 @@ fn expression_parts(expression: &PlannedExpression) -> usize {
 
 fn sum(parts: impl Iterator<Item = usize>) -> usize {
     parts.fold(0, usize::saturating_add)
+}
+
+/// The sum of parts that are found only where the plan does not contradict itself.
+fn try_sum(mut parts: impl Iterator<Item = Result<usize, PlanError>>) -> Result<usize, PlanError> {
+    parts.try_fold(0, |total: usize, own| Ok(total.saturating_add(own?)))
 }

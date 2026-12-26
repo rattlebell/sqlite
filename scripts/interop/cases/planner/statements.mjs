@@ -14,10 +14,20 @@ const compareQuery = async (session, statement) =>
   return { isTaken: isTaken, differences: differences, isLast: false };
 };
 
+// sqlite3 plans the query of an INSERT before it looks at the clauses behind it, and the package plans nothing before
+// every name of the statement is bound. So of an INDEXED BY that does not serve and a faulty clause it reports the other
+// one.
+const adaptFailure = (sqliteFailure, packageFailure) =>
+{
+  const isOtherFault = sqliteFailure.message === 'no query solution' && packageFailure?.stage === 'preparing';
+
+  return isOtherFault ? packageFailure : sqliteFailure;
+};
+
 // The rows of the table are compared behind the change.
 const compareChange = async (session, statement, table) =>
 {
-  const changed = await compareStatement(session, statement);
+  const changed = await compareStatement(session, statement, { adaptFailure: adaptFailure });
   const read = await compareStatement(session, readTable(table));
   const canBeRandom = canGiveRandomRowid(table, read.rows);
 

@@ -7,8 +7,8 @@ mod keys;
 pub(crate) mod programs;
 
 use rattlebell__sqlite_format::Value;
-use rattlebell__sqlite_schema::{ColumnIndex, RowField, RowProgramId};
-use rattlebell__sqlite_vm::{Instruction, Label, Register, RegisterRange};
+use rattlebell__sqlite_schema::{ColumnIndex, RowField, RowProgramId, Table};
+use rattlebell__sqlite_vm::{Affinity, Instruction, Label, Register, RegisterRange};
 
 use crate::error::{PlanError, PlanErrorKind};
 use crate::plan::row_program::EffectsPlan;
@@ -16,7 +16,7 @@ use crate::write::change::checks::NewRow;
 use crate::write::change::target::OpenedTable;
 use crate::write::routine::RoutineWriter;
 use crate::write::row_key::RowKeyValues;
-use crate::write::scope::RowImages;
+use crate::write::scope::{RowImages, RowRegisters};
 
 /// Both sides of a change in the registers that its programs take them from. What no program and no key reads is not
 /// there.
@@ -38,6 +38,25 @@ pub(crate) enum ChangeSide {
     New,
 }
 
+impl ChangeImages {
+    fn within(arguments: RegisterRange, column_count: usize) -> Result<ChangeImages, PlanError> {
+        let images = RowImages::within(arguments, column_count)?;
+        Ok(ChangeImages { arguments, images, place: RowImages::place_behind(arguments, column_count)? })
+    }
+
+    /// Where the new row goes, for one whose values can be written there at once.
+    pub(crate) fn new_registers(&self) -> Result<RowRegisters, PlanError> {
+        self.images.new.registers()
+    }
+
+    /// The values of the new row that the record of its table holds as integers where it can.
+    pub(crate) fn stored_reals(&self, table: &Table) -> Result<Vec<Register>, PlanError> {
+        let columns = table.columns.iter().enumerate();
+        let reals = columns.filter(|(_, column)| column.is_stored() && column.affinity == Affinity::Real);
+        reals.map(|(place, _)| self.images.new.field(RowField::Column(ColumnIndex::new(place)))).collect()
+    }
+}
+
 impl RoutineWriter<'_> {
     /// Registers for both sides of a change, or `None` where nothing asks for them.
     pub(crate) fn change_images(
@@ -49,8 +68,18 @@ impl RoutineWriter<'_> {
             return Ok(None);
         }
         let arguments = self.code.registers(RowImages::size_with_place(column_count));
-        let images = RowImages::within(arguments, column_count)?;
-        Ok(Some(ChangeImages { arguments, images, place: RowImages::place_behind(arguments, column_count)? }))
+        ChangeImages::within(arguments, column_count).map(Some)
+    }
+
+    /// Both sides once more, as they stand in their registers right now.
+    pub(crate) fn copy_images(
+        &mut self,
+        images: &ChangeImages,
+        column_count: usize,
+    ) -> Result<ChangeImages, PlanError> {
+        let arguments = self.code.registers(images.arguments.len());
+        self.code.push(Instruction::Copy { from: images.arguments, into: arguments });
+        ChangeImages::within(arguments, column_count)
     }
 
     /// Reads what is asked for of the row that the cursor on the rows stands on.
@@ -61,6 +90,12 @@ impl RoutineWriter<'_> {
         target: &OpenedTable,
         key: RowKeyValues,
     ) -> Result<(), PlanError> {
+        // SQLite asks each trigger here which columns it reads, before it runs one, and so comes to their faults in the
+        // order of the triggers of the table. `sqlite3TriggerColmask`.
+        for trigger in effects.trigger_programs() {
+            self.statement.definitions.faults.note_set_off(trigger);
+        }
+
         let old = &images.images.old;
         if let RowKeyValues::Rowid(from) = key {
             self.code.push(Instruction::Copy { from: from.into(), into: old.field(RowField::Rowid)?.into() });
@@ -87,6 +122,21 @@ impl RoutineWriter<'_> {
         Ok(())
     }
 
+    /// Keeps the row for RETURNING, and runs the triggers behind the change. `stored_reals` are those of a new row by
+    /// `ChangeImages::stored_reals`, where the statement converts the row for a table.
+    pub(crate) fn run_triggers_after(
+        &mut self,
+        effects: &EffectsPlan,
+        images: &ChangeImages,
+        stored_reals: &[Register],
+        if_ignored: Label,
+    ) -> Result<(), PlanError> {
+        if let Some(values) = &effects.returning {
+            self.keep_returned_row(values, images.images, stored_reals)?;
+        }
+        self.run_programs(effects.after(), images, if_ignored)
+    }
+
     /// Runs programs over a change. `RAISE(IGNORE)` in one of them goes on at `if_ignored`.
     pub(crate) fn run_programs(
         &mut self,
@@ -95,6 +145,7 @@ impl RoutineWriter<'_> {
         if_ignored: Label,
     ) -> Result<(), PlanError> {
         for program in programs {
+            self.statement.definitions.faults.note_set_off(program);
             let call = self.statement.program_calls.call(program)?;
             if let Some(place) = call.place {
                 self.code.push(Instruction::Load { value: Value::Integer(place), into: images.place.into() });

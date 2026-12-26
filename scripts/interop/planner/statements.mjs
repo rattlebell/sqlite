@@ -1,11 +1,13 @@
-import { maybe, repeatByWeight } from '../random.mjs';
+import { isPicked, maybe, repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 import { collations } from '../values.mjs';
 import { writeAggregate } from './aggregates.mjs';
 import { writeCondition, writeSearched } from './conditions.mjs';
 import { takeFault, writeDirection, writeExpression, writeLiteral, writeRow } from './expressions.mjs';
+import { buildScope, buildSource, mergeScopes, writeSource } from './scopes.mjs';
 import { writeAlternative } from './sql-parts.mjs';
 import { collate, writeStoredValue } from './tables.mjs';
+import { writeUpserts } from './upserts.mjs';
 
 // Statements made from a seed over a table of tables.mjs. A clause is a function that gets the random numbers and the
 // query so far, and gives its text, or an empty one. A query is { scope, given, terms, results, isGathered }: scope is
@@ -32,14 +34,6 @@ const buildResults = (random, scope) =>
   }
 
   return Array.from({ length: 1 + random.pickBelow(MOST_RESULTS) }, (_, i) => buildResult(random, scope, i + 1));
-};
-
-// The table as a statement reads it, at times with the index that it asks for.
-export const writeSource = (random, { table, indexes }) =>
-{
-  const hints = [' NOT INDEXED', ...indexes.map((name) => ` INDEXED BY ${name}`)];
-
-  return `${table}${random.pickBelow(8) === 0 ? random.pickFrom(hints) : ''}`;
 };
 
 const writeFrom = (random, scope) =>
@@ -242,21 +236,6 @@ const statementKinds = [
 
 const weightedKinds = repeatByWeight(statementKinds);
 
-// The scope of expressions.mjs, with what the trees of the table are ordered by, the names of its indexes, and the
-// filters of those.
-export const buildScope = (table, encoding) =>
-{
-  return {
-    table: table.name,
-    columns: table.columns.map((column) => column.name),
-    searched: [...table.keys, ...table.indexes.flatMap((index) => index.values)],
-    indexes: table.indexes.map((index) => index.name),
-    filters: table.indexes.flatMap((index) => (index.filter === null ? [] : [index.filter])),
-    encoding: encoding,
-    statement: { hasFault: false },
-  };
-};
-
 // A statement over the table, with one character for each of its bytes.
 export const buildStatement = (random, table, encoding) =>
 {
@@ -337,35 +316,74 @@ const writeInsert = (random, target) =>
   const columns = pickGivenColumns(random, table);
   const names = `(${columns.map((column) => column.name).join(', ')})`;
   const writeRows = random.pickFrom([writeInsertedRows, writeInsertedRows, writeInsertedQuery]);
+  const rows = writeRows(random, target, columns);
 
-  return `${into}${names}${writeRows(random, target, columns)}`;
+  return `${into}${names}${rows}${maybe(random, 2, () => writeUpsertsOf(random, target))}`;
+};
+
+const writeUpsertsOf = (random, target) =>
+{
+  const { scope, table } = target;
+  // A name alone means the row in the table.
+  const excluded = scope.columns.map((name) => `excluded.${name}`);
+  const updated = { scope: { ...scope, columns: [...scope.columns, ...excluded] }, table: table };
+
+  return writeUpserts(random, {
+    targets: table.conflictTargets,
+    writeAssignments: () => writeAssignments(random, updated),
+    writeFilter: () => writeWhere(random, updated),
+  });
 };
 
 const writeAssignedValue = (random, target, column) =>
 {
-  const { scope } = target;
+  const { scope, table } = target;
+  // The columns of the table stand first in the scope, whatever stands in front of their names.
+  const old = scope.columns[table.columns.indexOf(column)];
 
   return random.pickFrom([
     () => writeRowValue(random, target, column),
-    () => `${column.name} + ${random.pickBelow(5) - 2}`,
+    () => `${old} + ${random.pickBelow(5) - 2}`,
     () => random.pickFrom(scope.columns),
     ...(column.isRowid ? [] : [() => writeExpression(random, scope, 2)]),
   ])();
 };
 
-const writeUpdate = (random, target) =>
+const writeAssignments = (random, target) =>
 {
-  const { scope, table } = target;
-  const columns = table.columns.filter((column) => !column.isGenerated);
-  const assignments = Array.from({ length: 1 + random.pickBelow(3) }, () =>
+  const columns = target.table.columns.filter((column) => !column.isGenerated);
+
+  return Array.from({ length: 1 + random.pickBelow(3) }, () =>
   {
     const column = random.pickFrom(columns);
 
     return `${column.name} = ${writeAssignedValue(random, target, column)}`;
-  });
+  }).join(', ');
+};
+
+const writeUpdate = (random, target) =>
+{
+  const { scope } = target;
+  const assignments = writeAssignments(random, target);
   const where = writeWhere(random, { scope: scope });
 
-  return `UPDATE${writeAlternative(random, 2)} ${writeSource(random, scope)} SET ${assignments.join(', ')}${where}`;
+  return `UPDATE${writeAlternative(random, 2)} ${writeSource(random, scope)} SET ${assignments}${where}`;
+};
+
+// The table joined to itself, most often by a value of each, so that a row can meet none, one, or several.
+const writeUpdateFrom = (random, { scope, table }) =>
+{
+  const [updated, joined] = ['s1', 's2'].map((alias) =>
+    buildSource(random, { table: table, alias: alias, encoding: scope.encoding, statement: scope.statement }));
+  const both = mergeScopes(random, [updated.scope, joined.scope]);
+  const assignments = writeAssignments(random, { scope: both, table: table });
+  const sides = [joined, updated].map((source) => writeSearched(random, source.scope));
+  const operator = random.pickFrom(['=', '=', '=', 'IS', '<']);
+  const link = random.pickBelow(6) === 0 ? '1' : `${sides[0]} ${operator} ${sides[1]}`;
+  const rest = maybe(random, 2, () => ` AND ${writeCondition(random, { scope: both })}`);
+  const update = `UPDATE${writeAlternative(random, 2)} ${updated.written}`;
+
+  return `${update} SET ${assignments} FROM ${joined.written} WHERE ${link}${rest}`;
 };
 
 const writeDelete = (random, { scope }) =>
@@ -376,12 +394,20 @@ const writeDelete = (random, { scope }) =>
   return `DELETE${writeFrom(random, scope)}${where}`;
 };
 
-const changeKinds = [writeInsert, writeInsert, writeInsert, writeUpdate, writeUpdate, writeDelete];
+const changeKinds = [writeInsert, writeInsert, writeInsert, writeUpdate, writeUpdate, writeUpdateFrom, writeDelete];
+
+const buildReturned = (random, scope) =>
+{
+  return isPicked(random, 3) ? [{ expression: '*', name: null }] : buildResults(random, scope);
+};
 
 // A statement that changes the table.
 export const buildChange = (random, table, encoding) =>
 {
-  const target = { scope: buildScope(table, encoding), table: table };
+  const scope = buildScope(table, encoding);
+  const change = random.pickFrom(changeKinds)(random, { scope: scope, table: table });
+  const returned = isPicked(random, 3) ? buildReturned(random, scope) : [];
+  const returning = returned.length === 0 ? '' : ` RETURNING ${returned.map(writeResult).join(', ')}`;
 
-  return encodeStatement(random.pickFrom(changeKinds)(random, target));
+  return encodeStatement(`${change}${returning}`);
 };

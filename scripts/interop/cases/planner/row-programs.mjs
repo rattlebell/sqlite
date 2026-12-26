@@ -1,17 +1,8 @@
-import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
+import { LOG, clauses, createChangeCases, noteBy } from '../../planner/change-topics.mjs';
 import { FAILING } from '../../planner/sql-parts.mjs';
 
 // What the change of a row sets off, on both sides: triggers, and foreign keys with their actions. The rows of each
 // table are compared behind each change.
-
-const LOG = 'CREATE TABLE log(id INTEGER PRIMARY KEY, what, a, b, c)';
-
-// A trigger that notes its name and three values.
-const noteBy = (name, event, values, table = 't') =>
-{
-  return `CREATE TRIGGER ${name} ${event} ON ${table} BEGIN
-    INSERT INTO log(what, a, b, c) VALUES ('${name}', ${values}); END`;
-};
 
 const triggerTopics = [
   {

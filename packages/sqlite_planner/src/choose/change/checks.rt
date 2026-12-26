@@ -3,14 +3,16 @@
 //! The checks of a new row, in the order of `sqlite3GenerateConstraintChecks` in `insert.c`, and with the clause that
 //! counts for each.
 
-use rattlebell__sqlite_schema::{BoundIndex, BoundTable, ChangedColumns, ColumnIndex, IndexPosition, RowEffects};
+use rattlebell__sqlite_schema::{
+    BoundIndex, BoundTable, ChangedColumns, ColumnIndex, Index, IndexPosition, RowEffects,
+};
 use rattlebell__sqlite_syntax::ConflictAction;
 use rattlebell__sqlite_vm::{ConflictClause, ConflictResolution};
 
 use crate::choose::change::effects::RowChange;
 use crate::choose::Chooser;
 use crate::error::PlanError;
-use crate::plan::change::{CheckPosition, NullAction, RowCheck, RowChecks};
+use crate::plan::change::{CheckPosition, KeyConflict, NullAction, RowCheck, RowChecks};
 
 /// What the checks of a new row rest on.
 pub(crate) struct CheckedRow<'q> {
@@ -39,8 +41,30 @@ impl CheckedRow<'_> {
     }
 }
 
+/// The order in which the keys of a new row are looked for.
+pub(crate) struct KeyOrder {
+    /// The indexes of the table.
+    pub(crate) indexes: Vec<IndexPosition>,
+    /// How many of them come before the rowid.
+    pub(crate) before_rowid: usize,
+}
+
+impl KeyOrder {
+    /// That of the table, where no clause of the statement has a say in it.
+    pub(crate) fn of_table(table: &BoundTable) -> KeyOrder {
+        KeyOrder { indexes: (0..table.indexes.len()).map(IndexPosition::new).collect(), before_rowid: 0 }
+    }
+}
+
 impl Chooser<'_> {
-    pub(crate) fn row_checks(&mut self, row: &CheckedRow<'_>) -> Result<RowChecks, PlanError> {
+    /// `conflict_over` gives what happens where another row has the key of an index, or the rowid where there is none,
+    /// from what the constraint and the clause behind OR ask for.
+    pub(crate) fn row_checks<Conflict: Copy + Into<KeyConflict>>(
+        &mut self,
+        row: &CheckedRow<'_>,
+        order: &KeyOrder,
+        conflict_over: impl Fn(Option<&Index>, ConflictResolution) -> Conflict,
+    ) -> Result<RowChecks<Conflict>, PlanError> {
         let replaced = self.effects(row.replaced, row.table.columns.len(), RowChange::Delete)?;
         let mut steps = Vec::new();
         if row.has_generated_columns() {
@@ -58,25 +82,35 @@ impl Chooser<'_> {
             steps.push(RowCheck::Condition { check, if_broken: resolution_of(row.action(None)) });
         }
 
-        let rowid = rowid_check(row);
+        let own_rowid = own_rowid_conflict(row);
+        let rowid = own_rowid.map(|own| conflict_over(None, own));
+        let rowid_conflict: Option<KeyConflict> = rowid.map(Into::into);
+        if matches!(rowid_conflict, Some(KeyConflict::Update(_))) && !std::mem::replace(&mut is_converted, true) {
+            // An update by the rowid reads the converted values too.
+            steps.push(RowCheck::Convert);
+        }
         // Where only the rowid replaces rows, the other constraints can still refuse the row, so they come first.
         // `ipkTop`.
-        let (first, last) = match rowid {
-            Some(ConflictResolution::Replace) if row.conflict != Some(ConflictAction::Replace) => (None, rowid),
-            _ => (rowid, None),
+        let is_rowid_last = rowid_conflict == Some(ConflictResolution::Replace.into())
+            && row.conflict != Some(ConflictAction::Replace);
+        let before_rowid = if is_rowid_last { order.indexes.len() } else { order.before_rowid };
+        let (before, behind) = order.indexes.split_at(before_rowid.min(order.indexes.len()));
+        let mut add_entries = |indexes: &[IndexPosition], steps: &mut Vec<RowCheck<Conflict>>| {
+            for index in indexes.iter().copied() {
+                let Some(bound) = row.table.indexes.get(index.position()) else { continue };
+                if row.changes.is_some_and(|changes| !changes.touches(row.table, bound)) {
+                    continue;
+                }
+                if !std::mem::replace(&mut is_converted, true) {
+                    steps.push(RowCheck::Convert);
+                }
+                let if_taken = entry_check(row, bound, &conflict_over, replaced.is_empty());
+                steps.push(RowCheck::Entry { index, if_taken });
+            }
         };
-        steps.extend(first.map(|if_taken| RowCheck::Rowid { if_taken }));
-        for (place, bound) in row.table.indexes.iter().enumerate() {
-            if row.changes.is_some_and(|changes| !changes.touches(row.table, bound)) {
-                continue;
-            }
-            if !std::mem::replace(&mut is_converted, true) {
-                steps.push(RowCheck::Convert);
-            }
-            let if_taken = entry_check(row, bound, replaced.is_empty());
-            steps.push(RowCheck::Entry { index: IndexPosition::new(place), if_taken });
-        }
-        steps.extend(last.map(|if_taken| RowCheck::Rowid { if_taken }));
+        add_entries(before, &mut steps);
+        steps.extend(rowid.map(|if_taken| RowCheck::Rowid { if_taken }));
+        add_entries(behind, &mut steps);
         if !is_converted {
             steps.push(RowCheck::Convert);
         }
@@ -98,7 +132,7 @@ impl Chooser<'_> {
 
 /// The NOT NULL constraints. Those of generated columns come last, and behind them stands a second look at each column
 /// that a DEFAULT was put in, which can be NULL too.
-fn add_null_checks(row: &CheckedRow<'_>, steps: &mut Vec<RowCheck>) {
+fn add_null_checks<Conflict: Copy>(row: &CheckedRow<'_>, steps: &mut Vec<RowCheck<Conflict>>) {
     let table = row.table;
     let mut second_look = Vec::new();
     let mut has_default = false;
@@ -137,8 +171,8 @@ fn add_null_checks(row: &CheckedRow<'_>, steps: &mut Vec<RowCheck>) {
     }
 }
 
-/// What happens where another row has the rowid, or `None` where none can.
-fn rowid_check(row: &CheckedRow<'_>) -> Option<ConflictResolution> {
+/// What the constraint of the rowid asks for where another row has it, or `None` where none can.
+fn own_rowid_conflict(row: &CheckedRow<'_>) -> Option<ConflictResolution> {
     let table = &row.table.table;
     let can_be_taken = table.has_rowid() && row.has_new_key;
     can_be_taken.then(|| resolution_of(row.action(table.rowid_conflict())))
@@ -146,22 +180,28 @@ fn rowid_check(row: &CheckedRow<'_>) -> Option<ConflictResolution> {
 
 /// What happens where another row has the key of the new entry of an index, or `None` where that is of no account.
 /// `goes_alone` is whether a row that goes because of REPLACE sets nothing off.
-fn entry_check(row: &CheckedRow<'_>, bound: &BoundIndex, goes_alone: bool) -> Option<ConflictResolution> {
+fn entry_check<Conflict: Copy + Into<KeyConflict>>(
+    row: &CheckedRow<'_>,
+    bound: &BoundIndex,
+    conflict_over: impl Fn(Option<&Index>, ConflictResolution) -> Conflict,
+    goes_alone: bool,
+) -> Option<Conflict> {
     let uniqueness = bound.index.uniqueness?;
-    let resolution = resolution_of(row.action(uniqueness.conflict));
+    let conflict = conflict_over(Some(&bound.index), resolution_of(row.action(uniqueness.conflict)));
     if row.table.table.is_own_tree(&bound.index) {
         let is_only_index = row.table.indexes.len() == 1;
         // The new entry takes the place of an equal one, so nobody has to look for that.
-        let is_replaced_unseen = is_only_index && goes_alone && resolution == ConflictResolution::Replace;
+        let is_replaced_unseen =
+            is_only_index && goes_alone && conflict.into() == ConflictResolution::Replace.into();
         if !row.has_new_key || is_replaced_unseen {
             return None;
         }
     }
-    Some(resolution)
+    Some(conflict)
 }
 
 /// What an action does with a row that breaks a constraint.
-fn resolution_of(action: ConflictAction) -> ConflictResolution {
+pub(crate) fn resolution_of(action: ConflictAction) -> ConflictResolution {
     match action {
         ConflictAction::Rollback => ConflictResolution::Fail(ConflictClause::Rollback),
         ConflictAction::Abort => ConflictResolution::Fail(ConflictClause::Abort),

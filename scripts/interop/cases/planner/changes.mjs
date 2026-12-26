@@ -1,10 +1,9 @@
-import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
+import { clauses, createChangeCases, restore, setUp } from '../../planner/change-topics.mjs';
 import { MANY_ROWS } from '../../planner/sql-parts.mjs';
 
 // INSERT, UPDATE, and DELETE over one table, on both sides, with the rows of the table behind each change.
 
-// A table with what fills it, the columns of an INSERT, sound rows, and rows that break one or two constraints each,
-// by the name of what they break. base holds the same rows, so that each statement finds the table as the one before.
+// A shape of a table with sound rows, and rows that break one or two constraints each, by the name of what they break.
 const shapes = {
   rowid: {
     creation: [
@@ -125,20 +124,6 @@ const shapes = {
       'a CHECK': '(6, 6, 6, 0, 6, 6, 6, 6)',
     },
   },
-};
-
-const setUp = ({ creation, columns, filling }) =>
-{
-  return [
-    ...creation,
-    `INSERT INTO t(${columns}) VALUES ${filling.join(', ')}`,
-    `CREATE TABLE base AS SELECT ${columns} FROM t`,
-  ];
-};
-
-const restore = ({ columns }) =>
-{
-  return ['DELETE FROM t', `INSERT INTO t(${columns}) SELECT * FROM base`];
 };
 
 // Each broken row alone, and behind a sound one and before another, under each clause.
@@ -367,6 +352,16 @@ const topics = [
 
       return ["UPDATE t SET d = d || 'x'", 'DELETE FROM t'].map((change) => `${change} WHERE ${condition}`);
     }),
+  },
+  {
+    // The test is gone from WHERE, but the column still counts for whether the entries of an index are enough.
+    name: 'a NOT NULL column that a NULL test alone names',
+    setup: [
+      'CREATE TABLE t(a, b NOT NULL, c, PRIMARY KEY (c)) WITHOUT ROWID', 'CREATE INDEX i ON t(a)',
+      'INSERT INTO t VALUES (3, 1, 1), (2, 2, 2), (1, 3, 3)',
+    ],
+    statements: ['+a > 1', '+a > 1 AND b IS NOT NULL', '+a > 2 OR b IS NULL'].flatMap((filter) =>
+      ['UPDATE t SET b = b + 1', 'DELETE FROM t'].map((change) => `${change} WHERE ${filter} RETURNING c`)),
   },
   {
     name: 'the rows of a query',

@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+//! An INSERT into a view or into a virtual table. The parts of `sqlite3Insert` in `insert.c` for these.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{BoundVirtualTable, ColumnIndex};
+use rattlebell__sqlite_vm::{Affinity, ConflictResolution, Instruction, Register, VirtualChange};
+
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::change::{NewRowid, PassingInsertPlan, RowReceiver};
+use crate::write::change::insert::GivenRow;
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::RowRegisters;
+
+impl RoutineWriter<'_> {
+    pub(crate) fn write_passing_insert(&mut self, insert: &PassingInsertPlan) -> Result<(), PlanError> {
+        self.for_given_rows(&insert.source, |_| Ok(()), |writer, (), given| match &insert.receiver {
+            RowReceiver::Triggers { real_columns } => writer.run_instead(insert, real_columns, given),
+            RowReceiver::VirtualTable { table, resolution } => {
+                writer.insert_into_virtual_table(insert, table, *resolution, given)
+            }
+        })
+    }
+
+    /// Runs the INSTEAD OF triggers of a view over a new row, which counts as no change. Nothing converts its values,
+    /// but a trigger reads an integer in one of `real_columns` as a real. `TK_TRIGGER` in `expr.c`.
+    fn run_instead(
+        &mut self,
+        insert: &PassingInsertPlan,
+        real_columns: &[ColumnIndex],
+        given: GivenRow,
+    ) -> Result<(), PlanError> {
+        let (effects, column_count) = (&insert.effects, insert.columns.len());
+        let images = self.change_images(effects, column_count)?.ok_or(PlanErrorKind::Inconsistent)?;
+        let new = images.new_registers()?;
+        self.write_given_columns(insert, &new, given)?;
+        self.write_shown_rowid(&insert.rowid, given, new.rowid.ok_or(PlanErrorKind::Inconsistent)?)?;
+        // RETURNING reads the integer.
+        let read = if real_columns.is_empty() { images } else { self.copy_images(&images, column_count)? };
+        for column in real_columns {
+            self.code.push(Instruction::IntegerToReal { register: read.new_registers()?.column(*column)? });
+        }
+        self.run_programs(effects.before(), &read, given.next_row)?;
+        self.run_triggers_after(effects, &images, &[], given.next_row)
+    }
+
+    fn insert_into_virtual_table(
+        &mut self,
+        insert: &PassingInsertPlan,
+        table: &BoundVirtualTable,
+        resolution: ConflictResolution,
+        given: GivenRow,
+    ) -> Result<(), PlanError> {
+        let columns = self.code.registers(insert.columns.len());
+        self.write_given_columns(insert, &RowRegisters::in_order(None, columns), given)?;
+        // RETURNING runs before the table has the row, the only trigger that there is.
+        if let Some(images) = self.change_images(&insert.effects, columns.len())? {
+            let new = images.new_registers()?;
+            self.write_shown_rowid(&insert.rowid, given, new.rowid.ok_or(PlanErrorKind::Inconsistent)?)?;
+            self.code.push(Instruction::Copy { from: columns, into: new.stored });
+            let declared = table.declared.table();
+            let affinities: Vec<Affinity> = declared.columns.iter().map(|column| column.affinity).collect();
+            self.code.push(Instruction::ApplyAffinity { registers: new.stored, affinities });
+            self.run_triggers_after(&insert.effects, &images, &images.stored_reals(declared)?, given.next_row)?;
+        }
+        let rowid = self.code.register();
+        self.write_passed_rowid(&insert.rowid, given, rowid)?;
+        let table = self.code.virtual_table(table.declared.handle().clone());
+        let change = VirtualChange::Insert { rowid, columns };
+        self.code.push(Instruction::VirtualUpdate { table, change, resolution, is_last_rowid: true });
+        Ok(())
+    }
+
+    fn write_given_columns(
+        &mut self,
+        insert: &PassingInsertPlan,
+        registers: &RowRegisters,
+        given: GivenRow,
+    ) -> Result<(), PlanError> {
+        self.write_new_values(&insert.columns, registers, |writer, place, _, into| {
+            writer.copy_value(given.values, *place, into)
+        })
+    }
+
+    /// Writes the rowid that a virtual table is asked for: an integer, or NULL where it is to choose one.
+    fn write_passed_rowid(
+        &mut self,
+        rowid: &NewRowid,
+        given: GivenRow,
+        into: Register,
+    ) -> Result<(), PlanError> {
+        if !self.write_given_rowid(rowid, given, into)? {
+            self.code.push(Instruction::Load { value: Value::Null, into: into.into() });
+            return Ok(());
+        }
+        let done = self.code.label();
+        self.jump_if_null(into, done);
+        self.code.push(Instruction::RequireInteger { register: into, otherwise: None });
+        self.code.place(done);
+        Ok(())
+    }
+}
