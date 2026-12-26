@@ -96,6 +96,10 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Instruction::DropTree` and `Instruction::RequireNoOther` pass over a running statement that names no database and no
     virtual table and has no `Instruction::Transaction`, such as a `VALUES (1), (2)` that stands on its first row. It was
     `VmError::Locked`.
+- follow the jumps of a program to tell whether it changes one row (#64)
+  - A program that inserts one row into a virtual table takes no savepoint in a transaction begun by hand, also where it
+    loads its constants behind its `Instruction::Halt` and jumps back from there. So a table that keeps rows in memory,
+    such as one of FTS5, does not write out each of them by itself any more.
 
 ## 0.2.0
 
