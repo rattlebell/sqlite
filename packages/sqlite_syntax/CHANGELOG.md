@@ -16,8 +16,10 @@ What changed for a user of `rattlebell__sqlite_syntax` in each release, the newe
     `ObjectKind`.
   - `PragmaValue::to_text` gives the value of a pragma as one text, without quotes and with its minus.
 - let a module declare its table by SQL (#68)
-  - `TextSource::ModuleDeclaration` reads the `CREATE TABLE` by which a module declares a virtual table: with no look at
-    the foreign keys and the UNIQUE constraints in it, and without generated columns.
+  - `TextSource::ModuleDeclaration` reads the `CREATE TABLE` by which a module declares a virtual table. It refuses
+    generated columns, and the tree holds no UNIQUE, no CHECK, and no foreign key, which do nothing there.
+  - `TokenKind::is_blank_or_comment` tells the tokens that say nothing to the grammar.
+  - `Direction` and the `SortDirection` of `sqlite_format` turn into each other by `From`.
 
 ### Performance
 

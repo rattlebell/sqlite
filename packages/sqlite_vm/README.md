@@ -136,13 +136,13 @@ name what the arguments hold, so `Display` and `Debug` print the `VmError` alone
 Virtual tables, with the traits of the [C interface](https://sqlite.org/vtab.html):
 
 - `Module` makes tables. `connect` gives a `ConnectedTable`: the `Table`, and a `TableDeclaration` with its columns, the
-  hidden ones among them. A module with fixed columns builds it of a `ColumnDeclaration` each. One whose columns come of
-  the arguments of the table writes a CREATE TABLE of them and has `HostStatement::read_declaration` read it, as
-  `sqlite3_declare_vtab` does. `creation` says whether `CREATE VIRTUAL TABLE` can make one, and so whether the module has
-  an eponymous table: `Never` and `Connects` have one, `Creates` with its `TableCreator` has none. A table-valued
-  function is an eponymous table whose arguments are the hidden columns. A constructor that fails without a text gives
-  `vtable constructor failed: ` with the name of the table, and one that hands on the failure of a program it ran keeps
-  the text of that.
+  hidden ones among them, and its primary key, a `KeyDeclaration`, which stands beside the rowid or in place of it. A
+  module with fixed columns builds it of a `ColumnDeclaration` each. One whose columns come of the arguments of the table
+  writes a CREATE TABLE of them and has `HostStatement::read_declaration` read it, as `sqlite3_declare_vtab` does.
+  `creation` says whether `CREATE VIRTUAL TABLE` can make one, and so whether the module has an eponymous table: `Never`
+  and `Connects` have one, `Creates` with its `TableCreator` has none. A table-valued function is an eponymous table whose
+  arguments are the hidden columns. A constructor that fails without a text gives `vtable constructor failed: ` with the
+  name of the table, and one that hands on the failure of a program it ran keeps the text of that.
 - `Table` answers the plan for a question, opens a `TableScan` for each cursor, and gives its `TableWriter` and its own
   form of a function, a `HostedFunction`, as `match` of FTS5 is one, where it has them. `rename`, `destroy`, and
   `check_integrity` do nothing unless a table that keeps something in the database says what.

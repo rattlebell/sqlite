@@ -36,7 +36,12 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     underscore.
 - let a module declare its table by SQL (#68)
   - `SqlCompiler` has the new method `read_declaration`, and so has `HostStatement`.
-  - `ColumnDeclaration` has the new field `is_not_null`, which `ColumnDeclaration::new` sets to `false`.
+  - `ColumnDeclaration` has the new fields `affinity` and `is_not_null`, which `ColumnDeclaration::new` sets to `None` and
+    `false`.
+  - `TableDeclaration::key` gives a `KeyDeclaration`, and `TableDeclaration::with_key` takes one in place of
+    `without_rowid`. For the columns at some places write
+    `with_key(KeyDeclaration::InsteadOfRowid(places.map(KeyTerm::new).collect()))`, and `key_instead_of_rowid` gives them
+    back.
 
 ### Features
 
@@ -95,6 +100,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     as `sqlite3_declare_vtab` does, for a module whose columns come of the arguments of the table.
   - `ColumnDeclaration::is_not_null` is a column that the module declares NOT NULL. Whoever plans a query may rest on
     it, and nobody checks what the module gives.
+  - `ColumnDeclaration::affinity` is the affinity of a column that its type does not tell, as that of an `ANY` in a
+    `STRICT` table.
+  - `KeyDeclaration` is the key of a table with a rowid too, and each `KeyTerm` in it has a collation and a direction.
 
 ### Fixes
 
