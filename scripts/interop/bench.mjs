@@ -11,7 +11,8 @@ export const NO_FILE = 'no such file';
 // The pages the pager keeps in memory unless a case names a limit: enough to hold every change until its commit.
 export const LARGE_CACHE = 500;
 
-const DATABASE_NAME = 'test.db';
+export const DATABASE_NAME = 'test.db';
+
 const SQLITE_ANSWER_END = '-- end of the answer';
 const SHOWN_LENGTH = 160;
 const SHOWN_BEFORE_DIFFERENCE = 40;

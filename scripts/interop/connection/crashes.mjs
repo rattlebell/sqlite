@@ -100,11 +100,10 @@ const loadTableRows = async (session) =>
   return askForRows(session, queries.toSorted());
 };
 
-// What load finds in the files as they are now. sqlite3 reads a copy, because a victim may keep them to itself.
+// What load finds in the database as sqlite3 reads it now, also beside a victim, and leaves again.
 const loadCommitted = async (session, load) =>
 {
-  await session.bench.copyDatabase('committed.db');
-  await openSqliteFile(session.sqlite, 'committed.db');
+  await openSqliteFile(session.sqlite, SQLITE_DATABASE);
   const rows = await load(session);
   await openSqliteFile(session.sqlite, ':memory:');
 
@@ -128,11 +127,12 @@ const expectRecovery = async (session, load, rowsBefore) =>
   expectNoDifferences(await findFileDifferences(session));
 };
 
-export const checkCrash = async (bench, { victim, isWalMode, layout }) =>
+// With isWatched, which needs WAL mode, a sqlite3 has the database open all along and reads on. Else the victim is the
+// only one, so that the next one finds what the kill left and has to recover it.
+export const checkCrash = async (bench, { victim, isWalMode, isWatched, layout }) =>
 {
   const session = await openSession(bench, 'connection');
   await startDatabase(session, { ...layout, isWalMode: isWalMode, setup: setup });
-  // A file in WAL mode has to be free for the package.
   await openSqliteFile(session.sqlite, ':memory:');
 
   const { program, run } = await victim.start(bench, layout);
@@ -146,12 +146,27 @@ export const checkCrash = async (bench, { victim, isWalMode, layout }) =>
   const fileBefore = await loadFile(bench.databasePath);
   const logSizeBefore = await loadFileSize(bench.walPath);
 
+  if (isWatched)
+  {
+    await openSqliteFile(session.sqlite, SQLITE_DATABASE);
+  }
+
   for (const statement of lost)
   {
     await run(statement);
   }
 
+  if (isWatched)
+  {
+    expectText(await loadRows(session), rowsBefore, 'the rows beside the transaction');
+  }
+
   await program.kill();
+
+  if (isWatched)
+  {
+    expectText(await loadRows(session), rowsBefore, 'the rows that the one beside the victim reads on');
+  }
 
   if (isWalMode)
   {

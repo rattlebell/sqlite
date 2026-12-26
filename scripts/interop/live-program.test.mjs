@@ -53,6 +53,38 @@ describe('startLiveProgram', () =>
     await echo.finish();
   });
 
+  it('yields the lines of a program that runs through its input, also up to a kill', async () =>
+  {
+    const whole = [];
+    const echo = startEcho('console.log(line)', []);
+
+    for await (const line of echo.runThrough('one\ntwo\n'))
+    {
+      whole.push(line);
+    }
+
+    assert.deepEqual(whole, ['one', 'two']);
+
+    const cut = [];
+    const endless = startEcho('console.log(line); setInterval(() => {}, 1000)', []);
+
+    for await (const line of endless.runThrough('one\n'))
+    {
+      cut.push(line);
+      endless.kill();
+    }
+
+    assert.deepEqual(cut, ['one']);
+  });
+
+  it('fails when no line comes in time', async () =>
+  {
+    const echo = startEcho('setInterval(() => {}, 1000)', [], 300);
+
+    await assert.rejects(echo.runThrough('one\n').next(), { message: 'echo gave no line in 0.3 seconds' });
+    await echo.kill();
+  });
+
   it('fails when no whole answer comes in time', async () =>
   {
     const echo = startEcho('console.log("half of an answer")', [], 300);
