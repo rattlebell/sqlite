@@ -26,6 +26,8 @@ const unneededValuePattern = new RegExp(
   'su',
 );
 
+export const isOfUnneededValue = (message) => unneededValuePattern.test(message);
+
 // What stands before an expression and behind one, where it is no part of a larger one. Not the = of an UPDATE, which
 // looks like a comparison, except right behind SET and one name.
 const expressionStarts = new Set([
@@ -328,7 +330,7 @@ const isUnseenFault = ({ schemaText, statement }, sqliteAnswer, packageAnswer) =
   const { message } = packageAnswer;
 
   return (
-    unneededValuePattern.test(message) ||
+    isOfUnneededValue(message) ||
     (message === raiseFault && isRaiseOfView(schemaText)) ||
     isCopyWithArguments(cutPlainTokens(statement), message)
   );
