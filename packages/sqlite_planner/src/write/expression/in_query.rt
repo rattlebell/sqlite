@@ -4,7 +4,7 @@
 //! `sqlite3CodeRhsOfIN` in `expr.c`.
 
 use rattlebell__sqlite_format::{SortDirection, Value};
-use rattlebell__sqlite_schema::{BoundCollation, BoundSubquery, ComparisonRule, QueryId};
+use rattlebell__sqlite_schema::{BoundSubquery, ComparisonRule, QueryId};
 use rattlebell__sqlite_vm::{
     Affinity, BloomFilterId, Comparison, Condition, Direction, EphemeralIndex, IndexSource, Instruction, Label,
     Register, RegisterComparison, RegisterRange, SeekBound, SubroutineId, TreeCursor,
@@ -16,14 +16,12 @@ use crate::plan::select::{QueryName, SelectBody, SelectPlan, StoredSet};
 use crate::plan::statement::PlannedExpression;
 use crate::write::expression::membership::Outcomes;
 use crate::write::expression::row_values;
-use crate::write::expression::subquery::{InnerQueryUse, WrittenQueries};
+use crate::write::expression::subquery::WrittenQueries;
 use crate::write::key::tree_of_entries;
+use crate::write::loops::direction_over;
 use crate::write::record::register_of;
 use crate::write::routine::RoutineWriter;
 use crate::write::select::RowDestination;
-
-/// How many bytes the Bloom filter of a set has. `sqlite3CodeRhsOfIN`.
-const SET_FILTER_BYTES: usize = 10_000;
 
 /// A set whose rows stand in an index of the routine.
 pub(crate) struct WrittenSet {
@@ -55,10 +53,18 @@ pub(crate) struct OpenSet {
     pub(crate) cursor: TreeCursor,
     /// For each value on the left side its column in an entry.
     pub(crate) columns: Vec<usize>,
-    /// Whether the first column goes down, so that NULL comes last. `IN_INDEX_INDEX_DESC` in `sqliteInt.h`.
-    pub(crate) is_falling: bool,
+    /// How the first column of the entries goes. Where it goes down, NULL comes last. `IN_INDEX_INDEX_DESC` in
+    /// `sqliteInt.h`.
+    pub(crate) direction: SortDirection,
     /// The Bloom filter that knows of most rows that they are not among these.
-    pub(crate) filter: Option<BloomFilterId>,
+    filter: Option<BloomFilterId>,
+}
+
+impl OpenSet {
+    /// The rows of an index that the program filled for the set, with a column for each of `value_count` values.
+    pub(crate) fn of_filled(cursor: TreeCursor, value_count: usize, filter: Option<BloomFilterId>) -> OpenSet {
+        OpenSet { cursor, columns: (0..value_count).collect(), direction: SortDirection::Ascending, filter }
+    }
 }
 
 impl WrittenQueries {
@@ -84,7 +90,17 @@ impl RoutineWriter<'_> {
     ) -> Result<(), PlanError> {
         let open = self.open_set(set, rules, true)?;
         let sought = self.sought_row(operand, rules, &open)?;
-        let Outcomes { absent, unknown, tells_unknown } = outcomes;
+        self.look_among(sought, &open, rules, outcomes)
+    }
+
+    /// Goes on where the set has the row that stands in `sought`, in the order of the entries.
+    pub(crate) fn look_among(
+        &mut self,
+        sought: RegisterRange,
+        open: &OpenSet,
+        rules: &[ComparisonRule],
+        Outcomes { absent, unknown, tells_unknown }: Outcomes,
+    ) -> Result<(), PlanError> {
         let compares = tells_unknown.then(|| self.code.label());
         let if_null = compares.unwrap_or(absent);
         self.code.push(Instruction::JumpIf { condition: Condition::AnyNull { registers: sought }, to: if_null });
@@ -107,7 +123,7 @@ impl RoutineWriter<'_> {
             let found = self.code.label();
             self.code.push(Instruction::Jump { to: found });
             self.code.place(compares);
-            self.tell_unknown(&open, sought, rules, [absent, unknown])?;
+            self.tell_unknown(open, sought, rules, [absent, unknown])?;
             self.code.place(found);
         }
         Ok(())
@@ -125,7 +141,8 @@ impl RoutineWriter<'_> {
     ) -> Result<(), PlanError> {
         let cursor = open.cursor;
         let is_row = rules.len() > 1;
-        let direction = if open.is_falling && !is_row { Direction::Backwards } else { Direction::Forwards };
+        let forwards = Direction::Forwards;
+        let direction = if is_row { forwards } else { direction_over(open.direction, forwards) };
         let (each_row, next_row) = (self.code.label(), self.code.label());
         self.code.push(Instruction::Rewind { cursor, direction, if_empty: absent });
         self.code.place(each_row);
@@ -181,8 +198,7 @@ impl RoutineWriter<'_> {
         }
         let key = self.code.registers(rules.len());
         for (place, column) in open.columns.iter().enumerate() {
-            let (from, into) = (register_of(sought, place)?, register_of(key, *column)?);
-            self.code.push(Instruction::Copy { from: from.into(), into: into.into() });
+            self.copy_value_of(sought, place, register_of(key, *column)?)?;
         }
         Ok(key)
     }
@@ -198,8 +214,8 @@ impl RoutineWriter<'_> {
     }
 
     /// Sees to it that the rows of a set are there, each one once. A query that reads nothing of a row around it runs
-    /// once for all places that ask for its rows. `wants_filter` is whether a look among them is what follows, which a
-    /// Bloom filter can spare.
+    /// once for all places that ask for its rows. `wants_filter` is whether a look among them is what follows, which
+    /// the Bloom filter of the plan can spare.
     pub(crate) fn open_set(
         &mut self,
         set: &BoundSubquery<SelectPlan>,
@@ -212,7 +228,7 @@ impl RoutineWriter<'_> {
         let GatheredRows { tree, filter } = self.gather_set(set, rules, wants_filter)?;
         // A loop over the same rows can still go on elsewhere, so the cursor is one of its own.
         let cursor = self.code.index_cursor(IndexSource::Ephemeral(tree), rules.len()).into();
-        Ok(OpenSet { cursor, columns: (0..rules.len()).collect(), is_falling: false, filter })
+        Ok(OpenSet::of_filled(cursor, rules.len(), filter))
     }
 
     /// The same for the rows that the query gives, which stand in a tree then. `sqlite3CodeRhsOfIN`.
@@ -230,8 +246,8 @@ impl RoutineWriter<'_> {
             self.code.push(Instruction::Gosub { subroutine, to: start });
             return Ok(rows);
         }
-        let has_filter = wants_filter && !set.is_correlated && can_filter_set(set, rules);
-        let filter = has_filter.then(|| self.new_filter(SET_FILTER_BYTES, rules.len()));
+        let byte_count = set.query.filter_byte_count.filter(|_| wants_filter);
+        let filter = byte_count.map(|byte_count| self.new_filter(byte_count, rules.len()));
         let key = rules.iter().map(|rule| key_column(&rule.collation, SortDirection::Ascending));
         let tree = self.code.ephemeral_index(key.collect::<Result<Vec<_>, _>>()?);
         let cursor = self.code.index_cursor(IndexSource::Ephemeral(tree), rules.len());
@@ -240,7 +256,7 @@ impl RoutineWriter<'_> {
         if set.is_correlated {
             self.code.push(Instruction::Clear { cursor: cursor.into() });
             let before = self.queries.mark();
-            self.write_inner_query(set, InnerQueryUse::Set, destination)?;
+            self.write_inner_query(set, destination)?;
             self.queries.part_from(before);
         } else {
             let (subroutine, start, filled) = (self.code.subroutine(), self.code.label(), self.code.label());
@@ -257,7 +273,7 @@ impl RoutineWriter<'_> {
             self.queries.sets.push(written);
             self.code.place(start);
             self.code.push(Instruction::Once { to: filled });
-            self.write_inner_query(set, InnerQueryUse::Set, destination)?;
+            self.write_inner_query(set, destination)?;
             self.code.place(filled);
             self.code.push(Instruction::Return { subroutine });
             if let Some(written) = self.queries.sets.get_mut(place) {
@@ -274,25 +290,18 @@ impl RoutineWriter<'_> {
         let Some(place) = index else {
             let name = table.table.name.as_bytes();
             self.statement.lines.note(&[b"USING ROWID SEARCH ON TABLE ", name, b" FOR IN-OPERATOR"])?;
-            return Ok(OpenSet { cursor: self.cursor_on(table)?, columns, is_falling: false, filter: None });
+            let (cursor, direction) = (self.cursor_on(table)?, SortDirection::Ascending);
+            return Ok(OpenSet { cursor, columns, direction, filter: None });
         };
         let bound = table.indexes.get(*place).ok_or(PlanErrorKind::Inconsistent)?;
         let name = bound.index.name.as_bytes();
         self.statement.lines.note(&[b"USING INDEX ", name, b" FOR IN-OPERATOR"])?;
         // A row of values can go on behind a unique key.
         let (source, column_count) = tree_of_entries(table, bound)?;
-        let is_falling = bound.index.key.first().is_some_and(|term| term.direction == SortDirection::Descending);
+        let direction = bound.index.key.first().ok_or(PlanErrorKind::Inconsistent)?.direction;
         let cursor = self.code.index_cursor(source, column_count).into();
-        Ok(OpenSet { cursor, columns, is_falling, filter: None })
+        Ok(OpenSet { cursor, columns, direction, filter: None })
     }
-}
-
-/// Whether a Bloom filter can hold the rows of a set. It tells texts apart by their bytes, and a sorter gives its rows
-/// past it. `sqlite3CodeRhsOfIN`, `selectInnerLoop` in `select.c`.
-fn can_filter_set(set: &BoundSubquery<SelectPlan>, rules: &[ComparisonRule]) -> bool {
-    let is_sorted = matches!(&set.query.body, SelectBody::Core(core) if !core.sorted_by.is_empty());
-    let binary = BoundCollation::binary();
-    !is_sorted && rules.iter().all(|rule| rule.collation.name.eq_ignore_case(&binary.name))
 }
 
 /// What the values of a set are converted by on both sides. `exprINAffinity`.

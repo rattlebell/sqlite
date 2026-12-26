@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-//! The plans of the queries that stand in loops. SQLite counts on about how often each of them begins.
+//! The way from the loops that `access` gives to the same ones with a plan for each query in them. SQLite counts on
+//! about how often each of those begins.
 
 use std::sync::Arc;
 
@@ -12,8 +13,10 @@ use crate::choose::Chooser;
 use crate::cost::estimate::LogEstimate;
 use crate::error::PlanError;
 use crate::expression::computed_row::ExpressionPlace;
-use crate::plan::loops::mapping::LoopMap;
-use crate::plan::loops::LoopPlan;
+use crate::plan::loops::{
+    AccessPath, AutomaticIndex, FixedColumn, IndexPath, KeyBound, KeyFilter, KeyValue, LevelPlan, LoopPlan,
+    OuterJoin, PathIndex, RowCheck, SidePlan, SidesPath,
+};
 use crate::plan::select::SelectPlan;
 use crate::plan::statement::PlannedExpression;
 
@@ -33,63 +36,154 @@ impl Chooser<'_> {
         &mut self,
         loops: &LoopPlan<BoundSelect>,
     ) -> Result<LoopPlan<SelectPlan>, PlanError> {
-        let (row_count, planned) = (loops.row_count, PlannedQueries::default());
-        loops.try_map(&mut LoopExpressions { chooser: self, row_count, planned })
+        let (row_count, planned) = (loops.notes.row_count, PlannedQueries::default());
+        LoopExpressions { chooser: self, row_count, planned }.loops(loops)
     }
 }
 
+/// The queries are planned in the order in which SQLite comes to them.
 impl LoopExpressions<'_, '_> {
-    fn plan(&mut self, expression: &BoundExpression) -> Result<PlannedExpression, PlanError> {
-        let planned = self.chooser.expression_over((expression, ExpressionPlace::VALUE), &self.planned)?;
-        self.planned.take_in(expression, &planned);
-        Ok(planned)
-    }
-
-    /// Plans what is in a set that a loop goes through. SQLite takes it that such a set is there once.
-    /// `sqlite3FindInIndex` in `expr.c`.
-    fn within_set<T>(&mut self, choose: impl FnOnce(&mut Self) -> Result<T, PlanError>) -> Result<T, PlanError> {
-        let around = std::mem::replace(&mut self.chooser.rows_around, LogEstimate::ONE);
-        let planned = choose(self);
-        self.chooser.rows_around = around;
-        planned
+    fn loops(&mut self, loops: &LoopPlan<BoundSelect>) -> Result<LoopPlan<SelectPlan>, PlanError> {
+        // These come before the first loop.
+        let rows_around = self.chooser.rows_around;
+        let of_checks = loops.constant_checks.iter().map(|check| self.expression_run(check, rows_around));
+        let constant_checks = of_checks.collect::<Result<_, _>>()?;
+        let levels = loops.levels.iter().map(|level| self.level(level)).collect::<Result<_, _>>()?;
+        Ok(LoopPlan { constant_checks, levels, order: loops.order, notes: () })
     }
 
     /// Plans loops that begin for each row of these ones. The last pass of a RIGHT JOIN counts as such, since
     /// `sqlite3WhereEnd` in `where.c` forgets the rows of the loops only behind it. SQLite takes their conditions apart
     /// once it wrote what stands before them, so that a copy of a query that the program has by then is that one.
-    fn map_inside(&mut self, loops: &LoopPlan<BoundSelect>) -> Result<LoopPlan<SelectPlan>, PlanError> {
+    fn loops_inside(&mut self, loops: &LoopPlan<BoundSelect>) -> Result<LoopPlan<SelectPlan>, PlanError> {
         let mut planned = std::mem::take(&mut self.planned);
-        planned.take_in_copies(&loops.copies);
-        let (mapped, planned) = self.chooser.within_rows(self.row_count, |chooser| {
-            let mut expressions = LoopExpressions { chooser, row_count: loops.row_count, planned };
-            let mapped = loops.try_map(&mut expressions)?;
-            Ok((mapped, expressions.planned))
+        planned.take_in_copies(&loops.notes.copies);
+        let (inside, planned) = self.chooser.within_rows(self.row_count, |chooser| {
+            let mut expressions = LoopExpressions { chooser, row_count: loops.notes.row_count, planned };
+            let inside = expressions.loops(loops)?;
+            Ok((inside, expressions.planned))
         })?;
         self.planned = planned;
-        Ok(mapped)
-    }
-}
-
-impl LoopMap<BoundSelect, SelectPlan> for LoopExpressions<'_, '_> {
-    type Stop = PlanError;
-
-    fn map_constant_check(&mut self, condition: &BoundExpression) -> Result<PlannedExpression, PlanError> {
-        self.plan(condition)
+        Ok(inside)
     }
 
-    fn map_expression(&mut self, expression: &BoundExpression) -> Result<PlannedExpression, PlanError> {
-        let around = self.chooser.rows_around;
-        self.chooser.rows_around = around.times(self.row_count);
-        let planned = self.plan(expression);
-        self.chooser.rows_around = around;
-        planned
+    fn level(&mut self, level: &LevelPlan<BoundSelect>) -> Result<LevelPlan<SelectPlan>, PlanError> {
+        let path = self.path(&level.path)?;
+        let checks = self.checks(&level.checks)?;
+        let outer_join = match &level.outer_join {
+            Some(OuterJoin { keeps_left, unmatched, checks }) => {
+                let checks = self.expressions(checks)?;
+                // What they ask of a row is what WHERE does, so the program has its queries already.
+                let unmatched = unmatched.as_ref().map(|loops| self.loops_inside(loops)).transpose()?;
+                Some(OuterJoin { keeps_left: *keeps_left, unmatched, checks })
+            }
+            None => None,
+        };
+        let filter = match &level.filter {
+            Some(KeyFilter { places, conditions, byte_count }) => {
+                let conditions = self.expressions(conditions)?;
+                Some(KeyFilter { places: *places, conditions, byte_count: *byte_count })
+            }
+            None => None,
+        };
+        Ok(LevelPlan {
+            source: level.source,
+            name: level.name.clone(),
+            table: level.table.clone(),
+            path,
+            is_backward: level.is_backward,
+            checks,
+            outer_join,
+            can_lack_row: level.can_lack_row,
+            missed: level.missed,
+            ends_if_empty: level.ends_if_empty,
+            filter,
+        })
     }
 
-    fn map_listed(&mut self, value: &BoundExpression) -> Result<PlannedExpression, PlanError> {
-        self.within_set(|expressions| expressions.plan(value))
+    fn path(&mut self, path: &AccessPath<BoundSelect>) -> Result<AccessPath<SelectPlan>, PlanError> {
+        Ok(match path {
+            AccessPath::Rowids(rowid) => AccessPath::Rowids(self.key_value(rowid)?),
+            AccessPath::RowidRange { lower, upper } => {
+                AccessPath::RowidRange { lower: self.bound(lower)?, upper: self.bound(upper)? }
+            }
+            AccessPath::Index(path) => AccessPath::Index(Box::new(self.index_path(path)?)),
+            AccessPath::Sides(SidesPath { takes_duplicates, sides }) => {
+                let sides = sides.iter().map(|side| self.side(side)).collect::<Result<_, _>>()?;
+                AccessPath::Sides(SidesPath { takes_duplicates: *takes_duplicates, sides })
+            }
+        })
     }
 
-    fn map_key_set(
+    /// Each side searches by copies of the conditions around it, so that the program has those of their queries that it
+    /// had before, and each side writes the others for itself. Case 5 of `sqlite3WhereCodeOneLoopStart` in
+    /// `wherecode.c`.
+    fn side(
+        &mut self,
+        SidePlan { number, loops }: &SidePlan<BoundSelect>,
+    ) -> Result<SidePlan<SelectPlan>, PlanError> {
+        let known_count = self.planned.count();
+        let loops = self.loops_inside(loops)?;
+        self.planned.part_behind(known_count);
+        Ok(SidePlan { number: *number, loops })
+    }
+
+    fn index_path(&mut self, path: &IndexPath<BoundSelect>) -> Result<IndexPath<SelectPlan>, PlanError> {
+        let equalities = path.equalities.iter().map(|value| self.key_value(value)).collect::<Result<_, _>>()?;
+        let mut fixed_columns = Vec::with_capacity(path.fixed_columns.len());
+        for FixedColumn { column, value, affinity } in &path.fixed_columns {
+            fixed_columns.push(FixedColumn { column: *column, value: self.expression(value)?, affinity: *affinity });
+        }
+        let index = match &path.index {
+            PathIndex::Stored(place) => PathIndex::Stored(*place),
+            PathIndex::Automatic(AutomaticIndex { bound, conditions, is_partial, filter_byte_count }) => {
+                PathIndex::Automatic(AutomaticIndex {
+                    bound: bound.clone(),
+                    conditions: self.expressions(conditions)?,
+                    is_partial: *is_partial,
+                    filter_byte_count: *filter_byte_count,
+                })
+            }
+        };
+        Ok(IndexPath {
+            index,
+            skipped_count: path.skipped_count,
+            equalities,
+            lower: self.bound(&path.lower)?,
+            upper: self.bound(&path.upper)?,
+            second_pass: path.second_pass,
+            is_one_row: path.is_one_row,
+            is_one_entry: path.is_one_entry,
+            coverage: path.coverage,
+            reads_row: path.reads_row,
+            entry_checks: self.checks(&path.entry_checks)?,
+            fixed_columns,
+            entry: path.entry.clone(),
+        })
+    }
+
+    /// What a column of a key is equal to. SQLite takes it that the values which a loop goes through are there once.
+    /// `sqlite3FindInIndex` in `expr.c`.
+    fn key_value(&mut self, value: &KeyValue<BoundSelect>) -> Result<KeyValue<SelectPlan>, PlanError> {
+        Ok(match value {
+            KeyValue::Equal { value, affinity } => {
+                KeyValue::Equal { value: self.expression(value)?, affinity: *affinity }
+            }
+            KeyValue::Is { value, affinity } => KeyValue::Is { value: self.expression(value)?, affinity: *affinity },
+            KeyValue::Null => KeyValue::Null,
+            KeyValue::Each { values, rule, affinity } => {
+                let of_values = values.iter().map(|value| self.expression_run(value, LogEstimate::ONE));
+                let values = of_values.collect::<Result<_, _>>()?;
+                KeyValue::Each { values, rule: rule.clone(), affinity: *affinity }
+            }
+            KeyValue::EachRow { set, rules } => {
+                KeyValue::EachRow { set: self.key_set(set, rules)?, rules: rules.clone() }
+            }
+            KeyValue::OfRow { list, column } => KeyValue::OfRow { list: *list, column: *column },
+        })
+    }
+
+    fn key_set(
         &mut self,
         set: &BoundSubquery,
         rules: &[ComparisonRule],
@@ -97,24 +191,49 @@ impl LoopMap<BoundSelect, SelectPlan> for LoopExpressions<'_, '_> {
         if let Some(known) = self.planned.set(set) {
             return Ok(Arc::clone(known));
         }
-        let planned = self.within_set(|expressions| expressions.chooser.set(set, rules, SetPurpose::Loop))?;
-        let planned = Arc::new(planned);
+        let choose = |chooser: &mut Chooser<'_>| chooser.set(set, rules, SetPurpose::Loop);
+        let planned = Arc::new(self.chooser.with_rows_around(LogEstimate::ONE, choose)?);
         self.planned.take_in_set(set, &planned);
         Ok(planned)
     }
 
-    /// Each side searches by copies of the conditions around it, so that the program has those of their queries that it
-    /// had before, and each side writes the others for itself. Case 5 of `sqlite3WhereCodeOneLoopStart` in
-    /// `wherecode.c`.
-    fn map_side(&mut self, loops: &LoopPlan<BoundSelect>) -> Result<LoopPlan<SelectPlan>, PlanError> {
-        let known_count = self.planned.count();
-        let mapped = self.map_inside(loops)?;
-        self.planned.part_behind(known_count);
-        Ok(mapped)
+    fn bound(
+        &mut self,
+        bound: &Option<KeyBound<BoundSelect>>,
+    ) -> Result<Option<KeyBound<SelectPlan>>, PlanError> {
+        let Some(KeyBound { values, is_strict, is_null }) = bound else { return Ok(None) };
+        let values = values.iter().map(|(value, affinity)| Ok((self.expression(value)?, *affinity)));
+        let values = values.collect::<Result<_, PlanError>>()?;
+        Ok(Some(KeyBound { values, is_strict: *is_strict, is_null: *is_null }))
     }
 
-    /// What they ask of a row is what WHERE does, so the program has its queries already.
-    fn map_unmatched(&mut self, loops: &LoopPlan<BoundSelect>) -> Result<LoopPlan<SelectPlan>, PlanError> {
-        self.map_inside(loops)
+    fn checks(&mut self, checks: &[RowCheck<BoundSelect>]) -> Result<Vec<RowCheck<SelectPlan>>, PlanError> {
+        let planned = checks.iter().map(|RowCheck { condition, is_for_blobs }| {
+            Ok(RowCheck { condition: self.expression(condition)?, is_for_blobs: *is_for_blobs })
+        });
+        planned.collect()
+    }
+
+    fn expressions(&mut self, expressions: &[BoundExpression]) -> Result<Vec<PlannedExpression>, PlanError> {
+        expressions.iter().map(|expression| self.expression(expression)).collect()
+    }
+
+    /// Plans what is computed for each row of the loops.
+    fn expression(&mut self, expression: &BoundExpression) -> Result<PlannedExpression, PlanError> {
+        self.expression_run(expression, self.chooser.rows_around.times(self.row_count))
+    }
+
+    /// Plans an expression that is computed about `run_count` times.
+    fn expression_run(
+        &mut self,
+        expression: &BoundExpression,
+        run_count: LogEstimate,
+    ) -> Result<PlannedExpression, PlanError> {
+        let known = &self.planned;
+        let planned = self.chooser.with_rows_around(run_count, |chooser| {
+            chooser.expression_over((expression, ExpressionPlace::VALUE), known)
+        })?;
+        self.planned.take_in(expression, &planned);
+        Ok(planned)
     }
 }
