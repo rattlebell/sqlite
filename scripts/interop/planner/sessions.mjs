@@ -452,6 +452,6 @@ export const createPlannerCases = (firstSeed, topics) =>
     firstSeed: firstSeed,
     topics: topics,
     check: (bench, { setup, statements }, { encoding }) =>
-      compareStatements(bench, statements,{ encoding: encoding, setup: setup }),
+      compareStatements(bench, statements, { encoding: encoding, setup: setup }),
   });
 };
