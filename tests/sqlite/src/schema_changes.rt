@@ -1,0 +1,133 @@
+#![dialect(Rust)]
+
+//! A change after which nobody could read the schema any more: the statement fails and leaves nothing of it, so the
+//! connection goes on with what was there. The answers are those of the library 3.55.0 to the same statements, but for
+//! the limit of bytes, which SQLite does not have.
+
+use rattlebell__sqlite::{Connection, ErrorKind, Limits, MemoryVfs};
+use sqlite_test_support::files::read_file;
+
+use crate::support::{connect, failure, rows, PATH};
+
+/// What a program sees of an error, as `told` gives it.
+type Told = (ErrorKind, i32, String);
+
+pub fn run() {
+    a_table_past_the_limit_of_objects_is_not_made();
+    a_schema_past_the_limit_of_bytes_is_not_made();
+    a_view_that_no_one_can_read_is_not_made();
+    a_view_that_no_one_can_read_damages_the_transaction_around();
+    a_failure_before_the_read_is_the_answer();
+}
+
+/// The schema cookie as the header of the file has it, behind the last commit.
+fn stored_cookie(files: &MemoryVfs) -> Vec<u8> {
+    read_file(files, PATH)[40..44].to_vec()
+}
+
+/// Has `change` refused with two tables there: as a transaction of its own, in one begun by hand, and under a
+/// savepoint. What came before it in the transaction stays, as does what comes behind.
+fn check_refusal(limits: Limits, change: &str, expected: Told) {
+    let names = |connection: &Connection| rows(connection, "SELECT name FROM sqlite_schema ORDER BY rowid");
+    let nested = ("BEGIN; SAVEPOINT s", "COMMIT");
+    for (begin, end) in [("", ""), ("BEGIN", "COMMIT"), ("SAVEPOINT s", "RELEASE s"), nested] {
+        let files = MemoryVfs::new(1, 0);
+        let connection = connect(&files);
+        connection.run_script("CREATE TABLE one(a); CREATE TABLE two(a)").unwrap();
+        connection.set_limits(limits).unwrap();
+        let cookie_before = stored_cookie(&files);
+
+        connection.run_script(begin).unwrap();
+        connection.run_script("INSERT INTO one VALUES(1)").unwrap();
+        assert_eq!(failure(connection.execute(change, ())), expected, "{begin}: {change}");
+        assert_eq!(connection.is_autocommit(), Ok(begin.is_empty()), "{begin}: {change}");
+        assert_eq!(rows(&connection, "SELECT * FROM one"), ["1"], "{begin}: {change}");
+        connection.run_script("INSERT INTO one VALUES(2)").unwrap();
+        assert_eq!(failure(connection.run_script(change)), expected, "{begin}: {change}");
+        connection.run_script(end).unwrap();
+
+        assert_eq!(stored_cookie(&files), cookie_before, "{begin}: {change}");
+        for connection in [&connection, &connect(&files)] {
+            assert_eq!(names(connection), ["one", "two"], "{begin}: {change}");
+            assert_eq!(rows(connection, "SELECT * FROM one"), ["1", "2"], "{begin}: {change}");
+        }
+        // There is room again behind a DROP.
+        connection.run_script("DROP TABLE two; CREATE TABLE three(a); SELECT * FROM three").unwrap();
+    }
+}
+
+/// The table of the schema counts as an object.
+fn a_table_past_the_limit_of_objects_is_not_made() {
+    let limits = Limits { schema_objects: 3, ..Limits::default() };
+    let too_many = || (ErrorKind::TooLarge, 4, String::from("too many schema objects"));
+    for change in [
+        "CREATE TABLE three(a)",
+        "CREATE TABLE three AS SELECT * FROM one",
+        "CREATE INDEX of_one ON one(a)",
+        "CREATE VIEW of_one AS SELECT * FROM one",
+        "CREATE TRIGGER of_one AFTER INSERT ON one BEGIN SELECT 1; END",
+    ] {
+        check_refusal(limits, change, too_many());
+    }
+}
+
+fn a_schema_past_the_limit_of_bytes_is_not_made() {
+    let limits = Limits { schema_bytes: 2000, ..Limits::default() };
+    let too_large = || (ErrorKind::TooLarge, 18, String::from("the schema has more bytes than the limit"));
+    let long = "x".repeat(2000);
+    for change in [
+        format!("CREATE TABLE three({long})"),
+        format!("ALTER TABLE one RENAME TO {long}"),
+        format!("ALTER TABLE one ADD COLUMN {long}"),
+    ] {
+        check_refusal(limits, &change, too_large());
+    }
+}
+
+/// `IF` is the name of the view here, which its text in the schema has without the quotes that it needs.
+const UNREADABLE: &str = "CREATE VIEW IF NOT EXISTS IF AS SELECT null";
+
+fn unreadable() -> Told {
+    (ErrorKind::Corrupt, 11, String::from(r#"malformed database schema (IF) - near "AS": syntax error"#))
+}
+
+fn a_view_that_no_one_can_read_is_not_made() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.run_script("CREATE TABLE t(a)").unwrap();
+    let cookie = stored_cookie(&files);
+    assert_eq!(failure(connection.execute(UNREADABLE, ())), unreadable());
+    assert_eq!(stored_cookie(&files), cookie);
+    connection.run_script("CREATE TABLE u(a); INSERT INTO t VALUES(1)").unwrap();
+    for connection in [&connection, &connect(&files)] {
+        assert_eq!(rows(connection, "SELECT name FROM sqlite_schema"), ["t", "u"]);
+        assert_eq!(rows(connection, "SELECT * FROM t"), ["1"]);
+    }
+}
+
+/// The code of the failure is that of a damaged database, behind which a transaction takes no change any more.
+fn a_view_that_no_one_can_read_damages_the_transaction_around() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.run_script("CREATE TABLE t(a); BEGIN; INSERT INTO t VALUES(1)").unwrap();
+    assert_eq!(failure(connection.execute(UNREADABLE, ())), unreadable());
+    assert_eq!(connection.is_autocommit(), Ok(false));
+    assert_eq!(rows(&connection, "SELECT * FROM t"), ["1"]);
+    let malformed = (ErrorKind::Corrupt, 11, String::from("database disk image is malformed"));
+    assert_eq!(failure(connection.execute("INSERT INTO t VALUES(2)", ())), malformed);
+    connection.run_script("ROLLBACK; INSERT INTO t VALUES(3)").unwrap();
+    for connection in [&connection, &connect(&files)] {
+        assert_eq!(rows(connection, "SELECT name FROM sqlite_schema"), ["t"]);
+        assert_eq!(rows(connection, "SELECT * FROM t"), ["3"]);
+    }
+}
+
+/// The rows of a `CREATE TABLE AS` come before the read of what it made.
+fn a_failure_before_the_read_is_the_answer() {
+    let connection = connect(&MemoryVfs::new(1, 0));
+    connection.set_limits(Limits { schema_objects: 1, ..Limits::default() }).unwrap();
+    let overflow = (ErrorKind::Failed, 1, String::from("integer overflow"));
+    let change = "CREATE TABLE t AS SELECT abs(-9223372036854775808) AS a";
+    assert_eq!(failure(connection.execute(change, ())), overflow);
+    assert!(rows(&connection, "SELECT name FROM sqlite_schema").is_empty());
+}
