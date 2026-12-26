@@ -6,6 +6,8 @@ What changed for a user of `rattlebell__sqlite_wal` in each release, the newest 
 
 ### Breaking changes
 
+- share the log between connections (#76)
+  - `WalFault` has the new variant `DamagedIndex`.
 - build on `rattlebell__sqlite_vfs` 0.2.0 (#52)
   - `Wal::open` takes a `SharedVfs` of this version.
 - tell how far a checkpoint is without one (#74)
