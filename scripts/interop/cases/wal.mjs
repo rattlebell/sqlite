@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
 
 import {
   expectAnswer,
@@ -13,11 +14,13 @@ import {
   NO_FILE,
 } from '../bench.mjs';
 import {
+  checkpointModes,
   commitHeaderField,
   commitText,
   createPagerWriter,
   createSqliteWriter,
   createWalNotes,
+  expectLogFiles,
   expectWholeFile,
   FRAME_HEADER_LENGTH,
   LOG_HEADER_LENGTH,
@@ -28,12 +31,6 @@ import { expectNotes, NEW_TEXT, replaceTextBySql, startSqliteWithNotes } from '.
 const PAGE_SIZE = 1024;
 
 const synchronousNames = ['off', 'normal', 'full', 'extra'];
-const checkpointModes = ['passive', 'full', 'restart', 'truncate'];
-
-const expectNoLog = async (files, when) =>
-{
-  expectText(await loadFile(files.walPath), NO_FILE, `the log ${when}`);
-};
 
 // The journal mode as a sqlite3 that starts now sees it, beside sound notes that start with text.
 const expectModeAndNotes = async (bench, mode, text) =>
@@ -50,12 +47,12 @@ const checkConversionToWal = async (bench) =>
   const writer = await createPagerWriter(bench);
   await expectAnswer(writer.program, 'checkpoint passive', 'ok none');
   await expectAnswer(writer.program, 'convert_to writeAheadLog', 'ok');
-  await expectNoLog(bench, 'before the first transaction in WAL mode');
+  expectLogFiles(bench, false, 'before the first transaction in WAL mode');
   expectText(await loadFile(bench.journalPath), NO_FILE, 'the journal of the conversion');
   await commitText(writer, NEW_TEXT);
   assert.notEqual(await loadFile(bench.walPath), NO_FILE, 'the log of the commit');
   await writer.program.finish();
-  await expectNoLog(bench, 'behind the pager');
+  expectLogFiles(bench, false, 'behind the pager');
 
   // This sqlite3 has pages of the time before in its cache.
   await expectNotes(sqlite, NEW_TEXT);
@@ -90,10 +87,10 @@ const checkConversionToRollback = async (bench, openLog) =>
 {
   const pager = await openLog(bench);
   await expectAnswer(pager, 'convert_to rollbackJournal', 'ok');
-  await expectNoLog(bench, 'behind the conversion');
+  expectLogFiles(bench, false, 'behind the conversion');
   await expectAnswer(pager, 'checkpoint passive', 'ok none');
 
-  // The pager is still there, and keeps nobody out any more.
+  // The pager is still there, and follows the rollback journal beside others.
   await expectModeAndNotes(bench, 'delete', 'cccc');
   await expectAnswer(pager, 'begin read', 'ok');
   await expectModeAndNotes(bench, 'delete', 'cccc');
@@ -117,7 +114,7 @@ const checkConversionsBySqlite = async (bench) =>
   await expectAnswer(sqlite, 'PRAGMA journal_mode = wal;', 'wal');
   await replaceTextBySql(sqlite, 'cccc');
   await sqlite.finish();
-  await expectNoLog(bench, 'behind sqlite3');
+  expectLogFiles(bench, false, 'behind sqlite3');
   await expectPagesInTransaction(pager, await loadFilePages(bench, PAGE_SIZE));
   await expectAnswer(pager, 'checkpoint passive', 'ok 0|0|0');
   await pager.finish();
@@ -133,7 +130,7 @@ const checkCleanEnd = async (bench, synchronous) =>
   await commitText(writer, NEW_TEXT);
   await writer.setVersionAlone(7);
   await writer.program.finish();
-  await expectNoLog(bench, 'behind the pager');
+  expectLogFiles(bench, false, 'behind the pager');
 
   const { copy, sqlite } = await startSqliteOnCopy(bench);
   await expectNotes(sqlite, NEW_TEXT);
@@ -141,17 +138,23 @@ const checkCleanEnd = async (bench, synchronous) =>
   await expectWholeFile(copy, sqlite, PAGE_SIZE);
 };
 
-// The index of a killed sqlite3 outlives the log it is of, and the next sqlite3 builds it anew.
+// A clean end of the pager takes the index of a killed sqlite3 with the log. Where that index comes back all the same,
+// as after a crash of the machine, it knows of a log that is gone, and whoever comes first builds it anew.
 const checkStaleIndex = async (bench) =>
 {
   const pager = await openLogOfKilledSqlite(bench);
-  const staleIndex = await loadFile(bench.shmPath);
-  assert.notEqual(staleIndex, NO_FILE);
+  const staleIndex = await readFile(bench.shmPath);
   await commitHeaderField(pager, 'user_version', 7);
   await pager.finish();
-  await expectNoLog(bench, 'behind the pager');
-  expectText(await loadFile(bench.shmPath), staleIndex, 'the index behind the pager');
+  expectLogFiles(bench, false, 'behind the pager');
 
+  await writeFile(bench.shmPath, staleIndex);
+  const nextPager = await bench.startPager();
+  await expectPagesInTransaction(nextPager, await loadFilePages(bench, PAGE_SIZE));
+  await nextPager.finish();
+  expectLogFiles(bench, false, 'behind the next pager');
+
+  await writeFile(bench.shmPath, staleIndex);
   const sqlite = bench.startSqlite();
   await expectNotes(sqlite, 'cccc');
   await expectAnswer(sqlite, 'PRAGMA user_version; PRAGMA user_version = 8;', '7');
@@ -235,7 +238,7 @@ export const walCases = [
     name: `wal: a clean end of the pager leaves the file alone, synchronous ${synchronous}`,
     run: (bench) => checkCleanEnd(bench, synchronous),
   })),
-  { name: 'wal: sqlite3 takes nothing from an index that a clean end of the pager outdated', run: checkStaleIndex },
+  { name: 'wal: neither takes anything from an index that outlived its log', run: checkStaleIndex },
   ...checkpointModes.flatMap((mode) =>
     logSources.map((source) => ({
       name: `wal: a ${mode} checkpoint of the pager over ${source.name} is that of sqlite3`,

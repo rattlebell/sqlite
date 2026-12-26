@@ -1,12 +1,22 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 
-import { expectAnswer, LARGE_CACHE, loadFilePages } from './bench.mjs';
+import { askForValue, expectAnswer, LARGE_CACHE, loadFilePages } from './bench.mjs';
 import { createNotes, OLD_TEXT, replaceText, replaceTextBySql } from './notes.mjs';
 
 export const LOG_HEADER_LENGTH = 32;
 export const FRAME_HEADER_LENGTH = 24;
 
 export const COPY_NAME = 'copy.db';
+
+export const checkpointModes = ['passive', 'full', 'restart', 'truncate'];
+
+// files is a bench or a copy of one. areThere says whether its log and its index lie beside the database.
+export const expectLogFiles = (files, areThere, when) =>
+{
+  const logPaths = [files.walPath, files.shmPath];
+  assert.deepEqual(logPaths.map(existsSync), [areThere, areThere], `the log and its index ${when}`);
+};
 
 // A sqlite3 on a copy of the database and its log, so that the files of the bench stay as they are.
 export const startSqliteOnCopy = async (bench) =>
@@ -48,7 +58,7 @@ export const commitHeaderField = async (pager, field, value) =>
 };
 
 // A writer changes the notes of a database in WAL mode, through the pager or through sqlite3, and checkpoints only when
-// told. replace puts newText at the start of every note in place of the text there.
+// told, by a passive one whose row it gives. replace puts newText at the start of every note in place of the text there.
 
 export const createPagerWriter = async (bench, cacheLimit = LARGE_CACHE) =>
 {
@@ -83,10 +93,7 @@ export const createPagerWriter = async (bench, cacheLimit = LARGE_CACHE) =>
 
     setVersionAlone: (version) => commitHeaderField(pager, 'user_version', version),
 
-    checkpoint: async () =>
-    {
-      assert.match(await pager.ask('checkpoint passive'), /^ok 0\|([1-9]\d*)\|\1$/u, 'a whole checkpoint');
-    },
+    checkpoint: () => askForValue(pager, 'checkpoint passive'),
   };
 
   return writer;
@@ -113,11 +120,13 @@ export const createSqliteWriter = async (bench, cacheLimit = LARGE_CACHE) =>
 
     setVersionAlone: (version) => expectAnswer(sqlite, `PRAGMA user_version = ${version};`, ''),
 
-    checkpoint: async () =>
-    {
-      assert.match(await sqlite.ask('PRAGMA wal_checkpoint;'), /^0\|([1-9]\d*)\|\1$/u, 'a whole checkpoint');
-    },
+    checkpoint: () => sqlite.ask('PRAGMA wal_checkpoint;'),
   };
+};
+
+export const checkpointWholeLog = async (writer) =>
+{
+  assert.match(await writer.checkpoint(), /^0\|([1-9]\d*)\|\1$/u, 'a whole checkpoint');
 };
 
 export const commitText = async (writer, text) =>

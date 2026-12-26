@@ -13,8 +13,8 @@ What changed for a user of `rattlebell__sqlite_wal` in each release, the newest 
   - `Wal::open` looks at no content. The first `begin_read` recovers what a crash left, and answers its faults.
   - `WalTransaction` is gone, since a `Wal` has one transaction. `begin_read` begins it and tells whether somebody else
     changed the log, `end_read` in the place of `end` ends it, and every other call goes without it.
-  - `begin_write` only takes the right to write. `prepare_pages` behind it takes the database file, the geometry, and the
-    level.
+  - `begin_write` only takes the right to write, with the read mark that needs, and is all that others can refuse.
+    `prepare_pages` behind it takes the database file, the geometry, and the level.
   - `Wal::checkpoint` takes a closure that waits for the transactions in its way, and is `WalError::Busy` within a
     transaction of its own.
   - `WalError` has the new variants `Recovering`, `Protocol`, `ReadOnly`, and `NeedsWrite`, and `NoTransaction` in the

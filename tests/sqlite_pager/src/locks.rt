@@ -11,11 +11,11 @@ use rattlebell__sqlite_pager::{
 };
 use rattlebell__sqlite_vfs::{ByteRange, LockKind, MemoryVfs, OpenFile, OpenMode, Vfs};
 use sqlite_test_support::files::plant_file;
-use sqlite_test_support::watched_vfs::{Refusal, WatchedVfs};
+use sqlite_test_support::watched_vfs::{interrupt_every_call, Refusal, WatchedVfs};
 
 use super::support::{
-    commit, crash_of_program, fill, marks, numbered_database, numbered_database_in, open, open_with, set_timeout,
-    settings, stored_marks, write_early, CommitMode, DATABASE, JOURNAL,
+    commit, commit_and_end, crash_of_program, fill, is_answer, logged_database, marks, numbered_database, open,
+    open_with, read_once, set_timeout, settings, stored_marks, write_early, DATABASE, JOURNAL,
 };
 
 pub fn run() {
@@ -134,7 +134,7 @@ fn check_bytes_of_each_lock() {
     let mut pager = open(&vfs);
     assert_eq!(free_bytes(&vfs), [true; 5]);
     pager.begin_read().unwrap();
-    assert_eq!(free_bytes(&vfs), [true, true, false, false, true]);
+    assert_eq!(free_bytes(&vfs), BESIDE_SHARED);
     pager.begin_write(WriteIntent::Reserved).unwrap();
     assert_eq!(free_bytes(&vfs), [true, false, false, false, true]);
     let mut reader = open(&vfs);
@@ -145,7 +145,7 @@ fn check_bytes_of_each_lock() {
     pager.begin_write(WriteIntent::Exclusive).unwrap();
     assert_eq!(free_bytes(&vfs), [false; 5]);
     pager.commit().unwrap();
-    assert_eq!(free_bytes(&vfs), [true, true, false, false, true]);
+    assert_eq!(free_bytes(&vfs), BESIDE_SHARED);
     pager.end_read().unwrap();
     assert_eq!(free_bytes(&vfs), [true; 5]);
 
@@ -186,7 +186,7 @@ fn check_timeouts() {
     // The one budget of a call covers the wait for the exclusive lock at its begin.
     assert_eq!(waiter.begin_write(WriteIntent::Exclusive), Err(PagerError::Busy));
     assert_eq!(vfs.now_milliseconds(), 160);
-    assert_eq!(free_bytes(&vfs), [true, true, false, false, true]);
+    assert_eq!(free_bytes(&vfs), BESIDE_SHARED);
 }
 
 fn check_handler_that_gives_up() {
@@ -302,7 +302,7 @@ fn check_interrupt_of_another_thread() {
 }
 
 /// What another program finds free beside a shared lock, and beside a reserved one.
-const BESIDE_SHARED: [bool; 5] = [true, true, false, false, true];
+pub const BESIDE_SHARED: [bool; 5] = [true, true, false, false, true];
 const BESIDE_RESERVED: [bool; 5] = [true, false, false, false, true];
 
 /// `PRAGMA locking_mode = EXCLUSIVE`.
@@ -328,9 +328,7 @@ fn check_lock_that_stays() {
     assert_eq!(free_bytes(&vfs), BESIDE_RESERVED);
     pager.end_read().unwrap();
     assert_eq!(free_bytes(&vfs), BESIDE_RESERVED);
-    pager.begin_write(WriteIntent::Reserved).unwrap();
-    fill(&mut pager, 2, 20);
-    pager.commit().unwrap();
+    commit(&mut pager, &[(2, 20)]).unwrap();
     assert_eq!(free_bytes(&vfs), [false; 5]);
     for _ in 0..2 {
         pager.end_read().unwrap();
@@ -457,9 +455,7 @@ fn check_cache_of_another_commit() {
     let files = numbered_database(512, 3);
     let vfs = WatchedVfs::new(files.clone());
     let mut reader = open_with(vfs.clone(), OpenMode::ReadOnly, PagerSettings::default());
-    reader.begin_read().unwrap();
-    assert_eq!(marks(&mut reader), vec![1, 2, 3]);
-    reader.end_read().unwrap();
+    assert_eq!(read_once(&mut reader), vec![1, 2, 3]);
     // Nobody wrote, so the pages stay.
     reader.begin_read().unwrap();
     vfs.refuse(Refusal::From(1));
@@ -509,8 +505,7 @@ fn check_cache_of_another_commit() {
     writer.end_read().unwrap();
     // Not once another program committed.
     let mut other = open(&files);
-    commit(&mut other, &[(4, 40)]).unwrap();
-    other.end_read().unwrap();
+    commit_and_end(&mut other, &[(4, 40)]);
     writer.begin_read().unwrap();
     assert_eq!(marks(&mut writer), vec![1, 20, 30, 40]);
 }
@@ -530,10 +525,10 @@ fn check_hot_journal_under_a_reader() {
     set_timeout(&mut pager, 5);
     assert_eq!(pager.begin_read(), Err(PagerError::Busy));
     assert_eq!(vfs.now_milliseconds(), 5);
-    assert_eq!(free_bytes(&vfs), [true, true, false, false, true]);
+    assert_eq!(free_bytes(&vfs), BESIDE_SHARED);
     drop(other);
     pager.begin_read().unwrap();
-    assert_eq!((marks(&mut pager), free_bytes(&vfs)), (vec![1, 2, 3], [true, true, false, false, true]));
+    assert_eq!((marks(&mut pager), free_bytes(&vfs)), (vec![1, 2, 3], BESIDE_SHARED));
 }
 
 /// Adds 1 to the last byte of the pages 2 and 3, which differ by one unless a reader sees half of a commit.
@@ -548,20 +543,22 @@ fn count_up(pager: &mut Pager) -> Result<(), PagerError> {
 }
 
 /// Another program runs a whole transaction right before each call of this one in turn. Each of the two goes through or
-/// is told `Busy`, and no commit is lost, also where both find a hot journal, or a database in WAL mode, where each
-/// opens the log and deletes it at its end.
+/// is told what is in the way, and no commit is lost, also where both find a hot journal, or a database in WAL mode,
+/// where each opens the log and whoever ends as the last one deletes it.
 fn check_every_interlude() {
-    for start in [numbered_database(512, 3), crashed_writer(), numbered_database_in(CommitMode::Log, 512, 3)] {
+    for (start, has_log) in [
+        (numbered_database(512, 3), false),
+        (crashed_writer(), false),
+        (logged_database(3), true),
+    ] {
         for (mode, cache_limit, keeps_lock) in [
             (JournalMode::Delete, 500, false),
             (JournalMode::Truncate, 1, false),
             (JournalMode::Persist, 1, false),
             (JournalMode::Delete, 1, true),
         ] {
-            let mut call = 0;
             let mut both = 0;
-            loop {
-                call += 1;
+            let calls = interrupt_every_call(|call| {
                 let files = crash_of_program(&start);
                 let vfs = WatchedVfs::new(files.clone());
                 let options = PagerSettings { keeps_lock, ..settings(mode, Synchronous::Full, cache_limit) };
@@ -577,16 +574,19 @@ fn check_every_interlude() {
                 drop(pager);
                 let Some(others) = *answer.lock().unwrap() else {
                     assert_eq!(mine, Ok(()));
-                    break;
+                    return false;
                 };
                 let context = (mode, keeps_lock, call, mine, others);
-                assert!([mine, others].iter().all(|answer| matches!(answer, Ok(()) | Err(PagerError::Busy))));
+                assert!(matches!(mine, Ok(()) | Err(PagerError::Busy)), "{:?}", context);
+                // This one stands still for as long as the other one tries, also where it opens or recovers the log.
+                assert!(is_answer(others, has_log && !keeps_lock), "{:?}", context);
                 let commits = u8::from(mine.is_ok()) + u8::from(others.is_ok());
                 assert!(commits > 0, "{:?}", context);
                 assert_eq!(stored_marks(&files), vec![1, 2 + commits, 3 + commits], "{:?}", context);
                 both += usize::from(commits == 2);
-            }
-            assert!(both > 0 && both < call);
+                true
+            });
+            assert!(both > 0 && both < calls);
         }
     }
 }
