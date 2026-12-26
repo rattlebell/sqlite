@@ -42,7 +42,7 @@ const toDatabasePaths = (databasePath) =>
 };
 
 // What one case works with: a folder of its own with one database, the programs it starts on that, and the steps it
-// took. programs holds the paths sqlite3 and testProgram.
+// took. programs holds the paths sqlite3, samplingSqlite3, which scripts/sampling-sqlite.sh builds, and testProgram.
 export const openBench = async (programs) =>
 {
   const folder = await mkdtemp(join(tmpdir(), 'sqlite-interop-'));
@@ -60,6 +60,19 @@ export const openBench = async (programs) =>
     started.push(program);
 
     return program;
+  };
+
+  // -init keeps the settings of the user of the machine out, and timeZone, as TZ names it, the zone of the machine.
+  const startShell = (file, { databaseName = DATABASE_NAME, timeZone = 'UTC0' } = {}) =>
+  {
+    return startProgram({
+      name: 'sqlite3',
+      file: file,
+      arguments: ['-batch', '-init', '/dev/null', databaseName],
+      environment: { TZ: timeZone },
+      formatCommand: (sql) => `${sql}\n.print ${SQLITE_ANSWER_END}`,
+      readAnswer: readSqliteAnswer,
+    });
   };
 
   // commandSet is the first word of each command the program takes, as tests/src/interop.rt names it.
@@ -102,16 +115,11 @@ export const openBench = async (programs) =>
       return copy;
     },
 
-    // -init keeps the settings of the user of the machine out, and timeZone, as TZ names it, the zone of the machine.
-    startSqlite: ({ databaseName = DATABASE_NAME, timeZone = 'UTC0' } = {}) =>
-      startProgram({
-        name: 'sqlite3',
-        file: programs.sqlite3,
-        arguments: ['-batch', '-init', '/dev/null', databaseName],
-        environment: { TZ: timeZone },
-        formatCommand: (sql) => `${sql}\n.print ${SQLITE_ANSWER_END}`,
-        readAnswer: readSqliteAnswer,
-      }),
+    // options are { databaseName, timeZone }, each of which can be left out.
+    startSqlite: (options) => startShell(programs.sqlite3, options),
+
+    // The sqlite3 that writes the samples of sqlite_stat4 and plans by them.
+    startSamplingSqlite: (options) => startShell(programs.samplingSqlite3, options),
 
     startTestProgram: startTestProgram,
 

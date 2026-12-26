@@ -3,8 +3,11 @@
 # argument: checks that the grammar of sqlite_syntax is the one scripts/write-grammar.sh takes from the source of
 # SQLite, builds the test program, then runs the cases of scripts/interop, in which both programs work on the same files
 # in turn and at the same time. Each case prints one line; a failure prints what was expected, what came, and the steps
-# that lead there. Exit 0 is a pass. It needs x86-64 Linux, since both programs are built for it, with curl, unzip, and
-# a C compiler.
+# that lead there. Exit 0 is a pass. It needs x86-64 Linux, since both programs are built for it, with curl, unzip, a C
+# compiler, and make.
+#
+# The sqlite3 of sqlite.org is the measure of everything but the samples of sqlite_stat4, which it neither writes nor
+# reads. The cases about those hold the package to a second sqlite3, which scripts/sampling-sqlite.sh builds.
 #
 # sqlite3 and the source of SQLite come from sqlite.org as scripts/sqlite-archive.sh says. While the site does not answer
 # and no copy is in the cache, the check fails, since nothing was compared. SQLITE3 names a sqlite3 to take instead,
@@ -13,6 +16,7 @@ set -eu
 
 . "$(dirname "$0")/script-base.sh"
 . "$root/scripts/sqlite-archive.sh"
+. "$root/scripts/sampling-sqlite.sh"
 
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] ||
   fail "this check needs x86-64 Linux; the run of CI on your pull request gives the verdict"
@@ -33,7 +37,9 @@ fi
 reported=$("$sqlite3" --version) || fail "$sqlite3 does not run"
 [ "${reported%% *}" = "$sqlite_version" ] || fail "$sqlite3 is version ${reported%% *}, not $sqlite_version"
 
+build_sampling_sqlite "$work"
+
 . "$root/scripts/test-program.sh"
 build_test_program
-node "$root/scripts/interop/main.mjs" "$sqlite3" "$test_program"
+node "$root/scripts/interop/main.mjs" "$sqlite3" "$sampling_sqlite3" "$test_program"
 echo "check-against-sqlite.sh: every case passed"

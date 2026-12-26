@@ -1,10 +1,10 @@
 import { repeatByWeight } from '../random.mjs';
 import { buildEdgeValues, collations, decodeReal, decodeText, pickOperand, toSqlLiteral } from '../values.mjs';
 
-// Expressions made from a seed over a scope: { columns, searched, encoding, statement }, the names of the columns, what
-// the trees of the table are ordered by, the encoding of the database, and { hasFault } of the statement so far. Each
-// kind of expression is a function in a list, which gets the random numbers, the scope, and write, which gives an
-// operand.
+// Expressions made from a seed over a scope: { columns, searched, encoding, statement, hasSamples }, the names of the
+// columns, what the trees of the table are ordered by, the encoding of the database, { hasFault } of the statement so
+// far, and whether the statistics hold samples. Each kind of expression is a function in a list, which gets the random
+// numbers, the scope, write, which gives an operand, and writeCalled, which gives the first argument of a function.
 
 const comparisons = [
   ...['=', '==', '<', '<=', '>', '>=', '<>', '!='],
@@ -99,11 +99,13 @@ const functionNames = {
   3: ['coalesce', 'substr', 'replace', 'min', 'max', 'iif', 'json_object', 'like'],
 };
 
-const writeCall = (random, scope, write) =>
+const writeCall = (random, scope, write, writeCalled) =>
 {
   const count = random.pickFrom([1, 1, 2, 2, 3]);
+  const name = random.pickFrom(functionNames[count]);
+  const values = Array.from({ length: count }, (_, i) => (i === 0 ? writeCalled() : write()));
 
-  return `${random.pickFrom(functionNames[count])}(${Array.from({ length: count }, write).join(', ')})`;
+  return `${name}(${values.join(', ')})`;
 };
 
 export const writeRow = (count, write) =>
@@ -132,14 +134,14 @@ const writeCase = (random, scope, write) =>
   return `CASE${base}${branches.join('')}${other} END`;
 };
 
-const writePattern = (random, scope, write) =>
+const writePattern = (random, scope, write, writeCalled) =>
 {
   const pattern = random.pickBelow(4) === 0 ? write() : random.pickFrom(patterns);
   const escape = random.pickFrom(['', '', " ESCAPE 'a'", ` ESCAPE ${write()}`]);
 
   return random.pickFrom([
-    `${write()} ${random.pickFrom(['LIKE', 'NOT LIKE'])} ${pattern}${escape}`,
-    `${write()} ${random.pickFrom(['GLOB', 'NOT GLOB'])} ${pattern}`,
+    `${writeCalled()} ${random.pickFrom(['LIKE', 'NOT LIKE'])} ${pattern}${escape}`,
+    `${writeCalled()} ${random.pickFrom(['GLOB', 'NOT GLOB'])} ${pattern}`,
   ]);
 };
 
@@ -184,7 +186,7 @@ const kinds = [
   [2, writeCase],
   [2, (random, scope, write) => `CAST(${write()} AS ${random.pickFrom(castTypes)})`],
   [2, (random, scope, write) => `${write()} COLLATE ${random.pickFrom(collations)}`],
-  [1, (random, scope, write) => `${write()} ${random.pickFrom(['->', '->>'])} ${write()}`],
+  [1, (random, scope, write, writeCalled) => `${writeCalled()} ${random.pickFrom(['->', '->>'])} ${write()}`],
   [2, writePattern],
   [5, writeCall],
   [1, writeRowComparison],
@@ -207,6 +209,10 @@ export const writeExpression = (random, scope, depth = 3) =>
     return /^[\w.]+$/u.test(operand) || random.pickBelow(8) === 0 ? operand : `(${operand})`;
   };
 
+  // To compare a value with the samples sqlite3 calls a function of constants while it plans. The package does not, as
+  // its README says, so there each call gets a column.
+  const writeCalled = scope.hasSamples ? () => `(${writeColumn(random, scope)})` : writeOperand;
+
   if (depth <= 0)
   {
     return random.pickFrom(leafKinds)(random, scope);
@@ -214,5 +220,5 @@ export const writeExpression = (random, scope, depth = 3) =>
 
   const kind = takeFault(random, scope, FAULT_SHARE) ? writeFault : random.pickFrom(weightedKinds);
 
-  return kind(random, scope, writeOperand);
+  return kind(random, scope, writeOperand, writeCalled);
 };
