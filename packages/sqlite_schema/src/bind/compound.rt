@@ -2,15 +2,15 @@
 
 //! What the queries of a compound have in common: how many columns, of which type, and by what they compare.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_syntax::CompoundOperator;
 use rattlebell__sqlite_vm::{Affinity, BinaryOperator};
 
+use crate::bind::column::affinity_of_joined;
 use crate::bind::query::{BoundPart, ExpandedCore, ExpandedCoreKind, ExpandedSelect, Nested};
-use crate::binder::Binder;
+use crate::binder::{Binder, Scope};
 use crate::bound::comparison::ValueType;
 use crate::bound::expression::{
     BoundCollation, BoundColumn, BoundExpression, BoundExpressionKind, ExpressionCollation, RowField, RowReference,
@@ -98,13 +98,33 @@ impl Binder<'_> {
         let count = parts.first().map_or(0, |part| part.descriptions.len());
         (0..count).map(|column| self.used_collation(compound_collation(parts, column))).collect()
     }
+
+    /// The collation of a column of a compound while SQLite still looks at the names in it, or `None` for `BINARY`. The
+    /// scopes of `parts` are those of its queries. `sqlite3ConvertedOrderByColl` in `select.c`.
+    pub(crate) fn early_compound_collation<'p>(
+        &self,
+        parts: &'p [BoundPart],
+        column: usize,
+    ) -> Option<&'p ExpressionCollation> {
+        let (part, result) = collated_result(parts, column)?;
+        let is_typed = !takes_untyped_collation(result, part.scope.as_deref().into_iter().chain(&self.scopes));
+        result.collation.as_ref().filter(|_| is_typed)
+    }
 }
 
 /// The collation that a column of a compound has: that of the leftmost query that gives it one. `multiSelectCollSeq` in
 /// `select.c`.
 pub(crate) fn compound_collation(parts: &[BoundPart], column: usize) -> Option<&ExpressionCollation> {
+    collated_result(parts, column).and_then(|(_, result)| result.collation.as_ref())
+}
+
+/// The leftmost result that gives a column of a compound a collation, with its query.
+fn collated_result(parts: &[BoundPart], column: usize) -> Option<(&BoundPart, &BoundExpression)> {
     parts.iter().find_map(|part| match &part.core {
-        BoundCore::Query(query) => query.results.get(column).and_then(BoundExpression::collation_for_compound),
+        BoundCore::Query(query) => {
+            let result = query.results.get(column)?;
+            result.collation_for_compound().map(|_| (part, result))
+        }
         // In a compound these are the rows of a routine, whose columns have no collation.
         BoundCore::Values { .. } => None,
     })
@@ -112,13 +132,9 @@ pub(crate) fn compound_collation(parts: &[BoundPart], column: usize) -> Option<&
 
 /// The types of the columns of a compound, which the leftmost query that has one gives. Where another query gives values
 /// that do not fit it, the column takes everything. `own` is the common table whose query it is: SQLite looks for the
-/// types from the first column on, and each reads there what is known so far. `untyped` is `QueryStack::untyped_sources`.
-/// `sqlite3SubqueryColumnTypes` in `select.c`.
-pub(crate) fn column_types(
-    parts: &[BoundPart],
-    own: Option<CommonTableId>,
-    untyped: &BTreeSet<SourceId>,
-) -> Vec<ValueType> {
+/// types from the first column on, and each reads there what is known so far. `scopes` are those of the queries around
+/// it, as `Scope::lacks_types_of` counts for them. `sqlite3SubqueryColumnTypes` in `select.c`.
+pub(crate) fn column_types(parts: &[BoundPart], own: Option<CommonTableId>, scopes: &[Scope]) -> Vec<ValueType> {
     let queries: Vec<TypedQuery<'_>> = parts.iter().flat_map(|part| typed_queries(&part.core, own)).collect();
     let count = parts.first().map_or(0, |part| part.descriptions.len());
     let mut types = Vec::with_capacity(count);
@@ -130,24 +146,23 @@ pub(crate) fn column_types(
         for query in &queries {
             let result = query.result(column);
             if known[column].is_none() {
-                known[column] = result.and_then(|result| query.known_types(&known, untyped).affinity_of(result));
+                known[column] = result.and_then(|result| query.known_types(&known, scopes).affinity_of(result));
                 if known[column].is_some() {
                     // The values of the query that gives the type are the only ones that need not fit it.
                     continue;
                 }
             }
-            kinds |= result.map_or(ANYTHING, |result| kinds_of(result, query.known_types(&known, untyped)));
+            kinds |= result.map_or(ANYTHING, |result| kinds_of(result, query.known_types(&known, scopes)));
         }
         let first = queries.first().and_then(|query| query.result(column));
         if queries.len() > 1 {
             let is_cast = first.is_some_and(|first| matches!(first.kind, BoundExpressionKind::Cast { .. }));
             known[column] = known[column].map(|affinity| fit(affinity, kinds, is_cast));
         }
+        let collated = first.filter(|first| !takes_untyped_collation(first, scopes));
         types.push(ValueType {
             affinity: known[column],
-            collation: first.filter(|first| !takes_untyped_collation(first, untyped)).and_then(|first| {
-                first.collation.clone()
-            }),
+            collation: collated.and_then(|collated| collated.collation.clone()),
         });
     }
     types
@@ -167,8 +182,8 @@ struct TypedQuery<'q> {
 struct KnownTypes<'k> {
     /// The source that is the common table the query stands in, with the affinities of its columns that are known.
     own: Option<(SourceId, &'k [Option<Affinity>])>,
-    /// `QueryStack::untyped_sources`.
-    untyped: &'k BTreeSet<SourceId>,
+    /// The scopes around the query, whose sources can lack types.
+    scopes: &'k [Scope],
 }
 
 impl<'q> TypedQuery<'q> {
@@ -176,31 +191,31 @@ impl<'q> TypedQuery<'q> {
         self.results.and_then(|results| results.get(column))
     }
 
-    fn known_types<'k>(
-        &self,
-        affinities: &'k [Option<Affinity>],
-        untyped: &'k BTreeSet<SourceId>,
-    ) -> KnownTypes<'k> {
-        KnownTypes { own: self.own_source.map(|source| (source, affinities)), untyped }
+    fn known_types<'k>(&self, affinities: &'k [Option<Affinity>], scopes: &'k [Scope]) -> KnownTypes<'k> {
+        KnownTypes { own: self.own_source.map(|source| (source, affinities)), scopes }
     }
 }
 
 impl KnownTypes<'_> {
     /// The affinity of a result. `sqlite3ExprAffinity`.
     fn affinity_of(self, mut result: &BoundExpression) -> Option<Affinity> {
-        if self.own.is_none() && self.untyped.is_empty() {
-            return result.affinity;
-        }
+        let mut is_joined = false;
         loop {
-            result = match &result.kind {
-                BoundExpressionKind::Column(column) => return self.affinity_of_column(column, result.affinity),
-                BoundExpressionKind::Collate(operand) => operand,
-                BoundExpressionKind::Subquery(subquery) => match subquery.query.last_result(0) {
-                    Some(inner) if !subquery.query.is_ordered_outside => inner,
-                    _ => return result.affinity,
-                },
-                _ => return result.affinity,
+            let next = match &result.kind {
+                BoundExpressionKind::Column(column) => {
+                    let affinity = self.affinity_of_column(column, result.affinity);
+                    return if is_joined { affinity_of_joined(affinity) } else { affinity };
+                }
+                BoundExpressionKind::Collate(operand) => Some(&**operand),
+                BoundExpressionKind::Subquery(subquery) => subquery.query.last_result(0),
+                BoundExpressionKind::Call(_) => {
+                    is_joined = true;
+                    result.first_joined_column()
+                }
+                _ => None,
             };
+            let Some(next) = next else { return result.affinity };
+            result = next;
         }
     }
 
@@ -211,24 +226,18 @@ impl KnownTypes<'_> {
             (Some((own, affinities)), RowField::Column(index)) if own == source => {
                 affinities.get(index.position()).copied().flatten()
             }
-            _ => settled.filter(|_| !self.untyped.contains(&source)),
+            _ => settled.filter(|_| !self.scopes.iter().any(|scope| scope.lacks_types_of(source))),
         }
     }
 }
 
-/// Whether the collation of a result is that of a column whose source has none yet. `sqlite3ExprCollSeq` in `expr.c`.
-fn takes_untyped_collation(mut result: &BoundExpression, untyped: &BTreeSet<SourceId>) -> bool {
-    if untyped.is_empty() || result.collation.as_ref().is_none_or(|collation| collation.is_explicit) {
-        return false;
-    }
-    loop {
-        result = match &result.kind {
-            BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), .. }) => {
-                return untyped.contains(source);
-            }
-            BoundExpressionKind::Plus(operand) | BoundExpressionKind::Cast { operand, .. } => operand,
-            _ => return false,
-        };
+/// Whether the collation of a result is that of a column whose source has no types yet in one of these scopes.
+fn takes_untyped_collation<'s>(result: &BoundExpression, scopes: impl IntoIterator<Item = &'s Scope>) -> bool {
+    match result.collation_giver().kind {
+        BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), .. }) => {
+            scopes.into_iter().any(|scope| scope.lacks_types_of(source))
+        }
+        _ => false,
     }
 }
 
