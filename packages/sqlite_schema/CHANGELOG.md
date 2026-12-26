@@ -148,7 +148,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - build on `rattlebell__sqlite_syntax` 0.2.0 (#69)
   - The `Text` and the `Limits` it takes are those of this version.
   - The `direction` of an `IndexTerm` and of a `SortOrder` is a `SortDirection` of `sqlite_format`.
-- tell which unique index was made before the value of its column (#74)
+- tell which unique index was made before the value of its column (#75)
   - `Uniqueness` has the field `is_before_value`, whether it is the UNIQUE of a generated column in front of its
     `AS (…)`. SQLite does not look for the expression of the column in the entries of such an index.
 
@@ -264,7 +264,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
   - An UPDATE that names the rowid more than once keeps it where the authorizer ignores the last of these names.
   - A foreign key over so many columns that the condition for it is higher than the limit on expressions is refused, as
     in SQLite.
-- find the last fault behind a call as SQLite does (#74)
+- find the last fault behind a call as SQLite does (#75)
   - Behind a fault, the ORDER BY and the FILTER of a function over several rows are looked at too, each on its own, and
     no aggregate stands in the arguments of another one there either. So the message is the one that SQLite shows:
     `SELECT abs(x) + sum(a) FILTER (WHERE y) FROM t` is `no such column: y`. It was `no such column: x`.
