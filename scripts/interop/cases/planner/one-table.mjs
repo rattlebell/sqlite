@@ -682,6 +682,34 @@ const subtypes = {
   ]),
 };
 
+// Such a value comes from the WHERE of the index and not from the row, and a column has no subtype.
+// exprPartidxExprLookup in expr.c.
+const fixedSubtypes = {
+  name: 'the subtype of a value that a partial index fixes',
+  setup: [
+    'CREATE TABLE t(a INT, b, c TEXT)',
+    'CREATE INDEX ta ON t(b) WHERE a = json_quote(1)',
+    "CREATE INDEX tc ON t(b) WHERE c = json('[1]')",
+    "INSERT INTO t VALUES (json_quote(1), 1, '[1]'), (json_quote(1), 2, '[2]'), (2, 3, '[1]')",
+    'CREATE TABLE s(a TEXT, b ANY) STRICT',
+    "CREATE INDEX sa ON s(b) WHERE a = json('[1]')",
+    "INSERT INTO s VALUES ('[1]', 1), ('[2]', 2)",
+    'CREATE TABLE one(x)',
+    'INSERT INTO one VALUES (1)',
+  ],
+  statements: [
+    ['a', 't', 'a = json_quote(1)'],
+    ['c', 't', "c = json('[1]')"],
+    ['a', 's', "a = json('[1]')"],
+  ].flatMap(([column, table, condition]) => [
+    `SELECT json_array(${column}), ${column}, b FROM ${table} WHERE ${condition}`,
+    `SELECT json_array(+${column}), json_object('k', ${column}) FROM ${table} WHERE ${condition}`,
+    `SELECT json_array(max(${column})), json_group_array(${column}) FROM ${table} WHERE ${condition}`,
+    `SELECT b FROM ${table} WHERE ${condition} AND json_array(${column}) = '[1]'`,
+    `SELECT json_array(${column}) FROM one LEFT JOIN ${table} ON ${condition}`,
+  ]),
+};
+
 const untrue = {
   name: 'conditions that a row with NULL cannot pass',
   setup: [
@@ -743,8 +771,8 @@ const markedConditions = {
 
 const topics = [
   rowids, indexed, ranges, orders, coverings, expressions, marks, keyed, ...statistics, impossible, failing,
-  nestedFilters, simplified, rowsInEntries, comparedRows, subtypes, untrue, rowidsBehindKeys, markedConditions,
-  hexadecimalWidths,
+  nestedFilters, simplified, rowsInEntries, comparedRows, subtypes, fixedSubtypes, untrue, rowidsBehindKeys,
+  markedConditions, hexadecimalWidths,
 ];
 
 export const plannerOneTableCases = createPlannerCases(topics);
