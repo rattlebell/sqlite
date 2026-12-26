@@ -133,7 +133,7 @@ const orders = [
   ...[
     'rowid', 'rowid DESC', 'id', 'id DESC', 'key', 'value', 'value DESC', 'type, value', 'rowid, key', 'key, rowid',
     '+rowid', 'value COLLATE NOCASE', 'value NULLS LAST', 'rowid NULLS LAST', 'fullkey DESC', 'json, rowid', '1', "'k'",
-    '-value', 'type DESC, rowid',
+    '-value', 'type DESC, rowid', 'rowid, 1 COLLATE RTRIM', 'rowid, 1 COLLATE BINARY', '1 COLLATE RTRIM',
   ].flatMap((order) => [
     `SELECT value, type FROM json_tree('[3,1,[2,"b","A"],null,1]') ORDER BY ${order}`,
     `SELECT value, type FROM json_tree('[3,1,[2,"b","A"],null,1]') ORDER BY ${order} LIMIT 3 OFFSET 1`,

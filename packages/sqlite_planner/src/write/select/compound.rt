@@ -1,0 +1,309 @@
+#![dialect(Rust)]
+
+//! The rows of a compound. `multiSelect` and `multiSelectByMerge` in `select.c`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{BoundCollation, ColumnIndex, OrderedValue};
+use rattlebell__sqlite_syntax::CompoundOperator;
+use rattlebell__sqlite_vm::{
+    Condition, CoroutineId, Instruction, KeySource, Label, RegisterRange, SubroutineId,
+};
+
+use crate::depth::COMPOUND_LEVELS;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::compound::{CompoundPlan, CompoundRows, MergePlan};
+use crate::plan::loops::RowDistinction;
+use crate::plan::select::{DistinctPlan, SelectBody, SelectPlan};
+use crate::write::record::register_of;
+use crate::write::routine::RoutineWriter;
+use crate::write::select::distinct::DistinctFilter;
+use crate::write::select::limit::RowLimit;
+use crate::write::select::sort_key::SortKey;
+use crate::write::select::RowDestination;
+
+/// A half of a merge, whose next row stands in `values` behind each step.
+#[derive(Clone, Copy)]
+struct MergedHalf {
+    coroutine: CoroutineId,
+    values: RegisterRange,
+}
+
+/// What a merge does with a row that goes out.
+struct MergeOutput<'d> {
+    /// What the row is compared with to leave out equal ones.
+    distinct: Option<DistinctFilter>,
+    limit: Option<RowLimit>,
+    /// Where the merge ends once enough rows went out.
+    end: Label,
+    destination: RowDestination<'d>,
+}
+
+/// The columns that a merge goes by, and what puts the rows of both halves in that order.
+struct MergeKey {
+    columns: Vec<ColumnIndex>,
+    key: SortKey,
+}
+
+impl MergeKey {
+    fn of(merge: &MergePlan) -> Result<MergeKey, PlanError> {
+        let columns = merge.order.iter().map(|term| match &term.value {
+            OrderedValue::Result { column, .. } => Ok(*column),
+            OrderedValue::Expression(_) => Err(PlanErrorKind::Inconsistent.into()),
+        });
+        let columns = columns.collect::<Result<_, PlanError>>()?;
+        Ok(MergeKey { columns, key: SortKey::of(merge.order.iter().map(|term| &term.order))? })
+    }
+
+    /// The first values of a row where they are the key as they stand.
+    fn front_of(&self, values: RegisterRange) -> Option<RegisterRange> {
+        let is_in_place = self.key.columns.len() == self.columns.len()
+            && self.columns.iter().enumerate().all(|(place, column)| place == column.position());
+        values.part(0, self.columns.len()).filter(|_| is_in_place)
+    }
+}
+
+impl RoutineWriter<'_> {
+    /// Gives out the rows of a compound. `limit` counts them where that is not left to the first query.
+    pub(crate) fn emit_compound(
+        &mut self,
+        compound: &CompoundPlan,
+        limit: Option<RowLimit>,
+        end: Label,
+        destination: RowDestination<'_>,
+    ) -> Result<(), PlanError> {
+        self.within_levels(COMPOUND_LEVELS, |writer| match &compound.rows {
+            CompoundRows::Sequence(queries) => writer.emit_sequence(queries, end, destination),
+            CompoundRows::Merge(merge) => writer.emit_merge(merge, limit, end, destination),
+        })
+    }
+
+    /// Each query behind the one before it, for as long as the LIMIT that the first one computes lets rows out.
+    fn emit_sequence(
+        &mut self,
+        queries: &[SelectPlan],
+        end: Label,
+        destination: RowDestination<'_>,
+    ) -> Result<(), PlanError> {
+        let Some((first, others)) = queries.split_first() else { return Ok(()) };
+        self.statement.lines.begin_group(&[b"COMPOUND QUERY"])?;
+        self.statement.lines.begin_group(&[b"LEFT-MOST SUBQUERY"])?;
+        let limit = self.emit_limited_rows(first, None, destination)?;
+        self.statement.lines.end_group();
+        for query in others {
+            if let Some(limit) = limit {
+                let condition = Condition::IsFalse { register: limit.rows_left(), if_null: false };
+                self.code.push(Instruction::JumpIf { condition, to: end });
+            }
+            self.statement.lines.begin_group(&[b"UNION ALL"])?;
+            self.emit_limited_rows(query, limit, destination)?;
+            self.statement.lines.end_group();
+        }
+        self.statement.lines.end_group();
+        Ok(())
+    }
+
+    /// Runs both halves side by side, and gives out the lesser one of their next rows each time.
+    fn emit_merge(
+        &mut self,
+        merge: &MergePlan,
+        limit: Option<RowLimit>,
+        end: Label,
+        destination: RowDestination<'_>,
+    ) -> Result<(), PlanError> {
+        let distinct = self.begin_merge(merge)?;
+        let limit_of_halves = limit.filter(|_| merge.limits_halves);
+        let left = self.write_half(&merge.left, b"LEFT", limit_of_halves)?;
+        let right = self.write_half(&merge.right, b"RIGHT", limit_of_halves)?;
+        self.write_merge(merge, (left, right), &MergeOutput { distinct, limit, end, destination })
+    }
+
+    /// What stands before the halves. The answer is what leaves out equal rows. Apart from `emit_merge`, and so is
+    /// `write_merge`, so that one merge within another one keeps nothing of them on the stack.
+    #[inline(never)]
+    fn begin_merge(&mut self, merge: &MergePlan) -> Result<Option<DistinctFilter>, PlanError> {
+        let operator = merge.operator;
+        let distinct = if operator == CompoundOperator::UnionAll { None } else { Some(distinct_plan(merge)) };
+        let distinct = distinct.map(|plan| self.distinct_filter(&plan)).transpose()?;
+        if let Some(filter) = distinct {
+            self.reset_distinct(filter);
+        }
+        self.statement.lines.begin_group(&[b"MERGE (", operator.spelling().as_bytes(), b")"])?;
+        Ok(distinct)
+    }
+
+    /// What stands behind the halves.
+    #[inline(never)]
+    fn write_merge(
+        &mut self,
+        merge: &MergePlan,
+        (left, right): (MergedHalf, MergedHalf),
+        output: &MergeOutput<'_>,
+    ) -> Result<(), PlanError> {
+        let begin = self.code.label();
+        self.code.push(Instruction::Jump { to: begin });
+        let gives_right = matches!(merge.operator, CompoundOperator::UnionAll | CompoundOperator::Union);
+        let give_left = self.write_merge_output(left, output)?;
+        let give_right = if gives_right { Some(self.write_merge_output(right, output)?) } else { None };
+        self.statement.lines.end_group();
+        self.write_steps(merge, (left, give_left), (right, give_right), (begin, output.end))
+    }
+
+    /// The steps from row to row, which begin at `begin`. EXCEPT and INTERSECT, which give out no row of the right
+    /// half, are over with the left one.
+    fn write_steps(
+        &mut self,
+        merge: &MergePlan,
+        (left, give_left): (MergedHalf, (SubroutineId, Label)),
+        (right, give_right): (MergedHalf, Option<(SubroutineId, Label)>),
+        (begin, end): (Label, Label),
+    ) -> Result<(), PlanError> {
+        let is_intersection = merge.operator == CompoundOperator::Intersect;
+        let compare = self.code.label();
+        let (left_ended, right_alone) = match give_right {
+            Some(give_right) => {
+                let step = self.write_rest(right, give_right, end);
+                (step.give, step.next)
+            }
+            None => (end, end),
+        };
+        let right_ended = if is_intersection { end } else { self.write_rest(left, give_left, end).give };
+
+        // A row of the left half that goes out, and the step to the next one.
+        let (give_row, next_left) = (self.code.label(), self.code.label());
+        self.code.place(give_row);
+        self.code.push(Instruction::Gosub { subroutine: give_left.0, to: give_left.1 });
+        self.code.place(next_left);
+        self.code.push(Instruction::Resume { coroutine: left.coroutine, if_ended: left_ended });
+        self.code.push(Instruction::Jump { to: compare });
+
+        let next_right = self.code.label();
+        let if_greater = match give_right {
+            Some((subroutine, to)) => {
+                let give_row = self.code.label();
+                self.code.place(give_row);
+                self.code.push(Instruction::Gosub { subroutine, to });
+                self.code.push(Instruction::Jump { to: next_right });
+                give_row
+            }
+            None => next_right,
+        };
+
+        self.code.place(begin);
+        self.code.push(Instruction::Resume { coroutine: left.coroutine, if_ended: right_alone });
+        self.code.place(next_right);
+        self.code.push(Instruction::Resume { coroutine: right.coroutine, if_ended: right_ended });
+        self.code.place(compare);
+        let key = MergeKey::of(merge)?;
+        let (of_left, of_right) = (self.write_merge_key(&key, left.values)?, self.write_merge_key(&key, right.values)?);
+        let order = self.code.key_order(key.key.columns);
+        self.code.push(Instruction::CompareKey {
+            left: KeySource::Registers { values: of_left, order },
+            right: of_right,
+            if_less: Some(if is_intersection { next_left } else { give_row }),
+            if_equal: Some(match merge.operator {
+                CompoundOperator::UnionAll | CompoundOperator::Intersect => give_row,
+                CompoundOperator::Union | CompoundOperator::Except => next_left,
+            }),
+            if_greater: Some(if_greater),
+        });
+        Ok(())
+    }
+
+    /// The rows of one half once the other one has no more.
+    fn write_rest(&mut self, half: MergedHalf, (subroutine, to): (SubroutineId, Label), end: Label) -> RestOfHalf {
+        let rest = RestOfHalf { give: self.code.label(), next: self.code.label() };
+        self.code.place(rest.give);
+        self.code.push(Instruction::Gosub { subroutine, to });
+        self.code.place(rest.next);
+        self.code.push(Instruction::Resume { coroutine: half.coroutine, if_ended: end });
+        self.code.push(Instruction::Jump { to: rest.give });
+        rest
+    }
+
+    /// Writes a half as a coroutine, which begins anew each time that the merge does.
+    fn write_half(
+        &mut self,
+        query: &SelectPlan,
+        title: &[u8],
+        limit: Option<RowLimit>,
+    ) -> Result<MergedHalf, PlanError> {
+        let limit = limit.map(|limit| self.limit_of_half(limit));
+        let (coroutine, values) = (self.code.coroutine(), self.code.registers(query.column_count()));
+        let destination = RowDestination::Coroutine { coroutine, values };
+        let (start, behind) = (self.code.label(), self.code.label());
+        self.code.push(Instruction::StartCoroutine { coroutine, at: start });
+        self.code.push(Instruction::Jump { to: behind });
+        self.code.place(start);
+        self.statement.lines.begin_group(&[title])?;
+        match &query.body {
+            // Straight to it, since as many merges stand inside of each other as a compound has queries.
+            SelectBody::Compound(inner) => {
+                let end = self.code.label();
+                self.emit_compound(inner, limit, end, destination)?;
+                self.code.place(end);
+            }
+            _ => {
+                self.emit_limited_rows(query, limit, destination)?;
+            }
+        }
+        self.statement.lines.end_group();
+        self.code.push(Instruction::EndCoroutine { coroutine });
+        self.code.place(behind);
+        Ok(MergedHalf { coroutine, values })
+    }
+
+    /// Writes the subroutine that gives out the row of a half. `generateOutputSubroutine`.
+    fn write_merge_output(
+        &mut self,
+        half: MergedHalf,
+        output: &MergeOutput<'_>,
+    ) -> Result<(SubroutineId, Label), PlanError> {
+        let (subroutine, start, left_out) = (self.code.subroutine(), self.code.label(), self.code.label());
+        self.code.place(start);
+        if let Some(filter) = output.distinct {
+            self.filter_distinct(filter, half.values, left_out);
+        }
+        self.skip_offset(output.limit, left_out);
+        self.emit_values(half.values, output.destination);
+        self.note_filled_filter(output.destination)?;
+        self.count_row(output.limit, output.end);
+        self.code.place(left_out);
+        self.code.push(Instruction::Return { subroutine });
+        Ok((subroutine, start))
+    }
+
+    /// The registers with the key of the row that stands in `values`.
+    fn write_merge_key(&mut self, key: &MergeKey, values: RegisterRange) -> Result<RegisterRange, PlanError> {
+        if let Some(front) = key.front_of(values) {
+            return Ok(front);
+        }
+        let record = self.code.registers(key.key.columns.len());
+        for (column, term) in key.columns.iter().zip(&key.key.terms) {
+            let from = register_of(values, column.position())?;
+            self.code.push(Instruction::Copy { from: from.into(), into: register_of(record, term.column)?.into() });
+            self.write_null_column(*term, record)?;
+        }
+        Ok(record)
+    }
+}
+
+/// Where the program gives out the rows that are left of a half.
+struct RestOfHalf {
+    /// With the one that stands there.
+    give: Label,
+    /// With the one behind it.
+    next: Label,
+}
+
+/// How equal rows of a merge are left out, which come together there. Each column compares as the order does.
+fn distinct_plan(merge: &MergePlan) -> DistinctPlan {
+    let mut collations = vec![BoundCollation::binary(); merge.left.column_count()];
+    for term in merge.order.iter() {
+        let OrderedValue::Result { column, .. } = &term.value else { continue };
+        if let Some(collation) = collations.get_mut(column.position()) {
+            *collation = Arc::clone(&term.order.collation);
+        }
+    }
+    DistinctPlan { distinction: RowDistinction::Together, collations }
+}

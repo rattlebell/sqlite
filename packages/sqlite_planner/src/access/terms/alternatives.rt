@@ -16,6 +16,7 @@ use crate::access::terms::{ConditionOrigin, Constraint, Operator, Term, TermCont
 use crate::error::PlanError;
 use crate::expression::definition::{disjuncts, has_query, passed_collate, rule_between};
 use crate::expression::inner_query::{with_own_queries, QueryCopies};
+use crate::expression::known_rows::KnownRows;
 use crate::expression::sources::SourceSet;
 
 /// How many pairs of terms of the two sides of an OR are looked at for one comparison that holds for both. SQLite looks
@@ -34,6 +35,9 @@ pub(crate) struct Alternatives {
     pub(crate) sides: Vec<Side>,
     /// The sources of which every side says something that an index could serve. `indexable`.
     pub(crate) searched: SourceSet,
+    /// The conditions of the sides where `searched` is empty. No search asks for them, but SQLite has made its copies
+    /// of what is in them by the time that it finds that out.
+    left_out: Vec<Vec<Term>>,
 }
 
 /// One side of an OR.
@@ -62,8 +66,10 @@ impl Analysis<'_> {
         let SplitOr { terms, conditions, searched, listed } = SplitOr::of(&operands, origin, context)?;
         let changed = changed_form(expression, &operands, &terms)?;
         let membership = if listed.is_empty() { None } else { membership_of(&terms, listed, context) };
-        let mut sides = Vec::new();
-        if !searched.is_empty() {
+        let (mut sides, mut left_out) = (Vec::new(), Vec::new());
+        if searched.is_empty() {
+            left_out.extend(conditions.into_iter().flatten());
+        } else {
             for (term, conditions) in terms.into_iter().zip(conditions) {
                 sides.push(match conditions {
                     Some(terms) => Side { expression: computed_form(term.form_in_tree())?, source: None, terms },
@@ -83,7 +89,7 @@ impl Analysis<'_> {
             });
         }
         let combined = combined_comparisons(&sides);
-        self.change(place, |term| term.alternatives = Some(Alternatives { sides, searched }));
+        self.change(place, |term| term.alternatives = Some(Alternatives { sides, searched, left_out }));
         for comparison in combined {
             let added = self.add(&comparison, origin, false);
             self.analyze(added)?;
@@ -97,25 +103,31 @@ impl Analysis<'_> {
     }
 }
 
-/// Gives each query in the list of an IN that follows from an OR, in the two bounds that follow from a BETWEEN, and in
-/// what a virtual table holds its column against, a number of its own, once all terms stand. SQLite computes the queries
-/// of such a copy apart from those of the whole condition, which is checked too, and from those of the other bound. The
-/// pairs that two rows are compared by are such copies too: the last pass of a RIGHT JOIN goes by the rows themselves.
-/// `copies` gets each of them with the query that it is a copy of.
+/// Gives each query in the list of an IN that follows from an OR, in the two bounds that follow from a BETWEEN or from
+/// a pattern, in a comparison of two rows the other way round, and in what a virtual table holds its column against, a
+/// number of its own, once all terms stand. SQLite computes the queries of such a copy apart from those of the whole
+/// condition, which is checked too, and from those of the other bound. The pairs that two rows are compared by are such
+/// copies too: the last pass of a RIGHT JOIN goes by the rows themselves. `copies` gets each of them with the query that
+/// it is a copy of.
 pub(crate) fn number_copies(
     terms: &mut [Term],
     copies: &mut QueryCopies,
     numbering: &mut Numbering,
 ) -> Result<(), PlanError> {
-    let is_bound = |term: &Term| {
+    let is_comparison_of = |term: &Term| {
         let whole = term.parent.and_then(|parent| terms.get(parent));
-        whole.is_some_and(|whole| matches!(whole.expression.kind, BoundExpressionKind::Between(_)))
+        whole.is_some_and(|whole| {
+            matches!(whole.expression.kind, BoundExpressionKind::Between(_) | BoundExpressionKind::Comparison(_))
+        })
     };
-    let are_bounds: Vec<bool> = terms.iter().map(is_bound).collect();
-    for (term, is_bound) in terms.iter_mut().zip(are_bounds) {
+    let are_comparisons: Vec<bool> = terms.iter().map(is_comparison_of).collect();
+    for (term, is_comparison) in terms.iter_mut().zip(are_comparisons) {
         let is_list = |membership: &BoundIn| matches!(membership.set, BoundInSet::List(_));
         let is_membership = matches!(&term.expression.kind, BoundExpressionKind::In(set) if is_list(set));
-        if (is_bound || is_membership) && !term.is_checked && has_query(&term.expression) {
+        // Of what a virtual table alone makes use of, SQLite copies only the value that a column is held against.
+        let is_for_virtual = matches!(term.operator(), Some(Operator::ForVirtual(_)));
+        let is_copy = (is_comparison || term.is_pattern_bound || is_membership) && !is_for_virtual;
+        if is_copy && !term.is_checked && has_query(&term.expression) {
             term.expression = with_own_queries(&term.expression, copies, numbering)?;
         }
         if let Some(value) = term.held_against.as_mut().filter(|value| has_query(value)) {
@@ -124,8 +136,9 @@ pub(crate) fn number_copies(
         if term.is_of_rows && term.is_checked && has_query(&term.expression) {
             term.expression = pair_with_own_queries(&term.expression, copies, numbering)?;
         }
-        for side in term.alternatives.iter_mut().flat_map(|alternatives| &mut alternatives.sides) {
-            number_copies(&mut side.terms, copies, numbering)?;
+        if let Some(Alternatives { sides, left_out, .. }) = &mut term.alternatives {
+            let conditions = sides.iter_mut().map(|side| &mut side.terms).chain(left_out);
+            conditions.map(|terms| number_copies(terms, copies, numbering)).collect::<Result<(), _>>()?;
         }
     }
     Ok(())
@@ -288,7 +301,7 @@ fn membership_of(sides: &[Term], sources: SourceSet, context: TermContext<'_>) -
         let sides = sides.get(start..)?;
         let common = sides.first()?.constraint?;
         looked_at = Some(common.source);
-        if let Some(equalities) = equalities_of(sides, common) {
+        if let Some(equalities) = equalities_of(sides, common, context.known_rows) {
             return membership(&equalities);
         }
     }
@@ -297,7 +310,11 @@ fn membership_of(sides: &[Term], sources: SourceSet, context: TermContext<'_>) -
 
 /// The comparisons of the column that the first side speaks of, unless another side speaks of another column of that
 /// source or has its values converted.
-fn equalities_of(sides: &[Term], common: Constraint) -> Option<Vec<&BoundComparison>> {
+fn equalities_of<'t>(
+    sides: &'t [Term],
+    common: Constraint,
+    known_rows: &KnownRows,
+) -> Option<Vec<&'t BoundComparison>> {
     let mut equalities: Vec<&BoundComparison> = Vec::with_capacity(sides.len());
     for term in sides {
         let constraint = term.constraint?;
@@ -310,8 +327,7 @@ fn equalities_of(sides: &[Term], common: Constraint) -> Option<Vec<&BoundCompari
         };
         let is_same =
             constraint.target == common.target && (constraint.target.is_some() || is_same_expression());
-        let keeps_values = equality.right.affinity.is_none_or(|affinity| Some(affinity) == equality.left.affinity);
-        if !is_same || !keeps_values {
+        if !is_same || !known_rows.keeps_affinity(equality) {
             return None;
         }
         equalities.push(equality);

@@ -87,8 +87,12 @@ const exchangedOperators = { '=': '=', '<': '>', '<=': '>=', '>': '<', '>=': '<=
 // The same with half of the comparisons of a column and a digit the other way round.
 const exchangeSides = (random, sql) =>
 {
-  const column = String.raw`(?:\w+\.)?(?:"d e"|[a-z]\w*)`;
-  const comparison = new RegExp(String.raw`(${column}|\b\d) ([<>]=?|=) (${column}|\d\b)`, 'gu');
+  const column = String.raw`(?:\w+\.)?(?:"[cd] [de]"|[a-z]\w*)`;
+  // The names of a collation and of a function and the x of a BLOB look like the name of a column, and that of a table
+  // stands before one.
+  const beginning = String.raw`(?<![\w."]|COLLATE )`;
+  const end = String.raw`${column}(?![\w(.'])|\d\b(?!\.)`;
+  const comparison = new RegExp(String.raw`${beginning}(${column}|\d) ([<>]=?|=) (${end})`, 'gu');
 
   return sql.replaceAll(comparison, (whole, left, operator, right) =>
     (random.pickBelow(2) === 0 ? whole : `${right} ${exchangedOperators[operator]} ${left}`));
