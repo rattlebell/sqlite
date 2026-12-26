@@ -386,8 +386,11 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   virtual table writes the cookie of its schema.
 - A handle does not hear that its database is detached, or that another connection dropped its table. The connection
   forgets it then, since a table that is created again under its name needs a new one. No name and no argument tells
-  such a table from the one before, so a connection that reads a schema outside of a statement forgets every handle of
-  it but those that `Machine::has_joined` names: these can hold something for the end of the transaction.
+  such a table from the one before, so a connection that has to read a schema again forgets every handle of it but those
+  that `Machine::has_joined` names: these can hold something for the end of the transaction. Where a nested program was
+  the first to need the schema, that waits for the end of the statement around it, which can be in the middle of a call
+  of a table. A schema that the statement itself changed, as `SqlCompiler::read_schema` reads it, loses no handle but
+  those that ended.
 - A statement that runs keeps the connection it began with while another one renames the table. To drop a table another
   running statement names is `VmError::Locked`.
 - The subtype of an argument reaches `filter` and `update`. It takes the place of `sqlite3_value_pointer`: a function
