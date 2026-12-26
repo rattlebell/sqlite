@@ -500,6 +500,22 @@ const statistics = [
   statements: statisticsQueries,
 }));
 
+// The widths decide between a table and its indexes, where every row is read. 0x190 is 400, and to the base 10 it is 0.
+const hexadecimalWidths = {
+  name: 'widths to the base 16',
+  setup: [
+    'CREATE TABLE t(a, b, c)',
+    'CREATE INDEX tba ON t(b, a)',
+    'INSERT INTO t VALUES (1, 2, 3), (4, 5, 6)',
+    'CREATE TABLE u(a VARCHAR(0x190), b VARCHAR(0x190), c INT)',
+    'CREATE INDEX ub ON u(b)',
+    'CREATE INDEX uca ON u(c, a)',
+    "INSERT INTO u VALUES ('a', 'b', 1), ('c', 'd', 2)",
+    ...writeStatistics([['t', 'tba', '1000 900 900 sz=0x190']]),
+  ],
+  statements: ['SELECT b FROM t', 'SELECT count(*) FROM t', 'SELECT count(*) FROM u'],
+};
+
 // SQLite takes a test for NULL of what is never NULL for false, before it computes anything.
 const impossible = {
   name: 'tests for NULL that no row passes',
@@ -752,7 +768,7 @@ const markedConditions = {
 const topics = [
   rowids, indexed, ranges, orders, coverings, expressions, marks, keyed, ...statistics, impossible, failing,
   convertedTwice, nestedFilters, simplified, rowsInEntries, comparedRows, subtypes, untrue, rowidsBehindKeys,
-  markedConditions,
+  markedConditions, hexadecimalWidths,
 ];
 
 export const plannerOneTableCases = createPlannerCases(topics);
