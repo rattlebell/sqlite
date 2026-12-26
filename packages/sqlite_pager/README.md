@@ -100,9 +100,9 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on a file 
 - `PagerError`, with `Display`. After `Busy`, `Interrupted`, or `Protocol` a call can be tried again. After
   `Vfs` or `Log` in a transaction that writes, only a rollback goes on. Three come of others in WAL mode: `Recovering`
   where one recovers the log for longer than the wait, `Stale` where one committed since the transaction that reads
-  began, which then cannot write, and `Protocol` where they left no moment in many tries to begin or to make the first
-  change, before which the transaction stays as it was. `is_busy` tells whether a transaction that begins anew may
-  succeed, which holds for `Busy`, `Recovering`, and `Stale`.
+  began, which then cannot write, and `Protocol` where they left no moment in many tries to begin, or to begin to write,
+  which leaves a transaction that reads as it was. No change meets one of the three. `is_busy` tells whether a
+  transaction that begins anew may succeed, which holds for `Busy`, `Recovering`, and `Stale`.
 - `PageImage` is `Arc<Vec<u8>>`, so a page that was read stays as it was when the page changes.
 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for `Pager` and for `Patience` and `Waiting`, which may

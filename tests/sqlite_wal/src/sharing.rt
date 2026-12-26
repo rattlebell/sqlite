@@ -1,16 +1,18 @@
 //! Several connections on one log, each step after the other: what each of them sees, who is told to wait or to begin
 //! again, and what those who may not write can do.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use rattlebell__sqlite_vfs::{LockKind, MemoryVfs, OpenMode, SharedVfs, Vfs};
+use rattlebell__sqlite_vfs::{LockKind, MemoryVfs, OpenMode, SharedMemory, SharedVfs, Vfs};
 use rattlebell__sqlite_wal::{CheckpointMode, WalError, WalFault, WalSync};
 use sqlite_test_support::files::{plant_file, read_file};
 use sqlite_test_support::logs::{
-    join_index, log_of, CHECKPOINT_LOCK, CHECKPOINT_MODES, PAGE_SIZE, RECOVER_LOCK, WRITE_LOCK,
+    join_index, log_of, CHECKPOINT_LOCK, CHECKPOINT_MODES, MARK_LOCKS, PAGE_SIZE, RECOVER_LOCK, WRITE_LOCK,
 };
 use sqlite_test_support::pages::page;
-use sqlite_test_support::watched_vfs::{files_without_write, refuse_every_call, WatchedVfs};
+use sqlite_test_support::watched_vfs::{
+    files_without_write, interrupt_every_call, refuse_every_call, Interlude, WatchedVfs,
+};
 
 use super::support::{
     marks, open_reader, read_number, write_number, LoggedDatabase, BACKFILL_COUNT_AT, DATABASE, INDEX, LOG,
@@ -21,6 +23,7 @@ pub fn run() {
     check_told_changes();
     check_told_beside_empty_logs();
     check_competing_writers();
+    check_mark_of_writer();
     check_long_index();
     check_more_readers_than_marks();
     check_restarts_beside_others();
@@ -122,6 +125,63 @@ fn check_competing_writers() {
     second.go_on_writing(WalSync::Commits).unwrap();
     second.commit_in(&[(1, 4)], 2).unwrap();
     assert_eq!((second.marks_seen(), pages_of(&mut first)), (vec![4, 3], vec![4, 3]));
+}
+
+/// The locks of the index that nobody but `index` holds, by their numbers. It holds none itself afterwards.
+fn free_locks(index: &mut SharedMemory) -> Vec<u32> {
+    let is_free = |lock: &u32| index.try_lock(*lock..lock + 1, LockKind::Exclusive).unwrap();
+    let free = (0..MARK_LOCKS.end).filter(is_free).collect();
+    index.unlock(0..MARK_LOCKS.end).unwrap();
+    free
+}
+
+/// A transaction that reads the database file alone has a mark from `begin_write` on, or is refused there, about 10
+/// seconds in. Behind it nobody refuses `prepare_pages`, whichever marks they take before any call of that.
+fn check_mark_of_writer() {
+    let mut frame_counts = Vec::new();
+    interrupt_every_call(|call| {
+        let files = MemoryVfs::new(1, 0);
+        let shared: SharedVfs = Arc::new(files.clone());
+        let watched = WatchedVfs::new(files);
+        let watched_files: SharedVfs = Arc::new(watched.clone());
+        let mut database = LoggedDatabase::open(&watched_files).unwrap();
+        commit(&mut database, &[(1, 1), (2, 1)], 2);
+        assert_eq!(checkpoint(&mut database, CheckpointMode::Full), (false, 2, 2));
+        let mut index = join_index(&shared, DATABASE);
+        database.wal.begin_read().unwrap();
+        assert_eq!(free_locks(&mut index), vec![0, 1, 2, 4, 5, 6, 7]);
+
+        assert_eq!(index.try_lock(MARK_LOCKS, LockKind::Exclusive), Ok(true));
+        let start = shared.now_milliseconds();
+        assert_eq!(database.wal.begin_write(), Err(WalError::Protocol));
+        assert!((9_800..10_100).contains(&(shared.now_milliseconds() - start)));
+        assert_eq!(free_locks(&mut index), vec![0, 1, 2, 4, 5, 6, 7]);
+        assert_eq!(database.marks_seen(), vec![1, 1]);
+
+        assert_eq!(database.wal.begin_write(), Ok(()));
+        // The first mark stands at the end of the log.
+        assert_eq!(free_locks(&mut index), vec![1, 2, 5, 6, 7]);
+        assert_eq!((database.marks_seen(), database.wal.frame_count()), (vec![1, 1], 2));
+        let index = Arc::new(Mutex::new(index));
+        let taker = index.clone();
+        let take: Interlude = Box::new(move || {
+            let mut index = taker.lock().unwrap();
+            for lock in MARK_LOCKS {
+                index.try_lock(lock..lock + 1, LockKind::Exclusive).unwrap();
+            }
+        });
+        watched.interrupt(vec![(call, take)]);
+        assert_eq!(database.go_on_writing(WalSync::Commits), Ok(()), "{}", call);
+        let is_reached = watched.lift_interludes();
+        frame_counts.push(database.wal.frame_count());
+        assert_eq!(free_locks(&mut index.lock().unwrap()), vec![1, 2, 3, 5, 6, 7], "{}", call);
+        database.commit_in(&[(2, 2)], 2).unwrap();
+        database.wal.end_read().unwrap();
+        assert_eq!(free_locks(&mut index.lock().unwrap()).len(), 8, "{}", call);
+        assert_eq!(pages_of(&mut LoggedDatabase::open(&shared).unwrap()), vec![1, 2], "{}", call);
+        is_reached
+    });
+    assert!(frame_counts.contains(&0) && frame_counts.contains(&2), "{:?}", frame_counts);
 }
 
 /// A log over the borders of two regions, which one connection writes and the other learns piece by piece.

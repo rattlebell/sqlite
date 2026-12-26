@@ -68,10 +68,11 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on files o
     `read_page(page) -> Result<Option<Vec<u8>>, WalError>` gives `None` where the database file has the page.
     `last_page(database_size) -> Result<Option<PageNumber>, WalError>` gives the last page of the database, or `None`
     where the size of its file counts, which has `database_size` bytes.
-  - Writing: `begin_write()` takes the right to write, which one connection has at a time, and
-    `prepare_pages(database, geometry, sync)` makes the log ready. Then `append` writes pages before the commit, which
-    the transaction may write again, and `commit(pages, last_page)` or `roll_back()` ends the writing. The transaction
-    reads on after both, and may write again from `begin_write` on.
+  - Writing: `begin_write()` takes the right to write, which one connection has at a time, and the read mark that a
+    writer needs. Others refuse nothing behind it. `prepare_pages(database, geometry, sync)` makes the log ready, and
+    starts it anew where it can. Then `append` writes pages before the commit, which the transaction may write again,
+    and `commit(pages, last_page)` or `roll_back()` ends the writing. The transaction reads on after both, and may write
+    again from `begin_write` on. One that prepared nothing leaves the log as it was.
   - Checkpoints: `checkpoint(database, mode, sync, wait)` gives a `CheckpointOutcome { is_busy, frame_count,
     backfilled }`. Above `Passive` it calls `wait` while a transaction is in its way, and goes on without that lock from
     the first `false` on.
@@ -82,9 +83,10 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on files o
 - `WalError`, with `Display`:
   - `Vfs`, a fault of the file system, and `Fault(WalFault)`, a log or an index that nobody can use.
   - `Busy`: another writer or checkpoint is in the way, or for `checkpoint` and `close` a transaction of this
-    connection. `Recovering`: another connection recovers the log. `Protocol`: a begin found no moment without a change
-    in 100 tries, about 10 seconds. Each can be tried again.
-  - `Stale`: somebody committed since the transaction began, so it has to end and begin again before it writes.
+    connection. `Recovering`: another connection recovers the log. `Protocol`: `begin_read` or `begin_write` found no
+    moment for its locks in 100 tries, about 10 seconds. Each can be tried again.
+  - `Stale`: somebody committed since the transaction began, so it has to end and begin again before it writes. So does
+    one whose `prepare_pages` failed in the middle of a new start of the log.
   - `ReadOnly`: the log or its index can only be read. `NeedsWrite`: the index has to be repaired by somebody who can
     write it.
   - `NoTransaction`: the call needs a transaction that is not open, or one that still can write.
@@ -104,7 +106,8 @@ Every public type but `Wal` has the lawful `Eq`, `Ord`, and `Hash`.
   Linux, and never this package and the C library in one process.
 - **A reader holds checkpoints back.** Nothing it may still ask the database file for is copied over, and the log
   starts anew only once nobody reads it, so a transaction that never ends lets the log grow. A writer counts as a reader
-  from its begin on, until `end_read`.
+  from its begin on, until `end_read`. One that began while the database file had the whole log holds two of the reader
+  locks from `begin_write` on, that of the file and that of a read mark, and only the mark once it writes pages.
 - **Files that can only be read.** With an index that somebody else keeps, such a connection reads like any other. Where
   nobody keeps it, it reads the log from its start by itself. Its lock then keeps every checkpoint back.
 - **What a crash leaves.** A commit counts once its last frame is in the file whole. A torn frame, a wrong checksum, and
