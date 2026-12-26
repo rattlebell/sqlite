@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+//! All pages of a database at once: in steps from one connection into another, and as the bytes of a file.
+
+use rattlebell__sqlite_format::PageNumber;
+use rattlebell__sqlite_pager::{CopyProgress, PageCopy, PagerError};
+use rattlebell__sqlite_vm::{CallError, DatabaseId, VmError};
+
+use crate::engine::compiler::Reach;
+use crate::engine::Engine;
+use crate::error::Error;
+
+/// A copy of a database of one engine into a database of another one, which stands there by half between two steps. The
+/// source keeps nothing of it.
+pub(crate) struct DatabaseCopy {
+    source: DatabaseId,
+    /// Which opening of the source the pages came from, by `ConnectedDatabases::opening_of`.
+    source_opening: Option<u64>,
+    destination: DatabaseId,
+    pages: PageCopy,
+}
+
+impl DatabaseCopy {
+    /// Finds both databases by their names, and refuses a destination in use. It changes nothing yet.
+    /// `sqlite3_backup_init` in `backup.c`
+    ///
+    /// The names count here alone. Behind a DETACH somebody else could have the name of the source, but nobody ever
+    /// gets its id again.
+    pub fn begin(
+        source: &Engine,
+        source_database: &str,
+        destination: &mut Engine,
+        destination_database: &str,
+    ) -> Result<DatabaseCopy, Error> {
+        let source = source.find_database(source_database)?;
+        let copy = DatabaseCopy {
+            source,
+            source_opening: None,
+            destination: destination.find_database(destination_database)?,
+            pages: PageCopy::default(),
+        };
+        copy.free_destination(destination)?;
+        Ok(copy)
+    }
+
+    /// Copies up to `count` further pages, and commits behind the last one. `sqlite3_backup_step`
+    ///
+    /// After an error the next step goes on, or begins anew where nothing is left of the pages before.
+    pub fn step(&mut self, source: &mut Engine, destination: &mut Engine, count: u32) -> Result<CopyProgress, Error> {
+        let copied = self.copy_pages(source, destination, count);
+        for engine in [source, &mut *destination] {
+            engine.follow_transaction(Reach::Nothing);
+        }
+        // Behind an error of the commit nobody can tell which of the two databases it is by now.
+        if copied.as_ref().map_or(true, CopyProgress::is_done) {
+            destination.databases.note_replaced(self.destination);
+            destination.note_changes();
+        }
+        Ok(copied?)
+    }
+
+    fn copy_pages(
+        &mut self,
+        source: &mut Engine,
+        destination: &mut Engine,
+        count: u32,
+    ) -> Result<CopyProgress, VmError> {
+        // The look at the settings opens a temporary database that is not there yet.
+        source.machine.pager_settings(self.source)?;
+        source.databases.follow_temporary(&mut source.machine);
+        let opening = source.databases.opening_of(self.source);
+        // `PageCopy` knows its source by numbers that a database counts from its opening on, and those of another one
+        // under the same id could be equal.
+        if opening.is_none() || opening != self.source_opening {
+            self.pages = PageCopy::default();
+            self.source_opening = opening;
+        }
+        let mut pages = source.machine.reader(self.source)?;
+        if pages.is_written() {
+            return Err(VmError::Btree(PagerError::Busy.into()));
+        }
+        destination.machine.copy_pages(self.destination, &mut self.pages, &mut pages, count)
+    }
+
+    /// Rolls back what of the copy stands in the destination by half. `sqlite3_backup_finish`
+    pub fn give_up(&self, destination: &mut Engine) -> Result<(), Error> {
+        self.free_destination(destination)
+    }
+
+    /// Has the destination in no transaction, or refuses one that somebody uses.
+    fn free_destination(&self, destination: &mut Engine) -> Result<(), Error> {
+        let freed = destination.machine.with_trees(self.destination, |_| Ok(()));
+        destination.follow_transaction(Reach::Nothing);
+        freed.map_err(|error| match error {
+            VmError::DatabaseInUse => CallError::failed("destination database is in use").into(),
+            error => error.into(),
+        })
+    }
+}
+
+impl Engine {
+    /// The bytes that the file of a database would have if the open transaction were committed now, with what stands in
+    /// its write-ahead log. An empty one has none. `sqlite3_serialize` in `memdb.c`
+    pub fn serialize(&mut self, database: &str) -> Result<Vec<u8>, Error> {
+        let database = self.find_database(database)?;
+        if database == DatabaseId::TEMPORARY && !self.machine.has_temporary() {
+            return Ok(Vec::new());
+        }
+        Ok(self.read_image(database)?)
+    }
+
+    fn read_image(&mut self, database: DatabaseId) -> Result<Vec<u8>, VmError> {
+        let mut pages = self.machine.reader(database)?;
+        let mut image = Vec::new();
+        for number in 1..=pages.page_count() {
+            let Some(page) = PageNumber::new(number) else { continue };
+            let bytes = pages.read_page(page)?;
+            if image.is_empty() {
+                let size = bytes.len().checked_mul(pages.page_count() as usize).ok_or(VmError::OutOfMemory)?;
+                image.try_reserve_exact(size).map_err(|_| VmError::OutOfMemory)?;
+            }
+            image.extend_from_slice(&bytes);
+        }
+        Ok(image)
+    }
+}
