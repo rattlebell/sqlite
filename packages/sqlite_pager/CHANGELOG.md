@@ -6,7 +6,7 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
 
 ### Breaking changes
 
-- share the log between connections (#76)
+- share the log between connections (#79)
   - `WalFault` has the new variant `DamagedIndex`.
   - The automatic checkpoint of `PagerSettings::auto_checkpoint_frames` runs at the end of the transaction that
     committed, in `end_read`, and no more within `commit`.

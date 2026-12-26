@@ -6,7 +6,7 @@ What changed for a user of `rattlebell__sqlite_wal` in each release, the newest 
 
 ### Breaking changes
 
-- share the log between connections (#76)
+- share the log between connections (#79)
   - A `Wal` is the log as one connection has it, beside others of the same process, of other processes, and of programs
     with the C library. `Wal::open` takes the `SharedMemory` of its index, and the caller holds the shared lock on the
     database file. With `SharedMemory::open_private` and the exclusive lock the log belongs to one connection, as before.
