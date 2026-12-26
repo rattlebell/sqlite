@@ -60,6 +60,7 @@ With `&LinuxVfs` in place of `&vfs`, the same function writes a file of Linux.
   it has no comparison.
   - `MemoryVfs::new(seed: u64, now_milliseconds: i64) -> MemoryVfs`: the random bytes repeat for the same seed, and
     both clocks stand until `sleep` moves them on, without a wait.
+  - `MemoryVfs::open_unnamed() -> OpenFile`: an empty file in memory that no path names and no other handle shares.
 - `VfsError { operation, kind, errno }`, `VfsOperation`, `VfsErrorKind`, `OpenMode`, `SyncMode`, `LockKind`,
   `ByteRange`, `InvalidByteRange`, a unit struct, and `LinuxVfs` have the lawful `Eq`, `Ord`, and `Hash`; the two errors
   have `Display`.
