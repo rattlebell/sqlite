@@ -1,9 +1,6 @@
 import { askForValue, expectAnswer } from '../../bench.mjs';
-import { expectNoDifferences } from '../../differences.mjs';
-import {
-  askPackage, askSqlite, findAnswerDifferences, isInTransaction, openSession, startDatabase,
-} from '../../planner/sessions.mjs';
-import { findDifferencesBehind } from '../../planner/shown-statements.mjs';
+import { createStatementCheck } from '../../connection/sessions.mjs';
+import { askPackage, askSqlite, findAnswerDifferences, isInTransaction } from '../../planner/sessions.mjs';
 import { MANY_ROWS } from '../../planner/sql-parts.mjs';
 import { buildRunQuestion, decodeHex, encodeStatement, statementToHex } from '../../syntax/questions.mjs';
 import { createTopicCases } from '../../topics.mjs';
@@ -122,13 +119,6 @@ const compareMeasures = async ({ sqlite, packageProgram }, statement) =>
   return sqliteText === packageText ? [] : [`sqlite3 tells\n${sqliteText}\nthe package tells\n${packageText}`];
 };
 
-const compareMeasuredTopic = async (bench, { statements, setup }, { encoding }) =>
-{
-  const session = await openSession(bench, 'connection');
-  await startDatabase(session, { encoding: encoding, setup: setup });
-  expectNoDifferences(await findDifferencesBehind(statements, (statement) => compareMeasures(session, statement)));
-};
-
 // The two programs of one statement have other numbers of instructions, so each one here takes either far fewer than
 // the interval or far more.
 const INTERVAL = 2000;
@@ -191,24 +181,17 @@ const compareLimited = async (session, statement) =>
   ];
 };
 
-const compareLimitedTopic = async (bench, { statements, setup }, { encoding }) =>
-{
-  const session = await openSession(bench, 'connection');
-  await startDatabase(session, { encoding: encoding, setup: setup });
-  expectNoDifferences(await findDifferencesBehind(statements, (statement) => compareLimited(session, statement)));
-};
-
 export const connectionCounterCases = [
   ...createTopicCases({
     subject: 'the trace and the counters of a connection',
     firstSeed: 0,
     topics: measuredTopics,
-    check: compareMeasuredTopic,
+    check: createStatementCheck(compareMeasures),
   }),
   ...createTopicCases({
     subject: 'the progress handler of a connection',
     firstSeed: 0,
     topics: limitedTopics,
-    check: compareLimitedTopic,
+    check: createStatementCheck(compareLimited),
   }),
 ];

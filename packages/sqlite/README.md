@@ -375,8 +375,9 @@ fn count_within(connection: &Connection, sql: &str, limit: Duration) -> Result<O
   module, a file system, and a busy handler of the program go on until they return, and a text is compiled to its end.
 - **Nothing is ended where nothing runs**, and the next statement runs as ever. A `Rows` that stands on a row runs: its
   next step fails, and until it is ended or dropped so does each other statement.
-- **A commit, a rollback, and a checkpoint of the log that began go through**, since each ends by itself. But a `COMMIT`
-  that still waits for the lock of another connection is ended, and its transaction is rolled back.
+- **A commit, a rollback, and a checkpoint of the log that began go through**, since each ends by itself, also where a
+  table of `fts5` or of a module still writes what it kept. But a `COMMIT` that waits for the lock of another connection
+  is ended, and its transaction is rolled back.
 - **A script stops**, also where the interrupt comes between two of its statements. SQLite would run the next one.
 
 ### Counting what was done
@@ -520,8 +521,8 @@ statement names another file, neither by ATTACH nor by `VACUUM INTO`. Where you 
   all rows with a GROUP BY 44 million. The most that was found is 160 million, for `PRAGMA integrity_check` over 400 MB
   of the smallest rows. A text that means to take long, such as a join of a large table with itself, ran 6 to 9 million
   in a second, so it ends after about a minute. A file of more than about 4 GB needs a higher bound for the check. A
-  commit, a rollback, and a checkpoint of the log are not cut short, neither by this bound nor by an interrupt or a
-  progress handler, since they end by themselves.
+  commit, a rollback, and a checkpoint of the log copy their pages whatever the bound is. Only what a table of `fts5` or
+  of a module still writes at the commit counts for it.
 - **1,000,000,000 bytes of temporary files**, `Limits::temporary_bytes`, then `ErrorKind::Full`. A sort of all rows of
   that file took 273 MB, and an index over its longest column 328 MB. A sort of large blobs writes 1 GB in a second.
 
