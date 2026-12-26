@@ -7,7 +7,18 @@ What changed for a user of `rattlebell__sqlite_wal` in each release, the newest 
 ### Breaking changes
 
 - share the log between connections (#76)
-  - `WalFault` has the new variant `DamagedIndex`.
+  - A `Wal` is the log as one connection has it, beside others of the same process, of other processes, and of programs
+    with the C library. `Wal::open` takes the `SharedMemory` of its index, and the caller holds the shared lock on the
+    database file. With `SharedMemory::open_private` and the exclusive lock the log belongs to one connection, as before.
+  - `Wal::open` looks at no content. The first `begin_read` recovers what a crash left, and answers its faults.
+  - `WalTransaction` is gone, since a `Wal` has one transaction. `begin_read` begins it and tells whether somebody else
+    changed the log, `end_read` in the place of `end` ends it, and every other call goes without it.
+  - `begin_write` only takes the right to write. `prepare_pages` behind it takes the database file, the geometry, and the
+    level.
+  - `Wal::checkpoint` takes a closure that waits for the transactions in its way, and is `WalError::Busy` within a
+    transaction of its own.
+  - `WalError` has the new variants `Recovering`, `Protocol`, `ReadOnly`, and `NeedsWrite`, and `NoTransaction` in the
+    place of `NotWriting`. `WalFault` has the new variant `DamagedIndex`.
 - build on `rattlebell__sqlite_vfs` 0.2.0 (#52)
   - `Wal::open` takes a `SharedVfs` of this version.
 - tell how far a checkpoint is without one (#74)
