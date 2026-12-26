@@ -151,7 +151,7 @@ describe('findRuleBreaches of a source file', () =>
       { name: 'one over several lines', text: 'use rattlebell__sqlite_vm::{\n  Affinity,\n  Condition,\n};', line: 1 },
       { name: 'one in a nested list', text: 'use {\n  std::A, rattlebell__sqlite_vm::{cast, Root}};', line: 2 },
       { name: 'one in a list of its own', text: 'use rattlebell__sqlite_vm::{Affinity, {Condition}};', line: 1 },
-      { name: 'one by its full path', text: 'struct A(\nrattlebell__sqlite_vm::Label);', line: 2 },
+      { name: 'one by its full path', text: 'struct A(\nrattlebell__sqlite_vm::Program);', line: 2 },
       { name: 'a longer name than one allowed', text: 'use rattlebell__sqlite_vm::Comparisons;', line: 1 },
     ].map((testCase) => ({ ...testCase, path: plannerPlanPath, rule: 'rule 7' })),
     { name: 'an unknown module', path: plannerUnknownPath, text: 'use crate::error::A;', rule: 'rule 7', line: 1 },

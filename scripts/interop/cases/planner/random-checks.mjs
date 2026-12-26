@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 
-import { damageDatabase, isDifferenceStated } from '../../damage.mjs';
+import { askForSchemaPages, damageDatabase, isDifferenceStated } from '../../damage.mjs';
 import { expectNoDifferences } from '../../differences.mjs';
 import { encodings } from '../../layouts.mjs';
 import { loadDamagedFile, openDamagedFile, READ_SCHEMA_AGAIN, rewrite } from '../../planner/damaged-files.mjs';
 import { compareStatement, openSession, startDatabase } from '../../planner/sessions.mjs';
 import { isPicked, maybe } from '../../random.mjs';
 import { createSeedCases } from '../../topics.mjs';
-import { wordToText } from '../../values.mjs';
+import { encodeText, wordToText } from '../../values.mjs';
 
 // The checks of the rows over random databases, whose schema random texts replace once the rows stand in them. Each is
 // checked as it is, and then with a damage of its pages, such as an end that is cut off.
@@ -88,13 +88,19 @@ const buildIndex = (random, { name, table, key, condition }) =>
   return `CREATE ${unique}INDEX ${name} ON ${table}(${otherKey})${formatCondition(otherCondition)}`;
 };
 
+const buildInsert = (name, count, pickRow) =>
+{
+  const rows = repeat(count, () => `(${pickRow().join(', ')})`);
+
+  return `INSERT OR IGNORE INTO ${name} VALUES ${rows.join(', ')}`;
+};
+
 const buildRows = (random, { name, form }, count) =>
 {
   const pickFirst = () =>
     form === 'integer key' ? random.pickFrom(['NULL', '1', '7', '300', '70000']) : pickValue(random);
-  const rows = repeat(count, () => `(${[pickFirst(), ...repeat(3, () => pickValue(random))].join(', ')})`);
 
-  return `INSERT OR IGNORE INTO ${name} VALUES ${rows.join(', ')}`;
+  return buildInsert(name, count, () => [pickFirst(), ...repeat(3, () => pickValue(random))]);
 };
 
 const changeRows = (random, table) =>
@@ -206,10 +212,9 @@ const buildKeyDatabase = (random) =>
   const buildFamilyRows = ({ name, form }) =>
   {
     const pickFirst = () => random.pickFrom(form === 'integer key' ? ['NULL', '1', '2', '3'] : keyValues);
-    const rows = repeat(1 + random.pickBelow(12), () =>
-      `(${[pickFirst(), ...repeat(2, () => random.pickFrom(keyValues))].join(', ')})`);
 
-    return `INSERT OR IGNORE INTO ${name} VALUES ${rows.join(', ')}`;
+    return buildInsert(name, 1 + random.pickBelow(12), () =>
+      [pickFirst(), ...repeat(2, () => random.pickFrom(keyValues))]);
   };
 
   return {
@@ -226,7 +231,7 @@ const buildKeyChecks = () => ['', '(c)', '(d)'].map((table) => `PRAGMA foreign_k
 
 const MALFORMED = 'database disk image is malformed';
 
-const malformedRow = `t:${Buffer.from(MALFORMED).toString('hex')}`;
+const malformedRow = encodeText(MALFORMED, 'UTF-8');
 
 const isStartOf = (rows, longer) => rows.length <= longer.length && rows.every((row, i) => row === longer[i]);
 
@@ -267,7 +272,7 @@ const compareChecks = async (session, checks) =>
 
 const isDifferent = ({ differences }) => differences.length > 0;
 
-const isFault = ({ rows }) => rows.some((row) => row !== `t:${Buffer.from('ok').toString('hex')}`);
+const isFault = ({ rows }) => rows.some((row) => row !== encodeText('ok', 'UTF-8'));
 
 const checkDatabase = async (session, kind, { random, encoding }) =>
 {
@@ -278,8 +283,7 @@ const checkDatabase = async (session, kind, { random, encoding }) =>
   const texts = [...setup, ...damage].join(';\n');
   const compared = await compareChecks(session, kind.buildChecks(random));
   const differences = compared.flatMap((answers) => answers.differences.map((text) => `${texts}\n${text}`));
-  const pages = await session.sqlite.ask("SELECT group_concat(pageno) FROM dbstat WHERE name = 'sqlite_schema';");
-  const database = { file: file, pageSize: PAGE_SIZE, schemaPages: pages.split(',').map(Number) };
+  const database = { file: file, pageSize: PAGE_SIZE, schemaPages: await askForSchemaPages(session.sqlite) };
   let leftOutCount = 0;
 
   for (let i = 0; i < DAMAGE_COUNT; i += 1)

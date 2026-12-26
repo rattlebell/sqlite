@@ -173,6 +173,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     values.
   - `Instruction::SeekNearKey` finds the entry whose computed reals differ from a key in their last bits, and
     `Instruction::EntryRowid` reads the rowid of an entry.
+  - `StrictType::stored_types` gives the types of the values that a record holds for a column of a STRICT table, and
+    `ValueType::name` what `typeof` answers.
 
 ### Fixes
 
