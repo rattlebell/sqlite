@@ -35,6 +35,10 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
 
 ### Fixes
 
+- read and write a part of a row by its own pages (#NN)
+  - A cursor knows the overflow pages that it came by, so `Btree::read_payload` and `Btree::overwrite_payload` go to a
+    later part of the same row without those before it. A write looks no more at the pages behind its part, so one there
+    that the chain names twice is not found by it.
 - tell the page size of an empty database (#39)
   - `Btree::begin_write` keeps the transaction that reads where the first page of an empty database cannot be made. It
     ended that after a failure of the file system, and answered a failure of the way back in place of the first one.
