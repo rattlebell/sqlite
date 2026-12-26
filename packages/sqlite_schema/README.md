@@ -85,6 +85,9 @@ The schema:
 - `Catalog` holds the schemas of a connection, each under its own id: `new(main, temporary)`, `attach`, `detach`, and
   `replace`. `find_relation`, `find_index`, and `find_trigger` look a name up as SQLite does: in the temporary database
   first, then in the main one, then in those that are attached.
+- A temporary trigger whose table went with a `detach` keeps its name and never runs, until `replace` has it look for the
+  table again. Behind an own CREATE or DROP, and for the first read of an attached database, SQLite does not read the
+  temporary schema anew, so `replace_after_own_change` takes the schema there.
 - `Table` says what its CREATE means: each `Column` with its affinity, collation, and `ColumnValue`, the `RowKey`, the
   indexes, the CHECK constraints, and the foreign keys. An expression of it stands there as a tree of `sqlite_syntax`;
   `BoundTable` holds the bound one.
@@ -476,7 +479,8 @@ limit. Beside them:
 - **A shadow table whose suffix holds an underscore** is one from the start. SQLite takes it for any other table until
   something connects its virtual table, unless the row of that one stands behind its own.
 - **A temporary trigger on a bare name of a table in another database** follows that name whenever a schema is read.
-  SQLite keeps the table it had until it reads the temporary schema again.
+  SQLite keeps the table it had until it reads the temporary schema again. One whose table was gone at such a read, which
+  SQLite forgets, is there again as soon as a database with the table is attached, and in SQLite with the next read.
 - **Five or more temporary triggers on tables of other databases** run in the order they were made. SQLite takes the
   order of its hash table.
 - **`PRAGMA table_list`** has its rows in the order of the catalog, where SQLite has that of its hash table.

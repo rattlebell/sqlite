@@ -151,6 +151,11 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - tell which unique index was made before the value of its column (#75)
   - `Uniqueness` has the field `is_before_value`, whether it is the UNIQUE of a generated column in front of its
     `AS (…)`. SQLite does not look for the expression of the column in the entries of such an index.
+- keep a temporary trigger behind the DETACH of the database of its table (#NN)
+  - `TriggerTable` has the field `place`, a `TablePlace`, in place of `is_in_own_database`: `OwnDatabase`,
+    `OtherDatabase`, or `DetachedDatabase`.
+  - `Catalog::replace` has a trigger of the last kind look for its table again. Behind an own CREATE or DROP, and for the
+    first read of an attached database, call `Catalog::replace_after_own_change`, which leaves it as it is.
 
 ### Features
 
@@ -202,6 +207,9 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
+- keep a temporary trigger behind the DETACH of the database of its table (#NN)
+  - It keeps its name, never runs, and goes with DROP TRIGGER, as in SQLite. The name was free before, DROP TRIGGER said
+    `no such trigger`, and a database attached again under the old name set the trigger off.
 - complete what a planner asks of constants and triggers (#61)
   - An aggregate in a WHERE, in the ON of an inner join, in an ORDER BY beside no window, or behind an alias is taken
     where a constant decides the AND or the OR around it, as in SQLite, which never computes it there:
