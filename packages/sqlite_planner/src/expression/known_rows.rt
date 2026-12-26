@@ -1,0 +1,122 @@
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{
+    may_lack_row, BoundColumn, BoundExpression, BoundExpressionKind, BoundInSet, BoundSource, BoundSourceKind,
+    BoundTable, BoundVirtualTable, RowReference, SourceId,
+};
+
+use crate::expression::definition::is_same_place;
+use crate::expression::indexed::can_give_subtype;
+
+/// What is known of the rows that a query reads, right where it is planned: those of its sources and of the sources
+/// around it, whose values SQLite takes for columns, and computed ones. `TK_COLUMN` against `TK_AGG_COLUMN` and
+/// `TK_AGG_FUNCTION`.
+pub(crate) struct KnownRows {
+    /// The sources with a table of the queries planned so far. A query comes before those within it.
+    sources: BTreeMap<SourceId, KnownSource>,
+    /// The first number of a source that is no row of the statement itself, but one computed for the plan.
+    first_added: SourceId,
+    /// The rows that a query around gathers right now, which the arguments of its functions read. They count as
+    /// computed.
+    pub(crate) gathered: BTreeSet<SourceId>,
+    /// The values of functions whose arguments hold a query that reads the rows around it.
+    pub(crate) over_correlated_queries: BTreeSet<BoundColumn>,
+    /// The values of functions that can have a subtype.
+    pub(crate) with_subtypes: BTreeSet<BoundColumn>,
+}
+
+/// A source as each query that can name its columns knows it.
+struct KnownSource {
+    table: KnownTable,
+    /// Whether an outer join can leave it without a row, by the joins as they are written. SQLite marks the names of
+    /// its columns for that, and takes the marks back in no query within that of the source. `EP_CanBeNull` in
+    /// `sqliteInt.h`.
+    can_lack_row: bool,
+}
+
+enum KnownTable {
+    Stored(Arc<BoundTable>),
+    Virtual(Arc<BoundVirtualTable>),
+}
+
+impl KnownRows {
+    /// Nothing yet, for a statement whose own sources have numbers below `first_added`.
+    pub(crate) fn new(first_added: SourceId) -> KnownRows {
+        KnownRows {
+            sources: BTreeMap::new(),
+            first_added,
+            gathered: BTreeSet::new(),
+            over_correlated_queries: BTreeSet::new(),
+            with_subtypes: BTreeSet::new(),
+        }
+    }
+
+    /// Takes in the sources of a query, with their joins as they are written.
+    pub(crate) fn take_in_sources(&mut self, sources: &[BoundSource]) {
+        for (place, source) in sources.iter().enumerate() {
+            let table = match &source.kind {
+                BoundSourceKind::Table { table, .. } => KnownTable::Stored(Arc::clone(table)),
+                BoundSourceKind::Virtual { table, .. } => KnownTable::Virtual(Arc::clone(table)),
+                BoundSourceKind::Query { .. } | BoundSourceKind::Recursive(_) => continue,
+            };
+            let can_lack_row = may_lack_row(sources.iter().map(|source| source.join), place);
+            self.sources.insert(source.id, KnownSource { table, can_lack_row });
+        }
+    }
+
+    /// The virtual table that has the columns of a source, or `None` for any other one and for a computed row.
+    pub(crate) fn virtual_table(&self, source: SourceId) -> Option<&BoundVirtualTable> {
+        match &self.source(source)?.table {
+            KnownTable::Virtual(table) => Some(table),
+            KnownTable::Stored(_) => None,
+        }
+    }
+
+    /// Whether a column can be NULL, for a query within that of its source or for a place in the latter where no mark is
+    /// taken back. A computed value always can. `TK_COLUMN` in `sqlite3ExprCanBeNull` in `expr.c`.
+    pub(crate) fn can_be_null(&self, column: &BoundColumn) -> bool {
+        let RowReference::Source(source) = column.row else { return true };
+        self.source(source).is_none_or(|known| {
+            let table = match &known.table {
+                KnownTable::Stored(table) => &table.table,
+                KnownTable::Virtual(table) => table.declared.table(),
+            };
+            known.can_lack_row || table.can_be_null(column.field)
+        })
+    }
+
+    fn source(&self, source: SourceId) -> Option<&KnownSource> {
+        self.sources.get(&source).filter(|_| !self.is_computed(source))
+    }
+
+    /// Whether a term of WHERE holds a query that reads the rows around it, also where that one stands in another query
+    /// or in the arguments of a function that a computed row has the value of. The set of a term that is an IN, and no
+    /// NOT IN, does not count itself, since SQLite looks at it another way. `TERM_VARSELECT` in `whereInt.h`,
+    /// `exprAnalyze` in `whereexpr.c`.
+    pub(crate) fn holds_correlated_query(&self, term: &BoundExpression) -> bool {
+        term.descent().expressions().any(|(part, _)| match &part.kind {
+            BoundExpressionKind::Exists(subquery) | BoundExpressionKind::Subquery(subquery) => subquery.is_correlated,
+            BoundExpressionKind::In(set) => match &set.set {
+                BoundInSet::Query(subquery) => {
+                    subquery.is_correlated && (set.is_negated || !is_same_place(part, term))
+                }
+                BoundInSet::List(_) => false,
+            },
+            BoundExpressionKind::Column(column) => self.over_correlated_queries.contains(column),
+            _ => false,
+        })
+    }
+
+    /// `can_give_subtype` for an expression that can read the functions of computed rows.
+    pub(crate) fn can_give_subtype(&self, expression: &BoundExpression) -> bool {
+        can_give_subtype(expression, |column| self.with_subtypes.contains(column))
+    }
+
+    /// Whether a row is a computed one.
+    pub(crate) fn is_computed(&self, row: SourceId) -> bool {
+        row >= self.first_added || self.gathered.contains(&row)
+    }
+}
