@@ -1,0 +1,690 @@
+//! Values that stay open to be read and written in parts. The codes and messages are those that `sqlite3_blob_open` and
+//! its siblings of SQLite 3.55.0 give for the same calls, but where a comment names a difference.
+
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
+
+use rattlebell__sqlite::{
+    AutoVacuum, Blob, BlobAccess, BlobPlace, Connection, Error, ErrorKind, Flag, MemoryVfs, NewDatabase, PageGeometry,
+    PageSize, Settings, TextEncoding, VmError,
+};
+use sqlite_test_support::files::{plant_file, read_file};
+use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
+
+use crate::support::{
+    connect, connect_in_encoding, connect_to, failure, message, plant_free_page_count, rows, settings_over, told, PATH,
+};
+
+pub fn run() {
+    values_are_read_and_written_in_parts();
+    a_blob_is_a_stream();
+    a_text_has_the_encoding_of_the_file();
+    what_cannot_be_opened_is_refused_as_in_sqlite();
+    columns_in_use_are_not_written();
+    parts_past_the_end_change_nothing();
+    a_changed_row_ends_its_blob();
+    a_blob_goes_from_row_to_row();
+    a_rollback_ends_a_blob();
+    a_commit_waits_for_a_blob_that_writes();
+    a_dropped_blob_is_closed();
+    a_changed_schema_leaves_a_blob();
+    a_blob_goes_to_no_column_of_another_name();
+    a_blob_keeps_its_database();
+    a_write_is_no_change_of_a_row();
+    a_schema_of_another_connection_is_read();
+    a_guard_that_ended_opens_no_blob();
+    a_hardened_connection_checks_the_file_first();
+    a_part_costs_its_own_pages();
+    failures_of_the_file_leave_the_value_whole();
+}
+
+const SHELF: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b); \
+    INSERT INTO t VALUES(1, 'first', x'0102'), (2, 'second', 7), (3, 'third', NULL), (4, 2.5, 1.5)";
+
+const ABORTED: (ErrorKind, i32, &str) = (ErrorKind::Aborted, 4, "query aborted");
+const ROLLED_BACK: (ErrorKind, i32, &str) = (ErrorKind::Aborted, 516, "abort due to ROLLBACK");
+
+fn place(table: &'static str, column: &'static str, rowid: i64) -> BlobPlace<'static> {
+    BlobPlace { database: "main", table, column, rowid }
+}
+
+/// The column `a` of the table `t`.
+fn open(connection: &Connection, rowid: i64, access: BlobAccess) -> Blob<'_> {
+    match connection.open_blob(place("t", "a", rowid), access) {
+        Ok(blob) => blob,
+        Err(error) => panic!("{}", error.message()),
+    }
+}
+
+fn read(blob: &Blob<'_>, offset: u64, length: usize) -> Result<Vec<u8>, Error> {
+    let mut bytes = vec![0; length];
+    blob.read_at(offset, &mut bytes).map(|()| bytes)
+}
+
+/// All bytes of a value.
+fn read_whole(blob: &Blob<'_>) -> Vec<u8> {
+    read(blob, 0, blob.length().unwrap() as usize).unwrap()
+}
+
+#[track_caller]
+fn fails_with<Answer>(answer: Result<Answer, Error>, expected: (ErrorKind, i32, &str)) {
+    let (kind, code, message) = failure(answer);
+    assert_eq!((kind, code, message.as_str()), expected);
+}
+
+/// The code and the message with which a value is not opened.
+fn refusal(connection: &Connection, place: BlobPlace<'_>, access: BlobAccess) -> (ErrorKind, i32, String) {
+    match connection.open_blob(place, access) {
+        Ok(_) => panic!("{place:?} is opened"),
+        Err(error) => told(error),
+    }
+}
+
+fn values_are_read_and_written_in_parts() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.run_script(SHELF).unwrap();
+    let mut blob = connection.open_blob(BlobPlace { database: "MAIN", ..place("T", "A", 1) }, BlobAccess::ReadWrite);
+    let blob = blob.as_mut().unwrap();
+    assert_eq!(blob.length(), Ok(5));
+    assert_eq!(read(blob, 1, 3), Ok(b"irs".to_vec()));
+    blob.write_at(0, b"F").unwrap();
+    blob.write_at(3, b"ST").unwrap();
+    blob.write_at(5, b"").unwrap();
+    assert_eq!(read_whole(blob), b"FirST");
+    // Every statement of the connection sees it.
+    assert_eq!(rows(&connection, "SELECT a FROM t WHERE id = 1"), ["FirST"]);
+    // Another handle on the same value goes on beside a write.
+    let mut beside = open(&connection, 1, BlobAccess::ReadWrite);
+    blob.write_at(1, b"I").unwrap();
+    assert_eq!(read_whole(&beside), b"FIrST");
+    beside.write_at(2, b"R").unwrap();
+    assert_eq!(read_whole(blob), b"FIRST");
+    beside.close().unwrap();
+}
+
+fn a_blob_is_a_stream() {
+    let connection = connect_to(SHELF);
+    let mut blob = open(&connection, 1, BlobAccess::ReadWrite);
+    let mut bytes = [0; 4];
+    assert_eq!((blob.read(&mut bytes).unwrap(), &bytes), (4, b"firs"));
+    // The calls with an offset are apart from it.
+    assert_eq!(read(&blob, 0, 1), Ok(b"f".to_vec()));
+    assert_eq!((blob.read(&mut bytes).unwrap(), bytes[0]), (1, b't'));
+    assert_eq!(blob.read(&mut bytes).unwrap(), 0);
+    assert_eq!(blob.write(b"x").unwrap(), 0);
+    assert_eq!(blob.seek(SeekFrom::Start(0)).unwrap(), 0);
+    blob.write_all(b"FI").unwrap();
+    assert_eq!(blob.seek(SeekFrom::Current(1)).unwrap(), 3);
+    assert_eq!(blob.write_all(b"STxx").unwrap_err().kind(), io::ErrorKind::WriteZero);
+    blob.flush().unwrap();
+    assert_eq!(blob.seek(SeekFrom::End(-5)).unwrap(), 0);
+    for before in [SeekFrom::End(-6), SeekFrom::Current(-1)] {
+        assert_eq!(blob.seek(before).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+    let mut whole = Vec::new();
+    assert_eq!(blob.read_to_end(&mut whole).unwrap(), 5);
+    assert_eq!(whole, b"FIrST");
+    assert_eq!(blob.seek(SeekFrom::Start(u64::MAX)).unwrap(), u64::MAX);
+    assert_eq!(blob.read(&mut bytes).unwrap(), 0);
+    blob.move_to(2).unwrap();
+    assert_eq!((blob.read(&mut bytes).unwrap(), &bytes), (4, b"seco"));
+
+    // One that ended is an error, and no end of the stream.
+    blob.seek(SeekFrom::End(0)).unwrap();
+    connection.execute("DELETE FROM t", ()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(blob.read(&mut bytes).unwrap_err().to_string(), Error::from(VmError::Aborted).to_string());
+        assert!(blob.write(b"").is_err());
+    }
+}
+
+fn a_text_has_the_encoding_of_the_file() {
+    let cases: [(TextEncoding, &[u8]); 3] = [
+        (TextEncoding::Utf8, b"a\xc3\xa9"),
+        (TextEncoding::Utf16Le, b"a\0\xe9\0"),
+        (TextEncoding::Utf16Be, b"\0a\0\xe9"),
+    ];
+    for (encoding, expected) in cases {
+        let files = MemoryVfs::new(1, 0);
+        let connection = connect_in_encoding(&files, encoding);
+        connection.run_script("CREATE TABLE t(a); INSERT INTO t VALUES('a\u{e9}')").unwrap();
+        // A connection that knows nothing of the file yet finds the encoding.
+        for connection in [connection, connect(&files)] {
+            let blob = open(&connection, 1, BlobAccess::Read);
+            assert_eq!(read_whole(&blob), expected, "{encoding:?}");
+        }
+    }
+}
+
+fn what_cannot_be_opened_is_refused_as_in_sqlite() {
+    let connection = connect_to(SHELF);
+    connection
+        .run_script(
+            "CREATE VIEW v AS SELECT * FROM t; CREATE TABLE w(a PRIMARY KEY, b) WITHOUT ROWID; \
+             CREATE TABLE g(a, b AS (a)); CREATE VIRTUAL TABLE f USING fts5(x)",
+        )
+        .unwrap();
+    let cases = [
+        (BlobPlace { database: "nodb", ..place("t", "a", 1) }, "no such table: nodb.t"),
+        (BlobPlace { database: "temp", ..place("t", "a", 1) }, "no such table: temp.t"),
+        (place("T2", "a", 1), "no such table: main.T2"),
+        (place("t\0", "a", 1), "no such table: main.t\0"),
+        (place("V", "a", 1), "cannot open view: V"),
+        (place("W", "a", 1), "cannot open table without rowid: W"),
+        (place("G", "a", 1), "cannot open table with generated columns: G"),
+        (place("F", "x", 1), "cannot open virtual table: F"),
+        (place("json_each", "x", 1), "cannot open virtual table: json_each"),
+        (BlobPlace { database: "nodb", ..place("json_each", "x", 1) }, "cannot open virtual table: json_each"),
+        (place("T", "Z", 1), "no such column: \"Z\""),
+        (place("t", "rowid", 1), "no such column: \"rowid\""),
+    ];
+    for (place, message) in cases {
+        for access in [BlobAccess::Read, BlobAccess::ReadWrite] {
+            let expected = (ErrorKind::Statement, 1, String::from(message));
+            assert_eq!(refusal(&connection, place, access), expected);
+        }
+    }
+    let cases = [
+        (place("t", "id", 1), "cannot open value of type null"),
+        (place("t", "a", 9), "no such rowid: 9"),
+        (place("t", "a", i64::MIN), "no such rowid: -9223372036854775808"),
+        (place("t", "b", 2), "cannot open value of type integer"),
+        (place("t", "b", 3), "cannot open value of type null"),
+        (place("t", "b", 4), "cannot open value of type real"),
+    ];
+    for (place, message) in cases {
+        let expected = (ErrorKind::Failed, 1, String::from(message));
+        assert_eq!(refusal(&connection, place, BlobAccess::ReadWrite), expected);
+    }
+    // The row has nothing of a column that came later.
+    connection.execute("ALTER TABLE t ADD COLUMN c DEFAULT 'later'", ()).unwrap();
+    assert_eq!(refusal(&connection, place("t", "c", 1), BlobAccess::Read).2, "cannot open value of type null");
+
+    connection.execute("PRAGMA query_only = 1", ()).unwrap();
+    let read_only = (ErrorKind::ReadOnly, 8, String::from("attempt to write a readonly database"));
+    assert_eq!(refusal(&connection, place("t", "a", 1), BlobAccess::ReadWrite), read_only);
+    assert_eq!(read_whole(&open(&connection, 1, BlobAccess::Read)), b"first");
+    assert_eq!(connection.is_autocommit(), Ok(true));
+}
+
+fn columns_in_use_are_not_written() {
+    let connection = connect_to(
+        "CREATE TABLE parent(k INTEGER PRIMARY KEY); \
+         CREATE TABLE child(a REFERENCES parent, b REFERENCES parent UNIQUE, c); \
+         INSERT INTO child VALUES('a', 'b', 'c'); \
+         CREATE TABLE part(id INTEGER PRIMARY KEY, a, b, c); INSERT INTO part VALUES(1, 'a', 'b', 'c'); \
+         CREATE INDEX part_a ON part(a) WHERE part.B > 1 AND id > 0; \
+         CREATE TABLE computed(a, b); INSERT INTO computed VALUES('a', 'b'); \
+         CREATE INDEX computed_a ON computed(a || 'x'); \
+         CREATE TABLE alias(id INTEGER PRIMARY KEY, a); INSERT INTO alias VALUES(1, 'x'); \
+         CREATE INDEX alias_id ON alias(id); PRAGMA foreign_keys = 0",
+    );
+    let (key, index) = ("cannot open foreign key column for writing", "cannot open indexed column for writing");
+    let (null, open) = ("cannot open value of type null", "");
+    // What a table and a column give without foreign keys, and with them.
+    let cases = [
+        ("child", "a", open, key),
+        ("child", "b", index, index),
+        ("child", "c", open, open),
+        ("part", "a", index, index),
+        ("part", "b", index, index),
+        ("part", "c", open, open),
+        // SQLite takes the name in the WHERE for the rowid.
+        ("part", "id", null, null),
+        // It does not look into an expression.
+        ("computed", "b", index, index),
+        ("alias", "id", index, index),
+        ("alias", "a", open, open),
+    ];
+    for enforces in [false, true] {
+        connection.set_flag(Flag::ForeignKeys, enforces).unwrap();
+        for (table, column, without_keys, with_keys) in cases {
+            let expected = if enforces { with_keys } else { without_keys };
+            let opened = connection.open_blob(place(table, column, 1), BlobAccess::ReadWrite);
+            let told = opened.map_or_else(|error| String::from(error.message()), |_| String::new());
+            assert_eq!(told, expected, "{table}.{column} {enforces}");
+            // To be read it is there.
+            assert_eq!(connection.open_blob(place(table, column, 1), BlobAccess::Read).is_ok(), column != "id");
+        }
+    }
+}
+
+fn parts_past_the_end_change_nothing() {
+    let connection = connect_to(SHELF);
+    let past = (ErrorKind::Failed, 1, "SQL logic error");
+    let mut blob = open(&connection, 1, BlobAccess::ReadWrite);
+    assert_eq!(read(&blob, 5, 0), Ok(Vec::new()));
+    for (offset, length) in [(0, 6), (5, 1), (6, 0), (u64::MAX, 1), (u64::MAX, 0)] {
+        let mut into = vec![7; length];
+        fails_with(blob.read_at(offset, &mut into), past);
+        assert!(into.iter().all(|byte| *byte == 7));
+        fails_with(blob.write_at(offset, &into), past);
+    }
+    assert_eq!(read_whole(&blob), b"first");
+    drop(blob);
+
+    let mut blob = open(&connection, 1, BlobAccess::Read);
+    for bytes in ["F", ""] {
+        let read_only = (ErrorKind::ReadOnly, 8, "attempt to write a readonly database");
+        fails_with(blob.write_at(0, bytes.as_bytes()), read_only);
+    }
+    fails_with(blob.write_at(0, b"beyond"), past);
+    assert_eq!(read_whole(&blob), b"first");
+}
+
+fn a_changed_row_ends_its_blob() {
+    let changes = [
+        "UPDATE t SET a = 'other' WHERE id = 1",
+        // Another column, and one that gets the value it has.
+        "UPDATE t SET b = 1 WHERE id = 1",
+        "UPDATE t SET a = a WHERE id = 1",
+        "UPDATE t SET id = 10 WHERE id = 1",
+        "REPLACE INTO t VALUES(1, 'first', NULL)",
+        "DELETE FROM t WHERE id = 1",
+        "DELETE FROM t",
+    ];
+    for change in changes {
+        for access in [BlobAccess::Read, BlobAccess::ReadWrite] {
+            let connection = connect_to(SHELF);
+            let mut blob = open(&connection, 1, access);
+            connection.execute("UPDATE t SET a = 'another row' WHERE id = 2", ()).unwrap();
+            connection.execute("INSERT INTO t VALUES(0, 'before', 1)", ()).unwrap();
+            assert_eq!(read(&blob, 0, 5), Ok(b"first".to_vec()));
+
+            connection.execute(change, ()).unwrap();
+            // The range counts first, as in SQLite, and the length stays until a call finds the row changed.
+            fails_with(read(&blob, 0, 6), (ErrorKind::Failed, 1, "SQL logic error"));
+            assert_eq!(blob.length(), Ok(5));
+            for _ in 0..2 {
+                fails_with(read(&blob, 0, 5), ABORTED);
+                assert_eq!(blob.length(), Ok(0));
+            }
+            fails_with(read(&blob, 0, 6), (ErrorKind::Failed, 1, "SQL logic error"));
+            fails_with(blob.write_at(0, b"F"), ABORTED);
+            fails_with(blob.move_to(2), ABORTED);
+            blob.close().unwrap();
+        }
+    }
+    // That a blob only reads is found before the change of its row. SQLite tells of the change at once.
+    let connection = connect_to(SHELF);
+    let mut blob = open(&connection, 1, BlobAccess::Read);
+    connection.execute("DELETE FROM t WHERE id = 1", ()).unwrap();
+    assert_eq!(failure(blob.write_at(0, b"F")).0, ErrorKind::ReadOnly);
+    fails_with(read(&blob, 0, 1), ABORTED);
+    fails_with(blob.write_at(0, b"F"), ABORTED);
+
+    // A trigger changes the row as a statement does.
+    let connection = connect_to(SHELF);
+    connection
+        .execute("CREATE TRIGGER r AFTER DELETE ON t BEGIN UPDATE t SET b = 0 WHERE id = 1; END", ())
+        .unwrap();
+    let blob = open(&connection, 1, BlobAccess::Read);
+    connection.execute("DELETE FROM t WHERE id = 2", ()).unwrap();
+    fails_with(read(&blob, 0, 1), ABORTED);
+}
+
+fn a_blob_goes_from_row_to_row() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.run_script(SHELF).unwrap();
+    let mut blob = open(&connection, 1, BlobAccess::ReadWrite);
+    blob.write_at(0, b"F").unwrap();
+    blob.move_to(2).unwrap();
+    assert_eq!((blob.length(), read_whole(&blob)), (Ok(6), b"second".to_vec()));
+    // The write before the move waits for the end of the blob.
+    assert_eq!(rows(&connect(&files), "SELECT a FROM t WHERE id = 1"), ["first"]);
+    blob.write_at(0, b"S").unwrap();
+    // A row that changed meanwhile is left as any other one.
+    connection.execute("DELETE FROM t WHERE id = 2", ()).unwrap();
+    blob.move_to(3).unwrap();
+    assert_eq!(read_whole(&blob), b"third");
+    blob.move_to(3).unwrap();
+    blob.close().unwrap();
+    assert_eq!(rows(&connect(&files), "SELECT a FROM t"), ["First", "third", "2.5"]);
+
+    for (rowid, message) in [(9, "no such rowid: 9"), (4, "cannot open value of type real")] {
+        let mut blob = open(&connection, 1, BlobAccess::Read);
+        fails_with(blob.move_to(rowid), (ErrorKind::Failed, 1, message));
+        assert_eq!(blob.length(), Ok(0));
+        fails_with(read(&blob, 0, 1), ABORTED);
+        fails_with(blob.move_to(1), ABORTED);
+        blob.close().unwrap();
+    }
+}
+
+fn a_rollback_ends_a_blob() {
+    // One that writes ends so in SQLite too. One that reads goes on there, over the row as it was before, unless the
+    // schema changed. `sqlite3BtreeTripAllCursors` in `btree.c`.
+    for undo in ["ROLLBACK", "ROLLBACK TO s"] {
+        for access in [BlobAccess::Read, BlobAccess::ReadWrite] {
+            let connection = connect_to(SHELF);
+            connection.run_script("BEGIN; SAVEPOINT s; UPDATE t SET a = 'FIRST' WHERE id = 1").unwrap();
+            let mut blob = open(&connection, 1, access);
+            assert_eq!(read_whole(&blob), b"FIRST");
+            if access == BlobAccess::ReadWrite {
+                blob.write_at(0, b"x").unwrap();
+            }
+            connection.execute(undo, ()).unwrap();
+            let is_partly_undone = access == BlobAccess::Read && undo != "ROLLBACK";
+            let expected = if is_partly_undone { ABORTED } else { ROLLED_BACK };
+            fails_with(read(&blob, 0, 5), expected);
+            fails_with(blob.write_at(0, b"x"), expected);
+            fails_with(blob.move_to(2), expected);
+            assert_eq!(blob.length(), Ok(0));
+            // It is in the way of nothing.
+            blob.close().unwrap();
+            assert_eq!(rows(&connection, "SELECT a FROM t WHERE id = 1"), ["first"]);
+        }
+    }
+    // The end of a guard borrows it, so a blob of it cannot be there any more. A failure can roll back beside one.
+    let mut connection = connect_to(SHELF);
+    let transaction = connection.begin().unwrap();
+    let blob = open(&transaction, 1, BlobAccess::Read);
+    transaction.execute("INSERT OR ROLLBACK INTO t(id) VALUES(1)", ()).unwrap_err();
+    fails_with(read(&blob, 0, 1), ROLLED_BACK);
+}
+
+fn a_commit_waits_for_a_blob_that_writes() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.run_script(SHELF).unwrap();
+    connection.run_script("BEGIN; SAVEPOINT before").unwrap();
+    let mut blob = open(&connection, 1, BlobAccess::ReadWrite);
+    blob.write_at(0, b"F").unwrap();
+    let refused = [
+        ("RELEASE before", "cannot release savepoint - SQL statements in progress"),
+        ("COMMIT", "cannot commit transaction - SQL statements in progress"),
+        ("SAVEPOINT s", "cannot open savepoint - SQL statements in progress"),
+    ];
+    for (statement, expected) in refused {
+        assert_eq!(message(&connection, statement), (5, String::from(expected)));
+    }
+    assert_eq!(read_whole(&blob), b"First");
+    blob.close().unwrap();
+    assert_eq!(rows(&connect(&files), "SELECT a FROM t WHERE id = 1"), ["first"]);
+    connection.execute("COMMIT", ()).unwrap();
+    assert_eq!(rows(&connect(&files), "SELECT a FROM t WHERE id = 1"), ["First"]);
+
+    // One that reads lets the transaction end, and keeps the lock to read.
+    connection.execute("BEGIN", ()).unwrap();
+    connection.execute("UPDATE t SET a = 'SECOND' WHERE id = 2", ()).unwrap();
+    let blob = open(&connection, 1, BlobAccess::Read);
+    connection.run_script("SAVEPOINT s; RELEASE s; COMMIT").unwrap();
+    assert_eq!(read_whole(&blob), b"First");
+    let other = connect(&files);
+    assert_eq!(rows(&other, "SELECT a FROM t WHERE id = 2"), ["SECOND"]);
+    assert_eq!(message(&other, "DELETE FROM t"), (5, String::from("database is locked")));
+    drop(blob);
+    assert_eq!(other.execute("DELETE FROM t WHERE id > 2", ()), Ok(2));
+
+    // Outside of a transaction the close commits, and tells where it cannot: the writes are gone then.
+    let mut blob = open(&connection, 1, BlobAccess::ReadWrite);
+    blob.write_at(0, b"X").unwrap();
+    let held = other.open_blob(place("t", "a", 2), BlobAccess::Read).unwrap();
+    let (kind, code, _) = failure(blob.close());
+    assert_eq!((kind, code), (ErrorKind::Busy, 5));
+    assert_eq!(read_whole(&held), b"SECOND");
+    drop(held);
+    assert_eq!(rows(&connection, "SELECT a FROM t WHERE id = 1"), ["First"]);
+}
+
+fn a_dropped_blob_is_closed() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.run_script(SHELF).unwrap();
+    let mut blob = open(&connection, 1, BlobAccess::ReadWrite);
+    blob.write_at(0, b"F").unwrap();
+    let other = connect(&files);
+    assert_eq!(message(&other, "DELETE FROM t"), (5, String::from("database is locked")));
+    drop(blob);
+    assert_eq!(rows(&other, "SELECT a FROM t WHERE id = 1"), ["First"]);
+    assert_eq!(other.execute("DELETE FROM t", ()), Ok(4));
+
+    // Of two that write the last one commits.
+    other.run_script("INSERT INTO t VALUES(1, 'first', 0)").unwrap();
+    let mut first = open(&connection, 1, BlobAccess::ReadWrite);
+    let second = open(&connection, 1, BlobAccess::ReadWrite);
+    first.write_at(0, b"F").unwrap();
+    first.close().unwrap();
+    assert_eq!(rows(&other, "SELECT a FROM t"), ["first"]);
+    drop(second);
+    assert_eq!(rows(&other, "SELECT a FROM t"), ["First"]);
+}
+
+fn a_changed_schema_leaves_a_blob() {
+    let locked = (6, String::from("database table is locked"));
+    let connection = connect_to(SHELF);
+    let mut blob = open(&connection, 1, BlobAccess::Read);
+    for change in ["CREATE TABLE z(a)", "ALTER TABLE t ADD COLUMN c", "CREATE INDEX t_b ON t(b)"] {
+        connection.execute(change, ()).unwrap();
+        assert_eq!(read_whole(&blob), b"first", "{change}");
+        blob.move_to(2).unwrap();
+        assert_eq!(read_whole(&blob), b"second", "{change}");
+        blob.move_to(1).unwrap();
+    }
+    for change in ["DROP TABLE z", "DROP TABLE t"] {
+        assert_eq!(message(&connection, change), locked);
+    }
+    assert_eq!(read_whole(&blob), b"first");
+    drop(blob);
+    connection.execute("DROP TABLE z", ()).unwrap();
+
+    let mut blob = open(&connection, 1, BlobAccess::ReadWrite);
+    blob.write_at(0, b"F").unwrap();
+    connection.execute("CREATE TABLE z(a)", ()).unwrap();
+    blob.write_at(1, b"I").unwrap();
+    // An index gets no old value of a column that is open to be written.
+    assert_eq!(message(&connection, "CREATE INDEX t_a ON t(a)"), locked);
+    for change in ["DROP TABLE t", "ALTER TABLE t ADD COLUMN d", "ALTER TABLE t DROP COLUMN c"] {
+        assert_eq!(message(&connection, change), locked, "{change}");
+    }
+    connection.execute("ALTER TABLE t RENAME COLUMN c TO d", ()).unwrap();
+    assert_eq!(read_whole(&blob), b"FIrst");
+    blob.close().unwrap();
+    assert_eq!(rows(&connection, "SELECT a FROM t WHERE id = 1"), ["FIrst"]);
+    assert_eq!(rows(&connection, "PRAGMA integrity_check"), ["ok"]);
+
+    // A rollback of a new schema ends one that only reads, there too.
+    connection.run_script("BEGIN; CREATE TABLE y(a)").unwrap();
+    let blob = open(&connection, 1, BlobAccess::Read);
+    connection.execute("ROLLBACK", ()).unwrap();
+    fails_with(read(&blob, 0, 1), ROLLED_BACK);
+    // `sqlite3_blob_close` tells the 516 once more.
+    blob.close().unwrap();
+
+    // The program itself may write the schema.
+    let mut blob = connection.open_blob(place("sqlite_schema", "name", 1), BlobAccess::ReadWrite).unwrap();
+    assert_eq!(read_whole(&blob), b"t");
+    blob.write_at(0, b"t").unwrap();
+}
+
+/// SQLite goes on by the place that the column had, whatever stands there by now.
+fn a_blob_goes_to_no_column_of_another_name() {
+    let cases = [
+        ("ALTER TABLE t RENAME COLUMN a TO q", "no such column: \"a\""),
+        ("ALTER TABLE t RENAME TO u", "no such table: main.t"),
+    ];
+    for (change, expected) in cases {
+        let connection = connect_to(SHELF);
+        let mut blob = open(&connection, 1, BlobAccess::Read);
+        connection.execute(change, ()).unwrap();
+        assert_eq!(read_whole(&blob), b"first");
+        fails_with(blob.move_to(2), (ErrorKind::Statement, 1, expected));
+        fails_with(read(&blob, 0, 1), ABORTED);
+    }
+}
+
+fn a_blob_keeps_its_database() {
+    let connection = connect_to(SHELF);
+    connection
+        .run_script("ATTACH ':memory:' AS o; CREATE TABLE o.t(a); INSERT INTO o.t VALUES('abc'); \
+            CREATE TEMP TABLE t(a); INSERT INTO temp.t VALUES('temporary')")
+        .unwrap();
+    for access in [BlobAccess::Read, BlobAccess::ReadWrite] {
+        let mut blob = connection.open_blob(BlobPlace { database: "o", ..place("t", "a", 1) }, access).unwrap();
+        assert_eq!(message(&connection, "DETACH o"), (1, String::from("database o is locked")));
+        let expected = (1, String::from("cannot VACUUM - SQL statements in progress"));
+        assert_eq!(message(&connection, "VACUUM"), expected);
+        assert_eq!(read_whole(&blob), b"abc");
+        assert_eq!(blob.write_at(0, b"a").is_ok(), access == BlobAccess::ReadWrite);
+    }
+    assert_eq!(read_whole(&open(&connection, 1, BlobAccess::Read)), b"first");
+    let temporary = BlobPlace { database: "temp", ..place("t", "a", 1) };
+    assert_eq!(read_whole(&connection.open_blob(temporary, BlobAccess::Read).unwrap()), b"temporary");
+    connection.execute("DETACH o", ()).unwrap();
+    connection.execute("VACUUM", ()).unwrap();
+    let gone = BlobPlace { database: "o", ..place("t", "a", 1) };
+    assert_eq!(refusal(&connection, gone, BlobAccess::Read).2, "no such table: o.t");
+}
+
+fn a_write_is_no_change_of_a_row() {
+    let connection = connect_to(
+        "CREATE TABLE t(a CHECK(a <> 'xx')); CREATE TABLE log(a); \
+         CREATE TRIGGER r AFTER UPDATE ON t BEGIN INSERT INTO log VALUES(1); END; \
+         INSERT INTO t VALUES('ab')",
+    );
+    let counts = (connection.changes(), connection.total_changes(), connection.last_insert_rowid());
+    let mut blob = open(&connection, 1, BlobAccess::ReadWrite);
+    blob.write_at(0, b"xx").unwrap();
+    blob.close().unwrap();
+    assert_eq!((connection.changes(), connection.total_changes(), connection.last_insert_rowid()), counts);
+    assert_eq!(rows(&connection, "SELECT a FROM t"), ["xx"]);
+    assert_eq!(rows(&connection, "SELECT count(*) FROM log"), ["0"]);
+}
+
+fn a_schema_of_another_connection_is_read() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.run_script(SHELF).unwrap();
+    assert_eq!(read_whole(&open(&connection, 1, BlobAccess::Read)), b"first");
+    let other = connect(&files);
+    // The column has another place, and the table another root.
+    other
+        .run_script(
+            "ALTER TABLE t RENAME TO old; CREATE TABLE filler(a); CREATE TABLE t(x, y, a); \
+             INSERT INTO t VALUES(1, 2, 'anew')",
+        )
+        .unwrap();
+    assert_eq!(read_whole(&open(&connection, 1, BlobAccess::Read)), b"anew");
+    other.run_script("CREATE TABLE late(a); INSERT INTO late VALUES('late')").unwrap();
+    let blob = connection.open_blob(place("late", "a", 1), BlobAccess::Read).unwrap();
+    assert_eq!(read_whole(&blob), b"late");
+    drop(blob);
+    other.execute("CREATE INDEX t_a ON t(a)", ()).unwrap();
+    let (_, _, told) = refusal(&connection, place("t", "a", 1), BlobAccess::ReadWrite);
+    assert_eq!(told, "cannot open indexed column for writing");
+    other.execute("DROP TABLE late", ()).unwrap();
+    let (_, _, told) = refusal(&connection, place("late", "a", 1), BlobAccess::Read);
+    assert_eq!(told, "no such table: main.late");
+}
+
+fn a_guard_that_ended_opens_no_blob() {
+    let mut connection = connect_to(SHELF);
+    let transaction = connection.begin().unwrap();
+    let mut blob = open(&transaction, 1, BlobAccess::Read);
+    transaction.execute("COMMIT", ()).unwrap();
+    // As the rows of a query it goes on, but to nothing new.
+    assert_eq!(read_whole(&blob), b"first");
+    let ended = "the transaction has ended before, by a statement or by a failure";
+    assert_eq!(failure(blob.move_to(2)).2, ended);
+    let refused = transaction.open_blob(place("t", "a", 1), BlobAccess::Read);
+    assert_eq!(refused.err().map(told).unwrap().2, ended);
+}
+
+fn a_hardened_connection_checks_the_file_first() {
+    let files = MemoryVfs::new(1, 0);
+    connect(&files).run_script(SHELF).unwrap();
+    let settings = || Settings { vfs: Arc::new(files.clone()), ..Settings::hardened() };
+    let hardened = || Connection::open_with(Settings { place: settings_over(settings().vfs).place, ..settings() });
+    assert_eq!(read_whole(&open(&hardened().unwrap(), 1, BlobAccess::Read)), b"first");
+    plant_free_page_count(&files, PATH, 1);
+    assert_eq!(read_whole(&open(&connect(&files), 1, BlobAccess::Read)), b"first");
+    let refused = refusal(&hardened().unwrap(), place("t", "a", 1), BlobAccess::Read);
+    assert_eq!((refused.0, refused.1), (ErrorKind::Corrupt, 11));
+}
+
+/// A connection over a file whose calls are counted, with pages of 512 bytes and a cache for a few of them.
+fn connect_counted(watched: &WatchedVfs) -> Connection {
+    let geometry = PageGeometry::new(PageSize::new(512).unwrap(), 0).unwrap();
+    let new_database = NewDatabase { geometry, auto_vacuum: AutoVacuum::Off, ..NewDatabase::default() };
+    let settings = settings_over(Arc::new(watched.clone()));
+    Connection::open_with(Settings { new_database, cache_bytes: 10 * 512, ..settings }).unwrap()
+}
+
+/// The calls of the file system that a job makes.
+fn calls_of(watched: &WatchedVfs, job: impl FnOnce()) -> usize {
+    watched.refuse(Refusal::Nothing);
+    job();
+    watched.calls()
+}
+
+fn a_part_costs_its_own_pages() {
+    let files = MemoryVfs::new(1, 0);
+    let watched = WatchedVfs::new(files.clone());
+    let connection = connect_counted(&watched);
+    // About 2000 pages.
+    connection.run_script("CREATE TABLE t(a); INSERT INTO t VALUES(zeroblob(1000000))").unwrap();
+    let mut blob = open(&connection, 1, BlobAccess::ReadWrite);
+    let mut part = [9; 100];
+    let first = calls_of(&watched, || blob.read_at(100, &mut part).unwrap());
+    assert!(first < 5, "{first}");
+    // The way to the end is gone along once, since each page names the next.
+    let along = calls_of(&watched, || blob.read_at(999_900, &mut part).unwrap());
+    assert!((1900..2100).contains(&along), "{along}");
+    for offset in [500_000, 10_000, 999_900, 250_000] {
+        let calls = calls_of(&watched, || blob.read_at(offset, &mut part).unwrap());
+        assert!(calls < 5, "{offset}: {calls}");
+        assert_eq!(part, [0; 100]);
+    }
+    // A write reads its pages, and the journal gets them.
+    for offset in [700_000, 20_000] {
+        let calls = calls_of(&watched, || blob.write_at(offset, &[1; 100]).unwrap());
+        assert!(calls < 30, "{offset}: {calls}");
+    }
+    let before = read_file(&files, PATH);
+    blob.close().unwrap();
+    let after = read_file(&files, PATH);
+    assert_eq!(before.len(), after.len());
+    let is_changed = |(old, new): &(&[u8], &[u8])| old != new;
+    let changed = before.chunks(512).zip(after.chunks(512)).filter(is_changed).count();
+    // The parts lie on one or two pages each, and the first page of the file counts the change.
+    assert!((3..=5).contains(&changed), "{changed}");
+    let sum = "SELECT length(a), hex(substr(a, 700001, 2)), hex(substr(a, 20100, 2)) FROM t";
+    assert_eq!(rows(&connection, sum), ["1000000|0101|0100"]);
+    assert_eq!(rows(&connection, "PRAGMA integrity_check"), ["ok"]);
+}
+
+fn failures_of_the_file_leave_the_value_whole() {
+    let files = MemoryVfs::new(1, 0);
+    connect_counted(&WatchedVfs::new(files.clone()))
+        .run_script("CREATE TABLE t(a); INSERT INTO t VALUES(zeroblob(5000)), ('second')")
+        .unwrap();
+    let planted = read_file(&files, PATH);
+    let count = refuse_every_call(|refusal| {
+        let files = MemoryVfs::new(1, 0);
+        plant_file(&files, PATH, &planted);
+        let watched = WatchedVfs::new(files.clone());
+        let connection = connect_counted(&watched);
+        let shown = format!("{refusal:?}");
+        watched.refuse(refusal);
+        let written = connection.open_blob(place("t", "a", 1), BlobAccess::ReadWrite).and_then(|mut blob| {
+            blob.write_at(4000, b"end")?;
+            blob.write_at(10, b"begin")?;
+            blob.move_to(2)?;
+            blob.write_at(0, b"S")?;
+            blob.close()
+        });
+        let is_refused = watched.lift_refusal();
+        drop(connection);
+        let reader = connect(&files);
+        let parts = rows(&reader, "SELECT hex(substr(a, 4001, 3)), hex(substr(a, 11, 5)) FROM t WHERE rowid = 1");
+        let second = rows(&reader, "SELECT a FROM t WHERE rowid = 2");
+        // All of the writes are there, or none.
+        let is_whole = parts == ["656E64|626567696E"] && second == ["Second"];
+        let is_old = parts == ["000000|0000000000"] && second == ["second"];
+        assert!(is_whole || (is_old && written.is_err()), "{shown} {parts:?} {second:?}");
+        is_refused
+    });
+    assert!(count > 20, "{count}");
+}
