@@ -172,7 +172,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     other side than the direction puts them on.
   - `BoundExpression::collated`, which puts a COLLATE around an expression, and `is_collated`, whether one stands there,
     are public, and `without_collations` gives what stands behind every COLLATE around one.
-- plan by the samples of sqlite_stat4 (#66)
+- plan by the samples of sqlite_stat4 (#68)
   - `DatabaseSchema::statistics_queries` gives the statements that read what ANALYZE left, one for each of
     `sqlite_stat1` and `sqlite_stat4` that is there.
 
