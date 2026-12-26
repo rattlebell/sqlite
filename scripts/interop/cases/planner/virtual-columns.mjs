@@ -147,6 +147,40 @@ const types = {
   ])),
 };
 
+const realColumns = [
+  { column: 'g REAL AS (CAST(d AS REAL))', value: 'CAST(d AS REAL)' },
+  { column: 'g REAL AS (c COLLATE nocase)', value: 'c COLLATE nocase' },
+  { column: 'g REAL AS (d)', value: 'd' },
+  { column: 'g REAL AS (CAST(d AS REAL)), h AS (g / 2)', value: 'h' },
+];
+
+// An entry holds an integer for a real of a stored column where it can, but not for one of a virtual column. Here each
+// side writes its own entries.
+const writtenReals = {
+  name: 'virtual columns of reals in entries that a change writes',
+  setup: [
+    'CREATE TABLE o(n)',
+    'INSERT INTO o VALUES (1), (7)',
+    ...realColumns.flatMap(({ column }, place) => [
+      `CREATE TABLE t${place}(b, c REAL, d, ${column})`,
+      `CREATE INDEX i${place} ON t${place}(b, g)`,
+    ]),
+  ],
+  statements: realColumns.flatMap(({ value }, place) => [
+    `INSERT INTO t${place} VALUES (1, 3, '3'), (1, 4.0, 4), (2, '2.5', 2.5), (3, NULL, 'x'), (1, 1e300, 5.0)`,
+    `UPDATE t${place} SET c = 7, d = '7' WHERE b = 2`,
+    `UPDATE t${place} SET b = 1`,
+    `DROP INDEX i${place}`,
+    `CREATE INDEX i${place} ON t${place}(b, g)`,
+    'REINDEX',
+  ].flatMap((change) => [
+    change,
+    `SELECT ${value}, typeof(${value}), g, typeof(g) FROM t${place} WHERE b = 1`,
+    `SELECT (${value}) / 2, g / 2 FROM t${place} WHERE b = 1 AND (${value}) / 2 = 1.5`,
+    `SELECT typeof(${value}), count(*) FROM o RIGHT JOIN t${place} ON b = n GROUP BY typeof(${value})`,
+  ])),
+};
+
 // The text is a real for the type of the column, and the entry holds that real. Where a query reads the entry, SQLite
 // makes the real one of the column once more, which is an integer. sqlite3VdbeIntegerAffinity in vdbemem.c.
 const convertedTwice = {
@@ -177,5 +211,6 @@ export const plannerVirtualColumnCases = createPlannerCases([
   { name: 'virtual columns of an index in a change', setup: setup, statements: changes },
   emptyTables,
   types,
+  writtenReals,
   convertedTwice,
 ]);
