@@ -171,7 +171,8 @@ that of `DatabasePlace` no path. `Debug` of `Statement` shows its text, which ha
 - `busy_timeout`, how long one call waits for the locks of others: in all, whatever it reads and writes, a whole script
   too. With `Rows` each row is a call.
 - `journal_mode`, `synchronous`, `cache_bytes`, `cached_statements`, and `new_database`.
-- `limits`, how large a statement, its program, a schema, a value, and a result may be. One of SQLite counts at most as its default.
+- `limits`, how large a statement, its program, a schema, a value, and a result may be. One of SQLite counts at most as
+  its default.
 - `flags`, which `Flag` is on: one for each switch by which a PRAGMA or `sqlite3_db_config` changes what SQL means.
 - `time_zone` and `vfs`.
 
@@ -224,11 +225,13 @@ parameters and expressions of a depth of 10, so set those that your own statemen
   column or a NULL in a NOT NULL one, so the types of `get` are the check that counts. Its triggers and views run with
   the statements of the program.
 - **What a text can do:** all that the connection may, so open the file read only where the text shall not write. It
-  opens no other file, since ATTACH is not there yet and `load_extension` never is.
+  opens no other file, since ATTACH is not there yet and `load_extension` never is. It cannot shut the connection out of
+  its own database either: a CREATE or an ALTER TABLE reads the schema that it makes, and where that cannot be read or
+  is past a limit, the statement fails and nothing of it stays.
 - **What `hardened` still lacks:** a bound on how many instructions a statement runs, since
-  `Limits::program_instructions` bounds only how many it has, one on temporary files, and a check of the file before
-  its first use. So a file or a text can keep a thread busy for long, or fill a disk. Until a later
-  version has these, run such work in a process that you can end.
+  `Limits::program_instructions` bounds only how many it has, one on temporary files, and a check of the file before its
+  first use. So a file or a text can keep a thread busy for long, or fill a disk. Until a later version has these, run
+  such work in a process that you can end.
 
 ## Threads and async
 
@@ -286,9 +289,9 @@ task runs a statement in between, and one whose task is dropped still runs to it
 - **A call from within another one** of the same connection is `ErrorKind::Misuse`, such as one from a file system of
   the program that finds the connection in a thread-local.
 - **The stack.** A text and a schema are read, compiled, and dropped on a thread with a stack of its own, so the deepest
-  ones that the limits take need none of the caller's. A statement runs on the stack of its caller. Only the functions of
-  JSON need much of it, by how deep a value nests: 512 kB for one of the 1000 levels that they take. So leave a thread
-  1 MB where a stranger gives such values; one that `std` starts has 2 MB.
+  ones that the limits take need none of the caller's. A statement runs on the stack of its caller. Only the functions
+  of JSON need much of it, by how deep a value nests: 512 kB for one of the 1000 levels that they take. So leave a
+  thread 1 MB where a stranger gives such values; one that `std` starts has 2 MB.
 - **Memory.** A connection keeps its pages up to `Settings::cache_bytes`, and what it compiled up to 16 MB or
   `Settings::cached_statements`.
 
@@ -314,13 +317,13 @@ Each of these is `ErrorKind::Unsupported`, whose message names it:
 - ATTACH, DETACH, and VACUUM, and every PRAGMA but those that read the schema, such as `table_info`, those that read or
   set a `Flag`, such as `foreign_keys`, and the read of `page_size`. `Settings` has fields for some of the others. A
   PRAGMA that SQLite does not know does nothing, as there.
-- What the planner refuses; the README of [`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list. Among
-  it is every query over a virtual table and every change of one. So the full text search of
-  [`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) is there on each connection, with its functions and with CREATE,
-  ALTER, and DROP of its tables, but no row goes into one yet and none is found. The same holds for `json_each`.
+- What the planner refuses; the README of [`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list.
+  Among it is every query over a virtual table and every change of one. So the full text search of
+  [`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) is there on each connection, with its functions and with
+  CREATE, ALTER, and DROP of its tables, but no row goes into one yet and none is found. The same holds for `json_each`.
 
 A program cannot register functions of its own yet, nor end a statement from another thread. Many CREATE statements in a
-row take long in a database that has thousands of tables, since the whole schema is read behind each.
+row take long in a database that has thousands of tables, since each of them reads the whole schema.
 
 ## What will not come
 
