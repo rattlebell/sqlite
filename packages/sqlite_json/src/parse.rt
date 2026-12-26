@@ -70,10 +70,51 @@ impl Stop {
     }
 }
 
-/// What stands behind an element in a container, and where.
-enum Separator {
-    Comma(usize),
-    Close(usize),
+/// What the parser made of the text from a place on.
+enum Begun {
+    /// An element without others in it, which ends here.
+    Whole { end: usize },
+    /// A container, of which it appended the header.
+    Container(OpenContainer),
+}
+
+/// A container whose end the parser has not met yet.
+struct OpenContainer {
+    container_type: ElementType,
+    /// Where its header stands in the JSONB.
+    header: Range<usize>,
+    /// The byte that ends it.
+    close: u8,
+    /// What stands behind its bracket and behind each comma.
+    first_part: Part,
+    /// What the element is for that it waits for.
+    part: Part,
+    /// Where the parser looks for that element in the text.
+    place: usize,
+    /// Where that element begins in the JSONB.
+    element: usize,
+}
+
+/// What a container waits for. The parser looks for an element in the place of a mark too, since blanks of JSON5 can
+/// stand before one.
+#[derive(Clone, Copy, core::cmp::PartialEq)]
+enum Part {
+    /// An element of an array.
+    Item,
+    Label,
+    /// The colon behind a label.
+    Colon,
+    Value,
+    /// The comma or the bracket behind an item or a value.
+    Separator,
+}
+
+/// How the parser goes on in a container.
+enum Next {
+    /// With the element from this place on.
+    Element(usize),
+    /// Behind the container, which ends here.
+    Closed { end: usize },
 }
 
 struct Parser<'a> {
@@ -111,18 +152,49 @@ impl<'a> Parser<'a> {
     }
 
     /// Appends the element from `start` on, before which blanks can stand, and gives the place behind it, as
-    /// `jsonTranslateTextToBlob` in `json.c`.
+    /// `jsonTranslateTextToBlob` in `json.c`. That calls itself for what a container holds. Here the open containers
+    /// stand in a list, so that no text overflows the stack.
     fn append_next(&mut self, start: usize) -> Result<usize, Stop> {
+        let mut containers: Vec<OpenContainer> = Vec::new();
         let mut place = start;
         loop {
-            match self.byte(place) {
-                b'{' => return self.append_container(place, ElementType::Object, b'}', Self::append_member),
-                b'[' => return self.append_container(place, ElementType::Array, b']', Self::append_next),
-                b'"' | b'\'' => return self.append_text(place),
-                b'+' | b'-' | b'.' | b'0'..=b'9' => return self.append_number(place),
+            let mut read = match self.append_or_open(place) {
+                Ok(Begun::Container(container)) => {
+                    place = container.place;
+                    containers.push(container);
+                    continue;
+                }
+                Ok(Begun::Whole { end }) => Ok(end),
+                Err(stop) => Err(stop),
+            };
+            // What was read can end the container around it, which then is what the next one read.
+            place = loop {
+                let Some(container) = containers.last_mut() else { return read };
+                read = match self.go_on(container, read) {
+                    Ok(Next::Element(next)) => break next,
+                    Ok(Next::Closed { end }) => Ok(end),
+                    Err(stop) => Err(stop),
+                };
+                containers.pop();
+            };
+        }
+    }
+
+    /// Appends the element from `start` on, before which blanks can stand, or opens it where it is a container.
+    fn append_or_open(&mut self, start: usize) -> Result<Begun, Stop> {
+        let mut place = start;
+        loop {
+            let appended = match self.byte(place) {
+                b'{' => return self.open(ElementType::Object, place).map(Begun::Container),
+                b'[' => return self.open(ElementType::Array, place).map(Begun::Container),
+                b'"' | b'\'' => self.append_text(place),
+                b'+' | b'-' | b'.' | b'0'..=b'9' => self.append_number(place),
                 mark @ (b'}' | b']' | b',' | b':') => return Err(Stop::Mark { mark, place }),
                 0 => return Err(Stop::End),
-                byte if is_blank(byte) => place = self.skip_blanks(place),
+                byte if is_blank(byte) => {
+                    place = self.skip_blanks(place);
+                    continue;
+                }
                 0x0b | 0x0c | b'/' | 0xc2 | 0xe1 | 0xe2 | 0xe3 | 0xef => {
                     let length = json5_blanks_length(self.text, place);
                     if length == 0 {
@@ -130,75 +202,123 @@ impl<'a> Parser<'a> {
                     }
                     self.is_json5 = true;
                     place += length;
+                    continue;
                 }
-                _ => return self.append_word(place),
-            }
+                _ => self.append_word(place),
+            };
+            return appended.map(|end| Begun::Whole { end });
         }
     }
 
     /// Opens a container of `container_type` at `start`. What the text has left stands for the size of its payload
-    /// until it is closed, and stays there where a fault comes first. The answer is where the header stands.
-    fn open(&mut self, container_type: ElementType, start: usize) -> Result<Range<usize>, Stop> {
+    /// until it is closed, and stays there where a fault comes first.
+    fn open(&mut self, container_type: ElementType, start: usize) -> Result<OpenContainer, Stop> {
         let header_start = self.jsonb.len();
         append_header(container_type, self.text.len() - start, &mut self.jsonb);
         self.depth += 1;
-        if self.depth > MAX_DEPTH { Err(Stop::Fault(start)) } else { Ok(header_start..self.jsonb.len()) }
+        if self.depth > MAX_DEPTH {
+            return Err(Stop::Fault(start));
+        }
+        let header = header_start..self.jsonb.len();
+        let (close, first_part) =
+            if container_type == ElementType::Object { (b'}', Part::Label) } else { (b']', Part::Item) };
+        let element = header.end;
+        Ok(OpenContainer { container_type, header, close, first_part, part: first_part, place: start + 1, element })
     }
 
-    /// Closes the container with this header over what was appended since it was opened.
-    fn close(&mut self, container_type: ElementType, header: Range<usize>) {
-        let size = self.jsonb.len() - header.end;
-        change_payload_size(container_type, header, size, &mut self.jsonb);
+    /// Closes the container over what was appended since it was opened. `mark` is where its bracket stands.
+    fn close(&mut self, container: &OpenContainer, mark: usize) -> Next {
+        let size = self.jsonb.len() - container.header.end;
+        change_payload_size(container.container_type, container.header.clone(), size, &mut self.jsonb);
         self.depth -= 1;
+        Next::Closed { end: mark + 1 }
     }
 
-    /// Appends the container that begins at `start` and ends with the byte `close`. `append_item` appends what stands
-    /// between two commas from a place on, an element or a member, and gives the place behind it.
-    fn append_container(
-        &mut self,
-        start: usize,
-        container_type: ElementType,
-        close: u8,
-        append_item: impl Fn(&mut Self, usize) -> Result<usize, Stop>,
-    ) -> Result<usize, Stop> {
-        let header = self.open(container_type, start)?;
-        let mut place = start + 1;
-        let end = loop {
-            let behind = match append_item(self, place) {
-                Ok(behind) => behind,
-                Err(Stop::Mark { mark, place }) if mark == close => {
-                    // A comma stands before it, unless the container is empty.
-                    self.is_json5 |= self.jsonb.len() != header.end;
-                    break place;
+    /// Goes on in `container` behind the element it waits for, of which `read` tells the place behind it or why there
+    /// is none.
+    fn go_on(&mut self, container: &mut OpenContainer, read: Result<usize, Stop>) -> Result<Next, Stop> {
+        let start = container.place;
+        match container.part {
+            Part::Label => match self.finish_label(container, read) {
+                Ok(behind) => {
+                    let place = self.skip_blanks(behind);
+                    Ok(if self.byte(place) == b':' {
+                        self.await_element(container, Part::Value, place + 1)
+                    } else {
+                        self.await_element(container, Part::Colon, place)
+                    })
                 }
-                Err(stop) => return Err(stop.at(place)),
-            };
-            match self.find_separator(behind, close)? {
-                Separator::Comma(comma) => place = comma + 1,
-                Separator::Close(close) => break close,
-            }
-        };
-        self.close(container_type, header);
-        Ok(end + 1)
+                Err(Stop::Mark { place, .. }) => Ok(self.close_behind_comma(container, place)),
+                Err(stop) => Err(stop),
+            },
+            Part::Colon => match read {
+                Err(Stop::Mark { mark: b':', place }) => Ok(self.await_element(container, Part::Value, place + 1)),
+                Err(stop) => Err(stop.at(start)),
+                Ok(_) => Err(Stop::Fault(start)),
+            },
+            Part::Item | Part::Value => match read {
+                Ok(behind) => {
+                    let place = self.skip_blanks(behind);
+                    let mark = self.byte(place);
+                    Ok(if mark == b',' || mark == container.close {
+                        self.pass_separator(container, mark, place)
+                    } else {
+                        // A blank of JSON5 can stand before it.
+                        self.await_element(container, Part::Separator, place)
+                    })
+                }
+                Err(Stop::Mark { mark, place }) if container.part == Part::Item && mark == container.close => {
+                    Ok(self.close_behind_comma(container, place))
+                }
+                Err(stop) => Err(stop.at(start)),
+            },
+            // A fault behind blanks of JSON5 counts as one before them.
+            Part::Separator => match read {
+                Err(Stop::Mark { mark, place }) if mark == b',' || mark == container.close => {
+                    Ok(self.pass_separator(container, mark, place))
+                }
+                _ => Err(Stop::Fault(start)),
+            },
+        }
     }
 
-    /// Appends the label and the value from `start` on. The `}` in the place of the label comes back as such.
-    fn append_member(&mut self, start: usize) -> Result<usize, Stop> {
-        let behind_label = self.append_label(start)?;
-        let value = self.skip_colon(behind_label)?;
-        self.append_next(value).map_err(|stop| stop.at(value))
+    /// Has `container` wait for the element from `place` on, as this part of it.
+    fn await_element(&self, container: &mut OpenContainer, part: Part, place: usize) -> Next {
+        container.part = part;
+        container.place = place;
+        container.element = self.jsonb.len();
+        Next::Element(place)
     }
 
-    /// Appends the label from `start` on, which is a text or, in JSON5, a name without quotes. The `}` in its place is
-    /// the one mark that comes back as such.
-    fn append_label(&mut self, start: usize) -> Result<usize, Stop> {
-        let header = self.jsonb.len();
+    /// Goes past the `mark` behind an element, which is a comma or the bracket that closes `container`.
+    fn pass_separator(&mut self, container: &mut OpenContainer, mark: u8, place: usize) -> Next {
+        if mark == b',' {
+            let part = container.first_part;
+            self.await_element(container, part, place + 1)
+        } else {
+            self.close(container, place)
+        }
+    }
+
+    /// Closes `container` where its bracket at `mark` stands in the place of an element or a label.
+    fn close_behind_comma(&mut self, container: &OpenContainer, mark: usize) -> Next {
+        // A comma stands before it, unless the container is empty.
+        self.is_json5 |= self.jsonb.len() != container.header.end;
+        self.close(container, mark)
+    }
+
+    /// The place behind the label that `container` waited for, which is a text or, in JSON5, a name without quotes. The
+    /// `}` in its place is the one mark that comes back as such.
+    fn finish_label(&mut self, container: &OpenContainer, read: Result<usize, Stop>) -> Result<usize, Stop> {
+        let start = container.place;
         let name = start + json5_blanks_length(self.text, start);
-        let stop = match self.append_next(start) {
-            Ok(end) if ElementType::at(&self.jsonb, header).is_some_and(ElementType::is_text) => return Ok(end),
+        let stop = match read {
+            Ok(end) if ElementType::at(&self.jsonb, container.element).is_some_and(ElementType::is_text) => {
+                return Ok(end);
+            }
             Ok(_) if begins_name(self.byte(name)) => {
                 // A word such as `true` or `NaN`, which is a name here.
-                self.jsonb.truncate(header);
+                self.jsonb.truncate(container.element);
                 return Ok(self.append_name(name));
             }
             Ok(_) => return Err(Stop::Fault(start)),
@@ -232,37 +352,6 @@ impl<'a> Parser<'a> {
         append_element(element_type, self.text_between(start, end), &mut self.jsonb);
         self.is_json5 = true;
         end
-    }
-
-    /// The place behind the colon that has to follow a label, from `behind_label` on.
-    fn skip_colon(&mut self, behind_label: usize) -> Result<usize, Stop> {
-        let place = self.skip_blanks(behind_label);
-        if self.byte(place) == b':' {
-            return Ok(place + 1);
-        }
-        match self.append_next(place) {
-            Err(Stop::Mark { mark: b':', place }) => Ok(place + 1),
-            Err(stop) => Err(stop.at(place)),
-            Ok(_) => Err(Stop::Fault(place)),
-        }
-    }
-
-    /// The comma or the byte `close` that has to follow an element, from `behind` on.
-    fn find_separator(&mut self, behind: usize, close: u8) -> Result<Separator, Stop> {
-        let mut place = self.skip_blanks(behind);
-        let mut mark = self.byte(place);
-        if mark != b',' && mark != close {
-            // A blank of JSON5 can stand before it. A fault behind such blanks counts as one before them.
-            if let Err(Stop::Mark { mark: next, place: behind_blanks }) = self.append_next(place) {
-                if next != b',' && next != close {
-                    return Err(Stop::Fault(place));
-                }
-                (mark, place) = (next, behind_blanks);
-            } else {
-                return Err(Stop::Fault(place));
-            }
-        }
-        Ok(if mark == b',' { Separator::Comma(place) } else { Separator::Close(place) })
     }
 
     /// Appends the text in quotes that begins at `start`.

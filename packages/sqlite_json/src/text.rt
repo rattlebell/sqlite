@@ -49,7 +49,36 @@ pub(crate) fn holds_blob() -> CallError {
     CallError::failed("JSON cannot hold BLOB values")
 }
 
-/// A text of JSON that grows, as `JsonString` in `json.c`. After a failure it takes nothing more, and `finish` tells
+/// The brackets around an array, or around an object where `container` is one.
+fn brackets_of(container: Element) -> [u8; 2] {
+    if container.element_type == Some(ElementType::Object) { [b'{', b'}'] } else { [b'[', b']'] }
+}
+
+/// A container of which a text has some elements and not yet all.
+struct OpenContainer {
+    brackets: [u8; 2],
+    /// What stands behind its elements in turn: an array has two of the same kind, and an object has one behind each
+    /// label and one behind each value.
+    separators: [u8; 2],
+    /// Where its payload ends.
+    end: usize,
+    /// Whether the number of its elements so far is odd, so that in an object the last one is a label.
+    is_behind_label: bool,
+}
+
+impl OpenContainer {
+    /// `element` before its first element, or `None` where it is no container.
+    fn of(element: Element) -> Option<OpenContainer> {
+        let separators = match element.element_type? {
+            ElementType::Array => [b',', b','],
+            ElementType::Object => [b':', b','],
+            _ => return None,
+        };
+        Some(OpenContainer { brackets: brackets_of(element), separators, end: element.end, is_behind_label: false })
+    }
+}
+
+/// A text of JSON that grows, as`JsonString` in `json.c`. After a failure it takes nothing more, and `finish` tells
 /// of it, so that what writes looks at `has_failed` only where it would go on for long.
 pub(crate) struct TextWriter {
     /// The text, behind what `remove_first_element` took out of it.
@@ -248,22 +277,76 @@ impl TextWriter {
 
     /// Appends the element of `jsonb` that begins at `start`.
     pub(crate) fn append_element(&mut self, jsonb: &[u8], start: usize) {
-        self.append_nested(jsonb, start, 0);
+        self.append_whole(jsonb, start);
     }
 
-    /// Appends the element of `jsonb` that begins at `start` and nests in containers `depth` deep, and gives the place
-    /// behind it, as `jsonTranslateBlobToText` in `json.c`. A walk over a container compares that place with its end.
-    fn append_nested(&mut self, jsonb: &[u8], start: usize, depth: usize) -> usize {
-        let Some(element) = Element::read(jsonb, start) else {
+    /// As `append_element`, and gives the place behind the element, which a walk over its container compares with the
+    /// end of that. `jsonTranslateBlobToText` in `json.c` calls itself for what a container holds. Here the open
+    /// containers stand in a list, so that no JSONB overflows the stack. After a failure nothing more is read, and the
+    /// place means nothing.
+    fn append_whole(&mut self, jsonb: &[u8], start: usize) -> usize {
+        let mut containers: Vec<OpenContainer> = Vec::new();
+        let mut place = start;
+        while !self.has_failed() {
+            let Some(element) = Element::read(jsonb, place) else {
+                self.fail(TextFailure::Malformed);
+                break;
+            };
+            match OpenContainer::of(element) {
+                Some(container) => {
+                    self.append_byte(container.brackets[0]);
+                    if containers.len() >= MAX_DEPTH {
+                        self.fail(TextFailure::TooDeep);
+                    }
+                    if element.payload_start < element.end {
+                        place = element.payload_start;
+                        containers.push(container);
+                        continue;
+                    }
+                    self.append_byte(container.brackets[1]);
+                    place = element.end;
+                }
+                None => place = self.append_scalar(jsonb, element),
+            }
+            // The element can be the last one of the container around it, which then is what the next one held.
+            while let Some(container) = containers.last_mut() {
+                self.append_byte(container.separators[usize::from(container.is_behind_label)]);
+                container.is_behind_label = !container.is_behind_label;
+                if place < container.end {
+                    break;
+                }
+                self.close(container, place);
+                place = container.end;
+                containers.pop();
+            }
+            if containers.is_empty() {
+                break;
+            }
+        }
+        place
+    }
+
+    /// Ends `container`, whose last element ends at `place`.
+    fn close(&mut self, container: &OpenContainer, place: usize) {
+        let lacks_value = container.is_behind_label && container.separators[0] != container.separators[1];
+        if place > container.end || lacks_value {
             self.fail(TextFailure::Malformed);
-            return jsonb.len() + 1;
-        };
+        }
+        if !self.has_failed() {
+            // The separator behind the last element.
+            self.bytes.pop();
+        }
+        self.append_byte(container.brackets[1]);
+    }
+
+    /// Appends `element`, which is no container, and gives the place behind it.
+    fn append_scalar(&mut self, jsonb: &[u8], element: Element) -> usize {
         let payload = element.payload(jsonb);
         match element.element_type {
             Some(word @ (ElementType::Null | ElementType::True | ElementType::False)) => {
                 self.append(word.name().as_bytes());
                 // Such an element is one byte long, whatever its header says.
-                return start + 1;
+                return element.start + 1;
             }
             Some(ElementType::Integer | ElementType::Real) if !payload.is_empty() => self.append(payload),
             Some(ElementType::Integer5) => match parse_integer_payload(payload) {
@@ -285,45 +368,10 @@ impl TextWriter {
             }
             Some(ElementType::Text5) => self.append_text5(payload),
             Some(ElementType::TextRaw) => self.append_string(payload),
-            Some(ElementType::Array) => self.append_container(jsonb, element, [b'[', b']'], [b',', b','], depth),
-            Some(ElementType::Object) => self.append_container(jsonb, element, [b'{', b'}'], [b':', b','], depth),
-            Some(ElementType::Integer | ElementType::Real | ElementType::Real5) | None => {
-                self.fail(TextFailure::Malformed);
-            }
+            // A number without a payload and a code that no type has.
+            _ => self.fail(TextFailure::Malformed),
         }
         element.end
-    }
-
-    /// Appends a container with `brackets` around it and `separators` behind its elements in turn: an array has two of
-    /// the same kind, and an object has one behind each label and one behind each value.
-    fn append_container(
-        &mut self,
-        jsonb: &[u8],
-        container: Element,
-        brackets: [u8; 2],
-        separators: [u8; 2],
-        depth: usize,
-    ) {
-        self.append_byte(brackets[0]);
-        if depth >= MAX_DEPTH {
-            self.fail(TextFailure::TooDeep);
-        }
-        let mut place = container.payload_start;
-        let mut is_behind_label = false;
-        while place < container.end && !self.has_failed() {
-            place = self.append_nested(jsonb, place, depth + 1);
-            self.append_byte(separators[usize::from(is_behind_label)]);
-            is_behind_label = !is_behind_label;
-        }
-        let lacks_value = is_behind_label && separators[0] != separators[1];
-        if place > container.end || lacks_value {
-            self.fail(TextFailure::Malformed);
-        }
-        if !self.has_failed() && container.payload_start < container.end {
-            // The separator behind the last element.
-            self.bytes.pop();
-        }
-        self.append_byte(brackets[1]);
     }
 
     /// Appends a real of JSON5, which is not empty, with the 0 it lacks before or behind its point.
@@ -399,63 +447,66 @@ impl TextWriter {
         2
     }
 
-    /// Appends all of `jsonb` over several lines, each with `indent` as often as what it holds nests in containers.
+    /// Appends all of `jsonb` over several lines, each with `indent` as often as what it holds nests in containers, as
+    /// `jsonTranslateBlobToPrettyText` in `json.c`. The open containers stand in a list, as in `append_whole`.
     pub(crate) fn append_pretty(&mut self, jsonb: &[u8], indent: &[u8]) {
-        self.append_pretty_nested(jsonb, 0, indent, 0);
-    }
-
-    /// As `append_pretty`, the element that begins at `start` and nests `depth` deep, and gives the place behind it.
-    /// `jsonTranslateBlobToPrettyText` in `json.c`.
-    fn append_pretty_nested(&mut self, jsonb: &[u8], start: usize, indent: &[u8], depth: usize) -> usize {
-        let container = match Element::read(jsonb, start) {
-            Some(element) if element.element_type.is_some_and(ElementType::is_container) => element,
-            _ => return self.append_nested(jsonb, start, 0),
-        };
-        let is_object = container.element_type == Some(ElementType::Object);
-        self.append_byte(if is_object { b'{' } else { b'[' });
-        if container.payload_start < container.end {
-            self.append_byte(b'\n');
-            if depth + 1 >= MAX_DEPTH {
-                self.fail(TextFailure::TooDeep);
-            }
-            self.append_pretty_payload(jsonb, container, is_object, indent, depth + 1);
-            self.append_byte(b'\n');
-            self.append_indent(indent, depth);
-        }
-        self.append_byte(if is_object { b'}' } else { b']' });
-        container.end
-    }
-
-    /// Appends the elements of `container`, which has some, each on a line of its own.
-    fn append_pretty_payload(
-        &mut self,
-        jsonb: &[u8],
-        container: Element,
-        is_object: bool,
-        indent: &[u8],
-        depth: usize,
-    ) {
-        let mut place = container.payload_start;
+        let mut containers: Vec<Element> = Vec::new();
+        let mut place = 0;
         while !self.has_failed() {
-            self.append_indent(indent, depth);
-            if is_object {
-                place = self.append_nested(jsonb, place, 0);
-                if place > container.end {
-                    self.fail(TextFailure::Malformed);
-                    return;
+            let element = Element::read(jsonb, place);
+            match element.filter(|element| element.element_type.is_some_and(ElementType::is_container)) {
+                Some(container) => {
+                    let [open, close] = brackets_of(container);
+                    self.append_byte(open);
+                    if container.payload_start < container.end {
+                        self.append_byte(b'\n');
+                        containers.push(container);
+                        if containers.len() >= MAX_DEPTH {
+                            self.fail(TextFailure::TooDeep);
+                        }
+                        place = self.begin_pretty_line(jsonb, container.payload_start, indent, &containers);
+                        continue;
+                    }
+                    self.append_byte(close);
+                    place = container.end;
                 }
-                self.append(b": ");
+                None => place = self.append_whole(jsonb, place),
             }
-            place = self.append_pretty_nested(jsonb, place, indent, depth);
-            if place >= container.end {
+            while let Some(container) = containers.last().copied() {
+                if place < container.end {
+                    self.append(b",\n");
+                    place = self.begin_pretty_line(jsonb, place, indent, &containers);
+                    break;
+                }
                 // SQLite takes a value that reaches past its object, but not an element past its array.
-                if !is_object && place > container.end {
+                if place > container.end && container.element_type != Some(ElementType::Object) {
                     self.fail(TextFailure::Malformed);
                 }
-                return;
+                containers.pop();
+                self.append_byte(b'\n');
+                self.append_indent(indent, containers.len());
+                self.append_byte(brackets_of(container)[1]);
+                place = container.end;
             }
-            self.append(b",\n");
+            if containers.is_empty() {
+                break;
+            }
         }
+    }
+
+    /// Appends what stands before the next element or value on its line, in the innermost of `containers`: the indent,
+    /// and in an object the label that begins at `start`. The answer is where the element or the value begins.
+    fn begin_pretty_line(&mut self, jsonb: &[u8], start: usize, indent: &[u8], containers: &[Element]) -> usize {
+        self.append_indent(indent, containers.len());
+        let Some(object) = containers.last().filter(|last| last.element_type == Some(ElementType::Object)) else {
+            return start;
+        };
+        let value = self.append_whole(jsonb, start);
+        if value > object.end {
+            self.fail(TextFailure::Malformed);
+        }
+        self.append(b": ");
+        value
     }
 
     fn append_indent(&mut self, indent: &[u8], depth: usize) {
