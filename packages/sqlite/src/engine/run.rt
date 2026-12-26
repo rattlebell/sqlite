@@ -6,7 +6,7 @@ use std::mem;
 use std::sync::Arc;
 use std::vec::IntoIter;
 
-use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_format::{TextEncoding, Value};
 use rattlebell__sqlite_vm::{CallError, DatabaseId, StatementCounters, StatementId, Step, VmError};
 
 use crate::core::column::Column;
@@ -24,7 +24,31 @@ use crate::error::Error;
 
 /// How often a statement is compiled anew because the schema changed before its first row. `SQLITE_MAX_SCHEMA_RETRY` in
 /// `vdbeInt.h`.
-pub(crate) const MAX_SCHEMA_RETRIES: usize = 50;
+const MAX_SCHEMA_RETRIES: usize = 50;
+
+/// How often a statement was compiled anew before its first row, or a value was looked up anew before it was open.
+#[derive(Default)]
+pub(crate) struct SchemaRetries {
+    count: usize,
+    /// The encoding of the last program that was refused for its encoding.
+    refused_encoding: Option<TextEncoding>,
+}
+
+impl SchemaRetries {
+    /// Counts one more behind the refusal of a program of `encoding`, or answers `false` where none can help.
+    ///
+    /// A new program takes the encoding that the main database has by now. Where it is refused in the same one as the
+    /// program before, that is for another database, which no program of this connection can use.
+    fn take_one(&mut self, error: &VmError, encoding: TextEncoding) -> bool {
+        let is_encoding = matches!(error, VmError::EncodingDiffers);
+        if is_encoding && self.refused_encoding.replace(encoding) == Some(encoding) {
+            return false;
+        }
+        let is_left = is_of_old_schema(error) && self.count < MAX_SCHEMA_RETRIES;
+        self.count += usize::from(is_left);
+        is_left
+    }
+}
 
 /// A run of a statement, for the calls of the engine that began it. It holds a place in the machine until it ended, so
 /// whoever drops it calls `Engine::end` first.
@@ -154,7 +178,7 @@ impl Engine {
         values: &[Value],
         stack: Stack<'_>,
     ) -> Result<Option<Vec<Value>>, Error> {
-        let mut retries = 0;
+        let mut retries = SchemaRetries::default();
         loop {
             let mut encoded = encode_slots(values, run.compiled.encoding);
             if !run.compiled.fits(&encoded) {
@@ -181,10 +205,13 @@ impl Engine {
                         Err(failure) => task.has_opened_before(failure),
                     };
                     self.follow_transaction(if opens_database { Reach::Databases } else { Reach::Nothing });
-                    if matches!(&answer, Err(TaskFailure::Outdated(_))) && retries < MAX_SCHEMA_RETRIES {
-                        retries += 1;
-                        // The machine tells nothing of a database of another encoding that somebody put there.
-                        self.compiler.schemas().note_old([DatabaseId::MAIN], SchemaReading::Anew);
+                    let is_retried = match &answer {
+                        Err(TaskFailure::Outdated(failure)) => {
+                            self.retries_under_new_schema(&failure.error, compiled.encoding, &mut retries)
+                        }
+                        Ok(_) | Err(_) => false,
+                    };
+                    if is_retried {
                         run.take_compiled(self.compile_anew(&compiled.text, values, stack)?);
                         continue;
                     }
@@ -198,11 +225,12 @@ impl Engine {
             let statement = self.machine.prepare(program);
             let bound = self.machine.bind_all(statement, encoded.into_owned()).map_err(CallError::from);
             let stepped = bound.and_then(|()| self.step_statement(&run.prepared, statement, stack));
-            let is_old = stepped.as_ref().is_err_and(|failure| self.note_old_schema(&failure.error));
-            if !is_old || retries == MAX_SCHEMA_RETRIES {
+            let is_retried = stepped.as_ref().is_err_and(|failure| {
+                self.retries_under_new_schema(&failure.error, compiled.encoding, &mut retries)
+            });
+            if !is_retried {
                 return self.take_step(run, statement, stepped);
             }
-            retries += 1;
             // It answers the failure again, which the new program takes the place of.
             let _ = self.finish(statement, &compiled, stepped.map(|_| ()));
             run.take_compiled(self.compile_anew(&compiled.text, values, stack)?);
@@ -263,14 +291,20 @@ impl Engine {
         stepped.map_err(|error| self.describe_failure(statement, error))
     }
 
-    /// Takes note of an old schema where that is why a program failed as it began, and answers whether it is. The
-    /// machine names a schema that changed by itself, behind the program, but nothing of a database of another encoding
-    /// that another connection put there.
-    pub(crate) fn note_old_schema(&self, error: &VmError) -> bool {
-        if matches!(error, VmError::EncodingDiffers) {
+    /// Whether to go on with a new program behind the failure of one of `encoding`, because it began under an old
+    /// schema. Takes note of that schema then. The machine names one that changed by itself, behind the program, but
+    /// nothing of a main database of another encoding that another connection put there.
+    pub(crate) fn retries_under_new_schema(
+        &self,
+        error: &VmError,
+        encoding: TextEncoding,
+        retries: &mut SchemaRetries,
+    ) -> bool {
+        let is_retried = retries.take_one(error, encoding);
+        if is_retried && matches!(error, VmError::EncodingDiffers) {
             self.compiler.schemas().note_old([DatabaseId::MAIN], SchemaReading::Anew);
         }
-        is_of_old_schema(error)
+        is_retried
     }
 
     /// A failure of a statement with its message, which goes with the statement.
