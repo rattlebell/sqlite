@@ -1,0 +1,192 @@
+#![dialect(Rust)]
+
+//! The queries behind FROM, each of which stands in front of all else of the query that reads it.
+//! `tag-select-0480` in `sqlite3Select`.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{CommonTableId, SourceId};
+use rattlebell__sqlite_vm::{Instruction, Label, Register, TableCursor};
+
+use crate::depth::SOURCE_LEVELS;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::derived::{DerivedPlan, NamedQuery, RowPassage};
+use crate::plan::loops::LevelPlan;
+use crate::plan::select::SelectPlan;
+use crate::plan::statement::PlannedExpression;
+use crate::write::record::register_of;
+use crate::write::routine::RoutineWriter;
+use crate::write::scope::{DerivedCoroutine, DerivedPlace, DerivedTable, RowPlace, RowRegisters, TableRow};
+use crate::write::select::RowDestination;
+
+impl RoutineWriter<'_> {
+    /// Writes a query behind FROM. The program passes over it, and the loop over its rows runs it.
+    pub(crate) fn write_derived(&mut self, derived: &DerivedPlan) -> Result<(), PlanError> {
+        let place = match &derived.passage {
+            RowPassage::Coroutine { query, with_subtype } => {
+                DerivedPlace::Coroutine(self.write_coroutine(query, with_subtype)?)
+            }
+            RowPassage::Table { query, is_correlated, common_table } => {
+                DerivedPlace::Table(self.write_table(query, *is_correlated, *common_table)?)
+            }
+            RowPassage::TableOf(earlier) => DerivedPlace::Table(self.fill_ahead(*earlier)?),
+            RowPassage::Constants(rows) => DerivedPlace::Coroutine(self.write_constants(rows)?),
+        };
+        self.scope.put_derived(derived.source, place);
+        Ok(())
+    }
+
+    fn write_coroutine(
+        &mut self,
+        query: &NamedQuery,
+        with_subtype: &[usize],
+    ) -> Result<DerivedCoroutine, PlanError> {
+        let (coroutine, values) = (self.code.coroutine(), self.code.registers(query.plan.column_count()));
+        let start = self.write_aside(query, b"CO-ROUTINE ", |writer| {
+            writer.write_derived_rows(&query.plan, RowDestination::Coroutine { coroutine, values })?;
+            writer.code.push(Instruction::EndCoroutine { coroutine });
+            Ok(())
+        })?;
+        Ok(DerivedCoroutine { coroutine, start, values, with_subtype: with_subtype.to_vec() })
+    }
+
+    fn write_constants(&mut self, rows: &[Vec<PlannedExpression>]) -> Result<DerivedCoroutine, PlanError> {
+        let values = self.code.registers(rows.first().map_or(0, Vec::len));
+        let (coroutine, start, behind) = (self.code.coroutine(), self.code.label(), self.code.label());
+        self.code.push(Instruction::Jump { to: behind });
+        self.code.place(start);
+        for row in rows {
+            self.write_values(row, values)?;
+            self.code.push(Instruction::Yield { coroutine });
+        }
+        self.code.push(Instruction::EndCoroutine { coroutine });
+        self.code.place(behind);
+        Ok(DerivedCoroutine { coroutine, start, values, with_subtype: Vec::new() })
+    }
+
+    /// Writes the subroutine that fills a table. Where one has the rows of the common table already, this is that one.
+    fn write_table(
+        &mut self,
+        query: &NamedQuery,
+        is_correlated: bool,
+        common_table: Option<CommonTableId>,
+    ) -> Result<DerivedTable, PlanError> {
+        if let Some(table) = common_table.and_then(|id| self.queries.common_tables.get(&id).copied()) {
+            self.call_subroutine_of(table);
+            return Ok(DerivedTable { filled_by: None, ..table });
+        }
+        let (subroutine, tree) = (self.code.subroutine(), self.code.ephemeral_table());
+        let column_count = query.plan.column_count();
+        let start = self.write_aside(query, b"MATERIALIZE ", |writer| {
+            let cursor = writer.cursor_on_ephemeral(tree, column_count);
+            let filled = writer.code.label();
+            writer.code.push(if is_correlated {
+                Instruction::Clear { cursor: cursor.into() }
+            } else {
+                Instruction::Once { to: filled }
+            });
+            writer.write_derived_rows(&query.plan, RowDestination::Table(cursor))?;
+            writer.code.place(filled);
+            writer.code.push(Instruction::Return { subroutine });
+            Ok(())
+        })?;
+        let table = DerivedTable { tree, column_count, filled_by: Some((subroutine, start)) };
+        if let Some(id) = common_table {
+            self.queries.common_tables.insert(id, table);
+        }
+        Ok(table)
+    }
+
+    /// Fills the table of an earlier source of the same query for both of them. The loops over it can stand inside of
+    /// each other, so that none of them can fill it anew.
+    fn fill_ahead(&mut self, earlier: SourceId) -> Result<DerivedTable, PlanError> {
+        let DerivedPlace::Table(table) = *self.scope.derived(earlier)? else {
+            return Err(PlanErrorKind::Inconsistent.into());
+        };
+        self.call_subroutine_of(table);
+        let table = DerivedTable { filled_by: None, ..table };
+        self.scope.put_derived(earlier, DerivedPlace::Table(table));
+        Ok(table)
+    }
+
+    fn call_subroutine_of(&mut self, table: DerivedTable) {
+        if let Some((subroutine, to)) = table.filled_by {
+            self.code.push(Instruction::Gosub { subroutine, to });
+        }
+    }
+
+    /// Writes instructions that the program passes over, and gives the label they begin at. The lines of the query
+    /// stand behind one that begins with `title`.
+    fn write_aside(
+        &mut self,
+        query: &NamedQuery,
+        title: &[u8],
+        write: impl FnOnce(&mut Self) -> Result<(), PlanError>,
+    ) -> Result<Label, PlanError> {
+        let name = query.name.as_bytes();
+        self.statement.definitions.count_bytes(name.len())?;
+        let (start, behind) = (self.code.label(), self.code.label());
+        self.code.push(Instruction::Jump { to: behind });
+        self.code.place(start);
+        self.statement.lines.begin_group(&[title, name])?;
+        write(self)?;
+        self.statement.lines.end_group();
+        self.code.place(behind);
+        Ok(start)
+    }
+
+    fn write_derived_rows(&mut self, query: &SelectPlan, destination: RowDestination<'_>) -> Result<(), PlanError> {
+        self.within_levels(SOURCE_LEVELS, |writer| writer.emit_rows(query, destination))
+    }
+
+    /// Lets the query of a loop fill its table, unless the same rows are there already.
+    pub(crate) fn fill_derived(&mut self, level: &LevelPlan<SelectPlan>) -> Result<(), PlanError> {
+        if !level.is_derived {
+            return Ok(());
+        }
+        if let DerivedPlace::Table(table) = *self.scope.derived(level.source)? {
+            self.call_subroutine_of(table);
+        }
+        Ok(())
+    }
+
+    /// A cursor on the table that `fill_derived` fills for a loop.
+    pub(crate) fn cursor_on_derived(&mut self, level: &LevelPlan<SelectPlan>) -> Result<TableCursor, PlanError> {
+        match *self.scope.derived(level.source)? {
+            DerivedPlace::Table(table) => Ok(self.cursor_on_ephemeral(table.tree, table.column_count)),
+            DerivedPlace::Coroutine(_) => Err(PlanErrorKind::Inconsistent.into()),
+        }
+    }
+
+    /// The coroutine that gives the rows of a loop, if one does.
+    pub(crate) fn coroutine_of(
+        &self,
+        level: &LevelPlan<SelectPlan>,
+    ) -> Result<Option<DerivedCoroutine>, PlanError> {
+        if !level.is_derived {
+            return Ok(None);
+        }
+        Ok(match self.scope.derived(level.source)? {
+            DerivedPlace::Coroutine(coroutine) => Some(coroutine.clone()),
+            DerivedPlace::Table(_) => None,
+        })
+    }
+
+    /// The row that a coroutine has just given, with a rowid where somebody counts the rows.
+    pub(crate) fn row_of_coroutine(
+        &mut self,
+        level: &LevelPlan<SelectPlan>,
+        DerivedCoroutine { values, with_subtype, .. }: &DerivedCoroutine,
+        rowid: Option<Register>,
+    ) -> Result<TableRow, PlanError> {
+        if !with_subtype.is_empty() {
+            let subtype = self.code.register();
+            self.code.push(Instruction::Load { value: Value::Null, into: subtype.into() });
+            for column in with_subtype {
+                let register = register_of(*values, *column)?;
+                self.code.push(Instruction::WriteSubtype { subtype, register });
+            }
+        }
+        let place = RowPlace::Registers(RowRegisters::in_order(rowid, *values));
+        Ok(TableRow { table: level.table.clone(), place, computed: None })
+    }
+}

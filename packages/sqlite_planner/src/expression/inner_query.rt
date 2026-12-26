@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_schema::{
     BoundCore, BoundExpression, BoundExpressionKind, BoundQuery, BoundSelect, BoundSource, BoundSourceKind,
-    BoundSubquery, ColumnIndex, Numbering, OrderedValue, QueryId, RowForm, TreePartMut, WalkStep,
+    BoundSubquery, ColumnIndex, CommonTableId, Numbering, OrderedValue, QueryId, RowForm, TreePartMut, WalkStep,
 };
 
 use crate::error::PlanError;
@@ -18,7 +18,11 @@ use crate::expression::mapping::{map_parts_with, with_queries, Mapped};
 /// Gives a copy of a query a number of its own, so that it is computed apart from the query itself.
 /// `BoundCore::original` stays, and so do the numbers of its sources and of the queries in it. VALUES have no other.
 pub(crate) fn renumber(query: &mut BoundSelect, numbering: &mut Numbering) -> Result<(), PlanError> {
-    let BoundCore::Query(core) = &mut query.first else { return Ok(()) };
+    let named = query.cores_mut().find_map(|core| match core {
+        BoundCore::Query(core) => Some(core),
+        BoundCore::Values { .. } => None,
+    });
+    let Some(core) = named else { return Ok(()) };
     let core = Arc::make_mut(core);
     let new = numbering.next_query()?;
     let old = std::mem::replace(&mut core.id, new);
@@ -35,16 +39,23 @@ pub(crate) fn renumber(query: &mut BoundSelect, numbering: &mut Numbering) -> Re
     })
 }
 
-/// The number by which a query is computed apart from its copies. VALUES have none.
+/// The number by which a query is computed apart from its copies, that of its first `SELECT` where it is a compound.
+/// VALUES have none.
 pub(crate) fn number_of(query: &BoundSubquery) -> Option<QueryId> {
-    match &query.query.first {
+    query.query.cores().find_map(|core| match core {
         BoundCore::Query(query) => Some(query.id),
         BoundCore::Values { .. } => None,
-    }
+    })
 }
 
-/// The queries that `with_own_queries` gave numbers to, each with the one that it is a copy of.
-pub(crate) type QueryCopies = BTreeMap<QueryId, QueryId>;
+/// Copies that SQLite makes of queries before it writes any of them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct QueryCopies {
+    /// The queries that `with_own_queries` gave numbers to, each with the one that it is a copy of.
+    pub(crate) sources: BTreeMap<QueryId, QueryId>,
+    /// The common tables that copies read, each as often as they do.
+    pub(crate) common_tables: Vec<CommonTableId>,
+}
 
 /// A copy of an expression each of whose queries is computed apart from the one that it is a copy of, and stands in
 /// `copies` with that one.
@@ -53,11 +64,12 @@ pub(crate) fn with_own_queries(
     copies: &mut QueryCopies,
     numbering: &mut Numbering,
 ) -> Result<BoundExpression, PlanError> {
+    copies.common_tables.extend(expression.read_common_tables());
     with_queries(expression, |_, subquery| {
         let mut copy = subquery.clone();
         renumber(&mut copy.query, numbering)?;
         if let Some((copy, source)) = number_of(&copy).zip(number_of(subquery)) {
-            copies.insert(copy, source);
+            copies.sources.insert(copy, source);
         }
         Ok(copy)
     })
@@ -138,24 +150,37 @@ pub(crate) fn map_with_queries<Map: QueryMap>(
         map,
         |map, part, place| map.map(part, place),
         |map, (part, place), subquery| {
-            let mut mapped = subquery.clone();
-            if !mapped.query.descent().expressions().any(|(part, _)| map.finds(part)) {
-                return Ok(mapped);
+            if !subquery.query.descent().expressions().any(|(part, _)| map.finds(part)) {
+                return Ok(subquery.clone());
             }
             let needs_subtype = place.needs_subtype && matches!(part.kind, BoundExpressionKind::Subquery(_));
             let of_results = ExpressionPlace { needs_subtype, ..ExpressionPlace::VALUE };
-            for part in placed_parts(&mut mapped.query, of_results) {
-                match (part, &subquery.query.first) {
-                    (PlacedPart::Written(part, place), _) => *part = map_with_queries((part, place), map)?,
-                    (PlacedPart::NamedResult(result), BoundCore::Query(query)) => {
-                        map.pass_named_result(query, result, of_results)?;
-                    }
-                    (PlacedPart::NamedResult(_), BoundCore::Values { .. }) => {}
-                }
-            }
-            Ok(mapped)
+            let query = map_query(&subquery.query, of_results, map)?;
+            Ok(BoundSubquery { query, is_correlated: subquery.is_correlated })
         },
     )
+}
+
+/// The same for a query whose results stand at `of_results`.
+fn map_query<Map: QueryMap>(
+    query: &BoundSelect,
+    of_results: ExpressionPlace,
+    map: &mut Map,
+) -> Result<BoundSelect, PlanError> {
+    let mut mapped = query.clone();
+    for part in placed_parts(&mut mapped, of_results) {
+        match part {
+            PlacedPart::Written(part, place) => *part = map_with_queries((part, place), map)?,
+            PlacedPart::NamedResult(result) => {
+                // Only the merge of a compound copies its results, once their parts are read.
+                if let (BoundCore::Query(core), []) = (&query.first, &query.compounds[..]) {
+                    map.pass_named_result(core, result, of_results)?;
+                }
+            }
+            PlacedPart::Source(source) => *source = Arc::new(map_query(source, ExpressionPlace::VALUE, map)?),
+        }
+    }
+    Ok(mapped)
 }
 
 /// Where the values of each of `count` rows of VALUES stand whose query stands at `of_results`. SQLite asks only the
@@ -174,6 +199,8 @@ enum PlacedPart<'q> {
     Written(&'q mut BoundExpression, ExpressionPlace),
     /// A term of ORDER BY that names a result.
     NamedResult(ColumnIndex),
+    /// A query behind its FROM that reads the rows around both. No other one has anything to map.
+    Source(&'q mut Arc<BoundSelect>),
 }
 
 /// The parts right in a query whose results stand at `of_results`, in the order of `sqlite3WalkSelect` in `walker.c`.
@@ -183,10 +210,23 @@ fn placed_parts(query: &mut BoundSelect, of_results: ExpressionPlace) -> Vec<Pla
     let result = |result| PlacedPart::Written(result, of_results);
     let value = |value| PlacedPart::Written(value, ExpressionPlace::VALUE);
     let condition = |condition| PlacedPart::Written(condition, ExpressionPlace::CONDITION);
+    let mut behind_last: Vec<_> = order_by
+        .iter_mut()
+        .map(|term| match &mut term.value {
+            OrderedValue::Expression(expression) => value(expression),
+            OrderedValue::Result { column, .. } => PlacedPart::NamedResult(*column),
+        })
+        .collect();
+    if let Some(limit) = limit {
+        behind_last.push(value(&mut limit.count));
+        behind_last.extend(limit.offset.iter_mut().map(value));
+    }
     let mut parts = Vec::new();
-    // SQLite walks through the sources, which the arguments of a table-valued function belong to, last of all.
-    let mut of_sources = Vec::new();
-    for core in std::iter::once(first).chain(compounds.iter_mut().map(|compound| &mut compound.core)) {
+    // From the last query of a compound, to which ORDER BY and LIMIT belong, back to the first one.
+    let cores = std::iter::once(first).chain(compounds.iter_mut().map(|compound| &mut compound.core));
+    for core in cores.collect::<Vec<_>>().into_iter().rev() {
+        // SQLite walks through the sources, which the arguments of a table-valued function belong to, last of all.
+        let mut of_sources = Vec::new();
         match core {
             BoundCore::Values { form, rows, .. } => {
                 let places = places_of_rows(*form, rows.len(), of_results);
@@ -201,23 +241,22 @@ fn placed_parts(query: &mut BoundSelect, of_results: ExpressionPlace) -> Vec<Pla
                 parts.extend(filter.iter_mut().map(condition));
                 for BoundSource { conditions, kind, .. } in sources {
                     parts.extend(conditions.iter_mut().map(condition));
-                    if let BoundSourceKind::Virtual { arguments, .. } = kind {
-                        of_sources.extend(arguments.iter_mut().map(value));
+                    match kind {
+                        BoundSourceKind::Virtual { arguments, .. } => {
+                            of_sources.extend(arguments.iter_mut().map(value));
+                        }
+                        BoundSourceKind::Query { query, is_correlated: true, .. } => {
+                            of_sources.push(PlacedPart::Source(query));
+                        }
+                        _ => {}
                     }
                 }
                 parts.extend(group_by.iter_mut().map(|group| &mut group.term.expression).map(value));
                 parts.extend(having.iter_mut().map(condition));
             }
         }
+        parts.append(&mut behind_last);
+        parts.extend(of_sources);
     }
-    parts.extend(order_by.iter_mut().map(|term| match &mut term.value {
-        OrderedValue::Expression(expression) => value(expression),
-        OrderedValue::Result { column, .. } => PlacedPart::NamedResult(*column),
-    }));
-    if let Some(limit) = limit {
-        parts.push(value(&mut limit.count));
-        parts.extend(limit.offset.iter_mut().map(value));
-    }
-    parts.extend(of_sources);
     parts
 }

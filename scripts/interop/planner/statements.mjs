@@ -105,11 +105,16 @@ const writeCount = (random, scope) =>
     return 'a';
   }
 
+  // A count that is no whole number is a fault too.
+  if (takeFault(random, scope, 8))
+  {
+    return random.pickFrom([() => random.pickFrom(["'x'", 'NULL', '1.5']), () => writeLiteral(random, scope)])();
+  }
+
   return random.pickFrom([
     () => `${random.pickBelow(6)}`,
     () => `${random.pickBelow(6)}`,
-    () => random.pickFrom(['-1', '0', '1 + 1', '2.0', "'3'", "'x'", 'NULL', '1.5', '9223372036854775807']),
-    () => writeLiteral(random, scope),
+    () => random.pickFrom(['-1', '0', '1 + 1', '2.0', "'3'", '9223372036854775807']),
   ])();
 };
 
@@ -127,12 +132,13 @@ const writeLimit = (random, { scope, isDistinctRow }) =>
   });
 };
 
-const clauses = [writeWhere, writeGroupBy, writeHaving, writeOrderBy, writeLimit];
+// Those of each query of a compound, which has one ORDER BY and one LIMIT for all.
+const clauses = [writeWhere, writeGroupBy, writeHaving];
 
 // What stands in several places of a query. It has no fault, since the package can name another place for that.
 const withoutFault = (scope) =>
 {
-  return { ...scope, statement: { hasFault: true } };
+  return { ...scope, statement: { ...scope.statement, hasFault: true } };
 };
 
 // The scope behind rows that are gathered, where a call stands as one more column. A few calls and terms are enough,
@@ -162,11 +168,13 @@ const buildQueryOverAllRows = (random, scope, resultCount) =>
   return { scope: scope, given: given, terms: [], results: [call, ...others], isGathered: true };
 };
 
+// The parentheses let it stand within any other expression.
 const writeGroupKey = (random, scope) =>
 {
   const isSearched = scope.columns.length > 0 && random.pickBelow(4) > 0;
+  const key = isSearched ? writeSearched(random, scope) : writeExpression(random, scope, 1 + random.pickBelow(2));
 
-  return isSearched ? writeSearched(random, scope) : writeExpression(random, scope, 1 + random.pickBelow(2));
+  return / /u.test(key) ? `(${key})` : key;
 };
 
 const buildQueryOverGroups = (random, scope, resultCount) =>
@@ -191,16 +199,94 @@ const writeResult = ({ expression, name }) =>
   return name === null ? expression : `${expression} AS ${name}`;
 };
 
-// A query over what from holds, whose columns are those of the scope, with as many results as wanted.
-export const writeQuery = (random, scope, from, resultCount = null) =>
+const writeQueryWith = (writers) => (random, { scope, from }, resultNames, resultCount) =>
 {
-  const query = random.pickFrom(queryKinds)(random, scope, resultCount);
+  const built = random.pickFrom(queryKinds)(random, scope, resultCount);
+  const named = built.results.map((result, i) => ({ ...result, name: resultNames?.[i] ?? result.name }));
+  const query = { ...built, results: named };
   const distinct = maybe(random, 4, () => 'DISTINCT ');
-  const results = query.results.map(writeResult).join(', ');
+  const results = named.map(writeResult).join(', ');
   const isDistinctRow = distinct !== '' && resultCount > 1;
-  const written = clauses.map((write) => write(random, { ...query, isDistinctRow: isDistinctRow })).join('');
+  const written = writers.map((write) => write(random, { ...query, isDistinctRow: isDistinctRow })).join('');
 
   return `SELECT ${distinct}${results}${from}${written}`;
+};
+
+const writeWholeQuery = writeQueryWith([...clauses, writeOrderBy, writeLimit]);
+const writeQueryOfCompound = writeQueryWith(clauses);
+
+const operators = repeatByWeight([[5, 'UNION ALL'], [4, 'UNION'], [2, 'EXCEPT'], [2, 'INTERSECT']]);
+
+// A term orders by a column of the results, by its number or by the name that it has in the first query. A COLLATE is
+// left out within an ON, where sqlite3 loses rows by it.
+const writeCompoundOrder = (random, scope, names) =>
+{
+  const writeTerm = () =>
+  {
+    const place = random.pickBelow(names.length);
+    const term = names[place] !== null && isPicked(random, 2) ? names[place] : `${place + 1}`;
+    const collation = isPicked(random, 4) && !scope.statement.isInOn ? collate(random) : '';
+
+    return `${takeFault(random, scope, 30) ? '99' : term}${collation}${writeDirection(random)}`;
+  };
+
+  return ` ORDER BY ${Array.from({ length: 1 + random.pickBelow(3) }, writeTerm).join(', ')}`;
+};
+
+// Queries with operators between them: over the source, over others that pickOther gives, over none, and rows of
+// VALUES, behind which SQL has neither an ORDER BY nor a LIMIT. Behind IN no rows of several values end it, since
+// sqlite3 then searches by some of the values alone, and loses rows.
+const writeCompound = (random, { pickOther, isInExpression, ...source }, names) =>
+{
+  const { scope } = source;
+  const writeOver = (read, resultNames = null) => writeQueryOfCompound(random, read, resultNames, names.length);
+  const writeRows = () => writeValues(random, { ...scope, writeInnerQuery: null }, names.length);
+  const writeNext = (isLast) => random.pickFrom([
+    isLast && isInExpression && names.length > 1 ? () => writeOver(source) : writeRows,
+    () => writeOver({ scope: withoutTable(scope), from: '' }),
+    () => writeOver(source),
+    ...Array.from({ length: 4 }, () => () => writeOver(pickOther())),
+  ])();
+  const isUniform = isPicked(random, 2);
+  const only = random.pickFrom(operators);
+  const isNamed = names.some((name) => name !== null);
+  let written = !isNamed && isPicked(random, 8) ? writeRows() : writeOver(source, names);
+  let endsWithRows = false;
+
+  for (let i = random.pickFrom([1, 1, 1, 2, 2, 3, 5]); i > 0; i -= 1)
+  {
+    const next = writeNext(i === 1);
+    endsWithRows = next.startsWith('VALUES');
+    written = `${written} ${isUniform ? only : random.pickFrom(operators)} ${next}`;
+  }
+
+  if (endsWithRows)
+  {
+    return written;
+  }
+
+  const order = maybe(random, 2, () => writeCompoundOrder(random, scope, names));
+
+  return `${written}${order}${writeLimit(random, { scope: scope })}`;
+};
+
+// A query over what from holds, whose columns are those of the scope, with as many results as wanted. resultNames gives
+// each result its name, and how many there are. Where the statement takes compounds, some queries are one, with others
+// over { scope, from } of pickOther. isInExpression tells whether it stands there.
+export const writeQuery = (random, scope, from, options = {}) =>
+{
+  const { resultNames = null, resultCount = resultNames?.length ?? null, isInExpression = false } = options;
+  const source = { scope: scope, from: from };
+
+  if (scope.statement.takesCompounds && isPicked(random, 3))
+  {
+    const names = resultNames ?? Array.from({ length: resultCount ?? 1 + random.pickBelow(3) }, () => null);
+    const { pickOther = () => source } = options;
+
+    return writeCompound(random, { ...source, pickOther: pickOther, isInExpression: isInExpression }, names);
+  }
+
+  return writeWholeQuery(random, source, resultNames, resultCount);
 };
 
 const writeSelect = (random, scope) =>
@@ -232,7 +318,7 @@ export const innerQueriesOver = (tables, pickSource = pickTable, levels = MOST_L
     {
       const scope = { ...withoutTable(outer), columns: read, writeInnerQuery: writeInnerQuery };
 
-      return writeQuery(random, scope, '', resultCount);
+      return writeQuery(random, scope, '', { resultCount: resultCount, isInExpression: true });
     }
 
     // sqlite3 never plans a query whose value a constant decides without it, as in 0 AND (SELECT …), so it takes an
@@ -240,10 +326,18 @@ export const innerQueriesOver = (tables, pickSource = pickTable, levels = MOST_L
     const { encoding, statement } = outer;
     const inner = { encoding: encoding, statement: statement, writeInnerQuery: writeInnerQuery, canNameIndex: false };
     const around = read.length === 0 ? [] : [{ scope: { columns: read } }];
-    const source = { ...inner, tables: tables, alias: `q${levels}`, earlier: around };
-    const { scope, written } = pickSource(random, source);
+    const source = { ...inner, tables: tables, alias: `q${levels}`, earlier: around, around: read };
+    const pick = () =>
+    {
+      const { scope, written } = pickSource(random, source);
 
-    return writeQuery(random, { ...scope, columns: [...scope.columns, ...read] }, ` FROM ${written}`, resultCount);
+      return { scope: { ...scope, columns: [...scope.columns, ...read] }, from: ` FROM ${written}` };
+    };
+    const first = pick();
+
+    return writeQuery(random, first.scope, first.from, {
+      resultCount: resultCount, pickOther: pick, isInExpression: true,
+    });
   };
 };
 
@@ -267,18 +361,18 @@ const writeConstant = (random, scope) =>
   return `(${/ IS /u.test(value) ? writeLiteral(random, scope) : value}) || ''`;
 };
 
-// Either every row is constant, or every row has a COLLATE, by which it counts as one that is not. Left out until the
-// planner plans a compound query: rows of both kinds, which are one for SQLite too, and a fault with rows behind it,
-// since SQLite can find it before it has read them. sqlite3MultiValues in insert.c.
-const writeValues = (random, scope) =>
+// A row is constant, or it has a COLLATE, by which it counts as one that is not. Rows of both kinds are a compound.
+// Left out is a fault with rows behind it, since SQLite can find it before it has read them. sqlite3MultiValues in
+// insert.c.
+export const writeValues = (random, scope, columnCount) =>
 {
   const inner = withoutTable(scope);
-  const columnCount = 1 + random.pickBelow(3);
-  const writeValue = random.pickFrom([
+  const kinds = [
     () => writeConstant(random, inner),
     () => `(${writeExpression(random, inner, 2)}) COLLATE ${random.pickFrom(collations)}`,
-  ]);
-  const rows = Array.from({ length: 1 + random.pickBelow(4) }, () => writeRow(columnCount, writeValue));
+  ];
+  const taken = isPicked(random, 3) ? kinds : [random.pickFrom(kinds)];
+  const rows = Array.from({ length: 1 + random.pickBelow(4) }, () => writeRow(columnCount, random.pickFrom(taken)));
 
   return `VALUES ${(scope.statement.hasFault ? rows.slice(0, 1) : rows).join(', ')}`;
 };
@@ -288,7 +382,7 @@ const statementKinds = [
   [8, writeSelect],
   [5, writeSelectWithQueries],
   [1, (random, scope) => writeSelect(random, withoutTable(scope))],
-  [1, writeValues],
+  [1, (random, scope) => writeValues(random, scope, 1 + random.pickBelow(3))],
 ];
 
 const weightedKinds = repeatByWeight(statementKinds);
@@ -342,11 +436,10 @@ const writeRowValue = (random, { scope, table }, column) =>
 const writeInsertedRows = (random, target, columns) =>
 {
   const rowCount = 1 + random.pickBelow(MOST_INSERTED_ROWS);
-  const [first, ...others] = Array.from({ length: rowCount }, () =>
+  const rows = Array.from({ length: rowCount }, () =>
     writeRow(columns.length, (_, i) => writeRowValue(random, target, columns[i])));
 
-  // Behind a first row with a CAST the rows are a compound query, which the package does not plan yet.
-  return ` VALUES ${(first.includes('CAST') ? [first] : [first, ...others]).join(', ')}`;
+  return ` VALUES ${rows.join(', ')}`;
 };
 
 // The rows of the table itself, each value from its column or from an expression over all of them.
