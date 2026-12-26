@@ -3,14 +3,17 @@
 //! What a connection makes of a file that another one, or another program, changed or wrote. The answers are those of
 //! the library 3.55.0 to the same calls.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rattlebell__sqlite::{
-    AutoVacuum, Connection, Error, ErrorKind, MemoryVfs, Settings, TextEncoding, TransactionMode, TransactionOptions,
+    AutoVacuum, Connection, Error, ErrorKind, Limits, MemoryVfs, Settings, TextEncoding, TransactionMode,
+    TransactionOptions,
 };
 use sqlite_test_support::databases::new_database;
 use sqlite_test_support::files::{plant_file, read_file};
 use sqlite_test_support::pages::geometry;
+use sqlite_test_support::watched_vfs::{Interlude, WatchedVfs};
 
 use crate::support::{connect, connect_in_encoding, failure, rows, settings_over, PATH};
 
@@ -19,6 +22,7 @@ pub fn run() {
     a_pragma_hears_that_the_schema_is_out_of_reach();
     another_encoding_is_taken_by_every_statement();
     a_virtual_table_made_anew_is_connected_anew();
+    a_virtual_table_can_be_made_anew_at_any_time();
 }
 
 /// The cookie counts up with each change of the schema, over the sign and over the end.
@@ -95,15 +99,62 @@ fn another_encoding_is_taken_by_every_statement() {
 /// nodes of an R-tree have their size from the pages of the file that it was made in.
 fn a_virtual_table_made_anew_is_connected_anew() {
     let (insert, node_size) = ("INSERT INTO r VALUES(1, 0, 1, 0, 1)", "SELECT length(data) FROM r_node");
-    let files = MemoryVfs::new(1, 0);
-    plant_file(&files, PATH, &file_with_tree(1024, ""));
-    let connection = connect(&files);
-    assert_eq!(connection.execute(insert, ()), Ok(1));
-    assert_eq!(rows(&connection, node_size), ["960"]);
-    // More changes than the file before had, so that its header is another one.
-    plant_file(&files, PATH, &file_with_tree(4096, "CREATE TABLE t(a); CREATE TABLE u(a)"));
-    assert_eq!(connection.execute(insert, ()), Ok(1));
-    assert_eq!(rows(&connection, node_size), ["1228"]);
+    // What the connection does before the other program can be a reason of its own to read the schema.
+    let before: [(&str, fn(&Connection)); 5] = [
+        ("nothing", |_| ()),
+        ("other limits", |connection| {
+            connection.set_limits(Limits { columns: 50, ..Limits::default() }).unwrap();
+        }),
+        ("a DROP", |connection| connection.run_script("DROP TABLE t").unwrap()),
+        // The cookie that it takes back is the one of the other file.
+        ("a rollback", |connection| connection.run_script("BEGIN; CREATE TABLE u(a); ROLLBACK").unwrap()),
+        ("a transaction", |connection| connection.run_script("BEGIN").unwrap()),
+    ];
+    for (name, act) in before {
+        let files = MemoryVfs::new(1, 0);
+        plant_file(&files, PATH, &file_with_tree(1024, "CREATE TABLE t(a)"));
+        let connection = connect(&files);
+        assert_eq!(connection.execute(insert, ()), Ok(1), "{name}");
+        assert_eq!(rows(&connection, node_size), ["960"], "{name}");
+        act(&connection);
+        plant_file(&files, PATH, &file_with_tree(4096, "CREATE TABLE t(a); CREATE TABLE u(a)"));
+        assert_eq!(connection.execute(insert, ()), Ok(1), "{name}");
+        assert_eq!(rows(&connection, node_size), ["1228"], "{name}");
+    }
+}
+
+/// The other program makes the table anew right before each call of the file system in turn at which nobody holds a
+/// lock, while the connection connects a table that it did not know, until no call is left.
+fn a_virtual_table_can_be_made_anew_at_any_time() {
+    let search = "CREATE VIRTUAL TABLE ft USING fts5(a)";
+    let first = file_with_tree(1024, search);
+    let second = file_with_tree(4096, &format!("{search}; CREATE TABLE t(a)"));
+    let insert = "INSERT INTO r VALUES(1, 0, 1, 0, 1)";
+    let mut sizes = BTreeSet::new();
+    for call in 1.. {
+        let files = MemoryVfs::new(1, 0);
+        plant_file(&files, PATH, &first);
+        let watched = WatchedVfs::new(files.clone());
+        let settings = Settings { vfs: Arc::new(watched.clone()), ..settings_over(Arc::new(files.clone())) };
+        let connection = Connection::open_with(settings).unwrap();
+        assert_eq!(connection.execute(insert, ()), Ok(1));
+        let (other, planted) = (files.clone(), second.clone());
+        let make_anew: Interlude = Box::new(move || {
+            if connect(&other).run_script("BEGIN EXCLUSIVE; ROLLBACK").is_ok() {
+                plant_file(&other, PATH, &planted);
+            }
+        });
+        watched.interrupt(vec![(call, make_anew)]);
+        assert_eq!(connection.execute("INSERT INTO ft VALUES('one')", ()), Ok(1), "call {call}");
+        let is_through = watched.calls() < call;
+        watched.interrupt(Vec::new());
+        assert_eq!(connection.execute("INSERT INTO r VALUES(2, 0, 1, 0, 1)", ()), Ok(1), "call {call}");
+        sizes.extend(rows(&connection, "SELECT length(data) FROM r_node"));
+        if is_through {
+            break;
+        }
+    }
+    assert_eq!(sizes.into_iter().collect::<Vec<_>>(), ["1228", "960"]);
 }
 
 /// A file with pages of so many bytes and an empty R-tree, behind which `script` ran.

@@ -114,6 +114,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `ResultCode::new` makes the code of a failure that no `VmError` stands for, and `ResultCode::primary` gives the one
     of its whole family.
   - `Machine::run_each` runs a statement to its end, hands out its rows one by one, and forgets it.
+  - `Machine::has_joined` tells whether a virtual table takes part in the transaction, so that its handle has to stay.
 - read a changed schema within the statement that changed it (#66)
   - `Instruction::ReadSchema` has the `SqlCompiler` read a schema as `OP_ParseSchema` does. One that cannot be read
     fails the statement, which undoes its change. `Machine::take_changed_schemas` does not name one that was read so.
