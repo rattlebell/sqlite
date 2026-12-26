@@ -1,7 +1,5 @@
-import assert from 'node:assert/strict';
-
 import { expectAnswer, expectPagerPages, expectPagesInTransaction, loadFilePages } from '../bench.mjs';
-import { BUSY, createLockCases, DONE } from '../locks.mjs';
+import { createLockCases } from '../locks.mjs';
 import {
   expectNotes,
   NEW_TEXT,
@@ -10,73 +8,10 @@ import {
   replaceTextBySql,
   startSqliteWithNotes,
 } from '../notes.mjs';
+import { createPagerParty } from '../parties.mjs';
+import { createSharedLogCases } from '../shared-logs.mjs';
 
 const PAGE_SIZE = 1024;
-
-const createPagerParty = async (bench) =>
-{
-  const pager = await bench.startPager();
-  const ask = async (command) =>
-  {
-    const answer = await pager.ask(command);
-
-    if (answer === 'error the database is locked')
-    {
-      return BUSY;
-    }
-
-    assert.match(answer, /^ok\b/u, `the answer of the pager to "${command}"`);
-
-    return DONE;
-  };
-  const readOn = async () =>
-  {
-    return /user_version=(-?\d+)/u.exec(await pager.ask('header'))?.[1];
-  };
-  const change = (version) => ask(`set user_version ${version}`);
-  const leave = () => ask('end');
-  // The pager goes on reading after a commit, where sqlite3 has no transaction left.
-  const commit = async () => ((await ask('commit')) === BUSY ? BUSY : await leave());
-  const begins = { shared: 'begin read', reserved: 'begin reserved', exclusive: 'begin exclusive' };
-
-  return {
-    name: 'the pager',
-    hold: (lock) => ask(begins[lock]),
-    readOn: readOn,
-    change: change,
-    commit: commit,
-    leave: leave,
-
-    read: async () =>
-    {
-      if ((await ask('begin read')) === BUSY)
-      {
-        return BUSY;
-      }
-
-      const version = await readOn();
-      await leave();
-
-      return version;
-    },
-
-    write: async (version) =>
-    {
-      if ((await ask('begin reserved')) === BUSY)
-      {
-        return BUSY;
-      }
-
-      await change(version);
-      const outcome = await commit();
-      await leave();
-
-      return outcome;
-    },
-
-    finish: () => pager.finish(),
-  };
-};
 
 // Both programs keep pages in memory between their transactions, and have to see that these are old.
 const checkSeenCommits = async (bench) =>
@@ -96,11 +31,10 @@ const checkSeenCommits = async (bench) =>
   await expectNotes(sqlite, OLD_TEXT);
 };
 
+const parties = { subject: 'locks', packageParty: 'the pager', createPackageParty: createPagerParty };
+
 export const lockCases = [
-  ...createLockCases({
-    subject: 'locks',
-    packageParty: 'the pager',
-    createPackageParty: createPagerParty,
-  }),
+  ...createLockCases(parties),
+  ...createSharedLogCases(parties),
   { name: 'locks: each program sees the pages the other committed', run: checkSeenCommits },
 ];
