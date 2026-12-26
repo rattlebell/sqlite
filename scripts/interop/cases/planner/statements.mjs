@@ -1,18 +1,12 @@
 import { buildJoin } from '../../planner/joins.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
-import { compareStatement, findDifferences, withoutPlans } from '../../planner/sessions.mjs';
+import { compareReadBehind, compareStatement, findDifferences, withoutPlans } from '../../planner/sessions.mjs';
 import { statisticsOf } from '../../planner/sql-parts.mjs';
 import { buildChange, buildStatement, canGiveRandomRowid, readTable } from '../../planner/statements.mjs';
 import { buildConstrainedTable, buildIndexedTable, buildJoinedTables, buildTable } from '../../planner/tables.mjs';
-import { decodeStatement } from '../../syntax/questions.mjs';
 
-// Each comparison gives { isTaken, differences, isLast }, where isLast ends the statements over the database.
-const compareQuery = async (session, statement) =>
-{
-  const { isTaken, differences } = await compareStatement(session, statement);
-
-  return { isTaken: isTaken, differences: differences, isLast: false };
-};
+// The database that compareEach hands over is no options of compareStatement.
+const compareQuery = (session, statement) => compareStatement(session, statement);
 
 // sqlite3 plans the query of an INSERT before it looks at the clauses behind it, and the package plans nothing before
 // every name of the statement is bound. So of an INDEXED BY that does not serve and a faulty clause it reports the other
@@ -27,23 +21,21 @@ const adaptFailure = (sqliteFailure, packageFailure) =>
 // The rows of the table are compared behind the change.
 const compareChange = async (session, statement, table) =>
 {
-  const changed = await compareStatement(session, statement, { adaptFailure: adaptFailure });
-  const read = await compareStatement(session, readTable(table));
-  const canBeRandom = canGiveRandomRowid(table, read.rows);
+  const compared = await compareStatement(session, statement, { adaptFailure: adaptFailure });
+  const { isTaken, rows, differences, isLast } = await compareReadBehind(session, {
+    statement: statement,
+    compared: compared,
+    read: readTable(table),
+  });
+  const canBeRandom = canGiveRandomRowid(table, rows);
 
   // One INSERT can write the highest rowid and go on behind it.
   if (canBeRandom && statement.startsWith('INSERT'))
   {
-    return { isTaken: changed.isTaken, differences: [], isLast: true };
+    return { isTaken: isTaken, differences: [], isLast: true };
   }
 
-  const differences = [
-    ...changed.differences,
-    ...read.differences.map((difference) => `${decodeStatement(statement)}\n${difference}`),
-  ];
-
-  // Behind a difference the two tables are not the same any more.
-  return { isTaken: changed.isTaken, differences: differences, isLast: differences.length > 0 || canBeRandom };
+  return { isTaken: isTaken, differences: differences, isLast: isLast || canBeRandom };
 };
 
 // The openDatabase of a kind whose statements come from build, each held to sqlite3 by compare. The statistics that

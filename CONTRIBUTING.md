@@ -74,8 +74,9 @@ and the README of its Rust dialect (`tests/dialect/README.md`) explain the terms
    it out. Only `write` names what a program of `sqlite_vm` is made of: the other modules name nothing of that package
    but the values that `plannerVmNames` in `scripts/rules/package-rules.mjs` lists.
 
-   In `sqlite_planner` and in `sqlite_fts5` each module names only the others that `packageModules` in that file lists
-   for it, by paths from `crate::` alone, and a new module gets a row there. The rows of a package form no cycle.
+   In `sqlite_planner`, `sqlite_fts5`, and `sqlite_rtree` each module names only the others that `packageModules` in
+   that file lists for it, by paths from `crate::` alone, and a new module gets a row there. The rows of a package form
+   no cycle.
 
    The tests of a package are a crate of their own, so a package whose decisions they test writes `#[doc(hidden)]` and
    `pub mod core;` in its root. That module is no part of the API: the README of the package does not list it, and a

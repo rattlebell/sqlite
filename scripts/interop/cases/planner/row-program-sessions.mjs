@@ -2,7 +2,7 @@ import { openInspectedSession } from '../../planner/databases.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { buildProgramSchema, buildProgramStatement } from '../../planner/row-programs.mjs';
 import {
-  compareStatement, isInTransaction, PACKAGE_DATABASE, SQLITE_DATABASE,
+  askOverFile, compareStatement, isInTransaction, PACKAGE_DATABASE, SQLITE_DATABASE,
 } from '../../planner/sessions.mjs';
 
 // Sessions of random changes over tables with triggers and foreign keys. Behind each statement the rows of every table
@@ -25,10 +25,9 @@ const findKeyDifference = async (session) =>
   }
 
   const check = 'PRAGMA foreign_key_check;';
-  const checkFile = (file) => session.inspector.ask(`.open ${file}\n.mode quote --limits off\n${check}`);
-  // A failure of the check names the line of the input that it stands in.
-  const [found, packageFound] = [await checkFile(SQLITE_DATABASE), await checkFile(PACKAGE_DATABASE)]
-    .map((answer) => answer.replace(/ near line \d+/u, ''));
+  const question = `.mode quote --limits off\n${check}`;
+  const found = await askOverFile(session.inspector, SQLITE_DATABASE, question);
+  const packageFound = await askOverFile(session.inspector, PACKAGE_DATABASE, question);
 
   return found === packageFound ? [] : [`${check}\nsqlite3 finds\n${found}\nand for the package\n${packageFound}`];
 };

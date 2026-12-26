@@ -1,0 +1,131 @@
+#![dialect(Rust)]
+
+//! Queries by a program. A function of SQL such as `circle(1, 2, 3)` stands behind MATCH, and its value carries the
+//! name and the arguments of the call. The function itself stays in the memory of the statement, where the search
+//! finds it by that name.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{encode_record, to_utf8, RecordReader, SchemaFormat, TextEncoding, Value, ValueRef};
+use rattlebell__sqlite_functions::{blob_value, ArgumentCount, DefinitionError, FunctionDefinition, FunctionProperties};
+use rattlebell__sqlite_vm::{real_of, CallError, FunctionCall, FunctionContext, SubtypedValue, VmError};
+
+use crate::core::search::{Judgement, Region, Within};
+
+/// The mark on the value of a query function. A mark lasts no longer than a run of a statement and never gets into a
+/// record, so no text of SQL and no file can forge such a value.
+const QUERY_SUBTYPE: u8 = b'p';
+
+/// A function whose value stands behind MATCH and says which rows a search gives. `sqlite3_rtree_query_callback`.
+pub trait QueryFunction {
+    /// Begins the query of one search with the arguments of the call. An error ends the statement.
+    fn begin(&self, parameters: &[QueryParameter]) -> Result<Box<dyn TreeQuery + Send>, CallError>;
+}
+
+/// The query of one search. What it keeps from one region to the next is its own, which `pUser` and `xDelUser` of
+/// `sqlite3_rtree_query_info` are in C.
+pub trait TreeQuery {
+    /// Says whether the search goes into a region, and when. An error ends the statement.
+    fn judge(&mut self, region: &Region<'_>) -> Result<Judgement, CallError>;
+}
+
+/// An argument of a query function. It holds an `f64`, so it has the loose `PartialEq` alone.
+#[derive(Debug, Clone, core::cmp::PartialEq)]
+pub struct QueryParameter {
+    /// The value, whose text is in UTF-8 whatever the encoding of the database is. `apSqlParam`.
+    pub value: Value,
+    /// The number it is or begins with, else 0. `aParam`.
+    pub number: f64,
+}
+
+/// The query functions that a statement called, by their names.
+#[derive(Default)]
+struct CalledFunctions(BTreeMap<String, Arc<dyn QueryFunction + Send + Sync>>);
+
+/// The function of SQL `name` for the registry of a connection, which takes any number of arguments. Its value means
+/// something behind MATCH alone. Anywhere else it is a BLOB, where SQLite shows NULL.
+pub fn query_function(
+    name: &str,
+    function: Arc<dyn QueryFunction + Send + Sync>,
+) -> Result<FunctionDefinition, DefinitionError> {
+    let own_name = name.to_ascii_lowercase();
+    let definition = FunctionDefinition::scalar(name, ArgumentCount::AtLeast(0), move |call| {
+        call.context.with_memory(|called: &mut CalledFunctions| {
+            called.0.insert(own_name.clone(), function.clone());
+        });
+        describe_call(&own_name, call)
+    })?;
+    Ok(definition.with_properties(FunctionProperties { gives_subtype: true, ..FunctionProperties::default() }))
+}
+
+/// A record of the name and the arguments.
+fn describe_call(name: &str, call: &FunctionCall<'_>) -> Result<SubtypedValue, CallError> {
+    let mut values = vec![ValueRef::Text(name.as_bytes())];
+    values.extend(call.arguments.iter().map(|argument| argument.value.as_value_ref()));
+    let record = blob_value(encode_record(&values, SchemaFormat::NEWEST), &call.context)?;
+    Ok(SubtypedValue { subtype: QUERY_SUBTYPE, ..record })
+}
+
+/// Begins the query that stands behind MATCH, which has to be a value of a query function of the same statement.
+/// `deserializeGeometry` in `rtree.c`.
+pub(crate) fn begin_query(
+    value: &SubtypedValue,
+    context: FunctionContext<'_>,
+) -> Result<Box<dyn TreeQuery + Send>, CallError> {
+    let SubtypedValue { value: Value::Blob(record), subtype: QUERY_SUBTYPE, .. } = value else {
+        return Err(VmError::Failed.into());
+    };
+    let mut values = RecordReader::new(record);
+    let Some(Ok(ValueRef::Text(name))) = values.next() else {
+        return Err(VmError::Failed.into());
+    };
+    let name = String::from_utf8_lossy(name);
+    let function = context.with_memory(|called: &mut CalledFunctions| called.0.get(&*name).cloned());
+    let mut parameters = Vec::new();
+    for argument in values {
+        parameters.push(parameter_of(argument.map_err(VmError::from)?, context.encoding));
+    }
+    function.ok_or(VmError::Failed)?.begin(&parameters)
+}
+
+fn parameter_of(argument: ValueRef<'_>, encoding: TextEncoding) -> QueryParameter {
+    let value = match argument {
+        ValueRef::Text(text) => Value::Text(to_utf8(text, encoding).into_owned()),
+        other => other.to_value(),
+    };
+    QueryParameter { value, number: real_of(argument, encoding) }
+}
+
+/// A query by a yes or no alone. `asks_for` gets the numbers of the arguments first and the coordinates of a region
+/// second, and answers whether a part of the region may be asked for. `sqlite3_rtree_geometry_callback`.
+pub fn geometry(
+    asks_for: impl Fn(&[f64], &[f64]) -> Result<bool, CallError> + Send + Sync + 'static,
+) -> Arc<dyn QueryFunction + Send + Sync> {
+    Arc::new(Geometry { asks_for: Arc::new(asks_for) })
+}
+
+type GeometryTest = dyn Fn(&[f64], &[f64]) -> Result<bool, CallError> + Send + Sync;
+
+struct Geometry {
+    asks_for: Arc<GeometryTest>,
+}
+
+struct GeometryQuery {
+    asks_for: Arc<GeometryTest>,
+    numbers: Vec<f64>,
+}
+
+impl QueryFunction for Geometry {
+    fn begin(&self, parameters: &[QueryParameter]) -> Result<Box<dyn TreeQuery + Send>, CallError> {
+        let numbers = parameters.iter().map(|parameter| parameter.number).collect();
+        Ok(Box::new(GeometryQuery { asks_for: self.asks_for.clone(), numbers }))
+    }
+}
+
+impl TreeQuery for GeometryQuery {
+    fn judge(&mut self, region: &Region<'_>) -> Result<Judgement, CallError> {
+        let is_asked_for = (self.asks_for)(&self.numbers, region.coordinates)?;
+        Ok(Judgement { within: if is_asked_for { Within::Fully } else { Within::Not }, score: 0.0 })
+    }
+}
