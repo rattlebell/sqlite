@@ -1,0 +1,218 @@
+//! A database as bytes: what `Connection::serialize` gives, and a connection to a database that begins as them. What
+//! somebody who means harm puts into them is in `hostile.rt`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite::{
+    Connection, DatabasePlace, Error, ErrorKind, JournalMode, MemoryVfs, Settings, TextEncoding,
+};
+use sqlite_test_support::files::{plant_file, read_file};
+use sqlite_test_support::watched_vfs::{refuse_every_call, WatchedVfs};
+
+use crate::support::{connect, connect_in_encoding, connect_to, failure, rows, settings_over, PATH};
+
+pub fn run() {
+    the_bytes_are_those_of_the_file();
+    the_bytes_have_what_no_file_has_yet();
+    each_name_is_a_database();
+    a_refused_call_gives_no_bytes();
+    an_image_is_a_database_of_its_own();
+    an_image_has_no_log();
+    an_image_answers_as_one_in_memory();
+    an_image_grows_up_to_its_limit();
+    no_look_at_the_bytes_comes_with_the_open();
+    a_hardened_connection_looks_through_an_image();
+}
+
+const SCRIPT: &str = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c); CREATE INDEX i ON t(b); \
+    INSERT INTO t VALUES(1, 'one', zeroblob(9000)), (2, 'two', 2), (3, 'three', NULL)";
+
+const READ: &str = "SELECT a, b, length(c) FROM t ORDER BY b";
+
+const FILLED: [&str; 3] = ["1|one|9000", "3|three|NULL", "2|two|1"];
+
+fn try_open_image(image: &[u8], settings: Settings) -> Result<Connection, Error> {
+    Connection::open_with(Settings { place: DatabasePlace::Image(image.to_vec()), ..settings })
+}
+
+fn open_image(image: &[u8]) -> Connection {
+    try_open_image(image, Settings::default()).unwrap()
+}
+
+#[track_caller]
+fn check_filled(connection: &Connection) {
+    assert_eq!(rows(connection, READ), FILLED);
+    assert_eq!(rows(connection, "PRAGMA integrity_check"), ["ok"]);
+}
+
+fn the_bytes_are_those_of_the_file() {
+    for encoding in [TextEncoding::Utf8, TextEncoding::Utf16Be] {
+        for page_size in [512, 4096, 65536] {
+            let files = MemoryVfs::new(1, 0);
+            let connection = connect_in_encoding(&files, encoding);
+            connection.run_script(&format!("PRAGMA page_size = {page_size}; {SCRIPT}")).unwrap();
+            let image = connection.serialize("main").unwrap();
+            assert!(image == read_file(&files, PATH), "{encoding:?}, {page_size}");
+            check_filled(&open_image(&image));
+        }
+    }
+}
+
+/// The changes that no commit has yet, and the pages that the log has alone.
+fn the_bytes_have_what_no_file_has_yet() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.run_script(SCRIPT).unwrap();
+    let before = read_file(&files, PATH);
+    let change = "INSERT INTO t VALUES(4, 'four', zeroblob(50000)); UPDATE t SET b = 'uno' WHERE a = 1";
+    connection.run_script(&format!("BEGIN; {change}")).unwrap();
+    let image = open_image(&connection.serialize("main").unwrap());
+    assert_eq!(rows(&image, READ), rows(&connection, READ));
+    assert_eq!(rows(&image, "PRAGMA integrity_check"), ["ok"]);
+    assert_eq!(connection.is_autocommit(), Ok(false));
+    connection.execute("ROLLBACK", ()).unwrap();
+    assert!(connection.serialize("main").unwrap() == before);
+
+    assert_eq!(rows(&connection, "PRAGMA journal_mode = wal"), ["wal"]);
+    connection.run_script(change).unwrap();
+    let image = connection.serialize("main").unwrap();
+    assert!(image.len() > read_file(&files, PATH).len());
+    // It says of itself what the file says, as in SQLite.
+    assert_eq!(image[18..20], [2, 2]);
+    assert_eq!(rows(&open_image(&image), READ), rows(&connection, READ));
+}
+
+fn each_name_is_a_database() {
+    let connection = connect_to(SCRIPT);
+    // Nobody has used the temporary one yet, and it stays so.
+    assert_eq!(connection.serialize("temp"), Ok(Vec::new()));
+    connection.run_script("ATTACH ':memory:' AS x; CREATE TABLE x.u(a); CREATE TEMP TABLE w(a)").unwrap();
+    for (name, table) in [("MAIN", "t"), ("x", "u"), ("temp", "w")] {
+        let image = open_image(&connection.serialize(name).unwrap());
+        assert_eq!(rows(&image, "SELECT name FROM sqlite_schema WHERE type = 'table'"), [table]);
+    }
+    for name in ["y", "", "main "] {
+        let expected = (ErrorKind::Statement, 1, format!("unknown database {name}"));
+        assert_eq!(failure(connection.serialize(name)), expected);
+    }
+    assert_eq!(connect_to("").serialize("main"), Ok(Vec::new()));
+}
+
+fn a_refused_call_gives_no_bytes() {
+    let files = MemoryVfs::new(1, 0);
+    connect(&files).run_script(SCRIPT).unwrap();
+    let expected = read_file(&files, PATH);
+    let calls = refuse_every_call(|refusal| {
+        let watched = WatchedVfs::new(files.clone());
+        let connection = Connection::open_with(settings_over(Arc::new(watched.clone()))).unwrap();
+        watched.refuse(refusal);
+        let answer = connection.serialize("main");
+        let was_refused = watched.lift_refusal();
+        assert!(answer.is_err() || answer.as_ref() == Ok(&expected), "{refusal:?}");
+        assert!(connection.serialize("main").as_ref() == Ok(&expected), "{refusal:?}");
+        was_refused
+    });
+    assert!(calls > 5, "{calls}");
+
+    // As in a statement, the lock of a writer is in the way.
+    let mut other = connect(&files);
+    let writing = other.begin().unwrap();
+    writing.run_script("PRAGMA cache_size = 1; UPDATE t SET c = zeroblob(9001)").unwrap();
+    let locked = (ErrorKind::Busy, 5, String::from("database is locked"));
+    assert_eq!(failure(connect(&files).serialize("main")), locked);
+}
+
+fn an_image_is_a_database_of_its_own() {
+    let source = connect_to(SCRIPT);
+    let bytes = source.serialize("main").unwrap();
+    let image = open_image(&bytes);
+    image.run_script("DELETE FROM t WHERE a = 1; CREATE TABLE more(a); BEGIN; DROP TABLE t; ROLLBACK").unwrap();
+    assert_eq!(rows(&image, READ), FILLED[1..]);
+    check_filled(&source);
+    check_filled(&open_image(&bytes));
+    // Its own bytes go on from there.
+    assert_eq!(rows(&open_image(&image.serialize("main").unwrap()), READ), FILLED[1..]);
+
+    // No bytes are an empty database.
+    let empty = open_image(&[]);
+    assert_eq!(rows(&empty, "PRAGMA page_count"), ["0"]);
+    empty.run_script(SCRIPT).unwrap();
+    check_filled(&empty);
+}
+
+/// SQLite opens an image in WAL mode only to answer each statement with `unable to open database file`.
+fn an_image_has_no_log() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.run_script(&format!("PRAGMA journal_mode = wal; {SCRIPT}; PRAGMA wal_checkpoint")).unwrap();
+    connection.execute("DELETE FROM t WHERE a = 1", ()).unwrap();
+    // What stands in the log alone is not in the bytes of the file.
+    let file = read_file(&files, PATH);
+    assert_eq!(file[18..20], [2, 2]);
+    let image = open_image(&file);
+    check_filled(&image);
+    assert_eq!(rows(&image, "PRAGMA journal_mode"), ["memory"]);
+    image.execute("DELETE FROM t WHERE a = 2", ()).unwrap();
+    assert_eq!(image.serialize("main").unwrap()[18..20], [1, 1]);
+    // `serialize` takes the log with it.
+    assert_eq!(rows(&open_image(&connection.serialize("main").unwrap()), READ), FILLED[1..]);
+
+    // Nothing at the paths beside a file without a name counts.
+    plant_file(&files, "/-wal", b"junk");
+    let settings = Settings { vfs: Arc::new(files.clone()), ..Settings::default() };
+    check_filled(&try_open_image(&file, settings).unwrap());
+}
+
+/// The answers are those of `.open --deserialize` of the shell of SQLite.
+fn an_image_answers_as_one_in_memory() {
+    let image = open_image(&connect_to(SCRIPT).serialize("main").unwrap());
+    assert_eq!(rows(&image, "PRAGMA journal_mode"), ["memory"]);
+    assert_eq!(rows(&image, "PRAGMA journal_mode = wal"), ["memory"]);
+    assert_eq!(rows(&image, "PRAGMA database_list"), ["0|main|"]);
+    image.run_script("PRAGMA page_size = 1024; PRAGMA auto_vacuum = 1; VACUUM").unwrap();
+    assert_eq!(rows(&image, "PRAGMA page_size"), ["4096"]);
+    assert_eq!(rows(&image, "PRAGMA auto_vacuum"), ["1"]);
+    assert_eq!(image.is_read_only("main"), Ok(false));
+    check_filled(&image);
+
+    let bytes = image.serialize("main").unwrap();
+    let wal = Settings { journal_mode: Some(JournalMode::Wal), ..Settings::default() };
+    assert_eq!(failure(try_open_image(&bytes, wal)).0, ErrorKind::Unsupported);
+    let off = Settings { journal_mode: Some(JournalMode::Off), ..Settings::default() };
+    assert_eq!(rows(&try_open_image(&bytes, off).unwrap(), "PRAGMA journal_mode"), ["off"]);
+}
+
+fn an_image_grows_up_to_its_limit() {
+    let bytes = connect_to(SCRIPT).serialize("main").unwrap();
+    let image = try_open_image(&bytes, Settings { max_page_count: 10, ..Settings::default() }).unwrap();
+    let full = (ErrorKind::Full, 13, String::from("database or disk is full"));
+    assert_eq!(failure(image.execute("INSERT INTO t VALUES(9, 'nine', zeroblob(50000))", ())), full);
+    check_filled(&image);
+    image.execute("INSERT INTO t VALUES(9, 'nine', zeroblob(5000))", ()).unwrap();
+    // A limit below what is there already lets nothing come.
+    let image = try_open_image(&bytes, Settings { max_page_count: 1, ..Settings::default() }).unwrap();
+    check_filled(&image);
+    assert_eq!(failure(image.execute("INSERT INTO t VALUES(9, 'nine', zeroblob(50000))", ())), full);
+}
+
+fn no_look_at_the_bytes_comes_with_the_open() {
+    let junk = open_image(&[7; 5000]);
+    let expected = (ErrorKind::NotADatabase, 26, String::from("file is not a database"));
+    assert_eq!(failure(junk.query("SELECT * FROM sqlite_schema", ())), expected);
+    assert_eq!(failure(junk.serialize("main")), expected);
+}
+
+fn a_hardened_connection_looks_through_an_image() {
+    let mut bytes = connect_to(SCRIPT).serialize("main").unwrap();
+    assert_eq!(rows(&try_open_image(&bytes, Settings::hardened()).unwrap(), READ), FILLED);
+    // The kind of the page that the table begins with, which the query does not read.
+    bytes[4096] = 0xff;
+    let query = "SELECT count(*) FROM sqlite_schema";
+    assert_eq!(rows(&open_image(&bytes), query), ["2"]);
+    let hardened = try_open_image(&bytes, Settings::hardened()).unwrap();
+    assert_eq!(failure(hardened.query(query, ())).0, ErrorKind::Corrupt);
+    let later = open_image(&bytes);
+    assert_eq!(rows(&later, query), ["2"]);
+    later.harden().unwrap();
+    assert_eq!(failure(later.query(query, ())).0, ErrorKind::Corrupt);
+}
