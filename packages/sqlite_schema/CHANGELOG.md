@@ -193,6 +193,8 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - tell the collations and the names that SQLite has itself (#74)
   - `BuiltInCollations::ALL` lists the collations of SQLite, each with its name.
   - `is_internal_name` answers whether a name is one that SQLite keeps for itself.
+- tell which columns the WHERE of an index names (#NN)
+  - `Index::filters_by` answers it for the name of a column.
 
 ### Fixes
 

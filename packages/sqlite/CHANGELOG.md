@@ -45,3 +45,9 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     others go on to use the source. The destination stays the old database until the last step.
   - `Connection::serialize` gives the bytes that the file of a database would have, and `DatabasePlace::Image` opens a
     database in memory that begins as such bytes.
+- read and write a large value in parts (#NN)
+  - `Connection::open_blob` opens a text or a blob of a row as a `Blob`, which has `length`, `read_at`, `write_at`,
+    `move_to`, and `close`, and is `Read`, `Write`, and `Seek`. `BlobPlace` names the value, and `BlobAccess` says
+    whether it is written.
+  - `ErrorKind::Aborted` stands for a blob whose row was changed too, so its text says that another statement took away
+    what it was using.

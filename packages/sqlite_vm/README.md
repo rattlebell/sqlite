@@ -359,15 +359,16 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
 - **A value keeps its length.** `write_blob` writes over the bytes where they stand. No index, no constraint, no
   counter, and no hook hears of it, so whoever builds the program refuses a column that an index or a key has, and a
   table without rowid. A value whose program does not write the database is `PagerError::ReadOnly` and stays open.
-- **A read goes along the pages of the value** up to the last byte it asks for, from the start each time. So one large
-  read costs less than many small ones.
+- **A read costs the pages of its part**, and the first way there those before it, since each names the next. The value
+  knows the pages that it came by, until another change of its table. A write costs the same and leaves them known.
 - **Other statements may change the table.** A change of the row itself ends the value, and the next call is
   `VmError::Aborted`, code 4: a row put in its place, whichever column is another one, a `DELETE`, or a table that is
   emptied, also where the statement undoes that again. A change of other rows does not, nor does a write through another
   open value. What was written before stays with the transaction.
 - **A rollback ends the value**, and so does a `ROLLBACK TO` in every database that the transaction writes, also where
-  the value was opened to read alone. SQLite lets a handle that only reads go on behind a `ROLLBACK TO`, over the row as
-  it was before. Where a statement alone is undone, only its own changes of the row end the value.
+  the value was opened to read alone. The next call is `VmError::AbortedByRollback`, code 516, but `VmError::Aborted`
+  behind a `ROLLBACK TO` for a value that is only read. SQLite lets such a one go on behind both, over the row as it was
+  before, unless the schema changed. Where a statement alone is undone, only its own changes of the row end the value.
 - **Bytes that the value does not have** are `VmError::PastValue`, and the value stays open. After a fault it is closed,
   and what becomes of the transaction is that of a step that fails with it.
 
