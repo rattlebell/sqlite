@@ -1,7 +1,7 @@
 import { isPicked, repeatByWeight } from '../random.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 import { writeCondition, writeSearched, writeSearchTerm } from './conditions.mjs';
-import { buildSource, mergeScopes } from './scopes.mjs';
+import { mergeScopes, pickTable } from './scopes.mjs';
 import { innerQueriesOver, writeQuery } from './statements.mjs';
 
 // Queries made from a seed over several tables of tables.mjs, each a source of scopes.mjs. A new form of an ON is a
@@ -62,14 +62,21 @@ const joinSource = (random, source, before) =>
   return `${word}${source.written}${kind === 2 ? '' : writeOn(random, source.scope, before.scope)}`;
 };
 
-// A query over two or more of the tables, or over one of them several times.
-export const buildJoin = (random, { tables, sourceCount }, encoding) =>
+// A query over two or more of the tables, or over one of them several times. pickSource is as pickTable of scopes.mjs.
+export const buildJoin = (random, { tables, sourceCount }, encoding, pickSource = pickTable) =>
 {
-  const writeInnerQuery = isPicked(random, 3) ? innerQueriesOver(tables) : null;
-  const shared = { encoding: encoding, statement: { hasFault: false }, writeInnerQuery: writeInnerQuery };
-  const count = 2 + random.pickBelow(sourceCount - 1);
-  const [first, ...others] = Array.from({ length: count }, (_, i) =>
-    buildSource(random, { ...shared, table: random.pickFrom(tables), alias: `s${i + 1}` }));
+  const writeInnerQuery = isPicked(random, 3) ? innerQueriesOver(tables, pickSource) : null;
+  const shared = {
+    tables: tables, encoding: encoding, statement: { hasFault: false }, writeInnerQuery: writeInnerQuery,
+  };
+  const sources = [];
+
+  for (let i = 2 + random.pickBelow(sourceCount - 1); i > 0; i -= 1)
+  {
+    sources.push(pickSource(random, { ...shared, alias: `s${sources.length + 1}`, earlier: [...sources] }));
+  }
+
+  const [first, ...others] = sources;
   let from = ` FROM ${first.written}`;
   let before = { names: first.names, scope: first.scope };
 

@@ -8,6 +8,7 @@ import { buildChange, buildStatement, canGiveRandomRowid, readTable } from './st
 import {
   buildConstrainedTable, buildIndexedTable, buildJoinedTables, buildSampledJoinedTables, buildSampledTable, buildTable,
 } from './tables.mjs';
+import { buildVirtualQuery } from './virtual-sources.mjs';
 
 // Sessions of random queries and changes over tables that stay as they were made.
 
@@ -92,62 +93,61 @@ const compareEach = (build, compare) => (session, { random, database, encoding }
   };
 };
 
+const overTables = { unit: 'table', databaseCount: 150, statementCount: 40, fewestTaken: 0.5 };
+const overDatabases = { unit: 'database', databaseCount: 75, statementCount: 40, fewestTaken: 0.4 };
+
 // As random-sessions.mjs has a kind.
 export const statementSessionKinds = [
   {
+    ...overTables,
     name: 'statements over one table',
-    unit: 'table',
-    databaseCount: 150,
-    statementCount: 40,
-    fewestTaken: 0.5,
     buildDatabase: buildTable,
     openDatabase: compareEach(buildStatement, compareQuery),
   },
   {
+    ...overTables,
     name: 'searches over one table',
-    unit: 'table',
-    databaseCount: 150,
-    statementCount: 40,
-    fewestTaken: 0.5,
     buildDatabase: buildIndexedTable,
     openDatabase: compareEach(buildStatement, compareQuery),
   },
   {
+    ...overTables,
     name: 'changes over one table',
-    unit: 'table',
-    databaseCount: 150,
-    statementCount: 40,
     fewestTaken: 0.4,
     buildDatabase: buildConstrainedTable,
     openDatabase: compareEach(buildChange, compareChange),
   },
   {
+    ...overDatabases,
     name: 'joins',
-    unit: 'database',
-    databaseCount: 75,
-    statementCount: 40,
-    fewestTaken: 0.4,
     buildDatabase: buildJoinedTables,
     openDatabase: compareEach(buildJoin, compareQuery),
   },
   {
+    ...overDatabases,
+    name: 'queries over virtual tables',
+    buildDatabase: buildJoinedTables,
+    openDatabase: compareEach(buildVirtualQuery, compareQuery),
+  },
+  {
+    ...overTables,
     name: 'searches with samples',
-    unit: 'table',
-    databaseCount: 150,
-    statementCount: 40,
-    fewestTaken: 0.5,
     buildDatabase: buildSampledTable,
     openKindSession: openSamplingSession,
     openDatabase: compareEach(buildStatement, compareQuery),
   },
   {
+    ...overDatabases,
     name: 'joins with samples',
-    unit: 'database',
-    databaseCount: 75,
-    statementCount: 40,
-    fewestTaken: 0.4,
     buildDatabase: buildSampledJoinedTables,
     openKindSession: openSamplingSession,
     openDatabase: compareEach(buildJoin, compareQuery),
+  },
+  {
+    ...overDatabases,
+    name: 'queries over virtual tables with samples',
+    buildDatabase: buildSampledJoinedTables,
+    openKindSession: openSamplingSession,
+    openDatabase: compareEach(buildVirtualQuery, compareQuery),
   },
 ];

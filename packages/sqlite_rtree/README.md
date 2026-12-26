@@ -66,8 +66,8 @@ one has the loose `PartialEq` alone, and the other two have no comparison.
   and `_rowid`, and the same `changes()`, `total_changes()`, and `last_insert_rowid()`, which tell of the rows of the
   shadow tables too. A coordinate that no float of 32 bits holds is rounded so that the box grows.
 - **It works on the shadow tables by SQL**, through `HostStatement::prepare_sql` of `sqlite_vm`, so the connection needs
-  a `SqlCompiler`. `rtreecheck` reads the table too, which takes a compiler that plans a query over a virtual table;
-  `PRAGMA integrity_check` asks the table for the same report without that.
+  a `SqlCompiler`. `rtreecheck` reads the table too, which takes a compiler that plans a query over a virtual table, as
+  `sqlite_planner` does; `PRAGMA integrity_check` asks the table for the same report without that.
 - **A table keeps no node from one change to the next.** So a transaction or a savepoint undoes a change in the shadow
   tables alone, and the table asks to hear of neither.
 - **A plan is that of SQLite**, with its number, its text, and its cost: 1 is the search by the rowid, and 2 the one

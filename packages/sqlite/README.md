@@ -748,8 +748,8 @@ not left out. The counts here are those of a run at version 0.1.0:
 
 |             | sqllogictest | the files of SQLite |
 | ----------- | ------------ | ------------------- |
-| passed      | 313,919      | 13,677              |
-| unsupported | 9,442        | 5,285               |
+| passed      | 313,919      | 13,722              |
+| unsupported | 9,442        | 5,240               |
 | left out    | 0            | 29,796              |
 
 - **Failed:** a few records, most of which need the table-valued function of a PRAGMA, such as `pragma_table_info`,
@@ -810,12 +810,12 @@ against SQLite 3.54.1 in Node 24.24.0.
 ## What is not there yet
 
 What the planner refuses is `ErrorKind::Unsupported`, whose message names it. The README of
-[`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list. Among it is every query over a virtual table,
-and every UPDATE and DELETE of one. So the full text search of [`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) and
-the R-tree and Geopoly of [`rattlebell__sqlite_rtree`](../sqlite_rtree/README.md) are there on each connection, with
-their functions, with CREATE, ALTER, and DROP of their tables, and with INSERT, but no row is found yet, also by
-`rtreecheck`, which fails. `json_each` gives none either. A query within an expression is there in a SELECT alone, so the
-file behind ATTACH and `VACUUM INTO` cannot come from one.
+[`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list. Among it is every UPDATE and DELETE of a
+virtual table. So a row that stands in a table of the full text search of
+[`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) or in an R-tree or a Geopoly table of
+[`rattlebell__sqlite_rtree`](../sqlite_rtree/README.md) stays as it is until the table goes, but for `INSERT OR
+REPLACE`. A query within an expression of any statement but a SELECT is on the list too, so the file behind ATTACH and
+`VACUUM INTO` cannot come from one.
 
 A PRAGMA that SQLite does not know does nothing, as there.
 

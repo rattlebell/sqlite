@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+//! Conditions that no index serves but a virtual table can: MATCH and its kin, `<>`, `IS NOT`, `IS NOT NULL`, and the
+//! functions that a table takes over. `isAuxiliaryVtabOperator` in `whereexpr.c`.
+
+use rattlebell__sqlite_schema::{BoundCall, BoundExpression, BoundExpressionKind, OnClause};
+use rattlebell__sqlite_vm::{Comparison, ConstraintOperator};
+
+use crate::access::terms::analysis::Analysis;
+use crate::access::terms::{Constraint, ModuleColumn, Operator, TermContext};
+
+/// What a condition says of a column of a virtual table.
+struct VirtualUse<'q> {
+    column: ModuleColumn<'q>,
+    operator: ConstraintOperator,
+    /// The side of the column.
+    side: &'q BoundExpression,
+    /// What it is held against, but for a test for NULL.
+    other: Option<&'q BoundExpression>,
+}
+
+impl Analysis<'_> {
+    /// Adds a term for each column of a virtual table that a condition speaks of by such an operator. Nobody checks it,
+    /// but once a table sees to it, so it does to the condition.
+    pub(crate) fn add_for_virtual(&mut self, place: usize, expression: &BoundExpression) {
+        let context = self.context;
+        let Some(extra_needs) = self.all.get(place).map(|term| term.extra_needs) else { return };
+        for VirtualUse { column, operator, side, other } in uses_by_virtual(expression, &context) {
+            let read_by_other = other.map(|other| context.read_by(other)).unwrap_or_default();
+            if read_by_other.overlaps(context.read_by(side)) {
+                continue;
+            }
+            // For a table on the left of an outer join they hold the table itself, so that no loop can go by the term.
+            let needs = read_by_other.with(extra_needs);
+            let added = self.add_child(place, expression.clone());
+            self.change(added, |term| {
+                // SQLite forgets of such a term that it is of the ON of an inner join.
+                term.expression.on = expression.on.filter(|on| *on == OnClause::Outer);
+                term.held_against = other.cloned();
+                term.constraint = Some(Constraint {
+                    source: column.source,
+                    target: Some(column.field),
+                    operator: Some(Operator::ForVirtual(operator)),
+                    needs,
+                    is_equivalence: false,
+                });
+            });
+        }
+    }
+}
+
+fn uses_by_virtual<'q>(expression: &'q BoundExpression, context: &'q TermContext<'q>) -> Vec<VirtualUse<'q>> {
+    let use_of = |side: &'q BoundExpression, operator, other: Option<&'q BoundExpression>| {
+        Some(VirtualUse { column: context.module_column(side)?, operator, side, other })
+    };
+    match &expression.kind {
+        BoundExpressionKind::Call(call) => use_of_call(call, context).into_iter().collect(),
+        BoundExpressionKind::Comparison(comparison)
+            if matches!(comparison.operator, Comparison::NotEqual | Comparison::IsNot) =>
+        {
+            let operator = ConstraintOperator::Compares(comparison.operator);
+            let (left, right) = (&comparison.left, &comparison.right);
+            // Where both sides are such columns, the right one comes first.
+            let uses = [use_of(right, operator, Some(left)), use_of(left, operator, Some(right))];
+            uses.into_iter().flatten().collect()
+        }
+        BoundExpressionKind::NullTest { operand, is_negated: true } => {
+            use_of(operand, ConstraintOperator::IsNotNull, None).into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `x MATCH y` and its kin, also written as a call, `match(y, x)`. For any other function of two arguments the table of
+/// the first one says whether it wants to see it.
+fn use_of_call<'q>(call: &'q BoundCall, context: &'q TermContext<'q>) -> Option<VirtualUse<'q>> {
+    let [first, second] = &call.arguments[..] else { return None };
+    let name = call.function.name();
+    let operator = match name.to_ascii_lowercase().as_str() {
+        "match" => Some(ConstraintOperator::Match),
+        "glob" => Some(ConstraintOperator::Glob),
+        "like" => Some(ConstraintOperator::Like),
+        "regexp" => Some(ConstraintOperator::Regexp),
+        _ => None,
+    };
+    if let Some((column, operator)) = context.module_column(second).zip(operator) {
+        return Some(VirtualUse { column, operator, side: second, other: Some(first) });
+    }
+    let column = context.module_column(first)?;
+    let overload = column.handle.find_function(name, call.arguments.len())?;
+    let operator = ConstraintOperator::Function(overload.constraint?);
+    Some(VirtualUse { column, operator, side: first, other: Some(second) })
+}
