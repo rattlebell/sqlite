@@ -13,12 +13,6 @@ import {
 
 const PAGE_SIZE = 1024;
 
-// The version of the parties is the user_version of the header.
-const versionSql = {
-  versionQuery: 'PRAGMA user_version;',
-  writeVersion: (version) => `PRAGMA user_version = ${version};`,
-};
-
 const createPagerParty = async (bench) =>
 {
   const pager = await bench.startPager();
@@ -107,7 +101,6 @@ export const lockCases = [
     subject: 'locks',
     packageParty: 'the pager',
     createPackageParty: createPagerParty,
-    versionSql: versionSql,
   }),
   { name: 'locks: each program sees the pages the other committed', run: checkSeenCommits },
 ];
