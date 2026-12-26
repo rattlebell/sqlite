@@ -81,7 +81,8 @@ derives, since it holds the statement of the machine that calls the function, bo
 - `last_insert_rowid()` after a DELETE in a table with `contentless_delete=1` can be the id of another block of the
   index than in SQLite, as this package saves the structure of the index at once.
 - `total_changes()` can be higher than in SQLite: by 1 after each change of a setting, whose number a statement writes
-  here into the structure of the index, and by the rows that a read in the middle of a transaction writes out.
+  here into the structure of the index, and by the rows that a read in the middle of a transaction writes out. The
+  COMMIT has no rows left to write then, so `changes()` stays that of the last change, where SQLite counts them anew.
 - A blob of `fts5_locale()` that a table without `locale=1` meets while it takes a row out is read as its text. SQLite
   takes the random bytes of the blob for text there, and leaves the terms of the row in the index.
 - A table without a column whose shadow tables exist already is told that it has no column, and not that they exist.

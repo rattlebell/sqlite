@@ -457,7 +457,8 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   `VmError::WritersRunning`. SQLite lets that commit through.
 - **The counters** move as in SQLite. A nested program shows its own `changes()` as it ends, adds them to
   `total_changes()`, and its inserts move `last_insert_rowid()`. A module puts the last back by
-  `set_last_insert_rowid`.
+  `set_last_insert_rowid`. Where a table writes out what it holds before a statement that only reads, `changes()` stays
+  that of the statement before.
 - **A schema that changes within the statement.** The statement changes it, and so do the nested programs of `create`,
   `rename`, and `destroy`. Before the machine asks the compiler for the next program, it names it the databases whose
   schema changed since, or where a change was undone, by `SqlCompiler::forget_schemas`. The others are as they were, or
