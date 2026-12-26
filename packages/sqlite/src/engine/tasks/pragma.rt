@@ -1,83 +1,61 @@
 #![dialect(Rust)]
 
-//! The PRAGMAs that this version does and what each of them does, and the names of the others. `sqlite3Pragma` in
-//! `pragma.c`.
+//! The one table of the PRAGMAs, and what a statement does with an entry of it. `sqlite3Pragma` in `pragma.c`, whose
+//! table `tool/mkpragmatab.tcl` writes.
+//!
+//! `pragma/` has the work of the entries: `settings` what changes how the connection works, `header` what stands in the
+//! header of a database, `journal` the journal mode and the checkpoint, `lists` what tells of the connection, and
+//! `optimize` that one alone.
+
+mod header;
+mod journal;
+mod lists;
+mod optimize;
+mod settings;
 
 use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_planner::{plan_foreign_key_check, IntegrityCheck};
 use rattlebell__sqlite_schema::{read_schema_pragma, Catalog, DatabaseSchema, Environment, SchemaPragma};
-use rattlebell__sqlite_syntax::Text;
-use rattlebell__sqlite_vm::{CallError, DatabaseId, Machine, VmError};
+use rattlebell__sqlite_syntax::{PragmaValue, Text};
+use rattlebell__sqlite_vm::{DatabaseId, HeaderField, Program};
 
 use crate::core::column::Column;
 use crate::core::pragma_values::parse_boolean;
-use crate::engine::own_programs::{opening_program, OwnRunner};
-use crate::engine::questions::{Refusal, MAX_READINGS};
-use crate::engine::schemas::{SchemaReading, Schemas};
+use crate::engine::checks::check_program;
+use crate::engine::own_programs::opening_program;
+use crate::engine::questions::Refusal;
+use crate::engine::schemas::SchemaReading;
 use crate::engine::state::{set_flag, CompileFailure, CompilerState, TextOrigin};
-use crate::engine::tasks::TaskAnswer;
+use crate::engine::tasks::{Rows, TaskAnswer, TaskContext};
 use crate::flags::Flag;
-
-/// The pragmas of the default build of SQLite that this version refuses, by `tool/mkpragmatab.tcl`. SQLite passes over
-/// a name that it does not know, which would hide from a program that one of these did nothing.
-const MISSING_NAMES: [&str; 48] = [
-    "analysis_limit",
-    "application_id",
-    "auto_vacuum",
-    "busy_timeout",
-    "cache_size",
-    "cache_spill",
-    "case_sensitive_like",
-    "cell_size_check",
-    "checkpoint_fullfsync",
-    "collation_list",
-    "compile_options",
-    "count_changes",
-    "data_version",
-    "database_list",
-    "default_cache_size",
-    "empty_result_callbacks",
-    "encoding",
-    "foreign_key_check",
-    "freelist_count",
-    "fullfsync",
-    "function_list",
-    "hard_heap_limit",
-    "incremental_vacuum",
-    "integrity_check",
-    "journal_mode",
-    "journal_size_limit",
-    "locking_mode",
-    "max_page_count",
-    "mmap_size",
-    "module_list",
-    "optimize",
-    "page_count",
-    "page_size",
-    "pragma_list",
-    "query_only",
-    "quick_check",
-    "read_uncommitted",
-    "schema_version",
-    "secure_delete",
-    "shrink_memory",
-    "soft_heap_limit",
-    "synchronous",
-    "temp_store",
-    "temp_store_directory",
-    "threads",
-    "user_version",
-    "wal_autocheckpoint",
-    "wal_checkpoint",
-];
 
 /// A PRAGMA by its name.
 struct Pragma {
     name: &'static str,
-    /// The columns of its rows. A switch that is set gives none.
+    /// The columns of its rows.
     columns: Vec<&'static str>,
+    /// When it gives rows at all.
+    gives_rows: When,
+    /// When a schema that cannot be read is in its way.
+    needs_schemas: When,
+    /// When SQLite opens a database for it. One of the schema says that by what it finds.
+    opens_database: When,
+    /// When a database can be another one behind it.
+    writes: When,
     work: PragmaWork,
+}
+
+/// Of which statements of a PRAGMA something holds.
+#[derive(Clone, Copy)]
+enum When {
+    Never,
+    /// Of those without a value.
+    Reading,
+    /// Of those with one.
+    Setting,
+    Always,
 }
 
 /// What a PRAGMA does.
@@ -87,7 +65,22 @@ enum PragmaWork {
     Schema(SchemaPragma),
     /// It reads or sets a switch.
     Flag(Flag),
+    /// It reads or writes a number of the header.
+    Header(HeaderField),
+    /// It answers this number, whatever it is asked to set, since what it is about does not exist here.
+    Fixed(i64),
+    /// It is a program that looks through databases.
+    IntegrityCheck {
+        /// Whether it leaves the entries of the indexes out.
+        is_quick: bool,
+    },
+    /// It is a program that looks for rows without a parent.
+    ForeignKeyCheck,
+    /// It has a function of its own, which answers its rows.
+    Own(OwnWork),
 }
+
+type OwnWork = fn(&PragmaCall, &mut TaskContext<'_>) -> Result<Rows, CompileFailure>;
 
 /// A PRAGMA with what a statement gives it.
 pub(crate) struct PragmaCall {
@@ -95,58 +88,196 @@ pub(crate) struct PragmaCall {
     pragma: Option<Pragma>,
     /// The database before the dot.
     database: Option<DatabaseId>,
-    value: Option<Text>,
+    value: Option<PragmaValue>,
+}
+
+impl When {
+    fn holds(self, has_value: bool) -> bool {
+        match self {
+            When::Never => false,
+            When::Reading => !has_value,
+            When::Setting => has_value,
+            When::Always => true,
+        }
+    }
+}
+
+impl Pragma {
+    /// One whose rows have a column of its name, and that needs nothing of a database.
+    fn new(name: &'static str, work: PragmaWork) -> Pragma {
+        Pragma {
+            name,
+            columns: vec![name],
+            gives_rows: When::Always,
+            needs_schemas: When::Never,
+            opens_database: When::Never,
+            writes: When::Never,
+            work,
+        }
+    }
+
+    fn own(name: &'static str, work: OwnWork) -> Pragma {
+        Pragma::new(name, PragmaWork::Own(work))
+    }
+
+    fn with_columns(self, columns: &[&'static str]) -> Pragma {
+        Pragma { columns: columns.to_vec(), ..self }
+    }
+
+    fn giving_rows(self, gives_rows: When) -> Pragma {
+        Pragma { gives_rows, ..self }
+    }
+
+    fn needing_schemas(self, needs_schemas: When) -> Pragma {
+        Pragma { needs_schemas, ..self }
+    }
+
+    fn opening(self, opens_database: When) -> Pragma {
+        Pragma { opens_database, ..self }
+    }
+
+    fn writing(self, writes: When) -> Pragma {
+        Pragma { writes, ..self }
+    }
+}
+
+/// Every PRAGMA of the default build of SQLite. Its flags `PragFlg_NeedSchema`, `NoColumns`, and `NoColumns1` are
+/// `needs_schemas` and `gives_rows` here.
+fn pragmas() -> Vec<Pragma> {
+    use When::{Always, Never, Reading, Setting};
+
+    let mut pragmas = vec![
+        Pragma::own("analysis_limit", settings::analysis_limit),
+        Pragma::own("auto_vacuum", settings::auto_vacuum)
+            .giving_rows(Reading)
+            .needing_schemas(Always)
+            .opening(Setting)
+            .writing(Setting),
+        Pragma::own("busy_timeout", settings::busy_timeout).with_columns(&["timeout"]),
+        Pragma::own("cache_size", settings::cache_size).giving_rows(Reading).needing_schemas(Always),
+        Pragma::own("cache_spill", settings::cache_spill).giving_rows(Reading),
+        Pragma::own("case_sensitive_like", settings::case_sensitive_like).giving_rows(Never),
+        Pragma::own("encoding", settings::encoding).giving_rows(Reading).needing_schemas(Reading),
+        Pragma::own("journal_size_limit", settings::journal_size_limit),
+        Pragma::own("locking_mode", settings::locking_mode),
+        Pragma::own("max_page_count", settings::max_page_count).needing_schemas(Always).opening(Always),
+        Pragma::own("mmap_size", settings::mmap_size),
+        Pragma::own("page_size", settings::page_size).giving_rows(Reading),
+        Pragma::own("secure_delete", settings::secure_delete),
+        Pragma::own("shrink_memory", settings::shrink_memory).giving_rows(Never),
+        Pragma::own("synchronous", settings::synchronous).giving_rows(Reading).needing_schemas(Always),
+        Pragma::own("temp_store", settings::temp_store).giving_rows(Reading),
+        Pragma::own("temp_store_directory", settings::temp_store_directory).giving_rows(Reading),
+        Pragma::own("wal_autocheckpoint", settings::wal_autocheckpoint),
+        // There is no thread that helps a sort, and no heap of the package's own that could be bounded.
+        Pragma::new("threads", PragmaWork::Fixed(0)),
+        Pragma::new("soft_heap_limit", PragmaWork::Fixed(0)),
+        Pragma::new("hard_heap_limit", PragmaWork::Fixed(0)),
+        Pragma::own("journal_mode", journal::journal_mode)
+            .needing_schemas(Always)
+            .opening(Always)
+            .writing(Always),
+        Pragma::own("wal_checkpoint", journal::wal_checkpoint)
+            .with_columns(&["busy", "log", "checkpointed"])
+            .needing_schemas(Always)
+            .opening(Always)
+            .writing(Always),
+        Pragma::own("data_version", header::data_version).opening(Always),
+        Pragma::own("default_cache_size", header::default_cache_size)
+            .with_columns(&["cache_size"])
+            .giving_rows(Reading)
+            .needing_schemas(Always)
+            .opening(Always)
+            .writing(Setting),
+        Pragma::own("freelist_count", header::freelist_count).opening(Always),
+        Pragma::own("incremental_vacuum", header::incremental_vacuum)
+            .giving_rows(Never)
+            .needing_schemas(Always)
+            .opening(Always)
+            .writing(Always),
+        Pragma::own("page_count", header::page_count).needing_schemas(Always).opening(Always),
+        Pragma::own("collation_list", lists::collation_list).with_columns(&["seq", "name"]),
+        Pragma::own("compile_options", lists::compile_options),
+        Pragma::own("database_list", lists::database_list).with_columns(&["seq", "name", "file"]),
+        Pragma::own("function_list", lists::function_list)
+            .with_columns(&["name", "builtin", "type", "enc", "narg", "flags"]),
+        Pragma::own("module_list", lists::module_list).with_columns(&["name"]),
+        Pragma::own("pragma_list", lists::pragma_list).with_columns(&["name"]),
+        Pragma::own("optimize", optimize::optimize).needing_schemas(Always).opening(Always).writing(Always),
+        Pragma::new("foreign_key_check", PragmaWork::ForeignKeyCheck)
+            .with_columns(&["table", "rowid", "parent", "fkid"])
+            .needing_schemas(Always)
+            .opening(Always),
+    ];
+    for (name, is_quick) in [("integrity_check", false), ("quick_check", true)] {
+        let work = PragmaWork::IntegrityCheck { is_quick };
+        pragmas.push(Pragma::new(name, work).needing_schemas(Always).opening(Always));
+    }
+    let of_header = [
+        ("application_id", HeaderField::ApplicationId),
+        ("schema_version", HeaderField::SchemaCookie),
+        ("user_version", HeaderField::UserVersion),
+    ];
+    for (name, field) in of_header {
+        let pragma = Pragma::new(name, PragmaWork::Header(field));
+        pragmas.push(pragma.giving_rows(Reading).opening(Always).writing(Setting));
+    }
+    for pragma in SchemaPragma::ALL {
+        let of_schema = Pragma::new(pragma.name(), PragmaWork::Schema(pragma));
+        pragmas.push(of_schema.with_columns(pragma.columns()).needing_schemas(Always));
+    }
+    for flag in Flag::ALL {
+        if let Some(name) = flag.pragma_name() {
+            pragmas.push(Pragma::new(name, PragmaWork::Flag(flag)).giving_rows(Reading));
+        }
+    }
+    pragmas
 }
 
 impl PragmaCall {
     /// The PRAGMA of a name, in whatever case that is written.
-    pub(crate) fn new(
-        database: Option<DatabaseId>,
-        name: &Text,
-        value: Option<Text>,
-    ) -> Result<PragmaCall, CompileFailure> {
-        let is_named = |known: &str| name.as_bytes().eq_ignore_ascii_case(known.as_bytes());
-        let pragma = pragmas().find(|pragma| is_named(pragma.name));
-        if pragma.is_none() {
-            if let Some(missing) = MISSING_NAMES.into_iter().find(|missing| is_named(missing)) {
-                return Err(CompileFailure::Missing(format!("PRAGMA {}", missing)));
-            }
-        }
-        Ok(PragmaCall { pragma, database, value })
+    pub(crate) fn new(database: Option<DatabaseId>, name: &Text, value: Option<PragmaValue>) -> PragmaCall {
+        let is_named = |pragma: &Pragma| name.as_bytes().eq_ignore_ascii_case(pragma.name.as_bytes());
+        PragmaCall { pragma: pragmas().into_iter().find(is_named), database, value }
     }
 
     /// The columns of its rows.
     pub(crate) fn columns(&self) -> Vec<Column> {
-        let Some(pragma) = &self.pragma else { return Vec::new() };
-        if matches!(pragma.work, PragmaWork::Flag(_)) && self.value.is_some() {
+        let Some(pragma) = self.pragma.as_ref().filter(|pragma| self.is_one_of(pragma.gives_rows)) else {
             return Vec::new();
-        }
+        };
         pragma.columns.iter().map(|name| Column { name: String::from(*name), declared_type: None }).collect()
     }
 
     /// Whether its answer rests on a schema.
     pub(crate) fn needs_schemas(&self) -> bool {
-        matches!(&self.pragma, Some(Pragma { work: PragmaWork::Schema(_), .. }))
+        self.pragma.as_ref().is_some_and(|pragma| self.is_one_of(pragma.needs_schemas))
     }
 
-    /// Does it, and answers its rows, whose texts are in UTF-8.
-    pub(crate) fn answer(
-        &self,
-        runner: &mut OwnRunner<'_>,
-        schemas: &Schemas,
-    ) -> Result<TaskAnswer, CompileFailure> {
-        let rows = match self.pragma.as_ref().map(|pragma| pragma.work) {
-            None => Vec::new(),
-            Some(PragmaWork::Schema(pragma)) => return self.read_schema(pragma, runner, schemas),
-            Some(PragmaWork::Flag(flag)) => match &self.value {
-                None => vec![vec![Value::Integer(i64::from(schemas.state().get().flags.is_on(flag)))]],
-                Some(value) => {
-                    set_by_text(flag, &value.to_string(), runner.machine, schemas);
-                    Vec::new()
-                }
-            },
-        };
-        Ok(TaskAnswer { rows, opens_database: false })
+    /// Whether every database is as it was behind it. `sqlite3_stmt_readonly`
+    pub(crate) fn is_read_only(&self) -> bool {
+        !self.pragma.as_ref().is_some_and(|pragma| self.is_one_of(pragma.writes))
+    }
+
+    /// Whether it reads or writes a database, but for a check, which is there to say what is wrong with one.
+    pub(crate) fn uses_database(&self) -> bool {
+        let Some(pragma) = &self.pragma else { return false };
+        let is_check = matches!(pragma.work, PragmaWork::IntegrityCheck { .. });
+        !is_check && (self.is_one_of(pragma.needs_schemas) || self.is_one_of(pragma.opens_database))
+    }
+
+    fn is_one_of(&self, when: When) -> bool {
+        when.holds(self.value.is_some())
+    }
+
+    /// The value as SQLite takes it, a text whatever it is written as.
+    fn text(&self) -> Option<String> {
+        self.value.as_ref().map(|value| value.to_text().to_string())
+    }
+
+    /// The database that it is about where it can be about one alone.
+    fn database(&self) -> DatabaseId {
+        self.database.unwrap_or(DatabaseId::MAIN)
     }
 
     /// Whether it would open a database under a state, for an EXPLAIN of it.
@@ -155,9 +286,61 @@ impl PragmaCall {
         state: &CompilerState,
         environment: &Environment,
     ) -> Result<bool, CompileFailure> {
-        let Some(Pragma { work: PragmaWork::Schema(pragma), .. }) = self.pragma else { return Ok(false) };
-        let rows = read_schema_pragma(pragma, self.database, self.value.as_ref(), &state.catalog, environment)?;
-        Ok(!self.opened_databases(pragma, &state.catalog, !rows.is_empty()).is_empty())
+        let Some(pragma) = &self.pragma else { return Ok(false) };
+        let PragmaWork::Schema(of_schema) = pragma.work else { return Ok(self.is_one_of(pragma.opens_database)) };
+        let rows = self.schema_rows(of_schema, state, environment)?;
+        Ok(!self.opened_databases(of_schema, &state.catalog, !rows.is_empty()).is_empty())
+    }
+
+    /// The program of one that looks through databases, which can take as long as any statement and gives row by row.
+    pub(crate) fn plan_program(
+        &self,
+        state: &CompilerState,
+        environment: &Environment,
+    ) -> Result<Option<Program>, CompileFailure> {
+        match self.pragma.as_ref().map(|pragma| pragma.work) {
+            Some(PragmaWork::IntegrityCheck { is_quick }) => {
+                let check = IntegrityCheck::of_pragma(self.database, self.value.as_ref(), is_quick);
+                Ok(Some(check_program(&check, state, environment)?))
+            }
+            Some(PragmaWork::ForeignKeyCheck) => {
+                let table = self.value.as_ref().map(PragmaValue::to_text);
+                let plan = plan_foreign_key_check(self.database, table.as_ref(), &state.catalog, environment)?;
+                Ok(Some(plan.compile()?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Does it, and answers its rows.
+    pub(crate) fn answer(&self, context: &mut TaskContext<'_>) -> Result<TaskAnswer, CompileFailure> {
+        let Some(pragma) = &self.pragma else { return Ok(TaskAnswer { rows: Vec::new(), opens_database: false }) };
+        if self.database == Some(DatabaseId::TEMPORARY) {
+            context.open_temporary()?;
+        }
+        let rows = match pragma.work {
+            PragmaWork::Schema(of_schema) => return self.read_schema(of_schema, context),
+            PragmaWork::Flag(flag) => match self.text() {
+                None => one(context.is_on(flag)),
+                Some(value) => set_by_text(flag, &value, context),
+            },
+            PragmaWork::Header(field) => header::read_or_write(field, self, context)?,
+            PragmaWork::Fixed(number) => one(number),
+            // `plan_program` has these.
+            PragmaWork::IntegrityCheck { .. } | PragmaWork::ForeignKeyCheck => Vec::new(),
+            PragmaWork::Own(work) => work(self, context)?,
+        };
+        Ok(TaskAnswer { rows, opens_database: self.is_one_of(pragma.opens_database) })
+    }
+
+    fn schema_rows(
+        &self,
+        pragma: SchemaPragma,
+        state: &CompilerState,
+        environment: &Environment,
+    ) -> Result<Rows, CompileFailure> {
+        let value = self.value.as_ref().map(PragmaValue::to_text);
+        Ok(read_schema_pragma(pragma, self.database, value.as_ref(), &state.catalog, environment)?)
     }
 
     /// The schemas of the databases that SQLite opens for a PRAGMA of the schema: at once, or once it found what the
@@ -171,7 +354,7 @@ impl PragmaCall {
         let asked = self.database.and_then(|database| catalog.schema(database));
         let asked_name = asked.map(|schema| schema.name());
         let table_in = |name| catalog.find_relation(asked_name, name).map(|(database, _)| database);
-        let found = match (pragma, &self.value) {
+        let found = match (pragma, &self.value.as_ref().map(PragmaValue::to_text)) {
             (SchemaPragma::TableList, _) | (SchemaPragma::TableInfo | SchemaPragma::TableExtendedInfo, Some(_)) => {
                 return match asked {
                     Some(schema) => vec![schema],
@@ -191,65 +374,48 @@ impl PragmaCall {
     }
 
     /// The answer counts once the databases are open under the schemas that it rests on, which stay from then on up to
-    /// the end of a transaction begun by hand. Another connection can change one of them right before.
+    /// the end of a transaction begun by hand.
     fn read_schema(
         &self,
         pragma: SchemaPragma,
-        runner: &mut OwnRunner<'_>,
-        schemas: &Schemas,
+        context: &mut TaskContext<'_>,
     ) -> Result<TaskAnswer, CompileFailure> {
         let refusal = if pragma == SchemaPragma::TableList { Refusal::Leaves } else { Refusal::Fails };
-        let mut readings = 0;
-        loop {
-            // Where no database is opened, no failure would show that the answer is about an old schema.
-            schemas.read_outdated(schemas.databases(), runner)?;
+        let schemas = context.compiler.schemas();
+        // Where no database is opened, no failure would show that the answer is about an old schema.
+        schemas.try_under_new(&schemas.databases(), &mut context.runner, |runner| {
             let asked = schemas.ask(TextOrigin::Connection, refusal, runner, |state, environment, _| {
-                let catalog = &state.catalog;
-                let rows = read_schema_pragma(pragma, self.database, self.value.as_ref(), catalog, environment)?;
-                let opened = self.opened_databases(pragma, catalog, !rows.is_empty());
+                let rows = self.schema_rows(pragma, state, environment)?;
+                let opened = self.opened_databases(pragma, &state.catalog, !rows.is_empty());
                 let opening = opening_program(state.encoding, &opened)?;
-                Ok((TaskAnswer { rows, opens_database: !opened.is_empty() }, opening))
+                Ok((TaskAnswer { rows, opens_database: !opened.is_empty() }, opening, state.encoding))
             });
-            let (answer, opening) = asked?;
-            match runner.open_databases(opening) {
-                Ok(()) => return Ok(answer),
-                Err(CallError { error: VmError::SchemaChanged | VmError::EncodingDiffers, .. })
-                    if readings < MAX_READINGS =>
-                {
-                    readings += 1;
-                }
-                Err(error) => return Err(CompileFailure::NotRun(error)),
-            }
-        }
+            let (answer, opening, encoding) = asked?;
+            runner.run_as_statement(opening, encoding)?;
+            Ok(answer)
+        })
     }
 }
 
-/// Every PRAGMA that this version does.
-fn pragmas() -> impl Iterator<Item = Pragma> {
-    let of_schema = SchemaPragma::ALL.into_iter().map(|pragma| Pragma {
-        name: pragma.name(),
-        columns: pragma.columns().to_vec(),
-        work: PragmaWork::Schema(pragma),
-    });
-    let of_flags = Flag::ALL.into_iter().filter_map(|flag| {
-        let name = flag.pragma_name()?;
-        Some(Pragma { name, columns: vec![name], work: PragmaWork::Flag(flag) })
-    });
-    of_schema.chain(of_flags)
+/// One row of one value.
+fn one(value: impl Into<Value>) -> Rows {
+    vec![vec![value.into()]]
 }
 
 /// The branch `PragTyp_FLAG` of `sqlite3Pragma`, which passes in silence over what it does not do.
-fn set_by_text(flag: Flag, value: &str, machine: &mut Machine, schemas: &Schemas) {
+fn set_by_text(flag: Flag, value: &str, context: &mut TaskContext<'_>) -> Rows {
     let is_on = parse_boolean(value, false);
     let is_passed_over = match flag {
-        Flag::ForeignKeys => machine.is_in_transaction(),
-        Flag::WritableSchema => is_on && schemas.state().get().flags.is_on(Flag::Defensive),
+        Flag::ForeignKeys => context.runner.machine.is_in_transaction(),
+        Flag::WritableSchema => is_on && context.is_on(Flag::Defensive),
         _ => false,
     };
+    let schemas = context.compiler.schemas();
     if !is_passed_over {
-        set_flag(machine, schemas.state(), flag, is_on);
+        set_flag(context.runner.machine, schemas.state(), flag, is_on);
     }
     if flag == Flag::WritableSchema && value.eq_ignore_ascii_case("reset") {
         schemas.note_all_old(SchemaReading::Anew);
     }
+    Vec::new()
 }

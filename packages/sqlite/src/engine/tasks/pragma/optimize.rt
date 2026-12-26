@@ -1,0 +1,163 @@
+#![dialect(Rust)]
+
+//! `PRAGMA optimize`: an ANALYZE of each table whose statistics are missing or old. The branch `PragTyp_OPTIMIZE` of
+//! `sqlite3Pragma` in `pragma.c`.
+
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{DatabaseSchema, Index, Relation, Table};
+use rattlebell__sqlite_syntax::Text;
+use rattlebell__sqlite_vm::DatabaseId;
+
+use crate::core::pragma_values::parse_integer;
+use crate::engine::state::CompileFailure;
+use crate::engine::tasks::pragma::PragmaCall;
+use crate::engine::tasks::{Rows, TaskContext};
+
+/// What the bits of the value ask for: the statements as rows in place of a run of them, ANALYZE at all, a limit on
+/// what that reads, and a look at each table, with or without an index that lacks statistics.
+const TELLS_ALONE: u32 = 0x01;
+const ANALYZES: u32 = 0x02;
+const LIMITS_ANALYSIS: u32 = 0x10;
+const CHECKS_EACH_TABLE: u32 = 0x10000;
+
+/// What counts without a value.
+const DEFAULT_MASK: u32 = 0xfffe;
+
+/// `SQLITE_DEFAULT_OPTIMIZE_LIMIT`
+const ANALYSIS_LIMIT: u32 = 2000;
+
+/// The rows that the planner takes a table to have that ANALYZE never saw: `sqlite3EndTable` in `build.c` has 200 for
+/// it, which is ten times the binary logarithm.
+const UNKNOWN_ROW_COUNT: u64 = 1 << 20;
+
+/// The statistics count as old once a table has so many times the rows of then, or so small a part of them.
+const SIZE_CHANGE: u64 = 10;
+
+/// A table that may need an ANALYZE.
+struct Candidate {
+    /// Its name behind that of its database, both in quotes.
+    name: String,
+    /// The rows that it had at its last ANALYZE, or `None` where an index lacks statistics.
+    known_rows: Option<u64>,
+}
+
+/// `PRAGMA optimize`
+pub(crate) fn optimize(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let mask = call.text().map_or(DEFAULT_MASK, |value| parse_integer(&value).unwrap_or(0) as u32);
+    if mask & ANALYZES == 0 {
+        return Ok(Vec::new());
+    }
+    let databases = call.database.map_or_else(|| context.schemas().databases(), |database| vec![database]);
+    let (mut candidates, mut tree_count) = (Vec::new(), 0);
+    for database in databases.into_iter().filter(|database| *database != DatabaseId::TEMPORARY) {
+        context.hold(database)?;
+        context.compiler.schemas().read_outdated([database], &mut context.runner)?;
+        let state = context.state();
+        let Some(schema) = state.catalog.schema(database) else { continue };
+        let statistics = read_statistics(schema, context)?;
+        // SQLite goes over them from the newest on.
+        for relation in schema.relations().iter().rev() {
+            let Relation::Table(table) = relation else { continue };
+            let is_of_system = table.name.as_bytes().get(..7).is_some_and(|name| name.eq_ignore_ascii_case(b"sqlite_"));
+            let known_rows = find_known_rows(table, &statistics);
+            if is_of_system || (known_rows.is_some() && mask & CHECKS_EACH_TABLE == 0) {
+                continue;
+            }
+            tree_count += 1 + table.indexes.len() as u32;
+            let name = format!("{}.{}", quoted(schema.name()), quoted(&table.name));
+            candidates.push(Candidate { name, known_rows });
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let own_limit = context.state().analysis_limit;
+    let limit = match mask & LIMITS_ANALYSIS {
+        0 => own_limit,
+        _ if (1..ANALYSIS_LIMIT).contains(&own_limit) => own_limit,
+        _ if tree_count > 100 => (100 * ANALYSIS_LIMIT / tree_count).max(100),
+        _ => ANALYSIS_LIMIT,
+    };
+    context.schemas().state().replace(|state| state.analysis_limit = limit);
+    let analyzed = analyze(&candidates, mask & TELLS_ALONE != 0, context);
+    context.schemas().state().replace(|state| state.analysis_limit = own_limit);
+    analyzed
+}
+
+/// Analyzes the tables among the candidates that need it, or tells the statements that would.
+fn analyze(
+    candidates: &[Candidate],
+    tells_alone: bool,
+    context: &mut TaskContext<'_>,
+) -> Result<Rows, CompileFailure> {
+    let mut told = Vec::new();
+    for candidate in candidates {
+        if !needs_analysis(candidate, context)? {
+            continue;
+        }
+        let statement = format!("ANALYZE {}", candidate.name);
+        if tells_alone {
+            told.push(vec![Value::from(statement)]);
+        } else {
+            context.run_statement(&statement)?;
+        }
+    }
+    Ok(told)
+}
+
+/// Whether a table has another size than its statistics say, or a row where it has none. It reads no more rows than the
+/// answer needs.
+fn needs_analysis(candidate: &Candidate, context: &mut TaskContext<'_>) -> Result<bool, CompileFailure> {
+    let mut has_more_than = |count: u64| -> Result<bool, CompileFailure> {
+        let query = format!("SELECT 1 FROM {} LIMIT 1 OFFSET {}", candidate.name, count.min(i64::MAX as u64));
+        Ok(!context.run_statement(&query)?.is_empty())
+    };
+    let known = candidate.known_rows.unwrap_or(0);
+    // An empty table is no change against one that was nearly empty.
+    let is_smaller = known >= SIZE_CHANGE && !has_more_than(known.div_ceil(SIZE_CHANGE) - 1)?;
+    Ok(is_smaller || has_more_than(known.saturating_mul(SIZE_CHANGE))?)
+}
+
+/// The rows of `sqlite_stat1` of a database: a table, an index or NULL, and the numbers.
+fn read_statistics(schema: &DatabaseSchema, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let has_statistics = Text::new("sqlite_stat1").is_some_and(|name| schema.find_table(&name).is_some());
+    if !has_statistics {
+        return Ok(Vec::new());
+    }
+    context.run_statement(&format!("SELECT tbl, idx, stat FROM {}.sqlite_stat1", quoted(schema.name())))
+}
+
+/// The rows that a table had at its last ANALYZE, or `None` where an index of it has no statistics. `analysisLoader` in
+/// `analyze.c`
+fn find_known_rows(table: &Table, statistics: &Rows) -> Option<u64> {
+    let of_table = statistics.iter().filter(|row| is_named(row.first(), &table.name));
+    let rows: Vec<&Vec<Value>> = of_table.collect();
+    let is_of = |row: &&Vec<Value>, index: &Index| {
+        // The key of a table WITHOUT ROWID stands under the name of the table.
+        is_named(row.get(1), &index.name) || (table.is_own_tree(index) && is_named(row.get(1), &table.name))
+    };
+    if !table.indexes.iter().all(|index| rows.iter().any(|row| is_of(row, index))) {
+        return None;
+    }
+    let is_partial = |row: &&&Vec<Value>| {
+        table.indexes.iter().any(|index| index.filter.is_some() && is_named(row.get(1), &index.name))
+    };
+    let whole = rows.iter().filter(|row| !is_partial(row)).last();
+    Some(whole.and_then(|row| first_number(row.get(2))).unwrap_or(UNKNOWN_ROW_COUNT))
+}
+
+fn is_named(value: Option<&Value>, name: &Text) -> bool {
+    matches!(value, Some(Value::Text(text)) if text.eq_ignore_ascii_case(name.as_bytes()))
+}
+
+/// The number that a text begins with.
+fn first_number(value: Option<&Value>) -> Option<u64> {
+    let Some(Value::Text(text)) = value else { return None };
+    std::str::from_utf8(text).ok()?.split(' ').next()?.parse().ok()
+}
+
+/// A name in double quotes, as `%w` of `printf.c` has it.
+fn quoted(name: &Text) -> String {
+    format!("\"{}\"", name.to_string().replace('"', "\"\""))
+}
