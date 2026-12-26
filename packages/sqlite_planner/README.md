@@ -236,7 +236,8 @@ nest at most 5,000 levels here, by the measure of `BoundExpression::levels`, els
 with 8 MB. SQLite takes 1,000 operations inside of each other, which are 3,000 levels at most. A query within an
 expression counts for 12 levels beside those of its own expressions. It is planned anew for each place where its value
 is computed, and what stands inside of it with it, such as for each term of ORDER BY that names a result with a query.
-The expressions of all these plans are 1,000,000 at most, else `TooLarge`. Generated columns that name each other are
+Any other result is computed anew too for each such term behind the first one, but not with DISTINCT. The expressions of
+all these plans and terms are 1,000,000 at most, else `TooLarge`. Generated columns that name each other are
 written anew wherever they are named, and a DEFAULT for each INSERT that leaves its column out and each foreign key that
 sets it, with 1,000,000 expressions a statement at most, else `TooLarge`; SQLite has no such bound. Under REPLACE
 every unique index writes how a row leaves the table: its entries in all the other indexes, the search for each parent
