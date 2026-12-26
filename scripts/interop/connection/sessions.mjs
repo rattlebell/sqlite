@@ -1,6 +1,6 @@
 import { askForValue } from '../bench.mjs';
 import { compareDatabases, compareSchemaStatement } from '../planner/databases.mjs';
-import { isInTransaction } from '../planner/sessions.mjs';
+import { isInTransaction, openSession } from '../planner/sessions.mjs';
 import { findDifferencesBehind } from '../planner/shown-statements.mjs';
 import { encodeStatement } from '../syntax/questions.mjs';
 
@@ -15,14 +15,24 @@ const findTransactionDifference = async (session) =>
   return sqliteState === packageState ? [] : [`sqlite3 is in ${sqliteState}, the package in ${packageState}`];
 };
 
+const leaveOutLastRowid = ([changes, totalChanges]) => [changes, totalChanges];
+
+// A session as openSession gives it whose statements can hold a VACUUM over a view or a trigger. In sqlite3 each of
+// these counts as an inserted row there, so last_insert_rowid() is compared behind no statement.
+export const openVacuumingSession = async (bench, commandSet) =>
+{
+  return { ...(await openSession(bench, commandSet)), toComparedCounters: leaveOutLastRowid };
+};
+
 // The differences of the statements, and those of the two databases behind the last one. Each statement is a text of
-// any characters.
-export const findSessionDifferences = async (session, statements) =>
+// any characters. findOptions gets one as compareStatement does, and gives further options of that for it.
+export const findSessionDifferences = async (session, statements, { findOptions = () => ({}) } = {}) =>
 {
   const differences = await findDifferencesBehind(statements, async (statement) =>
   {
+    const encoded = encodeStatement(statement);
     // A plan asked for before a statement that calls changes() would set that back to 0 in sqlite3.
-    const compared = await compareSchemaStatement(session, encodeStatement(statement), { isPlanLeftOut: true });
+    const compared = await compareSchemaStatement(session, encoded, { isPlanLeftOut: true, ...findOptions(encoded) });
 
     return [...compared.differences, ...(await findTransactionDifference(session))];
   });

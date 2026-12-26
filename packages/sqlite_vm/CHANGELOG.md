@@ -184,6 +184,11 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
     tells whether the temporary database is open.
   - `DatabaseReader::header`, `data_version`, `has_changes`, and `is_within_transaction` tell of a database and the
     transaction over it.
+- detach a database beside others that are in use (#NN)
+  - `Machine::detach` gives a database back while a statement runs over another one, and within a transaction that has
+    not reached it, as `DETACH` of SQLite does. Both were `VmError::DatabaseInUse`.
+  - `Machine::is_statement_running` tells whether a statement stands on a row, which a `VACUUM` refuses, and
+    `Machine::set_last_insert_rowid` sets what `last_insert_rowid()` answers.
 
 ### Fixes
 

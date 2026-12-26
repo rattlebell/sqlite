@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+
+//! `ATTACH` and `DETACH`, as `attachFunc` and `detachFunc` in `attach.c`, and the file that a statement names.
+
+use std::str;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{TextEncoding, Value};
+use rattlebell__sqlite_functions::utf8_text_of;
+use rattlebell__sqlite_schema::{DatabaseAccess, DatabaseSchema, OpenDatabase, SchemaHeader};
+use rattlebell__sqlite_syntax::Text;
+use rattlebell__sqlite_vfs::OpenMode;
+use rattlebell__sqlite_vm::{CallError, DatabaseId, VmError};
+
+use crate::engine::own_programs::RunProgram;
+use crate::engine::schemas::SchemaReading;
+use crate::engine::state::CompileFailure;
+use crate::engine::tasks::pragma::settings::refuse;
+use crate::engine::tasks::{fail_for_good, TaskContext, TaskValues};
+use crate::error::Error;
+use crate::flags::Flag;
+use crate::settings::DatabasePlace;
+
+/// The bytes that a message of `detachFunc` has room for.
+const DETACH_MESSAGE_BYTES: usize = 127;
+
+/// The databases that every connection has, which count for no limit.
+const OWN_DATABASES: usize = 2;
+
+/// Opens a database under a name. Whatever fails leaves the connection as it was, with the file that a new database
+/// got.
+pub(crate) fn attach(values: &TaskValues, context: &mut TaskContext<'_>) -> Result<(), CompileFailure> {
+    let values = context.run_values(&values.program)?;
+    let (file, name) = (c_text(values.first(), context.encoding), c_text(values.get(1), context.encoding));
+    require_room(context)?;
+    let name = Text::new(name).unwrap_or_default();
+    if context.state().catalog.find_database(&name).is_some() {
+        return Err(refuse(&format!("database {} is already in use", name)));
+    }
+    let limit = context.databases.access();
+    let access = limit.min(allowed_access(context));
+    let place = match place_of(&file, limit, context)? {
+        DatabasePlace::File { path, access: asked } => DatabasePlace::File { path, access: asked.min(access) },
+        place => place,
+    };
+    let encoding = context.state().encoding;
+    let opened = context.databases.open_attached(&place, access, encoding, context.lock_wait);
+    let opened = opened.map_err(|error| CompileFailure::NotOpened(error.of_file(&String::from_utf8_lossy(&file))))?;
+    let access = match &place {
+        DatabasePlace::File { access, .. } => *access,
+        _ => access,
+    };
+
+    let database = context.runner.machine.attach(opened.trees).map_err(|error| fail_for_good(error.into()))?;
+    context.databases.add(database, opened.place);
+    let access = if access == OpenMode::ReadOnly { DatabaseAccess::ReadOnly } else { DatabaseAccess::ReadWrite };
+    let empty = DatabaseSchema::empty(OpenDatabase { id: database, name, access }, SchemaHeader::empty(encoding));
+    let schemas = context.compiler.schemas();
+    schemas.state().replace(|state| state.catalog.attach(Arc::new(empty)));
+    schemas.note_old([database], SchemaReading::Anew);
+    let read = schemas.read_outdated([database], &mut context.runner);
+    read.map(drop).map_err(|failure| {
+        // The failure that led here counts. Nothing but the read has used the database yet.
+        let _ = close(database, context);
+        describe_unreadable(failure)
+    })
+}
+
+/// Closes a database that was attached.
+pub(crate) fn detach(values: &TaskValues, context: &mut TaskContext<'_>) -> Result<(), CompileFailure> {
+    let values = context.run_values(&values.program)?;
+    let name = Text::new(c_text(values.first(), context.encoding)).unwrap_or_default();
+    let refuse_shortly = |message: String| refuse(cut_text(&message, DETACH_MESSAGE_BYTES));
+    let is_open = |database: &DatabaseId| {
+        *database != DatabaseId::TEMPORARY || context.runner.machine.has_temporary()
+    };
+    let Some(database) = context.state().catalog.find_database(&name).filter(is_open) else {
+        return Err(refuse_shortly(format!("no such database: {}", name)));
+    };
+    if [DatabaseId::MAIN, DatabaseId::TEMPORARY].contains(&database) {
+        return Err(refuse_shortly(format!("cannot detach database {}", name)));
+    }
+    close(database, context).map_err(|error| match error {
+        VmError::DatabaseInUse => refuse_shortly(format!("database {} is locked", name)),
+        error => fail_for_good(error.into()),
+    })
+}
+
+/// Takes a database out of the connection with all that is known of it, and closes its files.
+fn close(database: DatabaseId, context: &mut TaskContext<'_>) -> Result<(), VmError> {
+    let trees = context.runner.machine.detach(database)?;
+    context.databases.remove(database);
+    context.compiler.schemas().forget(database, context.runner.stack());
+    drop(trees);
+    Ok(())
+}
+
+/// Refuses one more database where there are as many as the limit allows.
+pub(crate) fn require_room(context: &TaskContext<'_>) -> Result<(), CompileFailure> {
+    let state = context.state();
+    let attached = state.catalog.databases().count().saturating_sub(OWN_DATABASES);
+    if attached >= state.limits.attached as usize {
+        return Err(refuse(&format!("too many attached databases - max {}", state.limits.attached)));
+    }
+    Ok(())
+}
+
+/// The place of the file that a statement names, which is a URI where the settings allow one. `limit` is the most that
+/// the statement may do with the file.
+pub(crate) fn place_of(
+    file: &[u8],
+    limit: OpenMode,
+    context: &TaskContext<'_>,
+) -> Result<DatabasePlace, CompileFailure> {
+    let Ok(name) = str::from_utf8(file) else {
+        return Err(CompileFailure::NotOpened(Error::no_path(&String::from_utf8_lossy(file))));
+    };
+    if !context.databases.attaches_uris {
+        return Ok(DatabasePlace::from_path(name, limit));
+    }
+    DatabasePlace::from_uri(name, limit).map_err(|error| CompileFailure::NotOpened(error.of_named_uri()))
+}
+
+/// What the switches allow with the file of a database that is attached.
+fn allowed_access(context: &TaskContext<'_>) -> OpenMode {
+    if !context.is_on(Flag::AttachWrite) {
+        OpenMode::ReadOnly
+    } else if !context.is_on(Flag::AttachCreate) {
+        OpenMode::ReadWrite
+    } else {
+        OpenMode::ReadWriteCreate
+    }
+}
+
+/// The text of a value up to its first NUL, as C reads what `sqlite3_value_text` gives. NULL has none.
+pub(crate) fn c_text(value: Option<&Value>, encoding: TextEncoding) -> Vec<u8> {
+    let text = value.and_then(|value| utf8_text_of(value.as_value_ref(), encoding)).unwrap_or_default();
+    text.iter().copied().take_while(|byte| *byte != 0).collect()
+}
+
+/// The failure to read the schema of a database that was opened. `sqlite3InitOne` in `prepare.c`
+fn describe_unreadable(failure: CompileFailure) -> CompileFailure {
+    match failure {
+        CompileFailure::NotRun(CallError { error: VmError::EncodingDiffers, .. }) => {
+            refuse("attached databases must use the same text encoding as main database")
+        }
+        failure => fail_for_good(failure),
+    }
+}
+
+/// The start of a text that has up to `most` bytes, without a character that would be cut.
+fn cut_text(text: &str, most: usize) -> &str {
+    let end = (0..=most.min(text.len())).rev().find(|end| text.is_char_boundary(*end));
+    text.get(..end.unwrap_or(0)).unwrap_or_default()
+}

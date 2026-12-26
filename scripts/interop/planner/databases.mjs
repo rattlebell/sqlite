@@ -112,11 +112,11 @@ const adaptFailure = (statement, sqliteFailure, packageFailure) =>
     : sqliteFailure;
 };
 
-// The differences behind a statement that may change the schema, as compareStatement finds them.
-export const compareSchemaStatement = (session, statement, { isPlanLeftOut = false } = {}) =>
+// The differences behind a statement that may change the schema, as compareStatement finds them with the other options.
+export const compareSchemaStatement = (session, statement, options = {}) =>
 {
   return compareStatement(session, statement, {
-    isPlanLeftOut: isPlanLeftOut,
+    ...options,
     adaptFailure: (sqliteFailure, packageFailure) => adaptFailure(statement, sqliteFailure, packageFailure),
   });
 };

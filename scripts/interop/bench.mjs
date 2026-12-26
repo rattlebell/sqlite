@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { copyFile, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { existsSync, statSync } from 'node:fs';
+import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -270,11 +270,8 @@ export const loadFile = async (path) =>
   return existsSync(path) ? (await readFile(path)).toString('hex') : NO_FILE;
 };
 
-// The number of bytes of the file, 0 where there is none.
-export const loadFileSize = async (path) =>
-{
-  return existsSync(path) ? (await stat(path)).size : 0;
-};
+// The number of bytes of the file, 0 where there is none. One call, since a program can remove the file meanwhile.
+export const loadFileSize = async (path) => statSync(path, { throwIfNoEntry: false })?.size ?? 0;
 
 // A kill has to hit a transaction that is halfway into the file, else the recovery has nothing to do. fileBefore is the
 // file before that transaction, as loadFile gives it.

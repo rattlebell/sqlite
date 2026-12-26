@@ -116,7 +116,8 @@ The machine:
 
 - `Machine::new(vfs, main, MachineSettings)` is a connection to one database, given as a `Btree`. `attach` adds another
   and gives its `DatabaseId`, `attach_copy` adds the one that `VACUUM` fills under an id that the caller names, and
-  `detach` gives either back. `DatabaseId::TEMPORARY` is there from the start.
+  `detach` gives either back, also beside a statement or a transaction that does not reach it.
+  `DatabaseId::TEMPORARY` is there from the start.
 - `prepare` takes a program and gives a `StatementId`, for `bind`, `step`, and `row`: `Step::Row` for each row, then
   `Step::Done`, and the step after it begins anew. `reset` ends a run early, and `finalize` forgets the statement.
   Several statements can step in turns. `run_each` runs one to its end at once, hands out each row, and forgets it.
@@ -125,9 +126,10 @@ The machine:
 - `set_update_hook` tells of each change of a row as a `RowChange` with its `DatabaseId`, `set_commit_hook` asks before
   a commit, and `set_rollback_hook` tells of a rollback. These three and `set_progress_hook` take their closure boxed in
   an `Option`, and `None` takes the hook away.
-- `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`, and `statement_counters` what the runs of
-  one statement did, as `StatementCounters`. `is_in_transaction` answers whether a transaction begun by hand is open,
-  and `set_defer_foreign_keys` is the pragma of that name, which `defers_foreign_keys` reads.
+- `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`, of which `set_last_insert_rowid` sets the
+  last one, and `statement_counters` what the runs of one statement did, as `StatementCounters`. `is_in_transaction`
+  answers whether a transaction begun by hand is open, and `is_statement_running` whether a statement stands on a row.
+  `set_defer_foreign_keys` is the pragma of that name, which `defers_foreign_keys` reads.
 - `open_blob` holds a text or a blob of a row open as a statement, for `blob_length`, `read_blob`, `write_blob`, and
   `finalize`. Its program finds the value by `Instruction::LocateValue`.
 - `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas.

@@ -17,3 +17,11 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     `Limits::run_instructions`, and `Limits::temporary_bytes` are these three.
   - `Flag` has the new variants `QueryOnly`, `CountChanges`, `ReadUncommitted`, `CellSizeCheck`, `FullSync`,
     `CheckpointFullSync`, and `EmptyResultCallbacks`.
+- carry out ATTACH, DETACH, and VACUUM (#NN)
+  - All three were `ErrorKind::Unsupported`. `VACUUM` gives a database the page size and the auto-vacuum mode that a
+    PRAGMA asked for before, and `VACUUM INTO` writes a copy.
+  - So a statement can open, create, and write other files now. `Limits::attached` says how many databases it may
+    attach, 10 by default, and is 0 with `Settings::hardened()` and behind `Connection::harden()`, where neither ATTACH
+    nor `VACUUM INTO` reaches a file.
+  - `Flag::AttachCreate` and `Flag::AttachWrite` are on by default. Without them ATTACH creates and writes no file.
+  - `Settings::attaches_uris` takes a URI behind ATTACH and `VACUUM INTO`, which is a path without it.

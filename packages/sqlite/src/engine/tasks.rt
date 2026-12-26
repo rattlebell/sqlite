@@ -2,17 +2,22 @@
 
 //! What a statement asks of the connection itself, in the place of a program.
 
+mod attach;
 mod context;
 mod pragma;
+mod vacuum;
+
+use std::sync::Arc;
 
 use rattlebell__sqlite_format::Value;
 use rattlebell__sqlite_planner::ConnectionTask;
 use rattlebell__sqlite_schema::Environment;
-use rattlebell__sqlite_vm::Program;
+use rattlebell__sqlite_vm::{CallError, Program, VmError};
 
 use crate::core::column::Column;
 use crate::engine::state::{CompileFailure, CompilerState};
 use crate::engine::tasks::pragma::PragmaCall;
+use crate::engine::tasks::vacuum::Vacuum;
 
 pub(crate) use crate::engine::tasks::context::TaskContext;
 
@@ -23,6 +28,20 @@ pub(crate) type Rows = Vec<Vec<Value>>;
 pub(crate) enum Task {
     /// `PRAGMA`
     Pragma(PragmaCall),
+    /// `ATTACH`
+    Attach(TaskValues),
+    /// `DETACH`
+    Detach(TaskValues),
+    /// `VACUUM`
+    Vacuum(Vacuum),
+}
+
+/// The values that a statement hands to its task.
+pub(crate) struct TaskValues {
+    /// Gives them as its one row.
+    pub(crate) program: Arc<Program>,
+    /// Whether it reads a database for them.
+    reads_database: bool,
 }
 
 /// What came of a task.
@@ -34,23 +53,22 @@ pub(crate) struct TaskAnswer {
 }
 
 impl Task {
-    /// Refuses what this version does not do.
-    pub(crate) fn new(task: ConnectionTask) -> Result<Task, CompileFailure> {
-        let missing = match task {
-            ConnectionTask::Pragma { database, name, value } => {
-                return Ok(Task::Pragma(PragmaCall::new(database, &name, value)));
-            }
-            ConnectionTask::Attach { .. } => "ATTACH",
-            ConnectionTask::Detach { .. } => "DETACH",
-            ConnectionTask::Vacuum(_) => "VACUUM",
-        };
-        Err(CompileFailure::Missing(String::from(missing)))
+    /// `reads_database` is whether an expression of the statement does.
+    pub(crate) fn new(task: ConnectionTask, reads_database: bool) -> Task {
+        let values_of = |program| TaskValues { program: Arc::new(program), reads_database };
+        match task {
+            ConnectionTask::Pragma { database, name, value } => Task::Pragma(PragmaCall::new(database, &name, value)),
+            ConnectionTask::Attach { values } => Task::Attach(values_of(values)),
+            ConnectionTask::Detach { values } => Task::Detach(values_of(values)),
+            ConnectionTask::Vacuum(vacuum) => Task::Vacuum(Vacuum::new(vacuum)),
+        }
     }
 
     /// The columns of its rows.
     pub(crate) fn columns(&self) -> Vec<Column> {
         match self {
             Task::Pragma(call) => call.columns(),
+            Task::Attach(_) | Task::Detach(_) | Task::Vacuum(_) => Vec::new(),
         }
     }
 
@@ -58,6 +76,8 @@ impl Task {
     pub(crate) fn needs_schemas(&self) -> bool {
         match self {
             Task::Pragma(call) => call.needs_schemas(),
+            // `codeAttach` in `attach.c` reads them too, whatever the expressions name.
+            Task::Attach(_) | Task::Detach(_) | Task::Vacuum(_) => true,
         }
     }
 
@@ -65,6 +85,8 @@ impl Task {
     pub(crate) fn is_read_only(&self) -> bool {
         match self {
             Task::Pragma(call) => call.is_read_only(),
+            Task::Attach(_) | Task::Detach(_) => true,
+            Task::Vacuum(_) => false,
         }
     }
 
@@ -72,6 +94,8 @@ impl Task {
     pub(crate) fn uses_database(&self) -> bool {
         match self {
             Task::Pragma(call) => call.uses_database(),
+            Task::Attach(values) | Task::Detach(values) => values.reads_database,
+            Task::Vacuum(_) => true,
         }
     }
 
@@ -83,6 +107,7 @@ impl Task {
     ) -> Result<bool, CompileFailure> {
         match self {
             Task::Pragma(call) => call.would_open_database(state, environment),
+            Task::Attach(_) | Task::Detach(_) | Task::Vacuum(_) => Ok(self.uses_database()),
         }
     }
 
@@ -94,13 +119,65 @@ impl Task {
     ) -> Result<Option<Program>, CompileFailure> {
         match self {
             Task::Pragma(call) => call.plan_program(state, environment),
+            Task::Attach(_) | Task::Detach(_) | Task::Vacuum(_) => Ok(None),
         }
+    }
+
+    /// The programs that it holds and runs in `carry_out`.
+    pub(crate) fn programs(&self) -> impl Iterator<Item = &Arc<Program>> {
+        let programs = match self {
+            Task::Pragma(_) => Vec::new(),
+            Task::Attach(values) | Task::Detach(values) => vec![&values.program],
+            Task::Vacuum(vacuum) => vacuum.programs(),
+        };
+        programs.into_iter()
+    }
+
+    /// The bytes of them.
+    pub(crate) fn byte_count(&self) -> usize {
+        self.programs().fold(0, |sum, program| sum.saturating_add(program.byte_count()))
     }
 
     /// Does it.
     pub(crate) fn carry_out(&self, context: &mut TaskContext<'_>) -> Result<TaskAnswer, CompileFailure> {
         match self {
-            Task::Pragma(call) => call.answer(context),
+            Task::Pragma(call) => return call.answer(context),
+            Task::Attach(values) => attach::attach(values, context)?,
+            Task::Detach(values) => attach::detach(values, context)?,
+            Task::Vacuum(vacuum) => vacuum.carry_out(context)?,
         }
+        Ok(TaskAnswer { rows: Vec::new(), opens_database: self.uses_database() })
+    }
+
+    /// Whether SQLite opened a database before `carry_out` failed so.
+    pub(crate) fn has_opened_before(&self, failure: &CompileFailure) -> bool {
+        match self {
+            // SQLite refuses the text before it opens anything, and meets a lock or a fault of the file as it does.
+            Task::Pragma(_) => matches!(failure, CompileFailure::NotRun(_)),
+            Task::Attach(_) | Task::Detach(_) | Task::Vacuum(_) => self.uses_database(),
+        }
+    }
+
+    /// Whether `carry_out` did nothing because a schema is another one by now, so that the text can be compiled anew. A
+    /// PRAGMA rests on none, or sees to that itself.
+    pub(crate) fn is_outdated_by(&self, failure: &CompileFailure) -> bool {
+        !matches!(self, Task::Pragma(_)) && matches!(failure, CompileFailure::NotRun(_))
+    }
+}
+
+/// The failure of a program that a task begins with. Where a schema is another one it did nothing, for
+/// `Task::is_outdated_by`.
+fn fail_at_start(error: CallError) -> CompileFailure {
+    match error.error {
+        VmError::SchemaChanged | VmError::EncodingDiffers => CompileFailure::NotRun(error),
+        _ => CompileFailure::TaskFailed(error),
+    }
+}
+
+/// The failure of a task that has begun, which is its answer.
+fn fail_for_good(failure: CompileFailure) -> CompileFailure {
+    match failure {
+        CompileFailure::NotRun(error) => CompileFailure::TaskFailed(error),
+        failure => failure,
     }
 }

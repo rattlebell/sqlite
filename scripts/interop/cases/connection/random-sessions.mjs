@@ -1,3 +1,4 @@
+import { openVacuumingSession } from '../../connection/sessions.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { rowProgramSessionKind } from '../../planner/row-program-sessions.mjs';
 import { schemaChangeSessionKind } from '../../planner/schema-change-sessions.mjs';
@@ -27,7 +28,11 @@ const kinds = [
     .map(analyzeWithoutLimit)
     .map((kind) => ({ ...kind, databaseCount: Math.ceil(kind.databaseCount / 15) })),
   { ...rowProgramSessionKind, databaseCount: Math.ceil(rowProgramSessionKind.databaseCount / 6) },
-  { ...schemaChangeSessionKind, databaseCount: Math.ceil(schemaChangeSessionKind.databaseCount / 3) },
+  {
+    ...schemaChangeSessionKind,
+    databaseCount: Math.ceil(schemaChangeSessionKind.databaseCount / 3),
+    openKindSession: openVacuumingSession,
+  },
 ];
 
 export const connectionRandomSessionCases = createSessionCases({
