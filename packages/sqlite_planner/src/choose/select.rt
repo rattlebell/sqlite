@@ -2,47 +2,115 @@
 
 mod aggregate;
 mod calls;
-mod core;
+pub(crate) mod core;
+pub(crate) mod first_calls;
 mod gathered;
 mod grouping;
 mod groups;
 mod having;
 
-use rattlebell__sqlite_schema::{BoundCore, BoundLimit, BoundQuery, BoundSelect, ResultOrder};
+use std::sync::Arc;
 
+use rattlebell__sqlite_format::Value;
+use rattlebell__sqlite_schema::{
+    BoundCollation, BoundCore, BoundExpression, BoundExpressionKind, BoundLimit, BoundSelect, ComparisonRule, RowForm,
+    ValueType,
+};
+use rattlebell__sqlite_vm::{Affinity, Comparison};
+
+use crate::choose::select::core::CoreQuestion;
 use crate::choose::Chooser;
 use crate::error::{refuse_if, PlanError, PlanErrorKind};
-use crate::plan::select::{SelectBody, SelectPlan};
+use crate::expression::computed_row::ExpressionPlace;
+use crate::expression::inner_query::places_of_rows;
+use crate::plan::select::{QueryName, SelectBody, SelectPlan};
+
+/// Which rows of a query are asked for.
+#[derive(Clone, Copy, std::cmp::PartialEq)]
+pub(crate) enum WantedRows {
+    All,
+    /// The first one, whose values an expression has. A function around it can ask for their subtype. SQLite gives
+    /// that only of a value that it does not expect to have one, but it computes them all as if it did.
+    First { needs_subtype: bool },
+    /// Whichever there is, since EXISTS only asks whether there is one.
+    Any,
+}
 
 impl Chooser<'_> {
-    /// How a query gives its rows.
-    pub(crate) fn select(&mut self, query: &BoundSelect) -> Result<SelectPlan, PlanError> {
+    /// How a query gives the rows that are asked for.
+    pub(crate) fn select(&mut self, query: &BoundSelect, wanted: WantedRows) -> Result<SelectPlan, PlanError> {
         refuse_if(!query.compounds.is_empty(), "a compound query")?;
+        let to_one = (wanted != WantedRows::All).then(|| limit_to_one(query.limit.as_ref()));
+        let limit = to_one.as_ref().or(query.limit.as_ref());
+        let is_for_existence = wanted == WantedRows::Any;
+        let needs_subtype = wanted == WantedRows::First { needs_subtype: true };
+        let place_of_results = ExpressionPlace { needs_subtype, ..ExpressionPlace::VALUE };
+
+        let own = self.numbering.next_query()?;
+        let mut name = QueryName { shown: own, own };
         let body = match &query.first {
-            BoundCore::Query(core) => self.select_body(core, &query.order_by, query.limit.as_ref())?,
-            BoundCore::Values { form, rows } => match rows.as_slice() {
-                [row] => SelectBody::of_row(self.expressions(row)?),
-                _ => {
-                    let planned = rows.iter().map(|row| self.expressions(row)).collect::<Result<_, _>>()?;
-                    SelectBody::Values { form: *form, rows: planned }
+            BoundCore::Query(core) => {
+                name.shown = core.original;
+                let mut core = Arc::clone(core);
+                // How often a row is there counts only where an OFFSET passes over some of them.
+                let passes_over = limit.is_some_and(|limit| limit.offset.is_some());
+                if is_for_existence && core.is_distinct && !passes_over {
+                    Arc::make_mut(&mut core).is_distinct = false;
                 }
+                let order_by = if is_for_existence { &[] } else { &query.order_by[..] };
+                self.select_body(CoreQuestion {
+                    query: &core,
+                    order_by,
+                    written_order: order_by,
+                    limit,
+                    is_for_existence,
+                    place_of_results,
+                })?
+            }
+            BoundCore::Values { form, rows } => {
+                let is_computed = !is_for_existence || (rows.len() > 1 && *form == RowForm::Routine);
+                let places = places_of_rows(*form, rows.len(), place_of_results);
+                // Of rows that are queries SQLite carries out only the first one for whoever wants one.
+                let is_one_enough = wanted != WantedRows::All && *form == RowForm::Queries;
+                let count = if is_one_enough { 1 } else { rows.len() };
+                let of_row = |(row, place): (&'_ Vec<_>, _)| {
+                    self.expressions_at(if is_computed { &row[..] } else { &[] }, place)
+                };
+                let planned = rows.iter().zip(places).take(count).map(of_row).collect::<Result<Vec<_>, _>>()?;
+                match <[_; 1]>::try_from(planned) {
+                    Ok([row]) if rows.len() == 1 => SelectBody::of_row(row),
+                    Ok(first) => SelectBody::Values { form: *form, rows: first.into() },
+                    Err(planned) => SelectBody::Values { form: *form, rows: planned },
+                }
+            }
+        };
+        let limit = limit.map(|limit| self.limit(limit)).transpose()?;
+        let clears_subtype = self.clears_subtype(&query.first, &body);
+        Ok(SelectPlan { limit, clears_subtype, ..SelectPlan::of_rows(name, body) })
+    }
+
+    /// Whether SQLite takes the subtype from the first value of a query that stands for a value. What it reads as a
+    /// term of GROUP BY is a register by then.
+    fn clears_subtype(&self, core: &BoundCore, body: &SelectBody) -> bool {
+        let first_row = match core {
+            BoundCore::Query(_) if matches!(body, SelectBody::Core(core) if core.begins_with_group_key()) => {
+                return false;
+            }
+            BoundCore::Query(query) => &query.results,
+            BoundCore::Values { rows, .. } => match &rows[..] {
+                [row] => row,
+                _ => return true,
             },
         };
-        let limit = query.limit.as_ref().map(|limit| self.limit(limit)).transpose()?;
-        Ok(SelectPlan { body, limit })
+        first_row.first().is_some_and(|value| self.computed_rows.can_give_subtype(value))
     }
 
     /// How one `SELECT …` gives its rows, or that nothing leads to them.
-    pub(crate) fn select_body(
-        &mut self,
-        query: &BoundQuery,
-        order_by: &[ResultOrder],
-        limit: Option<&BoundLimit>,
-    ) -> Result<SelectBody, PlanError> {
-        match self.core(query, order_by, limit) {
+    pub(crate) fn select_body(&mut self, question: CoreQuestion<'_>) -> Result<SelectBody, PlanError> {
+        match self.core(question) {
             Ok(core) => Ok(SelectBody::Core(core)),
             Err(PlanError { kind: PlanErrorKind::NoQuerySolution, .. }) => {
-                Ok(SelectBody::Unsolved { column_count: query.results.len() })
+                Ok(SelectBody::Unsolved { column_count: question.query.results.len() })
             }
             Err(other) => Err(other),
         }
@@ -52,4 +120,20 @@ impl Chooser<'_> {
         let offset = limit.offset.as_ref().map(|offset| self.expression(offset)).transpose()?;
         Ok(BoundLimit { count: self.expression(&limit.count)?, offset })
     }
+}
+
+/// The LIMIT of a query of which one row is enough: its own where that is 1 or 0, and else one that is 0 for 0 alone.
+/// `sqlite3CodeSubselect` in `expr.c`.
+fn limit_to_one(limit: Option<&BoundLimit>) -> BoundLimit {
+    let number = |number| BoundExpression::plain(BoundExpressionKind::Literal(Value::Integer(number)));
+    let Some(BoundLimit { count, offset }) = limit else { return BoundLimit { count: number(1), offset: None } };
+    let is_one_at_most =
+        count.token.is_none() && matches!(count.kind, BoundExpressionKind::Literal(Value::Integer(0 | 1)));
+    if is_one_at_most {
+        return BoundLimit { count: count.clone(), offset: offset.clone() };
+    }
+    let zero = BoundExpression { affinity: Some(Affinity::Numeric), ..number(0) };
+    let rule = ComparisonRule::between(&ValueType::of(count), &ValueType::of(&zero), &BoundCollation::binary());
+    let count = BoundExpression::compared(Comparison::NotEqual, count.clone(), zero, vec![rule]);
+    BoundLimit { count, offset: offset.clone() }
 }

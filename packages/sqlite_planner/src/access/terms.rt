@@ -13,12 +13,15 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use rattlebell__sqlite_functions::Stability;
 use rattlebell__sqlite_schema::{
-    BoundComparison, BoundExpression, BoundExpressionKind, RowField, RowReference, SourceId,
+    BoundComparison, BoundExpression, BoundExpressionKind, BoundInSet, BoundSelect, BoundSubquery, Descent, RowField,
+    RowReference, SourceId,
 };
 
 use crate::access::terms::alternatives::{Alternatives, Side};
 use crate::access::StoredSource;
 use crate::cost::estimate::LogEstimate;
+use crate::expression::definition::column_of;
+use crate::expression::inner_query::{ComputedRows, QueryCopies};
 use crate::expression::parameters::BoundParameters;
 use crate::expression::sources::SourceSet;
 
@@ -57,6 +60,7 @@ pub(crate) struct TermContext<'q> {
     pub(crate) room_for_sides: &'q Cell<usize>,
     /// How many ORs are around the terms.
     pub(crate) side_depth: usize,
+    pub(crate) computed_rows: &'q ComputedRows,
 }
 
 impl TermContext<'_> {
@@ -69,7 +73,16 @@ impl TermContext<'_> {
 
     /// The sources that an expression reads.
     pub(crate) fn read_by(&self, expression: &BoundExpression) -> SourceSet {
-        SourceSet::read_by(expression, self.sources.iter().map(|source| source.id))
+        self.read_in(expression.descent())
+    }
+
+    /// The same for a query.
+    pub(crate) fn read_by_query(&self, query: &BoundSelect) -> SourceSet {
+        self.read_in(query.descent())
+    }
+
+    fn read_in(&self, descent: Descent<'_>) -> SourceSet {
+        SourceSet::read_in(descent, self.sources.iter().map(|source| source.id))
     }
 
     /// One source as a set, which is empty for a source of a query around. `sqlite3WhereGetMask` in `where.c`.
@@ -83,6 +96,23 @@ impl TermContext<'_> {
     pub(crate) fn has_right_join(&self) -> bool {
         self.sources.first().is_some_and(|first| first.is_left_of_right)
     }
+
+    /// The source and what of its row an expression is by itself, also of a query around. What a row computed there
+    /// holds is no column for SQLite.
+    pub(crate) fn column_of(&self, expression: &BoundExpression) -> Option<(SourceId, RowField)> {
+        let is_own = |source| self.sources.iter().any(|own| own.id == source);
+        column_of(expression).filter(|(source, _)| is_own(*source) || !self.computed_rows.is_computed(*source))
+    }
+}
+
+/// Conditions that hold together, taken apart into their terms.
+pub(crate) struct AnalyzedConditions {
+    /// Those of the statement in their order, and behind them those that follow from one of them.
+    terms: Vec<Term>,
+    /// The conditions as they stand in the tree from then on.
+    in_tree: Vec<BoundExpression>,
+    /// The queries in the terms that are copies of others in the conditions.
+    copies: QueryCopies,
 }
 
 /// The conditions that hold together for a row, and what follows from them. Once they stand, no term changes but for
@@ -94,6 +124,8 @@ pub(crate) struct Terms<'q> {
     /// so that whoever reads the conditions later finds in them what the search for terms changed: `Term::in_tree`.
     /// `pWhere` in `sqliteInt.h`.
     pub(crate) conditions: &'q [BoundExpression],
+    /// The queries in the terms that are copies of others in the conditions.
+    pub(crate) copies: &'q QueryCopies,
     /// Those of the statement in their order, and behind them those that follow from one of them. Of the side of an OR
     /// they are its own ones.
     pub(crate) own: &'q [Term],
@@ -104,8 +136,9 @@ pub(crate) struct Terms<'q> {
 }
 
 impl<'q> Terms<'q> {
-    pub(crate) fn new(context: TermContext<'q>, conditions: &'q [BoundExpression], own: &'q [Term]) -> Terms<'q> {
-        Terms { context, conditions, own, around: None, first_place: 0 }
+    pub(crate) fn new(context: TermContext<'q>, analyzed: &'q AnalyzedConditions) -> Terms<'q> {
+        let AnalyzedConditions { terms, in_tree, copies } = analyzed;
+        Terms { context, conditions: in_tree, copies, own: terms, around: None, first_place: 0 }
     }
 
     /// The terms of one side of an OR that is a term here, with all of these around them.
@@ -127,6 +160,14 @@ impl<'q> Terms<'q> {
     pub(crate) fn get(&self, place: usize) -> Option<&'q Term> {
         let terms = self.outward().find(|terms| terms.first_place <= place)?;
         terms.own.get(place - terms.first_place)
+    }
+
+    /// The place of the condition that the term at a place is one with: of the IN for a term that speaks of a value of
+    /// its row, and else its own one.
+    pub(crate) fn place_of_whole(&self, place: usize) -> Option<usize> {
+        let terms = self.outward().find(|terms| terms.first_place <= place)?;
+        let whole = terms.own.get(place - terms.first_place)?.whole();
+        Some(whole.map_or(place, |whole| terms.first_place + whole))
     }
 
     /// These, then those around them, up to those of the whole statement.
@@ -173,6 +214,9 @@ pub(crate) struct Term {
     pub(crate) is_open_for_blobs: bool,
     /// Whether it compares one pair of values of two rows that are compared as a whole. `TERM_SLICE`.
     pub(crate) is_of_rows: bool,
+    /// Which value of the row in front of an IN it speaks of. The condition is the whole IN all the same, from which one
+    /// such term follows for each value. `u.x.iField`.
+    pub(crate) place_in_row: Option<usize>,
     /// How likely it is, where the statement says so.
     pub(crate) probability: Option<LogEstimate>,
     /// Whether the samples of an index show that it holds for about half of the rows or more. `TERM_HIGHTRUTH`.
@@ -213,9 +257,18 @@ pub(crate) enum Operator {
 }
 
 impl Operator {
+    /// Those that bound a range from one side.
+    pub(crate) const RANGES: [Operator; 4] =
+        [Operator::Less, Operator::LessOrEqual, Operator::Greater, Operator::GreaterOrEqual];
+
     /// Whether it is `=` or `IS`.
     pub(crate) fn is_equality(self) -> bool {
         matches!(self, Operator::Equal | Operator::Is)
+    }
+
+    /// Whether it bounds a range from one side.
+    pub(crate) fn is_range(self) -> bool {
+        Operator::RANGES.contains(&self)
     }
 }
 
@@ -246,6 +299,22 @@ impl Term {
             BoundExpressionKind::Comparison(comparison) => Some(comparison),
             _ => None,
         }
+    }
+
+    /// The query of an IN with one.
+    pub(crate) fn set_query(&self) -> Option<&BoundSubquery> {
+        match &self.expression.kind {
+            BoundExpressionKind::In(membership) => match &membership.set {
+                BoundInSet::Query(query) => Some(query),
+                BoundInSet::List(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The place of the IN, if the term speaks of a value of its row.
+    pub(crate) fn whole(&self) -> Option<usize> {
+        self.place_in_row.and(self.parent)
     }
 
     /// The sources that have to have a row before a search can rest on it.

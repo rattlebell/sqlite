@@ -1,7 +1,33 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { formatPlan } from './plan-lines.mjs';
+import { formatPlan, withReusedSets } from './plan-lines.mjs';
+
+describe('withReusedSets', () =>
+{
+  it('keeps the first lines of each set and of any other query', () =>
+  {
+    const plan = [
+      { id: '1', parent: '0', detail: 'SCALAR SUBQUERY 1' },
+      { id: '2', parent: '1', detail: 'LIST SUBQUERY 2' },
+      { id: '3', parent: '2', detail: 'SCAN u' },
+      { id: '4', parent: '0', detail: 'SCALAR SUBQUERY 1' },
+      { id: '5', parent: '4', detail: 'LIST SUBQUERY 2' },
+      { id: '6', parent: '5', detail: 'SCALAR SUBQUERY 3' },
+      { id: '7', parent: '6', detail: 'SCAN v' },
+      { id: '8', parent: '0', detail: 'REUSE LIST SUBQUERY 2' },
+    ];
+
+    assert.deepEqual(withReusedSets(plan).map(({ id, detail }) => `${id} ${detail}`), [
+      '1 SCALAR SUBQUERY 1',
+      '2 LIST SUBQUERY 2',
+      '3 SCAN u',
+      '4 SCALAR SUBQUERY 1',
+      '5 REUSE LIST SUBQUERY 2',
+      '8 REUSE LIST SUBQUERY 2',
+    ]);
+  });
+});
 
 describe('formatPlan', () =>
 {

@@ -1,0 +1,355 @@
+//! The rows and the plans of statements with queries within their expressions: for a value, in EXISTS, and behind IN,
+//! alone and with columns and functions of the queries around them. The answers are those of sqlite3.
+
+use sqlite_test_support::pages::ENCODINGS;
+use sqlite_vm_tests::support::{integer, Rows, NULL};
+
+use super::support::{joined, FailureStage, PlannedConnection, FAILING};
+
+/// The lines of a query for a value that reads no source.
+const VALUE_ROW: [&str; 2] = ["SCALAR SUBQUERY 1", "  SCAN CONSTANT ROW"];
+
+pub fn run() {
+    for encoding in ENCODINGS {
+        let mut connection = filled(PlannedConnection::in_memory(encoding));
+        check_values(&mut connection);
+        check_existence(&mut connection);
+        check_membership(&mut connection);
+        check_rows_of_values(&mut connection);
+        check_correlated_queries(&mut connection);
+        check_two_levels(&mut connection);
+        check_right_joins(&mut connection);
+        check_functions_around(&mut connection);
+        check_subtypes(&mut connection);
+        check_failures(&mut connection);
+    }
+    check_multiplied_queries();
+}
+
+fn filled(mut connection: PlannedConnection) -> PlannedConnection {
+    connection.create(&[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c TEXT COLLATE NOCASE)",
+        "CREATE TABLE i(k INT, x INT, n INT NOT NULL)",
+        "CREATE INDEX i_k ON i(k, x)",
+        "CREATE TABLE empty(a)",
+        "CREATE TABLE keyed(k INT PRIMARY KEY, x INT) WITHOUT ROWID",
+        "CREATE TABLE quoted(c, g AS (json_quote(c)))",
+        "CREATE INDEX quoted_i ON quoted(json_quote(c))",
+    ]);
+    connection.rows("INSERT INTO quoted VALUES ('x')");
+    connection.rows("INSERT INTO keyed VALUES (1, 5), (2, 6)");
+    connection.rows("INSERT INTO t VALUES (1, 3, 'b'), (2, NULL, 'B'), (5, 1, 'a'), (9, 3, NULL)");
+    connection.rows("INSERT INTO i VALUES (1, 5, 0), (1, 5, 1), (2, NULL, 2), (2, 4, 3), (3, 1, 4), (NULL, 2, 5)");
+    connection
+}
+
+/// Holds a query that gives integers alone to its rows and to its plan.
+fn check(connection: &mut PlannedConnection, query: &str, rows: &[&[i64]], plan: &[&str]) {
+    let rows = rows.iter().map(|row| row.iter().copied().map(integer).collect()).collect();
+    check_rows(connection, query, rows, plan);
+}
+
+/// Holds a query to its rows and to its plan, in which the queries within it count from 1 in the order of their lines.
+fn check_rows(connection: &mut PlannedConnection, query: &str, rows: Rows, plan: &[&str]) {
+    assert_eq!(connection.rows(query), rows, "{}", query);
+    let mut numbers = Vec::new();
+    let lines = connection.plan_of(query).into_iter().map(|line| match line.split_once("SUBQUERY ") {
+        Some((kind, number)) => {
+            let known = numbers.iter().position(|known| *known == number);
+            let place = known.unwrap_or(numbers.len());
+            if known.is_none() {
+                numbers.push(number.to_string());
+            }
+            format!("{}SUBQUERY {}", kind, place + 1)
+        }
+        None => line,
+    });
+    assert_eq!(lines.collect::<Vec<_>>(), plan, "{}", query);
+}
+
+fn check_values(connection: &mut PlannedConnection) {
+    let query = "SELECT (SELECT max(k) FROM i), (SELECT n FROM i ORDER BY n DESC LIMIT 1 OFFSET 1),
+        (SELECT a FROM empty) IS NULL";
+    let plan = [
+        "SCAN CONSTANT ROW",
+        "SCALAR SUBQUERY 1",
+        "  SEARCH i USING COVERING INDEX i_k",
+        "SCALAR SUBQUERY 2",
+        "  SCAN i",
+        "  USE TEMP B-TREE FOR ORDER BY",
+        "SCALAR SUBQUERY 3",
+        "  SCAN empty",
+    ];
+    check(connection, query, &[&[3, 4, 1]], &plan);
+    let plan = ["SEARCH t USING INTEGER PRIMARY KEY (rowid=?)", VALUE_ROW[0], VALUE_ROW[1]];
+    check(connection, "SELECT a FROM t WHERE a = (SELECT 5)", &[&[5]], &plan);
+    // A query that nobody asks for the value of does not run.
+    let query = format!("SELECT iif(a > 9, (SELECT {}), a) FROM t WHERE a > 4", FAILING);
+    let plan = ["SEARCH t USING INTEGER PRIMARY KEY (rowid>?)", VALUE_ROW[0], VALUE_ROW[1]];
+    check(connection, &query, &[&[5], &[9]], &plan);
+    // SQLite keeps the second value of the last row that DISTINCT drops, and so finds 3 != 2.
+    let query = "SELECT (1, 3) != (SELECT DISTINCT 2, 2 FROM i ORDER BY n LIMIT 1 OFFSET 9)";
+    assert_eq!(connection.rows(query), [[NULL]]);
+}
+
+fn check_existence(connection: &mut PlannedConnection) {
+    let query = "SELECT EXISTS (SELECT 1 FROM i WHERE k = 3), NOT EXISTS (SELECT a FROM empty)";
+    let plan = [
+        "SCAN CONSTANT ROW",
+        "SCALAR SUBQUERY 1",
+        "  SEARCH i USING COVERING INDEX i_k (k=?)",
+        "SCALAR SUBQUERY 2",
+        "  SCAN empty",
+    ];
+    check(connection, query, &[&[1, 1]], &plan);
+    // Nobody reads the results.
+    let query = format!("SELECT EXISTS (SELECT {} FROM i)", FAILING);
+    let plan = ["SCAN CONSTANT ROW", "SCALAR SUBQUERY 1", "  SCAN i USING COVERING INDEX i_k"];
+    check(connection, &query, &[&[1]], &plan);
+}
+
+fn check_membership(connection: &mut PlannedConnection) {
+    let query = "SELECT a, b IN (SELECT k FROM i WHERE k > 0), b NOT IN (SELECT a FROM empty) FROM t";
+    let of_null = vec![integer(2), NULL, integer(1)];
+    let of_others = [1, 5, 9].map(|a| vec![integer(a), integer(1), integer(1)]);
+    let [first, third, fourth] = of_others;
+    let plan = [
+        "SCAN t",
+        "LIST SUBQUERY 1",
+        "  SEARCH i USING COVERING INDEX i_k (k>?)",
+        "  CREATE BLOOM FILTER",
+        "LIST SUBQUERY 2",
+        "  SCAN empty",
+        "  CREATE BLOOM FILTER",
+    ];
+    check_rows(connection, query, vec![first, of_null, third, fourth], &plan);
+    // The filter knows the rows as the rule of the comparison has them, and it cannot tell texts by NOCASE.
+    let query = "SELECT n FROM i WHERE x IN (SELECT '5')";
+    let plan = ["SCAN i", "LIST SUBQUERY 1", "  SCAN CONSTANT ROW", "  CREATE BLOOM FILTER"];
+    check(connection, query, &[&[0], &[1]], &plan);
+    let query = "SELECT a FROM t WHERE c IN (SELECT 'B')";
+    check(connection, query, &[&[1], &[2]], &["SCAN t", "LIST SUBQUERY 1", "  SCAN CONSTANT ROW"]);
+
+    // An index or a table that has the rows of the set already serves for it.
+    let query = "SELECT a, b IN (SELECT k FROM i) IS NULL FROM t";
+    check(connection, query, &[&[1, 0], &[2, 1], &[5, 0], &[9, 0]], &["SCAN t", "USING INDEX i_k FOR IN-OPERATOR"]);
+    let query = "SELECT n FROM i WHERE k IN (SELECT a FROM t) ORDER BY n";
+    let plan = [
+        "SEARCH i USING INDEX i_k (k=?)",
+        "USING ROWID SEARCH ON TABLE t FOR IN-OPERATOR",
+        "USE TEMP B-TREE FOR ORDER BY",
+    ];
+    check(connection, query, &[&[0], &[1], &[2], &[3]], &plan);
+    let query = "SELECT a FROM t WHERE a IN (SELECT k FROM i)";
+    let plan = [
+        "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)",
+        "LIST SUBQUERY 1",
+        "  SCAN i USING COVERING INDEX i_k",
+    ];
+    check(connection, query, &[&[1], &[2]], &plan);
+}
+
+fn check_rows_of_values(connection: &mut PlannedConnection) {
+    let query = "SELECT n FROM i WHERE (k, x) IN (SELECT 2, 4)";
+    let plan = ["SEARCH i USING INDEX i_k (k=? AND x=?)", "LIST SUBQUERY 1", "  SCAN CONSTANT ROW"];
+    check(connection, query, &[&[3]], &plan);
+    let query = "SELECT (1, 2) < (SELECT 1, 3), (SELECT 1, 2) IS (1, 2)";
+    let plan = ["SCAN CONSTANT ROW", VALUE_ROW[0], VALUE_ROW[1], "SCALAR SUBQUERY 2", "  SCAN CONSTANT ROW"];
+    check(connection, query, &[&[1, 1]], &plan);
+    // The rows of the set stand in the tree of the table, whose key is shorter than they are.
+    let query = "SELECT (1, 5) IN (SELECT k, x FROM keyed), (1, 6) IN (SELECT k, x FROM keyed)";
+    let of_set = "USING INDEX sqlite_autoindex_keyed_1 FOR IN-OPERATOR";
+    check(connection, query, &[&[1, 0]], &["SCAN CONSTANT ROW", of_set, of_set]);
+}
+
+fn check_correlated_queries(connection: &mut PlannedConnection) {
+    let query = "SELECT a, (SELECT count(*) FROM i WHERE k = t.a) FROM t";
+    let plan = ["SCAN t", "CORRELATED SCALAR SUBQUERY 1", "  SEARCH i USING COVERING INDEX i_k (k=?)"];
+    check(connection, query, &[&[1, 2], &[2, 2], &[5, 0], &[9, 0]], &plan);
+    let query = "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM i WHERE i.k = t.a AND i.x > t.b)";
+    let plan = ["SCAN t", "CORRELATED SCALAR SUBQUERY 1", "  SEARCH i USING COVERING INDEX i_k (k=? AND x>?)"];
+    check(connection, query, &[&[1]], &plan);
+    let query = "SELECT a FROM t WHERE b IN (SELECT k FROM i WHERE n > t.a)";
+    check(connection, query, &[&[1]], &["SCAN t", "CORRELATED LIST SUBQUERY 1", "  SCAN i"]);
+}
+
+fn check_two_levels(connection: &mut PlannedConnection) {
+    let query = "SELECT a, (SELECT (SELECT max(n) FROM i WHERE k = o.k AND n > t.a) FROM i AS o WHERE o.k = t.a) IS NULL
+        FROM t";
+    let plan = [
+        "SCAN t",
+        "CORRELATED SCALAR SUBQUERY 1",
+        "  SEARCH o USING COVERING INDEX i_k (k=?)",
+        "  CORRELATED SCALAR SUBQUERY 2",
+        "    SEARCH i USING INDEX i_k (k=?)",
+    ];
+    check(connection, query, &[&[1, 1], &[2, 0], &[5, 1], &[9, 1]], &plan);
+    let query = "SELECT a, (SELECT count(*) FROM i
+        WHERE EXISTS (SELECT 1 FROM t AS o WHERE o.a = i.k AND o.a < t.a)) FROM t";
+    let plan = [
+        "SCAN t",
+        "CORRELATED SCALAR SUBQUERY 1",
+        "  SCAN i USING COVERING INDEX i_k",
+        "  CORRELATED SCALAR SUBQUERY 2",
+        "    SEARCH o USING INTEGER PRIMARY KEY (rowid=?)",
+    ];
+    check(connection, query, &[&[1, 0], &[2, 2], &[5, 4], &[9, 4]], &plan);
+}
+
+/// The last pass of a RIGHT JOIN goes on with the queries of the loops before it.
+fn check_right_joins(connection: &mut PlannedConnection) {
+    let query = "SELECT t.a IS NULL, i.n FROM t RIGHT JOIN i ON i.k = t.a AND i.n < (SELECT 3) WHERE i.n > (SELECT 1)";
+    let plan = [
+        "SCAN t",
+        "SEARCH i USING INDEX i_k (k=?)",
+        VALUE_ROW[0],
+        VALUE_ROW[1],
+        "SCALAR SUBQUERY 2",
+        "  SCAN CONSTANT ROW",
+        "RIGHT-JOIN i",
+        "  SCAN i",
+        "  REUSE SUBQUERY 2",
+    ];
+    check(connection, query, &[&[0, 2], &[1, 3], &[1, 4], &[1, 5]], &plan);
+    let query = "SELECT t.a IS NULL, i.n FROM t RIGHT JOIN i ON i.k = t.a AND i.x > 4
+        WHERE i.n > (SELECT max(k) - i.n FROM keyed)";
+    let plan = [
+        "SCAN t",
+        "SEARCH i USING INDEX i_k (k=? AND x>?)",
+        "CORRELATED SCALAR SUBQUERY 1",
+        "  SEARCH keyed USING PRIMARY KEY",
+        "RIGHT-JOIN i",
+        "  SCAN i",
+        "  REUSE SUBQUERY 1",
+    ];
+    check(connection, query, &[&[1, 2], &[1, 3], &[1, 4], &[1, 5]], &plan);
+
+    // The query for the first row ends within the last pass, and that for the second one finds its row before it.
+    let rows = "FROM t RIGHT JOIN i ON i.n = t.a WHERE (o.k = 1 AND t.a IS NULL) OR (o.k = 2 AND t.a = 5)";
+    for (asked, answers) in [
+        (format!("(SELECT i.n {})", rows), [0, 5]),
+        (format!("EXISTS (SELECT 1 {})", rows), [1, 1]),
+        (format!("5 IN (SELECT i.n {} LIMIT 1)", rows), [0, 1]),
+    ] {
+        let query = format!("SELECT {} FROM keyed AS o", asked);
+        assert_eq!(connection.rows(&query), answers.map(|answer| [integer(answer)]), "{}", query);
+    }
+}
+
+/// A function over columns of the query around gathers the rows of that one, and one over columns of both its own.
+fn check_functions_around(connection: &mut PlannedConnection) {
+    let one_row = ["SCAN t", "CORRELATED SCALAR SUBQUERY 1", "  SCAN CONSTANT ROW"];
+    check(connection, "SELECT (SELECT sum(t.a)) FROM t", &[&[17]], &one_row);
+    let of_rows = ["SCAN t", "CORRELATED SCALAR SUBQUERY 1", "  SCAN i USING COVERING INDEX i_k"];
+    check(connection, "SELECT (SELECT sum(t.a + i.k) FROM i) FROM t", &[&[14], &[19], &[34], &[54]], &of_rows);
+    let of_groups = [of_rows[0], "USE TEMP B-TREE FOR GROUP BY", of_rows[1], of_rows[2]];
+    let query = "SELECT b IS NULL, (SELECT count(t.a) + count(*) FROM i) FROM t GROUP BY b";
+    check(connection, query, &[&[1, 7], &[0, 7], &[0, 8]], &of_groups);
+    let query = "SELECT sum((SELECT count(*) FROM i WHERE k = t.a)) FROM t";
+    let plan = [of_rows[0], of_rows[1], "  SEARCH i USING COVERING INDEX i_k (k=?)"];
+    check(connection, query, &[&[4]], &plan);
+}
+
+/// The value of a query keeps its subtype only where SQLite does not expect one: from a virtual column, and from a term
+/// of GROUP BY, which it computes for that although an index holds it.
+fn check_subtypes(connection: &mut PlannedConnection) {
+    let is_text = |value: &str| format!("json_array({}) = '[\"\\\"x\\\"\"]'", value);
+    let is_json = |value: &str| format!("json_array({}) = '[\"x\"]'", value);
+    let query = format!("SELECT {}, {} FROM quoted", is_json("(SELECT g)"), is_text("(SELECT json_quote(c))"));
+    let plan = [
+        "SCAN quoted",
+        "CORRELATED SCALAR SUBQUERY 1",
+        "  SCAN CONSTANT ROW",
+        "CORRELATED SCALAR SUBQUERY 2",
+        "  SCAN CONSTANT ROW",
+    ];
+    check(connection, &query, &[&[1, 1]], &plan);
+    for (condition, path) in [
+        (is_json("(SELECT g FROM quoted)"), "  SCAN quoted"),
+        (is_text("(SELECT json_quote(c) FROM quoted)"), "  SCAN quoted USING INDEX quoted_i"),
+        (is_json("(SELECT json_quote(c) FROM quoted GROUP BY 1)"), "  SCAN quoted USING INDEX quoted_i"),
+        (is_json("(SELECT max(g) FROM quoted)"), "  SEARCH quoted"),
+        (is_text("(SELECT max(json_quote(c)) FROM quoted)"), "  SEARCH quoted USING INDEX quoted_i"),
+    ] {
+        check(connection, &format!("SELECT {}", condition), &[&[1]], &["SCAN CONSTANT ROW", VALUE_ROW[0], path]);
+    }
+    // The copy that ORDER BY has of a result asks for the subtype too, so its call is the one of the result.
+    let value = "(SELECT count(DISTINCT b) -> (SELECT '$') AS r FROM t ORDER BY r, 1)";
+    let plan = [
+        "SCAN CONSTANT ROW",
+        VALUE_ROW[0],
+        "  USE TEMP B-TREE FOR count(DISTINCT)",
+        "  SCAN t",
+        "  SCALAR SUBQUERY 2",
+        "    SCAN CONSTANT ROW",
+    ];
+    check(connection, &format!("SELECT json_array({value}) = '[\"2\"]'"), &[&[1]], &plan);
+}
+
+fn check_failures(connection: &mut PlannedConnection) {
+    let failing = [format!("SELECT (SELECT {})", FAILING), format!("SELECT b IN (SELECT {}) FROM t", FAILING)];
+    for query in &failing {
+        assert_eq!(connection.failure(query), (FailureStage::Running, "integer overflow".to_string()), "{}", query);
+    }
+    let faulty = [
+        ("SELECT (SELECT 1, 2)", "sub-select returns 2 columns - expected 1"),
+        ("SELECT 1 IN (SELECT 1, 2)", "sub-select returns 2 columns - expected 1"),
+        ("SELECT a FROM t WHERE (SELECT count(t.a))", "misuse of aggregate: count()"),
+        ("SELECT (SELECT v FROM t)", "no such column: v"),
+    ];
+    for (query, message) in faulty {
+        assert_eq!(connection.failure(query), (FailureStage::Preparing, message.to_string()), "{}", query);
+    }
+}
+
+/// Each term of ORDER BY that names a result runs the query in it once more, and with it those within that one, so that
+/// a short statement could ask for a program without end.
+fn check_multiplied_queries() {
+    let connection = &mut filled(PlannedConnection::in_memory(ENCODINGS[0]));
+    let too_large = (
+        FailureStage::Preparing,
+        "statement is too large: it uses more than 1000000 expressions".to_string(),
+    );
+    let named = |levels: usize| {
+        let (open, close) = ("SELECT (".repeat(levels), ") AS x FROM i WHERE n = 1 ORDER BY x, x, x, x".repeat(levels));
+        format!("{}SELECT 5{}", open, close)
+    };
+    assert_eq!(connection.rows(&named(3)), [[integer(5)]]);
+    assert_eq!(connection.failure(&named(12)), too_large);
+
+    let sum = joined(1_000, "+", |_| "1".to_string());
+    let ones = |count: usize| vec!["1"; count].join(", ");
+    let sorted = |count: usize| format!("SELECT (SELECT {}) ORDER BY {}", sum, ones(count));
+    assert_eq!(connection.rows(&sorted(3)), [[integer(1_000)]]);
+    assert_eq!(connection.failure(&sorted(2_000)), too_large);
+    // The copies of this result for all terms would fill the memory.
+    let copied = |count: usize| format!("SELECT (SELECT 1) IN ({}) ORDER BY {}", ones(200_000), ones(count));
+    assert_eq!(connection.rows(&copied(2)), [[integer(1)]]);
+    assert_eq!(connection.failure(&copied(2_000)), too_large);
+    // The search takes the first value of each row alone, and the terms of ORDER BY get what is left out.
+    let left_out = |count: usize| {
+        let order = vec!["2"; count].join(", ");
+        format!("SELECT a FROM t WHERE (a, b) IN (SELECT 5, 1 IN ({}) FROM i ORDER BY {})", ones(200_000), order)
+    };
+    assert_eq!(connection.rows(&left_out(2)), [[integer(5)]]);
+    assert_eq!(connection.failure(&left_out(2_000)), too_large);
+    // With DISTINCT the terms read the results, so none of them counts.
+    let distinct = format!("SELECT DISTINCT 1 IN ({}), n FROM i ORDER BY {}", ones(1_000), ones(1_002));
+    assert_eq!(connection.rows(&format!("SELECT a FROM t WHERE (a, b) IN ({})", distinct)), [[integer(1)]]);
+    // Each of these searches is below the bound, and all of them together would fill the memory.
+    let order = vec!["2"; 900].join(", ");
+    let set = format!("SELECT 5, count(*) IN ({}) FROM i ORDER BY {}", ones(1_000), order);
+    let tables: Vec<String> = (0..60).map(|place| format!("t AS t{}", place)).collect();
+    let searches = joined(60, "AND", |place| format!("(t{}.a, t{}.b) IN ({})", place, place, set));
+    let searched = format!("SELECT 1 FROM {} WHERE {}", tables.join(", "), searches);
+    assert_eq!(connection.failure(&searched), too_large);
+
+    // Each level doubles the calls of a function over the rows of the outermost query.
+    let gathered = |levels: usize| {
+        let (open, close) = ("(SELECT ".repeat(levels), " AS x ORDER BY x)".repeat(levels));
+        format!("SELECT {}sum(a + (SELECT 1)){} FROM t", open, close)
+    };
+    assert_eq!(connection.rows(&gathered(5)), [[integer(21)]]);
+    let too_many = (FailureStage::Preparing, "more than 2000 aggregate terms".to_string());
+    assert_eq!(connection.failure(&gathered(20)), too_many);
+}

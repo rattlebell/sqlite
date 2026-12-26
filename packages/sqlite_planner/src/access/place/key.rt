@@ -2,11 +2,16 @@
 
 //! What a seek in a tree goes by. `codeAllEqualityTerms` in `wherecode.c`.
 
-use rattlebell__sqlite_schema::{BoundExpression, BoundExpressionKind, BoundInSet, BoundSelect};
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{
+    BoundExpression, BoundExpressionKind, BoundInSet, BoundSelect, BoundSubquery, Numbering,
+};
 use rattlebell__sqlite_vm::Affinity;
 
 use crate::access::candidates::tree::{SearchedTree, TreeChoice, TreeColumn};
 use crate::access::candidates::Bound;
+use crate::access::place::key_set::with_results;
 use crate::access::place::settled::SettledTerms;
 use crate::access::place::ChosenLoop;
 use crate::access::terms::scan::rule_of;
@@ -14,10 +19,14 @@ use crate::access::terms::{Operator, Term};
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::affinity::compared_affinity;
 use crate::expression::computed_row::ExpressionPlace;
+use crate::expression::definition::values_of_row;
 use crate::plan::loops::{KeyBound, KeyValue};
 
 /// What the first columns of a tree are equal to.
 pub(crate) type PlacedValues = Vec<KeyValue<BoundSelect>>;
+
+/// Which value of a search a term gives, by its position among them, and the place of the term.
+type PlacedTerm = (usize, usize);
 
 /// The key that a loop looks for.
 pub(crate) struct PlacedKey {
@@ -34,9 +43,10 @@ impl ChosenLoop<'_> {
         &self,
         tree: &SearchedTree<'_>,
         settled: &mut SettledTerms<'_>,
+        numbering: &mut Numbering,
     ) -> Result<PlacedKey, PlanError> {
         let way = self.way;
-        let values = self.place_equalities(tree.columns.iter().skip(way.skipped_count), settled)?;
+        let values = self.place_equalities(tree.columns.iter().skip(way.skipped_count), settled, numbering)?;
         // The two bounds of a pattern come together.
         let is_of_pattern = match way.lower {
             Some(bound) => settled.term(bound.term)?.is_pattern_bound,
@@ -62,12 +72,20 @@ impl ChosenLoop<'_> {
         &self,
         columns: impl Iterator<Item = &'t TreeColumn<'c>>,
         settled: &mut SettledTerms<'_>,
+        numbering: &mut Numbering,
     ) -> Result<PlacedValues, PlanError> {
         let way = self.way;
-        let mut values = Vec::with_capacity(way.equalities.len());
-        for (column, place) in columns.zip(way.equalities.iter().copied()) {
+        let equalities: Vec<PlacedTerm> = way.equalities.iter().copied().enumerate().collect();
+        let mut values = Vec::with_capacity(equalities.len());
+        for (column, (position, place)) in columns.zip(equalities.iter().copied()) {
             let term = settled.term(place)?;
-            values.push(self.value_of(term, column)?);
+            // An index can have the same column twice, for which one loop over the list does.
+            let first = way.equalities.iter().position(|equality| *equality == place).unwrap_or(position);
+            values.push(match (term.set_query(), term.operator()) {
+                (Some(_), _) => self.value_of_query((position, place), &equalities, settled, numbering)?,
+                (None, Some(Operator::In)) if first < position => KeyValue::OfRow { list: first, column: 0 },
+                (None, _) => self.value_of(term, column)?,
+            });
             if way.sees_to(term) {
                 settled.settle(place);
             }
@@ -90,9 +108,10 @@ impl ChosenLoop<'_> {
             Ok((self.outer.read_entries_at(value, expression_place)?, affinity_of(column, value)))
         };
         let is_strict = matches!(term.operator(), Some(Operator::Less | Operator::Greater));
-        if let BoundExpressionKind::Row(values) = &comparison.right.kind {
+        if comparison.right.value_count() > 1 {
             // The first values alone do not tell which rows are left out, so the comparison is checked too.
             let columns = if is_of_rowids { 1 } else { columns };
+            let values = values_of_row(&comparison.right);
             let values = values.iter().zip(key).take(columns).map(bounded).collect::<Result<_, PlanError>>()?;
             return Ok(KeyBound { values, is_strict: false, is_null: false });
         }
@@ -102,7 +121,45 @@ impl ChosenLoop<'_> {
         Ok(KeyBound { values, is_strict, is_null })
     }
 
-    /// What a term makes a column equal to.
+    /// What a value of the search takes from the rows of its term, an IN over a query. Whichever of the terms
+    /// `searched` that speak of the same IN stands first goes through the rows for all of them. `codeINTerm`.
+    fn value_of_query(
+        &self,
+        (position, place): PlacedTerm,
+        searched: &[PlacedTerm],
+        settled: &SettledTerms<'_>,
+        numbering: &mut Numbering,
+    ) -> Result<KeyValue<BoundSelect>, PlanError> {
+        let whole_of = |place| Ok::<_, PlanError>(settled.term(place)?.whole().unwrap_or(place));
+        let whole = whole_of(place)?;
+        let mut of_whole = Vec::new();
+        for (list, other) in searched.iter().copied() {
+            if whole_of(other)? == whole {
+                of_whole.push((list, settled.term(other)?.place_in_row.unwrap_or(0)));
+            }
+        }
+        let (first, _) = *of_whole.first().ok_or(PlanErrorKind::Inconsistent)?;
+        if first != position {
+            let column = match settled.term(place)?.place_in_row {
+                Some(_) => of_whole.iter().position(|(list, _)| *list == position),
+                None => Some(0),
+            };
+            return Ok(KeyValue::OfRow { list: first, column: column.ok_or(PlanErrorKind::Inconsistent)? });
+        }
+        let read = self.outer.read_entries(&settled.term(place)?.expression)?;
+        let BoundExpressionKind::In(membership) = &read.kind else { return Err(PlanErrorKind::Inconsistent.into()) };
+        let BoundInSet::Query(set) = &membership.set else { return Err(PlanErrorKind::Inconsistent.into()) };
+        if membership.rules.len() == 1 {
+            return Ok(KeyValue::EachRow { set: Arc::clone(set), rules: membership.rules.clone() });
+        }
+        let places: Vec<usize> = of_whole.iter().map(|(_, place)| *place).collect();
+        let rules = places.iter().map(|place| membership.rules.get(*place).cloned());
+        let rules = rules.collect::<Option<_>>().ok_or(PlanErrorKind::Inconsistent)?;
+        let query = with_results(&set.query, &places, numbering)?;
+        Ok(KeyValue::EachRow { set: Arc::new(BoundSubquery { query, is_correlated: set.is_correlated }), rules })
+    }
+
+    /// What any other term makes a column equal to.
     fn value_of(&self, term: &Term, column: &TreeColumn<'_>) -> Result<KeyValue<BoundSelect>, PlanError> {
         let of_comparison = || {
             let value = &term.comparison().ok_or(PlanErrorKind::Inconsistent)?.right;

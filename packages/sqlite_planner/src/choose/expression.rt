@@ -1,28 +1,184 @@
 #![dialect(Rust)]
 
-use rattlebell__sqlite_schema::BoundExpression;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{
+    BoundExpression, BoundExpressionKind, BoundInSet, BoundSubquery, QueryId, TreePart,
+};
 
 use crate::choose::Chooser;
 use crate::depth::check_depth;
-use crate::error::{PlanError, PlanErrorKind};
-use crate::expression::mapping::with_queries;
+use crate::error::PlanError;
+use crate::expression::computed_row::{places_of_operands, ExpressionPlace};
+use crate::expression::inner_query::{copies_first_operand, number_of, QueryCopies};
+use crate::expression::mapping::{map_parts_with, Mapped};
+use crate::plan::select::{SelectBody, SelectPlan};
 use crate::plan::statement::PlannedExpression;
+
+/// Queries within expressions that have a plan already, by their numbers.
+#[derive(Default)]
+pub(crate) struct PlannedQueries {
+    /// Those that stand for a value, each as the expression that it is.
+    values: BTreeMap<QueryId, PlannedExpression>,
+    /// Those behind an IN whose rows the program gathers.
+    sets: BTreeMap<QueryId, Arc<BoundSubquery<SelectPlan>>>,
+    /// The numbers of both, in the order they were taken in.
+    order: Vec<QueryId>,
+}
+
+impl PlannedQueries {
+    /// Takes in the queries right in an expression and those in its operands, with the plans that they have in it,
+    /// without those of which the program has copies alone.
+    pub(crate) fn take_in(&mut self, expression: &BoundExpression, planned: &PlannedExpression) {
+        // The expression with plans has the same parts in the same order.
+        let mut open = vec![(expression, planned)];
+        while let Some((part, planned)) = open.pop() {
+            match (&part.kind, &planned.kind) {
+                (BoundExpressionKind::Exists(query) | BoundExpressionKind::Subquery(query), _) => {
+                    if let Some(number) = number_of(query).filter(|number| !self.values.contains_key(number)) {
+                        self.values.insert(number, planned.clone());
+                        self.order.push(number);
+                    }
+                }
+                (BoundExpressionKind::In(part), BoundExpressionKind::In(planned)) => {
+                    if let (BoundInSet::Query(query), BoundInSet::Query(planned)) = (&part.set, &planned.set) {
+                        self.take_in_set(query, planned);
+                    }
+                }
+                _ => {}
+            }
+            let copied_count = usize::from(copies_first_operand(part));
+            open.extend(part.operands().into_iter().zip(planned.operands()).skip(copied_count));
+        }
+    }
+
+    /// Takes in the query behind an IN. One whose rows stand somewhere is looked for anew at each place, and one that
+    /// reads the rows around it is planned and gathered anew there. `sqlite3CodeRhsOfIN` in `expr.c`.
+    pub(crate) fn take_in_set(&mut self, query: &BoundSubquery, planned: &Arc<BoundSubquery<SelectPlan>>) {
+        if planned.is_correlated || matches!(planned.query.body, SelectBody::Stored(_)) {
+            return;
+        }
+        if let Some(number) = number_of(query).filter(|number| !self.sets.contains_key(number)) {
+            self.sets.insert(number, Arc::clone(planned));
+            self.order.push(number);
+        }
+    }
+
+    /// Takes in the copies of those that are taken in, with the same plans, so that the program does not have them once
+    /// more: a copy that SQLite makes of a query it wrote names the subroutine of that one. `exprDup` in `expr.c`.
+    pub(crate) fn take_in_copies(&mut self, copies: &QueryCopies) {
+        for (copy, source) in copies {
+            if let Some(value) = self.values.get(source).cloned() {
+                self.values.insert(*copy, value);
+            } else if let Some(set) = self.sets.get(source).cloned() {
+                self.sets.insert(*copy, set);
+            } else {
+                continue;
+            }
+            self.order.push(*copy);
+        }
+    }
+
+    /// How many are taken in.
+    pub(crate) fn count(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Parts with all but the first `count` that were taken in.
+    pub(crate) fn part_behind(&mut self, count: usize) {
+        for number in self.order.drain(count.min(self.order.len())..) {
+            self.values.remove(&number);
+            self.sets.remove(&number);
+        }
+    }
+
+    pub(crate) fn set(&self, query: &BoundSubquery) -> Option<&Arc<BoundSubquery<SelectPlan>>> {
+        self.sets.get(&number_of(query)?)
+    }
+
+    fn value(&self, expression: &BoundExpression) -> Option<&PlannedExpression> {
+        let (BoundExpressionKind::Exists(query) | BoundExpressionKind::Subquery(query)) = &expression.kind else {
+            return None;
+        };
+        self.values.get(&number_of(query)?)
+    }
+}
+
+/// The way through an expression while its queries are planned.
+struct QueriesOfExpression<'c, 'a> {
+    chooser: &'c mut Chooser<'a>,
+    part_count: usize,
+    has_query: bool,
+}
 
 impl Chooser<'_> {
     /// The expression with a plan for each query in it.
     pub(crate) fn expression(&mut self, expression: &BoundExpression) -> Result<PlannedExpression, PlanError> {
-        check_depth(expression)?;
-        let planned =
-            with_queries(expression, |_| Err(PlanErrorKind::Unsupported("a query within an expression").into()))?;
+        self.expression_at(expression, ExpressionPlace::VALUE)
+    }
+
+    /// The same for an expression that stands at `place`.
+    pub(crate) fn expression_at(
+        &mut self,
+        expression: &BoundExpression,
+        place: ExpressionPlace,
+    ) -> Result<PlannedExpression, PlanError> {
+        self.expression_over((expression, place), &PlannedQueries::default())
+    }
+
+    /// The same where some of the queries have a plan already.
+    pub(crate) fn expression_over(
+        &mut self,
+        (expression, place): (&BoundExpression, ExpressionPlace),
+        known: &PlannedQueries,
+    ) -> Result<PlannedExpression, PlanError> {
+        // The way down from the outermost expression goes through all queries.
+        if !self.inner_queries.is_in_one {
+            check_depth(TreePart::Expression(expression))?;
+        }
+        let mut way = QueriesOfExpression { chooser: self, part_count: 0, has_query: false };
+        let planned = map_parts_with(
+            (expression, place),
+            &mut way,
+            |way, part, place| {
+                way.part_count += 1;
+                match known.value(part) {
+                    Some(value) => Mapped::Replaced(value.clone()),
+                    None => Mapped::Kept(places_of_operands(part, place)),
+                }
+            },
+            |way, (part, place), subquery| {
+                way.has_query = true;
+                match known.set(subquery) {
+                    Some(set) => Ok((**set).clone()),
+                    None => way.chooser.subquery(part, subquery, place.needs_subtype),
+                }
+            },
+        )?;
+        let QueriesOfExpression { part_count, has_query, .. } = way;
+        if has_query {
+            // ORDER BY has a copy of such a result for each time that it names it.
+            self.charge(part_count)?;
+        }
         self.program_notes.note_columns(&planned);
         Ok(planned)
     }
 
-    /// The same for each expression of a list.
+    /// The expressions of a list, each with a plan for each query in it.
     pub(crate) fn expressions<'e>(
         &mut self,
         expressions: impl IntoIterator<Item = &'e BoundExpression>,
     ) -> Result<Vec<PlannedExpression>, PlanError> {
-        expressions.into_iter().map(|expression| self.expression(expression)).collect()
+        self.expressions_at(expressions, ExpressionPlace::VALUE)
+    }
+
+    /// The same for expressions that each stand at `place`.
+    pub(crate) fn expressions_at<'e>(
+        &mut self,
+        expressions: impl IntoIterator<Item = &'e BoundExpression>,
+        place: ExpressionPlace,
+    ) -> Result<Vec<PlannedExpression>, PlanError> {
+        expressions.into_iter().map(|expression| self.expression_at(expression, place)).collect()
     }
 }

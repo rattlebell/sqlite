@@ -1,0 +1,120 @@
+#![dialect(Rust)]
+
+//! The queries within expressions. `sqlite3CodeSubselect` and `sqlite3CodeRhsOfIN` in `expr.c`.
+
+mod planned_loops;
+mod stored_set;
+
+use rattlebell__sqlite_schema::{
+    BoundExpression, BoundExpressionKind, BoundIn, BoundSelect, BoundSubquery, ComparisonRule, TreePart,
+};
+
+use crate::choose::select::WantedRows;
+use crate::choose::subquery::stored_set::{stored_set, SetPurpose};
+use crate::choose::Chooser;
+use crate::depth::check_depth;
+use crate::error::{refuse_if, PlanError, PlanErrorKind};
+use crate::expression::allowance::Allowance;
+use crate::expression::definition::is_binary;
+use crate::plan::loops::FEWEST_FILTER_BYTES;
+use crate::plan::select::{QueryName, SelectBody, SelectPlan};
+
+/// How many parts below a query its plan goes past in the time that it takes to choose for one.
+const PASSED_PARTS: usize = 100;
+
+/// What is known of the queries within expressions while a statement is planned.
+pub(crate) struct InnerQueries {
+    /// Whether the statement takes such queries. A change does not yet.
+    pub(crate) are_planned: bool,
+    /// Whether what is planned right now stands in one.
+    pub(crate) is_in_one: bool,
+    /// Of the expressions that are chosen for in them and right around them, with those that ORDER BY computes anew. A
+    /// loop and the condition behind it each hold a query of WHERE, and so does each side of an OR, so that queries in
+    /// each other multiply.
+    expressions: Allowance,
+}
+
+impl Default for InnerQueries {
+    fn default() -> InnerQueries {
+        InnerQueries { are_planned: false, is_in_one: false, expressions: Allowance::of_expressions() }
+    }
+}
+
+impl Chooser<'_> {
+    /// How the query of `part`, which gives its rows to that expression alone, gives them. A function around a value of
+    /// it can ask for the subtype of that.
+    pub(crate) fn subquery(
+        &mut self,
+        part: &BoundExpression,
+        subquery: &BoundSubquery,
+        needs_subtype: bool,
+    ) -> Result<BoundSubquery<SelectPlan>, PlanError> {
+        let wanted = match &part.kind {
+            BoundExpressionKind::Exists(_) => WantedRows::Any,
+            BoundExpressionKind::Subquery(_) => WantedRows::First { needs_subtype },
+            BoundExpressionKind::In(membership) => {
+                let BoundIn { rules, .. } = &**membership;
+                return self.set(subquery, rules, SetPurpose::Membership);
+            }
+            _ => return Err(PlanErrorKind::Inconsistent.into()),
+        };
+        self.inner_query(subquery, wanted)
+    }
+
+    /// How the rows of a set are there for its IN.
+    fn set(
+        &mut self,
+        set: &BoundSubquery,
+        rules: &[ComparisonRule],
+        purpose: SetPurpose,
+    ) -> Result<BoundSubquery<SelectPlan>, PlanError> {
+        let Some(stored) = stored_set(set, rules, purpose) else {
+            let mut planned = self.inner_query(set, WantedRows::All)?;
+            planned.query.filter_byte_count = can_ask_filter(&planned, rules).then_some(FEWEST_FILTER_BYTES);
+            return Ok(planned);
+        };
+        refuse_if(!self.inner_queries.are_planned, "a query within an expression")?;
+        let name = QueryName { shown: self.numbering.next_query()?, own: self.numbering.next_query()? };
+        let query = SelectPlan::of_rows(name, SelectBody::Stored(stored));
+        Ok(BoundSubquery { query, is_correlated: false })
+    }
+
+    fn inner_query(
+        &mut self,
+        subquery: &BoundSubquery,
+        wanted: WantedRows,
+    ) -> Result<BoundSubquery<SelectPlan>, PlanError> {
+        let BoundSubquery { query, is_correlated } = subquery;
+        refuse_if(!self.inner_queries.are_planned, "a query within an expression")?;
+        self.count_parts(query)?;
+        let is_inside = std::mem::replace(&mut self.inner_queries.is_in_one, true);
+        if !is_inside {
+            check_depth(TreePart::Query(query))?;
+        }
+        let planned = self.select(query, wanted);
+        self.inner_queries.is_in_one = is_inside;
+        Ok(BoundSubquery { query: planned?, is_correlated: *is_correlated })
+    }
+
+    /// Counts what a query is chosen for with.
+    fn count_parts(&mut self, query: &BoundSelect) -> Result<(), PlanError> {
+        let own = query.parts().into_iter().map(|part| match part {
+            TreePart::Expression(expression) => expression.expressions_outside_queries().count(),
+            TreePart::Query(_) => 0,
+        });
+        self.charge(own.sum::<usize>().saturating_add(query.descent().count() / PASSED_PARTS).saturating_add(1))
+    }
+
+    /// Counts expressions that are chosen for.
+    pub(crate) fn charge(&mut self, count: usize) -> Result<(), PlanError> {
+        self.inner_queries.expressions.take(count)
+    }
+}
+
+/// Whether a Bloom filter can have the rows of a set, which compare by `rules`. It tells texts apart by their bytes, a
+/// set that is gathered for each row is not worth one, and a sorter gives its rows past it. `sqlite3CodeRhsOfIN`,
+/// `selectInnerLoop` in `select.c`.
+fn can_ask_filter(set: &BoundSubquery<SelectPlan>, rules: &[ComparisonRule]) -> bool {
+    let is_sorted = matches!(&set.query.body, SelectBody::Core(core) if !core.sorted_by.is_empty());
+    !set.is_correlated && !is_sorted && rules.iter().all(|rule| is_binary(&rule.collation.name))
+}

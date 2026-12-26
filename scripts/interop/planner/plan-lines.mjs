@@ -2,6 +2,35 @@
 
 const numberPattern = /\b(SUBQUERY |subquery-|join-)(\d+)/gu;
 
+// The plan where each query behind an IN that has its lines a second time is said to be used again.
+export const withReusedSets = (plan) =>
+{
+  const seenNumbers = new Set();
+  const leftOut = new Set();
+
+  return plan.flatMap((line) =>
+  {
+    const { id, parent, detail } = line;
+    const number = /^LIST SUBQUERY (\d+)$/u.exec(detail)?.[1];
+    const isSeen = seenNumbers.has(number);
+
+    if (leftOut.has(parent) || isSeen)
+    {
+      const isWithin = leftOut.has(parent);
+      leftOut.add(id);
+
+      return isWithin ? [] : [{ ...line, detail: `REUSE ${detail}` }];
+    }
+
+    if (number !== undefined)
+    {
+      seenNumbers.add(number);
+    }
+
+    return [line];
+  });
+};
+
 // The lines of a plan as a reader wants to see them, each indented below the one it belongs to. The numbers of the
 // queries count how often SQLite made a query object, copies among them, so they are given anew by first appearance.
 export const formatPlan = (plan) =>
