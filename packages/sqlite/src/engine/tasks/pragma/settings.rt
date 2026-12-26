@@ -1,0 +1,313 @@
+#![dialect(Rust)]
+
+//! The PRAGMAs that read or set how the connection and its databases work. Each is a branch of `sqlite3Pragma` in
+//! `pragma.c`, whose silence over a value without a sense it keeps.
+
+use rattlebell__sqlite_btree::SecureDelete;
+use rattlebell__sqlite_format::{leading_integer, AutoVacuum, DatabaseHeader, PageGeometry, PageSize, TextEncoding};
+use rattlebell__sqlite_pager::CacheLimit;
+use rattlebell__sqlite_vm::{CallError, DatabaseId, HeaderField, TemporaryStorage, VmError};
+
+use crate::core::pragma_values::{
+    parse_auto_vacuum, parse_boolean, parse_encoding, parse_locking_mode, parse_synchronous, parse_temporary_store,
+    parse_wide_integer,
+};
+use crate::engine::own_programs::field_change_program;
+use crate::engine::schemas::SchemaReading;
+use crate::engine::state::CompileFailure;
+use crate::engine::tasks::pragma::{one, PragmaCall};
+use crate::engine::tasks::{Rows, TaskContext};
+use crate::settings::{DatabasePlace, LARGEST_PAGE_COUNT};
+
+/// The bytes that a page takes in the cache of SQLite beside its own: `szExtra` of `sqlite3PcacheOpen` in `pcache.c`,
+/// which the answer of `PRAGMA cache_spill` shows.
+const BYTES_BESIDE_PAGE: usize = 136;
+
+/// `PRAGMA cache_size`
+pub(crate) fn cache_size(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let Some(value) = call.text() else {
+        return Ok(one(match context.settings_of(call.database())?.cache_limit {
+            CacheLimit::Pages(pages) => pages as i64,
+            CacheLimit::Bytes(bytes) => -(bytes.div_ceil(1024) as i64),
+        }));
+    };
+    let limit = cache_limit_of(leading_integer(value.as_bytes()).unwrap_or(0));
+    context.change_settings(call.database(), |settings| settings.cache_limit = limit)?;
+    Ok(Vec::new())
+}
+
+/// What a number of `PRAGMA cache_size` says: so many pages, or, below 0, so many KiB.
+pub(crate) fn cache_limit_of(size: i32) -> CacheLimit {
+    let count = size.unsigned_abs() as usize;
+    if size < 0 { CacheLimit::Bytes(count.saturating_mul(1024)) } else { CacheLimit::Pages(count) }
+}
+
+/// `PRAGMA cache_spill`, whose number is that of one database and whose switch that of all.
+pub(crate) fn cache_spill(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let database = call.database();
+    let Some(value) = call.text() else {
+        let settings = context.settings_of(database)?;
+        if !settings.spills {
+            return Ok(one(0));
+        }
+        let page_size = context.runner.machine.reader(database)?.header()?.map(|header| header.geometry);
+        let geometry = match page_size {
+            Some(geometry) => geometry,
+            None => context.runner.machine.new_database(database)?.geometry,
+        };
+        let pages = |limit| match limit {
+            CacheLimit::Pages(pages) => pages,
+            CacheLimit::Bytes(bytes) => bytes / (geometry.page_size() + BYTES_BESIDE_PAGE),
+        };
+        return Ok(one(pages(settings.cache_limit).max(pages(settings.spill_limit)) as i64));
+    };
+    let size = leading_integer(value.as_bytes());
+    // The number 0 leaves the size as it is.
+    if let Some(size) = size.filter(|size| *size != 0) {
+        context.change_settings(database, |settings| settings.spill_limit = cache_limit_of(size))?;
+    }
+    let spills = parse_boolean(&value, size != Some(0));
+    context.change_all_settings(|settings| settings.spills = spills)?;
+    Ok(Vec::new())
+}
+
+/// `PRAGMA synchronous`, which means nothing for the temporary database.
+pub(crate) fn synchronous(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let (database, is_temporary) = (call.database(), call.database() == DatabaseId::TEMPORARY);
+    let Some(value) = call.text() else {
+        return Ok(one(if is_temporary { 0 } else { context.settings_of(database)?.synchronous }));
+    };
+    if context.runner.machine.is_in_transaction() {
+        return Err(refuse("Safety level may not be changed inside a transaction"));
+    }
+    if !is_temporary {
+        context.change_settings(database, |settings| settings.synchronous = parse_synchronous(&value))?;
+    }
+    Ok(Vec::new())
+}
+
+/// `PRAGMA secure_delete`
+pub(crate) fn secure_delete(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    if let Some(value) = call.text() {
+        let secure_delete = if value.eq_ignore_ascii_case("fast") {
+            SecureDelete::Fast
+        } else if parse_boolean(&value, false) {
+            SecureDelete::On
+        } else {
+            SecureDelete::Off
+        };
+        match call.database {
+            Some(database) => context.change_settings(database, |settings| settings.secure_delete = secure_delete)?,
+            None => context.change_all_settings(|settings| settings.secure_delete = secure_delete)?,
+        }
+    }
+    Ok(one(match context.settings_of(call.database())?.secure_delete {
+        SecureDelete::Off => 0,
+        SecureDelete::On => 1,
+        SecureDelete::Fast => 2,
+    }))
+}
+
+/// `PRAGMA max_page_count`, which is never below the pages that are there.
+pub(crate) fn max_page_count(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let database = call.database();
+    context.hold(database)?;
+    let number = call.text().map(|value| parse_wide_integer(&value)).filter(|value| value.is_whole);
+    let count = number.map_or(0, |value| value.number.clamp(0, i64::from(LARGEST_PAGE_COUNT)) as u32);
+    if count > 0 {
+        let page_count = context.runner.machine.reader(database)?.page_count();
+        context.change_settings(database, |settings| settings.max_page_count = count.max(page_count))?;
+    }
+    Ok(one(context.settings_of(database)?.max_page_count))
+}
+
+/// `PRAGMA journal_size_limit`, of which a value without a number says 0.
+pub(crate) fn journal_size_limit(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let database = call.database();
+    if let Some(value) = call.text() {
+        let limit = u64::try_from(parse_wide_integer(&value).number).ok();
+        context.change_settings(database, |settings| settings.journal_size_limit = limit)?;
+    }
+    let limit = context.settings_of(database)?.journal_size_limit;
+    Ok(one(limit.map_or(-1, |limit| i64::try_from(limit).unwrap_or(i64::MAX))))
+}
+
+/// `PRAGMA locking_mode`. A database that nobody else can open is always locked.
+pub(crate) fn locking_mode(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let keeps_lock = call.text().and_then(|value| parse_locking_mode(&value));
+    let is_kept = match (call.database, keeps_lock) {
+        (None, None) => context.databases.defaults.keeps_lock,
+        (named, keeps_lock) => {
+            if let Some(keeps_lock) = keeps_lock {
+                match named {
+                    Some(database) => context.change_settings(database, |settings| settings.keeps_lock = keeps_lock)?,
+                    None => context.change_all_settings(|settings| settings.keeps_lock = keeps_lock)?,
+                }
+            }
+            let connected = context.databases.get(call.database()).ok_or(VmError::UnknownDatabase)?;
+            connected.settings.keeps_lock || !matches!(connected.place, DatabasePlace::File { .. })
+        }
+    };
+    Ok(one(if is_kept { "exclusive" } else { "normal" }))
+}
+
+/// `PRAGMA page_size`. Without a value the planner makes a program of it, which virtual tables run too.
+pub(crate) fn page_size(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let number = call.text().and_then(|value| leading_integer(value.as_bytes()));
+    let page_size = number.and_then(|size| u32::try_from(size).ok()).and_then(|size| PageSize::new(size).ok());
+    if let Some(page_size) = page_size {
+        context.runner.machine.change_new_database(call.database(), |new| {
+            if let Ok(geometry) = PageGeometry::new(page_size, new.geometry.reserved()) {
+                new.geometry = geometry;
+            }
+        })?;
+    }
+    Ok(Vec::new())
+}
+
+/// `PRAGMA auto_vacuum`. A database with pages changes between the two modes that have a pointer map alone.
+pub(crate) fn auto_vacuum(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let database = call.database();
+    let header = context.runner.machine.reader(database)?.header()?;
+    let Some(value) = call.text() else {
+        let mode = match &header {
+            Some(header) => auto_vacuum_of(header),
+            None => context.runner.machine.new_database(database)?.auto_vacuum,
+        };
+        return Ok(one(match mode {
+            AutoVacuum::Off => 0,
+            AutoVacuum::Full => 1,
+            AutoVacuum::Incremental => 2,
+        }));
+    };
+    let mode = parse_auto_vacuum(&value);
+    context.runner.machine.change_new_database(database, |new| new.auto_vacuum = mode)?;
+    // One without pages gets the mode with its first page, which a write now would give an encoding too.
+    let has_map = header.is_some_and(|header| auto_vacuum_of(&header) != AutoVacuum::Off);
+    if mode != AutoVacuum::Off && has_map {
+        let is_incremental = i32::from(mode == AutoVacuum::Incremental);
+        let field = HeaderField::IncrementalVacuum;
+        context.run_program(|encoding| field_change_program(encoding, database, field, is_incremental))?;
+    }
+    Ok(Vec::new())
+}
+
+fn auto_vacuum_of(header: &DatabaseHeader) -> AutoVacuum {
+    match (header.fields.tree.largest_root, header.fields.caller.is_incremental_vacuum) {
+        (None, _) => AutoVacuum::Off,
+        (Some(_), false) => AutoVacuum::Full,
+        (Some(_), true) => AutoVacuum::Incremental,
+    }
+}
+
+/// Knows the encoding of the main database before a task writes the temporary one, whose first page takes it.
+pub(crate) fn settle_encoding(database: DatabaseId, context: &mut TaskContext<'_>) -> Result<(), CompileFailure> {
+    if database == DatabaseId::TEMPORARY {
+        context.compiler.schemas().read_outdated([DatabaseId::MAIN], &mut context.runner)?;
+    }
+    Ok(())
+}
+
+/// `PRAGMA encoding`, which sets that of a new database until something is known of the main one.
+pub(crate) fn encoding(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let Some(value) = call.text() else {
+        return Ok(one(match context.state().encoding {
+            TextEncoding::Utf8 => "UTF-8",
+            TextEncoding::Utf16Le => "UTF-16le",
+            TextEncoding::Utf16Be => "UTF-16be",
+        }));
+    };
+    let schemas = context.compiler.schemas();
+    if !schemas.is_encoding_known() {
+        let encoding = parse_encoding(&value).ok_or_else(|| refuse(&format!("unsupported encoding: {}", value)))?;
+        context.runner.machine.change_new_database(DatabaseId::MAIN, |new| new.encoding = encoding)?;
+        schemas.state().replace(|state| state.take_encoding(encoding));
+        // A file that has a page has an encoding too, which the next statement that needs one finds.
+        schemas.note_old([DatabaseId::MAIN], SchemaReading::Anew);
+    }
+    Ok(Vec::new())
+}
+
+/// `PRAGMA wal_autocheckpoint`, which is that of the connection whatever database is named.
+pub(crate) fn wal_autocheckpoint(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    if let Some(value) = call.text() {
+        let frames = u32::try_from(leading_integer(value.as_bytes()).unwrap_or(0)).unwrap_or(0);
+        context.change_all_settings(|settings| settings.auto_checkpoint_frames = frames)?;
+    }
+    Ok(one(context.databases.defaults.auto_checkpoint_frames))
+}
+
+/// `PRAGMA busy_timeout`
+pub(crate) fn busy_timeout(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    if let Some(milliseconds) = call.text().and_then(|value| leading_integer(value.as_bytes())) {
+        context.lock_wait.set_timeout(u64::try_from(milliseconds).unwrap_or(0));
+    }
+    Ok(one(i64::try_from(context.lock_wait.timeout_milliseconds()).unwrap_or(i64::MAX)))
+}
+
+/// `PRAGMA analysis_limit`
+pub(crate) fn analysis_limit(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let number = call.text().map(|value| parse_wide_integer(&value));
+    if let Some(value) = number.filter(|value| value.is_whole && value.number >= 0) {
+        // As SQLite, which keeps 31 bits of a larger one.
+        let limit = (value.number & 0x7fff_ffff) as u32;
+        context.schemas().state().replace(|state| state.analysis_limit = limit);
+    }
+    Ok(one(context.state().analysis_limit))
+}
+
+/// `PRAGMA case_sensitive_like`, which tells nothing without a value.
+pub(crate) fn case_sensitive_like(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    if let Some(value) = call.text() {
+        let is_case_sensitive = parse_boolean(&value, false);
+        context.schemas().state().replace(|state| state.take_like_case(is_case_sensitive));
+    }
+    Ok(Vec::new())
+}
+
+/// `PRAGMA temp_store`. The temporary database begins anew where that changes.
+pub(crate) fn temp_store(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let Some(value) = call.text() else { return Ok(one(context.databases.temporary_store)) };
+    let store = parse_temporary_store(&value);
+    if store != context.databases.temporary_store {
+        let machine = &mut *context.runner.machine;
+        match machine.drop_temporary() {
+            Err(VmError::DatabaseInUse) => {
+                return Err(refuse("temporary storage cannot be changed from within a transaction"));
+            }
+            dropped => dropped?,
+        }
+        let storage = if store == 2 { TemporaryStorage::Memory } else { TemporaryStorage::File };
+        machine.change_settings(|settings| settings.temporary_storage = storage);
+        context.databases.follow_temporary(context.runner.machine);
+        context.databases.temporary_store = store;
+    }
+    Ok(Vec::new())
+}
+
+/// `PRAGMA temp_store_directory`, which no `Vfs` can be told.
+pub(crate) fn temp_store_directory(call: &PragmaCall, _: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    match call.text() {
+        Some(folder) if !folder.is_empty() => {
+            Err(CompileFailure::Missing(String::from("a folder in PRAGMA temp_store_directory")))
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// `PRAGMA mmap_size`: no file is mapped into memory here, and SQLite tells nothing of a database without one.
+pub(crate) fn mmap_size(call: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    let place = context.databases.get(call.database()).map(|connected| &connected.place);
+    Ok(if matches!(place, Some(DatabasePlace::File { .. })) { one(0) } else { Vec::new() })
+}
+
+/// `PRAGMA shrink_memory`
+pub(crate) fn shrink_memory(_: &PragmaCall, context: &mut TaskContext<'_>) -> Result<Rows, CompileFailure> {
+    context.runner.machine.release_memory();
+    Ok(Vec::new())
+}
+
+/// The refusal of a task in the words of SQLite.
+pub(crate) fn refuse(message: &str) -> CompileFailure {
+    CompileFailure::TaskFailed(CallError::failed(message))
+}

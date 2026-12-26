@@ -61,7 +61,8 @@ With `Arc::new(LinuxVfs)` in place of the memory, the same code works on files o
   - Checkpoints: `checkpoint(database, mode, sync)` gives a `CheckpointOutcome { is_busy, frame_count, backfilled }`.
   - `frame_count` and `page_size` tell of the committed frames.
 - `WalSync`: `Never`, `Checkpoints`, `Commits`, which are `PRAGMA synchronous` `OFF`, `NORMAL`, and `FULL` with `EXTRA`.
-- `CheckpointMode`: `Passive`, `Full`, `Restart`, `Truncate`, as `PRAGMA wal_checkpoint` names them.
+- `CheckpointMode`: `Passive`, `Full`, `Restart`, `Truncate`, and `Noop`, which copies nothing, as `PRAGMA
+  wal_checkpoint` names them.
 - `WalError`, with `Display`: `Vfs`, `Busy`, `Stale`, `NotWriting`, and `Fault(WalFault)`.
 - `WalFault`: `UnknownVersion`, `PageSize`, `PageCount`, `TooManyFrames`.
 

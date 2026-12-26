@@ -135,7 +135,8 @@ The machine:
 - `MachineSettings` holds the bounds of the machine: `temporary_limit_bytes`, `row_set_limit`, and
   `bloom_filter_limit_bytes` for what a statement keeps aside, `length_limit`, `depth_limit`, and `instruction_limit`.
   `temporary_storage`, a `TemporaryStorage`, says whether temporary files lie in files or in memory, and
-  `drop_temporary` closes the temporary database, so that the next one follows a change of it.
+  `drop_temporary` closes the temporary database, so that the next one follows a change of it. `has_temporary` tells
+  whether it is open. With `is_query_only` each statement that would write fails.
 - `VmError::code` gives the extended result code of SQLite, such as 2067 for `UNIQUE`, and `ResultCode::primary` the one
   of its whole family, 19 there. The error itself says what the machine met and names nothing of the database: the text
   of SQLite for the person who wrote the statement is `message`.
@@ -146,7 +147,8 @@ A database as a whole, for what no program can say:
   journal mode, a checkpoint, and the form of a new database.
 - `reader(database)` gives a `DatabaseReader` with `page_count` and `read_page`, also while statements run and within a
   transaction. All pages in their order are the database as a file. `is_written` says whether the machine writes the
-  database at the moment.
+  database at the moment, `has_changes` whether the open transaction has changed a page, and `is_within_transaction`
+  whether one was open before. `header` and `data_version` are those of the trees and the pager.
 - `read_apart(job)` lets a closure run programs that read for the connection itself, such as the ones that fetch a
   schema. A database that was in no transaction before is in none behind it, also within one begun by hand.
 - `copy_pages(database, copy, source, pages)` is a step of a backup into a database that nobody uses, out of the
@@ -154,7 +156,9 @@ A database as a whole, for what no program can say:
 - `replace_with_copy(database, copy)` puts the pages of the database that `attach_copy` added in place of the old ones,
   within the transaction, for a `VACUUM` without INTO.
 - `pager_settings` and `change_pager_settings` read and change the `PagerSettings` of a database at any time, and
-  `set_waiting` says how each database waits for a lock, also one that is attached later.
+  `set_waiting` says how each database waits for a lock, also one that is attached later. `secure_delete` and
+  `set_secure_delete`, and `new_database` and `change_new_database`, are those of the `Btree`, at any time too.
+  `release_memory` gives the memory of every cache back.
 
 Functions, which are closures that the caller hands to the builder with their name in SQL, by `scalar_call` and
 `accumulator`: a `ScalarFunction` gives a value, an `AggregateFunction` an `Accumulator`, and a `WindowFunction` a
