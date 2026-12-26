@@ -293,9 +293,9 @@ task runs a statement in between, and one whose task is dropped still runs to it
 - **A call from within another one** of the same connection is `ErrorKind::Misuse`, such as one from a file system of
   the program that finds the connection in a thread-local.
 - **The stack.** A text and a schema are read, compiled, and dropped on a thread with a stack of its own, so the deepest
-  ones that the limits take need none of the caller's. A statement runs on the stack of its caller. Only the functions
-  of JSON need much of it, by how deep a value nests: 512 kB for one of the 1000 levels that they take. So leave a
-  thread 1 MB where a stranger gives such values; one that `std` starts has 2 MB.
+  ones that the limits take need none of the caller's. A statement runs on the stack of its caller and needs little of
+  it, however deep a value nests: 41 kB is the most that was measured. So leave a call 64 kB; a thread that `std` starts
+  has 2 MB.
 - **Memory.** A connection keeps its pages up to `Settings::cache_bytes`, and what it compiled up to 16 MB or
   `Settings::cached_statements`. With that it keeps the values of parameters that decided the way to the rows.
 

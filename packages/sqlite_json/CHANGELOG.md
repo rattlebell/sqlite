@@ -10,6 +10,12 @@ What changed for a user of `rattlebell__sqlite_json` in each release, the newest
   - The `text` of the `CallError` a function or a table fails with is an `Option<String>`, and `CallError::message`
     gives what to show.
 
+### Fixes
+
+- take the deepest JSON on a small stack (#63)
+  - No function calls itself for each level of a value, which took up to 512 kB of stack for the 1000 levels a value can
+    have. Less than 32 kB are enough now.
+
 ## 0.1.0
 
 ### Features

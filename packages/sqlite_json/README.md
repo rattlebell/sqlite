@@ -87,6 +87,8 @@ assert_eq!(names, ["json_each", "json_tree", "jsonb_each", "jsonb_tree"]);
   with them, which SQLite can be given but does not make, is the error `JSON nested too deep` where it becomes a text.
   `json_pretty` stops one level before. A path of 1000 steps that all lead somewhere is `JSON path too deep`, and so is
   one that would make more than 1000 containers.
+- No value overflows the stack: what a walk knows of the open arrays and objects stands on the heap. The functions and
+  the tables need less than 32 kB of stack, however deep a value nests.
 - SQLite writes a text of 1001 levels where the last edit of a call made containers, and cannot read it back. Here it is
   the error `JSON nested too deep`.
 - `FunctionContext::length_limit` binds each value a function gives and what an aggregate gathers. As in SQLite a text
