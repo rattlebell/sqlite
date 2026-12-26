@@ -98,7 +98,6 @@ Records and their order:
 - `read_damaged_value(record, column) -> Option<ValueRef<'_>>`: one value of a record that can be damaged, such as a
   sample in `sqlite_stat4`, where the reserved types 10 and 11 are NULL, as in SQLite. It is `None` where the record
   ends or a fault stands before the end of the value.
-- `content_length(serial_type) -> u64`: how many bytes of content a value has by its type in the header of a record.
 - `RecordLayout::new(start, record_length)`: an iterator of `Result<ValuePlace, RecordError>` over the header alone,
   which is all that `start` has to hold. A `ValuePlace` has the `serial_type`, the `offset`, and the `length` of a
   value, and `read(content)` gives the value from those bytes. `RecordLayout::header_length(start, record_length)` says
@@ -147,6 +146,8 @@ Texts, which may be damaged, so that no function refuses one:
   text behind it.
 - `without_start(text, start) -> Option<&[u8]>`: what stands behind the start of a text, whatever the case of A to Z.
   `begins_with(text, start)` is whether it has that start.
+- `leading_integer(text) -> Option<i32>`: the number that a text begins with, to the base 10 or, behind `0x`, to the
+  base 16, and `None` without one or where 32 bits do not hold it. SQLite reads the values of a PRAGMA so.
 - `is_name_byte(byte)`: whether a name without quotes can hold a byte.
 - `unquote(text) -> Option<(Vec<u8>, usize)>`: what the quotes at the start of a text hold, and how many bytes they take
   with it. `is_quote(byte)` tells the four that can open, `closing_quote(quote)` is the one that closes what such a one
