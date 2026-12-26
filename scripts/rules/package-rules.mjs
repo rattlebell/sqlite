@@ -12,12 +12,6 @@ const PROOF_FILE_PATH = 'packages/sqlite_vfs/proofs/Lib.antt';
 const CRATE_NAME_PREFIX = 'rattlebell__';
 const TABLE_NAME_PREFIX = 'sqlite_';
 
-// bell leaves copies of the sources of a package and of its siblings in a folder .rattlebell of the package.
-export const isWrittenByBell = (path) =>
-{
-  return path.split('/').includes('.rattlebell');
-};
-
 // The first token of Rattle at a place, as compiler/syntax/src/scan.rt of the language reads it. A word is read whole,
 // so the r of a longer name starts no raw string. A quote that closes nothing, as in a lifetime, is a token alone.
 const rawStringPattern = /\b(?:r|br|cr)(?<hashes>#*)"[^]*?"\k<hashes>/u;

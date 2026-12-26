@@ -1,12 +1,30 @@
-import { readdir, readFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
 import { parseOptionalJson } from './release/checkout.mjs';
-import { findRuleBreaches, isWrittenByBell } from './rules/package-rules.mjs';
+import { findRuleBreaches } from './rules/package-rules.mjs';
 
 const rootFolder = join(import.meta.dirname, '..');
 
-const packagesFolder = join(rootFolder, 'packages');
+const listArguments = ['ls-files', '-z', '--cached', '--others', '--exclude-standard', 'packages', 'tests'];
+
+// The files git tracks and the new ones it does not ignore, so none that bell writes. git lists a deleted file until
+// its deletion is staged.
+const findSourcePaths = () =>
+{
+  return execFileSync('git', listArguments, { cwd: rootFolder, encoding: 'utf8' })
+    .split('\0')
+    .filter((path) => path !== '' && existsSync(join(rootFolder, path)));
+};
+
+const findPackageNames = (paths) =>
+{
+  const packagePaths = paths.filter((path) => /^packages\/[^/]+\//u.test(path));
+
+  return [...new Set(packagePaths.map((path) => path.split('/')[1]))];
+};
 
 const findManifest = (files, packageName) =>
 {
@@ -18,23 +36,15 @@ const findManifest = (files, packageName) =>
 
 const checkPackageRules = async () =>
 {
-  const packageEntries = await readdir(packagesFolder, { recursive: true, withFileTypes: true });
-  const testEntries = await readdir(join(rootFolder, 'tests'), { recursive: true, withFileTypes: true });
-  const paths = [...packageEntries, ...testEntries]
-    .filter((entry) => !entry.isDirectory())
-    .map((entry) => relative(rootFolder, join(entry.parentPath, entry.name)))
-    .filter((path) => !isWrittenByBell(path));
+  const paths = findSourcePaths();
   const files = await Promise.all(
     paths.map(async (path) => ({ path: path, text: await readFile(join(rootFolder, path), 'utf8') })),
   );
-  const packageFolders = packageEntries.filter(
-    (entry) => entry.isDirectory() && entry.parentPath === packagesFolder,
-  );
   const breaches = findRuleBreaches({
     files: files,
-    manifests: packageFolders.map((folder) => ({
-      packageName: folder.name,
-      manifest: findManifest(files, folder.name),
+    manifests: findPackageNames(paths).map((packageName) => ({
+      packageName: packageName,
+      manifest: findManifest(files, packageName),
     })),
     readme: await readFile(join(rootFolder, 'README.md'), 'utf8'),
   });
