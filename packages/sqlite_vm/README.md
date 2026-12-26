@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use rattlebell__sqlite_format::{Collation, PageNumber, TextEncoding, Value};
 use rattlebell__sqlite_vm::{
-    Affinity, BuildError, Comparison, Condition, DatabaseId, DatabaseUse, Direction, Instruction, Machine,
+    Affinity, BuildError, Comparison, Condition, CountedStep, DatabaseId, DatabaseUse, Direction, Instruction, Machine,
     MachineSettings, Program, ProgramBuilder, RegisterComparison, Root, Step, TableSource, VmError,
 };
 
@@ -47,8 +47,8 @@ fn rows_above_two(root: PageNumber, schema_cookie: u32) -> Result<Program, Build
     routine.push(Instruction::JumpIf { condition, to: next_row });
     routine.push(Instruction::EmitRow { values: a.into() });
     routine.place(next_row);
-    let (cursor, direction) = (cursor.into(), Direction::Forwards);
-    routine.push(Instruction::Step { cursor, direction, to: each_row, is_full_scan: true });
+    let (cursor, direction, counted_as) = (cursor.into(), Direction::Forwards, Some(CountedStep::FullScan));
+    routine.push(Instruction::Step { cursor, direction, to: each_row, counted_as });
     routine.place(end);
     routine.push(Instruction::Halt);
     program.define(routine);
@@ -241,7 +241,8 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   internal one such as `sqlite_sequence`, a row that goes for `REPLACE`, and the old row of an `UPDATE`, whose new row
   is the one it reports. `ClearTree` reports nothing, nor does SQLite for a `DELETE` that empties a table at once.
   `build` refuses a report on the row of an ephemeral table or on an index.
-- `Step` says by `is_full_scan` that no condition narrows its loop, for the counter of that name alone.
+- `Step` says by `counted_as` that no condition narrows its loop, or that it fills an index for this statement alone.
+  Only the `StatementCounters` go by it.
 - A Bloom filter knows a text by its bytes. So a program puts one only before a search whose texts compare by the
   collation `BINARY`: under another one, `JumpIfNotInFilter` would lose rows. `build` does not see this.
 
@@ -327,9 +328,8 @@ comparison. Nor have `Creation`, `ConnectedTable`, `VirtualTable`, `TableChange`
   virtual tables run within it counts for it. It is independent of the progress hook, and a walk counts as one
   instruction here.
 - **`StatementCounters`** go on over all runs of a statement until `finalize`, and leave out what virtual tables ran
-  within it. Of the counters of `sqlite3_stmt_status` three are not there: `AUTOINDEX`, since no program marks the rows
-  of an index that is made for one query, `REPREPARE`, since a statement here has one program for good, and `MEMUSED`.
-  The number of instructions is not that of SQLite, whose programs are others.
+  within it. Of the counters of `sqlite3_stmt_status` two are not there: `REPREPARE`, since a statement here has one
+  program for good, and `MEMUSED`. The number of instructions is not that of SQLite, whose programs are others.
 
 ## A value that stays open
 
