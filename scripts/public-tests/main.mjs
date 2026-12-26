@@ -85,7 +85,7 @@ if (optionFault !== null)
 
 // sqlite3 is what the tests were written for, so no failure of it is known, and the numbers are those of the package.
 const known = isAgainstSqlite ? [] : await loadKnownFailures();
-const passedCounts = isAgainstSqlite ? null : parsePassedCounts(await readFile(passedList, 'utf8'));
+const passedCounts = isAgainstSqlite ? new Map() :parsePassedCounts(await readFile(passedList, 'utf8'));
 
 const outcomes = await mapAtOnce(files, Number(options.programs), async (file) =>
 {
@@ -107,17 +107,26 @@ if (options.renew)
 else
 {
   const { unknown, mended } = compareWithKnown(known, outcomes);
-  const { fallen, risen } = isAgainstSqlite ? { fallen: [], risen: [] } : comparePassedCounts(passedCounts, outcomes);
+  const { fallen, risen, missing } = comparePassedCounts(passedCounts, isAgainstSqlite ? [] : outcomes);
   const formatUnknown = ({ place, fault, sql }) => `${place} ${fault}\n  ${sql.trim()}`;
   const formatFallen = ({ name, passed, expected }) => `${name} passes ${passed}, and ${expected} on the list`;
   printFailures('failures are not on the list', unknown, formatUnknown);
   printFailures('entries of the list no longer fail, so take them off', mended, ({ place }) => place);
   printFailures(`files pass fewer records than ${PASSED_LIST_NAME} says`, fallen, formatFallen);
 
+  if (missing.size > 0)
+  {
+    // All of them, for whoever has no sqllogictest and copies them from the log of the CI.
+    console.log(`\n${missing.size} files have no line in ${PASSED_LIST_NAME}, which needs these:`);
+    console.log(formatPassedCounts(missing));
+  }
+
   if (risen.length > 0)
   {
     console.log(`\n${risen.length} files pass more records than ${PASSED_LIST_NAME} says, and --renew raises that`);
   }
 
-  process.exitCode = unknown.length + mended.length + fallen.length === 0 ? 0 : 1;
+  // The files that --long alone takes have no line until somebody renews the list by such a run.
+  const isListComplete = options.long || missing.size === 0;
+  process.exitCode = unknown.length + mended.length + fallen.length === 0 && isListComplete ? 0 : 1;
 }
