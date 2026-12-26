@@ -1,4 +1,5 @@
 import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
+import { manyRows } from '../../planner/sql-parts.mjs';
 
 // INSERT, UPDATE, and DELETE over one table, on both sides, with the rows of the table behind each change. NOT INDEXED
 // stands where sqlite3 would go over an index, since the choice of one is not planned yet.
@@ -218,8 +219,6 @@ const shapeTopics = Object.entries(shapes).flatMap(([name, shape]) => [
   { name: `conflicts in a transaction, ${name}`, setup: setUp(shape), statements: buildTransactions(shape) },
   { name: `UPDATE, ${name}`, setup: setUp(shape), statements: buildUpdates(shape, name) },
 ]);
-
-const manyRows = 'WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 3000)';
 
 const topics = [
   ...shapeTopics,

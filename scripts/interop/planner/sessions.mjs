@@ -244,11 +244,12 @@ const findCounterDifference = async ({ sqlite, planner }) =>
     : [`changes(), total_changes(), last_insert_rowid(): sqlite3 ${counters}, the package ${packageCounters}`];
 };
 
-// Runs one statement on both sides: { isTaken, rows, difference }, where rows are those of sqlite3, each a text with a
-// word for each value, and difference is a text with the first thing that is not the same, or null. The plan is asked
-// for before the statement changes anything, unless isPlanLeftOut. adaptFailure gets the failures of sqlite3 and of the
-// package, and gives what is expected of the package where the two are known to differ. toComparedRows gives what of the
-// rows is compared. packageStatement is what the package runs, where the two may not write one file.
+// Runs one statement on both sides: { isTaken, rows, differences }, where rows are those of sqlite3, each a text with a
+// word for each value, and differences is a list of one text with the first thing that is not the same, or of none. The
+// plan is asked for before the statement changes anything, unless isPlanLeftOut. adaptFailure gets the failures of
+// sqlite3 and of the package, and gives what is expected of the package where the two are known to differ.
+// toComparedRows gives what of the rows is compared. packageStatement is what the package runs, where the two may not
+// write one file.
 export const compareStatement = async (
   session,
   statement,
@@ -266,7 +267,7 @@ export const compareStatement = async (
   const packageAnswer = await askPackage(session, joinLinesBehindSemicolon(packageStatement));
   const expectedFailure =
     sqliteAnswer.failure === null ? null : adaptFailure(sqliteAnswer.failure, packageAnswer.failure);
-  const [difference] = [
+  const differences = [
     ...findFailureDifference(expectedFailure, packageAnswer.failure),
     ...findFirstRowDifference(toComparedRows(sqliteAnswer.rows), toComparedRows(packageAnswer.rows)),
     ...planDifference,
@@ -276,7 +277,7 @@ export const compareStatement = async (
   return {
     isTaken: sqliteAnswer.failure === null,
     rows: sqliteAnswer.rows,
-    difference: difference === undefined ? null : `${decodeStatement(joined)}\n${difference}`,
+    differences: differences.slice(0, 1).map((difference) => `${decodeStatement(joined)}\n${difference}`),
   };
 };
 
@@ -294,23 +295,24 @@ export const findDamage = async ({ sqlite }) =>
     : [`the integrity check over the file of sqlite3: ${answer}\nand over that of the package: ${packageAnswer}`];
 };
 
-// Marks statements for which the package does not choose the plan of sqlite3 yet, with what it lacks.
-export const withOtherPlan = (reason, statements) =>
+// Marks statements for which the package does not choose the plan of sqlite3 yet. The first argument says what it
+// lacks, for the reader of the call alone.
+export const withOtherPlan = (_, statements) =>
 {
-  return statements.map((sql) => ({ sql: sql, otherPlan: reason }));
+  return statements.map((sql) => ({ sql: sql, isPlanLeftOut: true }));
 };
 
 // The differences of statements that run one behind the other in an open session, as texts in their order. A statement
-// is a string, or one that withOtherPlan marks.
+// is a string, or { sql, ...options } with the options of compareStatement.
 export const findDifferences = async (session, statements) =>
 {
   const differences = [];
 
   for (const statement of statements)
   {
-    const { sql, otherPlan } = typeof statement === 'string' ? { sql: statement } : statement;
-    const { difference } = await compareStatement(session, sql, { isPlanLeftOut: otherPlan !== undefined });
-    differences.push(...(difference === null ? [] : [difference]));
+    const { sql, ...options } = typeof statement === 'string' ? { sql: statement } : statement;
+    const compared = await compareStatement(session, sql, options);
+    differences.push(...compared.differences);
   }
 
   return differences;

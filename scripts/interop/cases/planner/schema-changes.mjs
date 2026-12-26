@@ -1,11 +1,12 @@
 import { expectNoDifferences } from '../../differences.mjs';
-import { autoVacuumModes } from '../../layouts.mjs';
+import { autoVacuumModes, withAutoVacuumModes } from '../../layouts.mjs';
 import {
-  addColumns, compareDatabases, compareSchemaStatement, openInspectedSession,
+  compareDatabases, compareSchemaStatement, loadObjects, openInspectedSession,
 } from '../../planner/databases.mjs';
 import { createSessionCases } from '../../planner/random-sessions.mjs';
 import { buildSessionStatement } from '../../planner/schema-statements.mjs';
 import { askForMissingPart, compareStatement, startDatabase } from '../../planner/sessions.mjs';
+import { buildLongText, FAILING, manyRows } from '../../planner/sql-parts.mjs';
 import { isPicked } from '../../random.mjs';
 import { encodeStatement } from '../../syntax/questions.mjs';
 import { createTopicCases } from '../../topics.mjs';
@@ -14,12 +15,6 @@ import { createTopicCases } from '../../topics.mjs';
 // of each tree and the count of the pages. The sessions at the end have their statements from a seed.
 
 const SHOWN_LENGTH = 200;
-
-const FAILING = 'abs(-9223372036854775808)';
-
-const buildLongText = (length) => `'${'long '.repeat(length / 5)}'`;
-
-const manyRows = 'WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 3000)';
 
 const topics = [
   {
@@ -639,17 +634,16 @@ const droppedTableTopics = [
   },
 ];
 
-// Runs one statement on both sides and compares the databases behind it: { isTaken, states, differences }, where states
-// is what compareDatabases gives.
+// Runs one statement on both sides and compares the databases behind it: { isTaken, isInTransaction, differences }.
 const compareBehindStatement = async (session, statement, options) =>
 {
-  const { isTaken, difference } = await compareSchemaStatement(session, statement, options);
-  const states = await compareDatabases(session);
+  const { isTaken, differences } = await compareSchemaStatement(session, statement, options);
+  const databases = await compareDatabases(session);
 
   return {
     isTaken: isTaken,
-    states: states,
-    differences: [...(difference === null ? [] : [difference]), ...states.differences],
+    isInTransaction: databases.isInTransaction,
+    differences: [...differences, ...databases.differences],
   };
 };
 
@@ -674,69 +668,57 @@ const buildDatabase = (random) =>
   return { setup: [], autoVacuum: random.pickFrom(autoVacuumModes), enforcesKeys: isPicked(random, 2) };
 };
 
-// Runs the statements up to the first difference, behind which the two sides are not the same any more.
-const compareChanges = async (session, { random, database, statementCount }) =>
+// The next statement that the planner takes. What it lacks is mostly in the steps of a trigger, such as a join.
+const buildTakenStatement = async (session, random, state) =>
 {
-  const { autoVacuum, enforcesKeys } = database;
-  const run = [];
-  let state = { objects: [], isInTransaction: false };
-  let takenCount = 0;
-  await compareStatement(session, `PRAGMA foreign_keys = ${enforcesKeys}`);
+  let text = buildSessionStatement(random, state);
 
-  while (run.length < statementCount)
+  while ((await askForMissingPart(session, encodeStatement(text))) !== '')
   {
-    const text = buildSessionStatement(random, state);
-    const statement = encodeStatement(text);
-
-    // Mostly a trigger whose steps hold what the planner does not take yet, such as a join.
-    if ((await askForMissingPart(session, statement)) !== '')
-    {
-      continue;
-    }
-
-    // Left out until the planner looks rows up by an index: the plans of the steps of a trigger and of the actions of a
-    // foreign key, for which SQLite searches the index of a UNIQUE.
-    const isPlanLeftOut = enforcesKeys || state.objects.some(({ type }) => type === 'trigger');
-    const compared = await compareBehindStatement(session, statement, { isPlanLeftOut: isPlanLeftOut });
-    run.push(text.slice(0, SHOWN_LENGTH));
-    takenCount += compared.isTaken ? 1 : 0;
-
-    if (compared.differences.length > 0)
-    {
-      const settings = `auto_vacuum ${autoVacuum}, foreign keys ${enforcesKeys ? 'on' : 'off'}`;
-      const shown = [settings, run.join(';\n'), ...compared.differences].join('\n');
-
-      return { takenCount: takenCount, differences: [shown] };
-    }
-
-    const { objects, isInTransaction } = compared.states;
-    state = { objects: await addColumns(session, objects), isInTransaction: isInTransaction };
+    text = buildSessionStatement(random, state);
   }
 
-  return { takenCount: takenCount, differences: [] };
+  return text;
 };
 
-const compareOverDatabase = async (session, { random, database, statementCount }) =>
+const openDatabase = async (session, { random, database: { autoVacuum, enforcesKeys } }) =>
 {
   // The package takes a name in double quotes that nothing has for a string, which the shell does only if told to.
   await session.sqlite.ask('.dbconfig dqs_ddl on\n.dbconfig dqs_dml on');
-  const compared = await compareChanges(session, {
-    random: random, database: database, statementCount: statementCount,
-  });
-  // What is open is taken back, so that the file of the package is whole.
-  await compareStatement(session, 'ROLLBACK');
+  await compareStatement(session, `PRAGMA foreign_keys = ${enforcesKeys}`);
+  const settings = `auto_vacuum ${autoVacuum}, foreign keys ${enforcesKeys ? 'on' : 'off'}`;
+  const run = [];
+  let state = { objects: [], isInTransaction: false };
 
-  return compared;
+  return async () =>
+  {
+    const text = await buildTakenStatement(session, random, state);
+    // Left out until the planner looks rows up by an index: the plans of the steps of a trigger and of the actions of a
+    // foreign key, for which SQLite searches the index of a UNIQUE.
+    const isPlanLeftOut = enforcesKeys || state.objects.some(({ type }) => type === 'trigger');
+    const { isTaken, isInTransaction, differences } =
+      await compareBehindStatement(session, encodeStatement(text), { isPlanLeftOut: isPlanLeftOut });
+    run.push(text.slice(0, SHOWN_LENGTH));
+
+    // Behind a difference the two sides are not the same any more.
+    if (differences.length > 0)
+    {
+      const shown = [settings, run.join(';\n'), ...differences].join('\n');
+
+      return { isTaken: isTaken, differences: [shown], isLast: true };
+    }
+
+    state = { objects: await loadObjects(session), isInTransaction: isInTransaction };
+
+    return { isTaken: isTaken, differences: [], isLast: false };
+  };
 };
 
 export const plannerSchemaChangeCases = [
   ...createTopicCases({
     subject: 'planner schema changes',
     firstSeed: 0,
-    topics: autoVacuumModes.flatMap((autoVacuum) =>
-      [...topics, ...droppedTableTopics].map((topic) =>
-        ({ ...topic, name: `${topic.name}, auto_vacuum ${autoVacuum}`, autoVacuum: autoVacuum })),
-    ),
+    topics: withAutoVacuumModes([...topics, ...droppedTableTopics]),
     check: (bench, topic, { encoding }) =>
       compareTopic(bench, topic, { encoding: encoding, autoVacuum: topic.autoVacuum }),
   }),
@@ -749,7 +731,7 @@ export const plannerSchemaChangeCases = [
       fewestTaken: 0.4,
       buildDatabase: buildDatabase,
       openSession: openInspectedSession,
-      compareOver: compareOverDatabase,
+      openDatabase: openDatabase,
     },
   ]),
 ];

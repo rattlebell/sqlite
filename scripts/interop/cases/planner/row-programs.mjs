@@ -1,10 +1,9 @@
 import { clauses, createChangeCases } from '../../planner/change-topics.mjs';
+import { FAILING } from '../../planner/sql-parts.mjs';
 
 // What the change of a row sets off, on both sides: triggers, and foreign keys with their actions. The rows of each
 // table are compared behind each change. A bare name of an indexed column could be looked up by its index, which is not
 // planned yet, so such a name has a + before it.
-
-const FAILING = 'abs(-9223372036854775808)';
 
 const LOG = 'CREATE TABLE log(id INTEGER PRIMARY KEY, what, a, b, c)';
 
