@@ -155,6 +155,8 @@ const lastPasses = {
     `SELECT l.p, t.id, o.p FROM l RIGHT JOIN t ON t.x = l.p JOIN l AS o ON o.p = t.id WHERE ${condition}`,
     `SELECT l.p, count(*), max(t.id) FROM l RIGHT JOIN t ON t.x = l.p WHERE ${condition} GROUP BY l.p`,
     `SELECT t.x, count(*) FROM l RIGHT JOIN t ON t.x = l.p GROUP BY t.x HAVING ${condition}`,
+    // WHERE makes an inner join of the last one, whose ON no row fulfils.
+    `SELECT l.p, t.id FROM l RIGHT JOIN t ON t.x = l.p LEFT JOIN l AS o ON o.p IS NULL WHERE o.q > 0 AND ${condition}`,
   ]),
 };
 

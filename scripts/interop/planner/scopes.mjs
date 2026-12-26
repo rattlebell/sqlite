@@ -62,6 +62,13 @@ export const buildSource = (
   };
 };
 
+// A source of a query over one of these tables. Whoever has others gives a function of the same form, whose source also
+// holds earlier, a list of { scope } for the sources and the rows around that its text can name.
+export const pickTable = (random, { tables, ...source }) =>
+{
+  return buildSource(random, { ...source, table: random.pickFrom(tables) });
+};
+
 export const mergeScopes = (random, scopes) =>
 {
   const merge = (part) => scopes.flatMap((scope) => scope[part]);
@@ -72,5 +79,6 @@ export const mergeScopes = (random, scopes) =>
     columns: merge('columns'),
     searched: merge('searched'),
     filters: merge('filters'),
+    hasSamples: scopes.some((scope) => scope.hasSamples),
   };
 };
