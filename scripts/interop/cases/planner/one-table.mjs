@@ -381,6 +381,9 @@ const marks = {
       `(${marked}, b) BETWEEN (1, 2) AND (3, 4)`, `(b, 1) BETWEEN (${marked}, 2) AND (3, 4)`, `(${marked}) IS NULL`,
       `(${marked}) IS TRUE`, `(${marked}) AND b`, `b AND (${marked})`, `(${marked}) OR b`, `likely(${marked})`,
       `likely(${marked}) = 'text'`,
+      // Behind a query the right side comes first.
+      `(SELECT 5) AND (${marked})`, `(SELECT b) OR ${marked}`, `(${marked}) AND (SELECT 5)`,
+      `(SELECT 5) AND (${marked} || (SELECT 1))`,
     ].map((value) => `SELECT ${value} FROM t INDEXED BY i`),
     'SELECT likely(abs(c)) FROM t INDEXED BY j',
     'SELECT likely(abs(c)) = 1 FROM t INDEXED BY j',
