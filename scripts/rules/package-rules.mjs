@@ -109,6 +109,7 @@ const buildOtherModulePattern = (modulePaths) =>
 // name. The name core stands for every module below it.
 const packageModules = {
   sqlite: {
+    'core::analysis_limit': [],
     'core::column': [],
     'core::journal_mode': [],
     'core::parameter_slots': [],
