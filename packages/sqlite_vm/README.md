@@ -150,9 +150,9 @@ A database as a whole, for what no program can say:
 - `checkpoint(database, mode)` copies the log of a database into it, which no open transaction may have used.
 - `reader(database)` gives a `DatabaseReader` with `page_count` and `read_page`, also while statements run and within a
   transaction. All pages in their order are the database as a file. `is_written` says whether the machine writes the
-  database at the moment, `has_changes` whether the open transaction has changed a page, and `is_within_transaction`
-  whether one was open before. `header` and `data_version` are those of the trees and the pager, and `form` is the
-  `NewDatabase` that would make another database of the same form.
+  database at the moment, and `has_changes` whether the open transaction has changed a page. `header` and
+  `data_version` are those of the trees and the pager, and `form` is the `NewDatabase` that would make another database
+  of the same form.
 - `read_apart(job)` lets a closure run programs that read for the connection itself, such as the ones that fetch a
   schema. A database that was in no transaction before is in none behind it, also within one begun by hand.
 - `copy_pages(database, copy, source, pages)` is a step of a backup into a database that nobody uses, out of the
