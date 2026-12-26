@@ -231,9 +231,10 @@ searches by WHERE in its second pass, so a program holds WHERE twice at most for
 
 The Bloom filters of a statement have 1,000,000,000 bytes at most, all together, and one has no more than half of what
 the others left. SQLite gives each a byte for a row that the statistics speak of, from 10,000 to 10,000,000, so a
-statement with few filters has them as large here. A trigger can run 1,000 times inside of itself, so one of its filters
-counts as that many and has 500,000 bytes at most. A smaller filter spares fewer searches. It changes neither a plan nor
-an answer.
+statement with few filters has them as large here. A trigger can run inside of itself as often as
+`SchemaSettings::trigger_depth` of `sqlite_schema` allows, so one of its filters counts as that many. With the 1,000
+that the setting has by default it has 500,000 bytes at most. A smaller filter spares fewer searches. It changes neither
+a plan nor an answer.
 
 Three more bounds end no statement. Past them the plan can be another one than that of SQLite. The answer stays right,
 but rows without ORDER BY can come in another order:
@@ -297,8 +298,10 @@ but rows without ORDER BY can come in another order:
 - **The opcodes** are those of `sqlite_vm`, and so are their operands, their number, their order, and their addresses,
   which begin anew with each routine. Within one expression, how often a function is called and which error comes first
   follow SQLite. Over the rows of a query both also depend on the way to them and on the terms of WHERE.
-- **`OP_SeekScan` and `OP_DeferredSeek`** have no counterpart. They save time in some searches and show neither in a
-  plan nor in an answer.
+- **What only saves time.** `OP_SeekScan` and `OP_DeferredSeek`, which help some searches, have no counterpart, and
+  neither have two more steps of SQLite. Where an inner loop finds nothing for a key that only an automatic index gives,
+  SQLite deletes that entry of the index, so that later rows do not search for the key again. And it asks a Bloom filter
+  of 64 KB before it looks up whether a row of a RIGHT JOIN had a match. None of them shows in a plan or in an answer.
 
 ## License
 
