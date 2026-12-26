@@ -78,7 +78,9 @@ assert_eq!(program.parameter_count(), 1);
   statements that read it, one for each of `sqlite_stat1` and `sqlite_stat4` that is there, and
   `DatabaseStatistics::from_rows(&schema, &rows)` takes the rows of each of them, in the same order. The samples are
   values of the indexed columns, which can be personal data. `Statistics::replace` puts that in the place of what was
-  known of the database, and `Statistics::detach` forgets it.
+  known of the database, and `Statistics::detach` forgets it. `Statistics::known_rows(&schema, &table)` is how many rows
+  a table had at its last ANALYZE, for a `PRAGMA optimize`: SQLite assumes about a million where nobody counted them, and
+  the answer is `None` where an index lacks statistics.
 - `PlannerSettings { uses_automatic_indexes, reverses_unordered_rows, analysis_limit }` is what
   `PRAGMA automatic_index`, `PRAGMA reverse_unordered_selects`, and `PRAGMA analysis_limit` set. The first one is on in
   a new connection. An ANALYZE has the limit from the moment it is planned.
