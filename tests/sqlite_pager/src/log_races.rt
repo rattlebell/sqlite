@@ -10,8 +10,10 @@ use rattlebell__sqlite_pager::{
 };
 use rattlebell__sqlite_vfs::{LinuxVfs, MemoryVfs, OpenMode, SharedVfs, Vfs};
 use sqlite_test_support::files::with_folder;
+use sqlite_test_support::ledger::{lock, Ledger, SharedLedger};
 use sqlite_test_support::logs::{CHECKPOINT_MODES, PAGE_SIZE};
 use sqlite_test_support::pages::page;
+use sqlite_test_support::random::pair_below;
 use sqlite_test_support::transfers::{Bank, Busy, Transfers};
 use sqlite_test_support::turns::{take_turns, Part, Player};
 use sqlite_test_support::watched_vfs::{interrupt_every_call, WatchedVfs};
@@ -27,85 +29,48 @@ pub fn run() {
     check_threads();
 }
 
-/// What was committed, from the first state on, each as the marks of its pages.
-#[derive(Clone)]
-struct History(Arc<Mutex<States>>);
+/// What was committed, each state as the marks of its pages.
+type History = SharedLedger<Vec<u8>>;
 
-struct States {
-    committed: Vec<Vec<u8>>,
-    /// The state of a commit that has not answered yet. It counts as committed from the moment somebody reads it.
-    pending: Option<Vec<u8>>,
+/// The state of the last commit that stands.
+fn last_marks(history: &History) -> Vec<u8> {
+    lock(history).last().1.clone()
 }
 
-impl States {
-    fn note_read(&mut self, found: &[u8]) {
-        if self.pending.as_deref() == Some(found) {
-            self.committed.extend(self.pending.take());
-        }
-    }
+/// Commits the next state on the last one, which the transaction has to see: one more on the pages 2 to 4, and
+/// `page_count` pages in all, those behind the fourth with the count of the commit too.
+fn commit_next(history: &History, pager: &mut Pager, page_count: usize) -> Result<(), PagerError> {
+    pager.begin_write(WriteIntent::Reserved)?;
+    commit_begun(history, pager, page_count)
 }
 
-impl History {
-    fn new(first: Vec<u8>) -> History {
-        History(Arc::new(Mutex::new(States { committed: vec![first], pending: None })))
+/// As `commit_next`, in a transaction that may write already.
+fn commit_begun(history: &History, pager: &mut Pager, page_count: usize) -> Result<(), PagerError> {
+    let mut state = marks(pager);
+    let newest = lock(history).last().0;
+    lock(history).check_seen(newest, &state);
+    let count = state[1] + 1;
+    while state.len() < page_count {
+        pager.append_page()?;
+        state.push(0);
+    }
+    if state.len() > page_count {
+        pager.truncate_image(page(page_count as u32))?;
+        state.truncate(page_count);
+    }
+    for number in 2..=page_count {
+        try_fill(pager, number as u32, count)?;
+        state[number - 1] = count;
     }
 
-    fn last(&self) -> Vec<u8> {
-        self.0.lock().unwrap().committed.last().unwrap().clone()
+    assert_eq!(lock(history).open_attempts(), 0, "one commits at a time");
+    let attempt = lock(history).note_attempt(&state);
+    let answer = pager.commit();
+    match answer {
+        Ok(()) => lock(history).note_commit(attempt),
+        Err(_) => lock(history).note_rollback(attempt),
     }
-
-    fn len(&self) -> usize {
-        self.0.lock().unwrap().committed.len()
-    }
-
-    /// Holds that `found` is one of the states from the index `first` on, and gives which.
-    fn find(&self, first: usize, found: &[u8]) -> usize {
-        let mut states = self.0.lock().unwrap();
-        states.note_read(found);
-        let states = &states.committed[first..];
-        let place = states.iter().position(|state| state == found);
-        first + place.unwrap_or_else(|| panic!("{:?} is none of {:?}", found, states))
-    }
-
-    fn commit(&self, pager: &mut Pager, state: Vec<u8>) -> Result<(), PagerError> {
-        let before = self.0.lock().unwrap().pending.replace(state.clone());
-        assert_eq!(before, None, "one commits at a time");
-        let answer = pager.commit();
-        let mut states = self.0.lock().unwrap();
-        if answer.is_ok() {
-            states.note_read(&state);
-        } else {
-            assert_eq!(states.pending.take(), Some(state), "nobody reads a commit that fails");
-        }
-        answer
-    }
-
-    /// Commits the next state on the last one, which the transaction has to see: one more on the pages 2 to 4, and
-    /// `page_count` pages in all, those behind the fourth with the count of the commit too.
-    fn commit_next(&self, pager: &mut Pager, page_count: usize) -> Result<(), PagerError> {
-        pager.begin_write(WriteIntent::Reserved)?;
-        self.commit_begun(pager, page_count)
-    }
-
-    fn commit_begun(&self, pager: &mut Pager, page_count: usize) -> Result<(), PagerError> {
-        let mut state = marks(pager);
-        self.0.lock().unwrap().note_read(&state);
-        assert_eq!(state, self.last(), "a transaction that writes sees the last commit");
-        let count = state[1] + 1;
-        while state.len() < page_count {
-            pager.append_page()?;
-            state.push(0);
-        }
-        if state.len() > page_count {
-            pager.truncate_image(page(page_count as u32))?;
-            state.truncate(page_count);
-        }
-        for number in 2..=page_count {
-            try_fill(pager, number as u32, count)?;
-            state[number - 1] = count;
-        }
-        self.commit(pager, state)
-    }
+    answer
 }
 
 /// What the pager does that another one interrupts.
@@ -177,7 +142,7 @@ fn make_interlude(
     };
     match interlude {
         Interlude::Commit => Box::new(move || {
-            note(history.commit_next(&mut open(), 4));
+            note(commit_next(&history, &mut open(), 4));
         }),
         Interlude::CommitAndCopy | Interlude::StartAnew => {
             let mut standing = open();
@@ -187,7 +152,7 @@ fn make_interlude(
                 let page_counts: &[usize] = if interlude == Interlude::StartAnew { &[7, 3] } else { &[7] };
                 for page_count in page_counts {
                     // A commit over the journal that a reader refuses stays open until this end.
-                    let answer = history.commit_next(&mut standing, *page_count);
+                    let answer = commit_next(&history, &mut standing, *page_count);
                     standing.end_read().unwrap();
                     if note(answer) {
                         note(standing.checkpoint(CheckpointMode::Truncate).map(|_| ()));
@@ -200,13 +165,13 @@ fn make_interlude(
             let wants_log = !has_log(&mut pager);
             let version = if wants_log { FormatVersion::WriteAheadLog } else { FormatVersion::RollbackJournal };
             if note(pager.convert_to(version)) {
-                note(history.commit_next(&mut pager, 5));
+                note(commit_next(&history, &mut pager, 5));
             }
         }),
         Interlude::ComeAndGo => Box::new(move || {
             let mut pager = open();
             if note(pager.begin_read()) {
-                history.find(0, &marks(&mut pager));
+                lock(&history).check_seen(0, &marks(&mut pager));
             }
         }),
     }
@@ -289,16 +254,17 @@ impl Run<'_> {
     /// call was reached.
     fn interrupt_at(&self, call: usize, answered: &mut BTreeSet<(String, Result<(), PagerError>)>) -> bool {
         let files = crash_of_program(self.files);
-        let history = History::new(stored_marks(&crash_of_program(self.files)));
+        let first = stored_marks(&crash_of_program(self.files));
+        let history: History = Arc::new(Mutex::new(Ledger::beginning_with(first)));
         // All pages but the first one get the same mark, which counts the commits.
         let mut opener = open_with(files.clone(), OpenMode::ReadWrite, self.settings);
-        history.commit_next(&mut opener, 4).unwrap();
+        commit_next(&history, &mut opener, 4).unwrap();
         opener.end_read().unwrap();
 
         let vfs = WatchedVfs::new(files.clone());
         let mut pager = open_with(vfs.clone(), OpenMode::ReadWrite, self.settings);
         if self.is_warm {
-            history.commit_next(&mut pager, 4).unwrap();
+            commit_next(&history, &mut pager, 4).unwrap();
             pager.end_read().unwrap();
         }
         let answers = Answers::default();
@@ -315,41 +281,42 @@ impl Run<'_> {
         assert!(answers.iter().all(|answer| is_answer(*answer, true)), "{}: {:?}", context, answers);
 
         // The pager itself, or the next one, finds the last commit, commits another one, and closes the log.
-        vfs.interrupt(Vec::new());
+        let is_reached = vfs.lift_interludes();
         let mut pager =
             kept.unwrap_or_else(|| open_with(files.clone(), OpenMode::ReadWrite, self.settings));
         pager.begin_read().unwrap();
-        assert_eq!(marks(&mut pager), history.last(), "{}", context);
+        assert_eq!(marks(&mut pager), last_marks(&history), "{}", context);
         pager.end_read().unwrap();
-        history.commit_next(&mut pager, 4).unwrap();
+        commit_next(&history, &mut pager, 4).unwrap();
         pager.end_read().unwrap();
-        assert_eq!(stored_marks(&files), history.last(), "{}", context);
-        assert_eq!(stored_marks(&crash_of_program(&files)), history.last(), "{}", context);
+        assert_eq!(stored_marks(&files), last_marks(&history), "{}", context);
+        assert_eq!(stored_marks(&crash_of_program(&files)), last_marks(&history), "{}", context);
         drop(pager);
-        assert_eq!(stored_marks(&files), history.last(), "{}", context);
+        assert_eq!(stored_marks(&files), last_marks(&history), "{}", context);
         assert!(!has_file(&files, WAL) && !has_file(&files, SHM), "{}", context);
-        !answers.is_empty()
+        is_reached
     }
 
     fn work(&self, kept: &mut Option<Pager>, history: &History, context: &str) -> Result<(), PagerError> {
         let Some(pager) = kept else { return Ok(()) };
-        let first = history.len() - 1;
+        let oldest = lock(history).last().0;
         let answer = match self.work {
             Work::Read => pager.begin_read().map(|()| {
-                let found = marks(pager);
-                history.find(first, &found);
-                assert_eq!(marks(pager), found, "{}", context);
+                let seen = marks(pager);
+                lock(history).check_seen(oldest, &seen);
+                assert_eq!(marks(pager), seen, "{}", context);
             }),
-            Work::Write => history.commit_next(pager, 4),
+            Work::Write => commit_next(history, pager, 4),
             Work::ReadThenWrite => pager.begin_read().and_then(|()| {
-                let place = history.find(first, &marks(pager));
+                let seen = marks(pager);
+                let number = lock(history).check_seen(oldest, &seen);
                 let answer = pager.begin_write(WriteIntent::Reserved);
                 if answer == Err(PagerError::Stale) {
-                    assert!(place + 1 < history.len(), "{}", context);
-                    assert_eq!(history.find(place, &marks(pager)), place, "{}", context);
+                    assert!(number < lock(history).last().0, "{}", context);
+                    assert_eq!(marks(pager), seen, "{}", context);
                     return answer;
                 }
-                answer.and_then(|()| history.commit_begun(pager, 4))
+                answer.and_then(|()| commit_begun(history, pager, 4))
             }),
             Work::Checkpoint(mode) => pager.checkpoint(mode).map(|_| ()),
             Work::ConvertTo(version) => pager.convert_to(version),
@@ -484,8 +451,7 @@ fn check_turns() {
             for _ in 0..12 {
                 match player.below(8) {
                     0..=3 => {
-                        let from = player.below(ROWS);
-                        let to = (from + 1 + player.below(ROWS - 1)) % ROWS;
+                        let (from, to) = pair_below(ROWS, |limit| player.below(limit));
                         if bank.move_amount(from, to, 7).is_ok() {
                             counts.lock().unwrap().0 += 1;
                         }
