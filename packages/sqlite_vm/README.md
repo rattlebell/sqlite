@@ -128,8 +128,8 @@ The machine:
   an `Option`, and `None` takes the hook away.
 - `counters` holds `changes()`, `total_changes()`, and `last_insert_rowid()`, of which `set_last_insert_rowid` sets the
   last one, and `statement_counters` what the runs of one statement did, as `StatementCounters`. `is_in_transaction`
-  answers whether a transaction begun by hand is open, and `is_statement_running` whether a statement stands on a row.
-  `set_defer_foreign_keys` is the pragma of that name, which `defers_foreign_keys` reads.
+  answers whether a transaction begun by hand is open, and `is_statement_running` whether a statement stands between its
+  beginning and its end. `set_defer_foreign_keys` is the pragma of that name, which `defers_foreign_keys` reads.
 - `open_blob` holds a text or a blob of a row open as a statement, for `blob_length`, `read_blob`, `write_blob`, and
   `finalize`. Its program finds the value by `Instruction::LocateValue`.
 - `take_changed_schemas` names the databases whose schema has to be read anew, for whoever keeps the schemas.
@@ -188,6 +188,9 @@ Virtual tables, with the traits of the [C interface](https://sqlite.org/vtab.htm
   `check_integrity` do nothing unless a table that keeps something in the database says what.
 - `TableWriter::update` is one change of a row under a `ConflictResolution`. The other methods are the points of the
   transaction and its savepoints, for a table that keeps rows in memory.
+- A module can stand around another one and change what passes between that and the machine, as a layer that turns texts
+  into another encoding does. `ConnectedTable::into_parts` gives the table that the inner one made, `FilterCall::lists`
+  is a `ListSource` that the layer puts its own around, and `Row::new` makes the row of a `HostStatement` of its own.
 - `VirtualTable::new(module, database, name, arguments)` is the handle of one table, and `VirtualTable::eponymous` that
   of an eponymous one. The planner asks it for the `declaration`, for `find_function`, and for `best_index`, which holds
   the answer of the module against the `IndexQuestion` and gives a `CheckedPlan`. The machine never asks for a plan.

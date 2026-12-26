@@ -8,6 +8,7 @@ import { judgeStatementAnswers } from '../schema/statement-differences.mjs';
 import { askPackage, askSqlite, expectSameVerdicts, formatAnswers, loadRows, pickTexts } from '../syntax/judging.mjs';
 import { buildMutatedStatement, createMutationSource, narrowMutationSource } from '../syntax/mutations.mjs';
 import {
+  addAccesses,
   buildRunQuestion,
   buildStatementQuestion,
   decodeHex,
@@ -16,6 +17,7 @@ import {
   joinLinesBehindSemicolon,
   normalizeLineEnds,
   normalizeShownText,
+  parseAccesses,
   statementToHex,
 } from '../syntax/questions.mjs';
 import { createSeedCases } from '../topics.mjs';
@@ -57,7 +59,6 @@ const wideKeys = [996, 997, 998, 999].flatMap((count) =>
 });
 
 const explainPattern = /^explain(?:\s+query\s+plan)?\b\s*/iu;
-const heardAccessPattern = /^authorizer: (?<access>.*?) -> OK\n/gmsu;
 
 const prepareStatement = async (session, statement) =>
 {
@@ -74,23 +75,8 @@ const prepareStatement = async (session, statement) =>
   return {
     isTaken: true,
     tail: Number(tail),
-    accesses: accesses.split(',').filter((access) => access !== '').map((access) => normalizeShownText(decodeHex(access))),
+    accesses: parseAccesses(accesses),
     names: names === '-' ? null : names.split(',').map((name) => normalizeShownText(decodeHex(name))),
-  };
-};
-
-// The answer to a statement with the accesses the authorizer of the shell heard of before it.
-const buildAccessQuestion = (statement) =>
-{
-  const { command, parseAnswer } = buildStatementQuestion(statement);
-
-  return {
-    command: `.auth on\n${command}\n.auth off`,
-    // An error stands before or behind these lines.
-    parseAnswer: (answer) => ({
-      ...parseAnswer(answer.replaceAll(heardAccessPattern, '')),
-      accesses: Array.from(answer.matchAll(heardAccessPattern), (match) => normalizeShownText(match.groups.access)),
-    }),
   };
 };
 
@@ -101,7 +87,7 @@ const askBehindExplain = async (session, statement) =>
   const explained = explainPattern.test(statement) ? statement : `EXPLAIN ${statement}`;
   const packageAnswer = await prepareStatement(session, explained);
   const text = packageAnswer.isTaken ? explained.slice(0, packageAnswer.tail) : explained;
-  const sqliteAnswer = await askSqlite(session, buildAccessQuestion(text));
+  const sqliteAnswer = await askSqlite(session, addAccesses(buildStatementQuestion(text)));
 
   return { text: text, sqliteAnswer: sqliteAnswer, packageAnswer: packageAnswer };
 };
