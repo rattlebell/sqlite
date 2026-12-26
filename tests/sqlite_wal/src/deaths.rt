@@ -1,0 +1,147 @@
+//! A connection that stops at any call of a step, while others read on and another one writes on right after it.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_wal::{CheckpointMode, WalError, WalSync};
+use sqlite_test_support::watched_vfs::{refuse_every_call, Refusal, WatchedVfs};
+
+use super::bank::{check_files, lock, number_of, Change, Site, Teller, ANY_CHANGE};
+use super::c_reader::CReader;
+use super::starts::{all_starts, Start};
+use super::support::{join_index, write_number};
+
+const SYNC: WalSync = WalSync::Commits;
+
+/// Where the second copy of the header has its count of changes (`iChange`).
+const SECOND_CHANGE_COUNT_AT: u64 = 48 + 8;
+
+/// What the one does that dies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Commits, and starts a log anew that the database file has.
+    Commit,
+    Checkpoint(CheckpointMode),
+    /// Begins behind a writer that died between the two copies of the header, and so reads the log.
+    Recover,
+    /// Closes the log as the last one, so nobody reads meanwhile.
+    Close,
+}
+
+const STEPS: [Step; 7] = [
+    Step::Commit,
+    Step::Checkpoint(CheckpointMode::Passive),
+    Step::Checkpoint(CheckpointMode::Full),
+    Step::Checkpoint(CheckpointMode::Restart),
+    Step::Checkpoint(CheckpointMode::Truncate),
+    Step::Recover,
+    Step::Close,
+];
+
+/// Who reads while the one dies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readers {
+    None,
+    /// They see the last commit.
+    Current,
+    /// Another one has committed since they began.
+    Outdated,
+}
+
+const DYING_CHANGE: Change = Change { from: 2, to: 3, amount: 5, resizes: true, spills: true };
+const LATER_CHANGE: Change = Change { from: 3, to: 0, amount: 12, resizes: true, spills: false };
+
+pub fn run() {
+    for start in all_starts().iter().filter(|start| !start.is_long) {
+        for step in STEPS {
+            for readers in [Readers::None, Readers::Current, Readers::Outdated] {
+                if step == Step::Close && readers != Readers::None {
+                    continue;
+                }
+                let calls = refuse_every_call(|refusal| die(start, step, readers, refusal));
+                assert!(calls > 5, "{:?}", (start.name, step, readers, calls));
+            }
+        }
+    }
+}
+
+/// A reader of the package and one of the C library, on one snapshot.
+struct Company {
+    teller: Teller,
+    c_reader: CReader,
+}
+
+impl Company {
+    fn begin(site: &Site) -> Company {
+        let mut teller = Teller::open(site, SYNC).unwrap();
+        teller.begin_read().unwrap();
+        let mut c_reader = CReader::open(site).unwrap();
+        assert!(c_reader.try_begin());
+        Company { teller, c_reader }
+    }
+
+    fn check_snapshots(&mut self) {
+        self.teller.check_snapshot().unwrap();
+        self.c_reader.check_snapshot();
+    }
+}
+
+fn take_step(site: &Site, teller: Option<Teller>, step: Step) -> Result<(), WalError> {
+    let Some(mut teller) = teller else { return Teller::open(site, SYNC)?.begin_read() };
+    match step {
+        Step::Commit => teller.make(DYING_CHANGE),
+        Step::Checkpoint(mode) => teller.checkpoint(mode).map(|_| ()),
+        Step::Recover => teller.begin_read(),
+        Step::Close => teller.close().map(|_| ()),
+    }
+}
+
+/// Lets a connection die in `step` as `refusal` says, and gives whether it got that far.
+fn die(start: &Start, step: Step, readers: Readers, refusal: Refusal) -> bool {
+    let context = (start.name, step, readers, refusal);
+    let world = start.plant();
+    let site = &world.site;
+    let mut company = (readers != Readers::None).then(|| Company::begin(site));
+    // It knows an older commit and has its place among the others, where there can be any.
+    let mut other = (step != Step::Close).then(|| Teller::open(site, SYNC).unwrap());
+    if let Some(other) = &mut other {
+        other.read().unwrap();
+        if readers == Readers::Outdated {
+            other.make(ANY_CHANGE).unwrap();
+        }
+    }
+
+    let vfs = WatchedVfs::new(world.files.clone());
+    let watched_site = site.by_way_of(Arc::new(vfs.clone()));
+    let teller = if step == Step::Recover {
+        write_number(&mut join_index(&site.vfs), SECOND_CHANGE_COUNT_AT, u32::MAX);
+        None
+    } else {
+        let mut teller = Teller::open(&watched_site, SYNC).unwrap();
+        teller.read().unwrap();
+        Some(teller)
+    };
+    vfs.refuse(refusal);
+    let answer = take_step(&watched_site, teller, step);
+    let is_reached = vfs.lift_refusal();
+    assert!(answer.is_ok() || is_reached, "{:?}", (context, answer));
+
+    // The next program finds every commit even if all of them die here.
+    check_files(&world.files, &site.ledger);
+    let mut check_company = || company.iter_mut().for_each(Company::check_snapshots);
+    check_company();
+    let mut other = other.unwrap_or_else(|| Teller::open(site, SYNC).unwrap());
+    other.make(LATER_CHANGE).unwrap();
+    check_company();
+    let mut newcomer = Teller::open(site, SYNC).unwrap();
+    newcomer.checkpoint(CheckpointMode::Restart).unwrap();
+    check_company();
+    newcomer.make(ANY_CHANGE).unwrap();
+    check_company();
+    drop(company);
+    let outcome = other.checkpoint(CheckpointMode::Truncate).unwrap();
+    assert_eq!((outcome.is_busy, outcome.frame_count), (false, 0), "{:?}", context);
+    let number = number_of(&newcomer.read().unwrap());
+    assert_eq!(number, lock(&site.ledger).standing(), "{:?}", context);
+    check_files(&world.files, &site.ledger);
+    is_reached
+}
