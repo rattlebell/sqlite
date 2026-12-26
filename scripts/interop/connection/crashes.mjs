@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setImmediate } from 'node:timers/promises';
 
 import { expectAnswer, expectHalfWritten, expectText, loadFile, loadFileSize } from '../bench.mjs';
 import { expectNoDifferences } from '../differences.mjs';
@@ -9,8 +10,8 @@ import {
 } from '../planner/sessions.mjs';
 import { buildNumbers } from '../planner/sql-parts.mjs';
 
-// A program that is killed within a transaction, and what sqlite3 and the package find behind it, each in a copy of the
-// files as they were left.
+// A program that is killed within a transaction or a VACUUM, and what sqlite3 and the package find behind it, each in a
+// copy of the files as they were left.
 
 // Small enough that a transaction writes pages before its commit.
 const CACHED_PAGES = 4;
@@ -74,12 +75,12 @@ export const victims = [
   { name: 'sqlite3', start: startSqliteVictim },
 ];
 
-// The rows of every table, one line for each query, as sqlite3 reads them.
-const loadRows = async (session) =>
+// The rows of every query, one line for each, as sqlite3 reads them.
+const askForRows = async (session, queries) =>
 {
   const lines = [];
 
-  for (const query of await loadDatabaseQueries(session, 'main'))
+  for (const query of queries)
   {
     const { rows, failure } = await askSqlite(session, query);
     assert.equal(failure, null, query);
@@ -87,6 +88,44 @@ const loadRows = async (session) =>
   }
 
   return lines.join('\n');
+};
+
+const loadRows = async (session) => askForRows(session, await loadDatabaseQueries(session, 'main'));
+
+// The rows of the tables without those of the schema, whose places and roots a VACUUM changes, and so their order.
+const loadTableRows = async (session) =>
+{
+  const [, ...queries] = await loadDatabaseQueries(session, 'main');
+
+  return askForRows(session, queries.toSorted());
+};
+
+// What load finds in the files as they are now. sqlite3 reads a copy, because a victim may keep them to itself.
+const loadCommitted = async (session, load) =>
+{
+  await session.bench.copyDatabase('committed.db');
+  await openSqliteFile(session.sqlite, 'committed.db');
+  const rows = await load(session);
+  await openSqliteFile(session.sqlite, ':memory:');
+
+  return rows;
+};
+
+// Has both programs read and write what the victim left, each in a copy of the files. rowsBefore is what load found
+// before.
+const expectRecovery = async (session, load, rowsBefore) =>
+{
+  await expectAnswer(session.packageProgram, 'open -', 'ok');
+  await session.bench.copyDatabase(PACKAGE_DATABASE);
+  await openSessionFiles(session);
+  expectText(await load(session), rowsBefore, 'the rows behind the kill');
+  expectNoDifferences(await findDatabaseDifferences(session, 'main'));
+
+  // Both go on with what they recovered, and leave whole files.
+  const { differences } = await compareStatement(session, 'DELETE FROM t WHERE a > 100');
+  expectNoDifferences([...differences, ...(await findDatabaseDifferences(session, 'main'))]);
+  await openSessionFiles(session, { sqliteFile: ':memory:', packageFile: '-' });
+  expectNoDifferences(await findFileDifferences(session));
 };
 
 export const checkCrash = async (bench, { victim, isWalMode, layout }) =>
@@ -103,12 +142,7 @@ export const checkCrash = async (bench, { victim, isWalMode, layout }) =>
     await run(statement);
   }
 
-  // The bystander reads what was committed before the transaction that will be lost. It needs a copy of the files,
-  // because the victim may keep them to itself.
-  await bench.copyDatabase('committed.db');
-  await openSqliteFile(session.sqlite, 'committed.db');
-  const rowsBefore = await loadRows(session);
-  await openSqliteFile(session.sqlite, ':memory:');
+  const rowsBefore = await loadCommitted(session, loadRows);
   const fileBefore = await loadFile(bench.databasePath);
   const logSizeBefore = await loadFileSize(bench.walPath);
 
@@ -129,15 +163,78 @@ export const checkCrash = async (bench, { victim, isWalMode, layout }) =>
     await expectHalfWritten(bench, fileBefore);
   }
 
-  await expectAnswer(session.packageProgram, 'open -', 'ok');
-  await bench.copyDatabase(PACKAGE_DATABASE);
-  await openSessionFiles(session);
-  expectText(await loadRows(session), rowsBefore, 'the rows behind the kill');
-  expectNoDifferences(await findDatabaseDifferences(session, 'main'));
+  await expectRecovery(session, loadRows, rowsBefore);
+};
 
-  // Both go on with what they recovered, and leave whole files.
-  const { differences } = await compareStatement(session, 'DELETE FROM t WHERE a > 100');
-  expectNoDifferences([...differences, ...(await findDatabaseDifferences(session, 'main'))]);
-  await openSessionFiles(session, { sqliteFile: ':memory:', packageFile: '-' });
-  expectNoDifferences(await findFileDifferences(session));
+// Enough pages that a VACUUM takes much longer than a look at the size of a file.
+const vacuumSetup = [
+  ...setup,
+  `${buildNumbers(3000)} INSERT INTO t(b, c) SELECT i, hex(zeroblob(400)) || i FROM n`,
+  'DELETE FROM t WHERE a % 7 = 0',
+];
+
+const MOST_ATTEMPTS = 20;
+
+// Runs a VACUUM and kills its program once the file at path has more than size bytes: whether the VACUUM was still
+// going on then.
+const killWithinVacuum = async ({ program, run }, { path, size }) =>
+{
+  let ending = null;
+  const ended = run('VACUUM').then(
+    () =>
+    {
+      ending = { failure: null };
+    },
+    (error) =>
+    {
+      ending = { failure: error };
+    },
+  );
+
+  while (ending === null && (await loadFileSize(path)) <= size)
+  {
+    await setImmediate();
+  }
+
+  // The program that is killed gives no answer, and only a failure from before is one of the VACUUM.
+  const endingBeforeKill = ending;
+  await program.kill();
+  await ended;
+
+  if (endingBeforeKill !== null && endingBeforeKill.failure !== null)
+  {
+    throw endingBeforeKill.failure;
+  }
+
+  return endingBeforeKill === null;
+};
+
+// The victim is killed within a VACUUM, once its journal or its log grew by writtenShare of the pages of the file.
+// pragmas are statements that ask for another form of the file before.
+export const checkVacuumCrash = async (bench, { victim, isWalMode, layout, writtenShare, pragmas }) =>
+{
+  const session = await openSession(bench, 'connection');
+  await startDatabase(session, { ...layout, isWalMode: isWalMode, setup: vacuumSetup });
+  await openSqliteFile(session.sqlite, ':memory:');
+  const rowsBefore = await loadCommitted(session, loadTableRows);
+  const path = isWalMode ? bench.walPath : bench.journalPath;
+  const writtenSize = Math.floor((await loadFileSize(bench.databasePath)) * writtenShare);
+  let isKilledWithin = false;
+
+  // One that was over before the kill left the same rows, so the next one begins as this one did.
+  for (let i = 0; i < MOST_ATTEMPTS && !isKilledWithin; i += 1)
+  {
+    const started = await victim.start(bench, layout);
+
+    for (const pragma of pragmas)
+    {
+      await started.run(pragma);
+    }
+
+    const sizeBefore = isWalMode ? await loadFileSize(path) : 0;
+    isKilledWithin = await killWithinVacuum(started, { path: path, size: sizeBefore + writtenSize });
+  }
+
+  assert.ok(isKilledWithin, `a VACUUM was killed before its end in ${MOST_ATTEMPTS} attempts`);
+  await expectRecovery(session, loadTableRows, rowsBefore);
 };

@@ -158,6 +158,43 @@ fn sell(connection: &mut Connection, title: &str) -> Result<bool, Error> {
   same script, since it would commit by itself.
 - A rollback ends every `Rows` over what it undid, whose next row is `ErrorKind::Aborted`.
 
+## Several databases
+
+`ATTACH` opens a further file on the connection, up to `Limits::attached`, 10 by default and 125 at most. Its name and
+that of the file are expressions, so both can be parameters:
+
+```rust
+/// Takes every book of the shop in the file at `path`, and gives how many these are.
+fn take_over(connection: &Connection, path: &str) -> Result<u64, Error> {
+    connection.execute("ATTACH ? AS other", (path,))?;
+    let taken = connection.execute("INSERT INTO main.book SELECT * FROM other.book", ());
+    connection.execute("DETACH other", ())?;
+    taken
+}
+```
+
+- **A transaction writes one of them**, whatever it reads, and beside it the temporary one. A second one, also one in
+  memory, is the error `a transaction cannot write several databases`, where SQLite commits them together. `BEGIN
+  IMMEDIATE`, `BEGIN EXCLUSIVE`, and an ANALYZE or a REINDEX without a name mean every database, so while one is attached
+  they fail with it too.
+- **What the connection may, the file may**: the one of a connection that only reads is attached to be read. It comes
+  through `Settings::vfs`, a new one gets the encoding of the main one, and one with another encoding is refused, as in
+  SQLite. Without `Flag::AttachCreate` no file is created, and without `Flag::AttachWrite` none is written.
+- **A name is a path**, also one that begins with `file:`, until `Settings::attaches_uris` is on.
+- Where the program sets `cache_bytes`, `synchronous`, and what else holds for each database, it holds for one that is
+  attached later too. The journal mode is that of the file.
+
+### VACUUM
+
+`VACUUM` writes a database anew without the pages that are free, and `VACUUM INTO 'copy.db'` writes that into a file
+that is missing or empty. A `PRAGMA page_size` or a `PRAGMA auto_vacuum` before it counts for the new form, but the pages
+of a database in WAL mode keep their size, as in SQLite. A failure at any point, and the end of the program, leave the
+database as it was or as it shall be.
+
+Meanwhile it takes about as much room again for a temporary file, which `Limits::temporary_bytes` does not count, and as
+much for the journal or the log. SQLite attaches the new database, so it refuses a VACUUM where as many are attached as
+may be. Here only `VACUUM INTO` is, since that names a file.
+
 ## Errors
 
 `Error` has a `kind()` that a program acts on, the `code()` of SQLite, and a `message()`, which is that of SQLite
@@ -182,8 +219,10 @@ that of `DatabasePlace` no path. `Debug` of `Statement` shows its text, which ha
 - `journal_mode`, which the open gives the file, also into WAL mode and out of it, or `None` for the one that it has.
 - `synchronous`, `cache_bytes`, `cached_statements`, `new_database`, `locking_mode`, `secure_delete`,
   `auto_checkpoint_frames`, `max_page_count`, `temporary_storage`, `analysis_limit`, and `is_like_case_sensitive`.
+- `attaches_uris`, whether the name of a file in a statement may be a URI.
 - `limits`, how large a statement, its program, a schema, a value, and a result may be, how many instructions one
-  statement runs, and how many bytes the temporary files take. One of SQLite counts at most as its default.
+  statement runs, how many bytes the temporary files take, and how many databases are attached. One of SQLite counts at
+  most as its default, but for the last.
 - `checks_database`, whether each file is looked through before the first statement that uses it.
 - `flags`, which `Flag` is on: one for each switch by which a PRAGMA or `sqlite3_db_config` changes what the connection
   does.
@@ -214,7 +253,8 @@ Each changes the same setting as the field of `Settings` for it. These have an a
   as a statement of its own.
 - `count_changes` gives the number that `changes()` has, also for an upsert that updates and for a view with INSTEAD OF
   triggers, where SQLite counts otherwise.
-- `page_size` and `auto_vacuum` hold for the database that is named, where SQLite has one such setting for all.
+- `page_size` and `auto_vacuum` hold for the database that is named, also for its next VACUUM, where SQLite has one such
+  setting for all.
 - `auto_vacuum` leaves a file without a page as it is until something is written, so a later `page_size` or `encoding`
   still counts. SQLite writes the first page at once, which settles both.
 - `incremental_vacuum` gives no rows, where SQLite has one without a column for each page that goes back.
@@ -237,6 +277,9 @@ These differ from the library of SQLite:
 | a PRAGMA                                 | acts when it runs                 | often when it is prepared        |
 | `execute` of what changes no rows        | 0                                 | the count of the one before      |
 | a rollback beside a statement that reads | ends it                           | only with a change of the schema |
+| a transaction that writes two databases  | an error                          | commits both                     |
+| a URI behind ATTACH                      | a path, until a setting is on     | as the open of the main one says |
+| `last_insert_rowid()` behind a VACUUM    | stays                             | counts views and triggers in     |
 
 What SQL means has the defaults of the library, so foreign keys are not enforced until `Flag::ForeignKeys` is on.
 
@@ -245,7 +288,8 @@ What SQL means has the defaults of the library, so foreign keys are not enforced
 The form is that of [SQLite](https://sqlite.org/uri.html), with its messages. A parameter that this package cannot
 follow is refused, since a program would miss it in silence: `immutable=1`, `nolock=1`, `psow=0`, `modeof`, and `vfs`,
 in whose place `Settings::vfs` takes a file system. `cache=shared` changes nothing, since each connection has a cache of
-its own.
+its own. All this holds for ATTACH and `VACUUM INTO` too, once `Settings::attaches_uris` is on, and the `mode` allows no
+more than the connection has.
 
 ## Files and SQL of strangers
 
@@ -262,8 +306,10 @@ fn open_untrusted(path: &str) -> Result<Connection, Error> {
 It sets the defensive mode, in which SQL cannot write the schema or the shadow tables by hand, does not trust the
 schema, takes no string in double quotes, and has the limits that SQLite advises for
 [security](https://sqlite.org/security.html), as `Limits::high_security()` lists them. They are narrow, such as 10
-parameters and expressions of a depth of 10, so set those that your own statements need. Three things more bound what a
-file and a text can take:
+parameters and expressions of a depth of 10, so set those that your own statements need. `Limits::attached` is 0, so no
+statement names another file, neither by ATTACH nor by `VACUUM INTO`. Where you allow some, `Flag::AttachCreate`,
+`Flag::AttachWrite`, and `Settings::attaches_uris` are still off: ATTACH then only reads files that are there, while
+`VACUUM INTO` creates one all the same. Three things more bound what a file and a text can take:
 
 - **A check before the first statement.** Each file is looked through as by `PRAGMA quick_check` before the first
   statement that uses it. One with a fault is refused with `ErrorKind::Corrupt`, and `PRAGMA integrity_check` still says
@@ -289,10 +335,13 @@ fewer instructions, or run such work in a process that you can end.
   indexes can lie: `quick_check` finds a NULL in a NOT NULL column and a row that a CHECK forbids, and the file is
   refused, but it does not hold the entries of an index against the rows, so a query can miss a row, and a UNIQUE column
   can have a value twice. `PRAGMA integrity_check` finds these two. Without the check, a file can give any such row.
-- **What a text can do:** all that the connection may, so open the file read only where the text shall not write. It
-  opens no other file, since ATTACH is not there yet and `load_extension` never is. It cannot shut the connection out of
-  its own database either: a CREATE or an ALTER TABLE reads the schema that it makes, and where that cannot be read or
-  is past a limit, the statement fails and nothing of it stays.
+- **What a text can do:** all that the connection may, so open the file read only where the text shall not write. With
+  the default settings that is every file that the program may open: ATTACH reads and writes it, and `VACUUM INTO`
+  creates it, also on a connection that only reads. With `hardened`, or with `Limits::attached` at 0, it opens no other
+  file, and `load_extension` is never there. A plain VACUUM runs all the same, which takes room for a second file as
+  large as the database, beside the bound of the temporary files. It cannot shut the connection out of its own database
+  either: a CREATE or an ALTER TABLE reads the schema that it makes, and where that cannot be read or is past a limit,
+  the statement fails and nothing of it stays.
   With a PRAGMA it changes how the connection works, such as `busy_timeout`, `cache_size`, `synchronous`, `locking_mode`,
   and `journal_mode`, but none of the limits, not the defensive mode, and not the check of the file.
 
@@ -363,27 +412,29 @@ task runs a statement in between, and one whose task is dropped still runs to it
 A program with the C library, another process, or another connection can use a file at the same time, with the locks of
 SQLite. **A database in WAL mode is the exception: one connection has it alone**, from its first statement that reads
 the file to its end, and any other is refused as busy meanwhile. `PRAGMA journal_mode` and `Settings::journal_mode` put a
-database into WAL mode and out of it.
+database into WAL mode and out of it. An attached file is locked like the main one, and one in WAL mode is free again
+behind its DETACH.
 
 ## How it is held against SQLite
 
 `scripts/check-against-sqlite.sh` sends the same statements to a `Connection` and to the `sqlite3` of the release the
 port follows, and compares the rows, the messages, the codes, and the counters behind each one. Both also work in turns
 on one file, over every page size, encoding, and auto-vacuum mode, with a rollback journal and with a log that the other
-left, and `sqlite3` finds each file whole. Either one is killed within a transaction, and both then read the same rows;
-and each refuses the other by the locks of SQLite. What this version refuses as `Unsupported` is left out.
+left, and `sqlite3` finds each file whole, also those that a statement attaches or copies into. Either one is killed
+within a transaction and within a VACUUM, and both then read the same rows; and each refuses the other by the locks of
+SQLite. What this version refuses as `Unsupported` is left out.
 
 ## What is not there yet
 
-Each of these is `ErrorKind::Unsupported`, whose message names it:
+What the planner refuses is `ErrorKind::Unsupported`, whose message names it. The README of
+[`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list. Among it is every query over a virtual table,
+and every UPDATE and DELETE of one. So the full text search of [`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) and
+the R-tree and Geopoly of [`rattlebell__sqlite_rtree`](../sqlite_rtree/README.md) are there on each connection, with
+their functions, with CREATE, ALTER, and DROP of their tables, and with INSERT, but no row is found yet, also by
+`rtreecheck`, which fails. `json_each` gives none either. A query within an expression is on the list too, so the file
+behind ATTACH and `VACUUM INTO` cannot come from one.
 
-- ATTACH, DETACH, and VACUUM. A PRAGMA that SQLite does not know does nothing, as there.
-- What the planner refuses; the README of [`rattlebell__sqlite_planner`](../sqlite_planner/README.md) has the list.
-  Among it is every query over a virtual table, and every UPDATE and DELETE of one. So the full text search of
-  [`rattlebell__sqlite_fts5`](../sqlite_fts5/README.md) and the R-tree and Geopoly of
-  [`rattlebell__sqlite_rtree`](../sqlite_rtree/README.md) are there on each connection, with their functions, with
-  CREATE, ALTER, and DROP of their tables, and with INSERT, but no row is found yet, also by `rtreecheck`, which fails.
-  `json_each` gives none either.
+A PRAGMA that SQLite does not know does nothing, as there.
 
 A program cannot register functions of its own yet, nor end a statement from another thread. Many CREATE statements in a
 row take long in a database that has thousands of tables, since each of them reads the whole schema.

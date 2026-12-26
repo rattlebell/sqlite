@@ -52,12 +52,14 @@ const openSessionBeside = async (bench, sqlite, commandSet) =>
     sqlite: sqlite,
     packageProgram: bench.startTestProgram(commandSet),
     inspector: bench.startSqlite({ databaseName: ':memory:' }),
+    toComparedCounters: (counters) => counters,
   };
 };
 
 // commandSet is the one of those that share tests/src/interop/statement_operations.rt that runs the statements of the
 // package: planner, connection, fts5, or rtree. inspector is a second sqlite3, which looks at the files while the session
-// goes on, and has none of them open until it is asked to.
+// goes on, and has none of them open until it is asked to. toComparedCounters is the option of compareStatement for
+// every statement of the session that has none of its own.
 export const openSession = (bench, commandSet) => openSessionBeside(bench, bench.startSqlite(), commandSet);
 
 // The same beside the sqlite3 whose ANALYZE writes samples, and which plans by them.
@@ -360,7 +362,7 @@ export const compareStatement = async (
     isPlanLeftOut = false,
     adaptFailure = (failure) => failure,
     toComparedRows = (rows) => rows,
-    toComparedCounters = (counters) => counters,
+    toComparedCounters = session.toComparedCounters,
     packageStatement = statement,
     parameters = [],
   } = {},
