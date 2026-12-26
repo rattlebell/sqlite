@@ -26,6 +26,10 @@ What changed for a user of `rattlebell__sqlite_functions` in each release, the n
     over a group or a window.
   - `quoted_name` writes a name for a statement of SQL, `short_real_text` and `exact_real_text` a real with at most 6
     significant digits or with all it has, and `ordinal_ending` the letters behind the number of a place.
+- share the helpers of the built-in functions with other packages (#67)
+  - `integer_argument` and `real_argument` read an argument as a number, `real_value` makes the value of a function of a
+    real, and `require_length` holds a length to the limit.
+  - `FunctionDefinition::of_sqlite` is the function of a definition that is written in the code, with its properties.
 
 ## 0.2.0
 
