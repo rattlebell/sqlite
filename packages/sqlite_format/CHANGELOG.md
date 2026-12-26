@@ -23,6 +23,7 @@ What changed for a user of `rattlebell__sqlite_format` in each release, the newe
 - check the rows of a database against its schema (#64)
   - `RecordLayout` says by the header of a record where each of its values stands, as a `ValuePlace`, without the values.
   - `rowid_of_entry` reads the rowid at the end of an entry of an index.
+  - `Varint::MAX_LENGTH` is the number of bytes of the longest varint.
 
 ### Fixes
 

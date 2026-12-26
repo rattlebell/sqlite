@@ -64,8 +64,8 @@ Places and numbers:
 - `PageKind`: `TableInterior`, `TableLeaf`, `IndexInterior`, `IndexLeaf`, with `from_flags`, `flags`, `is_leaf`, and
   `tree`, the `TreeKind` of its tree.
 - `PageSet`: a set of page numbers, small also for a few pages of a large file. `new`, `insert`, `contains`, `len`.
-- `Varint { value, length }`: `read(bytes)`, `length_of(value)`, and `append(value, bytes)`. `get_u16`, `get_u32`,
-  `put_u16`, and `put_u32` are the big-endian numbers of the format.
+- `Varint { value, length }`: `read(bytes)`, `length_of(value)`, and `append(value, bytes)`. None is longer than
+  `Varint::MAX_LENGTH`. `get_u16`, `get_u32`, `put_u16`, and `put_u32` are the big-endian numbers of the format.
 - `LOCK_BYTES_OFFSET`, `DATABASE_HEADER_LENGTH`, and `PAGE_NUMBER_LENGTH`, the 4 bytes of a page number in the file.
 
 The database header:

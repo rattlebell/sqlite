@@ -92,10 +92,12 @@ The schema:
   `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, and `foreign_key_list`.
   `SchemaPragma::from_name` finds the one a statement names, `ALL` lists them, and each has its `name` and the names of
   its `columns`.
-- `find_checked_relations(&tables, &catalog, &environment)` gives what `PRAGMA integrity_check` goes over, and
-  `find_checked_children` the tables whose foreign keys `PRAGMA foreign_key_check` follows, each with its keys and what
-  they find in their parents. `CheckedTables` says which: all of a database, or the one of a name. Both come in the
-  order in which SQLite goes through its schema.
+- `find_checked_relations(database, table, &catalog, &environment)` gives what `PRAGMA integrity_check` goes over, for
+  each database a `CheckedRelations`, and `find_checked_children` the tables whose foreign keys
+  `PRAGMA foreign_key_check` follows, each with its keys and what they find in their parents. The database and the name
+  of the table are those of the pragma, each `None` where it is not written. Without a database the first one goes over
+  every database and the second one over the main one. What they give comes in the order in which SQLite goes through a
+  schema.
 
 Statements:
 
@@ -235,8 +237,9 @@ the call, and can go to another thread. A connection that changes its functions 
 Every public type has the lawful `Eq`, `Ord`, and `Hash`, but for these. A type has no comparison where it holds, at any
 depth, a function, a collation, or an `f64`: so no bound expression and no query has one, and nothing that holds one of
 them, up to `BoundTable`, the bound statements, `PreparedStatement`, and `SchemaPlan`. `ModuleTable`, `DeclaredTable`,
-and `ModuleCall` hold the handle of a virtual table, and so a module. `TreePart`, `TreePartMut`, and `Descent` hold
-parts of a tree. `Environment` holds traits.
+and `ModuleCall` hold the handle of a virtual table, and so a module. `CheckedRelations`, `CheckedRelation`,
+`CheckedChild`, and `CheckedKey` hold a `BoundTable`, a `DeclaredTable`, or a `ParentKey`, whose index has collations.
+`TreePart`, `TreePartMut`, and `Descent` hold parts of a tree. `Environment` holds traits.
 
 ## What the packages above can rest on
 
