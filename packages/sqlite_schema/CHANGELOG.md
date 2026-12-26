@@ -162,7 +162,7 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
     is a program all the same, for which the authorizer is asked, so a refusal of what that writes refuses the
     statement. The key was not there at all.
   - `BoundInsert::is_alone` is also said of a row that can replace others.
-- type the columns of queries behind FROM as SQLite does (#89)
+- type the columns of queries behind FROM as SQLite does (#90)
   - `BoundSource` has the field `original`, the number of the source that it is a copy of, or its own.
     `Numbering::renew` keeps it.
   - `QueryOrigin::View` has the field `database`, the one whose schema has the view.
@@ -216,10 +216,12 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - tell which columns an index rests on (#77)
   - `Table::is_indexed` answers whether the key or the WHERE of an index would be wrong behind a write over a value of a
     column in place, as SQLite decides it for a blob that is opened to be written.
-- type the columns of queries behind FROM as SQLite does (#89)
+- type the columns of queries behind FROM as SQLite does (#90)
   - `BoundSelect::result_type` gives the type that a query brings to a comparison, and
     `BoundExpression::collation_for_compound` the collation by which a compound compares its rows.
-  - `BoundSelect::of_core` is public and builds a query with nothing behind it.
+  - `BoundSelect::of_core` is public and builds a query with nothing behind it. `BoundSource::new` builds a source that
+    nothing is joined to, and `Table::of_columns`, which is public too, a table without constraints and indexes.
+  - `numbered_column` is public and gives the name of a column that has none, such as `column1`.
 
 ### Fixes
 
@@ -247,10 +249,18 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 - take a RETURNING in a trigger that IF NOT EXISTS finds there (#81)
   - `CREATE TRIGGER IF NOT EXISTS` over a trigger that exists does nothing, whatever RETURNING its statements have, as in
     SQLite. For a new trigger it is refused as before, with `cannot use RETURNING in a trigger`.
-- type the columns of queries behind FROM as SQLite does (#89)
+- type the columns of queries behind FROM as SQLite does (#90)
   - A query behind FROM within an expression, over a column of another query behind the FROM around it, has no type yet
     for that column, as in `SELECT (SELECT y FROM (SELECT o.b AS y)) FROM (SELECT b FROM t) AS o`. It had the affinity
     and the collation of `b`. The columns of a view keep theirs.
+  - A column of a recursive common table that is the shared column of a FULL JOIN with this table goes by the affinity
+    that the column of the table has by then. It went by the one that the first queries give.
+  - A compound that a query around it orders, because of a COLLATE, sorts a column of a query behind FROM by `BINARY`
+    where its term has no COLLATE, as in `SELECT x, y FROM (SELECT n AS x, k AS y FROM t) UNION SELECT 'B', 'z' ORDER BY
+    1, 2 COLLATE nocase`. It sorted by the collation of `n`, which counts only for a column of a table or of a view.
+  - An operator with a COLLATE in one operand compares by that of an alias before it, as in
+    `SELECT a COLLATE nocase AS x FROM t WHERE (x || ('' COLLATE rtrim)) = 'A'`, which compares by `nocase`. It compared
+    by `rtrim`. Without a COLLATE that is written in it, the operator still compares by `BINARY`.
   - A compound that a query around it orders, because of a COLLATE, brings the affinity of its column to a comparison,
     as in `5 = (SELECT b FROM t UNION SELECT 'x' ORDER BY 1 COLLATE nocase)`. It brought that of its last query.
   - A COLLATE behind the first value of a row is none for a compound, as in

@@ -129,7 +129,10 @@ What a planner does with a bound statement:
 - `Element` and `IfMatched` are kinds of expressions that a planner makes and `prepare` never gives.
 - `BoundExpression::compared`, `binary`, and `joined` make a comparison, two operands with an operator between them, and
   a row of conditions as one tree that stays low. `RowField::of` says what holds a column of a table, which is the rowid
-  for another name of it, and `SourceName::of` is the name of a source that no statement wrote.
+  for another name of it, `SourceName::of` is the name of a source that no statement wrote, and `BoundSource::new` such
+  a source, which nothing is joined to yet.
+- `Table::of_columns` is a table that no statement declares: columns with a rowid, and no constraint and no index.
+  `numbered_column` is the name of a column that has none, `column1` for the first one, as in rows of VALUES.
 - `GroupTerm::result` is the result that a term of GROUP BY stands for. SQLite takes the value of it from the group
   where the result, behind COLLATE and `likely` with its kin, is no plain column of a source of the query. Such a column
   it reads from a row of the group, like every other result.
