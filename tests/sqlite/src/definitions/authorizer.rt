@@ -3,12 +3,15 @@
 
 use std::sync::{Arc, Mutex};
 
-use rattlebell__sqlite::{Access, Action, Authorization, Connection, ErrorKind, MemoryVfs, TransactionOperation};
+use rattlebell__sqlite::{
+    Access, Action, Authorization, Connection, ErrorKind, MemoryVfs, Settings, TransactionMode, TransactionOperation,
+    TransactionOptions, Vfs,
+};
 use rattlebell__sqlite_schema::Authorizer;
 use sqlite_schema_tests::support::TestAuthorizer;
 
 use super::ledger::Ledger;
-use crate::support::{connect, connect_to, failure, rows};
+use crate::support::{connect, connect_to, failure, message, rows, settings_over};
 
 const SHOP: &str = "CREATE TABLE t(a, b DEFAULT (abs(-1))); CREATE TABLE log(a); \
     CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log VALUES(new.a); END";
@@ -21,12 +24,17 @@ pub fn run() {
     a_table_that_is_connected_first_is_heard_once();
     the_sql_of_a_table_is_heard();
     the_ends_of_a_transaction_are_not_heard();
+    a_begin_that_is_left_out_is_an_error();
+    a_vacuum_is_heard_as_it_runs();
+    a_refused_vacuum_does_nothing();
+    optimize_is_heard_with_what_it_analyzes();
+    the_check_of_a_file_is_not_heard();
     nobody_is_asked_any_more();
     a_closure_can_keep_a_count();
 }
 
 /// Has every access allowed but those that get one of these answers, and written down.
-fn hear(connection: &Connection, answers: &[(&'static str, Authorization)]) -> Arc<TestAuthorizer> {
+pub fn hear(connection: &Connection, answers: &[(&'static str, Authorization)]) -> Arc<TestAuthorizer> {
     let authorizer = TestAuthorizer::new(answers);
     let asked = Arc::clone(&authorizer);
     connection.set_authorizer(Some(Box::new(move |access| asked.authorize(access)))).unwrap();
@@ -188,7 +196,7 @@ fn the_sql_of_a_table_is_heard() {
     // Its table can be out of reach for the statements of the table itself.
     hear(&connection, &[("INSERT 'a_rows' NULL 'main' NULL", Authorization::Deny)]);
     assert_eq!(failure(insert.execute(())), (ErrorKind::Unauthorized, 23, String::from("not authorized")));
-    assert_eq!(rows(&connection, "SELECT entry FROM a_rows"), ["one"]);
+    assert_eq!(rows(&connection, "SELECT text FROM a_rows"), ["one"]);
 }
 
 /// They run no text, and a transaction that began has to end.
@@ -200,6 +208,125 @@ fn the_ends_of_a_transaction_are_not_heard() {
     transaction.commit().unwrap();
     drop(connection.begin().unwrap());
     assert_eq!(heard.take_heard(), ["TRANSACTION 'BEGIN' NULL NULL NULL"]);
+}
+
+/// Without the command there is no transaction of its own that a guard could hold, so none is given out, and one that
+/// is open stays as it is.
+fn a_begin_that_is_left_out_is_an_error() {
+    let message = String::from("the authorizer left out the start of the transaction");
+    let left_out = (ErrorKind::Unauthorized, 23, message);
+    let mut connection = connect_to(SHOP);
+    hear(&connection, &[("TRANSACTION 'BEGIN' NULL NULL NULL", Authorization::Ignore)]);
+    assert_eq!(failure(connection.begin()), left_out);
+    assert_eq!(failure(connection.begin_with(TransactionOptions { mode: TransactionMode::Immediate })), left_out);
+    assert_eq!(connection.is_autocommit(), Ok(true));
+
+    connection.set_authorizer(None).unwrap();
+    connection.run_script("BEGIN; INSERT INTO log VALUES(1)").unwrap();
+    hear(&connection, &[("TRANSACTION 'BEGIN' NULL NULL NULL", Authorization::Ignore)]);
+    assert_eq!(failure(connection.begin()), left_out);
+    assert_eq!(connection.is_autocommit(), Ok(false));
+    connection.execute("COMMIT", ()).unwrap();
+    assert_eq!(rows(&connection, "SELECT a FROM log"), ["1"]);
+
+    hear(&connection, &[("SAVEPOINT 'BEGIN' 'rattlebell_savepoint_1' NULL NULL", Authorization::Ignore)]);
+    let mut transaction = connection.begin().unwrap();
+    transaction.execute("INSERT INTO log VALUES(2)", ()).unwrap();
+    assert_eq!(failure(transaction.savepoint()), left_out);
+    transaction.commit().unwrap();
+    assert_eq!(rows(&connection, "SELECT a FROM log"), ["1", "2"]);
+}
+
+/// SQLite attaches the new database by a statement that it prepares then, behind what refuses the VACUUM itself.
+fn a_vacuum_is_heard_as_it_runs() {
+    let files = MemoryVfs::new(1, 0);
+    let connection = connect(&files);
+    connection.run_script(SHOP).unwrap();
+    let heard = hear(&connection, &[]);
+    let [plain, into] = ["VACUUM", "VACUUM INTO 'co' || ?"].map(|sql| connection.prepare(sql).unwrap());
+    assert!(heard.take_heard().is_empty());
+    for _ in 0..2 {
+        plain.execute(()).unwrap();
+        assert_eq!(heard.take_heard(), ["ATTACH '' NULL NULL NULL"]);
+    }
+    into.execute(("py.db",)).unwrap();
+    assert_eq!(heard.take_heard(), ["ATTACH 'copy.db' NULL NULL NULL"]);
+    // Nothing is attached for the temporary database, and none of these comes so far.
+    connection.execute("VACUUM temp", ()).unwrap();
+    assert_eq!(message(&connection, "VACUUM INTO 5").1, "non-text filename");
+    connection.execute("BEGIN", ()).unwrap();
+    heard.take_heard();
+    assert_eq!(message(&connection, "VACUUM").1, "cannot VACUUM from within a transaction");
+    assert!(heard.take_heard().is_empty());
+}
+
+/// SQLite ends the program where the ATTACH is ignored, so there is nothing to follow.
+fn a_refused_vacuum_does_nothing() {
+    for answer in [Authorization::Deny, Authorization::Ignore] {
+        let files = MemoryVfs::new(1, 0);
+        let connection = connect(&files);
+        connection.run_script(SHOP).unwrap();
+        connection.run_script("INSERT INTO t VALUES(1, 2); DROP TABLE t").unwrap();
+        let answers = ["ATTACH '' NULL NULL NULL", "ATTACH 'copy.db' NULL NULL NULL"].map(|access| (access, answer));
+        hear(&connection, &answers);
+        let free_pages = rows(&connection, "PRAGMA freelist_count");
+        assert_ne!(free_pages, ["0"]);
+        for sql in ["VACUUM", "VACUUM INTO 'copy.db'"] {
+            let refused = (ErrorKind::Unauthorized, 23, String::from("authorization denied"));
+            assert_eq!(failure(connection.execute(sql, ())), refused, "{sql}");
+        }
+        assert_eq!(rows(&connection, "PRAGMA freelist_count"), free_pages);
+        assert!(!files.exists("/copy.db").unwrap());
+        // It is asked for before the limit, which refuses the ATTACH itself.
+        connection.harden().unwrap();
+        assert_eq!(message(&connection, "VACUUM INTO 'copy.db'").0, 23);
+        connection.set_authorizer(None).unwrap();
+        assert_eq!(message(&connection, "VACUUM INTO 'copy.db'").1, "too many attached databases - max 0");
+    }
+}
+
+/// SQLite looks at the size of a table without a statement, and runs the ANALYZE as one.
+fn optimize_is_heard_with_what_it_analyzes() {
+    let connection = connect_to("CREATE TABLE t(a); CREATE INDEX i ON t(a); INSERT INTO t VALUES(1), (2)");
+    let heard = hear(&connection, &[]);
+    assert_eq!(rows(&connection, "PRAGMA optimize(3)"), ["ANALYZE \"main\".\"t\""]);
+    assert_eq!(heard.take_heard(), ["PRAGMA 'optimize' '3' NULL NULL"]);
+    connection.execute("PRAGMA optimize", ()).unwrap();
+    let accesses = heard.take_heard();
+    assert_eq!(accesses[0], "PRAGMA 'optimize' NULL NULL NULL");
+    assert!(accesses.contains(&String::from("ANALYZE 't' NULL 'main' NULL")));
+    assert!(!accesses.iter().any(|access| access.starts_with("READ 't'")), "{accesses:?}");
+}
+
+/// The check is one of the connection, also what a module runs for it. So the answers for a statement that the check
+/// comes before neither refuse it nor make the file look damaged.
+fn the_check_of_a_file_is_not_heard() {
+    let files = MemoryVfs::new(1, 0);
+    let script = "CREATE TABLE book(title); INSERT INTO book VALUES('Emma'); \
+        CREATE VIRTUAL TABLE papers USING fts5(body); INSERT INTO papers VALUES('a word')";
+    connect(&files).run_script(script).unwrap();
+    for answer in [Authorization::Deny, Authorization::Ignore] {
+        let settings = settings_over(Arc::new(files.clone()));
+        let hardened = Settings { place: settings.place, vfs: settings.vfs, ..Settings::hardened() };
+        let connection = Connection::open_with(hardened).unwrap();
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let notes = Arc::clone(&heard);
+        let allow_books = move |access: &Access<'_>| {
+            notes.lock().unwrap().push(format!("{:?}", access.action));
+            match access.action {
+                Action::Select => Authorization::Allow,
+                Action::Read { table, .. } if table.as_bytes() == b"book" => Authorization::Allow,
+                _ => answer,
+            }
+        };
+        connection.set_authorizer(Some(Box::new(allow_books))).unwrap();
+        assert_eq!(rows(&connection, "SELECT title FROM book"), ["Emma"]);
+        assert_eq!(heard.lock().unwrap().len(), 2);
+        // Behind the check the statements of a module are heard again.
+        let insert = connection.execute("INSERT INTO papers VALUES('another')", ());
+        assert!(insert.is_err() || answer == Authorization::Ignore);
+        assert!(heard.lock().unwrap().len() > 2);
+    }
 }
 
 fn nobody_is_asked_any_more() {
