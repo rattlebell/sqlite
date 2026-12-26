@@ -8,7 +8,7 @@ What changed for a user of `rattlebell__sqlite_planner` in each release, the new
 
 - add the package rattlebell__sqlite_planner (#25)
 - plan by the samples of sqlite_stat4 (#68)
-- check the rows of a database against its schema (#64)
+- check the rows of a database against its schema (#71)
   - `plan_integrity_check` and `plan_foreign_key_check` choose how `PRAGMA integrity_check`, `quick_check`, and
     `foreign_key_check` are carried out, each as a plan whose `compile` gives one program, also over several databases.
     `IntegrityCheck::of_pragma` reads the value of the first two.

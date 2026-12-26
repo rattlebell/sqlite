@@ -12,7 +12,7 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
   - `Btree::clear_tree`, `drop_tree`, `count_entries`, and `check_integrity` take `goes_on: &mut dyn FnMut() -> bool` as
     their last argument and ask it with every hundredth page. Its `false` is the new
     `BtreeError::Interrupted`. A caller that never ends them passes `&mut || true`.
-- check the rows of a database against its schema (#64)
+- check the rows of a database against its schema (#71)
   - `Btree::check_integrity` takes an `IntegrityScope`, what it checks beside the trees, and gives an `IntegrityReport`:
     the faults, and how many entries each tree has. `IntegrityScope::Database` checks what it did before.
 
@@ -36,7 +36,7 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
 - tell the page size of an empty database (#39)
   - `Btree::begin_write` keeps the transaction that reads where the first page of an empty database cannot be made. It
     ended that after a failure of the file system, and answered a failure of the way back in place of the first one.
-- check the rows of a database against its schema (#64)
+- check the rows of a database against its schema (#71)
   - A search by a key looks at the cells that SQLite looks at, and at the last page first, so that both find the same
     entry in a tree whose keys are out of order.
 - lay out pages as sqlite does when it replaces and fills (#27)
