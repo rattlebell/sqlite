@@ -771,22 +771,22 @@ Measured on 2026-12-26 on Intel(R) Xeon(R) Processor @ 2.10GHz, 4 cores:
 version 0.1.0 of this package, built by Rattle 3237c1496bb7 with `-O3`,
 against SQLite 3.54.1 in Node 24.24.0.
 
-| What                                                      | This package | SQLite | Ratio |     Spread |
-| --------------------------------------------------------- | -----------: | -----: | ----: | ---------: |
-| Open the file, run one query, close: 200 times            |       171 ms |  12 ms |  14.9 |  9 %, 27 % |
-| INSERT 100,000 rows in one transaction                    |       464 ms | 107 ms |   4.3 |   7 %, 7 % |
-| INSERT 1,000 rows, each in its own transaction            |       678 ms | 631 ms |   1.1 | 33 %, 26 % |
-| Find a row by its rowid, 100,000 times                    |       865 ms | 461 ms |   1.9 | 11 %, 14 % |
-| Find a row by an index, 100,000 times                     |       974 ms | 444 ms |   2.2 |   4 %, 2 % |
-| Filter 100,000 rows without an index                      |        56 ms | 6.3 ms |   8.8 |  4 %, 39 % |
-| Sort 100,000 rows and read them all                       |       223 ms |  59 ms |   3.8 |   2 %, 6 % |
-| Join 100,000 rows with another table by its index         |       385 ms |  80 ms |   4.8 |  3 %, 32 % |
-| UPDATE a row by an index, 10,000 times in one transaction |        92 ms |  25 ms |   3.6 |  1 %, 15 % |
-| DELETE a row by an index, 10,000 times in one transaction |       113 ms |  32 ms |   3.5 | 35 %, 22 % |
-| LIKE over 100,000 texts                                   |        67 ms |  10 ms |   6.6 |  3 %, 10 % |
-| `json_extract` over 100,000 texts                         |       119 ms |  34 ms |   3.6 |   3 %, 4 % |
-| Run the same text 20,000 times, without `prepare`         |       170 ms | 160 ms |   1.1 |   1 %, 7 % |
-| Run 2,000 different texts                                 |       169 ms |  20 ms |   8.6 |   5 %, 5 % |
+| What                                                      | This package |  SQLite | Ratio |     Spread |
+| --------------------------------------------------------- | -----------: | ------: | ----: | ---------: |
+| Open the file, run one query, close: 200 times            |        96 ms |  9.8 ms |   9.8 |  9 %, 38 % |
+| INSERT 100,000 rows in one transaction                    |       474 ms |  113 ms |   4.2 |  3 %, 13 % |
+| INSERT 1,000 rows, each in its own transaction            |       481 ms |  489 ms |   1.0 | 10 %, 11 % |
+| Find a row by its rowid, 100,000 times                    |       806 ms |  444 ms |   1.8 |   0 %, 2 % |
+| Find a row by an index, 100,000 times                     |       934 ms |  441 ms |   2.1 |   2 %, 2 % |
+| Filter 100,000 rows without an index                      |        53 ms |  5.8 ms |   9.2 |   1 %, 6 % |
+| Sort 100,000 rows and read them all                       |       218 ms |   60 ms |   3.6 |   1 %, 3 % |
+| Join 100,000 rows with another table by its index         |       375 ms |   73 ms |   5.1 |   1 %, 0 % |
+| UPDATE a row by an index, 10,000 times in one transaction |        90 ms |   23 ms |   3.9 |   2 %, 8 % |
+| DELETE a row by an index, 10,000 times in one transaction |       112 ms |   32 ms |   3.5 |   8 %, 5 % |
+| LIKE over 100,000 texts                                   |        67 ms | 10.0 ms |   6.7 |  2 %, 29 % |
+| `json_extract` over 100,000 texts                         |       125 ms |   32 ms |   3.8 |   5 %, 1 % |
+| Run the same text 20,000 times, without `prepare`         |       167 ms |  176 ms |   1.0 |   2 %, 3 % |
+| Run 2,000 different texts                                 |       177 ms |   18 ms |  10.0 |   6 %, 2 % |
 
 - **The times are medians** of 5 to 15 runs in turns, each on a file of its own with the default settings of either
   side. The spread is the width of the middle half of them, as a part of the median, first for this package and then for
