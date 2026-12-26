@@ -256,9 +256,13 @@ const failingSetup = [
   'CREATE INDEX bx ON b(x)',
   'CREATE TABLE empty(id INTEGER PRIMARY KEY, x, y)',
   'CREATE INDEX emptyx ON empty(x)',
+  'CREATE TABLE w(k, m, c AS (coalesce(m, 1) + 1), d, PRIMARY KEY(k, m DESC)) WITHOUT ROWID',
   'INSERT INTO a VALUES (1, 1), (2, 2), (3, 3), (9, 4)',
   "INSERT INTO b VALUES (1, '[1]'), (2, '['), (2, '[3]')",
-  ...writeStatistics([['a', null, '1000000'], ['b', 'bx', '1000 2'], ['empty', 'emptyx', '1000 2']]),
+  "INSERT INTO w(k, m, d) VALUES (1, 0, '['), (1, -1, '[1]'), (2, -1, '['), (3, 5, '[2]')",
+  ...writeStatistics([
+    ['a', null, '1000000'], ['b', 'bx', '1000 2'], ['empty', 'emptyx', '1000 2'], ['w', 'w', '1000 2 1'],
+  ]),
 ];
 
 // The conditions over the table alone run for each of its rows before the loop finds any, and what is missed in an
@@ -290,6 +294,26 @@ const failing = {
     `SELECT a.y FROM a ${join} b ON b.x = a.x AND b.y > 1 AND b.y = a.y ${join} empty
       ON empty.id = json_extract('[', a.y) AND empty.y > 1`,
   ]),
+};
+
+// Beside a filter SQLite checks what the key holds before what is computed, in a table WITHOUT ROWID too, whose key is
+// the row. So the error comes from the condition that it checks first, and only for a row that gets there.
+const ordered = {
+  name: 'the order of the conditions beside a Bloom filter over a PRIMARY KEY',
+  setup: failingSetup,
+  statements: joinWords.flatMap((join) => [
+    // The key leaves every row out, or some, or none, behind a computed column whose condition fails.
+    `w.c = a.y + ${FAILING} AND w.m + a.y > 9`, `w.c = a.y + ${FAILING} AND w.m + a.y > 7`,
+    `json_extract('[', w.c + a.y) AND +w.k > a.y`, `json_extract('[', w.c + a.y) AND w.m + a.y > -9`,
+    `json_extract(w.d, '$[' || (w.c - w.c) || ']') < a.y AND w.m + a.y <> 1`,
+    // The other way round it fails for the key already, and a search leaves rows out before any condition.
+    `w.c > a.y + 9 AND json_extract('[', w.m + a.y)`, `w.c = a.y + ${FAILING} AND w.m > a.y + 9`,
+    `CASE a.y WHEN ${FAILING} THEN 1 WHEN w.c THEN 2 END AND w.k IS a.y + 1`,
+  ].flatMap((condition) => [
+    `SELECT a.y, w.m FROM a ${join} w ON w.k = a.x AND w.d > 'A' WHERE ${condition}`,
+    `SELECT a.y, w.m FROM a ${join} w ON w.k = a.x AND w.d > 'A' AND ${condition}`,
+    `SELECT a.y, w.m FROM a ${join} w ON w.k = a.x AND ${condition}`,
+  ])),
 };
 
 // A trigger runs many times in one statement, and what its tables hold changes in between.
@@ -332,7 +356,7 @@ const programs = {
 };
 
 const topics = [
-  keys, rowids, ...counted, ...stars, mixed, special, skipping, failing, programs,
+  keys, rowids, ...counted, ...stars, mixed, special, skipping, failing, ordered, programs,
 ];
 
 export const plannerBloomFilterCases = createPlannerCases(topics);

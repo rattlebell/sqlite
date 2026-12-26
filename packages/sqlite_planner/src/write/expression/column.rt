@@ -9,9 +9,10 @@ use rattlebell__sqlite_vm::{Affinity, Condition, Instruction, JoinCursor, Regist
 
 use crate::error::{PlanError, PlanErrorKind};
 use crate::expression::default::{default_operand, default_value};
+use crate::expression::indexed::read_virtual;
 use crate::plan::loops::place_in_entry;
 use crate::plan::statement::PlannedExpression;
-use crate::write::expression::definition::own_bytes;
+use crate::write::expression::definition::{own_bytes, without_queries};
 use crate::write::record::register_of;
 use crate::write::routine::RoutineWriter;
 use crate::write::scope::{ComputedEntry, ComputedPlace, Definition, EntryRow, RecordPlace, RowPlace, TableRow};
@@ -50,19 +51,20 @@ impl RoutineWriter<'_> {
         }
     }
 
-    /// Reads an expression that an entry holds. On the row of NULLs of an outer join there is no entry, and the
-    /// expression can have a value all the same, so that it is computed there. `sqlite3IndexedExprLookup`.
+    /// Reads an expression that an entry holds. On the row of NULLs of an outer join and in the last pass of a RIGHT
+    /// JOIN there is no entry, and the expression can have a value all the same, so that it is computed there.
+    /// `sqlite3IndexedExprLookup`.
     #[inline(never)]
     fn write_column_of_entry(&mut self, entry: ComputedEntry, column: usize, into: Register) -> Result<(), PlanError> {
         let read = Instruction::Column { cursor: entry.cursor.into(), column, missing: Value::Null, into };
-        let row = self.scope.source(entry.source)?.clone();
-        let RowPlace::Entry(found) = &row.place else { return Err(PlanErrorKind::Inconsistent.into()) };
-        if !found.can_lack_row {
+        if !entry.can_be_missing {
             self.code.push(read);
             return Ok(());
         }
-        let bound = row.table.indexes.get(entry.index.position()).ok_or(PlanErrorKind::Inconsistent)?;
-        let definition = bound.expressions.get(column).and_then(Option::as_ref).ok_or(PlanErrorKind::Inconsistent)?;
+        // Nothing that it is computed from is read in the entry either.
+        let mut row = self.scope.source(entry.source)?.clone();
+        let computed = row.computed.take().ok_or(PlanErrorKind::Inconsistent)?;
+        let definition = computed.columns.get(column).and_then(Option::as_ref).ok_or(PlanErrorKind::Inconsistent)?;
         if !self.statement.definitions.has_values_for(&row.table, definition)? {
             return Ok(());
         }
@@ -72,7 +74,7 @@ impl RoutineWriter<'_> {
         self.code.push(read);
         self.code.push(Instruction::Jump { to: done });
         self.code.place(without_row);
-        let own_row = Definition { row: row.clone(), place: SchemaPlace::Index };
+        let own_row = Definition { row, place: SchemaPlace::Index };
         self.without_constants(|writer| {
             writer.write_defined(definition, own_row, |writer, value| writer.write_value(value, into))
         })?;
@@ -132,17 +134,19 @@ impl RoutineWriter<'_> {
                 writer.without_constants(write_fixed)
             });
         }
-        if let Some(column) = place_in_entry(&row.table, &found.index, field) {
+        let definition = match field {
+            RowField::Column(column) => Some(column_of(&row.table.table, column)?),
+            RowField::Rowid => None,
+        };
+        // Of a virtual column the entry holds the expression, which is read there as the column is computed.
+        let is_stored = definition.is_none_or(Column::is_stored);
+        if let Some(column) = place_in_entry(&row.table, &found.index, field).filter(|_| is_stored) {
             let cursor = found.entry.into();
             self.code.push(Instruction::Column { cursor, column, missing: Value::Null, into });
-            let RowField::Column(column) = field else { return Ok(()) };
-            let definition = column_of(&row.table.table, column)?;
-            if definition.is_stored() {
+            if let Some(definition) = definition {
                 self.push_real(definition, into);
-                return Ok(());
             }
-            // To SQLite the entry holds the expression of a virtual column, and its value is made one of the column.
-            return self.push_type_of(&row.table.table, definition, into);
+            return Ok(());
         }
         let RowField::Column(column) = field else { return Err(PlanErrorKind::Inconsistent.into()) };
         self.write_column_of_table(row, found.row.as_ref(), column, into)
@@ -159,8 +163,7 @@ impl RoutineWriter<'_> {
     ) -> Result<(), PlanError> {
         let definition = column_of(&row.table.table, column)?;
         if !definition.is_stored() {
-            let (levels, cursor) = (GENERATED_COLUMN_LEVELS, row.cursor()?);
-            return self.within_levels(levels, |writer| writer.write_virtual(row, cursor, column, into));
+            return self.within_levels(GENERATED_COLUMN_LEVELS, |writer| writer.write_virtual(row, column, into));
         }
         self.read_stored(row, record.ok_or(PlanErrorKind::Inconsistent)?, column, into)?;
         self.push_real(definition, into);
@@ -218,21 +221,17 @@ impl RoutineWriter<'_> {
         Ok(default_value(default, definition.affinity, self.statement.encoding).unwrap_or(Value::Null))
     }
 
-    fn write_virtual(
-        &mut self,
-        row: &TableRow,
-        cursor: TreeCursor,
-        column: ColumnIndex,
-        into: Register,
-    ) -> Result<(), PlanError> {
+    fn write_virtual(&mut self, row: &TableRow, column: ColumnIndex, into: Register) -> Result<(), PlanError> {
         // Within a definition whoever began that has asked.
         if self.scope.definition().is_none() && !self.statement.definitions.has_value(&row.table, column)? {
             return Ok(());
         }
-        self.write_unless_on_null_row(cursor.into(), into, |writer| writer.write_generated(row, column, into))
+        let cursor = row.null_row_cursor()?;
+        self.write_unless_on_null_row(cursor, into, |writer| writer.write_generated(row, column, into))
     }
 
-    /// Computes a generated column of a row out of its others. `sqlite3ExprCodeGeneratedColumn`.
+    /// Computes a generated column of a row out of its others and out of what the entry of the row holds.
+    /// `sqlite3ExprCodeGeneratedColumn`.
     pub(crate) fn write_generated(
         &mut self,
         row: &TableRow,
@@ -241,9 +240,12 @@ impl RoutineWriter<'_> {
     ) -> Result<(), PlanError> {
         let bound = row.table.columns.get(column.position()).and_then(|bound| bound.value.as_ref());
         let value = bound.ok_or(PlanErrorKind::Inconsistent)?;
+        let definition = column_of(&row.table.table, column)?;
+        self.statement.definitions.count_expression(value)?;
+        let value = without_queries(&read_virtual(value, definition, row.computed.as_deref())?)?;
         let own_row = Definition { row: row.clone(), place: SchemaPlace::GeneratedColumn };
-        self.write_defined(value, own_row, |writer, value| writer.write_value(value, into))?;
-        self.push_type_of(&row.table.table, column_of(&row.table.table, column)?, into)
+        self.within_definition(Some(own_row), |writer| writer.write_value(&value, into))?;
+        self.push_type_of(&row.table.table, definition, into)
     }
 
     /// Makes a computed value one of its column. The type of a stored one is checked with those of all others.

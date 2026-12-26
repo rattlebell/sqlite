@@ -1,0 +1,122 @@
+#![dialect(Rust)]
+
+//! What the entries of an index hold in place of a program that computes it: the values of its expressions and those of
+//! virtual columns. To SQLite both are expressions. `whereAddIndexedExpr` in `where.c` with `sqlite3IndexedExprLookup`
+//! in `expr.c`.
+
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{
+    BoundExpression, BoundExpressionKind, BoundIndex, BoundTable, Column, ColumnIndex, IndexValue,
+};
+use rattlebell__sqlite_vm::{Affinity, BinaryOperator, StrictType, UnaryOperator};
+
+use crate::error::PlanError;
+use crate::expression::computed_row::{replace_computed, ComputedRow, ExpressionPlace, PlacedExpression};
+use crate::expression::constant::Constant;
+
+/// For each term of the key of an index the expression whose value the entries hold there, with the affinity of the
+/// term. A constant is not read from an entry.
+pub(crate) fn held_expressions(table: &BoundTable, bound: &BoundIndex) -> Vec<Option<BoundExpression>> {
+    let terms = bound.index.key.iter().zip(&bound.expressions);
+    let held = terms.map(|(term, expression)| match &term.value {
+        IndexValue::Column(column) => held_column(table, *column),
+        IndexValue::Rowid | IndexValue::Expression(_) => expression.clone(),
+    });
+    held.map(|held| held.filter(|expression| Constant::of(expression).is_none())).collect()
+}
+
+/// The expression of a virtual column, if an index over the column holds its value. That is not so where the column
+/// makes a real of the value or an integer of a real one, since the type of an index does not tell the two apart, and
+/// not for a CAST to NUMERIC, which leaves a large real as it is.
+fn held_column(table: &BoundTable, column: ColumnIndex) -> Option<BoundExpression> {
+    let definition = table.table.columns.get(column.position()).filter(|definition| !definition.is_stored())?;
+    let expression = expression_of(table.columns.get(column.position())?.value.as_ref()?, definition);
+    let is_real = |affinity: Option<Affinity>| affinity == Some(Affinity::Real);
+    let numeric_cast = |expression: &BoundExpression| {
+        matches!(expression.without_marks().kind, BoundExpressionKind::Cast { affinity: Affinity::Numeric, .. })
+    };
+    if is_real(Some(definition.affinity)) != is_real(expression.affinity) || numeric_cast(&expression) {
+        return None;
+    }
+    Some(BoundExpression { affinity: Some(definition.affinity), ..expression })
+}
+
+/// The expression of a virtual column as SQLite looks for it in an index: a name alone stands behind a plus, and all
+/// but a CAST and a COLLATE has the affinity of the column. `sqlite3AddGenerated` in `build.c`.
+fn expression_of(value: &BoundExpression, definition: &Column) -> BoundExpression {
+    let affinity = match definition.strict_type {
+        // It gets another one once SQLite knows that the table is STRICT.
+        Some(StrictType::Any) => Affinity::Numeric,
+        _ => definition.affinity,
+    };
+    let affinity = Some(affinity);
+    match &value.kind {
+        BoundExpressionKind::Cast { .. } | BoundExpressionKind::Collate(_) => value.clone(),
+        BoundExpressionKind::Column(_) => {
+            let named = BoundExpressionKind::Plus(Arc::new(value.clone()));
+            BoundExpression { affinity, ..BoundExpression::plain(named) }
+        }
+        _ => BoundExpression { affinity, ..value.clone() },
+    }
+}
+
+/// The expression of a virtual column as a program computes it for a row: with a column of `entry` for each part, or for
+/// the whole, that the entry of the row holds.
+pub(crate) fn read_virtual(
+    value: &BoundExpression,
+    definition: &Column,
+    entry: Option<&ComputedRow>,
+) -> Result<BoundExpression, PlanError> {
+    let expression = expression_of(value, definition);
+    match entry {
+        Some(entry) => replace_computed(&expression, ExpressionPlace::VALUE, &[entry], |placed| {
+            !is_only_tested(placed) && has_whole_value(placed)
+        }),
+        None => Ok(expression),
+    }
+}
+
+/// Whether an entry that holds the value of an expression has all that is asked of it at its place.
+pub(crate) fn has_whole_value(placed: PlacedExpression<'_>) -> bool {
+    !(placed.place.needs_subtype && can_give_subtype(placed.expression))
+}
+
+/// Whether an expression is a condition of which SQLite computes the operands alone. `sqlite3ExprIfFalse` in `expr.c`.
+pub(crate) fn is_only_tested(placed: PlacedExpression<'_>) -> bool {
+    placed.place.is_condition
+        && match &placed.expression.kind {
+            BoundExpressionKind::Binary { operator, .. } => {
+                matches!(operator, BinaryOperator::And | BinaryOperator::Or)
+            }
+            BoundExpressionKind::Unary { operator, .. } => *operator != UnaryOperator::BitNot,
+            // One of rows is computed as a value.
+            BoundExpressionKind::Comparison(comparison) => comparison.left.value_count() == 1,
+            BoundExpressionKind::NullTest { .. }
+            | BoundExpressionKind::Between(_)
+            | BoundExpressionKind::In(_) => true,
+            _ => false,
+        }
+}
+
+/// Whether the value of an expression can have a subtype, which an index does not keep. `sqlite3ExprCanReturnSubtype`
+/// in `expr.c`.
+fn can_give_subtype(expression: &BoundExpression) -> bool {
+    let mut open = vec![expression];
+    while let Some(part) = open.pop() {
+        match &part.kind {
+            BoundExpressionKind::Call(call) => {
+                if call.function.properties().gives_subtype {
+                    return true;
+                }
+                open.extend(&call.arguments);
+            }
+            BoundExpressionKind::Case(_)
+            | BoundExpressionKind::Plus(_)
+            | BoundExpressionKind::Collate(_)
+            | BoundExpressionKind::Cast { .. } => open.extend(part.operands()),
+            _ => {}
+        }
+    }
+    false
+}
