@@ -66,10 +66,11 @@ export const buildBoxTable = (random) =>
         [[high, '2000']],
       ]);
     },
-    writeShapeTerm: () => ({
-      column: random.pickFrom(coordinates),
-      operator: random.pickFrom(operators),
-      value: isPicked(random, 8) ? random.pickFrom(otherValues) : writeNumber(random),
-    }),
+    writeShapeTerm: () =>
+    {
+      const [column, operator] = [random.pickFrom(coordinates), random.pickFrom(operators)];
+
+      return `${column} ${operator} ${isPicked(random, 8) ? random.pickFrom(otherValues) : writeNumber(random)}`;
+    },
   };
 };
