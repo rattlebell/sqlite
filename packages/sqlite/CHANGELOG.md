@@ -52,11 +52,11 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     whether it is written.
   - `ErrorKind::Aborted` stands for a blob whose row was changed too, so its text says that another statement took away
     what it was using.
-- use one database in WAL mode from several connections (#83)
+- use one database in WAL mode from several connections (#84)
   - Any number of connections, processes, and programs with the C library share it, where one had it alone. Readers go
     on while one writes, each on its snapshot.
-  - A transaction that read before another connection committed is `ErrorKind::Busy` with the code 517 at its first
-    write. Begin it anew, or begin with `TransactionMode::Immediate`.
-  - The way out of WAL mode is `ErrorKind::Busy` while another connection uses the database.
-  - The code 15, `locking protocol`, is `ErrorKind::Busy`, which was `ErrorKind::Internal`: the others left a begin no
-    moment, so begin again later.
+  - Where another connection committed since a transaction began to read, its first write is `ErrorKind::Stale`, with
+    the code 517. No other try helps, so begin it anew, or begin with `TransactionMode::Immediate` from the start.
+  - The way out of WAL mode is `ErrorKind::Busy` while another connection is open that has used the database.
+  - The code 15, `locking protocol`, is `ErrorKind::Busy`, which was `ErrorKind::Internal`: the others left the call no
+    moment for its locks, so try it again later.

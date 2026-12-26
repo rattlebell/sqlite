@@ -76,6 +76,8 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `ResultCode::PROTOCOL` is `SQLITE_PROTOCOL`, and a log that another program recovers is 261,
     `SQLITE_BUSY_RECOVERY`. A log whose index needs a program that can write it is 1288, `SQLITE_READONLY_CANTINIT`,
     where it was `SQLITE_CANTOPEN`.
+- use one database in WAL mode from several connections (#84)
+  - `ResultCode::BUSY_SNAPSHOT` is the code 517, `SQLITE_BUSY_SNAPSHOT`.
 - add Bloom filters (#20)
 - find misplaced index entries, pin cursors, and fail by a constraint of no kind (#29)
   - `Instruction::DeleteKey` finds the entry of a row also where a computed column of the index has another value in it
