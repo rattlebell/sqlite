@@ -1,0 +1,122 @@
+#![dialect(Rust)]
+
+//! An UPDATE and a DELETE of a virtual table. An INSERT into one stands in `passing_insert`.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rattlebell__sqlite_schema::{
+    AssignedValue, BoundAssignment, BoundColumn, BoundDelete, BoundExpression, BoundExpressionKind, BoundSource,
+    BoundSourceKind, BoundUpdate, BoundVirtualTable, ColumnIndex, RowField, RowReference, SourceId, SourceName,
+};
+use rattlebell__sqlite_syntax::{ConflictAction, JoinKind};
+
+use crate::access::virtual_table::table_of;
+use crate::choose::change::checks::resolution_of;
+use crate::choose::change::update::assigned_field;
+use crate::choose::Chooser;
+use crate::error::{PlanError, PlanErrorKind};
+use crate::plan::change::{NewKey, ToldRows, UnassignedColumns, VirtualChangePlan, VirtualWork};
+use crate::plan::loops::key_fields;
+
+impl Chooser<'_> {
+    /// `updateVirtualTable` in `update.c`.
+    pub(crate) fn update_virtual_table(
+        &mut self,
+        update: &BoundUpdate,
+        table: &Arc<BoundVirtualTable>,
+    ) -> Result<VirtualChangePlan, PlanError> {
+        let target = Arc::new(table_of(table));
+        let [key] = key_fields(&target).ok_or(PlanErrorKind::Inconsistent)?[..] else {
+            // A module that lets its rows change has a key of one column, or a rowid.
+            return Err(PlanErrorKind::Inconsistent.into());
+        };
+        let assigned = last_assignments(&update.assignments)?;
+        let gathers_columns = update.from.as_ref().is_some_and(|from| from.is_aggregate);
+        let named_by = if gathers_columns { None } else { Some(self.numbering.next_source()?) };
+        let mut unassigned = UnassignedColumns { rows: update.source, named_by, columns: Vec::new() };
+        let mut columns = Vec::with_capacity(target.columns.len());
+        for column in (0..target.columns.len()).map(ColumnIndex::new) {
+            let field = RowField::Column(column);
+            columns.push(match assigned.get(&field) {
+                Some(value) => BoundExpression::clone(value),
+                None => {
+                    unassigned.columns.push(column);
+                    field_of(named_by.unwrap_or(update.source), field)
+                }
+            });
+        }
+        let old_key = field_of(update.source, key);
+        let new_key = assigned.get(&key).map_or_else(|| old_key.clone(), |value| BoundExpression::clone(value));
+
+        let rows = match &update.from {
+            Some(from) => {
+                let results = [old_key, new_key].into_iter().chain(columns).collect();
+                ToldRows::Joined(self.joined_query(update, from, results)?)
+            }
+            None => {
+                let named_columns = update.named_columns.clone().ok_or(PlanErrorKind::Inconsistent)?;
+                let found = virtual_source(update.source, &update.name, table, named_columns);
+                self.known_rows.take_in_sources(std::slice::from_ref(&found));
+                let rows = self.changed_rows(found, update.filter.as_ref(), false, false, |_| false)?;
+                let new_key = match key {
+                    RowField::Rowid => NewKey::Rowid(self.expression(&new_key)?),
+                    RowField::Column(column) => NewKey::Column(column),
+                };
+                let columns = columns.iter().map(|value| self.expression(value)).collect::<Result<_, _>>()?;
+                ToldRows::Searched { rows, new_key, columns }
+            }
+        };
+        let resolution = resolution_of(update.conflict.unwrap_or(ConflictAction::Abort));
+        let work = VirtualWork::Update { rows, unassigned, resolution };
+        Ok(VirtualChangePlan { target, handle: Arc::clone(table.declared.handle()), work })
+    }
+
+    /// The part of `sqlite3DeleteFrom` in `delete.c` for a virtual table.
+    pub(crate) fn delete_from_virtual_table(
+        &mut self,
+        delete: &BoundDelete,
+        table: &Arc<BoundVirtualTable>,
+    ) -> Result<VirtualChangePlan, PlanError> {
+        let found = virtual_source(delete.source, &delete.name, table, delete.named_columns.clone());
+        self.known_rows.take_in_sources(std::slice::from_ref(&found));
+        // Keys that are gathered first count once each.
+        let rows = self.changed_rows(found, delete.filter.as_ref(), false, true, |_| false)?;
+        let (target, handle) = (Arc::new(table_of(table)), Arc::clone(table.declared.handle()));
+        Ok(VirtualChangePlan { target, handle, work: VirtualWork::Delete(rows) })
+    }
+}
+
+/// The value that each field gets, which is that of the last assignment to it. Nobody computes the others.
+fn last_assignments(assignments: &[BoundAssignment]) -> Result<BTreeMap<RowField, &BoundExpression>, PlanError> {
+    let mut values = BTreeMap::new();
+    for assignment in assignments {
+        // The action of a foreign key alone assigns a DEFAULT, and none points to a virtual table.
+        let AssignedValue::Given(value) = &assignment.value else { return Err(PlanErrorKind::Inconsistent.into()) };
+        if let Some(field) = assigned_field(assignment)? {
+            values.insert(field, value);
+        }
+    }
+    Ok(values)
+}
+
+fn field_of(source: SourceId, field: RowField) -> BoundExpression {
+    BoundExpression::plain(BoundExpressionKind::Column(BoundColumn { row: RowReference::Source(source), field }))
+}
+
+/// The virtual table that changes as the one source of the loops over its rows.
+fn virtual_source(
+    id: SourceId,
+    name: &SourceName,
+    table: &Arc<BoundVirtualTable>,
+    named_columns: Vec<ColumnIndex>,
+) -> BoundSource {
+    BoundSource {
+        id,
+        name: name.clone(),
+        kind: BoundSourceKind::Virtual { table: Arc::clone(table), arguments: Vec::new() },
+        join: JoinKind::Inner,
+        conditions: Vec::new(),
+        named_columns,
+    }
+}

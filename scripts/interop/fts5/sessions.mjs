@@ -6,7 +6,7 @@ import { encodeStatement } from '../syntax/questions.mjs';
 import { decodeReal } from '../values.mjs';
 
 // Sessions of scripts/interop/planner/sessions.mjs over tables of FTS5. Here a statement is a text of SQL as a reader
-// writes it. A change that the driver of the tests does not take yet, such as an UPDATE FROM, fails as unsupported.
+// writes it.
 
 const shadowNames = ['data', 'idx', 'content', 'docsize', 'config'];
 
