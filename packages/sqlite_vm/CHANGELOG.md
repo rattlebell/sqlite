@@ -100,6 +100,7 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - A program that inserts one row into a virtual table takes no savepoint in a transaction begun by hand, also where it
     loads its constants behind its `Instruction::Halt` and jumps back from there. So a table that keeps rows in memory,
     such as one of FTS5, does not write out each of them by itself any more.
+  - One that gives rows, as with RETURNING, always takes a savepoint there, as in SQLite.
 
 ## 0.2.0
 
