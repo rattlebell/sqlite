@@ -35,7 +35,7 @@ What changed for a user of `rattlebell__sqlite_btree` in each release, the newes
 
 ### Fixes
 
-- read and write a part of a row by its own pages (#NN)
+- read and write a part of a row by its own pages (#77)
   - A cursor knows the overflow pages that it came by, so `Btree::read_payload` and `Btree::overwrite_payload` go to a
     later part of the same row without those before it. A write looks no more at the pages behind its part, so one there
     that the chain names twice is not found by it.

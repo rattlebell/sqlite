@@ -47,7 +47,7 @@ What changed for a user of `rattlebell__sqlite_pager` in each release, the newes
   - `Pager::last_geometry` tells the size of the pages outside of a transaction, without a look at the file.
 - add up the counters of several caches (#76)
   - `CacheCounters` has `+=`, for a connection that tells of all its databases together.
-- open a database that begins as bytes (#NN)
+- open a database that begins as bytes (#77)
   - `Pager::open_image` opens it over a file that no path names, out of WAL mode where its header names that.
 
 ## 0.1.0

@@ -41,12 +41,12 @@ What changed for a user of `rattlebell__sqlite` in each release, the newest firs
     lock, as `ErrorKind::Interrupted`.
   - `Statement::counters`, `Statement::reprepare_count`, and `Connection::cache_counters` say what a statement and the
     page caches did.
-- copy a whole database into another one, into bytes, and out of them (#NN)
+- copy a whole database into another one, into bytes, and out of them (#77)
   - `Backup` puts a database of one connection in place of that of another one, in steps or at once with `run`, while
     others go on to use the source. The destination stays the old database until the last step.
   - `Connection::serialize` gives the bytes that the file of a database would have, and `Settings::image` opens a
     database in memory that begins as such bytes, as `DatabasePlace::Image` does among other settings.
-- read and write a large value in parts (#NN)
+- read and write a large value in parts (#77)
   - `Connection::open_blob` opens a text or a blob of a row as a `Blob`, which has `length`, `read_at`, `write_at`,
     `move_to`, and `close`, and is `Read`, `Write`, and `Seek`. `BlobPlace` names the value, and `BlobAccess` says
     whether it is written.
