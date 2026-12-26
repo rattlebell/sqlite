@@ -1,0 +1,709 @@
+//! The statements of a text, each of which is read and put together where it is over a virtual table and not taken by
+//! the planner. Its values are computed before, by statements of their own.
+
+use std::iter;
+use std::mem;
+use std::sync::Arc;
+
+use rattlebell__sqlite_format::{Collation, SortDirection, Value};
+use rattlebell__sqlite_functions::Implementation;
+use rattlebell__sqlite_planner::PlanLine;
+use rattlebell__sqlite_schema::{Column, ColumnIndex, DeclaredTable, Relation};
+use rattlebell__sqlite_syntax::{
+    parse, BinaryOperator, ConflictAction, Delete, Direction, Expression, ExpressionKind, FunctionCall, Insert,
+    InsertSource, LikeOperator, Name, ObjectName, OrderingTerm, Parameters, ParseSettings, Query, ResultColumnKind,
+    Select as SelectTree, SelectCore, SourceKind, Span, Statement, StatementKind, Text, Update,
+};
+use rattlebell__sqlite_vm::{
+    Affinity, CallError, Comparison, ConflictClause, ConflictResolution, ConstraintOperator, DatabaseId, DatabaseUse,
+    IndexPlan, Instruction, ProgramBuilder, RoutineBuilder, SubtypedValue, ValueOrder, VirtualTable, VirtualTableId,
+};
+use sqlite_vm_tests::support::{define_over_table, integer, load_all, load_one, Rows, ABORT, WRITING};
+
+use super::change::{Change, RowChange};
+use super::select::{Output, RightSide, Select, AT_LEAST, EQUAL, GLOB, LESS, LIKE, MATCH};
+use super::Stored;
+use crate::support::{Answer, Description, Failure, FailureStage, PlannedConnection};
+
+const ROWID_NAMES: [&str; 3] = ["rowid", "_rowid_", "oid"];
+
+/// Runs the statements of a text one behind the other, as `PlannedConnection::run` does. One over a virtual table that
+/// the planner does not take yet is put together here. It fails as unsupported where no part of this module reads it
+/// either, such as a join.
+pub fn run(connection: &mut PlannedConnection, text: impl AsRef<[u8]>) -> Answer {
+    run_with(connection, text, &[])
+}
+
+/// The same, where the parameters have these values, which no statement takes that is put together here.
+pub fn run_with(connection: &mut PlannedConnection, text: impl AsRef<[u8]>, parameters: &[Value]) -> Answer {
+    connection.run_each_first(text.as_ref(), |connection, text, rows| {
+        let refused = match connection.run_first(text, parameters, rows) {
+            Err(failure) => failure,
+            taken => return taken,
+        };
+        let read = read_refused(connection, text, parameters, refused)?;
+        OverTable::open(connection, read.target)?.run(&read.statement, rows)?;
+        Ok(read.tail)
+    })
+}
+
+/// What EXPLAIN QUERY PLAN says of the first statement of a text, as `PlannedConnection::describe` has it.
+pub fn describe(connection: &mut PlannedConnection, text: impl AsRef<[u8]>) -> Description {
+    describe_with(connection, text, &[])
+}
+
+/// The same, where the parameters have these values, as in `run_with`.
+pub fn describe_with(
+    connection: &mut PlannedConnection,
+    text: impl AsRef<[u8]>,
+    parameters: &[Value],
+) -> Description {
+    let text = text.as_ref();
+    let refused = match connection.describe_with(text, parameters) {
+        Err(failure) => failure,
+        taken => return taken,
+    };
+    let read = read_refused(connection, text, parameters, refused)?;
+    let mut table = OverTable::open(connection, read.target)?;
+    let select = table.select_for(&read.statement)?;
+    let lines = table.lines_of(&select)?;
+    refuse(table.lines_of(&with_ranges(&select))? != lines, "a pattern of which SQLite makes a range too")?;
+    Ok((Some(lines), read.tail))
+}
+
+/// The same with the constraints that SQLite can add for each pattern of LIKE and GLOB: from its first characters on,
+/// and before what follows on those. `isLikeOrGlob` in `whereexpr.c`.
+fn with_ranges(select: &Select) -> Select {
+    let patterns = select.constraints.iter().filter(|(_, operator, _)| matches!(*operator, LIKE | GLOB));
+    let ends = patterns.flat_map(|(place, ..)| [AT_LEAST, LESS].map(|end| (*place, end, Value::Null.into())));
+    let constraints = select.constraints.iter().cloned().chain(ends).collect();
+    Select { constraints, ..select.clone() }
+}
+
+/// The virtual table that a statement is over.
+struct Target {
+    database: DatabaseId,
+    database_name: String,
+    table: String,
+    /// How the statement calls it.
+    called: String,
+}
+
+/// A statement over a virtual table.
+struct Read {
+    target: Target,
+    statement: StatementKind,
+    /// Where in the text the next one begins.
+    tail: usize,
+}
+
+/// The first statement of a text, with which the connection failed, where that is because the planner does not take it
+/// yet. Every other failure stands.
+fn read_refused(
+    connection: &PlannedConnection,
+    text: &[u8],
+    parameters: &[Value],
+    failure: Failure,
+) -> Result<Read, Failure> {
+    let is_missing = failure.stage == FailureStage::Unsupported;
+    let read = is_missing.then(|| read(connection, text)).flatten().ok_or(failure)?;
+    refuse(!parameters.is_empty(), "parameters with values")?;
+    Ok(read)
+}
+
+/// The first statement of a text, or `None` for one over anything but a virtual table and for one behind an EXPLAIN.
+fn read(connection: &PlannedConnection, text: &[u8]) -> Option<Read> {
+    let parsed = parse(text, &ParseSettings::default()).ok()?;
+    let statement = parsed.statement.filter(|statement| statement.explain.is_none())?.kind;
+    let (name, alias) = table_of(&statement)?;
+    Some(Read { target: target_of(connection, name, alias)?, statement, tail: parsed.tail })
+}
+
+fn target_of(connection: &PlannedConnection, name: &ObjectName, alias: Option<&Name>) -> Option<Target> {
+    let schema = connection.schema();
+    let relation = schema.catalog.find_relation(name.schema.as_ref().map(Name::text), name.name.text());
+    let Some((database, Relation::Virtual(_))) = relation else { return None };
+    let words = name.schema.iter().chain([&name.name]).map(|name| name.text().to_string());
+    Some(Target {
+        database,
+        database_name: schema.catalog.schema(database)?.name().to_string(),
+        table: name.name.text().to_string(),
+        called: alias.map_or_else(|| words.collect::<Vec<_>>().join("."), |alias| alias.text().to_string()),
+    })
+}
+
+/// The name of the table that a statement changes, or of the first one that it reads, with the alias behind it.
+fn table_of(statement: &StatementKind) -> Option<(&ObjectName, Option<&Name>)> {
+    let changed = match statement {
+        StatementKind::Insert(insert) => &insert.target.table,
+        StatementKind::Update(update) => &update.change.table,
+        StatementKind::Delete(delete) => &delete.change.table,
+        StatementKind::Select(select) => {
+            let SelectCore::Query(query) = &select.first else { return None };
+            let source = &query.from.as_ref()?.first;
+            return match &source.kind {
+                SourceKind::Table { name, .. } | SourceKind::Function { name, .. } => {
+                    Some((&**name, source.alias.as_ref()))
+                }
+                SourceKind::Select(_) | SourceKind::Joined(_) => None,
+            };
+        }
+        _ => return None,
+    };
+    Some((&changed.name, changed.alias.as_ref()))
+}
+
+fn unsupported(what: &str) -> Failure {
+    Failure::unsupported(format!("{} over a virtual table", what))
+}
+
+/// Fails with what a statement has that nothing here takes, if it has that.
+fn refuse(has: bool, what: &str) -> Result<(), Failure> {
+    if has { Err(unsupported(what)) } else { Ok(()) }
+}
+
+/// What a name in a statement stands for: a column by its place, or the rowid as `None`.
+type Place = Option<usize>;
+
+/// A connection with the virtual table that a statement is over.
+struct OverTable<'c> {
+    connection: &'c mut PlannedConnection,
+    target: Target,
+    declared: DeclaredTable,
+}
+
+impl<'c> OverTable<'c> {
+    fn open(connection: &'c mut PlannedConnection, target: Target) -> Result<OverTable<'c>, Failure> {
+        let declared = connection.declared_table(&target.database_name, &target.table)?;
+        Ok(OverTable { connection, target, declared })
+    }
+
+    fn table(&self) -> &Arc<VirtualTable> {
+        self.declared.handle()
+    }
+
+    fn columns(&self) -> &[Column] {
+        &self.declared.table().columns
+    }
+
+    fn run(&mut self, statement: &StatementKind, rows: &mut Rows) -> Result<(), Failure> {
+        match statement {
+            StatementKind::Insert(insert) => self.insert(insert),
+            StatementKind::Update(update) => self.update(update),
+            StatementKind::Delete(delete) => self.delete(delete),
+            _ => {
+                let select = self.select_for(statement)?;
+                self.find(select, rows)
+            }
+        }
+    }
+
+    /// An INSERT of the rows of a virtual table or of a compound query, since the planner takes every other one. Each
+    /// row is computed before the first one goes in. So where a later one fails, `last_insert_rowid()` stays as it was,
+    /// while SQLite has it from the rows before, which it takes back.
+    fn insert(&mut self, insert: &Insert) -> Result<(), Failure> {
+        refuse(!insert.with.is_empty() || !insert.returning.is_empty(), "WITH and RETURNING")?;
+        let InsertSource::Query(source) = &insert.source else { return Err(unsupported("DEFAULT VALUES")) };
+        let names = insert.target.columns.iter().map(|name| self.place_of(name.text()));
+        let mut places: Vec<Place> = names.collect::<Result<_, _>>()?;
+        if places.is_empty() {
+            places = self.columns_of(false).map(Some).collect();
+        }
+        let rows = self.rows_of_source(&source.select);
+        let mut changes = Vec::new();
+        for row in self.or_change_nothing(rows)? {
+            let mut rowid = Value::Null;
+            let mut columns = vec![None; self.columns().len()];
+            // Of a column that is named twice the first value counts, and of the rowid the last one.
+            for (place, value) in places.iter().zip(row) {
+                match place {
+                    Some(column) => {
+                        columns[*column].get_or_insert(value);
+                    }
+                    None => rowid = value,
+                }
+            }
+            let columns = columns.into_iter().map(|value| value.unwrap_or(Value::Null)).collect();
+            changes.push(Stored(Change::Insert(rowid, columns)));
+        }
+        let resolution = resolution_of(insert.target.conflict);
+        self.change(|routine, table| {
+            push_under_savepoint(routine, |routine| {
+                changes.iter().for_each(|change| change.write(routine, table, resolution));
+            });
+        })
+    }
+
+    fn update(&mut self, update: &Update) -> Result<(), Failure> {
+        let read = self.read_update(update);
+        let (select, change) = self.or_change_nothing(read)?;
+        self.change_found(select, &change, resolution_of(update.change.conflict))
+    }
+
+    /// The rows that an UPDATE changes, and what it makes of each.
+    fn read_update(&mut self, update: &Update) -> Result<(Select, RowChange), Failure> {
+        let select = self.changed_rows_of_update(update)?;
+        let mut rowid = None;
+        let mut columns = vec![None; self.columns().len()];
+        for (place, value) in self.assignments_of(update)? {
+            *place.map_or(&mut rowid, |column| &mut columns[column]) = Some(self.value_of(value)?.value);
+        }
+        Ok((select, RowChange::Assign { rowid, columns }))
+    }
+
+    fn delete(&mut self, delete: &Delete) -> Result<(), Failure> {
+        let select = self.deleted_rows(delete);
+        let select = self.or_change_nothing(select)?;
+        self.change_found(select, &RowChange::TakeOut, ABORT)
+    }
+
+    /// Changes each row that a scan finds. As in SQLite one that is asked for by its rowid changes within the scan, and
+    /// otherwise the scan ends before the first change, which is under a savepoint then.
+    fn change_found(
+        &mut self,
+        select: Select,
+        change: &RowChange,
+        resolution: ConflictResolution,
+    ) -> Result<(), Failure> {
+        if self.plan(&select)?.has_one_row && select.constraints.len() == 1 {
+            let scanned = Arc::clone(self.table());
+            return self.change(|routine, table| {
+                Stored(select).write(routine, &scanned, |routine, cursor, row| {
+                    // SQLite closes its cursor here, so that the table is free for the change.
+                    let passed = routine.label();
+                    routine.push(Instruction::VirtualNext { cursor, to: passed });
+                    routine.place(passed);
+                    change.write(routine, table, row, resolution);
+                });
+            });
+        }
+
+        let mut rows = Vec::new();
+        let found = self.find(select, &mut rows);
+        self.or_change_nothing(found)?;
+        if matches!(change, RowChange::TakeOut) {
+            // SQLite keeps the rowids as a set, which has an order. A damaged table can give one twice.
+            rows.sort_by_key(|row| rowid_of(row));
+            rows.dedup();
+        }
+        self.change(|routine, table| {
+            push_under_savepoint(routine, |routine| {
+                for row in &rows {
+                    let row = load_all(routine, row);
+                    change.write(routine, table, row, resolution);
+                }
+            });
+        })
+    }
+
+    /// Ends a change that failed before its first row. It has changed nothing, so `changes()` is 0 behind it.
+    fn or_change_nothing<T>(&mut self, done: Result<T, Failure>) -> Result<T, Failure> {
+        if matches!(&done, Err(failure) if failure.stage == FailureStage::Running) {
+            self.change(|_, _| {})?;
+        }
+        done
+    }
+
+    /// Runs the program that `write` fills, which counts its changes.
+    fn change(&mut self, write: impl FnOnce(&mut RoutineBuilder, VirtualTableId)) -> Result<(), Failure> {
+        let mut program = ProgramBuilder::new(self.connection.encoding());
+        program.count_changes();
+        let writing = DatabaseUse { database: self.target.database, ..WRITING };
+        let program = define_over_table(program, &[writing], self.table(), write);
+        self.connection.run_by_hand(program).map(drop)
+    }
+
+    /// What finds the rows that a statement gives or changes. An INSERT has no such thing.
+    fn select_for(&mut self, statement: &StatementKind) -> Result<Select, Failure> {
+        match statement {
+            StatementKind::Select(select) => self.select_of(select),
+            StatementKind::Update(update) => self.changed_rows_of_update(update),
+            StatementKind::Delete(delete) => self.deleted_rows(delete),
+            _ => Err(unsupported("such a statement")),
+        }
+    }
+
+    /// The rowid of each row that an UPDATE changes, with the columns that it assigns nothing to.
+    fn changed_rows_of_update(&mut self, update: &Update) -> Result<Select, Failure> {
+        refuse(!update.with.is_empty() || !update.returning.is_empty(), "WITH and RETURNING")?;
+        refuse(update.change.from.is_some(), "UPDATE FROM")?;
+        let assigned: Vec<Place> = self.assignments_of(update)?.into_iter().map(|(place, _)| place).collect();
+        let columns = 0..self.columns().len();
+        let unassigned = columns.filter(|column| !assigned.contains(&Some(*column))).map(Output::Unassigned);
+        let outputs: Vec<Output> = iter::once(Output::Rowid).chain(unassigned).collect();
+        self.rows_where(&outputs, update.change.filter.as_ref())
+    }
+
+    /// What an UPDATE assigns to, each with the expression for it.
+    fn assignments_of<'u>(&self, update: &'u Update) -> Result<Vec<(Place, &'u Expression)>, Failure> {
+        let assignments = update.change.assignments.iter().map(|assignment| {
+            let [name] = assignment.columns.as_slice() else { return Err(unsupported("an assignment of a row")) };
+            Ok((self.place_of(name.text())?, &assignment.value))
+        });
+        assignments.collect()
+    }
+
+    fn deleted_rows(&mut self, delete: &Delete) -> Result<Select, Failure> {
+        refuse(!delete.with.is_empty() || !delete.returning.is_empty(), "WITH and RETURNING")?;
+        self.rows_where(&[Output::Rowid], delete.change.filter.as_ref())
+    }
+
+    fn select_of(&mut self, select: &SelectTree) -> Result<Select, Failure> {
+        let SelectCore::Query(query) = &select.first else { return Err(unsupported("VALUES")) };
+        refuse(!select.with.is_empty() || !select.compounds.is_empty(), "WITH and a compound query")?;
+        refuse(select.limit.is_some() || query.quantifier.is_some(), "LIMIT and DISTINCT")?;
+        refuse(!query.group_by.is_empty() || query.having.is_some(), "GROUP BY and HAVING")?;
+        let from = query.from.as_ref().unwrap();
+        refuse(!from.joins.is_empty(), "a join")?;
+        let outputs = self.outputs_of(query)?;
+        let mut asked = self.rows_where(&outputs, query.filter.as_ref())?;
+        if let SourceKind::Function { arguments, .. } = &from.first.kind {
+            let hidden: Vec<usize> = self.columns_of(true).collect();
+            for (column, argument) in hidden.into_iter().zip(arguments) {
+                asked.constraints.push((Some(column), EQUAL, self.value_of(argument)?.into()));
+            }
+        }
+        match select.order_by.as_slice() {
+            [] => Ok(asked),
+            [OrderingTerm { expression, direction, nulls: None }] => {
+                let direction = match direction {
+                    Direction::Ascending => SortDirection::Ascending,
+                    Direction::Descending => SortDirection::Descending,
+                };
+                let ordering = result_called(query, expression).unwrap_or(expression);
+                Ok(asked.ordered_by(self.place_named(ordering)?, direction))
+            }
+            _ => Err(unsupported("ORDER BY with several terms")),
+        }
+    }
+
+    fn outputs_of(&mut self, query: &Query) -> Result<Vec<Output>, Failure> {
+        let mut outputs = Vec::new();
+        for column in &query.columns {
+            match &column.kind {
+                ResultColumnKind::All => outputs.extend(self.columns_of(false).map(Output::Column)),
+                ResultColumnKind::AllOf(_) => return Err(unsupported("the columns of a name")),
+                ResultColumnKind::Expression { expression, .. } => outputs.push(match &expression.kind {
+                    ExpressionKind::Function(call) => self.call_of(call)?,
+                    _ => self.place_named(expression)?.map_or(Output::Rowid, Output::Column),
+                }),
+            }
+        }
+        Ok(outputs)
+    }
+
+    /// The call of a function that the table has, whose first argument is the column with the name of the table.
+    fn call_of(&mut self, call: &FunctionCall) -> Result<Output, Failure> {
+        let name = call.name.text().to_string();
+        let has_function = self.table().find_function(&name, call.arguments.len()).is_some();
+        refuse(!has_function, "the call of another function")?;
+        let table = call.arguments.first().map(|first| self.place_named(first)).transpose()?.flatten();
+        refuse(table.is_none() || table != self.columns_of(true).next(), "a call without the table")?;
+        let mut arguments = Vec::new();
+        for argument in &call.arguments[1..] {
+            arguments.push(self.value_of(argument)?.value);
+        }
+        Ok(Output::call(&name, arguments))
+    }
+
+    fn rows_where(&mut self, outputs: &[Output], filter: Option<&Expression>) -> Result<Select, Failure> {
+        let mut select = Select::from(&self.target.called, outputs);
+        self.add_conditions(&mut select, filter)?;
+        Ok(select)
+    }
+
+    /// Adds each condition that `AND` joins in `filter`.
+    fn add_conditions(&mut self, select: &mut Select, filter: Option<&Expression>) -> Result<(), Failure> {
+        let Some(filter) = filter else { return Ok(()) };
+        let (left, operator, right): (&Expression, ConstraintOperator, RightSide) = match &filter.kind {
+            ExpressionKind::Binary { operator: BinaryOperator::And, left, right } => {
+                self.add_conditions(select, Some(left))?;
+                return self.add_conditions(select, Some(right));
+            }
+            ExpressionKind::Binary { operator, left, right } => {
+                (left, comparison_of(*operator)?, self.compared_value(right)?)
+            }
+            ExpressionKind::NullTest { operand, is_negated } => {
+                let operator = if *is_negated { ConstraintOperator::IsNotNull } else { ConstraintOperator::IsNull };
+                (operand, operator, Value::Null.into())
+            }
+            ExpressionKind::Like(like) if like.escape.is_none() && !like.is_negated => {
+                let (operator, right) = match like.operator {
+                    LikeOperator::Like => (LIKE, self.value_of(&like.pattern)?.into()),
+                    LikeOperator::Glob => (GLOB, self.value_of(&like.pattern)?.into()),
+                    LikeOperator::Match => (MATCH, self.asked_value(&like.pattern)?),
+                    LikeOperator::Regexp => return Err(unsupported("REGEXP")),
+                };
+                (&like.operand, operator, right)
+            }
+            _ => return Err(unsupported("such a condition")),
+        };
+        select.constraints.push((self.place_named(left)?, operator, right));
+        Ok(())
+    }
+
+    /// The right side of a comparison, of which nothing but the value counts here. In SQLite its affinity and its
+    /// collation count too, and a TRUE behind IS asks for the truth of the left side.
+    fn compared_value(&mut self, right: &Expression) -> Result<RightSide, Failure> {
+        let value = self.value_of(right)?;
+        let row = self.connection.schema().query(&text_of(row_of(vec![right.clone()])).to_string());
+        let is_more = row.results[0].affinity.is_some() || row.results[0].collation.is_some();
+        // A name that `value_of` takes is TRUE or FALSE.
+        let is_truth = matches!(right.kind, ExpressionKind::Column(_));
+        refuse(is_more || is_truth, "a right side that is more than its value")?;
+        Ok(value.into())
+    }
+
+    /// What stands behind MATCH. A function there can leave more to the table than its value, so the program calls it.
+    fn asked_value(&mut self, value: &Expression) -> Result<RightSide, Failure> {
+        let ExpressionKind::Function(call) = &value.kind else { return Ok(self.value_of(value)?.into()) };
+        let name = call.name.text().to_string();
+        let function = {
+            let functions = Arc::clone(&self.connection.schema().environment.functions);
+            match functions.find(&name, call.arguments.len()).map(|definition| definition.implementation()) {
+                Ok(Implementation::Scalar { forms, .. }) => Arc::clone(forms.in_statement()),
+                // One that is hosted or an aggregate leaves its value alone.
+                _ => return Ok(self.value_of(value)?.into()),
+            }
+        };
+        let arguments = call.arguments.iter().map(|argument| self.value_of(argument)).collect::<Result<_, _>>()?;
+        Ok(RightSide::Call { name, function, arguments })
+    }
+
+    fn plan(&self, select: &Select) -> Result<IndexPlan, Failure> {
+        let refused = |message| Failure { stage: FailureStage::Preparing, offset: None, code: None, message };
+        select.plan(self.table()).map(|checked| checked.plan().clone()).map_err(refused)
+    }
+
+    /// What EXPLAIN QUERY PLAN says of a query.
+    fn lines_of(&self, select: &Select) -> Result<Vec<PlanLine>, Failure> {
+        let IndexPlan { number, text, is_ordered, .. } = self.plan(select)?;
+        let detail = format!("SCAN {} VIRTUAL TABLE INDEX {}:{}", select.table, number, text.unwrap_or_default());
+        let mut lines = vec![PlanLine { id: 1, parent: 0, detail: Text::new(detail).unwrap() }];
+        if select.order.is_some() && !is_ordered {
+            lines.push(PlanLine { id: 2, parent: 0, detail: Text::new("USE TEMP B-TREE FOR ORDER BY").unwrap() });
+        }
+        Ok(lines)
+    }
+
+    /// Adds the rows of a `SELECT` to `rows`, also those before a failure. What the table leaves to the statement is
+    /// done here, behind the scan: to check a condition, and to sort by the rowid.
+    fn find(&mut self, mut select: Select, rows: &mut Rows) -> Result<(), Failure> {
+        let mut plan = self.plan(&select)?;
+        let mut sorted = None;
+        if let Some((place, direction)) = select.order.filter(|_| !plan.is_ordered) {
+            refuse(place.is_some(), "an order that the table does not give")?;
+            select.order = None;
+            plan = self.plan(&select)?;
+            sorted = Some((select.outputs.len(), direction));
+            select.outputs.push(Output::Rowid);
+        }
+        let constraints = select.order_for_table();
+        let checked = plan.arguments.iter().filter(|argument| argument.is_checked);
+        let checked: Vec<usize> = checked.map(|argument| constraints[argument.constraint]).collect();
+        // In the order in which they are written, so that one that fails does so only where SQLite comes to it.
+        let open: Vec<usize> = (0..constraints.len()).filter(|place| !checked.contains(place)).collect();
+        let output_count = select.outputs.len();
+        let compared = open.iter().map(|place| select.constraints[*place].0.map_or(Output::Rowid, Output::Column));
+        let compared: Vec<Output> = compared.collect();
+        select.outputs.extend(compared);
+        let select = Stored(select);
+        let mut scanned = Vec::new();
+        let program = select.program(self.table(), self.target.database, self.connection.encoding());
+        let mut done = self.connection.run_by_hand_into(program, &mut scanned);
+        let mut found = Vec::new();
+        for mut row in scanned {
+            let compared = row.split_off(output_count);
+            let mut conditions = open.iter().map(|place| &select.0.constraints[*place]).zip(compared);
+            match conditions.try_fold(true, |holds, (condition, left)| Ok(holds && self.holds(left, condition)?)) {
+                Ok(true) => found.push(row),
+                Ok(false) => {}
+                Err(failure) => {
+                    done = Err(failure);
+                    break;
+                }
+            }
+        }
+        if let Some((place, direction)) = sorted {
+            // A sorter gives no row before it has all of them.
+            if done.is_err() {
+                return done;
+            }
+            found.sort_by_key(|row| match direction {
+                SortDirection::Descending => !rowid_of(&row[place..]),
+                SortDirection::Ascending => rowid_of(&row[place..]),
+            });
+            found.iter_mut().for_each(|row| row.truncate(place));
+        }
+        rows.append(&mut found);
+        done
+    }
+
+    /// Whether SQL finds the condition of a constraint true where `left` is its left side.
+    fn holds(
+        &mut self,
+        left: Value,
+        (place, operator, right): &(Place, ConstraintOperator, RightSide),
+    ) -> Result<bool, Failure> {
+        let (RightSide::Value(SubtypedValue { value: right, .. }), true) = (right, *operator != MATCH) else {
+            return Err(CallError::failed("unable to use function MATCH in the requested context").into());
+        };
+        let comparison = match operator {
+            ConstraintOperator::Compares(comparison) => *comparison,
+            ConstraintOperator::IsNull => Comparison::Is,
+            ConstraintOperator::IsNotNull => Comparison::IsNot,
+            _ => {
+                let sign = if *operator == LIKE { "LIKE" } else { "GLOB" };
+                let answer = self.connection.run_with(format!("SELECT ?1 {} ?2", sign), &[left, right.clone()]);
+                return answer.failure.map_or(Ok(answer.rows == [[Value::Integer(1)]]), |(_, failure)| Err(failure));
+            }
+        };
+        let (affinity, collation) = match place.map(|column| &self.columns()[column]) {
+            Some(column) => {
+                let collations = &self.connection.schema().environment.collations;
+                (column.affinity, collations.find(&column.collation()).unwrap())
+            }
+            None => (Affinity::Integer, Collation::Binary),
+        };
+        let order = ValueOrder::new(collation, self.connection.encoding());
+        Ok(order.holds(comparison, affinity, left.as_value_ref(), right.as_value_ref()) == Some(true))
+    }
+
+    /// The columns that `*` passes over, or the others.
+    fn columns_of(&self, is_hidden: bool) -> impl Iterator<Item = usize> + '_ {
+        let columns = self.columns().iter().enumerate();
+        columns.filter(move |(_, column)| column.is_hidden == is_hidden).map(|(place, _)| place)
+    }
+
+    fn place_of(&self, name: &Text) -> Result<Place, Failure> {
+        let column = self.declared.table().find_column(name).map(ColumnIndex::position);
+        let is_rowid = self.declared.table().has_rowid()
+            && ROWID_NAMES.into_iter().any(|known| known.eq_ignore_ascii_case(&name.to_string()));
+        // The connection takes the name, so it is the alias of a result or a string in double quotes.
+        refuse(column.is_none() && !is_rowid, "a name that is no column")?;
+        Ok(column)
+    }
+
+    fn place_named(&self, expression: &Expression) -> Result<Place, Failure> {
+        match &expression.kind {
+            ExpressionKind::Column(column) if column.table.is_none() => self.place_of(column.name.text()),
+            _ => Err(unsupported("an expression where a column stands alone")),
+        }
+    }
+
+    /// The rows that an `INSERT` takes. Rows of `VALUES` that are no constants, such as those that call a function, are
+    /// a compound query, whose parts are read here one by one.
+    fn rows_of_source(&mut self, source: &SelectTree) -> Result<Rows, Failure> {
+        let SelectCore::Values(rows) = &source.first else { return self.rows_of(source.clone()) };
+        refuse(!source.with.is_empty() || !source.compounds.is_empty(), "VALUES as a part of a query")?;
+        rows.iter().map(|row| Ok(self.rows_of(row_of(row.clone()))?.remove(0))).collect()
+    }
+
+    fn rows_of(&mut self, select: SelectTree) -> Result<Rows, Failure> {
+        let answer = run(self.connection, text_of(select).as_bytes());
+        answer.failure.map_or(Ok(answer.rows), |(_, failure)| Err(failure))
+    }
+
+    /// The value of an expression, with the mark that a function left on it, such as `fts5_insttoken()`. The connection
+    /// took the statement, so an expression that it refuses alone is one over the columns of the row.
+    fn value_of(&mut self, expression: &Expression) -> Result<SubtypedValue, Failure> {
+        let mark = FunctionCall {
+            name: Name::quoted(Text::new("subtype").unwrap()),
+            is_distinct: false,
+            arguments: vec![expression.clone()],
+            order_by: Vec::new(),
+            filter: None,
+            over: None,
+        };
+        let mark = Expression { kind: ExpressionKind::Function(Box::new(mark)), span: Span::default() };
+        // Otherwise the name of a column in double quotes is a string there.
+        let was_taken = self.take_quoted_strings(false);
+        let rows = self.rows_of(row_of(vec![expression.clone(), mark]));
+        self.take_quoted_strings(was_taken);
+        let mut row = match rows {
+            Err(failure) if failure.stage == FailureStage::Preparing => {
+                return Err(unsupported("a value out of the columns of a row"));
+            }
+            rows => rows?.remove(0),
+        };
+        let Some(Value::Integer(subtype)) = row.pop() else { panic!("no mark: {:?}", row) };
+        Ok(SubtypedValue { subtype: subtype as u8, ..row.remove(0).into() })
+    }
+
+    /// Sets whether a name in double quotes that no column has is a string, and answers what was set.
+    fn take_quoted_strings(&self, is_taken: bool) -> bool {
+        let settings = &mut self.connection.schema().environment.settings;
+        mem::replace(&mut settings.takes_quoted_strings_in_statements, is_taken)
+    }
+}
+
+/// The result of a query that a term of its ORDER BY calls by its alias, which goes before the name of a column.
+fn result_called<'q>(query: &'q Query, term: &Expression) -> Option<&'q Expression> {
+    let ExpressionKind::Column(column) = &term.kind else { return None };
+    query.columns.iter().find_map(|result| match &result.kind {
+        ResultColumnKind::Expression { expression, alias: Some(alias) } => {
+            let is_called = column.table.is_none() && alias.text().eq_ignore_case(column.name.text());
+            is_called.then_some(expression)
+        }
+        _ => None,
+    })
+}
+
+/// The rowid that a row begins with.
+fn rowid_of(row: &[Value]) -> i64 {
+    match row.first() {
+        Some(Value::Integer(rowid)) => *rowid,
+        _ => panic!("no rowid: {:?}", row),
+    }
+}
+
+/// Pushes what `push` does as a loop that ends behind its first turn. The machine gives a statement whose changes stand
+/// in a loop a savepoint, as SQLite does for each one that can change several rows.
+fn push_under_savepoint(routine: &mut RoutineBuilder, push: impl FnOnce(&mut RoutineBuilder)) {
+    let start = routine.label();
+    let turns = load_one(routine, integer(0));
+    routine.place(start);
+    push(routine);
+    routine.push(Instruction::JumpIfPositive { register: turns, subtract: 1, to: start });
+}
+
+/// `VALUES` with one row.
+fn row_of(values: Vec<Expression>) -> SelectTree {
+    SelectTree {
+        with: Vec::new(),
+        first: SelectCore::Values(vec![values]),
+        compounds: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+    }
+}
+
+fn text_of(select: SelectTree) -> Text {
+    let kind = StatementKind::Select(select);
+    Statement { explain: None, kind, parameters: Parameters::default(), span: Span::default() }.to_sql()
+}
+
+fn comparison_of(operator: BinaryOperator) -> Result<ConstraintOperator, Failure> {
+    let comparison = match operator {
+        BinaryOperator::Equal => Comparison::Equal,
+        BinaryOperator::NotEqual => Comparison::NotEqual,
+        BinaryOperator::Less => Comparison::Less,
+        BinaryOperator::LessOrEqual => Comparison::LessOrEqual,
+        BinaryOperator::Greater => Comparison::Greater,
+        BinaryOperator::GreaterOrEqual => Comparison::GreaterOrEqual,
+        BinaryOperator::Is => Comparison::Is,
+        BinaryOperator::IsNot => Comparison::IsNot,
+        _ => return Err(unsupported("such a condition")),
+    };
+    Ok(ConstraintOperator::Compares(comparison))
+}
+
+fn resolution_of(conflict: Option<ConflictAction>) -> ConflictResolution {
+    match conflict {
+        None | Some(ConflictAction::Abort) => ABORT,
+        Some(ConflictAction::Fail) => ConflictResolution::Fail(ConflictClause::Fail),
+        Some(ConflictAction::Rollback) => ConflictResolution::Fail(ConflictClause::Rollback),
+        Some(ConflictAction::Ignore) => ConflictResolution::Ignore,
+        Some(ConflictAction::Replace) => ConflictResolution::Replace,
+    }
+}

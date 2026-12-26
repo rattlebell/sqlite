@@ -19,6 +19,9 @@ const lastRow = "(9223372036854775807, 'x y z', 'z y x', 'one two')";
 
 const plainTable = ['CREATE VIRTUAL TABLE ft USING fts5(a, b, c)', `INSERT INTO ft(rowid, a, b, c) VALUES ${rows.join(', ')}`];
 
+// A pattern above the limit of SQLite, which fails with the first row that it is held against.
+const failingPattern = `a LIKE '${'x'.repeat(50001)}'`;
+
 const topics = [
   {
     name: 'declarations and their faults',
@@ -118,7 +121,43 @@ const topics = [
       "WHERE ft MATCH 'one OR last OR x' AND rowid < 9223372036854775807",
       ...["WHERE ft MATCH ''", 'WHERE ft MATCH NULL', "WHERE ft MATCH '   '", 'WHERE ft MATCH 5', "WHERE ft MATCH '*nope'"],
       ...["WHERE ft MATCH '*reads'", "WHERE ft MATCH '*id'", 'WHERE rank MATCH 5', "WHERE ft MATCH fts5_insttoken('one')"],
+      ...['WHERE rowid <> 1', "WHERE rowid IS '1'", 'WHERE rowid IS NOT 1', 'WHERE c IS NULL', 'WHERE c IS NOT NULL'],
+      ...["WHERE c = 5 AND a <> 'one'", "WHERE c = '5'", "WHERE ft MATCH 'one' AND rank < '0'"],
     ].map((rest) => `SELECT rowid, a, b, c FROM ft ${rest}`),
+    tables: ['ft'],
+  },
+  {
+    name: 'names that stand for something else',
+    setup: [...plainTable, 'CREATE VIRTUAL TABLE v USING fts5vocab(ft, row)'],
+    statements: [
+      ...["SELECT rowid FROM ft AS f WHERE ft MATCH 'one'", "SELECT a FROM ft('two') AS b", 'SELECT rowid AS b FROM ft ORDER BY b DESC'],
+      ...["INSERT INTO ft(rowid, a, a) VALUES(10, 'first', 'second')", 'SELECT a FROM ft WHERE rowid = 10'],
+      ...["INSERT INTO ft(rowid, oid, a) VALUES(11, 12, 'third')", 'SELECT rowid, a FROM ft'],
+      ...['INSERT INTO ft(rowid, oid, a, a) SELECT rowid, c, a, b FROM ft WHERE rowid = 2', 'SELECT rowid, a FROM ft'],
+      ...["UPDATE ft AS f SET b = 'x' WHERE rowid = 10", 'DELETE FROM ft AS f WHERE rowid = 10'],
+      ...['SELECT nope FROM ft', 'SELECT f.a FROM ft', "INSERT INTO ft(nope) VALUES('x')", 'UPDATE ft SET nope = 1'],
+      ...['SELECT rowid FROM v', 'DELETE FROM v', "INSERT INTO v VALUES('a', 1, 2)", 'UPDATE v SET doc = 1'],
+      ...['SELECT doc FROM v', "SELECT term FROM v WHERE term GLOB 'on*'"],
+    ],
+    tables: ['ft'],
+  },
+  {
+    name: 'statements that fail on their way to a table',
+    setup: [...plainTable, 'CREATE VIRTUAL TABLE v USING fts5vocab(ft, row)'],
+    statements: [
+      ...["INSERT INTO ft(a) VALUES('one')", 'UPDATE ft SET a = abs(-9223372036854775808)', "INSERT INTO ft(a) VALUES('two')"],
+      ...['DELETE FROM ft WHERE rowid = abs(-9223372036854775808)', "INSERT INTO ft(a) VALUES(abs(-9223372036854775808)), ('x')"],
+      ...['INSERT INTO ft(a) VALUES(1, 2)', 'INSERT INTO ft VALUES(1)', "SELECT rowid FROM ft('one', 'bm25()', 1)", `SELECT rowid FROM ft WHERE ${failingPattern}`],
+      ...["SELECT * FROM v WHERE term MATCH 'one'", "SELECT rowid FROM ft WHERE rank MATCH 'bm25()' AND rank MATCH 'bm25()'"],
+      // Conditions are checked as they are written, up to the first one that is false.
+      ...["SELECT * FROM v WHERE term MATCH 'one' AND cnt = 99", "SELECT * FROM v WHERE cnt = 99 AND term MATCH 'one'"],
+      ...[`DELETE FROM ft WHERE ${failingPattern} AND b = 'nope'`, `DELETE FROM ft WHERE b = 'nope' AND ${failingPattern}`],
+      ...['FILTER (WHERE 1)', 'OVER ()'].flatMap((rest) => [
+        `SELECT rowid FROM ft WHERE ft MATCH lower('ONE') ${rest}`,
+        `SELECT bm25(ft) ${rest} FROM ft WHERE ft MATCH 'one'`,
+      ]),
+      "SELECT rowid FROM ft WHERE ft MATCH lower('ONE' ORDER BY 1)",
+    ],
     tables: ['ft'],
   },
   {

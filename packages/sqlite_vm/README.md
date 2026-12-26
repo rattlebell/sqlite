@@ -319,7 +319,8 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
 - **Savepoints.** A table that is written in the transaction hears of each, but for those of the programs that a call of
   it runs, which are over before the call. In the middle of a call it can hear of one: that of a statement around the
   call, which only read before. It does not hear of that of a statement that can call no virtual table. And a statement
-  that changes one row of one virtual table and nothing else has none in a transaction begun by hand, as in SQLite.
+  that changes one row of one virtual table and nothing else, and that gives no rows as RETURNING does, has none in a
+  transaction begun by hand, as in SQLite.
 - **A change of one row that fails** in such a transaction is therefore not undone by the machine, but for what each
   nested program undoes by itself. The module orders its work so that what it leaves is whole. An interrupt, a full
   disk, and a value that is too long cost the whole transaction there.
