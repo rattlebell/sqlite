@@ -202,6 +202,13 @@ What changed for a user of `rattlebell__sqlite_schema` in each release, the newe
 
 ### Fixes
 
+- know the functions that SQLite has for itself alone (#87)
+  - ALTER TABLE ADD COLUMN refuses a column whose CHECK or value calls one, such as `sqlite_fail` or `affinity`, with
+    `error in table t after add column: no such function: sqlite_fail`. It took a generated column of that kind, and for
+    a CHECK it said `unknown function: sqlite_fail()`. A function that is not there at all may still come later.
+  - A call of one with another number of arguments is `wrong number of arguments to function sqlite_fail()`, and with OVER
+    `sqlite_fail() may not be used as a window function`. Both were `no such function: sqlite_fail`.
+  - The authorizer is asked for such a call before it is refused.
 - keep a temporary trigger behind the DETACH of the database of its table (#81)
   - It keeps its name, never runs, and goes with DROP TRIGGER, as in SQLite. The name was free before, DROP TRIGGER said
     `no such trigger`, and a database attached again under the old name set the trigger off.

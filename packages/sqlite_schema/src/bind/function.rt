@@ -17,6 +17,7 @@ use rattlebell__sqlite_vm::AccumulatorFunction;
 
 use crate::bind::access::Permission;
 use crate::bind::expression::{clock_function, first_explicit_collation, without_affinity, Bound};
+use crate::bind::internal_function::internal_function;
 use crate::bind::literal::number_value;
 use crate::bind::ordering::ordered_expressions;
 use crate::bind::parse_time::ParseTime;
@@ -60,6 +61,17 @@ enum Callee {
     Missing,
     /// A function that the authorizer makes NULL or refuses. SQLite looks at nothing more of such a call.
     Ignored,
+}
+
+/// Why a call reaches no function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Absence {
+    /// None has the name.
+    Unknown,
+    /// It is this one, which SQLite has for itself alone.
+    Internal(&'static str),
+    /// Each one of the name takes another number of arguments.
+    OtherArguments,
 }
 
 /// What a function over several rows is called with.
@@ -151,7 +163,17 @@ impl<'a> WrittenCall<'a> {
         functions.find(self.function_name().ok_or(LookupError::Unknown)?, self.arguments.len())
     }
 
-    /// The function of its name that SQLite comes to where none takes as many arguments as the call has.
+    /// Why none of the connection is the function it calls, for which `error` is the answer of their registry.
+    fn absence(&self, error: LookupError) -> Absence {
+        match self.function_name().and_then(internal_function) {
+            Some((name, argument_count)) if argument_count == self.arguments.len() => Absence::Internal(name),
+            None if error == LookupError::Unknown => Absence::Unknown,
+            _ => Absence::OtherArguments,
+        }
+    }
+
+    /// The function of its name that SQLite comes to where none takes as many arguments as the call has, or `None` for one
+    /// that SQLite has for itself alone.
     fn find_function_of_name<'f>(&self, functions: &'f FunctionRegistry) -> Option<&'f FunctionDefinition> {
         functions.find_any(self.function_name()?)
     }
@@ -324,15 +346,19 @@ impl<'a> Binder<'a> {
             return (self.find_callee_of_default(call), None);
         }
         let found = call.find_function(&self.environment.functions);
-        let has_other_arguments = found.err() == Some(LookupError::WrongArgumentCount);
+        let absence = found.err().map(|error| call.absence(error));
         let function = found.ok();
         let mut fault = None;
-        if let Some(found) = function {
-            if place != Place::ComputedRow && has_bad_likelihood(found, call) {
-                fault = Some(self.call_fault(call, |function| NameFault::Likelihood { function }));
-            }
+        if function.is_some_and(|found| place != Place::ComputedRow && has_bad_likelihood(found, call)) {
+            fault = Some(self.call_fault(call, |function| NameFault::Likelihood { function }));
+        }
+        let known_name = match absence {
+            Some(Absence::Internal(name)) => Some(name),
+            _ => function.map(|found| found.name()),
+        };
+        if let Some(name) = known_name {
             let (written, _) = call.written_name(self.text.bytes);
-            match self.authorize_call(&known_text(found.name()), &written) {
+            match self.authorize_call(&known_text(name), &written) {
                 Ok(Permission::Granted) => {}
                 // The call is NULL from here on, and what is wrong with its probability stays.
                 Ok(Permission::Ignored) => return (Callee::Ignored, fault),
@@ -341,6 +367,8 @@ impl<'a> Binder<'a> {
                     return (Callee::Ignored, Some(refused));
                 }
             }
+        }
+        if let Some(found) = function {
             let is_constant = found.properties().stability == Stability::Constant;
             let definition = place.definition().filter(|place| !is_constant && *place != DefinitionPlace::Check);
             if let Some(place) = definition {
@@ -352,10 +380,15 @@ impl<'a> Binder<'a> {
             }
         }
         if !self.is_renaming() && place != Place::ComputedRow {
-            let is_missing = function.is_none() && !has_other_arguments;
             // While SQLite reads a schema, it lets a function pass that is not there, since it may come later.
-            let is_deferred = is_missing && self.is_stored_text() && place != Place::Statement;
-            fault = self.find_misuse(call, function, is_missing && !is_deferred, has_other_arguments).or(fault);
+            let is_deferred = self.is_stored_text() && place != Place::Statement;
+            let is_missing = match absence {
+                Some(Absence::Unknown) => !is_deferred,
+                Some(Absence::Internal(_)) => !is_deferred || self.text.refuses_internal_calls,
+                Some(Absence::OtherArguments) | None => false,
+            };
+            let has_other_arguments = absence == Some(Absence::OtherArguments);
+            fault = self.find_misuse(call, function, is_missing, has_other_arguments).or(fault);
         }
         let is_misused = |fault: &SchemaError| {
             matches!(fault.kind, SchemaErrorKind::Name(NameFault::MisusedFunction { .. }))
@@ -392,13 +425,13 @@ impl<'a> Binder<'a> {
         let (allows_aggregates, allows_windows) =
             self.scopes.last().map_or((false, false), |scope| (scope.allows_aggregates, scope.allows_windows));
         if has_window {
-            // SQLite looks at any function of the name here.
-            let named = if has_other_arguments {
-                call.find_function_of_name(&self.environment.functions)
+            // SQLite looks at any function of the name here. Those that it has for itself take no window.
+            let has_no_window = if has_other_arguments {
+                !call.find_function_of_name(&self.environment.functions).is_some_and(takes_window)
             } else {
-                function
+                function.is_some_and(|function| !takes_window(function))
             };
-            if named.is_some_and(|function| !takes_window(function)) {
+            if has_no_window {
                 return Some(self.call_fault(call, |function| NameFault::NotAWindowFunction { function }));
             }
         }
