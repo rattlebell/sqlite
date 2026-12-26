@@ -499,7 +499,8 @@ what `sqlite3_step` within `xUpdate` is in SQLite. There is no other way to the 
   does neither keeps rows of a statement that was undone. The rows of many statements that insert one each stay together
   up to the next savepoint that the table hears of or the commit, also with statements on ordinary tables in between. So
   that a statement that only reads never takes the rows of one before it along, a table that holds some hears
-  `savepoint` and `release` before the first call for such a statement.
+  `savepoint` and `release` before the first call for such a statement. Whoever reads the pages themselves, by
+  `Machine::reader`, runs an `Instruction::VirtualSettle` first, by which every such table hears both.
 - **Sorting.** `sorter` gives a `Sorter` over the temporary files and the memory limit of the machine. It belongs to the
   module, and no statement ends it.
 - **Bounds.** Nested statements go at most 100 deep, then `VmError::CallsTooDeep`. They count for the instruction limit

@@ -204,6 +204,9 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
 - give a statement all of its values in one call (#NN)
   - `Machine::bind_all` gives the parameters their values in their order, from the first one on, each as
     `Machine::bind` does, and ends at the first that is refused.
+- write out what virtual tables hold back (#NN)
+  - `Instruction::VirtualSettle` has each virtual table write out what it keeps in memory for the end of the
+    transaction, such as the terms of FTS5, for whoever copies the pages of a database within one by `Machine::reader`.
 
 ### Fixes
 
@@ -211,7 +214,6 @@ What changed for a user of `rattlebell__sqlite_vm` in each release, the newest f
   - `Machine::read_blob` and `Machine::write_blob` go to a page that a call came by before without those before it.
     Each call went along the value from its start, and a write along all of it.
   - Behind a rollback they answer `VmError::AbortedByRollback`, as SQLite does, in place of `VmError::Aborted`.
-
 - give the message of SQLite for every failure (#24)
   - A statement that fails with an error alone has the message that SQLite prints for its code, such as `database is
     locked` or `constraint failed`. The error itself still says what happened, but for `VmError::Failed`, which knows no
